@@ -132,8 +132,8 @@ import time
 import uuid
 from collections.abc import AsyncGenerator
 from contextlib import ExitStack, aclosing, asynccontextmanager
-from dataclasses import dataclass, field
-from enum import Enum
+from dataclasses import dataclass, field, replace
+from enum import Enum, IntEnum
 from multiprocessing.managers import BaseManager
 from pathlib import Path
 from typing import Any, NamedTuple, cast
@@ -280,6 +280,146 @@ class InstanceInfo:
 
 
 TAINT_PRIORITY = 1e15
+DEFAULT_HEALTH_FAILURE_THRESHOLD = 2
+DEFAULT_HEALTH_SUCCESS_THRESHOLD = 2
+DEFAULT_CB_FAILURE_THRESHOLD = 3
+DEFAULT_CB_SUCCESS_THRESHOLD = 2
+DEFAULT_CB_RECOVERY_TIMEOUT_SECS = 10.0
+
+
+class CBState(IntEnum):
+    """Circuit-breaker states (mirrors vllm-router 0.1.15)."""
+
+    CLOSED = 0  # normal, requests allowed
+    OPEN = 1  # tripped, can_execute() == False
+    HALF_OPEN = 2  # trial period, limited requests allowed
+
+
+_CB_NAME = {CBState.CLOSED: "closed", CBState.OPEN: "open", CBState.HALF_OPEN: "half_open"}
+
+
+def _cb_name(state) -> str:
+    if state is None:
+        return "disabled"
+    return _CB_NAME.get(state, str(state))
+
+
+class CircuitBreaker:
+    """Three-state circuit breaker mirroring vllm-router 0.1.15 semantics.
+
+    State machine:
+      CLOSED    --(consecutive failures >= failure_threshold)--> OPEN
+      OPEN      --(after recovery_timeout, lazily on can_execute)--> HALF_OPEN
+      HALF_OPEN --(any failure)--> OPEN
+      HALF_OPEN --(consecutive successes >= success_threshold)--> CLOSED
+
+    4xx client errors are NOT counted as failures (only 5xx / network errors).
+
+    Thread-safety: a threading.Lock guards all mutations. In normal operation
+    everything runs on the single event-loop thread, so contention is nil; the
+    lock is defensive (keeps correctness if called from another thread, e.g.
+    the NodeListener probe path). The on_transition/on_outcome callbacks run
+    while the lock is held and must NOT re-acquire the scheduler RLock (to
+    avoid lock-order inversion: callers always take RLock -> cb lock).
+    """
+
+    def __init__(
+        self,
+        failure_threshold: int = DEFAULT_CB_FAILURE_THRESHOLD,
+        success_threshold: int = DEFAULT_CB_SUCCESS_THRESHOLD,
+        recovery_timeout: float = DEFAULT_CB_RECOVERY_TIMEOUT_SECS,
+        enabled: bool = True,
+        name: str = "",
+        on_transition=None,  # callback(name, old_state, new_state)
+        on_outcome=None,  # callback(name, outcome_str)
+    ):
+        self.failure_threshold = failure_threshold
+        self.success_threshold = success_threshold
+        self.recovery_timeout = recovery_timeout
+        self.enabled = enabled
+        self.name = name
+        self._state = CBState.CLOSED
+        self._consecutive_failures = 0
+        self._consecutive_successes = 0
+        self._last_state_change = time.monotonic()
+        self._lock = threading.Lock()
+        self._on_transition = on_transition
+        self._on_outcome = on_outcome
+
+    def _transition(self, new_state: CBState) -> None:
+        old_state = self._state
+        self._state = new_state
+        self._last_state_change = time.monotonic()
+        if new_state == CBState.OPEN:
+            self._consecutive_failures = 0
+        elif new_state == CBState.CLOSED:
+            self._consecutive_successes = 0
+        if old_state != new_state and self._on_transition is not None:
+            self._on_transition(self.name, old_state, new_state)
+
+    def can_execute(self) -> bool:
+        """Whether a request may be sent to this node. Lazily transitions
+        OPEN -> HALF_OPEN once recovery_timeout has elapsed."""
+        if not self.enabled:
+            return True
+        with self._lock:
+            if self._state == CBState.OPEN:
+                if time.monotonic() - self._last_state_change >= self.recovery_timeout:
+                    self._transition(CBState.HALF_OPEN)
+                    return True  # allow one trial request
+                if self._on_outcome is not None:
+                    self._on_outcome(self.name, "rejected")
+                return False
+            return True
+
+    def record_success(self) -> None:
+        if not self.enabled:
+            return
+        with self._lock:
+            if self._on_outcome is not None:
+                self._on_outcome(self.name, "success")
+            self._consecutive_failures = 0
+            if self._state == CBState.HALF_OPEN:
+                self._consecutive_successes += 1
+                if self._consecutive_successes >= self.success_threshold:
+                    self._transition(CBState.CLOSED)
+
+    def record_failure(self, status_code: int | None = None) -> None:
+        if not self.enabled:
+            return
+        # 4xx client errors are not failures (mirror vllm-router).
+        if status_code is not None and 400 <= status_code < 500:
+            return
+        with self._lock:
+            if self._on_outcome is not None:
+                self._on_outcome(self.name, "failure")
+            self._consecutive_successes = 0
+            self._consecutive_failures += 1
+            if self._state == CBState.HALF_OPEN or (
+                self._state == CBState.CLOSED and self._consecutive_failures >= self.failure_threshold
+            ):
+                self._transition(CBState.OPEN)
+
+    @property
+    def state(self) -> CBState:
+        with self._lock:
+            return self._state
+
+
+class NoAvailableNodeError(RuntimeError):
+    """Raised when no node is available for selection.
+
+    Subclasses ``RuntimeError`` because it replaces the scheduler's own
+    ``RuntimeError`` ("No available ... servers") at the request level.
+    """
+
+
+class DecodeLateError(Exception):
+    """Decode failed after chunks were already sent (cannot failover)."""
+
+    def __init__(self, message: str = "", status_code: int | None = None):
+        super().__init__(message)
+        self.status_code = status_code
 
 
 def extract_cached_tokens(response_json: dict) -> int | None:
@@ -326,6 +466,25 @@ class BackendServer:
     active_tokens: float = 0.0
     active_kv_cache: float = 0.0
     heap_seq: int = 0
+    # --- dual-layer health state (mirrors vllm-router 0.1.15) ---
+    # Layer 1: passive /health probe result (maintained by NodeListener)
+    healthy: bool = True
+    consecutive_health_failures: int = 0
+    consecutive_health_successes: int = 0
+    # Layer 2: active circuit breaker driven by real request outcomes
+    circuit_breaker: CircuitBreaker | None = None
+
+    def is_available(self) -> bool:
+        """Dual-layer availability: passive health AND active circuit breaker.
+
+        Used by _pop_valid to hard-filter nodes out of the candidate pool.
+        ``can_execute`` lazily transitions OPEN -> HALF_OPEN past recovery_timeout.
+        """
+        if not self.healthy:
+            return False
+        if self.circuit_breaker is None:
+            return True
+        return self.circuit_breaker.can_execute()
 
 
 @dataclass
@@ -398,6 +557,95 @@ def build_base_url(host: str, port: int) -> str:
     return f"{build_server_url(host, port)}/v1"
 
 
+class MetricsCollector:
+    """Zero-dependency Prometheus metrics collector living in the scheduler
+    process so counters aggregate across all uvicorn workers (which reach it
+    via RPC). /metrics renders the current snapshot as Prometheus text.
+    """
+
+    def __init__(self, scheduler=None):
+        self.scheduler = scheduler
+        self._cb_transitions: dict[tuple, int] = {}
+        self._cb_outcomes: dict[tuple, int] = {}
+        self._prefill_errors: dict[tuple, int] = {}
+        self._decode_errors: dict[tuple, int] = {}
+        self._failovers: dict[str, int] = {}
+        self._requests = 0
+
+    def record_cb_transition(self, role: str, instance: str, old_state, new_state) -> None:
+        key = (role, instance, _cb_name(old_state), _cb_name(new_state))
+        self._cb_transitions[key] = self._cb_transitions.get(key, 0) + 1
+
+    def record_cb_outcome(self, role: str, instance: str, outcome: str) -> None:
+        key = (role, instance, outcome)
+        self._cb_outcomes[key] = self._cb_outcomes.get(key, 0) + 1
+
+    def record_health_transition(self, role: str, instance: str, healthy: bool) -> None:
+        # health is a live gauge rendered from ServerState; nothing to accumulate
+        pass
+
+    def record_prefill_error(self, instance: str, reason: str) -> None:
+        key = (instance, reason or "unknown")
+        self._prefill_errors[key] = self._prefill_errors.get(key, 0) + 1
+
+    def record_decode_error(self, instance: str, reason: str) -> None:
+        key = (instance, reason or "unknown")
+        self._decode_errors[key] = self._decode_errors.get(key, 0) + 1
+
+    def record_failover(self, role: str) -> None:
+        self._failovers[role] = self._failovers.get(role, 0) + 1
+
+    def record_request(self) -> None:
+        self._requests += 1
+
+    def render(self) -> str:
+        lines: list[str] = []
+        if self.scheduler is not None:
+            snapshot = self.scheduler.get_health_snapshot()
+            lines.append("# HELP pd_proxy_worker_health 1 if node passed /health probe, else 0")
+            lines.append("# TYPE pd_proxy_worker_health gauge")
+            lines.append("# HELP pd_proxy_cb_state Circuit breaker state: 0=closed,1=open,2=half_open")
+            lines.append("# TYPE pd_proxy_cb_state gauge")
+            lines.append("# HELP pd_proxy_worker_available 1 if node is selectable, else 0")
+            lines.append("# TYPE pd_proxy_worker_available gauge")
+            for role, inst, healthy, cb_state, available in snapshot:
+                lines.append(f'pd_proxy_worker_health{{role="{role}",instance="{inst}"}} {1 if healthy else 0}')
+                lines.append(f'pd_proxy_cb_state{{role="{role}",instance="{inst}"}} {int(cb_state)}')
+                lines.append(f'pd_proxy_worker_available{{role="{role}",instance="{inst}"}} {1 if available else 0}')
+        if self._cb_transitions:
+            lines.append("# HELP pd_proxy_cb_state_transitions_total Circuit breaker state transitions")
+            lines.append("# TYPE pd_proxy_cb_state_transitions_total counter")
+            for (role, inst, frm, to), cnt in sorted(self._cb_transitions.items()):
+                lines.append(
+                    f'pd_proxy_cb_state_transitions_total{{role="{role}",instance="{inst}",'
+                    f'from="{frm}",to="{to}"}} {cnt}'
+                )
+        if self._cb_outcomes:
+            lines.append("# HELP pd_proxy_cb_outcomes_total Circuit breaker outcomes")
+            lines.append("# TYPE pd_proxy_cb_outcomes_total counter")
+            for (role, inst, outcome), cnt in sorted(self._cb_outcomes.items()):
+                lines.append(f'pd_proxy_cb_outcomes_total{{role="{role}",instance="{inst}",outcome="{outcome}"}} {cnt}')
+        if self._prefill_errors:
+            lines.append("# HELP pd_proxy_prefill_errors_total Prefill failures")
+            lines.append("# TYPE pd_proxy_prefill_errors_total counter")
+            for (inst, reason), cnt in sorted(self._prefill_errors.items()):
+                lines.append(f'pd_proxy_prefill_errors_total{{prefiller="{inst}",reason="{reason}"}} {cnt}')
+        if self._decode_errors:
+            lines.append("# HELP pd_proxy_decode_errors_total Decode failures")
+            lines.append("# TYPE pd_proxy_decode_errors_total counter")
+            for (inst, reason), cnt in sorted(self._decode_errors.items()):
+                lines.append(f'pd_proxy_decode_errors_total{{decoder="{inst}",reason="{reason}"}} {cnt}')
+        if self._failovers:
+            lines.append("# HELP pd_proxy_failover_attempts_total Node-level failover attempts")
+            lines.append("# TYPE pd_proxy_failover_attempts_total counter")
+            for role, cnt in sorted(self._failovers.items()):
+                lines.append(f'pd_proxy_failover_attempts_total{{role="{role}"}} {cnt}')
+        lines.append("# HELP pd_proxy_requests_total Total requests handled")
+        lines.append("# TYPE pd_proxy_requests_total counter")
+        lines.append(f"pd_proxy_requests_total {self._requests}")
+        return "\n".join(lines) + "\n"
+
+
 class SharedProxyScheduler:
     """Centralized mutable scheduling state shared by all uvicorn workers.
 
@@ -406,7 +654,18 @@ class SharedProxyScheduler:
     not match) are skipped on pop.
     """
 
-    def __init__(self, prefiller_instances, decoder_instances):
+    def __init__(
+        self,
+        prefiller_instances,
+        decoder_instances,
+        *,
+        health_failure_threshold: int = DEFAULT_HEALTH_FAILURE_THRESHOLD,
+        health_success_threshold: int = DEFAULT_HEALTH_SUCCESS_THRESHOLD,
+        cb_failure_threshold: int = DEFAULT_CB_FAILURE_THRESHOLD,
+        cb_success_threshold: int = DEFAULT_CB_SUCCESS_THRESHOLD,
+        cb_recovery_timeout: float = DEFAULT_CB_RECOVERY_TIMEOUT_SECS,
+        disable_circuit_breaker: bool = False,
+    ):
         self._lock = threading.RLock()
         self.request_num = 0
         self.waiting_nodes: dict[str, tuple[str, tuple[str, int], int]] = {}
@@ -415,11 +674,44 @@ class SharedProxyScheduler:
             ServerRole.DECODE: RolePools(),
         }
         self._ordinal = 0
+        self._health_failure_threshold = health_failure_threshold
+        self._health_success_threshold = health_success_threshold
+        self._cb_failure_threshold = cb_failure_threshold
+        self._cb_success_threshold = cb_success_threshold
+        self._cb_recovery_timeout = cb_recovery_timeout
+        self._disable_circuit_breaker = disable_circuit_breaker
+        self.metrics = MetricsCollector(self)
 
         for host, port in prefiller_instances:
             self._add_server_no_lock(ServerRole.PREFILL, host, port)
         for host, port in decoder_instances:
             self._add_server_no_lock(ServerRole.DECODE, host, port)
+
+    def _wire_circuit_breaker(self, role: ServerRole, entry: BackendServer) -> None:
+        """Attach a configured CircuitBreaker with metrics hooks to a server."""
+        entry.circuit_breaker = CircuitBreaker(
+            failure_threshold=self._cb_failure_threshold,
+            success_threshold=self._cb_success_threshold,
+            recovery_timeout=self._cb_recovery_timeout,
+            enabled=not self._disable_circuit_breaker,
+            name=f"{role.value}:{server_key(entry.host, entry.port)}",
+            on_transition=self._on_cb_transition,
+            on_outcome=self._on_cb_outcome,
+        )
+
+    def _on_cb_transition(self, name: str, old_state, new_state) -> None:
+        try:
+            role, instance = name.split(":", 1)
+        except ValueError:
+            return
+        self.metrics.record_cb_transition(role, instance, old_state, new_state)
+
+    def _on_cb_outcome(self, name: str, outcome: str) -> None:
+        try:
+            role, instance = name.split(":", 1)
+        except ValueError:
+            return
+        self.metrics.record_cb_outcome(role, instance, outcome)
 
     def _pool(self, role: ServerRole) -> RolePools:
         return self._pools[role]
@@ -452,16 +744,37 @@ class SharedProxyScheduler:
         if len(pool.heap) > 2 * len(pool.servers):
             self._reset_heap(role)
 
-    def _pop_valid(self, role: ServerRole) -> str:
+    def _pop_valid(self, role: ServerRole, *, exclude: set[str] | None = None) -> str:
+        """Pop the lowest-priority *available* server key.
+
+        Hard-isolates nodes that are not ``is_available()`` (unhealthy or
+        circuit open) and any key in ``exclude`` (per-request failover
+        exclusions): such entries are collected and pushed back so recovered
+        nodes rejoin the pool automatically. Tainted (draining) nodes are NOT
+        skipped here -- the taint mechanism is for manual /instances/remove.
+        """
         pool = self._pool(role)
+        exclude = exclude or set()
+        skipped: list[tuple[float, int, int, str]] = []
+        key: str | None = None
         while pool.heap:
-            _, _, seq, key = heapq.heappop(pool.heap)
-            if key not in pool.servers:
+            entry_tuple = heapq.heappop(pool.heap)
+            _, _, seq, k = entry_tuple
+            if k not in pool.servers:
                 continue
-            entry = pool.servers[key]
-            if entry.heap_seq == seq:
-                return key
-        raise RuntimeError(f"No available {role.value} servers")
+            entry = pool.servers[k]
+            if entry.heap_seq != seq:
+                continue
+            if k in exclude or not entry.is_available():
+                skipped.append(entry_tuple)
+                continue
+            key = k
+            break
+        for item in skipped:
+            heapq.heappush(pool.heap, item)
+        if key is None:
+            raise RuntimeError(f"No available {role.value} servers")
+        return key
 
     def _reset_heap(self, role: ServerRole, *, bump_seq: bool = False) -> None:
         pool = self._pool(role)
@@ -478,7 +791,9 @@ class SharedProxyScheduler:
         pool = self._pool(role)
         if key in pool.servers:
             return False
-        pool.servers[key] = BackendServer(host, int(port), self._next_ordinal())
+        entry = BackendServer(host, int(port), self._next_ordinal())
+        self._wire_circuit_breaker(role, entry)
+        pool.servers[key] = entry
         self._push_heap(role, key)
         return True
 
@@ -504,13 +819,52 @@ class SharedProxyScheduler:
             [f"{s['host']}:{s['port']}" for s in snapshot["decode_instances"]],
         )
 
+    def _node_info(self, role: ServerRole, key: str, entry: BackendServer) -> dict[str, Any]:
+        cb_state = entry.circuit_breaker.state if entry.circuit_breaker is not None else None
+        return {
+            "instance": key,
+            "healthy": entry.healthy,
+            "cb": _cb_name(cb_state),
+            "available": entry.is_available(),
+        }
+
+    def get_health_snapshot(self) -> list[tuple[str, str, bool, CBState | None, bool]]:
+        """Return per-node health/cb/availability for /metrics rendering.
+
+        Tuple: (role_value, key, healthy, cb_state_or_None, available).
+        Runs under the lock so the snapshot is consistent.
+        """
+        with self._lock:
+            out: list[tuple[str, str, bool, CBState | None, bool]] = []
+            for role in ServerRole:
+                for key, entry in sorted(self._pool(role).servers.items(), key=lambda i: i[1].ordinal):
+                    cb_state = entry.circuit_breaker.state if entry.circuit_breaker is not None else None
+                    out.append((role.value, key, entry.healthy, cb_state, entry.is_available()))
+            return out
+
     def healthcheck(self) -> dict[str, Any]:
         with self._lock:
+            prefillers = [
+                self._node_info(ServerRole.PREFILL, k, e)
+                for k, e in sorted(self.prefillers.items(), key=lambda i: i[1].ordinal)
+            ]
+            decoders = [
+                self._node_info(ServerRole.DECODE, k, e)
+                for k, e in sorted(self.decoders.items(), key=lambda i: i[1].ordinal)
+            ]
+            if not any(n["available"] for n in prefillers) or not any(n["available"] for n in decoders):
+                status = "unavailable"
+            elif any(not n["available"] for n in prefillers + decoders):
+                status = "degraded"
+            else:
+                status = "ok"
             return {
-                "status": "ok",
+                "status": status,
                 "prefill_instances": len(self.prefillers),
                 "decode_instances": len(self.decoders),
                 "request_num": self.request_num,
+                "prefillers": prefillers,
+                "decoders": decoders,
             }
 
     def _pick_server(
@@ -521,10 +875,18 @@ class SharedProxyScheduler:
         active_tokens: bool = False,
         kv_cache: bool = False,
         affinity_key: str | None = None,
+        exclude: set[str] | None = None,
     ) -> dict[str, Any]:
         if affinity_key and role is ServerRole.PREFILL:
             pool = self._pool(role)
-            candidates = pool.servers.keys() - pool.tainted
+            exclude = exclude or set()
+            # Affinity only narrows the candidates: tainted, unavailable
+            # (unhealthy / circuit-open) and per-request excluded nodes stay isolated.
+            candidates = {
+                candidate
+                for candidate, server in pool.servers.items()
+                if candidate not in pool.tainted and candidate not in exclude and server.is_available()
+            }
             if not candidates:
                 raise RuntimeError("No available prefill servers for session affinity")
             # Rendezvous hashing is stable across workers/restarts and only
@@ -535,7 +897,7 @@ class SharedProxyScheduler:
             )
             logger.debug("Prefill affinity key=%s backend=%s", affinity_key[:16], key)
         else:
-            key = self._pop_valid(role)
+            key = self._pop_valid(role, exclude=exclude)
         entry = self._pool(role).servers[key]
         if active_tokens:
             entry.active_tokens += load
@@ -567,6 +929,7 @@ class SharedProxyScheduler:
         with self._lock:
             picked = self._pick_server(ServerRole.PREFILL, load, kv_cache=True, affinity_key=affinity_key)
             self.request_num += 1
+            self.metrics.record_request()
             return picked
 
     def reserve_prefill_kv(self, load: float, affinity_key: str | None = None) -> dict[str, Any]:
@@ -577,6 +940,74 @@ class SharedProxyScheduler:
     def pick_decoder(self, load: float) -> dict[str, Any]:
         with self._lock:
             return self._pick_server(ServerRole.DECODE, load, active_tokens=True)
+
+    def pick_prefiller_excluding(self, load: float, exclude_keys: list[str]) -> dict[str, Any]:
+        """Pick an available prefiller for recompute/failover, excluding given keys."""
+        with self._lock:
+            return self._pick_server(ServerRole.PREFILL, load, kv_cache=True, exclude=set(exclude_keys))
+
+    def pick_decoder_excluding(self, load: float, exclude_keys: list[str]) -> dict[str, Any]:
+        """Pick an available decoder, excluding given (failed) keys for failover."""
+        with self._lock:
+            return self._pick_server(ServerRole.DECODE, load, active_tokens=True, exclude=set(exclude_keys))
+
+    def is_node_available(self, role: ServerRole, key: str) -> bool:
+        with self._lock:
+            entry = self._pool(role).servers.get(key)
+            if entry is None:
+                return False
+            return entry.is_available()
+
+    def record_outcome(self, role: ServerRole, key: str, success: bool, status_code: int = 0) -> None:
+        """Feed a real request outcome into a node's circuit breaker.
+
+        Called by workers via runtime.schedule (RPC in multi-process mode).
+        Only scalar args cross the wire; the CircuitBreaker object never leaves
+        the scheduler process.
+        """
+        with self._lock:
+            entry = self._pool(role).servers.get(key)
+            if entry is None or entry.circuit_breaker is None:
+                return
+            if success:
+                entry.circuit_breaker.record_success()
+            else:
+                entry.circuit_breaker.record_failure(status_code=status_code or None)
+
+    def apply_health_result(self, role: ServerRole, key: str, healthy: bool) -> None:
+        """Apply a passive /health probe result, flipping ``healthy`` at the
+        configured success/failure thresholds. Called by NodeListener in the
+        scheduler's own process."""
+        with self._lock:
+            entry = self._pool(role).servers.get(key)
+            if entry is None:
+                return
+            if healthy:
+                entry.consecutive_health_failures = 0
+                entry.consecutive_health_successes += 1
+                if not entry.healthy and entry.consecutive_health_successes >= self._health_success_threshold:
+                    entry.healthy = True
+                    logger.info("[health] %s %s recovered (healthy=True)", role.value, key)
+                    self.metrics.record_health_transition(role.value, key, True)
+            else:
+                entry.consecutive_health_successes = 0
+                entry.consecutive_health_failures += 1
+                if entry.healthy and entry.consecutive_health_failures >= self._health_failure_threshold:
+                    entry.healthy = False
+                    logger.warning("[health] %s %s marked unhealthy (healthy=False)", role.value, key)
+                    self.metrics.record_health_transition(role.value, key, False)
+
+    def record_prefill_error(self, key: str, reason: str) -> None:
+        self.metrics.record_prefill_error(key, reason)
+
+    def record_decode_error(self, key: str, reason: str) -> None:
+        self.metrics.record_decode_error(key, reason)
+
+    def record_failover(self, role: str) -> None:
+        self.metrics.record_failover(role)
+
+    def render_metrics(self) -> str:
+        return self.metrics.render()
 
     def release_prefill_kv(self, key: str, load: float) -> None:
         with self._lock:
@@ -757,6 +1188,13 @@ class NodeListener:
     def _run(self) -> None:
         while True:
             args = get_global_args()
+            # Passive /health probing of active nodes (mirrors vllm-router).
+            if not args.disable_health_check:
+                try:
+                    asyncio.run(self._probe_all())
+                except Exception as e:  # noqa: BLE001
+                    logger.error("health probe cycle error: %s", e)
+
             for key, (instance_type, server, retries) in list(self.scheduler.get_waiting_nodes().items()):
                 host, port = server
                 is_valid = asyncio.run(self.check_instance_status(host, port))
@@ -771,17 +1209,42 @@ class NodeListener:
                     self.scheduler.mark_waiting_retry(key, retries)
 
             self.scheduler.finalize_tainted_instances()
-            time.sleep(args.waiting_retry_interval)
+            interval = args.health_check_interval if not args.disable_health_check else args.waiting_retry_interval
+            time.sleep(interval)
+
+    async def _probe_all(self) -> None:
+        """Concurrently probe /health of every active prefiller/decoder and
+        feed results into ``apply_health_result``. Uses a bare-host URL (NOT
+        the server client's base_url=.../v1, which would turn /health into
+        /v1/health -> 404 on mock/real vLLM)."""
+        snapshot = self.scheduler.get_snapshot()
+        targets: list[tuple[ServerRole, str, str, int]] = []
+        for s in snapshot["prefill_instances"]:
+            targets.append((ServerRole.PREFILL, server_key(s["host"], s["port"]), s["host"], s["port"]))
+        for s in snapshot["decode_instances"]:
+            targets.append((ServerRole.DECODE, server_key(s["host"], s["port"]), s["host"], s["port"]))
+
+        async def probe(role: ServerRole, key: str, host: str, port: int) -> None:
+            ok = await self.check_instance_status(host, port)
+            self.scheduler.apply_health_result(role, key, ok)
+
+        await asyncio.gather(*[probe(*t) for t in targets], return_exceptions=True)
 
     @staticmethod
     async def check_instance_status(host: str, port: int) -> bool:
-        endpoint = "/models"
+        """Probe the node's health endpoint at the ROOT path (not /v1/...).
+
+        2xx => healthy. Uses a bare-host client so /health resolves correctly
+        instead of being mangled into /v1/health (which 404s).
+        """
+        args = get_global_args()
+        endpoint = args.health_check_endpoint
+        url = f"{build_server_url(host, port)}{endpoint}"
         headers = {"Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}"}
         try:
-            async with httpx.AsyncClient(timeout=5.0, base_url=build_base_url(host, port)) as client:
-                response = await client.get(endpoint, headers=headers)
-                response.raise_for_status()
-                return True
+            async with httpx.AsyncClient(timeout=args.health_check_timeout) as client:
+                response = await client.get(url, headers=headers)
+                return response.status_code < 400
         except (httpx.RequestError, httpx.HTTPStatusError):
             return False
 
@@ -852,6 +1315,84 @@ def parse_args() -> argparse.Namespace:
         default=4,
         help="Worker count. Uses independent listeners when supported; backend scheduling state is shared.",
     )
+    # --- health check (passive /health probing; mirrors vllm-router) ---
+    parser.add_argument(
+        "--health-check-interval",
+        type=float,
+        default=5,
+        help="Seconds between /health probes of active nodes",
+    )
+    parser.add_argument(
+        "--health-check-timeout",
+        type=float,
+        default=2,
+        help="Timeout (seconds) for a single /health probe",
+    )
+    parser.add_argument(
+        "--health-failure-threshold",
+        type=int,
+        default=DEFAULT_HEALTH_FAILURE_THRESHOLD,
+        help="Consecutive probe failures to mark a node unhealthy",
+    )
+    parser.add_argument(
+        "--health-success-threshold",
+        type=int,
+        default=DEFAULT_HEALTH_SUCCESS_THRESHOLD,
+        help="Consecutive probe successes to mark a node healthy again",
+    )
+    parser.add_argument(
+        "--health-check-endpoint",
+        type=str,
+        default="/health",
+        help="Health probe endpoint (root path, not /v1/...)",
+    )
+    parser.add_argument(
+        "--disable-health-check",
+        action="store_true",
+        help="Disable passive /health probing of active nodes",
+    )
+    # --- circuit breaker (active, driven by request outcomes) ---
+    parser.add_argument(
+        "--cb-failure-threshold",
+        type=int,
+        default=DEFAULT_CB_FAILURE_THRESHOLD,
+        help="Consecutive request failures to open a node's circuit",
+    )
+    parser.add_argument(
+        "--cb-success-threshold",
+        type=int,
+        default=DEFAULT_CB_SUCCESS_THRESHOLD,
+        help="Half-open consecutive successes to close a circuit",
+    )
+    parser.add_argument(
+        "--cb-recovery-timeout-secs",
+        type=float,
+        default=DEFAULT_CB_RECOVERY_TIMEOUT_SECS,
+        help="Seconds in OPEN before lazily transitioning to HALF_OPEN",
+    )
+    parser.add_argument(
+        "--disable-circuit-breaker",
+        action="store_true",
+        help="Disable the circuit breaker (can_execute always True)",
+    )
+    # --- request-level failover (the gap vllm-router leaves open in PD mode) ---
+    parser.add_argument(
+        "--failover-max-retries",
+        type=int,
+        default=3,
+        help="Max distinct prefiller nodes tried on prefill failure",
+    )
+    parser.add_argument(
+        "--failover-max-decoders",
+        type=int,
+        default=3,
+        help="Max distinct decoder nodes tried on decode failure",
+    )
+    parser.add_argument(
+        "--disable-failover",
+        action="store_true",
+        help="Disable node-level failover (fall back to same-node retries)",
+    )
     parser.add_argument(
         "--log-level",
         type=str,
@@ -876,6 +1417,18 @@ def get_global_args() -> argparse.Namespace:
     return global_args
 
 
+def scheduler_reliability_options(args: argparse.Namespace) -> dict[str, Any]:
+    """Map the health-check and circuit-breaker CLI flags onto scheduler kwargs."""
+    return {
+        "health_failure_threshold": args.health_failure_threshold,
+        "health_success_threshold": args.health_success_threshold,
+        "cb_failure_threshold": args.cb_failure_threshold,
+        "cb_success_threshold": args.cb_success_threshold,
+        "cb_recovery_timeout": args.cb_recovery_timeout_secs,
+        "disable_circuit_breaker": args.disable_circuit_breaker,
+    }
+
+
 def connect_shared_scheduler(proxy_port: int):
     manager_cfg = read_manager_config(proxy_port)
     manager = SchedulerManager(
@@ -892,7 +1445,9 @@ def bootstrap_parent_process(args: argparse.Namespace) -> None:
     if args.workers <= 1:
         return
 
-    shared_scheduler = SharedProxyScheduler(args.prefiller_instances, args.decoder_instances)
+    shared_scheduler = SharedProxyScheduler(
+        args.prefiller_instances, args.decoder_instances, **scheduler_reliability_options(args)
+    )
     NodeListener(shared_scheduler)
 
     authkey = os.urandom(16)
@@ -908,7 +1463,9 @@ def _ensure_scheduler(args) -> SharedProxyScheduler:
     global shared_scheduler
     if shared_scheduler is not None:
         return shared_scheduler
-    shared_scheduler = SharedProxyScheduler(args.prefiller_instances, args.decoder_instances)
+    shared_scheduler = SharedProxyScheduler(
+        args.prefiller_instances, args.decoder_instances, **scheduler_reliability_options(args)
+    )
     NodeListener(shared_scheduler)
     return shared_scheduler
 
@@ -1027,6 +1584,18 @@ async def stream_service_response(
     max_retries: int = 3,
     base_delay: float = 0.2,
 ):
+    """Stream a decode response, reporting a mid-stream failure as ``DecodeLateError``.
+
+    A failure after the first chunk was yielded raises ``DecodeLateError`` so the
+    caller can feed the outcome to the decoder's circuit breaker. A failure before
+    any chunk re-raises the original ``httpx`` error for the caller to handle
+    (decode failover, or forwarding the upstream status to the client).
+
+    When node-level failover is enabled the caller passes max_retries=1 so
+    retries do not waste time on a node the circuit breaker is already
+    counting; with --disable-failover the caller passes the full max_retries
+    to retain the original same-node retry behavior.
+    """
     headers = auth_headers(request_id)
     max_attempts = max(1, max_retries)
     req_data = req_data.copy()
@@ -1054,7 +1623,7 @@ async def stream_service_response(
         except httpx.RequestError as exc:
             if first_chunk_sent:
                 logger.error("Streaming to client interrupted after response started: %s", exc)
-                return
+                raise DecodeLateError(str(exc)) from exc
             if attempt == max_attempts:
                 raise
             logger.warning("Attempt %s failed for streaming %s: %s", attempt, endpoint, exc)
@@ -1106,31 +1675,97 @@ async def assign_instances(
     request_length: int,
     *,
     is_initial_request: bool,
+    excluded_prefillers: set[str] | None = None,
 ) -> InstanceInfo:
+    """Pick a prefiller, run the prefill request, then pick a decoder.
+
+    Request-level failover (PD mode): when failover is enabled the inner HTTP
+    retry count is reduced to 1 and on prefill failure we exclude the failed
+    prefiller and select a different one, up to ``failover_max_retries``
+    distinct nodes. Each outcome is fed to the node's circuit breaker. With
+    ``--disable-failover`` the original same-node retry behavior is preserved.
+    """
     runtime = get_runtime()
     args = get_global_args()
     prefiller_score = calculate_prefill_score(request_length)
     decoder_score = calculate_decode_score(request_length)
     request_id = req_data.get("request_id") or next_req_id()
-    pick_prefill = "begin_request" if is_initial_request else "reserve_prefill_kv"
-    if args.enable_prefill_affinity:
-        prefiller = await runtime.schedule(pick_prefill, prefiller_score, conversation_affinity_key(req_data))
-    else:
-        prefiller = await runtime.schedule(pick_prefill, prefiller_score)
-    prefiller_key = prefiller["key"]
 
-    try:
-        response = await send_request_to_service(
-            await runtime.get_client(ServerRole.PREFILL, prefiller_key),
-            api,
-            req_data,
-            request_id,
-            max_retries=args.max_retries,
-            base_delay=args.retry_delay,
-        )
-    except (Exception, asyncio.CancelledError):
-        await _abort_prefill_selection(runtime, prefiller_key, prefiller_score, is_initial_request=is_initial_request)
-        raise
+    excluded = set(excluded_prefillers) if excluded_prefillers else set()
+    began = False  # did begin_request bump request_num?
+    affinity_key = conversation_affinity_key(req_data) if args.enable_prefill_affinity else None
+    prefill_error: Exception | None = None
+    pick_error: RuntimeError | None = None
+
+    response = None
+    prefiller_key: str | None = None
+    attempt = 0
+    while True:
+        # --- pick a prefiller (with exclusion on failover attempts) ---
+        try:
+            if attempt == 0:
+                if is_initial_request:
+                    prefiller = await runtime.schedule("begin_request", prefiller_score, affinity_key)
+                    began = True
+                else:
+                    prefiller = await runtime.schedule("reserve_prefill_kv", prefiller_score, affinity_key)
+            else:
+                prefiller = await runtime.schedule("pick_prefiller_excluding", prefiller_score, list(excluded))
+        except RuntimeError as exc:
+            # The scheduler raises when no prefiller is (left) available:
+            # every one is unhealthy, circuit-open or excluded.
+            pick_error = exc
+            break
+        prefiller_key = prefiller["key"]
+        attempt += 1
+        failover_enabled = not args.disable_failover
+
+        # --- send the prefill request ---
+        # Retrying the same node only delays the switch to another prefiller.
+        inner_retries = args.max_retries if not failover_enabled else 1
+        try:
+            response = await send_request_to_service(
+                await runtime.get_client(ServerRole.PREFILL, prefiller_key),
+                api,
+                req_data,
+                request_id,
+                max_retries=inner_retries,
+                base_delay=args.retry_delay,
+            )
+            await runtime.schedule("record_outcome", ServerRole.PREFILL, prefiller_key, True, 200)
+            break  # success
+        except asyncio.CancelledError:
+            await _abort_prefill_selection(
+                runtime, prefiller_key, prefiller_score, is_initial_request=is_initial_request
+            )
+            raise
+        except Exception as exc:
+            status_code = getattr(getattr(exc, "response", None), "status_code", None) or 0
+            await runtime.schedule("record_outcome", ServerRole.PREFILL, prefiller_key, False, status_code)
+            await runtime.schedule("release_prefill_kv", prefiller_key, prefiller_score)
+            response = None
+            prefill_error = exc
+            # Keep the upstream error when failover is disabled, when the
+            # request itself was rejected (every node would answer the same
+            # 4xx), or when failover_max_retries other nodes were tried.
+            tried_enough = attempt > args.failover_max_retries
+            if not failover_enabled or 400 <= status_code < 500 or tried_enough:
+                break
+            excluded.add(prefiller_key)
+            await runtime.schedule("record_failover", "prefill")
+            reason = f"http{status_code}" if status_code else str(exc)[:40]
+            await runtime.schedule("record_prefill_error", prefiller_key, reason)
+            logger.warning("[failover] prefiller %s failed (%s); trying another", prefiller_key, reason)
+
+    if response is None:
+        # Undo the request_num bump from begin_request before failing the request.
+        if began:
+            await runtime.schedule("finish_request", None, 0.0, None, 0.0, False)
+        if excluded:
+            raise NoAvailableNodeError(f"prefill failed on all tried prefillers {sorted(excluded)}")
+        if prefill_error is not None:
+            raise prefill_error
+        raise NoAvailableNodeError(f"no available prefiller: {pick_error}")
 
     response_json = response.json()
     kv_transfer_params = response_json.get("kv_transfer_params", {})
@@ -1144,6 +1779,12 @@ async def assign_instances(
         decoder_key = decoder["key"]
         prefiller_client = await runtime.get_client(ServerRole.PREFILL, prefiller_key)
         decoder_client = await runtime.get_client(ServerRole.DECODE, decoder_key)
+    except RuntimeError as exc:
+        # No decoder can be selected: every decoder is unhealthy or circuit-open.
+        await _abort_prefill_selection(runtime, prefiller_key, prefiller_score, is_initial_request=is_initial_request)
+        if decoder_key is not None:
+            await runtime.schedule("release_decoder", decoder_key, decoder_score)
+        raise NoAvailableNodeError(f"no available decoder: {exc}") from exc
     except (Exception, asyncio.CancelledError):
         await _abort_prefill_selection(runtime, prefiller_key, prefiller_score, is_initial_request=is_initial_request)
         if decoder_key is not None:
@@ -1193,6 +1834,91 @@ async def _replay_first_chunk(first_chunk: bytes, gen: Any):
             yield chunk
 
 
+async def open_decode_stream(
+    api: str,
+    req_data: dict,
+    info: InstanceInfo,
+    request_length: int,
+) -> tuple[InstanceInfo, AsyncGenerator[bytes, None], bytes]:
+    """Open the decode stream and read its first chunk, failing over on early errors.
+
+    ``handle_completions_impl`` pre-reads the first chunk so an initial decode
+    failure can be answered with the real HTTP status. When node-level failover
+    is enabled, a decoder that fails before producing any data is replaced
+    first: another decoder serves the request while the prefiller is still
+    available (its KV is reused), otherwise the request is prefilled again on a
+    fresh prefiller/decoder pair.
+
+    The original ``httpx`` error is raised when failover is disabled, when the
+    request itself was rejected (4xx) or when no decoder is left to try, so the
+    caller forwards it unchanged.
+
+    Returns:
+        The possibly reassigned instance info, the opened stream, and its first
+        chunk (empty when the decoder ended the response without any data).
+    """
+    runtime = get_runtime()
+    args = get_global_args()
+    failover_enabled = not args.disable_failover
+    # Retrying the same node only delays the switch to another decoder.
+    decode_retries = args.max_retries if not failover_enabled else 1
+    excluded_decoders: set[str] = set()
+    while True:
+        decoder_client = await runtime.get_client(ServerRole.DECODE, info.decoder_key)
+        stream = stream_service_response(
+            decoder_client,
+            api,
+            req_data,
+            request_id=info.request_id,
+            max_retries=decode_retries,
+            base_delay=args.retry_delay,
+        )
+        try:
+            first_chunk = await stream.__anext__()
+        except (httpx.RequestError, httpx.HTTPStatusError) as exc:
+            error = exc
+            status_code = getattr(getattr(exc, "response", None), "status_code", None) or 0
+            await runtime.schedule("record_outcome", ServerRole.DECODE, info.decoder_key, False, status_code)
+            await _release_decoder_once(runtime, info)
+            await runtime.schedule("record_decode_error", info.decoder_key, "early")
+            no_decoder_left = len(excluded_decoders) >= args.failover_max_decoders
+            if not failover_enabled or 400 <= status_code < 500 or no_decoder_left:
+                raise
+            excluded_decoders.add(info.decoder_key)
+            await runtime.schedule("record_failover", "decode")
+            logger.warning(
+                "[failover] decoder %s failed (%s); trying another decoder",
+                info.decoder_key,
+                f"http{status_code}" if status_code else "network",
+            )
+        except StopAsyncIteration:
+            return info, stream, b""
+        else:
+            return info, stream, first_chunk
+
+        if await runtime.schedule("is_node_available", ServerRole.PREFILL, info.prefiller_key):
+            try:
+                decoder = await runtime.schedule("pick_decoder_excluding", info.decoder_score, list(excluded_decoders))
+            except RuntimeError:
+                # Every other decoder is excluded, unhealthy or circuit-open.
+                raise error from None
+            info = replace(
+                info,
+                decoder_key=decoder["key"],
+                decoder_host=decoder["host"],
+                decoder_port=decoder["port"],
+                decoder_released=False,
+            )
+        else:
+            # The KV is lost with the prefiller, so prefill again on a fresh
+            # pair. The previous prefiller's KV is released only after the new
+            # pair is reserved: if the assignment fails, the caller's regular
+            # cleanup still releases it exactly once.
+            new_info = await assign_instances(api, req_data, request_length, is_initial_request=False)
+            await runtime.schedule("release_prefill_kv", info.prefiller_key, info.prefiller_score)
+            info = new_info
+
+
 async def handle_completions_impl(api: str, request: Request):
     runtime = get_runtime()
     args = get_global_args()
@@ -1226,25 +1952,20 @@ async def handle_completions_impl(api: str, request: Request):
         # initial decode 4xx/5xx/connection failure can be returned with the real
         # HTTP status code instead of an empty 200. On success the opened stream
         # (first chunk already read) is handed to generate_stream via these vars.
+        # open_decode_stream switches to another decoder first when that is possible.
         preopened_gen = None
         preopened_first = b""
-        decoder_client = await runtime.get_client(ServerRole.DECODE, instance_info.decoder_key)
-        preopened_gen = stream_service_response(
-            decoder_client,
-            api,
-            req_data,
-            request_id=instance_info.request_id,
-            max_retries=args.max_retries,
-            base_delay=args.retry_delay,
-        )
         try:
-            preopened_first = await preopened_gen.__anext__()
+            instance_info, preopened_gen, preopened_first = await open_decode_stream(
+                api,
+                req_data,
+                instance_info,
+                request_length,
+            )
         except asyncio.CancelledError:
             await _finish_instance(runtime, instance_info, release_prefill_kv=True)
             request_released = True
             raise
-        except StopAsyncIteration:
-            preopened_first = b""
         except httpx.HTTPStatusError as exc:
             await _finish_instance(runtime, instance_info, release_prefill_kv=True)
             request_released = True
@@ -1441,6 +2162,11 @@ async def handle_completions_impl(api: str, request: Request):
                                 f"decode backend returned no complete non-streaming response "
                                 f"for request {instance_info.request_id}"
                             )
+                    if not retry:
+                        # The decode stream completed normally.
+                        await runtime.schedule(
+                            "record_outcome", ServerRole.DECODE, instance_info.decoder_key, True, 200
+                        )
             except asyncio.CancelledError:
                 logger.warning(
                     "Streaming from decoder %s:%s was cancelled; releasing request %s resources",
@@ -1449,11 +2175,44 @@ async def handle_completions_impl(api: str, request: Request):
                     instance_info.request_id,
                 )
                 raise
+            except DecodeLateError as exc:
+                # Data already left this attempt, so the decoder cannot be
+                # swapped; the failure still counts toward its circuit breaker.
+                await runtime.schedule(
+                    "record_outcome",
+                    ServerRole.DECODE,
+                    instance_info.decoder_key,
+                    False,
+                    exc.status_code or 0,
+                )
+                await runtime.schedule("record_decode_error", instance_info.decoder_key, "late")
+                logger.error(
+                    "[decode] late failure from %s:%s: %s",
+                    instance_info.decoder_host,
+                    instance_info.decoder_port,
+                    exc,
+                )
+                if not stream_flag:
+                    # The assembled document cannot be completed: answer 502
+                    # instead of returning a truncated body.
+                    raise IncompleteNonStreamResponseError(
+                        f"decode backend stream interrupted for request {instance_info.request_id}"
+                    ) from exc
             except IncompleteNonStreamResponseError:
                 # Propagate so the caller can answer with a 502 instead of an
                 # empty 200 body.
                 raise
+            except NoAvailableNodeError:
+                # Propagate so the caller can answer with a 503.
+                raise
             except Exception as exc:
+                if isinstance(exc, (httpx.RequestError, httpx.HTTPStatusError)):
+                    # A retry attempt failed before producing data.
+                    status_code = getattr(getattr(exc, "response", None), "status_code", None) or 0
+                    await runtime.schedule(
+                        "record_outcome", ServerRole.DECODE, instance_info.decoder_key, False, status_code
+                    )
+                    await runtime.schedule("record_decode_error", instance_info.decoder_key, "late")
                 logger.error(
                     "Error during streaming from decoder %s:%s: %s while handling request %s; releasing prefiller KV",
                     instance_info.decoder_host,
@@ -1480,6 +2239,20 @@ async def handle_completions_impl(api: str, request: Request):
         async for chunk in generate_stream():
             full_response += chunk
         return Response(content=full_response, media_type="application/json")
+    except NoAvailableNodeError as e:
+        logger.error("No available node for %s: %s", api, e)
+        if not request_released and "instance_info" in locals():
+            await _finish_instance(runtime, instance_info, release_prefill_kv=True)
+            request_released = True
+        return JSONResponse(
+            status_code=503,
+            content={
+                "error": {
+                    "message": f"no available backend: {e}",
+                    "type": "no_available_node",
+                }
+            },
+        )
     except Exception as e:
         import traceback
 
@@ -1624,6 +2397,14 @@ async def reset_prefix_cache(request: Request):
     if failures:
         return JSONResponse(status_code=500, content={"failed": failures})
     return Response(status_code=200)
+
+
+@app.get("/metrics")
+async def metrics():
+    return Response(
+        content=get_runtime().scheduler.render_metrics(),
+        media_type="text/plain; version=0.0.4",
+    )
 
 
 @app.get("/healthcheck")
