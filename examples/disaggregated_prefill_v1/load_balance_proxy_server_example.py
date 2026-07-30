@@ -565,6 +565,10 @@ class MetricsCollector:
 
     def __init__(self, scheduler=None):
         self.scheduler = scheduler
+        # Guards all counter dicts: MetricsCollector is mutated by background
+        # health probes and per-request RPC handlers, and read by /metrics
+        # scrapes — all from different threads in the scheduler process.
+        self._lock = threading.Lock()
         self._cb_transitions: dict[tuple, int] = {}
         self._cb_outcomes: dict[tuple, int] = {}
         self._prefill_errors: dict[tuple, int] = {}
@@ -574,11 +578,13 @@ class MetricsCollector:
 
     def record_cb_transition(self, role: str, instance: str, old_state, new_state) -> None:
         key = (role, instance, _cb_name(old_state), _cb_name(new_state))
-        self._cb_transitions[key] = self._cb_transitions.get(key, 0) + 1
+        with self._lock:
+            self._cb_transitions[key] = self._cb_transitions.get(key, 0) + 1
 
     def record_cb_outcome(self, role: str, instance: str, outcome: str) -> None:
         key = (role, instance, outcome)
-        self._cb_outcomes[key] = self._cb_outcomes.get(key, 0) + 1
+        with self._lock:
+            self._cb_outcomes[key] = self._cb_outcomes.get(key, 0) + 1
 
     def record_health_transition(self, role: str, instance: str, healthy: bool) -> None:
         # health is a live gauge rendered from ServerState; nothing to accumulate
@@ -586,64 +592,75 @@ class MetricsCollector:
 
     def record_prefill_error(self, instance: str, reason: str) -> None:
         key = (instance, reason or "unknown")
-        self._prefill_errors[key] = self._prefill_errors.get(key, 0) + 1
+        with self._lock:
+            self._prefill_errors[key] = self._prefill_errors.get(key, 0) + 1
 
     def record_decode_error(self, instance: str, reason: str) -> None:
         key = (instance, reason or "unknown")
-        self._decode_errors[key] = self._decode_errors.get(key, 0) + 1
+        with self._lock:
+            self._decode_errors[key] = self._decode_errors.get(key, 0) + 1
 
     def record_failover(self, role: str) -> None:
-        self._failovers[role] = self._failovers.get(role, 0) + 1
+        with self._lock:
+            self._failovers[role] = self._failovers.get(role, 0) + 1
 
     def record_request(self) -> None:
-        self._requests += 1
+        with self._lock:
+            self._requests += 1
 
     def render(self) -> str:
-        lines: list[str] = []
-        if self.scheduler is not None:
-            snapshot = self.scheduler.get_health_snapshot()
-            lines.append("# HELP pd_proxy_worker_health 1 if node passed /health probe, else 0")
-            lines.append("# TYPE pd_proxy_worker_health gauge")
-            lines.append("# HELP pd_proxy_cb_state Circuit breaker state: 0=closed,1=open,2=half_open")
-            lines.append("# TYPE pd_proxy_cb_state gauge")
-            lines.append("# HELP pd_proxy_worker_available 1 if node is selectable, else 0")
-            lines.append("# TYPE pd_proxy_worker_available gauge")
-            for role, inst, healthy, cb_state, available in snapshot:
-                lines.append(f'pd_proxy_worker_health{{role="{role}",instance="{inst}"}} {1 if healthy else 0}')
-                lines.append(f'pd_proxy_cb_state{{role="{role}",instance="{inst}"}} {int(cb_state)}')
-                lines.append(f'pd_proxy_worker_available{{role="{role}",instance="{inst}"}} {1 if available else 0}')
-        if self._cb_transitions:
-            lines.append("# HELP pd_proxy_cb_state_transitions_total Circuit breaker state transitions")
-            lines.append("# TYPE pd_proxy_cb_state_transitions_total counter")
-            for (role, inst, frm, to), cnt in sorted(self._cb_transitions.items()):
-                lines.append(
-                    f'pd_proxy_cb_state_transitions_total{{role="{role}",instance="{inst}",'
-                    f'from="{frm}",to="{to}"}} {cnt}'
-                )
-        if self._cb_outcomes:
-            lines.append("# HELP pd_proxy_cb_outcomes_total Circuit breaker outcomes")
-            lines.append("# TYPE pd_proxy_cb_outcomes_total counter")
-            for (role, inst, outcome), cnt in sorted(self._cb_outcomes.items()):
-                lines.append(f'pd_proxy_cb_outcomes_total{{role="{role}",instance="{inst}",outcome="{outcome}"}} {cnt}')
-        if self._prefill_errors:
-            lines.append("# HELP pd_proxy_prefill_errors_total Prefill failures")
-            lines.append("# TYPE pd_proxy_prefill_errors_total counter")
-            for (inst, reason), cnt in sorted(self._prefill_errors.items()):
-                lines.append(f'pd_proxy_prefill_errors_total{{prefiller="{inst}",reason="{reason}"}} {cnt}')
-        if self._decode_errors:
-            lines.append("# HELP pd_proxy_decode_errors_total Decode failures")
-            lines.append("# TYPE pd_proxy_decode_errors_total counter")
-            for (inst, reason), cnt in sorted(self._decode_errors.items()):
-                lines.append(f'pd_proxy_decode_errors_total{{decoder="{inst}",reason="{reason}"}} {cnt}')
-        if self._failovers:
-            lines.append("# HELP pd_proxy_failover_attempts_total Node-level failover attempts")
-            lines.append("# TYPE pd_proxy_failover_attempts_total counter")
-            for role, cnt in sorted(self._failovers.items()):
-                lines.append(f'pd_proxy_failover_attempts_total{{role="{role}"}} {cnt}')
-        lines.append("# HELP pd_proxy_requests_total Total requests handled")
-        lines.append("# TYPE pd_proxy_requests_total counter")
-        lines.append(f"pd_proxy_requests_total {self._requests}")
-        return "\n".join(lines) + "\n"
+        # Take the scheduler snapshot OUTSIDE the metrics lock to avoid a
+        # lock-order inversion (scheduler.RLock -> metrics._lock elsewhere).
+        snapshot = self.scheduler.get_health_snapshot() if self.scheduler is not None else []
+        with self._lock:
+            lines: list[str] = []
+            if snapshot:
+                lines.append("# HELP pd_proxy_worker_health 1 if node passed /health probe, else 0")
+                lines.append("# TYPE pd_proxy_worker_health gauge")
+                lines.append("# HELP pd_proxy_cb_state Circuit breaker state: 0=closed,1=open,2=half_open")
+                lines.append("# TYPE pd_proxy_cb_state gauge")
+                lines.append("# HELP pd_proxy_worker_available 1 if node is selectable, else 0")
+                lines.append("# TYPE pd_proxy_worker_available gauge")
+                for role, inst, healthy, cb_state, available in snapshot:
+                    lines.append(f'pd_proxy_worker_health{{role="{role}",instance="{inst}"}} {1 if healthy else 0}')
+                    lines.append(f'pd_proxy_cb_state{{role="{role}",instance="{inst}"}} {int(cb_state)}')
+                    lines.append(
+                        f'pd_proxy_worker_available{{role="{role}",instance="{inst}"}} {1 if available else 0}'
+                    )
+            if self._cb_transitions:
+                lines.append("# HELP pd_proxy_cb_state_transitions_total Circuit breaker state transitions")
+                lines.append("# TYPE pd_proxy_cb_state_transitions_total counter")
+                for (role, inst, frm, to), cnt in sorted(self._cb_transitions.items()):
+                    lines.append(
+                        f'pd_proxy_cb_state_transitions_total{{role="{role}",instance="{inst}",'
+                        f'from="{frm}",to="{to}"}} {cnt}'
+                    )
+            if self._cb_outcomes:
+                lines.append("# HELP pd_proxy_cb_outcomes_total Circuit breaker outcomes")
+                lines.append("# TYPE pd_proxy_cb_outcomes_total counter")
+                for (role, inst, outcome), cnt in sorted(self._cb_outcomes.items()):
+                    lines.append(
+                        f'pd_proxy_cb_outcomes_total{{role="{role}",instance="{inst}",outcome="{outcome}"}} {cnt}'
+                    )
+            if self._prefill_errors:
+                lines.append("# HELP pd_proxy_prefill_errors_total Prefill failures")
+                lines.append("# TYPE pd_proxy_prefill_errors_total counter")
+                for (inst, reason), cnt in sorted(self._prefill_errors.items()):
+                    lines.append(f'pd_proxy_prefill_errors_total{{prefiller="{inst}",reason="{reason}"}} {cnt}')
+            if self._decode_errors:
+                lines.append("# HELP pd_proxy_decode_errors_total Decode failures")
+                lines.append("# TYPE pd_proxy_decode_errors_total counter")
+                for (inst, reason), cnt in sorted(self._decode_errors.items()):
+                    lines.append(f'pd_proxy_decode_errors_total{{decoder="{inst}",reason="{reason}"}} {cnt}')
+            if self._failovers:
+                lines.append("# HELP pd_proxy_failover_attempts_total Node-level failover attempts")
+                lines.append("# TYPE pd_proxy_failover_attempts_total counter")
+                for role, cnt in sorted(self._failovers.items()):
+                    lines.append(f'pd_proxy_failover_attempts_total{{role="{role}"}} {cnt}')
+            lines.append("# HELP pd_proxy_requests_total Total requests handled")
+            lines.append("# TYPE pd_proxy_requests_total counter")
+            lines.append(f"pd_proxy_requests_total {self._requests}")
+            return "\n".join(lines) + "\n"
 
 
 class SharedProxyScheduler:
