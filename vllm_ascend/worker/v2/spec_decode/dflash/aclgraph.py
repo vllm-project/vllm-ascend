@@ -52,6 +52,9 @@ class DFlashAclGraphManager(AscendGraphManagerMixin, DFlashCudaGraphManager):
         # It is set by AscendDFlashSpeculator.init_cudagraph_manager after creation,
         # because upstream's init_cudagraph_manager creates the manager without it.
         self.speculator = speculator
+        self._v2_varlen_physical_k = v2_varlen_physical_k_enabled(vllm_config)
+        if self._v2_varlen_physical_k:
+            extend_capture_descriptors(self)
         # The attention backend keys its per-size graph params by the actual
         # captured token counts (rounded up to decode_query_len when using
         # speculative decoding), so derive them from the capture descriptors
@@ -84,9 +87,13 @@ class DFlashAclGraphManager(AscendGraphManagerMixin, DFlashCudaGraphManager):
         one the installed vLLM expects.
         """
         prepare_kwargs: dict[str, Any] = {"prepare_forward": prepare_forward}
-        with communicator_switch(), model_capture_wrapper(self.speculator, False):
+        with (
+            physical_k_capture_scope(self, forward_fn) as forward_with_runtime_width,
+            communicator_switch(),
+            model_capture_wrapper(self.speculator, False),
+        ):
             super().capture(
-                forward_fn,
+                forward_with_runtime_width,
                 input_buffers,
                 block_tables,
                 attn_groups,
@@ -108,6 +115,7 @@ class DFlashAclGraphManager(AscendGraphManagerMixin, DFlashCudaGraphManager):
         draft_attn_metadatas = self.speculator.build_draft_attn_metadatas(
             desc.num_reqs,
             self.speculator.input_batch.seq_lens_cpu_upper_bound,
+            num_tokens_padded=num_tokens,
         )
         if use_updatable_graph(attn_backend):
             return self._updatable_graph_replay(desc, draft_attn_metadatas)

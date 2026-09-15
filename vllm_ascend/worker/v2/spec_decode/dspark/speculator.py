@@ -62,7 +62,7 @@ from vllm_ascend.worker.v2.spec_decode.pcp_utils import (
 )
 
 
-class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
+class AscendDSparkSpeculator(PhysicalKDSparkMixin, LmheadTPDraftSamplingMixin, DSparkSpeculator):
     _speculator_name = "DSpark"
     context_kv_only = False
     # DSpark samples via compute_draft_logits and never calls sample_draft, so
@@ -86,6 +86,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         self.use_flashmla: bool = False
         self.use_a3_mla_sink: bool = False
         self._init_dcp()
+        initialize_dspark_physical_k(self)
 
     def _init_dcp(self) -> None:
         self.use_dcp = self.attn_vllm_config.parallel_config.decode_context_parallel_size > 1
@@ -288,7 +289,13 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         return seq_lens_cpu, is_prefilling
 
     # Graph capture builds metadata from the padded request shape.
-    def build_draft_attn_metadatas(self, num_reqs_padded, seq_lens_cpu_upper_bound):
+    def build_draft_attn_metadatas(
+        self,
+        num_reqs_padded,
+        seq_lens_cpu_upper_bound,
+        num_tokens_padded=None,
+    ):
+        num_tokens_padded = num_tokens_padded or (num_reqs_padded * self.num_query_per_req)
         assert self.input_batch is not None
         num_reqs = active_draft_request_count(self)
         assert 0 <= num_reqs <= num_reqs_padded, "draft requests exceed graph capacity"
