@@ -1473,6 +1473,11 @@ class NPUModelRunner(GPUModelRunner):
         """Balanced dummy routing for adaptive-verification profiling; EPLB
         steps via ``step_eplb_after`` (#17233). The lmhead TP join lives in the
         ``execute_model`` tail — joining after ``super()._dummy_run`` deadlocks."""
+        from vllm_ascend.worker.v2.spec_decode.physical_k_profile import (
+            physical_k_profile_scope,
+        )
+
+        profile_physical_k = kwargs.pop("profile_physical_k", None)
         skip_ring = bool(kwargs.pop("skip_gdn_state_update", False))
         # An idle DP lockstep forward must keep recording: its experts
         # execute the tokens the other ranks dispatched, and gate-clearing
@@ -1493,6 +1498,7 @@ class NPUModelRunner(GPUModelRunner):
         with (
             # Preserve scheduled query tokens before PIECEWISE graph padding.
             self._preserve_dummy_query_tokens(num_tokens, uniform_decode),
+            physical_k_profile_scope(profile_physical_k),
             skip_ring_state_update(skip_ring),
             load_balance_ctx,
             recording_ctx,
