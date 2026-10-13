@@ -25,6 +25,7 @@ import torch.nn.functional as F
 import torch_npu
 from vllm.triton_utils import HAS_TRITON
 
+from vllm_ascend import envs
 from vllm_ascend.device import utils as device_utils
 from vllm_ascend.device.hardware_profile import (
     DeviceAdaptorFamily,
@@ -53,6 +54,25 @@ if HAS_TRITON:
     from vllm_ascend.ops.triton.rms_norm import triton_q_rms  # noqa: F811
 else:
     triton_q_rms = None  # type: ignore
+
+
+@lru_cache(maxsize=32)
+def _fla_gdn_chunk_indices(cu_seqlens: tuple[int, ...], chunk_size: int) -> tuple[int, ...]:
+    """Build compact sequence/chunk pairs using host metadata only."""
+    return tuple(
+        index
+        for seq_idx, (start, end) in enumerate(zip(cu_seqlens, cu_seqlens[1:]))
+        for chunk_idx in range((end - start + chunk_size - 1) // chunk_size)
+        for index in (seq_idx, chunk_idx)
+    )
+
+
+def _fla_gdn_chunk_metadata(prebuilt_meta):
+    chunk_size = envs.VLLM_ASCEND_FLA_CHUNK_SIZE
+    if chunk_size not in (64, 128):
+        raise ValueError("VLLM_ASCEND_FLA_CHUNK_SIZE must be 64 or 128")
+    cu_seqlens = prebuilt_meta.cu_seqlens_host if prebuilt_meta.keep_meta is None else prebuilt_meta.cu_seqlens_kern
+    return chunk_size, cu_seqlens, _fla_gdn_chunk_indices(cu_seqlens, chunk_size)
 
 
 class BaseDeviceAdaptor:
@@ -1028,6 +1048,9 @@ class BaseDeviceAdaptor:
         fused_fwd,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run the A2/A3 Phase6 FLA NPU GDN prefill kernel."""
+        if q.shape[1] == 0:
+            return torch.empty_like(v), initial_state.clone()
+        chunk_size, cu_seqlens, chunk_indices = _fla_gdn_chunk_metadata(prebuilt_meta)
         # l2norm is done inside the kernel (use_qk_l2norm_in_kernel=True),
         # so the external l2norm_fwd calls are removed.
         head_first_qkv = tuple(x.transpose(1, 2) for x in (q, k, v))
@@ -1043,8 +1066,6 @@ class BaseDeviceAdaptor:
         beta = beta.to(v.dtype).contiguous()
         initial_state = initial_state.contiguous()
 
-        cu_seqlens = prebuilt_meta.cu_seqlens_host
-        chunk_indices = prebuilt_meta.chunk_indices_chunk64_host
         keep_meta = prebuilt_meta.keep_meta
         initial_state_kern = initial_state
         if keep_meta is not None:
@@ -1059,7 +1080,7 @@ class BaseDeviceAdaptor:
             beta,
             initial_state=initial_state_kern,
             output_final_state=True,
-            chunk_size=64,
+            chunk_size=chunk_size,
             cu_seqlens=cu_seqlens,
             chunk_indices=chunk_indices,
             scale=scale,
@@ -1073,7 +1094,7 @@ class BaseDeviceAdaptor:
         )
         if keep_meta is not None:
             full_final_state = initial_state.clone()
-            full_final_state[keep_meta] = final_state
+            full_final_state[keep_meta] = final_state.to(full_final_state.dtype)
             final_state = full_final_state
         return output, final_state
 
@@ -2091,6 +2112,8 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         fused_fwd,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run the A5 arch35 FLA NPU GDN prefill kernel."""
+        if q.shape[1] == 0:
+            return torch.empty_like(v), initial_state.clone()
         use_chunk32 = get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32)
         # Conv1d head-first output is exposed as BSND views by GDN. Recover
         # its contiguous BNSD storage instead of copying all three tensors.
@@ -2114,13 +2137,13 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             cu_seqlens = prebuilt_meta.cu_seqlens_kern
             initial_state_kern = initial_state[keep_meta]
 
-        chunk_size = 32 if use_chunk32 else 64
-        # Both descriptors use compacted sequence IDs and are shared by layers.
-        chunk_indices = (
-            prebuilt_meta.chunk_indices_chunk32_host if use_chunk32 else prebuilt_meta.chunk_indices_chunk64_host
-        )
-        if use_chunk32 and chunk_indices is None:
-            raise ValueError("A5 chunk32 prefill requires prebuilt chunk32 metadata")
+        if use_chunk32:
+            chunk_size = 32
+            chunk_indices = prebuilt_meta.chunk_indices_chunk32_host
+            if chunk_indices is None:
+                raise ValueError("A5 chunk32 prefill requires prebuilt chunk32 metadata")
+        else:
+            chunk_size, cu_seqlens, chunk_indices = _fla_gdn_chunk_metadata(prebuilt_meta)
         # Preserve the existing chunk64 contract, including preprocessed beta.
         use_exp2 = not use_chunk32
         disable_recompute = not use_chunk32
@@ -2146,7 +2169,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         )
         if keep_meta is not None:
             full_final_state = initial_state.clone()
-            full_final_state[keep_meta] = final_state
+            full_final_state[keep_meta] = final_state.to(full_final_state.dtype)
             final_state = full_final_state
         return output, final_state
 
