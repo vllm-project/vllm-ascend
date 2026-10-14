@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import sys
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
@@ -49,6 +49,7 @@ def test_fla_supports_host_only_metadata(fused_available):
             return_value=get_hardware_profile(AscendDeviceType.A5),
         ),
         patch("importlib.metadata.version", side_effect=AssertionError("FLA version must not be queried")),
+        patch("vllm_ascend.attention.gdn.get_ascend_config", return_value=SimpleNamespace(enable_fla_gdn=True)),
         patch.object(AscendGatedDeltaNetAttention, "_probe_fused_chunk", return_value=fused_available),
     ):
         assert AscendGatedDeltaNetAttention._supports_host_metadata_prefill() is True

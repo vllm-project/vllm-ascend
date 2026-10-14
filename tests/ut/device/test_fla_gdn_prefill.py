@@ -30,6 +30,7 @@ kernel, verifying the optimized parameter contract:
 from types import SimpleNamespace
 from typing import Any
 from unittest import TestCase, main
+from unittest.mock import patch
 
 import torch
 import vllm  # noqa: F401 - Initialize vLLM before Ascend adaptors.
@@ -73,6 +74,11 @@ def make_state(slots=STATE_SLOTS, dtype=torch.bfloat16, fill=5.0):
 
 class TestFlaGdnPrefillAdaptor(TestCase):
     """Verify BaseDeviceAdaptor.fla_gdn_prefill forwards the kernel contract."""
+
+    def setUp(self):
+        config = patch("vllm_ascend.device.device_op.get_ascend_config", return_value=SimpleNamespace(fla_chunk_size=64))
+        config.start()
+        self.addCleanup(config.stop)
 
     # ------------------------------------------------------------------ #
     # 1. Kernel contract: all parameters match the A2/A3 optimized path.  #
