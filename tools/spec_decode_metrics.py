@@ -127,7 +127,15 @@ def measure_acceptance_rate(
     num_speculative_tokens: int,
     baseline: Baseline,
 ) -> tuple[float, list[float]]:
-    """Fetch final metrics, subtract baseline, return (pos0_rate, all_rates)."""
+    """Fetch final metrics, subtract baseline, return (pos0_rate, all_rates).
+
+    Baselines with a different position-vector length and counter snapshots that
+    decrease (for example, after a server restart) are incomparable: reject them
+    with ValueError and capture a fresh baseline before measuring acceptance.
+    """
+    for baseline_endpoint in baseline.endpoints:
+        if len(baseline_endpoint.accepted_per_pos) != num_speculative_tokens:
+            raise ValueError("baseline acceptance position count must match num_speculative_tokens")
     endpoints = _snapshot_endpoints(server, num_speculative_tokens)
     base_by_endpoint = {snapshot.endpoint: snapshot for snapshot in baseline.endpoints}
     final_names = {snapshot.endpoint for snapshot in endpoints}
@@ -148,6 +156,8 @@ def measure_acceptance_rate(
                 value -= base.accepted_per_pos[position]
             num_accepted_tokens_per_pos[position] += value
             accepted_delta.append(value)
+        if draft_delta < 0 or any(value < 0 for value in accepted_delta):
+            raise ValueError("speculative counters decreased; capture a new baseline before measuring acceptance")
         logger.info(
             "spec-decode endpoint delta: %s drafts=%s accepted_per_pos=%s requests=%s",
             snapshot.endpoint,
