@@ -207,6 +207,7 @@ class TestUtils(TestBase):
         """A CPU-only torch build has no ``torch.version.cann`` attribute at all.
         ``find_hccl_library`` must raise the friendly ValueError rather than an
         ``AttributeError`` from the bare ``torch.version.cann`` access."""
+
         # Patch torch.version with a spec that exposes no attributes, so accessing
         # ``torch.version.cann`` raises AttributeError as on a CPU-only build. Using
         # mock.patch avoids reassigning the global torch.version (which can leak into
