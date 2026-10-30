@@ -136,6 +136,7 @@ class NPUPlatform(Platform):
         "inkling2",
         "modelopt_mxfp8",
         "mxfp8",
+        "online",
     ]
 
     @classmethod
@@ -477,6 +478,7 @@ class NPUPlatform(Platform):
                 AscendFp8Config,
                 AscendModelOptMxFp8Config,
                 AscendModelSlimConfig,
+                AscendOnlineQuantizationConfig,
             )
         else:
             from vllm_ascend._310p.quantization import AscendModelSlimConfig310  # noqa: F401

@@ -146,6 +146,8 @@ class HardwareCapability(Enum):
     FUSED_CATEGORICAL_SAMPLING = auto()
     # Use npu_rotary_mul with adjacent pairs (rotary_mode="interleave").
     FUSED_ROTARY_MUL_INTERLEAVE = auto()
+    # The fused dequant-SwiGLU-quant V2 operator rejects a zero clamp limit (EZ0026).
+    FUSED_SWIGLU_REQUIRES_POSITIVE_CLAMP = auto()
     # Pass ``glu_alpha`` and ``glu_bias`` to the fused dequant-SwiGLU-quant operator.
     FUSED_SWIGLU_TUNING_ARGS = auto()
     # Select the compatibility GatedDeltaNet core and state-dtype implementation.
@@ -625,6 +627,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.HISPARSE_URMA_PREFETCH,
                     HardwareCapability.INDEXER_QUANT_CACHE,
                     HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
+                    HardwareCapability.FUSED_SWIGLU_REQUIRES_POSITIVE_CLAMP,
                     HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION,
                     HardwareCapability.GRAPH_MULS_ADD_FUSION,
                     HardwareCapability.GRAPH_NORM_QUANT_FUSION,
