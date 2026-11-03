@@ -22,7 +22,6 @@ import math
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any, TypeAlias, cast
 
@@ -56,18 +55,17 @@ from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolTailSpec, get_
 from vllm_ascend.ops.rotary_embedding import AscendRotaryEmbedding
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.xlite.utils import (
-    _DUMMY_TENSOR,
+    DeqReplay,
+    MatmulSlot,
     WeightGetterConfig,
+    WeightTransforms,
     XModel,
     XModelConfig,
     _TensorRepr,
-    as_cache_tuple,
     get_dotted_attr,
+    get_layer_attrs,
     get_layer_weights,
-    has_real_tensor,
-    is_dummy_tensor,
-    set_dummy_tensor,
-    transform_weights,
+    get_sliced_weights,
 )
 
 if TYPE_CHECKING:
@@ -164,6 +162,7 @@ class XliteModelBase(ABC):
 
         self.xlite_config = XModelConfig()
         self.xlite_model = XModel()
+        self._deq_replay: list[DeqReplay] = []
         self._build_model_config()
         self._build_model()
         self.xlite_model.init(self.xlite_config, torch.distributed.get_rank())
@@ -287,9 +286,13 @@ class XliteModelBase(ABC):
     def probe_nz(cls, tensors: Sequence[torch.Tensor] | None) -> bool:
         """Whether a bound per-layer slot is NZ, sampled from its first real entry.
 
-        Masked-out layers hold the 1-D `_DUMMY_TENSOR` placeholder, so the leading entry is not
+        Masked-out layers hold the 1-D dummy placeholder, so the leading entry is not
         necessarily a weight; the format check must skip those.
         """
+        logger.warning_once(
+            "xlite: probe_nz is deprecated and will be removed once the required xlite reaches "
+            "0.3.0; the backend auto-detects NZ weights since 0.2.0rc5."
+        )
         if not tensors:
             return False
         first_real = next((t for t in tensors if t.ndim >= 2), None)
@@ -309,30 +312,14 @@ class XliteModelBase(ABC):
             return True
         if not isinstance(tensors, (list, tuple)):
             tensors = [tensors]
-        tensors = [t for t in tensors if not is_dummy_tensor(t)]
+        tensors = [t for t in tensors if not WeightTransforms.is_dummy(t)]
         if len(tensors) == 0:
             return True
         return all(torch.allclose(t, t.new_zeros(1)) for t in tensors)
 
-    @staticmethod
-    def _transform_deq_scale(deq_scale: torch.Tensor) -> torch.Tensor:
-        """Repack a dequantization scale into the fixpipe hardware's expected format.
-
-        Data is stored in ``uint64_t``: the upper 32 bits are 0 and the lower 32 bits hold an FP32 value whose lower 10
-        bits are not involved in computation, making the effective data format TF32.
-
-        Args:
-            deq_scale (torch.Tensor): The original dequantization scale tensor.
-
-        Returns:
-            torch.Tensor: The repacked scale tensor for fixpipe computation.
-        """
-        if deq_scale.dtype == torch.int64:
-            return deq_scale
-        deq_scale_fp32 = deq_scale.to(torch.float32)
-        scale = deq_scale_fp32.new_zeros(deq_scale.shape[0] * 2)
-        scale[0::2] = deq_scale_fp32[0::1]
-        return scale
+    def _xlite_eplb_refresh(self) -> None:
+        """Replay the recorded deq packs after EPLB updated the migrated sources in place."""
+        WeightTransforms.replay(self._deq_replay)
 
     @property
     def hf_text_config(self) -> PretrainedConfig:
@@ -390,16 +377,10 @@ class StandardXliteModel(XliteModelBase):
     _quant_attn_probe_slot: str = "mha_qkv"
     """Slot probed for the quantized full-attention weight layout (MLA adapters probe mla_qkv_a)."""
 
-    @dataclass(frozen=True)
-    class _MatmulSlot:
-        """One matmul binding: source path plus its row/dtype/quant contract."""
-
-        xlite: str
-        source: str
-        row_window: tuple[int, int] | None = None
-        row_repack: Callable[[torch.Tensor], torch.Tensor] | None = None
-        weight_dtype: torch.dtype | None = None
-        allow_quant: bool = True
+    def _re_names(self, attr: str, *suffixes: str) -> tuple[str, ...]:
+        """Routed-expert weight-name candidates; the per-expert ``*_list`` clones are the EPLB fallback."""
+        re_prefix = f"{self._decoder_layer_mlp_module}.experts.routed_experts"
+        return (*(f"{re_prefix}.{attr}{s}" for s in suffixes or ("", "_list")),)
 
     def _build_model_config(self) -> None:
         xlite_config, vllm_config, hf_config = self.xlite_config, self.vllm_config, self.hf_text_config
@@ -538,20 +519,54 @@ class StandardXliteModel(XliteModelBase):
         xlite_model.se_gate = get_layer_weights(layers, f"{mlp_prefix}.shared_expert_gate.weight")
         re_prefix = f"{mlp_prefix}.experts.routed_experts"
         re_kwargs: WeightGetterConfig = {"secondary_flattening": f"{re_prefix}.local_num_experts"}
-        xlite_model.re_up_gate = get_layer_weights(layers, f"{re_prefix}.w13_weight", **re_kwargs)
-        xlite_model.re_down = get_layer_weights(layers, f"{re_prefix}.w2_weight", **re_kwargs)
+        # EPLB/CANN mega-moe replace the packed expert tensors with per-expert `*_list` clones the
+        # rebalance loop migrates in place; int4 list entries re-view int32 zero-copy to stay live.
+        xlite_model.re_up_gate_scale_bias = get_layer_weights(layers, *self._re_names("w13_scale_bias"), **re_kwargs)
+        xlite_model.re_down_scale_bias = get_layer_weights(layers, *self._re_names("w2_scale_bias"), **re_kwargs)
+        is_int4_packed = bool(xlite_model.re_up_gate_scale_bias)
+        re_kwargs["post_processor"] = lambda w: w.view(torch.int32) if is_int4_packed and w.dtype == torch.int8 else w
+        xlite_model.re_up_gate = get_layer_weights(layers, *self._re_names("w13_weight"), **re_kwargs)
+        xlite_model.re_down = get_layer_weights(layers, *self._re_names("w2_weight"), **re_kwargs)
         xlite_config.experts_weight_nz = self.probe_nz(xlite_model.re_up_gate)
+        self._bind_eplb(layers, re_prefix)
+
+    def _bind_eplb(self, layers: Sequence[nn.Module], re_prefix: str) -> None:
+        """Bind the upstream EPLB state (MRV2, ``--enable-eplb``) zero-copy across rebalances."""
+        xlite_config, xlite_model = self.xlite_config, self.xlite_model
+        routed_layers = get_layer_attrs(layers, re_prefix)
+        if not (moe_configs := get_layer_attrs(routed_layers, "moe_config")):
+            return
+        xlite_config.num_redundant_experts = moe_configs[0].num_experts - moe_configs[0].num_logical_experts
+        states = get_layer_attrs(routed_layers, "router.eplb_state")
+        tables = [t for s in states if (t := s.expert_replica_routing_table) is not None]
+        loads = [v for s in states if (v := s.expert_load_view) is not None]
+        flags = get_layer_attrs(states, "should_record_tensor")
+        if not tables and not loads:
+            return
+        if not all(
+            hasattr(xlite_model, attr) for attr in ("expert_replica_routing_table", "expert_load", "record_expert_load")
+        ):
+            raise ValueError("xlite: the linked xlite backend predates the EPLB binding contract")
+        xlite_model.expert_replica_routing_table = tables
+        xlite_model.expert_load = loads
+        if flags:
+            flag = flags[0]
+            if flag.dtype == torch.bool:  # vLLM #37234: int8 shares the bool byte storage, re-view zero-copy
+                flag = flag.view(torch.int8)
+            xlite_model.record_expert_load = flag.reshape(1)
+        logger.info_once("xlite: EPLB active (%d redundant experts)", xlite_config.num_redundant_experts)
 
     def _bind_expert_scales(self, layers: Sequence[nn.Module]) -> None:
-        """W8A8 deq-scale tables for the routed experts (quantized adapters)."""
-        re_prefix = f"{self._decoder_layer_mlp_module}.experts.routed_experts"
-        re_kwargs: WeightGetterConfig = {"secondary_flattening": f"{re_prefix}.local_num_experts"}
+        """Deq-scale tables for the routed experts (quantized adapters)."""
+        re_kwargs: WeightGetterConfig = {
+            "secondary_flattening": f"{self._decoder_layer_mlp_module}.experts.routed_experts.local_num_experts",
+            "post_processor": partial(WeightTransforms.deq_scale, registry=self._deq_replay),
+        }
         xlite_model = self.xlite_model
-        xlite_model.re_up_gate_scale_bias = get_layer_weights(layers, f"{re_prefix}.w13_scale_bias", **re_kwargs)
-        xlite_model.re_down_scale_bias = get_layer_weights(layers, f"{re_prefix}.w2_scale_bias", **re_kwargs)
-        re_kwargs["post_processor"] = self._transform_deq_scale
-        xlite_model.re_up_gate_scale = get_layer_weights(layers, f"{re_prefix}.w13_weight_scale", **re_kwargs)
-        xlite_model.re_down_scale = get_layer_weights(layers, f"{re_prefix}.w2_weight_scale", **re_kwargs)
+        xlite_model.re_up_gate_scale = get_layer_weights(
+            layers, *self._re_names("w13_weight_scale", "", "_fp32_list", "_list"), **re_kwargs
+        )
+        xlite_model.re_down_scale = get_layer_weights(layers, *self._re_names("w2_weight_scale"), **re_kwargs)
 
     def _bind_quant_scales(self, layers: Sequence[nn.Module]) -> None:
         """Quant flags plus routed-expert deq-scale tables (quantized adapters)."""
@@ -575,45 +590,19 @@ class StandardXliteModel(XliteModelBase):
         self.init_matmul_weights(layers, "mha_qkv", "self_attn.qkv_proj", mask=mask, row_repack=row_repack)
         self.init_matmul_weights(layers, "attn_out", "self_attn.o_proj", mask=mask)
         # With a mask, list length no longer means "exists" — probe for real tensors.
-        with xlite_model.condition(has_real_tensor):
-            xlite_model.mha_q_norm = get_layer_weights(
-                layers, "self_attn.q_norm.weight", mask=mask, post_processor=self._apply_norm
-            )
-            xlite_model.mha_k_norm = get_layer_weights(
-                layers, "self_attn.k_norm.weight", mask=mask, post_processor=self._apply_norm
-            )
-            xlite_config.qk_norm = has_real_tensor(xlite_model.mha_q_norm) and has_real_tensor(xlite_model.mha_k_norm)
+        norm_kwargs: WeightGetterConfig = {"mask": mask, "post_processor": self._apply_norm}
+        with xlite_model.condition(WeightTransforms.has_real):
+            xlite_model.mha_q_norm = get_layer_weights(layers, "self_attn.q_norm.weight", **norm_kwargs)
+            xlite_model.mha_k_norm = get_layer_weights(layers, "self_attn.k_norm.weight", **norm_kwargs)
+            xlite_config.qk_norm = WeightTransforms.has_real(xlite_model.mha_q_norm, xlite_model.mha_k_norm)
         with xlite_model.condition(lambda tensors: not self.all_tensors_zero(tensors)):
             xlite_model.mha_qkv_bias = get_layer_weights(
                 layers, "self_attn.qkv_proj.bias", mask=mask, post_processor=row_repack
             )
-            xlite_config.qkv_bias = has_real_tensor(xlite_model.mha_qkv_bias)
+            xlite_config.qkv_bias = WeightTransforms.has_real(xlite_model.mha_qkv_bias)
             if xlite_config.qk_norm:
                 xlite_model.mha_q_norm_bias = get_layer_weights(layers, "self_attn.q_norm.bias", mask=mask)
                 xlite_model.mha_k_norm_bias = get_layer_weights(layers, "self_attn.k_norm.bias", mask=mask)
-
-    def _ensure_nd(self, tensor: torch.Tensor) -> torch.Tensor:
-        """Return ``tensor`` in ND layout (row ops on FRACTAL_NZ tensors would corrupt data)."""
-        if torch_npu.get_npu_format(tensor) == torch_npu.Format.FRACTAL_NZ:  # type: ignore[attr-defined]
-            return torch_npu.npu_format_cast(tensor, torch_npu.Format.ND)  # type: ignore[attr-defined]
-        return tensor
-
-    def _slot_transform(self, slot: _MatmulSlot, tensor: torch.Tensor) -> torch.Tensor:
-        """Apply the slot's row contract to one real weight/side tensor."""
-        if tensor.ndim == 0 or tensor.numel() == 0:
-            return tensor
-        if slot.row_window is not None:
-            start, length = slot.row_window
-            tensor = self._ensure_nd(tensor)[start : start + length].contiguous()
-        if slot.row_repack is not None:
-            tensor = slot.row_repack(tensor)
-        if slot.weight_dtype is not None:
-            tensor = self._ensure_nd(tensor).to(slot.weight_dtype)
-        return tensor
-
-    def _slot_deq_transform(self, slot: _MatmulSlot, tensor: torch.Tensor) -> torch.Tensor:
-        """Slot row contract followed by the fixpipe repack, for deq_scale-like side tensors."""
-        return self._transform_deq_scale(self._slot_transform(slot, tensor))
 
     def init_matmul_weights(
         self,
@@ -630,7 +619,7 @@ class StandardXliteModel(XliteModelBase):
     ) -> None:
         """Bind one matmul slot: main weight plus quant side tensors when the model is quantized."""
         quantized = self.quantization if quantized is None else quantized
-        slot = self._MatmulSlot(
+        slot = MatmulSlot(
             xlite_prefix,
             model_prefix,
             row_window=row_window,
@@ -639,8 +628,9 @@ class StandardXliteModel(XliteModelBase):
             allow_quant=allow_quant,
         )
         source = slot.source
-        row_contract = partial(self._slot_transform, slot)
-        deq_contract = partial(self._slot_deq_transform, slot)
+        # Dense slots never migrate under EPLB — their deq packs are not registered for replay.
+        row_contract = partial(WeightTransforms.slot_contract, slot)
+        deq_contract = partial(WeightTransforms.slot_contract, slot, deq=True)
         setattr(
             self.xlite_model,
             slot.xlite,
@@ -649,18 +639,22 @@ class StandardXliteModel(XliteModelBase):
         if not quantized:
             return
 
-        # DSA's indexer has shared layers (no own weights), so `mask` pads them with `_DUMMY_TENSOR`; the list is
-        # thus never empty and a naive `len() > 0` check would misclassify dynamic-quant matmuls as static. Static
-        # quant is when `aclnn_input_scale_reciprocal` exists and at least one entry is a real (non-dummy) tensor.
+        # DSA's indexer has shared layers (no own weights), so `mask` pads them with the dummy placeholder; the
+        # list is thus never empty and a naive `len() > 0` check would misclassify dynamic-quant matmuls as static.
+        # Static quant is when `aclnn_input_scale_reciprocal` exists and at least one entry is a real tensor.
         input_scale = get_layer_weights(layers, f"{source}.aclnn_input_scale_reciprocal", mask=mask)
         if not slot.allow_quant:
             scale_path = f"{source}.weight_scale"
-            scales = input_scale if has_real_tensor(input_scale) else get_layer_weights(layers, scale_path, mask=mask)
-            if has_real_tensor(scales):
+            scales = (
+                input_scale
+                if WeightTransforms.has_real(input_scale)
+                else get_layer_weights(layers, scale_path, mask=mask)
+            )
+            if WeightTransforms.has_real(scales):
                 raise ValueError(
                     f"xlite: {source} is quantized in this checkpoint, but only native-dtype weights are supported"
                 )
-        static = has_real_tensor(input_scale)
+        static = WeightTransforms.has_real(input_scale)
         if static:
             setattr(self.xlite_model, f"{slot.xlite}_input_scale", input_scale)
             setattr(
@@ -693,7 +687,7 @@ class StandardXliteModel(XliteModelBase):
                     f"xlite: layer {layer} has {len(entries)} cache entries ({', '.join(entries)}), "
                     "expected one attention entry"
                 )
-            result.append(as_cache_tuple(next(iter(entries.values()))))
+            result.append(WeightTransforms.as_tuple(*entries.values()))  # exactly one, checked above
         return result
 
     def _resolve_aux_layer_ids(self) -> list[int]:
@@ -705,12 +699,11 @@ class StandardXliteModel(XliteModelBase):
         if not layers:
             model = self.npu_runner.model
             get_default_layers = getattr(model, "get_eagle3_default_aux_hidden_state_layers", None)
-            if get_default_layers is None:
+            if not callable(get_default_layers) or not (layers := get_default_layers()):
                 raise RuntimeError(
                     f"{type(model).__name__} provides no aux hidden-state layers; set "
                     "eagle_aux_hidden_state_layer_ids in the speculative config."
                 )
-            layers = get_default_layers()
         # sorted(set(...)): parity with the native `set_aux_hidden_state_layers`,
         # which feeds the drafter ascending, deduplicated layer ids.
         return sorted(set(layers))
@@ -879,7 +872,7 @@ class HybridXliteBase(StandardXliteModel):
 
     def _make_full_layer_cache(self, layer: int, entries: Sequence[Any]) -> tuple[torch.Tensor, ...]:
         """One full-attention layer's cache tuple; Glm5Next overrides for its sparse-MLA family."""
-        return as_cache_tuple(entries[0])
+        return WeightTransforms.as_tuple(entries[0])
 
     def _make_kda_layer_cache(self, layer: int, entries: Sequence[Any]) -> tuple[torch.Tensor, ...]:
         """Build the linear-attention (KDA/GDN) state tuple for one layer (adapter-specific)."""
@@ -1031,7 +1024,7 @@ class Qwen35XliteModel(HybridXliteBase):
             """Repack ``[q|gate interleaved, k, v]`` rows; also used for 1-D quant side tensors."""
             if w.numel() == 0 or not xlite_config.attn_output_gate:
                 return w  # native [Q|K|V] is already the C++ layout.
-            w = self._ensure_nd(w)  # split/reshape/cat need the ND row-major view
+            w = WeightTransforms.ensure_nd(w)  # split/reshape/cat need the ND row-major view
             rows = w.shape[0]
             # Derive the local q rows from the tensor itself so a global/local q_size mismatch
             # cannot silently skip the repack.
@@ -1212,13 +1205,13 @@ class DeepseekV32XliteModel(DeepseekV3XliteModel):
             attn = next((c for name, c in entries.items() if _INDEXER_CACHE_TAG not in name), None)
             if attn is None:
                 raise ValueError(f"xlite: no attention cache registered for layer {layer}")
-            index = _DUMMY_TENSOR
+            index = WeightTransforms.dummy
             if index_mask[layer]:
                 indexer = next((c for name, c in entries.items() if _INDEXER_CACHE_TAG in name), None)
                 if indexer is None:
                     raise ValueError(f"xlite: no index_k_cache registered for full-indexer layer {layer}")
-                index = as_cache_tuple(indexer)[0]
-            result.append((*as_cache_tuple(attn), index))
+                index = WeightTransforms.as_tuple(indexer)[0]
+            result.append((*WeightTransforms.as_tuple(attn), index))
         return result
 
 
@@ -1354,34 +1347,14 @@ class Glm5NextXliteModel(HybridXliteBase, DeepseekV32XliteModel):
         for slot, path in slots.items():
             setattr(self.xlite_model, slot, get_layer_weights(layers, path, mask=mask, post_processor=post))
 
-    def get_sliced_weights(
-        self,
-        layers: Sequence[nn.Module],
-        source: str,
-        mask: Sequence[bool] | None,
-        slices: Mapping[str, tuple[int, int]],
-        post: Callable[[torch.Tensor], torch.Tensor] | None = None,
-    ) -> dict[str, list[torch.Tensor]]:
-        """Split one plain fused source into per-slot row windows in one layer walk; apply ``post`` to real slices."""
-        fused = get_layer_weights(layers, source, mask=mask)
-
-        def _slice(t: torch.Tensor, start: int, length: int) -> torch.Tensor:
-            t = self._ensure_nd(t)[start : start + length].contiguous()
-            return post(t) if post is not None else t
-
-        return {
-            slot: transform_weights(fused, partial(_slice, start=start, length=length))
-            for slot, (start, length) in slices.items()
-        }
-
     def _bind_kda_layer_weights(self, layers: Sequence[nn.Module], kda_mask: Sequence[bool]) -> None:
         """KDA (BF16) fused projection shards, conv/gate params and output projection."""
         xlite_model = self.xlite_model
         hf_config = self.hf_text_config
         tp_size = self.xlite_config.def_tp_size
         # Fused in_proj_qkvbfg_a row shards: [q, k, v (proj each), b (heads), f_a, g_a (head_dim,
-        # replicated)]. Extract once and shard per slot — the 2D row slice must no-op on the 1D
-        # _DUMMY_TENSOR for masked-out layers.
+        # replicated)], sharded per slot — the 2D row slice must no-op on the 1D
+        # dummy placeholder for masked-out layers.
         proj = hf_config.linear_head_dim * hf_config.linear_num_heads
         lp = proj // tp_size  # local projection (q/k/v per rank)
         lh = hf_config.linear_num_heads // tp_size  # local heads (b per rank)
@@ -1394,9 +1367,7 @@ class Glm5NextXliteModel(HybridXliteBase, DeepseekV32XliteModel):
             "linear_in_proj_f_a": (3 * lp + lh, hd),
             "linear_in_proj_g_a": (3 * lp + lh + hd, hd),
         }
-        for slot, weights in self.get_sliced_weights(
-            layers, "self_attn.in_proj_qkvbfg_a.weight", kda_mask, slices
-        ).items():
+        for slot, weights in get_sliced_weights(layers, "self_attn.in_proj_qkvbfg_a.weight", kda_mask, slices).items():
             setattr(xlite_model, slot, weights)
         for xlite_prefix, source in (
             ("linear_f_b_proj", "self_attn.f_b_proj"),
@@ -1412,7 +1383,7 @@ class Glm5NextXliteModel(HybridXliteBase, DeepseekV32XliteModel):
             "linear_k_conv1d": (lp, lp),
             "linear_v_conv1d": (2 * lp, lp),
         }
-        fused_conv = self.get_sliced_weights(
+        fused_conv = get_sliced_weights(
             layers,
             "self_attn.conv1d.weight",
             kda_mask,
@@ -1450,7 +1421,7 @@ class Glm5NextXliteModel(HybridXliteBase, DeepseekV32XliteModel):
             "index_wk": (0, idx_hd),
             "index_weights_proj": (idx_hd, self.hf_text_config.index_n_heads),
         }
-        for slot, weights in self.get_sliced_weights(
+        for slot, weights in get_sliced_weights(
             layers,
             "self_attn.indexer.wk_weights_proj.weight",
             mla_mask,
@@ -1633,7 +1604,7 @@ class XliteWrapper:
         self.data_parallel_size = vllm_config.parallel_config.data_parallel_size
         self._is_dummy_batch: bool = False
 
-        set_dummy_tensor(torch.empty(1, device=device, dtype=vllm_config.model_config.dtype))
+        WeightTransforms.set_dummy(torch.empty(1, device=device, dtype=vllm_config.model_config.dtype))
         self.adapter_xlite_model = get_adapter_xlite_model(npu_runner, vllm_config)  # python adapter instance
         self.xlite_model = self.adapter_xlite_model.xlite_model  # xlite C++ model instance
         self.freq_cis = self.adapter_xlite_model.rope_cossin_cache
