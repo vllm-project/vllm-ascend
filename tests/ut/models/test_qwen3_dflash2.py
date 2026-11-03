@@ -38,6 +38,15 @@ def test_dflash_context_kv_keeps_per_layer_k_norm():
     assert set(cls.context_kv_modules(model)) == {model.hidden_norm, *norms}
 
 
+def test_lilicorr_skips_head_compilation():
+    from vllm.compilation.decorators import IGNORE_COMPILE_KEY
+
+    lilicorr = pytest.importorskip("vllm.model_executor.models.lilicorr")
+    from vllm_ascend.patch.worker import patch_qwen3_dflash  # noqa: F401
+
+    assert getattr(lilicorr.LiLiCorrHead, IGNORE_COMPILE_KEY, False)
+
+
 @pytest.fixture
 def build_mla_layer(monkeypatch):
     speculative_config: Any = SimpleNamespace(

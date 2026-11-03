@@ -386,7 +386,22 @@ Use a matching `LiLiCorrDraftModel` checkpoint and set `K` at or below the
 trained block size minus one. Both plain and convolutional checkpoints support
 greedy and probabilistic drafting with standard TP.
 
-Set `"enforce_eager": true` in `speculative_config`.
+For full decode ACL graphs, enable full decode capture on the target and set
+`"enforce_eager": false` in `speculative_config`. The draft runs eagerly when
+its attention backend cannot capture uniform decode batches. The LiLiCorr
+scoring head skips Dynamo compilation on Ascend because SDPA can specialize
+the batch dimension. Full decode ACL graphs still capture the scoring
+operations for each request bucket. To compare latency and acceptance on
+the same workload, toggle only the nested `enforce_eager` setting.
+
+```shell
+vllm serve Qwen/Qwen3.8-27B \
+  --tensor-parallel-size 2 \
+  --max-model-len 4096 \
+  --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+  --speculative-config '{"method":"dflash","model":"niannianxu/Qwen3.8-27B-LiLiCorr-block8-epoch0","num_speculative_tokens":7,"enforce_eager":false}'
+```
+
 Fine-grained embedding or LM-head TP and PCP vocabulary sharding are
 unsupported. Quantized draft weights require an Ascend-supported format.
 
