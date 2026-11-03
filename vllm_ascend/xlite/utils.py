@@ -16,10 +16,12 @@
 """Utility functions for xlite."""
 
 import threading
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
+from functools import partial
 from logging import Logger
-from typing import Any, Literal, TypedDict, cast
+from typing import Any, ClassVar, Final, Literal, NamedTuple, TypedDict, cast
 
 import torch
 import torch.nn as nn
@@ -27,60 +29,125 @@ import torch_npu
 from vllm.logger import logger
 from xlite._C import Model, ModelConfig
 
-_MISSING = object()
+_MISSING: Final = object()
 """Unique sentinel for missing attributes in this module."""
-_DUMMY_TENSOR = torch.empty(0)
-"""Current placeholder substituted for missing or masked tensors."""
-_DUMMY_ATTR = "_xlite_dummy"
-"""Attribute set on dummy placeholders so they remain identifiable after rebinding."""
-setattr(_DUMMY_TENSOR, _DUMMY_ATTR, True)
 
 
-def set_dummy_tensor(tensor: torch.Tensor) -> None:
-    """Rebind the module-level placeholder and tag the new tensor.
-
-    Consumers that resolve :data:`_DUMMY_TENSOR` through this module's globals see the new value. Tagging the object
-    keeps previously issued placeholders recognisable as dummy tensors after later rebinds.
-
-    Args:
-        tensor (torch.Tensor): The new placeholder tensor, typically allocated on the target device and in the model
-            dtype.
-    """
-    global _DUMMY_TENSOR
-    _DUMMY_TENSOR = tensor
-    setattr(tensor, _DUMMY_ATTR, True)
+class DummyTensor(torch.Tensor):
+    """Placeholder substituted for missing or masked weights; the type itself is the marker."""
 
 
-def is_dummy_tensor(tensor: torch.Tensor) -> bool:
-    """Check whether ``tensor`` is a dummy placeholder.
+class DeqReplay(NamedTuple):
+    """A recorded deq-scale pack: (pack fn, migrated source, packed buffer)."""
 
-    A tensor is dummy when it is empty (``numel() == 0``) or was tagged by :func:`set_dummy_tensor`. The object marker
-    survives later rebinds of the module-level :data:`_DUMMY_TENSOR`.
-
-    Args:
-        tensor (torch.Tensor): The tensor to test.
-
-    Returns:
-        bool: True if ``tensor`` is a dummy placeholder.
-    """
-    return tensor.numel() == 0 or bool(getattr(tensor, _DUMMY_ATTR, False))
+    fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
+    scale: torch.Tensor
+    dst: torch.Tensor
 
 
-def has_real_tensor(tensors: Sequence[torch.Tensor]) -> bool:
-    """Check whether any tensor in the sequence is a real (non-dummy) tensor."""
-    return any(not is_dummy_tensor(t) for t in tensors)
+@dataclass(frozen=True)
+class MatmulSlot:
+    """One matmul binding: source path plus its row/dtype/quant contract."""
+
+    xlite: str
+    source: str
+    row_window: tuple[int, int] | None = None
+    row_repack: Callable[[torch.Tensor], torch.Tensor] | None = None
+    weight_dtype: torch.dtype | None = None
+    allow_quant: bool = True
 
 
-def as_cache_tuple(cache: Any) -> tuple[Any, ...]:
-    """One runner cache entry as a tuple of its component tensors."""
-    return tuple(cache) if isinstance(cache, (list, tuple)) else (cache,)
+class WeightTransforms:
+    """Tensor transforms applied when binding weights into the xlite model."""
 
+    dummy: ClassVar[torch.Tensor] = torch.empty(0).as_subclass(DummyTensor)
+    """Current placeholder substituted for missing or masked tensors."""
 
-def transform_weights(
-    tensors: Sequence[torch.Tensor], transform: Callable[[torch.Tensor], torch.Tensor]
-) -> list[torch.Tensor]:
-    """Apply ``transform`` to real weights while preserving dummy placeholders."""
-    return [tensor if is_dummy_tensor(tensor) else transform(tensor) for tensor in tensors]
+    @classmethod
+    def set_dummy(cls, tensor: torch.Tensor) -> None:
+        """Rebind the placeholder, typically onto the target device in the model dtype."""
+        cls.dummy = tensor.as_subclass(DummyTensor)
+
+    @staticmethod
+    def is_dummy(tensor: torch.Tensor) -> bool:
+        """True for the placeholder (by type) or any empty tensor."""
+        return tensor.numel() == 0 or isinstance(tensor, DummyTensor)
+
+    @staticmethod
+    def has_real(*tensor_lists: Sequence[torch.Tensor], op: Callable[[Iterable[bool]], bool] = all) -> bool:
+        """True when ``op`` holds over the lists that each contain a real (non-dummy) tensor."""
+        return op(any(not WeightTransforms.is_dummy(t) for t in tensors) for tensors in tensor_lists)
+
+    @staticmethod
+    def transform(tensors: Sequence[torch.Tensor], fn: Callable[[torch.Tensor], torch.Tensor]) -> list[torch.Tensor]:
+        """Apply ``fn`` to real tensors while preserving placeholders."""
+        return [t if WeightTransforms.is_dummy(t) else fn(t) for t in tensors]
+
+    @staticmethod
+    def as_tuple(
+        obj: Any,
+        /,
+        *,
+        target_type: type | tuple[type, ...] = torch.Tensor,
+        raises: bool = True,
+    ) -> tuple[Any, ...]:
+        """Normalize ``obj`` into a tuple: a ``target_type`` instance wraps, an iterable converts,
+        anything else raises unless ``raises=False`` wraps it as-is.
+        """
+        if isinstance(obj, target_type):
+            return (obj,)
+        if isinstance(obj, Iterable):  # checked second: tensors are iterable too
+            return tuple(obj)
+        if raises:
+            raise TypeError(f"expected a {target_type} or an iterable of them, got {type(obj).__name__}")
+        return (obj,)
+
+    @staticmethod
+    def ensure_nd(tensor: torch.Tensor) -> torch.Tensor:
+        """ND view of ``tensor`` — row ops on FRACTAL_NZ tensors would corrupt data."""
+        if torch_npu.get_npu_format(tensor) == torch_npu.Format.FRACTAL_NZ:
+            return torch_npu.npu_format_cast(tensor, torch_npu.Format.ND)
+        return tensor
+
+    @staticmethod
+    def slot_contract(slot: MatmulSlot, tensor: torch.Tensor, *, deq: bool = False) -> torch.Tensor:
+        """Apply ``slot``'s row/dtype contract; ``deq`` appends the fixpipe deq pack."""
+        if tensor.ndim == 0 or tensor.numel() == 0:
+            return tensor
+        if slot.row_window is not None:
+            start, length = slot.row_window
+            tensor = WeightTransforms.ensure_nd(tensor)[start : start + length].contiguous()
+        if slot.row_repack is not None:
+            tensor = slot.row_repack(tensor)
+        if slot.weight_dtype is not None:
+            tensor = WeightTransforms.ensure_nd(tensor).to(slot.weight_dtype)
+        return WeightTransforms.deq_scale(tensor) if deq else tensor
+
+    @staticmethod
+    def deq_scale(
+        scale: torch.Tensor,
+        dst: torch.Tensor | None = None,
+        *,
+        registry: list[DeqReplay] | None = None,
+    ) -> torch.Tensor:
+        """Repack an fp32 deq scale into the fixpipe format (flattened ``[N]`` -> ``[2N]`` even lanes, TF32); int64
+        bit patterns pass through raw. Fresh packs record ``(fn, scale, dst)`` — exactly once, at creation; passing
+        the recorded ``dst`` re-packs in place without re-registering, so replays stay idempotent.
+        """
+        if scale.dtype == torch.int64:
+            return scale
+        if dst is None:
+            dst = scale.new_zeros(scale.numel() * 2, dtype=torch.float32)
+            if registry is not None:
+                registry.append(DeqReplay(WeightTransforms.deq_scale, scale, dst))
+        dst[0::2] = scale.reshape(-1).to(torch.float32)
+        return dst
+
+    @staticmethod
+    def replay(registry: list[DeqReplay]) -> None:
+        """Re-execute each recorded pack fn against its source, in place (EPLB commit refresh)."""
+        for fn, scale, dst in registry:
+            fn(scale, dst)
 
 
 class _TensorRepr:
@@ -326,7 +393,7 @@ def get_nested_attr(obj: Any, /, *attrs: str, default: Any = None, raises: bool 
 def get_dotted_attr(obj: Any, dotted_attr: str, /, *, default: Any = None, raises: bool = False) -> Any:
     """Get a nested attribute from an object using a dotted attribute string.
 
-    This is a convenience wrapper around :meth:`_get_nested_attr` that allows specifying the attribute path as a single
+    This is a convenience wrapper around :func:`get_nested_attr` that allows specifying the attribute path as a single
     dotted string.
 
     Args:
@@ -353,53 +420,28 @@ class WeightGetterConfig(TypedDict, total=False):
     check_is_contiguous: bool
 
 
-def get_layer_weights(
-    layers: Sequence[nn.Module],
+def get_layer_attrs(
+    layers: Sequence[Any],
     /,
     *layer_attrs: str,
     mask: Sequence[bool] | None = None,
     secondary_flattening: str | slice | None = None,
-    post_processor: Callable[[torch.Tensor], torch.Tensor] | None = None,
-    check_is_contiguous: bool = True,
-    **kwargs: Any,
-) -> list[torch.Tensor]:
-    """Extract specified weights from a sequence of layers with optional secondary flattening and post-processing.
-
-    This function retrieves the specified attribute (e.g., "self_attn.q_proj.weight") from each layer in the provided
-    sequence. If `secondary_flattening` is specified, it will further expand the retrieved attribute as a list and
-    collect all items from these lists across layers. An optional `post_processor` can be applied to each retrieved
-    tensor before returning the final list of weights.
+) -> list[Any]:
+    """Collect a dotted attribute across ``layers``; the first candidate yielding a non-empty list wins.
 
     Args:
-        layers (Sequence[nn.Module]): Sequence of layers to retrieve weights from.
-        *layer_attrs (str): Dotted attribute string(s) specifying the layer attribute candidate(s) to check and
-            retrieve (`layers[i].[layer_attr]`), e.g., "self_attn.q_norm.weight".
-
-            For a list of string candidates, the first one returning a non-empty list of weights is used.
-        mask (Sequence[bool] | None, optional): Per layer mask. If specified, a boolean mask indicating which layers to
-            include in the weight retrieval; mask must be a list of booleans with the same length as `layers`.
-
-            When `mask` is specified, the returned list of weights will have the same length as `layers`, with
-            missing weights replaced by a placeholder tensor (:data:`_DUMMY_TENSOR`).
-
-            Cannot be specified at the same time as `secondary_flattening`.
-        secondary_flattening (str | slice | None, optional): If specified, indicates that the retrieved layer attribute
-            is a list of tensors and we need to further flatten it. The expansion can be specified as:
-
-            - `str`: A dotted attribute string such that `layers[i].[secondary_flattening]` gives the number of items
-              to flatten for that layer.
-            - `slice`: A slice specifying how to slice `layers[i].[layer_attr]` and then flatten the sliced part.
-            - `None`: No secondary flattening; `layers[i].[layer_attr]` is directly collected.
-
-            Cannot be specified at the same time as `mask`.
-        post_processor (Callable[[torch.Tensor], torch.Tensor] | None, optional): An optional function to apply to
-            each retrieved tensor before returning the final list of weights. Dummy placeholders are left unchanged.
-        check_is_contiguous (bool, optional): If True, checks that each retrieved tensor is contiguous in memory. If
-            any tensor is not contiguous, a ValueError is raised. Default is True.
-        **kwargs: Additional keyword arguments for future extensions.
+        layers (Sequence[Any]): Sequence of objects to collect from.
+        *layer_attrs (str): Dotted attribute candidate(s) to retrieve (`layers[i].[layer_attr]`), e.g.,
+            "self_attn.q_norm.weight". The first candidate returning a non-empty list is used.
+        mask (Sequence[bool] | None, optional): Per-layer inclusion mask (same length as `layers`). With a mask the
+            returned list keeps `layers`' length, with masked-out or missing entries replaced by the dummy
+            placeholder. Mutually exclusive with `secondary_flattening`.
+        secondary_flattening (str | slice | None, optional): The retrieved attribute is a list to flatten further —
+            either the slice of it given by `slice`, or a leading count read from a sibling dotted attribute
+            (e.g., "experts.routed_experts.local_num_experts"). Mutually exclusive with `mask`.
 
     Returns:
-        list[torch.Tensor]: List of retrieved weights.
+        list[Any]: The collected attributes (empty when every candidate is empty).
     """
     if mask is not None:
         if secondary_flattening is not None:
@@ -411,40 +453,86 @@ def get_layer_weights(
         if not isinstance(layer_attr, str):
             raise TypeError(f"layer_attr must be a string or list of strings, got {type(layer_attr)}.")
         if not secondary_flattening and mask is not None:
-            weights = [
-                weight
-                if wt_mask and (weight := get_dotted_attr(layer, layer_attr, default=None)) is not None
-                else _DUMMY_TENSOR
+            attrs = [
+                attr
+                if wt_mask and (attr := get_dotted_attr(layer, layer_attr, default=None)) is not None
+                else WeightTransforms.dummy
                 for layer, wt_mask in zip(layers, mask)
             ]
         elif not secondary_flattening:  # and mask is None
-            weights = [
-                weight for layer in layers if (weight := get_dotted_attr(layer, layer_attr, default=None)) is not None
-            ]
+            attrs = [attr for layer in layers if (attr := get_dotted_attr(layer, layer_attr, default=None)) is not None]
         elif isinstance(secondary_flattening, str):
-            weights = [
-                weight
+            attrs = [
+                attr
                 for layer in layers
-                if (weight_lst := get_dotted_attr(layer, layer_attr, default=[])) is not None
-                for weight in weight_lst[: get_dotted_attr(layer, secondary_flattening, default=0)]
+                if (attr_lst := get_dotted_attr(layer, layer_attr, default=[])) is not None
+                for attr in attr_lst[: get_dotted_attr(layer, secondary_flattening, default=0)]
             ]
         elif isinstance(secondary_flattening, slice):
-            weights = [
-                weight
+            attrs = [
+                attr
                 for layer in layers
-                if (weight_lst := get_dotted_attr(layer, layer_attr, default=[])) is not None
-                for weight in weight_lst[secondary_flattening]
+                if (attr_lst := get_dotted_attr(layer, layer_attr, default=[])) is not None
+                for attr in attr_lst[secondary_flattening]
             ]
         else:
             raise ValueError(
                 f"Invalid type for secondary_flattening: {type(secondary_flattening)}. Expected str, slice, or None."
             )
-
-        if post_processor:
-            weights = transform_weights(weights, post_processor)
-        if check_is_contiguous and not all(weight.is_contiguous() for weight in weights):
-            raise ValueError("xlite: Found non-contiguous tensor in the retrieved weights.")
-
-        if weights:
-            return weights
+        if attrs:
+            return attrs
     return []
+
+
+def get_layer_weights(
+    layers: Sequence[nn.Module],
+    /,
+    *layer_attrs: str,
+    mask: Sequence[bool] | None = None,
+    secondary_flattening: str | slice | None = None,
+    post_processor: Callable[[torch.Tensor], torch.Tensor] | None = None,
+    check_is_contiguous: bool = True,
+) -> list[torch.Tensor]:
+    """Extract specified weights from a sequence of layers.
+
+    A tensor-specialized :func:`get_layer_attrs` — see it for the candidate/mask/secondary-flattening semantics.
+    On top of the raw collection: `post_processor` is applied to each real tensor (placeholders are left unchanged),
+    and every returned tensor must be contiguous unless `check_is_contiguous` is disabled.
+
+    Args:
+        layers (Sequence[nn.Module]): Sequence of layers to retrieve weights from.
+        post_processor (Callable[[torch.Tensor], torch.Tensor] | None, optional): Function applied to each real
+            tensor before returning the final list of weights.
+        check_is_contiguous (bool, optional): If True (default), raise a ValueError when any retrieved tensor is not
+            contiguous in memory.
+
+    Returns:
+        list[torch.Tensor]: List of retrieved weights.
+    """
+    weights = cast(
+        list[torch.Tensor],
+        get_layer_attrs(layers, *layer_attrs, mask=mask, secondary_flattening=secondary_flattening),
+    )
+    if post_processor:
+        weights = WeightTransforms.transform(weights, post_processor)
+    if check_is_contiguous and not all(weight.is_contiguous() for weight in weights):
+        raise ValueError("xlite: Found non-contiguous tensor in the retrieved weights.")
+    return weights
+
+
+def get_sliced_weights(
+    layers: Sequence[nn.Module],
+    /,
+    source: str,
+    mask: Sequence[bool] | None,
+    slices: Mapping[str, tuple[int, int]],
+    post: Callable[[torch.Tensor], torch.Tensor] | None = None,
+) -> dict[str, list[torch.Tensor]]:
+    """Split one :func:`get_layer_weights` collection into per-slot row windows; ``post`` applies to real slices."""
+    fused = get_layer_weights(layers, source, mask=mask)
+    return {
+        slot: WeightTransforms.transform(
+            fused, partial(WeightTransforms.slot_contract, MatmulSlot(slot, source, row_window=window, row_repack=post))
+        )
+        for slot, window in slices.items()
+    }
