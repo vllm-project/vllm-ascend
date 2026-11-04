@@ -640,6 +640,7 @@ class NPUPlatform(Platform):
         os.environ["HCCL_EXEC_TIMEOUT"] = str(npu_op_timeout_seconds)
         os.environ["HCCL_EVENT_TIMEOUT"] = str(npu_op_timeout_seconds + 1)
 
+    @classmethod
     def num_compute_units(cls, device_id: int = 0) -> int:
         """Return the number of Cube Cores on the NPU device.
         This is the NPU equivalent of CUDA's ``multi_processor_count``
