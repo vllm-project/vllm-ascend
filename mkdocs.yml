@@ -286,6 +286,10 @@ nav:
             - tutorials/models/Cohere-Transcribe.md
             - tutorials/models/InternVL3.5.md
             - tutorials/models/Dots3-Note.md
+            - tutorials/models/Rex-Omni.md
+            - tutorials/models/rex-omni/CASE_STUDY_V2.md
+            - tutorials/models/rex-omni/METHODOLOGY.md
+            - tutorials/models/rex-omni/REPORT.md
     - Feature Tutorials:
         - tutorials/features/index.md
         - tutorials/features/pd_colocated_mooncake_multi_instance.md
