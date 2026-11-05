@@ -36,106 +36,27 @@ if TYPE_CHECKING:
 KV_CACHE_BUFFER_ALIGNMENT = 2 * 1024 * 1024
 
 
-class MooncakeMetaserverClient:
-    """Submit D metadata in the background and surface failures to the scheduler."""
+def truncate_stateful_prefill_request(request) -> None:
+    """Leave the last prompt token to D, before P performs prefix lookup.
 
-    def __init__(self) -> None:
-        # The metaserver responds after P finishes, not when it accepts D's
-        # metadata. Allow the request lifetime for that response.
-        self.client = httpx.AsyncClient(
-            # A batch may wait for every child's metadata before dispatching P.
-            # Limit idle connections only, so waiting responses cannot block it.
-            limits=httpx.Limits(max_connections=None),
-            timeout=httpx.Timeout(
-                envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT,
-                connect=envs.VLLM_MOONCAKE_CONNECTOR_TIMEOUT,
-            ),
-        )
-        self._results: queue.SimpleQueue = queue.SimpleQueue()
-        self._loop = asyncio.new_event_loop()
-        self._tasks: set[asyncio.Task] = set()
-        self._closed = False
-        self._thread = threading.Thread(target=self._loop.run_forever, name="MooncakeMetaserver", daemon=True)
-        try:
-            self._thread.start()
-        except RuntimeError:
-            self._loop.close()
-            raise
-
-    def submit(self, request_id: str, url: str | None, message: dict[str, Any]) -> None:
-        try:
-            if not isinstance(url, str):
-                raise ValueError("Metaserver URL is missing or is not a string")
-            parsed_url = httpx.URL(url)
-            if parsed_url.scheme not in ("http", "https") or not parsed_url.host:
-                raise ValueError("Metaserver requires an absolute HTTP(S) URL")
-        except (TypeError, ValueError, httpx.InvalidURL) as error:
-            self._results.put((request_id, error, True))
-            return
-
-        # submit() and shutdown() are owned by the scheduler thread; HTTP tasks
-        # and their completion callbacks are owned by the background loop.
-        try:
-            if self._closed:
-                raise RuntimeError("Mooncake metaserver client is closed")
-            self._loop.call_soon_threadsafe(self._start_request, request_id, url, message)
-        except RuntimeError as error:
-            self._results.put((request_id, error, True))
-
-    def _start_request(self, request_id: str, url: str, message: dict[str, Any]) -> None:
-        task = self._loop.create_task(self._access_metaserver(url, message))
-        self._tasks.add(task)
-        task.add_done_callback(lambda result: self._on_done(request_id, result))
-
-    async def _access_metaserver(self, url: str, message: dict[str, Any]) -> None:
-        # Only connection establishment is retried: a lost response may follow
-        # a successful P dispatch, so do not replay the request after a timeout.
-        for attempt in range(3):
-            try:
-                response = await self.client.post(url, json=message)
-                response.raise_for_status()
-                return
-            except (httpx.ConnectError, httpx.ConnectTimeout):
-                if attempt == 2:
-                    raise
-
-    def _on_done(self, request_id: str, task: asyncio.Task) -> None:
-        self._tasks.discard(task)
-        if not task.cancelled() and (error := task.exception()) is not None:
-            not_dispatched = isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout))
-            self._results.put((request_id, error, not_dispatched))
-
-    def get_failed_requests(self) -> dict[str, bool]:
-        """Return failed D requests and whether P dispatch can be ruled out."""
-        failed_requests: dict[str, bool] = {}
-        while True:
-            try:
-                request_id, error, not_dispatched = self._results.get_nowait()
-            except queue.Empty:
-                return failed_requests
-            logger.error("Mooncake metaserver dispatch failed for %s: %s", request_id, error)
-            # Preserve uncertainty if more than one failure was recorded.
-            failed_requests[request_id] = failed_requests.get(request_id, True) and not_dispatched
-
-    def shutdown(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        try:
-            asyncio.run_coroutine_threadsafe(self._shutdown(), self._loop).result()
-        finally:
-            self._loop.call_soon_threadsafe(self._loop.stop)
-            self._thread.join()
-            self._loop.close()
-
-    async def _shutdown(self) -> None:
-        try:
-            # Drain accepted metadata before closing HTTP: cancellation cannot
-            # establish whether P has already started writing D's blocks.
-            if self._tasks:
-                await asyncio.gather(*self._tasks, return_exceptions=True)
-        finally:
-            await self.client.aclose()
+    Shared by direct-transfer and pool-backed PD. Callers decide whether the
+    cache contract requires truncation and retain any original prompt identity.
+    """
+    params = request.kv_transfer_params
+    if params is None or params.get("_p_side_truncated") or request.num_prompt_tokens <= 1:
+        return
+    if request.prompt_token_ids is not None:
+        request.prompt_token_ids.pop()
+    elif request.prompt_embeds is not None:
+        request.prompt_embeds = request.prompt_embeds[:-1]
+    else:
+        return
+    request._all_token_ids.pop()
+    request.num_prompt_tokens -= 1
+    request.max_tokens = 1
+    request.block_hashes.clear()
+    request.update_block_hashes()
+    params["_p_side_truncated"] = True
 
 
 @contextlib.contextmanager

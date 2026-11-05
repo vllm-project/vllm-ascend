@@ -32,16 +32,7 @@ from vllm_ascend.core.kv_cache_compat import (
     get_group_layout,
 )
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
-    MooncakePCPTransferMetadata,
-    MooncakePPTransferMetadata,
-    MooncakeTPTransferMetadata,
-    MooncakeTransferMetadata,
-    MooncakeTransferMetadataGroups,
-)
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import zmq_ctx
-from vllm_ascend.distributed.kv_transfer.utils.utils import truncate_block_hashes_fallback
-from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import truncate_stateful_prefill_request
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -540,34 +531,8 @@ class MooncakeBaseConnectorScheduler:
 
     def _truncate_request_for_prefill(self, request: "Request") -> None:
         """Drop the last P-side prompt token for stateful model transfer."""
-        params = request.kv_transfer_params
-        if (
-            params is None
-            or not self.need_truncate
-            or params.get("_p_side_truncated")
-            or request.num_prompt_tokens <= 1
-        ):
-            return
-
-        if request.prompt_token_ids is not None:
-            request.prompt_token_ids.pop()
-        elif request.prompt_embeds is not None:
-            request.prompt_embeds = request.prompt_embeds[:-1]
-        else:
-            return
-
-        request._all_token_ids.pop()
-        request.num_prompt_tokens -= 1
-        request.max_tokens = 1
-        hash_block_size = self.kv_cache_config.hash_block_size
-        assert hash_block_size is not None
-        lookahead = self.vllm_config.num_hash_lookahead_tokens
-        truncate_hashes = getattr(request, "truncate_block_hashes", None)
-        if callable(truncate_hashes):
-            truncate_hashes(hash_block_size, lookahead)
-        else:
-            truncate_block_hashes_fallback(request, hash_block_size, lookahead)
-        params["_p_side_truncated"] = True
+        if self.need_truncate:
+            truncate_stateful_prefill_request(request)
 
     def on_new_request(self, request: "Request") -> None:
         # Truncate before local prefix-cache lookup so its hit count stays

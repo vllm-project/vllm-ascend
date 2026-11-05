@@ -60,14 +60,8 @@ def _new_req_prefill_tokens(request: NewRequestData) -> list[int]:
     return request.prompt_token_ids
 
 
-if vllm_version_is("0.34.0"):
-    from vllm.v1.kv_cache_interface import get_mamba_prefill_checkpoint_position
-else:
-    from vllm.v1.kv_cache_interface import get_reusable_prefix_length
-
-
-class BaseKVPoolScheduler(ABC):
-    """Shared request tracking, metadata, and cache lifecycle for pool schedulers."""
+class KVPoolScheduler:
+    shared_pool_enabled = False
 
     def __init__(
         self,
@@ -79,8 +73,14 @@ class BaseKVPoolScheduler(ABC):
         self.use_layerwise = use_layerwise
         self.kv_cache_config = kv_cache_config
         extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
-        self.backend_name, backend_class = resolve_backend(extra_config)
-        self.layerwise_offload: bool = False
+        self.shared_groups = None
+        if "store_tp_size" in extra_config:
+            from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key import get_shared_groups
+
+            self.shared_groups = get_shared_groups(vllm_config, kv_cache_config)
+        backend_name = str(extra_config.get("backend", "mooncake"))
+        self.backend_name = backend_name.lower()
+        self.layerwise_offload = False
         hf_text_config = getattr(vllm_config.model_config, "hf_text_config", None)
         hf_config = getattr(vllm_config.model_config, "hf_config", hf_text_config)
         self.hf_config = hf_text_config or hf_config
@@ -124,18 +124,16 @@ class BaseKVPoolScheduler(ABC):
             )
         self.original_block_size = infer_group_block_sizes(vllm_config.cache_config.block_size, kv_cache_groups)
         self.cacheable_group_ids = infer_cacheable_group_ids(kv_cache_groups)
-        self.swa_group_ids: set[int] = set()
-        if kv_cache_groups is not None:
-            for group_id in self.cacheable_group_ids:
-                layout = get_group_layout(kv_cache_groups[group_id])
-                specs = layout.kv_cache_specs.values() if isinstance(layout, UniformTypeKVCacheSpecs) else (layout,)
-                if any(isinstance(spec, (SlidingWindowSpec, RSWASpec)) for spec in specs):
-                    self.swa_group_ids.add(group_id)
-        self.grouped_block_size = infer_group_block_sizes(
-            vllm_config.cache_config.block_size, kv_cache_groups, dcp_size=self.dcp_size
-        )
-        assert kv_cache_config is not None, "AscendStore requires Core's resolved KV cache configuration"
-        self.hash_block_size = kv_cache_config.hash_block_size
+        if self.shared_groups is not None:
+            self.cacheable_group_ids = self.shared_groups["prefix_groups"]
+        cacheable_block_sizes = [self.original_block_size[i] for i in self.cacheable_group_ids]
+        self.grouped_block_size = [block_size * self.dcp_size for block_size in self.original_block_size]
+        requested_hash_block_size = vllm_config.cache_config.prefix_match_unit
+        if not isinstance(requested_hash_block_size, int):
+            requested_hash_block_size = None
+        self.hash_block_size = (
+            requested_hash_block_size if requested_hash_block_size is not None else min(cacheable_block_sizes)
+        ) * self.dcp_size
         for group_id in self.cacheable_group_ids:
             group_block_size = self.grouped_block_size[group_id]
             assert group_block_size % self.hash_block_size == 0, "block_size must be divisible by hash_block_size"
@@ -175,6 +173,7 @@ class BaseKVPoolScheduler(ABC):
             use_hybrid=self.use_hybrid,
         )
         self.tp_mismatch = tp_mismatch_info.enabled
+        self.shared_pool_enabled = "store_tp_size" in extra_config
 
         if backend_class is None:
             raise ValueError(f"Unsupported KV pool backend: {self.backend_name}")
@@ -722,6 +721,7 @@ class BaseKVPoolScheduler(ABC):
                 if (
                     not new_block_ids
                     and not self.tp_mismatch
+                    and not self.shared_pool_enabled
                     and not self.layerwise_offload
                     and not self.save_decode_cache
                     and not self.enable_partial_hash_hits
