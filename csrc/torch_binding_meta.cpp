@@ -424,6 +424,19 @@ at::Tensor npu_fused_sparse_attention_overlap_meta(
     return at::empty_symint(out_sizes, query.options().dtype(query.dtype()));
 }
 
+void npu_lim_copy_descriptors_meta(
+    const at::Tensor &,
+    const at::Tensor &,
+    const at::Tensor &,
+    const at::Tensor &,
+    const at::Tensor &,
+    const at::Tensor &,
+    const at::Tensor &,
+    const at::Tensor &)
+{
+    // No-output operator: the effect is the miss-plan copy itself.
+}
+
 std::tuple<at::Tensor,at::Tensor, at::Tensor> moe_gating_top_k_meta(
     const at::Tensor& x,
     int64_t k,
@@ -2116,6 +2129,9 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
              &vllm_ascend::meta::npu_kv_quant_sparse_flash_attention_meta);
     // Fused sparse attention overlap
     ops.impl("npu_fused_sparse_attention_overlap", &vllm_ascend::meta::npu_fused_sparse_attention_overlap_meta);
+    // Side-stream miss-plan onboarding copies (group side stream)
+    ops.impl("npu_lim_copy_descriptors",
+             &vllm_ascend::meta::npu_lim_copy_descriptors_meta);
     // MoE dispatch-ffn-combine
     ops.impl("dispatch_ffn_combine", &vllm_ascend::meta::dispatch_ffn_combine_meta);
     // Moe_gating_top_k

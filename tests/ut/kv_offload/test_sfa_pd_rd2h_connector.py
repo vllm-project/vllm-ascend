@@ -167,7 +167,8 @@ def _make_read_thread() -> MembPullReadThread:
         indexer_tensors=[],
         indexer_scale_tensors=[],
         dest_blocks_by_req={"req-0": ([3, 4], [8])},
-        get_offload_layer_id=lambda _: 0,
+        per_rank_dest=[False],
+        topk_base_index=[0],
     )
     return thread
 
@@ -182,6 +183,7 @@ def _make_layer(
         "layer_name": "model.layers.0.self_attn",
         "pool_idx": 0,
         "offload_id": 0,
+        "per_rank_dest": False,
         "p_k_base": 1000,
         "p_v_base": 2000,
         "p_k_len": 10,
@@ -1298,7 +1300,8 @@ def _make_indexer_only_read_thread(indexer_dest: list[int], main_dest: list[int]
         indexer_tensors=[],
         indexer_scale_tensors=[],
         dest_blocks_by_req={"req-0": (main_dest or [], indexer_dest)},
-        get_offload_layer_id=lambda _: 0,
+        per_rank_dest=[False],
+        topk_base_index=[0],
     )
     return thread
 

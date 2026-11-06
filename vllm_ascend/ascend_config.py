@@ -1054,6 +1054,29 @@ class SparseKVOffloadConfig:
         self.keep_device_kv_cache = bool(user_config.get("keep_device_kv_cache", False))
         self.lru_max_threads = int(user_config.get("lru_max_threads", 8))
         self.use_fused_overlap = bool(user_config.get("use_fused_overlap", False))
+        # offload_shared_indexer_only: keep the KV cache of full (indexer-owner)
+        # layers resident in NPU paged caches and only offload the
+        # shared-indexer (skip_topk) layers. Full layers then run the standard
+        # (non-offload) decode flow - no miss onboarding, no D2H, attention
+        # straight over the paged cache - while owners with shared members
+        # still run the external LRU planner so their group reuses the
+        # selection and can pre-onboard misses on a side stream.
+        self.offload_shared_indexer_only = bool(user_config.get("offload_shared_indexer_only", False))
+        # miss_onboard_mode: how miss KV rows are moved from the host DRAM
+        # pool into the NPU selection buffer during decode.
+        # "inline" (default): the fused_sparse_attention_overlap operator
+        #         resolves misses inside the attention kernel (host reads in
+        #         the critical path).
+        # "side_stream": after the group owner's attention forward, one
+        #         npu_lim_copy_descriptors launch per shared member pre-copies
+        #         all misses on a side stream (overlapped with the owner's
+        #         SFA + MoE compute); the member then finds every top-k row
+        #         already resident in its selection buffer - no host reads on
+        #         the attention critical path. Requires
+        #         offload_shared_indexer_only and the npu_lim_copy_descriptors
+        #         extension; auto-falls back to inline when the extension is
+        #         unavailable in the installed vllm_ascend_C build.
+        self.miss_onboard_mode = str(user_config.get("miss_onboard_mode", "inline"))
 
         if hasattr(vllm_config.model_config.hf_text_config, "compress_ratios"):
             raise ValueError("Sparse KV offload don't support compress now.")
@@ -1091,6 +1114,28 @@ class SparseKVOffloadConfig:
                 "sparse_kv_offload_config.topk_buffer_size must be >= topk, "
                 f"got topk_buffer_size={self.topk_buffer_size}, topk={self.topk}"
             )
+        if self.offload_shared_indexer_only and not self.use_fused_overlap:
+            raise ValueError(
+                "sparse_kv_offload_config.offload_shared_indexer_only requires the "
+                "fused overlap operator path (use_fused_overlap=true; this branch "
+                "has no fused Copy-SFA pipeline, so the shared layers are driven "
+                "by the group owner's external LRU plan on the fused_overlap path)"
+            )
+        if self.miss_onboard_mode not in ("inline", "side_stream"):
+            raise ValueError(
+                f"sparse_kv_offload_config.miss_onboard_mode must be inline or "
+                f"side_stream, got {self.miss_onboard_mode!r}"
+            )
+        if self.use_side_stream_onboard and not self.offload_shared_indexer_only:
+            raise ValueError(
+                "sparse_kv_offload_config.miss_onboard_mode=side_stream requires "
+                "offload_shared_indexer_only=true (the side stream is driven by "
+                "the group owner's external plan)"
+            )
+
+    @property
+    def use_side_stream_onboard(self) -> bool:
+        return self.miss_onboard_mode == "side_stream"
 
 
 _ASCEND_CONFIG: AscendConfig | None = None

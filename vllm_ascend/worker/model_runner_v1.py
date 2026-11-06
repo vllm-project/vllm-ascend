@@ -3848,6 +3848,7 @@ class NPUModelRunner(GPUModelRunner):
         logger.info("Loading model weights took %.4f GB", m.consumed_memory / float(2**30))
 
         get_offloader().post_init()
+        self._bind_sparse_offload_layer_groups()
 
         mm_config = self.model_config.multimodal_config
         self.is_multimodal_pruning_enabled = (
@@ -3887,6 +3888,81 @@ class NPUModelRunner(GPUModelRunner):
             return
         self.debugger.start(self.model)
         self._debugger_started = True
+
+    def _bind_sparse_offload_layer_groups(self) -> None:
+        """Bind attention layer names and collect shared-indexer groups.
+
+        Runs once after model load and before any KV cache spec creation: no
+        in-tree model passes ``layer_name`` into the attention impl
+        constructor, so bind it from the forward context (the offload
+        pipeline's layer->offload-id lookup, MTP classification and group
+        names all depend on it). Layers sharing one ``topk_indices_buffer``
+        form a group; under ``offload_shared_indexer_only`` each owner tracks
+        its shared members so it can drive the group's side-stream miss
+        onboarding at its own attention forward.
+        """
+        self._lim_shared_only_groups: dict[str, list[str]] = {}
+        self._lim_shared_only_owner_impls: dict[str, object] = {}
+        if not (self.sparse_kv_offload_enabled and self.sparse_kv_offload_config.use_fused_overlap):
+            return
+
+        from vllm_ascend.attention.sfa_kv_offload import AscendSFAKVOffloadImpl
+        from vllm_ascend.utils import is_mtp_layer
+
+        owners: dict[int, AscendSFAKVOffloadImpl] = {}
+        for layer_name, layer in self.compilation_config.static_forward_context.items():
+            impl = getattr(layer, "impl", None)
+            if not isinstance(impl, AscendSFAKVOffloadImpl):
+                continue
+            if impl.layer_name is None:
+                impl.layer_name = layer_name
+                impl._is_mtp_layer = is_mtp_layer(self.model_config.hf_config, layer_name)
+                impl.lim_full_resident = AscendSFAKVOffloadImpl.is_full_resident_layer(
+                    offload_shared_indexer_only=impl.lim_shared_only,
+                    skip_topk=impl.skip_topk,
+                    is_mtp_layer=impl._is_mtp_layer,
+                )
+            shared = impl.topk_indices_buffer
+            if shared is None:
+                continue
+            key = shared.data_ptr()
+            if impl.skip_topk:
+                if key not in owners:
+                    raise RuntimeError("fused_overlap shared attention precedes its indexer owner")
+                if self.sparse_kv_offload_config.offload_shared_indexer_only:
+                    owner = owners[key]
+                    # Track the group members that reuse this owner's top-k
+                    # selection; resident owners with members launch the
+                    # group's side-stream miss onboarding, offloaded owners
+                    # (e.g. the MTP layer) keep the inline flow.
+                    assert owner.layer_name is not None and impl.layer_name is not None
+                    owner._lim_share_members.append(impl)
+                    self._lim_shared_only_groups.setdefault(owner.layer_name, []).append(impl.layer_name)
+                    self._lim_shared_only_owner_impls.setdefault(owner.layer_name, owner)
+            else:
+                owners[key] = impl
+        if self._lim_shared_only_groups:
+            logger.info(
+                "offload_shared_indexer_only bound %s shared-indexer groups (%s shared members).",
+                len(self._lim_shared_only_groups),
+                sum(len(members) for members in self._lim_shared_only_groups.values()),
+            )
+
+    def _full_resident_offload_layer_names(self) -> list[str]:
+        """Attention layers kept on NPU paged caches under offload_shared_indexer_only."""
+        if not (
+            self.sparse_kv_offload_enabled
+            and self.sparse_kv_offload_config.offload_shared_indexer_only
+        ):
+            return []
+        from vllm_ascend.attention.sfa_kv_offload import AscendSFAKVOffloadImpl
+
+        return [
+            layer_name
+            for layer_name, layer in self.compilation_config.static_forward_context.items()
+            if isinstance(getattr(layer, "impl", None), AscendSFAKVOffloadImpl)
+            and layer.impl.lim_full_resident
+        ]
 
     def _finalize_dump_data(self, **kwargs) -> None:
         if self.debugger is None or not self._debugger_started:
@@ -3961,7 +4037,20 @@ class NPUModelRunner(GPUModelRunner):
 
         if self.sparse_kv_offload_enabled:
             assert self.sparse_kv_offload_manager is not None
-            self.sparse_kv_offload_manager.register_kv_caches(kv_caches)
+            self.sparse_kv_offload_manager.register_kv_caches(
+                kv_caches,
+                full_resident_layer_names=self._full_resident_offload_layer_names(),
+            )
+            if self.sparse_kv_offload_config.use_side_stream_onboard:
+                # Only resident owners drive the side-stream onboarding;
+                # offloaded owners (e.g. the MTP layer) keep the inline flow.
+                resident_groups = {
+                    owner_name: members
+                    for owner_name, members in getattr(self, "_lim_shared_only_groups", {}).items()
+                    if getattr(self, "_lim_shared_only_owner_impls", {}).get(owner_name) is not None
+                    and self._lim_shared_only_owner_impls[owner_name].lim_full_resident
+                }
+                self.sparse_kv_offload_manager.configure_fs_groups(resident_groups)
         if has_kv_transfer_group():
             get_kv_transfer_group().register_kv_caches(kv_caches)
 
@@ -4315,7 +4404,9 @@ class NPUModelRunner(GPUModelRunner):
                             k_tensor_split_factor, v_tensor_split_factor = calc_split_factor(kv_head_dim_list)
                         k_tensor_size = int(kv_cache_tensor.size // k_tensor_split_factor)
                         v_tensor_size = int(kv_cache_tensor.size // v_tensor_split_factor)
-                    if self.sparse_kv_offload_enabled:
+                    if self.sparse_kv_offload_enabled and getattr(
+                        current_kv_cache_spec, "store_on_host", False
+                    ):
                         assert self.use_sparse, "Sparse KV offload only support sparse attention."
                         assert not current_sparse_sfa_c8, "Sparse KV offload do not support sparse SFA C8."
                         assert v_tensor_size is not None
@@ -4524,7 +4615,9 @@ class NPUModelRunner(GPUModelRunner):
                     current_sparse_sfa_c8 = self.use_sparse and kv_cache_spec_uses_sparse_sfa_c8(
                         current_kv_cache_spec
                     )
-                    if self.sparse_kv_offload_enabled:
+                    if self.sparse_kv_offload_enabled and getattr(
+                        current_kv_cache_spec, "store_on_host", False
+                    ):
                         assert self.use_sparse, "Sparse KV offload only support sparse attention."
                         assert not current_sparse_sfa_c8, "Sparse KV offload do not support sparse SFA C8."
                         reshaped_tensors = reshape_kv_cache_tensors_for_sparse_kv_offload(
@@ -5016,7 +5109,11 @@ class NPUModelRunner(GPUModelRunner):
                         dtype=dtype,
                         cache_dtype_str=self.vllm_config.cache_config.cache_dtype,
                         cache_sparse_sfa_c8=cache_sparse_sfa_c8,
-                        store_on_host=self.sparse_kv_offload_enabled,
+                        # offload_shared_indexer_only: full (indexer-owner)
+                        # layers keep standard NPU paged caches and stay out
+                        # of the host pool / hybrid host-store group.
+                        store_on_host=self.sparse_kv_offload_enabled
+                        and not bool(getattr(impl, "lim_full_resident", False)),
                     )
                 elif spec := attn_module.get_kv_cache_spec(self.vllm_config):
                     if getattr(attn_module.impl, "fa_quant_layer", False):

@@ -42,6 +42,7 @@
 #include "attention/sparse_flash_attention/sparse_flash_attention_torch_adpt.h"
 #include "attention/kv_quant_sparse_flash_attention/kv_quant_sparse_flash_attention_torch_adpt.h"
 #include "attention/fused_sparse_attention_overlap/fused_sparse_attention_overlap_torch_adpt.h"
+#include "attention/lim_copy_descriptors/lim_copy_descriptors_torch_adpt.h"
 #include "attention/lightning_indexer_quant/lightning_indexer_quant_torch_adpt.h"
 #include "moe/causal_conv1d_v310/causal_conv1d_310_torch_adpt.h"
 #include "attention/recurrent_gated_delta_rule/recurrent_gated_delta_rule_torch_adpt.h"
@@ -3325,5 +3326,16 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     );
     ops.impl("npu_fused_sparse_attention_overlap", torch::kPrivateUse1,
              &vllm_ascend::npu_fused_sparse_attention_overlap);
+
+    // Side-stream miss-plan onboarding copies for the fused-overlap
+    // offload path (offload_shared_indexer_only + miss_onboard_mode=side_stream).
+    ops.def(
+        "npu_lim_copy_descriptors("
+        "Tensor miss_src_ids, Tensor miss_dst_slots, Tensor miss_counts, "
+        "Tensor source_block_table, Tensor host_ptrs, "
+        "Tensor dev_ptrs, Tensor params, Tensor active_geometry) -> ()"
+    );
+    ops.impl("npu_lim_copy_descriptors", torch::kPrivateUse1,
+             &vllm_ascend::npu_lim_copy_descriptors);
 }
 #endif

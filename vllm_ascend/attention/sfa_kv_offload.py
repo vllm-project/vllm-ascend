@@ -162,6 +162,24 @@ class AscendSFAKVOffloadMetadataBuilder(AscendSFAMetadataBuilder):
 class AscendSFAKVOffloadImpl(AscendSFAImpl):
     """SFA implementation that routes main MLA K/V through the CPU pool."""
 
+    @staticmethod
+    def is_full_resident_layer(
+        *,
+        offload_shared_indexer_only: bool,
+        skip_topk: bool,
+        is_mtp_layer: bool,
+    ) -> bool:
+        """Whether this layer keeps its main KV in the NPU paged cache.
+
+        Under ``offload_shared_indexer_only`` the full (indexer-owner) layers
+        and the MTP draft layer stay device-resident: the draft layer's whole
+        offload flow (pool writeback, plan reuse, stream joins) leaves the
+        draft pass, removing its per-step onboarding cost and stream
+        operations. Shared ``skip_topk`` layers keep the offloaded
+        selection-buffer flow.
+        """
+        return offload_shared_indexer_only and (not skip_topk or is_mtp_layer)
+
     def __init__(
         self,
         num_heads: int,
@@ -203,6 +221,24 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         self.use_fused_overlap = offload_cfg.use_fused_overlap
         self.lru_resident_capacity = offload_cfg.topk_buffer_size
         self.sfa_sparse_topk = offload_cfg.topk
+        # offload_shared_indexer_only: full (indexer-owner, non-MTP) layers
+        # keep their KV in NPU paged caches and run the standard decode flow.
+        # The model runner fills _lim_share_members after loading; owners
+        # with members still drive the group's external plan so their group
+        # reuses the selection (and can pre-onboard misses on a side stream).
+        self.lim_shared_only = offload_cfg.offload_shared_indexer_only
+        self.use_side_stream_onboard = offload_cfg.use_side_stream_onboard
+        self._is_mtp_layer = False
+        self.lim_full_resident = self.is_full_resident_layer(
+            offload_shared_indexer_only=self.lim_shared_only,
+            skip_topk=self.skip_topk,
+            is_mtp_layer=self._is_mtp_layer,
+        )
+        self._lim_share_members: list[AscendSFAKVOffloadImpl] = []
+        # Lazily-built zero block for SP-MoE query padding in the
+        # full-resident attention path: reused across steps so padded layers
+        # do not allocate a fresh zeros tensor per forward.
+        self._lim_topk_pad_zeros: torch.Tensor | None = None
 
         if self.lru_resident_capacity % self.block_size != 0:
             raise ValueError(
@@ -353,6 +389,11 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         slots: torch.Tensor,
         attn_metadata: M,
     ):
+        if self.lim_full_resident:
+            # offload_shared_indexer_only: this layer's KV stays in the NPU
+            # paged cache; the write path is identical to non-offload serving
+            # (no selection-buffer scatter, no D2H commit).
+            return super().exec_kv(kv_no_split, cos, sin, kv_cache, slots, attn_metadata)
         if self._is_decode_only(attn_metadata):
             k_nope, k_pe = self._compute_kv_only(kv_no_split, cos, sin)
             manager = get_sparse_kv_offload_manager()
@@ -993,6 +1034,14 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
             "layout_kv": "PA_BSND",
             "sparse_mode": 3,
         }
+        if self.use_side_stream_onboard and self.skip_topk and manager.fs_group_launched_for(self):
+            # miss_onboard_mode=side_stream: this member's miss rows were
+            # pre-copied into its selection buffer on the side stream by the
+            # group owner's launch. Wait for the member's own done event
+            # before injecting the current token (the pre-copy may target
+            # this row's current slot when the current token was selected
+            # but not yet resident; the injection must land after it).
+            manager.wait_fs_group_onboard(self)
         manager.inject_current_kv_into_selection(
             layer_name=layer_name,
             num_tokens=num_tokens,
@@ -1004,6 +1053,113 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         attn_output = attn_output[..., : ql_nope_decode.shape[-1]].contiguous()
         manager.wait_for_current_kv_writeback(get_forward_context().capturing)
         return attn_output
+
+    def _run_group_plan_for_members(
+        self,
+        topk_indices,
+        attn_metadata: M,
+        actual_seq_lengths_query,
+        actual_seq_lengths_key,
+        *,
+        num_decodes: int,
+        num_decode_tokens: int,
+    ) -> None:
+        """Run this group's external LRU plan at owner time (pure-fused flow).
+
+        The owner layer itself is not registered in the offload table, so the
+        plan runs for the group's first member (whose LRU state plays the
+        plan-owner role) - but at OWNER time, replicating the pure-fused
+        plan timing that the members' reuse logic expects.
+        """
+        manager = get_sparse_kv_offload_manager()
+        if not self._lim_share_members:
+            return
+        topk_indices_decode = self._normalize_fused_overlap_topk_indices(
+            topk_indices, num_decode_tokens, attn_metadata.block_table.device
+        )
+        common_inputs = self._prepare_fused_overlap_decode_common_inputs(
+            attn_metadata,
+            num_tokens=num_decode_tokens,
+            num_reqs=num_decodes,
+            topk_indices_decode=topk_indices_decode,
+            actual_seq_lengths_query_decode=actual_seq_lengths_query[:num_decodes],
+            actual_seq_lengths_key_decode=actual_seq_lengths_key[:num_decodes],
+        )
+        topk_head_count = topk_indices_decode.shape[1]
+        topk = topk_indices_decode.shape[2]
+        cache_blocks_per_row = self.lru_resident_capacity // self.block_size
+        (
+            _selection_block_table,
+            _selection_block_status,
+            selection_membership_map,
+            _last_req_ids,
+        ) = self._ensure_fused_overlap_selection_state(
+            token_count=num_decode_tokens,
+            topk_head_count=topk_head_count,
+            topk=topk,
+            cache_blocks_per_row=cache_blocks_per_row,
+            device=topk_indices_decode.device,
+        )
+        plan_owner_name = self._lim_share_members[0]._offload_layer_name()
+        manager.prepare_fused_overlap_external_plan(
+            layer_name=plan_owner_name,
+            num_tokens=num_decode_tokens,
+            topk_indices_npu=topk_indices_decode.squeeze(1),
+            req_ids_npu=common_inputs.current_req_ids,
+            stable_prefix_lens_npu=common_inputs.stable_prefix_lens,
+            visible_seq_lens_npu=common_inputs.full_kv_actual_seq,
+            selection_membership_map=selection_membership_map,
+            capturing=get_forward_context().capturing,
+            skip_topk=False,
+            skip_save_wait=True,
+        )
+        # No join here: unlike pure fused (whose owner consumes its own plan
+        # right after the inject join), this owner never reads the plan - the
+        # first consumer is the group's first member, whose inject joins
+        # fused_plan_stream. Deferring the join gives the plan the owner's
+        # attention + MoE window to complete, removing ~22 serial plan
+        # waits per decode step.
+
+    def _launch_fused_overlap_group_onboard(
+        self,
+        topk_indices,
+        attn_metadata: M,
+        actual_seq_lengths_query,
+        actual_seq_lengths_key,
+        *,
+        num_decodes: int,
+        num_decode_tokens: int,
+    ) -> None:
+        """Drive the shared members' miss onboarding at owner time.
+
+        Builds the same decode common inputs the members would build (cached
+        per forward pass, so the members' later calls reuse them) and hands
+        them to the manager, which runs the plan-owner member's external LRU
+        plan on fused_plan_stream and pre-copies every member's misses on the
+        side stream (miss_onboard_mode=side_stream).
+        """
+        manager = get_sparse_kv_offload_manager()
+        if not manager.fs_group_onboard_ready:
+            return
+        topk_indices_decode = self._normalize_fused_overlap_topk_indices(
+            topk_indices[:num_decode_tokens],
+            num_decode_tokens,
+            topk_indices.device,
+        )
+        if topk_indices_decode.shape[1] != 1:
+            # The external planner requires a single top-k head; anything
+            # else cannot use the shared plan - members fall back to their
+            # own inline flow.
+            return
+        common_inputs = self._prepare_fused_overlap_decode_common_inputs(
+            attn_metadata,
+            num_tokens=num_decode_tokens,
+            num_reqs=num_decodes,
+            topk_indices_decode=topk_indices_decode,
+            actual_seq_lengths_query_decode=actual_seq_lengths_query[:num_decodes],
+            actual_seq_lengths_key_decode=actual_seq_lengths_key[:num_decodes],
+        )
+        manager.launch_fs_group_onboard(self, topk_indices_decode, common_inputs)
 
     def _execute_sparse_flash_attention_process(
         self,
@@ -1025,6 +1181,71 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         if num_decode_tokens == 0:
             # Pure prefill batch (colocate debug only).
             _check_device_kv_cache_exist()
+            return super()._execute_sparse_flash_attention_process(
+                ql_nope,
+                q_pe,
+                kv_cache,
+                topk_indices,
+                attn_metadata,
+                actual_seq_lengths_query,
+                actual_seq_lengths_key,
+                block_table=block_table,
+            )
+
+        if self.lim_full_resident:
+            # offload_shared_indexer_only: full layers attend their NPU paged
+            # cache directly with the top-k token ids (standard non-offload
+            # flow). No miss onboarding is issued for them. Under
+            # miss_onboard_mode=side_stream, owners with shared members use
+            # this point - right after the indexer filled the shared top-k
+            # buffer - to launch their group's miss pre-copy on the side
+            # stream, hidden behind this layer's attention + MoE compute.
+            #
+            # SP padding: sequence-parallel MoE pads the batch's query rows
+            # to the TP size, but the standard lightning indexer selection
+            # only returns rows for the real tokens. Normalize to 3D and pad
+            # the trailing dummy rows with zero indices (token 0 of request
+            # row 0, same convention as the dummy ring). The zero block is
+            # cached on the impl; only the concatenated result is a fresh
+            # allocation.
+            if topk_indices.dim() == 2:
+                topk_indices = topk_indices.unsqueeze(1)
+            if ql_nope.shape[0] > topk_indices.shape[0]:
+                pad_rows = ql_nope.shape[0] - topk_indices.shape[0]
+                pad = self._lim_topk_pad_zeros
+                if pad is None or pad.shape[0] < pad_rows or pad.shape[1:] != topk_indices.shape[1:]:
+                    pad = topk_indices.new_zeros((pad_rows, *topk_indices.shape[1:]))
+                    self._lim_topk_pad_zeros = pad
+                topk_indices = torch.cat([topk_indices, pad[:pad_rows]], dim=0)
+            if (
+                self.use_fused_overlap
+                and self.use_side_stream_onboard
+                and self._lim_share_members
+                and num_prefills == 0
+            ):
+                self._launch_fused_overlap_group_onboard(
+                    topk_indices,
+                    attn_metadata,
+                    actual_seq_lengths_query,
+                    actual_seq_lengths_key,
+                    num_decodes=num_decodes,
+                    num_decode_tokens=num_decode_tokens,
+                )
+            if self.use_fused_overlap and self._lim_share_members and num_prefills == 0:
+                # Pure-fused plan flow: the group owner runs the external LRU
+                # plan at its attention time even though it attends its NPU
+                # paged cache through the standard kernel - the shared
+                # members reuse the plan exactly as in pure fused_overlap.
+                # Without this, the plan silently shifts to the first member
+                # at a later point in the step.
+                self._run_group_plan_for_members(
+                    topk_indices[:num_decode_tokens],
+                    attn_metadata,
+                    actual_seq_lengths_query,
+                    actual_seq_lengths_key,
+                    num_decodes=num_decodes,
+                    num_decode_tokens=num_decode_tokens,
+                )
             return super()._execute_sparse_flash_attention_process(
                 ql_nope,
                 q_pe,

@@ -7,7 +7,6 @@ import logging
 import math
 import threading
 import time
-from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -37,12 +36,24 @@ class ConsumerReadState:
     layer_metadata: dict[str, Any]
     main_name_to_idx: dict[str, int]
     cpu_pools: list[tuple[Any, Any] | None]
-    main_gva_bases: list[tuple[int, int]]
-    main_block_lens: list[tuple[int, int]]
+    # Combined pull-layer order (offloaded + device-resident full layers):
+    # destination pointer pairs and per-block byte lengths are indexed by
+    # that combined order; entries are None only when the destination is
+    # unavailable on this rank (TP-shared CPU pool on non-zero TP ranks).
+    main_gva_bases: list[tuple[int, int] | None]
+    main_block_lens: list[tuple[int, int] | None]
     indexer_tensors: list[Any | None]
     indexer_scale_tensors: list[Any | None]
     dest_blocks_by_req: dict[str, tuple[list[int], list[int]]]
-    get_offload_layer_id: Callable[[str], int]
+    # per_rank_dest[i] is True when layer i is a device-resident full layer
+    # (offload_shared_indexer_only): its destination is this rank's own NPU
+    # paged cache, so every rank pulls the whole contributor block list with
+    # no D-TP split; False layers share the TP0 CPU pool and split by rank.
+    per_rank_dest: list[bool]
+    # topk_base_index[i] is the offload-layer id of shared layer i (for the
+    # hot-row/selection bookkeeping), or -1 for full layers which have no
+    # host-side selection buffers.
+    topk_base_index: list[int]
 
 
 def _coalesce_desc(
@@ -317,15 +328,10 @@ class MembPullReadThread(threading.Thread):
         if pool_idx is None:
             logger.warning("MembPull _do_read: layer %s not in main names, skip", layer_name)
             return None
-        offload_id = state.get_offload_layer_id(layer_name)
-        if pool_idx != offload_id:
-            logger.debug(
-                "MembPull _do_read: layer-order mismatch for %s -- pull _main_names "
-                "idx=%d != resident offload_id=%d. Using offload_id.",
-                layer_name,
-                pool_idx,
-                offload_id,
-            )
+        if not (0 <= pool_idx < len(state.topk_base_index) and 0 <= pool_idx < len(state.per_rank_dest)):
+            raise RuntimeError(f"MembPull per-layer pull metadata is missing for {layer_name}")
+        offload_id = state.topk_base_index[pool_idx]
+        per_rank_dest = state.per_rank_dest[pool_idx]
         p_meta = p_layer_meta.get(layer_name)
         if p_meta is None:
             logger.warning(
@@ -346,14 +352,21 @@ class MembPullReadThread(threading.Thread):
             )
         p_has_indexer = bool(p_meta.get("has_indexer", len(p_base_addrs) > main_tensor_count))
 
-        try:
-            k_cpu_ptr, v_cpu_ptr = state.main_gva_bases[offload_id]
-            d_k_len, d_v_len = state.main_block_lens[offload_id]
-        except IndexError as error:
-            raise RuntimeError(f"MembPull shared CPU pool metadata is missing for {layer_name}") from error
+        dest_bases = state.main_gva_bases[pool_idx]
+        dest_lens = state.main_block_lens[pool_idx]
+        if dest_bases is None or dest_lens is None:
+            # TP-shared CPU pool on a non-zero TP rank: this rank cannot be a
+            # main destination (the first contributor on TP0 pulls instead).
+            k_cpu_ptr, v_cpu_ptr = None, None
+            d_k_len, d_v_len = 0, 0
+        else:
+            k_cpu_ptr, v_cpu_ptr = dest_bases
+            d_k_len, d_v_len = dest_lens
+        if per_rank_dest and (k_cpu_ptr is None or v_cpu_ptr is None):
+            raise RuntimeError(f"MembPull per-rank HBM destination is missing for full-resident layer {layer_name}")
         p_k_len = p_block_len[0] * p_block_size_scale[0]
         p_v_len = p_block_len[1] * p_block_size_scale[1]
-        if (p_k_len, p_v_len) != (d_k_len, d_v_len):
+        if (k_cpu_ptr is not None) and (p_k_len, p_v_len) != (d_k_len, d_v_len):
             raise RuntimeError(
                 f"MembPull main KV layout mismatch for {layer_name}: P=({p_k_len}, {p_v_len}), D=({d_k_len}, {d_v_len})"
             )
@@ -417,6 +430,7 @@ class MembPullReadThread(threading.Thread):
             "layer_name": layer_name,
             "pool_idx": pool_idx,
             "offload_id": offload_id,
+            "per_rank_dest": per_rank_dest,
             "p_k_base": p_base_addrs[0],
             "p_v_base": p_base_addrs[1],
             "p_k_len": p_block_len[0] * p_block_size_scale[0],
@@ -474,11 +488,13 @@ class MembPullReadThread(threading.Thread):
 
         dest = self._wait_for_dest_blocks(ext_req_id, layer_name)
         all_d_main_ids, all_d_indexer_ids = dest
-        # Only the group's first contributor (group_member_idx == 0) pulls main; the rest
-        # skip it entirely. P broadcasts the full p_main_block_ids to every contributor, so
-        # resolve/validate the main destination range only for the one that actually pulls
-        # (a non-zero contributor may have no main destination range for this chunk).
-        owns_main = group_member_idx == 0
+        # Only the group's first contributor (group_member_idx == 0) pulls a
+        # TP-shared main pool; the rest skip it entirely. Device-resident full
+        # layers (per_rank_dest) are rank-local: every contributor pulls its
+        # own chunk into this rank's HBM paged cache. P broadcasts the full
+        # p_main_block_ids to every contributor, so resolve/validate the main
+        # destination range only for one that actually pulls.
+        owns_main = layer["per_rank_dest"] or group_member_idx == 0
         d_main_ids: list[int] = []
         if owns_main:
             main_end_block = main_start_block + len(p_main_block_ids)
@@ -525,15 +541,24 @@ class MembPullReadThread(threading.Thread):
         n_main = 0
         n_indexer = 0
 
-        # Main MLA is replicated across P ranks and already split across D TP; only the
-        # group's first contributor pulls it, so it is neither duplicated nor fine-split.
-        pull_main = layer["k_cpu_ptr"] is not None and layer["v_cpu_ptr"] is not None and group_member_idx == 0
+        # Main MLA destinations come in two flavors. The TP-shared CPU pool is
+        # replicated across P ranks and already split across D TP: only the
+        # group's first contributor pulls it, and this rank takes just its
+        # _tp_block_range slice. Device-resident full layers
+        # (per_rank_dest under offload_shared_indexer_only) pull the whole
+        # contributor block list into this rank's HBM paged cache with no
+        # D-TP split, because every rank owns a private full cache.
+        pull_main = (
+            layer["k_cpu_ptr"] is not None
+            and layer["v_cpu_ptr"] is not None
+            and (layer["per_rank_dest"] or group_member_idx == 0)
+        )
         if pull_main and len(p_main_block_ids) != len(d_main_ids):
             raise RuntimeError(
                 f"MembPull main block count mismatch for req {ext_req_id}: "
                 f"P={len(p_main_block_ids)}, D={len(d_main_ids)}"
             )
-        if pull_main:
+        if pull_main and not layer["per_rank_dest"]:
             owned_start, owned_end = _tp_block_range(
                 len(d_main_ids),
                 self.tp_rank,
@@ -718,18 +743,21 @@ class MembPullReadThread(threading.Thread):
                 ratio,
             )
             if not local_ptrs:
-                owned_main_start, owned_main_end = _tp_block_range(
-                    len(p_main_block_ids),
-                    self.tp_rank,
-                    self._state.tp_size,
-                    main_start_block,
-                )
-                owns_requested_main = (
-                    group_member_idx == 0
-                    and layer["k_cpu_ptr"] is not None
-                    and layer["v_cpu_ptr"] is not None
-                    and owned_main_end > owned_main_start
-                )
+                if layer["per_rank_dest"]:
+                    owns_requested_main = layer["k_cpu_ptr"] is not None and len(p_main_block_ids) > 0
+                else:
+                    owned_main_start, owned_main_end = _tp_block_range(
+                        len(p_main_block_ids),
+                        self.tp_rank,
+                        self._state.tp_size,
+                        main_start_block,
+                    )
+                    owns_requested_main = (
+                        group_member_idx == 0
+                        and layer["k_cpu_ptr"] is not None
+                        and layer["v_cpu_ptr"] is not None
+                        and owned_main_end > owned_main_start
+                    )
                 owns_requested_indexer = (
                     layer["indexer"] is not None and read_info is not None and bool(read_info["d_indexer_ids"])
                 )

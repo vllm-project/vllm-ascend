@@ -1,7 +1,7 @@
 import contextlib
 import os
 import typing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from zlib import adler32
 
 import numpy as np
@@ -17,7 +17,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     get_tp_group,
 )
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backend import AttentionBackend
@@ -69,6 +69,55 @@ FSA_SELECTION_MEMBERSHIP_STORAGE_INT16_COUNT = (
 FSA_SELECTION_MEMBERSHIP_REQUIRER_COLUMNS = (
     FSA_SELECTION_MEMBERSHIP_CONTROL_OFFSET_INT16_CNT + FSA_SELECTION_MEMBERSHIP_CONTROL_INT16_COUNT
 )
+
+# Head-dim caps for the npu_lim_copy_descriptors side-stream pre-copy kernel.
+# They mirror LCD_KV_DIM_MAX / LCD_ROPE_DIM_MAX in
+# csrc/attention/lim_copy_descriptors/op_kernel/lim_copy_descriptors.cpp; the
+# manager validates the deployment against them so a kernel/Python mismatch
+# fails loudly at configure time instead of corrupting GM at decode time.
+FS_GROUP_KV_DIM_MAX = 512
+FS_GROUP_ROPE_DIM_MAX = 64
+
+# Sentinel for the lazily-resolved npu_lim_copy_descriptors operator handle.
+_FS_COPY_OP_UNRESOLVED = object()
+
+
+@dataclass
+class _FSGroupRuntime:
+    """Side-stream onboarding state for one shared-indexer selection group.
+
+    ``plan_ready_event`` orders the side stream after the group's external
+    plan (planner host callback + miss-plan NPU mirrors + TP broadcast) on
+    ``fused_plan_stream``; ``done_events`` order each member's fused
+    attention after its pre-copy. All objects are created once (outside
+    graph capture) and reused every step. ``active_geometry`` carries the
+    per-step ``[active_rows, block_table_width]`` kernel geometry and is
+    rewritten on the side stream itself, so it stays private to this group
+    (a later group's fill can never overwrite values an earlier group's
+    in-flight kernel is still reading). ``last_launch_token`` holds the
+    ForwardContext object of the forward pass that last launched this
+    group's onboarding; members compare it against their own pass before
+    taking the pre-onboarded path, so a pass whose owner never launched
+    (e.g. a draft reuse step or a mixed prefill batch) falls back to inline
+    miss resolution inside the fused attention operator.
+
+    ``host_ptrs`` / ``dev_ptrs`` are static per member: the shared CPU pool
+    GVA bases (source) and the NPU selection buffer bases (destination) as
+    int64 [2] tensors, resolved once at configure time.
+    """
+
+    member_names: list[str]
+    host_ptrs: dict[str, torch.Tensor]
+    dev_ptrs: dict[str, torch.Tensor]
+    plan_ready_event: object = None
+    done_events: dict[str, object] = field(default_factory=dict)
+    active_geometry: torch.Tensor | None = None
+    # Per-num_tokens pinned host sources for active_geometry: host-scalar ->
+    # NPU copies are synchronous aclrtMemcpy (uncapturable), so the geometry
+    # travels as an async pinned->device copy instead. One pinned buffer per
+    # capture size keeps each recorded graph reading its own constant source.
+    geometry_host_buffers: dict = field(default_factory=dict)
+    last_launch_token: object = None
 
 
 _SUBSCRIBED_COMPUTE_STREAMS: set[object] = set()
@@ -490,6 +539,16 @@ class SparseKVOffloadManager:
         self.fused_overlap_plan_topk: int | None = None
         self.fused_overlap_plan_num_tokens = 0
         self.fused_overlap_plan_membership_map: torch.Tensor | None = None
+        self.fused_overlap_plan_step_token: object = None
+        # Shared-indexer group runtime (offload_shared_indexer_only +
+        # miss_onboard_mode=side_stream). Populated by configure_fs_groups
+        # after register_kv_caches; empty otherwise.
+        self._fs_group_states: dict[str, _FSGroupRuntime] = {}
+        self._fs_group_by_member: dict[str, str] = {}
+        self._fs_group_side_stream = None
+        self._fs_group_params: torch.Tensor | None = None
+        self._fs_copy_op_resolved: object = _FS_COPY_OP_UNRESOLVED
+        self.full_resident_layer_names: list[str] = []
         max_block_num = cdiv(self.max_model_len, self.block_size)
         self.block_table_cpu = torch.zeros(
             [self.max_num_reqs, max_block_num],
@@ -591,11 +650,30 @@ class SparseKVOffloadManager:
         self,
         kv_cache_config: KVCacheConfig,
     ) -> int:
-        assert len(kv_cache_config.kv_cache_groups) == 1, "Hybrid KV is not supported."
-        kv_cache_spec = kv_cache_config.kv_cache_groups[0].kv_cache_spec
-        if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
-            kv_cache_spec = next(iter(kv_cache_spec.kv_cache_specs.values()))
-        return kv_cache_spec.block_size
+        # Under offload_shared_indexer_only the hybrid KV manager splits the
+        # layers into a device-resident group (full layers, store_on_host=False)
+        # and a host-pool group (shared-indexer layers, store_on_host=True), so
+        # more than one KV cache group is expected. All SFA (MLA) layers share
+        # one block size; collect it from the non-indexer specs and require a
+        # single unique value (indexer caches may use a different layout).
+        block_sizes = set()
+        for group in kv_cache_config.kv_cache_groups:
+            kv_cache_spec = group.kv_cache_spec
+            specs: list[tuple[str, typing.Any]] = []
+            if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
+                specs = list(kv_cache_spec.kv_cache_specs.items())
+            else:
+                specs = [("", kv_cache_spec)]
+            for layer_name, spec in specs:
+                if "indexer" in layer_name:
+                    continue
+                block_sizes.add(spec.block_size)
+        block_sizes.discard(None)
+        if not block_sizes:
+            raise ValueError("Sparse KV offload did not find any SFA KV cache specs to infer the block size.")
+        if len(block_sizes) != 1:
+            raise ValueError(f"Hybrid KV with mixed block sizes is not supported: {sorted(block_sizes)}")
+        return block_sizes.pop()
 
     @staticmethod
     def _as_cache_tuple(cache_or_caches) -> tuple[torch.Tensor, ...]:
@@ -603,10 +681,43 @@ class SparseKVOffloadManager:
             return (cache_or_caches,)
         return tuple(cache_or_caches)
 
-    def _register_offload_layers(self, kv_caches: dict[str, torch.Tensor]) -> None:
-        self.offload_layer_names = [layer_name for layer_name in kv_caches if "indexer" not in layer_name]
+    def _register_offload_layers(
+        self,
+        kv_caches: dict[str, torch.Tensor],
+        full_resident_layer_names: list[str] | None = None,
+    ) -> None:
+        full_resident_layer_names = [
+            layer_name
+            for layer_name in (full_resident_layer_names or [])
+            if "indexer" not in layer_name and layer_name in kv_caches
+        ]
+        full_resident_set = set(full_resident_layer_names)
+        self.offload_layer_names = [
+            layer_name
+            for layer_name in kv_caches
+            if "indexer" not in layer_name and layer_name not in full_resident_set
+        ]
         if not self.offload_layer_names:
             raise ValueError("Sparse KV offload did not find SFA KV cache layers.")
+        # Full (indexer-owner) layers kept device-resident under
+        # offload_shared_indexer_only: they keep their standard NPU paged
+        # (k, v) caches and never join the CPU pool / hot-row flow. Publish
+        # their device bases and per-block byte lengths so the PD connector
+        # can pull their prompt KV straight into rank-local HBM.
+        self.full_resident_layer_names = full_resident_layer_names
+        self.full_resident_k_bases: list[int] = []
+        self.full_resident_v_bases: list[int] = []
+        self.full_resident_block_lens: list[tuple[int, int]] = []
+        for layer_name in full_resident_layer_names:
+            k_cache, v_cache = self._as_cache_tuple(kv_caches[layer_name])[:2]
+            self.full_resident_k_bases.append(k_cache.data_ptr())
+            self.full_resident_v_bases.append(v_cache.data_ptr())
+            self.full_resident_block_lens.append(
+                (
+                    k_cache.numel() * k_cache.element_size() // self.kv_cache_config.num_blocks,
+                    v_cache.numel() * v_cache.element_size() // self.kv_cache_config.num_blocks,
+                )
+            )
 
         self.num_layers = len(self.offload_layer_names)
         self.layer_name_to_offload_id = {
@@ -614,9 +725,10 @@ class SparseKVOffloadManager:
         }
 
         logger.info_once(
-            "Sparse KV offload registered %s layers (%s target layers).",
+            "Sparse KV offload registered %s layers (%s target layers, %s full-resident layers).",
             self.num_layers,
             self.num_target_layers,
+            len(self.full_resident_layer_names),
         )
         self.mtp_layer_id = self.num_layers - 1 if self.num_layers != self.num_target_layers else -1
         if self.tp_rank == 0:
@@ -751,8 +863,9 @@ class SparseKVOffloadManager:
     def register_kv_caches(
         self,
         kv_caches: dict[str, torch.Tensor],
+        full_resident_layer_names: list[str] | None = None,
     ):
-        self._register_offload_layers(kv_caches)
+        self._register_offload_layers(kv_caches, full_resident_layer_names)
 
         # register topk_buffer and cpu kv_cache
         self.topk_buffers_k: list[torch.Tensor] = []
@@ -785,6 +898,11 @@ class SparseKVOffloadManager:
             )
         self.token_size_bytes_k = kv_head_num * head_dim_k * dtype.itemsize
         self.token_size_bytes_v = kv_head_num * head_dim_v * dtype.itemsize
+        # Head dims consumed by the side-stream pre-copy kernel (bf16
+        # elements per K-latent / rope row); validated against the kernel's
+        # compile-time caps in configure_fs_groups.
+        self.fs_head_dim_k = head_dim_k
+        self.fs_head_dim_v = head_dim_v
         if self.topk_buffer_size % self.block_size != 0:
             raise ValueError(
                 "Sparse KV offload topk_buffer_size must be divisible by "
@@ -814,6 +932,31 @@ class SparseKVOffloadManager:
             self.fused_plan_status_npu = self.fused_plan_metadata_npu[:1]
             self.fused_plan_current_linear_slots_npu = self.fused_plan_metadata_npu[1:]
             self.current_kv_by_layer: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+            # NPU staging for one group's external plan miss data, broadcast
+            # from TP0 to all ranks on fused_plan_stream (counts | tokens |
+            # slots | phys rows), plus the pre-computed linear destination
+            # slots for the pre-copy kernel launches.
+            fs_rows = self.max_num_topk_rows
+            fs_plan_int32_count = fs_rows * (3 * self.topk + 1)
+            self.fs_group_plan_staging_npu = torch.zeros(fs_plan_int32_count, dtype=torch.int32, device=device)
+            self.fs_group_plan_counts_npu = self.fs_group_plan_staging_npu[:fs_rows]
+            self.fs_group_plan_tokens_npu = self.fs_group_plan_staging_npu[fs_rows : fs_rows * (self.topk + 1)].view(
+                fs_rows, self.topk
+            )
+            self.fs_group_plan_slots_npu = self.fs_group_plan_staging_npu[
+                fs_rows * (self.topk + 1) : fs_rows * (2 * self.topk + 1)
+            ].view(fs_rows, self.topk)
+            self.fs_group_plan_phys_npu = self.fs_group_plan_staging_npu[-fs_rows:]
+            self.fs_group_dst_slots_npu = torch.zeros(fs_rows * self.topk, dtype=torch.int32, device=device).view(
+                fs_rows, self.topk
+            )
+            # Static capacity row (ones * topk_buffer_size) so the linear-slot
+            # fold broadcasts phys[:n, 1] * capacity into the preallocated dst
+            # buffer without any per-step allocation (torch.mul(out=) does not
+            # size-grow an out view from [n, 1] to [n, topk]).
+            self.fs_group_capacity_row = (
+                torch.ones(1, self.topk, dtype=torch.int32, device=device) * self.topk_buffer_size
+            )
         self.d2h_size_npu = torch.empty(1, dtype=torch.int32, device=device)
         self.d2h_token_indices_npu = torch.arange(self.max_num_tokens, dtype=torch.int64, device=device)
 
@@ -1500,6 +1643,7 @@ class SparseKVOffloadManager:
         selection_membership_map: torch.Tensor,
         capturing: bool = False,
         skip_topk: bool = False,
+        skip_save_wait: bool = False,
     ) -> bool:
         self._validate_fused_overlap_external_plan_inputs(
             num_tokens,
@@ -1540,6 +1684,15 @@ class SparseKVOffloadManager:
                     non_blocking=capturing,
                 )
             return True
+        if self._fused_overlap_plan_already_run_this_pass(layer_id, num_tokens, capturing):
+            # This layer's external plan already ran on fused_plan_stream in
+            # the current forward pass - either from the side-stream group
+            # launch (miss_onboard_mode=side_stream) or from the owner-time
+            # group plan under offload_shared_indexer_only. The shared
+            # membership map columns are current; a second planner run would
+            # see its own LRU updates and emit an all-hit plan over slots
+            # that were never gathered.
+            return True
 
         def run_planner(enqueue: bool) -> None:
             planner = (
@@ -1576,38 +1729,46 @@ class SparseKVOffloadManager:
                 self.lru_visible_seq_lens_ptr,
             )
 
+        # Metadata batching: req_ids / stable_prefix / visible_seq are
+        # identical for every group plan in a forward pass (only the topk
+        # differs per group), so stage them once per pass instead of once
+        # per plan (22 redundant D2H triplets per decode step otherwise).
+        meta_staged = (
+            getattr(self, "_plan_shared_meta_token", None) is get_forward_context()
+            if is_forward_context_available()
+            else False
+        )
+
         def copy_inputs(non_blocking: bool) -> None:
-            for target, tensor in (
-                (self.lru_topk_indices_cpu, topk_indices_npu),
-                (self.lru_req_ids_cpu, req_ids_npu),
-                (self.lru_stable_prefix_lens_cpu, stable_prefix_lens_npu),
-                (self.lru_visible_seq_lens_cpu, visible_seq_lens_npu),
-            ):
+            pairs = [(self.lru_topk_indices_cpu, topk_indices_npu)]
+            if not meta_staged:
+                pairs += [
+                    (self.lru_req_ids_cpu, req_ids_npu),
+                    (self.lru_stable_prefix_lens_cpu, stable_prefix_lens_npu),
+                    (self.lru_visible_seq_lens_cpu, visible_seq_lens_npu),
+                ]
+            for target, tensor in pairs:
                 target[:num_tokens].copy_(tensor, non_blocking=non_blocking)
                 if non_blocking and not capturing:
                     tensor.record_stream(self.fused_plan_stream)
+            if not meta_staged and is_forward_context_available():
+                self._plan_shared_meta_token = get_forward_context()
 
         if async_plan:
-            plan_inputs_ready = torch_npu.npu.current_stream().record_event()
-            with torch_npu.npu.stream(self.fused_plan_stream):
-                self.fused_plan_stream.wait_event(plan_inputs_ready)
-                if self.tp_rank == 0:
-                    copy_inputs(non_blocking=True)
-                    run_planner(enqueue=True)
-                    self.fused_plan_current_linear_slots_npu[:num_tokens].copy_(
-                        self.lru_physical_row_workspace[
-                            self.max_num_topk_rows * 2 : self.max_num_topk_rows * 2 + num_tokens
-                        ],
-                        non_blocking=True,
-                    )
-                    if capturing and self.tp_size > 1:
-                        self.fused_plan_stream.wait_stream(self.current_kv_save_stream)
-                self.tp_group.broadcast(self.fused_plan_metadata_npu, src=0)
-            self.fused_overlap_plan_owner_layer_id = layer_id
-            self.fused_overlap_plan_topk = self.topk
-            self.fused_overlap_plan_num_tokens = num_tokens
-            self.fused_overlap_plan_membership_map = selection_membership_map
-            return True
+            return self._run_fused_overlap_plan_async(
+                layer_name=layer_name,
+                layer_id=layer_id,
+                num_tokens=num_tokens,
+                plan_storage=plan_storage,
+                encoded_plan_stride=encoded_plan_stride,
+                capturing=capturing,
+                selection_membership_map=selection_membership_map,
+                run_planner=run_planner,
+                copy_inputs=copy_inputs,
+                skip_save_wait=skip_save_wait,
+                mirror_miss_plan=False,
+                plan_ready_event=None,
+            )
 
         planner_error = None
         if self.tp_rank == 0:
@@ -1637,6 +1798,113 @@ class SparseKVOffloadManager:
         self.fused_overlap_plan_topk = self.topk
         self.fused_overlap_plan_num_tokens = num_tokens
         self.fused_overlap_plan_membership_map = selection_membership_map
+        return True
+
+    def _fused_overlap_plan_already_run_this_pass(self, layer_id: int, num_tokens: int, capturing: bool) -> bool:
+        """Whether this layer's plan already ran during the current forward pass.
+
+        Only meaningful for the side-stream group onboarding, where the group
+        owner launches the plan-owner member's external plan early
+        (launch_fs_group_onboard). The ForwardContext object identity is the
+        step token: it is stable across one forward pass and distinct across
+        passes, including inside ACL graph capture recording.
+        """
+        if not (
+            self.fused_overlap_plan_owner_layer_id == layer_id
+            and self.fused_overlap_plan_num_tokens == num_tokens
+            and self.fused_overlap_plan_topk == self.topk
+            and getattr(self, "fused_overlap_plan_step_token", None) is not None
+            and is_forward_context_available()
+        ):
+            return False
+        return self.fused_overlap_plan_step_token is get_forward_context()
+
+    def _run_fused_overlap_plan_async(
+        self,
+        *,
+        layer_name: str,
+        layer_id: int,
+        num_tokens: int,
+        plan_storage: torch.Tensor,
+        encoded_plan_stride: int,
+        capturing: bool,
+        selection_membership_map: torch.Tensor,
+        run_planner,
+        copy_inputs,
+        mirror_miss_plan: bool,
+        plan_ready_event,
+        skip_save_wait: bool = False,
+    ) -> bool:
+        """Enqueue the external LRU plan on fused_plan_stream (stream-ordered).
+
+        ``mirror_miss_plan`` additionally mirrors the planner's miss lists and
+        logical->physical row map into the NPU staging buffers (TP0) and
+        broadcasts them to every TP rank, so the side-stream pre-copy kernel
+        can consume them without any host reads. ``plan_ready_event`` (when
+        given) is recorded on fused_plan_stream after everything the side
+        stream depends on, ordering the pre-copy after the plan.
+        """
+        plan_inputs_ready = torch_npu.npu.current_stream().record_event()
+        with torch_npu.npu.stream(self.fused_plan_stream):
+            self.fused_plan_stream.wait_event(plan_inputs_ready)
+            if self.tp_rank == 0:
+                copy_inputs(non_blocking=True)
+                run_planner(enqueue=True)
+                self.fused_plan_current_linear_slots_npu[:num_tokens].copy_(
+                    self.lru_physical_row_workspace[
+                        self.max_num_topk_rows * 2 : self.max_num_topk_rows * 2 + num_tokens
+                    ],
+                    non_blocking=True,
+                )
+                if mirror_miss_plan:
+                    # Stream-ordered after the planner host callback: the
+                    # miss lists / physical rows are pinned CPU tensors the
+                    # callback fills before these H2D mirrors execute.
+                    self.fs_group_plan_counts_npu[:num_tokens].copy_(
+                        self.lru_miss_count_cpu_list[layer_id][:num_tokens],
+                        non_blocking=True,
+                    )
+                    self.fs_group_plan_tokens_npu[:num_tokens].copy_(
+                        self.lru_miss_tokens_cpu_list[layer_id][:num_tokens],
+                        non_blocking=True,
+                    )
+                    self.fs_group_plan_slots_npu[:num_tokens].copy_(
+                        self.lru_miss_slots_cpu_list[layer_id][:num_tokens],
+                        non_blocking=True,
+                    )
+                    self.fs_group_plan_phys_npu[:num_tokens].copy_(
+                        self.lru_physical_row_workspace[:num_tokens],
+                        non_blocking=True,
+                    )
+                if (
+                    capturing
+                    and self.tp_size > 1
+                    and not mirror_miss_plan
+                    and not skip_save_wait
+                ):
+                    # Member-time plan: order after this step's current-KV
+                    # D2H (the planner's CPU-pool view includes it). SKIPPED
+                    # for the group launch (mirror_miss_plan): the owner is
+                    # device-resident, nothing has been recorded on
+                    # current_kv_save_stream yet in this captured step, and
+                    # an event wait without a matching record is rejected by
+                    # ACL graph capture. The members' own current-KV ordering
+                    # is preserved by inject_current_kv_into_selection,
+                    # which waits current_kv_save_stream after their D2H.
+                    self.fused_plan_stream.wait_stream(self.current_kv_save_stream)
+            if mirror_miss_plan:
+                # Distribute the miss plan to every TP rank: the shared CPU
+                # pool is TP0-owned, so only TP0 runs the planner. Only the
+                # live prefix is broadcast (counts | tokens | slots | phys).
+                self.tp_group.broadcast(self.fs_group_plan_staging_npu[: num_tokens * (3 * self.topk + 1)], src=0)
+            self.tp_group.broadcast(self.fused_plan_metadata_npu, src=0)
+            if plan_ready_event is not None:
+                self.fused_plan_stream.record_event(plan_ready_event)
+        self.fused_overlap_plan_owner_layer_id = layer_id
+        self.fused_overlap_plan_topk = self.topk
+        self.fused_overlap_plan_num_tokens = num_tokens
+        self.fused_overlap_plan_membership_map = selection_membership_map
+        self.fused_overlap_plan_step_token = get_forward_context() if is_forward_context_available() else None
         return True
 
     def _validate_fused_overlap_external_plan_inputs(
@@ -1727,6 +1995,302 @@ class SparseKVOffloadManager:
     def wait_for_current_kv_writeback(self, capturing: bool = False) -> None:
         if self.use_fused_overlap and capturing and self.tp_rank == 0:
             torch_npu.npu.current_stream().wait_stream(self.current_kv_save_stream)
+
+    # ------------------------------------------------------------------
+    # Shared-indexer group onboarding (offload_shared_indexer_only +
+    # miss_onboard_mode=side_stream)
+    # ------------------------------------------------------------------
+    def _get_fs_copy_op(self):
+        """Lazily resolve npu_lim_copy_descriptors; None on older builds."""
+        if self._fs_copy_op_resolved is _FS_COPY_OP_UNRESOLVED:
+            op = None
+            for namespace in (
+                getattr(torch.ops, "_C_ascend", None),
+                getattr(torch.ops, "custom", None),
+            ):
+                if namespace is None:
+                    continue
+                op = getattr(namespace, "npu_lim_copy_descriptors", None)
+                if op is not None:
+                    break
+            if op is None:
+                logger.warning_once(
+                    "npu_lim_copy_descriptors is not registered in the installed "
+                    "vllm_ascend_C build; sparse_kv_offload_config."
+                    "miss_onboard_mode=side_stream falls back to inline miss "
+                    "resolution inside the fused attention operator. Rebuild "
+                    "vllm_ascend_C with csrc/attention/lim_copy_descriptors to "
+                    "enable the side-stream pre-copy."
+                )
+            self._fs_copy_op_resolved = op
+        return self._fs_copy_op_resolved
+
+    @property
+    def fs_group_onboard_ready(self) -> bool:
+        return bool(getattr(self, "_fs_group_states", None)) and self._fs_group_params is not None
+
+    def configure_fs_groups(self, owner_to_members: dict[str, list[str]]) -> None:
+        """Bind the shared-indexer groups that get side-stream onboarding.
+
+        Called by the model runner after register_kv_caches and before ACL
+        graph capture. Only resident owners' groups are passed in; when the
+        npu_lim_copy_descriptors extension is unavailable the group table
+        stays empty and every member keeps the inline miss path.
+        """
+        self._fs_group_states = {}
+        self._fs_group_by_member = {}
+        self._fs_group_side_stream = None
+        self._fs_group_params = None
+        if not owner_to_members or not any(owner_to_members.values()):
+            return
+        op = self._get_fs_copy_op()
+        if op is None:
+            return
+        if self.fs_head_dim_k > FS_GROUP_KV_DIM_MAX or self.fs_head_dim_v > FS_GROUP_ROPE_DIM_MAX:
+            raise RuntimeError(
+                "side-stream miss onboarding head dims exceed the "
+                "npu_lim_copy_descriptors kernel caps (LCD_KV_DIM_MAX="
+                f"{FS_GROUP_KV_DIM_MAX}, LCD_ROPE_DIM_MAX={FS_GROUP_ROPE_DIM_MAX}): "
+                f"kv_lora_rank={self.fs_head_dim_k}, qk_rope_head_dim={self.fs_head_dim_v}"
+            )
+        device = self.topk_buffers_k[0].device
+        # params = [block_size, capacity(topk_buffer_size), miss_stride(topk),
+        #           kv_dim, rope_dim, row_capacity(max_num_topk_rows)]; the
+        # kernel bounds linear destination slots by row_capacity * capacity
+        # (the whole selection buffer).
+        self._fs_group_params = torch.tensor(
+            [
+                self.block_size,
+                self.topk_buffer_size,
+                self.topk,
+                self.fs_head_dim_k,
+                self.fs_head_dim_v,
+                self.max_num_topk_rows,
+            ],
+            dtype=torch.int64,
+            device=device,
+        )
+        for owner_name, member_names in owner_to_members.items():
+            host_ptrs: dict[str, torch.Tensor] = {}
+            dev_ptrs: dict[str, torch.Tensor] = {}
+            for member_name in member_names:
+                layer_id = self._get_offload_layer_id(member_name)
+                host_ptrs[member_name] = torch.tensor(
+                    [self.gvas_k_bases[layer_id], self.gvas_v_bases[layer_id]],
+                    dtype=torch.int64,
+                    device=device,
+                )
+                dev_ptrs[member_name] = torch.tensor(
+                    [self.addr_k_bases[layer_id], self.addr_v_bases[layer_id]],
+                    dtype=torch.int64,
+                    device=device,
+                )
+            state = _FSGroupRuntime(
+                member_names=list(member_names),
+                host_ptrs=host_ptrs,
+                dev_ptrs=dev_ptrs,
+                plan_ready_event=None,
+                done_events={},
+                active_geometry=torch.zeros(2, dtype=torch.int64, device=device),
+            )
+            self._fs_group_states[owner_name] = state
+            for member_name in member_names:
+                self._fs_group_by_member[member_name] = owner_name
+        logger.info(
+            "side-stream miss onboarding configured for %s shared-indexer groups "
+            "(%s shared members) on miss_onboard_mode=side_stream.",
+            len(self._fs_group_states),
+            sum(len(state.member_names) for state in self._fs_group_states.values()),
+        )
+
+    def fs_group_launched_for(self, member_impl) -> bool:
+        """Whether the member's group onboarding launched in this forward pass."""
+        member_name = member_impl._offload_layer_name()
+        owner_name = self._fs_group_by_member.get(member_name)
+        if owner_name is None:
+            return False
+        state = self._fs_group_states.get(owner_name)
+        if state is None or state.last_launch_token is None:
+            return False
+        if not is_forward_context_available():
+            return False
+        return state.last_launch_token is get_forward_context()
+
+    def wait_fs_group_onboard(self, member_impl) -> None:
+        """Order the member's attention after the group's pre-copy.
+
+        The pre-copy kernels run on fused_plan_stream (capture-safe; see
+        launch_fs_group_onboard), so a stream join orders the member after
+        both the external plan and the copies.
+        """
+        fused_plan_stream = getattr(self, "fused_plan_stream", None)
+        if fused_plan_stream is None:
+            return
+        member_name = member_impl._offload_layer_name()
+        owner_name = self._fs_group_by_member.get(member_name)
+        if owner_name is None:
+            return
+        if self._fs_group_states.get(owner_name) is None:
+            return
+        torch_npu.npu.current_stream().wait_stream(fused_plan_stream)
+
+    def launch_fs_group_onboard(
+        self,
+        owner_impl,
+        topk_indices_decode: torch.Tensor,
+        common_inputs,
+    ) -> None:
+        """Pre-copy the group's miss KV on the side stream, at owner time.
+
+        Runs the plan-owner member's external LRU plan on fused_plan_stream
+        (early, during the resident owner's attention forward), mirrors the
+        miss plan to NPU, broadcasts it across TP, then launches one
+        npu_lim_copy_descriptors kernel per shared member on the side stream.
+        The copies overlap the owner's attention + MoE compute; each member
+        later waits only on its own done event and finds every top-k row
+        already resident in its selection buffer.
+        """
+        if not self.fs_group_onboard_ready:
+            return
+        owner_name = owner_impl._offload_layer_name()
+        state = self._fs_group_states.get(owner_name)
+        if state is None or not state.member_names:
+            return
+        num_tokens = topk_indices_decode.shape[0]
+        if num_tokens <= 0 or num_tokens > self.max_num_topk_rows:
+            return
+        if self.fused_overlap_membership_map is None or self.fused_overlap_membership_map_rows < num_tokens:
+            return
+        plan_owner = state.member_names[0]
+        plan_owner_layer_id = self._get_offload_layer_id(plan_owner)
+        capturing = get_forward_context().capturing if is_forward_context_available() else False
+        self._validate_fused_overlap_external_plan_inputs(
+            num_tokens,
+            topk_indices_decode.squeeze(1),
+            common_inputs.current_req_ids[:num_tokens],
+            common_inputs.stable_prefix_lens[:num_tokens],
+            common_inputs.full_kv_actual_seq[:num_tokens],
+            self.fused_overlap_membership_map,
+        )
+        plan_start = FSA_SELECTION_MEMBERSHIP_CONTROL_OFFSET_INT16_CNT - self.topk
+        plan_storage = self.fused_overlap_membership_map[
+            :num_tokens,
+            plan_start:FSA_SELECTION_MEMBERSHIP_REQUIRER_COLUMNS,
+        ]
+        encoded_plan_stride = self.fused_overlap_membership_map.stride(0)
+
+        def run_planner(enqueue: bool) -> None:
+            planner = (
+                self.sparse_kv_offload_cpp.enqueue_lru_resident_compact_with_plan_stable_rows
+                if enqueue
+                else self.sparse_kv_offload_cpp.lru_resident_compact_with_plan_stable_rows
+            )
+            planner(
+                self.lru_req_ids_ptr,
+                self.lru_last_req_ids_ptrs[plan_owner_layer_id],
+                self.lru_topk_indices_ptr,
+                self.lru_stable_prefix_lens_ptr,
+                self.lru_slot_to_token_ptrs[plan_owner_layer_id],
+                self.lru_slots_ptrs[plan_owner_layer_id],
+                self.lru_current_slots_ptr,
+                self.lru_miss_count_ptrs[plan_owner_layer_id],
+                self.lru_miss_tokens_ptrs[plan_owner_layer_id],
+                self.lru_miss_slots_ptrs[plan_owner_layer_id],
+                self.lru_token_mark_workspace_ptr,
+                self.lru_token_pos_workspace_ptr,
+                self.lru_slot_workspace_ptr,
+                self.lru_miss_position_workspace_ptr,
+                self.lru_epochs_ptr,
+                self.lru_physical_row_workspace_ptr,
+                self.max_num_topk_rows,
+                plan_storage.data_ptr(),
+                encoded_plan_stride,
+                num_tokens,
+                self.topk,
+                self.topk_buffer_size,
+                self.max_model_len,
+                self.lru_workspace_threads,
+                self.lru_workspace_threads,
+                self.lru_visible_seq_lens_ptr,
+                # Group side-stream pre-copy: encode assigned misses as HITS
+                # so the member kernels read the pre-copied selection rows
+                # and skip the inline host-pool gather (the npu_lim_copy_
+                # descriptors launches below fill those slots first; the
+                # fused_plan_stream join orders them before the members).
+                mark_misses_resident=True,
+            )
+
+        def copy_inputs(non_blocking: bool) -> None:
+            for target, tensor in (
+                (self.lru_topk_indices_cpu, topk_indices_decode.squeeze(1)),
+                (self.lru_req_ids_cpu, common_inputs.current_req_ids[:num_tokens]),
+                (self.lru_stable_prefix_lens_cpu, common_inputs.stable_prefix_lens[:num_tokens]),
+                (self.lru_visible_seq_lens_cpu, common_inputs.full_kv_actual_seq[:num_tokens]),
+            ):
+                target[:num_tokens].copy_(tensor, non_blocking=non_blocking)
+                if non_blocking and not capturing:
+                    tensor.record_stream(self.fused_plan_stream)
+
+        if not self._run_fused_overlap_plan_async(
+            layer_name=plan_owner,
+            layer_id=plan_owner_layer_id,
+            num_tokens=num_tokens,
+            plan_storage=plan_storage,
+            encoded_plan_stride=encoded_plan_stride,
+            capturing=capturing,
+            selection_membership_map=self.fused_overlap_membership_map,
+            run_planner=run_planner,
+            copy_inputs=copy_inputs,
+            mirror_miss_plan=True,
+            plan_ready_event=None,
+        ):
+            return
+
+        op = self._get_fs_copy_op()
+        assert op is not None
+        block_table = common_inputs.full_kv_block_table[:num_tokens]
+        block_table_width = block_table.shape[1]
+        # CANN ACL-graph capture requires every stream to be joined to the
+        # capture origin; fused_plan_stream already participates in the
+        # captured decode graph (external plan + mirrors + broadcast), and
+        # the member-side current-KV injection already joins it via
+        # current_stream().wait_stream(fused_plan_stream), which now also
+        # orders these pre-copy kernels before the member's fused attention.
+        with torch_npu.npu.stream(self.fused_plan_stream):
+            # Fold the logical->physical row map into the miss slots so the
+            # kernel receives linear destination slots
+            # (physical_row * capacity + slot); int32 is safe because
+            # physical rows are bounded by max_num_topk_rows (int16 plan
+            # encoding) and capacity by topk_buffer_size. In-place ops keep
+            # the side stream free of per-step allocations under capture.
+            torch.mul(
+                self.fs_group_plan_phys_npu[:num_tokens].unsqueeze(1),
+                self.fs_group_capacity_row,
+                out=self.fs_group_dst_slots_npu[:num_tokens],
+            )
+            self.fs_group_dst_slots_npu[:num_tokens].add_(self.fs_group_plan_slots_npu[:num_tokens])
+            geo_host = state.geometry_host_buffers.get(num_tokens)
+            if geo_host is None:
+                try:
+                    geo_host = torch.zeros(2, dtype=torch.int64, pin_memory=True)
+                except Exception:
+                    geo_host = torch.zeros(2, dtype=torch.int64)
+                state.geometry_host_buffers[num_tokens] = geo_host
+            geo_host[0] = num_tokens
+            geo_host[1] = block_table_width
+            state.active_geometry.copy_(geo_host, non_blocking=True)
+            for member_name in state.member_names:
+                op(
+                    self.fs_group_plan_tokens_npu[:num_tokens],
+                    self.fs_group_dst_slots_npu[:num_tokens],
+                    self.fs_group_plan_counts_npu[:num_tokens],
+                    block_table,
+                    state.host_ptrs[member_name],
+                    state.dev_ptrs[member_name],
+                    self._fs_group_params,
+                    state.active_geometry,
+                )
+        state.last_launch_token = get_forward_context() if is_forward_context_available() else None
 
     def _onload_topk_kv_cpu(self, args):
         # code that is incompatible with graph mode, compute here outside graph

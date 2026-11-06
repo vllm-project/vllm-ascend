@@ -2284,6 +2284,14 @@ class MooncakeConnectorWorker:
         rank before the connector is registered.  Reuse those addresses instead
         of exposing the six-element runtime tuple (NPU K/V, CPU K/V and top-k
         workspaces) as transfer destinations.
+
+        ``offload_shared_indexer_only``: full-resident (indexer-owner) layers
+        return None here so they fall through to the normal tensor
+        registration and pull READ destinations from their per-rank NPU paged
+        caches. For MLA (num_kv_heads == 1) every D-TP rank already performs a
+        full replicated pull (tp_num_need_pulls == 1), which is exactly the
+        per-rank semantics the feature needs - only the shared (host-pool)
+        layers route through the sparse Host layout below.
         """
         if not (
             self.transfer_backend == BACKEND_MEMFABRIC
@@ -2299,6 +2307,8 @@ class MooncakeConnectorWorker:
         )
 
         manager = get_sparse_kv_offload_manager()
+        if layer_name in getattr(manager, "full_resident_layer_names", []):
+            return None
         offload_id = manager.layer_name_to_offload_id.get(layer_name)
         if offload_id is None:
             raise KeyError(f"Sparse KV offload manager has no Host layout for Mooncake layer {layer_name!r}")
@@ -2653,6 +2663,28 @@ class MooncakeConnectorWorker:
         # [layer_idx][cache_idx] -> stride(0) * element_size.
         self.block_stride_per_addr: list[list[int]] = [[] for _ in range(metadata_layers)]
         self.sparse_shared_main_group_ids.clear()
+        sparse_full_resident_layers = 0
+        if (
+            self.transfer_backend == BACKEND_MEMFABRIC
+            and self.kv_role == "kv_consumer"
+            and self.sparse_kv_offload_enabled
+        ):
+            try:
+                from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import (
+                    get_sparse_kv_offload_manager,
+                )
+
+                sparse_full_resident_layers = len(
+                    getattr(get_sparse_kv_offload_manager(), "full_resident_layer_names", [])
+                )
+            except Exception:
+                sparse_full_resident_layers = 0
+        if sparse_full_resident_layers and self.tp_rank == 0:
+            logger.info(
+                "Sparse KV offload share_only: %d full-resident layers route "
+                "MemFabric READ destinations to their per-rank NPU paged caches",
+                sparse_full_resident_layers,
+            )
 
         # TODO: For DSV4 use_compress, metadata/transfer can be optimized by
         # aggregating layer views that share the same raw KVCacheTensor.

@@ -102,7 +102,8 @@ FORCE_INLINE void process_one_lru_resident_row(
     int32_t* RESTRICT miss_slots_out, int32_t* RESTRICT token_mark, int32_t* RESTRICT token_pos,
     int32_t* RESTRICT slot_workspace, int32_t* RESTRICT miss_positions, int32_t* RESTRICT epoch,
     int32_t* RESTRICT current_token_slots, int16_t* RESTRICT encoded_plan, const int32_t encoded_plan_stride,
-    const bool encode_physical_row, const int32_t* RESTRICT visible_seq_lens) {
+    const bool encode_physical_row, const int32_t* RESTRICT visible_seq_lens,
+    const bool mark_misses_resident = false) {
   int32_t* RESTRICT slot_to_token_row = slot_to_token + static_cast<int64_t>(physical_row) * capacity;
   int32_t* RESTRICT lru_slots_row = lru_slots + static_cast<int64_t>(physical_row) * capacity;
   int32_t* RESTRICT current_slots_row = current_slots + static_cast<int64_t>(logical_row) * topk;
@@ -204,7 +205,14 @@ FORCE_INLINE void process_one_lru_resident_row(
     }
     if (encoded_plan_row != nullptr) {
       const bool is_current_token = visible_seq_lens != nullptr && token == visible_seq_len - 1;
-      encoded_plan_row[pos] = static_cast<int16_t>(is_current_token ? slot + 1 : -(slot + 1));
+      // mark_misses_resident (group side-stream pre-copy): the assigned
+      // slots are filled by npu_lim_copy_descriptors before any member
+      // kernel reads the plan, so encode them as HITS (positive). The
+      // kernel then reads the pre-copied selection rows directly and skips
+      // the host-pool gather entirely (the copy replaces the inline read
+      // instead of duplicating it).
+      encoded_plan_row[pos] = static_cast<int16_t>(
+          (is_current_token || mark_misses_resident) ? slot + 1 : -(slot + 1));
     }
     miss_slots_row[miss_idx] = slot;
     assigned_miss_slots[miss_idx] = slot;
@@ -236,7 +244,8 @@ HOT_FUNCTION void lru_resident_compact_impl(
     uintptr_t token_pos_workspace_ptr, uintptr_t slot_workspace_ptr, uintptr_t miss_position_workspace_ptr,
     uintptr_t epochs_ptr, int64_t num_reqs, int64_t topk, int64_t capacity, int64_t max_token,
     int64_t workspace_threads, int64_t requested_threads, uintptr_t encoded_plan_ptr, int64_t encoded_plan_stride,
-    uintptr_t physical_row_workspace_ptr, int64_t physical_row_capacity, uintptr_t visible_seq_lens_ptr) {
+    uintptr_t physical_row_workspace_ptr, int64_t physical_row_capacity, uintptr_t visible_seq_lens_ptr,
+    bool mark_misses_resident = false) {
   if (num_reqs <= 0 || topk <= 0 || capacity <= 0 || max_token <= 0 || physical_row_capacity < num_reqs) {
     return;
   }
@@ -322,7 +331,7 @@ HOT_FUNCTION void lru_resident_compact_impl(
                                    miss_count, miss_tokens, miss_slots, token_mark_workspace, token_pos_workspace,
                                    slot_workspace, miss_position_workspace, epochs, current_token_slots, encoded_plan,
                                    static_cast<int32_t>(encoded_plan_stride), logical_to_physical != nullptr,
-                                   visible_seq_lens);
+                                   visible_seq_lens, mark_misses_resident);
     }
     return;
   }
@@ -341,7 +350,7 @@ HOT_FUNCTION void lru_resident_compact_impl(
                                    topk_indices, stable_prefix_lens, slot_to_token, lru_slots, current_slots,
                                    miss_count, miss_tokens, miss_slots, token_mark, token_pos, slots, miss_positions,
                                    epoch, current_token_slots, encoded_plan, static_cast<int32_t>(encoded_plan_stride),
-                                   logical_to_physical != nullptr, visible_seq_lens);
+                                   logical_to_physical != nullptr, visible_seq_lens, mark_misses_resident);
     }
   }
 }
@@ -368,7 +377,8 @@ HOT_FUNCTION void lru_resident_compact_with_plan_stable_rows(
     uintptr_t token_pos_workspace_ptr, uintptr_t slot_workspace_ptr, uintptr_t miss_position_workspace_ptr,
     uintptr_t epochs_ptr, uintptr_t physical_row_workspace_ptr, int64_t physical_row_capacity,
     uintptr_t encoded_plan_ptr, int64_t encoded_plan_stride, int64_t num_reqs, int64_t topk, int64_t capacity,
-    int64_t max_token, int64_t workspace_threads, int64_t requested_threads, uintptr_t visible_seq_lens_ptr) {
+    int64_t max_token, int64_t workspace_threads, int64_t requested_threads, uintptr_t visible_seq_lens_ptr,
+    bool mark_misses_resident = false) {
   TORCH_CHECK(physical_row_workspace_ptr != 0, "stable-row planner requires physical_row_workspace_ptr");
   TORCH_CHECK(physical_row_capacity >= num_reqs, "stable-row planner capacity must cover all logical rows");
   TORCH_CHECK(physical_row_capacity <= std::numeric_limits<int16_t>::max(),
@@ -382,7 +392,8 @@ HOT_FUNCTION void lru_resident_compact_with_plan_stable_rows(
                             token_mark_workspace_ptr, token_pos_workspace_ptr, slot_workspace_ptr,
                             miss_position_workspace_ptr, epochs_ptr, num_reqs, topk, capacity, max_token,
                             workspace_threads, requested_threads, encoded_plan_ptr, encoded_plan_stride,
-                            physical_row_workspace_ptr, physical_row_capacity, visible_seq_lens_ptr);
+                            physical_row_workspace_ptr, physical_row_capacity, visible_seq_lens_ptr,
+                            mark_misses_resident);
 }
 
 int32_t compute_lru_resident_addrs(const at::Tensor& miss_count, const at::Tensor& miss_tokens,
@@ -504,6 +515,7 @@ struct LruResidentCompactWithPlanPayload {
   int64_t max_token;
   int64_t workspace_threads;
   int64_t requested_threads;
+  bool mark_misses_resident;
   bool delete_after_run;
 };
 
@@ -570,7 +582,8 @@ void lru_resident_compact_with_plan_callback(void* args) noexcept {
       payload->token_pos_workspace_ptr, payload->slot_workspace_ptr, payload->miss_position_workspace_ptr,
       payload->epochs_ptr, payload->num_reqs, payload->topk, payload->capacity, payload->max_token,
       payload->workspace_threads, payload->requested_threads, payload->encoded_plan_ptr, payload->encoded_plan_stride,
-      payload->physical_row_workspace_ptr, payload->physical_row_capacity, payload->visible_seq_lens_ptr);
+      payload->physical_row_workspace_ptr, payload->physical_row_capacity, payload->visible_seq_lens_ptr,
+      payload->mark_misses_resident);
   if (payload->delete_after_run) {
     delete payload;
   }
@@ -585,7 +598,8 @@ void enqueue_lru_resident_compact_with_plan_stable_rows(
     uintptr_t token_pos_workspace_ptr, uintptr_t slot_workspace_ptr, uintptr_t miss_position_workspace_ptr,
     uintptr_t epochs_ptr, uintptr_t physical_row_workspace_ptr, int64_t physical_row_capacity,
     uintptr_t encoded_plan_ptr, int64_t encoded_plan_stride, int64_t num_reqs, int64_t topk, int64_t capacity,
-    int64_t max_token, int64_t workspace_threads, int64_t requested_threads, uintptr_t visible_seq_lens_ptr) {
+    int64_t max_token, int64_t workspace_threads, int64_t requested_threads, uintptr_t visible_seq_lens_ptr,
+    bool mark_misses_resident = false) {
   TORCH_CHECK(physical_row_workspace_ptr != 0, "stable-row planner requires physical_row_workspace_ptr");
   TORCH_CHECK(physical_row_capacity >= num_reqs, "stable-row planner capacity must cover all logical rows");
   TORCH_CHECK(physical_row_capacity <= std::numeric_limits<int16_t>::max(),
@@ -633,6 +647,7 @@ void enqueue_lru_resident_compact_with_plan_stable_rows(
                                                                                             max_token,
                                                                                             workspace_threads,
                                                                                             requested_threads,
+                                                                                            mark_misses_resident,
                                                                                             !graph_lifetime});
   auto* raw_payload = payload.get();
   if (graph_lifetime) {
@@ -661,8 +676,26 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("lru_resident_compact", &lru_resident_compact,
         "CPU LRU resident compact miss prepare with OpenMP row-level parallelism");
   m.def("lru_resident_compact_with_plan_stable_rows", &lru_resident_compact_with_plan_stable_rows,
+        py::arg("req_ids_ptr"), py::arg("last_req_ids_ptr"), py::arg("topk_indices_ptr"),
+        py::arg("stable_prefix_lens_ptr"), py::arg("slot_to_token_ptr"), py::arg("lru_slots_ptr"),
+        py::arg("current_slots_ptr"), py::arg("miss_count_ptr"), py::arg("miss_tokens_ptr"),
+        py::arg("miss_slots_ptr"), py::arg("token_mark_workspace_ptr"), py::arg("token_pos_workspace_ptr"),
+        py::arg("slot_workspace_ptr"), py::arg("miss_position_workspace_ptr"), py::arg("epochs_ptr"),
+        py::arg("physical_row_workspace_ptr"), py::arg("physical_row_capacity"), py::arg("encoded_plan_ptr"),
+        py::arg("encoded_plan_stride"), py::arg("num_reqs"), py::arg("topk"), py::arg("capacity"),
+        py::arg("max_token"), py::arg("workspace_threads"), py::arg("requested_threads"),
+        py::arg("visible_seq_lens_ptr"), py::arg("mark_misses_resident") = false,
         "CPU LRU resident compact with encoded plan and stable physical rows");
   m.def("enqueue_lru_resident_compact_with_plan_stable_rows", &enqueue_lru_resident_compact_with_plan_stable_rows,
+        py::arg("req_ids_ptr"), py::arg("last_req_ids_ptr"), py::arg("topk_indices_ptr"),
+        py::arg("stable_prefix_lens_ptr"), py::arg("slot_to_token_ptr"), py::arg("lru_slots_ptr"),
+        py::arg("current_slots_ptr"), py::arg("miss_count_ptr"), py::arg("miss_tokens_ptr"),
+        py::arg("miss_slots_ptr"), py::arg("token_mark_workspace_ptr"), py::arg("token_pos_workspace_ptr"),
+        py::arg("slot_workspace_ptr"), py::arg("miss_position_workspace_ptr"), py::arg("epochs_ptr"),
+        py::arg("physical_row_workspace_ptr"), py::arg("physical_row_capacity"), py::arg("encoded_plan_ptr"),
+        py::arg("encoded_plan_stride"), py::arg("num_reqs"), py::arg("topk"), py::arg("capacity"),
+        py::arg("max_token"), py::arg("workspace_threads"), py::arg("requested_threads"),
+        py::arg("visible_seq_lens_ptr"), py::arg("mark_misses_resident") = false,
         "Enqueue stable-row external LRU planning on the current NPU stream");
   m.def("compute_lru_resident_addrs", &compute_lru_resident_addrs,
         "Compute sparse H2D metadata for compact LRU resident miss loads");
