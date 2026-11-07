@@ -46,12 +46,18 @@ class AscendBlockTables(BlockTables):
         cp_interleave: int = 1,
         slot_mapping_enabled: list[bool] | None = None,
         dcp_sharded: list[bool] | None = None,
+        sliding_window_reach: list[int] | None = None,
     ):
         # vLLM #57169 keeps public block tables at KV-cache-manager
         # granularity. Kernel-specific expansion is handled by AttentionGroup.
-        super_kwargs: dict[str, list[bool]] = {}
+        # vLLM main added ``sliding_window_reach`` so the upstream gather
+        # applies MASK_SLIDING_WINDOW; older releases have no such parameter,
+        # so only forward it when the caller supplies it.
+        super_kwargs: dict[str, list[bool] | list[int]] = {}
         if dcp_sharded is not None:
             super_kwargs["dcp_sharded"] = dcp_sharded
+        if sliding_window_reach is not None:
+            super_kwargs["sliding_window_reach"] = sliding_window_reach
         super().__init__(
             block_sizes,
             max_num_reqs,
