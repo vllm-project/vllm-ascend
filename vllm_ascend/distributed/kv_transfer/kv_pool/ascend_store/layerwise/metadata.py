@@ -224,3 +224,4 @@ class LayerLoadTask:
     load_gate: AttentionLoadGate | None = None
     compute_boundary: torch.npu.Event | None = None
     uses_scheduler_lease: bool = False
+    recv_trace_id: int | None = None
