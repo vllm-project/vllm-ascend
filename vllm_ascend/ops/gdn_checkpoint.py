@@ -45,10 +45,15 @@ def initialize_gdn_checkpoints(layer) -> None:
             "KV transfer or legacy EAGLE block dropping without lookahead hashes."
         )
         return
+    from vllm.model_executor.layers.mamba.abstract import MambaBase
     from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointExporter
     from vllm.v1.kv_cache_interface import MambaSpec
 
-    if "num_prefill_checkpoint_blocks" not in MambaSpec.__dataclass_fields__:
+    if (
+        "num_prefill_checkpoint_blocks" not in MambaSpec.__dataclass_fields__
+        and not hasattr(MambaBase, "get_kv_cache_checkpoint_alignment")
+        and not hasattr(MambaBase, "get_cache_checkpoint_alignment")
+    ):
         raise ValueError("GDN internal checkpoints require vLLM with PR #60050")
     layer._ascend_internal_checkpoint_enabled = True
     layer.register_buffer("_ascend_checkpoint_workspace", None, persistent=False)
