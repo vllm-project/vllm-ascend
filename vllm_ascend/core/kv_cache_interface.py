@@ -24,7 +24,6 @@ from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheSpecRegistry,
     SlidingWindowMLASpec,
-    SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
 from vllm_ascend.utils import vllm_version_is
@@ -498,7 +497,7 @@ class AscendSlidingWindowMLASpec(SlidingWindowMLASpec):
 
 
 @dataclass(frozen=True, kw_only=True)
-class AscendIndexerKPoolTailSpec(SlidingWindowSpec):
+class AscendIndexerKPoolTailSpec(CircularBufferSpec):
     """One fixed FP32 ``[ring_capacity, 2 * head_size]`` page per request.
 
     ``block_size`` is the logical pool size (``compress_ratio``), while
@@ -506,6 +505,7 @@ class AscendIndexerKPoolTailSpec(SlidingWindowSpec):
     owns one complete ring per request and never slides or grows it.
     """
 
+    sliding_window: int
     compress_ratio: int
     ring_capacity: int
     dcp_sharded: bool = False
@@ -515,6 +515,11 @@ class AscendIndexerKPoolTailSpec(SlidingWindowSpec):
 
     @property
     def is_circular(self) -> bool:
+        return True
+
+    @property
+    def uses_slot_mapping(self) -> bool:
+        # GLM's compressor consumes the per-token ring slot mapping.
         return True
 
     @property

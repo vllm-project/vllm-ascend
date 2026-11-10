@@ -178,6 +178,10 @@ class Glm5NextTailCache(nn.Module, AttentionLayerBase):
             spec = self.get_kv_cache_spec(vllm_config)
             return KpoolTailManager.layer_config(spec)
 
+    def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
+        """Keep the model's engine container separate from the registered view."""
+        self.kv_cache = [kv_cache]
+
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
         del vllm_config
         return AscendIndexerKPoolTailSpec(
