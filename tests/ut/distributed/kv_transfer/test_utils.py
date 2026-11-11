@@ -132,6 +132,47 @@ class TestKVRegisterRegions(unittest.TestCase):
         self.assertEqual(regions.logical_tensor_count, 1)
 
 
+class TestUint64TransferArrays(unittest.TestCase):
+    def test_as_uint64_transfer_array_concat_and_column_validation(self):
+        direct = np.array([0x1000, 0xFF00000000200000], dtype=np.uint64)
+        self.assertIs(as_uint64_transfer_array(direct), direct)
+        self.assertEqual(concat_uint64_chunks([]).size, 0)
+        self.assertIs(concat_uint64_chunks([direct]), direct)
+
+        strided = np.array([10, 20, 30, 40], dtype=np.uint64)[::2]
+        normalized_strided = as_uint64_transfer_array(strided)
+        self.assertTrue(normalized_strided.flags.c_contiguous)
+        self.assertEqual(normalized_strided.tolist(), [10, 30])
+
+        swapped = direct.byteswap().view(direct.dtype.newbyteorder())
+        normalized_swapped = as_uint64_transfer_array(swapped)
+        self.assertEqual(
+            (normalized_swapped.dtype, normalized_swapped.tolist()),
+            (np.dtype(np.uint64), direct.tolist()),
+        )
+
+        merged = concat_uint64_chunks([np.array([(1 << 63) + 7], dtype=np.uint64), np.array([42], dtype=np.int64)])
+        self.assertEqual((merged.dtype, [int(x) for x in merged]), (np.uint64, [(1 << 63) + 7, 42]))
+        from_list = as_uint64_transfer_array([(1 << 63) + 7, 42])
+        self.assertEqual((from_list.dtype, [int(x) for x in from_list]), (np.uint64, [(1 << 63) + 7, 42]))
+        self.assertEqual(as_uint64_transfer_array([]).size, 0)
+
+        bad_inputs = (
+            [1, -1],
+            [1 << 64],
+            [True],
+            [True, 1],
+            [1.0],
+            np.zeros((2, 2), dtype=np.uint64),
+            np.array([-1], dtype=np.int64),
+            np.array([1.0], dtype=np.float64),
+            "12",
+            123,
+        )
+        for bad in bad_inputs:
+            with self.assertRaises(ValueError):
+                as_uint64_transfer_array(bad)
+
         self.assertEqual(validate_uint64_transfer_columns(direct, direct, direct), 2)
         with self.assertRaisesRegex(ValueError, "contiguous 1D native uint64"):
             validate_uint64_transfer_columns(strided, direct, direct)
@@ -152,25 +193,31 @@ class TestTransferTimeout(unittest.TestCase):
             self.assertEqual(get_transfer_timeout_value(), 33064)
 
     def test_hccl_overrides_change_formula(self):
-        with patch.dict(
-            os.environ, {"HCCL_RDMA_TIMEOUT": "21", "HCCL_RDMA_RETRY_CNT": "8"}, clear=True
-        ):
+        with patch.dict(os.environ, {"HCCL_RDMA_TIMEOUT": "21", "HCCL_RDMA_RETRY_CNT": "8"}, clear=True):
             # int((4.096 * (2 ** 21)) * 8 // 1000 + 3000)
             self.assertEqual(get_transfer_timeout_value(), 71719)
 
     def test_invalid_ascend_transfer_timeout_names_variable(self):
-        with patch.dict(os.environ, {"ASCEND_TRANSFER_TIMEOUT": "abc"}, clear=False), \
-             self.assertRaisesRegex(ValueError, "ASCEND_TRANSFER_TIMEOUT"):
+        with (
+            patch.dict(os.environ, {"ASCEND_TRANSFER_TIMEOUT": "abc"}, clear=False),
+            self.assertRaisesRegex(ValueError, "ASCEND_TRANSFER_TIMEOUT"),
+        ):
             get_transfer_timeout_value()
 
     def test_invalid_hccl_rdma_timeout_names_variable(self):
-        with patch.dict(os.environ, {"HCCL_RDMA_TIMEOUT": "abc"}, clear=True), \
-             self.assertRaisesRegex(ValueError, "HCCL_RDMA_TIMEOUT"):
+        with (
+            patch.dict(os.environ, {"HCCL_RDMA_TIMEOUT": "abc"}, clear=True),
+            self.assertRaisesRegex(ValueError, "HCCL_RDMA_TIMEOUT"),
+        ):
             get_transfer_timeout_value()
 
     def test_invalid_hccl_rdma_retry_cnt_names_variable(self):
-        with patch.dict(
-            os.environ, {"HCCL_RDMA_TIMEOUT": "20", "HCCL_RDMA_RETRY_CNT": "x"},
-            clear=True,
-        ), self.assertRaisesRegex(ValueError, "HCCL_RDMA_RETRY_CNT"):
+        with (
+            patch.dict(
+                os.environ,
+                {"HCCL_RDMA_TIMEOUT": "20", "HCCL_RDMA_RETRY_CNT": "x"},
+                clear=True,
+            ),
+            self.assertRaisesRegex(ValueError, "HCCL_RDMA_RETRY_CNT"),
+        ):
             get_transfer_timeout_value()
