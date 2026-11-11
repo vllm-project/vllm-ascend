@@ -25,6 +25,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from statistics import NormalDist
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from urllib.parse import urlparse
 
 from pydantic import ConfigDict, Field, TypeAdapter, field_validator, model_validator
 from pydantic_core import ArgsKwargs
@@ -41,6 +42,29 @@ if TYPE_CHECKING:
 
 _KVPP_SUPPORTED_CONNECTORS = ("MooncakeConnectorV2", "MooncakePushConnector", "AscendStoreConnector")
 _MEGA_MOE_SUPPORTED = None
+
+
+@config(config=ConfigDict(frozen=True, extra="forbid"))
+class EngramOffloadConfig:
+    """A shared MemFabric pool spanning independent prefill/decode engines.
+
+    MemFabric discovers ranks and contributors and synchronizes table readiness
+    through the native ConfigStore at ``store_url``.
+    """
+
+    store_url: str
+    world_size: int
+    contribute: bool
+    timeout_seconds: int = 1800
+
+    @model_validator(mode="after")
+    def validate_layout(self):
+        endpoint = urlparse(self.store_url)
+        if endpoint.scheme != "tcp" or not endpoint.hostname or not endpoint.port:
+            raise ValueError("shared_engram.store_url must be tcp://host:port, with port in [1, 65535]")
+        if self.world_size <= 0 or self.timeout_seconds <= 0:
+            raise ValueError("shared_engram world size and timeout must be positive")
+        return self
 
 
 def is_mega_moe_supported() -> bool:
@@ -680,7 +704,7 @@ class AscendConfig:
 
     # ---- user-input switches: bool/int/list/str, auto type validation ----
     enable_cpu_binding: bool = True
-    shared_engram: SharedEngramConfig | None = None
+    shared_engram: SharedEngramConfig | EngramOffloadConfig | None = None
     multistream_dsv4_dsa_overlap: bool = True
     # Prepare Engram hashes, lookups and DP/TP exchanges on an auxiliary stream;
     # FULL graphs wait on descriptor-specific external events at consumers.
@@ -825,16 +849,33 @@ class AscendConfig:
 
         vc = vllm_config
         validate_expert_offload_config(self.expert_offload_config, vc, self)
-        if self.shared_engram is not None and self.shared_engram.backend in ("a2", "a5"):
+        shared_config = self.shared_engram
+        offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None
+        if isinstance(shared_config, SharedEngramConfig) and shared_config.backend in ("a2", "a5"):
             if getattr(vc, "shutdown_timeout", 0) <= 0:
                 raise ValueError("shared_engram requires --shutdown-timeout > 0 to retire reader leases")
             os.environ.setdefault("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", "120")
         engram_config = getattr(vc, "engram_config", None)
-        if self.shared_engram is not None and self.shared_engram.backend == "a3":
+        if isinstance(shared_config, SharedEngramConfig) and shared_config.backend == "a3":
             if not engram_config or not engram_config.cpu_offload:
                 raise ValueError("shared_engram requires Engram cpu_offload")
             if vc.load_config.load_format == "dummy" or vc.model_config.enable_sleep_mode:
                 raise ValueError("Shared host Engram does not support dummy loading or sleep mode")
+        if offload_config is not None:
+            if engram_config is None or not engram_config.cpu_offload:
+                raise ValueError("shared_engram requires Engram cpu_offload to be enabled")
+            if vc.model_config.enable_sleep_mode:
+                raise ValueError("shared_engram does not support sleep mode")
+            if vc.load_config.load_format != "dummy" and (
+                vc.load_config.load_format not in ("auto", "safetensors")
+                or vc.load_config.safetensors_load_strategy not in (None, "lazy")
+            ):
+                raise ValueError("shared_engram requires auto/safetensors loading with the lazy safetensors strategy")
+            if vc.parallel_config.pipeline_parallel_size != 1:
+                raise ValueError("shared_engram worker pools currently require pipeline_parallel_size=1")
+            workers = vc.parallel_config.world_size * vc.parallel_config.data_parallel_size
+            if workers > offload_config.world_size:
+                raise ValueError("shared_engram engine worker count exceeds the pool world size")
         if (
             engram_config is not None
             and getattr(engram_config, "cpu_offload", False)
