@@ -72,6 +72,10 @@ class GraphFusionPassManager:
             from .passes.muls_add_pass import MulsAddFusionPass
 
             self.passes.append(MulsAddFusionPass(config))
+        if self.ascend_compilation_config.fuse_swiglu and profile.supports(HardwareCapability.GRAPH_SWIGLU_FUSION):
+            from .passes.swiglu_fusion_pass import SwigluFusionPass
+
+            self.passes.append(SwigluFusionPass(config))
         # MegaMoe holds the device AI CPU (KFC) comm resources; a second MC2 operator
         # in the same graph fails (507018). Plain dispatch-FFN-combine does not.
         fuse_gemm_comms = enable_sp(config) and not (get_ascend_config().enable_fused_mc2 and is_mega_moe_supported())
