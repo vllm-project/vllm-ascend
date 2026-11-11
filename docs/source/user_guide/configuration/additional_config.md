@@ -74,6 +74,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `enable_pcp_embedding_lmhead_weight_sharding` | bool | `True` | Whether PCP shards embedding and LM Head weights across PCP ranks inside each TP shard. This option is enabled by default, takes effect when PCP size is greater than 1, and is incompatible with batch-sharded sampling (`enable_batch_sharded_sampling`) and fine-grained TP for these modules. |
 | `rejection_sampler_config`          | dict | `{}`    | Configures entropy verification for speculative decoding. |
 | `multistream_dsv4_dsa_overlap`      | bool | `True`  | Whether to enable DSA multi-stream overlap for DeepSeek V4. For PCP batches with global prefill, this option controls overlap of local Q projection with global cache preparation on nonempty query shards. Set it to `false` to run these operations serially.  |
+| `shared_engram` | dict | `None` | Share DeepSeek-V4.1 Host DRAM tables. Use `store_url`, `world_size`, and `contribute` for a MemFabric worker pool; existing independent-owner `backend` / `endpoint` settings remain supported. See <a href="#shared_engram">shared_engram</a>. |
 | `rl_config`                        | dict | `{}`    | One-click RL mode configuration. See <a href="#rl_config">rl_config</a> for all fields, the two deployment modes, usage examples, and the migration guide. |
 | `combine_quant_mode`                | int  | `0`     | Controls communication quantization for the MC2 combine operation. The default (`0`) lets the runtime select the mode. Set `2`, `3`, or `4` to override the `comm_quant_mode` argument to `torch_npu.npu_moe_distribute_combine_v2`. |
 | `expert_offload_config` | dict | `{}` | Single-device MoE expert offload and optional lossy DSpark expert-pool routing. See <a href="#expert_offload_config">expert_offload_config</a>. |
@@ -118,6 +119,78 @@ profiling, and incompatible routers use native routing.
 
 For the algorithm, input constraints, and tests, see the
 [expert-pool operator document](https://github.com/vllm-project/vllm-ascend/blob/159767fb7d15bdc21002737c459fe35d1fb4535c/vllm_ascend/ops/triton/docs/deepseek_expert_pool.md).
+
+<span id="shared_engram"></span>**shared_engram: MemFabric worker pools**
+
+Enable `--engram-config '{"cpu_offload":true}'` and configure `shared_engram`
+in `--additional-config`. Serving workers contribute table shards directly;
+no separate owner process is required. The hardware selects A2 AICPU RDMA,
+A5 AICPU URMA, or A3 mapped lookup with fused dequantization. The existing
+[independent-owner configuration](../feature_guide/shared_engram.md) remains
+available; do not mix its `backend` / `endpoint` fields with worker-pool fields.
+With no explicit `shared_engram`, CPU offload continues to use HostRegister UVA.
+
+| Name | Type | Default | Description |
+| ---- | ---- | ------- | ----------- |
+| `store_url` | str | Required | `tcp://host:port` on a participating host. All workers must reach this single native ConfigStore port (in `[1, 65535]`). |
+| `world_size` | int | Required | Exact total number of model workers across all engines in this pool, including consumers. This is not an engine count or maximum capacity. |
+| `contribute` | bool | Required | `true`: this engine's workers allocate and load equal table shards. `false`: zero-capacity readers. At least one worker must contribute. |
+| `timeout_seconds` | int | `1800` | Native MemFabric membership, checkpoint validation and loading synchronization timeout, in seconds. |
+
+MemFabric discovers workers and contributors using its native ConfigStore and
+the same automatic-rank assignment as BM. Neither `rank_offset`, `owner_ranks`
+nor `local_world_size` is configured by the user. No Python TCPStore or extra
+coordination port is used. Pool ranks are independent of model TP/DP ranks,
+follow connection order, and can change between launches. They need not be
+contiguous within a host. One worker on the store host starts the native store;
+it may be a consumer.
+
+Workers use distinct physical NPUs within a pool. On A2, every participating
+host/PID namespace needs at least two NPU workers for the local DRAM peer-endpoint
+path. MemFabric finds those endpoints from host and device identities rather
+than rank arithmetic. Host worker counts may differ and need not have a common
+divisor. These settings do not replace NPU/RDMA network configuration.
+
+For **2P1D with P1=4, P2=4, D=8 workers**, D contributes the complete table:
+
+```bash
+# Both P instances (same settings, regardless of which host runs them):
+--engram-config '{"cpu_offload":true}' \
+--additional-config '{"shared_engram":{"store_url":"tcp://D_HOST:18500","world_size":16,"contribute":false,"timeout_seconds":2400}}'
+
+# D instance:
+--engram-config '{"cpu_offload":true}' \
+--additional-config '{"shared_engram":{"store_url":"tcp://D_HOST:18500","world_size":16,"contribute":true,"timeout_seconds":2400}}'
+```
+
+Use a reachable address of D in place of `D_HOST`. Merge these keys into any
+other additional configuration. To let P and D jointly contribute, set
+`contribute=true` on all engines. To keep independent replicas, give each pool
+a distinct store URL, set its own total worker count, and enable contribution
+within it. Engram pool configuration does not configure P/D KV transfer.
+
+All members must use identical table layouts and the same immutable checkpoint
+revision. For local checkpoints, pass `--revision` with the same 40-character
+commit SHA or 64-character release digest. This is a deployment assertion:
+startup validates configuration/index metadata, not all tensor contents.
+Real weights require lazy indexed safetensors loading (`auto`/`safetensors`
+with strategy `lazy` or unset); sleep mode and PP > 1 are unsupported.
+
+Start participating engines concurrently: membership and table readiness wait
+for all `world_size` workers. For staggered P/D startup, set
+`shared_engram.timeout_seconds=2400` on each engine. This is passed to the native
+Offload group for membership, metadata exchange and table-load synchronization;
+the framework does not create a second store. The default is 1800 seconds.
+
+For existing native callers that do not use `Offload.join`,
+`MF_GROUP_JOIN_MAX_TIMEOUT` still controls group waits with a **120-second**
+fallback. These are per-operation waits, not an end-to-end startup deadline.
+Backend connection and vLLM engine-ready timeouts remain independent.
+
+Membership is fixed for the pool lifetime. Contributors and the coordinator
+must remain alive while consumers use the pool. Independent rejoining and
+elastic P/D scaling are unsupported; a failed member requires coordinated
+pool reinitialization. Use a new store URL when overlapping deployments.
 
 <span id="runtime_guard"></span>**runtime_guard**
 
