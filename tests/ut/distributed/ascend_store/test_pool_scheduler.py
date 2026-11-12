@@ -1224,46 +1224,47 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
         self.assertEqual(req_meta.token_ids, list(range(48)))
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
-    def test_layerwise_consumer_skips_pd_prefill_until_decode(self, mock_client_cls):
-        config = self._make_config(
-            kv_role="kv_consumer",
-            extra_config={"backend": "memcache", "save_decode_cache": True},
-        )
-        scheduler = create_kv_pool_scheduler(
-            config, use_layerwise=True, kv_cache_config=make_resolved_cache_config(config)
+    def test_pd_consumer_skips_published_prompt_and_saves_completed_tail(self, mock_client_cls):
+        scheduler = KVPoolScheduler(
+            self._make_config(kv_role="kv_consumer", extra_config={"save_decode_cache": True}),
+            use_layerwise=False,
         )
         request = MagicMock(
-            num_computed_tokens=16,
-            num_prompt_tokens=32,
-            prompt_token_ids=list(range(32)),
-            all_token_ids=list(range(48)),
-            block_hashes=[b"h0", b"h1", b"h2"],
+            request_id="r1",
+            prompt_token_ids=list(range(35)),
+            block_hashes=[b"h0", b"h1"],
+            all_token_ids=list(range(36)),
         )
-        scheduler._unfinished_requests["r1"] = (request, [[0, 1, 2]])
-        scheduler._request_trackers["r1"] = RequestTracker(
+        scheduler._unfinished_requests["r1"] = (request, [[1, 2, 3]])
+        new = MagicMock(
             req_id="r1",
-            token_len=16,
-            allocated_block_ids=[0, 1, 2],
-            num_saved_tokens=0,
-            num_prompt_tokens=32,
-            prefill_end_tokens=32,
+            prompt_token_ids=request.prompt_token_ids,
+            prefill_token_ids=None,
+            num_computed_tokens=34,
+            block_ids=[1, 2, 3],
         )
+        output = self._make_running_chunk_output([])
+        output.scheduled_cached_reqs.req_ids = []
+        output.scheduled_new_reqs = [new]
+        output.num_scheduled_tokens = {"r1": 1}
 
-        # The received Prefill KV is not scheduled for a Pool write.
-        prefill_output = self._make_running_chunk_output([], num_computed_tokens=16)
-        prefill_output.num_scheduled_tokens = {"r1": 16}
-        assert self._build_connector_meta(scheduler, prefill_output).requests == []
-        assert scheduler._request_trackers["r1"].num_saved_tokens == 0
+        meta = scheduler.build_connector_meta(output, writeback_starts={"r1": 34})
+        self.assertFalse(meta.requests)
+        self.assertEqual(scheduler._request_trackers["r1"].num_saved_tokens, 32)
 
-        # The first complete Decode block schedules both the new block and
-        # any missing Prefill ancestors for worker-side existence checks.
+        output = self._make_running_chunk_output([], num_computed_tokens=35)
+        output.num_scheduled_tokens = {"r1": 1}
+        request.num_computed_tokens = 35
+        self.assertFalse(scheduler.build_connector_meta(output).requests)
+
         request.num_computed_tokens = 47
-        decode_output = self._make_running_chunk_output([], num_computed_tokens=47)
-        decode_output.num_scheduled_tokens = {"r1": 1}
-        metadata = self._build_connector_meta(scheduler, decode_output)
-        assert len(metadata.requests) == 1
-        assert metadata.requests[0].can_save
-        assert (metadata.requests[0].save_start_token, metadata.requests[0].save_end_token) == (0, 48)
+        request.all_token_ids = list(range(48))
+        request.block_hashes.append(b"h2")
+        output = self._make_running_chunk_output([], num_computed_tokens=47)
+        output.num_scheduled_tokens = {"r1": 1}
+        meta = scheduler.build_connector_meta(output)
+        self.assertEqual(len(meta.requests), 1)
+        self.assertEqual((meta.requests[0].save_start_token, meta.requests[0].save_end_token), (32, 48))
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_consumer_does_not_save_unaccepted_speculative_tokens(self, mock_client_cls):

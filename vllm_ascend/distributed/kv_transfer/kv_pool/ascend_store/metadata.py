@@ -168,6 +168,8 @@ class ReqMeta:
 
     # First token that has not been saved before this metadata was built.
     save_start_token: int = 0
+    # Exact producer-computed boundary for an admitted shared PD handoff.
+    published_prompt_end: int = 0
 
     # Tokens computed before this step of an uninterrupted running request.
     computed_prefix_tokens: int = 0
@@ -227,6 +229,8 @@ class ReqMeta:
         publish_partial_tail: bool = False,
         computed_prefix_tokens: int = 0,
         transfer: RequestTransferState | None = None,
+        *,
+        published_prompt_end: int = 0,
         **transfer_fields: Any,
     ) -> None:
         if transfer is not None and transfer_fields:
@@ -239,6 +243,7 @@ class ReqMeta:
         self.save_end_token = token_len_chunk if save_end_token is None else save_end_token
         self.target_token_len = token_len_chunk if target_token_len is None else target_token_len
         self.save_start_token = save_start_token
+        self.published_prompt_end = published_prompt_end
         self.computed_prefix_tokens = computed_prefix_tokens
         if block_ids_by_group is None:
             block_ids_by_group = normalize_block_ids_by_group(block_ids or [])
