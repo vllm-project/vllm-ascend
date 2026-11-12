@@ -245,6 +245,31 @@ Set `"enforce_eager": true` in `speculative_config`.
 Fine-grained embedding or LM-head TP and PCP vocabulary sharding are
 unsupported. Quantized draft weights require an Ascend-supported format.
 
+## DSpine on Model Runner V2
+
+DSpine requires a vLLM revision containing upstream [PR #67094](https://github.com/vllm-project/vllm/pull/67094).
+Use `method="dflash"`; the draft checkpoint metadata selects DSpine automatically.
+Both Tencent and Speculators checkpoint layouts use the upstream DSpine loader.
+
+```shell
+VLLM_USE_V2_MODEL_RUNNER=1 vllm serve Qwen/Qwen3.8-27B \
+  --language-model-only \
+  --speculative-config '{"method":"dflash","model":"tencent/Qwen3.8-27B-DSpine-b16","num_speculative_tokens":15,"enable_adaptive_verification":false}'
+```
+
+Set `num_speculative_tokens` to the checkpoint block size minus one. Omit
+`draft_tensor_parallel_size` to inherit the target TP size. Draft sampling defaults
+to `greedy`; use `draft_sample_method="probabilistic"` for probabilistic proposals.
+The adapter reuses DFlash's eager and ACL graph execution paths and DFlash2's
+candidate sampler. NPU correctness, acceptance and graph replay validation remain
+pending.
+
+Adaptive verification, fine-grained LM head TP, PCP vocabulary weight sharding,
+QuaRot targets and quantized target LM heads are not supported by this adapter.
+Standard tensor parallelism uses upstream candidate gathering and transition-score
+reduction. Existing MRV2 DFlash restrictions on pipeline and context parallelism
+continue to apply.
+
 #### DSpark
 
 Set `method` to `dspark`, `model` to a matching draft checkpoint, and `K` to
