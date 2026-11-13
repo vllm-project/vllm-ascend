@@ -625,7 +625,6 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         block_lens_per_layer: list[list[int]] = []
         block_shapes_per_layer: list[list[tuple[int, ...]]] = []
         block_size_scales_per_layer: list[list[int]] = []
-        indexer_replication_sizes: list[int] = []
         configured_layer_names: set[str] = set()
         # Prefer the allocator's resolved layout over the environment requested at startup.
         layout = getattr(self.kv_cache_config, "kv_cache_layout", None)
@@ -714,7 +713,6 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                 if isinstance(spec, AscendSFAIndexerCacheSpec):
                     # Keep the scheduler span in the spec; publish rank-local tokens.
                     layer_block_size //= spec.indexer_cp_size
-                    layer_block_size *= spec.sfa_dcp_replicated_indexer_size
                 layer_block_sizes.append(layer_block_size)
                 layer_dcp_sizes.append(get_spec_dcp_size(spec, self.dcp_size))
                 layer_dcp_sharded.append(spec.dcp_sharded)
@@ -724,9 +722,6 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                 block_lens_per_layer.append(block_lens)
                 block_shapes_per_layer.append(block_shapes)
                 block_size_scales_per_layer.append(block_size_scales)
-                indexer_replication_sizes.append(
-                    spec.sfa_dcp_replicated_indexer_size if isinstance(spec, AscendSFAIndexerCacheSpec) else 0
-                )
 
         register_regions = collect_configured_register_regions(self.kv_cache_config, kv_caches)
         validate_register_region_count(register_regions)
@@ -747,7 +742,6 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
             block_lens=block_lens_per_layer,
             block_shapes=block_shapes_per_layer,
             block_size_scales=block_size_scales_per_layer,
-            indexer_replication_sizes=indexer_replication_sizes,
             dcp_sharded=layer_dcp_sharded,
             local_ip=self.side_channel_host,
             handshake_port=self.handshake_port,

@@ -76,7 +76,7 @@ class _TestDCPToHiSparsePullEngine(CopyingTransferEngine):
 
 
 class TestPrefillDCPToDecodeHiSparse:
-    """End-to-end byte checks for P(DCP=2, split nope/rope + replicated Indexer) -> D(HiSparse)."""
+    """End-to-end byte checks for P(DCP=2, split nope/rope + sharded Indexer) -> D(HiSparse)."""
 
     BLOCK_SIZE = 2
     NUM_PAGES = 3
@@ -92,10 +92,9 @@ class TestPrefillDCPToDecodeHiSparse:
     PREFILL_DCP_SIZE = 2
     PREFILL_NUM_BLOCKS = 8
     # P(DCP=2): rank 0 owns pages 0 & 2 at blocks [5, 2]; rank 1 owns page 1 at block [5].
-    # P replicated Indexer (scale=2): logical [3, 1] -> kernel [6, 7, 2, 3] (ignore block 3 since NUM_PAGES=3).
+    # Indexer and main cache share page ownership but use different physical block IDs.
     REMOTE_MAIN_BLOCKS = (5, 2)  # < PREFILL_NUM_BLOCKS
     REMOTE_INDEXER_LOGICAL_BLOCKS = (3, 1)  # < PREFILL_NUM_BLOCKS
-    REMOTE_INDEXER_KERNEL_BLOCKS = (6, 7, 2)  # < PREFILL_NUM_BLOCKS * 2
 
     UNWRITTEN = 255
     CACHED = 254
@@ -172,26 +171,26 @@ class TestPrefillDCPToDecodeHiSparse:
         monkeypatch.setattr(_HiSparsePullThread, "is_alive", lambda thread: thread.ready_event.is_set())
 
         main_spec = MLAAttentionSpec(block_size=cls.BLOCK_SIZE, num_kv_heads=1, head_size=3, dtype=torch.uint8)
-        indexer_spec = replace(
-            make_sfa_indexer_spec(cls.BLOCK_SIZE, replication_size=1), head_size=1, dtype=torch.uint8
-        )
+        indexer_spec = replace(make_sfa_indexer_spec(cls.BLOCK_SIZE), head_size=1, dtype=torch.uint8)
         hisparse_host_source = cls._empty_pages(cls.DECODE_HOST_NUM_BLOCKS, 3)
         indexer = cls._empty_pages(cls.DECODE_NUM_BLOCKS, 1)
         engine = _TestDCPToHiSparsePullEngine(hisparse_host_source, indexer)
 
         # P group order [Indexer, Main] intentionally differs from D [Main, Indexer].
         p_groups = [
-            KVCacheGroupSpec([cls.INDEXER_LAYER], replace(indexer_spec, sfa_dcp_replicated_indexer_size=2)),
+            KVCacheGroupSpec([cls.INDEXER_LAYER], indexer_spec),
             KVCacheGroupSpec([cls.MAIN_LAYER], main_spec),
         ]
         producers = []
         for rank, blocks in enumerate((list(cls.REMOTE_MAIN_BLOCKS), [cls.REMOTE_MAIN_BLOCKS[0]])):
             main = cls._empty_pages(cls.PREFILL_NUM_BLOCKS, 3)
-            replica = cls._empty_pages(cls.PREFILL_NUM_BLOCKS * 2, 1)
+            indexer_shard = cls._empty_pages(cls.PREFILL_NUM_BLOCKS, 1)
             main[blocks] = cls.MAIN_PAGES_IN_PREFILL[rank::2]
-            replica[list(cls.REMOTE_INDEXER_KERNEL_BLOCKS)] = cls.INDEXER_PAGES_IN_PREFILL
+            indexer_shard[list(cls.REMOTE_INDEXER_LOGICAL_BLOCKS[: len(blocks)])] = cls.INDEXER_PAGES_IN_PREFILL[
+                rank::2
+            ]
             nope, rope = (part.contiguous() for part in main.split([2, 1], dim=-1))
-            caches = {cls.INDEXER_LAYER: [replica], cls.MAIN_LAYER: [nope, rope]}
+            caches = {cls.INDEXER_LAYER: [indexer_shard], cls.MAIN_LAYER: [nope, rope]}
             producer = cls._make_pd_worker(
                 make_kv_cache_config(cls.PREFILL_NUM_BLOCKS, p_groups, caches),
                 cls.BLOCK_SIZE,
@@ -209,7 +208,7 @@ class TestPrefillDCPToDecodeHiSparse:
                 main_idx = meta.layer_names.index(cls.MAIN_LAYER)
                 meta.block_size_scales[main_idx] = [remote_main_scale] * len(meta.block_size_scales[main_idx])
             session = f"{producer.side_channel_host}:{producer.te_rpc_port}"
-            engine.sources[session] = (nope, rope, replica)
+            engine.sources[session] = (nope, rope, indexer_shard)
             if rank == fail_p_rank:
                 engine.failed_session = session
             producers.append(producer)
@@ -274,7 +273,7 @@ class TestPrefillDCPToDecodeHiSparse:
         [0, 1, 2],
         ids=["prefix-miss", "partial-prefix-hit", "prefix-hit-tail-only"],
     )
-    def test_pull_restores_uncached_host_source_and_single_indexer_replica(
+    def test_pull_restores_uncached_host_source_and_indexer_shards(
         self, monkeypatch: pytest.MonkeyPatch, num_cached_pages: int
     ) -> None:
         # Setup: mark leading cached prefix pages so we can verify they are not overwritten.
@@ -303,9 +302,8 @@ class TestPrefillDCPToDecodeHiSparse:
         expected_host_sessions = 1 if num_cached_pages == 2 else 2
         assert len(host_source_reads.sessions) == expected_host_sessions
 
-        # Check replicated SFA Indexer transfers: pulled from a single P replica with exact missing-page byte count.
         indexer_reads: _ReadSummary = engine.reads_to(indexer)
-        assert len(indexer_reads.sessions) == 1
+        assert indexer_reads.sessions == host_source_reads.sessions
         assert indexer_reads.total_bytes == (self.NUM_PAGES - num_cached_pages) * indexer[0].nbytes
 
     def test_pull_respects_truncated_prefill_prompt(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -334,9 +332,8 @@ class TestPrefillDCPToDecodeHiSparse:
         assert torch.equal(host, expected_host)
         assert torch.equal(indexer, expected_indexer)
 
-        # Check replicated SFA Indexer transfers: pulled from a single P replica for 2 pages only.
         indexer_reads: _ReadSummary = engine.reads_to(indexer)
-        assert len(indexer_reads.sessions) == 1
+        assert len(indexer_reads.sessions) == self.PREFILL_DCP_SIZE
         assert indexer_reads.total_bytes == remote_num_pages * indexer[0].nbytes
 
     @staticmethod

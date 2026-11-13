@@ -274,7 +274,7 @@ def test_register_c8_caches_preserves_packed_page_strides(monkeypatch, group_typ
     backend = AscendMiniMaxM3SparseBackend
     spec = AscendMiniMaxM3Int8CacheSpec(block_size=256, num_kv_heads=1, head_size=128, dtype=torch.int8)
     indexer_spec = replace(
-        make_sfa_indexer_spec(block_size=256, replication_size=1),
+        make_sfa_indexer_spec(block_size=256),
         dtype=torch.int8,
         scale_dim=1,
         scale_dtype=torch.float32,
@@ -560,7 +560,6 @@ def test_register_kv_caches_publishes_raw_slot_for_component_major_mla_views(
     assert metadata.block_lens == [[slot_elems * raw_cache.element_size()]]
     assert metadata.block_shapes == [[(slot_elems,)]]
     assert metadata.block_size_scales == [[block_scale]]
-    assert metadata.indexer_replication_sizes == [0]
     assert metadata.cp_kv_cache_interleave_size == 16
 
 
@@ -583,13 +582,11 @@ def test_shared_storage_is_not_enough_to_identify_a_packed_page() -> None:
     assert worker._get_shared_page_metadata((k_cache, v_cache)) is None
 
 
-@pytest.mark.parametrize("replication_size", [1, 2])
-def test_register_kv_caches_publishes_sfa_indexer_virtual_block_size(
+def test_register_kv_caches_publishes_sfa_indexer_local_block_size(
     monkeypatch,
-    replication_size: int,
 ) -> None:
-    spec = make_sfa_indexer_spec(block_size=16, replication_size=replication_size)
-    cache = torch.empty((2 * replication_size, 16, 1, 8), dtype=torch.float16)
+    spec = make_sfa_indexer_spec(block_size=16)
+    cache = torch.empty((2, 16, 1, 8), dtype=torch.float16)
     config = KVCacheConfig(
         num_blocks=2,
         kv_cache_tensors=[
@@ -629,9 +626,8 @@ def test_register_kv_caches_publishes_sfa_indexer_virtual_block_size(
 
     metadata = worker.xfer_handshake_metadata
     assert metadata is not None
-    assert metadata.indexer_replication_sizes == [replication_size]
-    assert metadata.layer_block_sizes == [16 * replication_size]
-    assert metadata.block_size_scales == [[replication_size]]
+    assert metadata.layer_block_sizes == [16]
+    assert metadata.block_size_scales == [[1]]
     assert metadata.layer_block_sizes[0] // metadata.block_size_scales[0][0] == spec.block_size
 
 

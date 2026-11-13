@@ -136,7 +136,7 @@ def test_scheduler_keeps_ordinary_dcp_and_rejects_kvpp_with_indexer_cp(monkeypat
     config = make_scheduler_config()
     config.parallel_config.decode_context_parallel_size = 1
     config.parallel_config.tensor_parallel_size = tp
-    spec = replace(make_sfa_indexer_spec(replication_size=1), indexer_cp_size=tp if on else 1)
+    spec = replace(make_sfa_indexer_spec(), indexer_cp_size=tp if on else 1)
     cache = SimpleNamespace(kv_cache_groups=[KVCacheGroupSpec(layer_names=["index"], kv_cache_spec=spec)])
     monkeypatch.setattr(base_scheduler, "init_ascend_config", lambda _: None)
     monkeypatch.setattr(

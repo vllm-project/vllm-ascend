@@ -23,6 +23,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import make_zmq_path
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
+    KVCacheGroupRole,
     KVCacheSpec,
     MambaSpec,
     MLAAttentionSpec,
@@ -792,7 +793,6 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                         remote_metadata.layer_block_sizes[remote_layer_index],
                         remote_metadata.block_size_scales[remote_layer_index][0],
                         remote_metadata.cp_kv_cache_interleave_size,
-                        remote_metadata.indexer_replication_sizes[remote_layer_index],
                     ),
                 )
                 transfer_block_ids = request_block_ids_by_spec.get(cache_key)
@@ -811,6 +811,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                             local_kernel_block_size,
                             remote_kernel_block_size,
                         )
+                    group = self.kv_cache_config.kv_cache_groups[group_index]
                     transfer_block_ids = self._compute_group_block_ids(
                         request_id,
                         remote_tp_rank_groups,
@@ -830,8 +831,9 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                         selection_index,
                         remote_metadata.cp_kv_cache_interleave_size,
                         local_dcp_size,
-                        remote_metadata.indexer_replication_sizes[remote_layer_index],
-                        include_last_prompt_token=self.kv_cache_config.kv_cache_groups[group_index].host_resident,
+                        include_last_prompt_token=(
+                            group.host_resident or group.role == KVCacheGroupRole.HISPARSE_INDEXER
+                        ),
                     )
                     request_block_ids_by_spec[cache_key] = transfer_block_ids
 
@@ -880,7 +882,6 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         selection_index: int,
         remote_interleave_size: int,
         local_dcp_size: int | None = None,
-        remote_indexer_replication_size: int = 1,
         *,
         include_last_prompt_token: bool = False,
     ) -> list[tuple[int, list[int], list[int]]]:
@@ -888,13 +889,8 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         if local_dcp_size is None:
             local_dcp_size = get_spec_dcp_size(spec, self.dcp_size)
         local_dcp_rank = get_spec_dcp_rank(spec, self.dcp_rank, self.tp_rank) if local_dcp_size > 1 else 0
-        is_replicated_sfa_indexer = isinstance(spec, AscendSFAIndexerCacheSpec) and (
-            spec.sfa_dcp_replicated_indexer_size > 1 or remote_indexer_replication_size > 1
-        )
         full_attention = isinstance(spec, (FullAttentionSpec, MLAAttentionSpec))
-        is_dcp_transfer = (
-            (local_dcp_size > 1 or remote_dcp_size > 1) and full_attention and not is_replicated_sfa_indexer
-        )
+        is_dcp_transfer = (local_dcp_size > 1 or remote_dcp_size > 1) and full_attention
         if is_circular_kv_cache_spec(spec):
             if len(local_group_block_ids) != 1 or len(remote_group_block_ids) != 1:
                 raise ValueError(
@@ -985,8 +981,8 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                 # 1) Prefill already truncated the last token (need_truncate=True,
                 #    remote_num_prompt_tokens < local_num_prompt_tokens), so
                 #    all remote tokens are required.
-                # 2) Decode consumers like HiSparse Host Source must restore all
-                #    blocks, including the tail block (include_last_prompt_token=True).
+                # 2) HiSparse needs both the host source and sharded indexer
+                #    pages restored through the same prompt boundary.
                 end_token = min(
                     local_num_prompt_tokens if include_last_prompt_token else local_num_prompt_tokens - 1,
                     remote_num_prompt_tokens,

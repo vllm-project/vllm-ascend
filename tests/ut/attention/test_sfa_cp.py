@@ -1626,7 +1626,7 @@ def test_sfa_dcp_builds_replicated_block_table_view() -> None:
         (True, True, False, True),
         (True, False, True, True),
     ],
-    ids=["standalone-kpool", "replicated-indexer", "pcp-kpool", "connector-kpool"],
+    ids=["standalone-kpool", "lightning-indexer", "pcp-kpool", "connector-kpool"],
 )
 def test_sfa_dcp_metadata_keeps_standalone_kpool_addresses_local(has_kpool, use_pcp, use_connector, expect_replicated):
     builder = _make_builder()
@@ -1687,7 +1687,10 @@ def test_sfa_dcp_metadata_keeps_standalone_kpool_addresses_local(has_kpool, use_
     "is_consumer,is_producer,recompute", [(True, False, True), (True, False, False), (False, True, True)]
 )
 @pytest.mark.parametrize("query_lens", [[1, 1], [3, 3], [3, 5]])
-def test_sfa_dcp_split_uses_builder_config_without_current_context(is_consumer, is_producer, recompute, query_lens):
+@pytest.mark.parametrize("sharded_indexer", [False, True])
+def test_sfa_dcp_split_uses_builder_config_without_current_context(
+    is_consumer, is_producer, recompute, query_lens, sharded_indexer
+):
     builder = _make_builder()
     builder.use_dcp = True
     builder.decode_threshold = 3
@@ -1700,6 +1703,8 @@ def test_sfa_dcp_split_uses_builder_config_without_current_context(is_consumer, 
         ),
     )
     builder.dcp_local_seq_lens_buf = torch.empty(2, dtype=torch.int32)
+    if not sharded_indexer:
+        builder.vllm_config.model_config.hf_text_config.compress_ratios = [1, 4]
     slots = torch.arange(sum(query_lens), dtype=torch.int64)
     blocks = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32)
     common = SimpleNamespace(
@@ -1736,7 +1741,13 @@ def test_sfa_dcp_split_uses_builder_config_without_current_context(is_consumer, 
     assert result.num_decodes == num_decodes
     assert result.num_prefills == 2 - num_decodes
     assert result.num_decode_tokens == sum(query_lens[:num_decodes])
-    assert gather.call_count == int(result.num_prefills > 0)
+    needs_gather = result.num_prefills > 0 and not sharded_indexer
+    assert gather.call_count == int(needs_gather)
+    if needs_gather:
+        assert result.dcp_context.kv_gather_block_table is blocks
+    else:
+        assert result.dcp_context.kv_gather_block_ids is None
+        assert result.dcp_context.kv_gather_block_table is None
     assert common.slot_mapping is slots
     assert common.block_table_tensor is blocks
 
