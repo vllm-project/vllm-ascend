@@ -45,7 +45,7 @@ def test_transfer_width_follows_planned_spec_without_model_config(tp, enabled, s
     span = 128 * tp
     full = make_full_spec(block_size=span)
     index = replace(
-        make_sfa_indexer_spec(block_size=span, replication_size=1),
+        make_sfa_indexer_spec(block_size=span),
         indexer_cp_size=tp if enabled else 1,
         dcp_sharded=sharded,
     )
@@ -55,8 +55,8 @@ def test_transfer_width_follows_planned_spec_without_model_config(tp, enabled, s
     assert index.block_size == span and index.dcp_sharded is sharded
 
 
-def test_transfer_width_keeps_replicated_indexer_unsharded():
-    assert get_spec_dcp_size(make_sfa_indexer_spec(replication_size=4), 4, is_circular=False) == 1
+def test_transfer_width_shards_indexer_pages():
+    assert get_spec_dcp_size(make_sfa_indexer_spec(), 4, is_circular=False) == 4
 
 
 def test_transfer_width_uses_group_policy_before_legacy_layout_tags():

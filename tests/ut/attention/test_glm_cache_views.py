@@ -344,9 +344,8 @@ def test_split_main_and_contiguous_indexer_exact_byte_oracle():
     assert torch.equal(raw, expected)
 
 
-@pytest.mark.parametrize("replicas", [1, 2])
 @pytest.mark.parametrize("flashmla", [False, True], ids=["fia", "flashmla"])
-def test_glm_mla_draft_with_split_blocks_and_replicated_indexer(replicas, flashmla):
+def test_glm_mla_draft_with_split_blocks_and_sharded_indexer(flashmla):
     runtime = _make_glm_runtime()
     main = AscendMLAAttentionSpec(
         block_size=256,
@@ -365,7 +364,6 @@ def test_glm_mla_draft_with_split_blocks_and_replicated_indexer(replicas, flashm
         scale_dim=1,
         scale_dtype=torch.float16,
         cache_sparse_li_c8=True,
-        sfa_dcp_replicated_indexer_size=replicas,
     )
     draft = AscendMLAAttention.__new__(AscendMLAAttention)
     torch.nn.Module.__init__(draft)
@@ -386,7 +384,7 @@ def test_glm_mla_draft_with_split_blocks_and_replicated_indexer(replicas, flashm
     assert nope.is_contiguous() and rope.is_contiguous()
 
     key, scale = caches["indexer.0"]
-    expected_pages = 3 * 2 * replicas
+    expected_pages = 3 * 2
     assert key.shape == (expected_pages, 128, 1, 128)
     assert scale.shape == (expected_pages, 128, 1, 1)
     assert key.is_contiguous() and scale.is_contiguous()
@@ -988,7 +986,6 @@ def test_ascend_store_asymmetric_kvpp_prefill_matches_unified_decode_segments():
         scale_dim=1,
         scale_dtype=torch.float16,
         cache_sparse_li_c8=True,
-        sfa_dcp_replicated_indexer_size=4,
     )
     config = _build_glm_plan(runtime, {"indexer.0": indexer}, num_blocks=3)
     _, decode_caches = _allocate_unified(config, runtime, kernel_block_sizes=[4])

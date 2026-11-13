@@ -439,7 +439,6 @@ def test_sfa_and_indexer_use_the_same_rotary_source(monkeypatch, model_rope):
     )
     monkeypatch.setattr(sfa_v1, "AttentionMaskBuilder", Mock())
     monkeypatch.setattr(indexer_module, "enable_sfa_dcp_sharded_indexer", lambda _: False)
-    monkeypatch.setattr(indexer_module, "enable_sfa_dcp_replicated_indexer", lambda _: False)
     monkeypatch.setattr(indexer_module.DeviceOperator, "get_indexer_metadata_config", lambda *args: None)
     for backend in text.get_ascend_mla_backends():
         builder = backend.get_builder_cls()(SimpleNamespace(block_size=128), ["layer"], value, torch.device("cpu"))

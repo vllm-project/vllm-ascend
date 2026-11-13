@@ -129,9 +129,6 @@ def get_spec_dcp_size(spec: "KVCacheSpec", ordinary_dcp_size: int, *, is_circula
     if is_circular:
         return 1
     if isinstance(spec, AscendSFAIndexerCacheSpec):
-        # Replicated indexer pages already contain all sequence pieces.
-        if spec.sfa_dcp_replicated_indexer_size > 1:
-            return 1
         if spec.indexer_cp_size > 1:
             return spec.indexer_cp_size
     return ordinary_dcp_size if spec.dcp_sharded else 1

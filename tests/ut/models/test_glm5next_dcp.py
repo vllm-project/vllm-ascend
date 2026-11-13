@@ -18,7 +18,7 @@ import vllm_ascend.attention.sfa_v1 as sfa
 from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolBackend, AscendIndexerKPoolMetadataBuilder
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolSpec
-from vllm_ascend.utils import enable_sfa_dcp_replicated_indexer
+from vllm_ascend.utils import enable_sfa_dcp_sharded_indexer
 from vllm_ascend.worker.v2.attn_utils import create_kv_cache_runtime_views
 
 
@@ -58,7 +58,7 @@ def test_glm_kpool_selects_main_attention_independently_of_indexer_layout(monkey
 
     assert sfa.AscendSFABackend.get_impl_cls() is impl
     assert sfa.AscendSFABackend.get_builder_cls() is builder
-    assert not enable_sfa_dcp_replicated_indexer(config)
+    assert not enable_sfa_dcp_sharded_indexer(config)
 
 
 def _spec(block_size, pool):
@@ -119,16 +119,16 @@ def test_kpool_dcp_cache_pages_store_only_rank_local_history(dcp_size, block_siz
     flat[rows_per_page].fill_(2)
     assert flat[rows_per_page - 1].eq(1).all()
     assert flat[rows_per_page].eq(2).all()
-    assert not enable_sfa_dcp_replicated_indexer(config)
+    assert not enable_sfa_dcp_sharded_indexer(config)
 
 
 @pytest.mark.parametrize("with_config", [False, True])
-def test_replicated_indexer_uses_active_config_if_available(monkeypatch, with_config):
+def test_sharded_indexer_uses_active_config_if_available(monkeypatch, with_config):
     config = _config(128, 2) if with_config else None
     if config is not None:
         config.model_config.hf_text_config = SimpleNamespace(model_type="deepseek_v32", index_topk=2048)
     monkeypatch.setattr("vllm.config.get_current_vllm_config_or_none", lambda: config)
-    assert enable_sfa_dcp_replicated_indexer() is with_config
+    assert enable_sfa_dcp_sharded_indexer() is with_config
 
 
 @pytest.mark.parametrize("index_topk", [None, 0, -1])

@@ -333,11 +333,6 @@ def test_a3_int8_fp16_pages_preserve_tp16_recurrent_ownership():
     plan = paired_sfa_cache_config(config, groups, num_blocks=8)
     assert plan.num_blocks == 8
     assert {tensor.size for tensor in plan.kv_cache_tensors} == {115900416}
-    assert all(
-        lc.spec.sfa_dcp_replicated_indexer_size == 1
-        for lc in configs.values()
-        if isinstance(lc.spec, AscendSFAIndexerCacheSpec)
-    )
 
 
 def test_dspark_c8_draft_uses_dense_fp8_regions_without_changing_target_groups():

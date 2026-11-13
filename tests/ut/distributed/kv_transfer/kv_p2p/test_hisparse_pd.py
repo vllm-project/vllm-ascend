@@ -1208,7 +1208,7 @@ def test_push_reports_mla_layout_mismatch(component_sizes: list[int], host_bytes
 def push_layer(request):
     if request.param == "main":
         return "main", MLAAttentionSpec(block_size=4, num_kv_heads=1, head_size=1, dtype=torch.float16)
-    return "indexer", replace(make_sfa_indexer_spec(4, 1), head_size=1)
+    return "indexer", replace(make_sfa_indexer_spec(4), head_size=1)
 
 
 @pytest.mark.parametrize(
@@ -1271,7 +1271,7 @@ def _assert_push_indexer_key_and_scale(
     scale_bytes = 4
     sizes = [kernel_block_size * key_bytes, kernel_block_size * scale_bytes]
     spec = replace(
-        make_sfa_indexer_spec(kernel_block_size, 1),
+        make_sfa_indexer_spec(kernel_block_size),
         head_size=key_bytes,
         dtype=torch.float8_e4m3fn,
         scale_dim=1,
@@ -1414,7 +1414,7 @@ def test_contiguous_page_ranges(
 def test_push_writes_k_and_scale_across_expanded_indexer_pages(dtype, scale_dtype):
     worker = _MemFabricPushWorker.__new__(_MemFabricPushWorker)
     tokens = 128
-    spec = replace(make_sfa_indexer_spec(tokens, 1), head_size=128, dtype=dtype, scale_dim=1, scale_dtype=scale_dtype)
+    spec = replace(make_sfa_indexer_spec(tokens), head_size=128, dtype=dtype, scale_dim=1, scale_dtype=scale_dtype)
     sizes = [128 * tokens, scale_dtype.itemsize * tokens]
     page_bytes = sum(sizes)
     source = [ctypes.create_string_buffer(bytes([33 + i]) * (3 * size)) for i, size in enumerate(sizes)]

@@ -278,7 +278,6 @@ def _validate_indexer_spec(spec: AscendSFAIndexerCacheSpec) -> None:
             and spec.head_size == 128
             and spec.block_size > 0
             and spec.block_size % 128 == 0
-            and spec.sfa_dcp_replicated_indexer_size == 1
         ):
             raise ValueError("HiSparse quantized indexer requires supported K128 scales and whole 128-token pages.")
     elif spec.scale_dim:

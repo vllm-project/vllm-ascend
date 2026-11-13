@@ -1398,7 +1398,7 @@ class TestNPUPlatform(TestBase):
         _validate_draft_decode_context_parallel_config(config)
 
     @patch("vllm_ascend.utils.model_uses_sfa_sparse", return_value=True)
-    def test_sfa_dcp_replicated_indexer_aligns_interleave_to_block_size(self, _mock_sparse):
+    def test_sfa_dcp_sharded_indexer_aligns_interleave_to_block_size(self, _mock_sparse):
         vllm_config = self.mock_vllm_config()
         vllm_config.parallel_config.decode_context_parallel_size = 8
         vllm_config.parallel_config.tensor_parallel_size = 8

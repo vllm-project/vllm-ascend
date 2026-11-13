@@ -75,7 +75,6 @@ def make_paired_cache(config, scale_dtype, with_draft=True, local_layers=None, d
                 scale_dim=1,
                 scale_dtype=scale_dtype,
                 cache_sparse_li_c8=True,
-                sfa_dcp_replicated_indexer_size=dcp_size,
             )
         )
     for layer in range(3):
@@ -123,8 +122,7 @@ def make_paired_cache(config, scale_dtype, with_draft=True, local_layers=None, d
 
 
 @pytest.mark.parametrize("packed", [False, True])
-@pytest.mark.parametrize("replicas", [1, 2])
-def test_k31_unified_views_keep_components_in_each_kernel_page(monkeypatch, vllm_config, packed, replicas):
+def test_k31_unified_views_keep_components_in_each_kernel_page(monkeypatch, vllm_config, packed):
     main_name, indexer_name = "model.layers.3.attn", "model.layers.3.indexer.k_cache"
     main = AscendMLAAttentionSpec(
         block_size=2 * BLOCK_SIZE,
@@ -143,7 +141,6 @@ def test_k31_unified_views_keep_components_in_each_kernel_page(monkeypatch, vllm
         scale_dim=1,
         scale_dtype=torch.float32,
         cache_sparse_li_c8=True,
-        sfa_dcp_replicated_indexer_size=replicas,
     )
     groups = paired_sfa_cache_groups(
         vllm_config,
@@ -168,7 +165,7 @@ def test_k31_unified_views_keep_components_in_each_kernel_page(monkeypatch, vllm
     key, scale = caches[indexer_name]
     assert key.data_ptr() - components[0].data_ptr() == NUM_BLOCKS * main.page_size_bytes
     assert scale.data_ptr() - key.data_ptr() == key[0].nbytes
-    parts = 2 * replicas
+    parts = 2
     key[parts : 2 * parts].fill_(1)
     scale[parts : 2 * parts].fill_(2)
     page = torch.cat(
@@ -384,7 +381,7 @@ def test_paired_indexer_and_mamba_writes_stay_in_their_pages(vllm_config, scale_
     backing = first.as_strided((backing_size,), (1,), first.storage_offset())
     backing.fill_(42)
     before = backing.clone()
-    kernel_parts = BLOCK_SIZE // kernel_block_size * dcp_size
+    kernel_parts = BLOCK_SIZE // kernel_block_size
 
     k_cache[kernel_parts : 2 * kernel_parts].fill_(1)
     scale_cache[kernel_parts : 2 * kernel_parts].fill_(2)
