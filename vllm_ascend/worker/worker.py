@@ -604,18 +604,11 @@ class NPUWorker(WorkerBase):
         ) as profile_result:
             self.model_runner.profile_run()
 
-            # Record torch peak INSIDE the context and BEFORE graph capture,
-            # so that graph pool allocations don't inflate the activation peak.
-            # The memory_profiling context will also compute torch_peak_increase
-            # on exit, but we override it below with this pre-graph value.
-            profile_torch_peak = torch.npu.memory_stats(self.device).get("allocated_bytes.all.peak", 0)
-
-        # Override torch_peak_increase with the pre-graph-capture value to
-        # avoid double-counting graph pool memory as activation memory.
-        profile_result.torch_peak_increase = profile_torch_peak - profile_result.before_profile.torch_peak
-        profile_result.non_kv_cache_memory = (
-            profile_result.non_torch_increase + profile_result.torch_peak_increase + profile_result.weights_memory
-        )
+        # Keep the upstream result. vLLM 0.30 accounts for persistent runner
+        # buffers outside the weight-loading interval via total consumption
+        # plus transient peak headroom. Rebuilding the older weights + peak
+        # delta formula here loses those allocations.
+        self.profiled_non_kv_memory = profile_result.non_kv_cache_memory
 
         # Save per-category memory for use in compile_or_warm_up_model() (step 5).
         self.peak_activation_memory = profile_result.torch_peak_increase
@@ -631,7 +624,20 @@ class NPUWorker(WorkerBase):
             "To fix this, ensure consistent GPU memory allocation or "
             "isolate vLLM in its own container."
         )
-        self.available_kv_cache_memory_bytes = self.requested_memory - profile_result.non_kv_cache_memory
+        graph_memory = 0
+        graph_profiler = getattr(type(self.model_runner), "profile_graph_memory_for_kv_cache", None)
+        if graph_profiler is not None:
+            graph_memory = graph_profiler(self.model_runner)
+        if graph_memory:
+            self.graph_memory_estimate = graph_memory
+            logger.info(
+                "Automatic KV budget: %.2f GiB requested, %.2f GiB profiled non-KV, "
+                "%.2f GiB additional graph/metadata reserve.",
+                GiB(self.requested_memory),
+                GiB(self.profiled_non_kv_memory),
+                GiB(graph_memory),
+            )
+        self.available_kv_cache_memory_bytes = self.requested_memory - self.profiled_non_kv_memory - graph_memory
         self.available_kv_cache_memory_bytes = self._scale_kv_cache_memory_for_multi_group(
             self.available_kv_cache_memory_bytes,
         )
@@ -929,11 +935,11 @@ class NPUWorker(WorkerBase):
         # allocations (ACL context, HCCL buffers, driver layer, etc.).
         if self.cache_config.kv_cache_memory_bytes is None and hasattr(self, "peak_activation_memory"):
             redundancy_buffer = 150 * (1 << 20)  # 150 MiB safety margin
-            non_kv_memory = (
-                self.model_runner.model_memory_usage
-                + self.peak_activation_memory
-                + self.non_torch_memory
-                + npugraph_memory_bytes
+            legacy_non_kv_memory = (
+                self.model_runner.model_memory_usage + self.peak_activation_memory + self.non_torch_memory
+            )
+            non_kv_memory = getattr(self, "profiled_non_kv_memory", legacy_non_kv_memory) + max(
+                npugraph_memory_bytes, getattr(self, "graph_memory_estimate", 0)
             )
             self.npugraph_memory_bytes = npugraph_memory_bytes
             suggested_to_requested = int(self.requested_memory) - non_kv_memory - redundancy_buffer
@@ -949,6 +955,8 @@ class NPUWorker(WorkerBase):
                 f"for weights, {format_gib(self.peak_activation_memory)} GiB for peak "
                 f"activation, {format_gib(self.non_torch_memory)} GiB for non-torch "
                 f"memory, {format_gib(npugraph_memory_bytes)} GiB for NPU graph memory. "
+                f"Total non-KV budget including persistent buffers and graph reserve: "
+                f"{format_gib(non_kv_memory)} GiB. "
                 f"Replace gpu_memory_utilization with "
                 f"`--kv-cache-memory={suggested_to_requested}` "
                 f"({format_gib(suggested_to_requested)} GiB) to fit into requested "

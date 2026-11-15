@@ -872,6 +872,13 @@ class NPUModelRunner(GPUModelRunner):
                     self._dummy_run(mc2_tokens_capacity, skip_attn=True, skip_eplb=True, is_profile=True)
             super().profile_run()
 
+    def profile_graph_memory_for_kv_cache(self) -> int:
+        # Imported only during automatic KV sizing; ordinary MRV1 and the
+        # reverted generic pre-KV graph profiling path remain unchanged.
+        from vllm_ascend.worker.v2.graph_memory import profile_gs32_graph_memory
+
+        return profile_gs32_graph_memory(self)
+
     def gather_batch_req_state(self, scheduler_output: SchedulerOutput, dummy_run: bool):
         batch_state, uniform_token_count = super().gather_batch_req_state(scheduler_output, dummy_run)
         kv_cfg = self.vllm_config.kv_transfer_config
