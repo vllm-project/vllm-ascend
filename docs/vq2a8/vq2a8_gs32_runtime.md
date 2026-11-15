@@ -108,7 +108,7 @@ DP8 已补齐 CPU 通信、容量和启动参数测试，尚未完成八卡 NPU 
 CPU 接口与格式约定测试使用真实的 CPU Torch 运算，以及独立的 NumPy/`ml_dtypes` 参考计算。测试将选定模块与引擎初始化隔离，不以模拟执行代替 NPU 验证。
 
 ```bash
-python -m pip install pytest torch numpy regex safetensors ml_dtypes
+python -m pip install pytest torch "numpy==1.26.4" regex safetensors "ml_dtypes==0.5.4"
 python -X utf8 tools/run_vq2a8_cpu_tests.py
 ```
 

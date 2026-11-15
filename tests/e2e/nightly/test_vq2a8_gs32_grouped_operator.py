@@ -3,12 +3,65 @@
 """Opt-in NPU coverage for packed tensor ownership and standard grouped outputs."""
 
 import gc
+import math
 
 import pytest
 
 from tests.e2e.nightly.test_vq2a8_gs32_full_ffn import FULL_FFN_PAIRS, load_runtime, selected_paths
 from tests.e2e.nightly.vq2a8_gs32_full_ffn_helpers import select_fusion_expert
 from tests.e2e.nightly.vq2a8_gs32_helpers import checkpoint_inventory
+
+
+@pytest.mark.parametrize("rows,experts", ((1, 1), (128, 2), (129, 2)))
+@pytest.mark.parametrize("offset_view", (False, True), ids=("dense", "offset_view"))
+def test_grouped_operator_dense_nd_descriptors(request, rows, experts, offset_view):
+    # Use the existing explicit NPU opt-in, but do not load checkpoint weights:
+    # this regression exercises the actual Torch -> ACLNN -> inferShape path.
+    if not request.config.getoption("--vq2a8-model", default=None):
+        pytest.skip("Pass --vq2a8-model to opt into Ascend950 grouped operator execution.")
+
+    import torch
+    import torch_npu  # noqa: F401
+
+    from vllm_ascend.quantization.vq2a8_gs32_runtime import OPERATOR_NAME, load_grouped_operator
+
+    assert torch.npu.is_available(), "Explicit grouped operator tests require a real Ascend NPU."
+    device = torch.device("npu", 0)
+    torch.npu.set_device(device)
+    load_grouped_operator(torch)
+    operator = getattr(torch.ops._C_ascend, OPERATOR_NAME.split("::", 1)[1])
+    columns, gate_rows, output_columns = 64, 128, 32
+    hidden_columns = gate_rows // 2
+    alignment_bytes = 32
+    one_bits, zero_mx_scale = 0x3F800000, 127
+
+    def buffer(shape, dtype, value):
+        elements = math.prod(shape)
+        padding = alignment_bytes // torch.empty((), dtype=dtype).element_size() if offset_view else 0
+        backing = torch.full((elements + 2 * padding,), value, dtype=dtype, device=device)
+        return backing[padding : padding + elements].reshape(shape)
+
+    counts = buffer((experts,), torch.int64, rows // experts)
+    counts[-1] += rows % experts
+    output, middle_scales = operator(
+        buffer((rows, columns), torch.uint8, 0).view(torch.float8_e4m3fn),
+        buffer((experts * gate_rows * columns // 4,), torch.uint8, 0),
+        buffer((experts * gate_rows * columns // 32,), torch.uint8, 0),
+        buffer((experts, gate_rows), torch.int64, one_bits).view(torch.uint64),
+        buffer((experts * output_columns * hidden_columns // 4,), torch.uint8, 0),
+        buffer((experts * output_columns * hidden_columns // 32,), torch.uint8, 0),
+        buffer((experts, output_columns), torch.int64, one_bits).view(torch.uint64),
+        buffer((rows, columns // 64, 2), torch.uint8, zero_mx_scale).view(torch.float8_e8m0fnu),
+        counts,
+        buffer(((experts + 31) // 32,), torch.int32, 0).view(torch.uint32),
+        buffer(((experts + 31) // 32,), torch.int32, 0).view(torch.uint32),
+        0,
+    )
+    torch.npu.synchronize()
+    assert output.shape == (rows, output_columns) and output.dtype == torch.bfloat16
+    assert middle_scales.shape == (rows, gate_rows // 64) and middle_scales.dtype == torch.uint8
+    torch.testing.assert_close(output.cpu(), torch.zeros(output.shape, dtype=torch.bfloat16), rtol=0, atol=0)
+    assert torch.equal(middle_scales.cpu(), torch.full(middle_scales.shape, zero_mx_scale, dtype=torch.uint8))
 
 
 @pytest.fixture(scope="module")

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Exercise actual bounds helpers and the queued ACLNN macro without CANN."""
+"""Exercise actual bounds, tensor descriptors and the queued ACLNN macro without CANN."""
 
 import os
 import shlex
@@ -33,6 +33,13 @@ class TestFrameworkBounds(unittest.TestCase):
         (Path(cls.temp.name) / "exec_npu_cmd_under_test.h").write_text(macro, encoding="utf-8")
         cls.lifetime_binary = Path(cls.temp.name) / ("lifetime.exe" if os.name == "nt" else "lifetime")
         cls._compile(root / "tests/workspace_lifetime.cpp", cls.lifetime_binary)
+        convert_start = header.index("template <typename... Ts>\nconstexpr auto ConvertTypes(")
+        convert_end = header.index("\n}", convert_start) + len("\n}")
+        (Path(cls.temp.name) / "convert_types_under_test.h").write_text(
+            header[convert_start:convert_end], encoding="utf-8"
+        )
+        cls.descriptor_binary = Path(cls.temp.name) / ("descriptor.exe" if os.name == "nt" else "descriptor")
+        cls._compile(root / "tests/tensor_descriptor.cpp", cls.descriptor_binary)
 
     @classmethod
     def _compile(cls, source, binary):
@@ -70,6 +77,9 @@ class TestFrameworkBounds(unittest.TestCase):
 
     def test_queued_workspace_lifetime(self):
         subprocess.run([str(self.lifetime_binary)], check=True)
+
+    def test_dense_nd_tensor_descriptors(self):
+        subprocess.run([str(self.descriptor_binary)], check=True)
 
 
 if __name__ == "__main__":
