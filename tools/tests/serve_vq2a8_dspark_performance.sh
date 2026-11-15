@@ -16,6 +16,6 @@ export MKL_NUM_THREADS="${MKL_NUM_THREADS:-1}"
 exec python3 -u "$repo_root/tools/serve_vq2a8.py" \
   --dspark --parallel-mode dp-ep --ep-size 4 \
   --max-model-len 8192 --max-num-seqs 4 --max-num-batched-tokens 8192 \
-  --kv-cache-mib 16384 --reserve-gib 16 \
+  --memory-fraction 0.9 \
   --tokenizer-mode deepseek_v4 --host 127.0.0.1 --port 8003 \
   "$@"

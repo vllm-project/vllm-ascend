@@ -117,8 +117,18 @@ def parse_args(argv=None):
         default=False,
         help="include cached prompt-token counts in API usage details for prefix-cache measurement",
     )
-    parser.add_argument("--kv-cache-mib", type=int, default=1024)
-    parser.add_argument("--memory-fraction", type=float, default=0.9)
+    parser.add_argument(
+        "--kv-cache-mib",
+        type=int,
+        default=None,
+        help="optional fixed KV cache MiB per worker; overrides automatic sizing from --memory-fraction",
+    )
+    parser.add_argument(
+        "--memory-fraction",
+        type=float,
+        default=0.9,
+        help="fraction of total device memory budgeted for model execution; remaining budget is used for KV cache",
+    )
     parser.add_argument(
         "--reserve-gib",
         type=float,
@@ -244,7 +254,7 @@ def build_command(args):
         raise ValueError("memory_fraction must be finite and in (0,1].")
     if not math.isfinite(args.reserve_gib) or args.reserve_gib < 1:
         raise ValueError("reserve_gib must be finite and >=1.")
-    if args.kv_cache_mib <= 0 or args.kv_cache_mib > args.reserve_gib * 1024:
+    if args.kv_cache_mib is not None and (args.kv_cache_mib <= 0 or args.kv_cache_mib > args.reserve_gib * 1024):
         raise ValueError("Positive KV cache allocation must fit inside reserve_gib.")
     if not 1 <= args.port <= 65535:
         raise ValueError("port must be in [1,65535].")
@@ -305,8 +315,6 @@ def build_command(args):
         str(token_budget),
         "--block-size",
         str(args.block_size),
-        "--kv-cache-memory-bytes",
-        str(args.kv_cache_mib * 1024**2),
         "--gpu-memory-utilization",
         str(args.memory_fraction),
         "--seed",
@@ -317,6 +325,8 @@ def build_command(args):
         "--additional-config",
         json.dumps(additional),
     ]
+    if args.kv_cache_mib is not None:
+        command.extend(["--kv-cache-memory-bytes", str(args.kv_cache_mib * 1024**2)])
     if args.enable_log_stats:
         command.remove("--disable-log-stats")
     if args.enable_prompt_tokens_details:
@@ -409,7 +419,9 @@ def runtime_record(args, artifacts, command):
         "enable_prompt_tokens_details": "--enable-prompt-tokens-details" in command,
         "enable_auto_tool_choice": "--enable-auto-tool-choice" in command,
         "block_size": int(value("--block-size")),
-        "kv_cache_memory_bytes": int(value("--kv-cache-memory-bytes")),
+        "kv_cache_memory_bytes": (
+            int(value("--kv-cache-memory-bytes")) if "--kv-cache-memory-bytes" in command else None
+        ),
         "gpu_memory_utilization": float(value("--gpu-memory-utilization")),
         "tensor_parallel_size": tp_size,
         "data_parallel_size": dp_size,

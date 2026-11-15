@@ -114,7 +114,7 @@ python -m pytest -vv -s -x -o addopts= \
 
 覆盖 B1/2/3/5/7/8/16/31/32/63/64、大小 batch 切换以及同批请求先后结束，检查四个 rank 的专家归属、
 图桶回放、token 和 logprob。测试使用短上下文、512-token 调度预算及每 worker 4 GiB KV，
-用于正确性验收；性能服务仍按吞吐文档使用 8192-token 预算和 16 GiB KV，不能用该测试耗时作性能比较。
+用于正确性验收；性能服务按吞吐文档使用 8192-token 预算及总显存预算比例 0.9 自动规划 KV，不能用该测试耗时作性能比较。
 
 以上检查通过后，再按[四卡吞吐](vq2a8_batch_throughput.md)及[四卡精度](vq2a8_accuracy.md)测新目录。
 完整 FFN 的独立数值 oracle 仅供测试使用，不作为服务后端。CPU 检查不代替上述真机验收。

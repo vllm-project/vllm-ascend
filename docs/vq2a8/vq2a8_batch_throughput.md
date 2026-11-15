@@ -57,7 +57,7 @@ DeepSeek V4 的 C128 压缩缓存组在 block size 32 下按 `128 × 32 = 4096` 
 默认测的是符合[导出规范](vq2_mixed_gs32_export_spec_20261112.md)的 `20261113-scale13zero` 输出：非 routed 主矩阵采用 FP8 权重及动态 MXFP8 激活。
 本次 scale repack 只清零 routed VQ2 `out_dim_scale` 的低 13 位，其他权重字节保持不变，不做非 routed BF16→FP8 转换。
 首次使用新权重先执行 [EP4/B64 验收](vq2a8_npu_ci.md#新-repack-权重四卡验收)。
-切换模型时同步修改服务端和客户端目录并重启服务；对照两轮保持代码、卡数、KV、token budget 和请求长度一致。
+切换模型时同步修改服务端和客户端目录并重启服务；对照两轮保持代码、卡数、显存比例、token budget 和请求长度一致，并记录实际 KV 容量。
 
 ## 0. 构建标准 ACLNN 算子
 
@@ -71,7 +71,7 @@ python -m pip install -e . --no-build-isolation -v
 首次迁移必须重建，并先通过 [NPU 验收](vq2a8_npu_ci.md)。支持的权重和 scale 约束见
 [运行时接口](vq2a8_gs32_runtime.md#来源与接口)；不会自动修改 checkpoint。
 
-比较前后性能时固定服务器、设备、模型、CANN、图桶、KV 与调度预算，预热后重复测量。
+比较前后性能时固定服务器、设备、模型、CANN、图桶、显存比例与调度预算，预热后重复测量。
 同时记录图捕获时间、峰值显存、吞吐及 TTFT/TPOT。
 
 ## 1. 终端 A：启动 TP 服务（1/2/4/8 卡）
@@ -84,7 +84,7 @@ python -m pip install -e . --no-build-isolation -v
 | 模型执行 | 标准完整 FFN、MRV2、decode 图、eager chunked prefill |
 | 拓扑 | TP=EP=`NUM_DEVICES`、DP1；默认四卡 |
 | 服务容量 | max-num-seqs=64、max-num-batched-tokens=8192、max-model-len=263168 |
-| KV cache | 每个 worker 16384 MiB |
+| KV cache | 按每卡总显存预算 0.9 自动规划，扣除模型执行的非 KV 开销 |
 | 缓存与统计 | block size 32；prefix cache、prompt token details、日志统计开启 |
 | 投机解码 | `--no-dspark`，当前权重没有 MTP 张量 |
 
@@ -120,7 +120,7 @@ python -u tools/serve_vq2a8.py \
   --parallel-mode tp-ep --ep-size "$NUM_DEVICES" \
   --max-model-len "$MAX_MODEL_LEN" \
   --max-num-batched-tokens 8192 --max-num-seqs 64 \
-  --kv-cache-mib 16384 --reserve-gib 16 \
+  --memory-fraction 0.9 \
   --block-size 32 --enable-prefix-caching \
   --enable-log-stats --enable-prompt-tokens-details \
   --tokenizer-mode deepseek_v4 --reasoning-parser deepseek_v4 \
@@ -134,9 +134,12 @@ python -u tools/serve_vq2a8.py \
 终端 A 每次启动时更新 `current-native-tp${NUM_DEVICES}-8003` 目录链接，服务退出后保留该链接和历史日志。
 终端 B 在同一容器、同一仓库根目录执行，自动解析该链接，无需每次填写 `SERVE_DIR`。
 
-`--reserve-gib` 是启动器对 KV 参数的校验上限，不会另行预留显存。
+`--memory-fraction 0.9` 透传为上游 `--gpu-memory-utilization 0.9`：以每卡总显存的 90% 为模型执行预算，
+扣除权重、激活及框架统计的其他非 KV 开销后自动规划 KV。这不是当前空闲显存的 90%，也不是直接把 90% 总显存全分给 KV。
+默认不传固定 KV 字节数；`service-runtime.json` 的 `kv_cache_memory_bytes=null` 表示自动规划，实际容量以服务启动日志为准。
+需要固定容量对照时才添加 `--kv-cache-mib 16384 --reserve-gib 16`；固定值会覆盖比例规划，`--reserve-gib` 只校验参数上限。
 `max-model-len=263168` 为 256K 输入加 1K 输出保留长度；预填充仍按 8192 token 预算分块。
-每 worker 16 GiB KV 不保证能同时容纳 64 条长请求，服务可能排队或抢占；应先完成所选场景 C1 冒烟，再提高并发。
+自动规划的 KV 也不保证能同时容纳 64 条长请求，服务可能排队或抢占；应先完成所选场景 C1 冒烟，再提高并发。
 若出现 `Free memory ... less than desired GPU memory utilization`，是在权重加载前的设备检查失败；
 应先处理所选卡的占用。仅修改客户端 `--ep-size` 不会改变服务的实际卡数。
 
@@ -183,7 +186,7 @@ python -u tools/tests/run_vq2a8_long_context_throughput.py \
   --num-warmups 1 --repeats 1 --seed 0 \
   --result-dir "$RUN_DIR" \
   --runtime-record "$SERVE_DIR/service-runtime.json" \
-  --note "nonrouted-fp8; quantization=vq2a8; TP${NUM_DEVICES}/EP${NUM_DEVICES}/DP1; MRV2; FULL_DECODE_ONLY; no DSpark; output=$OUTPUT_LEN; batched_tokens=8192; block=32; APC on; KV=16GiB/worker" \
+  --note "nonrouted-fp8; quantization=vq2a8; TP${NUM_DEVICES}/EP${NUM_DEVICES}/DP1; MRV2; FULL_DECODE_ONLY; no DSpark; output=$OUTPUT_LEN; batched_tokens=8192; block=32; APC on; KV=auto; gpu_memory_utilization=0.9" \
   2>&1 | tee "$RUN_DIR/benchmark.log"
 
 )
@@ -278,12 +281,12 @@ NPU 测试以解码后的权重及官方 GMM 对照完整 FFN。按 [NPU 验收�
 | 拓扑 | TP1、DP=EP=`NUM_DEVICES`，可选 2/4/8，默认四卡 |
 | 活动序列上限 | 每 engine `max-num-seqs=64/NUM_DEVICES`，全局最多 64 |
 | token 预算 | 每 engine `max-num-batched-tokens=8192/NUM_DEVICES`，合计上限 8192 |
-| 上下文与 KV | max-model-len=263168；每个 worker 16384 MiB KV |
+| 上下文与 KV | max-model-len=263168；按每卡总显存预算 0.9 自动规划 KV |
 | 缓存与统计 | block size 32；prefix cache、prompt token details、日志统计开启 |
 | decode 图桶 | 按每 engine B 自动设置；四卡为 `[1,2,4,8,16]` |
 | HTTP 端口与记录入口 | `8005`、`current-native-dp${NUM_DEVICES}-8005` |
 
-DP 模式的非 routed 权重、工作区和图内存占用与 TP 模式不同；相同 KV 字节预算也不保证相同有效 token 容量。
+DP 模式的非 routed 权重、工作区和图内存占用与 TP 模式不同；相同显存比例不保证相同 KV 字节数或有效 token 容量。
 这里的全局上限是配置容量，客户端并发不保证均匀分到各 engine，也不等于每步实际 batch。
 
 ### 5.1 终端 A：启动 DP 服务
@@ -320,7 +323,7 @@ python -u tools/serve_vq2a8.py \
   --parallel-mode dp-ep --ep-size "$NUM_DEVICES" \
   --max-model-len "$MAX_MODEL_LEN" \
   --max-num-batched-tokens "$TOKEN_BUDGET" --max-num-seqs "$MAX_NUM_SEQS" \
-  --kv-cache-mib 16384 --reserve-gib 16 \
+  --memory-fraction 0.9 \
   --block-size 32 --enable-prefix-caching \
   --enable-log-stats --enable-prompt-tokens-details \
   --tokenizer-mode deepseek_v4 --reasoning-parser deepseek_v4 \
@@ -369,7 +372,7 @@ python -u tools/tests/run_vq2a8_long_context_throughput.py \
   --num-warmups 1 --repeats 1 --seed 0 \
   --result-dir "$RUN_DIR" \
   --runtime-record "$SERVE_DIR/service-runtime.json" \
-  --note "nonrouted-fp8; quantization=vq2a8; TP1/DP${NUM_DEVICES}/EP${NUM_DEVICES}; local_B=$MAX_NUM_SEQS; MRV2; FULL_DECODE_ONLY; no DSpark; output=$OUTPUT_LEN; block=32; APC on; KV=16GiB/worker" \
+  --note "nonrouted-fp8; quantization=vq2a8; TP1/DP${NUM_DEVICES}/EP${NUM_DEVICES}; local_B=$MAX_NUM_SEQS; MRV2; FULL_DECODE_ONLY; no DSpark; output=$OUTPUT_LEN; block=32; APC on; KV=auto; gpu_memory_utilization=0.9" \
   2>&1 | tee "$RUN_DIR/benchmark.log"
 
 )
@@ -391,7 +394,7 @@ python -u tools/tests/run_vq2a8_long_context_throughput.py \
 启动器按本地 B 自动扩大图桶，专家路由容量还会乘以 DP 数；这些配置不是 TP4 的 B128/B256。
 仅提高客户端 `--concurrency`、不改变服务端 B16 时，全局活动序列上限仍是 64，额外请求会排队。
 
-可先保持每 engine token 预算 2048、KV 16 GiB，再按实测压力分别调优。
+可先保持每 engine token 预算 2048、总显存预算比例 0.9，再按实测压力分别调优，并记录启动日志中的实际 KV 容量。
 两端 `--max-num-seqs` 必须一致；客户端参数只记录服务配置，不会修改或验证正在运行的服务容量。
 候选峰值建议增加请求数和 `--repeats` 复测，同时报告平均及 P99 TTFT/TPOT；如有延迟要求，
 通过 `--max-p99-ttft-ms`、`--max-p99-tpot-ms` 筛选满足相同 SLO 的吞吐结果。

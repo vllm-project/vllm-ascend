@@ -26,7 +26,7 @@ baseline 权重路径为 `/mnt/share/g00872988/DeepSeek-V4-Flash-0731`，在内�
 | HTTP 端口 | 8006 | 8007 |
 | 模型服务名 | `baseline` | `baseline` |
 
-共同设置：MRV2、总上下文 263168、每 worker KV 16 GiB、block size 32、显存比例 0.9，
+共同设置：MRV2、总上下文 263168、block size 32、每卡总显存预算比例 0.9，自动规划 KV，
 开启 prefix cache、prompt token details 和默认日志统计，关闭异步调度，不开启 MTP/DSpark；`mode=0` 关闭 torch.compile，
 `FULL_DECODE_ONLY` 保留 decode 图，prefill 分块 eager 执行，并显式关闭 `npugraph_ex`。
 
@@ -45,11 +45,13 @@ baseline 权重路径为 `/mnt/share/g00872988/DeepSeek-V4-Flash-0731`，在内�
 DeepSeek V4 的压缩缓存使 64K 场景理想命中上限约为 87.5%，256K 约为 89.06%。
 实测值从响应 `usage.prompt_tokens_details.cached_tokens` 统计，受对齐、淘汰和调度影响。
 总上下文 263168 包含 256K 输入加 1K 输出；预填充仍按每 engine 的 token 预算分块。
-每 worker 16 GiB KV 不保证同时容纳 64 条长请求，先完成所选场景 C1 冒烟，再增加并发。
+自动规划的 KV 不保证同时容纳 64 条长请求，先完成所选场景 C1 冒烟，再增加并发。
+`--gpu-memory-utilization 0.9` 指每卡总显存的 90% 作为模型执行预算，扣除非 KV 开销后规划 KV，并非当前空闲显存乘 0.9。
+实际 KV 字节数及 token 容量以启动日志为准；与 VQ2A8 比较时使用相同显存比例并记录双方实际容量。
 
 baseline 保留 CPU binding 和共享专家多流重叠优化，压测备注中会记录这些设置；
 这是原始模型部署与 VQ2A8 部署的对照，不应把所有差异归因于量化位宽。
-DP4 复制 Attention、共享专家等普通层，routed experts 仍按 EP4 分片；相同 KV 字节预算不保证相同有效 token 容量。
+DP4 复制 Attention、共享专家等普通层，routed experts 仍按 EP4 分片；相同显存比例不保证相同 KV 字节数或有效 token 容量。
 这些命令已按当前源码核对，目标 NPU 上的启动、图回放、精度及峰值显存需要实际验证。
 
 ## 1. 终端 A：启动 baseline TP4
@@ -67,7 +69,7 @@ mkdir "$SERVE_DIR" &&
 git rev-parse HEAD > "$SERVE_DIR/commit.txt" &&
 git status --short > "$SERVE_DIR/worktree.txt" &&
 printf '%s\n' "$BASELINE_MODEL" > "$SERVE_DIR/model-path.txt" &&
-printf '%s\n' 'TP4/DP1/EP4; B64; batched_tokens=8192; context=263168; block=32; APC on; prompt token details on; stats on; KV=16GiB/worker; port=8006' > "$SERVE_DIR/settings.txt" &&
+printf '%s\n' 'TP4/DP1/EP4; B64; batched_tokens=8192; context=263168; block=32; APC on; prompt token details on; stats on; KV=auto; gpu_memory_utilization=0.9; port=8006' > "$SERVE_DIR/settings.txt" &&
 sha256sum "$BASELINE_MODEL/config.json" "$BASELINE_MODEL/model.safetensors.index.json" > "$SERVE_DIR/model-files.sha256" &&
 echo "服务日志：$SERVE_DIR/serve.log" &&
 ln -sfnT "$SERVE_DIR" "$SERVE_LINK" &&
@@ -88,7 +90,7 @@ python -u -m vllm.entrypoints.cli.main serve "$BASELINE_MODEL" \
   --api-server-count 1 \
   --max-model-len 263168 \
   --max-num-batched-tokens 8192 --max-num-seqs 64 \
-  --kv-cache-memory-bytes 17179869184 --gpu-memory-utilization 0.9 \
+  --gpu-memory-utilization 0.9 \
   --enable-chunked-prefill --enable-prefix-caching --no-async-scheduling \
   --block-size 32 --enable-prompt-tokens-details \
   --tokenizer-mode deepseek_v4 --reasoning-parser deepseek_v4 \
@@ -114,7 +116,7 @@ mkdir "$SERVE_DIR" &&
 git rev-parse HEAD > "$SERVE_DIR/commit.txt" &&
 git status --short > "$SERVE_DIR/worktree.txt" &&
 printf '%s\n' "$BASELINE_MODEL" > "$SERVE_DIR/model-path.txt" &&
-printf '%s\n' 'TP1/DP4/EP4; local_B=16; batched_tokens=2048/engine; context=263168; block=32; APC on; prompt token details on; stats on; KV=16GiB/worker; port=8007' > "$SERVE_DIR/settings.txt" &&
+printf '%s\n' 'TP1/DP4/EP4; local_B=16; batched_tokens=2048/engine; context=263168; block=32; APC on; prompt token details on; stats on; KV=auto; gpu_memory_utilization=0.9; port=8007' > "$SERVE_DIR/settings.txt" &&
 sha256sum "$BASELINE_MODEL/config.json" "$BASELINE_MODEL/model.safetensors.index.json" > "$SERVE_DIR/model-files.sha256" &&
 echo "服务日志：$SERVE_DIR/serve.log" &&
 ln -sfnT "$SERVE_DIR" "$SERVE_LINK" &&
@@ -136,7 +138,7 @@ python -u -m vllm.entrypoints.cli.main serve "$BASELINE_MODEL" \
   --api-server-count 1 \
   --max-model-len 263168 \
   --max-num-batched-tokens 2048 --max-num-seqs 16 \
-  --kv-cache-memory-bytes 17179869184 --gpu-memory-utilization 0.9 \
+  --gpu-memory-utilization 0.9 \
   --enable-chunked-prefill --enable-prefix-caching --no-async-scheduling \
   --block-size 32 --enable-prompt-tokens-details \
   --tokenizer-mode deepseek_v4 --reasoning-parser deepseek_v4 \
@@ -225,7 +227,7 @@ python -u tools/tests/run_vq2a8_long_context_throughput.py \
   --output-len 1024 \
   --num-warmups 1 --repeats 1 --seed 0 \
   --result-dir "$RUN_DIR" \
-  --note "original-0731; model=$MODEL; devices=4,5,6,7; $TOPOLOGY; MRV2; full_graph decode; no MTP/DSpark; KV=16GiB/worker; context=263168; block=32; APC on; CPU binding; shared expert overlap" \
+  --note "original-0731; model=$MODEL; devices=4,5,6,7; $TOPOLOGY; MRV2; full_graph decode; no MTP/DSpark; KV=auto; gpu_memory_utilization=0.9; context=263168; block=32; APC on; CPU binding; shared expert overlap" \
   2>&1 | tee "$RUN_DIR/benchmark.log"
 )
 ```
@@ -279,7 +281,8 @@ QPS 是正式阶段成功请求数除以测量时间，与 `request_throughput` 
 这些是容量探索配置，未在目标机实测。仅增加客户端并发不会扩大服务活动容量。
 当前压测 wrapper 限制每 engine B≤64，这不代表原始模型的框架上限；TP4 的 B>64 不在本文件脚本覆盖范围。
 
-KV 已显式设为 16 GiB，单独提高 `--gpu-memory-utilization` 不会增加 KV；如需增加，调整 `--kv-cache-memory-bytes` 并重新测量峰值显存。
+默认按 `--gpu-memory-utilization 0.9` 自动规划 KV；调整比例后需重启并重新测量峰值显存。
+只有固定容量对照才显式指定 `--kv-cache-memory-bytes`，此时固定值会覆盖比例规划。
 token 预算和 KV 可分别调优，但要记录实际配置。候选峰值建议使用更多请求、至少 3 次重复复测；
 在线服务比较可增加 `--max-p99-ttft-ms`、`--max-p99-tpot-ms`，两侧使用相同延迟门槛。
 未提供门槛时，`meets_slo=true` 不表示通过业务延迟要求，`peak_measured_with_slo` 为 `null`。

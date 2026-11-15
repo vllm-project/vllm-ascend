@@ -28,13 +28,12 @@ if [[ -n "${GS32_EP_LIBRARY:-}" || -n "${GS32_EP_BINARY:-}" ]]; then
   exit 2
 fi
 
-# The engine validates that this manual KV budget can accommodate the requested context.
+# The engine profiles memory and validates KV capacity for the requested context.
 exec python3 -u tools/serve_vq2a8.py "${assets[@]}" \
   --ep-size 2 \
   --max-model-len "$context" \
   --max-num-batched-tokens "$budget" \
-  --kv-cache-mib 16384 \
-  --reserve-gib 16 \
+  --memory-fraction 0.9 \
   --host 127.0.0.1 \
   --port 8003 \
   "$@"

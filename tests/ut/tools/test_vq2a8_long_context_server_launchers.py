@@ -103,7 +103,8 @@ def test_launchers_build_dual_card_decode_graph_command(tmp_path, assets, case, 
     assert "--enable-chunked-prefill" in command
     assert argument(command, "--max-num-batched-tokens") == ("4096" if case == "256k" else "128")
     assert argument(command, "--max-num-seqs") == "1"
-    assert argument(command, "--kv-cache-memory-bytes") == str(16 * 1024**3)
+    assert "--kv-cache-memory-bytes" not in command
+    assert argument(command, "--gpu-memory-utilization") == "0.9"
     assert argument(command, "--port") == "8003"
     compilation = json.loads(argument(command, "--compilation-config"))
     assert compilation["cudagraph_mode"] == "FULL_DECODE_ONLY"

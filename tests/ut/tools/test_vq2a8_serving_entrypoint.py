@@ -489,6 +489,7 @@ def test_dspark_performance_shell_uses_packaged_draft_and_matching_baseline(
     assert devices == "DEVICES=4,5,6,7"
     generated = shlex.split(invocation)
     assert generated[:2] == ["env", "VLLM_USE_V2_MODEL_RUNNER=1"]
+    assert "--kv-cache-memory-bytes" not in generated
     for option, value in {
         "--tensor-parallel-size": "1",
         "--data-parallel-size": "4",
@@ -496,6 +497,7 @@ def test_dspark_performance_shell_uses_packaged_draft_and_matching_baseline(
         "--max-model-len": "8192",
         "--max-num-batched-tokens": "8192",
         "--port": "8103",
+        "--gpu-memory-utilization": "0.9",
     }.items():
         assert generated[generated.index(option) + 1] == value
     compilation = json.loads(generated[generated.index("--compilation-config") + 1])

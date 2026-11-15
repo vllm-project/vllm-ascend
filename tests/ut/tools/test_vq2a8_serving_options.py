@@ -38,6 +38,36 @@ def test_tau_agent_tool_calling_selects_deepseek_parser(server_assets):
     assert command[command.index("--tool-call-parser") + 1] == "deepseek_v4"
 
 
+@pytest.mark.parametrize("fraction", [None, "0.8", "1.0"])
+def test_automatic_kv_sizing_does_not_emit_a_fixed_budget(server_assets, fraction):
+    options = [] if fraction is None else ["--memory-fraction", fraction]
+    command = serve.build_command(serve.parse_args(server_assets + options))
+    assert "--kv-cache-memory-bytes" not in command
+    assert float(command[command.index("--gpu-memory-utilization") + 1]) == (
+        0.9 if fraction is None else float(fraction)
+    )
+
+
+@pytest.mark.parametrize("mib,ceiling", [(8192, 8), (16384, 16), (32768, 32)])
+def test_explicit_kv_budget_remains_available(server_assets, mib, ceiling):
+    command = serve.build_command(
+        serve.parse_args(server_assets + ["--kv-cache-mib", str(mib), "--reserve-gib", str(ceiling)])
+    )
+    assert int(command[command.index("--kv-cache-memory-bytes") + 1]) == mib * 1024**2
+
+
+@pytest.mark.parametrize("mib", ["0", "-1", "16385"])
+def test_invalid_manual_kv_budget_is_rejected(server_assets, mib):
+    with pytest.raises(ValueError, match="Positive KV cache allocation"):
+        serve.build_command(serve.parse_args(server_assets + ["--kv-cache-mib", mib]))
+
+
+@pytest.mark.parametrize("fraction", ["0", "-0.1", "1.1", "nan", "inf"])
+def test_invalid_memory_fraction_is_rejected(server_assets, fraction):
+    with pytest.raises(ValueError, match="memory_fraction must be finite"):
+        serve.build_command(serve.parse_args(server_assets + ["--memory-fraction", fraction]))
+
+
 @pytest.mark.parametrize("parallel_mode,tp_size,dp_size", [("tp-ep", 4, 1), ("dp-ep", 1, 4)])
 @pytest.mark.parametrize("block_size", [32, 128])
 def test_long_context_prefix_cache_options_reach_runtime(server_assets, parallel_mode, tp_size, dp_size, block_size):
@@ -148,7 +178,7 @@ def test_runtime_record_preserves_resolved_serving_capacity(
         "enable_prompt_tokens_details": explicit_capacity,
         "enable_auto_tool_choice": False,
         "block_size": 32 if explicit_capacity else 128,
-        "kv_cache_memory_bytes": (16384 if explicit_capacity else 1024) * 1024**2,
+        "kv_cache_memory_bytes": 16384 * 1024**2 if explicit_capacity else None,
         "gpu_memory_utilization": 0.97 if explicit_capacity else 0.9,
         "tensor_parallel_size": 1,
         "data_parallel_size": 4 if explicit_capacity else 1,

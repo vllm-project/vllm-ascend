@@ -51,8 +51,10 @@ DP4 改为 `--suite dspark-dp4`，同时将结果目录改为 `benchmark-results
 | HTTP 端口 | 8003 | 8005 |
 
 DSpark5 的目标验证宽度为 6，token 预算至少为 `6 × max-num-seqs`；启动器自动配置图桶，不手工填写 B64 的普通解码图桶。
-默认上下文 `263168` 覆盖五种负载的 1K 输出，每 worker KV 为 16 GiB。草稿和图会增加显存占用，KV 预算不是总显存预算。
-`--reserve-gib` 只参与参数校验，不会额外预留显存，也不保证所有长请求能同时驻留。
+默认上下文 `263168` 覆盖五种负载的 1K 输出，使用 `--memory-fraction 0.9` 自动规划 KV。
+该参数透传上游 `--gpu-memory-utilization 0.9`，按每卡总显存的 90% 预算扣除非 KV 开销，并非空闲显存乘 0.9。
+草稿和图会增加显存占用，DSpark 与普通解码的实际 KV 容量可能不同；保留两轮启动日志中的容量及峰值显存。
+`service-runtime.json` 的 `kv_cache_memory_bytes=null` 表示自动规划，不保证所有长请求能同时驻留。
 
 ```bash
 (
@@ -108,7 +110,7 @@ python -u tools/serve_vq2a8.py \
   --parallel-mode "$PARALLEL_MODE" --ep-size 4 \
   --max-model-len "$MAX_MODEL_LEN" \
   --max-num-batched-tokens "$TOKEN_BUDGET" --max-num-seqs "$MAX_NUM_SEQS" \
-  --kv-cache-mib 16384 --reserve-gib 16 \
+  --memory-fraction 0.9 \
   --block-size 32 --enable-prefix-caching \
   --enable-log-stats --enable-prompt-tokens-details \
   --tokenizer-mode deepseek_v4 --reasoning-parser deepseek_v4 \
@@ -177,7 +179,7 @@ python -u tools/tests/run_vq2a8_long_context_throughput.py \
   --num-warmups 1 --repeats 1 --seed 0 \
   --result-dir "$RUN_DIR" \
   --runtime-record "$SERVE_DIR/service-runtime.json" \
-  --note "variant=$VARIANT; topology=$PARALLEL_MODE; EP4; local_B=$MAX_NUM_SEQS; MRV2; FULL_DECODE_ONLY; output=$OUTPUT_LEN; block=32; APC on; KV=16GiB/worker; see launch-settings.txt" \
+  --note "variant=$VARIANT; topology=$PARALLEL_MODE; EP4; local_B=$MAX_NUM_SEQS; MRV2; FULL_DECODE_ONLY; output=$OUTPUT_LEN; block=32; APC on; KV=auto; gpu_memory_utilization=0.9; see launch-settings.txt" \
   2>&1 | tee "$RUN_DIR/benchmark.log"
 
 curl -fsS --max-time 30 "$BASE_URL/metrics" > "$RUN_DIR/metrics.after.prom"

@@ -233,7 +233,7 @@ python -u tools/serve_vq2a8.py \
   --max-model-len 262144 \
   --max-num-batched-tokens 8192 \
   --max-num-seqs 64 \
-  --kv-cache-mib 16384 --reserve-gib 16 \
+  --memory-fraction 0.9 \
   --tokenizer-mode deepseek_v4 \
   --reasoning-parser deepseek_v4 \
   --enable-auto-tool-choice \
@@ -251,8 +251,10 @@ VQ2A8 启动器默认使用 MRV2；显式设置 `VLLM_USE_V2_MODEL_RUNNER=0` 并
 以上命令显式使用 `--max-num-seqs 64`，允许最多 64 个活动序列，自动配置 `[1,2,4,8,16,32,64]` decode 图桶，
 prefill 使用 eager 分块执行。启动日志中的 `world_size` 应为 `4`；已有 B1/B4 服务需重启才能使用 B64 活动序列上限。
 MRV1 仍只支持 B1 decode 图，切换至 MRV1 时还需将 `--max-num-seqs` 改为 `1`。
-`--kv-cache-mib 16384` 为每个 worker 预留 16 GiB KV cache，实际上下文容量由启动时的内存检查确认。
-`--reserve-gib 16` 仅用于启动器校验 KV 参数上限，不会额外预留显存。
+精度服务与吞吐服务统一使用 `--memory-fraction 0.9`，透传上游 `--gpu-memory-utilization 0.9`，不固定 KV 为 16 GiB。
+该比例指每卡总显存预算；扣除权重、激活及框架统计的其他非 KV 开销后规划 KV，并非当前空闲显存乘 0.9。
+`service-runtime.json` 中 `kv_cache_memory_bytes=null` 表示自动规划；实际 KV 容量和可用上下文以启动日志为准。
+下方 baseline 精度服务也使用同一自动规划方式。评测客户端不分配 KV，调整此参数需要重启服务。
 B64 是活动序列上限，不保证 64 条请求都能同时占满 256K 上下文；实际并发受 KV 容量和调度限制。
 `--tokenizer-mode deepseek_v4` 显式选择模型的消息编码方式；`--reasoning-parser deepseek_v4`
 将思考与最终回答拆开，供评测记录和答案评分使用。parser 本身不强制开启思考，模式仍由每次请求决定。
