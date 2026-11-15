@@ -1,15 +1,15 @@
 # 原始 DeepSeek-V4-Flash-0731：四卡 baseline 精度评测
 
-所有命令在内网 Linux 仓库根目录执行，使用当前 `feat/test_vq2a8_v0.3_op2` 分支；更新日期：2026-11-15。
+所有命令在内网 Linux 仓库根目录执行，使用当前 `feat/test_vq2a8_v0.3_op2` 分支；更新日期：2026-11-16。
 原始模型目录为 `/mnt/share/g00872988/DeepSeek-V4-Flash-0731`，保留 checkpoint 的原生量化配置，不能标记为 BF16 baseline。
 环境安装与离线数据准备复用 [EvalScope 安装](vq2a8_accuracy.md#安装与服务准备)和[离线数据](vq2a8_accuracy.md#内网离线数据)，不重复安装。
 VQ2A8 命令见 [VQ2A8 精度评测](vq2a8_accuracy.md)。
 
 ## 与 VQ2A8 对齐的参数
 
-GPQA Diamond / AIME25 完整评测统一使用下表。旧 baseline 的 DP4/B4、客户端并发 4、每题 1 次示例已替换。
+GPQA Diamond / AIME25 完整评测使用下表；显存预算分别列出，其他参数保持对齐。旧 baseline 的 DP4/B4、客户端并发 4、每题 1 次示例已替换。
 
-| 参数 | baseline 与 VQ2A8 的完整评测设置 |
+| 参数 | baseline / VQ2A8 的完整评测设置 |
 | --- | --- |
 | 设备与拓扑 | 四卡，MRV2，TP4/EP4、DP1、PP1 |
 | 服务容量 / 客户端并发 | `max-num-seqs=64` / `concurrency=64` |
@@ -18,7 +18,7 @@ GPQA Diamond / AIME25 完整评测统一使用下表。旧 baseline 的 DP4/B4�
 | 思考模式 | 分别测 no-thinking 和 thinking/high |
 | 上下文 / 输出预算 | `max-model-len=262144` / `max-tokens=131072` |
 | 请求超时 | `timeout=7200` 秒 |
-| Prefill / KV | chunk 8192，block size 128，总显存预算 0.9 自动规划 KV |
+| Prefill / KV | chunk 8192，block size 128；baseline 总显存预算 0.8，VQ2A8 为 0.9，均自动规划 KV |
 | 缓存与调度 | 关闭 prefix cache、async scheduling、DSpark/MTP |
 | 图执行 | compile mode 0、`FULL_DECODE_ONLY`，图桶 `[1,2,4,8,16,32,64]`，关闭 `npugraph_ex` |
 | 多流 | DSA overlap、shared-expert overlap 均关闭，与普通 VQ2A8 命令一致 |
@@ -26,7 +26,8 @@ GPQA Diamond / AIME25 完整评测统一使用下表。旧 baseline 的 DP4/B4�
 
 模型路径、服务名和端口分别使用各自值。baseline 由 vLLM 直接加载原始量化权重，`dtype=auto`；
 VQ2A8 通过专用启动器加载 repack 模型，使用 `quantization=vq2a8`、`dtype=bfloat16`。
-两边 KV 都使用 0.9 总显存预算，实际 KV 容量可能因权重和运行时开销不同而不同，以服务日志为准。
+baseline 的总显存预算降为 0.8，为启动阶段图捕获和预热留出更多空间；VQ2A8 保持 0.9。
+实际 KV 容量取决于权重和运行时开销，以服务日志为准。降低预算后仍需验证服务启动和真实请求。
 并发 64 是客户端在途请求上限，B64 是服务活动序列上限，均不保证每步实际 decode batch 达到 64。
 τ-bench 的交互冒烟参数单独见后文，不套用 GPQA/AIME25 的完整评测设置。
 
@@ -63,7 +64,7 @@ python -u -m vllm.entrypoints.cli.main serve "$BASELINE_MODEL" \
   --api-server-count 1 \
   --max-model-len 262144 \
   --max-num-batched-tokens 8192 --max-num-seqs 64 \
-  --gpu-memory-utilization 0.9 \
+  --gpu-memory-utilization 0.8 \
   --enable-chunked-prefill --no-enable-prefix-caching --no-async-scheduling \
   --block-size 128 \
   --tokenizer-mode deepseek_v4 --reasoning-parser deepseek_v4 \

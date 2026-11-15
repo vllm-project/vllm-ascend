@@ -262,7 +262,7 @@ MRV1 仍只支持 B1 decode 图，切换至 MRV1 时还需将 `--max-num-seqs` �
 因此会看到两轮图捕获；`GS32 decode graph/metadata reserve` 日志给出实际预留值，不是固定 16 GiB。
 这一额外测量仅用于普通无编译 FULL decode 路径，不覆盖 DSpark/MTP、PD、LoRA、上下文并行或 DSA overlap。
 `test.md` 中的捕获 OOM 重测命令见 [1.md](1.md#当前重跑-b64-自动-kv-精度服务)。
-[baseline 精度服务](baseline_accuracy.md)也使用 `0.9` 自动预算，但不执行 GS32 专用的额外图测量。评测客户端不分配 KV，调整此参数需要重启服务。
+[baseline 精度服务](baseline_accuracy.md)使用 `0.8` 自动预算，为启动阶段图捕获和预热留出更多空间，不执行 GS32 专用的额外图测量；VQ2A8 保持 `0.9`。评测客户端不分配 KV，调整此参数需要重启服务。
 B64 是活动序列上限，不保证 64 条请求都能同时占满 256K 上下文；实际并发受 KV 容量和调度限制。
 `--tokenizer-mode deepseek_v4` 显式选择模型的消息编码方式；`--reasoning-parser deepseek_v4`
 将思考与最终回答拆开，供评测记录和答案评分使用。parser 本身不强制开启思考，模式仍由每次请求决定。
