@@ -207,7 +207,9 @@ python -m pip check
 ## 指定 NPU 卡并启动精度评测服务
 
 在终端 A 使用 **物理卡 4、5、6、7，标准完整 FFN、MRV2、TP4/EP4、DP1、B64 decode 图** 启动服务。
-更新后按[标准构建说明](vq2a8_batch_throughput.md#0-构建标准-aclnn-算子)重建并安装完整扩展与 ACLNN 包。
+首次安装或算子源码变更后，按[标准构建说明](vq2a8_batch_throughput.md#0-构建标准-aclnn-算子)构建并安装完整扩展与 ACLNN 包。
+本次自动 KV 图显存预算及 `Forward context is not set` 修复仅涉及 Python；已有 editable 安装无需重装或重新编译算子。
+停止旧服务后，在当前分支执行 `git pull --ff-only`，再运行下面的完整启动命令，参数不变。
 卡号按实际空闲四卡调整，使用当前代码构建并安装的扩展与 ACLNN 包。
 下面为精度评测配置 **262144（256K）总上下文、8192 prefill chunk**，为每题最多 128K 输出保留输入空间：
 

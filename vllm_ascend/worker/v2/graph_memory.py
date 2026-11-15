@@ -16,7 +16,6 @@ from vllm.platforms import current_platform
 from vllm.utils.mem_utils import MemorySnapshot
 from vllm.v1.core.kv_cache_utils import get_kv_cache_config_from_groups, get_kv_cache_groups
 
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.compilation import acl_graph
 
 
@@ -57,6 +56,9 @@ def supports_gs32_graph_memory_profile(runner) -> bool:
 
 @contextmanager
 def _isolated_capture_state(runner):
+    # capture_model scopes each forward with set_forward_context. Its
+    # `capturing` extra belongs to that context, not to process-global state;
+    # do not access the forward-context proxy during startup or teardown.
     # The real runner and weights stay resident. Only initialization-owned
     # metadata/KV/graphs belong to this shallow copy; never reuse its graphs
     # with the final KV addresses. A fresh registry avoids retaining its KV
@@ -80,7 +82,6 @@ def _isolated_capture_state(runner):
     platform = type(current_platform)
     saved_pool = platform._global_graph_pool
     saved_params = acl_graph._graph_params
-    saved_capturing = _EXTRA_CTX.capturing
     counters = (compilation_counter.num_cudagraph_captured, compilation_counter.num_gpu_runner_capture_triggers)
     platform._global_graph_pool = current_platform.graph_pool_handle()
     acl_graph._graph_params = None
@@ -100,7 +101,6 @@ def _isolated_capture_state(runner):
             for layer, cache in caches:
                 layer.kv_cache = cache
             acl_graph._graph_params = saved_params
-            _EXTRA_CTX.capturing = saved_capturing
             platform._global_graph_pool = saved_pool
             compilation_counter.num_cudagraph_captured, compilation_counter.num_gpu_runner_capture_triggers = counters
             # The caller still holds probe until the with statement exits.

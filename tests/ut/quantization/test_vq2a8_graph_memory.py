@@ -10,6 +10,7 @@ from copy import copy
 from enum import IntEnum
 from pathlib import Path
 from types import SimpleNamespace as NS
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -32,7 +33,38 @@ def load_functions(path, scope):
 
 
 @pytest.fixture
-def runtime():
+def forward_context():
+    # Execute the production proxy, not a namespace with process-global flags.
+    # MRV2 extras belong to the active forward's additional_kwargs. Startup
+    # and graph teardown normally run without any active forward context.
+    current = NS(value=None)
+
+    def get_forward_context():
+        assert current.value is not None, "Forward context is not set."
+        return current.value
+
+    @contextmanager
+    def activate(**extras):
+        previous = current.value
+        current.value = NS(additional_kwargs=extras)
+        try:
+            yield current.value
+        finally:
+            current.value = previous
+
+    path = ROOT / "vllm_ascend/ascend_forward_context.py"
+    proxy_class = next(
+        node
+        for node in ast.parse(path.read_text(encoding="utf-8")).body
+        if isinstance(node, ast.ClassDef) and node.name == "_ExtraForwardContextProxy"
+    )
+    scope = {"Any": Any, "get_forward_context": get_forward_context, "envs_vllm": NS(VLLM_USE_V2_MODEL_RUNNER=True)}
+    exec(compile(ast.Module(body=[proxy_class], type_ignores=[]), str(path), "exec"), scope)
+    return NS(proxy=scope["_ExtraForwardContextProxy"](), activate=activate, current=current)
+
+
+@pytest.fixture
+def runtime(forward_context):
     class Platform:
         _global_graph_pool = object()
         graph_pool_handle = staticmethod(object)
@@ -49,7 +81,8 @@ def runtime():
         "compilation_counter": NS(num_cudagraph_captured=0, num_gpu_runner_capture_triggers=0),
         "current_platform": Platform(),
         "acl_graph": NS(_graph_params=None),
-        "_EXTRA_CTX": NS(capturing=False),
+        "_EXTRA_CTX": forward_context.proxy,
+        "forward_context": forward_context,
         "set_current_vllm_config": lambda config: nullcontext(),
         "MemorySnapshot": Mock(),
         "get_kv_cache_groups": Mock(return_value=[object()]),
@@ -116,9 +149,14 @@ def runner(runtime):
             runtime.acl_graph._graph_params = NS(tensor=tensor)
             runtime.compilation_counter.num_cudagraph_captured += 7
             runtime.compilation_counter.num_gpu_runner_capture_triggers += 1
-            runtime._EXTRA_CTX.capturing = True
-            if self.fail_capture:
-                raise RuntimeError("capture failed")
+            # The upstream graph manager enters a forward context around the
+            # model call; ModelWithContext writes capturing through the proxy.
+            with runtime.forward_context.activate():
+                assert runtime._EXTRA_CTX.capturing is None
+                runtime._EXTRA_CTX.capturing = True
+                assert runtime._EXTRA_CTX.capturing is True
+                if self.fail_capture:
+                    raise RuntimeError("capture failed")
 
     result = Runner()
     result.vllm_config, result.model_config = config, model_config
@@ -175,16 +213,26 @@ def test_other_paths_do_not_add_capture(runtime, runner, path, value):
 
 
 @pytest.mark.parametrize("fail", [False, True])
-def test_probe_releases_graph_kv_and_restores_owners(runtime, runner, fail):
+@pytest.mark.parametrize("outer_capturing", ["no_context", "unset", False, True])
+def test_probe_releases_graph_kv_and_restores_owners(runtime, runner, fail, outer_capturing):
     runner.fail_capture = fail
     layer = runner.compilation_config.static_forward_context["layer"]
     original_cache = layer.kv_cache
     original_pool = type(runtime.current_platform)._global_graph_pool
     runtime.MemorySnapshot.side_effect = [NS(torch_memory=1000, non_torch_memory=50), NS(non_torch_memory=80)]
     runtime.torch.npu.memory_stats.return_value = {"reserved_bytes.all.peak": 1800}
-    with pytest.raises(RuntimeError, match="capture failed") if fail else nullcontext():
-        # Extra = 800 allocator bytes + 30 non-torch - 100 physical KV.
-        assert runtime.profile_gs32_graph_memory(runner) == 730
+    extras = {"capturing": outer_capturing} if isinstance(outer_capturing, bool) else {}
+    outer_scope = nullcontext() if outer_capturing == "no_context" else runtime.forward_context.activate(**extras)
+    with outer_scope as outer:
+        with pytest.raises(RuntimeError, match="capture failed") if fail else nullcontext():
+            # Extra = 800 allocator bytes + 30 non-torch - 100 physical KV.
+            assert runtime.profile_gs32_graph_memory(runner) == 730
+        assert runtime.forward_context.current.value is outer
+        if outer is not None:
+            assert outer.additional_kwargs == extras
+    assert runtime.forward_context.current.value is None
+    with pytest.raises(AssertionError, match="Forward context is not set"):
+        _ = runtime._EXTRA_CTX.capturing
     gc.collect()
     assert all(ref() is None for ref in runner.weak_tensors)
     assert layer.kv_cache is original_cache
@@ -192,7 +240,6 @@ def test_probe_releases_graph_kv_and_restores_owners(runtime, runner, fail):
     assert layer.vq2a8_weights.full_ffn_graph_captures == 0
     assert layer.vq2a8_weights.full_ffn_submissions == 12
     assert runtime.acl_graph._graph_params is None
-    assert not runtime._EXTRA_CTX.capturing
     assert type(runtime.current_platform)._global_graph_pool is original_pool
     assert runtime.compilation_counter.num_cudagraph_captured == 0
     assert runner.cudagraph_manager is None
