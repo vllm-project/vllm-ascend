@@ -55,6 +55,10 @@ TOKEN_SOURCE = (
 )
 SERVER_FIELDS = ("server_running_mean", "server_running_peak", "server_waiting_mean", "server_waiting_peak")
 HTTP_TIMEOUT_HELP = "Per-request HTTP socket timeout in seconds; not a wall deadline for the whole sweep"
+OUTPUT_THROUGHPUT_DEFINITION = (
+    "End-to-end output tokens / whole measured HTTP trial seconds, including queuing, prefill, decode and delivery; "
+    "not decode-only throughput"
+)
 
 
 def parse_args(argv=None):
@@ -252,6 +256,7 @@ def result_from_requests(args, requests, duration):
         "duration": duration,
         "total_output_tokens": output_tokens,
         "output_throughput": output_tokens / duration,
+        "output_throughput_definition": OUTPUT_THROUGHPUT_DEFINITION,
         "request_throughput": len(requests) / duration,
         "input_lens": [request["prompt_tokens"] for request in requests],
         "output_lens": [request["output_tokens"] for request in requests],
@@ -380,6 +385,7 @@ def write_reports(directory, reports, args):
         "complete": len(reports) == len(args.workloads) and all(report["complete"] for report in reports),
         "prefix_cache_definition": "Target shared input fraction; actual cached tokens come from per-request usage",
         "client_concurrency_interval": "HTTP send through response close after DONE (including server queuing)",
+        "output_throughput_definition": OUTPUT_THROUGHPUT_DEFINITION,
         "model_path": args.tokenizer,
         "workloads": reports,
     }
@@ -456,6 +462,7 @@ def main(argv=None):
                 "timing_scope": (
                     "Client concurrency and E2EL include final usage/DONE delivery; TPOT uses first/last text"
                 ),
+                "output_throughput_definition": OUTPUT_THROUGHPUT_DEFINITION,
             },
         )
         for name in args.workloads:
@@ -498,7 +505,7 @@ def main(argv=None):
                         print(f"Stopped: {run['error']}; results: {directory}", file=sys.stderr)
                         return 1
                     print(
-                        f"  QPS={run['qps']:.4f}, output TPS={run['output_throughput']:.2f}, "
+                        f"  QPS={run['qps']:.4f}, E2E output TPS={run['output_throughput']:.2f}, "
                         f"cache hit={run['actual_prefix_cache_ratio']:.2%}, "
                         f"client concurrency mean/peak={run['client_concurrency_mean']:.2f}/"
                         f"{run['client_concurrency_peak']}, server metrics={run['server_metrics_status']}",

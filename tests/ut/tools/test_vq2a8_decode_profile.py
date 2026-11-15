@@ -105,6 +105,138 @@ def test_only_one_complete_decode_iteration_is_profiled():
     assert engine.scheduler.schedule == original
 
 
+def test_throughput_excludes_prefill_warmup_and_initial_sync_and_counts_tokens_once():
+    engine = FakeEngine()
+    original_step, original_rpc = engine.step, engine.executor.collective_rpc
+    elapsed = [0.0]
+
+    def step():
+        elapsed[0] += 100 if not engine.all_forwards else 2
+        original_step()
+
+    def rpc(method, args=()):
+        assert method == "synchronize_device"  # No profiler RPC in throughput mode.
+        elapsed[0] += 7
+        return original_rpc(method, args)
+
+    engine.step, engine.executor.collective_rpc = step, rpc
+    original_schedule = engine.scheduler.schedule
+    result = profile.measure_decode(engine, batch_size=2, warmup_steps=8, steps=3, clock=lambda: elapsed[0])
+    assert result["duration_s"] == 3 * 2 + 7  # Includes the final synchronization RPC.
+    assert result["decode_output_tokens"] == 6
+    assert result["decode_output_throughput"] == 6 / 13
+    assert result["mean_decode_step_ms"] == 13000 / 3
+    assert result["prefill_and_warmup_engine_steps"] == 9
+    assert result["before"]["0"]["output_tokens"] == 9
+    assert result["after"]["0"]["output_tokens"] == 12
+    assert engine.scheduler.schedule == original_schedule
+    assert not engine.profiled_forwards
+    assert engine.executor.events == ["sync", "sync"]
+
+
+@pytest.mark.parametrize("fault", ["new_prefill", "short_batch", "preemption", "finished", "extra_token", "device"])
+def test_throughput_refuses_invalid_decode_windows_and_restores_scheduler(fault):
+    engine = FakeEngine()
+    engine.scheduler = warmed_scheduler()
+    engine.core.scheduler = engine.scheduler
+    original_step, original_schedule = engine.step, engine.scheduler.schedule
+
+    def step():
+        if fault == "device":
+            raise RuntimeError("device failure")
+        if fault == "new_prefill":
+            engine.scheduler.override = lambda output: output.scheduled_new_reqs.append(object())
+        elif fault == "short_batch":
+            engine.scheduler.override = lambda output: output.num_scheduled_tokens.pop("0")
+        elif fault == "preemption":
+            engine.scheduler.override = lambda _: setattr(engine.scheduler.requests["0"], "num_preemptions", 1)
+        original_step()
+        if fault == "finished":
+            engine.scheduler.requests.pop("0")
+        elif fault == "extra_token":
+            engine.scheduler.requests["0"].num_output_tokens += 1
+
+    engine.step = step
+    with pytest.raises(RuntimeError):
+        profile.measure_decode(engine, 2, 8, 1)
+    assert engine.scheduler.schedule == original_schedule
+    assert not engine.profiled_forwards
+
+
+@pytest.mark.parametrize("fail_second", [False, True])
+def test_throughput_repeats_start_with_fresh_requests_and_untimed_prefill(fail_second):
+    engine = FakeEngine()
+    engine.scheduler.requests.clear()
+    engine.scheduler.running.clear()
+
+    def add(request_id, prompt, _params):
+        if fail_second and request_id == "throughput-2-1":
+            raise RuntimeError("request preparation failed")
+        request = SimpleNamespace(
+            num_prompt_tokens=len(prompt["prompt_token_ids"]),
+            num_computed_tokens=0,
+            num_output_tokens=0,
+            num_preemptions=0,
+        )
+        engine.scheduler.requests[request_id] = request
+        engine.scheduler.running.append(request)
+
+    def abort(request_ids):
+        for key in request_ids:
+            engine.scheduler.running.remove(engine.scheduler.requests.pop(key))
+
+    engine.add_request, engine.abort_request = add, abort
+    args = SimpleNamespace(batch_size=2, warmup_decode_steps=8, decode_steps=3, repeats=2)
+    report = {}
+    if fail_second:
+        with pytest.raises(RuntimeError, match="request preparation failed"):
+            profile.measure_repeats(engine, [list(range(16))] * 2, object(), args, report)
+        assert "median_decode_output_throughput" not in report
+    else:
+        profile.measure_repeats(engine, [list(range(16))] * 2, object(), args, report)
+        assert report["median_decode_output_throughput"] > 0
+    assert len(report["runs"]) == (1 if fail_second else 2)
+    assert all(run["prefill_and_warmup_engine_steps"] == 9 for run in report["runs"])
+    assert all(run["decode_output_tokens"] == 6 for run in report["runs"])
+    assert not engine.scheduler.requests
+
+
+def test_throughput_plan_uses_automatic_kv_and_does_not_analyse_traces(tmp_path, monkeypatch):
+    output = tmp_path / "throughput"
+    args = profile.parse_args(["--variant", "vq2a8", "--mode", "throughput"])
+    assert args.kv_cache_mib is None
+    assert "kv_cache_memory_bytes" not in profile.engine_options(args)
+    assert profile.engine_options(args)["gpu_memory_utilization"] == 0.9
+    assert args.decode_steps == 128 and args.repeats == 1
+    monkeypatch.setattr(profile, "launch_environment", lambda _: {})
+    monkeypatch.setattr(profile, "run", lambda *_: None)
+    monkeypatch.setattr(
+        profile, "analyse_trace_exports", lambda *_: pytest.fail("throughput invoked profiler analysis")
+    )
+    monkeypatch.delenv("ASCEND_LAUNCH_BLOCKING", raising=False)
+    assert profile.main(["--variant", "vq2a8", "--mode", "throughput", "--output-dir", str(output)]) == 0
+    report = json.loads((output / "summary.json").read_text())
+    assert report["status"] == "complete"
+    assert "trace_files" not in report
+    assert "prefill" in report["timing_scope"]
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ["--decode-steps", "0"],
+        ["--decode-steps", "1015"],
+        ["--repeats", "0"],
+        ["--memory-fraction", "0"],
+        ["--memory-fraction", "1.1"],
+        ["--memory-fraction", "nan"],
+    ],
+)
+def test_throughput_invalid_measurement_settings(extra):
+    with pytest.raises(SystemExit):
+        profile.parse_args(["--variant", "vq2a8", "--mode", "throughput", *extra])
+
+
 def warmed_scheduler():
     scheduler = FakeScheduler()
     for request in scheduler.requests.values():
@@ -127,16 +259,16 @@ def test_reject_bad_schedule_before_model_dispatch(case):
     else:
         scheduler.override = lambda _: setattr(scheduler.requests["0"], "num_preemptions", 1)
     original = scheduler.schedule
-    with pytest.raises(RuntimeError, match="Capture rejected"), profile.single_decode_guard(scheduler, {"0", "1"}):
+    with pytest.raises(RuntimeError, match="Capture rejected"), profile.decode_guard(scheduler, {"0", "1"}):
         scheduler.schedule()
     assert scheduler.schedule == original
 
 
 def test_reject_second_step_inside_capture():
     scheduler = warmed_scheduler()
-    with profile.single_decode_guard(scheduler, {"0", "1"}):
+    with profile.decode_guard(scheduler, {"0", "1"}):
         scheduler.schedule()
-        with pytest.raises(RuntimeError, match="More than one"):
+        with pytest.raises(RuntimeError, match="More than 1"):
             scheduler.schedule()
 
 
@@ -234,8 +366,9 @@ def test_vq2a8_rejects_shared_overlap_before_initializing_runtime():
         profile.parse_args(["--variant", "vq2a8", "--shared-expert-overlap"])
 
 
-def test_vq2a8_preflight_uses_the_same_overlap_and_topology(monkeypatch):
-    args = profile.parse_args(["--variant", "vq2a8", "--devices", "0,1", "--dsa-overlap"])
+@pytest.mark.parametrize("mode", ["profile", "throughput"])
+def test_vq2a8_preflight_uses_the_same_overlap_and_topology(monkeypatch, mode):
+    args = profile.parse_args(["--variant", "vq2a8", "--devices", "0,1", "--dsa-overlap", "--mode", mode])
     monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(SamplingParams=object))
     monkeypatch.setitem(sys.modules, "vllm.engine.arg_utils", SimpleNamespace(EngineArgs=object))
     monkeypatch.setitem(sys.modules, "vllm.v1.engine.llm_engine", SimpleNamespace(LLMEngine=object))
@@ -250,6 +383,7 @@ def test_vq2a8_preflight_uses_the_same_overlap_and_topology(monkeypatch):
         assert preflight.max_model_len == args.max_model_len
         assert preflight.max_num_batched_tokens == args.max_num_batched_tokens
         assert preflight.kv_cache_mib == args.kv_cache_mib
+        assert preflight.memory_fraction == args.memory_fraction
         assert preflight.dspark is False
         raise RuntimeError("checked preflight without loading the model")
 

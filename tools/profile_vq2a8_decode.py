@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Profile exactly one real, warmed decode iteration on every TP/EP worker.
+"""Profile one real decode iteration, or measure warmed decode-only throughput.
 
 Run as ``python -m tools.profile_vq2a8_decode`` from the repository root.
 The in-process engine is explicitly stepped; TP workers still use multiprocessing.
@@ -12,10 +12,13 @@ import argparse
 import hashlib
 import importlib.metadata
 import json
+import math
 import multiprocessing
 import os
 import random
+import statistics
 import subprocess
+import time
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -27,21 +30,37 @@ VQ2A8_MODEL = BASELINE_MODEL + "-32x32-noperm-hot5050125-identity-v3-20261113-sc
 MAX_GENERATED_TOKENS = 1024
 MAX_WARMUP_STEPS = MAX_GENERATED_TOKENS - 2
 PROMPT_VOCAB_LIMIT = 10000
+DEFAULT_DECODE_STEPS = 128
+PROFILE_KV_CACHE_MIB = 16384
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def parse_args(argv=None):
+    # Both modes share the real-model engine configuration; only their measurement
+    # windows and default KV sizing differ. Preserve the existing profile defaults.
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mode", choices=("profile", "throughput"), default="profile")
     parser.add_argument("--variant", choices=("baseline", "vq2a8"), required=True)
     parser.add_argument("--model", type=Path)
     parser.add_argument("--devices", default="4,5,6,7", help="Physical NPU IDs; TP=EP=device count, DP=1")
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--input-tokens", type=int, default=1024)
     parser.add_argument("--warmup-decode-steps", type=int, default=8)
+    parser.add_argument(
+        "--decode-steps", type=int, help="Throughput mode only: measured steps per repeat (default: 128)"
+    )
+    parser.add_argument("--repeats", type=int, help="Throughput mode only: fresh request batches (default: 1)")
     parser.add_argument("--max-num-seqs", type=int, default=64)
     parser.add_argument("--max-num-batched-tokens", type=int, default=8192)
     parser.add_argument("--max-model-len", type=int, default=263168)
-    parser.add_argument("--kv-cache-mib", type=int, default=16384)
+    parser.add_argument(
+        "--kv-cache-mib",
+        type=int,
+        help="Fixed KV MiB/worker; defaults to 16384 in profile mode, automatic in throughput mode",
+    )
+    parser.add_argument(
+        "--memory-fraction", type=float, default=0.9, help="Total device memory budget for automatic KV sizing"
+    )
     parser.add_argument(
         "--dsa-overlap",
         action=argparse.BooleanOptionalAction,
@@ -57,6 +76,19 @@ def parse_args(argv=None):
     parser.add_argument("--output-dir", type=Path, help="New directory; refuses to mix with an existing run")
     parser.add_argument("--dry-run", action="store_true", help="Print the plan without importing vLLM or using NPUs")
     args = parser.parse_args(argv)
+    if args.mode == "profile":
+        if args.decode_steps is not None or args.repeats is not None:
+            parser.error("--decode-steps and --repeats require --mode throughput")
+        if args.kv_cache_mib is None:
+            args.kv_cache_mib = PROFILE_KV_CACHE_MIB
+    args.decode_steps = DEFAULT_DECODE_STEPS if args.decode_steps is None else args.decode_steps
+    args.repeats = 1 if args.repeats is None else args.repeats
+    if args.repeats < 1 or args.decode_steps < 1:
+        parser.error("require repeats >= 1 and decode-steps >= 1")
+    if args.mode == "throughput" and args.warmup_decode_steps + args.decode_steps + 1 >= MAX_GENERATED_TOKENS:
+        parser.error(f"warmup-decode-steps + decode-steps + 1 must be less than {MAX_GENERATED_TOKENS}")
+    if not 0 < args.memory_fraction <= 1:
+        parser.error("--memory-fraction must be in (0,1]")
     if args.dsa_overlap is None:
         args.dsa_overlap = args.variant == "baseline"
     if args.shared_expert_overlap is None:
@@ -77,12 +109,12 @@ def parse_args(argv=None):
         parser.error(f"--warmup-decode-steps must be in [1,{MAX_WARMUP_STEPS - 1}]")
     if args.input_tokens < 1 or args.input_tokens + MAX_GENERATED_TOKENS > args.max_model_len:
         parser.error(f"require input-tokens >= 1 and max-model-len >= input-tokens + {MAX_GENERATED_TOKENS}")
-    if args.max_num_batched_tokens < args.max_num_seqs or args.kv_cache_mib <= 0:
+    if args.max_num_batched_tokens < args.max_num_seqs or (args.kv_cache_mib is not None and args.kv_cache_mib <= 0):
         parser.error("require max-num-batched-tokens >= max-num-seqs and kv-cache-mib > 0")
     args.model = args.model or Path(BASELINE_MODEL if args.variant == "baseline" else VQ2A8_MODEL)
     args.output_dir = args.output_dir or (
         REPO_ROOT
-        / "benchmark-results/decode-profile"
+        / f"benchmark-results/decode-{args.mode}"
         / f"{datetime.now():%Y%m%d_%H%M%S_%f}-{args.variant}-tp{args.num_devices}-b{args.batch_size}"
     )
     return args
@@ -132,8 +164,7 @@ def engine_options(args):
         "max_model_len": args.max_model_len,
         "max_num_seqs": args.max_num_seqs,
         "max_num_batched_tokens": args.max_num_batched_tokens,
-        "kv_cache_memory_bytes": args.kv_cache_mib * 1024**2,
-        "gpu_memory_utilization": 0.9,
+        "gpu_memory_utilization": args.memory_fraction,
         "block_size": 32,
         "enable_chunked_prefill": True,
         "enable_prefix_caching": False,
@@ -152,6 +183,8 @@ def engine_options(args):
         },
         "additional_config": additional,
     }
+    if args.kv_cache_mib is not None:
+        options["kv_cache_memory_bytes"] = args.kv_cache_mib * 1024**2
     if args.variant == "vq2a8":
         options["quantization"] = "vq2a8"
         if args.num_devices > 1:
@@ -188,14 +221,14 @@ def ready_for_decode(scheduler, expected_ids, warmup_steps):
 
 
 @contextmanager
-def single_decode_guard(scheduler, expected_ids):
+def decode_guard(scheduler, expected_ids, steps=1):
     """Inspect the actual schedule before dispatch; restore this instance afterward."""
     original = scheduler.schedule
     captured = []
 
     def schedule(*args, **kwargs):
-        if captured:
-            raise RuntimeError("More than one scheduler iteration in the profiling window")
+        if len(captured) >= steps:
+            raise RuntimeError(f"More than {steps} scheduler iterations in the decode window")
         before = request_snapshot(scheduler)
         output = original(*args, **kwargs)
         scheduled = output.num_scheduled_tokens
@@ -279,10 +312,10 @@ def stop_worker_profiler(worker):
         del worker._decode_profiler
 
 
-def capture_decode(engine, batch_size, warmup_steps, num_devices, trace_dir):
+def prepare_decode(engine, batch_size, warmup_steps):
     core = engine.engine_core.engine_core
     if core.batch_queue is not None or core.vllm_config.scheduler_config.async_scheduling:
-        raise RuntimeError("Single-step profiling requires synchronous scheduling without a batch queue")
+        raise RuntimeError("Decode measurement requires synchronous scheduling without a batch queue")
     scheduler = core.scheduler
     expected_ids = set(scheduler.requests)
     if len(expected_ids) != batch_size:
@@ -293,6 +326,12 @@ def capture_decode(engine, batch_size, warmup_steps, num_devices, trace_dir):
         engine.step()
     else:
         raise RuntimeError("Warmup did not reach a complete decode batch within the step limit")
+    return core, expected_ids, step
+
+
+def capture_decode(engine, batch_size, warmup_steps, num_devices, trace_dir):
+    core, expected_ids, step = prepare_decode(engine, batch_size, warmup_steps)
+    scheduler = core.scheduler
 
     executor = core.model_executor
     executor.collective_rpc("synchronize_device")
@@ -300,7 +339,7 @@ def capture_decode(engine, batch_size, warmup_steps, num_devices, trace_dir):
         states = executor.collective_rpc(start_worker_profiler, args=(str(trace_dir),))
         if {state["rank"] for state in states} != set(range(num_devices)) or not all(s["running"] for s in states):
             raise RuntimeError("Profiler did not start on every TP rank")
-        with single_decode_guard(scheduler, expected_ids) as captured:
+        with decode_guard(scheduler, expected_ids) as captured:
             engine.step()
             executor.collective_rpc("synchronize_device")
     finally:
@@ -329,6 +368,70 @@ def capture_decode(engine, batch_size, warmup_steps, num_devices, trace_dir):
         **captured[0],
         "after": after,
     }
+
+
+def measure_decode(engine, batch_size, warmup_steps, steps, *, clock=time.perf_counter):
+    """Time complete decode steps, including host submission and the final worker sync."""
+    core, expected_ids, warmup_engine_steps = prepare_decode(engine, batch_size, warmup_steps)
+    before = request_snapshot(core.scheduler)
+    core.model_executor.collective_rpc("synchronize_device")
+    with decode_guard(core.scheduler, expected_ids, steps=steps) as captured:
+        started = clock()
+        for _ in range(steps):
+            engine.step()
+        core.model_executor.collective_rpc("synchronize_device")
+        duration = clock() - started
+    after = request_snapshot(core.scheduler)
+    if (
+        len(captured) != steps
+        or set(after) != expected_ids
+        or any(
+            after[key]["computed_tokens"] != before[key]["computed_tokens"] + steps
+            or after[key]["output_tokens"] != before[key]["output_tokens"] + steps
+            or after[key]["preemptions"]
+            for key in expected_ids
+        )
+    ):
+        raise RuntimeError("Decode measurement rejected: batch changed or token progress differs from measured steps")
+    if not math.isfinite(duration) or duration <= 0:
+        raise ValueError("Decode duration must be finite and positive")
+    tokens = sum(after[key]["output_tokens"] - before[key]["output_tokens"] for key in expected_ids)
+    return {
+        "duration_s": duration,
+        "decode_steps": steps,
+        "actual_batch_size": len(expected_ids),
+        "decode_output_tokens": tokens,
+        "decode_output_throughput": tokens / duration,
+        "mean_decode_step_ms": duration * 1000 / steps,
+        "prefill_and_warmup_engine_steps": warmup_engine_steps,
+        "before": before,
+        "after": after,
+    }
+
+
+def measure_repeats(engine, prompts, params, args, report):
+    # Reuse the loaded model, but reset requests/KV positions for each repeat.
+    # Prefix caching is disabled, so each batch has its own untimed prefill.
+    report["runs"] = []
+    for repeat in range(1, args.repeats + 1):
+        request_ids = []
+        try:
+            for index, prompt in enumerate(prompts):
+                request_id = f"throughput-{repeat}-{index}"
+                engine.add_request(request_id, {"prompt_token_ids": prompt}, params)
+                request_ids.append(request_id)
+            result = measure_decode(engine, args.batch_size, args.warmup_decode_steps, args.decode_steps)
+            report["runs"].append({"repeat": repeat, **result})
+            print(
+                f"DECODE_THROUGHPUT repeat={repeat} batch={result['actual_batch_size']} "
+                f"steps={result['decode_steps']} decode TPS={result['decode_output_throughput']:.2f}",
+                flush=True,
+            )
+        finally:
+            engine.abort_request(request_ids)
+    report["median_decode_output_throughput"] = statistics.median(
+        run["decode_output_throughput"] for run in report["runs"]
+    )
 
 
 def make_prompts(config, args):
@@ -395,8 +498,9 @@ def run(args, report):
                 str(args.max_model_len),
                 "--max-num-batched-tokens",
                 str(args.max_num_batched_tokens),
-                "--kv-cache-mib",
-                str(args.kv_cache_mib),
+                "--memory-fraction",
+                str(args.memory_fraction),
+                *(["--kv-cache-mib", str(args.kv_cache_mib)] if args.kv_cache_mib is not None else []),
                 "--no-dspark",
                 "--dsa-overlap" if args.dsa_overlap else "--no-dsa-overlap",
             ]
@@ -422,6 +526,9 @@ def run(args, report):
     )
     try:
         params = SamplingParams(temperature=0, ignore_eos=True, max_tokens=MAX_GENERATED_TOKENS, detokenize=False)
+        if args.mode == "throughput":
+            measure_repeats(engine, prompts, params, args, report)
+            return
         for index, prompt in enumerate(prompts):
             engine.add_request(f"profile-{index}", {"prompt_token_ids": prompt}, params)
         report.update(
@@ -442,8 +549,13 @@ def main(argv=None):
     args = parse_args(argv)
     report = {
         "status": "planned",
+        "mode": args.mode,
         "variant": args.variant,
-        "scope": "One real offline decode iteration per TP rank; not an HTTP TPOT benchmark",
+        "scope": (
+            "Warmed fixed-batch engine decode throughput without profiler, prefill, HTTP or detokenization"
+            if args.mode == "throughput"
+            else "One real offline decode iteration per TP rank; not an HTTP TPOT benchmark"
+        ),
         "devices": args.devices,
         "requested_batch_size": args.batch_size,
         "input_tokens": args.input_tokens,
@@ -451,6 +563,21 @@ def main(argv=None):
         "engine_options": engine_options(args),
         "environment": launch_environment(args),
     }
+    if args.mode == "throughput":
+        report.update(
+            decode_steps=args.decode_steps,
+            repeats=args.repeats,
+            timing_scope=(
+                "Host wall time for engine.step() calls after all requests finish prefill and decode warmup; "
+                "includes scheduling checks, model execution, communication, sampling "
+                "and final worker synchronization. "
+                "Initial worker synchronization, prefill, warmup, model load and graph capture are excluded."
+            ),
+            decode_output_throughput_definition=(
+                "Sum of verified generated-token deltas across the batch / measured decode wall time in seconds; "
+                "tokens are counted once, not once per TP rank"
+            ),
+        )
     if args.dry_run:
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0
@@ -463,13 +590,15 @@ def main(argv=None):
     report["status"] = "running"
     summary = args.output_dir / "summary.json"
     summary.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(f"DECODE_PROFILE_DIR={args.output_dir.resolve()}", flush=True)
+    marker = "DECODE_THROUGHPUT" if args.mode == "throughput" else "DECODE_PROFILE"
+    print(f"{marker}_DIR={args.output_dir.resolve()}", flush=True)
     try:
         run(args, report)
-        report["analysis_status"] = "running"
-        summary.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        report["trace_files"] = analyse_trace_exports(args.output_dir, args.num_devices)
-        report["analysis_status"] = "complete"
+        if args.mode == "profile":
+            report["analysis_status"] = "running"
+            summary.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            report["trace_files"] = analyse_trace_exports(args.output_dir, args.num_devices)
+            report["analysis_status"] = "complete"
         report["status"] = "complete"
     except BaseException as error:
         if report.get("analysis_status") == "running":
@@ -479,7 +608,7 @@ def main(argv=None):
         raise
     finally:
         summary.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        print(f"DECODE_PROFILE_STATUS={report['status']} SUMMARY={summary}", flush=True)
+        print(f"{marker}_STATUS={report['status']} SUMMARY={summary}", flush=True)
     return 0
 
 

@@ -443,6 +443,8 @@ def test_live_http_trial_warms_every_dp_engine_and_measures_actual_concurrency(
         assert len(salts) == 2
         assert salts.isdisjoint(request["body"]["cache_salt"] for request in warmups)
     raw = json.loads(destination.read_text())
+    assert raw["output_throughput"] == raw["total_output_tokens"] / raw["duration"]
+    assert raw["output_throughput_definition"] == benchmark.OUTPUT_THROUGHPUT_DEFINITION
     assert len(raw["start_times"]) == len(raw["latencies"]) == 2
     assert destination.with_suffix(".warmup.json").is_file()
     assert destination.with_suffix(".metrics.jsonl").is_file()
@@ -530,6 +532,7 @@ def test_live_http_all_five_workloads_write_comparable_complete_reports(
     )
     report = json.loads((destination / "long-context/summary.json").read_text())
     assert report["complete"]
+    assert report["output_throughput_definition"] == benchmark.OUTPUT_THROUGHPUT_DEFINITION
     assert len(report["workloads"]) == 5
     labels = [benchmark.workload_label(name, output_len) for name in benchmark.WORKLOADS]
     assert [workload["workload"] for workload in report["workloads"]] == labels

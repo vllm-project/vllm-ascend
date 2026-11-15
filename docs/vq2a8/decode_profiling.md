@@ -4,6 +4,9 @@
 decode 预热，然后在每个 TP rank 上只保存 **一个 decode iteration**。
 batch=64 表示这一步为 64 条请求各生成一个 token；TP4 会产生 4 份 rank trace，属于同一步。
 
+只需 decode TPS 时，使用[无 profiler 的 throughput 模式](vq2a8_batch_throughput.md#01-只测-decode-tps)。
+以下命令省略 `--mode`，仍默认执行单步 profile，不报告 decode TPS。
+
 ## 1. 运行
 
 在已经能正常运行吞吐测试的 Ascend 环境执行。VQ2A8 需要已安装当前源码的完整 FFN ACLNN 算子；
