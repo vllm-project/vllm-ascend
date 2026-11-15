@@ -18,7 +18,6 @@ from summarize_evalscope_accuracy import DATASET_SIZES
 BUNDLE_SCHEMA = 1
 DATASET_SOURCES = MappingProxyType(
     {
-        "aime24": ("evalscope/aime24", "test"),
         "aime25": ("evalscope/aime25", "test"),
         "gpqa_diamond": ("AI-ModelScope/gpqa_diamond", "train"),
     }
@@ -27,10 +26,14 @@ DATASET_SOURCES = MappingProxyType(
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--datasets", nargs="+", type=dataset_name, default=["aime25", "aime24", "gpqa_diamond"])
+    parser.add_argument("--datasets", nargs="+", type=dataset_name, default=["aime25", "gpqa_diamond"])
     parser.add_argument("--dataset-dir", type=Path, help="Cache root; use the same option when running evaluation")
     parser.add_argument("--output-dir", type=Path, help="Export selected datasets into a new portable offline bundle")
     args = parser.parse_args(argv)
+    if "tau_bench" in args.datasets:
+        parser.error(
+            "tau_bench tasks/tools are bundled in requirements-tau-bench.txt; only GPQA/AIME25 use Arrow caches"
+        )
     if len(set(args.datasets)) != len(args.datasets):
         parser.error("--datasets must not contain duplicates")
     if args.dataset_dir is not None:
@@ -176,7 +179,7 @@ def validate_offline_bundle(bundle_dir: Path, names: list[str]) -> dict:
         raise ValueError("Unsupported offline bundle schema")
     if manifest.get("evalscope_version") != EVALSCOPE_VERSION or not isinstance(manifest.get("datasets"), dict):
         raise ValueError("Offline bundle must contain EvalScope 1.12.0 datasets")
-    if not names or len(set(names)) != len(names) or any(name not in DATASET_SIZES for name in names):
+    if not names or len(set(names)) != len(names) or any(name not in DATASET_SOURCES for name in names):
         raise ValueError("Choose unique supported datasets when validating an offline bundle")
     _, adapters = _adapters(names, root)
     selected = {}
@@ -213,6 +216,8 @@ def validate_offline_bundle(bundle_dir: Path, names: list[str]) -> dict:
 
 
 def preload_datasets(names: list[str], dataset_dir: Path | None = None, output_dir: Path | None = None) -> dict:
+    if not names or len(set(names)) != len(names) or any(name not in DATASET_SOURCES for name in names):
+        raise ValueError("Arrow caches support only GPQA Diamond and AIME25; tau_bench uses its installed package")
     cache_root, adapters = _adapters(names, dataset_dir)
     print(f"Dataset cache: {cache_root / 'datasets'}", flush=True)
     summary = {"dataset_dir": str(cache_root), "datasets": {}}

@@ -121,8 +121,8 @@ def test_defaults_preserve_existing_accuracy_conditions(runner, tmp_path, profil
     assert command[command.index("--api-url") + 1] == f"http://127.0.0.1:{port}/v1"
     assert command[command.index("--datasets") + 1 : command.index("--eval-batch-size")] == [
         "gpqa_diamond",
-        "aime24",
         "aime25",
+        "tau_bench",
     ]
     assert command[command.index("--eval-batch-size") + 1] == "4"
     assert "--limit" not in command
@@ -138,6 +138,114 @@ def test_defaults_preserve_existing_accuracy_conditions(runner, tmp_path, profil
     assert "chat_template_kwargs" not in generation["extra_body"]
     assert args.thinking_mode == "service_default"
     assert json.loads(command[command.index("--judge") + 1]) == {"strategy": "rule"}
+
+
+@pytest.mark.parametrize("target", ["vq2a8", "baseline"])
+def test_tau_simulator_stays_baseline_independent_of_agent_sampling(runner, tmp_path, target):
+    args = runner.parse_args([target, "--thinking", "--temperature", "1", "--max-tokens", "131072"])
+    command = runner.build_command(args, tmp_path)
+    tau = json.loads(command[command.index("--dataset-args") + 1])["tau_bench"]
+    assert tau["subset_list"] == ["airline", "retail"] and tau["shuffle"] is False
+    user = tau["extra_params"]
+    assert user["user_model"] == "baseline"
+    assert user["api_base"] == "http://127.0.0.1:8004/v1"
+    assert user["generation_config"]["temperature"] == 0
+    assert user["generation_config"]["max_tokens"] == 4096
+    assert user["generation_config"]["reasoning_effort"] == "none"
+    assert runner.expected_records("tau_bench", 2, 4) == 16
+    assert runner.expected_records("tau_bench", None, 4) == 660
+    assert runner.expected_records("tau_bench", 60, 2) == 220
+
+
+def test_plain_benchmarks_do_not_require_simulator(runner, fake_evaluation, tmp_path, monkeypatch):
+    def unexpected(*args):
+        pytest.fail("Static tasks must not require tau_bench or a user model")
+
+    monkeypatch.setattr(runner, "check_tau_bench", unexpected)
+    monkeypatch.setattr(runner, "check_tau_user", unexpected)
+    assert runner.main(["vq2a8", "--datasets", "aime25", "--work-dir", str(tmp_path)]) == 0
+    assert "--dataset-args" not in fake_evaluation[0][0]
+
+
+def test_tau_only_skips_arrow_bundle_and_records_fixed_user(runner, fake_evaluation, tmp_path, monkeypatch):
+    verifier = ModuleType("prepare_evalscope_datasets")
+
+    def unexpected(*args):
+        pytest.fail("Tau tasks are packaged environments, not Arrow datasets")
+
+    verifier.validate_offline_bundle = unexpected
+    monkeypatch.setitem(sys.modules, verifier.__name__, verifier)
+    assert (
+        runner.main(
+            [
+                "vq2a8",
+                "--datasets",
+                "tau-bench",
+                "--limit",
+                "2",
+                "--repeats",
+                "4",
+                "--offline-data-dir",
+                str(tmp_path / "unused"),
+                "--work-dir",
+                str(tmp_path / "runs"),
+                "--tau-user-api-url",
+                "http://baseline-host:8004/v1",
+                "--tau-user-model",
+                "fixed-baseline",
+            ]
+        )
+        == 0
+    )
+    command = fake_evaluation[0][0]
+    run_dir = Path(command[command.index("--work-dir") + 1])
+    for name in ("run.json", "summary.json"):
+        saved = json.loads((run_dir / name).read_text(encoding="utf-8"))
+        assert saved["tau_bench"]["user_service"]["id"] == "fixed-baseline"
+        assert saved["tau_bench"]["dataset_args"]["extra_params"]["api_base"] == "http://baseline-host:8004/v1"
+    assert json.loads((run_dir / "run.json").read_text())["expected_counts"] == {"tau_bench": 16}
+
+
+def test_tau_user_unavailable_fails_without_starting_evaluator(runner, fake_evaluation, tmp_path, monkeypatch):
+    def unavailable(*args):
+        raise ValueError("User simulator unavailable")
+
+    monkeypatch.setattr(runner, "check_tau_user", unavailable)
+    assert runner.main(["vq2a8", "--datasets", "tau_bench", "--work-dir", str(tmp_path)]) == 1
+    assert not fake_evaluation
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("airline_count", [49, 50])
+def test_tau_package_checks_tasks_assets_and_records_source_fingerprint(runner, tmp_path, monkeypatch, airline_count):
+    names = (
+        "tau_bench",
+        "tau_bench.envs",
+        "tau_bench.envs.airline",
+        "tau_bench.envs.retail",
+        "tau_bench.envs.airline.data",
+        "tau_bench.envs.airline.tasks_test",
+        "tau_bench.envs.retail.data",
+        "tau_bench.envs.retail.tasks_test",
+    )
+    modules = {name: ModuleType(name) for name in names}
+    package_file = tmp_path / "__init__.py"
+    package_file.write_text("# task package\n")
+    modules["tau_bench"].__file__ = str(package_file)
+    modules["tau_bench.envs.airline.tasks_test"].TASKS = [None] * airline_count
+    modules["tau_bench.envs.retail.tasks_test"].TASKS_TEST = [None] * 115
+    for domain in ("airline", "retail"):
+        modules[f"tau_bench.envs.{domain}.data"].load_data = lambda: {"tasks": "fixture"}
+    for name, module in modules.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setattr(runner.metadata, "version", lambda name: "0.1.0")
+    if airline_count != 50:
+        with pytest.raises(ValueError, match="Unexpected/incomplete"):
+            runner.check_tau_bench()
+    else:
+        inventory = runner.check_tau_bench()
+        assert inventory["subsets"] == {"airline": 50, "retail": 115}
+        assert inventory["files_sha256"] == {"__init__.py": hashlib.sha256(package_file.read_bytes()).hexdigest()}
 
 
 def test_dataset_cache_directory_passed_to_evalscope_without_loading_data(runner, tmp_path, monkeypatch):
@@ -161,6 +269,10 @@ def test_dataset_cache_directory_passed_to_evalscope_without_loading_data(runner
         ("--top-p", "1.1"),
         ("--top-p", "nan"),
         ("--datasets", "unknown"),
+        ("--datasets", "aime24"),
+        ("--tau-user-model", " "),
+        ("--tau-user-api-url", "http://secret@localhost:8004/v1"),
+        ("--tau-user-max-tokens", "0"),
         ("--reasoning-effort", "unknown"),
     ],
 )
@@ -311,6 +423,7 @@ def fake_evaluation(runner, monkeypatch):
     monkeypatch.setattr(runner, "check_evalscope_version", lambda: "1.12.0")
     monkeypatch.setattr(runner, "check_service", lambda args: {"id": args.model, "max_model_len": 65536})
     monkeypatch.setattr(runner, "client_revision", lambda: "client-commit")
+    monkeypatch.setattr(runner, "check_tau_bench", lambda: {"version": "0.1.0"})
 
     def run(command, log):
         calls.append((command, log))
@@ -374,7 +487,7 @@ def test_repeated_invocations_do_not_reuse_or_overwrite_results(runner, fake_eva
 def test_limit_repeats_and_datasets_reach_audit(runner, fake_evaluation, tmp_path, monkeypatch):
     observed = []
 
-    def summarize(run_dir, datasets, expected):
+    def summarize(run_dir, datasets, expected, repeats, limit):
         observed.append((datasets, expected))
         return {"invalid": False, "datasets": {}}
 
@@ -562,7 +675,7 @@ def test_suite_entry_point_supports_aliases_from_another_directory(tmp_path):
             str(RUNNER.with_name("run_vq2a8_accuracy_suite.py")),
             "--datasets",
             "GPQA",
-            "AIME24",
+            "tau-bench",
             "aime25",
             "--base-url",
             "http://localhost:8123",
@@ -577,7 +690,7 @@ def test_suite_entry_point_supports_aliases_from_another_directory(tmp_path):
         timeout=20,
     )
     assert result.returncode == 0, result.stderr
-    assert "--datasets gpqa_diamond aime24 aime25" in result.stdout
+    assert "--datasets gpqa_diamond tau_bench aime25" in result.stdout
     assert "http://localhost:8123/v1" in result.stdout
     assert not (tmp_path / "uncreated").exists()
 
@@ -728,6 +841,7 @@ def test_real_audit_requires_official_score_artifact_before_publishing_success(
     monkeypatch.setattr(runner, "check_evalscope_version", lambda: "1.12.0")
     monkeypatch.setattr(runner, "check_service", lambda args: {"id": args.model, "max_model_len": 65536})
     monkeypatch.setattr(runner, "client_revision", lambda: "client-commit")
+    monkeypatch.setattr(runner, "check_tau_bench", lambda: {"version": "0.1.0"})
 
     def evaluate(command, log):
         run_dir = Path(command[command.index("--work-dir") + 1])

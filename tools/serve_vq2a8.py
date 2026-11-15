@@ -141,6 +141,9 @@ def parse_args(argv=None):
         help="separate reasoning from final answers; thinking mode is selected per request",
     )
     parser.add_argument(
+        "--enable-auto-tool-choice", action="store_true", help="Enable DeepSeek V4 tool calls for agent evaluation"
+    )
+    parser.add_argument(
         "--profile-dir", type=Path, help="enable vLLM's Torch profiler controls for a separate trace run"
     )
     check_mode = parser.add_mutually_exclusive_group()
@@ -329,6 +332,8 @@ def build_command(args):
         command.extend(["--tokenizer-mode", args.tokenizer_mode])
     if args.reasoning_parser is not None:
         command.extend(["--reasoning-parser", args.reasoning_parser])
+    if args.enable_auto_tool_choice:
+        command.extend(["--enable-auto-tool-choice", "--tool-call-parser", "deepseek_v4"])
     if args.ep_size > 1:
         command.extend(
             [
@@ -402,6 +407,7 @@ def runtime_record(args, artifacts, command):
         "enable_prefix_caching": "--enable-prefix-caching" in command,
         "enable_log_stats": "--disable-log-stats" not in command,
         "enable_prompt_tokens_details": "--enable-prompt-tokens-details" in command,
+        "enable_auto_tool_choice": "--enable-auto-tool-choice" in command,
         "block_size": int(value("--block-size")),
         "kv_cache_memory_bytes": int(value("--kv-cache-memory-bytes")),
         "gpu_memory_utilization": float(value("--gpu-memory-utilization")),

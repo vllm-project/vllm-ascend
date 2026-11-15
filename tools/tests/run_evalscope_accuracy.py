@@ -5,6 +5,7 @@
 
 import argparse
 import csv
+import hashlib
 import json
 import math
 import os
@@ -24,7 +25,7 @@ from urllib.request import Request, urlopen
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from summarize_evalscope_accuracy import DATASET_SIZES, summarize_run  # noqa: E402
+from summarize_evalscope_accuracy import DATASET_SIZES, TAU_SUBSET_SIZES, expected_records, summarize_run  # noqa: E402
 
 from tools.tests.vq2a8_benchmark_common import match_runtime_record, read_runtime_record  # noqa: E402
 from tools.vq2a8_live_log import LiveChildLog  # noqa: E402
@@ -33,13 +34,13 @@ EVALSCOPE_VERSION = "1.12.0"
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SERVICE_CHECK_TIMEOUT = 10
 TERMINATE_GRACE_SECONDS = 10
-DEFAULT_DATASETS = ("gpqa_diamond", "aime24", "aime25")
+DEFAULT_DATASETS = ("gpqa_diamond", "aime25", "tau_bench")
 
 
 def dataset_name(value: str) -> str:
-    name = "gpqa_diamond" if value.lower() == "gpqa" else value.lower()
+    name = {"gpqa": "gpqa_diamond", "tau-bench": "tau_bench"}.get(value.lower(), value.lower())
     if name not in DATASET_SIZES:
-        raise argparse.ArgumentTypeError("choose gpqa (GPQA Diamond), gpqa_diamond, aime24 or aime25")
+        raise argparse.ArgumentTypeError("choose gpqa (GPQA Diamond), gpqa_diamond, aime25 or tau_bench")
     return name
 
 
@@ -59,6 +60,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     endpoint.add_argument("--api-url", help="OpenAI API root, including /v1")
     endpoint.add_argument("--base-url", help="Service root, without /v1 (same convention as performance suite)")
     parser.add_argument("--datasets", nargs="+", type=dataset_name, default=list(DEFAULT_DATASETS))
+    parser.add_argument("--tau-user-model", default="baseline", help="Fixed user simulator shared by both targets")
+    parser.add_argument("--tau-user-api-url", default="http://127.0.0.1:8004/v1", help="User simulator API root")
+    parser.add_argument("--tau-user-max-tokens", type=positive_int, default=4096)
     data_source = parser.add_mutually_exclusive_group()
     data_source.add_argument("--dataset-dir", type=Path, help="Dataset cache root; may download missing data")
     data_source.add_argument(
@@ -91,7 +95,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--repeats", type=positive_int, default=1)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument(
-        "--limit", type=positive_int, help="Smoke test: questions per dataset; omit for full evaluation"
+        "--limit", type=positive_int, help="Smoke test: tasks per subset (tau_bench has two); omit for full evaluation"
     )
     parser.add_argument("--timeout", type=positive_int, default=3600, help="Per-request timeout in seconds")
     parser.add_argument(
@@ -143,24 +147,82 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args.api_url = (
         args.api_url or (args.base_url.rstrip("/") + "/v1" if args.base_url else f"http://127.0.0.1:{port}/v1")
     ).rstrip("/")
+    validate_api_url(parser, "--api-url", args.api_url)
+    args.tau_user_api_url = args.tau_user_api_url.rstrip("/")
+    validate_api_url(parser, "--tau-user-api-url", args.tau_user_api_url)
+    if not args.tau_user_model.strip():
+        parser.error("--tau-user-model must not be empty")
+    args.work_dir = (
+        (args.work_dir or REPO_ROOT / "benchmark-results" / "evalscope" / args.target).expanduser().resolve()
+    )
+    return args
+
+
+def validate_api_url(parser, option, value):
     try:
-        url = urlsplit(args.api_url)
+        url = urlsplit(value)
         valid_url = (
             url.scheme in ("http", "https")
             and url.hostname
             and url.path == "/v1"
             and not (url.username or url.password or url.query or url.fragment)
-            and not any(char.isspace() for char in args.api_url)
+            and not any(char.isspace() for char in value)
         )
         _ = url.port
     except ValueError:
         valid_url = False
     if not valid_url:
-        parser.error("--api-url must be a plain API root such as http://127.0.0.1:8004/v1")
-    args.work_dir = (
-        (args.work_dir or REPO_ROOT / "benchmark-results" / "evalscope" / args.target).expanduser().resolve()
+        parser.error(f"{option} must be a plain API root such as http://127.0.0.1:8004/v1")
+
+
+def tau_dataset_args(args):
+    return {
+        "tau_bench": {
+            "subset_list": list(TAU_SUBSET_SIZES),
+            "shuffle": False,
+            "extra_params": {
+                "user_model": args.tau_user_model,
+                "api_base": args.tau_user_api_url,
+                "api_key": "EMPTY",
+                "generation_config": {
+                    "temperature": 0.0,
+                    "max_tokens": args.tau_user_max_tokens,
+                    "seed": args.seed,
+                    "timeout": args.timeout,
+                    "stream": False,
+                    "reasoning_effort": "none",
+                    "extra_body": {"chat_template_kwargs": {"thinking": False, "reasoning_effort": "none"}},
+                },
+            },
+        }
+    }
+
+
+def check_tau_bench():
+    # Optional agent dependency; importing tasks/data never starts the user simulator.
+    import tau_bench
+    from tau_bench.envs.airline.data import load_data as airline_data
+    from tau_bench.envs.airline.tasks_test import TASKS
+    from tau_bench.envs.retail.data import load_data as retail_data
+    from tau_bench.envs.retail.tasks_test import TASKS_TEST
+
+    sizes = {"airline": len(TASKS), "retail": len(TASKS_TEST)}
+    if sizes != dict(TAU_SUBSET_SIZES) or not airline_data() or not retail_data():
+        raise ValueError("Unexpected/incomplete tau_bench package; install tools/tests/requirements-tau-bench.txt")
+    root = Path(tau_bench.__file__).parent
+    files = {
+        path.relative_to(root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in sorted(root.rglob("*"))
+        if path.is_file() and path.suffix in (".py", ".json", ".md")
+    }
+    return {"version": metadata.version("tau_bench"), "subsets": sizes, "files_sha256": files}
+
+
+def check_tau_user(args):
+    simulator = argparse.Namespace(
+        api_url=args.tau_user_api_url, model=args.tau_user_model, model_path=None, max_tokens=args.tau_user_max_tokens
     )
-    return args
+    return check_service(simulator)
 
 
 def generation_config(args: argparse.Namespace) -> dict:
@@ -219,6 +281,8 @@ def build_command(args: argparse.Namespace, run_dir: Path) -> list[str]:
         command.extend(["--limit", str(args.limit)])
     if args.dataset_dir is not None:
         command.extend(["--dataset-dir", str(args.dataset_dir)])
+    if "tau_bench" in args.datasets:
+        command.extend(["--dataset-args", json.dumps(tau_dataset_args(args))])
     return command
 
 
@@ -369,6 +433,7 @@ def write_scores(run_dir: Path, manifest: dict, audit: dict) -> None:
         "server_revision_source",
         "server_runtime",
         "server_runtime_source",
+        "tau_bench",
     ):
         summary[key] = manifest.get(key)
     write_json(run_dir / "summary.json", summary)
@@ -399,19 +464,25 @@ def main(argv: list[str] | None = None) -> int:
             # Optional EvalScope/datasets imports are needed only for actual offline evaluation.
             from prepare_evalscope_datasets import validate_offline_bundle
 
-            offline_manifest = validate_offline_bundle(args.offline_data_dir, args.datasets)
+            static_datasets = [name for name in args.datasets if name != "tau_bench"]
+            if static_datasets:
+                offline_manifest = validate_offline_bundle(args.offline_data_dir, static_datasets)
         if args.runtime_record is not None:
             read_runtime_record(args.runtime_record)
         service_model = check_service(args)
+        tau = None
+        if "tau_bench" in args.datasets:
+            tau = {
+                "package": check_tau_bench(),
+                "user_service": check_tau_user(args),
+                "dataset_args": tau_dataset_args(args)["tau_bench"],
+            }
         args.work_dir.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         run_dir = Path(tempfile.mkdtemp(prefix=f"{stamp}-", dir=args.work_dir))
         identity = service_identity(args, service_model, run_dir)
         command = build_command(args, run_dir)
-        expected_counts = {
-            dataset: min(DATASET_SIZES[dataset], args.limit or DATASET_SIZES[dataset]) * args.repeats
-            for dataset in args.datasets
-        }
+        expected_counts = {dataset: expected_records(dataset, args.limit, args.repeats) for dataset in args.datasets}
         manifest = {
             "evalscope_version": version,
             "client_revision": client_revision(),
@@ -428,6 +499,7 @@ def main(argv: list[str] | None = None) -> int:
             "datasets": args.datasets,
             "dataset_dir": str(args.dataset_dir) if args.dataset_dir is not None else None,
             "offline_bundle": offline_manifest,
+            "tau_bench": tau,
             "expected_counts": expected_counts,
             "concurrency": args.concurrency,
             "generation_config": generation_config(args),
@@ -453,7 +525,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"EvalScope failed ({returncode}); inspect {manifest['log']}", file=sys.stderr)
             return returncode if returncode > 0 else 1
         try:
-            summary = summarize_run(run_dir, args.datasets, expected_counts)
+            summary = summarize_run(run_dir, args.datasets, expected_counts, args.repeats, args.limit)
         except ValueError as exc:
             write_json(run_dir / "accuracy_audit.json", {"invalid": True, "error": str(exc)})
             manifest["status"] = "invalid"
@@ -488,6 +560,7 @@ def main(argv: list[str] | None = None) -> int:
         if isinstance(exc, ImportError):
             print(
                 "Check evaluation dependencies in tools/tests/requirements-evalscope.txt; "
+                "tau_bench also needs tools/tests/requirements-tau-bench.txt; "
                 "see docs/vq2a8/vq2a8_accuracy.md for import troubleshooting.",
                 file=sys.stderr,
             )

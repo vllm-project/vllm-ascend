@@ -50,7 +50,6 @@ def native_adapters(monkeypatch, tmp_path):
 
     sources = {
         "aime25": ("evalscope/aime25", "test"),
-        "aime24": ("evalscope/aime24", "test"),
         "gpqa_diamond": ("AI-ModelScope/gpqa_diamond", "train"),
     }
 
@@ -72,7 +71,7 @@ def native_adapters(monkeypatch, tmp_path):
             (cache / "data-00000.arrow").write_bytes(b"native raw records, not postprocessed Sample")
         return NativeDatasetDict(adapter.subsets)
 
-    for name, count in (("aime25", 30), ("aime24", 30), ("gpqa_diamond", 198)):
+    for name, count in (("aime25", 30), ("gpqa_diamond", 198)):
         samples = [
             SimpleNamespace(
                 input="Question",
@@ -140,9 +139,9 @@ def native_adapters(monkeypatch, tmp_path):
     )
 
 
-def test_defaults_prepare_all_three_datasets_with_native_cache(preparer):
+def test_defaults_prepare_both_static_datasets_with_native_cache(preparer):
     args = preparer.parse_args([])
-    assert args.datasets == ["aime25", "aime24", "gpqa_diamond"]
+    assert args.datasets == ["aime25", "gpqa_diamond"]
     assert args.dataset_dir is None
 
 
@@ -154,7 +153,7 @@ def test_optional_dataset_directory_is_resolved_without_creating_it(preparer, tm
     assert not args.dataset_dir.exists()
 
 
-@pytest.mark.parametrize("datasets", [["unknown"], ["aime25", "aime25"]])
+@pytest.mark.parametrize("datasets", [["unknown"], ["aime24"], ["tau_bench"], ["aime25", "aime25"]])
 def test_invalid_dataset_selection_rejected(preparer, datasets):
     with pytest.raises(SystemExit) as exc:
         preparer.parse_args(["--datasets", *datasets])
@@ -163,7 +162,7 @@ def test_invalid_dataset_selection_rejected(preparer, datasets):
 
 @pytest.mark.parametrize("custom_cache", [False, True])
 def test_loads_complete_native_datasets_without_inference(preparer, native_adapters, tmp_path, custom_cache):
-    names = ["aime25", "aime24", "gpqa_diamond"]
+    names = ["aime25", "gpqa_diamond"]
     root = tmp_path / "explicit cache" if custom_cache else None
     summary = preparer.preload_datasets(names, root)
     actual_root = root or native_adapters.default_root
@@ -175,7 +174,7 @@ def test_loads_complete_native_datasets_without_inference(preparer, native_adapt
                 "split": native_adapters.sources[name][1],
                 "records": count,
             }
-            for name, count in (("aime25", 30), ("aime24", 30), ("gpqa_diamond", 198))
+            for name, count in (("aime25", 30), ("gpqa_diamond", 198))
         },
     }
     assert native_adapters.calls == [(name, str(actual_root)) for name in names]
@@ -270,7 +269,7 @@ def test_download_failure_is_reported_without_ready_marker(preparer, monkeypatch
 
 
 def test_gpqa_alias_and_duplicate_alias_rejected(preparer):
-    assert preparer.parse_args(["--datasets", "GPQA", "AIME24"]).datasets == ["gpqa_diamond", "aime24"]
+    assert preparer.parse_args(["--datasets", "GPQA", "AIME25"]).datasets == ["gpqa_diamond", "aime25"]
     with pytest.raises(SystemExit) as exc:
         preparer.parse_args(["--datasets", "gpqa", "gpqa_diamond"])
     assert exc.value.code == 2
@@ -282,7 +281,7 @@ def test_export_requires_new_destination(preparer, tmp_path):
     assert exc.value.code == 2
 
 
-@pytest.mark.parametrize("names", [["aime25"], ["gpqa_diamond", "aime24", "aime25"]])
+@pytest.mark.parametrize("names", [["aime25"], ["gpqa_diamond", "aime25"]])
 def test_portable_export_uses_native_cache_without_inference_or_download(preparer, native_adapters, tmp_path, names):
     output = tmp_path / "portable package"
     summary = preparer.preload_datasets(names, output_dir=output)
@@ -361,9 +360,11 @@ def test_invalid_bundle_manifest_rejected(preparer, native_adapters, tmp_path, r
 
 
 def test_missing_selected_dataset_fails_without_network(preparer, native_adapters, tmp_path):
-    output, _ = _bundle(preparer, native_adapters, tmp_path)
-    with pytest.raises(ValueError, match="missing aime24"):
-        preparer.validate_offline_bundle(output, ["aime24"])
+    output = tmp_path / "only-aime"
+    preparer.preload_datasets(["aime25"], output_dir=output)
+    native_adapters.loads.clear()
+    with pytest.raises(ValueError, match="missing gpqa_diamond"):
+        preparer.validate_offline_bundle(output, ["gpqa_diamond"])
     assert native_adapters.loads == []
 
 

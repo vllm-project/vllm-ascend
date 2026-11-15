@@ -29,6 +29,13 @@ def test_defaults_preserve_disabled_prefix_cache_and_statistics(server_assets):
     assert "--disable-log-stats" in command
     assert "--enable-prompt-tokens-details" not in command
     assert command[command.index("--block-size") + 1] == "128"
+    assert "--enable-auto-tool-choice" not in command
+
+
+def test_tau_agent_tool_calling_selects_deepseek_parser(server_assets):
+    command = serve.build_command(serve.parse_args(server_assets + ["--enable-auto-tool-choice"]))
+    assert "--enable-auto-tool-choice" in command
+    assert command[command.index("--tool-call-parser") + 1] == "deepseek_v4"
 
 
 @pytest.mark.parametrize("parallel_mode,tp_size,dp_size", [("tp-ep", 4, 1), ("dp-ep", 1, 4)])
@@ -139,6 +146,7 @@ def test_runtime_record_preserves_resolved_serving_capacity(
         "enable_prefix_caching": explicit_capacity,
         "enable_log_stats": explicit_capacity,
         "enable_prompt_tokens_details": explicit_capacity,
+        "enable_auto_tool_choice": False,
         "block_size": 32 if explicit_capacity else 128,
         "kv_cache_memory_bytes": (16384 if explicit_capacity else 1024) * 1024**2,
         "gpu_memory_utilization": 0.97 if explicit_capacity else 0.9,

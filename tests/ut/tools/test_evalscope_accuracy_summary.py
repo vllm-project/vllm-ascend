@@ -112,6 +112,112 @@ def _write_report(tmp_path, report, dataset="aime25", model="baseline"):
     return path
 
 
+def _tau_artifacts(tmp_path, repeats=2, limit=2):
+    """Native SolveResult metadata plus report-v2 mean/pass_hat_k identities."""
+    domains = {"airline": min(50, limit), "retail": min(115, limit)}
+    for domain, count in domains.items():
+        path = tmp_path / "predictions" / "baseline" / f"tau_bench_{domain}.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        rows = []
+        for i in range(count * repeats):
+            row = _prediction(i, content='{"reward":0}', tokens=None)
+            row["metadata"] = {
+                "env_name": domain,
+                "task_index": i // repeats,
+                "task_result": {"reward": 0.0, "messages": [{"role": "user", "content": "Help me"}]},
+            }
+            rows.append(row)
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    report = _report(sum(domains.values()), dataset="tau_bench", score=0.0)
+    report["primary_metric_identity"] = {"name": "accuracy", "aggregation": "pass_hat_k", "dimensions": {"k": 1}}
+    metrics = []
+    for k in range(repeats + 1):
+        multiplier = 1 if k else repeats
+        metric = copy.deepcopy(report["metrics"][0])
+        metric["identity"] = {
+            "name": "accuracy",
+            "aggregation": "pass_hat_k" if k else "mean",
+            "dimensions": {"k": k} if k else {},
+        }
+        metric["num"] = sum(domains.values()) * multiplier
+        metric["categories"] = [
+            {
+                "name": ["default"],
+                "num": metric["num"],
+                "score": 0.0,
+                "macro_score": 0.0,
+                "subsets": [
+                    {"name": domain, "num": count * multiplier, "score": 0.0, "is_aggregate": False}
+                    for domain, count in domains.items()
+                ],
+            }
+        ]
+        metrics.append(metric)
+    report["metrics"] = metrics
+    report["execution_summary"] = {
+        "requested": sum(domains.values()) * repeats,
+        "succeeded": sum(domains.values()) * repeats,
+        "errored": 0,
+        "incomplete": False,
+        "subsets": {d: {"requested": n * repeats, "succeeded": n * repeats, "errored": 0} for d, n in domains.items()},
+    }
+    _write_report(tmp_path, report, "tau_bench")
+    return report
+
+
+def test_tau_domains_repeats_and_zero_reward_are_valid(tmp_path):
+    _tau_artifacts(tmp_path)
+    result = summarize_run(tmp_path, ["tau_bench"], {"tau_bench": 8}, 2, 2)
+    assert result["invalid"] is False
+    tau = result["datasets"]["tau_bench"]
+    assert tau["num"] == 4 and tau["records"] == 8 and tau["score"] == 0
+    assert set(tau["native_metrics"]) == {"mean", "pass^1", "pass^2"}
+    assert set(tau["subsets"]) == {"airline", "retail"}
+
+
+@pytest.mark.parametrize("damage", ["exception", "duplicate", "missing_attempt", "wrong_task"])
+def test_tau_adapter_caught_errors_and_incomplete_attempts_are_invalid(tmp_path, damage):
+    _tau_artifacts(tmp_path)
+    path = tmp_path / "predictions/baseline/tau_bench_airline.jsonl"
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    if damage == "exception":
+        rows[0]["metadata"]["task_result"] = {"reward": 0, "error": "user service disconnected"}
+        rows[0]["model_output"]["choices"][0]["message"]["content"] = ""
+    elif damage == "duplicate":
+        rows[1] = rows[0]
+    elif damage == "missing_attempt":
+        rows.pop()
+    else:
+        rows[0]["metadata"]["task_index"] = 1
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    assert summarize_run(tmp_path, ["tau_bench"], {"tau_bench": 8}, 2, 2)["invalid"] is True
+
+
+@pytest.mark.parametrize("damage", ["wrong_aggregation", "attempt_count", "missing_domain", "missing_k", "nan"])
+def test_tau_report_rejects_wrong_metrics_or_domain_coverage(tmp_path, damage):
+    report = _tau_artifacts(tmp_path)
+    if damage == "wrong_aggregation":
+        report["primary_metric_identity"]["aggregation"] = "pass_at_k"
+    elif damage == "attempt_count":
+        report["num"] = 8
+    elif damage == "missing_domain":
+        report["metrics"][0]["categories"][0]["subsets"].pop()
+    elif damage == "missing_k":
+        report["metrics"].pop()
+    else:
+        report["metrics"][0]["score"] = float("nan")
+    _write_report(tmp_path, report, "tau_bench")
+    with pytest.raises(ValueError, match="tau_bench report"):
+        summarize_run(tmp_path, ["tau_bench"], {"tau_bench": 8}, 2, 2)
+
+
+def test_tau_limit_is_applied_per_domain_and_aime24_is_retired(tmp_path):
+    with pytest.raises(ValueError, match="per subset"):
+        summarize_run(tmp_path, ["tau_bench"], {"tau_bench": 2}, 1, 2)
+    with pytest.raises(ValueError, match="Unsupported dataset"):
+        summarize_run(tmp_path, ["aime24"], {"aime24": 30})
+
+
 def test_pinned_cache_schema_counts_usage_truncation_and_reasoning_separately(tmp_path):
     _write(
         tmp_path,
@@ -210,9 +316,9 @@ def test_missing_or_ambiguous_model_artifacts_are_rejected(tmp_path):
 
 def test_cannot_combine_datasets_from_different_models(tmp_path):
     _write(tmp_path, [_prediction()])
-    _write(tmp_path, [_prediction()], dataset="aime24", model="vq2a8")
+    _write(tmp_path, [_prediction()], dataset="gpqa_diamond", model="vq2a8")
     with pytest.raises(ValueError, match="different model"):
-        summarize_run(tmp_path, ["aime25", "aime24"], {"aime25": 1, "aime24": 1})
+        summarize_run(tmp_path, ["aime25", "gpqa_diamond"], {"aime25": 1, "gpqa_diamond": 1})
 
 
 @pytest.mark.parametrize("stop,expected_code", [("stop", 0), ("model_length", 1)])
@@ -260,7 +366,7 @@ def test_missing_or_out_of_range_indices_invalidate_even_matching_counts(tmp_pat
     assert summary["datasets"]["aime25"]["index_mismatch"] is True
 
 
-@pytest.mark.parametrize("dataset", ["aime24", "aime25", "gpqa_diamond"])
+@pytest.mark.parametrize("dataset", ["aime25", "gpqa_diamond"])
 def test_official_scores_are_read_verbatim_without_regrading_predictions(tmp_path, dataset):
     _write(tmp_path, [_prediction(content="There is no parsable answer.")], dataset)
     _write_report(tmp_path, _report(1, dataset=dataset, score=0.0), dataset)
@@ -285,7 +391,7 @@ def test_missing_or_malformed_official_report_never_succeeds(tmp_path, content):
     "mutation",
     [
         lambda r: r.update(schema_version=1),
-        lambda r: r.update(dataset_name="aime24"),
+        lambda r: r.update(dataset_name="gpqa_diamond"),
         lambda r: r.update(model_name="other"),
         lambda r: r.update(primary_metric_identity=None),
         lambda r: r["primary_metric_identity"].update(aggregation="pass_at_k", dimensions={"k": 2}),

@@ -15,7 +15,8 @@ Linux 路径按内网实际存放位置调整，启动记录与评测客户端�
 
 通过已启动服务的 `/v1/chat/completions` 评测模型回答的正确率。
 客户端使用固定版本 EvalScope 1.12.0 的数据适配器、提示词和规则评分，
-不在客户端加载模型，不启动或重启推理服务，不调用额外裁判模型。
+不在客户端加载模型，不启动或重启推理服务。τ-bench 另外连接固定的 baseline 服务模拟用户，
+评分仍由环境规则完成，不使用 LLM 裁判。
 它与 NPU 算子回归 CI、TTFT/TPOT 性能测试互相补充。
 本次权重没有 MTP 张量，即使配置包含 `num_nextn_predict_layers=1`，也不代表有可用草稿。
 本文固定 `--no-dspark`。
@@ -23,11 +24,13 @@ Linux 路径按内网实际存放位置调整，启动记录与评测客户端�
 | 参数 | 实际数据集 | 完整题数 |
 | --- | --- | ---: |
 | `gpqa` 或 `gpqa_diamond` | GPQA Diamond，`AI-ModelScope/gpqa_diamond` | 198 |
-| `aime24` | AIME 2024，`evalscope/aime24` | 30 |
 | `aime25` | AIME 2025，`evalscope/aime25` | 30 |
+| `tau_bench` 或 `tau-bench` | 原版 τ-bench，airline / retail 的 test 任务 | 50 / 115 |
 
 `gpqa` 明确指 Diamond 子集，不代表 GPQA 的所有子集。
 默认运行表中的三个数据集，支持指定一个或多个；数据集别名不区分大小写。
+AIME24 已从入口移除。下面将单轮 GPQA/AIME25 与多轮 τ-bench 分开执行，方便设置不同输出预算和并发。
+τ-bench 的安装、双服务准备与命令见[τ-bench 交互评测](#τ-bench-交互评测)。
 
 ## 安装与服务准备
 
@@ -233,6 +236,7 @@ python -u tools/serve_vq2a8.py \
   --kv-cache-mib 16384 --reserve-gib 16 \
   --tokenizer-mode deepseek_v4 \
   --reasoning-parser deepseek_v4 \
+  --enable-auto-tool-choice \
   --runtime-record "$SERVE_DIR/service-runtime.json" \
   --host 127.0.0.1 --port 8003 \
   2>&1 | tee "$SERVE_DIR/serve.log"
@@ -308,17 +312,17 @@ thinking/no-thinking 示例均预留 131072 输出，输入可用空间为 13107
 请先复制完整数据目录，保留其中的 `manifest.json` 和 `datasets/`；其他部署路径需同步修改 `--offline-data-dir`。
 脚本会校验离线数据后再评测；数据缺失或校验失败时直接报错，不会回退到联网下载。
 首次接入可先使用下方的 `--limit 4` 示例检查返回内容、评分和截断情况，再运行完整评测。
-完整命令按每题 20 次运行：GPQA Diamond 共 3960 条，AIME24、AIME25 各 600 条。
+完整命令按每题 20 次运行：GPQA Diamond 共 3960 条，AIME25 共 600 条；τ-bench 使用后面的独立命令。
 
 ```bash
-# Thinking：三个数据集完整评测
+# Thinking：GPQA Diamond / AIME25 完整评测
 SERVE_DIR=$(readlink -e "$PWD/benchmark-results/accuracy/current-native-8003")
 test -s "$SERVE_DIR/service-runtime.json"
 python tools/tests/run_vq2a8_accuracy_suite.py \
   --runtime-record "$SERVE_DIR/service-runtime.json" \
   --base-url http://127.0.0.1:8003 \
   --model vq2a8 \
-  --datasets gpqa aime24 aime25 \
+  --datasets gpqa aime25 \
   --offline-data-dir /mnt/share/g00872988/vq2a8-eval-data \
   --thinking --reasoning-effort high \
   --temperature 1 --top-p 1 --seed 0 --repeats 20 \
@@ -332,7 +336,7 @@ python tools/tests/run_vq2a8_accuracy_suite.py \
   --runtime-record "$SERVE_DIR/service-runtime.json" \
   --base-url http://127.0.0.1:8003 \
   --model vq2a8 \
-  --datasets gpqa aime24 aime25 \
+  --datasets gpqa aime25 \
   --offline-data-dir /mnt/share/g00872988/vq2a8-eval-data \
   --no-thinking \
   --temperature 1 --top-p 1 --seed 0 --repeats 20 \
@@ -353,7 +357,7 @@ python tools/tests/run_vq2a8_accuracy_suite.py \
   --base-url http://127.0.0.1:8003 --model vq2a8 \
   --offline-data-dir /mnt/share/g00872988/vq2a8-eval-data \
   --temperature 1 --top-p 1 --seed 0 --repeats 20 --max-tokens 131072 --timeout 7200 \
-  --datasets gpqa aime24 --no-thinking --concurrency 64 --dry-run
+  --datasets gpqa aime25 --no-thinking --concurrency 64 --dry-run
 ```
 
 也可以使用 `bash tools/tests/run_vq2a8_evalscope_accuracy.sh`，参数相同。
@@ -393,7 +397,8 @@ Python 和 Shell 入口都会自动把 EvalScope 子进程的完整 stdout/stder
 这些记录表示客户端请求的配置；真实响应是否有思考内容和最终答案，还应检查 `predictions/`。
 
 不指定采样参数时保持原有默认值：输出上限 8192、温度 0、seed 0、repeats 1；
-top-p 与思考模式沿用服务设置。本文所有精度评测命令显式使用 temperature=1、131072 输出预算。
+top-p 与思考模式沿用服务设置。本文 GPQA/AIME25 完整评测命令使用 temperature=1、131072 输出预算；
+τ-bench 单独设置每轮预算。
 `--thinking` 本身不会自动提高输出上限；手动传入的 `--max-tokens` 决定本次预算。
 输出预算是上限，不会强制每题生成这么多 token。关闭 thinking 后，正文仍可能包含长篇解题过程。
 服务上下文足够时，修改输出预算无需重启服务，只影响新启动的评测；正在运行的评测继续使用启动时的配置。
@@ -406,7 +411,7 @@ top-p 与思考模式沿用服务设置。本文所有精度评测命令显式�
 
 ```bash
 python tools/tests/prepare_evalscope_datasets.py \
-  --datasets gpqa aime24 aime25 \
+  --datasets gpqa aime25 \
   --output-dir /path/to/vq2a8-eval-data
 ```
 
@@ -417,7 +422,7 @@ python tools/tests/prepare_evalscope_datasets.py \
 python tools/tests/run_vq2a8_accuracy_suite.py \
   --base-url http://127.0.0.1:8003 \
   --model vq2a8 \
-  --datasets gpqa aime24 aime25 \
+  --datasets gpqa aime25 \
   --offline-data-dir /mnt/share/g00872988/vq2a8-eval-data \
   --thinking --reasoning-effort high \
   --temperature 1 --top-p 1 --seed 0 --repeats 20 \
@@ -430,6 +435,9 @@ python tools/tests/run_vq2a8_accuracy_suite.py \
 离线包缺失、版本不符、题数错误或文件校验失败会在发送评测请求前退出。
 包中可以包含多个数据集，运行时仅选择其中需要的部分。
 校验说明文件完整性，不能证明手工替换的数据仍属于官方数据集。
+
+τ-bench 的任务、数据库、规则和工具随单独安装的 Python 包提供，不放入 Arrow 离线包。
+旧离线包中额外的 AIME24 缓存可以保留，客户端不会选用。`prepare_evalscope_datasets.py` 只准备 GPQA/AIME25。
 
 有网络时也可用 `--dataset-dir /path/to/cache` 共享普通缓存，
 缺失数据会交给 EvalScope 下载。`--dataset-dir` 与 `--offline-data-dir` 不能同时使用。
@@ -453,8 +461,9 @@ benchmark-results/accuracy/<timestamp-random>/
   summary.csv              # 便于对比的分数表
 ```
 
-`score` 为 0 到 1 的准确率。默认使用原生 `accuracy:mean`；重复多次时计算所有
-回答的平均正确率，不自动变成 pass@k。三个数据集分别报告，不混成一个总分。
+`score` 为 0 到 1 的准确率。GPQA/AIME25 使用原生 `accuracy:mean`，重复多次计算所有回答的平均正确率。
+τ-bench 保留原生 `accuracy:pass_hat_k`、k=1 主指标，并记录 mean、pass^k 和 airline/retail 子域分数；
+pass^k 衡量 k 次都成功的可靠性，不是至少成功一次的 pass@k。任务数与重复后的轨迹数分别审计，三个数据集不混成一个总分。
 `--limit` 运行的 `scope` 标记为 `smoke`，完整运行标记为 `full`。
 
 脚本检查预测记录、重复索引、完成题数和原生评分报告是否一致。
@@ -514,6 +523,7 @@ python -u -m vllm.entrypoints.cli.main serve "$BASELINE_MODEL" \
   --block-size 32 \
   --tokenizer-mode deepseek_v4 \
   --reasoning-parser deepseek_v4 \
+  --enable-auto-tool-choice --tool-call-parser deepseek_v4 \
   --generation-config vllm \
   --seed 0 \
   --compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4],"max_cudagraph_capture_size":4,"cudagraph_num_of_warmups":1}' \
@@ -566,13 +576,13 @@ curl -fsS --max-time 180 http://127.0.0.1:8004/v1/chat/completions \
 
 ### 一键评测官方 baseline（离线数据）
 
-No-thinking 完整评测，三个数据集统一使用 temperature=1、131072（128K）输出上限：
+No-thinking 完整评测，GPQA Diamond / AIME25 使用 temperature=1、131072（128K）输出上限：
 
 ```bash
 python tools/tests/run_evalscope_accuracy.py baseline \
   --base-url http://127.0.0.1:8004 \
   --model baseline \
-  --datasets gpqa aime24 aime25 \
+  --datasets gpqa aime25 \
   --offline-data-dir /mnt/share/g00872988/vq2a8-eval-data \
   --no-thinking \
   --temperature 1 --top-p 1 --seed 0 --repeats 1 \
@@ -588,7 +598,7 @@ Thinking 完整评测，复用同一个服务，同样使用 temperature=1、131
 python tools/tests/run_evalscope_accuracy.py baseline \
   --base-url http://127.0.0.1:8004 \
   --model baseline \
-  --datasets gpqa aime24 aime25 \
+  --datasets gpqa aime25 \
   --offline-data-dir /mnt/share/g00872988/vq2a8-eval-data \
   --thinking --reasoning-effort high \
   --temperature 1 --top-p 1 --seed 0 --repeats 1 \
@@ -607,6 +617,94 @@ no-thinking 比较两边的 temperature=1 / 131072 预算结果，thinking 比�
 先检查截断、空回答和请求错误，再比较各数据集分数。
 AIME 每年只有 30 题，一道题约占 3.33 个百分点；小样本波动不能直接归因于量化。
 
+## τ-bench 交互评测
+
+这里使用原版 τ-bench，不是 τ²-bench 或 τ³-bench。airline 有 50 个测试任务，retail 有 115 个；
+一次任务包含多轮对话与工具调用，EvalScope 1.12.0 的适配器最多执行 30 个 agent 步骤。
+`--max-tokens` 是被测模型每次生成的上限，不是整个任务的总预算；`--limit 2` 表示每个子域 2 个任务，合计 4 个。
+
+### 安装任务环境
+
+先完成本页 EvalScope 安装，再在评测客户端安装固定提交的 τ-bench；该包包含任务、规则、数据库和工具代码。
+无需重新下载 GPQA/AIME25 离线包，τ-bench 单独运行也不需要 `--offline-data-dir`。
+
+```bash
+python -m pip install --timeout 120 --retries 5 \
+  -r tools/tests/requirements-evalscope.txt \
+  -r tools/tests/requirements-tau-bench.txt \
+  "numpy==1.26.4" "pyarrow==25.0.1"
+```
+
+内网不能访问 GitHub 时，在联网 Linux 机器将固定版本打成 wheel，复制到内网安装。
+这里的 `--no-deps` 只用于制作 τ-bench 自身 wheel；安装时仍由 pip 解析依赖。全离线环境还需提前准备匹配平台的依赖 wheel。
+
+```bash
+# 联网机器：生成可携带的任务环境包（无需 NPU）
+python -m pip wheel --no-deps -w wheelhouse -r tools/tests/requirements-tau-bench.txt
+
+# 内网：复制 wheelhouse/tau_bench-0.1.0-py3-none-any.whl 后安装
+python -m pip install --timeout 120 --retries 5 \
+  wheelhouse/tau_bench-0.1.0-py3-none-any.whl \
+  -r tools/tests/requirements-evalscope.txt \
+  "numpy==1.26.4" "pyarrow==25.0.1"
+```
+
+### 固定 baseline 模拟用户
+
+两组评测都使用 `/mnt/share/g00872988/DeepSeek-V4-Flash-0731` 的 `baseline` 服务模拟用户，
+默认 `http://127.0.0.1:8004/v1`；通过 `--tau-user-api-url` 和 `--tau-user-model` 可指向另一台机器上的同一服务。
+模拟用户固定 temperature=0、no-thinking、每次最多 4096 token；不继承被测模型的 thinking/temperature/max-tokens。
+两边保持相同 `--seed`、`--timeout` 和 `--tau-user-max-tokens`。
+更换模拟用户会改变对话及分数，这些本地配置的成绩用于项目对比，不能直接等同于论文成绩。
+
+评测 VQ2A8 时，VQ2A8 和 baseline 服务必须同时在线。前面的两个启动示例都用了卡 4–7，不能原样同时运行：
+保留 VQ2A8 在 4–7，将 baseline 启动命令中的 `ASCEND_RT_VISIBLE_DEVICES` 改为另一组可用卡（例如 0–3），
+或将 baseline 部署在另一台机器，并修改模拟用户 API 地址。评测 baseline 时可由同一 baseline 服务兼任两个角色。
+
+被测服务必须启用自动工具调用：前面的 VQ2A8 启动命令新增 `--enable-auto-tool-choice`，
+启动器自动传入 `--tool-call-parser deepseek_v4`；直接 `vllm serve` 的 baseline 命令显式传入这两个选项。
+已经运行的旧服务需要按新参数重启。评测器只连接服务，不会自动重启。
+
+### 先冒烟，再完整运行
+
+以下循环先评测 VQ2A8，再评测 baseline，用户模拟端点始终不变；首次使用并发 1、每个子域 2 个任务。
+若 baseline 部署在远端，将 `USER_API` 改为远端地址。
+
+```bash
+(
+set -euo pipefail
+USER_API=http://127.0.0.1:8004/v1
+for TARGET in vq2a8 baseline; do
+  if [ "$TARGET" = vq2a8 ]; then
+    AGENT_API=http://127.0.0.1:8003/v1
+  else
+    AGENT_API="$USER_API"
+  fi
+  python tools/tests/run_evalscope_accuracy.py "$TARGET" \
+    --api-url "$AGENT_API" --model "$TARGET" \
+    --datasets tau_bench \
+    --tau-user-api-url "$USER_API" --tau-user-model baseline \
+    --tau-user-max-tokens 4096 \
+    --no-thinking --temperature 0 --seed 0 \
+    --max-tokens 8192 --timeout 7200 --concurrency 1 \
+    --limit 2 --repeats 1 \
+    --label tau-bench-fixed-baseline-user-smoke \
+    --result-dir "benchmark-results/accuracy-tau/$TARGET"
+done
+)
+```
+
+完整评测去掉 `--limit 2`，标签改为 `tau-bench-fixed-baseline-user-full`。每次重复共 165 条轨迹；
+需要 pass^k 时，两边一起将 `--repeats 1` 改为相同值（例如 4），同时评估运行耗时。
+如需三项一次执行，可将 `--datasets` 改为 `gpqa aime25 tau_bench` 并补上静态数据的 `--offline-data-dir`；
+被测模型的生成参数会同时用于三项，通常更建议按本页分别运行。
+
+结果的 `run.json` / `summary.json` 保存模拟用户服务模型信息、参数和 τ-bench 任务环境文件 SHA256。
+审计分别检查两个子域的任务覆盖、重复次数、执行状态和原生 pass^k 报告。
+上游适配器可能把异常捕获成 reward=0；本入口额外检查 `metadata.task_result.error`，有此类异常返回失败，
+不会作为有效的低分成绩。正常任务失败的 reward=0 仍是有效成绩，不会被过滤。
+适配器输出的轨迹汇总没有完整 token 用量/每轮停止原因，不能用其 `max_tokens=0` 推断所有交互都未截断；需结合原始轨迹排查。
+
 ## 客户端回归测试
 
 ```bash
@@ -622,6 +720,8 @@ python -m pytest --noconftest -o addopts= -q \
 
 - [固定 EvalScope 版本](https://pypi.org/project/evalscope/1.12.0/)
 - [AIME 适配器](https://github.com/modelscope/evalscope/blob/v1.12.0/evalscope/benchmarks/aime/aime_adapter.py)
+- [τ-bench 适配器](https://github.com/modelscope/evalscope/blob/v1.12.0/evalscope/benchmarks/tau_bench/tau_bench/tau_bench_adapter.py)
+- [固定 τ-bench 任务环境](https://github.com/sierra-research/tau-bench/tree/59a200c6d575d595120f1cb70fea53cef0632f6b)
 - [GPQA 适配器](https://github.com/modelscope/evalscope/blob/v1.12.0/evalscope/benchmarks/gpqa/gpqa_adapter.py)
 - [报告 schema](https://github.com/modelscope/evalscope/blob/v1.12.0/evalscope/report/report.py)
 - [vLLM DeepSeek-V4 tokenizer 选择](https://github.com/vllm-project/vllm/blob/v0.27.1/vllm/config/model.py)
