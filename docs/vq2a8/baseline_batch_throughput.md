@@ -9,7 +9,7 @@ baseline 权重路径为 `/mnt/share/g00872988/DeepSeek-V4-Flash-0731`，在内�
 部署背景见 [Ascend 官方 DeepSeek-V4-Flash 指南](https://docs.vllm.ai/projects/ascend/en/v0.27.1rc1/tutorials/models/DeepSeek-V4-Flash.html)。
 仍需正确安装当前环境的 vLLM、vllm-ascend 和模型所需的 Ascend 原生算子。
 
-本文件提供可复制的启动和吞吐测试脚本；答题精度评测见 [baseline 精度命令](vq2a8_accuracy.md#与原始模型对比)。
+本文件提供可复制的启动和吞吐测试脚本；答题精度评测见 [baseline 精度命令](baseline_accuracy.md)。
 先停止占用同一组四卡的其他服务，再选择 TP4 或 DP4。不要在同一组卡上同时运行两套服务。
 下面使用物理卡 `4,5,6,7`；更换卡号时同步修改启动环境和压测备注。
 

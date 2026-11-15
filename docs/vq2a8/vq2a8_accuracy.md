@@ -10,7 +10,7 @@ Linux 路径按内网实际存放位置调整，启动记录与评测客户端�
 `scale13zero` 仅清零 routed VQ2 `out_dim_scale` 的低 13 位，保留其他权重字节，不进行非 routed BF16→FP8 转换。
 运行时还包含动态 MXFP8 激活量化；scale repack 报告不能替代整模精度评测。
 
-其他指南：[DSpark 精度评测](vq2a8_accuracy_dspark.md) · [NPU CI 回归](vq2a8_npu_ci.md) · [吞吐测试](vq2a8_batch_throughput.md) ·
+其他指南：[baseline 精度评测](baseline_accuracy.md) · [DSpark 精度评测](vq2a8_accuracy_dspark.md) · [NPU CI 回归](vq2a8_npu_ci.md) · [吞吐测试](vq2a8_batch_throughput.md) ·
 [框架接入说明](vq2a8_gs32.md)。
 
 通过已启动服务的 `/v1/chat/completions` 评测模型回答的正确率。
@@ -236,6 +236,7 @@ python -u tools/serve_vq2a8.py \
   --max-num-batched-tokens 8192 \
   --max-num-seqs 64 \
   --memory-fraction 0.9 \
+  --block-size 128 \
   --tokenizer-mode deepseek_v4 \
   --reasoning-parser deepseek_v4 \
   --enable-auto-tool-choice \
@@ -261,7 +262,7 @@ MRV1 仍只支持 B1 decode 图，切换至 MRV1 时还需将 `--max-num-seqs` �
 因此会看到两轮图捕获；`GS32 decode graph/metadata reserve` 日志给出实际预留值，不是固定 16 GiB。
 这一额外测量仅用于普通无编译 FULL decode 路径，不覆盖 DSpark/MTP、PD、LoRA、上下文并行或 DSA overlap。
 `test.md` 中的捕获 OOM 重测命令见 [1.md](1.md#当前重跑-b64-自动-kv-精度服务)。
-下方 baseline 精度服务也使用 `0.9` 自动预算，但不执行 GS32 专用的额外图测量。评测客户端不分配 KV，调整此参数需要重启服务。
+[baseline 精度服务](baseline_accuracy.md)也使用 `0.9` 自动预算，但不执行 GS32 专用的额外图测量。评测客户端不分配 KV，调整此参数需要重启服务。
 B64 是活动序列上限，不保证 64 条请求都能同时占满 256K 上下文；实际并发受 KV 容量和调度限制。
 `--tokenizer-mode deepseek_v4` 显式选择模型的消息编码方式；`--reasoning-parser deepseek_v4`
 将思考与最终回答拆开，供评测记录和答案评分使用。parser 本身不强制开启思考，模式仍由每次请求决定。
@@ -273,7 +274,7 @@ B64 是活动序列上限，不保证 64 条请求都能同时占满 256K 上下
 
 生产入口仅保留完整 FFN。需要检查 eager/graph 差异时，在上述启动命令添加 `--enforce-eager`，
 重建服务记录并保持其余评测参数一致。独立数值 oracle 仅用于 [NPU 回归](vq2a8_npu_ci.md)，不作为服务后端。
-后文可选的官方 baseline 仍是独立模型服务；同一组卡上的服务依次启动。
+[baseline](baseline_accuracy.md) 使用独立模型服务；同一组卡上的服务依次启动。
 
 终端 B 等待服务就绪并检查名称：
 
@@ -296,7 +297,7 @@ curl -fsS http://127.0.0.1:8003/v1/models
 | `--max-tokens` | 评测客户端 | `131072`（128K） | thinking/no-thinking 均使用此生成上限；thinking 时包括思考和最终回答，遇到正常结束可提前停止 |
 | `--temperature` | 评测客户端 | `1` | 使用随机采样；固定 seed 也不保证跨硬件、并行配置完全一致 |
 | `--top-p` | 评测客户端 | `1` | 不通过 top-p 截断候选概率质量；与 temperature=1 配合使用 |
-| `--seed` / `--repeats` | 评测客户端 | `0` / `20` | 固定随机种子、每题 20 次，与此前完整精度评测口径一致 |
+| `--seed` / `--repeats` | 评测客户端 | `0` / `10` | 固定随机种子、每题 10 次，baseline、普通 VQ2A8 和 DSpark 统一 |
 | `--concurrency` | 评测客户端 | `64` | 全局最多 64 个在途请求，匹配 VQ2A8 服务的 B64 配置 |
 | `--timeout` | 评测客户端 | `7200` | 每个请求的超时秒数，为长输出留出生成时间 |
 
@@ -321,7 +322,7 @@ thinking/no-thinking 示例均预留 131072 输出，输入可用空间为 13107
 请先复制完整数据目录，保留其中的 `manifest.json` 和 `datasets/`；其他部署路径需同步修改 `--offline-data-dir`。
 脚本会校验离线数据后再评测；数据缺失或校验失败时直接报错，不会回退到联网下载。
 首次接入可先使用下方的 `--limit 4` 示例检查返回内容、评分和截断情况，再运行完整评测。
-完整命令按每题 20 次运行：GPQA Diamond 共 3960 条，AIME25 共 600 条；τ-bench 使用后面的独立命令。
+完整命令按每题 10 次运行：GPQA Diamond 共 1980 条，AIME25 共 300 条；τ-bench 使用后面的独立命令。
 
 ```bash
 # Thinking：GPQA Diamond / AIME25 完整评测
@@ -334,10 +335,10 @@ python tools/tests/run_vq2a8_accuracy_suite.py \
   --datasets gpqa aime25 \
   --offline-data-dir /mnt/share/g00872988/vq2a8-eval-data \
   --thinking --reasoning-effort high \
-  --temperature 1 --top-p 1 --seed 0 --repeats 20 \
+  --temperature 1 --top-p 1 --seed 0 --repeats 10 \
   --concurrency 64 \
   --max-tokens 131072 --timeout 7200 \
-  --label noperm-mixed-nonrouted-fp8-native-full-ffn-mrv2-tp4-dp1-ep4-b64-c64-thinking-high-t1-r20-o131072 \
+  --label noperm-mixed-nonrouted-fp8-native-full-ffn-mrv2-tp4-dp1-ep4-b64-c64-thinking-high-t1-r10-o131072 \
   --result-dir benchmark-results/accuracy
 
 # No thinking：复用同一个服务，每题输出上限同样为 131072
@@ -350,16 +351,16 @@ python tools/tests/run_vq2a8_accuracy_suite.py \
   --datasets gpqa aime25 \
   --offline-data-dir /mnt/share/g00872988/vq2a8-eval-data \
   --no-thinking \
-  --temperature 1 --top-p 1 --seed 0 --repeats 20 \
+  --temperature 1 --top-p 1 --seed 0 --repeats 10 \
   --concurrency 64 \
   --max-tokens 131072 --timeout 7200 \
-  --label noperm-mixed-nonrouted-fp8-native-full-ffn-mrv2-tp4-dp1-ep4-b64-c64-no-thinking-t1-r20-o131072 \
+  --label noperm-mixed-nonrouted-fp8-native-full-ffn-mrv2-tp4-dp1-ep4-b64-c64-no-thinking-t1-r10-o131072 \
   --result-dir benchmark-results/accuracy
 
 # 只运行 AIME25；--limit 4 明确标记为 smoke，不能作为完整成绩
 python tools/tests/run_vq2a8_accuracy_suite.py \
   --base-url http://127.0.0.1:8003 --model vq2a8 \
-  --datasets aime25 --thinking --limit 4 --concurrency 4 --repeats 1 \
+  --datasets aime25 --thinking --limit 4 --concurrency 4 --repeats 10 \
   --offline-data-dir /mnt/share/g00872988/vq2a8-eval-data \
   --temperature 1 --top-p 1 --max-tokens 131072 --timeout 7200
 
@@ -367,7 +368,7 @@ python tools/tests/run_vq2a8_accuracy_suite.py \
 python tools/tests/run_vq2a8_accuracy_suite.py \
   --base-url http://127.0.0.1:8003 --model vq2a8 \
   --offline-data-dir /mnt/share/g00872988/vq2a8-eval-data \
-  --temperature 1 --top-p 1 --seed 0 --repeats 20 --max-tokens 131072 --timeout 7200 \
+  --temperature 1 --top-p 1 --seed 0 --repeats 10 --max-tokens 131072 --timeout 7200 \
   --datasets gpqa aime25 --no-thinking --concurrency 64 --dry-run
 ```
 
@@ -376,17 +377,16 @@ python tools/tests/run_vq2a8_accuracy_suite.py \
 终端 A 的变量不会自动传入终端 B；单独运行 thinking 或 no-thinking 时，须连同上面的 `SERVE_DIR` 和 `test` 两行一起复制。
 `/service-runtime.json` 报错表示变量为空。目录定位或文件检查失败时，`&&` 会阻止启动评测。
 若使用旧版 `1.md` 启动而没有创建链接，手动将 `SERVE_DIR` 设置为当轮服务日志中的 `auto-kv-b64-时间戳` 目录，
-检查其中的 `service-runtime.json` 后执行评测；不要选取其他服务的记录。修改 `--repeats` 时，也同步修改标签中的 `r20`。
+检查其中的 `service-runtime.json` 后执行评测；不要选取其他服务的记录。修改 `--repeats` 时，也同步修改标签中的 `r10`。
 `--runtime-record` 校验服务的模型 root 与启动记录一致，并将服务版本、模型配置/index SHA256、
 算子 schema、制品 hash 和启动配置保存在 `summary.json`，原始记录也复制到结果目录。
 启动身份不能证明内核实时执行；无启动记录时仍允许旧命令，但对应身份字段会为空。
-baseline 可传 `--model-path /mnt/share/g00872988/DeepSeek-V4-Flash-0731` 校验模型路径。
 `--server-revision` 若与启动记录冲突会直接报错。
 Python 和 Shell 入口都会自动把 EvalScope 子进程的完整 stdout/stderr 合并保存到本次结果目录的
 `evalscope.log`，并实时镜像到终端，无需额外使用 `tee`。启动时会打印日志绝对路径，
 `run.json` 的 `log` 字段也记录该路径。子进程使用 Python 无缓冲输出；连续 15 秒没有新输出时，
 终端显示 `PROBE_WAIT=evalscope` 等待提示。该提示表示进程仍未退出，不代表题目已完成。
-本文 VQ2A8 完整评测显式使用 `--concurrency 64`；4 题 smoke 使用并发 4、每题 1 次。
+本文 VQ2A8 完整评测显式使用 `--concurrency 64`；4 题 smoke 使用并发 4、每题 10 次，共 40 条回答。
 脚本默认并发仍为 4，完整评测需保留命令中的显式参数。
 客户端并发只表示同时在途请求数，实际 decode batch 由调度器和 KV 容量决定，
 不保证每步达到 B64；超过活动序列上限或 KV 容量的请求会等待调度。
@@ -440,10 +440,10 @@ python tools/tests/run_vq2a8_accuracy_suite.py \
   --datasets gpqa aime25 \
   --offline-data-dir /mnt/share/g00872988/vq2a8-eval-data \
   --thinking --reasoning-effort high \
-  --temperature 1 --top-p 1 --seed 0 --repeats 20 \
+  --temperature 1 --top-p 1 --seed 0 --repeats 10 \
   --max-tokens 131072 --timeout 7200 \
   --concurrency 64 \
-  --label noperm-mixed-nonrouted-fp8-native-full-ffn-mrv2-tp4-dp1-ep4-b64-c64-thinking-high-t1-r20-o131072 \
+  --label noperm-mixed-nonrouted-fp8-native-full-ffn-mrv2-tp4-dp1-ep4-b64-c64-thinking-high-t1-r10-o131072 \
   --result-dir benchmark-results/accuracy
 ```
 
@@ -497,140 +497,9 @@ Linux 上会清理本次 EvalScope 子进程组及其工作进程，保留退出
 
 ## 与原始模型对比
 
-这里的 baseline 是已经下载到本地的 **官方 `DeepSeek-V4-Flash-0731` checkpoint**。
-官方 Ascend 950DT 部署使用 Attention MXFP8、MoE MXFP4/W4A8 路径，不能标记为 BF16 baseline。
-原始权重直接由 vLLM 加载；不使用 VQ2A8 启动器、GS32 构建产物或 `--quantization ascend`。
-部署依据见 [DeepSeek-V4-Flash 官方指南](https://docs.vllm.ai/projects/ascend/en/v0.27.1rc1/tutorials/models/DeepSeek-V4-Flash.html)。
-
-### 启动官方 baseline 服务
-
-下面使用 **物理卡 4、5、6、7，MRV2、DP4、TP1、EP、B4 decode 图**，端口 `8004`，服务名 `baseline`。
-四卡方案沿用仓库中 Ascend 950DT 的部署拓扑，不代表模型的理论最少卡数。
-这与前面的 VQ2A8 TP4/EP4、DP1 拓扑不同，两者不能直接作为相同配置的性能对比。
-本节保留官方模型的 B4/C4、每题 1 次示例；若与上文 VQ2A8 B64/C64、每题 20 次结果对照，
-应先对齐重复次数和并发条件，并分别记录服务拓扑。
-请先停止占用这些卡的其他服务，再在终端 A 执行；`BASELINE_MODEL` 改成官方权重的实际目录：
-
-```bash
-export BASELINE_MODEL=/mnt/share/g00872988/DeepSeek-V4-Flash-0731
-mkdir -p benchmark-results/accuracy-baseline
-set -o pipefail
-
-ASCEND_RT_VISIBLE_DEVICES=4,5,6,7 VLLM_USE_V2_MODEL_RUNNER=1 \
-VLLM_WORKER_MULTIPROC_METHOD=spawn OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
-OMP_PROC_BIND=false HCCL_BUFFSIZE=1024 \
-PYTORCH_NPU_ALLOC_CONF=expandable_segments:True \
-python -u -m vllm.entrypoints.cli.main serve "$BASELINE_MODEL" \
-  --served-model-name baseline \
-  --host 127.0.0.1 --port 8004 \
-  --dtype auto \
-  --tensor-parallel-size 1 \
-  --data-parallel-size 4 \
-  --enable-expert-parallel \
-  --api-server-count 1 \
-  --max-model-len 262144 \
-  --max-num-batched-tokens 8192 \
-  --max-num-seqs 4 \
-  --gpu-memory-utilization 0.9 \
-  --enable-chunked-prefill \
-  --no-enable-prefix-caching \
-  --no-async-scheduling \
-  --block-size 32 \
-  --tokenizer-mode deepseek_v4 \
-  --reasoning-parser deepseek_v4 \
-  --enable-auto-tool-choice --tool-call-parser deepseek_v4 \
-  --generation-config vllm \
-  --seed 0 \
-  --compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4],"max_cudagraph_capture_size":4,"cudagraph_num_of_warmups":1}' \
-  --additional-config '{"ascend_compilation_config":{"enable_npugraph_ex":false},"enable_cpu_binding":true,"multistream_overlap_shared_expert":true}' \
-  2>&1 | tee benchmark-results/accuracy-baseline/serve-official-0731-mrv2-dp4-b4-compile0.log
-```
-
-该命令采用普通解码，不开启 DSpark/MTP。`mode=0` 关闭 torch.compile，显式关闭 `npugraph_ex`；
-`FULL_DECODE_ONLY` 保留 `[1,2,4]` decode ACL 图捕获和回放，prefill 分块执行。
-仅设置 `FULL_DECODE_ONLY` 不会自动关闭编译优化，两项需要分别配置。
-`--max-num-seqs 4` 是每个 DP rank 的活动序列上限，DP4 合计上限为 16；
-下面客户端以全局并发 `4` 评测，不是每个 DP rank 各发送 4 个请求。
-与 VQ2A8 示例保持相同的 262144 总上下文、8192 prefill chunk、tokenizer 和 reasoning parser。
-baseline 使用自动内存规划，启动日志中的 KV cache 容量检查必须通过；本命令尚未在目标 NPU 上验证。
-temperature、输出预算和思考模式由下方客户端请求指定，切换数据集或思考模式不需要重启服务。
-
-在终端 B 确认服务就绪，`/v1/models` 应返回 `baseline`，再验证一次真实生成请求：
-
-```bash
-curl -fsS http://127.0.0.1:8004/health
-curl -fsS http://127.0.0.1:8004/v1/models
-curl -fsS --max-time 180 http://127.0.0.1:8004/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"baseline","messages":[{"role":"user","content":"Reply with OK."}],"temperature":0,"max_tokens":32,"chat_template_kwargs":{"thinking":false,"reasoning_effort":"none"}}'
-```
-
-生成请求应成功并返回非空回答；只有 `/health` 成功不足以证明推理正常。
-
-### 启动 profiling 的 HC 形状错误
-
-若启动栈包含 `profile_run`、`aot_autograd`、`npugraph_ex`，并报错
-`The residual.shape[1] should be sequence, actual residual.shape[1] is 8192, sequence is 1`，
-说明 `npu_hc_post` 收到的主分支与残差分支 token 维不一致。
-这里的 `sequence` 是算子输入 `x.size(1)`，不是服务参数 `max-num-seqs`。
-该日志本身不能确定哪个上游算子或编译环节产生了错误形状。
-
-上面的启动配置通过 `mode=0` 和 `enable_npugraph_ex=false` 隔离本次报错的编译路径，
-保留上下文、chunk、并行拓扑和原始权重。此配置已完成源码核对，尚待目标 NPU 启动及真实请求验证；
-不能将它视为编译后端根因已修复的证据。仅修改启动参数，无需重新编译 GS32 算子。
-
-如果仍然失败，可将整项 `--compilation-config` 替换为下面两项，其他参数保持不变，进行全 eager 对照：
-
-```bash
---enforce-eager \
---compilation-config '{"mode":0,"cudagraph_mode":"NONE"}'
-```
-
-全 eager 对照同时关闭 decode 图，结果应单独记录，不能与 decode 图服务混作同配置性能数据。
-若 `mode=0` 后仍在 `npu_hc_post` 报相同形状错误，需要继续定位实际前向张量，不能仅归因于编译优化。
-
-### 一键评测官方 baseline（离线数据）
-
-No-thinking 完整评测，GPQA Diamond / AIME25 使用 temperature=1、131072（128K）输出上限：
-
-```bash
-python tools/tests/run_evalscope_accuracy.py baseline \
-  --base-url http://127.0.0.1:8004 \
-  --model baseline \
-  --datasets gpqa aime25 \
-  --offline-data-dir /mnt/share/g00872988/vq2a8-eval-data \
-  --no-thinking \
-  --temperature 1 --top-p 1 --seed 0 --repeats 1 \
-  --max-tokens 131072 --timeout 7200 \
-  --concurrency 4 \
-  --label official-0731-mrv2-dp4-b4-c4-compile0-no-thinking-t1-o131072 \
-  --result-dir benchmark-results/accuracy-baseline
-```
-
-Thinking 完整评测，复用同一个服务，同样使用 temperature=1、131072（128K）输出上限：
-
-```bash
-python tools/tests/run_evalscope_accuracy.py baseline \
-  --base-url http://127.0.0.1:8004 \
-  --model baseline \
-  --datasets gpqa aime25 \
-  --offline-data-dir /mnt/share/g00872988/vq2a8-eval-data \
-  --thinking --reasoning-effort high \
-  --temperature 1 --top-p 1 --seed 0 --repeats 1 \
-  --max-tokens 131072 --timeout 7200 \
-  --concurrency 4 \
-  --label official-0731-mrv2-dp4-b4-c4-compile0-thinking-high-t1-o131072 \
-  --result-dir benchmark-results/accuracy-baseline
-```
-
-也可以使用 `bash tools/tests/run_baseline_evalscope_accuracy.sh`，其余参数相同。
-两个入口都会实时打印 EvalScope 输出并保存日志；每次运行单独创建结果目录，不覆盖已有评测。
-首次检查可追加 `--limit 4`；正式评测移除该选项。离线包缺失或校验失败会报错，不会自动联网下载。
-
-两边使用相同数据包、提示模板、思考配置、采样参数、输出预算和重复次数。
-no-thinking 比较两边的 temperature=1 / 131072 预算结果，thinking 比较两边的 high / temperature=1 / 131072 预算结果。
-先检查截断、空回答和请求错误，再比较各数据集分数。
-AIME 每年只有 30 题，一道题约占 3.33 个百分点；小样本波动不能直接归因于量化。
+原始模型的启动、GPQA/AIME25 和 τ-bench 测评命令已独立到 [baseline 精度评测](baseline_accuracy.md)。
+两边完整 GPQA/AIME25 命令统一为 TP4/EP4、DP1、B64、并发 64、每题 10 次，
+并对齐数据包、思考模式、采样参数、输出预算、超时和服务图桶。模型本身的量化格式及实际 KV 容量分别记录。
 
 ## τ-bench 交互评测
 
@@ -672,7 +541,7 @@ python -m pip install --timeout 120 --retries 5 \
 两边保持相同 `--seed`、`--timeout` 和 `--tau-user-max-tokens`。
 更换模拟用户会改变对话及分数，这些本地配置的成绩用于项目对比，不能直接等同于论文成绩。
 
-评测 VQ2A8 时，VQ2A8 和 baseline 服务必须同时在线。前面的两个启动示例都用了卡 4–7，不能原样同时运行：
+评测 VQ2A8 时，VQ2A8 和 baseline 服务必须同时在线。本页与 [baseline 文档](baseline_accuracy.md)的启动示例都用了卡 4–7，不能原样同时运行：
 保留 VQ2A8 在 4–7，将 baseline 启动命令中的 `ASCEND_RT_VISIBLE_DEVICES` 改为另一组可用卡（例如 0–3），
 或将 baseline 部署在另一台机器，并修改模拟用户 API 地址。评测 baseline 时可由同一 baseline 服务兼任两个角色。
 
@@ -682,35 +551,29 @@ python -m pip install --timeout 120 --retries 5 \
 
 ### 先冒烟，再完整运行
 
-以下循环先评测 VQ2A8，再评测 baseline，用户模拟端点始终不变；首次使用并发 1、每个子域 2 个任务。
+以下命令只评测 VQ2A8，首次使用并发 1、每个子域 2 个任务、重复 10 次，共 40 条轨迹。
+baseline 对照命令见 [baseline τ-bench 评测](baseline_accuracy.md#τ-bench-交互评测)，两边用户模拟端点始终不变。
 若 baseline 部署在远端，将 `USER_API` 改为远端地址。
 
 ```bash
 (
 set -euo pipefail
 USER_API=http://127.0.0.1:8004/v1
-for TARGET in vq2a8 baseline; do
-  if [ "$TARGET" = vq2a8 ]; then
-    AGENT_API=http://127.0.0.1:8003/v1
-  else
-    AGENT_API="$USER_API"
-  fi
-  python tools/tests/run_evalscope_accuracy.py "$TARGET" \
-    --api-url "$AGENT_API" --model "$TARGET" \
-    --datasets tau_bench \
-    --tau-user-api-url "$USER_API" --tau-user-model baseline \
-    --tau-user-max-tokens 4096 \
-    --no-thinking --temperature 0 --seed 0 \
-    --max-tokens 8192 --timeout 7200 --concurrency 1 \
-    --limit 2 --repeats 1 \
-    --label tau-bench-fixed-baseline-user-smoke \
-    --result-dir "benchmark-results/accuracy-tau/$TARGET"
-done
+python tools/tests/run_evalscope_accuracy.py vq2a8 \
+  --api-url http://127.0.0.1:8003/v1 --model vq2a8 \
+  --datasets tau_bench \
+  --tau-user-api-url "$USER_API" --tau-user-model baseline \
+  --tau-user-max-tokens 4096 \
+  --no-thinking --temperature 0 --seed 0 \
+  --max-tokens 8192 --timeout 7200 --concurrency 1 \
+  --limit 2 --repeats 10 \
+  --label tau-bench-fixed-baseline-user-smoke-r10 \
+  --result-dir benchmark-results/accuracy-tau/vq2a8
 )
 ```
 
-完整评测去掉 `--limit 2`，标签改为 `tau-bench-fixed-baseline-user-full`。每次重复共 165 条轨迹；
-需要 pass^k 时，两边一起将 `--repeats 1` 改为相同值（例如 4），同时评估运行耗时。
+完整评测去掉 `--limit 2`，标签改为 `tau-bench-fixed-baseline-user-full-r10`。每次重复共 165 条轨迹，重复 10 次共 1650 条。
+比较 pass^k 可靠性时，两边保持相同重复次数；修改 `--repeats` 时同步修改标签。
 如需三项一次执行，可将 `--datasets` 改为 `gpqa aime25 tau_bench` 并补上静态数据的 `--offline-data-dir`；
 被测模型的生成参数会同时用于三项，通常更建议按本页分别运行。
 

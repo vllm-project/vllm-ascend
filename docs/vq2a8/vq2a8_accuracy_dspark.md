@@ -9,8 +9,8 @@ DSpark 在服务端启用，精度客户端仍调用 `/v1/chat/completions`；�
 
 | 数据集 | 完整任务数 | 本文完整评测 |
 | --- | ---: | --- |
-| GPQA Diamond | 198 | thinking / no-thinking 各每题 20 次，共 3960 条回答/模式 |
-| AIME25 | 30 | thinking / no-thinking 各每题 20 次，共 600 条回答/模式 |
+| GPQA Diamond | 198 | thinking / no-thinking 各每题 10 次，共 1980 条回答/模式 |
+| AIME25 | 30 | thinking / no-thinking 各每题 10 次，共 300 条回答/模式 |
 | 原版 τ-bench | airline 50、retail 115 | 单独评测，每次重复共 165 条多轮轨迹，固定 baseline 模拟用户 |
 
 结果统一放入 `benchmark-results/accuracy-dspark/`，与普通精度文档的结果分开保存。
@@ -117,19 +117,19 @@ python tools/tests/run_vq2a8_accuracy_suite.py \
   --datasets gpqa aime25 \
   --offline-data-dir /mnt/share/g00872988/vq2a8-eval-data \
   --thinking --reasoning-effort high \
-  --temperature 1 --top-p 1 --seed 0 --repeats 1 \
+  --temperature 1 --top-p 1 --seed 0 --repeats 10 \
   --limit 4 --concurrency 4 --max-tokens 131072 --timeout 7200 \
-  --label "${VARIANT}-tp4-ep4-b64-c4-thinking-high-smoke" \
+  --label "${VARIANT}-tp4-ep4-b64-c4-thinking-high-smoke-r10" \
   --result-dir "benchmark-results/accuracy-dspark/${VARIANT}/smoke"
 )
 ```
 
-`--limit 4` 表示每个数据集 4 题，共 8 条回答，只用于检查服务、回答及评分链路。
+`--limit 4` 表示每个数据集 4 题，每题重复 10 次，共 80 条回答，只用于检查服务、回答及评分链路。
 确认没有请求错误、上下文超限，再执行完整评测。输出截断和空答案会计入评分分母，需单独查看统计。
 
 ## 3. GPQA Diamond / AIME25 完整评测
 
-与普通解码精度文档保持相同参数：temperature=1、top-p=1、seed=0、每题 20 次、并发 64、每次最多 131072 输出 token。
+与普通解码精度文档保持相同参数：temperature=1、top-p=1、seed=0、每题 10 次、并发 64、每次最多 131072 输出 token。
 以下循环依次运行 thinking-high 和 no-thinking，复用同一服务，无需切换服务参数。
 
 ```bash
@@ -151,9 +151,9 @@ for MODE in thinking-high no-thinking; do
     --datasets gpqa aime25 \
     --offline-data-dir /mnt/share/g00872988/vq2a8-eval-data \
     "${THINK_ARGS[@]}" \
-    --temperature 1 --top-p 1 --seed 0 --repeats 20 \
+    --temperature 1 --top-p 1 --seed 0 --repeats 10 \
     --concurrency 64 --max-tokens 131072 --timeout 7200 \
-    --label "${VARIANT}-tp4-ep4-b64-c64-${MODE}-t1-r20-o131072" \
+    --label "${VARIANT}-tp4-ep4-b64-c64-${MODE}-t1-r10-o131072" \
     --result-dir "benchmark-results/accuracy-dspark/${VARIANT}/${MODE}"
 done
 )
@@ -171,7 +171,7 @@ done
 默认用户端点为 `http://127.0.0.1:8004/v1`；开启/关闭 DSpark 对照时保持该服务、参数和版本一致。
 这是另一项服务，与 DSpark 内部加载的草稿不是同一角色；仅有草稿权重不会提供用户模拟 API。
 
-若 baseline 尚未启动，使用[原始模型服务命令](vq2a8_accuracy.md#与原始模型对比)，
+若 baseline 尚未启动，使用[原始模型服务命令](baseline_accuracy.md)，
 将物理卡从 `4,5,6,7` 改为另一组空闲卡，例如 `0,1,2,3`，或部署在另一台服务器。
 τ-bench 需要两个服务同时在线；远端部署时修改下面的 `USER_API`。
 本页被测服务已启用自动工具调用，baseline 也需保留原文中的工具调用 parser 设置。
@@ -184,7 +184,7 @@ done
 set -euo pipefail
 VARIANT=dspark
 SCOPE=smoke
-REPEATS=1
+REPEATS=10
 USER_API=http://127.0.0.1:8004/v1
 SERVE_DIR=$(readlink -e "$PWD/benchmark-results/accuracy-dspark/current-${VARIANT}-8003")
 test -s "$SERVE_DIR/service-runtime.json"
@@ -210,8 +210,8 @@ python tools/tests/run_vq2a8_accuracy_suite.py \
 )
 ```
 
-先用 `SCOPE=smoke`，airline / retail 各 2 个任务，共 4 条轨迹；成功后改为 `SCOPE=full` 重跑。
-完整运行每次重复包含 165 条轨迹；需要多次可靠性评估时，两组一起将 `REPEATS=1` 改为相同值，例如 `4`。
+先用 `SCOPE=smoke`，airline / retail 各 2 个任务，重复 10 次共 40 条轨迹；成功后改为 `SCOPE=full` 重跑。
+完整运行每次重复包含 165 条轨迹，重复 10 次共 1650 条。比较可靠性时，两组保持相同 `REPEATS`。
 用户模拟服务、参数及任务环境 SHA256 会记录在评测产物中。评分由任务环境规则完成，不由用户模拟模型裁判。
 
 ## 5. 结果与对照
@@ -231,6 +231,6 @@ python tools/tests/run_vq2a8_accuracy_suite.py \
 两组结果分别位于 `accuracy-dspark/dspark/` 和 `accuracy-dspark/ordinary/`；实际自动规划 KV 容量可能因草稿占用而不同，随日志保留。
 temperature=1 的随机评测不以逐 token 相同作为通过条件，应在相同采样和重复次数下比较分数与异常情况。
 
-与原始 `0731` 主模型比较时，复用[原始模型精度入口](vq2a8_accuracy.md#与原始模型对比)，同步对齐数据、思考模式、
-temperature、输出预算、重复次数和并发；原文 baseline 示例的 repeats=1、concurrency=4 需要按本轮条件调整。
+与原始 `0731` 主模型比较时，复用[原始模型精度入口](baseline_accuracy.md)，同步对齐数据、思考模式、
+temperature、输出预算、重复次数和并发；baseline 完整评测现为 repeats=10、concurrency=64，修改本页参数时对照组也需同步修改。
 原始模型、同一 VQ2A8 模型的普通解码、VQ2A8 + DSpark 是三种配置，结果标签应分别保留。

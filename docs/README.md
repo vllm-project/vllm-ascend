@@ -11,6 +11,7 @@ VQ2A8 相关说明统一放在 [vq2a8/](vq2a8/) 目录：
 - [NPU CI 回归](vq2a8/vq2a8_npu_ci.md)
 - [VQ2A8 1/2/4/8 卡吞吐测试](vq2a8/vq2a8_batch_throughput.md)
 - [精度评测](vq2a8/vq2a8_accuracy.md)
+- [原始模型 baseline 精度评测](vq2a8/baseline_accuracy.md)
 - [混合专家权重导出规范](vq2a8/vq2_mixed_gs32_export_spec_20261112.md)
 
 ## Build the docs
