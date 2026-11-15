@@ -1627,6 +1627,20 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_fused_sparse_attention_overla
     return {output, at::empty_symint(c10::SymDimVector{0}, stats), at::empty_symint(c10::SymDimVector{0}, stats)};
 }
 
+// TopKPerRow: the caller pre-allocates `indices` and the kernel only writes
+// into it, so the meta path has no shape/dtype inference to do.
+void top_k_per_row_prefill_meta(
+    const at::Tensor&, const at::Tensor&, const at::Tensor&, at::Tensor&,
+    int64_t, int64_t, int64_t, int64_t)
+{
+}
+
+void top_k_per_row_decode_meta(
+    const at::Tensor&, int64_t, const at::Tensor&, at::Tensor&,
+    int64_t, int64_t, int64_t, int64_t)
+{
+}
+
 void npu_indexer_region_score_ids_out_meta(
     const at::Tensor &query, const at::Tensor &weights, const at::Tensor &keySummary,
     const at::Tensor &actualKvLengths, const at::Tensor &blockTable, const at::Tensor &cuSeqLens,
@@ -1770,6 +1784,9 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("fused_transpose_gated_rmsnorm", &vllm_ascend::fusedTransposeGatedRmsnormMeta);
     ops.impl("fused_transpose_gated_rmsnorm.out", &vllm_ascend::fusedTransposeGatedRmsnormOutMeta);
     ops.impl("mega_post_sfa_gate", &vllm_ascend::megaPostSfaGateMeta);
+    // TopKPerRow
+    ops.impl("top_k_per_row_prefill", &vllm_ascend::meta::top_k_per_row_prefill_meta);
+    ops.impl("top_k_per_row_decode", &vllm_ascend::meta::top_k_per_row_decode_meta);
     // transpose_kv_cache_by_block
     ops.impl("transpose_kv_cache_by_block", &vllm_ascend::meta::transpose_kv_cache_by_block_meta);
     ops.impl("moe_gating_top_k_hash", &vllm_ascend::meta::moe_gating_top_k_hash_meta);
