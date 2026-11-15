@@ -136,6 +136,71 @@ pip 25.2 才默认启用下载续传；本节用独立下载避免必须先升�
 或从可联网机器传入已校验的 wheel。传入后执行本节的安装块，会在内网服务器再次校验。
 上述流程仅处理 PyArrow 文件传输；其他 EvalScope 依赖仍需可用的包源或相应离线安装包。
 
+### PyArrow 已安装，但下载 LiteLLM 时发生 SSL 错误
+
+若日志显示 PyArrow 已安装，而 `litellm-1.109.1` 在 `29.0/40.4 MB` 处出现
+`ssl.SSLError: [SYS] unknown error`，本次失败是 LiteLLM wheel 的 HTTPS 读取中断。
+日志尚未报告依赖解析冲突或编译错误；root 用户警告也不是中断原因。
+`set -e` 会在 pip 返回失败后退出，因此后面的导入检查和 `pip check` 尚未执行。
+
+无需重装 PyArrow。下面下载本次失败的 Linux aarch64 wheel，按
+[PyPI 1.109.1 元数据](https://pypi.org/pypi/litellm/1.109.1/json)校验，再与 EvalScope 一起解析依赖安装。
+本地 wheel 显式固定本轮 LiteLLM 版本；这不是跳过依赖的 `--no-deps` 安装。
+如果官方地址不可达，可将 `BASE_URL` 的域名改为 `repo.huaweicloud.com/repository/pypi`，保留 `/packages/...` 路径和 SHA256；
+也可在联网机器下载校验后，将完整 wheel 传入同名 `wheelhouse/` 路径，再执行此块。
+
+```bash
+(
+set -euo pipefail
+mkdir -p wheelhouse
+WHEEL=wheelhouse/litellm-1.109.1-cp310-abi3-manylinux_2_28_aarch64.whl
+BASE_URL=https://files.pythonhosted.org/packages/af/20/d305f1243712131a79c7f069cdaad8be9f5a3746f09440576933ec55b6a9
+SHA256=1dcf31166d385e6eaaef7f5840ba88c4eac319d1aa2d3ec2787de981e07fcf11
+
+if [ ! -f "$WHEEL" ] || ! printf '%s  %s\n' "$SHA256" "$WHEEL" | sha256sum --check --status; then
+  for attempt in {1..10}; do
+    if curl --fail --location --continue-at - --connect-timeout 30 \
+      --speed-limit 1024 --speed-time 120 \
+      --output "${WHEEL}.part" "${BASE_URL}/${WHEEL##*/}"; then
+      break
+    fi
+    echo "下载中断（第 ${attempt} 次），保留 .part 文件以便续传。" >&2
+    sleep 3
+  done
+  printf '%s  %s\n' "$SHA256" "${WHEEL}.part" | sha256sum --check
+  mv -- "${WHEEL}.part" "$WHEEL"
+fi
+printf '%s  %s\n' "$SHA256" "$WHEEL" | sha256sum --check
+
+python -m pip install --timeout 120 --retries 5 \
+  -r tools/tests/requirements-evalscope.txt \
+  "numpy==1.26.4" "pyarrow==25.0.1" "$WHEEL"
+
+python - <<'PY'
+from importlib.metadata import version
+import numpy
+import pyarrow
+import datasets
+from evalscope.config import TaskConfig
+
+for package in ("evalscope", "numpy", "pyarrow", "datasets", "litellm"):
+    print(f"{package}=={version(package)}")
+PY
+python -m pip check
+)
+```
+
+已完成且校验通过的 wheel 会复用；未完成的 `.part` 可跨命令重跑续传，但无法接续 pip 临时目录中先前的 29 MB。
+若 `.part` 哈希不一致，换一个下载目录重新取得文件，不要改 SHA256 或关闭 TLS 校验。
+其他缺失依赖仍由 pip 下载；如果继续在其他包下载中断，应在同平台联网环境准备完整依赖包后离线安装，
+而不是反复重装已成功的 PyArrow。已安装版本能否满足全部依赖，仍以完整安装和实际导入检查为准。
+
+`--retries` 控制建立连接的重试次数，不等同于所有中途读取异常都能恢复。
+新版 pip 的续传支持有帮助，但不能保证恢复本日志中的 SSL 异常；例如
+[pip 25.3 下载实现](https://github.com/pypa/pip/blob/25.3/src/pip/_internal/network/download.py)
+对读取超时提供恢复处理，并未在该处捕获一般 `SSLError`。因此不将升级 pip 作为本问题的确定修复。
+如果安装和导入均成功、仅最后的 `pip check` 返回非零，应另看具体包冲突；它检查整个环境，和本次 TLS 下载失败是不同问题。
+
 ## 指定 NPU 卡并启动精度评测服务
 
 在终端 A 使用 **物理卡 4、5、6、7，标准完整 FFN、MRV2、TP4/EP4、DP1、B64 decode 图** 启动服务。
