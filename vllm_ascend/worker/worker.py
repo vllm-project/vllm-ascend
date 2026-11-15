@@ -53,6 +53,7 @@ from vllm.distributed.kv_transfer import (
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorHandshakeMetadata
 from vllm.distributed.parallel_state import Handle, get_pp_group, get_tp_group, get_world_group
 from vllm.logger import logger
+from vllm.model_executor.model_loader import get_model_loader
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.gc_utils import freeze_gc_heap
@@ -77,6 +78,7 @@ from vllm.v1.worker.startup_plan import (
     maybe_apply_startup_plan,
     maybe_save_startup_plan,
 )
+from vllm.v1.worker.utils import request_memory
 from vllm.v1.worker.worker_base import CompilationTimes
 from vllm.v1.worker.workspace import init_workspace_manager  # noqa: F401  (re-exported for _310p)
 
@@ -119,6 +121,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.parallel_state import init_ascend_model_parallel
+from vllm_ascend.model_loader.preload.config import require_private_weights
 from vllm_ascend.observability.runtime_guard.hooks import runtime_guard_idle_step
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
@@ -416,6 +419,7 @@ class NPUWorker(GPUWorker):
         return apply_process_metrics_level(level)
 
     def sleep(self, level: int = 1) -> None:
+        require_private_weights(self.load_config, "sleep")
         # Resolve the backend before cleanup or KV unregistration so a bad
         # backend configuration leaves the worker state intact.
         backend = self.sleep_mode_backend
@@ -529,6 +533,7 @@ class NPUWorker(GPUWorker):
             )
 
     def _start_weight_update(self, is_draft: bool = False) -> None:
+        require_private_weights(self.load_config, "start_weight_update")
         self._check_nz_disabled()
         # TODO: remove this local preflight when the pinned vLLM includes
         # vllm-project/vllm#75256 (WeightReloadValidator in the weight-update
@@ -547,6 +552,10 @@ class NPUWorker(GPUWorker):
     def finish_weight_update(self) -> None:
         super().finish_weight_update()
         self._refresh_after_weight_update()
+
+    def update_weights(self, update_info: dict | list[dict]) -> None:
+        require_private_weights(self.load_config, "update_weights")
+        super().update_weights(update_info)
 
     def shutdown(self) -> None:
         model = getattr(getattr(self, "model_runner", None), "model", None)
@@ -698,20 +707,18 @@ class NPUWorker(GPUWorker):
         if get_current_hardware_profile().supports(HardwareCapability.LOCAL_KV_COMM_RESOURCE):
             setup_ascend_local_comm_res(visible_device_index, self.vllm_config.kv_transfer_config)
 
-        # take current memory snapshot
+        # Wait for externally held weights before taking the snapshot, like
+        # upstream GPUWorker. Shared weights consume the utilization budget,
+        # but must not be allocated or charged again by this worker.
+        loader = get_model_loader(self.load_config)
+        query_external_memory = getattr(loader, "get_external_weight_memory", None)
+        external_weight_memory = query_external_memory(self.vllm_config) if query_external_memory is not None else 0
+        self._preload_copy_cache_memory = getattr(loader, "resident_cache_memory", 0)
         self.init_snapshot = MemorySnapshot(device=device)
-        self.requested_memory = self.init_snapshot.total_memory * self._get_gpu_memory_utilization()
-        if self.init_snapshot.free_memory < self.requested_memory:
-            GiB = lambda b: round(b / GiB_bytes, 2)
-            raise ValueError(
-                f"Free memory on device "
-                f"({GiB(self.init_snapshot.free_memory)}/"
-                f"{GiB(self.init_snapshot.total_memory)} GiB) on startup "
-                f"is less than desired GPU memory utilization "
-                f"({self._get_gpu_memory_utilization()}, "
-                f"{GiB(self.requested_memory)} GiB). Decrease GPU memory "
-                f"utilization or reduce GPU memory used by other processes."
-            )
+        if external_weight_memory:
+            self.requested_memory = request_memory(self.init_snapshot, self.cache_config, external_weight_memory)
+        else:
+            self.requested_memory = request_memory(self.init_snapshot, self.cache_config)
 
         if (
             self.parallel_config.data_parallel_size > 1
@@ -1127,6 +1134,17 @@ class NPUWorker(GPUWorker):
             else:
                 with context:
                     self.model_runner.load_model()
+
+        if copy_cache_memory := getattr(self, "_preload_copy_cache_memory", 0):
+            model = self.model_runner.get_model()
+            released = model.__dict__.pop("_ascend_preload_released_cache_bytes", 0)
+            # A producer release is not negative engine overhead. Rebase
+            # only the cache known to exist at startup and actually freed;
+            # a failed release or disk fallback must not receive this credit.
+            correction = min(copy_cache_memory, released)
+            self.init_snapshot.free_memory += correction
+            self.init_snapshot.cuda_memory -= correction
+            self.init_snapshot.non_torch_memory -= correction
 
         if shared_expert_tp_enable():
             from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
@@ -1714,6 +1732,7 @@ class NPUWorker(GPUWorker):
         refresh_mxfp_v_scales(self._forward_context_layers(), kv_resident=not self._kv_cache_suspended)
 
     def reload_weights(self, *args, **kwargs) -> None:
+        require_private_weights(self.load_config, "reload_weights")
         self.model_runner.reload_weights(*args, **kwargs)
         self._refresh_after_weight_update()
 
