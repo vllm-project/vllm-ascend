@@ -10,7 +10,7 @@ Linux 路径按内网实际存放位置调整，启动记录与评测客户端�
 `scale13zero` 仅清零 routed VQ2 `out_dim_scale` 的低 13 位，保留其他权重字节，不进行非 routed BF16→FP8 转换。
 运行时还包含动态 MXFP8 激活量化；scale repack 报告不能替代整模精度评测。
 
-其他指南：[NPU CI 回归](vq2a8_npu_ci.md) · [吞吐测试](vq2a8_batch_throughput.md) ·
+其他指南：[DSpark 精度评测](vq2a8_accuracy_dspark.md) · [NPU CI 回归](vq2a8_npu_ci.md) · [吞吐测试](vq2a8_batch_throughput.md) ·
 [框架接入说明](vq2a8_gs32.md)。
 
 通过已启动服务的 `/v1/chat/completions` 评测模型回答的正确率。
@@ -299,7 +299,7 @@ thinking/no-thinking 示例均预留 131072 输出，输入可用空间为 13107
 预检会拒绝输出预算已经占满上下文的配置，逐题是否超限由服务校验；脚本不会自动截短题目。
 此前 128/256-token 上下文的短性能服务不能直接用于这里的完整评测。
 
-**GPQA Diamond、AIME24、AIME25 可以使用同一服务和同一套参数。**
+**GPQA Diamond、AIME25 可以使用同一服务和同一套参数。**
 一次命令选择多个数据集时，以上生成参数应用于全部数据集；提示词与答案评分由各自的 EvalScope 适配器处理。
 先用统一条件建立回归基线。如果某个数据集出现较多输出截断，再单独运行该数据集并增大输出预算，
 必要时增大服务上下文；比较 VQ2A8 与原始模型时，该数据集的两边必须使用相同预算和采样参数。
