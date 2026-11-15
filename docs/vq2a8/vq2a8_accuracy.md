@@ -31,10 +31,21 @@ Linux 路径按内网实际存放位置调整，服务端和客户端使用同�
 
 ## 安装与服务准备
 
-使用 Python 3.10+。在当前推理容器内安装时，直接在仓库根目录执行：
+以下命令适用于当前 Ascend 推理容器的 Python 3.11，在仓库根目录执行。
+先单独下载并安装 PyArrow，再安装 EvalScope；显式固定 NumPy 1.26.4，避免依赖解析将其升级到 2.x。
+第一条命令禁用本地缓存，并保留下载哈希校验；若仍出现 hash mismatch，先按下方“下载哈希不一致”处理。
 
 ```bash
-python -m pip install -r tools/tests/requirements-evalscope.txt
+(
+set -euo pipefail
+
+python -m pip install --no-cache-dir --timeout 120 --retries 5 \
+  --only-binary=:all: --no-deps "pyarrow==25.0.1"
+
+python -m pip install --timeout 120 --retries 5 \
+  -r tools/tests/requirements-evalscope.txt \
+  "numpy==1.26.4" "pyarrow==25.0.1"
+
 python - <<'PY'
 from importlib.metadata import version
 import numpy
@@ -46,9 +57,12 @@ for package in ("evalscope", "numpy", "pyarrow", "datasets"):
     print(f"{package}=={version(package)}")
 PY
 python -m pip check
+)
 ```
 
-版本应为 `1.12.0`。也可以先创建独立虚拟环境，或在能够访问推理服务的其他机器上安装。
+EvalScope 版本应为 `1.12.0`。也可以在独立虚拟环境或能够访问推理服务的其他机器上安装。
+独立客户端支持 Python 3.10+；上面的 NumPy 1.26.4 固定值用于当前 Python 3.11 推理环境，
+不要直接套用于 Python 3.13+ 客户端。
 离线机器需要提前准备对应 Python/操作系统的依赖安装包。
 脚本不会自动安装依赖；已安装的 EvalScope 版本必须与固定版本一致。
 
@@ -69,6 +83,49 @@ python -m pip install --only-binary=:all: --no-deps "pyarrow==25.0.1"
 [PyArrow 26 的导入检查](https://github.com/apache/arrow/blob/apache-arrow-26.0.0/python/pyarrow/lib.pyx)
 要求 NumPy 2。无需重新下载离线数据或重新构建 GS32 算子。
 若 `pip check` 仍报告其他包冲突，应按对应包的约束处理，不要为消除本条错误直接升级 NumPy。
+
+### 下载哈希不一致
+
+`requirements-evalscope.txt` 没有写入 wheel 哈希。pip 也会校验下载 URL 中的 `#sha256=...`，
+所以错误中的 “requirements file” 不代表应该修改仓库依赖文件。
+本次 Python 3.11 / Linux aarch64 wheel 的官方 SHA256 与日志中的 Expected 一致：
+`880523be3d29efcf83d3998835d206118ccf35e3871dbd2fb60408cf6b007a80`。
+已核对 [PyPI 发布元数据](https://pypi.org/pypi/pyarrow/25.0.1/json)；
+校验机制见 [pip 文档](https://pip.pypa.io/en/stable/topics/secure-installs/#using-hashes-from-pypi-or-other-index-servers)。
+这说明取得的文件不完整或内容不一致，不能仅据此认定被篡改，也不要将 Got 值当作新的正确哈希。
+
+如果无缓存重试仍失败，服务器能访问 `files.pythonhosted.org` 时执行以下命令。
+这是指定平台的官方 wheel 直链；`--no-index --no-deps` 避免包索引选择，URL 中的哈希仍由 pip 校验。
+
+```bash
+WHEEL=pyarrow-25.0.1-cp311-cp311-manylinux_2_28_aarch64.whl
+BASE_URL=https://files.pythonhosted.org/packages/c1/b2/cdc98ecf1a6408280bc3a6a07054cdd99a3f4670acc0545d383ce113e87d
+SHA256=880523be3d29efcf83d3998835d206118ccf35e3871dbd2fb60408cf6b007a80
+
+python -m pip install --no-cache-dir --no-index --no-deps --timeout 120 --retries 5 \
+  "${BASE_URL}/${WHEEL}#sha256=${SHA256}"
+```
+
+内网无法访问官方地址时，在能联网的机器下载同名 wheel 后传入服务器仓库根目录，
+在服务器校验并安装；校验失败会停止，不安装该文件：
+
+```bash
+(
+set -euo pipefail
+WHEEL=pyarrow-25.0.1-cp311-cp311-manylinux_2_28_aarch64.whl
+SHA256=880523be3d29efcf83d3998835d206118ccf35e3871dbd2fb60408cf6b007a80
+printf '%s  %s\n' "$SHA256" "$WHEEL" | sha256sum --check
+python -m pip install --no-index --no-deps "./$WHEEL"
+)
+```
+
+PyArrow 安装成功后，继续安装 EvalScope，再执行本节开头的导入检查和 `pip check`：
+
+```bash
+python -m pip install --timeout 120 --retries 5 \
+  -r tools/tests/requirements-evalscope.txt \
+  "numpy==1.26.4" "pyarrow==25.0.1"
+```
 
 ## 指定 NPU 卡并启动精度评测服务
 
