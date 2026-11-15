@@ -312,6 +312,14 @@ class CapturedBank:
             self.validity.data_ptr(),
         )
 
+    def poison_buffers(self, intermediate_scales):
+        """Corrupt captured buffers in place, retaining the graph's addresses."""
+        # bank.apply creates these tensors under inference_mode; no_grad alone
+        # does not permit mutating them after leaving that context.
+        with self.runtime.torch.inference_mode():
+            self.output.fill_(float("nan"))
+            intermediate_scales.fill_(255)
+
     def replay_checked(self, hidden, groups, *, timing_ms=None):
         torch = self.runtime.torch
         self.hidden.copy_(hidden)

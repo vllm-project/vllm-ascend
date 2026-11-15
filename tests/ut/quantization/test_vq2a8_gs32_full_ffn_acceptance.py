@@ -7,9 +7,34 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 from tests.e2e.nightly import test_vq2a8_gs32_ep as ep_probe
 from tests.e2e.nightly.test_vq2a8_gs32_full_ffn import select_mixed_layer
+from tests.e2e.nightly.vq2a8_gs32_full_ffn_helpers import CapturedBank
+
+
+@pytest.mark.parametrize("inference_tensors", (False, True))
+@pytest.mark.parametrize("caller_inference_mode", (False, True))
+def test_graph_poison_updates_original_buffers_and_preserves_caller_mode(inference_tensors, caller_inference_mode):
+    with torch.inference_mode(inference_tensors):
+        output = torch.zeros((6, 128), dtype=torch.bfloat16)
+        scales = torch.zeros((6, 4), dtype=torch.uint8)
+        output_alias, scales_alias = output.view(-1), scales.view(-1)
+    # Exercise the real helper using real Torch tensors, without an NPU graph.
+    capture = object.__new__(CapturedBank)
+    capture.runtime = SimpleNamespace(torch=torch)
+    capture.output = output
+    addresses = output.data_ptr(), scales.data_ptr()
+    with torch.inference_mode(caller_inference_mode):
+        capture.poison_buffers(scales)
+        assert torch.is_inference_mode_enabled() is caller_inference_mode
+        assert capture.output is output
+        assert (output.data_ptr(), scales.data_ptr()) == addresses
+        assert output.is_inference() is inference_tensors
+        assert scales.is_inference() is inference_tensors
+        assert bool(torch.isnan(output_alias).all())
+        assert bool((scales_alias == 255).all())
 
 
 def test_mixed_layer_selection_requires_all_pairs_on_one_layer():

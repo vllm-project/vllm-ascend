@@ -201,8 +201,7 @@ def test_gs32_full_ffn_mixed_graph_routes_and_buckets(request, group_type):
             # Poison retained graph workspaces before every replay. Padding is
             # no longer cleared by the GS32 dispatcher; neither stale input nor
             # intermediate/output bytes may leak through active -> empty -> active.
-            captures[capacity].output.fill_(float("nan"))
-            scale_buffers[capacity].fill_(255)
+            captures[capacity].poison_buffers(scale_buffers[capacity])
             actual = captures[capacity].replay_checked(inputs, groups)
             assert_outputs(
                 runtime, expected, actual, {"capacity": capacity, "counts": counts, "group_type": group_type}
