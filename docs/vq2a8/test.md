@@ -1,151 +1,304 @@
-[root@controller vllm-ascend-vq2a8]# ( set -euo pipefail; WHEEL=wheelhouse/pyarrow-25.0.1-cp311-cp311-manylinux_2_28_aarch64.whl; SHA256=880523be3d29efcf83d3998835d206118ccf35e3871dbd2fb60408cf6b007a80; printf '%s  %s\n' "$SHA256" "$WHEEL" | sha256sum --check; python -m pip install --no-index --no-deps "$WHEEL";  python -m pip install --timeout 120 --retries 5   -r tools/tests/requirements-evalscope.txt   "numpy==1.26.4" "pyarrow==25.0.1"; 
-python - <<'PY'
-from importlib.metadata import version
-import numpy
-import pyarrow
-import datasets
-from evalscope.config import TaskConfig
+(Worker_TP2_EP2 pid=69159) INFO 11-15 21:48:44 [kernel_warmup.py:53] Triton kernel warmup finished in 0.025s.
+Capturing CUDA graphs (FULL):  14%|█▍        | 1/7 [00:04<00:27,  4.62s/it]E1115 21:48:51.250623 69157 ../torch_npu/csrc/core/npu/NPUCachingAllocator.cpp:1380] NPU out of memory. Tried to allocate 18.00 MiB (NPU 0; 123.25 GiB total capacity; 112.23 GiB already allocated; 112.23 GiB current active; 29.09 MiB free; 121.57 GiB reserved in total by PyTorch).If reserved memory is >> allocated memory try setting max_split_size_mb to avoid fragmentation.
+2026-11-15 21:48:51,258 - ERROR - NPUGraph: ERROR — capture failed: OutOfMemoryError: NPU out of memory. Tried to allocate 18.00 MiB (NPU 0; 123.25 GiB total capacity; 112.23 GiB already allocated; 112.23 GiB current active; 29.09 MiB free; 121.57 GiB reserved in total by PyTorch).If reserved memory is >> allocated memory try setting max_split_size_mb to avoid fragmentation., graph_id=281464917898640, stream=<torch_npu.npu.Stream device=npu:0 npu_stream=0x4789ecd8>, pool=((0, 1),), device=0
+(Worker_TP0_EP0 pid=69157) 2026-11-15 21:48:51,258 - WARNING - NPUGRAPH DFX common causes: default stream, CPU ops, multi-device tensors, dynamic control flow on tensor values
+Capturing CUDA graphs (FULL):  14%|█▍        | 1/7 [00:05<00:33,  5.66s/it]
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055] WorkerProc hit an exception.
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055] Traceback (most recent call last):
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/usr/local/python3.11.10/lib/python3.11/site-packages/vllm/v1/executor/multiproc_executor.py", line 1047, in _execute_worker_rpc
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     output = func(*args, **kwargs)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]              ^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/home/g00872988/vllm-ascend-vq2a8/vllm_ascend/worker/worker.py", line 910, in compile_or_warm_up_model
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     npugraph_memory_bytes = self.model_runner.capture_model()
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]                             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/usr/local/python3.11.10/lib/python3.11/site-packages/torch/utils/_contextlib.py", line 124, in decorate_context
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     return func(*args, **kwargs)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]            ^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/usr/local/python3.11.10/lib/python3.11/site-packages/vllm/v1/worker/gpu/model_runner.py", line 1028, in capture_model
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     self.cudagraph_manager.capture(
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/home/g00872988/vllm-ascend-vq2a8/vllm_ascend/worker/v2/aclgraph_utils.py", line 283, in capture
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     return super().capture(
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]            ^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/usr/local/python3.11.10/lib/python3.11/site-packages/vllm/v1/worker/gpu/cudagraph_utils.py", line 747, in capture
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     super().capture(create_forward_fn, progress_bar_desc)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/usr/local/python3.11.10/lib/python3.11/site-packages/torch/utils/_contextlib.py", line 124, in decorate_context
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     return func(*args, **kwargs)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]            ^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/usr/local/python3.11.10/lib/python3.11/site-packages/vllm/v1/worker/gpu/cudagraph_utils.py", line 475, in capture
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     forward_fn(CUDAGraphMode.NONE)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/usr/local/python3.11.10/lib/python3.11/site-packages/vllm/v1/worker/gpu/cudagraph_utils.py", line 736, in forward_fn
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     model_output = model(**model_inputs)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]                    ^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/usr/local/python3.11.10/lib/python3.11/site-packages/torch/nn/modules/module.py", line 1776, in _wrapped_call_impl
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     return self._call_impl(*args, **kwargs)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/usr/local/python3.11.10/lib/python3.11/site-packages/torch/nn/modules/module.py", line 1787, in _call_impl
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     return forward_call(*args, **kwargs)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/home/g00872988/vllm-ascend-vq2a8/vllm_ascend/worker/v2/aclgraph_utils.py", line 345, in forward
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     output = self.original_model(*args, **kwargs)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/usr/local/python3.11.10/lib/python3.11/site-packages/torch/nn/modules/module.py", line 1776, in _wrapped_call_impl
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     return self._call_impl(*args, **kwargs)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/usr/local/python3.11.10/lib/python3.11/site-packages/torch/nn/modules/module.py", line 1787, in _call_impl
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     return forward_call(*args, **kwargs)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/home/g00872988/vllm-ascend-vq2a8/vllm_ascend/models/deepseek_v4/model.py", line 1140, in forward
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     hidden_states = self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/usr/local/python3.11.10/lib/python3.11/site-packages/vllm/compilation/decorators.py", line 509, in __call__
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     return self.forward(*args, **kwargs)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/home/g00872988/vllm-ascend-vq2a8/vllm_ascend/models/deepseek_v4/model.py", line 971, in forward
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     hidden_states, residual = layer(
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]                               ^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/usr/local/python3.11.10/lib/python3.11/site-packages/torch/nn/modules/module.py", line 1776, in _wrapped_call_impl
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     return self._call_impl(*args, **kwargs)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/usr/local/python3.11.10/lib/python3.11/site-packages/torch/nn/modules/module.py", line 1787, in _call_impl
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     return forward_call(*args, **kwargs)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/home/g00872988/vllm-ascend-vq2a8/vllm_ascend/models/deepseek_v4/model.py", line 787, in forward
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     hidden_states = self.self_attn(**attn_kwargs)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/usr/local/python3.11.10/lib/python3.11/site-packages/torch/nn/modules/module.py", line 1776, in _wrapped_call_impl
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     return self._call_impl(*args, **kwargs)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/usr/local/python3.11.10/lib/python3.11/site-packages/torch/nn/modules/module.py", line 1787, in _call_impl
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     return forward_call(*args, **kwargs)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/home/g00872988/vllm-ascend-vq2a8/vllm_ascend/models/deepseek_v4/model.py", line 681, in forward
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     return self.dsa_attn(positions, hidden_states, llama_4_scaling)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/usr/local/python3.11.10/lib/python3.11/site-packages/torch/nn/modules/module.py", line 1776, in _wrapped_call_impl
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     return self._call_impl(*args, **kwargs)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/usr/local/python3.11.10/lib/python3.11/site-packages/torch/nn/modules/module.py", line 1787, in _call_impl
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     return forward_call(*args, **kwargs)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/home/g00872988/vllm-ascend-vq2a8/vllm_ascend/ops/dsa.py", line 165, in forward
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     torch.ops.vllm.dsa_forward(hidden_states, self.need_gather_q_kv, output, self.prefix)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/usr/local/python3.11.10/lib/python3.11/site-packages/torch/_ops.py", line 1209, in __call__
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     return self._op(*args, **kwargs)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]            ^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/home/g00872988/vllm-ascend-vq2a8/vllm_ascend/ops/dsa.py", line 210, in dsa_forward
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     self.dsa_attn.impl.forward(self.dsa_attn.layer_name, hidden_states, kv_cache, attn_metadata, output)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/home/g00872988/vllm-ascend-vq2a8/vllm_ascend/attention/dsa_v1.py", line 1913, in forward
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     o_proj_input[:actual_tokens] = self._forward_attention(
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]                                    ^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/home/g00872988/vllm-ascend-vq2a8/vllm_ascend/attention/dsa_v1.py", line 2415, in _forward_attention
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     result = attn_op(q, **attn_kwargs)[0]
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]              ^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/home/g00872988/vllm-ascend-vq2a8/vllm_ascend/attention/mixed_quant_sparse_flash_mla.py", line 236, in mixed_quant_sparse_flash_mla_fp8
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     mq_attn_adapter(q, kw)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/home/g00872988/vllm-ascend-vq2a8/vllm_ascend/attention/mixed_quant_sparse_flash_mla.py", line 174, in mq_attn_adapter
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     cmp_len, residual = _split_seqused(kw["seqused_kv"], ratio, has_cmp)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/home/g00872988/vllm-ascend-vq2a8/vllm_ascend/attention/mixed_quant_sparse_flash_mla.py", line 83, in _split_seqused
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     return seqused // ratio, seqused % ratio
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]            ~~~~~~~~^^~~~~~~
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/usr/local/python3.11.10/lib/python3.11/site-packages/torch/_tensor.py", line 47, in wrapped
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     return f(self, *args, **kwargs)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]            ^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/usr/local/python3.11.10/lib/python3.11/site-packages/torch/_tensor.py", line 1161, in __floordiv__
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     return torch.floor_divide(self, other)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055] torch.OutOfMemoryError: NPU out of memory. Tried to allocate 18.00 MiB (NPU 0; 123.25 GiB total capacity; 112.23 GiB already allocated; 112.23 GiB current active; 29.09 MiB free; 121.57 GiB reserved in total by PyTorch).If reserved memory is >> allocated memory try setting max_split_size_mb to avoid fragmentation.
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055] Traceback (most recent call last):
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/usr/local/python3.11.10/lib/python3.11/site-packages/vllm/v1/executor/multiproc_executor.py", line 1047, in _execute_worker_rpc
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     output = func(*args, **kwargs)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]              ^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/home/g00872988/vllm-ascend-vq2a8/vllm_ascend/worker/worker.py", line 910, in compile_or_warm_up_model
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     npugraph_memory_bytes = self.model_runner.capture_model()
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]                             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/usr/local/python3.11.10/lib/python3.11/site-packages/torch/utils/_contextlib.py", line 124, in decorate_context
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     return func(*args, **kwargs)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]            ^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/usr/local/python3.11.10/lib/python3.11/site-packages/vllm/v1/worker/gpu/model_runner.py", line 1028, in capture_model
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     self.cudagraph_manager.capture(
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/home/g00872988/vllm-ascend-vq2a8/vllm_ascend/worker/v2/aclgraph_utils.py", line 283, in capture
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     return super().capture(
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]            ^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/usr/local/python3.11.10/lib/python3.11/site-packages/vllm/v1/worker/gpu/cudagraph_utils.py", line 747, in capture
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     super().capture(create_forward_fn, progress_bar_desc)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/usr/local/python3.11.10/lib/python3.11/site-packages/torch/utils/_contextlib.py", line 124, in decorate_context
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     return func(*args, **kwargs)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]            ^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/usr/local/python3.11.10/lib/python3.11/site-packages/vllm/v1/worker/gpu/cudagraph_utils.py", line 475, in capture
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     forward_fn(CUDAGraphMode.NONE)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/usr/local/python3.11.10/lib/python3.11/site-packages/vllm/v1/worker/gpu/cudagraph_utils.py", line 736, in forward_fn
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     model_output = model(**model_inputs)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]                    ^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/usr/local/python3.11.10/lib/python3.11/site-packages/torch/nn/modules/module.py", line 1776, in _wrapped_call_impl
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     return self._call_impl(*args, **kwargs)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/usr/local/python3.11.10/lib/python3.11/site-packages/torch/nn/modules/module.py", line 1787, in _call_impl
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     return forward_call(*args, **kwargs)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/home/g00872988/vllm-ascend-vq2a8/vllm_ascend/worker/v2/aclgraph_utils.py", line 345, in forward
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     output = self.original_model(*args, **kwargs)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/usr/local/python3.11.10/lib/python3.11/site-packages/torch/nn/modules/module.py", line 1776, in _wrapped_call_impl
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     return self._call_impl(*args, **kwargs)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/usr/local/python3.11.10/lib/python3.11/site-packages/torch/nn/modules/module.py", line 1787, in _call_impl
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     return forward_call(*args, **kwargs)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/home/g00872988/vllm-ascend-vq2a8/vllm_ascend/models/deepseek_v4/model.py", line 1140, in forward
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     hidden_states = self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/usr/local/python3.11.10/lib/python3.11/site-packages/vllm/compilation/decorators.py", line 509, in __call__
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     return self.forward(*args, **kwargs)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/home/g00872988/vllm-ascend-vq2a8/vllm_ascend/models/deepseek_v4/model.py", line 971, in forward
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     hidden_states, residual = layer(
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]                               ^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/usr/local/python3.11.10/lib/python3.11/site-packages/torch/nn/modules/module.py", line 1776, in _wrapped_call_impl
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     return self._call_impl(*args, **kwargs)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/usr/local/python3.11.10/lib/python3.11/site-packages/torch/nn/modules/module.py", line 1787, in _call_impl
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     return forward_call(*args, **kwargs)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/home/g00872988/vllm-ascend-vq2a8/vllm_ascend/models/deepseek_v4/model.py", line 787, in forward
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     hidden_states = self.self_attn(**attn_kwargs)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/usr/local/python3.11.10/lib/python3.11/site-packages/torch/nn/modules/module.py", line 1776, in _wrapped_call_impl
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     return self._call_impl(*args, **kwargs)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/usr/local/python3.11.10/lib/python3.11/site-packages/torch/nn/modules/module.py", line 1787, in _call_impl
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     return forward_call(*args, **kwargs)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/home/g00872988/vllm-ascend-vq2a8/vllm_ascend/models/deepseek_v4/model.py", line 681, in forward
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     return self.dsa_attn(positions, hidden_states, llama_4_scaling)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/usr/local/python3.11.10/lib/python3.11/site-packages/torch/nn/modules/module.py", line 1776, in _wrapped_call_impl
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     return self._call_impl(*args, **kwargs)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/usr/local/python3.11.10/lib/python3.11/site-packages/torch/nn/modules/module.py", line 1787, in _call_impl
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     return forward_call(*args, **kwargs)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/home/g00872988/vllm-ascend-vq2a8/vllm_ascend/ops/dsa.py", line 165, in forward
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     torch.ops.vllm.dsa_forward(hidden_states, self.need_gather_q_kv, output, self.prefix)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/usr/local/python3.11.10/lib/python3.11/site-packages/torch/_ops.py", line 1209, in __call__
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     return self._op(*args, **kwargs)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]            ^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/home/g00872988/vllm-ascend-vq2a8/vllm_ascend/ops/dsa.py", line 210, in dsa_forward
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     self.dsa_attn.impl.forward(self.dsa_attn.layer_name, hidden_states, kv_cache, attn_metadata, output)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/home/g00872988/vllm-ascend-vq2a8/vllm_ascend/attention/dsa_v1.py", line 1913, in forward
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     o_proj_input[:actual_tokens] = self._forward_attention(
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]                                    ^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/home/g00872988/vllm-ascend-vq2a8/vllm_ascend/attention/dsa_v1.py", line 2415, in _forward_attention
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     result = attn_op(q, **attn_kwargs)[0]
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]              ^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/home/g00872988/vllm-ascend-vq2a8/vllm_ascend/attention/mixed_quant_sparse_flash_mla.py", line 236, in mixed_quant_sparse_flash_mla_fp8
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     mq_attn_adapter(q, kw)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/home/g00872988/vllm-ascend-vq2a8/vllm_ascend/attention/mixed_quant_sparse_flash_mla.py", line 174, in mq_attn_adapter
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     cmp_len, residual = _split_seqused(kw["seqused_kv"], ratio, has_cmp)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/home/g00872988/vllm-ascend-vq2a8/vllm_ascend/attention/mixed_quant_sparse_flash_mla.py", line 83, in _split_seqused
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     return seqused // ratio, seqused % ratio
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]            ~~~~~~~~^^~~~~~~
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/usr/local/python3.11.10/lib/python3.11/site-packages/torch/_tensor.py", line 47, in wrapped
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     return f(self, *args, **kwargs)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]            ^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]   File "/usr/local/python3.11.10/lib/python3.11/site-packages/torch/_tensor.py", line 1161, in __floordiv__
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]     return torch.floor_divide(self, other)
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055]            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055] torch.OutOfMemoryError: NPU out of memory. Tried to allocate 18.00 MiB (NPU 0; 123.25 GiB total capacity; 112.23 GiB already allocated; 112.23 GiB current active; 29.09 MiB free; 121.57 GiB reserved in total by PyTorch).If reserved memory is >> allocated memory try setting max_split_size_mb to avoid fragmentation.
+(Worker_TP0_EP0 pid=69157) ERROR 11-15 21:48:51 [multiproc_executor.py:1055] 
+(EngineCore pid=69119) ERROR 11-15 21:48:51 [core.py:1366] EngineCore failed to start.
+(EngineCore pid=69119) ERROR 11-15 21:48:51 [core.py:1366] Traceback (most recent call last):
+(EngineCore pid=69119) ERROR 11-15 21:48:51 [core.py:1366]   File "/usr/local/python3.11.10/lib/python3.11/site-packages/vllm/v1/engine/core.py", line 1328, in run_engine_core
+(EngineCore pid=69119) ERROR 11-15 21:48:51 [core.py:1366]     engine_core = EngineCoreProc(*args, engine_index=dp_rank, **kwargs)
+(EngineCore pid=69119) ERROR 11-15 21:48:51 [core.py:1366]                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(EngineCore pid=69119) ERROR 11-15 21:48:51 [core.py:1366]   File "/usr/local/python3.11.10/lib/python3.11/site-packages/vllm/tracing/otel.py", line 178, in sync_wrapper
+(EngineCore pid=69119) ERROR 11-15 21:48:51 [core.py:1366]     return func(*args, **kwargs)
+(EngineCore pid=69119) ERROR 11-15 21:48:51 [core.py:1366]            ^^^^^^^^^^^^^^^^^^^^^
+(EngineCore pid=69119) ERROR 11-15 21:48:51 [core.py:1366]   File "/usr/local/python3.11.10/lib/python3.11/site-packages/vllm/v1/engine/core.py", line 1085, in __init__
+(EngineCore pid=69119) ERROR 11-15 21:48:51 [core.py:1366]     super().__init__(
+(EngineCore pid=69119) ERROR 11-15 21:48:51 [core.py:1366]   File "/home/g00872988/vllm-ascend-vq2a8/vllm_ascend/patch/platform/patch_profiling_chunk.py", line 198, in _patched_engine_core_init
+(EngineCore pid=69119) ERROR 11-15 21:48:51 [core.py:1366]     original_init(self, *args, **kwargs)
+(EngineCore pid=69119) ERROR 11-15 21:48:51 [core.py:1366]   File "/usr/local/python3.11.10/lib/python3.11/site-packages/vllm/v1/engine/core.py", line 145, in __init__
+(EngineCore pid=69119) ERROR 11-15 21:48:51 [core.py:1366]     kv_cache_config = self._initialize_kv_caches(vllm_config)
+(EngineCore pid=69119) ERROR 11-15 21:48:51 [core.py:1366]                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(EngineCore pid=69119) ERROR 11-15 21:48:51 [core.py:1366]   File "/usr/local/python3.11.10/lib/python3.11/site-packages/vllm/tracing/otel.py", line 178, in sync_wrapper
+(EngineCore pid=69119) ERROR 11-15 21:48:51 [core.py:1366]     return func(*args, **kwargs)
+(EngineCore pid=69119) ERROR 11-15 21:48:51 [core.py:1366]            ^^^^^^^^^^^^^^^^^^^^^
+(EngineCore pid=69119) ERROR 11-15 21:48:51 [core.py:1366]   File "/usr/local/python3.11.10/lib/python3.11/site-packages/vllm/v1/engine/core.py", line 356, in _initialize_kv_caches
+(EngineCore pid=69119) ERROR 11-15 21:48:51 [core.py:1366]     self.model_executor.compile_or_warm_up_model()
+(EngineCore pid=69119) ERROR 11-15 21:48:51 [core.py:1366]   File "/usr/local/python3.11.10/lib/python3.11/site-packages/vllm/v1/executor/abstract.py", line 126, in compile_or_warm_up_model
+(EngineCore pid=69119) ERROR 11-15 21:48:51 [core.py:1366]     compilation_times: list[CompilationTimes] = self.collective_rpc(
+(EngineCore pid=69119) ERROR 11-15 21:48:51 [core.py:1366]                                                 ^^^^^^^^^^^^^^^^^^^^
+(EngineCore pid=69119) ERROR 11-15 21:48:51 [core.py:1366]   File "/usr/local/python3.11.10/lib/python3.11/site-packages/vllm/v1/executor/multiproc_executor.py", line 448, in collective_rpc
+(EngineCore pid=69119) ERROR 11-15 21:48:51 [core.py:1366]     return future if non_block else future.result()
+(EngineCore pid=69119) ERROR 11-15 21:48:51 [core.py:1366]                                     ^^^^^^^^^^^^^^^
+(EngineCore pid=69119) ERROR 11-15 21:48:51 [core.py:1366]   File "/usr/local/python3.11.10/lib/python3.11/site-packages/vllm/v1/executor/multiproc_executor.py", line 99, in result
+(EngineCore pid=69119) ERROR 11-15 21:48:51 [core.py:1366]     return super().result()
+(EngineCore pid=69119) ERROR 11-15 21:48:51 [core.py:1366]            ^^^^^^^^^^^^^^^^
+(EngineCore pid=69119) ERROR 11-15 21:48:51 [core.py:1366]   File "/usr/local/python3.11.10/lib/python3.11/concurrent/futures/_base.py", line 449, in result
+(EngineCore pid=69119) ERROR 11-15 21:48:51 [core.py:1366]     return self.__get_result()
+(EngineCore pid=69119) ERROR 11-15 21:48:51 [core.py:1366]            ^^^^^^^^^^^^^^^^^^^
+(EngineCore pid=69119) ERROR 11-15 21:48:51 [core.py:1366]   File "/usr/local/python3.11.10/lib/python3.11/concurrent/futures/_base.py", line 401, in __get_result
+(EngineCore pid=69119) ERROR 11-15 21:48:51 [core.py:1366]     raise self._exception
+(EngineCore pid=69119) ERROR 11-15 21:48:51 [core.py:1366]   File "/usr/local/python3.11.10/lib/python3.11/site-packages/vllm/v1/executor/multiproc_executor.py", line 103, in _wait_for_response
+(EngineCore pid=69119) ERROR 11-15 21:48:51 [core.py:1366]     response = self.aggregate(self.get_response())
+(EngineCore pid=69119) ERROR 11-15 21:48:51 [core.py:1366]                               ^^^^^^^^^^^^^^^^^^^
+(EngineCore pid=69119) ERROR 11-15 21:48:51 [core.py:1366]   File "/usr/local/python3.11.10/lib/python3.11/site-packages/vllm/v1/executor/multiproc_executor.py", line 437, in get_response
+(EngineCore pid=69119) ERROR 11-15 21:48:51 [core.py:1366]     raise RuntimeError(
+(EngineCore pid=69119) ERROR 11-15 21:48:51 [core.py:1366] RuntimeError: Worker failed with error 'NPU out of memory. Tried to allocate 18.00 MiB (NPU 0; 123.25 GiB total capacity; 112.23 GiB already allocated; 112.23 GiB current active; 29.09 MiB free; 121.57 GiB reserved in total by PyTorch).If reserved memory is >> allocated memory try setting max_split_size_mb to avoid fragmentation.', please check the stack trace above for the root cause
+^C
+[root@controller vllm-ascend-vq2a8]# 
 
-for package in ("evalscope", "numpy", "pyarrow", "datasets"):
-    print(f"{package}=={version(package)}")
-PY
- python -m pip check; )
-wheelhouse/pyarrow-25.0.1-cp311-cp311-manylinux_2_28_aarch64.whl: OK
-Processing ./wheelhouse/pyarrow-25.0.1-cp311-cp311-manylinux_2_28_aarch64.whl
-pyarrow is already installed with the same version as the provided wheel. Use --force-reinstall to force an installation of the wheel.
-WARNING: Running pip as the 'root' user can result in broken permissions and conflicting behaviour with the system package manager. It is recommended to use a virtual environment instead: https://pip.pypa.io/warnings/venv
-Looking in indexes: https://repo.huaweicloud.com/repository/pypi/simple, https://mirrors.huaweicloud.com/ascend/repos/pypi
-Requirement already satisfied: numpy==1.26.4 in /usr/local/python3.11.10/lib/python3.11/site-packages (1.26.4)
-Requirement already satisfied: pyarrow==25.0.1 in /usr/local/python3.11.10/lib/python3.11/site-packages (25.0.1)
-Collecting evalscope==1.12.0 (from -r tools/tests/requirements-evalscope.txt (line 1))
-  Using cached https://repo.huaweicloud.com/repository/pypi/packages/cb/c8/5471127c8b570b3512d4d4c05e926e710606906c1631032718503442679f/evalscope-1.12.0-py3-none-any.whl (4.6 MB)
-Requirement already satisfied: aiohttp in /usr/local/python3.11.10/lib/python3.11/site-packages (from evalscope==1.12.0->-r tools/tests/requirements-evalscope.txt (line 1)) (3.14.4)
-Collecting colorlog (from evalscope==1.12.0->-r tools/tests/requirements-evalscope.txt (line 1))
-  Using cached https://repo.huaweicloud.com/repository/pypi/packages/d4/19/0b6647bf5e331521e55d2b63bfbdc210bd9cd605189273f03614a05f702d/colorlog-6.12.0-py3-none-any.whl (12 kB)
-Requirement already satisfied: docstring_parser in /usr/local/python3.11.10/lib/python3.11/site-packages (from evalscope==1.12.0->-r tools/tests/requirements-evalscope.txt (line 1)) (0.18.0)
-Collecting dotenv (from evalscope==1.12.0->-r tools/tests/requirements-evalscope.txt (line 1))
-  Using cached https://repo.huaweicloud.com/repository/pypi/packages/b2/b7/545d2c10c1fc15e48653c91efde329a790f2eecfbbf2bd16003b5db2bab0/dotenv-0.9.9-py2.py3-none-any.whl (1.9 kB)
-Collecting editdistance (from evalscope==1.12.0->-r tools/tests/requirements-evalscope.txt (line 1))
-  Using cached https://repo.huaweicloud.com/repository/pypi/packages/a0/3a/0b13c7864c93b1e9b9952bd2a33c5ef3c4fd1bf70a5fad6924789e70e5eb/editdistance-0.8.1-cp311-cp311-manylinux_2_17_aarch64.manylinux2014_aarch64.whl (409 kB)
-Collecting filetype (from evalscope==1.12.0->-r tools/tests/requirements-evalscope.txt (line 1))
-  Using cached https://repo.huaweicloud.com/repository/pypi/packages/18/79/1b8fa1bb3568781e84c9200f951c735f3f157429f44be0495da55894d620/filetype-1.2.0-py2.py3-none-any.whl (19 kB)
-Requirement already satisfied: jieba in /usr/local/python3.11.10/lib/python3.11/site-packages (from evalscope==1.12.0->-r tools/tests/requirements-evalscope.txt (line 1)) (0.42.1)
-Requirement already satisfied: jinja2 in /usr/local/python3.11.10/lib/python3.11/site-packages (from evalscope==1.12.0->-r tools/tests/requirements-evalscope.txt (line 1)) (3.1.6)
-Requirement already satisfied: jsonlines in /usr/local/python3.11.10/lib/python3.11/site-packages (from evalscope==1.12.0->-r tools/tests/requirements-evalscope.txt (line 1)) (4.0.0)
-Requirement already satisfied: jsonschema in /usr/local/python3.11.10/lib/python3.11/site-packages (from evalscope==1.12.0->-r tools/tests/requirements-evalscope.txt (line 1)) (4.26.0)
-Requirement already satisfied: latex2sympy2_extended[antlr4_9_3] in /usr/local/python3.11.10/lib/python3.11/site-packages (from evalscope==1.12.0->-r tools/tests/requirements-evalscope.txt (line 1)) (1.0.6)
-Collecting litellm<2.0,>=1.55 (from evalscope==1.12.0->-r tools/tests/requirements-evalscope.txt (line 1))
-  Downloading https://repo.huaweicloud.com/repository/pypi/packages/af/20/d305f1243712131a79c7f069cdaad8be9f5a3746f09440576933ec55b6a9/litellm-1.109.1-cp310-abi3-manylinux_2_28_aarch64.whl (40.4 MB)
-     ━━━━━━━━━━━━━━━━━━━━━━━━━━━━╸━━━━━━━━━━━ 29.0/40.4 MB 466.1 kB/s eta 0:00:25
-ERROR: Exception:
-Traceback (most recent call last):
-  File "/usr/local/python3.11.10/lib/python3.11/site-packages/pip/_vendor/urllib3/response.py", line 438, in _error_catcher
-    yield
-  File "/usr/local/python3.11.10/lib/python3.11/site-packages/pip/_vendor/urllib3/response.py", line 561, in read
-    data = self._fp_read(amt) if not fp_closed else b""
-           ^^^^^^^^^^^^^^^^^^
-  File "/usr/local/python3.11.10/lib/python3.11/site-packages/pip/_vendor/urllib3/response.py", line 527, in _fp_read
-    return self._fp.read(amt) if amt is not None else self._fp.read()
-           ^^^^^^^^^^^^^^^^^^
-  File "/usr/local/python3.11.10/lib/python3.11/site-packages/pip/_vendor/cachecontrol/filewrapper.py", line 98, in read
-    data: bytes = self.__fp.read(amt)
-                  ^^^^^^^^^^^^^^^^^^^
-  File "/usr/local/python3.11.10/lib/python3.11/http/client.py", line 473, in read
-    s = self.fp.read(amt)
-        ^^^^^^^^^^^^^^^^^
-  File "/usr/local/python3.11.10/lib/python3.11/socket.py", line 718, in readinto
-    return self._sock.recv_into(b)
-           ^^^^^^^^^^^^^^^^^^^^^^^
-  File "/usr/local/python3.11.10/lib/python3.11/ssl.py", line 1314, in recv_into
-    return self.read(nbytes, buffer)
-           ^^^^^^^^^^^^^^^^^^^^^^^^^
-  File "/usr/local/python3.11.10/lib/python3.11/ssl.py", line 1166, in read
-    return self._sslobj.read(len, buffer)
-           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-ssl.SSLError: [SYS] unknown error (_ssl.c:2580)
-
-During handling of the above exception, another exception occurred:
-
-Traceback (most recent call last):
-  File "/usr/local/python3.11.10/lib/python3.11/site-packages/pip/_internal/cli/base_command.py", line 180, in exc_logging_wrapper
-    status = run_func(*args)
-             ^^^^^^^^^^^^^^^
-  File "/usr/local/python3.11.10/lib/python3.11/site-packages/pip/_internal/cli/req_command.py", line 245, in wrapper
-    return func(self, options, args)
-           ^^^^^^^^^^^^^^^^^^^^^^^^^
-  File "/usr/local/python3.11.10/lib/python3.11/site-packages/pip/_internal/commands/install.py", line 377, in run
-    requirement_set = resolver.resolve(
-                      ^^^^^^^^^^^^^^^^^
-  File "/usr/local/python3.11.10/lib/python3.11/site-packages/pip/_internal/resolution/resolvelib/resolver.py", line 95, in resolve
-    result = self._result = resolver.resolve(
-                            ^^^^^^^^^^^^^^^^^
-  File "/usr/local/python3.11.10/lib/python3.11/site-packages/pip/_vendor/resolvelib/resolvers.py", line 546, in resolve
-    state = resolution.resolve(requirements, max_rounds=max_rounds)
-            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  File "/usr/local/python3.11.10/lib/python3.11/site-packages/pip/_vendor/resolvelib/resolvers.py", line 427, in resolve
-    failure_causes = self._attempt_to_pin_criterion(name)
-                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  File "/usr/local/python3.11.10/lib/python3.11/site-packages/pip/_vendor/resolvelib/resolvers.py", line 239, in _attempt_to_pin_criterion
-    criteria = self._get_updated_criteria(candidate)
-               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  File "/usr/local/python3.11.10/lib/python3.11/site-packages/pip/_vendor/resolvelib/resolvers.py", line 230, in _get_updated_criteria
-    self._add_to_criteria(criteria, requirement, parent=candidate)
-  File "/usr/local/python3.11.10/lib/python3.11/site-packages/pip/_vendor/resolvelib/resolvers.py", line 173, in _add_to_criteria
-    if not criterion.candidates:
-  File "/usr/local/python3.11.10/lib/python3.11/site-packages/pip/_vendor/resolvelib/structs.py", line 156, in __bool__
-    return bool(self._sequence)
-           ^^^^^^^^^^^^^^^^^^^^
-  File "/usr/local/python3.11.10/lib/python3.11/site-packages/pip/_internal/resolution/resolvelib/found_candidates.py", line 155, in __bool__
-    return any(self)
-           ^^^^^^^^^
-  File "/usr/local/python3.11.10/lib/python3.11/site-packages/pip/_internal/resolution/resolvelib/found_candidates.py", line 143, in <genexpr>
-    return (c for c in iterator if id(c) not in self._incompatible_ids)
-           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  File "/usr/local/python3.11.10/lib/python3.11/site-packages/pip/_internal/resolution/resolvelib/found_candidates.py", line 47, in _iter_built
-    candidate = func()
-                ^^^^^^
-  File "/usr/local/python3.11.10/lib/python3.11/site-packages/pip/_internal/resolution/resolvelib/factory.py", line 182, in _make_candidate_from_link
-    base: Optional[BaseCandidate] = self._make_base_candidate_from_link(
-                                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  File "/usr/local/python3.11.10/lib/python3.11/site-packages/pip/_internal/resolution/resolvelib/factory.py", line 228, in _make_base_candidate_from_link
-    self._link_candidate_cache[link] = LinkCandidate(
-                                       ^^^^^^^^^^^^^^
-  File "/usr/local/python3.11.10/lib/python3.11/site-packages/pip/_internal/resolution/resolvelib/candidates.py", line 290, in __init__
-    super().__init__(
-  File "/usr/local/python3.11.10/lib/python3.11/site-packages/pip/_internal/resolution/resolvelib/candidates.py", line 156, in __init__
-    self.dist = self._prepare()
-                ^^^^^^^^^^^^^^^
-  File "/usr/local/python3.11.10/lib/python3.11/site-packages/pip/_internal/resolution/resolvelib/candidates.py", line 222, in _prepare
-    dist = self._prepare_distribution()
-           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  File "/usr/local/python3.11.10/lib/python3.11/site-packages/pip/_internal/resolution/resolvelib/candidates.py", line 301, in _prepare_distribution
-    return preparer.prepare_linked_requirement(self._ireq, parallel_builds=True)
-           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  File "/usr/local/python3.11.10/lib/python3.11/site-packages/pip/_internal/operations/prepare.py", line 525, in prepare_linked_requirement
-    return self._prepare_linked_requirement(req, parallel_builds)
-           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  File "/usr/local/python3.11.10/lib/python3.11/site-packages/pip/_internal/operations/prepare.py", line 596, in _prepare_linked_requirement
-    local_file = unpack_url(
-                 ^^^^^^^^^^^
-  File "/usr/local/python3.11.10/lib/python3.11/site-packages/pip/_internal/operations/prepare.py", line 168, in unpack_url
-    file = get_http_url(
-           ^^^^^^^^^^^^^
-  File "/usr/local/python3.11.10/lib/python3.11/site-packages/pip/_internal/operations/prepare.py", line 109, in get_http_url
-    from_path, content_type = download(link, temp_dir.path)
-                              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  File "/usr/local/python3.11.10/lib/python3.11/site-packages/pip/_internal/network/download.py", line 147, in __call__
-    for chunk in chunks:
-  File "/usr/local/python3.11.10/lib/python3.11/site-packages/pip/_internal/cli/progress_bars.py", line 53, in _rich_progress_bar
-    for chunk in iterable:
-  File "/usr/local/python3.11.10/lib/python3.11/site-packages/pip/_internal/network/utils.py", line 63, in response_chunks
-    for chunk in response.raw.stream(
-  File "/usr/local/python3.11.10/lib/python3.11/site-packages/pip/_vendor/urllib3/response.py", line 622, in stream
-    data = self.read(amt=amt, decode_content=decode_content)
-           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  File "/usr/local/python3.11.10/lib/python3.11/site-packages/pip/_vendor/urllib3/response.py", line 560, in read
-    with self._error_catcher():
-  File "/usr/local/python3.11.10/lib/python3.11/contextlib.py", line 158, in __exit__
-    self.gen.throw(typ, value, traceback)
-  File "/usr/local/python3.11.10/lib/python3.11/site-packages/pip/_vendor/urllib3/response.py", line 449, in _error_catcher
-    raise SSLError(e)
-pip._vendor.urllib3.exceptions.SSLError: [SYS] unknown error (_ssl.c:2580)
+[root@controller vllm-ascend-vq2a8]# npu-smi info
++------------------------------------------------------------------------------------------------------------------+
+| npu-smi 25.1.rc3.1                               Version: 25.1.rc3.1                                             |
++--------+------------------+---------------+----------------------------------------------------------------------+
+| NPU ID | Name             | Health        | Power(W)              Temp(C)                  Hugepages-Usage(page) |
+|        |                  | Bus-Id        | NPU Util(%)           Memory-Usage(MB)         HBM-Usage(MB)         |
++========+==================+===============+======================================================================+
+| 0      | Ascend950PR      | Warning       | 281.8                 48                       0     / 0             |
+|        |                  | NA            | 0                     0     / 0                5285  / 131072        |
++===========================+===============+======================================================================+
+| 1      | Ascend950PR      | Warning       | 284.3                 49                       0     / 0             |
+|        |                  | NA            | 0                     0     / 0                5284  / 131072        |
++===========================+===============+======================================================================+
+| 2      | Ascend950PR      | Warning       | 267.6                 49                       0     / 0             |
+|        |                  | NA            | 0                     0     / 0                5282  / 131072        |
++===========================+===============+======================================================================+
+| 3      | Ascend950PR      | Warning       | 276.3                 50                       0     / 0             |
+|        |                  | NA            | 0                     0     / 0                5284  / 131072        |
++===========================+===============+======================================================================+
+| 4      | Ascend950PR      | Warning       | 322.5                 46                       0     / 0             |
+|        |                  | NA            | 0                     0     / 0                131037/ 131072        |
++===========================+===============+======================================================================+
+| 5      | Ascend950PR      | OK            | 366.4                 49                       0     / 0             |
+|        |                  | NA            | 0                     0     / 0                130967/ 131072        |
++===========================+===============+======================================================================+
+| 6      | Ascend950PR      | OK            | 339.2                 51                       0     / 0             |
+|        |                  | NA            | 0                     0     / 0                130978/ 131072        |
++===========================+===============+======================================================================+
+| 7      | Ascend950PR      | OK            | 359.1                 49                       0     / 0             |
+|        |                  | NA            | 0                     0     / 0                130912/ 131072        |
++===========================+===============+======================================================================+
++---------------------------+---------------+----------------------------------------------------------------------+
+| NPU ID                    | Process id    | Process name       | Process memory(MB)    | Process id in container |
++===========================+===============+======================================================================+
+| No running processes found in NPU 0                                                                              |
++===========================+===============+======================================================================+
+| No running processes found in NPU 1                                                                              |
++===========================+===============+======================================================================+
+| No running processes found in NPU 2                                                                              |
++===========================+===============+======================================================================+
+| No running processes found in NPU 3                                                                              |
++===========================+===============+======================================================================+
+| 4                         | 307334        | VLLM::Worker_TP    | 125445                | 69157                   |
+| 4                         | 292613        | python             | 302                   | 68747                   |
++===========================+===============+======================================================================+
+| 5                         | 307335        | VLLM::Worker_TP    | 125635                | 69158                   |
++===========================+===============+======================================================================+
+| 6                         | 307336        | VLLM::Worker_TP    | 125635                | 69159                   |
++===========================+===============+======================================================================+
+| 7                         | 307337        | VLLM::Worker_TP    | 125595                | 69160                   |
++===========================+===============+======================================================================+
+[root@controller vllm-ascend-vq2a8]# 
