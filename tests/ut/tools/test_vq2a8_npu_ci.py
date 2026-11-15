@@ -75,7 +75,7 @@ def driver():
 def full_ep_profile(assets):
     """Explicit CPU fixture data; never used by the actual NPU test runner."""
     profile = {
-        "schema_version": 2,
+        "schema_version": 3,
         "status": "PASS",
         "report_file": "/pytest-temporary/profile.json",
         "model_path": str(assets.model),
@@ -86,7 +86,14 @@ def full_ep_profile(assets):
         "resident_weights": {"storage_bytes": 64},
         "retained_capture_storage": {"storage_bytes": 128},
         "timings": [{"phase": "decode", "rows": 6, "graph": {"device": {"samples_ms": [1.0]}}}],
-        "replay_stability": {"steps": 100, "allocated_stable": True},
+        "replay_stability": {
+            "steps": 100,
+            "samples": [{"step": 0, "allocated_bytes": 100}, {"step": 100, "allocated_bytes": 100}],
+            "allocated_stable": True,
+            "allocated_nonincreasing": True,
+            "allocated_delta_bytes": [0, 0],
+            "allocated_step_delta_bytes": [0, 0],
+        },
     }
     for key, path in (
         ("config_sha256", assets.model / "config.json"),
@@ -994,6 +1001,7 @@ def test_real_profile_json_is_preserved_outside_pytest_temp_and_linked_in_summar
         "duplicate",
         "not_object",
         "schema",
+        "legacy_schema",
         "capture_missing",
         "timing_missing",
         "wrong_model",
@@ -1010,6 +1018,8 @@ def test_missing_or_invalid_profile_cannot_pass_even_with_green_pytest(
 ):
     if fault == "schema":
         full_ep_profile["schema_version"] = 1
+    elif fault == "legacy_schema":
+        full_ep_profile["schema_version"] = 2
     elif fault == "capture_missing":
         del full_ep_profile["captures"]
     elif fault == "timing_missing":
@@ -1049,18 +1059,28 @@ def test_missing_or_invalid_profile_cannot_pass_even_with_green_pytest(
 
 @pytest.mark.parametrize("returncode", [0, 1])
 @pytest.mark.parametrize("with_traceback", [False, True])
+@pytest.mark.parametrize(
+    "allocations,deltas,step_deltas",
+    [([100, 120, 140], [0, 20, 40], [0, 20, 20]), ([100, 80, 90], [0, -20, -10], [0, -20, 10])],
+)
 def test_allocation_growth_report_is_preserved_but_cannot_turn_stage_green(
-    assets, driver, full_ep_profile, full_profile_plan, returncode, with_traceback
+    assets, driver, full_ep_profile, full_profile_plan, returncode, with_traceback, allocations, deltas, step_deltas
 ):
     full_ep_profile["status"] = "ALLOCATION_GROWTH"
-    full_ep_profile["replay_stability"]["allocated_stable"] = False
+    full_ep_profile["replay_stability"].update(
+        samples=[{"step": step, "allocated_bytes": allocated} for step, allocated in zip((0, 50, 100), allocations)],
+        allocated_stable=False,
+        allocated_nonincreasing=False,
+        allocated_delta_bytes=deltas,
+        allocated_step_delta_bytes=step_deltas,
+    )
     lines = [driver.FULL_EP_PROFILE_MARKER + json.dumps(full_ep_profile)]
     if with_traceback:
         lines += [
             f'    print("{driver.FULL_EP_PROFILE_MARKER}" + json.dumps(report), flush=True)',
             f"    print('{driver.FULL_EP_PROFILE_MARKER}' + json.dumps(report), flush=True)",
-            ">   assert allocated_stable",
-            "E   AssertionError: Repeated graph replay changed live allocation bytes after warmup",
+            ">   assert allocated_nonincreasing",
+            "E   AssertionError: Repeated graph replay increased live allocation bytes after warmup",
         ]
     full_profile_plan(lines, returncode=returncode)
     assert driver.main(assets.argv) == 1
@@ -1072,6 +1092,98 @@ def test_allocation_growth_report_is_preserved_but_cannot_turn_stage_green(
     assert later["status"] == "not_run"
     assert report["full_ep_profile"]["status"] == "ALLOCATION_GROWTH"
     assert json.loads((directory / "full-ep-ffn-profile.json").read_text(encoding="utf-8")) == full_ep_profile
+
+
+def test_delayed_workspace_release_report_passes_without_claiming_constant_allocations(
+    assets, driver, full_ep_profile, full_profile_plan
+):
+    # Actual server samples: releases must not be reported as allocation growth.
+    allocations = [3751498240, 3717918208, 3717918208, 3684338176, 3684338176, 3650508288]
+    full_ep_profile["replay_stability"].update(
+        samples=[
+            {"step": step, "allocated_bytes": allocated, "reserved_bytes": 4286578688}
+            for step, allocated in zip(range(0, 101, 20), allocations)
+        ],
+        allocated_stable=False,
+        allocated_nonincreasing=True,
+        allocated_delta_bytes=[0, -33580032, -33580032, -67160064, -67160064, -100989952],
+        allocated_step_delta_bytes=[0, -33580032, 0, -33580032, 0, -33829888],
+    )
+    full_profile_plan([driver.FULL_EP_PROFILE_MARKER + json.dumps(full_ep_profile)])
+    assert driver.main(assets.argv) == 0
+    report, directory = read_report(assets)
+    assert report["status"] == "passed"
+    assert report["full_ep_profile"]["status"] == "PASS"
+    assert json.loads((directory / "full-ep-ffn-profile.json").read_text(encoding="utf-8")) == full_ep_profile
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("steps", 0),
+        ("steps", True),
+        ("steps", 99),
+        ("samples", None),
+        ("samples", []),
+        ("samples", [{"step": 0, "allocated_bytes": 100}]),
+        ("samples", [None, {"step": 100, "allocated_bytes": 100}]),
+        ("samples", [{"step": 1, "allocated_bytes": 100}, {"step": 100, "allocated_bytes": 100}]),
+        ("samples", [{"step": 0, "allocated_bytes": 100}, {"step": 50, "allocated_bytes": 100}]),
+        (
+            "samples",
+            [
+                {"step": 0, "allocated_bytes": 100},
+                {"step": 0, "allocated_bytes": 100},
+                {"step": 100, "allocated_bytes": 100},
+            ],
+        ),
+        (
+            "samples",
+            [
+                {"step": 0, "allocated_bytes": 100},
+                {"step": 101, "allocated_bytes": 100},
+                {"step": 100, "allocated_bytes": 100},
+            ],
+        ),
+        ("samples", [{"step": False, "allocated_bytes": 100}, {"step": 100, "allocated_bytes": 100}]),
+        ("samples", [{"step": 0, "allocated_bytes": -1}, {"step": 100, "allocated_bytes": 100}]),
+        ("samples", [{"step": 0, "allocated_bytes": True}, {"step": 100, "allocated_bytes": 100}]),
+        ("samples", [{"step": 0, "allocated_bytes": 100.0}, {"step": 100, "allocated_bytes": 100}]),
+        ("allocated_stable", False),
+        ("allocated_stable", 1),
+        ("allocated_nonincreasing", False),
+        ("allocated_nonincreasing", 1),
+        ("allocated_delta_bytes", [0, -1]),
+        ("allocated_delta_bytes", [False, 0]),
+        ("allocated_delta_bytes", None),
+        ("allocated_step_delta_bytes", [0]),
+        ("allocated_step_delta_bytes", [0, 1]),
+        ("allocated_step_delta_bytes", [0, 0.0]),
+    ],
+)
+def test_replay_memory_evidence_is_recomputed_instead_of_trusting_metadata(driver, full_ep_profile, field, value):
+    stability = full_ep_profile["replay_stability"]
+    stability[field] = value
+    with pytest.raises(ValueError, match="Full FFN"):
+        driver.validate_replay_stability(stability, "PASS")
+
+
+def test_forged_pass_on_rebounding_samples_is_rejected_before_archiving(
+    assets, driver, full_ep_profile, full_profile_plan
+):
+    full_ep_profile["replay_stability"].update(
+        samples=[{"step": step, "allocated_bytes": allocated} for step, allocated in ((0, 100), (50, 80), (100, 90))],
+        allocated_stable=False,
+        allocated_nonincreasing=False,
+        allocated_delta_bytes=[0, -20, -10],
+        allocated_step_delta_bytes=[0, -20, 10],
+    )
+    full_profile_plan([driver.FULL_EP_PROFILE_MARKER + json.dumps(full_ep_profile)])
+    assert driver.main(assets.argv) == 1
+    report, directory = read_report(assets)
+    assert "status disagrees" in report["stages"][0]["profile_error"]
+    assert report["full_ep_profile"] is None
+    assert not (directory / "full-ep-ffn-profile.json").exists()
 
 
 def test_success_executes_sequential_children_and_saves_commands_counts_logs(assets, driver, child_plan):

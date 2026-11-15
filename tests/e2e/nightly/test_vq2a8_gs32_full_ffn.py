@@ -20,6 +20,7 @@ from tests.e2e.nightly.vq2a8_gs32_full_ffn_helpers import (
     localize_profile_layer,
     measure_npu_submissions,
     npu_memory_snapshot,
+    replay_memory_summary,
     route_counts,
     select_full_ep_inventory,
     select_fusion_expert,
@@ -336,7 +337,7 @@ def test_gs32_full_ffn_full_ep_inventory_profile(request, tmp_path):
     from vllm_ascend.quantization.vq2a8_gs32_runtime import OPERATOR_NAME, OPERATOR_SCHEMA, runtime_artifacts
 
     report = {
-        "schema_version": 2,
+        "schema_version": 3,
         "scope": (
             "Single NPU, complete real EP-local FFN inventory; excludes dispatch/collectives, "
             "attention, sampling and end-to-end service latency"
@@ -479,18 +480,23 @@ def test_gs32_full_ffn_full_ep_inventory_profile(request, tmp_path):
             capture.validity.data_ptr(),
         )
         torch.testing.assert_close(capture.output.cpu(), expected_by_case[rows, name], rtol=0, atol=0)
-    # Reserved memory is allocator cache and is reported, not equated to live
-    # tensor ownership. Live allocations should plateau after full warmup.
-    allocated_stable = all(sample["allocated_bytes"] == samples[0]["allocated_bytes"] for sample in samples)
+    # Device synchronization need not destroy old host-side OpCommand handlers
+    # retaining eager workspaces. Their later release can lower allocated bytes.
+    # Reject every sampled increase, even a rebound below the initial baseline;
+    # this checks sampled net growth, not all allocations between samples.
+    memory = replay_memory_summary(samples)
     report["replay_stability"] = {
         "steps": PROFILE_REPLAY_STEPS,
         "samples": samples,
-        "allocated_stable": allocated_stable,
+        **memory,
         "capture_owner_count": owner_count,
         "storage": storage_before,
     }
-    report["status"] = "PASS" if allocated_stable else "ALLOCATION_GROWTH"
+    report["status"] = "PASS" if memory["allocated_nonincreasing"] else "ALLOCATION_GROWTH"
     destination = tmp_path / "full-ep-ffn-profile.json"
     destination.write_text(json.dumps(report, indent=2), encoding="utf-8")
     print("VQ2A8_GS32_FULL_EP_PROFILE=" + json.dumps({"report_file": str(destination), **report}), flush=True)
-    assert allocated_stable, f"Repeated graph replay changed live allocation bytes after warmup; inspect {destination}."
+    assert memory["allocated_nonincreasing"], (
+        "Repeated graph replay increased live allocation bytes between samples; "
+        f"step_delta_bytes={memory['allocated_step_delta_bytes']}; inspect {destination}."
+    )

@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CPU checks for profile selection and measurement bookkeeping, not NPU proof."""
 
+import gc
+import weakref
 from types import SimpleNamespace
 
 import pytest
@@ -12,6 +14,7 @@ from tests.e2e.nightly.vq2a8_gs32_full_ffn_helpers import (
     localize_profile_layer,
     measure_npu_submissions,
     npu_memory_snapshot,
+    replay_memory_summary,
     select_full_ep_inventory,
     tensor_storage_summary,
     timing_statistics,
@@ -121,6 +124,82 @@ def test_storage_report_deduplicates_base_storage_aliases_references_and_cycles(
     assert report["logical_tensor_bytes"] == 56
     assert report["opaque_objects_excluded"] == 1
     assert tensor_storage_summary(torch, [torch.empty(0)])["storage_bytes"] == 0
+
+
+def test_storage_report_does_not_retain_tensors_until_cyclic_gc():
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        tensor = torch.zeros(8)
+        reference = weakref.ref(tensor)
+        report = tensor_storage_summary(torch, {"values": [tensor, tensor]})
+        del tensor
+        assert reference() is None, "Storage reporting must not extend tensor lifetime through a closure cycle."
+        assert report["tensor_objects"] == 1
+        assert report["storage_bytes"] == 32
+    finally:
+        if was_enabled:
+            gc.enable()
+
+
+@pytest.mark.parametrize(
+    "allocated,stable,nonincreasing",
+    [
+        ([100, 100, 100], True, True),
+        ([100, 80, 80], False, True),
+        ([100, 80, 0], False, True),
+        ([100, 120, 140], False, False),
+        ([100, 120, 120], False, False),
+        ([100, 80, 90], False, False),
+        ([100, 80, 100], False, False),
+        ([100, 120, 100], False, False),
+    ],
+)
+def test_replay_memory_checks_each_interval_instead_of_only_the_baseline(allocated, stable, nonincreasing):
+    samples = [{"step": step, "allocated_bytes": value} for step, value in enumerate(allocated)]
+    result = replay_memory_summary(samples)
+    assert result["allocated_stable"] is stable
+    assert result["allocated_nonincreasing"] is nonincreasing
+    assert result["allocated_delta_bytes"] == [value - allocated[0] for value in allocated]
+    assert result["allocated_step_delta_bytes"] == [
+        0,
+        *(allocated[index] - allocated[index - 1] for index in range(1, len(allocated))),
+    ]
+
+
+def test_replay_memory_reports_observed_workspace_releases_without_growth():
+    allocated = [3751498240, 3717918208, 3717918208, 3684338176, 3684338176, 3650508288]
+    samples = [{"step": index * 20, "allocated_bytes": value} for index, value in enumerate(allocated)]
+    assert replay_memory_summary(samples) == {
+        "allocated_stable": False,
+        "allocated_nonincreasing": True,
+        "allocated_delta_bytes": [0, -33580032, -33580032, -67160064, -67160064, -100989952],
+        "allocated_step_delta_bytes": [0, -33580032, 0, -33580032, 0, -33829888],
+    }
+
+
+@pytest.mark.parametrize("samples", [None, [], [{"step": 0, "allocated_bytes": 10}]])
+def test_replay_memory_requires_multiple_samples(samples):
+    with pytest.raises(ValueError, match="at least two"):
+        replay_memory_summary(samples)
+
+
+@pytest.mark.parametrize("steps", [(1, 2), (-1, 0), (0, 0), (0, -1), (0, True), (False, 1), (0, 1.5)])
+def test_replay_memory_rejects_invalid_step_order(steps):
+    with pytest.raises(ValueError, match="increase from zero"):
+        replay_memory_summary([{"step": step, "allocated_bytes": 10} for step in steps])
+
+
+@pytest.mark.parametrize("value", [-1, True, 1.5, None, "10"])
+def test_replay_memory_rejects_invalid_allocation_values(value):
+    with pytest.raises(ValueError, match="nonnegative integers"):
+        replay_memory_summary([{"step": 0, "allocated_bytes": 10}, {"step": 1, "allocated_bytes": value}])
+
+
+@pytest.mark.parametrize("sample", [None, {}, {"step": 1}, {"allocated_bytes": 10}])
+def test_replay_memory_rejects_missing_measurements(sample):
+    with pytest.raises(ValueError):
+        replay_memory_summary([{"step": 0, "allocated_bytes": 10}, sample])
 
 
 @pytest.mark.parametrize("samples", [[], [-1], [float("nan")], [float("inf")]])

@@ -117,20 +117,20 @@ def tensor_storage_summary(torch, values):
     measurements complement this logical ownership report.
     """
     tensors, seen_containers, opaque = {}, set(), set()
-
-    def visit(value):
+    # A self-recursive local function retains its tensor dictionary through a
+    # closure cycle until cyclic GC runs. Summarizing must not extend ownership.
+    pending = [values]
+    while pending:
+        value = pending.pop()
         if isinstance(value, torch.Tensor):
             tensors[id(value)] = value
         elif isinstance(value, (tuple, list, dict)):
             if id(value) in seen_containers:
-                return
+                continue
             seen_containers.add(id(value))
-            for child in value.values() if isinstance(value, dict) else value:
-                visit(child)
+            pending.extend(value.values() if isinstance(value, dict) else value)
         elif value is not None and not isinstance(value, (bool, int, float, str)):
             opaque.add(id(value))
-
-    visit(values)
     storages = {}
     for tensor in tensors.values():
         storage = tensor.untyped_storage()
@@ -153,6 +153,36 @@ def npu_memory_snapshot(torch, device):
         "reserved_bytes": int(torch.npu.memory_reserved(device)),
         "peak_allocated_bytes": int(torch.npu.max_memory_allocated(device)),
         "peak_reserved_bytes": int(torch.npu.max_memory_reserved(device)),
+    }
+
+
+def replay_memory_summary(samples):
+    """Distinguish delayed releases from net growth between replay samples.
+
+    A decrease does not establish a new allowance for a later increase: every
+    adjacent pair is checked. These snapshots do not measure transient
+    allocations or exclude allocations masked by releases in the same interval.
+    """
+    if not isinstance(samples, (list, tuple)) or len(samples) < 2:
+        raise ValueError("Replay memory requires at least two samples.")
+    allocated = []
+    previous_step = -1
+    for index, sample in enumerate(samples):
+        if not isinstance(sample, dict):
+            raise ValueError("Replay memory samples must be dictionaries.")
+        step, value = sample.get("step"), sample.get("allocated_bytes")
+        if type(step) is not int or step <= previous_step or (index == 0 and step != 0):
+            raise ValueError("Replay memory sample steps must increase from zero.")
+        if type(value) is not int or value < 0:
+            raise ValueError("Replay allocated bytes must be nonnegative integers.")
+        previous_step = step
+        allocated.append(value)
+    step_deltas = [0, *(current - previous for previous, current in zip(allocated, allocated[1:]))]
+    return {
+        "allocated_stable": all(delta == 0 for delta in step_deltas),
+        "allocated_nonincreasing": all(delta <= 0 for delta in step_deltas),
+        "allocated_delta_bytes": [value - allocated[0] for value in allocated],
+        "allocated_step_delta_bytes": step_deltas,
     }
 
 

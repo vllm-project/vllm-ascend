@@ -279,6 +279,43 @@ def file_sha256(path):
     return digest.hexdigest()
 
 
+def validate_replay_stability(stability, status):
+    """Recompute the memory verdict from samples, including rebounds after frees."""
+    steps = stability.get("steps")
+    samples = stability.get("samples")
+    if type(steps) is not int or steps < 1 or not isinstance(samples, list) or len(samples) < 2:
+        raise ValueError("Full FFN replay stability requires a positive step count and baseline/final samples")
+    if any(
+        not isinstance(sample, dict)
+        or type(sample.get("step")) is not int
+        or sample["step"] < 0
+        or type(sample.get("allocated_bytes")) is not int
+        or sample["allocated_bytes"] < 0
+        for sample in samples
+    ):
+        raise ValueError("Full FFN replay samples require nonnegative integer steps and allocated_bytes")
+    if (
+        samples[0]["step"] != 0
+        or samples[-1]["step"] != steps
+        or any(current["step"] <= previous["step"] for previous, current in zip(samples, samples[1:]))
+    ):
+        raise ValueError("Full FFN replay samples must increase strictly from step 0 through the final step")
+    allocations = [sample["allocated_bytes"] for sample in samples]
+    deltas = [allocated - allocations[0] for allocated in allocations]
+    step_deltas = [0, *(current - previous for previous, current in zip(allocations, allocations[1:]))]
+    stable = all(delta == 0 for delta in deltas)
+    nonincreasing = all(delta <= 0 for delta in step_deltas)
+    for name, expected in (("allocated_stable", stable), ("allocated_nonincreasing", nonincreasing)):
+        if type(stability.get(name)) is not bool or stability[name] != expected:
+            raise ValueError(f"Full FFN replay {name} disagrees with the recorded samples")
+    for name, expected in (("allocated_delta_bytes", deltas), ("allocated_step_delta_bytes", step_deltas)):
+        actual = stability.get(name)
+        if not isinstance(actual, list) or any(type(value) is not int for value in actual) or actual != expected:
+            raise ValueError(f"Full FFN replay {name} disagrees with the recorded samples")
+    if status != ("PASS" if nonincreasing else "ALLOCATION_GROWTH"):
+        raise ValueError("Full FFN profile status disagrees with replay stability measurements")
+
+
 def preserve_full_ep_profile(stage, args, result_dir):
     """Archive the actual child report, never synthesize absent measurements."""
     payloads = []
@@ -304,9 +341,9 @@ def preserve_full_ep_profile(stage, args, result_dir):
     if (
         not isinstance(profile, dict)
         or type(profile.get("schema_version")) is not int
-        or profile["schema_version"] != 2
+        or profile["schema_version"] != 3
     ):
-        raise ValueError("Full FFN profile must be a schema_version=2 JSON object")
+        raise ValueError("Full FFN profile must be a schema_version=3 JSON object")
     if profile.get("status") not in ("PASS", "ALLOCATION_GROWTH"):
         raise ValueError("Full FFN profile has an unknown or missing status")
     sections = (
@@ -322,14 +359,7 @@ def preserve_full_ep_profile(stage, args, result_dir):
         raise ValueError("Full FFN profile is missing capture, inventory or memory measurements")
     if not isinstance(profile.get("timings"), list) or not profile["timings"]:
         raise ValueError("Full FFN profile has no recorded timings")
-    stability = profile["replay_stability"]
-    if (
-        type(stability.get("steps")) is not int
-        or stability["steps"] < 1
-        or type(stability.get("allocated_stable")) is not bool
-        or stability["allocated_stable"] != (profile["status"] == "PASS")
-    ):
-        raise ValueError("Full FFN profile status disagrees with replay stability measurements")
+    validate_replay_stability(profile["replay_stability"], profile["status"])
     model_path = profile.get("model_path")
     if not isinstance(model_path, str) or Path(model_path).resolve() != args.model:
         raise ValueError("Full FFN profile model does not match this run")
