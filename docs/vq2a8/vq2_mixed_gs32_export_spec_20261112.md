@@ -2,7 +2,8 @@
 
 整理日期：2026-10-13；修订日期：2026-11-12。
 
-当前主线以 `DeepSeek-V4-Flash-0731-32x32-noperm-hot5050125-identity-v3` 为权重基础。
+本文格式的权重基础为 `DeepSeek-V4-Flash-0731-32x32-noperm-hot5050125-identity-v3`。
+当前部署使用 `20261113-scale13zero` 副本，完整路径和准备步骤见 [运行入口](README.md)；本规范的字段定义保持不变。
 第 1～6 节定义自然输入列顺序的 routed experts 混精格式；第 7 节规定非 routed 部分使用
 原始 `DeepSeek-V4-Flash-0731` 的字段名称，dtype 和 shape 沿用已核对的
 `DeepSeek-V4-Flash-0731-vq2a8-mixed-gs32` 格式，与原始 0731 对应张量一致。

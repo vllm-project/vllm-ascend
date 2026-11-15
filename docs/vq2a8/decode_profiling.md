@@ -8,6 +8,8 @@ batch=64 表示这一步为 64 条请求各生成一个 token；TP4 会产生 4 
 
 在已经能正常运行吞吐测试的 Ascend 环境执行。VQ2A8 需要已安装当前源码的完整 FFN ACLNN 算子；
 采集工具会复用启动工具的制品检查。先停止占用所选设备的推理服务，在仓库根目录依次执行下面两组命令。
+VQ2A8 统一使用 `20261113-scale13zero` 副本，准备命令见 [scale repack](1.md#1-scale-repack)；
+省略 `--model` 时工具也使用该路径。Baseline 仍使用原始 0731 权重。
 
 ### 1.1 Baseline
 
@@ -27,7 +29,7 @@ python -m tools.profile_vq2a8_decode \
 ```bash
 python -m tools.profile_vq2a8_decode \
   --variant vq2a8 \
-  --model /mnt/share/g00872988/DeepSeek-V4-Flash-0731-32x32-noperm-hot5050125-identity-v3-export-20261103 \
+  --model /mnt/share/g00872988/DeepSeek-V4-Flash-0731-32x32-noperm-hot5050125-identity-v3-20261113-scale13zero \
   --devices 4,5,6,7 \
   --batch-size 64 --input-tokens 1024 --warmup-decode-steps 8 \
   --max-num-seqs 64 --max-num-batched-tokens 8192 \
@@ -100,7 +102,7 @@ python -m tools.profile_vq2a8_decode --variant vq2a8 --devices 4,5,6,7 --batch-s
 ```bash
 ASCEND_RT_VISIBLE_DEVICES=4,5,6,7 python -m pytest -sv \
   tests/e2e/nightly/test_vq2a8_gs32_dsa_overlap.py \
-  --vq2a8-model /mnt/share/g00872988/DeepSeek-V4-Flash-0731-32x32-noperm-hot5050125-identity-v3-export-20261103
+  --vq2a8-model /mnt/share/g00872988/DeepSeek-V4-Flash-0731-32x32-noperm-hot5050125-identity-v3-20261113-scale13zero
 ```
 
 该测试依次加载 eager/graph × DSA 关/开四种配置，比较生成 token 和 logprobs，

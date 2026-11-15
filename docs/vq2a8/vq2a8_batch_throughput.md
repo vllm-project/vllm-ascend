@@ -1,8 +1,8 @@
 # 无 perm VQ2A8 混精模型：1/2/4/8 卡并发吞吐测试
 
-适用分支：`feat/test_vq2a8_v0.3`；更新日期：2026-11-14。
-模型为 `/mnt/share/g00872988/DeepSeek-V4-Flash-0731-32x32-noperm-hot5050125-identity-v3-export-20261103`。
-Linux 路径按内网实际存放位置调整，服务端和客户端使用同一份模型；本地已检查的目录为 `D:\models\DeepSeek-V4-Flash-0731-32x32-noperm-hot5050125-identity-v3-export-20261103`。
+适用分支：`feat/test_vq2a8_v0.3_op2`；更新日期：2026-11-15。
+模型为 `/mnt/share/g00872988/DeepSeek-V4-Flash-0731-32x32-noperm-hot5050125-identity-v3-20261113-scale13zero`。
+Linux 路径按内网实际存放位置调整，服务端和客户端使用同一份模型。已有完整副本时无需重复 [scale repack](1.md#1-scale-repack)。
 本分支只接受自然输入列顺序，旧 `.perm` 张量（包括恒等排列）会被拒绝。
 在内网 Linux 仓库根目录执行，沿用当前环境及与本分支匹配的 GS32 构建产物。
 第 1、2 节可选 TP1/2/4/8，EP 与卡数相同，DP1；第 5 节可选 TP1/DP2/4/8，EP 与 DP 相同。默认四卡。
@@ -54,10 +54,10 @@ DeepSeek V4 的 C128 压缩缓存组在 block size 32 下按 `128 × 32 = 4096` 
 实际还受缓存淘汰和调度影响，不能将目标 90% 写成实测 90%。
 新的 salt 隔离跨轮缓存复用，但旧缓存仍可能占用可回收块，不等同于冷重启空缓存。测试期间暂停其他请求，避免干扰缓存和并发采样。
 
-默认测的是符合[导出规范](vq2_mixed_gs32_export_spec_20261112.md)的 repack 输出：非 routed 主矩阵采用 FP8 权重及动态 MXFP8 激活，routed 字节不变。
+默认测的是符合[导出规范](vq2_mixed_gs32_export_spec_20261112.md)的 `20261113-scale13zero` 输出：非 routed 主矩阵采用 FP8 权重及动态 MXFP8 激活。
+本次 scale repack 只清零 routed VQ2 `out_dim_scale` 的低 13 位，其他权重字节保持不变，不做非 routed BF16→FP8 转换。
 首次使用新权重先执行 [EP4/B64 验收](vq2a8_npu_ci.md#新-repack-权重四卡验收)。
-若对照 repack 前的 BF16 版本，仅切换服务和客户端的模型目录，并将结果标签中的 `nonrouted-fp8` 改为 `nonrouted-bf16`；
-两轮保持代码、卡数、KV、token budget 和请求长度一致。切换 eager/graph 不能代替这组量化前后对照。
+切换模型时同步修改服务端和客户端目录并重启服务；对照两轮保持代码、卡数、KV、token budget 和请求长度一致。
 
 ## 0. 构建标准 ACLNN 算子
 
@@ -97,7 +97,7 @@ set -o pipefail
 NUM_DEVICES=4
 DEVICES=4,5,6,7
 MAX_MODEL_LEN=263168
-export MODEL=/mnt/share/g00872988/DeepSeek-V4-Flash-0731-32x32-noperm-hot5050125-identity-v3-export-20261103
+export MODEL=/mnt/share/g00872988/DeepSeek-V4-Flash-0731-32x32-noperm-hot5050125-identity-v3-20261113-scale13zero
 RESULT_ROOT="$PWD/benchmark-results/batch-throughput"
 SERVE_DIR="$RESULT_ROOT/serve-noperm-mixed-nonrouted-fp8-native-tp${NUM_DEVICES}-$(date +%Y%m%d_%H%M%S)"
 SERVE_LINK="$RESULT_ROOT/current-native-tp${NUM_DEVICES}-8003"
@@ -155,7 +155,7 @@ set -euo pipefail
 NUM_DEVICES=4
 OUTPUT_LEN=1024
 WORKLOADS=(1k-1k-p0 16k-1k-p0 64k-1k-p0 64k-1k-p90 256k-1k-p90)
-MODEL=/mnt/share/g00872988/DeepSeek-V4-Flash-0731-32x32-noperm-hot5050125-identity-v3-export-20261103
+MODEL=/mnt/share/g00872988/DeepSeek-V4-Flash-0731-32x32-noperm-hot5050125-identity-v3-20261113-scale13zero
 BASE_URL=http://127.0.0.1:8003
 RESULT_ROOT="$PWD/benchmark-results/batch-throughput"
 if ! SERVE_DIR=$(readlink -e "$RESULT_ROOT/current-native-tp${NUM_DEVICES}-8003") || \
@@ -297,7 +297,7 @@ DEVICES=4,5,6,7
 MAX_MODEL_LEN=263168
 MAX_NUM_SEQS=$((64 / NUM_DEVICES))
 TOKEN_BUDGET=$((8192 / NUM_DEVICES))
-export MODEL=/mnt/share/g00872988/DeepSeek-V4-Flash-0731-32x32-noperm-hot5050125-identity-v3-export-20261103
+export MODEL=/mnt/share/g00872988/DeepSeek-V4-Flash-0731-32x32-noperm-hot5050125-identity-v3-20261113-scale13zero
 RESULT_ROOT="$PWD/benchmark-results/batch-throughput"
 SERVE_DIR="$RESULT_ROOT/serve-noperm-mixed-nonrouted-fp8-native-dp${NUM_DEVICES}-ep${NUM_DEVICES}-b${MAX_NUM_SEQS}-$(date +%Y%m%d_%H%M%S)"
 SERVE_LINK="$RESULT_ROOT/current-native-dp${NUM_DEVICES}-8005"
@@ -341,7 +341,7 @@ NUM_DEVICES=4
 MAX_NUM_SEQS=$((64 / NUM_DEVICES))
 OUTPUT_LEN=1024
 WORKLOADS=(1k-1k-p0 16k-1k-p0 64k-1k-p0 64k-1k-p90 256k-1k-p90)
-MODEL=/mnt/share/g00872988/DeepSeek-V4-Flash-0731-32x32-noperm-hot5050125-identity-v3-export-20261103
+MODEL=/mnt/share/g00872988/DeepSeek-V4-Flash-0731-32x32-noperm-hot5050125-identity-v3-20261113-scale13zero
 BASE_URL=http://127.0.0.1:8005
 RESULT_ROOT="$PWD/benchmark-results/batch-throughput"
 if ! SERVE_DIR=$(readlink -e "$RESULT_ROOT/current-native-dp${NUM_DEVICES}-8005") || \

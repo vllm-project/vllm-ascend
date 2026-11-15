@@ -1,14 +1,14 @@
 # 无 perm VQ2A8 混精模型：四卡精度评测
 
 所有命令均在内网 Linux 仓库根目录执行。
-当前 VQ2A8 示例适用分支为 `test/vq2a8-perf-20261024`，采用四卡 TP4/EP4、DP1、B64；更新日期：2026-11-07。
-模型为 `/mnt/share/g00872988/DeepSeek-V4-Flash-0731-32x32-noperm-hot5050125-identity-v3-export-20261103`，使用新格式主模型和 `--no-dspark`。
-Linux 路径按内网实际存放位置调整，服务端和客户端使用同一份模型；本地已检查的目录为 `D:\models\DeepSeek-V4-Flash-0731-32x32-noperm-hot5050125-identity-v3-export-20261103`。
+当前 VQ2A8 示例适用分支为 `feat/test_vq2a8_v0.3_op2`，采用四卡 TP4/EP4、DP1、B64；更新日期：2026-11-15。
+模型为 `/mnt/share/g00872988/DeepSeek-V4-Flash-0731-32x32-noperm-hot5050125-identity-v3-20261113-scale13zero`，使用 source-v3 主模型和 `--no-dspark`。
+Linux 路径按内网实际存放位置调整，启动记录与评测客户端须对应同一模型。已有完整副本时无需重复 [scale repack](1.md#1-scale-repack)。
 本分支只接受自然输入列顺序，旧 `.perm` 张量（包括恒等排列）会被拒绝。
 
-本页默认测 repack 后的 FP8 非 routed 权重，格式见[导出规范](vq2_mixed_gs32_export_spec_20261112.md)，首次使用先做 [EP4/B64 验收](vq2a8_npu_ci.md#新-repack-权重四卡验收)。
-其运行时还包含动态 MXFP8 激活量化；转换报告的权重误差不能替代整模精度评测。
-对照 repack 前的 BF16 权重时，切换模型路径，并将标签中的 `nonrouted-fp8` 改为 `nonrouted-bf16`；其余代码、服务和评测参数保持一致。
+本页模型的非 routed 主矩阵使用 FP8，格式见[导出规范](vq2_mixed_gs32_export_spec_20261112.md)，首次使用先做 [EP4/B64 验收](vq2a8_npu_ci.md#新-repack-权重四卡验收)。
+`scale13zero` 仅清零 routed VQ2 `out_dim_scale` 的低 13 位，保留其他权重字节，不进行非 routed BF16→FP8 转换。
+运行时还包含动态 MXFP8 激活量化；scale repack 报告不能替代整模精度评测。
 
 其他指南：[NPU CI 回归](vq2a8_npu_ci.md) · [吞吐测试](vq2a8_batch_throughput.md) ·
 [框架接入说明](vq2a8_gs32.md)。
@@ -145,7 +145,7 @@ pip 25.2 才默认启用下载续传；本节用独立下载避免必须先升�
 
 ```bash
 set -o pipefail
-export MODEL=/mnt/share/g00872988/DeepSeek-V4-Flash-0731-32x32-noperm-hot5050125-identity-v3-export-20261103
+export MODEL=/mnt/share/g00872988/DeepSeek-V4-Flash-0731-32x32-noperm-hot5050125-identity-v3-20261113-scale13zero
 SERVE_DIR="$PWD/benchmark-results/accuracy/serve-noperm-mixed-nonrouted-fp8-native-tp4-b64-$(date +%Y%m%d_%H%M%S)"
 mkdir -p benchmark-results/accuracy &&
 mkdir "$SERVE_DIR" &&

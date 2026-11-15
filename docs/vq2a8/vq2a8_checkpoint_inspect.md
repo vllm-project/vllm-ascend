@@ -10,7 +10,7 @@
 在仓库根目录执行，将 `MODEL` 改成当前加载失败的权重目录；采集期间不要同时导出或修改该目录：
 
 ```bash
-MODEL=/mnt/share/g00872988/DeepSeek-V4-Flash-0731-32x32-noperm-hot5050125-identity-v3
+MODEL=/mnt/share/g00872988/DeepSeek-V4-Flash-0731-32x32-noperm-hot5050125-identity-v3-20261113-scale13zero
 
 python tools/inspect_vq2a8_checkpoint.py \
   --model "$MODEL" \
@@ -20,6 +20,7 @@ python tools/inspect_vq2a8_checkpoint.py \
 ```
 
 默认只读 JSON 配置和所有 safetensors 文件头，核对文件大小、偏移、索引、张量名称、dtype 和 shape。
+`--contract export-20261103` 是工具保留的格式检查选项名，不是要加载的旧模型目录。
 上面的 `--sample-values` 额外从识别到的 source-v3 专家中分散抽样：
 `out_dim_scale`、`codebooks`、MXFP4 `scale` 各最多 8 个 Tensor，每个不超过 4 MiB。
 它检查缩放位模式和 NaN，并记录抽样字节的 SHA256；不会扫描全部权重数据。
@@ -89,7 +90,7 @@ python tools/repack_vq2a8_dspark.py --output "$MODEL/dspark" --verify-only
 | 报告分类或问题 | 处理方向 |
 | --- | --- |
 | `source_v1_candidate` | 可能需要现有 v1→v3 转换；先运行下方 dry-run，确认 manifest 与实际布局满足转换器输入要求 |
-| `source_v3_candidate` | 符合当前加载器约定的 v3 可直接加载；不要再次套用 v1→v3 转换器 |
+| `source_v3_candidate` | 不需 v1→v3 布局转换；仍需满足完整 FFN 的 scale 低 13 位为零等运行时约束 |
 | `mixed_or_conflicting` | 配置、格式标记或实际张量布局冲突，先核对导出来源，不能只修改版本号 |
 | `dspark_original_package` | 识别到现有 DSpark 打包格式；结合包结构问题判断，无需套用 GS32 v1→v3 转换器 |
 | `dspark_candidate` | 有 DSpark 配置依据，但仍需检查完整草稿结构、来源和主模型兼容性 |
@@ -109,7 +110,8 @@ python tools/convert_vq2_mixed_gs32_v3.py --source "$MODEL" --dry-run
 
 加载器与导出规范统一要求三字段 VQ2、两字段 MXFP4，完整覆盖所有层与专家（包括 hash 层）。
 v1→v3 工具仅用于符合自然输入列顺序的源权重布局转换，也拒绝带 `.perm` 的输入。
-当前 `32x32-noperm-hot5050125-identity-v3` 已是 v3，结构检查通过后无需再次转换。
+当前 `20261113` 模型已是 v3，无需 v1→v3 布局转换；部署使用其 `20261113-scale13zero` 副本。
+本工具的结构及抽样检查不验证全部 scale 的低 13 位；相关加载错误按 [scale repack](1.md#1-scale-repack) 处理。
 
 文件头不能证明 Gate/Up 行序、码本 tile 轴顺序、自然输入列的数值语义、权重来源或数值正确。
 非专家权重的完整名称映射、缺失项和 Attention 形状仍需配套加载器校验；抽样未覆盖的值也未验证。

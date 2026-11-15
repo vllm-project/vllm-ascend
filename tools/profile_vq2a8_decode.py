@@ -23,7 +23,7 @@ from pathlib import Path
 from tools import serve_vq2a8 as serve
 
 BASELINE_MODEL = "/mnt/share/g00872988/DeepSeek-V4-Flash-0731"
-VQ2A8_MODEL = BASELINE_MODEL + "-32x32-noperm-hot5050125-identity-v3-export-20261103"
+VQ2A8_MODEL = BASELINE_MODEL + "-32x32-noperm-hot5050125-identity-v3-20261113-scale13zero"
 MAX_GENERATED_TOKENS = 1024
 MAX_WARMUP_STEPS = MAX_GENERATED_TOKENS - 2
 PROMPT_VOCAB_LIMIT = 10000

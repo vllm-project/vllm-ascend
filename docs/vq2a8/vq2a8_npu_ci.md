@@ -23,6 +23,7 @@ CPU `--suite all` 入口为 [CPU 回归脚本](../../tools/run_vq2a8_cpu_tests.p
 - 真实运行需要 Linux 和 Ascend950；`kernels` 使用一张卡，`pr`、`nightly` 使用两张卡，新增四卡 profile 使用四张卡和 MRV2。
 - `MODEL` 沿用已准备好的 **DeepSeek-V4 mixed GS32 source-v3 checkpoint 的绝对路径**。
   目录中必须有 `config.json` 和 `model.safetensors.index.json`；旧版 source/artifact 布局不能替代 source-v3。
+  当前统一使用 `20261113-scale13zero` 副本；VQ2 scale 低 13 位必须为零，准备命令见 [scale repack](1.md#1-scale-repack)。
 - 完整 FFN 使用标准安装的 ACLNN 算子，无独立运行目录。
 - 整模型测试还需要完整的 `vllm_ascend_C` 扩展及配套 ACLNN 算子，包括 SAS/QLI AICPU metadata 修复。
   更新相关源码后通过标准安装重建配套扩展与 ACLNN 包。
@@ -52,11 +53,11 @@ test -f "$MODEL/model.safetensors.index.json"
 
 ## 新 repack 权重四卡验收
 
-本节仅检查当前 `-export-20261103` 权重的 TP4/EP4、MRV2 路径，不运行其他卡数或单卡 baseline。
+本节仅检查当前 `20261113-scale13zero` 权重的 TP4/EP4、MRV2 路径，不运行其他卡数或单卡 baseline。
 原有两卡入口保持可用。先停止占用所选四张卡的服务，在仓库根目录设置：
 
 ```bash
-export MODEL=/mnt/share/g00872988/DeepSeek-V4-Flash-0731-32x32-noperm-hot5050125-identity-v3-export-20261103
+export MODEL=/mnt/share/g00872988/DeepSeek-V4-Flash-0731-32x32-noperm-hot5050125-identity-v3-20261113-scale13zero
 export ASCEND_RT_VISIBLE_DEVICES=4,5,6,7
 export TMPDIR=/tmp
 export VLLM_RPC_BASE_PATH=/tmp

@@ -194,10 +194,15 @@ def test_plan_preserves_real_weights_graph_mode_and_tp_layout(variant):
     if variant == "vq2a8":
         assert options["quantization"] == "vq2a8"
         assert "vq2a8" not in options["additional_config"]
-        assert options["quantization"] == "vq2a8"
+        expected_model = Path(
+            "/mnt/share/g00872988/DeepSeek-V4-Flash-0731-32x32-noperm-hot5050125-identity-v3-20261113-scale13zero"
+        )
     else:
         assert "quantization" not in options
         assert options["additional_config"]["multistream_overlap_shared_expert"]
+        expected_model = Path("/mnt/share/g00872988/DeepSeek-V4-Flash-0731")
+    assert args.model == expected_model
+    assert Path(options["model"]) == expected_model.resolve()
 
 
 @pytest.mark.parametrize("dsa_overlap", [False, True])

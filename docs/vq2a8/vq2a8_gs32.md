@@ -93,7 +93,8 @@ SWA 和压缩 KV 都使用 608 字节的物理行；模型的 BF16 计算 dtype 
 更新 Python 代码后重新启动服务即可应用此项修复，无须因此重新转换 checkpoint。
 应先确认 `/v1/models` 返回成功，再验证首个生成请求；仅通过启动预热不代表完整推理验收。
 
-当前主线使用 `DeepSeek-V4-Flash-0731-32x32-noperm-hot5050125-identity-v3-export-20261103`；
+当前分支使用 `DeepSeek-V4-Flash-0731-32x32-noperm-hot5050125-identity-v3-20261113-scale13zero`；
+由原始 `20261113` 目录按 [scale repack](1.md#1-scale-repack) 生成，已有完整副本无需重复转换。
 非 routed 张量的导出与转换边界见[导出规范](vq2_mixed_gs32_export_spec_20261112.md#7-非-routed-权重导出格式与-mtp-边界)。
 历史 source-v1 的布局转换工具仅接收已满足自然输入列顺序的源权重，拒绝带 `.perm` 的输入：
 

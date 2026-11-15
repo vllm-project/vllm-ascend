@@ -3,6 +3,17 @@
 本分支基于现有 vLLM Ascend v0.30.0 集成，使用 source-v3 无 perm 混精权重和
 标准 ACLNN 完整 FFN。默认 decode 图回放，prefill eager；通过 `quantization=vq2a8` 接入。
 
+当前分支为 `feat/test_vq2a8_v0.3_op2`。运行、评测与 profiling 统一使用以下 scale repack 输出：
+
+```bash
+export MODEL=/mnt/share/g00872988/DeepSeek-V4-Flash-0731-32x32-noperm-hot5050125-identity-v3-20261113-scale13zero
+```
+
+原始 `20261113` 目录仅作为 [scale repack](1.md#1-scale-repack) 的输入。
+已有完整 `-scale13zero` 副本时直接使用；切换模型路径后需重启服务，无需因此重编译算子。
+如果加载时报 `out_dim_scale requires the low 13 FP32 bits to be zero`，先核对实际启动的模型路径；
+目录后缀本身不证明内容已转换，加载器仍会检查真实 scale。Baseline 使用原始 `DeepSeek-V4-Flash-0731`。
+
 | 工作 | 入口 |
 | --- | --- |
 | 功能、模型格式与支持边界 | [集成说明](vq2a8_gs32.md)、[运行时契约](vq2a8_gs32_runtime.md) |

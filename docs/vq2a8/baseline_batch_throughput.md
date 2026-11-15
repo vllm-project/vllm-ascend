@@ -1,6 +1,6 @@
 # 原始 DeepSeek-V4-Flash-0731：TP4 / DP4 吞吐测评
 
-适用分支：`test/vq2a8-perf-20261024`；更新日期：2026-11-09。
+适用分支：`feat/test_vq2a8_v0.3_op2`；更新日期：2026-11-15。
 baseline 权重路径为 `/mnt/share/g00872988/DeepSeek-V4-Flash-0731`，在内网 Linux 仓库根目录执行。
 
 这里的 baseline 是原始 checkpoint：Attention 主矩阵使用 MXFP8，routed MoE 使用 MXFP4/W4A8，不能标记为 BF16 或全 FP8 模型。
