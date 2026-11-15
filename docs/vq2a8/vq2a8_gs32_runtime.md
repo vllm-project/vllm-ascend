@@ -18,6 +18,11 @@ VQ2 `out_dim_scale` 的 uint64 高 32 位须为零，低 32 位表示正有限 F
 加载器检查以上约束，不会截断 scale、改写 checkpoint 或静默切换后端。
 格式本身的定义与运行时支持范围分开，详见[导出规范](vq2_mixed_gs32_export_spec_20261112.md)。
 
+### 离线 scale repack
+
+已有模型的 VQ2 `out_dim_scale` 若不满足低 13 位为零，按 [scale repack 命令](1.md)生成独立副本。
+工具保留原模型，只清零 scale 低 13 位；现有加载限制保持不变。
+
 ## 完整 FFN 框架开销优化
 
 使用上游 MoE token 分发、结果合并及并行通信接口。完整 FFN 的本地专家按逻辑编号递增存储，
