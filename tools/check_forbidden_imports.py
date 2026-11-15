@@ -46,6 +46,8 @@ CHECK_IMPORTS = {
             # Backport the upstream MessageQueue pickle protocol and test its wire format.
             "vllm_ascend/patch/platform/patch_shm_broadcast.py",
             "tests/ut/patch/platform/test_patch_shm_broadcast.py",
+            # Round-trip only a locally constructed config to verify worker-native state is omitted.
+            "tests/ut/quantization/test_vq2a8_gs32_startup.py",
         },
     ),
     "re": ForbiddenImport(
@@ -58,6 +60,15 @@ CHECK_IMPORTS = {
             "tests/e2e/doctests/scripts/doctest_helper.py",
             # Verify that the upstream stdlib re.Pattern copyreg reducer is preserved.
             "tests/ut/patch/platform/test_patch_shm_broadcast.py",
+            # Standalone checkpoint inspection and byte-copy repacking use only the stdlib.
+            "tools/inspect_vq2a8_checkpoint.py",
+            "tools/repack_vq2a8_dspark.py",
+            # Offline transform tools require only NumPy / CPU PyTorch, not project dependencies.
+            "tools/inspect_vq2a8_transforms.py",
+            "tools/repack_vq2a8_non_routed.py",
+            # The independent ACLNN harness uses the stdlib; its generators have their own requirements.
+            "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/"
+            "examples/arch35/mixed_w2_w4_test/run_precision.py",
         },
     ),
     "triton": ForbiddenImport(

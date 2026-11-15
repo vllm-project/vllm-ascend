@@ -39,6 +39,7 @@
 #include "mc2/dispatch_ffn_combine/dispatch_ffn_combine_torch_adpt.h"
 #include "gmm/grouped_matmul_swiglu_quant_weight_nz_tensor_list/grouped_matmul_swiglu_quant_torch_adpt.h"
 #include "gmm/grouped_matmul_swiglu_quant_v2/grouped_matmul_swiglu_quant_v2_torch_adpt.h"
+#include "gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/mixed_w2_w4_grouped_matmul_torch_adpt.h"
 #include "moe/moe_gating_top_k/moe_gating_top_k_torch_adpt.h"
 #include "attention/sparse_flash_attention/sparse_flash_attention_torch_adpt.h"
 #include "attention/sparse_flash_mla/sparse_flash_mla_torch_adpt.h"
@@ -2914,6 +2915,13 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "                                                  (Tensor output, Tensor output_scale)"
     );
     ops.impl("grouped_matmul_swiglu_quant_v2", torch::kPrivateUse1, &vllm_ascend::grouped_matmul_swiglu_quant_v2);
+    ops.def(
+        "mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz(Tensor x, Tensor gate_weight, Tensor gate_aux, "
+        "Tensor gate_norm, Tensor down_weight, Tensor down_aux, Tensor down_norm, Tensor x_scale, "
+        "Tensor counts, Tensor gate_bitmap, Tensor down_bitmap, int swiglu_variant) -> "
+        "(Tensor output, Tensor intermediate_scale)");
+    ops.impl("mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz", torch::kPrivateUse1,
+             &vllm_ascend::mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz);
 
     // fused_quant_lightning_indexer_manage (nanovllm fused_li_manage_mtp port, quantized C8 variant)
     ops.def(

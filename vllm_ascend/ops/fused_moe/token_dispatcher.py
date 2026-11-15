@@ -414,6 +414,23 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
         expert_tokens = expert_tokens.to(torch.int64)
         group_list_type = 1  # `count` mode
 
+        # init_routing leaves stale padding. Ordinary GMM/DSpark paths need it
+        # cleared before activation. GS32 explicitly masks these rows while
+        # quantizing and defines output padding itself, so this pass is redundant.
+        # Read the capability from this invocation: target and draft may share
+        # a dispatcher without sharing their MLP's padding contract.
+        if not token_dispatch_input.mlp_ignores_dispatch_padding:
+            _pad_mask = (
+                torch.arange(sorted_hidden_states.shape[0], device=sorted_hidden_states.device) >= expert_tokens.sum()
+            )
+            # Scalar masked_fill rejects fp8 (161002). A uint8 view avoids that
+            # dtype limitation and keeps the operation device-only in graphs.
+            if sorted_hidden_states.dtype == torch.float8_e4m3fn:
+                _keep = (~_pad_mask).to(torch.uint8).unsqueeze(-1)
+                sorted_hidden_states = (sorted_hidden_states.view(torch.uint8) * _keep).view(torch.float8_e4m3fn)
+            else:
+                sorted_hidden_states.masked_fill_(_pad_mask.unsqueeze(-1), 0)
+
         return MoETokenDispatchOutput(
             hidden_states=sorted_hidden_states,
             dynamic_scale=dynamic_scale if with_quant else None,

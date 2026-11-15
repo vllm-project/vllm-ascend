@@ -70,6 +70,8 @@ class MoEQuantParams:
 
     @property
     def dispatch_with_quant(self) -> bool:
+        # VQ2A8 quantizes live routed rows with its GS32 rounding/validity
+        # contract; communication and token reordering retain BF16 activations.
         return self.quant_type in (
             QuantType.W8A8,
             QuantType.W4A8,
