@@ -325,8 +325,8 @@ thinking/no-thinking 示例均预留 131072 输出，输入可用空间为 13107
 
 ```bash
 # Thinking：GPQA Diamond / AIME25 完整评测
-SERVE_DIR=$(readlink -e "$PWD/benchmark-results/accuracy/current-native-8003")
-test -s "$SERVE_DIR/service-runtime.json"
+SERVE_DIR=$(readlink -e "$PWD/benchmark-results/accuracy/current-native-8003") &&
+test -s "$SERVE_DIR/service-runtime.json" &&
 python tools/tests/run_vq2a8_accuracy_suite.py \
   --runtime-record "$SERVE_DIR/service-runtime.json" \
   --base-url http://127.0.0.1:8003 \
@@ -341,6 +341,8 @@ python tools/tests/run_vq2a8_accuracy_suite.py \
   --result-dir benchmark-results/accuracy
 
 # No thinking：复用同一个服务，每题输出上限同样为 131072
+SERVE_DIR=$(readlink -e "$PWD/benchmark-results/accuracy/current-native-8003") &&
+test -s "$SERVE_DIR/service-runtime.json" &&
 python tools/tests/run_vq2a8_accuracy_suite.py \
   --runtime-record "$SERVE_DIR/service-runtime.json" \
   --base-url http://127.0.0.1:8003 \
@@ -371,6 +373,10 @@ python tools/tests/run_vq2a8_accuracy_suite.py \
 
 也可以使用 `bash tools/tests/run_vq2a8_evalscope_accuracy.sh`，参数相同。
 `current-native-8003` 指向最近一次启动目录，重启服务时自动更新；运行前仍需确认本轮服务已就绪。
+终端 A 的变量不会自动传入终端 B；单独运行 thinking 或 no-thinking 时，须连同上面的 `SERVE_DIR` 和 `test` 两行一起复制。
+`/service-runtime.json` 报错表示变量为空。目录定位或文件检查失败时，`&&` 会阻止启动评测。
+若使用旧版 `1.md` 启动而没有创建链接，手动将 `SERVE_DIR` 设置为当轮服务日志中的 `auto-kv-b64-时间戳` 目录，
+检查其中的 `service-runtime.json` 后执行评测；不要选取其他服务的记录。修改 `--repeats` 时，也同步修改标签中的 `r20`。
 `--runtime-record` 校验服务的模型 root 与启动记录一致，并将服务版本、模型配置/index SHA256、
 算子 schema、制品 hash 和启动配置保存在 `summary.json`，原始记录也复制到结果目录。
 启动身份不能证明内核实时执行；无启动记录时仍允许旧命令，但对应身份字段会为空。
