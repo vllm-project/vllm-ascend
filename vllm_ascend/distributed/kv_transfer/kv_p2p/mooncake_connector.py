@@ -82,6 +82,15 @@ from vllm_ascend.utils import (
     get_kv_cache_tensor_layers,
     model_uses_sfa_sparse,
 )
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_scheduler import (
+    BIDIR_HASH_BLOCK_SIZE,
+    CHECK_PENDING_MSG,
+    PENDING_YES_MSG,
+    MooncakeSchedulerRecvingThread,
+    MooncakeSchedulerSendingThread,
+    _bidir_block_hash,
+    _bidir_block_hash_chain,
+)
 
 # isort: off
 if TYPE_CHECKING:
@@ -1800,6 +1809,10 @@ class MooncakeConnectorScheduler:
         self._reqs_need_recv: dict[str, tuple[Request, BlockIds, BlockIds, int]] = {}
         self._reqs_need_send: dict[str, float] = {}
         self._reqs_in_batch: set[str] = set()
+        # D request -> (P scheduler host, port, P request id) for bidir DONE ack.
+        self._reqs_recv_info: dict[str, tuple[str, int, str]] = {}
+        # Bidirectional pull-in-flight state: request -> (Request, external count).
+        self._bidir_pull_state: dict[str, tuple[Request, int]] = {}
 
         # master-slave meta information for cross-nodes
         self.multi_nodes_meta_mapping: dict[str, dict[str, Any]] = {}
@@ -1807,6 +1820,44 @@ class MooncakeConnectorScheduler:
         self.use_compress = self._model_uses_compress()
         self.group_transfer_info = [self._get_group_transfer_info(group) for group in kv_cache_config.kv_cache_groups]
         self.need_truncate = self.use_compress or any(info.is_state_group for info in self.group_transfer_info)
+
+        # Bidirectional KV transfer: D-side delayed-free retention with
+        # TTL + budget, so the next turn's P can pull D's KV (hash-aligned).
+        # Reuses the MooncakePullConnector's sending/recving threads.
+        is_d_node = vllm_config.kv_transfer_config.is_kv_consumer
+        bidir_flag = (
+            vllm_config.kv_transfer_config.get_from_extra_config("bidirectional_kv_xfer", False)
+            or envs.VLLM_ASCEND_BIDIRECTIONAL_KV_XFER
+        )
+        self.is_bidirectional_kv_xfer_enabled = bool(bidir_flag) and is_d_node
+        if self.is_bidirectional_kv_xfer_enabled:
+            self.decoder_kv_blocks_ttl = int(
+                vllm_config.kv_transfer_config.get_from_extra_config(
+                    "decoder_kv_blocks_ttl", 480
+                )
+            )
+            self.decoder_kv_block_budget = int(
+                vllm_config.kv_transfer_config.get_from_extra_config(
+                    "decoder_kv_block_budget", max(1, kv_cache_config.num_blocks // 5)
+                )
+            )
+            logger.info(
+                "Bidirectional KV: decoder pinned-block budget=%d (pool=%d blocks), ttl=%ds",
+                self.decoder_kv_block_budget,
+                kv_cache_config.num_blocks,
+                self.decoder_kv_blocks_ttl,
+            )
+        # Sending thread manages D-side delayed-free blocks (TTL sweep + LRU
+        # eviction). Needed by both bidir (guaranteed retention) and the
+        # standard D-side delay-free path.
+        self._sending_thread = MooncakeSchedulerSendingThread(
+            get_ip(), self.side_channel_port
+        )
+        self._recving_thread = MooncakeSchedulerRecvingThread(
+            self._sending_thread.ready_event
+        )
+        self._sending_thread.start()
+        self._recving_thread.start()
 
     def _model_uses_compress(self) -> bool:
         hf_config = getattr(self.vllm_config.model_config, "hf_config", None)
@@ -1901,6 +1952,50 @@ class MooncakeConnectorScheduler:
                 transfer_block_ids.append([block_id for block_id in window_blocks if block_id != 0])
         return tuple(transfer_block_ids)
 
+    def _check_remote_pending(self, params: dict[str, Any]) -> bool:
+        """Ask D's scheduler whether this session's blocks are still pinned.
+
+        The proxy cannot sense early D-side eviction (LRU under budget
+        pressure, expiry sweep, engine restart). A "no" (or any probe
+        error, including timeout) makes the caller fall back to a full
+        local prefill, which is always correct.
+        """
+        path = make_zmq_path("tcp", str(params["remote_host"]), int(params["remote_port"]))
+        sock = None
+        try:
+            import msgspec
+
+            ctx = zmq.Context()
+            sock = make_zmq_socket(
+                ctx=ctx, path=path, socket_type=zmq.REQ, bind=False
+            )
+            sock.setsockopt(zmq.SNDTIMEO, 2000)
+            sock.setsockopt(zmq.RCVTIMEO, 2000)
+            from vllm.distributed.kv_transfer.kv_connector.utils import (
+                ensure_zmq_recv,
+                ensure_zmq_send,
+            )
+
+            ensure_zmq_send(
+                sock,
+                msgspec.msgpack.encode(
+                    (CHECK_PENDING_MSG, str(params["remote_request_id"]))
+                ),
+                path,
+            )
+            return ensure_zmq_recv(sock, path) == PENDING_YES_MSG
+        except Exception:
+            logger.warning(
+                "Bidirectional KV liveness probe to %s failed for request %s; "
+                "assuming remote blocks are gone (local prefill fallback)",
+                path,
+                params.get("remote_request_id"),
+            )
+            return False
+        finally:
+            if sock is not None:
+                sock.close(linger=0)
+
     def _state_prefill_token_count(self, num_prompt_tokens: int) -> int:
         """D-side only. Returns N-1 for Mamba models since the decoder
         always recomputes the last token and must start from h(N-1)."""
@@ -1949,6 +2044,11 @@ class MooncakeConnectorScheduler:
         For remote prefill, pull all prompt blocks from remote
         asynchronously relative to engine execution.
 
+        Bidirectional KV transfer: when the proxy injects D's full-sequence
+        params (do_remote_decode=True + remote_block_hashes), align the
+        current prompt against D's hash chain to find the exact token
+        boundary and only pull blocks beyond local prefix-cache coverage.
+
         Args:
             request (Request): the request object.
             num_computed_tokens (int): the number of locally
@@ -1976,8 +2076,74 @@ class MooncakeConnectorScheduler:
             if count > 0:
                 return count, True
 
+        # Bidirectional KV transfer: D has blocks for part of this prompt
+        # (session-scoped, injected by the proxy). Use hash-chain alignment
+        # to find the exact token boundary and pull only the blocks beyond
+        # local prefix-cache coverage.
+        if (
+            params is not None
+            and params.get("do_remote_decode")
+            and params.get("remote_block_ids")
+            and not params.get("_remote_blocks_processed")
+            and all(
+                p in params
+                for p in ("remote_engine_id", "remote_request_id", "remote_host", "remote_port")
+            )
+        ):
+            return self._bidir_get_num_new_matched_tokens(request, num_computed_tokens, params)
+
         # No remote prefill for this request.
         return 0, False
+
+    def _bidir_get_num_new_matched_tokens(
+        self, request: "Request", num_computed_tokens: int, params: dict[str, Any]
+    ) -> tuple[int, bool]:
+        """Hash-chain alignment for bidirectional D-to-P KV pull."""
+        remote_block_hashes = params.get("remote_block_hashes") or None
+        if remote_block_hashes:
+            remote_block_size = params.get("remote_block_size") or self.block_size
+            local_token_ids = list(request.prompt_token_ids or [])
+            local_hashes = _bidir_block_hash_chain(
+                local_token_ids,
+                remote_block_size,
+                max_blocks=len(remote_block_hashes),
+            )
+            matched_blocks = 0
+            for local_hash, remote_hash in zip(local_hashes, remote_block_hashes):
+                if local_hash != remote_hash:
+                    break
+                matched_blocks += 1
+            aligned_tokens = matched_blocks * remote_block_size
+            count = min(aligned_tokens, request.num_prompt_tokens) - num_computed_tokens
+            logger.info(
+                "Bidirectional KV hash-align: matched %d blocks (%d tokens) of "
+                "%d remote hashes; prompt_tokens=%d, num_computed_tokens=%d, external_count=%d",
+                matched_blocks,
+                aligned_tokens,
+                len(remote_block_hashes),
+                request.num_prompt_tokens,
+                num_computed_tokens,
+                max(count, 0),
+            )
+        else:
+            # No hash chain: conservative fallback to D's reported prompt length.
+            remote_prompt_tokens = params.get("remote_num_prompt_tokens") or 0
+            count = min(remote_prompt_tokens, request.num_prompt_tokens) - num_computed_tokens
+
+        # Liveness probe: D may have evicted these blocks before TTL.
+        if count > 0 and not self._check_remote_pending(params):
+            logger.info(
+                "Bidirectional KV: remote blocks for request %s are no longer "
+                "pinned on D; falling back to local prefill",
+                request.request_id,
+            )
+            return 0, False
+
+        if count <= 0:
+            return 0, False
+        # Reserve the last token for local prefill to avoid num_new_tokens=0.
+        count -= 1
+        return count, False
 
     def update_state_after_alloc(self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int):
         params = request.kv_transfer_params
@@ -2007,6 +2173,36 @@ class MooncakeConnectorScheduler:
                 assert num_external_tokens == 0
             # Only trigger 1 KV transfer per request.
             params["do_remote_prefill"] = False
+
+        # Bidirectional KV transfer: P pulls blocks from D
+        if (
+            params is not None
+            and params.get("do_remote_decode")
+            and params.get("remote_block_ids")
+            and not params.get("_remote_blocks_processed")
+        ):
+            required_remote_fields = (
+                "remote_engine_id",
+                "remote_host",
+                "remote_port",
+                "remote_request_id",
+            )
+            if all(field in params for field in required_remote_fields):
+                remote = (
+                    params["remote_host"],
+                    params["remote_port"],
+                    params["remote_request_id"],
+                )
+                if num_external_tokens > 0:
+                    self._reqs_need_recv[request.request_id] = (
+                        request,
+                        blocks.get_unhashed_block_ids_all_groups(),
+                        blocks.get_block_ids(),
+                        num_external_tokens,
+                    )
+                    self._reqs_recv_info[request.request_id] = remote
+            # Mark as processed to avoid duplicate transfers
+            params["_remote_blocks_processed"] = True
 
     def build_connector_meta(
         self,
@@ -2080,6 +2276,78 @@ class MooncakeConnectorScheduler:
         computed_block_ids = self._get_swa_transfer_block_ids(computed_block_ids)
         computed_block_lens = [len(block_id_list) for block_id_list in computed_block_ids]
         delay_free_blocks = sum(computed_block_lens) > 0
+
+        if delay_free_blocks and self.is_bidirectional_kv_xfer_enabled:
+            # Bidirectional KV: D retains blocks with TTL + budget so the
+            # next turn's P can pull them (session-scoped, content-verified).
+            prompt_token_ids = request.prompt_token_ids or []
+            output_token_ids = list(request.output_token_ids or [])
+            full_seq = list(prompt_token_ids) + output_token_ids
+            advertised_len = len(full_seq)
+            prompt_len = len(prompt_token_ids)
+            bidir_block_ids = self._get_transfer_block_ids(block_ids, advertised_len)
+            bidir_block_ids = self._get_swa_transfer_block_ids(bidir_block_ids)
+            num_bidir_blocks = sum(len(g) for g in bidir_block_ids)
+            if num_bidir_blocks <= 0:
+                return False, None
+            # Budget management: sweep expired + LRU evict oldest.
+            current_pinned = (
+                self._sending_thread.total_pinned_blocks if self._sending_thread else 0
+            )
+            if current_pinned + num_bidir_blocks > self.decoder_kv_block_budget:
+                if self._sending_thread is not None:
+                    self._sending_thread.sweep_expired_blocks()
+                    self._sending_thread.evict_oldest_for_budget(
+                        num_bidir_blocks, self.decoder_kv_block_budget
+                    )
+                    current_pinned = self._sending_thread.total_pinned_blocks
+            if current_pinned + num_bidir_blocks > self.decoder_kv_block_budget:
+                logger.warning(
+                    "Bidirectional KV: block budget exhausted (%d+%d > %d), skipping delay-free for request %s",
+                    current_pinned,
+                    num_bidir_blocks,
+                    self.decoder_kv_block_budget,
+                    request.request_id,
+                )
+                return False, None
+            # Compute the hash chain for full-sequence alignment.
+            remote_block_hashes = _bidir_block_hash_chain(
+                full_seq, BIDIR_HASH_BLOCK_SIZE
+            )
+            # Handle partial last block: hash the tail tokens.
+            tail_start = len(remote_block_hashes) * BIDIR_HASH_BLOCK_SIZE
+            remote_tail_hash = None
+            if advertised_len > tail_start:
+                tail_parent = remote_block_hashes[-1] if remote_block_hashes else ""
+                remote_tail_hash = _bidir_block_hash(
+                    tail_parent, full_seq[tail_start:]
+                )
+            if self._sending_thread is not None:
+                self._sending_thread.add_delayed_request_with_blocks(
+                    request.request_id, num_bidir_blocks, self.decoder_kv_blocks_ttl
+                )
+            logger.info(
+                "Bidirectional KV: Delaying free of %d blocks for request %s with TTL %d seconds",
+                num_bidir_blocks,
+                request.request_id,
+                self.decoder_kv_blocks_ttl,
+            )
+            return True, dict(
+                do_remote_prefill=False,
+                do_remote_decode=True,
+                remote_block_ids=bidir_block_ids,
+                remote_num_tokens=advertised_len,
+                remote_num_prompt_tokens=prompt_len,
+                remote_block_hashes=remote_block_hashes,
+                remote_tail_hash=remote_tail_hash,
+                remote_block_size=BIDIR_HASH_BLOCK_SIZE,
+                remote_engine_id=self.engine_id,
+                remote_request_id=request.request_id,
+                remote_host=self.side_channel_host,
+                remote_port=self.side_channel_port,
+                remote_blocks_expiry_time=time.time() + self.decoder_kv_blocks_ttl,
+            )
+
         if delay_free_blocks:
             logger.info("Delaying free of %d blocks for request %s", sum(computed_block_lens), request.request_id)
             self._reqs_need_send[request.request_id] = time.time()

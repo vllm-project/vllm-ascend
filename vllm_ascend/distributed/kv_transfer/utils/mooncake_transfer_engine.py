@@ -1,10 +1,21 @@
+import logging
 import threading
+
+logger = logging.getLogger(__name__)
 
 
 class GlobalTE:
+    """Process-level Mooncake TransferEngine singleton.
+
+    Shared by the P/D P2P connectors (MooncakePullConnector,
+    MooncakeConnector) and the pool connectors (AscendStoreConnector's
+    mooncake backend) so they can coexist under MultiConnector.
+    Initialization retries are safe on Mooncake >= 0.3.14 (transport
+    resource cleanup on failed init was fixed in kvcache-ai/Mooncake#2332).
+    """
+
     def __init__(self):
         self.transfer_engine = None
-        self._initialization_attempted = False
         self.is_register_buffer: bool = False
         self.registered_buffers: list[tuple[int, int]] = []
         self.transfer_engine_lock = threading.Lock()
@@ -15,11 +26,6 @@ class GlobalTE:
             with self.transfer_engine_lock:
                 # Double-Checked Locking
                 if self.transfer_engine is None:
-                    if self._initialization_attempted:
-                        raise RuntimeError(
-                            "TransferEngine initialization previously failed. "
-                            "Restart the process before retrying to avoid leaking native resources."
-                        )
                     try:
                         from mooncake.engine import TransferEngine  # type: ignore
                     except ImportError as e:
@@ -28,16 +34,18 @@ class GlobalTE:
                             "https://github.com/kvcache-ai/Mooncake/blob/main/doc/en/build.md "  # noqa: E501
                             "to run vLLM with MooncakeConnector."
                         ) from e
-                    # Mooncake 0.3.11.post1 leaks transport resources on failed
-                    # initialization (kvcache-ai/Mooncake#2332). Mark the attempt
-                    # before native construction, including exceptions. Revisit
-                    # retries once the minimum supported version includes that
-                    # fix and repeated-failure resource cleanup is verified.
-                    self._initialization_attempted = True
                     engine = TransferEngine()
                     device_name = device_name if device_name is not None else ""
                     ret_value = engine.initialize(hostname, "P2PHANDSHAKE", "ascend", device_name)
                     if ret_value != 0:
+                        logger.warning(
+                            "TransferEngine initialization failed with ret_value: %d "
+                            "(hostname=%s, device_name=%r). The engine will be retried "
+                            "on the next get_transfer_engine() call.",
+                            ret_value,
+                            hostname,
+                            device_name,
+                        )
                         raise RuntimeError(
                             f"TransferEngine initialization failed with ret_value: {ret_value}. "
                             "Restart the process before retrying."
