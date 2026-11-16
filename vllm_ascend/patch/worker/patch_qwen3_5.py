@@ -102,6 +102,7 @@ def _dense_sp_can_fuse(
 # Column-parallel: AllGather + Matmul
 # ---------------------------------------------------------------------------
 
+
 def _get_hcom():
     """Resolve the HCCL communicator handle at runtime (not at trace time)."""
     tp_group = get_tp_group()
@@ -149,6 +150,7 @@ direct_register_custom_op(
 # Row-parallel: Matmul + ReduceScatter
 # ---------------------------------------------------------------------------
 
+
 def _dense_sp_mm_reduce_scatter_impl(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -184,6 +186,7 @@ def _dense_sp_mm_reduce_scatter_fake(
     world_size: int,
 ) -> torch.Tensor:
     from vllm.utils.math_utils import cdiv
+
     return x.new_empty((cdiv(x.shape[0], world_size), weight.shape[0]))
 
 
