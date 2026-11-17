@@ -82,7 +82,7 @@ from vllm_ascend.ascend_config import init_ascend_config
 from vllm_ascend.core.scheduler_output import make_cached_request_data
 from vllm_ascend.utils import vllm_version_is
 
-if not vllm_version_is("0.33.0"):
+if not vllm_version_is("0.34.0"):
     from vllm.v1.core.sched.output import IterationDetails
 
 
@@ -792,7 +792,7 @@ class BalanceScheduler(Scheduler):
             ]
 
         iteration_details = None
-        if not vllm_version_is("0.33.0") and (
+        if not vllm_version_is("0.34.0") and (
             (self.log_stats and self.observability_config.enable_logging_iteration_details)
             or self.vllm_config.profiler_config.profiler is not None
         ):
@@ -811,6 +811,10 @@ class BalanceScheduler(Scheduler):
 
         schedule_metadata: dict[str, Any] = {}
         if not vllm_version_is("0.33.0"):
+            schedule_metadata["encoder_input_updates"] = self._get_encoder_input_updates(
+                num_scheduled_tokens, new_reqs_data, scheduled_encoder_inputs
+            )
+        if not vllm_version_is("0.34.0"):
             if iteration_details is not None:
                 iteration_details.num_prefill_requests = (
                     len(num_scheduled_tokens) - iteration_details.num_decode_requests
@@ -818,12 +822,7 @@ class BalanceScheduler(Scheduler):
                 iteration_details.num_prefill_tokens = total_num_scheduled_tokens - iteration_details.num_decode_tokens
                 iteration_details.num_encoder_inputs = sum(len(inputs) for inputs in scheduled_encoder_inputs.values())
                 iteration_details.num_encoder_output_tokens = self.max_num_encoder_input_tokens - encoder_compute_budget
-            schedule_metadata = {
-                "iteration_details": iteration_details,
-                "encoder_input_updates": self._get_encoder_input_updates(
-                    num_scheduled_tokens, new_reqs_data, scheduled_encoder_inputs
-                ),
-            }
+            schedule_metadata["iteration_details"] = iteration_details
 
         # Record the request ids that were scheduled in this step (MRV1-only).
         if vllm_version_is("0.33.0") and not self.use_v2_model_runner:
