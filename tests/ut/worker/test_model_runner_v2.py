@@ -86,6 +86,7 @@ def _make_runner(*args, **kwargs):
     runner.input_buffers = SimpleNamespace(dummy_num_tokens=None)  # type: ignore[assignment]
     runner.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE)
     runner.use_fia = False
+    runner._av_dsa_uses_cpu_length_bounds = False
     runner.sync_spec_pp_cpu_counts = False
     runner.speculative_config = None
     runner.speculator = None
@@ -1949,6 +1950,7 @@ def _prepare_inputs_runner(*, draft=False, full_cg=False, use_dcp=False, use_pp=
     draft_tokens = {"r0": [9], "r1": [8, 7]} if draft else {}
     scheduler_output = SimpleNamespace(
         scheduled_spec_decode_tokens=draft_tokens,
+        num_spec_tokens_to_schedule=2 if draft else 0,
         has_structured_output_requests=False,
         num_scheduled_tokens={"r0": 2, "r1": 2},
         scheduled_cached_reqs=SimpleNamespace(req_ids=["r0"] if speculator else []),
