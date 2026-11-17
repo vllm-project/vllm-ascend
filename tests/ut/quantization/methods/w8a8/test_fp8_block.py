@@ -439,10 +439,21 @@ class TestNativeFp8LinearMethod(TestBase):
         layer.weight_scale_inv = nn.Parameter(scale_inv, requires_grad=False)
         return layer, weight, scale_inv
 
-    def test_weight_switch_is_disabled(self):
-        # A transposed weight no longer follows the [output, input] axis that
-        # weight switching rebuilds.
-        self.assertFalse(self.build_scheme().supports_weight_switch)
+    def test_weight_switch_gathers_weight_and_scale_along_the_input_axis(self):
+        # Processing leaves weight as [input, output] and weight_scale as
+        # [input tiles, output tiles], so rebuilding a full projection must
+        # gather both on the same axis as the shard they follow, for the
+        # input-sharded and the output-sharded rebuild respectively.
+        scheme = self.build_scheme()
+        self.assertTrue(scheme.supports_weight_switch)
+        self.assertEqual(
+            [(spec.attr_name, spec.gather_dim) for spec in scheme.weight_switch_gather_specs],
+            [("weight", 0), ("weight_scale", 0)],
+        )
+        self.assertEqual(
+            [(spec.attr_name, spec.gather_dim) for spec in scheme.weight_switch_output_gather_specs],
+            [("weight", 1), ("weight_scale", 1)],
+        )
 
     @staticmethod
     def _shape_layer(tp_size, allow_mismatch, output_sizes):
