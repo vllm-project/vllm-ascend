@@ -69,9 +69,9 @@ class GraphFusionPassManager:
             self.passes.append(QKNormRopeFusionPass(config))
 
         if self.ascend_compilation_config.fuse_muls_add and profile.supports(HardwareCapability.GRAPH_MULS_ADD_FUSION):
-            from .passes.muls_add_pass import MulsAddFusionPass
+            from .passes.scale_and_add_pass import ScaleAndAddFusionPass
 
-            self.passes.append(MulsAddFusionPass(config))
+            self.passes.append(ScaleAndAddFusionPass(config))
         # MegaMoe owns the AI CPU (KFC) comm resources while it is active; a
         # second MC2 operator in the same graph fails (507018). use_cann_megamoe
         # reflects the actual routing (EP size, model, quant) beyond the flags.
