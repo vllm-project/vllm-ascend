@@ -2523,14 +2523,14 @@ def _validate_deepseek_v41_adaptive_config(vllm_config: VllmConfig) -> None:
     parallel = vllm_config.parallel_config
     pcp_size = parallel.prefill_context_parallel_size
     dcp_size = parallel.decode_context_parallel_size
-    # CP partitions from host boundaries, which do not describe the per-request
-    # draft budgets allocated on device by adaptive verification.
-    if pcp_size > 1 or dcp_size > 1:
+    # V4.1 DSpark supports PCP via replicated adaptive decode. Other methods
+    # still use the original V4.1 context-parallelism restriction.
+    if dcp_size > 1 or (pcp_size > 1 and spec.method != "dspark"):
         raise ValueError(
-            "DeepSeek V4.1 adaptive verification on Ascend does not support "
-            f"context parallelism (PCP={pcp_size}, DCP={dcp_size}). "
-            "Set --prefill-context-parallel-size 1 and --decode-context-parallel-size 1, "
-            "or set enable_adaptive_verification=false in --speculative-config."
+            f"DeepSeek V4.1 adaptive verification on Ascend is unsupported with PCP={pcp_size}, DCP={dcp_size} "
+            f"and method={spec.method}. Use --decode-context-parallel-size 1 and "
+            "either DSpark or --prefill-context-parallel-size 1. You can also set "
+            "enable_adaptive_verification=false in --speculative-config."
         )
 
 

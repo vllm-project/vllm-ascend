@@ -1,0 +1,7 @@
+pr: 22261
+entries:
+  - category: feature
+    text: >-
+      DeepSeek-V4.1-Flash supports DSpark adaptive verification with prefill
+      context parallelism on Model Runner V2. Use DCP size 1 for this configuration.
+    model: deepseek-v4.1-flash

@@ -7,7 +7,7 @@ from vllm.distributed import get_dcp_group, get_pcp_group, get_tp_group
 from vllm.logger import logger
 
 import vllm_ascend.ops.triton.dcp.dcp_a2a  # noqa: F401
-from vllm_ascend.utils import enable_sfa
+from vllm_ascend.utils import enable_sfa, is_deepseek_v41
 
 
 def get_cp_max_num_reqs(vllm_config: Any) -> int:
@@ -34,6 +34,20 @@ def use_dcp_q_replicate(vllm_config) -> bool:
         logger.warning_once("Ascend dcp_q_replicate is not supported for LoRA adapters; disabling Q replication.")
         return False
     return True
+
+
+def uses_v41_dspark_adaptive_verification(vllm_config: Any) -> bool:
+    spec = getattr(vllm_config, "speculative_config", None)
+    model = getattr(vllm_config, "model_config", None)
+    return (
+        spec is not None
+        and getattr(spec, "method", None) == "dspark"
+        and getattr(spec, "enable_adaptive_verification", False)
+        and (
+            is_deepseek_v41(getattr(model, "hf_text_config", None))
+            or is_deepseek_v41(getattr(model, "hf_config", None))
+        )
+    )
 
 
 def get_pcp_num_replicated_tokens(num_decode_tokens: int, is_decode_sharded: bool) -> int:

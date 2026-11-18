@@ -595,6 +595,17 @@ def _build_planes(builders, batch):
 
 
 class TestPCPMetadata:
+    def test_replicated_variable_length_graph_keeps_admitted_offsets(self, builders):
+        owners = builders(2, 1, specialized=True, decode_sharded=False)
+        batch = _batch(2, 1, "decode")
+        batch.context.global_batch.max_query_len = 6
+        expected_offsets = batch.local.query_start_loc.clone()
+
+        metadata = _build_planes(owners, batch)
+
+        for prefix in PREFIXES.values():
+            torch.testing.assert_close(metadata[prefix].query_start_loc, expected_offsets)
+
     def test_sharded_decode_graph_reuses_c2_buffers_and_masks_padding(self, builders):
         owners = builders(2, 1, specialized=True, decode_sharded=True)
         addresses = None
