@@ -239,6 +239,28 @@ def _make_batch_state(
     )
 
 
+@pytest.mark.parametrize("budget", [0, 3, 6])
+def test_adaptive_pcp_gather_uses_root_budget_for_graph_dispatch(budget):
+    runner = _make_runner()
+    manager = AscendPCPManager(2, 1, torch.device("cpu"), shard_decode_requests=False)
+    manager.uses_v41_adaptive_decode = True
+    runner.pcp_manager = manager
+    state = _make_batch_state([128, 64], [4, 4], [128, 64], draft_tokens=3)
+    runner.adaptive_verification = SimpleNamespace(
+        _batch_budget=(state.num_draft_tokens_np, np.ones(2, dtype=np.int32), 1)
+    )
+    with (
+        patch.object(GPUModelRunner, "gather_batch_req_state", return_value=(state, 4)),
+        patch("vllm_ascend.worker.v2.pcp_manager.get_pcp_group") as group,
+    ):
+        group.return_value.broadcast_object.return_value = budget
+        gathered, uniform = runner.gather_batch_req_state(SimpleNamespace(), False)
+    assert uniform is None
+    assert gathered.num_tokens == 2 + budget
+    assert manager.get_num_tokens_for_dispatch(gathered.num_scheduled_tokens, gathered.is_prefilling_np) == 2 + budget
+    np.testing.assert_array_equal(gathered.num_scheduled_tokens, [4, 4])
+
+
 @pytest.mark.parametrize(
     ("group_specs", "expected_target_flashmla"),
     [

@@ -450,6 +450,40 @@ def test_validate_adaptive_preserves_other_configs(adaptive, cp_size):
     _validate_adaptive_verification_config(config)
 
 
+@pytest.mark.parametrize("model_type", ["deepseek_v41", "deepseek_v41_text", "deepseek_v4.1", "deepseek_v4.1_text"])
+def test_validate_v41_adaptive_allows_dspark_pcp_with_dcp_disabled(model_type):
+    config = SimpleNamespace(
+        speculative_config=SimpleNamespace(method="dspark", enable_adaptive_verification=True),
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type=model_type)),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=2, decode_context_parallel_size=1),
+    )
+    _validate_adaptive_verification_config(config)
+
+
+def test_validate_v41_adaptive_rejects_dcp_after_dspark_model_type_override():
+    class V41TextConfig(SimpleNamespace):
+        model_type = "deepseek_v41_text"
+
+    config = SimpleNamespace(
+        speculative_config=SimpleNamespace(method="dspark", enable_adaptive_verification=True),
+        model_config=SimpleNamespace(hf_config=V41TextConfig(model_type="dspark_head")),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=2, decode_context_parallel_size=2),
+    )
+    with pytest.raises(ValueError, match=r"Adaptive verification.*PCP=2, DCP=2"):
+        _validate_adaptive_verification_config(config)
+
+
+@pytest.mark.parametrize("method,model_type", [("mtp", "deepseek_v41"), ("dspark", "qwen3")])
+def test_validate_adaptive_rejects_other_pcp_configs(method, model_type):
+    config = SimpleNamespace(
+        speculative_config=SimpleNamespace(method=method, enable_adaptive_verification=True),
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type=model_type)),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=2, decode_context_parallel_size=1),
+    )
+    with pytest.raises(ValueError, match="PCP=2, DCP=1"):
+        _validate_adaptive_verification_config(config)
+
+
 @pytest.mark.parametrize(
     "use_mla,pcp_size,dcp_size",
     [

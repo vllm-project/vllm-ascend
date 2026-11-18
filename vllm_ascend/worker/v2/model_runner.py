@@ -972,10 +972,20 @@ class NPUModelRunner(GPUModelRunner):
 
     def gather_batch_req_state(self, scheduler_output: SchedulerOutput, dummy_run: bool):
         batch_state, uniform_token_count = super().gather_batch_req_state(scheduler_output, dummy_run)
+        adaptive_num_tokens = None
         if self.pcp_manager is not None:
             batch_state = self.pcp_manager.prepare_pcp_batch_req_state(batch_state)
 
-            if batch_state is not None and batch_state.prefill_runs_as_decode_np is not None:
+            if (
+                batch_state is not None
+                and self.pcp_manager.uses_v41_adaptive_decode
+                and self.adaptive_verification is not None
+                and batch_state.num_draft_tokens_np is not None
+            ):
+                adaptive_num_tokens = self.pcp_manager.sync_adaptive_budget(self.adaptive_verification)
+                batch_state = batch_state._replace(num_tokens=adaptive_num_tokens)
+                uniform_token_count = None
+            elif batch_state is not None and batch_state.prefill_runs_as_decode_np is not None:
                 max_query_len = int(batch_state.num_scheduled_tokens.max())
                 uniform_token_count = get_uniform_decode_token_count(
                     len(batch_state.req_ids),
@@ -1025,7 +1035,7 @@ class NPUModelRunner(GPUModelRunner):
                 drafts = batch_state.num_draft_tokens_np
                 manager._batch_budget = (drafts, batch_state.num_scheduled_tokens - drafts, budget)
         if self.pcp_manager is not None:
-            self.pcp_manager.set_dispatch_batch_req_state(batch_state)
+            self.pcp_manager.set_dispatch_batch_req_state(batch_state, adaptive_num_tokens=adaptive_num_tokens)
         expert_offload.prepare_batch(self, batch_state)
         return batch_state, uniform_token_count
 
@@ -1135,6 +1145,11 @@ class NPUModelRunner(GPUModelRunner):
         adaptive_verification_active = (
             adaptive_verification_manager is not None and num_draft_tokens_per_req is not None
         )
+        adaptive_pcp = (
+            adaptive_verification_manager is not None
+            and self.pcp_manager is not None
+            and self.pcp_manager.uses_v41_adaptive_decode
+        )
         num_scheduled_tokens_upper_bound = num_scheduled_tokens_np
         num_admitted_draft_tokens = None
         if adaptive_verification_active:
@@ -1187,8 +1202,8 @@ class NPUModelRunner(GPUModelRunner):
                 batch_desc.cg_mode,
             )
 
-            # Non-fia backends skip padding query boundary when using adaptive verification
-            if self.use_fia:
+            # PCP also needs exact host boundaries for rank-local partitioning.
+            if self.use_fia or adaptive_pcp:
                 self._sync_adaptive_fia_query_start_loc(
                     query_start_loc_np,
                     query_start_loc,
@@ -1294,7 +1309,12 @@ class NPUModelRunner(GPUModelRunner):
             idx_mapping_np=idx_mapping_np,
             expanded_idx_mapping=expanded_idx_mapping,
             expanded_local_pos=expanded_local_pos,
-            num_scheduled_tokens=num_scheduled_tokens_upper_bound,
+            # PCP partitions using the exact admitted offsets mirrored above.
+            num_scheduled_tokens=(
+                np.diff(query_start_loc_np[: num_reqs + 1])
+                if adaptive_pcp and adaptive_verification_active
+                else num_scheduled_tokens_upper_bound
+            ),
             num_tokens=num_tokens,
             num_tokens_after_padding=num_tokens_after_padding,
             num_draft_tokens=total_num_draft_tokens,
@@ -1322,6 +1342,7 @@ class NPUModelRunner(GPUModelRunner):
             has_structured_output_reqs=scheduler_output.has_structured_output_requests,
             # TODO: only populated for R-SWA (not supported yet).
             prompt_lens=prompt_lens,
+            max_query_len=batch_desc.max_query_len if adaptive_pcp else None,
             # extra attributes for ascend npus.
             seq_lens_np=self.input_buffers.seq_lens_np,
             attn_state=attn_state,

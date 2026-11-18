@@ -54,6 +54,7 @@ from vllm_ascend.utils import (
     ASCEND_QUANTIZATION_METHOD,
     COMPILATION_PASS_KEY,
     COMPRESSED_TENSORS_METHOD,
+    DEEPSEEK_V41_MODEL_TYPES,
     FP8_METHOD,
     dsv4_skips_indexer_topk,
     get_dsv4_compress_ratio,
@@ -70,6 +71,7 @@ from vllm_ascend.utils import (
     pad_num_tokens,
     refresh_block_size,
     update_cudagraph_capture_sizes,
+    uses_v41_dspark_adaptive_verification,
     enable_sp,
     uses_ascend_store_memcache,
 )
@@ -2740,12 +2742,12 @@ def _get_deepseek_v4_variant(model_config: ModelConfig) -> str | None:
         getattr(hf_text_config, "model_type", None),
     }
 
-    if model_types & {
-        "deepseek_v4.1",
-        "deepseek_v4.1_text",
-        "deepseek_v41",
-        "deepseek_v41_text",
-    }:
+    # DSpark can override the instance model_type while retaining the V4.1 config class.
+    v41_model_types = model_types | {
+        getattr(type(hf_config), "model_type", None),
+        getattr(type(hf_text_config), "model_type", None),
+    }
+    if v41_model_types & DEEPSEEK_V41_MODEL_TYPES:
         return "V4.1"
 
     if "deepseek_v4" not in model_types:
@@ -2789,9 +2791,8 @@ def _validate_adaptive_verification_config(vllm_config: VllmConfig) -> None:
     parallel = vllm_config.parallel_config
     pcp_size = parallel.prefill_context_parallel_size
     dcp_size = parallel.decode_context_parallel_size
-    # Adaptive verification can change query boundaries on device after
-    # the host has computed the lengths used for context parallelism.
-    if pcp_size > 1 or dcp_size > 1:
+    # Only V4.1 DSpark mirrors the admitted query boundaries for PCP partitioning.
+    if dcp_size > 1 or (pcp_size > 1 and not uses_v41_dspark_adaptive_verification(vllm_config)):
         raise ValueError(
             "Adaptive verification on Ascend does not support "
             f"context parallelism (PCP={pcp_size}, DCP={dcp_size}). "
