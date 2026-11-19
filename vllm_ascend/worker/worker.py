@@ -1435,6 +1435,10 @@ class NPUWorker(GPUWorker):
         c = torch.rand((4, 4), dtype=torch.float32).npu()
         torch_npu._npu_matmul_add_fp32(x, weight, c)
 
+    def reset_weights(self) -> None:
+        require_private_weights(self.load_config, "reset_weights")
+        super().reset_weights()
+
     def get_kv_connector_handshake_metadata(
         self,
     ) -> dict[tuple[int, ...], KVConnectorHandshakeMetadata] | None:
