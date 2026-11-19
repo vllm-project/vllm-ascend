@@ -321,9 +321,9 @@ public:
                     uint32_t batchIdx = initialStateBlockOffset / vNumHead;
                     uint32_t vHeadIdx = initialStateBlockOffset % vNumHead;
                     uint32_t chunkOffset = isVariedLen ? gmNumChunks.GetValue(batchIdx) : 0;
-                    uint32_t initialStateBaseOffset = initialStateBlockOffset * stateBlockSize;
+                    uint64_t initialStateBaseOffset = static_cast<uint64_t>(initialStateBlockOffset) * stateBlockSize;
                     uint32_t shapeBatchIdx = isVariedLen ? 0 : batchIdx;
-                    uint32_t hBaseOffset = (shapeBatchIdx * vNumHead * totalChunks + vHeadIdx * totalChunks + chunkOffset) * stateBlockSize;
+                    uint64_t hBaseOffset = (static_cast<uint64_t>(shapeBatchIdx) * vNumHead * totalChunks + static_cast<uint64_t>(vHeadIdx) * totalChunks + chunkOffset) * stateBlockSize;
                     if (vHeadDim <= 128) {
                         AscendC::LocalTensor<ElementInitialState> stateUbTensor = pingpongFlag ? stateUbTensorPing : stateUbTensorPong;
                         AscendC::LocalTensor<ElementH> hUbTensor = pingpongFlag ? hUbTensorPing : hUbTensorPong;
@@ -350,8 +350,8 @@ public:
                         for (uint32_t rowOffset = 0; rowOffset < kHeadDim; rowOffset += stateRowTile) {
                             uint32_t rowsThisTile = Min(stateRowTile, kHeadDim - rowOffset);
                             uint32_t stateTileElems = rowsThisTile * vHeadDim;
-                            uint32_t initialStateOffset = initialStateBaseOffset + rowOffset * vHeadDim;
-                            uint32_t hOffset = hBaseOffset + rowOffset * vHeadDim;
+                            uint64_t initialStateOffset = initialStateBaseOffset + static_cast<uint64_t>(rowOffset) * vHeadDim;
+                            uint64_t hOffset = hBaseOffset + static_cast<uint64_t>(rowOffset) * vHeadDim;
                             AscendC::LocalTensor<ElementInitialState> stateUbTensor = pingpongFlag ? stateUbTensorPing : stateUbTensorPong;
                             AscendC::LocalTensor<ElementH> hUbTensor = pingpongFlag ? hUbTensorPing : hUbTensorPong;
                             auto event_id = pingpongFlag ? EVENT_ID1 : EVENT_ID0;
@@ -413,8 +413,8 @@ public:
                     uint32_t vHeadIdx = taskIdx % vNumHead;
                     uint32_t chunkOffset = isVariedLen ? static_cast<uint32_t>(chunkOffsets[batchIdx]) : 0;
                     uint32_t shapeBatchIdx = isVariedLen ? 0 : batchIdx;
-                    uint32_t hBaseOffset =
-                        (shapeBatchIdx * vNumHead * totalChunks + vHeadIdx * totalChunks + chunkOffset) *
+                    uint64_t hBaseOffset =
+                        (static_cast<uint64_t>(shapeBatchIdx) * vNumHead * totalChunks + static_cast<uint64_t>(vHeadIdx) * totalChunks + chunkOffset) *
                         kHeadDim * vHeadDim;
                     for (uint32_t rowOffset = 0; rowOffset < kHeadDim; rowOffset += stateRowTile) {
                         uint32_t rowsThisTile = Min(stateRowTile, kHeadDim - rowOffset);

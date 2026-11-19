@@ -34,16 +34,16 @@ CATLASS_DEVICE T Max(T a, T b) {
 namespace Catlass::Gemm::Block {
 
 struct GDNFwdHOffsets {
-    uint32_t hSrcOffset;
-    uint32_t hDstOffset;
-    uint32_t uvOffset;
-    uint32_t wkOffset;
-    uint32_t wOffset;
-    uint32_t gOffset;
+    uint64_t hSrcOffset;
+    uint64_t hDstOffset;
+    uint64_t uvOffset;
+    uint64_t wkOffset;
+    uint64_t wOffset;
+    uint64_t gOffset;
     uint32_t hWorkOffset;
     uint32_t vWorkOffset;
-    uint32_t initialStateOffset;
-    uint32_t finalStateOffset;
+    uint64_t initialStateOffset;
+    uint64_t finalStateOffset;
     bool isInitialState;
     bool isFinalState;
     uint32_t blockTokens;
@@ -212,14 +212,27 @@ struct BlockSchedulerGdnFwdH {
         kHeadIdx = vHeadIdx / headGroups;
         offsets[currStage].isInitialState = chunkIdx == 0; 
         offsets[currStage].isFinalState = chunkIdx == (batchChunks - 1);
-        offsets[currStage].initialStateOffset = (batchIdx * vNumHead + vHeadIdx) * kHeadDim * initalStateStride0;
-        offsets[currStage].finalStateOffset = (batchIdx * vNumHead + vHeadIdx) * kHeadDim * vHeadDim;  
-        offsets[currStage].hSrcOffset = (shapeBatchIdx * vNumHead * totalChunks + vHeadIdx * totalChunks + chunkOffset + chunkIdx) * kHeadDim * vHeadDim;
-        offsets[currStage].hDstOffset = offsets[currStage].hSrcOffset + kHeadDim * vHeadDim;
-        offsets[currStage].uvOffset = (shapeBatchIdx * vNumHead * totalTokens + vHeadIdx * totalTokens + tokenOffset + chunkIdx * chunkSize) * vHeadDim;
-        offsets[currStage].wkOffset = (shapeBatchIdx * kNumHead * totalTokens + kHeadIdx * totalTokens + tokenOffset + chunkIdx * chunkSize) * kHeadDim;
-        offsets[currStage].wOffset = (shapeBatchIdx * vNumHead * totalTokens + vHeadIdx * totalTokens + tokenOffset + chunkIdx * chunkSize) * kHeadDim;
-        offsets[currStage].gOffset = shapeBatchIdx * vNumHead * totalTokens + vHeadIdx * totalTokens + tokenOffset + chunkIdx * chunkSize;
+        uint64_t vSeqBase = static_cast<uint64_t>(shapeBatchIdx) * vNumHead * totalTokens
+            + static_cast<uint64_t>(vHeadIdx) * totalTokens
+            + tokenOffset
+            + static_cast<uint64_t>(chunkIdx) * chunkSize;
+        uint64_t kSeqBase = static_cast<uint64_t>(shapeBatchIdx) * kNumHead * totalTokens
+            + static_cast<uint64_t>(kHeadIdx) * totalTokens
+            + tokenOffset
+            + static_cast<uint64_t>(chunkIdx) * chunkSize;
+        offsets[currStage].initialStateOffset = (static_cast<uint64_t>(batchIdx) * vNumHead + vHeadIdx) * kHeadDim * initalStateStride0;
+        offsets[currStage].finalStateOffset = (static_cast<uint64_t>(batchIdx) * vNumHead + vHeadIdx) * kHeadDim * vHeadDim;
+        offsets[currStage].hSrcOffset = (
+            static_cast<uint64_t>(shapeBatchIdx) * vNumHead * totalChunks
+            + static_cast<uint64_t>(vHeadIdx) * totalChunks
+            + chunkOffset
+            + chunkIdx
+        ) * kHeadDim * vHeadDim;
+        offsets[currStage].hDstOffset = offsets[currStage].hSrcOffset + static_cast<uint64_t>(kHeadDim) * vHeadDim;
+        offsets[currStage].uvOffset = vSeqBase * vHeadDim;
+        offsets[currStage].wkOffset = kSeqBase * kHeadDim;
+        offsets[currStage].wOffset = vSeqBase * kHeadDim;
+        offsets[currStage].gOffset = vSeqBase;
         offsets[currStage].hWorkOffset = (cubeCoreIdx * PING_PONG_STAGES + currStage) * kHeadDim * vHeadDim;
         offsets[currStage].vWorkOffset = (cubeCoreIdx * PING_PONG_STAGES + currStage) * chunkSize * vHeadDim;
         offsets[currStage].blockTokens = offsets[currStage].isFinalState ? (batchTokens - chunkIdx * chunkSize) : chunkSize;

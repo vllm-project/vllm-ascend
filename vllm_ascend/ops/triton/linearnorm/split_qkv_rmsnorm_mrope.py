@@ -116,9 +116,11 @@ def split_qkv_rmsnorm_mrope_kernel(
         k_bias = tl.load(k_bias_ptr + tl.arange(0, HEAD_SIZE))
 
     for index in range(loop_num):
+        # int64 so that token_idx * stride does not overflow int32 for large batches.
+        token_idx = (block_offset + index).to(tl.int64)
         ## load ##
         # q
-        in_q_offset = in_qkv_ptr + (block_offset + index) * (Q_SIZE + GATE_SIZE + 2 * KV_SIZE)
+        in_q_offset = in_qkv_ptr + token_idx * (Q_SIZE + GATE_SIZE + 2 * KV_SIZE)
         if GATE_SIZE > 0:
             in_q_gate_tensor = (
                 tl.load(in_q_offset + tl.arange(0, Q_SIZE + GATE_SIZE))
@@ -161,7 +163,7 @@ def split_qkv_rmsnorm_mrope_kernel(
             )
 
         if GATHER_CACHE:
-            position_row = positions_ptr + (block_offset + index) * position_stride_token
+            position_row = positions_ptr + token_idx * position_stride_token
             t_pos = tl.minimum(tl.maximum(tl.load(position_row), 0), cache_rows - 1)
             h_pos = tl.minimum(tl.maximum(tl.load(position_row + position_stride_axis), 0), cache_rows - 1)
             w_pos = tl.minimum(tl.maximum(tl.load(position_row + 2 * position_stride_axis), 0), cache_rows - 1)
@@ -169,7 +171,7 @@ def split_qkv_rmsnorm_mrope_kernel(
             h_cos_offset = cos_sin_ptr + h_pos.to(tl.int64) * cache_stride
             w_cos_offset = cos_sin_ptr + w_pos.to(tl.int64) * cache_stride
         else:
-            t_cos_offset = cos_sin_ptr + (block_offset + index) * ROPE_DIM
+            t_cos_offset = cos_sin_ptr + token_idx * ROPE_DIM
             h_cos_offset = t_cos_offset + num_tokens * ROPE_DIM
             w_cos_offset = h_cos_offset + num_tokens * ROPE_DIM
         t_sin_offset = t_cos_offset + HALF_ROPE_DIM
@@ -307,22 +309,22 @@ def split_qkv_rmsnorm_mrope_kernel(
 
         ## store ##
         # out_q
-        out_q_offset = out_q_ptr + (block_offset + index) * Q_SIZE
+        out_q_offset = out_q_ptr + token_idx * Q_SIZE
         out_q_indices = tl.arange(0, Q_SIZE)
         tl.store(out_q_offset + out_q_indices, q_normalized.reshape(Q_SIZE))
 
         # out_k
-        out_k_offset = out_k_ptr + (block_offset + index) * KV_SIZE
+        out_k_offset = out_k_ptr + token_idx * KV_SIZE
         out_k_indices = tl.arange(0, KV_SIZE)
         tl.store(out_k_offset + out_k_indices, k_normalized.reshape(KV_SIZE))
 
         # out_v
-        out_v_offset = out_v_ptr + (block_offset + index) * KV_SIZE
+        out_v_offset = out_v_ptr + token_idx * KV_SIZE
         tl.store(out_v_offset + tl.arange(0, KV_SIZE), in_v_tensor)
 
         # out_gate
         if GATE_SIZE > 0:
-            out_gate_offset = out_gate_ptr + (block_offset + index) * GATE_SIZE
+            out_gate_offset = out_gate_ptr + token_idx * GATE_SIZE
             tl.store(out_gate_offset + tl.arange(0, GATE_SIZE), in_gate_tensor)
 
 
