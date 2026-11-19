@@ -46,6 +46,7 @@ class RequestTracker:
 
     # The number of tokens that has been savd
     num_saved_tokens: int = 0
+    shared_pool_prefix_end: int = 0
 
     # The token ids that has been scheduled so far
     # NOTE: This field will only be used when you enable kv-event

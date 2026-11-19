@@ -466,6 +466,8 @@ class KVPoolScheduler:
         prompt_token_ids: list[int],
         skip_save: bool | None,
     ):
+        if self.shared_pool_enabled and load_spec and load_spec.can_load and not load_spec.layerwise_previous_step:
+            request_tracker.shared_pool_prefix_end = load_spec.kvpool_cached_tokens
         if self.layerwise_offload:
             # A trailing partial chunk still needs the previous step's checkpoint.
             last_chunk_tokens_num = request_tracker.prefill_end_tokens or len(prompt_token_ids)

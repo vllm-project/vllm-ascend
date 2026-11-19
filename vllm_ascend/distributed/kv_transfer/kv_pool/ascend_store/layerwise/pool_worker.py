@@ -50,6 +50,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_trans
     KVCacheStoreLayerSendingThread,
     KVCacheStoreLayerSendingThreadBase,
     LayerBatchBuilder,
+    submit_layer_load_window,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     LayerwiseCacheConfig,
@@ -1663,17 +1664,13 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         assert self.kv_recv_thread is not None
         recv_thread = self.kv_recv_thread
 
-        def submit_layer_load(layer_id: int, boundary: torch.npu.Event | None) -> bool:
-            reuse_sources = self.prefetch_layer_map.get(layer_id, ())
-            if not self.layer_load_tasks[layer_id] and not reuse_sources:
-                return False
-            load_gate = None
-            if (
-                self.layer_load_tasks[layer_id]
-                and layer_id != self.current_layer
-                and not getattr(self, "has_shared_kv", False)
-            ):
-                load_gate = get_attention_load_gate()
+        def submit_layer_load(layer_id: int) -> bool:
+            reuse_source = self.prefetch_layer_map.get(layer_id)
+            if not self.layer_load_tasks[layer_id] and reuse_source is None:
+                return True
+            attention_start_gate = None
+            if self.layer_load_tasks[layer_id] and layer_id != self.current_layer:
+                attention_start_gate = get_attention_compute_start_gate()
             recv_thread.add_request(
                 LayerLoadTask(  # type: ignore[arg-type]
                     wait_for_save_layers=reuse_sources,
@@ -1685,33 +1682,9 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             )
             return True
 
-        if getattr(self, "has_shared_kv", False):
-            assert self.hf_config is not None
-            source_layers = self.hf_config.kv_source_layer_ids
-            window_end = self.current_layer
-            if self.current_layer >= source_layers[-1]:
-                # Keep tail SWA and draft loads one layer ahead.
-                window_end += 1
-            elif self.current_layer == 0 or self.current_layer in source_layers:
-                # Submit intervening SWA along with the shared sources in the window.
-                future_sources = [layer for layer in source_layers if layer > self.current_layer]
-                sources_ahead = 2 if self._shared_read_ahead_enabled() else 1
-                window_end = future_sources[min(sources_ahead, len(future_sources)) - 1]
-        else:
-            window_end = self.current_layer + self.num_prefetch_layers
-        window_end = min(window_end, self.num_layers - 1)
-        draft_start = getattr(self, "_dflash_draft_start_layer", None)
-        if draft_start is not None:
-            # Draft context load runs after target attention has stopped creating gates.
-            if self.current_layer < draft_start:
-                window_end = min(window_end, draft_start - 1)
-            else:
-                window_end = self.current_layer
-        while self.next_layer_to_submit <= window_end:
-            layer_id = self.next_layer_to_submit
-            self.next_layer_to_submit += 1
-            if submit_layer_load(layer_id, compute_boundary):
-                compute_boundary = None
+        self.next_layer_to_submit = submit_layer_load_window(
+            self.current_layer, self.num_prefetch_layers, self.num_layers, self.next_layer_to_submit, submit_layer_load
+        )
 
     def wait_for_layer_load_ready(self, layer_name: str) -> None:
         physical_layer = self._extract_physical_layer_index(layer_name)
