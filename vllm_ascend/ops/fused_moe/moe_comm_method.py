@@ -66,17 +66,17 @@ def get_moe_comm_method(
     return _MoECommMethods.get(_moe_config_key(moe_comm_type, moe_config))
 
 
-def setup_moe_comm_method(moe_config):
-    if moe_config.ep_size > 1 and gs32_ep_uses_allgather(get_current_vllm_config()):
-        # Do not initialize MC2 communicators or fused buffers for a GS32 bank.
-        _MoECommMethods[_moe_config_key(MoECommType.ALLGATHER, moe_config)] = AllGatherCommImpl(moe_config)
-    elif moe_config.ep_size > 1:
+def setup_moe_comm_method(moe_config, *, gs32_shared_overlap: bool = False):
+    allgather = AllGatherCommImpl(moe_config)
+    # GS32 submits one FFN and cannot signal a separate GMM2 boundary.
+    if gs32_shared_overlap:
+        allgather.shared_activation_overlaps_routed_gmm1 = True
+    _MoECommMethods[_moe_config_key(MoECommType.ALLGATHER, moe_config)] = allgather
+
+    if moe_config.ep_size > 1 and not gs32_ep_uses_allgather(get_current_vllm_config()):
         _MoECommMethods[_moe_config_key(MoECommType.ALLTOALL, moe_config)] = AlltoAllCommImpl(moe_config)
-        _MoECommMethods[_moe_config_key(MoECommType.ALLGATHER, moe_config)] = AllGatherCommImpl(moe_config)
         _MoECommMethods[_moe_config_key(MoECommType.MC2, moe_config)] = MC2CommImpl(moe_config)
         _MoECommMethods[_moe_config_key(MoECommType.FUSED_MC2, moe_config)] = FusedMC2CommImpl(moe_config)
-    else:
-        _MoECommMethods[_moe_config_key(MoECommType.ALLGATHER, moe_config)] = AllGatherCommImpl(moe_config)
 
 
 @dataclass

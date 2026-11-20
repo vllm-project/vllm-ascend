@@ -142,7 +142,14 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             and self._can_overlap_sp_shared_with(self.routed_output_transform)
         )
 
-        setup_moe_comm_method(self.moe_config)
+        setup_moe_comm_method(
+            self.moe_config,
+            gs32_shared_overlap=(
+                self.quant_type is QuantType.VQ2A8
+                and self.ascend_shared_experts is not None
+                and self.ascend_shared_experts.multistream_overlap
+            ),
+        )
         # Communication objects are shared across MoE layers. Keep the bound
         # activation with its owning layer when a later layer replaces them.
         self.routed_experts.mega_moe_activation_kwargs = getattr(

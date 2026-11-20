@@ -107,6 +107,38 @@ def test_other_quant_methods_keep_v030_gmm_hooks(fused):
         hooks.apply_act_quant.assert_called_once_with(value, activation.return_value)
 
 
+def test_gs32_shared_activation_starts_after_dispatch_before_ffn(monkeypatch):
+    events = Mock()
+    ready, activation_start, before_combine = (object() for _ in range(3))
+    events.record.side_effect = (ready, activation_start, before_combine)
+    events.dispatch.return_value = NS(combine_metadata=None, group_list_type=1, group_list=None)
+    events.ffn.return_value = (object(), None)
+    comm = NS(
+        moe_config=object(),
+        shared_activation_overlaps_routed_gmm1=True,
+        token_dispatcher=NS(token_dispatch=events.dispatch, token_combine=events.combine),
+    )
+    monkeypatch.setattr(torch, "npu", NS(current_stream=lambda: NS(record_event=events.record)), raising=False)
+    fused = load_function(
+        "vllm_ascend/ops/fused_moe/moe_comm_method.py",
+        "fused_experts",
+        {
+            "torch": torch,
+            "QuantType": QuantType,
+            "_EXTRA_CTX": NS(moe_comm_method=comm),
+            "FusedExpertsResult": NS,
+            "build_token_dispatch_input": Mock(),
+            "build_mlp_compute_input": Mock(),
+            "apply_moe_mlp": events.ffn,
+        },
+        owner="MoECommMethod",
+    )
+    value = NS(hidden_states=NS(dtype=torch.bfloat16), quant=NS(quant_type=QuantType.VQ2A8))
+    result = fused(comm, value, quant_method=object())
+    assert result.shared_activation_overlap_start_evt is activation_start
+    assert [name for name, *_ in events.mock_calls] == ["record", "dispatch", "record", "ffn", "record", "combine"]
+
+
 def test_gs32_scheme_supplies_quant_method_to_v030_communicator():
     builder, comm = Mock(), Mock()
     apply = load_function(

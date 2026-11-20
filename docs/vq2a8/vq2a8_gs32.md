@@ -58,8 +58,8 @@ MRV2 可显式选择同源原始 checkpoint 启用 DSpark5，目标与原始草�
 配置入口见[启动器](../../tools/serve_vq2a8.py)，独立硬件验收见 [DSpark 测试](../../tests/e2e/nightly/test_vq2a8_gs32_dspark.py)。
 当前无 perm 主线权重没有 MTP 张量，
 尚未验收与独立草稿的兼容性，使用 `--no-dspark`。
-v0.30 分支也拒绝 `multistream_overlap_shared_expert=true`：
-GS32 整体 FFN 尚不提供新版共享专家重叠调度所需的中间阶段事件，需保持该选项关闭。
+可在 `vllm serve` 的 `--additional-config` 中设置 `multistream_overlap_shared_expert=true`。
+支持范围及各阶段的重叠窗口见[运行时说明](vq2a8_gs32_runtime.md#共享专家多流)。
 完整 decode 图要求同步调度、`FULL_DECODE_ONLY`，以及启动器提供的 Ascend 图配置。
 多序列图仅支持 MRV2；MRV1 保留单序列和捕获尺寸 `[1]`。
 新增 DP 路径尚需目标 NPU 真权重验收；CPU 测试通过不代表四卡推理和性能已经验证。

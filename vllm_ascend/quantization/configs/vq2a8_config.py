@@ -121,6 +121,9 @@ def validate_vq2a8_config(config) -> dict:
     graph_enabled = gs32_graph_enabled(config)
     _validate_parallel_config(config)
     speculative = getattr(config, "speculative_config", None)
+    additional = config.additional_config or {}
+    if additional.get("multistream_overlap_shared_expert") and speculative is not None:
+        raise ValueError("VQ2A8 shared expert overlap requires running without speculative decoding.")
     validate_folded_speculation(getattr(config.model_config.hf_config, "quantization_config", {}) or {}, speculative)
     query_width = 1
     if speculative is not None:
@@ -192,7 +195,6 @@ def validate_vq2a8_config(config) -> dict:
         raise ValueError("VQ2A8 does not yet support LoRA or KV transfer.")
     if getattr(config.scheduler_config, "async_scheduling", False):
         raise ValueError("VQ2A8 currently requires synchronous scheduling.")
-    additional = config.additional_config or {}
     dsa_overlap = additional.get("multistream_dsv4_dsa_overlap")
     if type(dsa_overlap) is not bool:
         # Ascend's general default is true, including eager execution. Require
@@ -200,6 +202,8 @@ def validate_vq2a8_config(config) -> dict:
         # stream combinations when a direct vllm invocation omits this key.
         raise ValueError("GS32 requires an explicit boolean multistream_dsv4_dsa_overlap.")
     if dsa_overlap:
+        if additional.get("multistream_overlap_shared_expert"):
+            raise ValueError("GS32 DSA overlap and shared expert overlap cannot be enabled together.")
         if (
             not getattr(config, "use_v2_model_runner", False)
             or getattr(config.model_config.hf_config, "model_type", None) != "deepseek_v4"
@@ -210,11 +214,6 @@ def validate_vq2a8_config(config) -> dict:
         # DSA joins Q/KV and indexer/compressor branches onto the current
         # stream before returning. Keep GS32 routing and native FFN on that
         # stream; the standard ACLNN call consumes routing and quantization there.
-    if additional.get("multistream_overlap_shared_expert", False):
-        raise ValueError(
-            "VQ2A8 requires multistream_overlap_shared_expert=false; "
-            "GS32 does not expose intermediate shared-expert scheduling events."
-        )
     if any(
         additional.get(name)
         for name in ("layer_sharding", "mix_placement", "enable_flashcomm1", "enable_shared_expert_dp", "enable_dsa_cp")

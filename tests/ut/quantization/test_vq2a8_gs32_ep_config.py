@@ -119,20 +119,10 @@ def test_gs32_ep_long_context_uses_existing_eager_config(modules, size, use_v2):
     assert modules.config.validate_vq2a8_config(config) == {"graph_enabled": not config.model_config.enforce_eager}
 
 
-@pytest.mark.parametrize("execution", ["fused", "full_graph"])
-@pytest.mark.parametrize("overlap", [None, False, True])
-def test_gs32_rejects_shared_overlap_without_intermediate_events(modules, execution, overlap):
+def test_gs32_allgather_accepts_shared_expert_overlap(modules):
     config = ep_config(2)
-    if execution != "full_graph":
-        config.model_config.enforce_eager = True
-        config.compilation_config.cudagraph_mode = "NONE"
-    if overlap is not None:
-        config.additional_config["multistream_overlap_shared_expert"] = overlap
-    if overlap:
-        with pytest.raises(ValueError, match="multistream_overlap_shared_expert=false"):
-            modules.config.validate_vq2a8_config(config)
-    else:
-        assert modules.config.validate_vq2a8_config(config) == {"graph_enabled": not config.model_config.enforce_eager}
+    config.additional_config["multistream_overlap_shared_expert"] = True
+    assert modules.config.validate_vq2a8_config(config) == {"graph_enabled": True}
 
 
 @pytest.mark.parametrize(

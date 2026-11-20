@@ -78,6 +78,14 @@ Down 直接消费 FP8 和 scale。其他输入和投影继续使用原有激活�
 启动一致性校验比较融合输出与原流程。命中 VQ2A8 融合时使用
 `rtol=1e-2` 和 `atol=1e-3`，超差仍会拒绝启动。这组容差尚需 NPU 实测确认。
 
+## 共享专家多流
+
+关闭 DSpark 后，单卡和 EP2/EP4/EP8 都可以在 `vllm serve` 的 `--additional-config` JSON 中
+加入顶层键 `"multistream_overlap_shared_expert": true`。开启该选项前需关闭 DSA overlap。
+该选项适用于 AllGather，默认关闭。
+共享 GateUp 在路由 TopK 前提交，SwiGLU 等待 Dispatch 后的事件，
+Down 等待 Combine 开始前的事件。实际重叠程度以 NPU trace 为准。
+
 ## DP-EP 通信与容量
 
 `--parallel-mode tp-ep --ep-size 4` 为 TP4/EP4、DP1；`dp-ep` 为 TP1/DP4/EP4。
