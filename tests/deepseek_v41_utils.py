@@ -7,19 +7,68 @@ from typing import Any
 
 import torch
 import torch.nn.functional as F
+from vllm.config import CacheConfig
+from vllm.v1.core import kv_cache_planning as cache_planning
 
-from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, get_group_layer_layouts, get_group_layout
+from tests.ut.kvpp_utils import make_layer_cache_configs
+from vllm_ascend.core.kv_cache_compat import (
+    CircularBufferSpec, KVCacheGroupSpec, UniformTypeKVCacheSpecs, get_group_layer_layouts, get_group_layout,
+)
+from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSlidingWindowMLASpec,
 )
 from vllm_ascend.models.deepseek_v41.cache_config import (
     STATE_RING_ROWS,
-    get_deepseek_v41_kv_cache_config,
-    group_cache_specs,
-    make_cache_groups,
+    SWA_BLOCK_SIZE,
 )
 from vllm_ascend.models.deepseek_v41.model import build_layer_plan
+from vllm_ascend.utils import vllm_version_is
+
+
+def cache_runtime(block_size=128):
+    cache = CacheConfig(block_size=block_size)
+    cache.kv_cache_layout = "BLHNC"
+    return SimpleNamespace(
+        cache_config=cache,
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(model_type="deepseek_v41"), supports_kv_cache_grouping=False
+        ),
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+        kv_transfer_config=None,
+        speculative_config=None,
+        attention_config=SimpleNamespace(hisparse_config=None),
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+    )
+
+
+def group_cache_specs(specs):
+    configs = specs if vllm_version_is("0.34.0") else make_layer_cache_configs(specs)
+    groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(cache_runtime(), configs)
+    return [UniformTypeKVCacheSpecs.from_specs(get_group_layer_layouts(group)) for group in groups]
+
+
+def make_cache_groups(specs):
+    return [KVCacheGroupSpec(list(spec.kv_cache_specs), spec) for spec in specs]
+
+
+def get_deepseek_v41_pool_bytes_per_block(groups):
+    return cache_planning._pool_bytes_per_block_from_builder(
+        AscendKVCacheConfigBuilder(), cache_runtime(), _planner_groups(groups)
+    )
+
+
+def get_deepseek_v41_kv_cache_config(runtime, groups, num_blocks):
+    return AscendKVCacheConfigBuilder().get_kv_cache_config_from_groups(runtime, _planner_groups(groups), num_blocks)
+
+
+def _planner_groups(groups):
+    if vllm_version_is("0.34.0"):
+        return groups
+    from vllm.v1.kv_cache_interface import KVCacheGroup
+
+    return [KVCacheGroup.from_layers(make_layer_cache_configs(get_group_layer_layouts(group))) for group in groups]
 
 
 def build_v41_cache_specs(config: Any, vllm_config: Any, prefix: str = "model"):
@@ -30,11 +79,14 @@ def build_v41_cache_specs(config: Any, vllm_config: Any, prefix: str = "model"):
     width = config.head_dim
     index_width = config.index_head_dim
     window = config.sliding_window
+    swa_block_size = (
+        block_size if vllm_config.parallel_config.pipeline_parallel_size > 1 else min(block_size, SWA_BLOCK_SIZE)
+    )
     specs = {}
     for role in build_layer_plan(config).layers:
         attn_prefix = f"{prefix}.layers.{role.layer_idx}.self_attn"
         specs[f"{attn_prefix}.swa_cache"] = AscendSlidingWindowMLASpec(
-            block_size=block_size,
+            block_size=swa_block_size,
             num_kv_heads=1,
             head_size=width,
             dtype=torch.bfloat16,
@@ -58,6 +110,7 @@ def build_v41_cache_specs(config: Any, vllm_config: Any, prefix: str = "model"):
             dtype=torch.int8,
             tokens_per_state=role.compress_ratio,
             model_version="deepseek_v41",
+            state_content_bytes=index_width + torch.float16.itemsize,
             scale_dim=1,
             scale_dtype=torch.float16,
         )
@@ -281,17 +334,11 @@ def make_cache_config(num_blocks, *, block_size=128, head_size=512, index_size=1
         head_dim=head_size,
         index_head_dim=index_size,
     )
-    runtime = SimpleNamespace(
-        cache_config=SimpleNamespace(
-            block_size=block_size,
-            num_gpu_blocks_override=None,
-            prefix_cache_retention_interval=None,
-        )
-    )
+    runtime = cache_runtime(block_size)
     specs = build_v41_cache_specs(config, runtime)
     for stage in range(draft_layers):
         specs[f"mtp.{stage}.self_attn.swa_cache"] = AscendSlidingWindowMLASpec(
-            block_size=block_size,
+            block_size=min(block_size, SWA_BLOCK_SIZE),
             num_kv_heads=1,
             head_size=head_size,
             dtype=torch.bfloat16,
