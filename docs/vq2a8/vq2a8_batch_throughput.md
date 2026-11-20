@@ -64,13 +64,14 @@ DeepSeek V4 的 C128 压缩缓存组在 block size 32 下按 `128 × 32 = 4096` 
 
 ## 0. 构建标准 ACLNN 算子
 
-在匹配当前硬件的 CANN、Torch/TorchNPU、vLLM 环境中，从仓库根目录构建：
+在已准备好运行及构建依赖、匹配当前硬件的 CANN、Torch/TorchNPU、vLLM 环境中，从仓库根目录构建：
 
 ```bash
-python -m pip install -e . --no-build-isolation -v
+python -m pip install -e . --no-build-isolation --no-deps -v
 ```
 
-完整 FFN 随 `_C_ascend` 扩展和自定义 ACLNN 包安装，不再单独编译或指定 GS32 `.o/.so`。
+完整 FFN 通过 `_C_ascend` 扩展调用自定义 ACLNN 包，无需指定 GS32 `.o/.so` 路径。
+`--no-deps` 保留既有 Python 依赖；算子实现小改可按[增量构建说明](vq2a8_gs32_runtime.md#小改后如何重建)只重建 ACLNN 包。
 首次迁移必须重建，并先通过 [NPU 验收](vq2a8_npu_ci.md)。支持的权重和 scale 约束见
 [运行时接口](vq2a8_gs32_runtime.md#来源与接口)；不会自动修改 checkpoint。
 
