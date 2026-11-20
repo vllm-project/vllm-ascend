@@ -21,6 +21,7 @@ export MODEL=/mnt/share/g00872988/DeepSeek-V4-Flash-0731-32x32-noperm-hot5050125
 | VQ2A8 + 原始 DSpark 草稿 TP4 / DP4 | [DSpark 启动、吞吐与同模型对照](vq2a8_batch_throughput_dspark.md) |
 | 原始权重 baseline TP4 / DP4 | [baseline 命令](baseline_batch_throughput.md) |
 | Baseline / VQ2A8 单步 decode profiling | [命令、采集边界与分析](decode_profiling.md) |
+| 精度评测环境安装 | [EvalScope 与可选 τ-bench](vq2a8_eval_environment.md) |
 | GPQA Diamond / AIME25 / τ-bench 精度 | [精度评测](vq2a8_accuracy.md) |
 | 原始模型 baseline 精度 | [TP4/EP4、B64/C64、每题 10 次](baseline_accuracy.md) |
 | VQ2A8 + DSpark5 精度 | [DSpark 服务启动、精度与普通解码对照](vq2a8_accuracy_dspark.md) |

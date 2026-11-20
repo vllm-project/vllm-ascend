@@ -561,7 +561,7 @@ def main(argv: list[str] | None = None) -> int:
             print(
                 "Check evaluation dependencies in tools/tests/requirements-evalscope.txt; "
                 "tau_bench also needs tools/tests/requirements-tau-bench.txt; "
-                "see docs/vq2a8/vq2a8_accuracy.md for import troubleshooting.",
+                "see docs/vq2a8/vq2a8_eval_environment.md for import troubleshooting.",
                 file=sys.stderr,
             )
         return 1

@@ -2,7 +2,7 @@
 
 所有命令在内网 Linux 仓库根目录执行，使用当前 `feat/test_vq2a8_v0.3_op2` 分支；更新日期：2026-11-16。
 原始模型目录为 `/mnt/share/g00872988/DeepSeek-V4-Flash-0731`，保留 checkpoint 的原生量化配置，不能标记为 BF16 baseline。
-环境安装与离线数据准备复用 [EvalScope 安装](vq2a8_accuracy.md#安装与服务准备)和[离线数据](vq2a8_accuracy.md#内网离线数据)，不重复安装。
+环境安装与离线数据准备复用 [EvalScope 安装](vq2a8_eval_environment.md#evalscope-安装)和[离线数据](vq2a8_accuracy.md#内网离线数据)，不重复安装。
 VQ2A8 命令见 [VQ2A8 精度评测](vq2a8_accuracy.md)。
 
 ## 与 VQ2A8 对齐的参数
@@ -140,7 +140,7 @@ baseline 使用 `--model-path` 校验原始模型路径，不传 VQ2A8 的 `--ru
 
 ## τ-bench 交互评测
 
-先完成[任务环境安装](vq2a8_accuracy.md#安装任务环境)。被测 agent 和用户模拟均可使用本页的 `baseline` 服务；
+先完成[任务环境安装](vq2a8_eval_environment.md#τ-bench-任务环境)。被测 agent 和用户模拟均可使用本页的 `baseline` 服务；
 与 VQ2A8 对比时，用户模拟始终固定为同一个 baseline 服务和版本。
 以下为与 VQ2A8 相同的交互冒烟：并发 1、每个子域 2 个任务、重复 10 次，共 40 条轨迹。
 
