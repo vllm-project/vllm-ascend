@@ -24,14 +24,14 @@ import torch.nn.functional as F
 import torch_npu
 from vllm.distributed import tensor_model_parallel_all_gather, tensor_model_parallel_reduce_scatter
 from vllm.logger import logger
-from vllm.model_executor.layers.activation import SituAndMul
+from vllm.model_executor.layers.activation import SiluAndMulWithClamp, SituAndMul
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig, FusedMoEMethodBase
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.lora.fused_moe import has_lora
-from vllm_ascend.ops.activation import AscendSiluAndMul
+from vllm_ascend.ops.activation import AscendSiluAndMul, AscendSiluAndMulWithClamp
 from vllm_ascend.ops.fused_moe.dataclass.shared_experts import (
     PreparedSharedExpertInput,
     RoutedMoEMilestones,
@@ -164,19 +164,23 @@ class AscendSharedExperts:
 
         integrated_out = self.layer(test_input)
         part1_out = self.part1(test_input)
+        tolerances = {}
         if self._select_mlp_path() is SharedExpertMLPPath.W8A8_MXFP_LINEAR:
+            if self.quant_type is QuantType.VQ2A8 and self._can_fuse_w8a8_mxfp_activation(part1_out):
+                # The fused SwiGLU and standalone activation round differently.
+                tolerances = {"rtol": 1e-2, "atol": 1e-3}
             down_input = self._prepare_w8a8_mxfp_down_input(part1_out)
         else:
             down_input = self.apply_activation(part1_out)
         split_out = self.part2(test_input, down_input)
 
-        if not torch.allclose(integrated_out, split_out):
+        if not torch.allclose(integrated_out, split_out, **tolerances):
             diff = (integrated_out - split_out).abs()
             logger.error(
                 "[fused_moe/layer] Shared expert split computation validation failed."
                 " The split-path computation does not match the integrated-path result."
                 " max_abs_diff=%s, integrated_sum=%s, integrated_norm=%s,"
-                " split_sum=%s, split_norm=%s, hidden_size=%s, dtype=%s.",
+                " split_sum=%s, split_norm=%s, hidden_size=%s, dtype=%s, allclose_overrides=%s.",
                 diff.max().item(),
                 integrated_out.sum().item(),
                 integrated_out.norm().item(),
@@ -184,6 +188,7 @@ class AscendSharedExperts:
                 split_out.norm().item(),
                 self.shared_expert_input_size,
                 self.in_dtype,
+                tolerances,
             )
             raise ValueError("FusedMoE shared experts split computation does not match the integrated computation.")
         logger.info_once(
@@ -620,20 +625,43 @@ class AscendSharedExperts:
         return self.part2(submitted_gate_up.hidden_states, (quantized_x, swiglu_out_scale))
 
     def _can_fuse_w8a8_mxfp_activation(self, gate_up: torch.Tensor) -> bool:
-        if self.quant_type != QuantType.W8A8MXFP or has_lora(self.lora_context):
+        if self.quant_type not in (QuantType.W8A8MXFP, QuantType.VQ2A8) or has_lora(self.lora_context):
             return False
 
         # Lazy import: the quantization module imports routed/shared MoE code.
-        from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
+        from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import (
+            AscendW8A8MXFP8DSDynamicLinearMethod,
+            AscendW8A8MXFP8DynamicLinearMethod,
+        )
 
         down_proj = self.layer.down_proj
         scheme = getattr(getattr(down_proj, "quant_method", None), "quant_method", None)
+        act_fn = self.layer.act_fn
+        compatible_schemes = (AscendW8A8MXFP8DynamicLinearMethod,)
+        compatible_activation = type(act_fn) is AscendSiluAndMul and self.swiglu_limit == 0.0
+        if self.quant_type == QuantType.VQ2A8:
+            if gate_up.ndim != 2 or gate_up.shape[0] == 0 or not gate_up.is_contiguous():
+                return False
+
+            from vllm_ascend.quantization.methods.w8a8.fp8_block import AscendFp8BlockLinearMethod
+
+            # Source-v3 block-FP8 shared weights normally load through ds_linear,
+            # which inherits the base method's PreparedLinearInput handling.
+            compatible_schemes += (AscendW8A8MXFP8DSDynamicLinearMethod,)
+            if type(scheme) is AscendFp8BlockLinearMethod:
+                scheme = scheme.mxfp8_method
+            if type(act_fn) in (SiluAndMulWithClamp, AscendSiluAndMulWithClamp):
+                compatible_activation = (
+                    0.0 < self.swiglu_limit < float("inf")
+                    and self.swiglu_limit == act_fn.swiglu_limit
+                    and act_fn.alpha == 1.0
+                    and act_fn.beta == 0.0
+                )
         # Prepared input bypasses the scheme's input padding and quantization.
         # Limit fusion to the existing kernel's BF16/default-MX contract.
         return (
-            type(scheme) is AscendW8A8MXFP8DynamicLinearMethod
-            and type(self.layer.act_fn) is AscendSiluAndMul
-            and self.swiglu_limit == 0.0
+            type(scheme) in compatible_schemes
+            and compatible_activation
             and scheme.dynamic_mx_quant_scale_alg == 0
             and scheme.group_size == MXFP8_ACTIVATION_GROUP_SIZE
             and not any(getattr(down_proj, "mxfp8_tp_padding", (0, 0)))
@@ -654,7 +682,7 @@ class AscendSharedExperts:
                 group_index=None,
                 dst_type=torch.float8_e4m3fn,
                 quant_mode=SWIGLU_MX_QUANT_MODE,
-                clamp_value=0.0,
+                clamp_value=self.swiglu_limit,
             )
             return PreparedLinearInput(quantized_x, scale, gate_up.dtype)
 
@@ -700,8 +728,8 @@ class AscendSharedExperts:
         """Select a path without changing the quantization scheme's math.
 
         Only schemes with a proven split activation-quant pipeline bypass the
-        registered linear wrappers. W8A8MXFP keeps both linears and selects
-        a path that checks activation-fusion compatibility after Gate-Up.
+        registered linear wrappers. W8A8MXFP and VQ2A8 keep both linears and
+        check the shared Down scheme for activation fusion after Gate-Up.
         W8A8FP, W4A4MXFP and other schemes use the generic wrapper path.
         Active LoRA always uses that generic path to preserve its adapters.
         """
@@ -720,7 +748,7 @@ class AscendSharedExperts:
             return SharedExpertMLPPath.A8_MXFP_FUSED
         # Selecting this path does not guarantee fusion: tensor metadata and
         # the Down scheme are checked after the registered Gate-Up linear.
-        if not has_lora(self.lora_context) and self.quant_type == QuantType.W8A8MXFP:
+        if not has_lora(self.lora_context) and self.quant_type in (QuantType.W8A8MXFP, QuantType.VQ2A8):
             return SharedExpertMLPPath.W8A8_MXFP_LINEAR
         return SharedExpertMLPPath.LINEAR_WRAPPER
 

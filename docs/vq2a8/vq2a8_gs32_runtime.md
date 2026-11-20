@@ -70,6 +70,14 @@ source "$PWD/vllm_ascend/_cann_ops_custom/vendors/custom_transformer/bin/set_env
 框架复用 MoE 分发/合并与通信，按逻辑专家顺序存储权重，减少额外 gather/inverse 和归位复制。
 设备侧仍保留路由、padding、非有限输入和输出检查；各 layer、stream、图桶不共享可变工作区。
 
+## 共享专家 SwiGLU 量化融合
+
+共享专家的 Down 投影实际使用 K32 MXFP8、默认 scale 算法且不需要 TP 输入补齐时，
+兼容的 BF16 GateUp 输出通过 `npu_swiglu_group_quant` 一次完成裁剪、SwiGLU 和量化。
+Down 直接消费 FP8 和 scale。其他输入和投影继续使用原有激活与量化流程。
+启动一致性校验比较融合输出与原流程。命中 VQ2A8 融合时使用
+`rtol=1e-2` 和 `atol=1e-3`，超差仍会拒绝启动。这组容差尚需 NPU 实测确认。
+
 ## DP-EP 通信与容量
 
 `--parallel-mode tp-ep --ep-size 4` 为 TP4/EP4、DP1；`dp-ep` 为 TP1/DP4/EP4。
