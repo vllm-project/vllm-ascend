@@ -1,15 +1,17 @@
-# VQ2A8 v0.3
+# VQ2A8 v0.4
 
 本分支基于现有 vLLM Ascend v0.30.0 集成，使用 source-v3 无 perm 混精权重和
 标准 ACLNN 完整 FFN。默认 decode 图回放，prefill eager；通过 `quantization=vq2a8` 接入。
 
-当前分支为 `feat/test_vq2a8_v0.3_op2`。运行、评测与 profiling 统一使用以下 scale repack 输出：
+当前分支为 `feat/vq2a8_v0.4`，上游基线为 `releases/v0.30.0` 的 `b411aca25`。
+相对上游的改动、公共路径影响与验证边界见[分支审计](vq2a8_v0.4_review.md)。
+运行、评测与 profiling 统一使用以下 scale repack 输出：
 
 ```bash
 export MODEL=/mnt/share/g00872988/DeepSeek-V4-Flash-0731-32x32-noperm-hot5050125-identity-v3-20261113-scale13zero
 ```
 
-原始 `20261113` 目录仅作为 [scale repack](1.md#1-scale-repack) 的输入。
+原始 `20261113` 目录仅作为 [scale repack](../../tools/repack_vq2a8_scales.py) 的输入。
 已有完整 `-scale13zero` 副本时直接使用；切换模型路径后需重启服务，无需因此重编译算子。
 如果加载时报 `out_dim_scale requires the low 13 FP32 bits to be zero`，先核对实际启动的模型路径；
 目录后缀本身不证明内容已转换，加载器仍会检查真实 scale。Baseline 使用原始 `DeepSeek-V4-Flash-0731`。
@@ -18,13 +20,12 @@ export MODEL=/mnt/share/g00872988/DeepSeek-V4-Flash-0731-32x32-noperm-hot5050125
 | --- | --- |
 | 功能、模型格式与支持边界 | [集成说明](vq2a8_gs32.md)、[运行时契约](vq2a8_gs32_runtime.md) |
 | VQ2A8 1/2/4/8 卡吞吐 | [启动、测评命令与统计口径](vq2a8_batch_throughput.md) |
-| VQ2A8 + 原始 DSpark 草稿 TP4 / DP4 | [DSpark 启动、吞吐与同模型对照](vq2a8_batch_throughput_dspark.md) |
+| VQ2A8 + 原始 DSpark 草稿 TP4 / DP4 | [DSpark NPU 验收](vq2a8_npu_ci.md#dspark) |
 | 原始权重 baseline TP4 / DP4 | [baseline 命令](baseline_batch_throughput.md) |
 | Baseline / VQ2A8 单步 decode profiling | [命令、采集边界与分析](decode_profiling.md) |
 | 精度评测环境安装 | [EvalScope 与可选 τ-bench](vq2a8_eval_environment.md) |
 | GPQA Diamond / AIME25 / τ-bench 精度 | [精度评测](vq2a8_accuracy.md) |
 | 原始模型 baseline 精度 | [TP4/EP4、B64/C64、每题 10 次](baseline_accuracy.md) |
-| VQ2A8 + DSpark5 精度 | [DSpark 服务启动、精度与普通解码对照](vq2a8_accuracy_dspark.md) |
 | NPU 回归 | [NPU 验收](vq2a8_npu_ci.md) |
 | 权重检查与导出 | [检查](vq2a8_checkpoint_inspect.md)、[规范](vq2_mixed_gs32_export_spec_20261112.md) |
 

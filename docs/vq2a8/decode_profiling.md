@@ -11,7 +11,7 @@ batch=64 表示这一步为 64 条请求各生成一个 token；TP4 会产生 4 
 
 在已经能正常运行吞吐测试的 Ascend 环境执行。VQ2A8 需要已安装当前源码的完整 FFN ACLNN 算子；
 采集工具会复用启动工具的制品检查。先停止占用所选设备的推理服务，在仓库根目录依次执行下面两组命令。
-VQ2A8 统一使用 `20261113-scale13zero` 副本，准备命令见 [scale repack](1.md#1-scale-repack)；
+VQ2A8 统一使用 `20261113-scale13zero` 副本，转换工具见 [scale repack](../../tools/repack_vq2a8_scales.py)；
 省略 `--model` 时工具也使用该路径。Baseline 仍使用原始 0731 权重。
 
 ### 1.1 Baseline

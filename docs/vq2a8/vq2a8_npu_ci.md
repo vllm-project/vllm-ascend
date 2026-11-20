@@ -84,7 +84,7 @@ python tools/tests/run_vq2a8_npu_ci.py \
 ```
 
 DP4 改为 `--suite dspark-dp4`。这两项检查每 engine B16、短上下文及实际目标验证/草稿图回放；
-更高并发和服务性能见 [DSpark 吞吐指南](vq2a8_batch_throughput_dspark.md)。
+不能代替更高并发和服务性能测量。
 
 ### runner 与 EP1 参考
 

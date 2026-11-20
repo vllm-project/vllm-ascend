@@ -1,8 +1,8 @@
 # 无 perm VQ2A8 混精模型：1/2/4/8 卡并发吞吐测试
 
-适用分支：`feat/test_vq2a8_v0.3_op2`；更新日期：2026-11-15。
+适用分支：`feat/vq2a8_v0.4`；更新日期：2026-11-20。
 模型为 `/mnt/share/g00872988/DeepSeek-V4-Flash-0731-32x32-noperm-hot5050125-identity-v3-20261113-scale13zero`。
-Linux 路径按内网实际存放位置调整，服务端和客户端使用同一份模型。已有完整副本时无需重复 [scale repack](1.md#1-scale-repack)。
+Linux 路径按内网实际存放位置调整，服务端和客户端使用同一份模型。已有完整副本时无需重复 [scale repack](../../tools/repack_vq2a8_scales.py)。
 本分支只接受自然输入列顺序，旧 `.perm` 张量（包括恒等排列）会被拒绝。
 在内网 Linux 仓库根目录执行，沿用当前环境及与本分支匹配的 GS32 构建产物。
 第 1、2 节可选 TP1/2/4/8，EP 与卡数相同，DP1；第 5 节可选 TP1/DP2/4/8，EP 与 DP 相同。默认四卡。

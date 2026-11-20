@@ -111,7 +111,7 @@ python tools/convert_vq2_mixed_gs32_v3.py --source "$MODEL" --dry-run
 加载器与导出规范统一要求三字段 VQ2、两字段 MXFP4，完整覆盖所有层与专家（包括 hash 层）。
 v1→v3 工具仅用于符合自然输入列顺序的源权重布局转换，也拒绝带 `.perm` 的输入。
 当前 `20261113` 模型已是 v3，无需 v1→v3 布局转换；部署使用其 `20261113-scale13zero` 副本。
-本工具的结构及抽样检查不验证全部 scale 的低 13 位；相关加载错误按 [scale repack](1.md#1-scale-repack) 处理。
+本工具的结构及抽样检查不验证全部 scale 的低 13 位；相关加载错误按 [scale repack](../../tools/repack_vq2a8_scales.py) 处理。
 
 文件头不能证明 Gate/Up 行序、码本 tile 轴顺序、自然输入列的数值语义、权重来源或数值正确。
 非专家权重的完整名称映射、缺失项和 Attention 形状仍需配套加载器校验；抽样未覆盖的值也未验证。

@@ -1,6 +1,6 @@
 # 原始 DeepSeek-V4-Flash-0731：四卡 baseline 精度评测
 
-所有命令在内网 Linux 仓库根目录执行，使用当前 `feat/test_vq2a8_v0.3_op2` 分支；更新日期：2026-11-16。
+所有命令在内网 Linux 仓库根目录执行，使用当前 `feat/vq2a8_v0.4` 分支；更新日期：2026-11-20。
 原始模型目录为 `/mnt/share/g00872988/DeepSeek-V4-Flash-0731`，保留 checkpoint 的原生量化配置，不能标记为 BF16 baseline。
 环境安装与离线数据准备复用 [EvalScope 安装](vq2a8_eval_environment.md#evalscope-安装)和[离线数据](vq2a8_accuracy.md#内网离线数据)，不重复安装。
 VQ2A8 命令见 [VQ2A8 精度评测](vq2a8_accuracy.md)。

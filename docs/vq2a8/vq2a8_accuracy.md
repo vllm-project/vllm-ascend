@@ -1,16 +1,16 @@
 # 无 perm VQ2A8 混精模型：四卡精度评测
 
 所有命令均在内网 Linux 仓库根目录执行。
-当前 VQ2A8 示例适用分支为 `feat/test_vq2a8_v0.3_op2`，采用四卡 TP4/EP4、DP1、B64；更新日期：2026-11-15。
+当前 VQ2A8 示例适用分支为 `feat/vq2a8_v0.4`，采用四卡 TP4/EP4、DP1、B64；更新日期：2026-11-20。
 模型为 `/mnt/share/g00872988/DeepSeek-V4-Flash-0731-32x32-noperm-hot5050125-identity-v3-20261113-scale13zero`，使用 source-v3 主模型和 `--no-dspark`。
-Linux 路径按内网实际存放位置调整，启动记录与评测客户端须对应同一模型。已有完整副本时无需重复 [scale repack](1.md#1-scale-repack)。
+Linux 路径按内网实际存放位置调整，启动记录与评测客户端须对应同一模型。已有完整副本时无需重复 [scale repack](../../tools/repack_vq2a8_scales.py)。
 本分支只接受自然输入列顺序，旧 `.perm` 张量（包括恒等排列）会被拒绝。
 
 本页模型的非 routed 主矩阵使用 FP8，格式见[导出规范](vq2_mixed_gs32_export_spec_20261112.md)，首次使用先做 [EP4/B64 验收](vq2a8_npu_ci.md#新-repack-权重四卡验收)。
 `scale13zero` 仅清零 routed VQ2 `out_dim_scale` 的低 13 位，保留其他权重字节，不进行非 routed BF16→FP8 转换。
 运行时还包含动态 MXFP8 激活量化；scale repack 报告不能替代整模精度评测。
 
-其他指南：[baseline 精度评测](baseline_accuracy.md) · [DSpark 精度评测](vq2a8_accuracy_dspark.md) · [NPU CI 回归](vq2a8_npu_ci.md) · [吞吐测试](vq2a8_batch_throughput.md) ·
+其他指南：[baseline 精度评测](baseline_accuracy.md) · [NPU CI 回归](vq2a8_npu_ci.md) · [吞吐测试](vq2a8_batch_throughput.md) ·
 [框架接入说明](vq2a8_gs32.md)。
 
 通过已启动服务的 `/v1/chat/completions` 评测模型回答的正确率。
@@ -94,7 +94,6 @@ MRV1 仍只支持 B1 decode 图，切换至 MRV1 时还需将 `--max-num-seqs` �
 从自动 KV 预算中预留测得的图池、allocator 和 metadata 开销，再进行正式分配与捕获。
 因此会看到两轮图捕获；`GS32 decode graph/metadata reserve` 日志给出实际预留值，不是固定 16 GiB。
 这一额外测量仅用于普通无编译 FULL decode 路径，不覆盖 DSpark/MTP、PD、LoRA、上下文并行或 DSA overlap。
-`test.md` 中的捕获 OOM 重测命令见 [1.md](1.md#当前重跑-b64-自动-kv-精度服务)。
 [baseline 精度服务](baseline_accuracy.md)使用 `0.8` 自动预算，为启动阶段图捕获和预热留出更多空间，不执行 GS32 专用的额外图测量；VQ2A8 保持 `0.9`。评测客户端不分配 KV，调整此参数需要重启服务。
 B64 是活动序列上限，不保证 64 条请求都能同时占满 256K 上下文；实际并发受 KV 容量和调度限制。
 `--tokenizer-mode deepseek_v4` 显式选择模型的消息编码方式；`--reasoning-parser deepseek_v4`
@@ -209,7 +208,7 @@ python tools/tests/run_vq2a8_accuracy_suite.py \
 `current-native-8003` 指向最近一次启动目录，重启服务时自动更新；运行前仍需确认本轮服务已就绪。
 终端 A 的变量不会自动传入终端 B；单独运行 thinking 或 no-thinking 时，须连同上面的 `SERVE_DIR` 和 `test` 两行一起复制。
 `/service-runtime.json` 报错表示变量为空。目录定位或文件检查失败时，`&&` 会阻止启动评测。
-若使用旧版 `1.md` 启动而没有创建链接，手动将 `SERVE_DIR` 设置为当轮服务日志中的 `auto-kv-b64-时间戳` 目录，
+若旧启动命令没有创建链接，手动将 `SERVE_DIR` 设置为当轮服务日志目录，
 检查其中的 `service-runtime.json` 后执行评测；不要选取其他服务的记录。修改 `--repeats` 时，也同步修改标签中的 `r10`。
 `--runtime-record` 校验服务的模型 root 与启动记录一致，并将服务版本、模型配置/index SHA256、
 算子 schema、制品 hash 和启动配置保存在 `summary.json`，原始记录也复制到结果目录。
