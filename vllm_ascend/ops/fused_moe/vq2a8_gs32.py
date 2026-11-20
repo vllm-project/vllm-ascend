@@ -167,14 +167,14 @@ class GS32ExpertWeights:
                 len(self.expert_slots), device=self.device
             )
 
-    def _apply_full_ffn(self, hidden, group_list, group_type, limit, capturing):
+    def _apply_full_ffn(self, hidden, group_list, group_type, limit, capturing, dynamic_scale=None):
         if limit != self.full_ffn_limit:
             raise ValueError("Full FFN SwiGLU limit must match the loaded bank.")
         if group_list.device != self.device:
             group_list = group_list.to(self.device)
-        retained = [hidden, group_list] if capturing else None
+        retained = [hidden, group_list, dynamic_scale] if capturing else None
         if not hidden.shape[0] or not self.expert_slots:
-            result = hidden.new_zeros((hidden.shape[0], self.specs["down"].rows))
+            result = torch.zeros((hidden.shape[0], self.specs["down"].rows), dtype=torch.bfloat16, device=hidden.device)
             status = (group_list == 0).all()
             if not self.allow_padding and hidden.shape[0]:
                 status = status & False
@@ -192,10 +192,16 @@ class GS32ExpertWeights:
             self.full_ffn_logical_slots,
             allow_padding=self.allow_padding,
             retained=retained,
+            allow_quantized=dynamic_scale is not None,
         )
-        data, scales, flags = self.activation.prepare_unchecked(
-            hidden, route_flags=route_flags, route_metadata=route_metadata
-        )
+        if dynamic_scale is None:
+            data, scales, flags = self.activation.prepare_unchecked(
+                hidden, route_flags=route_flags, route_metadata=route_metadata
+            )
+        else:
+            data, scales, flags = self.activation.prepare_quantized(
+                hidden, dynamic_scale, route_flags=route_flags, route_metadata=route_metadata
+            )
         output, middle_scales = self.ops.full_ffn(data, scales, counts, self.full_ffn_bank)
         self.full_ffn_submissions += 1
         # Preserve finite-output sanitization and all preparation/scale checks
@@ -239,7 +245,7 @@ class GS32ExpertWeights:
             raise ValueError("GS32 device preparation or projection failed validity checks.")
 
     @torch.inference_mode()
-    def apply(self, hidden_states, group_list, group_list_type, swiglu_limit):
+    def apply(self, hidden_states, group_list, group_list_type, swiglu_limit, *, dynamic_scale=None):
         limit = 0.0 if swiglu_limit is None else swiglu_limit
         capturing = False
         graph_rows = self.graph_row_capacity
@@ -254,11 +260,11 @@ class GS32ExpertWeights:
             self.ops.check_eager()
         if (
             hidden_states.ndim != 2
-            or hidden_states.dtype != torch.bfloat16
+            or hidden_states.dtype != (torch.bfloat16 if dynamic_scale is None else torch.float8_e4m3fn)
             or hidden_states.device != self.device
             or hidden_states.shape[1] != self.specs["gate_up"].columns
         ):
-            raise ValueError("GS32 expects dispatched resident BF16 [tokens,hidden].")
+            raise ValueError("GS32 expects dispatched BF16 or E4M3 [tokens,hidden] with matching scales.")
         if (
             group_list_type not in (0, 1)
             or group_list.ndim != 1
@@ -268,4 +274,4 @@ class GS32ExpertWeights:
             raise ValueError("GS32 group_list must have an integer count/prefix for every logical expert.")
         if self.graph_enabled and group_list.device != self.device:
             raise ValueError("GS32 graph group_list must be on the same device as hidden states.")
-        return self._apply_full_ffn(hidden_states, group_list, group_list_type, limit, capturing), None
+        return self._apply_full_ffn(hidden_states, group_list, group_list_type, limit, capturing, dynamic_scale), None

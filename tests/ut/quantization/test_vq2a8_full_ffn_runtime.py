@@ -3,6 +3,7 @@
 """Full-FFN dispatch/lifetime regressions with CPU transport doubles, not NPU proof."""
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -117,6 +118,31 @@ def test_full_ffn_uses_one_quantization_and_grouped_submission_for_changing_rout
         assert result is native.outputs[-1]
     assert activation.calls == native.launches == bank.full_ffn_submissions == 4
     assert not bank.capture_owners
+
+
+def test_mc2_prequantized_input_reuses_the_grouped_ffn_without_requantizing(monkeypatch):
+    bank, native, activation = make_bank(monkeypatch, capacity=3)
+    bank.defer_validity = True
+    native.capturing = True
+    hidden = torch.ones((3, 64), dtype=torch.float8_e4m3fn)
+    scales = torch.full((3, 2), 127, dtype=torch.uint8)
+    data = hidden.view(torch.uint8)
+    flags = torch.ones(3, dtype=torch.int32)
+    monkeypatch.setattr(activation, "prepare_quantized", Mock(return_value=(data, scales, flags)), raising=False)
+    launch = Mock(wraps=native.full_ffn)
+    monkeypatch.setattr(native, "full_ffn", launch)
+
+    result, event = bank.apply(hidden, torch.tensor([1, 0, 1]), 1, 10.0, dynamic_scale=scales)
+
+    assert activation.calls == 0
+    assert activation.prepare_quantized.call_args.args[0] is hidden
+    assert activation.prepare_quantized.call_args.args[1] is scales
+    assert launch.call_args.args[0] is data
+    assert launch.call_args.args[1] is scales
+    assert native.launches == 1
+    assert any(owner is scales for owner in bank.capture_owners[0])
+    torch.testing.assert_close(result[:, 0], torch.tensor([1, 3, 0], dtype=torch.bfloat16))
+    assert event is None and bank.validity_buffer
 
 
 def test_full_ffn_capture_retains_scratch_and_rejects_over_capacity(monkeypatch):

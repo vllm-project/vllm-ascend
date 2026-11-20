@@ -283,9 +283,12 @@ def set_mc2_mask(vllm_config, device):
     if _reserved_mc2_mask is not None:
         return
     if is_moe_model(vllm_config):
-        _reserved_mc2_mask = torch.zeros(
-            vllm_config.scheduler_config.max_num_batched_tokens, dtype=torch.bool, device=device
-        )
+        max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+        if gs32_mc2_enabled(vllm_config):
+            tp_size = vllm_config.parallel_config.tensor_parallel_size
+            # MC2 splits the TP-aligned mask and the padded inputs together.
+            max_tokens += -max_tokens % tp_size
+        _reserved_mc2_mask = torch.zeros(max_tokens, dtype=torch.bool, device=device)
     else:
         _reserved_mc2_mask = None
 
@@ -364,13 +367,29 @@ def _select_capacity_and_world_size_moe_comm_method(
 
 
 def gs32_ep_uses_allgather(vllm_config: VllmConfig) -> bool:
-    """Keep whole-expert GS32 on TP-replicated or DP-gathered tokens."""
+    """Identify whole-expert GS32 EP, whose fallback is AllGather."""
     parallel = vllm_config.parallel_config
     return (
         getattr(vllm_config.model_config, "quantization", None) == "vq2a8"
         and getattr(getattr(vllm_config, "quant_config", None), "is_gs32", False)
         and parallel.enable_expert_parallel
         and parallel.tensor_parallel_size * getattr(parallel, "data_parallel_size", 1) > 1
+    )
+
+
+def gs32_mc2_enabled(vllm_config: VllmConfig) -> bool:
+    if (
+        not gs32_ep_uses_allgather(vllm_config)
+        or getattr(vllm_config, "speculative_config", None) is not None
+        or not get_current_hardware_profile().supports(HardwareCapability.MOE_DISPATCH_SHARED_EXPERT_ARGS)
+    ):
+        return False
+    additional = vllm_config.additional_config or {}
+    hidden_size = vllm_config.model_config.hf_config.hidden_size
+    return (
+        1024 <= hidden_size <= 8192
+        and hidden_size % 64 == 0
+        and not any(additional.get(key) for key in ("mc2_comm_alg", "combine_quant_mode", "enable_fused_mc2"))
     )
 
 
@@ -406,11 +425,17 @@ def select_moe_comm_method(
     moe_comm_policy = get_current_hardware_profile().moe_comm_policy
     lora_config = getattr(vllm_config, "lora_config", None)
     if gs32_ep_uses_allgather(vllm_config):
-        # MC2/AlltoAll use a different token partition and native weight ABI.
-        # ALLGATHER keeps TP-replicated inputs or gathers distinct DP inputs,
-        # then filters local expert routes. DP reduce-scatter returns each
-        # rank's rows; the common runner only reduces remaining TP partials.
         moe_comm_type = MoECommType.ALLGATHER
+        # Ranks share the TP batch size or the coordinated DP maximum,
+        # so they make the same choice even when a DP batch is empty.
+        if (
+            gs32_mc2_enabled(vllm_config)
+            and not is_draft_model
+            and num_tokens is not None
+            and mc2_tokens_capacity is not None
+            and 0 < num_tokens <= min(mc2_tokens_capacity, vllm_config.scheduler_config.max_num_seqs)
+        ):
+            moe_comm_type = MoECommType.MC2
     elif not vllm_config.parallel_config.enable_expert_parallel or get_ep_group().world_size == 1:
         moe_comm_type = MoECommType.ALLGATHER
     elif lora_config is not None and vllm_config.parallel_config.enable_expert_parallel:

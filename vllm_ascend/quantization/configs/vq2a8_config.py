@@ -496,12 +496,15 @@ class AscendVQ2A8Config(QuantizationConfig):
 
         graph_options = {}
         if options["graph_enabled"]:
-            # DP AllGather concatenates equally padded local graph buckets.
-            # EP distributes experts, not tokens: a hot expert rank can receive
-            # every routed row, so this capacity must not be divided by EP.
+            # AllGather concatenates DP buckets. MC2 rounds TP buckets up
+            # before splitting them, and each sender can target the same rank.
+            graph_tokens = max(config.compilation_config.cudagraph_capture_sizes)
+            if getattr(config, "speculative_config", None) is None:
+                tp_size = config.parallel_config.tensor_parallel_size
+                graph_tokens += -graph_tokens % tp_size
             graph_options["graph_row_capacity"] = (
                 getattr(config.parallel_config, "data_parallel_size", 1)
-                * max(config.compilation_config.cudagraph_capture_sizes)
+                * graph_tokens
                 * config.model_config.hf_config.num_experts_per_tok
             )
         scheme = scheme_cls(

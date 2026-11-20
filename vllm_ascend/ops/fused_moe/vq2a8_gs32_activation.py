@@ -71,6 +71,31 @@ def prepare_unchecked(hidden, *, source_rows=None, route_flags=None, route_metad
         return prepare_activation(hidden, source_rows=source_rows, route_flags=route_flags, **options)
 
 
+def prepare_quantized(hidden, scales, *, route_flags, route_metadata):
+    """Validate and sanitize fused routing output without requantizing it."""
+    for name, tensor in (
+        ("hidden", hidden),
+        ("scales", scales),
+        ("route_flags", route_flags),
+        ("route_metadata", route_metadata),
+    ):
+        _require_npu_tensor(tensor, name)
+        if tensor.device != hidden.device:
+            raise ValueError("GS32 quantized routing tensors must share the same device.")
+    if hidden.dtype != torch.float8_e4m3fn or hidden.ndim != 2 or hidden.shape[1] % MX_GROUP:
+        raise ValueError("GS32 quantized routing requires E4M3 [M,K], with K divisible by 32.")
+    if scales.element_size() != 1 or scales.numel() != hidden.numel() // MX_GROUP:
+        raise ValueError("GS32 quantized routing requires one E8M0 scale per 32 values.")
+    if route_flags.dtype != torch.int32 or route_flags.shape != (1,):
+        raise ValueError("GS32 route_flags must be int32 [1].")
+    if route_metadata.dtype != torch.int64 or route_metadata.shape != (2,):
+        raise ValueError("GS32 route_metadata must be int64 [2].")
+    from vllm_ascend.ops.triton.activation.vq2a8_gs32 import prepare_routed_quantized
+
+    with torch.npu.device(hidden.device):
+        return prepare_routed_quantized(hidden, scales, route_flags, route_metadata)
+
+
 def finish_full_ffn(output, middle_scales, input_flags, route_flags, route_metadata, validity):
     """Sanitize live outputs and overwrite the owning forward's device status.
 

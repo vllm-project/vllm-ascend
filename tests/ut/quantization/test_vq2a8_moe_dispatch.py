@@ -54,21 +54,28 @@ def mlp_dispatch(scope=None):
     )
 
 
-@pytest.mark.parametrize("group_type", [0, 1])
-def test_gs32_dispatch_preserves_whole_ffn_and_group_metadata(group_type):
+@pytest.mark.parametrize("group_type,quantized", [(0, False), (1, False), (0, True)])
+def test_gs32_dispatch_preserves_whole_ffn_and_group_metadata(group_type, quantized):
     value = mlp_input()
     value.group_list_type = group_type
+    if quantized:
+        value.dynamic_scale = torch.ones(3, 2, dtype=torch.uint8)
+        value.hidden_states = value.hidden_states.to(torch.float8_e4m3fn)
     if group_type == 0:
         value.group_list = value.group_list.cumsum(0)
     hooks = Mock()
     assert mlp_dispatch()(value, hooks) is value.weights.vq2a8.apply.return_value
     value.weights.vq2a8.apply.assert_called_once_with(
-        value.hidden_states, value.group_list, group_type, value.swiglu_limit
+        value.hidden_states,
+        value.group_list,
+        group_type,
+        value.swiglu_limit,
+        dynamic_scale=value.dynamic_scale,
     )
     assert not hooks.mock_calls
 
 
-@pytest.mark.parametrize("fault", ["payload", "dynamic_scale", "dynamic_eplb", "lora_context", "activation"])
+@pytest.mark.parametrize("fault", ["payload", "dynamic_eplb", "lora_context", "activation"])
 def test_gs32_dispatch_rejects_unsupported_inputs_before_any_projection(fault):
     value = mlp_input()
     bank = value.weights.vq2a8
@@ -76,7 +83,7 @@ def test_gs32_dispatch_rejects_unsupported_inputs_before_any_projection(fault):
         value.weights.vq2a8 = None
     else:
         setattr(value, fault, "gelu" if fault == "activation" else object())
-    with pytest.raises(ValueError, match="payload|BF16|silu"):
+    with pytest.raises(ValueError, match="payload|EPLB|LoRA|silu"):
         mlp_dispatch()(value, Mock())
     bank.apply.assert_not_called()
 
@@ -156,7 +163,7 @@ def test_gs32_scheme_supplies_quant_method_to_v030_communicator():
         ascend_pertoken_scale=None,
         activation="silu",
     )
-    scheme = NS(quant_type=QuantType.VQ2A8, projection_anchor=lambda *_: object())
+    scheme = NS(quant_type=QuantType.VQ2A8, projection_anchor=lambda *_: object(), native_options={})
     hidden, weights, ids = object(), object(), object()
     assert apply(scheme, layer, hidden, weights, ids) is comm.fused_experts.return_value
     comm.fused_experts.assert_called_once_with(fused_experts_input=builder.return_value, quant_method=scheme)
@@ -165,6 +172,108 @@ def test_gs32_scheme_supplies_quant_method_to_v030_communicator():
     assert builder.call_args.kwargs["hidden_states"] is hidden
     assert builder.call_args.kwargs["topk_weights"] is weights
     assert builder.call_args.kwargs["topk_ids"] is ids
+
+
+def test_gs32_mc2_quantizes_dispatch_and_keeps_combine_bf16():
+    hidden = torch.ones(3, 64, dtype=torch.bfloat16)
+    active_mask = torch.tensor([True, True, False])
+    counts = torch.tensor([2, 2], dtype=torch.int64)
+    routed = hidden.to(torch.float8_e4m3fn)
+    scale = torch.ones(3, 2, dtype=torch.uint8)
+    assist, ep_counts, tp_counts = object(), object(), object()
+    dispatch_op = Mock(return_value=(routed, scale, assist, counts, ep_counts, tp_counts, None))
+    combine_op = Mock()
+    scope = dict(
+        torch=torch,
+        torch_npu=NS(npu_moe_distribute_dispatch_v2=dispatch_op, npu_moe_distribute_combine_v2=combine_op),
+        QuantType=QuantType,
+        MoETokenDispatchOutput=NS,
+        MoEMC2CombineMetadata=NS,
+        get_ascend_config=lambda: NS(combine_quant_mode=0),
+        _get_expert_token_nums_type=lambda _: 0,
+    )
+    source = "vllm_ascend/ops/fused_moe/token_dispatcher.py"
+    dispatcher = NS(
+        need_shared_expert_args=True,
+        need_extra_args=True,
+        need_expert_scale=False,
+        global_bs=0,
+        moe_all_to_all_group_name="ep",
+        ep_world_size=4,
+        ep_rank_id=0,
+        mc2_comm_alg="",
+    )
+    for name in ("get_dispatch_mc2_kwargs", "get_combine_mc_kwargs"):
+        method = load_function(source, name, scope, owner="TokenDispatcherWithMC2")
+        setattr(dispatcher, name, method.__get__(dispatcher))
+    dispatch = load_function(source, "token_dispatch", scope, owner="TokenDispatcherWithMC2")
+    combine = load_function(source, "token_combine", scope, owner="TokenDispatcherWithMC2")
+    inputs = NS(
+        hidden_states=hidden,
+        topk_weights=torch.ones(3, 1),
+        topk_ids=torch.zeros(3, 1, dtype=torch.int32),
+        routing=NS(expert_map=list(range(8)), global_redundant_expert_num=0, mc2_mask=active_mask),
+        quant=NS(
+            quant_type=QuantType.VQ2A8,
+            comm_quant_mode=None,
+            dispatch_with_quant=False,
+            is_mxfp=False,
+            is_fp8=False,
+            mxfp=None,
+        ),
+    )
+
+    result = dispatch(dispatcher, inputs)
+    kwargs = dispatch_op.call_args.kwargs
+    assert kwargs["quant_mode"] == 4
+    assert kwargs["x_active_mask"] is active_mask
+    assert kwargs["x"] is hidden
+    assert result.group_list is counts and result.group_list_type == 0
+    assert result.hidden_states is routed
+    assert kwargs["y_dtype"] == torch.float8_e4m3fn
+    assert result.dynamic_scale is scale
+
+    ff_output = torch.zeros_like(hidden)
+    assert combine(dispatcher, ff_output, result.combine_metadata) is combine_op.return_value
+    kwargs = combine_op.call_args.kwargs
+    assert kwargs["expand_x"] is ff_output and kwargs["comm_quant_mode"] == 0
+    assert kwargs["assist_info_for_combine"] is assist and kwargs["ep_send_counts"] is ep_counts
+    assert kwargs["tp_send_counts"].numel() == 1
+
+
+def test_gs32_mc2_profile_routes_to_distinct_cached_checkpoint_experts():
+    dtype = torch.int32
+    mc2 = object()
+    select = load_function(
+        "vllm_ascend/ops/fused_moe/routed_experts.py",
+        "_select_experts",
+        {
+            "torch": NS(rand=torch.rand),
+            "QuantType": QuantType,
+            "MoECommType": NS(MC2=mc2),
+            "_EXTRA_CTX": NS(moe_comm_type=mc2),
+            "get_ascend_config": lambda: NS(enable_force_eplb=False),
+            "get_moe_num_logical_experts": lambda *args, **kwargs: 64,
+        },
+        owner="AscendRoutedExperts",
+    )
+    # Noncontiguous expert IDs model a sparse checkpoint inventory. With
+    # exactly top-k experts, each must appear in every synthetic token route.
+    inventory = (3, 12, 41, 63)
+    weights = torch.ones(2, len(inventory))
+    dummy_ids = torch.zeros_like(weights, dtype=dtype)
+    layer = NS(
+        router=NS(_select_experts=Mock(return_value=(weights, dummy_ids))),
+        quant_type=QuantType.VQ2A8,
+        log2phy=None,
+        n_shared_experts=0,
+        global_redundant_expert_num=0,
+        moe_config=NS(num_experts=64),
+        vq2a8_profile_expert_ids=torch.tensor(inventory, dtype=torch.int32),
+    )
+    hidden = torch.empty(2, 64)
+    _, ids = select(layer, hidden, hidden, True)
+    torch.testing.assert_close(ids.sort(dim=1).values, torch.tensor(inventory, dtype=dtype).expand_as(ids))
 
 
 @pytest.mark.parametrize("gs32", [False, True])
@@ -185,6 +294,7 @@ def test_gs32_comm_setup_keeps_shape_owned_v030_cache(gs32):
         "MoECommType": CommType,
         "_MoECommMethods": {},
         "gs32_ep_uses_allgather": lambda _: gs32,
+        "gs32_mc2_enabled": lambda _: False,
         "get_current_vllm_config": lambda: object(),
         **constructors,
     }

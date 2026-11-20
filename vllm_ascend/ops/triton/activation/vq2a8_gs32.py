@@ -118,6 +118,57 @@ def prepare_activation(hidden, *, source_rows=None, route_flags=None, route_meta
     return output.view(torch.uint8), scales, flags
 
 
+@triton.jit
+def _prepare_routed_quantized_kernel(
+    data_ptr,
+    scales_ptr,
+    route_flags_ptr,
+    route_metadata_ptr,
+    output_ptr,
+    output_scales_ptr,
+    flags_ptr,
+    ROWS: tl.constexpr,
+    K: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_K)
+    groups = tl.arange(0, BLOCK_K // 32)
+    live = tl.load(route_metadata_ptr).to(tl.int64)
+    route_valid = (tl.load(route_flags_ptr) == 1) & (tl.load(route_metadata_ptr + 1) == 1)
+    route_valid = route_valid & (live >= 0) & (live <= ROWS)
+    selected = route_valid & (row < live)
+    data = tl.load(data_ptr + row * K + cols, mask=(cols < K) & selected, other=0)
+    scales = tl.load(scales_ptr + row * (K // 32) + groups, mask=(groups < K // 32) & selected, other=127)
+    data_valid = (data & 127) != 127
+    scale_valid = scales != 255
+    tl.store(output_ptr + row * K + cols, tl.where(data_valid, data, 0), mask=cols < K)
+    tl.store(output_scales_ptr + row * (K // 32) + groups, tl.where(scale_valid, scales, 127), mask=groups < K // 32)
+    valid = route_valid & (tl.min(tl.where(cols < K, data_valid, True).to(tl.int32), axis=0) == 1)
+    valid = valid & (tl.min(tl.where(groups < K // 32, scale_valid, True).to(tl.int32), axis=0) == 1)
+    tl.store(flags_ptr + row, valid.to(tl.int32))
+
+
+def prepare_routed_quantized(hidden, scales, route_flags, route_metadata):
+    rows, width = hidden.shape
+    data_out = torch.empty((rows, width), dtype=torch.uint8, device=hidden.device)
+    scales_out = torch.empty((rows, width // MX_GROUP), dtype=torch.uint8, device=hidden.device)
+    flags = torch.empty((rows,), dtype=torch.int32, device=hidden.device)
+    _prepare_routed_quantized_kernel[(rows,)](
+        hidden.view(torch.uint8),
+        scales.view(torch.uint8),
+        route_flags,
+        route_metadata,
+        data_out,
+        scales_out,
+        flags,
+        ROWS=rows,
+        K=width,
+        BLOCK_K=triton.next_power_of_2(width),
+    )
+    return data_out, scales_out, flags
+
+
 @triton.jit(do_not_specialize=["ROWS"])
 def _finish_full_ffn_kernel(
     output_ptr,

@@ -72,7 +72,16 @@ class CpuRouter:
         self.scratch_owners = []
 
     def prepare_identity_metadata(
-        self, hidden, groups, group_type, experts, logical_slots, *, allow_padding=False, retained=None
+        self,
+        hidden,
+        groups,
+        group_type,
+        experts,
+        logical_slots,
+        *,
+        allow_padding=False,
+        retained=None,
+        allow_quantized=False,
     ):
         # Independent host-integer routing double, never a GPU performance model.
         ids = experts.tolist()
