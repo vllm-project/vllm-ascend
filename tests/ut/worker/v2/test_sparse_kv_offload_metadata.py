@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU regressions for reusable draft-offload metadata buffers."""
 
+from collections.abc import Callable
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -186,6 +187,52 @@ def test_repeated_step_reuses_addresses_clears_padding_and_keeps_other_steps(mon
     assert repeated["token_to_req"].tolist() == [0] * 8
     assert repeated["offload_dummy"] is False
     allocate.assert_not_called()
+
+
+def test_repeated_step_does_not_overwrite_pending_upload_sources(monkeypatch):
+    metadata = _metadata()
+    state = _state(pool=False)
+    pending: list[Callable[[], torch.Tensor]] = []
+    observed = []
+    completed = 0
+
+    def finish_uploads(stop):
+        nonlocal completed
+        while completed < stop:
+            observed.append(pending[completed]().clone())
+            completed += 1
+
+    class UploadEvent:
+        def __init__(self):
+            self.stop = len(pending)
+
+        def synchronize(self):
+            finish_uploads(self.stop)
+
+    stream = MagicMock()
+    stream.record_event.side_effect = UploadEvent
+    monkeypatch.setattr(sparse_kv_offload.torch_npu.npu, "current_stream", lambda: stream)
+
+    for buffer in (metadata.req_ids_buffers[1], metadata.token_to_req_buffers[1]):
+
+        def enqueue_upload(n, source=buffer.cpu):
+            pending.append(lambda: source[:n])
+
+        monkeypatch.setattr(buffer, "copy_to_gpu", enqueue_upload)
+
+    metadata.build_kwargs(_batch(), state, 2, _descriptor(), np.array([0, 2, 5]), 1)
+    assert observed == []
+    # A different step has separate storage and must not wait for step 1.
+    metadata.build_kwargs(_batch(), state, 2, _descriptor(), np.array([0, 2, 5]), 2)
+    assert observed == []
+    metadata.build_kwargs(SimpleNamespace(req_ids=["replacement"]), state, 1, _descriptor(), np.array([0, 1]), 1)
+    finish_uploads(len(pending))
+
+    # The simulated delayed device reads must see the old batch before reuse.
+    assert observed[0].tolist() == [1, 2, 0, 0]
+    assert observed[1].tolist() == [0, 0, 1, 1, 1, 0, 0, 0]
+    assert observed[2].tolist() == [3, 0, 0, 0]
+    assert observed[3].tolist() == [0] * 8
 
 
 def test_dummy_uses_distinct_nonzero_ids_when_live_request_list_is_empty(monkeypatch):
