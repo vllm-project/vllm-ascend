@@ -30,6 +30,7 @@ from types import NoneType
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
+import psutil
 import torch
 import torch.distributed
 import torch_npu
@@ -81,6 +82,13 @@ from vllm.v1.worker.startup_plan import (
 from vllm.v1.worker.utils import request_memory
 from vllm.v1.worker.worker_base import CompilationTimes
 from vllm.v1.worker.workspace import init_workspace_manager  # noqa: F401  (re-exported for _310p)
+
+# TODO: Import ExternalWeightCharges directly and remove its None checks once
+# the minimum supported vLLM release includes vllm-project/vllm#63488.
+try:
+    from vllm.model_executor.model_loader.weight_cache.utils import ExternalWeightCharges
+except ImportError:
+    ExternalWeightCharges = None
 
 import vllm_ascend.device_allocator.sleep_mode_backend  # noqa: F401  (registers camem)
 import vllm_ascend.envs as envs_ascend
@@ -712,7 +720,12 @@ class NPUWorker(GPUWorker):
         # but must not be allocated or charged again by this worker.
         loader = get_model_loader(self.load_config)
         query_external_memory = getattr(loader, "get_external_weight_memory", None)
-        external_weight_memory = query_external_memory(self.vllm_config) if query_external_memory is not None else 0
+        charges = ExternalWeightCharges() if ExternalWeightCharges is not None else None
+        with charges.track() if charges is not None else nullcontext():
+            external_weight_memory = query_external_memory(self.vllm_config) if query_external_memory is not None else 0
+        self._external_weight_charges = charges
+        self._preload_external_weight_memory = external_weight_memory
+        self._preload_daemon_process = getattr(loader, "preload_daemon_process", None)
         self._preload_copy_cache_memory = getattr(loader, "resident_cache_memory", 0)
         self.init_snapshot = MemorySnapshot(device=device)
         if external_weight_memory:
@@ -896,6 +909,11 @@ class NPUWorker(GPUWorker):
         # Graph capture runs later in compile_or_warm_up_model().
         if release_peak_increase is not None:
             profile_result.torch_peak_increase = release_peak_increase
+        preload_disk_fallback = getattr(self, "_preload_disk_fallback", False)
+        if preload_disk_fallback:
+            # A device-wide drop can include releases that the worker cannot
+            # attribute. Never let a negative overhead increase the KV budget.
+            profile_result.non_torch_increase = max(0, profile_result.non_torch_increase)
         if self.vllm_config.attention_config.hisparse_config is None:
             profile_result.non_kv_cache_memory = (
                 profile_result.non_torch_increase + profile_result.torch_peak_increase + profile_result.weights_memory
@@ -920,6 +938,8 @@ class NPUWorker(GPUWorker):
             "isolate vLLM in its own container."
         )
         self.available_kv_cache_memory_bytes = self.requested_memory - profile_result.non_kv_cache_memory
+        if preload_disk_fallback:
+            self.available_kv_cache_memory_bytes = min(self.available_kv_cache_memory_bytes, free_gpu_memory)
         self.available_kv_cache_memory_bytes = self._scale_kv_cache_memory_for_multi_group(
             self.available_kv_cache_memory_bytes,
         )
@@ -1124,7 +1144,12 @@ class NPUWorker(GPUWorker):
         else:
             empty_cache_context = nullcontext()
 
-        with empty_cache_context, set_current_vllm_config(self.vllm_config):
+        charges = getattr(self, "_external_weight_charges", None)
+        with (
+            empty_cache_context,
+            set_current_vllm_config(self.vllm_config),
+            charges.track() if charges is not None else nullcontext(),
+        ):
             if self.vllm_config.model_config.enable_sleep_mode and not vllm_version_is("0.35.0"):
                 # Runtime state must survive a weights-only reload.
                 self.model_runner.load_model(
@@ -1134,6 +1159,18 @@ class NPUWorker(GPUWorker):
             else:
                 with context:
                     self.model_runner.load_model()
+
+        if external_weight_memory := getattr(self, "_preload_external_weight_memory", 0):
+            if charges is not None:
+                fallback_bytes = charges.fallback_bytes
+            else:
+                # TODO: Remove this branch and the loader's fallback marker once
+                # the minimum supported vLLM release includes vllm-project/vllm#63488.
+                disk_fallback = self.get_model().__dict__.pop("_ascend_preload_disk_fallback", False)
+                fallback_bytes = external_weight_memory if disk_fallback else 0
+            if fallback_bytes:
+                self._preload_disk_fallback = True
+                self._reconcile_preload_fallback(min(fallback_bytes, external_weight_memory), external_weight_memory)
 
         if copy_cache_memory := getattr(self, "_preload_copy_cache_memory", 0):
             model = self.model_runner.get_model()
@@ -1174,6 +1211,34 @@ class NPUWorker(GPUWorker):
                 self.device,
                 self.model_runner.get_model(),
             )
+
+    def _reconcile_preload_fallback(self, fallback_bytes: int, external_weight_memory: int) -> None:
+        producer = self._preload_daemon_process
+        if producer is None:
+            return
+        try:
+            if producer.is_running() and producer.status() != psutil.STATUS_ZOMBIE:
+                return
+        except psutil.NoSuchProcess:
+            pass
+        except psutil.AccessDenied:
+            return
+
+        # Rebase from the observed device drop, excluding the worker's own
+        # allocator reservations. This can include producer runtime memory
+        # beyond its weight charge, or less if other IPC imports keep it alive.
+        after_disk_load = MemorySnapshot(device=self.device)
+        correction = self.init_snapshot.non_torch_memory - after_disk_load.non_torch_memory
+        if correction <= 0:
+            return
+
+        snapshot = copy.copy(self.init_snapshot)
+        snapshot.free_memory += correction
+        snapshot.cuda_memory -= correction
+        snapshot.non_torch_memory -= correction
+        remaining_charge = external_weight_memory - min(fallback_bytes, correction)
+        self.requested_memory = request_memory(snapshot, self.cache_config, remaining_charge)
+        self.init_snapshot = snapshot
 
     def compile_or_warm_up_model(self) -> CompilationTimes:
         # Note: need to adapt for graph mode.
