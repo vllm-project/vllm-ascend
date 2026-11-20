@@ -1,10 +1,52 @@
 # VQ2A8 v0.4：上游差异与代码审计
 
-审计日期：2026-11-20。目标分支：`feat/vq2a8_v0.4`。
-本次从 `feat/test_vq2a8_v0.3_op2` 的 `c5dccbea7` 创建分支，提交用户删除的三份文档，修复文档入口并记录审计结果。
-没有合并或 rebase 上游，也没有在本次审计中改变推理实现。这里的 v0.4 是本项目分支版本，不是 vLLM 版本。
+审计及变基日期：2026-11-20。目标分支：`feat/vq2a8_v0.4`。
+这里的 v0.4 是本项目分支版本，不是 vLLM 版本。当前已基于官方最新 `releases/v0.30.0`，没有切换到 v0.32.0rc。
 
-## 比较基线与规模
+## v0.30.0 变基记录
+
+| 项目 | 记录 |
+| --- | --- |
+| 新上游基线 | `0c002b4b44cd2e7e12a094e6f778b62ed793afba`，2026-11-18；变基时再次查询官方 remote 确认为该 release 分支最新提交 |
+| 变基前分支 | `c08434fe4fecbccf0594b8915e198ffe5e4f8111`，旧基线 `b411aca2577f5e1858cd431fba183eaad4a37086` |
+| 本地备份 | `backup/vq2a8-v0.4-before-v030-rebase-20261120-110522`，保留变基前完整历史 |
+| 重放结果 | 51 个分支提交全部保留，无文本冲突；补齐提交 sign-off，保留用户的文档删除结果 |
+| 重放后源码快照 | `87f8e4fb8abbff11c20039a60dbc8032285af674`；本记录随后以独立文档提交更新 |
+| 相对新基线规模 | 上述快照为 274 个文件、+59,482/-154 文本行；不包含本次文档更新 |
+
+`git range-diff` 已确认 51 个提交一一对应。除 sign-off 外，仅一个图内存提交的补丁上下文随上游
+MRV2 profiling 修改而变化；其新增逻辑保留。交叉修改处核对了 baseline/DSpark/MTP sink loader、
+DSA buffer 与 MXFP8 复用、TP 校验、MRV2 profiling、Gemma4 KV 共享池及算子构建列表，未发现明确变基回归。
+下文三项既有审计发现仍未修复，不能把变基视作全部风险已消除。
+
+运行依赖也随 release 更新：`torch==2.10.0`、`torch-npu==2.10.0.post7`、
+`triton-ascend==3.6.0.post2`，运行时 `memfabric-hybrid` / `memcache-hybrid` 为 `1.3.1`。
+请按当前 `requirements.txt` 核对目标环境；`pip install -e . --no-build-isolation --no-deps` 不会自动更新依赖。
+更新 CANN/PyTorch 或本次上游原生代码后应重新构建匹配产物，不能直接沿用旧 checkout 的二进制作为验证结果。
+
+变基后的独立 CPU 套件 `python tools/run_vq2a8_cpu_tests.py --suite all` 退出码为 0：
+
+| 检查 | 本轮结果 |
+| --- | --- |
+| contracts | 2107 passed，1 skipped |
+| tools | 1080 passed，48 skipped，另 14 subtests passed |
+| kernel-host | 4 skipped，缺少主机 C++17 编译器 |
+| 合计 | 3187 passed、53 skipped，另 14 subtests passed |
+| 新上游 sink reload / full-sliding KV 测试 | 2 个 collection errors：当前 CPU 环境未安装 `vllm`，未执行测试逻辑 |
+| Linux/CANN 构建及 NPU 验收 | 未执行，当前环境为 Windows CPU |
+| 文档检查 | `docs/vq2a8/` 的 143 个本地链接、52 个 Bash 块语法通过；未执行安装或服务命令 |
+
+CPU 测试进程设置了本地 HTTP 的 `NO_PROXY` 并提供真实 Python3 shell 别名，没有改变产品代码。
+CPU 通过不能替代目标环境中的 baseline、GS32、自动 KV、TP/DP/DSpark 启动及数值回归。
+本轮再次执行 `bash format.sh ci`：Ruff check/format、Markdown、typos 通过；完整检查未通过。
+阻断项仍为 Windows 应用策略、缺失的 `/bin/bash` / shellcheck、Python3 别名，
+以及既有 `tools/repack_vq2a8_scales.py:30` 的 stdlib `re` forbidden-import 问题。
+未为完成变基而修改这些与本次合并无关的实现或检查规则。
+
+## 变基前审计：比较基线与规模
+
+以下保留变基前的审计快照，历史提交号和统计不代表当前基线。
+最初从 `feat/test_vq2a8_v0.3_op2` 的 `c5dccbea7` 创建分支，提交用户删除的三份文档并记录审计结果。
 
 已从官方 remote 刷新两个分支，不能把与最新 main 的全部差异直接称作 VQ2A8 自研改动。
 
@@ -140,21 +182,23 @@ CPU 最小调用验证得到 `full_logits_calls=1`、`local_logits_calls=0`、`b
 - `wheelhouse/` 中的 aarch64 wheel 与 `tools/download_hy4.sh` 是交付/辅助内容，不属于 VQ2A8 核心。后续上游 PR 应拆出制品和无关工具，避免随核心改动提交。
 
 本次未发现能由当前证据直接证明的合法 GS32 服务路径 P0/P1 故障；这不等于完成设备级正确性或稳定性认证。
-以上问题记录为后续工作，本次没有未经 NPU 验证就改动 kernel、采样或公共模型行为。
+以上问题记录为后续工作，变基前审计未另行修改 kernel、采样或公共模型行为。
+本轮变基纳入了上游变更，尚待 NPU 回归，不代表这些既有问题已经解决。
 
-## 上游后续修复应如何处理
+## 已随变基纳入的上游修复
 
-优先按适用场景评估 release 后续提交，不建议只因提交计数落后就一次性合并全部主线：
+变基前审计指出的下列三项 release 修复现已纳入，并检查了与分支改动的交叉位置：
 
 | 官方提交 | 变化 | 对当前分支的意义 |
 | --- | --- | --- |
-| `db9ad1318` | DSV4 attention sink 通过参数 weight loader 加载 | 本分支 baseline 仍存在直接 copy 路径；live/layerwise reload 可能漏更新，普通首次加载不据此判错 |
-| `ce3353d91` | 按 decode capacity 分配 o_proj 静态交换 buffer | 与 DSA 内存开销相关；需结合实际 TP/overlap 配置评估 |
-| `dafb00fea` | MRV2 Gemma4 full/sliding KV 容量修复 | 说明公共 worker/KV 代码仍在演进；不是当前 DSV4 OOM 的直接证据 |
+| `db9ad1318` | DSV4 attention sink 通过参数 weight loader 加载 | baseline、DSpark、MTP 均保留官方 loader 路径及 TP/DSA-CP 处理 |
+| `ce3353d91` | 按 decode capacity 分配 o_proj 静态交换 buffer | 保留官方容量规则；分支 MXFP8 输入复用没有覆盖该规则 |
+| `dafb00fea` | MRV2 Gemma4 full/sliding KV 容量修复 | 保留官方共享池分支；该分支限定 Gemma4，不改变 DSV4 的分配路径 |
 
-对 baseline 敏感的公共修复，建议独立提交、独立回归；量化/FFN、runtime、评测工具分别维护，降低后续更新冲突成本。
+VQ2A8 专用 sink 仍直接 `copy_`，但 GS32 打包后会删除源专家参数并拒绝重复加载，当前不支持 live/layerwise reload。
+因此不能把 baseline 的上游 reload 修复解读为 GS32 新增了动态重载支持。上述合并核对不代替 NPU 回归。
 
-## 本次验证与交付边界
+## 变基前审计验证与交付边界
 
 验证环境为 Windows CPU，使用项目独立 CPU 测试解释器；未连接目标 Linux/NPU 主机。
 

@@ -3,7 +3,7 @@
 本分支基于现有 vLLM Ascend v0.30.0 集成，使用 source-v3 无 perm 混精权重和
 标准 ACLNN 完整 FFN。默认 decode 图回放，prefill eager；通过 `quantization=vq2a8` 接入。
 
-当前分支为 `feat/vq2a8_v0.4`，上游基线为 `releases/v0.30.0` 的 `b411aca25`。
+当前分支为 `feat/vq2a8_v0.4`，已于 2026-11-20 rebase 到官方 `releases/v0.30.0` 的 `0c002b4b4`。
 相对上游的改动、公共路径影响与验证边界见[分支审计](vq2a8_v0.4_review.md)。
 运行、评测与 profiling 统一使用以下 scale repack 输出：
 
