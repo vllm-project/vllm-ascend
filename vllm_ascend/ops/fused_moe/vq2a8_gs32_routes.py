@@ -19,7 +19,15 @@ def prepare_identity_route_metadata(
 
 
 def prepare_identity_metadata(
-    hidden, group_list, group_type, expert_ids, logical_slots, *, allow_padding=False, retained=None
+    hidden,
+    group_list,
+    group_type,
+    expert_ids,
+    logical_slots,
+    *,
+    allow_padding=False,
+    retained=None,
+    allow_quantized=False,
 ):
     """Validate resident counts without constructing row permutations.
 
@@ -31,7 +39,7 @@ def prepare_identity_metadata(
     activation preparation. All returned tensors belong to this forward;
     there are no additional internal scratch tensors to retain for capture.
     """
-    _validate_routes(hidden, group_list, group_type, expert_ids, logical_slots, allow_padding, False)
+    _validate_routes(hidden, group_list, group_type, expert_ids, logical_slots, allow_padding, False, allow_quantized)
     with torch.npu.device(hidden.device):
         return prepare_identity_route_metadata(
             hidden,
@@ -44,7 +52,9 @@ def prepare_identity_metadata(
         )
 
 
-def _validate_routes(hidden, group_list, group_type, expert_ids, logical_slots, allow_padding, subset):
+def _validate_routes(
+    hidden, group_list, group_type, expert_ids, logical_slots, allow_padding, subset, allow_quantized=False
+):
     for name, tensor in (
         ("hidden", hidden),
         ("group_list", group_list),
@@ -55,7 +65,7 @@ def _validate_routes(hidden, group_list, group_type, expert_ids, logical_slots, 
         if tensor.device != hidden.device:
             raise ValueError("GS32 device routes require all tensors on the same NPU.")
     if (
-        hidden.dtype != torch.bfloat16
+        hidden.dtype not in ((torch.bfloat16, torch.float8_e4m3fn) if allow_quantized else (torch.bfloat16,))
         or hidden.ndim != 2
         or hidden.shape[0] < 0
         or hidden.shape[1] < NATIVE_ALIGNMENT

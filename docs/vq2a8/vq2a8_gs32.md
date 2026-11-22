@@ -30,11 +30,11 @@ Attention、共享专家和其他模型组件保留 checkpoint 中的数据类�
 新增 `--parallel-mode dp-ep --ep-size 4`：使用 TP1+DP4+EP4，普通层按 DP 复制，路由专家按 EP 分片。
 DP 路径允许 MRV2、单节点内部 MP、DP2/DP4/DP8；不开放 TP 与 DP 同时大于 1 的混合拓扑。
 每个 EP rank 保存完整的本地专家参数，专家按线性方式放置，公共 MoE 流程负责合并结果。
-通信、容量及验收边界见[运行时并行说明](vq2a8_gs32_runtime.md#dp-ep-通信与容量)。
-当前路径在分发过程中保持 BF16，随后按 K32 准备 MXFP8 激活。权重输入列必须为自然顺序；
+通信、容量及验收边界见[运行时并行说明](vq2a8_gs32_runtime.md#ep-通信与容量)。
+AllGather 保持 BF16 分发，随后按 K32 准备 MXFP8 激活。MC2 在分发时完成 MXFP8 量化。权重输入列必须为自然顺序；
 运行时不再支持 `.perm`，公共 MoE 流程中的 token 分发与结果合并仍保留。
 完整 FFN 的本地专家按逻辑编号递增存储，设备端校验缺席专家的计数必须为零，
-因此有效 token 行已与权重顺序一致；FFN 内部直接量化这些行，不再构造 gather/inverse 或执行归位拷贝。
+因此有效 token 行可按原顺序送入 FFN，无需构造 gather/inverse 或执行归位拷贝。
 专用 metadata 只输出计数、有效性和 live-row summary，量化阶段不读取尾部 padding。
 原生输出直接作为返回张量，合并检查仍清零非有限输出和 padding，并校验输入、路由及中间量化状态。
 这也适用于含空缺专家的 EP 本地分片；乱序、重复或越界的专家编号会被拒绝。
@@ -58,8 +58,8 @@ MRV2 可显式选择同源原始 checkpoint 启用 DSpark5，目标与原始草�
 配置入口见[启动器](../../tools/serve_vq2a8.py)，独立硬件验收见 [DSpark 测试](../../tests/e2e/nightly/test_vq2a8_gs32_dspark.py)。
 当前无 perm 主线权重没有 MTP 张量，
 尚未验收与独立草稿的兼容性，使用 `--no-dspark`。
-v0.30 分支也拒绝 `multistream_overlap_shared_expert=true`：
-GS32 整体 FFN 尚不提供新版共享专家重叠调度所需的中间阶段事件，需保持该选项关闭。
+可在 `vllm serve` 的 `--additional-config` 中设置 `multistream_overlap_shared_expert=true`。
+支持范围及各阶段的重叠窗口见[运行时说明](vq2a8_gs32_runtime.md#共享专家多流)。
 完整 decode 图要求同步调度、`FULL_DECODE_ONLY`，以及启动器提供的 Ascend 图配置。
 多序列图仅支持 MRV2；MRV1 保留单序列和捕获尺寸 `[1]`。
 新增 DP 路径尚需目标 NPU 真权重验收；CPU 测试通过不代表四卡推理和性能已经验证。

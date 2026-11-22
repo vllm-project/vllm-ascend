@@ -143,6 +143,12 @@ class AscendGS32FusedMoEScheme(AscendMoEScheme):
         layer.vq2a8_expert_start = placement.expert_start
         layer.vq2a8_num_experts = placement.num_local_experts
         layer.register_buffer("vq2a8_anchor", self.anchor, persistent=False)
+        # Profiling reuses this device buffer without a host copy in the forward.
+        layer.register_buffer(
+            "vq2a8_profile_expert_ids",
+            torch.tensor(self.layer_spec.expert_ids, device=layer.vq2a8_anchor.device, dtype=torch.int32),
+            persistent=False,
+        )
         local_types = {
             kind: {
                 expert - placement.expert_start: self.layer_spec.quant_types[kind][expert]

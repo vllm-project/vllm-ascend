@@ -165,7 +165,9 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
         # NOTE: quant_mode differs by quant feature:
         # - Legacy int communication quantization uses quant_mode=2.
         # - A5 MXFP communication uses quant_mode=4.
-        if comm_quant_mode is not None:
+        if token_dispatch_input.quant.quant_type == QuantType.VQ2A8:
+            quant_mode = 4
+        elif comm_quant_mode is not None:
             quant_mode = comm_quant_mode
         elif token_dispatch_input.quant.dispatch_with_quant:
             quant_mode = 4 if self.need_shared_expert_args and token_dispatch_input.quant.is_mxfp else 2
@@ -202,10 +204,12 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
                 }
             )
         # Only dispatch-enabled MXFP paths pass y_dtype through MC2.
-        if (
-            self.need_shared_expert_args
-            and (token_dispatch_input.quant.is_mxfp or token_dispatch_input.quant.is_fp8)
-            and token_dispatch_input.quant.dispatch_with_quant
+        if self.need_shared_expert_args and (
+            token_dispatch_input.quant.quant_type == QuantType.VQ2A8
+            or (
+                (token_dispatch_input.quant.is_mxfp or token_dispatch_input.quant.is_fp8)
+                and token_dispatch_input.quant.dispatch_with_quant
+            )
         ):
             y_dtype = torch.float8_e4m3fn
             if (
@@ -277,7 +281,10 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
         #   to that value regardless of quant_type
         # - A5 MXFP communication uses quant_mode=4 only for W8A8MXFP currently.
         combine_quant_mode = get_ascend_config().combine_quant_mode
-        if combine_quant_mode:
+        if quant_type == QuantType.VQ2A8:
+            # GS32 writes BF16 even when dispatch used MXFP8.
+            quant_mode = 0
+        elif combine_quant_mode:
             quant_mode = combine_quant_mode
         elif comm_quant_mode is not None:
             quant_mode = comm_quant_mode
@@ -297,7 +304,7 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
         if self.global_bs == 0:
             kwargs_mc2["x_active_mask"] = combine_metadata.mc2_mask
 
-        if combine_metadata.quant.dispatch_with_quant:
+        if combine_metadata.quant.dispatch_with_quant or quant_type == QuantType.VQ2A8:
             tp_recv_counts = torch.empty(1, dtype=torch.int32, device=hidden_states.device)
 
         stage3_kwargs = {

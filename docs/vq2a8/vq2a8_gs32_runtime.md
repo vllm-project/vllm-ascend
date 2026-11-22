@@ -70,7 +70,34 @@ source "$PWD/vllm_ascend/_cann_ops_custom/vendors/custom_transformer/bin/set_env
 框架复用 MoE 分发/合并与通信，按逻辑专家顺序存储权重，减少额外 gather/inverse 和归位复制。
 设备侧仍保留路由、padding、非有限输入和输出检查；各 layer、stream、图桶不共享可变工作区。
 
-## DP-EP 通信与容量
+## 共享专家 SwiGLU 量化融合
+
+共享专家的 Down 投影实际使用 K32 MXFP8、默认 scale 算法且不需要 TP 输入补齐时，
+兼容的 BF16 GateUp 输出通过 `npu_swiglu_group_quant` 一次完成裁剪、SwiGLU 和量化。
+Down 直接消费 FP8 和 scale。其他输入和投影继续使用原有激活与量化流程。
+启动一致性校验比较融合输出与原流程。命中 VQ2A8 融合时使用
+`rtol=1e-2` 和 `atol=1e-3`，超差仍会拒绝启动。这组容差尚需 NPU 实测确认。
+
+## 共享专家多流
+
+关闭 DSpark 后，单卡和 EP2/EP4/EP8 都可以在 `vllm serve` 的 `--additional-config` JSON 中
+加入顶层键 `"multistream_overlap_shared_expert": true`。开启该选项前需关闭 DSA overlap。
+单卡使用 AllGather，多卡可以使用 AllGather 或 MC2。该选项默认关闭。
+共享 GateUp 在路由 TopK 前提交，SwiGLU 等待 Dispatch 后的事件，
+Down 等待 Combine 开始前的事件。实际重叠程度以 NPU trace 为准。
+
+## EP 通信与容量
+
+Ascend 950 上，TP-EP 和 DP-EP 的 EP2/EP4/EP8 在关闭 DSpark 时自动选择 MC2。
+双卡 TP2 使用 `tools/serve_vq2a8.py --parallel-mode tp-ep --ep-size 2 --no-dspark`。
+MC2 Dispatch 使用模式 4 量化输入，将 E4M3 激活和 E8M0 scale 交给 GS32 完整 FFN。
+Combine 使用 BF16。
+
+TP-EP 在 Dispatch 前沿 token 维补齐并分给 TP ranks，在 Combine 后用 TP AllGather
+拼回完整输出并去掉补齐行。DP-EP 各 rank 发送自己的 token，由协调后的最大 token 数选择路径。
+非空批次在每引擎 `max_num_seqs` 和 MC2 容量以内走 MC2。
+超容量、单卡、DSpark 和不满足 MC2 条件的场景走 AllGather。
+AllGather 的 Dispatch 保持 BF16，由 GS32 在 FFN 前量化。
 
 `--parallel-mode tp-ep --ep-size 4` 为 TP4/EP4、DP1；`dp-ep` 为 TP1/DP4/EP4。
 DP2/4/8 仅支持 MRV2、单节点内部 MP；普通层按 engine 复制，路由专家按 EP 分片，空闲 rank 仍需参与通信。
@@ -81,7 +108,7 @@ DP2/4/8 仅支持 MRV2、单节点内部 MP；普通层按 engine 复制，路�
 | TP4/EP4 | 64 | 8192 |
 | TP1/DP4/EP4 | 16 | 2048 |
 
-decode 路由容量按 `DP数 × 最大本地图桶 × top-k` 预留，不除以 EP 数；DP4、B16、top-k=6 对应 384 行。
+decode 路由容量按 `DP数 × 最大本地图桶 × top-k` 预留，不除以 EP 数。关闭 DSpark 时，先将图桶向上对齐到 TP 数。DP4、B16、top-k=6 对应 384 行。
 实际并发受 KV 容量限制。多卡配置见[吞吐指南](vq2a8_batch_throughput.md)，DP 改动先做[整模型验收](vq2a8_npu_ci.md#dp-ep-整模型验收)。
 
 ## 验证

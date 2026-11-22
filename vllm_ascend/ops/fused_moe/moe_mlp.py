@@ -38,12 +38,8 @@ def apply_moe_mlp(
         vq2a8 = mlp_compute_input.weights.vq2a8
         if vq2a8 is None:
             raise ValueError("VQ2A8 expert payload is required.")
-        if (
-            mlp_compute_input.dynamic_scale is not None
-            or mlp_compute_input.dynamic_eplb
-            or mlp_compute_input.lora_context is not None
-        ):
-            raise ValueError("VQ2A8 requires BF16 dispatch without EPLB or LoRA.")
+        if mlp_compute_input.dynamic_eplb or mlp_compute_input.lora_context is not None:
+            raise ValueError("VQ2A8 does not support EPLB or LoRA.")
         if getattr(mlp_compute_input.activation, "value", mlp_compute_input.activation) != "silu":
             raise ValueError("VQ2A8 experts currently support silu activation only.")
         return vq2a8.apply(
@@ -51,6 +47,7 @@ def apply_moe_mlp(
             mlp_compute_input.group_list,
             mlp_compute_input.group_list_type,
             mlp_compute_input.swiglu_limit,
+            dynamic_scale=mlp_compute_input.dynamic_scale,
         )
 
     # When LoRA adapter is used in quantized weight, use individual lora impl.

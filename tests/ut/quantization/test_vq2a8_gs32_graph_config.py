@@ -304,7 +304,10 @@ def test_graph_capacity_reaches_scheme_without_expert_parallel_division(
     monkeypatch.setattr(modules.config, "get_scheme_class", Mock(return_value=scheme))
     layer = SimpleNamespace(moe_config=SimpleNamespace())
     quant.get_quant_method(layer, "model.layers.0.mlp.experts")
-    assert scheme.call_args.kwargs["graph_row_capacity"] == dp_size * batch * query_width * top_k
+    graph_tokens = batch * query_width
+    if query_width == 1:
+        graph_tokens = ((graph_tokens + tp_size - 1) // tp_size) * tp_size
+    assert scheme.call_args.kwargs["graph_row_capacity"] == dp_size * graph_tokens * top_k
     assert scheme.call_args.kwargs["graph_enabled"] is True
     assert "graph_row_capacity" not in config.additional_config["vq2a8"]
 
