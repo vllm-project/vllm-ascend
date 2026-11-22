@@ -89,6 +89,14 @@ def init_speculator(
     if qualname is None:
         raise NotImplementedError(f"{speculative_config.method} is not supported yet.")
 
+    if qualname == "vllm.v1.worker.gpu.spec_decode.dflash2.speculator.DFlash2Speculator":
+        from vllm_ascend.ascend_config import get_tree_spec_config
+
+        if get_tree_spec_config(vllm_config) is not None:
+            from vllm_ascend.worker.v2.spec_decode.tree.speculator import AscendDFlash2TreeSpeculator
+
+            return AscendDFlash2TreeSpeculator(vllm_config, device)
+
     target_qualname = _UPSTREAM_TO_ASCEND_SPECULATOR.get(qualname)
     if target_qualname is not None:
         factory = cast(Callable[..., Any], resolve_obj_by_qualname(target_qualname))
