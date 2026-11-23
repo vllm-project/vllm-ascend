@@ -101,6 +101,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     get_layerwise_reuse_layout,
 )
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import (
+    SparseKVOffloadManager,
     allocate_kv_offload_topk_profile_buffers,
     d2h_record_source_ready,
     d2h_retire,
@@ -203,7 +204,7 @@ class NPUModelRunner(GPUModelRunner):
                     "DiffusionGemma on Ascend does not support fine-grained LM-head tensor parallelism. "
                     "Set finegrained_tp_config.lmhead_tensor_parallel_size to 1 or omit it."
                 )
-        self.sparse_kv_offload_manager = None
+        self.sparse_kv_offload_manager: SparseKVOffloadManager | None = None
         self.kvpp = KVPPRuntime()
         self._c8_mxfp_v_scale_caches: list[C8VScaleCacheEntry] = []
         # Adaptive verification uses this flag to apply FIA-specific query
