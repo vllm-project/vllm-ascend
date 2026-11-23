@@ -37,55 +37,78 @@ What this module does replace:
   for sparse layers. The Ascend SFA impl has no such method, so the call is
   made only where it exists.
 * **The KV-sharing write.** See :func:`adopt_shared_kv_skip`.
+* **FlashComm1.** Keep residual, normalization and MoE token rows sharded,
+  gathering attention inputs and reduce-scattering its output projection.
+  Model outputs and DSpARK taps retain their original full-token layout.
 
 Everything else — MLA, the DSA indexer, the shared-indexer schedule, NoPE,
-YaRN, the MoE block and the FP8 block-scaled checkpoint — is carried by paths
+YaRN, MoE routing and the FP8 block-scaled checkpoint — is carried by paths
 vLLM-Ascend already ships. Backend selection needs no patch: a config with
 ``index_topk`` and no ``compress_ratios`` resolves to ``AscendSFABackend``.
 """
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from importlib.util import find_spec
+from itertools import islice
 from typing import Any, cast
 
 import torch
 from torch import nn
+from transformers import PreTrainedConfig
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig, get_current_vllm_config
-from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.distributed import get_pp_group, get_tensor_model_parallel_world_size
 from vllm.distributed.parallel_state import get_ep_group
 from vllm.logger import logger
+from vllm.model_executor.layers.fused_moe import FusedMoEFactory, GateLinear
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
+    MergedColumnParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
 )
+from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mla import MLAModules
 from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
 from vllm.model_executor.models.interfaces import MixtureOfExperts
+from vllm.model_executor.models.utils import (
+    PPMissingLayer,
+    extract_layer_index,
+    make_empty_intermediate_tensors_factory,
+    make_layers,
+    maybe_prefix,
+    spec_decode_needs_target_embed,
+)
 from vllm.models.mistral.amd.attention import MistralMLAAttention
 from vllm.models.mistral.amd.indexer import MistralIndexer
+from vllm.models.mistral.amd.mlp import MistralMLP
 from vllm.models.mistral.amd.moe import MistralMoE
 from vllm.models.mistral.amd.ssmax import SSMaxScaling
-from vllm.models.mistral.common.layer_spec import MistralLayerSpec
+from vllm.models.mistral.common.layer_spec import MistralLayerSpec, get_layer_specs
+from vllm.models.mistral.common.rope import MistralRotaryEmbedding
 from vllm.models.mistral.mistral_large4.amd.dspark import (
     MistralLarge4DSparkForCausalLM,
 )
 from vllm.models.mistral.mistral_large4.amd.model import (
     MistralLarge4ForCausalLM,
+    MistralLarge4Model,
 )
-from vllm.triton_utils import HAS_TRITON
-from vllm.v1.attention.backends.mla.index_group import SparseMLAIndexGroupBuilder
+from vllm.sequence import IntermediateTensors
+from vllm.v1.attention.backends.mla.index_group import SparseMLAIndexGroupBuilder, get_sparse_mla_index_group_max_rows
 
-from vllm_ascend import envs
-from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
+from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.attention.indexer import AscendSFAIndexerBackend, AscendSFAIndexerMetadata
+from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter, sp_shard
 from vllm_ascend.ops.mla import AscendMultiHeadLatentAttention
 from vllm_ascend.ops.rotary_embedding import (
-    _record_cos_and_sin_cache_interleaved,
-    _record_cos_sin_cache,
     gather_mla_rope,
+    refresh_cos_and_sin_cache_interleaved,
 )
-from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
 __all__ = [
     "AscendMistralIndexerBackend",
@@ -183,18 +206,18 @@ def adopt_shared_kv_skip(attn: nn.Module) -> None:
     setattr(impl, _SHARED_KV_SKIP_MARKER, True)
 
 
-def install_log_positions_hook(attn: nn.Module, impl: Any) -> None:
-    """Give *attn* the hook the MLA custom op calls with the step's positions.
+def install_log_positions_hook(attention: "AscendMistralMLAAttention", impl: Any) -> None:
+    """Install the hook the MLA custom op calls with the step's positions.
 
     Both scalable-softmax users need ``log(positions + 1)`` for the step: the
-    MLA query inside ``AscendSFAImpl``, and the indexer's own query. Neither
+    Mistral adapter's MLA query and the indexer's own query. Neither
     the Ascend attention contract nor the Ascend indexer signature carries it.
 
     It is delivered from inside ``mla_forward``, not from the model's
     ``forward``, and that placement is the whole point. The model forward is
     traced by ``torch.compile``: Dynamo collects a plain attribute write as a
     side effect and replays it *after* the compiled graph has already called
-    the op, so an impl fed from there reads the previous step's positions.
+    the op, so a query prepared with that state reads the previous step's positions.
     Every step but the first is then silently wrong — fluent output, flattened
     long-context attention — and the first raises, because nothing has been
     set at all. Carrying the tensor as an explicit op input is also what makes
@@ -205,7 +228,7 @@ def install_log_positions_hook(attn: nn.Module, impl: Any) -> None:
     def set_log_positions(log_positions: torch.Tensor) -> None:
         # The indexer backend is resolved per call rather than captured here:
         # the indexer builds its impl lazily, so it need not exist yet.
-        impl.mistral_log_positions = log_positions
+        attention._query_log_positions = log_positions
         backend = getattr(getattr(impl, "indexer", None), "impl", None)
         if isinstance(backend, AscendMistralIndexerBackend):
             backend.log_positions = log_positions
@@ -213,7 +236,7 @@ def install_log_positions_hook(attn: nn.Module, impl: Any) -> None:
     # Stored unbound on purpose, as in adopt_shared_kv_skip: the op looks the
     # hook up on the instance, which does not bind it, so it receives the
     # single argument the call site passes.
-    attn.set_log_positions = set_log_positions
+    attention.attn.set_log_positions = set_log_positions
 
 
 class AscendMistralMLAAttention(MistralMLAAttention):
@@ -300,6 +323,7 @@ class AscendMistralMLAAttention(MistralMLAAttention):
         self.ssmax = (
             SSMaxScaling(self.num_local_heads, tp_sharded=True) if getattr(config, "ssmax_scaling", False) else None
         )
+        self._query_log_positions: torch.Tensor | None = None
         self.fuse_rope_ssmax = False
         self.indexer = (
             AscendMistralIndexer(
@@ -357,11 +381,11 @@ class AscendMistralMLAAttention(MistralMLAAttention):
             sliding_window=sliding_window,
         )
         impl = self.attn.mla_attn.impl
-        impl.mistral_ssmax = self.ssmax
+        impl.prepare_query_hook = self._prepare_sfa_query
         impl.mistral_use_rope = spec.use_rope
         impl.mistral_shares_kv = spec.shares_kv
 
-        install_log_positions_hook(self.attn, impl)
+        install_log_positions_hook(self, impl)
 
         if _produces_topk_for_shared_layers(config, spec):
             if topk_indices_buffer is None:
@@ -372,6 +396,50 @@ class AscendMistralMLAAttention(MistralMLAAttention):
             # the producer whose next layer reuses it; otherwise the shared
             # model-wide buffer remains uninitialized when skip_topk reads it.
             impl.use_index_cache = True
+
+    def _prepare_sfa_query(
+        self,
+        projected_query: torch.Tensor,
+        cos: torch.Tensor | None,
+        sin: torch.Tensor | None,
+        decode_only: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Prepare the query lanes before SFA absorbs the content lane."""
+        use_rope = self.spec.use_rope
+        q = projected_query.view(-1, self.num_local_heads, self.qk_head_dim)
+        ssmax = self.ssmax
+        if ssmax is not None:
+            log_positions = self._query_log_positions
+            if log_positions is None:
+                raise RuntimeError("Mistral Large 4 SFA query is missing log positions for SSMax.")
+            # PIECEWISE can supply a padded buffer and only the logical query rows.
+            if log_positions.shape[0] < q.shape[0]:
+                raise RuntimeError(
+                    f"Mistral Large 4 SFA query has {q.shape[0]} tokens but SSMax "
+                    f"was handed {log_positions.shape[0]} log positions."
+                )
+            if log_positions.shape[0] != q.shape[0]:
+                log_positions = log_positions[: q.shape[0]]
+            if decode_only and use_rope and self.qk_nope_head_dim == self.qk_rope_head_dim == 64:
+                fused = DeviceOperator.try_mistral_mla_query(q, log_positions, ssmax.s, ssmax.b, cos, sin)
+                if fused is not None:
+                    return fused
+
+        # RoPE precedes SSMax to preserve the upstream intermediate rounding.
+        if use_rope and cos is not None and sin is not None:
+            rope = q[..., self.qk_nope_head_dim :]
+            q[..., self.qk_nope_head_dim :] = self.attn.mla_attn.impl.rope_single(rope, cos, sin)
+        if ssmax is not None:
+            if use_rope:
+                q = ssmax(q, log_positions)
+            else:
+                q = ssmax(q, log_positions, out_head_dim=self.qk_nope_head_dim + self.qk_rope_head_dim)
+        elif not use_rope:
+            q = torch.nn.functional.pad(q, (0, self.qk_rope_head_dim))
+        q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
+        if use_rope and cos is not None and sin is not None:
+            q_pe = q_pe.contiguous()
+        return q_nope, q_pe
 
     def forward(
         self,
@@ -404,6 +472,16 @@ class AscendMistralIndexer(MistralIndexer):
     ) -> None:
         super().__init__(vllm_config, config, spec, topk_indices_buffer, prefix)
         self.indexer_use_rope = spec.indexer_use_rope
+        quant_config = vllm_config.quant_config
+        if quant_config is not None and quant_config.get_name() == "ascend":
+            self.wk_weights_proj = MergedColumnParallelLinear(
+                config.hidden_size,
+                [self.head_dim, self.n_head],
+                bias=False,
+                quant_config=quant_config,
+                disable_tp=True,
+                prefix=f"{prefix}.wk_weights_proj",
+            )
         prepare_indexer_for_ascend(self, config)
 
         def _get_attn_backend():
@@ -456,26 +534,59 @@ class AscendMistralIndexerBackend(AscendSFAIndexerBackend):
         # values once the model is compiled.
         self.log_positions: torch.Tensor | None = None
         self._enable_indexer_query_fusion = (
-            envs.VLLM_ASCEND_MISTRAL_INDEXER_Q_FUSION
-            and HAS_TRITON
-            and self.enable_sparse_li_c8
+            self.enable_sparse_li_c8
             and self.c8_k_cache_dtype == torch.float8_e4m3fn
             and self.qk_rope_head_dim == 64
             and self.ssmax is not None
             and not self.ssmax.fused
             and not self.use_pcp
             and get_current_vllm_config().parallel_config.decode_context_parallel_size == 1
-            and get_ascend_device_type() == AscendDeviceType.A5
         )
+
+    def process_weights_after_loading(self) -> None:
+        super().process_weights_after_loading()
+        config = get_current_vllm_config()
+        if (
+            self.enable_sparse_li_c8
+            and self.c8_k_cache_dtype == torch.float8_e4m3fn
+            and self.head_dim == 128
+            and not self.use_pcp
+            and config.parallel_config.decode_context_parallel_size == 1
+            and config.lora_config is None
+            and get_current_hardware_profile().supports(HardwareCapability.INDEXER_QUANT_CACHE)
+            and find_spec("cann_ops_transformer") is not None
+        ):
+            from cann_ops_transformer import ops
+
+            self._fused_k_cache = getattr(ops, "indexer_quant_cache", None)
+
+    def _select_execution_paths(
+        self,
+        k_hidden_states: torch.Tensor,
+        indexer_metadata: AscendSFAIndexerMetadata,
+        compute_topk: bool,
+    ) -> tuple[torch.npu.Stream | None, bool, bool]:
+        q_stream, fuse_cache, fuse_store = super()._select_execution_paths(
+            k_hidden_states, indexer_metadata, compute_topk
+        )
+        decode_only = 0 < indexer_metadata.num_decode_tokens == indexer_metadata.num_actual_tokens
+        return q_stream, fuse_cache and decode_only, fuse_store
 
     def mistral_q(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """``q_input_norm``, then ``wq_b``, then SSMax — upstream's order."""
         q = self.wq_b(self.q_input_norm(hidden_states))[0]
         return self._scale_indexer_query(q.view(-1, self.n_head, self.head_dim))
 
-    def _scale_indexer_query(self, q: torch.Tensor) -> torch.Tensor:
-        if self.ssmax is None:
-            return q
+    def _step_log_positions(self, num_tokens: int) -> torch.Tensor:
+        """The step's log positions, trimmed to the rows this query holds.
+
+        The hook delivers the model's token-shaped buffer, which carries graph
+        padding. Under PIECEWISE ACL graphs the indexer sees only the logical
+        query rows, because the runner hands attention the logical query length
+        while the model itself runs on padded inputs. Only ever drop padding: a
+        buffer shorter than the query is a real misalignment, and truncating
+        the query to it would scale the wrong tokens.
+        """
         if self.log_positions is None:
             raise RuntimeError(
                 "Mistral Large 4 on Ascend: scalable softmax needs the step's "
@@ -483,7 +594,19 @@ class AscendMistralIndexerBackend(AscendSFAIndexerBackend):
                 "the indexer runs. It was not set, so the query would go "
                 "unscaled and long-context attention would flatten."
             )
-        return self.ssmax(q, self.log_positions)
+        if self.log_positions.shape[0] < num_tokens:
+            raise RuntimeError(
+                f"Mistral Large 4 indexer query has {num_tokens} tokens but SSMax "
+                f"was handed {self.log_positions.shape[0]} log positions."
+            )
+        if self.log_positions.shape[0] == num_tokens:
+            return self.log_positions
+        return self.log_positions[:num_tokens]
+
+    def _scale_indexer_query(self, q: torch.Tensor) -> torch.Tensor:
+        if self.ssmax is None:
+            return q
+        return self.ssmax(q, self._step_log_positions(q.shape[0]))
 
     def project_query(
         self,
@@ -506,10 +629,11 @@ class AscendMistralIndexerBackend(AscendSFAIndexerBackend):
         if not self._enable_indexer_query_fusion or self.ssmax is None or self.log_positions is None:
             return self.project_query(q_c, hidden_states, cos, sin), weights
 
-        from vllm_ascend.ops.triton.mistral_indexer_q import try_fused_indexer_query
-
         q = self.wq_b(self.q_input_norm(hidden_states))[0].view(-1, self.n_head, self.head_dim)
-        fused = try_fused_indexer_query(q, weights, self.log_positions, self.ssmax.s, self.ssmax.b, cos, sin)
+        log_positions = self._step_log_positions(q.shape[0])
+        fused = DeviceOperator.try_mistral_indexer_query(
+            q, weights, log_positions, self.ssmax.s, self.ssmax.b, cos, sin
+        )
         if fused is not None:
             return fused
         return self.apply_indexer_rope(self._scale_indexer_query(q), cos, sin), weights
@@ -579,10 +703,219 @@ def _reject_unsupported(vllm_config: VllmConfig) -> None:
         )
 
 
+class AscendMistralSequenceParallelMoE(MistralMoE):
+    """Mistral routing and shared experts with sequence-sharded activations."""
+
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        config: PreTrainedConfig,
+        prefix: str,
+        reduce_results: bool = True,
+    ) -> None:
+        # Construct the runner with SP enabled from the start. Rebuilding it
+        # after the upstream constructor would register the same layer twice.
+        nn.Module.__init__(self)
+        assert config.scoring_func == "softmax" and config.topk_method is None
+        assert (config.n_group or 1) == 1, "Grouped top-k is not supported"
+        quant_config = vllm_config.quant_config
+        parallel_config = vllm_config.parallel_config
+        self.gate = GateLinear(
+            config.hidden_size, config.n_routed_experts, out_dtype=torch.float32, prefix=f"{prefix}.gate"
+        )
+        # Ascend's shared-expert linears and runner jointly select TP weights
+        # with AG/RS, or replicated weights with local-token computation.
+        self.shared_experts = (
+            MistralMLP(
+                config.hidden_size,
+                config.moe_intermediate_size * config.n_shared_experts,
+                quant_config,
+                reduce_results=False,
+                prefix=f"{prefix}.shared_experts",
+            )
+            if config.n_shared_experts
+            else None
+        )
+        self.experts = FusedMoEFactory(
+            num_experts=config.n_routed_experts,
+            top_k=config.num_experts_per_tok,
+            hidden_size=config.hidden_size,
+            intermediate_size=config.moe_intermediate_size,
+            renormalize=config.norm_topk_prob,
+            quant_config=quant_config,
+            prefix=f"{prefix}.experts",
+            scoring_func="softmax",
+            routed_scaling_factor=config.routed_scaling_factor,
+            enable_eplb=parallel_config.enable_eplb,
+            num_redundant_experts=parallel_config.eplb_config.num_redundant_experts,
+            gate=self.gate,
+            router_logits_dtype=torch.float32,
+            is_sequence_parallel=True,
+            reduce_results=reduce_results,
+            shared_experts=self.shared_experts,
+        )
+
+
+class AscendMistralFlashCommModel(MistralLarge4Model):
+    """Keep residual and MoE activations sharded between attention calls."""
+
+    supports_aux_hidden_states_over_pp = True
+
+    def forward(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]] | IntermediateTensors:
+        if self.start_layer:
+            assert intermediate_tensors is not None
+            hidden_states = intermediate_tensors["hidden_states"]
+            residual = intermediate_tensors["residual"]
+        elif inputs_embeds is not None:
+            hidden_states = inputs_embeds
+            residual = None
+        else:
+            assert input_ids is not None
+            hidden_states = self.embed_input_ids(input_ids)
+            residual = None
+        num_tokens = hidden_states.shape[0]
+        log_positions = torch.log(positions.to(torch.float32) + 1)
+        is_sharded = False
+        aux_hidden_states = self.collect_remote_aux_hidden_states(intermediate_tensors)
+        for idx, layer in enumerate(islice(self.layers, self.start_layer, self.end_layer), self.start_layer):
+            use_sp = getattr(layer, "use_flashcomm1", False)
+            # Track layout explicitly: with one token, a TP shard and the
+            # full input both have one row, so shape comparisons are unsafe.
+            if use_sp and not is_sharded:
+                hidden_states = sp_shard(hidden_states)
+                if residual is not None:
+                    residual = sp_shard(residual)
+            elif is_sharded and not use_sp:
+                hidden_states = sp_all_gather(hidden_states)[:num_tokens]
+                residual = sp_all_gather(residual)[:num_tokens]
+            is_sharded = use_sp
+            hidden_states, residual = layer.input_norm(hidden_states, residual)
+            if idx in self.aux_hidden_state_layers and (not self.start_layer or idx > self.start_layer):
+                aux = sp_all_gather(residual)[:num_tokens] if is_sharded else residual
+                aux_hidden_states.append(aux.clone())
+            if use_sp:
+                # Sparse MLA, SSMax and shared indexers consume full token
+                # rows. Only the OProj partial sum is reduce-scattered.
+                attn_input = sp_all_gather(hidden_states)[:num_tokens]
+                hidden_states = layer.self_attn(positions, attn_input, log_positions, self.rotary_emb)
+                hidden_states = sp_reduce_scatter(hidden_states)
+                hidden_states, residual = layer.post_attention_layernorm(hidden_states, residual)
+                if isinstance(layer.mlp, AscendMistralSequenceParallelMoE):
+                    hidden_states = layer.mlp(hidden_states)
+                else:
+                    # Diagnostic fallback: retain attention/norm SP while
+                    # running the original MoE on full token rows.
+                    hidden_states = sp_all_gather(hidden_states)[:num_tokens]
+                    hidden_states = sp_shard(layer.mlp(hidden_states))
+            else:
+                hidden_states, residual = layer(positions, hidden_states, residual, log_positions, self.rotary_emb)
+        if self.end_layer < len(self.layers):
+            if is_sharded:
+                hidden_states = sp_all_gather(hidden_states)[:num_tokens]
+                residual = sp_all_gather(residual)[:num_tokens]
+            if self.end_layer in self.aux_hidden_state_layers:
+                aux_hidden_states.append(hidden_states + residual)
+            return IntermediateTensors(
+                {
+                    "hidden_states": hidden_states,
+                    "residual": residual,
+                    **self.pack_local_aux_hidden_states(aux_hidden_states),
+                }
+            )
+        hidden_states, residual = self.layers[-1].residual_norm(self.norm, hidden_states, residual)
+        if is_sharded:
+            hidden_states = sp_all_gather(hidden_states)[:num_tokens]
+        if len(self.layers) in self.aux_hidden_state_layers:
+            aux = sp_all_gather(residual)[:num_tokens] if is_sharded else residual
+            aux_hidden_states.append(aux.clone())
+        return (hidden_states, aux_hidden_states) if aux_hidden_states else hidden_states
+
+
+class AscendMistralPipelineModel(AscendMistralFlashCommModel):
+    """Build only this PP rank's decoder layers, retaining checkpoint indices."""
+
+    def __init__(self, vllm_config: VllmConfig, prefix: str) -> None:
+        from vllm.models.mistral.mistral_large4.amd.model import MistralLarge4DecoderLayer
+
+        nn.Module.__init__(self)
+        config = self.config = vllm_config.model_config.hf_config
+        self.layer_specs = get_layer_specs(config)
+        self.embed_tokens = (
+            VocabParallelEmbedding(config.vocab_size, config.hidden_size, prefix=f"{prefix}.embed_tokens")
+            if get_pp_group().is_first_rank or spec_decode_needs_target_embed(vllm_config)
+            else PPMissingLayer()
+        )
+        self.rotary_emb = MistralRotaryEmbedding(config, config.qk_rope_head_dim)
+        max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+        topk = group = None
+        if getattr(config, "index_topk", None) is not None:
+            topk = torch.empty(max_tokens, config.index_topk, dtype=torch.int32)
+            group = SparseMLAIndexGroupBuilder(topk, get_sparse_mla_index_group_max_rows(vllm_config))
+        zero_kv = (torch.zeros(max_tokens, config.kv_lora_rank), torch.zeros(max_tokens, 1, config.qk_rope_head_dim))
+
+        def make_layer(prefix: str) -> nn.Module:
+            spec = self.layer_specs[extract_layer_index(prefix)]
+            return MistralLarge4DecoderLayer(vllm_config, config, spec, prefix, topk, group, zero_kv)
+
+        self.start_layer, self.end_layer, self.layers = make_layers(
+            len(self.layer_specs), make_layer, prefix=f"{prefix}.layers"
+        )
+        local_specs = self.layer_specs[self.start_layer : self.end_layer]
+        if not local_specs or (local_specs[0].use_sparse and not local_specs[0].has_indexer):
+            raise ValueError(f"Mistral PP stage at {self.start_layer} must start with a local attention/indexer.")
+        if any(not self.start_layer <= spec.kv_source_layer < self.end_layer for spec in local_specs):
+            raise ValueError(
+                "Mistral PP stage crosses a shared KV dependency. Use VLLM_PP_LAYER_PARTITION=35,37 for ML4."
+            )
+        self.norm = (
+            RMSNorm(config.hidden_size, eps=config.rms_norm_eps) if get_pp_group().is_last_rank else PPMissingLayer()
+        )
+
+
+@contextmanager
+def _use_ascend_mistral_layers(vllm_config: VllmConfig | None = None) -> Iterator[None]:
+    # Upstream hard-codes these constructors. Limit replacement to model
+    # construction; remove the MoE replacement once upstream exposes SP hooks.
+    from vllm.models.mistral.mistral_large4.amd import model as upstream_model
+
+    original_attention = upstream_model.MistralMLAAttention
+    original_moe = upstream_model.MistralMoE
+    try:
+        upstream_model.MistralMLAAttention = AscendMistralMLAAttention
+        if (
+            vllm_config is not None
+            and vllm_config.parallel_config.use_sequence_parallel_moe
+            and get_ascend_config().enable_mistral_moe_sp
+        ):
+            upstream_model.MistralMoE = AscendMistralSequenceParallelMoE
+        yield
+    finally:
+        upstream_model.MistralMLAAttention = original_attention
+        upstream_model.MistralMoE = original_moe
+
+
+def _adopt_flashcomm1(model: MistralLarge4Model, vllm_config: VllmConfig) -> None:
+    if not vllm_config.parallel_config.use_sequence_parallel_moe:
+        return
+    for layer in model.layers:
+        if isinstance(getattr(layer, "mlp", None), MistralMoE):
+            layer.use_flashcomm1 = True
+            layer.self_attn.o_proj.reduce_results = False
+    if not isinstance(model, AscendMistralFlashCommModel):
+        model.start_layer, model.end_layer = 0, len(model.layers)
+        model.__class__ = AscendMistralFlashCommModel
+
+
 def validate_moe_parallelism(vllm_config: VllmConfig) -> None:
     """Check the MoE block against the layout it will actually run under.
 
-    The MoE itself needs no rewiring: vLLM-Ascend overrides ``MoERunner`` and
+    vLLM-Ascend overrides ``MoERunner`` and
     ``RoutedExperts`` in the out-of-tree custom-op registry, so upstream's
     ``FusedMoEFactory`` already builds the Ascend experts, router and
     dispatch/combine. Unlike Muse Spark there is no per-route norm to thread
@@ -692,6 +1025,51 @@ class MistralLarge4MixtureOfExperts(MixtureOfExperts):
             moe.experts.update_expert_map()
 
 
+_MXFP8_BLOCK_SIZE = 32
+_E8M0_EXPONENT_BIAS = 127
+_DENSE_KV_PROJECTIONS = (".attention.wkv_a_with_mqa", ".attention.wkv_b")
+
+
+def _restore_mxfp8_kv_projections(weights):
+    """Restore MXFP8 KV projections for the dense MLA prolog and absorption."""
+    pending: dict[str, tuple[str, torch.Tensor]] = {}
+    for name, tensor in weights:
+        projection, _, field = name.rpartition(".")
+        is_mxfp8_weight = field == "weight" and tensor.dtype == torch.float8_e4m3fn
+        if not projection.endswith(_DENSE_KV_PROJECTIONS) or not (is_mxfp8_weight or field == "weight_scale"):
+            yield name, tensor
+            continue
+
+        # Weight and scale may come from different shards or in either order.
+        previous = pending.pop(projection, None)
+        if previous is None:
+            pending[projection] = (field, tensor)
+            continue
+        previous_field, previous_tensor = previous
+        if field == previous_field:
+            raise ValueError(f"Duplicate MXFP8 tensor for {projection}: {field}")
+        weight, scale = (tensor, previous_tensor) if is_mxfp8_weight else (previous_tensor, tensor)
+        if (
+            weight.ndim != 2
+            or weight.shape[1] % _MXFP8_BLOCK_SIZE
+            or scale.shape != (weight.shape[0], weight.shape[1] // _MXFP8_BLOCK_SIZE)
+            or scale.dtype != torch.uint8
+        ):
+            raise ValueError(
+                f"Invalid MXFP8 weight or E8M0 scale for {projection}: "
+                f"weight {tuple(weight.shape)}, scale {tuple(scale.shape)} ({scale.dtype})"
+            )
+
+        # ModelSlim stores the E8M0 exponent bytes in a uint8 tensor.
+        blocks = weight.to(device="cpu", dtype=torch.float32).unflatten(-1, (-1, _MXFP8_BLOCK_SIZE))
+        exponents = scale.to(device="cpu", dtype=torch.int32) - _E8M0_EXPONENT_BIAS
+        restored = torch.ldexp(blocks, exponents.unsqueeze(-1)).flatten(-2).to(torch.bfloat16)
+        yield f"{projection}.weight", restored
+
+    if pending:
+        raise ValueError(f"Incomplete MXFP8 KV projection weight and scale pairs: {sorted(pending)}")
+
+
 @support_torch_compile
 class AscendMistralLarge4ForCausalLM(MistralLarge4ForCausalLM, MistralLarge4MixtureOfExperts):
     """Mistral Large 4 with the Ascend paths adopted after construction.
@@ -700,30 +1078,45 @@ class AscendMistralLarge4ForCausalLM(MistralLarge4ForCausalLM, MistralLarge4Mixt
     offers no hook for the attention class, so they are switched afterwards.
     """
 
+    supports_pp = True
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         _reject_unsupported(vllm_config)
         validate_moe_parallelism(vllm_config)
-        # Upstream currently hard-codes MistralMLAAttention in the AMD decoder
-        # layer and provides no class hook. Replace only that module-global
-        # constructor for the duration of this model build; every created
-        # layer is already the Ascend class when its inner attention backend
-        # is selected, so construction cannot fail before the adapter runs.
-        from vllm.models.mistral.mistral_large4.amd import model as upstream_model
+        with _use_ascend_mistral_layers(vllm_config):
+            if vllm_config.parallel_config.pipeline_parallel_size == 1:
+                super().__init__(vllm_config=vllm_config, prefix=prefix)
+            else:
+                from vllm.models.mistral.mistral_large4.amd.model import _map_quant_config_layers
 
-        original_attention_cls = upstream_model.MistralMLAAttention
-        upstream_model.MistralMLAAttention = AscendMistralMLAAttention
-        try:
-            super().__init__(vllm_config=vllm_config, prefix=prefix)
-        finally:
-            upstream_model.MistralMLAAttention = original_attention_cls
+                nn.Module.__init__(self)
+                config = self.config = vllm_config.model_config.hf_config
+                if vllm_config.quant_config is not None:
+                    _map_quant_config_layers(vllm_config.quant_config, prefix)
+                self.model = AscendMistralPipelineModel(vllm_config, maybe_prefix(prefix, "model"))
+                self.lm_head = (
+                    ParallelLMHead(config.vocab_size, config.hidden_size, prefix=maybe_prefix(prefix, "lm_head"))
+                    if get_pp_group().is_last_rank
+                    else PPMissingLayer()
+                )
+                self.logits_processor = LogitsProcessor(
+                    config.vocab_size, soft_cap=getattr(config, "softmax_tanh_gating", None)
+                )
+                self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
+                    ["hidden_states", "residual"], config.hidden_size
+                )
         # Upstream fails fast when an unsupported deployment asks for the
         # specialized decode; on Ascend it is never built, since its runtime is
         # HIP IPC and peer memory.
         self.model.specialized_decode_config = None
         self.model.specialized_decode = None
+        _adopt_flashcomm1(self.model, vllm_config)
 
         shared = adopt_ascend_modules(self)
-        expected = sum(spec.shares_kv for spec in self.model.layer_specs)
+        specs = self.model.layer_specs
+        if isinstance(self.model, AscendMistralPipelineModel):
+            specs = specs[self.model.start_layer : self.model.end_layer]
+        expected = sum(spec.shares_kv for spec in specs)
         if shared != expected:
             raise ValueError(
                 f"Installed the KV-sharing write skip on {shared} layers, but "
@@ -743,14 +1136,38 @@ class AscendMistralLarge4ForCausalLM(MistralLarge4ForCausalLM, MistralLarge4Mixt
         return AscendModelState
 
     def load_weights(self, weights):
+        vision_prefixes = ("vision_encoder.", "patch_merger.", "pre_mm_projector_norm.", "vision_language_adapter.")
+        weights = ((name, tensor) for name, tensor in weights if not name.startswith(vision_prefixes))
+        if isinstance(self.model, AscendMistralPipelineModel):
+            start, end = self.model.start_layer, self.model.end_layer
+            missing = tuple(
+                ckpt
+                for ckpt, module in (
+                    ("tok_embeddings.", self.model.embed_tokens),
+                    ("norm.", self.model.norm),
+                    ("output.", self.lm_head),
+                )
+                if isinstance(module, PPMissingLayer)
+            )
+            weights = (
+                (name, weight)
+                for name, weight in weights
+                if not name.startswith(missing)
+                and (not name.startswith("layers.") or start <= int(name.split(".", 2)[1]) < end)
+            )
+        quant_config = get_current_vllm_config().quant_config
+        if quant_config is not None and quant_config.get_name() == "ascend":
+            weights = _restore_mxfp8_kv_projections(weights)
         loaded = super().load_weights(weights)
         # Mistral owns a shared MistralRotaryEmbedding rather than one of the
         # classes replaced by vLLM-Ascend's RoPE registry. Publish its final
         # LeRoPE-adjusted cache only after weight loading has rebuilt it;
         # attention metadata is constructed before the first model forward.
+        # Refresh rather than record, because a reload rebuilds the LeRoPE
+        # table and plain registration keeps the first one: the derived tables
+        # would then scale every rotation with the pre-reload cache.
         rotary_emb = self.model.rotary_emb
-        _record_cos_sin_cache(rotary_emb.cos_sin_cache)
-        _record_cos_and_sin_cache_interleaved(rotary_emb, rotary_emb.cos_sin_cache)
+        refresh_cos_and_sin_cache_interleaved(rotary_emb, rotary_emb.cos_sin_cache)
         return loaded
 
 
@@ -765,14 +1182,21 @@ class AscendMistralLarge4DSparkForCausalLM(MistralLarge4DSparkForCausalLM):
     """
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
-        from vllm.models.mistral.mistral_large4.amd import model as upstream_model
-
-        original_attention_cls = upstream_model.MistralMLAAttention
-        upstream_model.MistralMLAAttention = AscendMistralMLAAttention
-        try:
+        speculative_config = vllm_config.speculative_config
+        assert speculative_config is not None
+        draft_config = speculative_config.draft_model_config.hf_config
+        # Validate before backend selection: a windowed DCP draft can fall
+        # back to FIA and bypass the FlashMLA metadata builder's check.
+        if vllm_config.parallel_config.decode_context_parallel_size > 1 and "sliding_attention" in (
+            getattr(draft_config, "layer_types", None) or []
+        ):
+            raise ValueError(
+                "Mistral Large 4 windowed DSpARK attention requires effective draft "
+                "decode_context_parallel_size=1 on Ascend. Draft DCP window masking is not supported."
+            )
+        # The dense draft needs the attention substitution only.
+        with _use_ascend_mistral_layers():
             super().__init__(vllm_config=vllm_config, prefix=prefix)
-        finally:
-            upstream_model.MistralMLAAttention = original_attention_cls
 
         # Draft attention must rotate with the same plain YaRN table as its
         # context KV writer. The target publishes a separate LeRoPE table.
