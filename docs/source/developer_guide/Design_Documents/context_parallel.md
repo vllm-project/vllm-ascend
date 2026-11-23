@@ -236,13 +236,14 @@ topology.py --> context.py, metadata.py, dcp_metadata.py     leaf modules: no ad
 
 A rank maps to grid coordinates as `rank = pcp_coord * tp_size + tp_coord`, which matches the tables in [Parallel topology](#parallel-topology): for TP=2 and PCP=2 the PCP groups are `[0, 2]` and `[1, 3]`, and the full-grid DCP logical order is `[0, 2, 1, 3]`. DCP adds no devices; the world size stays `DP * PP * TP * PCP`.
 
-`validate_common_topology(topology, model_config=None, cache_config=None, *, vllm_config=None)` covers the backend-agnostic checks only:
+`validate_common_topology(topology, *, vllm_config=None)` covers the backend-agnostic checks only:
 
 - PCP requires the v2 model runner (checked only when `vllm_config` is passed).
 - GQA/MQA models are rejected for DCP by upstream (#21737), so this module carries no GQA stacking rule.
-- With `dcp_size > 1` and a `cache_config`, `cp_kv_cache_interleave_size` must be positive and divide `block_size`.
 
-It does not cover the upstream DCP-size rule (valid sizes are `1`, `tp`, `pcp` and `tp * pcp`, already enforced by `ParallelConfig`) or backend-specific constraints such as MLA `TP % DCP == 0`, sparse SFA `DCP == TP`, or the GQA KV-head rules listed in the user guide. Those belong to the backend or deployment layer.
+The DCP interleave check is a separate entry point, `validate_dcp_block_interleave(topology, cache_config=None, *, resolved_block_size=None)`: with `dcp_size > 1` it requires `cp_kv_cache_interleave_size` to be positive and to divide the cache block size, and it skips the check when the block size is not available as an `int`. The platform calls it for targets that do not resolve the block size themselves, while the MLA DCP metadata builder calls it with the block size it resolved, because `update_block_size_for_backend` can still move the cache block size after platform validation.
+
+Neither check covers the upstream DCP-size rule (valid sizes are `1`, `tp`, `pcp` and `tp * pcp`, already enforced by `ParallelConfig`) or backend-specific constraints such as MLA `TP % DCP == 0`, sparse SFA `DCP == TP`, or the GQA KV-head rules listed in the user guide. Those belong to the backend or deployment layer.
 
 `dcp_axis` raises `ValueError` for a combination outside the four layouts above. That is a defensive derived-API check: it is not wired into platform validation and must not replace the upstream `ParallelConfig` checks.
 
@@ -265,17 +266,17 @@ The registry module is the only selection entry point for CP backend and class s
 
 - `register_cp_backend(provider)` stores a provider in the process-global registry. A duplicate name raises `ValueError` containing the backend name; adapters call it at import time.
 - `get_cp_backend(name)` returns the provider or `None`, and `list_cp_backends()` returns the registered names as a sorted tuple.
-- `resolve_cp_classes(name, vllm_config, topology)` returns the `(metadata builder class, attention implementation class)` pair. For the five built-in names a not-yet-imported adapter module is imported on demand from the internal lazy-loading table, so importing the registry alone stays lightweight; an unknown name raises `NotImplementedError` containing the name. Extra keyword hints are forwarded to a dynamic `cp_resolver` only; SFA uses `dcp_enabled` to carry the replicated-indexer switch that its v1 backend already evaluated.
+- `resolve_cp_classes(name, vllm_config, topology)` returns the `(metadata builder class, attention implementation class)` pair. For the four built-in names a not-yet-imported adapter module is imported on demand from the internal lazy-loading table, so importing the registry alone stays lightweight; an unknown name raises `NotImplementedError` containing the name. Extra keyword hints are forwarded to a dynamic `cp_resolver` only; SFA uses `dcp_enabled` to carry the replicated-indexer switch that its v1 backend already evaluated.
 - `find_cp_backend_for_builder(attn_metadata_builder)` returns the provider whose `base_builder_cls` or `cp_builder_cls` matches the builder instance, or `None` for an unknown builder. `vllm_ascend/worker/dcp_utils.py` uses it to route speculative-decoding drafting updates through the optional hook.
 
-Selection has two gates. First `uses_cp(topology)` is `(dcp enabled and supports_dcp) or (pcp enabled and supports_pcp)`. When it is false the backend keeps its base pair, so a topology that enables only an unsupported axis stays on the base path (PCP is inlined in the GQA and MLA v1 backends, and those providers declare `supports_pcp=False`). When it is true, `cp_resolver` is used if present, otherwise `cp_builder_cls`/`cp_impl_cls`. A missing pair raises `NotImplementedError` with the backend name (`no base implementation` or `requires CP but has no CP implementation`).
+Selection has two gates. First `uses_cp(topology)` is `(dcp enabled and supports_dcp) or (pcp enabled and supports_pcp)`. When it is false the backend keeps its base pair, so a topology that enables only an unsupported axis stays on the base path (PCP is inlined in the GQA v1 backend, which does not use this registry, and in the MLA v1 backend, whose provider declares `supports_pcp=False`). When it is true, `cp_resolver` is used if present, otherwise `cp_builder_cls`/`cp_impl_cls`. A missing pair raises `NotImplementedError` with the backend name (`no base implementation` or `requires CP but has no CP implementation`).
 
 Provider registration is import-time and cached for the process lifetime; adapters are not reloaded. Tests that register a temporary provider must remove it again, as the `sim_provider` fixture in `tests/ut/attention/test_cp_registry.py` does for its `sim` backend.
 
 ### Adding a new PCP/DCP backend
 
 1. Add an adapter module `vllm_ascend/attention/context_parallel/<name>_cp.py` containing the CP metadata builder and attention implementation. Reuse `DCPMetadataBuilderMixin`, `DCPImplMixin` and the `context_parallel/dcp_metadata.py` helpers, and inherit from the backend's v1 builder and implementation where possible. Register the provider when the adapter module is imported, as shown below. The adapter imports the v1 classes it extends, so the v1 module must not import the adapter at its top (see step 2).
-2. Make the backend's v1 module resolve through the registry. The existing `attention_v1`, `mla_v1`, `sfa_v1`, `dsa_v1` and `dsa_v41` modules already do this; a new v1 backend should mirror them:
+2. Make the backend's v1 module resolve through the registry. The existing `mla_v1`, `sfa_v1`, `dsa_v1` and `dsa_v41` modules already do this; a new v1 backend should mirror them:
    ```python
    @staticmethod
    def get_impl_cls():
@@ -331,7 +332,7 @@ assert registry.resolve_cp_classes("my_backend", None, cp_off) == (_MyBaseBuilde
 3. New backends are additive: adding a backend adds its own adapter file and v1 module; it does not edit an existing adapter or a central backend table.
 4. Direction between layers: worker modules may import the attention layer, but attention modules must not runtime-import worker modules. `AscendPCPAttentionContext` lives in `context.py`, and `vllm_ascend/worker/v2/pcp_manager.py` re-exports it for compatibility.
 
-Violations are caught by AST-based unit tests rather than by review only: `test_registry_module_is_a_leaf` in `tests/ut/attention/test_cp_registry.py` checks the registry's module-level imports, and `test_dcp_manager_has_no_backend_module_imports` in `tests/ut/worker/test_dcp_manager.py` checks the worker DCP manager. For a quick local check, grep the leaf modules for forbidden runtime imports before committing:
+Violations are caught by an AST-based unit test rather than by review only: `test_registry_module_is_a_leaf` in `tests/ut/attention/test_cp_registry.py` checks the registry's module-level imports. For a quick local check, grep the leaf modules for forbidden runtime imports before committing:
 
 ```bash
 git grep -n "from vllm_ascend.attention.*_v1\|from vllm_ascend.attention.context_parallel.*_cp\|from vllm_ascend.worker" -- \

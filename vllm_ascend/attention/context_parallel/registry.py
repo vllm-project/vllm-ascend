@@ -155,7 +155,7 @@ def _ensure_builtin_modules_loaded() -> None:
     """Import the built-in adapters once so they register their providers.
 
     This runs on the metadata-builder lookup path, so the module-level flag keeps
-    the five import lookups out of every call after the first one.
+    the four import lookups out of every call after the first one.
     """
     global _BUILTIN_MODULES_LOADED
     if _BUILTIN_MODULES_LOADED:

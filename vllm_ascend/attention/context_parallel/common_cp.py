@@ -7,11 +7,6 @@ from vllm_ascend.attention.context_parallel.metadata import (
     CPKVScope,
     DCPImplMixin,
     DCPMetadataBuilderMixin,
-    _npu_attention_update,
-    _npu_attn_out_lse_update,
-    _out_lse_reshape,
-    _process_attn_out_lse,
-    _update_out_and_lse,
     build_pcp_ordered_slot_mapping,
     use_history_current_split_decode,
 )
@@ -21,11 +16,6 @@ __all__ = [
     "CPKVScope",
     "DCPImplMixin",
     "DCPMetadataBuilderMixin",
-    "_npu_attention_update",
-    "_npu_attn_out_lse_update",
-    "_out_lse_reshape",
-    "_process_attn_out_lse",
-    "_update_out_and_lse",
     "build_pcp_ordered_slot_mapping",
     "use_history_current_split_decode",
 ]
