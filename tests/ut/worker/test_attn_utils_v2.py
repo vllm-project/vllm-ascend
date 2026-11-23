@@ -226,7 +226,9 @@ def test_main_allocator_attention_layout(
     assert second_key.shape == expected_shape
     assert second_value.shape == expected_shape
     block_elements = kernel_block_size * spec.num_kv_heads * spec.head_size
-    if cache_kind == "c8" or (cache_kind in ("full", "mixed") and not pa_enabled):
+    # Ordinary full-attention layers always use contiguous K/V regardless of
+    # pa_shape_list; only C8 keeps the block-major combined allocation.
+    if cache_kind == "c8":
         assert not key_cache.is_contiguous()
         assert not value_cache.is_contiguous()
         assert key_cache.stride(0) == value_cache.stride(0) == 2 * block_elements
@@ -353,7 +355,9 @@ def test_hybrid_allocator_keeps_shared_backing_with_pa_configured(monkeypatch, p
         quant_config=None,
     )
     _configure_pa_allocation_check(monkeypatch, vllm_config, pa_enabled)
-    assert attention_utils.requires_contiguous_pa_kv_cache(layer, vllm_config, attn_spec) == pa_enabled
+    # The hybrid allocator shares the backing regardless of pa_shape_list,
+    # and the layout decision no longer depends on it either.
+    assert attention_utils.requires_contiguous_pa_kv_cache(layer, vllm_config, attn_spec)
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: vllm_config)
     raw_caches = attn_utils._allocate_kv_cache(config, shared_layers={}, device=torch.device("cpu"))
 
@@ -444,7 +448,7 @@ def test_padded_full_attention_allocation_preserves_backend_behavior(monkeypatch
         impl=impl,
     )
     _configure_pa_allocation_check(monkeypatch, vllm_config, pa_enabled=True)
-    assert attention_utils.using_paged_attention(None, vllm_config, spec.head_size)
+    assert attention_utils.using_paged_attention(32, vllm_config, spec.head_size)
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: vllm_config)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_args: {name: layer})
     monkeypatch.setattr(attn_utils, "enable_sfa", lambda *_args: False)

@@ -352,8 +352,8 @@ def ascend_chunked_prefill_workspace_size(vllm_config: VllmConfig) -> int:
     return MLACommonMetadataBuilder.determine_chunked_prefill_workspace_size(vllm_config)
 
 
-def using_paged_attention(runtime_shape: int | None, vllm_config: VllmConfig, head_size: int | None = None) -> bool:
-    """Check any configured PA shape for KV allocation when runtime_shape is None."""
+def using_paged_attention(runtime_shape: int, vllm_config: VllmConfig, head_size: int | None = None) -> bool:
+    """Whether the decode step with ``runtime_shape`` tokens uses PA."""
     if vllm_config.speculative_config is not None:
         return False
     if not get_current_hardware_profile().supports(HardwareCapability.PAGED_ATTENTION):
@@ -369,12 +369,15 @@ def using_paged_attention(runtime_shape: int | None, vllm_config: VllmConfig, he
     if cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY:
         return False
 
-    pa_shape_list = get_ascend_config().pa_shape_list
-    return bool(pa_shape_list) if runtime_shape is None else runtime_shape in pa_shape_list
+    return runtime_shape in get_ascend_config().pa_shape_list
 
 
 def requires_contiguous_pa_kv_cache(layer, vllm_config: VllmConfig, spec: FullAttentionSpec) -> bool:
-    """Require contiguous K/V only for unpadded ordinary Attention layers eligible for PA."""
+    """Require contiguous K/V for ordinary unpadded full-attention layers.
+
+    Both PA and FIA decode read dense K/V, so ``pa_shape_list`` must not decide
+    the physical layout: it only selects the decode operator at runtime.
+    """
     # Import lazily to avoid a circular dependency with attention_v1.
     from vllm_ascend.attention.attention_v1 import AscendAttentionBackendImpl
 
@@ -384,7 +387,6 @@ def requires_contiguous_pa_kv_cache(layer, vllm_config: VllmConfig, spec: FullAt
         and impl.sliding_window is None
         and getattr(vllm_config.model_config, "runner_type", None) != "pooling"
         and spec.page_size_bytes == spec.real_page_size_bytes
-        and using_paged_attention(None, vllm_config, spec.head_size)
     )
 
 

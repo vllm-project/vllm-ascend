@@ -32,8 +32,7 @@ LARGE_HEAD_PREFILL_PATH = "vllm_ascend.device.utils.npu_large_head_prefill_atten
 
 
 class TestAttentionGraphHelpers(TestBase):
-    @patch("vllm_ascend.attention.utils.using_paged_attention", return_value=True)
-    def test_pa_contiguous_cache_requirement_is_limited_to_normal_impl(self, mock_using_pa):
+    def test_pa_contiguous_cache_requirement_is_limited_to_normal_impl(self):
         config = SimpleNamespace(model_config=SimpleNamespace(runner_type="generate"))
         spec = FullAttentionSpec(block_size=8, num_kv_heads=2, head_size=128, dtype=torch.float16)
         for impl_cls in (AscendAttentionBackendImpl, AscendC8AttentionBackendImpl):
@@ -60,7 +59,11 @@ class TestAttentionGraphHelpers(TestBase):
             page_size_padded=spec.real_page_size_bytes + 64,
         )
         self.assertFalse(requires_contiguous_pa_kv_cache(SimpleNamespace(impl=impl), config, padded_spec))
-        mock_using_pa.assert_called_once()
+        # PA and FIA decode both read dense K/V, so an empty pa_shape_list
+        # must not flip ordinary full-attention layers to the block-major
+        # layout.
+        with patch("vllm_ascend.attention.utils.get_ascend_config", return_value=SimpleNamespace(pa_shape_list=[])):
+            self.assertTrue(requires_contiguous_pa_kv_cache(SimpleNamespace(impl=impl), config, spec))
 
     def test_paged_attention_allocation_checks_any_configured_shape(self):
         config = SimpleNamespace(
@@ -76,31 +79,30 @@ class TestAttentionGraphHelpers(TestBase):
             ),
             patch("vllm_ascend.attention.utils.get_ascend_config", return_value=pa_config),
         ):
-            self.assertTrue(using_paged_attention(None, config, head_size=128))
+            self.assertTrue(using_paged_attention(32, config, head_size=128))
             self.assertTrue(using_paged_attention(60, config, head_size=128))
             self.assertFalse(using_paged_attention(31, config, head_size=128))
             config.model_config.is_hybrid = True
-            self.assertTrue(using_paged_attention(None, config, head_size=128))
             self.assertTrue(using_paged_attention(60, config, head_size=128))
             config.model_config.is_hybrid = False
             pa_config.pa_shape_list = []
-            self.assertFalse(using_paged_attention(None, config, head_size=128))
+            self.assertFalse(using_paged_attention(60, config, head_size=128))
             pa_config.pa_shape_list = [60]
             config.speculative_config = object()
-            self.assertFalse(using_paged_attention(None, config, head_size=128))
+            self.assertFalse(using_paged_attention(60, config, head_size=128))
             config.speculative_config = None
             config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
-            self.assertFalse(using_paged_attention(None, config, head_size=128))
-            self.assertTrue(using_paged_attention(None, config, head_size=512))
+            self.assertFalse(using_paged_attention(60, config, head_size=128))
+            # The large-head fallback decides before the cudagraph check.
             self.assertTrue(using_paged_attention(60, config, head_size=512))
             config.speculative_config = object()
-            self.assertFalse(using_paged_attention(None, config, head_size=512))
+            self.assertFalse(using_paged_attention(60, config, head_size=512))
             config.speculative_config = None
         with patch(
             "vllm_ascend.attention.utils.get_current_hardware_profile",
             return_value=get_hardware_profile(AscendDeviceType.A5),
         ):
-            self.assertFalse(using_paged_attention(None, config, head_size=512))
+            self.assertFalse(using_paged_attention(60, config, head_size=512))
 
     def test_cache_graph_workspace_keeps_first_workspace_by_default(self):
         graph_params = SimpleNamespace(workspaces={1: torch.empty(4)})
@@ -128,7 +130,7 @@ class TestAttentionGraphHelpers(TestBase):
             return_value=get_hardware_profile(AscendDeviceType.A2),
         ):
             self.assertTrue(using_paged_attention(1, vllm_config, head_size=FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE))
-            self.assertTrue(using_paged_attention(None, vllm_config, head_size=FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE))
+            self.assertTrue(using_paged_attention(64, vllm_config, head_size=FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE))
 
 
 class TestAscendAttentionBackend(TestBase):
