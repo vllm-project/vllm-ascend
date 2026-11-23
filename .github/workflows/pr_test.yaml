@@ -63,6 +63,9 @@ concurrency:
         && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   check-revert-waiver:
     if: >-
@@ -101,6 +104,9 @@ jobs:
           fi
 
   pre-commit:
+    # Fetches the PR title via the GitHub API, which needs pull-requests: read.
+    permissions:
+      pull-requests: read
     needs: check-revert-waiver
     # Every test entry point requires this job to succeed. Unrelated labels
     # skip CI; an ineligible or failed waiver falls back to regular CI.
