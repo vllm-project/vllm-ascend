@@ -53,6 +53,13 @@ class HostMemoryRegion:
     _released: bool = field(default=False, init=False)
 
     def release(self) -> None:
+        """Drop the explicit handle without invalidating live tensor views.
+
+        Mooncake 0.3.14 has no public close/release API: its C++ shared_ptr
+        destroys the backend when the last owner disappears. VMM tensor views
+        retain the segment, including this region's root view until the region
+        is dropped. Other allocators may supply an explicit release callback.
+        """
         if self._released:
             return
         if self.release_callback is not None:
@@ -144,6 +151,9 @@ def allocate_mooncake_host_region(
             "Mooncake shared segment did not expose an NPU tensor: "
             f"device={device}, mmap={mmap}, host_register={host_register}"
         )
+    # Mooncake VMM views retain the segment through their base tensor. Failure
+    # paths follow the same reference-counted lifetime; explicitly unmapping the
+    # segment would invalidate any surviving views.
     return HostMemoryRegion(
         tensor=aligned,
         handle=segment,
@@ -216,6 +226,7 @@ class MooncakeHostPool:
         return tensors
 
     def close(self) -> None:
+        """Stop allocations; the mapping follows the remaining tensor owners."""
         if self._closed:
             return
         self.region.release()

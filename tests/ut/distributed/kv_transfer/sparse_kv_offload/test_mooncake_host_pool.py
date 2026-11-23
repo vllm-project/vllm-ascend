@@ -1,6 +1,9 @@
 import sys
 import types
 import unittest
+import weakref
+from collections.abc import Iterator
+from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -20,6 +23,43 @@ _shared_segment_stub: Any = types.ModuleType("mooncake.shared_segment")
 _shared_segment_stub.create_shared_segment = MagicMock()
 _shared_segment_stub.shared_segment_supported = MagicMock(return_value=True)
 sys.modules.setdefault("mooncake.shared_segment", _shared_segment_stub)
+
+
+class _TensorOwnedSegment:
+    """Model the VMM view's ownership without a fictitious close/release API."""
+
+    def __init__(self, failure: str | None) -> None:
+        self.failure = failure
+
+    def tensors(self, name: str) -> list[torch.Tensor]:
+        if self.failure == "tensor":
+            raise RuntimeError("tensor construction failed")
+        dtype = torch.float32 if self.failure == "constructor" else torch.int8
+        tensor = torch.arange(128, dtype=dtype)
+        # Mooncake's VMM binding retains its SharedSegment on this root tensor.
+        vars(tensor)["_mooncake_segment"] = self
+        return [tensor]
+
+
+@contextmanager
+def _tracked_segment_factory(
+    failure: str | None = None,
+) -> Iterator[tuple[MagicMock, list[weakref.ReferenceType[_TensorOwnedSegment]]]]:
+    released = MagicMock()
+    segments: list[weakref.ReferenceType[_TensorOwnedSegment]] = []
+
+    def create_segment(*args: Any, **kwargs: Any) -> _TensorOwnedSegment:
+        segment = _TensorOwnedSegment(failure)
+        segments.append(weakref.ref(segment))
+        weakref.finalize(segment, released)
+        return segment
+
+    device = SimpleNamespace(type="cpu" if failure == "device" else "npu")
+    with (
+        patch.object(_shared_segment_stub, "create_shared_segment", side_effect=create_segment),
+        patch.object(torch.Tensor, "device", new=property(lambda tensor: device)),
+    ):
+        yield released, segments
 
 
 class TestMooncakeHostPool(unittest.TestCase):
@@ -154,29 +194,52 @@ class TestMooncakeHostPool(unittest.TestCase):
         ):
             host_pool_module._select_shared_segment_mode()
 
-    def test_failed_construction_releases_region(self):
-        release = MagicMock()
-        region = HostMemoryRegion(
-            torch.empty(8, dtype=torch.float32),
-            handle="segment",
-            release_callback=release,
-        )
+    def test_factory_mapping_follows_pool_and_tensor_owners(self):
+        for retain_view in (False, True):
+            with self.subTest(retain_view=retain_view), _tracked_segment_factory() as (released, segments):
+                pool = MooncakeHostPool.allocate(
+                    size_bytes=32,
+                    alignment=16,
+                    topology=HostPoolTopology(tp_rank=0, tp_size=1),
+                )
+                view = pool.allocate_tensors([8], alignment=8)[0] if retain_view else None
 
-        with (
-            patch.object(
-                host_pool_module,
-                "allocate_mooncake_host_region",
-                return_value=region,
-            ),
-            self.assertRaisesRegex(TypeError, "int8 byte tensor"),
-        ):
-            MooncakeHostPool.allocate(
-                size_bytes=8,
-                alignment=8,
-                topology=HostPoolTopology(tp_rank=0, tp_size=1),
-            )
+                pool.close()
+                pool.close()
+                self.assertIsNone(pool.region.handle)
+                released.assert_not_called()
+                with self.assertRaisesRegex(RuntimeError, "closed"):
+                    pool.allocate_tensors([1], alignment=1)
 
-        release.assert_called_once_with("segment")
+                # The closed pool still owns its root view. Manager.close()
+                # drops the allocator; any borrowed views must stay usable.
+                del pool
+                if view is not None:
+                    released.assert_not_called()
+                    self.assertEqual(view.tolist(), list(range(8)))
+                view = None
+
+                self.assertIsNone(segments[0]())
+                released.assert_called_once_with()
+
+    def test_factory_failures_drop_the_segment(self):
+        for failure in ("tensor", "device", "constructor"):
+            with self.subTest(failure=failure), _tracked_segment_factory(failure) as (released, segments):
+                error_type = TypeError if failure == "constructor" else RuntimeError
+                message = {
+                    "tensor": "tensor construction failed",
+                    "device": "did not expose an NPU tensor",
+                    "constructor": "int8 byte tensor",
+                }[failure]
+                with self.assertRaisesRegex(error_type, message):
+                    MooncakeHostPool.allocate(
+                        size_bytes=32,
+                        alignment=16,
+                        topology=HostPoolTopology(tp_rank=0, tp_size=1),
+                    )
+
+                self.assertIsNone(segments[0]())
+                released.assert_called_once_with()
 
 
 if __name__ == "__main__":

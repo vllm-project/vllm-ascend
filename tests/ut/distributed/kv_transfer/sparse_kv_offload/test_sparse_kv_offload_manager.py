@@ -651,28 +651,68 @@ class TestSparseKVOffloadMemoryPlanning(unittest.TestCase):
         manager = object.__new__(SparseKVOffloadManager)
         allocator = MagicMock()
         manager._host_kv_allocator = allocator
+        manager._host_allocation_prepared = True
 
-        manager.close()
-        manager.close()
+        with patch.object(manager_module, "_SPARSE_KV_OFFLOAD_MANAGER", manager):
+            manager.close()
+            manager.close()
 
-        allocator.close.assert_called_once_with()
-        self.assertIsNone(manager._host_kv_allocator)
+            allocator.close.assert_called_once_with()
+            self.assertIsNone(manager._host_kv_allocator)
+            self.assertFalse(manager._host_allocation_prepared)
+            self.assertIsNone(manager_module._SPARSE_KV_OFFLOAD_MANAGER)
 
     def test_manager_close_retains_host_allocator_when_close_fails(self):
         manager = object.__new__(SparseKVOffloadManager)
         allocator = MagicMock()
         allocator.close.side_effect = [RuntimeError("close failed"), None]
         manager._host_kv_allocator = allocator
+        manager._host_allocation_prepared = True
 
-        with self.assertRaisesRegex(RuntimeError, "close failed"):
+        with patch.object(manager_module, "_SPARSE_KV_OFFLOAD_MANAGER", manager):
+            with self.assertRaisesRegex(RuntimeError, "close failed"):
+                manager.close()
+
+            self.assertIs(manager._host_kv_allocator, allocator)
+            self.assertTrue(manager._host_allocation_prepared)
+            self.assertIs(manager_module._SPARSE_KV_OFFLOAD_MANAGER, manager)
+
             manager.close()
 
-        self.assertIs(manager._host_kv_allocator, allocator)
+            self.assertIsNone(manager._host_kv_allocator)
+            self.assertFalse(manager._host_allocation_prepared)
+            self.assertIsNone(manager_module._SPARSE_KV_OFFLOAD_MANAGER)
+            self.assertEqual(allocator.close.call_count, 2)
 
-        manager.close()
+    def test_manager_reinit_uses_new_configs_and_ignores_old_close(self):
+        first_inputs = _make_manager_init_inputs()
+        second_inputs = _make_manager_init_inputs()
+        second_inputs[0].model_config.max_model_len = 256
+        second_inputs[1].num_blocks = 400
+        first_manager = object.__new__(SparseKVOffloadManager)
+        second_manager = object.__new__(SparseKVOffloadManager)
+        for manager in (first_manager, second_manager):
+            manager._host_kv_allocator = MagicMock()
+            manager._host_allocation_prepared = True
 
-        self.assertIsNone(manager._host_kv_allocator)
-        self.assertEqual(allocator.close.call_count, 2)
+        with (
+            patch.object(manager_module, "_SPARSE_KV_OFFLOAD_MANAGER", None),
+            patch.object(manager_module, "get_ascend_device_type", return_value=AscendDeviceType.A3),
+            patch.object(
+                manager_module, "SparseKVOffloadManager", side_effect=[first_manager, second_manager]
+            ) as constructor,
+        ):
+            self.assertIs(manager_module.init_sparse_kv_offload_manager(*first_inputs), first_manager)
+            self.assertIs(manager_module.init_sparse_kv_offload_manager(*first_inputs), first_manager)
+            first_manager.close()
+            self.assertIsNone(manager_module._SPARSE_KV_OFFLOAD_MANAGER)
+
+            self.assertIs(manager_module.init_sparse_kv_offload_manager(*second_inputs), second_manager)
+            self.assertEqual([entry.args for entry in constructor.call_args_list], [first_inputs, second_inputs])
+
+            first_manager.close()
+            self.assertIs(manager_module.get_sparse_kv_offload_manager(), second_manager)
+            self.assertTrue(second_manager._host_allocation_prepared)
 
 
 if __name__ == "__main__":
@@ -1909,39 +1949,63 @@ class TestHostBackendSelection(unittest.TestCase):
         self.assertIsNone(manager._host_kv_allocator)
 
     def test_prepare_is_idempotent_across_backends(self):
-        # mooncake
-        manager = object.__new__(SparseKVOffloadManager)
-        manager.host_backend = "mooncake"
-        manager._host_allocation_prepared = False
-        manager._host_kv_allocator = None
-        manager.host_pool_size_bytes = 4096
-        manager.tp_rank = 0
-        manager.tp_size = 1
-        manager.tp_group = MagicMock()
-        with patch.object(manager_module.MooncakeHostPool, "allocate", return_value=MagicMock()) as allocate_pool:
-            manager.prepare_host_kv_allocation(device_id=0, dp_rank=0)
-            manager.prepare_host_kv_allocation(device_id=0, dp_rank=0)
-        allocate_pool.assert_called_once()
+        for backend in ("mooncake", "memfabric"):
+            with self.subTest(backend=backend):
+                manager = object.__new__(SparseKVOffloadManager)
+                manager.host_backend = backend
+                manager.sparse_kv_offload_config = SimpleNamespace(store_port_base=8500)
+                manager._host_allocation_prepared = False
+                manager._host_kv_allocator = None
+                manager.host_pool_size_bytes = 4096
+                manager.tp_rank = 0
+                manager.tp_size = 1
+                manager.tp_group = MagicMock()
+                first_allocator, second_allocator = MagicMock(), MagicMock()
+                first_allocator.allocate_tensors.return_value = [torch.tensor([1], dtype=torch.int8)]
+                second_allocator.allocate_tensors.return_value = [torch.tensor([2], dtype=torch.int8)]
+                offload_backend = SimpleNamespace(
+                    OffloadConfig=lambda: SimpleNamespace(),
+                    Scene=SimpleNamespace(SHARED="shared"),
+                    initialize=MagicMock(return_value=0),
+                )
+                with (
+                    patch.object(
+                        manager_module.MooncakeHostPool,
+                        "allocate",
+                        side_effect=[first_allocator, second_allocator],
+                    ) as allocate_pool,
+                    patch.object(
+                        manager_module,
+                        "MemFabricHostKVAllocator",
+                        side_effect=[first_allocator, second_allocator],
+                    ) as allocate_memfabric,
+                    patch.object(manager_module, "offload", offload_backend, create=True),
+                ):
+                    factory = allocate_pool if backend == "mooncake" else allocate_memfabric
+                    manager.prepare_host_kv_allocation(device_id=0, dp_rank=0)
+                    manager.prepare_host_kv_allocation(device_id=0, dp_rank=0)
+                    factory.assert_called_once()
+                    first_tensor = manager.allocate_host_kv_tensors([1], 1)[0]
+                    assert first_tensor is not None
+                    self.assertEqual(first_tensor.tolist(), [1])
 
-        # memfabric
-        manager = object.__new__(SparseKVOffloadManager)
-        manager.host_backend = "memfabric"
-        manager.sparse_kv_offload_config = SimpleNamespace(store_port_base=8500)
-        manager._host_allocation_prepared = False
-        manager._host_kv_allocator = None
-        manager.host_pool_size_bytes = 4096
-        manager.tp_rank = 0
-        manager.tp_size = 1
-        manager.tp_group = MagicMock()
-        offload_backend = SimpleNamespace(
-            OffloadConfig=lambda: SimpleNamespace(),
-            Scene=SimpleNamespace(SHARED="shared"),
-            initialize=MagicMock(return_value=0),
-        )
-        with patch.object(manager_module, "offload", offload_backend, create=True):
-            manager.prepare_host_kv_allocation(device_id=0, dp_rank=0)
-            manager.prepare_host_kv_allocation(device_id=0, dp_rank=0)
-        offload_backend.initialize.assert_called_once()
+                    manager.close()
+                    self.assertFalse(manager._host_allocation_prepared)
+                    self.assertIsNone(manager._host_kv_allocator)
+
+                    manager.prepare_host_kv_allocation(device_id=0, dp_rank=0)
+                    self.assertTrue(manager._host_allocation_prepared)
+                    second_tensor = manager.allocate_host_kv_tensors([1], 1)[0]
+                    assert second_tensor is not None
+                    self.assertEqual(second_tensor.tolist(), [2])
+                    self.assertEqual(factory.call_count, 2)
+                    first_allocator.close.assert_called_once_with()
+                    if backend == "mooncake":
+                        allocate_memfabric.assert_not_called()
+                        offload_backend.initialize.assert_not_called()
+                    else:
+                        allocate_pool.assert_not_called()
+                        self.assertEqual(offload_backend.initialize.call_count, 2)
 
     def test_prepare_rejects_unknown_host_backend(self):
         manager = object.__new__(SparseKVOffloadManager)

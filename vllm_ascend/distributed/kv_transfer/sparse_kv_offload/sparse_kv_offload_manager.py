@@ -710,11 +710,15 @@ class SparseKVOffloadManager:
         return allocator.allocate_tensors(sizes, alignment)
 
     def close(self) -> None:
-        """Release backend-owned Host KV resources."""
+        """Release Host allocator ownership and detach the current singleton."""
+        global _SPARSE_KV_OFFLOAD_MANAGER
         allocator = self._host_kv_allocator
         if allocator is not None:
             allocator.close()
             self._host_kv_allocator = None
+        self._host_allocation_prepared = False
+        if _SPARSE_KV_OFFLOAD_MANAGER is self:
+            _SPARSE_KV_OFFLOAD_MANAGER = None
 
     def _warmup_external_lru_planner_threads(self) -> int:
         if not (self.use_fused_overlap and self.tp_rank == 0):
@@ -2322,7 +2326,7 @@ def init_sparse_kv_offload_manager(
     vllm_config: VllmConfig,
     kv_cache_config: KVCacheConfig,
     sparse_kv_offload_config: SparseKVOffloadConfig,
-):
+) -> SparseKVOffloadManager:
     global _SPARSE_KV_OFFLOAD_MANAGER
     if _SPARSE_KV_OFFLOAD_MANAGER is None:
         if get_ascend_device_type() != AscendDeviceType.A3:
