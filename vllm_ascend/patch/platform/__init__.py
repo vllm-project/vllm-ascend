@@ -26,6 +26,7 @@ from vllm_ascend.utils import vllm_version_is
 
 # These patches operate on the old spec-based planning and scheduler APIs.
 if vllm_version_is("0.34.0"):
+    import vllm_ascend.patch.platform.patch_kv_cache_layout  # noqa
     import vllm_ascend.patch.platform.patch_mamba_block_aligned_split  # noqa
 
 if get_current_hardware_profile().supports(HardwareCapability.STANDARD_MAMBA_PATCH):

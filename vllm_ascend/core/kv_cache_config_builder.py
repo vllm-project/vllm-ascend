@@ -367,7 +367,7 @@ def _annotate_dspark_groups(groups, layer_configs):
 
 def _get_native_replicated_draft_pools(groups):
     """Reserve a disjoint backing region for each replicated dense draft group."""
-    if not any(issubclass(group.manager_cls, MambaManager) for group in groups):
+    if not any(group.layer_names and issubclass(group.manager_cls, MambaManager) for group in groups):
         return None
     target_groups = []
     draft_pools = []
@@ -394,17 +394,16 @@ def _get_replicated_draft_pools(
     target_groups = []
     draft_pools = []
     for group in groups:
-        spec = group.kv_cache_spec
-        specs = spec.kv_cache_specs.values() if isinstance(spec, UniformTypeKVCacheSpecs) else (spec,)
+        specs = tuple(get_group_layer_layouts(group).values())
         has_mamba |= any(isinstance(layout, (MambaSpec, LegacyMambaSpec)) for layout in specs)
-        if all(
+        if specs and all(
             isinstance(s, FullAttentionSpec) and not isinstance(s, MLAAttentionSpec) and not s.dcp_sharded
             for s in specs
         ):
             draft_pools.append([group])
         else:
             target_groups.append(group)
-    if has_mamba and target_groups and draft_pools:
+    if has_mamba and draft_pools and any(group.layer_names for group in target_groups):
         return [target_groups, *draft_pools]
     return None
 
