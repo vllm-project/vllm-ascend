@@ -51,9 +51,15 @@ class AscendGroupedTopKRouter(AscendEplbRouter):
     def _renormalize_topk_weights(
         self,
         topk_weights: torch.Tensor,
+        *,
+        guard_zero: bool = False,
     ):
         if self.renormalize:
-            topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True)
+            weight_sum = topk_weights.sum(dim=-1, keepdim=True)
+            if guard_zero:
+                # A bias can select only underflowed scores. Preserve tiny nonzero sums.
+                weight_sum = weight_sum.masked_fill(weight_sum == 0, 1.0)
+            topk_weights = topk_weights / weight_sum
         return topk_weights
 
     def _native_grouped_topk(
@@ -85,10 +91,13 @@ class AscendGroupedTopKRouter(AscendEplbRouter):
         *,
         input_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        bias = self.e_score_correction_bias
+        biased_sigmoid = not self.use_grouped_topk and self.scoring_func == "sigmoid" and bias is not None
         if self.scoring_func == "softmax":
             topk_weights = router_logits.softmax(dim=-1)
         elif self.scoring_func == "sigmoid":
-            topk_weights = router_logits.sigmoid()
+            # Casting after sigmoid cannot recover scores that rounded to the same value.
+            topk_weights = (router_logits.float() if biased_sigmoid else router_logits).sigmoid()
         elif self.scoring_func == "sqrtsoftplus":
             topk_weights = F.softplus(router_logits).sqrt()
         else:
@@ -115,19 +124,20 @@ class AscendGroupedTopKRouter(AscendEplbRouter):
             topk_weights = self._renormalize_topk_weights(topk_weights)
             return topk_weights * self.routed_scaling_factor, topk_ids
 
-        if self.e_score_correction_bias is not None:
+        if bias is not None:
             # Use biased scores only to select expert IDs and gather weights
             # from the original unbiased scores, matching the grouped path.
-            original_weights = topk_weights
-            scores_for_choice = topk_weights + self.e_score_correction_bias
+            scores_for_choice = topk_weights + bias
             topk_ids = torch.topk(scores_for_choice.to(torch.float32), k=self.top_k, dim=-1)[1]
-            topk_weights = original_weights.gather(1, topk_ids)
+            topk_weights = topk_weights.gather(1, topk_ids)
         else:
             topk_weights, topk_ids = topk_weights.topk(self.top_k, dim=-1)
 
         # Required by npu_moe_init_routing
         topk_ids = topk_ids.to(torch.int32)
-        topk_weights = self._renormalize_topk_weights(topk_weights)
+        topk_weights = self._renormalize_topk_weights(topk_weights, guard_zero=biased_sigmoid)
         topk_weights = topk_weights * self.routed_scaling_factor
+        if biased_sigmoid:
+            topk_weights = topk_weights.to(torch.result_type(router_logits, bias))
 
         return topk_weights, topk_ids

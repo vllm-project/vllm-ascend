@@ -1,0 +1,8 @@
+pr: 23119
+entries:
+  - category: bugfix
+    text: >-
+      Fixed incorrect expert selection from low-precision rounding in
+      non-grouped sigmoid MoE fallback routing with expert correction bias.
+      All-zero routing weights now remain zero instead of producing NaNs
+      during renormalization.
