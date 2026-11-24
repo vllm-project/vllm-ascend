@@ -41,6 +41,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `ascend_compilation_config`         | dict | `{}`    | Configuration options for Ascend compilation                                                              |
 | `ascend_warmup_config`              | dict | `{}`    | Configuration options for startup warmup that overlaps weight loading                                     |
 | `sparse_kv_offload_config` | dict | `{}` (offload disabled) | Sparse Decode KV offload. Enable only on D; 950 DT&950PR products are not supported. See [Mooncake V2 with SFA KV Offload](../feature_guide/mooncake_sfa_v2.md#sparse-kv-offload-settings) for the Mooncake configuration and parameter defaults. |
+| `npu_profiler_config`               | dict | `{}`    | Native NPU profiler startup defaults: `with_stack` and `experimental_config` (`profiler_level`, `mstx`). These fields have no equivalents in upstream `ProfilerConfig`. See [Service Profiling Guide](../../developer_guide/performance_and_debug/service_profiling_guide.md). |
 | `eplb_config`                       | dict | `{}`    | Ascend extensions for upstream EPLB. See [Expert Parallelism Load Balancer](../feature_guide/expert_parallelism_load_balancer.md). |
 | `scheduler_config`                  | dict | `{}`    | Configuration options for Ascend scheduler extensions, including balance scheduling, recompute scheduling, DyntraLB, ShortRequestFirst, and dynamic chunked pipeline parallel. |
 | `refresh`                           | bool | `False` | Whether to refresh global Ascend configuration content. This is usually used by rlhf or UT/E2E test case. |
@@ -220,6 +221,23 @@ Membership is fixed for the pool lifetime. Contributors and the coordinator
 must remain alive while consumers use the pool. Independent rejoining and
 elastic P/D scaling are unsupported; a failed member requires coordinated
 pool reinitialization. Use a new store URL when overlapping deployments.
+
+**npu_profiler_config**
+
+These defaults supplement `--profiler-config`; they do not enable profiling by
+themselves. They are validated as typed configuration, and unknown fields are
+rejected. Session `profiler_kwargs` override the startup values for one capture
+only; subsequent captures start from the same startup defaults.
+
+| Name | Type | Default | Description |
+| ---- | ---- | ------- | ----------- |
+| `with_stack` | bool | `false` | Native NPU stack collection. The existing `--profiler-config.torch_profiler_with_stack` continues to control NPU `with_modules`. |
+| `experimental_config.profiler_level` | str | `"Level1"` | One of `Level0`, `Level1`, `Level2`, `Level_none`. `Level_none` requires `mstx=true`. |
+| `experimental_config.mstx` | bool | `false` | Collect existing MSTX markers. |
+
+```bash
+--additional-config '{"npu_profiler_config":{"with_stack":false,"experimental_config":{"profiler_level":"Level2","mstx":true}}}'
+```
 
 <span id="runtime_guard"></span>**runtime_guard**
 
