@@ -191,10 +191,8 @@ def validate_vq2a8_config(config) -> dict:
         extra = config.additional_config or {}
         if extra.get("ascend_compilation_config", {}).get("enable_npugraph_ex", True):
             raise ValueError("GS32 full_graph requires enable_npugraph_ex=false.")
-    if any(getattr(config, name, None) is not None for name in ("lora_config", "kv_transfer_config")):
-        raise ValueError("VQ2A8 does not yet support LoRA or KV transfer.")
-    if getattr(config.scheduler_config, "async_scheduling", False):
-        raise ValueError("VQ2A8 currently requires synchronous scheduling.")
+    if getattr(config, "lora_config", None) is not None:
+        raise ValueError("VQ2A8 does not yet support LoRA.")
     dsa_overlap = additional.get("multistream_dsv4_dsa_overlap")
     if type(dsa_overlap) is not bool:
         # Ascend's general default is true, including eager execution. Require

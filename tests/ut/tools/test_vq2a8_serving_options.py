@@ -24,6 +24,8 @@ def server_assets(tmp_path):
 
 def test_defaults_preserve_disabled_prefix_cache_and_statistics(server_assets):
     command = serve.build_command(serve.parse_args(server_assets))
+    assert "--no-async-scheduling" in command
+    assert "--async-scheduling" not in command
     assert "--no-enable-prefix-caching" in command
     assert "--enable-prefix-caching" not in command
     assert "--disable-log-stats" in command
@@ -133,11 +135,16 @@ def test_launcher_rejects_unexposed_kv_block_sizes(server_assets, block_size):
     assert error.value.code == 2
 
 
-@pytest.mark.parametrize("explicit_capacity,dsa_overlap", [(False, False), (False, True), (True, False)])
+@pytest.mark.parametrize(
+    "explicit_capacity,dsa_overlap,async_scheduling",
+    [(False, False, False), (False, True, False), (True, False, True)],
+)
 def test_runtime_record_preserves_resolved_serving_capacity(
-    server_assets, tmp_path, monkeypatch, explicit_capacity, dsa_overlap
+    server_assets, tmp_path, monkeypatch, explicit_capacity, dsa_overlap, async_scheduling
 ):
     arguments = server_assets + ["--runtime-record", str(tmp_path / "service-runtime.json")]
+    if async_scheduling:
+        arguments.append("--async-scheduling")
     if dsa_overlap:
         arguments.append("--dsa-overlap")
     if explicit_capacity:
@@ -168,6 +175,7 @@ def test_runtime_record_preserves_resolved_serving_capacity(
     bridge = {"abi_version": 4}
     record = serve.runtime_record(args, bridge, command)
     assert record["serving_config"] == {
+        "async_scheduling": async_scheduling,
         "multistream_dsv4_dsa_overlap": dsa_overlap,
         "max_model_len": 263168 if explicit_capacity else 128,
         "max_num_seqs": 16 if explicit_capacity else 1,

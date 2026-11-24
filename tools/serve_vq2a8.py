@@ -35,6 +35,12 @@ def parse_args(argv=None):
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--enforce-eager", action="store_true", help="Run the same full FFN without decode graphs")
     parser.add_argument(
+        "--async-scheduling",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Enable asynchronous scheduling; default is synchronous scheduling",
+    )
+    parser.add_argument(
         "--dsa-overlap",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -304,7 +310,7 @@ def build_command(args):
         "--enforce-eager",
         "--compilation-config",
         json.dumps({"mode": 0, "cudagraph_mode": "NONE"}),
-        "--no-async-scheduling",
+        "--async-scheduling" if args.async_scheduling else "--no-async-scheduling",
         "--enable-prefix-caching" if args.enable_prefix_caching else "--no-enable-prefix-caching",
         "--enable-chunked-prefill" if chunked_prefill else "--no-enable-chunked-prefill",
         "--max-num-seqs",
@@ -409,6 +415,7 @@ def runtime_record(args, artifacts, command):
     tp_size = int(value("--tensor-parallel-size"))
     dp_size = int(value("--data-parallel-size"))
     serving_config = {
+        "async_scheduling": "--async-scheduling" in command,
         "multistream_dsv4_dsa_overlap": args.dsa_overlap,
         "max_model_len": int(value("--max-model-len")),
         "max_num_seqs": int(value("--max-num-seqs")),
