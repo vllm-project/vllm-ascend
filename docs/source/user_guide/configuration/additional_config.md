@@ -77,6 +77,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `combine_quant_mode`                | int  | `0`     | Controls communication quantization for the MC2 combine operation. The default (`0`) lets the runtime select the mode. Set `2`, `3`, or `4` to override the `comm_quant_mode` argument to `torch_npu.npu_moe_distribute_combine_v2`. |
 | `expert_offload_config` | dict | `{}` | Single-device MoE expert offload and optional lossy DSpark expert-pool routing. See <a href="#expert_offload_config">expert_offload_config</a>. |
 | `npu_op_timeout_seconds`            | int  | `60`    | NPU operator execution timeout in seconds. Must be at least `1`. Derives `HCCL_EXEC_TIMEOUT=T` and `HCCL_EVENT_TIMEOUT=T+1`; only applies with `--enable-fault-tolerance`. See the [HCCL_EVENT_TIMEOUT reference](https://www.hiascend.com/document/detail/zh/Pytorch/latest/apiref/ENV/docs/zh/api/environment_variable/collective_communication/HCCL_EVENT_TIMEOUT.md). |
+| `kda_internal_prefill_checkpoints`  | bool | `False` | Experimental opt-in for KDA internal prefill checkpoints during prefix caching (with `mamba_cache_mode="align"` on vLLM v0.34.0). Switches checkpoint-bearing KDA prefills from AscendC to the Triton recurrence (`STORE_CHECKPOINT=True`). |
 
 The details of each configuration option are as follows:
 
@@ -431,6 +432,16 @@ Omitting `quant_dtype` selects MXFP8 on 950DT Products:
     }
 }
 ```
+
+## KDA internal prefill checkpoints
+
+Enable with `--additional-config '{"kda_internal_prefill_checkpoints": true}'` (default `False`).
+Requires prefix caching (with `--mamba-cache-mode align` on vLLM v0.34.0), `prefill_context_parallel_size=1`, `use_ubatching=False`,
+`head_dim <= 256`, `conv_size >= 2`, `local_num_heads > 0`, and Mamba prefill checkpoint support;
+KV transfer, RecoverSSM (`use_replayssm`/`use_kda_recoverssm`), and legacy EAGLE block dropping without lookahead hashes stay on existing scheduling.
+When opted in, checkpoint-bearing prefills run `chunk_kda_with_fused_gate` (`STORE_CHECKPOINT=True`),
+round exported checkpoints to `state_dtypes[1]`, and reserve a shared `[max_num_seqs, local_num_heads, head_dim, head_dim]`
+simultaneous workspace buffer via `WorkspaceManager.get_simultaneous`.
 
 ## GDN internal prefill checkpoints
 

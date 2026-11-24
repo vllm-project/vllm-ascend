@@ -14,6 +14,9 @@ from vllm.triton_utils import tl, triton
 
 from .utils import FLA_CHUNK_SIZE, prepare_chunk_indices, prepare_chunk_offsets
 
+_SUPPORTED_INDEX_DTYPES = (torch.int32, torch.int64)
+_SUPPORTED_CHECKPOINT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+
 # KDA-specific h-state backend. It uses [V, K] state layout and vector gate
 # semantics, so it is exposed through a distinct entry point.
 
@@ -98,15 +101,14 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64_kda(
     stride_h = H * V * K
     stride_k = Hg * K
     stride_w = H * K
+    i_nh_64 = i_nh.to(tl.int64)
     if USE_INITIAL_STATE:
-        h0 = h0 + i_nh * V * K
+        h0 = h0 + i_nh_64 * V * K
     if STORE_FINAL_STATE:
-        ht = ht + i_nh * V * K
+        ht = ht + i_nh_64 * V * K
     if STORE_CHECKPOINT:
-        checkpoint_offset = tl.load(checkpoint_offsets + i_n).to(tl.int32)
-        valid_checkpoint = (checkpoint_offset > 0) & (checkpoint_offset % BT == 0) & (checkpoint_offset < T)
-        checkpoint_chunk = tl.where(valid_checkpoint, checkpoint_offset // BT, -1)
-        checkpoint_state += i_nh.to(tl.int64) * V * K
+        hc = checkpoint_state + i_nh_64 * V * K
+        checkpoint_offset = tl.load(checkpoint_offsets + i_n).to(tl.int64)
 
     # load initial state
     if USE_INITIAL_STATE:
@@ -124,6 +126,30 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64_kda(
 
     # main recurrence
     for i_t in range(NT):
+        if STORE_CHECKPOINT:
+            if checkpoint_offset > 0 and i_t.to(tl.int64) * BT == checkpoint_offset:
+                # Round through the checkpoint buffer dtype so cold execution
+                # and warm prefix-cache resume share identical state values.
+                p_hc1 = tl.make_block_ptr(hc, (V, K), (K, 1), (i_v * BV, 0), (BV, 64), (1, 0))
+                b_h1_ckpt = b_h1.to(p_hc1.dtype.element_ty)
+                tl.store(p_hc1, b_h1_ckpt, boundary_check=(0, 1))
+                b_h1 = b_h1_ckpt.to(tl.float32)
+                if K > 64:
+                    p_hc2 = tl.make_block_ptr(hc, (V, K), (K, 1), (i_v * BV, 64), (BV, 64), (1, 0))
+                    b_h2_ckpt = b_h2.to(p_hc2.dtype.element_ty)
+                    tl.store(p_hc2, b_h2_ckpt, boundary_check=(0, 1))
+                    b_h2 = b_h2_ckpt.to(tl.float32)
+                if K > 128:
+                    p_hc3 = tl.make_block_ptr(hc, (V, K), (K, 1), (i_v * BV, 128), (BV, 64), (1, 0))
+                    b_h3_ckpt = b_h3.to(p_hc3.dtype.element_ty)
+                    tl.store(p_hc3, b_h3_ckpt, boundary_check=(0, 1))
+                    b_h3 = b_h3_ckpt.to(tl.float32)
+                if K > 192:
+                    p_hc4 = tl.make_block_ptr(hc, (V, K), (K, 1), (i_v * BV, 192), (BV, 64), (1, 0))
+                    b_h4_ckpt = b_h4.to(p_hc4.dtype.element_ty)
+                    tl.store(p_hc4, b_h4_ckpt, boundary_check=(0, 1))
+                    b_h4 = b_h4_ckpt.to(tl.float32)
+
         p_h1 = tl.make_block_ptr(
             h + i_t.to(tl.int64) * stride_h,
             (V, K),
@@ -163,21 +189,6 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64_kda(
                 (1, 0),
             )
             tl.store(p_h4, b_h4.to(p_h4.dtype.element_ty), boundary_check=(0, 1))
-
-        if STORE_CHECKPOINT:
-            if i_t == checkpoint_chunk:
-                # Export the state entering this chunk directly from the FP32 accumulator.
-                p_checkpoint = tl.make_block_ptr(checkpoint_state, (V, K), (K, 1), (i_v * BV, 0), (BV, 64), (1, 0))
-                tl.store(p_checkpoint, b_h1.to(p_checkpoint.dtype.element_ty), boundary_check=(0, 1))
-                if K > 64:
-                    p_checkpoint = tl.advance(p_checkpoint, (0, 64))
-                    tl.store(p_checkpoint, b_h2.to(p_checkpoint.dtype.element_ty), boundary_check=(0, 1))
-                if K > 128:
-                    p_checkpoint = tl.advance(p_checkpoint, (0, 64))
-                    tl.store(p_checkpoint, b_h3.to(p_checkpoint.dtype.element_ty), boundary_check=(0, 1))
-                if K > 192:
-                    p_checkpoint = tl.advance(p_checkpoint, (0, 64))
-                    tl.store(p_checkpoint, b_h4.to(p_checkpoint.dtype.element_ty), boundary_check=(0, 1))
 
         m_t = (i_t.to(tl.int64) * BT + tl.arange(0, BT)) < T
 
@@ -309,6 +320,17 @@ def chunk_gated_delta_rule_fwd_h_kda(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     # This kernel is slightly different from fla to support Q/K with different head numbers.
     # In fla, Q/K always have the same head number, so Hg is always equal to H.
+    if k.device.type != "npu":
+        raise ValueError(f"k must be on an NPU device, got {k.device}.")
+    if w.device != k.device or u.device != k.device:
+        raise ValueError(f"w and u must be on the same device as k ({k.device}), got w={w.device}, u={u.device}.")
+    if cu_seqlens is not None:
+        if cu_seqlens.device != k.device:
+            raise ValueError(f"cu_seqlens must be on {k.device}, got {cu_seqlens.device}.")
+        if cu_seqlens.dtype not in _SUPPORTED_INDEX_DTYPES:
+            raise ValueError(f"cu_seqlens must have int32 or int64 dtype, got {cu_seqlens.dtype}.")
+        cu_seqlens = cu_seqlens.contiguous()
+
     B, T, Hg, K, V = *k.shape, u.shape[-1]
     H = u.shape[-2]
     BT = chunk_size
@@ -323,10 +345,28 @@ def chunk_gated_delta_rule_fwd_h_kda(
         if chunk_offsets is None:
             chunk_offsets = prepare_chunk_offsets(cu_seqlens, BT)
     assert K <= 256, "current kernel does not support head dimension larger than 256."
+    if (checkpoint_state is None) != (checkpoint_offsets is None):
+        raise ValueError("checkpoint_state and checkpoint_offsets must be provided together.")
     if checkpoint_state is not None:
         assert checkpoint_offsets is not None
-        assert checkpoint_state.shape == (N, H, V, K) and checkpoint_state.is_contiguous()
-        assert checkpoint_offsets.shape == (N,) and checkpoint_offsets.is_contiguous()
+        if checkpoint_state.device != k.device:
+            raise ValueError(f"checkpoint_state must be on {k.device}, got {checkpoint_state.device}.")
+        if checkpoint_offsets.device != k.device:
+            raise ValueError(f"checkpoint_offsets must be on {k.device}, got {checkpoint_offsets.device}.")
+        if checkpoint_state.dtype not in _SUPPORTED_CHECKPOINT_DTYPES:
+            raise ValueError(
+                f"checkpoint_state must have float16, bfloat16, or float32 dtype, got {checkpoint_state.dtype}."
+            )
+        if checkpoint_offsets.dtype not in _SUPPORTED_INDEX_DTYPES:
+            raise ValueError(f"checkpoint_offsets must have int32 or int64 dtype, got {checkpoint_offsets.dtype}.")
+        expected_shape = (N, H, V, K)
+        if tuple(checkpoint_state.shape) != expected_shape:
+            raise ValueError(f"checkpoint_state must have shape {expected_shape}, got {tuple(checkpoint_state.shape)}.")
+        if not checkpoint_state.is_contiguous():
+            raise ValueError("checkpoint_state must be contiguous.")
+        checkpoint_offsets = checkpoint_offsets.contiguous()
+        if tuple(checkpoint_offsets.shape) != (N,):
+            raise ValueError(f"checkpoint_offsets must have shape {(N,)}, got {tuple(checkpoint_offsets.shape)}.")
 
     h = k.new_empty(B, NT, H, V, K)
     final_state = k.new_empty(N, H, V, K, dtype=torch.float32) if output_final_state else None

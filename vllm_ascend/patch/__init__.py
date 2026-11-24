@@ -1543,3 +1543,34 @@
 #       Remove the verifier override once native Kimi defaults dispatch through
 #       the platform's attention/cache configuration interface.
 #
+
+# ** File: worker/patch_kda_checkpoint.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm.models.kimi_k3.nvidia.ops.third_party.kda.chunk_kda_with_fused_gate`
+#      `vllm.model_executor.layers.mamba.gdn.kimi_gdn_linear_attn.KimiGatedDeltaNetAttention`
+#      `vllm.model_executor.models.bailing_moe_v3.BailingMoeV3KimiDeltaAttention`
+#    Why:
+#       KimiGatedDeltaNetAttention imports `chunk_kda_with_fused_gate` from
+#       the NVIDIA KDA module instead of the Ascend Triton kernel, and on
+#       vLLM main both KimiGatedDeltaNetAttention and BailingMoeV3KimiDeltaAttention
+#       unconditionally advertise Triton checkpoints regardless of Ascend's
+#       `kda_internal_prefill_checkpoints` opt-in, config exclusions, or
+#       compacted GDN metadata rows. vLLM v0.34.0 also lacks Triton KDA
+#       checkpoint export on KimiGatedDeltaNetAttention and must clear stale
+#       MambaSpec checkpoint fields when checkpointing is opted out.
+#    How:
+#       Under `HAS_TRITON` in `vllm_ascend/patch/worker/__init__.py`, bind
+#       `chunk_kda_with_fused_gate` to a ContextVar-scoped Ascend Triton
+#       dispatch wrapper and wrap `KimiGatedDeltaNetAttention` (`__init__`,
+#       alignment getters, v0.34.0 `get_kv_cache_spec`, and `_forward` inside
+#       `@eager_break_during_capture`, masking upstream's checkpoint export on
+#       vLLM main to avoid duplicate unaligned exports) via `ops/kda_checkpoint.py`.
+#       On vLLM main (`not vllm_version_is("0.34.0")`), disable unowned
+#       checkpoint advertisement on `BailingMoeV3KimiDeltaAttention`.
+#    Related PR (if no, explain why):
+#       No upstream PR cited; enforces Ascend opt-in, kernel routing, and
+#       compacted checkpoint alignment on both vLLM v0.34.0 and vLLM main.
+#    Future Plan:
+#       Remove once upstream KDA layers dispatch through Ascend Triton ops and
+#       honor Ascend's checkpoint capability and row-alignment contract natively.
+#
