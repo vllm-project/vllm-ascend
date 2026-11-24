@@ -199,6 +199,28 @@ def _impl(role):
     return impl
 
 
+def test_fused_indexer_prologue_slices_query_and_scale_together():
+    partition = IndexerRowPartition((2, 2), 1)
+    metadata = SimpleNamespace(indexer=SimpleNamespace(cache=SimpleNamespace(indexer_partition=partition)))
+    inputs = [torch.arange(4).view(4, 1) + offset for offset in (0, 10, 20, 30, 40)]
+    query, scale, weights = (torch.empty(2, 1) for _ in range(3))
+
+    def project_fused(*args):
+        assert len(args) == len(inputs)
+        for actual, full in zip(args, inputs):
+            assert torch.equal(actual, full[partition.rows])
+        return query, scale, weights
+
+    indexer = SimpleNamespace(fused_prologue_qw=object(), project_fused=project_fused)
+    attn = SimpleNamespace(indexer=indexer)
+    impl = _impl(SimpleNamespace(has_long_context=True, is_index_source=True))
+    hidden, quantized_qr, qr_scale, cos, sin = inputs
+    prepared = impl._prepare_indexer_inputs(attn, hidden, (quantized_qr, qr_scale), cos, sin, metadata)
+    assert prepared.query is prepared.quantized_query is query
+    assert prepared.query_scale is scale
+    assert prepared.weights is weights
+
+
 def _attn(selected):
     shared = SimpleNamespace(
         topk_indices=torch.full((TOKENS, TOPK), 7, dtype=torch.int32),
