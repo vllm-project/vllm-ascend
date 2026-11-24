@@ -99,6 +99,13 @@ def register_connector():
         "MooncakeSFACompatibleConnector",
     )
 
+    # MultiConnector reconstructs transfer statistics by the selected class name.
+    KVConnectorFactory.register_connector(
+        "MooncakeDsaConnector",
+        "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_dsa",
+        "MooncakeDsaConnector",
+    )
+
     # vLLM #61974 registers its own pull connector. Ascend routes this name through the SFA adapter.
     KVConnectorFactory._registry.pop("MooncakePullConnector", None)
     KVConnectorFactory.register_connector(
