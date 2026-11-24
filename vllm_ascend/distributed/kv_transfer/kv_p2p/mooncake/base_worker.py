@@ -55,6 +55,7 @@ from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import (
     global_te,
 )
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
+    RegisterRegions,
     get_transfer_timeout_value,
     inject_qos,
     tensor_storage_key,
@@ -392,6 +393,10 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         """Register the memory ranges collected for KV transfer."""
         global_te.register_buffer(ptrs, lengths)
 
+    def _collect_register_regions(self, kv_caches: dict[str, torch.Tensor | list[torch.Tensor]]) -> RegisterRegions:
+        """Select memory ranges before registration limits are checked."""
+        return collect_configured_register_regions(self.kv_cache_config, kv_caches)
+
     def get_handshake_metadata(self) -> KVConnectorHandshakeMetadata | None:
         """Return the registered cache descriptor for either transfer mode."""
         return self.xfer_handshake_metadata
@@ -692,7 +697,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                     spec.sfa_dcp_replicated_indexer_size if isinstance(spec, AscendSFAIndexerCacheSpec) else 0
                 )
 
-        register_regions = collect_configured_register_regions(self.kv_cache_config, kv_caches)
+        register_regions = self._collect_register_regions(kv_caches)
         validate_register_region_count(register_regions)
         self._register_transfer_buffers(register_regions.ptrs, register_regions.lengths)
 
