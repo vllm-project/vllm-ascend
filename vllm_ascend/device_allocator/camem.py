@@ -305,12 +305,14 @@ class CaMemAllocator(CuMemAllocator):
         assert isinstance(tag, str)
 
         old_tag = self.current_tag
-        original_empty_cache = torch.npu.empty_cache
+        original_npu_empty_cache = torch.npu.empty_cache
+        original_cuda_empty_cache = torch.cuda.empty_cache
         self.current_tag = tag
         # empty_cache invalidates the pluggable allocator's bookkeeping while
-        # its pool is active. Framework helpers may invoke it during model
-        # loading, so suppress it for the duration of this context only.
-        torch.npu.empty_cache = lambda: None
+        # its pool is active. Framework helpers may invoke either the NPU
+        # function or a previously bound CUDA alias during model loading.
+        torch.npu.empty_cache = lambda *args, **kwargs: None
+        torch.cuda.empty_cache = lambda *args, **kwargs: None
         try:
             if tag != old_tag:
                 # Older pools of this tag are never reused, so trim them.
@@ -325,7 +327,8 @@ class CaMemAllocator(CuMemAllocator):
                 # empty_cache(); trim the pool explicitly.
                 self._trim(data[0])
         finally:
-            torch.npu.empty_cache = original_empty_cache
+            torch.npu.empty_cache = original_npu_empty_cache
+            torch.cuda.empty_cache = original_cuda_empty_cache
             self.current_tag = old_tag
 
     def _trim(self, pool) -> None:
