@@ -53,14 +53,15 @@ DP 模式还需乘以 DP 数，因为本地专家会处理各 DP engine 收集�
 增大 prefill chunk 不会扩大 decode 图；eager prefill 也不受上述 decode 图容量限制。
 
 配置检查会在专家内存分配之前拒绝不支持的组合，包括：专家参数按张量切分、
-PP/CP 大于 1、不在上述范围内的 DP 拓扑、EPLB、LoRA、未开放的推测解码配置、KV 传输、异步调度、offload 和 sleep mode。
+PP/CP 大于 1、不在上述范围内的 DP 拓扑、EPLB、LoRA、未开放的推测解码配置、offload 和 sleep mode。
+KV 传输和异步调度已在配置层放行，真机验证边界见[运行时说明](vq2a8_gs32_runtime.md#调度配置)。
 MRV2 可显式选择同源原始 checkpoint 启用 DSpark5，目标与原始草稿分别使用 decode 图；
 配置入口见[启动器](../../tools/serve_vq2a8.py)，独立硬件验收见 [DSpark 测试](../../tests/e2e/nightly/test_vq2a8_gs32_dspark.py)。
 当前无 perm 主线权重没有 MTP 张量，
 尚未验收与独立草稿的兼容性，使用 `--no-dspark`。
 可在 `vllm serve` 的 `--additional-config` 中设置 `multistream_overlap_shared_expert=true`。
 支持范围及各阶段的重叠窗口见[运行时说明](vq2a8_gs32_runtime.md#共享专家多流)。
-完整 decode 图要求同步调度、`FULL_DECODE_ONLY`，以及启动器提供的 Ascend 图配置。
+完整 decode 图要求 `FULL_DECODE_ONLY`，以及启动器提供的 Ascend 图配置。
 多序列图仅支持 MRV2；MRV1 保留单序列和捕获尺寸 `[1]`。
 新增 DP 路径尚需目标 NPU 真权重验收；CPU 测试通过不代表四卡推理和性能已经验证。
 普通解码的每步 token 预算必须不小于最大活动序列数，图桶最大值必须覆盖该上限。

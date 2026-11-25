@@ -15,6 +15,28 @@
 
 完整格式见[导出规范](vq2_mixed_gs32_export_spec_20261112.md)。服务采用上游图配置，关闭图使用 `--enforce-eager`。
 
+## 调度配置
+
+直接使用 `vllm serve` 或 `tools/serve_vq2a8.py` 时，可通过 `--async-scheduling` 配置异步调度，
+或通过 `--no-async-scheduling` 配置同步调度。VQ2A8 配置校验不再拒绝异步调度。
+启动器默认同步，显式传入 `--async-scheduling` 后会将该参数传给 vLLM，
+并在运行记录的 `serving_config.async_scheduling` 中保存实际选择。
+
+runner 的 validity 检查保持不变，仍会同步读取聚合设备状态；放开配置不代表消除了该同步开销。
+CPU 配置测试覆盖两种调度方式；异步调度的 NPU 正确性、状态复用和吞吐仍待真机验收。
+
+## PD 分离
+
+配置校验已允许 `kv_transfer_config`，可直接通过 `vllm serve` 配置基线的 KV connector；
+可显式选择同步或异步调度，LoRA 限制保持不变。当前排查范围为 P、D 均使用
+TP2/DP1、EP2、同一份 VQ2A8 checkpoint，并对齐 main/indexer KV dtype 与 block size。
+配置测试覆盖两种调度方式、producer/consumer、eager/decode graph，以及原有 DSpark 校验路径；
+这些 CPU 测试不代表已完成 TP2 PD 的 NPU 验收。
+
+MRV2 的 dummy run 沿用上游禁用 connector 的流程，fresh-prefill warmup 不需要真实传输。
+GS32 自动 KV 前的额外图内存测量仍排除 PD，首次验证可先使用 eager 或显式 KV 预算，
+再单独验收 D 端 decode 图的显存峰值。DSpark 的 draft KV 和辅助状态传输需要另行验证。
+
 ## 在目标主机上构建
 
 以下命令在 **Linux Ascend950、仓库根目录**执行，先加载实际 CANN 环境。
@@ -75,8 +97,9 @@ source "$PWD/vllm_ascend/_cann_ops_custom/vendors/custom_transformer/bin/set_env
 共享专家的 Down 投影实际使用 K32 MXFP8、默认 scale 算法且不需要 TP 输入补齐时，
 兼容的 BF16 GateUp 输出通过 `npu_swiglu_group_quant` 一次完成裁剪、SwiGLU 和量化。
 Down 直接消费 FP8 和 scale。其他输入和投影继续使用原有激活与量化流程。
-启动一致性校验比较融合输出与原流程。命中 VQ2A8 融合时使用
-`rtol=1e-2` 和 `atol=1e-3`，超差仍会拒绝启动。这组容差尚需 NPU 实测确认。
+VQ2A8 共享专家初始化时，完整 MLP 的激活入口接入与拆分计算相同的激活量化路径；
+不兼容输入仍走原流程。启动一致性校验保留完整 MLP 与拆分计算的对比，无需临时替换激活。
+比较使用默认 `torch.allclose` 容差，超差仍会拒绝启动。
 
 ## 共享专家多流
 

@@ -52,7 +52,6 @@ def test_gs32_full_graph_requires_explicit_decode_graph_scope(modules, use_v2):
         "overlap",
         "topk",
         "context",
-        "async",
         "tp",
         "fused",
     ],
@@ -84,8 +83,6 @@ def test_gs32_graph_rejects_unvalidated_execution_before_weight_allocation(modul
         config.model_config.hf_config.num_experts_per_tok = 9
     elif fault == "context":
         config.model_config.max_model_len = 129
-    elif fault == "async":
-        config.scheduler_config.async_scheduling = True
     elif fault == "tp":
         config.parallel_config.tensor_parallel_size = 2
     else:
@@ -345,9 +342,37 @@ def test_dspark_token_budget_must_cover_target_verification_batch(modules, monke
         modules.config.validate_vq2a8_config(config)
 
 
-@pytest.mark.parametrize("field", ["lora_config", "kv_transfer_config"])
-def test_dspark_does_not_enable_unrelated_features(modules, monkeypatch, field):
+def test_dspark_keeps_lora_disabled(modules, monkeypatch):
     config = dspark_graph_config(modules, monkeypatch)
-    setattr(config, field, SimpleNamespace())
-    with pytest.raises(ValueError, match="LoRA or KV transfer"):
+    config.lora_config = SimpleNamespace()
+    with pytest.raises(ValueError, match="does not yet support LoRA"):
+        modules.config.validate_vq2a8_config(config)
+
+
+@pytest.mark.parametrize("role", [None, "kv_producer", "kv_consumer"])
+@pytest.mark.parametrize("graph_enabled", [False, True])
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_tp2_configuration_allows_scheduling_modes_and_kv_transfer(modules, role, graph_enabled, async_scheduling):
+    config = graph_config()
+    config.use_v2_model_runner = True
+    config.model_config.hf_config.model_type = "deepseek_v4"
+    config.parallel_config.tensor_parallel_size = 2
+    config.parallel_config.data_parallel_size = 1
+    config.parallel_config.enable_expert_parallel = True
+    config.scheduler_config.async_scheduling = async_scheduling
+    config.kv_transfer_config = (
+        None if role is None else SimpleNamespace(kv_connector="MooncakeD2RHConnectorV1", kv_role=role)
+    )
+    if not graph_enabled:
+        config.model_config.enforce_eager = True
+        config.compilation_config.cudagraph_mode = "NONE"
+    assert modules.config.validate_vq2a8_config(config) == {"graph_enabled": graph_enabled}
+
+
+def test_async_kv_transfer_keeps_lora_disabled(modules):
+    config = serving_config()
+    config.kv_transfer_config = SimpleNamespace(kv_role="kv_consumer")
+    config.scheduler_config.async_scheduling = True
+    config.lora_config = SimpleNamespace()
+    with pytest.raises(ValueError, match="does not yet support LoRA"):
         modules.config.validate_vq2a8_config(config)

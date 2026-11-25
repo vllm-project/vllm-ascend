@@ -123,6 +123,26 @@ def test_dp_launcher_settings_pass_runtime_validation(modules, server_assets, dp
         assert config.compilation_config.cudagraph_capture_sizes == [1, 2, 4, 8, 16]
 
 
+@pytest.mark.parametrize(
+    "options,expected",
+    [
+        ([], False),
+        (["--async-scheduling"], True),
+        (["--no-async-scheduling"], False),
+    ],
+)
+@pytest.mark.parametrize("eager", [False, True])
+def test_tp2_launcher_scheduling_choice_reaches_runtime(modules, server_assets, options, expected, eager):
+    args = serve.parse_args(server_assets + ["--ep-size", "2", *options, *(["--enforce-eager"] if eager else [])])
+    command = serve.build_command(args)
+    assert command.count("--async-scheduling") == int(expected)
+    assert command.count("--no-async-scheduling") == int(not expected)
+    config = runtime_config_from_command(command)
+    config.use_v2_model_runner = True
+    assert config.scheduler_config.async_scheduling is expected
+    assert modules.config.validate_vq2a8_config(config) == {"graph_enabled": not eager}
+
+
 @pytest.mark.parametrize("batch", ["0", "-1", "65", "256"])
 def test_launcher_rejects_batch_outside_supported_range(server_assets, batch):
     args = serve.parse_args(server_assets + ["--max-num-seqs", batch])

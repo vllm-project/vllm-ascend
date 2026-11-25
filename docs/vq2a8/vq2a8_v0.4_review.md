@@ -103,7 +103,8 @@ git diff b411aca25 c8dc4e316 -- vllm_ascend csrc
 
 当前完整 FFN 面向 Ascend950；source-v3 使用自然输入列顺序，拒绝旧 `.perm`，只支持 W2/W2、W2/W4、W4/W4。
 加载器严格检查 scale 位模式，不会静默截断或切换到 BF16 fallback。
-GS32 的 PP/PCP/DCP 为 1，不开放 EPLB、LoRA、offload/sleep、KV transfer、异步调度；
+GS32 的 PP/PCP/DCP 为 1，不开放 EPLB、LoRA、offload/sleep；
+KV transfer 和异步调度的配置禁令已在后续改动中解除，仍待 TP2/DP1 的 NPU PD 及异步调度验收，见[运行时说明](vq2a8_gs32_runtime.md#调度配置)。
 DP 为单节点 TP1+DP/EP 的 MRV2 路径，decode 图为 `FULL_DECODE_ONLY`。
 其他维度和组合限制以配置校验及[运行时契约](vq2a8_gs32_runtime.md)为准，不能从上游支持矩阵推断 VQ2A8 全部支持。
 
@@ -172,7 +173,7 @@ CPU 最小调用验证得到 `full_logits_calls=1`、`local_logits_calls=0`、`b
 
 ### 验证缺口与维护成本
 
-- `bool(validity.all())` 仍会每次 forward 同步设备状态。它将检查集中到 runner，减少逐层同步，但不是零同步；异步调度已明确禁止。
+- `bool(validity.all())` 仍会每次 forward 同步设备状态。它将检查集中到 runner，减少逐层同步，但不是零同步；后续已放开异步调度配置，该同步开销及状态复用仍需真机验证。
 - `graph_memory.py` 的 CPU 测试使用简化 runner，能检查状态恢复/内存计算，不能证明真实 attention 初始化、图池和共享缓存无副作用。
 - 现有 [full_graph](../../tests/e2e/nightly/test_vq2a8_gs32_full_graph.py#L84)、[EP](../../tests/e2e/nightly/test_vq2a8_gs32_ep.py#L116)、[DP](../../tests/e2e/nightly/test_vq2a8_gs32_dp.py#L76)、[DSpark](../../tests/e2e/nightly/test_vq2a8_gs32_dspark.py#L164) 整模型用例显式固定 KV，因此并未端到端验证精度文档使用的自动 KV 图内存测量路径。组件通过不代表该启动路径通过。
 - 自动 KV 前的额外图测量只支持普通 GS32 MRV2 FULL decode。固定 KV、DSpark、DP 和 overlap 要各自做峰值显存验收。
