@@ -618,6 +618,7 @@ class TestAscendConfig(TestBase):
         self.assertFalse(ascend_config.multistream_overlap_shared_expert)
         self.assertFalse(ascend_config.enable_kv_nz)
         self.assertEqual(ascend_config.weight_nz_mode, 1)
+        self.assertEqual(ascend_config.tokenizer_cache_gb, 0)
         # 0 = let the MegaMoe operator auto-compute the receive capacity.
         self.assertEqual(ascend_config.mega_moe_max_tokens, 0)
 
@@ -786,6 +787,34 @@ class TestAscendConfig(TestBase):
         config.additional_config["enable_force_eplb"] = True
         with self.assertRaisesRegex(ValueError, "requires linear expert placement without EPLB"):
             init_ascend_config(config)
+
+    @_clean_up_ascend_config
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_init_ascend_config_tokenizer_cache_gb(self, mock_fix_incompatible_config):
+        for cfg_dict, expected in (
+            ({}, 0.0),
+            ({"tokenizer_cache_gb": 0}, 0.0),
+            ({"tokenizer_cache_gb": 0.5}, 0.5),
+            ({"tokenizer_cache_gb": 4}, 4.0),
+        ):
+            clear_ascend_config()
+            cfg = VllmConfig()
+            cfg.additional_config = cfg_dict
+            self.assertEqual(init_ascend_config(cfg).tokenizer_cache_gb, expected)
+        for bad, msg in (
+            (-1, "tokenizer_cache_gb must be a finite number >= 0"),
+            (-0.5, "tokenizer_cache_gb must be a finite number >= 0"),
+            (float("nan"), "tokenizer_cache_gb must be a finite number >= 0"),
+            (float("inf"), "tokenizer_cache_gb must be a finite number >= 0"),
+            (float("-inf"), "tokenizer_cache_gb must be a finite number >= 0"),
+            (True, "tokenizer_cache_gb must not be a boolean"),
+            (False, "tokenizer_cache_gb must not be a boolean"),
+        ):
+            clear_ascend_config()
+            cfg = VllmConfig()
+            cfg.additional_config = {"tokenizer_cache_gb": bad}
+            with self.assertRaisesRegex(ValueError, msg):
+                init_ascend_config(cfg)
 
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
