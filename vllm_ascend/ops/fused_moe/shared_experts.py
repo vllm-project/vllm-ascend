@@ -131,6 +131,11 @@ class AscendSharedExperts:
         self.multistream_overlap = ascend_config.multistream_overlap_shared_expert
         self.weights_replicated = ascend_config.enable_shared_expert_dp
 
+        if self.quant_type is QuantType.VQ2A8:
+            # Full MLP and split execution share the same activation/quant path.
+            self._unfused_activation = layer.act_fn.forward
+            layer.act_fn.forward = self._prepare_w8a8_mxfp_down_input
+
         if self.multistream_overlap:
             # Wrap the quant_method's process_weights_after_loading to validate that
             # splitting shared expert computation (gate_up projection, activation,
@@ -164,23 +169,19 @@ class AscendSharedExperts:
 
         integrated_out = self.layer(test_input)
         part1_out = self.part1(test_input)
-        tolerances = {}
         if self._select_mlp_path() is SharedExpertMLPPath.W8A8_MXFP_LINEAR:
-            if self.quant_type is QuantType.VQ2A8 and self._can_fuse_w8a8_mxfp_activation(part1_out):
-                # The fused SwiGLU and standalone activation round differently.
-                tolerances = {"rtol": 1e-2, "atol": 1e-3}
             down_input = self._prepare_w8a8_mxfp_down_input(part1_out)
         else:
             down_input = self.apply_activation(part1_out)
         split_out = self.part2(test_input, down_input)
 
-        if not torch.allclose(integrated_out, split_out, **tolerances):
+        if not torch.allclose(integrated_out, split_out):
             diff = (integrated_out - split_out).abs()
             logger.error(
                 "[fused_moe/layer] Shared expert split computation validation failed."
                 " The split-path computation does not match the integrated-path result."
                 " max_abs_diff=%s, integrated_sum=%s, integrated_norm=%s,"
-                " split_sum=%s, split_norm=%s, hidden_size=%s, dtype=%s, allclose_overrides=%s.",
+                " split_sum=%s, split_norm=%s, hidden_size=%s, dtype=%s.",
                 diff.max().item(),
                 integrated_out.sum().item(),
                 integrated_out.norm().item(),
@@ -188,7 +189,6 @@ class AscendSharedExperts:
                 split_out.norm().item(),
                 self.shared_expert_input_size,
                 self.in_dtype,
-                tolerances,
             )
             raise ValueError("FusedMoE shared experts split computation does not match the integrated computation.")
         logger.info_once(
@@ -686,7 +686,9 @@ class AscendSharedExperts:
             )
             return PreparedLinearInput(quantized_x, scale, gate_up.dtype)
 
-        shared_act = self.apply_activation(gate_up)
+        # VQ2A8 installs this helper as act_fn.forward; use its saved original
+        # activation on fallback to avoid calling back into this helper.
+        shared_act = getattr(self, "_unfused_activation", self.apply_activation)(gate_up)
         return self._prepare_linear_input_for_overlap(self.layer.down_proj, shared_act)
 
     def _finish_linear_wrapped_mlp(
@@ -728,9 +730,10 @@ class AscendSharedExperts:
         """Select a path without changing the quantization scheme's math.
 
         Only schemes with a proven split activation-quant pipeline bypass the
-        registered linear wrappers. W8A8MXFP and VQ2A8 keep both linears and
-        check the shared Down scheme for activation fusion after Gate-Up.
-        W8A8FP, W4A4MXFP and other schemes use the generic wrapper path.
+        registered linear wrappers. W8A8MXFP keeps both linears and checks
+        the shared Down scheme for activation fusion after Gate-Up.
+        VQ2A8 uses its registered activation through the generic wrapper path,
+        as do W8A8FP, W4A4MXFP and other schemes.
         Active LoRA always uses that generic path to preserve its adapters.
         """
         has_quantized_shared_without_lora = (
@@ -748,7 +751,7 @@ class AscendSharedExperts:
             return SharedExpertMLPPath.A8_MXFP_FUSED
         # Selecting this path does not guarantee fusion: tensor metadata and
         # the Down scheme are checked after the registered Gate-Up linear.
-        if not has_lora(self.lora_context) and self.quant_type in (QuantType.W8A8MXFP, QuantType.VQ2A8):
+        if not has_lora(self.lora_context) and self.quant_type == QuantType.W8A8MXFP:
             return SharedExpertMLPPath.W8A8_MXFP_LINEAR
         return SharedExpertMLPPath.LINEAR_WRAPPER
 

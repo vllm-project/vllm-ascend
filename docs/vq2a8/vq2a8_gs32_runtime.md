@@ -97,8 +97,9 @@ source "$PWD/vllm_ascend/_cann_ops_custom/vendors/custom_transformer/bin/set_env
 共享专家的 Down 投影实际使用 K32 MXFP8、默认 scale 算法且不需要 TP 输入补齐时，
 兼容的 BF16 GateUp 输出通过 `npu_swiglu_group_quant` 一次完成裁剪、SwiGLU 和量化。
 Down 直接消费 FP8 和 scale。其他输入和投影继续使用原有激活与量化流程。
-启动一致性校验比较融合输出与原流程。命中 VQ2A8 融合时使用
-`rtol=1e-2` 和 `atol=1e-3`，超差仍会拒绝启动。这组容差尚需 NPU 实测确认。
+VQ2A8 共享专家初始化时，完整 MLP 的激活入口接入与拆分计算相同的激活量化路径；
+不兼容输入仍走原流程。启动一致性校验保留完整 MLP 与拆分计算的对比，无需临时替换激活。
+比较使用默认 `torch.allclose` 容差，超差仍会拒绝启动。
 
 ## 共享专家多流
 
