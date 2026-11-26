@@ -1273,6 +1273,7 @@ class KVPoolWorker:
         )
 
         self.kv_caches_base_addr = []
+        self._pool_quant_tensors: list = []
 
         registered_regions: dict[int, tuple[int, int]] = {}
         registration_caches = (
@@ -1285,6 +1286,7 @@ class KVPoolWorker:
                 if not isinstance(region_len, int):
                     region_len = 0
                 self.kv_caches_base_addr.append(base_addr)
+                self._pool_quant_tensors.append(cache)
                 storage_key = self._get_storage_key(cache)
                 start = base_addr
                 end = base_addr + region_len
@@ -1295,6 +1297,25 @@ class KVPoolWorker:
                     registered_regions[storage_key] = (start, end)
 
         self._align_kv_ptrs(registered_regions)
+        try:
+            from .pool_quant_bridge import init_from_pool_worker
+
+            logger.info(
+                "pool_quant[worker]: cfg use_layerwise=%s block_key=%s gva=%s kv_role=%s "
+                "backend=%s load_async=%s block_size=%s num_blocks=%s tensors=%d",
+                self.use_layerwise,
+                self.use_block_key_layerwise,
+                self.use_layerwise_transfer,
+                self.kv_role,
+                getattr(self, "backend_name", "?"),
+                self.load_async,
+                self.block_size,
+                self.num_blocks,
+                len(self._pool_quant_tensors),
+            )
+            init_from_pool_worker(self._pool_quant_tensors, self.block_size)
+        except Exception:
+            logger.exception("pool_quant init failed")
         ptrs = [start for start, _ in registered_regions.values()]
         lengths = [end - start for start, end in registered_regions.values()]
 
@@ -1378,7 +1399,29 @@ class KVPoolWorker:
             self.kv_recv_thread.load_disabled.clear()
         self.process_layer_data(metadata.requests)
 
+    def _pool_quant(self):
+        if not hasattr(self, "_pq_bridge"):
+            try:
+                logger.info(
+                    "pool_quant[hook]: worker _pool_quant first call thread=%s",
+                    threading.current_thread().name,
+                )
+                from .pool_quant_bridge import try_bridge
+
+                self._pq_bridge = try_bridge(self.m_store) or False
+            except Exception:
+                logger.exception("pool_quant bridge init failed")
+                self._pq_bridge = False
+        return self._pq_bridge or None
+
     def start_load_kv(self, metadata: AscendConnectorMetadata):
+        if not getattr(self, "_pq_entry_start_load", False):
+            self._pq_entry_start_load = True
+            logger.info(
+                "pool_quant[entry]: start_load_kv called use_layerwise=%s load_async=%s",
+                self.use_layerwise,
+                self.load_async,
+            )
         if self.use_layerwise:
             # wait_for_layer_load submits loads from tasks prepared at bind.
             # A deferred call must not reset state between target and MTP.
@@ -1495,7 +1538,11 @@ class KVPoolWorker:
                 key_list_c[:3],
             )
             load_get_start = time.perf_counter()
-            ret = self.m_store.get(key_list_c, addr_list_c, size_list_c)
+            pool_quant = self._pool_quant()
+            if pool_quant is not None:
+                ret = pool_quant.get_quantized(self.m_store, key_list_c, addr_list_c, size_list_c)
+            else:
+                ret = self.m_store.get(key_list_c, addr_list_c, size_list_c)
             self._record_kv_connector_operation(
                 "load_get",
                 time.perf_counter() - load_get_start,
@@ -3187,6 +3234,9 @@ class KVPoolWorker:
         return invalid_blocks
 
     def save_kv_layer(self, connector_metadata: AscendConnectorMetadata) -> None:
+        if not getattr(self, "_pq_entry_save_kv_layer", False):
+            self._pq_entry_save_kv_layer = True
+            logger.info("pool_quant[entry]: save_kv_layer called")
         # Match process_layer_data(), including stage-local draft layers.
         if not self.use_block_key_layerwise and getattr(self, "pp_size", 1) > 1:
             num_local = getattr(self, "layerwise_key_layers", 0) or self.num_layers
@@ -3281,6 +3331,9 @@ class KVPoolWorker:
         self._previous_save_batch = None
 
     def wait_for_save(self, connector_metadata: AscendConnectorMetadata) -> None:
+        if not getattr(self, "_pq_entry_wait_for_save", False):
+            self._pq_entry_wait_for_save = True
+            logger.info("pool_quant[entry]: wait_for_save called")
         current_event = None
         assert self.kv_send_thread is not None
         send_thread = self.kv_send_thread
@@ -3339,6 +3392,9 @@ class KVPoolWorker:
         ends = []
         keys = []
         first_flag = True
+        if not getattr(self, "_pq_entry_retrieve_layer", False):
+            self._pq_entry_retrieve_layer = True
+            logger.info("pool_quant[entry]: retrieve_layer called")
         for start, end, key in self.token_database.process_tokens(token_len, request.block_hashes, mask_num):
             keys_multi_layer = key.split_layers(
                 getattr(self, "layerwise_key_layers", 0) or self.num_layers,
@@ -3413,6 +3469,9 @@ class KVPoolWorker:
         ends = []
         keys = []
         group_id = 0
+        if not getattr(self, "_pq_entry_store_layer", False):
+            self._pq_entry_store_layer = True
+            logger.info("pool_quant[entry]: store_layer called")
         group_block_size = self.grouped_block_size[group_id]
         group_block_hashes = get_block_hashes(request.block_hashes, group_block_size, self.hash_block_size)
         for start, end, key in self.token_database.process_tokens(request.token_len_chunk, request.block_hashes):

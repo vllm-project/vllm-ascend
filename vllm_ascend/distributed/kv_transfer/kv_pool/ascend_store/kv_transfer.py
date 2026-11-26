@@ -806,6 +806,18 @@ class KVTransferThread(threading.Thread):
         except Exception:
             pass
 
+    def _pool_quant(self):
+        if not hasattr(self, "_pq_bridge"):
+            from .pool_quant_bridge import try_bridge
+
+            logger.info(
+                "pool_quant[hook]: thread _pool_quant first call thread=%s class=%s",
+                threading.current_thread().name,
+                type(self).__name__,
+            )
+            self._pq_bridge = try_bridge(self.m_store) or False
+        return self._pq_bridge or None
+
     def run(self):
         """Run the thread to handle KV cache transfer requests."""
         self._set_os_thread_name()
@@ -1026,6 +1038,19 @@ class KVCacheStoreSendingThread(KVTransferThread):
             self.request_queue.task_done()
             return
 
+        if not getattr(self, "_pq_dispatch_logged", None):
+            self._pq_dispatch_logged = set()
+        _t = type(req_meta).__name__
+        if _t not in self._pq_dispatch_logged:
+            self._pq_dispatch_logged.add(_t)
+            _rid = getattr(req_meta, "req_id", None)
+            logger.info(
+                "pool_quant[dispatch]: _handle_request got %s req_id=%s tracked=%s",
+                _t,
+                _rid,
+                _rid in self.stored_requests if _rid is not None else "-",
+            )
+
         if self.worker is not None and getattr(self.worker, "tp_mismatch", False):
             req_id = req_meta.req_id
             try:
@@ -1049,6 +1074,13 @@ class KVCacheStoreSendingThread(KVTransferThread):
             with self.done_task_lock:
                 tracked_request = req_id in self.stored_requests
             if not tracked_request:
+                if not getattr(self, "_pq_drop_logged", False):
+                    self._pq_drop_logged = True
+                    logger.info(
+                        "pool_quant[dispatch]: untracked request dropped type=%s req_id=%s",
+                        type(req_meta).__name__,
+                        req_id,
+                    )
                 return
             self._handle_stored_request(req_meta)
         except Exception:
@@ -1065,6 +1097,13 @@ class KVCacheStoreSendingThread(KVTransferThread):
 
     def _handle_stored_request(self, req_meta: ReqMeta):
         """Store missing KV chunks for one request."""
+        if not getattr(self, "_pq_entry_logged", False):
+            self._pq_entry_logged = True
+            logger.info(
+                "pool_quant[save-path]: _handle_stored_request entered class=%s can_save=%s",
+                type(self).__name__,
+                getattr(req_meta, "can_save", None),
+            )
         if req_meta.can_save is False:
             return
         token_len = req_meta.token_len_chunk
@@ -1228,7 +1267,11 @@ class KVCacheStoreSendingThread(KVTransferThread):
                 )
             if current_event is not None:
                 current_event.synchronize()
-            if self.m_store.put(keys, addrs, sizes) is False:
+            pool_quant = self._pool_quant()
+            if pool_quant is not None:
+                if pool_quant.put_quantized(self.m_store, keys, addrs, sizes) is False:
+                    return
+            elif self.m_store.put(keys, addrs, sizes) is False:
                 return
             if self.enable_kv_event and stored_events:
                 self.update_kv_event(stored_events)
@@ -1539,7 +1582,12 @@ class KVCacheStoreKeyLayerSendingThread(KVTransferThread):
             sizes_to_put = [size_list[index] for index in missing_indices]
             if keys_to_put:
                 self.sync_save_events[layer_id].synchronize()
-                self.m_store.put(keys_to_put, addrs_to_put, sizes_to_put)
+                pool_quant = self._pool_quant()
+                if pool_quant is not None:
+                    if pool_quant.put_quantized(self.m_store, keys_to_put, addrs_to_put, sizes_to_put) is False:
+                        logger.error("pool_quant: KeyLayer save failed layer=%d", layer_id)
+                else:
+                    self.m_store.put(keys_to_put, addrs_to_put, sizes_to_put)
 
         if layer_id == self.final_layer_id:
             for req_id, is_last_chunk in zip(req_ids, is_last_chunks):
@@ -1643,7 +1691,11 @@ class KVCacheStoreKeyLayerRecvingThread(KVTransferThread):
             key_list_c = _circular_shift(key_list, shift)
             addr_list_c = _circular_shift(addr_list, shift)
             size_list_c = _circular_shift(size_list, shift)
-            self.m_store.get(key_list_c, addr_list_c, size_list_c)
+            pool_quant = self._pool_quant()
+            if pool_quant is not None:
+                pool_quant.get_quantized(self.m_store, key_list_c, addr_list_c, size_list_c)
+            else:
+                self.m_store.get(key_list_c, addr_list_c, size_list_c)
 
         if layer_id == self.final_layer_id:
             for req_id, is_last_chunk in zip(req_ids, is_last_chunks):
@@ -1763,6 +1815,9 @@ class KVCacheStoreLayerSendingThread(KVTransferThread):
         active_keys = [req_meta.keys[index] for index in active_indices]
         if active_keys:
             self.sync_save_events[layer_id].synchronize()
+            pool_quant = self._pool_quant()
+            if pool_quant is not None:
+                pool_quant.wrap_save(req_meta)
             active_buffers = [req_meta.all_buffers[index] for index in active_indices]
             active_sizes = [req_meta.all_sizes[index] for index in active_indices]
             active_offsets = [req_meta.all_offsets[index] for index in active_indices]
@@ -2060,6 +2115,9 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         active_keys = [req_meta.keys[index] for index in active_indices]
         if active_keys:
             self._stagger_h2d_submit(layer_id)
+            pool_quant = self._pool_quant()
+            if pool_quant is not None:
+                pool_quant.wrap_load(req_meta)
             active_buffers = [req_meta.all_buffers[index] for index in active_indices]
             active_sizes = [req_meta.all_sizes[index] for index in active_indices]
             active_offsets = [req_meta.all_offsets[index] for index in active_indices]
@@ -2079,6 +2137,8 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
                         self.m_store.batch_copy_get(keys, buffers, sizes, offsets),
                     )
                 )
+            if pool_quant is not None:
+                pool_quant.finish_load()
             _emit_range_debug_event("load", layer_id, active_sizes, active_offsets, results)
             failed_indices = [index for index, result in zip(active_indices, results, strict=True) if result < 0]
             if failed_indices:
