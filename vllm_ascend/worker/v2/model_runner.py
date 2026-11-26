@@ -159,6 +159,15 @@ from vllm_ascend.worker.v2.utils import (
 # [num_blocks, num_kv_heads, block_size, head_dim] and token-major views are
 # [num_blocks, block_size, num_kv_heads, head_dim]. A layout that is not a key
 # binds no per-K/V view with a known token axis here.
+#
+# BLHNC is deliberately not a key, as a validation restriction and not as a
+# demonstrated repair failure: its storage family depends on the attention
+# backend (FA3 stores it head-major like LBHNC, Attention V1 keeps the
+# token-major shape), so the layout name alone cannot tell which token axis the
+# bound views carry, and repair under it has no hardware run. The layout name
+# is the only provenance of the token axis (the shape cannot be: the two
+# families coincide when num_kv_heads == block_size), so a name without one
+# convention cannot be bound.
 _PER_KV_TOKEN_AXES = {
     KVCacheLayout.LBHNC.name: 2,
     KVCacheLayout.LBNHC.name: 1,
@@ -708,13 +717,18 @@ class NPUModelRunner(GPUModelRunner):
         layout_name = _canonical_kv_cache_layout_name(self.vllm_config.cache_config)
         token_axis = _PER_KV_TOKEN_AXES.get(layout_name)
         if token_axis is None:
-            described = (
-                f"the KV cache layout '{layout_name}'" if layout_name is not None else "an unresolved KV cache layout"
-            )
+            supported = "the repair path supports the head-major LBHNC/HND and token-major LBNHC/NHD layouts only"
+            subject = "an unresolved KV cache layout" if layout_name is None else f"the KV cache layout '{layout_name}'"
+            detail = "; "
+            if layout_name == KVCacheLayout.BLHNC.name:
+                # A validation restriction, not a demonstrated failure (see _PER_KV_TOKEN_AXES).
+                detail = (
+                    ": its storage family depends on the attention backend (FA3 stores it head-major, "
+                    "Attention V1 token-major), so no single view binding follows from the layout "
+                    "name. This is a validation restriction, not a demonstrated repair failure; "
+                )
             raise ValueError(
-                f"per-K/V repair view binding: {described} has no per-K/V view "
-                "convention on Ascend; the repair path supports the head-major "
-                "LBHNC/HND and token-major LBNHC/NHD layouts only"
+                f"per-K/V repair view binding: {subject} has no per-K/V view convention on Ascend{detail}{supported}"
             )
         return per_kv_repair_binding(spec_block_size, token_axis, layout_name)
 
