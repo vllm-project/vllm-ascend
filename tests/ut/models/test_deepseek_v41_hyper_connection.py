@@ -755,6 +755,33 @@ def test_v41_dspark_propagates_delayed_mix_and_collapses_final_stream(cross_laye
     ]
 
 
+def test_v41_cross_layer_fusion_uses_global_indices_on_later_pp_stage():
+    from vllm_ascend.models.deepseek_v41.model import DeepseekV41Model
+
+    model = DeepseekV41Model.__new__(DeepseekV41Model)
+    torch.nn.Module.__init__(model)
+    model.start_layer = 2
+    model.end_layer = 4
+    model.aux_hidden_state_layers = ()
+    model.decoder_replay_layers = None
+    next_layer = _layer()
+    next_layer.use_hc_post_pre_norm = True
+    model.layers = torch.nn.ModuleList(
+        [PPMissingLayer(), PPMissingLayer(), _layer(), next_layer, PPMissingLayer(), PPMissingLayer()]
+    )
+
+    assert model._next_mhc_layer(3, model.end_layer) is next_layer
+    assert model._next_mhc_layer(1, model.end_layer) is None
+    assert model._next_mhc_layer(4, model.end_layer) is None
+    assert model._next_mhc_layer(3, 3) is None
+
+    model.aux_hidden_state_layers = (3,)
+    assert model._next_mhc_layer(3, model.end_layer) is None
+    model.aux_hidden_state_layers = ()
+    next_layer.engram = torch.nn.Identity()
+    assert model._next_mhc_layer(3, model.end_layer) is None
+
+
 def test_v41_target_emits_input_residual_for_selected_aux_layers():
     from vllm_ascend.models.deepseek_v41.model import DeepseekV41Model
 

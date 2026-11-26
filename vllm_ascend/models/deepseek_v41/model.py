@@ -1923,6 +1923,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         if not self.start_layer <= next_layer_idx < fusion_end:
             return None
 
+        # make_layers uses PPMissingLayer placeholders to preserve global indices.
         layer = self.layers[next_layer_idx]
         # Keep the A2/A3 split path at auxiliary-state collection points.
         if layer.engram is not None or (
