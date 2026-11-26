@@ -281,7 +281,7 @@ def block_ids_for_request(
 
     if input_batch is not None:
         idx = req_idx
-        # Negative markers mean "unknown"; look up by req_id.
+        # Negative / out-of-range markers mean "unknown"; look up by req_id.
         if idx is not None and int(idx) < 0:
             idx = None
         if idx is None:
