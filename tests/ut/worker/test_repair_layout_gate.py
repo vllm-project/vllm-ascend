@@ -357,6 +357,31 @@ def test_gate_refuses_layouts_without_a_per_kv_view_convention(monkeypatch, kv_c
     assert "must not be consulted" not in str(excinfo.value)
 
 
+def test_gate_names_the_blhnc_refusal_as_a_validation_restriction(monkeypatch):
+    """BLHNC is refused because its storage family depends on the attention
+    backend, not because repair under it was shown to fail: the message says so
+    and makes no crash claim."""
+    _inject_repair_executor(monkeypatch, geometry_raises=AssertionError("the views must not be consulted"))
+    runner = _make_runner(model=_model(token_axis=1), kv_cache_layout="BLHNC")
+
+    with pytest.raises(RuntimeError, match="repair-fence compatible") as excinfo:
+        runner._check_repair_kv_layout_capability()
+
+    message = str(excinfo.value)
+    assert "the KV cache layout 'BLHNC' has no per-K/V view convention on Ascend" in message
+    assert "its storage family depends on the attention backend" in message
+    assert "This is a validation restriction, not a demonstrated repair failure" in message
+    for crash_claim in ("507011", "561002", "EZ0037", "crash"):
+        assert crash_claim not in message
+
+    # The explanation is BLHNC's own: another name without a convention gets the plain refusal.
+    other = _make_runner(model=_model(token_axis=1), kv_cache_layout="BHLNC")
+    with pytest.raises(RuntimeError, match="repair-fence compatible") as excinfo:
+        other._check_repair_kv_layout_capability()
+    assert "the KV cache layout 'BHLNC' has no per-K/V view convention on Ascend; the repair path" in str(excinfo.value)
+    assert "validation restriction" not in str(excinfo.value)
+
+
 def test_gate_refuses_an_unresolved_layout(monkeypatch):
     """Neither the CacheConfig nor the environment names a layout: there is
     no binding to verify, so the gate refuses instead of guessing."""

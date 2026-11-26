@@ -444,6 +444,22 @@ def test_init_gate_refuses_layout_without_per_kv_convention_with_real_stack(monk
         assert "the KV cache layout 'BLHNC' has no per-K/V view convention" in str(excinfo.value)
 
 
+def test_init_gate_names_the_blhnc_refusal_as_a_validation_restriction_with_real_stack(monkeypatch, pin_kv_layout):
+    """With the real contract the BLHNC refusal is worded as what it is: a
+    validation restriction (a storage family that depends on the attention
+    backend), not a demonstrated repair failure."""
+    vllm_config = _parse_repair_config(pin_kv_layout, "BLHNC")
+    runner = _runner(vllm_config, _model_for(vllm_config, token_axis=1))
+
+    with pytest.raises(RuntimeError, match="repair-fence compatible") as excinfo:
+        NPUModelRunner._check_repair_kv_layout_capability(runner)
+
+    message = str(excinfo.value)
+    assert "This is a validation restriction, not a demonstrated repair failure" in message
+    assert "507011" not in message
+    assert "561002" not in message
+
+
 # ---------------------------------------------------------------------------
 # 3. Dispatch: a repair-only step through the real executor
 # ---------------------------------------------------------------------------

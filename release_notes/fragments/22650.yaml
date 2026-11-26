@@ -6,4 +6,7 @@ entries:
       explicit error naming the supported layouts (head-major
       VLLM_KV_CACHE_LAYOUT=HND or LBHNC, token-major VLLM_KV_CACHE_LAYOUT=NHD or
       LBNHC), and vLLM builds without the repair executor log a visible warning
-      instead of silently skipping the startup check.
+      instead of silently skipping the startup check. BLHNC is refused as a
+      validation restriction because its storage family depends on the
+      attention backend and repair under it is unvalidated, not because repair
+      under it was shown to fail.
