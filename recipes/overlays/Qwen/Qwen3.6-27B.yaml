@@ -57,7 +57,7 @@ variants:
       TASK_QUEUE_ENABLE: '1'
     hardware_overrides:
       ascend_950dt:
-        docker_image: quay.io/ascend/vllm-ascend:v0.30.0-a5
+        docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
         docker_serve_command: vllm serve
         install:
           pip: false
@@ -212,6 +212,7 @@ variants:
 meta:
   default_variant:
     ascend_910b: ascend_w8a8
+  date_updated: 2026-12-11
   hardware:
     ascend_950dt: supported
     ascend_910c: verified
@@ -302,3 +303,63 @@ guide_sections:
     The draft-free A2 launch trades the MTP speedup for the guide's verified
     stability; if you enable speculative decoding anyway, spell the method
     `qwen3_5_mtp` and re-check memory headroom at the 262K window.
+
+    ### Huawei Ascend 950DT-w8a8c8 (vLLM Ascend)
+
+    Verified on 950DT products (8x 96 GB HBM per node), TP1, vLLM Ascend from the
+    `quay.io/ascend/vllm-ascend:v0.34.0rc1-a5` image, following the
+    [Qwen3.5-27B & Qwen3.6-27B tutorial](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Qwen3.5-27B-Qwen3.6-27B.html).
+
+    The C8 checkpoint `Eco-Tech/Qwen3.6-27B-w8a8c8-mxfp8` pairs the ModelSlim W8A8 MXFP8
+    weights with an MXFP8 KV cache: it needs both `--quantization ascend` and
+    `--kv-cache-dtype mxfp8`, which stores the full-attention KV cache as FP8 (E4M3) with
+    E8M0 scales on the QFA kernel and brings the long-sequence gains. With C8,
+    `--block-size` must stay a multiple of 512 (it defaults to 512). For short sequences
+    (e.g. 16K input) serve `Eco-Tech/Qwen3.6-27B-w8a8-mxfp8` instead and drop
+    `--kv-cache-dtype mxfp8`. The C8 KV cache is documented for 950PR & 950DT
+    products, and the tutorial validates this checkpoint on 950DT products only —
+    hence the lane's single hardware entry. The `ascend_w8a8_mxfp8` lane above serves
+    this checkpoint in the full-node TP1+DP8 layout; the example below is the
+    tutorial's single-instance DP1 form, and the same TP1+DP8 layout reaches the full
+    262144-token window.
+
+    Both the weight and the image come from ModelScope, not HuggingFace: set
+    `VLLM_USE_MODELSCOPE=True` or pass a local path.
+
+    ```bash
+    export VLLM_USE_MODELSCOPE=True
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    export HCCL_BUFFSIZE=1024
+
+    vllm serve Eco-Tech/Qwen3.6-27B-w8a8c8-mxfp8 \
+      --host 0.0.0.0 \
+      --port 8000 \
+      --data-parallel-size 1 \
+      --tensor-parallel-size 1 \
+      --quantization ascend \
+      --kv-cache-dtype mxfp8 \
+      --served-model-name qwen3.6 \
+      --max-num-seqs 32 \
+      --max-model-len 153600 \
+      --max-num-batched-tokens 16384 \
+      --trust-remote-code \
+      --allowed-local-media-path / \
+      --mm-processor-cache-gb 0 \
+      --mm-encoder-tp-mode data \
+      --mm-processor-cache-type shm \
+      --gpu-memory-utilization 0.90 \
+      --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3}' \
+      --compilation-config '{"cudagraph_capture_sizes": [1,4,8,12,16,20,24,28,32,36,40,44,48,52,56,60,64,68,72,76,80,84,88,92,96,100,104,108,112,116,120,124,128],"cudagraph_mode": "FULL_DECODE_ONLY"}' \
+      --additional-config '{"enable_cpu_binding":true,"enable_flashcomm1":true}'
+    ```
+
+    The draft head replays the aclgraph, so the `qwen3_5_mtp` speculative config
+    carries no `enforce_eager`. Read MTP acceptance from
+    `vllm:spec_decode_num_{accepted,draft}_tokens_total` before tuning
+    `num_speculative_tokens` — throughput alone cannot tell a working drafter from
+    one that loaded and was ignored.
+
+    The checkpoint fits a single 950DT NPU (96 GB): follow the DP-first principle —
+    TP1 is the recommended default and the remaining NPUs should be allocated to DP for
+    parallel request batches; the tutorial supports `--max-model-len` up to 262144 in
+    the same TP1 + DP8 layout.
