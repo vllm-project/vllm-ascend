@@ -120,7 +120,6 @@ def _split_mhc(x, residual, mixes, projection, scale, base, norm, hc_post, hc_pr
 
 
 class BaseDeviceAdaptor:
-    native_dcp_indexer = False
     _hc_post_pre_norm = None
 
     @staticmethod
@@ -186,8 +185,6 @@ class BaseDeviceAdaptor:
         cp_rank: int = 0,
         cp_interleave: int = 1,
     ) -> torch.Tensor:
-        if not get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE):
-            raise NotImplementedError("Owner-local INT8 QLI metadata requires the A3 native QLI kernel")
         assert global_seq_lens is not None
         return torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(
             num_heads_q,
@@ -230,13 +227,9 @@ class BaseDeviceAdaptor:
         topk: int = 2048,
         initialize_outputs: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return raw A3 candidates for packing with per-row local visible lengths."""
-        if (
-            not get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
-            or q_li.dtype != torch.int8
-            or kv_cache.dtype != torch.int8
-        ):
-            raise NotImplementedError("DCP QLI requires A3 INT8 query and key caches")
+        """Select owner-local causal candidates with the native INT8 DCP indexer."""
+        if q_li.dtype != torch.int8 or kv_cache.dtype != torch.int8:
+            raise NotImplementedError("DCP QLI requires INT8 query and key tensors on this device")
         return torch.ops._C_ascend.npu_quant_lightning_indexer_v2(
             q_li.contiguous(),
             kv_cache,
@@ -1322,7 +1315,6 @@ class BaseDeviceAdaptor:
 
 
 class A5DeviceAdaptor(BaseDeviceAdaptor):
-    native_dcp_indexer = True
     _mega_mhc_ops = None
 
     @classmethod
