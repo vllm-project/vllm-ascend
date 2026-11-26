@@ -461,6 +461,7 @@ def test_backend_uses_normalized_q_c_and_separate_tail_metadata(
     backend.topk_indices_buffer = torch.empty(64, 16, dtype=torch.int32)
     backend.softmax_scale = 0.5
     backend._head_weight_f32 = None
+    backend._kg_weight = None
     recorder = _RecordingKPool()
     backend._forward_cann = recorder.forward
     tail_metadata = _tail_metadata()
@@ -705,6 +706,7 @@ def test_backend_restores_pcp_keys_before_kpool_cache_write(
     backend.topk_indices_buffer = None
     backend.softmax_scale = 0.5
     backend._head_weight_f32 = None
+    backend._kg_weight = None
     recorder = _RecordingKPool()
     backend._forward_cann = recorder.forward
     tail_metadata = _tail_metadata()
