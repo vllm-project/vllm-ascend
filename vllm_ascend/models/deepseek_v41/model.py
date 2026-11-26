@@ -1248,7 +1248,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         self.use_rms_norm_cast = hardware_profile.supports(HardwareCapability.RMS_NORM_CAST)
         self.use_hc_post_pre_norm = (
             (not is_draft_layer or self._supports_draft_hc_post_pre_norm)
-            and get_ascend_config().ascend_compilation_config.fuse_hc_post_pre_norm
+            and get_ascend_config().ascend_compilation_config.fuse_mhc
             and hardware_profile.supports(HardwareCapability.HC_POST_PRE_NORM)
             and enable_custom_op()
             and hasattr(torch.ops._C_ascend, "npu_hc_post_pre_norm")
