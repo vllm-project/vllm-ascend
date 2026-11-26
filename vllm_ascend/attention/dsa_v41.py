@@ -427,6 +427,9 @@ class AscendDSAV41Impl:
             and (metadata.num_prefills > 0 or metadata.num_decodes != metadata.num_reqs)
         )
 
+    def _on_swa_cache_written(self, attn, local_metadata):
+        """Hook invoked on all ranks immediately after SWA cache write."""
+
     @classmethod
     def _project_kv(cls, attn, hidden_states, cos, sin):
         kv = attn.kv_norm(attn.wkv(hidden_states)).view(-1, 1, attn.head_dim)
@@ -492,6 +495,7 @@ class AscendDSAV41Impl:
                 finish_swa_cache_write = start_swa_cache_write(kv)
         if finish_swa_cache_write is not None:
             finish_swa_cache_write()
+        self._on_swa_cache_written(attn, local_metadata)
         prepared_indexer = None
         if q is not None:
             self._apply_rotary(attn, q, cos, sin)
