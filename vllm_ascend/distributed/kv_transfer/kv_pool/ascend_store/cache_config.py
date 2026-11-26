@@ -203,16 +203,22 @@ def uses_hybrid_kv_cache(scheduler_config: Any, kv_cache_groups: Sequence[Any] |
 def infer_group_block_sizes(
     cache_block_size: int,
     kv_cache_groups: Sequence[Any] | None,
+    *,
+    dcp_size: int = 1,
 ) -> list[int]:
+    """Resolve token spans using the same sharding rule as Core's managers."""
     if not kv_cache_groups:
-        return [cache_block_size]
+        return [cache_block_size * dcp_size]
 
     block_sizes: list[int] = []
     for group in kv_cache_groups:
         spec = get_group_layout(group)
         if isinstance(spec, UniformTypeKVCacheSpecs):
             spec = next(iter(spec.kv_cache_specs.values()))
-        block_sizes.append(spec.block_size)
+        # Mamba is head-sharded, not token-sharded. Older vLLM specs do not
+        # declare dcp_sharded; preserve their attention behavior explicitly.
+        token_sharded = not isinstance(spec, MambaSpec) and getattr(spec, "dcp_sharded", True)
+        block_sizes.append(spec.block_size * (dcp_size if token_sharded else 1))
     return block_sizes
 
 

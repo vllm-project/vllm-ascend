@@ -85,13 +85,7 @@ class TestCacheLayoutHelpers(unittest.TestCase):
         specs = [
             FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32),
             mamba_spec,
-            MambaSpec(
-                shapes=((4,),),
-                dtypes=(torch.float32,),
-                block_size=16,
-                mamba_cache_mode="align",
-                tp_replicated=True,
-            ),
+            replace(mamba_spec, tp_replicated=True),
             UniformTypeKVCacheSpecs.from_specs({"layer.3": mamba_spec}),
         ]
         config = SimpleNamespace(

@@ -10,7 +10,6 @@ from typing import Any
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_utils import BlockHash, BlockHashList
 
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_layout import GroupBufferLayout
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
     KeyMetadata,
     PoolKey,
@@ -29,7 +28,6 @@ class ChunkedTokenDatabase:
     ):
         self.metadata = metadata
         self.block_size = block_size
-        self.group_layouts: dict[int, GroupBufferLayout] = {}
         # Raw per-group buffers, kept alongside the layouts for local
         # group-id projection (see project_group_ids) and for consumers
         # that read addresses at construction time.
@@ -37,6 +35,7 @@ class ChunkedTokenDatabase:
         self.group_block_len: dict[int, list[int]] = {}
         self.group_block_stride: dict[int, list[int]] = {}
         self.group_layer_cache_entry_offsets: dict[int, list[int]] = {}
+        self.group_cache_entry_segments: dict[int, list[tuple[int, int]]] = {}
         self.group_cache_families: dict[str, dict[int, str]] = {
             "kv": {},
             "state": {},
@@ -49,6 +48,9 @@ class ChunkedTokenDatabase:
         self.hash_block_size = self.block_size[0] if hash_block_size is None else hash_block_size
         self._key_prefix_cache: dict[tuple[int, str, str], str] = {}
         self.cache_coordinator: Any | None = None
+        # Whole-block layout snapshot published by set_group_buffers; transfer
+        # threads read it without locks and keep the old view on re-register.
+        self._full_block_layouts: dict[int, tuple[tuple[tuple[int, int], ...], tuple[int, ...]]] = {}
 
     def _get_key_prefix(
         self,
@@ -133,6 +135,17 @@ class ChunkedTokenDatabase:
             return self.block_size[0]
         return self.block_size[kv_cache_group_id]
 
+    def _get_group_buffers(
+        self, kv_cache_group_id: int, cache_role: str = "kv"
+    ) -> tuple[list[int], list[int], list[int] | None]:
+        if cache_role == "state":
+            return [], [], []
+        return (
+            self.group_kv_caches_base_addr[kv_cache_group_id],
+            self.group_block_len[kv_cache_group_id],
+            self.group_block_stride.get(kv_cache_group_id),
+        )
+
     def set_group_buffers(
         self,
         group_kv_caches_base_addr: dict[int, list[int]],
@@ -149,25 +162,38 @@ class ChunkedTokenDatabase:
             # DSV4 branch stores compressor/indexer states in kv_caches.
             pass
         else:
-            num_layers = group_num_layers if group_num_layers is not None else self.group_num_layers[cache_role]
-            self.group_layouts = {
-                group_id: GroupBufferLayout.from_buffers(
-                    addresses,
-                    group_block_len[group_id],
-                    (group_block_stride or {}).get(group_id),
-                    (group_cache_entry_segments or {}).get(group_id),
-                    (group_layer_cache_entry_offsets or {}).get(group_id),
-                    num_layers.get(group_id, 1),
-                )
-                for group_id, addresses in group_kv_caches_base_addr.items()
-            }
-            # Raw per-group buffers are kept alongside the layouts: consumers
-            # like LayerBatchBuilder read them at construction time so tests
-            # and workers can still swap addresses after registration.
+            strides_by_group = group_block_stride or {}
+            segments_by_group = group_cache_entry_segments or {}
+            layouts: dict[int, tuple[tuple[tuple[int, int], ...], tuple[int, ...]]] = {}
+            for group_id, addresses in group_kv_caches_base_addr.items():
+                if group_id not in group_block_len:
+                    continue
+                lengths = group_block_len[group_id]
+                strides = strides_by_group.get(group_id) or lengths
+                segments = segments_by_group.get(group_id)
+                group_block_size = self.get_block_size(group_id)
+                descriptors: list[tuple[int, int]] = []
+                sizes: list[int] = []
+                if lengths:
+                    for index, base_addr in enumerate(addresses):
+                        segment_index, segment_count = segments[index] if segments else (0, 1)
+                        segment_tokens = group_block_size // segment_count
+                        segment_start = segment_index * segment_tokens
+                        if segment_tokens <= 0 or not 0 <= segment_start < group_block_size:
+                            continue
+                        entry = index % len(lengths)
+                        overlap = min(segment_tokens, group_block_size - segment_start)
+                        descriptors.append((base_addr, strides[entry]))
+                        sizes.append(lengths[entry] * overlap // segment_tokens)
+                layouts[group_id] = (tuple(descriptors), tuple(sizes))
+
             self.group_kv_caches_base_addr = group_kv_caches_base_addr
             self.group_block_len = group_block_len
-            self.group_block_stride = group_block_stride or {}
+            self.group_block_stride = strides_by_group
             self.group_layer_cache_entry_offsets = group_layer_cache_entry_offsets or {}
+            self.group_cache_entry_segments = segments_by_group
+            # Publish the completed snapshot once. Transfer threads only read it.
+            self._full_block_layouts = layouts
         if group_cache_families is not None:
             self.group_cache_families[cache_role] = group_cache_families.copy()
             self._key_prefix_cache.clear()
@@ -187,16 +213,44 @@ class ChunkedTokenDatabase:
         cache_role: str = "kv",
         block_id: int | None = None,
     ):
+        addr_list: list[int] = []
+        size_list: list[int] = []
         group_block_size = self.get_block_size(kv_cache_group_id)
         if block_id is None:
             block_idx = start // group_block_size
             if block_idx >= len(block_ids):
-                return [], [], 0
+                return addr_list, size_list, 0
             block_id = block_ids[block_idx]
         if cache_role == "state":
-            return [], [], block_id
-        addresses, sizes = self.group_layouts[kv_cache_group_id].address_spans(start, end, block_id, group_block_size)
-        return addresses, sizes, block_id
+            return addr_list, size_list, block_id
+        block_start = start // group_block_size * group_block_size
+        start_in_block = start - block_start
+        end_in_block = end - block_start
+        if start_in_block == 0 and end_in_block == group_block_size:
+            descriptors, sizes = self._full_block_layouts[kv_cache_group_id]
+            return [base + block_id * stride for base, stride in descriptors], list(sizes), block_id
+
+        group_addrs, group_block_len, group_block_stride = self._get_group_buffers(kv_cache_group_id, cache_role)
+        length = len(group_block_len)
+        if length == 0:
+            return addr_list, size_list, block_id
+        segments = self.group_cache_entry_segments.get(kv_cache_group_id)
+        for index, base_addr in enumerate(group_addrs):
+            segment_index, segment_count = segments[index] if segments else (0, 1)
+            segment_tokens = group_block_size // segment_count
+            segment_start = segment_index * segment_tokens
+            copy_start = max(start_in_block, segment_start)
+            copy_end = min(end_in_block, segment_start + segment_tokens)
+            if copy_start >= copy_end:
+                continue
+            block_len = group_block_len[index % length]
+            block_stride = group_block_stride[index % length] if group_block_stride else block_len
+            byte_start = block_len * (copy_start - segment_start) // segment_tokens
+            byte_end = block_len * (copy_end - segment_start) // segment_tokens
+            addr = base_addr + block_id * block_stride + byte_start
+            addr_list.append(addr)
+            size_list.append(byte_end - byte_start)
+        return addr_list, size_list, block_id
 
     def prepare_value_layer(
         self,
@@ -211,12 +265,41 @@ class ChunkedTokenDatabase:
         if block_idx >= len(block_ids):
             return [], [], 0
         block_id = block_ids[block_idx]
-        layout = self.group_layouts[kv_cache_group_id]
-        if layer_id < 0 or layer_id >= layout.num_layers:
+        addr_list: list[int] = []
+        size_list: list[int] = []
+        group_addrs, group_block_len, group_block_stride = self._get_group_buffers(kv_cache_group_id)
+        num_layers = self.group_num_layers.get("kv", {}).get(kv_cache_group_id, 1)
+        if layer_id < 0 or layer_id >= num_layers:
             return [], [], 0
-        entry_start, entry_end = layout.layer_range(layer_id)
-        addresses, sizes = layout.address_spans(start, end, block_id, group_block_size, entry_start, entry_end)
-        return addresses, sizes, block_id
+        layer_offsets = self.group_layer_cache_entry_offsets.get(kv_cache_group_id)
+        if layer_offsets is None:
+            entries_per_layer = len(group_addrs) // num_layers if num_layers else 0
+            start_idx = layer_id * entries_per_layer
+            end_idx = start_idx + entries_per_layer
+        else:
+            start_idx, end_idx = layer_offsets[layer_id : layer_id + 2]
+        segments = self.group_cache_entry_segments.get(kv_cache_group_id)
+        start_in_block = start - block_idx * group_block_size
+        end_in_block = end - block_idx * group_block_size
+        for idx in range(start_idx, end_idx):
+            segment_index, segment_count = segments[idx] if segments else (0, 1)
+            segment_tokens = group_block_size // segment_count
+            segment_start = segment_index * segment_tokens
+            copy_start = max(start_in_block, segment_start)
+            copy_end = min(end_in_block, segment_start + segment_tokens)
+            if copy_start >= copy_end:
+                continue
+            block_len = group_block_len[idx % len(group_block_len)]
+            if group_block_stride:
+                block_stride = group_block_stride[idx % len(group_block_stride)]
+            else:
+                block_stride = block_len
+            byte_start = block_len * (copy_start - segment_start) // segment_tokens
+            byte_end = block_len * (copy_end - segment_start) // segment_tokens
+            addr = group_addrs[idx] + block_id * block_stride + byte_start
+            addr_list.append(addr)
+            size_list.append(byte_end - byte_start)
+        return addr_list, size_list, block_id
 
     def _iter_token_chunks(
         self,
