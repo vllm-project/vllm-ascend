@@ -8,17 +8,21 @@ because the pinned vLLM commits (the verified main pin and the release
 tag) carry no repair executor. A stand-in can only check the guard logic.
 This module runs only when the vLLM on sys.path carries the real stack
 (vllm-project/vllm#68377 and its prerequisites) and proves what the
-stand-in cannot: a supported repair configuration survives real config
-parsing and the Ascend platform validation, passes this runner's init-time
-gate through the real Core resolver and geometry contract, and a
+stand-in cannot: a supported repair configuration -- the head-major
+(LBHNC/HND) or the token-major (LBNHC/NHD) KV cache layout -- survives real
+config parsing and the Ascend platform validation, passes this runner's
+init-time gate through the real Core resolver and geometry contract, and a
 repair-only step is dispatched to the real executor with the binding this
-runner supplies. On a vLLM without the stack every test here is skipped.
+runner supplies; views that contradict the binding by shape or by strides
+are refused by the real contract. On a vLLM without the stack every test here
+is skipped.
 """
 
 import inspect
 import logging
 import os
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -55,11 +59,20 @@ def _no_dangling_ascend_file_handlers():
                 logger.removeHandler(handler)
 
 
-# The supported Ascend repair configuration: the repair policy on the
-# head-major KV cache layout, a 128-token block, and no scheduling mode
-# that forks Scheduler.schedule().
+# The supported Ascend repair configuration: the repair policy on a KV cache
+# layout of either supported family, a 128-token block, and no scheduling
+# mode that forks Scheduler.schedule(). Each request name maps to the
+# canonical layout the engine resolves it to and the dim of a per-K/V view
+# that indexes within-block tokens for that family.
 _MODEL = "facebook/opt-125m"
 _LAYOUT_ENV = "HND"
+_REPAIRED_LAYOUTS = {
+    "HND": ("LBHNC", 2),
+    "LBHNC": ("LBHNC", 2),
+    "NHD": ("LBNHC", 1),
+    "LBNHC": ("LBNHC", 1),
+}
+_TOKEN_AXES = {canonical: axis for canonical, axis in _REPAIRED_LAYOUTS.values()}
 _BLOCK_SIZE = 128
 _NUM_BLOCKS = 6
 _NUM_LAYERS = 4
@@ -80,8 +93,7 @@ def pin_kv_layout():
     (tests/ut/attention/test_minimax_fa3.py), which leaves it behind as a
     plain module attribute; from then on the environment variable is never
     read again. So the layout under test is pinned on the module itself and
-    taken away afterwards unless an earlier test had pinned it.
-    """
+    taken away afterwards unless an earlier test had pinned it."""
     from vllm import envs as envs_vllm
 
     pinned_before = "VLLM_KV_CACHE_LAYOUT" in vars(envs_vllm)
@@ -154,6 +166,25 @@ class _HeadMajorLayer:
         return hidden_states + 1.0, residual
 
 
+class _TokenMajorLayer:
+    """A decoder layer binding this runner's per-K/V token-major views
+    [num_blocks, block_size, num_kv_heads, head_dim] (the LBNHC layout; its
+    legacy alias NHD resolves to it), K and V sliced from the
+    [2, num_blocks, ...] allocation the Ascend backend binds for it. On
+    replay it writes its span like _HeadMajorLayer does."""
+
+    def __init__(self, layer_name, kv_heads, head_dim, block_size):
+        stack = torch.zeros(2, _NUM_BLOCKS, block_size, kv_heads, head_dim)
+        attn = SimpleNamespace(kv_cache=[stack[0], stack[1]], layer_name=layer_name)
+        self.self_attn = SimpleNamespace(attn=attn)
+
+    def __call__(self, positions, hidden_states, residual):
+        slots = get_forward_context().attn_metadata[self.self_attn.attn.layer_name].slot_mapping.long()
+        for cache in self.self_attn.attn.kv_cache:
+            cache[slots // cache.shape[1], slots % cache.shape[1], :, :] += 1.0
+        return hidden_states + 1.0, residual
+
+
 class _Stack:
     def __init__(self, layers):
         self.layers = layers
@@ -162,13 +193,18 @@ class _Stack:
         return torch.zeros(input_ids.shape[0], 8)
 
 
-def _model_for(vllm_config, block_size=None):
-    """A model whose layers bind head-major views sized like the parsed
-    configuration (the model's own KV heads and head size)."""
+def _model_for(vllm_config, block_size=None, token_axis=None):
+    """A model whose layers bind per-K/V views sized like the parsed
+    configuration (the model's own KV heads and head size), for the layout
+    family the configuration resolved to unless `token_axis` names another
+    (2: head-major LBHNC/HND views, 1: token-major LBNHC/NHD views)."""
     block_size = vllm_config.cache_config.block_size if block_size is None else block_size
     kv_heads = vllm_config.model_config.get_num_kv_heads(vllm_config.parallel_config)
     head_dim = vllm_config.model_config.get_head_size()
-    layers = [_HeadMajorLayer(f"model.layers.{i}", kv_heads, head_dim, block_size) for i in range(_NUM_LAYERS)]
+    if token_axis is None:
+        token_axis = _TOKEN_AXES[vllm_config.cache_config.kv_cache_layout]
+    layer_cls = _HeadMajorLayer if token_axis == 2 else _TokenMajorLayer
+    layers = [layer_cls(f"model.layers.{i}", kv_heads, head_dim, block_size) for i in range(_NUM_LAYERS)]
     return SimpleNamespace(model=_Stack(layers))
 
 
@@ -264,13 +300,17 @@ def _dispatch_repair_step(runner, binding):
         )
 
 
-def _span_written(model):
+def _span_written(model, token_axis=2):
     """Per layer, how many span rows K and V hold, and whether anything
-    outside the authorized rows was touched."""
+    outside the authorized rows was touched (token_axis: the view dim that
+    indexes within-block tokens, 2 for head-major and 1 for token-major
+    views)."""
     per_layer = []
     for layer in model.model.layers:
         caches = layer.self_attn.attn.kv_cache
-        in_span = [cache[_WRITE_BLOCK, :, SPAN[0] : SPAN[1], :].sum().item() for cache in caches]
+        span: list[Any] = [slice(None)] * caches[0].dim()
+        span[0], span[token_axis] = _WRITE_BLOCK, slice(SPAN[0], SPAN[1])
+        in_span = [cache[tuple(span)].sum().item() for cache in caches]
         total = [cache.sum().item() for cache in caches]
         per_layer.append((in_span, total))
     return per_layer
@@ -310,8 +350,9 @@ def test_repair_config_is_refused_for_a_forking_scheduler_mode(monkeypatch, pin_
 # ---------------------------------------------------------------------------
 
 
-def test_init_gate_admits_supported_configuration_with_real_stack(monkeypatch, pin_kv_layout):
-    vllm_config = _parse_repair_config(pin_kv_layout, _LAYOUT_ENV)
+@pytest.mark.parametrize("layout,expected", list(_REPAIRED_LAYOUTS.items()))
+def test_init_gate_admits_supported_configuration_with_real_stack(monkeypatch, pin_kv_layout, layout, expected):
+    vllm_config = _parse_repair_config(pin_kv_layout, layout)
     runner = _runner(vllm_config, _model_for(vllm_config))
 
     NPUModelRunner._check_repair_kv_layout_capability(runner)
@@ -320,29 +361,84 @@ def test_init_gate_admits_supported_configuration_with_real_stack(monkeypatch, p
     assert layer is runner.model.model.layers[0]
     assert layer_path == "model.layers"
     # The binding handed to the executor is this runner's per-K/V
-    # head-major contract for the parsed block size.
+    # contract for the parsed block size: the canonical layout of the
+    # request and its family's token axis.
+    canonical, token_axis = expected
     assert NPUModelRunner._repair_view_binding(runner) == _REPAIR_EXECUTOR.per_kv_repair_binding(
-        _BLOCK_SIZE, 2, "LBHNC"
+        _BLOCK_SIZE, token_axis, canonical
     )
 
 
-def test_init_gate_refuses_default_layout_with_real_stack(monkeypatch, pin_kv_layout):
+@pytest.mark.parametrize("layout", list(_REPAIRED_LAYOUTS))
+def test_init_gate_refuses_views_of_the_other_layout_family_with_real_stack(monkeypatch, pin_kv_layout, layout):
+    """The configuration resolves one layout family and the layers bound
+    the other's views: the real contract finds the wrong size on the bound
+    token axis and the init gate refuses, in both directions."""
+    vllm_config = _parse_repair_config(pin_kv_layout, layout)
+    _, bound_axis = _REPAIRED_LAYOUTS[layout]
+    other_axis = 3 - bound_axis
+    runner = _runner(vllm_config, _model_for(vllm_config, token_axis=other_axis))
+
+    with pytest.raises(RuntimeError, match="repair-fence compatible") as excinfo:
+        NPUModelRunner._check_repair_kv_layout_capability(runner)
+
+    assert f"on the bound token axis (dim {bound_axis})" in str(excinfo.value)
+
+
+def test_init_gate_refuses_head_major_views_under_the_default_token_major_layout(monkeypatch, pin_kv_layout):
     vllm_config = _parse_repair_config(pin_kv_layout, None)
     # Without an explicit choice the engine resolves the token-major layout.
     assert vllm_config.cache_config.kv_cache_layout == "LBNHC"
-    runner = _runner(vllm_config, _model_for(vllm_config))
+    runner = _runner(vllm_config, _model_for(vllm_config, token_axis=2))
 
-    with pytest.raises(RuntimeError, match="head-major KV cache layouts"):
+    with pytest.raises(RuntimeError, match="repair-fence compatible") as excinfo:
         NPUModelRunner._check_repair_kv_layout_capability(runner)
 
+    assert "on the bound token axis (dim 1)" in str(excinfo.value)
 
-def test_init_gate_refuses_contradicting_layer_geometry_with_real_stack(monkeypatch, pin_kv_layout):
-    vllm_config = _parse_repair_config(pin_kv_layout, _LAYOUT_ENV)
-    # The layer bound 64-token blocks while the parsed configuration says 128.
+
+@pytest.mark.parametrize("layout", ["NHD", "LBNHC"])
+def test_init_gate_refuses_token_major_views_with_head_major_strides(monkeypatch, pin_kv_layout, layout):
+    """Views with the token-major SHAPE cut from a head-major allocation:
+    the bound token axis carries the block size, but the strides are not a
+    per-K/V plane's. The real contract refuses by strides, not shape."""
+    vllm_config = _parse_repair_config(pin_kv_layout, layout)
+    model = _model_for(vllm_config, token_axis=2)
+    for layer in model.model.layers:
+        layer.self_attn.attn.kv_cache = [cache.transpose(1, 2) for cache in layer.self_attn.attn.kv_cache]
+    assert model.model.layers[0].self_attn.attn.kv_cache[0].shape[1] == _BLOCK_SIZE
+    runner = _runner(vllm_config, model)
+
+    with pytest.raises(RuntimeError, match="repair-fence compatible") as excinfo:
+        NPUModelRunner._check_repair_kv_layout_capability(runner)
+
+    assert "strides" in str(excinfo.value)
+    assert "are not consistent with a per-K/V plane" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("layout", list(_REPAIRED_LAYOUTS))
+def test_init_gate_refuses_contradicting_layer_geometry_with_real_stack(monkeypatch, pin_kv_layout, layout):
+    vllm_config = _parse_repair_config(pin_kv_layout, layout)
+    # The layers bound 64-token blocks while the parsed configuration says 128.
     runner = _runner(vllm_config, _model_for(vllm_config, block_size=64))
 
     with pytest.raises(RuntimeError, match="repair-fence compatible"):
         NPUModelRunner._check_repair_kv_layout_capability(runner)
+
+
+def test_init_gate_refuses_layout_without_per_kv_convention_with_real_stack(monkeypatch, pin_kv_layout):
+    """BLHNC resolves like any other layout, but this runner has no per-K/V
+    view convention for it: the binding itself refuses before a view is
+    consulted, whichever views the layers bound."""
+    vllm_config = _parse_repair_config(pin_kv_layout, "BLHNC")
+    assert vllm_config.cache_config.kv_cache_layout == "BLHNC"
+    for token_axis in (1, 2):
+        runner = _runner(vllm_config, _model_for(vllm_config, token_axis=token_axis))
+
+        with pytest.raises(RuntimeError, match="repair-fence compatible") as excinfo:
+            NPUModelRunner._check_repair_kv_layout_capability(runner)
+
+        assert "the KV cache layout 'BLHNC' has no per-K/V view convention" in str(excinfo.value)
 
 
 # ---------------------------------------------------------------------------
