@@ -206,11 +206,11 @@ def test_window_continuation_uses_native_full_keys_and_private_unhashed_pages(ow
     )
     w.cache_transfer_granularity = 2
     w.token_database = SimpleNamespace(store_mask=lambda *_: (public,), load_mask=lambda *_: (public,))
-    req.store_masks = w._compute_reachable_store_masks(req)
-    assert np.flatnonzero(req.store_masks[0]).tolist() == [3, *window_pages]
+    req.transfer.store_masks = w._compute_reachable_store_masks(req)
+    assert np.flatnonzero(req.transfer.store_masks[0]).tolist() == [3, *window_pages]
     w._data_plane.prepare_sessions([req])
     public_pages = {3, *(page for page in window_pages if page < num_hashes)}
-    assert {key for key in req.save_keys if key.startswith("full:")} == (
+    assert {key for key in req.transfer.save_keys if key.startswith("full:")} == (
         {f"full:h{page}" for page in public_pages} if owner else set()
     )
     w._process_save_for_layer_batch([req], 1)

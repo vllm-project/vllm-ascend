@@ -978,9 +978,9 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             if request.can_save is None or not request.can_save:
                 continue
             if self.use_block_key_layerwise and self.layerwise_offload:
-                start = request.save_key_block_offset
-                end = start + len(request.save_block_keys)
-                tail = request.partial_block_index if request.save_last_block_key else None
+                start = request.transfer.save_key_block_offset
+                end = start + len(request.transfer.save_block_keys)
+                tail = request.partial_block_index if request.transfer.save_last_block_key else None
                 if end > start or tail is not None:
                     request_block_ranges.append(LayerBlockRange(request, start, end, tail))
                 continue
@@ -1132,8 +1132,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         if not self._reused_layers_by_group or end <= 0 or not request.num_prompt_tokens:
             return []
         blocks: Sequence[Sequence[int] | np.ndarray] = request.block_ids_by_group
-        if request.block_ids_by_group_np is not None:
-            blocks = request.block_ids_by_group_np
+        if request.transfer.block_ids_by_group_np is not None:
+            blocks = request.transfer.block_ids_by_group_np
         pages = []
         for spec, groups, manager in self.cache_coordinator.attention_groups:
             if manager is not SlidingWindowManager:
