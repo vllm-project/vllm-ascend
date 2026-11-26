@@ -321,14 +321,17 @@ def _span_written(model, token_axis=2):
 # ---------------------------------------------------------------------------
 
 
-def test_supported_repair_config_passes_real_config_parsing(monkeypatch, pin_kv_layout):
-    vllm_config = _parse_repair_config(pin_kv_layout, _LAYOUT_ENV)
+@pytest.mark.parametrize("layout,expected", list(_REPAIRED_LAYOUTS.items()))
+def test_supported_repair_config_passes_real_config_parsing(monkeypatch, pin_kv_layout, layout, expected):
+    vllm_config = _parse_repair_config(pin_kv_layout, layout)
+    canonical, _ = expected
 
     # Real parsing: the Core policy literal accepts 'repair' and resolves
-    # the HND alias to its canonical layout name; the Ascend platform
-    # validation inside create_engine_config() admitted the policy.
+    # every supported request name, the legacy aliases included, to its
+    # canonical layout; the Ascend platform validation inside
+    # create_engine_config() admitted the policy.
     assert vllm_config.kv_transfer_config.kv_load_failure_policy == "repair"
-    assert vllm_config.cache_config.kv_cache_layout == "LBHNC"
+    assert vllm_config.cache_config.kv_cache_layout == canonical
     assert vllm_config.cache_config.block_size == _BLOCK_SIZE
 
 
@@ -463,8 +466,10 @@ def test_repair_steps_reach_the_inherited_dispatch():
     assert "_repair_view_binding" in GPUModelRunner.__dict__
 
 
-def test_repair_step_commits_with_the_runner_binding(monkeypatch, pin_kv_layout):
-    vllm_config = _parse_repair_config(pin_kv_layout, _LAYOUT_ENV)
+@pytest.mark.parametrize("layout,expected", list(_REPAIRED_LAYOUTS.items()))
+def test_repair_step_commits_with_the_runner_binding(monkeypatch, pin_kv_layout, layout, expected):
+    vllm_config = _parse_repair_config(pin_kv_layout, layout)
+    _, token_axis = expected
     runner = _runner(vllm_config, _model_for(vllm_config))
 
     (report,) = _dispatch_repair_step(runner, NPUModelRunner._repair_view_binding(runner))
@@ -475,9 +480,9 @@ def test_repair_step_commits_with_the_runner_binding(monkeypatch, pin_kv_layout)
     assert report.structural_check
     # Layers [0, layer_end) replayed exactly the authorized span once, in
     # K and V; the neighbors in the block and the untouched layers are intact.
-    span_rows = (SPAN[1] - SPAN[0]) * runner.model.model.layers[0].self_attn.attn.kv_cache[0].shape[1]
-    span_rows *= runner.model.model.layers[0].self_attn.attn.kv_cache[0].shape[3]
-    for index, (in_span, total) in enumerate(_span_written(runner.model)):
+    cache = runner.model.model.layers[0].self_attn.attn.kv_cache[0]
+    span_rows = (SPAN[1] - SPAN[0]) * (cache.numel() // (_NUM_BLOCKS * _BLOCK_SIZE))
+    for index, (in_span, total) in enumerate(_span_written(runner.model, token_axis)):
         if index < _LAYER_END:
             assert in_span == [span_rows, span_rows]
             assert total == [span_rows, span_rows]
@@ -486,16 +491,18 @@ def test_repair_step_commits_with_the_runner_binding(monkeypatch, pin_kv_layout)
             assert total == [0.0, 0.0]
 
 
-def test_repair_step_is_refused_with_a_core_binding_on_per_kv_views(monkeypatch, pin_kv_layout):
+@pytest.mark.parametrize("layout,expected", list(_REPAIRED_LAYOUTS.items()))
+def test_repair_step_is_refused_with_a_core_binding_on_per_kv_views(monkeypatch, pin_kv_layout, layout, expected):
     """The base runner's core-logical binding contradicts the per-K/V
     views this runner binds: the real executor refuses before any layer
     runs, and both buffers stay intact."""
-    vllm_config = _parse_repair_config(pin_kv_layout, _LAYOUT_ENV)
+    vllm_config = _parse_repair_config(pin_kv_layout, layout)
+    canonical, token_axis = expected
     runner = _runner(vllm_config, _model_for(vllm_config))
 
-    (report,) = _dispatch_repair_step(runner, _REPAIR_EXECUTOR.core_logical_repair_binding(_BLOCK_SIZE, "LBHNC"))
+    (report,) = _dispatch_repair_step(runner, _REPAIR_EXECUTOR.core_logical_repair_binding(_BLOCK_SIZE, canonical))
 
     assert report.aborted
     assert report.executed_layers == 0
     assert not report.structural_check
-    assert _span_written(runner.model) == [([0.0, 0.0], [0.0, 0.0])] * _NUM_LAYERS
+    assert _span_written(runner.model, token_axis) == [([0.0, 0.0], [0.0, 0.0])] * _NUM_LAYERS

@@ -41,6 +41,7 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
+from vllm.config.cache import CacheConfig
 
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
@@ -277,6 +278,19 @@ def test_gate_admits_token_major_layout_through_binding_contract(monkeypatch, kv
     assert NPUModelRunner._repair_view_binding(runner) == expected
 
 
+@pytest.mark.parametrize("kv_cache_layout", _HEAD_MAJOR_LAYOUTS)
+def test_gate_admits_head_major_layout_through_binding_contract(monkeypatch, kv_cache_layout):
+    """The head-major (LBHNC, alias HND) control: admitted through the same
+    contract on head-major views, with the dim-2 token axis and the canonical
+    name in the binding."""
+    _inject_repair_executor(monkeypatch)
+    runner = _make_runner(model=_model(token_axis=2), kv_cache_layout=kv_cache_layout)
+
+    runner._check_repair_kv_layout_capability()
+
+    assert NPUModelRunner._repair_view_binding(runner) == _binding(_BLOCK_SIZE, 2, "LBHNC")
+
+
 def test_gate_passes_on_hnd_binding_contract(monkeypatch):
     """The per-K/V binding contract validates against the fence layer's
     views: the gate passes without consulting any shape-derived guess."""
@@ -284,16 +298,17 @@ def test_gate_passes_on_hnd_binding_contract(monkeypatch):
     _make_runner()._check_repair_kv_layout_capability()
 
 
-def test_gate_refuses_binding_view_contradiction(monkeypatch):
+@pytest.mark.parametrize("kv_cache_layout", _HEAD_MAJOR_LAYOUTS + _TOKEN_MAJOR_LAYOUTS)
+def test_gate_refuses_binding_view_contradiction(monkeypatch, kv_cache_layout):
     """A fence layer whose bound views contradict the binding (the
     binding-contract verification refuses) fails the init gate with the
-    same guidance as the repair-time fence."""
+    same guidance as the repair-time fence -- for either layout family."""
     _inject_repair_executor(
         monkeypatch,
         geometry_raises=ValueError("the views contradict the per-K/V binding contract"),
     )
     with pytest.raises(RuntimeError, match="VLLM_KV_CACHE_LAYOUT=HND") as excinfo:
-        _make_runner()._check_repair_kv_layout_capability()
+        _make_runner(kv_cache_layout=kv_cache_layout)._check_repair_kv_layout_capability()
     assert "views contradict the per-K/V binding contract" in str(excinfo.value)
     assert "VLLM_KV_CACHE_LAYOUT=NHD or LBNHC" in str(excinfo.value)
 
@@ -373,6 +388,22 @@ def test_gate_admits_unresolved_layout_from_the_env_request(monkeypatch, env_lay
     runner._check_repair_kv_layout_capability()
 
     assert NPUModelRunner._repair_view_binding(runner) == _binding(_BLOCK_SIZE, token_axis, canonical)
+
+
+def test_gate_reads_the_canonical_layout_through_the_cache_config(monkeypatch):
+    """With a real CacheConfig the layout and its canonical name come from
+    Core's own accessor: an NHD request recorded on the config binds the
+    token-major convention under the canonical LBNHC name."""
+    _inject_repair_executor(monkeypatch)
+    _pin_env_layout(monkeypatch, "HND")  # a stale environment request must not win
+    cache_config = CacheConfig(block_size=_BLOCK_SIZE)
+    cache_config.kv_cache_layout = "NHD"
+    runner = _make_runner(model=_model(token_axis=1))
+    runner.vllm_config.cache_config = cache_config
+
+    runner._check_repair_kv_layout_capability()
+
+    assert NPUModelRunner._repair_view_binding(runner) == _binding(_BLOCK_SIZE, 1, "LBNHC")
 
 
 def test_gate_noop_when_repair_executor_absent(monkeypatch):
@@ -482,12 +513,13 @@ def test_discovery_skips_stacks_without_the_fence_seam(monkeypatch):
     _make_runner(model=model)._check_repair_kv_layout_capability()
 
 
-def test_discovery_refuses_when_no_decoder_layer_exists(monkeypatch):
+@pytest.mark.parametrize("kv_cache_layout", _HEAD_MAJOR_LAYOUTS + _TOKEN_MAJOR_LAYOUTS)
+def test_discovery_refuses_when_no_decoder_layer_exists(monkeypatch, kv_cache_layout):
     """No seam anywhere: a clear, actionable refusal - never a wrong block size."""
     _inject_repair_executor(monkeypatch)
     with pytest.raises(RuntimeError, match="self_attn") as excinfo:
         _make_runner(
-            model=SimpleNamespace(transformer=SimpleNamespace(encoder=_stack([])))
+            model=SimpleNamespace(transformer=SimpleNamespace(encoder=_stack([]))), kv_cache_layout=kv_cache_layout
         )._check_repair_kv_layout_capability()
     assert "unsupported" in str(excinfo.value)
     assert "'fail' or 'recompute'" in str(excinfo.value)
