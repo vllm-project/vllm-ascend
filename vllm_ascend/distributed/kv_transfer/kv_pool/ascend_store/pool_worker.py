@@ -1211,12 +1211,41 @@ class BaseKVPoolWorker(ABC):
         runs last in post_forward: release the staging so the next step
         drains afresh.
         """
+        statements = self._take_non_terminal_attestations()
         if self.evidence_buffer is None:
-            return []
+            return statements
         staged = self._evidence_step_attempts()
-        attestations = [evidence.to_attestation() for evidence in staged]
         self._evidence_staged = None
-        return attestations
+        return statements + [evidence.to_attestation() for evidence in staged]
+
+    def _take_non_terminal_attestations(self) -> list:
+        """Liveness statements of receives that failed with an unknown transport
+        writer state, whatever the failure policy (they are not evidence)."""
+        take = getattr(self.kv_recv_thread, "take_non_terminal_attestations", None)
+        return list(take()) if take is not None else []
+
+    def _get_with_writer_state(self, keys, addrs, sizes) -> tuple[list | None, bool]:
+        """The backend GET and whether its result may come with a native writer
+        still running (backends without the classifier never do)."""
+        get_with_state = getattr(self.m_store, "get_with_writer_state", None)
+        if get_with_state is not None:
+            return get_with_state(keys, addrs, sizes)
+        return self.m_store.get(keys, addrs, sizes), False
+
+    def _sync_get_or_raise(self, req_id: str, keys, addrs, sizes) -> list | None:
+        """GET of the synchronous load path (load_async=False). The forward
+        cannot park a claim: a failure with an unknown transport writer state
+        ends the worker here, before anything reuses the blocks."""
+        started = time.perf_counter()
+        ret, writer_unknown = self._get_with_writer_state(keys, addrs, sizes)
+        if writer_unknown:
+            raise RuntimeError(
+                f"KV load of request {req_id} failed with an unknown transport "
+                f"writer state after {time.perf_counter() - started:.1f}s ({len(keys)} "
+                "keys): its blocks may still be written by the transport. Restart "
+                "the engine."
+            )
+        return ret
 
     def wait_for_previous_save(self) -> None:
         save_batch = self._previous_save_batch
@@ -1985,7 +2014,7 @@ class KVPoolWorker(BaseKVPoolWorker):
                 key_list_c[:3],
             )
             load_get_start = time.perf_counter()
-            ret = self.m_store.get(key_list_c, addr_list_c, size_list_c)
+            ret = self._sync_get_or_raise(request.req_id, key_list_c, addr_list_c, size_list_c)
             self._record_kv_connector_operation(
                 "load_get",
                 time.perf_counter() - load_get_start,
@@ -2135,7 +2164,7 @@ class KVPoolWorker(BaseKVPoolWorker):
             keys_c[:3],
         )
         load_get_start = time.perf_counter()
-        ret = self.m_store.get(keys_c, addrs_c, sizes_c)
+        ret = self._sync_get_or_raise("<tp-mismatch load>", keys_c, addrs_c, sizes_c)
         self._record_kv_connector_operation(
             "load_get",
             time.perf_counter() - load_get_start,

@@ -3,6 +3,7 @@ import functools
 import json
 import os
 import threading
+import time
 from dataclasses import dataclass
 from typing import Any, NamedTuple
 
@@ -308,6 +309,38 @@ def _inject_store_qos(extra_config: dict[str, Any] | None) -> None:
         "Injected store.comm_resource_config.qos=%d from kv_connector_extra_config into ASCEND_GLOBAL_RESOURCE_CONFIG.",
         qos,
     )
+
+
+# Mooncake's store client stops waiting for a batch after this many seconds
+# and reports its keys as TRANSFER_FAIL while the native transfer keeps
+# running (mooncake-store/src/transfer_task.cpp, timeout_milliseconds).
+MOONCAKE_STORE_WAIT_TIMEOUT_S = 60.0
+# not set (transfer_executor_base.h, transfer_timeout).
+
+
+def writer_state_unknown(result: list[int] | None, elapsed_s: float) -> bool:
+    """Whether a failed GET may still have a native writer running.
+
+    Mooncake reports a timed-out transfer exactly like a missing key, so the
+    duration of the call is the only discriminator: a failure that needed at
+    least the transport's per-attempt timeout (three attempts are made) or
+    the store's own wait limit may have left the transfer running. A
+    successful batch is terminal whatever its duration.
+    """
+    if not any(code < 0 for code in result or ()):
+        return False
+    if elapsed_s >= MOONCAKE_STORE_WAIT_TIMEOUT_S:
+        return True
+    return elapsed_s >= _transfer_timeout_s()
+
+
+def _transfer_timeout_s() -> float:
+    # Imported here: the helper pulls in the distributed worker state.
+    from vllm_ascend.distributed.kv_transfer.utils.utils import (
+        get_transfer_timeout_value,
+    )
+
+    return get_transfer_timeout_value() / 1000.0
 
 
 class MooncakeBackend(Backend):
@@ -780,6 +813,18 @@ class MooncakeBackend(Backend):
         *,
         memory_location: MemoryLocation | None = None,
     ):
+        return self.get_with_writer_state(keys, addrs, sizes, memory_location=memory_location)[0]
+
+    def get_with_writer_state(
+        self,
+        keys: list[str],
+        addrs: list[list[int]],
+        sizes: list[list[int]],
+        *,
+        memory_location: MemoryLocation | None = None,
+    ) -> tuple[list[int] | None, bool]:
+        """`get()`, plus whether the result may come with a native writer
+        still running (`writer_state_unknown`)."""
         if memory_location is MemoryLocation.HOST:
             raise ValueError("Mooncake does not support Host pool transfers")
         if self._lazy_init and not self._store_initialized:
@@ -790,7 +835,8 @@ class MooncakeBackend(Backend):
                 len(keys),
             )
             logger.debug("Failed to get key details. keys=%s", keys)
-            return
+            # Nothing was submitted: no writer can exist.
+            return None, False
         assert self.store is not None
         logger.debug(
             "MooncakeBackend.get enter keys=%d sample_keys=%s",
@@ -799,7 +845,9 @@ class MooncakeBackend(Backend):
         )
         try:
             _emit_whole_key_debug_event("get", len(keys))
+            started = time.perf_counter()
             res = self.store.batch_get_into_multi_buffers(keys, addrs, sizes)
+            elapsed = time.perf_counter() - started
             res_list = list(res)
             failed_codes = [int(value) for value in res_list if value < 0]
             failed_count = len(failed_codes)
@@ -815,7 +863,7 @@ class MooncakeBackend(Backend):
             for i, value in enumerate(res_list):
                 if value > 0:
                     res_list[i] = 0
-            return res_list
+            return res_list, writer_state_unknown(res_list, elapsed)
         except Exception as e:
             logger.error(
                 "Failed to get %d keys out of %d. type=%s, error=%s. Check store state and network.",
@@ -825,7 +873,8 @@ class MooncakeBackend(Backend):
                 e,
             )
             logger.debug("Failed to get key details. keys=%s", keys)
-            return None
+            # The binding raised: the state of any submitted transfer is unknown.
+            return None, True
 
 
 @dataclass

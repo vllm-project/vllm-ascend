@@ -946,6 +946,17 @@ class KVPoolScheduler(BaseKVPoolScheduler):
                 request_and_blocks = self._unfinished_requests.get(request_id)
                 if request_and_blocks is not None and not request_and_blocks[0].is_finished():
                     self._failed_external_load_req_ids.add(request_id)
+        uncertain = {
+            attestation.request_id
+            for attestation in connector_output.load_attestations or ()
+            if not attestation.terminal
+        }
+        if uncertain:
+            # Receives that failed with an unknown transport writer state: no
+            # finished record will follow for them, so stop naming them as
+            # loading, and never offer the hit again.
+            self._async_loading_req_ids.difference_update(uncertain)
+            self._failed_external_load_req_ids.update(uncertain)
         super().update_connector_output(connector_output)
         meta = connector_output.kv_connector_worker_meta
         if isinstance(meta, AscendStoreKVConnectorWorkerMetadata) and self._block_pool is not None:

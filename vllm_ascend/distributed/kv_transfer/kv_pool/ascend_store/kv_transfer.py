@@ -11,6 +11,7 @@ import numpy as np
 from vllm.distributed.kv_events import BlockStored
 from vllm.logger import logger
 from vllm.v1.core.kv_cache_utils import maybe_convert_block_hash
+from vllm.v1.outputs import KVLoadAttestation
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import AttentionLoadGate
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
@@ -103,6 +104,9 @@ class KVTransferThread(threading.Thread):
         self._fatal_error: BaseException | None = None
         self.save_disabled = threading.Event()
         self.load_disabled = threading.Event()
+        # Liveness statements of receives that failed with an unknown transport
+        # writer state; drained by the worker's get_load_attestations().
+        self.non_terminal_attestations: list[KVLoadAttestation] = []
 
     def _mark_failed_requests(self, requests: list[ReqMeta]) -> None:
         logger.error("Memcache transfer failed for requests=%s", [request.req_id for request in requests])
@@ -186,6 +190,73 @@ class KVTransferThread(threading.Thread):
     def discard_finished_requests(self, req_ids: set[str]) -> None:
         with self.done_task_lock:
             self.finished_requests -= req_ids
+
+    def take_non_terminal_attestations(self) -> list[KVLoadAttestation]:
+        """Drain the statements of receives that failed with an unknown
+        transport writer state (see _quarantine_uncertain_receive)."""
+        with self.done_task_lock:
+            statements, self.non_terminal_attestations = self.non_terminal_attestations, []
+        return statements
+
+    def _quarantine_uncertain_receive(
+        self,
+        req_meta: ReqMeta,
+        key_list: list[str],
+        block_id_list: list[int],
+        ret,
+        evidence,
+        elapsed: float,
+    ) -> None:
+        """A GET failed without the transport being known to be finished.
+
+        No finished record is published: ``finished_recving`` is the
+        scheduler's proof that nothing writes the claim any more, and it
+        keeps the blocks out of its allocator for the rest of the engine's
+        life on the non-terminal attestation recorded here. The attempt's
+        evidence is not evidence; the failed keys' blocks join the
+        per-block channel, which also stops the scheduler role from offering
+        the hit again.
+        """
+        req_id = req_meta.req_id
+        codes = list(ret) if ret is not None else [1] * len(key_list)
+        failed_blocks = sorted(
+            {block_id for block_id, code in zip(block_id_list, codes, strict=True) if code != 0 and block_id > 0}
+        )
+        loaded = sum(1 for code in codes if code == 0)
+        if evidence is not None:
+            self._evidence_buffer.drop_if_identity(req_id, evidence.transfer_generation)
+        generation = req_meta.load_spec.transfer_generation if req_meta.load_spec else None
+        with self.done_task_lock:
+            self.non_terminal_attestations.append(
+                KVLoadAttestation(
+                    request_id=req_id,
+                    expected_objects=len(key_list),
+                    loaded_objects=loaded,
+                    failed_objects=len(key_list) - loaded,
+                    certification="none",
+                    certified_objects=0,
+                    certification_failures=0,
+                    terminal=False,
+                    transfer_generation=generation,
+                    source_rank=self.tp_rank,
+                )
+            )
+        if failed_blocks and len(req_meta.block_ids_by_group) == 1:
+            with self._invalid_block_ids_lock:
+                self._invalid_block_ids.update(failed_blocks)
+        logger.error(
+            "KV receive failed with an unknown transport writer state: req=%s "
+            "tp_rank=%d keys=%d failed_keys=%d codes=%s block_ids=%s call=%.1fs. "
+            "No finished record is published and the claim stays quarantined; "
+            "the engine keeps serving WITHOUT the external KV cache until restart.",
+            req_id,
+            self.tp_rank,
+            len(key_list),
+            len(key_list) - loaded,
+            sorted(set(codes)),
+            failed_blocks,
+            elapsed,
+        )
 
     def raise_if_failed(self) -> None:
         if self._fatal_error is not None:
@@ -1393,9 +1464,14 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
                 len(key_list),
                 key_list[:3],
             )
-            load_get_start = time.perf_counter() if self._record_operation_cb is not None else 0.0
+            load_get_start = time.perf_counter()
+            writer_unknown = False
             if memory_locations is None:
-                ret = self.m_store.get(key_list, addr_list, size_list)
+                get_with_state = getattr(self.m_store, "get_with_writer_state", None)
+                if get_with_state is not None:
+                    ret, writer_unknown = get_with_state(key_list, addr_list, size_list)
+                else:
+                    ret = self.m_store.get(key_list, addr_list, size_list)
             else:
                 ret = get_bulk_by_memory_location(
                     self.m_store,
@@ -1411,6 +1487,18 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
                     time.perf_counter() - load_get_start,
                     len(key_list),
                 )
+            if writer_unknown:
+                # The GET failed without the transport being known to be
+                # finished: no record below may say otherwise.
+                self._quarantine_uncertain_receive(
+                    req_meta,
+                    key_list,
+                    block_id_list,
+                    ret,
+                    evidence,
+                    time.perf_counter() - load_get_start,
+                )
+                return
             if evidence is not None:
                 # The structured evidence channel owns load failures when the
                 # evidence path is active: the flat request-level and
