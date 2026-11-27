@@ -33,10 +33,8 @@ from vllm.config import (
     CacheConfig,
     CompilationMode,
     VllmConfig,
+    get_current_vllm_config_or_none,
     set_current_vllm_config,
-)
-from vllm.config import (
-    get_current_vllm_config as _real_get_current_vllm_config,
 )
 
 from vllm_ascend.ascend_config import init_ascend_config
@@ -138,10 +136,7 @@ def _current_or_cp_config():
     probes only need the parallel sizes. The attention impl, however, reads the
     full VllmConfig, so return the real one whenever a context is active.
     """
-    try:
-        return _real_get_current_vllm_config()
-    except Exception:
-        return _cp_config()
+    return get_current_vllm_config_or_none() or _cp_config()
 
 
 @pytest.fixture(autouse=True)

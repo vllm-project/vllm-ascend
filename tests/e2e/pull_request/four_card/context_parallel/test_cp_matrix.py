@@ -68,8 +68,6 @@ class MatrixCase:
     name: str
     model: str
     input_tokens: int
-    arch: str
-    quantization: str
     runner_kwargs: dict[str, Any]
     cp_kwargs: dict[str, int]
 
@@ -78,8 +76,6 @@ MLA_PCP2_DCP1_CASE = MatrixCase(
     name="mla_pcp2_dcp1",
     model=DSV3_2_MODEL,
     input_tokens=32768,
-    arch="moe",
-    quantization="W8A8",
     runner_kwargs=MLA_RUNNER_KWARGS,
     cp_kwargs={"prefill_context_parallel_size": 2, "decode_context_parallel_size": 1},
 )
@@ -88,8 +84,6 @@ MLA_PCP2_DCP2_CASE = MatrixCase(
     name="mla_pcp2_dcp2",
     model=DSV3_2_MODEL,
     input_tokens=32768,
-    arch="moe",
-    quantization="W8A8",
     runner_kwargs=MLA_RUNNER_KWARGS,
     cp_kwargs={"prefill_context_parallel_size": 2, "decode_context_parallel_size": 2},
 )
@@ -98,8 +92,6 @@ MLA_PCP2_DCP4_CASE = MatrixCase(
     name="mla_pcp2_dcp4",
     model=DSV3_2_MODEL,
     input_tokens=32768,
-    arch="moe",
-    quantization="W8A8",
     runner_kwargs=MLA_RUNNER_KWARGS,
     # DCP reuses the TP x PCP workers, so DCP=PCP*TP is the widest MLA layout.
     cp_kwargs={"prefill_context_parallel_size": 2, "decode_context_parallel_size": 4},
@@ -111,8 +103,6 @@ MLA_STANDALONE_DCP2_CASE = MatrixCase(
     name="mla_standalone_dcp2",
     model=DSV3_2_MODEL,
     input_tokens=8192,
-    arch="moe",
-    quantization="W8A8",
     runner_kwargs={**MLA_RUNNER_KWARGS, "tensor_parallel_size": 2},
     cp_kwargs={"prefill_context_parallel_size": 1, "decode_context_parallel_size": 2},
 )
@@ -160,7 +150,7 @@ def _run_greedy(
     return token_ids
 
 
-def _compare_cp_on_off(case: MatrixCase, graph_mode: str | None, *, known_divergence: bool = False) -> None:
+def _compare_cp_on_off(case: MatrixCase, graph_mode: str | None) -> None:
     prompt_token_ids = _prompt_token_ids(case.input_tokens)
     # Both legs must launch and generate in full; a launch or device failure in
     # either one has to surface as an ordinary test failure.
@@ -180,16 +170,11 @@ def _compare_cp_on_off(case: MatrixCase, graph_mode: str | None, *, known_diverg
     for position, (off_token, on_token) in enumerate(zip(cp_off_tokens, cp_on_tokens, strict=True)):
         if off_token == on_token:
             continue
-        message = (
+        raise AssertionError(
             f"{case.name} ({graph_mode_name}): CP-on token {position} is {on_token}, "
             f"but CP-off generated {off_token}. "
             f"CP-off tokens: {cp_off_tokens}; CP-on tokens: {cp_on_tokens}"
         )
-        if known_divergence:
-            # Both legs ran to completion; only the token stream diverges, which
-            # is a tracked, pre-existing divergence. Anything else stays a failure.
-            pytest.xfail(message)
-        raise AssertionError(message)
 
 
 @pytest.mark.parametrize(
