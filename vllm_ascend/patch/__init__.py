@@ -492,11 +492,19 @@
 #       teardown. The subclass reimplements `__init__`, so it must keep the
 #       upstream CPU group timeout (`--cpu-distributed-timeout-seconds`): a long
 #       weight load synchronizes on that Gloo group.
+#       Bridge only `parallel_state.suspend_device_comms/resume_device_comms`
+#       to the same per-owner sleep adapters for PG-only groups (world and
+#       single-rank groups), retaining registry order and excluding the sleep
+#       anchor. Upstream skips these owners when device_communicator is None.
+#       Checkpoint traversal and normal data-communicator selection are unchanged.
 #    Related PR (if no, explain why):
 #       No, HCCL process-group reuse is Ascend-specific.
 #    Future Plan:
 #       Remove this patch once upstream exposes process-group reuse and teardown
 #       hooks.
+#       Remove the sleep traversal bridge when upstream can discover PG-only
+#       lifecycle participants; keep graph/MoE ordering in the NPU worker until
+#       upstream offers the corresponding lifecycle hooks.
 #
 # ** 6. File: worker/patch_fused_moe.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

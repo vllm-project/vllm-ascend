@@ -109,8 +109,13 @@ class DeepGemmExperts:
             raise ValueError("DeepGEMM fused experts do not support MoE LoRA")
         rl_config = get_ascend_config().rl_config
         # Extra cleanup tears down HCCL, and MegaMoE wake-up does not rebuild the symmetric buffer.
-        if rl_config.enabled and rl_config.sleep_mode_extra_cleanup:
-            raise ValueError("DeepGEMM MegaMoE does not support RL sleep_mode_extra_cleanup. Disable extra cleanup.")
+        if (rl_config.enabled and rl_config.sleep_mode_extra_cleanup) or getattr(
+            config.model_config, "enable_nccl_comm_suspend", False
+        ):
+            raise ValueError(
+                "DeepGEMM MegaMoE does not support HCCL sleep cleanup. "
+                "Disable sleep_mode_extra_cleanup and enable_nccl_comm_suspend."
+            )
         if layer.apply_router_weight_on_input:
             raise ValueError("MegaMoE expects output routing weights")
         if getattr(moe.activation, "value", moe.activation) != "silu":
