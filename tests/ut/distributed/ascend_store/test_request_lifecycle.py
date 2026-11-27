@@ -32,7 +32,6 @@ from vllm.v1.structured_output import StructuredOutputManager
 from tests.ut.kv_offload.utils import assert_scheduler_empty, create_model_runner_output, create_vllm_config
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSlidingWindowMLASpec, is_prefix_cacheable
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import pool_worker
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import backend_map
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import Backend
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import (
     KVCacheStoreRecvingThread,
@@ -164,7 +163,14 @@ def cache_layout(request, speculative_method):
 @pytest.fixture
 def devices_and_store(monkeypatch):
     monkeypatch.setattr(MemoryBackend, "payloads", {})
-    monkeypatch.setitem(backend_map, "cpu", {"path": __name__, "name": "MemoryBackend"})
+    # Patch the map the worker actually reads. A test module collected earlier in
+    # the same pytest process (e.g. tests/ut/worker) can import the real
+    # ascend_store package before this directory's _mock_deps shadows it with stub
+    # packages; the already-imported pool_worker then keeps the real backend_map
+    # while a fresh "from ...backend import backend_map" would bind the stub's
+    # copy. Patching through pool_worker is the same dict in the ordinary order
+    # and stays correct in both.
+    monkeypatch.setitem(pool_worker.backend_map, "cpu", {"path": __name__, "name": "MemoryBackend"})
     monkeypatch.setattr(pool_worker, "get_tensor_model_parallel_rank", lambda: 0)
     monkeypatch.setattr(pool_worker, "get_tensor_model_parallel_world_size", lambda: 1)
     monkeypatch.setattr(pool_worker, "get_pcp_group", lambda: SimpleNamespace(world_size=1))
