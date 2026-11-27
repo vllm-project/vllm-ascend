@@ -76,7 +76,7 @@ vLLM 昇腾插件 (`vllm-ascend`) 是一个由社区维护的让vLLM在 Huawei A
         - A2: `swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261128161700-910b-ubuntu22.04-py3.12`
         - A3: `swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261128161700-a3-ubuntu22.04-py3.12`
         - 950PR & 950DT: `swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261128161700-950-ubuntu22.04-py3.12`
-    - PyTorch == 2.10.0, TorchNPU == 2.10.0.post7
+    - PyTorch == 2.13.0, TorchNPU == 2.13.0
     - vLLM （与vllm-ascend版本一致）
 
 ## 访问昇腾NPU
