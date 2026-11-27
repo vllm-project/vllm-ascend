@@ -17,6 +17,9 @@ class LayerwiseKeyBuilder:
     dcp_size: int = 1
     dcp_sharded_group_ids: set[int] | None = None
     namespace: str = ""
+    # Single-owner groups pin every key to the owning stage; lookups must not
+    # probe stages that never write them.
+    pinned_stages: dict[int, int] = field(default_factory=dict)
 
     def make_full_key(
         self,
@@ -27,7 +30,7 @@ class LayerwiseKeyBuilder:
         pcp_rank: int = 0,
         dcp_rank: int | None = None,
     ) -> str:
-        key = self.make_base_key(group_id, block_hash, rank, stage)
+        key = self.make_base_key(group_id, block_hash, rank, self.pinned_stages.get(group_id, stage))
         return self._add_shard_coordinates(key, group_id, pcp_rank, dcp_rank)
 
     def _uses_dcp_keys(self, group_id: int) -> bool:
@@ -46,12 +49,13 @@ class LayerwiseKeyBuilder:
         return key
 
     def make_hit_check_keys(self, group_id: int, block_hash: str, num_ranks: int) -> list[str]:
-        """Require every distinct shard on every PP stage."""
+        """Require every distinct shard on every owning PP stage."""
         pcp_size = self.pcp_size if group_id in self.pcp_sharded_group_ids else 1
         dcp_size = self.dcp_size if self._uses_dcp_keys(group_id) else 1
+        stages = (self.pinned_stages[group_id],) if group_id in self.pinned_stages else range(self.pp_size)
         return [
             self.make_full_key(group_id, block_hash, rank, stage, pcp_rank, dcp_rank)
-            for stage in range(self.pp_size)
+            for stage in stages
             for pcp_rank in range(pcp_size)
             for dcp_rank in range(dcp_size)
             for rank in range(num_ranks)
@@ -77,6 +81,7 @@ class LayerwiseKeyBuilder:
         hit check. The format is the Memcache wire protocol's and must not
         drift from the scheduler's full-key format.
         """
+        pp_rank = self.pinned_stages.get(group_id, pp_rank)
         pp_tag = f"@pp{pp_rank}" if self.pp_size > 1 else ""
         key = f"{model_name}@partial@{req_id}@{group_id}@{block_index}@{end_token}{pp_tag}@{head_or_tp_rank}"
         return self._add_shard_coordinates(key, group_id, pcp_rank, dcp_rank)
