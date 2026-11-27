@@ -38,6 +38,7 @@ def qsa_select_paged_tokens_lightning_v2(
     compress_ratio: int,
     out: torch.Tensor | None = None,
     *,
+    out_initialized: bool = False,
     main_key: torch.Tensor | None = None,
     main_value: torch.Tensor | None = None,
     main_key_cache: torch.Tensor | None = None,
@@ -76,7 +77,8 @@ def qsa_select_paged_tokens_lightning_v2(
     output_width = token_topk + compress_ratio - 1
     if out is None:
         out = torch.empty((rows, output_width), dtype=torch.int32, device=query.device)
-    out.fill_(-1)
+    if not out_initialized:
+        out.fill_(-1)
     if not rows:
         return out
 
@@ -102,7 +104,8 @@ def qsa_select_paged_tokens_lightning_v2(
     # MRV2 prepares one schedule outside the layer loop. A caller that trims
     # the query further must regenerate it for the new boundary instead.
     metadata = getattr(attn_metadata, "qsa_lightning_v2_metadata", None)
-    if metadata is None or rows != attn_metadata.num_actual_tokens:
+    prepared_rows = int(getattr(attn_metadata, "qsa_num_live_tokens", attn_metadata.num_actual_tokens))
+    if metadata is None or rows != prepared_rows:
         metadata = torch.ops.cann_ops_transformer.lightning_indexer_metadata(
             query.shape[1],
             1,
