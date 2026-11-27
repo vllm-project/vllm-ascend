@@ -1099,13 +1099,29 @@ def test_compare_tool_imports_only_the_standard_library():
     assert not modules & {"re", "regex", "vllm", "torch", "yaml", "vllm_ascend"}
 
 
-def test_token_fragment_escapes_the_table_separator():
+def test_token_fragment_stays_plain_for_the_json_report():
     fragment = compare_tool.token_fragment(["a", "b", "c", "d", "e"], 2)
 
-    # The fragment is rendered inside a Markdown table cell: a bare pipe would
-    # split the row into extra cells, so every separator has to be escaped.
-    assert fragment == "a \\| b \\| c \\| d \\| e"
-    assert fragment.count("|") == fragment.count("\\|") == 4
+    # The fragment is stored in the JSON report and in verdict reasons, where a
+    # Markdown escape would be a lie; only the Markdown renderer escapes it.
+    assert fragment == "a | b | c | d | e"
+
+
+def test_json_fragments_carry_no_markdown_escape(tmp_path: Path):
+    records_a = [make_record("g1", ["alpha", "beta", "gamma"], backend="mrv1", temperature=0.0)]
+    records_b = [make_record("g1", ["alpha", "beta", "ZETA"], backend="mrv2", temperature=0.0)]
+    path_a, path_b = write_pair(tmp_path, records_a, records_b)
+    out = tmp_path / "report.json"
+
+    code = compare_tool.main(
+        ["compare", "--a", str(path_a), "--b", str(path_b), "--out", str(out), "--min-comparable-positions", "0"]
+    )
+
+    assert code == compare_tool.EXIT_MISMATCH
+    record = json.loads(out.read_text(encoding="utf-8"))["records"][0]
+    assert record["fragment_a"] == "alpha | beta | gamma"
+    assert record["fragment_b"] == "alpha | beta | ZETA"
+    assert "\\|" not in record["verdict_reason"]
 
 
 def test_divergence_table_row_keeps_its_cells(tmp_path: Path):

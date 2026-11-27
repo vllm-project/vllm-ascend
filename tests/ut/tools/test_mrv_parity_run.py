@@ -1520,6 +1520,35 @@ def test_health_url_without_a_scheme_is_rejected_before_launch(tmp_path, monkeyp
     assert "must start with http://" in read_manifest(plan)["abort_reason"]
 
 
+def test_unresolved_url_placeholder_keeps_its_variable_message(tmp_path, monkeypatch, capsys):
+    """A URL placeholder must fail as a variable problem, not as a scheme problem."""
+    no_http(monkeypatch)
+    executor = FakeExecutor()
+    options = replace(make_options(tmp_path), health_url="${HEALTH_URL}")
+    plan = make_plan(tmp_path)
+
+    code = parity.execute_config(plan, options, executor)
+
+    err = capsys.readouterr().err
+    assert code == parity.EXIT_INPUT_ERROR
+    assert "unresolved placeholder(s)" in err
+    assert "pass --var NAME=VALUE" in err
+    assert "must start with http" not in err
+    assert executor.launches == []
+
+
+def test_unresolved_url_placeholder_is_listed_in_the_dry_run(tmp_path, monkeypatch, capsys):
+    no_http(monkeypatch)
+    options = replace(make_options(tmp_path, dry_run=True), base_url="${BASE_URL}")
+    plan = make_plan(tmp_path)
+
+    assert parity.execute_config(plan, options, FakeExecutor()) == parity.EXIT_INPUT_ERROR
+
+    payload = json.loads(capsys.readouterr().out)
+    locations = {(item["location"], item["variable"]) for item in payload["unresolved_variables"]}
+    assert ("base", "BASE_URL") in locations
+
+
 def test_dry_run_rejects_a_base_url_without_a_scheme(tmp_path, monkeypatch, capsys):
     no_http(monkeypatch)
     executor = FakeExecutor()

@@ -142,9 +142,6 @@ GREEDY_TEMPERATURE = 0.0
 LOGPROB_TOP_K = 5
 MAX_LISTED_ITEMS = 5
 FRAGMENT_RADIUS = 2
-# Fragments sit inside a Markdown table cell, so the join separator must be an
-# escaped pipe; a bare one would split the row into extra cells.
-TOKEN_SEPARATOR = " \\| "
 DEFAULT_MIN_EXACT_MATCH_RATE = 0.90
 DEFAULT_MIN_COMPARABLE_POSITIONS = 16
 DEFAULT_MIN_LOGPROB_COVERAGE = 0.90
@@ -324,15 +321,20 @@ def first_divergence(tokens_a: list[str], tokens_b: list[str]) -> int:
 
 
 def escape_token(token: str) -> str:
-    """Render one token so it cannot break a Markdown table cell."""
+    """Render text so it cannot break a Markdown table cell."""
     return token.replace("|", "\\|").replace("\n", "\\n")
 
 
 def token_fragment(tokens: list[str], position: int) -> str:
-    """Short window of decoded tokens around a divergence, safe inside a Markdown table."""
+    """Short window of decoded tokens around a divergence, kept plain for the reports.
+
+    The JSON report and the verdict reasons store this text as data, so it must not
+    carry Markdown escapes; :func:`render_markdown` escapes it where it becomes a
+    table cell.
+    """
     start = max(0, position - FRAGMENT_RADIUS)
     stop = min(len(tokens), position + FRAGMENT_RADIUS + 1)
-    window = TOKEN_SEPARATOR.join(escape_token(token) for token in tokens[start:stop])
+    window = " | ".join(escape_token(token) for token in tokens[start:stop])
     prefix = "..." if start > 0 else ""
     suffix = "..." if stop < len(tokens) else ""
     return f"{prefix}{window}{suffix}"
@@ -810,7 +812,8 @@ def render_markdown(report: ComparisonReport, metrics: dict[str, Any]) -> str:
     if divergent:
         lines += ["| id | first divergence | a fragment | b fragment |", "|---|---|---|---|"]
         lines += [
-            f"| `{escape_token(diff.record_id)}` | {diff.divergence_at} | `{diff.fragment_a}` | `{diff.fragment_b}` |"
+            f"| `{escape_token(diff.record_id)}` | {diff.divergence_at} "
+            f"| `{escape_token(diff.fragment_a)}` | `{escape_token(diff.fragment_b)}` |"
             for diff in divergent
         ]
         if report.greedy_require_exact:

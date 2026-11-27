@@ -1005,12 +1005,17 @@ def execute_backend(
     rendered, missing = resolver.expand(plan.commands[run.backend], substitute_bare=False)
     run.rendered = rendered
     record(missing, "command")
-    health_url, missing = resolver.expand(options.health_url, substitute_bare=False)
-    record(missing, "health")
-    base_url, missing = resolver.expand(options.base_url, substitute_bare=False)
-    record(missing, "base")
-    validate_url(health_url, "--health-url")
-    validate_url(base_url, "--base-url")
+    health_url, health_missing = resolver.expand(options.health_url, substitute_bare=False)
+    record(health_missing, "health")
+    base_url, base_missing = resolver.expand(options.base_url, substitute_bare=False)
+    record(base_missing, "base")
+    # A URL that still carries an unresolved variable is reported through the
+    # variable problem list (and refused as unusable input); checking its scheme
+    # here would replace that message with a misleading one about the option.
+    if not health_missing:
+        validate_url(health_url, "--health-url")
+    if not base_missing:
+        validate_url(base_url, "--base-url")
     rendered_env, env_problems = resolver.render_all_env()
     for name, entries in env_problems.items():
         record(entries, f"env:{name}")
