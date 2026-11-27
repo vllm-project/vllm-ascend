@@ -108,6 +108,10 @@ class KVTransferThread(threading.Thread):
         # Liveness statements of receives that failed with an unknown transport
         # writer state; drained by the worker's get_load_attestations().
         self.non_terminal_attestations: list[KVLoadAttestation] = []
+        # The repair-evidence hand-off buffer: installed by the receiving
+        # subclass (KVCacheStoreRecvingThread) when the evidence path is on;
+        # None here means the path is disabled for a plain transfer thread.
+        self._evidence_buffer: Any | None = None
 
     def _mark_failed_requests(self, requests: list[ReqMeta]) -> None:
         logger.error("Memcache transfer failed for requests=%s", [request.req_id for request in requests])
@@ -224,7 +228,7 @@ class KVTransferThread(threading.Thread):
             {block_id for block_id, code in zip(block_id_list, codes, strict=True) if code != 0 and block_id > 0}
         )
         loaded = sum(1 for code in codes if code == 0)
-        if evidence is not None:
+        if evidence is not None and self._evidence_buffer is not None:
             self._evidence_buffer.drop_if_identity(req_id, evidence.transfer_generation)
         generation = req_meta.load_spec.transfer_generation if req_meta.load_spec else None
         with self.done_task_lock:

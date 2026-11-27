@@ -40,7 +40,7 @@ import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
 import ctypes
 import os
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -271,7 +271,7 @@ class Engine:
 
     # -- one engine step ---------------------------------------------------
 
-    def step(self, *, recv_progress: bool = True, track: list[Request] = ()) -> SimpleNamespace:
+    def step(self, *, recv_progress: bool = True, track: Sequence[Request] = ()) -> SimpleNamespace:
         out = self.scheduler.schedule()
         meta = out.kv_connector_metadata
         self.worker.handle_preemptions(meta)
@@ -368,8 +368,9 @@ class Engine:
             return EMPTY_MODEL_RUNNER_OUTPUT
         return self.aggregator.aggregate([output])
 
-    def record(self, out, track: list[Request]):
+    def record(self, out, track: Sequence[Request]):
         conn = self.last_connector_output
+        assert conn is not None, "record() runs after a step that produced a connector output"
         row = {
             "step": self.step_no,
             "tokens": out.total_num_scheduled_tokens,
@@ -435,7 +436,13 @@ def engine_factory(monkeypatch):
     engines = []
     with TemporaryDirectory(dir="/tmp") as rpc_dir:
         monkeypatch.setenv("VLLM_RPC_BASE_PATH", rpc_dir)
-        yield lambda policy, **kwargs: engines.append(Engine(policy, **kwargs)) or engines[-1]
+
+        def factory(policy, **kwargs):
+            engine = Engine(policy, **kwargs)
+            engines.append(engine)
+            return engine
+
+        yield factory
     for engine in engines:
         engine.close()
 
@@ -491,7 +498,7 @@ def blocked_get(gate: threading.Event, entered: threading.Event) -> Callable:
     return behaviour
 
 
-def run(engine: Engine, count: int, track: list[Request] = (), **step_kwargs) -> list[dict]:
+def run(engine: Engine, count: int, track: Sequence[Request] = (), **step_kwargs) -> list[dict]:
     """Run `count` steps and return their timeline rows."""
     start = len(engine.timeline)
     for _ in range(count):
@@ -681,7 +688,6 @@ class TestVerdictOfATerminalAttempt:
         assert engine.free_blocks() == free0
         show(engine, "whole-batch failure, policy=repair")
 
-
     @pytest.mark.parametrize("policy", ["repair", "fail"])
     def test_crashed_handler_fails_every_load_it_held_closed(self, engine_factory, policy):
         engine = engine_factory(policy)
@@ -716,7 +722,6 @@ class TestVerdictOfATerminalAttempt:
         assert engine.free_blocks() == free0
         show(engine, f"crashed handler, policy={policy}")
 
-
     @pytest.mark.parametrize("policy", ["repair", "fail"])
     def test_load_offered_to_a_dead_thread(self, engine_factory, policy):
         engine = engine_factory(policy)
@@ -747,7 +752,6 @@ class TestVerdictOfATerminalAttempt:
             assert_recomputed_locally(engine, x0, x3)
         assert engine.free_blocks() == free0
         show(engine, f"load offered to a dead thread, policy={policy}")
-
 
 
 class TestSilentReceiveThread:
