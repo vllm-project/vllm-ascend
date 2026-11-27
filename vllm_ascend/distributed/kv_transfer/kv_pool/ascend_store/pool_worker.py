@@ -33,6 +33,7 @@ from vllm_ascend.core.kv_cache_placement import map_kvpp_layers_to_owners
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     backend_map,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import writer_state_getter
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import DEVICE_BUFFER_ALIGNMENT, BufferDescriptor
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import (
     AscendStoreCoordinator,
@@ -1227,7 +1228,7 @@ class BaseKVPoolWorker(ABC):
     def _get_with_writer_state(self, keys, addrs, sizes) -> tuple[list | None, bool]:
         """The backend GET and whether its result may come with a native writer
         still running (backends without the classifier never do)."""
-        get_with_state = getattr(self.m_store, "get_with_writer_state", None)
+        get_with_state = writer_state_getter(self.m_store)
         if get_with_state is not None:
             return get_with_state(keys, addrs, sizes)
         return self.m_store.get(keys, addrs, sizes), False

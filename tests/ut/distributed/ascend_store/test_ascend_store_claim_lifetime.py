@@ -331,3 +331,36 @@ def test_uncertain_rank_and_healthy_rank_through_the_aggregator(engine_factory, 
     else:
         assert_recomputed_locally(engine, request)
     settle(engine, free0 - CLAIM_BLOCKS)
+
+
+def test_a_store_double_without_the_classifier_takes_the_plain_get_path():
+    """A duck-typed store double auto-creates any attribute; the writer-state
+    probe must not take that attribute for the real classifier (a MagicMock
+    call returns a mock, not a (codes, writer_unknown) tuple). Instance-level
+    injection and a class-level declaration must both still be honoured."""
+    from unittest.mock import MagicMock
+
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
+        writer_state_getter,
+    )
+
+    auto_created = MagicMock()
+    assert writer_state_getter(auto_created) is None
+    auto_created.get.return_value = [0, 0]
+
+    class Injected:
+        def get(self, keys, addrs, sizes):
+            return [0, 0]
+
+    injected = Injected()
+    injected.get_with_writer_state = MethodType(lambda self, keys, addrs, sizes: ([0, 0], True), injected)
+    assert writer_state_getter(injected) is not None
+
+    class Declared:
+        def get(self, keys, addrs, sizes):
+            return [0, 0]
+
+        def get_with_writer_state(self, keys, addrs, sizes):
+            return [0, 0], False
+
+    assert writer_state_getter(Declared()) is not None

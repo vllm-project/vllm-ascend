@@ -37,6 +37,26 @@ def parse_qos_from_extra_config(extra_config: dict[str, Any] | None) -> int | No
     return qos
 
 
+def writer_state_getter(backend: Any):
+    """The backend's `get_with_writer_state` when the backend really provides it.
+
+    `getattr(backend, "get_with_writer_state", None)` alone is not a capability
+    probe: a duck-typed test double (MagicMock) auto-creates any attribute, and
+    calling the created mock returns a mock that cannot be unpacked into
+    `(codes, writer_state_unknown)`. A backend declares the classifier on its
+    class (MooncakeBackend); a test double may inject it on the instance. Both
+    are honoured, an auto-created attribute is not.
+    """
+    getter = getattr(backend, "get_with_writer_state", None)
+    if getter is None:
+        return None
+    if getattr(type(backend), "get_with_writer_state", None) is not None:
+        return getter
+    if "get_with_writer_state" in getattr(backend, "__dict__", {}):
+        return getter
+    return None
+
+
 class BatchResultShapeError(RuntimeError):
     """Raised when a backend returns malformed per-key batch results."""
 

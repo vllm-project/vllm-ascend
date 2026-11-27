@@ -17,6 +17,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence im
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
     Backend,
     require_aligned_batch_results,
+    writer_state_getter,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import MemoryLocation
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.evidence import AscendStoreAttemptEvidence
@@ -1467,7 +1468,7 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
             load_get_start = time.perf_counter()
             writer_unknown = False
             if memory_locations is None:
-                get_with_state = getattr(self.m_store, "get_with_writer_state", None)
+                get_with_state = writer_state_getter(self.m_store)
                 if get_with_state is not None:
                     ret, writer_unknown = get_with_state(key_list, addr_list, size_list)
                 else:
