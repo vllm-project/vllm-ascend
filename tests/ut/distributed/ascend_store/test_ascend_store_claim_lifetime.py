@@ -72,6 +72,17 @@ def parked(engine: Engine, request: Request):
     return engine.scheduler._parked_async_claims[request.request_id]
 
 
+def live_blocks(engine: Engine, request: Request) -> int:
+    """Blocks the request's current table holds (0 once it is finished).
+
+    A request that failed closed onto a fresh local start owns blocks of its
+    own beside the quarantined claim, so the pool must account for both.
+    """
+    if request.request_id not in engine.scheduler.requests:
+        return 0
+    return len(engine.block_ids(request))
+
+
 def settle(engine: Engine, expected_free: int) -> None:
     """Step until the connector's in-flight saves released their references
     to a finished request's blocks, then check the free count."""
@@ -98,9 +109,9 @@ def test_uncertain_receive_publishes_no_record_and_keeps_the_claim(engine_factor
     engine.step(track=[request])  # nothing left to settle
     assert claim.permanent
     assert len(claim.blocks) == CLAIM_BLOCKS
-    # Ownership: the claim is out of the allocator; nothing else is held for
-    # the request any more.
-    assert engine.free_blocks() == free0 - CLAIM_BLOCKS
+    # Ownership: the claim is out of the allocator and never reused; the
+    # request's own fresh-start table is legitimately held on top of it.
+    assert engine.free_blocks() == free0 - CLAIM_BLOCKS - live_blocks(engine, request)
     assert "unknown transport writer state" in caplog.text
     assert "WITHOUT the external KV cache" in caplog.text
     # No finished record; the failed key's block rides the per-block channel
@@ -313,7 +324,7 @@ def test_uncertain_rank_and_healthy_rank_through_the_aggregator(engine_factory, 
     (parked_claim,) = engine.scheduler._parked_async_claims.values()
     assert parked_claim.permanent
     assert len(parked_claim.blocks) == CLAIM_BLOCKS
-    assert engine.free_blocks() == free0 - CLAIM_BLOCKS
+    assert engine.free_blocks() == free0 - CLAIM_BLOCKS - live_blocks(engine, request)
     assert not engine.scheduler.recovery_plans
     if policy == "fail":
         assert request.status == RequestStatus.FINISHED_ERROR
