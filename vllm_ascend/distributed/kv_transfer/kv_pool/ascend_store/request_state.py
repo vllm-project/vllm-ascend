@@ -74,6 +74,11 @@ class RequestTracker:
     # Publish-once gate for partial-hash prefix hits (Qwen4Exp prefill offload).
     partial_tail_sent: bool = False
 
+    # Token position of the last known complete Store boundary-state checkpoint
+    # for this request (seeded from the Store lookup hit when available, else
+    # the local/external resume offset, and advanced on each accepted offload).
+    last_boundary_state_tokens: int = 0
+
     def __init__(
         self,
         req_id: str,
@@ -92,6 +97,7 @@ class RequestTracker:
         block_sizes: list[int] | None = None,
         partial_tail_sent: bool = False,
         session_id: str | None = None,
+        last_boundary_state_tokens: int = 0,
     ) -> None:
         self.req_id = req_id
         self.session_id = session_id
@@ -111,6 +117,7 @@ class RequestTracker:
         self.last_block_gva = last_block_gva
         self.block_sizes = block_sizes
         self.partial_tail_sent = partial_tail_sent
+        self.last_boundary_state_tokens = last_boundary_state_tokens
 
     @property
     def allocated_block_ids(self) -> list[int]:
