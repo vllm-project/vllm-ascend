@@ -1503,3 +1503,46 @@ def test_handle_termination_sigint_records_and_aborts(monkeypatch):
     assert parity.SIGNAL_ABORT_REASON == "terminated by SIGINT"
     assert "SIGINT" in str(excinfo.value)
     assert cleaned == [True]
+
+
+def test_health_url_without_a_scheme_is_rejected_before_launch(tmp_path, monkeypatch, capsys):
+    no_http(monkeypatch)
+    executor = FakeExecutor()
+    options = replace(make_options(tmp_path), health_url="localhost:18000/health")
+    plan = make_plan(tmp_path)
+
+    code = parity.execute_config(plan, options, executor)
+
+    assert code == parity.EXIT_INPUT_ERROR
+    assert "--health-url must start with http:// or https://" in capsys.readouterr().err
+    assert executor.launches == []
+    assert "must start with http://" in read_manifest(plan)["abort_reason"]
+
+
+def test_dry_run_rejects_a_base_url_without_a_scheme(tmp_path, monkeypatch, capsys):
+    no_http(monkeypatch)
+    executor = FakeExecutor()
+    options = replace(make_options(tmp_path, dry_run=True), base_url="127.0.0.1:18000")
+    plan = make_plan(tmp_path)
+
+    code = parity.execute_config(plan, options, executor)
+
+    assert code == parity.EXIT_INPUT_ERROR
+    assert "--base-url must start with http:// or https://" in capsys.readouterr().err
+    assert executor.launches == []
+    assert not plan.data_dir.exists()
+
+
+def test_launch_failure_aborts_with_a_manifest(tmp_path, monkeypatch, capsys):
+    class BrokenLauncher(FakeExecutor):
+        def launch(self, rendered, cwd, env, log_path, port):
+            raise FileNotFoundError(2, "No such file or directory", "sh")
+
+    no_http(monkeypatch)
+    plan = make_plan(tmp_path)
+
+    code = parity.execute_config(plan, make_options(tmp_path), BrokenLauncher())
+
+    assert code == parity.EXIT_INPUT_ERROR
+    assert "cannot launch the mrv1 server" in capsys.readouterr().err
+    assert "cannot launch" in read_manifest(plan)["abort_reason"]

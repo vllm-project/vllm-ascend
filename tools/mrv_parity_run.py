@@ -730,6 +730,17 @@ def format_variable_problems(plan: ConfigPlan, backend: str, problems: list[dict
     return f"{plan.config_yaml or plan.slug} ({backend}): " + "; ".join(parts)
 
 
+def validate_url(url: str, option: str) -> None:
+    """Refuse a URL that cannot be polled, before any server is launched.
+
+    ``urllib`` reports a URL without a scheme as a transport error, so readiness
+    polling would retry it until the whole budget (1800 s by default) is gone and
+    then blame the server. Failing here names the option instead.
+    """
+    if not url.startswith(("http://", "https://")):
+        raise InputError(f"{option} must start with http:// or https://, got {url!r}")
+
+
 def base_variables(port: int, backend: str) -> dict[str, str]:
     """Variables every serve command, health URL and base URL may use."""
     value = BACKEND_VALUES[backend]
@@ -986,6 +997,8 @@ def execute_backend(
     record(missing, "health")
     base_url, missing = resolver.expand(options.base_url, substitute_bare=False)
     record(missing, "base")
+    validate_url(health_url, "--health-url")
+    validate_url(base_url, "--base-url")
     rendered_env, env_problems = resolver.render_all_env()
     for name, entries in env_problems.items():
         record(entries, f"env:{name}")
@@ -1012,7 +1025,12 @@ def execute_backend(
     launch: Launch | None = None
     log_path = run.log_path
     try:
-        launch = executor.launch(rendered, REPO_ROOT, env, log_path, run.port)
+        try:
+            launch = executor.launch(rendered, REPO_ROOT, env, log_path, run.port)
+        except OSError as exc:
+            # A missing sh, a refused exec or an unreadable log must abort with a
+            # manifest, never with a traceback.
+            raise Aborted(f"cannot launch the {run.backend} server: {exc}") from exc
         run.readiness_s = wait_for_health(
             health_url, launch.process, run.readiness_timeout or DEFAULT_READINESS_TIMEOUT
         )
