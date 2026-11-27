@@ -100,6 +100,7 @@ estimated_times:
   tests/e2e/pull_request/one_card/rlhf/state_transitions/test_pause_resume.py: 300
   tests/e2e/pull_request/two_card/rlhf/state_transitions/test_pause_device_idle.py: 120
   tests/e2e/pull_request/two_card/rlhf/state_transitions/test_weight_checker.py: 730
+  tests/e2e/pull_request/one_card/rlhf/state_transitions/test_sleep_graph_reuse.py: 420
   tests/e2e/pull_request/one_card/rlhf/state_transitions/test_sleep_wake.py: 380
   tests/e2e/pull_request/one_card/rlhf/state_transitions/test_sleep_level2_reload.py: 190
   tests/e2e/pull_request/one_card/rlhf/state_transitions/test_release_kv_cache.py: 380
