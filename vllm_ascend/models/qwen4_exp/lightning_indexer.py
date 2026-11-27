@@ -88,11 +88,23 @@ def qsa_select_paged_tokens_lightning_v2(
     # Metadata uses original-token lengths. Only request-sized arrays are
     # materialized; there is no token-wise length or page-table gather.
     lengths = attn_metadata.seq_lens[:requests]
-    weights, cu_query, compressed_lengths, residual_lengths = prepare_qsa_lightning_v2_inputs(
-        query, lengths, attn_metadata.query_start_loc, compress_ratio
-    )
+    compressed_lengths = getattr(attn_metadata, "qsa_compressed_lengths", None)
+    residual_lengths = getattr(attn_metadata, "qsa_residual_lengths", None)
+    cu_seqlens_q = getattr(attn_metadata, "qsa_cu_seqlens_q", None)
+    prepared_rows = int(getattr(attn_metadata, "qsa_num_live_tokens", attn_metadata.num_actual_tokens))
+    weights = getattr(attn_metadata, "qsa_score_weights", None)
+    if (compressed_lengths is None or residual_lengths is None or cu_seqlens_q is None
+            or weights is None or rows != prepared_rows or weights.shape[1] < query.shape[1]):
+        weights, cu_seqlens_q, compressed_lengths, residual_lengths = prepare_qsa_lightning_v2_inputs(
+            query, lengths, attn_metadata.query_start_loc, compress_ratio
+        )
+    else:
+        compressed_lengths = compressed_lengths[:requests]
+        residual_lengths = residual_lengths[:requests]
+        cu_seqlens_q = cu_seqlens_q[: requests + 1]
+        weights = weights[:rows, :query.shape[1]]
     common = dict(
-        cu_seqlens_q=cu_query,
+        cu_seqlens_q=cu_seqlens_q,
         seqused_k=compressed_lengths,
         cmp_residual_k=residual_lengths,
         layout_q="TND",
@@ -104,7 +116,6 @@ def qsa_select_paged_tokens_lightning_v2(
     # MRV2 prepares one schedule outside the layer loop. A caller that trims
     # the query further must regenerate it for the new boundary instead.
     metadata = getattr(attn_metadata, "qsa_lightning_v2_metadata", None)
-    prepared_rows = int(getattr(attn_metadata, "qsa_num_live_tokens", attn_metadata.num_actual_tokens))
     if metadata is None or rows != prepared_rows:
         metadata = torch.ops.cann_ops_transformer.lightning_indexer_metadata(
             query.shape[1],
