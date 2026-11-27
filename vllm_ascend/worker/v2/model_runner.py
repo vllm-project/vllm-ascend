@@ -321,6 +321,18 @@ class NPUModelRunner(GPUModelRunner):
             ),
         )
         self._quantization_validity_pending = False
+        self._async_quantization_validity = None
+        # Native MRV2 generation returns async outputs under either scheduler.
+        # PP1 is already enforced by GS32 configuration; DP1 keeps every EP
+        # participant in the TP group used to aggregate failures.
+        if (
+            self._quantization_validity is not None
+            and not self.is_pooling_model
+            and self.vllm_config.parallel_config.data_parallel_size == 1
+        ):
+            from vllm_ascend.worker.v2.quantization_validity import QuantizationValidityState
+
+            self._async_quantization_validity = QuantizationValidityState()
 
     def _check_quantization_validity(self) -> None:
         from vllm_ascend.ops.fused_moe.vq2a8_gs32 import check_quantization_validity
@@ -333,6 +345,16 @@ class NPUModelRunner(GPUModelRunner):
             raise
         finally:
             self._quantization_validity_pending = False
+
+    def _check_async_quantization_failure(self) -> None:
+        state = getattr(self, "_async_quantization_validity", None)
+        if state is not None:
+            try:
+                state.check()
+            except RuntimeError:
+                self.execute_model_state = None
+                self._quantization_validity_pending = False
+                raise
 
     def _restore_replicated_draft_target_states(self) -> None:
         """Restore target states consumed by a replicated PCP draft."""
@@ -371,6 +393,7 @@ class NPUModelRunner(GPUModelRunner):
         self.execute_model_state = state
 
     def sample_tokens(self, grammar_output):
+        self._check_async_quantization_failure()
         if (
             lmhead_tp_enable()
             and self.prompt_logprobs_worker is not None
@@ -396,7 +419,30 @@ class NPUModelRunner(GPUModelRunner):
         if pcp_manager is not None and isinstance(pcp_manager, AscendPCPManager):
             pcp_manager._sampling_hidden_restored = False
         self._restore_replicated_draft_target_states()
-        output = super().sample_tokens(grammar_output)
+        validity_state = getattr(self, "_async_quantization_validity", None)
+        try:
+            validity = None
+            if (
+                validity_state is not None
+                and self._quantization_validity_pending
+                and self.execute_model_state is not None
+            ):
+                from vllm_ascend.worker.v2.quantization_validity import AsyncQuantizationValidity
+
+                validity = AsyncQuantizationValidity(
+                    self._quantization_validity, self.main_stream, self.output_copy_stream, validity_state
+                )
+                # Ownership transfers to this step's snapshot, not to the next
+                # execute_model, which is free to reuse the stable layer flags.
+                self._quantization_validity_pending = False
+            output = super().sample_tokens(grammar_output)
+            if validity is not None:
+                output = validity.wrap_output(output)
+        except Exception:
+            if validity_state is not None:
+                self.execute_model_state = None
+                self._quantization_validity_pending = False
+            raise
         if self.use_spec_pp and self.is_last_pp_rank:
             assert self.pp_handler is not None
             self.pp_handler.broadcast_drafts()
@@ -706,6 +752,7 @@ class NPUModelRunner(GPUModelRunner):
         context_len: int = 0,
         valid_dummy_state_slots: bool = False,
     ):
+        self._check_async_quantization_failure()
         self._cpp_execution_time_ms = None
         profiling_config = self.ascend_config.scheduler_config.profiling_chunk_config
         execution_start_time = _start_profiling_chunk_timing(
@@ -1220,7 +1267,7 @@ class NPUModelRunner(GPUModelRunner):
         return lmhead_tp_max_num_logits(self.max_num_reqs, self.decode_query_len)
 
     def sample(self, hidden_states, input_batch, grammar_output):
-        """Preserve LM-head TP index padding and check GS32 status before sampling."""
+        """Preserve LM-head TP padding and synchronous GS32 checks when needed."""
         lmhead_tp = lmhead_tp_enable()
         check_validity = getattr(self, "_quantization_validity_pending", False)
         if not lmhead_tp and not check_validity:
