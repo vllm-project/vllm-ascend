@@ -112,6 +112,10 @@ jobs:
       # CPU runners are the Hong Kong pool, which pulls from the local
       # ap-southeast-1 mirror; NPU pools keep the north-12 registry.
       image: ${{ matrix.group.npu_type == 'cpu' && 'swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/atlas_inference/cann' || 'swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann' }}:${{ matrix.group.image_tag }}
+      # The A5 HYBM full mesh needs the host IPC/net namespace; the default
+      # container /dev/shm (64MB) and bridge netns leave the transfer probe
+      # blocked in HYBM init.
+      options: --ipc=host --shm-size=100g --net=host
       env:
         VLLM_LOGGING_LEVEL: ERROR
         VLLM_USE_MODELSCOPE: True
