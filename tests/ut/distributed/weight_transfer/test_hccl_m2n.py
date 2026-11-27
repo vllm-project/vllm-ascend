@@ -22,6 +22,12 @@ from vllm.distributed.weight_transfer.m2n_common import M2NLayout, M2NMesh, M2NP
 
 from vllm_ascend.distributed.device_communicators.pyhccl import HcclSendRecvType, PyHcclCommunicator
 from vllm_ascend.distributed.device_communicators.pyhccl_wrapper import HCCLLibrary, hcclDataTypeEnum
+from vllm_ascend.distributed.weight_transfer.hccl_m2n_packed import (
+    _PackedSlot,
+    plan_batches,
+    plan_packed_batches,
+    transfer_packed_parameters,
+)
 from vllm_ascend.distributed.weight_transfer.hccl_m2n_transport import plan_rank_transfers, transfer_parameter
 
 
@@ -731,3 +737,288 @@ def test_transfer_session_drains_keepalive_before_empty_sync_and_on_error(monkey
         assert len(_TransferSession._unsynchronized_tensors) == before + 2
     finally:
         del _TransferSession._unsynchronized_tensors[before:]
+
+
+def test_plan_batches_packs_mixed_dtypes_within_budget():
+    src = M2NLayout(M2NMesh((1, 1), 0), None)
+    metas = [
+        M2NParamMeta("w0", torch.bfloat16, (4, 4), src),  # 32B
+        M2NParamMeta("norm0", torch.float32, (4,), src),  # 16B
+        M2NParamMeta("w1", torch.bfloat16, (4, 4), src),  # 32B
+        M2NParamMeta("big", torch.float32, (8, 8), src),  # 256B
+        M2NParamMeta("w2", torch.int8, (16,), src),  # 16B
+    ]
+    assert plan_batches(metas, max_bytes=96) == (range(0, 3), range(3, 4), range(4, 5))
+
+
+def test_packed_transfer_mixed_dtypes_and_noncontiguous_slices(monkeypatch):
+    _patch_fake_npu(monkeypatch)
+    src = M2NLayout(M2NMesh((1, 2), 0), (-1, 0))
+    dst = M2NLayout(M2NMesh((1, 4), 2), (-1, 1))
+    tensors = [
+        torch.arange(32, dtype=torch.float32).reshape(4, 8),
+        torch.arange(32, dtype=torch.bfloat16).reshape(4, 8),
+        torch.arange(32, dtype=torch.int8).reshape(4, 8),
+    ]
+    metas = [M2NParamMeta(f"p{i}", t.dtype, tuple(t.shape), src) for i, t in enumerate(tensors)]
+    batches = plan_batches(metas, max_bytes=1024)
+    assert batches == (range(0, 3),)
+
+    queues: dict[tuple[int, int], Queue[torch.Tensor]] = {(s, d): Queue() for s in range(2) for d in range(2, 6)}
+    for rank in range(2):
+        pieces = [plan_rank_transfers(m.shape, src, dst, rank, param_index=i) for i, m in enumerate(metas)]
+        shards = [t.chunk(2, dim=0)[rank] for t in tensors]
+        comm_stream = _FakeStream()
+        list(
+            transfer_packed_parameters(
+                cast(Any, _MemoryP2P(rank, queues)),
+                cast(Any, _FakeStream()),
+                iter(shards),
+                pieces,
+                batches,
+                send=True,
+                comm_stream=cast(Any, comm_stream),
+            )
+        )
+        assert comm_stream.synced == 1
+
+    for rank in range(2, 6):
+        pieces = [plan_rank_transfers(m.shape, src, dst, rank, param_index=i) for i, m in enumerate(metas)]
+        expected = [t.chunk(4, dim=1)[rank - 2] for t in tensors]
+        received_bufs = [torch.zeros_like(e) for e in expected]
+        main_stream = _FakeStream()
+        comm_stream = _FakeStream()
+        out = list(
+            transfer_packed_parameters(
+                cast(Any, _MemoryP2P(rank, queues)),
+                cast(Any, main_stream),
+                iter(received_bufs),
+                pieces,
+                batches,
+                send=False,
+                comm_stream=cast(Any, comm_stream),
+                needs_host_sync=[False] * len(metas),
+            )
+        )
+        for got, exp in zip(out, expected):
+            torch.testing.assert_close(got, exp)
+        # Direct-write batches skip per-batch host event waits and drain once at the end.
+        assert all(ev.synced == 0 for ev in main_stream.events)
+        assert main_stream.synced == 1
+        assert comm_stream.synced == 1
+    assert all(q.empty() for q in queues.values())
+
+
+@requires_m2n_routes
+def test_packed_transfer_with_staged_destinations_and_mark_loaded(monkeypatch):
+    _patch_fake_npu(monkeypatch)
+    marked: list[str] = []
+    monkeypatch.setattr(hccl_m2n_engine, "mark_loaded", lambda m, name: marked.append(name))
+
+    src = M2NLayout(M2NMesh((1, 1), 0), None)
+    dst = M2NLayout(M2NMesh((1, 1), 1), None)
+    metas = [
+        M2NParamMeta("fused.q", torch.float32, (2, 4), src),
+        M2NParamMeta("fused.k", torch.float32, (2, 4), src),
+    ]
+    w_q = torch.arange(8, dtype=torch.float32).reshape(2, 4) + 1.0
+    w_k = torch.arange(8, dtype=torch.float32).reshape(2, 4) + 100.0
+    fused_target = torch.zeros((4, 4), dtype=torch.float32)
+
+    queues: dict[tuple[int, int], Queue[torch.Tensor]] = {(0, 1): Queue()}
+    send_pieces = [plan_rank_transfers(m.shape, src, dst, 0, param_index=i) for i, m in enumerate(metas)]
+    recv_pieces = [plan_rank_transfers(m.shape, src, dst, 1, param_index=i) for i, m in enumerate(metas)]
+    batches = plan_batches(metas, max_bytes=1024)
+    assert batches == (range(0, 2),)
+
+    list(
+        transfer_packed_parameters(
+            cast(Any, _MemoryP2P(0, queues)),
+            cast(Any, _FakeStream()),
+            iter([w_q, w_k]),
+            send_pieces,
+            batches,
+            send=True,
+            comm_stream=cast(Any, _FakeStream()),
+        )
+    )
+
+    dst_q = M2NDestination("staged", None, shape=(2, 4), copies=(((slice(0, 2), slice(0, 4)), fused_target[0:2, :]),))
+    dst_k = M2NDestination("staged", None, shape=(2, 4), copies=(((slice(0, 2), slice(0, 4)), fused_target[2:4, :]),))
+    dst_q.loaded = dst_k.loaded = ("fused.weight",)
+    worker = _make_worker_engine(
+        metas=metas,
+        destinations=[dst_q, dst_k],
+        session=_TransferSession(cast(Any, _MemoryP2P(1, queues)), recv_pieces, batches, packed_buffer_size_bytes=1024),
+    )
+
+    worker.receive_weights(M2NWeightTransferUpdateInfo(names=["fused.q", "fused.k"]))
+    torch.testing.assert_close(fused_target[0:2, :], w_q)
+    torch.testing.assert_close(fused_target[2:4, :], w_k)
+    assert marked == ["fused.weight", "fused.weight"]
+    worker.model.load_weights.assert_not_called()
+
+
+def test_packed_transfer_interleaved_oversized_single_param_stays_on_comm_stream(monkeypatch):
+    _patch_fake_npu(monkeypatch)
+
+    class _StreamRecordingP2P(_MemoryP2P):
+        def __init__(self, rank, queues):
+            super().__init__(rank, queues)
+            self.streams: list[Any] = []
+
+        def batch_send_recv(self, buffers, *, send, stream):
+            self.streams.append(stream)
+            super().batch_send_recv(buffers, send=send, stream=stream)
+
+    src = M2NLayout(M2NMesh((1, 1), 0), None)
+    dst = M2NLayout(M2NMesh((1, 1), 1), None)
+    tensors = [
+        torch.arange(8, dtype=torch.float32).reshape(2, 4),  # 32B
+        torch.arange(8, dtype=torch.bfloat16).reshape(2, 4),  # 16B
+        torch.arange(64, dtype=torch.float32).reshape(8, 8),  # 256B (oversized)
+        torch.arange(8, dtype=torch.float32).reshape(2, 4) + 50.0,  # 32B
+        torch.arange(8, dtype=torch.bfloat16).reshape(2, 4) + 10.0,  # 16B
+    ]
+    metas = [M2NParamMeta(f"p{i}", t.dtype, tuple(t.shape), src) for i, t in enumerate(tensors)]
+    batches = plan_batches(metas, max_bytes=64)
+    assert batches == (range(0, 2), range(2, 3), range(3, 5))
+
+    queues: dict[tuple[int, int], Queue[torch.Tensor]] = {(0, 1): Queue()}
+    send_pieces = [plan_rank_transfers(m.shape, src, dst, 0, param_index=i) for i, m in enumerate(metas)]
+    recv_pieces = [plan_rank_transfers(m.shape, src, dst, 1, param_index=i) for i, m in enumerate(metas)]
+
+    sender_p2p = _StreamRecordingP2P(0, queues)
+    send_main = _FakeStream()
+    send_comm = _FakeStream()
+    list(
+        transfer_packed_parameters(
+            cast(Any, sender_p2p),
+            cast(Any, send_main),
+            iter(tensors),
+            send_pieces,
+            batches,
+            send=True,
+            comm_stream=cast(Any, send_comm),
+        )
+    )
+    assert sender_p2p.streams and all(s is send_comm for s in sender_p2p.streams)
+    assert all(ev.synced == 0 for ev in send_comm.events)
+
+    receiver_p2p = _StreamRecordingP2P(1, queues)
+    recv_main = _FakeStream()
+    recv_comm = _FakeStream()
+    recv_bufs = [torch.zeros_like(t) for t in tensors]
+    out = list(
+        transfer_packed_parameters(
+            cast(Any, receiver_p2p),
+            cast(Any, recv_main),
+            iter(recv_bufs),
+            recv_pieces,
+            batches,
+            send=False,
+            comm_stream=cast(Any, recv_comm),
+            needs_host_sync=[False] * len(metas),
+        )
+    )
+    assert receiver_p2p.streams and all(s is recv_comm for s in receiver_p2p.streams)
+    assert all(ev.synced == 0 for ev in recv_main.events)
+    for got, exp in zip(out, tensors):
+        torch.testing.assert_close(got, exp)
+    assert all(q.empty() for q in queues.values())
+
+
+def test_packed_transfer_ping_pong_buffer_growth_and_host_sync(monkeypatch):
+    _patch_fake_npu(monkeypatch)
+    src, dst = M2NLayout(M2NMesh((1, 1), 0), None), M2NLayout(M2NMesh((1, 1), 1), None)
+    shapes = [(2, 2), (2, 2), (2, 2), (2, 2), (2, 4), (2, 4)]
+    tensors = [torch.arange(s[0] * s[1], dtype=torch.float32).reshape(s) + i * 10.0 for i, s in enumerate(shapes)]
+    metas = [M2NParamMeta(f"p{i}", t.dtype, tuple(t.shape), src) for i, t in enumerate(tensors)]
+    assert plan_packed_batches(metas, max_bytes=0) == () and plan_packed_batches(metas, max_bytes=16) == ()
+
+    batches = (range(0, 2), range(2, 4), range(4, 6))
+    queues: dict[tuple[int, int], Queue[torch.Tensor]] = {(0, 1): Queue()}
+    s_pieces = [plan_rank_transfers(m.shape, src, dst, 0, param_index=i) for i, m in enumerate(metas)]
+    r_pieces = [plan_rank_transfers(m.shape, src, dst, 1, param_index=i) for i, m in enumerate(metas)]
+
+    s_comm, r_main, r_comm = _FakeStream(), _FakeStream(), _FakeStream()
+    list(
+        transfer_packed_parameters(
+            cast(Any, _MemoryP2P(0, queues)),
+            cast(Any, _FakeStream()),
+            iter(tensors),
+            s_pieces,
+            batches,
+            send=True,
+            comm_stream=cast(Any, s_comm),
+        )
+    )
+    assert s_comm.events[0].synced == 1 and len(s_comm.waited_events) == 3
+
+    out = list(
+        transfer_packed_parameters(
+            cast(Any, _MemoryP2P(1, queues)),
+            cast(Any, r_main),
+            iter([torch.zeros_like(t) for t in tensors]),
+            r_pieces,
+            batches,
+            send=False,
+            comm_stream=cast(Any, r_comm),
+            needs_host_sync=[True] * len(metas),
+        )
+    )
+    for got, exp in zip(out, tensors):
+        torch.testing.assert_close(got, exp)
+    assert [ev.synced for ev in r_main.events] == [1, 1, 1] and len(r_main.waited_events) == 3
+
+
+def test_packed_transfer_errors_and_options(monkeypatch):
+    _patch_fake_npu(monkeypatch)
+    src, dst = M2NLayout(M2NMesh((1, 1), 0), None), M2NLayout(M2NMesh((1, 1), 1), None)
+    pieces = [plan_rank_transfers((2, 2), src, dst, 0, param_index=i) for i in range(2)]
+    queues: dict[tuple[int, int], Queue[torch.Tensor]] = {(0, 1): Queue()}
+
+    def run(ts, ps, bs, ms=None, cs=None):
+        return list(
+            transfer_packed_parameters(
+                cast(Any, _MemoryP2P(0, queues)),
+                cast(Any, ms or _FakeStream()),
+                iter(ts),
+                ps,
+                bs,
+                send=True,
+                comm_stream=cast(Any, cs or _FakeStream()),
+            )
+        )
+
+    with pytest.raises(RuntimeError, match="ended before"):
+        run([], pieces[:1], (range(0, 1),))
+    with pytest.raises(RuntimeError, match="exceeded"):
+        run([torch.zeros((2, 2))] * 3, pieces, (range(0, 2),))
+
+    main_stream, comm_stream = _FakeStream(), _FakeStream()
+    comm_stream.synchronize = Mock(side_effect=RuntimeError("comm drain failed"))
+    before = len(_PackedSlot._unsynchronized_slots)
+    try:
+        with pytest.raises(RuntimeError, match="comm drain failed"):
+            run([torch.zeros((2, 2))] * 2, pieces, (range(0, 2),), main_stream, comm_stream)
+        assert main_stream.synced == 1 and len(_PackedSlot._unsynchronized_slots) == before + 2
+    finally:
+        del _PackedSlot._unsynchronized_slots[before:]
+
+
+@requires_m2n_routes
+def test_packed_options():
+    for bad_size in (-1, cast(Any, True)):
+        with pytest.raises(ValueError, match="nonnegative integer"):
+            HCCLM2NTrainerInitInfo(
+                master_address="127.0.0.1",
+                master_port=29500,
+                rank=0,
+                num_trainer_ranks=1,
+                world_size=2,
+                dst_mesh_dims=(1, 1),
+                packed_buffer_size_bytes=bad_size,
+            )
+    assert hccl_m2n_engine._plan_digest("abc", 0) == "abc"
+    assert hccl_m2n_engine._plan_digest("abc", 1024) == "abc:packed:1024"
