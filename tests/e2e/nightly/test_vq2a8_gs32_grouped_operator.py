@@ -14,7 +14,9 @@ from tests.e2e.nightly.vq2a8_gs32_helpers import checkpoint_inventory
 
 @pytest.mark.parametrize("rows,experts", ((1, 1), (128, 2), (129, 2)))
 @pytest.mark.parametrize("offset_view", (False, True), ids=("dense", "offset_view"))
-def test_grouped_operator_dense_nd_descriptors(request, rows, experts, offset_view):
+@pytest.mark.parametrize("padding_rows", (0, 3))
+@pytest.mark.parametrize("weight_w4", (False, True), ids=("w2", "w4"))
+def test_grouped_operator_dense_nd_descriptors(request, rows, experts, offset_view, padding_rows, weight_w4):
     # Use the existing explicit NPU opt-in, but do not load checkpoint weights:
     # this regression exercises the actual Torch -> ACLNN -> inferShape path.
     if not request.config.getoption("--vq2a8-model", default=None):
@@ -23,6 +25,7 @@ def test_grouped_operator_dense_nd_descriptors(request, rows, experts, offset_vi
     import torch
     import torch_npu  # noqa: F401
 
+    from vllm_ascend.ops.fused_moe.vq2a8_gs32_activation import finish_full_ffn
     from vllm_ascend.quantization.vq2a8_gs32_runtime import OPERATOR_NAME, load_grouped_operator
 
     assert torch.npu.is_available(), "Explicit grouped operator tests require a real Ascend NPU."
@@ -34,6 +37,7 @@ def test_grouped_operator_dense_nd_descriptors(request, rows, experts, offset_vi
     hidden_columns = gate_rows // 2
     alignment_bytes = 32
     one_bits, zero_mx_scale = 0x3F800000, 127
+    capacity = rows + padding_rows
 
     def buffer(shape, dtype, value):
         elements = math.prod(shape)
@@ -43,25 +47,45 @@ def test_grouped_operator_dense_nd_descriptors(request, rows, experts, offset_vi
 
     counts = buffer((experts,), torch.int64, rows // experts)
     counts[-1] += rows % experts
+    data = buffer((capacity, columns), torch.uint8, 0)
+    scales = buffer((capacity, columns // 64, 2), torch.uint8, zero_mx_scale)
+    # Prepare intentionally leaves excluded rows untouched. Poison them to
+    # verify that native GM reads use actual rows for both W2 and W4 weights.
+    data[rows:] = 127
+    scales[rows:] = 255
+    weight_divisor = 2 if weight_w4 else 4
+    bitmap = (1 << experts) - 1 if weight_w4 else 0
     output, middle_scales = operator(
-        buffer((rows, columns), torch.uint8, 0).view(torch.float8_e4m3fn),
-        buffer((experts * gate_rows * columns // 4,), torch.uint8, 0),
+        data.view(torch.float8_e4m3fn),
+        buffer((experts * gate_rows * columns // weight_divisor,), torch.uint8, 0),
         buffer((experts * gate_rows * columns // 32,), torch.uint8, 0),
         buffer((experts, gate_rows), torch.int64, one_bits).view(torch.uint64),
-        buffer((experts * output_columns * hidden_columns // 4,), torch.uint8, 0),
+        buffer((experts * output_columns * hidden_columns // weight_divisor,), torch.uint8, 0),
         buffer((experts * output_columns * hidden_columns // 32,), torch.uint8, 0),
         buffer((experts, output_columns), torch.int64, one_bits).view(torch.uint64),
-        buffer((rows, columns // 64, 2), torch.uint8, zero_mx_scale).view(torch.float8_e8m0fnu),
+        scales.view(torch.float8_e8m0fnu),
         counts,
-        buffer(((experts + 31) // 32,), torch.int32, 0).view(torch.uint32),
-        buffer(((experts + 31) // 32,), torch.int32, 0).view(torch.uint32),
+        buffer(((experts + 31) // 32,), torch.int32, bitmap).view(torch.uint32),
+        buffer(((experts + 31) // 32,), torch.int32, bitmap).view(torch.uint32),
         0,
     )
     torch.npu.synchronize()
-    assert output.shape == (rows, output_columns) and output.dtype == torch.bfloat16
-    assert middle_scales.shape == (rows, gate_rows // 64) and middle_scales.dtype == torch.uint8
+    assert output.shape == (capacity, output_columns) and output.dtype == torch.bfloat16
+    assert middle_scales.shape == (capacity, gate_rows // 64) and middle_scales.dtype == torch.uint8
+    assert torch.equal(
+        middle_scales[:rows].cpu(), torch.full((rows, gate_rows // 64), zero_mx_scale, dtype=torch.uint8)
+    )
+    validity = torch.zeros((), dtype=torch.bool, device=device)
+    finish_full_ffn(
+        output,
+        middle_scales,
+        buffer((capacity,), torch.int32, 1),
+        buffer((1,), torch.int32, 1),
+        torch.tensor([rows, 1], dtype=torch.int64, device=device),
+        validity,
+    )
+    assert bool(validity.cpu())
     torch.testing.assert_close(output.cpu(), torch.zeros(output.shape, dtype=torch.bfloat16), rtol=0, atol=0)
-    assert torch.equal(middle_scales.cpu(), torch.full(middle_scales.shape, zero_mx_scale, dtype=torch.uint8))
 
 
 @pytest.fixture(scope="module")

@@ -9,6 +9,7 @@ NumPy/ml_dtypes reference, never the new fused implementation.
 
 import importlib.util
 import json
+import statistics
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -217,6 +218,96 @@ def test_identity_activation_graph_masks_nan_padding_and_recovers(activation_run
             expected_scale[live:] = 127
             assert torch.equal(data.cpu(), expected_data)
             assert torch.equal(scales.cpu(), expected_scale)
+
+
+@pytest.mark.parametrize("capacity,width", [(7, 64), (129, 4096)])
+def test_quantized_prepare_graph_leaves_padding_unwritten_and_recovers(activation_runtime, capacity, width):
+    """Check graph recovery and measure preparation with empty, sparse and full rows."""
+    from vllm_ascend.ops.triton.activation.vq2a8_gs32 import _prepare_routed_quantized_kernel
+
+    runtime, torch = activation_runtime, activation_runtime.torch
+    data = torch.full((capacity, width), 56, dtype=torch.uint8, device=runtime.device)
+    scales = torch.full((capacity, width // 32), 127, dtype=torch.uint8, device=runtime.device)
+    metadata = torch.tensor([capacity, 1], dtype=torch.int64, device=runtime.device)
+    route_flags = torch.ones(1, dtype=torch.int32, device=runtime.device)
+    data_out, scales_out = torch.empty_like(data), torch.empty_like(scales)
+    flags = torch.empty(capacity, dtype=torch.int32, device=runtime.device)
+    buffers = (data, scales, route_flags, metadata, data_out, scales_out, flags)
+    pointers = tuple(value.data_ptr() for value in buffers)
+
+    def forward():
+        _prepare_routed_quantized_kernel[(capacity,)](
+            *buffers, ROWS=capacity, K=width, BLOCK_K=1 << (width - 1).bit_length()
+        )
+
+    for _ in range(2):
+        forward()
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        forward()
+    cases = (
+        (capacity, 1, 1, None),
+        (1, 1, 1, None),
+        (0, 1, 1, None),
+        (1, 1, 1, "positive_nan"),
+        (1, 1, 1, "negative_nan"),
+        (1, 1, 1, "scale255"),
+        (-1, 1, 1, None),
+        (capacity + 1, 1, 1, None),
+        (1, 0, 1, None),
+        (1, 1, 0, None),
+        (2, 1, 1, None),
+        (capacity, 1, 1, None),
+    )
+    for live, meta_valid, route_valid, fault in cases:
+        bounded = min(max(live, 0), capacity)
+        host_data = torch.full((capacity, width), 127, dtype=torch.uint8)
+        host_scales = torch.full((capacity, width // 32), 255, dtype=torch.uint8)
+        host_data[:bounded] = 56
+        host_scales[:bounded] = 127
+        if fault in ("positive_nan", "negative_nan"):
+            host_data[0, -1] = 127 if fault == "positive_nan" else 255
+        if fault == "scale255":
+            host_scales[0, -1] = 255
+        data.copy_(host_data)
+        scales.copy_(host_scales)
+        metadata.copy_(torch.tensor([live, meta_valid], dtype=torch.int64))
+        route_flags.fill_(route_valid)
+        data_out.fill_(127)
+        scales_out.fill_(255)
+        flags.fill_(-1)
+        graph.replay()
+        torch.npu.synchronize()
+        valid_route = meta_valid == route_valid == 1 and 0 <= live <= capacity
+        selected = bounded if valid_route else 0
+        expected_data = torch.full_like(host_data, 127)
+        expected_scales = torch.full_like(host_scales, 255)
+        expected_data[:selected] = torch.where((host_data[:selected] & 127) != 127, host_data[:selected], 0)
+        expected_scales[:selected] = torch.where(host_scales[:selected] != 255, host_scales[:selected], 127)
+        expected_flags = torch.full((capacity,), int(valid_route), dtype=torch.int32)
+        if fault is not None:
+            expected_flags[0] = 0
+        assert torch.equal(data_out.cpu(), expected_data)
+        assert torch.equal(scales_out.cpu(), expected_scales)
+        assert torch.equal(flags.cpu(), expected_flags)
+        assert pointers == tuple(value.data_ptr() for value in buffers)
+
+    timings = {}
+    repeats = 20
+    for live in (0, 1, capacity):
+        metadata.copy_(torch.tensor([live, 1], dtype=torch.int64))
+        samples = []
+        for _ in range(3):
+            begin, end = torch.npu.Event(enable_timing=True), torch.npu.Event(enable_timing=True)
+            begin.record()
+            for _ in range(repeats):
+                graph.replay()
+            end.record()
+            end.synchronize()
+            samples.append(begin.elapsed_time(end) * 1000 / repeats)
+        timings[live] = statistics.median(samples)
+    print("GS32_QUANTIZED_PREPARE_US=" + json.dumps({"capacity": capacity, "width": width, "live_rows": timings}))
 
 
 @pytest.mark.parametrize("capacity,width", [(7, 64), (129, 4097)])

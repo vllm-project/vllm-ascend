@@ -197,6 +197,86 @@ def activation_kernel_path():
     return Path(__file__).resolve().parents[3] / "vllm_ascend/ops/triton/activation/vq2a8_gs32.py"
 
 
+# Exercise all faults at a masked width, then retain minimum/real-width tails.
+@pytest.mark.parametrize(
+    "width,fault",
+    [
+        (96, fault)
+        for fault in (
+            "none",
+            "empty",
+            "positive_nan",
+            "negative_nan",
+            "scale255",
+            "route",
+            "metadata",
+            "negative_live",
+            "oversized_live",
+        )
+    ]
+    + [(32, "none"), (4096, "none"), (4096, "positive_nan"), (4096, "scale255")],
+)
+def test_quantized_prepare_checks_live_rows_without_touching_excluded_rows(monkeypatch, width, fault):
+    rows, live = 4, 2
+    data = torch.full((rows, width), 127, dtype=torch.uint8)
+    scales = torch.full((rows, width // 32), 255, dtype=torch.uint8)
+    data[:live] = 56
+    data[0, :4] = torch.tensor([0, 128, 126, 254], dtype=torch.uint8)
+    scales[:live] = 127
+    if fault in ("positive_nan", "negative_nan"):
+        data[0, width - 1] = 127 if fault == "positive_nan" else 255
+    if fault == "scale255":
+        scales[0, -1] = 255
+    live = {"empty": 0, "negative_live": -1, "oversized_live": rows + 1}.get(fault, live)
+    route_valid = fault not in ("route", "metadata", "negative_live", "oversized_live")
+    tensors = {
+        "data_ptr": data,
+        "scales_ptr": scales,
+        "route_flags_ptr": torch.tensor([int(fault != "route")], dtype=torch.int32),
+        "route_metadata_ptr": torch.tensor([live, int(fault != "metadata")], dtype=torch.int64),
+        "output_ptr": torch.full_like(data, 127),
+        "output_scales_ptr": torch.full_like(scales, 255),
+        "flags_ptr": torch.full((rows,), -1, dtype=torch.int32),
+    }
+    snapshots = {name: value.clone() for name, value in tensors.items()}
+    reductions = []
+    original_amin = torch.Tensor.amin
+
+    def record_reduction(value, *args, **kwargs):
+        reductions.append(value.numel())
+        return original_amin(value, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "amin", record_reduction)
+    for row in range(rows):
+        reductions.clear()
+        accesses, writes = evaluate_row_kernel(
+            "_prepare_routed_quantized_kernel",
+            tensors,
+            {"ROWS": rows, "K": width, "BLOCK_K": 1 << (width - 1).bit_length()},
+            (row,),
+            source_path=activation_kernel_path(),
+        )
+        selected = route_valid and row < live
+        assert len(reductions) == (2 if selected else 0)
+        assert int(writes["flags_ptr"][row]) == 1
+        assert int(writes["output_ptr"].sum()) == (width if selected else 0)
+        assert int(writes["output_scales_ptr"].sum()) == (width // 32 if selected else 0)
+        if not selected:
+            assert not any(name in ("data_ptr", "scales_ptr") for _, name, _ in accesses)
+    selected = (torch.arange(rows) < live) & route_valid
+    expected_data = snapshots["output_ptr"]
+    expected_data[selected] = torch.where((data[selected] & 127) != 127, data[selected], 0)
+    expected_scales = snapshots["output_scales_ptr"]
+    expected_scales[selected] = torch.where(scales[selected] != 255, scales[selected], 127)
+    expected_flags = torch.full((rows,), int(route_valid), dtype=torch.int32)
+    if fault in ("positive_nan", "negative_nan", "scale255"):
+        expected_flags[0] = 0
+    assert torch.equal(tensors["output_ptr"], expected_data)
+    assert torch.equal(tensors["output_scales_ptr"], expected_scales)
+    assert torch.equal(tensors["flags_ptr"], expected_flags)
+    assert torch.equal(data, snapshots["data_ptr"]) and torch.equal(scales, snapshots["scales_ptr"])
+
+
 @pytest.mark.parametrize("width", [64, 4097])
 @pytest.mark.parametrize(
     "fault",
