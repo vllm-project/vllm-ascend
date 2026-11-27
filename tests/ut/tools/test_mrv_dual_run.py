@@ -723,3 +723,46 @@ def test_a2_single_node_config_has_no_benchmark_landmine():
     assert "baseline" not in present
     assert "threshold" not in present
     assert "T4 tools collect" in path.read_text(encoding="utf-8")
+
+
+def test_discover_refuses_a_second_pin_it_cannot_read(tmp_path, capsys):
+    """A readable pin must not hide a flow mapping the rewriter would leave behind."""
+    fixture = (
+        "test_cases:\n"
+        '  - name: "mixed"\n'
+        "    envs:\n"
+        '      VLLM_USE_V2_MODEL_RUNNER: "1"\n'
+        "    server_cmd:\n"
+        '      - "--port"\n'
+        '  - name: "flow"\n'
+        '    envs: {VLLM_USE_V2_MODEL_RUNNER: "0"}\n'
+        "    server_cmd:\n"
+        '      - "--port"\n'
+    )
+    root, _ = fake_repo(tmp_path, "mixed", fixture)
+
+    assert dual.main(["discover", "--repo-root", str(root)]) == 2
+    err = capsys.readouterr().err
+    assert "cannot be read" in err
+    assert "line(s) 8" in err
+
+
+def test_manifest_keeps_an_explicit_release_tag(tmp_path):
+    out = tmp_path / "manifest.json"
+
+    assert (
+        dual.main(["manifest", "--out", str(out), "--repo-root", str(REPO_ROOT), "--vllm-release-tag", "v0.99.9"]) == 0
+    )
+
+    assert json.loads(out.read_text(encoding="utf-8"))["vllm_release_tag"] == "v0.99.9"
+
+
+def test_command_record_refuses_argv_that_would_collapse_quoted_whitespace():
+    display = "vllm serve org/model --override-config '{\"a\":  1}'"
+
+    record = dual.command_record("node-a", display, "fixture")
+
+    # shlex.join(shlex.split(normalised)) round trips, but the normalisation
+    # already collapsed the two spaces inside the quoted JSON argument.
+    assert record["argv"] is None
+    assert record["requires_runner_render"] is True

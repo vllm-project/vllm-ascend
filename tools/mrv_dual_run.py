@@ -225,8 +225,9 @@ def discover_configs(repo_root: Path) -> list[ConfigInfo]:
 
     A config that mentions the variable in a shape this scanner cannot read (a
     flow mapping such as ``envs: {VLLM_USE_V2_MODEL_RUNNER: "1"}``, for example)
-    raises instead of being skipped: a silently incomplete parity matrix is worse
-    than a failing command.
+    raises even when another line of the same file is readable: rewriting only the
+    readable pin would leave the copy carrying two contradictory values, so a
+    silently incomplete parity matrix is worse than a failing command.
     """
     model_dir, feature_dir = repo_root / GLM_MODEL_CONFIG_DIR, repo_root / FEATURE_CONFIG_DIR
     paths = sorted(model_dir.glob("*.yaml")) if model_dir.is_dir() else []
@@ -237,13 +238,12 @@ def discover_configs(repo_root: Path) -> list[ConfigInfo]:
     for path in sorted(set(paths)):
         text = path.read_text(encoding="utf-8")
         rel = path.relative_to(repo_root).as_posix()
-        pins = find_pins(text)
-        if pins:
-            found.append(ConfigInfo(path, rel, classify_carrier(text), pins[0]))
-            continue
         strays = stray_pin_lines(text)
         if strays:
             problems.append(f"{rel} line(s) {', '.join(str(number) for number in strays)}")
+        pins = find_pins(text)
+        if pins:
+            found.append(ConfigInfo(path, rel, classify_carrier(text), pins[0]))
     if problems:
         raise InputError(
             f"{BACKEND_ENV_VAR} cannot be read in {len(problems)} config(s): {'; '.join(problems)}. "
@@ -351,18 +351,25 @@ def command_record(node: str, display: str, source: str, notes: list[str] | None
     """Describe one serve command without pretending that it can always be split.
 
     ``display`` keeps the text read from the yaml. ``argv`` is filled only when
-    ``shlex`` rebuilds the normalised display exactly, which fails for arguments
-    with embedded spaces such as a JSON override; ``requires_runner_render`` marks
+    ``shlex`` rebuilds the normalised display exactly *and* the raw display splits
+    into that same token list, so collapsing a whitespace run inside a quoted
+    argument (a JSON override, say) can never hand out a silently different argv;
+    ``requires_runner_render`` marks
     commands with ``${VAR}`` placeholders or with such JSON, because the runner has
     to render them before anything may execute the list.
     """
     normalized = " ".join(display.split())
     placeholders = list(dict.fromkeys(PLACEHOLDER_PATTERN.findall(display)))
     try:
-        argv: list[str] | None = shlex.split(normalized)
+        raw_argv: list[str] | None = shlex.split(display)
+        normalized_argv: list[str] | None = shlex.split(normalized)
     except ValueError:
-        argv = []
-    if not argv or shlex.join(argv) != normalized:
+        raw_argv = normalized_argv = None
+    argv = raw_argv
+    # The normalised display is what shlex.join reproduces, so argv must also be
+    # the raw display's token list: a whitespace run inside a quoted argument
+    # (a JSON override, say) would otherwise be collapsed silently.
+    if not argv or argv != normalized_argv or shlex.join(argv) != normalized:
         argv = None
     return {
         "node": node,
@@ -760,11 +767,11 @@ def utc_now() -> str:
 
 
 def build_manifest(args: argparse.Namespace) -> dict[str, Any]:
-    """Assemble the manifest skeleton; anything unreadable stays None."""
+    """Assemble the manifest skeleton; explicit values win, unreadable ones stay None."""
     manifest: dict[str, Any] = {field: getattr(args, field, None) for field in MANIFEST_FIELDS}
     repo_root = Path(args.repo_root).resolve()
     manifest["repo_commit"] = manifest["repo_commit"] or git_head(repo_root)
-    manifest["vllm_release_tag"] = read_release_tag(repo_root)
+    manifest["vllm_release_tag"] = manifest["vllm_release_tag"] or read_release_tag(repo_root)
     manifest["generated_at"] = manifest["generated_at"] or utc_now()
     manifest["commands"] = None
     if args.server_log:
