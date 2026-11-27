@@ -121,7 +121,7 @@ def test_qsa_metadata_ignores_full_graph_dummy_request_boundaries() -> None:
     assert ": num_actual_reqs + 1" in branch
 
 
-def test_qsa_uses_fused_sparse_backends_and_upstream_qkv_projection() -> None:
+def test_qsa_uses_fused_sparse_backends_and_qkv_projection() -> None:
     qsa = _source("vllm_ascend/models/qwen4_exp/qsa.py")
     assert "return qsa_select_paged_tokens_lightning_v2(" in qsa
     assert "return dispatch_qsa_attention(" in qsa
