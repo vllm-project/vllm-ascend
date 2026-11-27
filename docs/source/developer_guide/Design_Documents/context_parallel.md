@@ -199,7 +199,7 @@ The context-parallel implementation is split into layers with one-way dependenci
 | L1 contracts and metadata math | `context_parallel/context.py`, `context_parallel/metadata.py`, `context_parallel/dcp_metadata.py` | `PCPAttentionContext`/`AscendPCPAttentionContext` global view; shared metadata helpers (`CPKVScope`, `use_history_current_split_decode`, `build_pcp_ordered_slot_mapping`, `DCPMetadataBuilderMixin`, `DCPImplMixin`); DCP local-length, slot-layout and cache-metadata helpers. |
 | L2 adapters | `context_parallel/{mla_cp,sfa_cp,dsa_cp,dsa_v41_cp}.py` | Backend-specific metadata builders and implementations; each module registers one `CPBackendProvider` at import. |
 | L3 registry | `context_parallel/registry.py` | `CPBackendProvider` plus the `register_cp_backend`, `get_cp_backend`, `list_cp_backends`, `resolve_cp_classes` and `find_cp_backend_for_builder` API. |
-| L4 entry points | `vllm_ascend/attention/{attention_v1,mla_v1,sfa_v1,dsa_v1,dsa_v41}.py`, `vllm_ascend/worker/v2/pcp_manager.py`, `vllm_ascend/worker/dcp_utils.py` | v1 backend classes delegate `get_impl_cls`/`get_builder_cls` to the registry; `worker/v2/pcp_manager.py` re-exports `AscendPCPAttentionContext`, and `worker/dcp_utils.py` consumes the attention-layer module. |
+| L4 entry points | `vllm_ascend/attention/{attention_v1,mla_v1,sfa_v1,dsa_v1,dsa_v41}.py`, `vllm_ascend/worker/v2/pcp_manager.py`, `vllm_ascend/worker/v2/attn_utils.py` | v1 backend classes delegate `get_impl_cls`/`get_builder_cls` to the registry; `worker/v2/pcp_manager.py` re-exports `AscendPCPAttentionContext`, and `worker/v2/attn_utils.py` consumes the registry through `find_cp_backend_for_builder`. |
 
 ```text
 topology.py --> context.py, metadata.py, dcp_metadata.py     leaf modules: no adapter, v1-backend or worker imports
@@ -208,7 +208,7 @@ topology.py --> context.py, metadata.py, dcp_metadata.py     leaf modules: no ad
    *_cp.py adapters --> registry.py <-- *_v1.py backends     adapters register, backends resolve
                         ^
                         | consumed by
-   worker/v2/pcp_manager.py, worker/dcp_utils.py             worker may depend on attention
+   worker/v2/pcp_manager.py, worker/v2/attn_utils.py         worker may depend on attention
 ```
 
 ### Topology
@@ -259,7 +259,6 @@ Neither check covers the upstream DCP-size rule (valid sizes are `1`, `tp`, `pcp
 | `supports_pcp`, `supports_dcp` | Which axes this backend can serve; both default to `False`. |
 | `validate` | Reserved per-backend validation hook. `resolve_classes` does not call it yet; its docstring states that routing validation through the provider is a follow-up change. |
 | `cp_resolver` | Multi-layout hook `(vllm_config, topology) -> (builder_cls, impl_cls)`. When set it replaces the static `cp_*` pair; SFA uses it because it has three builder layouts and two implementation layouts (upstream main folded the PCP-only implementation into the base implementation). |
-| `spec_decode_drafting_updater` | Optional hook for speculative-decoding drafting metadata. It returns `True` when it handled the update; otherwise the shared `dcp_metadata.validate_spec_decode_drafting_metadata` checks run. Only SFA registers it today. |
 | `attn_metadata_hooks` | Optional `build_attn_metadata` extension hooks (`prepare_common_metadata`, `split_variants`, `build_extra_kwargs`, `after_build`). `None` keeps the plain path; DSA, DSA V4.1 and SFA register implementations. |
 
 The registry module is the only selection entry point for CP backend and class selection; `vllm_ascend/platform.py` still selects the top-level attention backend and validates configuration:
@@ -267,7 +266,7 @@ The registry module is the only selection entry point for CP backend and class s
 - `register_cp_backend(provider)` stores a provider in the process-global registry. A duplicate name raises `ValueError` containing the backend name; adapters call it at import time.
 - `get_cp_backend(name)` returns the provider or `None`, and `list_cp_backends()` returns the registered names as a sorted tuple.
 - `resolve_cp_classes(name, vllm_config, topology)` returns the `(metadata builder class, attention implementation class)` pair. For the four built-in names a not-yet-imported adapter module is imported on demand from the internal lazy-loading table, so importing the registry alone stays lightweight; an unknown name raises `NotImplementedError` containing the name. Extra keyword hints are forwarded to a dynamic `cp_resolver` only; SFA uses `dcp_enabled` to carry the replicated-indexer switch that its v1 backend already evaluated.
-- `find_cp_backend_for_builder(attn_metadata_builder)` returns the provider whose `base_builder_cls` or `cp_builder_cls` matches the builder instance, or `None` for an unknown builder. `vllm_ascend/worker/dcp_utils.py` uses it to route speculative-decoding drafting updates through the optional hook.
+- `find_cp_backend_for_builder(attn_metadata_builder)` returns the provider whose `base_builder_cls` or `cp_builder_cls` matches the builder instance, or `None` for an unknown builder. `vllm_ascend/worker/v2/attn_utils.py` uses it to obtain the provider's `attn_metadata_hooks` for each attention group.
 
 Selection has two gates. First `uses_cp(topology)` is `(dcp enabled and supports_dcp) or (pcp enabled and supports_pcp)`. When it is false the backend keeps its base pair, so a topology that enables only an unsupported axis stays on the base path (PCP is inlined in the GQA v1 backend, which does not use this registry, and in the MLA v1 backend, whose provider declares `supports_pcp=False`). When it is true, `cp_resolver` is used if present, otherwise `cp_builder_cls`/`cp_impl_cls`. A missing pair raises `NotImplementedError` with the backend name (`no base implementation` or `requires CP but has no CP implementation`).
 
@@ -289,7 +288,7 @@ Provider registration is import-time and cached for the process lifetime; adapte
        return resolve_cp_classes("<name>", vllm_config, resolve_cp_topology(vllm_config))[0]
    ```
    Import the adapter lazily so the provider is registered before the first `resolve_cp_classes` call: either inside `get_impl_cls`/`get_builder_cls` (a function-level import) or at the end of the v1 module after its class definitions. Importing the adapter at the top would create a v1 ↔ adapter cycle because the adapter imports the v1 classes. The built-in adapters instead rely on the registry's internal lazy-loading table, which only covers the built-in backend names. Do not add a second selection table or edit `vllm_ascend/platform.py`.
-3. Declare optional hooks only when the backend needs them: `cp_resolver` for more than one CP layout, `spec_decode_drafting_updater` for graph-stable drafting metadata (return `True` only for builders the hook handles), `attn_metadata_hooks` when `build_attn_metadata` needs builder-specific extra kwargs or metadata variants, and `validate` once provider-routed validation exists.
+3. Declare optional hooks only when the backend needs them: `cp_resolver` for more than one CP layout, `attn_metadata_hooks` when `build_attn_metadata` needs builder-specific extra kwargs or metadata variants, and `validate` once provider-routed validation exists.
 4. Add an isolated test to `tests/ut/attention/test_cp_registry.py`: register the provider, resolve it for a base and a CP topology, and assert that the built-in providers are unchanged. `test_simulated_backend_registers_without_touching_existing_backends` is the reference; its `sim_provider` fixture removes the temporary provider during teardown.
 
 Minimal registration and resolution example, using the same API that the test above exercises:
@@ -421,7 +420,7 @@ Run this on an NPU machine (or the nightly/PR NPU CI); CPU unit tests do not cov
 The extension interface is designed so that it does not add work to the model-step hot path:
 
 - Topology derivation and provider/class resolution run during backend initialization, not during model steps: `get_builder_cls`/`get_impl_cls` call `resolve_cp_classes`/`resolve_cp_topology`. Builders and implementations store the CP flags and process-group handles (`use_dcp`, `use_pcp`, DCP size and rank) in their constructors, and per-step code reads those stored values instead of consulting the registry.
-- `find_cp_backend_for_builder` is only called when speculative-decoding drafting metadata is updated (`vllm_ascend/worker/dcp_utils.py`), not on the normal attention path. When no provider hook matches, `dcp_metadata.validate_spec_decode_drafting_metadata` only checks metadata invariants and adds no copies; the SFA hook performs the same single device-buffer update as before.
+- `find_cp_backend_for_builder` runs inside `build_attn_metadata` (`vllm_ascend/worker/v2/attn_utils.py`), once per attention group and model step. It is a class lookup over the four registered providers plus a one-time import of the adapters on the first call, with no tensor work, copies or device synchronization; a provider without hooks contributes nothing to the step.
 - When CP is disabled, or when the provider resolves to the base pair (GQA/MLA keep PCP inlined in their v1 implementation), no DCP-specific builder or drafting hook is constructed; the PCP-inlined v1 path still runs its normal logic when PCP is enabled.
 
 These constraints are what make the expected performance outcome "no measurable overhead"; a regression outside the thresholds above points at a broken invariant rather than at an expected cost of the extension interface.

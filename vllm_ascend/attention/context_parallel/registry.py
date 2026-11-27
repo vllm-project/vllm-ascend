@@ -56,9 +56,6 @@ class CPBackendProvider:
     validate: Callable[[Any, CPTopology], None] | None = None
     # Multi-layout hook used by backends such as SFA; when None, cp_* is used.
     cp_resolver: Callable[[Any, CPTopology], tuple[type | None, type | None]] | None = None
-    # Optional per-backend hook for spec-decode drafting metadata; returns True
-    # when it handled the update, False to fall back to the shared spec checks.
-    spec_decode_drafting_updater: Callable[..., bool] | None = None
     # Optional assembly hooks for ``build_attn_metadata``; None keeps the plain path.
     attn_metadata_hooks: AttnMetadataHooks | None = None
 

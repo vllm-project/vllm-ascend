@@ -511,7 +511,10 @@ def test_sfa_dcp_extends_v1_backend() -> None:
 def test_sfa_backend_selects_dcp_subclass_and_layout_specific_builder(pcp_size, dcp_enabled):
     config = SimpleNamespace(
         attention_config=AttentionConfig(),
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp_size),
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=pcp_size,
+            decode_context_parallel_size=2 if dcp_enabled else 1,
+        ),
     )
     with (
         patch("vllm_ascend.attention.sfa_v1.get_current_vllm_config", return_value=config),

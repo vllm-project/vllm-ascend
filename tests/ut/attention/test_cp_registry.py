@@ -125,12 +125,8 @@ def test_builtin_providers_are_registered() -> None:
         "supports_dcp",
         "validate",
         "cp_resolver",
-        "spec_decode_drafting_updater",
         "attn_metadata_hooks",
     ]
-    # The optional drafting hook defaults to None; only the SFA provider uses it.
-    assert registry.CPBackendProvider(name="probe").spec_decode_drafting_updater is None
-    assert registry.get_cp_backend("sfa").spec_decode_drafting_updater is not None
     # The optional assembly hooks default to None; DSA/V4.1/SFA declare them.
     assert registry.CPBackendProvider(name="probe").attn_metadata_hooks is None
     for backend_name in ("dsa", "dsa_v41", "sfa"):
@@ -191,15 +187,19 @@ def test_dcp_enabled_returns_dcp_classes(name, builder_cls, impl_cls, topology) 
     ids=["disabled", "pcp-only", "dcp-only", "pcp-dcp"],
 )
 def test_sfa_four_way_selection(monkeypatch, dcp_enabled, topology) -> None:
-    monkeypatch.setattr(sfa_cp, "enable_sfa_dcp_replicated_indexer", lambda: dcp_enabled)
+    # The upstream replicated-indexer switch is read from the supplied config.
+    monkeypatch.setattr(sfa_cp, "enable_sfa_dcp_replicated_indexer", lambda *_args: dcp_enabled)
     vllm_config = SimpleNamespace(
         parallel_config=SimpleNamespace(prefill_context_parallel_size=topology.pcp_size),
     )
-    expected = (
-        sfa_cp.resolve_sfa_metadata_builder(vllm_config),
-        sfa_cp.resolve_sfa_impl(vllm_config),
-    )
-    assert registry.resolve_cp_classes("sfa", vllm_config, topology) == expected
+    if dcp_enabled:
+        expected_builder = (
+            sfa_cp.AscendSFAPCPDCPMetadataBuilder if topology.is_pcp_enabled else sfa_cp.AscendSFADCPMetadataBuilder
+        )
+        expected_impl = sfa_cp.AscendSFADCPImpl
+    else:
+        expected_builder, expected_impl = AscendSFAMetadataBuilder, AscendSFAImpl
+    assert registry.resolve_cp_classes("sfa", vllm_config, topology) == (expected_builder, expected_impl)
 
 
 @pytest.mark.parametrize(
@@ -331,46 +331,6 @@ def test_platform_pcp_backend_selection_preserves_class_paths() -> None:
             NPUPlatform._select_attn_backend_cls(unsupported)
 
 
-@pytest.mark.parametrize(
-    ("dcp_enabled", "topology"),
-    [
-        (False, CPTopology(tp_size=2, pcp_size=1, dcp_size=1)),
-        (False, CPTopology(tp_size=2, pcp_size=2, dcp_size=1)),
-        (True, CPTopology(tp_size=2, pcp_size=1, dcp_size=2)),
-        (True, CPTopology(tp_size=2, pcp_size=2, dcp_size=2)),
-    ],
-    ids=["disabled", "pcp-only", "dcp-only", "pcp-dcp"],
-)
-def test_sfa_resolve_wrappers_match_provider(monkeypatch, dcp_enabled, topology) -> None:
-    monkeypatch.setattr(sfa_cp, "enable_sfa_dcp_replicated_indexer", lambda: dcp_enabled)
-    vllm_config = SimpleNamespace(
-        parallel_config=SimpleNamespace(
-            prefill_context_parallel_size=topology.pcp_size,
-            decode_context_parallel_size=topology.dcp_size,
-        ),
-    )
-    expected_builder, expected_impl = registry.resolve_cp_classes("sfa", vllm_config, topology)
-    assert sfa_cp.resolve_sfa_metadata_builder(vllm_config) is expected_builder
-    assert sfa_cp.resolve_sfa_impl(vllm_config) is expected_impl
-
-    # The no-arg call keeps the pre-registry PCP-only predicate.
-    if dcp_enabled:
-        assert (sfa_cp.resolve_sfa_metadata_builder(), sfa_cp.resolve_sfa_impl()) == (
-            sfa_cp.AscendSFADCPMetadataBuilder,
-            sfa_cp.AscendSFADCPImpl,
-        )
-    else:
-        assert (sfa_cp.resolve_sfa_metadata_builder(), sfa_cp.resolve_sfa_impl()) == (
-            AscendSFAMetadataBuilder,
-            AscendSFAImpl,
-        )
-
-    # A legacy partial config that only declares the PCP size still resolves.
-    partial_config = SimpleNamespace(parallel_config=SimpleNamespace(prefill_context_parallel_size=topology.pcp_size))
-    assert sfa_cp.resolve_sfa_metadata_builder(partial_config) is expected_builder
-    assert sfa_cp.resolve_sfa_impl(partial_config) is expected_impl
-
-
 _V1_BACKEND_CASES = [
     (
         mla_v1.AscendMLABackend,
@@ -427,7 +387,7 @@ def test_v1_backends_delegate_to_registry(
         "get_ascend_config",
         lambda: SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(enabled=False)),
     )
-    monkeypatch.setattr(sfa_cp, "enable_sfa_dcp_replicated_indexer", lambda: False)
+    monkeypatch.setattr(sfa_cp, "enable_sfa_dcp_replicated_indexer", lambda *_args: False)
     monkeypatch.setattr(sfa_v1, "enable_sfa_dcp_replicated_indexer", lambda _config=None: False)
     for sizes, expected_pair in ((off_sizes, base_pair), (on_sizes, cp_pair)):
         vllm_config = SimpleNamespace(
@@ -478,13 +438,3 @@ def test_find_cp_backend_imports_builtin_adapters_once(monkeypatch) -> None:
     registry.find_cp_backend_for_builder(builder)
     assert first == len(registry._CP_BACKEND_MODULES)
     assert len(calls) == first
-
-
-def test_sfa_provider_updater_handles_only_dcp_builder() -> None:
-    sfa_provider = registry.get_cp_backend("sfa")
-    updater = sfa_provider.spec_decode_drafting_updater
-    assert updater is not None
-    base_builder = sfa_cp.AscendSFAMetadataBuilder.__new__(sfa_cp.AscendSFAMetadataBuilder)
-    # Only the SFA-DCP builder is handled by the hook; everything else falls
-    # back to the shared spec checks.
-    assert updater(None, base_builder, None, None, None, 0) is False

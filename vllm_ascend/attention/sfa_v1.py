@@ -32,6 +32,7 @@ from vllm_ascend.attention.context_parallel.common_cp import (
     is_pcp_decode_sharding_enabled,
 )
 from vllm_ascend.attention.context_parallel.registry import resolve_cp_classes
+from vllm_ascend.attention.context_parallel.topology import resolve_cp_topology
 from vllm_ascend.attention.indexer import AscendSFAIndexerCache
 from vllm_ascend.attention.sparse_flash_mla import sparse_flash_mla, sparse_flash_mla_metadata
 from vllm_ascend.attention.utils import (
@@ -386,12 +387,10 @@ class AscendSFABackend(AttentionBackend):
             return AscendSFAKVOffloadMetadataBuilder
         vllm_config = get_current_vllm_config()
         dcp_enabled = enable_sfa_dcp_replicated_indexer(vllm_config)
-        from vllm_ascend.attention.context_parallel.sfa_cp import _resolve_sfa_topology
-
         return resolve_cp_classes(
             "sfa",
             vllm_config,
-            _resolve_sfa_topology(vllm_config, dcp_enabled),
+            resolve_cp_topology(vllm_config),
             dcp_enabled=dcp_enabled,
         )[0]
 
@@ -417,12 +416,10 @@ class AscendSFABackend(AttentionBackend):
             return AscendSFAKVOffloadImpl
         vllm_config = get_current_vllm_config()
         dcp_enabled = enable_sfa_dcp_replicated_indexer(vllm_config)
-        from vllm_ascend.attention.context_parallel.sfa_cp import _resolve_sfa_topology
-
         return resolve_cp_classes(
             "sfa",
             vllm_config,
-            _resolve_sfa_topology(vllm_config, dcp_enabled),
+            resolve_cp_topology(vllm_config),
             dcp_enabled=dcp_enabled,
         )[1]
 
