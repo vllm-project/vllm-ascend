@@ -1058,3 +1058,24 @@ def test_collect_rejects_an_unusable_timeout(tmp_path: Path, capsys: pytest.Capt
     assert code == compare_tool.EXIT_INPUT_ERROR
     assert "--timeout must be a positive number" in capsys.readouterr().err
     assert not out.exists()
+
+
+def test_token_fragment_escapes_the_table_separator():
+    fragment = compare_tool.token_fragment(["a", "b", "c", "d", "e"], 2)
+
+    # The fragment is rendered inside a Markdown table cell: a bare pipe would
+    # split the row into extra cells, so every separator has to be escaped.
+    assert fragment == "a \\| b \\| c \\| d \\| e"
+    assert fragment.count("|") == fragment.count("\\|") == 4
+
+
+def test_divergence_table_row_keeps_its_cells(tmp_path: Path):
+    records_a = [make_record("p1", ["x", "y", "z"], backend="mrv1", temperature=0.7)]
+    records_b = [make_record("p1", ["x", "Q", "z"], backend="mrv2", temperature=0.7)]
+
+    _, report = run_compare(tmp_path, *write_pair(tmp_path, records_a, records_b))
+
+    row = next(line for line in report.splitlines() if line.startswith("| `p1` | 1 |"))
+    assert row.count("\\|") == 4
+    # Four cells means five unescaped cell borders; anything else broke the table.
+    assert row.replace("\\|", "").count("|") == 5

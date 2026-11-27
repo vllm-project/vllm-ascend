@@ -140,6 +140,9 @@ GREEDY_TEMPERATURE = 0.0
 LOGPROB_TOP_K = 5
 MAX_LISTED_ITEMS = 5
 FRAGMENT_RADIUS = 2
+# Fragments sit inside a Markdown table cell, so the join separator must be an
+# escaped pipe; a bare one would split the row into extra cells.
+TOKEN_SEPARATOR = " \\| "
 DEFAULT_MIN_EXACT_MATCH_RATE = 0.90
 DEFAULT_MIN_COMPARABLE_POSITIONS = 16
 DEFAULT_MIN_LOGPROB_COVERAGE = 0.90
@@ -327,7 +330,7 @@ def token_fragment(tokens: list[str], position: int) -> str:
     """Short window of decoded tokens around a divergence, safe inside a Markdown table."""
     start = max(0, position - FRAGMENT_RADIUS)
     stop = min(len(tokens), position + FRAGMENT_RADIUS + 1)
-    window = " | ".join(escape_token(token) for token in tokens[start:stop])
+    window = TOKEN_SEPARATOR.join(escape_token(token) for token in tokens[start:stop])
     prefix = "..." if start > 0 else ""
     suffix = "..." if stop < len(tokens) else ""
     return f"{prefix}{window}{suffix}"
