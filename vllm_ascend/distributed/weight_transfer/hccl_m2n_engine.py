@@ -15,6 +15,7 @@ import torch
 
 from vllm_ascend.distributed.device_communicators.pyhccl import PyHcclCommunicator
 from vllm_ascend.distributed.device_communicators.pyhccl_wrapper import HCCLLibrary, hcclDataTypeEnum
+from vllm_ascend.distributed.weight_transfer.hccl_m2n_packed import plan_packed_batches, transfer_packed_parameters
 from vllm_ascend.distributed.weight_transfer.hccl_m2n_transport import (
     TransferPiece,
     plan_rank_transfers,
@@ -108,11 +109,23 @@ def _hccl_routes(
 def _validate_hccl_options(info: HCCLM2NTrainerInitInfo | HCCLM2NWeightTransferInitInfo) -> None:
     if info.nccl_unique_ids_b64 is not None or info.max_cta is not None:
         raise ValueError("hccl_m2n uses TCP rendezvous and does not accept NCCL runtime options")
+    if type(info.packed_buffer_size_bytes) is not int or info.packed_buffer_size_bytes < 0:
+        raise ValueError("hccl_m2n packed_buffer_size_bytes must be a nonnegative integer")
+
+
+def _plan_digest(source_digest: str, packed_buffer_size_bytes: int) -> str:
+    # Both the peer policy and packing budget affect the wire pairing.
+    digest = f"{source_digest}:hccl-stable-peers-v1"
+    return f"{digest}:packed:{packed_buffer_size_bytes}" if packed_buffer_size_bytes else digest
 
 
 @dataclass(kw_only=True)
 class HCCLM2NTrainerInitInfo(M2NTrainerInitInfo):
     backend: ClassVar[str] = "hccl_m2n"
+    # Budget in logical checkpoint bytes per batch, with 0 disabling batching.
+    # In packed mode the source must preserve each yielded shard until the
+    # update finishes, since packing consumes several yielded shards together.
+    packed_buffer_size_bytes: int = 0
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -121,6 +134,8 @@ class HCCLM2NTrainerInitInfo(M2NTrainerInitInfo):
 
 @dataclass(kw_only=True)
 class HCCLM2NWeightTransferInitInfo(M2NWeightTransferInitInfo):
+    packed_buffer_size_bytes: int = 0
+
     def __post_init__(self) -> None:
         super().__post_init__()
         _validate_hccl_options(self)
@@ -233,8 +248,11 @@ def _agree_complete_plan(
     dst_mesh: M2NMesh,
     placements: Sequence[Placements | None],
     local_error: str | None = None,
-) -> list[tuple[TransferPiece, ...]]:
+    *,
+    packed_buffer_size_bytes: int = 0,
+) -> tuple[list[tuple[TransferPiece, ...]], tuple[range, ...]]:
     pieces: list[tuple[TransferPiece, ...]] = []
+    batches: tuple[range, ...] = ()
     if local_error is None:
         try:
             _validate_hccl_transfer_plan(metas, dst_mesh, placements)
@@ -248,24 +266,28 @@ def _agree_complete_plan(
                 )
                 for index, (meta, placement) in enumerate(zip(metas, placements, strict=True))
             ]
+            batches = plan_packed_batches(metas, packed_buffer_size_bytes)
         except Exception as exc:
             local_error = _format_error(exc)
-    # Peer selection changes the wire pairing even when all tensor layouts match.
-    digest = f"{source_digest}:hccl-stable-peers-v1"
+    digest = _plan_digest(source_digest, packed_buffer_size_bytes)
     check_complete_plan_agreement(group, digest, dst_mesh, placements, local_error)
-    return pieces
+    return pieces, batches
 
 
 @dataclass
 class _TransferSession:
     group: PyHcclCommunicator
     pieces: list[tuple[TransferPiece, ...]]
+    batches: tuple[range, ...] = ()
+    packed_buffer_size_bytes: int = 0
+    comm_stream: torch.npu.Stream | None = None
     plan_agreed: bool = True
     # On a failed non-packed stream drain, keep tensors alive until process exit
     # because raw HCCL pointers are invisible to PyTorch's NPU allocator.
     _unsynchronized_tensors: ClassVar[list[torch.Tensor]] = []
 
     def close(self) -> None:
+        self.comm_stream = None
         self.group.close()
 
     def finalize_plan(
@@ -277,7 +299,15 @@ class _TransferSession:
         placements: Sequence[Placements | None],
         local_error: str | None = None,
     ) -> None:
-        self.pieces = _agree_complete_plan(group, metas, source_digest, dst_mesh, placements, local_error)
+        self.pieces, self.batches = _agree_complete_plan(
+            group,
+            metas,
+            source_digest,
+            dst_mesh,
+            placements,
+            local_error,
+            packed_buffer_size_bytes=self.packed_buffer_size_bytes,
+        )
         self.plan_agreed = True
 
     @staticmethod
@@ -300,11 +330,37 @@ class _TransferSession:
         *,
         send: bool,
         indices: Sequence[int] | None = None,
+        metas: Sequence[M2NParamMeta] | None = None,
         needs_host_sync: Sequence[bool] | None = None,
     ) -> Generator[torch.Tensor, None, None]:
-        selected_pieces: Sequence[tuple[TransferPiece, ...]] = (
-            self.pieces if indices is None else [self.pieces[index] for index in indices]
-        )
+        if indices is None:
+            selected_pieces: Sequence[tuple[TransferPiece, ...]] = self.pieces
+            selected_batches: Sequence[range] = self.batches
+        else:
+            selected_pieces = [self.pieces[index] for index in indices]
+            if self.packed_buffer_size_bytes and metas is None:
+                raise ValueError("hccl_m2n packed subset transfer requires parameter metadata")
+            selected_batches = (
+                plan_packed_batches([metas[index] for index in indices], self.packed_buffer_size_bytes)
+                if metas is not None
+                else ()
+            )
+
+        if selected_batches:
+            if self.comm_stream is None:
+                self.comm_stream = torch.npu.Stream(device=self.group.device)
+            yield from transfer_packed_parameters(
+                self.group,
+                stream,
+                tensors,
+                selected_pieces,
+                selected_batches,
+                send=send,
+                comm_stream=self.comm_stream,
+                needs_host_sync=needs_host_sync,
+            )
+            return
+
         # Bound in-flight staging/keepalive memory (e.g. large staged MoE weights).
         max_keepalive_bytes = 512 * 1024 * 1024
         keepalive: list[torch.Tensor] = []
@@ -333,6 +389,7 @@ def _open_session(
     local_error: str | None = None,
     *,
     resolve_current_device: bool = False,
+    packed_buffer_size_bytes: int = 0,
 ) -> _TransferSession:
     """Validate runtime readiness before HCCL init; defer destination planning."""
     resolved_device = device
@@ -359,7 +416,7 @@ def _open_session(
             raise exc from init_error
         raise
     assert communicator is not None
-    return _TransferSession(communicator, [], plan_agreed=False)
+    return _TransferSession(communicator, [], packed_buffer_size_bytes=packed_buffer_size_bytes, plan_agreed=False)
 
 
 class HCCLM2NTrainerWeightTransferEngine(M2NTrainerWeightTransferEngine):
@@ -369,6 +426,12 @@ class HCCLM2NTrainerWeightTransferEngine(M2NTrainerWeightTransferEngine):
     _failed: bool = False
     _handle: _TransferSession | None = None
     group: PyHcclCommunicator | None = None
+
+    def _worker_init_info(self, init_info: HCCLM2NTrainerInitInfo) -> dict[str, Any]:
+        payload = super()._worker_init_info(init_info)
+        if init_info.packed_buffer_size_bytes:
+            payload = {**payload, "packed_buffer_size_bytes": init_info.packed_buffer_size_bytes}
+        return payload
 
     def _initialize(self, init_info: HCCLM2NTrainerInitInfo, source: WeightSource) -> None:
         self._trainer_rank = init_info.rank
@@ -409,7 +472,12 @@ class HCCLM2NTrainerWeightTransferEngine(M2NTrainerWeightTransferEngine):
             )
             self._dst_mesh = dst_mesh
             self._source_digest = digest
-            session = _open_session(metadata_group, None, resolve_current_device=True)
+            session = _open_session(
+                metadata_group,
+                None,
+                resolve_current_device=True,
+                packed_buffer_size_bytes=init_info.packed_buffer_size_bytes,
+            )
             self._sync_trainer_init_outcome(metadata_group, worker_init)
         except BaseException:
             if session is not None:
@@ -553,7 +621,12 @@ class HCCLM2NWeightTransferEngine(M2NWeightTransferEngine):
         except Exception as exc:
             init_error = _format_error(exc)
 
-        self._handle = _open_session(metadata_group, self.device, local_error=init_error)
+        self._handle = _open_session(
+            metadata_group,
+            self.device,
+            local_error=init_error,
+            packed_buffer_size_bytes=init_info.packed_buffer_size_bytes,
+        )
         self._metadata_group = metadata_group
 
     def _compute_placement_masks(
@@ -688,6 +761,7 @@ class HCCLM2NWeightTransferEngine(M2NWeightTransferEngine):
             buffers(),
             send=False,
             indices=None if is_full_order else requested_indices,
+            metas=self._metas,
             needs_host_sync=needs_host_sync,
         )
 
