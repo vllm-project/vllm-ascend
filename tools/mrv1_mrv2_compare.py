@@ -115,6 +115,7 @@ if sys.path and os.path.abspath(sys.path[0] or ".") == _SCRIPT_DIR:
 import argparse
 import hashlib
 import json
+import math
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -872,6 +873,9 @@ def run_compare(args: argparse.Namespace) -> int:
     if args.max_logprob_delta < 0:
         print("error: --max-logprob-delta must not be negative", file=sys.stderr)
         return EXIT_INPUT_ERROR
+    if not math.isfinite(args.max_logprob_delta):
+        print(f"error: --max-logprob-delta must be a finite number, got {args.max_logprob_delta!r}", file=sys.stderr)
+        return EXIT_INPUT_ERROR
     try:
         thresholds = build_thresholds(args)
     except InputError as exc:
@@ -1060,6 +1064,9 @@ def check_backend_env(backend: str) -> str | None:
 
 def run_collect(args: argparse.Namespace) -> int:
     """Entry point of the ``collect`` subcommand."""
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        print(f"error: --timeout must be a positive number of seconds, got {args.timeout!r}", file=sys.stderr)
+        return EXIT_INPUT_ERROR
     try:
         requests = load_requests(args.requests)
     except (InputError, OSError) as exc:

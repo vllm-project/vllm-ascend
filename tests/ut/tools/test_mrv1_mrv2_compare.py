@@ -1016,3 +1016,45 @@ def test_coverage_equal_to_threshold_passes(tmp_path: Path):
     assert code == compare_tool.EXIT_OK
     assert "| logprob coverage (all records) | 90.00% |" in report
     assert "## Verdict: PASS" in report
+
+
+def test_nan_max_logprob_delta_is_input_error(tmp_path: Path, capsys: pytest.CaptureFixture):
+    path_a, path_b = write_pair(tmp_path, [make_record("p1", ["a"])], [make_record("p1", ["a"], backend="mrv2")])
+    out = tmp_path / "report.md"
+
+    code = compare_tool.main(
+        ["compare", "--a", str(path_a), "--b", str(path_b), "--out", str(out), "--max-logprob-delta", "nan"]
+    )
+
+    # A NaN threshold compares false against every delta, which silently turns the
+    # only quantitative gate off and reports PASS.
+    assert code == compare_tool.EXIT_INPUT_ERROR
+    assert "--max-logprob-delta must be a finite number" in capsys.readouterr().err
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("timeout", ["0", "-5", "nan", "inf"])
+def test_collect_rejects_an_unusable_timeout(tmp_path: Path, capsys: pytest.CaptureFixture, timeout: str):
+    requests = tmp_path / "requests.jsonl"
+    requests.write_text('{"id":"p1","prompt":"hi"}\n', encoding="utf-8")
+    out = tmp_path / "mrv1.jsonl"
+
+    code = compare_tool.main(
+        [
+            "collect",
+            "--backend",
+            "mrv1",
+            "--model",
+            "m",
+            "--requests",
+            str(requests),
+            "--out",
+            str(out),
+            "--timeout",
+            timeout,
+        ]
+    )
+
+    assert code == compare_tool.EXIT_INPUT_ERROR
+    assert "--timeout must be a positive number" in capsys.readouterr().err
+    assert not out.exists()
