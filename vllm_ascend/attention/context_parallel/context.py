@@ -49,6 +49,8 @@ class PCPAttentionContext(Protocol):
     global_block_table_num_blocks: torch.Tensor | None
     local_to_global_req_indices: tuple[int, ...] | None
     local_token_indices: torch.Tensor | None
+    local_num_tokens: int | None
+    local_request_state_indices: torch.Tensor | None
 
 
 @dataclass(frozen=True)

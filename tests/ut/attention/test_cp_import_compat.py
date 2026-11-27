@@ -108,8 +108,18 @@ def test_context_contract_module_does_not_import_worker() -> None:
         global_block_table_num_blocks=None,
         local_to_global_req_indices=None,
         local_token_indices=None,
+        local_num_tokens=None,
+        local_request_state_indices=None,
     )
     assert isinstance(matching, PCPAttentionContext)
+    # The concrete worker dataclass must satisfy the backend-facing protocol.
+    concrete = FromContext(
+        global_batch=object(),
+        global_block_tables=(),
+        global_slot_mappings=None,
+        hidden_restore_idx=None,
+    )
+    assert isinstance(concrete, PCPAttentionContext)
     assert not isinstance(SimpleNamespace(global_batch=object()), PCPAttentionContext)
 
 

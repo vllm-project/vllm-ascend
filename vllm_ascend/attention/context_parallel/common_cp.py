@@ -17,6 +17,10 @@ __all__ = [
     "DCPImplMixin",
     "DCPMetadataBuilderMixin",
     "build_pcp_ordered_slot_mapping",
+    "get_cp_max_num_reqs",
+    "get_pcp_num_replicated_tokens",
+    "is_pcp_decode_sharding_enabled",
+    "use_dcp_q_replicate",
     "use_history_current_split_decode",
 ]
 
