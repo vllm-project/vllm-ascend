@@ -17,15 +17,13 @@
 
 """Backend-agnostic decode-context-parallel (DCP) metadata math.
 
-This module owns the pure DCP metadata calculations that used to live inside
-``vllm_ascend/worker/dcp_utils.py::DCPManager``: interleave-aware rank-local KV
+This module collects the pure DCP calculations: interleave-aware rank-local KV
 lengths and the documented interleaved slot layout as a CPU reference
-implementation.
+implementation. DCP metadata containers themselves are built by the
+backend-specific builders in ``vllm_ascend/attention/context_parallel/``.
 
-vLLM helpers are imported lazily inside the functions so the slot-layout math
-can be unit tested without a vLLM installation. The DCP metadata containers
-themselves are built by the backend-specific builders in
-``vllm_ascend/attention/context_parallel/``.
+vLLM helpers are imported lazily inside the functions so the reference math can
+be unit tested without a vLLM installation.
 """
 
 from __future__ import annotations
@@ -44,8 +42,8 @@ def dcp_local_seq_lens(
     from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 
     if dcp_rank is None:
-        # Keep the existing all-rank matrix semantics used by the legacy GQA
-        # metadata and the DCP metadata generation paths.
+        # Return the all-rank matrix (one column per rank) instead of one rank's
+        # local lengths.
         return get_dcp_local_seq_lens(
             seq_lens,
             dcp_size=dcp_size,
@@ -93,12 +91,12 @@ def reference_dcp_slot_offsets(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """CPU reference for the documented interleaved DCP slot layout.
 
-    Returns ``(owned_mask, logical_block_idx, block_offset)`` per token, using
-    the design-doc formula and the same arithmetic as
-    ``worker/block_table.py::_compute_dcp_slot_mapping`` for the
-    ``physical_block_size == block_size`` / ``blocks_per_phys_block == 1``
-    layout. The layout is only meaningful when
-    ``block_size % cp_kv_cache_interleave_size == 0`` (see the design doc).
+    Returns ``(owned_mask, logical_block_idx, block_offset)`` per token from the
+    design-doc formula. When ``block_size % cp_kv_cache_interleave_size == 0``
+    (the layout's precondition) the packed offsets never cross a logical block,
+    so the result matches the v2 slot-mapping kernel in
+    ``vllm_ascend/ops/triton/block_table/compute_slot_mappings.py`` for a
+    ``kernel_block_size`` equal to ``block_size``.
     Pure int64 tensor math; no vLLM/torch_npu needed.
     """
     virtual_block_size = block_size * dcp_size

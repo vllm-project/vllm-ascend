@@ -196,7 +196,7 @@ The context-parallel implementation is split into layers with one-way dependenci
 | Layer | Modules | Responsibility |
 | --- | --- | --- |
 | L0 topology | `vllm_ascend/attention/context_parallel/topology.py` | Derives and validates the TP × PCP × DCP grid from `VllmConfig` without touching the distributed runtime. |
-| L1 contracts and metadata math | `context_parallel/context.py`, `context_parallel/metadata.py`, `context_parallel/dcp_metadata.py` | `PCPAttentionContext`/`AscendPCPAttentionContext` global view; shared metadata helpers (`CPKVScope`, `use_history_current_split_decode`, `build_pcp_ordered_slot_mapping`, `DCPMetadataBuilderMixin`, `DCPImplMixin`); DCP local-length, slot-layout and cache-metadata helpers. |
+| L1 contracts and metadata math | `context_parallel/context.py`, `context_parallel/metadata.py`, `context_parallel/dcp_metadata.py` | `PCPAttentionContext`/`AscendPCPAttentionContext` global view; shared metadata helpers (`CPKVScope`, `use_history_current_split_decode`, `build_pcp_ordered_slot_mapping`, `DCPMetadataBuilderMixin`, `DCPImplMixin`); DCP local-length and reference slot-layout helpers. |
 | L2 adapters | `context_parallel/{mla_cp,sfa_cp,dsa_cp,dsa_v41_cp}.py` | Backend-specific metadata builders and implementations; each module registers one `CPBackendProvider` at import. |
 | L3 registry | `context_parallel/registry.py` | `CPBackendProvider` plus the `register_cp_backend`, `get_cp_backend`, `list_cp_backends`, `resolve_cp_classes` and `find_cp_backend_for_builder` API. |
 | L4 entry points | `vllm_ascend/attention/{attention_v1,mla_v1,sfa_v1,dsa_v1,dsa_v41}.py`, `vllm_ascend/worker/v2/pcp_manager.py`, `vllm_ascend/worker/v2/attn_utils.py` | v1 backend classes delegate `get_impl_cls`/`get_builder_cls` to the registry; `worker/v2/pcp_manager.py` re-exports `AscendPCPAttentionContext`, and `worker/v2/attn_utils.py` consumes the registry through `find_cp_backend_for_builder`. |
@@ -421,13 +421,13 @@ The extension interface is designed so that it does not add work to the model-st
 
 - Topology derivation and provider/class resolution run during backend initialization, not during model steps: `get_builder_cls`/`get_impl_cls` call `resolve_cp_classes`/`resolve_cp_topology`. Builders and implementations store the CP flags and process-group handles (`use_dcp`, `use_pcp`, DCP size and rank) in their constructors, and per-step code reads those stored values instead of consulting the registry.
 - `find_cp_backend_for_builder` runs inside `build_attn_metadata` (`vllm_ascend/worker/v2/attn_utils.py`), once per attention group and model step. It is a class lookup over the four registered providers plus a one-time import of the adapters on the first call, with no tensor work, copies or device synchronization; a provider without hooks contributes nothing to the step.
-- When CP is disabled, or when the provider resolves to the base pair (GQA/MLA keep PCP inlined in their v1 implementation), no DCP-specific builder or drafting hook is constructed; the PCP-inlined v1 path still runs its normal logic when PCP is enabled.
+- When CP is disabled, or when the provider resolves to the base pair (GQA/MLA keep PCP inlined in their v1 implementation), no DCP-specific builder is constructed; the PCP-inlined v1 path still runs its normal logic when PCP is enabled.
 
 These constraints are what make the expected performance outcome "no measurable overhead"; a regression outside the thresholds above points at a broken invariant rather than at an expected cost of the extension interface.
 
 ## Related Files
 
-- Slot mapping: `vllm_ascend/worker/block_table.py`
+- Slot-mapping arithmetic: `vllm_ascend/ops/triton/block_table/compute_slot_mappings.py`
 - Input and attention metadata: `vllm_ascend/worker/v2/model_runner.py`
 - CP topology derivation: `vllm_ascend/attention/context_parallel/topology.py`
 - CP attention contract and shared metadata helpers: `vllm_ascend/attention/context_parallel/context.py`, `vllm_ascend/attention/context_parallel/metadata.py`, `vllm_ascend/attention/context_parallel/dcp_metadata.py`

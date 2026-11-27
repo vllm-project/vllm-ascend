@@ -721,8 +721,9 @@ class NPUPlatform(Platform):
         # SFA is use_mla too and is skipped by the same gate: it normalises the
         # interleave to the block size in _validate_sfa_dcp_kv_sp and keeps the
         # upstream kernel-block-size check, so nothing is left unchecked.
-        # DSA and DSA V4.1 force DCP=1 (supports_dcp=False / explicit guard), so they
-        # never reach this rule.
+        # DSA and DSA V4.1 are MLA-family as well, so the early return above already
+        # covers them; upstream also refuses DCP for them (supports_dcp=False), so
+        # this rule only ever gates non-MLA targets.
         _validate_target_dcp_block_interleave(vllm_config)
 
         # 10.Set pytorch NPU allocator env (vllm_config)

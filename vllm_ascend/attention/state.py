@@ -20,9 +20,9 @@
 Historically ``AscendAttentionState`` was defined in the GQA v1 backend module
 (``vllm_ascend/attention/attention_v1.py``), which forced the MLA/SFA/DSA
 backends to import from the GQA module. It now lives in this leaf module, which
-only depends on the Python standard library, so every backend can import it
-without a cross-backend dependency. The old location still re-exports the enum
-for backward compatibility.
+only depends on the Python standard library, so attention and worker modules can
+import the enum without pulling in a backend module. The old location still
+re-exports the enum for backward compatibility.
 """
 
 from enum import Enum
