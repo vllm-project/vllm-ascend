@@ -513,15 +513,28 @@ def test_tool_imports_only_the_standard_library_and_the_regex_whitelist():
     assert not modules & {"re", "vllm", "torch", "yaml", "vllm_ascend"}
 
 
-def test_ut_run_leaves_the_yaml_tree_clean():
+def yaml_tree_status() -> str:
+    """Porcelain status of the E2E yaml tree, so the suite can prove it left it alone."""
     completed = subprocess.run(
         ["git", "-C", str(REPO_ROOT), "status", "--porcelain", "--", "tests/e2e/cases"],
         capture_output=True,
         text=True,
         check=False,
     )
-    assert completed.returncode == 0
-    assert completed.stdout.strip() == ""
+    assert completed.returncode == 0, completed.stderr
+    return completed.stdout
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _ut_run_leaves_the_yaml_tree_clean():
+    """Every copy goes under tmp: compare the tree with itself, not with a clean checkout.
+
+    A checkout may legitimately carry untracked carrier configs, so the old
+    "status must be empty" assertion failed for reasons this suite cannot see.
+    """
+    before = yaml_tree_status()
+    yield
+    assert yaml_tree_status() == before
 
 
 def test_discover_refuses_a_flow_style_pin(tmp_path, capsys):

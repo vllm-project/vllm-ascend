@@ -1,3 +1,4 @@
+import ast
 import json
 import urllib.error
 from pathlib import Path
@@ -1058,6 +1059,44 @@ def test_collect_rejects_an_unusable_timeout(tmp_path: Path, capsys: pytest.Capt
     assert code == compare_tool.EXIT_INPUT_ERROR
     assert "--timeout must be a positive number" in capsys.readouterr().err
     assert not out.exists()
+
+
+def test_failed_record_reason_stays_inside_its_cell(tmp_path: Path):
+    tokens_a = ["alpha", "beta", "gamma", "delta", "epsilon"]
+    tokens_b = ["alpha", "beta", "ZETA", "DELTA", "EPSILON"]
+    records_a = [make_record("g1", tokens_a, backend="mrv1", temperature=0.0)]
+    records_b = [make_record("g1", tokens_b, backend="mrv2", temperature=0.0)]
+
+    _, report = run_compare(tmp_path, *write_pair(tmp_path, records_a, records_b))
+
+    section = report.split("## Failed records", 1)[1].split("\n##", 1)[0]
+    row = next(line for line in section.splitlines() if line.startswith("|") and "g1" in line)
+    # Three unescaped borders: the escaped fragment separators must not add cells.
+    assert row.replace("\\|", "").count("|") == 3
+    assert "g1: greedy" not in row
+
+
+def test_compare_tool_imports_only_the_standard_library():
+    """The docstring promises a CPU-only host: no vLLM, no torch_npu, no yaml, no re."""
+    allowed = {
+        "__future__",
+        "argparse",
+        "dataclasses",
+        "hashlib",
+        "json",
+        "math",
+        "os",
+        "pathlib",
+        "sys",
+        "typing",
+        "urllib",
+    }
+    tree = ast.parse(Path(compare_tool.__file__).read_text(encoding="utf-8"))
+    modules = {node.module.split(".")[0] for node in tree.body if isinstance(node, ast.ImportFrom) and node.module}
+    modules |= {alias.name.split(".")[0] for node in tree.body if isinstance(node, ast.Import) for alias in node.names}
+
+    assert modules <= allowed
+    assert not modules & {"re", "regex", "vllm", "torch", "yaml", "vllm_ascend"}
 
 
 def test_token_fragment_escapes_the_table_separator():

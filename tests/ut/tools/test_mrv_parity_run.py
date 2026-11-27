@@ -1,3 +1,4 @@
+import ast
 import json
 import os
 import socket
@@ -1546,3 +1547,54 @@ def test_launch_failure_aborts_with_a_manifest(tmp_path, monkeypatch, capsys):
     assert code == parity.EXIT_INPUT_ERROR
     assert "cannot launch the mrv1 server" in capsys.readouterr().err
     assert "cannot launch" in read_manifest(plan)["abort_reason"]
+
+
+def test_var_override_of_a_whitelisted_key_reaches_the_recorded_child_env(tmp_path, monkeypatch, capsys):
+    no_http(monkeypatch)
+    options = make_options(tmp_path, dry_run=True, variables={"ASCEND_RT_VISIBLE_DEVICES": "4,5", "CUSTOM_KNOB": "x"})
+    plan = make_plan(tmp_path)
+
+    assert parity.execute_config(plan, options, FakeExecutor()) == parity.EXIT_OK
+
+    payload = json.loads(capsys.readouterr().out)
+    subset = payload["backends"][0]["child_env_subset"]
+    assert subset["ASCEND_RT_VISIBLE_DEVICES"] == "4,5"
+    assert "CUSTOM_KNOB" not in subset
+
+
+def test_validate_url_accepts_an_uppercase_scheme():
+    parity.validate_url("HTTP://127.0.0.1:8000/health", "--health-url")
+    with pytest.raises(parity.InputError, match="must start with http"):
+        parity.validate_url("127.0.0.1:8000/health", "--health-url")
+
+
+def test_parity_tool_imports_only_the_standard_library_and_the_regex_whitelist():
+    """The docstring promises stdlib plus the lint-whitelisted regex spelling."""
+    allowed = {
+        "__future__",
+        "argparse",
+        "atexit",
+        "contextlib",
+        "dataclasses",
+        "datetime",
+        "hashlib",
+        "http",
+        "json",
+        "os",
+        "pathlib",
+        "regex",
+        "shlex",
+        "signal",
+        "socket",
+        "subprocess",
+        "sys",
+        "time",
+        "typing",
+        "urllib",
+    }
+    tree = ast.parse(Path(parity.__file__).read_text(encoding="utf-8"))
+    modules = {node.module.split(".")[0] for node in tree.body if isinstance(node, ast.ImportFrom) and node.module}
+    modules |= {alias.name.split(".")[0] for node in tree.body if isinstance(node, ast.Import) for alias in node.names}
+
+    assert modules <= allowed
+    assert not modules & {"re", "vllm", "torch", "yaml", "vllm_ascend"}

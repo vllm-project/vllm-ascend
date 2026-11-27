@@ -737,7 +737,7 @@ def validate_url(url: str, option: str) -> None:
     polling would retry it until the whole budget (1800 s by default) is gone and
     then blame the server. Failing here names the option instead.
     """
-    if not url.startswith(("http://", "https://")):
+    if not url.lower().startswith(("http://", "https://")):
         raise InputError(f"{option} must start with http:// or https://, got {url!r}")
 
 
@@ -1003,6 +1003,9 @@ def execute_backend(
     for name, entries in env_problems.items():
         record(entries, f"env:{name}")
     overrides = {name: rendered_env.get(name, plan.env[name]) for name in plan.env}
+    # --var values reach the child through os.environ below; the whitelisted ones
+    # are part of what the manifest has to prove about the server environment.
+    overrides.update({name: value for name, value in options.variables.items() if name in CHILD_ENV_KEYS})
     overrides[RUNNER_ENV] = BACKEND_VALUES[run.backend]
     overrides["SERVER_PORT"] = str(run.port)
     run.env_overrides = overrides

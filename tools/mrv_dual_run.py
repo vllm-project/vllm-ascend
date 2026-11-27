@@ -17,9 +17,9 @@
 """Offline planner for the MRV1/MRV2 dual runs of the pinned GLM E2E configs.
 
 ``VLLM_USE_V2_MODEL_RUNNER`` is read once per server process, so a parity run
-needs two launches whose configs pin it in opposite directions. Fourteen GLM E2E
-configs pin it themselves and the yaml wins over ``os.environ``, so ``export``
-cannot flip them: the copies below have to be rewritten. ``discover`` lists those
+needs two launches whose configs pin it in opposite directions. The pinned GLM
+E2E configs pin it themselves and the yaml wins over ``os.environ``, so
+``export`` cannot flip them: the copies below have to be rewritten. ``discover`` lists those
 configs with line, value and carrier family; ``plan`` copies each into two trees
 under ``--dest`` (one per backend), rewrites only the pinned line and emits the
 serve commands; ``rewrite`` flips one file into a copy and proves that exactly

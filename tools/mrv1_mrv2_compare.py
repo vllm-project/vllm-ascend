@@ -80,14 +80,16 @@ single-sided missing ratio, comparable position count, logprob coverage, PASS.
 Failure semantics:
 
 * ``collect`` unusable input or environment (``VLLM_USE_V2_MODEL_RUNNER`` missing or
-  contradicting ``--backend``, unreadable prompt file, missing ``--out``) ->
+  contradicting ``--backend``, unreadable prompt file, missing ``--out``, a
+  ``--timeout`` that is zero, negative or not finite) ->
   exit 2, **no output file is written**.
 * ``collect`` request-level failure (HTTP error, timeout, response without
   tokens or logprobs) -> the JSONL **is** written, the record keeps
   ``parsed_ok: false`` plus an ``error`` message, exit 1.
 * ``compare`` unusable input (unreadable file, malformed JSONL, missing or
-  duplicate field/id, unknown ``--out`` suffix, negative ``--max-logprob-delta``,
-  threshold outside [0, 1]) -> exit 2, **no report file is written**.
+  duplicate field/id, unknown ``--out`` suffix, negative or non-finite
+  ``--max-logprob-delta``, threshold outside [0, 1]) -> exit 2, **no report file is
+  written**.
 * ``compare`` FAIL or INCONCLUSIVE -> the report **is** written, exit 1 or 2.
 
 Exit codes: ``0`` parity holds, ``1`` parity is broken, ``2`` the input is
@@ -738,6 +740,11 @@ def report_to_dict(report: ComparisonReport, metrics: dict[str, Any]) -> dict[st
     }
 
 
+def reason_without_id(diff: TokenDiff) -> str:
+    """The record id has its own table column, so drop it from the reason text."""
+    return diff.verdict_reason.removeprefix(f"{diff.record_id}: ")
+
+
 def render_markdown(report: ComparisonReport, metrics: dict[str, Any]) -> str:
     """Render the human readable report with the summary table and the divergence list."""
     lines = [
@@ -793,7 +800,8 @@ def render_markdown(report: ComparisonReport, metrics: dict[str, Any]) -> str:
         comparable = f"{diff.position_matches} pos ({_format_rate(diff.comparable_ratio)} of {diff.position_total})"
         coverage = f"{diff.logprob_positions}/{diff.position_matches} ({_format_rate(diff.logprob_coverage)})"
         lines.append(
-            f"| `{diff.record_id}` | {'yes' if diff.greedy else 'no'} | {diff.tokens_a}/{diff.tokens_b} "
+            f"| `{escape_token(diff.record_id)}` | {'yes' if diff.greedy else 'no'} "
+            f"| {diff.tokens_a}/{diff.tokens_b} "
             f"| {_format_rate(diff.exact_rate)} | {comparable} | {coverage} | {len(diff.incomparable)} "
             f"| {_format_delta(diff.max_logprob_delta)} | {'yes' if diff.parsed_ok else 'no'} | {diff.verdict} |"
         )
@@ -802,7 +810,7 @@ def render_markdown(report: ComparisonReport, metrics: dict[str, Any]) -> str:
     if divergent:
         lines += ["| id | first divergence | a fragment | b fragment |", "|---|---|---|---|"]
         lines += [
-            f"| `{diff.record_id}` | {diff.divergence_at} | `{diff.fragment_a}` | `{diff.fragment_b}` |"
+            f"| `{escape_token(diff.record_id)}` | {diff.divergence_at} | `{diff.fragment_a}` | `{diff.fragment_b}` |"
             for diff in divergent
         ]
         if report.greedy_require_exact:
@@ -817,7 +825,8 @@ def render_markdown(report: ComparisonReport, metrics: dict[str, Any]) -> str:
     if incomparable:
         lines += ["| id | position | a token | b token |", "|---|---|---|---|"]
         lines += [
-            f"| `{record_id}` | {item.position} | `{escape_token(item.token_a)}` | `{escape_token(item.token_b)}` |"
+            f"| `{escape_token(record_id)}` | {item.position} | `{escape_token(item.token_a)}` "
+            f"| `{escape_token(item.token_b)}` |"
             for record_id, item in incomparable
         ]
         lines += [
@@ -831,14 +840,16 @@ def render_markdown(report: ComparisonReport, metrics: dict[str, Any]) -> str:
     failed = [diff for diff in report.diffs if diff.verdict == VERDICT_FAIL]
     if failed:
         lines += ["| id | reason |", "|---|---|"]
-        lines += [f"| `{diff.record_id}` | {diff.verdict_reason} |" for diff in failed]
+        lines += [f"| `{escape_token(diff.record_id)}` | {escape_token(reason_without_id(diff))} |" for diff in failed]
     else:
         lines.append("None.")
     lines += ["", "## Inconclusive records", ""]
     inconclusive = [diff for diff in report.diffs if diff.verdict == VERDICT_INCONCLUSIVE]
     if inconclusive:
         lines += ["| id | reason |", "|---|---|"]
-        lines += [f"| `{diff.record_id}` | {diff.verdict_reason} |" for diff in inconclusive]
+        lines += [
+            f"| `{escape_token(diff.record_id)}` | {escape_token(reason_without_id(diff))} |" for diff in inconclusive
+        ]
     else:
         lines.append("None.")
     lines += ["", "## Failures", ""]
@@ -917,7 +928,7 @@ def run_compare(args: argparse.Namespace) -> int:
     if bad:
         print(f"records not passing: {len(bad)}")
         for diff in bad:
-            print(f"  - {diff.verdict} {diff.record_id}: {diff.verdict_reason}")
+            print(f"  - {diff.verdict} {diff.record_id}: {reason_without_id(diff)}")
     print(f"report: {out_path}")
     print(f"verdict: {report.verdict}")
     return VERDICT_EXIT_CODES[report.verdict]
@@ -1053,9 +1064,9 @@ def check_backend_env(backend: str) -> str | None:
     if raw is None:
         value = "0" if backend == "mrv1" else "1"
         return (
-            f"error: {BACKEND_ENV_VAR} is unset. MRV2 is the default runner, so a --backend {backend} run would "
-            f"measure the wrong runner. Start the server with {BACKEND_ENV_VAR}={value} and export the same "
-            f"value in this shell."
+            f"error: {BACKEND_ENV_VAR} is unset, so this shell cannot prove which runner the server picked "
+            f"(--backend {backend}): MRV2 is the default, and only the server's own environment decides. "
+            f"Start the server with {BACKEND_ENV_VAR}={value} and export the same value in this shell."
         )
     if raw.strip().lower() not in expected:
         return (
