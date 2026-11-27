@@ -54,7 +54,7 @@ def mlp_dispatch(scope=None):
     )
 
 
-@pytest.mark.parametrize("group_type,quantized", [(0, False), (1, False), (0, True)])
+@pytest.mark.parametrize("group_type,quantized", [(0, False), (1, False), (0, True), (1, True)])
 def test_gs32_dispatch_preserves_whole_ffn_and_group_metadata(group_type, quantized):
     value = mlp_input()
     value.group_list_type = group_type
@@ -174,10 +174,36 @@ def test_gs32_scheme_supplies_quant_method_to_v030_communicator():
     assert builder.call_args.kwargs["topk_ids"] is ids
 
 
+@pytest.mark.parametrize(
+    "quant_type,per_channel,expected",
+    [
+        (QuantType.VQ2A8, False, 1),
+        (QuantType.W4A8, True, 1),
+        (QuantType.W4A8, False, 0),
+        (QuantType.W4A8MXFP, False, 0),
+    ],
+)
+def test_mc2_group_list_type_keeps_counts_for_gs32_and_per_channel_w4a8(quant_type, per_channel, expected):
+    quant = NS(quant_type=quant_type, is_per_channel_weight=per_channel)
+    per_channel_property = load_function(
+        "vllm_ascend/ops/fused_moe/dataclass/moe_quant.py",
+        "use_w4a8_per_channel_gmm_swiglu",
+        {"QuantType": QuantType},
+        owner="MoEQuantParams",
+    )
+    quant.use_w4a8_per_channel_gmm_swiglu = per_channel_property.fget(quant)
+    group_list_type = load_function(
+        "vllm_ascend/ops/fused_moe/token_dispatcher.py",
+        "_get_expert_token_nums_type",
+        {"QuantType": QuantType, "EXPERT_TOKEN_NUMS_TYPE_COUNT": 1, "EXPERT_TOKEN_NUMS_TYPE_CUMSUM": 0},
+    )
+    assert group_list_type(NS(quant=quant)) == expected
+
+
 def test_gs32_mc2_quantizes_dispatch_and_keeps_combine_bf16():
     hidden = torch.ones(3, 64, dtype=torch.bfloat16)
     active_mask = torch.tensor([True, True, False])
-    counts = torch.tensor([2, 2], dtype=torch.int64)
+    counts = torch.tensor([2, 0, 1, 0, 0, 0, 0, 0], dtype=torch.int64)
     routed = hidden.to(torch.float8_e4m3fn)
     scale = torch.ones(3, 2, dtype=torch.uint8)
     assist, ep_counts, tp_counts = object(), object(), object()
@@ -190,9 +216,11 @@ def test_gs32_mc2_quantizes_dispatch_and_keeps_combine_bf16():
         MoETokenDispatchOutput=NS,
         MoEMC2CombineMetadata=NS,
         get_ascend_config=lambda: NS(combine_quant_mode=0),
-        _get_expert_token_nums_type=lambda _: 0,
+        EXPERT_TOKEN_NUMS_TYPE_COUNT=1,
+        EXPERT_TOKEN_NUMS_TYPE_CUMSUM=0,
     )
     source = "vllm_ascend/ops/fused_moe/token_dispatcher.py"
+    load_function(source, "_get_expert_token_nums_type", scope)
     dispatcher = NS(
         need_shared_expert_args=True,
         need_extra_args=True,
@@ -220,15 +248,17 @@ def test_gs32_mc2_quantizes_dispatch_and_keeps_combine_bf16():
             is_mxfp=False,
             is_fp8=False,
             mxfp=None,
+            use_w4a8_per_channel_gmm_swiglu=False,
         ),
     )
 
     result = dispatch(dispatcher, inputs)
     kwargs = dispatch_op.call_args.kwargs
     assert kwargs["quant_mode"] == 4
+    assert kwargs["expert_token_nums_type"] == 1
     assert kwargs["x_active_mask"] is active_mask
     assert kwargs["x"] is hidden
-    assert result.group_list is counts and result.group_list_type == 0
+    assert result.group_list is counts and result.group_list_type == 1
     assert result.hidden_states is routed
     assert kwargs["y_dtype"] == torch.float8_e4m3fn
     assert result.dynamic_scale is scale

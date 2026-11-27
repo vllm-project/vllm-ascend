@@ -9,7 +9,7 @@ from tests.e2e.nightly.test_vq2a8_gs32_ep_routes import _check_metadata, _check_
 from tests.ut.quantization.test_vq2a8_gs32_device_routes import prefill_register_expressions, route_reference
 
 GLOBAL_EXPERTS = 256
-ROUTE_CASES = ("partial", "full", "empty", "missing_expert", "count_129", "over_capacity", "recovery")
+ROUTE_CASES = ("partial", "full", "empty", "invalid_count", "count_129", "over_capacity", "recovery")
 
 
 def metadata_tensors(expected):
@@ -99,22 +99,24 @@ def test_ep_metadata_diagnostics_reject_capture_address_change():
 @pytest.mark.parametrize("case", ROUTE_CASES)
 @pytest.mark.parametrize("identity", (False, True), ids=("reversed_generic", "ordered_identity"))
 def test_ep_metadata_register_arithmetic_matches_oracle(ep_size, capacity, group_type, case, identity):
-    """Exercise upper global IDs with smaller local banks using CPU arithmetic."""
-    first = GLOBAL_EXPERTS - GLOBAL_EXPERTS // ep_size
-    experts = list(range(first, GLOBAL_EXPERTS))
+    """Check complete EP-local banks and general mappings using CPU arithmetic."""
+    local_count = GLOBAL_EXPERTS // ep_size
+    logical_count = local_count if identity else GLOBAL_EXPERTS
+    first = logical_count - local_count
+    experts = list(range(first, logical_count))
     if not identity:
         experts.reverse()
-    slots = [-1] * GLOBAL_EXPERTS
+    slots = [-1] * logical_count
     for slot, expert in enumerate(experts):
         slots[expert] = slot
-    counts = [0] * GLOBAL_EXPERTS
+    counts = [0] * logical_count
     counts[first], counts[-1] = 1, 2
     if case in ("full", "over_capacity"):
         counts[first], counts[-1] = min(capacity, 128), max(0, capacity - 128)
     if case == "empty":
-        counts = [0] * GLOBAL_EXPERTS
-    elif case == "missing_expert":
-        counts[0] = 1
+        counts = [0] * logical_count
+    elif case == "invalid_count":
+        counts[first] = -1
     elif case == "count_129":
         counts[first] = 129
     elif case == "over_capacity":
@@ -124,7 +126,7 @@ def test_ep_metadata_register_arithmetic_matches_oracle(ep_size, capacity, group
         groups, group_type, experts, slots, capacity, allow_padding=True, max_count=None
     )
     # A 129-row expert remains valid when the total fits the row capacity.
-    expected_valid = case not in ("missing_expert", "over_capacity") and (case != "count_129" or capacity == 256)
+    expected_valid = case not in ("invalid_count", "over_capacity") and (case != "count_129" or capacity == 256)
     assert bool(valid) == expected_valid
     actual = prefill_register_expressions(
         groups, group_type, experts, slots, capacity, allow_padding=True, identity=identity

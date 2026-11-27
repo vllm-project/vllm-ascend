@@ -145,10 +145,10 @@ class GS32ExpertWeights:
         if not 1 <= self.num_experts <= MAX_GROUPED_EXPERTS or len(self.expert_slots) > MAX_GROUPED_EXPERTS:
             raise ValueError("GS32 full_ffn requires 1..256 logical and at most 256 resident experts.")
         resident_ids = bank["expert_ids"]
-        if any(type(expert) is not int or not 0 <= expert < self.num_experts for expert in resident_ids) or tuple(
-            resident_ids
-        ) != tuple(sorted(set(resident_ids))):
-            raise ValueError("Full FFN identity routes require sorted unique resident expert IDs in logical range.")
+        if any(type(expert) is not int for expert in resident_ids) or tuple(resident_ids) != tuple(
+            range(self.num_experts)
+        ):
+            raise ValueError("Full FFN requires every local expert in contiguous logical order.")
         self.device = layer.vq2a8_anchor.device
         self.device_router = vq2a8_gs32_routes
         if startup_state is not None:
@@ -160,12 +160,6 @@ class GS32ExpertWeights:
         self.full_ffn_submissions = 0  # Python submissions, including capture; not a graph replay counter.
         self.full_ffn_graph_captures = 0
         self.full_ffn_limit = bank["swiglu_limit"]
-        self.full_ffn_expert_ids = torch.tensor(bank["expert_ids"], dtype=torch.int64, device=self.device)
-        self.full_ffn_logical_slots = torch.full((self.num_experts,), -1, dtype=torch.int64, device=self.device)
-        if self.expert_slots:
-            self.full_ffn_logical_slots[self.full_ffn_expert_ids] = torch.arange(
-                len(self.expert_slots), device=self.device
-            )
 
     def _apply_full_ffn(self, hidden, group_list, group_type, limit, capturing, dynamic_scale=None):
         if limit != self.full_ffn_limit:
@@ -173,25 +167,20 @@ class GS32ExpertWeights:
         if group_list.device != self.device:
             group_list = group_list.to(self.device)
         retained = [hidden, group_list, dynamic_scale] if capturing else None
-        if not hidden.shape[0] or not self.expert_slots:
+        if not hidden.shape[0]:
             result = torch.zeros((hidden.shape[0], self.specs["down"].rows), dtype=torch.bfloat16, device=hidden.device)
             status = (group_list == 0).all()
-            if not self.allow_padding and hidden.shape[0]:
-                status = status & False
             self._accept_validity(status)
             if capturing:
                 self.capture_owners.append((*retained, result, status))
             return result
-        # Sorted resident IDs and zero counts for every missing logical expert
-        # make the dispatched live prefix already match the packed bank order.
+        # Initialization guarantees that every local expert occupies its own
+        # count position, so dynamic metadata needs no mapping or gather.
         counts, route_flags, route_metadata = self.device_router.prepare_identity_metadata(
             hidden,
             group_list,
             group_type,
-            self.full_ffn_expert_ids,
-            self.full_ffn_logical_slots,
             allow_padding=self.allow_padding,
-            retained=retained,
             allow_quantized=dynamic_scale is not None,
         )
         if dynamic_scale is None:
