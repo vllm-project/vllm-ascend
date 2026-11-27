@@ -1,8 +1,10 @@
 from typing import Any
 
+from vllm.models.step5.common.csa_tail_ring import Step5CSATailRing
+from vllm.models.step5.common.sparse_summary_cache import Step5SparseSummaryCacheLayer
+
 from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheLayer
 from vllm_ascend.models.hy_v4_flash.attention import AscendHYV4FlashAttention
-from vllm_ascend.models.step5.sparse_attention import AscendStep5CSATailRing, AscendStep5SparseSummaryCacheLayer
 
 
 def bind_kv_cache_to_layers(
@@ -21,8 +23,8 @@ def bind_kv_cache_to_layers(
     """
     unpacking_layers: tuple[type[Any], ...] = (
         DeepseekV41CacheLayer,
-        AscendStep5CSATailRing,
-        AscendStep5SparseSummaryCacheLayer,
+        Step5CSATailRing,
+        Step5SparseSummaryCacheLayer,
         AscendHYV4FlashAttention,
     )
     for layer_name, kv_cache in kv_caches.items():
