@@ -129,6 +129,13 @@ SIGNAL_ABORT_REASON: str | None = None
 COMPARE_VERDICTS = {EXIT_OK: "pass", EXIT_MISMATCH: "fail", EXIT_INPUT_ERROR: "inconclusive"}
 FORCE_KILL_SIGNAL = getattr(signal, "SIGKILL", 9)
 DEFAULT_COLLECT_TIMEOUT = 3600.0
+GATE_TIMEOUT_SECONDS = 120.0
+PLAN_TIMEOUT_SECONDS = 300.0
+GIT_TIMEOUT_SECONDS = 30.0
+HEALTH_REQUEST_TIMEOUT_SECONDS = 2.0
+PROBE_TIMEOUT_SECONDS = 0.2
+PORT_DRAIN_GRACE_SECONDS = 2.0
+HASH_CHUNK_BYTES = 65536
 DEFAULT_STOP_GRACE = 10.0
 DEFAULT_HEALTH_URL = "http://127.0.0.1:${PORT}/health"
 DEFAULT_BASE_URL = "http://127.0.0.1:${PORT}"
@@ -140,6 +147,11 @@ STUB_LOG_MODES = ("explicit", "unset", "fallback", "both")
 STUB_PROMPT_TOKENS = ("stub", "token") + tuple(f"word{index}" for index in range(2, 32))
 STUB_PROMPT_LOGPROBS = tuple(-0.1 * (index + 1) for index in range(len(STUB_PROMPT_TOKENS)))
 HEALTH_POLL_SECONDS = 0.2
+PORT_DRAIN_POLL_SECONDS = 0.05
+GROUP_REAP_POLL_SECONDS = 0.1
+ATEXIT_STOP_GRACE_SECONDS = 1.0
+REAP_TIMEOUT_SECONDS = 5.0
+MAX_PARENT_CHAIN_DEPTH = 64
 RESERVED_VARIABLES = (RUNNER_ENV, "SERVER_PORT", "PORT", "BACKEND", "CONFIG")
 LIVE_PROCESSES: set[Any] = set()
 LIVE_PORTS: set[int] = set()
@@ -261,7 +273,7 @@ def pid_owned_by_server(pid: int) -> bool:
         if not parents:
             return False
         current = pid
-        for _ in range(64):
+        for _ in range(MAX_PARENT_CHAIN_DEPTH):
             if current in SERVER_ROOTS:
                 return True
             if not current:
@@ -308,9 +320,9 @@ def kill_port_owners(port: int) -> bool:
             with contextlib.suppress(OSError):
                 os.kill(pid, signal.SIGTERM)
     if not is_windows():
-        deadline = time.monotonic() + 2.0
+        deadline = time.monotonic() + PORT_DRAIN_GRACE_SECONDS
         while time.monotonic() < deadline and listening_pids(port):
-            time.sleep(0.05)
+            time.sleep(PORT_DRAIN_POLL_SECONDS)
         for pid in owned:
             with contextlib.suppress(OSError):
                 os.kill(pid, FORCE_KILL_SIGNAL)
@@ -338,7 +350,7 @@ def terminate_process_groups(grace: float = DEFAULT_STOP_GRACE) -> None:
                 process.terminate()
     deadline = time.monotonic() + max(0.0, grace)
     while time.monotonic() < deadline and any(p.poll() is None for p in LIVE_PROCESSES):
-        time.sleep(0.1)
+        time.sleep(GROUP_REAP_POLL_SECONDS)
     for process in list(LIVE_PROCESSES):
         if process.poll() is not None:
             continue
@@ -359,12 +371,12 @@ def terminate_process_groups(grace: float = DEFAULT_STOP_GRACE) -> None:
 
 def cleanup_live_processes() -> None:
     """Kill every server this process still owns; registered with atexit."""
-    terminate_process_groups(grace=1.0)
+    terminate_process_groups(grace=ATEXIT_STOP_GRACE_SECONDS)
     for process in list(LIVE_PROCESSES):
         try:
             if process.poll() is None:
                 process.kill()
-                process.wait(timeout=5)
+                process.wait(timeout=REAP_TIMEOUT_SECONDS)
         except (OSError, subprocess.TimeoutExpired):
             pass
         LIVE_PROCESSES.discard(process)
@@ -453,11 +465,7 @@ class ConfigPlan:
     env: dict[str, str] = field(default_factory=dict)
     command_count: int = 1
     command_counts: dict[str, int] = field(default_factory=dict)
-    carrier: str | None = None
-    num_nodes: int | None = None
-    is_pd: bool = False
     single_command_override: bool = False
-    blocked_reason: str | None = None
     run_mode: str = "real"
     engine_ready_timeout: float | None = None
 
@@ -755,7 +763,7 @@ def port_for(port_base: int, config_index: int, backend: str) -> int:
 def port_is_open(port: int) -> bool:
     """Whether something already listens on the loopback port."""
     with socket.socket() as sock:
-        sock.settimeout(0.2)
+        sock.settimeout(PROBE_TIMEOUT_SECONDS)
         return sock.connect_ex(("127.0.0.1", port)) == 0
 
 
@@ -763,7 +771,7 @@ def sha256_file(path: Path) -> str:
     """SHA256 of a file, read in chunks."""
     digest = hashlib.sha256()
     with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(65536), b""):
+        for chunk in iter(lambda: handle.read(HASH_CHUNK_BYTES), b""):
             digest.update(chunk)
     return digest.hexdigest()
 
@@ -785,7 +793,7 @@ def wait_for_health(url: str, process: Any, timeout: float) -> float:
         if process is not None and process.poll() is not None:
             raise Aborted(f"server exited with {process.returncode} before it became ready")
         try:
-            with urllib.request.urlopen(url, timeout=2):
+            with urllib.request.urlopen(url, timeout=HEALTH_REQUEST_TIMEOUT_SECONDS):
                 return round(time.monotonic() - started, 3)
         except (urllib.error.URLError, OSError):
             time.sleep(HEALTH_POLL_SECONDS)
@@ -796,7 +804,11 @@ def git_head() -> str | None:
     """HEAD commit of the repository, or None when git cannot answer."""
     try:
         completed = subprocess.run(
-            ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=30, check=False
+            ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=GIT_TIMEOUT_SECONDS,
+            check=False,
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -1038,7 +1050,7 @@ def execute_backend(
             health_url, launch.process, run.readiness_timeout or DEFAULT_READINESS_TIMEOUT
         )
         gate_argv = [sys.executable, str(DUAL_TOOL), "verify-log", "--log", str(log_path), "--expect", run.backend]
-        gate = executor.run(gate_argv, REPO_ROOT, env, 120)
+        gate = executor.run(gate_argv, REPO_ROOT, env, GATE_TIMEOUT_SECONDS)
         record_command(records, "verify-log", run.backend, gate_argv, REPO_ROOT, overrides, gate)
         run.gate_stdout = gate.stdout.strip() or None
         if gate.returncode != 0:
@@ -1262,7 +1274,7 @@ def run_compare(
     return info
 
 
-def archive_dry_run(
+def print_dry_run(
     plan: ConfigPlan, runs: dict[str, BackendRun], options: Options, records: list[dict[str, Any]]
 ) -> None:
     """Print the sequence ``run`` would execute; never launch, never write."""
@@ -1333,7 +1345,7 @@ def execute_config(
             runs[backend] = run
             execute_backend(plan, run, options, executor, records)
         if options.dry_run:
-            archive_dry_run(plan, runs, options, records)
+            print_dry_run(plan, runs, options, records)
             unresolved = [item for run in runs.values() for item in run.missing_placeholders + run.unresolved_variables]
             if unresolved:
                 return fail(
@@ -1405,7 +1417,7 @@ def load_plans(
     config to run only its first command.
     """
     argv = plan_argv(options, slugs)
-    result = executor.run(argv, REPO_ROOT, None, 300)
+    result = executor.run(argv, REPO_ROOT, None, PLAN_TIMEOUT_SECONDS)
     record_command(records, "plan", None, argv, REPO_ROOT, {}, result)
     if result.returncode != 0:
         raise InputError(f"mrv_dual_run.py plan failed with {result.returncode}: {result.stderr.strip()}")
@@ -1464,11 +1476,7 @@ def load_plans(
                 engine_ready_timeout=env_float(engine_env, "VLLM_ENGINE_READY_TIMEOUT_S"),
                 command_count=command_count,
                 command_counts=command_counts,
-                carrier=entry.get("carrier"),
-                num_nodes=num_nodes,
-                is_pd=pd_config,
                 single_command_override=override,
-                blocked_reason=problem,
             )
         )
     return plans, problems

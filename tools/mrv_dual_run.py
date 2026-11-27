@@ -84,6 +84,7 @@ FEATURE_CONFIG_DIR = "tests/e2e/cases/features"
 GLM_FAMILY_MARKER = "glm"
 CASE_TREE = "tests/e2e/cases"
 RELEASE_TAG_FILE = ".github/vllm-release-tag.commit"
+GIT_TIMEOUT_SECONDS = 30.0
 TOOLS_DIR = Path(__file__).resolve().parent
 DEFAULT_REPO_ROOT = TOOLS_DIR.parent
 MANIFEST_FIELDS = (
@@ -104,7 +105,8 @@ PLACEHOLDER_PATTERN = re.compile(r"\$\{(?P<name>[A-Za-z_][A-Za-z0-9_]*)\}")
 BRACED_SPACE_PATTERN = re.compile(r"\{[^{}]*\s[^{}]*\}")
 TRUTHY_RUNNER_VALUES = frozenset({"1", "true", "on", "yes"})
 FALSY_RUNNER_VALUES = frozenset({"0", "false", "off", "no"})
-BLOCK_INDICATORS = (">", "|")
+LITERAL_BLOCK_INDICATOR = "|"
+FOLDED_BLOCK_INDICATOR = ">"
 EXAMPLES = """examples:
   python tools/mrv_dual_run.py discover
   python tools/mrv_dual_run.py plan --dest /tmp/mrv-dual --print-only
@@ -317,15 +319,16 @@ def block_list_items(lines: list[str], key_index: int, key_indent: int) -> list[
 def list_items(lines: list[str], section: Section) -> list[tuple[int, int]]:
     """Line ranges of the block list items directly inside ``section``."""
     starts: list[int] = []
+    item_indent: int | None = None
     for index in range(section.start + 1, section.end):
         body = lines[index].strip()
-        if not body or not body.startswith("-") or body.startswith("#"):
+        # A comment line never starts with "-", so the strip() test is enough.
+        if not body or not body.startswith("-"):
             continue
-        if len(lines[index]) - len(lines[index].lstrip()) == (
-            len(lines[starts[0]]) - len(lines[starts[0]].lstrip())
-            if starts
-            else len(lines[index]) - len(lines[index].lstrip())
-        ):
+        indent = len(lines[index]) - len(lines[index].lstrip())
+        if item_indent is None:
+            item_indent = indent
+        if indent == item_indent:
             starts.append(index)
     return list(zip(starts, starts[1:] + [section.end], strict=True))
 
@@ -418,11 +421,11 @@ def extract_deployment(lines: list[str], section: Section) -> list[dict[str, Any
             raise CommandNotFound(f"deployment[{number}] has no server_cmd")
         key_index, key_indent, rest = found
         indicator = rest.strip()[:1]
-        if indicator == "|":
+        if indicator == LITERAL_BLOCK_INDICATOR:
             raise CommandNotFound(
                 f"deployment[{number}].server_cmd is a literal block scalar this tool does not unfold"
             )
-        if indicator in BLOCK_INDICATORS:
+        if indicator == FOLDED_BLOCK_INDICATOR:
             command, source = " ".join(indented_parts(lines, key_index, key_indent)), "folded block"
         else:
             command, source = parse_scalar(rest) or "", "inline"
@@ -754,7 +757,11 @@ def git_head(repo_root: Path) -> str | None:
     """HEAD commit of ``repo_root``, or None when git cannot answer."""
     try:
         completed = subprocess.run(
-            ["git", "-C", str(repo_root), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=30, check=False
+            ["git", "-C", str(repo_root), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=GIT_TIMEOUT_SECONDS,
+            check=False,
         )
     except (OSError, subprocess.SubprocessError):
         return None
