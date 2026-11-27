@@ -55,6 +55,10 @@ TITLES = {
     "developer_guide/contribution/multi_node_test.md": {"en": "Multi-Node Test", "zh": "多节点测试"},
     "developer_guide/contribution/nightly_ci_test.md": {"en": "Nightly CI Test", "zh": "夜间 CI 测试"},
     "developer_guide/contribution/testing.md": {"en": "Testing", "zh": "测试"},
+    "developer_guide/contribution/contributing_tilelang_operators.md": {
+        "en": "Contributing TileLang operators",
+        "zh": "TileLang 算子贡献指南",
+    },
     "developer_guide/contribution/dependency_version_management.md": {
         "en": "Dependency Version Management",
         "zh": "依赖版本管理",
