@@ -62,6 +62,7 @@ def _provider_snapshot(provider: registry.CPBackendProvider) -> tuple:
         provider.supports_dcp,
         provider.validate,
         provider.cp_resolver,
+        provider.attn_metadata_hooks,
     )
 
 

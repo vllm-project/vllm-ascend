@@ -3447,6 +3447,7 @@ _DISPATCH_CASES = [
     ("dsa", "dsa", True),
     ("dsa_v41", "dsa_v41", True),
     ("sfa", "sfa", True),
+    ("plain", None, False),
     ("qsa", None, False),
     ("gdn", None, False),
 ]

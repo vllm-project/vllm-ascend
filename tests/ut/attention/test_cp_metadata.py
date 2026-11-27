@@ -2,49 +2,12 @@
 
 """Tests for the backend-agnostic DCP metadata math in the attention layer."""
 
-import importlib.util
-from unittest.mock import MagicMock, patch
-
-import numpy as np
 import pytest
 import torch
-from vllm.distributed.parallel_state import GroupCoordinator
 
 from vllm_ascend.attention.context_parallel import dcp_metadata
 
-# Upstream main removed the model-runner-v1 block table with MRV1 (#20097);
-# the v2 AscendBlockTables needs the NPU triton slot-mapping kernel, so the
-# CPU parity oracle is only available while the legacy module exists.
-_HAS_V1_BLOCK_TABLE = importlib.util.find_spec("vllm_ascend.worker.block_table") is not None
-
 _BLOCK_SIZE = 128
-
-
-def _create_block_table(
-    dcp_world_size: int,
-    dcp_rank: int,
-    cp_kv_cache_interleave_size: int,
-    max_num_batched_tokens: int = 512,
-):
-    """Build a real v1 BlockTable on CPU following tests/ut/worker/test_block_table.py."""
-    with patch("vllm_ascend.worker.block_table.get_dcp_group") as mock_get_dcp_group:
-        mock_dcp_group = MagicMock(spec=GroupCoordinator)
-        mock_dcp_group.world_size = dcp_world_size
-        mock_dcp_group.rank_in_group = dcp_rank
-        mock_get_dcp_group.return_value = mock_dcp_group
-
-        from vllm_ascend.worker.block_table import BlockTable  # type: ignore[import-untyped]
-
-        return BlockTable(
-            block_size=_BLOCK_SIZE,
-            max_num_reqs=4,
-            max_num_blocks_per_req=128,
-            max_num_batched_tokens=max_num_batched_tokens,
-            pin_memory=False,
-            device=torch.device("cpu"),
-            kernel_sizes=[_BLOCK_SIZE],
-            cp_kv_cache_interleave_size=cp_kv_cache_interleave_size,
-        )
 
 
 @pytest.mark.parametrize("dcp_size", [2, 4])
@@ -81,53 +44,54 @@ def test_reference_dcp_slot_offsets_matches_doc_formula(dcp_size, cp_kv_cache_in
         torch.testing.assert_close(block_offset, expected_block_offset)
 
 
-@pytest.mark.skipif(
-    not _HAS_V1_BLOCK_TABLE,
-    reason="vllm_ascend.worker.block_table was removed with MRV1; the v2 AscendBlockTables needs the NPU triton kernel",
-)
-@pytest.mark.parametrize("dcp_size", [2, 4])
-@pytest.mark.parametrize("cp_kv_cache_interleave_size", [1, 128])
-def test_reference_matches_v1_block_table_dcp_slot_mapping(dcp_size, cp_kv_cache_interleave_size) -> None:
-    block_size = _BLOCK_SIZE
-    num_reqs = 3
-    tokens_per_req = 2 * block_size * dcp_size
-    positions = torch.cat([torch.arange(tokens_per_req, dtype=torch.int64) for _ in range(num_reqs)])
-    num_tokens = positions.shape[0]
-    query_lens = torch.full((num_reqs,), tokens_per_req, dtype=torch.int64)
-    query_start_loc = torch.cat([torch.zeros(1, dtype=torch.int64), query_lens.cumsum(0)])
-    req_indices = torch.repeat_interleave(torch.arange(num_reqs, dtype=torch.int64), query_lens)
-
-    block_ids_per_req = [list(range(10 * (req + 1), 10 * (req + 1) + 8)) for req in range(num_reqs)]
-
-    for dcp_rank in range(dcp_size):
-        block_table = _create_block_table(
-            dcp_size,
-            dcp_rank,
-            cp_kv_cache_interleave_size,
-            max_num_batched_tokens=max(512, num_tokens),
-        )
-        # The v1 slot_mapping buffer is allocated exactly to its token capacity.
-        assert block_table.slot_mapping.np.shape[0] >= num_tokens
-        for req, block_ids in enumerate(block_ids_per_req):
-            block_table.add_row(block_ids, req)
-        block_table.compute_slot_mapping(num_reqs, query_start_loc, positions)
-        actual = block_table.slot_mapping.cpu[:num_tokens].to(torch.int64)
-
-        owned_mask, logical_block_idx, block_offset = dcp_metadata.reference_dcp_slot_offsets(
+def test_reference_dcp_slot_offsets_matches_hand_computed_values() -> None:
+    """Independent oracle: the expected offsets are hand-computed, not derived again."""
+    positions = torch.tensor([0, 1, 2, 3, 4, 5, 6, 7, 256, 257, 511], dtype=torch.int64)
+    # dcp_size=2, interleave=1: rank 0 owns every even token position. Owned tokens
+    # pack contiguously inside the virtual block, so 256 starts logical block 1.
+    expected_by_rank = {
+        0: (
+            [True, False, True, False, True, False, True, False, True, False, False],
+            [0] * 8 + [1, 1, 1],
+            [0, 0, 1, 1, 2, 2, 3, 3, 0, 0, 127],
+        ),
+        1: (
+            [False, True, False, True, False, True, False, True, False, True, True],
+            [0] * 8 + [1, 1, 1],
+            [0, 0, 1, 1, 2, 2, 3, 3, 0, 0, 127],
+        ),
+    }
+    for dcp_rank, (owned, block_idx, block_offset) in expected_by_rank.items():
+        actual_owned, actual_block_idx, actual_block_offset = dcp_metadata.reference_dcp_slot_offsets(
             positions,
-            block_size=block_size,
-            dcp_size=dcp_size,
-            cp_kv_cache_interleave_size=cp_kv_cache_interleave_size,
+            block_size=_BLOCK_SIZE,
+            dcp_size=2,
+            cp_kv_cache_interleave_size=1,
             dcp_rank=dcp_rank,
         )
-        block_matrix = torch.from_numpy(np.array(block_table.block_table.np[:num_reqs], dtype=np.int64))
-        block_numbers = block_matrix[req_indices, logical_block_idx]
-        expected = torch.where(
-            owned_mask,
-            block_numbers * block_size + block_offset,
-            torch.full_like(block_offset, -1),
+        assert actual_owned.tolist() == owned
+        assert actual_block_idx.tolist() == block_idx
+        assert actual_block_offset.tolist() == block_offset
+
+
+def test_reference_dcp_slot_offsets_matches_hand_computed_interleaved_layout() -> None:
+    """Oracle for interleave=2: each rank owns two-token runs, packed in pairs."""
+    positions = torch.arange(8, dtype=torch.int64)
+    expected_by_rank = {
+        0: ([True, True, False, False, True, True, False, False], [0, 1, 0, 1, 2, 3, 2, 3]),
+        1: ([False, False, True, True, False, False, True, True], [0, 1, 0, 1, 2, 3, 2, 3]),
+    }
+    for dcp_rank, (owned, block_offset) in expected_by_rank.items():
+        actual_owned, actual_block_idx, actual_block_offset = dcp_metadata.reference_dcp_slot_offsets(
+            positions,
+            block_size=_BLOCK_SIZE,
+            dcp_size=2,
+            cp_kv_cache_interleave_size=2,
+            dcp_rank=dcp_rank,
         )
-        torch.testing.assert_close(actual, expected)
+        assert actual_owned.tolist() == owned
+        assert actual_block_idx.tolist() == [0] * 8
+        assert actual_block_offset.tolist() == block_offset
 
 
 @pytest.mark.parametrize("dcp_size", [2, 4])
