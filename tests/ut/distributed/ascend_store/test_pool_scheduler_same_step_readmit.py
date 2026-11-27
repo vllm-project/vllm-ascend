@@ -258,7 +258,12 @@ def _evidence_buffer():
     buffered evidence for finished | preempted requests, so the stub needs
     a real buffer; on main nothing reads the attribute and it is None."""
     try:
-        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.evidence import EvidenceBuffer
+        # The module exists only on trees carrying vllm-project/vllm-ascend#22651;
+        # without it the import is optional, and mypy reports the optional module
+        # as installed-but-untyped rather than missing.
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.evidence import (  # type: ignore[import-untyped]
+            EvidenceBuffer,
+        )
     except ImportError:
         return None
     return EvidenceBuffer()
