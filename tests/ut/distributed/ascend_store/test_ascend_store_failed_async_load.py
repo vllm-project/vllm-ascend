@@ -359,12 +359,15 @@ def engine_factory(monkeypatch):
     with TemporaryDirectory(dir="/tmp") as rpc_dir:
         monkeypatch.setenv("VLLM_RPC_BASE_PATH", rpc_dir)
 
-    def make(policy="recompute", **kwargs):
-        engine = Engine(policy, **kwargs)
-        engines.append(engine)
-        return engine
+        def make(policy="recompute", **kwargs):
+            engine = Engine(policy, **kwargs)
+            engines.append(engine)
+            return engine
 
-    yield make
+        # The engine's lookup server creates its ZMQ ipc socket under
+        # VLLM_RPC_BASE_PATH, so the temporary directory must outlive every
+        # test that calls this factory, not just the setup of the fixture.
+        yield make
     for engine in engines:
         engine.close()
 
