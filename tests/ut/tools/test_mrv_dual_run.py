@@ -651,12 +651,20 @@ def test_plan_never_claims_an_argv_that_does_not_round_trip(capsys):
 
 
 def launch_shell(tmp_path: Path, command: str, env_extra: dict[str, str] | None = None) -> str:
-    """Run one command through the real Executor.launch and return its stdout log."""
+    """Run one command through the real Executor.launch and return its stdout log.
+
+    These commands are short-lived, so wait for them to finish before cleaning
+    up: Executor.stop() is the server teardown path and signals a process that
+    is still alive, which raced with the command exit on Linux (SIGTERM -15).
+    """
     log = tmp_path / "launch.log"
     executor = parity.Executor()
     launch = executor.launch(command, REPO_ROOT, {**os.environ, **(env_extra or {})}, log, 0)
-    executor.stop(launch, 30)
-    assert launch.process.returncode == 0
+    try:
+        returncode = launch.process.wait(timeout=30)
+    finally:
+        executor.stop(launch, 5)
+    assert returncode == 0
     return log.read_text(encoding="utf-8", errors="replace")
 
 
