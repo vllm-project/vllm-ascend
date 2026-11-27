@@ -102,7 +102,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metrics import (
     AscendStoreKVConnectorStats,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_quant import pool_quant_key
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_quant import q8_keys
 from vllm_ascend.distributed.utils import (
     get_decode_context_model_parallel_rank,
     get_decode_context_model_parallel_world_size,
@@ -1314,7 +1314,13 @@ class KVPoolWorker:
                 self.num_blocks,
                 len(self._pool_quant_tensors),
             )
-            init_from_pool_worker(self._pool_quant_tensors, self.block_size)
+            init_from_pool_worker(
+                self._pool_quant_tensors,
+                self.block_size,
+                load_async=self.load_async,
+                layerwise=bool(self.use_layerwise or self.use_block_key_layerwise or self.use_layerwise_transfer),
+                tp_mismatch=bool(self.tp_mismatch),
+            )
         except Exception:
             logger.exception("pool_quant init failed")
         ptrs = [start for start, _ in registered_regions.values()]
@@ -3794,7 +3800,7 @@ class KVPoolWorker:
                     hits.append(0)
                     continue
 
-                res = self.m_store.exists([pool_quant_key(k) for k in keys])  # type: ignore[assignment]
+                res = self.m_store.exists(q8_keys(keys))  # type: ignore[assignment]
 
                 if use_layerwise:
                     res = self.check_all_layers_exists(
@@ -3919,7 +3925,7 @@ class KVPoolWorker:
                 variant_counts.append(len(variants))
 
             if keys:
-                res = self.m_store.exists([pool_quant_key(k) for k in keys])  # type: ignore[assignment]
+                res = self.m_store.exists(q8_keys(keys))  # type: ignore[assignment]
                 offset = 0
                 for chunk_hash, count in zip(chunk_hashes, variant_counts, strict=True):
                     values = res[offset : offset + count]  # type: ignore[index]
@@ -3980,7 +3986,7 @@ class KVPoolWorker:
 
                 multi_tp_keys = self._expand_lookup_keys_by_rank(keys, group_id)
                 num_ranks = len(multi_tp_keys) // len(keys)
-                res = self.m_store.exists([pool_quant_key(k) for k in multi_tp_keys])  # type: ignore[assignment]
+                res = self.m_store.exists(q8_keys(multi_tp_keys))  # type: ignore[assignment]
                 num_block = len(keys)
                 if use_layerwise:
                     res = self.check_all_layers_exists(

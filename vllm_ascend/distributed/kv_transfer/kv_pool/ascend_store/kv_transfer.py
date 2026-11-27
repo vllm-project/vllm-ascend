@@ -28,7 +28,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_b
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.session_tracker import (
     LayerwiseSessionTracker,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_quant import pool_quant_key
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_quant import q8_keys
 
 # isort: off
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
@@ -857,7 +857,7 @@ class KVTransferThread(threading.Thread):
         :return: A bool list where True means the key exists in store.
         """
         try:
-            res = self.m_store.exists([pool_quant_key(k) for k in keys])  # type: ignore[assignment]
+            res = self.m_store.exists(q8_keys(keys))  # type: ignore[assignment]
             exists_list = [False] * len(keys)
             for index, value in enumerate(res):  # type: ignore[arg-type]
                 exists_list[index] = value == 1

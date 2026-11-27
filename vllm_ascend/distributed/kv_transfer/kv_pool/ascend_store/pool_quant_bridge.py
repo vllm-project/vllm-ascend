@@ -21,9 +21,11 @@ current NPU stream (best effort under multi-stream backends); by default
 it is device-wide.
 
 Flag: VLLM_ASCEND_KV_POOL_QUANT=1. Pool objects are stored under
-q8-prefixed keys (see pool_quant.pool_quant_key), so bf16 and q8
-objects never collide: an asymmetric enable or a toggle without a pool
-flush degrades to a benign miss + recompute.
+q8-prefixed keys (see pool_quant.q8_key; exists/lookup paths go through
+pool_quant.q8_keys), so bf16 and q8 objects never collide: an asymmetric
+enable or a toggle without a pool flush degrades to a benign miss +
+recompute. Modes that drive raw-key native paths (load_async, layerwise,
+tp_mismatch) are gated off at init.
 """
 
 import bisect
@@ -39,7 +41,7 @@ from vllm.logger import logger
 
 from vllm_ascend import envs
 
-from .pool_quant import PoolQuant, pool_quant_key
+from .pool_quant import PoolQuant, q8_key
 
 STAGING_BYTES = 256 * 1024 * 1024
 MAX_CHUNK_WIRE_BYTES = 112 * 1024 * 1024
@@ -69,14 +71,35 @@ def pool_quant_enabled() -> bool:
     return envs.VLLM_ASCEND_KV_POOL_QUANT
 
 
-def init_from_pool_worker(flat_tensors, tokens_per_block) -> bool:
+def init_from_pool_worker(
+    flat_tensors,
+    tokens_per_block,
+    *,
+    load_async=False,
+    layerwise=False,
+    tp_mismatch=False,
+) -> bool:
     """Snapshot the engine cache tensors and preallocate the staging rings.
 
     Called once per process from the pool_worker registration loop, off the
     request path. Re-initialization bumps the generation: existing bridges
     detect the mismatch and are rebuilt (or fall back) by try_bridge.
+
+    Only the synchronous flat path is supported: ``load_async``, layerwise
+    and tp_mismatch modes drive raw-key native put/get paths that would
+    never see the q8-prefixed objects, so quantization refuses to enable
+    when any of them is on (N1 gate; silent 100%-miss otherwise).
     """
     global _BRIDGE
+    if load_async or layerwise or tp_mismatch:
+        logger.warning(
+            "pool_quant[init]: SKIP (VLLM_ASCEND_KV_POOL_QUANT supports only the synchronous "
+            "flat path; load_async=%s layerwise=%s tp_mismatch=%s use raw-key native paths)",
+            load_async,
+            layerwise,
+            tp_mismatch,
+        )
+        return False
     if not pool_quant_enabled():
         logger.debug("pool_quant[init]: SKIP (VLLM_ASCEND_KV_POOL_QUANT not enabled in this process)")
         return False
@@ -234,7 +257,7 @@ class PoolQuantBridge:
                         k_sizes.extend((rows * dkv, rows * 4))
                     wire_addrs.append(k_addrs)
                     wire_sizes.append(k_sizes)
-                put_ok = m_store.put([pool_quant_key(k) for k, _s, _a, _sz, _w in chunk], wire_addrs, wire_sizes)
+                put_ok = m_store.put([q8_key(k) for k, _s, _a, _sz, _w in chunk], wire_addrs, wire_sizes)
                 _bridge_sync()
                 if put_ok is False:
                     logger.error("pool_quant[save]: chunk put failed keys=%d", len(chunk))
@@ -255,7 +278,7 @@ class PoolQuantBridge:
                 )
             return True
         except Exception as exc:
-            logger.error("pool_quant[save]: FALLBACK to bf16 error=%s", exc)
+            logger.error("pool_quant[save]: FALLBACK to native raw-key path error=%s", exc)
             return m_store.put(keys, addrs2d, sizes2d)
 
     def get_quantized(self, m_store, keys, addrs2d, sizes2d):
@@ -298,8 +321,11 @@ class PoolQuantBridge:
                         k_sizes.extend((rows * dkv, rows * 4))
                     wire_addrs.append(k_addrs)
                     wire_sizes.append(k_sizes)
-                r = m_store.get([pool_quant_key(k) for k, _s, _a, _sz, _w in chunk], wire_addrs, wire_sizes)
+                r = m_store.get([q8_key(k) for k, _s, _a, _sz, _w in chunk], wire_addrs, wire_sizes)
                 if r is None:
+                    # Backend-level failure: order out whatever partial DMA
+                    # happened before touching the ring again.
+                    _bridge_sync()
                     return None
                 _bridge_sync()
                 rets.extend(int(x) for x in r)
@@ -334,5 +360,5 @@ class PoolQuantBridge:
                 logger.info("pool_quant[load]: ACTIVE first call keys=%d", len(keys))
             return rets
         except Exception as exc:
-            logger.error("pool_quant[load]: FALLBACK to bf16 error=%s", exc)
+            logger.error("pool_quant[load]: FALLBACK to native raw-key path error=%s", exc)
             return m_store.get(keys, addrs2d, sizes2d)

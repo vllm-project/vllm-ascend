@@ -15,7 +15,7 @@ import pytest
 import torch
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import pool_quant_bridge as bridge_mod
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_quant import PoolQuant, pool_quant_key
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_quant import PoolQuant, pool_quant_key, q8_keys
 
 
 class _FakeNpu:
@@ -235,3 +235,35 @@ def test_prefix_gating(monkeypatch):
     with pytest.raises(ValueError):
         monkeypatch.setenv("VLLM_ASCEND_KV_POOL_QUANT", "2")
         pool_quant_key("abc")
+
+
+def test_exists_namespace_and_q8_keys_helper(init_state, monkeypatch):
+    """Put writes q8-prefixed keys; exists sees them only through the same
+    prefix (raw-key lookups miss); q8_keys gates whole key lists."""
+    tensors = init_state()
+    store = FakeStore()
+    bridge = bridge_mod.try_bridge(store)
+    assert bridge.put_quantized(
+        store,
+        ["blk0"],
+        [[tensors[0].data_ptr()]],
+        [[8 * 2 * 512]],
+    ) is True
+    assert store.exists(q8_keys(["blk0"])) == [1]
+    assert store.exists(["blk0"]) == [0]  # raw key invisible under quant
+    assert q8_keys(["a", "b"]) == ["q8:a", "q8:b"]
+    monkeypatch.delenv("VLLM_ASCEND_KV_POOL_QUANT", raising=False)
+    assert q8_keys(["a", "b"]) == ["a", "b"]  # gate off -> raw namespace
+
+
+def test_init_gate_unsupported_modes(monkeypatch):
+    """load_async/layerwise/tp_mismatch drive raw-key native paths: quant
+    must refuse to enable instead of silently missing on every lookup."""
+    monkeypatch.setenv("VLLM_ASCEND_KV_POOL_QUANT", "1")
+    monkeypatch.setattr(bridge_mod, "PoolQuant", lambda nbytes: PoolQuant(nbytes, device="cpu"))
+    tensors = [torch.zeros(16, 512, dtype=torch.bfloat16)]
+    for kwargs in ({"load_async": True}, {"layerwise": True}, {"tp_mismatch": True}):
+        assert bridge_mod.init_from_pool_worker(tensors, 8, **kwargs) is False
+        assert bridge_mod.try_bridge(FakeStore()) is None
+    assert bridge_mod.init_from_pool_worker(tensors, 8) is True
+    assert bridge_mod.try_bridge(FakeStore()) is not None

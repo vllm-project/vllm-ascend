@@ -41,6 +41,18 @@ def pool_quant_key(key: str) -> str:
     return key
 
 
+def q8_keys(keys):
+    """Prefix every key when PoolQuant is enabled (one env read per call).
+
+    Use this for whole-key-list backend interactions (exists/lookups) that
+    run outside the bridge; inside the bridge the gate is already known
+    true, so ``q8_key`` is used directly.
+    """
+    if envs.VLLM_ASCEND_KV_POOL_QUANT:
+        return [q8_key(k) for k in keys]
+    return keys
+
+
 class PoolQuant:
     """Contiguous staging buffer with a wraparound byte-cursor allocator."""
 
