@@ -102,6 +102,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metrics import (
     AscendStoreKVConnectorStats,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_quant import pool_quant_key
 from vllm_ascend.distributed.utils import (
     get_decode_context_model_parallel_rank,
     get_decode_context_model_parallel_world_size,
@@ -1400,24 +1401,18 @@ class KVPoolWorker:
         self.process_layer_data(metadata.requests)
 
     def _pool_quant(self):
-        if not hasattr(self, "_pq_bridge"):
-            try:
-                logger.info(
-                    "pool_quant[hook]: worker _pool_quant first call thread=%s",
-                    threading.current_thread().name,
-                )
-                from .pool_quant_bridge import try_bridge
+        try:
+            from .pool_quant_bridge import try_bridge
 
-                self._pq_bridge = try_bridge(self.m_store) or False
-            except Exception:
-                logger.exception("pool_quant bridge init failed")
-                self._pq_bridge = False
-        return self._pq_bridge or None
+            return try_bridge(self.m_store)
+        except Exception:
+            logger.exception("pool_quant bridge init failed")
+            return None
 
     def start_load_kv(self, metadata: AscendConnectorMetadata):
         if not getattr(self, "_pq_entry_start_load", False):
             self._pq_entry_start_load = True
-            logger.info(
+            logger.debug(
                 "pool_quant[entry]: start_load_kv called use_layerwise=%s load_async=%s",
                 self.use_layerwise,
                 self.load_async,
@@ -3236,7 +3231,7 @@ class KVPoolWorker:
     def save_kv_layer(self, connector_metadata: AscendConnectorMetadata) -> None:
         if not getattr(self, "_pq_entry_save_kv_layer", False):
             self._pq_entry_save_kv_layer = True
-            logger.info("pool_quant[entry]: save_kv_layer called")
+            logger.debug("pool_quant[entry]: save_kv_layer called")
         # Match process_layer_data(), including stage-local draft layers.
         if not self.use_block_key_layerwise and getattr(self, "pp_size", 1) > 1:
             num_local = getattr(self, "layerwise_key_layers", 0) or self.num_layers
@@ -3333,7 +3328,7 @@ class KVPoolWorker:
     def wait_for_save(self, connector_metadata: AscendConnectorMetadata) -> None:
         if not getattr(self, "_pq_entry_wait_for_save", False):
             self._pq_entry_wait_for_save = True
-            logger.info("pool_quant[entry]: wait_for_save called")
+            logger.debug("pool_quant[entry]: wait_for_save called")
         current_event = None
         assert self.kv_send_thread is not None
         send_thread = self.kv_send_thread
@@ -3394,7 +3389,7 @@ class KVPoolWorker:
         first_flag = True
         if not getattr(self, "_pq_entry_retrieve_layer", False):
             self._pq_entry_retrieve_layer = True
-            logger.info("pool_quant[entry]: retrieve_layer called")
+            logger.debug("pool_quant[entry]: retrieve_layer called")
         for start, end, key in self.token_database.process_tokens(token_len, request.block_hashes, mask_num):
             keys_multi_layer = key.split_layers(
                 getattr(self, "layerwise_key_layers", 0) or self.num_layers,
@@ -3471,7 +3466,7 @@ class KVPoolWorker:
         group_id = 0
         if not getattr(self, "_pq_entry_store_layer", False):
             self._pq_entry_store_layer = True
-            logger.info("pool_quant[entry]: store_layer called")
+            logger.debug("pool_quant[entry]: store_layer called")
         group_block_size = self.grouped_block_size[group_id]
         group_block_hashes = get_block_hashes(request.block_hashes, group_block_size, self.hash_block_size)
         for start, end, key in self.token_database.process_tokens(request.token_len_chunk, request.block_hashes):
@@ -3799,7 +3794,7 @@ class KVPoolWorker:
                     hits.append(0)
                     continue
 
-                res = self.m_store.exists(keys)  # type: ignore[assignment]
+                res = self.m_store.exists([pool_quant_key(k) for k in keys])  # type: ignore[assignment]
 
                 if use_layerwise:
                     res = self.check_all_layers_exists(
@@ -3924,7 +3919,7 @@ class KVPoolWorker:
                 variant_counts.append(len(variants))
 
             if keys:
-                res = self.m_store.exists(keys)  # type: ignore[assignment]
+                res = self.m_store.exists([pool_quant_key(k) for k in keys])  # type: ignore[assignment]
                 offset = 0
                 for chunk_hash, count in zip(chunk_hashes, variant_counts, strict=True):
                     values = res[offset : offset + count]  # type: ignore[index]
@@ -3985,7 +3980,7 @@ class KVPoolWorker:
 
                 multi_tp_keys = self._expand_lookup_keys_by_rank(keys, group_id)
                 num_ranks = len(multi_tp_keys) // len(keys)
-                res = self.m_store.exists(multi_tp_keys)  # type: ignore[assignment]
+                res = self.m_store.exists([pool_quant_key(k) for k in multi_tp_keys])  # type: ignore[assignment]
                 num_block = len(keys)
                 if use_layerwise:
                     res = self.check_all_layers_exists(

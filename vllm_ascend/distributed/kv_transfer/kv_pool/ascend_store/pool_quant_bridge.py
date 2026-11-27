@@ -1,37 +1,61 @@
 """T2' PoolQuant bridge: hook PoolQuant v2 into the pool save/load paths.
 
-Two integration surfaces:
-- Flat request-level paths (memcache backend): KVCacheStoreSendingThread
-  put and pool_worker.start_load_kv get. Per-key segments arrive as
-  layer lists (list[list[int]]); every engine segment is replaced by an
-  int8 payload segment plus an f32 scale segment, order preserved.
-- Range layerwise paths (mooncake): wrap_save/wrap_load/finish_load on
-  LayerRangeReqMeta (dormant on memcache).
+Scope (flat request-level paths, memcache backend): KVCacheStoreSendingThread
+put, KVCacheStoreKeyLayerSendingThread put, KVCacheStoreKeyLayerRecvingThread
+get, and pool_worker.start_load_kv get. The mooncake layerwise paths stay
+native bf16; their quantized integration lands separately once validated.
 
-Views are reconstructed from raw cache addresses via a bisect over the
-stashed engine cache tensors (pool_worker registration loop). The dkv of
-each flat segment is taken from the owning tensor's last dimension.
+Wire format per key: segments appear in engine segment order, each segment
+contributing ``(payload int8 rows*dkv, scale f32 rows*4)`` adjacent pairs
+(``payload_0, scale_0, payload_1, scale_1, ...``). Per-token wire cost is
+dkv+4 bytes vs bf16 2*dkv (-49.65% at dkv=576). Views are reconstructed
+from raw cache addresses via a bisect over the stashed engine cache
+tensors (pool_worker registration loop).
 
-Flag: VLLM_ASCEND_KV_POOL_QUANT=1. Toggling requires a pool flush: keys
-are not prefixed, so stale bf16 objects would collide with q8 objects.
+Sync model: the memcache backend put/get calls return per-key status
+codes and complete their DMA before returning; completion barriers
+(`_bridge_sync`) are still inserted at every staging-reuse boundary so
+the ring allocator stays correct even if a future backend defers DMA.
+With VLLM_ASCEND_KV_POOL_QUANT_STREAM_SYNC=1 the barrier scopes to the
+current NPU stream (best effort under multi-stream backends); by default
+it is device-wide.
 
-Sync policy: torch.npu.synchronize() after quant copies (save) and after
-get (load, before dequant scatter). With VLLM_ASCEND_KV_POOL_QUANT_STREAM_SYNC=1
-the sync is scoped to the current NPU stream instead of the whole device.
+Flag: VLLM_ASCEND_KV_POOL_QUANT=1. Pool objects are stored under
+q8-prefixed keys (see pool_quant.pool_quant_key), so bf16 and q8
+objects never collide: an asymmetric enable or a toggle without a pool
+flush degrades to a benign miss + recompute.
 """
 
 import bisect
-import threading
 
 import torch
-import torch_npu
+
+try:
+    import torch_npu
+except ImportError:  # CPU-only hosts (unit tests); NPU ops are not exercised there
+    torch_npu = None  # type: ignore[assignment]
+
 from vllm.logger import logger
 
 from vllm_ascend import envs
 
+from .pool_quant import PoolQuant, pool_quant_key
+
 STAGING_BYTES = 256 * 1024 * 1024
 MAX_CHUNK_WIRE_BYTES = 112 * 1024 * 1024
-_state = {"ready": False, "tensors": [], "tokens_per_block": 0}
+# Mutable module state: written once by init_from_pool_worker (registration
+# time), read by every consumer thread afterwards. ``gen`` guards against a
+# re-initialization with different engine cache tensors: bridges snapshot the
+# bases at construction and must not survive a mismatched generation.
+_state = {
+    "ready": False,
+    "tensors": [],
+    "tokens_per_block": 0,
+    "gen": 0,
+    "save_q": None,
+    "load_q": None,
+}
+_BRIDGE = None
 
 
 def _bridge_sync() -> None:
@@ -46,165 +70,84 @@ def pool_quant_enabled() -> bool:
 
 
 def init_from_pool_worker(flat_tensors, tokens_per_block) -> bool:
+    """Snapshot the engine cache tensors and preallocate the staging rings.
+
+    Called once per process from the pool_worker registration loop, off the
+    request path. Re-initialization bumps the generation: existing bridges
+    detect the mismatch and are rebuilt (or fall back) by try_bridge.
+    """
+    global _BRIDGE
     if not pool_quant_enabled():
-        logger.info("pool_quant[init]: SKIP (VLLM_ASCEND_KV_POOL_QUANT not enabled in this process)")
+        logger.debug("pool_quant[init]: SKIP (VLLM_ASCEND_KV_POOL_QUANT not enabled in this process)")
         return False
     _state["tensors"] = list(flat_tensors)
     _state["tokens_per_block"] = int(tokens_per_block)
+    _state["gen"] += 1
+    _state["save_q"] = PoolQuant(STAGING_BYTES // 2)
+    _state["load_q"] = PoolQuant(STAGING_BYTES // 2)
     _state["ready"] = True
-    logger.info("pool_quant[init]: OK tensors=%d tokens_per_block=%d", len(flat_tensors), int(tokens_per_block))
+    _BRIDGE = None
+    logger.info(
+        "pool_quant[init]: OK tensors=%d tokens_per_block=%d gen=%d",
+        len(flat_tensors),
+        int(tokens_per_block),
+        _state["gen"],
+    )
     return True
 
 
 def try_bridge(m_store) -> "PoolQuantBridge | None":
+    """Return the process-wide bridge, creating it on first use.
+
+    One bridge per process (not per thread): the save and load staging
+    rings are separate PoolQuant instances, so sender and loader threads
+    never share a buffer. Re-created when init_from_pool_worker runs again
+    with a new generation.
+    """
+    global _BRIDGE
     if not _state["ready"]:
-        logger.info(
-            "pool_quant[bridge]: SKIP (state not ready in this process, thread=%s)",
-            threading.current_thread().name,
-        )
+        logger.debug("pool_quant[bridge]: SKIP (state not ready in this process)")
         return None
+    if _BRIDGE is not None and _BRIDGE.gen == _state["gen"]:
+        return _BRIDGE
     bridge = PoolQuantBridge()
-    bridge.pq.register(m_store)
-    bridge.pq_get.register(m_store)
-    mode = "stream" if envs.VLLM_ASCEND_KV_POOL_QUANT_STREAM_SYNC else "device"
+    bridge.save_q.register(m_store)
+    bridge.load_q.register(m_store)
+    _BRIDGE = bridge
     logger.info(
-        "pool_quant[bridge]: CREATED thread=%s staging=2x%dMB sync=%s",
-        threading.current_thread().name,
+        "pool_quant[bridge]: CREATED staging=2x%dMB sync=%s gen=%d",
         (STAGING_BYTES // 2) >> 20,
-        mode,
+        "stream" if envs.VLLM_ASCEND_KV_POOL_QUANT_STREAM_SYNC else "device",
+        bridge.gen,
     )
     return bridge
 
 
 class PoolQuantBridge:
-    def __init__(self):
-        from .pool_quant import PoolQuant
-
-        ring = STAGING_BYTES // 2
-        self.pq = PoolQuant(576, ring, device="npu")
-        self.pq_get = PoolQuant(576, ring, device="npu")
+    def __init__(self) -> None:
+        self.gen = _state["gen"]
+        self.save_q = _state["save_q"]
+        self.load_q = _state["load_q"]
         pairs = sorted((t.data_ptr(), t) for t in _state["tensors"])
         self._bases = [p[0] for p in pairs]
         self._tensors = [p[1] for p in pairs]
         self._tp = _state["tokens_per_block"]
         if self._tp <= 0:
             raise ValueError("pool_quant: tokens_per_block must be positive")
-        self._metas = None
         self._first_save = True
         self._first_load = True
 
-    def _view(self, addr, size, dkv):
-        i = bisect.bisect_right(self._bases, addr) - 1
-        if i < 0:
-            raise ValueError(f"pool_quant: addr {addr} below first registered cache")
-        limit = self._bases[i] + self._tensors[i].numel() * self._tensors[i].element_size()
-        if addr + size > limit:
-            raise ValueError(f"pool_quant: addr {addr} crosses registered cache end")
-        flat = self._tensors[i].view(torch.uint8).flatten()
-        off = addr - self._bases[i]
-        return flat[off: off + size].view(torch.bfloat16).view(self._tp, dkv)
-
-    def _bucket_views(self, req_meta):
-        buckets = {}
-        pos = {}
-        for i, (buffers, sizes) in enumerate(zip(req_meta.all_buffers, req_meta.all_sizes)):
-            for j, (addr, size) in enumerate(zip(buffers, sizes)):
-                if size <= 0:
-                    continue
-                if size % (2 * self._tp):
-                    raise ValueError(f"pool_quant: segment size {size} not token aligned")
-                dkv = size // (2 * self._tp)
-                pos[(i, j)] = len(buckets.setdefault(dkv, []))
-                buckets[dkv].append(self._view(addr, size, dkv))
-        return buckets, pos
-
-    def _emit(self, orig_sizes, pos, qinfo):
-        all_b, all_s, all_o = [], [], []
-        for i, sizes in enumerate(orig_sizes):
-            rb, rs, ro = [], [], []
-            pay_off = 0
-            for j, size in enumerate(sizes):
-                if size <= 0:
-                    continue
-                dkv = size // (2 * self._tp)
-                k = pos[(i, j)]
-                rb.append(qinfo[dkv][0] + k * self._tp * dkv)
-                rs.append(size // 2)
-                ro.append(pay_off)
-                pay_off += size // 2
-            for j, size in enumerate(sizes):
-                if size <= 0:
-                    continue
-                dkv = size // (2 * self._tp)
-                k = pos[(i, j)]
-                rb.append(qinfo[dkv][1] + k * self._tp * 4)
-                rs.append(self._tp * 4)
-                ro.append(pay_off)
-                pay_off += self._tp * 4
-            all_b.append(rb)
-            all_s.append(rs)
-            all_o.append(ro)
-        return all_b, all_s, all_o
-
-    def wrap_save(self, req_meta) -> None:
-        pq = self.pq
-        buckets, pos = self._bucket_views(req_meta)
-        orig_sizes = [list(s) for s in req_meta.all_sizes]
-        qinfo = {}
-        for dkv, views in buckets.items():
-            flat = torch.cat(views, 0)
-            qi, qs = torch_npu.npu_dynamic_quant(flat)
-            pay_ptr = pq._alloc(len(views) * self._tp * dkv)
-            sca_ptr = pq._alloc(len(views) * self._tp * 4)
-            po, so = pay_ptr - pq._base, sca_ptr - pq._base
-            total = len(views) * self._tp
-            pq._buf[po: po + total * dkv].view(torch.int8).copy_(qi.reshape(-1))
-            pq._buf[so: so + total * 4].view(torch.float32).copy_(qs)
-            qinfo[dkv] = (pay_ptr, sca_ptr)
-        req_meta.all_buffers, req_meta.all_sizes, req_meta.all_offsets = self._emit(orig_sizes, pos, qinfo)
-        torch.npu.synchronize()
-        if self._first_save:
-            self._first_save = False
-            wire = sum(sum(r) for r in req_meta.all_sizes)
-            bf16 = sum(sum(s // 2 for s in r if s > 0) for r in orig_sizes) * 2
-            logger.info(
-                "pool_quant[save]: ACTIVE first call keys=%d wire=%dB (bf16-equiv=%dB)",
-                len(req_meta.keys), wire, bf16,
-            )
-
-    def wrap_load(self, req_meta) -> None:
-        pq = self.pq
-        buckets, pos = self._bucket_views(req_meta)
-        orig_sizes = [list(s) for s in req_meta.all_sizes]
-        qinfo = {}
-        for dkv, views in buckets.items():
-            pay_ptr = pq._alloc(len(views) * self._tp * dkv)
-            sca_ptr = pq._alloc(len(views) * self._tp * 4)
-            qinfo[dkv] = (pay_ptr, sca_ptr, views)
-        req_meta.all_buffers, req_meta.all_sizes, req_meta.all_offsets = self._emit(orig_sizes, pos, qinfo)
-        self._metas = qinfo
-        if self._first_load:
-            self._first_load = False
-            logger.info("pool_quant[load]: ACTIVE first call keys=%d", len(req_meta.keys))
-
-    def finish_load(self) -> None:
-        qinfo, self._metas = self._metas, None
-        if not qinfo:
-            return
-        torch.npu.synchronize()
-        pq = self.pq
-        for dkv, (pay_ptr, sca_ptr, views) in qinfo.items():
-            po, so = pay_ptr - pq._base, sca_ptr - pq._base
-            total = len(views) * self._tp
-            payload = pq._buf[po: po + total * dkv].view(torch.int8).view(total, dkv)
-            scale = pq._buf[so: so + total * 4].view(torch.float32)
-            deq = (payload.to(torch.float32) * scale.unsqueeze(1)).to(torch.bfloat16)
-            torch._foreach_copy_(views, [deq[k * self._tp:(k + 1) * self._tp] for k in range(len(views))])
-
     def _key_segments(self, addrs_j, sizes_j):
+        """Map raw cache addresses to bf16 [rows, dkv] views.
+
+        Returns one entry per input segment, index-aligned: ``None`` marks
+        zero-size segments (they are passed through untouched so the wire
+        call keeps the native shape and per-key status codes stay aligned).
+        """
         segs = []
         for addr, size in zip(addrs_j, sizes_j):
             if size <= 0:
+                segs.append(None)
                 continue
             i = bisect.bisect_right(self._bases, addr) - 1
             if i < 0:
@@ -226,16 +169,21 @@ class PoolQuantBridge:
         return segs
 
     def _chunk_keys(self, keyed):
+        """Group keys into chunks bounded by MAX_CHUNK_WIRE_BYTES.
+
+        ``keyed`` items are ``(key, segs, addrs_j, sizes_j)``. Keys with no
+        quantizable segments are still emitted (zero-size passthrough keeps
+        the wire call native-shaped), so per-key status codes stay aligned
+        with the input key order on both put and get.
+        """
         chunks = []
         cur, cur_bytes = [], 0
-        for kstr, segs in keyed:
-            if not segs:
-                continue
-            wire = sum(r * (d + 4) for r, d, _v, _s in segs)
+        for kstr, segs, addrs_j, sizes_j in keyed:
+            wire = sum(r * (d + 4) for r, d, _v, _s in (seg for seg in segs if seg is not None))
             if cur and cur_bytes + wire > MAX_CHUNK_WIRE_BYTES:
                 chunks.append(cur)
                 cur, cur_bytes = [], 0
-            cur.append((kstr, segs, wire))
+            cur.append((kstr, segs, addrs_j, sizes_j, wire))
             cur_bytes += wire
         if cur:
             chunks.append(cur)
@@ -243,16 +191,19 @@ class PoolQuantBridge:
 
     def put_quantized(self, m_store, keys, addrs2d, sizes2d) -> bool:
         try:
-            pq = self.pq
-            keyed = [(k, self._key_segments(a, s)) for k, a, s in zip(keys, addrs2d, sizes2d)]
+            q = self.save_q
+            keyed = [(k, self._key_segments(a, s), a, s) for k, a, s in zip(keys, addrs2d, sizes2d)]
             chunks = self._chunk_keys(keyed)
             total_wire = 0
             total_bf16 = 0
             for chunk in chunks:
                 groups: dict = {}
                 group_rows: dict = {}
-                for ci, (kstr, segs, _w) in enumerate(chunk):
-                    for si, (rows, dkv, view, size) in enumerate(segs):
+                for ci, (_kstr, segs, _a, _s, _w) in enumerate(chunk):
+                    for si, seg in enumerate(segs):
+                        if seg is None:
+                            continue
+                        rows, dkv, view, _size = seg
                         r0 = group_rows.get(dkv, 0)
                         groups.setdefault(dkv, []).append((ci, si, r0, rows, view))
                         group_rows[dkv] = r0 + rows
@@ -261,39 +212,45 @@ class PoolQuantBridge:
                     total = sum(it[3] for it in items)
                     flat = torch.cat([it[4] for it in items], 0)
                     qi, qs = torch_npu.npu_dynamic_quant(flat)
-                    pay_ptr = pq._alloc(total * dkv)
-                    sca_ptr = pq._alloc(total * 4)
-                    po, so = pay_ptr - pq._base, sca_ptr - pq._base
-                    pq._buf[po: po + total * dkv].view(torch.int8).view(-1).copy_(qi.reshape(-1))
-                    pq._buf[so: so + total * 4].view(torch.float32).copy_(qs)
+                    pay_ptr = q._alloc(total * dkv)
+                    sca_ptr = q._alloc(total * 4)
+                    pay_off, scale_off = pay_ptr - q._base, sca_ptr - q._base
+                    q._buf[pay_off: pay_off + total * dkv].view(torch.int8).view(-1).copy_(qi.reshape(-1))
+                    q._buf[scale_off: scale_off + total * 4].view(torch.float32).copy_(qs)
                     for ci, si, r0, rows, _view in items:
                         addr_map[(ci, si)] = (pay_ptr + r0 * dkv, sca_ptr + r0 * 4)
                 _bridge_sync()
                 wire_addrs, wire_sizes = [], []
-                for ci, (kstr, segs, _w) in enumerate(chunk):
+                for ci, (_kstr, segs, addrs_j, _sizes_j, _w) in enumerate(chunk):
                     k_addrs, k_sizes = [], []
-                    for si, (rows, dkv, view, size) in enumerate(segs):
-                        pa, sa = addr_map[(ci, si)]
-                        k_addrs.extend((pa, sa))
+                    for si, seg in enumerate(segs):
+                        if seg is None:
+                            k_addrs.append(addrs_j[si])
+                            k_sizes.append(0)
+                            continue
+                        rows, dkv, _view, _size = seg
+                        pay_addr, sca_addr = addr_map[(ci, si)]
+                        k_addrs.extend((pay_addr, sca_addr))
                         k_sizes.extend((rows * dkv, rows * 4))
                     wire_addrs.append(k_addrs)
                     wire_sizes.append(k_sizes)
-                put_ok = m_store.put([k for k, _s, _w in chunk], wire_addrs, wire_sizes)
+                put_ok = m_store.put([pool_quant_key(k) for k, _s, _a, _sz, _w in chunk], wire_addrs, wire_sizes)
+                _bridge_sync()
                 if put_ok is False:
                     logger.error("pool_quant[save]: chunk put failed keys=%d", len(chunk))
                     return False
-                total_wire += sum(w for _k, _s, w in chunk)
-                total_bf16 += sum(s for _k, segs, _w in chunk for _r, _d, _v, s in segs)
+                total_wire += sum(w for _k, _s, _a, _sz, w in chunk)
+                total_bf16 += sum(seg[3] for _k, segs, _a, _s, _w in chunk for seg in segs if seg is not None)
             if self._first_save and chunks:
                 self._first_save = False
                 first_segs = chunks[0][0][1]
-                dkvs = sorted({d for _r, d, _v, _s in first_segs})
+                dkvs = sorted({seg[1] for seg in first_segs if seg is not None})
                 logger.info(
                     "pool_quant[save]: ACTIVE first call keys=%d wire=%dB (bf16=%dB) first_key_segs=%d dkvs=%s",
                     len(keys),
                     total_wire,
                     total_bf16,
-                    len(first_segs),
+                    sum(1 for seg in first_segs if seg is not None),
                     dkvs,
                 )
             return True
@@ -303,63 +260,72 @@ class PoolQuantBridge:
 
     def get_quantized(self, m_store, keys, addrs2d, sizes2d):
         try:
-            pq = self.pq_get
-            keyed = [(k, self._key_segments(a, s)) for k, a, s in zip(keys, addrs2d, sizes2d)]
+            q = self.load_q
+            keyed = [(k, self._key_segments(a, s), a, s) for k, a, s in zip(keys, addrs2d, sizes2d)]
             chunks = self._chunk_keys(keyed)
             rets = []
             for chunk in chunks:
                 groups: dict = {}
-                g_rows: dict = {}
-                for ki, (kstr, segs, _w) in enumerate(chunk):
-                    for si, (r, d, v, _s) in enumerate(segs):
-                        off = g_rows.get(d, 0)
-                        groups.setdefault(d, []).append((ki, si, off, r, v))
-                        g_rows[d] = off + r
-                gptr: dict = {}
-                for d, items in groups.items():
-                    total = sum(it[3] for it in items)
-                    gptr[d] = (pq._alloc(total * d), pq._alloc(total * 4))
+                group_rows: dict = {}
+                for ki, (_kstr, segs, _a, _s, _w) in enumerate(chunk):
+                    for si, seg in enumerate(segs):
+                        if seg is None:
+                            continue
+                        rows, dkv, view, _size = seg
+                        off = group_rows.get(dkv, 0)
+                        groups.setdefault(dkv, []).append((ki, si, off, rows, view))
+                        group_rows[dkv] = off + rows
+                staging: dict = {}
+                for dkv, items in groups.items():
+                    rows_total = sum(it[3] for it in items)
+                    staging[dkv] = (q._alloc(rows_total * dkv), q._alloc(rows_total * 4))
                 seg_off: dict = {}
-                for d, items in groups.items():
-                    for ki, si, off, rr, vv in items:
+                for dkv, items in groups.items():
+                    for ki, si, off, _rows, _view in items:
                         seg_off[(ki, si)] = off
                 wire_addrs, wire_sizes = [], []
-                for ki, (kstr, segs, _w) in enumerate(chunk):
+                for ki, (_kstr, segs, addrs_j, _sizes_j, _w) in enumerate(chunk):
                     k_addrs, k_sizes = [], []
-                    for si, (r, d, v, _s) in enumerate(segs):
+                    for si, seg in enumerate(segs):
+                        if seg is None:
+                            k_addrs.append(addrs_j[si])
+                            k_sizes.append(0)
+                            continue
+                        rows, dkv, _view, _size = seg
+                        pay_ptr, sca_ptr = staging[dkv]
                         off = seg_off[(ki, si)]
-                        pay_ptr, sca_ptr = gptr[d]
-                        k_addrs.extend((pay_ptr + off * d, sca_ptr + off * 4))
-                        k_sizes.extend((r * d, r * 4))
+                        k_addrs.extend((pay_ptr + off * dkv, sca_ptr + off * 4))
+                        k_sizes.extend((rows * dkv, rows * 4))
                     wire_addrs.append(k_addrs)
                     wire_sizes.append(k_sizes)
-                r = m_store.get([k for k, _s, _w in chunk], wire_addrs, wire_sizes)
+                r = m_store.get([pool_quant_key(k) for k, _s, _a, _sz, _w in chunk], wire_addrs, wire_sizes)
                 if r is None:
                     return None
+                _bridge_sync()
                 rets.extend(int(x) for x in r)
-                _nfail = sum(1 for x in r if int(x) != 0)
-                if _nfail and not getattr(self, "_pq_get_fail_logged", False):
-                    self._pq_get_fail_logged = True
+                failed_count = sum(1 for x in r if int(x) != 0)
+                if failed_count and not getattr(self, "_get_fail_logged", False):
+                    self._get_fail_logged = True
                     logger.info(
                         "pool_quant[load]: per-key get failures n_failed=%d n_keys=%d (failed blocks will recompute)",
-                        _nfail,
+                        failed_count,
                         len(r),
                     )
                 dests, srcs = [], []
-                for d, items in groups.items():
-                    pay_ptr, sca_ptr = gptr[d]
+                for dkv, items in groups.items():
+                    pay_ptr, sca_ptr = staging[dkv]
                     rows_total = sum(it[3] for it in items)
                     if not rows_total:
                         continue
-                    po, so = pay_ptr - pq._base, sca_ptr - pq._base
-                    payload = pq._buf[po: po + rows_total * d].view(torch.int8).view(rows_total, d)
-                    scale = pq._buf[so: so + rows_total * 4].view(torch.float32)
+                    pay_off, scale_off = pay_ptr - q._base, sca_ptr - q._base
+                    payload = q._buf[pay_off: pay_off + rows_total * dkv].view(torch.int8).view(rows_total, dkv)
+                    scale = q._buf[scale_off: scale_off + rows_total * 4].view(torch.float32)
                     deq = (payload.to(torch.float32) * scale.unsqueeze(1)).to(torch.bfloat16)
-                    for ki, si, off, rr, vv in items:
+                    for ki, si, off, rows, view in items:
                         if int(r[ki]) != 0:
                             continue
-                        dests.append(vv)
-                        srcs.append(deq[off: off + rr])
+                        dests.append(view)
+                        srcs.append(deq[off: off + rows])
                 if dests:
                     torch._foreach_copy_(dests, srcs)
                     _bridge_sync()
