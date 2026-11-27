@@ -23,6 +23,7 @@ import logging
 import os
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -33,6 +34,7 @@ from vllm.v1.attention.backends.cpu_attn import CPUAttentionMetadata
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
 _REPAIR_EXECUTOR = pytest.importorskip(
@@ -458,6 +460,45 @@ def test_init_gate_names_the_blhnc_refusal_as_a_validation_restriction_with_real
     assert "This is a validation restriction, not a demonstrated repair failure" in message
     assert "507011" not in message
     assert "561002" not in message
+
+
+# The connector-requested spellings and the layout each one resolves to: the
+# P2P Mooncake connector asks for HND (head-major), NHD is the token-major one.
+_CONNECTOR_SELECTED = [("HND", "LBHNC", 2), ("NHD", "LBNHC", 1)]
+
+
+@pytest.mark.parametrize("views", ["matching", "contradicting"])
+@pytest.mark.parametrize(
+    "connector_layout,canonical,token_axis", _CONNECTOR_SELECTED, ids=["head-major", "token-major"]
+)
+def test_init_gate_judges_a_connector_selected_layout_like_an_explicit_one(
+    monkeypatch, pin_kv_layout, connector_layout, canonical, token_axis, views
+):
+    """A KV connector can pick the layout after the configuration was built
+    (the P2P Mooncake connector asks for HND). The engine core resolves that
+    request to the canonical name before worker init, so the gate judges a
+    connector-selected layout exactly like an explicit one: by the views the
+    fence layer bound, against the binding of the resolved layout."""
+    pin_kv_layout(None)
+    # Patch only the answer the configured (real) connector class gives, so
+    # config parsing, the engine core's resolution and the connector itself
+    # stay real.
+    with patch.object(AscendStoreConnector, "get_required_kvcache_layout", lambda vllm_config: connector_layout):
+        vllm_config = _parse_repair_config(pin_kv_layout, None)
+    # The name the connector asked for is recorded under its canonical name.
+    assert vllm_config.cache_config.kv_cache_layout == canonical
+    bound_axis = token_axis if views == "matching" else 3 - token_axis
+    runner = _runner(vllm_config, _model_for(vllm_config, token_axis=bound_axis))
+
+    if views == "matching":
+        NPUModelRunner._check_repair_kv_layout_capability(runner)
+        assert NPUModelRunner._repair_view_binding(runner) == _REPAIR_EXECUTOR.per_kv_repair_binding(
+            _BLOCK_SIZE, token_axis, canonical
+        )
+    else:
+        with pytest.raises(RuntimeError, match="repair-fence compatible") as excinfo:
+            NPUModelRunner._check_repair_kv_layout_capability(runner)
+        assert f"on the bound token axis (dim {token_axis})" in str(excinfo.value)
 
 
 # ---------------------------------------------------------------------------
