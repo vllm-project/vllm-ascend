@@ -315,7 +315,16 @@ def _inject_store_qos(extra_config: dict[str, Any] | None) -> None:
 # and reports its keys as TRANSFER_FAIL while the native transfer keeps
 # running (mooncake-store/src/transfer_task.cpp, timeout_milliseconds).
 MOONCAKE_STORE_WAIT_TIMEOUT_S = 60.0
-# not set (transfer_executor_base.h, transfer_timeout).
+# Mooncake's Ascend direct transport default transfer timeout, in milliseconds,
+# of one attempt (transfer_executor_base.h:55 in the Mooncake source checkout;
+# the ASCEND_TRANSFER_TIMEOUT override is parsed in milliseconds in
+# transfer_executor_base.cpp). The AscendStore connector never exports that
+# variable (only the p2p connectors do), so with the environment unset this is
+# the timeout the pinned transport really honours, and kTransferRetryTimes = 2
+# attempts follow: a timeout-class failure returns to the caller after about
+# 20 s with its native transfer possibly still running (the pinned client has
+# no cancel/join API).
+MOONCAKE_DEFAULT_TRANSFER_TIMEOUT_MS = 10_000.0
 
 
 def writer_state_unknown(result: list[int] | None, elapsed_s: float) -> bool:
@@ -323,9 +332,9 @@ def writer_state_unknown(result: list[int] | None, elapsed_s: float) -> bool:
 
     Mooncake reports a timed-out transfer exactly like a missing key, so the
     duration of the call is the only discriminator: a failure that needed at
-    least the transport's per-attempt timeout (three attempts are made) or
-    the store's own wait limit may have left the transfer running. A
-    successful batch is terminal whatever its duration.
+    least the transport's per-attempt timeout (two attempts are made,
+    kTransferRetryTimes = 2) or the store's own wait limit may have left the
+    transfer running. A successful batch is terminal whatever its duration.
     """
     if not any(code < 0 for code in result or ()):
         return False
@@ -340,7 +349,18 @@ def _transfer_timeout_s() -> float:
         get_transfer_timeout_value,
     )
 
-    return get_transfer_timeout_value() / 1000.0
+    # A failure that needed at least the transport's per-attempt timeout may
+    # have left a native writer behind, so the classifier bound must never be
+    # above the timeout the pinned transport actually uses. The helper's
+    # HCCL-derived fallback (33064 ms with the default HCCL knobs, see
+    # utils.get_transfer_timeout_value) is larger than the whole two-attempt
+    # transport retry budget, and the AscendStore connector never exports
+    # ASCEND_TRANSFER_TIMEOUT: using it would classify a timed-out GET in the
+    # 10 s..33 s window as terminal and allow its claim to be recycled while
+    # the transport may still write it. A smaller explicit
+    # ASCEND_TRANSFER_TIMEOUT still lowers the bound.
+    configured_s = get_transfer_timeout_value() / 1000.0
+    return min(configured_s, MOONCAKE_DEFAULT_TRANSFER_TIMEOUT_MS / 1000.0)
 
 
 class MooncakeBackend(Backend):
