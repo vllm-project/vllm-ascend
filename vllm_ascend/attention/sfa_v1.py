@@ -34,6 +34,7 @@ from vllm_ascend.attention.context_parallel.common_cp import (
     get_pcp_num_replicated_tokens,
 )
 from vllm_ascend.attention.indexer import AscendSFAIndexerCache
+from vllm_ascend.attention.mxfp4_sparse_mla import fp4_sparse_mla, write_fp4_kv_cache
 from vllm_ascend.attention.sparse_flash_mla import (
     HIF8_QUANT_MODE,
     SMLA_QUANT_METADATA_SIZE,
@@ -359,6 +360,11 @@ class SparseMLAMetadataState:
         if self.use_smla:
             config = get_ascend_config()
             self.use_smla = not (config.enable_sparse_sfa_c8 or config.enable_sparse_sfa_turboquant)
+        self.use_fp4 = bool(getattr(get_ascend_config(), "enable_sparse_sfa_fp4", False))
+        if self.use_fp4:
+            # The CMP-only path reuses the length/valid buffers below but not
+            # the BF16 operator plan or its sinks.
+            self.use_smla = True
         self.block_size = kernel_block_size
         self.table_stride = 1
         cache_block_size = vllm_config.cache_config.block_size
@@ -1088,6 +1094,17 @@ class AscendSFAImpl(MLAAttentionImpl):
         if self.enable_sparse_sfa_c8:
             self.c8_cache_dtype = kv_cache_dtype_str_to_dtype(self.kv_cache_dtype, self.vllm_config.model_config)
 
+        self.enable_sparse_sfa_fp4 = bool(getattr(ascend_config, "enable_sparse_sfa_fp4", False))
+        self.fp4_row_bytes = 320
+        if self.enable_sparse_sfa_fp4:
+            if self.enable_sparse_sfa_c8 or self.enable_sparse_sfa_turboquant:
+                raise ValueError("enable_sparse_sfa_fp4 is mutually exclusive with the C8 and TurboQuant SFA caches.")
+            if self.qk_rope_head_dim != 0 or self.kv_lora_rank != 512:
+                raise ValueError(
+                    "The FP4 SFA cache requires a no-rope MLA latent with kv_lora_rank=512, "
+                    f"got qk_rope_head_dim={self.qk_rope_head_dim}, kv_lora_rank={self.kv_lora_rank}."
+                )
+
         if self.enable_sparse_sfa_turboquant:
             self.sfa_qsfa_packed_kv_head_dim = get_tq_fused_slot_bytes(self.kv_lora_rank, self.qk_rope_head_dim)
         elif self.enable_sparse_sfa_c8:
@@ -1136,7 +1153,7 @@ class AscendSFAImpl(MLAAttentionImpl):
 
     @property
     def uses_packed_sfa_main_cache(self) -> bool:
-        return bool(self.enable_sparse_sfa_c8 or self.enable_sparse_sfa_turboquant)
+        return bool(self.enable_sparse_sfa_c8 or self.enable_sparse_sfa_turboquant or self.enable_sparse_sfa_fp4)
 
     @property
     def skip_topk(self) -> bool:
@@ -1247,6 +1264,10 @@ class AscendSFAImpl(MLAAttentionImpl):
 
     def _resolve_preprocess_type(self, act_dtype: torch.dtype) -> PreprocessType:
         mark_fused_preprocess_lora_unsupported(self, None, indexer_wq_b=getattr(self.indexer, "wq_b", None))
+        if self.enable_sparse_sfa_fp4:
+            # exec_kv owns the FP4 cache store (RMSNorm + kv_compress_epilog);
+            # the fused prologs write their own cache formats.
+            return PreprocessType.NATIVE
         quant_method = self._get_layer_quant_method(self.fused_qkv_a_proj)
         self._quant_type = type(quant_method) if quant_method is not None else None
 
@@ -1518,6 +1539,11 @@ class AscendSFAImpl(MLAAttentionImpl):
         attn_metadata: M,
     ):
         """Process and write KV whose PCP exchange has already completed."""
+        if self.qk_rope_head_dim == 0 and self.enable_sparse_sfa_fp4:
+            assert self.kv_a_layernorm is not None
+            values = self.kv_a_layernorm(kv_no_split.reshape(-1, self.kv_lora_rank))
+            write_fp4_kv_cache(kv_cache[0], values, slots[: values.shape[0]])
+            return None, None
         if self.qk_rope_head_dim == 0 and not self.enable_sparse_sfa_c8:
             assert self.kv_a_layernorm is not None
             values = self.kv_a_layernorm(kv_no_split.reshape(-1, self.kv_lora_rank))
@@ -1861,6 +1887,14 @@ class AscendSFAImpl(MLAAttentionImpl):
         actual_seq_lengths_key,
         block_table=None,
     ):
+        if self.enable_sparse_sfa_fp4:
+            return fp4_sparse_mla(
+                ql_nope.contiguous(),
+                kv_cache[0],
+                topk_indices,
+                attn_metadata,
+                self.scale,
+            )
         if self.enable_sparse_sfa_turboquant:
             attn_out, _, _ = self._turboquant_sfa(
                 self._tq_rotate_query(ql_nope, q_pe),
@@ -2343,7 +2377,7 @@ class AscendSFAImpl(MLAAttentionImpl):
                 q_pe = self.rope_single(q_pe, cos, sin)
             self._on_query_ready(ql_nope, q_pe, attn_metadata)
 
-            if kv_outputs is not None and self.uses_packed_sfa_main_cache:
+            if kv_outputs is not None and self.uses_packed_sfa_main_cache and not self.enable_sparse_sfa_fp4:
                 self._store_packed_kv_cache(k_pe, k_nope, knope_scale, kv_cache, slot_mapping_sfa, attn_metadata)
             # Fires even for a layer that skipped the write above: a sharing
             # layer owns no write, but DCP prefill still starts its KV
