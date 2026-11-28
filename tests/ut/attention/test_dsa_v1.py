@@ -247,8 +247,19 @@ def test_build_dspark_swa_indices_preserves_graph_padding(output_arg, query_star
     kw = m.call_args.kwargs
     assert kw["indices_output"] is output and kw["num_decode_tokens"] == num_decode_tokens
     assert kw["index_width"] == 5 and kw["output_mode"] == DSPARK_SWA_OUTPUT_MODE_PHYSICAL
+    assert kw["num_query_per_req"] == 3
     assert indices.data_ptr() == output.data_ptr()
     assert indices.shape == (num_decode_tokens, 1, 5) and lengths.shape == (num_decode_tokens,)
+    active_rows = query_start_loc[-1]
+    expected_indices = torch.full((num_decode_tokens, 1, 5), -1, dtype=torch.int32)
+    expected_lengths = torch.zeros(num_decode_tokens, dtype=torch.int64)
+    if active_rows:
+        expected_indices[:3, 0] = torch.tensor(
+            [[14, 15, 20, 21, -1], [14, 15, 20, 21, -1], [28, 29, 30, -1, -1]], dtype=torch.int32
+        )
+        expected_lengths[:3] = torch.tensor([4, 4, 3], dtype=torch.int64)
+    torch.testing.assert_close(indices, expected_indices)
+    torch.testing.assert_close(lengths, expected_lengths)
     if output_arg == "buffer":
         assert torch.all(output[num_decode_tokens:] == 99)
 
