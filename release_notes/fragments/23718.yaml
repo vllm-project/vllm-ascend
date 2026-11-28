@@ -1,0 +1,8 @@
+pr: 23718
+entries:
+  - category: bugfix
+    text: >-
+      Fixed out-of-range candidate token IDs and chunked-prefill anchor
+      lookups during DFlash2 speculative decoding when the shared target LM
+      head has a larger vocabulary than the draft selector codebook, and
+      unified candidate TopK selection across vocabulary-parallel layouts.
