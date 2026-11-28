@@ -1,0 +1,8 @@
+pr: 23718
+entries:
+  - category: bugfix
+    text: >-
+      Fixed DFlash2 speculative decoding selecting out-of-range target-only
+      candidate token IDs when sharing a target LM head whose vocabulary is
+      larger than the draft model's vocabulary, which could produce invalid
+      candidate tokens or incorrect draft outputs.
