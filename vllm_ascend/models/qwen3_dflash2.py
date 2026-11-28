@@ -45,7 +45,7 @@ def _grouped_conv(
     hidden_states: torch.Tensor,
     delta: torch.Tensor,
     base: torch.Tensor,
-    block_size: int,
+    block_size: int | torch.Tensor,
     num_groups: int,
     group_size: int,
     taps: int,
@@ -53,15 +53,21 @@ def _grouped_conv(
     blocks = hidden_states.unflatten(-1, (num_groups, group_size))
     coefficients = base.view(1, taps, num_groups, group_size) + delta.unsqueeze(-1)
     output = coefficients[:, 0] * blocks
-    position = torch.arange(hidden_states.shape[0], device=hidden_states.device)
-    if block_size & (block_size - 1) == 0:
-        position = position & (block_size - 1)
+    num_tokens = hidden_states.shape[0]
+    position = torch.arange(num_tokens, device=hidden_states.device)
+    if isinstance(block_size, torch.Tensor):
+        position = torch.remainder(position, block_size)
+        num_taps = taps
     else:
-        position = position % block_size
-    # Taps outside the current query block cannot contribute. Skipping them
-    # also keeps single-request short drafts from padding beyond the input.
-    for tap in range(1, min(taps, block_size)):
-        shifted = F.pad(blocks[:-tap], (0, 0, 0, 0, tap, 0))
+        if block_size & (block_size - 1) == 0:
+            position = position & (block_size - 1)
+        else:
+            position = position % block_size
+        num_taps = min(taps, block_size)
+    # Taps outside the current query block cannot contribute. Slicing a padded
+    # prefix also keeps single-request short drafts from outgrowing the input.
+    for tap in range(1, num_taps):
+        shifted = F.pad(blocks, (0, 0, 0, 0, tap, 0))[:num_tokens]
         # Multiplying a cross-request NaN or Inf by zero would retain a NaN.
         shifted = torch.where((position >= tap).view(-1, 1, 1), shifted, 0)
         output += coefficients[:, tap] * shifted
@@ -69,12 +75,22 @@ def _grouped_conv(
 
 
 class DFlashGroupedConv(UpstreamDFlashGroupedConv):
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.register_buffer(
+            "runtime_block_size",
+            torch.tensor([self.block_size], dtype=torch.int64),
+            persistent=False,
+        )
+        self._dynamic_block_size = False
+
     def _convolve(self, hidden_states: torch.Tensor, delta: torch.Tensor, side: int) -> torch.Tensor:
+        block_size: int | torch.Tensor = self.runtime_block_size if self._dynamic_block_size else self.block_size
         return _grouped_conv(
             hidden_states,
             delta,
             self.base_kernel[side],
-            self.block_size,
+            block_size,
             self.num_groups,
             self.group_size,
             self.taps,
@@ -280,6 +296,17 @@ class DFlash2Qwen3Model(DFlashQwen3Model):
                 params_dtype=vllm_config.model_config.dtype,
                 prefix=maybe_prefix(prefix, "candidate_selector"),
             )
+        self._grouped_convs = tuple(module for module in self.modules() if isinstance(module, DFlashGroupedConv))
+        speculative_config = vllm_config.speculative_config
+        uses_dynamic = getattr(speculative_config, "uses_dynamic_speculative_decoding", None)
+        if speculative_config is not None and callable(uses_dynamic) and uses_dynamic():
+            for conv in self._grouped_convs:
+                conv._dynamic_block_size = True
+
+    def set_draft_block_size(self, block_size: int) -> None:
+        """Update the active query-block width used by DFlash2 grouped convolutions."""
+        for conv in self._grouped_convs:
+            conv.runtime_block_size.fill_(block_size)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return super().embed_input_ids(input_ids) * self.input_embedding_scale

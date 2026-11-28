@@ -17,6 +17,9 @@ class AscendLiLiCorrSpeculator(LiLiCorrSpeculator, AscendDFlash2Speculator):
     """Keep upstream LiLiCorr scoring and reuse Ascend DFlash2 runtime guards."""
 
     _lmhead_tp_sample_draft_supported = False
+    # LiLiCorr's candidate scorer does not support variable step widths.
+    _supports_dynamic_k_narrowing = False
+    _generate_draft = LiLiCorrSpeculator._generate_draft
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         # DFlash2 supports ACL graphs, but LiLiCorr's scoring path still

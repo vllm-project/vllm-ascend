@@ -2,8 +2,31 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Regression tests for the dynamic speculative-decoding schedule helpers."""
 
+from contextlib import nullcontext
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import MagicMock
+
 import pytest
+import torch
+from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
+from vllm.v1.watermarking.spec_decode import DraftWatermarker
+from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, CudaGraphManager
+from vllm.v1.worker.gpu.spec_decode.dflash import speculator as upstream_dflash_mod
+from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
+from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
+
+import vllm_ascend.worker.v2.spec_decode.dflash.aclgraph as dflash_aclgraph_mod
+import vllm_ascend.worker.v2.spec_decode.dflash.speculator as ascend_dflash_mod
+import vllm_ascend.worker.v2.spec_decode.dspark.speculator as ascend_dspark_mod
+from vllm_ascend.models.qwen3_dflash2 import _score_edges
+from vllm_ascend.worker.v2.spec_decode.dflash.aclgraph import DFlashAclGraphManager
+from vllm_ascend.worker.v2.spec_decode.dflash.speculator import AscendDFlashSpeculator
+from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import AscendDFlash2Speculator
+from vllm_ascend.worker.v2.spec_decode.dspark.speculator import AscendDSparkSpeculator
+from vllm_ascend.worker.v2.spec_decode.lilicorr.speculator import AscendLiLiCorrSpeculator
 
 
 def _make_lookup(
@@ -89,3 +112,437 @@ def test_dynamic_sd_lookup_rejects_batch_size_above_max() -> None:
 
     with pytest.raises(IndexError):
         _ = lookup[257]
+
+
+def _make_dynamic_speculator(
+    cls: type[Any],
+    *,
+    max_steps: int = 7,
+    max_num_reqs: int = 64,
+    schedule: list[tuple[int, int, int]] | None = None,
+    sample_from_anchor: bool = False,
+    dp_size: int = 1,
+    attn_architecture: str | None = "GQA",
+    model: object | None = None,
+    context_kv_only: bool = False,
+) -> Any:
+    spec: Any = object.__new__(cls)
+    spec.device = torch.device("cpu")
+    spec.max_num_reqs = max_num_reqs
+    spec.max_num_tokens = max_num_reqs * (max_steps + 1)
+    spec.num_speculative_steps = max_steps
+    spec.sample_from_anchor = sample_from_anchor
+    spec.num_query_per_req = max_steps if sample_from_anchor else 1 + max_steps
+    spec.dp_size = dp_size
+    spec.context_kv_only = context_kv_only
+    spec.pcp_manager = None
+    spec.attn_architecture = attn_architecture
+    spec.model = model if model is not None else SimpleNamespace()
+    spec.sample_col = torch.arange(max_steps, dtype=torch.int32).repeat(max_num_reqs)
+    spec.draft_tokens = torch.full((max_num_reqs, max_steps), -1, dtype=torch.int64)
+    spec.draft_token_confidence_probs = torch.zeros((max_num_reqs, max_steps), dtype=torch.float32)
+    spec.speculative_config = SimpleNamespace(
+        num_speculative_tokens=max_steps,
+        num_speculative_tokens_per_batch_size=schedule,
+        enforce_eager=False,
+        uses_dynamic_speculative_decoding=lambda: schedule is not None,
+    )
+    spec._init_dynamic_draft_width()
+    if issubclass(cls, AscendDSparkSpeculator):
+        spec._step_cols = torch.arange(max_steps, dtype=torch.int32)
+        spec._full_step_cols = spec._step_cols
+        spec._anchor_idx = torch.arange(max_num_reqs, dtype=torch.int64) * spec.num_query_per_req
+        spec._anchor_idxs = {
+            spec._query_len_for_steps(k): torch.arange(max_num_reqs, dtype=torch.int64) * spec._query_len_for_steps(k)
+            for k in spec._draft_block_steps
+        }
+        spec._anchor_idxs[spec._max_num_query_per_req] = spec._anchor_idx
+    return spec
+
+
+def test_dynamic_draft_width_schedule_query_lens_and_guards() -> None:
+    schedule = [(1, 16, 7), (17, 48, 3), (49, 64, 1)]
+    dflash = _make_dynamic_speculator(AscendDFlashSpeculator, schedule=schedule)
+    assert dflash._can_narrow_draft_block() is True
+    assert dflash._draft_decode_query_lens() == {8: 16, 4: 48, 2: 64}
+    assert dflash._lmhead_tp_max_num_logits() == 64 * 8
+
+    dspark_anchor = _make_dynamic_speculator(AscendDSparkSpeculator, schedule=schedule, sample_from_anchor=True)
+    assert dspark_anchor._can_narrow_draft_block() is True
+    assert dspark_anchor._draft_decode_query_lens() == {7: 16, 3: 48, 1: 64}
+
+    # DSA/SFA, model-fused sequential kernels, DP > 1, static SD, and all-zero schedules keep full width.
+    dspark_dsa = _make_dynamic_speculator(
+        AscendDSparkSpeculator, schedule=schedule, sample_from_anchor=True, attn_architecture=None
+    )
+    assert dspark_dsa._can_narrow_draft_block() is False
+    assert dspark_dsa._draft_decode_query_lens() == {7: 64}
+
+    dspark_fused = _make_dynamic_speculator(
+        AscendDSparkSpeculator,
+        schedule=schedule,
+        sample_from_anchor=True,
+        model=SimpleNamespace(sample_sequential=lambda *a: True),
+    )
+    assert dspark_fused._can_narrow_draft_block() is False
+
+    dflash_dp = _make_dynamic_speculator(AscendDFlashSpeculator, schedule=schedule, dp_size=2)
+    assert dflash_dp._can_narrow_draft_block() is False
+    assert dflash_dp._draft_decode_query_lens() == {8: 64}
+
+    dflash_static = _make_dynamic_speculator(AscendDFlashSpeculator, schedule=None)
+    assert dflash_static._can_narrow_draft_block() is False
+    assert dflash_static._draft_decode_query_lens() == {8: 64}
+
+    dflash_zero = _make_dynamic_speculator(AscendDFlashSpeculator, schedule=[(1, 64, 0)])
+    assert dflash_zero._can_narrow_draft_block() is False
+    assert dflash_zero._draft_decode_query_lens() == {8: 64}
+
+    dflash_ctx_only = _make_dynamic_speculator(AscendDFlashSpeculator, schedule=schedule, context_kv_only=True)
+    assert dflash_ctx_only._can_narrow_draft_block() is False
+    assert dflash_ctx_only._draft_decode_query_lens() == {8: 64}
+
+    lilicorr = _make_dynamic_speculator(AscendLiLiCorrSpeculator, schedule=schedule)
+    assert lilicorr._can_narrow_draft_block() is False
+    assert lilicorr._draft_decode_query_lens() == {8: 64}
+
+
+@pytest.mark.parametrize(
+    ("cls", "base_cls", "sample_from_anchor", "expected_q"),
+    [
+        (AscendDFlashSpeculator, DFlashSpeculator, False, 4),
+        (AscendDSparkSpeculator, DSparkSpeculator, True, 3),
+    ],
+)
+def test_propose_narrows_width_and_restores_state(monkeypatch, cls, base_cls, sample_from_anchor, expected_q) -> None:
+    schedule = [(1, 2, 7), (3, 4, 3)]
+    spec = _make_dynamic_speculator(
+        cls, max_steps=7, max_num_reqs=4, schedule=schedule, sample_from_anchor=sample_from_anchor
+    )
+    spec.input_buffers = SimpleNamespace(positions=torch.zeros(32, dtype=torch.int64))
+    monkeypatch.setattr(
+        cls,
+        "attn_vllm_config",
+        property(lambda self: SimpleNamespace(parallel_config=SimpleNamespace())),
+    )
+    monkeypatch.setattr(ascend_dflash_mod, "build_attn_metadata_wrapper", nullcontext)
+    monkeypatch.setattr(ascend_dspark_mod, "build_attn_metadata_wrapper", nullcontext)
+    monkeypatch.setattr(ascend_dspark_mod, "build_attn_metadata_factory", lambda *a, **kw: nullcontext())
+    monkeypatch.setattr(ascend_dspark_mod, "lmhead_tp_enable", lambda: False)
+    monkeypatch.setattr(ascend_dspark_mod, "embedding_tp_enable", lambda: False)
+
+    observed: list[tuple[int, int, tuple[int, ...], list[int], list[int] | None]] = []
+
+    def fake_super_propose(self, input_batch, *args, **kwargs):
+        anchor_head = self._anchor_idx[:2].tolist() if hasattr(self, "_anchor_idx") else None
+        observed.append(
+            (
+                self.num_speculative_steps,
+                self.num_query_per_req,
+                tuple(self.draft_tokens.shape),
+                self.sample_col[: 2 * self.num_speculative_steps].tolist(),
+                anchor_head,
+            )
+        )
+        if "raise" in args or kwargs.get("mm_inputs") == "raise":
+            raise RuntimeError("boom")
+        self.draft_tokens[: input_batch.num_reqs] = torch.arange(
+            1, input_batch.num_reqs * self.num_speculative_steps + 1
+        ).view(input_batch.num_reqs, self.num_speculative_steps)
+        return self.draft_tokens[: input_batch.num_reqs]
+
+    monkeypatch.setattr(base_cls, "propose", fake_super_propose)
+    batch = SimpleNamespace(num_reqs=2, is_prefilling_np=torch.zeros(2, dtype=torch.bool).numpy())
+    dummy_t = torch.zeros(2)
+
+    out = spec.propose(
+        batch,
+        {},
+        {},
+        dummy_t,
+        None,
+        dummy_t,
+        dummy_t,
+        dummy_t,
+        dummy_t,
+        dummy_t,
+        dummy_t,
+        num_speculative_tokens=3,
+    )
+    assert observed[-1] == (3, expected_q, (4, 3), [0, 1, 2, 0, 1, 2], [0, 3] if sample_from_anchor else None)
+    assert out.shape == (2, 7)
+    assert out[:, :3].tolist() == [[1, 2, 3], [4, 5, 6]]
+    assert spec.num_speculative_steps == 7
+    assert spec.num_query_per_req == (7 if sample_from_anchor else 8)
+    assert spec.draft_tokens.shape == (4, 7)
+
+    # Non-narrowed cases (K=0, bool, is_profile, dummy_run) keep max width.
+    for kw in (
+        {"num_speculative_tokens": 0},
+        {"num_speculative_tokens": True},
+        {"num_speculative_tokens": 3, "is_profile": True},
+        {"num_speculative_tokens": 3, "dummy_run": True},
+    ):
+        spec.propose(batch, {}, {}, dummy_t, None, dummy_t, dummy_t, dummy_t, dummy_t, dummy_t, dummy_t, **kw)
+        assert observed[-1][0] == 7
+
+    with pytest.raises(RuntimeError, match="boom"):
+        spec.propose(
+            batch,
+            {},
+            {},
+            dummy_t,
+            None,
+            dummy_t,
+            dummy_t,
+            dummy_t,
+            dummy_t,
+            dummy_t,
+            dummy_t,
+            mm_inputs="raise",
+            num_speculative_tokens=3,
+        )
+    assert spec.num_speculative_steps == 7
+    assert spec.num_query_per_req == (7 if sample_from_anchor else 8)
+
+
+def test_aclgraph_multi_width_capture_and_run_fullgraph(monkeypatch) -> None:
+    schedule = [(1, 2, 7), (3, 4, 3)]
+    spec = _make_dynamic_speculator(AscendDFlashSpeculator, max_steps=7, max_num_reqs=4, schedule=schedule)
+    spec.attn_backends = {"layer0": object}
+    spec.input_batch = SimpleNamespace(seq_lens_cpu_upper_bound=torch.tensor([16, 16]))
+
+    captured_init_lens: list[dict[int, int]] = []
+
+    class FakeMgr:
+        def __init__(self, vllm_config, device, cudagraph_mode, decode_query_lens):
+            captured_init_lens.append(dict(decode_query_lens))
+
+    def fake_init_mgr(self, mode):
+        self.query_cudagraph_manager = upstream_dflash_mod.DFlashCudaGraphManager(
+            None, None, mode, decode_query_lens={8: 4}
+        )
+
+    monkeypatch.setattr(upstream_dflash_mod, "DFlashCudaGraphManager", FakeMgr)
+    monkeypatch.setattr(DFlashSpeculator, "init_cudagraph_manager", fake_init_mgr)
+    spec.update_stream = object()
+    spec.init_cudagraph_manager(CUDAGraphMode.FULL_DECODE_ONLY)
+    assert captured_init_lens == [{8: 2, 4: 4}]
+
+    manager = DFlashAclGraphManager.__new__(DFlashAclGraphManager)
+    manager.speculator = spec
+    manager.max_num_reqs = 4
+    manager.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(data_parallel_size=1))
+    manager.decode_max_reqs = {4: 4, 8: 2}
+    descs = [
+        BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=16, num_reqs=4, uniform_token_count=4),
+        BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=16, num_reqs=2, uniform_token_count=8),
+    ]
+    seen_prep: list[tuple[int, int]] = []
+    seen_fwd: list[tuple[int, int, int]] = []
+
+    def fake_prepare_capture(*args: Any, **kwargs: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+        seen_prep.append((spec.num_query_per_req, spec.num_speculative_steps))
+        return {}, {}
+
+    monkeypatch.setattr(dflash_aclgraph_mod, "communicator_switch", nullcontext)
+    monkeypatch.setattr(dflash_aclgraph_mod, "model_capture_wrapper", lambda *a: nullcontext())
+    monkeypatch.setattr(dflash_aclgraph_mod, "_prepare_dflash_inputs_to_capture", fake_prepare_capture)
+    monkeypatch.setattr(
+        CudaGraphManager,
+        "capture",
+        lambda self, create_fn, desc: [create_fn(d, False)(CUDAGraphMode.NONE) for d in descs],
+    )
+    manager.capture(
+        forward_fn=lambda nr, nt, *a: seen_fwd.append((nr, nt, spec.num_speculative_steps)),
+        input_buffers=SimpleNamespace(),
+        block_tables=SimpleNamespace(),
+        attn_groups=[],
+        kv_cache_config=SimpleNamespace(),
+        max_model_len=128,
+        prepare_forward=lambda nr, meta: assert_width_matches(spec, nr),
+    )
+    assert seen_prep == [(4, 3), (8, 7)]
+    assert seen_fwd == [(4, 16, 3), (2, 16, 7)]
+    assert spec.num_query_per_req == 8 and spec.num_speculative_steps == 7
+
+    seen_replay_q: list[int] = []
+
+    def fake_build_meta(nr: int, seq_lens: Any) -> list[dict[str, Any]]:
+        seen_replay_q.append(spec.num_query_per_req)
+        return [{}]
+
+    monkeypatch.setattr(spec, "build_draft_attn_metadatas", fake_build_meta)
+    monkeypatch.setattr(dflash_aclgraph_mod, "use_updatable_graph", lambda _: True)
+    monkeypatch.setattr(manager, "_updatable_graph_replay", MagicMock(return_value="ok"))
+    assert manager.run_fullgraph(descs[0]) == "ok"
+    assert seen_replay_q == [4]
+    assert spec.num_query_per_req == 8
+
+
+def assert_width_matches(spec: AscendDFlashSpeculator, num_reqs: int) -> None:
+    expected_steps = 3 if num_reqs == 4 else 7
+    assert spec.num_speculative_steps == expected_steps
+    assert spec.num_query_per_req == expected_steps + 1
+
+
+@pytest.mark.parametrize("sample_from_anchor", [False, True])
+def test_dflash2_narrowed_score_and_generate_draft(monkeypatch, sample_from_anchor: bool) -> None:
+    torch.manual_seed(0)
+    num_reqs, max_steps, narrow_steps, top_k, rank = 2, 5, 2, 3, 4
+    narrow_q = narrow_steps if sample_from_anchor else 1 + narrow_steps
+    max_q = max_steps if sample_from_anchor else 1 + max_steps
+    vocab_size = 16
+    pred_table = torch.randn(vocab_size, rank)
+    succ_table = torch.randn(vocab_size, rank)
+
+    class FakeSelector:
+        def __call__(self, cand_ids, unary, hidden, anchor):
+            return _score_edges(pred_table, succ_table, cand_ids, unary, hidden, anchor, top_k)
+
+    block_sizes: list[int] = []
+    inner_model = SimpleNamespace(
+        candidate_selector=FakeSelector(),
+        set_draft_block_size=block_sizes.append,
+    )
+    spec = _make_dynamic_speculator(
+        AscendDFlash2Speculator,
+        max_steps=max_steps,
+        max_num_reqs=4,
+        schedule=[(1, 2, max_steps), (3, 4, narrow_steps)],
+        sample_from_anchor=sample_from_anchor,
+        model=SimpleNamespace(model=inner_model),
+    )
+    spec.top_k = top_k
+    spec.enable_adaptive_verification = True
+    input_ids = torch.full((4 * max_q,), 7, dtype=torch.int64)
+    input_ids[: num_reqs * narrow_q] = 99
+    input_ids[0], input_ids[narrow_q] = 11, 13
+    spec.input_buffers = SimpleNamespace(input_ids=input_ids)
+    cand_ids = torch.randint(0, vocab_size, (num_reqs, narrow_steps, top_k))
+    unary = torch.randn(num_reqs, narrow_steps, top_k)
+    hidden = torch.randn(num_reqs, narrow_steps, rank)
+
+    with spec._draft_block_width(narrow_steps):
+        narrow_scores = spec._score_candidates(cand_ids, unary, hidden)
+    expected_scores = _score_edges(
+        pred_table, succ_table, cand_ids, unary, hidden, torch.tensor([11, 13], dtype=torch.int64), top_k
+    )
+    torch.testing.assert_close(narrow_scores, expected_scores)
+
+    # Narrowed _generate_draft updates conv block size, runs narrowed sampler, and slices adaptive scores.
+    spec.sample_indices = torch.arange(num_reqs * narrow_steps, dtype=torch.int64)
+    spec.sample_idx_mapping = torch.tensor([0, 0, 1, 1], dtype=torch.int64)
+    spec.candidate_sampler = SimpleNamespace(scores=torch.zeros(4, max_steps, top_k))
+    spec._run_model = lambda *a: torch.randn(num_reqs * narrow_q, rank)
+    spec.model.compute_candidates = lambda h: (cand_ids.reshape(-1, top_k), unary.reshape(-1, top_k))
+    narrowed_calls: list[tuple[int, int]] = []
+    spec._sample_candidates_narrowed = lambda c, s, nr, ns: narrowed_calls.append((nr, ns))
+    spec.acceptance_estimator = SimpleNamespace(num_speculative_steps=max_steps)
+    adaptive_calls: list[tuple[int, int, int]] = []
+    spec._maybe_predict_acceptance = lambda sc, idx, col: adaptive_calls.append(
+        (sc.shape[0], col.shape[0], spec.acceptance_estimator.num_speculative_steps)
+    )
+    with spec._draft_block_width(narrow_steps):
+        spec._generate_draft(num_reqs, num_reqs * narrow_q, None, None, None)
+    assert block_sizes == [narrow_q]
+    assert narrowed_calls == [(num_reqs, narrow_steps)]
+    assert adaptive_calls == [(num_reqs * narrow_steps, num_reqs * narrow_steps, narrow_steps)]
+    assert spec.acceptance_estimator.num_speculative_steps == max_steps
+
+    # Full-width pass still resets conv block size and delegates to upstream DFlash2Speculator._generate_draft.
+    super_called: list[int] = []
+    monkeypatch.setattr(
+        DFlash2Speculator,
+        "_generate_draft",
+        lambda self, *a: super_called.append(self.num_speculative_steps),
+    )
+    spec._generate_draft(num_reqs, num_reqs * max_q, None, None, None)
+    assert block_sizes == [narrow_q, max_q]
+    assert super_called == [max_steps]
+
+
+@pytest.mark.parametrize("num_reqs", [3, 5])
+def test_draft_block_width_syncs_estimator_and_watermarker(num_reqs: int) -> None:
+    max_steps, narrow_steps, vocab_size = 5, 2, 16
+    spec = _make_dynamic_speculator(
+        AscendDFlashSpeculator,
+        max_steps=max_steps,
+        max_num_reqs=8,
+        schedule=[(1, 2, max_steps), (3, 8, narrow_steps)],
+    )
+    spec.acceptance_estimator = SimpleNamespace(num_speculative_steps=max_steps)
+
+    class _FallbackWatermarker:
+        context_width = 2
+
+        def _try_sample_block(self, *args: Any, **kwargs: Any) -> None:
+            # Mirrors NPU GumbelWatermarker fallback to DraftWatermarker.sample_block().
+            return None
+
+        def sample(
+            self,
+            logits: torch.Tensor,
+            contexts: torch.Tensor,
+            *,
+            random_sampler: Any,
+            skip_mask: torch.Tensor,
+        ) -> Any:
+            return SimpleNamespace(token_ids=logits.argmax(dim=-1))
+
+    watermarker = DraftWatermarker(
+        _FallbackWatermarker(),  # type: ignore[arg-type]
+        max_num_reqs=8,
+        device=torch.device("cpu"),
+        num_speculative_steps=max_steps,
+        deduplicate_contexts="none",
+        deduplicate_contexts_max_history=None,
+    )
+    watermarker.state.contexts[:num_reqs] = torch.arange(num_reqs, dtype=torch.int64).unsqueeze(-1).repeat(1, 2)
+    watermarker.state.enabled[:num_reqs] = True
+    spec.draft_watermarker = watermarker
+
+    # Distinct argmax per (req, step) detects both shape crashes (num_reqs=3, 6 % 5 != 0)
+    # and silent cross-request reshape corruption (num_reqs=5, 10 % 5 == 0).
+    expected_tokens = torch.tensor(
+        [[(r * narrow_steps + s + 1) % vocab_size for s in range(narrow_steps)] for r in range(num_reqs)],
+        dtype=torch.int64,
+    )
+    logits = torch.full((num_reqs, narrow_steps, vocab_size), -10.0)
+    for r in range(num_reqs):
+        for s in range(narrow_steps):
+            logits[r, s, int(expected_tokens[r, s].item())] = 10.0
+
+    idx_mapping = torch.repeat_interleave(torch.arange(num_reqs, dtype=torch.int64), narrow_steps)
+    temperature = torch.ones(8, dtype=torch.float32)
+    seeds = torch.zeros(8, dtype=torch.int64)
+    pos = torch.arange(num_reqs * narrow_steps, dtype=torch.int64)
+    logits_cache = torch.zeros((8, max_steps, vocab_size), dtype=torch.float32)
+
+    with spec._draft_block_width(narrow_steps):
+        assert spec.acceptance_estimator.num_speculative_steps == narrow_steps
+        assert spec.draft_watermarker.num_speculative_steps == narrow_steps
+        sampled = spec.draft_watermarker.sample(
+            logits.view(num_reqs * narrow_steps, vocab_size),
+            idx_mapping,
+            temperature,
+            seeds,
+            pos,
+            apply_temperature=True,
+            is_drafting=True,
+            logits_cache=logits_cache,
+            logits_cache_col=spec.sample_col[: num_reqs * narrow_steps],
+            num_steps=narrow_steps,
+        )
+
+    assert sampled.view(num_reqs, narrow_steps).tolist() == expected_tokens.tolist()
+    assert watermarker.state.contexts[:num_reqs].tolist() == expected_tokens.tolist()
+    assert spec.acceptance_estimator.num_speculative_steps == max_steps
+    assert spec.draft_watermarker.num_speculative_steps == max_steps
+
+    with pytest.raises(RuntimeError, match="restore-check"), spec._draft_block_width(narrow_steps):
+        assert spec.acceptance_estimator.num_speculative_steps == narrow_steps
+        assert spec.draft_watermarker.num_speculative_steps == narrow_steps
+        raise RuntimeError("restore-check")
+    assert spec.acceptance_estimator.num_speculative_steps == max_steps
+    assert spec.draft_watermarker.num_speculative_steps == max_steps

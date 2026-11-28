@@ -29,6 +29,40 @@ def test_grouped_conv_keeps_nonfinite_taps_inside_each_request():
     torch.testing.assert_close(output[2:], torch.tensor([[2.0, 3.0], [7.0, 10.0]]))
 
 
+@pytest.mark.parametrize(("num_tokens", "block_size"), [(8, 8), (8, 4), (4, 2), (2, 2), (2, 1)])
+def test_grouped_conv_dynamic_runtime_block_size_matches_static(num_tokens: int, block_size: int):
+    torch.manual_seed(0)
+    taps, num_groups, group_size = 4, 2, 2
+    hidden_states = torch.randn(num_tokens, num_groups * group_size)
+    delta = torch.randn(num_tokens, taps, num_groups)
+    base = torch.randn(taps, num_groups * group_size)
+
+    expected = dflash2._grouped_conv(hidden_states, delta, base, block_size, num_groups, group_size, taps)
+    actual = dflash2._grouped_conv(
+        hidden_states, delta, base, torch.tensor([block_size], dtype=torch.int64), num_groups, group_size, taps
+    )
+    torch.testing.assert_close(actual, expected)
+
+    conv = dflash2.DFlashGroupedConv.__new__(dflash2.DFlashGroupedConv)
+    nn.Module.__init__(conv)
+    conv.block_size = 8
+    conv.taps = taps
+    conv.num_groups = num_groups
+    conv.group_size = group_size
+    conv.register_buffer("base_kernel", torch.stack([base, base]), persistent=False)
+    conv.register_buffer("runtime_block_size", torch.tensor([8], dtype=torch.int64), persistent=False)
+    conv._dynamic_block_size = True
+
+    model = dflash2.DFlash2Qwen3Model.__new__(dflash2.DFlash2Qwen3Model)
+    nn.Module.__init__(model)
+    model._grouped_convs = (conv,)
+    ptr_before = conv.runtime_block_size.data_ptr()
+    model.set_draft_block_size(block_size)
+    assert conv.runtime_block_size.data_ptr() == ptr_before
+    assert int(conv.runtime_block_size.item()) == block_size
+    torch.testing.assert_close(conv._convolve(hidden_states, delta, side=0), expected)
+
+
 @pytest.fixture
 def build_mla_layer(monkeypatch):
     speculative_config: Any = SimpleNamespace(
