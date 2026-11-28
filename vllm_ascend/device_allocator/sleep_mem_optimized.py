@@ -148,7 +148,7 @@ class SleepWakeupManager:
             groups = tuple(self.hccl.iter_alive_group_coordinators())
             if not self.graph_reuse.prepare_sleep(level, groups):
                 self._discard_sleep_graphs()
-            if cleanup_communicators and not backend.preserves_communicators_for_sleep(self.graph_reuse):
+            if cleanup_communicators and not backend.preserves_communicators(self.graph_reuse):
                 self.hccl.sleep()
                 self._communicators_need_wake = True
             return

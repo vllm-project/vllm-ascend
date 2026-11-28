@@ -79,16 +79,14 @@ class CaMemBackend(CuMemBackend):
             raise RuntimeError("CaMem still has asleep allocations after graph recovery")
         self._state = "RUNNING"
 
-    def preserves_communicators_for_sleep(self, graph_reuse: SleepGraphReuse) -> bool:
-        """A certified graph keeps its communicator identities for this cycle."""
-        return graph_reuse.reusing or self.preserves_communicators()
-
     def discard(self, tags: tuple[str, ...]) -> None:
-        self._allocator().discard(tags)
         self._state = "SUSPENDED"
+        self._allocator().discard(tags)
 
     @classmethod
-    def preserves_communicators(cls) -> bool:
+    def preserves_communicators(cls, graph_reuse: SleepGraphReuse | None = None) -> bool:
+        if cls.preserves_graphs_with_communicators(graph_reuse):
+            return True
         # HCCL groups survive unless sleep_mode_extra_cleanup destroys them.
         try:
             from vllm_ascend.ascend_config import get_ascend_config
@@ -97,6 +95,11 @@ class CaMemBackend(CuMemBackend):
         except RuntimeError:
             return False
         return not (getattr(rl_config, "enabled", False) and getattr(rl_config, "sleep_mode_extra_cleanup", False))
+
+    @classmethod
+    def preserves_graphs_with_communicators(cls, graph_reuse: SleepGraphReuse | None = None) -> bool:
+        """Keep captured communicator identities only for a certified sleep cycle."""
+        return graph_reuse is not None and graph_reuse.reusing
 
 
 # Register at import time, mirroring the upstream built-in backend.

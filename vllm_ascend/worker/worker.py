@@ -263,6 +263,7 @@ class NPUWorker(GPUWorker):
         self.npugraph_memory_bytes = 0
         # Set before legacy RL cleanup and cleared after the final KV wake.
         self._extra_cleanup_pending = False
+        self._kv_release_pending = False
         self.sleep_wakeup_manager = SleepWakeupManager(
             vllm_config,
             self,
@@ -450,7 +451,7 @@ class NPUWorker(GPUWorker):
         if reuse is not None:
             reuse.require_healthy()
             # KV-only discard leaves the graphs ready and the backend suspended.
-            if reuse.state == "READY" and backend.state() == "RUNNING":
+            if reuse.state == "READY" and not self._kv_release_pending and backend.state() == "RUNNING":
                 return
 
         # KV-only wake leaves FRACTAL_NZ weights resident.
@@ -480,13 +481,18 @@ class NPUWorker(GPUWorker):
                 if tags is None or "kv_cache" in tags:
                     self._extra_cleanup_pending = False
         self.synchronize_device()
+        if tags is None or "kv_cache" in tags:
+            self._kv_release_pending = False
 
+    @serialized_sleep_transition
     def discard(self, tags: tuple[str, ...]) -> None:
         if "weights" in tags:
             # Fail before unregistering buffers or releasing memory if the
             # matching weights wake would reject FRACTAL_NZ.
             self._check_nz_disabled()
         if "kv_cache" in tags:
+            # The executor expects KV wake to recover even a partial release.
+            self._kv_release_pending = True
             # Mooncake hands KV-cache device addresses to the NIC for one-sided
             # reads. Unregister them before the memory is released, as sleep
             # does; wake_up(["kv_cache"]) registers them again.
