@@ -484,21 +484,24 @@ class NPUWorker(GPUWorker):
         if tags is None or "kv_cache" in tags:
             self._kv_release_pending = False
 
-    @serialized_sleep_transition
     def discard(self, tags: tuple[str, ...]) -> None:
-        if "weights" in tags:
-            # Fail before unregistering buffers or releasing memory if the
-            # matching weights wake would reject FRACTAL_NZ.
-            self._check_nz_disabled()
-        if "kv_cache" in tags:
-            # The executor expects KV wake to recover even a partial release.
-            self._kv_release_pending = True
-            # Mooncake hands KV-cache device addresses to the NIC for one-sided
-            # reads. Unregister them before the memory is released, as sleep
-            # does; wake_up(["kv_cache"]) registers them again.
-            self.synchronize_device()
-            global_te.unregister_buffer()
-        super().discard(tags)
+        manager = getattr(self, "sleep_wakeup_manager", None)
+        # A failed KV release can be repaired by wake_up without recapturing graphs.
+        lock = manager.transition_lock if isinstance(manager, SleepWakeupManager) else nullcontext()
+        with lock:
+            if "weights" in tags:
+                # Fail before unregistering buffers or releasing memory if the
+                # matching weights wake would reject FRACTAL_NZ.
+                self._check_nz_disabled()
+            if "kv_cache" in tags:
+                # The executor expects KV wake to recover even a partial release.
+                self._kv_release_pending = True
+                # Mooncake hands KV-cache device addresses to the NIC for one-sided
+                # reads. Unregister them before the memory is released, as sleep
+                # does; wake_up(["kv_cache"]) registers them again.
+                self.synchronize_device()
+                global_te.unregister_buffer()
+            super().discard(tags)
 
     def _check_nz_disabled(self) -> None:
         if get_ascend_config().weight_nz_mode:

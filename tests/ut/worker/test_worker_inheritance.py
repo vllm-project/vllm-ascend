@@ -271,7 +271,8 @@ def worker_constructor(monkeypatch):
     )
     sleep_manager = SimpleNamespace()
 
-    def make_sleep_manager(config, worker, getter):
+    def make_sleep_manager(config, worker, getter, *, graph_reuse_enabled=False):
+        assert not graph_reuse_enabled
         events.append("sleep_manager")
         sleep_manager.worker = worker
         sleep_manager.get_runner = getter
