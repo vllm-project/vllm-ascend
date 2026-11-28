@@ -883,3 +883,363 @@ def test_tied_embedding_uses_lmhead_exchange(monkeypatch):
         processor = AscendLogitsProcessor(vocab_size=8)
         logits = processor._get_logits(torch.ones(1, 2), layer)
     assert logits.shape == (1, 8)
+
+
+def _build_sharded_heads(monkeypatch, mode, pcp_size, tp_size, target_vocab, hidden_size, weight, *, fg_world=1):
+    module = "vllm_ascend.ops.vocab_parallel_embedding"
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp_size),
+        model_config=SimpleNamespace(head_dtype=None),
+    )
+    inner = fg_world if mode is VocabParallelMode.FINE_GRAINED else pcp_size
+    heads = []
+    for tp_rank in range(tp_size):
+        for inner_rank in range(inner):
+            tp_group = SimpleNamespace(rank_in_group=tp_rank, world_size=tp_size)
+            inner_group = SimpleNamespace(rank_in_group=inner_rank, world_size=inner, device_group=object())
+            for name, value in (
+                ("get_tp_group", tp_group),
+                ("get_pcp_group", inner_group),
+                ("get_lmhead_tp_group", inner_group),
+                ("get_current_vllm_config", config),
+                ("enable_pcp_embedding_lmhead_weight_sharding", mode is VocabParallelMode.PCP_X_TP),
+                ("embedding_tp_enable", False),
+                ("lmhead_tp_enable", mode is VocabParallelMode.FINE_GRAINED),
+            ):
+                monkeypatch.setattr(f"{module}.{name}", lambda value=value: value)
+            head = AscendParallelLMHead(
+                num_embeddings=target_vocab,
+                embedding_dim=hidden_size,
+                padding_size=8,
+                prefix="lm_head",
+                disable_tp=mode is VocabParallelMode.REPLICATED,
+            )
+            head.weight_loader(head.weight, weight)
+            if head.shard_indices.num_org_vocab_padding > 0:
+                head.weight.data[-head.shard_indices.num_org_vocab_padding :].fill_(100.0)
+            assert head.parallel_mode is mode
+            heads.append(head)
+    return heads, config
+
+
+def _shard_topk_summaries(processor, heads, hidden, k, *, return_log_probs):
+    lse_list, vals_list, ids_list = [], [], []
+    for head in heads:
+        logits = head.quant_method.apply(head, hidden, bias=None)
+        if return_log_probs:
+            if processor.soft_cap is not None:
+                logits = torch.tanh(logits / processor.soft_cap) * processor.soft_cap
+            if processor.scale != 1.0:
+                logits = logits * processor.scale
+        processor._mask_outside_vocab(logits, head)
+        lse_list.append(torch.logsumexp(logits.float(), dim=-1, keepdim=True))
+        vals, ids = torch.topk(logits, k, dim=-1)
+        vals_list.append(vals)
+        ids_list.append(ids.to(torch.int64) + head.shard_indices.org_vocab_start_index)
+    return lse_list, vals_list, ids_list
+
+
+@pytest.mark.parametrize(
+    "mode,pcp_size,tp_size",
+    [
+        (VocabParallelMode.REPLICATED, 1, 1),
+        (VocabParallelMode.STANDARD, 1, 1),
+        (VocabParallelMode.STANDARD, 1, 2),
+        (VocabParallelMode.PCP_X_TP, 2, 1),
+        (VocabParallelMode.PCP_X_TP, 2, 2),
+    ],
+)
+@pytest.mark.parametrize("return_log_probs", [False, True])
+@pytest.mark.parametrize("scale,soft_cap", [(1.0, None), (1.25, 2.0)])
+def test_ascend_logits_processor_get_top_k_tokens_layouts(
+    monkeypatch, mode, pcp_size, tp_size, return_log_probs, scale, soft_cap
+):
+    """Compare get_top_k_tokens with full-vocab TopK/log-softmax across TP, PCP, and PCP x TP."""
+    module = "vllm_ascend.ops.vocab_parallel_embedding"
+    target_vocab, selector_vocab, hidden_size, k = 22, 15, 4, 3
+    gen = torch.Generator().manual_seed(17)
+    hidden = torch.randn(2, hidden_size, generator=gen)
+    weight = torch.randn(target_vocab, hidden_size, generator=gen)
+    weight[selector_vocab:] = hidden[0] * 50.0
+    heads, cfg = _build_sharded_heads(monkeypatch, mode, pcp_size, tp_size, target_vocab, hidden_size, weight)
+
+    with set_current_vllm_config(cfg):
+        processor = AscendLogitsProcessor(vocab_size=selector_vocab, scale=scale, soft_cap=soft_cap)
+    shard_lse, shard_vals, shard_ids = _shard_topk_summaries(
+        processor, heads, hidden, k, return_log_probs=return_log_probs
+    )
+
+    full_logits = hidden @ weight[:selector_vocab].T
+    if return_log_probs:
+        ref = torch.tanh(full_logits / soft_cap) * soft_cap if soft_cap is not None else full_logits
+        expected_vals, expected_ids = (ref * scale).float().log_softmax(dim=-1).topk(k, dim=-1)
+    else:
+        expected_vals, expected_ids = full_logits.topk(k, dim=-1)
+        expected_vals = expected_vals.float() * scale
+        if soft_cap is not None:
+            expected_vals = torch.tanh(expected_vals / soft_cap) * soft_cap
+
+    for tp_rank in range(tp_size):
+        for pcp_rank in range(pcp_size):
+            shard_idx = tp_rank * pcp_size + pcp_rank
+            events: list[str] = []
+            width = heads[shard_idx].num_embeddings_per_partition
+
+            def gather_group(tensor, dim, *, kind, tp_r=tp_rank, pcp_r=pcp_rank, s_idx=shard_idx, ev=events, w=width):
+                ev.append(kind)
+                assert tensor.is_contiguous()
+                is_lse = tensor.ndim == 2 and tensor.shape[-1] == (pcp_size if kind == "tp" else 1)
+                expected_in = (1 if is_lse else k) * (pcp_size if kind == "tp" else 1)
+                assert tensor.shape[dim] == expected_in < w * (pcp_size if kind == "tp" else 1)
+                if tensor.ndim == 3:
+                    items = [torch.stack((v.float(), i.float()), dim=-1) for v, i in zip(shard_vals, shard_ids)]
+                else:
+                    items = shard_lse if is_lse else (shard_ids if tensor.dtype == torch.int64 else shard_vals)
+                if kind == "pcp":
+                    expected_input = items[s_idx]
+                    assert tensor.dtype == expected_input.dtype
+                    torch.testing.assert_close(tensor, expected_input, rtol=0, atol=0)
+                    slots = list(items[tp_r * pcp_size : (tp_r + 1) * pcp_size])
+                    slots[pcp_r] = tensor
+                    return torch.cat(slots, dim=dim)
+                tp_cols = [torch.cat(items[c * pcp_size : (c + 1) * pcp_size], dim=dim) for c in range(tp_size)]
+                expected_input = tp_cols[tp_r]
+                assert tensor.dtype == expected_input.dtype
+                torch.testing.assert_close(tensor, expected_input, rtol=0, atol=0)
+                tp_cols[tp_r] = tensor
+                return torch.cat(tp_cols, dim=dim)
+
+            monkeypatch.setattr(
+                f"{module}.get_pcp_group",
+                lambda g=gather_group: SimpleNamespace(
+                    world_size=pcp_size, all_gather=lambda x, dim=-1: g(x, dim, kind="pcp")
+                ),
+            )
+            monkeypatch.setattr(
+                f"{module}.get_tp_group",
+                lambda g=gather_group: SimpleNamespace(
+                    world_size=tp_size, all_gather=lambda x, dim=-1: g(x, dim, kind="tp")
+                ),
+            )
+            ids, vals = processor.get_top_k_tokens(heads[shard_idx], hidden, k, return_log_probs=return_log_probs)
+            assert torch.equal(ids, expected_ids) and int(ids.max()) < selector_vocab
+            torch.testing.assert_close(vals, expected_vals)
+            seq = (["pcp"] if pcp_size > 1 else []) + (["tp"] if tp_size > 1 else [])
+            assert events == seq * (2 if return_log_probs else 1)
+
+
+@pytest.mark.parametrize(
+    "dtype,id_offset,return_log_probs,expected_collectives",
+    [
+        (torch.bfloat16, 0, False, 1),
+        (torch.bfloat16, 0, True, 2),
+        (torch.float16, 0, False, 1),
+        (torch.float64, 0, False, 2),
+        (torch.bfloat16, (1 << 24) + 1, False, 2),
+    ],
+)
+def test_ascend_logits_processor_standard_tp_packed_and_fallback(
+    monkeypatch, dtype, id_offset, return_log_probs, expected_collectives
+):
+    """Standard TP>1 uses one packed collective when FP32 preserves scores and IDs, and falls back otherwise."""
+    import vllm.model_executor.layers.logits_processor as upstream_lp
+
+    module = "vllm_ascend.ops.vocab_parallel_embedding"
+    tp_size, target_vocab, selector_vocab, hidden_size, k = 2, 22, 15, 4, 3
+    gen = torch.Generator().manual_seed(37)
+    hidden = torch.randn(2, hidden_size, generator=gen).to(dtype)
+    weight = torch.randn(target_vocab, hidden_size, generator=gen).to(dtype)
+    weight[selector_vocab:] = hidden[0] * 50.0
+    heads, cfg = _build_sharded_heads(
+        monkeypatch, VocabParallelMode.STANDARD, 1, tp_size, target_vocab, hidden_size, weight
+    )
+    for head in heads:
+        head.weight.data = head.weight.data.to(dtype)
+        if id_offset:
+            head.num_embeddings_padded += id_offset
+            head.shard_indices = SimpleNamespace(
+                num_org_vocab_padding=head.shard_indices.num_org_vocab_padding,
+                org_vocab_start_index=head.shard_indices.org_vocab_start_index + id_offset,
+            )
+
+    with set_current_vllm_config(cfg):
+        processor = AscendLogitsProcessor(vocab_size=id_offset + selector_vocab, scale=1.25, soft_cap=2.0)
+    shard_lse, shard_vals, shard_ids = _shard_topk_summaries(
+        processor, heads, hidden, k, return_log_probs=return_log_probs
+    )
+    packed = dtype != torch.float64 and id_offset == 0
+
+    full_logits = hidden @ weight[:selector_vocab].T
+    if return_log_probs:
+        ref = torch.tanh(full_logits / 2.0) * 2.0 * 1.25
+        expected_vals, expected_ids = ref.float().log_softmax(dim=-1).topk(k, dim=-1)
+    else:
+        expected_vals, expected_ids = full_logits.topk(k, dim=-1)
+        expected_vals = torch.tanh(expected_vals.float() * 1.25 / 2.0) * 2.0
+    expected_ids = expected_ids + id_offset
+
+    for tp_rank in range(tp_size):
+        calls: list[tuple[int, int, torch.dtype]] = []
+
+        def tp_all_gather(tensor, dim=-1, tp_r=tp_rank, log=calls):
+            log.append((dim, tensor.ndim, tensor.dtype))
+            if tensor.ndim == 3:
+                items = [torch.stack((v.float(), i.float()), dim=-1) for v, i in zip(shard_vals, shard_ids)]
+            elif tensor.shape[-1] == 1:
+                items = shard_lse
+            else:
+                items = shard_ids if tensor.dtype == torch.int64 else shard_vals
+            assert tensor.dtype == items[tp_r].dtype
+            torch.testing.assert_close(tensor, items[tp_r], rtol=0, atol=0)
+            slots = list(items)
+            slots[tp_r] = tensor
+            return torch.cat(slots, dim=dim)
+
+        def tp_group_all_gather(x, dim=-1, fn=tp_all_gather):
+            assert x.is_contiguous()
+            return fn(x, dim)
+
+        monkeypatch.setattr(
+            f"{module}.get_tp_group",
+            lambda fn=tp_group_all_gather: SimpleNamespace(world_size=tp_size, all_gather=fn),
+        )
+        monkeypatch.setattr(upstream_lp, "tensor_model_parallel_all_gather", tp_all_gather)
+        ids, vals = processor.get_top_k_tokens(heads[tp_rank], hidden, k, return_log_probs=return_log_probs)
+        assert torch.equal(ids, expected_ids) and int(ids.max()) < id_offset + selector_vocab
+        torch.testing.assert_close(vals, expected_vals)
+        assert len(calls) == expected_collectives
+        if packed:
+            assert (-2, 3, torch.float32) in calls
+
+
+@pytest.mark.parametrize("tp_world", [1, 2])
+def test_ascend_logits_processor_get_top_k_tokens_fine_grained_log_probs(monkeypatch, tp_world):
+    """Fine-grained LM-head TP (pure DP and composed TP) matches full-vocab log-softmax."""
+    module = "vllm_ascend.ops.vocab_parallel_embedding"
+    fg_world, rows_per_rank, target_vocab, selector_vocab, hidden_size, k = 2, 2, 20, 13, 4, 3
+    gen = torch.Generator().manual_seed(29)
+    hidden = torch.randn(fg_world, rows_per_rank, hidden_size, generator=gen)
+    all_hidden = hidden.flatten(0, 1)
+    weight = torch.randn(target_vocab, hidden_size, generator=gen)
+    weight[selector_vocab:] = all_hidden[0] * 50.0
+    heads, cfg = _build_sharded_heads(
+        monkeypatch, VocabParallelMode.FINE_GRAINED, 1, tp_world, target_vocab, hidden_size, weight, fg_world=fg_world
+    )
+    with set_current_vllm_config(cfg):
+        processor = AscendLogitsProcessor(vocab_size=selector_vocab, scale=1.25, soft_cap=2.0)
+        bad_processor = AscendLogitsProcessor(vocab_size=selector_vocab, scale=0.0)
+    shard_lse, shard_vals, shard_ids = _shard_topk_summaries(processor, heads, all_hidden, k, return_log_probs=True)
+
+    full_ref = (torch.tanh((all_hidden @ weight[:selector_vocab].T) / 2.0) * 2.0 * 1.25).float().log_softmax(-1)
+    all_pairs_3d = [torch.stack((v.float(), i.float()), dim=-1) for v, i in zip(shard_vals, shard_ids)]
+    all_pairs_flat = [pairs.flatten(1) for pairs in all_pairs_3d]
+    for tp_rank in range(tp_world):
+        for fg_rank in range(fg_world):
+            head = heads[tp_rank * fg_world + fg_rank]
+            rows = slice(fg_rank * rows_per_rank, (fg_rank + 1) * rows_per_rank)
+
+            def gather_hidden(x, dim=0, fg_r=fg_rank):
+                assert dim == 0
+                torch.testing.assert_close(x, hidden[fg_r], rtol=0, atol=0)
+                parts = [hidden[r] for r in range(fg_world)]
+                parts[fg_r] = x
+                return torch.cat(parts, dim=0)
+
+            group = SimpleNamespace(world_size=fg_world, device_group=object(), all_gather=gather_hidden)
+
+            def all_to_all(output, input_, *, group, tp_r=tp_rank, fg_r=fg_rank, row_slice=rows):
+                col = slice(tp_r * fg_world, (tp_r + 1) * fg_world)
+                col_items = shard_lse[col] if input_.shape[-1] == 1 else all_pairs_flat[col]
+                expected_in = col_items[fg_r].view(fg_world, rows_per_rank, -1)
+                assert input_.dtype == expected_in.dtype
+                torch.testing.assert_close(input_, expected_in, rtol=0, atol=0)
+                for src in range(fg_world):
+                    output[src].copy_(input_[fg_r] if src == fg_r else col_items[src][row_slice])
+
+            if tp_world > 1:
+
+                def tp_gather(t, dim=-1, tp_r=tp_rank, row_slice=rows):
+                    assert t.is_contiguous()
+                    if t.ndim == 3:
+                        cols = [
+                            torch.cat(all_pairs_3d[c * fg_world : (c + 1) * fg_world], dim=-2)[row_slice]
+                            for c in range(tp_world)
+                        ]
+                    else:
+                        cols = [
+                            torch.cat(shard_lse[c * fg_world : (c + 1) * fg_world], dim=-1)[row_slice]
+                            for c in range(tp_world)
+                        ]
+                    assert t.dtype == cols[tp_r].dtype
+                    torch.testing.assert_close(t, cols[tp_r], rtol=0, atol=0)
+                    cols[tp_r] = t
+                    return torch.cat(cols, dim=dim)
+
+                head.output_gather_group = SimpleNamespace(world_size=tp_world, all_gather=tp_gather)
+            monkeypatch.setattr(f"{module}.get_lmhead_tp_group", lambda grp=group: grp)
+            monkeypatch.setattr(f"{module}.dist.all_to_all_single", all_to_all)
+            ids, vals = processor.get_top_k_tokens(head, hidden[fg_rank], k, return_log_probs=True)
+            expected_vals, expected_ids = full_ref[rows].topk(k, dim=-1)
+            assert torch.equal(ids, expected_ids) and int(ids.max()) < selector_vocab
+            torch.testing.assert_close(vals, expected_vals)
+
+    with pytest.raises(ValueError, match="non-positive logit scaling factors"):
+        bad_processor.get_top_k_tokens(heads[0], hidden[0], k)
+
+
+@pytest.mark.parametrize("leading_shape", [(), (2, 3)])
+@pytest.mark.parametrize("parallel_mode_override", [VocabParallelMode.STANDARD, None])
+def test_ascend_logits_processor_get_top_k_tokens_non_2d_and_mode_validation(
+    monkeypatch, leading_shape, parallel_mode_override
+):
+    """Non-2D hidden_states (1D and 3D) gather along the shard axis, parallel_mode=None maps to STANDARD."""
+    module = "vllm_ascend.ops.vocab_parallel_embedding"
+    tp_size, target_vocab, selector_vocab, hidden_size, k = 2, 22, 15, 4, 3
+    gen = torch.Generator().manual_seed(53)
+    hidden = torch.randn(*leading_shape, hidden_size, generator=gen)
+    flat_hidden = hidden.reshape(-1, hidden_size)
+    weight = torch.randn(target_vocab, hidden_size, generator=gen)
+    # Bias shard 1 (rows >= 8) moderately so it wins without saturating tanh(x / 2.0).
+    weight[8:selector_vocab] += flat_hidden[0] * 0.5
+    weight[selector_vocab:] = flat_hidden[0] * 50.0
+    heads, cfg = _build_sharded_heads(
+        monkeypatch, VocabParallelMode.STANDARD, 1, tp_size, target_vocab, hidden_size, weight
+    )
+    for head in heads:
+        head.parallel_mode = parallel_mode_override
+
+    with set_current_vllm_config(cfg):
+        processor = AscendLogitsProcessor(vocab_size=selector_vocab, scale=1.25, soft_cap=2.0)
+    shard_lse, shard_vals, shard_ids = _shard_topk_summaries(processor, heads, flat_hidden, k, return_log_probs=True)
+
+    full_logits = flat_hidden @ weight[:selector_vocab].T
+    ref_vals, ref_ids = (torch.tanh(full_logits / 2.0) * 2.0 * 1.25).float().log_softmax(dim=-1).topk(k, dim=-1)
+    expected_ids = ref_ids.reshape(*leading_shape, k)
+    expected_vals = ref_vals.reshape(*leading_shape, k)
+
+    for tp_rank in range(tp_size):
+
+        def tp_all_gather(tensor, dim=-1, tp_r=tp_rank):
+            assert tensor.is_contiguous()
+            if tensor.ndim == 3:
+                assert dim == -2
+                items = [torch.stack((v.float(), i.float()), dim=-1) for v, i in zip(shard_vals, shard_ids)]
+            else:
+                assert tensor.ndim == 2 and dim == -1
+                items = shard_lse
+            slots = list(items)
+            slots[tp_r] = tensor
+            return torch.cat(slots, dim=dim)
+
+        monkeypatch.setattr(
+            f"{module}.get_tp_group",
+            lambda fn=tp_all_gather: SimpleNamespace(world_size=tp_size, all_gather=fn),
+        )
+        ids, vals = processor.get_top_k_tokens(heads[tp_rank], hidden, k, return_log_probs=True)
+        assert ids.shape == (*leading_shape, k) and vals.shape == (*leading_shape, k)
+        assert torch.equal(ids, expected_ids) and int(ids.max()) < selector_vocab
+        torch.testing.assert_close(vals, expected_vals)
+
+    bad_head = SimpleNamespace(parallel_mode="invalid_mode", tp_size=2)
+    with pytest.raises(ValueError, match="Unsupported vocabulary parallel mode"):
+        processor.get_top_k_tokens(bad_head, hidden, k)
