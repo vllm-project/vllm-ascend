@@ -526,7 +526,7 @@ def test_capture_preparation_failure_retires_metadata(state, monkeypatch):
     manager = aclgraph_utils.ModelAclGraphManager.__new__(aclgraph_utils.ModelAclGraphManager)
     manager.model_runner = SimpleNamespace()
     manager.pool = (0, 0)
-    monkeypatch.setattr(aclgraph_utils, "graph_offload_requested", lambda config: False)
+    manager.vllm_config = SimpleNamespace(model_config=None)
     monkeypatch.setattr(aclgraph_utils, "communicator_switch", nullcontext)
 
     def fail(*args, **kwargs):
