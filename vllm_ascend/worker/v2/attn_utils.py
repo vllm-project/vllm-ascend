@@ -292,10 +292,6 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
             spec = mxfp_cache_spec(spec)
         elif full_attention and is_qfa_int8_kv_quant(vllm_config):
             spec = qfa_int8_cache_spec(spec)
-        # Speculator.load_model marks draft modules before cache planning.
-        # Apply the upstream ownership tag before Ascend rebuilds MLA specs.
-        if getattr(attn_module, "is_draft_layer", False):
-            spec = replace(spec, is_draft=True)
         if not vllm_version_is("0.34.0"):
             spec = bridge_attention_layout(replace(configs[layer_name], spec=spec))
         kv_cache_spec[layer_name] = spec
