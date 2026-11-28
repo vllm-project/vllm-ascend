@@ -54,6 +54,8 @@ For single-group NPU inputs, the table applies when `P=40` and the UB getter rep
 
 Where a HOIST tile is listed, the selector uses it when `ceil(M/P) >= 512`. This threshold estimates the row workload per vector core. The selected tile also has to fit signed 32-bit row and column offsets, including padded lanes. Inputs outside the table or its guards follow the existing dispatch. For widths 129–512 this uses BASE with BM16 when the UB getter reports at least 192 KiB. The remaining inputs in that width range and wider inputs outside the table use BASE with BM64 and may overflow UB.
 
+Both the N128 quarter-wave cutoff and the wide-input cutoff are empirical performance thresholds.
+
 ## Origin and Differences
 
 - **Origin**: The existing vLLM-Ascend gated normalization implementation is adapted from Flash Linear Attention's gated LayerNorm and the Triton LayerNorm tutorial; see the source-file header.
