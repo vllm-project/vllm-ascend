@@ -339,8 +339,11 @@ jobs:
             "numpy==$(python3 -c 'from importlib.metadata import version; print(version("numpy"))')"
           cat "$RUNNER_TEMP/tilelang-a5/manifest.json"
 
-      - name: Build MemFabric AccOffload for sparse KV lifecycle test
-        if: ${{ matrix.group.npu_type == 'a3' && contains(matrix.group.tests, 'test_sparse_kv_offload_lifecycle.py') }}
+      - name: Build MemFabric AccOffload for selected offload tests
+        if: >-
+          ${{ matrix.group.npu_type == 'a3' &&
+              (contains(matrix.group.tests, 'test_sparse_kv_offload_lifecycle.py') ||
+               contains(matrix.group.tests, 'test_hisparse_arch22_ops.py')) }}
         timeout-minutes: 15
         env:
           TORCH_DEVICE_BACKEND_AUTOLOAD: '0'
