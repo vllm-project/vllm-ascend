@@ -14,9 +14,12 @@ class LaunchSpec(NamedTuple):
 # Smaller BASE tiles expose more parallel work at short M and reduce UB pressure.
 BM_BASE16 = 16
 
-# For N128, choose persistent BM32 at one quarter of a vector-core wave.
-# The cutoff reflects near parity with BASE16 at M289 and a gain at M639 on P=40.
 BM_HOIST = 32
+# Shared empirical cutoff: S = ceil(M / HOIST_BM) / P >= 0.25.
+# B3 BASE/HOIST comparisons cover N128 through N4096 near this boundary.
+# Prefer one rule across widths, accepting small local losses and the missed
+# HOIST8 gain at N512/M72. This is a performance tradeoff, not a UB bound.
+# Below one wave, S is a wave fraction, not iterations per active program.
 HOIST_QUARTER_WAVE_DIVISOR = 4
 
 # Keep the general BASE16 path within its existing BN512 envelope.
@@ -26,14 +29,11 @@ BASE16_MAX_N_GROUP = 512
 # can supply the platform default when the driver does not report a capacity.
 MIN_FULL_TILE_UB_BYTES = 192 * 1024
 WIDE_FT_VECTOR_CORES = 40
-WIDE_FT_MIN_N_GROUP = 257
+WIDE_FT_MIN_N_GROUP = 129
 WIDE_FT_MAX_N_GROUP = 8192
 # FP16 pre-gate RMSNorm was validated at BN1024 with BASE BM4.
 WIDE_FP16_BLOCK_N = 1024
 
-# The empirical wide HOIST cutoff comes from ceil(20449 / 40) at a measured
-# gain point. Rounded rows per core are a workload proxy for parameter reuse.
-_WIDE_HOIST_MIN_ROWS_PER_CORE = 512
 _MAX_I32_OFFSET = (1 << 31) - 1
 
 WideRmsMode = Literal["bf16_post_gate", "fp16_pre_gate"]
@@ -46,7 +46,9 @@ WideRmsMode = Literal["bf16_post_gate", "fp16_pre_gate"]
 #
 # The BN2048, BN4096 and BN8192 probes started with 8192 elements per tile.
 # BN8192 uses BASE BM1 because HOIST BM1 overflowed UB in the B4 compile probe.
-_WIDE_BF16_ROW_TILES = MappingProxyType({512: (16, 8), 1024: (4, 4), 2048: (4, 4), 4096: (2, 2), 8192: (1, None)})
+_WIDE_BF16_ROW_TILES = MappingProxyType(
+    {256: (16, 16), 512: (16, 8), 1024: (4, 4), 2048: (4, 4), 4096: (2, 2), 8192: (1, None)}
+)
 
 
 class DispatchConfigError(ValueError):
@@ -67,6 +69,15 @@ def _validate_inputs(M, N_group, ngroups, runtime_p, ub_bytes) -> None:
         raise DispatchConfigError("ub_bytes must be None or a positive exact int")
 
 
+def _select_full_tile_launch(M: int, runtime_p: int, base_bm: int, hoist_bm: int | None) -> LaunchSpec:
+    """Choose execution after the caller qualifies each candidate row tile."""
+    if hoist_bm is not None:
+        hoist_tiles = (M + hoist_bm - 1) // hoist_bm
+        if HOIST_QUARTER_WAVE_DIVISOR * hoist_tiles >= runtime_p:
+            return LaunchSpec("FT_PERSIST_HOIST", hoist_bm)
+    return LaunchSpec("FT_BASE", base_bm)
+
+
 def _select_wide_rms_launch(M: int, N_group: int, runtime_p: int, mode: WideRmsMode) -> LaunchSpec | None:
     block_n = 1 << (N_group - 1).bit_length()
     if mode == "bf16_post_gate":
@@ -76,11 +87,7 @@ def _select_wide_rms_launch(M: int, N_group: int, runtime_p: int, mode: WideRmsM
     else:
         return None
 
-    rows_per_core = (M + runtime_p - 1) // runtime_p
-    if hoist_bm is not None and rows_per_core >= _WIDE_HOIST_MIN_ROWS_PER_CORE:
-        spec = LaunchSpec("FT_PERSIST_HOIST", hoist_bm)
-    else:
-        spec = LaunchSpec("FT_BASE", base_bm)
+    spec = _select_full_tile_launch(M, runtime_p, base_bm, hoist_bm)
 
     # Eligible operands and the allocated output have row stride N_group.
     # Include the masked lanes in the last row and column tiles.
@@ -122,7 +129,4 @@ def _select_layernorm_launch(
     if N_group < 128:
         return LaunchSpec("FT_BASE", BM_BASE16)
 
-    hoist_tiles = (M + BM_HOIST - 1) // BM_HOIST
-    if HOIST_QUARTER_WAVE_DIVISOR * hoist_tiles >= runtime_p:
-        return LaunchSpec("FT_PERSIST_HOIST", BM_HOIST)
-    return LaunchSpec("FT_BASE", BM_BASE16)
+    return _select_full_tile_launch(M, runtime_p, BM_BASE16, BM_HOIST)

@@ -116,9 +116,12 @@ class SelectorTests(unittest.TestCase):
             m.LaunchSpec("FT_BASE", 64),
         )
 
-    def test_adaptive_bf16_tiles_and_wide_hoist_boundary(self):
+    def test_adaptive_bf16_tiles_share_the_quarter_wave_boundary(self):
         m = self.mod
         for width, base_bm, hoist_bm in (
+            (129, 16, 16),
+            (192, 16, 16),
+            (256, 16, 16),
             (257, 16, 8),
             (512, 16, 8),
             (513, 4, 4),
@@ -130,16 +133,43 @@ class SelectorTests(unittest.TestCase):
             (4097, 1, None),
             (8192, 1, None),
         ):
-            for rows, expected in (
-                (65, m.LaunchSpec("FT_BASE", base_bm)),
-                (20440, m.LaunchSpec("FT_BASE", base_bm)),
-                (20441, m.LaunchSpec("FT_PERSIST_HOIST", hoist_bm) if hoist_bm else m.LaunchSpec("FT_BASE", base_bm)),
-            ):
+            boundary = 9 * hoist_bm + 1 if hoist_bm is not None else 1
+            cases = [(1, m.LaunchSpec("FT_BASE", base_bm))]
+            if hoist_bm is not None:
+                cases += [
+                    (boundary - 1, m.LaunchSpec("FT_BASE", base_bm)),
+                    (boundary, m.LaunchSpec("FT_PERSIST_HOIST", hoist_bm)),
+                    (boundary + 1, m.LaunchSpec("FT_PERSIST_HOIST", hoist_bm)),
+                ]
+            else:
+                cases += [(65, m.LaunchSpec("FT_BASE", base_bm)), (20449, m.LaunchSpec("FT_BASE", base_bm))]
+            for rows, expected in cases:
                 with self.subTest(rows=rows, width=width):
                     self.assertEqual(
                         m._select_layernorm_launch(rows, width, 1, 40, ub_bytes=196608, wide_rms_mode="bf16_post_gate"),
                         expected,
                     )
+
+    def test_measured_short_shape_choices(self):
+        m = self.mod
+        # Left/right points from the B3 comparisons, including accepted tradeoffs.
+        for width, rows, impl, bm in (
+            (192, 144, "FT_BASE", 16),
+            (192, 145, "FT_PERSIST_HOIST", 16),
+            (512, 72, "FT_BASE", 16),
+            (512, 73, "FT_PERSIST_HOIST", 8),
+            (1024, 36, "FT_BASE", 4),
+            (1024, 37, "FT_PERSIST_HOIST", 4),
+            (2048, 36, "FT_BASE", 4),
+            (2048, 37, "FT_PERSIST_HOIST", 4),
+            (4096, 18, "FT_BASE", 2),
+            (4096, 19, "FT_PERSIST_HOIST", 2),
+        ):
+            with self.subTest(width=width, rows=rows):
+                self.assertEqual(
+                    m._select_layernorm_launch(rows, width, 1, 40, ub_bytes=196608, wide_rms_mode="bf16_post_gate"),
+                    m.LaunchSpec(impl, bm),
+                )
 
     def test_adaptive_tiles_require_eligible_resources_and_width(self):
         m = self.mod
@@ -155,6 +185,12 @@ class SelectorTests(unittest.TestCase):
                 self.assertEqual(
                     m._select_layernorm_launch(20441, width, groups, cores, ub_bytes=ub_bytes, wide_rms_mode=mode),
                     m.LaunchSpec("FT_BASE", 64),
+                )
+        for width, cores, mode in ((192, 48, "bf16_post_gate"), (192, 40, None), (192, 40, "fp16_pre_gate")):
+            with self.subTest(width=width, cores=cores, mode=mode):
+                self.assertEqual(
+                    m._select_layernorm_launch(20449, width, 1, cores, ub_bytes=196608, wide_rms_mode=mode),
+                    m.LaunchSpec("FT_BASE", 16),
                 )
         self.assertEqual(
             m._select_layernorm_launch(20441, 1024, 1, 40, ub_bytes=196608, wide_rms_mode="fp16_pre_gate"),

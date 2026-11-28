@@ -288,11 +288,18 @@ class WrapperRouteTests(unittest.TestCase):
         layer, state, launches, saved = _load_layernorm_with_fakes()
         self.addCleanup(_unload_layernorm_fakes, saved)
         for rows, width, dtype, norm_before_gate, kernel, block_m, block_n in (
-            (65, 513, "bfloat16", True, "_layer_norm_fwd_1pass_kernel_npu", 4, 1024),
+            (36, 513, "bfloat16", True, "_layer_norm_fwd_1pass_kernel_npu", 4, 1024),
+            (37, 513, "bfloat16", True, "_layer_norm_fwd_persistent_hoist_kernel_npu", 4, 1024),
             (65, 1024, "float16", False, "_layer_norm_fwd_1pass_kernel_npu", 4, 1024),
+            (144, 192, "bfloat16", True, "_layer_norm_fwd_1pass_kernel_npu", 16, 256),
+            (145, 192, "bfloat16", True, "_layer_norm_fwd_persistent_hoist_kernel_npu", 16, 256),
+            (145, 256, "bfloat16", True, "_layer_norm_fwd_persistent_hoist_kernel_npu", 16, 256),
+            (72, 512, "bfloat16", True, "_layer_norm_fwd_1pass_kernel_npu", 16, 512),
+            (73, 512, "bfloat16", True, "_layer_norm_fwd_persistent_hoist_kernel_npu", 8, 512),
             (20441, 512, "bfloat16", True, "_layer_norm_fwd_persistent_hoist_kernel_npu", 8, 512),
             (20441, 1024, "bfloat16", True, "_layer_norm_fwd_persistent_hoist_kernel_npu", 4, 1024),
-            (65, 2049, "bfloat16", True, "_layer_norm_fwd_1pass_kernel_npu", 2, 4096),
+            (18, 2049, "bfloat16", True, "_layer_norm_fwd_1pass_kernel_npu", 2, 4096),
+            (19, 2049, "bfloat16", True, "_layer_norm_fwd_persistent_hoist_kernel_npu", 2, 4096),
             (20441, 8192, "bfloat16", True, "_layer_norm_fwd_1pass_kernel_npu", 1, 8192),
         ):
             with self.subTest(rows=rows, width=width, dtype=dtype):
@@ -310,7 +317,7 @@ class WrapperRouteTests(unittest.TestCase):
                 self.assertEqual(args[7:12], (width, width, width, rows, width))
                 self.assertIsNone(mean)
                 self.assertEqual(rstd.shape, (rows,))
-        self.assertEqual(state["ub_getter_calls"], 6)
+        self.assertEqual(state["ub_getter_calls"], 13)
         self.assertEqual(state["name_calls"], 0)
 
     def test_adaptive_wide_public_route_preserves_other_modes(self):
@@ -347,6 +354,37 @@ class WrapperRouteTests(unittest.TestCase):
         self.assertEqual(name, "_layer_norm_fwd_1pass_kernel_npu")
         self.assertEqual((kwargs["BLOCK_M"], kwargs["BLOCK_N"]), (64, 2048))
         self.assertEqual(state["ub_getter_calls"], 0)
+
+    def test_bn256_hoist_preserves_semantic_and_resource_guards(self):
+        layer, state, launches, saved = _load_layernorm_with_fakes()
+        self.addCleanup(_unload_layernorm_fakes, saved)
+        x = _FakeTensor((625, 192), "bfloat16")
+        weight = _FakeTensor((192,), "bfloat16")
+        z = _FakeTensor(x.shape, x.dtype)
+        padded_z = _FakeTensor(x.shape, x.dtype)
+        padded_z.stride = lambda dim: 1 if dim == -1 else 200
+        for overrides in (
+            {"activation": "sigmoid"},
+            {"is_rms_norm": False},
+            {"bias": weight},
+            {"z": None},
+            {"norm_before_gate": False},
+            {"out": _FakeTensor(x.shape, x.dtype)},
+            {"z": padded_z},
+            {"weight": _FakeTensor(weight.shape, "float32")},
+        ):
+            with self.subTest(overrides=overrides):
+                options = {"weight": weight, "bias": None, "z": z, "is_rms_norm": True}
+                options.update(overrides)
+                layer.layer_norm_fwd_npu(x, eps=1e-5, **options)
+                self.assertEqual(launches[-1][0], "_layer_norm_fwd_1pass_kernel_npu")
+                self.assertEqual(launches[-1][3]["BLOCK_M"], 16)
+        for cores, ub_bytes, expected_bm in ((48, 196608, 16), (40, 196607, 64)):
+            with self.subTest(cores=cores, ub_bytes=ub_bytes):
+                state.update(vector_cores=cores, ub_size=ub_bytes)
+                layer.layer_norm_fwd_npu(x, weight, None, 1e-5, z=z, is_rms_norm=True)
+                self.assertEqual(launches[-1][0], "_layer_norm_fwd_1pass_kernel_npu")
+                self.assertEqual(launches[-1][3]["BLOCK_M"], expected_bm)
 
     def test_activation_ids_reach_all_launch_routes(self):
         layer, state, launches, saved = _load_layernorm_with_fakes()

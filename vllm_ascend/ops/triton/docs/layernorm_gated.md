@@ -45,6 +45,7 @@ For single-group NPU inputs, the table applies when `P=40` and the UB getter rep
 
 | Mode | `N_group` | Rounded column tile `BLOCK_N` | BASE row tile | HOIST row tile |
 | --- | --- | --- | --- | --- |
+| BF16, normalize then gate | 129–256 | 256 | 16 | 16 |
 | BF16, normalize then gate | 257–512 | 512 | 16 | 8 |
 | BF16, normalize then gate | 513–1024 | 1024 | 4 | 4 |
 | BF16, normalize then gate | 1025–2048 | 2048 | 4 | 4 |
@@ -52,9 +53,11 @@ For single-group NPU inputs, the table applies when `P=40` and the UB getter rep
 | BF16, normalize then gate | 4097–8192 | 8192 | 1 | — |
 | FP16, gate then normalize | 513–1024 | 1024 | 4 | — |
 
-Where a HOIST tile is listed, the selector uses it when `ceil(M/P) >= 512`. This threshold estimates the row workload per vector core. The selected tile also has to fit signed 32-bit row and column offsets, including padded lanes. Inputs outside the table or its guards follow the existing dispatch. For widths 129–512 this uses BASE with BM16 when the UB getter reports at least 192 KiB. The remaining inputs in that width range and wider inputs outside the table use BASE with BM64 and may overflow UB.
+After qualifying BASE and HOIST row tiles, width 128 and the table use the same execution rule: select HOIST when `4 * ceil(M/HOIST_BM) >= P`, otherwise BASE. A missing HOIST tile always selects BASE. This is the integer form of `S = ceil(M/HOIST_BM) / P >= 0.25`. Below one wave, `S` is a wave fraction rather than a fractional iteration count for active programs. The selected wide tile also has to fit signed 32-bit row and column offsets, including padded lanes.
 
-Both the N128 quarter-wave cutoff and the wide-input cutoff are empirical performance thresholds.
+The quarter-wave cutoff is an empirical performance choice from B3 BASE/HOIST comparisons near the boundary. It favors one rule across widths, accepting local tradeoffs, including the missed HOIST8 gain at N512/M72. It is not a UB limit or a guarantee that HOIST is faster at every selected shape. BASE and HOIST can have different row tiles. One fp32 intermediate occupies `4 * BLOCK_M * BLOCK_N` bytes; the resource-qualified table also accounts for compiler and device results because total UB depends on live temporaries and buffer allocation.
+
+Inputs outside the table or its guards follow the existing dispatch. For widths 129–512 this uses BASE with BM16 when the UB getter reports at least 192 KiB. The remaining inputs in that width range and wider inputs outside the table use BASE with BM64 and may overflow UB.
 
 ## Origin and Differences
 
