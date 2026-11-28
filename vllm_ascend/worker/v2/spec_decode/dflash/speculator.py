@@ -27,6 +27,7 @@ from vllm_ascend.ops.triton.spec_decode.prepare_dflash_inputs import prepare_dfl
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.aclgraph_utils import _get_graph_update_backend
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata_factory, build_attn_metadata_wrapper
+from vllm_ascend.worker.v2.spec_decode.dflash.context_trim import DFlashContextTrimMixin
 from vllm_ascend.worker.v2.spec_decode.draft_metadata import active_draft_request_count, draft_metadata_request_count
 from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin
 from vllm_ascend.worker.v2.spec_decode.pcp_utils import prepare_replicated_draft_profile_inputs
@@ -142,16 +143,14 @@ def _prepare_dflash_inputs_with_block_stride(
     )
 
 
-class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
+class AscendDFlashSpeculator(DFlashContextTrimMixin, LmheadTPDraftSamplingMixin, DFlashSpeculator):
     use_a3_mla_sink: bool = False
     _windowed_fia_layers: tuple[str, ...] = ()
     _windowed_flashmla_builders: tuple[FlashMLAMetadataBuilder, ...] = ()
 
-    if not vllm_version_is("0.33.0"):
-
-        def supports_batch_sharded_draft_logits(self) -> bool:
-            # NPU draft-logits kernels index the cache by request state.
-            return False
+    def supports_batch_sharded_draft_logits(self) -> bool:
+        # NPU draft-logits kernels index the cache by request state.
+        return False
 
     @draft_config_context()
     def load_draft_model(
@@ -407,6 +406,7 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
                 if not windowed_flashmla_layers.isdisjoint(group.layer_names)
             )
         install_ascend_dflash_input_preparation()
+        self._init_ascend_context_trim()
         self.attn_architecture, self.use_flashmla, self.use_a3_mla_sink = detect_draft_attn_architecture(
             self.attn_groups, inspect_mla_builders=inspect_mla_builders
         )
@@ -454,7 +454,11 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         num_draft_reqs = input_batch.num_reqs
         if dummy_run and sync_state is not None:
             num_draft_reqs = min(num_draft_reqs, sync_state.num_reqs)
-        with draft_metadata_request_count(self, num_draft_reqs), build_attn_metadata_wrapper():
+        with (
+            draft_metadata_request_count(self, num_draft_reqs),
+            build_attn_metadata_wrapper(),
+            self._ascend_context_trim_step(input_batch, num_draft_reqs, dummy_run or is_profile),
+        ):
             draft_tokens = super().propose(
                 input_batch,
                 attn_metadata,
