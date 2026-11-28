@@ -1300,6 +1300,15 @@ class NPUWorker(GPUWorker):
 
     def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
         """Allocate NPU KV cache with the specified kv_cache_config."""
+        # Mirror GPUWorker.initialize_from_config so worker-side consumers
+        # (such as MambaPrefillCheckpointBuilder) observe resolved cache
+        # alignment set by EngineCore.
+        cache_config = getattr(self, "cache_config", None) or getattr(self.vllm_config, "cache_config", None)
+        if cache_config is not None:
+            if hasattr(kv_cache_config, "hash_block_size"):
+                cache_config.hash_block_size = kv_cache_config.hash_block_size
+            if hasattr(kv_cache_config, "cache_hit_alignment_tokens"):
+                cache_config.cache_hit_alignment_tokens = kv_cache_config.cache_hit_alignment_tokens
         speculator = getattr(self.model_runner, "speculator", None)
         if speculator is not None and allows_dcp_kv_interleave_auto_resolution(self.vllm_config):
             # EngineCore has published the final interleave. Sync draft config

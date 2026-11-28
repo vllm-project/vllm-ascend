@@ -37,11 +37,14 @@ import functools
 import inspect
 
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.kv_cache_interface import is_mamba_prefill_checkpoint_valid
 from vllm.v1.request import Request
 
 from vllm_ascend.utils import vllm_version_is
 
-if not vllm_version_is("0.34.0"):
+if vllm_version_is("0.34.0"):
+    from vllm.v1.kv_cache_interface import get_mamba_prefill_checkpoint_position
+else:
     from vllm.v1.kv_cache_interface import get_reusable_prefix_length
 
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
@@ -61,6 +64,43 @@ _EXPECTED_PARAMETERS = (
 )
 
 _original_mamba_block_aligned_split = Scheduler._mamba_block_aligned_split
+
+
+def _sparse_kpool_uses_internal_checkpoint(
+    scheduler: Scheduler,
+    num_computed_tokens: int,
+    scheduled_end: int,
+    prefill_end: int,
+    block_size: int,
+    drop_eagle_block: bool,
+) -> bool:
+    """Whether a sparse index-kpool final prefill can export an internal checkpoint."""
+    if not getattr(scheduler, "mamba_has_prefill_checkpoint_blocks", False) or scheduled_end < prefill_end:
+        return False
+    hash_block_size = getattr(scheduler, "hash_block_size", block_size)
+    mamba_block_size = getattr(getattr(scheduler, "cache_config", None), "block_size", block_size)
+    ckpt_block_size = hash_block_size if getattr(scheduler, "mamba_partial_cache_hit", False) else block_size
+    if vllm_version_is("0.34.0"):
+        checkpoint_position = get_mamba_prefill_checkpoint_position(
+            prefill_end,
+            ckpt_block_size,
+            drop_eagle_block=drop_eagle_block,
+            num_hash_lookahead_tokens=getattr(scheduler, "num_hash_lookahead_tokens", 0),
+        )
+    else:
+        checkpoint_position = get_reusable_prefix_length(
+            prefill_end,
+            num_hash_lookahead_tokens=getattr(scheduler, "num_hash_lookahead_tokens", 0),
+            alignment_tokens=ckpt_block_size,
+        )
+    return is_mamba_prefill_checkpoint_valid(
+        query_start=num_computed_tokens,
+        query_end=scheduled_end,
+        checkpoint_position=checkpoint_position,
+        hash_block_size=hash_block_size,
+        mamba_block_size=mamba_block_size,
+        checkpoint_alignment=getattr(scheduler, "mamba_prefill_checkpoint_alignment", None),
+    )
 
 
 @functools.wraps(_original_mamba_block_aligned_split)
@@ -123,20 +163,33 @@ def _mamba_block_aligned_split(
     # early-return path below must observe it too (it previously ran under
     # a temporary bit clear from the outer producer wrapper).
     if _get_sparse_index_kpool(self.vllm_config.model_config) is not None:
-        if num_computed_tokens < max(
-            request.num_prompt_tokens,
-            request.num_tokens - 1,
-        ):
+        prefill_end = max(request.num_prompt_tokens, request.num_tokens - 1)
+        if num_computed_tokens < prefill_end:
             block_size = self.block_size
             if vllm_version_is("0.34.0"):
+                skips_eagle_drop = _skips_eagle_block_drop(kv_transfer_config)
+                drop_eagle_block = (
+                    bool(getattr(self, "use_eagle_block_drop", getattr(self, "use_eagle", False)))
+                    and not skips_eagle_drop
+                )
                 last_cache_position = request.num_tokens - request.num_tokens % block_size
-                if self.use_eagle and not _skips_eagle_block_drop(kv_transfer_config):
+                if self.use_eagle and not skips_eagle_drop:
                     last_cache_position = max(last_cache_position - block_size, 0)
             else:
+                drop_eagle_block = False
                 last_cache_position = get_reusable_prefix_length(
                     request.num_tokens, self.num_hash_lookahead_tokens, alignment_tokens=block_size
                 )
             scheduled_end = num_computed_tokens + num_new_tokens
+            if _sparse_kpool_uses_internal_checkpoint(
+                self,
+                num_computed_tokens,
+                scheduled_end,
+                prefill_end,
+                block_size,
+                drop_eagle_block,
+            ):
+                last_cache_position = 0
             if scheduled_end < last_cache_position:
                 chunked_tokens = num_new_tokens // block_size * block_size
                 if chunked_tokens > 0:
