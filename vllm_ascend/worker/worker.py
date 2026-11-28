@@ -487,7 +487,11 @@ class NPUWorker(GPUWorker):
     def discard(self, tags: tuple[str, ...]) -> None:
         manager = getattr(self, "sleep_wakeup_manager", None)
         # A failed KV release can be repaired by wake_up without recapturing graphs.
-        lock = manager.transition_lock if isinstance(manager, SleepWakeupManager) else nullcontext()
+        lock: AbstractContextManager[object]
+        if isinstance(manager, SleepWakeupManager):
+            lock = manager.transition_lock
+        else:
+            lock = nullcontext()
         with lock:
             if "weights" in tags:
                 # Fail before unregistering buffers or releasing memory if the
