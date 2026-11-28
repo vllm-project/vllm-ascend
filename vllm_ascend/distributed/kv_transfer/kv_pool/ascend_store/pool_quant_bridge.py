@@ -97,6 +97,10 @@ def init_from_pool_worker(
         logger.debug("pool_quant[init]: SKIP (VLLM_ASCEND_KV_POOL_QUANT not enabled in this process)")
         return False
     if load_async or layerwise or tp_mismatch:
+        # Fail-closed: a refusal must not leave a previously-initialized
+        # state (or stale bridge) behind in this process.
+        _state["ready"] = False
+        _BRIDGE = None
         logger.warning(
             "pool_quant[init]: SKIP (VLLM_ASCEND_KV_POOL_QUANT supports only the synchronous "
             "flat path; load_async=%s layerwise=%s tp_mismatch=%s use raw-key native paths)",

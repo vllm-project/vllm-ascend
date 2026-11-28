@@ -30,10 +30,6 @@ def q8_key(key: str) -> str:
     return key if key.startswith(Q8_PREFIX) else Q8_PREFIX + key
 
 
-def is_q8_key(key: str) -> bool:
-    return key.startswith(Q8_PREFIX)
-
-
 def q8_keys(keys):
     """Prefix every key when PoolQuant is enabled (one env read per call).
 
