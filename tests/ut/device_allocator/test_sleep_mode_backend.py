@@ -116,3 +116,20 @@ def test_graph_resume_rejects_indeterminate_native_state(allocator):
     allocator._check_memory_state.side_effect = RuntimeError("restart the worker")
     with pytest.raises(RuntimeError, match="restart the worker"):
         backend.resume(None, graph_reuse=MagicMock(reusing=True))
+
+
+def test_backend_communicator_capabilities_follow_the_graph_certificate(monkeypatch):
+    rl_config = SimpleNamespace(enabled=True, sleep_mode_extra_cleanup=True)
+    monkeypatch.setattr("vllm_ascend.ascend_config.get_ascend_config", lambda: SimpleNamespace(rl_config=rl_config))
+    graph = SimpleNamespace(reusing=True)
+
+    assert not CaMemBackend.preserves_communicators()
+    assert not CaMemBackend.preserves_graphs_with_communicators()
+    assert CaMemBackend.preserves_communicators(graph)
+    assert CaMemBackend.preserves_graphs_with_communicators(graph)
+
+    graph.reusing = False
+    assert not CaMemBackend.preserves_communicators(graph)
+    assert not CaMemBackend.preserves_graphs_with_communicators(graph)
+    rl_config.sleep_mode_extra_cleanup = False
+    assert CaMemBackend.preserves_communicators(graph)

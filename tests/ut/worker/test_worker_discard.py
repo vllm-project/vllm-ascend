@@ -16,6 +16,7 @@
 #
 """NPUWorker.discard, the worker half of LLM.release_kv_cache_memory()."""
 
+from threading import RLock
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, call
 
@@ -27,6 +28,8 @@ from vllm_ascend.attention.attention_c8_mxfp import (
     AscendC8MXFPAttentionBackendImpl,
     mxfp_paged_cache_views,
 )
+from vllm_ascend.device_allocator.sleep_mem_optimized import SleepWakeupManager
+from vllm_ascend.device_allocator.sleep_mode_backend import CaMemBackend
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import GlobalTE
 from vllm_ascend.worker import worker as worker_module
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
@@ -112,6 +115,40 @@ def test_kv_wake_after_discard_skips_extra_cleanup(monkeypatch, worker, calls):
     calls.sleep_wakeup_manager.wakeup.assert_not_called()
     calls.backend.resume.assert_called_once_with(["kv_cache"])
     calls.global_te.reregister_buffer.assert_called_once_with()
+
+
+@pytest.mark.parametrize("fail_before_discard", [False, True])
+def test_kv_only_wake_keeps_ready_graphs_after_discard(monkeypatch, worker, calls, fail_before_discard):
+    monkeypatch.setattr(worker_module, "has_kv_transfer_group", lambda: True)
+    monkeypatch.setattr(worker_module, "get_kv_transfer_group", lambda: calls.connector)
+    manager = SleepWakeupManager.__new__(SleepWakeupManager)
+    manager.transition_lock = RLock()
+    manager.graph_reuse = MagicMock(state="READY")
+    manager.restore_graph_resources = MagicMock()
+    worker.sleep_wakeup_manager = manager
+    backend = CaMemBackend(lambda: calls.allocator)
+    worker._sleep_mode_backend = backend
+    set_extra_cleanup(monkeypatch, enabled=True, weight_nz_mode=1)
+
+    if fail_before_discard:
+        calls.global_te.unregister_buffer.side_effect = RuntimeError("Mooncake unregister failed")
+        with pytest.raises(RuntimeError, match="Mooncake unregister failed"):
+            worker.discard(("kv_cache",))
+    else:
+        worker.discard(("kv_cache",))
+    calls.reset_mock()
+
+    worker.wake_up(["kv_cache"])
+    worker.wake_up(["kv_cache"])
+
+    assert names(calls) == [
+        "allocator.wake_up",
+        "connector.restore_kv_caches",
+        "global_te.reregister_buffer",
+        "synchronize_device",
+    ]
+    manager.restore_graph_resources.assert_not_called()
+    assert backend.state() == "RUNNING"
 
 
 def test_sleep_after_discard_runs_extra_cleanup_on_wake(monkeypatch, worker, calls):
