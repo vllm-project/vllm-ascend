@@ -638,22 +638,29 @@ class TestNPUPlatform(TestBase):
         config = self.mock_vllm_config()
         config.parallel_config.enable_eplb = True
         config.parallel_config.pipeline_parallel_size = 2
+        config.parallel_config.eplb_config.use_async = False
+        config.parallel_config.eplb_config._vllm_ascend_eplb_auto_selected = True
+        config.speculative_config = SimpleNamespace()
         config.additional_config = {
             "eplb_config": {
                 "mode": "static",
                 "load_collection_phase": "decode",
-                "expert_placement_path": "deployment.json",
+                "expert_placement_path": "  deployment.json  ",
             }
         }
-        _validate_eplb_config(config)
+        with patch("vllm_ascend.platform.logger.warning") as warning:
+            _validate_eplb_config(config)
+        warning.assert_not_called()
+        self.assertNotIn("_vllm_ascend_eplb_auto_selected", config.parallel_config.eplb_config.__dict__)
         self.assertEqual(config.additional_config["eplb_config"]["expert_placement_path"], "deployment.json")
 
         # Dynamic mode also accepts expert_placement_path (for placement export).
+        config.parallel_config.eplb_config.use_async = True
         config.additional_config = {"eplb_config": {"mode": "dynamic", "expert_placement_path": "deployment.json"}}
         _validate_eplb_config(config)
 
     def test_validate_eplb_static_rejects_incomplete_or_unsupported_config(self):
-        for failure in ("disabled", "missing_path", "bad_mode", "bad_json"):
+        for failure in ("disabled", "missing_path", "bad_mode", "bad_json", "sharded_state", "bigtensorloader"):
             with self.subTest(failure=failure):
                 config = self.mock_vllm_config()
                 config.parallel_config.enable_eplb = True
@@ -668,21 +675,10 @@ class TestNPUPlatform(TestBase):
                     fields["mode"] = "auto"
                 elif failure == "bad_json":
                     fields["expert_placement_path"] = "/tmp/.json"
+                else:
+                    config.load_config = SimpleNamespace(load_format=failure)
                 with self.assertRaises(ValueError):
                     _validate_eplb_config(config)
-
-    def test_validate_eplb_static_accepts_speculative_config(self):
-        config = self.mock_vllm_config()
-        config.parallel_config.enable_eplb = True
-        config.parallel_config.pipeline_parallel_size = 1
-        config.speculative_config = SimpleNamespace()
-        config.additional_config = {
-            "eplb_config": {
-                "mode": "static",
-                "expert_placement_path": "deployment.json",
-            }
-        }
-        _validate_eplb_config(config)
 
     def test_validate_eplb_config_rejects_weight_offload(self):
         for cpu_gb, group_size in ((1, 0), (0, 2)):

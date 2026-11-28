@@ -742,6 +742,9 @@ class AscendEplbState(_eplb_state.EplbState):
         provider can only hook ``vllm_ascend`` symbols, so this pass-through
         override exists solely to expose that call point to it.
         """
+        widths = {ms.expert_load_pass.shape[1] for ms in self.model_states.values()}
+        if len(widths) > 1:
+            return [self._allreduce_list([ms.expert_load_pass.clone()])[0] for ms in self.model_states.values()]
         return super()._sync_load_pass(*args, **kwargs)
 
     def _resolve_included_load_steps(self) -> torch.Tensor | None:

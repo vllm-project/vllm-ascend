@@ -14,7 +14,6 @@ from vllm_ascend.ascend_config import EplbConfig
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbLayerState
 from vllm_ascend.distributed.eplb.placement import (
     ACTIVE_STATIC_CONTROLLER,
-    ACTIVE_STATIC_LOAD,
     apply_static_rows_to_model,
     read_static_placement_snapshot,
     slice_static_role_rows,
@@ -37,23 +36,34 @@ class _FakeCpuGroup:
 
 
 class _FakeMoELayer(nn.Module):
-    def __init__(self) -> None:
+    def __init__(self, num_logical: int = 4, num_redundant: int = 2, ep_rank: int = 0, ep_size: int = 2) -> None:
         super().__init__()
+        num_phys = num_logical + num_redundant
         self.eplb_state = AscendEplbLayerState()
         self.router = AscendGroupedTopKRouter(
-            top_k=2, global_num_experts=6, num_expert_group=None, topk_group=None, eplb_state=self.eplb_state
+            top_k=2, global_num_experts=num_phys, num_expert_group=None, topk_group=None, eplb_state=self.eplb_state
         )
+        routed = AscendRoutedExperts.__new__(AscendRoutedExperts)
+        nn.Module.__init__(routed)
+        routed.moe_config = SimpleNamespace(
+            num_logical_experts=num_logical, num_experts=num_phys, ep_rank=ep_rank, ep_size=ep_size
+        )
+        routed.expert_map_manager = SimpleNamespace(map_global_to_local=lambda gid: 99 if gid == num_phys else -1)
+        self.routed_experts = routed
 
     def set_eplb_state(self, moe_layer_idx, expert_load_view, logical_to_physical_map, logical_replica_count) -> None:
         self.eplb_state.set_layer_state(moe_layer_idx, expert_load_view, logical_to_physical_map, logical_replica_count)
 
 
 class _FakeMoEModel(nn.Module):
-    def __init__(self, num_layers: int) -> None:
+    def __init__(self, num_layers: int, num_logical: int = 4, num_redundant: int = 2, ep_rank: int = 0) -> None:
         super().__init__()
-        self.moe_layers = nn.ModuleList([_FakeMoELayer() for _ in range(num_layers)])
-        self.num_routed_experts = self.num_logical_experts = 4
-        self.num_redundant_experts, self.num_physical_experts = 2, 6
+        self.moe_layers = nn.ModuleList(
+            [_FakeMoELayer(num_logical, num_redundant, ep_rank=ep_rank) for _ in range(num_layers)]
+        )
+        self.num_routed_experts = self.num_logical_experts = num_logical
+        self.num_redundant_experts = num_redundant
+        self.num_physical_experts = num_logical + num_redundant
 
 
 def _payload(*, with_draft: bool = True) -> dict:
@@ -68,9 +78,9 @@ def _payload(*, with_draft: bool = True) -> dict:
     }
     if with_draft:
         data["draft"] = {
-            "num_logical_experts": 4,
+            "num_logical_experts": 2,
             "num_redundant_experts": 2,
-            "physical_to_logical_map": [[2, 1, 0, 0, 3, 1]],
+            "physical_to_logical_map": [[1, 0, 0, 1]],
         }
     return data
 
@@ -81,14 +91,20 @@ def _make_controller(path: str, *, log_balancedness: bool = False) -> AscendEPLB
         enable_elastic_ep=False,
         num_ubatches=1,
         eplb_config=SimpleNamespace(
-            policy="stair", log_balancedness=log_balancedness, log_balancedness_interval=2, step_interval=10
+            policy="stair",
+            log_balancedness=log_balancedness,
+            log_balancedness_interval=2,
+            step_interval=10,
+            _vllm_ascend_eplb_auto_selected=True,
         ),
     )
-    return AscendEPLBController(
+    ctrl = AscendEPLBController(
         parallel_cfg,
         torch.device("cpu"),
         EplbConfig(mode="static", expert_placement_path=path, load_collection_phase="decode"),
     )
+    assert not hasattr(parallel_cfg.eplb_config, "_vllm_ascend_eplb_auto_selected")
+    return ctrl
 
 
 def test_static_snapshot_and_routed_experts(tmp_path):
@@ -101,9 +117,13 @@ def test_static_snapshot_and_routed_experts(tmp_path):
         patch("torch.distributed.broadcast_object_list"),
     ):
         snap = read_static_placement_snapshot(str(path), ep_group.cpu_group)
-        model = _FakeMoEModel(2)
+        model = _FakeMoEModel(2, ep_rank=1)
         rows = slice_static_role_rows(snap, "target", model, ep_group.cpu_group)
-        assert apply_static_rows_to_model(model, rows, 2, 1, torch.device("cpu")) == {0, 1, 2, 3}
+        apply_static_rows_to_model(model, rows, 2, 1, torch.device("cpu"), num_ubatches=2)
+        assert not hasattr(model.moe_layers[0], "_static_logical_to_local_slot")
+        assert len(model.moe_layers[0].eplb_state.num_unpadded_tokens_tensors) == 2
+        routed = model.moe_layers[0].routed_experts
+        assert [routed._map_global_expert_id_to_local_expert_id(i) for i in range(5)] == [0, 2, 1, -1, 99]
         for layer in model.moe_layers:
             layer.router._validate_eplb_state()
             assert layer.eplb_state.load_recording_enabled is False
@@ -112,14 +132,6 @@ def test_static_snapshot_and_routed_experts(tmp_path):
             read_static_placement_snapshot(str(tmp_path / "missing.json"), ep_group.cpu_group)
         with pytest.raises(ValueError, match="layer count mismatch"):
             slice_static_role_rows(snap, "target", _FakeMoEModel(1), ep_group.cpu_group)
-
-    routed = AscendRoutedExperts.__new__(AscendRoutedExperts)
-    nn.Module.__init__(routed)
-    routed.moe_config = SimpleNamespace(num_logical_experts=4, num_experts=6, ep_rank=1, ep_size=2)
-    emap = torch.tensor([-1, -1, -1, 0, 1, 2, 3], dtype=torch.int32)
-    routed.expert_map_manager = SimpleNamespace(map_global_to_local=lambda gid: int(emap[gid].item()))
-    routed._static_logical_to_local_slot = {0: 0, 2: 1, 1: 2}
-    assert [routed._map_global_expert_id_to_local_expert_id(i) for i in range(5)] == [0, 2, 1, -1, 3]
 
 
 def test_static_controller_modes_pp_and_log_balancedness(tmp_path):
@@ -158,17 +170,39 @@ def test_static_controller_modes_pp_and_log_balancedness(tmp_path):
     ):
         # 1. Default log_balancedness=False skips load recording completely
         ctrl = _make_controller(str(path), log_balancedness=False)
+        assert ctrl.eplb_policy is None
         ctrl.prepare_load()
         assert ctrl.state is None and ACTIVE_STATIC_CONTROLLER.get() is ctrl
-        target_m, draft_m = _FakeMoEModel(2), _FakeMoEModel(1)
+        target_m, draft_m = _FakeMoEModel(2), _FakeMoEModel(1, num_logical=2, num_redundant=2)
         ctrl.bind_model_for_static_load(target_m, vllm_cfg, target_cfg)
         ctrl.bind_model_for_static_load(draft_m, vllm_cfg, draft_cfg)
-        assert target_m.moe_layers[0]._static_logical_to_local_slot == {3: 0, 0: 1, 1: 2}
-        assert draft_m.moe_layers[0]._static_logical_to_local_slot == {2: 0, 1: 1, 0: 2}
+        assert target_m.moe_layers[0].routed_experts._static_logical_to_local_slot == {3: 0, 0: 1, 1: 2}
+        assert draft_m.moe_layers[0].routed_experts._static_logical_to_local_slot == {1: 0, 0: 1}
         assert ctrl.maybe_register_speculator(MagicMock(), spec_cfg, False) is False
         assert ctrl.maybe_register_model(target_m, target_cfg) is False
         ctrl.maybe_start_async_loop(False, load_dummy_weights=False)
-        assert ACTIVE_STATIC_CONTROLLER.get() is None and ACTIVE_STATIC_LOAD.get() is None
+        assert ACTIVE_STATIC_CONTROLLER.get() is None
+
+        # Standalone draft_vllm_config (speculative_config=None, runner_type="draft") honors target spec_config
+        target_only = tmp_path / "target_only.json"
+        target_only.write_text(json.dumps(_payload(with_draft=False)), encoding="utf-8")
+        kv_only_ctrl = _make_controller(str(target_only), log_balancedness=False)
+        kv_only_ctrl.prepare_load()
+        kv_only_vllm = SimpleNamespace(
+            load_config=vllm_cfg.load_config,
+            parallel_config=vllm_cfg.parallel_config,
+            speculative_config=SimpleNamespace(draft_model_config=draft_cfg, prefill_context_kv_only=True),
+        )
+        draft_only_vllm = SimpleNamespace(
+            load_config=vllm_cfg.load_config, parallel_config=vllm_cfg.parallel_config, speculative_config=None
+        )
+        kv_only_ctrl.bind_model_for_static_load(_FakeMoEModel(2), kv_only_vllm, target_cfg)
+        skipped_draft = _FakeMoEModel(1, num_logical=2, num_redundant=2)
+        kv_only_ctrl.bind_model_for_static_load(
+            skipped_draft, draft_only_vllm, SimpleNamespace(model="d", runner_type="draft")
+        )
+        assert not hasattr(skipped_draft.moe_layers[0].routed_experts, "_static_logical_to_local_slot")
+        kv_only_ctrl.maybe_start_async_loop(False, load_dummy_weights=False)
 
         # 2. PP=2 dense stage 0 + missing registered draft error + dummy load
         with (
@@ -185,18 +219,24 @@ def test_static_controller_modes_pp_and_log_balancedness(tmp_path):
             parallel_config=SimpleNamespace(enable_eplb=True),
             speculative_config=None,
         )
-        ctrl.prepare_load()
-        dummy_m = _FakeMoEModel(1)
-        ctrl.bind_model_for_static_load(dummy_m, dummy_cfg, target_cfg)
-        dummy_m.moe_layers[0].router._validate_eplb_state()
-        ctrl.maybe_start_async_loop(False, load_dummy_weights=True)
+        ep_group.rank_in_group = 1
+        try:
+            ctrl.prepare_load()
+            dummy_m = _FakeMoEModel(1, num_logical=6, num_redundant=2, ep_rank=1)
+            ctrl.bind_model_for_static_load(dummy_m, dummy_cfg, target_cfg)
+            assert dummy_m.moe_layers[0].routed_experts._static_logical_to_local_slot == {3: 0, 4: 1, 5: 2, 0: 3}
+            dummy_m.moe_layers[0].router._validate_eplb_state()
+            ctrl.maybe_start_async_loop(False, load_dummy_weights=True)
+        finally:
+            ep_group.rank_in_group = 0
 
-        # 3. log_balancedness=True records only on log_balancedness_interval=2 steps
+        # 3. log_balancedness=True records only on log_balancedness_interval=2 steps (heterogeneous target/draft)
         log_ctrl = _make_controller(str(path), log_balancedness=True)
         log_ctrl.prepare_load()
-        assert log_ctrl.state is not None and log_ctrl.state.static_mode is True
-        t_log, d_log = _FakeMoEModel(2), _FakeMoEModel(1)
+        assert log_ctrl.state is None
+        t_log, d_log = _FakeMoEModel(2), _FakeMoEModel(1, num_logical=2, num_redundant=2)
         log_ctrl.bind_model_for_static_load(t_log, vllm_cfg, target_cfg)
+        assert log_ctrl.state is not None and log_ctrl.state.static_mode is True
         log_ctrl.bind_model_for_static_load(d_log, vllm_cfg, draft_cfg)
         speculator = MagicMock()
         assert log_ctrl.maybe_register_speculator(speculator, spec_cfg, False) is True
@@ -205,6 +245,12 @@ def test_static_controller_modes_pp_and_log_balancedness(tmp_path):
         log_ctrl.maybe_start_async_loop(True, load_dummy_weights=False)
 
         zeros_topk = torch.zeros((2, 2), dtype=torch.int64)
+        with log_ctrl.suppress():
+            log_ctrl.prepare_forward(target_cfg, 8)
+            assert bool(log_ctrl.state.should_record_tensor.item()) is False
+            assert log_ctrl.state._should_record_value is False
+        assert bool(log_ctrl.state.should_record_tensor.item()) is False
+
         log_ctrl.set_batch_phase(batch_has_prefill=True)
         log_ctrl.prepare_forward(target_cfg, 8)
         assert bool(log_ctrl.state.should_record_tensor.item()) is True
@@ -212,10 +258,10 @@ def test_static_controller_modes_pp_and_log_balancedness(tmp_path):
             torch.tensor([6, 2, 4], dtype=torch.int32), 1, topk_ids=zeros_topk, num_source_tokens=2
         )
         d_log.moe_layers[0].eplb_state.record_load(
-            torch.tensor([3, 1, 2], dtype=torch.int32), 1, topk_ids=zeros_topk, num_source_tokens=2
+            torch.tensor([3, 1], dtype=torch.int32), 1, topk_ids=zeros_topk, num_source_tokens=2
         )
         log_ctrl.step()
-        assert mock_all_reduce.call_count == 1 and bool(log_ctrl.state.should_record_tensor.item()) is False
+        assert mock_all_reduce.call_count == 2 and bool(log_ctrl.state.should_record_tensor.item()) is False
 
         # Step 1 (1 % 2 != 0): skips recording, flushes step 0 balancedness log
         log_ctrl.prepare_forward(target_cfg, 8)
@@ -225,12 +271,18 @@ def test_static_controller_modes_pp_and_log_balancedness(tmp_path):
         )
         assert all(int(ms.expert_load_pass.sum().item()) == 0 for ms in log_ctrl.state.model_states.values())
         log_ctrl.step()
-        assert mock_all_reduce.call_count == 1
+        assert mock_all_reduce.call_count == 2
         logged = [call.args[0] % call.args[1:] for call in mock_log_info.call_args_list]
         assert any("for model t:" in m for m in logged) and any("for model d (draft):" in m for m in logged)
 
+        assert bool(log_ctrl.state.should_record_tensor.item()) is True
         with log_ctrl.suppress():
             assert bool(log_ctrl.state.should_record_tensor.item()) is False
+            log_ctrl.prepare_forward(target_cfg, 0)
+            assert bool(log_ctrl.state.should_record_tensor.item()) is False
+            assert log_ctrl.state._should_collect_local_load is False
+            assert log_ctrl.state._is_load_sampling_step is True
             log_ctrl.step()
+        assert bool(log_ctrl.state.should_record_tensor.item()) is True
         log_ctrl.step(is_dummy=True, is_profile=True)
         assert log_ctrl.state.expert_rearrangement_step == 2

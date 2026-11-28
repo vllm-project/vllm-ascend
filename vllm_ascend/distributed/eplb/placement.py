@@ -417,9 +417,6 @@ class PlacementExporter:
 
 
 ACTIVE_STATIC_CONTROLLER: ContextVar[Any | None] = ContextVar("vllm_ascend_static_eplb_controller", default=None)
-ACTIVE_STATIC_LOAD: ContextVar[tuple[bool, set[int] | None] | None] = ContextVar(
-    "vllm_ascend_static_eplb_load", default=None
-)
 
 
 def _bcast_rank0(value: Any, group: Any) -> Any:
@@ -427,6 +424,25 @@ def _bcast_rank0(value: Any, group: Any) -> Any:
     if group.size() > 1:
         dist.broadcast_object_list(box, src=dist.get_global_rank(group, 0), group=group)
     return box[0]
+
+
+def verify_static_draft_bound(
+    snapshot: dict[str, Any],
+    draft_bound: bool,
+    ep_group: Any,
+    pp_group: Any | None = None,
+) -> None:
+    if "draft" not in snapshot:
+        return
+    any_draft = draft_bound
+    if pp_group is not None and pp_group.size() > 1:
+        gathered: list[bool] | None = None
+        if ep_group.rank() == 0:
+            gathered = [False] * pp_group.size()
+            dist.all_gather_object(gathered, draft_bound, group=pp_group)
+        any_draft = any(_bcast_rank0(gathered, ep_group) or ())
+    if not any_draft:
+        raise ValueError("Static EPLB placement contains 'draft', but no EPLB draft model is registered")
 
 
 def read_static_placement_snapshot(
@@ -504,11 +520,12 @@ def apply_static_rows_to_model(
     ep_rank: int,
     device: torch.device,
     *,
+    num_ubatches: int = 1,
     log_state: Any | None = None,
     model_config: Any | None = None,
     model_name: str | None = None,
-) -> set[int] | None:
-    p2l_cpu = torch.tensor(rows, dtype=torch.long)
+) -> None:
+    p2l_cpu = torch.tensor(rows, dtype=torch.long, device="cpu")
     l2p_cpu, rep_cpu = _upstream_eplb_state.compute_logical_maps(p2l_cpu, moe_model.num_logical_experts)
     pad = (moe_model.num_redundant_experts + 1) - l2p_cpu.shape[-1]
     if pad < 0:
@@ -517,14 +534,21 @@ def apply_static_rows_to_model(
         l2p_cpu = torch.nn.functional.pad(l2p_cpu, (0, pad), value=-1)
     l2p = l2p_cpu.to(device=device, dtype=torch.long)
     rep = rep_cpu.to(device=device, dtype=torch.long)
-    load_buf = torch.zeros((len(rows), p2l_cpu.shape[1]), dtype=torch.int32, device=device)
+    num_phys = p2l_cpu.shape[1]
+    load_buf = (
+        torch.zeros((len(rows), num_phys), dtype=torch.int32, device=device)
+        if log_state is not None
+        else torch.zeros((1, num_phys), dtype=torch.int32, device=device).expand(len(rows), -1)
+    )
     record_off = torch.zeros((), dtype=torch.bool, device=device) if log_state is None else None
-    unpadded = [torch.zeros((), dtype=torch.int32, device=device)] if log_state is None else None
-    slots_per_rank = p2l_cpu.shape[1] // ep_size
+    unpadded = [torch.zeros((), dtype=torch.int32, device=device)] * max(1, num_ubatches) if log_state is None else None
+    slots_per_rank = num_phys // ep_size
     start = ep_rank * slots_per_rank
     for idx, (layer, row) in enumerate(zip(moe_model.moe_layers, rows)):
         slot_slice = row[start : start + slots_per_rank]
-        layer._static_logical_to_local_slot = {eid: slot for slot, eid in enumerate(slot_slice)}
+        getattr(layer, "routed_experts", layer)._static_logical_to_local_slot = {
+            eid: slot for slot, eid in enumerate(slot_slice)
+        }
         layer.set_eplb_state(idx, load_buf, l2p, rep)
         if log_state is None and layer.eplb_state is not None:
             layer.eplb_state.should_record_tensor = record_off
@@ -540,4 +564,3 @@ def apply_static_rows_to_model(
             rep,
             model_name=model_name,
         )
-    return {eid for row in rows for eid in row[start : start + slots_per_rank]} if ep_size > 1 else None

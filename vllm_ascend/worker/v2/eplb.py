@@ -4,7 +4,6 @@
 from typing import Any
 
 import torch
-import torch.distributed as dist
 import torch.nn as nn
 from vllm.distributed import get_ep_group
 from vllm.distributed.eplb import eplb_state as _eplb_state
@@ -25,14 +24,13 @@ from vllm_ascend.device.hardware_profile import MoECommPolicy, get_current_hardw
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState, _get_pp_topology
 from vllm_ascend.distributed.eplb.placement import (
     ACTIVE_STATIC_CONTROLLER,
-    ACTIVE_STATIC_LOAD,
-    _bcast_rank0,
     apply_static_rows_to_model,
     read_static_placement_snapshot,
     slice_static_role_rows,
+    verify_static_draft_bound,
 )
 from vllm_ascend.distributed.eplb.policy.factory import create_eplb_policy
-from vllm_ascend.patch.platform.patch_eplb import resolve_ascend_eplb_communicator
+from vllm_ascend.patch.platform.patch_eplb import _clear_auto_selected, resolve_ascend_eplb_communicator
 
 
 def is_eplb_load_collection_phase_matched(
@@ -68,51 +66,80 @@ class AscendEPLBController(EPLBController):
         self.mode = ascend_eplb_config.mode
         # The communicator choice needs one binding class on every EPLB rank,
         # so reach a group consensus before the policy or state is built.
-        stair_config = (
-            resolve_ascend_eplb_communicator(parallel_config, ascend_eplb_config)
-            if parallel_config.enable_eplb and self.mode != "static"
-            else ascend_eplb_config.stair_config
-        )
-        self.eplb_policy = create_eplb_policy(
-            parallel_config.eplb_config.policy,
-            stair_config,
+        if parallel_config.enable_eplb and self.mode != "static":
+            stair_config = resolve_ascend_eplb_communicator(parallel_config, ascend_eplb_config)
+        else:
+            if self.mode == "static":
+                _clear_auto_selected(parallel_config.eplb_config)
+            stair_config = ascend_eplb_config.stair_config
+        self.eplb_policy = (
+            None if self.mode == "static" else create_eplb_policy(parallel_config.eplb_config.policy, stair_config)
         )
         self._load_collection_phase_matched = True
-        self._static_log_balancedness = self.mode == "static" and bool(
-            getattr(parallel_config.eplb_config, "log_balancedness", False)
-        )
         self._snapshot: dict[str, Any] | None = None
+        self._spec_config: Any | None = None
         self._draft_bound = False
 
     def prepare_load(self) -> None:
         self.state = None
         self._has_registered_models = False
         self._snapshot = None
+        self._spec_config = None
         self._draft_bound = False
-        ACTIVE_STATIC_LOAD.set(None)
         ACTIVE_STATIC_CONTROLLER.set(self if self.parallel_config.enable_eplb and self.mode == "static" else None)
-        if self.parallel_config.enable_eplb:
-            if self.mode != "static":
-                self.state = AscendEplbState(self.parallel_config, self.device, self.eplb_policy)
-                if self.expert_placement_path is not None:
-                    self.state.enable_placement_export(self.expert_placement_path)
-            elif self._static_log_balancedness:
-                self.state = AscendEplbState(self.parallel_config, self.device)
-                self.state.static_mode = True
+        if self.parallel_config.enable_eplb and self.mode != "static":
+            self.state = AscendEplbState(self.parallel_config, self.device, self.eplb_policy)
+            if self.expert_placement_path is not None:
+                self.state.enable_placement_export(self.expert_placement_path)
+
+    def maybe_start_async_loop(
+        self,
+        eplb_models_added: bool,
+        load_dummy_weights: bool = False,
+    ) -> None:
+        ACTIVE_STATIC_CONTROLLER.set(None)
+        if self.mode == "static":
+            if not load_dummy_weights and self._snapshot is not None:
+                _, pp_size, pp_cpu_group = _get_pp_topology()
+                verify_static_draft_bound(
+                    self._snapshot,
+                    self._draft_bound,
+                    get_ep_group().cpu_group,
+                    pp_cpu_group if pp_size > 1 else None,
+                )
+                logger.info(
+                    "Ascend static EPLB placement loaded: target_layers=%d draft_layers=%d",
+                    len(self._snapshot["target"]["physical_to_logical_map"]),
+                    len(self._snapshot["draft"]["physical_to_logical_map"]) if "draft" in self._snapshot else 0,
+                )
+            self._snapshot = None
+            self._spec_config = None
+            return
+        if not load_dummy_weights and self.state is not None and self.expert_placement_path is not None:
+            self.state.setup_pp_placement_export()
+        super().maybe_start_async_loop(eplb_models_added, load_dummy_weights)
+
+    def set_batch_phase(self, batch_has_prefill: bool) -> None:
+        self._load_collection_phase_matched = is_eplb_load_collection_phase_matched(
+            self.load_collection_phase,
+            batch_has_prefill,
+        )
 
     def bind_model_for_static_load(self, model: nn.Module, vllm_config: Any, model_config: Any) -> None:
-        ACTIVE_STATIC_LOAD.set(None)
         if self.mode != "static" or not vllm_config.parallel_config.enable_eplb:
             return
-        moe_model = get_mixture_of_experts_model(model)
+        moe_model = get_mixture_of_experts_model(_unwrap_moe(model))
+        has_layers = moe_model is not None and bool(getattr(moe_model, "moe_layers", ()))
         ep_group = get_ep_group()
+        ubatches = int(getattr(self.parallel_config, "num_ubatches", 1) or 1)
         if getattr(vllm_config.load_config, "load_format", None) == "dummy":
-            self.state = None
-            if moe_model is not None and list(getattr(moe_model, "moe_layers", ())):
+            if has_layers:
+                assert moe_model is not None
                 initial = list(
                     _eplb_state.EplbState.build_initial_global_physical_to_logical_map(
                         moe_model.num_routed_experts,
                         moe_model.num_redundant_experts,
+                        ep_group.world_size,
                     )
                 )
                 apply_static_rows_to_model(
@@ -121,59 +148,58 @@ class AscendEPLBController(EPLBController):
                     ep_group.world_size,
                     ep_group.rank_in_group,
                     self.device,
+                    num_ubatches=ubatches,
                 )
             return
 
-        spec_config = getattr(vllm_config, "speculative_config", None)
-        is_draft = spec_config is not None and model_config is getattr(spec_config, "draft_model_config", None)
+        spec_config = getattr(vllm_config, "speculative_config", None) or self._spec_config
+        is_draft = (
+            spec_config is not None and model_config is getattr(spec_config, "draft_model_config", None)
+        ) or getattr(model_config, "runner_type", None) == "draft"
         if is_draft:
-            if getattr(spec_config, "prefill_context_kv_only", False) or not draft_model_supports_eplb(
-                spec_config, moe_model
+            if not has_layers or (
+                spec_config is not None
+                and (
+                    getattr(spec_config, "prefill_context_kv_only", False)
+                    or not draft_model_supports_eplb(spec_config, moe_model)
+                )
             ):
                 return
             if self._snapshot is None:
                 raise RuntimeError("Static EPLB draft model cannot load before the target snapshot")
             rows = slice_static_role_rows(self._snapshot, "draft", moe_model, ep_group.cpu_group)
-            local_ids = apply_static_rows_to_model(
-                moe_model,
-                rows,
-                ep_group.world_size,
-                ep_group.rank_in_group,
-                self.device,
-                log_state=self.state,
-                model_config=model_config,
-                model_name=eplb_draft_model_name(model_config),
-            )
-            if self.state is not None:
-                self._has_registered_models = True
+            model_name: str | None = eplb_draft_model_name(model_config)
             self._draft_bound = True
-            ACTIVE_STATIC_LOAD.set((True, local_ids))
-            return
-
-        assert self.expert_placement_path is not None
-        pp_rank, pp_size, pp_cpu_group = _get_pp_topology()
-        if pp_size > 1 and pp_cpu_group is None:
-            raise RuntimeError("PP CPU group is required for multi-stage static EPLB.")
-        pp_group = pp_cpu_group if pp_size > 1 else None
-        self._snapshot = read_static_placement_snapshot(
-            self.expert_placement_path, ep_group.cpu_group, pp_group, pp_rank
-        )
-        rows = slice_static_role_rows(self._snapshot, "target", moe_model, ep_group.cpu_group, pp_group, pp_rank)
+        else:
+            assert self.expert_placement_path is not None
+            self._spec_config = spec_config
+            pp_rank, pp_size, pp_cpu_group = _get_pp_topology()
+            if pp_size > 1 and pp_cpu_group is None:
+                raise RuntimeError("PP CPU group is required for multi-stage static EPLB.")
+            pp_group = pp_cpu_group if pp_size > 1 else None
+            self._snapshot = read_static_placement_snapshot(
+                self.expert_placement_path, ep_group.cpu_group, pp_group, pp_rank
+            )
+            rows = slice_static_role_rows(self._snapshot, "target", moe_model, ep_group.cpu_group, pp_group, pp_rank)
+            model_name = None
         if rows:
-            local_ids = apply_static_rows_to_model(
+            if getattr(self.parallel_config.eplb_config, "log_balancedness", False) and self.state is None:
+                self.state = AscendEplbState(self.parallel_config, self.device)
+            apply_static_rows_to_model(
                 moe_model,
                 rows,
                 ep_group.world_size,
                 ep_group.rank_in_group,
                 self.device,
+                num_ubatches=ubatches,
                 log_state=self.state,
                 model_config=model_config,
+                model_name=model_name,
             )
             if self.state is not None:
                 self._has_registered_models = True
-            ACTIVE_STATIC_LOAD.set((True, local_ids))
 
-    def maybe_register_model(self, model: nn.Module, model_config: Any, *args, **kwargs) -> bool:
+    def maybe_register_model(self, model: nn.Module, model_config: Any, *args: Any, **kwargs: Any) -> bool:
         if self.mode == "static":
             return bool(self.state is not None and self._has_registered_models)
         return super().maybe_register_model(model, model_config, *args, **kwargs)
@@ -202,44 +228,6 @@ class AscendEPLBController(EPLBController):
                 return False
         return super().maybe_register_speculator(speculator, speculative_config, load_dummy_weights)
 
-    def maybe_start_async_loop(
-        self,
-        eplb_models_added: bool,
-        load_dummy_weights: bool = False,
-    ) -> None:
-        ACTIVE_STATIC_CONTROLLER.set(None)
-        ACTIVE_STATIC_LOAD.set(None)
-        if self.mode == "static":
-            if load_dummy_weights or self._snapshot is None:
-                return
-            if "draft" in self._snapshot:
-                _, pp_size, pp_cpu_group = _get_pp_topology()
-                any_draft = self._draft_bound
-                if pp_size > 1 and pp_cpu_group is not None:
-                    ep_cpu_group = get_ep_group().cpu_group
-                    gathered: list[bool] | None = None
-                    if ep_cpu_group.rank() == 0:
-                        gathered = [False] * pp_cpu_group.size()
-                        dist.all_gather_object(gathered, self._draft_bound, group=pp_cpu_group)
-                    any_draft = any(_bcast_rank0(gathered, ep_cpu_group) or ())
-                if not any_draft:
-                    raise ValueError("Static EPLB placement contains 'draft', but no EPLB draft model is registered")
-            logger.info(
-                "Ascend static EPLB placement loaded: target_layers=%d draft_layers=%d",
-                len(self._snapshot["target"]["physical_to_logical_map"]),
-                len(self._snapshot["draft"]["physical_to_logical_map"]) if "draft" in self._snapshot else 0,
-            )
-            return
-        if not load_dummy_weights and self.state is not None and self.expert_placement_path is not None:
-            self.state.setup_pp_placement_export()
-        super().maybe_start_async_loop(eplb_models_added, load_dummy_weights)
-
-    def set_batch_phase(self, batch_has_prefill: bool) -> None:
-        self._load_collection_phase_matched = is_eplb_load_collection_phase_matched(
-            self.load_collection_phase,
-            batch_has_prefill,
-        )
-
     def prepare_forward(
         self,
         model_config: Any,
@@ -252,26 +240,30 @@ class AscendEPLBController(EPLBController):
         supports_allgather = get_current_hardware_profile().moe_comm_policy is MoECommPolicy.CAPACITY_AND_WORLD_SIZE
         if not state.uses_custom_load_stats or supports_allgather:
             state.prepare_forward(model_config, num_unpadded_tokens, ubatch_slices)
-            if not supports_allgather and self.expert_placement_path is None:
+            if not supports_allgather and self.mode != "static" and self.expert_placement_path is None:
                 return
         if supports_allgather:
-            state._uses_phase_filter = self.load_collection_phase != "all"
+            state._uses_phase_filter = self.mode != "static" and self.load_collection_phase != "all"
             if state.allgather_record_tensor is not None:
                 state.allgather_record_tensor.fill_(-1)
+        # AllGather needs source validity; other paths use operator counts.
         if state.should_record_tensor is not None:
             is_sampling = state._should_record_current_step(log_stats=self.parallel_config.eplb_config.log_balancedness)
             phase_matched = True if self.mode == "static" else self._load_collection_phase_matched
-            should_record = is_sampling and phase_matched
-            state.should_record_tensor.fill_(should_record)
-            state._should_record_value = should_record
+            should_record = not self.suppressed and is_sampling and phase_matched
+            if not self.suppressed:
+                state.should_record_tensor.fill_(should_record)
+                state._should_record_value = should_record
             state._is_load_sampling_step = is_sampling
             state._should_collect_local_load = should_record
             if should_record and not supports_allgather:
                 state._has_fresh_recorded_load = True
 
+    # The two supported upstream revisions intentionally expose different signatures.
     def setup_from_mapping(
         self,
         model_config: Any,
         expanded_physical_to_logical: torch.Tensor,
     ) -> None:
+        # Elastic EP reuses the live state and communicator on verified main.
         super().setup_from_mapping(model_config, expanded_physical_to_logical)
