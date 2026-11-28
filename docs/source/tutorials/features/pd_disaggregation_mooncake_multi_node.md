@@ -1447,6 +1447,8 @@ ais_bench --models vllm_api_stream_chat --datasets gsm8k_gen_0_shot_cot_str_perf
 
 ## FAQ
 
+For systematic fault demarcation across `MooncakeConnectorV1/V2`, `AscendStoreConnector`, `MultiConnector`, Mooncake TransferEngine, and CANN HIXL/ADXL (including timeout budgets, link failures, and performance profiling), see the [KV Cache Pool Troubleshooting Guide](../../user_guide/feature_guide/kv_cache_pool_troubleshooting.md).
+
 ### 1. Prefiller nodes need to warmup
 
 Since the computation of some NPU operators requires several rounds of warm-up to achieve best performance, we recommend preheating the service with some requests before conducting performance tests to achieve the best end-to-end throughput.

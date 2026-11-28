@@ -1650,6 +1650,8 @@ Values in `kv_connector_extra_config` take precedence over environment variables
 
 ## FAQ
 
+For end-to-end fault demarcation, error code lookup, performance bottleneck localization, and reproducible diagnostics across both `MemCache + MemFabric` and `Mooncake + HIXL` stacks (including PD disaggregation), see the [KV Cache Pool Troubleshooting Guide](kv_cache_pool_troubleshooting.md).
+
 For common environment, installation, and general parameter issues, see the [Public FAQ](../../faqs.md). This chapter only covers issues specific to this feature.
 
 Public FAQ references:
