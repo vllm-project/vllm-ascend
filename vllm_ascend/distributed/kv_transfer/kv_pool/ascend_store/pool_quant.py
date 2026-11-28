@@ -11,7 +11,7 @@ q8-prefixed keys so bf16 and q8 objects are disjoint. A format mismatch
 (asymmetric enable across builds, toggle without a pool flush) then
 degrades to a benign miss + recompute instead of interpreting int8
 bytes as bf16. Every backend interaction on token-database keys (put /
-get / exists) must go through pool_quant_key().
+get / exists) must go through q8_key()/q8_keys().
 """
 
 import torch
@@ -34,19 +34,14 @@ def is_q8_key(key: str) -> bool:
     return key.startswith(Q8_PREFIX)
 
 
-def pool_quant_key(key: str) -> str:
-    """Return the key under which the pool object is stored for ``key``."""
-    if envs.VLLM_ASCEND_KV_POOL_QUANT:
-        return q8_key(key)
-    return key
-
-
 def q8_keys(keys):
     """Prefix every key when PoolQuant is enabled (one env read per call).
 
     Use this for whole-key-list backend interactions (exists/lookups) that
     run outside the bridge; inside the bridge the gate is already known
-    true, so ``q8_key`` is used directly.
+    true, so ``q8_key`` is used directly. When disabled, the input list is
+    returned as-is: callers must treat it as read-only (no mutation), and
+    must not rely on it being a fresh copy.
     """
     if envs.VLLM_ASCEND_KV_POOL_QUANT:
         return [q8_key(k) for k in keys]

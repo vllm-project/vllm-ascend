@@ -15,7 +15,7 @@ import pytest
 import torch
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import pool_quant_bridge as bridge_mod
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_quant import PoolQuant, pool_quant_key, q8_keys
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_quant import PoolQuant, q8_key, q8_keys
 
 
 class _FakeNpu:
@@ -228,13 +228,14 @@ def test_disabled_state_is_native(init_state):
 
 def test_prefix_gating(monkeypatch):
     monkeypatch.setenv("VLLM_ASCEND_KV_POOL_QUANT", "1")
-    assert pool_quant_key("abc") == "q8:abc"
-    assert pool_quant_key("q8:abc") == "q8:abc"  # idempotent
+    assert q8_key("abc") == "q8:abc"
+    assert q8_key("q8:abc") == "q8:abc"  # idempotent
+    assert q8_keys(["abc"]) == ["q8:abc"]
     monkeypatch.delenv("VLLM_ASCEND_KV_POOL_QUANT")
-    assert pool_quant_key("abc") == "abc"
+    assert q8_keys(["abc"]) == ["abc"]
     with pytest.raises(ValueError):
         monkeypatch.setenv("VLLM_ASCEND_KV_POOL_QUANT", "2")
-        pool_quant_key("abc")
+        q8_keys(["abc"])
 
 
 def test_exists_namespace_and_q8_keys_helper(init_state, monkeypatch):
@@ -258,10 +259,14 @@ def test_exists_namespace_and_q8_keys_helper(init_state, monkeypatch):
 
 def test_init_gate_unsupported_modes(monkeypatch):
     """load_async/layerwise/tp_mismatch drive raw-key native paths: quant
-    must refuse to enable instead of silently missing on every lookup."""
-    monkeypatch.setenv("VLLM_ASCEND_KV_POOL_QUANT", "1")
+    must refuse to enable instead of silently missing on every lookup.
+    The enable check comes first, so unsupported modes with quantization
+    off take the silent skip (no spurious warning)."""
     monkeypatch.setattr(bridge_mod, "PoolQuant", lambda nbytes: PoolQuant(nbytes, device="cpu"))
     tensors = [torch.zeros(16, 512, dtype=torch.bfloat16)]
+    monkeypatch.delenv("VLLM_ASCEND_KV_POOL_QUANT", raising=False)
+    assert bridge_mod.init_from_pool_worker(tensors, 8, load_async=True) is False  # silent skip path
+    monkeypatch.setenv("VLLM_ASCEND_KV_POOL_QUANT", "1")
     for kwargs in ({"load_async": True}, {"layerwise": True}, {"tp_mismatch": True}):
         assert bridge_mod.init_from_pool_worker(tensors, 8, **kwargs) is False
         assert bridge_mod.try_bridge(FakeStore()) is None

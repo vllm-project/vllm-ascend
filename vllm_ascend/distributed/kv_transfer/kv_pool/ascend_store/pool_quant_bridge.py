@@ -88,9 +88,14 @@ def init_from_pool_worker(
     Only the synchronous flat path is supported: ``load_async``, layerwise
     and tp_mismatch modes drive raw-key native put/get paths that would
     never see the q8-prefixed objects, so quantization refuses to enable
-    when any of them is on (N1 gate; silent 100%-miss otherwise).
+    when any of them is on (N1 gate; silent 100%-miss otherwise). The
+    enable check comes first: with quantization off there is nothing to
+    guard, so unsupported modes must not emit a spurious warning.
     """
     global _BRIDGE
+    if not pool_quant_enabled():
+        logger.debug("pool_quant[init]: SKIP (VLLM_ASCEND_KV_POOL_QUANT not enabled in this process)")
+        return False
     if load_async or layerwise or tp_mismatch:
         logger.warning(
             "pool_quant[init]: SKIP (VLLM_ASCEND_KV_POOL_QUANT supports only the synchronous "
@@ -99,9 +104,6 @@ def init_from_pool_worker(
             layerwise,
             tp_mismatch,
         )
-        return False
-    if not pool_quant_enabled():
-        logger.debug("pool_quant[init]: SKIP (VLLM_ASCEND_KV_POOL_QUANT not enabled in this process)")
         return False
     _state["tensors"] = list(flat_tensors)
     _state["tokens_per_block"] = int(tokens_per_block)
