@@ -575,6 +575,9 @@ def gather_lm_head_outputs(
     return output
 
 
+_MAX_EXACT_FP32_TOKEN_ID = 1 << 24
+
+
 class AscendLogitsProcessor(LogitsProcessor):
     """
     Register LogitsProcessor as a custom op for Ascend.
@@ -583,7 +586,7 @@ class AscendLogitsProcessor(LogitsProcessor):
 
     def _apply_head(
         self,
-        lm_head: AscendParallelLMHead,
+        lm_head: VocabParallelEmbedding,
         hidden_states: torch.Tensor,
         embedding_bias: torch.Tensor | None,
     ) -> torch.Tensor:
@@ -659,3 +662,111 @@ class AscendLogitsProcessor(LogitsProcessor):
             logits = logits[..., : self.org_vocab_size]
 
         return logits
+
+    def _gather_top_k_candidates(
+        self,
+        values: torch.Tensor,
+        ids: torch.Tensor,
+        lm_head: VocabParallelEmbedding,
+        k: int,
+        parallel_mode: VocabParallelMode,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Collect local TopK candidates across vocabulary shards and select global TopK."""
+        output_gather_group = getattr(lm_head, "output_gather_group", None)
+        num_embeddings_padded = getattr(lm_head, "num_embeddings_padded", None)
+        # Interleave scores and IDs into one FP32 collective when FP32 preserves both.
+        # Larger vocabularies and FP64 scores retain their own dtype in separate collectives.
+        packed = (
+            values.dtype in (torch.float16, torch.bfloat16, torch.float32)
+            and num_embeddings_padded is not None
+            and num_embeddings_padded <= _MAX_EXACT_FP32_TOKEN_ID
+        )
+        if packed:
+            score_dtype = values.dtype
+            pairs = torch.stack((values.float(), ids.float()), dim=-1)
+            pairs = gather_lm_head_outputs(pairs, parallel_mode, output_gather_group)
+            values = pairs[..., 0].to(score_dtype)
+            ids = pairs[..., 1].to(torch.int64)
+        else:
+            values = gather_lm_head_outputs(values, parallel_mode, output_gather_group)
+            ids = gather_lm_head_outputs(ids, parallel_mode, output_gather_group)
+        if values.shape[-1] > k:
+            values, selected = torch.topk(values, k, dim=-1)
+            ids = ids.gather(-1, selected)
+        return values, ids
+
+    def get_top_k_tokens(
+        self,
+        lm_head: VocabParallelEmbedding,
+        hidden_states: torch.Tensor,
+        k: int,
+        embedding_bias: torch.Tensor | None = None,
+        *,
+        return_log_probs: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Vocab-parallel top-k across TP, PCP x TP, and fine-grained LM-head layouts."""
+        parallel_mode = getattr(lm_head, "parallel_mode", None)
+        if parallel_mode is None:
+            parallel_mode = VocabParallelMode.STANDARD
+        if parallel_mode is VocabParallelMode.REPLICATED or (
+            parallel_mode is VocabParallelMode.STANDARD and lm_head.tp_size <= 1
+        ):
+            return super().get_top_k_tokens(
+                lm_head,
+                hidden_states,
+                k,
+                embedding_bias,
+                return_log_probs=return_log_probs,
+            )
+        if parallel_mode not in (
+            VocabParallelMode.STANDARD,
+            VocabParallelMode.PCP_X_TP,
+            VocabParallelMode.FINE_GRAINED,
+        ):
+            raise ValueError(f"Unsupported vocabulary parallel mode: {parallel_mode!r}")
+
+        if self.scale <= 0.0 and self.scale != 1.0:
+            raise ValueError(
+                "The local top-k reduction optimization is not supported for non-positive logit scaling factors."
+            )
+
+        leading_shape = hidden_states.shape[:-1]
+        if hidden_states.ndim != 2:
+            hidden_states = hidden_states.reshape(-1, hidden_states.shape[-1])
+
+        if parallel_mode is VocabParallelMode.FINE_GRAINED:
+            hidden_states = gather_lm_head_hidden_states(hidden_states)
+
+        logits = self._apply_head(lm_head, hidden_states, embedding_bias)
+        if return_log_probs:
+            if self.soft_cap is not None:
+                logits = torch.tanh(logits / self.soft_cap) * self.soft_cap
+            if self.scale != 1.0:
+                logits = logits * self.scale
+
+        self._mask_outside_vocab(logits, lm_head)
+
+        if return_log_probs:
+            log_partition = torch.logsumexp(logits.float(), dim=-1, keepdim=True)
+            log_partition = gather_lm_head_outputs(
+                log_partition, parallel_mode, getattr(lm_head, "output_gather_group", None)
+            )
+            if log_partition.shape[-1] > 1:
+                log_partition = torch.logsumexp(log_partition, dim=-1, keepdim=True)
+
+        values, ids = torch.topk(logits, k, dim=-1)
+        ids = ids.to(torch.int64) + lm_head.shard_indices.org_vocab_start_index
+        values, ids = self._gather_top_k_candidates(values, ids, lm_head, k, parallel_mode)
+
+        values = values.float()
+        if return_log_probs:
+            values = values - log_partition
+        else:
+            if self.scale != 1.0:
+                values = values * self.scale
+            if self.soft_cap is not None:
+                values = torch.tanh(values / self.soft_cap) * self.soft_cap
+        if len(leading_shape) != 1:
+            ids = ids.reshape(*leading_shape, k)
+            values = values.reshape(*leading_shape, k)
+        return ids, values
