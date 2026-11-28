@@ -1,0 +1,9 @@
+pr: 23718
+entries:
+  - category: bugfix
+    text: >-
+      Unified DFlash2 candidate TopK selection onto
+      `AscendLogitsProcessor.get_top_k_tokens` across vocabulary-parallel
+      layouts and added load-time `target_vocab_size <= draft_vocab_size`
+      validation in `DFlash2Qwen3Model` to prevent out-of-bounds target anchor
+      and candidate lookups in `CandidateSelector`.
