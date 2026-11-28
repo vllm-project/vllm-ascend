@@ -914,22 +914,23 @@ class NPUWorker(GPUWorker):
         layout = self.vllm_config.cache_config.get_resolved_kv_cache_layout()
         shares_attention_pool = False
         # V2 is the only model runner; its KV-cache helpers apply unconditionally.
-        from vllm_ascend.worker.v2.attn_utils import can_share_full_and_sliding_kv_cache
+        from vllm_ascend.worker.v2.attn_utils import (
+            can_share_full_and_sliding_kv_cache,
+            can_use_block_outermost_allocator,
+        )
 
         shares_attention_pool = can_share_full_and_sliding_kv_cache(self.vllm_config, per_layer_specs)
+        shares_block_outermost_pool = can_use_block_outermost_allocator(self.vllm_config, kv_cache_groups, layout)
         # TODO: The Step-3.5/3.7 models will be sunset in the future. Once they
         # are, remove this is_step_model exemption: this line and the
         # `or is_step_model` budget gate below.
         is_step_model = self.model_config.hf_text_config.model_type in (
             "step3p5",
             "step3p7",
-            "step5",
-            "step5_vl",
-            "step5_mtp",
         )
         if (
             has_attention
-            and (has_mamba or is_step_model or shares_attention_pool)
+            and (has_mamba or is_step_model or shares_attention_pool or shares_block_outermost_pool)
             and layout.is_block_compact
             and getattr(model_runner, "supports_standardized_shared_kv_backing", False)
             and not getattr(model_runner, "use_sparse", False)

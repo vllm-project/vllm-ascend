@@ -57,6 +57,9 @@ class AscendFlashAttentionBackend(AttentionBackend):
     supported_dtypes = [torch.float16, torch.bfloat16]
     # FA3 reads FP16/BF16 KV caches on both target and draft models. C8 is unsupported.
     supported_kv_cache_dtypes = ["auto", "float16", "bfloat16"]
+    # Verified on A5: flash_attn_npu_3 consumes page-internal [K_block | V_block]
+    # NHD views over a BLNHC shared backing zero-copy.
+    supports_blnhc_kv_cache: bool = True
 
     @staticmethod
     def get_name() -> str:

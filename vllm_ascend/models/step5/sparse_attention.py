@@ -28,12 +28,13 @@ or relies on cross-step event ordering.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, ClassVar
 
 import torch
 from vllm.config import VllmConfig
 from vllm.forward_context import get_forward_context
+from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
@@ -45,6 +46,7 @@ from vllm.v1.attention.backend import (
 )
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 from vllm_ascend.models.step5.ops.generic_block_sparse_attention import (
@@ -66,6 +68,9 @@ from vllm_ascend.ops.triton.step5.summary_update import (
 
 class AscendStep5DSABackend(AttentionBackend):
     accept_output_buffer: bool = True
+    # Verified on A5: GBSA and npu_scatter_pa_kv_cache consume page-internal
+    # [K_block | V_block] NHD views over a BLNHC shared backing zero-copy.
+    supports_blnhc_kv_cache: bool = True
 
     @staticmethod
     def get_name() -> str:
@@ -93,6 +98,19 @@ class AscendStep5DSABackend(AttentionBackend):
     @classmethod
     def is_sparse(cls) -> bool:
         return True
+
+    @classmethod
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+        # DSA layers pack their region summaries beside the KV inside each
+        # block, so the layer dim must sit inside the block dim.
+        return (KVCacheLayout.BLNHC,)
+
+    @classmethod
+    def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
+        # aclnnGenericBlockSparseAttention requires the dim0 block stride in
+        # elements to be a multiple of num_kv_heads * head_size.
+        alignment = spec.num_kv_heads * spec.head_size * get_dtype_size(spec.dtype)
+        return replace(spec, block_stride_alignment=alignment)
 
     @staticmethod
     def get_kv_cache_shape(
