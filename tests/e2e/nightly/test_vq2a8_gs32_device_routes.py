@@ -37,16 +37,16 @@ def route_runtime(request):
 
 @pytest.mark.parametrize("group_type", [0, 1])
 @pytest.mark.parametrize("dtype_name", ["int32", "int64"])
-def test_identity_metadata_graph_matches_general_route_oracle_with_holes(route_runtime, group_type, dtype_name):
+def test_identity_metadata_graph_matches_general_route_oracle_with_empty_experts(route_runtime, group_type, dtype_name):
     runtime, torch = route_runtime, route_runtime.torch
-    capacity, ids, slots = 129, [0, 2, 4], [0, -1, 1, -1, 2]
+    capacity, ids, slots = 129, list(range(5)), list(range(5))
     hidden = torch.zeros(capacity, 64, dtype=torch.bfloat16, device=runtime.device)
     expert_ids = torch.tensor(ids, dtype=torch.int64, device=runtime.device)
     logical_slots = torch.tensor(slots, dtype=torch.int64, device=runtime.device)
     groups = torch.zeros(5, dtype=getattr(torch, dtype_name), device=runtime.device)
 
     def forward():
-        return runtime.identity_metadata(hidden, groups, group_type, expert_ids, logical_slots, allow_padding=True)
+        return runtime.identity_metadata(hidden, groups, group_type, allow_padding=True)
 
     for _ in range(2):
         forward()
@@ -87,36 +87,6 @@ def test_identity_metadata_graph_matches_general_route_oracle_with_holes(route_r
             assert generic[1].cpu().tolist() == gather
             assert generic[2].cpu().tolist() == inverse
         assert addresses == tuple(value.data_ptr() for value in (counts, flags, summary))
-
-
-def test_identity_rejects_reordered_or_subset_inventory_and_recovers_on_device(route_runtime):
-    runtime, torch = route_runtime, route_runtime.torch
-    hidden = torch.zeros(8, 64, dtype=torch.bfloat16, device=runtime.device)
-    groups = torch.tensor([2, 0, 3], dtype=torch.int64, device=runtime.device)
-    experts = torch.tensor([0, 2], dtype=torch.int64, device=runtime.device)
-    slots = torch.tensor([0, -1, 1], dtype=torch.int64, device=runtime.device)
-    for ids, mapping, values, expected in (
-        ([2, 0], [1, -1, 0], [2, 0, 3], 0),
-        ([0, 2], [0, -1, 1], [2, 1, 2], 0),
-        ([0, 0], [0, -1, -1], [2, 0, 0], 0),
-        ([0, 2], [0, -1, 1], [2, 0, 3], 1),
-    ):
-        experts.copy_(torch.tensor(ids))
-        slots.copy_(torch.tensor(mapping))
-        groups.copy_(torch.tensor(values))
-        counts, flags, metadata = runtime.identity_metadata(hidden, groups, 1, experts, slots, allow_padding=True)
-        assert flags.cpu().tolist() == [expected]
-        if expected:
-            assert counts.cpu().tolist() == [2, 3] and metadata.cpu().tolist() == [5, 1]
-        else:
-            assert not counts.cpu().count_nonzero() and metadata.cpu().tolist() == [0, 0]
-    # A general subset is still valid, but its row permutation is not identity.
-    experts.copy_(torch.tensor([2, 0]))
-    slots.copy_(torch.tensor([1, -1, 0]))
-    groups.copy_(torch.tensor([2, 3, 1]))
-    generic = runtime.metadata(hidden, groups, 1, experts, slots, allow_padding=True, subset=True)
-    assert generic[3].cpu().tolist() == [1]
-    assert generic[1][:3].cpu().tolist() == [5, 0, 1]
 
 
 @pytest.mark.parametrize(
@@ -318,7 +288,8 @@ def test_prefill_restore_masks_poisoned_tails_and_rejects_invalid_live_rows(
 @pytest.mark.parametrize("experts", [128, 256])
 @pytest.mark.parametrize("pattern", ["balanced", "sparse", "skewed", "empty"])
 @pytest.mark.parametrize("group_type", [0, 1])
-def test_prefill_metadata_wide_banks_correctness_and_timing(route_runtime, experts, pattern, group_type):
+@pytest.mark.parametrize("identity", [False, True])
+def test_prefill_metadata_wide_banks_correctness_and_timing(route_runtime, experts, pattern, group_type, identity):
     """Measure warmed metadata work only; no projection, activation or weights."""
     from tests.support import vq2a8_generic_route_kernels as kernels
 
@@ -332,9 +303,9 @@ def test_prefill_metadata_wide_banks_correctness_and_timing(route_runtime, exper
             counts[index] = count
     elif pattern == "skewed":
         counts[experts // 2] = rows
-    inventory = list(reversed(range(experts)))
-    # All experts belong to this bank, in reverse physical order. Empty experts
-    # and uneven blocks exercise compact task lookup, including repeated ends.
+    inventory = list(range(experts)) if identity else list(reversed(range(experts)))
+    # Complete banks exercise production metadata; reversed banks exercise
+    # the test-only permutation reference, including empty/uneven expert tiles.
     host_group = torch.tensor(counts, dtype=torch.int64)
     if group_type == 0:
         host_group = host_group.cumsum(0)
@@ -347,9 +318,16 @@ def test_prefill_metadata_wide_banks_correctness_and_timing(route_runtime, exper
     )
 
     def run():
+        if identity:
+            return runtime.identity_metadata(hidden, group, group_type, allow_padding=True)
         return runtime.metadata(hidden, group, group_type, expert_ids, slots, allow_padding=True, subset=True)
 
     def check(actual):
+        if identity:
+            assert actual[0].cpu().tolist() == expected[0]
+            assert actual[1].cpu().tolist() == [1]
+            assert actual[2].cpu().tolist() == [sum(counts), 1]
+            return
         for result, reference in zip(actual[:3], expected[:3], strict=True):
             assert result.cpu().tolist() == reference
         assert actual[3].cpu().tolist() == [1]
@@ -382,13 +360,16 @@ def test_prefill_metadata_wide_banks_correctness_and_timing(route_runtime, exper
                 "rows": rows,
                 "live_rows": sum(counts),
                 "live_tiles": live_tiles,
+                "identity": identity,
                 "legacy_grid_programs": experts * capacity_tiles,
                 "compact_grid_upper_bound": capacity_tiles + experts - 1,
                 "npu_event_median_ms": statistics.median(samples),
                 "samples_ms": samples,
                 "synchronized_wall_median_ms": statistics.median(wall_samples),
                 "synchronized_wall_samples_ms": wall_samples,
-                "scope": "warm metadata allocation, validation and row mapping; no activation, native/GMM or transfers",
+                "scope": (
+                    "warm metadata allocation/validation; identity=False additionally includes test-only row mapping"
+                ),
             }
         ),
         flush=True,

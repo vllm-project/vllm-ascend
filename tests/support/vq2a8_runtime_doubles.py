@@ -76,23 +76,17 @@ class CpuRouter:
         hidden,
         groups,
         group_type,
-        experts,
-        logical_slots,
         *,
         allow_padding=False,
-        retained=None,
         allow_quantized=False,
     ):
         # Independent host-integer routing double, never a GPU performance model.
-        ids = experts.tolist()
-        assert ids == sorted(set(ids))
+        ids = list(range(groups.numel()))
         values = groups.as_subclass(torch.Tensor).tolist()
         counts = values if group_type == 1 else [end - start for end, start in zip(values, [0, *values[:-1]])]
         capacity = hidden.shape[0]
-        valid = all(0 <= count <= capacity for count in counts)
+        valid = all(0 <= value <= capacity for value in values) and all(count >= 0 for count in counts)
         valid &= sum(counts) <= capacity if allow_padding else sum(counts) == capacity
-        valid &= all(count == 0 or index in ids for index, count in enumerate(counts))
-        valid &= all(logical_slots[expert] == slot for slot, expert in enumerate(ids))
         physical = [counts[expert] for expert in ids] if valid else [0] * len(ids)
         result = (
             torch.tensor(physical, dtype=torch.int64),
@@ -100,9 +94,6 @@ class CpuRouter:
             torch.tensor([sum(physical), int(valid)], dtype=torch.int64),
         )
         self.metadata_calls.append(tuple(ids))
-        if retained is not None:
-            self.scratch_owners.append(result[2])
-            retained.extend(result)
         return result
 
     def prepare_metadata(

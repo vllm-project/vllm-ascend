@@ -24,8 +24,11 @@ REPO = Path(__file__).resolve().parents[3]
 
 
 @pytest.fixture
-def v2_quantization_runner(monkeypatch):
+def v2_quantization_runner(monkeypatch, modules):
     """Run MRV2 ownership code on real CPU tensors, without an NPU engine."""
+    modules.stub("vllm.distributed", get_tp_group=Mock())
+    modules.stub("vllm.v1.outputs", AsyncModelRunnerOutput=object)
+    modules.load("vllm_ascend.worker.v2.quantization_validity", "vllm_ascend/worker/v2/quantization_validity.py")
     state = NS(events=[], values=[True, True], skipped=set(), capturing=False, forward_error=None)
     owners = [NS(validity_buffer=torch.zeros((), dtype=torch.bool)) for _ in range(2)]
     layers = [NS(vq2a8_layer_index=index, vq2a8_weights=owner) for index, owner in enumerate(owners)]
@@ -50,6 +53,15 @@ def v2_quantization_runner(monkeypatch):
 
         def sample(self, *args):
             state.events.append("upstream_sample")
+
+        def sample_tokens(self, grammar_output):
+            if self.execute_model_state is None:
+                return None
+            forward = self.execute_model_state
+            self.execute_model_state = None
+            self.sample(forward.hidden_states, state.batch, grammar_output)
+            # Construct native output after sampling, including its copy event.
+            return state.output()
 
         def prepare_dummy_attn(self, batch, valid_state_slots=False):
             state.valid_state_slots = valid_state_slots
@@ -79,6 +91,9 @@ def v2_quantization_runner(monkeypatch):
     names = (
         "load_model",
         "_check_quantization_validity",
+        "_check_async_quantization_failure",
+        "sample_tokens",
+        "_restore_replicated_draft_target_states",
         "execute_model",
         "sample",
         "_gs32_prefill_warmup",
@@ -104,7 +119,9 @@ def v2_quantization_runner(monkeypatch):
         quant_config=NS(is_gs32=True, layers=[0, 1]),
         model_config=runner.model_config,
         compilation_config=NS(cudagraph_mode="FULL_DECODE_ONLY"),
+        parallel_config=NS(data_parallel_size=1, pipeline_parallel_size=1),
     )
+    runner.scheduler_config = NS(async_scheduling=False)
     runner.ascend_config = NS(scheduler_config=NS(profiling_chunk_config=None))
     runner.execute_model_state = None
     runner.is_last_pp_rank = True
@@ -178,9 +195,13 @@ def test_v2_gs32_generation_checks_after_logits_before_sampling_and_recovers(
     runner.model_state.finish_execution.assert_called_with(failed=False)
 
 
-@pytest.mark.parametrize("mode", ["dummy", "profile", "pp"])
-def test_v2_gs32_no_sampler_paths_check_before_return(v2_quantization_runner, mode):
+@pytest.mark.parametrize("mode", ["dummy", "profile", "pp", "dp"])
+def test_v2_gs32_sync_paths_reject_before_sampling(v2_quantization_runner, mode):
     h = v2_quantization_runner
+    if mode == "dp":
+        h.runner.vllm_config.parallel_config.data_parallel_size = 2
+        h.runner.load_model()
+        assert h.runner._async_quantization_validity is None
     h.state.values[1] = False
     h.runner.is_last_pp_rank = mode != "pp"
     with pytest.raises(RuntimeError, match="failed validity"):
@@ -189,6 +210,8 @@ def test_v2_gs32_no_sampler_paths_check_before_return(v2_quantization_runner, mo
             dummy_run=mode == "dummy",
             is_profile=mode == "profile",
         )
+        if mode == "dp":
+            h.runner.sample(torch.ones(1, 4), h.batch, None)
     assert h.runner.execute_model_state is None
     assert not h.runner._quantization_validity_pending
 

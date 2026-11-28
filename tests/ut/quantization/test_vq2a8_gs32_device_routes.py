@@ -4,6 +4,7 @@
 
 import ast
 import importlib
+import sys
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -77,7 +78,7 @@ def route_inputs():
     ],
 )
 def test_identity_register_arithmetic_matches_independent_generic_routes(group_type, counts):
-    experts, slots, capacity = [0, 2, 4], [0, -1, 1, -1, 2], 8
+    experts, slots, capacity = list(range(5)), list(range(5)), 8
     groups = counts if group_type == 1 else [sum(counts[: i + 1]) for i in range(len(counts))]
     # Construct overflowing prefixes as signed int64, as device cumsum would.
     groups = [(value + 2**63) % 2**64 - 2**63 for value in groups]
@@ -94,44 +95,21 @@ def test_identity_register_arithmetic_matches_independent_generic_routes(group_t
         assert gather == inverse == [*range(live_rows), *([-1] * (capacity - live_rows))]
 
 
-@pytest.mark.parametrize("experts,slots", [([2, 0], [1, -1, 0]), ([0, 0], [0, -1, -1]), ([0, 2], [1, -1, 0])])
-def test_identity_register_arithmetic_rejects_reorder_duplicate_or_noninverse_mapping(experts, slots):
-    actual = prefill_register_expressions([2, 0, 3], 1, experts, slots, 8, allow_padding=True, identity=True)
-    assert not bool(actual["valid"])
-    assert not actual["safe_counts"].count_nonzero()
-
-
-def test_identity_requires_all_live_experts_while_generic_subset_keeps_routing():
-    physical, gather, _, valid = route_reference([2, 3, 1], 1, [2, 0], [1, -1, 0], 8, allow_padding=True, subset=True)
-    assert valid and physical == [1, 2] and gather[:3] == [5, 0, 1]
-    actual = prefill_register_expressions([2, 3, 1], 1, [0, 2], [0, -1, 1], 8, allow_padding=True, identity=True)
-    assert not bool(actual["valid"])
-
-
 def test_identity_wrapper_forwards_only_compact_metadata(identity_routes, monkeypatch):
     hidden, groups, group_type, _, _ = route_inputs()
-    experts = tagged(torch.tensor([0, 2, 3], dtype=torch.int64))
-    slots = tagged(torch.tensor([0, -1, 1, 2], dtype=torch.int64))
-    retained = []
     result = object()
 
     def launch(*received, **options):
-        assert all(
-            actual is expected
-            for actual, expected in zip(received, (hidden, groups, group_type, experts, slots), strict=True)
-        )
-        assert options == {"allow_padding": True, "retained": retained}
+        assert all(actual is expected for actual, expected in zip(received, (hidden, groups, group_type), strict=True))
+        assert options == {"allow_padding": True}
         return result
 
-    monkeypatch.setattr(identity_routes, "prepare_identity_route_metadata", launch)
-    assert (
-        identity_routes.prepare_identity_metadata(
-            hidden, groups, group_type, experts, slots, allow_padding=True, retained=retained
-        )
-        is result
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.ops.triton.activation.vq2a8_gs32_routes",
+        SimpleNamespace(prepare_identity_metadata=launch),
     )
-    with pytest.raises(TypeError):
-        identity_routes.prepare_identity_metadata(hidden, groups, group_type, experts, slots, subset=True)
+    assert identity_routes.prepare_identity_metadata(hidden, groups, group_type, allow_padding=True) is result
 
 
 @pytest.fixture
@@ -152,14 +130,19 @@ def generic_route_kernel_source():
 def prefill_register_expressions(
     group, group_type, experts, slots, rows, *, allow_padding=False, subset=False, identity=False
 ):
-    """Evaluate production integer register arithmetic; this is not NPU execution."""
+    """Evaluate identity or test-only general arithmetic, without NPU execution."""
     source, _ = route_kernel_source()
     module = ast.parse(source.read_text(encoding="utf-8"))
+    kernel_source = source if identity else generic_route_kernel_source()
+    kernel_module = ast.parse(kernel_source.read_text(encoding="utf-8"))
     kernel = next(
-        node for node in module.body if isinstance(node, ast.FunctionDef) and node.name == "_prefill_metadata_kernel"
+        node
+        for node in kernel_module.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_prefill_metadata_kernel"
     )
+    generic_module = ast.parse(generic_route_kernel_source().read_text(encoding="utf-8"))
     gather = next(
-        node for node in module.body if isinstance(node, ast.FunctionDef) and node.name == "_gather_int64_exact"
+        node for node in generic_module.body if isinstance(node, ast.FunctionDef) and node.name == "_gather_int64_exact"
     )
     gather.decorator_list = []
     count_sum = next(
@@ -217,7 +200,6 @@ def prefill_register_expressions(
         "GROUP_TYPE": group_type,
         "ALLOW_PADDING": allow_padding,
         "SUBSET": subset,
-        "IDENTITY": identity,
         "previous_expert": torch.tensor([-1, *experts[:-1]] + [-1] * (expert_block - len(experts)), dtype=torch.int64),
         "raw": torch.tensor(group + [0] * (logical_block - len(group)), dtype=torch.int64),
         "previous": torch.tensor([0, *group[:-1]] + [0] * (logical_block - len(group)), dtype=torch.int64),
@@ -226,7 +208,7 @@ def prefill_register_expressions(
     }
     constants = [
         node
-        for node in module.body
+        for node in [*module.body, *generic_module.body]
         if isinstance(node, ast.Assign)
         and any(
             isinstance(target, ast.Name) and target.id in {"INT64_GATHER_BITS", "INT64_SUM_BITS"}
@@ -490,6 +472,10 @@ def evaluate_row_kernel(name, tensors, options, program_ids, *, source_path=None
             where=torch.where,
             abs=torch.abs,
             min=lambda value, axis: value.amin(dim=axis),
+            sum=lambda value, axis: value.sum(dim=axis),
+            static_range=range,
+            minimum=lambda value, bound: value.clamp_max(bound),
+            maximum=lambda value, bound: value.clamp_min(bound),
             int32=torch.int32,
             int64=torch.int64,
             float32=torch.float32,
@@ -497,9 +483,54 @@ def evaluate_row_kernel(name, tensors, options, program_ids, *, source_path=None
         ),
         "range": lambda *args: (torch.tensor(index, dtype=torch.int64) for index in range(*args)),
     }
-    exec(compile(ast.Module(body=[kernel], type_ignores=[]), str(source), "exec"), namespace)
+    dependencies = []
+    for node in module.body:
+        if isinstance(node, ast.Assign) and any(
+            getattr(target, "id", None) == "INT64_SUM_BITS" for target in node.targets
+        ):
+            dependencies.append(node)
+        elif isinstance(node, ast.FunctionDef) and node.name == "_sum_int64_counts":
+            node.decorator_list = []
+            dependencies.append(node)
+    exec(compile(ast.Module(body=[*dependencies, kernel], type_ignores=[]), str(source), "exec"), namespace)
     namespace[name](**{key: Pointer(key) for key in tensors}, **options)
     return accesses, writes
+
+
+@pytest.mark.parametrize("group_type", [0, 1])
+def test_complete_metadata_writes_counts_summary_and_recovers(group_type):
+    source, _ = route_kernel_source()
+    capacity, experts = 8, 3
+    tensors = {
+        "group_ptr": torch.empty(experts, dtype=torch.int32),
+        "counts_ptr": torch.full((experts,), 99, dtype=torch.int64),
+        "restore_metadata_ptr": torch.full((2,), 99, dtype=torch.int64),
+        "flags_ptr": torch.full((1,), 99, dtype=torch.int32),
+    }
+    cases = ([2, 0, 3], [8, 1, 0], [0, 0, 0], [0, 0, 8])
+    for counts in cases:
+        values = torch.tensor(counts, dtype=torch.int32)
+        tensors["group_ptr"].copy_(values.cumsum(0).to(values.dtype) if group_type == 0 else values)
+        valid = all(count >= 0 for count in counts) and sum(counts) <= capacity
+        accesses, writes = evaluate_row_kernel(
+            "_prefill_metadata_kernel",
+            tensors,
+            {
+                "ROWS": capacity,
+                "LOGICAL": experts,
+                "GROUP_TYPE": group_type,
+                "LOGICAL_BLOCK": 1 << (experts - 1).bit_length(),
+                "ALLOW_PADDING": True,
+            },
+            (0,),
+            source_path=source,
+        )
+        assert tensors["counts_ptr"].tolist() == (counts if valid else [0] * experts)
+        assert tensors["restore_metadata_ptr"].tolist() == ([sum(counts), 1] if valid else [0, 0])
+        assert tensors["flags_ptr"].tolist() == [int(valid)]
+        assert all(name == "group_ptr" for kind, name, _ in accesses if kind == "load")
+        for name in ("counts_ptr", "restore_metadata_ptr", "flags_ptr"):
+            assert bool((writes[name] == 1).all())
 
 
 @pytest.mark.parametrize("width", [3, 96, 4096, 4097])

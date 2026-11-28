@@ -72,7 +72,11 @@ def prepare_unchecked(hidden, *, source_rows=None, route_flags=None, route_metad
 
 
 def prepare_quantized(hidden, scales, *, route_flags, route_metadata):
-    """Validate and sanitize fused routing output without requantizing it."""
+    """Validate and sanitize live fused routing output without requantizing it.
+
+    Excluded data/scale rows remain unwritten. The native FFN must use the
+    matching safe counts; finish_full_ffn defines output padding and validity.
+    """
     for name, tensor in (
         ("hidden", hidden),
         ("scales", scales),

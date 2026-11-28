@@ -57,9 +57,12 @@ EXPERT_TOKEN_NUMS_TYPE_COUNT = 1
 
 
 def _get_expert_token_nums_type(token_dispatch_input: MoETokenDispatchInput) -> int:
-    # grouped_matmul_swiglu_quant_v2 consumes per-expert counts; existing
-    # MC2 grouped-matmul paths consume prefix sums.
-    if token_dispatch_input.quant.use_w4a8_per_channel_gmm_swiglu:
+    # GS32 and grouped_matmul_swiglu_quant_v2 consume per-expert counts;
+    # other MC2 grouped-matmul paths retain prefix sums.
+    if (
+        token_dispatch_input.quant.quant_type == QuantType.VQ2A8
+        or token_dispatch_input.quant.use_w4a8_per_channel_gmm_swiglu
+    ):
         return EXPERT_TOKEN_NUMS_TYPE_COUNT
     return EXPERT_TOKEN_NUMS_TYPE_CUMSUM
 

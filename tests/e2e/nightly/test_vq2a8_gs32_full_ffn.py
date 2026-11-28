@@ -87,6 +87,21 @@ def load_runtime(paths, layer_index, positions, *, execution="fused", placement=
     raw, spec, config = load_selected_layer(paths["model"], layer_index=layer_index, expert_positions=positions)
     if placement is not None:
         spec = localize_profile_layer(raw, spec, placement)
+    else:
+        # Isolated operator tests load selected payloads only. Treat them as a
+        # complete small bank; production/profile EP banks retain their IDs.
+        selected_ids = spec.expert_ids
+        raw.vq2a8_num_experts = len(selected_ids)
+        spec = SimpleNamespace(
+            **{
+                **vars(spec),
+                "expert_ids": tuple(range(len(selected_ids))),
+                "quant_types": {
+                    kind: {slot: values[expert] for slot, expert in enumerate(selected_ids)}
+                    for kind, values in spec.quant_types.items()
+                },
+            }
+        )
     oracle = OfficialFFNOracle(raw, spec, device) if with_oracle else None
     for name, value in vars(raw).copy().items():
         if isinstance(value, torch.Tensor):
@@ -314,7 +329,7 @@ def test_gs32_full_ffn_full_ep_inventory_profile(request, tmp_path):
     )
     torch, bank, spec = runtime.torch, runtime.bank, runtime.spec
     assert spec.expert_ids == placement["local_ids"]
-    assert len(bank.full_ffn_expert_ids) == len(placement["global_ids"])
+    assert tuple(bank.full_ffn_bank["expert_ids"]) == tuple(range(bank.num_experts))
     assert bank.num_experts == placement["num_local_experts"]
     bank.defer_validity = True
     generator = torch.Generator(device="cpu").manual_seed(950640)

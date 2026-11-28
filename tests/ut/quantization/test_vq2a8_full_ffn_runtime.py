@@ -145,13 +145,16 @@ def test_mc2_prequantized_input_reuses_the_grouped_ffn_without_requantizing(monk
     assert event is None and bank.validity_buffer
 
 
-def test_full_ffn_capture_retains_scratch_and_rejects_over_capacity(monkeypatch):
+def test_full_ffn_capture_retains_metadata_and_rejects_over_capacity(monkeypatch):
     bank, native, _ = make_bank(monkeypatch, capacity=8)
     bank.defer_validity = True
     native.capturing = True
     bank.apply(torch.ones(8, 64, dtype=torch.bfloat16), torch.tensor([2, 3, 3]), 1, 10.0)
     assert bank.full_ffn_graph_captures == 1
-    assert any(owner is bank.device_router.scratch_owners[0] for owner in bank.capture_owners[0])
+    # Counts, route flags and summary are returned buffers, not hidden scratch.
+    counts, flags, summary = bank.capture_owners[0][3:6]
+    assert counts.tolist() == [2, 3, 3]
+    assert flags.tolist() == [1] and summary.tolist() == [8, 1]
     with pytest.raises(RuntimeError, match="at most 8"):
         bank.apply(torch.ones(9, 64, dtype=torch.bfloat16), torch.tensor([3, 3, 3]), 1, 10.0)
     assert native.launches == 1
@@ -166,40 +169,29 @@ def test_full_ffn_does_not_hide_invalid_input_or_switch_to_staged(monkeypatch, f
         bank.apply(torch.ones(3, 64, dtype=torch.bfloat16), groups, 1, 9.0 if fault == "changed_limit" else 10.0)
 
 
-def test_empty_resident_bank_does_not_launch_and_still_validates_routes(monkeypatch):
-    bank, native, activation = make_bank(monkeypatch, "fused", experts=())
-    result, _ = bank.apply(torch.ones(8, 64, dtype=torch.bfloat16), torch.zeros(3, dtype=torch.int64), 1, 10.0)
-    assert not result.count_nonzero()
+def test_empty_input_does_not_launch_and_still_validates_routes(monkeypatch):
+    bank, native, activation = make_bank(monkeypatch, "fused")
+    hidden = torch.empty(0, 64, dtype=torch.bfloat16)
+    result, _ = bank.apply(hidden, torch.zeros(3, dtype=torch.int64), 1, 10.0)
+    assert result.shape == (0, 64)
     assert native.launches == activation.calls == 0
     with pytest.raises(ValueError, match="validity"):
-        bank.apply(torch.ones(8, 64, dtype=torch.bfloat16), torch.tensor([1, 0, 0]), 1, 10.0)
+        bank.apply(hidden, torch.tensor([1, 0, 0]), 1, 10.0)
 
 
-@pytest.mark.parametrize("group_type", [0, 1])
-def test_sparse_resident_inventory_preserves_order_and_rejects_nonresident_counts(monkeypatch, group_type):
-    bank, native, _ = make_bank(monkeypatch, "fused", experts=(0, 2), capacity=8)
-    hidden = torch.ones(8, 64, dtype=torch.bfloat16)
-    counts = torch.tensor([2, 0, 3])
-    groups = counts.cumsum(0) if group_type == 0 else counts
-    result, _ = bank.apply(hidden, groups, group_type, 10.0)
-    assert native.route_calls[-1] == [2, 3]
-    assert bool((result[:2] == 1).all()) and bool((result[2:5] == 2).all())
-    assert not result[5:].count_nonzero()
-    counts = torch.tensor([2, 1, 2])
-    groups = counts.cumsum(0) if group_type == 0 else counts
-    with pytest.raises(ValueError, match="validity"):
-        bank.apply(hidden, groups, group_type, 10.0)
-
-
-@pytest.mark.parametrize("experts", [(2, 0), (0, 0), (-1, 0), (0, 3)])
-def test_identity_runtime_rejects_noncanonical_inventory_before_launch(monkeypatch, experts):
-    with pytest.raises(ValueError, match="order|sorted unique"):
+@pytest.mark.parametrize(
+    "experts",
+    [(), (0, 2), (1, 2), (2, 0), (0, 0), (-1, 0), (0, 3)],
+    ids=["empty", "missing-middle", "missing-first", "reordered", "duplicate", "negative", "out-of-range"],
+)
+def test_runtime_rejects_incomplete_or_noncanonical_inventory_before_launch(monkeypatch, experts):
+    with pytest.raises(ValueError, match="order|every local expert"):
         make_bank(monkeypatch, experts=experts)
 
 
 @pytest.mark.parametrize("execution", ["fused", "full_graph"])
 def test_identity_padding_ignores_nonfinite_input_and_later_calls_preserve_returned_storage(monkeypatch, execution):
-    bank, native, _ = make_bank(monkeypatch, execution, experts=(0, 2), capacity=8)
+    bank, native, _ = make_bank(monkeypatch, execution, capacity=8)
     assert bank.ignores_dispatch_padding is True
     hidden = torch.full((8, 64), float("nan"), dtype=torch.bfloat16)
     hidden[:3] = 1
@@ -210,7 +202,7 @@ def test_identity_padding_ignores_nonfinite_input_and_later_calls_preserve_retur
     assert first.data_ptr() != second.data_ptr()
     torch.testing.assert_close(first, snapshot)
     assert not first[3:].count_nonzero()
-    assert bool((second == 2).all())
+    assert bool((second == 3).all())
     # The same NaN becomes invalid as soon as dynamic counts make it live.
     with pytest.raises(ValueError, match="validity"):
         bank.apply(hidden, torch.tensor([4, 0, 0]), 1, 10.0)
