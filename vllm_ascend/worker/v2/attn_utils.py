@@ -259,17 +259,6 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
             mamba_specs[layer_name] = spec
             continue
 
-        if isinstance(attn_module, MLAAttention) and vllm_config.attention_config.hisparse_config is not None:
-            # Keep Core's row-packed source spec and actual index-group ownership.
-            source_layout: dict[str, Any] = {}
-            if getattr(attn_module.impl, "enable_sparse_sfa_c8", False):
-                from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
-
-                source_layout.update(head_size=C8_ROW_BYTES, dtype=attn_module.impl.c8_cache_dtype)
-            kv_cache_spec[layer_name] = replace(
-                spec, is_index_group_leader=attn_module.hisparse_cache.runtime.is_group_leader, **source_layout
-            )
-            continue
         if isinstance(spec, AttentionSpec):
             # Match upstream customization, including kernel-block stride alignment.
             if vllm_version_is("0.34.0"):
@@ -334,25 +323,9 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
     kv_cache_spec.update(mamba_specs)
 
     if vllm_config.attention_config.hisparse_config is not None:
-        from vllm.v1.hisparse.binding import resolve_hisparse_specs
+        from vllm_ascend.hisparse.binding import resolve_ascend_hisparse_specs
 
-        from vllm_ascend.hisparse.binding import align_hisparse_indexer_specs
-
-        packed_row_bytes = None
-        if get_ascend_config().enable_sparse_sfa_c8:
-            from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
-
-            packed_row_bytes = C8_ROW_BYTES
-        if vllm_version_is("0.34.0"):
-            kv_cache_spec = resolve_hisparse_specs(vllm_config, kv_cache_spec, attn_layers)
-        else:
-            configs = resolve_hisparse_specs(
-                vllm_config,
-                {name: replace(configs[name], spec=spec) for name, spec in kv_cache_spec.items()},
-                attn_layers,
-            )
-            kv_cache_spec = {name: config.spec for name, config in configs.items()}
-        kv_cache_spec = align_hisparse_indexer_specs(kv_cache_spec, packed_row_bytes=packed_row_bytes)
+        return resolve_ascend_hisparse_specs(vllm_config, kv_cache_spec, attn_layers, configs=configs)
     return kv_cache_spec, configs
 
 
