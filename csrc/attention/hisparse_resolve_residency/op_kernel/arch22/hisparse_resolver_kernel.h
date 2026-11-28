@@ -24,7 +24,7 @@ constexpr int32_t kHit = int32_t(0x80000000U);
 constexpr int32_t kMiss = 0x40000000;
 constexpr int32_t kSlotMask = 0xFFFF;
 constexpr int32_t kTile = 256;
-constexpr int32_t kMaxResidentColumns = 1024;
+constexpr int32_t kMaxResidentColumns = 2048;
 
 
 template <typename T>
@@ -66,12 +66,15 @@ public:
         pipe.InitBuffer(keysBuffer, hashSize * sizeof(int32_t));
         pipe.InitBuffer(valuesBuffer, hashSize * sizeof(int32_t));
         pipe.InitBuffer(tagsBuffer, hot * sizeof(int32_t));
-        pipe.InitBuffer(orderBuffer, hot * sizeof(int32_t));
+        // Small configurations retain their original vector workspace. Large
+        // ones use int16 for the permutation and reuse it as vector scratch.
+        pipe.InitBuffer(orderBuffer, (hot >= 12288 ? ((hot + 15) / 16) * 8 : hot) * sizeof(int32_t));
         pipe.InitBuffer(ioBuffer, 2 * kTile * sizeof(int32_t));
         keys = keysBuffer.Get<int32_t>();
         values = valuesBuffer.Get<int32_t>();
         tags = tagsBuffer.Get<int32_t>();
         order = orderBuffer.Get<int32_t>();
+        order16 = orderBuffer.Get<int16_t>();
         io = ioBuffer.Get<int32_t>();
     }
 
@@ -194,7 +197,9 @@ public:
                     DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
         Sync<HardEvent::MTE2_S>();
         bool hasCold = false;
-        auto coldPages = tags[kMaxResidentColumns].ReinterpretCast<float>();
+        const int32_t coldBase = (cols + 7) / 8 * 8;
+        if (coldBase + cols > hot) return false;
+        auto coldPages = tags[coldBase].ReinterpretCast<float>();
         for (int32_t col = 0; col < cols; ++col) {
             int32_t hostPage = keys.GetValue(col), devicePage = values.GetValue(col);
             int64_t host = int64_t(hostPage) * 128;
@@ -462,7 +467,7 @@ public:
                     if (values.GetValue(h) > value) values.SetValue(h, value);
                 }
             }
-            order.SetValue(hit ? hits++ : hot - 1 - evictable++, slot);
+            order16.SetValue(hit ? hits++ : hot - 1 - evictable++, slot);
         }
         for (int32_t h = 0; h < hashSize; ++h) {
             if (keys.GetValue(h) >= 0 && values.GetValue(h) >= 0) ++misses;
@@ -479,7 +484,7 @@ public:
                 Translate(Read<int32_t>(logicalBase, int64_t(row) * logicalStride + col), host, device);
                 int32_t h = device < 0 && host >= 0 ? Lookup(host) : -1;
                 if (h >= 0 && values.GetValue(h) == position) {
-                    int32_t slot = order.GetValue(hot - 1 - rank);
+                    int32_t slot = order16.GetValue(hot - 1 - rank);
                     values.SetValue(h, kMiss | slot);
                     tags.SetValue(slot, host);
                     io.SetValue(buffered, host);
@@ -503,7 +508,7 @@ public:
                 int32_t p = base + i;
                 int32_t source = p < remaining ? hot - 1 - misses - p :
                     (p < remaining + misses ? hot - 1 - (p - remaining) : p - remaining - misses);
-                lruOut.SetValue(i, int16_t(order.GetValue(source)));
+                lruOut.SetValue(i, int16_t(order16.GetValue(source)));
             }
             Store(d.pointers[7], int64_t(state) * hot + base, lruOut, count);
         }
@@ -621,6 +626,7 @@ private:
     int32_t reqCol = -1, reqPage = 0, stCol = -1, stPage = 0, blkCol = -1, blkPage = 0;
     TBuf<TPosition::VECCALC> keysBuffer, valuesBuffer, tagsBuffer, orderBuffer, ioBuffer;
     LocalTensor<int32_t> keys, values, tags, order, io;
+    LocalTensor<int16_t> order16;
 };
 
 }  // namespace
