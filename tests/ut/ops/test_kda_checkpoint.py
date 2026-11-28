@@ -412,3 +412,66 @@ def test_prepare_chunk_indices_with_zero_length_segments() -> None:
     cu_empty = torch.tensor([0, 0, 0], dtype=torch.int32)
     idx_empty = prepare_chunk_indices(cu_empty, 64)
     assert idx_empty.dtype == torch.int32 and tuple(idx_empty.shape) == (0, 2)
+
+
+def test_npu_worker_propagates_cache_alignment_to_checkpoint_builder() -> None:
+    from vllm.config import CacheConfig
+    from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointBuilder
+    from vllm.v1.kv_cache_interface import KVCacheConfig
+
+    from vllm_ascend.worker import worker as worker_mod
+
+    if vllm_version_is("0.34.0"):
+        cache_cfg = CacheConfig(block_size=640, mamba_cache_mode="align", enable_prefix_caching=True)
+        spec = MambaSpec(
+            block_size=640,
+            shapes=((8, 3), (4, 128, 128)),
+            dtypes=(torch.bfloat16, torch.bfloat16),
+            mamba_cache_mode="align",
+            num_prefill_checkpoint_blocks=1,
+            prefill_checkpoint_alignment=64,
+        )
+    else:
+        cache_cfg = CacheConfig(block_size=640, enable_prefix_caching=True)
+        spec = MambaSpec(
+            block_size=640,
+            shapes=((8, 3), (4, 128, 128)),
+            dtypes=(torch.bfloat16, torch.bfloat16),
+        )
+    vllm_cfg: Any = SimpleNamespace(
+        cache_config=cache_cfg,
+        speculative_config=None,
+        kv_transfer_config=None,
+        model_config=SimpleNamespace(enable_sleep_mode=False),
+        num_hash_lookahead_tokens=0,
+    )
+    builder = (
+        MambaPrefillCheckpointBuilder(vllm_cfg, spec)
+        if vllm_version_is("0.34.0")
+        else MambaPrefillCheckpointBuilder(vllm_cfg, spec, checkpoint_alignment=64)
+    )
+    common_meta: Any = SimpleNamespace(
+        query_start_loc_cpu=torch.tensor([0, 1000], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 1000], dtype=torch.int32),
+        seq_lens_cpu_upper_bound=torch.tensor([1000], dtype=torch.int32),
+        block_table_tensor=torch.tensor([[7, 8]], dtype=torch.int32),
+    )
+    assert builder.build(common_meta, [0]) is None
+
+    worker = worker_mod.NPUWorker.__new__(worker_mod.NPUWorker)
+    worker.vllm_config = vllm_cfg
+    worker.cache_config = cache_cfg
+    worker.model_runner = MagicMock()
+    kv_cfg = KVCacheConfig(
+        num_blocks=16,
+        kv_cache_tensors=[],
+        kv_cache_groups=[],
+        hash_block_size=640,
+        cache_hit_alignment_tokens=640,
+    )
+    with patch.object(worker_mod, "ensure_kv_transfer_initialized"):
+        worker.initialize_from_config(kv_cfg)
+
+    assert cache_cfg.hash_block_size == 640 and cache_cfg.cache_hit_alignment_tokens == 640
+    ckpt = builder.build(common_meta, [0])
+    assert ckpt is not None and ckpt.offsets == [640] and ckpt.state_indices.tolist() == [7]
