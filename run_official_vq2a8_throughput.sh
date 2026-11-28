@@ -108,8 +108,7 @@ for CASE in "${CASES[@]}"; do
     esac
     SUFFIX=$((INPUT - PREFIX))
     for C in "${CONCURRENCY_LIST[@]}"; do
-        N=$((8 * C))
-        if ((N < 128)); then N=128; fi
+        N=$((4 * C))
         N=${NUM_PROMPTS:-$N}
         for ((REP=1; REP<=REPEATS; REP++)); do
             # 两种权重和 TP/DP 使用相同的负载种子。
