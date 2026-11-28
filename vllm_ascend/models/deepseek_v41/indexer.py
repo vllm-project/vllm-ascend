@@ -91,12 +91,14 @@ class DeepseekV41Indexer(nn.Module):
         )
         self.fused_prologue_qw = None
         shape = (config.hidden_size, config.q_lora_rank, self.n_heads, self.width, self.rope_width)
-        # The QW kernel is specialized for this Flash shape. Other shapes use the standard indexer projections.
+        # The QW kernel is specialized for this Flash shape and transposes
+        # wq_b/weights_proj into a QW-only layout at load time, bypassing LoRA.
         if (
             self.packed_cache_ops is not None
             and shape == _QW_FLASH_SHAPE
             and self.weights_proj.weight.dtype == torch.bfloat16
             and main_q_projection.can_share_mxfp8_input(self.wq_b, group_size=32)
+            and getattr(vllm_config, "lora_config", None) is None
         ):
             from ops.indexer_prologue_qw_vllm import indexer_prologue_qw  # type: ignore[import-not-found]
 
