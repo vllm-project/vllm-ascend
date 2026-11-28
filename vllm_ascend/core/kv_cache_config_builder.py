@@ -104,13 +104,6 @@ from vllm_ascend.models.qwen4_exp.cache_config import (
     get_qwen4_exp_pool_bytes_per_block,
     is_qsa_hisparse_enabled,
 )
-from vllm_ascend.models.step5.cache_config import (
-    get_step5_kv_cache_config_from_groups,
-    get_step5_kv_cache_groups,
-    get_step5_pool_bytes_per_block,
-    is_step5_groups,
-    is_step5_kv_cache_spec,
-)
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache as tq_cache
 from vllm_ascend.utils import vllm_version_is
 
@@ -276,9 +269,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             )
             return [legacy_group_view(group) for group in native]
 
-        if is_step5_kv_cache_spec(specs):
-            groups = get_step5_kv_cache_groups(vllm_config, specs, default_groups)
-        elif vllm_config.model_config.hf_config.model_type == "kimi_k31":
+        if vllm_config.model_config.hf_config.model_type == "kimi_k31":
             groups = paired_sfa_cache_groups(vllm_config, specs, layer_configs=configs)
         elif any(is_glm5_next_cache_spec(spec) for spec in specs.values()):
             groups = get_glm5_next_kv_cache_groups(vllm_config, specs)
@@ -333,8 +324,6 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                 config = paired_sfa_cache_config(vllm_config, legacy_groups, num_blocks)
             elif _get_glm5_next_cache_layout(legacy_groups) is not None:
                 config = get_glm5_next_kv_cache_config(vllm_config, legacy_groups, num_blocks)
-            elif is_step5_groups(legacy_groups):
-                config = get_step5_kv_cache_config_from_groups(vllm_config, legacy_groups, num_blocks)
             elif (pools := _get_native_replicated_draft_pools(kv_cache_groups)) is not None:
                 config = self._place_native_replicated_draft_pools(vllm_config, kv_cache_groups, pools, num_blocks)
             elif tq_cache.uses_turboquant_groups(legacy_groups) or _has_deepseek_v4_layout(legacy_groups):
@@ -392,8 +381,6 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         kv_cache_groups = [legacy_group_view(group) for group in kv_cache_groups]
         if vllm_config.model_config.hf_config.model_type == "kimi_k31":
             return paired_sfa_pool_bytes(kv_cache_groups)
-        if is_step5_groups(kv_cache_groups):
-            return get_step5_pool_bytes_per_block(kv_cache_groups)
         if (pools := _get_native_replicated_draft_pools(native_groups)) is not None:
             return sum(_upstream_pool_bytes_per_block(vllm_config, pool) for pool in pools)
         if is_deepseek_v41_cache(kv_cache_groups):
@@ -599,8 +586,6 @@ def get_ascend_kv_cache_config_from_groups(
         )
     elif vllm_config.model_config.hf_config.model_type == "kimi_k31":
         kv_cache_config = paired_sfa_cache_config(vllm_config, kv_cache_groups, num_blocks)
-    elif is_step5_groups(kv_cache_groups):
-        kv_cache_config = get_step5_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
     elif pools is not None:
         # Preserve #21345's independent-pool override and placement behavior;
         # this path is separate from the model-planner API migration.

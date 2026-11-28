@@ -1789,6 +1789,8 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
 
 class AscendQSABackend(UpstreamQSABackend):  # type: ignore[valid-type, misc]
     uses_qsa_page_major_kv_view = True
+    # QSA's composite slots require the model-owned planner even on BLNHC.
+    supports_block_outermost_views = False
 
     @staticmethod
     def get_name() -> str:
@@ -1908,6 +1910,8 @@ upstream_qsa.QSAIndexer = AscendQSAIndexer
 upstream_qsa.Qwen4ExpQSAImpl = AscendQSAImpl  # type: ignore[attr-defined]
 upstream_qsa.Qwen4ExpQSABackend = AscendQSABackend  # type: ignore[attr-defined]
 
+# The raw-key ring is a single tensor but belongs to QSA's composite slot.
+QSAIndexerBackend.supports_block_outermost_views = False  # type: ignore[attr-defined]
 QSAIndexerBackend.customize_spec = classmethod(_customize_qsa_indexer_spec)  # type: ignore[method-assign, assignment]
 
 

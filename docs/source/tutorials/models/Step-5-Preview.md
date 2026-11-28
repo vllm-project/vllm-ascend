@@ -159,6 +159,10 @@ pool. Set the model path as described in [Section 3.1](#31-model-weight), and
 use the values of the selected role script. Hardware-specific and role-specific
 values are not interchangeable between Prefill and Decode.
 
+Step-5-Preview selects the BLNHC KV cache layout automatically. Leave
+`VLLM_KV_CACHE_LAYOUT` unset on all nodes, or set it to `BLNHC` on both
+Prefill and Decode. An incompatible override prevents the engine from starting.
+
 ### 5.1 Multi-Node Co-located Deployment {: #51-multi-node-co-located-deployment }
 
 The validated co-located deployment uses two 950DT product nodes with eight devices

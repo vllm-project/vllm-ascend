@@ -990,9 +990,6 @@ class NPUWorker(GPUWorker):
         is_step_model = self.model_config.hf_text_config.model_type in (
             "step3p5",
             "step3p7",
-            "step5",
-            "step5_vl",
-            "step5_mtp",
         )
         # A backend declaration does not bypass the common runner guards;
         # sparse or compressed runners keep the existing per-layer budget calculation.

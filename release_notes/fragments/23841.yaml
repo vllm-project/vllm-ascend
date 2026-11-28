@@ -1,0 +1,9 @@
+pr: 23841
+entries:
+  - category: config
+    text: >-
+      Step-5-Preview now selects BLNHC automatically so compatible attention
+      layers can share one KV cache allocation. If you previously forced
+      another layout, unset `VLLM_KV_CACHE_LAYOUT` or set it to `BLNHC` on
+      all nodes before starting the engine.
+    model: Step-5-Preview

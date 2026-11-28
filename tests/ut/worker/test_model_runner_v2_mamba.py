@@ -1618,7 +1618,9 @@ def test_reshape_hybrid_dense_and_step5_summary_characterization(monkeypatch):
     assert v_sw.shape == (8, 128, 1, 1)
 
     # Step5 summary auxiliary cache takes its own tensor-view path without K/V split validation.
-    summary = FullAttentionSpec(block_size=128, num_kv_heads=1, head_size=16, dtype=torch.float8_e4m3fn)
+    summary = FullAttentionSpec(
+        block_size=128, num_kv_heads=1, head_size=256, head_size_v=0, dtype=torch.uint8, tokens_per_state=8
+    )
     step_config = SimpleNamespace(
         parallel_config=SimpleNamespace(decode_context_parallel_size=1, prefill_context_parallel_size=1),
         attention_config=AttentionConfig(indexer_kv_dtype="int8"),

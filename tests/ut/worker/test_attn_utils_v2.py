@@ -4019,7 +4019,7 @@ def test_combined_mla_cache_nonzero_offset_preserves_guards_and_slot_padding(dty
 STEP5_BLOCK = 128
 # 96 KiB main DSA page: 2 x 4 kv heads x 48 head_size x bf16 x 128 tokens.
 STEP5_MAIN_PAGE = 98304
-# 4 KiB FP8 sparse summary page: 2 x 1 head x 16 head_size x fp8 x 128.
+# One 256-byte sparse summary per eight tokens, 4 KiB per block.
 STEP5_SUMMARY_PAGE = 4096
 # The CSA tail-ring page mirrors the main class (96 KiB, capacity 96 rows):
 # 1 head x 384 head_size x bf16 x 128.
@@ -4038,7 +4038,9 @@ def _step5_main_spec() -> FullAttentionSpec:
 
 
 def _step5_summary_spec() -> FullAttentionSpec:
-    return FullAttentionSpec(block_size=STEP5_BLOCK, num_kv_heads=1, head_size=16, dtype=torch.float8_e4m3fn)
+    return FullAttentionSpec(
+        block_size=STEP5_BLOCK, num_kv_heads=1, head_size=256, head_size_v=0, dtype=torch.uint8, tokens_per_state=8
+    )
 
 
 def _step5_ring_spec() -> CircularBufferSpec:
@@ -4112,7 +4114,7 @@ def _step5_vllm_config(model_type: str) -> SimpleNamespace:
 
 def _step5_allocate(config, vllm_config, monkeypatch):
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: vllm_config)
-    backend = SimpleNamespace(full_cls_name=lambda: "step5-attn-test")
+    backend = SimpleNamespace(full_cls_name=lambda: "step5-attn-test", is_sparse=lambda: False)
     layers = {
         name: SimpleNamespace(get_attn_backend=lambda: backend, num_heads=1)
         for group in config.kv_cache_groups
@@ -4132,9 +4134,9 @@ def _step5_kv_cache_config(tensors, groups) -> KVCacheConfig:
 
 @pytest.mark.parametrize(
     "model_type",
-    ["step3p5", "step3p7", "step5", "step5_vl", "step5_mtp"],
+    ["step3p5", "step3p7"],
 )
-def test_step5_allocate_kv_cache_shares_step_backing_by_tensor_size(monkeypatch, model_type) -> None:
+def test_step3_allocate_kv_cache_shares_step_backing_by_tensor_size(monkeypatch, model_type) -> None:
     tensors, groups = _step5_tensors_and_groups()
     raw = _step5_allocate(_step5_kv_cache_config(tensors, groups), _step5_vllm_config(model_type), monkeypatch)
 
@@ -4162,7 +4164,7 @@ def test_step5_allocate_kv_cache_rejects_non_contiguous_step_views(monkeypatch) 
         offset=0,
     )
     with pytest.raises(ValueError, match="contiguous per-layer views"):
-        _step5_allocate(_step5_kv_cache_config(tensors, groups), _step5_vllm_config("step5"), monkeypatch)
+        _step5_allocate(_step5_kv_cache_config(tensors, groups), _step5_vllm_config("step3p5"), monkeypatch)
 
 
 def test_step5_allocate_kv_cache_rejects_step_view_beyond_backing(monkeypatch) -> None:
@@ -4175,7 +4177,7 @@ def test_step5_allocate_kv_cache_rejects_step_view_beyond_backing(monkeypatch) -
         offset=STEP5_SUMMARY_PAGE,
     )
     with pytest.raises(ValueError, match="exceeds the backing allocation"):
-        _step5_allocate(_step5_kv_cache_config(tensors, groups), _step5_vllm_config("step5"), monkeypatch)
+        _step5_allocate(_step5_kv_cache_config(tensors, groups), _step5_vllm_config("step3p5"), monkeypatch)
 
 
 def _step5_reshape(config, raw, monkeypatch):
@@ -4219,9 +4221,9 @@ def test_step5_reshape_aux_views_match_compute_layer_shape(monkeypatch) -> None:
     summary_shape = compute_layer_kv_cache_shape_bytes(_step5_summary_spec(), STEP5_NUM_BLOCKS)
     assert tuple(caches[STEP5_SUMMARY].shape) == (
         *summary_shape[:3],
-        summary_shape[3] // torch.float8_e4m3fn.itemsize,
+        summary_shape[3] // torch.uint8.itemsize,
     )
-    assert caches[STEP5_SUMMARY].dtype is torch.float8_e4m3fn
+    assert caches[STEP5_SUMMARY].dtype is torch.uint8
     assert caches[STEP5_SUMMARY].element_size() * caches[STEP5_SUMMARY].numel() == (
         STEP5_SUMMARY_PAGE * STEP5_NUM_BLOCKS
     )
