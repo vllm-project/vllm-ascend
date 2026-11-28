@@ -260,7 +260,11 @@ class ACLGraphWrapper:
         # When enable_enpu is on, model_runner orders update vs replay; skip here.
         # When FULL + EAGLE draft (merge path), replay does not need this barrier.
         is_draft_eagle = _EXTRA_CTX.is_draft_model and self.use_eagle
-        need_sync = self.runtime_mode == CUDAGraphMode.FULL and not is_draft_eagle
+        token_cut = vars(forward_context).get("moe_token_cut_graph_manager")
+        # Token-cut waits for the previous replay in finish(), enqueues inputs
+        # on the replay stream, and gates each task updated on the other stream.
+        managed_replay = token_cut is not None and token_cut.replay_inflight
+        need_sync = self.runtime_mode == CUDAGraphMode.FULL and not (is_draft_eagle or managed_replay)
         if not self.enable_enpu and need_sync:
             torch.npu.current_stream().synchronize()
         entry.aclgraph.replay()

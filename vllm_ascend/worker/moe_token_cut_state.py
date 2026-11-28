@@ -142,6 +142,7 @@ class MoETokenCutState:
         self._layer_inputs: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         self._pending_layer_idx: int | None = None
         self._global_deferred_mask: torch.Tensor | None = None
+        self._global_deferred_request_ids: tuple[str, ...] | None = None
         self._layer_deferred_masks: dict[int, torch.Tensor] = {}
         self._layer_routing_snapshots: dict[int, dict[str, tuple[torch.Tensor, torch.Tensor]]] = {}
         self._layer_attention_snapshots: dict[
@@ -204,6 +205,7 @@ class MoETokenCutState:
         self._layer_inputs.clear()
         self._pending_layer_idx = None
         self._global_deferred_mask = None
+        self._global_deferred_request_ids = None
         self._layer_deferred_masks.clear()
         self._layer_routing_snapshots.clear()
         self._layer_attention_snapshots.clear()
@@ -351,7 +353,11 @@ class MoETokenCutState:
         slot_mapping = getattr(metadata, "slot_mapping", None)
         seq_lens = getattr(metadata, "seq_lens", None)
         block_tables = getattr(metadata, "block_tables", None)
-        if not all(isinstance(value, torch.Tensor) for value in (slot_mapping, seq_lens, block_tables)):
+        if (
+            not isinstance(slot_mapping, torch.Tensor)
+            or not isinstance(seq_lens, torch.Tensor)
+            or not isinstance(block_tables, torch.Tensor)
+        ):
             raise RuntimeError("MoE token-cut requires slot_mapping, seq_lens, and block_tables")
         if self.native_rebatch:
             # v0.27 eager FIA keeps lengths on CPU. Native rebatch consumes
@@ -365,6 +371,15 @@ class MoETokenCutState:
         for current_row, request_id in enumerate(self._current_request_ids):
             checkpoint = self._resume_checkpoints.get(request_id)
             if self.native_rebatch and request_id in self._restored_request_ids and checkpoint is not None:
+                if (
+                    checkpoint.slot_mapping is None
+                    or checkpoint.seq_len is None
+                    or checkpoint.block_table is None
+                    or checkpoint.seq_len_cpu is None
+                ):
+                    raise RuntimeError(
+                        f"MoE token-cut checkpoint for request {request_id!r} is missing attention metadata"
+                    )
                 snapshots[request_id] = (
                     checkpoint.slot_mapping,
                     checkpoint.seq_len,
@@ -767,6 +782,8 @@ class MoETokenCutState:
         else:
             # Fresh rows are routed later in layer.mlp. Cached rows receive
             # their saved routes from the native restore output.
+            if store is None:
+                raise RuntimeError("native rebatch requires an initialized store for unrouted rows")
             ids = store.rows.topk_ids.new_zeros((n, store.rows.topk_ids.shape[1]))
             weights = store.rows.topk_weights.new_zeros(ids.shape)
         if request_ids:
@@ -774,6 +791,8 @@ class MoETokenCutState:
             seq_lens = torch.stack([attention[rid][1] for rid in request_ids])
             tables = torch.stack([attention[rid][2] for rid in request_ids])
         else:
+            if store is None:
+                raise RuntimeError("native rebatch requires an initialized store for empty rows")
             slots = store.rows.slots[:0]
             seq_lens = store.rows.seq_lens[:0]
             tables = store.rows.block_tables[:0]
@@ -809,7 +828,12 @@ class MoETokenCutState:
         store = self._native_rebatch_stores[layer_idx]
         old_ids = self._current_request_ids
         rows = self._native_rows(layer_idx, hidden_states, residuals, positions, routing=False)
-        cpu_lengths = {rid: self._resume_checkpoints[rid].seq_len_cpu for rid in resume_ids}
+        cpu_lengths: dict[str, int] = {}
+        for rid in resume_ids:
+            seq_len_cpu = self._resume_checkpoints[rid].seq_len_cpu
+            if seq_len_cpu is None:
+                raise RuntimeError(f"MoE token-cut checkpoint for request {rid!r} is missing CPU sequence length")
+            cpu_lengths[rid] = seq_len_cpu
         output = store.restore(old_ids, rows, tuple(resume_ids))
         # The kernel appends restored rows. Convert back to Scheduler row order
         # and retain views of this invocation's output for later-layer metadata
@@ -831,10 +855,10 @@ class MoETokenCutState:
             self._resume_checkpoints[rid] = checkpoint
             self._restored_request_ids.add(rid)
             self._layer_attention_snapshots.setdefault(layer_idx, {})[rid] = (
-                checkpoint.slot_mapping,
-                checkpoint.seq_len,
-                checkpoint.block_table,
-                checkpoint.seq_len_cpu,
+                output.slots[i],
+                output.seq_lens[i],
+                output.block_tables[i],
+                cpu_lengths[rid],
             )
         merged_ids = tuple(rid for rid in self._request_ids if rid in appended_ids)
         indices = torch.tensor([appended_ids.index(rid) for rid in merged_ids], device=hidden_states.device)
@@ -1015,7 +1039,7 @@ class MoETokenCutState:
             return None
 
         layer_idx = self._pending_layer_idx
-        layer_inputs = self._layer_inputs.get(layer_idx)
+        layer_inputs = self._layer_inputs.get(layer_idx) if layer_idx is not None else None
         native_residuals = (
             None
             if layer_inputs is None
@@ -1063,7 +1087,8 @@ class MoETokenCutState:
             )
         if self.config.mode in ("handoff", "apply"):
             if self.config.mode == "apply" and not self.apply_compaction_this_forward:
-                self._layer_inputs.pop(layer_idx, None)
+                if layer_idx is not None:
+                    self._layer_inputs.pop(layer_idx, None)
                 self._pending_layer_idx = None
                 return output
             if process_group is None:
@@ -1094,7 +1119,8 @@ class MoETokenCutState:
                 self._global_deferred_mask.logical_or_(global_mask)
             if layer_idx is not None:
                 self._layer_deferred_masks[layer_idx] = global_mask.clone()
-            self._layer_inputs.pop(layer_idx, None)
+            if layer_idx is not None:
+                self._layer_inputs.pop(layer_idx, None)
             self._pending_layer_idx = None
         return output
 
@@ -1103,6 +1129,12 @@ class MoETokenCutState:
         deferred_mask = self._global_deferred_mask
         self._global_deferred_mask = None
         return deferred_mask
+
+    def take_global_deferred_request_ids(self) -> tuple[str, ...] | None:
+        """Consume graph ownership already resolved on the host, including ()."""
+        request_ids = self._global_deferred_request_ids
+        self._global_deferred_request_ids = None
+        return request_ids
 
     def discard_requests(self, request_ids: set[str]) -> None:
         """Forget saved checkpoints for requests retired by the Scheduler."""
@@ -1123,7 +1155,7 @@ class MoETokenCutState:
         rank_num: int,
     ) -> None:
         layer_idx = self._pending_layer_idx
-        layer_inputs = self._layer_inputs.pop(layer_idx, None)
+        layer_inputs = self._layer_inputs.pop(layer_idx, None) if layer_idx is not None else None
         self._pending_layer_idx = None
         if layer_idx is None or layer_inputs is None:
             self._skip("Qwen3-MoE post-attention layer boundary was not captured")

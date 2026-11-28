@@ -151,6 +151,13 @@ class NativeRebatchStore:
         self.rows.topk_ids = self.rows.topk_ids.to(torch.int32)
         for name in ("slots", "seq_lens", "block_tables"):
             setattr(self.rows, name, getattr(self.rows, name).to(torch.int32))
+        # Graph-owned payloads may be borrowed between replays. Keep the
+        # preallocated fallback storage so subset restore/cancel never needs
+        # to allocate new payload buffers or change captured native addresses.
+        self._owned_payload = {
+            name: getattr(self.rows, name) for name in ("hidden", "residual", "topk_ids", "topk_weights")
+        }
+        self._borrowed_payload = False
         self.moe_ids = torch.full((REBATCH_CAPACITY,), -1, dtype=torch.int32, device=self.device)
         self.attn_ids = self.moe_ids.clone().unsqueeze(0)
         self.attn_count = torch.zeros(1, dtype=torch.int32, device=self.device)
@@ -159,6 +166,40 @@ class NativeRebatchStore:
         self.restore_calls = 0
         self.token_restore_calls = 0
         self.restore_context = restore_context
+
+    def borrows_payload(self, rows: NativeRebatchRows) -> bool:
+        return self._borrowed_payload and all(
+            getattr(self.rows, name) is getattr(rows, name) for name in self._owned_payload
+        )
+
+    def borrow_payload(self, rows: NativeRebatchRows):
+        """Adopt a graph bucket until its next mutation; metadata stays owned."""
+        if self.pending:
+            raise RuntimeError("cannot replace a nonempty durable cache with a graph bucket")
+        for name, owned in self._owned_payload.items():
+            value = getattr(rows, name)
+            if value.shape != owned.shape or value.dtype != owned.dtype or value.device != owned.device:
+                raise ValueError("borrowed graph payload layout changed")
+        for name in self._owned_payload:
+            setattr(self.rows, name, getattr(rows, name))
+        self._borrowed_payload = True
+
+    def materialize_payload(self):
+        """Preserve unselected rows before a replay can overwrite its bucket."""
+        if self._borrowed_payload:
+            count = len(self.pending)
+            for name, owned in self._owned_payload.items():
+                if count:
+                    owned[:count].copy_(getattr(self.rows, name)[:count])
+                setattr(self.rows, name, owned)
+            self._borrowed_payload = False
+
+    def release_payload(self):
+        """Retire a fully consumed/cancelled borrow without touching its data."""
+        if self._borrowed_payload:
+            for name, owned in self._owned_payload.items():
+                setattr(self.rows, name, owned)
+            self._borrowed_payload = False
 
     def _restore_payload(self, values, work, cache, cache_ids, cache_count):
         context = self.restore_context
@@ -343,9 +384,7 @@ class NativeRebatchStore:
         )
         if restore_rows is not None:
             self._restore_payload(values, work, cache, cache_ids, cache_count)
-        print("rebatch_call before", flush=True)
         invoke_native_op(REBATCH_AND_UPDATE_SCHEMA, values)
-        print("rebatch_call after", flush=True)
         work.positions, work.slots = output_positions, output_slots
         work.seq_lens, work.block_tables = output_seq, output_blocks
         return work
@@ -402,18 +441,31 @@ class NativeRebatchStore:
         self.restore_calls += 1
         return output
 
-    def remove(self, request_ids: set[str]):
+    def remove(self, request_ids: set[str], *, update_controls: bool = True):
         """Cancel or retire selected cache entries, retaining all other requests."""
         remaining = tuple(rid for rid in self.pending if rid not in request_ids)
         if remaining == self.pending:
             return
-        indices = torch.tensor([self.pending.index(rid) for rid in remaining], dtype=torch.long, device=self.device)
         count = len(remaining)
+        if count:
+            self.materialize_payload()
+        else:
+            self.release_payload()
         # Attention and MoE slots are kept dense in the same host-known order.
         # Native restore erases selected Attention IDs before these copies.
-        for value in vars(self.rows).values():
-            value[:count].copy_(value.index_select(0, indices))
+        # No payload compaction when the last entry is retired. Invalid IDs
+        # and zero counts below make stale payloads unreachable.
+        if count and remaining != self.pending[:count]:
+            positions = {rid: index for index, rid in enumerate(self.pending)}
+            indices = torch.tensor([positions[rid] for rid in remaining], dtype=torch.long, device=self.device)
+            for value in vars(self.rows).values():
+                value[:count].copy_(value.index_select(0, indices))
         self._native_ids = {rid: self._native_ids[rid] for rid in remaining}
+        self.pending = remaining
+        if not update_controls:
+            # The graph owner commits all dirty stores in one control-bank
+            # copy before these IDs/counts may be consumed again.
+            return
         self.moe_ids.fill_(-1)
         self.attn_ids.fill_(-1)
         if remaining:
@@ -422,4 +474,3 @@ class NativeRebatchStore:
             self.attn_ids[0, :count].copy_(ids)
         self.moe_count.fill_(count)
         self.attn_count.fill_(count)
-        self.pending = remaining

@@ -37,7 +37,15 @@ class MoETokenCutGraphBuffers:
     Output views are borrowed until the next prepare/replay/reset.
     """
 
-    def __init__(self, example: NativeRebatchRows, context: NativeRestoreContext, policy: MoETokenCutConfig):
+    def __init__(
+        self,
+        example: NativeRebatchRows,
+        context: NativeRestoreContext,
+        policy: MoETokenCutConfig,
+        *,
+        moe_count: torch.Tensor | None = None,
+        shared_controls: dict[str, torch.Tensor] | None = None,
+    ):
         NativeRebatchStore._validate(example)
         if example.topk_ids.shape[1] > context.expert_num:
             raise ValueError("graph topk must not exceed expert_num")
@@ -46,6 +54,17 @@ class MoETokenCutGraphBuffers:
         # NativeRebatchStore allocates the same per-layer discard buckets used
         # by eager mode. Its Python pending/ID bookkeeping is NOT used here.
         self.cache = NativeRebatchStore(example, restore_context=context)
+        if moe_count is not None:
+            if (
+                moe_count.shape != (1,)
+                or moe_count.dtype != torch.int32
+                or moe_count.device != self.device
+                or not moe_count.is_contiguous()
+            ):
+                raise ValueError("shared MoE count must be a contiguous same-device int32 tensor of shape (1,)")
+            # Bind before assembling either native argument dict. The owning
+            # model frame retains the allocation throughout capture/replay.
+            self.cache.moe_count = moe_count
         self.inputs = NativeRebatchRows(
             **{name: torch.zeros_like(value) for name, value in vars(self.cache.rows).items()}
         )
@@ -162,6 +181,26 @@ class MoETokenCutGraphBuffers:
             out_block_table=o.block_tables,
         )
         self.reset_after_capture()
+        if shared_controls is not None:
+            expected = {"req_id_list", "discard_label", "running_bs", "original_bs", "history_bs"}
+            if set(shared_controls) != expected:
+                raise ValueError("shared request ledger must provide IDs, labels and all three batch counters")
+            for name, value in shared_controls.items():
+                original = self.controls[name]
+                if (
+                    value.shape != original.shape
+                    or value.dtype != original.dtype
+                    or value.device != original.device
+                    or not value.is_contiguous()
+                ):
+                    raise ValueError(f"invalid shared request ledger tensor: {name}")
+            # Attach only after private initialization, so warming a later
+            # layer cannot reset the live ledger produced by an earlier layer.
+            self.controls.update(shared_controls)
+            self.rebatch_arguments.update(shared_controls)
+            self.cut_arguments.update(
+                {("batch_size" if name == "running_bs" else name): value for name, value in shared_controls.items()}
+            )
 
     def tensor_addresses(self):
         """Diagnostic fingerprint; call outside capture, never in a hot path."""
@@ -231,6 +270,31 @@ class MoETokenCutGraphBuffers:
         invoke_native_op(MOE_TOKEN_CUT_SCHEMA, self.cut_arguments)
         invoke_native_op(REBATCH_AND_UPDATE_SCHEMA, self.rebatch_arguments)
 
+    def prepare_model_replay(self):
+        """Prepare scratch not initialized by ModelGraphFrame.dispatch.
+
+        Call only after the previous replay/finish completed. The captured
+        model body overwrites live inputs, clears outputs and initializes
+        request tables before native use. Cache payloads are addressed only
+        through valid counts/IDs: invalidate those without erasing payloads.
+        Keep mask/index padding clear: native identity writes only a prefix.
+        This is NOT the reset contract of the standalone operator graph.
+        """
+        for name in ("active_mask", "cut_idx_temp", "prefix_index_temp", "actual_bs_temp"):
+            self.controls[name].zero_()
+        self.cache.moe_ids.fill_(-1)
+        self.cache.attn_ids.fill_(-1)
+        self.cache.moe_count.zero_()
+        self.cache.attn_count.zero_()
+
+    def _clear_cache(self):
+        for value in vars(self.cache.rows).values():
+            value.zero_()
+        self.cache.moe_ids.fill_(-1)
+        self.cache.attn_ids.fill_(-1)
+        self.cache.moe_count.zero_()
+        self.cache.attn_count.zero_()
+
     def reset_after_capture(self):
         """Clear dummy data in place after synchronization, preserving addresses.
 
@@ -238,9 +302,4 @@ class MoETokenCutGraphBuffers:
         Unlike the old lazy-capture reset, never apply this to live model caches.
         """
         self._clear_step()
-        for value in vars(self.cache.rows).values():
-            value.zero_()
-        self.cache.moe_ids.fill_(-1)
-        self.cache.attn_ids.fill_(-1)
-        self.cache.moe_count.zero_()
-        self.cache.attn_count.zero_()
+        self._clear_cache()

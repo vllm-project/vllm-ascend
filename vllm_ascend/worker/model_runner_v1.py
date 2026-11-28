@@ -2685,9 +2685,13 @@ class NPUModelRunner(GPUModelRunner):
             apply_grammar_bitmask(scheduler_output, grammar_output, self.input_batch, logits)
             logits = logits.to(self.device).to(logits_dtype)
 
-        deferred_mask = self.moe_token_cut_state.take_global_deferred_mask()
-        if deferred_mask is not None:
-            self._install_moe_token_cut_deferred_mask(deferred_mask)
+        deferred_ids = self.moe_token_cut_state.take_global_deferred_request_ids()
+        if deferred_ids is not None:
+            self._install_moe_token_cut_deferred_ids(deferred_ids)
+        else:
+            deferred_mask = self.moe_token_cut_state.take_global_deferred_mask()
+            if deferred_mask is not None:
+                self._install_moe_token_cut_deferred_mask(deferred_mask)
 
         with record_function_or_nullcontext("sample_token"):
             sampler_output = self._sample(logits, spec_decode_metadata)
@@ -2904,6 +2908,15 @@ class NPUModelRunner(GPUModelRunner):
             request_ids,
             deferred_mask,
         )
+        return self._install_moe_token_cut_deferred_ids(deferred_request_ids)
+
+    def _install_moe_token_cut_deferred_ids(
+        self, deferred_request_ids: tuple[str, ...]
+    ) -> WorkerDeferredPlan:
+        """Use host graph ownership without a redundant device-mask roundtrip."""
+        if self.use_async_scheduling:
+            raise ValueError("MoE token-cut bookkeeping does not support async scheduling")
+        request_ids = tuple(self.input_batch.req_ids)
         existing_discard_indices = tuple(
             int(index)
             for index in self.discard_request_indices.np[

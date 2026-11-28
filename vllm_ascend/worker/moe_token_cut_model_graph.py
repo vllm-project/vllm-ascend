@@ -12,6 +12,7 @@ from copy import copy
 from dataclasses import replace
 from itertools import islice
 
+import numpy as np
 import torch
 import torch.distributed as dist
 import torch_npu
@@ -33,13 +34,80 @@ from vllm_ascend.worker.moe_token_cut_native_rebatch import (
     checked_int32,
 )
 
+# Keep native scalar writes/cache maintenance in disjoint 64-byte slots, as
+# in the supplied kernel's cache-line layout; do not pack adjacent int32s.
+_CACHE_COUNT_SLOT_BYTES = 64
+_INT32_BYTES = 4
 
-def compact_request_ids(ids, labels, capacity):
-    """Fixed-shape device compaction; no nonzero(), host count or dynamic view."""
-    live = labels.eq(1) & ids.ge(0)
-    indices = (live.cumsum(0) - 1).clamp(0, capacity - 1).long()
-    values = torch.where(live, ids + 1, 0)
-    return torch.zeros(capacity, dtype=ids.dtype, device=ids.device).scatter_add_(0, indices, values) - 1
+
+def bounded_runner_slots(runner, metadata, num_rows):
+    """Prove int64 slot conversion from the standard runner producer only.
+
+    A slot is block_id * block_size + offset, or -1. Capacity alone is not
+    proof for an arbitrary Tensor: require the exact owned slot/table views,
+    the non-hybrid/non-DCP producer and valid committed Host block IDs too.
+    No device Tensor values are read here. Unknown layouts use checked_int32.
+    """
+    slots = getattr(metadata, "slot_mapping", None)
+    if not isinstance(slots, torch.Tensor) or slots.ndim != 1 or slots.dtype != torch.int64 or num_rows <= 0:
+        return False
+    table = getattr(metadata, "block_tables", None)
+    if not isinstance(table, torch.Tensor) or table.ndim != 2 or table.dtype != torch.int32:
+        return False
+    groups = getattr(getattr(getattr(runner, "input_batch", None), "block_table", None), "block_tables", ())
+    num_blocks = getattr(getattr(runner, "kv_cache_config", None), "num_blocks", None)
+    if not isinstance(num_blocks, int) or num_blocks <= 0:
+        return False
+
+    def owned_prefix(value, owner):
+        return (
+            isinstance(value, torch.Tensor)
+            and isinstance(owner, torch.Tensor)
+            and value.ndim == owner.ndim
+            and value.ndim > 0
+            and value.dtype == owner.dtype
+            and value.device == owner.device
+            and value.data_ptr() == owner.data_ptr()
+            and value.stride() == owner.stride()
+            and num_rows <= value.shape[0] <= owner.shape[0]
+            and value.shape[1:] == owner.shape[1:]
+        )
+
+    for group in groups:
+        if not owned_prefix(slots, getattr(getattr(group, "slot_mapping", None), "gpu", None)):
+            continue
+        owned_table = getattr(group, "block_table", None)
+        if not owned_prefix(table, getattr(owned_table, "gpu", None)):
+            continue
+        block_size = getattr(group, "block_size", None)
+        if (
+            getattr(group, "dcp_world_size", None) != 1
+            or getattr(group, "use_hybrid_blocks", None) is not False
+            or getattr(group, "is_mamba_group", None) is not False
+            or not isinstance(block_size, int)
+            or block_size <= 0
+            or getattr(group, "physical_block_size", None) != block_size
+            or getattr(group, "blocks_per_phys_block", None) != 1
+            or num_blocks * block_size - 1 > INT32_MAX
+        ):
+            return False
+        host_table = getattr(owned_table, "np", None)
+        counts = getattr(group, "num_blocks_per_row", None)
+        if not isinstance(host_table, np.ndarray) or not isinstance(counts, np.ndarray) or host_table.ndim != 2:
+            return False
+        if len(counts) < num_rows or host_table.shape[0] < num_rows or host_table.shape[1:] != table.shape[1:]:
+            return False
+        # CPU buffers are committed by _prepare_inputs before model execution;
+        # synchronous token-cut scheduling keeps them stable until this call.
+        for row in range(num_rows):
+            used = int(counts[row])
+            if not 0 < used <= host_table.shape[1]:
+                return False
+            ids = host_table[row, :used]
+            if int(ids.min()) < 0 or int(ids.max()) >= num_blocks:
+                return False
+        return True
+    return False
 
 
 class CapturedReadyWait:
@@ -100,14 +168,125 @@ class ModelGraphFrame:
     def __init__(self, state, capacity, device, block_columns):
         self.state, self.capacity, self.device = state, capacity, device
         self.input_ids = torch.zeros(capacity, dtype=torch.long, device=device)
-        self.positions = torch.zeros(capacity, dtype=torch.long, device=device)
+        self.residual_zero = torch.zeros((), dtype=torch.bfloat16, device=device)
         self.ids = torch.full((capacity,), -1, dtype=torch.int32, device=device)
         self.count = torch.zeros(1, dtype=torch.int32, device=device)
-        self.slots = torch.full((capacity,), -1, dtype=torch.int32, device=device)
-        self.lengths = torch.zeros(capacity, dtype=torch.int32, device=device)
-        self.blocks = torch.zeros((capacity, block_columns), dtype=torch.int32, device=device)
+        self.shared_controls = {
+            "req_id_list": torch.full((REBATCH_CAPACITY,), -1, dtype=torch.int32, device=device),
+            "discard_label": torch.zeros(REBATCH_CAPACITY, dtype=torch.int32, device=device),
+            **{
+                name: torch.zeros(1, dtype=torch.int32, device=device)
+                for name in ("running_bs", "original_bs", "history_bs")
+            },
+        }
+        # Rebatch indexes fresh metadata by original ledger slot, NOT by the
+        # compact activation row of the preceding layer.
+        self.original_metadata = {
+            "positions": torch.zeros(REBATCH_CAPACITY, dtype=torch.long, device=device),
+            "slots": torch.full((REBATCH_CAPACITY,), -1, dtype=torch.int32, device=device),
+            "seq_lens": torch.zeros(REBATCH_CAPACITY, dtype=torch.int32, device=device),
+            "block_tables": torch.zeros((REBATCH_CAPACITY, block_columns), dtype=torch.int32, device=device),
+        }
+        # The first-layer metadata and native original-ledger metadata share
+        # one allocation. It stays immutable throughout a replay.
+        self.positions = self.original_metadata["positions"][:capacity]
+        self.slots = self.original_metadata["slots"][:capacity]
+        self.lengths = self.original_metadata["seq_lens"][:capacity]
+        self.blocks = self.original_metadata["block_tables"][:capacity]
+        self.input_numbers_cpu = torch.empty(
+            capacity, dtype=torch.int32, device="cpu", pin_memory=torch.device(device).type == "npu"
+        )
+        self.input_numbers_array = self.input_numbers_cpu.numpy()
+        self.restore_metadata = {name: torch.zeros_like(value) for name, value in self.original_metadata.items()}
+        self.restore_metadata_ids = torch.full((REBATCH_CAPACITY,), -1, dtype=torch.int32, device=device)
         self.row_numbers = torch.arange(capacity, device=device)
+        self.cache_counts = torch.zeros(
+            (getattr(state, "num_layers", 0), _CACHE_COUNT_SLOT_BYTES // _INT32_BYTES),
+            dtype=torch.int32,
+            device=device,
+        )
+        # One allocation per field, with disjoint, cache-line-aligned layer
+        # slices. Native signatures still receive their original [96]/[1]
+        # contiguous tensors; only step-boundary initialization is batched.
+        layer_count = self.cache_counts.shape[0]
+        # Durable controls are separate from captured native scratch. A single
+        # H2D span commits ownership for all affected layers after finish().
+        scalar_pitch = _CACHE_COUNT_SLOT_BYTES // _INT32_BYTES
+        self.store_count_offset = 2 * REBATCH_CAPACITY
+        self.store_attn_count_offset = self.store_count_offset + scalar_pitch
+        self.store_controls = torch.zeros(
+            (layer_count, self.store_attn_count_offset + scalar_pitch), dtype=torch.int32, device=device
+        )
+        self.store_controls[:, : self.store_count_offset].fill_(-1)
+        self.store_controls_cpu = torch.empty(
+            self.store_controls.shape, dtype=torch.int32, device="cpu", pin_memory=torch.device(device).type == "npu"
+        )
+        self.store_controls_array = self.store_controls_cpu.numpy()
+        self.metadata_indices = torch.empty((layer_count, REBATCH_CAPACITY), dtype=torch.long, device=device)
+        self.metadata_indices_cpu = torch.empty(
+            self.metadata_indices.shape, dtype=torch.long, device="cpu", pin_memory=torch.device(device).type == "npu"
+        )
+        self.metadata_indices_array = self.metadata_indices_cpu.numpy()
+        # Separate pinned sources let prepare and finish upload indices without
+        # overwriting a source still being consumed by the replay stream.
+        self.restore_indices_cpu = torch.empty(
+            self.metadata_indices.shape, dtype=torch.long, device="cpu", pin_memory=torch.device(device).type == "npu"
+        )
+        self.restore_indices_array = self.restore_indices_cpu.numpy()
+        self.layer_control_banks = {}
+        for name, size, dtype in (
+            ("active_mask", REBATCH_CAPACITY, torch.bool),
+            ("cut_idx_temp", REBATCH_CAPACITY, torch.int8),
+            ("prefix_index_temp", REBATCH_CAPACITY, torch.int32),
+            ("actual_bs_temp", 1, torch.int32),
+            ("enable_cut", 1, torch.int32),
+            ("local_cut_count_temp", 1, torch.int32),
+            ("en_pad", 1, torch.int32),
+            ("moe_ids", REBATCH_CAPACITY, torch.int32),
+            ("attn_ids", REBATCH_CAPACITY, torch.int32),
+            ("attn_count", 1, torch.int32),
+        ):
+            item_size = torch.empty((), dtype=dtype).element_size()
+            alignment = _CACHE_COUNT_SLOT_BYTES // item_size
+            pitch = ((size + alignment - 1) // alignment) * alignment
+            self.layer_control_banks[name] = torch.zeros((layer_count, pitch), dtype=dtype, device=device)
+        self.layer_control_banks["moe_ids"].fill_(-1)
+        self.layer_control_banks["attn_ids"].fill_(-1)
+        self.layer_metadata_banks = {
+            name: torch.zeros((layer_count, *value.shape), dtype=value.dtype, device=device)
+            for name, value in self.original_metadata.items()
+        }
+        self.cache_counts_cpu = torch.empty(
+            self.cache_counts.shape, dtype=torch.int32, device="cpu", pin_memory=torch.device(device).type == "npu"
+        )
+        self.summary_cpu = {
+            name: torch.empty(
+                value.shape, dtype=value.dtype, device="cpu", pin_memory=torch.device(device).type == "npu"
+            )
+            for name, value in self.shared_controls.items()
+            if name in ("running_bs", "discard_label", "req_id_list")
+        }
+        self.output_banks = {}
+        self.cache_readback_banks = {
+            name: torch.empty(
+                value.shape, dtype=value.dtype, device="cpu", pin_memory=torch.device(device).type == "npu"
+            )
+            for name, value in (
+                ("moe_ids", self.layer_control_banks["moe_ids"]),
+                ("attn_ids", self.layer_control_banks["attn_ids"]),
+                ("seq_lens", self.layer_metadata_banks["seq_lens"]),
+            )
+        }
+        self.cache_metadata_cpu = {}
+        self.uniform_lengths_cpu = torch.empty(
+            capacity, dtype=torch.int32, device="cpu", pin_memory=torch.device(device).type == "npu"
+        )
+        self.uniform_attention_lengths = None
+        self.known_attention_lengths = {}
+        self.input_attention_lengths = None
         self.layers = {}
+        self.layer_ordinals = {}
+        self.fresh_request_ids = ()
         self.selected = {}
         self.request_numbers = {}
         self.next_request_number = 0
@@ -116,10 +295,10 @@ class ModelGraphFrame:
         self.capturing = False
         self.current_layer = None
         self.current_rows = None
-        self.current_ids = self.ids
-        self.current_count = self.count
-        self.final_ids = self.ids
-        self.final_count = self.count
+        self.current_count = self.shared_controls["running_bs"]
+        self.current_mask = None
+        self.final_ids = self.shared_controls["req_id_list"]
+        self.final_count = self.shared_controls["running_bs"]
         self.generation = 0
         self.allow_cut = False
         self.communicate = False
@@ -129,7 +308,7 @@ class ModelGraphFrame:
         self.last_cuts = ()
         self.last_restored = ()
 
-    def prepare_inputs(self, input_ids, positions, metadata):
+    def prepare_inputs(self, input_ids, positions, metadata, *, bounded_slots=False):
         """Host boundary. Exclude parked requests from Attention on entry."""
         state = self.state
         ids = state._request_ids
@@ -142,57 +321,279 @@ class ModelGraphFrame:
                 self.request_numbers[rid] = self.next_request_number
                 self.next_request_number += 1
         fresh = [i for i, rid in enumerate(ids) if rid not in state._resume_checkpoints]
+        self.fresh_request_ids = tuple(ids[i] for i in fresh)
         n = len(fresh)
-        for value in (self.input_ids, self.positions, self.lengths, self.blocks):
-            value.zero_()
-        self.ids.fill_(-1)
-        self.slots.fill_(-1)
+        self.input_attention_lengths = None if n else []
+        # Valid prefixes are overwritten below; initialize only unused tails.
+        self.input_ids[n:].zero_()
+        for name, value in self.original_metadata.items():
+            value[n:].fill_(-1 if name == "slots" else 0)
+        self.ids[n:].fill_(-1)
         self.count.fill_(n)
         if n:
             if metadata is None:
                 raise RuntimeError("scheduled decode graph has no Attention metadata")
-            indices = torch.tensor(fresh, dtype=torch.long, device=self.device)
-            self.input_ids[:n].copy_(input_ids.index_select(0, indices))
-            self.positions[:n].copy_(positions.index_select(0, indices))
-            self.ids[:n].copy_(
-                torch.tensor([self.request_numbers[ids[i]] for i in fresh], dtype=torch.int32, device=self.device)
-            )
+            # The common all-fresh batch is already in Scheduler order.
+            # No index tensor or gather is needed, including partial batches.
+            host_indices = None if n == len(ids) else torch.tensor(fresh, dtype=torch.long, device="cpu")
+            indices = None if host_indices is None else host_indices.to(self.device)
+            self.input_ids[:n].copy_(input_ids[:n] if indices is None else input_ids.index_select(0, indices))
+            self.positions[:n].copy_(positions[:n] if indices is None else positions.index_select(0, indices))
+            # This pinned staging buffer is not reused until the preceding
+            # replay has completed. Avoid a new tiny device allocation per step.
+            self.input_numbers_array[:n] = [self.request_numbers[ids[i]] for i in fresh]
+            self.ids[:n].copy_(self.input_numbers_cpu[:n], non_blocking=self.device.type == "npu")
             for target, source in (
                 (self.slots, metadata.slot_mapping),
                 (self.lengths, metadata.seq_lens),
                 (self.blocks, metadata.block_tables),
             ):
-                selected = source.index_select(0, indices.to(source.device))
-                selected = checked_int32(selected).to(self.device)
+                source_indices = indices
+                if host_indices is not None:
+                    source_indices = host_indices if source.device.type == "cpu" else indices.to(source.device)
+                selected = source[:n] if source_indices is None else source.index_select(0, source_indices)
+                if not (target is self.slots and bounded_slots and selected.dtype == torch.int64):
+                    selected = checked_int32(selected)
+                # For proven runner slots, copy_ performs the safe conversion
+                # directly into the int32 destination, without round-trip
+                # casts/equal or an intermediate int32 device allocation.
                 if selected.shape[1:] != target.shape[1:]:
                     raise RuntimeError("model graph KV layout changed")
+                if target is self.lengths and selected.device.type == "cpu":
+                    # Use the exact values copied into the graph input, not a
+                    # separate host estimate of the device sequence lengths.
+                    self.input_attention_lengths = selected.tolist()
                 target[:n].copy_(selected)
 
     def prepare_caches(self, *, communicate, allow_cut, allow_restore):
         """Stage only this step's eligible cache subset; durable stores survive."""
         self.communicate, self.allow_cut = communicate, allow_cut
+        self.uniform_attention_lengths = None
+        self.known_attention_lengths = {}
         scheduled = set(self.state._request_ids)
-        for layer, buffers in self.layers.items():
-            buffers.reset_after_capture()  # Scratch only, never the durable store.
+        restore_count = 0
+        # Decide ownership before native scratch controls are reset. An entire
+        # selected bucket can be restored in place. Any retained rows must be
+        # moved to owned storage before this replay can write new dropped rows.
+        sparse_layers = []
+        for layer in self.layers:
             store = self.state._native_rebatch_stores.get(layer)
             selected = tuple(rid for rid in (store.pending if store else ()) if rid in scheduled and allow_restore)
             self.selected[layer] = selected
-            if selected:
-                indices = torch.tensor(
-                    [store.pending.index(rid) for rid in selected], dtype=torch.long, device=self.device
+            if store is not None and selected != store.pending:
+                store.materialize_payload()
+            if selected and selected != store.pending[: len(selected)]:
+                positions = {rid: index for index, rid in enumerate(store.pending)}
+                self.restore_indices_array[layer, : len(selected)] = [positions[rid] for rid in selected]
+                sparse_layers.append(layer)
+        planned_restore_count = sum(map(len, self.selected.values()))
+        if planned_restore_count > self.capacity:
+            raise RuntimeError("selected graph restores exceed live capacity")
+        if planned_restore_count:
+            self.restore_metadata_ids.fill_(-1)
+        self.reset_layer_controls(
+            communicate=communicate, allow_restore=allow_restore, restore_count=planned_restore_count
+        )
+        # Each layer owns disjoint outputs and executes once per model replay.
+        # Clear all layer tails together before replay, not eight times/layer.
+        for bank in self.output_banks.values():
+            bank.zero_()
+        if sparse_layers:
+            begin, end = min(sparse_layers), max(sparse_layers) + 1
+            self.metadata_indices[begin:end].copy_(
+                self.restore_indices_cpu[begin:end], non_blocking=torch.device(self.device).type == "npu"
+            )
+        sparse_layers = set(sparse_layers)
+        for layer, buffers in self.layers.items():
+            store = self.state._native_rebatch_stores.get(layer)
+            count = len(self.selected[layer])
+            if not count:
+                continue
+            indices = self.metadata_indices[layer, :count] if layer in sparse_layers else None
+            end = restore_count + count
+            borrow_payload = store.borrows_payload(buffers.cache.rows)
+            for name, source in vars(store.rows).items():
+                if name in self.restore_metadata:
+                    target = self.restore_metadata[name][restore_count:end]
+                elif borrow_payload:
+                    continue
+                else:
+                    target = getattr(buffers.cache.rows, name)[:count]
+                self.stage_restore_rows(source, target, indices)
+            numbers = buffers.cache.moe_ids[:count]
+            self.stage_restore_rows(store.moe_ids, numbers, indices)
+            self.restore_metadata_ids[restore_count:end].copy_(numbers)
+            buffers.cache.moe_count.fill_(count)
+            restore_count = end
+        # History slots survive across layers. Each layer's metadata kernel
+        # consumes its own bucket entry, so seed the selected restore metadata
+        # in every layer, including layers after the originating MoE. Payload
+        # caches (hidden/routes) remain local to their restore layer.
+        if restore_count:
+            self.stage_restore_metadata(restore_count)
+        # A local no-cut threshold prevents local deletions even when peers
+        # communicate. Restoration order is host-known, so FIA lengths before
+        # every layer can be planned with one input-length readback.
+        lengths = self.input_attention_lengths
+        if not communicate or not allow_cut:
+            if lengths is None:
+                self.copy_readbacks([(self.uniform_lengths_cpu, self.lengths)])
+                lengths = self.uniform_lengths_cpu[: len(self.fresh_request_ids)].tolist()
+            lengths = [max(length, 1) for length in lengths]
+            if not restore_count:
+                # Also proves identity for the finish fast path. Restore-only
+                # rounds still need ownership/cache validation after replay.
+                self.uniform_attention_lengths = lengths + [1] * (self.capacity - len(lengths))
+            else:
+                for layer in sorted(self.layers.keys() | self.attention_tasks.keys()):
+                    self.known_attention_lengths[layer] = lengths + [1] * (self.capacity - len(lengths))
+                    lengths.extend(
+                        max(self.state._resume_checkpoints[rid].seq_len_cpu, 1) for rid in self.selected.get(layer, ())
+                    )
+                    if len(lengths) > self.capacity:
+                        raise RuntimeError("planned graph restores exceed live capacity")
+        elif lengths is not None and self.layers:
+            # Attention through the first MoE still reads the entry rows.
+            # Later layers need freshly compacted lengths from rebatch.
+            entry_lengths = [max(length, 1) for length in lengths] + [1] * (self.capacity - len(lengths))
+            first_moe = min(self.layers)
+            self.known_attention_lengths = {
+                layer: entry_lengths for layer in self.attention_tasks if layer <= first_moe
+            }
+
+    @staticmethod
+    def stage_restore_rows(source, target, indices):
+        if indices is None:
+            target.copy_(source[: target.shape[0]])
+        else:
+            torch.index_select(source, 0, indices, out=target)
+
+    def stage_restore_metadata(self, count):
+        """Broadcast selected metadata into independent native layer buckets."""
+        for name, value in self.restore_metadata.items():
+            self.layer_metadata_banks[name][:, :count].copy_(value[:count].unsqueeze(0))
+        self.layer_control_banks["attn_ids"].copy_(self.restore_metadata_ids.unsqueeze(0))
+        self.layer_control_banks["attn_count"].fill_(count)
+
+    def reset_layer_controls(self, *, communicate, allow_restore, restore_count=0):
+        """Reset by field; restored metadata overwrites two banks separately."""
+        for name, bank in self.layer_control_banks.items():
+            if restore_count and name in ("attn_ids", "attn_count"):
+                # stage_restore_metadata overwrites both complete banks before
+                # replay. All other controls still need their normal reset.
+                continue
+            value = -1 if name in ("moe_ids", "attn_ids") else 0
+            if name == "enable_cut":
+                value = int(communicate)
+            elif name == "en_pad":
+                value = int(allow_restore)
+            elif name == "local_cut_count_temp":
+                value = self.state.policy.local_cut_count
+            bank.fill_(value)
+        self.cache_counts.zero_()
+
+    def bind_layer_storage(self, layer, buffers):
+        """Bind fixed views once, before warmup/capture; never rebind on replay."""
+        native_names = {
+            "active_mask": "active_mask",
+            "cut_idx_temp": "cutidx",
+            "prefix_index_temp": "prefix_index",
+            "actual_bs_temp": "actual_bs",
+            "enable_cut": "enable_cut",
+            "en_pad": "no_cut_rank_num",
+            "local_cut_count_temp": "local_cut_count",
+        }
+        for name, native_name in native_names.items():
+            size = buffers.controls[name].numel()
+            view = self.layer_control_banks[name][layer, :size]
+            buffers.controls[name] = view
+            buffers.cut_arguments[native_name] = view
+        buffers.rebatch_arguments.update(
+            cut_idx=buffers.controls["cut_idx_temp"],
+            prefix_index=buffers.controls["prefix_index_temp"],
+            actual_bs=buffers.controls["actual_bs_temp"],
+        )
+        cache = buffers.cache
+        cache.moe_ids = self.layer_control_banks["moe_ids"][layer, :REBATCH_CAPACITY]
+        cache.attn_ids = self.layer_control_banks["attn_ids"][layer, :REBATCH_CAPACITY].unsqueeze(0)
+        cache.attn_count = self.layer_control_banks["attn_count"][layer, :1]
+        buffers.cut_arguments["discard_moe_req_id"] = cache.moe_ids
+        buffers.rebatch_arguments.update(
+            discard_moe_req_id_tensor=cache.moe_ids,
+            discard_req_ids=cache.attn_ids,
+            discard_attn_cnt=cache.attn_count,
+        )
+        for name, native_name in (
+            ("positions", "discard_positions"),
+            ("slots", "discard_slot_mapping"),
+            ("seq_lens", "discard_context_lens"),
+            ("block_tables", "discard_block_tables"),
+        ):
+            view = self.layer_metadata_banks[name][layer]
+            setattr(cache.rows, name, view)
+            buffers.rebatch_arguments[native_name] = view.unsqueeze(0)
+
+    def bind_store_controls(self, layer, store):
+        """Give the prewarmed durable store independent, aligned bank views."""
+        bank = self.store_controls[layer]
+        views = {
+            "moe_ids": bank[:REBATCH_CAPACITY],
+            "attn_ids": bank[REBATCH_CAPACITY : self.store_count_offset].unsqueeze(0),
+            "moe_count": bank[self.store_count_offset : self.store_count_offset + 1],
+            "attn_count": bank[self.store_attn_count_offset : self.store_attn_count_offset + 1],
+        }
+        for name, view in views.items():
+            view.copy_(getattr(store, name))
+            setattr(store, name, view)
+
+    def commit_store_controls(self, dirty_layers):
+        if not dirty_layers:
+            return
+        begin, end = min(dirty_layers), max(dirty_layers) + 1
+        host = self.store_controls_array[begin:end]
+        host.fill(0)
+        host[:, : self.store_count_offset] = -1
+        # Rebuild gaps from current Host ownership too: cancellations may have
+        # changed stores outside this finish's dirty set since the last upload.
+        for layer in range(begin, end):
+            store = self.state._native_rebatch_stores.get(layer)
+            if store is None or not store.pending:
+                continue
+            row = host[layer - begin]
+            numbers = [store._native_ids[rid] for rid in store.pending]
+            count = len(numbers)
+            row[:count] = numbers
+            row[REBATCH_CAPACITY : REBATCH_CAPACITY + count] = numbers
+            row[self.store_count_offset] = count
+            row[self.store_attn_count_offset] = count
+        self.store_controls[begin:end].copy_(
+            self.store_controls_cpu[begin:end], non_blocking=torch.device(self.device).type == "npu"
+        )
+        # This pinned source is not edited again until finish has waited for
+        # the next replay; prepare/cancellation only consume or edit Device views.
+
+    def bind_layer_outputs(self, layer, buffers):
+        """Bind fixed, contiguous output views before capture; never rebind replay."""
+        cut_names = dict(
+            hidden="new_hidden", residual="new_residuals", topk_ids="new_topk", topk_weights="new_topkweight"
+        )
+        metadata_names = dict(
+            positions="out_positions", slots="out_slots", seq_lens="out_seq_lens", block_tables="out_block_table"
+        )
+        for name, value in vars(buffers.outputs).items():
+            if name not in self.output_banks:
+                self.output_banks[name] = torch.zeros(
+                    (self.cache_counts.shape[0], *value.shape), dtype=value.dtype, device=self.device
                 )
-                rows = store.rows.select(indices)
-                for name, value in vars(rows).items():
-                    getattr(buffers.cache.rows, name)[: len(selected)].copy_(value)
-                numbers = torch.tensor(
-                    [self.request_numbers[rid] for rid in selected], dtype=torch.int32, device=self.device
-                )
-                buffers.cache.moe_ids[: len(selected)].copy_(numbers)
-                buffers.cache.attn_ids[0, : len(selected)].copy_(numbers)
-                buffers.cache.moe_count.fill_(len(selected))
-                buffers.cache.attn_count.fill_(len(selected))
-            buffers.controls["enable_cut"].fill_(int(communicate))
-            buffers.controls["en_pad"].fill_(int(allow_restore))
+            bank = self.output_banks[name]
+            if bank.shape[1:] != value.shape or bank.dtype != value.dtype:
+                raise RuntimeError("model graph layer output layout changed")
+            view = bank[layer]
+            setattr(buffers.outputs, name, view)
+            if name in cut_names:
+                buffers.cut_arguments[cut_names[name]] = view
+            else:
+                buffers.rebatch_arguments[metadata_names[name]] = view
 
     def dispatch(self, dispatch, *, group_ep, rank_id, rank_num, expert_num):
         """Captured body: one restore+cut, one metadata rebatch per sparse layer."""
@@ -208,32 +609,55 @@ class ModelGraphFrame:
         if layer not in self.layers:
             if self.capturing:
                 raise RuntimeError("model graph layer was not warmed up")
+            if not 0 <= layer < self.cache_counts.shape[0]:
+                raise RuntimeError("model graph layer is outside the fixed cache-count table")
             example = replace(rows, topk_ids=dispatch.topk_ids, topk_weights=dispatch.topk_weights)
-            self.layers[layer] = MoETokenCutGraphBuffers(example, context, self.state.policy)
+            self.layers[layer] = MoETokenCutGraphBuffers(
+                example,
+                context,
+                self.state.policy,
+                moe_count=self.cache_counts[layer, :1],
+                shared_controls=self.shared_controls,
+            )
+            self.layer_ordinals[layer] = len(self.layers) - 1
+            self.bind_layer_storage(layer, self.layers[layer])
+            self.bind_layer_outputs(layer, self.layers[layer])
+            # Allocate fallback stores during model warmup, not on the first
+            # real cut at each layer. Graph buckets remain bound independently.
+            if layer not in self.state._native_rebatch_stores:
+                self.state._native_rebatch_stores[layer] = NativeRebatchStore(example, restore_context=context)
+            self.bind_store_controls(layer, self.state._native_rebatch_stores[layer])
+            self.layers[layer].rebatch_arguments.update(
+                positions=self.original_metadata["positions"],
+                slot_mapping=self.original_metadata["slots"],
+                seq_lens=self.original_metadata["seq_lens"],
+                block_table=self.original_metadata["block_tables"],
+            )
+            # Also expose the actual native metadata sources to diagnostics.
+            # These are immutable for this step; do not copy/clear per layer.
+            for name, value in self.original_metadata.items():
+                setattr(self.layers[layer].inputs, name, value)
+            self.cache_metadata_cpu[layer] = {
+                "moe_ids": self.cache_readback_banks["moe_ids"][layer],
+                "attn_ids": self.cache_readback_banks["attn_ids"][layer].unsqueeze(0),
+                "seq_lens": self.cache_readback_banks["seq_lens"][layer],
+            }
+
         b = self.layers[layer]
         if b.context != context:
             raise RuntimeError("model graph EP topology changed")
         c = b.controls
-        # Clear padding on every execution, including replay. Outputs of the
-        # supplied kernels need not initialize their inactive suffix.
-        for value in vars(b.inputs).values():
-            value.zero_()
-        for value in vars(b.outputs).values():
-            value.zero_()
-        b.inputs.slots.fill_(-1)
-        for name, value in vars(rows).items():
-            if name not in ("topk_ids", "topk_weights"):
-                getattr(b.inputs, name)[: self.capacity].copy_(value)
+        # Output tails were initialized in one batch before this replay.
+        # Native payload reads are bounded by running_bs (<= capacity).
+        # All capacity rows are overwritten; clearing the same inputs first
+        # or copying metadata already bound to original_metadata is redundant.
+        if rows.hidden.data_ptr() != b.inputs.hidden.data_ptr():
+            b.inputs.hidden[: self.capacity].copy_(rows.hidden)
+        torch.where(
+            self.current_mask[:, None], rows.residual, self.residual_zero, out=b.inputs.residual[: self.capacity]
+        )
         b.inputs.topk_ids[: self.capacity].copy_(dispatch.topk_ids)
         b.inputs.topk_weights[: self.capacity].copy_(dispatch.topk_weights)
-        c["req_id_list"].fill_(-1)
-        c["req_id_list"][: self.capacity].copy_(self.current_ids)
-        c["discard_label"].zero_()
-        c["discard_label"][: self.capacity].copy_(self.row_numbers < self.current_count)
-        c["running_bs"].copy_(self.current_count)
-        c["original_bs"].copy_(self.current_count.clamp_min(1))
-        c["history_bs"].zero_()
-        c["local_cut_count_temp"].fill_(self.state.policy.local_cut_count)
         if self.capturing:
             stream = torch.npu.current_stream()
             event = torch.npu.ExternalEvent()
@@ -246,30 +670,42 @@ class ModelGraphFrame:
         else:
             invoke_native_op(MOE_TOKEN_CUT_SCHEMA, self.cut_arguments(layer))
         invoke_native_op(REBATCH_AND_UPDATE_SCHEMA, b.rebatch_arguments)
-        self.current_ids = compact_request_ids(c["req_id_list"], c["discard_label"], self.capacity)
-        self.current_count = c["actual_bs_temp"]
-        mask = self.row_numbers < self.current_count
+        # No ID compaction or count-to-mask kernels between rebatch/dispatch.
+        # Each layer retains its own native mask; later layers cannot overwrite
+        # an earlier mask still referenced by a captured operation.
+        self.current_mask = c["active_mask"][: self.capacity]
         output = replace(
             dispatch,
             hidden_states=b.outputs.hidden[: self.capacity],
             topk_ids=b.outputs.topk_ids[: self.capacity],
             topk_weights=b.outputs.topk_weights[: self.capacity],
-            routing=replace(dispatch.routing, mc2_mask=mask),
+            routing=replace(dispatch.routing, mc2_mask=self.current_mask),
         )
         return MoETokenCutOutput(output, c["cut_idx_temp"], c["actual_bs_temp"], c["prefix_index_temp"], c["en_pad"])
 
     def cut_arguments(self, layer):
         # Rank-local no-delete is an integer threshold. All ranks still join
         # the communicating branch selected at the graph-entry agreement.
-        return dict(
-            self.layers[layer].cut_arguments,
-            layer_idx=self.generation + list(self.layers).index(layer),
-            cut_count_threshold=self.state.policy.cut_count_threshold if self.allow_cut else REBATCH_CAPACITY,
-        )
+        arguments = self.layers[layer].cut_arguments
+        arguments["layer_idx"] = self.generation + self.layer_ordinals[layer]
+        arguments["cut_count_threshold"] = self.cut_threshold
+        return arguments
+
+    @property
+    def cut_threshold(self):
+        return self.state.policy.cut_count_threshold if self.allow_cut else REBATCH_CAPACITY
 
     def forward(self, model, context, input_ids, positions):
         """Actual Qwen body captured as one graph. No per-layer host readback."""
-        self.current_ids, self.current_count = self.ids, self.count
+        c = self.shared_controls
+        c["req_id_list"].fill_(-1)
+        c["req_id_list"][: self.capacity].copy_(self.ids)
+        c["discard_label"].zero_()
+        self.current_mask = self.row_numbers < self.count
+        c["discard_label"][: self.capacity].copy_(self.current_mask)
+        c["running_bs"].copy_(self.count)
+        c["original_bs"].copy_(self.count.clamp_min(1))
+        c["history_bs"].zero_()
         hidden = model.embed_input_ids(input_ids)
         residual = None
         slots, lengths, blocks = self.slots, self.lengths, self.blocks
@@ -279,14 +715,16 @@ class ModelGraphFrame:
                 islice(model.layers, model.start_layer, model.end_layer), start=model.start_layer
             ):
                 self.current_layer = layer_idx
-                mask = self.row_numbers < self.current_count
+                mask = self.current_mask
                 meta = copy(self.metadata_templates[layer.self_attn.attn.layer_name])
                 meta.slot_mapping = torch.where(mask, slots, -1)
-                meta.seq_lens = torch.where(mask, lengths, 0)
-                meta.block_tables = torch.where(mask[:, None], blocks, 0)
+                meta.seq_lens = lengths
+                meta.block_tables = blocks
                 meta.moe_token_cut_model_graph = True
                 context.attn_metadata = {layer.self_attn.attn.layer_name: meta}
-                positions = torch.where(mask, positions, 0)
+                # Native metadata writes compact valid prefixes. Their unused
+                # suffix is zero-initialized; slots retain an explicit -1 mask
+                # for compatibility with kernels that clear their slots to 0.
                 if residual is None:
                     residual = hidden
                     hidden = layer.input_layernorm(hidden)
@@ -294,8 +732,17 @@ class ModelGraphFrame:
                     hidden, residual = layer.input_layernorm(hidden, residual)
                 hidden = layer.self_attn(positions=positions, hidden_states=hidden)
                 hidden, residual = layer.post_attention_layernorm(hidden, residual)
-                hidden = torch.where(mask[:, None], hidden, 0)
-                residual = torch.where(mask[:, None], residual, 0)
+                experts = getattr(layer.mlp, "experts", None)
+                buffers = self.layers.get(layer_idx)
+                if buffers is not None and getattr(experts, "ascend_shared_experts", None) is None:
+                    # Route from the native input prefix. The full allocation
+                    # remains available for the kernel to append restored rows
+                    # after routing. Shared experts may still need the input.
+                    hidden = torch.where(
+                        mask[:, None], hidden, self.residual_zero, out=buffers.inputs.hidden[: self.capacity]
+                    )
+                else:
+                    hidden = torch.where(mask[:, None], hidden, 0)
                 self.current_rows = NativeRebatchRows(
                     hidden, residual, None, None, positions, meta.slot_mapping, meta.seq_lens, blocks
                 )
@@ -313,8 +760,7 @@ class ModelGraphFrame:
                         rows.block_tables[: self.capacity],
                     )
             hidden, _ = model.norm(hidden, residual)
-            self.final_ids, self.final_count = self.current_ids, self.current_count
-            return torch.where((self.row_numbers < self.final_count)[:, None], hidden, 0)
+            return torch.where(self.current_mask[:, None], hidden, 0)
         finally:
             context.attn_metadata = original_metadata
 
@@ -404,35 +850,149 @@ class ModelGraphFrame:
         )
         return output
 
-    def finish(self, output, output_rows):
-        """Read ownership after graph completion, then hand off to Scheduler."""
-        count = int(self.final_count.cpu())
+    def read_cache_counts(self):
+        """One blocking D2H copy after graph completion, no device-side pack.
+
+        Copy the padded table intact; select scalar columns only on CPU.
+        This avoids a noncontiguous device gather/contiguous allocation.
+        """
+        self.cache_counts_cpu.copy_(self.cache_counts, non_blocking=False)
+        return self.cache_counts_cpu[:, 0].tolist()
+
+    def copy_readbacks(self, pairs):
+        """Submit pinned D2H copies together, then wait once before CPU use.
+
+        Copies follow replay on the owning stream; their completion also
+        proves that replay has completed. No separate pre-copy stream wait,
+        device-side stack or gather is needed.
+        """
+        asynchronous = torch.device(self.device).type == "npu"
+        submitted = False
+        for host, device in pairs:
+            host.copy_(device, non_blocking=asynchronous)
+            submitted = True
+        if asynchronous and submitted:
+            torch.npu.current_stream().synchronize()
+
+    def restore_output_order(self, output, output_rows, completed):
+        """Borrow the graph output when no scatter or zero-padding is needed.
+
+        As with ACLGraphWrapper outputs, this view lives until the next replay.
+        Synchronous sampling consumes it before that replay can overwrite it.
+        """
+        if completed == self.state._request_ids and len(completed) == output_rows:
+            return output[:output_rows]
+        indices = torch.tensor(
+            [self.state._request_ids.index(rid) for rid in completed], dtype=torch.long, device=self.device
+        )
+        result = output.new_zeros((output_rows, output.shape[1]))
+        result.index_copy_(0, indices, output[: len(completed)])
+        return result
+
+    def finish(self, output, output_rows, *, verify=True):
+        """Complete replay and read ownership before handing off to Scheduler."""
+        if not verify and self.uniform_attention_lengths is not None:
+            # prepare_caches established: no local cuts and no staged restore
+            # on this rank. Native identity preserves the prepared
+            # fresh rows; durable parked requests were not touched. Diagnostics
+            # deliberately take the full readback/validation path below.
+            # There is no D2H in this fast path to acknowledge completion.
+            # Keep an explicit wait before retiring/reusing request state.
+            if torch.device(self.device).type == "npu":
+                torch.npu.current_stream().synchronize()
+            return self.commit_completion(output, output_rows, self.fresh_request_ids, (), ())
+        # Nonempty status copies are ordered after replay on the main stream.
+        # copy_readbacks waits once for BOTH model execution and these copies.
+        # A communicating local-cut round may populate any layer. Copy its
+        # small metadata tables in the same snapshot as counts/ownership,
+        # avoiding a second Host wait to discover then read pending layers.
+        snapshot_caches = self.communicate and self.allow_cut
+        reads = [
+            *((host, self.shared_controls[name]) for name, host in self.summary_cpu.items()),
+            (self.cache_counts_cpu, self.cache_counts),
+        ]
+        if snapshot_caches:
+            reads.extend(
+                (self.cache_readback_banks[name], value)
+                for name, value in (
+                    ("moe_ids", self.layer_control_banks["moe_ids"]),
+                    ("attn_ids", self.layer_control_banks["attn_ids"]),
+                    ("seq_lens", self.layer_metadata_banks["seq_lens"]),
+                )
+            )
+        self.copy_readbacks(reads)
+        count = int(self.summary_cpu["running_bs"])
         if not 0 <= count <= self.capacity:
             raise RuntimeError("model graph returned invalid live count")
         reverse = {number: rid for rid, number in self.request_numbers.items()}
-        completed_numbers = self.final_ids[:count].cpu().tolist()
+        labels = self.summary_cpu["discard_label"].tolist()
+        numbers = self.summary_cpu["req_id_list"].tolist()
+        if any(label not in (0, 1) for label in labels):
+            raise RuntimeError("model graph returned invalid request labels")
+        completed_numbers = [number for number, label in zip(numbers, labels) if label == 1]
+        if len(completed_numbers) != count:
+            raise RuntimeError(
+                f"model graph request labels disagree with live count: "
+                f"running_bs={count}, active_labels={len(completed_numbers)}, "
+                f"scheduled={len(self.state._request_ids)}, fresh={len(self.fresh_request_ids)}, "
+                f"restore_selected={sum(map(len, self.selected.values()))}, "
+                f"allow_cut={self.allow_cut}, communicate={self.communicate}, generation={self.generation}"
+            )
         completed = tuple(reverse[number] for number in completed_numbers)
         scheduled = set(self.state._request_ids)
         if len(set(completed)) != count or not set(completed) <= scheduled:
             raise RuntimeError("model graph returned duplicate or unscheduled rows")
         new_caches = {}
-        for layer, b in self.layers.items():
-            pending = int(b.cache.moe_count.cpu())
-            if not 0 <= pending <= self.capacity:
+        cache_counts = self.cache_counts_cpu[:, 0].tolist()
+        pending_layers = []
+        for layer in self.layers:
+            if not 0 <= cache_counts[layer] <= self.capacity:
                 raise RuntimeError("model graph returned invalid parked count")
-            numbers = b.cache.moe_ids[:pending].cpu().tolist()
-            attn_ids = b.cache.attn_ids[0].cpu().tolist()
+            if cache_counts[layer]:
+                pending_layers.append(layer)
+        if pending_layers and not snapshot_caches:
+            # One contiguous span per field instead of three D2H operations
+            # per pending layer (num_layers * 96 small metadata entries/field).
+            begin, end = min(pending_layers), max(pending_layers) + 1
+            self.copy_readbacks(
+                (self.cache_readback_banks[name][begin:end], value[begin:end])
+                for name, value in (
+                    ("moe_ids", self.layer_control_banks["moe_ids"]),
+                    ("attn_ids", self.layer_control_banks["attn_ids"]),
+                    ("seq_lens", self.layer_metadata_banks["seq_lens"]),
+                )
+            )
+        saved_lengths = {}
+        metadata_gathers = {}
+        for layer, b in self.layers.items():
+            pending = cache_counts[layer]
+            if pending == 0:
+                # Restored rows still need retiring below, but there is no
+                # new payload or metadata to read, gather, or allocate here.
+                new_caches[layer] = (), None
+                continue
+            host = self.cache_metadata_cpu[layer]
+            numbers = host["moe_ids"][:pending].tolist()
+            attn_ids = host["attn_ids"][0].tolist()
             requests = tuple(reverse[number] for number in numbers)
             if len(set(requests)) != pending or not set(requests) <= scheduled:
                 raise RuntimeError("model graph parked duplicate or unscheduled requests")
-            metadata_rows = torch.tensor(
-                [attn_ids.index(number) for number in numbers], dtype=torch.long, device=self.device
-            )
+            metadata_positions = {number: index for index, number in enumerate(attn_ids) if number >= 0}
+            metadata_indices = [metadata_positions[number] for number in numbers]
+            saved_lengths[layer] = [int(host["seq_lens"][index]) for index in metadata_indices]
+            # Dense metadata prefixes need no index allocation or four
+            # gathers before copying into the durable cache.
+            if metadata_indices != list(range(pending)):
+                self.metadata_indices_array[layer, :pending] = metadata_indices
+                metadata_gathers[layer] = self.metadata_indices[layer, :pending]
             saved = NativeRebatchRows(
                 **{
-                    name: value[:pending].clone()
-                    if name in ("hidden", "residual", "topk_ids", "topk_weights")
-                    else value.index_select(0, metadata_rows)
+                    # Native payloads stay in the graph bucket. Previously
+                    # borrowed rows are either fully consumed or materialized
+                    # before replay; metadata remains independently owned.
+                    # Sparse metadata is gathered directly into owned storage
+                    # after every ownership/capacity check has passed.
+                    name: value[:pending]
                     for name, value in vars(b.cache.rows).items()
                 }
             )
@@ -452,40 +1012,64 @@ class ModelGraphFrame:
                 raise RuntimeError("model graph durable cache overflow")
         for rid in selected:
             self.state._resume_checkpoints.pop(rid)
+        if metadata_gathers:
+            begin, end = min(metadata_gathers), max(metadata_gathers) + 1
+            self.metadata_indices[begin:end].copy_(
+                self.metadata_indices_cpu[begin:end], non_blocking=torch.device(self.device).type == "npu"
+            )
+        dirty_stores = []
         for layer, (requests, rows) in new_caches.items():
             b = self.layers[layer]
             store = self.state._native_rebatch_stores.get(layer)
+            selected_ids = set(self.selected.get(layer, ()))
+            if not requests and not selected_ids:
+                # Preserve unselected durable rows without rewriting their
+                # IDs/counts. Empty prewarmed stores require no commit either.
+                continue
             if store is None:
-                example = NativeRebatchRows(**{name: value[: self.capacity] for name, value in vars(b.inputs).items()})
-                store = NativeRebatchStore(example, restore_context=b.context)
-                self.state._native_rebatch_stores[layer] = store
-            store.remove(set(self.selected.get(layer, ())))
+                raise RuntimeError("model graph durable cache was not warmed up")
+            store.remove(selected_ids, update_controls=False)
+            dirty_stores.append(layer)
+            if not requests:
+                # Selected rows are retired on Host; the common control-bank
+                # commit below will publish retained IDs/counts on Device.
+                store.restore_calls += bool(selected_ids)
+                store.token_restore_calls += bool(selected_ids)
+                continue
             offset = len(store.pending)
+            if offset == 0:
+                # Only Host ownership and compact metadata need committing.
+                # The four large native payload fields already live at their
+                # next restore addresses; do not copy them out and back.
+                store.borrow_payload(b.cache.rows)
+            else:
+                store.materialize_payload()
             for name, value in vars(rows).items():
-                getattr(store.rows, name)[offset : offset + len(requests)].copy_(value)
+                if offset == 0 and name in store._owned_payload:
+                    continue
+                target = getattr(store.rows, name)[offset : offset + len(requests)]
+                if layer in metadata_gathers and name not in store._owned_payload:
+                    torch.index_select(getattr(b.cache.rows, name), 0, metadata_gathers[layer], out=target)
+                else:
+                    target.copy_(value)
             store.pending += requests
             store._native_ids = {rid: self.request_numbers[rid] for rid in store.pending}
-            numbers = torch.tensor(list(store._native_ids.values()), dtype=torch.int32, device=self.device)
-            store.moe_ids.fill_(-1)
-            store.attn_ids.fill_(-1)
-            store.moe_ids[: len(store.pending)].copy_(numbers)
-            store.attn_ids[0, : len(store.pending)].copy_(numbers)
-            store.moe_count.fill_(len(store.pending))
-            store.attn_count.fill_(len(store.pending))
-            lengths = rows.seq_lens.cpu().tolist()
-            for rid, length in zip(requests, lengths):
+            for rid, length in zip(requests, saved_lengths[layer]):
                 self.state._resume_checkpoints[rid] = NativeResumeCheckpoint(layer, rid, store, length)
             store.save_calls += bool(requests)
             store.restore_calls += bool(self.selected.get(layer))
             store.token_restore_calls += bool(self.selected.get(layer))
-        indices = torch.tensor(
-            [self.state._request_ids.index(rid) for rid in completed], dtype=torch.long, device=self.device
+        self.commit_store_controls(dirty_stores)
+        return self.commit_completion(output, output_rows, completed, parked, selected)
+
+    def commit_completion(self, output, output_rows, completed, parked, selected):
+        """Common Scheduler handoff for verified or proven-identity rows."""
+        result = self.restore_output_order(output, output_rows, completed)
+        completed_set = set(completed)
+        self.state._global_deferred_request_ids = tuple(
+            rid for rid in self.state._request_ids if rid not in completed_set
         )
-        result = output.new_zeros((output_rows, output.shape[1]))
-        result.index_copy_(0, indices, output[:count])
-        self.state._global_deferred_mask = torch.tensor(
-            [rid not in completed for rid in self.state._request_ids], dtype=torch.bool, device=self.device
-        )
+        self.state._global_deferred_mask = None
         self.state._current_request_ids = completed
         self.last_cuts = tuple(parked)
         self.last_restored = tuple(sorted(selected))
@@ -510,6 +1094,15 @@ class MoETokenCutModelGraph:
         self.captures = 0
         self.replays = 0
         self.observe_step = None
+        self._updated_cut_tasks = {}
+        self._replay_inflight = False
+        self._agreement_flags = None
+        self._agreement_cpu = None
+
+    @property
+    def replay_inflight(self):
+        """The manager owns the active replay's input ordering and completion."""
+        return self._replay_inflight and self.state.model_graph_frame is self.frame
 
     @staticmethod
     def validate_runtime():
@@ -575,41 +1168,69 @@ class MoETokenCutModelGraph:
 
     def update_tasks(self):
         frame = self.frame
-        if frame.generation + len(frame.layers) >= INT32_MAX:
+        generation, threshold = frame.generation, frame.cut_threshold
+        if generation + len(frame.layers) >= INT32_MAX:
             raise RuntimeError("model graph communication generation exhausted")
         with torch.npu.stream(self.update_stream):
             for layer, handle in frame.handles.items():
-                torch.npu.graph_task_update_begin(self.update_stream, handle)
-                try:
-                    invoke_native_op(MOE_TOKEN_CUT_SCHEMA, frame.cut_arguments(layer))
-                finally:
-                    torch.npu.graph_task_update_end(self.update_stream)
+                # Addresses and topology are fixed after capture; generation
+                # and threshold are the only scalar arguments that can change.
+                signature = (id(handle), generation, threshold)
+                if self._updated_cut_tasks.get(layer) != signature:
+                    torch.npu.graph_task_update_begin(self.update_stream, handle)
+                    try:
+                        invoke_native_op(MOE_TOKEN_CUT_SCHEMA, frame.cut_arguments(layer))
+                    finally:
+                        torch.npu.graph_task_update_end(self.update_stream)
+                    self._updated_cut_tasks[layer] = signature
+                # The graph consumes a gate on EVERY replay, even when native
+                # task attributes are reused. Do not skip this signal.
                 frame.events[layer].record(self.update_stream)
 
     def update_attention(self, *, capture=False):
         """Service graph gates in layer order; never synchronize the blocked main stream."""
-        for task in self.frame.attention_tasks.values():
+        for layer, task in self.frame.attention_tasks.items():
             with torch.npu.stream(self.update_stream):
                 arguments = dict(task["arguments"])
                 if not capture:
                     task["ready_wait"].wait()
-                    task["host_lengths"].copy_(task["device_lengths"], non_blocking=True)
-                    self.update_stream.synchronize()
-                    lengths = task["host_lengths"].tolist()
+                    planned = getattr(self.frame, "known_attention_lengths", {}).get(layer)
+                    if planned is None:
+                        planned = getattr(self.frame, "uniform_attention_lengths", None)
+                    if planned is None:
+                        task["host_lengths"].copy_(task["device_lengths"], non_blocking=True)
+                        self.update_stream.synchronize()
+                        lengths = task["host_lengths"].tolist()
+                    else:
+                        # Keep ready/gate ordering on the update stream, but
+                        # no Host wait is needed to read per-layer lengths.
+                        lengths = planned
                     # Inactive rows read a harmless one-token dummy block; KV
                     # writes use slot=-1 and their results are masked in Qwen.
                     arguments["actual_seq_lengths_kv"] = [max(length, 1) for length in lengths]
-                torch.npu.graph_task_update_begin(self.update_stream, task["handle"])
-                try:
-                    torch_npu.npu_fused_infer_attention_score.out(**arguments)
-                finally:
-                    torch.npu.graph_task_update_end(self.update_stream)
-                # Keep the exact submitted host arrays alive with this task.
-                # Capture-time arguments stay separate so diagnostics can
-                # distinguish dummy lengths from this replay's update.
-                task["last_update_arguments"] = arguments
+                previous = task.get("last_update_arguments")
+                reuse = (
+                    not capture
+                    and task.get("runtime_update_count", 0) > 0
+                    and task.get("updated_handle") is task["handle"]
+                    and previous is not None
+                    and previous["actual_seq_lengths_kv"] == arguments["actual_seq_lengths_kv"]
+                )
+                if not reuse:
+                    torch.npu.graph_task_update_begin(self.update_stream, task["handle"])
+                    try:
+                        torch_npu.npu_fused_infer_attention_score.out(**arguments)
+                    finally:
+                        torch.npu.graph_task_update_end(self.update_stream)
+                    # Retain the EXACT submitted host arrays, including when
+                    # later replays reuse the task. Other arguments are fixed
+                    # graph buffers; only the host KV lengths vary per step.
+                    task["last_update_arguments"] = arguments
+                    task["updated_handle"] = task["handle"]
+                    task["runtime_update_count"] = task.get("runtime_update_count", 0) + int(not capture)
+                else:
+                    task["runtime_reuse_count"] = task.get("runtime_reuse_count", 0) + 1
                 task["last_update_was_capture"] = capture
-                task["runtime_update_count"] = task.get("runtime_update_count", 0) + int(not capture)
                 task["gate"].record(self.update_stream)
 
     def run(self, runner, context, model_inputs, output_rows):
@@ -637,16 +1258,26 @@ class MoETokenCutModelGraph:
                 raise RuntimeError("token-cut startup capture requires an empty request state")
             communicate = False
         else:
+            if self._replay_inflight:
+                raise RuntimeError("cannot enter graph agreement before the previous replay completed")
             local_eligible = (state.active or not state._request_ids) and (
                 getattr(context.moe_comm_type, "name", None) == "MC2"
             )
-            flags = torch.tensor(
-                [not local_eligible, state.allow_cut_this_forward, state.active],
-                dtype=torch.int32,
-                device=runner.device,
-            )
+            if self._agreement_flags is None:
+                self._agreement_flags = torch.empty(3, dtype=torch.int32, device=runner.device)
+                self._agreement_cpu = torch.empty(
+                    3, dtype=torch.int32, device="cpu", pin_memory=torch.device(runner.device).type == "npu"
+                )
+            self._agreement_cpu.numpy()[:] = (not local_eligible, state.allow_cut_this_forward, state.active)
+            flags = self._agreement_flags
+            flags.copy_(self._agreement_cpu, non_blocking=torch.device(runner.device).type == "npu")
             dist.all_reduce(flags, op=dist.ReduceOp.MAX, group=get_mc2_group().device_group)
-            incompatible, communicate, any_active = flags.cpu().tolist()
+            self._agreement_cpu.copy_(flags, non_blocking=False)
+            incompatible, communicate, any_active = self._agreement_cpu.tolist()
+            # Every rank enters this collective only after its preceding model
+            # graph completed (the completion wait inside finish). Reading its result
+            # therefore also acknowledges completion across the whole group.
+            # This agreement replaces the later redundant mailbox barrier.
             if incompatible or not any_active:
                 # Retain eager handling of pending rows, but create no new cuts in
                 # this globally non-decode round. Never mix eager and graph stores.
@@ -690,7 +1321,12 @@ class MoETokenCutModelGraph:
                     actual_seq_lengths_q=list(range(1, self.capacity + 1)),
                 )
         frame = self.frame
-        frame.prepare_inputs(model_inputs["input_ids"], model_inputs["positions"], source)
+        frame.prepare_inputs(
+            model_inputs["input_ids"],
+            model_inputs["positions"],
+            source,
+            bounded_slots=self.observe_step is None and bounded_runner_slots(runner, source, len(state._request_ids)),
+        )
         from vllm.config import CUDAGraphMode
 
         from vllm_ascend.compilation.acl_graph import ACLGraphWrapper
@@ -736,10 +1372,6 @@ class MoETokenCutModelGraph:
                 self.update_stream.synchronize()
                 for task in frame.attention_tasks.values():
                     task["ready_wait"] = CapturedReadyWait(task["ready"], self.update_stream)
-                with torch.npu.stream(self.update_stream):
-                    for task in frame.attention_tasks.values():
-                        task["gate"].reset(self.update_stream)
-                self.update_stream.synchronize()
                 # Both native and FIA gates received startup records. A bare
                 # reset cannot drain value-events and lets the first replay
                 # execute a stale task before its runtime update arrives.
@@ -752,22 +1384,26 @@ class MoETokenCutModelGraph:
                 return output[:output_rows]
             if not captured:
                 raise RuntimeError("token-cut model graph missing; capture_model must run before inference")
-            # Do not reuse the native no-ack HCCL mailbox until all ranks
-            # have completed the preceding invocation.
-            torch.npu.current_stream().synchronize()
-            dist.barrier(group=get_mc2_group().device_group)
             frame.prepare_caches(
                 communicate=bool(communicate),
                 allow_cut=state.allow_cut_this_forward,
                 allow_restore=state.allow_restore_this_forward,
             )
-            frame.generation += len(frame.layers)
+            # Identity/refill-only kernels do not exchange window messages.
+            # Keep their integer attributes stable so repeated rounds can reuse
+            # task parameters. All ranks advance together on communicating rounds.
+            if communicate:
+                frame.generation += len(frame.layers)
             runner._update_full_graph_params_if_needed(context, self.capacity, token_cut_phase="before_replay")
+            self._replay_inflight = True
             output = run_model()  # ACLGraphWrapper selects and replays the cached entry.
             runner._update_full_graph_params_if_needed(context, self.capacity)
-            torch.npu.current_stream().synchronize()
+            result = frame.finish(output, output_rows, verify=self.observe_step is not None)
+            # finish's first readback (or identity wait) proves completion.
+            # Leave inflight set on any failure: never admit another agreement
+            # or reuse graph buffers after an incomplete/failed completion.
+            self._replay_inflight = False
             self.replays += 1
-            result = frame.finish(output, output_rows)
             if self.observe_step is not None:
                 self.observe_step(frame)
             return result
