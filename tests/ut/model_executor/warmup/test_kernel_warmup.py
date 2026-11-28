@@ -163,17 +163,23 @@ def test_dspark_walker_registers_v41_logical_mode(mock_register):
     from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
 
     worker, _ = _make_worker()
-    builder = MagicMock(_supports_device_ops=True, _cache_kind="swa", _window_size=944)
+    builder = MagicMock(_supports_device_ops=True, _cache_kind="swa", _window_size=124, _dspark_num_query_per_req=5)
     builder.__class__ = AscendDSAV41MetadataBuilder
-    builder.vllm_config = SimpleNamespace(speculative_config=SimpleNamespace(method="dspark", num_speculative_tokens=3))
+    builder.vllm_config = SimpleNamespace(
+        speculative_config=SimpleNamespace(
+            method="dspark",
+            num_speculative_tokens=4,
+            draft_model_config=SimpleNamespace(hf_config=SimpleNamespace(sample_from_anchor=False)),
+        )
+    )
     group = MagicMock()
     group.get_metadata_builder.return_value = builder
     worker.model_runner.speculator = SimpleNamespace(attn_groups=[group])
 
     assert kw._register_dspark_swa_indices_warmup(worker) == 1
     assert mock_register.call_args.kwargs["output_mode"] == "logical"
-    assert mock_register.call_args.kwargs["window_size"] == 944
-    assert mock_register.call_args.kwargs["index_width"] == 1024
+    assert mock_register.call_args.kwargs["window_size"] == 124
+    assert mock_register.call_args.kwargs["index_width"] == 256
 
 
 def test_v2_initialize_kv_cache_upstream_holds_registry_window():

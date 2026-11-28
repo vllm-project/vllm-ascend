@@ -279,7 +279,7 @@ def test_reused_buffers_clear_inactive_rows(use_graph, output_mode):
     seq_lens = seq_lens_cpu.to(DEVICE)
     block_table = block_table_cpu.to(DEVICE)
     num_decode_tokens = num_reqs * (num_speculative_tokens + 1)
-    index_width = ((window_size + num_speculative_tokens + 127) // 128) * 128
+    index_width = ((window_size + num_speculative_tokens + 1 + 127) // 128) * 128
     slots_buf = torch.full((num_decode_tokens, 1, index_width), 12345, dtype=torch.int32, device=DEVICE)
     is_logical = output_mode == OUTPUT_MODE_LOGICAL
     lens_shape = (num_decode_tokens, 1) if is_logical else (num_decode_tokens,)
@@ -839,3 +839,82 @@ def test_capacity_boundaries_empty_overflow_and_large_q_len():
     )
     torch.testing.assert_close(out_slots.cpu(), ref_slots, rtol=0, atol=0)
     torch.testing.assert_close(out_lens.cpu(), ref_lens, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize(
+    ("window_size", "expected_index_width"),
+    [
+        pytest.param(512, 640, id="w512-idx640"),
+        pytest.param(8192, 8320, id="w8192-idx8320"),
+    ],
+)
+@pytest.mark.parametrize("output_mode", [OUTPUT_MODE_PHYSICAL, OUTPUT_MODE_LOGICAL])
+def test_unaligned_width_pad_cleanup_preserves_trailing_sentinel(
+    window_size,
+    expected_index_width,
+    output_mode,
+):
+    """Unaligned index_width pad-row cleanup must respect col_mask and preserve trailing sentinels."""
+    num_reqs, max_num_reqs, num_speculative_tokens, block_size = 2, 4, 3, 128
+    if not dspark_swa_indices_supported(block_size, 128, output_mode=output_mode):
+        pytest.skip("triton fast path not supported in this environment")
+
+    max_seq_len = window_size + 512
+    max_num_blocks = (max_seq_len + block_size - 1) // block_size + 2
+    qsl_cpu, seq_lens_cpu, bt_cpu = _make_inputs(
+        num_reqs, num_speculative_tokens, window_size, block_size, max_seq_len, max_num_blocks
+    )
+    nqp = num_speculative_tokens + 1
+    T_active = num_reqs * nqp
+    T_padded = max_num_reqs * nqp
+    sentinel, sentinel_pad = 1234567, 1024
+    slots_elements = T_padded * expected_index_width
+
+    backing = torch.full((slots_elements + sentinel_pad,), sentinel, dtype=torch.int32, device=DEVICE)
+    slots_buf = backing[:slots_elements].view(T_padded, 1, expected_index_width)
+    slots_buf.fill_(12345)
+
+    is_logical = output_mode == OUTPUT_MODE_LOGICAL
+    lens_dtype = torch.int32 if is_logical else torch.int64
+    lens_backing = torch.full((T_padded + 64,), sentinel, dtype=lens_dtype, device=DEVICE)
+    lens_buf = lens_backing[:T_padded].view(T_padded, 1) if is_logical else lens_backing[:T_padded]
+    lens_buf.fill_(777)
+
+    out_slots, out_lens = build_dspark_swa_indices_triton(
+        None if is_logical else bt_cpu.to(DEVICE),
+        num_speculative_tokens,
+        window_size,
+        1 if is_logical else block_size,
+        qsl_cpu.to(DEVICE),
+        seq_lens_cpu.to(DEVICE),
+        num_decode_tokens=T_active,
+        index_width=expected_index_width,
+        indices_output=slots_buf,
+        lens_output=lens_buf,
+        max_num_reqs=max_num_reqs,
+        output_mode=output_mode,
+    )
+
+    ref_slots, ref_lens = eager_dspark_swa_indices(
+        bt_cpu,
+        num_speculative_tokens,
+        window_size,
+        block_size,
+        qsl_cpu,
+        seq_lens_cpu,
+        num_decode_tokens=T_active,
+        index_width=expected_index_width,
+        output_mode=output_mode,
+    )
+    torch.testing.assert_close(out_slots.cpu(), ref_slots, rtol=0, atol=0)
+    torch.testing.assert_close(out_lens.cpu(), ref_lens, rtol=0, atol=0)
+    assert torch.all(slots_buf[T_active:] == -1)
+    assert torch.all(lens_buf[T_active:] == 0)
+    expected_slots_tail = torch.full((sentinel_pad,), sentinel, dtype=torch.int32, device=DEVICE)
+    expected_lens_tail = torch.full((64,), sentinel, dtype=lens_dtype, device=DEVICE)
+    assert torch.equal(backing[slots_elements:], expected_slots_tail)
+    assert torch.equal(lens_backing[T_padded:], expected_lens_tail)
