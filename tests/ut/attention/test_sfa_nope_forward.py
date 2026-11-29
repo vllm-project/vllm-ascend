@@ -57,6 +57,7 @@ def test_nope_exec_kv_preserves_padding_and_special_values(block_size, dtype, sl
         kv_a_layernorm=lambda x: x,
         enable_sparse_sfa_c8=False,
         enable_sparse_sfa_hif8=False,
+        uses_packed_sfa_main_cache=False,
     )
     impl._exec_kv_local = AscendSFAImpl._exec_kv_local.__get__(impl)
     native = sparse_mla.torch_npu.npu_scatter_nd_update_
@@ -82,6 +83,7 @@ def test_nope_exec_kv_trims_unused_slots_and_converts_values():
         kv_a_layernorm=lambda x: x,
         enable_sparse_sfa_c8=False,
         enable_sparse_sfa_hif8=False,
+        uses_packed_sfa_main_cache=False,
     )
     impl._exec_kv_local = AscendSFAImpl._exec_kv_local.__get__(impl)
     AscendSFAImpl.exec_kv(impl, values, None, None, (cache,), slots, None)
@@ -104,6 +106,7 @@ def test_nope_exec_kv_rejects_unmergeable_pages():
         kv_a_layernorm=lambda x: x,
         enable_sparse_sfa_c8=False,
         enable_sparse_sfa_hif8=False,
+        uses_packed_sfa_main_cache=False,
     )
     impl._exec_kv_local = AscendSFAImpl._exec_kv_local.__get__(impl)
     with (
@@ -317,6 +320,7 @@ def test_sparse_mla_full_forward_uses_real_rows_and_latent_values(graph_mode, em
     )
     ascend_config = SimpleNamespace(
         enable_sparse_sfa_c8=enable_c8,
+        enable_sparse_sfa_fp4=False,
         enable_sparse_sfa_turboquant=False,
         enable_mlapo=False,
         rl_config=SimpleNamespace(enabled=False),

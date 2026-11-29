@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 import torch_npu  # noqa: F401
-from vllm.config import VllmConfig
+from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.distributed import get_pcp_group
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorHandshakeMetadata,
@@ -21,6 +21,7 @@ from vllm.distributed.parallel_state import (
     get_tp_group,
 )
 from vllm.logger import logger
+from vllm.model_executor.layers.attention.mla_attention import MLAAttention
 from vllm.utils.network_utils import get_ip
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import (
@@ -37,7 +38,11 @@ from vllm_ascend.core.kv_cache_compat import (
     UniformTypeKVCacheSpecs,
     get_group_layout,
 )
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec, is_circular_kv_cache_spec
+from vllm_ascend.core.kv_cache_interface import (
+    AscendMLAAttentionSpec,
+    AscendSFAIndexerCacheSpec,
+    is_circular_kv_cache_spec,
+)
 from vllm_ascend.core.kv_cache_placement import map_kvpp_layers_to_owners
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
@@ -64,6 +69,7 @@ from vllm_ascend.distributed.utils import (
     get_decode_context_model_parallel_rank,
     get_decode_context_model_parallel_world_size,
 )
+from vllm_ascend.quantization.methods.kv_cache.sfa_fp4 import fp4_sfa_cache_identity
 from vllm_ascend.utils import get_kv_cache_tensor_layers
 
 if TYPE_CHECKING:
@@ -603,6 +609,8 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         block_shapes_per_layer: list[list[tuple[int, ...]]] = []
         block_size_scales_per_layer: list[list[int]] = []
         indexer_replication_sizes: list[int] = []
+        fp4_cache_identities: dict[str, tuple[str, str]] = {}
+        fp4_layers: dict[str, MLAAttention] | None = None
         configured_layer_names: set[str] = set()
 
         for tensor_config in self.kv_cache_config.kv_cache_tensors:
@@ -631,6 +639,12 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
 
                 spec_index = self.layer_name_to_spec_index[layer_name]
                 spec = self.kv_cache_specs[spec_index]
+                if isinstance(spec, AscendMLAAttentionSpec) and spec.cache_sparse_sfa_fp4:
+                    if fp4_layers is None:
+                        fp4_layers = get_layers_from_vllm_config(self.vllm_config, MLAAttention)
+                    fp4_cache_identities[layer_name] = fp4_sfa_cache_identity(
+                        spec.head_size, fp4_layers[layer_name].impl.fp4_latent_scale
+                    )
                 caches = as_kv_cache_tensors(cache_or_caches)
                 # KVPP and layerwise reuse can store indexer K and scales in
                 # separate buffers on the peer. Always advertise per-component
@@ -714,6 +728,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
             dcp_sharded=[self.kv_cache_specs[self.layer_name_to_spec_index[name]].dcp_sharded for name in layer_names],
             local_ip=self.side_channel_host,
             handshake_port=self.handshake_port,
+            fp4_cache_identities=fp4_cache_identities,
         )
         self.transfer_metadata = transfer_metadata
         self.xfer_handshake_metadata = transfer_metadata

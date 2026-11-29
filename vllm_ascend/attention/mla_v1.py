@@ -229,13 +229,22 @@ class AscendMLAAttention(MLAAttention):
         head_size, dtype, cache_dtype_str, use_sfa_turboquant, use_sfa_c8, use_sfa_hif8 = self._get_kv_cache_format(
             spec
         )
+        use_sfa_fp4 = getattr(self.impl, "enable_sparse_sfa_fp4", False) is True
+        if use_sfa_fp4:
+            values["kv_quant_mode"] = KVQuantMode.CUSTOM
         speculative_config = getattr(vllm_config, "speculative_config", None)
         draft_config = getattr(speculative_config, "draft_model_config", None)
         if (
             (is_draft or self.is_draft_layer)
             and getattr(speculative_config, "method", None) == "dspark"
             and getattr(getattr(draft_config, "hf_config", None), "model_type", None) == "k3_dspark"
-            and not (use_sfa_turboquant or use_sfa_c8 or use_sfa_hif8 or getattr(self.impl, "fa_quant_layer", False))
+            and not (
+                use_sfa_turboquant
+                or use_sfa_c8
+                or use_sfa_fp4
+                or use_sfa_hif8
+                or getattr(self.impl, "fa_quant_layer", False)
+            )
             and self.impl.dtype in (torch.bfloat16, torch.float16)
         ):
             # The target may request FP8 while the draft is unquantized. Keep
@@ -257,6 +266,7 @@ class AscendMLAAttention(MLAAttention):
             ),
             cache_sparse_sfa_turboquant=use_sfa_turboquant,
             cache_sparse_sfa_c8=use_sfa_c8,
+            cache_sparse_sfa_fp4=use_sfa_fp4,
             cache_sparse_sfa_hif8=use_sfa_hif8,
             store_on_host=(
                 # Only draft layers owned by the DSpark resident protocol stay
@@ -277,7 +287,8 @@ class AscendMLAAttention(MLAAttention):
         # Keep TurboQuant's existing precedence when both SFA switches are set.
         use_sfa_turboquant = getattr(self.impl, "enable_sparse_sfa_turboquant", False)
         use_sfa_c8 = not use_sfa_turboquant and getattr(self.impl, "enable_sparse_sfa_c8", False)
-        use_packed_sfa = use_sfa_turboquant or use_sfa_c8
+        use_sfa_fp4 = getattr(self.impl, "enable_sparse_sfa_fp4", False) is True
+        use_packed_sfa = use_sfa_turboquant or use_sfa_c8 or use_sfa_fp4
         use_fa_quant = getattr(self.impl, "fa_quant_layer", False)
         # HIF8 C8 is per-layer (ModelSlim QK_HIF8_PER_TENSOR recipe) and never
         # coexists with the packed C8/TurboQuant layouts or dense FA quant.
@@ -290,7 +301,9 @@ class AscendMLAAttention(MLAAttention):
         if use_packed_sfa:
             head_size = self.impl.sfa_qsfa_packed_kv_head_dim
             cache_dtype_str = self.impl.kv_cache_dtype
-            if use_sfa_turboquant:
+            if use_sfa_fp4:
+                dtype = torch.uint8
+            elif use_sfa_turboquant:
                 dtype = torch.int8
             else:
                 dtype = self.impl.c8_cache_dtype

@@ -7,10 +7,12 @@ import sys
 import threading
 import types
 import unittest
+from collections import defaultdict
 from dataclasses import dataclass
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import msgspec
 import torch
 import zmq
 
@@ -597,6 +599,19 @@ class TestKVCacheRecvingLayerThread(unittest.TestCase):
             layer_metadata={"layer0": _make_layer_metadata()},
         )
         self.ready_event = threading.Event()
+
+    def test_fp4_metadata_rejects_incompatible_peers_without_addresses(self):
+        identity = ("fp4_352", "scale")
+        self.meta.layer_metadata["layer0"].fp4_cache_identity = identity
+        thread = KVCacheRecvingLayerThread(0, 6000, 1, 1, "decode", self.meta, self.ready_event)
+
+        for producer in ({}, {"layer0": ["fp4_288", "scale"]}, {"layer0": ["fp4_352", "other"]}):
+            with self.subTest(producer=producer):
+                reply = thread._metadata_for_peer(producer)
+                self.assertIn("FP4 cache identity mismatch", reply.fp4_error)
+                self.assertEqual(reply.layer_metadata, {})
+                self.assertEqual(reply.te_rpc_port, 0)
+        self.assertIs(thread._metadata_for_peer({"layer0": list(identity)}), self.meta)
 
     def test_get_and_clear_done_requests(self):
         th = KVCacheRecvingLayerThread(
@@ -1351,7 +1366,7 @@ def _make_worker_for_cache_write_event_test():
     worker.pd_head_ratio = 1
     worker.enable_c8_quant = False
     worker.enable_kv_quant = False
-    worker.sparse_sfa_c8_layers = set()
+    worker.sparse_sfa_packed_layers = set()
     worker.kv_cache_specs = [MagicMock()]
     worker.kv_send_layer_thread = MagicMock()
     worker.update_decoder_info = MagicMock(side_effect=lambda _req_id, req_meta: req_meta)
@@ -1398,7 +1413,7 @@ def test_mooncake_save_records_fallback_event_without_early_hook():
 
 def test_sparse_sfa_c8_save_skips_legacy_quantization_and_preserves_reuse_gate():
     worker, metadata = _make_worker_for_cache_write_event_test()
-    worker.sparse_sfa_c8_layers = {"layer0"}
+    worker.sparse_sfa_packed_layers = {"layer0"}
     worker.enable_c8_quant = True
     worker.enable_kv_quant = True
     worker.vllm_config.quant_config = SimpleNamespace(c8_quant_layers=[0], kvcache_quant_layers=[0])
@@ -1644,6 +1659,32 @@ class TestMooncakeLayerwiseConnectorWorker(unittest.TestCase):
         self.assertIsNotNone(worker.kv_send_layer_thread)
         self.assertIsNone(worker.kv_recv_layer_thread)
 
+    def test_layerwise_fp4_producer_checks_decoder_identity_before_transfer(self):
+        worker, layer_name = self._make_packed_sfa_worker()
+        expected = ("fp4_352", "scale")
+        worker.layer_metadata = {layer_name: _make_layer_metadata(fp4_cache_identity=expected)}
+        worker.remote_layer_metadata = defaultdict(dict)
+        worker.remote_te_port = defaultdict(dict)
+        worker.pd_head_ratio = 2
+        worker.encoder = msgspec.msgpack.Encoder()
+        worker.decoder = msgspec.msgpack.Decoder(MooncakeAgentMetadata)
+        req = SimpleNamespace(remote_engine_id="decoder", remote_port=6000, remote_host="localhost")
+        peer = MooncakeAgentMetadata(
+            te_rpc_port=7000, layer_metadata={layer_name: _make_layer_metadata(fp4_cache_identity=("fp4_352", "other"))}
+        )
+        module = "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_layerwise_connector"
+        with (
+            patch.object(worker, "_get_remote_socket"),
+            patch(f"{module}.ensure_zmq_send") as send,
+            patch(f"{module}.ensure_zmq_recv", return_value=msgspec.msgpack.encode(peer)),
+            self.assertRaisesRegex(ValueError, "FP4 cache identity mismatch"),
+        ):
+            worker.update_decoder_info("req0", req)
+        message = msgspec.msgpack.decode(send.call_args.args[1])
+        self.assertEqual(message[2], {layer_name: list(expected)})
+        self.assertNotIn("decoder", worker.remote_layer_metadata)
+        self.mock_transfer_engine.batch_transfer_sync_write.assert_not_called()
+
     def test_register_kv_caches_consumer(self):
         self.vllm_config.kv_transfer_config.is_kv_producer = False
         self.vllm_config.kv_transfer_config.is_kv_consumer = True
@@ -1720,7 +1761,7 @@ class TestMooncakeLayerwiseConnectorWorker(unittest.TestCase):
                 with patch.object(worker, "create_kv_buffer") as create_buffer:
                     worker.register_kv_caches(caches)
                 create_buffer.assert_not_called()
-                self.assertEqual(worker.sparse_sfa_c8_layers, {layer_name})
+                self.assertEqual(worker.sparse_sfa_packed_layers, {layer_name})
                 self.assertEqual(worker.attn_resharding_group_idx, set())
                 self.assertEqual(len(worker.layer_metadata[layer_name].block_len), 1)
                 self.assertEqual(len(worker.layer_metadata[indexer_name].block_len), 2)
@@ -1756,12 +1797,12 @@ class TestMooncakeLayerwiseConnectorWorker(unittest.TestCase):
         with patch.object(worker, "create_kv_buffer") as create_buffer:
             worker.register_kv_caches({layer_name: (cache,)})
         create_buffer.assert_not_called()
-        self.assertEqual(worker.sparse_sfa_c8_layers, {layer_name})
+        self.assertEqual(worker.sparse_sfa_packed_layers, {layer_name})
 
     def test_register_kv_caches_still_rejects_turboquant_main_cache(self):
         worker, layer_name = self._make_packed_sfa_worker(c8=False)
 
-        with self.assertRaisesRegex(NotImplementedError, "does not support packed SFA main KV caches"):
+        with self.assertRaisesRegex(NotImplementedError, "does not support TurboQuant SFA main KV caches"):
             worker.register_kv_caches({layer_name: (MagicMock(),)})
 
         self.assertEqual(worker.layer_metadata, {})

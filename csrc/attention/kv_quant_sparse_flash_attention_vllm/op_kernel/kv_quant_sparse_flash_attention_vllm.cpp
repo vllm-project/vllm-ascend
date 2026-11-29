@@ -76,7 +76,13 @@ __aicore__ inline void DispatchKernelDtype310Impl(
     __gm__ uint8_t *actualSeqLengthsKV, __gm__ uint8_t *attentionOut,
     __gm__ uint8_t *softmaxMax, __gm__ uint8_t *softmaxSum, __gm__ uint8_t *user, __gm__ uint8_t *tiling, TPipe &tPipe)
 {
-    if constexpr (ORIG_DTYPE_QUERY == DT_BF16 && ORIG_DTYPE_KEY == DT_FLOAT8_E4M3FN &&
+    if constexpr (ORIG_DTYPE_QUERY == DT_BF16 && ORIG_DTYPE_KEY == DT_UINT8 &&
+                  ORIG_DTYPE_ATTENTION_OUT == DT_BF16) {
+        QSFA_OP_IMPL(BaseApi::KvQuantSparseFlashAttentionVllmMla, KvQuantSparseFlashAttentionVllmTilingDataMla,
+            bfloat16_t, uint8_t, float, bfloat16_t, FLASH_DECODE, PAGE_ATTENTION,
+            static_cast<QSFA_LAYOUT>(LAYOUT_T), static_cast<QSFA_LAYOUT>(KV_LAYOUT_T),
+            static_cast<QSFATemplateMode>(TEMPLATE_MODE), IS_SPLIT_G, NO_ROPE, IS_VEC_S2PHYADDR);
+    } else if constexpr (ORIG_DTYPE_QUERY == DT_BF16 && ORIG_DTYPE_KEY == DT_FLOAT8_E4M3FN &&
                   ORIG_DTYPE_ATTENTION_OUT == DT_BF16) {
         QSFA_OP_IMPL(BaseApi::KvQuantSparseFlashAttentionVllmMla, KvQuantSparseFlashAttentionVllmTilingDataMla,
             bfloat16_t, fp8_e4m3fn_t, float, bfloat16_t, FLASH_DECODE, PAGE_ATTENTION,
@@ -128,9 +134,11 @@ __aicore__ inline void DispatchKernelDtype310(
     constexpr auto kvDtype = ORIG_DTYPE_KEY;
     constexpr bool isInt8 = kvDtype == DT_INT8;
     constexpr bool isFp8E4M3 = kvDtype == DT_FLOAT8_E4M3FN;
-    const bool noRope = meta->baseParams.dSizeVInput == qsfa_a5::kNoRopePackedBytes;
-    if constexpr (PAGE_ATTENTION && (isInt8 || isFp8E4M3)) {
-        if (qsfa_a5::SupportsAddressPrecomputeKv(isInt8, isFp8E4M3, noRope) &&
+    constexpr bool isFp4 = kvDtype == DT_UINT8;
+    const bool noRope =
+        meta->baseParams.dSizeVInput == (isFp4 ? qsfa_a5::kFp4NoRopePackedBytes : qsfa_a5::kNoRopePackedBytes);
+    if constexpr (PAGE_ATTENTION && (isInt8 || isFp8E4M3 || isFp4)) {
+        if (qsfa_a5::SupportsAddressPrecomputeKv(isInt8, isFp8E4M3, noRope, isFp4) &&
             qsfa_a5::CanPrecomputeAddresses(meta->baseParams.blockSize, meta->baseParams.maxBlockNumPerBatch,
                 meta->baseParams.sparseBlockCount, meta->baseParams.sparseMode, IS_SPLIT_G, noRope)) {
             if (noRope) {
@@ -138,7 +146,7 @@ __aicore__ inline void DispatchKernelDtype310(
                     IS_SPLIT_G, true, true>(query, key, value, sparseIndices, keyScale, valueScale, blocktable,
                     actualSeqLengthsQuery, actualSeqLengthsKV, attentionOut, softmaxMax, softmaxSum, user, tiling,
                     tPipe);
-            } else if constexpr (isInt8) {
+            } else if constexpr (isInt8 || isFp4) {
                 DispatchKernelDtype310Impl<FLASH_DECODE, PAGE_ATTENTION, LAYOUT_T, KV_LAYOUT_T, TEMPLATE_MODE,
                     IS_SPLIT_G, false, true>(query, key, value, sparseIndices, keyScale, valueScale, blocktable,
                     actualSeqLengthsQuery, actualSeqLengthsKV, attentionOut, softmaxMax, softmaxSum, user, tiling,
@@ -147,7 +155,7 @@ __aicore__ inline void DispatchKernelDtype310(
             return;
         }
     }
-    if constexpr (isInt8 || isFp8E4M3) {
+    if constexpr (isInt8 || isFp8E4M3 || isFp4) {
         if (noRope) {
             DispatchKernelDtype310Impl<FLASH_DECODE, PAGE_ATTENTION, LAYOUT_T, KV_LAYOUT_T, TEMPLATE_MODE,
                 IS_SPLIT_G, true, false>(query, key, value, sparseIndices, keyScale, valueScale, blocktable,

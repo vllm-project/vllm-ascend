@@ -668,12 +668,12 @@ class NPUPlatform(Platform):
     def _align_hybrid_block_size(cls, vllm_config: VllmConfig, backend_cls) -> None:
         if (
             vllm_config.model_config.use_mla
-            and vllm_config.cache_config.cache_dtype in ("int8", "fp8")
+            and vllm_config.cache_config.cache_dtype in ("int8", "fp8", "fp4")
             and model_uses_kpool_indexer(vllm_config.model_config)
         ):
             from vllm.model_executor.models.config import HybridAttentionMambaModelConfig
 
-            # Reuse Ascend's packed C8 geometry, including scale bytes and
+            # Reuse Ascend's packed SFA geometry, including scale bytes and
             # compressed indexer alignment, after the backend selects its block size.
             HybridAttentionMambaModelConfig.verify_and_update_config(vllm_config)
             return
