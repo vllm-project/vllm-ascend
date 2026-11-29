@@ -167,6 +167,8 @@ DP reset 会广播到各引擎，但 API 返回值不能证明每个 rank 都已
 
 ## 3. 结果
 
+需要定位 16K 输入下的 TTFT/TPOT 瓶颈时，使用 [16K/10 profiling 脚本](vq2a8_profiling_16k.md)，先记录未采集的参考值，再采集 CPU/NPU 时间线。
+
 脚本启动时在本次时间戳目录创建 `summary.json`，并打印完整路径。每完成一个“用例 × 并发 × 轮次”且校验通过，就立即更新一次，不等待后续用例。
 例如默认 TP4、PC0 的文件位于 `benchmark-results/batch-throughput/tp4/pc0/<时间戳>/summary.json`。
 
