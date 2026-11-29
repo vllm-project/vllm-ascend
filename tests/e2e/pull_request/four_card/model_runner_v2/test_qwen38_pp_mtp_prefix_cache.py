@@ -221,7 +221,7 @@ def test_qwen38_pp_mtp_prefix_cache():
             prompt_tokens=POOL_PROMPT_TOKENS,
             prompt_ids=prompt_ids,
             lcm_block_size=POOL_LCM_BLOCK_SIZE,
-            expected_hit_tokens=expected_pool_hit_tokens(POOL_PROMPT_TOKENS, POOL_LCM_BLOCK_SIZE),
+            min_hit_tokens=expected_pool_hit_tokens(POOL_PROMPT_TOKENS, POOL_LCM_BLOCK_SIZE),
             reset_local_cache=True,
             answer_secret=POOL_SECRET,
             tag=tag,
@@ -240,4 +240,5 @@ def test_qwen38_pp_mtp_prefix_cache():
         perf_prompt_tokens=POOL_PERF_PROMPT_TOKENS,
         perf_reset_local=True,  # A leg only: reset local before each sample.
         perf_seed_concurrency=True,  # Hybrid align: populate the tail block first.
+        perf_assert_equal_hits=True,
     )

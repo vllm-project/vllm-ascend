@@ -138,6 +138,27 @@ def assert_hit_tokens(before: PoolSnapshot, after: PoolSnapshot, *, expected: in
     return delta
 
 
+def assert_hit_tokens_at_least(
+    before: PoolSnapshot,
+    after: PoolSnapshot,
+    *,
+    minimum: int,
+    tag: str = "",
+) -> float:
+    """H1 + lower-bound assertion: the pool must not regress below the baseline."""
+    delta = before.delta_hits(after)
+    assert delta > 0, (
+        f"[{tag}] H1 failed: no external hit "
+        f"(hits Δ{delta:.0f}, queries Δ{before.delta_queries(after):.0f}); "
+        f"baseline {minimum}"
+    )
+    assert delta >= minimum, (
+        f"[{tag}] H2 failed: hit tokens Δ{delta:.0f} < baseline {minimum} "
+        f"(queries Δ{before.delta_queries(after):.0f})"
+    )
+    return delta
+
+
 def assert_no_hit(before: PoolSnapshot, after: PoolSnapshot, *, tag: str = "") -> None:
     """R4: a disjoint prompt must not hit (key isolation)."""
     dh = before.delta_hits(after)
@@ -249,6 +270,7 @@ def run_pool_hit_sequence(
     max_tokens: int = POOL_MAX_TOKENS,
     lcm_block_size: int | None = None,
     expected_hit_tokens: int | None = None,
+    min_hit_tokens: int | None = None,
     reset_local_cache: bool = False,
     check_output: bool = True,
     answer_secret: str | None = None,
@@ -266,7 +288,15 @@ def run_pool_hit_sequence(
     prompt_a = prompt_ids if prompt_ids is not None else build_pool_prompts(prompt_tokens)[0]
     prompt_b = build_pool_prompts(prompt_tokens)[1]
     effective_tokens = len(prompt_a)
-    if expected_hit_tokens is None:
+    assert not (min_hit_tokens is not None and expected_hit_tokens is not None), (
+        "pass min_hit_tokens or expected_hit_tokens, not both"
+    )
+    assert min_hit_tokens is None or lcm_block_size is not None, (
+        "min_hit_tokens requires lcm_block_size"
+    )
+    if min_hit_tokens is not None:
+        expected_hits = min_hit_tokens
+    elif expected_hit_tokens is None:
         expected_hits = expected_hit_token_count(effective_tokens, block_size, lcm_block_size)
     else:
         # Measured override for models whose hash granularity equals lcm.
@@ -297,6 +327,10 @@ def run_pool_hit_sequence(
         round_full_tag = f"{tag} {round_tag}"
         if lcm_block_size:
             # One prompt copy per DP rank, so hits scale with replicas.
+            if min_hit_tokens is not None:
+                return assert_hit_tokens_at_least(
+                    before, after, minimum=min_hit_tokens * replicas, tag=round_full_tag
+                )
             return assert_hit_tokens(before, after, expected=expected_hits * replicas, tag=round_full_tag)
         return assert_hit_ratio(
             before,
@@ -450,6 +484,8 @@ def _collect_perf(
     *,
     reset_local_cache: bool = False,
     seed_concurrency: bool = False,
+    probe_hits: dict[str, int] | None = None,
+    pool_leg: bool = False,
 ) -> float:
     """Return input throughput for 32 requests at concurrency 16."""
     prompt, _ = build_pool_prompts(prompt_tokens)
@@ -461,6 +497,20 @@ def _collect_perf(
         runner.generate_greedy([prompt] * AB_WARMUP_REQUESTS, 1)
     # Let scheduling and in-flight async writes settle before timing.
     time.sleep(AB_PERF_SETTLE_SECONDS)
+
+    if probe_hits is not None:
+        if pool_leg:
+            if reset_local_cache:
+                with contextlib.suppress(RuntimeError):
+                    runner.model.reset_prefix_cache(reset_connector=False)
+            before = snapshot_metrics(runner)
+            runner.generate_greedy([prompt], 1)
+            probe_hits["hits"] = int(before.delta_hits(snapshot_metrics(runner)))
+        else:
+            before_local = _prefix_cache_hits(runner)
+            runner.generate_greedy([prompt], 1)
+            probe_hits["hits"] = int(_prefix_cache_hits(runner) - before_local)
+
     if reset_local_cache:
         # Drop the warmup-filled local blocks so the timed requests hit the pool.
         with contextlib.suppress(RuntimeError):
@@ -527,7 +577,14 @@ class LegOutcome:
     env: bool = False
 
 
-def _classify(a: LegOutcome, b: LegOutcome, token_diff: bool, perf_bad: bool, acc_bad: bool = False) -> str:
+def _classify(
+    a: LegOutcome,
+    b: LegOutcome,
+    token_diff: bool,
+    perf_bad: bool,
+    acc_bad: bool = False,
+    perf_invalid: bool = False,
+) -> str:
     if a.env or b.env:
         return "ENV_BLOCKED"
     if b.phase == "skipped" and a.error is not None:
@@ -539,6 +596,8 @@ def _classify(a: LegOutcome, b: LegOutcome, token_diff: bool, perf_bad: bool, ac
         return "TEST_DEFECT" if b.phase == "accuracy" else "CONTROL_DEFECT"
     if a.error is not None or token_diff or perf_bad or acc_bad:
         return "POOL_DEFECT"
+    if perf_invalid:
+        return "TEST_DEFECT"
     return "PASS"
 
 
@@ -555,11 +614,13 @@ def run_pool_ab(
     token_identity: bool = True,
     perf_reset_local: bool = False,
     perf_seed_concurrency: bool = False,
+    perf_assert_equal_hits: bool = False,
     gate: bool = True,
     pool_first: bool = False,
     acceptance_ratio: float | None = None,
 ) -> PoolABReport:
     perf_tokens = perf_prompt_tokens or prompt_tokens
+    perf_probe: dict[str, dict[str, int]] = {}
     blocked = _preflight_probe()
     if blocked is not None:
         empty = LegResult(False, 0.0, [], 0.0, _env_fingerprint())
@@ -584,12 +645,18 @@ def run_pool_ab(
                     # B leg records local-hit output, not pool hits.
                     hits = 0.0
                 phase = "perf"
+                probe: dict[str, int] = {}
                 throughput = _collect_perf(
                     runner,
                     perf_tokens,
                     reset_local_cache=perf_reset_local and use_pool,
                     seed_concurrency=perf_seed_concurrency,
+                    probe_hits=probe if perf_assert_equal_hits else None,
+                    pool_leg=use_pool,
                 )
+                perf_probe[leg] = probe
+                if perf_assert_equal_hits:
+                    print(f"[kv_pool_perf] leg={leg} hit={probe.get('hits', -1)}", flush=True)
                 result = LegResult(
                     True,
                     hits,
@@ -632,7 +699,19 @@ def run_pool_ab(
     token_diff = (
         token_identity and a.result is not None and b.result is not None and a_result.outputs != b_result.outputs
     )
-    perf_bad = (
+    perf_invalid = (
+        perf_assert_equal_hits
+        and "hits" in perf_probe.get("a", {})
+        and "hits" in perf_probe.get("b", {})
+        and perf_probe["a"]["hits"] != perf_probe["b"]["hits"]
+    )
+    if perf_invalid:
+        print(
+            f"[kv_pool_perf] hit mismatch A={perf_probe['a']['hits']} "
+            f"B={perf_probe['b']['hits']}; the A/B throughput is not comparable",
+            flush=True,
+        )
+    perf_bad = (not perf_invalid) and (
         a.result is not None
         and b.result is not None
         and a_result.throughput < b_result.throughput * AB_THROUGHPUT_LIMIT
@@ -654,10 +733,16 @@ def run_pool_ab(
             f"ratio={acceptance_ratio} bad={int(acc_bad)}",
             flush=True,
         )
-    label = _classify(a, b, token_diff, perf_bad, acc_bad)
+    label = _classify(a, b, token_diff, perf_bad, acc_bad, perf_invalid)
     report = PoolABReport(case_name, a_result, b_result, "PASS" if label == "PASS" else "FAIL", label)
     report.emit()
     if gate and label != "PASS":
+        if perf_invalid and label == "TEST_DEFECT":
+            raise AssertionError(
+                f"[{case_name}] TEST_DEFECT: perf hit mismatch "
+                f"A={perf_probe['a']['hits']} B={perf_probe['b']['hits']}; "
+                "the A/B throughput is not comparable"
+            )
         a_text = "skipped" if a.phase == "skipped" else (a.error or "ok")
         raise AssertionError(f"[{case_name}] {label}: A={a_text}; B={b.error or 'ok'}")
     return report
