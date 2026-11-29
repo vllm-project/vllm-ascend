@@ -13,6 +13,7 @@ import torch
 from vllm.config import VllmConfig
 from vllm.v1.kv_cache_interface import KVCacheConfig
 
+from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakePullConnector
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import MooncakeTransferMetadata
@@ -325,45 +326,155 @@ class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
         return remote
 
     def _get_write_addresses(self, batch, pp, worker):
-        if batch.layer_name not in pp.hisparse_host_layers:
+        if not pp.hisparse_host_layers:
             return super()._get_write_addresses(batch, pp, worker)
         local = self.transfer_metadata
         i = self._layer_indices[batch.layer_name]
         j = pp.layer_names.index(batch.layer_name)
         bases = local.kv_caches_base_addr[i]
         dests = worker.kv_caches_base_addr[j]
-        if len(bases) not in (1, 2) or len(dests) != 1:
-            raise ValueError("HiSparse Push requires one Host Source and one or two P components")
         spec = self.kv_cache_specs[self.layer_name_to_spec_index[batch.layer_name]]
         tokens = local.layer_block_sizes[i] // local.block_size_scales[i][0]
+        if batch.layer_name not in pp.hisparse_host_layers:
+            if isinstance(spec, AscendSFAIndexerCacheSpec):
+                return _indexer_write_addresses(batch.requests, tokens, spec, local, i, bases, pp, j, dests)
+            return super()._get_write_addresses(batch, pp, worker)
+        if len(bases) not in (1, 2) or len(dests) != 1:
+            raise ValueError("HiSparse Push requires one Host Source and one or two P components")
         row_bytes, components = _mla_components(
             tokens, bases, local, i, pp.block_lens[j][0], spec, self.vllm_config.model_config
         )
         return _host_write_addresses(batch.requests, tokens, components, row_bytes, dests[0], pp.block_strides[j][0])
 
 
+def _push_pages(req, tokens):
+    page_start = req.start_token // tokens * tokens
+    for local_id, remote_id in zip(req.local_block_ids, req.remote_block_ids, strict=True):
+        yield local_id, remote_id, max(0, req.start_token - page_start), min(tokens, req.end_token - page_start)
+        page_start += tokens
+
+
+def _full_push_ranges(local_ids, remote_ids, source, destination, page_bytes):
+    """Vectorize whole-page descriptors, including descending physical allocations."""
+    src_base, src_stride = source
+    dst_base, dst_stride = destination
+    local = np.fromiter(local_ids, dtype=np.uint64)
+    remote = np.fromiter(remote_ids, dtype=np.uint64)
+    if src_stride == dst_stride == page_bytes:
+        p_step, d_step = np.diff(local.view(np.int64)), np.diff(remote.view(np.int64))
+        join = (p_step == d_step) & (np.abs(p_step) == 1)
+        join[1:] &= (p_step[1:] == p_step[:-1]) | ~join[:-1]
+        starts = np.concatenate(([0], np.flatnonzero(~join) + 1))
+        stops = np.concatenate((starts[1:], [len(local)]))
+        low = np.where(local[starts] <= local[stops - 1], starts, stops - 1)
+        local, remote = local[low], remote[low]
+        sizes = (stops - starts) * page_bytes
+    else:
+        sizes = np.full(len(local), page_bytes, dtype=np.int64)
+    sources = np.uint64(src_base) + local * np.uint64(src_stride)
+    destinations = np.uint64(dst_base) + remote * np.uint64(dst_stride)
+    return sources.tolist(), destinations.tolist(), sizes.tolist()
+
+
+def _append_page_writes(req, tokens, source, destination, widths, addresses):
+    """Join valid bytes within one request and one registered region on each peer."""
+    sources, destinations, lengths = addresses
+    first = len(lengths)
+
+    def append(src, dst, size):
+        if len(lengths) > first and sources[-1] + lengths[-1] == src and destinations[-1] + lengths[-1] == dst:
+            lengths[-1] += size
+        elif len(lengths) > first and src + size == sources[-1] and dst + size == destinations[-1]:
+            sources[-1], destinations[-1] = src, dst
+            lengths[-1] += size
+        else:
+            sources.append(src)
+            destinations.append(dst)
+            lengths.append(size)
+
+    def append_page(index, start, stop):
+        src = source[0] + req.local_block_ids[index] * source[1]
+        dst = destination[0] + req.remote_block_ids[index] * destination[1]
+        # One packed Indexer slot is [all keys][all scales]. Clip each plane
+        # separately on a partial page and send the whole slot on a full page.
+        for width in (sum(widths),) if (start, stop) == (0, tokens) else widths:
+            append(src + start * width, dst + start * width, (stop - start) * width)
+            src += tokens * width
+            dst += tokens * width
+
+    count = len(req.local_block_ids)
+    if count != len(req.remote_block_ids):
+        raise ValueError("HiSparse Push requires matching local and remote block counts")
+    if not count:
+        return
+    head = req.start_token % tokens
+    tail = (req.end_token - 1) % tokens + 1
+    if count == 1:
+        append_page(0, head, tail)
+        return
+    if head:
+        append_page(0, head, tokens)
+    full = slice(int(head > 0), count - int(tail < tokens))
+    if full.stop - full.start == 1:
+        append_page(full.start, 0, tokens)
+    elif full.stop > full.start:
+        src, dst, size = _full_push_ranges(
+            req.local_block_ids[full], req.remote_block_ids[full], source, destination, tokens * sum(widths)
+        )
+        append(src[0], dst[0], size[0])
+        sources.extend(src[1:])
+        destinations.extend(dst[1:])
+        lengths.extend(size[1:])
+    if tail < tokens:
+        append_page(-1, 0, tail)
+
+
+def _indexer_write_addresses(requests, tokens, spec, local, i, bases, pp, j, dests):
+    widths = [spec.num_kv_heads * spec.head_size * spec.dtype.itemsize]
+    if spec.scale_dim:
+        widths.append(spec.num_kv_heads * spec.scale_dim * spec.scale_dtype.itemsize)
+    sizes = [tokens * width for width in widths]
+
+    def planes(metadata, index, pointers):
+        regions = list(zip(pointers, metadata.block_strides[index], strict=True))
+        if metadata.block_lens[index] == sizes and len(regions) == len(sizes):
+            return regions
+        if len(regions) == 1 and metadata.block_lens[index] == [sum(sizes)] and len(sizes) == 2:
+            base, stride = regions[0]
+            return [(base, stride), (base + sizes[0], stride)]
+        raise ValueError("HiSparse Push Indexer component sizes differ from the cache spec")
+
+    sources = planes(local, i, bases)
+    destinations = planes(pp, j, dests)
+    if len(bases) == len(dests) == 1:
+        transfers = [(sources[0], destinations[0], widths)]
+    else:
+        transfers = [(s, d, [w]) for s, d, w in zip(sources, destinations, widths, strict=True)]
+    addresses: tuple[list[int], list[int], list[int]] = ([], [], [])
+    for req in requests:
+        for source, destination, row_widths in transfers:
+            _append_page_writes(req, tokens, source, destination, row_widths, addresses)
+    return addresses
+
+
 def _host_write_addresses(requests, tokens, components, row_bytes, host_base, host_stride):
     """Write only the valid part of each page directly into token-major Host Source."""
-    sources, destinations, lengths = [], [], []
+    addresses: tuple[list[int], list[int], list[int]] = ([], [], [])
+    sources, destinations, lengths = addresses
     for req in requests:
-        first_page = req.start_token // tokens
-        for n, (local_id, remote_id) in enumerate(zip(req.local_block_ids, req.remote_block_ids, strict=True)):
-            page_start = (first_page + n) * tokens
-            start = max(0, req.start_token - page_start)
-            stop = min(tokens, req.end_token - page_start)
+        if len(components) == 1:
+            base, stride, _, _ = components[0]
+            _append_page_writes(req, tokens, (base, stride), (host_base, host_stride), (row_bytes,), addresses)
+            continue
+        for local_id, remote_id, start, stop in _push_pages(req, tokens):
             host_page = host_base + remote_id * host_stride
             for base, stride, width, offset in components:
                 source_page = base + local_id * stride
-                if width == row_bytes:
-                    sources.append(source_page + start * width)
-                    destinations.append(host_page + start * row_bytes)
-                    lengths.append((stop - start) * width)
-                else:
-                    for row in range(start, stop):
-                        sources.append(source_page + row * width)
-                        destinations.append(host_page + row * row_bytes + offset)
-                        lengths.append(width)
-    return sources, destinations, lengths
+                for row in range(start, stop):
+                    sources.append(source_page + row * width)
+                    destinations.append(host_page + row * row_bytes + offset)
+                    lengths.append(width)
+    return addresses
 
 
 class _HiSparsePushWorker(_HiSparseDestinationCaches, _MemFabricPushWorker):
