@@ -109,19 +109,31 @@ python -u tools/serve_vq2a8.py \
 服务每次启动都更新 `SERVE_LINK`。客户端将链接解析为固定目录，保存该轮配置和算子哈希；扫描期间不要重启服务或更换模型。
 DSA 多流默认关闭。单独验证时可添加 `--dsa-overlap`，仅用于 MRV2、TP/DP1、无 DSpark，并先完成 [NPU 对照](decode_profiling.md#14-多流对照)。
 
-## 2. 终端 B：使用官方客户端扫描并发 1～64
+## 2. 终端 B：选择并发测试
 
 仓库根目录已提供 [run_official_vq2a8_throughput.sh](../../run_official_vq2a8_throughput.sh)，在同一环境的另一个终端直接运行：
 
 ```bash
 cd /home/g00872988/vllm-ascend-vq2a8
-GROUP=pc0 \
+# 只测并发 1、2、4；按需修改引号里的数字，用空格分隔。
+GROUP=pc0 CONCURRENCIES="1 2 4" \
   bash /home/g00872988/vllm-ascend-vq2a8/run_official_vq2a8_throughput.sh
 # 服务重启为 CACHE_MODE=on 后，改为 GROUP=pc90。
 ```
 
-首次可加上 `CONCURRENCIES=1 NUM_PROMPTS=1` 试跑，正式测试去掉这两个覆盖项。默认 `REPEATS=1`。
-也可用 `CONCURRENCIES=16` 单独测一档。客户端并发是请求上限，不等于每步实际 decode batch。
+只测一档时，例如并发 2：
+
+```bash
+GROUP=pc0 CONCURRENCIES=2 \
+  bash /home/g00872988/vllm-ascend-vq2a8/run_official_vq2a8_throughput.sh
+```
+
+`CONCURRENCIES` 按填写顺序执行，可以跳档，例如 `"2 8 16"`；省略时默认测 `1 2 4 8 16 32 64`。
+PC0 的 4K、16K、64K 用例都会使用所选并发，PC90 则用于 128K/P90 用例。
+每档默认正式请求数为 `4×并发`，重复 1 次；例如并发 2 发 8 个正式请求。`summary.json` 按所选档位计算总测试点数，并在每点完成后更新。
+
+首次可用 `CONCURRENCIES=1 NUM_PROMPTS=1` 试跑，正式测试去掉 `NUM_PROMPTS=1`，保留需要的并发选择。
+客户端并发是请求上限，不等于每步实际 decode batch。
 
 脚本每轮先清缓存，再逐 rank 预热，最后发正式请求。P90 只预热公共前缀；P0 预热完整输入，但 APC 已关闭。
 服务设置 `VLLM_SERVER_DEV_MODE=1` 以开放 `/reset_prefix_cache`，并绑定本机地址。压测期间暂停其他流量，等上一轮结束后再清缓存。
