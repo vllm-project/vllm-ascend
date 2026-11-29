@@ -35,10 +35,16 @@ hits one full page (or entirely) short.
 
 import functools
 import inspect
+from contextlib import nullcontext
 
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.request import Request
 
+from vllm_ascend.patch.platform.patch_gdn_checkpoint_cow import (
+    allow_gdn_cow_checkpoint,
+    record_scheduler_cow,
+    should_allow_scheduler_cow,
+)
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
     _skips_eagle_block_drop,
 )
@@ -151,13 +157,19 @@ def _mamba_block_aligned_split(
     for name in drop_attrs:
         setattr(self, name, False)
     try:
-        result = _original_mamba_block_aligned_split(
-            self,
-            request,
-            num_new_tokens,
-            num_new_local_computed_tokens,
-            num_external_computed_tokens,
+        allow_cow = should_allow_scheduler_cow(
+            self, request, num_new_tokens, num_new_local_computed_tokens, num_external_computed_tokens
         )
+        with allow_gdn_cow_checkpoint() if allow_cow else nullcontext():
+            result = _original_mamba_block_aligned_split(
+                self,
+                request,
+                num_new_tokens,
+                num_new_local_computed_tokens,
+                num_external_computed_tokens,
+            )
+        if allow_cow and result == num_new_tokens:
+            record_scheduler_cow(self, request, num_new_local_computed_tokens, request.num_prompt_tokens)
         # A resend must recompute its last input token for logits. When the
         # prompt ends exactly on a state-page boundary, its reusable state is
         # therefore one page earlier. Materialize that checkpoint before the

@@ -1277,6 +1277,10 @@ class NPUWorker(GPUWorker):
 
     def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
         """Allocate NPU KV cache with the specified kv_cache_config."""
+        if get_ascend_config().gdn_internal_prefill_checkpoints:
+            # Use the granularity resolved by EngineCore for checkpoint metadata.
+            self.cache_config.hash_block_size = kv_cache_config.hash_block_size
+            self.cache_config.cache_hit_alignment_tokens = kv_cache_config.cache_hit_alignment_tokens
         speculator = getattr(self.model_runner, "speculator", None)
         speculative = self.vllm_config.speculative_config
         if (
