@@ -57,7 +57,16 @@ def load_hook_class():
 def expert_factory(load_hook_class, monkeypatch):
     monkeypatch.setattr("vllm_ascend.quantization.nz.torch_npu.npu_format_cast", lambda tensor, *args, **kwargs: tensor)
 
-    def make(kind="mxfp4", *, experts=6, top_k=2, slots=2, layer_name="model.layers.0.mlp.experts"):
+    def make(
+        kind="mxfp4",
+        *,
+        experts=6,
+        top_k=2,
+        slots=2,
+        layer_name="model.layers.0.mlp.experts",
+        cache_policy="slot_order",
+        **cache_options,
+    ):
         is_fp8 = kind == "mxfp8"
         filename, class_name = (
             ("w8a8/w8a8_mxfp8.py", "AscendW8A8MXFP8DynamicFusedMoEMethod")
@@ -103,7 +112,9 @@ def expert_factory(load_hook_class, monkeypatch):
             param = torch.nn.Parameter(torch.empty(experts, output, width, dtype=dtype), requires_grad=False)
             layer.register_parameter(name, param)
         layer._expert_offload_binding = LayerOffloadBinding(
-            layer, scheme, ExpertOffloadConfig(enabled=True, num_device_experts=slots)
+            layer,
+            scheme,
+            ExpertOffloadConfig(enabled=True, num_device_experts=slots, cache_policy=cache_policy, **cache_options),
         )
         for name, param in layer.named_parameters():
             for expert_id in range(experts):

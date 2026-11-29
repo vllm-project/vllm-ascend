@@ -578,6 +578,16 @@ class ExpertOffloadConfig:
     protected_positions: int | None = None
     suffix_experts: int | None = None
 
+    # slot_order preserves the original first-replaceable-slot behavior.
+    cache_policy: Literal["slot_order", "lrc"] = "slot_order"
+    cache_recent_window: int = Field(default=32, gt=0)
+    cache_ema_beta: float = Field(default=0.9, ge=0.0, lt=1.0, allow_inf_nan=False)
+    cache_recent_weight: float = Field(default=1.0, ge=0.0, allow_inf_nan=False)
+    cache_ema_weight: float = Field(default=0.5, ge=0.0, allow_inf_nan=False)
+    cache_router_weight: float = Field(default=0.3, ge=0.0, allow_inf_nan=False)
+    cache_age_weight: float = Field(default=0.01, ge=0.0, allow_inf_nan=False)
+    cache_stats_log_interval: int = Field(default=0, ge=0)
+
     @model_validator(mode="after")
     def _validate_capacity(self):
         if self.enabled and self.num_device_experts is None:

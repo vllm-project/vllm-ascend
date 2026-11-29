@@ -233,6 +233,7 @@ def test_graph_callback_failure_exits_even_if_callback_exceptions_are_swallowed(
         binding.manager = SimpleNamespace(graph_load_stream=None)
         binding.topk_ids_cpu = torch.tensor([4])
         binding.slot_to_expert = (0, 1)
+        binding.cache_policy = None
         torch.npu = SimpleNamespace(set_device=lambda _: None, stream=lambda _: nullcontext())
         def fail(*args):
             raise RuntimeError("injected transfer failure")
@@ -247,3 +248,92 @@ def test_graph_callback_failure_exits_even_if_callback_exceptions_are_swallowed(
     result = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True, timeout=120)
     assert result.returncode == 1, result.stdout + result.stderr
     assert "terminating worker" in result.stdout + result.stderr
+
+
+def test_lrc_graph_and_eager_share_history_and_victim_order(expert_factory, manager_factory, native_runtime):
+    eager_layer, _ = expert_factory(cache_policy="lrc", slots=4)
+    graph_layer, _ = expert_factory(cache_policy="lrc", slots=4)
+    eager_manager, graph_manager = manager_factory(eager_layer), manager_factory(graph_layer)
+    eager, graph = eager_layer._expert_offload_binding, graph_layer._expert_offload_binding
+    eager.host_store.convert_to_native_layout(eager.adapter, "cpu")
+    graph.host_store.convert_to_native_layout(graph.adapter, "cpu")
+    desc = SimpleNamespace(num_tokens=2, uniform_token_count=1)
+    graph_manager.prepare_graph_capture(
+        SimpleNamespace(device=graph.device, _capture_descs={"full": [desc]}, _candidates={}, capture=Mock()),
+        lambda: True,
+    )
+    addresses = (graph.topk_weights_cpu.data_ptr(), graph.observation_tokens_cpu.data_ptr())
+    # One real token plus one padding row, then a smaller descriptor and an eager call.
+    for logical, scores, real, use_graph in (
+        ([[0, 1], [5, 5]], [[0.8, 0.2], [0.99, 0.99]], 1, True),
+        ([[4, 0]], [[0.7, 0.3]], 1, True),
+        ([[4, 0]], [[0.6, 0.4]], 1, False),
+        ([[2, 3], [4, 5]], [[0.1, 0.9], [0.8, 0.2]], 2, True),
+    ):
+        ids, weights = torch.tensor(logical), torch.tensor(scores)
+        eager_manager.prepare_batch(real, has_prefill=False)
+        graph_manager.prepare_batch(real, has_prefill=False)
+        _, physical_eager, _ = eager.prepare(eager_layer, ids, weights)
+        physical_graph = graph.prepare_graph(ids, weights) if use_graph else graph.prepare(graph_layer, ids, weights)[1]
+        assert graph.slot_to_expert == eager.slot_to_expert
+        torch.testing.assert_close(physical_graph, physical_eager)
+        left, right = eager.cache_policy.layer_states[0], graph.cache_policy.layer_states[0]
+        assert left.step == right.step
+        assert left.freq == right.freq and left.router_score == right.router_score
+        assert left.last_used == right.last_used and left.recent_queue == right.recent_queue
+        assert (left.ema == right.ema).all()
+        for name in graph.adapter.output_names:
+            torch.testing.assert_close(graph.resident[name], eager.resident[name])
+    assert graph.cache_policy.layer_step(0) == 5
+    assert addresses == (graph.topk_weights_cpu.data_ptr(), graph.observation_tokens_cpu.data_ptr())
+
+
+def test_graph_lrc_uses_stream_snapshot_not_next_batch_metadata(expert_factory, manager_factory, native_runtime):
+    layer, _ = expert_factory(cache_policy="lrc", slots=4)
+    manager = manager_factory(layer)
+    binding = layer._expert_offload_binding
+    binding.host_store.convert_to_native_layout(binding.adapter, "cpu")
+    manager.graph_load_stream = native_runtime.stream
+    # Delay callback execution until after the next batch has been prepared.
+    native_runtime.npu._launch_host_func.side_effect = None
+    manager.prepare_batch(1, has_prefill=False)
+    binding.prepare_graph(torch.tensor([[0, 1], [4, 5]]), torch.tensor([[0.7, 0.3], [0.9, 0.1]]))
+    manager.prepare_batch(2, has_prefill=False)
+    binding.update_graph(4)
+    state = binding.cache_policy.layer_states[0]
+    assert state.step == 1 and state.freq == [1, 1, 0, 0, 0, 0]
+    # Padding routes still need valid resident mappings, even though not observed.
+    assert {0, 1, 4, 5} <= set(binding.slot_to_expert)
+
+
+def test_capture_dummy_and_stale_graph_tail_do_not_pollute_history(expert_factory, manager_factory, native_runtime):
+    layer, _ = expert_factory(cache_policy="lrc", slots=4)
+    manager = manager_factory(layer)
+    binding = layer._expert_offload_binding
+    binding.host_store.convert_to_native_layout(binding.adapter, "cpu")
+    manager.graph_load_stream = native_runtime.stream
+    manager.prepare_batch(2, has_prefill=False)
+
+    def capture():
+        binding.prepare_graph(torch.tensor([[4, 5], [4, 5]]), torch.full((2, 2), 0.5))
+
+    manager.capture(capture)
+    assert binding.cache_policy.layer_step(0) == 0
+    manager.prepare_batch(1, has_prefill=False)
+    binding.prepare_graph(torch.tensor([[0, 1]]), torch.tensor([[0.6, 0.4]]))
+    state = binding.cache_policy.layer_states[0]
+    assert state.step == 1 and state.freq == [1, 1, 0, 0, 0, 0]
+    manager.prepare_batch(0, has_prefill=True)
+    binding.prepare_graph(torch.tensor([[4, 5]]), torch.tensor([[0.8, 0.2]]))
+    assert binding.cache_policy.layer_step(0) == 1
+
+
+def test_lrc_graph_without_router_term_skips_weight_buffer(expert_factory, manager_factory, native_runtime):
+    layer, _ = expert_factory(cache_policy="lrc", cache_router_weight=0)
+    manager = manager_factory(layer)
+    binding = layer._expert_offload_binding
+    binding.host_store.convert_to_native_layout(binding.adapter, "cpu")
+    manager.graph_load_stream = native_runtime.stream
+    manager.prepare_batch(1, has_prefill=False)
+    binding.prepare_graph(torch.tensor([[4, 5]]))
+    assert binding.cache_policy.layer_step(0) == 1 and binding.topk_weights_cpu is None
