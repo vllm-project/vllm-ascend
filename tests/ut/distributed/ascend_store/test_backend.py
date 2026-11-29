@@ -790,7 +790,7 @@ class TestMooncakeBackendSetup(unittest.TestCase):
                     patch(f"{self._MODULE_PATH}.os.makedirs") as makedirs,
                 ):
                     config = _make_mooncake_store_config(
-                        global_segment_size=0,
+                        global_segment_size="0",
                         local_buffer_size=0,
                         tenant_id="tenant-a",
                         enable_ssd_offload=enable_ssd_offload,
@@ -850,7 +850,7 @@ class TestMooncakeBackendSetup(unittest.TestCase):
                     patch(f"{self._MODULE_PATH}.logger") as logger,
                 ):
                     backend = self._make_backend(
-                        config=_make_mooncake_store_config(global_segment_size=0, enable_ssd_prefetch=True),
+                        config=_make_mooncake_store_config(global_segment_size="0", enable_ssd_prefetch=True),
                         use_fabric_mem=False,
                         contribute_memory=contribute_memory,
                     )

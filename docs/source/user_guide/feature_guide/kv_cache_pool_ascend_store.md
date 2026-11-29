@@ -149,12 +149,12 @@ on the same instances that previously exported the environment variable.
     | `protocol` | str | No default | Yes | ascend | Must be set to `ascend` on NPU. |
     | `device_name` | str | "" (empty string) | No | Empty string | The ascend protocol does not use device names; leave empty. |
     | `master_server_address` | str | No default | Yes | <ip>:<port> | Master service IP and port. Can be overridden by the `MOONCAKE_MASTER` environment variable (takes precedence, useful for injecting the master address through Kubernetes). |
-    | `global_segment_size` | str or int | No default | Yes | 0, or a positive size aligned to 1GB (1024MB / 1048576KB / 1073741824B) | Registered KV Pool DRAM per worker. Use 0 when standalone clients provide the pool memory. Can be overridden by `MOONCAKE_GLOBAL_SEGMENT_SIZE` (takes precedence). |
+    | `global_segment_size` | str | No default | Yes | `"0"`, or a positive size aligned to 1GB (1024MB / 1048576KB / 1073741824B) | Registered KV Pool DRAM per worker. Use `"0"` when standalone clients provide the pool memory. Can be overridden by `MOONCAKE_GLOBAL_SEGMENT_SIZE` (takes precedence). |
     | `preferred_segment` | bool | false | No | true / false | Whether to prefer storing KV on the local segment. |
     | `prefer_alloc_in_same_node` | bool | true | No | true / false | Whether to prefer allocating KV on the same node. |
     | `enable_ssd_offload` | bool | false | No | true / false | Enable local SSD offload in vLLM workers. Keep false when standalone clients own the SSD tier. Environment variables are not supported. |
     | `ssd_offload_path` | str | No default | Required when SSD offload enabled | Absolute path | Absolute path for SSD offload data storage (for example, /nvme/mooncake_offload). The directory must exist and be writable by the vLLM process; create it before startup (`mkdir -p <path>`). Relative paths, symlinks, and paths containing `..` are rejected. |
-    | `enable_ssd_prefetch` | bool | false | No | true / false | Enable SSD-to-DRAM prefetch on exist queries, including clients with no local SSD or contributed DRAM segment. Requires Mooncake `ExistOptions` and config-dict `setup()`; otherwise prefetch is disabled with a warning. Standalone holders require [Mooncake PR 5598](https://github.com/kvcache-ai/Mooncake/pull/5598). |
+    | `enable_ssd_prefetch` | bool | false | No | true / false | Enable SSD-to-DRAM prefetch on exist queries, including clients with no local SSD or contributed DRAM segment. Requires local Mooncake `ExistOptions` and config-dict `setup()`; if either API is missing, prefetch is disabled with a warning. Ascend standalone deployments also require [Mooncake PR 5598](https://github.com/kvcache-ai/Mooncake/pull/5598) and [PR 5938](https://github.com/kvcache-ai/Mooncake/pull/5938). |
     | `ssd_prefetch_cooldown_sec` | int | omitted | No | Non-negative integer seconds; 0 disables | DRAM-pressure backoff after `NO_AVAILABLE_HANDLE`. Forwarded only when explicitly set for a worker owning local SSD offload. Query-only clients retain the Mooncake default of 5 seconds; configure standalone holders separately. |
     | `ssd_prefetch_dedup_ttl_sec` | int | omitted | No | Non-negative integer seconds; 0 disables | Per-client key deduplication window. Forwarded only when explicitly set for a worker owning local SSD offload. Query-only clients retain the Mooncake default of 30 seconds; configure standalone holders separately. |
     | `tenant_id` | str | default | No | String | Mooncake tenant namespace. Missing, `null`, empty, or whitespace-only values use `default`; surrounding whitespace is removed. All Prefill, Decode, scheduler, and replica instances that share KV entries must use the same tenant ID. |
@@ -165,11 +165,13 @@ on the same instances that previously exported the environment variable.
 
     Enabling prefetch uses the config-dict form of `MooncakeDistributedStore.setup()`, even when no throttle override is set. This overload cannot take an engine, so the store creates its own TransferEngine instead of sharing the global one. Both `ExistOptions` and this setup overload are required; if either is unavailable, the connector logs a warning and leaves prefetch disabled.
 
+    These startup checks inspect only the local Python SDK interfaces. They cannot verify that a standalone holder includes PR 5598 or that the Ascend transport includes PR 5938. A build can pass both API checks and still fail during asynchronous prefetch; these missing changes do not trigger automatic disabling. Deploy Mooncake builds with both required changes.
+
     For standalone storage, keep the existing connection and transport settings and use these fields in the vLLM `mooncake.json`:
 
     ```json
     {
-        "global_segment_size": 0,
+        "global_segment_size": "0",
         "enable_ssd_offload": false,
         "enable_ssd_prefetch": true
     }
@@ -177,7 +179,7 @@ on the same instances that previously exported the environment variable.
 
     Whole-block mode sends the scheduler lookup to the rank-0 worker, which calls Mooncake. Layerwise mode queries Mooncake directly from the scheduler. The client that calls Mooncake must receive `enable_ssd_prefetch=true` during setup and pass `ExistOptions(prefetch_to_memory=True)` during the probe. Queries return their existence results without waiting for promotion to complete.
 
-    Standalone holders need a Mooncake build containing [PR 5598](https://github.com/kvcache-ai/Mooncake/pull/5598), which adds the prefetch CLI options and the delegated RPC entry points. Set `MOONCAKE_OFFLOAD_FILE_STORAGE_PATH` to each holder's SSD directory and add these flags to its `mooncake_client` launch command:
+    Standalone holders need a Mooncake build containing [PR 5598](https://github.com/kvcache-ai/Mooncake/pull/5598), which adds the prefetch CLI options and the delegated RPC entry points. Ascend deployments also need [PR 5938](https://github.com/kvcache-ai/Mooncake/pull/5938), which routes transfers by registered memory so background prefetch threads can select the correct transfer engine without a current ACL context. Set `MOONCAKE_OFFLOAD_FILE_STORAGE_PATH` to each holder's SSD directory and add these flags to its `mooncake_client` launch command:
 
     ```text
     --enable_offload=true
