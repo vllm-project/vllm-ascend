@@ -2,7 +2,11 @@ pr: 23085
 entries:
   - category: bugfix
     text: >
-      GDN/KDA models (Kimi K3, Qwen3-Next, OLMo-GDN) no longer compute wrong
-      decode-path conv1d state updates: the causal_conv1d_update_npu kernel
-      referenced by patch_triton now exists, with layout dispatch covering both
-      the mamba and the dim-last GDN/KDA state layouts.
+      GDN/KDA model decode no longer runs on a dead kernel rebind: the
+      `causal_conv1d_update` replacement that `patch_triton` installs is now
+      implemented and accepts the full upstream parameter list, so the
+      "NPU Triton causal_conv1d_update is unavailable" warning is gone at
+      startup and both state layouts are handled explicitly. A conv-state
+      cache whose history is too short, an ambiguous state layout, or an
+      invalid explicit output tensor now raises instead of silently
+      reading/writing outside the buffer.
