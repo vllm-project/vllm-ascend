@@ -66,3 +66,25 @@ def test_qsa_rmsnorm_mrope(num_heads: int) -> None:
     torch_npu.npu.synchronize()
 
     torch.testing.assert_close(actual.cpu(), expected, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.parametrize("axes", [1, 3])
+@pytest.mark.parametrize("num_heads", [1, 4])
+@torch.inference_mode()
+def test_qsa_rmsnorm_mrope_direct_rotary(axes: int, num_heads: int) -> None:
+    torch.manual_seed(26)
+    num_tokens, head_dim, rope_dim = 7, 128, 64
+    tensor = torch.randn(num_tokens, num_heads, head_dim, dtype=torch.bfloat16).npu()
+    weight = torch.randn(head_dim, dtype=torch.bfloat16).npu() * 0.05
+    cache = torch.randn(129, rope_dim, dtype=torch.bfloat16).npu()
+    positions = torch.arange(axes * num_tokens * 2, device=tensor.device).view(axes, -1)[:, ::2].add_(96)
+    positions[:, 0] = -2
+    positions[:, 1] = 200
+    sections = [11, 11, 10] if axes == 3 else []
+    if axes == 1:
+        positions = positions[0]
+    materialized = cache[positions.clamp(0, cache.shape[0] - 1)]
+    op = torch.ops.vllm.triton_qsa_rmsnorm_mrope
+    expected = op(tensor, weight, materialized, 1e-6, sections, rope_dim)
+    actual = op(tensor, weight, cache, 1e-6, sections, rope_dim, positions=positions)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)

@@ -28,8 +28,13 @@ from vllm.logger import logger
 # this submodule is imported directly, independently of lazy package exports.
 from vllm.models.qwen4_exp.amd import model as _upstream_model  # noqa: F401
 from vllm.models.qwen4_exp.amd import qsa as upstream_qsa
+from vllm.platforms import current_platform
 from vllm.utils.torch_utils import (
+    LayerNameType,
+    _encode_layer_name,
+    _resolve_layer_name,
     canonicalize_singleton_dim_strides,
+    direct_register_custom_op,
     get_dtype_size,
 )
 from vllm.v1.attention.backend import AttentionCGSupport, AttentionImplBase, CommonAttentionMetadata
@@ -50,10 +55,20 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa import (
 from vllm_ascend.ops.triton.qwen4_exp.qsa import (
     qsa_store_cache_rows as qsa_store_cache_rows_fused,
 )
+from vllm_ascend.ops.triton.qwen4_exp.qsa_compressed_cache import (
+    try_qsa_compress_groups_norm_rope_store,
+)
+from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 
 from .attention_dispatch import build_qsa_request_plan, dispatch_qsa_attention
 from .gbsa import GBSA_PAGE_SIZE, qsa_gbsa_attention
 from .lightning_indexer import QSAIndexerMetadataProtocol, qsa_select_paged_tokens_lightning_v2
+from .qsa_projection_quant import (
+    can_reuse_qsa_dynamic_quant,
+    can_share_qsa_quant_input,
+    prepare_qsa_dynamic_quant,
+    qsa_dynamic_quant_prefix,
+)
 from .topk_buffer import share_topk_buffer
 
 if TYPE_CHECKING:
@@ -282,8 +297,19 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
     ) -> torch.Tensor:
         logger.info_once("QSA indexer is using fused RMSNorm + MRoPE.")
         cache = self.rotary_emb._match_cos_sin_cache_dtype(tensor)  # noqa: SLF001
-        safe_positions = positions.clamp(0, cache.shape[0] - 1).contiguous()
-        cos_sin = cache[safe_positions]
+        direct_rotary = (
+            tensor.shape[0] >= 2
+            and cache.ndim == 2
+            and cache.shape[0] > 0
+            and cache.stride(-1) == 1
+            and positions.dtype in (torch.int32, torch.int64)
+            and positions.device == tensor.device
+        )
+        if direct_rotary:
+            cos_sin = cache
+        else:
+            safe_positions = positions.clamp(0, cache.shape[0] - 1).contiguous()
+            cos_sin = cache[safe_positions]
         return torch.ops.vllm.triton_qsa_rmsnorm_mrope(
             tensor=tensor,
             weight=norm.weight,
@@ -291,6 +317,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             eps=norm.variance_epsilon,
             mrope_section=list(self.rotary_emb.mrope_section) if positions.ndim == 2 else [],
             rope_dim=self.rotary_emb.rotary_dim,
+            **({"positions": positions} if direct_rotary else {}),
         )
 
     def normalize_compressed_keys(
@@ -327,6 +354,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         qkv: torch.Tensor | None = None,
         slot_mapping: torch.Tensor | None = None,
         gate_out: torch.Tensor | None = None,
+        prepared_input: PreparedLinearInput | None = None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
         """Run separate Ascend preparation with main's packed-input ABI."""
         del attn, qkv, slot_mapping, gate_out
@@ -354,7 +382,10 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         if not pcp_active:
             hidden_states = hidden_states[:num_tokens]
             positions = positions[..., :num_tokens]
-        query, token_k = self.project_qk(hidden_states, positions)
+            if prepared_input is not None:
+                prepared_input = qsa_dynamic_quant_prefix(prepared_input, num_tokens)
+        projection_input = hidden_states if prepared_input is None else prepared_input
+        query, token_k = self.project_qk(projection_input, positions)
         self._update_and_compress(
             token_k,
             positions,
@@ -370,7 +401,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
 
     def project_qk(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states: torch.Tensor | PreparedLinearInput,
         positions: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         qk, _ = self.index_qk_proj(hidden_states)
@@ -382,9 +413,13 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             dim=-1,
         )
         q = q_raw.reshape(-1, self.index_n_heads, self.index_head_dim)
-        if not self._fused_norm_rope_eligible(q, positions):
-            return super().project_qk(hidden_states, positions)
-        q = self._fused_norm_rope(q, self.q_layernorm, positions)
+        if self._fused_norm_rope_eligible(q, positions):
+            q = self._fused_norm_rope(q, self.q_layernorm, positions)
+        else:
+            # Reuse the already projected tensor, including prepared INT8 input.
+            q = upstream_indexer.apply_qsa_rmsnorm(self.q_layernorm, q.reshape(-1, self.index_head_dim)).reshape_as(q)
+            q = upstream_indexer.apply_qsa_rope(self.rotary_emb, positions, q)
+            q = q.to(self.indexer_dtype)
         return q, token_k.reshape(-1, 1, self.index_head_dim)
 
     def _update_and_compress(
@@ -415,25 +450,37 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             position_rows = qsa_indexer.canonical_qsa_rope_positions(positions)[:num_tokens].to(
                 device=raw_key_cache.device
             )
-        pooled, first_positions = _compress_qsa_groups(
-            token_k[:num_tokens],
+        raw_rows = token_k[:num_tokens]
+        compressed_cache = self.compressed_key_cache.kv_cache
+        compressed_slots = compressed_metadata.slot_mapping
+        compression_args = (
+            raw_rows,
             position_rows,
             raw_key_cache,
             raw_metadata.block_table,
             raw_metadata.token_to_req,
             raw_metadata.query_start_loc,
             raw_metadata.logical_positions,
-            compressed_metadata.slot_mapping,
+            compressed_slots,
             self.compress_ratio,
             rope_position_cache,
         )
-        normalized = self.normalize_compressed_keys(pooled, first_positions)
-        _store_qsa_cache_rows(
-            self.compressed_key_cache.kv_cache,
-            compressed_metadata.slot_mapping,
-            normalized,
-        )
-        _store_qsa_cache_rows(raw_key_cache, raw_metadata.slot_mapping, token_k[:num_tokens])
+        fused = False
+        if (
+            self.compress_ratio == 4
+            and self._fused_norm_rope_eligible(raw_rows, positions)
+            and (rope_position_cache is None or positions.ndim == 2)
+        ):
+            norm = self.k_layernorm
+            rotary_cache = self.rotary_emb._match_cos_sin_cache_dtype(raw_rows)  # noqa: SLF001
+            fused = try_qsa_compress_groups_norm_rope_store(
+                *compression_args, norm.weight, rotary_cache, compressed_cache, norm.variance_epsilon
+            )
+        if not fused:
+            pooled, first_positions = _compress_qsa_groups(*compression_args)
+            normalized = self.normalize_compressed_keys(pooled, first_positions)
+            _store_qsa_cache_rows(compressed_cache, compressed_slots, normalized)
+        _store_qsa_cache_rows(raw_key_cache, raw_metadata.slot_mapping, raw_rows)
         if rope_position_cache is not None:
             _store_qsa_cache_rows(
                 rope_position_cache,
@@ -848,6 +895,28 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         # The raw/compressed cache owners were built by the same local constructor.
         self.indexer.configure_pcp_cache_backends(vllm_config)
 
+    def forward(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
+        if (
+            not self.attn_output_gate
+            or hidden_states.shape[0] > 256
+            or hidden_states.device.type != "npu"
+            or not can_share_qsa_quant_input(hidden_states)
+            or not can_reuse_qsa_dynamic_quant(self.qkv_proj, self.indexer.index_qk_proj)
+        ):
+            return super().forward(positions, hidden_states)
+
+        rows = hidden_states.shape[0]
+        output = hidden_states.new_empty((rows, self.num_heads, self.head_dim))
+        gate = torch.empty_like(output)
+        layer_name = _encode_layer_name(self.layer_name)
+        if current_platform.opaque_attention_op():
+            torch.ops.vllm.ascend_qsa_shared_dynamic_quant(hidden_states, positions, output, gate, layer_name)
+        else:
+            _qsa_shared_dynamic_quant_with_output(hidden_states, positions, output, gate, layer_name)
+        gated = output.view(rows, -1) * torch.sigmoid(gate.view(rows, -1))
+        result, _ = self.o_proj(gated)
+        return result
+
     def bind_kv_cache(self, kv_cache: QSAKVCache) -> None:
         self.kv_cache = kv_cache
 
@@ -861,6 +930,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         output: torch.Tensor,
         qkv: torch.Tensor | None = None,
         gate: torch.Tensor | None = None,
+        prepared_input: PreparedLinearInput | None = None,
     ) -> None:
         metadata = get_forward_context().attn_metadata
         if isinstance(metadata, list):
@@ -901,6 +971,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             positions,
             self.topk_indices_buffer[:num_tokens],
             attn=self,  # type: ignore[call-arg]
+            prepared_input=prepared_input,
         )[0]
         if selected.shape != (num_tokens, self.indexer.output_width):
             raise RuntimeError("QSA indexer returned an invalid selection shape")
@@ -934,6 +1005,38 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 seq_lens=side_metadata.seq_lens,
             )
         maybe_save_kv_layer_to_connector(self.layer_name, list(self.kv_cache))
+
+
+def _qsa_shared_dynamic_quant_with_output(
+    hidden_states: torch.Tensor,
+    positions: torch.Tensor,
+    output: torch.Tensor,
+    gate: torch.Tensor,
+    layer_name: LayerNameType,
+) -> None:
+    # The activation and its scales live only within this opaque transaction.
+    # The main and Indexer QBMM use the caller stream and their original weights.
+    layer = get_forward_context().no_compile_layers[_resolve_layer_name(layer_name)]
+    prepared = prepare_qsa_dynamic_quant(layer.qkv_proj, hidden_states)
+    qkv, _ = layer.qkv_proj(prepared)
+    if layer.use_fused_qsa_prepare:
+        layer._run_qsa(hidden_states, positions, None, None, None, output, qkv=qkv, gate=gate, prepared_input=prepared)
+    else:
+        q, k, v, projected_gate = layer._project_qkv_gate(qkv, positions)
+        rows = hidden_states.shape[0]
+        query = q.view(rows, layer.num_heads, layer.head_dim)
+        key = k.view(rows, layer.num_kv_heads, layer.head_dim)
+        value = v.view(rows, layer.num_kv_heads, layer.head_dim)
+        assert projected_gate is not None
+        gate.copy_(projected_gate.view_as(gate))
+        layer._run_qsa(hidden_states, positions, query, key, value, output, prepared_input=prepared)
+
+
+direct_register_custom_op(
+    op_name="ascend_qsa_shared_dynamic_quant",
+    op_func=_qsa_shared_dynamic_quant_with_output,
+    mutates_args=["output", "gate"],
+)
 
 
 __all__ = ["AscendQSAIndexer", "AscendQwen4ExpQSAAttention"]
