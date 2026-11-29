@@ -8,6 +8,8 @@ import torch
 import torch_npu
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.utils import is_internal_npu_format
+
 
 def swa_aux_vector_core_budget() -> int:
     """Return the AIV vector core budget for the SWA auxiliary overlap stream.
@@ -37,7 +39,7 @@ def swa_aux_vector_core_budget() -> int:
     return max(4, vec_cores // 5)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_tokens"])
 def _store_swa_with_rope_kernel(
     kv_ptr,
     cos_ptr,
@@ -115,6 +117,7 @@ def can_store_swa_with_rope(
         and slots.shape[1] == 2
         and slots.dtype in (torch.int32, torch.int64)
         and all(t.stride(-1) == 1 for t in (kv, cos, sin, cache))
+        and all(t.device == kv.device and not is_internal_npu_format(t) for t in (kv, cos, sin, cache, slots))
     )
 
 
@@ -156,4 +159,5 @@ def store_swa_with_rope(
         ROTARY=rotary,
         HEAD_TILE=triton.next_power_of_2(head_dim),
         ROTARY_TILE=triton.next_power_of_2(rotary),
+        enable_fp_fusion=False,
     )
