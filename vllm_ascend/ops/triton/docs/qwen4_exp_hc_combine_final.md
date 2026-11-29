@@ -13,6 +13,12 @@
   4. Empty row batches return the empty output without launching a kernel. CPU callers use the Torch reference fallback; the NPU path uses the registered `PrivateUse1` custom op.
 - **Supported modes**: Atlas A3 is validated by this PR's operator tests and performance runs. Atlas A2, A5, and 950PR/950DT have not been independently validated for this Qwen4Exp path.
 
+
+### Row-pair and fused-norm variants
+
+- `_hc_combine_final_rowpair`: Automatically selected on Atlas A3 (`HardwareCapability.QWEN4EXP_TEXTGR_DECOMPOSED_NZ`) when `rows >= 16`, `rows % 2 == 0`, `hc_count <= 8`, `group_dim <= 4096`, and inputs are contiguous, processing two adjacent rows per program to amortize scalar addressing.
+- `_hc_combine_final_norm` / `_hc_combine_final_norm_segmented`: Fuses final-weight residual combine with grouped Gemma RMSNorm (`rows >= 80` selects the 2-segment reduction variant) for ACLGraph-captured `AscendTextGatedResidual.combine_and_mix` (`rows <= 256`), paired with `_hc_down_silu_inject` for merged down/injection activation.
+
 ## Parameters
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |

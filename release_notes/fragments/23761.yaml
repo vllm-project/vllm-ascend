@@ -1,0 +1,6 @@
+pr: 23761
+entries:
+  - category: performance
+    text: Reduced Qwen3.8-Next 128K decode TPOT by 3.3% on Atlas A3 (TP8/EP8 B16 MTP3) by running ACLGraph-captured HyperConnection residual mixing on prepacked BF16 FRACTAL_NZ weights with fused combine-norm and down-SiLU-injection kernels, and dispatching row-pair final combines on even-row batches.
+    model: Qwen3.8-Next
+    hardware: [A3]
