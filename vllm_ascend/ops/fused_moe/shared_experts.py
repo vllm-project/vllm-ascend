@@ -553,17 +553,9 @@ class AscendSharedExperts:
                 )
             )
         try:
-            reuse_int8_weight = (
-                is_int8
-                and weight.device.type == "npu"
-                and weight.is_contiguous()
-                and weight.storage_offset() == 0
-                and int(torch_npu.get_npu_format(weight)) == ACL_FORMAT_FRACTAL_NZ
-            )
-            if not reuse_int8_weight:
+            if not is_int8:
                 # Aclnn-only firmware requires ND for contiguous materialization.
                 weight = torch_npu.npu_format_cast(weight, ACL_FORMAT_FRACTAL_ND)
-            if not is_int8:
                 # A5 MXFP descriptors are (out, in); flip them to (in, out). A3
                 # INT8 weights are already (in, out) and must never be transposed
                 # (the operator requires shared_weight2 = (I, H)).
@@ -607,8 +599,8 @@ class AscendSharedExperts:
             # GemmType<uint64_t, VectorLayout>). The int64 container matches the
             # routed fused scale lists (scale_from_float_to_int64), because a
             # bf16/fp32 scale would be silently misread.
-            if not reuse_int8_weight:
-                weight = torch_npu.npu_format_cast(weight, ACL_FORMAT_FRACTAL_NZ)
+            # Already-NZ weights are returned unchanged, sharing the linear's storage.
+            weight = torch_npu.npu_format_cast(weight, ACL_FORMAT_FRACTAL_NZ)
             base_scale = linear.weight_scale.data
             scale = base_scale.reshape(-1).to(torch.float32).contiguous().view(torch.int32).to(torch.int64)
             # The arch22 epilogue reads one scale per output channel. A
