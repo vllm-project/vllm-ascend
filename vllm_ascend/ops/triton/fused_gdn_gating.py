@@ -10,7 +10,18 @@ from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
 UNIFIED_BUFFER_SIZE = 1572864
 
 
-@triton.jit(do_not_specialize=["seq_len", "NUM_HEADS", "NUM_BATCHES", "beta", "threshold", "ROW_ITER"])
+@triton.jit(
+    do_not_specialize=[
+        "seq_len",
+        "NUM_HEADS",
+        "NUM_BATCHES",
+        "stride_a_row",
+        "stride_b_row",
+        "beta",
+        "threshold",
+        "ROW_ITER",
+    ]
+)
 def fused_gdn_gating_kernel(
     g,
     beta_output,
@@ -21,6 +32,8 @@ def fused_gdn_gating_kernel(
     seq_len,
     NUM_HEADS,
     NUM_BATCHES,
+    stride_a_row,
+    stride_b_row,
     beta,
     threshold,
     BLK_HEADS: tl.constexpr,
@@ -40,21 +53,23 @@ def fused_gdn_gating_kernel(
 
         for row_idx in range(0, ROW_ITER):
             batch_off = i_b * ROW_ITER * BLK_BATCHES + row_idx * BLK_BATCHES + tl.arange(0, BLK_BATCHES)
-            off = batch_off[:, None] * seq_len * NUM_HEADS + i_s * NUM_HEADS + head_off[None, :]
             mask = head_mask[None, :] & (batch_off[:, None] < NUM_BATCHES)
+            off_a = batch_off[:, None] * stride_a_row + i_s * NUM_HEADS + head_off[None, :]
+            off_b = batch_off[:, None] * stride_b_row + i_s * NUM_HEADS + head_off[None, :]
+            off_out = batch_off[:, None] * seq_len * NUM_HEADS + i_s * NUM_HEADS + head_off[None, :]
 
-            blk_a = tl.load(a + off, mask=mask, other=0.0).to(tl.float32)
-            blk_b = tl.load(b + off, mask=mask, other=0.0).to(tl.float32)
+            blk_a = tl.load(a + off_a, mask=mask, other=0.0).to(tl.float32)
+            blk_b = tl.load(b + off_b, mask=mask, other=0.0).to(tl.float32)
 
             x = blk_a + blk_bias[None, :]
             softplus_x = tl.where(beta * x <= threshold, (1.0 / beta) * tl.log(1.0 + tl.exp(beta * x)), x)
 
             blk_g = neg_exp_A[None, :] * softplus_x
-            tl.store(g + off, blk_g.to(g.dtype.element_ty), mask=mask)
+            tl.store(g + off_out, blk_g.to(g.dtype.element_ty), mask=mask)
 
             # compute beta_output = sigmoid(b)
             blk_beta_output = tl.sigmoid(blk_b)
-            tl.store(beta_output + off, blk_beta_output.to(beta_output.dtype.element_ty), mask=mask)
+            tl.store(beta_output + off_out, blk_beta_output.to(beta_output.dtype.element_ty), mask=mask)
 
 
 def fused_gdn_gating_patch(
@@ -65,9 +80,9 @@ def fused_gdn_gating_patch(
     beta: float = 1.0,
     threshold: float = 20.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    if not a.is_contiguous():
+    if a.stride(-1) != 1:
         a = a.contiguous()
-    if not b.is_contiguous():
+    if b.stride(-1) != 1:
         b = b.contiguous()
     if not A_log.is_contiguous():
         A_log = A_log.contiguous()
@@ -84,12 +99,11 @@ def fused_gdn_gating_patch(
 
     num_cores = get_vectorcore_num()
 
-    BLK_HEADS = min(128, triton.next_power_of_2(num_heads))
+    BLK_HEADS = max(16, min(128, triton.next_power_of_2(num_heads)))
 
-    progs = num_cores
-    row_per_core = triton.cdiv(batch, progs)
     BLK_BATCHES = 64
-    ROW_ITER = triton.cdiv(row_per_core, BLK_BATCHES)
+    progs = min(num_cores, triton.cdiv(batch, BLK_BATCHES))
+    ROW_ITER = triton.cdiv(triton.cdiv(batch, BLK_BATCHES), progs)
 
     grid = (progs, seq_len)
     fused_gdn_gating_kernel[grid](
@@ -102,6 +116,8 @@ def fused_gdn_gating_patch(
         seq_len,
         num_heads,
         batch,
+        a.stride(0),
+        b.stride(0),
         beta,
         threshold,
         BLK_HEADS=BLK_HEADS,
