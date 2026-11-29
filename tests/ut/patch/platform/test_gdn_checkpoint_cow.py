@@ -89,10 +89,11 @@ def test_checkpoint_exports_only_to_a_new_request_cow_destination(monkeypatch):
         scheduled_new_reqs=[new_request],
         num_scheduled_tokens={"new": 648},
     )
-    req_states = SimpleNamespace(req_id_to_index={"new": 4, "running": 1})
+    req_states = SimpleNamespace(index_to_req_id={1: "running"})
     groups = [SimpleNamespace(kv_cache_spec=spec)]
     assert builder.build(common, [0, 1]) is None
     with worker.track_gdn_cow_rows(step, req_states, groups):
+        req_states.index_to_req_id[4] = "new"
         result = builder.build(common, [0, 1])
         assert result.offsets == [640, 0]
         assert result.state_indices[0].item() == 21

@@ -27,22 +27,18 @@ _fresh_cow_rows = ContextVar("ascend_gdn_fresh_cow_rows", default=None)
 def track_gdn_cow_rows(scheduler_output, req_states, cache_groups):
     """Expose only newly admitted requests with physical CoW destinations."""
     copies = scheduler_output.kv_cache_block_copies
-    new_requests = scheduler_output.scheduled_new_reqs
-    if not copies or not new_requests:
-        yield
-        return
-    groups = [
-        (i, g.kv_cache_spec.block_size)
-        for i, g in enumerate(cache_groups)
-        if supports_gdn_checkpoint_cow(g.kv_cache_spec)
-    ]
-    destinations = {copy.dst_block_id for copy in copies}
     rows = {}
-    if groups:
-        for req in new_requests:
+    if copies and scheduler_output.scheduled_new_reqs:
+        groups = [
+            (i, group.kv_cache_spec.block_size)
+            for i, group in enumerate(cache_groups)
+            if supports_gdn_checkpoint_cow(group.kv_cache_spec)
+        ]
+        destinations = {copy.dst_block_id for copy in copies}
+        for req in scheduler_output.scheduled_new_reqs if groups else ():
             start = req.num_computed_tokens
             end = start + scheduler_output.num_scheduled_tokens[req.req_id]
-            if start <= 0 or end != req.prompt_len or end != len(req.prefill_token_ids):
+            if end != req.prompt_len or end != len(req.prefill_token_ids):
                 continue
             if all(
                 (col := get_cow_checkpoint_column(start, end, size)) is not None
@@ -51,12 +47,12 @@ def track_gdn_cow_rows(scheduler_output, req_states, cache_groups):
                 for group, size in groups
             ):
                 rows[req.req_id] = (start, end)
-    token = _fresh_cow_rows.set((req_states.req_id_to_index, rows)) if rows else None
+    # MRV2 assigns new request slots inside execute_model, after this scope opens.
+    token = _fresh_cow_rows.set((req_states.index_to_req_id, rows) if rows else None)
     try:
         yield
     finally:
-        if token is not None:
-            _fresh_cow_rows.reset(token)
+        _fresh_cow_rows.reset(token)
 
 
 def gdn_cow_metadata_callback(req_indices, cache_groups):
@@ -77,10 +73,7 @@ class AscendMambaPrefillCheckpointBuilder(MambaPrefillCheckpointBuilder):
         scope = _fresh_cow_rows.get()
         if scope is None or m.req_idx is None or m.seq_lens_cpu_upper_bound is None:
             return existing
-        indices, fresh = scope
-        by_slot = {indices[req_id]: bounds for req_id, bounds in fresh.items() if req_id in indices}
-        if not by_slot:
-            return existing
+        request_ids, rows = scope
         spec = self.kv_cache_spec
         cache_config = self.vllm_config.cache_config
         hash_size = cache_config.hash_block_size
@@ -97,7 +90,7 @@ class AscendMambaPrefillCheckpointBuilder(MambaPrefillCheckpointBuilder):
                 continue
             end = ends[row]
             start = end - lengths[row]
-            if by_slot.get(int(m.req_idx[row])) != (start, end):
+            if rows.get(request_ids.get(int(m.req_idx[row]))) != (start, end):
                 continue
             position = get_mamba_prefill_checkpoint_position(
                 end,

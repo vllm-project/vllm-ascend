@@ -19,12 +19,9 @@ def get_cow_checkpoint_column(start, end, block_size):
     if start <= 0:
         return None
     column = cdiv(end, block_size) - 2
-    resumed_col, offset = divmod(start, block_size)
-    # #66938 reuses the mid-block resume page. At a block boundary,
-    # Ascend must make the preceding shared page private first.
-    if offset == 0:
-        resumed_col -= 1
-    return column if column == resumed_col else None
+    # #66938 uses start // block_size for a mid-block hit. At an aligned hit
+    # Ascend first makes the preceding shared column private.
+    return column if column == (start - 1) // block_size else None
 
 
 def can_reuse_cow_checkpoint(start, end, position, hash_size, block_size, alignment):

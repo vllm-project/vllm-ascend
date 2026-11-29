@@ -165,15 +165,13 @@ def _add_local_computed_blocks(
         num_local_computed_tokens,
         num_external_computed_tokens,
     )
-    if num_local_computed_tokens == 0 or num_local_computed_tokens % self.block_size or num_external_computed_tokens:
+    if not num_local_computed_tokens or num_local_computed_tokens % self.block_size or num_external_computed_tokens:
         return
-    checkpoint = getattr(self, "_checkpoints", {}).get(request_id)
-    initial_col = (num_local_computed_tokens - 1) // self.block_size
-    if checkpoint is not None and checkpoint[1] == initial_col:
-        # An aligned hit normally shares its complete state page. Stage a CoW
-        # here so the native allocator uses a private page for the export.
-        source = self.req_to_blocks[request_id][initial_col]
-        self._partial_hit_reqs[request_id] = (initial_col, source)
+    col = num_local_computed_tokens // self.block_size - 1
+    checkpoint = self._checkpoints.get(request_id)
+    if checkpoint is not None and checkpoint[1] == col:
+        # The aligned hit still points at a shared page. Let the native allocator copy it.
+        self._partial_hit_reqs[request_id] = (col, self.req_to_blocks[request_id][col])
 
 
 @wraps(_original_apply_cow)
