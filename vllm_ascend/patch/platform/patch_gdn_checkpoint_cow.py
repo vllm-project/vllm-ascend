@@ -9,7 +9,7 @@ from vllm.v1.core import single_type_kv_cache_manager as cache_manager
 from vllm.v1.core.sched import scheduler
 from vllm.v1.kv_cache_interface import MambaSpec, get_mamba_prefill_checkpoint_position
 
-from vllm_ascend.gdn_checkpoint_cow import can_reuse_cow_checkpoint, supports_gdn_checkpoint_cow
+from vllm_ascend.core.kv_cache_interface import can_reuse_cow_checkpoint, supports_gdn_checkpoint_cow
 
 _allow_cow_checkpoint = ContextVar("ascend_allow_cow_checkpoint", default=False)
 _planned_cow = ContextVar("ascend_planned_cow", default=None)

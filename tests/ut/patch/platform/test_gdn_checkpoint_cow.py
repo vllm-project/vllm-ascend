@@ -10,7 +10,7 @@ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.kv_cache_interface import MambaSpec
 
-from vllm_ascend.attention import gdn_checkpoint_cow as worker
+from vllm_ascend.attention import gdn_attn_builder as worker
 from vllm_ascend.patch.platform import patch_gdn_checkpoint_cow as platform
 
 

@@ -39,7 +39,7 @@ from vllm.v1.worker.mamba_utils import (
 )
 from vllm.v1.worker.utils import AttentionGroup
 
-from vllm_ascend.attention.gdn_checkpoint_cow import gdn_cow_metadata_callback
+from vllm_ascend.attention.gdn_attn_builder import gdn_cow_metadata_callback
 from vllm_ascend.utils import model_uses_kimi_kda, model_uses_kpool_indexer
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
