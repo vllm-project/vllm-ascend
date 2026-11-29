@@ -997,10 +997,36 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         layer_id: int,
         group_id: int = 0,
         layer_idx_in_group: int = 0,
+        ranges_by_group: dict[int, list[LayerBlockRange]] | None = None,
     ) -> None:
+        if ranges_by_group is None:
+            ranges = self._build_layerwise_save_ranges(requests, group_id)
+        else:
+            if group_id not in ranges_by_group:
+                ranges_by_group[group_id] = self._build_layerwise_save_ranges(requests, group_id)
+            ranges = ranges_by_group[group_id]
+        if ranges:
+            self.layer_save_tasks[layer_id].append(
+                self._make_layer_transfer_task(layer_id, group_id, layer_idx_in_group, ranges)
+            )
+
+    def _make_layer_transfer_task(
+        self, layer_id: int, group_id: int, layer_idx_in_group: int, ranges: list[LayerBlockRange]
+    ) -> LayerTransferTask:
+        return LayerTransferTask(
+            layer_id=layer_id,
+            block_ranges=ranges.copy(),
+            group_id=group_id,
+            layer_idx_in_group=layer_idx_in_group,
+            use_key_major_ranges=self.use_block_key_layerwise,
+            final_group_layer=layer_idx_in_group
+            == getattr(self, "group_num_layers", {}).get(group_id, self.num_layers) - 1,
+        )
+
+    def _build_layerwise_save_ranges(self, requests: list[ReqMeta], group_id: int) -> list[LayerBlockRange]:
         # MLA replicas share a writer; recurrent state is saved by every TP rank.
         if not self._is_layerwise_save_owner(group_id):
-            return
+            return []
         block_size = get_group_block_size(self.grouped_block_size, group_id)
         request_block_ranges = []
         for request in requests:
@@ -1072,18 +1098,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                         partial_block_index=partial_block_index,
                     )
                 )
-        if request_block_ranges:
-            self.layer_save_tasks[layer_id].append(
-                LayerTransferTask(
-                    layer_id=layer_id,
-                    block_ranges=request_block_ranges,
-                    group_id=group_id,
-                    layer_idx_in_group=layer_idx_in_group,
-                    use_key_major_ranges=self.use_block_key_layerwise,
-                    final_group_layer=layer_idx_in_group
-                    == getattr(self, "group_num_layers", {}).get(group_id, self.num_layers) - 1,
-                )
-            )
+        return request_block_ranges
 
     def _layerwise_save_full_end(self, request: ReqMeta, block_size: int, partial_block_index: int | None) -> int:
         """Return the exclusive end of the group's full-block save range."""
@@ -1286,9 +1301,25 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         layer_id: int,
         group_id: int = 0,
         layer_idx_in_group: int = 0,
+        ranges_by_group: dict[tuple[int, bool], list[LayerBlockRange]] | None = None,
     ) -> None:
-        block_size = get_group_block_size(self.grouped_block_size, group_id)
         reuses_buffer = self.layerwise_offload and layer_id in self._reused_layers_by_group.get(group_id, ())
+        if ranges_by_group is None:
+            ranges = self._build_layerwise_load_ranges(requests, group_id, reuses_buffer)
+        else:
+            key = (group_id, reuses_buffer)
+            if key not in ranges_by_group:
+                ranges_by_group[key] = self._build_layerwise_load_ranges(requests, group_id, reuses_buffer)
+            ranges = ranges_by_group[key]
+        if ranges:
+            self.layer_load_tasks[layer_id].append(
+                self._make_layer_transfer_task(layer_id, group_id, layer_idx_in_group, ranges)
+            )
+
+    def _build_layerwise_load_ranges(
+        self, requests: list[ReqMeta], group_id: int, reuses_buffer: bool
+    ) -> list[LayerBlockRange]:
+        block_size = get_group_block_size(self.grouped_block_size, group_id)
         request_block_ranges = []
         for request in requests:
             if self.use_block_key_layerwise:
@@ -1331,20 +1362,27 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                     "Reqid: %s full-hit tail recompute path, tail block will be re-stored",
                     request.req_id,
                 )
-            group_block_hashes = get_block_hashes(
-                request.block_hashes,
-                block_size,
-                self.hash_block_size,
-            )
-            load_start_block = request.load_spec.vllm_cached_tokens // block_size if not reuses_buffer else 0
-            cached_full_blocks = cached_tokens // block_size
-            full_blocks = min(cached_full_blocks, len(group_block_hashes))
+            bounds = request.get_layerwise_load_bounds(group_id, block_size, self.hash_block_size, cached_tokens)
+            if bounds is None:
+                local_start_block = request.load_spec.vllm_cached_tokens // block_size
+                cached_full_blocks = cached_tokens // block_size
+                group_block_hashes = get_block_hashes(request.block_hashes, block_size, self.hash_block_size)
+                full_blocks = min(cached_full_blocks, len(group_block_hashes))
+            else:
+                local_start_block = bounds.local_start_block
+                cached_full_blocks = bounds.full_blocks
+                full_blocks = bounds.hashed_full_blocks
+            load_start_block = 0 if reuses_buffer else local_start_block
             partial_block_index = None
             if self.layerwise_offload and request.load_spec.layerwise_previous_step:
                 if not reuses_buffer:
                     continue
                 full_blocks = cached_full_blocks
-                partial_block_index = self._resolve_layerwise_load_partial(cached_tokens, block_size)
+                partial_block_index = (
+                    self._resolve_layerwise_load_partial(cached_tokens, block_size)
+                    if bounds is None
+                    else bounds.partial_block_index
+                )
             partial_gva = (
                 request.partial_load_gva_per_group[group_id]
                 if group_id < len(request.partial_load_gva_per_group)
@@ -1399,18 +1437,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                         partial_block_index=partial_block_index,
                     )
                 )
-        if request_block_ranges:
-            self.layer_load_tasks[layer_id].append(
-                LayerTransferTask(
-                    layer_id=layer_id,
-                    block_ranges=request_block_ranges,
-                    group_id=group_id,
-                    layer_idx_in_group=layer_idx_in_group,
-                    use_key_major_ranges=self.use_block_key_layerwise,
-                    final_group_layer=layer_idx_in_group
-                    == getattr(self, "group_num_layers", {}).get(group_id, self.num_layers) - 1,
-                )
-            )
+        return request_block_ranges
 
     @staticmethod
     def _resolve_layerwise_load_partial(cached_tokens: int, block_size: int) -> int | None:
@@ -1568,16 +1595,19 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         for request in requests:
             request.store_masks = self._compute_reachable_store_masks(request)
         group_requests = self._data_plane.prepare_sessions(requests)
+        # GVA ranges are identical across layers with the same reuse policy.
+        save_ranges: dict[int, list[LayerBlockRange]] | None = {} if self.use_layerwise_transfer else None
         for local_layer in range(num_local):
             for group_id, layer_idx_in_group in self._groups_for_layerwise_transfer(local_layer):
                 self._process_save_for_layer_batch(
-                    group_requests.get(group_id, requests), local_layer, group_id, layer_idx_in_group
+                    group_requests.get(group_id, requests), local_layer, group_id, layer_idx_in_group, save_ranges
                 )
         self._build_shared_save_data()
+        load_ranges: dict[tuple[int, bool], list[LayerBlockRange]] | None = {} if self.use_layerwise_transfer else None
         for local_layer in range(num_local):
             for group_id, layer_idx_in_group in self._groups_for_layerwise_transfer(local_layer):
                 self._process_load_for_layer_batch(
-                    group_requests.get(group_id, requests), local_layer, group_id, layer_idx_in_group
+                    group_requests.get(group_id, requests), local_layer, group_id, layer_idx_in_group, load_ranges
                 )
         if self.use_block_key_layerwise and self.layerwise_offload:
             # A resident layer can finish a group without needing a restore.

@@ -19,6 +19,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendConnectorMetadata,
+    LayerwiseLoadBounds,
     LoadSpec,
     ReqMeta,
     RequestTracker,
@@ -97,7 +98,33 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         if self.layerwise_offload and request_tuple is not None:
             # Verifier rows have no corresponding input KV or state to snapshot.
             request_tracker.token_len = min(request_tracker.token_len, len(request_tuple[0].all_token_ids))
-        return super()._build_req_meta(request_tracker, block_hashes, load_spec, prompt_token_ids, skip_save)
+        meta = super()._build_req_meta(request_tracker, block_hashes, load_spec, prompt_token_ids, skip_save)
+        if self.use_layerwise_transfer and meta is not None:
+            meta.layerwise_load_bounds = self._scheduler_load_bounds(meta)
+        return meta
+
+    def _scheduler_load_bounds(self, request: ReqMeta) -> dict[int, LayerwiseLoadBounds] | None:
+        load = request.load_spec
+        if load is None or not load.can_load:
+            return None
+        cached_tokens = load.kvpool_cached_tokens if self.use_eagle else load.pool_hit_tokens
+        if cached_tokens <= 0:
+            return None
+        bounds_by_group = {}
+        for group_id in self.cacheable_group_ids:
+            block_size = self.grouped_block_size[group_id]
+            hashes = get_block_hashes(request.block_hashes, block_size, self.hash_block_size)
+            full_blocks, partial_tokens = divmod(cached_tokens, block_size)
+            bounds_by_group[group_id] = LayerwiseLoadBounds(
+                block_size=block_size,
+                hash_block_size=self.hash_block_size,
+                cached_tokens=cached_tokens,
+                local_start_block=load.vllm_cached_tokens // block_size,
+                full_blocks=full_blocks,
+                hashed_full_blocks=min(full_blocks, len(hashes)),
+                partial_block_index=full_blocks if partial_tokens else None,
+            )
+        return bounds_by_group
 
     def get_running_target_token_len(self, request: Request, num_new_tokens: int) -> int:
         target_token_len = request.num_computed_tokens + num_new_tokens

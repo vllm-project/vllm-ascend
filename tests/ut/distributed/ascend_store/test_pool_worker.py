@@ -3330,6 +3330,41 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         self.assertEqual((independent_range.start_block, independent_range.end_block), (1, 2))
         self.assertEqual((reused_range.start_block, reused_range.end_block), (0, 2))
 
+    def test_gva_step_reuses_ranges_without_mixing_resident_and_reused_layers(self):
+        worker = self._make_gva_worker()
+        worker.num_layers = 4
+        worker.group_num_layers = {0: 4}
+        worker._reused_layers_by_group = {0: {2, 3}}
+        worker._groups_for_layerwise_transfer = lambda layer_id: [(0, layer_id)]
+        worker._data_plane.prepare_sessions = MagicMock(return_value={})
+        worker._compute_reachable_store_masks = MagicMock(return_value=None)
+        worker._build_shared_save_data = MagicMock()
+        worker._build_shared_load_data = MagicMock()
+        worker._check_hybrid_load_errors = MagicMock()
+        request = ReqMeta(
+            req_id="r1",
+            token_len_chunk=32,
+            block_ids=[[7, 8]],
+            block_hashes=["h0", "h1"],
+            can_save=True,
+            load_spec=LoadSpec(16, 32, True),
+        )
+        with (
+            patch.object(worker, "_build_layerwise_save_ranges", wraps=worker._build_layerwise_save_ranges) as save,
+            patch.object(worker, "_build_layerwise_load_ranges", wraps=worker._build_layerwise_load_ranges) as load,
+        ):
+            worker.process_layer_data([request])
+        save.assert_called_once_with([request], 0)
+        self.assertEqual([call.args[2] for call in load.call_args_list], [False, True])
+        tasks = [layer_tasks[0] for layer_tasks in worker.layer_load_tasks]
+        self.assertEqual(
+            [(t.block_ranges[0].start_block, t.block_ranges[0].end_block) for t in tasks],
+            [(1, 2), (1, 2), (0, 2), (0, 2)],
+        )
+        self.assertEqual([t.layer_idx_in_group for t in tasks], [0, 1, 2, 3])
+        self.assertEqual([t.final_group_layer for t in tasks], [False, False, False, True])
+        self.assertIsNot(tasks[0].block_ranges, tasks[1].block_ranges)
+
     def test_shared_load_data_preserves_layer_specific_blocks(self):
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (
             KVCacheStoreLayerRecvingThread,

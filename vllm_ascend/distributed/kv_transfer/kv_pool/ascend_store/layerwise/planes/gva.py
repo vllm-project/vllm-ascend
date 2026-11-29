@@ -506,11 +506,16 @@ class GvaDataPlane(LayerwiseDataPlane):
             effective_block_size = group_block_size
 
             group_block_hashes = get_block_hashes(block_hashes, effective_block_size, worker.hash_block_size)
-            load_start_block = (
-                0 if worker.layerwise_offload else request.load_spec.vllm_cached_tokens // effective_block_size
+            bounds = request.get_layerwise_load_bounds(
+                group_id, effective_block_size, worker.hash_block_size, cached_tokens
             )
-            cached_full_blocks = cached_tokens // effective_block_size
-            full_blocks = min(cached_full_blocks, len(group_block_hashes))
+            if bounds is None:
+                local_start_block = request.load_spec.vllm_cached_tokens // effective_block_size
+                full_blocks = min(cached_tokens // effective_block_size, len(group_block_hashes))
+            else:
+                local_start_block = bounds.local_start_block
+                full_blocks = bounds.hashed_full_blocks
+            load_start_block = 0 if worker.layerwise_offload else local_start_block
             get_saved_key = None
             partial_block_index = None
             if restore_previous_step:
@@ -519,7 +524,11 @@ class GvaDataPlane(LayerwiseDataPlane):
                     groups.append(_LoadGroup(np.zeros(0, dtype=np.int64), [], [], False, {}))
                     continue
                 full_blocks, get_saved_key = snapshot
-                partial_block_index = worker._resolve_layerwise_load_partial(cached_tokens, effective_block_size)
+                partial_block_index = (
+                    worker._resolve_layerwise_load_partial(cached_tokens, effective_block_size)
+                    if bounds is None
+                    else bounds.partial_block_index
+                )
 
             block_ids_by_group = (
                 request.block_ids_by_group_np[group_id]
