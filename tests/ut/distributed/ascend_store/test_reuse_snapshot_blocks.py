@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import numpy as np
 import pytest
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise import pool_worker as module
@@ -84,11 +85,12 @@ def worker():
 
 
 def set_rotating_window(w, spec):
-    w.cache_coordinator = SimpleNamespace(attention_groups=[(spec, [0], module.SlidingWindowManager)])
+    w.cache_coordinator = SimpleNamespace(attention_groups=[(spec, [0], SlidingWindowManager)])
     w._reused_layers_by_group.setdefault(0, {1})
 
 
 def reset(w):
+    w._scheduler_gva_read_lease = w._scheduler_gva_copy_deadline = w._mixed_scheduler_gvas = None
     w._step_load_keys = set()
     w._masked_runs_cache = {}
     w.layer_save_tasks, w.layer_load_tasks = [[], []], [[], []]

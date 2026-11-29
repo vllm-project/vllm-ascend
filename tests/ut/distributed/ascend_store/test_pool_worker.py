@@ -3390,7 +3390,6 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         for size, local in ((0, True), (8, True), (64, False)):
             with self.subTest(size=size):
                 worker = self._make_gva_worker()
-                worker.m_store.store.supports_scheduler_read_lease = True
                 request = self._make_gva_request(load_spec=LoadSpec(0, 16, True))
                 key = worker._make_layerwise_full_key(0, "h0")
                 worker._scheduler_gva_read_lease = SchedulerGvaReadLease(

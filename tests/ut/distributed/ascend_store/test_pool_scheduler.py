@@ -2320,7 +2320,7 @@ class TestKVPoolSchedulerLayerwiseReachableLookup(unittest.TestCase):
         )
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
-    def _make_scheduler(self, mock_client_cls, enable_scheduler_lease=False, sdk_supports_scheduler_lease=True):
+    def _make_scheduler(self, mock_client_cls, enable_scheduler_lease=False):
         coordinator = self._make_coordinator()
         # Layout identity is bound during construction, just as in production.
         config = make_config(extra_config={"backend": "memcache", "use_scheduler_lookup": enable_scheduler_lease})
@@ -2328,7 +2328,7 @@ class TestKVPoolSchedulerLayerwiseReachableLookup(unittest.TestCase):
         config.parallel_config.world_size = 2
         config.scheduler_config.disable_hybrid_kv_cache_manager = False
         memcache = get_backend_class("memcache")
-        memcache.create_scheduler_client.return_value.store.supports_scheduler_read_lease = sdk_supports_scheduler_lease
+        memcache.create_scheduler_client.return_value.store = object()
         with patch.object(BaseKVPoolScheduler, "_build_cache_coordinator", return_value=coordinator):
             scheduler = create_kv_pool_scheduler(
                 config,
@@ -2339,17 +2339,16 @@ class TestKVPoolSchedulerLayerwiseReachableLookup(unittest.TestCase):
             )
         return scheduler
 
-    def test_scheduler_read_lease_is_opt_in_and_requires_supported_sdk(self):
-        for enabled, sdk_support in ((False, True), (True, False)):
-            with self.subTest(enabled=enabled, sdk_support=sdk_support):
-                scheduler = self._make_scheduler(
-                    enable_scheduler_lease=enabled, sdk_supports_scheduler_lease=sdk_support
-                )
-                meta = AscendConnectorMetadata(set())
-                with patch.object(BaseKVPoolScheduler, "build_connector_meta", return_value=meta):
-                    meta = scheduler.build_connector_meta(MagicMock())
-                self.assertIsNone(meta.scheduler_gva_read_lease)
-                scheduler.store_scheduler.batch_get_key_info.assert_not_called()
+    def test_scheduler_read_lease_is_disabled_by_default(self):
+        scheduler = self._make_scheduler()
+        meta = AscendConnectorMetadata(set())
+        with (
+            patch.object(BaseKVPoolScheduler, "build_connector_meta", return_value=meta),
+            patch.object(scheduler, "_prepare_scheduler_read_lease") as prepare_lease,
+        ):
+            self.assertIs(scheduler.build_connector_meta(MagicMock()), meta)
+        prepare_lease.assert_not_called()
+        self.assertIsNone(meta.scheduler_gva_read_lease)
 
     def test_scheduler_read_lease_keeps_public_keys_in_mixed_prefill_steps(self):
         scheduler = self._make_scheduler(enable_scheduler_lease=True)
