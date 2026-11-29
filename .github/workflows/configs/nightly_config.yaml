@@ -11,6 +11,13 @@
 a2:
   single_node:
     test_config:
+      # pytest-driven tests
+      # KV-pool A/B protection for DeepSeek-V4.1-Flash W4A8 on one 8-NPU
+      # node (TP8). The mooncake case needs no hugepages.
+      - name: kv-pool-deepseek-v41-flash-a2-tp8-ab
+        os: linux-aarch64-a2b3-8
+        tests: tests/SIT/cases/features/kv_pool/test_deepseek_v41_flash_kv_pool_ab_a2.py
+
       # YAML-driven tests
       - name: qwen3-vl-32b-instruct-w8a8
         os: linux-aarch64-a2b3-4
