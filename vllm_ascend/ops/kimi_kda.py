@@ -266,6 +266,17 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         self.pcp_rank = self.pcp_group.rank_in_group if self.pcp_group is not None else 0
         if self.pcp_size > 1:
             self._init_pcp_projections(vllm_config, prefix)
+            if self.use_recoverssm:
+                # The parent allocated TP-only records before PCP head sharding.
+                # Verify and commit must use the same TP x PCP layout as the state.
+                self.recoverssm_records = KDARecoverSSMRecords.allocate(
+                    vllm_config.scheduler_config.max_num_seqs,
+                    self.local_num_heads,
+                    self.spec_query_len,
+                    self.head_dim,
+                    self.model_config.dtype,
+                    self.conv1d.weight.device,
+                )
         self.uses_mixed_projection = uses_mixed_projection
         self._ascend_kda_state_copy = None
         self.qkv_layout: KDAInputProjectionTPLayout | None = None
@@ -444,17 +455,6 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             quant_config=self.quant_config,
             prefix=f"{prefix}.o_proj",
         )
-        if self.use_recoverssm:
-            # The parent allocated TP-only records before PCP head sharding.
-            # Verify and commit must use the same TP x PCP layout as the state.
-            self.recoverssm_records = KDARecoverSSMRecords.allocate(
-                vllm_config.scheduler_config.max_num_seqs,
-                self.local_num_heads,
-                self.spec_query_len,
-                self.head_dim,
-                self.model_config.dtype,
-                self.conv1d.weight.device,
-            )
 
     def _head_weight_loader(self, param, loaded_weight) -> None:
         # A_log checkpoints may use [1, 1, H, 1] or [H].
