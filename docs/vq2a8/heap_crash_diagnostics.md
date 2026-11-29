@@ -130,7 +130,31 @@ coredumpctl debug "$WORKER_PID"
 # info sharedlibrary
 ```
 
-提交定位结果时保留整个 `RUN_DIR`。不要先清理 Triton 缓存，否则会丢失与 core 对应的 launcher 产物。
+结果较大时，用标准库脚本生成一个 Markdown 摘要，无需重新测试：
+
+```bash
+cd /home/g00872988/vllm-ascend-vq2a8
+RUN_DIR=$(readlink -f benchmark-results/heap-diagnostics/current)
+python -m tools.summarize_vq2a8_heap "$RUN_DIR" \
+  -o "/tmp/vq2a8-heap-$(basename "$RUN_DIR").md"
+```
+
+发送生成的 `.md` 文件即可。默认最多 256 KiB，包含启动配置、每轮完成情况、首个错误附近的日志、
+各 rank 的目标形状计数、最后调度与执行阶段、线程栈、版本及相关动态库映射。
+日志带原文件行号；缺失文件、损坏行和截断内容会明确标注。
+
+普通诊断与同步诊断可以合并；将下面两个目录改为各自的实际时间戳路径：
+
+```bash
+python -m tools.summarize_vq2a8_heap \
+  benchmark-results/heap-diagnostics/20261129_120000 \
+  benchmark-results/heap-diagnostics/20261129_130000 \
+  -o /tmp/vq2a8-heap-comparison.md
+```
+
+`current` 只指向最近一次服务。摘要中的 Worker 计数覆盖整个服务生命周期，客户端计数只覆盖对应测试运行。
+脚本逐行读取大日志，不修改原始结果，也不会覆盖已有输出文件。需要更长摘录时可加 `--max-kib 512`。
+保留整个 `RUN_DIR` 和 Triton 缓存，以便后续按摘要中的行号补查原文、对应 core 中的 launcher。
 
 ## 4. NPU 回归
 
