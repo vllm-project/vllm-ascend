@@ -247,6 +247,9 @@ def test_layer_norm_fwd_npu_hoist_routes(
     }[rows_kind]
     shape = (rows, 128)
 
+    qualified = vector_cores == 40 and get_ub_size_bytes() >= 192 * 1024
+    if not qualified:
+        kernel_name = "_layer_norm_fwd_1pass_kernel_npu"
     original_kernel = getattr(layernorm_gated, kernel_name)
     recorder = _KernelLaunchRecorder(original_kernel)
     monkeypatch.setattr(layernorm_gated, kernel_name, recorder)
@@ -274,10 +277,11 @@ def test_layer_norm_fwd_npu_hoist_routes(
     )
 
     assert recorder.launch_kwargs[-1]["ACTIVATION"] == (1 if activation == "sigmoid" else 0)
-    uses_hoist = 4 * ((rows + 31) // 32) >= vector_cores
+    uses_hoist = qualified and 4 * ((rows + 31) // 32) >= vector_cores
     if not uses_hoist:
-        assert recorder.grids == [((rows + 15) // 16, 1)]
-        assert recorder.launch_kwargs[-1]["BLOCK_M"] == 16
+        base_bm = 16 if qualified else 64
+        assert recorder.grids == [((rows + base_bm - 1) // base_bm, 1)]
+        assert recorder.launch_kwargs[-1]["BLOCK_M"] == base_bm
         assert recorder.launch_kwargs[-1]["BLOCK_N"] == 128
     else:
         assert recorder.grids == [(min(vector_cores, (rows + 31) // 32),)]
@@ -295,18 +299,22 @@ def test_layer_norm_fwd_npu_hoist_routes(
 @pytest.mark.parametrize(
     ("rows", "width", "dtype", "post_gate", "block_m", "hoist"),
     [
+        (639, 1, torch.bfloat16, True, 32, True),
+        (639, 64, torch.bfloat16, True, 32, True),
+        (288, 127, torch.bfloat16, True, 16, False),
+        (289, 127, torch.bfloat16, True, 32, True),
         (144, 192, torch.bfloat16, True, 16, False),
         (145, 192, torch.bfloat16, True, 16, True),
         (145, 256, torch.bfloat16, True, 16, True),
         (72, 512, torch.bfloat16, True, 16, False),
         (73, 512, torch.bfloat16, True, 8, True),
-        (36, 513, torch.bfloat16, True, 4, False),
+        (36, 513, torch.bfloat16, True, 8, False),
         (37, 513, torch.bfloat16, True, 4, True),
-        (65, 1024, torch.float16, False, 4, False),
-        (36, 1025, torch.bfloat16, True, 4, False),
-        (37, 1025, torch.bfloat16, True, 4, True),
-        (18, 2049, torch.bfloat16, True, 2, False),
-        (19, 2049, torch.bfloat16, True, 2, True),
+        (65, 1024, torch.float16, False, 8, False),
+        (18, 1025, torch.bfloat16, True, 4, False),
+        (19, 1025, torch.bfloat16, True, 2, True),
+        (9, 2049, torch.bfloat16, True, 2, False),
+        (10, 2049, torch.bfloat16, True, 1, True),
         (65, 4097, torch.bfloat16, True, 1, False),
         (20441, 512, torch.bfloat16, True, 8, True),
         (20441, 1024, torch.bfloat16, True, 4, True),
@@ -339,6 +347,37 @@ def test_layer_norm_fwd_npu_adaptive_wide_routes(rows, width, dtype, post_gate, 
     assert mean is expected_mean is None
     assert_reference_accuracy(actual, expected)
     assert_reference_accuracy(rstd, expected_rstd)
+
+
+@torch.inference_mode()
+def test_layer_norm_fwd_npu_strided_hoist_caller_out(monkeypatch):
+    if get_vectorcore_num() != 40 or get_ub_size_bytes() < 192 * 1024:
+        pytest.skip("Adaptive routes require 40 vector cores and at least 192 KiB UB")
+    generator = torch.Generator(device="cpu").manual_seed(0x1F3A5C8)
+    rows, width = 639, 127
+    x_storage = torch.randn((rows, width + 16), generator=generator).to(DEVICE)
+    z_storage = torch.randn((rows, width + 32), generator=generator).to(DEVICE)
+    x, z = x_storage[:, :width], z_storage[:, :width]
+    out_storage = torch.full((rows, width + 48), 123.0, device=DEVICE)
+    out = out_storage[:, :width]
+    weight = torch.randn(width, generator=generator).to(DEVICE)
+    bias = torch.randn(width, generator=generator).to(DEVICE)
+    x_before, z_before = x_storage.clone(), z_storage.clone()
+    recorder = _KernelLaunchRecorder(layernorm_gated._layer_norm_fwd_persistent_hoist_kernel_npu)
+    monkeypatch.setattr(layernorm_gated, "_layer_norm_fwd_persistent_hoist_kernel_npu", recorder)
+    actual, mean, rstd = layer_norm_fwd_npu(
+        x, weight, bias, 1e-6, z=z, out=out, norm_before_gate=False, activation="sigmoid"
+    )
+    expected, expected_mean, expected_rstd = layer_norm_gated_ref(
+        x, weight, bias, 1e-6, z, None, False, False, "sigmoid"
+    )
+    assert actual.data_ptr() == out.data_ptr()
+    assert recorder.grids == [(20,)] and recorder.launch_kwargs[0]["BLOCK_M"] == 32
+    assert_reference_accuracy(actual, expected)
+    assert_reference_accuracy(mean, expected_mean)
+    assert_reference_accuracy(rstd, expected_rstd)
+    assert torch.equal(x_storage, x_before) and torch.equal(z_storage, z_before)
+    assert torch.all(out_storage[:, width:] == 123.0)
 
 
 @torch.inference_mode()

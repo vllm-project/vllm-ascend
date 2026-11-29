@@ -1,20 +1,14 @@
 # Adapt from https://github.com/fla-org/flash-linear-attention/blob/main/fla/modules/layernorm_gated.py
 # Copyright (c) 2024, Tri Dao.
 # Based on the Triton LayerNorm tutorial: https://triton-lang.org/main/getting-started/tutorials/05-layer-norm.html
-# For the backward pass, we keep weight_grad and bias_grad in registers and accumulate.
-# This backward pass is faster for dimensions up to 8k, but after that it's much slower due to register spilling.
-# The models we train have hidden dim up to 8k anyway (e.g. Llama 70B), so this is fine.
+# Forward inference only; output statistics remain group-major.
 # mypy: ignore-errors
 
 import torch
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.ops.triton.layernorm_gated_dispatch import (
-    BASE16_MAX_N_GROUP,
-    WIDE_FP16_BLOCK_N,
     WIDE_FT_MAX_N_GROUP,
-    WIDE_FT_MIN_N_GROUP,
-    WIDE_FT_VECTOR_CORES,
     DispatchConfigError,
     WideRmsMode,
     _select_layernorm_launch,
@@ -245,29 +239,43 @@ def layer_norm_fwd_npu(
     runtime_p = None
     ub_bytes = None
     wide_rms_mode: WideRmsMode | None = None
+    general_eligible = False
+    caller_out = out is not None
     if ngroups == 1 and getattr(getattr(x, "device", None), "type", None) == "npu":
+        # Reuse the worker's existing property initialization contract.
         runtime_p = get_vectorcore_num()
+        ub_bytes = get_ub_size_bytes()
+        general_eligible = (
+            x.dtype in (torch.float16, torch.bfloat16, torch.float32)
+            and weight.dtype == x.dtype
+            and (bias is None or bias.dtype == x.dtype)
+            and (z is None or z.dtype == x.dtype)
+            and (out is None or out.dtype == x.dtype)
+        )
         if (
-            runtime_p == WIDE_FT_VECTOR_CORES
-            and WIDE_FT_MIN_N_GROUP <= group_size <= WIDE_FT_MAX_N_GROUP
+            general_eligible
+            and group_size <= WIDE_FT_MAX_N_GROUP
             and is_rms_norm
             and activation_id == _ACTIVATION_SWISH
             and bias is None
-            and out is None
+            and not caller_out
             and z is not None
             and x.stride(0) == z.stride(0) == N
-            and x.dtype == weight.dtype == z.dtype
         ):
             if x.dtype == torch.bfloat16 and norm_before_gate:
                 wide_rms_mode = "bf16_post_gate"
-            elif (
-                x.dtype == torch.float16
-                and not norm_before_gate
-                and WIDE_FP16_BLOCK_N // 2 < group_size <= WIDE_FP16_BLOCK_N
-            ):
+            elif x.dtype == torch.float16 and not norm_before_gate:
                 wide_rms_mode = "fp16_pre_gate"
-        if 128 < group_size <= BASE16_MAX_N_GROUP or wide_rms_mode is not None:
-            ub_bytes = get_ub_size_bytes()
+
+    if out is not None:
+        assert out.shape == x.shape
+    else:
+        out = torch.empty_like(x)
+    assert out.stride(-1) == 1
+    # Pass real row strides after output allocation; absent gates have no address.
+    row_strides = (x.stride(0), out.stride(0))
+    if z is not None:
+        row_strides += (z.stride(0),)
     spec = _select_layernorm_launch(
         M,
         group_size,
@@ -275,13 +283,14 @@ def layer_norm_fwd_npu(
         runtime_p,
         ub_bytes=ub_bytes,
         wide_rms_mode=wide_rms_mode,
+        general_eligible=general_eligible,
+        element_size=x.element_size(),
+        has_gate=z is not None,
+        has_bias=bias is not None,
+        norm_before_gate=norm_before_gate,
+        row_strides=row_strides,
     )
 
-    if out is not None:
-        assert out.shape == x.shape
-    else:
-        out = torch.empty_like(x)
-    assert out.stride(-1) == 1
     mean = torch.empty((ngroups * M,), dtype=torch.float32, device=x.device) if not is_rms_norm else None
     rstd = torch.empty((ngroups * M,), dtype=torch.float32, device=x.device)
 

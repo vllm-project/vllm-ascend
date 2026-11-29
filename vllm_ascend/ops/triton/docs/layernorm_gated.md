@@ -34,41 +34,55 @@
 - `M` and `N_group` must be positive, and `N` divisible by `group_size`. `weight` and optional `bias` have shape `[N]`; optional `z` and `out` match `x`. All require contiguous last dimensions.
 - `G=N/N_group` counts normalization groups within each row. For GDN output normalization, `[T,H_local,D_v]` is flattened to `[M,N]` with `M=T*H_local` and `N=D_v`: each row is one token/value-head pair, and model heads do not become normalization groups. `group_size=None` gives `G=1`.
 - Statistics use group-major indexing `group*M+row`. Caller-provided `out` is reused and overwritten; input `x`, `weight`, `bias`, and `z` are otherwise read only. Allocate a separate `out`; overlapping output/input storage is not qualified. No caller-visible layout or dtype conversion is introduced by this wrapper. Device, dtype compatibility and non-overlapping storage remain caller preconditions inherited from the upstream wrapper.
-- Multi-group inputs use BASE with BM64. Single-group NPU inputs below width 128 use BASE with BM16. Width 128 uses HOIST with BM32 when `4 * ceil(M/32) >= P`, otherwise BASE with BM16, where `P` is the initialized vector-core count.
+- Multi-group inputs use the frozen BASE kernel with BM64. Single-group optimization requires `P=40`, a reported UB capacity of at least 192 KiB, qualified modes and signed 32-bit offsets including padded lanes. Other inputs retain BASE/BM64, which can still have the upstream UB limitation. `P`/UB describe a calibrated resource envelope, not a device model identifier; current physical evidence is from B3. Mixed dtypes and unsupported resource/layout combinations do not enter the optimized paths.
 - Single-group NPU calls require device properties initialized through the existing `init_device_properties_triton()` contract. The UB getter uses the detected device property or its existing compatibility default. Grouped calls do not query these properties.
 - BASE's existing `65536 / element_size` feature-width guard is separate from the compiler's full-tile UB limit.
 - Forward inference only; positive finite `eps` and finite floating inputs are the intended domain. There is no backward implementation in this module. Graph replay and full-model qualification are not established by the recorded single-operator tests.
 
 ## Adaptive row tiles
 
-For single-group NPU inputs, the table applies when `P=40` and the UB getter reports at least 192 KiB. It covers bias-free RMSNorm with SiLU gating (`swish` or `silu`), matching dtypes for `x`, `weight` and `z`, contiguous rows for `x` and `z`, and an output allocated by the wrapper.
+Within the single-group resource envelope, both kernels use the same candidate-selection procedure: choose the largest power-of-two BM whose estimated working set fits the 192 KiB calibrated budget. BASE and HOIST have empirical BM caps of 16 and 32. Larger reported UB capacities do not increase the budget or widen qualification.
 
-| Mode | `N_group` | Rounded column tile `BLOCK_N` | BASE row tile | HOIST row tile |
-| --- | --- | --- | --- | --- |
-| BF16, normalize then gate | 129–256 | 256 | 16 | 16 |
-| BF16, normalize then gate | 257–512 | 512 | 16 | 8 |
-| BF16, normalize then gate | 513–1024 | 1024 | 4 | 4 |
-| BF16, normalize then gate | 1025–2048 | 2048 | 4 | 4 |
-| BF16, normalize then gate | 2049–4096 | 4096 | 2 | 2 |
-| BF16, normalize then gate | 4097–8192 | 8192 | 1 | — |
-| FP16, gate then normalize | 513–1024 | 1024 | 4 | — |
+The general BASE scope is `BLOCK_N <= 512`; general HOIST scope is `BLOCK_N <= 128`. These scopes preserve LayerNorm/RMSNorm, optional gate/bias, both gate orders, all activation names, existing row strides and caller-provided `out`, with matching supported floating dtypes. Wider scopes require bias-free RMSNorm with SiLU gating (`swish` or `silu`), matching dtypes for `x`, `weight` and `z`, contiguous rows for `x` and `z`, and an output allocated by the wrapper. BF16 normalize-then-gate extends through `BLOCK_N=8192`; FP16 gate-then-normalize extends BASE through `BLOCK_N=1024` without HOIST at that width.
 
-After qualifying BASE and HOIST row tiles, width 128 and the table use the same execution rule: select HOIST when `4 * ceil(M/HOIST_BM) >= P`, otherwise BASE. A missing HOIST tile always selects BASE. This is the integer form of `S = ceil(M/HOIST_BM) / P >= 0.25`. Below one wave, `S` is a wave fraction rather than a fractional iteration count for active programs. The selected wide tile also has to fit signed 32-bit row and column offsets, including padded lanes.
+For BF16 RMSNorm with SiLU post-gating, the model produces the following tiles. This table describes formula outputs; it is not a dispatch lookup table.
 
-The quarter-wave cutoff is an empirical performance choice from B3 BASE/HOIST comparisons near the boundary. It favors one rule across widths, accepting local tradeoffs, including the missed HOIST8 gain at N512/M72. It is not a UB limit or a guarantee that HOIST is faster at every selected shape. BASE and HOIST can have different row tiles. One fp32 intermediate occupies `4 * BLOCK_M * BLOCK_N` bytes; the resource-qualified table also accounts for compiler and device results because total UB depends on live temporaries and buffer allocation.
+| Rounded column tile `BLOCK_N` | BASE BM | HOIST BM | First HOIST M at P40 |
+| --- | --- | --- | --- |
+| 1–128 (powers of two) | 16 | 32 | 289 |
+| 256 | 16 | 16 | 145 |
+| 512 | 16 | 8 | 73 |
+| 1024 | 8 | 4 | 37 |
+| 2048 | 4 | 2 | 19 |
+| 4096 | 2 | 1 | 10 |
+| 8192 | 1 | — | — |
 
-Inputs outside the table or its guards follow the existing dispatch. For widths 129–512 this uses BASE with BM16 when the UB getter reports at least 192 KiB. The remaining inputs in that width range and wider inputs outside the table use BASE with BM64 and may overflow UB.
+FP16 pre-gate RMSNorm at `BLOCK_N=1024` uses BASE/BM8. `BLOCK_N` is `N_group` rounded up to a power of two. BASE and HOIST each check their own padded row/column offsets using the actual operand strides. If even BM1 does not fit the estimate, the candidate is unavailable; there is no forced BM1 clamp. This naturally excludes HOIST at BN8192 in the qualified BF16 mode.
+
+The byte estimate uses `F=4*BM*BN` for one FP32 matrix, `V=4*BN` for a parameter vector, and `C=element_size*BM*BN` for FP16/BF16 conversion. Native FP32 uses `C=0` because its loading work set is already counted in `F`. With `z`, `b` and `p` denoting gate, bias and normalize-before-gate flags:
+
+```text
+BASE  = (3+z)*F + (1+z*(1-p))*C + (1+b)*V + R
+HOIST = (5+2*z+b)*F + (1+int(z or b))*C + R
+R = 8 KiB
+```
+
+These are effective working-set estimates calibrated from dataflow and compile/device evidence, not measured compiler allocation or a guaranteed UB upper bound. HOIST's broadcast parameters are included in its matrix coefficient rather than counted again as vectors. The coefficients assume buffer reuse; the empirical reserve covers unmodeled statistics, alignment and scratch. The reserve is not a uniquely fitted or measured fixed overhead. Previously successful larger tiles can be conservatively excluded by this common model.
+
+After independently qualifying both candidates, every width uses one execution rule: select HOIST when `4 * ceil(M/HOIST_BM) >= P`, otherwise BASE. An unavailable HOIST candidate selects BASE. This is the integer form of `S = ceil(M/HOIST_BM) / P >= 0.25`; below one wave, `S` is a wave fraction rather than fractional iterations for active programs. The BM caps and quarter-wave cutoff are empirical performance choices supported by B3 comparisons and boundary probes, not UB limits or guarantees of optimal performance for every shape.
+
+Inputs outside qualification retain frozen BASE/BM64. Compared with the former narrow optimization, this also includes unknown/smaller UB, P other than 40, mixed dtypes and out-of-range padded offsets. This fallback preserves the upstream implementation; it does not guarantee that upstream resource or indexing limits are repaired.
 
 ## Origin and Differences
 
 - **Origin**: The existing vLLM-Ascend gated normalization implementation is adapted from Flash Linear Attention's gated LayerNorm and the Triton LayerNorm tutorial; see the source-file header.
 - **Differences**:
     - NPU adaptation: selects smaller BASE row tiles for eligible inputs and uses persistent execution with parameter reuse for suitable workloads.
-    - The wider dispatch reuses the existing BASE and HOIST kernels and initialized device-property getters. Both activation IDs, the public signature and statistics layout are preserved.
+    - The unified dispatch reuses the existing BASE and HOIST kernels and initialized device-property getters. Both activation IDs, the public signature and statistics layout are preserved.
 
 ## Test Cases
 
-The single-card test compares output and group-major statistics against a CPU fp32 reference. It covers LayerNorm/RMSNorm, optional bias/gate, all activation names, pre/post gating, grouping, caller-provided `out`, the width-128 HOIST boundary, N192/N512 resource-envelope points, and flattened GDN shapes including M20449/N128. On devices matching the resource guard it also checks the public wrapper's wide BASE and HOIST launches as well as their numerical results.
+The single-card test compares output and group-major statistics against a CPU fp32 reference. It covers LayerNorm/RMSNorm, optional bias/gate, all activation names, pre/post gating, grouping, caller-provided `out`, the shared HOIST boundary including new narrow widths, N192/N512 resource-envelope points, and flattened GDN shapes including M20449/N128. On devices matching the resource guard it also checks the public wrapper's wide BASE and HOIST launches as well as their numerical results.
 
 For every compared tensor, both finite-value checks and both contribution-guide accuracy conditions must pass: at least 99% of elements satisfy `abs(actual-reference) <= atol + rtol*abs(reference)`, and the maximum absolute error does not exceed the bound below.
 

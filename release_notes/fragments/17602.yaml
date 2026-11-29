@@ -2,8 +2,9 @@ pr: 17602
 entries:
   - category: performance
     text: >-
-      Updated single-group gated normalization on Ascend A2 to select row tiles
-      by normalization width and workload, reusing parameters where appropriate.
+      Improved single-group gated normalization with adaptive row tiling and
+      parameter reuse on Ascend configurations with 40 vector cores and at least
+      192 KiB of reported UB.
       Eligible BF16 RMSNorm with SiLU post-gating supports smaller row tiles
       through 8192 channels per group. Grouped inputs keep their existing behavior;
       no configuration change is required.

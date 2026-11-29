@@ -34,188 +34,167 @@ class SelectorTests(unittest.TestCase):
     def setUpClass(cls):
         cls.mod = load_selector()
 
-    def test_unknown_p_keeps_base64(self):
-        self.assertEqual(
-            self.mod._select_layernorm_launch(20449, 128, 1, None),
-            self.mod.LaunchSpec("FT_BASE", 64),
-        )
+    def select(self, rows, width=128, **kwargs):
+        options = {"ub_bytes": 196608, "general_eligible": True}
+        options.update(kwargs)
+        return self.mod._select_layernorm_launch(rows, width, 1, 40, **options)
 
-    def test_single_group_uses_integer_quarter_wave_boundary(self):
+    def test_common_boundary_includes_new_narrow_widths(self):
         m = self.mod
-        for rows in (128, 288):
-            with self.subTest(rows=rows):
-                self.assertEqual(
-                    m._select_layernorm_launch(rows, 128, 1, 40),
-                    m.LaunchSpec("FT_BASE", 16),
-                )
-        for rows in (289, 290, 639, 640, 641, 20449, 65536):
-            with self.subTest(rows=rows):
-                self.assertEqual(
-                    m._select_layernorm_launch(rows, 128, 1, 40),
-                    m.LaunchSpec("FT_PERSIST_HOIST", 32),
-                )
+        for width in (1, 31, 64, 65, 127, 128):
+            for rows in (1, 128, 288, 289, 639, 20449, 65536):
+                with self.subTest(width=width, rows=rows):
+                    expected = m.LaunchSpec("FT_BASE", 16) if rows <= 288 else m.LaunchSpec("FT_PERSIST_HOIST", 32)
+                    self.assertEqual(self.select(rows, width), expected)
 
-    def test_boundary_scales_with_runtime_vector_core_count(self):
+    def test_reported_resource_envelope_is_required_for_all_widths(self):
         m = self.mod
-        for rows, expected in (
-            (352, m.LaunchSpec("FT_BASE", 16)),
-            (353, m.LaunchSpec("FT_PERSIST_HOIST", 32)),
-            (354, m.LaunchSpec("FT_PERSIST_HOIST", 32)),
-        ):
-            with self.subTest(rows=rows):
-                self.assertEqual(m._select_layernorm_launch(rows, 128, 1, 48), expected)
-
-    def test_quarter_wave_boundary_uses_exact_integer_tiles(self):
-        m = self.mod
-        for runtime_p in (1, 3, 7, 39, 41):
-            tiles_needed = (runtime_p + 3) // 4
-            boundary = (tiles_needed - 1) * m.BM_HOIST + 1
-            with self.subTest(runtime_p=runtime_p):
-                self.assertEqual(
-                    m._select_layernorm_launch(boundary, 128, 1, runtime_p),
-                    m.LaunchSpec("FT_PERSIST_HOIST", 32),
-                )
-                if boundary > 1:
+        for width in (1, 128, 192, 513, 8192):
+            for cores, ub in ((None, 196608), (39, 196608), (41, 196608), (40, None), (40, 196607)):
+                with self.subTest(width=width, cores=cores, ub=ub):
                     self.assertEqual(
-                        m._select_layernorm_launch(boundary - 1, 128, 1, runtime_p),
-                        m.LaunchSpec("FT_BASE", 16),
+                        m._select_layernorm_launch(
+                            20449, width, 1, cores, ub_bytes=ub, general_eligible=True, wide_rms_mode="bf16_post_gate"
+                        ),
+                        m.LaunchSpec("FT_BASE", 64),
                     )
+        for width in (127, 512, 8192):
+            self.assertEqual(
+                self.select(639, width, wide_rms_mode="bf16_post_gate"),
+                self.select(639, width, ub_bytes=393216, wide_rms_mode="bf16_post_gate"),
+            )
 
-    def test_single_group_small_and_wide_n_routes(self):
-        m = self.mod
-        self.assertEqual(m._select_layernorm_launch(2048, 127, 1, 40), m.LaunchSpec("FT_BASE", 16))
-        self.assertEqual(m._select_layernorm_launch(2048, 129, 1, 40, ub_bytes=196608), m.LaunchSpec("FT_BASE", 16))
-        self.assertEqual(m._select_layernorm_launch(2048, 192, 1, 40, ub_bytes=196608), m.LaunchSpec("FT_BASE", 16))
-        self.assertEqual(m._select_layernorm_launch(2048, 256, 1, 40, ub_bytes=196608), m.LaunchSpec("FT_BASE", 16))
-        self.assertEqual(m._select_layernorm_launch(2048, 384, 1, 40, ub_bytes=196608), m.LaunchSpec("FT_BASE", 16))
-        self.assertEqual(m._select_layernorm_launch(2048, 512, 1, 40, ub_bytes=196608), m.LaunchSpec("FT_BASE", 16))
-        self.assertEqual(m._select_layernorm_launch(2048, 513, 1, 40, ub_bytes=196608), m.LaunchSpec("FT_BASE", 64))
-
-    def test_grouped_inputs_keep_base64_across_width_and_resource_branches(self):
+    def test_grouped_inputs_never_enter_the_optimization(self):
         m = self.mod
         for rows in (65, 65536):
-            for width in (63, 127, 128, 129, 192, 512, 513):
+            for width in (1, 127, 128, 192, 512, 513, 8192):
                 for groups in (2, 4):
-                    for runtime_p, ub_bytes in ((None, None), (40, 196608), (48, 196607)):
-                        with self.subTest(rows=rows, width=width, groups=groups, runtime_p=runtime_p):
-                            self.assertEqual(
-                                m._select_layernorm_launch(rows, width, groups, runtime_p, ub_bytes=ub_bytes),
-                                m.LaunchSpec("FT_BASE", 64),
-                            )
+                    with self.subTest(rows=rows, width=width, groups=groups):
+                        self.assertEqual(
+                            m._select_layernorm_launch(
+                                rows,
+                                width,
+                                groups,
+                                40,
+                                ub_bytes=196608,
+                                general_eligible=True,
+                                wide_rms_mode="bf16_post_gate",
+                            ),
+                            m.LaunchSpec("FT_BASE", 64),
+                        )
 
-    def test_wide_base16_requires_qualified_ub_and_initialized_p(self):
+    def test_adaptive_bms_and_each_shared_cutpoint(self):
         m = self.mod
-        for ub_bytes in (None, 196607):
-            with self.subTest(ub_bytes=ub_bytes):
-                self.assertEqual(
-                    m._select_layernorm_launch(65, 192, 1, 40, ub_bytes=ub_bytes),
-                    m.LaunchSpec("FT_BASE", 64),
-                )
-        self.assertEqual(
-            m._select_layernorm_launch(65, 192, 1, None, ub_bytes=196608),
-            m.LaunchSpec("FT_BASE", 64),
-        )
-
-    def test_adaptive_bf16_tiles_share_the_quarter_wave_boundary(self):
-        m = self.mod
-        for width, base_bm, hoist_bm in (
+        for width, base, hoist in (
             (129, 16, 16),
-            (192, 16, 16),
             (256, 16, 16),
             (257, 16, 8),
             (512, 16, 8),
-            (513, 4, 4),
-            (1024, 4, 4),
-            (1025, 4, 4),
-            (2048, 4, 4),
-            (2049, 2, 2),
-            (4096, 2, 2),
+            (513, 8, 4),
+            (1024, 8, 4),
+            (1025, 4, 2),
+            (2048, 4, 2),
+            (2049, 2, 1),
+            (4096, 2, 1),
             (4097, 1, None),
             (8192, 1, None),
         ):
-            boundary = 9 * hoist_bm + 1 if hoist_bm is not None else 1
-            cases = [(1, m.LaunchSpec("FT_BASE", base_bm))]
-            if hoist_bm is not None:
-                cases += [
-                    (boundary - 1, m.LaunchSpec("FT_BASE", base_bm)),
-                    (boundary, m.LaunchSpec("FT_PERSIST_HOIST", hoist_bm)),
-                    (boundary + 1, m.LaunchSpec("FT_PERSIST_HOIST", hoist_bm)),
-                ]
-            else:
-                cases += [(65, m.LaunchSpec("FT_BASE", base_bm)), (20449, m.LaunchSpec("FT_BASE", base_bm))]
-            for rows, expected in cases:
-                with self.subTest(rows=rows, width=width):
-                    self.assertEqual(
-                        m._select_layernorm_launch(rows, width, 1, 40, ub_bytes=196608, wide_rms_mode="bf16_post_gate"),
-                        expected,
-                    )
-
-    def test_measured_short_shape_choices(self):
-        m = self.mod
-        # Left/right points from the B3 comparisons, including accepted tradeoffs.
-        for width, rows, impl, bm in (
-            (192, 144, "FT_BASE", 16),
-            (192, 145, "FT_PERSIST_HOIST", 16),
-            (512, 72, "FT_BASE", 16),
-            (512, 73, "FT_PERSIST_HOIST", 8),
-            (1024, 36, "FT_BASE", 4),
-            (1024, 37, "FT_PERSIST_HOIST", 4),
-            (2048, 36, "FT_BASE", 4),
-            (2048, 37, "FT_PERSIST_HOIST", 4),
-            (4096, 18, "FT_BASE", 2),
-            (4096, 19, "FT_PERSIST_HOIST", 2),
-        ):
-            with self.subTest(width=width, rows=rows):
-                self.assertEqual(
-                    m._select_layernorm_launch(rows, width, 1, 40, ub_bytes=196608, wide_rms_mode="bf16_post_gate"),
-                    m.LaunchSpec(impl, bm),
+            boundary = 9 * hoist + 1 if hoist is not None else None
+            for rows in (1, 9, 10, 18, 19, 36, 37, 72, 73, 144, 145, 20449):
+                expected = (
+                    m.LaunchSpec("FT_PERSIST_HOIST", hoist)
+                    if boundary is not None and rows >= boundary
+                    else m.LaunchSpec("FT_BASE", base)
                 )
-
-    def test_adaptive_tiles_require_eligible_resources_and_width(self):
-        m = self.mod
-        for width, groups, cores, ub_bytes, mode in (
-            (513, 2, 40, 196608, "bf16_post_gate"),
-            (513, 1, 48, 196608, "bf16_post_gate"),
-            (513, 1, 40, None, "bf16_post_gate"),
-            (513, 1, 40, 196607, "bf16_post_gate"),
-            (1025, 1, 40, 196608, "fp16_pre_gate"),
-            (8193, 1, 40, 196608, "bf16_post_gate"),
-        ):
-            with self.subTest(width=width, groups=groups, cores=cores, ub_bytes=ub_bytes, mode=mode):
-                self.assertEqual(
-                    m._select_layernorm_launch(20441, width, groups, cores, ub_bytes=ub_bytes, wide_rms_mode=mode),
-                    m.LaunchSpec("FT_BASE", 64),
-                )
-        for width, cores, mode in ((192, 48, "bf16_post_gate"), (192, 40, None), (192, 40, "fp16_pre_gate")):
-            with self.subTest(width=width, cores=cores, mode=mode):
-                self.assertEqual(
-                    m._select_layernorm_launch(20449, width, 1, cores, ub_bytes=196608, wide_rms_mode=mode),
-                    m.LaunchSpec("FT_BASE", 16),
-                )
-        self.assertEqual(
-            m._select_layernorm_launch(20441, 1024, 1, 40, ub_bytes=196608, wide_rms_mode="fp16_pre_gate"),
-            m.LaunchSpec("FT_BASE", 4),
-        )
-
-    def test_adaptive_offset_bound_includes_masked_tile_lanes(self):
-        m = self.mod
-        for width, last_safe_rows, expected in (
-            (8192, 262144, m.LaunchSpec("FT_BASE", 1)),
-            (1023, 2099200, m.LaunchSpec("FT_PERSIST_HOIST", 4)),
-        ):
-            for rows, spec in ((last_safe_rows, expected), (last_safe_rows + 1, m.LaunchSpec("FT_BASE", 64))):
                 with self.subTest(width=width, rows=rows):
-                    self.assertEqual(
-                        m._select_layernorm_launch(rows, width, 1, 40, ub_bytes=196608, wide_rms_mode="bf16_post_gate"),
-                        spec,
-                    )
+                    self.assertEqual(self.select(rows, width, wide_rms_mode="bf16_post_gate"), expected)
+
+    def test_all_qualified_flags_match_frozen_element_budget_oracle(self):
+        m = self.mod
+        # An independent resource oracle frozen before the byte model: tile area
+        # budgets 8192/4096, plus caps16/32. Exercise FP16/BF16 and FP32 separately.
+        for size in (2, 4):
+            for gate in (False, True):
+                for bias in (False, True):
+                    for post in (False, True):
+                        for bn in (1, 2, 4, 8, 16, 32, 64, 128, 256, 512):
+                            for hoist, cap, area in ((False, 16, 8192), (True, 32, 4096)):
+                                if hoist and bn > 128:
+                                    continue
+                                bound = min(cap, area // bn)
+                                expected = 1 << (bound.bit_length() - 1)
+                                with self.subTest(size=size, gate=gate, bias=bias, post=post, bn=bn, hoist=hoist):
+                                    self.assertEqual(
+                                        m._select_block_m(bn, size, gate, bias, post, hoist=hoist), expected
+                                    )
+
+    def test_fp32_pre_gate_does_not_double_count_conversion_buffers(self):
+        m = self.mod
+        for bias, kib in ((False, 138), (True, 140)):
+            self.assertEqual(m._estimate_ub_bytes(16, 512, 4, True, bias, False, hoist=False), kib * 1024)
+            self.assertEqual(
+                self.select(639, 512, element_size=4, has_bias=bias, norm_before_gate=False),
+                m.LaunchSpec("FT_BASE", 16),
+            )
+
+    def test_known_resource_negatives_and_no_bm1_clamp(self):
+        m = self.mod
+        for bm, bn, post, hoist in (
+            (64, 256, True, False),
+            (64, 256, False, False),
+            (16, 1024, False, False),
+            (32, 256, True, True),
+            (1, 8192, True, True),
+        ):
+            self.assertGreater(m._estimate_ub_bytes(bm, bn, 2, True, False, post, hoist=hoist), 196608)
+        self.assertIsNone(m._select_block_m(8192, 2, True, False, True, hoist=True))
+        self.assertIsNone(m._select_block_m(65536, 2, True, False, True, hoist=False))
+
+    def test_qualification_does_not_enable_untested_wide_modes(self):
+        m = self.mod
+        for width in (513, 1025, 8193):
+            self.assertEqual(self.select(20449, width), m.LaunchSpec("FT_BASE", 64))
+        self.assertEqual(
+            self.select(65, 1024, wide_rms_mode="fp16_pre_gate", norm_before_gate=False), m.LaunchSpec("FT_BASE", 8)
+        )
+        self.assertEqual(
+            self.select(639, 1025, wide_rms_mode="fp16_pre_gate", norm_before_gate=False), m.LaunchSpec("FT_BASE", 64)
+        )
+        for overrides in ({"has_bias": True}, {"has_gate": False}, {"element_size": 4}, {"norm_before_gate": False}):
+            self.assertEqual(
+                self.select(639, 1024, wide_rms_mode="bf16_post_gate", **overrides), m.LaunchSpec("FT_BASE", 64)
+            )
+        self.assertEqual(self.select(639, general_eligible=False), m.LaunchSpec("FT_BASE", 64))
+        self.assertEqual(self.select(639, element_size=8), m.LaunchSpec("FT_BASE", 64))
+
+    def test_real_row_strides_and_each_candidates_padded_lanes(self):
+        m = self.mod
+        # BASE16's padded last row303 fits; HOIST32's319 does not. Reject only
+        # HOIST, proving that qualification uses each candidate's own BM.
+        stride = ((1 << 31) - 1 - 127) // 319 + 1
+        self.assertEqual(self.select(289, row_strides=(128, stride, 128)), m.LaunchSpec("FT_BASE", 16))
+        self.assertEqual(self.select(289, row_strides=(128, 128, stride)), m.LaunchSpec("FT_BASE", 16))
+        self.assertEqual(self.select(289, row_strides=(stride, 128, 128)), m.LaunchSpec("FT_BASE", 16))
+        self.assertEqual(self.select(1, row_strides=(1 << 30, 128, 128)), m.LaunchSpec("FT_BASE", 64))
+        self.assertEqual(self.select(639, row_strides=(-1, 128, 128)), m.LaunchSpec("FT_BASE", 64))
+        self.assertEqual(self.select(639, has_gate=False, row_strides=(128, 128)), m.LaunchSpec("FT_PERSIST_HOIST", 32))
+        with self.assertRaises(m.DispatchConfigError):
+            self.select(639, has_gate=False, row_strides=(128, 128, 0))
+
+    def test_i32_statistics_weights_and_wide_limit(self):
+        m = self.mod
+        for rows, expected in ((262144, 1), (262145, 64)):
+            self.assertEqual(self.select(rows, 8192, wide_rms_mode="bf16_post_gate"), m.LaunchSpec("FT_BASE", expected))
+        self.assertFalse(m._offsets_fit((1 << 31) + 1, 128, 16, (0, 0)))
+        self.assertFalse(m._offsets_fit(1, 1 << 32, 1, (0, 0)))
 
     def test_invalid_shape_and_resource_inputs_fail_closed(self):
         m = self.mod
-        with self.assertRaises(m.DispatchConfigError):
-            m._select_layernorm_launch(0, 128, 1, 40)
+        for bad in (0, -1, True, 1.5):
+            with self.subTest(bad=bad), self.assertRaises(m.DispatchConfigError):
+                m._select_layernorm_launch(bad, 128, 1, 40)
         with self.assertRaisesRegex(m.DispatchConfigError, "ub_bytes"):
-            m._select_layernorm_launch(65, 192, 1, 40, ub_bytes=0)
+            self.select(65, ub_bytes=0)
         with self.assertRaisesRegex(m.DispatchConfigError, "runtime_p"):
             m._select_layernorm_launch(65, 128, 1, 0)
 
