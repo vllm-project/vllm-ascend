@@ -226,7 +226,10 @@ class AscendRMSNormGated(RMSNormGated):
             if z is not None:
                 if z.shape != x.shape:
                     raise ValueError("RMSNormGated gate must have the same shape as the input")
-                z = z.reshape(-1, z.shape[-1])
+                # Packed QKVZ leaves gaps between tokens. Keep that view so
+                # the kernel can address token/head rows without a copy.
+                if not (z.ndim == 3 and z.stride(-1) == 1):
+                    z = z.reshape(-1, z.shape[-1])
                 if z.stride(-1) != 1:
                     z = z.contiguous()
             out_2d = out.reshape(-1, out.shape[-1])
