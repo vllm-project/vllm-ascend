@@ -61,18 +61,16 @@ def test_fused_gdn_gating_310p_parity_precision():
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
 )
 @pytest.mark.parametrize("num_tokens", [0, 1, 16, 64, 2048])
-@pytest.mark.parametrize("num_heads", [8, 24, 32, 48])
+@pytest.mark.parametrize("num_heads", [1, 4, 8, 24, 32, 48])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
-def test_fused_gdn_gating_non_contiguous_and_shapes(
-    num_tokens: int, num_heads: int, dtype: torch.dtype
-):
+def test_fused_gdn_gating_non_contiguous_and_shapes(num_tokens: int, num_heads: int, dtype: torch.dtype):
     init_device_properties_triton()
     torch.manual_seed(7)
     device = "npu"
 
     A_log = torch.randn(num_heads, dtype=torch.float32, device=device) * 0.2
     dt_bias = torch.randn(num_heads, dtype=dtype, device=device) * 0.2
-    # Non-contiguous views from fused ba projection (previously corrupted silently)
+    # 1. Row-strided views from fused ba projection (stride(-1) == 1, non-contiguous)
     ba = torch.randn(num_tokens, num_heads * 2, dtype=dtype, device=device)
     a_nc, b_nc = ba.chunk(2, dim=-1)
 
@@ -86,6 +84,17 @@ def test_fused_gdn_gating_non_contiguous_and_shapes(
         tol = 1e-2 if dtype in (torch.bfloat16, torch.float16) else 1e-4
         torch.testing.assert_close(tri_g.cpu(), ref_g.cpu(), rtol=tol, atol=tol)
         torch.testing.assert_close(tri_beta.float().cpu(), ref_beta.float().cpu(), rtol=tol, atol=tol)
+
+    # 2. Inner-strided transposed views (stride(-1) != 1 when num_tokens > 1 and num_heads > 1)
+    if num_tokens > 0:
+        a_t = torch.randn(num_heads, num_tokens, dtype=dtype, device=device).t()
+        b_t = torch.randn(num_heads, num_tokens, dtype=dtype, device=device).t()
+        tri_g_t, tri_beta_t = fused_gdn_gating_patch(A_log=A_log, a=a_t, b=b_t, dt_bias=dt_bias)
+        ref_g_t, ref_beta_t = fused_gdn_gating_pytorch(
+            A_log=A_log, a=a_t.contiguous(), b=b_t.contiguous(), dt_bias=dt_bias
+        )
+        torch.testing.assert_close(tri_g_t.cpu(), ref_g_t.cpu(), rtol=tol, atol=tol)
+        torch.testing.assert_close(tri_beta_t.float().cpu(), ref_beta_t.float().cpu(), rtol=tol, atol=tol)
 
 
 @pytest.mark.skipif(
