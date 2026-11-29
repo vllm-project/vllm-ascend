@@ -8,6 +8,7 @@ import torch_npu  # noqa: F401 -- registers torch.npu used by the module under t
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
 from vllm_ascend.device.hardware_profile import HardwareCapability
+from vllm_ascend.ops.fused_moe import moe_utils
 from vllm_ascend.ops.fused_moe.moe_utils import (
     _custom_gmm_swiglu_enabled,
     _get_cann_mega_moe_quant_settings,
@@ -119,8 +120,10 @@ class TestMegaMoeQuantSettings(unittest.TestCase):
 
     def test_preserves_other_megamoe_quant_layouts(self):
         # A2/A3 profile: the INT8 dispatch modes stay available.
-        with patch(
-            "vllm_ascend.ops.fused_moe.moe_utils.get_current_hardware_profile",
+        with patch.object(
+            moe_utils,
+            "get_current_hardware_profile",
+            create=True,
             return_value=self._profile(mxfp_only=False),
         ):
             for quant_type, expected in (
@@ -135,9 +138,14 @@ class TestMegaMoeQuantSettings(unittest.TestCase):
 
     def test_int_dispatch_is_rejected_on_an_mxfp_only_platform(self):
         # Ascend 950 MegaMoe accepts dispatch_quant_mode 0 or 4 only, so the
-        # INT8 modes must fail here instead of inside the operator.
-        with patch(
-            "vllm_ascend.ops.fused_moe.moe_utils.get_current_hardware_profile",
+        # INT8 modes must fail here instead of inside the operator. create=True
+        # keeps this a behavioural check: without the gate the call returns the
+        # INT8 mode, so the test then fails on the missing exception, not on
+        # patching a symbol that only exists once the gate is in.
+        with patch.object(
+            moe_utils,
+            "get_current_hardware_profile",
+            create=True,
             return_value=self._profile(mxfp_only=True),
         ):
             for quant_type in (QuantType.W8A8, QuantType.W4A8):
@@ -147,8 +155,10 @@ class TestMegaMoeQuantSettings(unittest.TestCase):
                     self.assertIn("deepseek_v4_fp8", str(raised.exception))
 
     def test_mxfp_dispatch_stays_available_on_an_mxfp_only_platform(self):
-        with patch(
-            "vllm_ascend.ops.fused_moe.moe_utils.get_current_hardware_profile",
+        with patch.object(
+            moe_utils,
+            "get_current_hardware_profile",
+            create=True,
             return_value=self._profile(mxfp_only=True),
         ):
             for quant_type, expected in (
