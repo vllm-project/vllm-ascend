@@ -1,0 +1,8 @@
+pr: 23759
+entries:
+  - category: bugfix
+    text: >-
+      Restored shared-expert activation overlap with routed experts for eligible
+      single-rank MoE models with BF16 shared projections when
+      enable_static_kernel, enable_super_kernel, and
+      multistream_overlap_shared_expert are enabled.
