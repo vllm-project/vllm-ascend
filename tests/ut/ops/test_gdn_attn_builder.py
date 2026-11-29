@@ -1608,9 +1608,10 @@ def test_static_trimmed_drafts_preserve_accepted_state(
 
     assert metadata.num_spec_decodes == sum(expected_mask)
     assert metadata.spec_sequence_masks[:num_reqs].tolist() == expected_mask
-    assert metadata.num_accepted_tokens[: metadata.num_spec_decodes].tolist() == accepted[
-        torch.tensor(expected_mask)
-    ].tolist()
+    assert (
+        metadata.num_accepted_tokens[: metadata.num_spec_decodes].tolist()
+        == accepted[torch.tensor(expected_mask)].tolist()
+    )
 
 
 @pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder])
