@@ -153,3 +153,98 @@ def test_layer_norm_fwd_npu_rejects_invalid_group_size():
 
     with pytest.raises(AssertionError):
         layer_norm_fwd_npu(x, weight, None, 1e-5, group_size=6)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+)
+@pytest.mark.parametrize("num_tokens", [0, 1, 16, 128, 2048])
+@pytest.mark.parametrize("num_heads", [16, 32])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@torch.inference_mode()
+def test_layer_norm_fwd_npu_strided_3d_z(num_tokens: int, num_heads: int, dtype: torch.dtype):
+    head_dim = 128
+    torch.manual_seed(17)
+    x = (torch.randn((num_tokens, num_heads, head_dim), dtype=torch.float32) * 0.5).to(dtype=dtype, device=DEVICE)
+    weight = (torch.randn(head_dim, dtype=torch.float32) * 0.2 + 1.0).to(dtype=dtype, device=DEVICE)
+    qkvz = (torch.randn((num_tokens, 3 * num_heads * head_dim), dtype=torch.float32) * 0.5).to(
+        dtype=dtype, device=DEVICE
+    )
+    _, z = qkvz.split([2 * num_heads * head_dim, num_heads * head_dim], dim=-1)
+    z_3d = z.reshape(num_tokens, num_heads, head_dim)
+
+    actual, actual_mean, actual_rstd = layer_norm_fwd_npu(
+        x.reshape(-1, head_dim),
+        weight,
+        None,
+        1e-6,
+        z=z_3d,
+        group_size=None,
+        norm_before_gate=True,
+        is_rms_norm=True,
+        activation="swish",
+    )
+    assert actual_mean is None
+    assert actual.shape == (num_tokens * num_heads, head_dim)
+    if num_tokens > 0:
+        expected, _, expected_rstd = layer_norm_gated_ref(
+            x.reshape(-1, head_dim),
+            weight,
+            None,
+            1e-6,
+            z_3d.reshape(-1, head_dim),
+            None,
+            True,
+            True,
+        )
+        rtol, atol = TOLERANCES[dtype]
+        torch.testing.assert_close(actual.float().cpu(), expected.float(), rtol=rtol, atol=atol)
+        torch.testing.assert_close(actual_rstd.cpu(), expected_rstd, rtol=rtol, atol=atol)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+)
+@torch.inference_mode()
+def test_layer_norm_fwd_npu_strided_3d_z_graph_replay():
+    num_tokens, num_heads, head_dim = 16, 32, 128
+    torch.manual_seed(23)
+    x_buf = torch.randn((num_tokens, num_heads, head_dim), dtype=torch.bfloat16, device=DEVICE)
+    weight = torch.randn(head_dim, dtype=torch.bfloat16, device=DEVICE) * 0.2 + 1.0
+    qkvz_buf = torch.randn((num_tokens, 3 * num_heads * head_dim), dtype=torch.bfloat16, device=DEVICE)
+    _, z_view = qkvz_buf.split([2 * num_heads * head_dim, num_heads * head_dim], dim=-1)
+    z_3d = z_view.reshape(num_tokens, num_heads, head_dim)
+    out_buf = torch.empty((num_tokens * num_heads, head_dim), dtype=torch.bfloat16, device=DEVICE)
+
+    g = torch.npu.NPUGraph()
+    with torch.npu.graph(g):
+        layer_norm_fwd_npu(
+            x_buf.reshape(-1, head_dim),
+            weight,
+            None,
+            1e-6,
+            z=z_3d,
+            out=out_buf,
+            group_size=None,
+            norm_before_gate=True,
+            is_rms_norm=True,
+            activation="swish",
+        )
+
+    x_buf.copy_(torch.randn_like(x_buf))
+    qkvz_buf.copy_(torch.randn_like(qkvz_buf))
+    g.replay()
+    torch.npu.synchronize()
+
+    expected, _, _ = layer_norm_gated_ref(
+        x_buf.reshape(-1, head_dim),
+        weight,
+        None,
+        1e-6,
+        z_3d.reshape(-1, head_dim),
+        None,
+        True,
+        True,
+    )
+    rtol, atol = TOLERANCES[torch.bfloat16]
+    torch.testing.assert_close(out_buf.float().cpu(), expected.float(), rtol=rtol, atol=atol)
