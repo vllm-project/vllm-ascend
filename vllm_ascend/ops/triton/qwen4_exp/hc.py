@@ -500,6 +500,30 @@ def _hc_combine_final_kernel(
     )
 
 
+@triton.jit
+def _hc_combine_channels_kernel(
+    residual_ptr,
+    block_ptr,
+    injection_ptr,
+    output_ptr,
+    residual_stride: tl.constexpr,
+    block_stride: tl.constexpr,
+    injection_stride: tl.constexpr,
+    HIDDEN: tl.constexpr,
+    CHANNELS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    feature = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    channel = tl.arange(0, CHANNELS)
+    block = tl.load(block_ptr + row * block_stride + feature, feature < HIDDEN, 0).to(tl.float32)
+    injection = tl.load(injection_ptr + row * injection_stride + channel).to(tl.float32)
+    offsets = channel[:, None] * HIDDEN + feature[None, :]
+    mask = feature[None, :] < HIDDEN
+    residual = tl.load(residual_ptr + row * residual_stride + offsets, mask, 0).to(tl.float32)
+    tl.store(output_ptr + row * (CHANNELS * HIDDEN) + offsets, residual + block[None, :] * injection[:, None], mask)
+
+
 def _hc_combine_final(
     residual: torch.Tensor,
     block_output: torch.Tensor,
@@ -512,6 +536,30 @@ def _hc_combine_final(
     rows, group_dim = _validate_combine_final_inputs(residual, block_output, injection, hc_count)
     output = residual.new_empty(residual.shape)
     if rows:
+        # Reuse each block-output tile across all four HC channels. Retain the
+        # original kernel for small batches and shapes not measured by Qwen.
+        if (
+            rows >= 32
+            and hc_count == 4
+            and group_dim == 2560
+            and injection is not None
+            and residual.dtype == torch.bfloat16
+        ):
+            block = 2048 if rows >= 512 else 1024
+            _hc_combine_channels_kernel[(rows, triton.cdiv(group_dim, block))](
+                residual,
+                block_output,
+                injection,
+                output,
+                residual.stride(0),
+                block_output.stride(0),
+                injection.stride(0),
+                group_dim,
+                hc_count,
+                block,
+                enable_fp_fusion=False,
+            )
+            return output
         _hc_combine_final_kernel[(rows, hc_count, triton.cdiv(group_dim, _HC_COMBINE_FINAL_BLOCK_SIZE))](
             residual,
             block_output,
