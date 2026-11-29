@@ -589,3 +589,69 @@ __all__ = [
     "qsa_compress_groups_with_ratio",
     "qsa_store_cache_rows",
 ]
+
+
+@triton.jit
+def _quantize_qsa_indexer_rows_kernel(x, y, s, heads: tl.constexpr,
+             step0: tl.constexpr, step1: tl.constexpr, step2: tl.constexpr):
+    group = tl.program_id(0)
+    col = tl.arange(0, 128)
+    v = tl.load(x + (group // heads * step0 + group % heads * step1) + col * step2).to(tl.float32)
+    scale = tl.max(tl.abs(v), 0) * (1.0 / 448.0)
+    scale = tl.where(scale == 0.0, 1.0, scale)
+    fp8 = tl.div_rn(v, scale).to(tl.float8e4nv)
+    tl.store(y + group * 128 + col, fp8.to(tl.uint8, bitcast=True))
+    tl.store(s + group, scale)
+
+def quantize_qsa_indexer_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize each LIv2 token/head to E4M3 with a separate FP32 scale."""
+    n, heads, _ = x.shape
+    codes = torch.empty(x.shape, dtype=torch.uint8, device=x.device)
+    scale = torch.empty((n, heads, 1), dtype=torch.float32, device=x.device)
+    if n:
+        _quantize_qsa_indexer_rows_kernel[(n * heads,)](x, codes, scale, heads, *x.stride(), num_warps=1)
+    return codes.view(torch.float8_e4m3fn), scale
+
+@triton.jit
+def _store_qsa_mxfp8_kv_kernel(key, value, scale, key_cache, value_cache, scale_cache, slots, capacity: tl.constexpr):
+    row = tl.program_id(0)
+    slot = tl.load(slots + row)
+    valid = (slot >= 0) & (slot < capacity)
+    slot = tl.minimum(tl.maximum(slot, 0), capacity - 1).to(tl.int64)
+    dims = tl.arange(0, 256)
+    scale_dims = tl.arange(0, 8)
+    tl.store(key_cache + slot * 256 + dims, tl.load(key + row * 256 + dims, valid, 0), valid)
+    tl.store(value_cache + slot * 256 + dims, tl.load(value + row * 256 + dims, valid, 0), valid)
+    tl.store(scale_cache + slot * 8 + scale_dims, tl.load(scale + row * 8 + scale_dims, valid, 0), valid)
+
+
+def try_store_qsa_mxfp8_kv(
+    key: torch.Tensor,
+    value: torch.Tensor,
+    scale: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    scale_cache: torch.Tensor,
+    slots: torch.Tensor,
+) -> bool:
+    """Store quantized K, V and K scales in one launch for dense single-head pages."""
+    if key.device.type != "npu" or not HAS_TRITON:
+        return False
+    if (
+        key.ndim != 3 or key.shape[1:] != (1, 256) or value.shape != key.shape
+        or scale.shape != (key.shape[0], 1, 8)
+        or key_cache.ndim != 4 or key_cache.shape[1:] != (128, 1, 256)
+        or value_cache.shape != key_cache.shape
+        or scale_cache.shape != (*key_cache.shape[:2], 1, 8)
+        or not all(t.is_contiguous() for t in (key, value, scale, key_cache, value_cache, scale_cache))
+    ):
+        return False
+    slots = slots.reshape(-1)
+    updates = min(slots.numel(), key.shape[0])
+    if updates:
+        _store_qsa_mxfp8_kv_kernel[(updates,)](
+            key.view(torch.uint8), value.view(torch.uint8), scale,
+            key_cache.view(torch.uint8), value_cache.view(torch.uint8), scale_cache,
+            slots, key_cache.shape[0] * 128, num_warps=1,
+        )
+    return True

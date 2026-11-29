@@ -13,13 +13,15 @@ import torch
 from vllm.utils.torch_utils import canonicalize_singleton_dim_strides
 
 from vllm_ascend.ops.triton.qwen4_exp.lightning_v2_prepare import prepare_qsa_lightning_v2_inputs
-from vllm_ascend.ops.triton.qwen4_exp.qsa import pack_qsa_group_indices_npu
+from vllm_ascend.ops.triton.qwen4_exp.qsa import pack_qsa_group_indices_npu, quantize_qsa_indexer_rows
 
 _HEAD_DIM = 128
 
 
 def quantize_indexer_rows(rows: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """One FP32 dequantization scale per token and index head."""
+    if rows.device.type == "npu" and rows.dtype == torch.bfloat16 and rows.ndim == 3 and rows.shape[-1] == _HEAD_DIM:
+        return quantize_qsa_indexer_rows(rows)
     values = rows.float()
     scale = values.abs().amax(dim=-1, keepdim=True) / torch.finfo(torch.float8_e4m3fn).max
     scale = torch.where(scale == 0, 1.0, scale)
