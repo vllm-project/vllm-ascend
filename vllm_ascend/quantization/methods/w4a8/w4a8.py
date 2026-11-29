@@ -308,10 +308,6 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
             self.process_weights_after_loading_compressed_tensors(layer)
         else:
             self.process_weights_after_loading_modelslim(layer)
-        # The W4A8 MoE kernels require NZ, including in batch-invariant mode.
-        # Keep this operator requirement local; other weights retain their policy.
-        layer.w13_weight.data = torch_npu.npu_format_cast(layer.w13_weight.data, ACL_FORMAT_FRACTAL_NZ)
-        layer.w2_weight.data = torch_npu.npu_format_cast(layer.w2_weight.data, ACL_FORMAT_FRACTAL_NZ)
         tensor_names = (
             "w13_weight",
             "w2_weight",
@@ -321,17 +317,35 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
             "w2_scale_bias",
         )
         use_mega_moe = use_cann_megamoe(get_current_vllm_config())
+        # The whole-tensor NZ cast stays with the packed int32 path below, where
+        # nothing slices it. The expert-list and MegaMoE branches build their
+        # per-expert lists with unbind()+clone(), and an internal-format tensor
+        # rejects clone() ("...::clone do not support internal format"), so those
+        # two branches clone while the weight is still ND and cast each expert to
+        # FRACTAL_NZ afterwards.
         if self.use_expert_weight_list:
             for tensor_name in tensor_names:
                 tensor = getattr(layer, tensor_name)
-                expert_list = [expert.clone() for expert in tensor.data.unbind(dim=0)]
+                if tensor_name in ("w13_weight", "w2_weight"):
+                    expert_list = [
+                        torch_npu.npu_format_cast(expert.clone(), ACL_FORMAT_FRACTAL_NZ)
+                        for expert in tensor.data.unbind(dim=0)
+                    ]
+                else:
+                    expert_list = [expert.clone() for expert in tensor.data.unbind(dim=0)]
                 if tensor_name in ("w13_scale_bias", "w2_scale_bias") and use_mega_moe:
                     expert_list = [expert.to(torch.float32) for expert in expert_list]
                 setattr(layer, f"{tensor_name}_list", expert_list)
                 delattr(layer, tensor_name)
         elif use_mega_moe:
-            layer.cann_mega_moe_w13_weight_list = [weight.clone() for weight in layer.w13_weight.data.unbind(dim=0)]
-            layer.cann_mega_moe_w2_weight_list = [weight.clone() for weight in layer.w2_weight.data.unbind(dim=0)]
+            layer.cann_mega_moe_w13_weight_list = [
+                torch_npu.npu_format_cast(weight.clone(), ACL_FORMAT_FRACTAL_NZ)
+                for weight in layer.w13_weight.data.unbind(dim=0)
+            ]
+            layer.cann_mega_moe_w2_weight_list = [
+                torch_npu.npu_format_cast(weight.clone(), ACL_FORMAT_FRACTAL_NZ)
+                for weight in layer.w2_weight.data.unbind(dim=0)
+            ]
 
             layer.cann_mega_moe_w13_weight_scale_list = [
                 t.reshape(-1) for t in layer.w13_weight_scale.data.unbind(dim=0)
@@ -346,6 +360,10 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
             for tensor_name in tensor_names:
                 delattr(layer, tensor_name)
         else:
+            # The W4A8 MoE kernels require NZ, including in batch-invariant mode.
+            # Keep this operator requirement local; other weights retain their policy.
+            layer.w13_weight.data = torch_npu.npu_format_cast(layer.w13_weight.data, ACL_FORMAT_FRACTAL_NZ)
+            layer.w2_weight.data = torch_npu.npu_format_cast(layer.w2_weight.data, ACL_FORMAT_FRACTAL_NZ)
             layer.w13_weight.data = self._pack_to_int32(layer.w13_weight.data)
             layer.w2_weight.data = self._pack_to_int32(layer.w2_weight.data)
 
