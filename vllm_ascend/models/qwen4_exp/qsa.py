@@ -64,6 +64,7 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa import (
 from vllm_ascend.ops.triton.qwen4_exp.qsa import (
     qsa_store_key_position_rows as qsa_store_key_position_rows_fused,
 )
+from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.utils import attention_calculation_stream, npu_stream_switch
 
 from .attention_dispatch import build_qsa_request_plan, dispatch_qsa_attention
@@ -467,8 +468,10 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         self,
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
+        *,
+        prepared_input: PreparedLinearInput | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        qk, _ = self.index_qk_proj(hidden_states)
+        qk, _ = self.index_qk_proj(hidden_states if prepared_input is None else prepared_input)
         q_raw, token_k = qk.split(
             (
                 self.index_n_heads * self.index_head_dim,
@@ -1172,6 +1175,11 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         All per-call tensors and the join event remain local to this opaque op;
         no pending projection is stored on the shared layer object.
         """
+        capturing = torch.npu.is_current_stream_capturing()
+        if not capturing and self.layer_name.startswith("mtp."):
+            qkv, _ = self.qkv_proj(hidden_states)
+            self._run_qsa(hidden_states, positions, None, None, None, output, qkv=qkv, gate=gate)
+            return
         metadata = self._indexer_overlap_metadata()
         if metadata is None:
             qkv, _ = self.qkv_proj(hidden_states)
@@ -1182,21 +1190,68 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         # It may enqueue a copy, and the auxiliary stream must observe it.
         self.indexer.rotary_emb._match_cos_sin_cache_dtype(hidden_states)  # noqa: SLF001
         self.rotary_emb._match_cos_sin_cache_dtype(hidden_states)  # noqa: SLF001
+        prepared = self._prepare_shared_qsa_input(hidden_states)
+        if not capturing:
+            # Eager dispatch cannot amortize per-layer fork/join overhead.
+            # Reuse row-local quantization while keeping this path on main.
+            if prepared is None:
+                qkv, _ = self.qkv_proj(hidden_states)
+                self._run_qsa(hidden_states, positions, None, None, None, output, qkv=qkv, gate=gate)
+                return
+            qkv, _ = self.qkv_proj(prepared)
+            query, key, value, projected_gate = self._project_qkv_gate(qkv, positions, gate_out=gate)
+            if projected_gate is None:
+                raise RuntimeError("QSA preparation requires an output gate")
+            gate.copy_(projected_gate.view_as(gate))
+            index_query, index_key = self.indexer.project_qk(
+                hidden_states[: metadata.num_actual_tokens],
+                positions[..., : metadata.num_actual_tokens],
+                prepared_input=PreparedLinearInput(
+                    prepared.quantized[: metadata.num_actual_tokens],
+                    prepared.scale[: metadata.num_actual_tokens],
+                    prepared.output_dtype,
+                ),
+            )
+            self._run_qsa(
+                hidden_states,
+                positions,
+                query.view(-1, self.num_heads, self.head_dim),
+                key.view(-1, self.num_kv_heads, self.head_dim),
+                value.view(-1, self.num_kv_heads, self.head_dim),
+                output,
+                index_query=index_query,
+                index_key=index_key,
+            )
+            return
         main_stream = torch.npu.current_stream()
         aux_stream = attention_calculation_stream()
         hidden_ready = main_stream.record_event()
         hidden_states.record_stream(aux_stream)
         positions.record_stream(aux_stream)
+        if prepared is not None:
+            prepared.quantized.record_stream(aux_stream)
+            assert prepared.scale is not None
+            prepared.scale.record_stream(aux_stream)
+        # Submit the longer main GEMM before the auxiliary projection.
+        qkv, _ = self.qkv_proj(hidden_states if prepared is None else prepared)
         with npu_stream_switch(aux_stream):
             aux_stream.wait_event(hidden_ready)
+            projection_kwargs = {}
+            if prepared is not None:
+                projection_kwargs["prepared_input"] = PreparedLinearInput(
+                    prepared.quantized[: metadata.num_actual_tokens],
+                    prepared.scale[: metadata.num_actual_tokens],
+                    prepared.output_dtype,
+                )
             index_query, index_key = self.indexer.project_qk(
-                hidden_states[: metadata.num_actual_tokens], positions[..., : metadata.num_actual_tokens]
+                hidden_states[: metadata.num_actual_tokens],
+                positions[..., : metadata.num_actual_tokens],
+                **projection_kwargs,
             )
             index_ready = aux_stream.record_event()
         index_query.record_stream(main_stream)
         index_key.record_stream(main_stream)
 
-        qkv, _ = self.qkv_proj(hidden_states)
         query, key, value, projected_gate = self._project_qkv_gate(qkv, positions, gate_out=gate)
         if projected_gate is None:
             raise RuntimeError("QSA overlap requires an output gate")
@@ -1214,6 +1269,33 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             index_query=index_query,
             index_key=index_key,
         )
+
+    def _prepare_shared_qsa_input(self, hidden_states: torch.Tensor) -> PreparedLinearInput | None:
+        """Share only identical row-local MXFP8 activation quantization.
+
+        Keep custom communication wrappers, padded feature layouts and other
+        quantization schemes on their established projection path.
+        """
+        from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
+
+        main = self.qkv_proj
+        side = getattr(self.indexer, "index_qk_proj", None)
+        if side is None or getattr(main, "custom_op", None) is not None:
+            return None
+        methods = [getattr(getattr(layer, "quant_method", None), "quant_method", None) for layer in (main, side)]
+        if any(type(method) is not AscendW8A8MXFP8DynamicLinearMethod for method in methods):
+            return None
+        first, second = methods
+        if (
+            first.group_size != second.group_size
+            or first.dynamic_mx_quant_scale_alg != second.dynamic_mx_quant_scale_alg
+            or any(vars(layer).get("mxfp8_tp_padding", (0, 0)) != (0, 0) for layer in (main, side))
+        ):
+            return None
+        prepared = first.prepare_input_for_overlap(main, hidden_states)
+        if prepared is None or prepared.scale is None or prepared.scale.shape[0] != hidden_states.shape[0]:
+            return None
+        return prepared
 
     def _main_fused_norm_rope_eligible(
         self,
