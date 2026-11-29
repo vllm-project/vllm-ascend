@@ -15,6 +15,8 @@
 # This file is a part of the vllm-ascend project.
 
 
+from collections.abc import Callable
+
 import torch
 import torch_npu
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -49,6 +51,8 @@ def maybe_record_event() -> torch.npu.Event | None:
 def apply_moe_mlp(
     mlp_compute_input: MoEMlpComputeInput,
     quant_method,
+    *,
+    before_gmm2: Callable[[torch.npu.Event | None], None] | None = None,
 ) -> tuple[torch.Tensor, torch.npu.Event | None]:
     """
     Unified MoE MLP entry.
@@ -75,6 +79,8 @@ def apply_moe_mlp(
         hidden_states, act_out_scale = quant_method.apply_act_quant(mlp_compute_input, hidden_states)
 
     before_gmm2_evt = maybe_record_event()
+    if before_gmm2 is not None:
+        before_gmm2(before_gmm2_evt)
     hidden_states = quant_method.apply_gmm2(mlp_compute_input, hidden_states, act_out_scale)
     return hidden_states, before_gmm2_evt
 

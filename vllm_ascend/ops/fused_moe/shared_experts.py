@@ -112,6 +112,48 @@ class SubmittedSharedExpertGateUp:
     path: SharedExpertMLPPath
 
 
+@dataclass
+class StagedSharedExpertSubmission:
+    """Own one forward's shared intermediates; never store them on the layer.
+
+    Submit only Activation and Down at the routed milestones. Output-gate
+    Vector work stays after routed Combine so it cannot block that AIV queue.
+    """
+
+    executor: "AscendSharedExperts"
+    submitted_gate_up: SubmittedSharedExpertGateUp
+    down_input: LinearInput | None = None
+    down_output: torch.Tensor | None = None
+    finished: bool = False
+
+    def before_gmm2(self, event: torch.npu.Event | None) -> None:
+        if event is None or self.down_input is not None:
+            raise RuntimeError("Shared activation needs one recorded GMM1 milestone")
+        with npu_stream_switch(shared_experts_calculation_stream(), enabled=True):
+            torch.npu.current_stream().wait_event(event)
+            if self.submitted_gate_up.path is SharedExpertMLPPath.W8A8_MXFP_LINEAR:
+                self.down_input = self.executor._prepare_w8a8_mxfp_down_input(self.submitted_gate_up.gate_up)
+            else:
+                activation = self.executor.apply_activation(self.submitted_gate_up.gate_up)
+                self.down_input = self.executor._prepare_linear_input_for_overlap(
+                    self.executor.layer.down_proj, activation
+                )
+
+    def before_combine(self, event: torch.npu.Event | None) -> None:
+        if event is None or self.down_input is None or self.down_output is not None:
+            raise RuntimeError("Shared Down needs activation and one recorded GMM2 milestone")
+        with npu_stream_switch(shared_experts_calculation_stream(), enabled=True):
+            torch.npu.current_stream().wait_event(event)
+            self.down_output, _ = self.executor.layer.down_proj(self.down_input)
+
+    def finish(self) -> torch.Tensor:
+        if self.down_output is None or self.finished:
+            raise RuntimeError("Shared stage submission is incomplete or already finished")
+        result = self.executor._apply_output_gate(self.submitted_gate_up.hidden_states, self.down_output)
+        self.finished = True
+        return result
+
+
 class AscendSharedExperts:
     """Ascend-owned shared expert executor.
 
@@ -1231,6 +1273,24 @@ class AscendSharedExperts:
         shared_act = self.apply_activation(gate_up)
         return self._prepare_linear_input_for_overlap(self.layer.down_proj, shared_act)
 
+    def prepare_staged_submission(
+        self, submitted_gate_up: SubmittedSharedExpertGateUp
+    ) -> StagedSharedExpertSubmission | None:
+        # Restrict the first implementation to dense shared experts. Fused
+        # activation/quantized backends and LoRA retain their existing paths.
+        # W8A8_MXFP_LINEAR is selected from the routed quant type even when
+        # both shared projections are dense BF16, so inspect their weights.
+        if (
+            not self.multistream_overlap
+            or has_lora(self.lora_context)
+            or submitted_gate_up.path not in (SharedExpertMLPPath.LINEAR_WRAPPER, SharedExpertMLPPath.W8A8_MXFP_LINEAR)
+            or submitted_gate_up.gate_up.dtype != torch.bfloat16
+            or self.layer.gate_up_proj.weight.dtype != torch.bfloat16
+            or self.layer.down_proj.weight.dtype != torch.bfloat16
+        ):
+            return None
+        return StagedSharedExpertSubmission(self, submitted_gate_up)
+
     def _finish_linear_wrapped_mlp(
         self,
         submitted_gate_up: SubmittedSharedExpertGateUp,
@@ -1307,6 +1367,7 @@ class AscendSharedExperts:
         milestones: RoutedMoEMilestones,
         defer_output_wait: bool = False,
         submitted_gate_up: SubmittedSharedExpertGateUp | None = None,
+        staged_submission: StagedSharedExpertSubmission | None = None,
     ) -> torch.Tensor:
         mode = self.parallel_mode()
         if submitted_gate_up is None:
@@ -1329,7 +1390,15 @@ class AscendSharedExperts:
 
         local_dp_metadata = submitted_gate_up.local_dp_metadata
         with npu_stream_switch(shared_experts_calculation_stream(), enabled=self.multistream_overlap):
-            shared_out = self._finish_shared_mlp(submitted_gate_up, milestones)
+            if staged_submission is None:
+                shared_out = self._finish_shared_mlp(submitted_gate_up, milestones)
+            else:
+                if (
+                    staged_submission.executor is not self
+                    or staged_submission.submitted_gate_up is not submitted_gate_up
+                ):
+                    raise RuntimeError("Shared stage submission belongs to another forward")
+                shared_out = staged_submission.finish()
             if self.multistream_overlap and mode in (
                 SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY,
                 SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL,

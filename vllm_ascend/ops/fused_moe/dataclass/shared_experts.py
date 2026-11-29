@@ -16,8 +16,17 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Protocol
 
 import torch
+
+
+class RoutedMoEStageCallbacks(Protocol):
+    """Per-forward shared work submitted at routed device-event boundaries."""
+
+    def before_gmm2(self, event: torch.npu.Event | None) -> None: ...
+
+    def before_combine(self, event: torch.npu.Event | None) -> None: ...
 
 
 @dataclass
