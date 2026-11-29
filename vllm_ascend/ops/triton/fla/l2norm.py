@@ -15,50 +15,64 @@ from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
 
 
 @triton.jit(do_not_specialize=["eps", "M", "NUM_CHUNKS"])
-def l2norm_fwd_kernel2_loop(X, Y, eps, M, N: tl.constexpr, MBLOCK: tl.constexpr, NUM_CHUNKS):
+def l2norm_fwd_kernel2_loop(
+    X, Y, eps, M, N: tl.constexpr, BD: tl.constexpr, MBLOCK: tl.constexpr, NUM_CHUNKS
+):
     base_row = tl.program_id(0) * (NUM_CHUNKS * MBLOCK)
-    rindex = tl.arange(0, N)[None, :]
+    rindex = tl.arange(0, BD)[None, :]
+    cmask = rindex < N
 
     for chunk in range(NUM_CHUNKS):
         row_idx = base_row + chunk * MBLOCK + tl.arange(0, MBLOCK)[:, None]
-        xmask = row_idx < M
+        mask = (row_idx < M) & cmask
 
-        xs = tl.load(X + (rindex + N * row_idx), mask=xmask, other=0.0).to(tl.float32)
+        xs = tl.load(X + (rindex + N * row_idx), mask=mask, other=0.0).to(tl.float32)
         square = xs * xs
         square_sum = tl.sum(square, 1)[:, None]
         rsqrt = tl.rsqrt(square_sum + eps)
 
-        tl.store(Y + (rindex + N * row_idx), xs * rsqrt, xmask)
+        tl.store(Y + (rindex + N * row_idx), (xs * rsqrt).to(Y.dtype.element_ty), mask)
 
 
 def l2norm_fwd(x: torch.Tensor, eps: float = 1e-6, output_dtype: torch.dtype | None = None):
     x_shape_og = x.shape
-    x = x.reshape(-1, x.shape[-1])
+    D = x.shape[-1]
+    if x.numel() == 0:
+        return torch.empty(x_shape_og, dtype=output_dtype or x.dtype, device=x.device)
+    if not x.is_contiguous():
+        x = x.contiguous()
+    x = x.view(-1, D)
     # allocate output
     if output_dtype is None:
         y = torch.empty_like(x)
     else:
         y = torch.empty_like(x, dtype=output_dtype)
-    assert y.stride(-1) == 1
-    T, D = x.shape[0], x.shape[-1]
+    T = x.shape[0]
     # Less than 64KB per feature: enqueue fused kernel
     MAX_FUSED_SIZE = 65536 // x.element_size()
     BD = min(MAX_FUSED_SIZE, triton.next_power_of_2(D))
     if D > BD:
         raise RuntimeError(f"l2norm_fwd: This layer doesn't support feature dim >= 64KB, got {D}.")
 
-    MBLOCK = 69
-    # M, N = x.shape
-    num_core = get_vectorcore_num()
-    main_bs = triton.cdiv(T, num_core)
-    num_sub_blocks = triton.cdiv(main_bs, MBLOCK)
-    grid = (num_core,)
+    max_ub_rows = max(1, 32768 // (BD * 4))
+    max_ub_rows = 1 << (max_ub_rows.bit_length() - 1)
+    if T <= 1024:
+        MBLOCK = min(32, max_ub_rows)
+        grid = (triton.cdiv(T, MBLOCK),)
+        num_sub_blocks = 1
+    else:
+        MBLOCK = min(64, max_ub_rows)
+        num_core = get_vectorcore_num()
+        main_bs = triton.cdiv(T, num_core)
+        num_sub_blocks = triton.cdiv(main_bs, MBLOCK)
+        grid = (num_core,)
     l2norm_fwd_kernel2_loop[grid](
         X=x,
         Y=y,
         eps=eps,
         M=T,
         N=D,
+        BD=BD,
         MBLOCK=MBLOCK,
         NUM_CHUNKS=num_sub_blocks,
     )
