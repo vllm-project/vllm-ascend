@@ -1,0 +1,7 @@
+pr: 23446
+entries:
+  - category: feature
+    text: >-
+      Mooncake bulk Pull can use MemFabric Host RDMA for split Prefill and
+      HiSparse Decode on Ascend 950PR. Set `memfabric_transfer_protocol` to
+      `host_rdma` and configure the local RoCE endpoint on both sides.

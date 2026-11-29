@@ -244,6 +244,14 @@ def test_memfabric_layout_validation_distinguishes_p_and_d():
         ({}, "device_urma"),
         ({"memfabric_transfer_protocol": "device_rdma"}, "device_rdma"),
         ({"memfabric_transfer_protocol": "sdma"}, "sdma"),
+        (
+            {
+                "memfabric_transfer_protocol": "host_rdma",
+                "host_rdma_ip": "192.0.2.10",
+                "host_rdma_port_base": 41000,
+            },
+            "host_rdma",
+        ),
     ],
 )
 @pytest.mark.parametrize("is_consumer,role", [(False, "Prefill"), (True, "Decode")])
@@ -254,7 +262,13 @@ def test_memfabric_worker_configures_direct_engine(monkeypatch, extra, protocol,
     monkeypatch.setattr(torch.npu, "current_device", lambda: 3)
     with patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker.global_memfabric_te") as engine:
         assert worker._get_transfer_engine(None) is engine.get_transfer_engine.return_value
-        engine.configure.assert_called_once_with(role=role, device_id=3, transfer_protocol=protocol)
+        engine.configure.assert_called_once_with(
+            role=role,
+            device_id=3,
+            transfer_protocol=protocol,
+            host_rdma_ip=extra.get("host_rdma_ip"),
+            host_rdma_port_base=extra.get("host_rdma_port_base"),
+        )
         engine.get_transfer_engine.assert_called_once_with("192.0.2.1")
 
 
