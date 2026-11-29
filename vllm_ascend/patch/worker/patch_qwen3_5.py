@@ -413,6 +413,7 @@ if get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PA
     # wiring was dead under this guard and is gone; 310P GDN is wired by
     # patch_idex_310.py.
     _GDN_PATCH_TARGET._pack_conv_weights = AscendGatedDeltaNetAttention._pack_conv_weights
+    _GDN_PATCH_TARGET._decode_conv_qkv = AscendGatedDeltaNetAttention._decode_conv_qkv
 
     @wraps(_GDN_ORIGINAL_INIT)
     def _gdn_init_with_packed_weight(self, *args, **kwargs):
