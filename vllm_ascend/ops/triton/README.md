@@ -138,6 +138,7 @@ configuration rather than the runner input or sampling interface.
 | [linearnorm/split_qkv_tp_rmsnorm_rope.py](linearnorm/split_qkv_tp_rmsnorm_rope.py) | Normalization/rotary fusion |
 | [mamba/causal_conv1d.py](mamba/causal_conv1d.py) | Model state/attention |
 | [mamba/compact_conv_state.py](mamba/compact_conv_state.py) | [RecoverSSM convolution compaction](docs/compact_conv_state.md) |
+| [mamba/gdn_packed_conv.py](mamba/gdn_packed_conv.py) | [GDN decode convolution with direct Q/K/V outputs](docs/gdn_packed_conv.md) |
 | [mamba/lightning_attn.py](mamba/lightning_attn.py) | Model state/attention |
 | [mamba/prepare_commit_plan.py](mamba/prepare_commit_plan.py) | [RecoverSSM commit planning](docs/prepare_commit_plan.md) |
 | [mamba/state_index.py](mamba/state_index.py) | Model state/attention |

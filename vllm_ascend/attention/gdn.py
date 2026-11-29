@@ -57,6 +57,7 @@ from vllm_ascend.ops.triton.fla.fused_qkvzba_split_reshape import fused_qkvzba_s
 from vllm_ascend.ops.triton.fla.utils import clear_ssm_states
 from vllm_ascend.ops.triton.gdn.gdn_recoverssm_verify import gdn_recoverssm_verify
 from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_varlen, extract_last_width
+from vllm_ascend.ops.triton.mamba.gdn_packed_conv import causal_conv1d_update_qkv
 from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_ssm_states_
 
 _PACKED_CONV_WEIGHT_NAME = "ascend_conv1d_weight"
@@ -360,6 +361,66 @@ def _rearrange_decode_qkv(
         query.contiguous().view(1, num_tokens, key_dim // head_k_dim, head_k_dim),
         key.contiguous().view(1, num_tokens, key_dim // head_k_dim, head_k_dim),
         value.contiguous().view(1, num_tokens, value_dim // head_v_dim, head_v_dim),
+    )
+
+
+def _decode_conv_qkv(
+    layer,
+    x: torch.Tensor,
+    conv_state: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    cache_indices: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    num_accepted_tokens: torch.Tensor | None = None,
+    max_query_len: int = 1,
+    use_upstream_conv: bool = False,
+    allow_strided: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    key_dim = layer.key_dim // layer.tp_size
+    value_dim = layer.value_dim // layer.tp_size
+    activation = "silu" if layer.activation else None
+    conv_state_indices = _normalize_causal_cache_indices(cache_indices)
+    if not use_upstream_conv and get_current_hardware_profile().supports(HardwareCapability.GDN_PACKED_DECODE_CONV):
+        qkv = causal_conv1d_update_qkv(
+            x,
+            conv_state,
+            weight,
+            bias=layer.conv1d.bias,
+            activation=activation,
+            conv_state_indices=conv_state_indices,
+            num_accepted_tokens=num_accepted_tokens,
+            query_start_loc=query_start_loc,
+            max_query_len=max_query_len,
+            key_dim=key_dim,
+            value_dim=value_dim,
+            head_k_dim=layer.head_k_dim,
+            head_v_dim=layer.head_v_dim,
+        )
+        if qkv is not None:
+            return qkv
+
+    conv_update = causal_conv1d_update_varlen if use_upstream_conv else causal_conv1d_update
+    output = conv_update(
+        x,
+        conv_state,
+        weight,
+        bias=layer.conv1d.bias,
+        activation=activation,
+        conv_state_indices=conv_state_indices,
+        num_accepted_tokens=num_accepted_tokens,
+        query_start_loc=query_start_loc,
+        max_query_len=max_query_len,
+        null_block_id=0,
+        out=torch.empty_like(x),
+    )
+    return _rearrange_decode_qkv(
+        output,
+        key_dim,
+        value_dim,
+        layer.head_k_dim,
+        layer.head_v_dim,
+        allow_strided=allow_strided,
     )
 
 
@@ -710,27 +771,20 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         # 1.1: Process the multi-query part
         if has_spec_decode:
             spec_causal_conv1d_meta = attn_metadata.spec_decode_metadata.spec_causal_conv1d
-            spec_query_start_loc_device = spec_causal_conv1d_meta.query_start_loc
-            output_spec = torch.empty_like(mixed_qkv_spec)
-            conv_update = (
-                causal_conv1d_update_varlen
-                if attn_metadata.spec_decode_metadata.use_upstream_conv
-                else causal_conv1d_update
-            )
-            output_spec = conv_update(
+            query_spec, key_spec, value_spec = _decode_conv_qkv(
+                self,
                 mixed_qkv_spec,
                 self_kv_cache[0],
                 conv_weights_T,
-                bias=self.conv1d.bias,
-                activation="silu" if self.activation else None,
-                conv_state_indices=_normalize_causal_cache_indices(spec_causal_conv1d_meta.cache_indices),
+                cache_indices=spec_causal_conv1d_meta.cache_indices,
                 num_accepted_tokens=spec_causal_conv1d_meta.num_accepted_tokens,
-                query_start_loc=spec_query_start_loc_device,
+                query_start_loc=spec_causal_conv1d_meta.query_start_loc,
                 max_query_len=self.num_spec + 1,
-                null_block_id=0,
-                out=output_spec,
+                use_upstream_conv=attn_metadata.spec_decode_metadata.use_upstream_conv,
+                allow_strided=fuse_recurrent,
             )
-            mixed_qkv_spec = output_spec
+        else:
+            query_spec, key_spec, value_spec = None, None, None
 
         # A head-sharded layer already sees every request in causal order.
         exchange_conv_state = get_pcp_group().world_size > 1 and not head_sharded_pcp
@@ -794,24 +848,13 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                         num_decode_tokens = attn_metadata.num_decode_tokens
                         decode_meta = attn_metadata.non_spec_decode_metadata.causal_conv1d
                         decode_input = mixed_qkv_non_spec[:num_decode_tokens]
-                        decode_output = causal_conv1d_update(
+                        decode_conv_qkv = _decode_conv_qkv(
+                            self,
                             decode_input,
                             self_kv_cache[0],
                             conv_weights_T,
-                            bias=self.conv1d.bias,
-                            activation="silu" if self.activation else None,
-                            conv_state_indices=_normalize_causal_cache_indices(decode_meta.cache_indices[:num_decodes]),
+                            cache_indices=decode_meta.cache_indices[:num_decodes],
                             query_start_loc=decode_meta.query_start_loc[: num_decodes + 1],
-                            max_query_len=1,
-                            null_block_id=0,
-                            out=torch.empty_like(decode_input),
-                        )
-                        decode_conv_qkv = _rearrange_decode_qkv(
-                            decode_output,
-                            self.key_dim // self.tp_size,
-                            self.value_dim // self.tp_size,
-                            self.head_k_dim,
-                            self.head_v_dim,
                             allow_strided=fuse_recurrent,
                         )
                         mixed_qkv_non_spec = mixed_qkv_non_spec[num_decode_tokens:]
@@ -840,52 +883,27 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     mixed_qkv_non_spec = mixed_qkv_non_spec_output
         elif attn_metadata.num_decodes > 0:
             non_spec_causal_conv1d_meta = attn_metadata.non_spec_decode_metadata.causal_conv1d
-            non_spec_query_start_loc_device = non_spec_causal_conv1d_meta.query_start_loc
-            output_non_spec = torch.empty_like(mixed_qkv_non_spec)
-            output_non_spec = causal_conv1d_update(
+            query_non_spec, key_non_spec, value_non_spec = _decode_conv_qkv(
+                self,
                 mixed_qkv_non_spec,
                 self_kv_cache[0],
                 conv_weights_T,
-                bias=self.conv1d.bias,
-                activation="silu" if self.activation else None,
-                conv_state_indices=_normalize_causal_cache_indices(non_spec_causal_conv1d_meta.cache_indices),
-                query_start_loc=non_spec_query_start_loc_device,
-                max_query_len=1,
-                null_block_id=0,
-                out=output_non_spec,
+                cache_indices=non_spec_causal_conv1d_meta.cache_indices,
+                query_start_loc=non_spec_causal_conv1d_meta.query_start_loc,
+                allow_strided=fuse_recurrent,
             )
-            mixed_qkv_non_spec = output_non_spec
         else:
-            mixed_qkv_non_spec = None
+            query_non_spec, key_non_spec, value_non_spec = None, None, None
 
-        if mixed_qkv_spec is not None:
-            query_spec, key_spec, value_spec = _rearrange_decode_qkv(
-                mixed_qkv_spec,
-                self.key_dim // self.tp_size,
-                self.value_dim // self.tp_size,
-                self.head_k_dim,
-                self.head_v_dim,
-                allow_strided=fuse_recurrent,
-            )
-        else:
-            query_spec, key_spec, value_spec = None, None, None
-        if attn_metadata.num_prefills > 0 and mixed_qkv_non_spec is not None and conv_head_num:
-            query_non_spec, key_non_spec, value_non_spec = _split_head_first_conv_output(
-                mixed_qkv_non_spec,
-                self.num_k_heads // self.tp_size,
-                self.num_v_heads // self.tp_size,
-            )
-        elif attn_metadata.num_prefills == 0 and mixed_qkv_non_spec is not None:
-            query_non_spec, key_non_spec, value_non_spec = _rearrange_decode_qkv(
-                mixed_qkv_non_spec,
-                self.key_dim // self.tp_size,
-                self.value_dim // self.tp_size,
-                self.head_k_dim,
-                self.head_v_dim,
-                allow_strided=fuse_recurrent,
-            )
-        else:
-            query_non_spec, key_non_spec, value_non_spec = self.rearrange_mixed_qkv(mixed_qkv_non_spec)
+        if attn_metadata.num_prefills > 0:
+            if mixed_qkv_non_spec is not None and conv_head_num:
+                query_non_spec, key_non_spec, value_non_spec = _split_head_first_conv_output(
+                    mixed_qkv_non_spec,
+                    self.num_k_heads // self.tp_size,
+                    self.num_v_heads // self.tp_size,
+                )
+            else:
+                query_non_spec, key_non_spec, value_non_spec = self.rearrange_mixed_qkv(mixed_qkv_non_spec)
 
         # 2. Recurrent attention. RecoverSSM keeps its own preprocessing;
         # native recurrent fusion consumes raw projections for decode.
