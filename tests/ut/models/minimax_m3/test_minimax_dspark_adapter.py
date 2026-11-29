@@ -26,7 +26,7 @@ class _StubMiniMaxTextConfig:
         self.__dict__.update(kwargs)
 
 
-def _load_model_module(monkeypatch):
+def _load_model_module(monkeypatch, *, draft_loader=None):
     class DSparkLoader(torch.nn.Module):
         def load_weights(self, weights):
             self.received = dict(weights)
@@ -43,7 +43,9 @@ def _load_model_module(monkeypatch):
         ),
         "vllm.model_executor.models.qwen3_dspark": SimpleNamespace(Qwen3DSparkModel=torch.nn.Module),
         "vllm_ascend.models.minimax_m3.minimax_m3": SimpleNamespace(MiniMaxM3MLP=object),
-        "vllm_ascend.models.qwen3_dspark": SimpleNamespace(AscendQwen3DSparkForCausalLM=DSparkLoader),
+        "vllm_ascend.models.qwen3_dspark": SimpleNamespace(
+            AscendQwen3DSparkForCausalLM=draft_loader if draft_loader is not None else DSparkLoader
+        ),
         "vllm_ascend.utils": SimpleNamespace(vllm_version_is=lambda version: False),
     }
     for name, module in modules.items():
@@ -63,6 +65,95 @@ def adapter_modules(monkeypatch):
     model_module = _load_model_module(monkeypatch)
     yield SimpleNamespace(weights=model_module, model=model_module)
     sys.modules.pop("minimax_dspark_model_under_test", None)
+
+
+@pytest.fixture
+def constructor_model_module(monkeypatch):
+    # Keep the real upstream constructor before installing adapter import stubs.
+    upstream_dspark = importlib.import_module("vllm.model_executor.models.qwen3_dspark")
+    # post_process() is not exercised here; avoid its unrelated Quarot dependencies.
+    monkeypatch.setitem(sys.modules, "vllm_ascend.models.quarot_utils", SimpleNamespace(align_draft_weights=Mock()))
+    parent_path = Path(__file__).resolve().parents[4] / "vllm_ascend/models/qwen3_dspark.py"
+    spec = importlib.util.spec_from_file_location("minimax_dspark_parent_under_test", parent_path)
+    assert spec is not None
+    assert spec.loader is not None
+    parent_module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(parent_module)
+    parent_cls = parent_module.AscendQwen3DSparkForCausalLM
+    parent_init = parent_cls.__init__
+    parent_calls = []
+
+    def tracked_parent_init(self, *, vllm_config, prefix=""):
+        parent_calls.append((vllm_config, prefix))
+        parent_init(self, vllm_config=vllm_config, prefix=prefix)
+
+    monkeypatch.setattr(parent_cls, "__init__", tracked_parent_init)
+
+    def dummy_component(*args, **kwargs):
+        return torch.nn.Identity()
+
+    monkeypatch.setattr(upstream_dspark, "ParallelLMHead", dummy_component)
+    monkeypatch.setattr(upstream_dspark, "LogitsProcessor", dummy_component)
+    model_module = _load_model_module(monkeypatch, draft_loader=parent_cls)
+
+    class DummyDraftModel(torch.nn.Module):
+        def __init__(self, **kwargs):
+            super().__init__()
+            self.init_kwargs = kwargs
+
+    monkeypatch.setattr(model_module.MiniMaxFlashDSparkForCausalLM, "model_cls", DummyDraftModel)
+    return SimpleNamespace(
+        model_cls=model_module.MiniMaxFlashDSparkForCausalLM,
+        backbone_cls=DummyDraftModel,
+        parent_calls=parent_calls,
+    )
+
+
+def _constructor_config(*, target_vocab=6, confidence=True):
+    draft_config = SimpleNamespace(
+        use_gemma_norm=True,
+        hidden_act="swigluoai",
+        dspark_hybrid_context_fusion=False,
+        vocab_size=6,
+        draft_vocab_size=6,
+        hidden_size=4,
+        enable_confidence_head=confidence,
+    )
+    return SimpleNamespace(
+        speculative_config=SimpleNamespace(draft_model_config=SimpleNamespace(hf_config=draft_config)),
+        model_config=SimpleNamespace(
+            get_vocab_size=lambda: target_vocab,
+            get_total_num_hidden_layers=lambda: 12,
+        ),
+    )
+
+
+@pytest.mark.parametrize("confidence", [True, False])
+def test_constructor_delegates_to_dspark_parent(constructor_model_module, confidence):
+    module = constructor_model_module
+    vllm_config = _constructor_config(confidence=confidence)
+    model = module.model_cls(vllm_config=vllm_config, prefix="draft")
+
+    assert module.parent_calls == [(vllm_config, "draft")]
+    assert isinstance(model.model, module.backbone_cls)
+    assert model.model.init_kwargs["vllm_config"] is vllm_config
+    assert model.model.init_kwargs["prefix"] == "draft.model"
+    assert model.model.init_kwargs["start_layer_id"] == 12
+    assert model.config is vllm_config.speculative_config.draft_model_config.hf_config
+    assert model.target_vocab_size == 6
+    assert model.draft_id_to_target_id is None
+    assert model.enable_confidence_head is confidence
+    assert model.has_own_embed_tokens is False
+    assert model.has_own_lm_head is False
+
+
+@pytest.mark.parametrize("target_vocab", [5, 7])
+def test_constructor_rejects_mismatched_vocab(constructor_model_module, target_vocab):
+    module = constructor_model_module
+    vllm_config = _constructor_config(target_vocab=target_vocab)
+    with pytest.raises(ValueError, match="must match target vocabulary"):
+        module.model_cls(vllm_config=vllm_config)
+    assert module.parent_calls == [(vllm_config, "")]
 
 
 @pytest.fixture

@@ -24,7 +24,6 @@ from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm
 from vllm.model_executor.models.qwen3_dflash import (
     DFlashQwen3Attention,
     DFlashQwen3DecoderLayer,
-    DFlashQwen3ForCausalLM,
     _resolve_layer_attention,
 )
 from vllm.model_executor.models.qwen3_dspark import Qwen3DSparkModel
@@ -347,13 +346,9 @@ class MiniMaxFlashDSparkForCausalLM(AscendQwen3DSparkForCausalLM):
             raise ValueError("Unexpected MiniMax draft decoder semantics")
         if getattr(config, "dspark_hybrid_context_fusion", False):
             raise ValueError("Hybrid context fusion is not implemented by this adapter")
-        # DFlash's constructor honors model_cls; the DSpark constructor
-        # currently hardcodes Qwen3DSparkModel. All DSpark methods are inherited.
-        DFlashQwen3ForCausalLM.__init__(self, vllm_config=vllm_config, prefix=prefix)
-        self.target_vocab_size = vllm_config.model_config.get_vocab_size()
+        super().__init__(vllm_config=vllm_config, prefix=prefix)
         if config.vocab_size != self.target_vocab_size:
             raise ValueError("The unembedded Flash draft must match target vocabulary")
-        self.enable_confidence_head = config.enable_confidence_head
         self.has_own_embed_tokens = False
         self.has_own_lm_head = False
 
