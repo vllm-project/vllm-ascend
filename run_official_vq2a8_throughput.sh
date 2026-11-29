@@ -27,6 +27,9 @@ esac
 BASE_URL=${BASE_URL:-http://127.0.0.1:$PORT}
 read -r -a CONCURRENCY_LIST <<< "${CONCURRENCIES:-1 2 4 8 16 32 64}"
 REPEATS=${REPEATS:-1}
+python -m tools.tests.official_throughput_summary init "$RUN_DIR" \
+    --model-path "$MODEL_PATH" --model-name "$MODEL_NAME" --mode tp4 --group "$GROUP" \
+    --expected-points "$((${#CASES[@]} * ${#CONCURRENCY_LIST[@]} * REPEATS))"
 curl --fail --silent --show-error "$BASE_URL/health"
 curl --fail --silent --show-error "$BASE_URL/v1/models" > "$RUN_DIR/models.json"
 python - "$RUN_DIR/models.json" "$MODEL_NAME" "$MODEL_PATH" <<'PYMODEL'
@@ -151,24 +154,11 @@ for CASE in "${CASES[@]}"; do
                 --result-filename result.json \
                 --metadata "mode=tp4" "ep=4" "case=$CASE" "concurrency=$C" "repeat=$REP" "seed=$SEED" \
                 2>&1 | tee "$ROUND_DIR/bench.log"
+            python -m tools.tests.official_throughput_summary update "$RUN_DIR" \
+                --case "$CASE" --concurrency "$C" --repeat "$REP" --seed "$SEED" \
+                --num-prompts "$N" --input-tokens "$INPUT" --output-tokens "$OUTPUT" \
+                --prefix-tokens "$PREFIX"
             curl --fail --silent --show-error "$BASE_URL/metrics" > "$ROUND_DIR/metrics-after.prom"
-            python - "$ROUND_DIR/result.json" "$N" "$INPUT" "$OUTPUT" <<'PY'
-import json
-import sys
-
-path, n, input_len, output_len = sys.argv[1:]
-n, input_len, output_len = int(n), int(input_len), int(output_len)
-with open(path) as stream:
-    result = json.load(stream)
-assert result["completed"] == n and result["failed"] == 0, "Incomplete run"
-assert len(result["input_lens"]) == n
-assert len(result["output_lens"]) == n
-assert all(value == input_len for value in result["input_lens"]), "Input token mismatch"
-assert all(value == output_len for value in result["output_lens"]), "Output token mismatch"
-assert result["total_input_tokens"] == n * input_len
-assert result["total_output_tokens"] == n * output_len
-print(path, "validated:", result["output_throughput"], "output tokens/s")
-PY
         done
     done
 done

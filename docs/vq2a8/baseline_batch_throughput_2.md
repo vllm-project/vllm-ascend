@@ -103,7 +103,7 @@ vllm serve "$MODEL_PATH" \
 
 - 服务端并行参数改为 `--tensor-parallel-size 1 --data-parallel-size 4`，增加 `--data-parallel-size-local 4 --data-parallel-backend mp`，保留 `--enable-expert-parallel`；`--max-num-seqs` 改为 `16`。
 - 服务端和客户端脚本的 `PORT` 都改为 `8007`；客户端的 `RANKS=(0)` 改为 `RANKS=(0 1 2 3)`，用于逐个预热 DP rank。
-- 两端结果路径及 `mode=tp4` 标签中的 `tp4` 改为 `dp4`，然后重新启动服务和压测。
+- 两端结果路径、`mode=tp4` 标签和客户端汇总初始化参数 `--mode tp4` 中的 `tp4` 改为 `dp4`，然后重新启动服务和压测。
 
 原始 0731 的量化方式由框架自动识别，FP8 KV/indexer 通过启动参数指定。
 服务日志会保存并行配置、图配置、KV 容量和显存信息。默认不传 `--speculative-config`，即关闭 DSpark。
@@ -133,6 +133,12 @@ GROUP=pc0 \
 | 正式请求数 | 4 | 8 | 16 | 32 | 64 | 128 | 256 |
 
 ## 查看结果
+
+脚本启动时在本次时间戳目录创建 `summary.json` 并打印完整路径；每完成一个“用例 × 并发 × 轮次”且校验通过，就立即更新一次。
+默认 TP4、PC0 的位置为 `benchmark-results/dsv4-throughput/tp4/pc0/<时间戳>/summary.json`。
+文件记录模型名称和路径、并行模式、缓存分组，以及 `runs` 中各测试点的输入输出长度、请求数、seed、TPS、QPS、耗时和延迟统计。
+`completed_points` / `expected_points` 表示进度；默认 PC0 为 21 点、PC90 为 7 点，全部正式测试点通过后 `complete=true`。
+失败或中断会保留已完成结果，未跑齐时 `complete=false`。汇总通过临时文件替换更新，PC0、PC90 和不同启动次数分别保存，预热不计入。
 
 每轮目录包含 `result.json`、预热和压测日志，以及前后的 `/metrics` 快照。脚本会检查成功请求数和输入、输出 token 数；失败的轮次不要计入吞吐比较。
 

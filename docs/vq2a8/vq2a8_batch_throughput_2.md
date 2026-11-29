@@ -167,6 +167,15 @@ DP reset 会广播到各引擎，但 API 返回值不能证明每个 rank 都已
 
 ## 3. 结果
 
+脚本启动时在本次时间戳目录创建 `summary.json`，并打印完整路径。每完成一个“用例 × 并发 × 轮次”且校验通过，就立即更新一次，不等待后续用例。
+例如默认 TP4、PC0 的文件位于 `benchmark-results/batch-throughput/tp4/pc0/<时间戳>/summary.json`。
+
+汇总记录模型名称和路径、并行模式、缓存分组，以及每个测试点的输入输出长度、请求数、seed、输出 TPS、QPS、耗时和延迟统计。
+`completed_points` / `expected_points` 表示完成进度，`runs` 保存各点结果及对应 `result.json` 的相对路径，延迟字段以毫秒为单位。
+默认 PC0 为 21 点，PC90 为 7 点；全部正式测试点通过后 `complete` 才变为 `true`。
+失败或中断时，已完成结果仍保留，未跑齐时 `complete=false`。写入使用临时文件替换，读取时不会看到只写了一半的 JSON。
+PC0、PC90 及不同启动次数分别汇总；不跨用例平均 TPS，也不把预热算入结果。
+
 每轮目录保存 `result.json`、`bench.log`、各 rank 预热日志，以及 `metrics-before.prom`、`metrics-after.prom`。
 脚本检查成功请求数、失败数和每条输入输出长度，失败时停止，保留日志。默认一轮，直接记录该轮数值；出现异常时单独重跑。
 
@@ -183,7 +192,7 @@ DP4 的缓存计数按 engine 分别查看，再以查询 token 数加权汇总�
 
 根目录还保存 `models.json`、软件版本、代码版本、tokenizer 文件哈希及本轮 `service-runtime.json`。
 客户端复用启动记录校验，检查模型 root、并行配置、缓存开关、上下文和调度预算；记录只证明启动配置和产物身份，实际内核执行仍由服务日志及 NPU 验收确认。
-官方客户端不生成旧脚本的 `summary.csv`、`actual_prefix_cache_ratio` 或每 0.5 秒的队列采样；本页改用每轮 JSON 和 Prometheus 快照，比较两种权重时使用同一统计来源。
+`summary.json` 由客户端脚本调用仓库汇总工具增量生成，指标取自官方客户端的每轮 JSON。缓存命中率仍由 Prometheus 快照计算，不生成旧脚本的 `summary.csv`、`actual_prefix_cache_ratio` 或每 0.5 秒的队列采样。
 
 先比较同用例、同并发，再报告各自测得的峰值。纯 decode TPS 使用第 0.1 节单独记录；不要通过 E2E 耗时减去平均 TTFT 推算它。
 如需按时延筛选结果，两边使用相同阈值和同一统计方式。单轮结果不代表跨轮稳定性，吞吐测试也不代替精度评测。
@@ -209,6 +218,7 @@ NPU 测试以解码后的权重及官方 GMM 对照完整 FFN。按 [NPU 验收�
 | 服务端 `--max-num-seqs` | 64 | 16 |
 | 服务端 `--port`、客户端 `PORT` | 8003 | 8005 |
 | 客户端 `RANKS` | `(0)` | `(0 1 2 3)` |
+| 客户端汇总初始化参数 | `--mode tp4` | `--mode dp4` |
 | 两端路径、`SERVE_LINK`、客户端 `mode=tp4` 标签 | `tp4` / `8003` | `dp4` / `8005` |
 
 `--ep-size 4`、`--max-num-batched-tokens 8192`、`--max-model-len 136192` 保持不变。
