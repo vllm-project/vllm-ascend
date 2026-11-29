@@ -1,0 +1,6 @@
+pr: 23760
+entries:
+  - category: performance
+    text: Reduced Qwen3.8-Next QSA 128K decode TPOT by 4.0% on Atlas A3 (TP8/EP8 B16 MTP3) by sorting complete sparse KV groups, writing GBSA outputs in place, indexing rotary caches directly inside RMSNorm+MRoPE, fusing 4-token key compression into 32B-aligned segments, and reusing dynamic quantization across QSA projections.
+    model: Qwen3.8-Next
+    hardware: [A3]

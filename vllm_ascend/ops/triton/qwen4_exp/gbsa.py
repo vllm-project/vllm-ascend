@@ -32,6 +32,7 @@ def _prepare_qsa_gbsa_rows_kernel(
     GROUP_BLOCK: tl.constexpr,
     KV_HEADS: tl.constexpr,
     TABLE_BLOCK: tl.constexpr,
+    SORT_COMPLETE_GROUPS: tl.constexpr,
 ):
     row = tl.program_id(0)
     columns = tl.arange(0, GROUP_BLOCK)
@@ -48,7 +49,21 @@ def _prepare_qsa_gbsa_rows_kernel(
     count = tl.sum(valid.to(tl.int32), 0)
     has_tail = visible % 4 != 0
     tail_slot = tl.minimum(count, OUTPUT_GROUPS - has_tail.to(tl.int32))
-    if tl.sum(((columns < count) & (~valid)).to(tl.int32), 0) == 0:
+    if SORT_COMPLETE_GROUPS:
+        # When a full row needs a tail slot, the original preparation drops
+        # the last selected group. Drop it in selection order, before sorting.
+        keep = valid & ((count == tail_slot) | (columns != GROUPS - 1))
+        # Valid groups are below INT32_MAX // 4. Encode them as ordered,
+        # normal FP32 bit patterns so the native sorter loses no integer bits.
+        key_bits = tl.where(keep, group + 0x00800000, 0x7F000000)
+        keys = key_bits.to(tl.float32, bitcast=True)
+        ordered = tl.extra.cann.extension.sort(keys[None, :], dim=1, descending=False)
+        ordered = ordered.reshape((GROUP_BLOCK,)).to(tl.int32, bitcast=True) - 0x00800000
+        packed = tl.where(columns < tail_slot, ordered, -1)
+        packed = tl.where(has_tail & (columns == tail_slot), visible // 4, packed)
+        for head in tl.static_range(KV_HEADS):
+            tl.store(packed_indices + (head * rows + row) * OUTPUT_GROUPS + columns, packed)
+    elif tl.sum(((columns < count) & (~valid)).to(tl.int32), 0) == 0:
         # LI-v2 packing normally already has a valid prefix. Preserve its
         # selected-group order directly, without sorting or a prefix scan.
         packed = tl.where(has_tail & (columns == tail_slot), visible // 4, group)
@@ -64,7 +79,7 @@ def _prepare_qsa_gbsa_rows_kernel(
     for head in tl.static_range(KV_HEADS):
         # Append the residual slot when capacity allows, otherwise replace the
         # final selection exactly as the PR adapter does at the 512-entry limit.
-        if OUTPUT_GROUPS > GROUPS:
+        if not SORT_COMPLETE_GROUPS and OUTPUT_GROUPS > GROUPS:
             extra = tl.where(has_tail & (tail_slot == GROUPS), visible // 4, -1)
             tl.store(packed_indices + (head * rows + row) * OUTPUT_GROUPS + GROUPS, extra)
         tl.store(counts + head * rows + row, tail_slot + has_tail.to(tl.int32))
@@ -88,6 +103,8 @@ def prepare_qsa_gbsa_inputs(
     token_to_req: torch.Tensor,
     block_table: torch.Tensor,
     num_kv_heads: int,
+    *,
+    sort_complete_groups: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Produce the same integer tensors as the original GBSA torch pipeline.
 
@@ -108,7 +125,13 @@ def prepare_qsa_gbsa_inputs(
     if rows == 0:
         cu_query.zero_()
         return sparse_idx, sparse_count, visible, cu_query, row_table
-    group_block = triton.next_power_of_2(groups)
+    # The native sorter uses an aligned tile with one contiguous value vector
+    # per row. Keep the existing path for widths requiring a partial output
+    # tile.
+    sort_complete_groups = (
+        sort_complete_groups and output_groups >= 32 and output_groups == triton.next_power_of_2(output_groups)
+    )
+    group_block = triton.next_power_of_2(output_groups if sort_complete_groups else groups)
     _prepare_qsa_gbsa_rows_kernel[(rows,)](
         compact_indices,
         logical_positions,
@@ -135,6 +158,7 @@ def prepare_qsa_gbsa_inputs(
         GROUP_BLOCK=group_block,
         KV_HEADS=num_kv_heads,
         TABLE_BLOCK=triton.next_power_of_2(columns),
+        SORT_COMPLETE_GROUPS=sort_complete_groups,
         num_warps=1,
     )
     return sparse_idx, sparse_count, visible, cu_query, row_table
