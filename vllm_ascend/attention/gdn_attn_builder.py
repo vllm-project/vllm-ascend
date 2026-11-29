@@ -987,8 +987,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         else:
             num_reqs = num_decode_draft_tokens_cpu.numel()
             spec_sequence_masks_cpu = self.spec_sequence_masks_cpu[:num_reqs]
-            # Explicit zero-draft rows were trimmed by grammar and still need
-            # the previous accepted recurrent state.
+            # Zero-draft decode rows still need the previous accepted state.
             torch.ge(num_decode_draft_tokens_cpu, 0, out=spec_sequence_masks_cpu)
             adaptive = bool(
                 self.speculative_config and getattr(self.speculative_config, "enable_adaptive_verification", False)
