@@ -2,16 +2,53 @@
 
 from types import SimpleNamespace
 
-import numpy as np
 import pytest
 import torch
 from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointBuilder
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
-from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
 
 from vllm_ascend.attention import gdn_attn_builder as worker
+from vllm_ascend.core.kv_cache_interface import can_reuse_cow_checkpoint
 from vllm_ascend.patch.platform import patch_mamba_block_aligned_split as platform
+
+
+def _mamba_spec(block_size):
+    return MambaSpec(
+        block_size=block_size,
+        shapes=((4, 4),),
+        dtypes=(torch.bfloat16,),
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+        mamba_cache_mode="align",
+        num_prefill_checkpoint_blocks=1,
+        prefill_checkpoint_alignment=64,
+    )
+
+
+def _qwen3_sched(block_size):
+    model = SimpleNamespace(
+        is_hybrid=True,
+        hf_config=SimpleNamespace(model_type="qwen3_5"),
+        architectures=("Qwen3_5MoeForCausalLM",),
+    )
+    groups = [
+        SimpleNamespace(
+            kv_cache_spec=FullAttentionSpec(block_size=block_size, num_kv_heads=1, head_size=64, dtype=torch.bfloat16)
+        ),
+        SimpleNamespace(kv_cache_spec=_mamba_spec(block_size)),
+    ]
+    return SimpleNamespace(
+        mamba_has_prefill_checkpoint_blocks=True,
+        mamba_partial_cache_hit=True,
+        block_size=block_size,
+        vllm_config=SimpleNamespace(use_v2_model_runner=True, model_config=model, kv_transfer_config=None),
+        kv_cache_config=SimpleNamespace(kv_cache_groups=groups),
+        cache_config=SimpleNamespace(block_size=block_size),
+        hash_block_size=128,
+        num_hash_lookahead_tokens=0,
+        mamba_prefill_checkpoint_alignment=64,
+    )
 
 
 def test_same_column_requires_a_scoped_cow_plan():
@@ -23,30 +60,38 @@ def test_same_column_requires_a_scoped_cow_plan():
     assert not platform._is_checkpoint_valid(*geometry)
 
 
+def test_block_aligned_checkpoint_stays_on_the_split_export():
+    # 1280 is a 640-token block boundary inside a same-column query.
+    assert not can_reuse_cow_checkpoint(1024, 1800, 1280, 128, 640, 64)
+
+
 @pytest.mark.parametrize("block_size", [640, 1152])
 def test_scheduler_defers_to_native_mid_block_reuse(monkeypatch, block_size):
-    # Both cases hit 1152. #66938 handles the 640 geometry, where the hit
-    # is inside a block, but leaves the 1152 boundary case to Ascend.
+    # Both cases hit 1152 and reach the prompt end. #66938 handles the 640
+    # geometry. The 1152 boundary is a shared page and stays on the Ascend plan.
     def native(start, end, position, hash_size, block, alignment):
         return (end + block - 1) // block - 2 >= start // block
 
     monkeypatch.setattr(platform, "_original_valid", native)
-    config = SimpleNamespace(use_v2_model_runner=True, kv_transfer_config=None)
-    sched = SimpleNamespace(
-        mamba_has_prefill_checkpoint_blocks=True,
-        mamba_partial_cache_hit=True,
-        vllm_config=config,
-        kv_cache_config=SimpleNamespace(kv_cache_groups=[]),
-        cache_config=SimpleNamespace(block_size=block_size),
-        hash_block_size=128,
-        num_hash_lookahead_tokens=0,
-        mamba_prefill_checkpoint_alignment=64,
+    sched = _qwen3_sched(block_size)
+    fresh = SimpleNamespace(num_computed_tokens=0, num_prompt_tokens=1800, num_tokens=1800)
+    resumed = SimpleNamespace(num_computed_tokens=1152, num_prompt_tokens=1800, num_tokens=1800)
+    other = SimpleNamespace(
+        is_hybrid=True,
+        hf_config=SimpleNamespace(model_type="kimi_linear"),
+        architectures=("KimiLinearForCausalLM",),
     )
-    req = SimpleNamespace(num_computed_tokens=0, num_prompt_tokens=1800, num_tokens=1800)
     scope = platform._planned_cow.set({})
     try:
-        assert platform.should_allow_scheduler_cow(sched, req, 648, 1152, 0) is (block_size == 1152)
-        assert not platform.should_allow_scheduler_cow(sched, req, 640, 1152, 0)
+        plan = platform.should_allow_scheduler_cow(sched, fresh, 648, 1152, 0)
+        assert plan == ((1152, 1800, 1792) if block_size == 1152 else None)
+        assert platform.should_allow_scheduler_cow(sched, resumed, 648, 0, 0) == plan
+        assert platform.should_allow_scheduler_cow(sched, fresh, 648, 1152, 8) is None
+        assert platform.should_allow_scheduler_cow(sched, fresh, 640, 1152, 0) is None
+        sched.mamba_partial_cache_hit = False
+        assert platform.should_allow_scheduler_cow(sched, fresh, 648, 1152, 0) is None
+        sched.vllm_config.model_config = other
+        assert platform.should_allow_scheduler_cow(sched, fresh, 648, 1152, 0) is None
     finally:
         platform._planned_cow.reset(scope)
 
@@ -73,56 +118,30 @@ def test_unplanned_request_keeps_native_cache_bookkeeping(monkeypatch):
     assert manager.num_cached_block == {"native": 0}
 
 
-def test_checkpoint_exports_only_to_a_new_request_cow_destination(monkeypatch):
-    spec = MambaSpec(
-        block_size=640,
-        shapes=((4, 4),),
-        dtypes=(torch.bfloat16,),
-        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
-        mamba_cache_mode="align",
-        num_prefill_checkpoint_blocks=1,
-        prefill_checkpoint_alignment=64,
-    )
+def test_checkpoint_exports_inside_the_prefill_chunk(monkeypatch):
+    spec = _mamba_spec(640)
     config = SimpleNamespace(
         cache_config=SimpleNamespace(hash_block_size=128, cache_hit_alignment_tokens=128),
         speculative_config=None,
         num_hash_lookahead_tokens=0,
+        kv_transfer_config=None,
     )
     monkeypatch.setattr(MambaPrefillCheckpointBuilder, "build", lambda *args: None)
     monkeypatch.setattr(worker, "async_tensor_h2d", torch.tensor)
     builder = worker.AscendMambaPrefillCheckpointBuilder(config, spec)
     starts = torch.tensor([0, 648, 1296])
+    # Row 1 ends at 700. Its checkpoint is the block boundary 640, so the
+    # split export remains and this row stays at offset 0.
     common = SimpleNamespace(
-        req_idx=np.array([4, 1]),
         query_start_loc=starts,
         query_start_loc_cpu=starts,
-        seq_lens_cpu_upper_bound=torch.tensor([1800, 1800]),
+        seq_lens_cpu_upper_bound=torch.tensor([1800, 700]),
         block_table_tensor=torch.tensor([[0, 21, 26], [0, 12, 27]]),
     )
-    new_request = SimpleNamespace(
-        req_id="new",
-        num_computed_tokens=1152,
-        prompt_len=1800,
-        prefill_token_ids=range(1800),
-        block_ids=([0, 21, 26],),
-    )
-    step = SimpleNamespace(
-        kv_cache_block_copies=[KVCacheBlockCopy(7, 21)],
-        scheduled_new_reqs=[new_request],
-        num_scheduled_tokens={"new": 648},
-    )
-    req_states = SimpleNamespace(index_to_req_id={1: "running"})
-    groups = [SimpleNamespace(kv_cache_spec=spec)]
-    assert builder.build(common, [0, 1]) is None
-    with worker.track_gdn_cow_rows(step, req_states, groups):
-        req_states.index_to_req_id[4] = "new"
-        result = builder.build(common, [0, 1])
-        assert result.offsets == [640, 0]
-        assert result.state_indices[0].item() == 21
-        assert result.state_indices[1].item() != 12
-    step.kv_cache_block_copies = [KVCacheBlockCopy(7, 12)]
-    with worker.track_gdn_cow_rows(step, req_states, groups):
-        assert builder.build(common, [0, 1]) is None
+    result = builder.build(common, [0, 1])
+    assert result.offsets == [640, 0]
+    assert result.state_indices[0].item() == 21
+    assert result.state_indices[1].item() != 12
 
 
 @pytest.mark.parametrize("block_size", [640, 1152])
@@ -160,7 +179,7 @@ def test_allocator_preserves_the_cached_source_and_exact_checkpoint(block_size):
     hits, start, _ = manager.get_computed_blocks(hot)
     assert start == 1152
     source = hits.blocks[1][-1]
-    token = platform._planned_cow.set({"hot": (1152, 1800)})
+    token = platform._planned_cow.set({"hot": (1152, 1800, 1792)})
     try:
         assert manager.allocate_slots(hot, 648, start, hits) is not None
     finally:

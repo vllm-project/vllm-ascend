@@ -315,9 +315,9 @@
 #
 # ** 11. File: platform/patch_mamba_block_aligned_split.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   GDN CoW: reserve a private page for a fresh local same-column checkpoint.
-#   Defer to upstream #66938 for supported mid-block resumes. The aligned-hit
-#   fallback makes the shared page private before the existing allocator runs.
+#   Qwen3.x FA hybrid: export a same-column GDN checkpoint inside the prefill.
+#   External KV and a short token budget keep the upstream split. A
+#   block-aligned checkpoint keeps that split's reusable page.
 #
 #   1. `vllm.v1.core.sched.scheduler.Scheduler._mamba_block_aligned_split`
 #    Why:
