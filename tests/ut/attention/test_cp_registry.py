@@ -266,6 +266,53 @@ def test_registry_module_is_a_leaf() -> None:
     assert not any(module.startswith(("vllm.", "vllm_ascend")) for module in runtime_imports)
 
 
+LEAF_MODULES = ("topology.py", "context.py", "metadata.py", "dcp_metadata.py")
+LEAF_FORBIDDEN_MODULES = frozenset(
+    {
+        "common_cp",
+        "mla_cp",
+        "dsa_cp",
+        "dsa_v41_cp",
+        "sfa_cp",
+        "attn_hooks",
+    }
+)
+
+
+def _runtime_imports(path: Path) -> list[str]:
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    modules: list[str] = []
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            modules.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            modules.append(node.module)
+    return modules
+
+
+def test_leaf_modules_do_not_import_adapters_v1_backends_or_worker() -> None:
+    """topology/context/metadata/dcp_metadata stay below the adapter layer.
+
+    The design doc marks these four modules as leaves: importing an adapter
+    (`*_cp`), a v1 backend module or the worker would invert the dependency
+    direction the split exists to enforce.
+    """
+    package = Path(__file__).resolve().parents[3] / "vllm_ascend/attention/context_parallel"
+    for name in LEAF_MODULES:
+        modules = _runtime_imports(package / name)
+        for module in modules:
+            assert not module.startswith("vllm_ascend.worker"), f"{name} imports {module}"
+            assert not module.startswith(("vllm_ascend.attention.attention_v1", "vllm_ascend.attention.mla_v1")), (
+                f"{name} imports {module}"
+            )
+            assert not module.startswith(("vllm_ascend.attention.sfa_v1", "vllm_ascend.attention.dsa_v1")), (
+                f"{name} imports {module}"
+            )
+            if module.startswith("vllm_ascend.attention.context_parallel"):
+                leaf = module.rsplit(".", 1)[-1]
+                assert leaf not in LEAF_FORBIDDEN_MODULES, f"{name} imports adapter module {module}"
+
+
 def test_builtin_provider_lazy_import_registers_on_resolve(tmp_path, monkeypatch) -> None:
     # A module that is only reachable through the lazy-loading table must be
     # imported on first resolve and register its provider as a side effect.
