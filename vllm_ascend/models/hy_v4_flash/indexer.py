@@ -640,8 +640,10 @@ def eligible(query, weights, pool, visible_len, chunk, ratio, budget):
 def metadata_for_shape(device, stream_handle, query_rows, used_k, remainder):
     import cann_ops_transformer  # noqa: F401 - registers the paired ACLNN V2 operators
 
-    scalars = torch.tensor([used_k, remainder], dtype=torch.int32, device=device)
-    lens, residual = scalars[:1], scalars[1:]
+    # Fill on the current stream so a cache miss does not synchronize it
+    # to copy two host scalars before the metadata launch.
+    lens = torch.full((1,), used_k, dtype=torch.int32, device=device)
+    residual = torch.full_like(lens, remainder)
     offsets = offsets_for_stream(device, stream_handle)
     metadata = torch.ops.cann_ops_transformer.lightning_indexer_metadata(
         HEADS,
