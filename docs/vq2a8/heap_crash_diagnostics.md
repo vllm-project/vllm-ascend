@@ -3,6 +3,8 @@
 `serve.md` 的首个错误是 `corrupted size vs. prev_size while consolidating`，随后 Worker 以 `-6` 退出。
 本页用于定位原生内存损坏，尚未证明或修复根因。诊断数据不用于比较吞吐、TTFT 或 TPOT。
 
+针对同步后仍在 gather 启动路径崩溃的情况，可执行 [gather 对照实验](gather_ab.md)，自动运行两组并保存对比报告。
+
 保持 TP4+EP4、MRV2、8192 token 预算、64 条活动序列、关闭 DSpark。
 先用日志中的 `memory-fraction=0.8` 复现。每次更换诊断档位或比较直接/连续用例时，都重新启动服务。
 所有命令在 Bash 中执行，使用现有安装环境，不升级依赖。

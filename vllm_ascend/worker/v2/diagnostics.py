@@ -12,17 +12,20 @@ import sys
 import time
 import traceback
 from contextlib import contextmanager
-from functools import wraps
+from functools import partial, wraps
 from pathlib import Path
 
 
 def validate_options(options):
-    if not isinstance(options, dict) or set(options) != {"directory", "synchronize"}:
+    required = {"directory", "synchronize"}
+    if not isinstance(options, dict) or not required <= set(options) or set(options) - required - {"gather_backend"}:
         raise ValueError("vq2a8_diagnostics requires directory and synchronize")
     if not isinstance(options["directory"], str) or not Path(options["directory"]).is_absolute():
         raise ValueError("Diagnostic directory must be an absolute path")
     if type(options["synchronize"]) is not bool:
         raise ValueError("Diagnostic synchronize must be a boolean")
+    if options.get("gather_backend", "triton") not in ("triton", "torch"):
+        raise ValueError("Diagnostic gather_backend must be triton or torch")
     return options
 
 
@@ -130,7 +133,7 @@ class WorkerDiagnostics:
     Hooks are inactive during startup warmup and graph capture.
     """
 
-    def __init__(self, directory, rank, synchronize=False, sync=None, memory=None):
+    def __init__(self, directory, rank, synchronize=False, sync=None, memory=None, gather_backend="triton"):
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)
         self.prefix = f"rank{rank}-pid{os.getpid()}"
@@ -142,9 +145,13 @@ class WorkerDiagnostics:
         self.step = 0
         self.active = False
         self.saw_mixed = False
+        self.gather_backend = gather_backend
+        self.mixed_step = False
 
     def enable_faults(self):
-        faulthandler.enable(file=self.faults, all_threads=True)
+        # Python 3.11 limits all-thread dumps to 100 threads and can omit the
+        # faulting thread. Keep fatal dumps focused; SIGUSR2 still dumps all.
+        faulthandler.enable(file=self.faults, all_threads=False)
         # A targeted kill -USR2 <worker-pid> can dump a hung worker without exit.
         if hasattr(signal, "SIGUSR2"):
             faulthandler.register(signal.SIGUSR2, file=self.faults, all_threads=True)
@@ -219,6 +226,7 @@ class WorkerDiagnostics:
         self.active = True
         try:
             record = scheduler_record(output)
+            self.mixed_step = record["mixed_1_8191"]
             with self.phase("execute_model", **record, memory=self.memory() if self.memory else {}):
                 if record["mixed_1_8191"] and not self.saw_mixed:
                     self.saw_mixed = True
@@ -226,6 +234,7 @@ class WorkerDiagnostics:
                 yield
         finally:
             self.active = False
+            self.mixed_step = False
 
     def wrap(self, owner, method, phase, validate=None):
         original = getattr(owner, method)
@@ -248,6 +257,11 @@ class WorkerDiagnostics:
     def install(self, runner):
         tables = runner.block_tables
         capacity = runner.kv_cache_config.num_blocks
+        if self.gather_backend == "torch":
+            # Load tensor operators only inside the explicitly selected worker.
+            from vllm_ascend.worker.v2.gather_reference import torch_gather_block_tables
+
+            tables.gather_block_tables = partial(torch_gather_block_tables, tables)
 
         def append(arguments):
             updates = check_append(tables, capacity, **arguments)
@@ -271,6 +285,23 @@ class WorkerDiagnostics:
                     for index in indices:
                         if counts[group][index] != int(tables.num_blocks.np[group, index]):
                             raise ValueError(f"Stale block count: group={group} request={index}")
+                details = {}
+                if self.mixed_step:
+                    output = arguments.get("out")
+                    output = tables.input_block_tables if output is None else output
+                    output_ptrs = arguments.get("out_ptrs")
+                    output_ptrs = tables.input_block_table_ptrs if output_ptrs is None else output_ptrs
+                    details = {
+                        "indices": indices,
+                        "counts": [[row[index] for index in indices] for row in counts],
+                        "source_ptrs": tables.block_table_ptrs.cpu().tolist(),
+                        "destination_ptrs": output_ptrs.cpu().tolist(),
+                        "strides": tables.block_table_strides.cpu().tolist(),
+                        "expected_source_ptrs": [table.gpu.data_ptr() for table in tables.block_tables],
+                        "expected_destination_ptrs": [table.data_ptr() for table in output],
+                        "expected_strides": [table.gpu.stride(0) for table in tables.block_tables],
+                    }
+                self.emit("gather_block_tables", "validated", backend=self.gather_backend, **details)
 
         def slots(arguments):
             if not self.synchronize:
@@ -303,6 +334,7 @@ class WorkerDiagnostics:
             "install",
             "ready",
             synchronize=self.synchronize,
+            gather_backend=self.gather_backend,
             physical_blocks=capacity,
             block_tables=[tensor_record(table.gpu) for table in tables.block_tables],
             input_block_tables=[tensor_record(table) for table in tables.input_block_tables],

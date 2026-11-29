@@ -359,6 +359,14 @@ def test_diagnostic_launcher_is_opt_in_and_records_worker_options(tmp_path):
     assert command[command.index("--worker-cls") + 1].endswith("DiagnosticNPUWorker")
     config = json.loads(command[command.index("--additional-config") + 1])
     assert config["vq2a8_diagnostics"] == {"directory": str(tmp_path / "diag"), "synchronize": True}
+    torch_args = serve.parse_args(
+        base + ["--diagnostics-dir", str(tmp_path / "diag"), "--diagnostics-sync", "--diagnostics-gather", "torch"]
+    )
+    torch_command = serve.build_command(torch_args)
+    torch_config = json.loads(torch_command[torch_command.index("--additional-config") + 1])
+    assert torch_config["vq2a8_diagnostics"]["gather_backend"] == "torch"
+    with pytest.raises(ValueError, match="requires --diagnostics-dir"):
+        serve.build_command(serve.parse_args(base + ["--diagnostics-gather", "torch"]))
     with pytest.raises(ValueError, match="requires --diagnostics-dir"):
         serve.build_command(serve.parse_args(base + ["--diagnostics-sync"]))
     with pytest.raises(ValueError, match="synchronous scheduling"):

@@ -168,6 +168,12 @@ def parse_args(argv=None):
         action="store_true",
         help="synchronize diagnostic stages and check device block metadata; changes timing, not for benchmarks",
     )
+    parser.add_argument(
+        "--diagnostics-gather",
+        choices=("triton", "torch"),
+        default="triton",
+        help="gather implementation for diagnostic A/B runs; torch requires --diagnostics-dir",
+    )
     check_mode = parser.add_mutually_exclusive_group()
     check_mode.add_argument("--dry-run", action="store_true")
     check_mode.add_argument(
@@ -249,6 +255,8 @@ def build_command(args):
     speculation = dspark_config(args)
     if args.diagnostics_sync and args.diagnostics_dir is None:
         raise ValueError("--diagnostics-sync requires --diagnostics-dir.")
+    if args.diagnostics_gather != "triton" and args.diagnostics_dir is None:
+        raise ValueError("--diagnostics-gather torch requires --diagnostics-dir.")
     if args.diagnostics_dir is not None and (speculation is not None or args.async_scheduling or args.profile_dir):
         raise ValueError("Diagnostics require synchronous scheduling, no DSpark and no Torch profiler.")
     if args.diagnostics_dir is not None and args.parallel_mode != "tp-ep":
@@ -290,6 +298,8 @@ def build_command(args):
             "directory": str(args.diagnostics_dir.resolve()),
             "synchronize": args.diagnostics_sync,
         }
+        if args.diagnostics_gather != "triton":
+            additional["vq2a8_diagnostics"]["gather_backend"] = args.diagnostics_gather
     config = json.loads((model / "config.json").read_text(encoding="utf-8"))
     quantization = config.get("quantization_config", {})
     folded = contract["validate_source_config"](quantization)

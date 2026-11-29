@@ -28,6 +28,7 @@ class DiagnosticNPUWorker(NPUWorker):
             options["directory"],
             self.rank,
             synchronize=options["synchronize"],
+            gather_backend=options.get("gather_backend", "triton"),
             sync=torch.npu.synchronize,
             memory=self._diagnostic_memory,
         )
