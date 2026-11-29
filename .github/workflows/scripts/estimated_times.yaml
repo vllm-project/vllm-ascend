@@ -206,7 +206,6 @@ estimated_times:
   tests/e2e/pull_request/one_card/test_thinking_budget.py: 80
   tests/e2e/pull_request/one_card/test_mla_fp8_decode_layout_a5.py: 50
   tests/e2e/pull_request/one_card/test_glm5next_pooled_cache_write.py: 30
-  tests/e2e/pull_request/one_card/test_gdn_metadata_reuse_v2.py: 600
   tests/e2e/pull_request/two_card/ops/test_attn_res_fwd.py: 30
   tests/e2e/pull_request/two_card/ops/test_bgmv_expand.py: 30
   tests/e2e/pull_request/two_card/ops/test_bgmv_shrink.py: 30
