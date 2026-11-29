@@ -239,21 +239,34 @@ def layer_norm_fwd_npu(
     runtime_p = None
     ub_bytes = None
     wide_rms_mode: WideRmsMode | None = None
-    general_eligible = False
+    base_eligible = False
+    hoist_eligible = False
     caller_out = out is not None
     if ngroups == 1 and getattr(getattr(x, "device", None), "type", None) == "npu":
         # Reuse the worker's existing property initialization contract.
         runtime_p = get_vectorcore_num()
         ub_bytes = get_ub_size_bytes()
-        general_eligible = (
+        activations_eligible = (
             x.dtype in (torch.float16, torch.bfloat16, torch.float32)
-            and weight.dtype == x.dtype
-            and (bias is None or bias.dtype == x.dtype)
             and (z is None or z.dtype == x.dtype)
             and (out is None or out.dtype == x.dtype)
         )
+        native_parameters = weight.dtype == x.dtype and (bias is None or bias.dtype == x.dtype)
+        fp32_parameters = weight.dtype == torch.float32 and (bias is None or bias.dtype == torch.float32)
+        # BASE preserves its existing FP32 scale/bias support independently of
+        # activation precision. Keep X/Z/out native; do not cast caller tensors.
+        base_eligible = (
+            activations_eligible
+            and weight.dtype in (x.dtype, torch.float32)
+            and (bias is None or bias.dtype in (x.dtype, torch.float32))
+        )
+        # HOIST has separate qualification: BF16 with FP32 parameters has its
+        # own BN128 compile evidence. FP16 mixed parameters and split W/B
+        # precisions stay BASE-only pending independent HOIST qualification.
+        hoist_eligible = activations_eligible and (native_parameters or (x.dtype == torch.bfloat16 and fp32_parameters))
         if (
-            general_eligible
+            activations_eligible
+            and native_parameters
             and group_size <= WIDE_FT_MAX_N_GROUP
             and is_rms_norm
             and activation_id == _ACTIVATION_SWISH
@@ -283,7 +296,8 @@ def layer_norm_fwd_npu(
         runtime_p,
         ub_bytes=ub_bytes,
         wide_rms_mode=wide_rms_mode,
-        general_eligible=general_eligible,
+        base_eligible=base_eligible,
+        hoist_eligible=hoist_eligible,
         element_size=x.element_size(),
         has_gate=z is not None,
         has_bias=bias is not None,

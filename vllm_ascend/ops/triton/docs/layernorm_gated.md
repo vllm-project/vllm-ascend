@@ -34,7 +34,7 @@
 - `M` and `N_group` must be positive, and `N` divisible by `group_size`. `weight` and optional `bias` have shape `[N]`; optional `z` and `out` match `x`. All require contiguous last dimensions.
 - `G=N/N_group` counts normalization groups within each row. For GDN output normalization, `[T,H_local,D_v]` is flattened to `[M,N]` with `M=T*H_local` and `N=D_v`: each row is one token/value-head pair, and model heads do not become normalization groups. `group_size=None` gives `G=1`.
 - Statistics use group-major indexing `group*M+row`. Caller-provided `out` is reused and overwritten; input `x`, `weight`, `bias`, and `z` are otherwise read only. Allocate a separate `out`; overlapping output/input storage is not qualified. No caller-visible layout or dtype conversion is introduced by this wrapper. Device, dtype compatibility and non-overlapping storage remain caller preconditions inherited from the upstream wrapper.
-- Multi-group inputs use the frozen BASE kernel with BM64. Single-group optimization requires `P=40`, a reported UB capacity of at least 192 KiB, qualified modes and signed 32-bit offsets including padded lanes. Other inputs retain BASE/BM64, which can still have the upstream UB limitation. `P`/UB describe a calibrated resource envelope, not a device model identifier; current physical evidence is from B3. Mixed dtypes and unsupported resource/layout combinations do not enter the optimized paths.
+- Multi-group inputs use the frozen BASE kernel with BM64. Single-group optimization requires `P=40`, a reported UB capacity of at least 192 KiB, qualified modes and signed 32-bit offsets including padded lanes. Other inputs retain BASE/BM64, which can still have the upstream UB limitation. `P`/UB describe a calibrated resource envelope, not a device model identifier; current physical evidence is from B3. Activation dtype mismatches among `x`, `z` and `out`, and unsupported resource/layout combinations, do not enter the optimized paths. Parameter precision is qualified separately.
 - Single-group NPU calls require device properties initialized through the existing `init_device_properties_triton()` contract. The UB getter uses the detected device property or its existing compatibility default. Grouped calls do not query these properties.
 - BASE's existing `65536 / element_size` feature-width guard is separate from the compiler's full-tile UB limit.
 - Forward inference only; positive finite `eps` and finite floating inputs are the intended domain. There is no backward implementation in this module. Graph replay and full-model qualification are not established by the recorded single-operator tests.
@@ -43,7 +43,7 @@
 
 Within the single-group resource envelope, both kernels use the same candidate-selection procedure: choose the largest power-of-two BM whose estimated working set fits the 192 KiB calibrated budget. BASE and HOIST have empirical BM caps of 16 and 32. Larger reported UB capacities do not increase the budget or widen qualification.
 
-The general BASE scope is `BLOCK_N <= 512`; general HOIST scope is `BLOCK_N <= 128`. These scopes preserve LayerNorm/RMSNorm, optional gate/bias, both gate orders, all activation names, existing row strides and caller-provided `out`, with matching supported floating dtypes. Wider scopes require bias-free RMSNorm with SiLU gating (`swish` or `silu`), matching dtypes for `x`, `weight` and `z`, contiguous rows for `x` and `z`, and an output allocated by the wrapper. BF16 normalize-then-gate extends through `BLOCK_N=8192`; FP16 gate-then-normalize extends BASE through `BLOCK_N=1024` without HOIST at that width.
+The general BASE scope is `BLOCK_N <= 512`; general HOIST scope is `BLOCK_N <= 128`. These scopes preserve LayerNorm/RMSNorm, optional gate/bias, both gate orders, all activation names, existing row strides and caller-provided `out`, with a matching supported floating dtype for `x`, `z` and `out`. BASE independently accepts `weight` and optional `bias` in that activation dtype or FP32. General HOIST accepts parameters matching the activation dtype, or BF16 activations with all present parameters in FP32; FP16 mixed parameters and split weight/bias precisions remain BASE-only pending separate HOIST qualification. Wider scopes require bias-free RMSNorm with SiLU gating (`swish` or `silu`), matching native dtypes for `x`, `weight` and `z`, contiguous rows for `x` and `z`, and an output allocated by the wrapper. BF16 normalize-then-gate extends through `BLOCK_N=8192`; FP16 gate-then-normalize extends BASE through `BLOCK_N=1024` without HOIST at that width.
 
 For BF16 RMSNorm with SiLU post-gating, the model produces the following tiles. This table describes formula outputs; it is not a dispatch lookup table.
 
@@ -59,7 +59,7 @@ For BF16 RMSNorm with SiLU post-gating, the model produces the following tiles. 
 
 FP16 pre-gate RMSNorm at `BLOCK_N=1024` uses BASE/BM8. `BLOCK_N` is `N_group` rounded up to a power of two. BASE and HOIST each check their own padded row/column offsets using the actual operand strides. If even BM1 does not fit the estimate, the candidate is unavailable; there is no forced BM1 clamp. This naturally excludes HOIST at BN8192 in the qualified BF16 mode.
 
-The byte estimate uses `F=4*BM*BN` for one FP32 matrix, `V=4*BN` for a parameter vector, and `C=element_size*BM*BN` for FP16/BF16 conversion. Native FP32 uses `C=0` because its loading work set is already counted in `F`. With `z`, `b` and `p` denoting gate, bias and normalize-before-gate flags:
+The byte estimate uses `F=4*BM*BN` for one FP32 matrix, `V=4*BN` for a parameter vector, and `C=element_size*BM*BN` for FP16/BF16 conversion. Native FP32 activations use `C=0` because their loading work set is already counted in `F`. FP32 weights do not change BF16/FP16 activation conversion costs: parameter vectors compute in FP32 regardless of storage precision. With `z`, `b` and `p` denoting gate, bias and normalize-before-gate flags:
 
 ```text
 BASE  = (3+z)*F + (1+z*(1-p))*C + (1+b)*V + R
@@ -71,7 +71,7 @@ These are effective working-set estimates calibrated from dataflow and compile/d
 
 After independently qualifying both candidates, every width uses one execution rule: select HOIST when `4 * ceil(M/HOIST_BM) >= P`, otherwise BASE. An unavailable HOIST candidate selects BASE. This is the integer form of `S = ceil(M/HOIST_BM) / P >= 0.25`; below one wave, `S` is a wave fraction rather than fractional iterations for active programs. The BM caps and quarter-wave cutoff are empirical performance choices supported by B3 comparisons and boundary probes, not UB limits or guarantees of optimal performance for every shape.
 
-Inputs outside qualification retain frozen BASE/BM64. Compared with the former narrow optimization, this also includes unknown/smaller UB, P other than 40, mixed dtypes and out-of-range padded offsets. This fallback preserves the upstream implementation; it does not guarantee that upstream resource or indexing limits are repaired.
+Inputs outside qualification retain frozen BASE/BM64. Compared with the former narrow optimization, this also includes unknown/smaller UB, P other than 40, unsupported activation/output or parameter dtype combinations, and out-of-range padded offsets. This fallback preserves the upstream implementation; it does not guarantee that upstream resource or indexing limits are repaired.
 
 ## Origin and Differences
 
@@ -82,7 +82,7 @@ Inputs outside qualification retain frozen BASE/BM64. Compared with the former n
 
 ## Test Cases
 
-The single-card test compares output and group-major statistics against a CPU fp32 reference. It covers LayerNorm/RMSNorm, optional bias/gate, all activation names, pre/post gating, grouping, caller-provided `out`, the shared HOIST boundary including new narrow widths, N192/N512 resource-envelope points, and flattened GDN shapes including M20449/N128. On devices matching the resource guard it also checks the public wrapper's wide BASE and HOIST launches as well as their numerical results.
+The single-card test compares output and group-major statistics against a CPU fp32 reference. It covers LayerNorm/RMSNorm, optional bias/gate, all activation names, pre/post gating, grouping, caller-provided `out`, the shared HOIST boundary including new narrow widths, N192/N512 resource-envelope points, and flattened GDN shapes including M20449/N128. Two-seed mixed-parameter cases keep BF16/FP16 activation tensors separate from FP32 weights/biases, checking BASE and independently qualified HOIST routes, output reuse and padded storage. On devices matching the resource guard it also checks the public wrapper's wide BASE and HOIST launches as well as their numerical results.
 
 For every compared tensor, both finite-value checks and both contribution-guide accuracy conditions must pass: at least 99% of elements satisfy `abs(actual-reference) <= atol + rtol*abs(reference)`, and the maximum absolute error does not exceed the bound below.
 

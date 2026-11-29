@@ -27,7 +27,9 @@ WIDE_FP16_BLOCK_N = 1024
 
 # Effective working-set model in bytes, not exact compiler allocation or a bound:
 # F = 4*BM*BN (FP32 matrix), V = 4*BN (parameter vector), and C = dtype_size*BM*BN
-# for FP16/BF16 conversion; C=0 for native FP32, whose loads are already in F.
+# for FP16/BF16 activation conversion; C=0 for native FP32 activations.
+# Parameter vectors compute in FP32 regardless of their storage dtype; an FP32
+# weight must not turn a BF16 activation tile into an FP32-input estimate.
 # BASE  = (3+z)*F + (1+z*(1-p))*C + (1+b)*V + R
 # HOIST = (5+2*z+b)*F + (1+int(z or b))*C + R
 # z/b/p mean gate/bias/normalize-before-gate. Coefficients summarize live stages
@@ -122,7 +124,8 @@ def _select_layernorm_launch(
     *,
     ub_bytes: int | None = None,
     wide_rms_mode: WideRmsMode | None = None,
-    general_eligible: bool = False,
+    base_eligible: bool = False,
+    hoist_eligible: bool = False,
     element_size: int = 2,
     has_gate: bool = True,
     has_bias: bool = False,
@@ -138,7 +141,8 @@ def _select_layernorm_launch(
         return fallback
 
     bn = 1 << (N_group - 1).bit_length()
-    general = general_eligible and bn <= GENERAL_MAX_BLOCK_N
+    general = base_eligible and bn <= GENERAL_MAX_BLOCK_N
+    general_hoist = hoist_eligible and bn <= GENERAL_HOIST_MAX_BLOCK_N
     post_rms = (
         wide_rms_mode == "bf16_post_gate"
         and bn <= WIDE_FT_MAX_N_GROUP
@@ -164,7 +168,7 @@ def _select_layernorm_launch(
     base_bm = _select_block_m(bn, element_size, has_gate, has_bias, norm_before_gate, hoist=False)
     hoist_bm = (
         _select_block_m(bn, element_size, has_gate, has_bias, norm_before_gate, hoist=True)
-        if (general and bn <= GENERAL_HOIST_MAX_BLOCK_N) or post_rms
+        if general_hoist or post_rms
         else None
     )
     if not _offsets_fit(M, bn, base_bm, strides):

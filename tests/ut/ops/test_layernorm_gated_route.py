@@ -8,6 +8,7 @@ import types
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import torch
 
@@ -313,6 +314,44 @@ class WrapperRouteTests(unittest.TestCase):
         self.assertEqual(launches[-1][3]["BLOCK_M"], 32)
         self.assertEqual(state["name_calls"], 0)
 
+    def test_parameter_precision_is_independent_of_native_activations(self):
+        layer, state, launches, saved = _load_layernorm_with_fakes()
+        self.addCleanup(_unload_layernorm_fakes, saved)
+        for width, rows, dtype, w_dtype, b_dtype, expected_bm, hoist in (
+            (128, 65, "bfloat16", "float32", None, 16, False),
+            (128, 639, "bfloat16", "float32", None, 32, True),
+            (127, 639, "bfloat16", "float32", "float32", 32, True),
+            (192, 639, "bfloat16", "float32", None, 16, False),
+            (512, 65, "bfloat16", "float32", "float32", 16, False),
+            (127, 639, "bfloat16", "bfloat16", "float32", 16, False),
+            (127, 639, "bfloat16", "float32", "bfloat16", 16, False),
+            (127, 639, "float16", "float32", None, 16, False),
+            (512, 65, "float16", "float32", "float32", 16, False),
+        ):
+            with self.subTest(width=width, rows=rows, dtype=dtype, w=w_dtype, b=b_dtype):
+                x = _FakeTensor((rows, width), dtype)
+                z, out = _FakeTensor(x.shape, dtype), _FakeTensor(x.shape, dtype)
+                w = _FakeTensor((width,), w_dtype)
+                b = _FakeTensor((width,), b_dtype) if b_dtype is not None else None
+                result = layer.layer_norm_fwd_npu(
+                    x, w, b, 1e-6, z=z, out=out, norm_before_gate=False, is_rms_norm=b is None
+                )
+                name, _, args, kw = launches[-1]
+                self.assertEqual(kw["BLOCK_M"], expected_bm)
+                self.assertEqual("persistent_hoist" in name, hoist)
+                self.assertEqual((args[0].dtype, args[1].dtype, args[4].dtype), (dtype, dtype, dtype))
+                self.assertIs(args[2], w)
+                self.assertIs(args[3], b)
+                self.assertIs(result[0], out)
+        # The resource estimate is driven by BF16 X, not by its FP32 weight.
+        x = _FakeTensor((65, 512), "bfloat16")
+        with patch.object(layer, "_select_layernorm_launch", wraps=layer._select_layernorm_launch) as select:
+            layer.layer_norm_fwd_npu(x, _FakeTensor((512,), "float32"), None, 1e-6, z=x, is_rms_norm=True)
+            self.assertEqual(select.call_args.kwargs["element_size"], 2)
+            self.assertTrue(select.call_args.kwargs["base_eligible"])
+        self.assertEqual(launches[-1][3]["BLOCK_M"], 16)
+        self.assertEqual(state["name_calls"], 0)
+
     def test_wrapper_handles_initialization_and_narrow_scope_exits(self):
         layer, state, launches, saved = _load_layernorm_with_fakes()
         self.addCleanup(_unload_layernorm_fakes, saved)
@@ -324,7 +363,7 @@ class WrapperRouteTests(unittest.TestCase):
             self.assertEqual(launches[-1][3]["BLOCK_M"], 64)
         state.update(vector_cores=40, ub_size=196608)
         layer.layer_norm_fwd_npu(x, _FakeTensor((127,), "float32"), None, 1e-6)
-        self.assertEqual(launches[-1][3]["BLOCK_M"], 64)
+        self.assertEqual(launches[-1][3]["BLOCK_M"], 32)
         for kwargs in (
             {"bias": _FakeTensor((127,), "float32")},
             {"z": _FakeTensor(x.shape, "float32")},
@@ -333,7 +372,7 @@ class WrapperRouteTests(unittest.TestCase):
             options = {"bias": None}
             options.update(kwargs)
             layer.layer_norm_fwd_npu(x, w, eps=1e-6, **options)
-            self.assertEqual(launches[-1][3]["BLOCK_M"], 64)
+            self.assertEqual(launches[-1][3]["BLOCK_M"], 16 if "bias" in kwargs else 64)
         layer.layer_norm_fwd_npu(_FakeTensor(x.shape, "float64"), _FakeTensor((127,), "float64"), None, 1e-6)
         self.assertEqual(launches[-1][3]["BLOCK_M"], 64)
         state["vector_cores"] = None
@@ -436,7 +475,7 @@ class WrapperRouteTests(unittest.TestCase):
                 options.update(overrides)
                 layer.layer_norm_fwd_npu(x, eps=1e-5, **options)
                 self.assertEqual(launches[-1][0], "_layer_norm_fwd_1pass_kernel_npu")
-                self.assertEqual(launches[-1][3]["BLOCK_M"], 64 if "weight" in overrides else 16)
+                self.assertEqual(launches[-1][3]["BLOCK_M"], 16)
         for cores, ub_bytes, expected_bm in ((48, 196608, 64), (40, 196607, 64)):
             with self.subTest(cores=cores, ub_bytes=ub_bytes):
                 state.update(vector_cores=cores, ub_size=ub_bytes)

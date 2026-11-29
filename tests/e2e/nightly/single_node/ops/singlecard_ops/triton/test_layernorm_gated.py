@@ -156,6 +156,7 @@ class _KernelLaunchRecorder:
         self.kernel = kernel
         self.grids = []
         self.launch_kwargs = []
+        self.launch_args = []
 
     def __getitem__(self, grid):
         self.grids.append(grid)
@@ -163,6 +164,7 @@ class _KernelLaunchRecorder:
 
         def record_launch(*args, **kwargs):
             self.launch_kwargs.append(kwargs)
+            self.launch_args.append(args)
             return launch(*args, **kwargs)
 
         return record_launch
@@ -378,6 +380,71 @@ def test_layer_norm_fwd_npu_strided_hoist_caller_out(monkeypatch):
     assert_reference_accuracy(rstd, expected_rstd)
     assert torch.equal(x_storage, x_before) and torch.equal(z_storage, z_before)
     assert torch.all(out_storage[:, width:] == 123.0)
+
+
+@pytest.mark.parametrize(
+    ("rows", "width", "dtype", "w_dtype", "b_dtype", "post", "rms", "bm", "hoist", "caller_out", "padding"),
+    [
+        (128, 128, torch.bfloat16, torch.float32, None, True, True, 16, False, True, (0, 0, 0)),
+        (639, 128, torch.bfloat16, torch.float32, None, True, True, 32, True, False, (0, 0, 0)),
+        (639, 127, torch.bfloat16, torch.float32, None, False, True, 32, True, False, (0, 0, 0)),
+        (639, 127, torch.bfloat16, torch.float32, torch.float32, False, False, 32, True, False, (0, 0, 0)),
+        (65, 192, torch.bfloat16, torch.float32, None, True, True, 16, False, True, (0, 0, 0)),
+        (65, 512, torch.bfloat16, torch.float32, None, False, True, 16, False, False, (0, 0, 0)),
+        (65, 384, torch.bfloat16, torch.float32, torch.float32, True, False, 16, False, True, (16, 32, 48)),
+        (65, 512, torch.bfloat16, torch.bfloat16, torch.float32, False, False, 16, False, False, (0, 0, 0)),
+        (65, 512, torch.bfloat16, torch.float32, torch.bfloat16, False, False, 16, False, False, (0, 0, 0)),
+        (65, 512, torch.float16, torch.float32, None, False, True, 16, False, False, (0, 0, 0)),
+        (65, 512, torch.float16, torch.float32, torch.float32, True, False, 16, False, False, (0, 0, 0)),
+    ],
+)
+@pytest.mark.parametrize("seed", [32744904, 32744905])
+@torch.inference_mode()
+def test_layer_norm_fwd_npu_mixed_parameter_precision(
+    rows, width, dtype, w_dtype, b_dtype, post, rms, bm, hoist, caller_out, padding, seed, monkeypatch
+):
+    if get_vectorcore_num() != 40 or get_ub_size_bytes() < 192 * 1024:
+        pytest.skip("Adaptive routes require 40 vector cores and at least 192 KiB UB")
+    generator = torch.Generator(device="cpu").manual_seed(seed)
+    x_storage = torch.randn((rows, width + padding[0]), generator=generator, dtype=dtype).to(DEVICE)
+    z_storage = torch.randn((rows, width + padding[1]), generator=generator, dtype=dtype).to(DEVICE)
+    x, z = x_storage[:, :width], z_storage[:, :width]
+    # Parameter dtype is deliberately independent; never round FP32 W/B to X.
+    weight = torch.randn(width, generator=generator, dtype=w_dtype).to(DEVICE)
+    bias = torch.randn(width, generator=generator, dtype=b_dtype).to(DEVICE) if b_dtype is not None else None
+    out_storage = torch.full((rows, width + padding[2]), 123.0, dtype=dtype, device=DEVICE) if caller_out else None
+    out = out_storage[:, :width] if caller_out else None
+    x_before, z_before = x_storage.clone(), z_storage.clone()
+    w_before, b_before = weight.clone(), bias.clone() if bias is not None else None
+    base = _KernelLaunchRecorder(layernorm_gated._layer_norm_fwd_1pass_kernel_npu)
+    persistent = _KernelLaunchRecorder(layernorm_gated._layer_norm_fwd_persistent_hoist_kernel_npu)
+    monkeypatch.setattr(layernorm_gated, "_layer_norm_fwd_1pass_kernel_npu", base)
+    monkeypatch.setattr(layernorm_gated, "_layer_norm_fwd_persistent_hoist_kernel_npu", persistent)
+    actual, mean, rstd = layer_norm_fwd_npu(x, weight, bias, 1e-6, z=z, out=out, norm_before_gate=post, is_rms_norm=rms)
+    expected, expected_mean, expected_rstd = layer_norm_gated_ref(x, weight, bias, 1e-6, z, None, post, rms)
+    selected, unused = (persistent, base) if hoist else (base, persistent)
+    assert not unused.grids
+    tiles = (rows + bm - 1) // bm
+    assert selected.grids == ([(min(40, tiles),)] if hoist else [(tiles, 1)])
+    assert selected.launch_kwargs[0]["BLOCK_M"] == bm
+    assert selected.launch_kwargs[0]["BLOCK_N"] == 1 << (width - 1).bit_length()
+    args = selected.launch_args[0]
+    assert args[0] is x and args[2] is weight and args[3] is bias and args[4] is z
+    assert (x.dtype, z.dtype, actual.dtype) == (dtype, dtype, dtype)
+    assert weight.dtype == w_dtype
+    assert_reference_accuracy(actual, expected)
+    assert_reference_accuracy(rstd, expected_rstd)
+    if rms:
+        assert mean is expected_mean is None
+    else:
+        assert_reference_accuracy(mean, expected_mean)
+    assert torch.equal(x_storage, x_before) and torch.equal(z_storage, z_before)
+    assert torch.equal(weight, w_before)
+    if bias is not None:
+        assert bias.dtype == b_dtype and torch.equal(bias, b_before)
+    if caller_out:
+        assert actual.data_ptr() == out.data_ptr()
+        assert torch.all(out_storage[:, width:] == 123.0)
 
 
 @torch.inference_mode()

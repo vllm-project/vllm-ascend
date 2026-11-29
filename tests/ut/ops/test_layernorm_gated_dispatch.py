@@ -35,7 +35,7 @@ class SelectorTests(unittest.TestCase):
         cls.mod = load_selector()
 
     def select(self, rows, width=128, **kwargs):
-        options = {"ub_bytes": 196608, "general_eligible": True}
+        options = {"ub_bytes": 196608, "base_eligible": True, "hoist_eligible": True}
         options.update(kwargs)
         return self.mod._select_layernorm_launch(rows, width, 1, 40, **options)
 
@@ -54,7 +54,14 @@ class SelectorTests(unittest.TestCase):
                 with self.subTest(width=width, cores=cores, ub=ub):
                     self.assertEqual(
                         m._select_layernorm_launch(
-                            20449, width, 1, cores, ub_bytes=ub, general_eligible=True, wide_rms_mode="bf16_post_gate"
+                            20449,
+                            width,
+                            1,
+                            cores,
+                            ub_bytes=ub,
+                            base_eligible=True,
+                            hoist_eligible=True,
+                            wide_rms_mode="bf16_post_gate",
                         ),
                         m.LaunchSpec("FT_BASE", 64),
                     )
@@ -77,7 +84,8 @@ class SelectorTests(unittest.TestCase):
                                 groups,
                                 40,
                                 ub_bytes=196608,
-                                general_eligible=True,
+                                base_eligible=True,
+                                hoist_eligible=True,
                                 wide_rms_mode="bf16_post_gate",
                             ),
                             m.LaunchSpec("FT_BASE", 64),
@@ -164,8 +172,14 @@ class SelectorTests(unittest.TestCase):
             self.assertEqual(
                 self.select(639, 1024, wide_rms_mode="bf16_post_gate", **overrides), m.LaunchSpec("FT_BASE", 64)
             )
-        self.assertEqual(self.select(639, general_eligible=False), m.LaunchSpec("FT_BASE", 64))
+        self.assertEqual(self.select(639, base_eligible=False, hoist_eligible=False), m.LaunchSpec("FT_BASE", 64))
         self.assertEqual(self.select(639, element_size=8), m.LaunchSpec("FT_BASE", 64))
+
+    def test_base_and_hoist_qualification_are_independent(self):
+        m = self.mod
+        self.assertEqual(self.select(639, hoist_eligible=False), m.LaunchSpec("FT_BASE", 16))
+        self.assertEqual(self.select(639, base_eligible=False), m.LaunchSpec("FT_BASE", 64))
+        self.assertEqual(self.select(639), m.LaunchSpec("FT_PERSIST_HOIST", 32))
 
     def test_real_row_strides_and_each_candidates_padded_lanes(self):
         m = self.mod
