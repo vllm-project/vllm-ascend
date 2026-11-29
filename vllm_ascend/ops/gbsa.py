@@ -119,59 +119,20 @@ def generic_block_sparse_attention(
     out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run GBSA using metadata generated for the same inputs and attributes."""
-    if out is not None:
-        if out.shape != q.shape or out.dtype != q.dtype or out.device != q.device or not out.is_contiguous():
-            raise ValueError("GBSA out must be contiguous and match query shape, dtype and device")
-        if (
-            hasattr(torch.ops._C_ascend, "npu_qsa_gbsa_out")
-            and q.ndim == 3
-            and q.dtype in (torch.float16, torch.bfloat16)
-            and layout_q == "TND"
-            and layout_kv == "PA_BBND"
-            and layout_sparse_pattern == 4
-            and quant_mode == 0
-            and dst_type_max == 0.0
-            and softmax_precision == 0
-            and win_left == -1
-            and win_right == -1
-            and not return_softmax_lse
-            and residual_block_mode == 0
-            and not is_consistent_topk
-            and attention_out_dtype in (None, q.dtype)
-            and all(
-                t is None
-                for t in (q_dequant_scale, k_dequant_scale, v_dequant_scale, p_quant_scale, cu_seqlens_kv, seqused_q)
-            )
-        ):
-            torch.ops._C_ascend.npu_qsa_gbsa_out(
-                q,
-                k,
-                v,
-                sparse_block_idx,
-                sparse_block_count,
-                block_shape,
-                metadata,
-                attn_mask,
-                cu_seqlens_q,
-                seqused_kv,
-                block_table,
-                out,
-                softmax_scale,
-                int(mask_mode),
-            )
-            return out, torch.empty(0, dtype=torch.float32, device=q.device)
-
     from cann_ops_transformer.ops.attention.generic_block_sparse_attention import (
         generic_block_sparse_attention as cann_gbsa,
     )
 
-    result, lse = cann_gbsa(
+    op = cann_gbsa if out is None else torch.ops._C_ascend.npu_generic_block_sparse_attention_out
+    output_args = () if out is None else (out,)
+    result = op(
         q,
         k,
         v,
         sparse_block_idx,
         sparse_block_count,
         block_shape,
+        *output_args,
         metadata=metadata,
         attn_mask=attn_mask,
         q_dequant_scale=q_dequant_scale,
@@ -198,10 +159,7 @@ def generic_block_sparse_attention(
         is_consistent_topk=is_consistent_topk,
         attention_out_dtype=attention_out_dtype,
     )
-    if out is not None:
-        out.copy_(result)
-        return out, lse
-    return result, lse
+    return result if out is None else (out, result)
 
 
 __all__ = [
