@@ -16,6 +16,9 @@ SECTION_LIMIT = 12 * 1024
 LINE_LIMIT = 1600
 FILE_LIMIT = 32
 TAIL_EVENTS = 12
+FAULT_THREAD_LIMIT = 3
+FAULT_THREAD_LINES = 110
+FAULT_THREAD_BYTES = 6 * 1024
 ERROR_MARKERS = (
     "corrupted size",
     "double free",
@@ -194,6 +197,36 @@ def log_excerpt(path, *, head_lines=0, tail_lines=12, context_before=6, context_
         lines.append(f"L{number}: {line}")
         previous = number
     return "\n".join(lines)
+
+
+def fault_excerpt(path):
+    """Keep the current thread ahead of idle threads and section truncation."""
+    if not path.is_file():
+        return f"缺失：{path.name}"
+    selected = []
+    matches = 0
+    remaining = 0
+    with path.open(encoding="utf-8", errors="replace") as stream:
+        for number, line in enumerate(stream, 1):
+            stripped = line.strip()
+            if stripped.startswith("Current thread "):
+                matches += 1
+                remaining = FAULT_THREAD_LINES if matches <= FAULT_THREAD_LIMIT else 0
+            elif not stripped or stripped.startswith("Thread "):
+                remaining = 0
+            if remaining:
+                selected.append(f"L{number}: {clipped(line.rstrip(), LINE_LIMIT)}")
+                remaining -= 1
+                if not remaining:
+                    selected.append("[当前线程栈达到行数上限；完整内容保留在源文件中]")
+    if matches:
+        focus = (
+            f"源文件中找到 {matches} 个 Current thread 栈，优先摘录前 {FAULT_THREAD_LIMIT} 个。\n"
+            + clipped("\n".join(selected), FAULT_THREAD_BYTES)
+        )
+    else:
+        focus = "源文件未找到 Current thread 栈；以下等待线程不能代替崩溃线程，原生调用链需结合 core。"
+    return focus + "\n\n错误及文件头尾：\n" + log_excerpt(path, head_lines=65, tail_lines=15)
 
 
 def runtime_evidence(root):
@@ -380,7 +413,7 @@ def render_run(root):
     faults = sorted((root / "workers").glob("*.faults.log"))
     parts.append(f"找到 {len(faults)} 个栈文件，最多展示 8 个。\n")
     for path in faults[:8]:
-        parts.append(f"> {path.name}\n\n" + block(log_excerpt(path, head_lines=65, tail_lines=15), 8 * 1024))
+        parts.append(f"> {path.name}\n\n" + block(fault_excerpt(path), 8 * 1024))
     if not faults:
         parts.append("缺失 faults.log。\n")
     parts.extend(["### 运行版本与模块路径\n", runtime_evidence(root), "### 动态库映射\n", mapped_libraries(root)])

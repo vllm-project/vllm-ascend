@@ -7,7 +7,9 @@
 先用日志中的 `memory-fraction=0.8` 复现。每次更换诊断档位或比较直接/连续用例时，都重新启动服务。
 所有命令在 Bash 中执行，使用现有安装环境，不升级依赖。
 
-## 1. 终端 A：启动诊断服务
+## 1. 终端 A：启动同步诊断服务
+
+先停止上一次诊断服务，再执行整段命令，为本轮创建新的结果目录。
 
 ```bash
 set -euo pipefail
@@ -34,32 +36,42 @@ python -u tools/serve_vq2a8.py \
   --enable-log-stats --enable-prompt-tokens-details \
   --tokenizer-mode deepseek_v4 --reasoning-parser deepseek_v4 \
   --diagnostics-dir "$RUN_DIR/workers" \
+  --diagnostics-sync \
   --runtime-record "$RUN_DIR/service-runtime.json" \
   --host 127.0.0.1 --port 8003 \
   2>&1 | tee "$RUN_DIR/serve.log"
 ```
 
-这档只检查 CPU 侧的块 ID、请求索引和块表追加范围，记录阶段及指针，不主动同步 NPU 或回读设备数据。
-文件写入本身也会改变时序，因此即使不再崩溃，也不能认定问题已解决。
-
-需要进一步缩小范围时，停止本次服务，重新执行上述命令并增加 `--diagnostics-sync`。
-同步档在每个被记录阶段前后同步，并检查设备块数、请求映射和 slot 索引边界。
+命令已加入 `--diagnostics-sync`，在每个被记录阶段前后等待 NPU 完成，并核对设备块数、请求映射和 slot 索引边界。
+上一轮 `20261129_122441` 未开启同步，只记录 CPU 调用进度；本轮用来区分前序异步操作、设备元数据和当前阶段的问题。
+同步会改变执行时序，因此即使不再崩溃，也不能认定问题已解决。
 启动预热和图捕获期间不做这些阶段检查；纯 decode 图回放记录为 `decode_graph`，采样记录为 `sample_tokens`。
 当前诊断只支持 TP 模式，DP、PP、PCP、DCP 均为 1。
 
-## 2. 终端 B：复现
+## 2. 终端 B：复现并保存 Markdown 摘要
+
+等待终端 A 的服务启动完成后执行。客户端正常完成或报错退出后，都会生成本轮 Markdown 摘要，
+保存在 `docs/vq2a8/vq2a8-heap-运行时间-提取时间.md`。手动中断客户端时，可执行第 3 节的单独提取命令。
 
 ```bash
-cd /home/g00872988/vllm-ascend-vq2a8
-RUN_DIR=$(readlink -f benchmark-results/heap-diagnostics/current)
-python -m tools.reproduce_vq2a8_heap \
-  --runtime-record "$RUN_DIR/service-runtime.json" \
-  --output "$RUN_DIR/direct16k" \
-  --scenario direct16k --concurrencies 1 2 --require-mixed
+(
+  set -e
+  cd /home/g00872988/vllm-ascend-vq2a8
+  RUN_DIR=$(readlink -f benchmark-results/heap-diagnostics/current)
+  BENCH_STATUS=0
+  python -m tools.reproduce_vq2a8_heap \
+    --runtime-record "$RUN_DIR/service-runtime.json" \
+    --output "$RUN_DIR/direct16k" \
+    --scenario direct16k --concurrencies 1 2 --decode-tokens 1024 --require-mixed \
+    || BENCH_STATUS=$?
+  python -m tools.summarize_vq2a8_heap "$RUN_DIR" \
+    -o "$PWD/docs/vq2a8/vq2a8-heap-$(basename "$RUN_DIR")-$(date +%Y%m%d-%H%M%S).md"
+  exit "$BENCH_STATUS"
+)
 ```
 
 使用官方 `vllm bench serve` 的 `prefix_repetition`，每档正式请求数为 `4×并发`，重复一次。
-16K 默认输出 1024 tokens，与原吞吐测试相同；初步试跑可加 `--decode-tokens 10`。
+本轮固定输出 1024 tokens，保留上一轮触发崩溃时的请求轮换过程。
 每档先清缓存、预热，再发送正式请求。`--require-mixed` 要求四个 rank 都实际记录到
 “有历史 KV 的 8191-token prefill + 1-token decode”；仅请求成功、未出现该形状时会返回失败，避免误判覆盖。
 
@@ -136,12 +148,15 @@ coredumpctl debug "$WORKER_PID"
 cd /home/g00872988/vllm-ascend-vq2a8
 RUN_DIR=$(readlink -f benchmark-results/heap-diagnostics/current)
 python -m tools.summarize_vq2a8_heap "$RUN_DIR" \
-  -o "/tmp/vq2a8-heap-$(basename "$RUN_DIR").md"
+  -o "$PWD/docs/vq2a8/vq2a8-heap-$(basename "$RUN_DIR")-$(date +%Y%m%d-%H%M%S).md"
 ```
 
 发送生成的 `.md` 文件即可。默认最多 256 KiB，包含启动配置、每轮完成情况、首个错误附近的日志、
 各 rank 的目标形状计数、最后调度与执行阶段、线程栈、版本及相关动态库映射。
-日志带原文件行号；缺失文件、损坏行和截断内容会明确标注。
+日志带原文件行号；缺失文件、损坏行和截断内容会明确标注。线程栈优先提取 `Current thread`；
+源文件没有该线程时会明确说明，无法从摘要恢复源文件未记录的栈。
+摘要整理实际日志，不会自动给出根因结论。上一轮的人工分析见
+[20261129_122441 分析结论](vq2a8-heap-20261129_122441-analysis.md)。
 
 普通诊断与同步诊断可以合并；将下面两个目录改为各自的实际时间戳路径：
 

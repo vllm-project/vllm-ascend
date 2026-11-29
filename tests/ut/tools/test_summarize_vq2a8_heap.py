@@ -29,6 +29,50 @@ def test_first_native_failure_survives_large_cascading_error_log(tmp_path):
     assert len(excerpt) < 20000
 
 
+def test_current_thread_in_middle_survives_report_section_truncation(tmp_path):
+    root = tmp_path / "run"
+    workers = root / "workers"
+    workers.mkdir(parents=True)
+    path = workers / "rank0-pid10.faults.log"
+    idle = 'Thread 0x111 (most recent call first):\n  File "threading.py", line 1 in wait\n\n'
+    path.write_text(
+        "Fatal Python error: Segmentation fault\n\n"
+        + idle * 100
+        + 'Current thread 0x222 (most recent call first):\n  File "block_table.py", line 42 in gather_block_tables\n\n'
+        + idle * 100
+    )
+    report = summary.render_run(root)
+    assert "L303: Current thread 0x222" in report
+    assert 'L304:   File "block_table.py", line 42 in gather_block_tables' in report
+    assert report.index("Current thread 0x222") < report.index("Thread 0x111")
+
+
+def test_fault_log_without_current_thread_reports_missing_evidence(tmp_path):
+    path = tmp_path / "faults.log"
+    path.write_text('Fatal Python error: Aborted\nThread 0x111:\n  File "threading.py", line 1 in wait\n')
+    excerpt = summary.fault_excerpt(path)
+    assert "源文件未找到 Current thread 栈" in excerpt
+    assert "Fatal Python error: Aborted" in excerpt
+    assert summary.fault_excerpt(tmp_path / "missing.log") == "缺失：missing.log"
+
+
+def test_current_thread_excerpt_limits_repeated_dumps(tmp_path):
+    path = tmp_path / "faults.log"
+    path.write_text(
+        "".join(
+            f"Current thread 0x{index} (most recent call first):\n"
+            + '  File "kernel.py", line 1 in launch\n' * (summary.FAULT_THREAD_LINES + 1)
+            + "\n"
+            for index in range(summary.FAULT_THREAD_LIMIT + 1)
+        )
+    )
+    focus = summary.fault_excerpt(path).split("错误及文件头尾：", 1)[0]
+    assert "4 个 Current thread 栈" in focus
+    assert "行数上限" in focus
+    assert "Current thread 0x3" not in focus
+    assert len(focus.encode("utf-8")) < summary.FAULT_THREAD_BYTES + 512
+
+
 def test_worker_keeps_first_error_last_shape_and_partial_line_counts(tmp_path):
     path = tmp_path / "rank0-pid10.jsonl"
     events = [
