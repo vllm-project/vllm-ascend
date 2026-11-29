@@ -1,4 +1,4 @@
-pr: 123456
+pr: 23723
 entries:
   - category: feature
     text: Added an opt-in bit-exact bfloat16 RMSNorm helper for Hidden=5120 on Ascend A3, matching the native fp32 chain byte for byte.
