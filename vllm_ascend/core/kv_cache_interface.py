@@ -71,28 +71,20 @@ def supports_gdn_checkpoint_cow(spec):
 
 
 def get_cow_checkpoint_column(start, end, block_size):
-    """Return a shared checkpoint column that native export will not use.
-
-    The column is the restored page, or an earlier full prefix page. A later
-    column is already accepted by the native ``checkpoint_col > restored`` rule.
-    """
+    """Return a same-column or skipped-column checkpoint on a fresh hit."""
     if start <= 0:
         return None
     column = cdiv(end, block_size) - 2
-    if column < 0 or column > (start - 1) // block_size:
-        return None
-    return column
-
-
-def checkpoint_grain(hash_block_size, block_size):
-    """Use the hash grain only while it is finer than a Mamba block."""
-    if hash_block_size < block_size:
-        return hash_block_size
-    return block_size
+    restored = (start - 1) // block_size
+    # Same-column reuse follows #66938. #60888 fills a skipped column
+    # for a partial hit whose entire block table is sent to the worker.
+    if column == restored or (0 <= column < restored and start % block_size):
+        return column
+    return None
 
 
 def can_reuse_cow_checkpoint(start, end, position, hash_size, block_size, alignment):
-    """Shared-page checkpoint that the block-boundary split does not already export."""
+    """Recognize a valid internal checkpoint sharing the cached input column."""
     return (
         alignment is not None
         and position % block_size != 0
@@ -101,33 +93,6 @@ def can_reuse_cow_checkpoint(start, end, position, hash_size, block_size, alignm
         and start + hash_size <= position < end
         and (position - start) % alignment == 0
     )
-
-
-def is_qwen3_hybrid_model(model_config) -> bool:
-    """Qwen3.x hybrid, identified from the model config."""
-    if model_config is None or not getattr(model_config, "is_hybrid", False):
-        return False
-    hf_config = getattr(model_config, "hf_config", None)
-    model_type = getattr(hf_config, "model_type", "") or ""
-    architectures = getattr(model_config, "architectures", None) or ()
-    return model_type.startswith("qwen3") or any(str(arch).startswith("Qwen3") for arch in architectures)
-
-
-def is_qwen3_fa_mamba_hybrid(model_config, groups) -> bool:
-    """Qwen3.x full-attention hybrid whose every Mamba group can export a GDN checkpoint."""
-    if not is_qwen3_hybrid_model(model_config):
-        return False
-    has_full = False
-    has_gdn = False
-    for group in groups:
-        spec = group.kv_cache_spec
-        if isinstance(spec, MambaSpec):
-            if not supports_gdn_checkpoint_cow(spec):
-                return False
-            has_gdn = True
-        elif isinstance(spec, FullAttentionSpec):
-            has_full = True
-    return has_full and has_gdn
 
 
 def declared_kwarg(owner: type, name: str, value: Any) -> dict[str, Any]:

@@ -34,7 +34,7 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
 )
 
-from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
+from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable, supports_gdn_checkpoint_cow
 
 _orig_get_kv_cache_coordinator = vllm.v1.core.kv_cache_coordinator.get_kv_cache_coordinator
 
@@ -256,6 +256,16 @@ class AscendHybridKVCacheCoordinator(HybridKVCacheCoordinator):
         # of typical ~2K prompts, pinning P-side prefix hits to 0.
         kv_transfer_config = getattr(kv_cache_config, "kv_transfer_config", None)
         self.skips_eagle_block_drop = _skips_eagle_block_drop(kv_transfer_config)
+        if (
+            kv_transfer_config is None
+            and self.enable_partial_hash_hits
+            and any(supports_gdn_checkpoint_cow(manager.kv_cache_spec) for manager in self.single_type_managers)
+        ):
+            # Standalone lookup already skips the EAGLE drop. Publish the same
+            # prompt-minus-one boundary for full attention and the GDN checkpoint.
+            for manager in self.single_type_managers:
+                if isinstance(manager.kv_cache_spec, FullAttentionSpec):
+                    manager.use_eagle = False
         # Keep Mamba checkpoint writes on the same boundary as prefill split
         # and cache lookup. Only roles using EAGLE replay need the block drop.
         if use_eagle and not self.skips_eagle_block_drop:
