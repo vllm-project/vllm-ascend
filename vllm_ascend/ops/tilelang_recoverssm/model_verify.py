@@ -96,6 +96,61 @@ def _run_model_verify(**kwargs):
     return run_model_verify(**kwargs)
 
 
+def prepare_verify_exp_a_log(a_log: torch.Tensor) -> torch.Tensor:
+    """Prepare the layer-owned exp(A_log) constant on the worker stream."""
+    if not _is_a3(a_log.device) or a_log.shape != (24,) or a_log.dtype not in (torch.float32, torch.bfloat16):
+        raise ValueError("Expected 24 A3 log decay constants")
+    from ._model_verify_kernel import prepare_exp_a_log
+
+    return prepare_exp_a_log(a_log.contiguous())
+
+
+def prepare_verify_step_meta(
+    query_start_loc: torch.Tensor,
+    state_indices: torch.Tensor,
+    *,
+    pages: int,
+    state_stride: int,
+    tokens: int,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Build compacted [2 * rows + 1, 4] step metadata shared across all GDN layers."""
+    rows = state_indices.numel()
+    if (
+        not _is_a3(state_indices.device)
+        or state_indices.ndim != 1
+        or state_indices.dtype != torch.int32
+        or state_indices.stride(0) < 1
+        or query_start_loc.device != state_indices.device
+        or query_start_loc.shape != (rows + 1,)
+        or query_start_loc.stride(0) != 1
+        or query_start_loc.dtype != torch.int32
+        or pages < 1
+        or state_stride < 24 * 128 * 128
+        or state_stride % 128
+        or pages * (state_stride // 128) > 2**31
+        or not 0 <= tokens <= rows * 4
+    ):
+        raise ValueError("Inputs do not match A3 Verify step metadata requirements")
+    if out is not None and (
+        out.shape != (2 * rows + 1, 4)
+        or out.dtype != torch.int32
+        or out.device != state_indices.device
+        or not out.is_contiguous()
+    ):
+        raise ValueError("Expected a contiguous int32 [2 * rows + 1, 4] step_meta tensor")
+    from ._model_verify_kernel import prepare_step_meta
+
+    return prepare_step_meta(
+        query_start_loc,
+        state_indices,
+        pages=pages,
+        state_stride=state_stride,
+        tokens=tokens,
+        out=out,
+    )
+
+
 def verify_model(
     A_log: torch.Tensor,
     a: torch.Tensor,
@@ -118,15 +173,12 @@ def verify_model(
     z: torch.Tensor | None = None,
     norm_weight: torch.Tensor | None = None,
     norm_eps: float | None = None,
+    norm_activation: str = "sigmoid",
+    exp_a_log: torch.Tensor | None = None,
+    page_table: torch.Tensor | None = None,
+    step_meta: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Run the model ABI on A3 with 8 Q/K heads, 24 V heads and head size 128.
-
-    Each request may supply zero to four tokens and one checkpoint page index.
-    The checkpoint stays read-only. Valid active pages receive FP32 replay
-    records. The caller may supply a non-overlapping contiguous output view.
-    Supplying z, a BF16 norm weight and epsilon applies sigmoid-gated RMSNorm
-    to Verify's BF16 result. Omit all three to apply the model's norm separately.
-    """
+    """Run the model ABI on A3 with 8 Q/K heads, 24 V heads and head size 128."""
     args = dict(
         A_log=A_log,
         a=a,
@@ -160,16 +212,49 @@ def verify_model(
         or norm_weight is None
         or norm_weight.shape != (128,)
         or not norm_weight.is_contiguous()
-        or norm_weight.dtype != torch.bfloat16
+        or norm_weight.dtype not in (torch.bfloat16, torch.float32)
         or norm_weight.device != v.device
         or norm_eps is None
         or norm_eps <= 0
+        or norm_activation not in ("sigmoid", "silu", "swish")
     ):
-        raise ValueError("Fused sigmoid RMSNorm requires BF16 z and weight and positive epsilon")
+        raise ValueError("Fused gated RMSNorm requires BF16 z, BF16/FP32 weight, valid activation and positive epsilon")
+
+    if exp_a_log is not None and (
+        exp_a_log.shape != (24,)
+        or exp_a_log.dtype != torch.float32
+        or exp_a_log.device != q.device
+        or not exp_a_log.is_contiguous()
+    ):
+        raise ValueError("Expected contiguous FP32 exp(A_log) on the Verify device")
+    rows = state_indices.numel()
+    if page_table is not None and (
+        page_table.shape != (rows, 2)
+        or page_table.dtype != torch.int32
+        or page_table.device != q.device
+        or not page_table.is_contiguous()
+    ):
+        raise ValueError("Expected a contiguous int32 [rows, 2] page table on the Verify device")
+    if step_meta is not None and (
+        step_meta.shape != (2 * rows + 1, 4)
+        or step_meta.dtype != torch.int32
+        or step_meta.device != q.device
+        or not step_meta.is_contiguous()
+    ):
+        raise ValueError("Expected a contiguous int32 [2 * rows + 1, 4] step_meta on the Verify device")
 
     if q.shape[1] == 0:
         return out if out is not None else torch.empty_like(v, memory_format=torch.contiguous_format)
     if checkpoint_state.shape[0] * (checkpoint_state.stride(0) // 128) > 2**31:
         raise ValueError("Checkpoint row offsets exceed int32")
 
-    return _run_model_verify(**args, z=z, norm_weight=norm_weight, norm_eps=norm_eps)
+    return _run_model_verify(
+        **args,
+        z=z,
+        norm_weight=norm_weight,
+        norm_eps=norm_eps,
+        norm_activation=norm_activation,
+        exp_a_log=exp_a_log,
+        page_table=page_table,
+        step_meta=step_meta,
+    )

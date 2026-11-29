@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""A3 RecoverSSM dispatch for the decode worker."""
+"""A3 RecoverSSM dispatch for Verify, Commit, and Compact."""
 
 import logging
 from functools import cache, lru_cache, wraps
@@ -32,13 +32,6 @@ def _verify_kernel(
     ):
         from .window_verify import build_window
 
-        _LOG.warning(
-            "TILELANG_GDN_WINDOW_VERIFY rows=%d tokens=%d pages=%d strides=%s",
-            rows,
-            tokens,
-            pages,
-            (state_stride, replay_stride, index_stride, gate_stride, b_token_stride, v_token_stride),
-        )
         return build_window(
             rows, pages, tokens, state_stride, replay_stride, index_stride, gate_stride, b_token_stride, v_token_stride
         )
@@ -46,14 +39,6 @@ def _verify_kernel(
     from .verify import build
 
     packed_replay = rows in (8, 12) and tokens == 4 * rows
-    _LOG.warning(
-        "TILELANG_GDN_VERIFY rows=%s tokens=%s pages=%s strides=%s packed_replay=%s",
-        rows,
-        tokens,
-        pages,
-        (state_stride, replay_stride, index_stride, gate_stride, b_token_stride, v_token_stride),
-        packed_replay,
-    )
     return build(
         128,
         rows=rows,
@@ -78,6 +63,32 @@ def wrap_verify(original):
         out = kw.get("out")
         if not _is_a3(q.device) or q.ndim != 4 or h.ndim != 4:
             return original(A_log, a, b, dt_bias, q, k, v, **kw)
+
+        if kw.get("use_qk_l2norm_in_kernel", True):
+            from .model_verify import supports_model_verify, verify_model
+
+            if supports_model_verify(
+                A_log,
+                a,
+                b,
+                dt_bias,
+                q,
+                k,
+                v,
+                checkpoint_state=h,
+                replay_cache=replay,
+                query_start_loc=starts,
+                state_indices=slots,
+                spec_query_len=kw["spec_query_len"],
+                scale=kw.get("scale"),
+                softplus_beta=kw.get("softplus_beta", 1.0),
+                softplus_threshold=kw.get("softplus_threshold", 20.0),
+                use_qk_l2norm_in_kernel=True,
+                out=out,
+            ):
+                return verify_model(A_log, a, b, dt_bias, q, k, v, **kw)
+            return original(A_log, a, b, dt_bias, q, k, v, **kw)
+
         tokens, rows, pages = q.shape[1], slots.numel(), h.shape[0]
         if (
             rows not in _ROWS
@@ -86,7 +97,6 @@ def wrap_verify(original):
             or slots.stride(0) < 1
             or any(t.device != q.device for t in (A_log, a, b, dt_bias, k, v, h, replay, slots, starts))
             or kw["spec_query_len"] != 4
-            or kw.get("use_qk_l2norm_in_kernel", True)
             or kw.get("scale") not in (None, 128**-0.5)
             or kw.get("softplus_beta", 1.0) != 1
             or kw.get("softplus_threshold", 20.0) != 20
@@ -133,9 +143,6 @@ def wrap_verify(original):
         )
         if out is None:
             out = torch.empty_like(v, memory_format=torch.contiguous_format)
-        # The high-level Cython wrapper requires every input to be contiguous.
-        # This compiled specialization already includes each physical stride.
-        # Pass the view pointers on the current PyTorch NPU stream.
         kernel.adapter._forward_from_prebuild_lib(
             A_log,
             a,
@@ -157,15 +164,20 @@ def wrap_verify(original):
 
 
 @lru_cache(maxsize=32)
-def _commit_kernel(layers, rows, stride, align):
-    # Page capacity is immaterial. Each page is rebased with its own INT64 stride.
+def _legacy_commit_kernel(layers, rows, stride, align):
     from .commit import build
 
-    _LOG.warning("TILELANG_GDN_COMMIT L=%d B=%d index_stride=%d align=%s", layers, rows, stride, align)
     return build(layers, rows, 24, 1, steps=4, tile=128, align=align, index_stride=stride, packed=True, wide=True)
 
 
-def wrap_commit(original):
+@lru_cache(maxsize=2)
+def _commit_kernel(align):
+    from ._backward_commit import build
+
+    return build(align)
+
+
+def wrap_commit(original, *, backward=True):
     @wraps(original)
     def commit(
         state,
@@ -194,7 +206,6 @@ def wrap_commit(original):
             not _is_a3(state.device)
             or state.dtype != torch.bfloat16
             or spec_query_len != 4
-            or not align_mode
             or state.ndim != 4
             or state.shape[0] < 1
             or state.stride(0) < 24 * 128 * 128
@@ -206,7 +217,9 @@ def wrap_commit(original):
             or replay.stride()[1:] != (1028, 257, 1)
             or table.ndim != 3
             or table.shape[:2] != (2, 2)
-            or not matched
+            or rows == 0
+            or layers == 0
+            or (not backward and (not align_mode or not matched))
             or table.dtype != torch.int64
             or not table.is_contiguous()
             or state_indices.shape != (rows,)
@@ -217,27 +230,96 @@ def wrap_commit(original):
         ):
             return original(*args, spec_query_len=spec_query_len, align_mode=align_mode)
         s = state_indices
+        if backward:
+            _commit_kernel(align_mode).adapter._forward_from_prebuild_lib(
+                *args, rows, layers, s.stride(0), stream=torch.npu.current_stream(state.device).npu_stream
+            )
+            return
         raw_s = s.as_strided((1 + (rows - 1) * s.stride(0),), (1,))
-        k = _commit_kernel(layers, rows, s.stride(0), align_mode)
+        k = _legacy_commit_kernel(layers, rows, s.stride(0), align_mode)
         k(state[0].view(-1), replay[0].view(-1), table.view(-1), raw_s, *(t[:rows] for t in plan))
 
     return commit
 
 
-@lru_cache(maxsize=64)
-def _compact_kernel(rows, pages, page_stride, index_stride, dtype):
-    from .compact import build
+@lru_cache(maxsize=8)
+def _compact_kernel(channels, history, align, index_dtype):
+    from ._multilayer_compact import build
 
-    kernel = build(rows, pages, page_stride, 2560, index_stride, bulk=True, index_dtype=dtype)
-    _LOG.warning(
-        "TILELANG_PLE_COMPACT rows=%d pages=%d page_stride=%d index_stride=%d index_dtype=%s tile=2560",
-        rows,
-        pages,
-        page_stride,
-        index_stride,
-        dtype,
-    )
-    return kernel
+    return build(channels, history, align, index_dtype)
+
+
+def wrap_compact(original):
+    """Bind the dynamic multilayer A3 Compact operator."""
+
+    @wraps(original)
+    def compact(
+        ref,
+        bases,
+        block_strides,
+        dim_strides,
+        token_strides,
+        source,
+        counts,
+        finals,
+        boundaries,
+        lengths,
+        *,
+        conv_history_len,
+        align_mode,
+        dim_stride,
+        null_block_id,
+    ):
+        tables = (bases, block_strides, dim_strides, token_strides)
+        plan = (counts, finals, boundaries, lengths)
+        rows, layers = source.numel(), bases.numel()
+        contiguous_channel = dim_stride == 1 or (dim_stride is None and layers == 1 and ref.stride(1) == 1)
+        supported = (
+            _is_a3(ref.device)
+            and ref.ndim == 3
+            and ref.dtype == torch.bfloat16
+            and ref.shape[0] > 0
+            and (ref.shape[1], conv_history_len) in ((10240, 9), (5120, 3))
+            and ref.shape[2] >= conv_history_len + 3
+            and contiguous_channel
+            and ref.stride(1) == 1
+            and ref.stride(2) >= ref.shape[1]
+            and rows > 0
+            and layers > 0
+            and source.ndim == 1
+            and source.stride(0) > 0
+            and source.dtype in (torch.int32, torch.int64)
+            and all(t.shape == (layers,) and t.dtype == torch.int64 and t.is_contiguous() for t in tables)
+            and all(t.ndim == 1 and t.numel() >= rows and t.dtype == torch.int32 and t.is_contiguous() for t in plan)
+            and all(t.device == ref.device for t in (*tables, source, *plan))
+        )
+        if not supported:
+            return original(
+                ref,
+                *tables,
+                source,
+                *plan,
+                conv_history_len=conv_history_len,
+                align_mode=align_mode,
+                dim_stride=dim_stride,
+                null_block_id=null_block_id,
+            )
+        index_dtype = "int32" if source.dtype == torch.int32 else "int64"
+        kernel = _compact_kernel(ref.shape[1], conv_history_len, align_mode, index_dtype)
+        kernel.adapter._forward_from_prebuild_lib(
+            bases,
+            block_strides,
+            token_strides,
+            source,
+            *plan,
+            rows,
+            layers,
+            source.stride(0),
+            null_block_id,
+            stream=torch.npu.current_stream(ref.device).npu_stream,
+        )
+
+    return compact
 
 
 def compact_conv_state(
@@ -257,54 +339,20 @@ def compact_conv_state(
     dim_stride,
     null_block_id,
 ):
-    """Compact PLE history using a single-layer table constructed from conv_state_ref.
-
-    The caller must bind the base pointer and all three table strides to this
-    same tensor. The fast path addresses its storage directly for graph replay.
-    """
-    shape = conv_state_ref.shape
-    plan = (commit_lens, final_state_indices, boundary_state_indices, boundary_recovery_lens)
-    rows = state_indices.numel()
-    if (
-        _is_a3(conv_state_ref.device)
-        and conv_state_ref.ndim == 3
-        and shape[0] > 0
-        and conv_state_ref.dtype == torch.bfloat16
-        and conv_state_base_addrs.numel() == 1
-        and shape[1:] == (10240, 12)
-        and conv_state_ref.stride()[1:] == (1, 10240)
-        and conv_state_ref.stride(0) >= 122880
-        and align_mode
-        and null_block_id == 0
-        and conv_history_len == 9
-        and dim_stride is None
-        and rows in _POSTPROCESS_ROWS
-        and all(t.device == conv_state_ref.device for t in (state_indices, *plan))
-        and state_indices.ndim == 1
-        and state_indices.stride(0) > 0
-        and state_indices.dtype in (torch.int32, torch.int64)
-        and all(t.ndim == 1 and t.numel() >= rows and t.stride(0) == 1 and t.dtype == torch.int32 for t in plan)
-    ):
-        pages, page_stride = shape[0], conv_state_ref.stride(0)
-        index_stride = state_indices.stride(0)
-        dtype = "int32" if state_indices.dtype == torch.int32 else "int64"
-        # A flat, contiguous address span preserves the original storage offset and padding,
-        # and is accepted by the TileLang Cython adapter without copying cache or sampler rows.
-        cache_span = (pages - 1) * page_stride + 122880
-        cache = conv_state_ref.as_strided((cache_span,), (1,))
-        slots = state_indices.as_strided(((rows - 1) * index_stride + 1,), (1,))
-        _compact_kernel(rows, pages, page_stride, index_stride, dtype)(cache, slots, *(t[:rows] for t in plan))
-        return
+    """Compact single-layer PLE or multilayer GDN history via the dynamic A3 kernel."""
     from vllm_ascend.ops.triton.mamba.compact_conv_state import compact_conv_state as triton_compact
 
-    return triton_compact(
+    return wrap_compact(triton_compact)(
         conv_state_ref,
         conv_state_base_addrs,
         conv_state_block_strides,
         conv_state_dim_strides,
         conv_state_token_strides,
         state_indices,
-        *plan,
+        commit_lens,
+        final_state_indices,
+        boundary_state_indices,
+        boundary_recovery_lens,
         conv_history_len=conv_history_len,
         align_mode=align_mode,
         dim_stride=dim_stride,

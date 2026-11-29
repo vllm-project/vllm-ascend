@@ -54,6 +54,7 @@ def build_pipeline(
     vector_rstd=False,
     steady_aic=False,
     address_mode="base",
+    dual_gemm=False,
 ):
     if variant not in ("original", "balanced", "axpy", "inline", "batched", "model"):
         raise ValueError(f"unsupported AIV variant {variant!r}")
@@ -75,6 +76,8 @@ def build_pipeline(
         raise ValueError("Dense Q/K requires the external model Pack")
     if dense_qk_once and not dense_qk:
         raise ValueError("Once-per-core Q/K initialization requires dense Pack")
+    if dual_gemm and split_checkpoint:
+        raise ValueError("Dual GEMM requires a single checkpoint projection")
     if split_checkpoint and not (model and prefetch_state):
         raise ValueError("Split checkpoint requires model state prefetch")
     if vector_rstd and not fused_norm:
@@ -88,14 +91,19 @@ def build_pipeline(
     key_load = f"G2U(keys,kg[job*{packed_rows * 128}],1,(end-begin)*128,(end-begin)*128,bfloat16_t);"
     if shared_replay_keys:
         key_load = f"if (first == 0) {{ {key_load} }}"
+    compacted_meta = address_mode == "compacted"
     use_address_table = address_mode in ("pack", "cached")
     hoist_address = address_mode == "hoist"
     shift_address = address_mode == "shift"
-    if address_mode not in ("base", "shift", "hoist", "pack", "cached", "replay_i32"):
+    if address_mode not in ("base", "shift", "hoist", "pack", "cached", "compacted", "replay_i32"):
         raise ValueError(f"Unknown Verify address mode {address_mode!r}")
-    if address_mode != "base" and not (model and prefetch_state and not shared_pages and not pack_inside):
+    if address_mode != "base" and not (
+        model and not shared_pages and not pack_inside and (prefetch_state or use_address_table or compacted_meta)
+    ):
         raise ValueError("Address experiments require external Pack and checkpoint prefetch")
-    page_index_stride = 2 if use_address_table else 1 if shared_pages else index_stride
+    if compacted_meta and steady_aic:
+        raise ValueError("Compacted Verify waves use runtime wave bounds rather than fixed steady_aic")
+    page_index_stride = 4 if compacted_meta else 2 if use_address_table else 1 if shared_pages else index_stride
     query_norm_base = 40 if pack_inside else 36
     if directional_fix_sync is None:
         directional_fix_sync = prefetch_state
@@ -109,7 +117,13 @@ def build_pipeline(
         raise ValueError("Shift/add requires a physical page of 3584 checkpoint rows")
     if address_mode == "replay_i32" and pages * replay_stride > 2**31:
         raise ValueError("Replay element offsets exceed int32")
-    slots_size = rows * 2 if use_address_table else (rows - 1) * page_index_stride + 1
+    slots_size = (
+        (rows + 1) * 4
+        if compacted_meta
+        else rows * 2
+        if use_address_table
+        else (rows - 1) * page_index_stride + 1
+    )
     waves = (jobs + 23) // 24
     arrays = [
         ("proj", "float", 8 * 256),
@@ -152,9 +166,20 @@ def build_pipeline(
         buffers.append(f"auto {name} = ascend_ub.GetWithOffset<{dtype}>({elements},{offset});")
         offset += elements * (2 if dtype == "bfloat16_t" else 4)
     assert offset < 196352
+    row_header = (
+        "const int m_off=(1+row)*4;\n"
+        "    const int page=sg.GetValue(m_off), begin=sg.GetValue(m_off+2), end=sg.GetValue(m_off+3);\n"
+        "    const bool valid=true;"
+        if compacted_meta
+        else "const int page=sg.GetValue(row*@INDEX@), begin=lg.GetValue(row), end=lg.GetValue(row+1);\n"
+        "    const bool valid=begin>=0 && end<=@TOKENS@ && end>begin && end-begin<=4;"
+    )
+    active_jobs_expr = "sg.GetValue(0)*8" if compacted_meta else "@JOBS@"
     source = _EPILOGUE
     for k, v in {
         "BUFFERS": "\n".join(buffers),
+        "ACTIVE_JOBS_EXPR": active_jobs_expr,
+        "ROW_HEADER": row_header,
         "JOBS": jobs,
         "PAGES": pages,
         "TOKENS": tokens,
@@ -166,7 +191,7 @@ def build_pipeline(
         "PART": "sid" if variant == "original" else "sid ^ (wave & 1)",
         "PACK_DECL": PACK_JOB if pack_inside else "",
         "PACK_INIT": PACK_BINDINGS + "\nPACK_JOB(group);" if pack_inside else "",
-        "PACK_LOOKAHEAD": "if (job+24<@JOBS@) { PACK_JOB(job+24); }" if pack_inside else "",
+        "PACK_LOOKAHEAD": "if (job+24<active_jobs) { PACK_JOB(job+24); }" if pack_inside else "",
         "MODEL_INPUTS_BEFORE_READY": "" if pack_inside else "@GATE_LOAD@\n" + key_load,
         "MODEL_INPUTS_AFTER_READY": "@GATE_LOAD@\n" + key_load if pack_inside else "",
         "NORM_BINDINGS": (NORM_FP32_BINDINGS if norm_weight_fp32 else NORM_BINDINGS) if fused_norm else "",
@@ -249,7 +274,10 @@ def build_pipeline(
             active_declaration, active_declaration + "\n    const int replay_base=active ? page*@REPLAY@ : 0;"
         )
     source = (
-        source.replace("@JOBS@", str(jobs)).replace("@TOKENS@", str(tokens)).replace("@REPLAY@", str(replay_stride))
+        source.replace("@JOBS@", str(jobs))
+        .replace("@TOKENS@", str(tokens))
+        .replace("@REPLAY@", str(replay_stride))
+        .replace("@INDEX@", str(page_index_stride))
     )
     bias_type = "float32" if model else "bfloat16"
 
@@ -277,41 +305,53 @@ def build_pipeline(
         with T.Kernel(24, is_npu=True) as (core, sub):
             with T.Scope("C"):
                 state_l1 = T.alloc_L1((state_buffers, first_v, 128), "bfloat16")
-                state_tail_l1 = T.alloc_L1((128, 128), "bfloat16")
                 qk_l1 = T.alloc_L1((16, 128), "bfloat16")
                 projection_l0 = T.alloc_L0C((16, first_v), "float32")
+                state_tail_l1 = T.alloc_L1((128, 128), "bfloat16")
                 projection_tail_l0 = T.alloc_L0C((16, 128), "float32")
                 gram_l0 = T.alloc_L0C((16, 16), "float32")
+                active_jobs = slots[0] * 8 if compacted_meta else jobs
+                active_waves = (active_jobs + 23) // 24 if compacted_meta else waves
                 if dense_qk:
-                    # Clear the physical NZ tile once. Per-wave ND->NZ copy only writes the first 8 rows.
-                    T._src_code("AscendC::InitConstValue(qk_l1[0], {1, 128, 0, bfloat16_t(0)});")
-                    if dense_qk_once:
-                        T._src_code("AscendC::PipeBarrier<PIPE_MTE2>();")
-                    else:
-                        T.barrier_all()
+                    if not compacted_meta or active_jobs > 0:
+                        # Clear the physical NZ tile once. Per-wave ND->NZ copy only writes the first 8 rows.
+                        T._src_code("AscendC::InitConstValue(qk_l1[0], {1, 128, 0, bfloat16_t(0)});")
+                        if dense_qk_once:
+                            T._src_code("AscendC::PipeBarrier<PIPE_MTE2>();")
+                        else:
+                            T.barrier_all()
                 # Only cores with a first-wave job may read its request metadata.
                 core_row = core // 8
                 core_head = core % 8
                 head_start = (((core_head << 1) + core_head) << 7) if shift_address else core_head * 384
-                if prefetch_state and (rows >= 3 or core < jobs):
-                    raw = slots[core_row * page_index_stride]
+                if prefetch_state and (core < active_jobs if compacted_meta else (rows >= 3 or core < jobs)):
+                    raw = slots[(1 + core_row) * 4] if compacted_meta else slots[core_row * page_index_stride]
                     page = T.min(T.max(raw, 0), pages - 1)
                     base = (
-                        slots[core_row * 2 + 1]
+                        slots[(1 + core_row) * 4 + 1]
+                        if compacted_meta
+                        else slots[core_row * 2 + 1]
                         if use_address_table
                         else ((((page << 3) - page) << 9) if shift_address else page * page_rows)
                     )
                     start = base + head_start
-                    if not skip_inactive or (
-                        raw > 0
-                        and raw < pages
-                        and (
-                            shared_pages
+                    if (
+                        (raw > 0 and raw < pages)
+                        if compacted_meta
+                        else (
+                            not skip_inactive
                             or (
-                                starts[core // 8] >= 0
-                                and starts[core // 8 + 1] <= tokens
-                                and starts[core // 8 + 1] > starts[core // 8]
-                                and starts[core // 8 + 1] - starts[core // 8] <= 4
+                                raw > 0
+                                and raw < pages
+                                and (
+                                    shared_pages
+                                    or (
+                                        starts[core // 8] >= 0
+                                        and starts[core // 8 + 1] <= tokens
+                                        and starts[core // 8 + 1] > starts[core // 8]
+                                        and starts[core // 8 + 1] - starts[core // 8] <= 4
+                                    )
+                                )
                             )
                         )
                     ):
@@ -322,20 +362,30 @@ def build_pipeline(
                         T.if_then_else(phase == 0, 0, T.if_then_else(phase == 1, 2, phase + 7)) if steady_aic else 0
                     )
                     wave_end = (
-                        T.if_then_else(phase == 0, 2, T.if_then_else(phase == 1, 9, phase + 8)) if steady_aic else waves
+                        T.if_then_else(phase == 0, 2, T.if_then_else(phase == 1, 9, phase + 8))
+                        if steady_aic
+                        else active_waves
                     )
                     for wave in T.serial(wave_start, wave_end):
                         job = wave * 24 + core
-                        if (steady_aic and phase < 3) or job < jobs:
+                        if (steady_aic and phase < 3) or job < active_jobs:
                             row = wave * 3 + core_row if hoist_address else job // 8
-                            raw = slots[row * page_index_stride]
-                            begin = starts[row]
-                            end = starts[row + 1]
-                            active = not skip_inactive or (
-                                raw > 0
-                                and raw < pages
-                                and (
-                                    shared_pages or (begin >= 0 and end <= tokens and end > begin and end - begin <= 4)
+                            raw = slots[(1 + row) * 4] if compacted_meta else slots[row * page_index_stride]
+                            begin = 0 if compacted_meta else starts[row]
+                            end = 0 if compacted_meta else starts[row + 1]
+                            active = (
+                                (raw > 0 and raw < pages)
+                                if compacted_meta
+                                else (
+                                    not skip_inactive
+                                    or (
+                                        raw > 0
+                                        and raw < pages
+                                        and (
+                                            shared_pages
+                                            or (begin >= 0 and end <= tokens and end > begin and end - begin <= 4)
+                                        )
+                                    )
                                 )
                             )
                             if pack_inside:
@@ -343,7 +393,14 @@ def build_pipeline(
                             if active:
                                 if not prefetch_state:
                                     page = T.min(T.max(raw, 0), pages - 1)
-                                    start = page * page_rows + (job % 8) * 384
+                                    base = (
+                                        slots[(1 + row) * 4 + 1]
+                                        if compacted_meta
+                                        else slots[row * 2 + 1]
+                                        if use_address_table
+                                        else page * page_rows
+                                    )
+                                    start = base + (job % 8) * 384
                                     T.copy(state[start : start + first_v, 0:128], state_l1[0, 0:first_v, 0:128])
                                 if dense_qk_once:
                                     # The generic partial copy repeats full-tile clear on each wave.
@@ -364,13 +421,20 @@ def build_pipeline(
                                 T.copy(state[tail_start : tail_start + 128, 0:128], state_tail_l1)
                                 T.set_flag("MTE2", "MTE1", 3)
                             if prefetch_state and (
-                                (steady_aic and phase < 2) or ((not steady_aic or phase == 2) and job + 24 < jobs)
+                                (steady_aic and phase < 2)
+                                or ((not steady_aic or phase == 2) and job + 24 < active_jobs)
                             ):
                                 next_row = row + 3
-                                next_raw = slots[next_row * page_index_stride]
+                                next_raw = (
+                                    slots[(1 + next_row) * 4]
+                                    if compacted_meta
+                                    else slots[next_row * page_index_stride]
+                                )
                                 next_page = T.min(T.max(next_raw, 0), pages - 1)
                                 next_base = (
-                                    slots[next_row * 2 + 1]
+                                    slots[(1 + next_row) * 4 + 1]
+                                    if compacted_meta
+                                    else slots[next_row * 2 + 1]
                                     if use_address_table
                                     else (
                                         (((next_page << 3) - next_page) << 9)
@@ -381,21 +445,29 @@ def build_pipeline(
                                 next_start = next_base + (
                                     head_start if hoist_address or shift_address else (job % 8) * 384
                                 )
-                                next_begin = starts[next_row]
-                                next_end = starts[next_row + 1]
-                                if not skip_inactive or (
-                                    next_raw > 0
-                                    and next_raw < pages
-                                    and (
-                                        shared_pages
+                                next_begin = 0 if compacted_meta else starts[next_row]
+                                next_end = 0 if compacted_meta else starts[next_row + 1]
+                                should_prefetch = (
+                                    (next_raw > 0 and next_raw < pages)
+                                    if compacted_meta
+                                    else (
+                                        not skip_inactive
                                         or (
-                                            next_begin >= 0
-                                            and next_end <= tokens
-                                            and next_end > next_begin
-                                            and next_end - next_begin <= 4
+                                            next_raw > 0
+                                            and next_raw < pages
+                                            and (
+                                                shared_pages
+                                                or (
+                                                    next_begin >= 0
+                                                    and next_end <= tokens
+                                                    and next_end > next_begin
+                                                    and next_end - next_begin <= 4
+                                                )
+                                            )
                                         )
                                     )
-                                ):
+                                )
+                                if should_prefetch:
                                     T.copy(
                                         state[next_start : next_start + first_v, 0:128],
                                         state_l1[(wave + 1) % state_buffers, 0:first_v, 0:128],
@@ -409,6 +481,15 @@ def build_pipeline(
                                     init=True,
                                     kL0Size=32,
                                 )
+                                if dual_gemm:
+                                    T.gemm_v0(
+                                        qk_l1,
+                                        qk_l1,
+                                        gram_l0,
+                                        transpose_B=True,
+                                        init=True,
+                                        kL0Size=128,
+                                    )
                                 if directional_fix_sync:
                                     T.set_flag("M", "FIX", 2)
                                     T.wait_flag("M", "FIX", 2)
@@ -438,23 +519,24 @@ def build_pipeline(
                                         projection_tail_l0[0:projection_rows, 0:128],
                                         yws[workspace, 0:projection_rows, first_v:384],
                                     )
-                                T.gemm_v0(
-                                    qk_l1,
-                                    qk_l1,
-                                    gram_l0,
-                                    transpose_B=True,
-                                    init=True,
-                                    kL0Size=128,
-                                )
-                                if directional_fix_sync:
-                                    T.set_flag("M", "FIX", 2)
-                                    T.wait_flag("M", "FIX", 2)
-                                else:
-                                    T.barrier_all()
+                                if not dual_gemm:
+                                    T.gemm_v0(
+                                        qk_l1,
+                                        qk_l1,
+                                        gram_l0,
+                                        transpose_B=True,
+                                        init=True,
+                                        kL0Size=128,
+                                    )
+                                    if directional_fix_sync:
+                                        T.set_flag("M", "FIX", 2)
+                                        T.wait_flag("M", "FIX", 2)
+                                    else:
+                                        T.barrier_all()
                                 T.copy(gram_l0, gws[workspace, 0:16, 0:16])
                             # Empty jobs still complete the same ready/free handshake.
                             T.set_cross_flag("FIX", 5)
-                            if directional_wave_end and job + 24 < jobs:
+                            if directional_wave_end and job + 24 < active_jobs:
                                 # The next Mmad must not overwrite L0C while Fixpipe reads it.
                                 # The next wave's input barrier still waits for its L1 loads.
                                 T.set_flag("FIX", "M", 4)
@@ -462,16 +544,17 @@ def build_pipeline(
                             else:
                                 T.barrier_all()
                 for tail in T.serial(depth):
-                    if core + 24 * tail < jobs:
+                    if core + 24 * tail < active_jobs:
                         T.wait_cross_flag(6)
             with T.Scope("V"):
                 T._src_code(source)
 
     source_id = sha256(
+        f"{rows=}\n{pages=}\n{tokens=}\n{state_stride=}\n{replay_stride=}\n"
         f"{prefetch_state=}\n{directional_fix_sync=}\n{directional_wave_end=}\n"
         f"{skip_inactive=}\n{shared_pages=}\n{directional_input_sync=}\n"
         f"{split_checkpoint=}\n{dense_qk=}\n{dense_qk_once=}\n"
-        f"{steady_aic=}\n{address_mode=}\n{source}".encode()
+        f"{steady_aic=}\n{address_mode=}\n{dual_gemm=}\n{norm_weight_fp32=}\n{source}".encode()
     ).hexdigest()[:20]
     return tilelang.compile(
         gdn_cube_pipe.with_attr("global_symbol", f"gdn_cube_pipe_{source_id}"),
@@ -590,15 +673,15 @@ lg.SetGlobalBuffer((__gm__ int32_t*)starts_handle);
 @PACK_DECL@
 const int group = GetBlockIdx() / 2;
 const int sid = GetSubBlockIdx();
+const int active_jobs = @ACTIVE_JOBS_EXPR@;
 @PACK_INIT@
 @NORM_BINDINGS@
 @NORM_INIT@
 @GATE_INIT@
-for (int wave=0, job=group; job<@JOBS@; ++wave,job+=24) {
+for (int wave=0, job=group; job<active_jobs; ++wave,job+=24) {
     const int part=@PART@, first=part*2, owned=2-part, width=owned*128;
     const int row=job/8, head=job%8*3+first;
-    const int page=sg.GetValue(row*@INDEX@), begin=lg.GetValue(row), end=lg.GetValue(row+1);
-    const bool valid=begin>=0 && end<=@TOKENS@ && end>begin && end-begin<=4;
+    @ROW_HEADER@
     const bool active=valid && page>0 && page<@PAGES@;
     if (active) {
         @MODEL_INPUTS_BEFORE_READY@
