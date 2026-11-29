@@ -32,10 +32,11 @@ the final full mamba-align state page unmaterialized across the chunk boundary
 (copy-on-write in MambaManager.allocate_new_blocks), pinning hybrid prefix
 hits one full page (or entirely) short.
 
-For a Qwen3.x full-attention hybrid, a same-column GDN checkpoint is exported
-inside the prefill chunk. Token-budget splits and external KV stay on the
-upstream path. A checkpoint that lands on a block boundary keeps the split
-export, which is the reusable full-page state.
+For a Qwen3.x full-attention hybrid, a GDN checkpoint that would land on the
+restored page or an earlier shared page is exported inside the prefill chunk.
+Token-budget splits and external KV stay on the upstream path. A checkpoint
+that lands on a block boundary keeps the split export, which is the reusable
+full-page state.
 """
 
 import functools
@@ -220,19 +221,25 @@ def _get_num_blocks(
             apply_admission_cap,
             prefill_end,
         )
+    column = cdiv(num_tokens_main_model, self.block_size) - 2 if supports_cow else -1
     if supports_cow:
         # Record the position the scheduler used, including when eagle drop
         # was cleared only for the split.
-        self._checkpoints[request_id] = (entry[2], cdiv(num_tokens_main_model, self.block_size) - 2)
-    # An aligned prefix hit still shares the restored page. A continuation
-    # already owns its pages, and a mid-block hit reserves its private page.
+        self._checkpoints[request_id] = (entry[2], column)
+    # An aligned hit copies the restored page. An earlier checkpoint column
+    # is another shared prefix page and needs its own copy. A continuation
+    # already owns its pages, and a same-column mid-block hit is copied by
+    # the native partial-hit path.
+    fresh = supports_cow and request_id not in self._allocated_block_reqs
+    restored = (total_computed_tokens - 1) // self.block_size if total_computed_tokens else -1
     aligned_hit = bool(
-        supports_cow
-        and request_id not in self._allocated_block_reqs
+        fresh
         and num_local_computed_tokens
         and num_local_computed_tokens % self.block_size == 0
+        and column == num_local_computed_tokens // self.block_size - 1
     )
-    return required + int(aligned_hit)
+    earlier_page = bool(fresh and 0 <= column < restored)
+    return required + int(aligned_hit) + int(earlier_page)
 
 
 @functools.wraps(_original_add_local)
@@ -254,13 +261,29 @@ def _add_local_computed_blocks(
     entry = planned.get(request_id) if planned else None
     if entry is None or num_external_computed_tokens or not num_local_computed_tokens:
         return
-    if num_local_computed_tokens % self.block_size:
-        return
-    col = num_local_computed_tokens // self.block_size - 1
     checkpoint = self._checkpoints.get(request_id)
-    if checkpoint is not None and checkpoint[1] == col:
-        # The aligned hit still points at a shared page. Let the native allocator copy it.
-        self._partial_hit_reqs[request_id] = (col, self.req_to_blocks[request_id][col])
+    blocks = self.req_to_blocks[request_id]
+    if checkpoint is None or not (0 <= checkpoint[1] < len(blocks)) or blocks[checkpoint[1]].is_null:
+        return
+    column = checkpoint[1]
+    restored = (num_local_computed_tokens - 1) // self.block_size
+    if column > restored:
+        return
+    if column == restored:
+        if num_local_computed_tokens % self.block_size == 0:
+            # The aligned hit still points at a shared page. Let the native allocator copy it.
+            self._partial_hit_reqs[request_id] = (column, blocks[column])
+        return
+    pending = self._partial_hit_reqs.get(request_id)
+    if pending is not None and pending[0] == column:
+        return
+    # The checkpoint is an earlier full prefix page. Keep the native partial-hit
+    # copy and copy this page as well.
+    cows = getattr(self, "_ascend_checkpoint_cows", None)
+    if cows is None:
+        cows = {}
+        self._ascend_checkpoint_cows = cows
+    cows[request_id] = (column, blocks[column])
 
 
 @functools.wraps(_original_apply_cow)
@@ -273,7 +296,27 @@ def _apply_cow(self, request_id, block_idx, source_block, cow_block):
     if checkpoint is not None and checkpoint[1] == block_idx:
         # This column holds an exported partial state. Let the exact-boundary
         # publisher hash it, and skip the native full-block hash for this column.
-        self.num_cached_block[request_id] = block_idx + 1
+        cached = self.num_cached_block.get(request_id, 0)
+        self.num_cached_block[request_id] = max(cached, block_idx + 1)
+
+
+_original_allocate_new_blocks = _manager.allocate_new_blocks
+
+
+@functools.wraps(_original_allocate_new_blocks)
+def _allocate_new_blocks(self, request_id, num_tokens, num_tokens_main_model):
+    allocated = _original_allocate_new_blocks(self, request_id, num_tokens, num_tokens_main_model)
+    cows = getattr(self, "_ascend_checkpoint_cows", None)
+    extra = cows.pop(request_id, None) if cows else None
+    if extra is None:
+        return allocated
+    column, source = extra
+    blocks = self.req_to_blocks[request_id]
+    if column >= len(blocks) or blocks[column] is not source:
+        return allocated
+    cow_block = self.block_pool.get_new_blocks(1)[0]
+    _apply_cow(self, request_id, column, source, cow_block)
+    return [cow_block, *allocated]
 
 
 _EXPECTED_PARAMETERS = (
@@ -427,3 +470,4 @@ cache_manager.is_mamba_prefill_checkpoint_valid = _is_checkpoint_valid
 _manager.get_num_blocks_to_allocate = _get_num_blocks
 _manager._apply_cow = _apply_cow
 _manager.add_local_computed_blocks = _add_local_computed_blocks
+_manager.allocate_new_blocks = _allocate_new_blocks

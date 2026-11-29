@@ -315,9 +315,10 @@
 #
 # ** 11. File: platform/patch_mamba_block_aligned_split.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   Qwen3.x FA hybrid: export a same-column GDN checkpoint inside the prefill.
-#   External KV and a short token budget keep the upstream split. A
-#   block-aligned checkpoint keeps that split's reusable page.
+#   Qwen3.x FA hybrid: export a GDN checkpoint that lands on the restored page
+#   or an earlier shared page inside the prefill. External KV and a short
+#   token budget keep the upstream split. A block-aligned checkpoint keeps
+#   that split's reusable page.
 #
 #   1. `vllm.v1.core.sched.scheduler.Scheduler._mamba_block_aligned_split`
 #    Why:

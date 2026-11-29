@@ -65,6 +65,12 @@ def test_block_aligned_checkpoint_stays_on_the_split_export():
     assert not can_reuse_cow_checkpoint(1024, 1800, 1280, 128, 640, 64)
 
 
+def test_earlier_shared_page_is_a_cow_checkpoint():
+    # TP2 2K: hit 1280, block 1152, checkpoint 1920. The write column is the
+    # shared 1152-token page, one page before the restored partial page.
+    assert can_reuse_cow_checkpoint(1280, 2048, 1920, 128, 1152, 64)
+
+
 @pytest.mark.parametrize("block_size", [640, 1152])
 def test_scheduler_defers_to_native_mid_block_reuse(monkeypatch, block_size):
     # Both cases hit 1152 and reach the prompt end. #66938 handles the 640
@@ -90,10 +96,47 @@ def test_scheduler_defers_to_native_mid_block_reuse(monkeypatch, block_size):
         assert platform.should_allow_scheduler_cow(sched, fresh, 640, 1152, 0) is None
         sched.mamba_partial_cache_hit = False
         assert platform.should_allow_scheduler_cow(sched, fresh, 648, 1152, 0) is None
+        if block_size == 1152:
+            sched.mamba_partial_cache_hit = True
+            longer = SimpleNamespace(num_computed_tokens=0, num_prompt_tokens=2048, num_tokens=2048)
+            assert platform.should_allow_scheduler_cow(sched, longer, 768, 1280, 0) == (1280, 2048, 1920)
         sched.vllm_config.model_config = other
         assert platform.should_allow_scheduler_cow(sched, fresh, 648, 1152, 0) is None
     finally:
         platform._planned_cow.reset(scope)
+
+
+def test_earlier_page_is_copied_without_replacing_the_partial_hit(monkeypatch):
+    source = SimpleNamespace(is_null=False)
+    partial = SimpleNamespace(is_null=False)
+    cow = SimpleNamespace(is_null=False)
+    calls = []
+
+    def apply_cow(manager, request_id, block_idx, source_block, cow_block):
+        calls.append((block_idx, source_block, cow_block))
+        manager.req_to_blocks[request_id][block_idx] = cow_block
+
+    monkeypatch.setattr(platform, "_original_add_local", lambda *args: None)
+    monkeypatch.setattr(platform, "_original_allocate_new_blocks", lambda *args: ["running"])
+    monkeypatch.setattr(platform, "_apply_cow", apply_cow)
+    manager = SimpleNamespace(
+        block_size=1152,
+        req_to_blocks={"hot": [source, partial]},
+        _checkpoints={"hot": (1920, 0)},
+        _partial_hit_reqs={"hot": (1, partial)},
+        num_cached_block={"hot": 1},
+        block_pool=SimpleNamespace(get_new_blocks=lambda n: [cow]),
+    )
+    scope = platform._planned_cow.set({"hot": (1280, 2048, 1920)})
+    try:
+        platform._add_local_computed_blocks(manager, "hot", (source, partial), 1280, 0)
+        allocated = platform._allocate_new_blocks(manager, "hot", 2048, 2048)
+    finally:
+        platform._planned_cow.reset(scope)
+    assert manager._partial_hit_reqs == {"hot": (1, partial)}
+    assert calls == [(0, source, cow)]
+    assert manager.req_to_blocks["hot"][0] is cow
+    assert allocated == [cow, "running"]
 
 
 def test_unplanned_request_keeps_native_cache_bookkeeping(monkeypatch):

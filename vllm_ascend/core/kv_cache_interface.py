@@ -71,11 +71,15 @@ def supports_gdn_checkpoint_cow(spec):
 
 
 def get_cow_checkpoint_column(start, end, block_size):
-    """Return the checkpoint column when it is the restored prefix page."""
+    """Return a shared checkpoint column that native export will not use.
+
+    The column is the restored page, or an earlier full prefix page. A later
+    column is already accepted by the native ``checkpoint_col > restored`` rule.
+    """
     if start <= 0:
         return None
     column = cdiv(end, block_size) - 2
-    if column < 0 or column != (start - 1) // block_size:
+    if column < 0 or column > (start - 1) // block_size:
         return None
     return column
 
@@ -88,7 +92,7 @@ def checkpoint_grain(hash_block_size, block_size):
 
 
 def can_reuse_cow_checkpoint(start, end, position, hash_size, block_size, alignment):
-    """Same-column checkpoint that the block-boundary split does not already export."""
+    """Shared-page checkpoint that the block-boundary split does not already export."""
     return (
         alignment is not None
         and position % block_size != 0
