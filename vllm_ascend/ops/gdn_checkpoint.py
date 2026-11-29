@@ -48,6 +48,9 @@ def initialize_gdn_checkpoints(layer) -> None:
     if "num_prefill_checkpoint_blocks" not in MambaSpec.__dataclass_fields__:
         raise ValueError("GDN internal checkpoints require vLLM with PR #60050")
     layer._ascend_internal_checkpoint_enabled = True
+    # Mamba align pre-copies the initial state into the running page.
+    # This exporter can then write the snapshot into the private CoW page.
+    layer._prefill_checkpoint_reuses_cow = True
     layer.register_buffer("_ascend_checkpoint_workspace", None, persistent=False)
     layer._checkpoint_alignment = GDN_CHECKPOINT_ALIGNMENT
     layer._max_num_batched_tokens = config.scheduler_config.max_num_batched_tokens
