@@ -921,10 +921,10 @@ class AscendConfig:
         if fallback_for_swiglu_limits:
             self.enable_fused_mc2 = 0
             logger.warning_once("Disabling fused MC2 because per-layer SwiGLU limits require regular MoE.")
-        if self.enable_fused_mc2 == 1 and self.multistream_overlap_shared_expert:
+        if self.enable_fused_mc2 == 1 and self.megamoe_shared_expert_fusion and self.multistream_overlap_shared_expert:
             self.multistream_overlap_shared_expert = False
             logger.warning_once(
-                "enable_fused_mc2 and multistream_overlap_shared_expert "
+                "enable_fused_mc2=3 (MegaMoe shared-expert fusion) and multistream_overlap_shared_expert "
                 "cannot be enabled at the same time. Setting multistream_overlap_shared_expert to False."
             )
         if self.enable_fused_mc2 == 1 and self._megamoe_supported and not self._is_megamoe_supported_by_config(vc):

@@ -2077,15 +2077,16 @@ class TestTopLevelSwitchTypeValidation(TestBase):
     def test_fused_mc2_falls_back_for_per_layer_swiglu_limit(self, mock_fix, mock_find_spec, mock_megamoe_config):
         # A target or draft model with per-layer limits takes the regular path
         # and keeps the requested overlap, including when MegaMoe is available.
+        # Non-shared-fusing modes (enable_fused_mc2=1/2) preserve overlap too.
         for fused_mc2, target_limits, draft_limits, expected in (
             (1, [0, 4], None, (0, True, False)),
             (1, [0, None], [0, 4], (0, True, False)),
-            (1, [0, None], None, (1, False, False)),
+            (1, [0, None], None, (1, True, False)),
             (2, [0, 4], None, (0, True, False)),
             (2, [0, None], [0, 4], (0, True, False)),
-            (2, [0, None], None, (1, False, True)),
-            (2, None, None, (1, False, True)),
-            (2, [], None, (1, False, True)),
+            (2, [0, None], None, (1, True, True)),
+            (2, None, None, (1, True, True)),
+            (2, [], None, (1, True, True)),
             (3, [0, 4], None, (0, True, False)),
         ):
             with self.subTest(fused_mc2=fused_mc2, target_limits=target_limits, draft_limits=draft_limits):

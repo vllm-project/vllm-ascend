@@ -635,6 +635,14 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                     router_logits,
                 )
             )
+            submitted_shared_out = None
+            if (
+                submitted_gate_up is not None
+                and not self._megamoe_shared_expert_fused
+                and _EXTRA_CTX.moe_comm_type is MoECommType.FUSED_MC2
+                and hasattr(self.ascend_shared_experts, "enqueue_finish_mlp_for_fused_routed")
+            ):
+                submitted_shared_out = self.ascend_shared_experts.enqueue_finish_mlp_for_fused_routed(submitted_gate_up)
             routed_out, milestones = self.routed_experts.forward_impl(
                 hidden_states=hidden_states,
                 router_logits=router_logits,
@@ -652,6 +660,14 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                 # is already contained in routed_out. Skip the standalone
                 # forward to avoid computing it twice.
                 shared_out = None
+            elif submitted_shared_out is not None:
+                assert submitted_gate_up is not None
+                shared_out = self.ascend_shared_experts.finalize_submitted_output(
+                    submitted_shared_out,
+                    submitted_gate_up.local_dp_metadata,
+                    milestones,
+                    defer_output_wait=defer_shared_output_wait,
+                )
             elif submitted_gate_up is None:
                 shared_out = self.ascend_shared_experts.forward(
                     prepared_shared_input,
