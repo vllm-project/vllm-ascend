@@ -155,6 +155,9 @@ class TestMegaMoeQuantSettings(unittest.TestCase):
                 (QuantType.W8A8MXFP, (4, 24, 24)),
                 (QuantType.W4A8MXFP, (4, 24, 296)),
                 (QuantType.W4A4MXFP, (4, 296, 296)),
+                # mode 0 (pre-quantized passthrough) is one of the two modes the
+                # MXFP-only operator accepts, so the unquantized path is kept.
+                (QuantType.NONE, (0, None, None)),
             ):
                 with self.subTest(quant_type=quant_type):
                     self.assertEqual(_get_cann_mega_moe_quant_settings(quant_type), expected)

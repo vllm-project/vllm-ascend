@@ -320,7 +320,8 @@ def _get_cann_mega_moe_quant_settings(quant_type: QuantType) -> tuple[int, int |
         raise RuntimeError(
             f"CANN MegaMoe on this platform is MXFP-only, and {quant_type.name} dispatches as INT8 "
             "(dispatch_quant_mode=2), which the operator rejects. INT W8A8/W4A8 MegaMoe is supported "
-            "on A2/A3 only; on Ascend 950 use the official MXFP checkpoint with "
+            "on A2/A3 only; on Ascend 950 requantize the weights to an MXFP scheme this model "
+            "supports. For DeepSeek V4 that is the official MXFP checkpoint with "
             "--quantization deepseek_v4_fp8."
         )
 
