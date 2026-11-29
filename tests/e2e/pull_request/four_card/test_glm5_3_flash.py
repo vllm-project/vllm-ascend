@@ -44,8 +44,12 @@ LOADER = "glm53flash_functional_dummy"
 # measured value instead of the generic formula.
 POOL_LCM_BLOCK_SIZE = 1152
 POOL_PROMPT_TOKENS = 16388
-# Perf prompt: 25 lcm blocks plus a tail -> 28,800 / 32,000 = 90% hit.
-POOL_PERF_PROMPT_TOKENS = 25 * POOL_LCM_BLOCK_SIZE + 25 * POOL_LCM_BLOCK_SIZE // 9
+# Perf prompt: exactly 10 lcm blocks. Both legs stop at 9 x 1,152 = 10,368
+# tokens (90%) and prefill the same 1,152 tokens.
+POOL_PERF_PROMPT_TOKENS = 10 * POOL_LCM_BLOCK_SIZE
+# Local-caliber hit; the layerwise path cannot publish an unaligned tail yet
+# (the temporary guard d626ec151 lives in PR #20757, not in main). Keep red
+# until a dedicated PR implements aligned layerwise tail publication.
 POOL_EXPECTED_HIT_TOKENS = 16128
 POOL_MAX_MODEL_LEN = max(POOL_PROMPT_TOKENS, POOL_PERF_PROMPT_TOKENS) + 128
 
