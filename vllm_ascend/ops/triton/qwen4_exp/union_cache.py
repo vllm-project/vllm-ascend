@@ -61,17 +61,6 @@ def _mark_request_pages(table, lengths, used, row_stride, col_stride, cols, num_
 
 
 @triton.jit
-def _decode_e4m3(bits):
-    bits = bits.to(tl.uint32)
-    exponent = (bits >> 3) & 15
-    mantissa = bits & 7
-    normal = (((exponent + 120) << 23) | (mantissa << 20)).to(tl.float32, bitcast=True)
-    magnitude = tl.where(exponent == 0, mantissa.to(tl.float32) * 0.001953125, normal)
-    magnitude = tl.where((bits & 127) == 127, float("nan"), magnitude)
-    return tl.where(bits >= 128, -magnitude, magnitude)
-
-
-@triton.jit
 def _scale(byte):
     exponent = byte.to(tl.uint32)
     value = (exponent << 23).to(tl.float32, bitcast=True)
@@ -111,11 +100,15 @@ def _materialize(
     if tl.sum((current < 0).to(tl.int32), 0) > 0:
         kb = tl.load(k + src, hist, other=0)
         vb = tl.load(v + src, hist, other=0)
-        kscale = tl.load(ks + src // 32, hist, other=127)
+        scale_col = tl.arange(0, WIDTH // 32)
+        scale_offset = ((src_page * 128 + row[:, None]) * (DIM // 32) + scale_col[None, :]).to(tl.int64)
+        scale_mask = (current[:, None] < 0) & (scale_col[None, :] < DIM // 32)
+        kscale = tl.load(ks + scale_offset, scale_mask, other=127)
+        kscale = tl.broadcast_to(_scale(kscale)[:, :, None], (ROWS, WIDTH // 32, 32)).reshape(ROWS, WIDTH)
         # The two V-scale lanes and both scale tiles contain the layer's static channel scale.
         vscale = tl.load(vs + src_page * 4 * DIM + col * 2, col < DIM, other=127)
-        kh = _decode_e4m3(kb) * _scale(kscale)
-        vh = _decode_e4m3(vb) * _scale(vscale)[None, :]
+        kh = kb.to(tl.float8e4nv, bitcast=True).to(tl.float32) * kscale
+        vh = vb.to(tl.float8e4nv, bitcast=True).to(tl.float32) * _scale(vscale)[None, :]
     else:
         kh = tl.full((ROWS, WIDTH), 0, tl.float32)
         vh = tl.full((ROWS, WIDTH), 0, tl.float32)
