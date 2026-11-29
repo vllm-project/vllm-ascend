@@ -89,6 +89,7 @@ class SSEFrameParser:
 
     def __init__(self) -> None:
         self._buffer = b""
+        self.done = False
 
     @property
     def pending(self) -> bytes:
@@ -109,6 +110,7 @@ class SSEFrameParser:
                 break
             if frame is DONE:
                 # Terminal sentinel: drop any trailing bytes and stop.
+                self.done = True
                 self._buffer = b""
                 break
             if frame is MALFORMED:
@@ -129,7 +131,10 @@ class SSEFrameParser:
         if not remainder:
             return None
         payload = self._decode_frame(remainder)
-        if payload is INCOMPLETE or payload is DONE or payload is MALFORMED:
+        if payload is DONE:
+            self.done = True
+            return None
+        if payload is INCOMPLETE or payload is MALFORMED:
             return None
         return payload
 

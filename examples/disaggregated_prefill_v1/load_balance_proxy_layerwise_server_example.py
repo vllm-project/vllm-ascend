@@ -450,11 +450,24 @@ async def stream_service_response_with_retry(
     for attempt in range(1, max_retries + 1):
         try:
             async with client.stream("POST", endpoint, json=req_data, headers=headers) as response:
+                if response.status_code == 500:
+                    await response.aread()
+                    try:
+                        body = response.json()
+                    except ValueError:
+                        response.raise_for_status()
+                    match body:
+                        case {"error": {"type": "RecomputeRequiredError"}}:
+                            yield response.content
+                            return
                 response.raise_for_status()
                 first_chunk_sent = False
-                async for chunk in response.aiter_bytes():
-                    first_chunk_sent = True
-                    yield chunk
+                if req_data.get("stream", False):
+                    async for chunk in response.aiter_bytes():
+                        first_chunk_sent = True
+                        yield chunk
+                else:
+                    yield await response.aread()
                 return  # Success, exit after streaming
         except (httpx.RequestError, httpx.HTTPStatusError) as e:
             if attempt < max_retries:
@@ -536,6 +549,10 @@ async def _handle_completions(api: str, request: Request):
         # refer to vLLM sampling_params: max_token default value
         origin_max_tokens = req_data.get("max_tokens", 16)
 
+        def _encode_frame(payload: dict, is_sse: bool) -> bytes:
+            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            return b"data: " + raw + b"\n\n" if is_sse else raw
+
         async def generate_stream():
             nonlocal released_kv
             generated_token = ""
@@ -545,92 +562,104 @@ async def _handle_completions(api: str, request: Request):
             completion_tokens = 0
             frame_parser = SSEFrameParser()
             # Only one await per chunk, minimal logic in loop
+            gen = None
+
+            async def _handle_frame(frame):
+                nonlocal generated_token, retry, retry_count, completion_tokens
+                chunk_json = frame.payload
+                recompute = False
+                match chunk_json:
+                    case {"error": {"type": "RecomputeRequiredError"}, "partial_response": partial}:
+                        chunk_json = partial
+                        recompute = True
+                choices = chunk_json.get("choices", [])
+                if not choices:
+                    return _encode_frame(chunk_json, frame.is_sse)
+
+                choice = choices[0]
+                delta = choice.get("delta") or {}
+                message = choice.get("message") or {}
+                content = delta.get("content") or message.get("content") or choice.get("text") or ""
+                generated_token += content
+
+                usage = chunk_json.get("usage", {})
+                completion_tokens = (
+                    (completion_tokens + 1) if stream_flag else (completion_tokens + usage.get("completion_tokens", 0))
+                )
+                if recompute:
+                    retry = True
+                    retry_count += 1
+                    previous_max_tokens = req_data.get("max_tokens", origin_max_tokens)
+                    if chat_flag:
+                        messages[0]["content"] = (
+                            origin_prompt + ([{"type": "text", "text": generated_token}] if generated_token else [])
+                            if isinstance(origin_prompt, list)
+                            else (origin_prompt or "") + generated_token
+                        )
+                    else:
+                        req_data["prompt"] = origin_prompt + generated_token
+                    req_data["max_tokens"] = origin_max_tokens - completion_tokens + retry_count
+                    if gen is not None:
+                        await gen.aclose()
+                    # The parent request id, unlike the pull-mode proxy, is
+                    # stable across a layerwise recompute round, so the
+                    # prefiller named below is the one that just failed.
+                    logger.info(
+                        "[PD-RECOMPUTE] request goes back to P: request_id=%s, prefiller=%s, "
+                        "retry_count=%d, generated_chars=%d, %s=%d, max_tokens=%s->%s",
+                        request_id,
+                        proxy_state.req_to_prefiller.get(request_id, "-"),
+                        retry_count,
+                        len(generated_token),
+                        completion_count,
+                        completion_tokens,
+                        previous_max_tokens,
+                        req_data["max_tokens"],
+                    )
+                    return None
+                if retry_count > 0 and not stream_flag:
+                    if chat_flag:
+                        choice["message"]["content"] = generated_token
+                    else:
+                        choice["text"] = generated_token
+                return _encode_frame(chunk_json, frame.is_sse)
+
             try:
                 while retry:
                     retry = False
                     # Each decoder attempt emits a self-contained stream, so the
                     # frame buffer must be reset at every attempt boundary.
                     frame_parser = SSEFrameParser()
-                    async for chunk in stream_service_response_with_retry(
+                    gen = stream_service_response_with_retry(
                         decoder.client,
                         api,
                         req_data,
                         request_id=request_id,
                         max_retries=global_args.max_retries,
                         base_delay=global_args.retry_delay,
-                    ):
+                    )
+                    async for chunk in gen:
                         # The decode backend speaks SSE, but the network does
                         # not respect frame boundaries: one frame can arrive
                         # split across two chunks, and two frames can be
                         # coalesced into one chunk. Reassemble frames before
-                        # decoding them, so no frame is dropped.
-                        frames = frame_parser.feed(chunk)
-                        if not frames:
-                            # No complete frame yet; forward the raw bytes so
-                            # the client still sees them, and wait for the
-                            # rest of the frame.
-                            if chunk:
-                                yield chunk
-                            continue
-                        for frame in frames:
-                            chunk_json = frame.payload
-                            choices = chunk_json.get("choices", [])
-                            if not choices:
-                                yield chunk
-                                continue
-
-                            choice = choices[0]
-                            delta = choice.get("delta") or {}
-                            message = choice.get("message") or {}
-                            content = delta.get("content") or message.get("content") or choice.get("text") or ""
-                            generated_token += content
-
-                            stop_reason = choice.get("stop_reason")
-                            usage = chunk_json.get("usage", {})
-                            completion_tokens = (
-                                (completion_tokens + 1)
-                                if stream_flag
-                                else (completion_tokens + usage.get("completion_tokens"))
-                            )
-                            if stop_reason == "recomputed":
-                                retry = True
-                                retry_count += 1
-                                previous_max_tokens = req_data.get("max_tokens", origin_max_tokens)
-                                if chat_flag:
-                                    messages[0]["content"] = (
-                                        origin_prompt
-                                        + ([{"type": "text", "text": generated_token}] if generated_token else [])
-                                        if isinstance(origin_prompt, list)
-                                        else (origin_prompt or "") + generated_token
-                                    )
-                                else:
-                                    req_data["prompt"] = origin_prompt + generated_token
-                                req_data["max_tokens"] = origin_max_tokens - completion_tokens + retry_count
-                                # The parent request id, unlike the pull-mode proxy, is
-                                # stable across a layerwise recompute round, so the
-                                # prefiller named below is the one that just failed.
-                                logger.info(
-                                    "[PD-RECOMPUTE] request goes back to P: request_id=%s, prefiller=%s, "
-                                    "retry_count=%d, generated_chars=%d, %s=%d, max_tokens=%s->%s",
-                                    request_id,
-                                    proxy_state.req_to_prefiller.get(request_id, "-"),
-                                    retry_count,
-                                    len(generated_token),
-                                    completion_count,
-                                    completion_tokens,
-                                    previous_max_tokens,
-                                    req_data["max_tokens"],
-                                )
+                        # decoding them, so no frame is dropped or leaked.
+                        for frame in frame_parser.feed(chunk):
+                            out_chunk = await _handle_frame(frame)
+                            if retry:
                                 break
-                            if retry_count > 0 and not stream_flag:
-                                if chat_flag:
-                                    choice["message"]["content"] = generated_token
-                                else:
-                                    choice["text"] = generated_token
-                                chunk = json.dumps(chunk_json).encode("utf-8")
-                            yield chunk
+                            if out_chunk is not None:
+                                yield out_chunk
                         if retry:
                             break
+                    if not retry:
+                        trailing = frame_parser.flush()
+                        if trailing is not None:
+                            out_chunk = await _handle_frame(trailing)
+                            if not retry and out_chunk is not None:
+                                yield out_chunk
+                    if not retry and frame_parser.done:
+                        yield b"data: [DONE]\n\n"
             except Exception as e:
                 logger.error(
                     "Error during streaming from decoder %s: %s the aborted request %s "
@@ -652,8 +681,12 @@ async def _handle_completions(api: str, request: Request):
                     request_id,
                     retry_count,
                 )
-                proxy_state.release_decoder(decoder_idx, decoder_score)
-                await proxy_state.cleanup_request_batch(request_id)
+                try:
+                    if gen is not None:
+                        await gen.aclose()
+                finally:
+                    proxy_state.release_decoder(decoder_idx, decoder_score)
+                    await proxy_state.cleanup_request_batch(request_id)
 
         if stream_flag:
             return StreamingResponse(generate_stream(), media_type="text/event-stream")

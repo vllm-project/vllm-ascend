@@ -928,10 +928,22 @@ async def stream_service_response(
                     # dropping it into an empty 200. The body is unreadable once this
                     # streaming context exits, so read it before raising.
                     await response.aread()
+                    if response.status_code == 500:
+                        try:
+                            body = response.json()
+                        except ValueError:
+                            response.raise_for_status()
+                        match body:
+                            case {"error": {"type": "RecomputeRequiredError"}}:
+                                yield response.content
+                                return
                     response.raise_for_status()
-                async for chunk in response.aiter_bytes():
-                    first_chunk_sent = True
-                    yield chunk
+                if req_data.get("stream", False):
+                    async for chunk in response.aiter_bytes():
+                        first_chunk_sent = True
+                        yield chunk
+                else:
+                    yield await response.aread()
                 return
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code == 400 or attempt == max_attempts:
@@ -1072,10 +1084,13 @@ async def _replay_first_chunk(first_chunk: bytes, gen: Any):
     returned with the real HTTP status; this replays that chunk so the client
     still receives the full stream.
     """
-    if first_chunk:
-        yield first_chunk
-    async for chunk in gen:
-        yield chunk
+    try:
+        if first_chunk:
+            yield first_chunk
+        async for chunk in gen:
+            yield chunk
+    finally:
+        await gen.aclose()
 
 
 async def handle_completions_impl(api: str, request: Request):
@@ -1170,6 +1185,80 @@ async def handle_completions_impl(api: str, request: Request):
                     )
                     released_kv = True
 
+            gen = None
+
+            async def _handle_frame(frame):
+                nonlocal instance_info, generated_token, released_kv, retry, retry_count, completion_tokens
+                chunk_json = frame.payload
+                is_sse = frame.is_sse
+                recompute = False
+                match chunk_json:
+                    case {"error": {"type": "RecomputeRequiredError"}, "partial_response": partial}:
+                        chunk_json = partial
+                        recompute = True
+                choices = chunk_json.get("choices", [])
+                if not choices:
+                    update_cached_tokens_in_chunk(chunk_json, reported_prefiller_cached_tokens)
+                    return encode_response_chunk(chunk_json, is_sse)
+                if not stream_flag:
+                    update_cached_tokens_in_chunk(chunk_json, reported_prefiller_cached_tokens)
+
+                choice = choices[0]
+                delta = choice.get("delta") or {}
+                message = choice.get("message") or {}
+                content = delta.get("content") or message.get("content") or choice.get("text") or ""
+                generated_token += content
+
+                usage = chunk_json.get("usage", {})
+                completion_tokens = (
+                    (completion_tokens + 1) if stream_flag else (completion_tokens + usage.get("completion_tokens", 0))
+                )
+                if recompute:
+                    retry = True
+                    retry_count += 1
+                    previous_request_id = instance_info.request_id
+                    previous_max_tokens = req_data.get("max_tokens", origin_max_tokens)
+                    if chat_flag:
+                        messages[0]["content"] = (
+                            origin_prompt + ([{"type": "text", "text": generated_token}] if generated_token else [])
+                            if isinstance(origin_prompt, list)
+                            else (origin_prompt or "") + generated_token
+                        )
+                    else:
+                        req_data["prompt"] = origin_prompt + generated_token
+                    req_data["max_tokens"] = origin_max_tokens - completion_tokens + retry_count
+                    tmp_request_length = len(json.dumps(req_data).encode("utf-8"))
+                    if gen is not None:
+                        await gen.aclose()
+                    instance_info = await reassign_instances(
+                        api,
+                        req_data,
+                        tmp_request_length,
+                        instance_info,
+                        previous_prefiller_kv_released=released_kv,
+                    )
+                    released_kv = False
+                    logger.info(
+                        "[PD-RECOMPUTE] request goes back to P: request_id=%s->%s, prefiller=%s, "
+                        "retry_count=%d, generated_chars=%d, %s=%d, max_tokens=%s->%s",
+                        previous_request_id,
+                        instance_info.request_id,
+                        instance_info.prefiller_key,
+                        retry_count,
+                        len(generated_token),
+                        completion_count,
+                        completion_tokens,
+                        previous_max_tokens,
+                        req_data["max_tokens"],
+                    )
+                    return None
+                if retry_count > 0 and not stream_flag:
+                    if chat_flag:
+                        choice["message"]["content"] = generated_token
+                    else:
+                        choice["text"] = generated_token
+                return encode_response_chunk(chunk_json, is_sse)
+
             try:
                 while retry:
                     retry = False
@@ -1198,92 +1287,23 @@ async def handle_completions_impl(api: str, request: Request):
                         # not respect frame boundaries: one frame can arrive
                         # split across two chunks, and two frames can be
                         # coalesced into one chunk. Reassemble frames before
-                        # decoding them, so no frame is dropped.
-                        frames = frame_parser.feed(chunk)
-                        if not frames:
-                            # No complete frame yet; forward the raw bytes so
-                            # the client still sees them, and wait for the
-                            # rest of the frame.
-                            if chunk:
-                                yield chunk
-                            continue
-                        for frame in frames:
-                            chunk_json = frame.payload
-                            is_sse = frame.is_sse
-                            choices = chunk_json.get("choices", [])
-                            # A frame is re-encoded only when the proxy has to
-                            # rewrite its payload (cached-token injection, or
-                            # the non-streaming reply). Otherwise the original
-                            # bytes are forwarded unchanged.
-                            out_chunk = chunk
-                            if not choices:
-                                if update_cached_tokens_in_chunk(chunk_json, reported_prefiller_cached_tokens):
-                                    out_chunk = encode_response_chunk(chunk_json, is_sse)
-                                yield out_chunk
-                                continue
-                            if not stream_flag:
-                                out_chunk = encode_response_chunk(chunk_json, is_sse)
-
-                            choice = choices[0]
-                            delta = choice.get("delta") or {}
-                            message = choice.get("message") or {}
-                            content = delta.get("content") or message.get("content") or choice.get("text") or ""
-                            generated_token += content
-
-                            stop_reason = choice.get("stop_reason")
-                            usage = chunk_json.get("usage", {})
-                            completion_tokens = (
-                                (completion_tokens + 1)
-                                if stream_flag
-                                else (completion_tokens + usage.get("completion_tokens", 0))
-                            )
-                            if stop_reason == "recomputed":
-                                retry = True
-                                retry_count += 1
-                                previous_request_id = instance_info.request_id
-                                previous_max_tokens = req_data.get("max_tokens", origin_max_tokens)
-                                if chat_flag:
-                                    messages[0]["content"] = (
-                                        origin_prompt
-                                        + ([{"type": "text", "text": generated_token}] if generated_token else [])
-                                        if isinstance(origin_prompt, list)
-                                        else (origin_prompt or "") + generated_token
-                                    )
-                                else:
-                                    req_data["prompt"] = origin_prompt + generated_token
-                                req_data["max_tokens"] = origin_max_tokens - completion_tokens + retry_count
-                                tmp_request_length = len(json.dumps(req_data).encode("utf-8"))
-                                instance_info = await reassign_instances(
-                                    api,
-                                    req_data,
-                                    tmp_request_length,
-                                    instance_info,
-                                    previous_prefiller_kv_released=released_kv,
-                                )
-                                released_kv = False
-                                logger.info(
-                                    "[PD-RECOMPUTE] request goes back to P: request_id=%s->%s, prefiller=%s, "
-                                    "retry_count=%d, generated_chars=%d, %s=%d, max_tokens=%s->%s",
-                                    previous_request_id,
-                                    instance_info.request_id,
-                                    instance_info.prefiller_key,
-                                    retry_count,
-                                    len(generated_token),
-                                    completion_count,
-                                    completion_tokens,
-                                    previous_max_tokens,
-                                    req_data["max_tokens"],
-                                )
+                        # decoding them, so no frame is dropped or leaked.
+                        for frame in frame_parser.feed(chunk):
+                            out_chunk = await _handle_frame(frame)
+                            if retry:
                                 break
-                            if retry_count > 0 and not stream_flag:
-                                if chat_flag:
-                                    choice["message"]["content"] = generated_token
-                                else:
-                                    choice["text"] = generated_token
-                                out_chunk = encode_response_chunk(chunk_json, is_sse)
-                            yield out_chunk
+                            if out_chunk is not None:
+                                yield out_chunk
                         if retry:
                             break
+                    if not retry:
+                        trailing = frame_parser.flush()
+                        if trailing is not None:
+                            out_chunk = await _handle_frame(trailing)
+                            if not retry and out_chunk is not None:
+                                yield out_chunk
+                    if not retry and frame_parser.done:
+                        yield b"data: [DONE]\n\n"
             except asyncio.CancelledError:
                 logger.warning(
                     "Streaming from decoder %s:%s was cancelled; releasing request %s resources",
@@ -1301,9 +1321,13 @@ async def handle_completions_impl(api: str, request: Request):
                     instance_info.request_id,
                 )
             finally:
-                await _finish_instance(runtime, instance_info, release_prefill_kv=not released_kv)
-                released_kv = True
-                request_released = True
+                try:
+                    if gen is not None:
+                        await gen.aclose()
+                finally:
+                    await _finish_instance(runtime, instance_info, release_prefill_kv=not released_kv)
+                    released_kv = True
+                    request_released = True
 
         media_type = "text/event-stream; charset=utf-8" if stream_flag else "application/json"
         return StreamingResponse(generate_stream(), media_type=media_type)
