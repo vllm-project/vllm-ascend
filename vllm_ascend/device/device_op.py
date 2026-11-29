@@ -357,6 +357,13 @@ class BaseDeviceAdaptor:
         if kwargs.get("block_table") is None:
             key = key.contiguous()
             value = value.contiguous()
+        else:
+            kwargs = device_utils.split_fia_tnd_head256_chunked_queries(
+                head_size=head_size,
+                num_heads=num_heads,
+                num_key_value_heads=num_key_value_heads,
+                kwargs=kwargs,
+            )
 
         return torch_npu.npu_fused_infer_attention_score(
             query=query,

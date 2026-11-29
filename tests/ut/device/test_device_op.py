@@ -122,6 +122,139 @@ def test_fia_only_contiguizes_non_pa_inputs(adaptor, block_table_mode, contiguou
     assert ("block_table" in call_kwargs) is (not omit_block_table)
 
 
+@pytest.mark.parametrize("q_len", list(range(9, 16)))
+def test_fia_head256_splits_chunked_queries_9_to_15(q_len):
+    kv_len = 4095 + q_len
+    key = torch.randn(4, 128, 512)
+    value = torch.randn_like(key)
+    block_table = torch.tensor([[10, 11, 12, 13]], dtype=torch.int32)
+    expected = (object(), object())
+
+    with mock.patch(
+        "vllm_ascend.device.device_op.torch_npu.npu_fused_infer_attention_score", return_value=expected
+    ) as mock_fia:
+        result = BaseDeviceAdaptor.npu_fused_infer_attention_score(
+            query=torch.randn(q_len, 16, 256),
+            key=key,
+            value=value,
+            attn_metadata=None,
+            key_cache=None,
+            value_cache=None,
+            current_key=key,
+            current_value=value,
+            num_heads=16,
+            num_key_value_heads=2,
+            head_size=256,
+            scale=256**-0.5,
+            is_prefill_no_cache=False,
+            block_table=block_table,
+            input_layout="TND",
+            actual_seq_lengths=[q_len],
+            actual_seq_lengths_kv=[kv_len],
+            sparse_mode=3,
+        )
+
+    assert result is expected
+    mock_fia.assert_called_once()
+    call_kwargs = mock_fia.call_args.kwargs
+    assert call_kwargs["actual_seq_lengths"] == [8, q_len]
+    assert call_kwargs["actual_seq_lengths_kv"] == [kv_len - (q_len - 8), kv_len]
+    torch.testing.assert_close(call_kwargs["block_table"], block_table[[0, 0]])
+
+
+def test_fia_head256_splits_only_affected_requests_in_mixed_batch():
+    key = torch.randn(4, 128, 512)
+    value = torch.randn_like(key)
+    # Padded block table has extra rows beyond the 4 active requests.
+    block_table = torch.arange(24, dtype=torch.int32).view(6, 4)
+    qlens = [1, 11, 4, 15]
+    cum_q = [1, 12, 16, 31]
+    kvlens = [2048, 4106, 512, 1024]
+
+    with mock.patch(
+        "vllm_ascend.device.device_op.torch_npu.npu_fused_infer_attention_score", return_value=(object(), None)
+    ) as mock_fia:
+        BaseDeviceAdaptor.npu_fused_infer_attention_score(
+            query=torch.randn(sum(qlens), 16, 256),
+            key=key,
+            value=value,
+            attn_metadata=None,
+            key_cache=None,
+            value_cache=None,
+            current_key=key,
+            current_value=value,
+            num_heads=16,
+            num_key_value_heads=2,
+            head_size=256,
+            scale=256**-0.5,
+            is_prefill_no_cache=False,
+            block_table=block_table,
+            input_layout="TND",
+            actual_seq_lengths=cum_q,
+            actual_seq_lengths_kv=kvlens,
+            sparse_mode=3,
+        )
+
+    call_kwargs = mock_fia.call_args.kwargs
+    assert call_kwargs["actual_seq_lengths"] == [1, 9, 12, 16, 24, 31]
+    assert call_kwargs["actual_seq_lengths_kv"] == [2048, 4103, 4106, 512, 1017, 1024]
+    torch.testing.assert_close(call_kwargs["block_table"], block_table[[0, 1, 1, 2, 3, 3]])
+
+
+@pytest.mark.parametrize(
+    ("adaptor", "q_len", "kv_len", "head_size", "num_heads", "num_kv_heads", "sparse_mode"),
+    [
+        (BaseDeviceAdaptor, 1, 4096, 256, 16, 2, 3),
+        (BaseDeviceAdaptor, 5, 4100, 256, 16, 2, 3),
+        (BaseDeviceAdaptor, 8, 4103, 256, 16, 2, 3),
+        (BaseDeviceAdaptor, 16, 4111, 256, 16, 2, 3),
+        (BaseDeviceAdaptor, 11, 1023, 256, 16, 2, 3),
+        (BaseDeviceAdaptor, 11, 4106, 128, 16, 2, 3),
+        (BaseDeviceAdaptor, 11, 4106, 256, 8, 1, 3),
+        (BaseDeviceAdaptor, 11, 4106, 256, 2, 2, 3),
+        (BaseDeviceAdaptor, 11, 4106, 256, 16, 2, 0),
+        (A5DeviceAdaptor, 11, 4106, 256, 16, 2, 3),
+    ],
+)
+def test_fia_head256_split_skips_unaffected_configurations(
+    adaptor, q_len, kv_len, head_size, num_heads, num_kv_heads, sparse_mode
+):
+    key = torch.randn(4, 128, num_kv_heads * head_size)
+    value = torch.randn_like(key)
+    block_table = torch.tensor([[10, 11, 12, 13]], dtype=torch.int32)
+    actual_q = [q_len]
+    actual_kv = [kv_len]
+
+    with mock.patch(
+        "vllm_ascend.device.device_op.torch_npu.npu_fused_infer_attention_score", return_value=(object(), None)
+    ) as mock_fia:
+        adaptor.npu_fused_infer_attention_score(
+            query=torch.randn(q_len, num_heads, head_size),
+            key=key,
+            value=value,
+            attn_metadata=None,
+            key_cache=None,
+            value_cache=None,
+            current_key=key,
+            current_value=value,
+            num_heads=num_heads,
+            num_key_value_heads=num_kv_heads,
+            head_size=head_size,
+            scale=head_size**-0.5,
+            is_prefill_no_cache=False,
+            block_table=block_table,
+            input_layout="TND",
+            actual_seq_lengths=actual_q,
+            actual_seq_lengths_kv=actual_kv,
+            sparse_mode=sparse_mode,
+        )
+
+    call_kwargs = mock_fia.call_args.kwargs
+    assert call_kwargs["actual_seq_lengths"] is actual_q
+    assert call_kwargs["actual_seq_lengths_kv"] is actual_kv
+    assert call_kwargs["block_table"] is block_table
+
+
 def test_reshape_and_cache_makes_scatter_inputs_contiguous():
     key = torch.randn(2, 3, 4).transpose(0, 1)
     value = torch.randn(2, 3, 4).transpose(0, 1)
