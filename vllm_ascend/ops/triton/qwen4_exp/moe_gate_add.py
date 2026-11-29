@@ -30,6 +30,31 @@ def _shared_expert_gate_add_kernel(
     tl.store(output + row * width + col, gated + r, mask=mask)
 
 
+@triton.jit
+def _shared_expert_gate_add_rows_kernel(
+    shared,
+    gate,
+    routed,
+    output,
+    rows: tl.constexpr,
+    width: tl.constexpr,
+    shared_stride: tl.constexpr,
+    gate_stride: tl.constexpr,
+    routed_stride: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    row = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+    col = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask = (row[:, None] < rows) & (col[None, :] < width)
+    s = tl.load(shared + row[:, None] * shared_stride + col[None, :], mask, 0).to(tl.float32)
+    r = tl.load(routed + row[:, None] * routed_stride + col[None, :], mask, 0).to(tl.float32)
+    g = tl.load(gate + row * gate_stride, row < rows, 0).to(tl.float32)
+    scale = tl.sigmoid(g).to(gate.dtype.element_ty).to(tl.float32)
+    gated = (s * scale[:, None]).to(shared.dtype.element_ty).to(tl.float32)
+    tl.store(output + row[:, None] * width + col[None, :], gated + r, mask)
+
+
 def shared_expert_gate_add(shared: torch.Tensor, gate: torch.Tensor, routed: torch.Tensor) -> torch.Tensor:
     """Return sigmoid(gate) * shared + routed, retaining intermediate rounding.
 
@@ -48,6 +73,22 @@ def shared_expert_gate_add(shared: torch.Tensor, gate: torch.Tensor, routed: tor
     output = torch.empty(shared.shape, dtype=shared.dtype, device=shared.device)
     rows, width = shared.shape
     if rows and width:
+        if rows >= 32 and width == 2560:
+            _shared_expert_gate_add_rows_kernel[(triton.cdiv(rows, 8), triton.cdiv(width, 512))](
+                shared,
+                gate,
+                routed,
+                output,
+                rows,
+                width,
+                shared.stride(0),
+                gate.stride(0),
+                routed.stride(0),
+                8,
+                512,
+                enable_fp_fusion=False,
+            )
+            return output
         block = 1024
         _shared_expert_gate_add_kernel[(rows, triton.cdiv(width, block))](
             shared,
