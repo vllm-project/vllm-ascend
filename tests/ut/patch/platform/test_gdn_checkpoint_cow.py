@@ -23,6 +23,34 @@ def test_same_column_requires_a_scoped_cow_plan():
     assert not platform._is_checkpoint_valid(*geometry)
 
 
+@pytest.mark.parametrize("block_size", [640, 1152])
+def test_scheduler_defers_to_native_mid_block_reuse(monkeypatch, block_size):
+    # Both cases hit 1152. #66938 handles the 640 geometry, where the hit
+    # is inside a block, but leaves the 1152 boundary case to Ascend.
+    def native(start, end, position, hash_size, block, alignment):
+        return (end + block - 1) // block - 2 >= start // block
+
+    monkeypatch.setattr(platform, "_original_valid", native)
+    config = SimpleNamespace(use_v2_model_runner=True, kv_transfer_config=None)
+    sched = SimpleNamespace(
+        mamba_has_prefill_checkpoint_blocks=True,
+        mamba_partial_cache_hit=True,
+        vllm_config=config,
+        kv_cache_config=SimpleNamespace(kv_cache_groups=[]),
+        cache_config=SimpleNamespace(block_size=block_size),
+        hash_block_size=128,
+        num_hash_lookahead_tokens=0,
+        mamba_prefill_checkpoint_alignment=64,
+    )
+    req = SimpleNamespace(num_computed_tokens=0, num_prompt_tokens=1800, num_tokens=1800)
+    scope = platform._planned_cow.set({})
+    try:
+        assert platform.should_allow_scheduler_cow(sched, req, 648, 1152, 0) is (block_size == 1152)
+        assert not platform.should_allow_scheduler_cow(sched, req, 640, 1152, 0)
+    finally:
+        platform._planned_cow.reset(scope)
+
+
 def test_checkpoint_exports_only_to_a_new_request_cow_destination(monkeypatch):
     spec = MambaSpec(
         block_size=640,

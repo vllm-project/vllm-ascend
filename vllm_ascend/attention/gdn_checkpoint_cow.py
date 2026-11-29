@@ -13,7 +13,11 @@ from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.kv_cache_interface import get_mamba_prefill_checkpoint_position
 
-from vllm_ascend.gdn_checkpoint_cow import can_reuse_cow_checkpoint, supports_gdn_checkpoint_cow
+from vllm_ascend.gdn_checkpoint_cow import (
+    can_reuse_cow_checkpoint,
+    get_cow_checkpoint_column,
+    supports_gdn_checkpoint_cow,
+)
 
 logger = init_logger(__name__)
 _fresh_cow_rows = ContextVar("ascend_gdn_fresh_cow_rows", default=None)
@@ -41,7 +45,7 @@ def track_gdn_cow_rows(scheduler_output, req_states, cache_groups):
             if start <= 0 or end != req.prompt_len or end != len(req.prefill_token_ids):
                 continue
             if all(
-                (col := (start - 1) // size) == cdiv(end, size) - 2
+                (col := get_cow_checkpoint_column(start, end, size)) is not None
                 and col < len(req.block_ids[group])
                 and req.block_ids[group][col] in destinations
                 for group, size in groups

@@ -169,7 +169,7 @@ def _mamba_block_aligned_split(
                 num_external_computed_tokens,
             )
         if allow_cow and result == num_new_tokens:
-            record_scheduler_cow(self, request, num_new_local_computed_tokens, request.num_prompt_tokens)
+            record_scheduler_cow(request, num_new_local_computed_tokens)
         # A resend must recompute its last input token for logits. When the
         # prompt ends exactly on a state-page boundary, its reusable state is
         # therefore one page earlier. Materialize that checkpoint before the

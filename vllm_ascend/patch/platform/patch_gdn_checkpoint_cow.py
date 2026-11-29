@@ -65,7 +65,7 @@ def _is_checkpoint_valid(
 
 def should_allow_scheduler_cow(sched, request, new_tokens, local_tokens, external_tokens):
     """Check the same fresh-local-prefill contract used during allocation."""
-    return (
+    if not (
         _planned_cow.get() is not None
         and getattr(sched, "mamba_has_prefill_checkpoint_blocks", False)
         and sched.vllm_config.use_v2_model_runner
@@ -79,25 +79,30 @@ def should_allow_scheduler_cow(sched, request, new_tokens, local_tokens, externa
             not isinstance(group.kv_cache_spec, MambaSpec) or supports_gdn_checkpoint_cow(group.kv_cache_spec)
             for group in sched.kv_cache_config.kv_cache_groups
         )
-    )
+    ):
+        return False
 
-
-def record_scheduler_cow(sched, request, start, end):
+    end = request.num_prompt_tokens
     position = get_mamba_prefill_checkpoint_position(
         end,
         sched.hash_block_size,
         False,
         num_hash_lookahead_tokens=sched.num_hash_lookahead_tokens,
     )
-    if can_reuse_cow_checkpoint(
-        start,
+    geometry = (
+        local_tokens,
         end,
         position,
         sched.hash_block_size,
         sched.cache_config.block_size,
         sched.mamba_prefill_checkpoint_alignment,
-    ):
-        _planned_cow.get()[request.request_id] = (start, end)
+    )
+    # Give native #66938 precedence on cores that already allow this checkpoint.
+    return can_reuse_cow_checkpoint(*geometry) and not _original_valid(*geometry)
+
+
+def record_scheduler_cow(request, start):
+    _planned_cow.get()[request.request_id] = (start, request.num_prompt_tokens)
 
 
 _manager = cache_manager.MambaManager
