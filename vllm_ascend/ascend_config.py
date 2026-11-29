@@ -277,6 +277,16 @@ class AscendWarmupConfig:
     enable_early_nz_warmup: bool = False
 
 
+def validate_expert_placement_path(path: Any, field_name: str = "eplb_config.expert_placement_path") -> str:
+    if not isinstance(path, str):
+        raise ValueError(f"{field_name} must point to a .json file.")
+    normalized = path.strip()
+    basename = os.path.basename(normalized)
+    if not normalized or not basename.endswith(".json") or basename == ".json" or os.path.isdir(normalized):
+        raise ValueError(f"{field_name} must point to a .json file.")
+    return normalized
+
+
 @config
 class EplbConfig:
     """Ascend extensions to the upstream EPLB configuration."""
@@ -284,6 +294,7 @@ class EplbConfig:
     # Restricts which batch phase contributes to the upstream EPLB expert-load
     # window; any prefill request marks the batch as prefill.
     load_collection_phase: str = "all"
+    mode: Literal["dynamic", "static"] = "dynamic"
     stair_config: StairConfig = dataclasses.field(default_factory=StairConfig)
     expert_placement_path: str | None = None
 
@@ -292,12 +303,9 @@ class EplbConfig:
         if self.load_collection_phase not in ["all", "prefill", "decode"]:
             raise ValueError('load_collection_phase must be one of ["all", "prefill", "decode"]')
         if self.expert_placement_path is not None:
-            normalized = self.expert_placement_path.strip()
-            basename = os.path.basename(normalized)
-            if not normalized or not basename.endswith(".json") or basename == ".json" or os.path.isdir(normalized):
-                raise ValueError("eplb_config.expert_placement_path must point to a .json file")
-            self.expert_placement_path = normalized
-
+            self.expert_placement_path = validate_expert_placement_path(self.expert_placement_path)
+        elif self.mode == "static":
+            raise ValueError("Static EPLB requires eplb_config.expert_placement_path")
         return self
 
 
