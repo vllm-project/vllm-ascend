@@ -14,10 +14,10 @@
 | `dp4` | TP1 / DP4 | EP4 | 16 | 64 |
 
 两种模式均为 EP4、PP1、PCP1、DCP1，使用同一组四张卡。EP 与 TP/DP 的关系见 [专家并行说明](https://docs.vllm.ai/en/v0.30.0/serving/expert_parallel_deployment/#single-node-deployment)。
-两种模式的 `max-num-batched-tokens` 都设为每引擎 `16384`，上下文上限都是 `136192`，与 [VQ2A8 吞吐测试](vq2a8_batch_throughput_2.md) 一致。表中的 64 是全局活动序列上限，实际 decode batch 取决于调度。
+两种模式的 `max-num-batched-tokens` 都设为每引擎 `8192`，上下文上限都是 `136192`，与 [VQ2A8 吞吐测试](vq2a8_batch_throughput_2.md) 一致。表中的 64 是全局活动序列上限，实际 decode batch 取决于调度。
 
-DP4 每引擎最多 16 条序列，但长输入的 prefill 仍可使用 16K token 预算，因此预算不必随序列数同比缩小。
-本次固定的是每引擎预算：TP4 合计 16384，DP4 合计上限 65536。若另测相同全局预算，DP4 可设为每引擎 4096，两种权重都同步修改并另存结果。
+DP4 每引擎最多 16 条序列，但长输入的 prefill 仍可使用 8K token 预算，因此预算不必随序列数同比缩小。
+本次固定的是每引擎预算：TP4 合计 8192，DP4 合计上限 32768。若另测相同全局预算，DP4 可设为每引擎 2048，两种权重都同步修改并另存结果。
 
 `K=1024 tokens`。前三项关闭前缀缓存（APC）；最后一项开启 APC，并逐个预热 DP rank 的公共前缀。
 
@@ -86,7 +86,7 @@ vllm serve "$MODEL_PATH" \
   --pipeline-parallel-size 1 --prefill-context-parallel-size 1 \
   --decode-context-parallel-size 1 --distributed-executor-backend mp --api-server-count 1 \
   --dtype auto --safetensors-load-strategy prefetch \
-  --max-model-len 136192 --max-num-batched-tokens 16384 \
+  --max-model-len 136192 --max-num-batched-tokens 8192 \
   --max-num-seqs 64 --gpu-memory-utilization 0.9 \
   --enable-chunked-prefill "${CACHE_ARGS[@]}" --block-size 32 \
   --tokenizer-mode deepseek_v4 --reasoning-parser deepseek_v4 \

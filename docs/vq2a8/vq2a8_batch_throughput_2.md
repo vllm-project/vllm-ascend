@@ -10,13 +10,13 @@
 | 参数 | TP4 / DP1 / EP4 | TP1 / DP4 / EP4 |
 | --- | --- | --- |
 | 每引擎活动序列上限 | 64 | 16，合计 64 |
-| 每引擎 token 预算 | 16384 | 16384，合计上限 65536 |
+| 每引擎 token 预算 | 8192 | 8192，合计上限 32768 |
 | 总上下文上限 | 136192 | 136192 |
 | 设备内存预算 | 每卡 0.9 | 每卡 0.9 |
 | KV block size | 32 | 32 |
 
-DP 每引擎序列数较少，不代表 prefill 需要的 token 预算也同比减少。本次统一每引擎 16384；它是每步上限，实际处理量取决于请求和调度。
-若另测与 TP4 相同的全局预算，DP4 可设为每引擎 4096，VQ2A8 和 baseline 都要同步修改并另存结果；本页客户端启动记录校验中的预算也要改为 4096。
+DP 每引擎序列数较少，不代表 prefill 需要的 token 预算也同比减少。本次统一每引擎 8192；它是每步上限，实际处理量取决于请求和调度。
+若另测与 TP4 相同的全局预算，DP4 可设为每引擎 2048，VQ2A8 和 baseline 都要同步修改并另存结果；本页客户端启动记录校验中的预算也要改为 2048。
 
 HTTP 测试统一为以下四项，`K=1024 tokens`：
 
@@ -42,7 +42,7 @@ P0 直接关闭 APC，不再用独立 `cache_salt` 模拟零命中。P90 每轮�
 
 模型需符合[导出规范](vq2_mixed_gs32_export_spec_20261112.md)。只接受自然输入列顺序，旧 `.perm` 张量会被拒绝。
 已有完整 `scale13zero` 副本时无需重复 [scale repack](../../tools/repack_vq2a8_scales.py)；该步骤只清零 routed `out_dim_scale` 的低 13 位，不修改其他权重。
-首次使用新权重先执行 [EP4/B64 验收](vq2a8_npu_ci.md#新-repack-权重四卡验收)。本次长上下文和 16K 调度预算仍需在目标 NPU 验证。
+首次使用新权重先执行 [EP4/B64 验收](vq2a8_npu_ci.md#新-repack-权重四卡验收)。本次长上下文和 8K 调度预算仍需在目标 NPU 验证。
 
 ## 0. 构建标准 ACLNN 算子
 
@@ -72,7 +72,7 @@ python -m tools.profile_vq2a8_decode \
   --devices 0,1,2,3 \
   --batch-size 64 --input-tokens 1024 \
   --warmup-decode-steps 8 --decode-steps 128 --repeats 1 \
-  --max-num-seqs 64 --max-num-batched-tokens 16384 \
+  --max-num-seqs 64 --max-num-batched-tokens 8192 \
   --max-model-len 136192 --memory-fraction 0.9 \
   --output-dir "$PWD/benchmark-results/decode-throughput/$(date +%Y%m%d_%H%M%S)-vq2a8-tp4-b64"
 ```
@@ -133,7 +133,7 @@ python -u tools/serve_vq2a8.py \
   --model "$MODEL" --no-dspark \
   --parallel-mode tp-ep --ep-size 4 \
   --max-model-len 136192 \
-  --max-num-batched-tokens 16384 --max-num-seqs 64 \
+  --max-num-batched-tokens 8192 --max-num-seqs 64 \
   --memory-fraction 0.9 \
   --block-size 32 "${CACHE_ARGS[@]}" \
   --enable-log-stats --enable-prompt-tokens-details \
@@ -211,9 +211,9 @@ NPU 测试以解码后的权重及官方 GMM 对照完整 FFN。按 [NPU 验收�
 | 客户端 `RANKS` | `(0)` | `(0 1 2 3)` |
 | 两端路径、`SERVE_LINK`、客户端 `mode=tp4` 标签 | `tp4` / `8003` | `dp4` / `8005` |
 
-`--ep-size 4`、`--max-num-batched-tokens 16384`、`--max-model-len 136192` 保持不变。
+`--ep-size 4`、`--max-num-batched-tokens 8192`、`--max-model-len 136192` 保持不变。
 DP4 为 TP1/DP4/EP4，每引擎 B16，全局活动序列上限 64；Attention 等普通层按 DP 复制，routed experts 按 EP 分片。
 `GROUP=pc0`、`GROUP=pc90` 仍分别匹配服务的 `CACHE_MODE=off`、`on`，切换缓存开关需要重启服务。
 
 如果另测每引擎 B32/B64，将服务端 `--max-num-seqs` 和客户端启动记录校验中的对应期望值一起修改，再提高 `CONCURRENCIES`，另存结果。
-当前 [DP 整模型验收](vq2a8_npu_ci.md#dp-ep-整模型验收) 的边界是每引擎 B16，更大容量需在目标机验证。保持本页 16K token 预算起步；只提高客户端并发不会扩大服务的活动序列上限。
+当前 [DP 整模型验收](vq2a8_npu_ci.md#dp-ep-整模型验收) 的边界是每引擎 B16，更大容量需在目标机验证。保持本页 8K token 预算起步；只提高客户端并发不会扩大服务的活动序列上限。

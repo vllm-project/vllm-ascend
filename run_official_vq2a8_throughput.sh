@@ -56,7 +56,7 @@ expected = {
     'data_parallel_size': dp,
     'expert_parallel_size': 4,
     'max_num_seqs': 64 // dp,
-    'max_num_batched_tokens': 16384,
+    'max_num_batched_tokens': 8192,
     'max_model_len': 136192,
     'block_size': 32,
     'enable_prefix_caching': group == 'pc90',
