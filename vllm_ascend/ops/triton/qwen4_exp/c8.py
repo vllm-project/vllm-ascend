@@ -14,8 +14,8 @@ from vllm_ascend.models.qwen4_exp.quantization import (
 )
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
 
-QLI_V2_QUERY_HEADS = 64
-_QLI_V2_FUSED_MIN_TOKENS = 4
+QLI_V2_QUERY_HEADS = 32
+QLI_V2_MAX_QUERY_HEADS = 64
 
 
 @triton.jit
@@ -160,62 +160,105 @@ def prepare_qli_metadata_inputs(
 
 
 @triton.jit
-def _pad_qli_query(
-    source_codes,
-    source_scales,
+def _quantize_and_pad_qli_query(
+    query,
     padded_codes,
     padded_scales,
     weights,
     num_tokens,
     rows_per_core,
+    active_tiles,
     HEADS: tl.constexpr,
     DIM: tl.constexpr,
     PADDED_HEADS: tl.constexpr,
+    HEAD_BLOCK: tl.constexpr,
     HEAD_WEIGHT: tl.constexpr,
+    QUANT_MAX: tl.constexpr,
+    SCALE_MIN: tl.constexpr,
 ):
-    heads = tl.arange(0, PADDED_HEADS)
     channels = tl.arange(0, DIM)
+    all_heads = tl.arange(0, PADDED_HEADS)
+    init_weights = tl.where(all_heads < HEADS, HEAD_WEIGHT, 0.0).to(tl.float16)
     for offset in range(rows_per_core):
         token = tl.program_id(0) + offset * tl.num_programs(0)
         if token < num_tokens:
-            active = heads < HEADS
-            source = token * HEADS + tl.minimum(heads, HEADS - 1)
-            codes = tl.load(source_codes + source[:, None] * DIM + channels[None, :], active[:, None], other=0)
-            scales = tl.load(source_scales + source, active, other=1.0)
-            dest = token * PADDED_HEADS + heads
-            tl.store(padded_codes + dest[:, None] * DIM + channels[None, :], codes)
-            tl.store(padded_scales + dest, scales)
-            tl.store(weights + dest, tl.where(active, HEAD_WEIGHT, 0.0))
+            dest_base = token * PADDED_HEADS
+            if HEADS < PADDED_HEADS:
+                tl.store(
+                    padded_codes + (dest_base + all_heads)[:, None] * DIM + channels[None, :],
+                    tl.zeros((PADDED_HEADS, DIM), dtype=tl.int8),
+                )
+                tl.store(
+                    padded_scales + dest_base + all_heads,
+                    tl.full((PADDED_HEADS,), 1.0, dtype=tl.float16),
+                )
+            tl.store(weights + dest_base + all_heads, init_weights)
+            for tile in range(active_tiles):
+                heads = tile * HEAD_BLOCK + tl.arange(0, HEAD_BLOCK)
+                active = heads < HEADS
+                src_rows = token * HEADS + heads
+                values = tl.load(
+                    query + src_rows[:, None] * DIM + channels[None, :],
+                    active[:, None],
+                    other=0.0,
+                ).to(tl.float32)
+                # Keep a 2-D tile so Vector-unit FP32 div_rn matches PyTorch
+                # round-to-nearest-even semantics on halfway values.
+                scale = tl.maximum(tl.div_rn(tl.max(tl.abs(values), axis=1), QUANT_MAX), SCALE_MIN)
+                rounded = tl.extra.cann.libdevice.nearbyint(tl.div_rn(values, scale[:, None]))
+                codes_i8 = tl.minimum(tl.maximum(rounded, -QUANT_MAX), QUANT_MAX).to(tl.int8)
+                dest_rows = dest_base + heads
+                tl.store(
+                    padded_codes + dest_rows[:, None] * DIM + channels[None, :],
+                    codes_i8,
+                    active[:, None],
+                )
+                tl.store(padded_scales + dest_rows, scale.to(tl.float16), active)
+
+
+def qli_padded_query_heads(heads: int) -> int:
+    """Return the smallest A2/A3 QLI v2 head tile (32 or 64) covering ``heads``."""
+    return QLI_V2_QUERY_HEADS if heads <= QLI_V2_QUERY_HEADS else QLI_V2_MAX_QUERY_HEADS
 
 
 def prepare_qli_query(query: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Materialize the dense 64-head INT8 input and FP16 QLI v2 scales and weights."""
+    """Quantize Q and prepare the 32- or 64-head layout consumed by QLI v2."""
     tokens, heads, dim = query.shape
-    codes, scales = quantize_qsa_query(query)
-    shape = (tokens, QLI_V2_QUERY_HEADS)
+    padded_heads = qli_padded_query_heads(heads)
+    shape = (tokens, padded_heads)
     weight = 1.0 / math.sqrt(dim)
-    # A2/A3 QLI v2 requires 64 heads. Inactive heads have zero weight,
-    # so the padding cannot change the score. Keep the exact same FP32
-    # quantizer and convert scales only when writing the FP16 input.
-    if query.device.type == "npu" and tokens >= _QLI_V2_FUSED_MIN_TOKENS:
+    # Inactive heads receive zero weight so padding cannot change scores.
+    if (
+        query.device.type == "npu"
+        and HAS_TRITON
+        and query.dtype == torch.bfloat16
+        and dim == 128
+        and tokens > 0
+        and 0 < heads <= QLI_V2_MAX_QUERY_HEADS
+    ):
         padded_codes = torch.empty((*shape, dim), dtype=torch.int8, device=query.device)
         padded_scales = torch.empty(shape, dtype=torch.float16, device=query.device)
         weights = torch.empty_like(padded_scales)
         cores = min(tokens, get_vectorcore_num())
-        _pad_qli_query[(cores,)](
-            codes,
-            scales,
+        head_block = min(triton.next_power_of_2(max(heads, 2)), 16)
+        _quantize_and_pad_qli_query[(cores,)](
+            query.contiguous(),
             padded_codes,
             padded_scales,
             weights,
             tokens,
             triton.cdiv(tokens, cores),
+            triton.cdiv(heads, head_block),
             HEADS=heads,
             DIM=dim,
-            PADDED_HEADS=QLI_V2_QUERY_HEADS,
+            PADDED_HEADS=padded_heads,
+            HEAD_BLOCK=head_block,
             HEAD_WEIGHT=weight,
+            QUANT_MAX=float(C8_QUANT_MAX),
+            SCALE_MIN=C8_SCALE_MIN,
         )
         return padded_codes, padded_scales, weights
+    codes, scales = quantize_qsa_rows(query)
     padded_codes = torch.zeros((*shape, dim), dtype=torch.int8, device=query.device)
     padded_codes[:, :heads].copy_(codes)
     padded_scales = torch.ones(shape, dtype=torch.float16, device=query.device)
@@ -241,40 +284,218 @@ def _store_c8_rows(
     scale_page_stride,
     scale_token_stride,
     scale_head_stride,
+    num_rows,
     CAPACITY: tl.constexpr,
     PAGE: tl.constexpr,
     HEADS: tl.constexpr,
     DIM: tl.constexpr,
     BLOCK: tl.constexpr,
+    EVEN_DIM: tl.constexpr,
     QUANT_MAX: tl.constexpr,
     SCALE_MIN: tl.constexpr,
     STATIC_V: tl.constexpr,
 ):
-    row = tl.program_id(0)
-    head = tl.program_id(1)
     dim = tl.arange(0, BLOCK)
-    slot = tl.load(slots + row).to(tl.int64)
-    valid = (slot >= 0) & (slot < CAPACITY)
-    # Ascend may validate addresses before evaluating masks, including graph
-    # padding slots. Clamp pointers as well as masking the actual writes.
-    safe_slot = tl.minimum(tl.maximum(slot, 0), CAPACITY - 1)
-    page, token = safe_slot // PAGE, safe_slot % PAGE
-    values = tl.load(rows + row * row_stride + head * head_stride + dim * dim_stride, dim < DIM, other=0).to(tl.float32)
-    if STATIC_V:
-        scale = tl.load(static_scale + head * DIM + dim, dim < DIM, other=1)
-    else:
-        scale = tl.maximum(tl.max(tl.abs(values), 0) / QUANT_MAX, SCALE_MIN)
-    quantized = tl.extra.cann.libdevice.nearbyint(values / scale)
-    quantized = tl.minimum(tl.maximum(quantized, -128 if STATIC_V else -QUANT_MAX), QUANT_MAX).to(tl.int8)
-    tl.store(
-        codes + page * code_page_stride + token * code_token_stride + head * code_head_stride + dim,
-        quantized,
-        valid & (dim < DIM),
+    total = num_rows * HEADS
+    for idx in range(tl.program_id(0), total, tl.num_programs(0)):
+        head = idx % HEADS
+        row = idx // HEADS
+        slot = tl.load(slots + row).to(tl.int64)
+        if (slot >= 0) & (slot < CAPACITY):
+            page = slot // PAGE
+            token = slot % PAGE
+            src_base = row.to(tl.int64) * row_stride + head * head_stride
+            dst_base = page * code_page_stride + token * code_token_stride + head * code_head_stride
+            if EVEN_DIM:
+                values = tl.load(rows + src_base + dim * dim_stride).to(tl.float32)
+                if STATIC_V:
+                    scale = tl.load(static_scale + head * DIM + dim)
+                else:
+                    scale = tl.maximum(tl.max(tl.abs(values), 0) / QUANT_MAX, SCALE_MIN)
+                quantized = tl.extra.cann.libdevice.nearbyint(values / scale)
+                quantized = tl.minimum(tl.maximum(quantized, -128 if STATIC_V else -QUANT_MAX), QUANT_MAX).to(tl.int8)
+                tl.store(codes + dst_base + dim, quantized)
+            else:
+                dmask = dim < DIM
+                values = tl.load(rows + src_base + dim * dim_stride, dmask, other=0).to(tl.float32)
+                if STATIC_V:
+                    scale = tl.load(static_scale + head * DIM + dim, dmask, other=1)
+                else:
+                    scale = tl.maximum(tl.max(tl.abs(values), 0) / QUANT_MAX, SCALE_MIN)
+                quantized = tl.extra.cann.libdevice.nearbyint(values / scale)
+                quantized = tl.minimum(tl.maximum(quantized, -128 if STATIC_V else -QUANT_MAX), QUANT_MAX).to(tl.int8)
+                tl.store(codes + dst_base + dim, quantized, dmask)
+            if not STATIC_V:
+                tl.store(
+                    scales + page * scale_page_stride + token * scale_token_stride + head * scale_head_stride,
+                    scale,
+                )
+
+
+@triton.jit
+def _store_c8_kv_rows(
+    keys,
+    values,
+    slots,
+    key_codes,
+    value_codes,
+    key_scales,
+    v_scale,
+    k_row_stride,
+    k_head_stride,
+    k_dim_stride,
+    v_row_stride,
+    v_head_stride,
+    v_dim_stride,
+    kc_page_stride,
+    kc_token_stride,
+    kc_head_stride,
+    vc_page_stride,
+    vc_token_stride,
+    vc_head_stride,
+    ks_page_stride,
+    ks_token_stride,
+    ks_head_stride,
+    num_rows,
+    CAPACITY: tl.constexpr,
+    PAGE: tl.constexpr,
+    HEADS: tl.constexpr,
+    DIM: tl.constexpr,
+    BLOCK: tl.constexpr,
+    EVEN_DIM: tl.constexpr,
+    QUANT_MAX: tl.constexpr,
+    SCALE_MIN: tl.constexpr,
+):
+    dim = tl.arange(0, BLOCK)
+    dmask = dim < DIM
+    total = num_rows * HEADS
+    if HEADS == 1:
+        vs_cached = tl.load(v_scale + dim) if EVEN_DIM else tl.load(v_scale + dim, dmask, other=1)
+    for idx in range(tl.program_id(0), total, tl.num_programs(0)):
+        head = idx % HEADS
+        row = idx // HEADS
+        slot = tl.load(slots + row).to(tl.int64)
+        if (slot >= 0) & (slot < CAPACITY):
+            page = slot // PAGE
+            token = slot % PAGE
+            k_src = row.to(tl.int64) * k_row_stride + head * k_head_stride
+            v_src = row.to(tl.int64) * v_row_stride + head * v_head_stride
+            kc_dst = page * kc_page_stride + token * kc_token_stride + head * kc_head_stride
+            vc_dst = page * vc_page_stride + token * vc_token_stride + head * vc_head_stride
+            if EVEN_DIM:
+                k_val = tl.load(keys + k_src + dim * k_dim_stride).to(tl.float32)
+                k_sc = tl.maximum(tl.max(tl.abs(k_val), 0) / QUANT_MAX, SCALE_MIN)
+                k_q = tl.extra.cann.libdevice.nearbyint(k_val / k_sc)
+                k_q = tl.minimum(tl.maximum(k_q, -QUANT_MAX), QUANT_MAX).to(tl.int8)
+                tl.store(key_codes + kc_dst + dim, k_q)
+                tl.store(
+                    key_scales + page * ks_page_stride + token * ks_token_stride + head * ks_head_stride,
+                    k_sc,
+                )
+                v_val = tl.load(values + v_src + dim * v_dim_stride).to(tl.float32)
+                vs_row = vs_cached if HEADS == 1 else tl.load(v_scale + head * DIM + dim)
+                v_q = tl.extra.cann.libdevice.nearbyint(v_val / vs_row)
+                v_q = tl.minimum(tl.maximum(v_q, -128), QUANT_MAX).to(tl.int8)
+                tl.store(value_codes + vc_dst + dim, v_q)
+            else:
+                k_val = tl.load(keys + k_src + dim * k_dim_stride, dmask, other=0).to(tl.float32)
+                k_sc = tl.maximum(tl.max(tl.abs(k_val), 0) / QUANT_MAX, SCALE_MIN)
+                k_q = tl.extra.cann.libdevice.nearbyint(k_val / k_sc)
+                k_q = tl.minimum(tl.maximum(k_q, -QUANT_MAX), QUANT_MAX).to(tl.int8)
+                tl.store(key_codes + kc_dst + dim, k_q, dmask)
+                tl.store(
+                    key_scales + page * ks_page_stride + token * ks_token_stride + head * ks_head_stride,
+                    k_sc,
+                )
+                v_val = tl.load(values + v_src + dim * v_dim_stride, dmask, other=0).to(tl.float32)
+                vs_row = vs_cached if HEADS == 1 else tl.load(v_scale + head * DIM + dim, dmask, other=1)
+                v_q = tl.extra.cann.libdevice.nearbyint(v_val / vs_row)
+                v_q = tl.minimum(tl.maximum(v_q, -128), QUANT_MAX).to(tl.int8)
+                tl.store(value_codes + vc_dst + dim, v_q, dmask)
+
+
+def store_qsa_c8_kv_rows(
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    key_scales: torch.Tensor,
+    slots: torch.Tensor,
+    keys: torch.Tensor,
+    values: torch.Tensor,
+    v_scale: torch.Tensor,
+) -> None:
+    """Fuse dynamic INT8 K (with FP32 scale) and static per-channel INT8 V cache writes."""
+    if (
+        key_cache.ndim != 4
+        or value_cache.shape != key_cache.shape
+        or key_cache.dtype != torch.int8
+        or value_cache.dtype != torch.int8
+    ):
+        raise ValueError("QSA C8 K/V store requires matching 4-D INT8 caches")
+    if (
+        key_scales.shape != (key_cache.shape[0], key_cache.shape[2], key_cache.shape[1])
+        or key_scales.dtype != torch.float32
+        or key_scales.device != key_cache.device
+        or not key_scales[0].is_contiguous()
+    ):
+        raise ValueError("QSA C8 K scales must match the physical cache pages and heads")
+    if (
+        keys.ndim != 3
+        or values.shape != keys.shape
+        or keys.shape[1:] != key_cache.shape[2:]
+        or keys.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+        or values.dtype != keys.dtype
+    ):
+        raise ValueError("QSA C8 K/V rows must match cache heads, head dim and floating dtype")
+    if (
+        key_cache.device.type != "npu"
+        or value_cache.device != key_cache.device
+        or keys.device != key_cache.device
+        or values.device != key_cache.device
+        or slots.device != key_cache.device
+    ):
+        raise ValueError("QSA C8 K/V store requires all tensors on the same NPU")
+    if slots.dtype not in (torch.int32, torch.int64):
+        raise ValueError("QSA C8 store requires integer slots")
+    if (
+        v_scale.shape != keys.shape[1:]
+        or v_scale.dtype != torch.float32
+        or v_scale.device != key_cache.device
+        or not v_scale.is_contiguous()
+    ):
+        raise ValueError("QSA V store requires dense FP32 [KV heads,dim] calibrated scales")
+    slots = slots.reshape(-1)
+    updates = min(slots.shape[0], keys.shape[0])
+    if not updates:
+        return
+    scales_view = key_scales.transpose(1, 2)
+    dim = key_cache.shape[-1]
+    block = triton.next_power_of_2(dim)
+    total = updates * keys.shape[1]
+    cores = min(total, get_vectorcore_num())
+    _store_c8_kv_rows[(cores,)](
+        keys,
+        values,
+        slots,
+        key_cache,
+        value_cache,
+        scales_view,
+        v_scale,
+        *keys.stride(),
+        *values.stride(),
+        *key_cache.stride()[:3],
+        *value_cache.stride()[:3],
+        *scales_view.stride(),
+        updates,
+        CAPACITY=key_cache.shape[0] * key_cache.shape[1],
+        PAGE=key_cache.shape[1],
+        HEADS=key_cache.shape[2],
+        DIM=dim,
+        BLOCK=block,
+        EVEN_DIM=dim == block,
+        QUANT_MAX=C8_QUANT_MAX,
+        SCALE_MIN=C8_SCALE_MIN,
+        num_warps=4,
     )
-    if not STATIC_V:
-        tl.store(
-            scales + page * scale_page_stride + token * scale_token_stride + head * scale_head_stride, scale, valid
-        )
 
 
 def store_qsa_c8_rows(
@@ -299,7 +520,7 @@ def store_qsa_c8_rows(
             or key_scales.shape != (cache.shape[0], cache.shape[2], cache.shape[1])
             or key_scales.dtype != torch.float32
             or key_scales.device != cache.device
-            or not key_scales.is_contiguous()
+            or not key_scales[0].is_contiguous()
         ):
             raise ValueError("QSA C8 K scales must match the physical cache pages and heads")
         codes, scales = cache, key_scales.transpose(1, 2)
@@ -326,7 +547,11 @@ def store_qsa_c8_rows(
     updates = min(slots.shape[0], rows.shape[0])
     if not updates:
         return
-    _store_c8_rows[(updates, rows.shape[1])](
+    dim = codes.shape[-1]
+    block = triton.next_power_of_2(dim)
+    total = updates * rows.shape[1]
+    cores = min(total, get_vectorcore_num())
+    _store_c8_rows[(cores,)](
         rows,
         slots,
         codes,
@@ -335,11 +560,13 @@ def store_qsa_c8_rows(
         *rows.stride(),
         *codes.stride()[:3],
         *(scales.stride() if scales is not None else codes.stride()[:3]),
+        updates,
         CAPACITY=codes.shape[0] * codes.shape[1],
         PAGE=codes.shape[1],
         HEADS=codes.shape[2],
-        DIM=codes.shape[-1],
-        BLOCK=triton.next_power_of_2(codes.shape[-1]),
+        DIM=dim,
+        BLOCK=block,
+        EVEN_DIM=dim == block,
         QUANT_MAX=C8_QUANT_MAX,
         SCALE_MIN=C8_SCALE_MIN,
         STATIC_V=v_scale is not None,

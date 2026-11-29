@@ -6,7 +6,7 @@ from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.ops.gbsa import GBSAQuantMode, generic_block_sparse_attention, generic_block_sparse_attention_metadata
 from vllm_ascend.ops.triton.qwen4_exp.c8 import quantize_qsa_query
-from vllm_ascend.ops.triton.qwen4_exp.gbsa import prepare_qsa_gbsa_inputs
+from vllm_ascend.ops.triton.qwen4_exp.gbsa_input_preparation import prepare_qsa_gbsa_inputs
 
 from .attention_dispatch import QSARequestPlan
 from .gbsa import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE
@@ -58,6 +58,7 @@ def qsa_c8_attention(
     *,
     key_scales: torch.Tensor,
     prefill_kv_length: int | None = None,
+    prepared_metadata: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run native INT8 GBSA on paged KV and calibrated scales."""
     if query.ndim != 3 or query.dtype != torch.bfloat16 or output.shape != query.shape or output.dtype != query.dtype:
@@ -71,9 +72,9 @@ def qsa_c8_attention(
         or key_scales.shape != (pages, heads, GBSA_PAGE_SIZE)
         or key_scales.dtype != torch.float32
         or key_scales.device != key_cache.device
-        or not key_scales.is_contiguous()
+        or not key_scales[0].is_contiguous()
     ):
-        raise ValueError("QSA C8 GBSA requires INT8 cache and dense FP32 [pages,heads,128] K scales")
+        raise ValueError("QSA C8 GBSA requires INT8 cache and page-dense FP32 [pages,heads,128] K scales")
     if not heads or query.shape[-1] != dim or query.shape[1] % heads:
         raise ValueError("QSA C8 attention has incompatible query/KV heads")
     if compact_indices.ndim != 2 or not 3 < compact_indices.shape[1] <= 515:
@@ -82,17 +83,19 @@ def qsa_c8_attention(
         raise ValueError("QSA C8 selection/request mapping must match query rows")
     if logical_positions.shape != token_to_req.shape or block_table.ndim != 2 or not block_table.shape[1]:
         raise ValueError("QSA C8 requires row positions and a nonempty page table")
-    if seq_lens.shape != (block_table.shape[0],):
+    if seq_lens.ndim != 1 or not seq_lens.shape[0] or block_table.shape[0] < seq_lens.shape[0]:
         raise ValueError("QSA C8 sequence lengths must match page table requests")
     if v_scale.shape != (heads, query.shape[-1]) or v_scale.dtype != torch.float32 or not v_scale.is_contiguous():
         raise ValueError("QSA native INT8 GBSA requires dense FP32 [KV heads,dim] V scale")
     if p_scale.shape != (1,) or p_scale.dtype != torch.float32 or not p_scale.is_contiguous():
         raise ValueError("QSA native INT8 GBSA requires one FP32 P quantization factor")
-    output.zero_()
     if not query.shape[0]:
+        output.zero_()
         return output
+    requests = seq_lens.shape[0]
+    block_table = block_table[:requests]
     if prefill_kv_length is not None:
-        if block_table.shape[0] != 1:
+        if requests != 1:
             raise ValueError("Grouped QSA C8 prefill requires one request")
         block_table = block_table[:, : cdiv(prefill_kv_length, GBSA_PAGE_SIZE)].contiguous()
     groups, counts, visible, cu_q, row_table = prepare_qsa_gbsa_inputs(
@@ -114,24 +117,26 @@ def qsa_c8_attention(
         mask_mode=1,
         quant_mode=GBSAQuantMode.INT8_QK_DYNAMIC_V_STATIC,
         softmax_precision=0,
-        residual_block_mode=0,
+        residual_block_mode=1,
         is_consistent_topk=False,
     )
     # GBSA follows the scheduler page table for both K/V codes and K scales.
     codes_q, scales_q = quantize_qsa_query(query)
-    metadata = generic_block_sparse_attention_metadata(
-        groups,
-        counts,
-        query.shape[1],
-        heads,
-        query.shape[-1],
-        [1, GBSA_COMPRESS_RATIO],
-        max_seqlen_q=max_seqlen_q,
-        max_seqlen_kv=row_table.shape[1] * GBSA_PAGE_SIZE,
-        cu_seqlens_q=cu_q,
-        seqused_kv=visible,
-        **common,
-    )
+    metadata = prepared_metadata if prefill_kv_length is None else None
+    if metadata is None:
+        metadata = generic_block_sparse_attention_metadata(
+            groups,
+            counts,
+            query.shape[1],
+            heads,
+            query.shape[-1],
+            [1, GBSA_COMPRESS_RATIO],
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_kv=row_table.shape[1] * GBSA_PAGE_SIZE,
+            cu_seqlens_q=cu_q,
+            seqused_kv=visible,
+            **common,
+        )
     result, _ = generic_block_sparse_attention(
         codes_q,
         key_cache,
@@ -151,5 +156,6 @@ def qsa_c8_attention(
         seqused_kv=visible,
         **common,
     )
-    output.copy_(torch.where((counts[0] > 0).view(-1, 1, 1), result, 0))
+    has_visible = visible > 0 if prefill_kv_length is None else counts[0] > 0
+    output.copy_(torch.where(has_visible.view(-1, 1, 1), result, 0))
     return output

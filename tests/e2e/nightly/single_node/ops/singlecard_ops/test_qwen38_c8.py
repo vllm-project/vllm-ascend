@@ -323,6 +323,84 @@ def test_c8_indexer_matches_all_visible_group_set():
         assert (selected[row, groups:512] == -1).all()
 
 
+@pytest.mark.skipif(
+    not get_current_hardware_profile().supports(HardwareCapability.INT8_QLI_V2_REQUEST_BATCHED_DECODE),
+    reason="Requires the A3 request-batched INT8 QLI v2 kernel",
+)
+@torch.inference_mode()
+def test_c8_mtp_indexer_request_batch_matches_singletons_after_replay():
+    # Each physical key row has a unique, exactly representable positive score.
+    # Distinct page orders catch accidental reuse of another request's table.
+    width, pages, page_size = 4, 20, 32
+    query = torch.ones(16, 4, 128, dtype=torch.bfloat16, device="npu")
+    cache = torch.zeros(pages, page_size, 1, 132, dtype=torch.int8, device="npu")
+    key, scales = qsa_c8_indexer_cache_views(cache)
+    key.fill_(1)
+    scales.copy_(torch.arange(1, pages * page_size + 1, device="npu").reshape_as(scales))
+    page_ids = torch.arange(pages, dtype=torch.int32, device="npu")
+    table = torch.stack([page_ids.roll(i * 5) for i in range(4)])
+    lengths = torch.tensor([2300, 2301, 2302, 2303], dtype=torch.int32, device="npu")
+    boundaries = torch.arange(0, 17, width, dtype=torch.int32, device="npu")
+    owners = torch.arange(4, dtype=torch.int32, device="npu").repeat_interleave(width)
+    offsets = torch.arange(width, dtype=torch.int32, device="npu").repeat(4) - width
+    positions = lengths[owners.long()] + offsets
+
+    def run(decode_width, input_query=query):
+        return qsa_select_paged_tokens_quantized(
+            input_query,
+            cache,
+            table,
+            owners,
+            positions,
+            lengths,
+            boundaries,
+            2048,
+            4,
+            decode_width=decode_width,
+        )
+
+    def check(actual):
+        reference = run(0).cpu()
+        actual = actual.cpu()
+        torch.testing.assert_close(actual[:, :512].sort().values, reference[:, :512].sort().values)
+        torch.testing.assert_close(actual[:, 512:], reference[:, 512:])
+        # Check the selected set independently of both QLI schedules.
+        for row, pos in enumerate(positions.tolist()):
+            if pos < 0:
+                assert (actual[row] == -1).all()
+                continue
+            groups = torch.arange((pos + 1) // 4)
+            scores = table[row // width].cpu()[groups // page_size] * page_size + groups % page_size
+            expected = groups[scores.topk(512).indices].int().sort().values
+            torch.testing.assert_close(actual[row, :512].sort().values, expected)
+
+    check(run(width))
+    # Different heads and query rows contribute different scores. Compare 32-head
+    # preparation against explicit 64-head zero-padding on live hardware.
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(114)
+        varied_query = torch.randn(query.shape, dtype=torch.bfloat16).npu()
+        original_key = key.clone()
+        key.copy_(torch.randint(-120, 121, key.shape, dtype=torch.int8))
+        padded_query = torch.nn.functional.pad(varied_query, (0, 0, 0, 60))
+        native = run(width, varied_query).cpu()
+        padded = run(width, padded_query).cpu()
+        torch.testing.assert_close(native[:, :512].sort().values, padded[:, :512].sort().values)
+        torch.testing.assert_close(native[:, 512:], padded[:, 512:])
+        key.copy_(original_key)
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        captured = run(width)
+    # Keep the graph shape but shorten the live batch and change page ownership.
+    boundaries[-1:].copy_(boundaries[-2:-1])
+    lengths.copy_(torch.tensor([2423, 2422, 2421, 0], dtype=torch.int32, device="npu"))
+    positions.copy_(lengths[owners.long()] + offsets)
+    positions[-width:].fill_(-1)
+    table.copy_(table.roll(1, 0))
+    graph.replay()
+    check(captured)
+
+
 @torch.inference_mode()
 def test_c8_static_v_store_channel_scales_and_saturation():
     cache = torch.full((3, 128, 2, 256), 37, dtype=torch.int8, device="npu")
@@ -377,8 +455,11 @@ def test_c8_qli_query_padding_and_graph_replay(tokens, heads):
     def check(outputs):
         codes, scales, weights = outputs
         ref_codes, ref_scales = quantize_qsa_rows(query)
-        assert codes.shape == (tokens, 64, 128) and codes.dtype == torch.int8
-        assert scales.shape == weights.shape == (tokens, 64) and scales.dtype == weights.dtype == torch.float16
+        physical_heads = 32 if heads <= 32 else 64
+        assert codes.shape == (tokens, physical_heads, 128) and codes.dtype == torch.int8
+        assert (
+            scales.shape == weights.shape == (tokens, physical_heads) and scales.dtype == weights.dtype == torch.float16
+        )
         torch.testing.assert_close(codes[:, :heads], ref_codes, rtol=0, atol=0)
         torch.testing.assert_close(scales[:, :heads], ref_scales.half(), rtol=0, atol=0)
         torch.testing.assert_close(weights[:, :heads], torch.full_like(ref_scales.half(), 1 / math.sqrt(128)))
@@ -397,3 +478,82 @@ def test_c8_qli_query_padding_and_graph_replay(tokens, heads):
         graph.replay()
         torch.npu.synchronize()
         check(captured)
+
+
+@torch.inference_mode()
+def test_c8_prefill_ragged_indexer_matches_flattened():
+    if not get_current_hardware_profile().supports(HardwareCapability.INT8_QLI_V2_REQUEST_BATCHED_DECODE):
+        pytest.skip("Request-batched INT8 QLI prefill requires A3")
+    torch.manual_seed(109)
+    q_lens = (256, 128)
+    seq_lens_list = (1024, 513)
+    rows = sum(q_lens)
+    pages = (max(seq_lens_list) + 127) // 128
+    query = torch.randn(rows, 4, 128, dtype=torch.bfloat16, device="npu")
+    cache = torch.zeros(pages + 2, 32, 1, 132, dtype=torch.int8, device="npu")
+    codes, scales = qsa_c8_indexer_cache_views(cache)
+    codes.copy_(torch.randint(-100, 101, codes.shape, dtype=torch.int8, device="npu"))
+    scales.copy_((torch.rand(scales.shape, device="npu") * 0.05 + 0.01).half())
+    base_ids = torch.arange(pages, dtype=torch.int32, device="npu")
+    table = torch.stack([base_ids, base_ids.roll(3)])
+    lengths = torch.tensor(seq_lens_list, dtype=torch.int32, device="npu")
+    boundaries = torch.tensor([0, q_lens[0], rows], dtype=torch.int32, device="npu")
+    owners = torch.cat([torch.full((ql,), i, dtype=torch.int32, device="npu") for i, ql in enumerate(q_lens)])
+    positions = torch.cat(
+        [torch.arange(sl - ql, sl, dtype=torch.int32, device="npu") for ql, sl in zip(q_lens, seq_lens_list)]
+    )
+
+    flat = qsa_select_paged_tokens_quantized(
+        query, cache, table, owners, positions, lengths, boundaries, 2048, 4, decode_width=0
+    )
+    batched = qsa_select_paged_tokens_quantized(
+        query, cache, table, owners, positions, lengths, boundaries, 2048, 4, decode_width=max(q_lens)
+    )
+    for row in (0, 63, q_lens[0] - 1, q_lens[0], rows - 1):
+        torch.testing.assert_close(batched[row, :512].sort().values.cpu(), flat[row, :512].sort().values.cpu())
+        torch.testing.assert_close(batched[row, 512:515].cpu(), flat[row, 512:515].cpu())
+
+
+@pytest.mark.parametrize(("heads", "dim"), [(1, 192), (1, 256), (2, 256)])
+@torch.inference_mode()
+def test_c8_union_page_materialization_and_prepare(heads, dim):
+    from vllm_ascend.ops.triton.qwen4_exp.union_cache import (
+        materialize_int8_union_pages,
+        materialize_prepared_pages,
+        prepare_union_pages,
+    )
+
+    pages, page_size = 4, 128
+    generator = torch.Generator().manual_seed(19)
+    backing = torch.randint(-128, 128, (pages, 2, page_size, heads, dim), generator=generator, dtype=torch.int8).npu()
+    key, value = backing.unbind(dim=1)
+    k_scale = torch.rand(pages, heads, page_size, generator=generator).mul_(0.1).npu()
+    v_scale = torch.rand(heads, dim, generator=generator).mul_(0.1).npu()
+    fresh = torch.randn(4, 2, heads, dim, generator=generator, dtype=torch.bfloat16).npu()
+    current_kv = fresh.unbind(1)
+    selection = torch.tensor([0, 3], device="npu")
+    destinations = torch.tensor([page_size + 19, page_size - 1, 0, -1], dtype=torch.int32, device="npu")
+
+    unified_k, unified_v = materialize_prepared_pages(
+        (key, value, k_scale), current_kv, selection, destinations, v_scale=v_scale
+    )
+    direct_k, direct_v = materialize_int8_union_pages(
+        (key, value, k_scale), current_kv, selection, destinations, v_scale
+    )
+    expected_k = (key[selection].float() * k_scale[selection].transpose(1, 2).unsqueeze(-1)).bfloat16()
+    expected_v = (value[selection].float() * v_scale).bfloat16()
+    valid = destinations[:3].long()
+    expected_k.flatten(0, 1)[valid] = current_kv[0][:3]
+    expected_v.flatten(0, 1)[valid] = current_kv[1][:3]
+    torch.testing.assert_close(unified_k, expected_k, rtol=0, atol=0)
+    torch.testing.assert_close(unified_v, expected_v, rtol=0, atol=0)
+    torch.testing.assert_close(direct_k, expected_k, rtol=0, atol=0)
+    torch.testing.assert_close(direct_v, expected_v, rtol=0, atol=0)
+
+    slots = torch.tensor([-1, 255, 256, 7, 128], device="npu")
+    table = torch.tensor([[1]], dtype=torch.int32, device="npu")
+    lengths = torch.tensor([128], dtype=torch.int32, device="npu")
+    indices = torch.empty((1, 4), dtype=torch.int32, device="npu")
+    sel_pages, sel_dest, _ = prepare_union_pages(2, slots, indices, lengths - 1, lengths, lengths * 0, table, 1)
+    assert sel_pages.tolist() == [1]
+    assert sel_dest.tolist() == [-1, 127, -1, -1, 0]

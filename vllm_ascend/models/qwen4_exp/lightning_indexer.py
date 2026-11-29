@@ -7,7 +7,7 @@
 
 from __future__ import annotations
 
-from typing import Protocol
+from typing import Any, Protocol
 
 import torch
 from vllm.config import CUDAGraphMode
@@ -15,10 +15,15 @@ from vllm.forward_context import get_forward_context, is_forward_context_availab
 from vllm.utils.torch_utils import canonicalize_singleton_dim_strides
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.ops.triton.qwen4_exp.c8 import QLI_V2_QUERY_HEADS, prepare_qli_metadata_inputs, prepare_qli_query
+from vllm_ascend.ops.triton.qwen4_exp.c8 import (
+    QLI_V2_MAX_QUERY_HEADS,
+    prepare_qli_metadata_inputs,
+    prepare_qli_query,
+)
 from vllm_ascend.ops.triton.qwen4_exp.lightning_v2_prepare import prepare_qsa_lightning_v2_inputs
 from vllm_ascend.ops.triton.qwen4_exp.qsa import pack_qsa_group_indices_npu
 
+from .input_adapter import _tensor_storage_signature
 from .quantization import qsa_c8_indexer_cache_views
 
 _HEAD_DIM = 128
@@ -151,12 +156,30 @@ def _validate_request_boundaries(
     sequence_lengths: torch.Tensor,
 ) -> None:
     """Validate structural request metadata without synchronizing the NPU."""
+    if sequence_lengths.ndim != 1 or not sequence_lengths.shape[0]:
+        raise ValueError("QSA sequence_lengths must be a nonempty one-dimensional tensor")
     if query_start_loc.ndim != 1:
         raise ValueError("QSA query_start_loc must be one-dimensional")
-    if query_start_loc.shape[0] != sequence_lengths.shape[0] + 1:
+    if query_start_loc.shape[0] < sequence_lengths.shape[0] + 1:
         raise ValueError("QSA query_start_loc must have one boundary per request")
     if token_to_req.shape != (query.shape[0],):
         raise ValueError("QSA request mapping must match query rows")
+
+
+def request_batched_decode_width(metadata: QSAIndexerMetadataProtocol, rows: int) -> int:
+    """Return max_seqlen_q for A3 request-batched INT8 QLI (mask_mode=3), or 0 to flatten."""
+    if (
+        not (0 < rows <= metadata.num_actual_tokens)
+        or getattr(metadata, "pcp_context", None) is not None
+        or not get_current_hardware_profile().supports(HardwareCapability.INT8_QLI_V2_REQUEST_BATCHED_DECODE)
+    ):
+        return 0
+    if getattr(metadata, "num_prefills", None) == 0:
+        width = int(getattr(metadata, "decode_query_len", 0) or 0)
+        if width >= 1:
+            return width
+    max_query_len = int(getattr(metadata, "max_query_len", 0) or 0)
+    return min(max_query_len, rows) if max_query_len >= 1 else 0
 
 
 def _prepare_quantized_indexer_metadata(
@@ -167,40 +190,81 @@ def _prepare_quantized_indexer_metadata(
     group_topk: int,
     compress_ratio: int,
     max_seqlen_k: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    query_start_loc: torch.Tensor,
+    decode_width: int,
+    num_heads_q: int,
+    *,
+    prepared_metadata: torch.Tensor | None = None,
+) -> tuple[dict[str, Any], torch.Tensor, torch.Tensor]:
+    requests = sequence_lengths.shape[0]
+    request_table = block_table[:requests]
+    boundaries = query_start_loc[: requests + 1]
+    rows = query_positions.shape[0]
+    if decode_width and prepared_metadata is not None:
+        common = dict(
+            cu_seqlens_q=boundaries.clamp_max(rows),
+            seqused_k=sequence_lengths.floor_divide(compress_ratio),
+            cmp_residual_k=sequence_lengths.remainder(compress_ratio),
+            mask_mode=3,
+            cmp_ratio=compress_ratio,
+            quant_mode=2,
+            layout_q="TND",
+            layout_k="PA_BBND",
+        )
+        return common, request_table, prepared_metadata
+
     cache = None
-    cache_key = (block_table, token_to_req, query_positions, sequence_lengths, group_topk, compress_ratio, max_seqlen_k)
+    cache_key = (
+        _tensor_storage_signature(request_table),
+        _tensor_storage_signature(token_to_req),
+        _tensor_storage_signature(query_positions),
+        _tensor_storage_signature(sequence_lengths),
+        _tensor_storage_signature(boundaries),
+        decode_width,
+        num_heads_q,
+        group_topk,
+        compress_ratio,
+        max_seqlen_k,
+    )
     context = get_forward_context() if is_forward_context_available() else None
     if context is not None and context.cudagraph_runtime_mode != CUDAGraphMode.PIECEWISE:
         # The scheduler keeps these tensors unchanged during a forward.
-        # Tensor identity distinguishes cache groups, and each MTP substep
-        # gets its own context. PIECEWISE capture can split producers from
-        # consumers, so metadata stays local in that mode.
+        # Storage signatures distinguish cache groups without comparing NPU
+        # tensor elements on the host, and each MTP substep gets its own
+        # context. PIECEWISE capture can split producers from consumers, so
+        # metadata stays local in that mode.
         cache = context.additional_kwargs.setdefault(_QLI_METADATA_CACHE_KEY, {})
         cached = cache.get(cache_key)
         if cached is not None:
             return cached
-    rows = query_positions.shape[0]
-    cu_query, visible_groups, row_table = prepare_qli_metadata_inputs(
-        block_table, token_to_req, query_positions, sequence_lengths, compress_ratio
-    )
+    if decode_width:
+        # QLI reconstructs the uncompressed length from the group count and
+        # residual, then applies the causal boundary separately for each Q row.
+        common = dict(
+            cu_seqlens_q=boundaries.clamp_max(rows),
+            seqused_k=sequence_lengths.floor_divide(compress_ratio),
+            cmp_residual_k=sequence_lengths.remainder(compress_ratio),
+            mask_mode=3,
+            cmp_ratio=compress_ratio,
+        )
+        page_table = request_table
+    else:
+        cu_query, visible_groups, page_table = prepare_qli_metadata_inputs(
+            request_table, token_to_req, query_positions, sequence_lengths, compress_ratio
+        )
+        common = dict(cu_seqlens_q=cu_query, seqused_k=visible_groups, mask_mode=0, cmp_ratio=1)
+    common.update(quant_mode=2, layout_q="TND", layout_k="PA_BBND")
     metadata = torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(
-        num_heads_q=QLI_V2_QUERY_HEADS,
+        num_heads_q=num_heads_q,
         num_heads_k=1,
         head_dim=_HEAD_DIM,
         topk=group_topk,
-        batch_size=rows,
-        max_seqlen_q=1,
+        batch_size=page_table.shape[0],
+        max_seqlen_q=decode_width or 1,
         max_seqlen_k=max_seqlen_k,
-        quant_mode=2,
-        cu_seqlens_q=cu_query,
-        seqused_k=visible_groups,
-        layout_q="TND",
-        layout_k="PA_BBND",
-        mask_mode=0,
-        cmp_ratio=1,
+        **common,
     )
-    inputs = cu_query, visible_groups, row_table, metadata
+    inputs = common, page_table, metadata
     if cache is not None:
         cache[cache_key] = inputs
     return inputs
@@ -217,14 +281,21 @@ def qsa_select_paged_tokens_quantized(
     token_topk: int,
     compress_ratio: int,
     out: torch.Tensor | None = None,
+    *,
+    decode_width: int = 0,
+    prepared_metadata: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """INT8 QLI-v2 with explicit per-row visibility in compressed-key units."""
+    """INT8 QLI-v2 with request-batched decode or explicit per-row visibility."""
     _validate_request_boundaries(query, query_start_loc, token_to_req, sequence_lengths)
     if query.ndim != 3 or query.dtype != torch.bfloat16 or query.shape[-1] != _HEAD_DIM:
         raise ValueError("QSA INT8 indexer requires BF16 queries with width 128")
-    if not 0 < query.shape[1] <= QLI_V2_QUERY_HEADS or token_topk != _TOKEN_TOPK or compress_ratio != _COMPRESS_RATIO:
+    if (
+        not 0 < query.shape[1] <= QLI_V2_MAX_QUERY_HEADS
+        or token_topk != _TOKEN_TOPK
+        or compress_ratio != _COMPRESS_RATIO
+    ):
         raise ValueError("QSA INT8 indexer requires 1..64 heads, topk=2048 and ratio=4")
-    if block_table.ndim != 2 or not block_table.shape[1] or sequence_lengths.shape != (block_table.shape[0],):
+    if block_table.ndim != 2 or not block_table.shape[1] or block_table.shape[0] < sequence_lengths.shape[0]:
         raise ValueError("QSA INT8 indexer requires request page tables and sequence lengths")
     if query_positions.shape != (query.shape[0],):
         raise ValueError("QSA INT8 indexer positions must match query rows")
@@ -240,11 +311,9 @@ def qsa_select_paged_tokens_quantized(
     out.fill_(-1)
     if not rows:
         return out
-    padded_query, padded_scales, weights = prepare_qli_query(query)
-    # Preserve explicit causal visibility in compressed-key units. The
-    # per-row lengths, page table and CANN metadata are shared across layers.
+    query_codes, query_scales, weights = prepare_qli_query(query)
     group_topk = token_topk // compress_ratio
-    cu_query, visible_groups, row_table, metadata = _prepare_quantized_indexer_metadata(
+    common, page_table, metadata = _prepare_quantized_indexer_metadata(
         block_table,
         token_to_req,
         query_positions,
@@ -252,24 +321,19 @@ def qsa_select_paged_tokens_quantized(
         group_topk,
         compress_ratio,
         block_table.shape[1] * key.shape[1],
-    )
-    common = dict(
-        quant_mode=2,
-        cu_seqlens_q=cu_query,
-        seqused_k=visible_groups,
-        layout_q="TND",
-        layout_k="PA_BBND",
-        mask_mode=0,
-        cmp_ratio=1,
+        query_start_loc,
+        decode_width,
+        query_codes.shape[1],
+        prepared_metadata=prepared_metadata,
     )
     groups, _ = torch.ops._C_ascend.npu_quant_lightning_indexer_v2(
-        query=padded_query,
+        query=query_codes,
         key=key,
         weights=weights,
-        query_dequant_scale=padded_scales,
+        query_dequant_scale=query_scales,
         key_dequant_scale=key_scales,
         topk=group_topk,
-        block_table=row_table,
+        block_table=page_table,
         metadata=metadata,
         return_value=0,
         **common,

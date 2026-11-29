@@ -1,0 +1,6 @@
+pr: 23497
+entries:
+  - category: bugfix
+    text: Qwen3.8 on Ascend refreshes ModelSlim C8 metadata for MTP draft layers, aligns 128-token C8 subpage strides, and transfers C8 K scales during disaggregated serving with Mooncake.
+  - category: performance
+    text: Qwen3.8 C8 decode on A3 reuses persistent GBSA and indexer schedules outside ACLGraph capture, shares request page tables across decode and MTP tokens, and fuses 32-head INT8 indexer query preparation.

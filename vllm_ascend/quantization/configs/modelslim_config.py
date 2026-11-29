@@ -1099,9 +1099,14 @@ class AscendModelSlimConfig(QuantizationConfig):
         """
         from vllm_ascend.quantization.utils import get_model_file
 
+        qwen_qsa = getattr(hf_config, "model_type", None) in ("qwen4_exp", "qwen4_exp_text", "qwen4_exp_mtp")
+        if qwen_qsa:
+            self.model_type = hf_config.model_type
         # If quant_description is already populated (e.g. from from_config()),
-        # there is nothing to do.
+        # only the model-specific FA routing may need refreshing.
         if self.quant_description:
+            if qwen_qsa:
+                self._add_kvcache_quant_metadata()
             return
 
         # Try to get the config file (local or remote)

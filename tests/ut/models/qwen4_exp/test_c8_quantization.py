@@ -12,7 +12,6 @@ from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
 from tests.ut.models.test_qwen4_exp_cache_config import _groups
 from vllm_ascend.models.qwen4_exp import qsa
 from vllm_ascend.models.qwen4_exp.cache_config import (
-    QSA_K_SCALE_REGION,
     build_qwen4_kv_cache_layout,
     make_qsa_c8_kernel_page_cache,
 )
@@ -120,11 +119,11 @@ def test_mixed_c8_bf16_layout_has_bounded_padding_and_disjoint_views():
         num_blocks=3,
         storage_offset=region.offset,
         block_stride=region.block_stride,
-        scale_offset=layout.region(QSA_K_SCALE_REGION).offset,
     )
     assert k.shape == v.shape == (6, 128, 1, 64)
     assert k.stride(0) == region.block_stride // 2
-    assert scales.shape == (6, 1, 128) and scales.is_contiguous()
+    assert scales.shape == (6, 1, 128) and scales[0].is_contiguous() and not scales.is_contiguous()
+    assert scales.stride(0) == region.block_stride // 2 // 4
     k.fill_(3)
     scales.fill_(0.5)
     assert (v == 37).all()
@@ -148,7 +147,14 @@ def test_c8_dispatch_bypasses_bf16_fia(monkeypatch):
     callback = Mock(return_value=output[:2])
     monkeypatch.setattr(qsa, "qsa_c8_attention", callback)
     monkeypatch.setattr(qsa, "dispatch_qsa_attention", Mock(side_effect=AssertionError("BF16 FIA used")))
-    metadata = SimpleNamespace(num_actual_tokens=2, block_table=torch.tensor([[0]]), qsa_request_plan=None)
+    prepared = torch.tensor([7], dtype=torch.int32)
+    metadata = SimpleNamespace(
+        num_actual_tokens=2,
+        block_table=torch.tensor([[0]]),
+        qsa_request_plan=None,
+        qsa_c8_gbsa_metadata=prepared,
+        qsa_c8_gbsa_rows=2,
+    )
     impl._dispatch_qsa(
         layer,
         output,
@@ -162,6 +168,7 @@ def test_c8_dispatch_bypasses_bf16_fia(monkeypatch):
     assert callback.call_count == 1
     assert callback.call_args.args[3].shape == (2, 515)
     assert callback.call_args.kwargs["key_scales"] is scales
+    assert callback.call_args.kwargs["prepared_metadata"] is prepared
     assert not output[2].any()
 
 
@@ -243,7 +250,7 @@ def test_c8_runner_allocation_binding_and_pool_budget(monkeypatch, all_c8, manag
         if is_c8:
             scales = caches[name][2]
             assert scales.shape == (k.shape[0], 1, 128)
-            assert scales.dtype == torch.float32 and scales.is_contiguous()
+            assert scales.dtype == torch.float32 and scales[0].is_contiguous() and not scales.is_contiguous()
             scales.fill_(0.25)
             k.fill_(7)
             v.fill_(9)
@@ -300,6 +307,16 @@ def test_c8_owner_constructor_disables_direct_bf16_cache_prepare(monkeypatch):
         vllm_config=vllm_config, quant_config=config, prefix="mtp.layers.48.self_attn"
     )
     assert not draft.c8_enabled and draft.use_fused_qsa_prepare
+
+    config.quant_description["mtp.layers.48.self_attn.quant_type"] = "QK_INT8_DYNAMIC_V_INT8_PER_CHANNEL"
+    draft_channel = qsa.AscendQwen4ExpQSAAttention(
+        vllm_config=vllm_config, quant_config=config, prefix="mtp.layers.48.self_attn"
+    )
+    draft_channel.fa_v.scale.weight_loader(
+        draft_channel.fa_v.scale, torch.arange(1, 129, dtype=torch.float32).unsqueeze(1)
+    )
+    assert draft_channel.c8_enabled and not draft_channel.use_fused_qsa_prepare
+    torch.testing.assert_close(draft_channel.fa_v.scale, torch.arange(1, 129, dtype=torch.float32).unsqueeze(0))
 
 
 def test_bf16_qsa_keeps_upstream_pcp_cache_registration(monkeypatch):
@@ -455,7 +472,9 @@ def test_static_v_tp_shards_and_replica_groups(total_heads, tp_size):
         module.process_weights_after_loading()
         local = max(1, total_heads // tp_size)
         start = (rank // max(1, tp_size // total_heads)) * local
-        torch.testing.assert_close(module.scale, values.reshape(total_heads, 4)[start : start + local])
+        expected = values.reshape(total_heads, 4)[start : start + local]
+        torch.testing.assert_close(module.scale, expected)
+        assert module.scale.is_contiguous()
         assert module.scale.dtype == torch.float32
 
 
@@ -499,10 +518,11 @@ def test_modelslim_static_v_mapper_and_actual_auto_loader():
     model.quant_config = config
     model.add_module("self_attn", torch.nn.Module())
     model.self_attn.add_module("fa_v", QSAStaticVParameters(2, 4, 4, 3))
+    values = torch.arange(1, 9, dtype=torch.float32).reshape(-1, 1)
     loaded = AutoWeightsLoader(model).load_weights(
         [
-            ("self_attn.fa_v.scale", torch.arange(1, 9, dtype=torch.float32).reshape(8, 1)),
-            ("self_attn.fa_v.offset", torch.zeros(8, 1, dtype=torch.int8)),
+            ("self_attn.fa_v.scale", values),
+            ("self_attn.fa_v.offset", torch.zeros_like(values, dtype=torch.int8)),
         ]
     )
     assert loaded == {"self_attn.fa_v.scale", "self_attn.fa_v.offset"}

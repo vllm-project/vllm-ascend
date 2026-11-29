@@ -37,7 +37,6 @@ from vllm_ascend.core.kv_cache_interface import (
 from vllm_ascend.models.qwen4_exp.quantization import C8_SCALE_BYTES, QSAC8Spec
 
 QSA_MAIN: Final = "qsa_main"
-QSA_K_SCALE_REGION: Final = "qsa_k_scales"
 QSA_RAW: Final = "qsa_raw"
 QSA_COMPRESSED: Final = "qsa_compressed"
 GDN: Final = "gdn"
@@ -295,6 +294,13 @@ def build_qwen4_kv_cache_layout(
             if not isinstance(spec, QSAC8Spec)
         ),
         *(16 * (spec.block_size // 128) for _, spec in role_members[QSA_MAIN]),
+        # GBSA requires the INT8 stride of each 128-token subpage to
+        # be a multiple of the K/V row width, in bytes.
+        *(
+            (spec.block_size // 128) * spec.num_kv_heads * spec.head_size
+            for _, spec in role_members[QSA_MAIN]
+            if isinstance(spec, QSAC8Spec)
+        ),
     )
     state_stride = round_up(max(conv_bytes + max_ssm_bytes, *(k + v for k, v in main_pages)), subpage_alignment)
     regions = [
@@ -310,19 +316,6 @@ def build_qwen4_kv_cache_layout(
         cursor = round_up(cursor, alignment)
         regions.append(SlabRegion(name, cursor, page_size, num_blocks))
         cursor += page_size * num_blocks
-    scale_page_bytes = max(
-        (
-            spec.block_size * spec.num_kv_heads * C8_SCALE_BYTES
-            for _, spec in role_members[QSA_MAIN]
-            if isinstance(spec, QSAC8Spec)
-        ),
-        default=0,
-    )
-    if scale_page_bytes:
-        cursor = round_up(cursor, alignment)
-        scale_region = SlabRegion(QSA_K_SCALE_REGION, cursor, scale_page_bytes, num_blocks)
-        regions.append(scale_region)
-        cursor = scale_region.end
     slot_backing_size = round_up(cursor, alignment)
 
     # PP can expose QSA owners from only one stage while one state group
@@ -456,17 +449,18 @@ def make_qsa_c8_kernel_page_cache(
     num_blocks: int,
     storage_offset: int,
     block_stride: int,
-    scale_offset: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Keep MRV2's virtual page IDs, allowing gaps beside BF16/GDN owners."""
+    """Keep MRV2's virtual page IDs, packing K, V and K scales into each 128-token page."""
     kernel_pages = spec.block_size // 128
     if not kernel_pages or spec.block_size % 128 or block_stride % kernel_pages:
         raise ValueError("QSA C8 manager pages must split into whole 128-token pages")
     page_stride = block_stride // kernel_pages
     width = spec.head_size
-    key_bytes = 128 * spec.num_kv_heads * width
-    if page_stride < 2 * key_bytes:
-        raise ValueError("QSA C8 page stride must fit both K and V codes")
+    row_bytes = spec.num_kv_heads * width
+    key_bytes = 128 * row_bytes
+    scale_bytes = 128 * spec.num_kv_heads * C8_SCALE_BYTES
+    if page_stride < 2 * key_bytes + scale_bytes or page_stride % row_bytes or page_stride % C8_SCALE_BYTES:
+        raise ValueError("QSA C8 page stride must fit K, V and FP32 K scales and align to K/V row and FP32 widths")
     key, value = (
         make_slab_view(
             backing,
@@ -478,13 +472,15 @@ def make_qsa_c8_kernel_page_cache(
         )
         for offset in (0, key_bytes)
     )
-    # GBSA indexes K scales by physical page ID without an arbitrary stride.
+    # Pack FP32 K scales right after K and V in each 128-token page using a
+    # non-contiguous dim-0 page stride (supported by CANN 9.3.T5+ GBSA).
     key_scales = make_slab_view(
         backing,
         dtype=torch.float32,
         num_blocks=num_blocks * kernel_pages,
         item_shape=(spec.num_kv_heads, 128),
-        storage_offset=scale_offset,
+        storage_offset=storage_offset + 2 * key_bytes,
+        block_stride=page_stride,
     )
     return key, value, key_scales
 

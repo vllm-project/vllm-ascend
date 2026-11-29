@@ -23,12 +23,16 @@ def cpu_gbsa(query, keys, values, indices, counts, block_shape, **kwargs):
     for row in range(query.shape[0]):
         for head in range(query.shape[1]):
             kv_head = head // (query.shape[1] // keys.shape[2])
+            seq_len = int(kwargs["seqused_kv"][row])
             logical = [
                 group * 4 + offset
                 for group in indices[kv_head, row, : int(counts[kv_head, row])].tolist()
                 for offset in range(4)
-                if group * 4 + offset < int(kwargs["seqused_kv"][row])
+                if group * 4 + offset < seq_len
             ]
+            if kwargs.get("residual_block_mode", 0) == 1 and seq_len % 4:
+                tail_start = (seq_len // 4) * 4
+                logical.extend(t for t in range(tail_start, seq_len) if t not in logical)
             if logical:
                 token = torch.tensor(logical)
                 page = kwargs["block_table"][row, token // 128].long()
@@ -86,7 +90,7 @@ def test_c8_grouped_prefill_uses_request_bounds_and_preserves_sparse_rows(monkey
         assert kwargs["cu_seqlens_q"].tolist() == [0, rows] and kwargs["seqused_kv"] is seq_lens
         assert captured == [(indices, counts)]
         assert indices[0, 0, :2].tolist() == [0, 32] and counts[0, 0] == 2
-        assert indices[0, -1].tolist() == [0, 32, 128, 255] and counts[0, -1] == 4
+        assert indices[0, -1, :3].tolist() == [0, 32, 128] and counts[0, -1] == 3
         return torch.ones_like(q, dtype=torch.bfloat16), torch.empty(0)
 
     monkeypatch.setattr(c8_attention, "generic_block_sparse_attention_metadata", metadata)
@@ -139,10 +143,12 @@ def test_c8_sparse_attention_matches_dense_quantized_reference(monkeypatch, tail
     requests = torch.arange(row_count, dtype=torch.int32) % 2
     positions = torch.full((row_count,), 259 + tail, dtype=torch.int32)
     lengths = torch.tensor([260 + tail, 260 + tail], dtype=torch.int32)
-    compact = torch.tensor([[32, -1, 0, 64, -1, -1, -1]], dtype=torch.int32).expand(row_count, -1).clone()
+    tail_cols = [260 + i if i < tail else -1 for i in range(3)]
+    compact = torch.tensor([[32, -1, 0, 64, *tail_cols]], dtype=torch.int32).expand(row_count, -1).clone()
     # Last row may be an empty causal padding row.
     if row_count > 1:
         positions[-1] = -1
+        compact[-1, -3:] = -1
     output = torch.empty_like(query)
     c8_attention.qsa_c8_attention(
         query,
@@ -187,7 +193,7 @@ def test_quantized_indexer_metadata_lifetime(monkeypatch, mode, reuse):
     calls = []
 
     def build_metadata(**kwargs):
-        calls.append(kwargs["seqused_k"].tolist())
+        calls.append((kwargs["num_heads_q"], kwargs["seqused_k"].tolist()))
         return torch.empty(0)
 
     monkeypatch.setattr(torch.ops._C_ascend, "npu_quant_lightning_indexer_v2_metadata", build_metadata, raising=False)
@@ -196,9 +202,11 @@ def test_quantized_indexer_metadata_lifetime(monkeypatch, mode, reuse):
     requests = torch.tensor([0, 0])
     lengths = torch.tensor([8])
 
-    def prepare(page_table=table):
+    boundaries = torch.tensor([0, 2], dtype=torch.int32)
+
+    def prepare(page_table=table, heads=32):
         return lightning_indexer._prepare_quantized_indexer_metadata(
-            page_table, requests, positions, lengths, 512, 4, 256
+            page_table, requests, positions, lengths, 512, 4, 256, boundaries, 0, heads
         )
 
     def new_context():
@@ -209,10 +217,11 @@ def test_quantized_indexer_metadata_lifetime(monkeypatch, mode, reuse):
     with new_context():
         first = prepare()
         assert (prepare() is first) == reuse
+        assert prepare(heads=64) is not first
         other_table = torch.tensor([[2, 3]], dtype=torch.int32)
         other = prepare(other_table)
         assert other is not first
-        torch.testing.assert_close(other[2], other_table.expand(2, -1))
+        torch.testing.assert_close(other[1], other_table.expand(2, -1))
         assert (prepare(other_table) is other) == reuse
     positions.copy_(torch.tensor([0, 3]))
     table.copy_(torch.tensor([[4, 5]]))
@@ -220,9 +229,161 @@ def test_quantized_indexer_metadata_lifetime(monkeypatch, mode, reuse):
         second = prepare()
         assert (prepare() is second) == reuse
     assert first is not second
-    torch.testing.assert_close(second[2], table.expand(2, -1))
+    torch.testing.assert_close(second[1], table.expand(2, -1))
     calls_per_input = 1 if reuse else 2
-    assert calls == [[1, 2]] * 2 * calls_per_input + [[0, 1]] * calls_per_input
+    expected = [(32, [1, 2])] * calls_per_input
+    assert calls == expected + [(64, [1, 2])] + expected + [(32, [0, 1])] * calls_per_input
+
+
+def test_quantized_indexer_metadata_cache_key_handles_hash_collision(monkeypatch):
+    monkeypatch.setattr(
+        torch.ops._C_ascend,
+        "npu_quant_lightning_indexer_v2_metadata",
+        lambda **kwargs: torch.empty(0),
+        raising=False,
+    )
+    table_a = torch.tensor([[7, 9], [1, 3]], dtype=torch.int32)
+    table_b = torch.tensor([[2, 4], [6, 8]], dtype=torch.int32)
+    positions = torch.tensor([3, 7])
+    requests = torch.tensor([0, 1])
+    lengths = torch.tensor([8, 8])
+    boundaries = torch.tensor([0, 1, 2], dtype=torch.int32)
+
+    class _CollidingKey(tuple):
+        def __hash__(self):
+            return 17
+
+    ctx = SimpleNamespace(cudagraph_runtime_mode=CUDAGraphMode.FULL, additional_kwargs={})
+    with override_forward_context(ctx):
+        first = lightning_indexer._prepare_quantized_indexer_metadata(
+            table_a, requests, positions, lengths, 512, 4, 256, boundaries, 0, 32
+        )
+        cache = ctx.additional_kwargs[lightning_indexer._QLI_METADATA_CACHE_KEY]
+        only_key, only_val = next(iter(cache.items()))
+        cache.clear()
+        cache[_CollidingKey(only_key)] = only_val
+        # Even if two multi-element tensor keys collide in hash, equality comparison
+        # must compare storage signatures instead of raising a multi-element Tensor bool error.
+        second_key_probe = _CollidingKey(
+            (
+                lightning_indexer._tensor_storage_signature(table_b),
+                *only_key[1:],
+            )
+        )
+        assert second_key_probe not in cache
+        assert _CollidingKey(only_key) in cache
+        assert first is only_val
+
+
+@pytest.mark.parametrize(
+    "supported,prefills,width,max_query_len,pcp,rows,expected",
+    [
+        (True, 0, 4, 4, False, 32, 4),
+        (True, 0, 1, 1, False, 32, 1),
+        (True, 0, 4, 4, False, 24, 4),
+        (True, 1, 4, 0, False, 32, 0),
+        (True, 1, 0, 8192, False, 8192, 8192),
+        (True, 2, 0, 5120, False, 4096, 4096),
+        (True, 1, 0, 8192, True, 8192, 0),
+        (True, 0, 0, 0, False, 32, 0),
+        (True, 0, 4, 4, False, 33, 0),
+        (True, 0, 4, 4, False, 0, 0),
+        (False, 0, 4, 4, False, 32, 0),
+        (False, 1, 0, 8192, False, 8192, 0),
+    ],
+)
+def test_request_batched_decode_dispatch(monkeypatch, supported, prefills, width, max_query_len, pcp, rows, expected):
+    profile = SimpleNamespace(supports=lambda cap: supported)
+    monkeypatch.setattr(lightning_indexer, "get_current_hardware_profile", lambda: profile)
+    meta = SimpleNamespace(
+        num_prefills=prefills,
+        decode_query_len=width,
+        max_query_len=max_query_len,
+        pcp_context=object() if pcp else None,
+        num_actual_tokens=max(rows, 32) if rows != 33 else 32,
+    )
+    assert lightning_indexer.request_batched_decode_width(meta, rows) == expected
+
+
+def test_c8_decode_qli_preserves_request_tables_and_visibility(monkeypatch):
+    width = 4
+    lengths = torch.tensor([16384, 16385, 131070, 131071, 0], dtype=torch.int32)
+    boundaries = torch.tensor([0, 4, 8, 12, 16, 16, 16], dtype=torch.int32)
+    owners = torch.arange(4).repeat_interleave(width)
+    positions = lengths[owners] - width + torch.arange(width).repeat(4)
+    # Include extra padded request capacity in block_table and query_start_loc.
+    table = torch.arange(7 * 1024, dtype=torch.int32).view(7, -1)
+    scheduled = {}
+
+    def build(**kw):
+        assert (kw["batch_size"], kw["max_seqlen_q"], kw["num_heads_q"]) == (5, 4, 32)
+        assert (kw["mask_mode"], kw["cmp_ratio"], kw["quant_mode"]) == (3, 4, 2)
+        torch.testing.assert_close(kw["cu_seqlens_q"], boundaries[:6])
+        torch.testing.assert_close(kw["cmp_residual_k"], lengths % 4)
+        assert kw["seqused_k"].tolist() == (lengths // 4).tolist()
+        scheduled.update(kw)
+        return torch.empty(0)
+
+    def select(**kw):
+        assert kw["block_table"].shape == (5, 1024)
+        assert kw["block_table"].data_ptr() == table.data_ptr()
+        for name in ("cu_seqlens_q", "seqused_k", "cmp_residual_k"):
+            assert kw[name] is scheduled[name]
+        assert (kw["mask_mode"], kw["cmp_ratio"], kw["quant_mode"]) == (3, 4, 2)
+        restored = kw["seqused_k"] * kw["cmp_ratio"] + kw["cmp_residual_k"]
+        qlen = kw["cu_seqlens_q"].diff()
+        visible = (restored[owners] - qlen[owners] + torch.arange(16) - boundaries[owners] + 1) // 4
+        torch.testing.assert_close(visible, (positions + 1) // 4)
+        return torch.full((16, 1, 512), -1, dtype=torch.int32), torch.empty(0)
+
+    monkeypatch.setattr(torch.ops._C_ascend, "npu_quant_lightning_indexer_v2_metadata", build, raising=False)
+    monkeypatch.setattr(torch.ops._C_ascend, "npu_quant_lightning_indexer_v2", select, raising=False)
+    monkeypatch.setattr(lightning_indexer, "pack_qsa_group_indices_npu", lambda *args: None)
+    lightning_indexer.qsa_select_paged_tokens_quantized(
+        torch.ones(16, 4, 128, dtype=torch.bfloat16),
+        torch.zeros(1, 32, 1, 132, dtype=torch.int8),
+        table,
+        owners,
+        positions,
+        lengths,
+        boundaries,
+        2048,
+        4,
+        decode_width=width,
+    )
+    assert scheduled
+
+    prepared = torch.tensor([99], dtype=torch.int32)
+    monkeypatch.setattr(
+        torch.ops._C_ascend,
+        "npu_quant_lightning_indexer_v2_metadata",
+        lambda **kw: pytest.fail("prepared metadata must bypass per-layer QLI metadata op"),
+        raising=False,
+    )
+    seen_meta = []
+    monkeypatch.setattr(
+        torch.ops._C_ascend,
+        "npu_quant_lightning_indexer_v2",
+        lambda **kw: (
+            seen_meta.append(kw["metadata"]),
+            (torch.full((16, 1, 512), -1, dtype=torch.int32), torch.empty(0)),
+        )[1],
+        raising=False,
+    )
+    lightning_indexer.qsa_select_paged_tokens_quantized(
+        torch.ones(16, 4, 128, dtype=torch.bfloat16),
+        torch.zeros(1, 32, 1, 132, dtype=torch.int8),
+        table,
+        owners,
+        positions,
+        lengths,
+        boundaries,
+        2048,
+        4,
+        decode_width=width,
+        prepared_metadata=prepared,
+    )
+    assert seen_meta == [prepared]
 
 
 def test_quantized_indexer_native_abi_and_visibility(monkeypatch):
@@ -235,13 +396,14 @@ def test_quantized_indexer_native_abi_and_visibility(monkeypatch):
 
     def metadata(**kw):
         assert kw["quant_mode"] == 2 and kw["mask_mode"] == 0 and kw["cmp_ratio"] == 1
+        assert kw["num_heads_q"] == 32
         assert kw["cu_seqlens_q"].tolist() == [0, 1, 2, 3]
         assert kw["seqused_k"].tolist() == [0, 32, 33]
         calls.append(kw)
         return torch.empty(0)
 
     def operator(**kw):
-        assert kw["query"].shape == (3, 64, 128)
+        assert kw["query"].shape == (3, 32, 128)
         assert kw["query"].dtype == kw["key"].dtype == torch.int8
         for name in ("weights", "query_dequant_scale", "key_dequant_scale"):
             assert kw[name].dtype == torch.float16
@@ -286,10 +448,10 @@ def test_c8_full_topk_replaces_last_group_with_residual(monkeypatch):
     monkeypatch.setattr(c8_attention, "generic_block_sparse_attention", cpu_gbsa)
     key = torch.zeros(17, 128, 1, 128, dtype=torch.int8)
     value = torch.ones_like(key)
-    # Excluded group zero has a large value, so an off-by-one is observable.
-    value[0, :4].fill_(100)
+    # With residual_block_mode=1, all 512 complete groups (including group 0)
+    # and the 3 trailing residual tokens (2048..2050) are preserved.
     query = torch.zeros(1, 1, 128, dtype=torch.bfloat16)
-    compact = torch.cat((torch.arange(511, -1, -1), torch.full((3,), -1))).int().view(1, -1)
+    compact = torch.cat((torch.arange(511, -1, -1), torch.tensor([2048, 2049, 2050]))).int().view(1, -1)
     output = torch.empty_like(query)
     c8_attention.qsa_c8_attention(
         query,
@@ -307,6 +469,31 @@ def test_c8_full_topk_replaces_last_group_with_residual(monkeypatch):
     )
     torch.testing.assert_close(output, torch.ones_like(output))
     assert seen == [True]
+
+    prepared = torch.tensor([42], dtype=torch.int32)
+    monkeypatch.setattr(
+        c8_attention,
+        "generic_block_sparse_attention_metadata",
+        lambda *a, **k: pytest.fail("prepared metadata must bypass per-layer GBSA metadata op"),
+    )
+    padded_table = torch.cat((torch.arange(17).int().view(1, -1), torch.zeros((2, 17), dtype=torch.int32)), dim=0)
+    output_prepared = torch.empty_like(query)
+    c8_attention.qsa_c8_attention(
+        query,
+        key,
+        value,
+        compact,
+        padded_table,
+        torch.tensor([0]),
+        torch.tensor([2050]),
+        torch.tensor([2051]),
+        output_prepared,
+        torch.ones(1, 128),
+        torch.tensor([127.0]),
+        key_scales=torch.ones(17, 1, 128),
+        prepared_metadata=prepared,
+    )
+    torch.testing.assert_close(output_prepared, output)
 
 
 def test_c8_empty_batch_does_not_invoke_native_attention(monkeypatch):
@@ -338,3 +525,120 @@ def test_c8_empty_batch_does_not_invoke_native_attention(monkeypatch):
 def test_c8_invalid_storage_is_rejected(bad_dtype, bad_width):
     with pytest.raises(ValueError, match="QSA C8"):
         qsa_c8_indexer_cache_views(torch.empty(1, 128, 1, bad_width, dtype=bad_dtype))
+
+
+def test_c8_prefill_union_routing_and_metadata_flags(monkeypatch):
+    from vllm_ascend.models.qwen4_exp import qsa as ascend_qsa
+    from vllm_ascend.models.qwen4_exp.quantization import QSAC8Spec
+    from vllm_ascend.models.qwen4_exp.union_layout import UnionPageLayout
+
+    # 1. Verify AscendQSAMetadataBuilder.build toggles qsa_c8_prefill_union by kv_role.
+    def make_builder(kv_role: str | None):
+        builder = object.__new__(ascend_qsa.AscendQSAMetadataBuilder)
+        builder.kv_cache_spec = QSAC8Spec(block_size=128, num_kv_heads=1, head_size=128, dtype=torch.int8)
+        builder.vllm_config = SimpleNamespace(
+            kv_transfer_config=None if kv_role is None else SimpleNamespace(kv_role=kv_role)
+        )
+        return builder
+
+    monkeypatch.setattr(
+        ascend_qsa.upstream_qsa.Qwen4ExpQSAMetadataBuilder,
+        "build",
+        lambda self, *a, **k: SimpleNamespace(
+            block_table=torch.zeros(1, 2, dtype=torch.int32),
+            num_actual_tokens=128,
+        ),
+    )
+    common = SimpleNamespace(
+        pcp_context=None,
+        graph_pad_size=-1,
+        is_prefilling=torch.tensor([True]),
+        query_start_loc_cpu=torch.tensor([0, 128], dtype=torch.int32),
+        num_actual_tokens=128,
+        num_reqs=1,
+        seq_lens_cpu_upper_bound=torch.tensor([128], dtype=torch.int32),
+    )
+    prod_meta = make_builder("kv_producer").build(0, common)
+    assert prod_meta.qsa_c8_prefill_union is True
+    assert prod_meta.qsa_dense_page_layouts == {}
+    assert not hasattr(prod_meta, "c8_prefill_kv_length")
+
+    cons_meta = make_builder("kv_consumer").build(0, common)
+    assert cons_meta.qsa_c8_prefill_union is False
+    assert not hasattr(cons_meta, "qsa_dense_page_layouts")
+
+    # 2. Verify _dispatch_qsa routes C8 prefill union through materialize_prepared_pages + dispatch_qsa_attention,
+    #    and falls back to qsa_c8_attention for decode_spans.
+    plan = build_qsa_request_plan(torch.tensor([0, 4, 5]), 5, torch.tensor([True, False]))
+    union_calls: list[dict] = []
+    decode_calls: list[int] = []
+    v_scale = torch.ones(1, 128, dtype=torch.float32)
+
+    def fake_prepare_layout(
+        num_pages, slots, indices, positions, lengths, requests, table, req_plan, dense_layouts, *, step_layouts=None
+    ):
+        return UnionPageLayout(
+            pages=torch.tensor([0], dtype=torch.int32),
+            current_destinations=torch.arange(5, dtype=torch.int32),
+            block_table=torch.zeros_like(table),
+            request_plan=req_plan,
+        )
+
+    def fake_materialize(kv_cache, current_kv, pages, current_destinations, *, v_scale=None):
+        union_calls.append({"v_scale": v_scale, "num_pages": int(pages.numel())})
+        return torch.zeros(1, 128, 1, 128, dtype=torch.bfloat16), torch.zeros(1, 128, 1, 128, dtype=torch.bfloat16)
+
+    def fake_dispatch(q, k, v, indices, table, req, pos, lens, out, req_plan):
+        assert req_plan.decode_spans == ()
+        out[:4].fill_(1.0)
+        return out
+
+    def fake_c8_attn(q, k, v, indices, table, req, pos, lens, out, *args, **kwargs):
+        decode_calls.append(q.shape[0])
+        out.fill_(2.0)
+        return out
+
+    monkeypatch.setattr(ascend_qsa, "prepare_union_layout", fake_prepare_layout)
+    monkeypatch.setattr(ascend_qsa, "materialize_prepared_pages", fake_materialize)
+    monkeypatch.setattr(ascend_qsa, "dispatch_qsa_attention", fake_dispatch)
+    monkeypatch.setattr(ascend_qsa, "qsa_c8_attention", fake_c8_attn)
+
+    impl = object.__new__(ascend_qsa.AscendQSAImpl)
+    layer = SimpleNamespace(
+        c8_enabled=True,
+        fa_v=SimpleNamespace(scale=v_scale),
+        c8_p_scale=torch.tensor([127.0]),
+        topk_indices_buffer=torch.zeros(5, 515, dtype=torch.int32),
+        indexer=SimpleNamespace(token_topk=2048, compress_ratio=4),
+    )
+    kv_cache = (
+        torch.zeros(2, 128, 1, 128, dtype=torch.int8),
+        torch.zeros(2, 128, 1, 128, dtype=torch.int8),
+        torch.ones(2, 1, 128, dtype=torch.float32),
+    )
+    current_kv = (
+        torch.zeros(5, 1, 128, dtype=torch.bfloat16),
+        torch.zeros(5, 1, 128, dtype=torch.bfloat16),
+    )
+    meta = SimpleNamespace(
+        num_actual_tokens=5,
+        slot_mapping=torch.arange(5, dtype=torch.int64),
+        block_table=torch.zeros(2, 1, dtype=torch.int32),
+        qsa_request_plan=plan,
+        qsa_c8_prefill_union=True,
+    )
+    out = torch.empty(5, 2, 128, dtype=torch.bfloat16)
+    result = impl.forward(
+        layer=layer,
+        query=torch.zeros(5, 2, 128, dtype=torch.bfloat16),
+        kv_cache=kv_cache,
+        attn_metadata=meta,
+        output=out,
+        token_to_req=torch.tensor([0, 0, 0, 0, 1], dtype=torch.int32),
+        logical_positions=torch.tensor([0, 1, 2, 3, 4], dtype=torch.int32),
+        seq_lens=torch.tensor([4, 5], dtype=torch.int32),
+        current_kv=current_kv,
+    )
+    assert len(union_calls) == 1 and union_calls[0]["v_scale"] is v_scale
+    assert decode_calls == [1]
+    assert (result[:4] == 1.0).all() and (result[4:] == 2.0).all()
