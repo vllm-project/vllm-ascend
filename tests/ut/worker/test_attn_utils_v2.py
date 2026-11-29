@@ -1,3 +1,4 @@
+import math
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, cast
@@ -3364,8 +3365,8 @@ def test_step5_align_hybrid_attention_page_sizes_excludes_sparse_summary_layers(
     assert specs[STEP5_SUMMARY].real_page_size_bytes == 3840
 
 
-def test_step5_align_hybrid_attention_page_sizes_refuses_indivisible_dense_page() -> None:
-    """Without the aux-name exclusion the same geometry must fail, pinning
+def test_step5_align_hybrid_attention_page_sizes_mutates_unfiltered_dense_page() -> None:
+    """Without the aux-name exclusion the same geometry gets resized to LCM, pinning
     that the suffix filter (not the geometry) spares the summary layers."""
     specs = {
         STEP5_L0: _step5_main_spec(),
@@ -3373,8 +3374,12 @@ def test_step5_align_hybrid_attention_page_sizes_refuses_indivisible_dense_page(
             block_size=STEP5_BLOCK, num_kv_heads=1, head_size=15, dtype=torch.float8_e4m3fn
         ),
     }
-    with pytest.raises(ValueError, match="Cannot align"):
-        attn_utils._align_hybrid_attention_page_sizes(specs)
+    attn_utils._align_hybrid_attention_page_sizes(specs)
+    expected_page = math.lcm(STEP5_MAIN_PAGE, 3840)
+    assert specs[STEP5_L0].real_page_size_bytes == expected_page
+    assert specs["model.layers.3.self_attn"].real_page_size_bytes == expected_page
+    assert specs[STEP5_L0].block_size == STEP5_BLOCK * (expected_page // STEP5_MAIN_PAGE)
+    assert specs["model.layers.3.self_attn"].block_size == STEP5_BLOCK * (expected_page // 3840)
 
 
 def _step5_tensors_and_groups():

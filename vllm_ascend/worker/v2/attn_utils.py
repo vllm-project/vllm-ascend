@@ -161,20 +161,20 @@ def _align_hybrid_attention_page_sizes(kv_cache_specs: dict[str, KVCacheSpec], m
     if not attention_specs:
         return
     reference = max(attention_specs.values(), key=lambda spec: spec.real_page_size_bytes)
-    page_size = reference.real_page_size_bytes
+    # Use the smallest common page reachable by growing every scheduler block by
+    # an integer factor. Picking only the largest page fails when compatible
+    # hybrid layers (e.g., Qwen3.6 FullAttention + DFlash2 SlidingWindow) have
+    # non-divisible unpadded page sizes.
+    page_size = math.lcm(*(spec.real_page_size_bytes for spec in attention_specs.values()))
     for layer_name, spec in attention_specs.items():
         # Ascend packs each layer as [all K blocks][all V blocks]. Equal
         # padded pages alone do not isolate block IDs: a smaller SWA K segment
         # can overlap another request's full-attention V block. Grow scheduler
         # blocks before padding; the backend still splits them into kernel blocks.
-        if (
-            page_size % spec.real_page_size_bytes
-            or spec.head_size * reference.head_size_v != reference.head_size * spec.head_size_v
-        ):
+        if spec.head_size * reference.head_size_v != reference.head_size * spec.head_size_v:
             raise ValueError(
                 f"Cannot align hybrid attention K/V pages for {layer_name}: "
-                "the shared contiguous cache requires matching K/V size ratios "
-                "and divisible unpadded page sizes."
+                "the shared contiguous cache requires matching K/V size ratios."
             )
         ratio = page_size // spec.real_page_size_bytes
         if ratio > 1:
