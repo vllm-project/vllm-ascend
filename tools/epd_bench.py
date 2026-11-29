@@ -714,7 +714,8 @@ def main(argv: list[str] | None = None) -> int:
                     notes.append(f"benchmark output: {tail}")
                 exit_code = ERROR_EXIT_CODE
 
-    benchmark = parse_bench_output(text)
+    parsed_outcomes = (BENCHMARK_OUTCOME_COMPLETED, BENCHMARK_OUTCOME_PARSED_OUTPUT)
+    benchmark = parse_bench_output(text) if benchmark_outcome in parsed_outcomes else parse_bench_output("")
     stages: dict[str, Any] = {}
     stage_percentile_source: str | None = None
     stages_collected = True
@@ -777,9 +778,16 @@ def main(argv: list[str] | None = None) -> int:
 
     if exit_code != 0:
         return exit_code
-    comparison = report.get("comparison")
-    if args.fail_on_regression and isinstance(comparison, dict) and comparison.get("has_regression"):
-        return REGRESSION_EXIT_CODE
+    if args.fail_on_regression:
+        comparison = report.get("comparison")
+        if not isinstance(comparison, dict):
+            print("error: --fail-on-regression could not build a baseline comparison", file=sys.stderr)
+            return ERROR_EXIT_CODE
+        if not any(metric.get("status") != "missing" for metric in comparison.get("metrics", [])):
+            print("error: --fail-on-regression found no comparable metric", file=sys.stderr)
+            return ERROR_EXIT_CODE
+        if comparison.get("has_regression"):
+            return REGRESSION_EXIT_CODE
     return 0
 
 

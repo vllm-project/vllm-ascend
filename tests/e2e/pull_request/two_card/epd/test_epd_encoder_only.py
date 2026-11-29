@@ -2,7 +2,11 @@
 # This file is a part of the vllm-ascend project.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Two-card E2E: the EPD encoder-only (E) node serves independently."""
+"""Two-card E2E: the EPD encoder (E) node serves independently.
+
+The E node is a regular vLLM instance with a tiny KV cache; ec_role only selects
+the connector. The upstream --mm-encoder-only model-runner mode is not
+exercised here."""
 
 from __future__ import annotations
 
@@ -50,7 +54,7 @@ def _post(port: int, payload: dict) -> requests.Response:
     graph_mode="eager",
 )
 @wait_until_npu_memory_free()
-def test_encoder_only_node_serves_independently() -> None:
+def test_encoder_role_node_serves_independently() -> None:
     shared_storage_path = unique_ec_path("encoder_only")
     clean_shared_storage(shared_storage_path)
     encode_port = get_open_port()

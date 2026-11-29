@@ -197,6 +197,10 @@ class RemoteOpenAIServer:
                     if resp.status_code == 200:
                         ready[(node_ip, url)] = True
                         logger.info("[READY] Node %s: %s is ready.", node_ip, url)
+                    else:
+                        all_ready = False
+                        if should_log:
+                            logger.debug("[WAIT] %s: HTTP %s", url, resp.status_code)
                 except RequestException:
                     all_ready = False
                     if should_log:

@@ -52,6 +52,7 @@ class RemoteEPDServer(RemoteOpenAIServer):
     ) -> None:
         self._proc_list = []
         self.exit_codes: list[int | None] = []
+        self._terminated_instances: dict[int, int | None] = {}
         self._terminated = False
         self.assert_clean_exit = assert_clean_exit
 
@@ -117,6 +118,10 @@ class RemoteEPDServer(RemoteOpenAIServer):
             # instances already started. __enter__/__exit__ are not reached in
             # that case, so terminate here instead of leaking NPU-holding peers.
             self._terminate_server()
+            try:
+                self._delete_shm()
+            except Exception:
+                traceback.print_exc()
             raise
 
     def _poll(self) -> int | None:
@@ -200,13 +205,19 @@ class RemoteEPDServer(RemoteOpenAIServer):
         if self._terminated:
             return self.exit_codes
         print("vllm instance is stopping")
+        terminated = getattr(self, "_terminated_instances", {})
+        self._terminated_instances = terminated
         self.exit_codes = []
-        for proc in self._proc_list:
+        for index, proc in enumerate(self._proc_list):
+            if index in terminated:
+                self.exit_codes.append(terminated[index])
+                continue
             self._terminate_process_tree(proc)
             try:
                 code = proc.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 code = None
+            terminated[index] = code
             self.exit_codes.append(code)
         self._terminated = True
         return self.exit_codes
@@ -220,13 +231,19 @@ class RemoteEPDServer(RemoteOpenAIServer):
         return [proc.pid for proc in self._proc_list]
 
     def terminate_instance(self, index: int) -> int | None:
-        """Stop one instance with the same tree reaping the teardown uses."""
+        """Stop one instance; a second call returns the recorded exit code."""
+        terminated = getattr(self, "_terminated_instances", {})
+        self._terminated_instances = terminated
+        if index in terminated:
+            return terminated[index]
         proc = self._proc_list[index]
         self._terminate_process_tree(proc)
         try:
-            return proc.wait(timeout=10)
+            code = proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
-            return None
+            code = None
+        self._terminated_instances[index] = code
+        return code
 
     def stop(self) -> list[int | None]:
         """Stop every instance and return their exit codes."""
