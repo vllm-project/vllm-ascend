@@ -3,19 +3,28 @@
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 #
-"""CANN Torch LightningIndexerV2 adapter for Qwen3.8 QSA."""
+"""BF16 and dynamic INT8 LightningIndexerV2 adapters for Qwen3.8 QSA."""
 
 from __future__ import annotations
 
 from typing import Protocol
 
 import torch
+from vllm.config import CUDAGraphMode
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.utils.torch_utils import canonicalize_singleton_dim_strides
 
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.ops.triton.qwen4_exp.c8 import QLI_V2_QUERY_HEADS, prepare_qli_metadata_inputs, prepare_qli_query
 from vllm_ascend.ops.triton.qwen4_exp.lightning_v2_prepare import prepare_qsa_lightning_v2_inputs
 from vllm_ascend.ops.triton.qwen4_exp.qsa import pack_qsa_group_indices_npu
 
+from .quantization import qsa_c8_indexer_cache_views
+
 _HEAD_DIM = 128
+_COMPRESS_RATIO = 4
+_TOKEN_TOPK = 2048
+_QLI_METADATA_CACHE_KEY = "qsa_c8_indexer_metadata"
 
 
 class QSAIndexerMetadataProtocol(Protocol):
@@ -105,11 +114,18 @@ def qsa_select_paged_tokens_lightning_v2(
             batch_size=requests,
             **common,
         )
+    cu_seqlens_k = None
+    if get_current_hardware_profile().supports(HardwareCapability.LIGHTNING_INDEXER_V2_PAGED_KEY_OFFSETS):
+        # CANN 9.3's A2 TND kernel reads a key prefix for requests after the
+        # first, even when K is paged. Keep the base offset zero for every
+        # request: the block table resolves addresses and seqused_k holds lengths.
+        cu_seqlens_k = torch.zeros_like(common["cu_seqlens_q"])
     groups, _ = torch.ops.cann_ops_transformer.lightning_indexer(
         query,
         compressed_key_cache,
         weights,
         block_topk,
+        cu_seqlens_k=cu_seqlens_k,
         block_table=attn_metadata.block_table[:requests],
         metadata=metadata,
         return_value=0,
@@ -124,5 +140,147 @@ def qsa_select_paged_tokens_lightning_v2(
         compress_ratio,
         token_topk,
         out[:rows, :packed_width],
+    )
+    return out
+
+
+def _validate_request_boundaries(
+    query: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    token_to_req: torch.Tensor,
+    sequence_lengths: torch.Tensor,
+) -> None:
+    """Validate structural request metadata without synchronizing the NPU."""
+    if query_start_loc.ndim != 1:
+        raise ValueError("QSA query_start_loc must be one-dimensional")
+    if query_start_loc.shape[0] != sequence_lengths.shape[0] + 1:
+        raise ValueError("QSA query_start_loc must have one boundary per request")
+    if token_to_req.shape != (query.shape[0],):
+        raise ValueError("QSA request mapping must match query rows")
+
+
+def _prepare_quantized_indexer_metadata(
+    block_table: torch.Tensor,
+    token_to_req: torch.Tensor,
+    query_positions: torch.Tensor,
+    sequence_lengths: torch.Tensor,
+    group_topk: int,
+    compress_ratio: int,
+    max_seqlen_k: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    cache = None
+    cache_key = (block_table, token_to_req, query_positions, sequence_lengths, group_topk, compress_ratio, max_seqlen_k)
+    context = get_forward_context() if is_forward_context_available() else None
+    if context is not None and context.cudagraph_runtime_mode != CUDAGraphMode.PIECEWISE:
+        # The scheduler keeps these tensors unchanged during a forward.
+        # Tensor identity distinguishes cache groups, and each MTP substep
+        # gets its own context. PIECEWISE capture can split producers from
+        # consumers, so metadata stays local in that mode.
+        cache = context.additional_kwargs.setdefault(_QLI_METADATA_CACHE_KEY, {})
+        cached = cache.get(cache_key)
+        if cached is not None:
+            return cached
+    rows = query_positions.shape[0]
+    cu_query, visible_groups, row_table = prepare_qli_metadata_inputs(
+        block_table, token_to_req, query_positions, sequence_lengths, compress_ratio
+    )
+    metadata = torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(
+        num_heads_q=QLI_V2_QUERY_HEADS,
+        num_heads_k=1,
+        head_dim=_HEAD_DIM,
+        topk=group_topk,
+        batch_size=rows,
+        max_seqlen_q=1,
+        max_seqlen_k=max_seqlen_k,
+        quant_mode=2,
+        cu_seqlens_q=cu_query,
+        seqused_k=visible_groups,
+        layout_q="TND",
+        layout_k="PA_BBND",
+        mask_mode=0,
+        cmp_ratio=1,
+    )
+    inputs = cu_query, visible_groups, row_table, metadata
+    if cache is not None:
+        cache[cache_key] = inputs
+    return inputs
+
+
+def qsa_select_paged_tokens_quantized(
+    query: torch.Tensor,
+    compressed_key_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    token_to_req: torch.Tensor,
+    query_positions: torch.Tensor,
+    sequence_lengths: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    token_topk: int,
+    compress_ratio: int,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """INT8 QLI-v2 with explicit per-row visibility in compressed-key units."""
+    _validate_request_boundaries(query, query_start_loc, token_to_req, sequence_lengths)
+    if query.ndim != 3 or query.dtype != torch.bfloat16 or query.shape[-1] != _HEAD_DIM:
+        raise ValueError("QSA INT8 indexer requires BF16 queries with width 128")
+    if not 0 < query.shape[1] <= QLI_V2_QUERY_HEADS or token_topk != _TOKEN_TOPK or compress_ratio != _COMPRESS_RATIO:
+        raise ValueError("QSA INT8 indexer requires 1..64 heads, topk=2048 and ratio=4")
+    if block_table.ndim != 2 or not block_table.shape[1] or sequence_lengths.shape != (block_table.shape[0],):
+        raise ValueError("QSA INT8 indexer requires request page tables and sequence lengths")
+    if query_positions.shape != (query.shape[0],):
+        raise ValueError("QSA INT8 indexer positions must match query rows")
+    key, key_scales = qsa_c8_indexer_cache_views(compressed_key_cache)
+    if key.shape[2:] != (1, _HEAD_DIM):
+        raise ValueError("QSA INT8 indexer requires one KV head of width 128")
+    rows = query.shape[0]
+    output_width = token_topk + compress_ratio - 1
+    if out is None:
+        out = torch.empty((rows, output_width), dtype=torch.int32, device=query.device)
+    if out.shape != (rows, output_width) or out.dtype != torch.int32:
+        raise ValueError("QSA INT8 indexer output must match the packed INT32 ABI")
+    out.fill_(-1)
+    if not rows:
+        return out
+    padded_query, padded_scales, weights = prepare_qli_query(query)
+    # Preserve explicit causal visibility in compressed-key units. The
+    # per-row lengths, page table and CANN metadata are shared across layers.
+    group_topk = token_topk // compress_ratio
+    cu_query, visible_groups, row_table, metadata = _prepare_quantized_indexer_metadata(
+        block_table,
+        token_to_req,
+        query_positions,
+        sequence_lengths,
+        group_topk,
+        compress_ratio,
+        block_table.shape[1] * key.shape[1],
+    )
+    common = dict(
+        quant_mode=2,
+        cu_seqlens_q=cu_query,
+        seqused_k=visible_groups,
+        layout_q="TND",
+        layout_k="PA_BBND",
+        mask_mode=0,
+        cmp_ratio=1,
+    )
+    groups, _ = torch.ops._C_ascend.npu_quant_lightning_indexer_v2(
+        query=padded_query,
+        key=key,
+        weights=weights,
+        query_dequant_scale=padded_scales,
+        key_dequant_scale=key_scales,
+        topk=group_topk,
+        block_table=row_table,
+        metadata=metadata,
+        return_value=0,
+        **common,
+    )
+    pack_qsa_group_indices_npu(
+        groups.squeeze(1),
+        query_positions,
+        sequence_lengths,
+        token_to_req,
+        compress_ratio,
+        token_topk,
+        out[:, : group_topk + compress_ratio - 1],
     )
     return out
