@@ -29,6 +29,10 @@ import torch.nn as nn
 import torch_npu
 from torch.nn.functional import pad
 from vllm.config import get_current_vllm_config_or_none
+from vllm.distributed.parallel_state import (
+    get_tensor_model_parallel_world_size,
+    model_parallel_is_initialized,
+)
 from vllm.logger import logger
 
 from vllm_ascend.quantization.quant_type import QuantType
@@ -449,17 +453,32 @@ def enable_fusion_gmmswigluquant():
 _PAD_ZERO_BLOCKS: dict[tuple, torch.Tensor] = {}
 
 
-def _pad_tokens_with_cat(x: torch.Tensor, padded_len: int) -> torch.Tensor:
+def _pad_tokens_with_cat(
+    x: torch.Tensor,
+    padded_len: int,
+    tp_size: int | None = None,
+) -> torch.Tensor:
     """Token-dim padding of `x` ([n, ...] -> [padded_len, ...]) by concatenating
     a slice of a cached zero block: value-equivalent to
-    `F.pad(x, (0, 0, 0, padded_len - n))` at one kernel instead of two."""
+    `F.pad(x, (0, 0) * (x.ndim - 1) + (0, padded_len - n))` at one kernel
+    instead of two (and avoiding CANN AI_CPU PadV3 fallback on 1D int64)."""
     pad_rows = padded_len - x.shape[0]
     assert pad_rows >= 0, f"padded_len ({padded_len}) is smaller than the input's token dim ({x.shape[0]})"
-    vllm_config = get_current_vllm_config_or_none()
-    tp_size = vllm_config.parallel_config.tensor_parallel_size if vllm_config is not None else 0
+    if pad_rows == 0:
+        return x
+    if tp_size is None:
+        vllm_config = get_current_vllm_config_or_none()
+        if vllm_config is not None:
+            tp_size = vllm_config.parallel_config.tensor_parallel_size
+        else:
+            tp_size = get_tensor_model_parallel_world_size() if model_parallel_is_initialized() else 0
     if pad_rows > tp_size:
-        return nn.functional.pad(x, (0, 0, 0, pad_rows))
-    key = (*x.shape[1:], x.dtype, str(x.device))
+        # CANN PadV3 lacks an AI_CORE kernel for 1D int64 and falls back to AI_CPU;
+        # ConcatDV2 (torch.cat) executes on AI_VECTOR_CORE for int64.
+        if x.dtype == torch.int64:
+            return torch.cat([x, x.new_zeros((pad_rows, *x.shape[1:]))], dim=0)
+        return nn.functional.pad(x, (0, 0) * (x.ndim - 1) + (0, pad_rows))
+    key = (tp_size, *x.shape[1:], x.dtype, str(x.device))
     zero_block = _PAD_ZERO_BLOCKS.get(key)
     if zero_block is None:
         zero_block = torch.zeros((tp_size, *x.shape[1:]), dtype=x.dtype, device=x.device)
@@ -482,4 +501,4 @@ def _pad_and_split_tokens(x: torch.Tensor, padded_len: int, tp_size: int, tp_ran
     local = x[start : min(start + shard_rows, x.shape[0])]
     if local.shape[0] == shard_rows:
         return local.contiguous()
-    return _pad_tokens_with_cat(local, shard_rows)
+    return _pad_tokens_with_cat(local, shard_rows, tp_size=tp_size)

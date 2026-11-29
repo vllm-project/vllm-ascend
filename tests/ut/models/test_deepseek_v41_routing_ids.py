@@ -316,3 +316,40 @@ def test_replay_prefix_and_tail_refresh_their_own_rows(monkeypatch):
         torch.testing.assert_close(tail, torch.cat((replay_ids, replay_ids + 100)))
         torch.testing.assert_close(prefix, prefix_snapshot)
     assert gather.call_count == 4
+
+
+def test_mc2_caches_prepared_input_ids_within_forward_context(monkeypatch):
+    first, second = _router(), _router()
+    split = MagicMock(side_effect=lambda ids: ids[:2].clone())
+    context = SimpleNamespace(
+        moe_comm_type=MoECommType.MC2,
+        in_profile_run=False,
+        padded_num_tokens=4,
+        moe_comm_method=SimpleNamespace(
+            pad_and_split_input_ids=split,
+            prepare_finalize=SimpleNamespace(replace_allreduce=False, num_tokens=4),
+        ),
+    )
+    fwd_ctx = SimpleNamespace(additional_kwargs={})
+    ubatch = 0
+    monkeypatch.setattr(router_module, "_EXTRA_CTX", context)
+    monkeypatch.setattr(router_module, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(router_module, "get_forward_context", lambda: fwd_ctx)
+    monkeypatch.setattr(router_module, "dbo_current_ubatch_id", lambda: ubatch)
+
+    input_ids = torch.tensor([10, 20, 30, 40], dtype=torch.int64)
+    out1 = first._prepare_routing_input_ids(input_ids, 2)
+    out2 = second._prepare_routing_input_ids(input_ids, 2)
+    assert out2 is out1
+    assert split.call_count == 1
+
+    # Different microbatch must miss the cache.
+    ubatch = 1
+    out3 = first._prepare_routing_input_ids(input_ids, 2)
+    assert out3 is not out1
+    assert split.call_count == 2
+
+    # Profile run bypasses cache.
+    context.in_profile_run = True
+    first._prepare_routing_input_ids(input_ids, 2)
+    assert split.call_count == 3
