@@ -232,7 +232,7 @@ class HostListeningThread(threading.Thread):
             logger.exception("Mooncake KVCacheSendingThread exception: %s", e)
 
     def run_busy_loop(self, sock: zmq.Socket):  # type: ignore
-        decoder = msgspec.msgpack.Decoder(type=tuple)
+        decoder: msgspec.msgpack.Decoder[tuple] = msgspec.msgpack.Decoder(type=tuple)
         while True:
             try:
                 frames = sock.recv_multipart()
@@ -784,7 +784,9 @@ class D2RHThread(threading.Thread):
         self.remote_metadata_lock = threading.Lock()
         self.timeout = 1.0
         self.encoder = msgspec.msgpack.Encoder()
-        self.decoder = msgspec.msgpack.Decoder(MooncakeAgentMetadata)
+        self.decoder: msgspec.msgpack.Decoder[MooncakeAgentMetadata] = msgspec.msgpack.Decoder(
+            MooncakeAgentMetadata
+        )
         self.engine = engine
         self.host_ip = get_ip()
         self.cpu_kvcache_manager = cpu_kvcache_manager
