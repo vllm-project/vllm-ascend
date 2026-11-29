@@ -37,7 +37,7 @@ P0 直接关闭 APC，不再用独立 `cache_salt` 模拟零命中。P90 每轮�
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 正式请求数 | 4 | 8 | 16 | 32 | 64 | 128 | 256 |
 
-本页 HTTP 测试统计端到端输出 TPS，包含排队、prefill、decode 和响应交付。只测 decode 时使用[第 0.1 节](#01-只测-decode-tps)，两种 TPS 分开记录。
+本页 HTTP 测试统计端到端输出 TPS，包含排队、prefill、decode 和响应交付。
 旧的 `run_vq2a8_long_context_throughput.py` 保留用于历史五用例复测，本页主对照不再调用它。
 
 模型需符合[导出规范](vq2_mixed_gs32_export_spec_20261112.md)。只接受自然输入列顺序，旧 `.perm` 张量会被拒绝。
@@ -59,44 +59,6 @@ python -m pip install -e . --no-build-isolation --no-deps -v
 
 比较前后性能时固定服务器、设备、模型、CANN、图桶、显存比例与调度预算，预热后测量。
 同时记录图捕获时间、峰值显存、吞吐及 TTFT/TPOT。
-
-## 0.1 只测 decode TPS
-
-先停止占用所选设备的推理服务，再从仓库根目录执行。此模式自行加载模型，不需要启动 HTTP 服务。
-复用 decode profiling 工具的真实模型入口，但 `--mode throughput` **不开启 profiler**。
-
-```bash
-MODEL=/mnt/share/g00872988/DeepSeek-V4-Flash-0731-32x32-noperm-hot5050125-identity-v3-20261113-scale13zero
-python -m tools.profile_vq2a8_decode \
-  --mode throughput --variant vq2a8 --model "$MODEL" \
-  --devices 0,1,2,3 \
-  --batch-size 64 --input-tokens 1024 \
-  --warmup-decode-steps 8 --decode-steps 128 --repeats 1 \
-  --max-num-seqs 64 --max-num-batched-tokens 8192 \
-  --max-model-len 136192 --memory-fraction 0.9 \
-  --output-dir "$PWD/benchmark-results/decode-throughput/$(date +%Y%m%d_%H%M%S)-vq2a8-tp4-b64"
-```
-
-每轮先让整批请求完成 prefill，并让每条请求至少预热 8 个 decode 步，然后计时连续 128 个 decode 步。
-正式计时开始前同步所有 worker；结束时等待所有 worker 完成。
-
-`decode TPS = 正式窗口内整批请求新增的输出 token 总数 / 正式 decode 耗时（秒）`。
-以上 B64 命令每轮计入 `64 × 128 = 8192` 个 token；首 token、prefill 和预热产生的 token 都不计入，TP4 不乘以 4。
-加载、图捕获、prefill、预热和初始同步不计时；调度及其校验、模型执行、通信、采样和末尾同步 RPC 计时。
-这是完整引擎 decode 吞吐，包含 host 开销，不能解释为纯 kernel 时间或 HTTP 服务吞吐。
-
-- `--batch-size` 是每步实际 batch，支持 1～64；`--devices` 支持 1/2/4/8 卡，TP=EP、DP1。
-- `--input-tokens` 设置起始输入长度；decode 过程中 KV 长度持续增长。分块 prefill 会使不同请求的预热后位置略有差异，逐请求位置写入结果。
-- `--decode-steps` 设置正式测量步数，默认 128；`--repeats` 默认 1。每轮重新建请求、重新 prefill，模型只加载一次。
-- 此模式使用同步调度、decode 图、无 DSpark、无 prefix cache、无文本反解码；DP/DSpark 仍用 HTTP 入口测端到端吞吐。
-- KV 默认按总显存预算 `0.9` 自动规划，不固定为 16 GiB；不传 `--kv-cache-mib`。
-- 如果实际 batch 缩小、发生 KV 抢占、混入 prefill 或 token 增量不符，直接报错，不产出有效 decode TPS。
-
-终端打印 `DECODE_THROUGHPUT ... decode TPS=...`，结果目录中的 `summary.json` 保存每轮
-`decode_output_throughput`、`decode_output_tokens`、`duration_s`、实际 batch、计时前后 token 位置，
-以及汇总 `median_decode_output_throughput`。`status=complete` 才表示全部重复完成。
-对照 baseline 时将 `--variant` 改为 `baseline`、模型改为 `/mnt/share/g00872988/DeepSeek-V4-Flash-0731`，并使用新的结果目录。
-保持 batch、输入长度、测量步数和重复数一致；两模型的多流默认配置差异见 [decode 配置](decode_profiling.md#13-配置与调整)。
 
 ## 1. 终端 A：启动 TP4 服务
 
@@ -196,7 +158,7 @@ DP4 的缓存计数按 engine 分别查看，再以查询 token 数加权汇总�
 客户端复用启动记录校验，检查模型 root、并行配置、缓存开关、上下文和调度预算；记录只证明启动配置和产物身份，实际内核执行仍由服务日志及 NPU 验收确认。
 `summary.json` 由客户端脚本调用仓库汇总工具增量生成，指标取自官方客户端的每轮 JSON。缓存命中率仍由 Prometheus 快照计算，不生成旧脚本的 `summary.csv`、`actual_prefix_cache_ratio` 或每 0.5 秒的队列采样。
 
-先比较同用例、同并发，再报告各自测得的峰值。纯 decode TPS 使用第 0.1 节单独记录；不要通过 E2E 耗时减去平均 TTFT 推算它。
+先比较同用例、同并发，再报告各自测得的峰值。
 如需按时延筛选结果，两边使用相同阈值和同一统计方式。单轮结果不代表跨轮稳定性，吞吐测试也不代替精度评测。
 
 ## 4. 完整融合 eager 对照与数值验证
