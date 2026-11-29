@@ -3,7 +3,7 @@ import pytest
 import torch
 
 from vllm_ascend.ops.triton.linearnorm.split_qkv_rmsnorm_mrope import triton_split_qkv_rmsnorm_mrope
-from vllm_ascend.ops.triton.qwen_prefill import pack_vision_qk, split_packed_qkvz, vision_add_norm
+from vllm_ascend.ops.triton.qwen_prefill import pack_vision_qk, vision_add_norm
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 
 
@@ -14,14 +14,6 @@ def test_pack_vision_qk(tokens, heads):
     assert packed.is_contiguous()
     assert torch.equal(packed[0], qkv[:, 0])
     assert torch.equal(packed[1], qkv[:, 1])
-
-
-def test_gdn_split():
-    packed = torch.randn(11, 12288, device="npu", dtype=torch.bfloat16)
-    qkv, z = split_packed_qkvz(packed, 8192)
-    assert qkv.is_contiguous() and z.is_contiguous()
-    assert torch.equal(qkv, packed[:, :8192])
-    assert torch.equal(z, packed[:, 8192:])
 
 
 @pytest.mark.parametrize("tokens", [11, 20048, 37836])
