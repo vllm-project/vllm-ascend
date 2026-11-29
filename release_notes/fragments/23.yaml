@@ -1,0 +1,10 @@
+pr: 23
+entries:
+  - category: bugfix
+    text: >-
+      Enabled automatic FlashMLA selection for MLA layers with 16 local query
+      heads on Ascend 950 when compatible CANN operators are installed. This
+      allows Mistral Large 4 TP4/PCP2 prefill and TP8 decode to use matching
+      dense DSpARK draft KV layouts.
+    model: Mistral Large 4
+    hardware: [A5]
