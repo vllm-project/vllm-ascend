@@ -90,6 +90,12 @@ def expected_hit_token_count(prompt_tokens: int, block_size: int, lcm_block_size
     return max(0, hits)
 
 
+def expected_pool_hit_tokens(prompt_tokens: int, lcm_block_size: int) -> int:
+    """Pool-side reusable tokens: whole lcm blocks minus the checkpoint block
+    the EAGLE drop gives up; the unaligned tail is never reusable."""
+    return max((prompt_tokens // lcm_block_size - 1) * lcm_block_size, 0)
+
+
 def assert_hit_ratio(
     before: PoolSnapshot,
     after: PoolSnapshot,

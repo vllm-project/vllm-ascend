@@ -19,6 +19,8 @@ from tests.e2e.conftest import VllmRunner, wait_until_npu_memory_free
 from tests.e2e.pull_request.kv_pool_watch import (
     POOL_SECRET,
     build_pool_accuracy_prompt,
+    expected_hit_token_count,
+    expected_pool_hit_tokens,
     run_pool_ab,
     run_pool_hit_sequence,
 )
@@ -30,10 +32,6 @@ NUM_REQUESTS = 8
 # `kv lcm block sizes 896`; 16,388 = 18 x 896 + 260 -> 16,128 hit tokens.
 POOL_LCM_BLOCK_SIZE = 896
 POOL_PROMPT_TOKENS = 16388
-# The trailing checkpoint block is not published yet: the second prefill
-# chunk (16,129..16,388) does not backfill lcm block 17, so the pool reuses
-# 17 x 896 = 15,232 hit tokens. Tail-block publication is tracked separately.
-POOL_EXPECTED_HIT_TOKENS = POOL_PROMPT_TOKENS // POOL_LCM_BLOCK_SIZE * POOL_LCM_BLOCK_SIZE - POOL_LCM_BLOCK_SIZE
 # Perf prompt: exactly 10 lcm blocks. The pool Mamba checkpoint drops one
 # block, and the local prefix cache cannot reuse the trailing block of a
 # block-aligned prompt, so both legs hit 9 x 896 = 8,064 tokens
@@ -216,17 +214,22 @@ def test_qwen38_pp_mtp_prefix_cache():
         assert answer[0].outputs[0].text.strip() == "5959", answer
 
     def _hit(runner) -> dict:
-        return run_pool_hit_sequence(
+        tag = "qwen38-pp2-mtp-memcache"
+        summary = run_pool_hit_sequence(
             runner,
             block_size=state["block_size"],
             prompt_tokens=POOL_PROMPT_TOKENS,
             prompt_ids=prompt_ids,
             lcm_block_size=POOL_LCM_BLOCK_SIZE,
-            expected_hit_tokens=POOL_EXPECTED_HIT_TOKENS,
+            expected_hit_tokens=expected_pool_hit_tokens(POOL_PROMPT_TOKENS, POOL_LCM_BLOCK_SIZE),
             reset_local_cache=True,
             answer_secret=POOL_SECRET,
-            tag="qwen38-pp2-mtp-memcache",
+            tag=tag,
         )
+        pool_hit = int(summary["r3"])
+        local_hit = expected_hit_token_count(POOL_PROMPT_TOKENS, state["block_size"], POOL_LCM_BLOCK_SIZE)
+        print(f"[kv_pool_gap] {tag} pool={pool_hit} local={local_hit}", flush=True)
+        return summary
 
     run_pool_ab(
         case_name=CASE_NAME,

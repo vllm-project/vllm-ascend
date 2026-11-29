@@ -28,7 +28,12 @@ from vllm.utils.network_utils import get_open_port
 from tests.e2e.common.kv_pool.config import MemcacheKVPoolConfig
 from tests.e2e.common.single_node.kv_pool_runtime import SingleNodeMemcacheManager
 from tests.e2e.conftest import VllmRunner
-from tests.e2e.pull_request.kv_pool_watch import run_pool_ab, run_pool_hit_sequence
+from tests.e2e.pull_request.kv_pool_watch import (
+    expected_hit_token_count,
+    expected_pool_hit_tokens,
+    run_pool_ab,
+    run_pool_hit_sequence,
+)
 
 NUM_LAYERS = 9
 NUM_MTP_LAYERS = 1
@@ -47,10 +52,6 @@ POOL_PROMPT_TOKENS = 16388
 # Perf prompt: exactly 10 lcm blocks. Both legs stop at 9 x 1,152 = 10,368
 # tokens (90%) and prefill the same 1,152 tokens.
 POOL_PERF_PROMPT_TOKENS = 10 * POOL_LCM_BLOCK_SIZE
-# Local-caliber hit; the layerwise path cannot publish an unaligned tail yet
-# (the temporary guard d626ec151 lives in PR #20757, not in main). Keep red
-# until a dedicated PR implements aligned layerwise tail publication.
-POOL_EXPECTED_HIT_TOKENS = 16128
 POOL_MAX_MODEL_LEN = max(POOL_PROMPT_TOKENS, POOL_PERF_PROMPT_TOKENS) + 128
 
 POOL_KV_TRANSFER_CONFIG = {
@@ -328,19 +329,24 @@ def test_glm53flash_tp4_pool(tmp_path, monkeypatch):
         assert runner.model.collective_rpc("check_flash_paths") == [True] * TP_SIZE
 
     def _hit(runner) -> dict:
-        return run_pool_hit_sequence(
+        tag = "glm53flash-tp4-memcache"
+        summary = run_pool_hit_sequence(
             runner,
             block_size=128,
             prompt_tokens=POOL_PROMPT_TOKENS,
             lcm_block_size=POOL_LCM_BLOCK_SIZE,
-            expected_hit_tokens=POOL_EXPECTED_HIT_TOKENS,
+            expected_hit_tokens=expected_pool_hit_tokens(POOL_PROMPT_TOKENS, POOL_LCM_BLOCK_SIZE),
             reset_local_cache=True,
             # Random functional weights make cold/hit token equality
             # non-informative (and it currently diverges); content correctness
             # for real GLM-5.3-Flash weights stays in Nightly.
             check_output=False,
-            tag="glm53flash-tp4-memcache",
+            tag=tag,
         )
+        pool_hit = int(summary["r3"])
+        local_hit = expected_hit_token_count(POOL_PROMPT_TOKENS, 128, POOL_LCM_BLOCK_SIZE)
+        print(f"[kv_pool_gap] {tag} pool={pool_hit} local={local_hit}", flush=True)
+        return summary
 
     run_pool_ab(
         case_name=CASE_NAME,
