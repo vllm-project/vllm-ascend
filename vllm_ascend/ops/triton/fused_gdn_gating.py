@@ -30,29 +30,30 @@ def fused_gdn_gating_kernel(
     i_b, i_s = tl.program_id(0), tl.program_id(1)
     COL_ITER = tl.cdiv(NUM_HEADS, BLK_HEADS)
 
-    for row_idx in range(0, ROW_ITER):
-        batch_off = i_b * ROW_ITER * BLK_BATCHES + row_idx * BLK_BATCHES + tl.arange(0, BLK_BATCHES)
+    for col_idx in range(0, COL_ITER):
+        head_off = col_idx * BLK_HEADS + tl.arange(0, BLK_HEADS)
+        head_mask = head_off < NUM_HEADS
 
-        for col_idx in range(0, COL_ITER):
-            head_off = col_idx * BLK_HEADS + tl.arange(0, BLK_HEADS)
+        blk_A_log = tl.load(A_log + head_off, mask=head_mask, other=0.0).to(tl.float32)
+        blk_bias = tl.load(dt_bias + head_off, mask=head_mask, other=0.0).to(tl.float32)
+        neg_exp_A = -tl.exp(blk_A_log)
 
+        for row_idx in range(0, ROW_ITER):
+            batch_off = i_b * ROW_ITER * BLK_BATCHES + row_idx * BLK_BATCHES + tl.arange(0, BLK_BATCHES)
             off = batch_off[:, None] * seq_len * NUM_HEADS + i_s * NUM_HEADS + head_off[None, :]
-            head_mask = head_off < NUM_HEADS
             mask = head_mask[None, :] & (batch_off[:, None] < NUM_BATCHES)
 
-            blk_A_log = tl.load(A_log + head_off, mask=head_mask)
-            blk_a = tl.load(a + off, mask=mask)
-            blk_b = tl.load(b + off, mask=mask)
-            blk_bias = tl.load(dt_bias + head_off, mask=head_mask)
+            blk_a = tl.load(a + off, mask=mask, other=0.0).to(tl.float32)
+            blk_b = tl.load(b + off, mask=mask, other=0.0).to(tl.float32)
 
-            x = blk_a.to(tl.float32) + blk_bias.to(tl.float32)[None, :]
-            softplus_x = tl.where(beta * x <= threshold, (1 / beta) * tl.log(1 + tl.exp(beta * x)), x)
+            x = blk_a + blk_bias[None, :]
+            softplus_x = tl.where(beta * x <= threshold, (1.0 / beta) * tl.log(1.0 + tl.exp(beta * x)), x)
 
-            blk_g = -tl.exp(blk_A_log.to(tl.float32)) * softplus_x
+            blk_g = neg_exp_A[None, :] * softplus_x
             tl.store(g + off, blk_g.to(g.dtype.element_ty), mask=mask)
 
             # compute beta_output = sigmoid(b)
-            blk_beta_output = tl.sigmoid(blk_b.to(tl.float32))
+            blk_beta_output = tl.sigmoid(blk_b)
             tl.store(beta_output + off, blk_beta_output.to(beta_output.dtype.element_ty), mask=mask)
 
 
@@ -64,20 +65,31 @@ def fused_gdn_gating_patch(
     beta: float = 1.0,
     threshold: float = 20.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    if not a.is_contiguous():
+        a = a.contiguous()
+    if not b.is_contiguous():
+        b = b.contiguous()
+    if not A_log.is_contiguous():
+        A_log = A_log.contiguous()
+    if not dt_bias.is_contiguous():
+        dt_bias = dt_bias.contiguous()
+
     batch, num_heads = a.shape
     seq_len = 1
 
+    g = torch.empty(1, batch, num_heads, dtype=torch.float32, device=a.device)
+    beta_output = torch.empty(1, batch, num_heads, dtype=b.dtype, device=b.device)
+    if batch == 0 or num_heads == 0:
+        return g, beta_output
+
     num_cores = get_vectorcore_num()
 
-    BLK_HEADS = 8
+    BLK_HEADS = min(128, triton.next_power_of_2(num_heads))
 
     progs = num_cores
     row_per_core = triton.cdiv(batch, progs)
     BLK_BATCHES = 64
     ROW_ITER = triton.cdiv(row_per_core, BLK_BATCHES)
-
-    g = torch.empty(1, batch, num_heads, dtype=torch.float32, device=a.device)
-    beta_output = torch.empty(1, batch, num_heads, dtype=b.dtype, device=b.device)
 
     grid = (progs, seq_len)
     fused_gdn_gating_kernel[grid](

@@ -55,3 +55,66 @@ def test_fused_gdn_gating_310p_parity_precision():
         atol=1e-2,
         equal_nan=True,
     )
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+)
+@pytest.mark.parametrize("num_tokens", [0, 1, 16, 64, 2048])
+@pytest.mark.parametrize("num_heads", [8, 24, 32, 48])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_fused_gdn_gating_non_contiguous_and_shapes(
+    num_tokens: int, num_heads: int, dtype: torch.dtype
+):
+    init_device_properties_triton()
+    torch.manual_seed(7)
+    device = "npu"
+
+    A_log = torch.randn(num_heads, dtype=torch.float32, device=device) * 0.2
+    dt_bias = torch.randn(num_heads, dtype=dtype, device=device) * 0.2
+    # Non-contiguous views from fused ba projection (previously corrupted silently)
+    ba = torch.randn(num_tokens, num_heads * 2, dtype=dtype, device=device)
+    a_nc, b_nc = ba.chunk(2, dim=-1)
+
+    tri_g, tri_beta = fused_gdn_gating_patch(A_log=A_log, a=a_nc, b=b_nc, dt_bias=dt_bias)
+    assert tri_g.shape == (1, num_tokens, num_heads) and tri_g.dtype == torch.float32
+    assert tri_beta.shape == (1, num_tokens, num_heads) and tri_beta.dtype == dtype
+    if num_tokens > 0:
+        ref_g, ref_beta = fused_gdn_gating_pytorch(
+            A_log=A_log, a=a_nc.contiguous(), b=b_nc.contiguous(), dt_bias=dt_bias
+        )
+        tol = 1e-2 if dtype in (torch.bfloat16, torch.float16) else 1e-4
+        torch.testing.assert_close(tri_g.cpu(), ref_g.cpu(), rtol=tol, atol=tol)
+        torch.testing.assert_close(tri_beta.float().cpu(), ref_beta.float().cpu(), rtol=tol, atol=tol)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+)
+def test_fused_gdn_gating_npu_graph_replay():
+    init_device_properties_triton()
+    torch.manual_seed(11)
+    device = "npu"
+    B, H = 16, 32
+
+    A_log = torch.randn(H, dtype=torch.float32, device=device) * 0.2
+    dt_bias = torch.randn(H, dtype=torch.bfloat16, device=device) * 0.2
+    a_buf = torch.randn(B, H, dtype=torch.bfloat16, device=device)
+    b_buf = torch.randn(B, H, dtype=torch.bfloat16, device=device)
+    g_out = torch.empty(1, B, H, dtype=torch.float32, device=device)
+    beta_out = torch.empty(1, B, H, dtype=torch.bfloat16, device=device)
+
+    g = torch.npu.NPUGraph()
+    with torch.npu.graph(g):
+        g_t, beta_t = fused_gdn_gating_patch(A_log=A_log, a=a_buf, b=b_buf, dt_bias=dt_bias)
+        g_out.copy_(g_t)
+        beta_out.copy_(beta_t)
+
+    a_buf.copy_(torch.randn(B, H, dtype=torch.bfloat16, device=device))
+    b_buf.copy_(torch.randn(B, H, dtype=torch.bfloat16, device=device))
+    g.replay()
+    torch.npu.synchronize()
+
+    ref_g, ref_beta = fused_gdn_gating_pytorch(A_log=A_log, a=a_buf, b=b_buf, dt_bias=dt_bias)
+    torch.testing.assert_close(g_out.cpu(), ref_g.cpu(), rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(beta_out.float().cpu(), ref_beta.float().cpu(), rtol=1e-2, atol=1e-2)
