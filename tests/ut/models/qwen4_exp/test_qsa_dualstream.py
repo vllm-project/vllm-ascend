@@ -84,6 +84,7 @@ def test_overlap_submits_both_branches_before_cache_transaction(monkeypatch, sta
         yield
 
     main, aux = Stream("main"), Stream("aux")
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: True)
     monkeypatch.setattr(torch.npu, "current_stream", lambda: main)
     monkeypatch.setattr(qsa, "attention_calculation_stream", lambda: aux)
     monkeypatch.setattr(qsa, "npu_stream_switch", switch)
@@ -130,3 +131,60 @@ def test_overlap_metadata_rejects_unavailable_or_pcp_work(metadata):
     torch.nn.Module.__init__(layer)
     layer.indexer = SimpleNamespace(_metadata=lambda: metadata)
     assert layer._indexer_overlap_metadata() is None
+
+
+@pytest.mark.parametrize("mode", ["shared", "algorithm", "group", "padding", "communication", "scheme", "scale_rows"])
+def test_shared_mx_input_requires_identical_quantization_contract(mode):
+    from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
+    from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
+
+    methods = [AscendW8A8MXFP8DynamicLinearMethod.__new__(AscendW8A8MXFP8DynamicLinearMethod) for _ in range(2)]
+    for method in methods:
+        method.group_size = 32
+        method.dynamic_mx_quant_scale_alg = 0
+    prepared = PreparedLinearInput(
+        torch.zeros(4, 2560), torch.ones(3 if mode == "scale_rows" else 4, 40, 2), torch.bfloat16
+    )
+    methods[0].prepare_input_for_overlap = Mock(return_value=prepared)
+    if mode == "algorithm":
+        methods[1].dynamic_mx_quant_scale_alg = 1
+    if mode == "group":
+        methods[1].group_size = 64
+    main = SimpleNamespace(quant_method=SimpleNamespace(quant_method=methods[0]), custom_op=None)
+    side = SimpleNamespace(quant_method=SimpleNamespace(quant_method=methods[1]))
+    if mode == "padding":
+        side.mxfp8_tp_padding = (0, 32)
+    if mode == "communication":
+        main.custom_op = object()
+    if mode == "scheme":
+        side.quant_method.quant_method = object()
+    layer = qsa.AscendQwen4ExpQSAAttention.__new__(qsa.AscendQwen4ExpQSAAttention)
+    torch.nn.Module.__init__(layer)
+    layer.qkv_proj = main
+    layer.indexer = SimpleNamespace(index_qk_proj=side)
+    actual = layer._prepare_shared_qsa_input(torch.zeros(4, 2560, dtype=torch.bfloat16))
+    assert (actual is prepared) if mode == "shared" else (actual is None)
+    assert methods[0].prepare_input_for_overlap.call_count == (1 if mode in ["shared", "scale_rows"] else 0)
+
+
+@pytest.mark.parametrize("mtp", [False, True])
+def test_eager_fallback_does_not_fork_or_change_packed_projection(monkeypatch, mtp):
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(qsa, "attention_calculation_stream", Mock(side_effect=AssertionError("Unexpected fork")))
+    layer = qsa.AscendQwen4ExpQSAAttention.__new__(qsa.AscendQwen4ExpQSAAttention)
+    torch.nn.Module.__init__(layer)
+    layer.layer_name = "mtp.layers.0.attn" if mtp else "layers.3.attn"
+    rotary = SimpleNamespace(_match_cos_sin_cache_dtype=Mock())
+    raw = SimpleNamespace(num_actual_tokens=2)
+    layer.indexer = SimpleNamespace(_metadata=lambda: (raw, raw), rotary_emb=rotary)
+    layer.rotary_emb = rotary
+    layer._prepare_shared_qsa_input = Mock(return_value=None)
+    packed = torch.zeros(2, 24)
+    layer.qkv_proj = Mock(return_value=(packed, None))
+    layer._run_qsa = Mock()
+    h, p, out, gate = torch.zeros(2, 8), torch.arange(2), torch.zeros(2, 2, 4), torch.ones(2, 2, 4)
+    layer._forward_dualstream_with_output(h, p, out, gate)
+    layer.qkv_proj.assert_called_once_with(h)
+    assert layer._run_qsa.call_args.kwargs["qkv"] is packed
+    assert layer._run_qsa.call_args.kwargs["gate"] is gate
+    assert layer._prepare_shared_qsa_input.call_count == (0 if mtp else 1)
