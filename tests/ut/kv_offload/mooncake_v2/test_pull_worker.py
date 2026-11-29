@@ -1319,6 +1319,7 @@ def test_handle_requests_attributes_failed_tp_to_affected_requests(
         )
     )
 
+    thread._verify_remote_leases = MagicMock(return_value=set())
     completed_future: Future[None] = Future()
     completed_future.set_result(None)
     completed_result = MagicMock(wraps=completed_future.result)
@@ -2294,6 +2295,42 @@ def test_compute_block_ids_across_unequal_block_size_dcp_matrix(
     assert result == expected
 
 
+@pytest.mark.parametrize("mode", ["batch", "request"])
+def test_read_lease_is_checked_after_all_transfer_tasks_complete(mode: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    thread = make_thread(pull_transfer_mode=mode)
+    events = []
+    remote = make_metadata_groups(pp_metadata=make_pp_metadata())
+    thread._get_remote_metadata = MagicMock(return_value=remote)
+    thread.remote_tp_rank_groups = {"engine-p": {0: {}}}
+    thread.remote_layer_index_pairs = {"engine-p": {0: []}}
+    thread._build_transfer_block_buckets = MagicMock(return_value=({(0, 0): {}}, {(0, 0): {"r"}}))
+    future: Future[None] = Future()
+    future.set_result(None)
+    original_result = future.result
+
+    def finish():
+        events.append("read completed")
+        return original_result()
+
+    monkeypatch.setattr(future, "result", finish)
+    thread.executor = MagicMock()
+    thread.executor.submit.return_value = future
+
+    def verify(*args):
+        assert events == ["read completed"]
+        events.append("lease checked")
+        return {"r"}
+
+    thread._verify_remote_leases = verify
+    thread.add_requests("engine-p", {"r": make_req_meta()})
+    thread._process_next()
+    assert thread.get_and_clear_finished_requests() == KVConnectorTransferResults(
+        finished_recving={"r"},
+        failed_recving={"r"},
+    )
+    assert events == ["read completed", "lease checked"]
+
+
 @pytest.mark.parametrize(("local_tp", "remote_tp"), [(4, 8), (8, 4), (4, 4), (2, 3)])
 @pytest.mark.parametrize("remote_pcp", [1, 2])
 def test_replicated_mamba_selects_one_complete_producer_replica(local_tp: int, remote_tp: int, remote_pcp: int) -> None:
@@ -2606,6 +2643,7 @@ def test_pull_modes_preserve_addresses_and_select_read_granularity(mode, read_co
     options = {} if mode == "request" else {"pull_transfer_mode": mode}
     config = SimpleNamespace(kv_transfer_config=SimpleNamespace(get_from_extra_config=options.get))
     thread = make_thread(pull_transfer_mode=MooncakePullRecvingThread._get_pull_transfer_mode(config))
+    thread._verify_remote_leases = MagicMock(return_value=set())
     thread._get_remote_metadata = MagicMock(return_value=make_metadata_groups(pp_metadata=make_pp_metadata()))
     thread.remote_tp_rank_groups = {"engine-p": {0: {(0, 0): [[0]]}}}
     thread.remote_layer_index_pairs = {"engine-p": {0: [(0, 0)]}}
@@ -2643,6 +2681,7 @@ def test_pull_modes_preserve_addresses_and_select_read_granularity(mode, read_co
 @pytest.mark.parametrize("failure", ["submit", "read"])
 def test_request_completion_drains_reads(failure, monkeypatch):
     thread = make_thread(pull_transfer_mode="request", device=0, ready_event=threading.Event())
+    thread._verify_remote_leases = MagicMock(return_value=set())
     remote = make_metadata_groups(pp_metadata=make_pp_metadata())
     remote.metadata_by_pp_rank[1] = remote.metadata_by_pp_rank[0]
     thread._get_remote_metadata = MagicMock(return_value=remote)
@@ -2727,6 +2766,7 @@ def test_callback_registration_failure_drains_and_finishes_once(registration, mo
 @pytest.mark.parametrize("mode", ["request", "batch"])
 def test_pull_fallback_drains_before_finish_and_keeps_other_engines(mode, monkeypatch):
     thread = make_thread(pull_transfer_mode=mode, device=0, ready_event=threading.Event())
+    thread._verify_remote_leases = MagicMock(return_value=set())
     pending: Future[None] = Future()
     healthy: Future[None] = Future()
     healthy.set_result(None)
