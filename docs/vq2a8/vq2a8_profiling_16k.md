@@ -1,6 +1,6 @@
 # VQ2A8 16K 输入 profiling
 
-用于分析 TTFT、TPOT 和吞吐瓶颈。脚本为 [run_vq2a8_profile_16k.sh](../../run_vq2a8_profile_16k.sh)，
+用于分析 TTFT、TPOT 和吞吐瓶颈。脚本为 [run_vq2a8_profile_16k.sh](../../tools/run_vq2a8_profile_16k.sh)，
 默认 950DT 四卡 TP4/EP4，输入 **16384 token**，每条请求输出 **10 token**，并发默认 1。
 输入使用官方 `prefix_repetition`，共享前缀长度为 0，关闭 Prefix Cache；`--ignore-eos` 防止提前结束。
 
@@ -14,7 +14,7 @@ DSpark、异步调度和 DSA 多流保持关闭。当前脚本只做 TP4，不�
 
 ```bash
 cd /home/g00872988/vllm-ascend-vq2a8
-bash run_vq2a8_profile_16k.sh serve
+bash tools/run_vq2a8_profile_16k.sh serve
 ```
 
 脚本调用 `tools/serve_vq2a8.py --profile-dir ...`，由现有启动工具生成官方 `--profiler-config`，
@@ -31,7 +31,7 @@ bash run_vq2a8_profile_16k.sh serve
 
 ```bash
 cd /home/g00872988/vllm-ascend-vq2a8
-CONCURRENCY=1 bash run_vq2a8_profile_16k.sh run
+CONCURRENCY=1 bash tools/run_vq2a8_profile_16k.sh run
 ```
 
 每次只测一档，并按以下顺序执行：
@@ -49,7 +49,7 @@ CONCURRENCY=1 bash run_vq2a8_profile_16k.sh run
 C1 先看没有其他请求干扰时的耗时，再手动选当前吞吐测试中有问题的并发档，例如：
 
 ```bash
-CONCURRENCY=16 bash run_vq2a8_profile_16k.sh run
+CONCURRENCY=16 bash tools/run_vq2a8_profile_16k.sh run
 # 需要时改为 32 或 64，范围为 1～64；不用重启服务。
 ```
 

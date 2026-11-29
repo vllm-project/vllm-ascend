@@ -42,7 +42,7 @@ case "$ACTION" in
         ;;
     run) ;;
     -h|--help)
-        echo 'Usage: bash run_vq2a8_profile_16k.sh serve | run'
+        echo 'Usage: bash tools/run_vq2a8_profile_16k.sh serve | run'
         echo 'Client: CONCURRENCY=1 (1..64); 16384 input tokens, 10 output tokens, TP4/EP4, PC0.'
         exit 0
         ;;

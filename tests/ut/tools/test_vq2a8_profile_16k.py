@@ -19,7 +19,7 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 
 @pytest.fixture
 def profile_client(tmp_path):
-    source = (REPO_ROOT / "run_vq2a8_profile_16k.sh").read_text()
+    source = (REPO_ROOT / "tools/run_vq2a8_profile_16k.sh").read_text()
     model_path = source.split("\nMODEL_PATH=", 1)[1].splitlines()[0]
     source = source.replace("cd /home/g00872988/vllm-ascend-vq2a8", f"cd {shlex.quote(str(REPO_ROOT))}")
     script = tmp_path / "client.sh"
