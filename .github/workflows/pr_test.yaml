@@ -238,6 +238,8 @@ jobs:
 
       - name: Run mypy
         run: |
+          # msgspec 0.23 uses TypeForm, which requires mypy 2.1 or newer.
+          python3 -m pip install --no-deps 'msgspec==0.22.0'
           PYTHONPATH="$PYTHONPATH:$(pwd)/vllm-empty"
           export PYTHONPATH
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
