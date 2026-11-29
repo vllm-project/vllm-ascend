@@ -31,6 +31,7 @@ from torch.nn.functional import pad
 from vllm.config import get_current_vllm_config_or_none
 from vllm.logger import logger
 
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import enable_custom_op
 
@@ -58,6 +59,12 @@ _QUANT_SETTING_MAP: dict[QuantType, tuple[int, int | None, int | None]] = {
     QuantType.W4A8MXFP: (_CANN_MEGA_MOE_QUANT_MODE_MXFP, _CANN_ACL_FLOAT8_E4M3FN, _CANN_ACL_FLOAT4_E2M1),
     QuantType.W4A4MXFP: (_CANN_MEGA_MOE_QUANT_MODE_MXFP, _CANN_ACL_FLOAT4_E2M1, _CANN_ACL_FLOAT4_E2M1),
 }
+
+# Quant types dispatched as INT8. The CANN MegaMoe operator of an MXFP-only
+# platform (CANN_MEGAMOE_MXFP, i.e. Ascend 950) accepts dispatch_quant_mode 0 or
+# 4 only, so these combinations are documented as A2/A3-only and have to be
+# rejected where the settings are chosen, not left to the operator.
+_MEGAMOE_INT_DISPATCH_QUANT_TYPES = frozenset({QuantType.W8A8, QuantType.W4A8})
 
 
 def async_all_to_all(input_, output_split_sizes, input_split_sizes, group, event=None):
@@ -305,6 +312,16 @@ def _get_cann_mega_moe_quant_settings(quant_type: QuantType) -> tuple[int, int |
             "MegaMoe integration supports W8A8/W4A8 INT on A2/A3 and W8A8MXFP/W4A8MXFP/W4A4MXFP on A5 "
             "MegaMoe platforms for now. "
             f"Unsupported quant type: {quant_type}."
+        )
+
+    if quant_type in _MEGAMOE_INT_DISPATCH_QUANT_TYPES and get_current_hardware_profile().supports(
+        HardwareCapability.CANN_MEGAMOE_MXFP
+    ):
+        raise RuntimeError(
+            f"CANN MegaMoe on this platform is MXFP-only, and {quant_type.name} dispatches as INT8 "
+            "(dispatch_quant_mode=2), which the operator rejects. INT W8A8/W4A8 MegaMoe is supported "
+            "on A2/A3 only; on Ascend 950 use the official MXFP checkpoint with "
+            "--quantization deepseek_v4_fp8."
         )
 
     mega_moe_quant_settings = _QUANT_SETTING_MAP[quant_type]
