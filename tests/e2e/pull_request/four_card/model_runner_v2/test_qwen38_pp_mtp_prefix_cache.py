@@ -35,8 +35,11 @@ POOL_PROMPT_TOKENS = 16388
 # chunk (16,129..16,388) does not backfill lcm block 17, so the pool reuses
 # 17 x 896 = 15,232 hit tokens. Tail-block publication is tracked separately.
 POOL_EXPECTED_HIT_TOKENS = POOL_PROMPT_TOKENS // POOL_LCM_BLOCK_SIZE * POOL_LCM_BLOCK_SIZE - POOL_LCM_BLOCK_SIZE
-# Perf prompt: 32 lcm blocks plus a tail -> 28,672 / 31,857 = 90% hit.
-POOL_PERF_PROMPT_TOKENS = 32 * POOL_LCM_BLOCK_SIZE + 32 * POOL_LCM_BLOCK_SIZE // 9
+# Perf prompt: exactly 10 lcm blocks. The pool Mamba checkpoint drops one
+# block, and the local prefix cache cannot reuse the trailing block of a
+# block-aligned prompt, so both legs hit 9 x 896 = 8,064 tokens
+# (90%) and prefill the same 896 tokens.
+POOL_PERF_PROMPT_TOKENS = 10 * POOL_LCM_BLOCK_SIZE
 POOL_MAX_MODEL_LEN = max(POOL_PROMPT_TOKENS, POOL_PERF_PROMPT_TOKENS) + 128
 
 MAX_MODEL_LEN = POOL_MAX_MODEL_LEN
