@@ -92,6 +92,7 @@ def build(channels: int, history: int, align: bool, index_dtype: str):
         AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(0);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(0);
     }
+    AscendC::PipeBarrier<PIPE_ALL>();
     """
     elements = history * tile
     elem_bytes = {"bfloat16_t": 2, "int64_t": 8, "int32_t": 4}
@@ -138,7 +139,7 @@ def build(channels: int, history: int, align: bool, index_dtype: str):
                 T._src_code(code)
 
     return tilelang.compile(
-        compact_history.with_attr("global_symbol", f"a3_compact_v3_{channels}_{history}_{int(align)}_{index_dtype}"),
+        compact_history.with_attr("global_symbol", f"a3_compact_v3_1_{channels}_{history}_{int(align)}_{index_dtype}"),
         target="ascendc",
         platform="A3",
     )

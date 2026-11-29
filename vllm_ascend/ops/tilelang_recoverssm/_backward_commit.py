@@ -144,8 +144,12 @@ def build(align: bool):
                     const int nn = ncnt < 4 ? ncnt : 4;
                     auto nsb = (__gm__ bfloat16_t*)(cache_table ? table_ub.GetValue(nlay) : table.GetValue(nlay));
                     const int64_t nss = cache_table ? table_ub.GetValue(layers + nlay) : table.GetValue(layers + nlay);
-                    auto nrb = (__gm__ float*)(cache_table ? table_ub.GetValue(2 * layers + nlay) : table.GetValue(2 * layers + nlay));
-                    const int64_t nrs = cache_table ? table_ub.GetValue(3 * layers + nlay) : table.GetValue(3 * layers + nlay);
+                    auto nrb = (__gm__ float*)(
+                        cache_table ? table_ub.GetValue(2 * layers + nlay) : table.GetValue(2 * layers + nlay)
+                    );
+                    const int64_t nrs = (
+                        cache_table ? table_ub.GetValue(3 * layers + nlay) : table.GetValue(3 * layers + nlay)
+                    );
                     state.SetGlobalBuffer(nsb + nsp * nss);
                     replay.SetGlobalBuffer(nrb + nsp * nrs);
                     AscendC::DataCopy(half[nxt * 8192], state[offset], 8192);
@@ -163,8 +167,12 @@ def build(align: bool):
                 const int cur_cnt = counts.GetValue(cur_row);
                 const int64_t cur_dst = finals.GetValue(cur_row);
                 const int n = cur_cnt < 4 ? cur_cnt : 4;
-                auto cur_sbase = (__gm__ bfloat16_t*)(cache_table ? table_ub.GetValue(cur_lay) : table.GetValue(cur_lay));
-                const int64_t cur_sstride = cache_table ? table_ub.GetValue(layers + cur_lay) : table.GetValue(layers + cur_lay);
+                auto cur_sbase = (__gm__ bfloat16_t*)(
+                    cache_table ? table_ub.GetValue(cur_lay) : table.GetValue(cur_lay)
+                );
+                const int64_t cur_sstride = (
+                    cache_table ? table_ub.GetValue(layers + cur_lay) : table.GetValue(layers + cur_lay)
+                );
                 @BOUNDARY_DECL@
 
                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(cur);
@@ -209,6 +217,13 @@ def build(align: bool):
                 AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(cur);
             }
             const int last_buf = (total_waves - 1) & 1;
+            // The final iteration skips prefetch, so the penultimate slot's
+            // reuse events have no consumer in the loop either.
+            if (total_waves > 1) {
+                const int prev_buf = last_buf ^ 1;
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(prev_buf);
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(prev_buf);
+            }
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(last_buf);
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(last_buf);
         }
@@ -223,10 +238,18 @@ def build(align: bool):
             for (int cur_lay = 0; cur_lay < layers; ++cur_lay) {
                 const int half_off = 0;
                 const int rec_off = 0;
-                auto cur_sbase = (__gm__ bfloat16_t*)(cache_table ? table_ub.GetValue(cur_lay) : table.GetValue(cur_lay));
-                const int64_t cur_sstride = cache_table ? table_ub.GetValue(layers + cur_lay) : table.GetValue(layers + cur_lay);
-                auto cur_rbase = (__gm__ float*)(cache_table ? table_ub.GetValue(2 * layers + cur_lay) : table.GetValue(2 * layers + cur_lay));
-                const int64_t cur_rstride = cache_table ? table_ub.GetValue(3 * layers + cur_lay) : table.GetValue(3 * layers + cur_lay);
+                auto cur_sbase = (__gm__ bfloat16_t*)(
+                    cache_table ? table_ub.GetValue(cur_lay) : table.GetValue(cur_lay)
+                );
+                const int64_t cur_sstride = (
+                    cache_table ? table_ub.GetValue(layers + cur_lay) : table.GetValue(layers + cur_lay)
+                );
+                auto cur_rbase = (__gm__ float*)(
+                    cache_table ? table_ub.GetValue(2 * layers + cur_lay) : table.GetValue(2 * layers + cur_lay)
+                );
+                const int64_t cur_rstride = (
+                    cache_table ? table_ub.GetValue(3 * layers + cur_lay) : table.GetValue(3 * layers + cur_lay)
+                );
                 @BOUNDARY_DECL@
 
                 state.SetGlobalBuffer(cur_sbase + sp * cur_sstride);
@@ -282,6 +305,8 @@ def build(align: bool):
             }
         }
     }
+    // Retire pending work on every pipe before another kernel reuses the AIV.
+    AscendC::PipeBarrier<PIPE_ALL>();
     """
 
     elem_bytes = {"bfloat16_t": 2, "float": 4, "int32_t": 4, "int64_t": 8}
@@ -331,7 +356,7 @@ def build(align: bool):
                 T._src_code(code)
 
     return tilelang.compile(
-        recover_backward.with_attr("global_symbol", f"a3_recover_backward_v3_{int(align)}"),
+        recover_backward.with_attr("global_symbol", f"a3_recover_backward_v3_1_{int(align)}"),
         target="ascendc",
         platform="A3",
     )

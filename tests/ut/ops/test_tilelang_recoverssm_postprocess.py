@@ -36,7 +36,9 @@ def test_commit_dispatches_dynamic_batch_and_layers_by_default(monkeypatch, alig
     original.assert_not_called()
 
 
-@pytest.mark.parametrize(("channels", "history", "layers", "dim_stride"), [(10240, 9, 1, None), (10240, 9, 1, 1), (5120, 3, 36, 1)])
+@pytest.mark.parametrize(
+    ("channels", "history", "layers", "dim_stride"), [(10240, 9, 1, None), (10240, 9, 1, 1), (5120, 3, 36, 1)]
+)
 @pytest.mark.parametrize("align", [False, True])
 def test_compact_accepts_channel_contiguous_tables(monkeypatch, channels, history, layers, dim_stride, align):
     ref = torch.empty((66, history + 3, channels), device="meta", dtype=torch.bfloat16).transpose(1, 2)

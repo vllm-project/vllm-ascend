@@ -118,11 +118,7 @@ def build_pipeline(
     if address_mode == "replay_i32" and pages * replay_stride > 2**31:
         raise ValueError("Replay element offsets exceed int32")
     slots_size = (
-        (rows + 1) * 4
-        if compacted_meta
-        else rows * 2
-        if use_address_table
-        else (rows - 1) * page_index_stride + 1
+        (rows + 1) * 4 if compacted_meta else rows * 2 if use_address_table else (rows - 1) * page_index_stride + 1
     )
     waves = (jobs + 23) // 24
     arrays = [
@@ -426,9 +422,7 @@ def build_pipeline(
                             ):
                                 next_row = row + 3
                                 next_raw = (
-                                    slots[(1 + next_row) * 4]
-                                    if compacted_meta
-                                    else slots[next_row * page_index_stride]
+                                    slots[(1 + next_row) * 4] if compacted_meta else slots[next_row * page_index_stride]
                                 )
                                 next_page = T.min(T.max(next_raw, 0), pages - 1)
                                 next_base = (
@@ -546,6 +540,7 @@ def build_pipeline(
                 for tail in T.serial(depth):
                     if core + 24 * tail < active_jobs:
                         T.wait_cross_flag(6)
+                T._src_code("AscendC::PipeBarrier<PIPE_ALL>();")
             with T.Scope("V"):
                 T._src_code(source)
 
@@ -751,6 +746,7 @@ for (int wave=0, job=group; job<active_jobs; ++wave,job+=24) {
     U2G(og[(begin*24+head)*128],outputs,count,width,3072,bfloat16_t);
     PipeBarrier<PIPE_ALL>();
 }
+PipeBarrier<PIPE_ALL>();
 #undef G2U
 #undef U2G
 #undef U2G_REPLAY_FIELDS

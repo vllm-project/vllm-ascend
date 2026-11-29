@@ -98,42 +98,60 @@ def pack_model_verify(
     SCAN_BLOCK: tl.constexpr = 64,
 ):
     program = tl.program_id(0)
-    if program < JOBS:
-        row = program // 8
-        head = program % 8
-        begin = tl.load(Starts + row)
-        end = tl.load(Starts + row + 1)
+    TILE_JOBS: tl.constexpr = JOBS // 2
+    if program < TILE_JOBS:
+        pair = program % 4
         if HAS_STEP_META:
-            compact_row = tl.load(Meta + (ROWS + 1 + row) * 4)
-            valid = compact_row >= 0
+            compact_row = program // 4
+            total_valid = tl.load(Meta + 0)
+            valid = compact_row < total_valid
+            begin = 0
+            end = 0
+            if valid:
+                m_off = (1 + compact_row) * 4
+                begin = tl.load(Meta + m_off + 2)
+                end = tl.load(Meta + m_off + 3)
         else:
+            row = program // 4
+            begin = tl.load(Starts + row)
+            end = tl.load(Starts + row + 1)
             valid = (begin >= 0) & (end <= TOKENS) & (end > begin) & (end - begin <= 4)
             compact_row = 0
             if valid:
                 compact_row, _ = _scan_valid_rows(Starts, row, TOKENS, ROWS, SCAN_BLOCK)
         if valid:
-            out_job = compact_row * 8 + head
+            out_job = compact_row * 8 + pair * 2
             plane = tl.arange(0, 8)
-            cols = tl.arange(0, 128)
+            cols = tl.arange(0, 256)
             qk_token = begin + plane % 4
-            element = head * 128 + cols[None, :]
+            element = pair * 256 + cols[None, :]
             qk_active = qk_token < end
             key = tl.load(K + qk_token[:, None] * K_STRIDE + element, (qk_active & (plane < 4))[:, None], other=0)
             query = tl.load(Q + qk_token[:, None] * Q_STRIDE + element, (qk_active & (plane >= 4))[:, None], other=0)
             raw = tl.where(plane[:, None] < 4, key, query)
-            # Dense [8, 128] contiguous 2 KiB store; AIC clears qk_l1[8:16] once in L1.
-            tl.store(Packed + out_job * 1024 + plane[:, None] * 128 + cols[None, :], raw)
-            fp32 = raw.to(tl.float32)
-            norm = tl.rsqrt(tl.sum(fp32 * fp32, axis=1) + 1e-6)
-            tl.store(Gates + out_job * 48 + 32 + plane, norm)
+            # Permute [8, 256] -> [2, 8, 128] -> [16, 128] in UB for a single contiguous 4 KiB burst store.
+            dense_raw = tl.reshape(tl.permute(tl.reshape(raw, (8, 2, 128)), (1, 0, 2)), (16, 128))
+            rows16 = tl.arange(0, 16)
+            cols128 = tl.arange(0, 128)
+            tl.store(Packed + out_job * 1024 + rows16[:, None] * 128 + cols128[None, :], dense_raw)
+            fp32 = dense_raw.to(tl.float32)
+            norm = tl.reshape(tl.rsqrt(tl.sum(fp32 * fp32, axis=1) + 1e-6), (2, 8))
+            tl.store(Gates + (out_job + tl.arange(0, 2)[:, None]) * 48 + 32 + plane[None, :], norm)
     else:
-        row = program - JOBS
-        begin = tl.load(Starts + row)
-        end = tl.load(Starts + row + 1)
         if HAS_STEP_META:
-            compact_row = tl.load(Meta + (ROWS + 1 + row) * 4)
-            valid = compact_row >= 0
+            compact_row = program - TILE_JOBS
+            total_valid = tl.load(Meta + 0)
+            valid = compact_row < total_valid
+            begin = 0
+            end = 0
+            if valid:
+                m_off = (1 + compact_row) * 4
+                begin = tl.load(Meta + m_off + 2)
+                end = tl.load(Meta + m_off + 3)
         else:
+            row = program - TILE_JOBS
+            begin = tl.load(Starts + row)
+            end = tl.load(Starts + row + 1)
             valid = (begin >= 0) & (end <= TOKENS) & (end > begin) & (end - begin <= 4)
             compact_row, total_valid = _scan_valid_rows(Starts, row, TOKENS, ROWS, SCAN_BLOCK)
             if row == 0:
@@ -368,7 +386,7 @@ def run_model_verify(
     with _workspace(q.device, stream, rows, capturing) as buffers:
         packed, gates, projection, gram, owned_meta = buffers
         meta_tensor = owned_meta if step_meta is None else step_meta.view(-1)
-        pack_model_verify[(jobs + rows,)](
+        pack_model_verify[(jobs // 2 + rows,)](
             q,
             k,
             a,
