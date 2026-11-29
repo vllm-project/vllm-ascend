@@ -377,6 +377,8 @@ def test_config_env_resolves_an_aliased_envs_block():
 def test_source_never_uses_a_shell_keyword_or_splits_a_command():
     source = Path(parity.__file__).read_text(encoding="utf-8")
     assert "shell=True" not in source
+    assert "shell_context=True" in source
+    assert "reject_shell_metacharacters" in source
     assert '["sh", "-c"' in source
     assert "display.split" not in source
     assert "rendered.split" not in source
@@ -388,6 +390,27 @@ def test_file_descriptor_module_shadow_is_avoided():
     source = Path(parity.__file__).read_text(encoding="utf-8")
     assert "sys.path.pop(0)" in source
     assert source.index("sys.path.pop(0)") < source.index("import urllib.request")
+
+
+def test_parse_variables_rejects_shell_metacharacters():
+    """--var values are spliced into sh -c; metacharacters must fail input validation."""
+    for bad in ("A=1;rm -rf /", "A=$(id)", "A=x`id`", "A=1\n2"):
+        with pytest.raises(parity.InputError, match="metacharacter"):
+            parity.parse_variables([bad])
+
+
+def test_stop_kills_group_when_leader_already_exited(tmp_path: Path):
+    """A shell that exits early must not hide children that ignore SIGTERM."""
+    if sys.platform == "win32":
+        pytest.skip("POSIX process groups only")
+    executor = parity.Executor()
+    launch = executor.launch("sleep 30 &", tmp_path, {}, tmp_path / "server.log", None)
+    pgid = parity.LIVE_GROUPS[launch.process.pid]
+    assert not parity._wait_process_group(pgid, 2.0), "the child must outlive the root shell"
+
+    executor.stop(launch, 1.0)
+
+    assert not parity._process_group_alive(pgid)
 
 
 def test_parse_variables_rejects_a_pair_without_a_name():

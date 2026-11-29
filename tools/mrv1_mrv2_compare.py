@@ -285,6 +285,8 @@ def validate_record(record: dict[str, Any], origin: str) -> None:
             continue
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise InputError(f"{origin}: record {record_id!r} logprob[{position}] is not a number: {value!r}")
+        if isinstance(value, float) and not math.isfinite(value):
+            raise InputError(f"{origin}: record {record_id!r} logprob[{position}] is not finite: {value!r}")
 
 
 def index_records(records: list[dict[str, Any]], origin: str) -> dict[str, dict[str, Any]]:

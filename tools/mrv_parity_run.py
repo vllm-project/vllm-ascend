@@ -153,6 +153,24 @@ ATEXIT_STOP_GRACE_SECONDS = 1.0
 REAP_TIMEOUT_SECONDS = 5.0
 MAX_PARENT_CHAIN_DEPTH = 64
 RESERVED_VARIABLES = (RUNNER_ENV, "SERVER_PORT", "PORT", "BACKEND", "CONFIG")
+
+# Values substituted into a serve command end up in Popen(["sh", "-c", ...]).
+# Reject characters that can start a new command, substitute a command or
+# comment out the rest of the line; the templates themselves are trusted, the
+# values are not.
+SHELL_METACHARACTERS = frozenset(";|&$`<>\\\"'\n\r#!")
+
+
+def reject_shell_metacharacters(name: str, value: str) -> None:
+    """Refuse a variable value that could change the meaning of a sh -c command."""
+    offending = sorted({character for character in value if character in SHELL_METACHARACTERS})
+    if offending:
+        shown = ", ".join(repr(character) for character in offending)
+        raise InputError(
+            f"variable {name!r} contains shell metacharacter(s) {shown}; refusing to render it into a command"
+        )
+
+
 LIVE_PROCESSES: set[Any] = set()
 LIVE_PORTS: set[int] = set()
 LIVE_GROUPS: dict[int, int] = {}
@@ -497,6 +515,32 @@ class BackendRun:
     readiness_source: str | None = None
 
 
+def _process_group_alive(pgid: int) -> bool:
+    """Whether any process is still a member of the POSIX process group."""
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _signal_process_group(pgid: int, sig: int) -> None:
+    with contextlib.suppress(OSError):
+        os.killpg(pgid, sig)
+
+
+def _wait_process_group(pgid: int, timeout: float) -> bool:
+    """Wait for the group to become empty; True when it did."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not _process_group_alive(pgid):
+            return True
+        time.sleep(0.05)
+    return not _process_group_alive(pgid)
+
+
 class Executor:
     """Runs child commands and servers; the unit tests substitute this class."""
 
@@ -534,33 +578,37 @@ class Executor:
         return Launch(process, log_path, port)
 
     def stop(self, launch: Launch, grace: float) -> int | None:
-        """Stop a server tree: taskkill /T on Windows, SIGTERM to the POSIX group, then reap."""
+        """Stop a server tree: taskkill /T on Windows, the POSIX process group otherwise."""
         process = launch.process
         pgid = LIVE_GROUPS.get(process.pid)
         if is_windows():
             # A reaped pid may already belong to another process: never taskkill it.
             if process.poll() is None:
                 subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], capture_output=True, check=False)
-        elif process.poll() is None:
-            try:
-                if pgid is not None:
-                    os.killpg(pgid, signal.SIGTERM)
-                else:
+            if process.poll() is None:
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    process.wait(timeout=grace)
+                if process.poll() is None:
+                    process.kill()
+        elif pgid is not None:
+            # The group can outlive its leader, so inspect the pgid rather than
+            # the root Popen: a shell that exited early must not hide children.
+            if _process_group_alive(pgid):
+                _signal_process_group(pgid, signal.SIGTERM)
+                if not _wait_process_group(pgid, grace):
+                    _signal_process_group(pgid, FORCE_KILL_SIGNAL)
+                    _wait_process_group(pgid, grace)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                process.wait(timeout=grace)
+        else:
+            if process.poll() is None:
+                with contextlib.suppress(OSError):
                     process.terminate()
-            except OSError:
-                process.terminate()
-        if process.poll() is None:
             try:
                 process.wait(timeout=grace)
             except subprocess.TimeoutExpired:
-                if is_windows():
+                with contextlib.suppress(OSError):
                     process.kill()
-                elif pgid is not None:
-                    with contextlib.suppress(OSError):
-                        os.killpg(pgid, FORCE_KILL_SIGNAL)
-                else:
-                    with contextlib.suppress(OSError):
-                        process.kill()
                 with contextlib.suppress(subprocess.TimeoutExpired):
                     process.wait(timeout=grace)
         if launch.port is not None:
@@ -568,7 +616,7 @@ class Executor:
             LIVE_PORTS.discard(launch.port)
         LIVE_PROCESSES.discard(process)
         SERVER_ROOTS.discard(process.pid)
-        if pgid is not None:
+        if pgid is not None and not _process_group_alive(pgid):
             SERVER_PGIDS.discard(pgid)
             LIVE_GROUPS.pop(process.pid, None)
         return process.returncode
@@ -904,9 +952,18 @@ class VariableResolver:
         return text
 
     def expand(
-        self, text: str, owner: str | None = None, substitute_bare: bool = True
+        self,
+        text: str,
+        owner: str | None = None,
+        substitute_bare: bool = True,
+        shell_context: bool = False,
     ) -> tuple[str, list[tuple[str, str]]]:
-        """Expand placeholders and optionally bare variables; report whatever is left."""
+        """Expand placeholders and optionally bare variables; report whatever is left.
+
+        With shell_context=True the rendered text is about to be spliced into a command
+        run by sh -c, so a value containing shell metacharacters is rejected
+        instead of being rendered.
+        """
         missing: list[tuple[str, str]] = []
 
         def placeholder(match: Any) -> str:
@@ -914,6 +971,8 @@ class VariableResolver:
             if value is None:
                 missing.append((match.group("name"), "placeholder"))
                 return match.group(0)
+            if shell_context:
+                reject_shell_metacharacters(match.group("name"), value)
             return value
 
         expanded = PLACEHOLDER_PATTERN.sub(placeholder, text)
@@ -923,6 +982,8 @@ class VariableResolver:
             if value is None:
                 missing.append((match.group("name"), "variable"))
                 return match.group(0)
+            if substitute_bare and shell_context:
+                reject_shell_metacharacters(match.group("name"), value)
             return value if substitute_bare else match.group(0)
 
         expanded = SHELL_VAR_PATTERN.sub(bare, expanded)
@@ -1002,7 +1063,7 @@ def execute_backend(
                 }
             )
 
-    rendered, missing = resolver.expand(plan.commands[run.backend], substitute_bare=False)
+    rendered, missing = resolver.expand(plan.commands[run.backend], substitute_bare=False, shell_context=True)
     run.rendered = rendered
     record(missing, "command")
     health_url, health_missing = resolver.expand(options.health_url, substitute_bare=False)
@@ -1391,6 +1452,7 @@ def parse_variables(pairs: list[str]) -> dict[str, str]:
             raise InputError(f"--var expects NAME=VALUE, got {pair!r}")
         if name in RESERVED_VARIABLES:
             raise InputError(f"--var {name} is reserved ({', '.join(RESERVED_VARIABLES)}); the executor owns that name")
+        reject_shell_metacharacters(name, value)
         variables[name] = value
     return variables
 

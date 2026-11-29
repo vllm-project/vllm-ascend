@@ -390,6 +390,14 @@ def test_collect_dry_run_builds_payloads(
     assert "seed" not in payloads[1]["payload"]
 
 
+def test_validate_record_rejects_non_finite_logprobs():
+    """NaN/inf used to slip through and made nan > threshold false, i.e. PASS."""
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        record = make_record("p1", ["a"], [bad])
+        with pytest.raises(compare_tool.InputError, match="not finite"):
+            compare_tool.validate_record(record, "mrv1")
+
+
 def test_collect_requires_out_without_dry_run(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
