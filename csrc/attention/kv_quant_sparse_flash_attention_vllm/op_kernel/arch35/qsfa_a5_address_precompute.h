@@ -9,13 +9,14 @@
 #include <cstdint>
 namespace qsfa_a5 {
 inline constexpr uint32_t kNoRopePackedBytes = 528;
+inline constexpr uint32_t kFp4NoRopePackedBytes = 288;
 
 #if defined(__CCE_AICORE__)
 __aicore__
 #endif
-inline constexpr bool SupportsAddressPrecomputeKv(bool isInt8, bool isFp8E4M3, bool noRope)
+inline constexpr bool SupportsAddressPrecomputeKv(bool isInt8, bool isFp8E4M3, bool noRope, bool isFp4 = false)
 {
-    return isInt8 || (isFp8E4M3 && noRope);
+    return isInt8 || isFp4 || (isFp8E4M3 && noRope);
 }
 
 inline constexpr uint64_t PhysicalAddressTableBytes(uint64_t queryRows, uint64_t sparseBlockCount)
