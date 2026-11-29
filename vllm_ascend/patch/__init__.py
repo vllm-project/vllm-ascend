@@ -313,14 +313,12 @@
 #       Remove once upstream exposes the PD role to the coordinator or
 #       removes the EAGLE last-block drop for verified prompt blocks.
 #
-# ** File: platform/patch_gdn_checkpoint_cow.py **
-#   Reserve a fresh local GDN prefix hit's private CoW page for its internal
-#   prefill checkpoint. Scheduler and allocator agree on the request geometry;
-#   the MRV2 builder verifies the copy destination before emitting its offset.
-#   Remove when upstream supports internal checkpoints on CoW input pages.
-#
 # ** 11. File: platform/patch_mamba_block_aligned_split.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   GDN CoW: reserve a private page for a fresh local same-column checkpoint.
+#   Defer to upstream #66938 for supported mid-block resumes. The aligned-hit
+#   fallback makes the shared page private before the existing allocator runs.
+#
 #   1. `vllm.v1.core.sched.scheduler.Scheduler._mamba_block_aligned_split`
 #    Why:
 #       On a PD decode consumer, a request with one prompt token remaining can

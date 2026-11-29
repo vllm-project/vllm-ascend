@@ -11,7 +11,7 @@ from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.kv_cache_interface import MambaSpec
 
 from vllm_ascend.attention import gdn_attn_builder as worker
-from vllm_ascend.patch.platform import patch_gdn_checkpoint_cow as platform
+from vllm_ascend.patch.platform import patch_mamba_block_aligned_split as platform
 
 
 def test_same_column_requires_a_scoped_cow_plan():
@@ -49,6 +49,28 @@ def test_scheduler_defers_to_native_mid_block_reuse(monkeypatch, block_size):
         assert not platform.should_allow_scheduler_cow(sched, req, 640, 1152, 0)
     finally:
         platform._planned_cow.reset(scope)
+
+
+def test_unplanned_request_keeps_native_cache_bookkeeping(monkeypatch):
+    calls = []
+    monkeypatch.setattr(platform, "_original_add_local", lambda *args: calls.append("add"))
+    monkeypatch.setattr(platform, "_original_apply_cow", lambda *args: calls.append("copy"))
+    manager = SimpleNamespace(
+        block_size=1152,
+        req_to_blocks={"native": [object()]},
+        _checkpoints={"native": (1792, 0)},
+        _partial_hit_reqs={},
+        num_cached_block={"native": 0},
+    )
+    scope = platform._planned_cow.set({"other": (1152, 1800)})
+    try:
+        platform._add_local_computed_blocks(manager, "native", (), 1152, 0)
+        platform._apply_cow(manager, "native", 0, None, None)
+    finally:
+        platform._planned_cow.reset(scope)
+    assert calls == ["add", "copy"]
+    assert manager._partial_hit_reqs == {}
+    assert manager.num_cached_block == {"native": 0}
 
 
 def test_checkpoint_exports_only_to_a_new_request_cow_destination(monkeypatch):
