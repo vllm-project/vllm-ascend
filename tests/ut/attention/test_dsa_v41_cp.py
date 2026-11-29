@@ -888,6 +888,7 @@ def runtime(builders, monkeypatch):
         )
         projector.cv_wq_a, projector.cv_wq_b, projector.cv_wkv = map(CVLinearWrapper, (attn.wq_a, attn.wq_b, attn.wkv))
         monkeypatch.setattr(dsa_v41, "get_ascend_config", lambda: SimpleNamespace(multistream_dsv4_dsa_overlap=overlap))
+        monkeypatch.setattr(dsa_v41.AscendDSAV41Impl, "_EAGER_AUX_OVERLAP_MIN_TOKENS", 0)
         monkeypatch.setattr(dsa_v41, "oproj_tp_enable", lambda: False)
         impl = dsa_v41_cp.AscendDSAV41PCPImpl(
             "model.layers.0",

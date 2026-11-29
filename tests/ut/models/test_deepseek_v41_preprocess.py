@@ -165,6 +165,7 @@ def test_preprocess_equivalence_and_stream_dependencies(
     monkeypatch.setattr(torch.npu, "current_stream", lambda: main)
     monkeypatch.setattr(torch.npu, "stream", switch)
     monkeypatch.setattr(dsa_v41, "dsv4_dsa_overlap_stream", lambda: aux)
+    monkeypatch.setattr(dsa_v41.AscendDSAV41Impl, "_EAGER_AUX_OVERLAP_MIN_TOKENS", 0)
     monkeypatch.setattr(dsa_v41, "scatter_cache_sk", scatter)
     monkeypatch.setattr(torch_npu, "npu_dynamic_quant", quantize, raising=False)
     monkeypatch.setattr(torch_npu, "npu_quant_matmul", matmul, raising=False)
