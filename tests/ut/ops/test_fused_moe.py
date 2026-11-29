@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import ast
+import sys
 import weakref
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
@@ -3097,6 +3098,57 @@ def test_runner_preserves_native_shared_scaling(monkeypatch, divide_shared, dtyp
     torch.testing.assert_close(fused, torch.full_like(fused, 3.0 if divides else 6.0), rtol=0, atol=0)
     if shared is not None:
         torch.testing.assert_close(shared, torch.full_like(shared, 1.0 if divides else 2.0), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("constraint", [None, "tp", "scale", "transform", "padding", "superkernel", "gate"])
+def test_shared_gate_add_requires_local_complete_outputs(monkeypatch, constraint):
+    mode = shared_experts_module.SharedExpertParallelMode.SEQUENCE_PARALLEL_SEDP
+    if constraint == "tp":
+        mode = shared_experts_module.SharedExpertParallelMode.TENSOR_PARALLEL
+    runner = AscendMoERunner.__new__(AscendMoERunner)
+    nn.Module.__init__(runner)
+    runner.ascend_shared_experts = SimpleNamespace(
+        layer=SimpleNamespace(expert_gate=None if constraint == "gate" else object()),
+        parallel_mode=lambda: mode,
+    )
+    runner._plain_tail_add = constraint != "superkernel"
+    runner.routed_scaling_factor = 2 if constraint == "scale" else 1
+    runner.routed_output_transform = object() if constraint == "transform" else None
+    runner.moe_config = SimpleNamespace(hidden_dim=128, hidden_dim_unpadded=127 if constraint == "padding" else 128)
+    monkeypatch.setattr(AscendMoERunner, "_megamoe_shared_expert_fused", property(lambda _: False))
+    assert runner._shared_gate_add_enabled is (constraint is None)
+
+
+def test_shared_gate_add_waits_only_after_gate_projection(monkeypatch):
+    events = []
+    hidden = torch.randn(2, 4)
+    shared = torch.randn_like(hidden)
+    routed = torch.randn_like(hidden)
+    gate = torch.randn(2, 1)
+    ready = object()
+    expected = torch.randn_like(hidden)
+
+    def project(x):
+        assert x is hidden
+        events.append("gate")
+        return gate, None
+
+    def combine(s, g, r):
+        assert s is shared and g is gate and r is routed
+        events.append("combine")
+        return expected
+
+    expert = shared_experts_module.AscendSharedExperts.__new__(shared_experts_module.AscendSharedExperts)
+    expert.layer = SimpleNamespace(expert_gate=project)
+    stream = SimpleNamespace(wait_event=lambda event: events.append("wait") if event is ready else None)
+    monkeypatch.setattr(torch.npu, "current_stream", lambda: stream)
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.ops.triton.qwen4_exp.moe_gate_add",
+        SimpleNamespace(shared_expert_gate_add=combine),
+    )
+    assert expert._apply_output_gate(hidden, shared, (routed, ready)) is expected
+    assert events == ["gate", "wait", "combine"]
 
 
 def test_runner_keeps_mega_moe_activation_with_each_layer(monkeypatch):
