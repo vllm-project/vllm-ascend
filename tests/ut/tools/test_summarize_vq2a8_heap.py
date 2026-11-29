@@ -29,6 +29,30 @@ def test_first_native_failure_survives_large_cascading_error_log(tmp_path):
     assert len(excerpt) < 20000
 
 
+def test_official_client_report_keeps_failed_stage_and_uses_actual_point_directory(tmp_path):
+    write_json(tmp_path / "summary.json", {
+        "complete": False, "completed_points": 1, "failed_points": 1,
+        "runs": [{"case": "16k-1k-p0", "concurrency": 2, "repeat": 1, "status": "failed",
+                  "failure": {"stage": "validate_result", "exit_code": 1}}],
+    })
+    directory = tmp_path / "16k-1k-p0_c2_r1"
+    directory.mkdir()
+    (directory / "bench.log").write_text("request failed at C2\n")
+    (directory / "validation.log").write_text("Output token mismatch\n")
+    report = summary.render_run(tmp_path)
+    assert "validate_result" in report and "request failed at C2" in report
+    assert "Output token mismatch" in report
+    assert "Worker 概况" not in report
+
+
+def test_communication_records_survive_large_normal_startup_log(tmp_path):
+    path = tmp_path / "serve.log"
+    path.write_text("loading weights\n" * 5000 + 'ASCEND_HCCL_PG {"action":"reused","rank":2}\n' + "ready\n" * 5000)
+    excerpt = summary.communication_evidence(path)
+    assert 'L5001: ASCEND_HCCL_PG {"action":"reused","rank":2}' in excerpt
+    assert len(excerpt) < 1024
+
+
 def test_current_thread_in_middle_survives_report_section_truncation(tmp_path):
     root = tmp_path / "run"
     workers = root / "workers"

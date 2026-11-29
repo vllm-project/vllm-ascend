@@ -480,6 +480,7 @@ def runtime_record(args, artifacts, command):
         check=False,
     )
     from tools.tests.vq2a8_benchmark_common import runtime_contract
+    from vllm_ascend import envs as ascend_envs
 
     operator_name, operator_schema = runtime_contract()
     compilation = json.loads(value("--compilation-config"))
@@ -506,6 +507,8 @@ def runtime_record(args, artifacts, command):
         "serving_config": serving_config,
         "artifacts": artifacts,
         "versions": versions,
+        "launcher_python": sys.executable,
+        "distributed_environment": ascend_envs.hccl_runtime_environment(),
         "diagnostics": json.loads(value("--additional-config")).get("vq2a8_diagnostics"),
         "model_files_sha256": {
             name: hashlib.sha256((args.model / name).read_bytes()).hexdigest()

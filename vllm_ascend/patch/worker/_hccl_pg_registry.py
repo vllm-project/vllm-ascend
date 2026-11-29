@@ -180,30 +180,41 @@ def _normalize_hccl_pg_options(
     return tuple(sorted(normalized_items))
 
 
-def _has_unknown_non_default_fields(pg_options: object) -> bool:
-    options_dict = None
+def _option_field_names(pg_options: object) -> list[str]:
     if isinstance(pg_options, Mapping):
-        options_dict = dict(pg_options)
-    else:
-        options_dict = vars(pg_options) if hasattr(pg_options, "__dict__") else None
+        return list(pg_options)
+    # Extension-backed options can expose properties as well as __dict__.
+    # Inspecting only instance storage silently misses those properties.
+    instance_fields = vars(pg_options) if hasattr(pg_options, "__dict__") else {}
+    return sorted(set(instance_fields) | {name for name in dir(pg_options) if not name.startswith("_")})
 
-    if options_dict is not None:
-        field_names: list[str] = list(options_dict.keys())
-    else:
-        field_names = [name for name in dir(pg_options) if not name.startswith("_")]
 
-    for name in field_names:
+def describe_hccl_pg_options(pg_options: object) -> dict[str, str]:
+    """Snapshot options for startup logs without initializing a communicator."""
+    fields = {}
+    if pg_options is None:
+        return fields
+    for name in _option_field_names(pg_options):
+        try:
+            value = pg_options[name] if isinstance(pg_options, Mapping) else getattr(pg_options, name)
+            if not callable(value):
+                fields[name] = repr(value)
+        except Exception as error:
+            fields[name] = f"<unreadable: {type(error).__name__}>"
+    return fields
+
+
+def _has_unknown_non_default_fields(pg_options: object) -> bool:
+    for name in _option_field_names(pg_options):
         if name in _AUDITED_PG_OPTION_FIELDS:
             continue
         if name in _REDUNDANT_PG_OPTION_FIELDS:
             continue
         try:
-            if options_dict is not None:
-                value = options_dict[name]
-            else:
-                value = getattr(pg_options, name)
+            value = pg_options[name] if isinstance(pg_options, Mapping) else getattr(pg_options, name)
         except Exception:
-            continue
+            logger.warning("Disabling HCCL process-group reuse because pg_options.%s is unreadable", name)
+            return True
         if callable(value):
             continue
         if _is_default_option_value(name, value):

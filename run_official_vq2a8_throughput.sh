@@ -12,24 +12,66 @@ RANKS=(0)
 : "${GROUP:?Set GROUP to pc0 or pc90 to match the server}"
 MODEL_NAME=${MODEL_NAME:-vq2a8}
 RESULT_ROOT=${RESULT_ROOT:-/home/g00872988/vllm-ascend-vq2a8/benchmark-results/batch-throughput}
-RUN_DIR="$RESULT_ROOT/tp4/$GROUP/$(date +%Y%m%d-%H%M%S)"
-mkdir -p "$RUN_DIR"
-SERVE_LINK="$PWD/benchmark-results/batch-throughput/current-native-tp4-8003"
-SERVE_DIR=$(readlink -e "$SERVE_LINK")
-test -s "$SERVE_DIR/service-runtime.json"
-
 case "$GROUP" in
     pc0) CASES=(4k-2k-p0 16k-1k-p0 64k-1k-p0) ;;
     pc90) CASES=(128k-1k-p90) ;;
     *) exit 2 ;;
 esac
 
+DEFAULT_CASES=("${CASES[@]}")
+if (( $# )); then
+    if [[ "$1" != --cases || $# -lt 2 ]]; then
+        echo "Usage: GROUP=pc0 CONCURRENCIES='1 2' bash $0 [--cases CASE ...]" >&2
+        exit 2
+    fi
+    shift
+    CASES=()
+    for SELECTED in "$@"; do
+        ALLOWED=false
+        for CANDIDATE in "${DEFAULT_CASES[@]}"; do
+            if [[ "$SELECTED" == "$CANDIDATE" ]]; then ALLOWED=true; fi
+        done
+        if [[ "$ALLOWED" != true || " ${CASES[*]-} " == *" $SELECTED "* ]]; then
+            echo "Invalid or repeated case for GROUP=$GROUP: $SELECTED (allowed: ${DEFAULT_CASES[*]})" >&2
+            exit 2
+        fi
+        CASES+=("$SELECTED")
+    done
+fi
+
 BASE_URL=${BASE_URL:-http://127.0.0.1:$PORT}
 read -r -a CONCURRENCY_LIST <<< "${CONCURRENCIES:-1 2 4 8 16 32 64}"
 REPEATS=${REPEATS:-1}
+RUN_DIR="$RESULT_ROOT/tp4/$GROUP/$(date +%Y%m%d-%H%M%S)"
+mkdir -p "$RUN_DIR"
 python -m tools.tests.official_throughput_summary init "$RUN_DIR" \
     --model-path "$MODEL_PATH" --model-name "$MODEL_NAME" --mode tp4 --group "$GROUP" \
     --expected-points "$((${#CASES[@]} * ${#CONCURRENCY_LIST[@]} * REPEATS))"
+ln -sfn "$RUN_DIR" "$RESULT_ROOT/current-official-tp4-$GROUP"
+STAGE=setup
+POINT_ARGS=()
+ROUND_DIR="$RUN_DIR"
+SERVE_LINK="$PWD/benchmark-results/batch-throughput/current-native-tp4-8003"
+SERVE_DIR="$SERVE_LINK"
+record_exit() {
+    local exit_code=$1
+    trap - EXIT
+    if (( exit_code != 0 )); then
+        local command=abort
+        if (( ${#POINT_ARGS[@]} )); then command=fail; fi
+        python -m tools.tests.official_throughput_summary "$command" "$RUN_DIR" \
+            ${POINT_ARGS[@]+"${POINT_ARGS[@]}"} --stage "$STAGE" --exit-code "$exit_code" \
+            --log-dir "$ROUND_DIR" --serve-log "$SERVE_DIR/serve.log" \
+            || echo "Could not publish failure; inspect $ROUND_DIR and $SERVE_DIR/serve.log" >&2
+    fi
+    exit "$exit_code"
+}
+trap 'record_exit $?' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+RESOLVED_SERVE_DIR=$(readlink -e "$SERVE_LINK")
+SERVE_DIR="$RESOLVED_SERVE_DIR"
+test -s "$SERVE_DIR/service-runtime.json"
 curl --fail --silent --show-error "$BASE_URL/health"
 curl --fail --silent --show-error "$BASE_URL/v1/models" > "$RUN_DIR/models.json"
 python - "$RUN_DIR/models.json" "$MODEL_NAME" "$MODEL_PATH" <<'PYMODEL'
@@ -117,6 +159,9 @@ for CASE in "${CASES[@]}"; do
             # 两种权重和 TP/DP 使用相同的负载种子。
             SEED=$((20261121 + CASE_ID * 10000 + C * 10 + REP))
             ROUND_DIR="$RUN_DIR/${CASE}_c${C}_r${REP}"
+            POINT_ARGS=(--case "$CASE" --concurrency "$C" --repeat "$REP" --seed "$SEED"
+                --num-prompts "$N" --input-tokens "$INPUT" --output-tokens "$OUTPUT" --prefix-tokens "$PREFIX")
+            STAGE=reset_prefix_cache
             mkdir -p "$ROUND_DIR"
             curl --fail --silent --show-error -X POST \
                 "$BASE_URL/reset_prefix_cache" > "$ROUND_DIR/reset.json"
@@ -128,6 +173,7 @@ for CASE in "${CASES[@]}"; do
             WARM_SUFFIX=0
             if [[ "$GROUP" == pc0 ]]; then WARM_SUFFIX=$INPUT; fi
             for RANK in "${RANKS[@]}"; do
+                STAGE="warmup_rank${RANK}"
                 vllm bench serve "${COMMON[@]}" \
                     --seed "$SEED" \
                     --header "X-data-parallel-rank=$RANK" \
@@ -142,8 +188,10 @@ for CASE in "${CASES[@]}"; do
                     "$ROUND_DIR/warm-rank${RANK}.json"
             done
 
+            STAGE=metrics_before
             curl --fail --silent --show-error "$BASE_URL/metrics" > "$ROUND_DIR/metrics-before.prom"
             # 不传 rank header，正式请求走官方的 DP 自动路由。
+            STAGE=benchmark
             vllm bench serve "${COMMON[@]}" \
                 --seed "$SEED" \
                 --prefix-repetition-prefix-len "$PREFIX" \
@@ -154,11 +202,15 @@ for CASE in "${CASES[@]}"; do
                 --result-filename result.json \
                 --metadata "mode=tp4" "ep=4" "case=$CASE" "concurrency=$C" "repeat=$REP" "seed=$SEED" \
                 2>&1 | tee "$ROUND_DIR/bench.log"
-            python -m tools.tests.official_throughput_summary update "$RUN_DIR" \
-                --case "$CASE" --concurrency "$C" --repeat "$REP" --seed "$SEED" \
-                --num-prompts "$N" --input-tokens "$INPUT" --output-tokens "$OUTPUT" \
-                --prefix-tokens "$PREFIX"
-            curl --fail --silent --show-error "$BASE_URL/metrics" > "$ROUND_DIR/metrics-after.prom"
+            STAGE=validate_result
+            python -m tools.tests.official_throughput_summary update "$RUN_DIR" "${POINT_ARGS[@]}" \
+                2>&1 | tee "$ROUND_DIR/validation.log"
+            POINT_ARGS=()
+            # Missing final metrics must not discard a completed benchmark.
+            if ! curl --fail --silent --show-error "$BASE_URL/metrics" > "$ROUND_DIR/metrics-after.prom"; then
+                echo 'Final metrics unavailable; cache hit rate cannot be calculated for this point.' \
+                    | tee "$ROUND_DIR/metrics-error.log" >&2
+            fi
         done
     done
 done

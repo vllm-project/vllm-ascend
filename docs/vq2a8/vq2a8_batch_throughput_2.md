@@ -12,7 +12,7 @@
 | 每引擎活动序列上限 | 64 | 16，合计 64 |
 | 每引擎 token 预算 | 8192 | 8192，合计上限 32768 |
 | 总上下文上限 | 136192 | 136192 |
-| 设备内存预算 | 每卡 0.9 | 每卡 0.9 |
+| 设备内存预算 | 每卡 0.8 | 每卡 0.8 |
 | KV block size | 32 | 32 |
 
 DP 每引擎序列数较少，不代表 prefill 需要的 token 预算也同比减少。本次统一每引擎 8192；它是每步上限，实际处理量取决于请求和调度。
@@ -96,7 +96,7 @@ python -u tools/serve_vq2a8.py \
   --parallel-mode tp-ep --ep-size 4 \
   --max-model-len 136192 \
   --max-num-batched-tokens 8192 --max-num-seqs 64 \
-  --memory-fraction 0.9 \
+  --memory-fraction 0.8 \
   --block-size 32 "${CACHE_ARGS[@]}" \
   --enable-log-stats --enable-prompt-tokens-details \
   --tokenizer-mode deepseek_v4 --reasoning-parser deepseek_v4 \
@@ -105,7 +105,8 @@ python -u tools/serve_vq2a8.py \
   2>&1 | tee "$SERVE_DIR/serve.log"
 ```
 
-`--memory-fraction 0.9` 按每卡总内存规划模型执行预算，扣除非 KV 开销后分配 KV。它不保证同时容纳 64 条长请求，先跑 C1 再提高并发。
+`--memory-fraction 0.8` 按每卡总内存规划模型执行预算，扣除非 KV 开销后分配 KV。它不保证同时容纳 64 条长请求，先跑 C1 再提高并发。
+当前恢复测试固定使用 0.8；这不是内存故障已经修复的结论。
 服务每次启动都更新 `SERVE_LINK`。客户端将链接解析为固定目录，保存该轮配置和算子哈希；扫描期间不要重启服务或更换模型。
 DSA 多流默认关闭。单独验证时可添加 `--dsa-overlap`，仅用于 MRV2、TP/DP1、无 DSpark，并先完成 [NPU 对照](decode_profiling.md#14-多流对照)。
 
@@ -129,7 +130,16 @@ GROUP=pc0 CONCURRENCIES=2 \
 ```
 
 `CONCURRENCIES` 按填写顺序执行，可以跳档，例如 `"2 8 16"`；省略时默认测 `1 2 4 8 16 32 64`。
-PC0 的 4K、16K、64K 用例都会使用所选并发，PC90 则用于 128K/P90 用例。
+省略 `--cases` 时，PC0 的 4K、16K、64K 都使用所选并发，PC90 测 128K/P90。
+只跑 16K/1K、并发 2、8 个正式请求：
+
+```bash
+GROUP=pc0 CONCURRENCIES=2 \
+  bash /home/g00872988/vllm-ascend-vq2a8/run_official_vq2a8_throughput.sh --cases 16k-1k-p0
+```
+
+`--cases` 后可按顺序填写多个用例，例如 `16k-1k-p0 64k-1k-p0`；用例必须属于所选 `GROUP`，不能重复。
+恢复测试的完整启动、执行和单文件结果提取见 [1.md](1.md)。
 每档默认正式请求数为 `4×并发`，重复 1 次；例如并发 2 发 8 个正式请求。`summary.json` 按所选档位计算总测试点数，并在每点完成后更新。
 
 首次可用 `CONCURRENCIES=1 NUM_PROMPTS=1` 试跑，正式测试去掉 `NUM_PROMPTS=1`，保留需要的并发选择。
@@ -150,7 +160,10 @@ DP reset 会广播到各引擎，但 API 返回值不能证明每个 rank 都已
 汇总记录模型名称和路径、并行模式、缓存分组，以及每个测试点的输入输出长度、请求数、seed、输出 TPS、QPS、耗时和延迟统计。
 `completed_points` / `expected_points` 表示完成进度，`runs` 保存各点结果及对应 `result.json` 的相对路径，延迟字段以毫秒为单位。
 默认 PC0 为 21 点，PC90 为 7 点；全部正式测试点通过后 `complete` 才变为 `true`。
-失败或中断时，已完成结果仍保留，未跑齐时 `complete=false`。写入使用临时文件替换，读取时不会看到只写了一半的 JSON。
+失败或正常信号中断时，已完成结果仍保留，`complete=false`。VQ2A8 脚本还会把失败点写入 `runs`，
+标为 `status=failed`，记录 `failure.stage`、退出码和服务/客户端日志位置；失败点不填 TPS 等性能指标。
+`completed_points` 只计成功点，`failed_points` 计失败点；测试前的连接或配置失败记录在顶层 `failure`。
+强制 `kill -9` 或掉电无法执行退出处理，汇总保留最后一次已发布状态。写入使用临时文件替换，读取时不会看到只写了一半的 JSON。
 PC0、PC90 及不同启动次数分别汇总；不跨用例平均 TPS，也不把预热算入结果。
 
 每轮目录保存 `result.json`、`bench.log`、各 rank 预热日志，以及 `metrics-before.prom`、`metrics-after.prom`。

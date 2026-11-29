@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Publish each validated official benchmark result to an atomic run summary."""
+"""Publish benchmark results and failure locations to an atomic run summary."""
 
 import argparse
 import json
@@ -27,6 +27,8 @@ def initialize_summary(run_dir, *, model_path, model_name, mode, group, expected
         "group": group,
         "expected_points": expected_points,
         "completed_points": 0,
+        "failed_points": 0,
+        "status": "running",
         "complete": False,
         "updated_at": datetime.now(timezone.utc).isoformat(),
         "runs": [],
@@ -63,6 +65,7 @@ def update_summary(
                     raise ValueError(f"Invalid latency metric: {key}")
                 metrics[key] = value
     row = {
+        "status": "passed",
         "case": case,
         "concurrency": concurrency,
         "repeat": repeat,
@@ -75,20 +78,46 @@ def update_summary(
         "result_file": str(relative_path),
         **metrics,
     }
+    return _publish_row(path, summary, row)
+
+
+def record_failure(run_dir, *, stage, exit_code, log_dir, serve_log, **point):
+    """Record a failed point, or a setup failure before any point was attempted."""
+    path = Path(run_dir) / "summary.json"
+    summary = json.loads(path.read_text(encoding="utf-8"))
+    failure = {
+        "stage": stage,
+        "exit_code": exit_code,
+        "log_dir": str(log_dir),
+        "serve_log": str(serve_log),
+    }
+    if point:
+        return _publish_row(path, summary, {**point, "status": "failed", "failure": failure})
+    summary.update(status="failed", complete=False, failure=failure, updated_at=datetime.now(timezone.utc).isoformat())
+    write_json(path, summary)
+    return summary
+
+
+def _publish_row(path, summary, row):
     # Re-publishing the same point replaces its row, without inflating progress.
-    key = (case, concurrency, repeat)
+    key = (row["case"], row["concurrency"], row["repeat"])
     for index, existing in enumerate(summary["runs"]):
         if (existing["case"], existing["concurrency"], existing["repeat"]) == key:
             summary["runs"][index] = row
             break
     else:
         summary["runs"].append(row)
-    completed = len(summary["runs"])
-    if completed > summary["expected_points"]:
-        raise ValueError("More completed points than expected")
+    if len(summary["runs"]) > summary["expected_points"]:
+        raise ValueError("More attempted points than expected")
+    completed = sum(item.get("status", "passed") == "passed" for item in summary["runs"])
+    failed = len(summary["runs"]) - completed
+    complete = completed == summary["expected_points"]
+    summary.pop("failure", None)
     summary.update(
         completed_points=completed,
-        complete=completed == summary["expected_points"],
+        failed_points=failed,
+        complete=complete,
+        status="failed" if failed else "complete" if complete else "running",
         updated_at=datetime.now(timezone.utc).isoformat(),
     )
     write_json(path, summary)
@@ -103,15 +132,26 @@ def main(argv=None):
     for field in ("model-path", "model-name", "mode", "group"):
         initialize.add_argument(f"--{field}", required=True)
     initialize.add_argument("--expected-points", type=int, required=True)
-    update = commands.add_parser("update", help="Validate and immediately publish one completed point")
-    update.add_argument("run_dir", type=Path)
-    update.add_argument("--case", required=True)
-    for field in ("concurrency", "repeat", "seed", "num-prompts", "input-tokens", "output-tokens", "prefix-tokens"):
-        update.add_argument(f"--{field}", type=int, required=True)
+    for name in ("update", "fail", "abort"):
+        command_parser = commands.add_parser(name)
+        command_parser.add_argument("run_dir", type=Path)
+        if name != "abort":
+            command_parser.add_argument("--case", required=True)
+            for field in ("concurrency", "repeat", "seed", "num-prompts", "input-tokens", "output-tokens", "prefix-tokens"):
+                command_parser.add_argument(f"--{field}", type=int, required=True)
+        if name != "update":
+            for field in ("stage", "log-dir", "serve-log"):
+                command_parser.add_argument(f"--{field}", required=True)
+            command_parser.add_argument("--exit-code", type=int, required=True)
     arguments = vars(parser.parse_args(argv))
     command = arguments.pop("command")
     try:
-        summary = initialize_summary(**arguments) if command == "init" else update_summary(**arguments)
+        if command == "init":
+            summary = initialize_summary(**arguments)
+        elif command == "update":
+            summary = update_summary(**arguments)
+        else:
+            summary = record_failure(**arguments)
     except (OSError, ValueError, KeyError, TypeError) as error:
         parser.exit(1, f"Summary failed: {error}\n")
     print(

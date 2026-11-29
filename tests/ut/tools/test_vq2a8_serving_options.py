@@ -4,6 +4,8 @@
 
 import hashlib
 import json
+import os
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -191,12 +193,30 @@ def test_runtime_record_preserves_resolved_serving_capacity(
         "tensor_parallel_size": 1,
         "data_parallel_size": 4 if explicit_capacity else 1,
         "expert_parallel_size": 4 if explicit_capacity else 1,
+        "moe_comm_method": "auto",
     }
     assert record["artifacts"] == bridge
     assert record["server_revision"] == "rev"
     assert record["device_execution_verified"] is False
     assert record["status"] == "preflight_passed"
     assert json.loads(args.runtime_record.read_text(encoding="utf-8")) == record
+
+
+def test_runtime_environment_is_allowlisted_read_only_and_preserves_unset_values(server_assets, monkeypatch):
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "0,1,2,3")
+    monkeypatch.setenv("HCCL_OP_EXPANSION_MODE", "AIV")
+    monkeypatch.setenv("UNRELATED_API_TOKEN", "must-not-be-recorded")
+    monkeypatch.delenv("HCCL_BUFFSIZE", raising=False)
+    before = dict(os.environ)
+    args = serve.parse_args(server_assets)
+    record = serve.runtime_record(args, {}, serve.build_command(args))
+    environment = record["distributed_environment"]
+    assert environment["ASCEND_RT_VISIBLE_DEVICES"] == "0,1,2,3"
+    assert environment["HCCL_OP_EXPANSION_MODE"] == "AIV"
+    assert environment["HCCL_BUFFSIZE"] is None
+    assert "UNRELATED_API_TOKEN" not in environment
+    assert os.environ == before
+    assert record["launcher_python"] == sys.executable
 
 
 @pytest.mark.parametrize("filename", ["config.json", "model.safetensors.index.json"])

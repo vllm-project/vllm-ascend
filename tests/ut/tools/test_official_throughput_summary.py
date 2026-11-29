@@ -102,6 +102,32 @@ def test_republishing_a_point_does_not_inflate_progress(tmp_path):
     assert published["runs"][0]["output_throughput"] == 1024
 
 
+def test_failed_point_can_be_replaced_by_a_successful_retry(tmp_path):
+    initialize(tmp_path)
+    first, _, _ = write_point(tmp_path)
+    summary.update_summary(tmp_path, **first)
+    second, _, _ = write_point(tmp_path, concurrency=2)
+    failed = summary.record_failure(
+        tmp_path, **second, stage="benchmark", exit_code=73, log_dir="point", serve_log="server/serve.log"
+    )
+    assert failed["completed_points"] == failed["failed_points"] == 1
+    assert failed["status"] == "failed" and not failed["complete"]
+    assert "output_throughput" not in failed["runs"][1]
+    finished = summary.update_summary(tmp_path, **second)
+    assert finished["complete"] and finished["failed_points"] == 0
+    assert len(finished["runs"]) == 2
+
+
+def test_setup_failure_does_not_invent_an_attempted_point(tmp_path):
+    initialize(tmp_path)
+    failed = summary.record_failure(
+        tmp_path, stage="setup", exit_code=7, log_dir=tmp_path, serve_log="server/serve.log"
+    )
+    assert failed["runs"] == [] and failed["completed_points"] == 0
+    assert failed["status"] == "failed" and not failed["complete"]
+    assert failed["failure"]["stage"] == "setup"
+
+
 @pytest.mark.parametrize("failure", ["failed", "input", "output", "total_input", "latency", "json"])
 def test_invalid_second_point_preserves_the_previous_summary(tmp_path, failure):
     initialize(tmp_path)
@@ -197,11 +223,14 @@ def value(flag):
     return args[args.index(flag) + 1]
 directory = Path(value('--result-dir'))
 formal = value('--result-filename') == 'result.json'
+failure = os.environ.get('MOCK_FAILURE', 'none')
+if not formal and '_c2_' in directory.name and failure == 'warmup':
+    sys.exit(73)
 if formal and value('--max-concurrency') == '2':
     previous = json.loads((directory.parent / 'summary.json').read_text())
     assert previous['completed_points'] == 1 and previous['complete'] is False
     assert previous['runs'][0]['concurrency'] == 1
-    if os.environ['MOCK_STOP_SECOND'] == '1':
+    if failure == 'benchmark':
         sys.exit(73)
 n = int(value('--num-prompts'))
 i = int(value('--prefix-repetition-prefix-len')) + int(value('--prefix-repetition-suffix-len'))
@@ -209,6 +238,8 @@ o = int(value('--prefix-repetition-output-len'))
 result = dict(completed=n, failed=0, input_lens=[i]*n, output_lens=[o]*n,
               total_input_tokens=n*i, total_output_tokens=n*o, duration=float(n),
               output_throughput=float(o), request_throughput=1.0, errors=['']*n)
+if formal and value('--max-concurrency') == '2' and failure == 'invalid':
+    result['failed'] = 1
 for metric in ('ttft', 'tpot', 'itl', 'e2el'):
     for statistic in ('mean', 'p50', 'p90', 'p95', 'p99'):
         result[f'{statistic}_{metric}_ms'] = 1.0
@@ -222,9 +253,9 @@ for metric in ('ttft', 'tpot', 'itl', 'e2el'):
         path.chmod(0o755)
 
 
-@pytest.mark.parametrize("model", ["dsv4", "vq2a8"])
-@pytest.mark.parametrize("stop_second", [False, True])
-def test_shell_publishes_before_the_next_point_and_preserves_progress_on_failure(tmp_path, model, stop_second):
+@pytest.mark.parametrize("model,case_filter", [("dsv4", None), ("vq2a8", None), ("vq2a8", "16k-1k-p0")])
+@pytest.mark.parametrize("failure", ["none", "benchmark", "warmup", "invalid"])
+def test_shell_publishes_before_the_next_point_and_preserves_progress_on_failure(tmp_path, model, case_filter, failure):
     binary_dir = tmp_path / "bin"
     mock_commands(binary_dir)
     source = (REPO_ROOT / f"run_official_{model}_throughput.sh").read_text()
@@ -246,7 +277,7 @@ def test_shell_publishes_before_the_next_point_and_preserves_progress_on_failure
                 "max_num_batched_tokens": 8192,
                 "max_model_len": 136192,
                 "block_size": 32,
-                "enable_prefix_caching": True,
+                "enable_prefix_caching": case_filter is None,
                 "enable_log_stats": True,
             },
         )
@@ -263,15 +294,18 @@ def test_shell_publishes_before_the_next_point_and_preserves_progress_on_failure
     environment.update(
         PATH=f"{binary_dir}{os.pathsep}{os.environ['PATH']}",
         RESULT_ROOT=str(tmp_path / "results"),
-        GROUP="pc90",
+        GROUP="pc0" if case_filter else "pc90",
         CONCURRENCIES="1 2",
         REPEATS="1",
         MOCK_MODEL_NAME=model_name,
         MOCK_MODEL_PATH=model_path,
-        MOCK_STOP_SECOND="1" if stop_second else "0",
+        MOCK_FAILURE=failure,
     )
-    process = subprocess.run(["bash", str(script)], env=environment, capture_output=True, text=True, timeout=60)
-    assert process.returncode == (73 if stop_second else 0), process.stdout + process.stderr
+    arguments = ["--cases", case_filter] if case_filter else []
+    process = subprocess.run(["bash", str(script), *arguments], env=environment, capture_output=True, text=True, timeout=60)
+    stop_second = failure != "none"
+    expected_code = 1 if failure == "invalid" else 73 if stop_second else 0
+    assert process.returncode == expected_code, process.stdout + process.stderr
     paths = list((tmp_path / "results").rglob("summary.json"))
     assert len(paths) == 1
     report = json.loads(paths[0].read_text())
@@ -279,4 +313,53 @@ def test_shell_publishes_before_the_next_point_and_preserves_progress_on_failure
     assert report["completed_points"] == (1 if stop_second else 2)
     assert report["complete"] is not stop_second
     assert report["model_path"] == model_path and report["model_name"] == model_name
-    assert [row["num_prompts"] for row in report["runs"]] == ([4] if stop_second else [4, 8])
+    assert [row["num_prompts"] for row in report["runs"]] == ([4] if stop_second and model == "dsv4" else [4, 8])
+    if case_filter:
+        assert all(row["case"] == case_filter and row["input_tokens"] == 16384 for row in report["runs"])
+    if stop_second and model == "vq2a8":
+        row = report["runs"][-1]
+        assert row["status"] == "failed" and report["failed_points"] == 1
+        assert row["failure"]["stage"] == {"benchmark": "benchmark", "warmup": "warmup_rank0", "invalid": "validate_result"}[failure]
+        assert row["failure"]["exit_code"] == expected_code
+        assert row["failure"]["serve_log"] == str(server_dir / "serve.log")
+
+
+@pytest.mark.parametrize("cases", [[], ["128k-1k-p90"], ["16k-1k-p0", "16k-1k-p0"], ["4k-2k-p0 16k-1k-p0"], ["unknown"]])
+def test_case_filter_rejects_invalid_selection_before_creating_results(tmp_path, cases):
+    source = (REPO_ROOT / "run_official_vq2a8_throughput.sh").read_text()
+    source = source.replace("cd /home/g00872988/vllm-ascend-vq2a8", f"cd {shlex.quote(str(REPO_ROOT))}")
+    script = tmp_path / "client.sh"
+    script.write_text(source)
+    process = subprocess.run(
+        ["bash", str(script), "--cases", *cases],
+        env={**os.environ, "GROUP": "pc0", "RESULT_ROOT": str(tmp_path / "results")},
+        capture_output=True, text=True, timeout=10,
+    )
+    assert process.returncode == 2
+    assert not (tmp_path / "results").exists()
+
+
+def test_shell_records_setup_failure_before_any_point(tmp_path):
+    binary_dir = tmp_path / "bin"
+    mock_commands(binary_dir)
+    source = (REPO_ROOT / "run_official_vq2a8_throughput.sh").read_text()
+    source = source.replace("cd /home/g00872988/vllm-ascend-vq2a8", f"cd {shlex.quote(str(REPO_ROOT))}")
+    missing_server = tmp_path / "missing-server"
+    source = source.replace(
+        'SERVE_LINK="$PWD/benchmark-results/batch-throughput/current-native-tp4-8003"',
+        f"SERVE_LINK={shlex.quote(str(missing_server))}",
+    )
+    script = tmp_path / "client.sh"
+    script.write_text(source)
+    process = subprocess.run(
+        ["bash", str(script), "--cases", "16k-1k-p0"],
+        env={**os.environ, "PATH": f"{binary_dir}{os.pathsep}{os.environ['PATH']}",
+             "GROUP": "pc0", "RESULT_ROOT": str(tmp_path / "results"), "CONCURRENCIES": "2"},
+        capture_output=True, text=True, timeout=30,
+    )
+    assert process.returncode != 0
+    report = json.loads(next((tmp_path / "results").rglob("summary.json")).read_text())
+    assert report["status"] == "failed", process.stdout + process.stderr
+    assert report["runs"] == [] and report["completed_points"] == 0
+    assert report["failure"]["stage"] == "setup"
+    assert report["failure"]["serve_log"] == str(missing_server / "serve.log")

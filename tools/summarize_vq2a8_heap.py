@@ -271,7 +271,9 @@ def client_evidence(root):
                 "mixed_observed_on_all_ranks",
                 "complete",
                 "completed_points",
+                "failed_points",
                 "expected_points",
+                "failure",
             ),
         )
         rank_traces = summary.get("rank_traces", {})
@@ -296,8 +298,13 @@ def client_evidence(root):
                     "output_tokens",
                     "num_prompts",
                     "concurrency",
+                    "repeat",
                     "completed",
                     "failed",
+                    "failure",
+                    "output_throughput",
+                    "mean_ttft_ms",
+                    "mean_tpot_ms",
                     "cached_tokens",
                     "error",
                 ),
@@ -314,8 +321,15 @@ def client_evidence(root):
             # Use local paths only, even when a report was copied from another host.
             case = point.get("case", "")
             if case and Path(case).name == case:
-                log = path.parent / case / "bench.log"
+                directory = case
+                if type(point.get("concurrency")) is int and type(point.get("repeat")) is int:
+                    directory = f"{case}_c{point['concurrency']}_r{point['repeat']}"
+                log = path.parent / directory / "bench.log"
                 parts.append(f"> {log.relative_to(root)}\n\n" + block(log_excerpt(log), 5 * 1024))
+                for extra in ("validation.log", "warm-rank0.log"):
+                    extra_path = log.with_name(extra)
+                    if extra_path.is_file():
+                        parts.append(f"> {extra_path.relative_to(root)}\n\n" + block(log_excerpt(extra_path), 3 * 1024))
                 result_path = log.with_name("result.json")
                 if result_path.is_file():
                     result = read_json(result_path)
@@ -364,6 +378,27 @@ def mapped_libraries(root):
     return "\n\n".join(parts) or "缺失动态库映射。"
 
 
+def communication_evidence(path):
+    if not path.is_file():
+        return "缺失 serve.log。"
+    first = []
+    last = deque(maxlen=24)
+    count = 0
+    with path.open(encoding="utf-8", errors="replace") as stream:
+        for number, line in enumerate(stream, 1):
+            if "ASCEND_HCCL_PG " not in line:
+                continue
+            count += 1
+            entry = f"L{number}: {line.rstrip()}"
+            if len(first) < 24:
+                first.append(entry)
+            else:
+                last.append(entry)
+    omitted = count - len(first) - len(last)
+    middle = [f"...省略 {omitted} 条进程组记录..."] if omitted else []
+    return block("\n".join(first + middle + list(last)), 24 * 1024) if count else "未找到进程组创建/复用记录。"
+
+
 def render_run(root):
     record = read_json(root / "service-runtime.json")
     config = select(
@@ -374,6 +409,8 @@ def render_run(root):
             "model_path",
             "server_revision",
             "versions",
+            "launcher_python",
+            "distributed_environment",
             "diagnostics",
             "serving_config",
             "execution",
@@ -381,6 +418,9 @@ def render_run(root):
         ),
     )
     parts = [f"## 运行目录：{root}\n", "### 启动配置\n", block(config)]
+    if (root / "summary.json").is_file() and not (root / "serve.log").exists() and not (root / "workers").exists():
+        parts.extend(["### 官方吞吐客户端结果\n", client_evidence(root)])
+        return "\n\n".join(parts)
     for name in ("commit.txt", "worktree.txt", "core_pattern.txt"):
         path = root / name
         if path.is_file():
@@ -407,6 +447,7 @@ def render_run(root):
         "execute_model 返回不代表采样或 HTTP 请求已经成功。\n"
     )
     parts.extend(["### 服务端首批错误与末尾日志\n", block(log_excerpt(root / "serve.log"), 24 * 1024)])
+    parts.extend(["### 启动时的通信分组\n", communication_evidence(root / "serve.log")])
     for path, evidence in rows:
         parts.extend([f"### {path.name}\n", block(evidence, 16 * 1024)])
     parts.append("### 致命信号与线程栈\n")
@@ -422,7 +463,7 @@ def render_run(root):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("run_dirs", type=Path, nargs="+", help="one or more completed diagnostic run directories")
+    parser.add_argument("run_dirs", type=Path, nargs="+", help="server, official benchmark or diagnostic run directories")
     parser.add_argument("-o", "--output", type=Path, required=True)
     parser.add_argument("--max-kib", type=int, default=256, help="maximum Markdown size, default 256 KiB")
     args = parser.parse_args(argv)
