@@ -1,0 +1,4 @@
+pr: 23755
+entries:
+  - category: performance
+    text: Layerwise Memcache KV pooling reduces save preparation overhead for long-context prefill by batching metadata operations within each inference step.
