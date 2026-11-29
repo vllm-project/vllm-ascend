@@ -784,9 +784,7 @@ class D2RHThread(threading.Thread):
         self.remote_metadata_lock = threading.Lock()
         self.timeout = 1.0
         self.encoder = msgspec.msgpack.Encoder()
-        self.decoder: msgspec.msgpack.Decoder[MooncakeAgentMetadata] = msgspec.msgpack.Decoder(
-            MooncakeAgentMetadata
-        )
+        self.decoder: msgspec.msgpack.Decoder[MooncakeAgentMetadata] = msgspec.msgpack.Decoder(MooncakeAgentMetadata)
         self.engine = engine
         self.host_ip = get_ip()
         self.cpu_kvcache_manager = cpu_kvcache_manager
