@@ -1866,6 +1866,8 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         # Quantization-owned options: preserve on VllmConfig for
         # validate_vq2a8_config rather than passing to this platform schema.
         "vq2a8",
+        # Explicit diagnostic worker owns and validates these options.
+        "vq2a8_diagnostics",
         # injected fields (factory passes explicitly; a copy in additional_config would conflict)
         "scheduler_config",
         "sparse_kv_offload_config",

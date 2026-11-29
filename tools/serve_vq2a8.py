@@ -162,6 +162,12 @@ def parse_args(argv=None):
     parser.add_argument(
         "--profile-dir", type=Path, help="enable vLLM's Torch profiler controls for a separate trace run"
     )
+    parser.add_argument("--diagnostics-dir", type=Path, help="opt in to per-worker MRV2 crash diagnostics")
+    parser.add_argument(
+        "--diagnostics-sync",
+        action="store_true",
+        help="synchronize diagnostic stages and check device block metadata; changes timing, not for benchmarks",
+    )
     check_mode = parser.add_mutually_exclusive_group()
     check_mode.add_argument("--dry-run", action="store_true")
     check_mode.add_argument(
@@ -241,6 +247,12 @@ def build_command(args):
     if context < 1:
         raise ValueError("Standard serving requires max_model_len >=1.")
     speculation = dspark_config(args)
+    if args.diagnostics_sync and args.diagnostics_dir is None:
+        raise ValueError("--diagnostics-sync requires --diagnostics-dir.")
+    if args.diagnostics_dir is not None and (speculation is not None or args.async_scheduling or args.profile_dir):
+        raise ValueError("Diagnostics require synchronous scheduling, no DSpark and no Torch profiler.")
+    if args.diagnostics_dir is not None and args.parallel_mode != "tp-ep":
+        raise ValueError("Diagnostics currently require --parallel-mode tp-ep.")
     if args.dsa_overlap and (dp_size != 1 or speculation is not None):
         raise ValueError("--dsa-overlap requires TP mode with DP=1 and no DSpark.")
     speculative_tokens = speculation["num_speculative_tokens"] if speculation is not None else 0
@@ -273,6 +285,11 @@ def build_command(args):
         "multistream_overlap_shared_expert": False,
         "multistream_dsv4_dsa_overlap": args.dsa_overlap,
     }
+    if args.diagnostics_dir is not None:
+        additional["vq2a8_diagnostics"] = {
+            "directory": str(args.diagnostics_dir.resolve()),
+            "synchronize": args.diagnostics_sync,
+        }
     config = json.loads((model / "config.json").read_text(encoding="utf-8"))
     quantization = config.get("quantization_config", {})
     folded = contract["validate_source_config"](quantization)
@@ -333,6 +350,8 @@ def build_command(args):
     ]
     if args.kv_cache_mib is not None:
         command.extend(["--kv-cache-memory-bytes", str(args.kv_cache_mib * 1024**2)])
+    if args.diagnostics_dir is not None:
+        command.extend(["--worker-cls", "vllm_ascend.worker.v2.diagnostic_worker.DiagnosticNPUWorker"])
     if args.enable_log_stats:
         command.remove("--disable-log-stats")
     if args.enable_prompt_tokens_details:
@@ -446,7 +465,7 @@ def runtime_record(args, artifacts, command):
     operator_name, operator_schema = runtime_contract()
     compilation = json.loads(value("--compilation-config"))
     versions = {}
-    for package in ("vllm", "vllm-ascend", "torch", "torch-npu"):
+    for package in ("vllm", "vllm-ascend", "torch", "torch-npu", "triton", "triton-ascend"):
         try:
             versions[package] = importlib.metadata.version(package)
         except importlib.metadata.PackageNotFoundError:
@@ -468,6 +487,7 @@ def runtime_record(args, artifacts, command):
         "serving_config": serving_config,
         "artifacts": artifacts,
         "versions": versions,
+        "diagnostics": json.loads(value("--additional-config")).get("vq2a8_diagnostics"),
         "model_files_sha256": {
             name: hashlib.sha256((args.model / name).read_bytes()).hexdigest()
             for name in ("config.json", "model.safetensors.index.json")
@@ -493,6 +513,8 @@ def main(argv=None):
             raise ValueError("GS32 DSpark requires MRV2 (VLLM_USE_V2_MODEL_RUNNER=1).")
         if args.dsa_overlap and runner != "1":
             raise ValueError("--dsa-overlap requires MRV2 (VLLM_USE_V2_MODEL_RUNNER=1).")
+        if args.diagnostics_dir is not None and runner != "1":
+            raise ValueError("--diagnostics-dir requires MRV2 (VLLM_USE_V2_MODEL_RUNNER=1).")
         command = build_command(args)
         if not args.enforce_eager and args.max_num_seqs > 1 and runner != "1":
             raise ValueError("GS32 full_graph with max_num_seqs >1 requires MRV2 (VLLM_USE_V2_MODEL_RUNNER=1).")
