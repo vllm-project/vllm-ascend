@@ -269,8 +269,9 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         if self.pcp_size > 1:
             self._init_pcp_projections(vllm_config, prefix)
             if self.use_recoverssm:
-                # The parent allocated TP-only records before PCP head sharding.
+                # Drop the parent's TP-only records before allocating the PCP shard.
                 # Verify and commit must use the same TP x PCP layout as the state.
+                self.recoverssm_records = None
                 self.recoverssm_records = KDARecoverSSMRecords.allocate(
                     vllm_config.scheduler_config.max_num_seqs,
                     self.local_num_heads,
