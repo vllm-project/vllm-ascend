@@ -4,6 +4,7 @@
 
 from functools import cached_property
 
+import torch
 from vllm.model_executor.models.utils import WeightsMapper
 from vllm.models.hy_v4.nvidia.mm_preprocess import (
     HYV4VLDummyInputsBuilder,
@@ -14,6 +15,7 @@ from vllm.models.hy_v4.nvidia.vl_model import HYV4VLForConditionalGeneration
 from vllm.models.hy_v4_flash.configs import HYV4FlashVLConfig
 from vllm.models.hy_v4_flash.model import FLASH_INDEXER_RENAMES
 from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.transformers_utils.processor import get_processor_kwargs_keys
 from vllm.transformers_utils.processors.hy_v4 import (
     HYV4VLProcessor,
@@ -87,6 +89,16 @@ class HYV4FlashVLForConditionalGeneration(HYV4VLForConditionalGeneration):
     @staticmethod
     def get_model_state_cls():
         return AscendHYV4FlashForCausalLM.get_model_state_cls()
+
+    def get_mrope_input_positions(
+        self,
+        input_tokens: list[int],
+        mm_features: list[MultiModalFeatureSpec],
+    ) -> tuple[torch.Tensor, int]:
+        if not input_tokens or not mm_features:
+            # Text positions depend only on length in both PD roles.
+            return torch.arange(len(input_tokens)).repeat(3, 1), 0
+        return super().get_mrope_input_positions(input_tokens, mm_features)
 
     def load_weights(self, weights):
         with self.language_model.weight_loading_session():
