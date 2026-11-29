@@ -40,6 +40,39 @@ def fused_gdn_prepare_kernel(
     tl.store(a + row * BA_WIDTH + ba_offsets, a_data, mask=ba_mask)
 
 
+@triton.jit
+def _fused_gdn_prepare_rows_kernel(
+    qkv,
+    b,
+    a,
+    core,
+    packed,
+    ba,
+    TOKENS: tl.constexpr,
+    PACK_STRIDE: tl.constexpr,
+    BA_STRIDE: tl.constexpr,
+    QKV_WIDTH: tl.constexpr,
+    V_HEADS: tl.constexpr,
+    CORE_WIDTH: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    row = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+    feature = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    valid_row = row[:, None] < TOKENS
+    qkv_mask = valid_row & (feature[None, :] < QKV_WIDTH)
+    values = tl.load(packed + row[:, None] * PACK_STRIDE + feature[None, :], qkv_mask, 0)
+    tl.store(qkv + row[:, None] * QKV_WIDTH + feature[None, :], values, qkv_mask)
+    # Initialize all rows, including padding, just as the original kernel does.
+    tl.store(core + row[:, None] * CORE_WIDTH + feature[None, :], 0.0, valid_row & (feature[None, :] < CORE_WIDTH))
+    head = tl.arange(0, 32)
+    ba_mask = valid_row & (head[None, :] < V_HEADS) & (tl.program_id(1) == 0)
+    b_values = tl.load(ba + row[:, None] * BA_STRIDE + head[None, :], ba_mask, 0)
+    a_values = tl.load(ba + row[:, None] * BA_STRIDE + V_HEADS + head[None, :], ba_mask, 0)
+    tl.store(b + row[:, None] * V_HEADS + head[None, :], b_values, ba_mask)
+    tl.store(a + row[:, None] * V_HEADS + head[None, :], a_values, ba_mask)
+
+
 def fused_gdn_prepare(
     mixed_qkvz: torch.Tensor,
     mixed_ba: torch.Tensor,
@@ -92,6 +125,25 @@ def fused_gdn_prepare(
         raise ValueError("core_attn_out must be contiguous and match the expected shape, dtype, and device")
 
     if num_tokens > 0:
+        if num_tokens >= 32 and qkv_width == 5120 and num_v_heads == 24 and head_v_dim == 128:
+            _fused_gdn_prepare_rows_kernel[(triton.cdiv(num_tokens, 8), triton.cdiv(qkv_width, 1024))](
+                mixed_qkv,
+                b,
+                a,
+                core_attn_out,
+                mixed_qkvz,
+                mixed_ba,
+                num_tokens,
+                mixed_qkvz.stride(0),
+                mixed_ba.stride(0),
+                qkv_width,
+                num_v_heads,
+                num_v_heads * head_v_dim,
+                8,
+                1024,
+            )
+            z = mixed_qkvz[:, qkv_width:].reshape(num_tokens, num_v_heads, head_v_dim)
+            return mixed_qkv, z, b, a, core_attn_out
         block_size = 1024
         core_width = num_v_heads * head_v_dim
         grid = (num_tokens, triton.cdiv(max(qkv_width, core_width), block_size))
