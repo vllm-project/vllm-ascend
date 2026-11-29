@@ -93,9 +93,11 @@ def qsa_gbsa_attention(
         metadata=metadata,
         block_table=row_block_table,
         softmax_scale=query.shape[-1] ** -0.5,
+        out=output,
         **common,
     )
-    output.copy_(result)
+    if result is not output:
+        output.copy_(result)
     return output
 
 
