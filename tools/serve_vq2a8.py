@@ -33,6 +33,12 @@ def parse_args(argv=None):
     """Parse model, parallelism, memory, graph, and optional DSpark launch settings."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True)
+    parser.add_argument(
+        "--moe-comm-method",
+        choices=("auto", "allgather"),
+        default="auto",
+        help="GS32 MoE communication: auto retains MC2 selection; allgather skips MC2 initialization and keeps EP",
+    )
     parser.add_argument("--enforce-eager", action="store_true", help="Run the same full FFN without decode graphs")
     parser.add_argument(
         "--async-scheduling",
@@ -293,6 +299,8 @@ def build_command(args):
         "multistream_overlap_shared_expert": False,
         "multistream_dsv4_dsa_overlap": args.dsa_overlap,
     }
+    if args.moe_comm_method != "auto":
+        additional["vq2a8_moe_comm_method"] = args.moe_comm_method
     if args.diagnostics_dir is not None:
         additional["vq2a8_diagnostics"] = {
             "directory": str(args.diagnostics_dir.resolve()),
@@ -462,6 +470,7 @@ def runtime_record(args, artifacts, command):
         "tensor_parallel_size": tp_size,
         "data_parallel_size": dp_size,
         "expert_parallel_size": tp_size * dp_size if "--enable-expert-parallel" in command else 1,
+        "moe_comm_method": json.loads(value("--additional-config")).get("vq2a8_moe_comm_method", "auto"),
     }
     revision = subprocess.run(
         ["git", "rev-parse", "HEAD"],

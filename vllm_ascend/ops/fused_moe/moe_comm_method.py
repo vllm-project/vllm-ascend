@@ -77,6 +77,11 @@ def setup_moe_comm_method(moe_config, *, gs32_shared_overlap: bool = False):
     if vllm_config is not None and gs32_ep_uses_allgather(vllm_config):
         if gs32_mc2_enabled(vllm_config):
             _MoECommMethods[_moe_config_key(MoECommType.MC2, moe_config)] = MC2CommImpl(moe_config)
+        elif (vllm_config.additional_config or {}).get("vq2a8_moe_comm_method") == "allgather":
+            logger.info_once(
+                "VQ2A8 MoE uses AllGather with EP%d; MC2 communicator initialization is disabled.",
+                moe_config.ep_size,
+            )
     elif moe_config.ep_size > 1:
         _MoECommMethods[_moe_config_key(MoECommType.ALLTOALL, moe_config)] = AlltoAllCommImpl(moe_config)
         _MoECommMethods[_moe_config_key(MoECommType.MC2, moe_config)] = MC2CommImpl(moe_config)

@@ -378,13 +378,17 @@ def gs32_ep_uses_allgather(vllm_config: VllmConfig) -> bool:
 
 
 def gs32_mc2_enabled(vllm_config: VllmConfig) -> bool:
+    additional = vllm_config.additional_config or {}
+    # Use the same opt-out for communicator construction and per-step selection.
+    # Hardware ABI support alone does not establish that MC2 links are available.
+    if additional.get("vq2a8_moe_comm_method", "auto") == "allgather":
+        return False
     if (
         not gs32_ep_uses_allgather(vllm_config)
         or getattr(vllm_config, "speculative_config", None) is not None
         or not get_current_hardware_profile().supports(HardwareCapability.MOE_DISPATCH_SHARED_EXPERT_ARGS)
     ):
         return False
-    additional = vllm_config.additional_config or {}
     hidden_size = vllm_config.model_config.hf_config.hidden_size
     return (
         1024 <= hidden_size <= 8192

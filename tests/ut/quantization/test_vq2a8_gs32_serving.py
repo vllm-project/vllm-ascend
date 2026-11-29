@@ -69,6 +69,28 @@ def test_gs32_server_selects_standard_operator_and_loader(modules, server_assets
     assert modules.config.validate_vq2a8_config(config) == {"graph_enabled": not eager}
 
 
+@pytest.mark.parametrize("parallel_mode", ["tp-ep", "dp-ep"])
+@pytest.mark.parametrize("method", ["auto", "allgather"])
+def test_launcher_selects_moe_communication_without_disabling_ep(modules, server_assets, parallel_mode, method):
+    command = serve.build_command(serve.parse_args(server_assets + [
+        "--parallel-mode", parallel_mode, "--ep-size", "4", "--moe-comm-method", method,
+    ]))
+    config = runtime_config_from_command(command)
+    config.use_v2_model_runner = True
+    assert config.additional_config.get("vq2a8_moe_comm_method", "auto") == method
+    assert config.parallel_config.enable_expert_parallel
+    assert config.parallel_config.tensor_parallel_size * config.parallel_config.data_parallel_size == 4
+    modules.config.validate_vq2a8_config(config)
+
+
+@pytest.mark.parametrize("method", ["mc2", "ALLGATHER", None, True])
+def test_runtime_rejects_invalid_moe_communication_method(modules, method):
+    config = serving_config()
+    config.additional_config["vq2a8_moe_comm_method"] = method
+    with pytest.raises(ValueError, match="vq2a8_moe_comm_method"):
+        modules.config.validate_vq2a8_config(config)
+
+
 @pytest.mark.parametrize("option", [])
 def test_gs32_server_rejects_removed_options_before_loading(option):
     with pytest.raises(SystemExit):

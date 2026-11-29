@@ -122,6 +122,8 @@ def validate_vq2a8_config(config) -> dict:
     _validate_parallel_config(config)
     speculative = getattr(config, "speculative_config", None)
     additional = config.additional_config or {}
+    if additional.get("vq2a8_moe_comm_method", "auto") not in ("auto", "allgather"):
+        raise ValueError("vq2a8_moe_comm_method must be 'auto' or 'allgather'.")
     if additional.get("multistream_overlap_shared_expert") and speculative is not None:
         raise ValueError("VQ2A8 shared expert overlap requires running without speculative decoding.")
     validate_folded_speculation(getattr(config.model_config.hf_config, "quantization_config", {}) or {}, speculative)

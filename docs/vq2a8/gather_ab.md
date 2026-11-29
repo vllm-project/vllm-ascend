@@ -7,6 +7,7 @@
 | gather | 上游 Triton 实现 | PyTorch 参考实现 |
 | 权重 | 同一个 VQ2A8 0731 路径 | 相同 |
 | 并行 | TP4、DP1、EP4 | 相同 |
+| MoE 通信 | AllGather，跳过 MC2 初始化 | 相同 |
 | 输入 / 输出 | 16384 / 1024 tokens | 相同 |
 | 并发 | 先 1，后 2 | 相同 |
 | 正式请求数 | 每档并发 × 4，即 4、8 | 相同 |
@@ -19,6 +20,11 @@
 输入仍使用官方 `prefix_repetition`，种子与原复现脚本一致。
 每档先执行一次输出 1 token 的预热，然后执行正式请求；四个 rank 都需要遇到 `1+8191`。
 这些结果用于判断是否崩溃，不用于比较吞吐、TTFT 或 TPOT。
+
+根据 [serve.md 启动失败分析](serve_startup_analysis.md)，对照脚本现在默认使用 MoE AllGather，
+避开模型构造阶段的 MC2 通信器初始化。EP4 仍然开启，普通 HCCL 通信仍需正常工作。
+这里的 MoE AllGather 是专家并行通信；A/B 比较的 block-table gather 是 KV 块表整理，两者是不同操作。
+通信方式会影响执行时序，两组都通过时只能说明本轮没有复现，不能据此认定上一轮段错误已经修复。
 
 ## 一次执行两组
 
@@ -99,6 +105,16 @@ PyTorch 参考实现按请求索引取行，仅覆盖有效 block counts 范围�
 ```bash
 python -m tools.compare_vq2a8_gather --variants torch
 ```
+
+需要恢复原来的自动通信选择时，两组一起使用：
+
+```bash
+python -m tools.compare_vq2a8_gather --moe-comm-method auto
+```
+
+`auto` 允许符合条件的 GS32 使用 MC2，也会恢复其初始化过程。该选项在总 `summary.json`、对照报告及每组
+`service-runtime.json` 的 `serving_config.moe_comm_method` 中记录。
+普通 `tools.serve_vq2a8` 启动仍默认 `auto`；手动服务可添加 `--moe-comm-method allgather` 使用相同的绕过方式。
 
 只查看两组命令，不启动服务：
 

@@ -32,6 +32,10 @@ def parse_args(argv=None):
     parser.add_argument("--model", type=Path, default=Path(DEFAULT_MODEL))
     parser.add_argument("--devices", default="0,1,2,3")
     parser.add_argument("--port", type=int, default=8003)
+    parser.add_argument(
+        "--moe-comm-method", choices=("allgather", "auto"), default="allgather",
+        help="use the same MoE communication in both variants; default skips MC2 initialization but keeps EP4",
+    )
     parser.add_argument("--variants", nargs="+", choices=("triton", "torch"), default=["triton", "torch"])
     parser.add_argument("--output", type=Path, help="new run directory; default benchmark-results/gather-ab/TIMESTAMP")
     parser.add_argument("--report-dir", type=Path, default=REPO_ROOT / "docs/vq2a8")
@@ -58,6 +62,7 @@ def commands(args, backend):
     server = [
         sys.executable, "-u", "-m", "tools.serve_vq2a8",
         "--model", str(args.model), "--no-dspark", "--parallel-mode", "tp-ep", "--ep-size", "4",
+        "--moe-comm-method", args.moe_comm_method,
         "--max-model-len", "136192", "--max-num-batched-tokens", "8192", "--max-num-seqs", "64",
         "--memory-fraction", "0.8", "--block-size", "32", "--no-enable-prefix-caching",
         "--enable-log-stats", "--enable-prompt-tokens-details",
@@ -223,6 +228,8 @@ def publish(args, state):
     lines = [
         "# VQ2A8 gather 对照实验", "",
         "两组均为 TP4+EP4、16K 输入、1024 输出、并发 1/2、8192 token 预算、阶段同步。每档请求数为并发×4，运行一次。",
+        f"两组 MoE 通信均为 `{args.moe_comm_method}`。AllGather 模式绕过 MC2 初始化，仍使用 EP4 和 HCCL 通信。",
+        "改变 MoE 通信方式也会改变执行时序；本轮结果应在相同通信方式的 A/B 之间比较。",
         "诊断数据不用于比较吞吐、TTFT 或 TPOT；服务清理后的退出码不作为独立崩溃证据。", "",
         "| 实现 | 状态 | 四个 rank 覆盖目标形状 | 四个 rank 实现确认 |",
         "| --- | --- | --- | --- |",
@@ -260,7 +267,10 @@ def main(argv=None):
     args.report_dir.mkdir(parents=True, exist_ok=True)
     _, core_limit = resource.getrlimit(resource.RLIMIT_CORE)
     resource.setrlimit(resource.RLIMIT_CORE, (core_limit, core_limit))
-    state = {"status": "running", "performance_valid": False, "devices": args.devices, "runs": []}
+    state = {
+        "status": "running", "performance_valid": False, "devices": args.devices,
+        "moe_comm_method": args.moe_comm_method, "runs": [],
+    }
     try:
         for backend in args.variants:
             row = {"backend": backend, "status": "running", "stage": "pending"}

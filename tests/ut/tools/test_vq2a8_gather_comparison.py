@@ -142,8 +142,16 @@ def test_commands_hold_workload_and_configuration_constant(tmp_path):
             value.replace("torch", "BACKEND") for value in reference
         ]
     assert "--diagnostics-sync" in left[0]
+    assert left[0][left[0].index("--moe-comm-method") + 1] == "allgather"
     assert left[1][left[1].index("--decode-tokens") + 1] == "1024"
     assert left[1][left[1].index("--concurrencies") + 1 : left[1].index("--concurrencies") + 3] == ["1", "2"]
+
+
+def test_auto_moe_communication_is_forwarded_to_both_variants():
+    args = compare.parse_args(["--moe-comm-method", "auto"])
+    for backend in ("triton", "torch"):
+        server, _ = compare.commands(args, backend)
+        assert server[server.index("--moe-comm-method") + 1] == "auto"
 
 
 def test_failed_control_still_runs_reference_and_publishes_comparison(tmp_path, monkeypatch):
@@ -164,6 +172,8 @@ def test_failed_control_still_runs_reference_and_publishes_comparison(tmp_path, 
     assert status == 1 and order == ["triton", "torch"]
     result = json.loads((run / "summary.json").read_text())
     assert result["status"] == "completed"
+    assert result["moe_comm_method"] == "allgather"
+    assert "两组 MoE 通信均为 `allgather`" in (reports / "vq2a8-gather-ab-run.md").read_text()
     assert [row["status"] for row in result["runs"]] == ["failed", "passed"]
     assert "支持原 gather 路径参与触发" in (reports / "vq2a8-gather-ab-run.md").read_text()
     result["runs"][0]["backend_verified"] = False

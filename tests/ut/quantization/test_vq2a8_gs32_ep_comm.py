@@ -88,7 +88,7 @@ def selection():
     return namespace
 
 
-@pytest.mark.parametrize("tp_size,dp_size", [(2, 1), (1, 2)])
+@pytest.mark.parametrize("tp_size,dp_size", [(2, 1), (4, 1), (1, 2), (1, 4)])
 def test_gs32_mc2_selects_and_registers_the_staged_communicator(selection, tp_size, dp_size):
     cfg = config(tp_size, dp=dp_size)
     selection["get_current_hardware_profile"]().supports = lambda _: True
@@ -115,6 +115,32 @@ def test_gs32_mc2_selects_and_registers_the_staged_communicator(selection, tp_si
     assert select(9, cfg) == selection["MoECommType"].ALLGATHER
     cfg.speculative_config = object()
     assert select(1, cfg) == selection["MoECommType"].ALLGATHER
+
+
+@pytest.mark.parametrize("tp_size,dp_size", [(4, 1), (1, 4)])
+def test_explicit_allgather_never_initializes_or_selects_mc2(selection, tp_size, dp_size):
+    cfg = config(tp_size, dp=dp_size)
+    cfg.additional_config["vq2a8_moe_comm_method"] = "allgather"
+    selection["get_current_hardware_profile"]().supports = lambda _: True
+    selection.update(
+        _MoECommMethods={},
+        get_current_vllm_config=lambda: cfg,
+        AllGatherCommImpl=Mock(return_value=object()),
+        MC2CommImpl=Mock(side_effect=RuntimeError("EI0009: The network port is down")),
+    )
+    load_functions(
+        "vllm_ascend/ops/fused_moe/moe_comm_method.py",
+        {"setup_moe_comm_method", "_moe_config_key", "get_moe_comm_method"},
+        selection,
+    )
+    moe = SimpleNamespace(ep_size=4, num_experts=256, num_local_experts=64)
+    selection["setup_moe_comm_method"](moe)
+    selection["MC2CommImpl"].assert_not_called()
+    assert cfg.parallel_config.enable_expert_parallel
+    for tokens in (0, 1, 2, 64, 8192):
+        method = selection["select_moe_comm_method"](tokens, cfg)
+        assert method == selection["MoECommType"].ALLGATHER
+        assert selection["get_moe_comm_method"](method, moe) is selection["AllGatherCommImpl"].return_value
 
 
 def test_gs32_tp2_mc2_mask_accounts_for_odd_token_budget(selection):
