@@ -9,7 +9,6 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
-import regex as re
 import torch
 from transformers import AutoTokenizer
 from vllm import SamplingParams
@@ -51,7 +50,6 @@ POOL_KV_TRANSFER_CONFIG = {
         "backend": "memcache",
         "lookup_rpc_port": "1",
         "use_layerwise": False,
-        # TEMPORARY: experiment A keeps the non-layerwise path.
     },
 }
 
@@ -124,61 +122,6 @@ class MambaAlignWorker:
         self.align_probe.zero_()
         return result
 
-    def install_pool_probe(self) -> int:
-        """TEMPORARY: print per-group store PUT/EXISTS activity (experiment A)."""
-        from collections import Counter
-
-        from vllm.distributed.kv_transfer import get_kv_transfer_group
-
-        connector = get_kv_transfer_group()
-        children = getattr(connector, "connectors", None) or [connector]
-        installed = 0
-        for child in children:
-            worker = getattr(child, "connector_worker", None)
-            store = getattr(worker, "m_store", None) if worker is not None else None
-            if store is None or getattr(store, "_group_probe_installed", False):
-                continue
-
-            def group_of(key: str) -> str:
-                match = re.search(r"@group:(\d+)", key)
-                return match.group(1) if match else "?"
-
-            original_put = getattr(store, "put", None)
-            original_exists = getattr(store, "exists", None)
-            if original_put is None:
-                continue
-
-            def put(keys, *args, _original=original_put, **kwargs):
-                counts = Counter(group_of(key) for key in keys)
-                first = keys[0][-24:] if keys else ""
-                print(
-                    f"[pool-probe] PUT n={len(keys)} groups={dict(sorted(counts.items()))} first=...{first}",
-                    flush=True,
-                )
-                return _original(keys, *args, **kwargs)
-
-            def exists(keys, *args, _original=original_exists, **kwargs):
-                result = _original(keys, *args, **kwargs)
-                counts = Counter(group_of(key) for key in keys)
-                hits = Counter(group_of(key) for key, value in zip(keys, result) if value)
-                print(
-                    f"[pool-probe] EXISTS n={len(keys)} groups={dict(sorted(counts.items()))} "
-                    f"hits={dict(sorted(hits.items()))}",
-                    flush=True,
-                )
-                return result
-
-            try:
-                store.put = put
-                if original_exists is not None:
-                    store.exists = exists
-                store._group_probe_installed = True
-            except Exception as exc:  # pragma: no cover - probe only
-                print(f"[pool-probe] install failed: {exc}", flush=True)
-                continue
-            installed += 1
-        return installed
-
 
 CASE_NAME = "qwen38_pp2_mtp_pool_watch"
 
@@ -214,11 +157,7 @@ def _leg(use_pool: bool, case_name: str):
             pool = stack.enter_context(SingleNodeMemcacheManager(_build_memcache_pool_config(), case_name))
             stack.enter_context(patch.dict(os.environ, pool.server_envs))
             kwargs["kv_transfer_config"] = POOL_KV_TRANSFER_CONFIG
-        runner = stack.enter_context(VllmRunner(MODEL, **kwargs))
-        if use_pool:
-            # TEMPORARY: experiment A group probe.
-            print(f"[pool-probe] installed={runner.model.collective_rpc('install_pool_probe')}", flush=True)
-        yield runner
+        yield stack.enter_context(VllmRunner(MODEL, **kwargs))
 
 
 @pytest.mark.e2e_model("Qwen/Qwen3.8-27B")
