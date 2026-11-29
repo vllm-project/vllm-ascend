@@ -55,6 +55,18 @@ def track_gdn_cow_rows(scheduler_output, req_states, cache_groups):
             _fresh_cow_rows.reset(token)
 
 
+def gdn_cow_metadata_callback(req_indices, cache_groups):
+    """Forward MRV2 host request slots for GDN groups that may export CoW state."""
+    if _fresh_cow_rows.get() is None:
+        return None
+
+    def attach(group_idx, metadata):
+        if supports_gdn_checkpoint_cow(cache_groups[group_idx].kv_cache_spec):
+            metadata.req_idx = req_indices
+
+    return attach
+
+
 class AscendMambaPrefillCheckpointBuilder(MambaPrefillCheckpointBuilder):
     def build(self, m, request_rows):
         existing = super().build(m, request_rows)
