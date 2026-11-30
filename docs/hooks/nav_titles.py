@@ -204,6 +204,10 @@ TITLES = {
     "user_guide/feature_guide/batch_invariance.md": {"en": "Batch Invariance", "zh": "批次不变性"},
     "user_guide/feature_guide/context_parallel.md": {"en": "Context Parallel", "zh": "上下文并行"},
     "user_guide/feature_guide/cpu_binding.md": {"en": "CPU Binding", "zh": "CPU 绑定"},
+    "user_guide/feature_guide/dyntra_lb.md": {
+        "en": "DyntraLB: Dynamic Intra-Decoder DP Load Balancing",
+        "zh": "DyntraLB：解码内动态 DP 负载均衡",
+    },
     "user_guide/feature_guide/epd_disaggregation.md": {"en": "EPD Disaggregation", "zh": "EPD 分离"},
     "user_guide/feature_guide/encoder_cache_cpu_offload.md": {
         "en": "Encoder Cache CPU Offload",
@@ -247,6 +251,7 @@ TITLES = {
     "user_guide/feature_guide/ucm_deployment.md": {"en": "UCM Deployment", "zh": "UCM 部署"},
     "user_guide/feature_guide/rl.md": {"en": "vLLM-Ascend for RL", "zh": "vLLM-Ascend 强化学习"},
     "user_guide/index.md": {"en": "Overview", "zh": "概览"},
+    "user_guide/ms_service_metric.md": {"en": "MS Service Metric", "zh": "MS 服务指标"},
     "user_guide/release_notes.md": {"en": "Release Notes", "zh": "发布说明"},
     "user_guide/support_matrix/feature_matrix.md": {"en": "Feature Matrix", "zh": "特性矩阵"},
     "user_guide/support_matrix/supported_features.md": {"en": "Supported Features", "zh": "支持的特性"},
