@@ -343,12 +343,13 @@ def test_producer_handles_missing_drop_attributes(monkeypatch):
         (14756, 14757, 6, 6),  # Preserve the speculative verifier window.
     ],
 )
-def test_sparse_mooncake_materializes_bulk_replay_checkpoint(start, prompt, width, expected):
+@pytest.mark.parametrize("backend", ["mooncake", "memcache"])
+def test_sparse_ascend_store_materializes_bulk_replay_checkpoint(start, prompt, width, expected, backend):
     scheduler = _scheduler(is_kv_consumer=True, is_kv_producer=True, uses_sparse_index_kpool=True)
     transfer = scheduler.vllm_config.kv_transfer_config
     transfer.kv_connector = "AscendStoreConnector"
     transfer.kv_role = "kv_both"
-    transfer.get_from_extra_config = lambda key, default: default
+    transfer.get_from_extra_config = {"backend": backend}.get
     scheduler.block_size = 2944
     request = _request(num_computed_tokens=start, num_prompt_tokens=prompt, num_tokens=prompt)
     assert _mamba_block_aligned_split(scheduler, request, num_new_tokens=width) == expected

@@ -142,7 +142,6 @@ def _mamba_block_aligned_split(
                 kv_transfer_config is not None
                 and getattr(kv_transfer_config, "kv_connector", None) == "AscendStoreConnector"
                 and getattr(kv_transfer_config, "kv_role", None) == "kv_both"
-                and kv_transfer_config.get_from_extra_config("backend", "mooncake") == "mooncake"
             ):
                 replay_boundary = max(request.num_prompt_tokens - 1, 0) // block_size * block_size
                 if num_computed_tokens < replay_boundary < num_computed_tokens + num_new_tokens:
