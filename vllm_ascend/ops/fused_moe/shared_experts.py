@@ -47,7 +47,6 @@ from vllm_ascend.ops.fused_moe.dataclass.shared_experts import (
 )
 from vllm_ascend.ops.fused_moe.moe_utils import _pad_tokens_with_cat
 from vllm_ascend.ops.linear_op import SharedExpertColumnParallelOp, SharedExpertRowParallelOp
-from vllm_ascend.ops.situ_mx_quant import situ_mx_quant
 from vllm_ascend.ops.triton.pad_rows import pad_rows
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.quantization.quant_type import QuantType
@@ -1225,6 +1224,8 @@ class AscendSharedExperts:
             "shared_activation_overlap_start",
         )
         if self.situ_activation is not None:
+            from cann_ops_nn import situ_mx_quant
+
             quantized_x, swiglu_out_scale = situ_mx_quant(
                 x=submitted_gate_up.gate_up,
                 beta=self.situ_activation.beta,
