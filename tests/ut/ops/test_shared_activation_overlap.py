@@ -217,7 +217,9 @@ class TestSharedActivationOverlap(unittest.TestCase):
         self.namespace["torch"].ops = SimpleNamespace(_C_ascend=shared_ops)
         self.cann_situ_mx_quant = Mock(return_value=quantized)
         previous_cann_ops_nn = sys.modules.get("cann_ops_nn")
-        sys.modules["cann_ops_nn"] = SimpleNamespace(situ_mx_quant=self.cann_situ_mx_quant)
+        sys.modules["cann_ops_nn"] = SimpleNamespace(  # type: ignore[assignment]
+            situ_mx_quant=self.cann_situ_mx_quant
+        )
         self.addCleanup(
             lambda: sys.modules.__setitem__("cann_ops_nn", previous_cann_ops_nn)
             if previous_cann_ops_nn is not None
