@@ -227,7 +227,11 @@ def test_full_decode_graph_capture_and_short_extend_or_varlen_replays(cudagraph_
         patch("vllm_ascend.attention.attention_v1.get_current_hardware_profile", return_value=a5_profile),
         patch(
             "vllm_ascend.ascend_forward_context.get_forward_context",
-            return_value=SimpleNamespace(capturing=False, is_draft_model=False),
+            return_value=SimpleNamespace(
+                capturing=False,
+                is_draft_model=False,
+                additional_kwargs={"capturing": False, "is_draft_model": False},
+            ),
         ),
     ):
         builder = AscendAttentionMetadataBuilder(spec, ["model.layers.3.self_attn.attn"], cfg, torch.device("cpu"))
@@ -373,7 +377,11 @@ def test_mixed_spec_verify_short_extend_and_long_prefill_keeps_decode_slice_spar
         patch("vllm_ascend.attention.attention_v1.get_current_hardware_profile", return_value=a5_profile),
         patch(
             "vllm_ascend.ascend_forward_context.get_forward_context",
-            return_value=SimpleNamespace(capturing=False, is_draft_model=False),
+            return_value=SimpleNamespace(
+                capturing=False,
+                is_draft_model=False,
+                additional_kwargs={"capturing": False, "is_draft_model": False},
+            ),
         ),
     ):
         builder = AscendAttentionMetadataBuilder(spec, ["model.layers.3.self_attn.attn"], cfg, torch.device("cpu"))
@@ -476,7 +484,11 @@ def test_target_vs_draft_and_c8_isolation_and_cache_invalidation():
         patch("vllm_ascend.attention.attention_v1.get_current_hardware_profile", return_value=a5_profile),
         patch(
             "vllm_ascend.ascend_forward_context.get_forward_context",
-            return_value=SimpleNamespace(capturing=False, is_draft_model=False),
+            return_value=SimpleNamespace(
+                capturing=False,
+                is_draft_model=False,
+                additional_kwargs={"capturing": False, "is_draft_model": False},
+            ),
         ),
     ):
         target_builder = AscendAttentionMetadataBuilder(
@@ -676,7 +688,11 @@ def test_one_token_causal_pooling_with_spec_verify_disabled_keeps_mask_and_spars
         patch("vllm_ascend.attention.attention_v1.envs_vllm.VLLM_BATCH_INVARIANT", False),
         patch(
             "vllm_ascend.ascend_forward_context.get_forward_context",
-            return_value=SimpleNamespace(capturing=False, is_draft_model=False),
+            return_value=SimpleNamespace(
+                capturing=False,
+                is_draft_model=False,
+                additional_kwargs={"capturing": False, "is_draft_model": False},
+            ),
         ),
     ):
         builder = AscendAttentionMetadataBuilder(spec, ["model.layers.0.self_attn.attn"], cfg, torch.device("cpu"))
@@ -833,7 +849,11 @@ def test_pcp_dcp_batch_invariant_cross_page_and_full_graph_mode_guards():
         patch("vllm_ascend.attention.attention_v1.envs_vllm.VLLM_BATCH_INVARIANT", False),
         patch(
             "vllm_ascend.ascend_forward_context.get_forward_context",
-            return_value=SimpleNamespace(capturing=False, is_draft_model=False),
+            return_value=SimpleNamespace(
+                capturing=False,
+                is_draft_model=False,
+                additional_kwargs={"capturing": False, "is_draft_model": False},
+            ),
         ),
     ):
         builder = AscendAttentionMetadataBuilder(spec, ["model.layers.0.self_attn.attn"], cfg_fp, torch.device("cpu"))
