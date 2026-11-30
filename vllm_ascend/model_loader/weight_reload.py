@@ -262,19 +262,22 @@ def refill_runtime_parameter(layer, name, tensor, *, borrow_checkpoint=False):
     parameter.data = refill_derived(parameter, "_direct_reload_runtime", tensor)
 
 
-def refill_nz_weight(layer, name, *, force: bool = True, borrow_checkpoint: bool = False):
+def refill_nz_weight(
+    layer, name, *, force: bool = True, borrow_checkpoint: bool = False, source_is_fresh: bool = False
+):
     """Refill NZ storage, optionally preserving the configured cast policy.
 
     Fused kernels require NZ unconditionally. Optional BF16 conversions pass
     force=False so disabled/unsupported casts keep the original ND allocation.
     """
     # A tensor rebuilt with set_/as_strided can retain the storage's old
-    # base-size descriptor. Clone before casting so NZ conversion uses the
-    # final runtime shape rather than the checkpoint storage description.
+    # base-size descriptor. A fresh transpose allocation already has the final
+    # shape; clone reused storage before casting.
     source = getattr(layer, name).data
     if not force and not _should_trans_nz(source):
         return
-    source = source.clone(memory_format=torch.contiguous_format)
+    if not source_is_fresh:
+        source = source.clone(memory_format=torch.contiguous_format)
     tensor = torch_npu.npu_format_cast(source, ACL_FORMAT_FRACTAL_NZ)
     refill_runtime_parameter(layer, name, tensor, borrow_checkpoint=borrow_checkpoint)
 

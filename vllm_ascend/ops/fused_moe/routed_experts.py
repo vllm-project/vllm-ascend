@@ -147,6 +147,7 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
         # TODO: Revisit how this check is structured. For example, decide whether to
         # reuse storage in the same place that chooses the expert weight format.
         pending = []
+        fresh_cold_w13 = False
         for name in names:
             weight = getattr(layer, name)
             if fused_direct and getattr(weight, "_ascend_borrow_checkpoint", False):
@@ -160,6 +161,12 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
                 # NZ packing reads the NPU storage's base shape. Reusing the
                 # pre-transpose storage here would pack a rectangular matrix
                 # with its old dimensions.
+                if fused_direct and name == "w13_weight":
+                    fresh_cold_w13 = (
+                        hasattr(weight, "_ckpt")
+                        and not hasattr(weight, "_direct_reload_runtime")
+                        and transposed.untyped_storage().data_ptr() != weight.untyped_storage().data_ptr()
+                    )
                 weight.data = transposed
             else:
                 # Preserve the storage used by captured graphs across direct reloads.
@@ -189,7 +196,9 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
             # dispatch_ffn_combine requires NZ weights regardless of the NZ policy.
             for name in pending:
                 if fused_direct:
-                    refill_nz_weight(layer, name, borrow_checkpoint=True)
+                    refill_nz_weight(
+                        layer, name, borrow_checkpoint=True, source_is_fresh=fresh_cold_w13 and name == "w13_weight"
+                    )
                 else:
                     weight = getattr(layer, name)
                     weight.data = torch_npu.npu_format_cast(weight.data, ACL_FORMAT_FRACTAL_NZ)
