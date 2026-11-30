@@ -19,7 +19,7 @@ from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.offloader.base import NoopOffloader, get_offloader
 from vllm.model_executor.utils import replace_parameter
 from vllm.utils.math_utils import cdiv, round_down
-from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
+from vllm.utils.torch_utils import get_dtype_size, kv_cache_dtype_str_to_dtype
 from vllm.v1.attention.backend import (
     AttentionBackend,  # type: ignore
     AttentionCGSupport,
@@ -177,10 +177,10 @@ class AscendMLABackend(AttentionBackend):
         if spec.mla_cache_layout == "token_interleaved":
             widths = (sum(widths),)
             dtypes = (spec.dtype,)
-        if any(spec.page_size_bytes % (kernel_blocks_per_manager * dtype.itemsize) for dtype in dtypes):
+        if any(spec.page_size_bytes % (kernel_blocks_per_manager * get_dtype_size(dtype)) for dtype in dtypes):
             raise ValueError("MLA physical pages must split into dtype-aligned kernel slots.")
         slot_bytes = spec.page_size_bytes // kernel_blocks_per_manager
-        row_bytes = sum(width * dtype.itemsize for width, dtype in zip(widths, dtypes, strict=True))
+        row_bytes = sum(width * get_dtype_size(dtype) for width, dtype in zip(widths, dtypes, strict=True))
         if spec.num_kv_heads * block_size * row_bytes > slot_bytes:
             raise ValueError("MLA kernel slot is smaller than its cache components.")
         return tuple((*prefix, width) for width in widths), dtypes

@@ -57,7 +57,9 @@ from vllm.v1.kv_cache_interface import (
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
     compute_layer_kv_cache_shape_bytes,
+    create_kv_cache_views,
 )
+from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.gpu.attn_utils import get_shared_kv_cache_layers
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.utils import AttentionGroup, customize_attention_spec, select_common_block_size
@@ -1455,9 +1457,13 @@ def create_kv_cache_runtime_views(
             if is_hidden_state_cache_spec(spec):
                 # Handle the upstream cache-only backend here to avoid patching
                 # it with Ascend's runtime view hook. Its writer expects BHND.
-                itemsize = get_dtype_size(spec.dtype)
-                shape = (num_blocks, spec.num_heads, spec.num_states, spec.state_content_size_bytes // itemsize)
-                (caches[name],) = create_cache_component_views(raw_cache, (shape,), (spec.dtype,), block_stride)
+                caches[name] = create_kv_cache_views(
+                    backing,
+                    spec,
+                    num_blocks,
+                    KVCacheLayout.LBHNC,
+                    descriptor,
+                )[layer_index]
                 continue
 
             # Migrate allocation callers from get_kv_cache_shape to this interface gradually.

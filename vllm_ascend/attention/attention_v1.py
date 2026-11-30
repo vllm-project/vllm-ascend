@@ -142,7 +142,7 @@ class AscendAttentionBackend(AttentionBackend):
         else:
             prefix = (runtime_blocks, block_size, spec.num_kv_heads)
         key_shape = (*prefix, spec.head_size)
-        value_shape = (*key_shape[:-1], spec.head_size_v)
+        value_shape = (*key_shape[:-1], getattr(spec, "head_size_v", spec.head_size))
         return (key_shape, value_shape), (spec.dtype, spec.dtype)
 
     @staticmethod
