@@ -133,7 +133,7 @@ Workflows with a native cron trigger:
 | `schedule_doc_linkcheck.yaml` | PR path filter, `workflow_dispatch` |
 | `schedule_doc_translate.yaml` | `workflow_dispatch` |
 | `schedule_e2e_upstream_test.yaml` | - |
-| `schedule_lint_image_build.yaml` | `workflow_dispatch`, `push` |
+| `schedule_lint_image_build.yaml` | `pull_request`, `workflow_dispatch`, `push` |
 | `schedule_stale_manage.yaml` | `issue_comment` |
 
 Workflows without a cron trigger, dispatched externally via `workflow_dispatch`:
@@ -159,6 +159,22 @@ Workflows without a cron trigger, dispatched externally via `workflow_dispatch`:
 | `schedule_weekly_test_a3_560t.yaml` | - |
 
 `pr_main2main_command.yml` also patrols the open main2main pull requests every two hours. It runs on a `repository_dispatch` event (`main2main-patrol`) that the external scheduler fires, so it does not appear in the table. One workflow outside the `schedule_` family has a cron trigger: `recipes-preview-comment.yml`, which refreshes recipe preview links hourly.
+
+### Lightweight CI images
+
+Test selection, nightly and weekly matrix planning, csrc cache preparation,
+doctest planning, PR commands and recipe dispatch use
+`quay.io/atlas-ci/vllm-ascend-ci:lite-tools`. Coverage and build reports use
+the same image to upload to OBS. The AMD64 and ARM64 builds include Python 3.12,
+PyYAML, regex, the OBS Python SDK, GitHub CLI, Git, curl, jq and archive tools.
+
+Build and publish the image with **Image Build Tools**
+(`.github/workflows/tools_image_build.yaml`). Its manual `tag` input defaults to
+`lite-tools`. Publish the updated image before merging workflow changes that
+require new tools. PR builds validate both architectures without publishing.
+
+See [Lint Images](https://github.com/vllm-project/vllm-ascend/blob/main/.github/TEST_README.md#lint-images)
+for pre-commit images and registry credentials.
 
 ### Authoring a workflow
 

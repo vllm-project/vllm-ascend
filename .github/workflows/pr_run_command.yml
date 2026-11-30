@@ -49,28 +49,8 @@ jobs:
     name: Trigger E2E on the latest commit
     runs-on: linux-amd64-cpu-2-hk
     container:
-      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/act-environments-ubuntu:act-22.04
+      image: quay.io/atlas-ci/vllm-ascend-ci:lite-tools
     steps:
-      - name: Preflight
-        run: |
-          # curl is mandatory: every step below talks to the GitHub API.
-          command -v curl >/dev/null || { echo "::error::curl is missing from the runner image"; exit 1; }
-
-          # jq is expected to ship with act-environments-ubuntu. When it is gone
-          # the image contract has drifted, and without this check the failure
-          # surfaces as an opaque "jq: command not found" inside a command
-          # substitution, after which no step output is written and the run is
-          # reported as the generic "trigger did not happen" error. Install it
-          # once and keep a visible warning instead of failing the command.
-          if ! command -v jq >/dev/null; then
-            echo "::warning::jq is missing from the runner image; installing it on the fly."
-            if ! sudo apt-get install -y --no-install-recommends jq; then
-              sudo apt-get update -y
-              sudo apt-get install -y --no-install-recommends jq
-            fi
-            command -v jq >/dev/null || { echo "::error::failed to install jq"; exit 1; }
-          fi
-
       - name: Check user authorization
         id: auth
         env:

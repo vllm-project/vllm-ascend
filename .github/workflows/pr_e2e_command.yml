@@ -36,7 +36,7 @@ jobs:
     name: Run /e2e tests
     runs-on: linux-amd64-cpu-2-hk
     container:
-      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/act-environments-ubuntu:act-22.04
+      image: quay.io/atlas-ci/vllm-ascend-ci:lite-tools
     outputs:
       pr_sha: ${{ steps.resolve.outputs.pr_sha }}
       pr_base_ref: ${{ steps.resolve.outputs.pr_base_ref }}
@@ -49,15 +49,6 @@ jobs:
       # both refs on main/dev, the release tag alone on releases/v*.
       vllm_versions: ${{ steps.vllm.outputs.vllm_versions }}
     steps:
-      - name: Install system dependencies
-        run: |
-          sudo mkdir -p -m 755 /etc/apt/keyrings
-          curl -sL https://cli.github.com/packages/githubcli-archive-keyring.gpg | sudo tee /etc/apt/keyrings/githubcli-archive-keyring.gpg > /dev/null
-          sudo chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg
-          echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | sudo tee /etc/apt/sources.list.d/github-cli.list > /dev/null
-          sudo apt-get update -y
-          sudo apt-get install gh -y
-
       - name: Check user authorization
         id: auth
         env:
@@ -187,7 +178,6 @@ jobs:
       - name: Categorize tests by runner
         id: groups
         run: |
-          pip install regex pyyaml
           TESTS=$(echo "${{ steps.validate.outputs.tests }}" | tr '\n' ' ')
           read -ra TEST_ARRAY <<< "$TESTS"
           python3 .github/workflows/scripts/select_tests.py \
