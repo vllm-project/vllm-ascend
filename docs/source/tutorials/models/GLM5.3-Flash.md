@@ -113,7 +113,6 @@ argument to `vllm serve`) to `/models`. Check that
 you want to reuse, omit `--rm`; resume it with `docker start -ai "$NAME"`.
 To leave an attached session without stopping it, use Ctrl-P followed by Ctrl-Q.
 With a detached container, enter it with `docker exec -it "$NAME" bash`.
-Adding `--privileged` is not required for container persistence.
 
 Run `npu-smi info` inside each container before starting vLLM. If it reports
 that the device is already used, check for other containers assigned the same
