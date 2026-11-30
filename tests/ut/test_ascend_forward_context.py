@@ -17,6 +17,7 @@ from vllm_ascend.quantization.quant_type import QuantType
 @pytest.fixture(autouse=True)
 def reset_mc2_tokens_capacity(monkeypatch):
     monkeypatch.setattr(afc, "_mc2_tokens_capacity", None)
+    monkeypatch.setattr(afc, "_reserved_mc2_mask", None)
     monkeypatch.setattr(
         afc,
         "get_ascend_config",
@@ -103,6 +104,30 @@ def _patch_select_moe_comm_method_deps(
         "get_ascend_config",
         lambda: SimpleNamespace(enable_fused_mc2=enable_fused_mc2),
     )
+
+
+@pytest.mark.parametrize(
+    ("device_type", "use_megamoe", "expected_dtype"),
+    [
+        (AscendDeviceType.A2, True, torch.bool),
+        (AscendDeviceType.A3, True, torch.int8),
+        (AscendDeviceType.A3, False, torch.bool),
+        (AscendDeviceType.A5, True, torch.bool),
+        (AscendDeviceType._310P, True, torch.bool),
+    ],
+)
+def test_set_mc2_mask_uses_megamoe_abi_dtype(monkeypatch, device_type, use_megamoe, expected_dtype):
+    vllm_config = _make_vllm_config(max_num_batched_tokens=8)
+    monkeypatch.setattr(afc, "is_moe_model", lambda _: True)
+    monkeypatch.setattr(afc, "use_cann_megamoe", lambda _: use_megamoe)
+    monkeypatch.setattr(afc, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
+
+    afc.set_mc2_mask(vllm_config, "cpu")
+
+    mask = afc.get_mc2_mask()
+    assert mask is not None
+    assert mask.dtype == expected_dtype
+    assert mask.shape == (8,)
 
 
 def test_deepseek_v4_forward_passes_input_ids_to_layers(monkeypatch):

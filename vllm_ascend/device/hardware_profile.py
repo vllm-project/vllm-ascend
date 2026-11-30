@@ -81,6 +81,10 @@ class HardwareCapability(Enum):
     # layouts (CANN_MEGAMOE_MXFP), A3 (arch22) uses the INT8 W8A8 layout. Both
     # assume the shared and routed experts share a residual width.
     CANN_MEGAMOE_SHARED_EXPERT_FUSION = auto()
+    # Reserve MegaMoe's per-token active mask directly as INT8. Profiles
+    # without this capability keep the framework's established bool buffer and
+    # convert only at the CANN MegaMoe call boundary when required.
+    CANN_MEGAMOE_INT8_ACTIVE_MASK = auto()
     # Split a mixed chunked-prefill batch into separate prefill and decode FIA calls.
     CHUNKED_PREFILL_PHASE_SPLIT = auto()
     # CANN device-side FlashAttn metadata with strided paged GQA K/V.
@@ -417,6 +421,7 @@ _STANDARD_CAPABILITIES = frozenset(
 )
 _A3_CAPABILITIES = _STANDARD_CAPABILITIES | {
     HardwareCapability.GMM1_SITU_QUANT_MSD,
+    HardwareCapability.CANN_MEGAMOE_INT8_ACTIVE_MASK,
     HardwareCapability.ENGRAM_LOCAL_HOST_VMM,
     HardwareCapability.KDA_INT8_QUANT_OVERLAP,
     HardwareCapability.NATIVE_INT8_SPARSE,

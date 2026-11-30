@@ -550,11 +550,9 @@ class FusedMC2CommImpl(MoECommMethod):
             x_active_mask = None
         else:
             if self.token_dispatcher.global_bs == 0 and fused_experts_input.routing.mc2_mask is not None:
-                # mc2_mask comes from the reserved bool buffer in
-                # ascend_forward_context.set_mc2_mask. MegaMoe wants int8 as
-                # the per-token active mask, so cast only when the dtype does
-                # not already match — saves the kernel launch when an upstream
-                # change ever flips the reserved buffer to int8.
+                # A3 reserves this mask as int8 for MegaMoe. Keep the conversion
+                # for A2, legacy and alternate callers that provide the
+                # framework's bool MC2 mask.
                 raw_mask = fused_experts_input.routing.mc2_mask
                 if raw_mask.dtype == torch.int8:
                     x_active_mask = raw_mask.contiguous()
