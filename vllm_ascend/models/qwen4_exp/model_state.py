@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import Any
 
 import torch
@@ -80,6 +81,12 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         if positions is not None:
             self.qsa_prepared_input_adapter.prepare_positions(positions, num_tokens)
         return model_inputs
+
+    def bind_hisparse_kv_caches(self, layer_names: Iterable[str]) -> None:
+        if getattr(self.vllm_config.attention_config, "hisparse_config", None) is not None:
+            from .hisparse import bind_qsa_hisparse_kv_caches
+
+            bind_qsa_hisparse_kv_caches(self.vllm_config.compilation_config.static_forward_context, layer_names)
 
     def prepare_attn(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
         metadata = super().prepare_attn(*args, **kwargs)

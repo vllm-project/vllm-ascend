@@ -459,6 +459,29 @@ curl --fail "http://127.0.0.1:8088/v1/models"
 
 The response should list the configured model name. After startup, use [Section 6](#6-functional-verification) to verify generation.
 
+#### HiSparse on 950DT
+
+For single-node serving with HiSparse, use a matching vLLM build with QSA HiSparse cache planning. This setup requires BF16 KV cache, eager execution, prefill context parallel size 1, and speculative decoding disabled.
+
+```bash
+export VLLM_USE_MODELSCOPE=True
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
+
+vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp \
+    --trust-remote-code \
+    --quantization ascend \
+    --tensor-parallel-size 4 \
+    --enable-expert-parallel \
+    --max-model-len 16384 \
+    --kv-cache-dtype bfloat16 \
+    --enforce-eager \
+    --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
+    --attention-config '{"hisparse_config":{}}' \
+    --kv-transfer-config '{"kv_connector":"HiSparseConnector","kv_role":"kv_both","kv_connector_extra_config":{"host_pool_gib":8}}'
+```
+
+See the [HiSparse guide](../../user_guide/feature_guide/hisparse.md) to size the host KV pool.
+
 ### 5.2 Basic PD Separation Deployment
 
 Prepare the runtime from Section 4 and follow the [Mooncake installation guide](../features/pd_disaggregation_mooncake_single_node.md#install-mooncake). Run P/D commands in separate terminals, then start the proxy after their APIs are ready.

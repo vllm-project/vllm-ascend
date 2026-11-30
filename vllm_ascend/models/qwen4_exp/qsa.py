@@ -41,6 +41,7 @@ from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
 )
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.triton.linearnorm import qsa_rmsnorm_mrope as _qsa_rmsnorm_mrope  # noqa: F401
@@ -884,6 +885,21 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
     """Qwen4Exp QSA owner bound to the Ascend implementation."""
 
     def __init__(self, *, vllm_config: VllmConfig, **kwargs) -> None:
+        if getattr(vllm_config.attention_config, "hisparse_config", None) is not None:
+            if not hasattr(upstream_qsa.Qwen4ExpQSAAttention, "get_kv_cache_config"):
+                raise NotImplementedError("QSA HiSparse requires vLLM Core with QSA HiSparse cache planning")
+            if not is_950() or not vllm_config.model_config.enforce_eager:
+                raise NotImplementedError("QSA HiSparse requires 950 series products and eager execution")
+            if (
+                vllm_config.speculative_config is not None
+                or vllm_config.parallel_config.prefill_context_parallel_size != 1
+            ):
+                raise NotImplementedError("QSA HiSparse requires PCP=1 and speculative decoding disabled")
+            from .hisparse import init_qsa_hisparse
+
+            super().__init__(vllm_config=vllm_config, **kwargs)
+            init_qsa_hisparse(self, vllm_config)
+            return
         if vllm_config.parallel_config.prefill_context_parallel_size == 1:
             super().__init__(vllm_config=vllm_config, **kwargs)
             # Rebind as each layer is constructed to limit live allocations.
@@ -962,6 +978,21 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
     def bind_kv_cache(self, kv_cache: QSAKVCache) -> None:
         self.kv_cache = kv_cache
 
+    def get_kv_cache_config(self, vllm_config: VllmConfig):
+        config = super().get_kv_cache_config(vllm_config)
+        if getattr(self, "hisparse_cache", None) is None:
+            return config
+
+        from vllm.v1.kv_cache_interface import SparseCacheRole
+
+        spec = replace(
+            config.spec,
+            cache_role=SparseCacheRole.SPARSE,
+            topk_buffer_width=self.index_group.logical_topk_indices.shape[1],
+            is_index_group_leader=True,
+        )
+        return replace(config, spec=spec)
+
     def _run_qsa(
         self,
         hidden_states: torch.Tensor,
@@ -982,11 +1013,13 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 gate.zero_()
             return
         main_metadata = metadata[self.layer_name]
-        if not _qsa_cache_is_bound(self.kv_cache):
-            raise RuntimeError("QSA main K/V cache is not bound")
+        hisparse = getattr(self, "hisparse_cache", None) is not None
+        if not hisparse:
+            if not _qsa_cache_is_bound(self.kv_cache):
+                raise RuntimeError("QSA main K/V cache is not bound")
+            # Restore main KV and indexer groups before either cache is updated.
+            wait_for_kv_layer_from_connector(self.layer_name)
         num_tokens = main_metadata.num_actual_tokens
-        # Restore main KV and indexer groups before either cache is updated.
-        wait_for_kv_layer_from_connector(self.layer_name)
         side_metadata = metadata[self.indexer.raw_key_cache.prefix]
         if side_metadata.num_actual_tokens != num_tokens:
             raise RuntimeError("QSA main and side metadata token counts disagree")
@@ -1017,6 +1050,11 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             raise RuntimeError("QSA indexer returned an invalid selection shape")
         if query is None or key is None or value is None:
             raise RuntimeError("QSA preparation did not produce Q/K/V tensors")
+        if hisparse:
+            from .hisparse import run_qsa_hisparse
+
+            run_qsa_hisparse(self, main_metadata, side_metadata, selected, query, key, value, output)
+            return
         pcp_context = getattr(side_metadata, "pcp_context", None)
         write_key, write_value = key, value
         if pcp_context is not None:
