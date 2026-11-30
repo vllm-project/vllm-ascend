@@ -75,6 +75,20 @@ uses a new cache namespace to avoid reusing previously overwritten entries, so
 existing prefixes are initially cold after the upgrade. No additional setting or
 pool-wide cache deletion is required.
 
+With DCP, only token-sharded cache groups multiply their token block size by the
+DCP size. Mamba checkpoints and other unsharded groups retain Core's original
+token span. An invalid reachability mask now stops the step before any unchecked
+state pages are transferred.
+
+The corrected Memcache CP layout uses a versioned identity covering the model,
+cache and speculative configuration, PP layer partition, CP interleave, parallel
+sizes and resolved group spans. Scheduler and workers derive it without using
+stage-local layer membership. It excludes objects written with the earlier
+`memcache-pcp-dcp-v1` layout, including incorrectly positioned recurrent states.
+DCP layouts containing unsharded groups also change their bulk-object namespace;
+attention-only TP-backed DCP retains its existing keys. Upgrade every reader and
+writer together, including workers that share the pool across runs.
+
 ### Prefix Cache Retention
 
 Configure retention with the upstream vLLM argument `--prefix-cache-retention-interval`.
