@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Read-only worker probes for real-checkpoint Flash PD serving coverage."""
 
+import json
+import os
+
 import torch
 
 
@@ -20,10 +23,14 @@ class FlashPDWorker:
 
     def flash_pd_inspect(self):
         from vllm.distributed import get_dp_group, get_ep_group, get_pcp_group, get_tp_group
+        from vllm.platforms import current_platform
 
         layers = [m for m in self.model_runner.model.modules() if type(m).__name__ == "Glm5NextLinearAttention"]
         return all_dp_results(
             {
+                "physical_device": current_platform.visible_device_id_to_physical_device_id(torch.npu.current_device()),
+                "comm_resources": json.loads(os.environ.get("ASCEND_LOCAL_COMM_RES", "{}")),
+                "visible_devices": os.environ.get("ASCEND_RT_VISIBLE_DEVICES"),
                 "quant_methods": sorted(
                     {
                         type(getattr(m.quant_method, "quant_method", m.quant_method)).__name__
