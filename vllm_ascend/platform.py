@@ -75,6 +75,7 @@ if TYPE_CHECKING:
     from vllm.utils import FlexibleArgumentParser
     from vllm.v1.attention.backends.mla.prefill.base import MLAPrefillBackend
     from vllm.v1.attention.backends.mla.prefill.selector import MLAPrefillSelectorConfig
+    from vllm.v1.kv_cache_interface import KVCacheGroupSpec
     from vllm_ascend.ascend_config import AscendConfig
 else:
     ModelConfig = None
@@ -1864,7 +1865,8 @@ def _uses_kimi_fp8_mooncake(vllm_config: VllmConfig) -> bool:
 
 
 def _apply_legacy_dcp_kv_interleave(vllm_config: VllmConfig) -> None:
-    # TODO: Remove this helper when upstream removes --dcp-kv-cache-interleave-size.
+    # TODO: When upstream removes --dcp-kv-cache-interleave-size, remove this
+    # helper and the legacy field check in allows_dcp_kv_interleave_auto_resolution().
     parallel_config = vllm_config.parallel_config
     kv_transfer_config = vllm_config.kv_transfer_config
     if (
@@ -1894,6 +1896,11 @@ def validate_dcp_kv_interleave(vllm_config: VllmConfig, block_size: int) -> None
     use_sparse = model_uses_sfa_sparse(vllm_config.model_config)
     # Consecutive KV tokens assigned to one DCP rank before switching ranks.
     cp_kv_cache_interleave_size = parallel_config.cp_kv_cache_interleave_size
+    interleave_hint = (
+        "Set --cp-kv-cache-interleave-size to the final KV cache block size "
+        "or omit it to use that size automatically. "
+        "Remove the legacy --dcp-kv-cache-interleave-size if set."
+    )
 
     # Hybrid Kimi can use larger KV manager blocks to fit KDA state pages.
     # Mooncake pulls attention KV in kernel blocks, so the DCP interleave
@@ -1912,8 +1919,10 @@ def validate_dcp_kv_interleave(vllm_config: VllmConfig, block_size: int) -> None
         kernel_block_size = select_common_block_size(block_size, [AscendSFABackend])
         if cp_kv_cache_interleave_size % kernel_block_size:
             raise ValueError(
-                "Mooncake local DCP interleave must be a positive multiple of the kernel block size: "
-                f"interleave={cp_kv_cache_interleave_size}, kernel_block_size={kernel_block_size}"
+                "Mooncake DCP requires the interleave size to divide the KV cache block size "
+                "and be a positive multiple of the kernel block size. "
+                f"Got interleave={cp_kv_cache_interleave_size}, block_size={block_size}, "
+                f"kernel_block_size={kernel_block_size}. {interleave_hint}"
             )
     if (
         kv_transfer_config is not None
@@ -1922,8 +1931,9 @@ def validate_dcp_kv_interleave(vllm_config: VllmConfig, block_size: int) -> None
         and not hybrid_kernel_interleave
     ):
         raise ValueError(
-            f"cp_kv_cache_interleave_size({cp_kv_cache_interleave_size}) and block_size({block_size}) "
-            "needs to be equal if DCP is enabled in P/D disaggregate and kv pool scenario."
+            "DCP with P/D disaggregation or KV pooling requires the interleave size "
+            "to match the KV cache block size. "
+            f"Got interleave={cp_kv_cache_interleave_size}, block_size={block_size}. {interleave_hint}"
         )
 
     if use_sparse and use_dcp and cp_kv_cache_interleave_size != block_size and not hybrid_kernel_interleave:
@@ -1936,8 +1946,62 @@ def validate_dcp_kv_interleave(vllm_config: VllmConfig, block_size: int) -> None
         parallel_config.cp_kv_cache_interleave_size = block_size
 
 
+def allows_dcp_kv_interleave_auto_resolution(vllm_config: VllmConfig) -> bool:
+    """Return whether this configuration allows automatic DCP interleave resolution.
+
+    This stays true after the interleave is resolved so workers can sync the
+    final value to draft configs. The legacy setting must be at its default.
+    """
+    transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+    if transfer_config is None or not transfer_config.is_kv_transfer_instance:
+        return False
+
+    parallel_config = vllm_config.parallel_config
+    return (
+        parallel_config.decode_context_parallel_size > 1
+        and parallel_config._allow_auto_resolve_cp_interleave_size
+        and parallel_config.dcp_kv_cache_interleave_size == 1
+    )
+
+
+def adjust_dcp_kv_cache_interleave_size(
+    vllm_config: VllmConfig,
+    kv_cache_groups: list[KVCacheGroupSpec],
+) -> None:
+    """Fill the default DCP KV cache interleave from the global cache groups."""
+    if (
+        not kv_cache_groups
+        or not allows_dcp_kv_interleave_auto_resolution(vllm_config)
+        or vllm_config.parallel_config.cp_kv_cache_interleave_size != 1
+    ):
+        return
+
+    from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
+
+    from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
+
+    # Match EngineCore's scheduler geometry: use the first spec of a
+    # uniform group and prefer groups that participate in prefix caching.
+    specs = [group.kv_cache_spec for group in kv_cache_groups]
+    specs = [spec.first_spec if isinstance(spec, UniformTypeKVCacheSpecs) else spec for spec in specs]
+    block_sizes = [spec.block_size for spec in specs if is_prefix_cacheable(spec)]
+    block_size = min(block_sizes or [spec.block_size for spec in specs])
+    if block_size != 1:
+        logger.info_once(
+            "KV transfer with DCP adjusts cp_kv_cache_interleave_size from 1 to block_size %d.",
+            block_size,
+        )
+    vllm_config.parallel_config.cp_kv_cache_interleave_size = block_size
+
+
 def _validate_initial_dcp_kv_interleave(vllm_config: VllmConfig) -> None:
-    validate_dcp_kv_interleave(vllm_config, vllm_config.cache_config.block_size)
+    # KV cache grouping fills the omitted interleave from the final block size.
+    skip_initial_validation = (
+        vllm_config.parallel_config.cp_kv_cache_interleave_size == 1
+        and allows_dcp_kv_interleave_auto_resolution(vllm_config)
+    )
+    if not skip_initial_validation:
+        validate_dcp_kv_interleave(vllm_config, vllm_config.cache_config.block_size)
 
 
 def _validate_sequence_parallelism(vllm_config: VllmConfig) -> None:
