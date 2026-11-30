@@ -2,9 +2,10 @@ pr: 22666
 entries:
   - category: performance
     text: >-
-      HiSparse request resolution on Ascend A3 (910B/910C) is about 42% faster at
-      the production shape of 32 query rows with top-k 2048. A resolve call drops
-      from roughly 3.4 ms to 1.95 ms and its share of the decode iteration span
-      falls from 47.6% to 35.4%. There is no API, configuration, default-behaviour
-      or output change; existing deployments get the improvement without doing
-      anything.
+      HiSparse request resolution on Ascend A3 (Ascend 910_93, arch 220) is about
+      3.8x faster in the operator itself: at the production shape of 32 query rows
+      with top-k 2048, one resolve call drops from about 3.0 ms to 0.8 ms. In a
+      16-rank serving run with 8 concurrent 61k-token requests, decode inter-token
+      latency improves by about 22% and output token throughput by about 26%.
+      There is no API, configuration, default-behaviour or output change; existing
+      deployments get the improvement without doing anything.
