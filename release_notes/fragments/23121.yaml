@@ -1,0 +1,9 @@
+pr: 23121
+entries:
+  - category: feature
+    text: Added opt-in selected Main-KV prefill (`selected_kv_config`) with configurable `min_history_tokens` (default 32768, up to 1M tokens) and `max_query_ratio` (default 0.015) thresholds over synchronous MemCache layerwise `AscendStoreConnector` on Atlas A3 without changing HBM or DDR cache layouts.
+    hardware: [A3]
+
+  - category: feature
+    text: Added opt-in `indexer_cache_config.page_major` for GLM DSA INT8 Indexer caches on Atlas A3 with synchronous MemCache layerwise AscendStore. K and FP16 scales share each physical page and transfer together; the default layout is unchanged, and the option can be combined with selected Main-KV prefill loading.
+    hardware: [A3]

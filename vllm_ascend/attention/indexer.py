@@ -54,6 +54,7 @@ from vllm_ascend.attention.utils import (
     split_decodes_and_prefills,
     uses_pcp_sharded_layout,
 )
+from vllm_ascend.core.indexer_cache_config import indexer_page_major_enabled
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
@@ -394,6 +395,8 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         Padding aligns the start of the scale view to its dtype. Both views
         share the slot's storage. Indexers without scales use one K view.
         """
+        if indexer_page_major_enabled():
+            return raw_cache
         if not spec.scale_dim:
             return raw_cache
         num_blocks, remainder = divmod(raw_cache.numel(), spec.page_size_bytes)
@@ -702,6 +705,26 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             assert cache_scatter_indices is not None
             DeviceOperator.scatter_cache(cache, cache_scatter_indices, updates.view(-1, *cache.shape[2:]))
 
+    def _store_key_scale_triton(
+        self,
+        k_li: torch.Tensor,
+        k_li_scale: torch.Tensor | None,
+        slot_mapping: torch.Tensor,
+    ) -> None:
+        assert k_li_scale is not None
+        indexer_k_cache = self.k_cache.kv_cache[INDEXER_K_CACHE_SLOT]
+        indexer_scale_cache = self.k_cache.kv_cache[INDEXER_SCALE_CACHE_SLOT]
+        store_indexer_key_scale(
+            k_li.contiguous(),
+            k_li_scale.contiguous(),
+            slot_mapping.reshape(-1).contiguous(),
+            indexer_k_cache,
+            indexer_scale_cache,
+            block_size=indexer_k_cache.shape[1],
+            key_block_stride=indexer_k_cache.stride(0),
+            scale_block_stride=indexer_scale_cache.stride(0),
+        )
+
     def write_cache(
         self,
         k_li: torch.Tensor,
@@ -719,6 +742,11 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         require the builder's matching ``cache_scatter_indices``.
         """
         indexer_k_cache = self.k_cache.kv_cache[INDEXER_K_CACHE_SLOT]
+        if indexer_page_major_enabled():
+            if not HAS_TRITON:
+                raise RuntimeError("Page-major C8 indexer cache writes require Triton")
+            self._store_key_scale_triton(k_li, k_li_scale, slot_mapping)
+            return
         # TODO: Remove this workaround once A5 scatter_nd_update fixes its SIMD
         # stride-buffer dtype mismatch for INT32 indices with INT64 offsets.
         if self.enable_sparse_li_c8:
@@ -1144,14 +1172,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 round_scale=False,  # Match npu_dynamic_quant's per-token FP32 scale.
             )
         elif fuse_store:
-            assert k_li_scale is not None
-            store_indexer_key_scale(
-                k_li,
-                k_li_scale,
-                slot_mapping,
-                self.k_cache.kv_cache[INDEXER_K_CACHE_SLOT],
-                self.k_cache.kv_cache[INDEXER_SCALE_CACHE_SLOT],
-            )
+            self._store_key_scale_triton(k_li, k_li_scale, slot_mapping)
         else:
             self.write_cache(k_li, k_li_scale, slot_mapping, indexer_metadata.cache_scatter_indices)
         if not compute_topk:

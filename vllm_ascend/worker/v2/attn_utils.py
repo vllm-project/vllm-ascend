@@ -74,6 +74,7 @@ from vllm_ascend.attention.utils import (
     supports_strided_mla_cache,
     use_component_major_mla_pd_layout,
 )
+from vllm_ascend.core.indexer_cache_config import indexer_page_major_enabled, validate_page_major_indexer_spec
 from vllm_ascend.core.kv_cache_compat import (
     EncoderOnlyAttentionSpec,
     FullAttentionSpec,
@@ -1136,8 +1137,12 @@ def _allocate_kv_cache(
     # Match the paired planner's model scope. Generic DeepSeek/GLM SFA groups
     # also contain MLA and indexer specs, but retain independent allocations.
     # K3.1 PP ranks with only recurrent or draft layers still use paired backing.
+    # ``uses_shared_backing`` marks paired-backing configs built in-process;
+    # keep the ``kimi_k31`` fallback for configs deserialized over Worker IPC.
     hf_config = getattr(getattr(vllm_config, "model_config", None), "hf_config", None)
-    is_paired_sfa = getattr(hf_config, "model_type", None) == "kimi_k31"
+    is_paired_sfa = bool(getattr(kv_cache_config, "uses_shared_backing", False)) or (
+        getattr(hf_config, "model_type", None) == "kimi_k31"
+    )
     if use_hybrid_layout or is_paired_sfa:
         hybrid_backing = _allocate_int8_cache_tensor(kv_cache_config.kv_cache_tensors[0].size, alignment, device)
 
@@ -1260,7 +1265,12 @@ def _allocate_kv_cache(
                 scale_tensor_size = None
             # main: every layer owns its own region.
             for layer_name_inner in shared_names:
-                if scale_tensor_size is not None:
+                if indexer_page_major_enabled():
+                    validate_page_major_indexer_spec(example_spec)
+                    kv_cache_raw_tensors[layer_name_inner] = _allocate_int8_cache_tensor(
+                        num_blocks * example_spec.page_size_bytes, alignment, device
+                    )
+                elif scale_tensor_size is not None:
                     kv_cache_raw_tensors[layer_name_inner] = _allocate_sparse_c8_indexer_tensors(
                         dsa_k_tensor_size=k_tensor_size,
                         dsa_k_scale_tensor_size=scale_tensor_size,
@@ -1511,6 +1521,9 @@ def create_kv_cache_runtime_views(
     for group, kernel_block_size in _runtime_cache_groups(attn_groups, kernel_block_sizes):
         spec = group.kv_cache_spec
         uses_contiguous = getattr(group.backend, "uses_contiguous_cache_components", False)
+        if isinstance(spec, AscendSFAIndexerCacheSpec) and indexer_page_major_enabled():
+            validate_page_major_indexer_spec(spec)
+            uses_contiguous = False
         for name in group.layer_names:
             descriptor, layer_index = placements[name]
             num_blocks = kv_cache_config.num_blocks_of(descriptor)
@@ -1920,6 +1933,10 @@ def _reshape_kv_cache_v2(
 
             raw_cache = kv_cache_raw_tensors[layer_name]
             if isinstance(group_spec, AscendSFAIndexerCacheSpec):
+                if indexer_page_major_enabled():
+                    validate_page_major_indexer_spec(group_spec)
+                    if not isinstance(raw_cache, torch.Tensor):
+                        raise ValueError("Page-major indexer requires raw INT8/FP16 storage for every indexer layer")
                 raw_parts = raw_cache if isinstance(raw_cache, tuple) else (raw_cache,)
                 total_bytes = sum(part.numel() for part in raw_parts)
                 num_blocks, remainder = divmod(total_bytes, group_spec.page_size_bytes)

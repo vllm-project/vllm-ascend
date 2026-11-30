@@ -19,7 +19,10 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base impor
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.session_tracker import (
     LayerwiseSessionTracker,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import KVTransferThread
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import (
+    _TRANSFER_SHUTDOWN_POLL_S,
+    KVTransferThread,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
     LayerBatchReqMeta,
     LayerBlockRange,
@@ -132,6 +135,33 @@ class LayerBatchBuilder:
             )
         self._block_ids_buf: np.ndarray | None = None
         self._block_gvas_buf: np.ndarray | None = None
+
+    def num_layer_columns(self, layer_idx_in_group: int) -> int:
+        """Return registered column count for group-local layer ``layer_idx_in_group``."""
+        return int(
+            self._layer_cache_entry_offsets_np[layer_idx_in_group + 1]
+            - self._layer_cache_entry_offsets_np[layer_idx_in_group]
+        )
+
+    def get_layer_column_geometry(
+        self,
+        layer_idx_in_group: int,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
+        """Return ``(base_addrs, block_lens, block_strides, inner_offsets, layer_gva_offset)``
+        for group-local layer ``layer_idx_in_group``.
+        """
+        base_offset = int(self._layer_cache_entry_offsets_np[layer_idx_in_group])
+        end_offset = int(self._layer_cache_entry_offsets_np[layer_idx_in_group + 1])
+        layer_base_addrs = self._kv_caches_base_addr_np[base_offset:end_offset]
+        layer_block_len = self._block_len_np[base_offset:end_offset]
+        layer_block_stride = self._block_stride_np[base_offset:end_offset]
+        layer_inner_offsets = (
+            np.concatenate((np.zeros(1, dtype=np.int64), np.cumsum(layer_block_len[:-1], dtype=np.int64)))
+            if layer_block_len.size > 0
+            else np.empty(0, dtype=np.int64)
+        )
+        layer_gva_offset = int(self.layer_byte_offset) + int(self._block_len_np[:base_offset].sum())
+        return layer_base_addrs, layer_block_len, layer_block_stride, layer_inner_offsets, layer_gva_offset
 
     def _ensure_buf(self, capacity: int) -> tuple[np.ndarray, np.ndarray]:
         if self._block_ids_buf is None or len(self._block_ids_buf) < capacity:
@@ -454,6 +484,45 @@ class LayerBatchBuilder:
             )
 
         assert shared.block_gvas_arr is not None
+        if shared.omitted_entries and shared.block_ids_arr.size > 0:
+            num_cols = self.num_layer_columns(layer_id)
+            keep_2d: np.ndarray | None = None
+            if num_cols > 0:
+                for omission in shared.omitted_entries:
+                    block_mask, col_masks_by_group_layer = omission
+                    col_mask = col_masks_by_group_layer.get(layer_id)
+                    if col_mask is None or not np.any(col_mask) or not np.any(block_mask):
+                        continue
+                    if block_mask.shape != (shared.block_ids_arr.size,) or col_mask.shape != (num_cols,):
+                        raise ValueError("SharedBlockData omitted_entries mask shape mismatch")
+                    omit_2d = block_mask[:, None] & col_mask[None, :]
+                    keep_2d = ~omit_2d if keep_2d is None else (keep_2d & ~omit_2d)
+            if keep_2d is not None:
+                if not np.any(keep_2d):
+                    empty: np.ndarray = np.empty(0, dtype=np.int64)
+                    return LayerBatchReqMeta(
+                        req_ids=shared.req_ids,
+                        layer_id=layer_id,
+                        is_last_chunks=shared.is_last_chunks,
+                        addr_array=empty,
+                        size_array=empty,
+                        gvas_array=empty,
+                        load_keys=shared.load_keys,
+                    )
+                addr_arr, size_arr, gvas_arr = self._build_transfer_arrays(
+                    shared.block_ids_arr, shared.block_gvas_arr, layer_id
+                )
+                flat_keep = keep_2d.ravel()
+                return LayerBatchReqMeta(
+                    req_ids=shared.req_ids,
+                    layer_id=layer_id,
+                    is_last_chunks=shared.is_last_chunks,
+                    addr_array=addr_arr[flat_keep],
+                    size_array=size_arr[flat_keep],
+                    gvas_array=gvas_arr[flat_keep],
+                    load_keys=shared.load_keys,
+                )
+
         addr_array, size_array, gvas_array = self._build_transfer_arrays(
             shared.block_ids_arr, shared.block_gvas_arr, layer_id
         )
@@ -833,6 +902,7 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         self._invalid_block_ids_lock = invalid_block_ids_lock or threading.Lock()
         self._load_abort_event = load_abort_event or threading.Event()
         self._load_session_lock = load_session_lock or threading.Lock()
+        self._step_drain_abort = threading.Event()
         self._active_load_indices: set[int] | None = None
         self._group_load_indices: dict[int, tuple[SharedBlockData, set[int] | None]] = {}
         self.group_builders: list[LayerBatchBuilder] | None = group_builders
@@ -845,6 +915,10 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
                 num_layers,
                 group_id=0,
             )
+
+    def has_load_error_or_abort(self) -> bool:
+        """Return True when receive-side fatal error, load disable, or load abort is active."""
+        return self._fatal_error is not None or self.load_disabled.is_set() or self._load_abort_event.is_set()
 
     def build_shared_data(self, task: LayerTransferTask) -> SharedBlockData | None:
         """Pre-compute block rows shared by every layer in the task."""
@@ -981,6 +1055,18 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
                 self.layer_load_finished_events[layer_id].set()
             self.request_queue.task_done()
 
+    def _wait_for_event(
+        self,
+        event: Any,
+        failure_checker: Callable[[], None] | None = None,
+    ) -> bool:
+        while not self._stopping.is_set() and not self._step_drain_abort.is_set():
+            if event.wait(timeout=_TRANSFER_SHUTDOWN_POLL_S):
+                return not self._stopping.is_set() and not self._step_drain_abort.is_set()
+            if failure_checker is not None:
+                failure_checker()
+        return False
+
     def _handle_request(  # type: ignore[override]
         self, data: LayerLoadTask
     ):
@@ -988,9 +1074,10 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
             self._handle_range_layer_task(data)
             return
         try:
-            if not self._copy_gva_layers(data):
-                self.load_disabled.set()
-                self._mark_failed_requests([br.request for task in data.transfer_tasks for br in task.block_ranges])
+            if not self._step_drain_abort.is_set() and not self._copy_gva_layers(data):
+                if not self._step_drain_abort.is_set():
+                    self.load_disabled.set()
+                    self._mark_failed_requests([br.request for task in data.transfer_tasks for br in task.block_ranges])
         except Exception as exc:
             self._fatal_error = exc
             raise
@@ -1001,11 +1088,13 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
     def _copy_gva_layers(self, data: LayerLoadTask) -> bool:
         # Layerwise threads only run when the worker-side
         # protocol gate is on; every store call below sits on the Backend ABC.
+        if self._step_drain_abort.is_set():
+            return True
         transfer_tasks = data.transfer_tasks
         layer_id = data.layer_id
         load_gate = data.load_gate
         if not self._wait_for_reuse_saves(data):
-            return False
+            return self._step_drain_abort.is_set()
 
         if self.load_disabled.is_set():
             if self.external_slot_release_waiter is not None:
@@ -1044,10 +1133,6 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
             logger.debug("Layer load event set: layer %d", layer_id)
             return True
 
-        if load_gate is not None:
-            if not self._wait_for_event(load_gate):
-                return False
-
         all_req_ids: set[str] = set()
         last_chunk_req_ids: set[str] = set()
         all_gvas = []
@@ -1058,9 +1143,27 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
                 all_req_ids.add(req_id)
                 if is_last_chunk:
                     last_chunk_req_ids.add(req_id)
-            all_gvas.append(req_meta.gvas_array)
-            all_addrs.append(req_meta.addr_array)
-            all_sizes.append(req_meta.size_array)
+            if req_meta.gvas_array.size > 0:
+                all_gvas.append(req_meta.gvas_array)
+                all_addrs.append(req_meta.addr_array)
+                all_sizes.append(req_meta.size_array)
+
+        if not all_gvas:
+            if self.external_slot_release_waiter is not None:
+                self.external_slot_release_waiter(layer_id)
+            if layer_id == self.final_layer_id:
+                for req_id in all_req_ids:
+                    if req_id in last_chunk_req_ids:
+                        self.set_finished_request(req_id)
+            assert not self.layer_load_finished_events[layer_id].is_set(), f"thread: {layer_id} load failed "
+            logger.debug("Layer load event set (all entries omitted): layer %d", layer_id)
+            return True
+
+        if load_gate is not None:
+            if not self._wait_for_event(load_gate):
+                return self._step_drain_abort.is_set()
+        if self._step_drain_abort.is_set():
+            return True
 
         gvas_array = np.concatenate(all_gvas) if len(all_gvas) > 1 else all_gvas[0]
         addr_array = np.concatenate(all_addrs) if len(all_addrs) > 1 else all_addrs[0]

@@ -25,6 +25,7 @@ import torch.nn.functional as F
 import torch_npu
 from vllm.triton_utils import HAS_TRITON
 
+from vllm_ascend.core.indexer_cache_config import indexer_page_major_enabled
 from vllm_ascend.device import utils as device_utils
 from vllm_ascend.device.hardware_profile import (
     DeviceAdaptorFamily,
@@ -60,10 +61,23 @@ class BaseDeviceAdaptor:
 
     @staticmethod
     def get_indexer_metadata_config(cache_spec, hf_config) -> "QLIMetadataConfig | None":
+        if (
+            indexer_page_major_enabled()
+            and getattr(cache_spec, "cache_sparse_li_c8", False)
+            and getattr(cache_spec, "dtype", None) == torch.int8
+            and getattr(cache_spec, "scale_dtype", None) == torch.float16
+        ):
+            from vllm_ascend.attention.indexer import QLIMetadataConfig
+
+            return QLIMetadataConfig(
+                hf_config.index_n_heads, hf_config.index_head_dim, 2, topk=getattr(hf_config, "index_topk", 2048)
+            )
         return None
 
     @staticmethod
     def get_indexer_metadata_op():
+        if indexer_page_major_enabled():
+            return torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata
         raise NotImplementedError("This device does not use CANN V2 indexer metadata")
 
     @staticmethod
@@ -598,6 +612,43 @@ class BaseDeviceAdaptor:
             assert q_li_scale is not None
             assert q_li_shape_ori is not None
             weights = weights.to(torch.float16)
+            if (
+                indexer_page_major_enabled()
+                and kv_cache[indexer_cache_idx].dtype == torch.int8
+                and kv_cache[indexer_scale_cache_idx].dtype == torch.float16
+            ):
+                from vllm_ascend.attention.indexer import QLIMetadataConfig, get_qli_metadata
+
+                inputs = get_qli_metadata(
+                    getattr(attn_metadata, "qli_inputs", None),
+                    QLIMetadataConfig(q_li_shape_ori[1], q_li_shape_ori[-1], 2, topk=topk),
+                    actual_seq_lengths_query,
+                    actual_seq_lengths_key,
+                    torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata,
+                )
+                # The Ascend V2 wrapper forwards both physical axis-0 strides;
+                # the stock torch_npu wrapper does not expose that contract.
+                topk_indices, _ = torch.ops._C_ascend.npu_quant_lightning_indexer_v2(
+                    query=q_li.view(q_li_shape_ori).contiguous(),
+                    key=kv_cache[indexer_cache_idx],
+                    weights=weights.contiguous(),
+                    query_dequant_scale=q_li_scale.view(q_li_shape_ori[:-1]).contiguous(),
+                    key_dequant_scale=kv_cache[indexer_scale_cache_idx].squeeze(2),
+                    topk=topk,
+                    quant_mode=2,
+                    cu_seqlens_q=inputs.query_start_loc,
+                    seqused_k=inputs.seq_lens,
+                    block_table=attn_metadata.block_table,
+                    metadata=inputs.metadata,
+                    max_seqlen_q=-1,
+                    layout_q="TND",
+                    layout_k="PA_BBND",
+                    mask_mode=3,
+                    cmp_ratio=1,
+                    return_value=0,
+                    enable_dcp=False,
+                )
+                return topk_indices
             topk_indices = torch_npu.npu_quant_lightning_indexer(
                 query=q_li.view(q_li_shape_ori),
                 key=kv_cache[indexer_cache_idx],

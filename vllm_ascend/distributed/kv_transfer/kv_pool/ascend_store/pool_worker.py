@@ -29,10 +29,20 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.worker.mamba_utils import get_mamba_groups
 
 from vllm_ascend.ascend_config import KVPPConfig
+from vllm_ascend.core.indexer_cache_config import (
+    INDEXER_PAGE_MAJOR_NAMESPACE_SUFFIX,
+    IndexerCacheConfig,
+    indexer_page_major_enabled,
+    indexer_page_transfer_view,
+    indexer_pool_model_name,
+    validate_page_major_indexer_spec,
+)
 from vllm_ascend.core.kv_cache_compat import (
     UniformTypeKVCacheSpecs,
+    get_group_layer_layouts,
     get_group_layout,
 )
+from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.core.kv_cache_placement import map_kvpp_layers_to_owners
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     backend_map,
@@ -182,7 +192,12 @@ class BaseKVPoolWorker(ABC):
         self.kvpp_rank = self.pcp_rank * self.tp_size + self.tp_rank
         self.dcp_size = get_decode_context_model_parallel_world_size()
         self.dcp_rank = get_decode_context_model_parallel_rank() if self.dcp_size > 1 else 0
-        self.model_name = model_config.model.split("/")[-1]
+        runtime_config = getattr(self, "vllm_config", None)
+        self.model_name = (
+            indexer_pool_model_name(runtime_config)
+            if runtime_config is not None
+            else model_config.model.split("/")[-1]
+        )
 
         self.pp_layer_offset = 0
         self.pp_layer_end = None
@@ -403,6 +418,10 @@ class BaseKVPoolWorker(ABC):
             self.cache_transfer_granularity,
             group_sharding=self._hisparse_pcp_group_sharding(),
         )
+        if self.use_layerwise and IndexerCacheConfig.from_vllm_config(vllm_config).page_major:
+            # Packed GVA objects share the same format tag as the backend's
+            # full and partial keys while preserving any topology suffix.
+            pool_key_namespace = f"{pool_key_namespace}{INDEXER_PAGE_MAJOR_NAMESPACE_SUFFIX}"
         self.metadata: list[KeyMetadata] = []
         for group_id in range(self.num_kv_cache_groups):
             # the mamba kv_heads is not same with the full attention, can't share the cache data
@@ -824,6 +843,20 @@ class BaseKVPoolWorker(ABC):
         auxiliary_caches: dict[str, torch.Tensor] | None = None,
         excluded_layer_names: set[str] | None = None,
     ) -> None:
+        if indexer_page_major_enabled():
+            if not self.use_layerwise or self.load_async or self.backend_name != "memcache":
+                raise ValueError("Page-major indexer transfer requires synchronous native MemCache layerwise")
+            assert self.kv_cache_config is not None
+            indexer_names: set[str] = set()
+            for group in self.kv_cache_config.kv_cache_groups:
+                for name, spec in get_group_layer_layouts(group).items():
+                    if isinstance(spec, AscendSFAIndexerCacheSpec):
+                        validate_page_major_indexer_spec(spec)
+                        indexer_names.add(name)
+            kv_caches = {
+                name: (indexer_page_transfer_view(self._as_cache_tuple(caches)),) if name in indexer_names else caches
+                for name, caches in kv_caches.items()
+            }
         first_name, first_kv_cache_tuple = next(iter(kv_caches.items()))
         first_kv_cache_tuple = self._as_cache_tuple(first_kv_cache_tuple)
         first_kv_cache = first_kv_cache_tuple[0]

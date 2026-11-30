@@ -48,6 +48,8 @@ def store_indexer_key_scale(
 ) -> None:
     """Publish at the existing cache-write point, after the connector wait."""
     rows = slots.numel()
+    if rows == 0:
+        return
     key_width = quant.shape[-1]
     key_block_stride = block_size * key_width if key_block_stride is None else key_block_stride
     scale_block_stride = block_size if scale_block_stride is None else scale_block_stride
