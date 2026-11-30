@@ -23,7 +23,7 @@ from typing import Any
 
 import torch
 
-from vllm_ascend.observability.runtime_guard.state import RequestGuardStore
+from vllm_ascend.observability.runtime_guard.state import RequestGuardStore, request_row_index
 
 # ---- token helpers ----
 
@@ -101,8 +101,10 @@ def load_model_tokenizer(runner: Any) -> Any | None:
 def _raw_output_token_ids(runner: Any, req_id: str, req_idx: int | None) -> Any:
     input_batch = getattr(runner, "input_batch", None)
     req_output_token_ids = getattr(input_batch, "req_output_token_ids", None) if input_batch else None
-    if req_output_token_ids is not None and req_idx is not None and 0 <= int(req_idx) < len(req_output_token_ids):
-        return req_output_token_ids[int(req_idx)]
+    if req_output_token_ids is not None:
+        row = request_row_index(input_batch, req_id, req_idx)
+        if row is not None and row < len(req_output_token_ids):
+            return req_output_token_ids[row]
     requests = getattr(runner, "requests", None)
     req_state = requests.get(req_id) if requests is not None else None
     if req_state is not None:
@@ -125,7 +127,7 @@ def output_token_count_for_request(runner: Any, req_id: str, req_idx: int | None
         count = sum(1 for tid in ids if tid != -1)
         if count > 0:
             return count
-    v2 = _output_from_req_states(runner, req_id, req_idx)
+    v2 = _output_from_req_states(runner, req_id, include_token_ids=False)
     if v2 is not None:
         return v2[0]
     return 0
@@ -300,7 +302,7 @@ class RequestIoSnapshotManager:
                 else:
                     # MRV2: decode appends are device-side only; host mirrors
                     # lag forever, so ask the staged tensors directly.
-                    v2 = _output_from_req_states(runner, req_id, req_idx)
+                    v2 = _output_from_req_states(runner, req_id)
                     output_count = v2[0] if v2 is not None else 0
                     output_ids = v2[1] if v2 is not None else None
         else:
@@ -332,70 +334,21 @@ class RequestIoSnapshotManager:
         return out
 
 
-def _req_state_index(req_states: Any, req_id: str, req_idx: int | None) -> int | None:
-    """Resolve a request's row index in MRV2 ``RequestState``."""
-    if req_states is None:
-        return None
-    id_map = getattr(req_states, "req_id_to_index", None)
-    idx: int | None = None
-    if req_idx is not None:
-        try:
-            idx_i = int(req_idx)
-        except (TypeError, ValueError):
-            idx_i = -1
-        if idx_i >= 0:
-            idx = idx_i
-    if idx is None and isinstance(id_map, dict):
-        mapped = id_map.get(req_id)
-        if mapped is not None:
-            try:
-                idx = int(mapped)
-            except (TypeError, ValueError):
-                return None
-    if idx is None or idx < 0:
-        return None
-    return idx
-
-
 def _read_staged_row(staged: Any, idx: int, n: int) -> list[int] | None:
-    """Read ``row[idx, :n]`` from a vLLM staged/UVA tensor.
-
-    1-D staged tensors (``total_len`` & friends, shape ``[max_num_reqs]``) are
-    read as the scalar at ``idx``. On NPU the ascend ``UvaBufferWrapper`` patch
-    keeps ``_uva_buf.np`` a host mirror that device-side triton appends never
-    update (only ``.gpu`` is current), so an all-zero host row must fall
-    through to the device view.
-    """
+    """Read live token data. An emulated UVA host mirror can lag device writes."""
     if n <= 0:
         return []
 
-    def _row(buf: Any) -> Any:
-        if int(getattr(buf, "ndim", 2)) == 1:
-            return buf[idx : idx + 1]
-        return buf[idx, :n]
-
+    buf = getattr(staged, "gpu", None)
     uva_buf = getattr(staged, "_uva_buf", None)
-    if uva_buf is not None:
-        host = getattr(uva_buf, "np", None)
-        if host is None:
-            host = getattr(uva_buf, "cpu", None)
-        if host is not None:
-            try:
-                row = _row(host)
-            except (IndexError, TypeError, ValueError):
-                row = None
-            if row is not None:
-                try:
-                    row_list = row.tolist() if hasattr(row, "tolist") else list(row)
-                except Exception:
-                    row_list = None
-                if row_list is not None and not all(int(x) == 0 for x in row_list):
-                    return [int(x) for x in row_list]
-    gpu = getattr(staged, "gpu", None)
-    if gpu is None:
+    if buf is None and uva_buf is not None:
+        buf = getattr(uva_buf, "np", None)
+        if buf is None:
+            buf = getattr(uva_buf, "cpu", None)
+    if buf is None:
         return None
     try:
-        row = _row(gpu)
+        row = buf[idx : idx + 1] if buf.ndim == 1 else buf[idx, :n]
         if hasattr(row, "detach"):
             row = row.detach()
         if hasattr(row, "cpu"):
@@ -403,18 +356,15 @@ def _read_staged_row(staged: Any, idx: int, n: int) -> list[int] | None:
         row_list = row.tolist() if hasattr(row, "tolist") else list(row)
     except Exception:
         return None
-    if all(int(x) == 0 for x in row_list):
-        return None
     return [int(x) for x in row_list]
 
 
 def _prompt_ids_from_req_states(
     req_states: Any,
     req_id: str,
-    req_idx: int | None,
 ) -> list[int] | None:
     """Read prompt ids from MRV2 ``RequestState`` (host mirror, device fallback)."""
-    idx = _req_state_index(req_states, req_id, req_idx)
+    idx = request_row_index(req_states, req_id)
     if idx is None:
         return None
 
@@ -438,7 +388,8 @@ def _prompt_ids_from_req_states(
 def _output_from_req_states(
     runner: Any,
     req_id: str,
-    req_idx: int | None,
+    *,
+    include_token_ids: bool = True,
 ) -> tuple[int, list[int] | None] | None:
     """(count, ids|None) for MRV2 requests: ``total_len - prompt_len``.
 
@@ -447,7 +398,7 @@ def _output_from_req_states(
     current source; the host mirror lags forever.
     """
     req_states = getattr(runner, "req_states", None)
-    idx = _req_state_index(req_states, req_id, req_idx)
+    idx = request_row_index(req_states, req_id)
     if idx is None:
         return None
     prompt_len = getattr(req_states, "prompt_len", None)
@@ -468,6 +419,8 @@ def _output_from_req_states(
     out_n = max(0, total_n - prompt_n)
     if out_n == 0:
         return 0, []
+    if not include_token_ids:
+        return out_n, None
     all_token_ids = getattr(req_states, "all_token_ids", None)
     if all_token_ids is None:
         return out_n, None
@@ -518,24 +471,11 @@ def prompt_token_ids_for_request(
 
     input_batch = getattr(runner, "input_batch", None)
     if input_batch is not None:
-        idx = req_idx
-        if idx is None:
-            req_id_to_index = getattr(input_batch, "req_id_to_index", None)
-            if isinstance(req_id_to_index, dict):
-                idx = req_id_to_index.get(req_id)
-        if idx is not None:
-            try:
-                idx_i = int(idx)
-            except (TypeError, ValueError):
-                idx_i = -1
+        idx_i = request_row_index(input_batch, req_id, req_idx)
+        if idx_i is not None:
             token_ids_cpu = getattr(input_batch, "token_ids_cpu", None)
             num_prompt_tokens = getattr(input_batch, "num_prompt_tokens", None)
-            if (
-                token_ids_cpu is not None
-                and num_prompt_tokens is not None
-                and idx_i >= 0
-                and idx_i < len(num_prompt_tokens)
-            ):
+            if token_ids_cpu is not None and num_prompt_tokens is not None and idx_i < len(num_prompt_tokens):
                 n = int(num_prompt_tokens[idx_i])
                 if n <= 0:
                     return []
@@ -544,7 +484,7 @@ def prompt_token_ids_for_request(
                     return [int(x) for x in row.tolist()]
                 return [int(x) for x in row]
 
-    from_states = _prompt_ids_from_req_states(getattr(runner, "req_states", None), req_id, req_idx)
+    from_states = _prompt_ids_from_req_states(getattr(runner, "req_states", None), req_id)
     if from_states is not None:
         return from_states
 

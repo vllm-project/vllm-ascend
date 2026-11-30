@@ -40,6 +40,7 @@ Edit the live `runtime_config.json` (JSONC comments/trailing commas OK) and set:
 - `detector.<name>.enabled`: `true`
 - `detector.<name>.on_trigger`: `["report", "dump_kv"]`
 - `dump.auto_max_times`: e.g. `3` (required for auto dump quota)
+- To include the request’s prompt and generated token IDs in `request_info.json`, set `report.save_sensitive_info` to `true`. Each rank’s layer files carry the same `req_id` and record the wave when KV was copied.
 
 **Manual one-shot dump (watermark):** start the server with `runtime_config_hot_reload=true` first (startup overwrites the JSON from defaults/overlay). Then edit the live file: set `dump.manual_dump` to `1`. After it fires, raise to `2`, `3`, … for another capture. Setting a large `N` while `done` is still `0` catch-up-dumps across that many later waves — prefer bumping by 1. See [runtime_config.md](../configuration/runtime_config.md#dump).
 
@@ -95,7 +96,7 @@ All detectors default to **disabled**. Enable individually under `detector.<name
 
 Online KV / position meta detectors are **not** in this release; use `dump_kv` for KV capture (offline compare tooling ships later).
 
-> **Wiring (v2 only):** `@runtime_guard_sample_tokens` covers post-pre-sample hooks (`mark_finished` / `check_after_spec` / waves / `check_after_sample` when host ids are ready). Pre-sample `check_before_sample` is on the compute_logits wrap inside the sample decorator (before grammar; `logits_finite` only — default async gate D2H there, wait in after-sample; `item_sync: true` for blocking `.item()`). After-sample for async scheduling **and** for v2 `AsyncOutput` (even under sync scheduling) runs in `AscendAsyncOutput.get_output()` after D2H + `num_sampled` trim — do not append padded `AsyncOutput.sampled_token_ids` in the sync hook (W2-3 / D-11). Then drain `logits_finite` incidents and enqueue CPU detector (`token_repeat`) on `ActionQueue` (finish does not wait). `dump_kv` may still arm after `mark_finished` (finish can precede after-sample); reports / `request_info` / `.pt` set `request_finished_at_dump: true` in that case — KV may already be freed or reused, so treat tensors as suspect. Reaped ids are refused at arm.
+> **Wiring (v2 only):** `@runtime_guard_sample_tokens` covers post-pre-sample hooks (`mark_finished` / `check_after_spec` / waves / `check_after_sample` when host ids are ready). Pre-sample `check_before_sample` is on the compute_logits wrap inside the sample decorator (before grammar; `logits_finite` only — default async gate D2H there, wait in after-sample; `item_sync: true` for blocking `.item()`). After-sample for async scheduling **and** for v2 `AsyncOutput` (even under sync scheduling) runs in `AscendAsyncOutput.get_output()` after D2H + `num_sampled` trim — do not append padded `AsyncOutput.sampled_token_ids` in the sync hook (W2-3 / D-11). Then drain `logits_finite` incidents and enqueue CPU detector (`token_repeat`) on `ActionQueue` (finish does not wait). `dump_kv` may still arm after `mark_finished` (finish can precede after-sample); reports / `request_info` / `.pt` set `request_finished_at_dump: true` in that case. At copy time, pages must still occupy the saved logical positions for the request. Reaped ids are refused at arm.
 
 ## Actions
 
@@ -147,7 +148,7 @@ Code-path analysis and live verification are tracked separately; Status below re
 | Spec / MTP / adaptive | Partial | `spec_acceptance` needs real draft lengths, not padded row width ([#22027](https://github.com/vllm-project/vllm-ascend/issues/22027)). |
 | Hybrid / multi KV group / draft KV | Partial | `request_info.json` records the frozen scheduler block IDs in `manager_block_ids_by_group`. Each layer shard lists the physical pages copied in `block_ids` and records `dump_arm_wave` and `dump_copy_wave`. KV contents reflect the copy wave. A manual dump armed before any blocks exist resolves its rows at copy time. |
 | C8 (INT8 KV cache) / TQ4 (quantized sparse flash-attention KV) / kernel pages | Partial | Prefer forward-context tuple KV; expand manager→kernel ids when `blocks_per_kv_block > 1` ([#22025](https://github.com/vllm-project/vllm-ascend/issues/22025)). |
-| Prefix cache / APC | Caveat | Finish / +1-wave dump may see freed or reused pages (`request_finished_at_dump`). |
+| Prefix cache / APC | Caveat | Before D2H, each rank checks the saved block rows against the request’s current rows. Released or remapped rows produce `dump_skipped.json` with reason `request_blocks_unverified`. Shared pages can still contain writes from another request. |
 | KV Pool / Offload / PD disagg | Caveat | Dump reads **device** `kv_caches` only; not a first-class offload/remote source. |
 | Grammar / structured output | Supported | `logits_finite` default async gate may observe post-grammar logits; use `item_sync: true` for sync kind. |
 

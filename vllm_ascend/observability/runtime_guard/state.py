@@ -82,6 +82,27 @@ MANUAL_TRIGGER_REQ_ID = "__manual_trigger__"
 MANUAL_TRIGGER_TYPE = "manual_trigger"
 
 
+def request_row_index(owner: Any, req_id: str, hint: int | None = None) -> int | None:
+    """Locate a request in this batch or state table, even when a prior batch was reordered."""
+    ids = getattr(owner, "req_ids", None)
+    mapping = getattr(owner, "req_id_to_index", None)
+    if isinstance(mapping, dict):
+        try:
+            hint = int(mapping[req_id])
+        except (KeyError, TypeError, ValueError):
+            return None
+        if ids is None:
+            return hint if hint >= 0 else None
+    if ids is None:
+        return None
+    if hint is not None and 0 <= hint < len(ids) and ids[hint] == req_id:
+        return hint
+    try:
+        return ids.index(req_id)
+    except ValueError:
+        return None
+
+
 def iter_local_request_rows(
     runner: Any,
     scheduler_output: Any | None = None,

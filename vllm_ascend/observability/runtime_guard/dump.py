@@ -36,6 +36,7 @@ from vllm_ascend.observability.runtime_guard.rank_gate import (
     runner_pp_rank,
     runner_tp_rank,
 )
+from vllm_ascend.observability.runtime_guard.state import request_row_index
 
 logger = init_logger_ascend(__name__)
 
@@ -252,8 +253,8 @@ def block_ids_for_request(
     callers never silently receive manager-granularity ids.
 
     MRV2 clears ``execute_model_state`` at the start of ``sample_tokens``, so
-    end-of-wave dump often has no live ``input_batch``. Fall back to persistent
-    ``req_states`` + ``runner.block_tables`` (BUG-4).
+    end-of-wave dump often has no live ``input_batch``. Resolve the owner
+    through persistent ``req_states`` when available.
     """
     if not req_id:
         return []
@@ -274,42 +275,19 @@ def block_ids_for_request(
                 ratio, _unknown = _blocks_per_kv_block_for_group(runner, kv_cache_group)
                 return expand_manager_block_ids(parsed, ratio)
 
-    if input_batch is None:
-        # V2: runner.input_batch stays None; prefer execute_model_state batch
-        # while it still exists (pre-sample / mid-execute).
-        input_batch = _runner_input_batch(runner)
-
-    if input_batch is not None:
-        idx = req_idx
-        # Negative markers mean "unknown"; look up by req_id.
-        if idx is not None and int(idx) < 0:
-            idx = None
-        if idx is None:
-            mapping = getattr(input_batch, "req_id_to_index", None)
-            if isinstance(mapping, dict) and req_id in mapping:
-                idx = int(mapping[req_id])
-            else:
-                req_ids = list(getattr(input_batch, "req_ids", None) or [])
-                try:
-                    idx = req_ids.index(req_id)
-                except ValueError:
-                    idx = None
-        if idx is not None:
-            # ModelRunner V2: batch row → persistent state index → block_tables
-            # (already kernel-addressed). No MRV1 host-mirror table read.
-            got = _block_ids_from_v2_block_tables(
-                runner,
-                state_idx=_state_idx_from_batch(input_batch, int(idx)),
-                manager_ids=manager_ids,
-                kv_cache_group=kv_cache_group,
-            )
-            if got:
-                return got
-
-    # Post-sample MRV2: no input_batch; resolve via req_states slot.
+    # The block table is indexed by the current persistent state slot. An old
+    # batch can still name a finished request after its slot has been reused.
+    req_states = getattr(runner, "req_states", None)
+    if isinstance(getattr(req_states, "req_id_to_index", None), dict):
+        state_idx = request_row_index(req_states, req_id)
+    else:
+        if input_batch is None:
+            input_batch = _runner_input_batch(runner)
+        idx = request_row_index(input_batch, req_id, req_idx)
+        state_idx = _state_idx_from_batch(input_batch, idx) if idx is not None else None
     return _block_ids_from_v2_block_tables(
         runner,
-        state_idx=_state_idx_from_req_states(runner, req_id),
+        state_idx=state_idx,
         manager_ids=manager_ids,
         kv_cache_group=kv_cache_group,
     )
@@ -333,17 +311,6 @@ def _state_idx_from_batch(input_batch: Any, batch_idx: int) -> int | None:
         return None
 
 
-def _state_idx_from_req_states(runner: Any, req_id: str) -> int | None:
-    req_states = getattr(runner, "req_states", None)
-    id_map = getattr(req_states, "req_id_to_index", None) if req_states is not None else None
-    if not isinstance(id_map, dict) or req_id not in id_map:
-        return None
-    try:
-        return int(id_map[req_id])
-    except (TypeError, ValueError):
-        return None
-
-
 def _block_ids_from_v2_block_tables(
     runner: Any,
     *,
@@ -357,7 +324,7 @@ def _block_ids_from_v2_block_tables(
     ``blocks_per_kv_block``). Current main keeps manager-granularity rows, so
     expand with the same R used for ``requests[].block_ids``.
     """
-    if state_idx is None:
+    if state_idx is None or state_idx < 0:
         return []
     block_tables = getattr(runner, "block_tables", None)
     if block_tables is None:

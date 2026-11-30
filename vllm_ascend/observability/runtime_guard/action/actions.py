@@ -146,7 +146,7 @@ class DumpKvAction(Action):
     ``{req_id, ...}``. Drain is +1 wave (detector) or end-of-wave (manual).
     Reaped ids are refused at arm; finished-but-not-reaped may still arm
     (``mark_finished`` can precede ``check_after_sample``) and stamp
-    ``request_finished_at_dump``. Armed jobs always attempt D2H. Other PP
+    ``request_finished_at_dump``. D2H rechecks ownership of the armed pages. Other PP
     stages are not dumped.
 
     Two-phase like every async action: ``prepare`` (inference thread) gates,

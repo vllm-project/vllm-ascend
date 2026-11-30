@@ -294,20 +294,34 @@ def test_read_staged_row_falls_to_gpu_when_host_mirror_stale():
     assert _read_staged_row(staged, 0, 4) == [1, 2, 3, 4]
 
 
-def test_req_state_index_prefers_explicit_idx_then_id_map():
-    from vllm_ascend.observability.runtime_guard.io import _req_state_index
+def test_output_preserves_real_zero_ids_when_host_contains_a_prior_request():
+    from vllm_ascend.observability.runtime_guard.io import RequestIoSnapshotManager
+    from vllm_ascend.observability.runtime_guard.state import RequestGuardStore
+
+    RequestGuardStore.reset_for_tests()
+    states = _fake_req_states([([0], [0, 0])])
+    states.all_token_ids._uva_buf.np[0] = [9, 8, 7]
+    snap = RequestIoSnapshotManager.get().snapshot(
+        SimpleNamespace(req_states=states), "req-0", include_token_ids=True, use_cache=False
+    )
+    assert snap.prompt_token_ids == [0]
+    assert snap.output_token_ids == [0, 0]
+
+
+def test_req_state_index_follows_request_id_after_batch_reordering():
+    from vllm_ascend.observability.runtime_guard.state import request_row_index
 
     states = _fake_req_states([([1], [2]), ([3], [4])])
-    assert _req_state_index(states, "req-1", None) == 1
-    assert _req_state_index(states, "req-0", 0) == 0
-    assert _req_state_index(states, "missing", None) is None
+    assert request_row_index(states, "req-1", 0) == 1
+    assert request_row_index(states, "req-0", 0) == 0
+    assert request_row_index(states, "missing", 0) is None
 
 
 def test_output_from_req_states_reads_device_side_appends():
     from vllm_ascend.observability.runtime_guard.io import _output_from_req_states
 
     runner = SimpleNamespace(req_states=_fake_req_states([([10, 11, 12, 13], [90, 91, 92])]))
-    assert _output_from_req_states(runner, "req-0", 0) == (3, [90, 91, 92])
+    assert _output_from_req_states(runner, "req-0") == (3, [90, 91, 92])
 
 
 def test_output_token_count_uses_v2_staged_tensors_when_v1_paths_empty():

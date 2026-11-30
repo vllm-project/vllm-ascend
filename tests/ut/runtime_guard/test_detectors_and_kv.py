@@ -349,7 +349,7 @@ def test_dump_uses_armed_rows_for_estimate_and_delayed_copy(tmp_path):
     assert rows == [[1], [2, 3, 4, 5], []]
     estimate = reader.estimate_dump_bytes(manager_block_ids_by_group=rows)
     state.block_ids[0].append(6)
-    state.block_ids[1].clear()
+    state.block_ids[1].append(7)
     state.block_ids[2].append(7)
     proc = SimpleNamespace(
         runner=runner,
@@ -367,6 +367,111 @@ def test_dump_uses_armed_rows_for_estimate_and_delayed_copy(tmp_path):
     assert values == {"A": [1], "B": [102, 103, 104, 105]}
     info = json.loads(next(tmp_path.rglob("request_info.json")).read_text(encoding="utf-8"))
     assert info["manager_block_ids_by_group"] == rows
+
+
+def test_repeat_dump_keeps_request_tokens_and_kv_together_after_batch_reorders(tmp_path):
+    from vllm_ascend.observability.runtime_guard.action.actions import DumpKvAction
+    from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
+
+    RequestGuardStore.reset_for_tests()
+    RequestIoSnapshotManager.reset_for_tests()
+    pages = torch.arange(6).reshape(6, 1)
+    batch = SimpleNamespace(req_ids=["B", "A"], idx_mapping_np=[0, 1])
+    states = SimpleNamespace(
+        req_id_to_index={"B": 0, "A": 1},
+        prompt_len=SimpleNamespace(np=[1, 1]),
+        total_len=SimpleNamespace(gpu=torch.tensor([33, 33])),
+        all_token_ids=SimpleNamespace(gpu=torch.tensor([[201] + [77] * 32, [101] + [41] * 32])),
+    )
+    runner = SimpleNamespace(
+        req_states=states,
+        block_tables=SimpleNamespace(
+            blocks_per_kv_block=1,
+            num_blocks=SimpleNamespace(np=torch.ones((1, 2), dtype=torch.int32)),
+            block_tables=[SimpleNamespace(np=torch.tensor([[4], [2]]))],
+        ),
+        kv_caches={"L0": pages},
+        kv_cache_config=SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=["L0"])]),
+        runtime_guard=MagicMock(),
+    )
+    # A was batch row 0 when it triggered. The next batch already has B there.
+    alert = TokenRepeatDetector().check_one(0, "A", [41] * 32)
+    assert alert is not None
+    proc = object.__new__(RuntimeGuardProcessor)
+    proc.runner = runner
+    proc._last_input_batch = batch
+    proc._scheduler_output_for_step = None
+    proc.runtime_config = _dump_rc(tmp_path, report_save_sensitive_info=lambda: True)
+    proc.wave_tracker = SimpleNamespace(current_wave=lambda: 8)
+    reader = KvCacheReader(runner)
+    proc.action_executor = MagicMock()
+    proc.action_executor._kv_reader = reader
+    proc.action_executor.submit_heavy = None
+    proc.quota = MagicMock()
+    proc._handle_alert(alert, arm_wave=7)
+    detail = proc.action_executor.handle.call_args.kwargs["detail"]
+    DumpKvAction().run(
+        _dump_ctx(
+            tmp_path=tmp_path,
+            runner=runner,
+            incident=alert,
+            kv_reader=reader,
+            detail=detail,
+            rc=proc.runtime_config,
+            quota=proc.quota,
+        )
+    )
+    queued = runner.runtime_guard.queue_kv_dump.call_args.args[0]
+    proc._run_kv_dumps([queued, {**queued, "wave": 8}])
+    arm_dir = tmp_path / "token_repeat" / "A" / "wave_7"
+    info = json.loads((arm_dir / "request_info.json").read_text(encoding="utf-8"))
+    shard = torch.load(next(arm_dir.rglob("*.pt")), weights_only=True)
+    assert len(list((arm_dir.parent / "wave_8").rglob("*.pt"))) == 1
+    assert (info["req_id"], shard["req_id"]) == ("A", "A")
+    assert (
+        info["detail"]["prompt_token_ids"],
+        info["detail"]["output_token_ids"],
+        shard["block_ids"],
+        shard["tensor"].flatten().tolist(),
+    ) == ([101], [41] * 32, [2], [2])
+    assert info["detail"]["recent_token_ids"] == [41] * 32
+    assert info["manager_block_ids_by_group"] == [[2]]
+    assert (shard["dump_arm_wave"], shard["dump_copy_wave"]) == (7, 8)
+
+    # Between arm and D2H, A can keep its request id but lose these pages
+    # after preemption, or finish and have its persistent slot reused.
+    runner.block_tables.block_tables[0].np[1, 0] = 3
+    pages[2] = 99
+    proc._run_kv_dumps([{**queued, "wave": 9}])
+    del states.req_id_to_index["A"]
+    proc._run_kv_dumps([{**queued, "wave": 10}])
+    for wave in (9, 10):
+        directory = tmp_path / "token_repeat" / "A" / f"wave_{wave}"
+        assert not list(directory.rglob("*.pt"))
+        skipped = json.loads(next(directory.rglob("dump_skipped.json")).read_text(encoding="utf-8"))
+        assert skipped["reason"] == "request_blocks_unverified"
+
+
+def test_released_request_cannot_dump_a_reused_state_slot():
+    from vllm_ascend.observability.runtime_guard.dump import block_ids_for_request
+    from vllm_ascend.observability.runtime_guard.io import RequestIoSnapshotManager
+
+    runner = SimpleNamespace(
+        req_states=SimpleNamespace(
+            req_id_to_index={"live": 0},
+            prompt_len=SimpleNamespace(np=[1]),
+            all_token_ids=SimpleNamespace(gpu=torch.tensor([[73, 74]])),
+            total_len=SimpleNamespace(gpu=torch.tensor([2])),
+        ),
+        block_tables=SimpleNamespace(
+            num_blocks=SimpleNamespace(np=torch.tensor([[1]])),
+            block_tables=[SimpleNamespace(np=torch.tensor([[4]]))],
+        ),
+    )
+    retired = SimpleNamespace(req_ids=["retired"], idx_mapping_np=[0])
+    assert block_ids_for_request(runner, "retired", 0, input_batch=retired) == []
+    snap = RequestIoSnapshotManager.get().snapshot(runner, "retired", 0, include_token_ids=True, use_cache=False)
+    assert (snap.prompt_token_count, snap.output_token_count) == (0, 0)
 
 
 def test_draft_layer_in_non_zero_group_uses_that_group(tmp_path: Path):
