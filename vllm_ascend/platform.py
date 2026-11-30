@@ -1856,31 +1856,31 @@ def _validate_sfa_dcp_kv_sp(vllm_config: VllmConfig) -> None:
                 "Mooncake local DCP interleave must be a positive multiple of the kernel block size: "
                 f"interleave={interleave}, kernel_block_size={kernel_block_size}"
             )
-    if (
-        vllm_config.kv_transfer_config is not None
-        and cache_config.block_size != parallel_config.cp_kv_cache_interleave_size
-        and use_dcp
-        and not hybrid_kernel_interleave
-    ):
-        raise AssertionError(
-            f"cp_kv_cache_interleave_size({parallel_config.cp_kv_cache_interleave_size}) "
-            f"and block_size({cache_config.block_size}) "
-            "needs to be equal if DCP is enabled in P/D disaggregate and kv pool scenario."
-        )
-
-    if (
-        use_sparse
-        and use_dcp
-        and parallel_config.cp_kv_cache_interleave_size != cache_config.block_size
-        and not hybrid_kernel_interleave
-    ):
-        logger.warning_once(
-            "The current SFA decode-context-parallel implementation requires "
-            f"cp_kv_cache_interleave_size({parallel_config.cp_kv_cache_interleave_size})"
-            f" == block_size({cache_config.block_size}). "
-            f"Override cp_kv_cache_interleave_size to {cache_config.block_size}."
-        )
-        vllm_config.parallel_config.cp_kv_cache_interleave_size = cache_config.block_size
+    if use_dcp and interleave != cache_config.block_size and not hybrid_kernel_interleave:
+        transfer = vllm_config.kv_transfer_config
+        # KPool finalizes its hybrid page size from the model. Mooncake
+        # can use that size for an omitted interleave on both push and pull.
+        if transfer is not None and not (
+            use_sparse
+            and model_uses_kpool_indexer(model_config)
+            and getattr(parallel_config, "_allow_auto_resolve_cp_interleave_size", False)
+            and parallel_config.dcp_kv_cache_interleave_size == 1
+            and any(
+                transfer.has_connector(name)
+                for name in ("MooncakeConnectorV2", "MooncakePushConnector", "MooncakePullConnector")
+            )
+        ):
+            raise AssertionError(
+                f"cp_kv_cache_interleave_size({interleave}) and block_size({cache_config.block_size}) "
+                "needs to be equal if DCP is enabled in P/D disaggregate and kv pool scenario."
+            )
+        if use_sparse:
+            logger.warning_once(
+                "The current SFA decode-context-parallel implementation requires "
+                f"cp_kv_cache_interleave_size({interleave}) == block_size({cache_config.block_size}). "
+                f"Override cp_kv_cache_interleave_size to {cache_config.block_size}."
+            )
+            parallel_config.cp_kv_cache_interleave_size = cache_config.block_size
 
     if enable_sp(vllm_config):
         if vllm_config.parallel_config.tensor_parallel_size <= 1:

@@ -11,6 +11,7 @@ import torch
 from vllm.config import CompilationConfig, VllmConfig, set_current_vllm_config
 from vllm.config.attention import AttentionConfig, HiSparseConfig
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
+from vllm.config.kv_transfer import KVTransferConfig
 from vllm.platforms import PlatformEnum
 from vllm.platforms.interface import Platform
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -40,6 +41,53 @@ from vllm_ascend.utils import (
     AscendDeviceType,
     dsv4_skips_indexer_topk,
 )
+
+
+@pytest.mark.parametrize(
+    "connectors,block_size,explicit,legacy,dcp,kpool,expected",
+    [
+        (["MooncakeConnectorV2"], 2176, None, 1, 4, True, 2176),
+        (["MooncakePullConnector"], 640, None, 1, 4, True, 640),
+        (["MooncakePushConnector"], 640, None, 1, 4, True, 640),
+        (["MooncakeConnectorV2", "AscendStoreConnector"], 2176, None, 1, 4, True, 2176),
+        (["MooncakeConnectorV2"], 2176, 2176, 1, 4, True, 2176),
+        (["MooncakeConnectorV2"], 2176, 1, 1, 4, True, None),
+        (["MooncakeConnectorV2", "AscendStoreConnector"], 2176, 128, 1, 4, True, None),
+        (["MooncakeConnectorV2"], 2176, None, 128, 4, True, None),
+        (["AscendStoreConnector"], 2176, None, 1, 4, True, None),
+        (["MooncakeConnectorV2"], 2176, None, 1, 4, False, None),
+        (["MooncakeConnectorV2"], 2176, None, 1, 1, True, 1),
+    ],
+)
+def test_mooncake_kpool_auto_interleave(connectors, block_size, explicit, legacy, dcp, kpool, expected):
+    children = [{"kv_connector": name, "kv_role": "kv_producer"} for name in connectors]
+    transfer = KVTransferConfig(
+        kv_connector="MultiConnector" if len(children) > 1 else connectors[0],
+        kv_connector_extra_config={"connectors": children} if len(children) > 1 else {},
+        kv_role="kv_producer",
+    )
+    text = SimpleNamespace(index_topk=2048)
+    if kpool:
+        text.index_kpool = 4
+    parallel = SimpleNamespace(
+        decode_context_parallel_size=dcp,
+        cp_kv_cache_interleave_size=1 if explicit is None else explicit,
+        dcp_kv_cache_interleave_size=legacy,
+        _allow_auto_resolve_cp_interleave_size=explicit is None,
+    )
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_text_config=text),
+        cache_config=SimpleNamespace(block_size=block_size),
+        parallel_config=parallel,
+        kv_transfer_config=transfer,
+    )
+    with patch("vllm_ascend.platform.enable_sp", return_value=False):
+        if expected is None:
+            with pytest.raises(AssertionError, match="needs to be equal"):
+                _validate_sfa_dcp_kv_sp(config)
+        else:
+            _validate_sfa_dcp_kv_sp(config)
+            assert parallel.cp_kv_cache_interleave_size == expected
 
 
 @pytest.mark.parametrize("block_size,interleave", [(768, 128), (768, 384), (768, 768), (1536, 768), (1536, 1536)])
