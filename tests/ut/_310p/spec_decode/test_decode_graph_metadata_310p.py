@@ -29,21 +29,21 @@ def test_decode_capture_retains_only_recorded_metadata():
         tensor_refs.append(weakref.ref(seq_lens))
         return {"layer": SimpleNamespace(seq_lens=seq_lens, block_tables=torch.zeros((2, 3), dtype=torch.int32))}
 
-    manager.speculator = SimpleNamespace(
+    manager.speculator = MagicMock(
         device=torch.device("cpu"),
         block_tables=SimpleNamespace(get_dummy_slot_mappings=lambda count: torch.zeros(count)),
         kv_cache_config=object(),
         current_draft_step=torch.zeros(1, dtype=torch.int32),
         _build_draft_attn_metadata=build_metadata,
+        _run_model=lambda *args: (torch.zeros(2, 1), None),
     )
     desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=2, num_reqs=2)
-    warmup_desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=1, num_reqs=1)
 
     def capture(self, create_forward_fn, **kwargs):
         del self, kwargs
-        create_forward_fn(warmup_desc, True)
+        create_forward_fn(desc)(CUDAGraphMode.NONE)
         assert not manager._decode_capture_attn_metadata
-        create_forward_fn(desc, False)
+        create_forward_fn(desc)(CUDAGraphMode.FULL)
 
     with (
         patch.object(aclgraph_module, "communicator_switch", return_value=nullcontext()),
