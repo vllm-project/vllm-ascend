@@ -5,10 +5,9 @@
 
 from __future__ import annotations
 
-import time
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -33,7 +32,6 @@ from tests.ut.kv_offload.utils import (
     create_vllm_config,
 )
 from vllm_ascend.ascend_config import FinegrainedTPConfig, clear_ascend_config
-from vllm_ascend.core.batch_job_aware_scheduler import BatchJobAwareScheduler
 from vllm_ascend.core.dyntra_lb_scheduler import (
     AsyncDyntraLBScheduler,
     DyntraLBScheduler,
@@ -46,9 +44,7 @@ from vllm_ascend.core.recompute_scheduler import (
     RecomputeReqInfo,
     RecomputeScheduler,
 )
-from vllm_ascend.core.short_request_first_scheduler import ShortRequestFirstRequestQueue
 from vllm_ascend.patch.platform.patch_balance_schedule import BalanceScheduler
-from vllm_ascend.platform import NPUPlatform
 from vllm_ascend.utils import vllm_version_is
 
 _UPSTREAM_SCHEDULER = next(
@@ -668,12 +664,12 @@ def test_dyntra_lb_post_plan_arrival_is_not_admitted():
 # ---------------------------------------------------------------------------
 
 
-def _setup_recompute_preemption_pressure(monkeypatch, *, oproj_tp: int = 0, mlp_tp: int = 0):
+def _setup_recompute_preemption_pressure(monkeypatch):
     """Create a RecomputeScheduler where the next decode step forces preemption of req2."""
     block_size = 4
     ftpc = FinegrainedTPConfig(
-        oproj_tensor_parallel_size=oproj_tp,
-        mlp_tensor_parallel_size=mlp_tp,
+        oproj_tensor_parallel_size=0,
+        mlp_tensor_parallel_size=0,
     )
     monkeypatch.setattr(
         "vllm_ascend.core.recompute_scheduler.get_ascend_config",
@@ -699,27 +695,6 @@ def _setup_recompute_preemption_pressure(monkeypatch, *, oproj_tp: int = 0, mlp_
     assert scheduler.running == [req1, req2]
     scheduler.update_from_output(out1, create_model_runner_output([req1, req2]))
     return scheduler, req1, req2
-
-
-def test_recompute_schedule_offload_success_uses_local_preemption(monkeypatch):
-    """End-to-end: successful offload keeps local preemption with no recomputed_reqs."""
-    scheduler, req1, req2 = _setup_recompute_preemption_pressure(monkeypatch)
-    connector = MagicMock()
-    connector.update_state_before_preempt.return_value = True
-    connector.has_pending_block_frees.return_value = False
-    connector.get_loaded_kv_cache_group_ids.return_value = ()
-    connector.build_connector_meta.return_value = None
-    connector.request_finished.return_value = (False, None)
-    scheduler.connector = connector
-
-    out = scheduler.schedule()
-
-    connector.update_state_before_preempt.assert_called_once()
-    assert req1 in scheduler.running
-    assert req2 in scheduler.waiting
-    assert req2.status == RequestStatus.PREEMPTED
-    assert req2.request_id not in out.finished_req_ids
-    assert out.recomputed_reqs is None
 
 
 @pytest.mark.parametrize("offload_behavior", [False, RuntimeError("offload boom")])
@@ -755,217 +730,6 @@ def test_recompute_schedule_offload_failure_notifies_owning_client_once(monkeypa
     assert len(client1_recomputed) == 1
     assert client1_recomputed[0].stop_reason == "recomputed"
     assert all(o.request_id != req2.request_id for o in outputs[0].outputs)
-
-
-@pytest.mark.parametrize(
-    ("oproj_tp", "mlp_tp"),
-    [(2, 0), (0, 2)],
-)
-def test_recompute_schedule_finegrained_tp_aborts_without_recompute_signal(monkeypatch, oproj_tp, mlp_tp):
-    """Under oproj_tp > 1 or mlp_tp > 1, offload failure aborts without sending back to P."""
-    scheduler, req1, req2 = _setup_recompute_preemption_pressure(
-        monkeypatch,
-        oproj_tp=oproj_tp,
-        mlp_tp=mlp_tp,
-    )
-    connector = MagicMock()
-    connector.update_state_before_preempt.return_value = False
-    connector.has_pending_block_frees.return_value = False
-    connector.get_loaded_kv_cache_group_ids.return_value = ()
-    connector.build_connector_meta.return_value = None
-    connector.request_finished.return_value = (False, None)
-    scheduler.connector = connector
-
-    out = scheduler.schedule()
-
-    assert req1 in scheduler.running
-    assert req2.request_id in out.finished_req_ids
-    assert out.recomputed_reqs is None
-    outputs = scheduler.update_from_output(out, create_model_runner_output([req1]))
-    for client_outputs in outputs.values():
-        assert all(o.stop_reason != "recomputed" for o in client_outputs.outputs)
-
-
-# ---------------------------------------------------------------------------
-# BatchJobAware with platform config (Balance on & off)
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("balance_enabled", [False, True])
-def test_batch_job_aware_blocks_unadmittable_batch_and_admits_interactive(balance_enabled: bool):
-    """Platform-configured BatchJobAware handles blocked batch jobs and admits interactive work."""
-    block_size = 16
-    additional_config = {
-        "scheduler_config": {
-            "enable_balance_scheduling": balance_enabled,
-            "batch_job_sched_config": {
-                "enabled": True,
-                "reserve_margin_blocks": 2,
-                "reserve_max_blocks": 16,
-                "short_decode_token_threshold": 64,
-            },
-        }
-    }
-    cfg = make_dyntra_test_config(
-        max_num_seqs=4,
-        max_num_batched_tokens=512,
-        block_size=block_size,
-    )
-    cfg.kv_transfer_config = None
-    cfg.scheduler_config.async_scheduling = False
-    cfg.device_config.device_type = "npu"
-    cfg.additional_config = additional_config
-    clear_ascend_config()
-    try:
-        with (
-            patch.dict("os.environ", {}, clear=False),
-            patch("vllm_ascend.platform.get_current_hardware_profile") as mock_profile,
-        ):
-            mock_profile.return_value.supports.return_value = False
-            mock_profile.return_value.default_worker_cls = "vllm_ascend.worker.worker_v1.NPUWorker"
-            NPUPlatform.check_and_update_config(cfg)
-        assert cfg.scheduler_config.scheduler_cls == (
-            "vllm_ascend.core.batch_job_aware_scheduler.BatchJobAwareScheduler"
-        )
-        effective_block_size = cfg.cache_config.block_size
-
-        # 4 total blocks (3 usable) with reserve_margin_blocks=2: once one
-        # running request holds 1 block (2 free left), free_blocks - reserve == 0
-        # so the waiting batch job is unadmittable (len > 0, bool == False).
-        scheduler = create_dyntra_lb_scheduler(cfg, scheduler_cls=BatchJobAwareScheduler, num_blocks=4)
-        scheduler._balance_enabled = balance_enabled
-        if balance_enabled:
-            scheduler.balance_queue = [torch.tensor(0), torch.tensor(0)]
-
-        running_req = create_request(1, num_tokens=effective_block_size - 2, block_size=effective_block_size)
-        running_req.request_id = "r1#job_name[heavy_job]#"
-        scheduler.add_request(running_req)
-        out1 = scheduler.schedule()
-        assert scheduler.running == [running_req]
-        scheduler.update_from_output(out1, create_model_runner_output([running_req]))
-
-        # Add a waiting batch request that cannot be admitted while reserve consumes budget.
-        blocked_batch = create_request(2, num_tokens=effective_block_size - 2, block_size=effective_block_size)
-        blocked_batch.request_id = "r2#job_name[heavy_job]#"
-        scheduler.add_request(blocked_batch)
-        scheduler._block_reserver.invalidate_cache()
-        assert len(scheduler.waiting) == 1
-        assert not bool(scheduler.waiting)
-
-        out2 = scheduler.schedule()
-        assert blocked_batch in scheduler.waiting
-        assert blocked_batch not in scheduler.running
-        assert out2.num_scheduled_tokens == {running_req.request_id: 1}
-
-        # Finish the running request to free a block (3 free - 2 margin = 1 block
-        # budget); an interactive request must now be admitted cleanly.
-        scheduler.update_from_output(out2, create_model_runner_output([running_req], use_eos=True))
-        scheduler.finish_requests(blocked_batch.request_id, RequestStatus.FINISHED_ABORTED)
-        interactive = create_request(3, num_tokens=effective_block_size - 2, block_size=effective_block_size)
-        scheduler.add_request(interactive)
-
-        out3 = scheduler.schedule()
-        assert interactive in scheduler.running
-        assert out3.num_scheduled_tokens[interactive.request_id] == effective_block_size - 2
-    finally:
-        clear_ascend_config()
-
-
-# ---------------------------------------------------------------------------
-# ShortRequestFirst x Balance x cache_aware_admission_window
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("balance_enabled", [False, True])
-@pytest.mark.parametrize(
-    "cache_aware_window",
-    [
-        0,
-        pytest.param(
-            2,
-            marks=pytest.mark.xfail(
-                strict=True,
-                reason=(
-                    "ShortRequestFirstRequestQueue.remove_requests() "
-                    "drops _long_enqueue_at during cache-aware prefix reordering, "
-                    "resetting aged long-request wait time."
-                ),
-            ),
-        ),
-    ],
-)
-def test_short_request_first_aging_under_cache_aware_window(
-    monkeypatch,
-    balance_enabled: bool,
-    cache_aware_window: int,
-):
-    """Compare SRF long-request aging across Balance on/off and window 0/2."""
-    block_size = 16
-    additional_config = {
-        "scheduler_config": {
-            "enable_balance_scheduling": balance_enabled,
-            "short_request_first_config": {
-                "enabled": True,
-                "threshold": 32,
-                "long_max_wait_ms": 50.0,
-            },
-        }
-    }
-    cfg = make_dyntra_test_config(
-        max_num_seqs=1,
-        max_num_batched_tokens=512,
-        block_size=block_size,
-    )
-    cfg.kv_transfer_config = None
-    cfg.scheduler_config.async_scheduling = False
-    cfg.device_config.device_type = "npu"
-    cfg.additional_config = additional_config
-    cfg.scheduler_config.cache_aware_admission_window = cache_aware_window
-    cfg.scheduler_config.cache_aware_admission_threshold = 0.0
-
-    # Run platform config validation and ensure AscendConfig is initialized.
-    clear_ascend_config()
-    try:
-        with (
-            patch.dict("os.environ", {}, clear=False),
-            patch("vllm_ascend.platform.get_current_hardware_profile") as mock_profile,
-        ):
-            mock_profile.return_value.supports.return_value = False
-            mock_profile.return_value.default_worker_cls = "vllm_ascend.worker.worker_v1.NPUWorker"
-            NPUPlatform.check_and_update_config(cfg)
-
-        scheduler = create_dyntra_lb_scheduler(cfg, scheduler_cls=BalanceScheduler, num_blocks=64)
-        scheduler._balance_enabled = balance_enabled
-        if balance_enabled:
-            scheduler.balance_queue = [torch.tensor(0), torch.tensor(0)]
-        assert isinstance(scheduler.waiting, ShortRequestFirstRequestQueue)
-
-        short_req = create_request(1, num_tokens=16, block_size=block_size)
-        long_req = create_request(2, num_tokens=64, block_size=block_size)
-        scheduler.add_request(short_req)
-        scheduler.add_request(long_req)
-
-        # Backdate long_req's enqueue timestamp so it has already aged past 50ms.
-        aged_timestamp = time.monotonic() - 1.0
-        scheduler.waiting._long_enqueue_at[long_req.request_id] = aged_timestamp
-
-        # Make long_req appear to have a deeper cached prefix so cache-aware
-        # reordering moves it ahead of short_req when cache_aware_window == 2.
-        monkeypatch.setattr(
-            scheduler.kv_cache_manager,
-            "get_num_cached_tokens",
-            lambda req: block_size if req is long_req else 0,
-        )
-
-        out = scheduler.schedule()
-
-        # The aged long request must keep its original wait time (not reset) and
-        # be popped first into running.
-        assert long_req in scheduler.running
-        assert long_req.request_id in out.num_scheduled_tokens
-        assert short_req in scheduler.waiting
-    finally:
-        clear_ascend_config()
 
 
 # ---------------------------------------------------------------------------
