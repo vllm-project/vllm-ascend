@@ -133,7 +133,8 @@ class AscendHiSparseBackend(HiSparseBackend):
         from vllm_ascend.hisparse import lim_ops
 
         if config is not None and get_ascend_config().hisparse_fused_lim:
-            lim_ops.lim_operator()
+            # INT8 (C8) index caches use the quantized LIM variant.
+            lim_ops.lim_operator(quantized=get_ascend_config().enable_sparse_li_c8)
 
     def pin_tensor(self, tensor: torch.Tensor) -> None:
         from vllm_ascend.hisparse.host_pool import MappedHostTensor

@@ -50,12 +50,23 @@ LIM_STATE_STEADY = -1
 LIM_TAIL_TOKENS = 256
 
 
-def lim_operator():
-    op = getattr(torch.ops._C_ascend, "npu_fused_lightning_indexer_manage", None)
+LIM_OPERATOR_NAME = "npu_fused_lightning_indexer_manage"
+LIM_QUANT_OPERATOR_NAME = "npu_fused_quant_lightning_indexer_manage"
+
+
+def lim_operator(quantized: bool = False):
+    """Return the LIM operator for the indexer cache format.
+
+    BF16/FP16 index caches use ``npu_fused_lightning_indexer_manage``. INT8
+    (C8) index caches with FP16 dequant scales use the quantized C8 variant
+    ``npu_fused_quant_lightning_indexer_manage``; both share the same layout,
+    request states and outputs, so HiSparse only has to pick the operator and
+    hand over the real scales instead of the BF16 placeholders.
+    """
+    name = LIM_QUANT_OPERATOR_NAME if quantized else LIM_OPERATOR_NAME
+    op = getattr(torch.ops._C_ascend, name, None)
     if op is None:
-        raise RuntimeError(
-            "HiSparse fused LIM requires npu_fused_lightning_indexer_manage. Rebuild vllm-ascend for this target."
-        )
+        raise RuntimeError(f"HiSparse fused LIM requires {name}. Rebuild vllm-ascend for this target.")
     return op
 
 
@@ -126,16 +137,24 @@ def fused_lim_disable_reason(
     n_head: int | None,
     quantized_indexer: bool,
     pcp_enabled: bool,
+    c4_indexer: bool = False,
+    fp8_indexer: bool = False,
 ) -> str | None:
-    """Return why LIM cannot run for this layer, or ``None`` when it can."""
+    """Return why LIM cannot run for this layer, or ``None`` when it can.
+
+    INT8 (C8) index caches run through the quantized LIM variant. C4 and FP8
+    caches have no LIM variant, so they keep the regular HiSparse resolver.
+    """
     if topk != LIM_TOPK:
         return f"index_topk={topk} (LIM requires {LIM_TOPK})"
     if not 1 <= query_width <= LIM_MAX_QUERY_ROWS:
         return f"decode query width {query_width} (LIM allows 1-{LIM_MAX_QUERY_ROWS})"
     if n_head not in (32, 64):
         return f"indexer heads {n_head} (LIM requires 32 or 64)"
-    if quantized_indexer:
-        return "the quantized (C8) indexer (use the regular HiSparse resolver)"
+    if c4_indexer:
+        return "the C4 (MXFP4) indexer (no LIM variant; use the regular HiSparse resolver)"
+    if quantized_indexer and fp8_indexer:
+        return "the FP8 indexer cache (the quantized LIM requires INT8; use the regular HiSparse resolver)"
     if pcp_enabled:
         return "prefill context parallel"
     return None
@@ -257,20 +276,37 @@ def run_lim(
     index_cache: torch.Tensor,
     index_block_table: torch.Tensor,
     step: LIMStepMetadata,
+    quantized: bool = False,
+    query_scale: torch.Tensor | None = None,
+    key_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Launch LIM for this step and return the per-route Top-K source IDs."""
-    if workspace.query_scale is None:
-        workspace.query_scale = torch.empty(
-            (workspace.topk_src.shape[0], query.shape[1]), dtype=torch.float32, device=query.device
-        )
-        workspace.key_scale = torch.empty(index_cache.shape[:3], dtype=torch.float32, device=query.device)
-    assert workspace.key_scale is not None
+    """Launch LIM for this step and return the per-route Top-K source IDs.
+
+    BF16/FP16 caches ignore the two scale inputs, so persistent float32
+    placeholders are allocated once. The INT8 (C8) variant folds the real
+    per-(token, head) query scale and per-token key scale into its scores;
+    callers pass them from the indexer exactly as the Copy-SFA path does.
+    """
     tokens, count = step.tokens, step.count
-    lim_operator()(
+    if quantized:
+        if query_scale is None or key_scale is None:
+            raise ValueError("quantized LIM requires the indexer query and key dequant scales")
+        query_scale_arg = query_scale[:tokens].contiguous()
+        key_scale_arg = key_scale.contiguous()
+    else:
+        if workspace.query_scale is None:
+            workspace.query_scale = torch.empty(
+                (workspace.topk_src.shape[0], query.shape[1]), dtype=torch.float32, device=query.device
+            )
+            workspace.key_scale = torch.empty(index_cache.shape[:3], dtype=torch.float32, device=query.device)
+        assert workspace.key_scale is not None
+        query_scale_arg = workspace.query_scale[:tokens]
+        key_scale_arg = workspace.key_scale
+    lim_operator(quantized=quantized)(
         weights[:tokens].contiguous(),
-        workspace.query_scale[:tokens],
+        query_scale_arg,
         query[:tokens].contiguous(),
-        workspace.key_scale,
+        key_scale_arg,
         index_cache,
         index_block_table[:count].contiguous(),
         step.query_ends,

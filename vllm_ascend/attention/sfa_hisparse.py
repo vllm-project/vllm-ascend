@@ -22,7 +22,7 @@ from vllm.v1.worker.workspace import current_workspace_manager
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.context_parallel.common_cp import get_cp_max_num_reqs
-from vllm_ascend.attention.indexer import INDEXER_K_CACHE_SLOT
+from vllm_ascend.attention.indexer import INDEXER_K_CACHE_SLOT, INDEXER_SCALE_CACHE_SLOT
 from vllm_ascend.attention.sfa_v1 import (
     AscendSFAImpl,
     AscendSFAMetadata,
@@ -383,33 +383,40 @@ class AscendHiSparseImpl(AscendSFAImpl):
         )
         self._kv_staging_capacity = (max_rows + 127) // 128 * 128
         self.use_fused_lim = False
+        self.lim_quantized = False
         self.lim_workspace: LIMWorkspace | None = None
         self._lim_metadata: AscendHiSparseMetadata | None = None
         if get_ascend_config().hisparse_fused_lim:
             self._init_fused_lim(max_rows)
 
     def _init_fused_lim(self, max_rows: int) -> None:
-        """Bind the leader layer to npu_fused_lightning_indexer_manage.
+        """Bind the leader layer to the LIM operator for its indexer format.
 
         LIM fuses the indexer Top-K with the per-request hot-slot map and its
         miss lists. Only the group leader owns the indexer result that the
         followers reuse, so only it allocates the slot map; followers keep the
-        regular resolver for their own Hot slab.
+        regular resolver for their own Hot slab. BF16/FP16 index caches run
+        ``npu_fused_lightning_indexer_manage``; INT8 (C8) caches run the
+        quantized variant with the indexer's real dequant scales.
         """
         if self.index_group_index != 0 or not self.has_indexer or self.skip_topk:
             return
         assert self.indexer is not None
         query_width = max_decode_query_len(self.vllm_config)
+        quantized = bool(self.indexer.enable_sparse_li_c8)
         reason = lim_ops.fused_lim_disable_reason(
             topk=self.topk,
             query_width=query_width,
             n_head=self.indexer.n_head,
-            quantized_indexer=bool(self.indexer.enable_sparse_li_c8),
+            quantized_indexer=quantized,
             pcp_enabled=self.pcp_enabled,
+            c4_indexer=bool(self.indexer.enable_sparse_li_c4),
+            fp8_indexer=quantized and self.indexer.c8_k_cache_dtype != torch.int8,
         )
         if reason is not None:
             raise ValueError(f"hisparse_fused_lim is enabled but unsupported for {self.layer_name}: {reason}")
-        lim_ops.lim_operator()
+        lim_ops.lim_operator(quantized=quantized)
+        self.lim_quantized = quantized
         runtime = self.hisparse_cache.runtime
         state_rows = (
             runtime.request_state_indices.numel()
@@ -433,8 +440,11 @@ class AscendHiSparseImpl(AscendSFAImpl):
         self.index_group._ascend_lim_workspace = self.lim_workspace
         self.use_fused_lim = True
         logger.info_once(
-            "[hisparse] Layer %s uses fused LIM: cache_limit=%d tail=%d source_capacity=%d state_rows=%d",
+            "[hisparse] Layer %s uses fused LIM (%s): cache_limit=%d tail=%d source_capacity=%d state_rows=%d",
             self.layer_name,
+            "INT8 C8, npu_fused_quant_lightning_indexer_manage"
+            if quantized
+            else "BF16/FP16, npu_fused_lightning_indexer_manage",
             layout.cache_limit,
             LIM_TAIL_TOKENS,
             layout.source_capacity,
@@ -641,6 +651,17 @@ class AscendHiSparseImpl(AscendSFAImpl):
         workspace = self.lim_workspace
         assert workspace is not None
         index_cache = indexer.k_cache.kv_cache[INDEXER_K_CACHE_SLOT].view(-1, LIM_CACHE_BLOCK_SIZE, 1, 128)
+        key_scale = None
+        if self.lim_quantized:
+            # Same scale plumbing as the Copy-SFA offload path: the indexer
+            # hands over the per-(token, head) query scale of its quantized
+            # query, and the key scale lives in the indexer scale cache slot.
+            assert query_scale is not None, "C8 LIM requires query_dequant_scale from the indexer"
+            query_scale = query_scale.view(-1, indexer.n_head)
+            key_scale = indexer.k_cache.kv_cache[INDEXER_SCALE_CACHE_SLOT]
+            if key_scale.dim() == 4:
+                key_scale = key_scale.squeeze(2)
+            key_scale = key_scale.reshape(index_cache.shape[0], LIM_CACHE_BLOCK_SIZE, 1)
         return lim_ops.run_lim(
             workspace,
             weights=weights,
@@ -648,6 +669,9 @@ class AscendHiSparseImpl(AscendSFAImpl):
             index_cache=index_cache,
             index_block_table=indexer_metadata.block_table,
             step=metadata.lim,
+            quantized=self.lim_quantized,
+            query_scale=query_scale,
+            key_scale=key_scale,
         )
 
     def exec_kv(self, kv_no_split, cos, sin, kv_cache, slots, attn_metadata, *, defer_wait=False):

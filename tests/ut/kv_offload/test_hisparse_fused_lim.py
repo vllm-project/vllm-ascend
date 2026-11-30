@@ -25,6 +25,15 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 LIM_HEADER = REPO_ROOT / "csrc" / "attention" / "fused_lightning_indexer_manage" / "op_kernel"
 LIM_CONSTANTS = LIM_HEADER / "fused_lightning_indexer_manage_constants.h"
 LIM_UNION = LIM_HEADER / "fused_lightning_indexer_manage_union.h"
+# The INT8 (C8) variant shares the layout/states/outputs; its bounds must match too.
+LIM_QUANT_CONSTANTS = (
+    REPO_ROOT
+    / "csrc"
+    / "attention"
+    / "fused_quant_lightning_indexer_manage"
+    / "op_kernel"
+    / "fused_quant_lightning_indexer_manage_constants.h"
+)
 
 
 @pytest.fixture
@@ -81,7 +90,16 @@ def test_disable_reason_covers_kernel_contract():
     assert "index_topk" in lim_ops.fused_lim_disable_reason(topk=1024, **common)
     assert "query width" in lim_ops.fused_lim_disable_reason(topk=LIM_TOPK, **{**common, "query_width": 16})
     assert "heads" in lim_ops.fused_lim_disable_reason(topk=LIM_TOPK, **{**common, "n_head": 16})
-    assert "quantized" in lim_ops.fused_lim_disable_reason(topk=LIM_TOPK, **{**common, "quantized_indexer": True})
+    # INT8 (C8) caches run the quantized LIM variant; C4 and FP8 have none.
+    assert lim_ops.fused_lim_disable_reason(topk=LIM_TOPK, **{**common, "quantized_indexer": True}) is None
+    assert "C4" in lim_ops.fused_lim_disable_reason(topk=LIM_TOPK, **{**common, "c4_indexer": True})
+    assert "FP8" in lim_ops.fused_lim_disable_reason(
+        topk=LIM_TOPK, **{**common, "quantized_indexer": True, "fp8_indexer": True}
+    )
+    assert (
+        lim_ops.fused_lim_disable_reason(topk=LIM_TOPK, **{**common, "quantized_indexer": False, "fp8_indexer": True})
+        is None
+    )
     assert "context parallel" in lim_ops.fused_lim_disable_reason(topk=LIM_TOPK, **{**common, "pcp_enabled": True})
 
 
@@ -135,11 +153,16 @@ def test_workspace_reset_forgets_finished_requests(layout):
 def test_run_lim_passes_the_kernel_contract_in_order(layout, monkeypatch):
     workspace = LIMWorkspace(layout, max_rows=8, max_requests=2, device=torch.device("cpu"))
     calls = []
+    requested = []
 
     def fake_op(*args):
         calls.append(args)
 
-    monkeypatch.setattr(lim_ops, "lim_operator", lambda: fake_op)
+    def fake_operator(quantized=False):
+        requested.append(quantized)
+        return fake_op
+
+    monkeypatch.setattr(lim_ops, "lim_operator", fake_operator)
     tokens, count = 3, 2
     weights = torch.zeros(8, 64, dtype=torch.float16)
     query = torch.zeros(8, 64, 128, dtype=torch.float16)
@@ -170,6 +193,7 @@ def test_run_lim_passes_the_kernel_contract_in_order(layout, monkeypatch):
         step=step,
     )
     (args,) = calls
+    assert requested == [False]
     assert len(args) == 19
     assert args[0].shape == (3, 64) and args[2].shape == (3, 64, 128)
     assert args[1].shape == (3, 64) and args[1].dtype == torch.float32
@@ -180,6 +204,75 @@ def test_run_lim_passes_the_kernel_contract_in_order(layout, monkeypatch):
     assert args[13].shape == (3, 1, LIM_TOPK) and args[16].shape == (2, 32768)
     assert topk.shape == (3, 1, LIM_TOPK)
     assert topk.data_ptr() == workspace.topk_src.data_ptr()
+
+
+def test_run_lim_dispatches_the_quantized_operator_with_real_scales(layout, monkeypatch):
+    workspace = LIMWorkspace(layout, max_rows=8, max_requests=2, device=torch.device("cpu"))
+    calls = []
+    requested = []
+
+    def fake_op(*args):
+        calls.append(args)
+
+    monkeypatch.setattr(lim_ops, "lim_operator", lambda quantized=False: (requested.append(quantized), fake_op)[1])
+    tokens, count = 3, 2
+    weights = torch.zeros(8, 64, dtype=torch.bfloat16)
+    query = torch.zeros(8, 64, 128, dtype=torch.int8)
+    index_cache = torch.zeros(16, 128, 1, 128, dtype=torch.int8)
+    table = torch.zeros(4, 16, dtype=torch.int32)
+    # The indexer hands over (T*N, 1) FP16 scales; the caller views them as (rows, heads).
+    query_scale = torch.ones(8 * 64, 1, dtype=torch.float16).view(8, 64)
+    key_scale = torch.ones(16, 128, 1, dtype=torch.float16)
+    step = lim_ops.LIMStepMetadata(
+        count=count,
+        tokens=tokens,
+        query_ends=torch.tensor([1, 3], dtype=torch.int32),
+        seq_lens=torch.tensor([4096, 8192], dtype=torch.int32),
+        prefix=torch.tensor([4096, 8064], dtype=torch.int32),
+        cache=torch.tensor([4096, 8064], dtype=torch.int32),
+        state=torch.tensor([-1, -2], dtype=torch.int32),
+        pools=torch.tensor([0, 1], dtype=torch.int32),
+        long_rows=torch.ones(2, dtype=torch.int32),
+        token_requests=torch.tensor([0, 1, 1], dtype=torch.int32),
+        token_long=torch.ones(3, dtype=torch.int32),
+        token_visible=torch.tensor([4096, 8192, 8192], dtype=torch.int32),
+        token_prefix=torch.tensor([4096, 8064, 8064], dtype=torch.int32),
+        resolver_states=torch.tensor([-1, -1], dtype=torch.int32),
+    )
+
+    def run(**overrides):
+        kwargs = dict(
+            weights=weights,
+            query=query,
+            index_cache=index_cache,
+            index_block_table=table,
+            step=step,
+            quantized=True,
+            query_scale=query_scale,
+            key_scale=key_scale,
+        )
+        kwargs.update(overrides)
+        return lim_ops.run_lim(workspace, **kwargs)
+
+    # Missing scales are a programming error, never a silent placeholder.
+    with pytest.raises(ValueError, match="dequant scales"):
+        run(query_scale=None)
+    with pytest.raises(ValueError, match="dequant scales"):
+        run(key_scale=None)
+
+    topk = run()
+    (args,) = calls
+    assert requested == [True]
+    assert len(args) == 19
+    # Quantized dtypes flow straight into the kernel contract positions.
+    assert args[0].dtype == torch.bfloat16 and args[0].shape == (3, 64)
+    assert args[1].dtype == torch.float16 and args[1].shape == (3, 64)
+    assert args[2].dtype == torch.int8 and args[2].shape == (3, 64, 128)
+    assert args[3].dtype == torch.float16 and args[3].shape == (16, 128, 1)
+    assert args[4].dtype == torch.int8 and args[4] is index_cache
+    # No BF16 placeholder buffers are allocated on the quantized path.
+    assert workspace.query_scale is None and workspace.key_scale is None
+    assert topk.shape == (3, 1, LIM_TOPK)
 
 
 def test_reset_lim_workspaces_deduplicates_shared_groups(layout):
@@ -237,6 +330,7 @@ def test_cache_ops_reject_mismatched_lim_inputs(layout):
         )
 
 
+@pytest.mark.parametrize("header", [LIM_CONSTANTS, LIM_QUANT_CONSTANTS], ids=["bf16", "int8"])
 @pytest.mark.parametrize(
     "cpp_name,python_value",
     [
@@ -248,15 +342,15 @@ def test_cache_ops_reject_mismatched_lim_inputs(layout):
         ("MAX_SOURCE_CAPACITY", lim_ops.LIM_MAX_SOURCE_CAPACITY),
     ],
 )
-def test_lim_bounds_match_kernel_header(cpp_name, python_value):
-    text = LIM_CONSTANTS.read_text(encoding="utf-8")
+def test_lim_bounds_match_kernel_header(cpp_name, python_value, header):
+    text = header.read_text(encoding="utf-8")
     pattern = rf"\bconstexpr\s+uint32_t\s+{cpp_name}\s*=\s*(\d+)U?\s*;"
     shifted = rf"\bconstexpr\s+uint32_t\s+{cpp_name}\s*=\s*1U?\s*<<\s*(\d+)U?\s*;"
     values = re.findall(pattern, text)
     if not values:
         # Bit-shift forms such as MAX_SOURCE_CAPACITY = 1U << 21U.
         values = re.findall(shifted, text)
-        assert values, f"{cpp_name} missing from {LIM_CONSTANTS}"
+        assert values, f"{cpp_name} missing from {header}"
         assert 1 << int(values[0]) == python_value
         return
     assert int(values[0]) == python_value
