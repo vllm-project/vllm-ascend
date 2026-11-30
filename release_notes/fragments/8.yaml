@@ -1,4 +1,4 @@
 pr: 8
 entries:
   - category: performance
-    text: Enabled FlashComm1 for HY4 eager pipeline prefill and optimized sequence collectives and token-local iHC pre on Ascend 950 TP2 x PP2 deployments.
+    text: Enabled FlashComm1 for HY4 eager pipeline prefill and optimized sequence collectives, token-local iHC pre and long-context LightningIndexer row sharding on Ascend 950 TP2 x PP2 deployments.

@@ -717,7 +717,7 @@ def select_many(query, weights, pool_bf16, first_visible, *, tail, tp_shard=Fals
     minimum_keys = (first_visible - 1) // RATIO
     if tp_shard and query_rows >= 2048 and query_rows % 64 == 0 and minimum_keys >= 8192:
         tp = get_tp_group()
-        if tp.world_size == 4 and tp.device_group is not None:
+        if tp.world_size in (2, 4) and tp.device_group is not None:
             shard_rows = query_rows // tp.world_size
             lo = shard_rows * tp.rank_in_group
             hi = lo + shard_rows
