@@ -1773,3 +1773,34 @@
 #       Merged upstream: https://github.com/vllm-project/vllm/pull/63165
 #    Future Plan:
 #       Remove once the supported vLLM version includes upstream PR #63165.
+
+# ** 37. File: platform/patch_kv_cache_startup_check.py**
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm.v1.core.kv_cache_utils.update_kv_cache_capacity`
+#   2. `vllm.v1.core.kv_cache_utils.get_kv_cache_capacity`
+#   3. `vllm.v1.engine.core.update_kv_cache_capacity` (name rebinding of 1)
+#    Why:
+#       The upstream startup guard only compares the KV bytes a max-length
+#       sequence needs with the bytes left after profiling. On hybrid caches
+#       with a length-independent block reservation (DeepSeek-V4 groups capped
+#       at 2 x max_num_batched_tokens, GLM5-Next, HiSparse, mamba/circular
+#       state groups) a configuration can pass that guard while one max-length
+#       request still needs more blocks than the shared pool holds. The
+#       admission gate then refuses every such request for the whole life of
+#       the engine without raising, and the existing
+#       "Maximum concurrency ... Nx" log line derives its token count as
+#       int(concurrency * max_model_len), which overstates the capacity when a
+#       fixed reservation is present.
+#    How:
+#       After the capacity is resolved, binary-search the longest sequence
+#       whose per-request block demand (sum of ceil(max_memory_usage_bytes /
+#       page_size_bytes) over the groups) fits the shared pools, report it via
+#       a [KVCAP] log line, correct the reported KV token capacity, and
+#       optionally abort the startup. Controlled by
+#       additional_config.kv_capacity_check.mode = off | warn (default) | error.
+#    Related PR (if no, explain why):
+#       No upstream PR yet; the same computation can be proposed upstream on
+#       top of get_max_concurrency_for_kv_cache_config.
+#    Future Plan:
+#       Remove once vLLM reports (or rejects) an unreachable max_model_len at
+#       startup; the check is then expected to live in kv_cache_planning.py.
