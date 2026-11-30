@@ -702,6 +702,38 @@ def test_consumer_accepts_readable_handoff_independent_of_system_clocks(monkeypa
     assert result.finished_recving == {"d"} and not result.failed_recving
 
 
+@pytest.mark.parametrize("full", [False, True])
+def test_pd_allocation_failure_does_not_abort_forward_or_ack_missing_handoff(monkeypatch, full):
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(Event=MagicMock), raising=False)
+    backend = MemoryBackend()
+    common, _ = transfer(backend, 2, 0, False, True)
+    worker = PoolPDWorker(SimpleNamespace(shared_pool=common, tp_rank=0))
+    length = 4 if full else 3
+    bad = PoolPDRequest("bad", length, "bad", [[1]], [b"b2", b"b4"], handoff_ttl_s=60)
+    good = PoolPDRequest("good", length, "good", [[2]], [b"g2", b"g4"], handoff_ttl_s=60)
+    bad_keys = set(worker._plans(bad, tail_only=False, writing=True, keys_only=True))
+    alloc = backend.batch_alloc
+
+    def reject_bad(keys, sizes, ttl):
+        return [0] * len(keys) if bad_keys.intersection(keys) else alloc(keys, sizes, ttl)
+
+    monkeypatch.setattr(backend, "batch_alloc", reject_bad)
+    saves = [
+        ReqMeta(r.request_id, block_ids_by_group=r.block_ids, block_hashes=r.block_hashes, can_save=True,
+                save_end_token=4, event_id=i)
+        for i, r in enumerate((bad, good), 1)
+    ] if full else []
+    worker.prepare(PoolPDMetadata(step(*saves), tails=[bad, good]))
+    worker.finish()
+    assert worker.pending_handoff_result.failed_handoffs == {"bad"}
+    assert worker.pending_handoff_result.ready_ranks == {"good": 1}
+    assert not bad_keys.intersection(backend.readable)
+    if full:
+        assert common.completed_events == {1: 1, 2: 1}
+    worker._reap_handoffs(all_holds=True)
+    assert not backend.leases
+
+
 def test_handoff_acquisition_failure_does_not_stop_other_handoffs(monkeypatch):
     monkeypatch.setattr(torch, "npu", SimpleNamespace(Event=MagicMock), raising=False)
     backend = MemoryBackend()

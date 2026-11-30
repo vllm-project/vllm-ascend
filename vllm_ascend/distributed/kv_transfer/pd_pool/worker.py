@@ -9,6 +9,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorTransfe
 from vllm.logger import logger
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import block_hash_to_str
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import MemCacheAllocationError
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer import draft_block_digest
 from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import PoolPDWorkerMetadata
 
@@ -123,6 +124,8 @@ class PoolPDWorker:
 
     def _protect_handoffs(self):
         for request in self.handoff_requests:
+            if request.request_id in self.handoff_result.failed_handoffs:
+                continue
             deadline = time.monotonic() + request.handoff_ttl_s
             ttl_ms = int((request.handoff_ttl_s + _HANDOFF_LEASE_GRACE_S) * 1000)
             keys = self._plans(request, tail_only=False, writing=True, keys_only=True)
@@ -150,15 +153,23 @@ class PoolPDWorker:
         self.pending_handoff_result = self.handoff_result
         if self.tails:
             raise RuntimeError("Previous PD tail saves have not drained")
-        self.transfer.prepare_step(metadata.pool)
+        self.transfer.prepare_step(metadata.pool, skip_unallocated=True)
         seen = set()
         try:
             for request in metadata.tails:
                 plans = tuple(
                     plan for plan in self._plans(request, tail_only=True, writing=True) if plan.key not in seen
                 )
+                try:
+                    session = self.transfer.io.begin(plans, writing=True)
+                except MemCacheAllocationError:
+                    if not request.handoff_ttl_s:
+                        raise
+                    self.handoff_result.failed_handoffs.add(request.request_id)
+                    logger.warning("Pool PD tail allocation failed req=%s", request.request_id)
+                    continue
                 seen.update(plan.key for plan in plans)
-                self.tails.append(self.transfer.io.begin(plans, writing=True))
+                self.tails.append(session)
         except Exception:
             try:
                 self.abort()

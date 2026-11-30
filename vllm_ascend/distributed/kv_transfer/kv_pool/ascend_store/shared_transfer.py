@@ -36,7 +36,10 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata
     StoreLayerTask,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import KeyMetadata, block_hash_to_str
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import MemcacheStoreLayoutIO
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import (
+    MemCacheAllocationError,
+    MemcacheStoreLayoutIO,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout import RequestStateLayout, SharedPoolLayout
 
 
@@ -574,7 +577,7 @@ class SharedPoolTransfer:
             if plan.key in missing
         )
 
-    def prepare_step(self, metadata):
+    def prepare_step(self, metadata, *, skip_unallocated=False):
         if self.step is metadata:
             return
         if self.loads or self.saves:
@@ -590,7 +593,20 @@ class SharedPoolTransfer:
                             self.completed_events[request.event_id] = 1
                         continue
                     # Recheck the remaining keys immediately before allocation.
-                    self.saves.append((request, self.io.begin(plans, writing=True)))
+                    try:
+                        session = self.io.begin(plans, writing=True)
+                    except MemCacheAllocationError:
+                        if not skip_unallocated:
+                            raise
+                        # No DMA was submitted. Release the scheduler's save
+                        # pin and let a sibling retry the same immutable key.
+                        # PD checks all full objects again at final handoff.
+                        seen.difference_update(plan.key for plan in plans)
+                        if request.event_id is not None:
+                            self.completed_events[request.event_id] = 1
+                        logger.warning("Pool PD skipped an unallocated prefix save req=%s", request.req_id)
+                        continue
+                    self.saves.append((request, session))
         except Exception:
             self._abort_all()
             raise

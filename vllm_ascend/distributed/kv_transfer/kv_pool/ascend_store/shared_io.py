@@ -18,6 +18,10 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.g
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout import PoolObject, PoolRange, PoolRangeIndex
 
 
+class MemCacheAllocationError(RuntimeError):
+    """The native batch allocator returned a null GVA for an object."""
+
+
 class MemCacheReadLeaseError(RuntimeError):
     """The SDK returned failures for individual read leases."""
 
@@ -179,6 +183,8 @@ class MemcacheStoreLayoutIO:
                 ):
                     raise RuntimeError("MemCache object size differs from the local StoreLayout")
                 gvas = [info.gva_list()[0] for info in infos]
+            if writing and len(gvas) == len(plans) and any(int(gva) == 0 for gva in gvas):
+                raise MemCacheAllocationError("MemCache could not allocate all requested objects")
             if len(gvas) != len(plans) or any(not 0 < int(gva) < (1 << 64) - 1 for gva in gvas):
                 raise RuntimeError("MemCache allocation/read lease failed")
             session.gvas = tuple(int(gva) for gva in gvas)
