@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import torch
 import torch.nn.functional as F
+from vllm.config import get_current_vllm_config_or_none
 from vllm.distributed import (
     get_dp_group,
     get_ep_group,
@@ -113,6 +114,8 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
     # construct runners via ``__new__`` to exercise single helpers); ``__init__``
     # overrides it with the mode resolved from the compilation config.
     _plain_tail_add: bool = False
+    _enable_decode_shared_expert_overlap: bool = False
+    _decode_shared_expert_token_limit: int = 0
 
     def __init__(
         self,
@@ -159,6 +162,21 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         # Resolved once so the hot path never reads the config. See
         # ``_plain_tail_add_enabled`` for why the graph modes keep foreach.
         self._plain_tail_add = _plain_tail_add_enabled()
+        self._enable_decode_shared_expert_overlap = False
+        self._decode_shared_expert_token_limit = 0
+        vllm_config = get_current_vllm_config_or_none()
+        if vllm_config is not None:
+            try:
+                enable_decode_overlap = get_ascend_config().enable_decode_shared_expert_overlap
+            except RuntimeError:
+                enable_decode_overlap = False
+            if enable_decode_overlap:
+                scheduler = vllm_config.scheduler_config
+                self._enable_decode_shared_expert_overlap = True
+                self._decode_shared_expert_token_limit = min(
+                    scheduler.max_num_batched_tokens,
+                    scheduler.max_num_seqs * vllm_config.uniform_decode_query_len,
+                )
 
         self.quant_type = routed_experts.quant_type
         self.routed_experts.router = router
@@ -621,6 +639,32 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                     router_logits=router_logits,
                     input_ids=input_ids,
                 )
+            experts = self.ascend_shared_experts
+            if (
+                self._enable_decode_shared_expert_overlap
+                and self._decode_shared_expert_token_limit > 0
+                and not self._megamoe_shared_expert_fused
+                and self.routed_input_transform is None
+                and self.routed_output_transform is None
+                and experts.decode_overlap_tokens(
+                    shared_hidden_states,
+                    self._decode_shared_expert_token_limit,
+                    is_decode_batch=bool(_EXTRA_CTX.is_decode_batch),
+                    moe_comm_type=_EXTRA_CTX.moe_comm_type,
+                )
+            ):
+                shared_out, mode, local_dp_metadata, done = experts.enqueue_decode_overlap(shared_hidden_states)
+                try:
+                    if self.is_internal_router:
+                        router_logits = self._compute_router_logits(hidden_states, router_logits)
+                    routed_out, _ = self.routed_experts.forward_impl(
+                        hidden_states=hidden_states,
+                        router_logits=router_logits,
+                        input_ids=input_ids,
+                    )
+                finally:
+                    torch.npu.current_stream().wait_event(done)
+                return experts.finish_decode_overlap(shared_out, mode, local_dp_metadata), routed_out
             shared_input_is_gathered = self._can_overlap_sp_shared_with(self.routed_input_transform)
             defer_shared_output_wait = self._can_overlap_sp_shared_with(self.routed_output_transform)
             prepared_shared_input = (
