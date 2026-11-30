@@ -530,8 +530,8 @@ def test_post_update_cpu_matches_upstream_bookkeeping() -> None:
 def test_decode_index_staging_waits_before_reusing_cpu_buffer() -> None:
     runner = object.__new__(NPUModelRunner310V2)
     runner._decode_index_copy_done = None
-    pending = []
-    transferred = []
+    pending: list[np.ndarray] = []
+    transferred: list[list[int]] = []
 
     def buffer():
         host = np.zeros(3, dtype=np.int64)
