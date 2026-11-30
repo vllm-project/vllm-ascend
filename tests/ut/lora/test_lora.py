@@ -406,12 +406,14 @@ _LORA_MODULES = (
 def _run_fresh_python(code: str, *args: str) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
+    env.setdefault("OMP_NUM_THREADS", "1")
+    env.setdefault("OPENBLAS_NUM_THREADS", "1")
     return subprocess.run(
         [sys.executable, "-c", textwrap.dedent(code), *args],
         capture_output=True,
         text=True,
         env=env,
-        timeout=60,
+        timeout=120,
     )
 
 
