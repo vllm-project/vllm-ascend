@@ -608,7 +608,7 @@ class FlashEngram(nn.Module):
         )
         inverse = None if fuse_inverse else _engram_inverse_rms(x, gamma[0], eps, self.use_cann_inverse_rms)
         if use_lookup_kernel and (inverse is None or (inverse.dtype == torch.float32 and inverse.is_contiguous())):
-            from .prefill_ops.fusions import apply_lookup_norm
+            from .prefill_ops.engram import apply_lookup_norm
 
             x = apply_lookup_norm(x, gamma, hidden.dtype, eps, inverse=inverse)
         else:
@@ -635,7 +635,7 @@ class FlashEngram(nn.Module):
 
         # Match CANN reductions for the two full Prefill scheduling buckets.
         if use_fused and x.shape[0] in (2048, 4096) and self._key_gamma is not None:
-            from .prefill_ops.fusions import engram_gate_residual, gate_dot, gate_value_inverse
+            from .prefill_ops.engram import engram_gate_residual, gate_dot, gate_value_inverse
 
             dots = tuple(
                 gate_dot(
@@ -663,7 +663,7 @@ class FlashEngram(nn.Module):
             )
 
         if use_batched_norm:
-            from .prefill_ops.fusions import engram_batched_dots
+            from .prefill_ops.engram import engram_batched_dots
 
             keys = (
                 tuple(packed_keys)
@@ -689,7 +689,7 @@ class FlashEngram(nn.Module):
                     and key_norm.weight.is_contiguous()
                     and query_norm.weight.is_contiguous()
                 ):
-                    from .prefill_ops.fusions import engram_normalized_dot
+                    from .prefill_ops.engram import engram_normalized_dot
 
                     dot = engram_normalized_dot(key, query, key_norm.weight, query_norm.weight)
                 else:
@@ -703,7 +703,7 @@ class FlashEngram(nn.Module):
             use_fused and value.dtype == torch.bfloat16 and value.is_contiguous() and 512 <= value.shape[0] <= 4096
         )
         if contiguous_value_norm and simple_dots:
-            from .prefill_ops.fusions import engram_gate_residual, engram_value_inverse
+            from .prefill_ops.engram import engram_gate_residual, engram_value_inverse
 
             inverse = engram_value_inverse(value, eps)
             return engram_gate_residual(
@@ -718,7 +718,7 @@ class FlashEngram(nn.Module):
             )
 
         if use_fused:
-            from .prefill_ops.fusions import engram_gate_epilogue, engram_gates, engram_residual
+            from .prefill_ops.engram import engram_gate_epilogue, engram_gates, engram_residual
 
             if simple_dots:
                 gate = engram_gates(dots, gate_scale)
@@ -730,7 +730,7 @@ class FlashEngram(nn.Module):
             scaled = [dot * gate_scale for dot in dots]
             gate = torch.stack([(g.abs().clamp_min(1e-6).sqrt() * g.sign()).sigmoid() for g in scaled], dim=1)
         if contiguous_value_norm:
-            from .prefill_ops.fusions import engram_value_inverse
+            from .prefill_ops.engram import engram_value_inverse
 
             inverse = engram_value_inverse(value, eps)
             return engram_residual(
