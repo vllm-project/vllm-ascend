@@ -1,4 +1,4 @@
-"""Tests for static kernel sym_range selection in _configure_backend."""
+"""Tests for npugraph_ex compilation and static kernel sym_range selection."""
 
 import sys
 from types import ModuleType, SimpleNamespace
@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from vllm.config.compilation import CUDAGraphMode
+from vllm.config.utils import Range
 
 _installed_stub_names: tuple[str, ...] = ()
 try:
@@ -29,6 +30,7 @@ except ImportError:
         "npugraph_ex._acl_concrete_graph.static_kernel"
     )
 
+from vllm_ascend.compilation import compiler_interface  # noqa: E402
 from vllm_ascend.compilation.compiler_interface import _configure_backend  # noqa: E402
 
 for _name in _installed_stub_names:
@@ -126,3 +128,58 @@ def test_super_kernel_options_enabled():
 
     assert options["super_kernel_optimize"] is True
     assert options["super_kernel_optimize_options"] == {"dcci_after_kernel_end": [".*"]}
+
+
+@pytest.mark.parametrize("fail_during_setup", [True, False], ids=["backend-setup", "graph-compile"])
+def test_npugraph_ex_compile_keeps_graph_caches_separate_after_failure(monkeypatch, tmp_path, fail_during_setup):
+    class FakeNpuFxCompiler:
+        def _get_compiled_gm(self, graph, example_inputs):
+            return graph
+
+    def backend(graph, example_inputs):
+        return FakeNpuFxCompiler()._get_compiled_gm(graph, example_inputs)
+
+    original_get_compiled_gm = FakeNpuFxCompiler._get_compiled_gm
+    error = RuntimeError("injected compilation failure")
+    first_backend = error if fail_during_setup else MagicMock(side_effect=error)
+    nge = ModuleType("npugraph_ex")
+    nge.CompilerConfig = SimpleNamespace
+    nge.get_npu_backend = MagicMock(side_effect=[first_backend, backend])
+    nfx = ModuleType("npugraph_ex.npu_fx_compiler")
+    nfx._NpuFxCompiler = FakeNpuFxCompiler
+    nge.npu_fx_compiler = nfx
+    config_module = ModuleType("npugraph_ex.configs.compiler_config")
+    config_module._process_kwargs_options = MagicMock()
+    for module in (nge, nfx, config_module):
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+    monkeypatch.setattr(compiler_interface.torch, "npu", SimpleNamespace(set_compile_mode=MagicMock()), raising=False)
+    monkeypatch.setattr(compiler_interface, "graph_returns_tuple", MagicMock(return_value=True))
+
+    compile_args = {
+        "example_inputs": [],
+        "compiler_config": {},
+        "vllm_config": SimpleNamespace(),
+        "ascend_compilation_config": SimpleNamespace(enable_static_kernel=False),
+        "compile_range": Range(1, 1),
+        "cache_dir": str(tmp_path),
+    }
+    backbone_key = "backbone/graph.py"
+    backbone_cache = tmp_path / backbone_key
+    backbone_cache.parent.mkdir()
+    backbone_code = "def backbone(): pass\n"
+    backbone_cache.write_text(backbone_code, encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="injected compilation failure"):
+        compiler_interface.npugraph_ex_compile(MagicMock(), key=backbone_key, **compile_args)
+    method_after_failure = FakeNpuFxCompiler._get_compiled_gm
+
+    draft_key = "dspark_head/graph.py"
+    draft_graph = MagicMock()
+    draft_code = "def dspark_head(): pass\n"
+    draft_graph.get_code.return_value = draft_code
+    compiler_interface.npugraph_ex_compile(draft_graph, key=draft_key, **compile_args)
+
+    assert (tmp_path / draft_key).read_text(encoding="utf-8") == draft_code
+    assert backbone_cache.read_text(encoding="utf-8") == backbone_code
+    assert method_after_failure is original_get_compiled_gm
+    assert FakeNpuFxCompiler._get_compiled_gm is original_get_compiled_gm
