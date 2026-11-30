@@ -25,12 +25,11 @@ def validate_expert_offload_layer(expert_offload_config: ExpertOffloadConfig, nu
 def validate_expert_offload_config(
     expert_offload_config: ExpertOffloadConfig, vllm_config: VllmConfig, ascend_config: AscendConfig
 ) -> None:
-    protected_positions = expert_offload_config.dspark_protected_positions
-    suffix_experts = expert_offload_config.dspark_suffix_experts
+    protected_positions = expert_offload_config.protected_positions
+    suffix_experts = expert_offload_config.suffix_experts
     if (protected_positions is None) != (suffix_experts is None):
         raise ValueError(
-            "expert_offload_config.dspark_protected_positions and "
-            "expert_offload_config.dspark_suffix_experts must be set together"
+            "expert_offload_config.protected_positions and expert_offload_config.suffix_experts must be set together"
         )
     pool_enabled = protected_positions is not None
     if pool_enabled and not expert_offload_config.enabled:
@@ -138,6 +137,6 @@ def validate_expert_offload_config(
         raise ValueError("DSpark expert-pool routing requires DSpark with a positive number of speculative tokens")
     verify_width = draft_tokens + 1
     if protected_positions is None or not 1 <= protected_positions <= verify_width:
-        raise ValueError(f"expert_offload_config.dspark_protected_positions must be in [1, {verify_width}]")
+        raise ValueError(f"expert_offload_config.protected_positions must be in [1, {verify_width}]")
     if suffix_experts is None or not 0 <= suffix_experts <= TOP_K:
-        raise ValueError(f"expert_offload_config.dspark_suffix_experts must be in [0, {TOP_K}]")
+        raise ValueError(f"expert_offload_config.suffix_experts must be in [0, {TOP_K}]")

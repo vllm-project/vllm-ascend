@@ -90,18 +90,19 @@ and context parallelism are not supported by this offload path.
 | ---- | ---- | ------- | ----------- |
 | `enabled` | bool | `false` | Enable expert-weight offload. |
 | `num_device_experts` | int or null | `null` | Required when enabled. Resident expert slots per layer; must satisfy `top_k <= num_device_experts < num_experts`. |
-| `dspark_protected_positions` | int or null | `null` | Leading protected verification positions, including the anchor. Range: `1` through `num_speculative_tokens + 1`. Set together with `dspark_suffix_experts` to enable expert-pool routing. |
-| `dspark_suffix_experts` | int or null | `null` | Candidates contributed by each restricted verification row, from `0` through the supported router's TopK. Each row still selects TopK experts from the shared pool. |
+| `protected_positions` | int or null | `null` | Leading protected verification positions, including the anchor. Range: `1` through `num_speculative_tokens + 1`. Set together with `suffix_experts` to enable expert-pool routing. |
+| `suffix_experts` | int or null | `null` | Candidates contributed by each restricted verification row, from `0` through the supported router's TopK. Each row still selects TopK experts from the shared pool. |
 
 The optional DSpark expert pool is a **lossy optimization**: restricting expert
-choices can change generated text and model accuracy. Both DSpark fields must be
+choices can change generated text and model accuracy. Both routing fields must be
 set to enable it; omitting both, or setting both to `null`, keeps native routing.
-Setting only one field, or setting them with offload disabled, raises an error.
+Setting only one field, setting them with offload disabled, or enabling the pool
+without DSpark raises an error.
 The pool supports compatible `sqrtsoftplus` routers with the model-specific
 TopK, checkpoint-native DSpark, eager drafting, and fixed verification.
 
 ```bash
---additional-config '{"expert_offload_config":{"enabled":true,"num_device_experts":84,"dspark_protected_positions":2,"dspark_suffix_experts":2}}'
+--additional-config '{"expert_offload_config":{"enabled":true,"num_device_experts":84,"protected_positions":2,"suffix_experts":2}}'
 ```
 
 For P2E2, the anchor and first draft position each contribute TopK experts, while

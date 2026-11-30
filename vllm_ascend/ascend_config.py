@@ -497,8 +497,8 @@ class ExpertOffloadConfig:
     num_device_experts: int | None = Field(default=None, gt=0)
     # Both parameters must be set to opt in; None preserves native routing.
     # Protected positions include the anchor; suffix experts may be zero.
-    dspark_protected_positions: int | None = None
-    dspark_suffix_experts: int | None = None
+    protected_positions: int | None = None
+    suffix_experts: int | None = None
 
     @model_validator(mode="after")
     def _validate_capacity(self):
@@ -1999,8 +1999,8 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
     ):
         raise ValueError(
             "dspark_expert_pool configuration has been replaced by "
-            "expert_offload_config.dspark_protected_positions and "
-            "expert_offload_config.dspark_suffix_experts; set both fields to enable expert-pool routing"
+            "expert_offload_config.protected_positions and "
+            "expert_offload_config.suffix_experts; set both fields to enable expert-pool routing"
         )
     # Upstream EngineArgs injects --gdn-prefill-backend / --kda-prefill-backend
     # into additional_config. The generic GDN/KDA model layers consume them

@@ -28,6 +28,10 @@ select from all experts. Later verification rows contribute E candidates and
 select TopK from the resulting pool, even when E is zero. The current supported
 model uses TopK = 6.
 
+The public routing options are `expert_offload_config.protected_positions` and
+`expert_offload_config.suffix_experts`. Set both to enable the pool. Currently,
+enabling it requires DSpark; other speculative methods are rejected at startup.
+
 In batches without prefill, a real one-token request with zero scheduled drafts
 also becomes a contributor. Its selected experts expand the pool available to
 other requests. Such decode/verify batches use the pool computation without an

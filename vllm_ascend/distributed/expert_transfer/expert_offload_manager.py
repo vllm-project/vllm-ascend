@@ -560,8 +560,8 @@ class ExpertOffloadManager:
         for binding in self.bindings.values():
             binding._uses_dspark_expert_pool = False
         offload_config = runner.ascend_config.expert_offload_config
-        protected_positions = offload_config.dspark_protected_positions
-        suffix_experts = offload_config.dspark_suffix_experts
+        protected_positions = offload_config.protected_positions
+        suffix_experts = offload_config.suffix_experts
         if protected_positions is None and suffix_experts is None:
             return
 

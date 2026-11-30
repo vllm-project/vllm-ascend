@@ -121,8 +121,8 @@ def make_pool_configs(protected=2, suffix=2, *, method="dspark", draft_tokens=5)
     config = ExpertOffloadConfig(
         enabled=True,
         num_device_experts=84,
-        dspark_protected_positions=protected,
-        dspark_suffix_experts=suffix,
+        protected_positions=protected,
+        suffix_experts=suffix,
     )
     ac.expert_offload_config = config
     return config, vc, ac
@@ -131,7 +131,7 @@ def make_pool_configs(protected=2, suffix=2, *, method="dspark", draft_tokens=5)
 @pytest.mark.parametrize("suffix", [0, 2])
 def test_pool_validation_rejects_enabled_pool_before_disabled_offload_returns(suffix):
     config = TypeAdapter(ExpertOffloadConfig).validate_python(
-        {"enabled": False, "dspark_protected_positions": 2, "dspark_suffix_experts": suffix}
+        {"enabled": False, "protected_positions": 2, "suffix_experts": suffix}
     )
     with pytest.raises(ValueError, match="requires enabled expert offload"):
         validate_expert_offload_config(config, None, None)
@@ -143,10 +143,10 @@ def test_pool_validation_requires_both_parameters_before_any_early_return(protec
     config = ExpertOffloadConfig(
         enabled=offload_enabled,
         num_device_experts=84 if offload_enabled else None,
-        dspark_protected_positions=protected,
-        dspark_suffix_experts=suffix,
+        protected_positions=protected,
+        suffix_experts=suffix,
     )
-    with pytest.raises(ValueError, match="dspark_protected_positions and.*dspark_suffix_experts.*together"):
+    with pytest.raises(ValueError, match="protected_positions and.*suffix_experts.*together"):
         validate_expert_offload_config(config, None, None)
 
 
@@ -163,10 +163,12 @@ def test_pool_validation_accepts_inclusive_parameter_boundaries(protected, suffi
 
 
 @pytest.mark.parametrize(
-    "method,draft_tokens", [(None, 5), ("mtp", 5), ("dspark", None), ("dspark", 0), ("dspark", -1)]
+    "method,draft_tokens",
+    [(None, 5), ("mtp", 5), ("deepseek_mtp", 5), ("dspark", None), ("dspark", 0), ("dspark", -1)],
 )
-def test_pool_validation_requires_dspark_with_positive_draft_tokens(method, draft_tokens):
-    config, vc, ac = make_pool_configs(method=method, draft_tokens=draft_tokens)
+@pytest.mark.parametrize("suffix", [0, 2])
+def test_pool_validation_requires_dspark_with_positive_draft_tokens(method, draft_tokens, suffix):
+    config, vc, ac = make_pool_configs(suffix=suffix, method=method, draft_tokens=draft_tokens)
     with pytest.raises(ValueError, match="requires DSpark with a positive number of speculative tokens"):
         validate_expert_offload_config(config, vc, ac)
 
@@ -174,13 +176,13 @@ def test_pool_validation_requires_dspark_with_positive_draft_tokens(method, draf
 @pytest.mark.parametrize("offload_enabled", [False, True])
 @pytest.mark.parametrize("explicit_nulls", [False, True])
 def test_pool_validation_keeps_native_routing_when_parameters_are_omitted(offload_enabled, explicit_nulls):
-    options = {"dspark_protected_positions": None, "dspark_suffix_experts": None} if explicit_nulls else {}
+    options = {"protected_positions": None, "suffix_experts": None} if explicit_nulls else {}
     config = ExpertOffloadConfig(
         enabled=offload_enabled,
         num_device_experts=84 if offload_enabled else None,
         **options,
     )
-    assert config.dspark_protected_positions is None and config.dspark_suffix_experts is None
+    assert config.protected_positions is None and config.suffix_experts is None
     validate_expert_offload_config(config, *make_configs())
 
 

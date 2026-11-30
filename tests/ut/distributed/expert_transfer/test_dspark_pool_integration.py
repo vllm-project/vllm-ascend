@@ -26,14 +26,14 @@ def test_flat_pool_config_uses_standard_bool_and_int_coercion(enabled, suffix):
         {
             "enabled": enabled,
             "num_device_experts": "84",
-            "dspark_protected_positions": "2",
-            "dspark_suffix_experts": suffix,
+            "protected_positions": "2",
+            "suffix_experts": suffix,
         }
     )
     assert config.enabled is (enabled == "true")
     assert config.num_device_experts == 84
-    assert config.dspark_protected_positions == 2
-    assert config.dspark_suffix_experts == int(suffix)
+    assert config.protected_positions == 2
+    assert config.suffix_experts == int(suffix)
 
 
 @pytest.mark.parametrize("options", [{}, {"enabled": False}, {"enabled": True}])
@@ -47,7 +47,7 @@ def test_legacy_pool_key_reports_the_flat_fields(monkeypatch, options, nested):
     if nested:
         additional_config = {"expert_offload_config": additional_config}
     config = SimpleNamespace(additional_config=additional_config)
-    with pytest.raises(ValueError, match=r"expert_offload_config\.dspark_protected_positions.*dspark_suffix_experts"):
+    with pytest.raises(ValueError, match=r"expert_offload_config\.protected_positions.*suffix_experts"):
         ascend_config.init_ascend_config(config)
 
 
@@ -76,8 +76,8 @@ def _make_pool_runner(expert_factory):
             expert_offload_config=ExpertOffloadConfig(
                 enabled=True,
                 num_device_experts=84,
-                dspark_protected_positions=2,
-                dspark_suffix_experts=2,
+                protected_positions=2,
+                suffix_experts=2,
             )
         ),
     )
@@ -88,7 +88,7 @@ def _make_pool_runner(expert_factory):
 def test_manager_owns_one_pool_and_only_compatible_bindings_expose_it(expert_factory, suffix):
     manager, runner, layers = _make_pool_runner(expert_factory)
     runner.ascend_config.expert_offload_config = ExpertOffloadConfig(
-        enabled=True, num_device_experts=84, dspark_protected_positions=2, dspark_suffix_experts=suffix
+        enabled=True, num_device_experts=84, protected_positions=2, suffix_experts=suffix
     )
     initialize = getattr(manager, "initialize_dspark_expert_pool", None)
     assert callable(initialize), "The offload manager must initialize its shared pool"

@@ -6,8 +6,10 @@ entries:
       using ModelRunner V2 and single-device expert offload on Ascend 950 (A5).
       This is a lossy optimization that can change model outputs and accuracy.
       It is disabled by default; with expert offload enabled, opt in by setting both
-      `expert_offload_config.dspark_protected_positions` and
-      `expert_offload_config.dspark_suffix_experts` under `--additional-config`.
+      `expert_offload_config.protected_positions` and
+      `expert_offload_config.suffix_experts` under `--additional-config`.
+      These routing options currently require DSpark; enabling them without DSpark
+      reports a startup configuration error.
   - category: performance
     text: >-
       Improved DeepSeek-V4-Flash decode performance with DSpark expert-pool routing
