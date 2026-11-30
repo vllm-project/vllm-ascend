@@ -12,13 +12,17 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import get_pcp_group
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
+from vllm.utils.torch_utils import current_stream
+from vllm.v1.attention.backend import max_decode_query_len
 from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup, SparseMLAIndexGroupBuilder
 from vllm.v1.attention.ops.metadata import compute_token_to_req_indices
 from vllm.v1.hisparse.runtime import HiSparsePrefillStagingPlan
 from vllm.v1.hisparse.runtime import build_hisparse_prefill_staging_plan as build_core_prefill_plan
 from vllm.v1.worker.workspace import current_workspace_manager
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.context_parallel.common_cp import get_cp_max_num_reqs
+from vllm_ascend.attention.indexer import INDEXER_K_CACHE_SLOT
 from vllm_ascend.attention.sfa_v1 import (
     AscendSFAImpl,
     AscendSFAMetadata,
@@ -26,8 +30,9 @@ from vllm_ascend.attention.sfa_v1 import (
     needs_pcp_kv_gather,
 )
 from vllm_ascend.distributed.utils import all_gather_async
-from vllm_ascend.hisparse import cache_ops
+from vllm_ascend.hisparse import cache_ops, lim_ops
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
+from vllm_ascend.hisparse.lim_ops import LIM_CACHE_BLOCK_SIZE, LIM_TAIL_TOKENS, LIM_TOPK, LIMStepMetadata, LIMWorkspace
 from vllm_ascend.hisparse.pcp import hisparse_write_target, prepare_pcp_query_metadata, prepare_pcp_query_states
 from vllm_ascend.ops.triton.hisparse import _TRITON_SCATTER_MIN_REPRESENTATIVES, scatter_min_representatives
 
@@ -132,6 +137,8 @@ class AscendHiSparseMetadata(AscendSFAMetadata):
     prefill: AscendHiSparsePrefillMetadata | None = None
     prefill_valid_token_mask: torch.Tensor | None = None
     hisparse_for_capture: bool = False
+    # Fused LIM decode step; ``None`` keeps the regular Top-K + resolver path.
+    lim: LIMStepMetadata | None = None
 
 
 class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
@@ -154,6 +161,128 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
             vllm_config.scheduler_config.max_num_batched_tokens,
             vllm_config.compilation_config.max_cudagraph_capture_size or 0,
         )
+        # Fused LIM step vectors live per captured draft owner, like the
+        # request-row buffers above.
+        self._lim_fused = get_ascend_config().hisparse_fused_lim
+        self._lim_steps: dict[int | None, dict[str, torch.Tensor]] = {}
+        self._lim_request_capacity = vllm_config.scheduler_config.max_num_seqs
+        self._lim_arange: torch.Tensor | None = None
+        self._lim_context = vllm_config.compilation_config.static_forward_context
+
+    def _lim_workspace(self) -> LIMWorkspace | None:
+        if not self._lim_fused:
+            return None
+        for name in self.layer_names:
+            cache = getattr(self._lim_context[name], "hisparse_cache", None)
+            group = getattr(getattr(cache, "runtime", None), "index_group", None)
+            workspace = getattr(group, "_ascend_lim_workspace", None)
+            if workspace is not None:
+                return workspace
+        return None
+
+    def _lim_step_buffers(self, draft_index: int | None, workspace: LIMWorkspace) -> dict[str, torch.Tensor]:
+        buffers = self._lim_steps.get(draft_index)
+        if buffers is None:
+            device = self.device
+            requests, tokens = self._lim_request_capacity, self._row_capacity
+            vectors = {
+                name: torch.empty(requests, dtype=torch.int32, device=device)
+                for name in (
+                    "query_ends",
+                    "seq_lens",
+                    "prefix",
+                    "cache",
+                    "state",
+                    "pools",
+                    "resolver_states",
+                    "long_rows",
+                )
+            }
+            # Per-token rows and per-request row masks stay int32: the Triton
+            # translators never load int1, and where() casts on demand.
+            vectors.update(
+                {
+                    name: torch.empty(tokens, dtype=torch.int32, device=device)
+                    for name in ("token_requests", "token_long", "token_visible", "token_prefix")
+                }
+            )
+            buffers = vectors
+            self._lim_steps[draft_index] = buffers
+        return buffers
+
+    def _build_lim_step(
+        self,
+        metadata: AscendHiSparseMetadata,
+        common_attn_metadata,
+        draft_index: int | None,
+        count: int,
+    ) -> LIMStepMetadata | None:
+        """Derive LIM's device vectors for a decode-only batch.
+
+        Mixed batches keep ``None`` and reset the request history so the next
+        decode batch re-fills instead of trusting a stale slot map. Every value
+        LIM or the attention path reads is written into persistent storage so
+        ACL graph replay only refreshes contents.
+        """
+        workspace = self._lim_workspace()
+        if workspace is None:
+            return None
+        layout = workspace.layout
+        runtime = self._lim_context[self.layer_names[0]].hisparse_cache.runtime
+        state_indices = runtime.request_state_indices
+        if state_indices is None or state_indices.numel() > layout.state_rows:
+            raise RuntimeError(
+                "HiSparse fused LIM request state rows do not match the prepared slot map: "
+                f"{state_indices.numel() if state_indices is not None else None} > {layout.state_rows}"
+            )
+        if metadata.num_prefills:
+            workspace.reset()
+            return None
+        tokens = metadata.num_decode_tokens
+        if tokens != metadata.num_input_tokens or metadata.req_id_per_token is None:
+            # Only pure decode batches carry the one-request-per-row layout LIM
+            # and the HiSparse decode attention path assume.
+            workspace.reset()
+            return None
+        if self._lim_arange is None:
+            self._lim_arange = torch.arange(self._row_capacity, dtype=torch.int32, device=self.device)
+        buffers = self._lim_step_buffers(draft_index, workspace)
+        if buffers["token_requests"].shape[0] < tokens or buffers["seq_lens"].shape[0] < count:
+            raise RuntimeError("HiSparse fused LIM step exceeds its prepared metadata buffers")
+        query_ends = metadata.query_start_loc[1 : count + 1]
+        widths = query_ends - metadata.query_start_loc[:count]
+        seq_lens = metadata.seq_lens[:count]
+        prefix, cache, long_rows = lim_ops.lim_request_geometry(seq_lens, widths, layout.cache_limit)
+        pools = lim_ops.lim_pool_entries(state_indices[:count], layout.scratch_row)
+        state = lim_ops.lim_request_states(long_rows, cache, prefix, pools, workspace.last_cache, workspace.last_prefix)
+        requests = metadata.req_id_per_token[:tokens]
+        rows = requests.clamp_min(0).long()
+        offsets = self._lim_arange[:tokens] - metadata.query_start_loc[rows]
+        visible = seq_lens[rows] - (widths[rows] - 1 - offsets)
+        token_long = long_rows[rows] & (requests >= 0)
+        resolver_states = torch.where(long_rows, -1, state_indices[:count])
+        # Row masks are int32 so the Triton translators never load int1.
+        for name, value in (
+            ("query_ends", query_ends),
+            ("seq_lens", seq_lens),
+            ("prefix", prefix),
+            ("cache", cache),
+            ("state", state),
+            ("pools", pools),
+            ("long_rows", long_rows.to(torch.int32)),
+            ("resolver_states", resolver_states),
+        ):
+            buffers[name][:count].copy_(value)
+        for name, value in (
+            ("token_requests", requests),
+            ("token_long", token_long.to(torch.int32)),
+            ("token_visible", visible),
+            ("token_prefix", prefix[rows]),
+        ):
+            buffers[name][:tokens].copy_(value)
+        views = {name: tensor[:count] for name, tensor in buffers.items() if not name.startswith("token_")}
+        views.update({name: tensor[:tokens] for name, tensor in buffers.items() if name.startswith("token_")})
+        return LIMStepMetadata(count=count, tokens=tokens, **views)
 
     def _build(
         self,
@@ -206,6 +335,7 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
                     capacity,
                 )
             )
+        metadata.lim = self._build_lim_step(metadata, common_attn_metadata, draft_index, metadata.num_reqs)
         return metadata
 
 
@@ -252,6 +382,65 @@ class AscendHiSparseImpl(AscendSFAImpl):
             self.vllm_config.compilation_config.max_cudagraph_capture_size or 0,
         )
         self._kv_staging_capacity = (max_rows + 127) // 128 * 128
+        self.use_fused_lim = False
+        self.lim_workspace: LIMWorkspace | None = None
+        self._lim_metadata: AscendHiSparseMetadata | None = None
+        if get_ascend_config().hisparse_fused_lim:
+            self._init_fused_lim(max_rows)
+
+    def _init_fused_lim(self, max_rows: int) -> None:
+        """Bind the leader layer to npu_fused_lightning_indexer_manage.
+
+        LIM fuses the indexer Top-K with the per-request hot-slot map and its
+        miss lists. Only the group leader owns the indexer result that the
+        followers reuse, so only it allocates the slot map; followers keep the
+        regular resolver for their own Hot slab.
+        """
+        if self.index_group_index != 0 or not self.has_indexer or self.skip_topk:
+            return
+        assert self.indexer is not None
+        query_width = max_decode_query_len(self.vllm_config)
+        reason = lim_ops.fused_lim_disable_reason(
+            topk=self.topk,
+            query_width=query_width,
+            n_head=self.indexer.n_head,
+            quantized_indexer=bool(self.indexer.enable_sparse_li_c8),
+            pcp_enabled=self.pcp_enabled,
+        )
+        if reason is not None:
+            raise ValueError(f"hisparse_fused_lim is enabled but unsupported for {self.layer_name}: {reason}")
+        lim_ops.lim_operator()
+        runtime = self.hisparse_cache.runtime
+        state_rows = (
+            runtime.request_state_indices.numel()
+            if runtime.request_state_indices is not None
+            else self.vllm_config.scheduler_config.max_num_seqs
+        )
+        layout = lim_ops.resolve_lim_layout(
+            region_stride=runtime.region_stride,
+            max_model_len=self.vllm_config.model_config.max_model_len,
+            state_rows=state_rows,
+            query_width=query_width,
+            topk=self.topk,
+        )
+        self.lim_workspace = LIMWorkspace(
+            layout,
+            max_rows=max_rows,
+            max_requests=self.vllm_config.scheduler_config.max_num_seqs,
+            device=self.index_group.logical_topk_indices.device,
+        )
+        # Core's worker resets finished requests' history through the group.
+        self.index_group._ascend_lim_workspace = self.lim_workspace
+        self.use_fused_lim = True
+        logger.info_once(
+            "[hisparse] Layer %s uses fused LIM: cache_limit=%d tail=%d source_capacity=%d state_rows=%d",
+            self.layer_name,
+            layout.cache_limit,
+            LIM_TAIL_TOKENS,
+            layout.source_capacity,
+            layout.state_rows,
+            scope="process",
+        )
 
     def _fused_preprocess_type(self):
         # Reuse SFA's supported quantization/weight preparation. The HiSparse
@@ -275,19 +464,21 @@ class AscendHiSparseImpl(AscendSFAImpl):
     def _compose_sfa_kv_cache(self, kv_cache):
         return (kv_cache,)
 
-    def _workspace(self, dtype):
-        key = ("ascend_hisparse_attention", self.topk, self.kv_lora_rank, self.qk_rope_head_dim, dtype)
+    def _workspace(self, dtype, width: int | None = None):
+        # The fused LIM path attends to Top-K plus the tail ring.
+        width = self.topk if width is None else width
+        key = ("ascend_hisparse_attention", width, self.kv_lora_rank, self.qk_rope_head_dim, dtype)
 
         def allocate():
             device = self.index_group.logical_topk_indices.device
-            shape = (_ATTENTION_CHUNK_ROWS, self.topk, 1)
+            shape = (_ATTENTION_CHUNK_ROWS, width, 1)
             return (
                 torch.empty((*shape, self.kv_lora_rank), dtype=dtype, device=device),
                 torch.empty((*shape, self.qk_rope_head_dim), dtype=dtype, device=device),
-                torch.arange(_ATTENTION_CHUNK_ROWS * self.topk // 128, dtype=torch.int32, device=device).view(
-                    _ATTENTION_CHUNK_ROWS, self.topk // 128
+                torch.arange(_ATTENTION_CHUNK_ROWS * width // 128, dtype=torch.int32, device=device).view(
+                    _ATTENTION_CHUNK_ROWS, width // 128
                 ),
-                torch.arange(self.topk, dtype=torch.int32, device=device).view(1, 1, self.topk),
+                torch.arange(width, dtype=torch.int32, device=device).view(1, 1, width),
                 torch.arange(1, _ATTENTION_CHUNK_ROWS + 1, dtype=torch.int32, device=device),
             )
 
@@ -430,7 +621,34 @@ class AscendHiSparseImpl(AscendSFAImpl):
         self.index_group.prepare_for_batch(self.index_group_index, attn_metadata)
         if self.index_group_index == 0:
             prepare_pcp_query_states(self.hisparse_cache, attn_metadata)
-        return super().forward(layer_name, hidden_states, kv_cache, attn_metadata, output)
+        self._lim_metadata = cast(AscendHiSparseMetadata, attn_metadata) if self.use_fused_lim else None
+        try:
+            return super().forward(layer_name, hidden_states, kv_cache, attn_metadata, output)
+        finally:
+            self._lim_metadata = None
+
+    def _prepare_indexer_metadata(self, indexer_metadata, attn_metadata) -> None:
+        """Route the indexer Top-K through LIM for decode-only fused steps."""
+        if not self.use_fused_lim:
+            return
+        metadata = self._lim_metadata
+        step = metadata.lim if metadata is not None else None
+        indexer_metadata.topk_selector = self._lim_select if step is not None else None
+
+    def _lim_select(self, query, weights, indexer, indexer_metadata, query_scale=None):
+        metadata = self._lim_metadata
+        assert metadata is not None and metadata.lim is not None
+        workspace = self.lim_workspace
+        assert workspace is not None
+        index_cache = indexer.k_cache.kv_cache[INDEXER_K_CACHE_SLOT].view(-1, LIM_CACHE_BLOCK_SIZE, 1, 128)
+        return lim_ops.run_lim(
+            workspace,
+            weights=weights,
+            query=query,
+            index_cache=index_cache,
+            index_block_table=indexer_metadata.block_table,
+            step=metadata.lim,
+        )
 
     def exec_kv(self, kv_no_split, cos, sin, kv_cache, slots, attn_metadata, *, defer_wait=False):
         if not self.pcp_enabled or not needs_pcp_kv_gather(attn_metadata, self.is_pcp_decode_sharded):
@@ -592,7 +810,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
             )
         from vllm_ascend.hisparse.cache_ops import pack_attention_rows
 
-        latent, rope, block_table, indices, query_ends = self._workspace(query.dtype)
+        latent, rope, block_table, indices, query_ends = self._workspace(query.dtype, physical_topk.shape[-1])
         positions = indices.view(1, -1).to(torch.float32)
         outputs = []
         for start in range(0, query.shape[0], _ATTENTION_CHUNK_ROWS):
@@ -633,6 +851,138 @@ class AscendHiSparseImpl(AscendSFAImpl):
             result = result.masked_fill((valid_lengths == 0)[:, None, None], 0)
             outputs.append(result)
         return torch.cat(outputs, dim=0) if len(outputs) > 1 else outputs[0]
+
+    def _execute_sparse_flash_attention_process(
+        self,
+        ql_nope,
+        q_pe,
+        kv_cache,
+        topk_indices,
+        attn_metadata,
+        actual_seq_lengths_query,
+        actual_seq_lengths_key,
+        block_table=None,
+    ):
+        metadata = cast(AscendHiSparseMetadata, attn_metadata)
+        if self.use_fused_lim and metadata.lim is not None:
+            return self._execute_lim_attention_process(ql_nope, q_pe, topk_indices, metadata)
+        return super()._execute_sparse_flash_attention_process(
+            ql_nope,
+            q_pe,
+            kv_cache,
+            topk_indices,
+            attn_metadata,
+            actual_seq_lengths_query,
+            actual_seq_lengths_key,
+            block_table,
+        )
+
+    def _execute_lim_attention_process(self, ql_nope, q_pe, topk_indices, metadata):
+        """Consume LIM's outputs for one decode step.
+
+        Long rows: LIM already resolved residency, so its per-route misses and
+        the tail ring are gathered Host -> Hot directly. Short rows keep the
+        regular resolver, which skips the long rows through a masked copy of
+        the request state rows. Both results merge into one physical selection
+        of Top-K + tail rows per query.
+        """
+        step = metadata.lim
+        workspace = self.lim_workspace
+        cache = self.hisparse_cache
+        runtime = cache.runtime
+        ops = runtime.cache_ops
+        assert step is not None and workspace is not None
+        tokens, count = step.tokens, step.count
+        assert cache.source_block_table is not None and metadata.req_id_per_token is not None
+        assert metadata.query_start_loc is not None
+        logical = topk_indices.squeeze(1) if topk_indices.ndim == 3 else topk_indices
+        if logical.shape != (tokens, LIM_TOPK):
+            raise RuntimeError(f"HiSparse fused LIM selection must be [T, {LIM_TOPK}], got {tuple(logical.shape)}")
+        self.index_group.set_logical_topk_ready(self.index_group_index)
+        # LIM wrote logical slots; translate them on the compute stream so the
+        # copy stream depends on a single point of the compute stream.
+        cache_ops.map_lim_topk_rows(
+            workspace,
+            topk_dst=workspace.topk_dst[:tokens, 0],
+            topk_src=workspace.topk_src[:tokens, 0],
+            request_rows=step.token_requests,
+            long_rows=step.long_rows,
+            visible=step.token_visible,
+            prefix=step.token_prefix,
+            hot_block_table=runtime.hot_block_table,
+            source_block_table=cache.source_block_table,
+            block_size=metadata.block_size,
+            rows=tokens,
+        )
+        cache_ops.map_lim_fill_rows(
+            workspace,
+            miss_src=workspace.miss_src[:count],
+            miss_dst=workspace.miss_dst[:count],
+            hot_block_table=runtime.hot_block_table,
+            source_block_table=cache.source_block_table,
+            block_size=metadata.block_size,
+            count=count,
+        )
+        cache_ops.build_lim_tail_plan(
+            workspace,
+            long_rows=step.long_rows,
+            prefix=step.prefix,
+            seq_lens=step.seq_lens,
+            hot_block_table=runtime.hot_block_table,
+            source_block_table=cache.source_block_table,
+            block_size=metadata.block_size,
+            count=count,
+        )
+        group = self.index_group
+        group.copy_stream.wait_stream(current_stream())
+        with group.copy_stream:
+            ops.hisparse_gather_compact(
+                runtime.host_cache,
+                runtime.hot.cache,
+                workspace.src_physical[:tokens],
+                workspace.dst_physical[:tokens],
+                workspace.topk_misses[:tokens],
+            )
+            ops.hisparse_gather_compact(
+                runtime.host_cache,
+                runtime.hot.cache,
+                workspace.fill_src[:count],
+                workspace.fill_dst[:count],
+                workspace.miss_counts[:count],
+            )
+            ops.hisparse_gather_compact(
+                runtime.host_cache,
+                runtime.hot.cache,
+                workspace.tail_src[:count],
+                workspace.tail_dst[:count],
+                workspace.tail_counts[:count],
+            )
+        # Short rows only: the masked state table hides long rows from the
+        # resolver so it never touches LIM's slot map or LRU entries.
+        saved_states = runtime.request_state_indices
+        runtime.request_state_indices = step.resolver_states
+        try:
+            resolved = cache.swap_in(
+                metadata.req_id_per_token[:tokens],
+                block_table=cache.source_block_table,
+                logical_topk_indices=logical,
+                block_size=metadata.block_size,
+                num_valid_rows=metadata.query_start_loc[-1:],
+            )
+        finally:
+            runtime.request_state_indices = saved_states
+        long_tokens = step.token_long[:, None] != 0
+        workspace.physical[:tokens, :LIM_TOPK].copy_(
+            torch.where(long_tokens, workspace.dst_physical[:tokens], resolved)
+        )
+        workspace.physical[:tokens, LIM_TOPK:].copy_(torch.where(long_tokens, workspace.tail_physical[:tokens], -1))
+        return self._attention_physical(
+            ql_nope[:tokens],
+            q_pe[:tokens] if q_pe is not None else None,
+            self.index_group.physical_kv_cache(self.index_group_index),
+            workspace.physical[:tokens],
+            indices_are_mapped=ops.attention_capacity > 0,
+        )
 
     def _try_c8_resident_prefill(self, query, query_rope, logical_topk, metadata, query_ends, key_lengths):
         num_decodes = metadata.num_decodes

@@ -15,12 +15,16 @@ from vllm.triton_utils import triton
 
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.hisparse.host_pool import MappedHostTensor
+from vllm_ascend.hisparse.lim_ops import LIM_TAIL_TOKENS, LIM_TOPK, LIMWorkspace
 from vllm_ascend.ops.triton.hisparse import (
     gather_resident_rows_kernel,
     gather_rows_kernel,
     invalidate_kernel,
     invalidate_written_slots_batched,
     invalidate_written_slots_sorted,
+    lim_map_request_rows_kernel,
+    lim_map_topk_rows_kernel,
+    lim_tail_plan_kernel,
     pack_attention_rows_kernel,
     pack_written_slot_keys,
     scatter_packed_kv_kernel,
@@ -491,6 +495,162 @@ def gather_resident_rows(source: torch.Tensor, destination: torch.Tensor, row_id
         ROW_BYTES=row_bytes,
         BLOCK_ROWS=block_rows,
         BLOCK_BYTES=block_bytes,
+        multibuffer=False,
+    )
+
+
+_LIM_MAP_CHUNK = 512
+
+
+def _check_lim_tables(hot_block_table, source_block_table, device, block_size):
+    """Validate the HiSparse block tables the LIM translators read."""
+    if block_size <= 0:
+        raise ValueError("HiSparse fused LIM requires a positive hot block size")
+    for name, table in (("hot_block_table", hot_block_table), ("source_block_table", source_block_table)):
+        _check_tensor(table, name, device, (torch.int32, torch.int64), ndim=2, contiguous=False)
+        if table.size(0) == 0 or table.size(1) == 0 or table.stride(1) != 1:
+            raise ValueError(f"HiSparse fused LIM requires nonempty {name} with contiguous columns")
+
+
+def map_lim_topk_rows(
+    workspace: LIMWorkspace,
+    *,
+    topk_dst: torch.Tensor,
+    topk_src: torch.Tensor,
+    request_rows: torch.Tensor,
+    long_rows: torch.Tensor,
+    visible: torch.Tensor,
+    prefix: torch.Tensor,
+    hot_block_table: torch.Tensor,
+    source_block_table: torch.Tensor,
+    block_size: int,
+    rows: int,
+) -> None:
+    """Map LIM's per-route outputs into Hot-slab/Host-pool physical rows.
+
+    ``topk_dst``/``topk_src`` are ``[rows, LIM_TOPK]`` logical values written by
+    LIM; the workspace receives ``src_physical``/``dst_physical`` for the
+    steady-state gather and ``tail_physical`` for the attention tail ring.
+    """
+    device = workspace.dst_physical.device
+    _check_tensor(topk_dst, "topk_dst", device, (torch.int32,), shape=(rows, LIM_TOPK))
+    _check_tensor(topk_src, "topk_src", device, (torch.int32,), shape=(rows, LIM_TOPK))
+    _check_tensor(request_rows, "request_rows", device, (torch.int32,), shape=(rows,))
+    _check_tensor(visible, "visible", device, (torch.int32,), shape=(rows,))
+    _check_tensor(prefix, "prefix", device, (torch.int32,), shape=(rows,))
+    _check_tensor(long_rows, "long_rows", device, (torch.int32,), contiguous=False)
+    _check_lim_tables(hot_block_table, source_block_table, device, block_size)
+    if rows == 0:
+        return
+    if workspace.dst_physical.shape[0] < rows:
+        raise ValueError("HiSparse fused LIM Top-K rows exceed the prepared workspace")
+    lim_map_topk_rows_kernel[(rows,)](
+        topk_dst,
+        topk_src,
+        request_rows,
+        long_rows,
+        visible,
+        prefix,
+        hot_block_table,
+        source_block_table,
+        workspace.dst_physical,
+        workspace.src_physical,
+        workspace.tail_physical,
+        rows,
+        TOP_K=LIM_TOPK,
+        TAIL=LIM_TAIL_TOKENS,
+        CACHE_LIMIT=workspace.layout.cache_limit,
+        CHUNK=_LIM_MAP_CHUNK,
+        HOT_BLOCKS=hot_block_table.size(1),
+        SOURCE_BLOCKS=source_block_table.size(1),
+        HOT_STRIDE=hot_block_table.stride(0),
+        SOURCE_STRIDE=source_block_table.stride(0),
+        BLOCK_SIZE=block_size,
+        multibuffer=False,
+    )
+
+
+def map_lim_fill_rows(
+    workspace: LIMWorkspace,
+    *,
+    miss_src: torch.Tensor,
+    miss_dst: torch.Tensor,
+    hot_block_table: torch.Tensor,
+    source_block_table: torch.Tensor,
+    block_size: int,
+    count: int,
+) -> None:
+    """Map LIM's request-level first-fill lists into physical rows."""
+    device = workspace.fill_src.device
+    _check_tensor(miss_src, "miss_src", device, (torch.int32,), shape=(count, miss_src.shape[1]))
+    _check_tensor(miss_dst, "miss_dst", device, (torch.int32,), shape=(count, miss_src.shape[1]))
+    _check_lim_tables(hot_block_table, source_block_table, device, block_size)
+    if count == 0:
+        return
+    if workspace.fill_src.shape[0] < count:
+        raise ValueError("HiSparse fused LIM requests exceed the prepared workspace")
+    width = workspace.fill_src.shape[1]
+    if miss_src.shape[1] < width:
+        raise ValueError("HiSparse fused LIM first-fill lists are narrower than the cache budget")
+    lim_map_request_rows_kernel[(count,)](
+        miss_dst,
+        miss_src,
+        hot_block_table,
+        source_block_table,
+        workspace.fill_dst,
+        workspace.fill_src,
+        count,
+        WIDTH=width,
+        IN_STRIDE=miss_src.stride(0),
+        OUT_STRIDE=width,
+        CHUNK=_LIM_MAP_CHUNK,
+        HOT_BLOCKS=hot_block_table.size(1),
+        SOURCE_BLOCKS=source_block_table.size(1),
+        HOT_STRIDE=hot_block_table.stride(0),
+        SOURCE_STRIDE=source_block_table.stride(0),
+        BLOCK_SIZE=block_size,
+        multibuffer=False,
+    )
+
+
+def build_lim_tail_plan(
+    workspace: LIMWorkspace,
+    *,
+    long_rows: torch.Tensor,
+    prefix: torch.Tensor,
+    seq_lens: torch.Tensor,
+    hot_block_table: torch.Tensor,
+    source_block_table: torch.Tensor,
+    block_size: int,
+    count: int,
+) -> None:
+    """Build the request-level Host -> Hot plan for the tail ring of long rows."""
+    device = workspace.tail_counts.device
+    _check_tensor(long_rows, "long_rows", device, (torch.int32,), shape=(count,), contiguous=False)
+    _check_tensor(prefix, "prefix", device, (torch.int32,), shape=(count,))
+    _check_tensor(seq_lens, "seq_lens", device, (torch.int32,), shape=(count,))
+    _check_lim_tables(hot_block_table, source_block_table, device, block_size)
+    if count == 0:
+        return
+    if workspace.tail_counts.shape[0] < count:
+        raise ValueError("HiSparse fused LIM requests exceed the prepared workspace")
+    lim_tail_plan_kernel[(count,)](
+        long_rows,
+        prefix,
+        seq_lens,
+        hot_block_table,
+        source_block_table,
+        workspace.tail_src,
+        workspace.tail_dst,
+        workspace.tail_counts,
+        count,
+        TAIL=LIM_TAIL_TOKENS,
+        CACHE_LIMIT=workspace.layout.cache_limit,
+        HOT_BLOCKS=hot_block_table.size(1),
+        SOURCE_BLOCKS=source_block_table.size(1),
+        HOT_STRIDE=hot_block_table.stride(0),
+        SOURCE_STRIDE=source_block_table.stride(0),
+        BLOCK_SIZE=block_size,
         multibuffer=False,
     )
 

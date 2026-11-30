@@ -7,6 +7,7 @@ from __future__ import annotations
 import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse import worker as _core
 
+from vllm_ascend.hisparse import lim_ops
 from vllm_ascend.hisparse.backend import initialize_worker_dma
 from vllm_ascend.hisparse.host_pool import AscendHiSparseOffloadManager, uses_memfabric_pd
 
@@ -57,9 +58,15 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
             super()._restore_pages(transfers)
 
     def invalidate_blocks(self, block_ids, request_state_indices):
+        # Finished requests must re-fill their LIM slot map on the next use.
+        lim_ops.reset_lim_workspaces(self.leader_runtimes, request_state_indices)
         owner = getattr(self, "_ascend_recycled_invalidator", None)
         if owner is None or not owner.try_call(self, block_ids, request_state_indices):
             return super().invalidate_blocks(block_ids, request_state_indices)
+
+    def reset_hot_state(self) -> None:
+        super().reset_hot_state()
+        lim_ops.reset_lim_workspaces(self.leader_runtimes, None)
 
     def _finish_previous_step(self) -> None:
         super()._finish_previous_step()
