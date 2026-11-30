@@ -105,6 +105,7 @@ docs/_build/
 # PyBuilder
 .pybuilder/
 target/
+!tests/e2e/pull_request/two_card/rlhf/weight_transfer/hccl/target/
 
 # Jupyter Notebook
 .ipynb_checkpoints
