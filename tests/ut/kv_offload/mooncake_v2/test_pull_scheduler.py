@@ -28,6 +28,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_scheduler import (
     MooncakeSchedulerRecvingThread,
     MooncakeSchedulerSendingThread,
 )
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import truncate_request_for_prefill
 
 from .helpers import (
     make_blocks,
@@ -589,8 +590,6 @@ def test_base_scheduler_detects_state_and_compressed_prefill_truncation() -> Non
 
 
 def test_truncate_request_for_prefill_is_idempotent_for_token_ids() -> None:
-    scheduler = MooncakeBaseConnectorScheduler.__new__(MooncakeBaseConnectorScheduler)
-    scheduler.need_truncate = True
     request = make_request(
         prompt_token_ids=[1, 2, 3],
         num_prompt_tokens=3,
@@ -600,8 +599,8 @@ def test_truncate_request_for_prefill_is_idempotent_for_token_ids() -> None:
     )
 
     request.block_hashes = ["full-prompt-hash"]
-    scheduler._truncate_request_for_prefill(request)
-    scheduler._truncate_request_for_prefill(request)
+    truncate_request_for_prefill(request)
+    truncate_request_for_prefill(request)
 
     assert request.prompt_token_ids == [1, 2]
     assert request._all_token_ids == [1, 2]
@@ -612,8 +611,6 @@ def test_truncate_request_for_prefill_is_idempotent_for_token_ids() -> None:
 
 
 def test_truncate_request_for_prefill_supports_prompt_embeddings() -> None:
-    scheduler = MooncakeBaseConnectorScheduler.__new__(MooncakeBaseConnectorScheduler)
-    scheduler.need_truncate = True
     prompt_embeds = torch.arange(12).reshape(3, 4)
     request = make_request(
         prompt_token_ids=None,
@@ -623,7 +620,7 @@ def test_truncate_request_for_prefill_supports_prompt_embeddings() -> None:
         kv_transfer_params={},
     )
 
-    scheduler._truncate_request_for_prefill(request)
+    truncate_request_for_prefill(request)
 
     assert torch.equal(request.prompt_embeds, prompt_embeds[:2])
     assert request.num_prompt_tokens == 2
