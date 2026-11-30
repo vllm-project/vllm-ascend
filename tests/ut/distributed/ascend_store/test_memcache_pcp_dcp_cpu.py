@@ -18,6 +18,7 @@ from copy import copy
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, ClassVar
 from unittest.mock import Mock, patch
 
 import numpy as np
@@ -64,16 +65,21 @@ def _load_production():
         body = tree.body
         if class_name is not None:
             body = next(node.body for node in body if isinstance(node, ast.ClassDef) and node.name == class_name)
-        nodes = [node for node in body if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in names]
+        nodes: list[ast.stmt] = [
+            node for node in body if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in names
+        ]
         if class_name == "MemcacheBackend":
-            nodes = [ast.ClassDef(name=class_name, bases=[], keywords=[], body=nodes, decorator_list=[])]
+            wrapper = ast.parse(f"class {class_name}: pass").body[0]
+            assert isinstance(wrapper, ast.ClassDef)
+            wrapper.body = nodes
+            nodes = [wrapper]
         code = "from __future__ import annotations\n" + ast.unparse(ast.Module(body=nodes, type_ignores=[]))
         exec(compile(code, str(_STORE / path), "exec"), namespace)
 
     load("metadata.py", {"get_sharded_mamba_group_ids", "infer_group_block_sizes"})
     load("backend/memcache_backend.py", {"make_full_key"})
     tree = ast.parse((_STORE / "backend/memcache_backend.py").read_text(encoding="utf-8"))
-    constants = [
+    constants: list[ast.stmt] = [
         node
         for node in tree.body
         if isinstance(node, ast.Assign)
@@ -118,6 +124,8 @@ def _load_production():
 
 
 class TestMemcachePCPDCP(unittest.TestCase):
+    production: ClassVar[dict[str, Any]]
+
     @classmethod
     def setUpClass(cls):
         cls.production = _load_production()
@@ -165,11 +173,11 @@ class TestMemcachePCPDCP(unittest.TestCase):
         keys = self.bind(mamba=False)
         guard = 16
         shard_bytes = 40
-        pool = {}
+        pool: dict[str, np.ndarray] = {}
         sources = []
         for stage in range(4):
             for rank in range(8):
-                source = np.arange(shard_bytes, dtype=np.uint8) + stage * 8 + rank
+                source: np.ndarray = np.arange(shard_bytes, dtype=np.uint8) + stage * 8 + rank
                 database = SimpleNamespace(
                     group_block_len={0: [32, 8]},
                     group_kv_caches_base_addr={0: [source.ctypes.data, source.ctypes.data + 32]},
@@ -310,9 +318,9 @@ class TestMemcachePCPDCP(unittest.TestCase):
                 tokens = 1536 * dcp
                 span = self.production["infer_group_block_sizes"](1536, [group], dcp_size=dcp)[0]
                 column = tokens // span - 1
-                source = np.arange(1, 9, dtype=np.int32) * 1536
-                target = np.full(8, -1, dtype=np.int32)
-                wire = np.zeros(1, dtype=np.int32)
+                source: np.ndarray = np.arange(1, 9, dtype=np.int32) * 1536
+                target: np.ndarray = np.full(8, -1, dtype=np.int32)
+                wire: np.ndarray = np.zeros(1, dtype=np.int32)
                 for array, direction in ((source, 0), (target, 1)):
                     database = SimpleNamespace(
                         group_block_len={0: [4]},
