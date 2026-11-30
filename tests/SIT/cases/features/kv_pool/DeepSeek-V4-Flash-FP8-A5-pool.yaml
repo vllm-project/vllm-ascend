@@ -1,0 +1,147 @@
+test_cases:
+
+  # No KV pool
+  - name: DeepSeek-V4-Flash-FP8-A5-no-pool-128k
+    model: deepseek-ai/DeepSeek-V4-Flash-0731
+    envs: &shared_envs
+      VLLM_USE_V2_MODEL_RUNNER: '1'
+      PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
+      PYTHONHASHSEED: '0'
+      SERVER_PORT: DEFAULT_PORT
+      OMP_PROC_BIND: 'false'
+      OMP_NUM_THREADS: '10'
+      HCCL_BUFFSIZE: '1024'
+      ASCEND_RT_VISIBLE_DEVICES: 0,1,2,3,4,5,6,7
+      TASK_QUEUE_ENABLE: '1'
+      HCCL_OP_EXPANSION_MODE: CCU_SCHED
+      VLLM_USE_FASTOKENS: '1'
+    server_cmd: &shared_server_args
+      - --host
+      - 0.0.0.0
+      - --port
+      - $SERVER_PORT
+      - --tensor-parallel-size
+      - '1'
+      - --data-parallel-size
+      - '8'
+      - --enable-expert-parallel
+      - --seed
+      - '1024'
+      - --max-model-len
+      - '141312'
+      - --max-num-seqs
+      - '32'
+      - --gpu-memory-utilization
+      - '0.9'
+      - --trust-remote-code
+      - --enable-auto-tool-choice
+      - --compilation-config
+      - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+      - --prefill-context-parallel-size
+      - '1'
+      - --enable-chunked-prefill
+      - --max-num-batched-tokens
+      - '16384'
+      - --block-size
+      - '32'
+      - --safetensors-load-strategy
+      - prefetch
+      - --tokenizer-mode
+      - deepseek_v4
+      - --tool-call-parser
+      - deepseek_v4
+      - --reasoning-parser
+      - deepseek_v4
+      - --kv-cache-dtype
+      - fp8
+      - --attention-config.indexer_kv_dtype
+      - fp8
+      - --no-disable-hybrid-kv-cache-manager
+      - --speculative-config
+      - '{"num_speculative_tokens":5,"method":"dspark"}'
+      - --additional-config
+      - '{"enable_cpu_binding":true,"multistream_overlap_shared_expert":true,"enable_shared_expert_dp":true}'
+    server_cmd_extra:
+      - --enable-prefix-caching
+    test_content: [ ]
+    benchmarks: &shared_benchmarks
+      warmup_128k:
+        case_type: performance
+        dataset_path: vllm-ascend/GSM8K_prefix90_in131072_Qwen3_6_27B_w8a8c8_mxfp8
+        request_conf: vllm_api_stream_chat
+        dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
+        num_prompts: 8
+        max_out_len: 1
+        batch_size: 8
+        request_rate: 0
+        temperature: 0
+        ignore_eos: true
+        baseline: 0
+        threshold: 0.95
+      repeat_128k:
+        case_type: performance
+        dataset_path: vllm-ascend/GSM8K_prefix90_in131072_Qwen3_6_27B_w8a8c8_mxfp8
+        request_conf: vllm_api_stream_chat
+        dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
+        num_prompts: 128
+        max_out_len: 1
+        batch_size: 32
+        request_rate: 0
+        temperature: 0
+        ignore_eos: true
+        baseline: 0
+        threshold: 0.95
+
+  # Mooncake KV pool
+  - name: DeepSeek-V4-Flash-FP8-A5-mooncake-128k
+    model: deepseek-ai/DeepSeek-V4-Flash-0731
+    envs: *shared_envs
+    server_cmd: *shared_server_args
+    server_cmd_extra:
+      - --no-enable-prefix-caching
+      - --kv-transfer-config
+      - '{"kv_connector": "AscendStoreConnector", "kv_role": "kv_both", "kv_load_failure_policy":
+      "fail", "kv_connector_extra_config": {"backend": "mooncake", "lookup_rpc_port":
+      "0", "use_layerwise": false}}'
+    kv_pool:
+      type: mooncake
+      master_port: 50088
+      metrics_port: 50089
+      config:
+        metadata_server: P2PHANDSHAKE
+        protocol: ascend
+        device_name: ''
+        global_segment_size: 10GB
+        local_buffer_size: 1GB
+        preferred_segment: false
+        prefer_alloc_in_same_node: true
+        enable_ssd_offload: false
+    test_content: [ ]
+    benchmarks: *shared_benchmarks
+
+  # Memcache KV pool
+  - name: DeepSeek-V4-Flash-FP8-A5-memcache-128k
+    model: deepseek-ai/DeepSeek-V4-Flash-0731
+    envs: *shared_envs
+    server_cmd: *shared_server_args
+    server_cmd_extra:
+      - --no-enable-prefix-caching
+      - --kv-transfer-config
+      - '{"kv_connector": "AscendStoreConnector", "kv_role": "kv_both", "kv_load_failure_policy":
+      "fail", "kv_connector_extra_config": {"backend": "memcache", "lookup_rpc_port":
+      "0", "use_layerwise": true}}'
+    kv_pool:
+      type: memcache
+      meta_service_port: 5000
+      config_store_port: 6000
+      config:
+        meta:
+          ock.mmc.log_level: info
+        local:
+          ock.mmc.log_level: info
+          ock.mmc.local_service.world_size: 256
+          ock.mmc.local_service.protocol: device_urma
+          ock.mmc.local_service.dram.size: 10GB
+          ock.mmc.local_service.max.dram.size: 10GB
+    test_content: [ ]
+    benchmarks: *shared_benchmarks
