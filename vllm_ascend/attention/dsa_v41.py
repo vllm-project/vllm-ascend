@@ -19,6 +19,8 @@ from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+from vllm.triton_utils import HAS_TRITON
+from vllm.utils.math_utils import next_power_of_2
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -30,7 +32,12 @@ from vllm.v1.attention.backend import (
 from vllm.v1.kv_cache_interface import AttentionSpec, CircularBufferSpec
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.attention.dsa_v1 import AscendDSABackend, build_dspark_swa_indices, dsv4_dsa_overlap_stream
+from vllm_ascend.attention.dsa_v1 import (
+    AscendDSABackend,
+    _aligned_dspark_index_width,
+    build_dspark_swa_indices,
+    dsv4_dsa_overlap_stream,
+)
 from vllm_ascend.attention.utils import (
     KVCacheRuntimeShapes,
     maybe_save_kv_layer_to_connector,
@@ -241,6 +248,7 @@ class AscendDSAV41Metadata(AttentionMetadata):
     c2_source_sin: torch.Tensor | None = None
     c2_metadata_group_id: int | None = None
     global_metadata: "AscendDSAV41Metadata | None" = None
+    draft_input_slots: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -921,6 +929,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         self._flat_slot_mapping = torch.full((max_tokens,), -1, dtype=torch.int64, device=device)
         self._seq_lens = torch.zeros(max_reqs, dtype=torch.int32, device=device)
         self._max_tokens = max_tokens
+        self._draft_swa_query_width: int | None = None
         self._dspark_swa_indices = None
         self._dspark_swa_lengths = None
         self._cache_seq_lens = torch.zeros(max_reqs, dtype=torch.int32, device=device)
@@ -976,16 +985,99 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
     ) -> AttentionCGSupport:
         return AttentionCGSupport.UNIFORM_BATCH
 
+    def _resolve_draft_swa_index_width(self, query_width: int | None = None) -> int:
+        if query_width is None:
+            query_width = getattr(self, "_draft_swa_query_width", None)
+        if query_width is None:
+            spec_config = getattr(self.vllm_config, "speculative_config", None)
+            query_width = int(getattr(spec_config, "num_speculative_tokens", 1)) + 1
+        return _aligned_dspark_index_width(self._window_size, query_width)
+
+    def _dspark_swa_buffer_fits_int32(self, query_width: int | None = None) -> bool:
+        width = self._resolve_draft_swa_index_width(query_width)
+        block_cols = next_power_of_2(width)
+        return (max(self._max_tokens, 1) - 1) * width + block_cols <= (1 << 31)
+
+    def bind_draft_swa(self, *, causal: bool, query_width: int | None = None) -> None:
+        self._draft_swa_query_width = query_width
+        parallel = self.vllm_config.parallel_config
+        self.supports_draft_decode_metadata_update = (
+            not causal
+            and self._cache_kind == "swa"
+            and HAS_TRITON
+            and self.device.type == "npu"
+            and getattr(self, "_build_query_metadata", True)
+            and getattr(getattr(self, "kv_cache_spec", None), "num_kv_heads", 1) == 1
+            and not self._uses_a5_packed_cache
+            and parallel.prefill_context_parallel_size == 1
+            and parallel.decode_context_parallel_size == 1
+            and self._dspark_swa_buffer_fits_int32(query_width)
+        )
+
+    def _can_bind_persistent_capture_buffers(self, common_attn_metadata) -> bool:
+        positions = getattr(common_attn_metadata, "positions", None)
+        seq_lens = getattr(common_attn_metadata, "seq_lens", None)
+        slot_mapping = getattr(common_attn_metadata, "slot_mapping", None)
+        query_width = getattr(common_attn_metadata, "max_query_len", None) or getattr(
+            self, "_draft_swa_query_width", None
+        )
+        return (
+            positions is not None
+            and positions.device == self.device
+            and seq_lens is not None
+            and seq_lens.device == self.device
+            and slot_mapping is not None
+            and slot_mapping.device == self.device
+            and self._dspark_swa_buffer_fits_int32(query_width)
+        )
+
     def build_for_cudagraph_capture(
         self,
         common_attn_metadata,
         **kwargs,
     ) -> AscendDSAV41Metadata:
-        return self.build(
+        # Fail closed before buffer allocation or fast-path routing if
+        # persistent capture positions or int32 bounds are unavailable.
+        if self.supports_draft_decode_metadata_update and not self._can_bind_persistent_capture_buffers(
+            common_attn_metadata
+        ):
+            self.supports_draft_decode_metadata_update = False
+        req = self.build(
             common_prefix_len=0,
             common_attn_metadata=common_attn_metadata,
             **kwargs,
         )
+        if self.supports_draft_decode_metadata_update:
+            # The speculator rewrites these persistent input views before each replay.
+            req.seq_lens = req.cache_seq_lens = common_attn_metadata.seq_lens[: req.num_reqs]
+            req.draft_input_slots = common_attn_metadata.slot_mapping[: req.num_input_tokens]
+            req.positions = common_attn_metadata.positions[: req.num_input_tokens]
+        return req
+
+    def update_draft_decode_metadata(self, req: AscendDSAV41Metadata) -> None:
+        if not self.supports_draft_decode_metadata_update:
+            return
+        from vllm_ascend.ops.triton.packed_cache_slot_mapping import build_packed_cache_slot_mapping
+
+        assert req.draft_input_slots is not None and req.positions is not None
+        assert req.flat_slot_mapping is not None and req.smla_metadata is not None
+        # 4 logical refresh stages (note: get_cos_and_sin_dsa may emit 2 gather ops).
+        build_packed_cache_slot_mapping(
+            req.draft_input_slots,
+            req.positions,
+            req.query_start_loc,
+            req.num_input_tokens,
+            req.num_reqs,
+            req.num_input_tokens,
+            req.storage_block_size,
+            1,
+            coordinates_output=req.slot_mapping,
+            flat_output=req.flat_slot_mapping,
+        )
+        if req.ori_sparse_indices is not None:
+            self._dspark_query_indices(req)
+        get_cos_and_sin_dsa(req.positions, use_cache=True, layer_names=self.layer_names)
+        self._write_standard_smla_metadata(req, req.smla_metadata, req.max_seq_len)
 
     def build_for_drafting(self, common_attn_metadata, draft_index, **kwargs):
         # DSpark issues one eager block per step. Group-local tables and slots
@@ -1266,6 +1358,88 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                 self.common_v41_batch_metadata["rope"] = rope
             req.cos, req.sin = rope
 
+    def _write_standard_smla_metadata(
+        self,
+        req: AscendDSAV41Metadata,
+        out: torch.Tensor,
+        max_ori_seq_len: int,
+        num_query_heads: int | None = None,
+    ) -> None:
+        """Fill the same native attention tiling for eager builds and captured draft refreshes."""
+        if req.num_actual_tokens == 0:
+            out.zero_()
+            return
+        text_config = self.vllm_config.model_config.hf_text_config
+        if num_query_heads is None:
+            num_query_heads = int(_config_value(text_config, "num_attention_heads")) // (
+                self.vllm_config.parallel_config.tensor_parallel_size
+            )
+        ratio = 0 if req.cache_kind == "swa" else req.compress_ratio
+        has_compressed = ratio in (1, 2)
+        value = torch.ops._C_ascend.npu_sparse_flash_mla_metadata(
+            num_query_heads,
+            1,
+            int(_config_value(text_config, "head_dim")),
+            cu_seqlens_q=req.query_start_loc.int(),
+            seqused_ori_kv=req.replay_seq_lens if req.replay_seq_lens is not None else req.seq_lens,
+            seqused_cmp_kv=req.cache_seq_lens if has_compressed else None,
+            cmp_residual_kv=req.cmp_residual,
+            batch_size=req.num_reqs,
+            max_seqlen_q=req.max_query_len,
+            max_seqlen_ori_kv=max_ori_seq_len,
+            max_seqlen_cmp_kv=(req.max_cache_seq_len if has_compressed else 0),
+            ori_topk=req.ori_sparse_indices.shape[-1] if req.ori_sparse_indices is not None else 0,
+            ori_topk_length=req.ori_topk_length,
+            cmp_topk=int(_config_value(text_config, "index_topk")) if has_compressed else 0,
+            cmp_ratio=ratio,
+            ori_mask_mode=req.ori_mask_mode,
+            cmp_mask_mode=3 if has_compressed else 0,
+            ori_win_left=req.ori_win_left,
+            ori_win_right=req.ori_win_right,
+            layout_q="TND",
+            layout_kv="PA_BBND",
+            has_ori_kv=True,
+            has_cmp_kv=has_compressed,
+        )
+        out.copy_(value)
+
+    def _dspark_query_indices(self, req: AscendDSAV41Metadata) -> tuple[torch.Tensor, torch.Tensor]:
+        query_width = getattr(self, "_draft_swa_query_width", None)
+        if query_width is None:
+            spec_config = getattr(self.vllm_config, "speculative_config", None)
+            num_spec = int(getattr(spec_config, "num_speculative_tokens", 1))
+            query_width = max(req.max_query_len, num_spec + 1)
+        if self._dspark_swa_indices is None:
+            if not self._dspark_swa_buffer_fits_int32(query_width):
+                return build_dspark_swa_indices(
+                    req.block_table,
+                    query_width,
+                    self._window_size,
+                    req.storage_block_size,
+                    req.query_start_loc,
+                    req.seq_lens,
+                    req.num_actual_tokens,
+                    use_logical_indices=True,
+                )
+            width = self._resolve_draft_swa_index_width(query_width)
+            self._dspark_swa_indices = torch.empty((self._max_tokens, 1, width), dtype=torch.int32, device=self.device)
+            self._dspark_swa_lengths = self._dspark_swa_indices.new_empty((self._max_tokens, 1))
+        assert self._dspark_swa_lengths is not None
+        n = req.num_actual_tokens
+        return build_dspark_swa_indices(
+            req.block_table,
+            req.max_query_len,
+            self._window_size,
+            req.storage_block_size,
+            req.query_start_loc,
+            req.seq_lens,
+            n,
+            index_width=self._dspark_swa_indices.shape[-1],
+            use_logical_indices=True,
+            indices_output=self._dspark_swa_indices[:n],
+            lengths_output=self._dspark_swa_lengths[:n],
+        )
+
     def _prepare_query_inputs(self, common, req: AscendDSAV41Metadata, **kwargs) -> int:
         window_size = self._window_size
         req.ori_sparse_indices = kwargs.get("ori_sparse_indices")
@@ -1292,32 +1466,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                 ).view(req.num_reqs, blocks_per_req)
         noncausal = not bool(getattr(common, "causal", True))
         if noncausal and req.ori_sparse_indices is None:
-            req.ori_sparse_indices, req.ori_topk_length = build_dspark_swa_indices(
-                common.block_table_tensor[: req.num_reqs],
-                self.vllm_config.speculative_config.num_speculative_tokens,
-                window_size,
-                req.storage_block_size,
-                common.query_start_loc[: req.num_reqs + 1],
-                req.seq_lens,
-                req.num_actual_tokens,
-                use_logical_indices=True,
-            )
-            # Full draft graphs retain these addresses from capture. Rebuild
-            # the values in persistent buffers rather than returning temporary
-            # tensors whose capture-time contents never advance with decoding.
-            if self._dspark_swa_indices is None:
-                self._dspark_swa_indices = req.ori_sparse_indices.new_empty(
-                    (self._max_tokens, *req.ori_sparse_indices.shape[1:])
-                )
-                self._dspark_swa_lengths = req.ori_topk_length.new_empty(
-                    (self._max_tokens, *req.ori_topk_length.shape[1:])
-                )
-            indices_view = self._dspark_swa_indices[: req.num_actual_tokens]
-            assert self._dspark_swa_lengths is not None
-            lengths_view = self._dspark_swa_lengths[: req.num_actual_tokens]
-            indices_view.copy_(req.ori_sparse_indices)
-            lengths_view.copy_(req.ori_topk_length)
-            req.ori_sparse_indices, req.ori_topk_length = indices_view, lengths_view
+            req.ori_sparse_indices, req.ori_topk_length = self._dspark_query_indices(req)
         replay_start = getattr(common, "replay_start", None)
         replay_visible_lens = None
         if replay_start is not None and req.cache_kind == "swa":
@@ -1540,16 +1689,7 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
         **kwargs,
     ) -> None:
         text_config = self.vllm_config.model_config.hf_text_config
-        n_local_heads = int(
-            kwargs.get(
-                "num_query_heads",
-                int(_config_value(text_config, "num_attention_heads"))
-                // self.vllm_config.parallel_config.tensor_parallel_size,
-            )
-        )
-        head_dim = int(_config_value(text_config, "head_dim"))
         index_topk = int(_config_value(text_config, "index_topk"))
-        operator_ratio = 0 if req.cache_kind == "swa" else req.compress_ratio
         metadata_tokens = req.num_input_tokens if self._device_metadata_in_graph else req.num_actual_tokens
         if (
             self._uses_a5_packed_cache
@@ -1669,48 +1809,18 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
             req.smla_metadata = req.a5_smla_plans.get(0)
 
         if self._supports_device_ops and not self._uses_a5_packed_cache and req.cache_kind in {"swa", "long_kv"}:
-            has_compressed = operator_ratio in (1, 2)
-            cmp_seq_lens = req.cache_seq_lens if has_compressed else None
-            cmp_residual = req.cmp_residual
-
-            def build_smla_metadata() -> None:
-                # Keep graph event frontiers stable even when this CP rank has no query.
-                if req.num_actual_tokens == 0:
-                    self._smla_metadata.zero_()
-                    return
-                value = torch.ops._C_ascend.npu_sparse_flash_mla_metadata(
-                    n_local_heads,
-                    1,
-                    head_dim,
-                    cu_seqlens_q=common.query_start_loc[: req.num_reqs + 1].int(),
-                    seqused_ori_kv=req.replay_seq_lens if req.replay_seq_lens is not None else req.seq_lens,
-                    seqused_cmp_kv=cmp_seq_lens,
-                    cmp_residual_kv=cmp_residual,
-                    batch_size=req.num_reqs,
-                    max_seqlen_q=int(getattr(common, "max_query_len", 0)),
-                    max_seqlen_ori_kv=max_ori_seq_len,
-                    max_seqlen_cmp_kv=(req.max_cache_seq_len if has_compressed else 0),
-                    ori_topk=req.ori_sparse_indices.shape[-1] if req.ori_sparse_indices is not None else 0,
-                    ori_topk_length=req.ori_topk_length,
-                    cmp_topk=index_topk if has_compressed else 0,
-                    cmp_ratio=operator_ratio,
-                    ori_mask_mode=req.ori_mask_mode,
-                    cmp_mask_mode=3 if has_compressed else 0,
-                    ori_win_left=req.ori_win_left,
-                    ori_win_right=req.ori_win_right,
-                    layout_q="TND",
-                    layout_kv="PA_BBND",
-                    has_ori_kv=True,
-                    has_cmp_kv=has_compressed,
-                )
-                self._smla_metadata.copy_(value)
-
+            ratio = 0 if req.cache_kind == "swa" else req.compress_ratio
             req.smla_metadata = self._publish_task(
                 self.common_v41_smla_metadata,
-                f"smla:c{operator_ratio}",
+                f"smla:c{ratio}",
                 self._smla_metadata,
                 DeviceMetadataStage.ATTENTION,
-                build_smla_metadata,
+                lambda: self._write_standard_smla_metadata(
+                    req,
+                    self._smla_metadata,
+                    max_ori_seq_len,
+                    kwargs.get("num_query_heads"),
+                ),
             )
 
 
