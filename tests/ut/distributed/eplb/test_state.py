@@ -229,6 +229,7 @@ def test_add_model_snapshots_the_placement_on_every_profile(monkeypatch, device)
     state._hixl_session = None
     state._configured_policy = None
     state.parallel_config = SimpleNamespace(eplb_config=SimpleNamespace(policy="default"))
+    state.expert_load_window_size = 2
     state.model_states = {"target": SimpleNamespace(physical_to_logical_map=physical)}
     key = hash_config_cached(model_config)
     state.model_states[key] = state.model_states["target"]
@@ -371,6 +372,8 @@ def test_from_mapping_refreshes_final_mapping(monkeypatch):
 
     def upstream_from_mapping(cls, **kwargs):
         state = cls.__new__(cls)
+        # The upstream add_model sets it before the model state is extended.
+        state.expert_load_window_size = 1
         state.model_states = {"model": model_state}
         return state
 
@@ -750,13 +753,24 @@ def test_ratio_gated_export_lifecycle_and_rank0_only_write(monkeypatch, tmp_path
 
     def fake_reduce(tensor: torch.Tensor, op=torch.distributed.ReduceOp.SUM, group=None):
         if tensor.dtype == torch.int32:
-            tensor.fill_(1)
+            # Reduced slot flags: slot 0 stays active and in phase on every rank.
+            tensor.zero_()
+            tensor[0, 0] = 1
         else:
             tensor.fill_(max(loads) if op == torch.distributed.ReduceOp.MAX else sum(loads))
 
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 2)
-    monkeypatch.setattr(eplb_state, "get_ep_group", lambda: SimpleNamespace(rank_in_group=ep_rank, world_size=2))
+    monkeypatch.setattr(
+        eplb_state,
+        "get_ep_group",
+        lambda: SimpleNamespace(
+            rank_in_group=ep_rank,
+            world_size=2,
+            device_group=SimpleNamespace(rank=lambda: 0, size=lambda: 2),
+            cpu_group=SimpleNamespace(size=lambda: 2),
+        ),
+    )
     monkeypatch.setattr(
         eplb_state, "get_eplb_group", lambda: SimpleNamespace(cpu_group=object(), device_group=object())
     )
@@ -774,9 +788,9 @@ def test_ratio_gated_export_lifecycle_and_rank0_only_write(monkeypatch, tmp_path
     )
     state = AscendEplbState.__new__(AscendEplbState)
     state._suspended, state.is_async, state.policy = False, False, None
+    state.device = torch.device("cpu")
     state.expert_load_window_size = 2
     state.parallel_config = SimpleNamespace(enable_elastic_ep=False)
-    monkeypatch.setattr(state, "_has_global_fresh_recorded_load", lambda: True)
     state.model_states = {}
     state.enable_placement_export(str(path))
     assert state._exporter is not None
@@ -785,10 +799,11 @@ def test_ratio_gated_export_lifecycle_and_rank0_only_write(monkeypatch, tmp_path
     state._placement_model_roles = {"t": "target"}
     state._initialize_load_stats_state(ms)
     state._num_recorded_load_steps = 1
-    state._local_load_collection_mask[0] = int(ep_rank == 0)
+    state._slot_active[0] = int(ep_rank == 0)
     state._physical_load_sample_slots[0] = 0 if ep_rank == 0 else -1
 
     # 1st rearrange: baseline recorded (1.8), initial layout is not written.
+    state._slot_booked[0] = True
     state.rearrange()
     assert exporter.min_peak_to_mean_ratio == pytest.approx(1.8)
     assert not path.exists()
@@ -797,6 +812,7 @@ def test_ratio_gated_export_lifecycle_and_rank0_only_write(monkeypatch, tmp_path
     ms._placement_export_map.copy_(improved_map)
     exporter.mark_committed()
     loads[:] = [55.0, 45.0]
+    state._slot_booked[0] = True
     state.rearrange()
     assert path.exists() == (ep_rank == 0)
     expected = {
@@ -810,6 +826,7 @@ def test_ratio_gated_export_lifecycle_and_rank0_only_write(monkeypatch, tmp_path
     # Unchanged cycle with lower ratio (1.04) updates min without rewriting; worse ratio (1.5) keeps file.
     loads[:] = [52.0, 48.0]
     with patch("vllm_ascend.distributed.eplb.placement.write_placement_snapshot") as write_mock:
+        state._slot_booked[0] = True
         state.rearrange()
         write_mock.assert_not_called()
     assert exporter.min_peak_to_mean_ratio == pytest.approx(1.04)
@@ -817,6 +834,7 @@ def test_ratio_gated_export_lifecycle_and_rank0_only_write(monkeypatch, tmp_path
     ms._placement_export_map.copy_(torch.tensor([[1, 2, 0, 1]]))
     exporter.mark_committed()
     loads[:] = [75.0, 25.0]
+    state._slot_booked[0] = True
     state.rearrange()
     if ep_rank == 0:
         assert json.loads(path.read_text(encoding="utf-8")) == expected

@@ -248,7 +248,7 @@ def test_static_controller_modes_pp_and_log_balancedness(tmp_path):
         with log_ctrl.suppress():
             log_ctrl.prepare_forward(target_cfg, 8)
             assert bool(log_ctrl.state.should_record_tensor.item()) is False
-            assert log_ctrl.state._should_record_value is False
+            assert log_ctrl.state._is_load_sampling_step is False
         assert bool(log_ctrl.state.should_record_tensor.item()) is False
 
         log_ctrl.set_batch_phase(batch_has_prefill=True)
@@ -280,8 +280,7 @@ def test_static_controller_modes_pp_and_log_balancedness(tmp_path):
             assert bool(log_ctrl.state.should_record_tensor.item()) is False
             log_ctrl.prepare_forward(target_cfg, 0)
             assert bool(log_ctrl.state.should_record_tensor.item()) is False
-            assert log_ctrl.state._should_collect_local_load is False
-            assert log_ctrl.state._is_load_sampling_step is True
+            assert log_ctrl.state._is_load_sampling_step is False
             log_ctrl.step()
         assert bool(log_ctrl.state.should_record_tensor.item()) is True
         log_ctrl.step(is_dummy=True, is_profile=True)
