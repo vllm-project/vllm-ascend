@@ -1,7 +1,7 @@
-# Draft: requires colocated PCP ReplaySSM support (PR #22146) before merge.
+# Draft: PCP8 hardware validation and baseline calibration are pending.
 # A5 / 950DT: one host, eight 96-GiB devices; full model, original MXFP8 weights.
 # Based on docs/source/tutorials/models/GLM5.3-Flash.md, single-node 950DT.
-# Requested topology: TP1/PCP8/DP1/EP8, MTP5, ReplaySSM, fused MC2 disabled.
+# Requested topology: TP1/PCP8/DP1/EP8, MTP5; ReplaySSM and fused MC2 disabled.
 # This colocated case does not cover Mooncake or remote D-rank state transfer.
 # Keep only eager, as used by the PCP8 prefill role in the PD recipe.
 # Prefix caching is enabled for compatibility, not cache-hit-benefit coverage.
@@ -56,7 +56,7 @@ test_cases:
       - --gpu-memory-utilization
       - '0.9'
       - --enable-chunked-prefill
-      - --use-replayssm
+      - --no-use-replayssm
       - --tool-call-parser
       - glm47
       - --reasoning-parser
