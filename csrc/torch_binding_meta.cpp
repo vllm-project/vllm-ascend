@@ -1674,8 +1674,8 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("device_print", &vllm_ascend::meta::device_print_meta);
     // launch host print from device for tensors
     ops.impl("device_print_tensor", &vllm_ascend::meta::device_print_tensor_meta);
-#ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
-    // Direct kernel meta implementations
+#if defined(VLLM_ENABLE_ATB_AND_DIRECT_KERNELS) || defined(VLLM_ENABLE_LORA_DIRECT_KERNELS)
+    // LoRA kernel meta implementations
     ops.impl("bgmv_shrink", &vllm_ascend::meta::bgmv_shrink_meta);
     ops.impl("bgmv_expand", &vllm_ascend::meta::bgmv_expand_meta);
     ops.impl("sgmv_shrink", &vllm_ascend::meta::sgmv_shrink_meta);

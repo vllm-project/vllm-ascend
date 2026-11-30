@@ -1016,6 +1016,7 @@ class TestNPUWorker(TestBase):
                 uniform_decode=True,
                 skip_gdn_state_update=True,
                 keep_eplb_recording=True,
+                num_active_loras=0,
                 **({} if vllm_version_is("0.34.0") else {"allow_skip_drafts": True}),
             )
 

@@ -753,16 +753,18 @@ def test_allgather_token_dispatch_mxfp4_keeps_prequantized_scale():
 
 
 @pytest.mark.parametrize(
-    ("no_lora", "expected_quant_mode", "expect_dynamic_scale"),
-    [(False, -1, False), (True, 1, True)],
+    ("no_lora", "has_shared_slots", "expected_quant_mode", "expect_dynamic_scale"),
+    [(False, False, -1, False), (True, False, 1, True), (True, True, -1, False)],
 )
 def test_allgather_w8a8_lora_controls_dispatch_quantization(
     no_lora,
+    has_shared_slots,
     expected_quant_mode,
     expect_dynamic_scale,
 ):
     dispatcher = TokenDispatcherWithAllGather(top_k=1, num_experts=2)
-    dispatcher.set_lora_context(MagicMock(punica_wrapper=MagicMock(no_lora=no_lora)))
+    slots = torch.tensor([11]) if has_shared_slots else None
+    dispatcher.set_lora_context(MagicMock(punica_wrapper=MagicMock(no_lora=no_lora, moe_lora_slot_ids=slots)))
     hidden_states = torch.randn(2, 4, dtype=torch.bfloat16)
     returned_scale = torch.randn(2)
     token_dispatch_input = build_token_dispatch_input_fixture(
