@@ -46,7 +46,13 @@ from transformers.models.qwen2_vl.image_processing_qwen2_vl import (
     Qwen2VLImageProcessor,
     smart_resize,
 )
-from vllm.model_executor.layers.fusion.mm_input_norm import IdentityInputNorm, build_mm_input_norm
+from vllm.model_executor.layers.fusion.mm_input_norm import (
+    FusedMMInputNorm,
+    IdentityInputNorm,
+    NormParams,
+    _load_norm_params,
+    build_mm_input_norm,
+)
 from vllm.model_executor.models.qwen3_5 import (
     Qwen3_5ForConditionalGeneration,
     Qwen3_5MoeForConditionalGeneration,
@@ -202,6 +208,24 @@ class AscendQwen3_5VLProcessor(Qwen3VLMultiModalProcessor):
         return config
 
 
+class _QwenImageInputNorm(torch.nn.Module):
+    """Match the Qwen Torchvision processor's subtraction and division."""
+
+    def __init__(self, params: NormParams, device: torch.device):
+        super().__init__()
+        self.channels = len(params.image_mean)
+        inverse_rescale = 1.0 / params.rescale_factor
+        mean = torch.tensor(params.image_mean, dtype=torch.float32, device="cpu") * inverse_rescale
+        std = torch.tensor(params.image_std, dtype=torch.float32, device="cpu") * inverse_rescale
+        self.register_buffer("mean", mean.to(device).view(1, self.channels, 1), persistent=False)
+        self.register_buffer("std", std.to(device).view(1, self.channels, 1), persistent=False)
+
+    def forward(self, pixel_values: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+        pixels = pixel_values.unflatten(-1, (self.channels, -1)).float()
+        # A folded affine transform changes BF16 rounding near the mean.
+        return ((pixels - self.mean) / self.std).view_as(pixel_values).to(dtype)
+
+
 class _AscendVLPreprocessMixin:
     """Device-side resize/patchify + normalize for Qwen3.5-VL."""
 
@@ -210,6 +234,11 @@ class _AscendVLPreprocessMixin:
     def __init__(self, *, vllm_config, prefix="model"):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         self.input_norm = build_mm_input_norm(self.model_config)
+        self.image_input_norm = self.input_norm
+        if isinstance(self.input_norm, FusedMMInputNorm):
+            params = _load_norm_params(self.model_config)
+            if any(mean != 0 or std != 1 for mean, std in zip(params.image_mean, params.image_std)):
+                self.image_input_norm = _QwenImageInputNorm(params, self.input_norm.weight.device)
         # Ascend normalizes before the ViT, including encoder graph selection.
         # Upstream also installs a normalizer inside the ViT as of v0.32;
         # retain its dtype conversion but do not normalize our patches again.
@@ -327,7 +356,7 @@ class _AscendVLPreprocessMixin:
                 "image_hw": torch.tensor(selected_hw, dtype=torch.long),
             }
             patches = self._resize_and_patchify(image_input, image_input["image_grid_thw"])
-            pixel_values = self.input_norm(patches, self.visual.dtype)
+            pixel_values = self.image_input_norm(patches, self.visual.dtype)
             return {
                 "pixel_values": pixel_values,
                 "image_grid_thw": selected_grid,
@@ -354,7 +383,8 @@ class _AscendVLPreprocessMixin:
         )
         selected_grid = [grid_thw[i] for i in indices]
         if indices and not mm_kwargs.get(_DEVICE_PREPROCESS_DONE) and self._device_do_normalize:
-            selected_pv = self.input_norm(selected_pv, self.visual.dtype)
+            norm = self.image_input_norm if modality == "image" else self.input_norm
+            selected_pv = norm(selected_pv, self.visual.dtype)
         return {
             pv_key: selected_pv,
             grid_key: selected_grid,
@@ -371,13 +401,13 @@ class _AscendVLPreprocessMixin:
             # Raw uint8 payload from the Ascend processor: resize, patchify
             # and normalize on device (exactly once).
             patches = self._resize_and_patchify(image_input, grid_thw)
-            pixel_values = self.input_norm(patches, self.visual.dtype)
+            pixel_values = self.image_input_norm(patches, self.visual.dtype)
         else:
             # Stock patchified input. When mm_device_do_normalize is enabled
             # the CPU processor ran with do_rescale/do_normalize disabled, so
             # the normalizer (identity when the feature is off) runs here
             # instead -- rescale+normalize happens exactly once either way.
-            pixel_values = self.input_norm(image_input["pixel_values"], self.visual.dtype)
+            pixel_values = self.image_input_norm(image_input["pixel_values"], self.visual.dtype)
         return self._run_visual(pixel_values, grid_thw)
 
     def _process_video_input(self, video_input):

@@ -11,12 +11,14 @@ Covers the review-critical configurations:
 """
 
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import pytest
 import torch
 from PIL import Image
-from vllm.model_executor.layers.fusion.mm_input_norm import IdentityInputNorm
+from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.model_executor.layers.fusion.mm_input_norm import IdentityInputNorm, NormParams
 from vllm.model_executor.models.qwen3_vl import Qwen3_VisionTransformer, Qwen3VLMultiModalProcessor
 
 from vllm_ascend.models import qwen3_5_vl
@@ -121,6 +123,23 @@ def test_device_normalize_disabled_keeps_stock_pipeline():
     assert float(out["pixel_values"].abs().max()) < 10.0
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("custom_channels", [False, True])
+def test_image_input_norm_matches_hf_processor(dtype, custom_channels):
+    overrides = {} if custom_channels else {"image_mean": [0.5] * C, "image_std": [0.5] * C}
+    proc = _make_image_processor(**overrides)
+    params = NormParams(proc.image_mean, proc.image_std, proc.rescale_factor)
+    norm = qwen3_5_vl._QwenImageInputNorm(params, torch.device("cpu"))
+    pixels = torch.arange(256, dtype=torch.uint8).view(1, 1, 16, 16).expand(1, C, 16, 16).contiguous()
+    expected = proc.rescale_and_normalize(
+        pixels, proc.do_rescale, proc.rescale_factor, proc.do_normalize, proc.image_mean, proc.image_std
+    )
+    patches = pixels.flatten(1)
+    torch.testing.assert_close(norm(patches, dtype), expected.flatten(1).to(dtype), rtol=0, atol=0)
+    assert norm(patches[:0], dtype).shape == (0, patches.size(1))
+    assert not norm.state_dict()
+
+
 def test_float32_input_keeps_stock_pipeline():
     """Floating-point pixels must not be quantized by the raw device path
     (review example: a constant 128.4 image must survive, not round to 128)."""
@@ -195,6 +214,7 @@ class _StubVLModel(_AscendVLPreprocessMixin):
         self.use_data_parallel = False
         self.counting_norm = _CountingNorm()
         self.input_norm = self.counting_norm
+        self.image_input_norm = self.counting_norm
 
     def get_input_modality(self, mm_kwargs):
         if "image_grid_thw" in mm_kwargs:
@@ -436,7 +456,7 @@ class _VisionNormProbe:
         return Qwen3_VisionTransformer.forward(self, *args, **kwargs)
 
 
-def _initialized_norm_probe(monkeypatch, enabled):
+def _initialized_norm_probe(monkeypatch, enabled, **processor_config):
     """Run the real Ascend constructor over a small upstream-model stand-in."""
 
     def build_norm(config):
@@ -444,13 +464,15 @@ def _initialized_norm_probe(monkeypatch, enabled):
 
     class ModelBase:
         def __init__(self, *, vllm_config, prefix):
-            self.model_config = SimpleNamespace(multimodal_config=SimpleNamespace(mm_device_do_normalize=enabled))
+            self.model_config = SimpleNamespace(
+                multimodal_config=SimpleNamespace(mm_device_do_normalize=enabled), **processor_config
+            )
             self.config = SimpleNamespace(
                 vision_config=SimpleNamespace(
                     in_channels=C, patch_size=PS, temporal_patch_size=TPS, spatial_merge_size=MS
                 )
             )
-            self.visual = _VisionNormProbe(build_norm(self.model_config))
+            self.visual = _VisionNormProbe(qwen3_5_vl.build_mm_input_norm(self.model_config))
             self.use_data_parallel = False
 
         get_input_modality = _StubVLModel.get_input_modality
@@ -459,7 +481,8 @@ def _initialized_norm_probe(monkeypatch, enabled):
     class Model(_AscendVLPreprocessMixin, ModelBase):
         pass
 
-    monkeypatch.setattr(qwen3_5_vl, "build_mm_input_norm", build_norm)
+    if not processor_config:
+        monkeypatch.setattr(qwen3_5_vl, "build_mm_input_norm", build_norm)
     return Model(vllm_config=None, prefix="model")
 
 
@@ -499,3 +522,28 @@ def test_normalization_through_upstream_vision(monkeypatch, path, enabled):
     assert model.visual.seen.dtype == model.visual.dtype
     if enabled:
         assert model.input_norm.calls == 1
+
+
+@pytest.mark.parametrize("select_for_graph", [False, True])
+def test_image_normalization_matches_hf_at_patch_embed(monkeypatch, tmp_path, select_for_graph):
+    proc = _make_image_processor(image_mean=[0.5] * C, image_std=[0.5] * C)
+    proc.save_pretrained(tmp_path)
+    with patch("vllm_ascend.platform.NPUPlatform.check_and_update_config"):
+        config = VllmConfig()
+    with set_current_vllm_config(config):
+        model = _initialized_norm_probe(
+            monkeypatch, True, model=str(tmp_path), revision=None, hf_image_processor_config=proc.to_dict()
+        )
+    model.visual.dtype = torch.bfloat16
+    pixels = (torch.arange(C * 56 * 56) % 256).to(torch.uint8).reshape(C, 56, 56)
+    raw = proc(images=pixels, return_tensors="pt", **RAW_KWARGS)
+    expected = proc(images=pixels, return_tensors="pt")["pixel_values"].bfloat16()
+
+    with pytest.raises(_ReachedPatchEmbed):
+        if select_for_graph:
+            selected = model.select_encoder_cudagraph_items(raw, [0])
+            model.visual(selected["pixel_values"], grid_thw=selected["image_grid_thw"])
+        else:
+            model._process_image_input({"type": "pixel_values", **raw})
+
+    torch.testing.assert_close(model.visual.seen, expected, rtol=0, atol=0)
