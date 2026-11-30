@@ -48,7 +48,7 @@ hardware-specific configurations.
 | Hardware | Weights and model runner | Colocated deployment | PD deployment and features |
 | --- | --- | --- | --- |
 | A2 | Ascend W4A8 or W8A8; model runner V2 | Two nodes, DP2/TP8/EP16 | Four nodes: Prefill DP4/TP4 and Decode DP8/TP2; optional Mooncake pooling. |
-| A3 | Ascend W4A8, INT8 Engram storage; model runner V2 | One node, DP4/TP4 | Two nodes: Prefill DP4/PCP4/TP1 and Decode DP16/TP1; SWA bounded replay and MegaMoE on Prefill; optional Memcache pooling. |
+| A3 | Ascend W4A8, INT8 Engram storage; model runner V2 | One node, DP4/TP4 | Two nodes, DP16/TP1 per role; SWA bounded replay and MegaMoE on Prefill; optional Memcache pooling. |
 | 950DT products | Original MXFP checkpoint; model runner V2 | One node, DP8/TP1/EP8 | Two nodes, DP8/TP1/EP8 per role; SWA bounded replay on Prefill; optional Memcache pooling. |
 
 The A2 configurations in this guide also use W4A8 weights and model runner
@@ -896,10 +896,8 @@ vLLM Ascend revision.
 === "A3 series"
 
     This example uses W4A8 weights and model runner V2 on two Atlas 800 A3
-    servers. The Prefill node runs DP4/PCP4/TP1, and the Decode node runs
-    DP16/TP1. Both layouts consume all 16 logical devices on their respective
-    servers. Mooncake transfers KV cache from the Prefill engines to the Decode
-    engines.
+    servers. Both nodes run DP16/PCP1/TP1, with one DP rank per logical device.
+    Mooncake transfers KV cache from the Prefill engines to the Decode engines.
 
     For W8A8 weights, use Prefill DP4/TP4 and Decode DP8/TP2. Adjust the
     launcher and proxy endpoints to match that topology.
@@ -1129,16 +1127,16 @@ vLLM Ascend revision.
         }'
     ```
 
-    Start four DP4/PCP4/TP1 Prefill engines. `--dp-address` uses the Prefill node IP.
+    Start sixteen DP16/PCP1/TP1 Prefill engines. `--dp-address` uses the Prefill node IP.
 
     ```shell
     PREFILL_NODE_IP="<PREFILL_NODE_IP>"
 
     python launch_online_dp.py \
-        --dp-size 4 \
+        --dp-size 16 \
         --tp-size 1 \
-        --pcp-size 4 \
-        --dp-size-local 4 \
+        --pcp-size 1 \
+        --dp-size-local 16 \
         --dp-rank-start 0 \
         --dp-address "$PREFILL_NODE_IP" \
         --dp-rpc-port 12321 \
@@ -1243,7 +1241,7 @@ vLLM Ascend revision.
     After all Prefill and Decode engines are ready, run the following command
     in a separate Bash terminal on the Prefill node. Set `P_IP` and `D_IP` to
     the actual node IP addresses. This deployment uses the non-layerwise proxy
-    with four Prefill endpoints and sixteen Decode endpoints:
+    with sixteen endpoints on each node:
 
     ```shell
     P_IP="<PREFILL_IP>"
@@ -1254,7 +1252,10 @@ vLLM Ascend revision.
         --port 1999 \
         --workers 4 \
         --prefiller-hosts "$P_IP" "$P_IP" "$P_IP" "$P_IP" \
-        --prefiller-ports {7100..7103} \
+                          "$P_IP" "$P_IP" "$P_IP" "$P_IP" \
+                          "$P_IP" "$P_IP" "$P_IP" "$P_IP" \
+                          "$P_IP" "$P_IP" "$P_IP" "$P_IP" \
+        --prefiller-ports {7100..7115} \
         --decoder-hosts "$D_IP" "$D_IP" "$D_IP" "$D_IP" \
                         "$D_IP" "$D_IP" "$D_IP" "$D_IP" \
                         "$D_IP" "$D_IP" "$D_IP" "$D_IP" \
@@ -1295,16 +1296,15 @@ vLLM Ascend revision.
         See [Expert Parallel Load Balancing](../../user_guide/feature_guide/expert_parallelism_load_balancer.md).
 
     - `--data-parallel-size`, `--prefill-context-parallel-size`, and
-      `--tensor-parallel-size` define DP4/PCP4/TP1 on Prefill and DP16/PCP1/TP1
-      on Decode. Their product is 16 on each node. The launcher assigns four
-      devices to each Prefill rank and one device to each Decode rank.
-    - `--swa-bounded-replay` enables SWA bounded replay on Prefill together with
-      PCP4; Prefill still uses `--enforce-eager`.
+      `--tensor-parallel-size` define DP16/PCP1/TP1 on both nodes. The launcher
+      assigns one logical device to each DP rank.
+    - Prefill uses `--swa-bounded-replay` to enable SWA bounded replay and
+      `--enforce-eager` to run the target model in eager mode.
     - `--data-parallel-address` and `--data-parallel-rpc-port` coordinate DP ranks
       within one role. Prefill and Decode use their respective node IPs; port
       `12321` can be reused because the roles run on different hosts.
-    - `--vllm-start-port 7100` assigns API ports `7100-7103` on Prefill and
-      `7100-7115` on Decode. These endpoints must be reachable by the PD proxy.
+    - `--vllm-start-port 7100` assigns API ports `7100-7115` on each node.
+      These endpoints must be reachable by the PD proxy.
     - Both roles use `--max-model-len 1048576`. Prefill uses
       `--max-num-batched-tokens 8192` and `--max-num-seqs 16` to favor prompt
       throughput, while Decode uses `432` and `72` respectively to limit the
@@ -2081,12 +2081,12 @@ Select the tab for the target hardware.
     `MultiConnector`.
 
     Use the same W4A8 checkpoint as [Section 5.2](#52-1p1d-pd-disaggregated-deployment). This recipe uses
-    Prefill DP4/PCP4/TP1 with EPLB, Decode DP16/TP1 with a 432-token budget and
+    Prefill DP16/PCP1/TP1 with EPLB, Decode DP16/TP1 with a 432-token budget and
     72 sequences, and `weight_nz_mode: 2` on both roles. Both containers must
     include `fastokens>=0.3.5`.
-    Enable layerwise P-to-D KV transfer by setting `use_layerwise: true` in the
-    `MooncakeConnectorV2` child on both Prefill and Decode nodes. Keep the
-    `AscendStoreConnector` child for pool access. Check connector port allocations
+    Use the same non-layerwise P-to-D KV transfer as Section 5.2 by setting
+    `use_layerwise: false` in the `MooncakeConnectorV2` child on both nodes.
+    The `AscendStoreConnector` child handles pool access. Check connector port allocations
     as described in the [KV transfer configuration guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#kv-transfer-config-common-parameters).
 
     Before starting vLLM, follow the
@@ -2308,7 +2308,7 @@ Select the tab for the target hardware.
                         "kv_role":"kv_producer",
                         "kv_port":"30000",
                         "kv_connector_extra_config": {
-                            "use_layerwise": true
+                            "use_layerwise": false
                         }
                     },
                     {
@@ -2326,8 +2326,21 @@ Select the tab for the target hardware.
     ```
 
     Use the PCP-aware launcher from [Section 5.2.1.1](#5211-prepare-the-dp-launcher).
-    Start the four DP4/PCP4/TP1 Prefill engines with the launcher command from
-    [Section 5.2.1.2](#5212-start-the-prefill-node).
+    Start sixteen DP16/PCP1/TP1 Prefill engines. `--dp-address` uses the Prefill node IP.
+
+    ```shell
+    PREFILL_NODE_IP="<PREFILL_NODE_IP>"
+
+    python launch_online_dp.py \
+        --dp-size 16 \
+        --tp-size 1 \
+        --pcp-size 1 \
+        --dp-size-local 16 \
+        --dp-rank-start 0 \
+        --dp-address "$PREFILL_NODE_IP" \
+        --dp-rpc-port 12321 \
+        --vllm-start-port 7100
+    ```
 
     ##### 5.3.2.3 Start the Decode Node with Pooling
 
@@ -2409,7 +2422,7 @@ Select the tab for the target hardware.
                         "kv_role":"kv_consumer",
                         "kv_port":"30100",
                         "kv_connector_extra_config": {
-                            "use_layerwise": true
+                            "use_layerwise": false
                         }
                     },
                     {
@@ -2450,22 +2463,26 @@ Select the tab for the target hardware.
     PD proxy.
 
     Wait until both standalone Memcache processes report successful initialization
-    before starting the Decode engines. Then wait until every Decode engine reports
-    `Application startup complete` before starting Prefill. After every Prefill
-    engine is ready, run the following command in a separate Bash terminal on
-    the Prefill node. Set `P_IP` and `D_IP` to the actual node IP addresses.
-    This recipe enables `use_layerwise: true` in both `MooncakeConnectorV2`
-    children, so it uses the layerwise proxy:
+    before starting the engines.
+
+    After all Prefill and Decode engines are ready, run the following command
+    in a separate Bash terminal on the Prefill node. Set `P_IP` and `D_IP` to
+    the actual node IP addresses. This deployment uses the non-layerwise proxy
+    with sixteen endpoints on each node:
 
     ```shell
     P_IP="<PREFILL_IP>"
     D_IP="<DECODE_IP>"
 
-    python3 /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_example.py \
+    python3 /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
         --host "$P_IP" \
         --port 1999 \
+        --workers 4 \
         --prefiller-hosts "$P_IP" "$P_IP" "$P_IP" "$P_IP" \
-        --prefiller-ports {7100..7103} \
+                          "$P_IP" "$P_IP" "$P_IP" "$P_IP" \
+                          "$P_IP" "$P_IP" "$P_IP" "$P_IP" \
+                          "$P_IP" "$P_IP" "$P_IP" "$P_IP" \
+        --prefiller-ports {7100..7115} \
         --decoder-hosts "$D_IP" "$D_IP" "$D_IP" "$D_IP" \
                         "$D_IP" "$D_IP" "$D_IP" "$D_IP" \
                         "$D_IP" "$D_IP" "$D_IP" "$D_IP" \
@@ -2473,9 +2490,10 @@ Select the tab for the target hardware.
         --decoder-ports {7100..7115}
     ```
 
-    The Decode node must be able to reach `http://<PREFILL_IP>:1999/v1/metaserver`
-    for the layerwise transfer callback. The layerwise proxy requires a reachable
-    `--host` address.
+    `--workers 4` starts four proxy worker processes with shared scheduling
+    state. This does not change the number of Prefill or Decode engines.
+    For more details, see
+    [Prefill-Decode Disaggregation (DeepSeek)](../features/pd_disaggregation_mooncake_multi_node.md).
 
     Send a long prompt to populate the pool, then reuse its prefix with a
     different suffix. Check all Prefill ranks for increased
@@ -3003,7 +3021,7 @@ The values in [Section 5.1](#51-single-node-colocated-deployment) and [Section 5
 optimal settings. Tune `--max-num-seqs`, `--max-num-batched-tokens`, and
 `--gpu-memory-utilization` together for the target input length, image sizes,
 output length, and concurrency. Keep DP4/TP4 for A3 single-node deployment,
-or Prefill DP4/PCP4/TP1 and Decode DP16/TP1 for A3 PD deployment, until an
+or DP16/TP1 on both nodes for A3 W4A8 PD deployment, until an
 alternative configuration has been validated. For A2 PD deployment, keep
 Prefill DP2/TP1/PCP4 with `--max-num-batched-tokens` at `4096` and Decode
 DP8/TP1 with `--kv-cache-memory-bytes` fixed, until an alternative
