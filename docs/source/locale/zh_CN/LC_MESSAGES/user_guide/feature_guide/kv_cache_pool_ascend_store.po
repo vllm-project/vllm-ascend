@@ -2022,7 +2022,7 @@ msgid ""
 "2. The vllm-ascend Docker images install Mooncake. Verify the installation:"
 msgstr "2. vllm-ascend Docker 镜像已安装 Mooncake。请验证安装："
 
-msgid "### Prefix Cache Retention {: #prefix-cache-retention }"
+msgid "### Prefix Cache Retention"
 msgstr "### 前缀缓存保留 {: #prefix-cache-retention }"
 
 msgid ""
