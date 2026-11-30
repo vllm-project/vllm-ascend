@@ -75,7 +75,9 @@ def test_qsa_rmsnorm_mrope(num_heads: int) -> None:
 @pytest.mark.parametrize("strided_weight", [False, True])
 @pytest.mark.parametrize("rows", [0, 1, 32, 129])
 @pytest.mark.parametrize("axes", [1, 3])
-@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A3, reason="Requires Ascend A3")
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A3, AscendDeviceType.A5), reason="Requires Ascend A3/A5"
+)
 @pytest.mark.skipif(not HAS_TRITON, reason="Triton is not available")
 @torch.inference_mode()
 def test_qsa_rmsnorm_mrope_with_positions(rows: int, axes: int, strided_weight: bool) -> None:
@@ -94,7 +96,9 @@ def test_qsa_rmsnorm_mrope_with_positions(rows: int, axes: int, strided_weight: 
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
-@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A3, reason="Requires Ascend A3")
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A3, AscendDeviceType.A5), reason="Requires Ascend A3/A5"
+)
 @pytest.mark.skipif(not HAS_TRITON, reason="Triton is not available")
 @torch.inference_mode()
 def test_qsa_rmsnorm_mrope_positions_replay() -> None:
