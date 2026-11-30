@@ -1072,21 +1072,15 @@ class NPUModelRunner(GPUModelRunner):
                 batch_desc,
                 idx_mapping,
                 query_start_loc,
-                num_scheduled_tokens_np,
                 cudagraph_mode=self.compilation_config.cudagraph_mode,
                 pcp_manager=self.pcp_manager,
                 dcp_size=self.dcp_size,
                 draft_tokens=draft_tokens,
-                num_reqs=num_reqs,
-                num_reqs_padded=num_reqs_padded,
-                num_tokens=num_tokens,
-                num_tokens_after_padding=num_tokens_after_padding,
+                has_padding=num_reqs != num_reqs_padded or num_tokens != num_tokens_after_padding,
             )
-        hy4_pure_prefill = hy4_inputs is not None
-        hy4_lookback = hy4_attention_inputs = hy4_rope_positions = hy4_vocab_indices = None
         padding_mask_prepared = False
         if hy4_inputs is not None:
-            logits_indices, hy4_lookback, hy4_attention_inputs, hy4_rope_positions, hy4_vocab_indices = hy4_inputs
+            logits_indices = hy4_inputs.logits_indices
         else:
             # Graph dispatch may classify a PD prompt-tail step as decode, but
             # its input still comes from all_token_ids rather than sampled tokens.
@@ -1133,7 +1127,7 @@ class NPUModelRunner(GPUModelRunner):
         # Main computes DCP lengths in the inherited execute_model after PCP
         # partitioning (vLLM #55212).
 
-        if not hy4_pure_prefill:
+        if hy4_inputs is None:
             # Some input token ids are directly read from the last sampled tokens
             # and draft tokens. Also, get the logits indices to sample tokens from.
             logits_indices = combine_sampled_and_draft_tokens(
@@ -1218,11 +1212,7 @@ class NPUModelRunner(GPUModelRunner):
         # For mla/sfa, update cos/sin. Here is for execute_model.
         update_cos_sin(input_batch.positions)
 
-        input_batch.hy4_pure_prefill = hy4_pure_prefill
-        input_batch.hy4_lookback_token_ids = hy4_lookback
-        input_batch.hy4_attention_inputs = hy4_attention_inputs
-        input_batch.hy4_rope_positions = hy4_rope_positions
-        input_batch.hy4_vocab_indices = hy4_vocab_indices
+        input_batch.hy4_prefill = hy4_inputs
         return input_batch
 
     def prepare_inputs(
@@ -1239,9 +1229,9 @@ class NPUModelRunner(GPUModelRunner):
         return self._prepare_inputs_impl(scheduler_output, batch_req_state, batch_desc)
 
     def prepare_attn(self, input_batch: AscendInputBatch):
-        fused = getattr(input_batch, "hy4_attention_inputs", None)
-        if fused is not None:
-            return fused
+        prefill = getattr(input_batch, "hy4_prefill", None)
+        if prefill is not None and prefill.attention_inputs is not None:
+            return prefill.attention_inputs
         return super().prepare_attn(input_batch)
 
     def prepare_dummy_attn(

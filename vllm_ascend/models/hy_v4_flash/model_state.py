@@ -270,13 +270,14 @@ class FlashModelState(AscendModelState):
             )
 
     def _prepare_prefill_inputs(self, input_batch, req_states):
-        rope_positions = getattr(input_batch, "hy4_rope_positions", None)
+        prefill = getattr(input_batch, "hy4_prefill", None)
+        rope_positions = prefill.rope_positions if prefill is not None else None
         if rope_positions is None:
             inputs = super().prepare_inputs(input_batch, req_states)
         else:
             inputs = {"positions": rope_positions}
             inputs.update(self.prepare_engram_inputs(input_batch, req_states))
-        indices = getattr(input_batch, "hy4_vocab_indices", None)
+        indices = prefill.vocab_indices if prefill is not None else None
         if indices is not None and not self.supports_mm_inputs:
             inputs["inputs_embeds"] = self._prefill_vocab_embedding.embed_hy4_local_indices(indices)
             input_batch.hy4_text_vocab_embeddings = True
@@ -343,7 +344,8 @@ class FlashModelState(AscendModelState):
         input_ids = input_batch.input_ids[:num_tokens]
         self.execute_mm_encoder(scheduled_encoder_inputs)
         mm_embeds, is_mm_embed = self.gather_mm_embeddings(input_batch)
-        indices = getattr(input_batch, "hy4_vocab_indices", None)
+        prefill = getattr(input_batch, "hy4_prefill", None)
+        indices = prefill.vocab_indices if prefill is not None else None
         needs_mm_token_mask = is_mm_embed is not None and getattr(self.model, "_has_oov_mm_tokens", False)
         if indices is not None and not mm_embeds and not needs_mm_token_mask:
             embeddings = self._prefill_vocab_embedding.embed_hy4_local_indices(indices)
@@ -406,7 +408,8 @@ class FlashModelState(AscendModelState):
         depth = self.model.token_lookback_depth
         if depth == 0:
             return {}
-        history = getattr(input_batch, "hy4_lookback_token_ids", None)
+        prefill = getattr(input_batch, "hy4_prefill", None)
+        history = prefill.lookback_token_ids if prefill is not None else None
         if history is not None:
             return {"lookback_token_ids": history}
         if (
