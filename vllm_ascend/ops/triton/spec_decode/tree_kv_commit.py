@@ -72,21 +72,22 @@ def _tree_commit_kv_cache_kernel(
     acc_row = accepted_pos_ptr + pid_b * stride_acc_b
     bt_row = block_table_ptr + pid_b * stride_bt_b
 
-    for step in range(tl.minimum(n_acc, DMAX)):
-        pos = tl.load(acc_row + step).to(tl.int64)
-        src_tok = bos + pos
-        kv_pos = prefix_len + step
-        blk_idx = kv_pos // BLOCK_SIZE
-        blk_off = kv_pos % BLOCK_SIZE
-        phys_blk = tl.load(bt_row + blk_idx).to(tl.int64)
+    for step in tl.static_range(DMAX):
+        if step < n_acc:
+            pos = tl.load(acc_row + step).to(tl.int64)
+            src_tok = bos + pos
+            kv_pos = prefix_len + step
+            blk_idx = kv_pos // BLOCK_SIZE
+            blk_off = kv_pos % BLOCK_SIZE
+            phys_blk = tl.load(bt_row + blk_idx).to(tl.int64)
 
-        src_off = src_tok * stride_src_t + pid_h * stride_src_h + offs_d
-        dst_off = phys_blk * stride_cache_blk + blk_off * stride_cache_off + pid_h * stride_cache_h + offs_d
+            src_off = src_tok * stride_src_t + pid_h * stride_src_h + offs_d
+            dst_off = phys_blk * stride_cache_blk + blk_off * stride_cache_off + pid_h * stride_cache_h + offs_d
 
-        k_val = tl.load(k_src + src_off)
-        v_val = tl.load(v_src + src_off)
-        tl.store(k_dst + dst_off, k_val)
-        tl.store(v_dst + dst_off, v_val)
+            k_val = tl.load(k_src + src_off)
+            v_val = tl.load(v_src + src_off)
+            tl.store(k_dst + dst_off, k_val)
+            tl.store(v_dst + dst_off, v_val)
 
 
 def tree_commit_kv_cache(
@@ -114,6 +115,10 @@ def tree_commit_kv_cache(
     if block_size < 1:
         raise ValueError(f"block_size must be >= 1, got {block_size}")
 
+    k_src_addrs = k_src_addrs.contiguous()
+    v_src_addrs = v_src_addrs.contiguous()
+    k_cache_addrs = k_cache_addrs.contiguous()
+    v_cache_addrs = v_cache_addrs.contiguous()
     num_layers = k_src_addrs.numel()
     if any(t.numel() != num_layers for t in (v_src_addrs, k_cache_addrs, v_cache_addrs)):
         raise ValueError("All per-layer pointer tables must have equal length num_layers")
