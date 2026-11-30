@@ -46,7 +46,7 @@ The following table lists individual feature combinations with KVPP. It does not
 | DCP | ❌ Not supported | Cannot currently be combined with KVPP. |
 | P/D disaggregation | ✅ Supported | Uses `MooncakeConnectorV2` or `MooncakePushConnector` (Experimental). Enable KVPP only on the prefill node. |
 | KV pooling | ✅ Supported | Memcache with `AscendStoreConnector`, `kv_producer` or `kv_both`, and whole-block loading. |
-| Mooncake layerwise KV pooling | 🟠 Experimental | `AscendStoreConnector` with `backend="mooncake"`, `use_layerwise=true`, and `load_async=false`. GLM-5.2 validation pending; PCP is supported with one writer per TP x PCP owner. |
+| Mooncake layerwise KV pooling | 🟠 Experimental | `AscendStoreConnector` with `backend="mooncake"`, `use_layerwise=true`, and `load_async=false`. GLM-5.2 validation pending. |
 
 - ✅ **Supported**: The feature combination is supported under the stated conditions.
 - 🟠 **Experimental**: The implementation is available, but the model-specific validation listed in the table is incomplete.
