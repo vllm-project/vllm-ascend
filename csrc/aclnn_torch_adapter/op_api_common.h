@@ -718,10 +718,12 @@ inline void SyncStreamResInCurrentThread(aclrtStream acl_stream) {
   }();
   if (useStreamResFunc != nullptr) {
     aclError ret = useStreamResFunc(acl_stream);
-    const char *errMsg = aclGetRecentErrMsg();
-    TORCH_CHECK(ret == ACL_SUCCESS,
-                "call aclrtUseStreamResInCurrentThread failed, error code: ",
-                ret, ", detail: ", errMsg != nullptr ? errMsg : "");
+    if (ret != ACL_SUCCESS) {
+      const char *errMsg = aclGetRecentErrMsg();
+      TORCH_CHECK(ret == ACL_SUCCESS,
+                  "call aclrtUseStreamResInCurrentThread failed, error code: ",
+                  ret, ", detail: ", errMsg != nullptr ? errMsg : "");
+    }
   }
 }
 
