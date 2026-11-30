@@ -153,10 +153,12 @@ flowchart TD
     Done --> Reply[request_finished: protocol version and prompt length]
     Reply --> Forward[Existing proxy forwards kv_transfer_params unchanged]
     Forward --> DS[PoolPDScheduler: prompt length minus one external tokens]
-    DS --> DW[PoolPDWorker.start_load: complete full blocks and valid tail]
-    DW --> Result{All reads complete?}
+    DS --> DW[Queue whole-request read on each D rank]
+    DW --> Result{All ranks completed?}
+    Result -->|pending| Wait[Keep destination blocks pinned while older requests decode]
+    Wait --> Result
     Result -->|yes| Decode[D recomputes final prompt token, then decodes]
-    Result -->|no| Fail[Request-level failed_recving and finished_recving]
+    Result -->|error after draining| Fail[Request-level failed_recving and finished_recving]
     Decode --> Writeback[Existing save_decode_cache: committed full blocks]
     Writeback --> Pool
 ```
@@ -173,8 +175,12 @@ the common layout adds schema, logical shard and valid tail length.
 Both connectors require `backend=memcache`, an explicit shared `cache_prefix`
 and compatible `store_tp_size`. P normally uses `kv_producer`; D uses
 `kv_consumer` and may set `save_decode_cache=true`. Both use MRV2 with PP=PCP=DCP=1. P uses layerwise callbacks in eager mode
-when `use_layerwise` is enabled. D supports FULL_DECODE_ONLY and loads the
-whole request before reporting receive completion. The ordinary pool
+when `use_layerwise` is enabled. D supports FULL_DECODE_ONLY. Each consumer
+rank uses one background thread for PD reads. The scheduler admits the new
+request after every rank finishes, including its target, draft and state
+copies. A cancelled request retains its destination until any running copy
+returns. Set `background_pd_receive=false` to run PD reads on the step thread.
+Decode cache writes still complete through the step's normal save path. The ordinary pool
 prefix path still supports either read timing.
 
 PD read failures are reported per request, without hybrid block-ID rollback.
