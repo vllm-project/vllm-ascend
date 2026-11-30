@@ -15,6 +15,7 @@
 # limitations under the License.
 #
 from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 import torch
 import torch_npu
@@ -25,6 +26,9 @@ from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.fused_moe.eplb import use_allgather_eplb
 from vllm_ascend.ops.fused_moe.router.grouped_topk_router import AscendGroupedTopKRouter
+
+if TYPE_CHECKING:
+    from vllm_ascend.distributed.expert_transfer.expert_offload_manager import LayerOffloadBinding
 
 DEEPSEEK_V4_IMAGE_SENTINEL_BASE_ID = 129257
 DEEPSEEK_V4_IMAGE_SENTINEL_COUNT = 5
@@ -119,8 +123,35 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
         self.tid2eid = tid2eid
         self.bias_vl = bias_vl
         self.image_sentinel_lo = image_sentinel_lo
+        self._expert_pool_binding: LayerOffloadBinding | None = None
         # Model routing configuration (including capture) must be finalized before the first call.
         self._use_gating_top_k_with_map: bool | None = None
+        self.routing_input_ids_buffer: torch.Tensor | None = None
+        self.is_routing_input_ids_producer = False
+
+    def _prepare_routing_input_ids(self, input_ids: torch.Tensor, num_tokens: int) -> torch.Tensor:
+        comm_type = _EXTRA_CTX.moe_comm_type
+        buffer = self.routing_input_ids_buffer if comm_type == MoECommType.ALLGATHER else None
+        if buffer is not None:
+            # Both supported ID widths share one graph-stable allocation.
+            buffer = buffer.view(input_ids.dtype)[:num_tokens]
+            if not self.is_routing_input_ids_producer:
+                return buffer
+
+        if comm_type == MoECommType.ALLGATHER:
+            prepare_finalize = _EXTRA_CTX.moe_comm_method.prepare_finalize
+            input_ids = prepare_finalize.all_gather_input_ids(input_ids)
+        else:
+            input_ids = _EXTRA_CTX.moe_comm_method.pad_and_split_input_ids(input_ids)
+            if input_ids.numel() != num_tokens:
+                # Match the TP chunk when communication has not already
+                # aligned the IDs with the local router rows.
+                input_ids = sequence_parallel_chunk(input_ids.reshape(-1, 1)).reshape(-1)
+        if buffer is not None:
+            # The first consuming layer overwrites these rows on every call.
+            buffer.copy_(input_ids)
+            return buffer
+        return input_ids
 
     def is_fused_supported(
         self,
@@ -172,6 +203,24 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
         *,
         input_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        binding = self._expert_pool_binding
+        pool = binding.dspark_expert_pool if binding is not None else None
+        if pool is not None and pool.active and (not _EXTRA_CTX.in_profile_run) and (not _EXTRA_CTX.is_draft_model):
+            routed = pool.route(self, router_logits)
+            if not pool.has_native_rows:
+                return routed
+            native = self._compute_native_routing(hidden_states, router_logits, indices_type, input_ids=input_ids)
+            return pool.merge_native(routed, native)
+        return self._compute_native_routing(hidden_states, router_logits, indices_type, input_ids=input_ids)
+
+    def _compute_native_routing(
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        indices_type: torch.dtype | None,
+        *,
+        input_ids: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         if self._use_gating_top_k_with_map is None:
             self._use_gating_top_k_with_map = self._can_fuse_gating_map(hidden_states)
         if self.bias_vl is None and not self.is_fused_supported(hidden_states):
@@ -189,18 +238,8 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
             if self.tid2eid is not None or self.bias_vl is not None:
                 if input_ids is None:
                     raise ValueError("DeepSeek V4 vision/hash MoE routing requires input_ids.")
+                input_ids = self._prepare_routing_input_ids(input_ids, router_logits.shape[0])
                 tid2eid_ones = self.tid2eid.to(torch.int32) if self.tid2eid is not None else None
-                if _EXTRA_CTX.moe_comm_type == MoECommType.ALLGATHER:
-                    prepare_finalize = _EXTRA_CTX.moe_comm_method.prepare_finalize
-                    input_ids = prepare_finalize.all_gather_input_ids(input_ids)
-                else:
-                    input_ids = _EXTRA_CTX.moe_comm_method.pad_and_split_input_ids(input_ids)
-                if _EXTRA_CTX.moe_comm_type != MoECommType.ALLGATHER and input_ids.numel() != router_logits.shape[0]:
-                    # Native MoE SP chunks hidden states before MC2/All2All,
-                    # while their replace-allreduce paths retain full token
-                    # ids. Apply the identical TP chunk only when communication
-                    # has not already aligned ids with local router rows.
-                    input_ids = sequence_parallel_chunk(input_ids.reshape(-1, 1)).reshape(-1)
             else:
                 input_ids = None
                 tid2eid_ones = None
