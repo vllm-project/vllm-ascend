@@ -1,0 +1,18 @@
+pr: 23917
+entries:
+  - category: config
+    text: >
+      New `additional_config.kv_capacity_check` with `mode: off | warn | error`
+      (default `warn`). It reports at startup when `--max-model-len` exceeds the
+      longest sequence a single request can actually be admitted with, and
+      corrects the reported KV token capacity, which was overstated on hybrid
+      caches that reserve a length-independent block floor. Set
+      `{"kv_capacity_check": {"mode": "off"}}` to silence the check or
+      `"error"` to make it abort the startup.
+  - category: bugfix
+    text: >
+      Fixed a silent stall where requests within `--max-model-len` were accepted
+      but never scheduled: on models with a length-independent KV reservation
+      (for example DeepSeek-V4 with a large `--max-num-batched-tokens`) the engine
+      now logs `[KVCAP]` with the real admissible length instead of starting
+      without any indication that those requests can never run.
