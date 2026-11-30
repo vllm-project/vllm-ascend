@@ -614,15 +614,6 @@ if __name__ == "__main__":
         process.join()
 ```
 
-Check the saved launcher before starting any ranks:
-
-```shell
-python3 ./launch_online_dp.py --help
-```
-
-The output must include `--template` and `--pcp-size`. If either is missing,
-replace the local copy with the code block above.
-
 The launcher passes visible devices, engine port, global DP size, DP rank, DP
 address, DP RPC port, TP size, and PCP size to each role script as `$1` through
 `$8`. Each local DP rank uses TP×PCP devices. `--pcp-size` defaults to `1`.
