@@ -212,7 +212,7 @@ class PoolQuantBridge:
                 raise ValueError(f"pool_quant: addr {addr} crosses registered cache end")
             flat = t.view(torch.uint8).flatten()
             off = addr - self._bases[i]
-            view = flat[off: off + size].view(torch.bfloat16).view(rows, dkv)
+            view = flat[off : off + size].view(torch.bfloat16).view(rows, dkv)
             segs.append((rows, dkv, view, size))
         return segs
 
@@ -264,8 +264,8 @@ class PoolQuantBridge:
                     pay_ptr = q._alloc(total * dkv)
                     sca_ptr = q._alloc(total * 4)
                     pay_off, scale_off = pay_ptr - q._base, sca_ptr - q._base
-                    q._buf[pay_off: pay_off + total * dkv].view(torch.int8).view(-1).copy_(qi.reshape(-1))
-                    q._buf[scale_off: scale_off + total * 4].view(torch.float32).copy_(qs)
+                    q._buf[pay_off : pay_off + total * dkv].view(torch.int8).view(-1).copy_(qi.reshape(-1))
+                    q._buf[scale_off : scale_off + total * 4].view(torch.float32).copy_(qs)
                     for ci, si, r0, rows, _view in items:
                         addr_map[(ci, si)] = (pay_ptr + r0 * dkv, sca_ptr + r0 * 4)
                 _bridge_sync()
@@ -371,14 +371,14 @@ class PoolQuantBridge:
                     if not rows_total:
                         continue
                     pay_off, scale_off = pay_ptr - q._base, sca_ptr - q._base
-                    payload = q._buf[pay_off: pay_off + rows_total * dkv].view(torch.int8).view(rows_total, dkv)
-                    scale = q._buf[scale_off: scale_off + rows_total * 4].view(torch.float32)
+                    payload = q._buf[pay_off : pay_off + rows_total * dkv].view(torch.int8).view(rows_total, dkv)
+                    scale = q._buf[scale_off : scale_off + rows_total * 4].view(torch.float32)
                     deq = (payload.to(torch.float32) * scale.unsqueeze(1)).to(torch.bfloat16)
                     for ki, si, off, rows, view in items:
                         if int(r[ki]) != 0:
                             continue
                         dests.append(view)
-                        srcs.append(deq[off: off + rows])
+                        srcs.append(deq[off : off + rows])
                 if dests:
                     torch._foreach_copy_(dests, srcs)
                     _bridge_sync()

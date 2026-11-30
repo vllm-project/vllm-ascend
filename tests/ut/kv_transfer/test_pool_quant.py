@@ -66,7 +66,7 @@ class FakeStore:
                 if off + s > len(obj):
                     ok = False
                     break
-                ctypes.memmove(a, bytes(obj[off: off + s]), s)
+                ctypes.memmove(a, bytes(obj[off : off + s]), s)
                 off += s
             rc.append(0 if ok else 2)
         return rc
@@ -250,12 +250,15 @@ def test_exists_namespace_and_q8_keys_helper(init_state, monkeypatch):
     tensors = init_state()
     store = FakeStore()
     bridge = bridge_mod.try_bridge(store)
-    assert bridge.put_quantized(
-        store,
-        ["blk0"],
-        [[tensors[0].data_ptr()]],
-        [[8 * 2 * 512]],
-    ) is True
+    assert (
+        bridge.put_quantized(
+            store,
+            ["blk0"],
+            [[tensors[0].data_ptr()]],
+            [[8 * 2 * 512]],
+        )
+        is True
+    )
     assert store.exists(q8_keys(["blk0"])) == [1]
     assert store.exists(["blk0"]) == [0]  # raw key invisible under quant
     assert q8_keys(["a", "b"]) == ["q8:a", "q8:b"]
