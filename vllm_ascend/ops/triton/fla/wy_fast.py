@@ -104,6 +104,12 @@ def recompute_w_u_fwd(
     cu_seqlens: torch.LongTensor | None = None,
     chunk_indices: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    # The kernel indexes k/v with raw pointers assuming a contiguous [B, T, H, D]
+    # layout and never reads strides: a non-contiguous input silently produces
+    # wrong w/u (on Ascend, observed u cos 0.07-0.90 while w stayed correct
+    # because the caller had made k contiguous). No-op when already contiguous.
+    k = k.contiguous()
+    v = v.contiguous()
     B, T, Hg, K, V = *k.shape, v.shape[-1]
     H = v.shape[-2]
     BT = A.shape[-1]
