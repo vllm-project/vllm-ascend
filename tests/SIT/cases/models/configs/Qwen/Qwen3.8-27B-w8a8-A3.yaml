@@ -7,6 +7,7 @@ _envs: &envs
   TASK_QUEUE_ENABLE: "1"
   VLLM_USE_V2_MODEL_RUNNER: "1"
   SERVER_PORT: "DEFAULT_PORT"
+  TORCH_EXTENSIONS_DIR: "/tmp/qwen3-8-w8a8-a3/node-${NODE_INDEX}/dp-${DP_RANK}"
 test_cases:
   - name: "Qwen3.8-27B-w8a8-in128k"
     model: "Eco-Tech/Qwen3.8-27B-w8a8"
