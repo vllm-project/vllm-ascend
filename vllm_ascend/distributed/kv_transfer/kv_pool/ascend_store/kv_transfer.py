@@ -37,10 +37,7 @@ def get_bulk_by_memory_location(
     memory_locations: list[MemoryLocation],
     read_rank: int = 0,
 ) -> list[int] | None:
-    """Group and rotate homogeneous batches, then restore input key order.
-
-    Under PCP, read_rank is pcp_rank * tp_size + tp_rank.
-    """
+    """Rotate each memory-location batch by read_rank and restore the original key order."""
     if not len(keys) == len(addrs) == len(sizes) == len(memory_locations):
         raise ValueError("Bulk GET requires one buffer list and memory location per key")
     indices_by_location: dict[MemoryLocation, list[int]] = {MemoryLocation.DEVICE: [], MemoryLocation.HOST: []}

@@ -60,10 +60,7 @@ def hisparse_write_target(cache, metadata, num_input_rows, num_slot_rows):
 
 
 def prepare_pcp_mirror_staging(worker):
-    """Replace the Host slots before capture because Core has no staging resize API.
-
-    Core takes fresh slices of state.slots for each operation.
-    """
+    """Grow Host slot staging before capture. Core takes fresh slices for each operation."""
     staging = worker._slot_mapping_staging
     if staging is None:
         return

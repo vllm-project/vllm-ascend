@@ -42,7 +42,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import (
     CacheGroupSharding,
-    GroupShardingSpec,
     HiSparseTransferLayout,
     build_pool_key_namespace,
     has_hisparse_cache_layout,
@@ -347,7 +346,7 @@ class BaseKVPoolWorker(ABC):
             self.effective_heads_per_rank = tp_mismatch_info.effective_heads_per_rank
             self.num_sub_keys = tp_mismatch_info.num_sub_keys
 
-    def _hisparse_pcp_group_sharding(self) -> GroupShardingSpec:
+    def _hisparse_pcp_group_sharding(self) -> tuple[CacheGroupSharding, ...]:
         if self.pcp_size == 1 or not has_hisparse_cache_layout(self.kv_cache_config):
             return ()
         cache = cast(KVCacheConfig, self.kv_cache_config)

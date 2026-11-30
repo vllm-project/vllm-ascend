@@ -36,9 +36,6 @@ class CacheGroupSharding(NamedTuple):
     tp_replicas: int
 
 
-GroupShardingSpec = tuple[CacheGroupSharding, ...]
-
-
 def has_hisparse_cache_layout(config: KVCacheConfig | None) -> bool:
     """Detect HiSparse cache planning before or after Host pool sizing."""
     if config is None:
@@ -94,7 +91,7 @@ def build_pool_key_namespace(
     dcp_size: int,
     granularity: int,
     *,
-    group_sharding: GroupShardingSpec = (),
+    group_sharding: tuple[CacheGroupSharding, ...] = (),
 ) -> str:
     """Fingerprint the model and transferable pages, including cache group sharding under PCP."""
     model = vllm_config.model_config
