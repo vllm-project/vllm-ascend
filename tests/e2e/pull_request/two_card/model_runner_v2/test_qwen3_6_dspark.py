@@ -98,7 +98,6 @@ def _check_gdn_verification_logprobs(base_seq, comp_seq, prompt_idx):
         "ATB_MATMUL_SHUFFLE_K_ENABLE": "0",
         "HCCL_DETERMINISTIC": "true",
         "CLOSE_MATMUL_K_SHIFT": "1",
-        "VLLM_ASCEND_ENABLE_FUSED_MC2": "1",
     },
 )
 def test_qwen36_27b_dspark_acceptance_tp2(
