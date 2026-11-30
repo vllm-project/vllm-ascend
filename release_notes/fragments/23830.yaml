@@ -1,0 +1,6 @@
+pr: 23830
+entries:
+  - category: performance
+    text: >-
+      HiSparse batches contiguous MLA KV pages during MemFabric P/D Pull,
+      reducing the number of READ ranges.
