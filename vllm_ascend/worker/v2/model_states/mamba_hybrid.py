@@ -61,6 +61,18 @@ _COPY_BLOCK_SIZE = 1024
 _PREPROCESS_BLOCK_SIZE = 256
 
 
+def _copy_sampled_counts_before_commit(postprocess_state):
+    @wraps(postprocess_state)
+    def wrapped(self, idx_mapping, num_sampled, num_computed_tokens=None):
+        # post_update has finalized the sampled counts. A direct call for an
+        # unsampled PP chunk omits them and has its own copy path.
+        if num_computed_tokens is not None and self.copy_sampled_counts is not None:
+            self.copy_sampled_counts()
+        return postprocess_state(self, idx_mapping, num_sampled, num_computed_tokens)
+
+    return wrapped
+
+
 def _partition_gdn_groups(attn_groups: list[list[AttentionGroup]]):
     """Keep one full build per compatible GDN spec and preserve cache-group indices."""
     leaders: dict[tuple[KVCacheSpec, type[AscendGDNAttentionMetadataBuilder]], tuple[str, GDNGraphStateUpdater]] = {}
@@ -139,17 +151,13 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         ):
             self.copy_sampled_counts = runner._copy_num_computed_tokens_to_cpu
 
-    @wraps(MambaHybridModelState.postprocess_state)
+    @_copy_sampled_counts_before_commit
     def postprocess_state(
         self,
         idx_mapping: torch.Tensor,
         num_sampled: torch.Tensor | int,
         num_computed_tokens: torch.Tensor | None = None,
     ) -> None:
-        # Sampled counts are final after post_update. Start the D2H before
-        # RecoverSSM enqueues its commit on the compute stream.
-        if num_computed_tokens is not None and self.copy_sampled_counts is not None:
-            self.copy_sampled_counts()
         super().postprocess_state(idx_mapping, num_sampled, num_computed_tokens)
 
     def _get_aligned_state_index_views(self, indices: torch.Tensor) -> tuple[torch.Tensor, ...]:
