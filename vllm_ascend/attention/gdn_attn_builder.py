@@ -606,9 +606,20 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
 
         use_upstream_recurrent = False
         if self._USE_COMMON_KERNEL_METADATA and self.speculative_config:
-            if getattr(self.speculative_config, "enable_adaptive_verification", False):
-                # Variable query lengths must retain the previous accepted
-                # state offset on every supported adaptive backend.
+            adaptive = bool(getattr(self.speculative_config, "enable_adaptive_verification", False))
+            num_spec_decode_tokens = getattr(attn_metadata, "num_spec_decode_tokens", None)
+            # Non-adaptive spec rows satisfy 1 <= q_i <= num_spec + 1, so
+            # sum(q_i) < N * (num_spec + 1) iff at least one row is shorter.
+            has_short_spec_query = (
+                attn_metadata.num_spec_decodes > 0
+                and num_spec_decode_tokens is not None
+                and num_spec_decode_tokens < attn_metadata.num_spec_decodes * (self.num_spec + 1)
+            )
+            if adaptive or has_short_spec_query:
+                # Variable or shorter-than-full spec queries (including 0-draft
+                # or grammar-trimmed decode rows, and 1-token graph capture) may
+                # carry accepted_prev > query_len, exceeding the native
+                # packed-index recurrent API bound.
                 use_upstream_recurrent = True
             else:
                 # Fixed-length verification only opts into the workaround
@@ -992,9 +1003,14 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             adaptive = bool(
                 self.speculative_config and getattr(self.speculative_config, "enable_adaptive_verification", False)
             )
-            if not adaptive and not runtime_batch and not torch.any(num_decode_draft_tokens_cpu > 0).item():
-                # Static graph capture uses one-token dummy rows without
-                # runtime request metadata; retain its native decode route.
+            if (
+                not self._USE_COMMON_KERNEL_METADATA
+                and not adaptive
+                and not runtime_batch
+                and not torch.any(num_decode_draft_tokens_cpu > 0).item()
+            ):
+                # 310P runtime keeps zero-draft rows off the spec path
+                # (its model state requires drafts > 0); capture must match.
                 spec_sequence_masks_cpu.zero_()
             num_spec_decodes = int(spec_sequence_masks_cpu.sum())
             if num_spec_decodes == 0:
