@@ -111,6 +111,8 @@ configuration rather than the runner input or sampling interface.
 | [fused_gdn_gating.py](fused_gdn_gating.py) | Model/attention primitive or shared utility |
 | [gdn/gdn_recoverssm_commit.py](gdn/gdn_recoverssm_commit.py) | GDN RecoverSSM commit. [Operator documentation](docs/gdn_recoverssm_commit.md) |
 | [gdn/gdn_recoverssm_verify.py](gdn/gdn_recoverssm_verify.py) | GDN RecoverSSM verify. [Operator documentation](docs/gdn_recoverssm_verify.md) |
+| [gdn/gdn_tree_commit.py](gdn/gdn_tree_commit.py) | GDN tree speculative commit. [Operator documentation](docs/gdn_tree_commit.md) |
+| [gdn/gdn_tree_verify.py](gdn/gdn_tree_verify.py) | GDN tree speculative verify. [Operator documentation](docs/gdn_tree_verify.md) |
 | [glm5_next_cann_keypool.py](glm5_next_cann_keypool.py) | Model/attention primitive or shared utility |
 | [glm5_next_kpool_tail_compress.py](glm5_next_kpool_tail_compress.py) | Model/attention primitive or shared utility |
 | [glm5_next_lightning_indexer.py](glm5_next_lightning_indexer.py) | Model/attention primitive or shared utility |
@@ -137,6 +139,7 @@ configuration rather than the runner input or sampling interface.
 | [linearnorm/split_qkv_tp_rmsnorm_rope.py](linearnorm/split_qkv_tp_rmsnorm_rope.py) | Normalization/rotary fusion |
 | [mamba/causal_conv1d.py](mamba/causal_conv1d.py) | Model state/attention |
 | [mamba/compact_conv_state.py](mamba/compact_conv_state.py) | [RecoverSSM convolution compaction](docs/compact_conv_state.md) |
+| [mamba/gdn_tree_conv1d.py](mamba/gdn_tree_conv1d.py) | [GDN tree causal conv1d and state compaction](docs/gdn_tree_conv1d.md) |
 | [mamba/lightning_attn.py](mamba/lightning_attn.py) | Model state/attention |
 | [mamba/prepare_commit_plan.py](mamba/prepare_commit_plan.py) | [RecoverSSM commit planning](docs/prepare_commit_plan.md) |
 | [mamba/state_index.py](mamba/state_index.py) | Model state/attention |
@@ -163,6 +166,8 @@ configuration rather than the runner input or sampling interface.
 | [sfa_indexer_store.py](sfa_indexer_store.py) | Indexer cache publication; see [operator documentation](docs/sfa_indexer_store.md). |
 | [sparse_index_remap.py](sparse_index_remap.py) | Model/attention primitive or shared utility |
 | [spec_decode/dspark_swa_indices.py](spec_decode/dspark_swa_indices.py) | Model attention indices |
+| [spec_decode/tree_attn_merge.py](spec_decode/tree_attn_merge.py) | Split-KV draft-tree local attention and LSE merge. [Operator documentation](docs/tree_attn_merge.md) |
+| [spec_decode/tree_kv_commit.py](spec_decode/tree_kv_commit.py) | Single-launch multi-layer paged KV commit for draft trees. [Operator documentation](docs/tree_kv_commit.md) |
 | [step5/fused_add_rms_norm.py](step5/fused_add_rms_norm.py) | Fused optional FP32 residual add, RMSNorm, and BF16 output cast. [Operator documentation](docs/fused_add_rms_norm_cast.md) |
 | [step5/fused_qknorm_rope.py](step5/fused_qknorm_rope.py) | Step5 fused QK RMSNorm + NeoX RoPE with V passthrough. [Operator documentation](docs/step5_fused_qknorm_rope.md) |
 | [step5/gated_scale.py](step5/gated_scale.py) | Step5 head-wise attention gate: sigmoid + broadcast multiply fused on the caller's offset-0 gate base. [Operator documentation](docs/step5_gated_scale.md) |
