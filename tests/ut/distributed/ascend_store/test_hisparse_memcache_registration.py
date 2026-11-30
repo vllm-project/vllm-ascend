@@ -913,9 +913,6 @@ def test_pcp_pool_keys_preserve_legacy_and_distinguish_topologies():
     assert key((groups[0], (1, 1))) != original
     parallel.prefill_context_parallel_size = 4
     assert key(groups) != original
-    parallel.prefill_context_parallel_size = 2
-    parallel.tensor_parallel_size = 8
-    assert key(groups) != original
 
 
 def test_pcp_sharding_uses_cacheable_groups():

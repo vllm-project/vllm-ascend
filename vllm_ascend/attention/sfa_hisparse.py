@@ -131,7 +131,6 @@ class AscendHiSparseMetadata(AscendSFAMetadata):
     prefill: AscendHiSparsePrefillMetadata | None = None
     prefill_valid_token_mask: torch.Tensor | None = None
     hisparse_for_capture: bool = False
-    hisparse_num_write_tokens: int | None = None
 
 
 class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):

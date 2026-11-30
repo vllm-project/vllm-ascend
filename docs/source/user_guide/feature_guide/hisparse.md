@@ -132,14 +132,10 @@ a persistent pool. Use a versioned directory when replacing local weights.
 #### Request-sharded decode with AscendStore
 
 Use the AscendStore configuration above and set `--prefill-context-parallel-size`
-greater than 1. Keep `--scheduler-reserve-full-isl` enabled (the default) so the
-scheduler checks that the full input fits in the KV cache before admitting a request.
-
-- Run Prefill and Decode on the same node with DCP=1, PP=1, and KVPP disabled.
-  The `FULL` graph mode is unsupported.
-- Budget `host_pool_gib` per worker.
-- Existing external cache entries remain usable with PCP=1. Warm the external
-  cache when enabling PCP or changing the TP or PCP size of a PCP deployment.
+greater than 1.
+Run Prefill and Decode on the same node with DCP=1, PP=1, and KVPP disabled.
+The `FULL` graph mode is unsupported.
+Reuse existing external cache entries with PCP=1, and warm the cache after enabling PCP or changing TP or PCP size.
 
 ### Verifying the Feature
 
@@ -174,7 +170,7 @@ A request served from the local prefix cache may leave both counters unchanged.
 | `kv_connector` / `kv_role` | In `--kv-transfer-config`, use `MultiConnector` with one `HiSparseConnector` and one `AscendStoreConnector`. Set `kv_role=kv_both` on the parent and both children. |
 | `backend` / `load_async` | In the AscendStore child's `kv_connector_extra_config`, set `backend=memcache` and `load_async=true`. |
 | `use_layerwise` / `discard_partial_chunks` | In the AscendStore child's `kv_connector_extra_config`, keep `use_layerwise=false` and `discard_partial_chunks=true` for whole-block transfers. |
-| `ock.mmc.local_service.protocol` | Set to `host_tcp` in the configuration file named by `MMC_LOCAL_CONFIG_PATH`. |
+| `protocol` | Set to `host_tcp` in the MemCache local configuration. |
 | `hisparse_config.eager_host_mirror` | Set to `true` in `--attention-config`, including for Prefill-only saves. |
 | `prefill_context_parallel_size` | Use `1`, or a larger size with the request-sharded decode configuration above. |
 

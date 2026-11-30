@@ -52,19 +52,15 @@ def hisparse_write_target(cache, metadata, num_input_rows, num_slot_rows):
 
 
 def prepare_pcp_mirror_staging(worker):
-    """Grow Host slot staging before capture. Core takes fresh slices for each operation."""
-    staging = worker._slot_mapping_staging
-    if staging is None:
-        return
+    """Size pinned Host slot staging for gathered rows before graph capture."""
     config = worker.vllm_config
-    pcp_size = config.parallel_config.prefill_context_parallel_size
-    slots = staging.slots
-    # Keep Core's lookahead allowance alongside the gathered PCP rows.
-    capacity = config.scheduler_config.max_num_batched_tokens * pcp_size + worker.request_state_indices.numel() * (
-        config.num_lookahead_tokens + 1
+    capacity = (
+        config.scheduler_config.max_num_batched_tokens * config.parallel_config.prefill_context_parallel_size
+        + config.scheduler_config.max_num_seqs * (config.num_lookahead_tokens + 1)
     )
-    if slots.numel() < capacity:
-        staging.slots = torch.empty(capacity, dtype=slots.dtype, pin_memory=slots.is_pinned())
+    staging = worker._slot_mapping_staging
+    if staging is not None and staging.slots.numel() < capacity:
+        staging.slots = torch.empty(capacity, dtype=staging.slots.dtype, pin_memory=True)
 
 
 class PCPHiSparseConnector(ActiveKVConnector):
@@ -161,10 +157,8 @@ class PCPHiSparseConnector(ActiveKVConnector):
 
     def prepare_host_mirror(self):
         for leader, metadata in self._pcp_group_metadata:
-            num_write_tokens = metadata.hisparse_num_write_tokens
-            assert num_write_tokens is not None
             for cache in leader.index_group_caches:
-                cache.num_actual_tokens = num_write_tokens
+                cache.num_actual_tokens = metadata.hisparse_num_write_tokens
                 cache.req_id_per_token = (
                     metadata.req_id_per_token if self._pcp_write_request_ids is None else self._pcp_write_request_ids
                 )

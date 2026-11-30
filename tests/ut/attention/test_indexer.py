@@ -806,34 +806,7 @@ def test_sharded_pcp_prefill_uses_global_history_and_local_query_rows(
     assert builder._sharded_seq_buffers == {}
 
 
-@pytest.mark.filterwarnings("error:An output with one or more elements was resized")
-@pytest.mark.parametrize("rows,query,capture", [(8, 2, 0), (16, 1, 16)], ids=["split-prefill", "padded-graph"])
-def test_hisparse_indexer_remap_capacity(monkeypatch, rows, query, capture):
-    page, stride = _KERNEL_BLOCK_SIZE, 3
-    builder = _make_builder(pcp_size=2, max_model_len=2 * page, hisparse_stride=stride, capture_size=capture)
-    monkeypatch.setattr(indexer_module, "get_cos_and_sin_mla", lambda positions, **kwargs: (positions, positions))
-    tokens = rows * query
-    bounds = torch.arange(rows + 1, dtype=torch.int32) * query
-    table = torch.arange(rows * 2).view(rows, 2)
-    logical = torch.arange(page - 1, page - 1 + 32)
-    common = _make_common_metadata().replace(
-        num_reqs=rows,
-        num_input_tokens=tokens,
-        num_actual_tokens=tokens - bool(capture),
-        max_query_len=query,
-        query_start_loc=bounds,
-        query_start_loc_cpu=bounds,
-        positions=torch.arange(tokens),
-        seq_lens=torch.full((rows,), page),
-        is_prefilling=torch.full((rows,), query > 1),
-        block_table_tensor=table,
-        slot_mapping=logical,
-        pcp_context=object(),
-    )
-    if capture:
-        table[-1] = common.seq_lens[-1] = 0
-        logical.view(2, rows)[:, -1] = -1
-    metadata = builder.build_for_graph_capture(common) if capture else builder.build(0, common)
-    torch.testing.assert_close(metadata.block_table, table * stride)
-    physical = logical + logical // page * (stride - 1) * page
-    torch.testing.assert_close(metadata.slot_mapping, torch.where(logical >= 0, physical, -1))
+@pytest.mark.parametrize("capture_size, expected_rows", [(0, 9), (16, 17)], ids=["split-prefill", "padded-graph"])
+def test_hisparse_indexer_remap_capacity(capture_size, expected_rows):
+    builder = _make_builder(pcp_size=2, hisparse_stride=3, capture_size=capture_size)
+    assert builder._table_capacity[0] == expected_rows

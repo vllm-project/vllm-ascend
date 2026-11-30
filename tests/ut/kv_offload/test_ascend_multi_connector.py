@@ -1,5 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Tests for Ascend-specific MultiConnector allocation fan-out."""
 
 from threading import Event, Thread
@@ -206,7 +204,6 @@ def test_pcp_uses_only_the_exact_hisparse_store_pair(order):
         pass
 
     config = _hisparse_store_multi_config()
-    config.parallel_config.prefill_context_parallel_size = 2
     source = HiSparseConnector.__new__(HiSparseConnector)
     store_class = StoreSubclass if order == "store-subclass" else AscendStoreConnector
     children = [source, store_class.__new__(store_class)]

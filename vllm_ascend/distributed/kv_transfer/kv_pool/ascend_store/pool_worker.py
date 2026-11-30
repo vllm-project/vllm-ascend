@@ -6,7 +6,6 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator, Sequence
-from typing import cast
 
 import torch
 import vllm.envs as envs
@@ -348,10 +347,10 @@ class BaseKVPoolWorker(ABC):
     def _hisparse_pcp_group_sharding(self) -> tuple[tuple[int, int], ...]:
         if self.pcp_size == 1 or not has_hisparse_cache_layout(self.kv_cache_config):
             return ()
-        cache = cast(KVCacheConfig, self.kv_cache_config)
+        assert self.kv_cache_config is not None
         groups = []
         for group_id in self.cacheable_group_ids:
-            role = cache.kv_cache_groups[group_id].role
+            role = self.kv_cache_config.kv_cache_groups[group_id].role
             if role not in (KVCacheGroupRole.HISPARSE_SOURCE, KVCacheGroupRole.HISPARSE_INDEXER):
                 raise ValueError(f"Invalid HiSparse PCP group {group_id}: role={role}")
             groups.append((group_id, self.get_group_tp_size(group_id)))
@@ -1535,12 +1534,11 @@ class KVPoolWorker(BaseKVPoolWorker):
                 host_memory_group_ids=host_memory_group_ids,
             )
         if self.load_async:
-            read_rank = self.kvpp_rank if has_hisparse_cache_layout(self.kv_cache_config) else self.tp_rank
             self.kv_recv_thread = KVCacheStoreRecvingThread(
                 self.m_store,
                 self.token_database,
                 self.grouped_block_size,
-                read_rank,
+                self.kvpp_rank if has_hisparse_cache_layout(self.kv_cache_config) else self.tp_rank,
                 self.tp_size,
                 self.dcp_size,
                 invalid_block_ids=self._invalid_block_ids,
