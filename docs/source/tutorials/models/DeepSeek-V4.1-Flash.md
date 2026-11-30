@@ -1703,9 +1703,7 @@ Select the tab for the target hardware.
     `AscendStoreConnector` for Memcache access. Prefill looks up, loads, and
     stores reusable prefixes; Decode receives KV from Prefill. Set
     `use_layerwise: true` in the Prefill `AscendStoreConnector` child and
-    `use_layerwise: false` in the Decode child. Set `use_layerwise: true` in
-    both `MooncakeConnectorV2` children to use layerwise push transfer with the
-    proxy shown in [Section 5.3.1.4](#5314-start-the-proxy-and-verify-pooling).
+    `use_layerwise: false` in the Decode child.
 
     Both roles retain the MegaMoE, fastokens, and renderer settings from ordinary
     PD deployment. Prefill uses the same EPLB settings. Keep
@@ -1886,10 +1884,7 @@ Select the tab for the target hardware.
                     {
                         "kv_connector": "MooncakeConnectorV2",
                         "kv_role": "kv_consumer",
-                        "kv_port": 27010,
-                        "kv_connector_extra_config": {
-                            "use_layerwise": true
-                        }
+                        "kv_port": 27010
                     },
                     {
                         "kv_connector": "AscendStoreConnector",
@@ -1997,10 +1992,7 @@ Select the tab for the target hardware.
                     {
                         "kv_connector": "MooncakeConnectorV2",
                         "kv_role": "kv_producer",
-                        "kv_port": 26010,
-                        "kv_connector_extra_config": {
-                            "use_layerwise": true
-                        }
+                        "kv_port": 26010
                     },
                     {
                         "kv_connector": "AscendStoreConnector",
@@ -2025,24 +2017,41 @@ Select the tab for the target hardware.
 
     Each Prefill and Decode engine reports `Application startup complete.` in
     its terminal when startup is complete. Once all engines are ready, start
-    the layerwise proxy in a separate terminal inside the Prefill node's 950DT
-    container. Set `P_IP` and `D_IP` to the corresponding server IPs. Decode must
-    be able to reach the proxy at `$P_IP:1999`.
+    the proxy inside the 950DT container in a separate terminal on a node that
+    can reach both servers. This proxy serves `MooncakeConnectorV2` in
+    non-layerwise pull mode. The command starts four proxy workers on port
+    `1999` and registers all eight API endpoints for each role.
 
     ```shell
     P_IP="<PREFILL_IP>"
     D_IP="<DECODE_IP>"
 
-    python3 /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_example.py \
-        --host "$P_IP" \
+    python3 /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
+        --host 0.0.0.0 \
         --port 1999 \
+        --workers 4 \
         --prefiller-hosts "$P_IP" "$P_IP" "$P_IP" "$P_IP" "$P_IP" "$P_IP" "$P_IP" "$P_IP" \
         --prefiller-ports 7100 7101 7102 7103 7104 7105 7106 7107 \
         --decoder-hosts "$D_IP" "$D_IP" "$D_IP" "$D_IP" "$D_IP" "$D_IP" "$D_IP" "$D_IP" \
         --decoder-ports 7100 7101 7102 7103 7104 7105 7106 7107
     ```
 
-    Verify the service using [Section 5.6](#56-service-verification).
+    Check `GET /health` on every backend API endpoint (`7100-7107` on each
+    node) before sending requests through the proxy. The proxy's
+    `/healthcheck` reports configured instance counts, not backend readiness.
+    Verify the proxy and model entry with:
+
+    ```shell
+    export SERVICE_URL="http://<PROXY_IP>:1999"
+
+    curl -sS -o /dev/null -w 'HTTP %{http_code}\n' "$SERVICE_URL/healthcheck"
+    curl -sS "$SERVICE_URL/v1/models"
+    ```
+
+    The health request should return `HTTP 200`, and the model list should
+    contain `dsv41`. Reuse `SERVICE_URL` for the text request in
+    [Section 6.1](#61-text-request). Check the P/D logs for successful KV transfer.
+
     Send a long prompt to populate the pool, then reuse its prefix with a
     different suffix. Local prefix caching is enabled in this recipe, so an
     HBM cache hit alone does not demonstrate Memcache reuse. For an external-pool
