@@ -1555,12 +1555,10 @@ class NPUModelRunner(GPUModelRunner):
             )
 
         # Non-last PP stages receive rejections without owning a speculator.
-        if self.speculator is None and not self.sync_spec_pp_cpu_counts:
-            return
-        state = self.model_state
-        if isinstance(state, MambaHybridModelState) and getattr(state, "copy_sampled_counts", None) is not None:
-            return
-        self._copy_num_computed_tokens_to_cpu()
+        if (self.speculator is not None or self.sync_spec_pp_cpu_counts) and (
+            getattr(self.model_state, "copy_sampled_counts", None) is None
+        ):
+            self._copy_num_computed_tokens_to_cpu()
 
     def postprocess_num_computed_tokens(self, input_batch: AscendInputBatch) -> None:
         super().postprocess_num_computed_tokens(input_batch)
