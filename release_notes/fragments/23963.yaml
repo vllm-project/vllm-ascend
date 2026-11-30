@@ -1,0 +1,9 @@
+pr: 23963
+entries:
+  - category: bugfix
+    text: >-
+      Fixed malformed or repetitive outputs on GDN hybrid models (such as
+      Qwen3.5 and Qwen3-Next) when non-adaptive MTP speculative decoding
+      encounters zero-draft or grammar-trimmed steps (for example under
+      structured output), or when replaying 1-token decode graphs under
+      dynamic speculative decoding schedules with a `K=0` batch-size range.
