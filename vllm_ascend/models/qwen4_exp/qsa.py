@@ -568,6 +568,12 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         if request_plan is None:
             logger.info_once("QSA attention is using the CANN GBSA backend.")
             cu_q = getattr(attn_metadata, "qsa_request_cu_q", None)
+            prepared = getattr(attn_metadata, "qsa_gbsa_metadata", None)
+            # Draft steps can keep an earlier top-k selection as positions advance.
+            # The per-row path recovers its residual length from the saved tail.
+            if getattr(layer.indexer, "skip_topk", False):
+                cu_q = None
+                prepared = None
             result = qsa_gbsa_attention(
                 query[:num_tokens],
                 key_cache,
@@ -580,11 +586,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                 output[:num_tokens],
                 query_start_loc=cu_q,
                 max_query_len=max(attn_metadata.max_query_len, 1) if cu_q is not None else 1,
-                prepared_metadata=getattr(
-                    attn_metadata,
-                    "qsa_gbsa_metadata",
-                    None,
-                ),
+                prepared_metadata=prepared,
             )
             if getattr(attn_metadata, "pcp_full_graph", False):
                 result.masked_fill_(logical_positions[:num_tokens, None, None] < 0, 0)
@@ -734,7 +736,7 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
             )
         # A packed query segment is the causal suffix of its request. Graph
         # padding and PCP sharding can break that relationship.
-        elif not full_graph_mode and pcp_context is None and common_attn_metadata.graph_pad_size < 0:
+        elif not full_graph_mode and pcp_context is None and getattr(common_attn_metadata, "graph_pad_size", -1) < 0:
             n = common_attn_metadata.num_reqs
             starts = common_attn_metadata.query_start_loc_cpu[: n + 1].tolist()
             if (

@@ -234,6 +234,7 @@ def test_qsa_gbsa_preparation_reuses_saved_mtp_tail(current_visible: int) -> Non
     torch.testing.assert_close(counts.cpu(), torch.tensor([[512]], dtype=torch.int32), rtol=0, atol=0)
     torch.testing.assert_close(visible.cpu(), torch.tensor([2050], dtype=torch.int32), rtol=0, atol=0)
 
+
 @pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend A5 GBSA")
 @pytest.mark.parametrize("query_width", [1, 3])
 @torch.inference_mode()
@@ -280,6 +281,10 @@ def test_qsa_request_page_table_graph_replay(query_width):
                 [p if length else -1 for count, length in zip(counts, lengths) for p in range(length - count, length)]
             )
         )
+        # LI-v2 records the visible residual tokens in the final three slots.
+        visible = raw.logical_positions.add(1)
+        tail = visible[:, None] // 4 * 4 + torch.arange(3, device=visible.device)
+        layer.topk_indices_buffer[:, -3:] = torch.where(tail < visible[:, None], tail, -1)
         common = AscendCommonAttentionMetadata(
             query_start_loc=offsets,
             query_start_loc_cpu=starts,
