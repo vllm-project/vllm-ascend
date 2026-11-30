@@ -38,6 +38,83 @@ logger = init_logger_ascend(__name__)
 class EagerAttentionMixin:
     """Eager Prefill and Decode request execution."""
 
+    def _select_sparse_prefill_fallback(
+        self,
+        q_index,
+        w_index,
+        pool,
+        pooled_history,
+        fallback_pool,
+        groups,
+        logical,
+        first_position,
+        *,
+        use_cann_sparse,
+        can_store_bf16,
+    ):
+        score_pool = pool
+        if pooled_history is not None and pooled_history.dtype == torch.bfloat16:
+            if fallback_pool is None:
+                fallback_pool = pooled_history.float()
+            score_pool = fallback_pool[:groups]
+        select_candidates = sparse_candidates
+        if use_cann_sparse:
+            from .prefill_ops.indexer import select_partial_prefill_pool
+
+            select_candidates = select_partial_prefill_pool
+        if use_cann_sparse or can_store_bf16:
+            q_index = q_index.float()
+        selected = select_candidates(
+            q_index,
+            w_index,
+            score_pool,
+            logical,
+            self.indexer.ratio,
+            self.indexer.budget,
+        )
+        if use_cann_sparse and first_position >= self.indexer.budget * self.indexer.ratio:
+            # LightningIndexer emits int32. Cast just the fallback rows so
+            # the mixed batch stays int32 through concatenation and CANN.
+            selected = selected.to(torch.int32)
+        return selected, fallback_pool
+
+    def _write_early_prefill_windows(
+        self, prefill_query, shared_kv, first_position, history_start, seq_len, start, dtype, wv, write_output
+    ):
+        from .prefill_ops.fusions import attend_window_chunks
+
+        early_contexts = attend_window_chunks(
+            prefill_query,
+            shared_kv,
+            first_position,
+            history_start,
+            min(self.window, seq_len),
+            self.learnable_sink_param,
+            self.scale,
+            self.latent_dim,
+            QUERY_CHUNK,
+            dtype,
+        )
+        for offset, context in early_contexts:
+            lo = start + offset
+            write_output(lo, lo + context.size(0), _head_bmm(context, wv))
+
+    def _attend_prefill_window_tail(self, query, cache, block_table, block_size, seq_len, loop_stop, stop, snapshot, wv):
+        context = attend_c8_window(
+            query[loop_stop:stop],
+            cache,
+            block_table,
+            block_size,
+            seq_len,
+            self.learnable_sink_param,
+            self.scale,
+            window=self.window,
+        )
+        if snapshot is not None:
+            logical = torch.arange(seq_len - (stop - loop_stop), seq_len, device=query.device)
+            snapshot[loop_stop:stop, : self.window].copy_(window_candidates(logical, self.window))
+        return _head_bmm(context, wv)
+
     def _attend_eager(self, meta, cache, block_size, hidden, q_c, positions, query, wv, out, *, reuse_output=False):
         parts = [] if reuse_output else None
 
@@ -263,23 +340,9 @@ class EagerAttentionMixin:
             li_tail = None
             processed_until = start
             if batch_early_window:
-                from .prefill_ops.fusions import attend_window_chunks
-
-                early_contexts = attend_window_chunks(
-                    prefill_query,
-                    shared_kv,
-                    first_position,
-                    history_start,
-                    min(self.window, seq_len),
-                    self.learnable_sink_param,
-                    self.scale,
-                    self.latent_dim,
-                    QUERY_CHUNK,
-                    query.dtype,
+                self._write_early_prefill_windows(
+                    prefill_query, shared_kv, first_position, history_start, seq_len, start, query.dtype, wv, write_output
                 )
-                for offset, context in early_contexts:
-                    lo = start + offset
-                    write_output(lo, lo + context.size(0), _head_bmm(context, wv))
                 processed_until = loop_stop
             chunk = 1 if verify else QUERY_CHUNK
             early_fusion = (
@@ -389,30 +452,18 @@ class EagerAttentionMixin:
                                 tail=li_tail[lo - start : hi - start],
                             )
                         else:
-                            score_pool = pool
-                            if pooled_history is not None and pooled_history.dtype == torch.bfloat16:
-                                if fallback_pool is None:
-                                    fallback_pool = pooled_history.float()
-                                score_pool = fallback_pool[:groups]
-                            select_candidates = sparse_candidates
-                            if use_cann_sparse:
-                                from .prefill_ops.indexer import select_partial_prefill_pool
-
-                                select_candidates = select_partial_prefill_pool
-                            if use_cann_sparse or can_store_bf16:
-                                q_index = q_index.float()
-                            selected = select_candidates(
+                            selected, fallback_pool = self._select_sparse_prefill_fallback(
                                 q_index,
                                 w_index,
-                                score_pool,
+                                pool,
+                                pooled_history,
+                                fallback_pool,
+                                groups,
                                 logical,
-                                self.indexer.ratio,
-                                self.indexer.budget,
+                                first_position,
+                                use_cann_sparse=use_cann_sparse,
+                                can_store_bf16=can_store_bf16,
                             )
-                            if use_cann_sparse and seq_len - num_queries >= self.indexer.budget * self.indexer.ratio:
-                                # LightningIndexer emits int32. Cast just the fallback rows so
-                                # the mixed batch stays int32 through concatenation and CANN.
-                                selected = selected.to(torch.int32)
                         if batch_sparse:
                             candidate_rows.append(selected)
                             continue
@@ -445,20 +496,9 @@ class EagerAttentionMixin:
                 )
                 write_output(lo, hi, value)
             if loop_stop < stop:
-                context = attend_c8_window(
-                    query[loop_stop:stop],
-                    cache,
-                    block_table,
-                    block_size,
-                    seq_len,
-                    self.learnable_sink_param,
-                    self.scale,
-                    window=self.window,
+                value = self._attend_prefill_window_tail(
+                    query, cache, block_table, block_size, seq_len, loop_stop, stop, snapshot, wv
                 )
-                if snapshot is not None:
-                    logical = torch.arange(seq_len - (stop - loop_stop), seq_len, device=query.device)
-                    snapshot[loop_stop:stop, : self.window].copy_(window_candidates(logical, self.window))
-                value = _head_bmm(context, wv)
                 write_output(loop_stop, stop, value)
                 logger.info_once(
                     "HYV4 Prefill uses CANN KvQuantSparseFlashAttentionV2 for sliding windows. "
