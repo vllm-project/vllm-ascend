@@ -834,8 +834,9 @@ class NPUPlatform(Platform):
         # 8.Setup worker class, custom ops and scheduler (ascend_config -> vllm_config).
         _setup_worker_and_scheduler(vllm_config, ascend_config)
 
-        # 9.Validate SFA / DCP / KV and SP consistency (vllm_config)
-        _validate_sfa_dcp_kv_sp(vllm_config)
+        # 9.Validate DCP KV interleave and sequence parallelism (vllm_config).
+        _validate_initial_dcp_kv_interleave(vllm_config)
+        _validate_sequence_parallelism(vllm_config)
 
         # 10.Set pytorch NPU allocator env (vllm_config)
         _set_pytorch_npu_alloc_env(vllm_config)
@@ -1852,63 +1853,71 @@ def _downgrade_swa_bounded_replay(vllm_config: VllmConfig, ascend_config) -> Non
     )
 
 
-def _validate_sfa_dcp_kv_sp(vllm_config: VllmConfig) -> None:
+def _uses_kimi_fp8_mooncake(vllm_config: VllmConfig) -> bool:
+    transfer_config = vllm_config.kv_transfer_config
+    return (
+        getattr(vllm_config.model_config, "architecture", None) == "KimiK31ForConditionalGeneration"
+        and vllm_config.cache_config.cache_dtype == "fp8"
+        and transfer_config is not None
+        and transfer_config.kv_connector in ("MooncakeConnectorV2", "MooncakePullConnector")
+    )
+
+
+def validate_dcp_kv_interleave(vllm_config: VllmConfig, block_size: int) -> None:
     parallel_config = vllm_config.parallel_config
-    cache_config = vllm_config.cache_config
-    model_config = vllm_config.model_config
+    kv_transfer_config = vllm_config.kv_transfer_config
 
     use_dcp = parallel_config.decode_context_parallel_size > 1
-    use_sparse = model_uses_sfa_sparse(model_config)
-    # Hybrid Kimi enlarges manager blocks to hold KDA state pages. The
-    # Mooncake pull path transfers kernel blocks and retains the DCP token
-    # interleave; changing that interleave after worker initialization would
-    # reinterpret the already allocated block tables.
-    interleave = parallel_config.cp_kv_cache_interleave_size
+    use_sparse = model_uses_sfa_sparse(vllm_config.model_config)
+    # Consecutive KV tokens assigned to one DCP rank before switching ranks.
+    cp_kv_cache_interleave_size = parallel_config.cp_kv_cache_interleave_size
+
+    # Hybrid Kimi can use larger KV manager blocks to fit KDA state pages.
+    # Mooncake pulls attention KV in kernel blocks, so the DCP interleave
+    # may be smaller than the manager block. It must divide the manager
+    # block size and be a multiple of the kernel block size.
     hybrid_kernel_interleave = (
-        getattr(model_config, "architecture", None) == "KimiK31ForConditionalGeneration"
-        and cache_config.cache_dtype == "fp8"
-        and vllm_config.kv_transfer_config is not None
-        and vllm_config.kv_transfer_config.kv_connector in ("MooncakeConnectorV2", "MooncakePullConnector")
-        and interleave > 0
-        and cache_config.block_size % interleave == 0
+        _uses_kimi_fp8_mooncake(vllm_config)
+        and cp_kv_cache_interleave_size > 0
+        and block_size % cp_kv_cache_interleave_size == 0
     )
     if use_dcp and hybrid_kernel_interleave:
         from vllm.v1.worker.utils import select_common_block_size
 
         from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 
-        kernel_block_size = select_common_block_size(cache_config.block_size, [AscendSFABackend])
-        if interleave % kernel_block_size:
+        kernel_block_size = select_common_block_size(block_size, [AscendSFABackend])
+        if cp_kv_cache_interleave_size % kernel_block_size:
             raise ValueError(
                 "Mooncake local DCP interleave must be a positive multiple of the kernel block size: "
-                f"interleave={interleave}, kernel_block_size={kernel_block_size}"
+                f"interleave={cp_kv_cache_interleave_size}, kernel_block_size={kernel_block_size}"
             )
     if (
-        vllm_config.kv_transfer_config is not None
-        and cache_config.block_size != parallel_config.cp_kv_cache_interleave_size
+        kv_transfer_config is not None
+        and block_size != cp_kv_cache_interleave_size
         and use_dcp
         and not hybrid_kernel_interleave
     ):
-        raise AssertionError(
-            f"cp_kv_cache_interleave_size({parallel_config.cp_kv_cache_interleave_size}) "
-            f"and block_size({cache_config.block_size}) "
+        raise ValueError(
+            f"cp_kv_cache_interleave_size({cp_kv_cache_interleave_size}) and block_size({block_size}) "
             "needs to be equal if DCP is enabled in P/D disaggregate and kv pool scenario."
         )
 
-    if (
-        use_sparse
-        and use_dcp
-        and parallel_config.cp_kv_cache_interleave_size != cache_config.block_size
-        and not hybrid_kernel_interleave
-    ):
+    if use_sparse and use_dcp and cp_kv_cache_interleave_size != block_size and not hybrid_kernel_interleave:
         logger.warning_once(
             "The current SFA decode-context-parallel implementation requires "
-            f"cp_kv_cache_interleave_size({parallel_config.cp_kv_cache_interleave_size})"
-            f" == block_size({cache_config.block_size}). "
-            f"Override cp_kv_cache_interleave_size to {cache_config.block_size}."
+            f"cp_kv_cache_interleave_size({cp_kv_cache_interleave_size})"
+            f" == block_size({block_size}). "
+            f"Override cp_kv_cache_interleave_size to {block_size}."
         )
-        vllm_config.parallel_config.cp_kv_cache_interleave_size = cache_config.block_size
+        parallel_config.cp_kv_cache_interleave_size = block_size
 
+
+def _validate_initial_dcp_kv_interleave(vllm_config: VllmConfig) -> None:
+    validate_dcp_kv_interleave(vllm_config, vllm_config.cache_config.block_size)
+
+
+def _validate_sequence_parallelism(vllm_config: VllmConfig) -> None:
     if enable_sp(vllm_config):
         if vllm_config.parallel_config.tensor_parallel_size <= 1:
             raise AssertionError("Sequence parallelism is only supported when tp_size > 1.")

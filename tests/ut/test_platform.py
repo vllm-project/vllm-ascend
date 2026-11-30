@@ -31,8 +31,8 @@ from vllm_ascend.platform import (
     _validate_deepseek_v41_adaptive_config,
     _validate_draft_decode_context_parallel_config,
     _validate_eplb_config,
+    _validate_initial_dcp_kv_interleave,
     _validate_parallel_config,
-    _validate_sfa_dcp_kv_sp,
     _validate_target_dcp_config,
 )
 from vllm_ascend.utils import (
@@ -50,11 +50,8 @@ def test_kimi_hybrid_pd_keeps_kernel_interleave_after_manager_block_growth(block
         parallel_config=SimpleNamespace(decode_context_parallel_size=8, cp_kv_cache_interleave_size=interleave),
         kv_transfer_config=SimpleNamespace(kv_connector="MooncakeConnectorV2"),
     )
-    with (
-        patch("vllm_ascend.platform.model_uses_sfa_sparse", return_value=True),
-        patch("vllm_ascend.platform.enable_sp", return_value=False),
-    ):
-        _validate_sfa_dcp_kv_sp(config)
+    with patch("vllm_ascend.platform.model_uses_sfa_sparse", return_value=True):
+        _validate_initial_dcp_kv_interleave(config)
     assert config.parallel_config.cp_kv_cache_interleave_size == interleave
 
 
@@ -68,10 +65,9 @@ def test_kimi_hybrid_pd_rejects_sub_kernel_interleave(connector, interleave):
     )
     with (
         patch("vllm_ascend.platform.model_uses_sfa_sparse", return_value=True),
-        patch("vllm_ascend.platform.enable_sp", return_value=False),
         pytest.raises(ValueError, match="interleave.*kernel block size"),
     ):
-        _validate_sfa_dcp_kv_sp(config)
+        _validate_initial_dcp_kv_interleave(config)
 
 
 @pytest.mark.parametrize(
@@ -606,14 +602,12 @@ class TestNPUPlatform(TestBase):
             "vllm_ascend.core.kv_cache_config_builder.AscendKVCacheConfigBuilder"
         )
 
-    @patch("vllm_ascend.platform.enable_sp", return_value=False)
     @patch("vllm_ascend.platform.enable_sfa_dcp_replicated_indexer", return_value=True)
     @patch("vllm_ascend.platform.model_uses_sfa_sparse", return_value=True)
     def test_sfa_dcp_replicated_indexer_aligns_interleave_to_block_size(
         self,
         _mock_sparse,
         _mock_replicated_indexer,
-        _mock_enable_sp,
     ):
         vllm_config = self.mock_vllm_config()
         vllm_config.parallel_config.decode_context_parallel_size = 8
@@ -622,7 +616,7 @@ class TestNPUPlatform(TestBase):
         vllm_config.cache_config.block_size = 128
 
         with patch("vllm_ascend.platform.logger.warning_once") as mock_warning:
-            _validate_sfa_dcp_kv_sp(vllm_config)
+            _validate_initial_dcp_kv_interleave(vllm_config)
 
         self.assertEqual(
             vllm_config.parallel_config.cp_kv_cache_interleave_size,
