@@ -514,7 +514,7 @@ def _maybe_fused_add_rms_norm_quant(norm, hidden_states, residual):
         norm.weight,
         beta=norm.bias,
         epsilon=norm.variance_epsilon,
-        output_mask=[True, False],
+        output_mask=[True, True],
     )
     prepared = PreparedLinearInput(
         quantized=output[0],
