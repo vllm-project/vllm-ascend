@@ -301,6 +301,58 @@ def test_pcp_prefix_hit_prepare_uses_compact_replay(state, monkeypatch):
     assert state._gather.call_args.args[0].encoder_replay_start.tolist() == [14, 14]
 
 
+@pytest.mark.parametrize("keep_prompt_rows", [False, True])
+def test_pcp_prefix_hit_keeps_global_window_with_local_padding(state, monkeypatch, keep_prompt_rows):
+    # PCP4 splits each 256-token query into eight 32-token chunks.
+    # Rank 0 owns the first and last chunks of each of the 16 queries.
+    num_reqs, query_len, chunk_len = 16, 256, 32
+    prefix_len = 16384 - query_len
+    request_ids = np.arange(num_reqs, dtype=np.int32)
+    local_width = num_reqs * 2 * chunk_len
+    state.config.parallel_config.prefill_context_parallel_size = 4
+    state.config.scheduler_config.max_num_seqs = num_reqs
+    state.config.scheduler_config.max_num_batched_tokens = num_reqs * query_len
+    state.layers.window = 128
+    state = replay_mod.DecoderReplayState(state.config, state.layers, torch.device("cpu"))
+    state.keeps_rows[0] = keep_prompt_rows
+    state.slots = torch.empty((1, num_reqs * query_len), dtype=torch.int64)
+    monkeypatch.setattr(state, "_gather", Mock())
+    monkeypatch.setattr(state, "_build_metadata", Mock(return_value={}))
+    build_pcp_context = Mock(return_value=object())
+    monkeypatch.setattr(state, "_build_replay_pcp_context", build_pcp_context)
+
+    local_batch = SimpleNamespace(
+        num_reqs=2 * num_reqs,
+        is_dummy=False,
+        num_tokens_after_padding=local_width,
+        query_start_loc_np=np.arange(2 * num_reqs + 1, dtype=np.int32) * chunk_len,
+        seq_lens_np=np.tile([prefix_len + chunk_len, prefix_len + query_len], num_reqs),
+        idx_mapping_np=np.repeat(request_ids, 2),
+    )
+    global_batch = SimpleNamespace(
+        num_reqs=num_reqs,
+        query_start_loc_np=np.arange(num_reqs + 1, dtype=np.int32) * query_len,
+        seq_lens_np=np.full(num_reqs, prefix_len + query_len, dtype=np.int32),
+        is_prefilling_np=np.ones(num_reqs, dtype=np.bool_),
+        idx_mapping_np=request_ids,
+    )
+    replay_inputs = replay_mod.DecoderReplayInputs(
+        local_batch,
+        (),
+        state.slots,
+        [],
+        torch.zeros(local_batch.num_reqs, dtype=torch.int32),
+        SimpleNamespace(global_batch=global_batch),
+    )
+
+    state.prepare(replay_inputs, CUDAGraphMode.NONE)
+
+    assert state.layers.num_padded_rows == local_width
+    assert state.layers.rows.numel() == (num_reqs + keep_prompt_rows) * chunk_len
+    global_kept = build_pcp_context.call_args.args[1]
+    assert global_kept.tolist() == [query_len if keep_prompt_rows else 128] + [128] * (num_reqs - 1)
+
+
 def test_pcp_decoder_replay_keeps_prompt_logprob_rows(state):
     state.keeps_rows[0] = True
     local_batch = SimpleNamespace(num_reqs=1, num_tokens_after_padding=4, is_dummy=False)
