@@ -189,20 +189,27 @@ class AscendSFAKVOffloadMetadataBuilder(AscendSFAMetadataBuilder):
         layer_names: list[str],
         vllm_config: VllmConfig,
         device: torch.device,
-        metadata_cls: type[AscendSFAOffloadMetadata] | None = None,
+        metadata_cls: type[AscendSFAMetadata] | None = None,
         supports_dcp_with_varlen: bool = False,
     ):
+        # Metadata follows each cache spec's planned placement. Ordinary MTP
+        # uses Host offload; explicitly device-resident groups use native
+        # metadata without entering the Host pipeline.
+        self.store_on_host = bool(getattr(kv_cache_spec, "store_on_host", True))
         cfg = get_ascend_config().sparse_kv_offload_config
-        _validate_fused_copy_sfa_config(vllm_config, cfg)
+        if self.store_on_host:
+            _validate_fused_copy_sfa_config(vllm_config, cfg)
+        if metadata_cls is None:
+            metadata_cls = AscendSFAOffloadMetadata if self.store_on_host else AscendSFAMetadata
         super().__init__(
             kv_cache_spec,
             layer_names,
             vllm_config,
             device,
-            metadata_cls if metadata_cls is not None else AscendSFAOffloadMetadata,
+            metadata_cls,
             supports_dcp_with_varlen,
         )
-        self.use_fused_copy_sfa = cfg.use_fused_copy_sfa
+        self.use_fused_copy_sfa = self.store_on_host and cfg.use_fused_copy_sfa
         if self.use_fused_copy_sfa:
             self._init_copy_sfa_metadata_buffers(vllm_config, device)
         kv_transfer_config = vllm_config.kv_transfer_config
@@ -311,6 +318,17 @@ class AscendSFAKVOffloadMetadataBuilder(AscendSFAMetadataBuilder):
         metadata.copy_sfa_reuse_logical_lens = None
         metadata.copy_sfa_copy_src_offsets = None
         if not self.use_fused_copy_sfa:
+            # The normalization below only runs on the fused copy path. Without
+            # it a decode-only batch keeps the ChunkedPrefill state that
+            # build_attn_state derives from its multi-token query, so the sparse
+            # offload mistakes the MTP draft/verify step for prefill and refuses
+            # to read the offloaded device KV cache.
+            if num_prefills == 0 and num_decodes > 0:
+                metadata.attn_state = (
+                    AscendAttentionState.SpecDecoding
+                    if common_attn_metadata.max_query_len > 1
+                    else AscendAttentionState.DecodeOnly
+                )
             return metadata
         if draft_index is None:
             draft_index = getattr(common_attn_metadata, "copy_sfa_draft_index", None)
@@ -474,8 +492,10 @@ class AscendSFAKVOffloadMetadataBuilder(AscendSFAMetadataBuilder):
         common_attn_metadata: AscendCommonAttentionMetadata,
         fast_build: bool = False,
         **kwargs: Any,
-    ) -> AscendSFAOffloadMetadata:
+    ) -> AscendSFAMetadata:
         metadata = super().build(common_prefix_len, common_attn_metadata, fast_build, **kwargs)
+        if not self.store_on_host:
+            return metadata
         return self._populate_offload_metadata(cast(AscendSFAOffloadMetadata, metadata), common_attn_metadata)
 
     def build_for_drafting(
@@ -483,12 +503,14 @@ class AscendSFAKVOffloadMetadataBuilder(AscendSFAMetadataBuilder):
         common_attn_metadata: AscendCommonAttentionMetadata,
         draft_index: int,
         **kwargs: Any,
-    ) -> AscendSFAOffloadMetadata:
+    ) -> AscendSFAMetadata:
         metadata = super().build_for_drafting(
             common_attn_metadata,
             draft_index,
             **kwargs,
         )
+        if not self.store_on_host:
+            return metadata
         return self._populate_offload_metadata(
             cast(AscendSFAOffloadMetadata, metadata), common_attn_metadata, draft_index
         )
@@ -1186,7 +1208,7 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
             or self._fused_overlap_selection_capacity[3] < cache_blocks_per_row
             or self.selection_kv_block_table.device != device
             or self.selection_kv_block_status.device != device
-            or self.selection_membership_map.device.type != "cpu"
+            or not get_sparse_kv_offload_manager().is_fused_membership_storage(self.selection_membership_map)
             or self.fused_overlap_last_req_ids.device != device
         )
         if needs_realloc:
@@ -1265,10 +1287,15 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
                 )
         req_ids = attn_metadata.req_ids_tensor[:num_reqs].to(device=device, dtype=torch.long)
         current_req_ids = req_ids[token_to_req]
+        # Reused buffers may have more capacity than this step has active rows.
+        selection_kv_block_status = selection_kv_block_status[:num_tokens]
+        topk_head_count = selection_kv_block_status.shape[1]
         # Row reuse by a different request: drop the whole selection status row.
         changed_rows = last_req_ids != current_req_ids
         selection_kv_block_status.masked_fill_(changed_rows.view(num_tokens, 1, 1), -1)
-        membership_rows = selection_membership_map.reshape(num_tokens, -1, selection_membership_map.shape[-1])
+        membership_rows = selection_membership_map[: num_tokens * topk_head_count].reshape(
+            num_tokens, topk_head_count, selection_membership_map.shape[-1]
+        )
         membership_control = membership_rows[
             ...,
             FSA_SELECTION_MEMBERSHIP_CONTROL_OFFSET_INT16_CNT : FSA_SELECTION_MEMBERSHIP_CONTROL_OFFSET_INT16_CNT
@@ -1332,19 +1359,9 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
             raise RuntimeError(
                 f"fused_overlap token_to_req length mismatch: got {token_to_req.numel()} for num_tokens={num_tokens}"
             )
-        invalid_req_mapping = (token_to_req < 0) | (token_to_req >= num_reqs)
-        if bool(invalid_req_mapping.any().item()):
-            raise RuntimeError(
-                "fused_overlap token_to_req contains request indices outside "
-                f"decode request range: num_tokens={num_tokens} num_reqs={num_reqs}"
-            )
-        q_cum_last = int(full_q_actual_seq[-1].item())
-        if q_cum_last != num_tokens:
-            raise RuntimeError(
-                "fused_overlap TND full_q_actual_seq must end at num_tokens: "
-                f"full_q_actual_seq[-1]={q_cum_last} num_tokens={num_tokens} "
-                f"num_reqs={num_reqs}"
-            )
+        # Request maps and query offsets are prepared before forward. Keep
+        # validation structural so eager drafting does not synchronize the
+        # device stream to read these values back.
 
     def _flatten_fused_overlap_mtp_to_token_batch(
         self,
@@ -1371,11 +1388,7 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
             .to(dtype=torch.int32)
             .contiguous()
         )
-        if not _EXTRA_CTX.capturing and bool((token_kv_lens <= 0).any().item()):
-            raise RuntimeError(
-                "fused_overlap MTP flatten produced non-positive per-token kv lenses: "
-                f"token_kv_lens={token_kv_lens.detach().cpu().tolist()}"
-            )
+        # Keep flattening on device without scalar reads during eager drafting.
         token_q_cum = torch.arange(1, num_tokens + 1, device=device, dtype=torch.int32).contiguous()
         token_block_table = full_kv_block_table[token_to_req].contiguous()
         return token_q_cum, token_kv_lens, token_block_table
