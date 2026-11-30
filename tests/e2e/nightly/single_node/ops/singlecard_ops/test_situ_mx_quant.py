@@ -7,10 +7,10 @@ import math
 import pytest
 import torch
 import torch_npu  # noqa: F401
+from cann_ops_nn import situ_mx_quant
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.ops.situ_mx_quant import situ_mx_quant
 
 SITU_BETA = 4.0
 SITU_LINEAR_BETA = 25.0

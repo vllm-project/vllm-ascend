@@ -24,12 +24,12 @@ from unittest.mock import patch
 import torch
 import torch.distributed as dist
 import torch_npu
+from cann_ops_nn import situ_mx_quant
 
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import build_fused_experts_input
 from vllm_ascend.ops.fused_moe.moe_comm_method import FusedMC2CommImpl
 from vllm_ascend.ops.fused_moe.moe_utils import load_cann_mega_moe_ops, select_mega_moe_activation_kwargs
 from vllm_ascend.ops.fused_moe.token_dispatcher import TokenDispatcherWithMC2
-from vllm_ascend.ops.situ_mx_quant import situ_mx_quant
 from vllm_ascend.quantization.methods.w4a8 import w4a8_mxfp4
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import bootstrap_custom_op_env

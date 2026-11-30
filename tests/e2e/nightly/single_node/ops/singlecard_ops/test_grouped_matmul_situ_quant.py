@@ -5,10 +5,10 @@
 import pytest
 import torch
 import torch_npu
+from cann_ops_nn import situ_mx_quant
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.ops.situ_mx_quant import situ_mx_quant
 from vllm_ascend.utils import enable_custom_op
 
 
