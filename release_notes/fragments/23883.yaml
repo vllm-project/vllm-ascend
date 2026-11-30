@@ -1,0 +1,4 @@
+pr: 23883
+entries:
+  - category: bugfix
+    text: Fixed decode worker startup on Ascend A3 for INT8 Kimi-K3 deployments with NoPE attention and MLAPO enabled.
