@@ -1,0 +1,8 @@
+pr: 23974
+entries:
+  - category: feature
+    text: >-
+      Ascend 950 users can select the FLA backend for GLM-5.3-Flash
+      RecoverSSM Verify on pure speculative BF16 batches with
+      additional_config.kda_verify_backend="fla" and a compatible FLA
+      GLM RecoverSSM V2 build. The default backend is Triton.
