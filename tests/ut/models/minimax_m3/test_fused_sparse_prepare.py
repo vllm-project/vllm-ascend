@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
 import torch
 
+from vllm_ascend.models.minimax_m3 import minimax_m3
 from vllm_ascend.models.minimax_m3.minimax_m3 import MiniMaxM3SparseAttention
 from vllm_ascend.models.minimax_m3.msa_m3 import (
     minimax_m3_fused_sparse_forward,
@@ -151,12 +152,13 @@ def test_fused_op_routes_to_layer_and_fake_has_no_side_effects():
 
 
 @pytest.mark.parametrize("use_dspark", [False, True])
-def test_fused_cache_insert_precedes_indexer_and_attention(use_dspark):
+@pytest.mark.parametrize("fused", [False, True])
+def test_sparse_layerwise_cache_transfer_order(use_dspark, fused):
     layer = make_layer()
     layer.use_dspark = use_dspark
     layer.layer_name = "main"
     layer.num_heads, layer.num_kv_heads, layer.num_idx_heads = 8, 1, 1
-    layer.kv_cache = torch.empty(2, 4, 16, 1, 128)
+    layer.kv_cache = (torch.empty(4, 16, 1, 128), torch.empty(4, 16, 1, 128))
     index_cache = torch.empty(4, 16, 128)
     order = []
 
@@ -167,7 +169,8 @@ def test_fused_cache_insert_precedes_indexer_and_attention(use_dspark):
     layer.indexer = Mock(side_effect=run_indexer)
     layer.indexer.index_cache = SimpleNamespace(prefix="index", kv_cache=[index_cache])
     layer.impl = SimpleNamespace(forward=Mock(side_effect=lambda *args: order.append("attention")))
-    layer._insert_kv = Mock(side_effect=AssertionError("duplicate cache insertion"))
+    layer._insert_kv = Mock(side_effect=lambda *args: order.append("insert"))
+    layer._attend_to_sparse_cache = MethodType(MiniMaxM3SparseAttention._attend_to_sparse_cache, layer)
     layer.rotary_emb.cos_sin_cache = torch.empty(32, 64)
     main_slots, index_slots = torch.tensor([3, -1, 8]), torch.tensor([7, 2, -1])
     context = SimpleNamespace(
@@ -187,10 +190,25 @@ def test_fused_cache_insert_precedes_indexer_and_attention(use_dspark):
     with (
         patch.dict("sys.modules", {"vllm_ascend.ops.triton.msa.minimax_qknorm_rope_cache": module}),
         patch("vllm_ascend.models.minimax_m3.minimax_m3.get_forward_context", return_value=context),
+        patch.object(
+            minimax_m3, "wait_for_kv_layer_from_connector", side_effect=lambda *args: order.append("wait")
+        ) as wait,
+        patch.object(
+            minimax_m3, "maybe_save_kv_layer_to_connector", side_effect=lambda *args: order.append("save")
+        ) as save,
     ):
-        MiniMaxM3SparseAttention._run_fused_sparse_attention(layer, torch.empty(4, 1536), torch.arange(4), q)
-    assert order == ["insert", "index", "attention"]
-    assert kernel.call_args.args[10] is main_slots
-    assert kernel.call_args.args[11] is index_slots
-    assert kernel.call_args.args[12] == 3
-    layer._insert_kv.assert_not_called()
+        if fused:
+            MiniMaxM3SparseAttention._run_fused_sparse_attention(layer, torch.empty(4, 1536), torch.arange(4), q)
+            assert kernel.call_args.args[9] is index_cache
+            assert kernel.call_args.args[10] is main_slots
+            assert kernel.call_args.args[11] is index_slots
+            assert kernel.call_args.args[12] == 3
+            layer._insert_kv.assert_not_called()
+        else:
+            key, value, index_key = torch.empty(3, 128)
+            MiniMaxM3SparseAttention._run_sparse_attention(layer, q, key, value, iq, index_key, q)
+            layer._insert_kv.assert_called_once_with(key, value, index_key)
+            kernel.assert_not_called()
+    assert order == ["wait", "insert", "index", "attention", "save"]
+    wait.assert_called_once_with(layer.layer_name)
+    save.assert_called_once_with(layer.layer_name, list(layer.kv_cache))
