@@ -1,0 +1,8 @@
+pr: 23848
+entries:
+  - category: bugfix
+    text: >-
+      Fixed an issue where shared host-offloaded embedding tables kept /dev/shm
+      directory entries linked during host memory registration, which could
+      leave named shared-memory segments behind and cause restart failures
+      after an abrupt kill.

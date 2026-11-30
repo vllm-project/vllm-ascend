@@ -3,6 +3,7 @@
 # ruff: noqa: E402
 """Focused tests for the Ascend Engram configuration and storage path."""
 
+import contextlib
 import ctypes
 import json
 import threading
@@ -484,6 +485,285 @@ def test_shared_uva_uses_one_python_shared_memory_segment(monkeypatch, leader_ra
         SharedMemory(name=names[0])
     leader.close()
     follower.close()
+
+
+def _install_two_rank_collectives(monkeypatch, leader_rank: int = 0):
+    name_ready = threading.Event()
+    barrier = threading.Barrier(2)
+    gather_barrier = threading.Barrier(2)
+    gather_lock = threading.Lock()
+    gathered_slot: list[object] = [None, None]
+    names: list[str] = []
+
+    monkeypatch.setattr(npu.dist, "get_global_rank", lambda group, rank: leader_rank)
+    monkeypatch.setattr(npu.dist, "barrier", lambda group: barrier.wait(timeout=10))
+
+    def broadcast(payload, src, group):
+        assert src == leader_rank
+        if payload[0] is None:
+            assert name_ready.wait(timeout=10)
+            payload[0] = names[0]
+        else:
+            names.append(payload[0])
+            name_ready.set()
+
+    def all_gather_object(output, obj, group):
+        rank = group.rank_in_group
+        with gather_lock:
+            gathered_slot[rank] = obj
+        gather_barrier.wait(timeout=10)
+        output[:] = list(gathered_slot)
+        gather_barrier.wait(timeout=10)
+
+    monkeypatch.setattr(npu.dist, "broadcast_object_list", broadcast)
+    monkeypatch.setattr(npu.dist, "all_gather_object", all_gather_object)
+    return names
+
+
+def test_shared_uva_unlinks_before_host_registration(monkeypatch):
+    names = _install_two_rank_collectives(monkeypatch)
+    reopen_errors: list[type[BaseException]] = []
+
+    class CheckingLibrary:
+        def aclrtHostRegisterV2(self, pointer, size, flags):
+            with pytest.raises(FileNotFoundError) as exc_info:
+                SharedMemory(name=names[0])
+            reopen_errors.append(type(exc_info.value))
+            return 0
+
+        def aclrtHostGetDevicePointer(self, pointer, out, flags):
+            out._obj.value = pointer.value + (1 << 40)
+            return 0
+
+        def aclrtHostUnregister(self, pointer):
+            return 0
+
+    monkeypatch.setattr(npu, "_host_library", lambda: CheckingLibrary())
+
+    def create(rank):
+        group = SimpleNamespace(cpu_group=SimpleNamespace(rank_in_group=rank), rank_in_group=rank, world_size=2)
+        return npu.SharedUvaBuffer((8, 32), torch.int8, "cpu", group, "shared", torch.nn.Module())
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        leader, follower = list(pool.map(create, (0, 1)))
+    try:
+        assert reopen_errors == [FileNotFoundError, FileNotFoundError]
+        leader.tensor.fill_(11)
+        assert follower.tensor.tolist() == leader.tensor.tolist()
+        follower.tensor[0, 0] = 29
+        assert leader.tensor[0, 0].item() == 29
+    finally:
+        leader.close()
+        follower.close()
+
+
+@pytest.mark.parametrize("fail_close", [False, True])
+def test_shared_uva_attach_failure_skips_registration_and_preserves_cleanup_error(monkeypatch, fail_close):
+    names = _install_two_rank_collectives(monkeypatch)
+    register_calls = 0
+    real_shm = npu.shared_memory.SharedMemory
+
+    class CountingLibrary:
+        def aclrtHostRegisterV2(self, pointer, size, flags):
+            nonlocal register_calls
+            register_calls += 1
+            return 0
+
+        def aclrtHostGetDevicePointer(self, pointer, out, flags):
+            return 0
+
+        def aclrtHostUnregister(self, pointer):
+            return 0
+
+    def failing_attach(*args, **kwargs):
+        if kwargs.get("create"):
+            return real_shm(*args, **kwargs)
+        raise OSError("simulated follower attach failure")
+
+    monkeypatch.setattr(npu, "_host_library", lambda: CountingLibrary())
+    monkeypatch.setattr(npu.shared_memory, "SharedMemory", failing_attach)
+    if fail_close:
+        orig_close = npu.SharedUvaBuffer.close
+
+        def failing_close(self):
+            orig_close(self)
+            raise RuntimeError("simulated close failure")
+
+        monkeypatch.setattr(npu.SharedUvaBuffer, "close", failing_close)
+
+    def create(rank):
+        group = SimpleNamespace(cpu_group=SimpleNamespace(rank_in_group=rank), rank_in_group=rank, world_size=2)
+        try:
+            npu.SharedUvaBuffer((8, 32), torch.int8, "cpu", group, "shared", torch.nn.Module())
+        except Exception as exc:  # noqa: BLE001
+            return exc
+        return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(create, (0, 1)))
+
+    assert register_calls == 0
+    with pytest.raises(FileNotFoundError):
+        real_shm(name=names[0])
+    for err in results:
+        if fail_close:
+            assert isinstance(err, npu.HostUvaBufferCleanupError)
+            assert isinstance(err.host_buffer, npu.SharedUvaBuffer)
+            assert "simulated follower attach failure" in str(err)
+            assert "simulated close failure" in str(err)
+        else:
+            assert isinstance(err, RuntimeError)
+            assert "simulated follower attach failure" in str(err)
+
+
+@pytest.mark.parametrize(
+    "unlink_exc,fail_close",
+    [
+        (FileNotFoundError, False),
+        (PermissionError, False),
+        (PermissionError, True),
+    ],
+)
+def test_shared_uva_phase1_unlink_error_handling(monkeypatch, unlink_exc, fail_close):
+    names = _install_two_rank_collectives(monkeypatch)
+    register_calls = 0
+    real_shm = npu.shared_memory.SharedMemory
+    leaked_shm: list[SharedMemory] = []
+
+    class CountingLibrary:
+        def aclrtHostRegisterV2(self, pointer, size, flags):
+            nonlocal register_calls
+            register_calls += 1
+            return 0
+
+        def aclrtHostGetDevicePointer(self, pointer, out, flags):
+            out._obj.value = pointer.value + (1 << 40)
+            return 0
+
+        def aclrtHostUnregister(self, pointer):
+            return 0
+
+    def wrapped_shm(*args, **kwargs):
+        shm = real_shm(*args, **kwargs)
+        if kwargs.get("create"):
+            orig_unlink = shm.unlink
+
+            def fake_unlink():
+                if unlink_exc is FileNotFoundError:
+                    orig_unlink()
+                    raise FileNotFoundError("already removed")
+                leaked_shm.append(shm)
+                raise PermissionError("unlink denied")
+
+            shm.unlink = fake_unlink
+        return shm
+
+    monkeypatch.setattr(npu, "_host_library", lambda: CountingLibrary())
+    monkeypatch.setattr(npu.shared_memory, "SharedMemory", wrapped_shm)
+    if fail_close:
+        orig_close = npu.SharedUvaBuffer.close
+
+        def failing_close(self):
+            orig_close(self)
+            raise RuntimeError("simulated close failure")
+
+        monkeypatch.setattr(npu.SharedUvaBuffer, "close", failing_close)
+
+    def create(rank):
+        group = SimpleNamespace(cpu_group=SimpleNamespace(rank_in_group=rank), rank_in_group=rank, world_size=2)
+        try:
+            return npu.SharedUvaBuffer((8, 32), torch.int8, "cpu", group, "shared", torch.nn.Module())
+        except Exception as exc:  # noqa: BLE001
+            return exc
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(create, (0, 1)))
+        if unlink_exc is FileNotFoundError:
+            leader, follower = results
+            assert isinstance(leader, npu.SharedUvaBuffer)
+            assert isinstance(follower, npu.SharedUvaBuffer)
+            assert register_calls == 2
+            leader.tensor.fill_(5)
+            assert follower.tensor.tolist() == leader.tensor.tolist()
+            leader.close()
+            follower.close()
+        else:
+            assert register_calls == 0
+            for err in results:
+                if fail_close:
+                    assert isinstance(err, npu.HostUvaBufferCleanupError)
+                    assert isinstance(err.host_buffer, npu.SharedUvaBuffer)
+                    assert "unlink PermissionError" in str(err)
+                    assert "simulated close failure" in str(err)
+                else:
+                    assert isinstance(err, RuntimeError)
+                    assert "unlink PermissionError" in str(err)
+    finally:
+        for shm in leaked_shm:
+            with contextlib.suppress(FileNotFoundError):
+                real_shm.unlink(shm)
+        if names:
+            try:
+                orphan = real_shm(name=names[0])
+            except FileNotFoundError:
+                pass
+            else:
+                orphan.unlink()
+                orphan.close()
+
+
+@pytest.mark.parametrize("fail_unregister", [False, True])
+def test_shared_uva_phase2_registration_failure_unregisters_only_registered(monkeypatch, fail_unregister):
+    names = _install_two_rank_collectives(monkeypatch)
+    unregisters: dict[int, int] = {0: 0, 1: 0}
+
+    def make_lib(rank):
+        class RankLibrary:
+            def aclrtHostRegisterV2(self, pointer, size, flags):
+                with pytest.raises(FileNotFoundError):
+                    SharedMemory(name=names[0])
+                return 0 if rank == 0 else 42
+
+            def aclrtHostGetDevicePointer(self, pointer, out, flags):
+                out._obj.value = pointer.value + (1 << 40)
+                return 0
+
+            def aclrtHostUnregister(self, pointer):
+                unregisters[rank] += 1
+                return 9 if fail_unregister else 0
+
+        return RankLibrary()
+
+    tls = threading.local()
+    monkeypatch.setattr(npu, "_host_library", lambda: make_lib(tls.rank))
+
+    def create(rank):
+        tls.rank = rank
+        group = SimpleNamespace(cpu_group=SimpleNamespace(rank_in_group=rank), rank_in_group=rank, world_size=2)
+        try:
+            npu.SharedUvaBuffer((8, 32), torch.int8, "cpu", group, "shared", torch.nn.Module())
+        except Exception as exc:  # noqa: BLE001
+            return exc
+        return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        leader_err, follower_err = list(pool.map(create, (0, 1)))
+
+    assert unregisters == {0: 1, 1: 0}
+    assert isinstance(follower_err, RuntimeError)
+    assert not isinstance(follower_err, npu.HostUvaBufferCleanupError)
+    if fail_unregister:
+        assert isinstance(leader_err, npu.HostUvaBufferCleanupError)
+        assert isinstance(leader_err.host_buffer, npu.SharedUvaBuffer)
+        assert "aclrtHostRegisterV2 failed: rc=42" in str(leader_err)
+        assert "aclrtHostUnregister failed" in str(leader_err)
+        # Clean up retained shm after testing retry ownership.
+        leader_err.host_buffer.pointer = ctypes.c_void_p()
+        leader_err.host_buffer.close()
+    else:
+        assert isinstance(leader_err, RuntimeError)
+        assert "aclrtHostRegisterV2 failed: rc=42" in str(leader_err)
 
 
 def test_shared_table_skips_per_step_dp_gather(monkeypatch):

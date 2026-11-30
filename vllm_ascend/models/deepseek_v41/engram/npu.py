@@ -329,7 +329,7 @@ class SharedUvaBuffer:
         if name is None or name.startswith("ERROR:"):
             raise RuntimeError(f"Engram shared backing creation failed: {name}")
 
-        error = None
+        attach_error = None
         try:
             if self.shm is None:
                 # Python 3.12 tracks attachments as owners. Match vLLM's
@@ -337,6 +337,36 @@ class SharedUvaBuffer:
                 with patch("multiprocessing.resource_tracker.register", lambda *args, **kwargs: None):
                     self.shm = shared_memory.SharedMemory(name=name)
             assert self.shm.size >= size
+            # All name-based opens/mappings MUST complete before the barrier below.
+        except Exception as exc:  # noqa: BLE001 - aggregated below
+            attach_error = f"{type(exc).__name__}: {exc}"
+
+        # Fence every live rank's name-based open attempt (success or failure)
+        # before the leader unlinks /dev/shm/psm_* ahead of slow host
+        # registration. Existing mappings remain valid until each rank closes
+        # them.
+        dist.barrier(group=cpu_group)
+        unlink_error = self._unlink() if group.rank_in_group == 0 else None
+
+        phase1_error = "; ".join(err for err in (attach_error, unlink_error) if err is not None) or None
+        phase1_errors: list[str | None] = [None] * group.world_size
+        dist.all_gather_object(phase1_errors, phase1_error, group=cpu_group)
+        phase1_failures = "; ".join(
+            f"rank {rank}: {failure}" for rank, failure in enumerate(phase1_errors) if failure is not None
+        )
+        if phase1_failures:
+            initialization_error = RuntimeError(f"Engram shared-memory attach/unlink failed: {phase1_failures}")
+            try:
+                self.close()
+            except Exception as cleanup_error:  # noqa: BLE001
+                # Construction has not returned an owner to the caller yet.
+                # Keep the mapping alive until unregister/close can be retried.
+                raise HostUvaBufferCleanupError(self, initialization_error, cleanup_error) from cleanup_error
+            raise initialization_error
+
+        error = None
+        try:
+            assert self.shm is not None
             address_of_mapping = ctypes.c_void_p(ctypes.addressof(ctypes.c_char.from_buffer(self.shm.buf)))
             _madvise_hugepage(self.shm, size)
             rc = self.lib.aclrtHostRegisterV2(address_of_mapping, size, DeviceOperator.host_register_flags())
@@ -366,29 +396,28 @@ class SharedUvaBuffer:
         errors: list[str | None] = [None] * group.world_size
         dist.all_gather_object(errors, error, group=cpu_group)
         failures = "; ".join(f"rank {rank}: {failure}" for rank, failure in enumerate(errors) if failure is not None)
-        # Fence every mapping (or every failure) before the leader unlinks.
-        dist.barrier(group=cpu_group)
-        # Unlink while the leader still owns the SharedMemory handle: close()
-        # clears it. Existing mappings remain valid until each rank closes them.
-        if group.rank_in_group == 0:
-            self._unlink()
         if failures:
             initialization_error = RuntimeError(f"Engram shared-memory initialization failed: {failures}")
             try:
                 self.close()
-            except Exception as cleanup_error:
+            except Exception as cleanup_error:  # noqa: BLE001
                 # Construction has not returned an owner to the caller yet.
                 # Keep the mapping alive until unregister/close can be retried.
                 raise HostUvaBufferCleanupError(self, initialization_error, cleanup_error) from cleanup_error
             raise initialization_error
 
-    def _unlink(self) -> None:
+    def _unlink(self) -> str | None:
+        shm = self.shm
+        if shm is None:
+            return None
         try:
-            shm = self.shm
-            if shm is not None:
-                shm.unlink()
+            shm.unlink()
+        except FileNotFoundError:
+            return None
         except OSError as exc:
             logger.warning("Engram shared backing unlink failed: %s", exc)
+            return f"unlink {type(exc).__name__}: {exc}"
+        return None
 
     def close(self) -> None:
         """Unregister and close the mapping; shared memory is never aclrtFreeHost.
