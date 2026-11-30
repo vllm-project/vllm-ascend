@@ -940,7 +940,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
     def forward(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
         if (
             not self.attn_output_gate
-            or hidden_states.shape[0] > 256
+            or (not torch.compiler.is_compiling() and hidden_states.shape[0] > 256)
             or hidden_states.device.type != "npu"
             or not can_share_qsa_quant_input(hidden_states)
             or not can_reuse_qsa_dynamic_quant(self.qkv_proj, self.indexer.index_qk_proj)
@@ -1058,14 +1058,20 @@ def _qsa_shared_dynamic_quant_with_output(
 ) -> None:
     # The activation and its scales live only within this opaque transaction.
     # The main and Indexer QBMM use the caller stream and their original weights.
+    rows = hidden_states.shape[0]
+    if rows == 0:
+        return
     layer = get_forward_context().no_compile_layers[_resolve_layer_name(layer_name)]
-    prepared = prepare_qsa_dynamic_quant(layer.qkv_proj, hidden_states)
-    qkv, _ = layer.qkv_proj(prepared)
+    if rows <= 256 and can_share_qsa_quant_input(hidden_states):
+        prepared: PreparedLinearInput | None = prepare_qsa_dynamic_quant(layer.qkv_proj, hidden_states)
+        qkv, _ = layer.qkv_proj(prepared)
+    else:
+        prepared = None
+        qkv, _ = layer.qkv_proj(hidden_states)
     if layer.use_fused_qsa_prepare:
         layer._run_qsa(hidden_states, positions, None, None, None, output, qkv=qkv, gate=gate, prepared_input=prepared)
     else:
         q, k, v, projected_gate = layer._project_qkv_gate(qkv, positions)
-        rows = hidden_states.shape[0]
         query = q.view(rows, layer.num_heads, layer.head_dim)
         key = k.view(rows, layer.num_kv_heads, layer.head_dim)
         value = v.view(rows, layer.num_kv_heads, layer.head_dim)

@@ -189,3 +189,30 @@ def test_opaque_owner_forwards_shared_prefix_to_indexer(model_methods, pcp, fuse
     torch.testing.assert_close(out.view(3, 2), want[:3, :2], rtol=0, atol=0)
     assert main.quant_method.quant_method.quant_calls == 1
     assert side.quant_method.quant_method.quant_calls == 1
+
+
+def test_opaque_owner_skips_shared_quant_above_256_rows(model_methods):
+    main = AscendQKVParallelLinear(width=6)
+    seen_prepared = []
+    hidden = torch.randn(300, 8, dtype=torch.bfloat16)
+    positions = torch.arange(300).repeat(3, 1)
+
+    def run_qsa(original, pos, query, key, value, output, *, qkv=None, gate=None, prepared_input):
+        seen_prepared.append(prepared_input)
+        output.zero_()
+
+    layer = SimpleNamespace(
+        qkv_proj=main,
+        num_heads=1,
+        num_kv_heads=1,
+        head_dim=2,
+        use_fused_qsa_prepare=True,
+        _run_qsa=run_qsa,
+    )
+    model_methods["get_forward_context"] = lambda: SimpleNamespace(no_compile_layers={"test.attn": layer})
+    out = torch.empty((300, 1, 2), dtype=hidden.dtype)
+    gate = torch.empty((300, 1, 2), dtype=hidden.dtype)
+    model_methods["_qsa_shared_dynamic_quant_with_output"](hidden, positions, out, gate, "test.attn")
+
+    assert seen_prepared == [None]
+    assert main.quant_method.quant_method.quant_calls == 1
