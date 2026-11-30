@@ -42,7 +42,7 @@ test_cases:
       - "--compilation-config"
       - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
       - "--additional-config"
-      - '{"ascend_compilation_config":{"enable_static_kernel":false},"enable_fused_mc2":1,"scheduler_config":{"enable_balance_scheduling":true},"enable_mlapo":true}'
+      - '{"ascend_compilation_config":{"enable_static_kernel":false},"enable_fused_mc2":1,"enable_mlapo":true}'
       - "--profiler-config"
       - '{"profiler": "torch", "torch_profiler_dir": "./vllm_profile", "torch_profiler_with_stack": true}'
       - "--mm-processor-cache-gb"
@@ -103,7 +103,7 @@ test_cases:
       - "--compilation-config"
       - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
       - "--additional-config"
-      - '{"ascend_compilation_config":{"enable_static_kernel":false},"enable_fused_mc2":1,"scheduler_config":{"enable_balance_scheduling":true},"enable_mlapo":true}'
+      - '{"ascend_compilation_config":{"enable_static_kernel":false},"enable_fused_mc2":1,"enable_mlapo":true}'
       - "--profiler-config"
       - '{"profiler": "torch", "torch_profiler_dir": "./vllm_profile", "torch_profiler_with_stack": true}'
       - "--mm-processor-cache-gb"
@@ -164,7 +164,7 @@ test_cases:
       - "--compilation-config"
       - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
       - "--additional-config"
-      - '{"ascend_compilation_config":{"enable_static_kernel":false},"enable_fused_mc2":1,"scheduler_config":{"enable_balance_scheduling":true},"enable_mlapo":true}'
+      - '{"ascend_compilation_config":{"enable_static_kernel":false},"enable_fused_mc2":1,"enable_mlapo":true}'
       - "--profiler-config"
       - '{"profiler": "torch", "torch_profiler_dir": "./vllm_profile", "torch_profiler_with_stack": true}'
       - "--mm-processor-cache-gb"
@@ -230,7 +230,7 @@ test_cases:
       - "--speculative-config"
       - '{"method": "dflash","model": "z-lab/Kimi-K2.5-DFlash", "num_speculative_tokens": 15}'
       - --additional-config
-      - '{"enable_fused_mc2":1,"scheduler_config":{"enable_balance_scheduling":false},"enable_mlapo":true}'
+      - '{"enable_fused_mc2":1,"enable_mlapo":true}'
     benchmarks:
       acc:
         case_type: accuracy
@@ -298,7 +298,7 @@ test_cases:
       - "--mm-encoder-tp-mode"
       - "data"
       - --additional-config
-      - '{"scheduler_config":{"enable_balance_scheduling":true},"enable_mlapo":true}'
+      - '{"enable_mlapo":true}'
     benchmarks:
       perf:
         case_type: performance
