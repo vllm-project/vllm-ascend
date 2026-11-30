@@ -140,6 +140,7 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.FP8_ATTENTION,
             HardwareCapability.HISPARSE_C8_OVERLAP,
             HardwareCapability.HISPARSE_URMA_PREFETCH,
+            HardwareCapability.GLM_KEYPOOL_TRITON_DECODE,
             HardwareCapability.INDEXER_QUANT_CACHE,
             HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
             HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION,
