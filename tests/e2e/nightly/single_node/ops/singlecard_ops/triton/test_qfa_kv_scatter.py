@@ -61,9 +61,11 @@ def _write_reference(views, slots, k, v, kd):
     k_nz[frag_index] = k.reshape(tokens, heads, FRAGS, 32)
     v_nz[frag_index] = v.reshape(tokens, heads, FRAGS, 32)
     kd_nz[
-        (pages.view(tokens, 1).expand(tokens, heads),
-         torch.arange(heads).view(1, heads).expand(tokens, heads),
-         pos.view(tokens, 1).expand(tokens, heads))
+        (
+            pages.view(tokens, 1).expand(tokens, heads),
+            torch.arange(heads).view(1, heads).expand(tokens, heads),
+            pos.view(tokens, 1).expand(tokens, heads),
+        )
     ] = kd
 
 
