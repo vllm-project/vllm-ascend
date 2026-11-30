@@ -20,6 +20,7 @@
 import copy
 import gc
 import logging
+import subprocess
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from datetime import timedelta
@@ -98,6 +99,7 @@ from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import uses_sfa_dspark_kv_transfer
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import DEVICE_BUFFER_ALIGNMENT
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
+    get_layerwise_ascend_store_config,
     get_layerwise_gva_config,
     plan_layerwise_cache_reuse,
 )
@@ -128,6 +130,7 @@ if TYPE_CHECKING:
 
 
 _STATIC_KERNEL_SHUTDOWN_TIMEOUT = timedelta(seconds=3)
+_NPU_SMI_TIMEOUT_SECONDS = timedelta(seconds=10).total_seconds()
 
 
 # Both supported versions resolve grouping through the platform's builder.
@@ -235,6 +238,9 @@ class NPUWorker(GPUWorker):
             self.cache_dtype = STR_DTYPE_TO_TORCH_DTYPE[self.cache_config.cache_dtype]
 
         self.npugraph_memory_bytes = 0
+        # Set once the RL extra cleanup has torn down HCCL groups and ACL graphs,
+        # cleared when the KV cache wakes and the graphs are recaptured.
+        self._extra_cleanup_pending = False
         self.sleep_wakeup_manager = SleepWakeupManager(vllm_config, self, lambda: getattr(self, "model_runner", None))
 
         # FixMe: this is a patch to fix the issue cause by https://github.com/vllm-project/vllm/commit/de94289a98d7ec52a5ef02719e01a1db8b505170
@@ -264,9 +270,6 @@ class NPUWorker(GPUWorker):
             signal.signal(signal.SIGTERM, signal_handler)
             signal.signal(signal.SIGINT, signal_handler)
 
-    def discard(self, tags: tuple[str, ...]) -> None:
-        raise NotImplementedError("GPUWorker.discard is not validated on Ascend.")
-
     def checkpoint_prepare(self) -> None:
         raise NotImplementedError("GPUWorker.checkpoint_prepare is not validated on Ascend.")
 
@@ -287,12 +290,6 @@ class NPUWorker(GPUWorker):
 
     def _get_cudagraph_capture_context(self) -> AbstractContextManager[None]:
         raise NotImplementedError("GPUWorker._get_cudagraph_capture_context is not validated on Ascend.")
-
-    def supports_draft_weight_updates(self) -> bool:
-        return False
-
-    def _set_draft_weight_update_target(self) -> None:
-        raise NotImplementedError("GPUWorker._set_draft_weight_update_target is not validated on Ascend.")
 
     def get_compilation_match_table(self) -> dict[str, int]:
         raise NotImplementedError("GPUWorker.get_compilation_match_table is not validated on Ascend.")
@@ -317,9 +314,6 @@ class NPUWorker(GPUWorker):
 
     def save_tensorized_model(self, tensorizer_config: "TensorizerConfig") -> None:
         raise NotImplementedError("GPUWorker.save_tensorized_model is not validated on Ascend.")
-
-    def start_draft_weight_update(self) -> None:
-        raise NotImplementedError("GPUWorker.start_draft_weight_update is not validated on Ascend.")
 
     def elastic_ep_execute(self, execute_method: str, *args, **kwargs):
         raise NotImplementedError("GPUWorker.elastic_ep_execute is not validated on Ascend.")
@@ -375,10 +369,21 @@ class NPUWorker(GPUWorker):
         rl_config = get_ascend_config().rl_config
         cleanup_enabled = rl_config.enabled and rl_config.sleep_mode_extra_cleanup
         if cleanup_enabled:
+            # Set first so the worker-side pending state survives a partial
+            # teardown failure and is ready for wake_up() recovery once the
+            # caller invokes it.
+            self._extra_cleanup_pending = True
             self.sleep_wakeup_manager.sleep()
         self.synchronize_device()
 
+        # Unregister Mooncake before the KV connector hook, matching discard()
+        # (which unregisters Mooncake before delegating to super().discard()).
+        # sleep() and wake_up() do not call super() yet, so they repeat the KV
+        # connector hooks of upstream's GPUWorker by hand; RFC #22572 P6
+        # converges both to super(), which drops these copies.
         global_te.unregister_buffer()
+        if has_kv_transfer_group():
+            get_kv_transfer_group().unregister_kv_caches()
         backend.suspend(discardable)
         free_bytes_after_sleep, total = torch.npu.mem_get_info()
         freed_bytes = free_bytes_after_sleep - free_bytes_before_sleep
@@ -408,23 +413,42 @@ class NPUWorker(GPUWorker):
                 drain()
 
     def wake_up(self, tags: list[str] | None = None) -> None:
-        nz_mode = get_ascend_config().weight_nz_mode
-        if nz_mode:
-            raise ValueError(
-                "FRACTAL_NZ mode is enabled. This may cause model parameter precision issues "
-                "in the RL scenarios. Please set weight_nz_mode=0 via --additional-config, "
-                "or enable additional_config.rl_config (enabled: true) which disables NZ "
-                "automatically."
-            )
+        # Weights stay resident across a KV-only release/wake, so FRACTAL_NZ
+        # weights are unaffected and only weight-bearing wakes reject NZ.
+        wake_weights = tags is None or "weights" in tags
+        if wake_weights:
+            self._check_nz_disabled()
         self.sleep_mode_backend.resume(tags)
         if tags is None or "kv_cache" in tags:
+            # Reverse the sleep/discard unregister order (and match future
+            # super().wake_up() in RFC #22572 P6): restore KV connector caches
+            # before re-registering Mooncake buffers.
+            if has_kv_transfer_group():
+                get_kv_transfer_group().restore_kv_caches()
             global_te.reregister_buffer()
 
-        rl_config = get_ascend_config().rl_config
-        cleanup_enabled = rl_config.enabled and rl_config.sleep_mode_extra_cleanup
-        if cleanup_enabled:
+        # Restore only what a sleep tore down: a discard releases the KV pool
+        # but leaves HCCL groups and ACL graphs valid.
+        if self._extra_cleanup_pending:
             self.sleep_wakeup_manager.wakeup(tags)
+            # A weights-only wake restores HCCL but leaves graph recapture to
+            # the KV-cache wake, so the restore is complete only then.
+            if tags is None or "kv_cache" in tags:
+                self._extra_cleanup_pending = False
         self.synchronize_device()
+
+    def discard(self, tags: tuple[str, ...]) -> None:
+        if "weights" in tags:
+            # Fail before unregistering buffers or releasing memory if the
+            # matching weights wake would reject FRACTAL_NZ.
+            self._check_nz_disabled()
+        if "kv_cache" in tags:
+            # Mooncake hands KV-cache device addresses to the NIC for one-sided
+            # reads. Unregister them before the memory is released, as sleep
+            # does; wake_up(["kv_cache"]) registers them again.
+            self.synchronize_device()
+            global_te.unregister_buffer()
+        super().discard(tags)
 
     def _check_nz_disabled(self) -> None:
         if get_ascend_config().weight_nz_mode:
@@ -436,14 +460,12 @@ class NPUWorker(GPUWorker):
             )
 
     def _start_weight_update(self, is_draft: bool = False) -> None:
-        if is_draft:
-            raise NotImplementedError("Draft weight updates are not supported on Ascend.")
-        # Report a missing engine before checking the Ascend layout.
-        self._check_weight_transfer_engine()
         self._check_nz_disabled()
-        # The inherited lifecycle tracks session state, dispatches rank payloads
-        # and refreshes the model runner once the target weights are in place.
-        super()._start_weight_update()
+        super()._start_weight_update(is_draft=is_draft)
+
+    def finish_weight_update(self) -> None:
+        super().finish_weight_update()
+        self._refresh_recurrent_gate_biases()
 
     def shutdown(self) -> None:
         model = getattr(getattr(self, "model_runner", None), "model", None)
@@ -469,6 +491,10 @@ class NPUWorker(GPUWorker):
             weight_transfer_engine.shutdown()
 
         if model_runner := getattr(self, "model_runner", None):
+            from vllm_ascend.worker.v2.kv_connector import C8VScaleKVConnector
+
+            if isinstance(getattr(model_runner, "kv_connector", None), C8VScaleKVConnector):
+                model_runner.kv_connector = model_runner.kv_connector.release_cache_views()
             shutdown_fn = getattr(model_runner, "shutdown", None)
             if callable(shutdown_fn):
                 shutdown_fn()
@@ -1239,7 +1265,7 @@ class NPUWorker(GPUWorker):
             and speculator is not None
             and (
                 uses_sfa_dspark_kv_transfer(self.vllm_config)
-                or get_layerwise_gva_config(self.vllm_config.kv_transfer_config) is not None
+                or get_layerwise_ascend_store_config(self.vllm_config.kv_transfer_config) is not None
             )
         ):
             # Connector construction must see loader-owned draft caches before
@@ -1271,6 +1297,10 @@ class NPUWorker(GPUWorker):
             kv_cache_config,
             kv_cache_allocation_context=self._maybe_get_memory_pool_context(tag="kv_cache"),
         )
+
+        from vllm_ascend.worker.v2.kv_connector import maybe_wrap_c8_v_scale_connector
+
+        maybe_wrap_c8_v_scale_connector(self.model_runner, kv_cache_config, self.vllm_config.kv_transfer_config)
 
         # MRV2's scheduler emits new_block_ids_to_zero whenever this flag is
         # set, so its worker-side consumer must use the same condition.
@@ -1384,33 +1414,79 @@ class NPUWorker(GPUWorker):
     def update_config(self, overrides: dict[str, Any]) -> None:
         self.model_runner.update_config(overrides)
 
+    def _refresh_recurrent_gate_biases(self) -> None:
+        # TODO: Once recurrentGDN supports BF16 self.dt_bias and GDN uses it directly,
+        # remove the derived FP32 bias refresh hooks from weight updates and reloads.
+        if not get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_RECURRENT_FUSION):
+            return
+
+        # Workers without FLA_GDN_RECURRENT_FUSION (e.g. 310P) return before
+        # importing optional GDN dependencies. Keep this import lazy.
+        from vllm_ascend.attention.gdn import refresh_recurrent_gate_biases
+
+        refresh_recurrent_gate_biases(self.model_runner.get_model())
+
     def reload_weights(self, *args, **kwargs) -> None:
         self.model_runner.reload_weights(*args, **kwargs)
+        self._refresh_recurrent_gate_biases()
 
     def check_health(self) -> None:
-        import subprocess
-
         logger.debug("check_health starting for rank %s...", self.local_rank)
+        card_id, reason = resolve_card_id_for_health(self.device.index)
+        if card_id is None:
+            logger.warning("Skipping NPU health query for rank %s: %s", self.local_rank, reason)
+            return
         try:
             result = subprocess.run(
-                ["npu-smi", "info", "-i", str(self.local_rank), "-t", "health"],
+                ["npu-smi", "info", "-i", str(card_id), "-t", "health"],
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=_NPU_SMI_TIMEOUT_SECONDS,
             )
 
             if result.returncode == 0:
                 parse_text_output(result.stdout)
-                logger.debug("check_health success for rank %s.", self.local_rank)
+                logger.debug("check_health success for rank %s, NPU card %s.", self.local_rank, card_id)
             else:
-                logger.warning("query NPU card %s fail: %s", self.local_rank, result.stderr)
+                logger.warning(
+                    "query NPU card %s for rank %s fail (return_code=%s): %s",
+                    card_id,
+                    self.local_rank,
+                    result.returncode,
+                    result.stderr,
+                )
         except subprocess.TimeoutExpired:
-            logger.warning("query NPU card %s timeout.", self.local_rank)
+            logger.warning("query NPU card %s for rank %s timeout.", card_id, self.local_rank)
         except FileNotFoundError:
-            logger.warning("npu-smi tool not found.")
+            logger.warning("npu-smi tool not found for rank %s, NPU card %s.", self.local_rank, card_id)
         except Exception as e:
-            logger.error("query NPU card %s fail: %s", self.local_rank, e)
+            logger.error("query NPU card %s for rank %s fail: %s", card_id, self.local_rank, e)
         return
+
+
+def resolve_card_id_for_health(visible_device_id: int) -> tuple[int | None, str | None]:
+    """Map the bound device's chip Phy-ID to the card ID used by npu-smi."""
+    try:
+        chip_phy_id = current_platform.visible_device_id_to_physical_device_id(visible_device_id)
+        result = subprocess.run(
+            ["npu-smi", "info", "-m"],
+            capture_output=True,
+            text=True,
+            timeout=_NPU_SMI_TIMEOUT_SECONDS,
+        )
+        if result.returncode != 0:
+            return None, f"npu-smi mapping failed (return_code={result.returncode}): {result.stderr or result.stdout}"
+        rows = [line for line in result.stdout.splitlines() if line.strip()]
+        header = [column.strip() for column in rows[0].split("  ") if column.strip()]
+        card_idx = header.index("NPU ID")
+        phy_idx = header.index("Chip Phy-ID")
+        for row in rows[1:]:
+            parts = row.split()
+            if len(parts) > max(card_idx, phy_idx) and parts[phy_idx] == str(chip_phy_id) and parts[card_idx].isdigit():
+                return int(parts[card_idx]), None
+        return None, f"No npu-smi card mapping for chip Phy-ID {chip_phy_id}"
+    except Exception as exc:
+        return None, f"Cannot resolve NPU card: {exc}"
 
 
 def parse_text_output(output) -> None:
