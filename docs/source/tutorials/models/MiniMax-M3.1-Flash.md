@@ -653,7 +653,7 @@ The capture size is not cosmetic: with 128 sequences and seven draft tokens, one
             "enable_fused_mc2":3
         }' \
         --kv-transfer-config '{
-            "kv_connector":"MooncakeConnectorV1",
+            "kv_connector":"MooncakeConnectorV2",
             "kv_role":"kv_producer",
             "kv_port":'"$KV_PORT"',
             "engine_id":"m31flash-p-dp0",
@@ -756,7 +756,7 @@ The capture size is not cosmetic: with 128 sequences and seven draft tokens, one
             "enable_fused_mc2":3
         }' \
         --kv-transfer-config '{
-            "kv_connector":"MooncakeConnectorV1",
+            "kv_connector":"MooncakeConnectorV2",
             "kv_role":"kv_consumer",
             "kv_port":'"$KV_PORT"',
             "engine_id":"m31flash-d-dp'"$DP_RANK"'",
@@ -851,7 +851,7 @@ The capture size is not cosmetic: with 128 sequences and seven draft tokens, one
             "enable_fused_mc2":3
         }' \
         --kv-transfer-config '{
-            "kv_connector":"MooncakeConnectorV1",
+            "kv_connector":"MooncakeConnectorV2",
             "kv_role":"kv_consumer",
             "kv_port":'"$KV_PORT"',
             "engine_id":"m31flash-d-dp'"$DP_RANK"'",
@@ -985,7 +985,7 @@ The capture size is not cosmetic: with 128 sequences and seven draft tokens, one
             "kv_cache_dtype":"bfloat16"
         }' \
         --kv-transfer-config '{
-            "kv_connector": "MooncakeConnectorV1",
+            "kv_connector": "MooncakeConnectorV2",
             "kv_role": "kv_producer",
             "kv_port": "'"$KV_PORT"'",
             "kv_connector_extra_config": {
@@ -1090,7 +1090,7 @@ The capture size is not cosmetic: with 128 sequences and seven draft tokens, one
             "kv_cache_dtype":"bfloat16"
         }' \
         --kv-transfer-config '{
-            "kv_connector": "MooncakeConnectorV1",
+            "kv_connector": "MooncakeConnectorV2",
             "kv_role": "kv_consumer",
             "kv_port": "'"$KV_PORT"'",
             "kv_connector_extra_config": {
@@ -1194,7 +1194,7 @@ The capture size is not cosmetic: with 128 sequences and seven draft tokens, one
             "kv_cache_dtype":"bfloat16"
         }' \
         --kv-transfer-config '{
-            "kv_connector": "MooncakeConnectorV1",
+            "kv_connector": "MooncakeConnectorV2",
             "kv_role": "kv_consumer",
             "kv_port": "'"$KV_PORT"'",
             "kv_connector_extra_config": {
@@ -1259,7 +1259,7 @@ The capture size is not cosmetic: with 128 sequences and seven draft tokens, one
 
 This section builds on [Section 5.3](#53-pd-disaggregation-1p1d) and keeps its 1P1D topology, role scripts, proxy mapping, and MiniMax-M3.1-Flash `vllm serve` settings on both platforms. On Atlas 800I A3, one Prefill service runs with `DP1 × TP4 × PP4` and one distributed Decode service runs with a global `DP8 × TP4 × PP1` group spanning two hosts, with four local ranks per host. On 950DT products, one Prefill service runs with `DP1 × TP4 × PP2` and one distributed Decode service runs with a global `DP4 × TP4 × PP1` group spanning two hosts, with two local ranks per host. Prefill and Decode switch to `MultiConnector` so live P→D KV transfer and Mooncake KV Cache Pool work together:
 
-- `MooncakeConnectorV1` transfers KV from Prefill to Decode in real time (same role as Section 5.3).
+- `MooncakeConnectorV2` transfers KV from Prefill to Decode in real time (same role as Section 5.3).
 - `AscendStoreConnector` stores KV in the Mooncake KV Cache Pool so later Prefills with the same prefix can hit the pool instead of recomputing.
 - By default the Prefill node performs pool lookup, load, and write.
 
@@ -1271,7 +1271,7 @@ For backend selection, `mooncake.json`, Mooncake Master, eviction, tenant option
 
 | Item | Normal PD (5.3) | Pooled PD (this section) |
 | ---- | --------------- | ------------------------ |
-| Connector | Single `MooncakeConnectorV1` | `MultiConnector` wrapping `MooncakeConnectorV1` + `AscendStoreConnector` |
+| Connector | Single `MooncakeConnectorV2` | `MultiConnector` wrapping `MooncakeConnectorV2` + `AscendStoreConnector` |
 | Mooncake Master | Not required | Start `mooncake_master --enable_offload=true` before Decode / Prefill |
 | `mooncake.json` | Not required | Required on every rank; A3 P and both D nodes use `4GB`, 950DT P and both D nodes use `64GB`; enable SSD offload on all nodes |
 | `lookup_rpc_port` | Not used | **Must be unique per DP rank** (`37000/37100 + DP_RANK`); on 950DT products use one distinct base port per host (D1 `37100`, D2 `37102`) to avoid IPC endpoint collisions |
@@ -1384,7 +1384,7 @@ The 950DT examples use `64GB` per worker rank on Prefill and both Decode hosts. 
 
 #### 5.4.2 Environment Variables
 
-Start from the Section 5.3 environment block for your platform (`HCCL_IF_IP`, `HCCL`/`GLOO` socket IFNAME, `HCCL_BUFFSIZE`, `PYTORCH_NPU_ALLOC_CONF`, `ASCEND_RT_VISIBLE_DEVICES`). For the A3 pooling profile in this section, set `VLLM_PP_LAYER_PARTITION="15,15,15,15"`. Then add the pooling-required variables below. Choose the hardware/communication exports from the [Mooncake backend startup examples](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#step-4-start-vllm-inference-service) according to your machine and link type.
+Start from the Section 5.3 environment block for your platform (`HCCL_IF_IP`, `HCCL`/`GLOO` socket IFNAME, `HCCL_BUFFSIZE`, `PYTORCH_NPU_ALLOC_CONF`, `ASCEND_RT_VISIBLE_DEVICES`). For the A3 pooling profile in this section, set `VLLM_PP_LAYER_PARTITION="17,15,15,13"`. Then add the pooling-required variables below. Choose the hardware/communication exports from the [Mooncake backend startup examples](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#step-4-start-vllm-inference-service) according to your machine and link type.
 
 Common pooling exports on Prefill node and DP ranks:
 
@@ -1437,7 +1437,7 @@ Adjust both values to the workload and usable SSD space, allowing for all worker
 
 | Child connector | Port configuration in this example |
 | --- | --- |
-| `MooncakeConnectorV1` | Set `kv_port` explicitly for the P→D connection, using the role-specific `KV_PORT` from Section 5.3. |
+| `MooncakeConnectorV2` | Set `kv_port` explicitly for the P→D connection, using the role-specific `KV_PORT` from Section 5.3. |
 | `AscendStoreConnector` | No explicit `kv_port` is needed: this connector does not use it. Set `kv_connector_extra_config.lookup_rpc_port` for its lookup IPC endpoint and `backend` to `mooncake`; configure the Mooncake Master address separately in `mooncake.json`. |
 
 The shared `KVTransferConfig` schema provides a default `kv_port`, so omitting it is not equivalent to omitting `kv_role`. In particular, `AscendStoreConnector` still requires its own `kv_role`; do not remove that field from either child.
@@ -1462,7 +1462,7 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
 
     **1. Prefill node**
 
-    Save as `run_prefill.sh` alongside `mooncake.json`. This pooling script selects CANN MegaMoE (`enable_fused_mc2=2`) and requires `cann_ops_transformer` in the Prefill environment. Apply the same 4K-input overrides from [Section 5.3](#53-pd-disaggregation-1p1d) when serving 4K inputs.
+    Save as `run_prefill.sh` alongside `mooncake.json`. This pooling script selects CANN MegaMoE with shared-expert fusion (`enable_fused_mc2=3`) and requires `cann_ops_transformer` in the Prefill environment. Apply the same 4K and 16K input overrides from [Section 5.3](#53-pd-disaggregation-1p1d). For 16K inputs, set `MAX_BATCHED_TOKENS`, `MAX_SCHEDULED_TOKENS`, and `LONG_PREFILL_TOKEN_THRESHOLD` to `8192` in this script.
 
     ```bash
     #!/usr/bin/env bash
@@ -1482,7 +1482,7 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
     GPU_MEMORY_UTILIZATION=0.86
 
     # Fixed runtime configuration.
-    export VLLM_PP_LAYER_PARTITION=15,15,15,15
+    export VLLM_PP_LAYER_PARTITION=17,15,15,13
     export VLLM_USE_V2_MODEL_RUNNER=1
     export HCCL_BUFFSIZE=2048
     export HCCL_IF_IP="$LOCAL_IP"
@@ -1547,7 +1547,7 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
             "enable_shared_expert_dp":true,
             "weight_nz_mode":1,
             "enable_flashcomm1":true,
-            "enable_fused_mc2":2
+            "enable_fused_mc2":3
         }' \
         --kv-transfer-config '{
             "kv_connector": "MultiConnector",
@@ -1555,13 +1555,13 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
             "kv_connector_extra_config": {
                 "connectors": [
                     {
-                        "kv_connector": "MooncakeConnectorV1",
+                        "kv_connector": "MooncakeConnectorV2",
                         "kv_buffer_device": "npu",
                         "kv_role": "'"$KV_ROLE"'",
                         "kv_port": '"$KV_PORT"',
                         "kv_connector_extra_config": {
                             "use_ascend_direct": true,
-                            "prefill": {"dp_size": 1, "tp_size": 4, "pp_size": 4, "pp_layer_partition": "15,15,15,15"},
+                            "prefill": {"dp_size": 1, "tp_size": 4, "pp_size": 4, "pp_layer_partition": "17,15,15,13"},
                             "decode": {"dp_size": 8, "tp_size": 4, "pp_size": 1}
                         }
                     },
@@ -1658,13 +1658,14 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
         --data-parallel-rank "$DP_RANK" \
         --data-parallel-address "$LOCAL_IP" \
         --data-parallel-rpc-port "$DP_RPC_PORT" \
-        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","max_cudagraph_capture_size":1024}' \
         --additional-config '{
             "enable_cpu_binding":true,
-            "multistream_overlap_shared_expert":true,
+            "multistream_overlap_shared_expert":false,
             "enable_shared_expert_dp":true,
             "enable_flashcomm1":true,
-            "weight_nz_mode":1
+            "weight_nz_mode":1,
+            "enable_fused_mc2":3
         }' \
         --kv-transfer-config '{
             "kv_connector": "MultiConnector",
@@ -1672,13 +1673,13 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
             "kv_connector_extra_config": {
                 "connectors": [
                     {
-                        "kv_connector": "MooncakeConnectorV1",
+                        "kv_connector": "MooncakeConnectorV2",
                         "kv_buffer_device": "npu",
                         "kv_role": "'"$KV_ROLE"'",
                         "kv_port": '"$KV_PORT"',
                         "kv_connector_extra_config": {
                             "use_ascend_direct": true,
-                            "prefill": {"dp_size": 1, "tp_size": 4, "pp_size": 4, "pp_layer_partition": "15,15,15,15"},
+                            "prefill": {"dp_size": 1, "tp_size": 4, "pp_size": 4, "pp_layer_partition": "17,15,15,13"},
                             "decode": {"dp_size": 8, "tp_size": 4, "pp_size": 1}
                         }
                     },
@@ -1777,13 +1778,14 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
         --data-parallel-rank "$DP_RANK" \
         --data-parallel-address "$DECODE_HEAD_IP" \
         --data-parallel-rpc-port "$DP_RPC_PORT" \
-        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","max_cudagraph_capture_size":1024}' \
         --additional-config '{
             "enable_cpu_binding":true,
-            "multistream_overlap_shared_expert":true,
+            "multistream_overlap_shared_expert":false,
             "enable_shared_expert_dp":true,
             "enable_flashcomm1":true,
-            "weight_nz_mode":1
+            "weight_nz_mode":1,
+            "enable_fused_mc2":3
         }' \
         --kv-transfer-config '{
             "kv_connector": "MultiConnector",
@@ -1791,13 +1793,13 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
             "kv_connector_extra_config": {
                 "connectors": [
                     {
-                        "kv_connector": "MooncakeConnectorV1",
+                        "kv_connector": "MooncakeConnectorV2",
                         "kv_buffer_device": "npu",
                         "kv_role": "'"$KV_ROLE"'",
                         "kv_port": '"$KV_PORT"',
                         "kv_connector_extra_config": {
                             "use_ascend_direct": true,
-                            "prefill": {"dp_size": 1, "tp_size": 4, "pp_size": 4, "pp_layer_partition": "15,15,15,15"},
+                            "prefill": {"dp_size": 1, "tp_size": 4, "pp_size": 4, "pp_layer_partition": "17,15,15,13"},
                             "decode": {"dp_size": 8, "tp_size": 4, "pp_size": 1}
                         }
                     },
@@ -1834,6 +1836,7 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
     MAX_NUM_SEQS=128
     MAX_MODEL_LEN=133000
     MAX_BATCHED_TOKENS=8000
+    LONG_PREFILL_TOKEN_THRESHOLD=2048
     GPU_MEMORY_UTILIZATION=0.85
 
     # Fixed runtime configuration.
@@ -1878,9 +1881,9 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
         --pipeline-parallel-size 2 \
         --served-model-name minimax-m3.1-flash \
         --trust-remote-code \
-        --dtype bfloat16 \
         --max-num-seqs "$MAX_NUM_SEQS" \
         --max-num-batched-tokens "$MAX_BATCHED_TOKENS" \
+        --long-prefill-token-threshold "$LONG_PREFILL_TOKEN_THRESHOLD" \
         --max-model-len "$MAX_MODEL_LEN" \
         --disable-hybrid-kv-cache-manager \
         --enable-expert-parallel \
@@ -1898,10 +1901,10 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
         --enable-prefix-caching \
         --additional-config '{
             "enable_cpu_binding": true,
-            "multistream_overlap_shared_expert": true,
+            "multistream_overlap_shared_expert": false,
             "enable_shared_expert_dp": true,
             "enable_flashcomm1": true,
-            "enable_fused_mc2": 0
+            "enable_fused_mc2": 3
         }' \
         --speculative-config '{
             "method":"dspark",
@@ -1915,7 +1918,7 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
             "kv_connector_extra_config": {
                 "connectors": [
                     {
-                        "kv_connector": "MooncakeConnectorV1",
+                        "kv_connector": "MooncakeConnectorV2",
                         "kv_buffer_device": "npu",
                         "kv_role": "'"$KV_ROLE"'",
                         "kv_port": '"$KV_PORT"',
@@ -2004,7 +2007,6 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
         --pipeline-parallel-size 1 \
         --served-model-name minimax-m3.1-flash \
         --trust-remote-code \
-        --dtype bfloat16 \
         --max-num-seqs "$MAX_NUM_SEQS" \
         --max-num-batched-tokens "$MAX_BATCHED_TOKENS" \
         --max-model-len "$MAX_MODEL_LEN" \
@@ -2028,9 +2030,10 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
                 "fuse_norm_quant": false,
                 "fuse_qknorm_rope": true
             },
-            "multistream_overlap_shared_expert": true,
+            "multistream_overlap_shared_expert": false,
             "enable_shared_expert_dp": true,
-            "enable_flashcomm1": true
+            "enable_flashcomm1": true,
+            "enable_fused_mc2": 3
         }' \
         --speculative-config '{
             "method":"dspark",
@@ -2044,7 +2047,7 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
             "kv_connector_extra_config": {
                 "connectors": [
                     {
-                        "kv_connector": "MooncakeConnectorV1",
+                        "kv_connector": "MooncakeConnectorV2",
                         "kv_buffer_device": "npu",
                         "kv_role": "'"$KV_ROLE"'",
                         "kv_port": '"$KV_PORT"',
@@ -2132,7 +2135,6 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
         --pipeline-parallel-size 1 \
         --served-model-name minimax-m3.1-flash \
         --trust-remote-code \
-        --dtype bfloat16 \
         --max-num-seqs "$MAX_NUM_SEQS" \
         --max-num-batched-tokens "$MAX_BATCHED_TOKENS" \
         --max-model-len "$MAX_MODEL_LEN" \
@@ -2156,9 +2158,10 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
                 "fuse_norm_quant": false,
                 "fuse_qknorm_rope": true
             },
-            "multistream_overlap_shared_expert": true,
+            "multistream_overlap_shared_expert": false,
             "enable_shared_expert_dp": true,
-            "enable_flashcomm1": true
+            "enable_flashcomm1": true,
+            "enable_fused_mc2": 3
         }' \
         --speculative-config '{
             "method":"dspark",
@@ -2172,7 +2175,7 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
             "kv_connector_extra_config": {
                 "connectors": [
                     {
-                        "kv_connector": "MooncakeConnectorV1",
+                        "kv_connector": "MooncakeConnectorV2",
                         "kv_buffer_device": "npu",
                         "kv_role": "'"$KV_ROLE"'",
                         "kv_port": '"$KV_PORT"',
@@ -2351,7 +2354,7 @@ Both platforms use a text-only 1P1D topology: one Prefill service on one host an
 
 #### 5.5.1 Preparation
 
-Complete the communication checks in [Section 3.2](#32-verify-multi-node-communication), and prepare the containers, platform-specific weights, and Mooncake dependencies from Sections 4 and 5.3. Replace the IP/NIC placeholders with each host's communication-network IP and matching interface. Adjust the CANN environment-script path if needed. Both profiles use `MooncakeConnectorV1` for direct P→D KV transfer, without a KV cache pool.
+Complete the communication checks in [Section 3.2](#32-verify-multi-node-communication), and prepare the containers, platform-specific weights, and Mooncake dependencies from Sections 4 and 5.3. Replace the IP/NIC placeholders with each host's communication-network IP and matching interface. Adjust the CANN environment-script path if needed. Both profiles use `MooncakeConnectorV2` for direct P→D KV transfer, without a KV cache pool.
 
 === "Atlas 800I A3 (W8A8)"
 
@@ -2462,7 +2465,7 @@ Complete the communication checks in [Section 3.2](#32-verify-multi-node-communi
         "enable_flashcomm1": true
     }' \
         --kv-transfer-config '{
-        "kv_connector": "MooncakeConnectorV1",
+        "kv_connector": "MooncakeConnectorV2",
         "kv_buffer_device": "npu",
         "kv_role": "kv_producer",
         "kv_port": 20000,
@@ -2580,7 +2583,7 @@ Complete the communication checks in [Section 3.2](#32-verify-multi-node-communi
         "enable_flashcomm1": false
     }' \
         --kv-transfer-config '{
-        "kv_connector": "MooncakeConnectorV1",
+        "kv_connector": "MooncakeConnectorV2",
         "kv_buffer_device": "npu",
         "kv_role": "kv_consumer",
         "kv_port": '"$KV_PORT"',
@@ -2687,7 +2690,7 @@ Complete the communication checks in [Section 3.2](#32-verify-multi-node-communi
             "kv_cache_dtype":"bfloat16"
         }' \
         --kv-transfer-config '{
-            "kv_connector": "MooncakeConnectorV1",
+            "kv_connector": "MooncakeConnectorV2",
             "kv_role": "kv_producer",
             "kv_port": "'"$KV_PORT"'",
             "kv_connector_extra_config": {
@@ -2792,7 +2795,7 @@ Complete the communication checks in [Section 3.2](#32-verify-multi-node-communi
             "kv_cache_dtype":"bfloat16"
         }' \
         --kv-transfer-config '{
-            "kv_connector": "MooncakeConnectorV1",
+            "kv_connector": "MooncakeConnectorV2",
             "kv_role": "kv_consumer",
             "kv_port": "'"$KV_PORT"'",
             "kv_connector_extra_config": {
@@ -2896,7 +2899,7 @@ Complete the communication checks in [Section 3.2](#32-verify-multi-node-communi
             "kv_cache_dtype":"bfloat16"
         }' \
         --kv-transfer-config '{
-            "kv_connector": "MooncakeConnectorV1",
+            "kv_connector": "MooncakeConnectorV2",
             "kv_role": "kv_consumer",
             "kv_port": "'"$KV_PORT"'",
             "kv_connector_extra_config": {
