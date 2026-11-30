@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 from vllm.config import CUDAGraphMode, VllmConfig
-from vllm.distributed import get_pp_group
+from vllm.distributed import get_pcp_group, get_pp_group
 
 # vLLM main (#56888) replaced buffer_utils.async_copy_to_gpu with
 # torch_utils.async_tensor_h2d (gaining out=/device=None support).
@@ -33,7 +33,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
-from vllm.v1.worker.gpu.pcp_manager import PCPManager
+from vllm.v1.worker.gpu.pcp_manager import PCPManager, RankSegment
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask, has_requests_to_run_as_prefill
@@ -136,6 +136,16 @@ class AscendPCPManager(PCPManager):
     _is_draft_prefill_sharded: bool = False
     # The batch restore_for_sampling handed to sampling and the speculator.
     _sampling_global_batch: InputBatch | None = None
+    # Compact main states are enabled only within the compatible sampling call.
+    compact_sampling_enabled: bool = False
+    _sample_layout_width: int = 0
+    _sample_local_width: int = 0
+    _sample_index_capacity: int = 0
+    _sample_index_buffer: torch.Tensor | None = None
+    _sample_positions: torch.Tensor | None = None
+    _sample_gathered_row_idx: torch.Tensor | None = None
+    _sample_local_row_idx: torch.Tensor | None = None
+    _sample_restore_idx: torch.Tensor | None = None
     # Draft input buffers and row count overwritten by staged rank-local
     # draft prefill inputs; the rows are stashed in the _draft_*_stash buffers.
     _staged_draft_inputs: tuple[InputBuffers, int] | None = None
@@ -173,6 +183,8 @@ class AscendPCPManager(PCPManager):
             cp_interleave=cp_interleave,
             moe_gathers_tokens=moe_gathers_tokens,
         )
+        if max_num_tokens is not None:
+            self._ensure_sample_index_buffers(max_num_tokens)
         self._kernel_block_table_groups: dict[int, tuple[AttentionGroup, torch.Tensor | None]] = {}
         # PCP supplies its own output buffers to compute_slot_mappings, so their
         # dtype must match Ascend block-table slots for cache-write operators.
@@ -418,6 +430,66 @@ class AscendPCPManager(PCPManager):
             and global_batch.num_draft_tokens == 0
         )
 
+    def _build_batch_layout(
+        self,
+        num_scheduled_tokens: np.ndarray,
+        num_computed_tokens: np.ndarray,
+        is_prefilling: np.ndarray,
+        query_start_loc_np: np.ndarray,
+        padded_num_tokens: int | None = None,
+    ) -> tuple[list[list[RankSegment]], list[int]]:
+        segments, counts = super()._build_batch_layout(
+            num_scheduled_tokens, num_computed_tokens, is_prefilling, query_start_loc_np, padded_num_tokens
+        )
+        self._sample_layout_width = max(counts) if padded_num_tokens is None else padded_num_tokens
+        self._sample_local_width = 0
+        self._sample_gathered_row_idx = None
+        self._sample_local_row_idx = None
+        self._sample_restore_idx = None
+        return segments, counts
+
+    def _ensure_sample_index_buffers(self, capacity: int) -> None:
+        """Allocate device-only scratch once, growing only beyond capacity."""
+        if capacity <= self._sample_index_capacity:
+            return
+        capacity = max(capacity, 2 * self._sample_index_capacity)
+        self._sample_index_buffer = torch.empty((3, capacity), dtype=torch.int64, device=self.device)
+        self._sample_positions = torch.arange(capacity, dtype=torch.int64, device=self.device)
+        self._sample_index_capacity = capacity
+
+    def prepare_sample_restore(self, local_width: int) -> bool:
+        """Reserve L rows per rank without CPU ownership planning or H2D.
+
+        The existing device restore map identifies the canonical owner. Each
+        rank packs L candidates; sampling reads only the owning rank's row.
+        This trades owner-count padding M for a fixed width L and avoids a
+        device-to-host dependency to determine the compact collective shape.
+        """
+        self._sample_local_width = 0
+        self._sample_gathered_row_idx = None
+        self._sample_local_row_idx = None
+        self._sample_restore_idx = None
+        batch = self._global_batch
+        if (
+            batch is None
+            or self._hidden_restore_idx is None
+            or local_width != self._sample_layout_width
+            or local_width <= 0
+        ):
+            return False
+        num_logits = batch.logits_indices.numel()
+        # Shape-only decision: every rank has the same global logits extent.
+        # L<N ensures row reduction, not a measured latency guarantee.
+        if num_logits <= 0 or num_logits >= local_width:
+            return False
+        self._ensure_sample_index_buffers(num_logits)
+        assert self._sample_index_buffer is not None
+        self._sample_local_width = local_width
+        self._sample_gathered_row_idx = self._sample_index_buffer[0, :num_logits]
+        self._sample_local_row_idx = self._sample_index_buffer[1, :num_logits]
+        self._sample_restore_idx = self._sample_index_buffer[2, :num_logits]
+        return True
+
     def partition_batch(
         self,
         input_batch: AscendInputBatch,
@@ -634,6 +706,26 @@ class AscendPCPManager(PCPManager):
             input_batch = self._global_batch
         super().prepare_draft_prefill(input_batch, input_ids)
 
+    def restore_sample_hidden_states(self, hidden_states: torch.Tensor, logits_indices: torch.Tensor) -> torch.Tensor:
+        """Derive candidate rows on device, gather L rows, select their owner."""
+        local_rows, restore = self._sample_local_row_idx, self._sample_restore_idx
+        gathered_rows = self._sample_gathered_row_idx
+        assert local_rows is not None and restore is not None and gathered_rows is not None
+        assert self._hidden_restore_idx is not None and self._sample_positions is not None
+        assert restore.shape == logits_indices.shape
+        assert hidden_states.shape[0] == self._sample_local_width
+        # gathered_rows[j] = owner[j] * N + owner_local_row[j].
+        torch.index_select(self._hidden_restore_idx, 0, logits_indices, out=gathered_rows)
+        torch.remainder(gathered_rows, self._sample_local_width, out=local_rows)
+        torch.div(gathered_rows, self._sample_local_width, rounding_mode="floor", out=restore)
+        num_logits = logits_indices.numel()
+        # The owner placed candidate j at owner[j] * L + j. Candidates on
+        # all other ranks may contain unrelated rows and are never read.
+        torch.add(self._sample_positions[:num_logits], restore, alpha=num_logits, out=restore)
+        packed = torch.index_select(hidden_states, 0, local_rows)
+        gathered = get_pcp_group().all_gather(packed, dim=0)
+        return torch.index_select(gathered, 0, restore)
+
     def restore_hidden_states(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Restore tokens to the global PCP layout, following the batch length.
 
@@ -696,7 +788,13 @@ class AscendPCPManager(PCPManager):
         last hidden states; replicated drafts (DSpark) consume them globally.
         """
         assert self._global_batch is not None
-        if self._is_draft_prefill_sharded:
+        if self.compact_sampling_enabled:
+            assert not self._is_draft_prefill_sharded
+            hidden_states = self.restore_sample_hidden_states(hidden_states, self._global_batch.logits_indices)
+            if aux_hidden_states is not None:
+                aux_hidden_states = [self.restore_hidden_states(states) for states in aux_hidden_states]
+            global_batch = self._global_batch
+        elif self._is_draft_prefill_sharded:
             # Keep local aux states for the sharded draft; only sampling needs
             # the main hidden states restored to the global layout.
             hidden_states, _, global_batch = super().restore_for_sampling(hidden_states, None)
@@ -707,7 +805,8 @@ class AscendPCPManager(PCPManager):
         if self._restore_unpadded_global_batch():
             global_batch = self._expose_unpadded_global_batch(global_batch)
             num_tokens = global_batch.num_tokens
-            hidden_states = hidden_states[:num_tokens]
+            if not self.compact_sampling_enabled:
+                hidden_states = hidden_states[:num_tokens]
             if not self._is_draft_prefill_sharded and aux_hidden_states is not None:
                 aux_hidden_states = [states[:num_tokens] for states in aux_hidden_states]
         self._sampling_global_batch = global_batch
