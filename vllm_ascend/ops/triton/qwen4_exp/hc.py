@@ -896,6 +896,8 @@ def _hc_combine_norm_impl(
     *,
     final_injection: bool,
     streams_per_program: int = 0,
+    combined_out: torch.Tensor | None = None,
+    normalized_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     hc_count = int(hc_count)
     eps = float(eps)
@@ -912,8 +914,28 @@ def _hc_combine_norm_impl(
     norm_weight_numel = int(norm_weight.numel())
     if norm_weight_numel not in (group_dim, residual_dim):
         raise ValueError(f"expected {group_dim} or {residual_dim} norm weights, got {norm_weight_numel}")
-    combined = residual.new_empty(residual.shape)
-    normalized = residual.new_empty(residual.shape)
+    if combined_out is None:
+        combined = residual.new_empty(residual.shape)
+    else:
+        if (
+            combined_out.shape != residual.shape
+            or combined_out.dtype != residual.dtype
+            or combined_out.device != residual.device
+            or combined_out.stride(1) != 1
+        ):
+            raise ValueError("HC combined_out must match residual shape, dtype, device, and unit inner stride")
+        combined = combined_out
+    if normalized_out is None:
+        normalized = residual.new_empty(residual.shape)
+    else:
+        if (
+            normalized_out.shape != residual.shape
+            or normalized_out.dtype != residual.dtype
+            or normalized_out.device != residual.device
+            or normalized_out.stride(1) != 1
+        ):
+            raise ValueError("HC normalized_out must match residual shape, dtype, device, and unit inner stride")
+        normalized = normalized_out
     if rows and group_dim and streams_per_program and hc_count <= 8 and group_dim <= 4096:
         full = 1 << (group_dim.bit_length() - 1)
         remainder = group_dim - full
@@ -987,9 +1009,22 @@ def _hc_combine_final_norm(
     norm_weight: torch.Tensor,
     eps: float,
     hc_count: int,
+    *,
+    combined_out: torch.Tensor | None = None,
+    normalized_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Experimental fusion for TextGR's already-activated injection weights."""
-    return _hc_combine_norm_impl(residual, block_output, injection, norm_weight, eps, hc_count, final_injection=True)
+    return _hc_combine_norm_impl(
+        residual,
+        block_output,
+        injection,
+        norm_weight,
+        eps,
+        hc_count,
+        final_injection=True,
+        combined_out=combined_out,
+        normalized_out=normalized_out,
+    )
 
 
 def _hc_combine_final_norm_segmented(
@@ -1001,6 +1036,8 @@ def _hc_combine_final_norm_segmented(
     hc_count: int,
     *,
     streams_per_program: int = 2,
+    combined_out: torch.Tensor | None = None,
+    normalized_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Experimental final combine and norm with contiguous split feature tiles."""
     if streams_per_program not in (2, 4):
@@ -1014,6 +1051,8 @@ def _hc_combine_final_norm_segmented(
         hc_count,
         final_injection=True,
         streams_per_program=streams_per_program,
+        combined_out=combined_out,
+        normalized_out=normalized_out,
     )
 
 

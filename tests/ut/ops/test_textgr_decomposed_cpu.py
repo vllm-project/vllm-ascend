@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
-"""Verify the decomposed TextGR contract without importing vLLM on the host."""
+"""Verify the single-NZ decomposed TextGR contract without importing vLLM on the host."""
 
 import ast
 from pathlib import Path
@@ -12,17 +12,35 @@ import torch
 import torch.nn.functional as F
 
 
+def _load_hc_fused_symbols(*names: str, extra_globals: dict | None = None) -> dict:
+    path = Path(__file__).resolve().parents[3] / "vllm_ascend/models/qwen4_exp/hc_fused.py"
+    parsed = ast.parse(path.read_text(encoding="utf-8")).body
+    wanted = set(names)
+    selected = []
+    for node in parsed:
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in wanted:
+            selected.append(node)
+        elif isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id in wanted for t in node.targets
+        ):
+            selected.append(node)
+    scope = {
+        "Any": object,
+        "GatedResidual": object,
+        "CUDAGraphMode": SimpleNamespace(NONE="NONE", FULL="FULL", FULL_DECODE_ONLY="FULL_DECODE_ONLY"),
+        "torch": torch,
+        "F": F,
+        **(extra_globals or {}),
+    }
+    exec(compile(ast.Module(body=selected, type_ignores=[]), str(path), "exec"), scope)
+    return scope
+
+
 @pytest.mark.parametrize(
     ("rows", "enabled", "expected"), [(79, True, "plain"), (80, True, "segmented"), (112, False, "stock")]
 )
 @pytest.mark.parametrize("use_combine", [False, True])
 def test_model_textgr_combines_final_weights_and_selects_norm(rows, enabled, expected, use_combine):
-    path = Path(__file__).resolve().parents[3] / "vllm_ascend/models/qwen4_exp/hc_fused.py"
-    node = next(
-        node
-        for node in ast.parse(path.read_text(encoding="utf-8")).body
-        if isinstance(node, ast.ClassDef) and node.name == "AscendTextGatedResidual"
-    )
     residual = torch.ones((rows, 128), dtype=torch.bfloat16)
     block = torch.ones((rows, 32), dtype=torch.bfloat16)
     weights = torch.full((rows, 4), 1.5, dtype=torch.bfloat16)
@@ -34,9 +52,12 @@ def test_model_textgr_combines_final_weights_and_selects_norm(rows, enabled, exp
         "_hc_combine_final_norm": Mock(return_value=(combined, normalized)),
         "_hc_combine_final_norm_segmented": Mock(return_value=(combined, normalized)),
     }
-    scope = {"GatedResidual": object, "torch": torch, **selectors}
-    exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), scope)
-    cls = scope[node.name]
+    scope = _load_hc_fused_symbols(
+        "_HC_DECOMPOSED_MAX_ROWS",
+        "AscendTextGatedResidual",
+        extra_globals=selectors,
+    )
+    cls = scope["AscendTextGatedResidual"]
     module = SimpleNamespace(
         _textgr_enabled=True,
         _textgr_gamma=normalized[0],
@@ -47,6 +68,7 @@ def test_model_textgr_combines_final_weights_and_selects_norm(rows, enabled, exp
         combine=Mock(return_value=combined),
         mix=Mock(return_value=stock),
         mix_textgr_decomposed=Mock(return_value=projected),
+        _combine_and_mix_impl=lambda h, b, w: cls._combine_and_mix_impl(module, h, b, w),
     )
     result = cls.combine_and_mix(module, residual, block, weights)
     if expected == "stock":
@@ -70,11 +92,7 @@ def test_model_textgr_combines_final_weights_and_selects_norm(rows, enabled, exp
 @pytest.mark.parametrize("fuse_down_activation", [False, True])
 def test_textgr_decomposition_preserves_bf16_boundaries(rows, width, channels, rank, with_gate, fuse_down_activation):
     path = Path(__file__).resolve().parents[3] / "vllm_ascend/models/qwen4_exp/hc_fused.py"
-    node = next(
-        node
-        for node in ast.parse(path.read_text(encoding="utf-8")).body
-        if isinstance(node, ast.FunctionDef) and node.name == "_textgr_decomposed_mix"
-    )
+    hc_source = path.parents[2] / "ops/triton/qwen4_exp/hc.py"
 
     def hc_silu(x, count):
         return F.silu(x.float() / count).to(x.dtype)
@@ -82,25 +100,24 @@ def test_textgr_decomposition_preserves_bf16_boundaries(rows, width, channels, r
     def hc_gate_mix(x, gate, count):
         return (x.float() * gate.float().sigmoid()).reshape(rows, count, width).mean(1).to(x.dtype)
 
-    scope = {"torch": torch, "F": F, "hc_silu": hc_silu, "hc_gate_mix": hc_gate_mix}
-    hc_source = path.parents[2] / "ops/triton/qwen4_exp/hc.py"
     helper = next(
         example
         for example in ast.parse(hc_source.read_text(encoding="utf-8")).body
         if isinstance(example, ast.FunctionDef) and example.name == "_hc_down_silu_inject"
     )
-    exec(compile(ast.Module(body=[helper], type_ignores=[]), str(hc_source), "exec"), scope)
-    exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), scope)
+    extra = {"hc_silu": hc_silu, "hc_gate_mix": hc_gate_mix, "torch": torch, "F": F}
+    exec(compile(ast.Module(body=[helper], type_ignores=[]), str(hc_source), "exec"), extra)
+    scope = _load_hc_fused_symbols("_textgr_decomposed_mix", extra_globals=extra)
+
     rng = torch.Generator().manual_seed(319)
     hidden = width * channels
     normalized = torch.randn((rows, hidden), generator=rng, dtype=torch.bfloat16) * 0.2
-    # Keep the disposable fused down/gate padding poisoned to detect accidental use.
     down = torch.randn((rank + (channels + 3 if with_gate else 0), hidden), generator=rng, dtype=torch.bfloat16)
     down *= 0.1
     if with_gate:
         down[rank + channels :] = torch.nan
     up = torch.randn((hidden, rank), generator=rng, dtype=torch.bfloat16) * 0.1
-    mixed, injection = scope[node.name](
+    mixed, injection = scope["_textgr_decomposed_mix"](
         normalized, down, up, rank, channels, with_gate, fuse_down_activation=fuse_down_activation
     )
     rank_ref = F.linear(normalized.double(), down[:rank].double()).to(normalized.dtype)
@@ -118,41 +135,172 @@ def test_textgr_decomposition_preserves_bf16_boundaries(rows, width, channels, r
 
 
 @pytest.mark.parametrize(
-    ("capturing", "rows", "expected"),
+    ("single_nz", "capturing", "rows", "expected"),
     [
-        (False, 64, False),
-        (True, 64, True),
-        (True, 256, True),
-        (True, 257, False),
-        (True, 4096, False),
-        (True, 0, False),
+        (False, False, 64, False),
+        (False, True, 64, True),
+        (False, True, 256, True),
+        (False, True, 257, False),
+        (True, False, 64, True),
+        (True, False, 4096, True),
+        (True, True, 0, False),
     ],
 )
-def test_textgr_nz_gating_respects_graph_scope_and_max_rows(capturing, rows, expected):
-    path = Path(__file__).resolve().parents[3] / "vllm_ascend/models/qwen4_exp/hc_fused.py"
-    parsed = ast.parse(path.read_text(encoding="utf-8")).body
-    max_rows_assign = next(
-        n
-        for n in parsed
-        if isinstance(n, ast.Assign)
-        and any(isinstance(t, ast.Name) and t.id == "_HC_DECOMPOSED_MAX_ROWS" for t in n.targets)
+def test_textgr_nz_gating_handles_single_nz_and_dual_modes(single_nz, capturing, rows, expected):
+    scope = _load_hc_fused_symbols(
+        "_HC_DECOMPOSED_MAX_ROWS",
+        "_hc_decomposed_scope_active",
+        "AscendTextGatedResidual",
+        extra_globals={"_in_aclgraph_capture_or_warmup": lambda: capturing},
     )
-    scope_fn = next(n for n in parsed if isinstance(n, ast.FunctionDef) and n.name == "_hc_decomposed_scope_active")
-    cls_node = next(n for n in parsed if isinstance(n, ast.ClassDef) and n.name == "AscendTextGatedResidual")
-    scope = {
-        "GatedResidual": object,
-        "torch": torch,
-        "_in_aclgraph_capture_or_warmup": lambda: capturing,
-    }
-    exec(compile(ast.Module(body=[max_rows_assign], type_ignores=[]), str(path), "exec"), scope)
-    exec(compile(ast.Module(body=[scope_fn, cls_node], type_ignores=[]), str(path), "exec"), scope)
     cls = scope["AscendTextGatedResidual"]
     gamma = torch.ones((128,), dtype=torch.float32)
     module = SimpleNamespace(
         _textgr_gamma=gamma,
+        _textgr_down=None if single_nz else torch.ones((16, 128), dtype=torch.bfloat16),
         _textgr_nz_down=torch.ones((16, 128), dtype=torch.bfloat16),
         _textgr_nz_up=torch.ones((128, 16), dtype=torch.bfloat16),
         hyper_hidden_size=128,
     )
+    module._has_valid_nz_inputs = lambda h: cls._has_valid_nz_inputs(module, h)
     hidden = torch.ones((rows, 128), dtype=torch.bfloat16)
     assert cls._can_mix_textgr_nz(module, hidden) is expected
+
+
+def test_chunked_nz_combine_and_mix_matches_unchunked_across_256_boundary():
+    path = Path(__file__).resolve().parents[3] / "vllm_ascend/models/qwen4_exp/hc_fused.py"
+    hc_source = path.parents[2] / "ops/triton/qwen4_exp/hc.py"
+    helper = next(
+        example
+        for example in ast.parse(hc_source.read_text(encoding="utf-8")).body
+        if isinstance(example, ast.FunctionDef) and example.name == "_hc_down_silu_inject"
+    )
+
+    def hc_silu(x, count):
+        return F.silu(x.float() / count).to(x.dtype)
+
+    def hc_gate_mix(x, gate, count):
+        r = x.shape[0]
+        w = x.shape[1] // count
+        return (x.float() * gate.float().sigmoid()).reshape(r, count, w).mean(1).to(x.dtype)
+
+    def ref_combine_norm(residual, block_output, injection, gamma, eps, hc_count, *, combined_out=None, normalized_out=None):
+        r, dim = residual.shape
+        gdim = dim // hc_count
+        rg = residual.unflatten(-1, (hc_count, gdim)).float()
+        blk = block_output.float().unsqueeze(-2)
+        if injection is not None:
+            blk = blk * injection.float().unsqueeze(-1)
+        comb = (rg + blk).flatten(-2).to(residual.dtype)
+        cg = comb.unflatten(-1, (hc_count, gdim)).float()
+        rrms = torch.rsqrt(cg.square().mean(dim=-1, keepdim=True) + eps)
+        norm = (cg * rrms * (1.0 + gamma.reshape(1, hc_count, gdim).float())).flatten(-2).to(residual.dtype)
+        if combined_out is not None:
+            combined_out.copy_(comb)
+        else:
+            combined_out = comb
+        if normalized_out is not None:
+            normalized_out.copy_(norm)
+        else:
+            normalized_out = norm
+        return combined_out, normalized_out
+
+    extra = {
+        "torch": torch,
+        "F": F,
+        "hc_silu": hc_silu,
+        "hc_gate_mix": hc_gate_mix,
+        "_hc_combine_final_norm": ref_combine_norm,
+        "_hc_combine_final_norm_segmented": ref_combine_norm,
+    }
+    exec(compile(ast.Module(body=[helper], type_ignores=[]), str(hc_source), "exec"), extra)
+    scope = _load_hc_fused_symbols("_HC_DECOMPOSED_MAX_ROWS", "_textgr_decomposed_mix", "AscendTextGatedResidual", extra_globals=extra)
+    cls = scope["AscendTextGatedResidual"]
+
+    rows, channels, width, lowrank = 600, 4, 16, 16
+    dim = channels * width
+    rng = torch.Generator().manual_seed(20261130)
+    hidden = torch.randn((rows, dim), generator=rng, dtype=torch.bfloat16) * 0.2
+    block = torch.randn((rows, width), generator=rng, dtype=torch.bfloat16) * 0.2
+    prev_inj = torch.randn((rows, channels), generator=rng, dtype=torch.bfloat16).abs()
+    gamma = torch.randn((dim,), generator=rng, dtype=torch.float32) * 0.1
+    down = torch.randn((lowrank + channels, dim), generator=rng, dtype=torch.bfloat16) * 0.1
+    up = torch.randn((dim, lowrank), generator=rng, dtype=torch.bfloat16) * 0.1
+
+    module = SimpleNamespace(
+        _textgr_enabled=True,
+        _textgr_gamma=gamma,
+        _textgr_down=None,
+        _textgr_nz_down=down,
+        _textgr_nz_up=up,
+        hyper_hidden_size=dim,
+        hc_count=channels,
+        use_combine=True,
+        config=SimpleNamespace(rms_norm_eps=1e-6, hc_lowrank=lowrank),
+    )
+    combined_chunked, mixed_chunked, inj_chunked = cls._combine_and_mix_nz_chunked(module, hidden, block, prev_inj)
+
+    comb_ref, norm_ref = ref_combine_norm(hidden, block, prev_inj, gamma, 1e-6, channels)
+    mixed_ref, inj_ref = scope["_textgr_decomposed_mix"](
+        norm_ref, down, up, lowrank, channels, True, fuse_down_activation=True
+    )
+    torch.testing.assert_close(combined_chunked, comb_ref, atol=0, rtol=0)
+    torch.testing.assert_close(mixed_chunked, mixed_ref, atol=0, rtol=0)
+    torch.testing.assert_close(inj_chunked, inj_ref, atol=0, rtol=0)
+
+
+def test_release_nd_weights_zeros_parameter_storage_and_respects_eager_config():
+    scope = _load_hc_fused_symbols("_should_prepare_model_nz", "AscendTextGatedResidual")
+    cls = scope["AscendTextGatedResidual"]
+    should_nz = scope["_should_prepare_model_nz"]
+
+    class DummyBackbone(torch.nn.Module):
+        pass
+
+    class DummyQwen4ExpMTP(torch.nn.Module):
+        pass
+
+    backbone = DummyBackbone()
+    mtp = DummyQwen4ExpMTP()
+
+    eager_cfg = SimpleNamespace(
+        model_config=SimpleNamespace(enforce_eager=True),
+        compilation_config=SimpleNamespace(cudagraph_mode="FULL_DECODE_ONLY"),
+        speculative_config=None,
+    )
+    assert should_nz(backbone, eager_cfg) is False
+
+    none_graph_cfg = SimpleNamespace(
+        model_config=SimpleNamespace(enforce_eager=False),
+        compilation_config=SimpleNamespace(cudagraph_mode="NONE"),
+        speculative_config=None,
+    )
+    assert should_nz(backbone, none_graph_cfg) is False
+
+    mtp_eager_cfg = SimpleNamespace(
+        model_config=SimpleNamespace(enforce_eager=False),
+        compilation_config=SimpleNamespace(cudagraph_mode="FULL_DECODE_ONLY"),
+        speculative_config=SimpleNamespace(enforce_eager=True),
+    )
+    assert should_nz(backbone, mtp_eager_cfg) is True
+    assert should_nz(mtp, mtp_eager_cfg) is False
+
+    down_linear = torch.nn.Linear(64, 20, bias=False, dtype=torch.bfloat16)
+    up_linear = torch.nn.Linear(16, 64, bias=False, dtype=torch.bfloat16)
+    assert down_linear.weight.numel() == 1280
+    assert up_linear.weight.numel() == 1024
+    mod = SimpleNamespace(
+        use_combine=True,
+        input_mix_weight_down_block_inject=down_linear,
+        input_mix_weight_up=up_linear,
+        _textgr_down=down_linear.weight.detach()[:16],
+        _textgr_gate=down_linear.weight.detach()[16:20],
+        _textgr_up=up_linear.weight.detach(),
+    )
+    mod._down_linear = lambda: cls._down_linear(mod)
+    cls._release_nd_weights(mod)
+    assert mod._textgr_down is None
+    assert mod._textgr_gate is None
+    assert mod._textgr_up is None
+    assert down_linear.weight.numel() == 0
+    assert up_linear.weight.numel() == 0
