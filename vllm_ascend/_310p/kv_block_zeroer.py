@@ -14,7 +14,9 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 
+import ctypes
 from collections.abc import Iterable
+from functools import cache
 from typing import Any
 
 import torch
@@ -25,19 +27,28 @@ from vllm_ascend.core.kv_cache_compat import (
 )
 
 try:
-    import acl
     import torch_npu
 except ImportError:  # pragma: no cover - CPU-only test environments
-    acl = None
     torch_npu = None
 
 _ACL_FORMAT_ND = 2
 _ACL_FORMAT_FRACTAL_NZ = 29
 
 
+@cache
+def _get_acl_memset():
+    try:
+        memset = ctypes.CDLL("libascendcl.so").aclrtMemsetAsync
+    except (AttributeError, OSError):
+        return None
+    memset.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int32, ctypes.c_size_t, ctypes.c_void_p)
+    memset.restype = ctypes.c_int
+    return memset
+
+
 def _can_use_direct_memset(kv: torch.Tensor) -> tuple[bool, int]:
     """Return (can_memset, block_bytes) only when dim-0 physical layout is proven safe."""
-    if acl is None or torch_npu is None:
+    if torch_npu is None:
         return False, 0
     if kv.device.type != "npu" or kv.ndim < 2 or kv.shape[0] <= 0:
         return False, 0
@@ -83,7 +94,7 @@ class AscendKVBlockZeroer310(KVBlockZeroer):
     full-tensor ``TransData(FRACTAL_NZ <-> ND)`` three times per call (~34 ms
     per layer per block). When the physical dim-0 block layout and bounds are
     verified, we zero the target byte ranges directly on the current NPU stream
-    via ``acl.rt.memset_async``; otherwise we fall back to ``kv[start:end].zero_()``.
+    via ``aclrtMemsetAsync``; otherwise we fall back to ``kv[start:end].zero_()``.
     """
 
     def __init__(self, device: torch.device, pin_memory: bool) -> None:
@@ -146,11 +157,8 @@ class AscendKVBlockZeroer310(KVBlockZeroer):
                     kv[start:end].zero_()
             return
 
-        stream = (
-            torch.npu.current_stream().npu_stream
-            if acl is not None and torch_npu is not None and self.device.type == "npu"
-            else 0
-        )
+        memset = _get_acl_memset() if any(can_memset for _, _, _, can_memset in self._kv_meta) else None
+        stream = torch.npu.current_stream(self.device).npu_stream if memset is not None else 0
         ranges_by_ratio: dict[int, list[tuple[int, int]]] = {}
         for kv, (ratio, base_ptr, block_bytes, can_memset) in zip(self._kv_tensors, self._kv_meta):
             ranges = ranges_by_ratio.get(ratio)
@@ -159,10 +167,10 @@ class AscendKVBlockZeroer310(KVBlockZeroer):
                 ranges_by_ratio[ratio] = ranges
             num_phys_blocks = kv.shape[0]
             for start, end in ranges:
-                if can_memset and 0 <= start < end <= num_phys_blocks:
+                if memset is not None and can_memset and 0 <= start < end <= num_phys_blocks:
                     nbytes = (end - start) * block_bytes
                     dest_max = (num_phys_blocks - start) * block_bytes
-                    ret = acl.rt.memset_async(base_ptr + start * block_bytes, dest_max, 0, nbytes, stream)
+                    ret = memset(base_ptr + start * block_bytes, dest_max, 0, nbytes, stream)
                     if ret == 0:
                         continue
                 kv[start:end].zero_()
