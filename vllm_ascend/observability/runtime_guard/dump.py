@@ -752,12 +752,7 @@ class KvCacheReader:
         self._runner = runner
 
     def _kv_sources(self) -> list[tuple[str, Any]]:
-        """Prefer dict/tuple KV (preserves C8/TQ4 part names) over flattened list.
-
-        Ascend binds a flattened ``runner.kv_caches`` list for attention kernels.
-        ``compilation_config.static_forward_context[layer].kv_cache`` still holds
-        the original tensor or ``(k, v[, scale…])`` tuple per logical layer.
-        """
+        """Use bound layer caches and fill missing layers from the runner's named caches."""
         runner = self._runner
         ctx = None
         try:
@@ -765,8 +760,8 @@ class KvCacheReader:
             ctx = getattr(cfg, "static_forward_context", None) if cfg is not None else None
         except Exception:
             ctx = None
+        rebuilt: dict[str, Any] = {}
         if isinstance(ctx, dict) and ctx:
-            rebuilt: dict[str, Any] = {}
             for layer_name, module in ctx.items():
                 kv = getattr(module, "kv_cache", None)
                 if kv is None:
@@ -774,34 +769,34 @@ class KvCacheReader:
                 # Some bindings store a list of virtual-engine caches; take [0].
                 if isinstance(kv, list) and kv and not isinstance(kv[0], torch.Tensor):
                     # list of tuples / tensors per VE
-                    first = kv[0] if kv else None
-                    if first is not None:
-                        rebuilt[str(layer_name)] = first
+                    kv = kv[0]
                 elif isinstance(kv, list) and kv and isinstance(kv[0], torch.Tensor):
-                    rebuilt[str(layer_name)] = tuple(kv) if len(kv) > 1 else kv[0]
-                else:
+                    kv = tuple(kv) if len(kv) > 1 else kv[0]
+                parts = kv if isinstance(kv, (list, tuple)) else (kv,)
+                if any(isinstance(t, torch.Tensor) and t.numel() for t in parts):
                     rebuilt[str(layer_name)] = kv
-            if rebuilt:
-                flat = getattr(runner, "kv_caches", None)
-                flat_n = len(flat) if isinstance(flat, (list, dict)) else 0
-                ctx_n = len(rebuilt)
-                # Flattened bind may pack C8 parts as separate list entries, so
-                # unequal counts are expected for some layouts — still surface
-                # the coverage change so a silent layer drop is visible.
-                if flat_n and flat_n != ctx_n:
-                    logger.warning_once(
-                        "[runtime_guard dump_kv] static_forward_context has %s "
-                        "layers with kv_cache; runner.kv_caches has %s entries — "
-                        "dump uses forward_context only (layers missing from "
-                        "context will be omitted)",
-                        ctx_n,
-                        flat_n,
-                    )
-                return [("static_forward_context", rebuilt)]
-
         kv = getattr(runner, "kv_caches", None)
-        if isinstance(kv, dict) and kv:
-            return [("kv_caches", kv)]
+        by_layer = getattr(runner, "kv_caches_by_layer", None)
+        sources = [("static_forward_context", rebuilt)] if rebuilt else []
+        seen = set(rebuilt)
+        for source, registry in (("kv_caches_by_layer", by_layer), ("kv_caches", kv)):
+            if isinstance(registry, dict):
+                missing = {name: cache for name, cache in registry.items() if name not in seen and cache is not None}
+                if missing:
+                    sources.append((source, missing))
+                    seen.update(missing)
+        if sources:
+            if rebuilt and not isinstance(by_layer, dict) and isinstance(kv, list) and kv and len(kv) != len(seen):
+                # Flattening can produce several entries per layer. Their positions
+                # cannot safely identify any additional draft layers.
+                logger.warning_once(
+                    "[runtime_guard dump_kv] static_forward_context has %s layers with kv_cache; "
+                    "%s named layers in total, runner.kv_caches has %s flat entries; using named layers",
+                    len(rebuilt),
+                    len(seen),
+                    len(kv),
+                )
+            return sources
         if isinstance(kv, list) and kv:
             return [("kv_caches", kv)]
         return []

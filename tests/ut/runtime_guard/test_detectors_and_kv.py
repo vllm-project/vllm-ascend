@@ -803,6 +803,38 @@ def test_kv_source_prefers_forward_context_tuple_parts(tmp_path: Path):
     assert torch.equal(snaps[0].payload["tensor"][0], k[1])
 
 
+def test_partial_forward_context_dumps_draft_from_named_cache(tmp_path: Path):
+    from vllm_ascend.observability.runtime_guard.dump import KvCacheReader
+
+    target = torch.arange(16).reshape(4, 4)
+    draft_k, draft_v = target + 100, target + 200
+    runner = SimpleNamespace(
+        requests={"A": SimpleNamespace(block_ids=([0], [3]))},
+        compilation_config=SimpleNamespace(static_forward_context={"target.attn": SimpleNamespace(kv_cache=target)}),
+        kv_caches_by_layer={"target.attn": target, "draft.attn": (draft_k, draft_v)},
+        kv_caches=[target, draft_k, draft_v],
+        kv_cache_config=SimpleNamespace(
+            kv_cache_groups=[SimpleNamespace(layer_names=["target.attn"]), SimpleNamespace(layer_names=["draft.attn"])]
+        ),
+        block_tables=SimpleNamespace(blocks_per_kv_block=[1, 1]),
+    )
+    reader = KvCacheReader(runner)
+    snapshots = reader.snapshot_request_blocks(req_id="A", block_ids=[0], out_dir=tmp_path)
+    expected = {
+        "target.attn": ("static_forward_context", 0, 0, target),
+        "draft.attn[0]": ("kv_caches_by_layer", 1, 3, draft_k),
+        "draft.attn[1]": ("kv_caches_by_layer", 1, 3, draft_v),
+    }
+    assert len(snapshots) == len(expected)
+    assert {snap.payload["layer"] for snap in snapshots} == expected.keys()
+    for snap in snapshots:
+        data = snap.payload
+        source, group, block, tensor = expected[data["layer"]]
+        assert (data["req_id"], data["source"]) == ("A", source)
+        assert (data["kv_cache_group"], data["block_ids"]) == (group, [block])
+        assert torch.equal(data["tensor"], tensor[block : block + 1])
+
+
 def test_snapshot_skips_empty_block_ids(tmp_path: Path):
     runner = SimpleNamespace(
         kv_caches={"layers.0": torch.randn(8, 16, 4)},
