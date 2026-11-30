@@ -114,6 +114,8 @@ class HardwareCapability(Enum):
     DYNAMIC_MX_QUANT_SCALE_ALG_ONE = auto()
     # Allow GDN prefill to use the external FLA NPU fused operator.
     FLA_GDN_PREFILL = auto()
+    # Optional arch22 TileLang recovery ABI with FP32 checkpoint/replay.
+    TILELANG_GDN_RECOVERY_FP32 = auto()
     # FLA recurrentGDN V2 can fuse Q/K L2 norm, gate and beta sigmoid.
     FLA_GDN_RECURRENT_FUSION = auto()
     # Hardware eligibility for A5 chunk32.
@@ -472,6 +474,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                 HardwareCapability.FLASH_ATTN_NPU_3,
                 HardwareCapability.MOE_DISPATCH_EXTRA_ARGS,
                 HardwareCapability.NPU_TOP_K_TOP_P,
+                HardwareCapability.TILELANG_GDN_RECOVERY_FP32,
             },
         ),
         AscendDeviceType._310P: HardwareProfile(

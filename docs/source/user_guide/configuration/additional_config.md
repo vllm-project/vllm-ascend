@@ -36,6 +36,8 @@ The following table lists additional configuration options available in vLLM Asc
 
 | Name                                | Type | Default | Description                                                                                               |
 |-------------------------------------|------|---------|-----------------------------------------------------------------------------------------------------------|
+| `gdn_recoverssm_backend` | `"triton"` or `"tilelang"` | `"triton"` | Select GDN RecoverSSM operators when `--use-replayssm` is enabled. TileLang currently supports A3 Qwen3.5 MoE, TP4/TP8, MTP3 and FP32 SSM state; install a compatible TileLang-Ascend runtime. Unsupported hardware/layouts raise an error. |
+| `gdn_recoverssm_execution_config` | dict | `{"async_commit": false, "capture_commit": false, "merge_groups": true}` | Opt-in recovery scheduling, requiring PP=PCP=DCP=1. `capture_commit` reserves graph memory before KV allocation and captures at startup. `async_commit` overlaps recovery with a Qwen3.5 MoE MTP drafter without GDN state. `align` always commits synchronously. Groups merge only when their physical metadata is identical. |
 | `xlite_graph_config`                | dict | `{}`    | Configuration options for Xlite graph mode                                                                |
 | `finegrained_tp_config`             | dict | `{}`    | Configuration options for fine-grained tensor parallelism. See [Fine-Grained Tensor Parallelism](../feature_guide/Fine_grained_TP.md). |
 | `kv_trace`                  | dict | `{}`    | Per-engine KV cache address diagnostics for Model Runner V2. `enabled` defaults to `false`; `action` accepts `"log"` (default) or `"raise"`. See [KV Trace](../feature_guide/kv_trace.md). |
