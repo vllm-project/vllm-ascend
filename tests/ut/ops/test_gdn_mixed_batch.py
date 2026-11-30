@@ -782,6 +782,11 @@ def test_fused_recurrent_raw_inputs_and_prefill_boundary(mode):
     def prefill_conv(x, *args, **kwargs):
         return x.reshape(-1, 3, 128).permute(1, 0, 2).contiguous()
 
+    def external_gating(A, a, b, d, *, output_head_major=False, output_raw_beta=False):
+        assert not output_head_major
+        assert not output_raw_beta
+        return a.unsqueeze(0).float() + 10, b.unsqueeze(0) + 20
+
     context = ForwardContext(
         no_compile_layers={layer.prefix: layer}, attn_metadata={layer.prefix: meta}, slot_mapping={}
     )
@@ -801,7 +806,7 @@ def test_fused_recurrent_raw_inputs_and_prefill_boundary(mode):
         gate = stack.enter_context(
             patch(
                 "vllm_ascend.attention.gdn.DeviceOperator.fused_gdn_gating",
-                side_effect=lambda A, a, b, d: (a.unsqueeze(0).float() + 10, b.unsqueeze(0) + 20),
+                side_effect=external_gating,
             )
         )
         norm = stack.enter_context(
