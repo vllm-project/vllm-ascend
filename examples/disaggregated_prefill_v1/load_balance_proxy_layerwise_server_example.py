@@ -17,7 +17,7 @@
 # Prerequisites:
 # - Python 3.10+
 # - Install dependencies:
-#     pip install fastapi<0.124.0 httpx uvicorn
+#     pip install fastapi httpx regex uvicorn
 # - Copy this script alone; no other repository Python files are required.
 #
 # Step 1: Start Your Backend Servers
@@ -80,7 +80,7 @@
 #
 # Notes:
 # - You can scale the number of prefiller and decoder servers as needed.
-# - The proxy will round-robin requests to balance load.
+# - The proxy selects backends by their estimated load.
 # - For production, ensure your backend servers are robust and secure.
 #
 # For more details, see the code and comments in this file.
