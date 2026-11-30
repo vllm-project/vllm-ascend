@@ -394,14 +394,14 @@ def run_pool_hit_sequence(
 # --- A/B runner -------------------------------------------------------------
 
 AB_THROUGHPUT_LIMIT = 0.85
-# 2 warmup rounds of 2 requests, 1 s settle, then 4 waves of 16 requests. The
-# first wave is discarded because pool write-back and scheduler state make it
-# unstable, so only waves 2-4 (48 requests) are timed.
+# 2 warmup rounds of 2 requests, 1 s settle, then 8 waves of 16 requests. The
+# first 3 waves are discarded because pool write-back and scheduler state take
+# longer than one wave to settle, so only waves 4-8 (80 requests) are timed.
 AB_WARMUP_ROUNDS = 2
 AB_WARMUP_REQUESTS = 2
 AB_CONCURRENCY = 16
-AB_DISCARD_WAVES = 1
-AB_TIMED_WAVES = 3
+AB_DISCARD_WAVES = 3
+AB_TIMED_WAVES = 5
 AB_WAVES = AB_DISCARD_WAVES + AB_TIMED_WAVES
 AB_TIMED_REQUESTS = AB_CONCURRENCY * AB_TIMED_WAVES
 AB_PERF_SETTLE_SECONDS = 1.0
@@ -486,7 +486,7 @@ def _collect_perf(
     probe_hits: dict[str, int] | None = None,
     pool_leg: bool = False,
 ) -> float:
-    """Return input throughput for the last 48 of 64 requests at concurrency 16."""
+    """Return input throughput for the last 80 of 128 requests at concurrency 16."""
     prompt, _ = build_pool_prompts(prompt_tokens)
     if seed_concurrency:
         # Hybrid align only: seed the tail block at the target concurrency so
