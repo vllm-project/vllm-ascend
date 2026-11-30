@@ -188,6 +188,77 @@ def wait_for_device_metadata(stage: DeviceMetadataStage, group_id: int) -> None:
         executor.wait(stage, group_id)
 
 
+class FirstUseMetadata:
+    """Capture each producer on its first consumer's stream in this forward."""
+
+    def __init__(self, tasks: Iterable[DeviceMetadataTask]):
+        self._builders = {task.group_id: task.run for task in tasks}
+
+    def prepare(self, output: torch.Tensor) -> None:
+        group_id = id(output)
+        # Warmup and capture can use the same prepared metadata. Scope reuse
+        # to the forward, so capture always records the producer itself.
+        computed = get_forward_context().additional_kwargs.setdefault("ascend_dsa_computed_metadata", set())
+        if group_id not in computed:
+            self._builders[group_id]()
+            computed.add(group_id)
+
+
+def prepare_dsa_metadata(request, stage: DeviceMetadataStage, output: torch.Tensor) -> None:
+    first_use = getattr(request, "first_use_metadata", None)
+    if first_use is None:
+        wait_for_device_metadata(stage, id(output))
+    else:
+        first_use.prepare(output)
+
+
+class TargetDSAMetadata:
+    """Only the V4 target FULL graph owns first-use SAS and QLI generation."""
+
+    def __init__(self):
+        self._replay: bool | None = None
+
+    @contextmanager
+    def target_scope(self, *, replay: bool):
+        previous, self._replay = self._replay, replay
+        try:
+            yield
+        finally:
+            self._replay = previous
+
+    def run_build(self, build_fn, **kwargs):
+        full_graph = kwargs.get("full_graph_mode", False) or kwargs.get("for_cudagraph_capture", False)
+        if self._replay is None or not full_graph:
+            # MTP draft prefill shares the target state and groups.
+            return build_fn(**kwargs)
+
+        providers = {
+            id(builder): builder
+            for groups in kwargs["attn_groups"]
+            for group in groups
+            for builder in (group.get_metadata_builder(0),)
+            if hasattr(builder, "prepare_device_metadata_replay")
+        }
+        with ExitStack() as stack:
+            for provider in providers.values():
+                if self._replay:
+                    stack.enter_context(provider.prepare_device_metadata_replay())
+                else:
+                    stack.enter_context(provider.defer_device_metadata(in_graph=True))
+            if self._replay:
+                return build_fn(**kwargs)
+            try:
+                metadata = build_fn(**kwargs)
+            finally:
+                tasks = [task for provider in providers.values() for task in provider.take_device_metadata_tasks()]
+        first_use = FirstUseMetadata(tasks)
+        for resource in metadata.values():
+            request = getattr(resource, "req_metadata", None)
+            if request is not None:
+                request.first_use_metadata = first_use
+        return metadata
+
+
 class TargetDeviceMetadata:
     """Target-owned producer stream, isolated from DSpark's metadata builders.
 
@@ -197,83 +268,32 @@ class TargetDeviceMetadata:
     Every producer is joined before the next async step may reuse its inputs.
     """
 
-    def __init__(self, *, full_graph_only: bool = False):
+    def __init__(self):
         self.executor = DeviceMetadataExecutor(capture_producers=True)
-        self.full_graph_only = full_graph_only
         self._tasks: tuple[DeviceMetadataTask, ...] = ()
         self._failed = False
-        self._capturing_target = False
-        self._replaying_target = False
-
-    @contextmanager
-    def capture_target(self):
-        previous = self._capturing_target
-        self._capturing_target = True
-        try:
-            yield
-        finally:
-            self._capturing_target = previous
-
-    @contextmanager
-    def replay_target(self):
-        previous = self._replaying_target
-        self._replaying_target = True
-        try:
-            yield
-        finally:
-            self._replaying_target = previous
 
     def run_build(self, build_fn, **kwargs):
         full_graph = kwargs.get("full_graph_mode", False) or kwargs.get("for_cudagraph_capture", False)
-        if self.full_graph_only:
-            if not full_graph:
-                return build_fn(**kwargs)
-            if self._replaying_target:
-                # FULL replay (including dummy replay with the capture flag)
-                # only refreshes inputs. The draft may consume these resources
-                # later; do not attach an executor that was never submitted.
-                with self.prepare_replay(kwargs["attn_groups"]):
-                    return build_fn(**kwargs)
-            if not self._capturing_target:
-                # Draft prefill shares the state and the target groups, but its
-                # wrapper never submits target producer tasks.
-                return build_fn(**kwargs)
         with self.build(kwargs["attn_groups"], full_graph):
             metadata = build_fn(**kwargs)
             for resource in metadata.values():
                 resource.device_metadata_executor = self.executor
             return metadata
 
-    def _check_can_build(self) -> None:
+    @contextmanager
+    def build(self, attn_groups, full_graph: bool):
         if self._failed:
             raise RuntimeError("Metadata producer failed; recreate the target model state before retrying")
         if self.executor.submission_in_flight or self._tasks:
             raise RuntimeError("Target metadata was not retired before rebuilding inputs")
-
-    @staticmethod
-    def _providers(attn_groups):
-        return {
+        providers = {
             id(builder): builder
             for groups in attn_groups
             for group in groups
             for builder in (group.get_metadata_builder(0),)
             if hasattr(builder, "defer_device_metadata")
         }
-
-    @contextmanager
-    def prepare_replay(self, attn_groups):
-        self._check_can_build()
-        with ExitStack() as stack:
-            for provider in self._providers(attn_groups).values():
-                refresh = getattr(provider, "prepare_device_metadata_replay", None)
-                if refresh is not None:
-                    stack.enter_context(refresh())
-            yield
-
-    @contextmanager
-    def build(self, attn_groups, full_graph: bool):
-        self._check_can_build()
-        providers = self._providers(attn_groups)
         with ExitStack() as stack:
             for provider in providers.values():
                 stack.enter_context(provider.defer_device_metadata(in_graph=full_graph))

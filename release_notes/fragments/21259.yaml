@@ -1,5 +1,5 @@
 pr: 21259
 entries:
   - category: performance
-    text: Reduced DeepSeek V4 decode CPU overhead by capturing supported target-model metadata producers in full graphs, avoiding repeated executor construction during replay.
+    text: DeepSeek V4 target FULL decode graphs now generate SAS and QLI metadata at first use and share the results across layers in each forward.
     model: deepseek-v4

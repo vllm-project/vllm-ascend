@@ -74,7 +74,8 @@ from vllm_ascend.utils import (
 from vllm_ascend.worker.device_metadata import (
     DeviceMetadataStage,
     DeviceMetadataTask,
-    wait_for_device_metadata,
+    FirstUseMetadata,
+    prepare_dsa_metadata,
 )
 
 if TYPE_CHECKING:
@@ -507,6 +508,7 @@ class AscendDSAReqMetadata:
     ori_win_right: int | None = None
     dspark_swa_indices: torch.Tensor | None = None
     vision_swa_indices: torch.Tensor | None = None
+    first_use_metadata: FirstUseMetadata | None = None
 
 
 @dataclass
@@ -3016,7 +3018,7 @@ class AscendDSAImpl(AttentionImplBase[Any]):
             )
 
         notify_kv_cache_written(layer_name)
-        wait_for_device_metadata(DeviceMetadataStage.ATTENTION, id(common_metadata.sas_metadata))
+        prepare_dsa_metadata(common_metadata, DeviceMetadataStage.ATTENTION, common_metadata.sas_metadata)
         kv_plan = self.get_kv_plan()
         attn_op = kv_plan.get_dsa_sparse_attn_op()
         attn_kwargs = kv_plan.get_dsa_sparse_attn_base_kwargs()

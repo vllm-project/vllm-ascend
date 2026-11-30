@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch_npu  # noqa: F401
+from vllm.forward_context import ForwardContext, override_forward_context
 
 from vllm_ascend.attention import dsa_v1
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
@@ -16,7 +17,7 @@ from vllm_ascend.ops.triton.triton_utils import (
     init_device_properties_triton,
 )
 from vllm_ascend.utils import bootstrap_custom_op_env, enable_custom_op
-from vllm_ascend.worker.device_metadata import DeviceMetadataExecutor
+from vllm_ascend.worker.device_metadata import FirstUseMetadata, prepare_dsa_metadata
 
 bootstrap_custom_op_env(include_vendor_lib=True)
 import vllm_ascend.vllm_ascend_C  # type: ignore[import-untyped] # noqa: E402,F401
@@ -72,7 +73,6 @@ def _capture_metadata_graph(kind, num_reqs, monkeypatch):
     eager_builder = _builder(kind, num_reqs)
     query_offsets = torch.arange(num_reqs + 1, dtype=torch.int32, device="npu")
     lengths = torch.full((num_reqs,), 128, dtype=torch.int32, device="npu")
-    executor = DeviceMetadataExecutor(capture_producers=True)
     stream = torch.npu.Stream()
     graph = torch.npu.NPUGraph()
 
@@ -88,14 +88,15 @@ def _capture_metadata_graph(kind, num_reqs, monkeypatch):
     metadata = build(True, 0, 0)
     tasks = builder.take_device_metadata_tasks()
     assert len(tasks) == 1
-    task = tasks[0]
+    request = SimpleNamespace(first_use_metadata=FirstUseMetadata(tasks))
     consumed = torch.empty_like(metadata)
 
     def forward():
-        executor.submit(tasks)
-        executor.wait(task.stage, task.group_id)
-        consumed.copy_(metadata)
-        executor.release()
+        with override_forward_context(
+            ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={}, additional_kwargs={})
+        ):
+            prepare_dsa_metadata(request, tasks[0].stage, metadata)
+            consumed.copy_(metadata)
 
     with torch.npu.stream(stream):
         stream.wait_stream(torch.npu.default_stream())
@@ -105,6 +106,17 @@ def _capture_metadata_graph(kind, num_reqs, monkeypatch):
         with torch.npu.graph(graph, stream=stream):
             forward()
         yield builder, build, query_offsets, lengths, metadata, consumed, graph, stream
+
+
+def _replay_cases(num_reqs):
+    if num_reqs == 1:
+        return [(1, [128]), (6, [131071]), (6, [131072]), (1, [7]), (1, []), (6, [131073]), (1, [128])]
+
+    boundary_lengths = (131071, 131072, 131073)
+    full_batch = (6, [boundary_lengths[i % len(boundary_lengths)] for i in range(num_reqs)])
+    # QLI remainders [3, 0, 1] distinguish the active rows, even when two
+    # requests have the same compressed length.
+    return [full_batch, (1, [7, 8, 9]), (1, []), full_batch]
 
 
 @pytest.mark.parametrize("num_reqs", [1, 4, 16, 32])
@@ -117,23 +129,14 @@ def test_dsa_metadata_graph_dynamic_lengths(kind, num_reqs, monkeypatch):
     with _capture_metadata_graph(kind, num_reqs, monkeypatch) as case:
         builder, build, query_offsets, lengths, metadata, consumed, graph, stream = case
         snapshots = []
-        # Cross compressed-length boundaries, grow/shrink, pad requests, then
-        # reactivate an entirely empty DP rank. Shape/address stay unchanged.
-        cases = [
-            (1, 128, num_reqs),
-            (6, 131071, num_reqs),
-            (6, 131072, num_reqs),
-            (1, 7, 1),
-            (1, 0, 0),
-            (6, 131073, num_reqs),
-            (1, 128, num_reqs),
-        ]
-        for query_len, kv_len, active_reqs in cases:
-            q_cpu = torch.tensor([min(i, active_reqs) * query_len for i in range(num_reqs + 1)], dtype=torch.int32)
-            kv_cpu = torch.tensor([kv_len if i < active_reqs else 0 for i in range(num_reqs)], dtype=torch.int32)
+        for query_len, kv_lengths in _replay_cases(num_reqs):
+            # Uniform decode advances offsets through padding. The empty-rank
+            # replay keeps all offsets and lengths at zero.
+            q_cpu = torch.arange(num_reqs + 1, dtype=torch.int32) * (query_len if kv_lengths else 0)
+            kv_cpu = torch.tensor(kv_lengths + [0] * (num_reqs - len(kv_lengths)), dtype=torch.int32)
             query_offsets.copy_(q_cpu)
             lengths.copy_(kv_cpu)
-            expected = build(False, query_len, kv_len).clone()
+            expected = build(False, query_len, max(kv_lengths, default=0)).clone()
             with builder.prepare_device_metadata_replay():
                 replay_metadata = build(True, 0, 0)
             assert replay_metadata.data_ptr() == metadata.data_ptr()

@@ -1268,7 +1268,7 @@ def test_forward_attention_routes_unified_req_metadata(
         patch("vllm_ascend.attention.dsa_v1.get_dsa_attn_kv_plan", return_value=plan),
         patch("vllm_ascend.attention.dsa_v1.notify_kv_cache_written"),
         patch(
-            "vllm_ascend.attention.dsa_v1.wait_for_device_metadata",
+            "vllm_ascend.attention.dsa_v1.prepare_dsa_metadata",
             side_effect=lambda *_: events.append("wait"),
         ),
         patch("vllm_ascend.attention.dsa_v1.attention_transfer_window", transfer_window),

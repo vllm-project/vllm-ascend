@@ -134,7 +134,7 @@ from vllm_ascend.utils import (
     should_skip_allreduce_across_dp_group,
     vllm_version_is,
 )
-from vllm_ascend.worker.device_metadata import TargetDeviceMetadata
+from vllm_ascend.worker.device_metadata import TargetDeviceMetadata, TargetDSAMetadata
 from vllm_ascend.worker.utils import disable_compilation
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.attn_utils import (
@@ -646,9 +646,9 @@ class NPUModelRunner(GPUModelRunner):
             )
             else None
         )
-        if supports_dsa_target_metadata_graph(self.vllm_config):
-            self.model_state.device_metadata = TargetDeviceMetadata(full_graph_only=True)
-            logger.info("DSA target metadata producers will be captured in FULL graphs.")
+        self.model_state.target_dsa_metadata = (
+            TargetDSAMetadata() if supports_dsa_target_metadata_graph(self.vllm_config) else None
+        )
 
         # Register the exact bound state-copy layouts; kernel_warmup owns
         # compilation before model dummy runs and graph capture.
@@ -864,10 +864,8 @@ class NPUModelRunner(GPUModelRunner):
         dp_coordination_context = skip_dp_coordination() if skip_dp_metadata_sync else nullcontext()
         profile_kwargs = {"randomize_inputs": randomize_inputs}
         forward_failed = True
-        metadata = getattr(self.model_state, "device_metadata", None)
-        target_scope = (
-            metadata.replay_target() if getattr(metadata, "full_graph_only", False) is True else nullcontext()
-        )
+        metadata = getattr(self.model_state, "target_dsa_metadata", None)
+        target_scope = metadata.target_scope(replay=True) if metadata is not None else nullcontext()
         with dp_coordination_context, target_scope:
             d2h_retire(self, getattr(scheduler_output, "preempted_req_ids", None))
             try:

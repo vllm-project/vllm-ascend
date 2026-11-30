@@ -501,54 +501,48 @@ def test_executor_belongs_to_built_metadata(state):
     assert result["cache"].device_metadata_executor is state.executor
 
 
-def test_full_graph_only_leaves_eager_metadata_synchronous(state):
-    state.full_graph_only = True
+def test_dsa_full_graph_builds_at_first_use_per_forward(monkeypatch):
+    state = device_metadata.TargetDSAMetadata()
     builder = Builder()
-    resource = SimpleNamespace()
-
-    def build(**kwargs):
-        assert not builder.enabled
-        return {"cache": resource}
-
-    result = state.run_build(
-        build,
-        attn_groups=[[SimpleNamespace(get_metadata_builder=lambda _: builder)]],
-        full_graph_mode=False,
-    )
-    assert result["cache"] is resource
-    assert not hasattr(resource, "device_metadata_executor")
-    assert state.executor.calls == []
-
-
-def test_full_graph_only_target_capture_excludes_shared_draft_prefill(state):
-    state.full_graph_only = True
-    builder = Builder()
+    builder.prepare_device_metadata_replay = nullcontext
     groups = [[SimpleNamespace(get_metadata_builder=lambda _: builder)]]
+    sas, qli = torch.empty(1), torch.empty(1)
+    calls = []
 
     def build(**kwargs):
         if builder.enabled:
-            builder.tasks = (DeviceMetadataTask(DeviceMetadataStage.ATTENTION, lambda: None, 1),)
-        return {"cache": SimpleNamespace()}
+            builder.tasks = (
+                DeviceMetadataTask(DeviceMetadataStage.ATTENTION, lambda: calls.append("sas"), id(sas)),
+                DeviceMetadataTask(DeviceMetadataStage.INDEXER, lambda: calls.append("qli"), id(qli)),
+            )
+        return {key: SimpleNamespace(req_metadata=SimpleNamespace()) for key in ("first", "second")}
 
-    # MTP draft prefill shares the state and the attention groups with target.
-    # Both builds request FULL graph capture, including the warmup forward.
-    def prepare_capture():
-        return state.run_build(build, attn_groups=groups, full_graph_mode=True, for_cudagraph_capture=True)["cache"]
+    def prepare(**flags):
+        return state.run_build(build, attn_groups=groups, **flags)
 
-    with state.capture_target():
-        for _ in range(2):
-            assert prepare_capture().device_metadata_executor is state.executor
-            state.begin_forward()
-            state.finish()
-    draft = prepare_capture()
-    assert not hasattr(draft, "device_metadata_executor")
-    assert builder.tasks == () and state._tasks == ()
-    assert state.executor.calls == ["submit", "wait", "release"] * 2
+    with state.target_scope(replay=False):
+        assert not hasattr(prepare(full_graph_mode=False)["first"].req_metadata, "first_use_metadata")
+        resources = prepare(for_cudagraph_capture=True)
+    first, second = (resource.req_metadata for resource in resources.values())
+    assert first.first_use_metadata is second.first_use_metadata
+    assert not calls and not builder.tasks
+    context = SimpleNamespace(additional_kwargs={})
+    monkeypatch.setattr(device_metadata, "get_forward_context", lambda: context)
+    for _ in range(2):
+        context.additional_kwargs = {}
+        # Consume QLI before SAS and reuse it in a second layer.
+        device_metadata.prepare_dsa_metadata(second, DeviceMetadataStage.INDEXER, qli)
+        device_metadata.prepare_dsa_metadata(first, DeviceMetadataStage.INDEXER, qli)
+        device_metadata.prepare_dsa_metadata(first, DeviceMetadataStage.ATTENTION, sas)
+    assert calls == ["qli", "sas", "qli", "sas"]
+    # MTP draft prefill builds with the same groups outside the target scope.
+    draft = prepare(full_graph_mode=True, for_cudagraph_capture=True)
+    assert not hasattr(draft["first"].req_metadata, "first_use_metadata")
 
 
 @pytest.mark.parametrize("for_capture", [False, True])
-def test_full_graph_only_replay_refreshes_inputs_without_tasks(state, for_capture):
-    state.full_graph_only = True
+def test_dsa_full_graph_replay_only_refreshes_inputs(for_capture):
+    state = device_metadata.TargetDSAMetadata()
     builder = Builder()
     steps = []
 
@@ -562,16 +556,14 @@ def test_full_graph_only_replay_refreshes_inputs_without_tasks(state, for_captur
     def build(**kwargs):
         assert not builder.enabled
         steps.append("build")
-        return {"cache": SimpleNamespace()}
+        return {"cache": SimpleNamespace(req_metadata=SimpleNamespace())}
 
     groups = [[SimpleNamespace(get_metadata_builder=lambda _: builder)]]
-    with state.replay_target():
+    with state.target_scope(replay=True):
         metadata = state.run_build(build, attn_groups=groups, full_graph_mode=True, for_cudagraph_capture=for_capture)
-    assert not hasattr(metadata["cache"], "device_metadata_executor")
+    assert not hasattr(metadata["cache"].req_metadata, "first_use_metadata")
     assert steps == ["refresh", "build"]
-    assert builder.tasks == () and state._tasks == ()
-    state.finish_replay()
-    assert state.executor.calls == []
+    assert not builder.tasks
 
 
 def test_wait_uses_forward_metadata_without_leaking_into_draft(monkeypatch):
