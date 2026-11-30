@@ -163,12 +163,9 @@ class MoECommMethod(ABC):
             # Legacy path (310P): the comm method overrides ``_apply_mlp`` with
             # its own MLP implementation.
             mlp_output, before_gmm2_evt = self._apply_mlp(mlp_compute_input)
-        elif stage_callbacks is None:
-            mlp_output, before_gmm2_evt = apply_moe_mlp(mlp_compute_input, quant_method)
         else:
-            mlp_output, before_gmm2_evt = apply_moe_mlp(
-                mlp_compute_input, quant_method, before_gmm2=stage_callbacks.before_gmm2
-            )
+            before_gmm2_cb = getattr(stage_callbacks, "before_gmm2", None)
+            mlp_output, before_gmm2_evt = apply_moe_mlp(mlp_compute_input, quant_method, before_gmm2=before_gmm2_cb)
 
         before_combine_evt = maybe_record_event()
         if stage_callbacks is not None:

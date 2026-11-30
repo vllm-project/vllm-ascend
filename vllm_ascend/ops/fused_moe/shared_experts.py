@@ -1285,8 +1285,15 @@ class AscendSharedExperts:
             or has_lora(self.lora_context)
             or submitted_gate_up.path not in (SharedExpertMLPPath.LINEAR_WRAPPER, SharedExpertMLPPath.W8A8_MXFP_LINEAR)
             or submitted_gate_up.gate_up.dtype != torch.bfloat16
-            or self.layer.gate_up_proj.weight.dtype != torch.bfloat16
-            or self.layer.down_proj.weight.dtype != torch.bfloat16
+        ):
+            return None
+        gate_up_weight = getattr(self.layer.gate_up_proj, "weight", None)
+        down_weight = getattr(self.layer.down_proj, "weight", None)
+        if (
+            gate_up_weight is None
+            or gate_up_weight.dtype != torch.bfloat16
+            or down_weight is None
+            or down_weight.dtype != torch.bfloat16
         ):
             return None
         return StagedSharedExpertSubmission(self, submitted_gate_up)

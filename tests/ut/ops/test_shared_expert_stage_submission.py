@@ -155,6 +155,25 @@ def test_bf16_shared_experts_under_mxfp_routing_enable_staging(monkeypatch):
     assert executor.prepare_staged_submission(submitted) is not None
 
 
+@pytest.mark.parametrize("path", [SharedExpertMLPPath.LINEAR_WRAPPER, SharedExpertMLPPath.W8A8_MXFP_LINEAR])
+@pytest.mark.parametrize("projection", ["gate_up_proj", "down_proj"])
+@pytest.mark.parametrize("weight_state", ["missing", "none"])
+def test_unavailable_shared_weights_keep_legacy_submission(monkeypatch, path, projection, weight_state):
+    state, _ = make_submission(monkeypatch)
+    executor = state.executor
+    executor.layer.gate_up_proj = SimpleNamespace(weight=torch.empty(1, dtype=torch.bfloat16))
+    executor.layer.down_proj = SimpleNamespace(weight=torch.empty(1, dtype=torch.bfloat16))
+    unavailable_projection = getattr(executor.layer, projection)
+    if weight_state == "missing":
+        del unavailable_projection.weight
+    else:
+        unavailable_projection.weight = None
+    monkeypatch.setattr(shared_experts, "has_lora", lambda _: False)
+    submitted = replace(state.submitted_gate_up, path=path, gate_up=torch.ones(1, dtype=torch.bfloat16))
+
+    assert executor.prepare_staged_submission(submitted) is None
+
+
 def test_mxfp_path_keeps_existing_activation_preparation(monkeypatch):
     state, order = make_submission(monkeypatch)
     state.submitted_gate_up = replace(state.submitted_gate_up, path=SharedExpertMLPPath.W8A8_MXFP_LINEAR)

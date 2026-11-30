@@ -685,12 +685,11 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                     defer_output_wait=defer_shared_output_wait,
                 )
             else:
-                shared_stage_kwargs = {} if staged_submission is None else {"staged_submission": staged_submission}
                 shared_out = self.ascend_shared_experts.forward(
                     prepared_shared_input,
                     milestones,
                     defer_output_wait=defer_shared_output_wait,
                     submitted_gate_up=submitted_gate_up,
-                    **shared_stage_kwargs,
+                    staged_submission=staged_submission,
                 )
             return shared_out, routed_out
