@@ -1,0 +1,26 @@
+--- a/csrc/reduce_sum_batch_invariant.cpp
++++ b/csrc/reduce_sum_batch_invariant.cpp
+@@ -9,6 +9,7 @@
+  */
+ #include <iostream>
+ #include <vector>
++#include <ATen/ops/sum.h>
+ #include <torch/library.h>
+ #include <c10/core/SymInt.h>  // SymInt 核心头文件
+ #include <c10/core/SymIntArrayRef.h>
+@@ -79,14 +80,7 @@ auto npu_reduce_sum_batch_invariant_autograd(const at::Tensor &x, int64_t dim, b
+ 
+ at::Tensor npu_reduce_sum_batch_invariant_impl_npu_meta(const at::Tensor &x, int64_t dim, bool keepdim)
+ {
+-
+-    auto out_dtype = x.scalar_type();
+-
+-    auto out_options = x.options().dtype(out_dtype);
+-
+-    const c10::SymIntArrayRef q_sym_sizes = x.sym_sizes();
+-
+-    return at::empty_symint(q_sym_sizes, out_options);
++    return at::sum(x, {dim}, keepdim, x.scalar_type());
+ }
+ 
+ // 为NPU设备注册前反向实现
