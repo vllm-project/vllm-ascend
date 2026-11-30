@@ -74,7 +74,7 @@ strategy_hardware:
     ascend_950dt: unsupported
 
 strategy_min_gpus:
-  ascend_910c: 64
+  ascend_910c: 16
 
 hardware_notes:
   ascend_910c:
