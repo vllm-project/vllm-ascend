@@ -506,14 +506,39 @@ def _collect_perf(
             runner.generate_greedy([prompt], 1)
             probe_hits["hits"] = int(_prefix_cache_hits(runner) - before_local)
 
-    if reset_local_cache:
-        # Drop the warmup-filled local blocks so the timed requests hit the pool.
-        with contextlib.suppress(RuntimeError):
-            runner.model.reset_prefix_cache(reset_connector=False)
-    begin = time.perf_counter()
-    for _ in range(AB_REQUESTS // AB_CONCURRENCY):
+    waves = AB_REQUESTS // AB_CONCURRENCY
+    wave_hits: list[float] = []
+    elapsed = 0.0
+    for _ in range(waves):
+        if reset_local_cache:
+            # Reset before every wave: the previous wave fills the scheduler-
+            # local cache with this prompt, so a single pre-loop reset would
+            # let later waves hit local blocks instead of the pool.
+            with contextlib.suppress(RuntimeError):
+                runner.model.reset_prefix_cache(reset_connector=False)
+        before_wave = snapshot_metrics(runner) if reset_local_cache else None
+        wave_begin = time.perf_counter()
         runner.generate_greedy([prompt] * AB_CONCURRENCY, 1)
-    elapsed = time.perf_counter() - begin
+        elapsed += time.perf_counter() - wave_begin
+        if before_wave is not None:
+            wave_hit = before_wave.delta_hits(snapshot_metrics(runner))
+            wave_hits.append(wave_hit)
+            print(
+                f"[kv_pool_perf] timed_wave={len(wave_hits)} external_hits={int(wave_hit)}",
+                flush=True,
+            )
+
+    if wave_hits:
+        # Every timed wave must be served by the pool. A collapsed later wave
+        # means the local prefix cache is serving timed requests again.
+        assert all(hits > 0 for hits in wave_hits), (
+            f"PERF_NO_EXTERNAL_HIT: a timed wave got no external hit (per-wave={wave_hits})"
+        )
+        assert min(wave_hits) >= 0.8 * max(wave_hits), (
+            f"PERF_LOCAL_LEAK: external hits collapsed in a later wave "
+            f"(per-wave={wave_hits}); throughput is not pool-only"
+        )
+
     return AB_REQUESTS * prompt_tokens / elapsed
 
 
