@@ -90,7 +90,7 @@ def _add_rms_norm_dynamic_mx_quant(
     ), output[1]
 
 
-_FUSED_NORM_QUANT: dict[tuple[str, QuantKey], Callable] = {}
+_FUSED_NORM_QUANT: dict[QuantKey, Callable] = {}
 
 
 if get_current_hardware_profile().supports(

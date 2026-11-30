@@ -138,7 +138,7 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
         bias: torch.Tensor | None = None,
         tp_rank: int | None = 0,
     ) -> torch.Tensor:
-        qa = as_quantized_activation(x, self.input_quant_key())\
+        qa = as_quantized_activation(x, self.input_quant_key())
 
         if isinstance(x, PreparedLinearInput):
             quantized_x = x.quantized
