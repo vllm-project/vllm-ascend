@@ -18,6 +18,7 @@ from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
 from .attention_ops import uses_decode_fusions
 from .config import uses_eager_prefill_fusions, uses_prefill_ops
+from .prefill_rope import Hy4PrefillRopeState
 
 
 @triton.jit
@@ -208,6 +209,13 @@ class FlashModelState(AscendModelState):
         self._use_prefill_fusions = (
             self._reuse_eager_embeddings and device.type == "npu" and uses_eager_prefill_fusions(vllm_config)
         )
+        if (
+            self._use_prefill_fusions
+            and self.rope_state is not None
+            and self.rope_state.num_dims == 3
+            and self.mm_pruner is None
+        ):
+            self.rope_state = Hy4PrefillRopeState(self.rope_state)
         language_model = getattr(model, "language_model", model)
         self._flash_model = language_model.model
         self._prefill_vocab_embedding = None

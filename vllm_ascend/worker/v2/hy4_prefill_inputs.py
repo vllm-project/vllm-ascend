@@ -6,6 +6,7 @@ from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.worker.gpu.block_table import _load_ptr
 
+from vllm_ascend.models.hy_v4_flash.prefill_rope import has_prefill_rope_row, prefill_rope_position
 from vllm_ascend.ops.triton.hy4_vocab_lookup import rank_local_vocab_index
 
 from .hy4_prefill_slot_mappings import compute_prefill_slot_mappings
@@ -28,6 +29,7 @@ def _prepare_prefill_row(
     rope_positions,
     rope_source,
     rope_delta,
+    rope_linear,
     vocab_indices,
     VOCAB_START: tl.constexpr,
     VOCAB_END: tl.constexpr,
@@ -62,6 +64,7 @@ def _prepare_prefill_row(
         req_ids = all_ids + req.to(tl.int64) * ALL_STRIDE
         if ROPE_DIMS:
             delta = tl.load(rope_delta + req)
+            use_rope_table = has_prefill_rope_row(rope_linear, req, computed < prompt_end)
             rope_row = rope_source + req.to(tl.int64) * ROPE_DIMS * ROPE_SOURCE_STRIDE
         for offset in range(0, end - start, BLOCK):
             lane = offset + lanes
@@ -82,10 +85,9 @@ def _prepare_prefill_row(
             tl.store(positions + start + lane, computed + lane, mask)
             if ROPE_DIMS:
                 for dim in tl.static_range(ROPE_DIMS):
-                    if computed < prompt_end:
-                        pos = tl.load(rope_row + dim * ROPE_SOURCE_STRIDE + computed + lane, mask=mask)
-                    else:
-                        pos = computed + lane + delta
+                    pos = prefill_rope_position(
+                        rope_row + dim * ROPE_SOURCE_STRIDE, computed + lane, delta, mask, use_rope_table
+                    )
                     tl.store(rope_positions + dim * ROPE_STRIDE + start + lane, pos, mask)
         tl.store(seq_lens + row, seq_len)
         tl.store(logits_indices + row, end - 1)
@@ -228,6 +230,7 @@ def _hy4_prepare_prefill_entry_kernel(
     rope_positions,
     rope_source,
     rope_delta,
+    rope_linear,
     vocab_indices,
     VOCAB_START: tl.constexpr,
     VOCAB_END: tl.constexpr,
@@ -276,6 +279,7 @@ def _hy4_prepare_prefill_entry_kernel(
                 rope_positions,
                 rope_source,
                 rope_delta,
+                rope_linear,
                 vocab_indices,
                 VOCAB_START,
                 VOCAB_END,
@@ -391,9 +395,15 @@ def prepare_hy4_prefill_inputs(
         groups = tables.num_kv_cache_groups
         gather_rows = max(rows, tables._num_dirty_rows)
         if rope is None:
-            rope_tensors, rope_dims, rope_stride, rope_source_stride = (None, None, None), 0, 0, 0
+            rope_tensors, rope_dims, rope_stride, rope_source_stride = (None, None, None, None), 0, 0, 0
         else:
-            rope_tensors = (rope.positions, rope.prefill_positions.gpu, rope.prefill_delta.gpu)
+            linear = getattr(rope, "prefill_linear", None)
+            rope_tensors = (
+                rope.positions,
+                rope.prefill_positions.gpu,
+                rope.prefill_delta.gpu,
+                linear.gpu if linear is not None else None,
+            )
             rope_dims = rope.num_dims
             rope_stride = rope.positions.stride(0)
             rope_source_stride = rope.max_model_len

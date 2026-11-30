@@ -5,6 +5,8 @@
 import torch
 from vllm.triton_utils import tl, triton
 
+from .prefill_rope import has_prefill_rope_row, prefill_rope_position
+
 
 def batched_hashes(
     input_ids, lookback, starts, token_map, multipliers, primes, offsets, pad_id, pad_token_id, visual_ids, output
@@ -136,6 +138,7 @@ def _fused_engram_hash_kernel(
     rope_positions,
     rope_prefill,
     rope_delta,
+    rope_linear,
     prefill_lens,
     packed_output,
     ALL_STRIDE: tl.constexpr,
@@ -155,6 +158,7 @@ def _fused_engram_hash_kernel(
     BLOCK: tl.constexpr,
     PAD_BLOCK: tl.constexpr,
     WITH_ROPE: tl.constexpr,
+    ROPE_BLOCK: tl.constexpr,
     ROPE_DIMS: tl.constexpr,
     ROPE_STRIDE: tl.constexpr,
     PREFILL_STRIDE: tl.constexpr,
@@ -189,22 +193,23 @@ def _fused_engram_hash_kernel(
         live = (local < MAX_QUERY) & (position < stop) & (position < NTOK)
         if WITH_ROPE:
             if layer == 0:
-                # Exactly one head lane owns each output position. This keeps
-                # RoPE outside the Target graph and avoids inter-program writes.
-                rope_live = live & (head == 0)
+                # Use contiguous token lanes, independent of the hash heads.
+                rope_lane = tl.arange(0, ROPE_BLOCK)
+                rope_index = first + rope_lane
+                rope_live = (rope_lane < MAX_QUERY) & (rope_index < stop) & (rope_index < NTOK)
                 prefill_len = tl.load(prefill_lens + state)
                 delta = tl.load(rope_delta + state)
-                orig_pos = num_computed + local
+                orig_pos = num_computed + rope_lane
+                use_rope_table = has_prefill_rope_row(rope_linear, state, num_computed < prefill_len)
                 for dim in tl.static_range(ROPE_DIMS):
-                    if num_computed < prefill_len:
-                        pos = tl.load(
-                            rope_prefill + (state * ROPE_DIMS + dim) * PREFILL_STRIDE + tl.maximum(orig_pos, 0),
-                            rope_live,
-                            other=0,
-                        )
-                    else:
-                        pos = orig_pos + delta
-                    tl.store(rope_positions + dim * ROPE_STRIDE + position, pos, rope_live)
+                    pos = prefill_rope_position(
+                        rope_prefill + (state.to(tl.int64) * ROPE_DIMS + dim) * PREFILL_STRIDE,
+                        orig_pos,
+                        delta,
+                        rope_live,
+                        use_rope_table,
+                    )
+                    tl.store(rope_positions + dim * ROPE_STRIDE + rope_index, pos, rope_live)
         current = tl.load(ids + tl.maximum(position, 0), live, other=-1).to(tl.int64)
         invalid = (current < 0) | (current >= VOCAB) | (current == PAD_TOKEN)
         for visual in tl.static_range(len(VISUAL_IDS)):
@@ -303,12 +308,14 @@ def fused_engram_hashes(
         raise ValueError("Packed hash destination must match shape/dtype/device and be contiguous")
     if layers == 0 or ntok == 0:
         return output
+    linear = None
     if rope_state is not None:
         if prefill_lens is None or not prefill_lens.is_contiguous():
             raise ValueError("RoPE fusion needs contiguous device prefill lengths")
         positions = rope_state.positions
         prefill = rope_state.prefill_positions.gpu
         delta = rope_state.prefill_delta.gpu
+        linear = getattr(rope_state, "prefill_linear", None)
         if positions.stride(1) != 1 or not prefill.is_contiguous() or not delta.is_contiguous():
             raise ValueError("Unsupported RoPE buffer strides")
         dims, pos_stride, prefill_stride = rope_state.num_dims, positions.stride(0), rope_state.max_model_len
@@ -329,6 +336,7 @@ def fused_engram_hashes(
         positions,
         prefill,
         delta,
+        linear.gpu if linear is not None else None,
         prefill_lens,
         output if packed_output is None else packed_output,
         all_token_ids.stride(0),
@@ -346,6 +354,7 @@ def fused_engram_hashes(
         triton.next_power_of_2(max_query_len * total_heads),
         triton.next_power_of_2(ntok * total_heads),
         rope_state is not None,
+        triton.next_power_of_2(max_query_len),
         dims,
         pos_stride,
         prefill_stride,
