@@ -2,13 +2,8 @@ import argparse
 import base64
 import json
 import os
-import subprocess
 
-try:
-    import yaml
-except ImportError:
-    subprocess.check_call(["pip3", "install", "pyyaml", "-q"])
-    import yaml
+import yaml
 
 
 def _collect_names(node, names):

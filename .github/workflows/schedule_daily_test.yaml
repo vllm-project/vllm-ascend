@@ -69,7 +69,7 @@ jobs:
   select-all-tests:
     runs-on: linux-amd64-cpu-2-hk
     container:
-      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend:lint
+      image: quay.io/atlas-ci/vllm-ascend-ci:lite-tools
     outputs:
       has_tests: ${{ steps.full-scope.outputs.has_tests }}
       test_groups: ${{ steps.full-scope.outputs.test_groups }}
@@ -122,7 +122,6 @@ jobs:
       - name: Select all tests
         id: full-scope
         run: |
-          pip install regex pyyaml
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           python3 .github/workflows/scripts/select_tests.py --all-tests
 
@@ -163,7 +162,7 @@ jobs:
   daily-select-tests:
     runs-on: linux-amd64-cpu-2-hk
     container:
-      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend:lint
+      image: quay.io/atlas-ci/vllm-ascend-ci:lite-tools
     outputs:
       has_daily_a2: ${{ steps.resolve.outputs.has_daily_a2 }}
       daily_a2_tests: ${{ steps.resolve.outputs.daily_a2_tests }}
@@ -192,7 +191,6 @@ jobs:
             }}
         run: |
           set -euo pipefail
-          pip install pyyaml -q
           if [ -n "$DAILY_CONFIG_INPUT" ]; then
             printf '%s' "$DAILY_CONFIG_INPUT" > daily_config.yaml
             echo "source=inline" >> "$GITHUB_OUTPUT"
@@ -221,17 +219,8 @@ jobs:
     if: needs.daily-select-tests.outputs.has_daily_a2 == 'true'
     runs-on: linux-amd64-cpu-2-hk
     container:
-      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/act-environments-ubuntu:act-22.04
+      image: quay.io/atlas-ci/vllm-ascend-ci:lite-tools
     steps:
-      - name: Install gh
-        run: |
-          sudo mkdir -p -m 755 /etc/apt/keyrings
-          curl -sL https://cli.github.com/packages/githubcli-archive-keyring.gpg | sudo tee /etc/apt/keyrings/githubcli-archive-keyring.gpg > /dev/null
-          sudo chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg
-          echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | sudo tee /etc/apt/sources.list.d/github-cli.list > /dev/null
-          sudo apt-get update -y
-          sudo apt-get install gh -y
-
       - name: Dispatch nightly-a2 with daily subset
         env:
           GH_TOKEN: ${{ secrets.PAT_TOKEN }}
@@ -251,17 +240,8 @@ jobs:
     if: needs.daily-select-tests.outputs.has_daily_a3 == 'true'
     runs-on: linux-amd64-cpu-2-hk
     container:
-      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/act-environments-ubuntu:act-22.04
+      image: quay.io/atlas-ci/vllm-ascend-ci:lite-tools
     steps:
-      - name: Install gh
-        run: |
-          sudo mkdir -p -m 755 /etc/apt/keyrings
-          curl -sL https://cli.github.com/packages/githubcli-archive-keyring.gpg | sudo tee /etc/apt/keyrings/githubcli-archive-keyring.gpg > /dev/null
-          sudo chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg
-          echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | sudo tee /etc/apt/sources.list.d/github-cli.list > /dev/null
-          sudo apt-get update -y
-          sudo apt-get install gh -y
-
       - name: Dispatch nightly-a3 with daily subset
         env:
           GH_TOKEN: ${{ secrets.PAT_TOKEN }}
@@ -281,17 +261,8 @@ jobs:
     if: needs.daily-select-tests.outputs.has_daily_a3_560t == 'true'
     runs-on: linux-amd64-cpu-2-hk
     container:
-      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/act-environments-ubuntu:act-22.04
+      image: quay.io/atlas-ci/vllm-ascend-ci:lite-tools
     steps:
-      - name: Install gh
-        run: |
-          sudo mkdir -p -m 755 /etc/apt/keyrings
-          curl -sL https://cli.github.com/packages/githubcli-archive-keyring.gpg | sudo tee /etc/apt/keyrings/githubcli-archive-keyring.gpg > /dev/null
-          sudo chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg
-          echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | sudo tee /etc/apt/sources.list.d/github-cli.list > /dev/null
-          sudo apt-get update -y
-          sudo apt-get install gh -y
-
       - name: Dispatch nightly-a3-560t with daily subset
         env:
           GH_TOKEN: ${{ secrets.PAT_TOKEN }}
@@ -311,17 +282,8 @@ jobs:
     if: needs.daily-select-tests.outputs.has_daily_a5 == 'true'
     runs-on: linux-amd64-cpu-2-hk
     container:
-      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/act-environments-ubuntu:act-22.04
+      image: quay.io/atlas-ci/vllm-ascend-ci:lite-tools
     steps:
-      - name: Install gh
-        run: |
-          sudo mkdir -p -m 755 /etc/apt/keyrings
-          curl -sL https://cli.github.com/packages/githubcli-archive-keyring.gpg | sudo tee /etc/apt/keyrings/githubcli-archive-keyring.gpg > /dev/null
-          sudo chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg
-          echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | sudo tee /etc/apt/sources.list.d/github-cli.list > /dev/null
-          sudo apt-get update -y
-          sudo apt-get install gh -y
-
       - name: Dispatch nightly-a5 with daily subset
         env:
           GH_TOKEN: ${{ secrets.PAT_TOKEN }}
@@ -339,6 +301,8 @@ jobs:
     needs: [run-all-tests]
     if: ${{ !cancelled() && inputs.update_est_times }}
     runs-on: linux-amd64-cpu-2-hk
+    container:
+      image: quay.io/atlas-ci/vllm-ascend-ci:lite-tools
     steps:
       - uses: actions/checkout@v7
         with:
@@ -349,13 +313,6 @@ jobs:
           pattern: timing-data-*
           path: timing-artifacts/
           merge-multiple: false
-
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
-
-      - name: Install dependencies
-        run: pip install pyyaml
 
       - name: Update estimated_times from timing data
         run: |

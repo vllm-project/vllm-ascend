@@ -20,6 +20,11 @@ jobs:
         )
       }}
     runs-on: linux-amd64-cpu-2-hk
+    container:
+      image: quay.io/atlas-ci/vllm-ascend-ci:lite-tools
+    defaults:
+      run:
+        shell: bash
     env:
       OBS_ACCESS_KEY: ${{ secrets.OBS_ACCESS_KEY_PRECISION }}
       OBS_SECRET_KEY: ${{ secrets.OBS_SECRET_ACCESS_KEY_PRECISION }}
@@ -29,11 +34,6 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.base.ref }}
           fetch-depth: 0
-
-      - name: Setup Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
 
       - name: Resolve supported target branch
         id: target
@@ -115,7 +115,6 @@ jobs:
         run: |
           set -euo pipefail
           OBS_URL="https://vllm-ascend.obs.cn-north-4.myhuaweicloud.com/${OBS_OBJECT}"
-          python3 -m pip install pyyaml --quiet
           http_code=$(curl -sSL --retry 3 -o extra_recommended_tests.yaml -w "%{http_code}" "${OBS_URL}" || echo "000")
           if [ "${http_code}" = "200" ] && [ -s extra_recommended_tests.yaml ]; then
             echo "Downloaded existing ${OBS_OBJECT} from OBS"
@@ -151,7 +150,6 @@ jobs:
             echo "::error::OBS credentials are missing"
             exit 1
           fi
-          python3 -m pip install esdk-obs-python --quiet
           python3 - <<'EOF'
           import os
           from obs import ObsClient
