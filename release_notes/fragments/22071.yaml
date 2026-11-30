@@ -2,15 +2,14 @@ pr: 22071
 entries:
   - category: feature
     text: >-
-      Extended MRV2 KV Trace address-plan checks to distinct per-group metadata
-      views and DCP/PCP coordinates for the target model in eager and graph
-      execution. These checks cover target verification batches during speculative
-      decoding. Draft addresses report unavailable at trace configuration.
-      Supported asynchronous generation retains step-local snapshots, and
-      unsupported cache layouts keep explicit observation-only status.
+      Added opt-in MRV2 KV Trace through `additional_config.kv_trace.enabled`
+      for target-model address checks in eager and graph execution, including
+      per-cache-group views, DCP/PCP and target verification during speculative
+      decoding. Supported asynchronous generation retains step-local snapshots.
+      Trace reports observation-only status for unsupported cache layouts and
+      reports draft addresses as unavailable.
   - category: feature
     text: >-
-      Moved KV Trace into observability.kv_trace and added the default-on
-      additional_config.kv_trace.slot switch for write slot checks. Disabling
-      slot checks retains trace logs and request, block-table and sequence-length
-      checks; KV Trace itself remains disabled by default.
+      When KV Trace is enabled, write-slot checks run by default. Set
+      `additional_config.kv_trace.slot` to `false` to disable write-slot checks
+      while retaining trace logs and request, block-table and sequence-length checks.

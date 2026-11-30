@@ -190,22 +190,20 @@ def test_only_kv_trace_key_enables_the_feature(runtime):
 
 
 @pytest.mark.parametrize(
-    "slots,tables,lengths,reason",
+    "slots,tables,lengths,reason,field",
     [
-        ([129], [[1]], [1], "write_target_mismatch"),
-        ([256], [[1]], [1], "write_target_mismatch"),
-        ([128], [[2]], [1], "read_target_mismatch"),
-        ([128], [[1]], [2], "read_length_mismatch"),
-        ([128, 256], [[1]], [1], "write_target_mismatch"),
-        ([], [[1]], [1], "write_target_mismatch"),
-        ([1024], [[1]], [1], "write_outside_cache"),
-        ([0], [[1]], [1], "write_null_block"),
-        ([-2], [[1]], [1], "write_outside_cache"),
+        ([128], [[2]], [1], "read_mismatch", "block_table"),
+        ([128], [[1]], [2], "read_mismatch", "seq_lens"),
+        ([1024], [[1]], [1], "write_mismatch", "slot_mapping"),
+        ([0], [[1]], [1], "write_mismatch", "slot_mapping"),
+        ([-2], [[1]], [1], "write_mismatch", "slot_mapping"),
     ],
 )
-def test_address_plan_violations(runtime, slots, tables, lengths, reason):
+def test_address_plan_violations(runtime, slots, tables, lengths, reason, field):
     audit(runtime, plan(runtime, slots=slots, tables=tables, lengths=lengths))
-    assert reason in reasons(runtime)
+    assert reasons(runtime) == {reason}
+    violation = next(event for event in runtime.events if event["event"] == "kv_trace.violation")
+    assert violation["field"] == field
 
 
 def test_shared_prefix_is_valid_without_inventing_allocation_epochs(runtime):
@@ -236,7 +234,7 @@ def test_dummy_pad_rule(runtime, slot, allow, invalid):
     item = plan(runtime, slots=[slot], phase="dummy")
     item.allow_null_block = allow
     audit(runtime, item)
-    assert ("dummy_write_target" in reasons(runtime)) is invalid
+    assert ("write_mismatch" in reasons(runtime)) is invalid
 
 
 def test_missing_metadata_does_not_become_a_violation(runtime):
@@ -250,6 +248,34 @@ def test_missing_metadata_does_not_become_a_violation(runtime):
 
 def test_raise_latches_a_real_plan_violation(runtime):
     runtime.action = "raise"
-    audit(runtime, plan(runtime, slots=[256]))
-    with pytest.raises(runtime.subject.KVTraceError, match="write_target_mismatch"):
+    audit(runtime, plan(runtime, slots=[1024]))
+    with pytest.raises(runtime.subject.KVTraceError, match="write_mismatch"):
         runtime._check_failure()
+
+
+@pytest.mark.parametrize("phase", ["forward", "dummy", "warmup"])
+def test_forward_scope_does_not_report_violation_as_a_gap(runtime, phase):
+    runtime.action = "raise"
+    runner = NS(request_ids=["r"], runner=NS(block_tables=NS(redirect_writes_to_null_block=False)))
+    with (
+        pytest.raises(runtime.subject.KVTraceError, match="write_mismatch"),
+        runtime.execute_scope(message(), bind=phase == "forward"),
+        runtime.forward_scope(runner, phase=phase, metadata={"layer0": metadata([1024], [[1]], [1])}),
+    ):
+        pass
+    assert reasons(runtime) == {"write_mismatch"}
+    assert not any(str(event.get("reason")).startswith("access_audit_failed:") for event in runtime.events)
+
+
+def test_missing_schedule_still_checks_observed_slot_bounds(runtime):
+    item = plan(runtime, slots=[1024])
+    item.scheduled = None
+    audit(runtime, item)
+    assert reasons(runtime) == {"write_mismatch"}
+
+
+def test_missing_slots_still_checks_observed_read_plan(runtime):
+    item = plan(runtime, tables=[[2]])
+    item.metadata[0].slot_mapping = None
+    audit(runtime, item)
+    assert reasons(runtime) == {"read_mismatch"}

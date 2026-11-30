@@ -16,7 +16,7 @@ from .test_kv_trace_v2 import prepare
 def test_snapshot_keeps_tensor_values_and_bindings(runtime):
     first = plan(runtime)
     frozen, ready = runtime.plan_subject.PlanSnapshotter().freeze(first)
-    first.metadata[0].slot_mapping[0] = 256
+    first.metadata[0].slot_mapping[0] = 1024
     runtime.state.bind(message(bindings={"r": [[2]]}))
     assert ready is None
     audit(runtime, frozen)
@@ -42,6 +42,22 @@ def test_pending_failure_is_preserved(runtime):
         with pytest.raises(ValueError) as caught:
             pending.finish()
         assert caught.value is error
+
+
+def test_deferred_audit_gap_uses_snapshot_step(runtime, monkeypatch):
+    first = plan(runtime)
+    first.step_id = 7
+
+    def fail_audit(*args, **kwargs):
+        raise ValueError("bad evidence")
+
+    monkeypatch.setattr(runtime.subject, "audit_access_plan", fail_audit)
+    runtime._snapshot_audit(first)
+    runtime._step_id = 8
+    runtime._finish_pending()
+    assert runtime.events[-1]["reason"] == "access_audit_failed:ValueError"
+    assert runtime.events[-1]["step_id"] == 7
+    assert not reasons(runtime)
 
 
 def test_immutable_output_drains_pending_without_calling_native_getter(runtime):
@@ -86,8 +102,8 @@ def test_raise_blocks_result_after_native_getter_without_early_get(adapter):
         return "result"
 
     output = NS(get_output=get_output)
-    result = adapter.wrap_execute(lambda packet: prepare(adapter, ["r"], [256], [[1]], [1]) and output)(message())
+    result = adapter.wrap_execute(lambda packet: prepare(adapter, ["r"], [1024], [[1]], [1]) and output)(message())
     assert not calls
-    with pytest.raises(runtime.subject.KVTraceError, match="write_target_mismatch"):
+    with pytest.raises(runtime.subject.KVTraceError, match="write_mismatch"):
         result.get_output()
     assert calls == ["native getter"]

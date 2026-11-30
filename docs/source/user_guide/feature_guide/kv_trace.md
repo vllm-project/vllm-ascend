@@ -1,15 +1,13 @@
 # KV Trace
 
 KV Trace is an opt-in diagnostic for investigating KV-cache address-plan errors
-in Ascend Model Runner V2 (MRV2). It compares native scheduler declarations with
-the target model's final slot mappings, block tables and sequence lengths.
-Shared metadata is recorded once; distinct views in a cache group are checked
-separately. It is disabled by default.
+in Ascend Model Runner V2 (MRV2). It records final slot mappings, block tables and
+sequence lengths, checks observed write-slot constraints, and compares supported
+read plans with scheduler declarations. Shared metadata is recorded once.
+Distinct views in a cache group are checked separately. It is disabled by default.
 
-Use it when you need to check whether a request's scheduled token range and KV
-block bindings agree with the runner's final address metadata. An in-range
-address can still belong to the wrong token or request; KV Trace checks the
-exact destinations as well as capacity.
+Use it to locate a write outside the allowed slot range or a read table or
+sequence length that differs from the request's expected read plan.
 
 ## Requirements and Limitations
 
@@ -18,20 +16,16 @@ exact destinations as well as capacity.
   result delivery. Enabling it does not reject an otherwise valid inference
   configuration merely because a particular address check is unavailable.
 - Ordinary paged addressing supports allocator/kernel block conversion and DCP
-  rank/interleave coordinates. PCP checks the native global plan and its local
-  request/token, gather and write-mask projection. Dynamic target batches check
-  observed contiguous positions against the scheduler's token budget. PCP uses
-  global request IDs and native local mappings; repeated local request rows do
-  not disable the global scheduler comparison.
+  rank/interleave coordinates for read-table expectations. PCP records the
+  native global plan and local metadata. The global view can be checked against
+  the scheduler. Local read tables are compared when a supported kernel-block
+  conversion produces a distinct view.
 - With speculative decoding enabled, KV Trace checks the target model's
   verification batch in eager and graph execution. During trace configuration,
   a `kv_trace.check` record with `status=unavailable`, `role=draft` and
   `reason=draft_address_not_in_scope` marks draft addresses as outside coverage.
-- DCP local-read checks compare the native length fields consumed by the selected
-  full-cache or split history/current attention path. Prefill cache-load and
-  cumulative-history lengths are checked where those consumers are adapted.
-  The global PCP view is checked for global addresses and does not require
-  local-length fields.
+- DCP observations retain slots, block tables and exposed sequence lengths.
+  Consumer-specific DCP local lengths are outside the comparison scope.
 - With PCP or DCP enabled, ordinary paged SFA and SFA indexer views retain
   slot, block-table and length observations. Their address checks report
   `not_applicable` with `reason=sfa_cp_metadata_unadapted`.
@@ -42,9 +36,6 @@ exact destinations as well as capacity.
   native request-row association retains plan-only observations without
   borrowing the target's request order. Unadapted microbatch boundaries
   report `unavailable`. Inspect the check status for each observation.
-- Target batches with native request associations retain public request-binding,
-  token-budget and query-attribution checks for observation-only storage. Its
-  storage-specific address comparisons remain `not_applicable`.
 - The current Ascend platform resets `--enable-dbo` to false and a requested
   microbatch size to zero, with a startup warning. Successful serving with those
   requested options does not establish that dual batch overlap (DBO) ran.
@@ -66,7 +57,7 @@ exact destinations as well as capacity.
 | `kv_trace` option | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `enabled` | bool | `false` | Enable the MRV2 observer for this engine. |
-| `slot` | bool | `true` | Check write slot mappings, including bounds, padding and PCP write projections. |
+| `slot` | bool | `true` | Check observed write slots against capacity, PAD and null-block rules. |
 | `action` | `"log"` or `"raise"` | `"log"` | Log violations or stop returning model results. |
 
 Omitting `kv_trace` or setting `enabled=false` disables the observer. Accepted
@@ -139,12 +130,12 @@ Records go through the vLLM logger to the process log:
 - `kv_trace.bind`: reconstructed request bindings, token ranges and native finish/preempt notices.
 - `kv_trace.write` / `kv_trace.read`: per-group final execution plans.
 - `kv_trace.boundary`: native update or connector public input/result fields.
-- `kv_trace.violation`: an address-plan constraint violation and its expected/actual fields.
+- `kv_trace.violation`: a confirmed write or read mismatch, with the affected field and values.
 - `kv_trace.check`: `checked`, `not_applicable`, or `unavailable`, with the check
   or reason and its step/group/view association.
 
-`checked` means that the named comparison ran; inspect `kv_trace.violation`
-for mismatches. It does not mean that every cache behavior was validated.
+`checked` means that the named comparison ran. Inspect `kv_trace.violation`
+for mismatches and check each field's coverage separately.
 
 Records within a scheduler step carry `step_id` and available rank coordinates.
 Plan records identify `role`, `request_ids`, `group_id` and `view_id`; separate
@@ -155,13 +146,12 @@ A configuration record with `reason=draft_address_not_in_scope` applies to
 draft addresses. Inspect the `role=target` check records for verification
 results.
 
-`kv_trace.check check=dcp_local_reads` lists the native length fields compared.
-A `dcp_read_length_mismatch` violation identifies the affected `field` and
-includes `expected_lengths`, `actual_lengths` and their `request_ids` row order.
-Length fields follow the consumer's request order and local DCP rank. With PCP,
-prefill-history records use the original global prefill request order, which can
-differ from the local target order. A step without cached history can report
-`not_applicable` with reason `no_cached_history` for this comparison.
+A `write_mismatch` has `field=slot_mapping`. It gives the observed `slot` and
+the inclusive non-PAD bounds `expected_min` and `expected_max`.
+A `read_mismatch` identifies the block-table or length `field` and includes
+either `expected_tables` / `actual_tables` or
+`expected_lengths` / `actual_lengths` in `request_ids` row order.
+Missing request bindings or incomplete observations report `unavailable`.
 
 `log` records violations and continues. `raise` latches the first violation
 and stops normal result delivery; the exception can terminate EngineCore.
@@ -172,24 +162,24 @@ successful address audit. Only
 `kv_trace.violation` latches a failure and uses ERROR.
 `kv_trace.enabled` and `kv_trace.check` use INFO; detailed binding,
 write, read and boundary records use DEBUG. Set `VLLM_LOGGING_LEVEL=DEBUG` to
-include their complete fields. The existing vLLM logging level controls visibility.
+include their complete fields. When Ascend runtime logging controls the worker
+log level, set `runtime_config.ascend_log.level` to `DEBUG` in `additional_config`
+to include detailed worker records.
 
 ### Address Checks
 
-The expected addresses come from each step's native request bindings and
-computed/scheduled token ranges. KV Trace compares them with the final metadata
-in the runner's actual batch order.
+Expected read tables and lengths come from the native request bindings and
+token ranges available for the step. KV Trace compares them with the observed
+read metadata in the runner's actual batch order. Write checks use the observed
+slot and the cache layout.
 
 | Constraint | Example |
 | --- | --- |
-| Exact token destination | Cross-request slot swaps, shifted writes or writes into the padded tail. |
 | Logical block order | The input read table differs from the declared request binding. |
 | Declared length | The final input length differs from the scheduled token range. |
 | Capacity and reserved storage | A write exceeds cache capacity or violates the configured null-block reservation. |
 | Dummy writes | A dummy write target violates the PAD/native null-block rules. |
-| Query attribution | Query boundaries or contiguous positions disagree with the declared request budget. |
-| Parallel projection | A PCP local request/token, gather or write-mask mapping differs from its native global plan. |
-| DCP local reads | Native full-cache, history/current or prefill consumer lengths disagree with the declared range. |
+| PCP local read table | A supported kernel-block view differs from the corresponding global rows after conversion. |
 
 Warmup/capture scratch belongs to synthetic execution. Ordinary dummy writes
 use PAD `-1`; native block tables can explicitly enable null-block redirection.
@@ -201,9 +191,9 @@ Finished/preempted notices remove worker-local request references. Verify
 physical block release separately through allocator-side evidence.
 
 Target read/write records describe the final metadata after native execution.
-With speculative decoding, target checks compare the verification batch with
-its scheduled range. Sampling decisions, accepted-token counts and computed-token
-rollback require separate verification.
+Speculative target checks use the observed verification batch to align the
+available scheduler bindings with the read plan. Sampling decisions,
+accepted-token counts and computed-token rollback require separate verification.
 
 In asynchronous generation without speculation, the audit can finish during
 result retrieval or before the next metadata observation when TP1/PP1,
@@ -248,9 +238,10 @@ the cause of an HTTP 500. Search the saved log:
 grep -n -B 6 -A 3 -E 'kv_trace\.violation|KVTraceError|KV Trace stopped model output' kv-trace-server.log
 ```
 
-The same run produced the following records. Timestamps, log levels and source
-locations are omitted; process IDs and event fields are retained. In the current
-version, the detailed `kv_trace.read` record requires DEBUG logging:
+The same historical run produced the following records. Timestamps, log levels
+and source locations are omitted. Current logs use `reason=read_mismatch` and
+`field=block_table` for this failure. The detailed `kv_trace.read` record
+requires DEBUG logging:
 
 ```text
 (EngineCore pid=10248) [KV_TRACE] kv_trace.violation operation=read reason=read_target_mismatch group_id=0 phase=forward evidence=execution_plan expected_tables=[[1, 2, 3, 4]] actual_tables=[[2, 1, 3, 4]]

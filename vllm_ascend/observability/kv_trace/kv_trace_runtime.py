@@ -252,27 +252,25 @@ class KVTraceRuntime:
             view_layouts=dict(self._view_layouts),
         )
 
+    @torch.inference_mode()
+    def _run_audit(self, plan: AccessPlan, ready: Any = None) -> None:
+        def gap(reason, **fields):
+            fields.setdefault("step_id", plan.step_id)
+            self.gap(reason, **fields)
+
+        try:
+            if ready is not None:
+                ready.synchronize()
+            audit_access_plan(self.state, plan, gap, slot=self.slot)
+        except Exception as exc:
+            gap(f"access_audit_failed:{type(exc).__name__}", detail=str(exc))
+        self._check_failure()
+
     def _snapshot_audit(self, plan: AccessPlan) -> None:
         """Retain only this step's evidence, never a copy of the runtime."""
         assert self._pending is None
         plan, ready = self._snapshotter.freeze(plan)
-
-        def complete():
-            with torch.inference_mode():
-
-                def gap(reason, **fields):
-                    fields.setdefault("step_id", plan.step_id)
-                    self.gap(reason, **fields)
-
-                try:
-                    if ready is not None:
-                        ready.synchronize()
-                    audit_access_plan(self.state, plan, gap, slot=self.slot)
-                except Exception as exc:
-                    gap(f"access_audit_failed:{type(exc).__name__}", detail=str(exc))
-                self._check_failure()
-
-        self._pending = _PendingAudit(complete)
+        self._pending = _PendingAudit(functools.partial(self._run_audit, plan, ready))
 
     def _guard_output(self, output: Any) -> Any:
         self._check_failure()
@@ -322,14 +320,16 @@ class KVTraceRuntime:
             yield
             if required or self._metadata:
                 try:
+                    plan = self._current_plan(runner)
                     if phase == "forward":
-                        self._snapshot_audit(self._current_plan(runner))
-                        if not self._defer_audit:
-                            self._finish_pending()
-                    else:
-                        audit_access_plan(self.state, self._current_plan(runner), self.gap, slot=self.slot)
+                        self._snapshot_audit(plan)
                 except Exception as exc:
-                    self.gap(f"access_audit_failed:{type(exc).__name__}")
+                    self.gap(f"access_audit_failed:{type(exc).__name__}", detail=str(exc))
+                else:
+                    if phase != "forward":
+                        self._run_audit(plan)
+                    elif not self._defer_audit:
+                        self._finish_pending()
             self._check_failure()
         finally:
             self._phase = None

@@ -34,39 +34,32 @@ class KVCacheState:
                 self.requests[request.req_id] = tuple(tuple(group) for group in request.block_ids)
                 computed[request.req_id] = request.num_computed_tokens
             cached = output.scheduled_cached_reqs
-            if not (len(cached.req_ids) == len(cached.new_block_ids) == len(cached.num_computed_tokens)):
-                self.emit("kv_trace.violation", operation="bind", reason="cached_request_array_length_mismatch")
+            unavailable = set()
             for request, added, start in zip(cached.req_ids, cached.new_block_ids, cached.num_computed_tokens):
                 computed[request] = start
                 # Resumed requests are resent through scheduled_new_reqs.
                 if added is not None:
                     old = self.requests.get(request)
-                    if old is None:
-                        self.emit(
-                            "kv_trace.violation",
-                            operation="bind",
-                            reason="scheduler_binding_missing",
-                            request_id=request,
-                        )
-                    elif len(old) != len(added):
-                        self.emit(
-                            "kv_trace.violation",
-                            operation="bind",
-                            reason="scheduler_group_count_mismatch",
-                            request_id=request,
-                        )
+                    if old is None or len(old) != len(added):
+                        self.requests.pop(request, None)
+                        unavailable.add(request)
                     else:
                         self.requests[request] = tuple(prior + tuple(extra) for prior, extra in zip(old, added))
-            if sum(output.num_scheduled_tokens.values()) != output.total_num_scheduled_tokens:
-                self.emit("kv_trace.violation", operation="bind", reason="scheduled_token_total_mismatch")
             scheduled = {
                 request: (computed.get(request), count) for request, count in output.num_scheduled_tokens.items()
             }
             for request, (start, count) in scheduled.items():
                 if request not in self.requests or start is None or start < 0 or count <= 0:
-                    self.emit(
-                        "kv_trace.violation", operation="bind", reason="scheduler_range_missing", request_id=request
-                    )
+                    unavailable.add(request)
+            if unavailable:
+                request_ids = sorted(unavailable)
+                self.emit(
+                    "kv_trace.check",
+                    status="unavailable",
+                    check="request_binding",
+                    request_ids=request_ids,
+                    scheduled_requests={request: scheduled.get(request) for request in request_ids},
+                )
             self.emit(
                 "kv_trace.bind",
                 boundary="model_runner.execute_model.input",

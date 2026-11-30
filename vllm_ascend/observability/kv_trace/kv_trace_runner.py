@@ -15,15 +15,12 @@ def batch_values(batch: Any) -> dict[str, Any]:
     if any(getattr(batch, name, None) is None for name in ("positions", "query_start_loc", "seq_lens")):
         return {}
     rows, tokens = batch.num_reqs, batch.num_tokens
-    prefilling = getattr(batch, "is_prefilling_np", None)
     return dict(
         request_ids=list(batch.req_ids[:rows]),
         num_tokens=tokens,
-        num_tokens_after_padding=batch.num_tokens_after_padding,
         query_start_loc=batch.query_start_loc[: rows + 1],
         positions=batch.positions[:tokens],
         seq_lens=batch.seq_lens[:rows],
-        is_prefilling=None if prefilling is None else prefilling[:rows].copy(),
     )
 
 
@@ -55,34 +52,10 @@ class _V2RunnerAdapter:
                         batch=batch_values(context.global_batch),
                         block_tables=context.global_block_tables,
                         slot_mappings=context.global_slot_mappings,
-                        **{
-                            name: getattr(context, name, None)
-                            for name in (
-                                "local_token_indices",
-                                "local_to_global_req_indices",
-                                "padded_gather_idx",
-                                "gathered_kv_write_mask",
-                            )
-                        },
                     )
                 )
                 self.runtime._full_graph = "FULL" in str(cudagraph_mode)
                 self.runtime.observe_metadata(metadata)
-                scheduled = self.runtime._scheduled
-                if self.runtime._phase == "forward" and scheduled is not None:
-                    pcp = getattr(self.runtime.config.parallel_config, "prefill_context_parallel_size", 1) > 1
-                    ids = self.runtime._parallel["batch"]["request_ids"] if self.runtime._parallel else self.request_ids
-                    dynamic = self.runtime.config.speculative_config is not None
-                    mismatch = (
-                        not set(ids).issubset(scheduled)
-                        if dynamic
-                        else (len(ids) != len(set(ids)) or set(ids) != set(scheduled))
-                    )
-                    if (not pcp or self.runtime._parallel) and mismatch:
-                        self.runtime.report(
-                            "kv_trace.violation", operation="bind", reason="v2_batch_request_mismatch", request_ids=ids
-                        )
-                self.runtime._check_failure()
             return metadata
 
         cast(Any, observed)._ascend_kv_trace = True

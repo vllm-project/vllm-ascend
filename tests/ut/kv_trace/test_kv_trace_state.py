@@ -52,23 +52,18 @@ def test_cached_without_new_blocks_preserves_binding(runtime):
     assert runtime.state.requests["r"] == ((1,),)
 
 
-def test_malformed_public_delta_is_a_violation(runtime):
-    output = message()
-    output.scheduled_cached_reqs.req_ids = ["other"]
-    runtime.state.bind(output)
-    assert "cached_request_array_length_mismatch" in reasons(runtime)
-
-
-def test_missing_cached_binding_and_wrong_group_counts_are_violations(runtime):
-    runtime.state.bind(message(bindings={}, counts={"r": 1}, cached={"r": ([[2]], 0)}))
-    assert "scheduler_binding_missing" in reasons(runtime)
-    runtime.state.bind(message())
-    runtime.state.bind(message(bindings={}, counts={"r": 1}, cached={"r": ([[2], [3]], 1)}))
-    assert "scheduler_group_count_mismatch" in reasons(runtime)
-
-
-def test_invalid_scheduled_total_is_a_violation(runtime):
-    output = message()
-    output.total_num_scheduled_tokens = 2
-    runtime.state.bind(output)
-    assert "scheduled_token_total_mismatch" in reasons(runtime)
+@pytest.mark.parametrize("old", [{}, {"r": [[1], [2]]}])
+def test_incomplete_cached_binding_is_unavailable(runtime, old):
+    runtime.state.bind(message(bindings=old))
+    output = message(bindings={}, counts={"r": 1}, cached={"r": ([[3]], 1)})
+    assert runtime.state.bind(output) == {"r": (1, 1)}
+    assert "r" not in runtime.state.requests
+    assert runtime.events[-2] == {
+        "event": "kv_trace.check",
+        "status": "unavailable",
+        "check": "request_binding",
+        "request_ids": ["r"],
+        "scheduled_requests": {"r": (1, 1)},
+    }
+    assert runtime.events[-1]["requests"] == {"r": None}
+    assert not reasons(runtime)

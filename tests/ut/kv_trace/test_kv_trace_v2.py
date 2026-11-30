@@ -2,9 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """MRV2-only installation, native argument forwarding and current FULL plans."""
 
-import sys
 from collections import namedtuple
-from types import ModuleType
 from types import SimpleNamespace as NS
 
 import pytest
@@ -76,8 +74,7 @@ def test_mixed_kernel_block_sizes_use_each_attention_view(adapter, pcp):
     assert not reasons(runtime)
     runner.next_metadata["split"].block_tables[0, 1] = 5
     execute(message(computed={"r": 63}, counts={"r": 2}))
-    expected = "pcp_read_block_mapping_mismatch" if pcp > 1 else "read_target_mismatch"
-    assert reasons(runtime) == {expected}
+    assert reasons(runtime) == {"read_mismatch"}
 
 
 def test_configure_marks_mismatched_manager_blocks_observation_only(adapter):
@@ -98,16 +95,17 @@ def test_sorted_request_rows_are_independent_of_state_indices(adapter, mode):
 
 
 @pytest.mark.parametrize("mode", ["NONE", "FULL"])
-def test_cross_request_slot_swap_is_checked(adapter, mode):
+def test_in_range_slots_are_observed_without_reconstructing_write_targets(adapter, mode):
     output = message(bindings={"A": [[1]], "B": [[2]]})
     adapter.wrap_execute(lambda output: prepare(adapter, ["A", "B"], [256, 128], [[1], [2]], [1, 1], mode))(output)
-    assert "write_target_mismatch" in reasons(adapter.runtime)
+    assert not reasons(adapter.runtime)
+    assert any(event["event"] == "kv_trace.write" and event["slots"] == [256, 128] for event in adapter.runtime.events)
 
 
 @pytest.mark.parametrize("ids", [["r", "r"], [], ["other"]])
-def test_wrong_request_rows_are_violations(adapter, ids):
+def test_unassociated_request_rows_are_observation_only(adapter, ids):
     adapter.wrap_execute(lambda output: prepare(adapter, ids, [128], [[1]], [1]))(message())
-    assert "v2_batch_request_mismatch" in reasons(adapter.runtime)
+    assert not reasons(adapter.runtime)
 
 
 def test_enabled_install_wraps_only_the_existing_mrv2_boundaries(runtime):
@@ -151,7 +149,7 @@ def test_full_metadata_is_frozen_after_native_parameter_update(adapter):
 
 
 @pytest.mark.parametrize("pcp,dcp", [(1, 1), (2, 1), (1, 2), (2, 2)])
-def test_sfa_cp_views_preserve_observations_and_other_checks(adapter, monkeypatch, pcp, dcp):
+def test_sfa_cp_views_preserve_observations_and_other_checks(adapter, pcp, dcp):
     runtime, runner = adapter.runtime, adapter.runner
     runtime.action = "raise"
     runtime.config.parallel_config.prefill_context_parallel_size = pcp
@@ -164,10 +162,6 @@ def test_sfa_cp_views_preserve_observations_and_other_checks(adapter, monkeypatc
             for layer, name in [("layer0", "ASCEND"), ("sfa", "ASCEND_SFA"), ("indexer", "ASCEND_SFA_INDEXER")]
         ]
     ]
-    if dcp > 1:
-        common_cp = ModuleType("vllm_ascend.attention.context_parallel.common_cp")
-        monkeypatch.setattr(common_cp, "use_history_current_split_decode", lambda *args, **kwargs: False, raising=False)
-        monkeypatch.setitem(sys.modules, common_cp.__name__, common_cp)
     runtime.configure(runner)
 
     global_batch = NS(
@@ -230,9 +224,8 @@ def test_sfa_cp_views_preserve_observations_and_other_checks(adapter, monkeypatc
             event.get("role") == "target.global" and event.get("status") == "checked" for event in runtime.events
         )
 
-    runner.next_metadata["layer0"].slot_mapping[0] = 256
-    expected = "pcp_write_frame_mismatch" if pcp > 1 else "write_target_mismatch"
-    with pytest.raises(runtime.subject.KVTraceError, match=expected):
+    runner.next_metadata["layer0"].slot_mapping[0] = 1024
+    with pytest.raises(runtime.subject.KVTraceError, match="write_mismatch"):
         execute(message(counts={"r": 2}))
 
 
