@@ -65,15 +65,25 @@ def load_quarot_target_layer(
     weight_names: tuple[str, ...],
     rotation: torch.Tensor | None,
     label: str,
+    *,
+    fallback_weight_names: tuple[str, ...] = (),
 ) -> None:
     """Load one target vocab shard into the draft's unrotated hidden basis.
 
     ``rotation=None`` loads the shard unchanged (no QuaRot alignment)."""
     target_model_path = Path(target_model_path)
-    shard_path, weight_name = _find_safetensors_weight(
-        target_model_path,
-        weight_names,
-    )
+    try:
+        shard_path, weight_name = _find_safetensors_weight(
+            target_model_path,
+            weight_names,
+        )
+    except KeyError:
+        if not fallback_weight_names:
+            raise
+        shard_path, weight_name = _find_safetensors_weight(
+            target_model_path,
+            fallback_weight_names,
+        )
     shard_indices = getattr(layer, "shard_indices", None)
     if shard_indices is None:
         start_index = 0
@@ -170,7 +180,21 @@ def align_draft_weights(model, projection, vllm_config):
                 params_dtype=weight.dtype,
                 prefix=prefix,
             )
-        load_quarot_target_layer(layer, vllm_config.model_config.model, weight_names, rotation, f"draft {name}.weight")
+        if name == "lm_head" and getattr(target_config, "tie_word_embeddings", False):
+            # Tied checkpoints may serialize only the input embedding. Search
+            # every shard for a separate head before using that shared weight.
+            load_quarot_target_layer(
+                layer,
+                vllm_config.model_config.model,
+                weight_names,
+                rotation,
+                f"draft {name}.weight",
+                fallback_weight_names=TARGET_EMBED_WEIGHT_NAMES,
+            )
+        else:
+            load_quarot_target_layer(
+                layer, vllm_config.model_config.model, weight_names, rotation, f"draft {name}.weight"
+            )
         layer.quant_method.process_weights_after_loading(layer)
         setattr(owner, name, layer)
         setattr(model, own_flag, True)
