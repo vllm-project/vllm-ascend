@@ -41,8 +41,8 @@ def serving_env():
         "VLLM_USE_V2_MODEL_RUNNER": "1",
         "VLLM_SERVER_DEV_MODE": "1",
         "VLLM_LOGGING_LEVEL": "INFO",
-        "ASCEND_MODULE_LOG_LEVEL": ":".join([*log_levels, "GE=0"]),
-        # Keep full debug plogs on disk, outside the Actions console log limit.
+        "ASCEND_MODULE_LOG_LEVEL": ":".join([*log_levels, "GE=1"]),
+        # Keep serving plogs on disk, outside the Actions console log limit.
         "ASCEND_SLOG_PRINT_TO_STDOUT": "0",
         "TEST_MF_TRANSPORT_FULL_MESH": "1",
         "HCCL_OP_EXPANSION_MODE": "AIV",
@@ -240,7 +240,7 @@ def test_glm53flash_pcp2_dp2(eager, prefix_caching, hixl_log_envs):
     environment = serving_env()
     log_root = Path(hixl_log_envs[0]["ASCEND_PROCESS_LOG_PATH"]).parent
     comm_resources = prepare_comm_resources(log_root / "discovery", environment)
-    comparison = json.loads((comm_resources.parent / "comparison.json").read_text())
+    discovery = json.loads((comm_resources.parent / "discovery.json").read_text())
     p_port, d_port = get_open_port(), get_open_port()
     p_url, d_url = f"http://127.0.0.1:{p_port}", f"http://127.0.0.1:{d_port}"
     servers = [
@@ -259,10 +259,10 @@ def test_glm53flash_pcp2_dp2(eager, prefix_caching, hixl_log_envs):
             assert len(workers) == 2
             assert {worker["dp_rank"] for worker in workers} == set(range(expected[2]))
             role_start = 0 if url == p_url else 2
-            role_probes = comparison["probes"]["full"][role_start : role_start + 2]
+            role_probes = discovery["probes"][role_start : role_start + 2]
             assert {worker["physical_device"] for worker in workers} == {probe["physical"] for probe in role_probes}
             for worker in workers:
-                assert worker["visible_devices"] == ",".join(comparison["assigned"][role_start : role_start + 2])
+                assert worker["visible_devices"] == ",".join(discovery["assigned"][role_start : role_start + 2])
                 resource_file = comm_resources / f"ub_endpoint_npu_{worker['physical_device']}.json"
                 assert worker["comm_resources"] == json.loads(resource_file.read_text())
                 assert tuple(worker[key] for key in ("tp", "pcp", "dp", "ep")) == expected

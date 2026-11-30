@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CI-only comparison of full-allocation and per-role HIXL discovery.
+"""Generate complete HIXL resources before isolating the P/D compute devices.
 
 Use the installed Mooncake/HIXL once per fresh probe process. Preserve its
 generated endpoint values from DEBUG logs; do not replace runtime functions.
@@ -35,7 +35,7 @@ def read_endpoints(log_dir):
                 entry = dict(
                     zip(("protocol", "comm_id", "placement", "plane", "dst_eid", "net_instance_id"), match.groups()[1:])
                 )
-                # This experiment is specifically the observed device mesh.
+                # This test uses the single-node device mesh.
                 # Fail on a different schema/protocol rather than invent fields.
                 assert entry["protocol"] == "ub_ctp" and entry["placement"] == "device", entry
                 assert entry["comm_id"] and entry["dst_eid"] and entry["net_instance_id"], entry
@@ -88,59 +88,59 @@ def probe_device(output, device, host_ip, expected_count):
 def prepare_comm_resources(root, serving_environment):
     environment = {**os.environ, **serving_environment}
     for key in ("ASCEND_GLOBAL_RESOURCE_CONFIG", "MC_ASCEND_GLOBAL_RESOURCE_CONFIG"):
-        assert not environment.get(key), f"Unexpected runner override prevents isolated comparison: {key}"
+        assert not environment.get(key), f"Unexpected runner override prevents local mesh discovery: {key}"
     assert json.loads(environment.get("ASCEND_LOCAL_COMM_RES", "{}")) == {"version": "1.3"}
     # Same ordinal slicing as RemotePDServer. Never expand to all host devices.
     inherited = environment.get("ASCEND_RT_VISIBLE_DEVICES")
     assigned = inherited.split(",")[:4] if inherited else ["0", "1", "2", "3"]
     assert len(assigned) == len(set(assigned)) == 4 and all(item.isdecimal() for item in assigned)
     root.mkdir(parents=True, exist_ok=False)
-    results = {"full": [], "split": []}
-    for scope in results:
-        for index in range(4):
-            mask = assigned if scope == "full" else assigned[(index // 2) * 2 : (index // 2 + 1) * 2]
-            output = root / f"{scope}-{index}"
-            logs = output / "plogs"
-            logs.mkdir(parents=True)
-            child_env = {
-                **environment,
-                "ASCEND_RT_VISIBLE_DEVICES": ",".join(mask),
-                "ASCEND_PROCESS_LOG_PATH": str(logs),
-            }
-            command = [
-                sys.executable,
-                "-m",
-                "tests.e2e.common.glm53flash_comm_res",
-                str(output),
-                str(index if scope == "full" else index % 2),
-                environment["VLLM_HOST_IP"],
-                str(len(mask)),
-            ]
-            with (output / "console.log").open("wb") as stream:
-                subprocess.run(command, env=child_env, stdout=stream, stderr=subprocess.STDOUT, timeout=180, check=True)
-            record = json.loads((output / "probe.json").read_text())
-            record["endpoints"] = read_endpoints(logs)
-            results[scope].append(record)
-            print("Flash PD discovery probe:", scope, index, record, flush=True)
+    # Only discovery needs DEBUG endpoint records; serving uses INFO.
+    log_levels = [
+        item
+        for item in environment.get("ASCEND_MODULE_LOG_LEVEL", "").split(":")
+        if item and item.partition("=")[0] != "GE"
+    ]
+    results = []
+    for index in range(4):
+        output = root / f"full-{index}"
+        logs = output / "plogs"
+        logs.mkdir(parents=True)
+        child_env = {
+            **environment,
+            "ASCEND_RT_VISIBLE_DEVICES": ",".join(assigned),
+            "ASCEND_PROCESS_LOG_PATH": str(logs),
+            "ASCEND_MODULE_LOG_LEVEL": ":".join([*log_levels, "GE=0"]),
+        }
+        command = [
+            sys.executable,
+            "-m",
+            "tests.e2e.common.glm53flash_comm_res",
+            str(output),
+            str(index),
+            environment["VLLM_HOST_IP"],
+            str(len(assigned)),
+        ]
+        with (output / "console.log").open("wb") as stream:
+            subprocess.run(command, env=child_env, stdout=stream, stderr=subprocess.STDOUT, timeout=180, check=True)
+        record = json.loads((output / "probe.json").read_text())
+        record["endpoints"] = read_endpoints(logs)
+        results.append(record)
 
-    full_ids = [item["physical"] for item in results["full"]]
+    full_ids = [item["physical"] for item in results]
     assert len(set(full_ids)) == 4
-    assert full_ids == [item["physical"] for item in results["split"]], "Full/split physical mapping differs"
-    matrices = {
-        scope: [[mesh_pair_count(a["endpoints"], b["endpoints"]) for b in records] for a in records]
-        for scope, records in results.items()
-    }
-    (root / "comparison.json").write_text(
-        json.dumps({"assigned": assigned, "probes": results, "matrices": matrices}, indent=2)
+    matrix = [[mesh_pair_count(a["endpoints"], b["endpoints"]) for b in results] for a in results]
+    (root / "discovery.json").write_text(
+        json.dumps({"assigned": assigned, "probes": results, "matrix": matrix}, indent=2)
     )
-    print("Flash PD endpoint pair matrices:", matrices, flush=True)
-    assert all(matrices["full"][i][j] > 0 for i in range(4) for j in range(4) if i != j), (
+    print("Flash PD communication resources:", {"physical_devices": full_ids, "endpoint_pairs": matrix}, flush=True)
+    assert all(matrix[i][j] > 0 for i in range(4) for j in range(4) if i != j), (
         "Full-allocation discovery still lacks reciprocal mesh endpoints",
-        matrices,
+        matrix,
     )
     resources = root / "resources"
     resources.mkdir()
-    for record in results["full"]:
+    for record in results:
         endpoints = record["endpoints"]
         instances = {entry["net_instance_id"] for entry in endpoints}
         assert len(instances) == 1
