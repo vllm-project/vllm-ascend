@@ -1,0 +1,6 @@
+pr: 23784
+entries:
+  - category: performance
+    text: Reduced multi-step MTP decode overhead on Ascend 310P when using greedy sampling with Model Runner V2.
+  - category: bugfix
+    text: Fixed cases where 310P hybrid models could produce different tokens across decode schedules or speculative verification boundaries.
