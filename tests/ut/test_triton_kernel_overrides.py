@@ -182,6 +182,15 @@ def test_fla_ops_reexport_is_identity_sweepable():
 _KNOWN_SIGNATURE_DEVIATIONS = {
     # upstream's mask_value has no Ascend parameter; no caller passes it.
     "vllm.v1.sample.ops.topk_topp_triton.apply_top_k_top_p_triton": ("mask_value not implemented (latent, follow-up)"),
+    # vLLM names the second slot draft_logits_cache, but its only call
+    # site binds the slot positionally, so the name never reaches the
+    # dispatcher's verbatim forwarding. vllm-ascend's e2e tests call
+    # the impl with the draft_logits keyword, so the impl keeps
+    # vllm-ascend's upstream name; the slot takes the raw per-step
+    # tensor or the upstream DraftLogitsCache either way.
+    "vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils.rejection_sample": (
+        "slot named draft_logits: vLLM binds it positionally; vllm-ascend keyword callers use draft_logits"
+    ),
 }
 
 
