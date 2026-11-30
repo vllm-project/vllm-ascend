@@ -1342,12 +1342,30 @@ class AscendSharedExperts:
         with npu_stream_switch(shared_experts_calculation_stream(), enabled=self.multistream_overlap):
             return self._finish_shared_mlp(submitted_gate_up, RoutedMoEMilestones())
 
+    def _requires_main_stream_finish(
+        self,
+        submitted_gate_up: SubmittedSharedExpertGateUp,
+        milestones: RoutedMoEMilestones,
+        finish_on_main_stream: bool,
+    ) -> bool:
+        """Whether remaining shared MLP work must join aux and run on the main stream."""
+        if finish_on_main_stream:
+            return True
+        if not self.multistream_overlap or milestones.has_fine_grained_stage_events:
+            return False
+        if hasattr(self, "moe_config"):
+            return not self._can_enqueue_finish_before_fused_routed(submitted_gate_up.path)
+        return submitted_gate_up.path is not SharedExpertMLPPath.A8_INT_FUSED and bool(
+            getattr(self.layer.down_proj, "reduce_results", False)
+        )
+
     def finalize_submitted_output(
         self,
         shared_out: torch.Tensor,
         local_dp_metadata: tuple[int, int] | None,
         milestones: RoutedMoEMilestones,
         defer_output_wait: bool = False,
+        on_main_stream: bool = False,
     ) -> torch.Tensor:
         """Join an auxiliary-stream shared output and run any post-MLP collective."""
         mode = self.parallel_mode()
@@ -1355,7 +1373,8 @@ class AscendSharedExperts:
             SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY,
             SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL,
         )
-        if self.multistream_overlap and mode in sharded_reduce_scatter_modes:
+        run_on_aux_stream = self.multistream_overlap and not on_main_stream
+        if run_on_aux_stream and mode in sharded_reduce_scatter_modes:
             with npu_stream_switch(shared_experts_calculation_stream(), enabled=True):
                 self._wait_for_milestone(
                     milestones.routed_finalize_done,
@@ -1363,13 +1382,13 @@ class AscendSharedExperts:
                 )
                 shared_out = self._pad_and_reduce_scatter(shared_out)
 
-        if self.multistream_overlap and (mode not in sharded_reduce_scatter_modes or not defer_output_wait):
+        if run_on_aux_stream and (mode not in sharded_reduce_scatter_modes or not defer_output_wait):
             self.wait_for_output()
 
         if mode is SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY:
             assert local_dp_metadata is not None
             shared_out = self._finalize_local_dp_output(shared_out, local_dp_metadata)
-        elif mode in sharded_reduce_scatter_modes and not self.multistream_overlap:
+        elif mode in sharded_reduce_scatter_modes and not run_on_aux_stream:
             shared_out = self._pad_and_reduce_scatter(shared_out)
         return shared_out
 
@@ -1379,6 +1398,7 @@ class AscendSharedExperts:
         milestones: RoutedMoEMilestones,
         defer_output_wait: bool = False,
         submitted_gate_up: SubmittedSharedExpertGateUp | None = None,
+        finish_on_main_stream: bool = False,
     ) -> torch.Tensor:
         mode = self.parallel_mode()
         if submitted_gate_up is None:
@@ -1400,7 +1420,25 @@ class AscendSharedExperts:
             )
 
         local_dp_metadata = submitted_gate_up.local_dp_metadata
-        with npu_stream_switch(shared_experts_calculation_stream(), enabled=self.multistream_overlap):
+        run_on_aux_stream = self.multistream_overlap and not self._requires_main_stream_finish(
+            submitted_gate_up,
+            milestones,
+            finish_on_main_stream,
+        )
+        if self.multistream_overlap and not run_on_aux_stream:
+            # Join auxiliary-stream Gate-Up work onto the main stream before finishing
+            # on the main stream (for example when early submission was declined under
+            # FusedMC2 so down_proj collectives never race with FusedMC2 / finalize).
+            self.wait_for_output()
+            current_stream = torch.npu.current_stream()
+            for tensor in (
+                submitted_gate_up.hidden_states,
+                submitted_gate_up.gate_up,
+                submitted_gate_up.gate_up_input_scale,
+            ):
+                if tensor is not None and tensor.device.type == "npu":
+                    tensor.record_stream(current_stream)
+        with npu_stream_switch(shared_experts_calculation_stream(), enabled=run_on_aux_stream):
             shared_out = self._finish_shared_mlp(submitted_gate_up, milestones)
 
         return self.finalize_submitted_output(
@@ -1408,4 +1446,5 @@ class AscendSharedExperts:
             local_dp_metadata,
             milestones,
             defer_output_wait=defer_output_wait,
+            on_main_stream=not run_on_aux_stream,
         )

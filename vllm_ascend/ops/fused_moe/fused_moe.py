@@ -636,12 +636,14 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                 )
             )
             submitted_shared_out = None
-            if (
+            early_finish_fused_routed = (
                 submitted_gate_up is not None
                 and not self._megamoe_shared_expert_fused
                 and _EXTRA_CTX.moe_comm_type is MoECommType.FUSED_MC2
                 and hasattr(self.ascend_shared_experts, "enqueue_finish_mlp_for_fused_routed")
-            ):
+            )
+            if early_finish_fused_routed:
+                assert submitted_gate_up is not None
                 submitted_shared_out = self.ascend_shared_experts.enqueue_finish_mlp_for_fused_routed(submitted_gate_up)
             routed_out, milestones = self.routed_experts.forward_impl(
                 hidden_states=hidden_states,
@@ -673,6 +675,14 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                     prepared_shared_input,
                     milestones,
                     defer_output_wait=defer_shared_output_wait,
+                )
+            elif early_finish_fused_routed:
+                shared_out = self.ascend_shared_experts.forward(
+                    prepared_shared_input,
+                    milestones,
+                    defer_output_wait=defer_shared_output_wait,
+                    submitted_gate_up=submitted_gate_up,
+                    finish_on_main_stream=True,
                 )
             else:
                 shared_out = self.ascend_shared_experts.forward(

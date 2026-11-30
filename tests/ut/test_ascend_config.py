@@ -2114,6 +2114,30 @@ class TestTopLevelSwitchTypeValidation(TestBase):
                 self.assertFalse(config.megamoe_shared_expert_fusion)
 
     @_clean_up
+    @patch("vllm_ascend.ascend_config._MEGA_MOE_SUPPORTED", None)
+    @patch.object(AscendConfig, "_is_megamoe_supported_by_config", return_value=True)
+    @patch(
+        "vllm_ascend.ascend_config.importlib.util.find_spec",
+        side_effect=lambda name, *args: None if name == "cann_ops_transformer" else real_find_spec(name, *args),
+    )
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_fused_mc2_mode_3_without_cann_ops_preserves_multistream_overlap(
+        self, mock_fix, mock_find_spec, mock_megamoe_config
+    ):
+        vc = VllmConfig()
+        vc.additional_config = {"enable_fused_mc2": 3, "multistream_overlap_shared_expert": True}
+        with patch(
+            "vllm_ascend.ascend_config.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType.A5),
+        ):
+            config = init_ascend_config(vc)
+
+        self.assertEqual(config.enable_fused_mc2, 1)
+        self.assertFalse(is_mega_moe_supported())
+        self.assertFalse(config.megamoe_shared_expert_fusion)
+        self.assertTrue(config.multistream_overlap_shared_expert)
+
+    @_clean_up
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_minimax_m3_rejects_fused_mc2_dispatch_ffn_combine(self, mock_fix):
         vc = VllmConfig()

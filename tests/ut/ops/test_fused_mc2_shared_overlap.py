@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Verify FusedMC2 + shared-expert multistream overlap scheduling and config."""
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -22,6 +22,7 @@ from vllm_ascend.ops.fused_moe.shared_experts import (
     SharedExpertParallelMode,
     SubmittedSharedExpertGateUp,
 )
+from vllm_ascend.quantization.quant_type import QuantType
 
 
 def _make_shared_executor(
@@ -61,18 +62,14 @@ def _make_shared_executor(
     return shared
 
 
-@pytest.mark.parametrize(
-    ("fused_mc2_mode", "megamoe_shared_fusion", "expected_overlap"),
-    [
-        (1, False, True),
-        (2, False, True),
-        (3, True, False),
-        (0, False, True),
-    ],
-)
-def test_ascend_config_allows_multistream_overlap_with_fused_mc2_1_and_2(
-    monkeypatch, fused_mc2_mode, megamoe_shared_fusion, expected_overlap
-):
+def _derive_ascend_config(
+    monkeypatch,
+    *,
+    fused_mc2_mode: int,
+    has_cann_ops: bool,
+    megamoe_config_supported: bool = True,
+    device_name: str = "A3",
+) -> AscendConfig:
     from vllm_ascend import ascend_config as ascend_config_module
     from vllm_ascend.device.hardware_profile import get_hardware_profile
     from vllm_ascend.utils import AscendDeviceType
@@ -81,19 +78,20 @@ def test_ascend_config_allows_multistream_overlap_with_fused_mc2_1_and_2(
     monkeypatch.setattr(
         ascend_config_module.importlib.util,
         "find_spec",
-        lambda name, *a: object() if name == "cann_ops_transformer" else real_find_spec(name, *a),
+        lambda name, *a: (
+            (object() if has_cann_ops else None) if name == "cann_ops_transformer" else real_find_spec(name, *a)
+        ),
     )
     monkeypatch.setattr(
         ascend_config_module,
         "get_current_hardware_profile",
-        lambda: get_hardware_profile(AscendDeviceType.A3),
+        lambda: get_hardware_profile(AscendDeviceType[device_name]),
     )
     cfg = AscendConfig(
         sparse_kv_offload_config=SimpleNamespace(enabled=False),
         enable_fused_mc2=fused_mc2_mode,
         multistream_overlap_shared_expert=True,
     )
-    assert cfg.megamoe_shared_expert_fusion is megamoe_shared_fusion
     vc = SimpleNamespace(
         additional_config={},
         parallel_config=SimpleNamespace(
@@ -120,7 +118,7 @@ def test_ascend_config_allows_multistream_overlap_with_fused_mc2_1_and_2(
         speculative_config=None,
     )
     monkeypatch.setattr(cfg, "_check_mooncake_c8_kv_cache_quant", lambda _vc: None)
-    monkeypatch.setattr(cfg, "_is_megamoe_supported_by_config", lambda _vc: True)
+    monkeypatch.setattr(cfg, "_is_megamoe_supported_by_config", lambda _vc: megamoe_config_supported)
     monkeypatch.setattr(cfg, "_validate_mc2_comm_alg", lambda _vc: None)
     monkeypatch.setattr(cfg, "_validate_megamoe_shared_expert_fusion", lambda _vc: None)
     monkeypatch.setattr(cfg, "_validate_sparse_packed_kv_offload_compatibility", lambda _h: None)
@@ -134,7 +132,56 @@ def test_ascend_config_allows_multistream_overlap_with_fused_mc2_1_and_2(
     monkeypatch.setattr("vllm_ascend.utils.model_uses_kpool_indexer", lambda _m: False)
 
     cfg.derive_and_validate(vc)
+    return cfg
+
+
+@pytest.mark.parametrize(
+    ("fused_mc2_mode", "megamoe_shared_fusion", "expected_overlap"),
+    [
+        (1, False, True),
+        (2, False, True),
+        (3, True, False),
+        (0, False, True),
+    ],
+)
+def test_ascend_config_allows_multistream_overlap_with_fused_mc2_1_and_2(
+    monkeypatch, fused_mc2_mode, megamoe_shared_fusion, expected_overlap
+):
+    cfg = _derive_ascend_config(
+        monkeypatch,
+        fused_mc2_mode=fused_mc2_mode,
+        has_cann_ops=True,
+    )
+    assert cfg.megamoe_shared_expert_fusion is megamoe_shared_fusion
     assert cfg.multistream_overlap_shared_expert is expected_overlap
+
+
+@pytest.mark.parametrize("device_name", ["A3", "A5"])
+def test_ascend_config_fused_mc2_3_without_cann_ops_preserves_multistream_overlap(monkeypatch, device_name):
+    cfg = _derive_ascend_config(
+        monkeypatch,
+        fused_mc2_mode=3,
+        has_cann_ops=False,
+        device_name=device_name,
+    )
+    assert cfg.enable_fused_mc2 == 1
+    assert cfg._megamoe_supported is False
+    assert cfg.megamoe_shared_expert_fusion is False
+    assert cfg.multistream_overlap_shared_expert is True
+
+
+def test_ascend_config_fused_mc2_3_unsupported_config_preserves_multistream_overlap(monkeypatch):
+    cfg = _derive_ascend_config(
+        monkeypatch,
+        fused_mc2_mode=3,
+        has_cann_ops=True,
+        megamoe_config_supported=False,
+        device_name="A5",
+    )
+    assert cfg.enable_fused_mc2 == 0
+    assert cfg._megamoe_supported is False
+    assert cfg.megamoe_shared_expert_fusion is False
+    assert cfg.multistream_overlap_shared_expert is True
 
 
 def test_fused_mc2_enqueues_full_shared_mlp_before_routed_experts(monkeypatch):
@@ -365,3 +412,332 @@ def test_early_finish_guard_blocks_tp_collective_on_aux_stream():
         tp_world_size=4,
     )
     assert fg_tp_deferred_rs._can_enqueue_finish_before_fused_routed(SharedExpertMLPPath.LINEAR_WRAPPER) is True
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        SharedExpertParallelMode.TENSOR_PARALLEL,
+        SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL,
+    ],
+)
+def test_fused_mc2_declined_early_finish_joins_aux_and_finishes_on_main_stream(monkeypatch, mode):
+    events: list[tuple[str, str]] = []
+    main_stream = MagicMock()
+    aux_stream = MagicMock()
+    stream_state = {"current": main_stream}
+
+    def current_stream_name() -> str:
+        return "main" if stream_state["current"] is main_stream else "aux"
+
+    @contextmanager
+    def switch_stream(stream, enabled=True):
+        prev = stream_state["current"]
+        if enabled:
+            stream_state["current"] = stream
+        try:
+            yield
+        finally:
+            stream_state["current"] = prev
+
+    def record_event() -> object:
+        assert stream_state["current"] is main_stream
+        return object()
+
+    def wait_stream(stream) -> None:
+        assert stream_state["current"] is main_stream
+        assert stream is aux_stream
+        events.append(("main_wait_aux_stream", "main"))
+
+    main_stream.record_event.side_effect = record_event
+    main_stream.wait_stream.side_effect = wait_stream
+
+    shared = _make_shared_executor(
+        multistream_overlap=True,
+        mode=mode,
+        down_reduce_results=True,
+        tp_world_size=4,
+    )
+    shared.quant_type = QuantType.NONE
+    shared.lora_context = None
+    shared.situ_activation = None
+
+    hidden_states = torch.randn(2, 4)
+    gathered_hidden = torch.randn(8, 4)
+    gate_up_out = torch.randn(8 if mode is SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL else 2, 8)
+    act_out = torch.randn(gate_up_out.shape[0], 4)
+    down_out = torch.randn(gate_up_out.shape[0], 4)
+    rs_out = torch.randn(2, 4)
+    routed_out = torch.randn(2, 4)
+
+    def gate_up_proj(x):
+        assert stream_state["current"] is aux_stream
+        events.append(("shared_gate_up", current_stream_name()))
+        return gate_up_out, None
+
+    def act_fn(x):
+        assert stream_state["current"] is main_stream
+        events.append(("shared_act", current_stream_name()))
+        return act_out
+
+    def down_proj_fn(x):
+        assert stream_state["current"] is main_stream
+        events.append(("shared_down_proj_allreduce", current_stream_name()))
+        return down_out, None
+
+    down_proj = MagicMock(side_effect=down_proj_fn)
+    down_proj.reduce_results = True
+    down_proj.quant_method = None
+    shared.layer = SimpleNamespace(
+        gate_up_proj=gate_up_proj,
+        act_fn=act_fn,
+        down_proj=down_proj,
+        expert_gate=None,
+    )
+
+    if shared.finegrained_tp_group is not None:
+
+        def fg_all_gather(x, dim=0):
+            assert stream_state["current"] is main_stream
+            events.append(("shared_fg_all_gather", current_stream_name()))
+            return gathered_hidden
+
+        def fg_reduce_scatter(x, dim=0):
+            assert stream_state["current"] is main_stream
+            events.append(("shared_fg_reduce_scatter", current_stream_name()))
+            return rs_out
+
+        monkeypatch.setattr(shared.finegrained_tp_group, "all_gather", fg_all_gather, raising=False)
+        monkeypatch.setattr(shared.finegrained_tp_group, "reduce_scatter", fg_reduce_scatter, raising=False)
+
+    def routed_forward(**kwargs):
+        assert stream_state["current"] is main_stream
+        events.append(("routed_fused_mc2", current_stream_name()))
+        return routed_out, RoutedMoEMilestones()
+
+    runner = AscendMoERunner.__new__(AscendMoERunner)
+    nn.Module.__init__(runner)
+    runner.routed_input_transform = None
+    runner.routed_output_transform = None
+    runner.ascend_shared_experts = shared
+    runner._sequence_parallel_context = MagicMock(return_value=nullcontext())
+    runner.routed_experts = SimpleNamespace(forward_impl=MagicMock(side_effect=routed_forward))
+
+    monkeypatch.setattr(AscendMoERunner, "is_internal_router", property(lambda _: False))
+    monkeypatch.setattr(fused_moe_module.torch.npu, "current_stream", lambda: stream_state["current"])
+    monkeypatch.setattr(shared_experts_module.torch.npu, "current_stream", lambda: stream_state["current"])
+    monkeypatch.setattr(shared_experts_module, "shared_experts_calculation_stream", lambda: aux_stream)
+    monkeypatch.setattr(shared_experts_module, "npu_stream_switch", switch_stream)
+    monkeypatch.setattr(shared_experts_module, "has_lora", lambda _: False)
+    monkeypatch.setattr(
+        fused_moe_module,
+        "_EXTRA_CTX",
+        SimpleNamespace(moe_comm_type=MoECommType.FUSED_MC2),
+    )
+    monkeypatch.setattr(
+        "vllm_ascend.ops.fused_moe.moe_mlp.get_ascend_config",
+        lambda: SimpleNamespace(multistream_overlap_shared_expert=True),
+    )
+
+    actual_shared, actual_routed = runner._forward_impl(
+        hidden_states,
+        torch.randn(2, 3),
+        shared_experts_input=None,
+    )
+
+    expected_shared = rs_out if mode is SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL else down_out
+    assert actual_shared is expected_shared
+    assert actual_routed is routed_out
+    expected_events = [
+        ("shared_gate_up", "aux"),
+        ("routed_fused_mc2", "main"),
+        ("main_wait_aux_stream", "main"),
+        ("shared_act", "main"),
+        ("shared_down_proj_allreduce", "main"),
+    ]
+    if mode is SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL:
+        expected_events = [
+            ("shared_fg_all_gather", "main"),
+            *expected_events,
+            ("shared_fg_reduce_scatter", "main"),
+        ]
+    assert events == expected_events
+    main_stream.wait_stream.assert_called_once_with(aux_stream)
+
+
+def test_shared_forward_without_stage_events_joins_aux_when_down_reduces_results(monkeypatch):
+    events: list[tuple[str, str]] = []
+    main_stream = MagicMock()
+    aux_stream = MagicMock()
+    stream_state = {"current": main_stream}
+
+    @contextmanager
+    def switch_stream(stream, enabled=True):
+        prev = stream_state["current"]
+        if enabled:
+            stream_state["current"] = stream
+        try:
+            yield
+        finally:
+            stream_state["current"] = prev
+
+    def wait_stream(stream) -> None:
+        assert stream_state["current"] is main_stream
+        assert stream is aux_stream
+        events.append(("main_wait_aux_stream", "main"))
+
+    main_stream.wait_stream.side_effect = wait_stream
+
+    shared = _make_shared_executor(
+        multistream_overlap=True,
+        mode=SharedExpertParallelMode.TENSOR_PARALLEL,
+        down_reduce_results=True,
+        tp_world_size=4,
+    )
+    shared.quant_type = QuantType.NONE
+    shared.lora_context = None
+    shared.situ_activation = None
+
+    hidden_states = torch.randn(2, 4)
+    gate_up_out = torch.randn(2, 8)
+    act_out = torch.randn(2, 4)
+    down_out = torch.randn(2, 4)
+
+    def gate_up_proj(x):
+        assert stream_state["current"] is aux_stream
+        events.append(("shared_gate_up", "aux"))
+        return gate_up_out, None
+
+    def act_fn(x):
+        assert stream_state["current"] is main_stream
+        events.append(("shared_act", "main"))
+        return act_out
+
+    def down_proj_fn(x):
+        assert stream_state["current"] is main_stream
+        events.append(("shared_down_proj_allreduce", "main"))
+        return down_out, None
+
+    down_proj = MagicMock(side_effect=down_proj_fn)
+    down_proj.reduce_results = True
+    down_proj.quant_method = None
+    shared.layer = SimpleNamespace(
+        gate_up_proj=gate_up_proj,
+        act_fn=act_fn,
+        down_proj=down_proj,
+        expert_gate=None,
+    )
+
+    monkeypatch.setattr(shared_experts_module.torch.npu, "current_stream", lambda: stream_state["current"])
+    monkeypatch.setattr(shared_experts_module, "shared_experts_calculation_stream", lambda: aux_stream)
+    monkeypatch.setattr(shared_experts_module, "npu_stream_switch", switch_stream)
+    monkeypatch.setattr(shared_experts_module, "has_lora", lambda _: False)
+
+    out = shared.forward(
+        PreparedSharedExpertInput(hidden_states),
+        RoutedMoEMilestones(shared_input_ready=MagicMock(), router_output_ready=MagicMock()),
+    )
+
+    assert out is down_out
+    assert events == [
+        ("shared_gate_up", "aux"),
+        ("main_wait_aux_stream", "main"),
+        ("shared_act", "main"),
+        ("shared_down_proj_allreduce", "main"),
+    ]
+    main_stream.wait_stream.assert_called_once_with(aux_stream)
+
+
+def test_shared_forward_without_stage_events_preserves_deferred_aux_reduce_scatter(monkeypatch):
+    events: list[tuple[str, str]] = []
+    main_stream = MagicMock()
+    aux_stream = MagicMock()
+    stream_state = {"current": main_stream}
+
+    def current_stream_name() -> str:
+        return "main" if stream_state["current"] is main_stream else "aux"
+
+    @contextmanager
+    def switch_stream(stream, enabled=True):
+        prev = stream_state["current"]
+        if enabled:
+            stream_state["current"] = stream
+        try:
+            yield
+        finally:
+            stream_state["current"] = prev
+
+    shared = _make_shared_executor(
+        multistream_overlap=True,
+        mode=SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY,
+        down_reduce_results=False,
+        tp_world_size=4,
+    )
+    shared.quant_type = QuantType.NONE
+    shared.lora_context = None
+    shared.situ_activation = None
+
+    hidden_states = torch.randn(4, 4)
+    gate_up_out = torch.randn(4, 8)
+    act_out = torch.randn(4, 4)
+    down_out = torch.randn(4, 4)
+    rs_out = torch.randn(1, 4)
+    routed_finalize_done = object()
+
+    def gate_up_proj(x):
+        events.append(("shared_gate_up", current_stream_name()))
+        return gate_up_out, None
+
+    def act_fn(x):
+        events.append(("shared_act", current_stream_name()))
+        return act_out
+
+    def down_proj_fn(x):
+        events.append(("shared_down_proj", current_stream_name()))
+        return down_out, None
+
+    def pad_and_rs(x):
+        events.append(("shared_reduce_scatter", current_stream_name()))
+        return rs_out
+
+    def aux_wait_event(evt):
+        if evt is routed_finalize_done:
+            events.append(("wait_routed_finalize_done", current_stream_name()))
+
+    aux_stream.wait_event.side_effect = aux_wait_event
+    down_proj = MagicMock(side_effect=down_proj_fn)
+    down_proj.reduce_results = False
+    down_proj.quant_method = None
+    shared.layer = SimpleNamespace(
+        gate_up_proj=gate_up_proj,
+        act_fn=act_fn,
+        down_proj=down_proj,
+        expert_gate=None,
+    )
+    shared._pad_and_reduce_scatter = pad_and_rs
+
+    monkeypatch.setattr(shared_experts_module.torch.npu, "current_stream", lambda: stream_state["current"])
+    monkeypatch.setattr(shared_experts_module, "shared_experts_calculation_stream", lambda: aux_stream)
+    monkeypatch.setattr(shared_experts_module, "npu_stream_switch", switch_stream)
+    monkeypatch.setattr(shared_experts_module, "has_lora", lambda _: False)
+    monkeypatch.setattr(shared_experts_module, "_EXTRA_CTX", SimpleNamespace(num_tokens=4))
+
+    out = shared.forward(
+        PreparedSharedExpertInput(hidden_states, is_gathered=True),
+        RoutedMoEMilestones(
+            shared_input_ready=MagicMock(),
+            router_output_ready=MagicMock(),
+            routed_finalize_done=routed_finalize_done,
+        ),
+        defer_output_wait=True,
+    )
+
+    assert out is rs_out
+    assert events == [
+        ("shared_gate_up", "aux"),
+        ("shared_act", "aux"),
+        ("shared_down_proj", "aux"),
+        ("wait_routed_finalize_done", "aux"),
+        ("shared_reduce_scatter", "aux"),
+    ]
+    main_stream.wait_stream.assert_not_called()
