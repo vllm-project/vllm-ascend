@@ -245,9 +245,8 @@ def test_fused_prepare_upstream_abi_materializes_qkv_and_gate(monkeypatch, pcp) 
     projected_v = projected_k + 10
     projected_gate = projected_q + 20
 
-    def project_into_gate(qkv, positions, *, gate_out):
-        gate_out.copy_(projected_gate.view_as(gate_out))
-        return projected_q, projected_k, projected_v, gate_out
+    def project_into_gate(qkv, positions):
+        return projected_q, projected_k, projected_v, projected_gate
 
     layer._project_qkv_gate = Mock(side_effect=project_into_gate)
 
@@ -268,7 +267,7 @@ def test_fused_prepare_upstream_abi_materializes_qkv_and_gate(monkeypatch, pcp) 
         gate=gate,
     )
 
-    layer._project_qkv_gate.assert_called_once_with(qkv, positions, gate_out=gate)
+    layer._project_qkv_gate.assert_called_once_with(qkv, positions)
     torch.testing.assert_close(gate, projected_gate.view_as(gate))
     layer.impl.do_kv_cache_update.assert_called_once()
     update_args = layer.impl.do_kv_cache_update.call_args.args

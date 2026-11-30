@@ -109,9 +109,12 @@ def test_overlap_submits_both_branches_before_cache_transaction(monkeypatch, sta
     def transaction(*args, **kwargs):
         order.append("cache_transaction")
         assert kwargs["index_query"] is query and kwargs["index_key"] is key
+        assert kwargs["gate"] is gate
+        return gate
 
+    layer._qsa_dualstream_enabled = True
     layer._run_qsa = transaction
-    layer._forward_dualstream_with_output(Tensor(), Tensor(), Tensor(), gate)
+    assert layer._forward_dualstream_with_gate(Tensor(), Tensor(), Tensor()) is gate
     assert order[:2] == ["rotary", "rotary"]
     assert order.index("wait_aux_main") < order.index("index_project")
     assert order.index("main_project") < order.index("wait_main_aux") < order.index("cache_transaction")
@@ -184,8 +187,10 @@ def test_eager_fallback_does_not_fork_or_change_packed_projection(monkeypatch, m
     layer.qkv_proj = Mock(return_value=(packed, None))
     layer._run_qsa = Mock()
     h, p, out, gate = torch.zeros(2, 8), torch.arange(2), torch.zeros(2, 2, 4), torch.ones(2, 2, 4)
-    layer._forward_dualstream_with_output(h, p, out, gate)
+    layer._qsa_dualstream_enabled = True
+    layer._run_qsa.return_value = gate
+    assert layer._forward_dualstream_with_gate(h, p, out) is gate
     layer.qkv_proj.assert_called_once_with(h)
     assert layer._run_qsa.call_args.kwargs["qkv"] is packed
-    assert layer._run_qsa.call_args.kwargs["gate"] is gate
+    assert "gate" not in layer._run_qsa.call_args.kwargs
     assert layer._prepare_shared_qsa_input.call_count == (0 if mtp else 1)

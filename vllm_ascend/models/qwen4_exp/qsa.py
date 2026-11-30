@@ -1064,64 +1064,17 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             return 0
         return cast(QSAIndexerMetadataProtocol, metadata[self.layer_name]).num_actual_tokens
 
-    def forward(
-        self,
-        positions: torch.Tensor,
-        hidden_states: torch.Tensor,
-    ) -> torch.Tensor:
-        """Run fused QSA preparation and apply its output gate in one kernel."""
+    def forward(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
         if not self.use_fused_qsa_prepare:
             return super().forward(positions, hidden_states)
-        if getattr(self, "_qsa_dualstream_enabled", False) and hidden_states.dtype == torch.bfloat16:
-            num_tokens = hidden_states.shape[0]
-            attn_output = hidden_states.new_empty(num_tokens, self.num_heads, self.head_dim)
-            gate = torch.empty_like(attn_output)
-            arguments = (
-                hidden_states,
-                positions,
-                attn_output,
-                gate,
-                upstream_qsa._encode_layer_name(self.layer_name),
-            )
-            if current_platform.opaque_attention_op():
-                torch.ops.vllm.qwen4_exp_ascend_qsa_dualstream_with_output(*arguments)
-            else:
-                qwen4_exp_ascend_qsa_dualstream_with_output(*arguments)
-            flat_output = attn_output.view(num_tokens, -1)
-            torch.ops.vllm.qwen4_exp_ascend_qsa_sigmoid_mul_(
-                flat_output, gate.view(num_tokens, -1), self._num_actual_tokens()
-            )
-            output, _ = self.o_proj(flat_output)
-            return output
-        qkv, _ = self.qkv_proj(hidden_states)
         num_tokens = hidden_states.shape[0]
-        encoded_layer_name = upstream_qsa._encode_layer_name(self.layer_name)
-        attn_output = qkv.new_empty(num_tokens, self.num_heads, self.head_dim)
-        gate = torch.empty_like(attn_output)
+        attn_output = hidden_states.new_empty(num_tokens, self.num_heads, self.head_dim)
+        arguments = (hidden_states, positions, attn_output, upstream_qsa._encode_layer_name(self.layer_name))
         if current_platform.opaque_attention_op():
-            torch.ops.vllm.qwen4_exp_qsa_prepare_with_output(
-                hidden_states,
-                positions,
-                qkv,
-                attn_output,
-                gate,
-                encoded_layer_name,
-            )
+            torch.ops.vllm.qwen4_exp_ascend_qsa_gated_with_output(*arguments)
         else:
-            upstream_qsa.qwen4_exp_qsa_prepare_with_output(
-                hidden_states,
-                positions,
-                qkv,
-                attn_output,
-                gate,
-                encoded_layer_name,
-            )
-        flat_output = attn_output.view(num_tokens, -1)
-        torch.ops.vllm.qwen4_exp_ascend_qsa_sigmoid_mul_(
-            flat_output,
-            gate.view(num_tokens, -1),
-            self._num_actual_tokens(),
-        )
+            qwen4_exp_ascend_qsa_gated_with_output(*arguments)
+        flat_output = attn_output.flatten(start_dim=1)
         output, _ = self.o_proj(flat_output)
         return output
 
@@ -1134,29 +1087,29 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             return None
         return raw
 
-    def _forward_dualstream_with_output(
+    def _forward_dualstream_with_gate(
         self,
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
         output: torch.Tensor,
-        gate: torch.Tensor,
-    ) -> None:
+    ) -> torch.Tensor:
         """Overlap read-only Indexer preparation with main QKV preparation.
 
         Cache restores/updates stay in the existing main-stream transaction.
         All per-call tensors and the join event remain local to this opaque op;
         no pending projection is stored on the shared layer object.
         """
+        if not getattr(self, "_qsa_dualstream_enabled", False):
+            qkv, _ = self.qkv_proj(hidden_states)
+            return self._run_qsa(hidden_states, positions, None, None, None, output, qkv=qkv)
         capturing = torch.npu.is_current_stream_capturing()
         if not capturing and self.layer_name.startswith("mtp."):
             qkv, _ = self.qkv_proj(hidden_states)
-            self._run_qsa(hidden_states, positions, None, None, None, output, qkv=qkv, gate=gate)
-            return
+            return self._run_qsa(hidden_states, positions, None, None, None, output, qkv=qkv)
         metadata = self._indexer_overlap_metadata()
         if metadata is None:
             qkv, _ = self.qkv_proj(hidden_states)
-            self._run_qsa(hidden_states, positions, None, None, None, output, qkv=qkv, gate=gate)
-            return
+            return self._run_qsa(hidden_states, positions, None, None, None, output, qkv=qkv)
 
         # Initialize any lazy rotary-cache conversion before forking streams.
         # It may enqueue a copy, and the auxiliary stream must observe it.
@@ -1168,10 +1121,9 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             # Reuse row-local quantization while keeping this path on main.
             if prepared is None:
                 qkv, _ = self.qkv_proj(hidden_states)
-                self._run_qsa(hidden_states, positions, None, None, None, output, qkv=qkv, gate=gate)
-                return
+                return self._run_qsa(hidden_states, positions, None, None, None, output, qkv=qkv)
             qkv, _ = self.qkv_proj(prepared)
-            query, key, value, projected_gate = self._project_qkv_gate(qkv, positions, gate_out=gate)
+            query, key, value, projected_gate = self._project_qkv_gate(qkv, positions, gate_out=None)
             if projected_gate is None:
                 raise RuntimeError("QSA preparation requires an output gate")
             index_query, index_key = self.indexer.project_qk(
@@ -1183,17 +1135,17 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                     prepared.output_dtype,
                 ),
             )
-            self._run_qsa(
+            return self._run_qsa(
                 hidden_states,
                 positions,
                 query.view(-1, self.num_heads, self.head_dim),
                 key.view(-1, self.num_kv_heads, self.head_dim),
                 value.view(-1, self.num_kv_heads, self.head_dim),
                 output,
+                gate=projected_gate,
                 index_query=index_query,
                 index_key=index_key,
             )
-            return
         main_stream = torch.npu.current_stream()
         aux_stream = attention_calculation_stream()
         hidden_ready = main_stream.record_event()
@@ -1223,19 +1175,20 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         index_query.record_stream(main_stream)
         index_key.record_stream(main_stream)
 
-        query, key, value, projected_gate = self._project_qkv_gate(qkv, positions, gate_out=gate)
+        query, key, value, projected_gate = self._project_qkv_gate(qkv, positions, gate_out=None)
         if projected_gate is None:
             raise RuntimeError("QSA overlap requires an output gate")
         # This is a device-side dependency, not a host synchronize. Submit the
         # main projection/Norm/RoPE before joining the auxiliary projection.
         main_stream.wait_event(index_ready)
-        self._run_qsa(
+        return self._run_qsa(
             hidden_states,
             positions,
             query.view(-1, self.num_heads, self.head_dim),
             key.view(-1, self.num_kv_heads, self.head_dim),
             value.view(-1, self.num_kv_heads, self.head_dim),
             output,
+            gate=projected_gate,
             index_query=index_query,
             index_key=index_key,
         )
@@ -1354,7 +1307,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         gate: torch.Tensor | None = None,
         index_query: torch.Tensor | None = None,
         index_key: torch.Tensor | None = None,
-    ) -> None:
+    ) -> torch.Tensor:
         metadata = get_forward_context().attn_metadata
         if isinstance(metadata, list):
             metadata = metadata[0]
@@ -1362,7 +1315,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             output.zero_()
             if gate is not None:
                 gate.zero_()
-            return
+            return gate if gate is not None else torch.zeros_like(output)
         main_metadata = metadata[self.layer_name]
         if not _qsa_cache_is_bound(self.kv_cache):
             raise RuntimeError("QSA main K/V cache is not bound")
@@ -1379,11 +1332,15 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         # Q/K/V preparation and indexer paths, so materialize the same outputs
         # here before entering the existing cache/update transaction.
         if qkv is not None:
-            q, k, v, projected_gate = self._project_qkv_gate(qkv, positions, gate_out=gate)
+            q, k, v, projected_gate = self._project_qkv_gate(qkv, positions)
             query = q.view(-1, self.num_heads, self.head_dim)
             key = k.view(-1, self.num_kv_heads, self.head_dim)
             value = v.view(-1, self.num_kv_heads, self.head_dim)
-            if gate is None or projected_gate is None:
+            if gate is not None and projected_gate is not None:
+                gate.copy_(projected_gate.view_as(gate))
+                projected_gate = gate
+            gate = projected_gate
+            if projected_gate is None:
                 raise RuntimeError("Fused QSA preparation requires an output gate")
 
         if query is None or key is None or value is None:
@@ -1448,26 +1405,35 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             )
         maybe_save_kv_layer_to_connector(self.layer_name, list(self.kv_cache))
 
-
-def qwen4_exp_ascend_qsa_dualstream_with_output(
-    hidden_states: torch.Tensor,
-    positions: torch.Tensor,
-    output: torch.Tensor,
-    gate: torch.Tensor,
-    layer_name: LayerNameType,
-) -> None:
-    """Keep multi-stream QSA preparation inside an Ascend-owned op."""
-    layer = get_forward_context().no_compile_layers[_resolve_layer_name(layer_name)]
-    if not isinstance(layer, AscendQwen4ExpQSAAttention):
-        raise TypeError("QSA overlap requires an Ascend QSA owner")
-    layer._forward_dualstream_with_output(hidden_states, positions, output, gate)
-
-
-direct_register_custom_op(
-    op_name="qwen4_exp_ascend_qsa_dualstream_with_output",
-    op_func=qwen4_exp_ascend_qsa_dualstream_with_output,
-    mutates_args=["output", "gate"],
-)
+        return gate
 
 
 __all__ = ["AscendQSAIndexer", "AscendQwen4ExpQSAAttention"]
+
+
+def qwen4_exp_ascend_qsa_gated_with_output(
+    hidden_states: torch.Tensor, positions: torch.Tensor, output: torch.Tensor, layer_name: LayerNameType
+) -> None:
+    layer = get_forward_context().no_compile_layers[_resolve_layer_name(layer_name)]
+    gate = layer._forward_dualstream_with_gate(hidden_states, positions, output)
+    if gate is None:
+        raise RuntimeError("QSA transaction did not produce its output gate")
+    rows = hidden_states.shape[0]
+    width = output.shape[1] * output.shape[2]
+    torch.ops.vllm.qwen4_exp_ascend_qsa_sigmoid_mul_(
+        output.view(rows, width), gate.view(rows, width), layer._num_actual_tokens()
+    )
+
+
+def qwen4_exp_ascend_qsa_gated_with_output_fake(
+    hidden_states: torch.Tensor, positions: torch.Tensor, output: torch.Tensor, layer_name: LayerNameType
+) -> None:
+    return None
+
+
+direct_register_custom_op(
+    op_name="qwen4_exp_ascend_qsa_gated_with_output",
+    op_func=qwen4_exp_ascend_qsa_gated_with_output,
+    fake_impl=qwen4_exp_ascend_qsa_gated_with_output_fake,
+    mutates_args=["output"],
+)
