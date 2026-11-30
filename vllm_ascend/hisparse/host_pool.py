@@ -17,10 +17,14 @@ from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from functools import wraps
+from pathlib import Path
+from tempfile import gettempdir
 from threading import Lock
 from typing import TYPE_CHECKING
 
 import torch
+from filelock import FileLock
+from torch.distributed.constants import default_pg_timeout
 from vllm.triton_utils import triton
 
 if TYPE_CHECKING:
@@ -59,23 +63,41 @@ def validate_hisparse_pd_order(vllm_config) -> None:
                 raise ValueError("Ascend HiSparseConnector must precede MooncakeConnectorV2 in MultiConnector")
 
 
+def _host_pool_creation_lock(group) -> FileLock:
+    # All workers sharing this local filesystem must use the same lock file.
+    # Bound the leader's wait so followers have time to receive a lock error.
+    group_timeout = getattr(group, "cpu_timeout", None) or default_pg_timeout
+    return FileLock(
+        Path(gettempdir()) / "vllm-ascend-hisparse-host-pool.lock",
+        timeout=group_timeout.total_seconds() / 2,
+        mode=0o666,
+    )
+
+
 class MemFabricSharedHostRegion:
     """One Offload SHARED contribution, exposed through Core's region contract."""
 
     def __init__(self, tensor_sizes: list[int], *, group=None) -> None:
+        self._size = sum(tensor_sizes)
+        if self._size <= 0 or any(size <= 0 for size in tensor_sizes):
+            raise ValueError("Shared HiSparse Host tensors must be nonempty")
+        with ExitStack() as stack:
+            self._initialize(group, stack)
+
+    def _initialize(self, group, stack: ExitStack) -> None:
         from memfabric_hybrid import offload
         from vllm.utils.network_utils import get_open_port
         from vllm.v1.hisparse.runtime import check_hisparse_host_memory
 
-        self._size = sum(tensor_sizes)
-        if self._size <= 0 or any(size <= 0 for size in tensor_sizes):
-            raise ValueError("Shared HiSparse Host tensors must be nonempty")
         rank = group.rank_in_group if group is not None else 0
         leader = rank == 0
         pool_size = triton.cdiv(self._size, 1024**3) * 1024**3
         port = error = None
         if leader:
             try:
+                # Followers contribute no physical memory, but must enter the SDK and
+                # group collectives while their leader holds the lock.
+                stack.enter_context(_host_pool_creation_lock(group))
                 # Offload commits the physical pool in initialize(), before empty().
                 check_hisparse_host_memory(pool_size)
                 port = get_open_port()

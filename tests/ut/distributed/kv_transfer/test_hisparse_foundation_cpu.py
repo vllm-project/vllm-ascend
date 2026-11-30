@@ -4,10 +4,13 @@
 
 import math
 import mmap
+import subprocess
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import replace
+from datetime import timedelta
 from types import SimpleNamespace as NS
 
 import pytest
@@ -187,7 +190,7 @@ def test_failed_unregister_retains_host_owner_for_safe_retry(monkeypatch):
 
 
 @pytest.fixture
-def shared_offload_sdk(monkeypatch):
+def shared_offload_sdk(monkeypatch, tmp_path):
     import sys
 
     from vllm.v1.hisparse import runtime
@@ -229,7 +232,90 @@ def shared_offload_sdk(monkeypatch):
     monkeypatch.setattr(runtime, "check_hisparse_host_memory", lambda size: None)
     monkeypatch.setattr(torch, "npu", NS(current_device=lambda: group.rank_in_group), raising=False)
     monkeypatch.setattr(host_pool, "_shared_owners", [])
+    monkeypatch.setattr(host_pool, "gettempdir", lambda: str(tmp_path))
     return sdk, group, configs, allocations, dva_queries
+
+
+def test_host_creation_lock_excludes_other_processes(monkeypatch, tmp_path):
+    monkeypatch.setattr(host_pool, "gettempdir", lambda: str(tmp_path))
+    lock = host_pool._host_pool_creation_lock(NS(cpu_timeout=timedelta(seconds=10)))
+    assert lock.timeout == 5
+    probe = (
+        "from filelock import FileLock, Timeout; import sys\n"
+        "try:\n"
+        "    with FileLock(sys.argv[1], timeout=0): pass\n"
+        "except Timeout:\n"
+        "    sys.exit(1)\n"
+    )
+    with lock:
+        blocked = subprocess.run([sys.executable, "-c", probe, lock.lock_file], timeout=10, check=False)
+        assert blocked.returncode == 1
+    released = subprocess.run([sys.executable, "-c", probe, lock.lock_file], timeout=10, check=False)
+    assert released.returncode == 0
+    crash = "import os, sys; from filelock import FileLock; lock = FileLock(sys.argv[1]); lock.acquire(); os._exit(0)"
+    subprocess.run([sys.executable, "-c", crash, lock.lock_file], timeout=10, check=True)
+    lock.acquire(timeout=0)
+    lock.release()
+
+
+def test_shared_offload_only_leader_takes_lock(shared_offload_sdk, monkeypatch):
+    sdk, group, _, _, _ = shared_offload_sdk
+    entered, exited = [], []
+    original_init = sdk.initialize
+
+    @contextmanager
+    def lock(_group):
+        entered.append(group.rank_in_group)
+        try:
+            yield
+        finally:
+            exited.append(group.rank_in_group)
+
+    def initialize(config):
+        assert (entered != exited) == (config.rank_id == 0)
+        return original_init(config)
+
+    monkeypatch.setattr(host_pool, "_host_pool_creation_lock", lock)
+    sdk.initialize = initialize
+    for rank in (0, 1):
+        group.rank_in_group = rank
+        host_pool.MemFabricSharedHostRegion([32], group=group)
+
+    assert entered == exited == [0]
+
+
+def test_shared_offload_lock_failure_reaches_followers(shared_offload_sdk, monkeypatch):
+    _, group, configs, allocations, _ = shared_offload_sdk
+
+    def lock(_group):
+        raise TimeoutError("Host pool creation lock timeout")
+
+    monkeypatch.setattr(host_pool, "_host_pool_creation_lock", lock)
+    for rank in (0, 1):
+        group.rank_in_group = rank
+        with pytest.raises(RuntimeError, match="Host pool creation lock timeout"):
+            host_pool.MemFabricSharedHostRegion([32], group=group)
+    assert configs == allocations == []
+
+
+@pytest.mark.parametrize("stage", ["initialize", "bind"])
+def test_shared_offload_releases_lock_after_failure(shared_offload_sdk, stage):
+    sdk, group, _, _, _ = shared_offload_sdk
+    if stage == "initialize":
+        sdk.initialize = lambda _config: 1
+        message = "initialization failed"
+    else:
+
+        def fail(*args, **kwargs):
+            raise RuntimeError("allocation failed")
+
+        sdk.empty = fail
+        message = "allocation failed"
+    with pytest.raises(RuntimeError, match=message):
+        host_pool.MemFabricSharedHostRegion([32], group=group)
+    lock = host_pool._host_pool_creation_lock(group)
+    lock.acquire(timeout=0)
+    lock.release()
 
 
 def test_single_rank_memfabric_offload_uses_shared_scene(shared_offload_sdk):
