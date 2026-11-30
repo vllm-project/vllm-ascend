@@ -2081,6 +2081,15 @@ class TestMooncakeLocalSegResolution(unittest.TestCase):
         backend = self._run_setup(self._make_config(), fake_store)
         self.assertEqual(backend.local_seg, "10.0.0.1:12345")
 
+    def test_registered_hostname_preserves_host_and_port_forms(self):
+        for hostname in ("worker.local:1", "10.0.0.1:65535", "[2001:db8::1]:12345", "2001:db8::1:12345"):
+            with self.subTest(hostname=hostname):
+                fake_store = MagicMock()
+                fake_store.setup.return_value = 0
+                fake_store.get_hostname.return_value = hostname
+                backend = self._run_setup(self._make_config(), fake_store)
+                self.assertEqual(backend.local_seg, hostname)
+
     def test_dict_setup_path_uses_store_get_hostname_and_feeds_replicate_config(self):
         fake_store = MagicMock()
         fake_store.setup.return_value = 0
@@ -2127,7 +2136,23 @@ class TestMooncakeLocalSegResolution(unittest.TestCase):
         mock_logger.warning.assert_called()
 
     def test_invalid_get_hostname_values_fall_back_with_warning(self):
-        for bad_value in ("", "   ", "10.0.0.1", None, 12345):
+        for bad_value in (
+            "",
+            "   ",
+            "10.0.0.1",
+            None,
+            12345,
+            ":12345",
+            "10.0.0.1:",
+            ":",
+            "10.0.0.1:not-a-port",
+            "10.0.0.1:0",
+            "10.0.0.1:-1",
+            "10.0.0.1:65536",
+            "10.0.0.1: 12345",
+            "bad host:12345",
+            "host:１２３",
+        ):
             with self.subTest(bad_value=bad_value):
                 fake_store = MagicMock()
                 fake_store.setup.return_value = 0

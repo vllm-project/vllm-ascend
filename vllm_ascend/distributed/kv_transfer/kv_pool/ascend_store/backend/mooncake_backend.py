@@ -537,7 +537,16 @@ class MooncakeBackend(Backend):
             return
         if isinstance(resolved, str):
             resolved = resolved.strip()
-            if resolved and ":" in resolved:
+            host, separator, port = resolved.rpartition(":")
+            if (
+                host
+                and separator
+                and not any(char.isspace() for char in host)
+                and port.isascii()
+                and port.isdecimal()
+                and len(port) <= 5
+                and 0 < int(port) <= 65535
+            ):
                 if resolved != self.local_seg:
                     logger.info(
                         "Updated Mooncake local_seg from %r to registered hostname %r.",
