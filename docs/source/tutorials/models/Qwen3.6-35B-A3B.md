@@ -313,6 +313,222 @@ curl -fsS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/health
 
 For other deployments, use their configured API port. The Atlas 300I Duo example listens on `127.0.0.1:8080`, so run its check on the serving node or container. A healthy service returns HTTP `200`. If the check fails, inspect the startup log for errors and wait for initialization to finish. After the health check passes, use [Section 6](#6-functional-verification) to verify that the model generates a response.
 
+### 5.2 Prefill-Decode Disaggregation (950DT Products)
+
+This example deploys one Prefill (P) and one Decode (D) service on two NPUs of a single 950DT host. Each service uses one NPU with TP=1 and DP=1: physical device 0 runs P and device 1 runs D. P processes the prompt and produces the KV cache; D retrieves it through `MooncakeConnectorV2` and generates the output. Clients send requests through the standard Pull proxy.
+
+| Service | Physical NPU | TP | DP | HTTP port | Mooncake port |
+| ------- | ------------ | -- | -- | --------- | ------------- |
+| Prefill | 0 | 1 | 1 | 30060 | 55440 |
+| Decode | 1 | 1 | 1 | 30050 | 56460 |
+
+The `MooncakeConnectorV2` configuration below uses `ascend_local_comm_res_path=/etc/hixlep`. Follow the [950PR&950DT communication configuration guide](https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/tutorials/features/pd_disaggregation_mooncake_multi_node.md#950pr950dt-products-communication-configuration) to prepare HIXL endpoint files for physical devices 0 and 1, and mount the directory into the container at `/etc/hixlep`. Use the same vLLM-Ascend version on both sides and keep their KV transfer topology settings consistent.
+
+Start a 950DT container that can access devices 0 and 1, using the container setup in [Section 4.1](#41-docker-image-installation). Run P and D in separate terminals inside the container. Both services use the same service NIC, service IP, and local model path; their HTTP and Mooncake ports differ, and their NPU assignments must not overlap. Set `nic_name`, `local_ip`, and `MODEL_PATH` to values for the host. The scripts use Model Runner V2.
+
+#### 5.2.1 Prefill Service
+
+Create `run_p.sh` on the 950DT host. This service uses device 0, TP=1, DP=1, and HTTP port `30060`.
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+nic_name="<SERVICE_NIC>"
+local_ip="<LOCAL_SERVICE_IP>"
+MODEL_PATH="<LOCAL_MODEL_PATH>"
+
+export ASCEND_RT_VISIBLE_DEVICES=0
+export VLLM_USE_V2_MODEL_RUNNER=1
+export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export OMP_PROC_BIND=false
+export OMP_NUM_THREADS=1
+export OPENBLAS_NUM_THREADS=1
+export TASK_QUEUE_ENABLE=1
+
+export IP_ADDRESS="$local_ip"
+export NETWORK_CARD_NAME="$nic_name"
+export HCCL_IF_IP="$local_ip"
+export GLOO_SOCKET_IFNAME="$nic_name"
+export TP_SOCKET_IFNAME="$nic_name"
+export HCCL_SOCKET_IFNAME="$nic_name"
+export HCCL_BUFFSIZE=1024
+export HCCL_EXEC_TIMEOUT=204
+export HCCL_CONNECT_TIMEOUT=120
+export VLLM_HOST_IP="$local_ip"
+export VLLM_KV_CACHE_LAYOUT=HND
+export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
+
+vllm serve "$MODEL_PATH" \
+  --host "$local_ip" \
+  --port 30060 \
+  --served-model-name qwen3.6 \
+  --trust-remote-code \
+  --quantization ascend \
+  --safetensors-load-strategy lazy \
+  --tensor-parallel-size 1 \
+  --data-parallel-size 1 \
+  --data-parallel-size-local 1 \
+  --max-model-len 135168 \
+  --max-num-seqs 128 \
+  --max-num-batched-tokens 65535 \
+  --gpu-memory-utilization 0.90 \
+  --seed 1024 \
+  --enable-prefix-caching \
+  --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
+  --compilation-config '{"cudagraph_mode":"PIECEWISE"}' \
+  --additional-config '{
+    "enable_cpu_binding": true,
+    "ascend_compilation_config": {
+      "enable_npugraph_ex": false,
+      "enable_static_kernel": false,
+      "enable_super_kernel": false
+    }
+  }' \
+  --kv-transfer-config '{
+    "kv_connector": "MooncakeConnectorV2",
+    "kv_buffer_device": "npu",
+    "kv_role": "kv_producer",
+    "kv_port": "55440",
+    "engine_id": "4",
+    "kv_connector_extra_config": {
+      "ascend_local_comm_res_path": "/etc/hixlep",
+      "prefill": {"dp_size": 1, "tp_size": 1},
+      "decode": {"dp_size": 1, "tp_size": 1}
+    }
+  }'
+```
+
+Run the script in the first terminal:
+
+```bash
+bash run_p.sh
+```
+
+If P does not become ready, check the visible NPU, the NIC and `local_ip` mapping, HTTP port `30060`, Mooncake port `55440`, and the `/etc/hixlep` resources.
+
+#### 5.2.2 Decode Service
+
+Create `run_d.sh` on the same 950DT host. Set the same NIC, IP, and model path as P. D uses device 1, TP=1, DP=1, and HTTP port `30050`. It is a separate service instance, so no cross-node DP rank or DP RPC port is needed.
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+nic_name="<SERVICE_NIC>"
+local_ip="<LOCAL_SERVICE_IP>"
+MODEL_PATH="<LOCAL_MODEL_PATH>"
+
+export ASCEND_RT_VISIBLE_DEVICES=1
+export VLLM_USE_V2_MODEL_RUNNER=1
+export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export OMP_PROC_BIND=false
+export OMP_NUM_THREADS=1
+export OPENBLAS_NUM_THREADS=1
+export TASK_QUEUE_ENABLE=1
+
+export IP_ADDRESS="$local_ip"
+export NETWORK_CARD_NAME="$nic_name"
+export HCCL_IF_IP="$local_ip"
+export GLOO_SOCKET_IFNAME="$nic_name"
+export TP_SOCKET_IFNAME="$nic_name"
+export HCCL_SOCKET_IFNAME="$nic_name"
+export HCCL_BUFFSIZE=1024
+export HCCL_EXEC_TIMEOUT=204
+export HCCL_CONNECT_TIMEOUT=120
+export VLLM_HOST_IP="$local_ip"
+export VLLM_KV_CACHE_LAYOUT=HND
+export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
+
+vllm serve "$MODEL_PATH" \
+  --host "$local_ip" \
+  --port 30050 \
+  --served-model-name qwen3.6 \
+  --trust-remote-code \
+  --quantization ascend \
+  --safetensors-load-strategy lazy \
+  --tensor-parallel-size 1 \
+  --data-parallel-size 1 \
+  --data-parallel-size-local 1 \
+  --max-model-len 135168 \
+  --max-num-seqs 128 \
+  --max-num-batched-tokens 300 \
+  --gpu-memory-utilization 0.90 \
+  --seed 1024 \
+  --enable-prefix-caching \
+  --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
+  --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+  --additional-config '{
+    "enable_cpu_binding": true,
+    "ascend_compilation_config": {
+      "enable_npugraph_ex": true,
+      "enable_static_kernel": false,
+      "enable_super_kernel": false
+    }
+  }' \
+  --kv-transfer-config '{
+    "kv_connector": "MooncakeConnectorV2",
+    "kv_buffer_device": "npu",
+    "kv_role": "kv_consumer",
+    "kv_port": "56460",
+    "engine_id": "6",
+    "kv_connector_extra_config": {
+      "ascend_local_comm_res_path": "/etc/hixlep",
+      "prefill": {"dp_size": 1, "tp_size": 1},
+      "decode": {"dp_size": 1, "tp_size": 1}
+    }
+  }'
+```
+
+Run the script in the second terminal:
+
+```bash
+bash run_d.sh
+```
+
+If D does not become ready, check the visible NPU, the NIC and `local_ip` mapping, HTTP port `30050`, Mooncake port `56460`, and the `/etc/hixlep` resources.
+
+#### 5.2.3 Proxy and Functional Verification
+
+After P and D are ready, run the standard Pull proxy for `MooncakeConnectorV2` on the same host. Use `load_balance_proxy_server_example.py` from `examples/disaggregated_prefill_v1/` in the matching vLLM-Ascend revision. Run the command from that directory. P, D, and the proxy share the service IP and use different HTTP ports:
+
+```bash
+LOCAL_SERVICE_IP="<LOCAL_SERVICE_IP>"
+
+python3 load_balance_proxy_server_example.py \
+  --prefiller-hosts "$LOCAL_SERVICE_IP" \
+  --prefiller-ports 30060 \
+  --decoder-hosts "$LOCAL_SERVICE_IP" \
+  --decoder-ports 30050 \
+  --host "$LOCAL_SERVICE_IP" \
+  --port 8000
+```
+
+Send client requests to `http://<LOCAL_SERVICE_IP>:8000`. The proxy backends use the P and D **HTTP ports**, not the Mooncake KV transfer ports.
+
+Check all three HTTP endpoints, then send a generation request through the proxy:
+
+```bash
+curl -f "http://<LOCAL_SERVICE_IP>:30060/health"
+curl -f "http://<LOCAL_SERVICE_IP>:30050/health"
+curl -f "http://<LOCAL_SERVICE_IP>:8000/healthcheck"
+
+curl "http://<LOCAL_SERVICE_IP>:8000/v1/completions" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"qwen3.6","prompt":"The future of AI is","max_tokens":50,"temperature":0}'
+```
+
+HTTP health checks confirm only that the processes are ready; they do not verify KV transfer. First check that a short, non-streaming request returns nonempty, coherent output. Then test repeated requests, concurrency, streaming, and an accuracy baseline. Inspect the P, D, and proxy logs for transfer errors and the responses for empty results or abnormal repetition.
+
+**Key settings in this example:**
+
+- Both services use `--served-model-name qwen3.6` and MTP with three speculative tokens.
+- P and D each use DP=1 and TP=1, so both `kv_connector_extra_config` blocks specify `prefill: DP1/TP1` and `decode: DP1/TP1`. P is the `kv_producer`; D is the `kv_consumer`.
+- P sets `--max-num-batched-tokens 65535` and D sets `300`. Both enable prefix caching. Tune batching against request lengths, concurrency, KV cache use, and TTFT/TPOT.
+- Both use Model Runner V2 and MTP. P uses `PIECEWISE` with `npugraph_ex` disabled; D uses `FULL_DECODE_ONLY` with `npugraph_ex` enabled.
+
 ## 6 Functional Verification
 
 After the server is started, send a request to verify basic model functionality.
