@@ -179,6 +179,20 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         self.group_size = vllm_config.quant_config.quant_description.get("group_size", 32)
         self.use_expert_weight_list = vllm_config.parallel_config.enable_eplb is True
 
+    def validate_weight_shapes(self, layer: torch.nn.Module, intermediate_size_per_partition: int) -> None:
+        activation = getattr(layer, "activation", MoEActivation.SILU)
+        if (
+            activation in (MoEActivation.SILU, "silu")
+            and self.group_size == 32
+            and intermediate_size_per_partition % 64
+        ):
+            raise ValueError(
+                "W4A8-MXFP4 routed SwiGLU requires the per-rank expert intermediate size "
+                f"to be divisible by 64, but got {intermediate_size_per_partition}. "
+                "Use expert parallelism (--enable-expert-parallel) or choose a tensor parallel size "
+                "that leaves an aligned routed expert shard."
+            )
+
     @staticmethod
     def get_weight(
         num_experts: int, intermediate_size_per_partition: int, hidden_sizes: int, params_dtype: torch.dtype
