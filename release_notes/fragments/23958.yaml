@@ -1,0 +1,6 @@
+pr: 23958
+entries:
+  - category: performance
+    text: >-
+      Qwen GDN models using Model Runner V2 with RecoverSSM and MTP can prepare
+      the next step's sequence lengths while recurrent state is being committed.
