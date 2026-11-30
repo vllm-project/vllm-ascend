@@ -927,8 +927,8 @@ def test_pcp_sharding_uses_cacheable_groups():
     roles = (KVCacheGroupRole.HISPARSE_SOURCE, KVCacheGroupRole.HISPARSE_INDEXER, KVCacheGroupRole.DEFAULT)
     worker.kv_cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(role=role) for role in roles])
     worker.cacheable_group_ids = [1, 0]
-    with patch.object(worker, "get_group_tp_size", side_effect=[1, 2]):
-        assert worker._hisparse_pcp_group_sharding() == (CacheGroupSharding(0, 1, 4), CacheGroupSharding(1, 2, 2))
+    with patch.object(worker, "get_group_tp_size", side_effect={0: 1, 1: 2}.__getitem__):
+        assert set(worker._hisparse_pcp_group_sharding()) == {CacheGroupSharding(0, 1, 4), CacheGroupSharding(1, 2, 2)}
     worker.cacheable_group_ids = [2]
     with pytest.raises(ValueError, match="Invalid HiSparse PCP group 2"):
         worker._hisparse_pcp_group_sharding()

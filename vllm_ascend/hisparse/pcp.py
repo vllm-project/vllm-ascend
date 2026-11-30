@@ -68,10 +68,10 @@ def prepare_pcp_mirror_staging(worker):
     Core takes fresh slices of state.slots for each operation.
     """
     staging = worker._slot_mapping_staging
+    if staging is None:
+        return
     config = worker.vllm_config
     pcp_size = config.parallel_config.prefill_context_parallel_size
-    if staging is None or pcp_size == 1:
-        return
     slots = staging.slots
     # Keep Core's lookahead allowance alongside the gathered PCP rows.
     capacity = config.scheduler_config.max_num_batched_tokens * pcp_size + worker.request_state_indices.numel() * (

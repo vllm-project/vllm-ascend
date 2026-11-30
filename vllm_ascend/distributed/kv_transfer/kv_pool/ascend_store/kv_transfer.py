@@ -1192,8 +1192,7 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
         record_operation: Callable[[str, float, int], None] | None = None,
         host_memory_group_ids: frozenset[int] = frozenset(),
         *,
-        kvpp_rank: int = 0,
-        hisparse_layout: bool = False,
+        read_rank: int | None = None,
     ):
         super().__init__(
             m_store,
@@ -1206,9 +1205,7 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
             name="KVCacheStoreRecvingThread",
         )
         self.host_memory_group_ids = host_memory_group_ids
-        self.kvpp_rank = kvpp_rank
-        # Non-HiSparse receivers keep the base read order.
-        self._hisparse_layout = hisparse_layout
+        self._read_rank = tp_rank if read_rank is None else read_rank
         self._invalid_block_ids = invalid_block_ids if invalid_block_ids is not None else set()
         self._invalid_block_ids_lock = invalid_block_ids_lock or threading.Lock()
         self.worker = worker
@@ -1328,8 +1325,7 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
                 return
             # With explicit memory locations, rotate keys within each group and restore input order.
             # Otherwise rotate the whole batch together with its block IDs.
-            read_rank = self.kvpp_rank if self._hisparse_layout else self.tp_rank
-            rotation = read_rank % len(key_list)
+            rotation = self._read_rank % len(key_list)
             if memory_locations is None and rotation:
                 key_list = key_list[rotation:] + key_list[:rotation]
                 addr_list = addr_list[rotation:] + addr_list[:rotation]
@@ -1352,7 +1348,7 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
                     key_list,
                     addr_list,
                     size_list,
-                    read_rank=read_rank,
+                    read_rank=self._read_rank,
                     memory_locations=memory_locations,
                 )
             if self._record_operation_cb is not None:

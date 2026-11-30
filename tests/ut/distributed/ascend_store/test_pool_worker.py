@@ -573,9 +573,7 @@ class TestPCPPoolWorker(unittest.TestCase):
                     worker._start_kv_transfer_threads()
                     self.assertEqual(send_thread.call_args.args[5], pcp_rank)
                     self.assertEqual(send_thread.call_args.args[6], pcp_size)
-                    self.assertEqual(
-                        recv_thread.call_args.kwargs["kvpp_rank"], pcp_rank * worker.tp_size + worker.tp_rank
-                    )
+                    self.assertEqual(recv_thread.call_args.kwargs["read_rank"], worker.tp_rank)
                     self.assertIs(recv_thread.call_args.args[1], worker.token_database)
                     self.doCleanups()
 
@@ -591,8 +589,7 @@ class TestPCPPoolWorker(unittest.TestCase):
             )
             worker.kv_cache_config.hisparse_host_num_blocks = 8
             worker._start_kv_transfer_threads()
-            self.assertEqual(recv_thread.call_args.kwargs["kvpp_rank"], 6)
-            self.assertIs(recv_thread.call_args.kwargs["hisparse_layout"], True)
+            self.assertEqual(recv_thread.call_args.kwargs["read_rank"], 6)
 
 
 class TestDFlashLayerwiseKV(unittest.TestCase):

@@ -381,8 +381,11 @@ def test_pcp_adapts_ascend_hisparse_connector(monkeypatch, pooled):
     source.connector_worker = worker
     connector.kv_connector = source
     if pooled:
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
+
         parent = AscendMultiConnector.__new__(AscendMultiConnector)
-        parent._hisparse_child = source
+        parent._hisparse_store_shutdown_order = (1, 0)
+        parent._connectors = [source, AscendStoreConnector.__new__(AscendStoreConnector)]
         connector.kv_connector = parent
     runner = NS(
         kv_connector=connector,

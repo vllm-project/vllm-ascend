@@ -1813,7 +1813,7 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
     def test_rank_rotation_keeps_partial_get_failure_with_its_block(self):
         store = FakeStore()
         db = FakeTokenDatabase()
-        thread = KVCacheStoreRecvingThread(store, db, 16, tp_rank=1, kvpp_rank=5)
+        thread = KVCacheStoreRecvingThread(store, db, 16, tp_rank=1)
         request = ReqMeta(
             req_id="rank1",
             token_len_chunk=48,
@@ -1836,9 +1836,8 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
             FakeTokenDatabase(),
             16,
             tp_rank=1,
-            kvpp_rank=5,
             host_memory_group_ids=frozenset({0}),
-            hisparse_layout=True,
+            read_rank=5,
         )
         request = ReqMeta(
             req_id="pcp",

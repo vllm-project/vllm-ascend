@@ -352,7 +352,7 @@ class BaseKVPoolWorker(ABC):
             return ()
         cache = cast(KVCacheConfig, self.kv_cache_config)
         groups = []
-        for group_id in sorted(self.cacheable_group_ids):
+        for group_id in self.cacheable_group_ids:
             role = cache.kv_cache_groups[group_id].role
             if role not in (KVCacheGroupRole.HISPARSE_SOURCE, KVCacheGroupRole.HISPARSE_INDEXER):
                 raise ValueError(f"Invalid HiSparse PCP group {group_id}: role={role}")
@@ -1538,6 +1538,7 @@ class KVPoolWorker(BaseKVPoolWorker):
                 host_memory_group_ids=host_memory_group_ids,
             )
         if self.load_async:
+            read_rank = self.kvpp_rank if has_hisparse_cache_layout(self.kv_cache_config) else self.tp_rank
             self.kv_recv_thread = KVCacheStoreRecvingThread(
                 self.m_store,
                 self.token_database,
@@ -1550,8 +1551,7 @@ class KVPoolWorker(BaseKVPoolWorker):
                 worker=self if self.tp_mismatch else None,
                 record_operation=self._record_kv_connector_operation,
                 host_memory_group_ids=host_memory_group_ids,
-                kvpp_rank=self.kvpp_rank,
-                hisparse_layout=has_hisparse_cache_layout(self.kv_cache_config),
+                read_rank=read_rank,
             )
         try:
             for thread in (self.kv_send_thread, self.kv_recv_thread):
