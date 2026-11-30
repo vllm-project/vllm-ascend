@@ -33,6 +33,7 @@ from vllm.v1.attention.backends.utils import (
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 
+from vllm_ascend.attention.utils import AscendMambaRuntimeViewMixin
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin
 from vllm_ascend.ops.triton.fla.utils import (
@@ -1549,7 +1550,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         return has_initial_state
 
 
-class AscendGDNAttentionBackend(GDNAttentionBackend):
+class AscendGDNAttentionBackend(AscendMambaRuntimeViewMixin, GDNAttentionBackend):
     @classmethod
     def supports_device_cpu_query_lens_mismatch(cls) -> bool:
         # Decode kernels consume device boundaries; CPU lengths only size
