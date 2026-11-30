@@ -1,17 +1,11 @@
 from collections.abc import Callable
 from dataclasses import dataclass
-from functools import partial
 from typing import Any, NamedTuple, TypeVar
 
 import torch
-import torch.distributed as dist
-from torch import nn
 from vllm.config import VllmConfig
 from vllm.distributed import get_dcp_group, get_pcp_group, get_tp_group
-from vllm.logger import logger
-from vllm.triton_utils import HAS_TRITON
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
-from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs  # type: ignore[import-not-found]
 from vllm.v1.kv_cache_interface import AttentionSpec
 
 import vllm_ascend.ops.triton.dcp.dcp_a2a  # noqa: F401
@@ -20,392 +14,48 @@ from vllm_ascend.attention.context_parallel.common_cp import (
     DCPImplMixin,
     DCPMetadataBuilderMixin,
     build_pcp_ordered_slot_mapping,
-    get_pcp_num_replicated_tokens,
+    get_cp_max_num_reqs,
 )
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
+    _index_select_kv_blocks,
+    as_byte_view,
+    build_sfa_dcp_compact_kv_metadata,
     build_sfa_dcp_replicated_block_table,
     build_sfa_dcp_replicated_slot_mapping,
     get_sfa_dcp_local_block_table,
     get_sfa_dcp_max_local_block_table_cols,
     get_sfa_pcp_global_metadata,
 )
+from vllm_ascend.attention.context_parallel.sharded_indexer import use_local_topk_output
 from vllm_ascend.attention.sfa_v1 import (
     AscendSFAImpl,
     AscendSFAMetadata,
     AscendSFAMetadataBuilder,
-    SFAForwardContext,
-    needs_pcp_kv_gather,
+    _view_cache_as_operator_pages,
 )
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
+    PreprocessType,
+    has_requests_to_run_as_prefill,
     is_dcp_enabled,
     split_decodes_and_prefills,
 )
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.distributed.utils import all_gather_async
-from vllm_ascend.ops.triton.dcp.sfa_dcp_query import prepare_query_head_major, unpack_query
-from vllm_ascend.ops.triton.pcp_kv_cache import copy_pcp_kv_cache
-from vllm_ascend.quantization.methods import AscendLinearScheme
 from vllm_ascend.utils import (
-    enable_pcp_o_proj_weight_sharding,
     enable_sfa_dcp_force_tmajor_restore,
-    enable_sfa_dcp_replicated_indexer,
+    enable_sfa_dcp_sharded_indexer,
     is_pd_decode_recompute_scheduler_enabled,
 )
-from vllm_ascend.weight_switch import (
-    WeightLoadPartition,
-    WeightSwitchConfig,
-    WeightSwitchMixin,
-)
-from vllm_ascend.weight_switch.o_proj import OProjWeightSwitchMixin
-
-M = TypeVar("M", bound=AscendSFAMetadata)
-
-
-class AscendSFAPCPImpl(OProjWeightSwitchMixin, AscendSFAImpl):
-    """SFA PCP implementation with PCP-sharded O-proj weights.
-
-    Weight switching is performed only in the PCP domain. When TP is enabled,
-    the checkpoint's ordinary TP-local O-proj layout remains unchanged; PCP
-    slices that TP-local weight, and the original TP output reduction remains
-    part of the row-parallel layer semantics.
-    """
-
-    o_proj_full_pools: dict[Any, torch.Tensor] = {}
-    o_proj_weight_switch_pool_key = "sfa_pcp_o_proj"
-
-    def __init__(self, *args, **kwargs) -> None:
-        super().__init__(*args, **kwargs)
-        self.enable_pcp_o_proj_weight_sharding = enable_pcp_o_proj_weight_sharding()
-        self._initialize_o_proj_weight_switch(WeightSwitchConfig.from_group(get_pcp_group(), shard_axis="input"))
-        if not self.enable_pcp_o_proj_weight_sharding:
-            return
-        pcp_size = self.o_proj_weight_switch_config.world_size
-        try:
-            input_width = getattr(self.o_proj, "input_size_per_partition", None)
-            if not isinstance(input_width, int) or input_width <= 0 or input_width % pcp_size != 0:
-                raise ValueError(f"input_size_per_partition={input_width!r} cannot be split across pcp_size={pcp_size}")
-            linear_method = self._get_o_proj_weight_switch_method()
-        except (RuntimeError, ValueError) as exc:
-            logger.warning_once(
-                "SFA-PCP O-projection weight sharding is unavailable (%s); using unsharded O-projection weights.",
-                exc,
-            )
-            self.enable_pcp_o_proj_weight_sharding = False
-            return
-        self.o_proj_weight_load_partition = WeightLoadPartition.from_nested_groups(
-            get_tp_group(),
-            get_pcp_group(),
-        )
-        self.o_proj_weight_load_state = linear_method.prepare_layer_for_parallel_weight_load(
-            self.o_proj,
-            self.o_proj_weight_switch_config,
-            self.o_proj_weight_load_partition,
-        )
-        if self.is_pcp_decode_sharded:
-            compilation_config = self.vllm_config.compilation_config
-            decode_query_len = 1 + self.vllm_config.num_speculative_tokens
-            max_decode_tokens = self.vllm_config.scheduler_config.max_num_seqs * decode_query_len
-            self._pcp_o_proj_token_capacity = max(
-                max_decode_tokens,
-                compilation_config.max_cudagraph_capture_size or 0,
-                max(compilation_config.cudagraph_capture_sizes or [0]),
-            )
-            capacity = self._pcp_o_proj_token_capacity
-            input_size = self.o_proj_weight_load_state.input_size_per_partition_before
-            output_size = self.o_proj.output_size_per_partition
-            dtype = self.vllm_config.model_config.dtype
-            device = self.o_proj.weight.device
-            # Layers execute O-proj collectives sequentially, so compatible
-            # layers can reuse these graph-stable buffers from the weight pool.
-            buffer_shapes = {
-                "_pcp_o_proj_ag_in_buf": (capacity, input_size),
-                "_pcp_o_proj_ag_out_buf": (pcp_size * capacity, input_size),
-                "_pcp_o_proj_rs_in_buf": (pcp_size * capacity, output_size),
-                "_pcp_o_proj_rs_out_buf": (capacity, output_size),
-            }
-            for name, shape in buffer_shapes.items():
-                pool_key = (self.o_proj_weight_switch_pool_key, "decode", name, device, dtype, shape)
-                buffer = self.o_proj_full_pools.get(pool_key)
-                if buffer is None:
-                    buffer = torch.empty(shape, dtype=dtype, device=device)
-                    self.o_proj_full_pools[pool_key] = buffer
-                setattr(self, name, buffer)
-
-    def process_weights_after_loading(self, act_dtype: torch.dtype):
-        result = super().process_weights_after_loading(act_dtype)
-        if self.enable_pcp_o_proj_weight_sharding:
-            self._enable_o_proj_full_weight_switch()
-        return result
-
-    def _get_parallel_forward_context(
-        self,
-        attn_metadata: M,
-        num_input_tokens: int,
-        hidden_states: torch.Tensor,
-    ) -> SFAForwardContext:
-        context = super()._get_parallel_forward_context(
-            attn_metadata,
-            num_input_tokens,
-            hidden_states,
-        )
-        # Single-token PCP prefill shards can have DecodeOnly state.
-        # Keep O-projection collectives consistent across the PCP group.
-        context.gather_full_o_proj = self._o_proj_weight_switch_enabled and (
-            attn_metadata.pcp_has_global_prefill
-            or attn_metadata.attn_state
-            not in {
-                AscendAttentionState.DecodeOnly,
-                AscendAttentionState.SpecDecoding,
-            }
-        )
-        if context.gather_full_o_proj:
-            self._all_gather_o_proj_full_weight()
-        return context
-
-    def _gather_o_proj_decode_tokens(self, attn_output: torch.Tensor) -> torch.Tensor:
-        """Exchange rank-local decode rows using graph-stable buffers."""
-        group = self.o_proj_weight_switch_config.group
-        num_tokens = attn_output.shape[0]
-        if num_tokens > self._pcp_o_proj_token_capacity:
-            raise ValueError("PCP O-proj decode rows exceed the configured token/graph capacity.")
-        local_rows = self._pcp_o_proj_ag_in_buf[:num_tokens]
-        local_rows.copy_(attn_output)
-        global_rows = self._pcp_o_proj_ag_out_buf[: group.world_size * num_tokens]
-        # AllToAll reduces payload but adds a channel-packing transpose; measured
-        # small-batch decode showed no clear benefit, so use token AllGather.
-        dist.all_gather_into_tensor(global_rows, local_rows, group=group.device_group)
-        return global_rows
-
-    def _finalize_o_proj(
-        self,
-        attn_output: torch.Tensor,
-        output: torch.Tensor,
-        gather_full_o_proj: bool,
-    ) -> torch.Tensor:
-        if not self._o_proj_weight_switch_enabled:
-            return super()._finalize_o_proj(attn_output, output, gather_full_o_proj)
-        if gather_full_o_proj:
-            with self._use_full_o_proj_weights():
-                return super()._finalize_o_proj(attn_output, output, gather_full_o_proj)
-
-        # Feature-sharded weights must project the same token rows on every
-        # PCP rank. Sharded decode exchanges rows first and scatters the summed
-        # projection back to each owner; replicated decode only needs a sum.
-        linear_method = self._get_o_proj_weight_switch_method()
-        weight_part = self._get_o_proj_weight_switch_state().gather_parts.get("weight")
-        if weight_part is None:
-            raise RuntimeError("SFA PCP O-proj requires a gather spec for the weight attribute.")
-        # This is the logical TP-local O-proj input width. It remains valid
-        # even when a quantization method stores the weight in a packed layout
-        # whose gathered storage dimension differs from the activation dimension.
-        full_input_size = self.o_proj_weight_load_state.input_size_per_partition_before
-        if attn_output.shape[-1] != full_input_size:
-            raise RuntimeError(
-                "SFA PCP O-proj input does not match the reconstructed TP-local weight: "
-                f"input_shape={tuple(attn_output.shape)}, expected_last_dim={full_input_size}."
-            )
-        num_local_tokens = attn_output.shape[0]
-        if self.is_pcp_decode_sharded:
-            attn_output = self._gather_o_proj_decode_tokens(attn_output)
-        local_input = WeightSwitchMixin.split_tensor_for_parallel(
-            attn_output,
-            self.o_proj_weight_switch_config.world_size,
-            self.o_proj_weight_switch_config.rank,
-            dim=-1,
-        )
-        if isinstance(linear_method, AscendLinearScheme):
-            # W8A8's quant_bias belongs to the complete O projection. Add it
-            # on only one rank before reducing the TP and PCP weight shards.
-            bias_rank = 0 if get_tp_group().rank_in_group == 0 and self.o_proj_weight_switch_config.rank == 0 else 1
-            partial_output = linear_method.apply(self.o_proj, local_input, bias=None, tp_rank=bias_rank)
-        else:
-            partial_output = linear_method.apply(self.o_proj, local_input, bias=None)
-        group = self.o_proj_weight_switch_config.group
-        if self.is_pcp_decode_sharded:
-            scatter_input = self._pcp_o_proj_rs_in_buf[: group.world_size * num_local_tokens]
-            scatter_input.copy_(partial_output)
-            local_output = self._pcp_o_proj_rs_out_buf[:num_local_tokens]
-            dist.reduce_scatter_tensor(local_output, scatter_input, group=group.device_group)
-            partial_output = local_output
-        else:
-            partial_output = group.all_reduce(partial_output)
-
-        if self.o_proj.reduce_results and get_tp_group().world_size > 1:
-            if not self.o_proj.skip_bias_add and get_tp_group().rank_in_group == 0 and self.o_proj.bias is not None:
-                partial_output = partial_output + self.o_proj.bias
-            partial_output = get_tp_group().all_reduce(partial_output)
-        elif not self.o_proj.skip_bias_add and self.o_proj.bias is not None:
-            partial_output = partial_output + self.o_proj.bias
-
-        output.copy_(partial_output)
-        return output
-
-    def _get_sfa_kv_slot_mapping(
-        self,
-        attn_metadata: M,
-    ) -> torch.Tensor:
-        assert attn_metadata.pcp_slot_mapping is not None
-        return attn_metadata.pcp_slot_mapping
-
-    def _sfa_preprocess_prolog_v3(
-        self,
-        hidden_states: torch.Tensor,
-        kv_cache: tuple[torch.Tensor, ...],
-        cos: torch.Tensor,
-        sin: torch.Tensor,
-        slot_mapping: torch.Tensor,
-        *,
-        attn_metadata: M | None = None,
-    ) -> tuple[
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None,
-    ]:
-        assert attn_metadata is not None, "PCP PROLOG_V3 requires attention metadata."
-        return self._fused_preprocess_with_pcp_kv(
-            partial(super()._sfa_preprocess_prolog_v3, hidden_states, kv_cache, cos, sin),
-            slot_mapping[: hidden_states.shape[0]],
-            kv_cache,
-            attn_metadata,
-        )
-
-    def _sfa_preprocess_mlapo(
-        self,
-        hidden_states: torch.Tensor,
-        kv_cache: tuple[torch.Tensor, ...],
-        cos: torch.Tensor,
-        sin: torch.Tensor,
-        slot_mapping: torch.Tensor,
-        *,
-        num_input_tokens: int = 0,
-        attn_metadata: M | None = None,
-    ) -> tuple[
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None,
-    ]:
-        assert attn_metadata is not None, "PCP MLAPO requires attention metadata."
-        return self._fused_preprocess_with_pcp_kv(
-            partial(
-                super()._sfa_preprocess_mlapo, hidden_states, kv_cache, cos, sin, num_input_tokens=num_input_tokens
-            ),
-            slot_mapping,
-            kv_cache,
-            attn_metadata,
-        )
-
-    def _fused_preprocess_with_pcp_kv(
-        self,
-        preprocess: Callable[[torch.Tensor], Any],
-        slot_mapping: torch.Tensor,
-        kv_cache: tuple[torch.Tensor, ...],
-        attn_metadata: M,
-    ) -> Any:
-        """Run a fused Q/KV preprocess, then share its KV writes across PCP.
-
-        The fused operators write the cache only for rank-local tokens. When a
-        batch needs the PCP KV gather, they write this rank's slots, and the
-        packed cache rows are then gathered into every rank's cache.
-        """
-        if not needs_pcp_kv_gather(attn_metadata, self.is_pcp_decode_sharded):
-            return preprocess(slot_mapping)
-        local_slots = attn_metadata.pcp_prolog_local_slots
-        global_slots = attn_metadata.pcp_prolog_global_slots
-        assert local_slots is not None and global_slots is not None, (
-            "PCP fused preprocessing requires slots prepared by the metadata builder."
-        )
-        result = preprocess(local_slots)
-        if not global_slots.numel():
-            return result
-        num_replicated_tokens = get_pcp_num_replicated_tokens(
-            attn_metadata.num_decode_tokens or 0, self.is_pcp_decode_sharded
-        )
-        # Same stream orders the fused cache write, pack, collective and scatter.
-        # C8 packs quantized K, BF16 RoPE and scales into the first cache.
-        # The remaining tensors belong to the indexer and synchronize separately.
-        main_cache = kv_cache[:1] if self.enable_sparse_sfa_c8 else kv_cache[:2]
-        packed = copy_pcp_kv_cache(main_cache, local_slots[num_replicated_tokens:])
-        group = get_pcp_group()
-        gathered = group.all_gather(packed, dim=0)
-        if self.enable_sparse_sfa_c8:
-            # Preserve packed K, RoPE and scale bytes, including FP8 storage.
-            # The paired scatter writes the same payload to the same cache.
-            packed_kv = gathered.unsqueeze(1)
-            cache_bytes = main_cache[0].view(torch.int8)
-            key, value = packed_kv, packed_kv
-            key_cache, value_cache = cache_bytes, cache_bytes
-        else:
-            k_nope, k_pe = gathered.split([kv_cache[0].shape[-1], kv_cache[1].shape[-1]], dim=-1)
-            key, value = k_nope.unsqueeze(1), k_pe.unsqueeze(1)
-            key_cache, value_cache = kv_cache[0], kv_cache[1]
-        DeviceOperator.reshape_and_cache(
-            key=key,
-            value=value,
-            key_cache=key_cache,
-            value_cache=value_cache,
-            slot_mapping=global_slots,
-        )
-        return result
-
-    def exec_kv(
-        self,
-        kv_no_split: torch.Tensor,
-        cos: torch.Tensor,
-        sin: torch.Tensor,
-        kv_cache: tuple,
-        slots: torch.Tensor,
-        attn_metadata: M,
-    ):
-        if not needs_pcp_kv_gather(attn_metadata, self.is_pcp_decode_sharded):
-            return super().exec_kv(kv_no_split, cos, sin, kv_cache, slots[: kv_no_split.shape[0]], attn_metadata)
-        num_replicated_tokens = get_pcp_num_replicated_tokens(
-            attn_metadata.num_decode_tokens or 0, self.is_pcp_decode_sharded
-        )
-        if self.qk_rope_head_dim == 0:
-            # NoPE projects only the actual local tokens, while PCP slots keep
-            # the padded rank stride. Keep KV and slots in the same gather
-            # order: scatter writes do not require causal token order.
-            pad_tokens = attn_metadata.num_input_tokens - kv_no_split.shape[0]
-            if pad_tokens < 0:
-                raise ValueError("SFA PCP KV exceeds the rank-local padded token count.")
-            if pad_tokens:
-                kv_no_split = nn.functional.pad(kv_no_split, (0, 0, 0, pad_tokens))
-            (kv_no_split,), slots = _gather_prefill_cache_inputs((kv_no_split,), slots, num_replicated_tokens)
-        else:
-            (kv_no_split, cos, sin), slots = _gather_prefill_cache_inputs(
-                (kv_no_split, cos, sin), slots, num_replicated_tokens
-            )
-        assert slots.numel() == kv_no_split.shape[0], (
-            "SFA PCP cache write requires one slot per gathered token: "
-            f"tokens={kv_no_split.shape[0]}, slots={slots.numel()}."
-        )
-
-        return super().exec_kv(kv_no_split, cos, sin, kv_cache, slots, attn_metadata)
-
-
-def as_byte_view(x: torch.Tensor) -> torch.Tensor:
-    """Return a byte view for FP8 tensors, preserving their bit patterns."""
-    if x.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
-        return x.view(torch.uint8)
-    return x
-
-
-def _index_select_kv_blocks(cache: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
-    # FP8 block movement must preserve bytes, including NaN bit patterns.
-    return torch.index_select(as_byte_view(cache), 0, indices).view(cache.dtype)
 
 
 class DCPGatherContext(NamedTuple):
-    """State needed to finish an async fused DCP KV all-gather."""
+    """State needed to finish an async DCP query or KV all-gather."""
 
     gathered: torch.Tensor
     handle: torch.distributed.Work | None
     restore_perm: tuple[int, ...] | None
     split_sizes: tuple[int, ...]
-    query_prepared: bool = False
 
 
 @dataclass
@@ -425,6 +75,9 @@ class AscendSFADCPMetadata(AscendSFAMetadata):
     """SFA metadata fields used only by the DCP execution path."""
 
     dcp_context: DCPContext | None = None
+
+
+M = TypeVar("M", bound=AscendSFAMetadata)
 
 
 # SFA DCP replicated-indexer layout:
@@ -474,23 +127,22 @@ class AscendSFADCPMetadataBuilder(
         # while decode requests remain one local row. A mixed batch can
         # therefore require up to twice max_num_seqs rows on each PCP rank.
         # Full-graph FIA padding can append one additional dummy request.
-        max_num_reqs = vllm_config.scheduler_config.max_num_seqs
-        if vllm_config.parallel_config.prefill_context_parallel_size > 1:
-            max_num_reqs *= 2
-        max_num_reqs += 1
+        max_num_reqs = get_cp_max_num_reqs(vllm_config)
         self.dcp_local_seq_lens_buf = torch.empty(
             max_num_reqs,
             dtype=torch.int32,
             device=device,
         )
+        self._local_block_table_buffers: dict[int, torch.Tensor] = {}
         self.replicated_view_block_size = self.kernel_block_size
-        if kv_cache_spec.block_size % self.replicated_view_block_size != 0:
+        physical_block_size = getattr(kv_cache_spec, "block_table_block_size", None) or kv_cache_spec.block_size
+        if physical_block_size % self.replicated_view_block_size != 0:
             raise RuntimeError(
                 "SFA replicated view requires the KV cache block size "
-                f"({kv_cache_spec.block_size}) to be divisible by "
+                f"({physical_block_size}) to be divisible by "
                 f"{self.replicated_view_block_size}."
             )
-        self.blocks_per_phys_block = kv_cache_spec.block_size // self.replicated_view_block_size
+        self.blocks_per_phys_block = physical_block_size // self.replicated_view_block_size
         max_num_input_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         max_model_len = vllm_config.model_config.max_model_len
         total_cp_size = self.dcp_size
@@ -498,7 +150,7 @@ class AscendSFADCPMetadataBuilder(
         # the DCP physical KV layout only populates rank-local block columns.
         self.max_local_block_table_cols = get_sfa_dcp_max_local_block_table_cols(
             max_model_len,
-            kv_cache_spec.block_size,
+            physical_block_size,
             total_cp_size,
             self.blocks_per_phys_block,
         )
@@ -544,10 +196,27 @@ class AscendSFADCPMetadataBuilder(
         )
 
     def _get_dcp_local_block_table(self, block_table: torch.Tensor, num_reqs: int) -> torch.Tensor:
+        local = block_table[:num_reqs, : self.max_local_block_table_cols]
+        if local.is_contiguous():
+            return get_sfa_dcp_local_block_table(block_table, num_reqs, self.max_local_block_table_cols)
+        # Metadata is rebuilt outside FULL capture. Refresh the captured compact
+        # storage, keeping distinct source tables (including draft steps) separate.
+        key = block_table.data_ptr()
+        out = self._local_block_table_buffers.get(key)
+        if out is None:
+            out = torch.empty(
+                (self.dcp_local_seq_lens_buf.numel(), self.max_local_block_table_cols),
+                dtype=block_table.dtype,
+                device=block_table.device,
+            )
+            self._local_block_table_buffers[key] = out
+        if num_reqs > out.shape[0]:
+            raise ValueError(f"DCP block table request count {num_reqs} exceeds capacity {out.shape[0]}")
         return get_sfa_dcp_local_block_table(
             block_table,
             num_reqs,
             self.max_local_block_table_cols,
+            out=out[:num_reqs],
         )
 
     def _ensure_replicated_view_buffers(
@@ -629,15 +298,15 @@ class AscendSFADCPMetadataBuilder(
         global_dcp_num_blocks: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Build the compact cross-DCP KV view used by prefill attention."""
-        valid_block_ids, compact_block_table = dcp_block_table.flatten().unique(return_inverse=True)
-        compact_block_table = compact_block_table.view_as(dcp_block_table)
-        num_blocks = valid_block_ids.shape[0]
-        dcp_collective_rank_order = self.dcp_collective_rank_order[: self.dcp_size]
-        remapped_block_table = (
-            compact_block_table.unsqueeze(-1)
-            + (dcp_collective_rank_order * num_blocks).view(1, 1, -1).to(dcp_block_table)
-        ).reshape(dcp_block_table.shape[0], -1)
-        return valid_block_ids, remapped_block_table.to(torch.int32)
+        return build_sfa_dcp_compact_kv_metadata(
+            dcp_block_table,
+            self.arange_buffer,
+            self.dcp_collective_rank_order,
+            self.kernel_block_size,
+            self.cp_kv_cache_interleave_size,
+            global_dcp_block_table=global_dcp_block_table,
+            global_dcp_num_blocks=global_dcp_num_blocks,
+        )
 
     def _build_with_metadata_view(
         self,
@@ -688,7 +357,9 @@ class AscendSFADCPMetadataBuilder(
         )
         kv_gather_block_ids = None
         kv_gather_block_table = None
-        if num_prefills > 0 or metadata.pcp_has_global_prefill:
+        if metadata.pcp_has_global_prefill or (
+            num_prefills > 0 and not enable_sfa_dcp_sharded_indexer(self.vllm_config)
+        ):
             kv_gather_block_ids, kv_gather_block_table = self._build_compact_kv_gather_metadata(
                 dcp_block_table,
                 global_dcp_block_table=global_dcp_block_table,
@@ -755,36 +426,6 @@ class AscendSFAPCPDCPMetadataBuilder(AscendSFADCPMetadataBuilder):
             device=device,
         )
 
-    def _build_compact_kv_gather_metadata(
-        self,
-        dcp_block_table: torch.Tensor,
-        *,
-        global_dcp_block_table: torch.Tensor | None = None,
-        global_dcp_num_blocks: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        if global_dcp_block_table is None:
-            return super()._build_compact_kv_gather_metadata(dcp_block_table)
-
-        # PCP ranks can have different local request rows, even with zeroed
-        # block-table tails. Use the global request view so every DCP sender
-        # packs the same block IDs in the same order.
-        if global_dcp_num_blocks is None:
-            raise ValueError("PCP+DCP compact KV metadata requires valid block counts for the global block table.")
-        valid_mask = self.arange_buffer[: global_dcp_block_table.shape[1]].unsqueeze(
-            0
-        ) < global_dcp_num_blocks.unsqueeze(1)
-        # Select allocated entries without modifying shared tables or
-        # introducing a block-0 placeholder for unused columns.
-        valid_block_ids = global_dcp_block_table[valid_mask].unique()
-        compact_block_table = torch.searchsorted(valid_block_ids, dcp_block_table.contiguous())
-        num_blocks = valid_block_ids.shape[0]
-        dcp_collective_rank_order = self.dcp_collective_rank_order[: self.dcp_size]
-        remapped_block_table = (
-            compact_block_table.unsqueeze(-1)
-            + (dcp_collective_rank_order * num_blocks).view(1, 1, -1).to(dcp_block_table)
-        ).reshape(dcp_block_table.shape[0], -1)
-        return valid_block_ids, remapped_block_table.to(torch.int32)
-
     def _build_pcp_ordered_indexer_slot_mapping(
         self,
         common_attn_metadata: AscendCommonAttentionMetadata,
@@ -835,7 +476,7 @@ class AscendSFAPCPDCPMetadataBuilder(AscendSFADCPMetadataBuilder):
                 **kwargs,
             )
         pcp_ordered_indexer_slot_mapping = None
-        if bool(pcp_context.global_batch.is_prefilling_np.any()):
+        if has_requests_to_run_as_prefill(pcp_context.global_batch):
             if pcp_cache_group_idx is None:
                 raise RuntimeError("PCP+DCP prefill requires the PCP cache-group index.")
             pcp_ordered_indexer_slot_mapping = self._build_pcp_ordered_indexer_slot_mapping(
@@ -882,40 +523,22 @@ class AscendSFAPCPDCPMetadataBuilder(AscendSFADCPMetadataBuilder):
 
 
 class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
-    can_return_lse_for_decode: bool = True
-    supports_mtp_with_cp_non_trivial_interleave_size: bool = True
+    """DCP execution, inheriting the shared ordinary and PCP preprocessing."""
 
-    def __init__(
-        self,
-        num_heads: int,
-        head_size: int,
-        scale: float,
-        num_kv_heads: int,
-        alibi_slopes: list[float] | None,
-        sliding_window: int | None,
-        kv_cache_dtype: str,
-        logits_soft_cap: float | None,
-        attn_type: str,
-        kv_sharing_target_layer_name: str | None,
-        **kwargs,
-    ):
-        super().__init__(
-            num_heads,
-            head_size,
-            scale,
-            num_kv_heads,
-            alibi_slopes,
-            sliding_window,
-            kv_cache_dtype,
-            logits_soft_cap,
-            attn_type,
-            kv_sharing_target_layer_name,
-            **kwargs,
-        )
-        # DCP shards only the SFA KV cache. MLAPO writes the SFA KV cache
-        # internally, so keep DCP on the native path where we pass the DCP
-        # slot mapping explicitly.
+    can_return_lse_for_decode: bool = True
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        # Legacy MLAPO has no DCP cache writer; K3.1 PROLOG_V3 uses local owned slots.
         self.enable_mlapo = False
+        self._sharded_indexer = enable_sfa_dcp_sharded_indexer(self.vllm_config)
+        # Shared Top-K buffers carry the same coordinates on every layer.
+        self._local_topk = use_local_topk_output(
+            self._sharded_indexer,
+            get_pcp_group().world_size,
+            False,  # Legacy TP-based DSA-CP was removed from main.
+            turboquant=self.enable_sparse_sfa_turboquant,
+        )
         self._dcp_interleave_size = self.vllm_config.parallel_config.cp_kv_cache_interleave_size
         if self._dcp_interleave_size <= 0:
             raise RuntimeError(f"Invalid cp_kv_cache_interleave_size: {self._dcp_interleave_size}")
@@ -930,41 +553,64 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
                 break
         if self._dcp_index_topk <= 0:
             raise RuntimeError("index_topk must be set in the model config for DCP SFA.")
-        device = self.q_proj.weight.device
-        self._remap_order = torch.arange(self._dcp_index_topk, dtype=torch.float32, device=device)
-        self._remap_invalid_index = torch.tensor(-1.0, dtype=torch.float32, device=device)
 
-    def process_weights_after_loading(self, act_dtype: torch.dtype):
-        result = super().process_weights_after_loading(act_dtype)
-        self._register_remap_buffers()
-        return result
+    def _fused_preprocess_type(self) -> PreprocessType | None:
+        # K3.1 without PCP writes owner-masked DCP slots directly through PROLOG_V3.
+        if self.is_kimi_k31 and not self.pcp_enabled:
+            return super()._fused_preprocess_type()
+        return None
 
-    def _register_remap_buffers(self) -> None:
-        """Expose the DCP remap constants to the level-2 sleep restore path.
+    def exec_kv(
+        self,
+        kv_no_split: torch.Tensor,
+        cos: torch.Tensor | None,
+        sin: torch.Tensor | None,
+        kv_cache: tuple,
+        slots: torch.Tensor,
+        attn_metadata: M,
+        *,
+        defer_wait: bool = False,
+    ) -> tuple | Callable[[], tuple]:
+        if self.pcp_enabled and self._has_prefill(attn_metadata):
+            assert isinstance(attn_metadata, AscendSFADCPMetadata)
+            assert attn_metadata.dcp_context is not None
+            slots = attn_metadata.dcp_context.slot_mapping
+        return super().exec_kv(kv_no_split, cos, sin, kv_cache, slots, attn_metadata, defer_wait=defer_wait)
 
-        ``_remap_order``/``_remap_invalid_index`` are created while the
-        sleep-mode weights mem-pool is active and are read by the non-Triton
-        remap fallback in ``_remap_sparse_indices``. Attention impls are not
-        ``nn.Module`` instances, so without an owning buffer a level-2 wake
-        would leave them pointing at remapped, discarded storage. Own them as
-        non-persistent buffers of this layer's attention module, the same owner
-        pattern the DSA/SFA Hadamard buffers use.
-        """
-        static_forward_context = self.vllm_config.compilation_config.static_forward_context
-        owner = static_forward_context.get(self.layer_name)
-        if not isinstance(owner, torch.nn.Module):
-            # Integrations that do not forward ``layer_name`` to the impl still
-            # keep the projections in this impl's model tree.
-            owner = self.o_proj
-        for name, tensor in (
-            ("_dcp_sfa_remap_order", self._remap_order),
-            ("_dcp_sfa_remap_invalid_index", self._remap_invalid_index),
-        ):
-            existing = getattr(owner, name, None)
-            if existing is None:
-                owner.register_buffer(name, tensor, persistent=False)
-            elif existing is not tensor:
-                raise RuntimeError(f"DCP SFA remap buffer {name!r} is already registered with a different tensor.")
+    def _get_sfa_kv_slot_mapping(self, attn_metadata: M) -> torch.Tensor:
+        assert isinstance(attn_metadata, AscendSFADCPMetadata)
+        assert attn_metadata.dcp_context is not None
+        slots = attn_metadata.dcp_context.slot_mapping
+        if self.pcp_enabled and self._has_prefill(attn_metadata):
+            return attn_metadata.slot_mapping
+        return slots[: attn_metadata.num_input_tokens]
+
+    def _on_query_ready(self, ql_nope: torch.Tensor, q_pe: torch.Tensor | None, attn_metadata: M) -> None:
+        assert isinstance(attn_metadata, AscendSFADCPMetadata)
+        assert attn_metadata.dcp_context is not None
+        # PCP prefill rows differ across ranks. Gather history and keep Q local.
+        if attn_metadata.dcp_context.kv_gather_block_ids is not None:
+            return
+        attn_metadata.dcp_context.gather_context = self._start_dcp_query_gather(ql_nope, q_pe)
+
+    def _on_kv_cache_written(self, kv_cache: tuple[torch.Tensor, ...], attn_metadata: M) -> None:
+        assert isinstance(attn_metadata, AscendSFADCPMetadata)
+        assert attn_metadata.dcp_context is not None
+        if attn_metadata.dcp_context.kv_gather_block_ids is not None:
+            self._record_dcp_kv_gather_context(kv_cache, attn_metadata)
+
+    def _before_indexer(self, attn_metadata: M) -> None:
+        # The main KV history gather is asynchronous. Order it before the
+        # indexer's PCP cache-write gather so the two process groups do not
+        # run AIV collectives concurrently on shared ranks. Attention reads
+        # the gathered history later.
+        assert isinstance(attn_metadata, AscendSFADCPMetadata)
+        context = attn_metadata.dcp_context
+        assert context is not None
+        if self.pcp_enabled and context.kv_gather_block_ids is not None and context.gather_context is not None:
+            handle = context.gather_context.handle
+            if handle is not None:
+                handle.wait()
 
     @staticmethod
     def _has_prefill(attn_metadata: M) -> bool:
@@ -978,18 +624,21 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         attn_metadata: M,
     ) -> None:
         """Start the compact KV all-gather used by prefill/mixed DCP batches."""
-        if not self._has_prefill(attn_metadata):
-            return
         assert isinstance(attn_metadata, AscendSFADCPMetadata)
         assert attn_metadata.dcp_context is not None, "DCP SFA requires attn_metadata.dcp_context."
         assert self.dcp_group is not None, "DCP SFA requires dcp_group when dcp_size > 1."
 
         valid_block_ids = attn_metadata.dcp_context.kv_gather_block_ids
+        if valid_block_ids is None:
+            return
         block_table = attn_metadata.dcp_context.kv_gather_block_table
-        assert valid_block_ids is not None and block_table is not None
-        kv = _index_select_kv_blocks(kv_cache[0], valid_block_ids)
+        assert block_table is not None
+        cache = kv_cache[0]
+        if self.qk_rope_head_dim == 0:
+            cache = _view_cache_as_operator_pages(cache, attn_metadata.block_size)
+        kv = _index_select_kv_blocks(cache, valid_block_ids)
         split_sizes: tuple[int, ...]
-        if self.uses_packed_sfa_main_cache:
+        if self.uses_packed_sfa_main_cache or self.qk_rope_head_dim == 0:
             # Packed SFA formats store nope, rope, and quantization data in one
             # SFA KV cache. The remaining cache entries belong to the indexer
             # and must not participate in the DCP SFA KV all-gather.
@@ -1011,6 +660,13 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
             dim=0,
             split_sizes=split_sizes,
         )
+        if attn_metadata.num_actual_tokens == 0:
+            # An empty receiver still supplies history, but has no attention
+            # consumer to join the operation or retain its receive buffers.
+            context = attn_metadata.dcp_context.gather_context
+            if context.handle is not None:
+                context.handle.wait()
+            attn_metadata.dcp_context.gather_context = None
 
     def _start_dcp_gather(
         self,
@@ -1031,20 +687,41 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         )
 
     @staticmethod
-    def _finish_dcp_gather(
+    def _finish_dcp_packed_gather(
         context: DCPGatherContext,
         keep_view: bool = False,
-    ) -> tuple[torch.Tensor, ...]:
+    ) -> torch.Tensor:
         if context.handle is not None:
             context.handle.wait()
-        if context.query_prepared and not keep_view:
-            return unpack_query(context.gathered, context.split_sizes)
         gathered = context.gathered
         if context.restore_perm is not None:
             gathered = gathered.permute(context.restore_perm)
             if not keep_view:
                 gathered = gathered.contiguous()
+        return gathered
+
+    @classmethod
+    def _finish_dcp_gather(
+        cls,
+        context: DCPGatherContext,
+        keep_view: bool = False,
+    ) -> tuple[torch.Tensor, ...]:
+        gathered = cls._finish_dcp_packed_gather(context, keep_view=keep_view)
         return torch.split(gathered, context.split_sizes, dim=-1)
+
+    def _finish_dcp_kv_gather(self, kv_cache, attn_metadata: AscendSFADCPMetadata) -> tuple[torch.Tensor, ...]:
+        dcp_context = attn_metadata.dcp_context
+        assert dcp_context is not None
+        gather_context = dcp_context.gather_context
+        dcp_context.gather_context = None
+        if gather_context is None:
+            # Normal forward starts this after cache writes to overlap indexer
+            # work. Direct attention callers still need to start it here.
+            self._record_dcp_kv_gather_context(kv_cache, attn_metadata)
+            gather_context = dcp_context.gather_context
+            dcp_context.gather_context = None
+        assert gather_context is not None
+        return self._finish_dcp_gather(gather_context)
 
     def _all_gather_dim_async(
         self,
@@ -1073,47 +750,15 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         if topk_indices.numel() == 0:
             return topk_indices
 
-        if HAS_TRITON and topk_indices.is_npu:
-            from vllm_ascend.ops.triton.sparse_index_remap import remap_sparse_indices_triton
+        from vllm_ascend.ops.triton.sparse_index_remap import remap_sparse_indices_triton
 
-            return remap_sparse_indices_triton(
-                topk_indices,
-                self.dcp_size,
-                self.dcp_rank,
-                self._dcp_interleave_size,
-            )
-
-        # Fallback for environments without Triton: remap the topk indices from
-        # the replicated view to the DCP-local KV cache view. We use float32 for
-        # better performance on Ascend.
-        topk_indices_fp32 = topk_indices.to(torch.float32)
-        interleave_size = self._dcp_interleave_size
-        local_block_indices = torch.floor(topk_indices_fp32 / interleave_size)
-        local_owner_base = torch.floor(local_block_indices / self.dcp_size) * self.dcp_size
-        local_owner = local_block_indices - local_owner_base
-        local_owner_mask = (topk_indices_fp32 >= 0) & (local_owner == self.dcp_rank)
-        if interleave_size == 1:
-            remapped_indices_fp32 = torch.floor(topk_indices_fp32 / self.dcp_size)
-        else:
-            local_offsets = topk_indices_fp32 - local_block_indices * interleave_size
-            remapped_indices_fp32 = torch.floor(topk_indices_fp32 / (self.dcp_size * interleave_size))
-            remapped_indices_fp32 = remapped_indices_fp32 * interleave_size + local_offsets
-        remapped_indices = torch.where(
-            local_owner_mask,
-            remapped_indices_fp32,
-            self._remap_invalid_index,
-        ).to(topk_indices.dtype)
-
-        # Compact local indices to the front without changing their top-k order.
-        original_order = self._remap_order[:topk_count].expand_as(topk_indices)
-        pack_keys = original_order + (~local_owner_mask).to(torch.float32) * topk_count
-        _, pack_order = torch.sort(pack_keys, dim=-1)
-        return torch.gather(remapped_indices, dim=-1, index=pack_order.to(torch.int32))
+        return remap_sparse_indices_triton(topk_indices, self.dcp_size, self.dcp_rank, self._dcp_interleave_size)
 
     def _merge_dcp_outputs(
         self,
         sfa_output: torch.Tensor,
         softmax_lse: torch.Tensor,
+        softmax_sum: torch.Tensor | None = None,
     ) -> torch.Tensor:
         # The replicated MTP draft disables logical PCP, but still shares the
         # target's physical PCP ranks and DCP-sharded KV cache.
@@ -1122,7 +767,13 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
             tp_group = get_tp_group()
             tp_size = tp_group.world_size if self.dcp_size > pcp_group.world_size else 1
             return torch.ops.vllm.dcp_a2a_fused(
-                sfa_output, softmax_lse, tp_size, 1, tp_group.unique_name, pcp_group.unique_name
+                sfa_output,
+                softmax_lse,
+                tp_size,
+                1,
+                tp_group.unique_name,
+                pcp_group.unique_name,
+                softmax_sum=softmax_sum,
             )
 
         assert self.dcp_group is not None, "DCP output All2All requires dcp_group when dcp_size > 1."
@@ -1132,13 +783,16 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
             self.dcp_size,
             1,
             self.dcp_group.unique_name,
+            softmax_sum=softmax_sum,
         )
 
     def _start_dcp_query_gather(
         self,
         ql_nope: torch.Tensor,
-        q_pe: torch.Tensor,
+        q_pe: torch.Tensor | None,
     ) -> DCPGatherContext:
+        if q_pe is None:
+            q_pe = ql_nope[..., :0]
         assert self.dcp_group is not None, "DCP query gather requires dcp_group when dcp_size > 1."
         if ql_nope.shape[:-1] != q_pe.shape[:-1] or ql_nope.dtype != q_pe.dtype:
             raise RuntimeError(
@@ -1150,121 +804,30 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         # Query heads are replicated across physical PCP ranks, including
         # when the MTP draft has logical PCP disabled. Gather only distinct
         # TP head shards; DCP == PCP already owns one complete TP shard.
-        if get_pcp_group().world_size > 1:
-            fused_q = torch.cat([ql_nope, q_pe], dim=-1).transpose(0, 1).contiguous()
-            if self.dcp_size == get_pcp_group().world_size:
-                gathered, handle = fused_q, None
-            else:
-                gathered, handle = all_gather_async(fused_q, get_tp_group())
-            return DCPGatherContext(
-                gathered=gathered,
-                handle=handle,
-                restore_perm=(1, 0, 2),
-                split_sizes=(ql_nope.shape[-1], q_pe.shape[-1]),
-            )
+        from vllm_ascend.ops.triton.query_gather_prep import prep_query_head_major
 
-        # Decode-only callers reach this method; PCP+DCP keeps
-        # its separate TP-group override.
-        nope_dim, rope_dim = ql_nope.shape[-1], q_pe.shape[-1]
-        if (
-            ql_nope.dtype in (torch.bfloat16, torch.float16, torch.float32)
-            and ql_nope.shape[0] > 0
-            and nope_dim > 0
-            and rope_dim > 0
-            and nope_dim & (nope_dim - 1) == 0  # Each fragment uses a full tl.arange vector.
-            and rope_dim & (rope_dim - 1) == 0
-        ):
-            prepared = prepare_query_head_major(ql_nope, q_pe)
-            gathered, handle = all_gather_async(prepared, self.dcp_group)
-            return DCPGatherContext(
-                gathered=gathered,
-                handle=handle,
-                restore_perm=(1, 0, 2),
-                split_sizes=(nope_dim, rope_dim),
-                query_prepared=True,
-            )
-
-        # Avoid back-to-back DCP all_gather calls for the two SFA query
-        # fragments. On Ascend the separate gathers can leave SFA with an
-        # incomplete stream dependency on the first prefill. Native DCP
-        # restores query shards on dim 1.
-        if getattr(ql_nope, "is_npu", False):
-            try:
-                from vllm_ascend.ops.triton.query_gather_prep import prep_query_head_major
-
-                head_major = prep_query_head_major(ql_nope, q_pe)
-            except Exception:
-                # Hard kernel failure: route to the torch assembly below.
-                head_major = None
-            if head_major is not None:
-                gathered, handle = all_gather_async(head_major, self.dcp_group)
-                return DCPGatherContext(
-                    gathered=gathered,
-                    handle=handle,
-                    restore_perm=(1, 0, 2),
-                    split_sizes=(ql_nope.shape[-1], q_pe.shape[-1]),
-                )
-            # prep_query_head_major returned None (shape not provably legal
-            # for the fast kernel): fall back to the torch assembly below.
-        fused_q = torch.cat([ql_nope, q_pe], dim=-1).contiguous()
-        return self._start_dcp_gather(
-            fused_q,
-            dim=1,
+        fused_q = prep_query_head_major(ql_nope, q_pe)
+        pcp_size = get_pcp_group().world_size
+        if pcp_size > 1 and self.dcp_size == pcp_size:
+            gathered, handle = fused_q, None
+        else:
+            group = get_tp_group() if pcp_size > 1 else self.dcp_group
+            gathered, handle = all_gather_async(fused_q, group)
+        return DCPGatherContext(
+            gathered=gathered,
+            handle=handle,
+            restore_perm=(1, 0, 2),
             split_sizes=(ql_nope.shape[-1], q_pe.shape[-1]),
         )
 
-    def _record_query_gather_context(
-        self,
-        ql_nope: torch.Tensor,
-        q_pe: torch.Tensor,
-        attn_metadata: M,
-    ) -> None:
-        assert isinstance(attn_metadata, AscendSFADCPMetadata)
-        # Prefill/mixed batches gather compact KV after its cache write instead.
-        # Keeping Q local avoids a full query all-gather and the subsequent LSE
-        # output merge in the all-KV attention path.
-        if self._has_prefill(attn_metadata):
-            return
-        assert attn_metadata.dcp_context is not None, "DCP SFA requires attn_metadata.dcp_context."
-        attn_metadata.dcp_context.gather_context = self._start_dcp_query_gather(ql_nope, q_pe)
-
-    def _get_sfa_kv_slot_mapping(
-        self,
-        attn_metadata: M,
-    ) -> torch.Tensor:
-        assert isinstance(attn_metadata, AscendSFADCPMetadata)
-        assert attn_metadata.dcp_context is not None
-        slots = attn_metadata.dcp_context.slot_mapping
-        # PCP stores gathered KV with the mapping prepared by the builder.
-        if isinstance(self, AscendSFAPCPImpl) and self._has_prefill(attn_metadata):
-            return attn_metadata.slot_mapping
-        return slots[: attn_metadata.num_input_tokens]
-
-    def _store_parallel_kv(
-        self,
-        k_pe: torch.Tensor | None,
-        k_nope: torch.Tensor | None,
-        knope_scale: torch.Tensor | None,
-        kv_cache: tuple[torch.Tensor, ...] | None,
-        slot_mapping_sfa: torch.Tensor,
-        attn_metadata: M,
-    ) -> tuple[
-        torch.Tensor | None,
-        torch.Tensor | None,
-    ]:
-        result = super()._store_parallel_kv(
-            k_pe,
-            k_nope,
-            knope_scale,
-            kv_cache,
-            slot_mapping_sfa,
-            attn_metadata,
-        )
-        # Prefill DCP gathers referenced blocks after the current layer writes
-        # its SFA KV cache and before indexer/top-k work begins.
-        if kv_cache is not None:
-            self._record_dcp_kv_gather_context(kv_cache, attn_metadata)
-        return result
+    def _mask_nope_dcp_padding(self, output, query_lens, softmax_max=None, softmax_sum=None):
+        if self.qk_rope_head_dim == 0:
+            valid = torch.arange(output.shape[0], device=output.device) < query_lens[-1]
+            output = output.masked_fill(~valid[:, None, None], 0)
+            if softmax_max is not None:
+                softmax_max = softmax_max.masked_fill(~valid[None, :, None], 0)
+                softmax_sum = softmax_sum.masked_fill(~valid[None, :, None], 1)
+        return output, softmax_max, softmax_sum
 
     def _execute_tq_dcp_sfa(
         self,
@@ -1282,14 +845,7 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
 
         if self._has_prefill(attn_metadata):
             # Prefill keeps Q local and attends over the gathered KV, so no LSE.
-            gather_context = dcp_context.gather_context
-            dcp_context.gather_context = None
-            if gather_context is None:
-                self._record_dcp_kv_gather_context(kv_cache, attn_metadata)
-                gather_context = dcp_context.gather_context
-                dcp_context.gather_context = None
-            assert gather_context is not None
-            gathered_kv_cache = self._finish_dcp_gather(gather_context)
+            gathered_kv_cache = self._finish_dcp_kv_gather(kv_cache, attn_metadata)
             block_table = dcp_context.kv_gather_block_table
             assert block_table is not None
             attn_out, _, _ = self._turboquant_sfa(
@@ -1302,7 +858,8 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
                 sparse_mode=3,
             )
             assert self.turboquant is not None
-            return self.turboquant.inverse(attn_out)
+            output = self.turboquant.inverse(attn_out)
+            return self._mask_nope_dcp_padding(output, actual_seq_lengths_query)[0]
 
         # Decode attends over this rank's KV shard only, so the partial results
         # are recombined by _merge_dcp_outputs using the LSE.
@@ -1324,6 +881,9 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         )
         assert softmax_max is not None
         assert softmax_sum is not None
+        attn_out, softmax_max, softmax_sum = self._mask_nope_dcp_padding(
+            attn_out, actual_seq_lengths_query, softmax_max, softmax_sum
+        )
         softmax_lse = softmax_max.to(torch.float32) + torch.log(softmax_sum.to(torch.float32))
         softmax_lse = softmax_lse.permute(1, 0, 2).reshape(softmax_lse.shape[1], -1, 1)
         output_dtype = attn_out.dtype
@@ -1347,6 +907,10 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         assert attn_metadata.dcp_context is not None, "DCP SFA requires attn_metadata.dcp_context."
         assert self.dcp_group is not None, "DCP SFA requires dcp_group when dcp_size > 1."
         dcp_context = attn_metadata.dcp_context
+        if self.qk_rope_head_dim == 0:
+            kv_cache = (_view_cache_as_operator_pages(kv_cache[0], attn_metadata.block_size), *kv_cache[1:])
+            if q_pe is None and self.enable_sparse_sfa_turboquant:
+                q_pe = ql_nope[..., :0]
         if self.enable_sparse_sfa_turboquant:
             return self._execute_tq_dcp_sfa(
                 ql_nope,
@@ -1357,19 +921,9 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
                 actual_seq_lengths_query,
                 actual_seq_lengths_key,
             )
-        if self._has_prefill(attn_metadata):
-            gather_context = dcp_context.gather_context
-            dcp_context.gather_context = None
-            if gather_context is None:
-                # The normal forward path starts this after KV writes so it can
-                # overlap indexer selection. Keep a synchronous fallback for
-                # callers that invoke this method outside that path.
-                self._record_dcp_kv_gather_context(kv_cache, attn_metadata)
-                gather_context = dcp_context.gather_context
-                dcp_context.gather_context = None
-            assert gather_context is not None
+        if dcp_context.kv_gather_block_ids is not None:
             # Splitting the packed KV buffer leaves non-contiguous inner strides.
-            gathered_kv_cache = tuple(t.contiguous() for t in self._finish_dcp_gather(gather_context))
+            gathered_kv_cache = tuple(t.contiguous() for t in self._finish_dcp_kv_gather(kv_cache, attn_metadata))
             block_table = dcp_context.kv_gather_block_table
             assert block_table is not None
             # The gathered KV cache is complete, so each rank can attend with
@@ -1388,13 +942,14 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
                 sparse_mode=3,
                 return_lse=False,
             )
-            return attn_output
+            return self._mask_nope_dcp_padding(attn_output, actual_seq_lengths_query)[0]
 
         gather_context = dcp_context.gather_context
         dcp_context.gather_context = None
         if gather_context is None:
             gather_context = self._start_dcp_query_gather(ql_nope, q_pe)
-        topk_indices = self._remap_sparse_indices(topk_indices)
+        if not self._local_topk:
+            topk_indices = self._remap_sparse_indices(topk_indices)
         # Keep the gathered query as a strided view of the head-major gather
         # output. The split query fragments handed to npu_sparse_flash_
         # attention have always been strided views (torch.split never copies),
@@ -1402,10 +957,19 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         # [T, H, D] storage behind the views;
         # additional-config sfa_dcp_force_tmajor_restore=true keeps the
         # t-major materialization selectable for comparison runs.
-        ql_nope, q_pe = self._finish_dcp_gather(
-            gather_context,
-            keep_view=not enable_sfa_dcp_force_tmajor_restore(),
-        )
+        packed_query_kwargs = {}
+        if kv_cache[0].dtype in (torch.int8, torch.float8_e4m3fn, torch.float8_e5m2):
+            # Quantized SFA consumes the complete gathered query on A3/A5.
+            # The adaptor materializes contiguous TND storage when needed.
+            packed_query_kwargs["packed_query"] = self._finish_dcp_packed_gather(
+                gather_context,
+                keep_view=not enable_sfa_dcp_force_tmajor_restore(),
+            )
+        else:
+            ql_nope, q_pe = self._finish_dcp_gather(
+                gather_context,
+                keep_view=not enable_sfa_dcp_force_tmajor_restore(),
+            )
         sfa_output, softmax_max, softmax_sum = DeviceOperator.execute_sparse_flash_attention_process(
             self,
             ql_nope,
@@ -1416,70 +980,26 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
             actual_seq_lengths_query,
             dcp_context.seq_lens,
             block_table=dcp_context.block_table,
-            # The replicated-view indexer already applies the causal visibility rule.
+            # The indexer already applies global causal visibility, including
+            # distributed local candidates on the sharded-indexer path.
             # After DCP remaps topk indices to local KV positions, local KV
             # length no longer shares the same coordinate system as global
             # query length, so SFA must not apply its right-down causal crop.
             sparse_mode=0,
             return_lse=True,
+            **packed_query_kwargs,
         )
-        softmax_lse = softmax_max + torch.log(softmax_sum)
+        sfa_output, softmax_max, softmax_sum = self._mask_nope_dcp_padding(
+            sfa_output, actual_seq_lengths_query, softmax_max, softmax_sum
+        )
+        # Form LSE while packing on every device; keep max/sum in FP32.
+        softmax_lse = softmax_max
+        sum_for_pack = softmax_sum.permute(1, 0, 2).reshape(softmax_sum.shape[1], -1, 1)
         softmax_lse = softmax_lse.permute(1, 0, 2).reshape(softmax_lse.shape[1], -1, 1)
         output_dtype = sfa_output.dtype
         output = self._merge_dcp_outputs(
             sfa_output,
             softmax_lse,
+            softmax_sum=sum_for_pack,
         )
         return output.to(output_dtype)
-
-
-class AscendSFAPCPDCPImpl(AscendSFADCPImpl, AscendSFAPCPImpl):
-    """Composes DCP attention with PCP gathered-token cache writes."""
-
-    def exec_kv(
-        self,
-        kv_no_split: torch.Tensor,
-        cos: torch.Tensor,
-        sin: torch.Tensor,
-        kv_cache: tuple,
-        slots: torch.Tensor,
-        attn_metadata: M,
-    ):
-        if self._has_prefill(attn_metadata):
-            assert isinstance(attn_metadata, AscendSFADCPMetadata)
-            assert attn_metadata.dcp_context is not None
-            slots = attn_metadata.dcp_context.slot_mapping
-        return super().exec_kv(
-            kv_no_split,
-            cos,
-            sin,
-            kv_cache,
-            slots,
-            attn_metadata,
-        )
-
-
-def resolve_sfa_metadata_builder(
-    vllm_config: VllmConfig | None = None,
-) -> type[AscendSFAMetadataBuilder]:
-    """Resolve one SFA metadata builder from the independent CP switches."""
-    dcp_enabled = enable_sfa_dcp_replicated_indexer()
-    use_pcp = vllm_config is not None and vllm_config.parallel_config.prefill_context_parallel_size > 1
-    if use_pcp and dcp_enabled:
-        return AscendSFAPCPDCPMetadataBuilder
-    if dcp_enabled:
-        return AscendSFADCPMetadataBuilder
-    return AscendSFAMetadataBuilder
-
-
-def resolve_sfa_impl(vllm_config: VllmConfig | None = None) -> type[AscendSFAImpl]:
-    """Resolve one SFA implementation from the independent CP switches."""
-    dcp_enabled = enable_sfa_dcp_replicated_indexer()
-    use_pcp = vllm_config is not None and vllm_config.parallel_config.prefill_context_parallel_size > 1
-    if use_pcp and dcp_enabled:
-        return AscendSFAPCPDCPImpl
-    if dcp_enabled:
-        return AscendSFADCPImpl
-    if use_pcp:
-        return AscendSFAPCPImpl
-    return AscendSFAImpl
