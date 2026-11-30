@@ -105,6 +105,12 @@ Enable the integration with:
 --additional-config '{"enable_moonep": true}'
 ```
 
+MoonEP allocates one set of symmetric communication buffers for the largest
+capacity in each expert geometry. Smaller capacities use prefix views of these
+buffers and retain their own planning grid, route indices and cached outputs.
+Ranks select the same logical capacity for each step. This requires an
+`ascend-moonep` SDK with `Buffer.create_capacity_pool` support.
+
 The engine switch defaults to false. MoonEP also reads these environment
 parameters:
 

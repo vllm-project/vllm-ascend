@@ -139,11 +139,8 @@ def _moonep_pool_capacities(s_max: int, cost_per_token: int = 32_768) -> list[in
     # the gap between selected capacity and the real step size bounded by
     # the uniform step; unused capacity does not become expert token load.
     #
-    # Two caps bind, and the count one dominates: every Buffer also allocates
-    # its op workspaces as separate VMM physical chunks (~10 per buffer, 16 MiB
-    # scale each), and the driver starts failing with
-    # "aclrtMallocPhysical(...) failed with 207001" past a few dozen buffers
-    # (measured: 51 rungs -> pool init dies; 31 rungs -> fine).
+    # Keep the existing spacing heuristic for shape-specific plans and outputs.
+    # All tiers in this geometry share the largest tier's SHMEM allocation.
     max_rungs = envs.MOONEP_POOL_MAX_TIER_COUNT
     budget = envs.MOONEP_POOL_MEMORY_BUDGET_MB * 2**20
     base = [c for c in (16, 32, 64, 128, 256, 512) if c <= s_max]
@@ -399,24 +396,18 @@ class _MoonEPRuntime:
                 raise ValueError("MoonEP: S*K exceeds the planning int32 range.")
             # The per-rank Slot count is bounded by the local expert count.
             capacities = _moonep_pool_capacities(int(capacity), cost_per_token=K * H * 2)
-            self._buffers[(E, K, H)] = {
-                cap: Buffer(
-                    int(cap),
-                    H,
-                    K,
-                    E,
-                    R,
-                    token_padding=1,
-                    B=resolve_slot_count(E // R),
-                    group=group,
-                    explicitly_destroy=True,
-                    # Keep the SDK's num_sms default. Planning selects its own
-                    # block count and sizes its workspace consistently; only
-                    # MOONEP_PLANNING_NUM_SMS overrides that selection.
-                    **({"use_udma": True} if use_udma else {}),
-                )
-                for cap in capacities
-            }
+            self._buffers[(E, K, H)] = Buffer.create_capacity_pool(
+                capacities,
+                H,
+                K,
+                E,
+                R,
+                token_padding=1,
+                B=resolve_slot_count(E // R),
+                group=group,
+                explicitly_destroy=True,
+                use_udma=use_udma,
+            )
             logger.info(
                 "[moonep-init r%s] stage=pool-ready E=%s K=%s H=%s capacities=%s",
                 get_ep_group().rank_in_group,
