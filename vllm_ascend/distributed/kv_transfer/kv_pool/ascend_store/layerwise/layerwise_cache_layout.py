@@ -49,7 +49,6 @@ class LayerwiseReuseLayout:
 
 
 LAYERWISE_REUSE_BACKING_BYTES = "_layerwise_reuse_backing_bytes"
-LAYERWISE_REUSED_GROUP_IDS = "_layerwise_reused_group_ids"
 _LAYERWISE_REUSE_LAYOUT = "_layerwise_reuse_layout"
 
 

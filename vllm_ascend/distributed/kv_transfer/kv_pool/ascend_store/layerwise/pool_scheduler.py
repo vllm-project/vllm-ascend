@@ -1,6 +1,5 @@
 import time
 from collections.abc import Sequence
-from contextlib import suppress
 from itertools import count
 from typing import Any
 
@@ -16,12 +15,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     resolve_backend,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.dspark_prefix_cache import DSparkPrefixKeys
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.continuation import (
-    continuation_load_masks,
-    continuation_window_pages,
-)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
-    LAYERWISE_REUSED_GROUP_IDS,
     get_layerwise_reuse_backing_bytes,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
@@ -68,11 +62,6 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         self.load_async = False
         self.layerwise_offload = (
             self.use_layerwise_transfer and get_layerwise_reuse_backing_bytes(kv_cache_config) is not None
-        )
-        self._reused_group_ids = (
-            kv_cache_config.kv_transfer_config.kv_connector_extra_config.get(LAYERWISE_REUSED_GROUP_IDS)
-            if self.layerwise_offload and self.pp_size == 1
-            else None
         )
         self.block_key_hybrid = self.use_block_key_layerwise and self.use_hybrid
         self.layerwise_keys = (
@@ -132,28 +121,12 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             cached_tokens = load.kvpool_cached_tokens if self.use_eagle else load.pool_hit_tokens
             if cached_tokens <= 0:
                 continue
-            masks = None
-            if self.cache_coordinator is not None:
-                # Use the worker fallback at a non-checkpoint boundary.
-                with suppress(AssertionError):
-                    masks = self.cache_coordinator.load_mask(request.block_hashes, cached_tokens)
-            groups = self.cacheable_group_ids
-            if self.layerwise_offload and load.layerwise_previous_step and self._reused_group_ids is not None:
-                groups = [group for group in groups if group in self._reused_group_ids]
-                windows = continuation_window_pages(
-                    request, cached_tokens, self.cache_coordinator, self.dcp_size, groups
-                )
-                masks = continuation_load_masks(
-                    request,
-                    cached_tokens,
-                    self.grouped_block_size,
-                    masks,
-                    windows,
-                    self.num_mamba_speculative_blocks_by_group.keys() & set(groups),
-                )
-            for group_id in groups:
-                if self.dspark_prefix_keys is not None and group_id in self.dspark_draft_only_group_ids:
-                    continue
+            masks = (
+                self.cache_coordinator.load_mask(request.block_hashes, cached_tokens)
+                if self.cache_coordinator is not None and cached_tokens % self.cache_transfer_granularity == 0
+                else None
+            )
+            for group_id in self.cacheable_group_ids:
                 block_size = self.grouped_block_size[group_id]
                 first = 0 if self.layerwise_offload else load.vllm_cached_tokens // block_size
                 hashes = get_block_hashes(request.block_hashes, block_size, self.hash_block_size)
@@ -166,7 +139,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
                     if block_hash in seen_hashes[group_id]:
                         continue
                     seen_hashes[group_id].add(block_hash)
-                    for key in self._target_read_keys(group_id, block_hash_to_str(block_hash)):
+                    for key in self._make_layerwise_hit_check_keys(group_id, block_hash_to_str(block_hash)):
                         keys[key] = None
         return list(keys)
 
@@ -499,22 +472,19 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         The protocol helper covers every PP stage and head, and every PCP
         rank for sharded Mamba groups. PCP replicas share one object.
         """
+        assert self.layerwise_keys is not None
         draft_keys = self.dspark_prefix_keys
         if draft_keys is not None and group_id in self.dspark_draft_only_group_ids:
             # Draft-only groups have no ordinary layerwise target object.
             return draft_keys.make_hit_check_keys(block_hash_hex)
-        keys = self._target_read_keys(group_id, block_hash_hex)
-        if draft_keys is not None:
-            keys.extend(draft_keys.make_hit_check_keys(block_hash_hex))
-        return keys
-
-    def _target_read_keys(self, group_id: int, block_hash_hex: str) -> list[str]:
-        assert self.layerwise_keys is not None
         if group_id in self.sharded_mamba_group_ids or group_id in self.num_mamba_speculative_blocks_by_group:
             head_or_tp_ranks = self.tp_size
         else:
             head_or_tp_ranks = self.tp_size // self.put_step
-        return self.layerwise_keys.make_hit_check_keys(group_id, block_hash_hex, head_or_tp_ranks)
+        keys = self.layerwise_keys.make_hit_check_keys(group_id, block_hash_hex, head_or_tp_ranks)
+        if draft_keys is not None:
+            keys.extend(draft_keys.make_hit_check_keys(block_hash_hex))
+        return keys
 
     def _query_layerwise_block_hits(self, keys_by_block: list[list[str]]) -> list[bool]:
         """Probe backend readability and fold physical keys into block hits."""

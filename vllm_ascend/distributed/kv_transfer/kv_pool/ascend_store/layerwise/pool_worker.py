@@ -14,7 +14,9 @@ from vllm.distributed import (
     get_tp_group,
 )
 from vllm.logger import logger
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_utils import BlockHash
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     MambaSpec,
@@ -39,11 +41,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.dspark_prefix_cach
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import (
     KVTransferThread,
-)
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.continuation import (
-    apply_sliding_window_masks,
-    continuation_load_masks,
-    continuation_window_pages,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (
     KVCacheStoreLayerRecvingThread,
@@ -1157,6 +1154,68 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             if last_task is not None:
                 last_task.write_finish_keys.extend(dict.fromkeys(all_save_keys))
 
+    def _get_continuation_window_pages(
+        self, request: ReqMeta, end: int
+    ) -> list[tuple[int, int, Sequence[int] | np.ndarray, slice]]:
+        """Return logical page ranges needed to resume each rotating sliding-window group."""
+        # This calculation uses the spec page size. AscendStore also scales
+        # sliding-window group page sizes under DCP, so require DCP=1 here.
+        if not self.layerwise_offload or self.cache_coordinator is None or self.dcp_size != 1:
+            return []
+        if not self._reused_layers_by_group or end <= 0 or not request.num_prompt_tokens:
+            return []
+        blocks: Sequence[Sequence[int] | np.ndarray] = request.block_ids_by_group
+        if request.block_ids_by_group_np is not None:
+            blocks = request.block_ids_by_group_np
+        pages = []
+        for spec, groups, manager in self.cache_coordinator.attention_groups:
+            if manager is not SlidingWindowManager:
+                continue
+            first = max(0, end - spec.num_retained_tokens) // spec.block_size
+            stop = cdiv(end, spec.block_size)
+            for group in groups:
+                if group not in self._reused_layers_by_group:
+                    continue
+                ids = blocks[group]
+                pages.append((group, spec.block_size, ids, slice(first, stop)))
+        return pages
+
+    @staticmethod
+    def _validate_window_endpoint(
+        request: ReqMeta, group: int, ids: Sequence[int] | np.ndarray, window: slice, *, private_tail: bool = False
+    ) -> None:
+        if (window.start < window.stop or private_tail) and (window.stop > len(ids) or ids[window.stop - 1] == 0):
+            raise ValueError(f"Window endpoint has no allocated page: request={request.req_id} group={group}")
+
+    def _apply_sliding_window_masks(
+        self,
+        request: ReqMeta,
+        windows: Sequence[tuple[int, int, Sequence[int] | np.ndarray, slice]],
+        masks: list[Sequence[bool] | None],
+        *,
+        include_checkpoint: bool,
+    ) -> None:
+        """Select allocated live-window pages and optionally retain checkpoint pages."""
+        private_tail = include_checkpoint and (
+            request.target_token_len > len(request.block_hashes) * self.hash_block_size
+        )
+        for group, block_size, ids, window in windows:
+            self._validate_window_endpoint(request, group, ids, window, private_tail=private_tail)
+            mask = np.zeros(len(ids), dtype=np.bool_)
+
+            if include_checkpoint:
+                checkpoint = masks[group]
+                limit = min(len(ids), request.save_end_token // block_size)
+                if checkpoint is None:
+                    mask[:limit] = True
+                else:
+                    limit = min(limit, len(checkpoint))
+                    mask[:limit] = checkpoint[:limit]
+
+            mask[window] = True
+            mask &= np.not_equal(ids, 0)
+            masks[group] = cast(Sequence[bool], mask)
+
     def _compute_reachable_store_masks(
         self,
         request: ReqMeta,
@@ -1182,17 +1241,15 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 masks = None
         align_groups = getattr(self, "group_uses_align_state", [])
         windows = (
-            continuation_window_pages(
-                request, request.target_token_len, self.cache_coordinator, self.dcp_size, self._reused_layers_by_group
-            )
-            if self.layerwise_offload and request.can_save and self.can_put
+            self._get_continuation_window_pages(request, request.target_token_len)
+            if request.can_save and self.can_put
             else []
         )
         if not windows and not any(align_groups):
             return masks
         result: list[Sequence[bool] | None] = list(masks) if masks is not None else [None] * self.num_kv_cache_groups
         if windows:
-            apply_sliding_window_masks(request, windows, result, checkpoint_hash_block_size=self.hash_block_size)
+            self._apply_sliding_window_masks(request, windows, result, include_checkpoint=True)
         # Mamba align slots can be null even when their token range is
         # reachable. They do not contain a state snapshot. Do not allocate
         # readable pool keys or copy block zero for these holes; the
@@ -1448,17 +1505,28 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 masks = None
         if not self.layerwise_offload or request.load_spec is None or not request.load_spec.layerwise_previous_step:
             return masks
-        windows = continuation_window_pages(
-            request, cached_tokens, self.cache_coordinator, self.dcp_size, self._reused_layers_by_group
-        )
+        windows = self._get_continuation_window_pages(request, cached_tokens)
         reused_state_groups = [
             group_id
             for group_id, uses_align in enumerate(self.group_uses_align_state)
             if uses_align and group_id in self._reused_layers_by_group
         ]
-        return continuation_load_masks(
-            request, cached_tokens, self.grouped_block_size, masks, windows, reused_state_groups
-        )
+        if not windows and not reused_state_groups:
+            return masks
+        result: list[Sequence[bool] | None] = list(masks) if masks is not None else [None] * self.num_kv_cache_groups
+        if windows:
+            self._apply_sliding_window_masks(request, windows, result, include_checkpoint=False)
+        # Mamba restores one state snapshot. At an aligned endpoint the mask
+        # selects the last full page. GVA handles a partial page separately.
+        for group_id in reused_state_groups:
+            block_ids = request.block_ids_by_group[group_id]
+            mask = [False] * len(block_ids)
+            full_blocks, tail_tokens = divmod(cached_tokens, self.grouped_block_size[group_id])
+            last_full_block = full_blocks - 1
+            if tail_tokens == 0 and 0 <= last_full_block < len(block_ids) and block_ids[last_full_block] != 0:
+                mask[last_full_block] = True
+            result[group_id] = mask
+        return tuple(result)
 
     def wait_for_previous_save(self) -> None:
         self._drain_deferred_last_save()

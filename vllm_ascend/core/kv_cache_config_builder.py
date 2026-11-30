@@ -42,7 +42,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_pl
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     LAYERWISE_REUSE_BACKING_BYTES,
-    LAYERWISE_REUSED_GROUP_IDS,
     get_layerwise_reuse_backing_bytes,
 )
 from vllm_ascend.models.deepseek_v41.cache_config import (
@@ -604,11 +603,6 @@ def _attach_transfer_and_speculation_metadata(
             kv_connector_extra_config={
                 **kv_transfer_config.kv_connector_extra_config,
                 LAYERWISE_REUSE_BACKING_BYTES: reuse_layout.kv_cache_tensors[0].size,
-                LAYERWISE_REUSED_GROUP_IDS: tuple(
-                    group_id
-                    for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
-                    if not reuse_layout.reused_cache_names.isdisjoint(group.layer_names)
-                ),
             },
         )
     return kv_cache_config

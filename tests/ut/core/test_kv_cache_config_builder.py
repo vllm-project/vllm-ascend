@@ -42,7 +42,6 @@ from vllm_ascend.core.kv_cache_interface import (
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise import cache_planner
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     LAYERWISE_REUSE_BACKING_BYTES,
-    LAYERWISE_REUSED_GROUP_IDS,
     get_layerwise_reuse_backing_bytes,
 )
 from vllm_ascend.quantization.methods.kv_cache.turboquant import (
@@ -155,7 +154,6 @@ def test_layerwise_offload_budget_uses_one_block_backing(monkeypatch):
     backing_bytes_per_block = builder._get_pool_bytes_per_block(runtime, groups)
     assert backing_bytes_per_block is not None and backing_bytes_per_block == 2 * spec.page_size_bytes
     native_config = builder.get_kv_cache_config_from_groups(runtime, groups, num_blocks=3)
-    assert native_config.kv_transfer_config.kv_connector_extra_config[LAYERWISE_REUSED_GROUP_IDS] == (0,)
     assert native_config.num_blocks == 3
     assert get_layerwise_reuse_backing_bytes(native_config) == 3 * backing_bytes_per_block
     assert LAYERWISE_REUSE_BACKING_BYTES not in runtime.kv_transfer_config.kv_connector_extra_config
