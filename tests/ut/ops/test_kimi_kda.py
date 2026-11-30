@@ -139,60 +139,42 @@ def test_kda_output_norm_uses_checkpoint_epsilon():
     assert attention.o_norm.eps == config.rms_norm_eps
 
 
-def _make_recoverssm_parent(attention, _config, vllm_config, _prefix):
-    """Model the upstream TP-only allocation before Ascend binds PCP heads."""
-    nn.Module.__init__(attention)
-    attention.model_config = vllm_config.model_config
-    attention.quant_config = None
-    attention.num_heads = 96
-    attention.head_dim = 128
-    attention.hidden_size = 8
-    attention.conv_size = 4
-    attention.spec_query_len = 4
-    attention.gate_lower_bound = -5.0
-    attention.projection_size = attention.num_heads * attention.head_dim
-    attention.local_num_heads = attention.num_heads // vllm_config.parallel_config.tensor_parallel_size
-    attention.local_projection_size = attention.local_num_heads * attention.head_dim
-    attention.o_norm = SimpleNamespace(eps=1e-5)
-    attention.conv1d = _make_recoverssm_linear()
-    attention.A_log = nn.Parameter(torch.empty(attention.local_num_heads))
-    attention.dt_bias = nn.Parameter(torch.empty(attention.local_projection_size))
-    attention.use_recoverssm = vllm_config.cache_config.use_kda_recoverssm
-    attention.recoverssm_records = KDARecoverSSMRecords.allocate(
-        vllm_config.scheduler_config.max_num_seqs,
-        attention.local_num_heads,
-        attention.spec_query_len,
-        attention.head_dim,
-        attention.model_config.dtype,
-        torch.device("cpu"),
-    )
-
-
-def _make_recoverssm_linear(*_args, **_kwargs):
-    linear = nn.Module()
-    linear.weight = nn.Parameter(torch.empty(1, 1))
-    linear.quant_method = SimpleNamespace(process_weights_after_loading=lambda: None)
-    return linear
-
-
 def test_recoverssm_records_follow_final_head_partition(monkeypatch):
-    # Exercise the Ascend constructor and PCP projection setup on CPU.
-    monkeypatch.setattr(projection_module.KimiK3DeltaAttention, "__init__", _make_recoverssm_parent)
+    def make_linear(*_args, **_kwargs):
+        layer = nn.Linear(4, 1, bias=False)
+        layer.quant_method = SimpleNamespace(process_weights_after_loading=lambda: None)
+        return layer
+
+    def init_upstream(attn, _config, vllm_config, _prefix):
+        nn.Module.__init__(attn)
+        attn.num_heads = 96
+        attn.head_dim = 128
+        attn.hidden_size = 8
+        attn.conv_size = 4
+        attn.projection_size = attn.num_heads * attn.head_dim
+        attn.quant_config = None
+        attn.o_norm = SimpleNamespace()
+        attn.model_config = vllm_config.model_config
+        attn.use_recoverssm = True
+        attn.spec_query_len = 2
+        attn.recoverssm_records = KDARecoverSSMRecords.allocate(
+            1, 24, 2, 128, attn.model_config.dtype, torch.device("cpu")
+        )
+
+    monkeypatch.setattr(projection_module.KimiK3DeltaAttention, "__init__", init_upstream)
     monkeypatch.setattr(projection_module, "get_pcp_group", lambda: SimpleNamespace(rank_in_group=0))
     monkeypatch.setattr(projection_module, "get_head_parallel_rank", lambda: 0)
-    monkeypatch.setattr(projection_module, "_make_decode_conv1d_weight_loader", lambda *_args: None)
     for name in ("KimiKDAInputParallelLinear", "HeadParallelColumnLinear", "HeadParallelRowLinear"):
-        monkeypatch.setattr(projection_module, name, _make_recoverssm_linear)
+        monkeypatch.setattr(projection_module, name, make_linear)
+
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(dtype=torch.bfloat16),
         parallel_config=SimpleNamespace(tensor_parallel_size=4, prefill_context_parallel_size=4),
-        cache_config=SimpleNamespace(use_kda_recoverssm=True),
-        scheduler_config=SimpleNamespace(max_num_seqs=32),
+        scheduler_config=SimpleNamespace(max_num_seqs=1),
     )
-    attention = AscendKimiK3DeltaAttention(SimpleNamespace(rms_norm_eps=1e-6), vllm_config)
-    records = attention.recoverssm_records
-    assert records.correction.shape[1] == 6
-    assert records.key_gate.shape[1] == 6
+    attn = AscendKimiK3DeltaAttention(SimpleNamespace(rms_norm_eps=1e-6), vllm_config)
+    assert attn.recoverssm_records.correction.shape[1] == 6
+    assert attn.recoverssm_records.key_gate.shape[1] == 6
 
 
 def test_prepare_beta_slices_and_applies_sigmoid_in_fp32():
