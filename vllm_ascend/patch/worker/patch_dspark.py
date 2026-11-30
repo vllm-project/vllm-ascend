@@ -33,6 +33,16 @@ The same-checkpoint fix is a general one; a long-term plan exists to contribute
 it upstream to ``load_dspark_model``.
 
 Mark draft reconstruction so disabled drafts can inherit the target collection phase.
+
+This module also preserves the DSpark draft's ``data_parallel_index``. Upstream
+``_get_dspark_parallel_config`` rebuilds the draft config with ``replace()``.
+``data_parallel_index`` is declared ``init=False``, so ``replace()`` drops it and
+``ParallelConfig.__post_init__`` re-derives it from ``data_parallel_rank``.
+``reconfigure_for_independent_dp_rank()`` has already reset that rank to 0 for
+non-MoE DP while ``data_parallel_index`` intentionally keeps the original DP
+rank. Every replica therefore collapses to index 0 and shares one
+``rank_{tp_rank}_{dp_rank}`` torch.compile cache directory; a warm restart then
+replays graphs compiled for another device and fails with a cross-device error.
 """
 
 from collections.abc import Iterator
@@ -58,6 +68,7 @@ from vllm_ascend.worker.v2.pp_transport import resolve_spec_pp_support
 
 _original_dspark_init = speculator_module.DSparkSpeculator.__init__
 _original_get_draft_quant_config = model_utils.get_draft_quant_config
+_original_get_dspark_parallel_config = getattr(dspark_utils, "_get_dspark_parallel_config", None)
 _original_load_dspark_model = dspark_utils.load_dspark_model
 _original_maybe_share_target_embed = eagle_utils.maybe_share_target_embed
 
@@ -156,6 +167,25 @@ if not vllm_version_is("0.34.0"):
     SpeculativeConfig.apply_draft_overrides = _apply_dspark_draft_overrides
 
 
+def _restore_dp_index_dspark_parallel_config(
+    parallel_config: ParallelConfig, *args: Any, **kwargs: Any
+) -> ParallelConfig:
+    """Keep the DSpark draft config's independent DP replica index.
+
+    ``replace()`` inside upstream ``_get_dspark_parallel_config`` re-runs
+    ``ParallelConfig.__post_init__``, which re-derives ``data_parallel_index``
+    from ``data_parallel_rank``. Non-MoE DP resets that rank to 0, so restore
+    the original index to keep per-replica torch.compile cache dirs distinct.
+
+    Once upstream preserves the field across ``replace()``, writing the same
+    value makes this wrapper a no-op.
+    """
+    assert _original_get_dspark_parallel_config is not None
+    draft_parallel_config = _original_get_dspark_parallel_config(parallel_config, *args, **kwargs)
+    draft_parallel_config.data_parallel_index = parallel_config.data_parallel_index
+    return draft_parallel_config
+
+
 @wraps(_original_dspark_init)
 def _dspark_init(self, vllm_config, device):
     with dspark_context_parallel_config(vllm_config):
@@ -211,3 +241,10 @@ speculator_module.load_dspark_model = _load_dspark_model_with_target_quant
 speculator_module.DSparkSpeculator.__init__ = _dspark_init
 dflash_speculator_module.replace = replace_dspark_config
 dspark_utils.replace = replace_dspark_config
+
+# ``load_dspark_model`` resolves this helper from the module globals at call
+# time, so rebinding the attribute is sufficient. The guard keeps the patch
+# import-safe if a future vLLM renames or removes the helper; the unit tests
+# fail loudly if that happens while ``replace()`` still drops the DP index.
+if _original_get_dspark_parallel_config is not None:
+    dspark_utils._get_dspark_parallel_config = _restore_dp_index_dspark_parallel_config

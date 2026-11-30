@@ -1339,6 +1339,30 @@
 #       verify construction and draft loading at TP1/PCP8/DCP8 with the upstream
 #       implementation. Then remove the DSpark constructor wrapper, topology
 #       context, and the two module-local `replace` overrides.
+#   3. `vllm.v1.worker.gpu.spec_decode.dspark.utils._get_dspark_parallel_config`
+#    Why:
+#       For non-MoE DP, `reconfigure_for_independent_dp_rank()` resets
+#       `data_parallel_rank` to 0 while `data_parallel_index` keeps the original
+#       DP rank. Upstream `_get_dspark_parallel_config` rebuilds the draft config
+#       with `replace()`, which drops the `init=False` `data_parallel_index` and
+#       re-derives it from `data_parallel_rank`. Every DP replica then collapses
+#       to index 0 and shares one `rank_{tp_rank}_{dp_rank}` torch.compile cache
+#       directory; a warm restart replays another replica's graphs and fails
+#       with a cross-device error.
+#    How:
+#       Wrap `_get_dspark_parallel_config`: call the upstream helper, then
+#       restore `data_parallel_index` from the original `parallel_config`.
+#       Writing the same value is a no-op once upstream preserves the field.
+#       The wrapper is installed only when the helper exists, so a future
+#       upstream rename does not break import.
+#    Related PR:
+#       https://github.com/vllm-project/vllm/pull/62062
+#       https://github.com/vllm-project/vllm/pull/66667
+#    Future Plan:
+#       Remove this patch once the vLLM baseline supported by Ascend preserves
+#       `data_parallel_index` across `replace()` (#66667) or restores it inside
+#       `_get_dspark_parallel_config` (#62062). The wrapper is idempotent, so it
+#       can remain as a no-op until the next baseline bump.
 #
 # ** 32. File: worker/patch_model_runner.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
