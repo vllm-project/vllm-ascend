@@ -1,4 +1,0 @@
-pr: 23774
-entries:
-  - category: bugfix
-    text: Fixed sustained repeated output in Kimi K3.1 on Ascend 950DT when FP8 Indexer caches use page-strided views in large shared KV allocations, including PP4/PCP8/DCP8 deployments. No new configuration is required.
