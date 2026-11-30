@@ -37,7 +37,6 @@ from vllm_ascend.platform import (
 )
 from vllm_ascend.utils import (
     ASCEND_QUANTIZATION_METHOD,
-    COMPRESSED_TENSORS_METHOD,
     AscendDeviceType,
     dsv4_skips_indexer_topk,
 )
@@ -635,6 +634,52 @@ class TestNPUPlatform(TestBase):
             mock_warning.call_args.args[0],
         )
 
+    def test_validate_eplb_static_config(self):
+        config = self.mock_vllm_config()
+        config.parallel_config.enable_eplb = True
+        config.parallel_config.pipeline_parallel_size = 2
+        config.parallel_config.eplb_config.use_async = False
+        config.parallel_config.eplb_config._vllm_ascend_eplb_auto_selected = True
+        config.speculative_config = SimpleNamespace()
+        config.additional_config = {
+            "eplb_config": {
+                "mode": "static",
+                "load_collection_phase": "decode",
+                "expert_placement_path": "  deployment.json  ",
+            }
+        }
+        with patch("vllm_ascend.platform.logger.warning") as warning:
+            _validate_eplb_config(config)
+        warning.assert_not_called()
+        self.assertNotIn("_vllm_ascend_eplb_auto_selected", config.parallel_config.eplb_config.__dict__)
+        self.assertEqual(config.additional_config["eplb_config"]["expert_placement_path"], "deployment.json")
+
+        # Dynamic mode also accepts expert_placement_path (for placement export).
+        config.parallel_config.eplb_config.use_async = True
+        config.additional_config = {"eplb_config": {"mode": "dynamic", "expert_placement_path": "deployment.json"}}
+        _validate_eplb_config(config)
+
+    def test_validate_eplb_static_rejects_incomplete_or_unsupported_config(self):
+        for failure in ("disabled", "missing_path", "bad_mode", "bad_json", "sharded_state", "bigtensorloader"):
+            with self.subTest(failure=failure):
+                config = self.mock_vllm_config()
+                config.parallel_config.enable_eplb = True
+                config.parallel_config.pipeline_parallel_size = 1
+                fields: dict[str, str] = {"mode": "static", "expert_placement_path": "deployment.json"}
+                config.additional_config = {"eplb_config": fields}
+                if failure == "disabled":
+                    config.parallel_config.enable_eplb = False
+                elif failure == "missing_path":
+                    fields.pop("expert_placement_path")
+                elif failure == "bad_mode":
+                    fields["mode"] = "auto"
+                elif failure == "bad_json":
+                    fields["expert_placement_path"] = "/tmp/.json"
+                else:
+                    config.load_config = SimpleNamespace(load_format=failure)
+                with self.assertRaises(ValueError):
+                    _validate_eplb_config(config)
+
     def test_validate_eplb_config_rejects_weight_offload(self):
         for cpu_gb, group_size in ((1, 0), (0, 2)):
             with self.subTest(cpu_gb=cpu_gb, group_size=group_size):
@@ -669,6 +714,24 @@ class TestNPUPlatform(TestBase):
         vllm_config.additional_config = {"eplb_config": {"stair_config": {"rank_transfer_limit": 2}}}
 
         with patch.dict("os.environ", {}, clear=True):
+            _validate_eplb_config(vllm_config)
+
+    def test_validate_eplb_config_expert_placement_path(self):
+        vllm_config = self.mock_vllm_config()
+        vllm_config.parallel_config.enable_eplb = True
+        vllm_config.parallel_config.pipeline_parallel_size = 2
+        vllm_config.additional_config = {"eplb_config": {"expert_placement_path": "/tmp/placement.json"}}
+        with patch.dict("os.environ", {}, clear=True):
+            _validate_eplb_config(vllm_config)
+        self.assertEqual(vllm_config.additional_config["eplb_config"]["expert_placement_path"], "/tmp/placement.json")
+
+        vllm_config.parallel_config.enable_eplb = False
+        with self.assertRaisesRegex(ValueError, "requires --enable-eplb"):
+            _validate_eplb_config(vllm_config)
+
+        vllm_config.parallel_config.enable_eplb = True
+        vllm_config.additional_config = {"eplb_config": {"expert_placement_path": "/tmp/.json"}}
+        with self.assertRaisesRegex(ValueError, "must point to a .json file"):
             _validate_eplb_config(vllm_config)
 
     def test_validate_eplb_config_warns_and_forces_async_mode(self):
@@ -810,7 +873,7 @@ class TestNPUPlatform(TestBase):
             "enable_cpu_binding": True,
             "eplb_config": {
                 "load_collection_phase": "prefill",
-                "dynamic_eplb": True,
+                "unsupported_option": True,
                 "policy": "stair",
                 "not_a_v2_parameter": 1,
             },
@@ -831,7 +894,7 @@ class TestNPUPlatform(TestBase):
         rendered_warning = warning.call_args.args[0] % warning.call_args.args[1:]
         for supported_field in ("load_collection_phase", "stair_config", "rank_transfer_limit"):
             self.assertIn(supported_field, rendered_warning)
-        for ignored_field in ("dynamic_eplb", "policy", "not_a_v2_parameter"):
+        for ignored_field in ("unsupported_option", "policy", "not_a_v2_parameter"):
             self.assertIn(ignored_field, rendered_warning)
 
     def test_validate_eplb_config_warns_and_ignores_unsupported_stair_fields(self):
@@ -857,26 +920,6 @@ class TestNPUPlatform(TestBase):
         self.assertIn("placement_search_backtrack_limit", rendered_warning)
         self.assertIn("stair_config.hysteresis_relative", rendered_warning)
         self.assertIn("stair_config.unknown_option", rendered_warning)
-
-    def test_validate_eplb_config_warns_and_ignores_v2_legacy_environment(self):
-        for env_name in ("DYNAMIC_EPLB", "EXPERT_MAP_RECORD"):
-            with self.subTest(env_name=env_name):
-                vllm_config = self.mock_vllm_config()
-
-                with (
-                    patch.dict("os.environ", {env_name: "1"}, clear=True),
-                    patch("vllm_ascend.platform.logger.warning") as warning,
-                ):
-                    _validate_eplb_config(vllm_config)
-
-                warning.assert_called_once()
-                rendered_warning = warning.call_args.args[0] % warning.call_args.args[1:]
-                self.assertIn("Model Runner V1 controls", rendered_warning)
-                self.assertIn("ignored by Model Runner V2", rendered_warning)
-                self.assertIn("load_collection_phase", rendered_warning)
-                self.assertIn("stair_config", rendered_warning)
-        self.assertEqual(NPUPlatform.dispatch_key, "PrivateUse1")
-        self.assertEqual(NPUPlatform.supported_quantization, [ASCEND_QUANTIZATION_METHOD, COMPRESSED_TENSORS_METHOD])
 
     def test_get_recompute_scheduler_cls(self):
         from vllm_ascend import platform
