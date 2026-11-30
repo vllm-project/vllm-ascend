@@ -28,6 +28,7 @@ class CpuTile:
     constexpr = int
     float32 = torch.float32
     arange = staticmethod(torch.arange)
+    zeros = staticmethod(lambda shape, dtype: torch.zeros(shape, dtype=dtype))
     static_range = staticmethod(range)
     sum = staticmethod(torch.sum)
     rsqrt = staticmethod(torch.rsqrt)
@@ -169,6 +170,7 @@ def test_final_combine_norm_materializes_residual_first(rows, width, channels, p
             gate.stride(0),
             combined.stride(0),
             normalized.stride(0),
+            rows,
             width,
             channels,
             has_injection,
@@ -245,6 +247,7 @@ def test_segmented_norm_reuses_block_and_preserves_reference(
             gate.stride(0),
             combined.stride(0),
             normalized.stride(0),
+            rows,
             width,
             channels,
             has_injection,
@@ -323,3 +326,110 @@ def test_combine_final_dispatches_rowpair_only_in_validated_regime(rows, enabled
     else:
         assert isinstance(result, torch.Tensor)
         assert len(kernel_calls) == 1
+
+
+@pytest.mark.parametrize(("valid_rows", "padded_rows"), [(40, 48), (88, 96)])
+def test_padded_rows_zero_tail_without_reading_past_valid_rows(valid_rows, padded_rows):
+    path = Path(__file__).resolve().parents[3] / "vllm_ascend/ops/triton/qwen4_exp/hc.py"
+    names = {
+        "_grouped_gemma_rmsnorm_kernel",
+        "_hc_combine_norm_kernel",
+        "_hc_store_segmented_norm",
+        "_hc_combine_final_norm_segmented_kernel",
+    }
+    functions = [
+        node
+        for node in ast.parse(path.read_text(encoding="utf-8")).body
+        if isinstance(node, ast.FunctionDef) and node.name in names
+    ]
+    for node in functions:
+        node.decorator_list.clear()
+    tile = CpuTile()
+    scope = {"tl": tile}
+    exec(compile(ast.Module(body=functions, type_ignores=[]), str(path), "exec"), scope)
+
+    width, channels = 64, 4
+    hidden = width * channels
+    rng = torch.Generator().manual_seed(2026)
+    residual = torch.randn((valid_rows, hidden), generator=rng, dtype=torch.bfloat16)
+    block = torch.randn((valid_rows, width), generator=rng, dtype=torch.bfloat16)
+    gate = torch.randn((valid_rows, channels), generator=rng, dtype=torch.bfloat16)
+    weights = torch.randn((hidden,), generator=rng, dtype=torch.float32)
+
+    gemma_out = torch.full((padded_rows, hidden), float("nan"), dtype=torch.bfloat16)
+    for program in range(padded_rows * channels):
+        tile.program = program
+        scope["_grouped_gemma_rmsnorm_kernel"](
+            Pointer(residual),
+            Pointer(weights),
+            Pointer(gemma_out),
+            residual.stride(0),
+            gemma_out.stride(0),
+            valid_rows,
+            width,
+            width,
+            channels,
+            False,
+            1e-6,
+            HAS_PAD_ROWS=True,
+        )
+    assert not torch.isnan(gemma_out).any()
+    assert torch.equal(gemma_out[valid_rows:], torch.zeros_like(gemma_out[valid_rows:]))
+
+    combined = torch.full((valid_rows, hidden), float("nan"), dtype=torch.bfloat16)
+    normalized = torch.full((padded_rows, hidden), float("nan"), dtype=torch.bfloat16)
+    if valid_rows < 80:
+        for program in range(padded_rows * channels):
+            tile.program = program
+            scope["_hc_combine_norm_kernel"](
+                Pointer(residual),
+                Pointer(block),
+                Pointer(gate),
+                Pointer(weights),
+                Pointer(combined),
+                Pointer(normalized),
+                residual.stride(0),
+                block.stride(0),
+                gate.stride(0),
+                combined.stride(0),
+                normalized.stride(0),
+                valid_rows,
+                width,
+                channels,
+                True,
+                False,
+                width,
+                1e-6,
+                FINAL_INJECTION=True,
+                HAS_PAD_ROWS=True,
+            )
+    else:
+        for program in range(padded_rows * 2):
+            tile.program = program
+            scope["_hc_combine_final_norm_segmented_kernel"](
+                Pointer(residual),
+                Pointer(block),
+                Pointer(gate),
+                Pointer(weights),
+                Pointer(combined),
+                Pointer(normalized),
+                residual.stride(0),
+                block.stride(0),
+                gate.stride(0),
+                combined.stride(0),
+                normalized.stride(0),
+                valid_rows,
+                width,
+                channels,
+                True,
+                False,
+                width,
+                0,
+                2,
+                2,
+                1e-6,
+                HAS_PAD_ROWS=True,
+            )
+    assert not torch.isnan(combined).any()
+    assert not torch.isnan(normalized).any()
+    assert torch.equal(normalized[valid_rows:], torch.zeros_like(normalized[valid_rows:]))
