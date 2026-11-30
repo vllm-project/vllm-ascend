@@ -288,7 +288,7 @@ a5:
         os: linux-aarch64-a5-8
         config_file_path: GLM-5.3-W4A4C8-MTP-A5.yaml
         config_base_path: tests/SIT/cases/models/configs/GLM
-      # Merge only after PCP8 hardware/baseline validation.
+      # PCP8 baseline calibrated from three independent A5 restarts.
       - name: glm-5.3-flash-w8a8-mxfp8-a5-pcp8
         os: linux-aarch64-a5-8
         config_file_path: GLM-5.3-Flash-W8A8-MXFP8-A5-PCP8.yaml
