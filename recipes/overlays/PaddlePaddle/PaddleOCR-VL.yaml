@@ -35,6 +35,8 @@ variants:
           CPU_AFFINITY_CONF: '1'
           PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
 meta:
+  default_variant:
+    ascend_910b4: ascend_bf16
   hardware:
     ascend_910b4: supported
 # The selected 910B4 profile is one non-scalable NPU; do not inherit the
