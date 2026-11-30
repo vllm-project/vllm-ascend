@@ -37,16 +37,17 @@ if HAS_TRITON:
         col = block % (w // MERGE) * MERGE + local % MERGE
         # Like linspace, compute the second half from the endpoint. Clamp both
         # neighbors so floating-point rounding cannot read past the table.
-        y = tl.where(row < h // 2, row * h_scale, NUM_GRID - 1 - (h - 1 - row) * h_scale)
-        x = tl.where(col < w // 2, col * w_scale, NUM_GRID - 1 - (w - 1 - col) * w_scale)
-        y = tl.where(h == 1, 0.0, tl.minimum(tl.maximum(y, 0.0), NUM_GRID - 1))
-        x = tl.where(w == 1, 0.0, tl.minimum(tl.maximum(x, 0.0), NUM_GRID - 1))
+        grid_max = tl.full((), NUM_GRID - 1, tl.float32)
+        y = tl.where(row < h // 2, row.to(tl.float32) * h_scale, grid_max - (h - 1 - row).to(tl.float32) * h_scale)
+        x = tl.where(col < w // 2, col.to(tl.float32) * w_scale, grid_max - (w - 1 - col).to(tl.float32) * w_scale)
+        y = tl.where(h == 1, 0.0, tl.minimum(tl.maximum(y, 0.0), grid_max))
+        x = tl.where(w == 1, 0.0, tl.minimum(tl.maximum(x, 0.0), grid_max))
         y0 = y.to(tl.int32)
         x0 = x.to(tl.int32)
         y1 = tl.minimum(y0 + 1, NUM_GRID - 1)
         x1 = tl.minimum(x0 + 1, NUM_GRID - 1)
-        dy = y - y0
-        dx = x - x0
+        dy = y - y0.to(tl.float32)
+        dx = x - x0.to(tl.float32)
         w11 = dy * dx
         w10 = dy - w11
         w01 = dx - w11
