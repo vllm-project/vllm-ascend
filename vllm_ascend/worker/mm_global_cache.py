@@ -30,6 +30,10 @@ from pathlib import Path
 import torch
 
 _STALE_TMP_SECONDS = 3600
+# Bound host memory retained by embeddings waiting for the disk writer. The
+# disk quota does not bound this queue: misses keep producing CPU snapshots
+# faster than the single writer can persist them.
+_DEFAULT_MAX_PENDING_BYTES = 512 * 1024**2
 
 
 class GlobalMMEmbeddingCache:
@@ -41,11 +45,15 @@ class GlobalMMEmbeddingCache:
     results between independent vLLM processes.
     """
 
-    def __init__(self, root: str, max_bytes: int) -> None:
+    def __init__(self, root: str, max_bytes: int, max_pending_bytes: int | None = None) -> None:
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.max_bytes = max(0, max_bytes)
+        self.max_pending_bytes = _DEFAULT_MAX_PENDING_BYTES if max_pending_bytes is None else max(0, max_pending_bytes)
         self._lock = threading.Lock()
+        self._size = 0
+        self._pending_bytes = 0
+        self._inflight: set[str] = set()
         self._remove_stale_tmp_files()
         self._size = self._scan_size()
         self._executor = ThreadPoolExecutor(max_workers=1)
@@ -92,29 +100,69 @@ class GlobalMMEmbeddingCache:
         with contextlib.suppress(OSError):
             path.unlink()
 
+    def _copy_to_cpu(self, value: torch.Tensor) -> tuple[torch.Tensor, object | None]:
+        """Snapshot ``value`` to CPU and return an event the writer must wait on.
+
+        ``non_blocking=True`` only queues a device-to-host copy. The returned
+        CPU buffer must not be read until the recorded event has completed, so
+        the background writer synchronizes it before serializing.
+        """
+        npu = getattr(torch, "npu", None)
+        if value.device.type != "cpu" and npu is not None and hasattr(npu, "Event"):
+            cpu_value = value.detach().to("cpu", non_blocking=True)
+            event = npu.Event()
+            event.record()
+            return cpu_value, event
+        # CPU input, or an accelerator without event support: use a blocking
+        # copy so the buffer is complete before it is handed to the writer.
+        return value.detach().to("cpu"), None
+
     def put(self, mm_hash: str, value: torch.Tensor) -> None:
         if self.max_bytes <= 0 or value.numel() == 0:
             return
         path = self._path(mm_hash)
-        if path.exists():
-            return
-        cpu_value = value.detach().to("cpu", non_blocking=True)
-        self._executor.submit(self._write, path, cpu_value)
-
-    def _write(self, path: Path, cpu_value: torch.Tensor) -> None:
-        tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-        try:
-            torch.save(cpu_value, tmp)
-        except Exception:
-            tmp.unlink(missing_ok=True)
-            return
-        try:
-            os.replace(tmp, path)
-        except OSError:
-            tmp.unlink(missing_ok=True)
-            return
+        nbytes = value.numel() * value.element_size()
         with self._lock:
-            self._evict_locked()
+            if path.exists() or mm_hash in self._inflight:
+                return
+            if self._pending_bytes + nbytes > self.max_pending_bytes:
+                return
+            # Reserve before the copy so concurrent puts observe the pending
+            # budget, and deduplicate keys that are still being written.
+            self._inflight.add(mm_hash)
+            self._pending_bytes += nbytes
+        try:
+            cpu_value, event = self._copy_to_cpu(value)
+            self._executor.submit(self._write, mm_hash, path, cpu_value, event, nbytes)
+        except Exception:
+            self._release(mm_hash, nbytes)
+
+    def _release(self, mm_hash: str, nbytes: int) -> None:
+        with self._lock:
+            self._inflight.discard(mm_hash)
+            self._pending_bytes = max(0, self._pending_bytes - nbytes)
+
+    def _write(self, mm_hash: str, path: Path, cpu_value: torch.Tensor, event: object | None, nbytes: int) -> None:
+        try:
+            if event is not None:
+                # Without this wait, torch.save can serialize a partially
+                # copied CPU buffer produced by an async D2H transfer.
+                event.synchronize()  # type: ignore[attr-defined]
+            tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            try:
+                torch.save(cpu_value, tmp)
+            except Exception:
+                tmp.unlink(missing_ok=True)
+                return
+            try:
+                os.replace(tmp, path)
+            except OSError:
+                tmp.unlink(missing_ok=True)
+                return
+            with self._lock:
+                self._evict_locked()
+        finally:
+            self._release(mm_hash, nbytes)
 
     def flush(self) -> None:
         """Wait for queued writes to complete (tests and shutdown)."""
