@@ -1,0 +1,147 @@
+# Source: https://github.com/vllm-project/vllm/blob/43b5a7585b9fec9465d4a2440de0b0d869702ed7/recipes/models/moonshotai/Kimi-K2-Thinking.yaml
+# Extracted with vllm-project/recipes@8778480e33dcbbbe5353eae8490004b7c1e698ac.
+variants:
+  ascend_bf16:
+    model_id: moonshotai/Kimi-K2-Thinking
+    precision: bf16
+    label: BF16 (Ascend)
+    vram_minimum_gb: 1024
+    supported_hardware:
+      - ascend_910c
+    min_vllm_version: '0.23.0rc1'
+    tp: 16
+    description: >-
+      Native checkpoint served with TP16 on one Atlas 800 A3 (64 GB x 16) node,
+      as documented and validated in the vLLM-Ascend Kimi-K2-Thinking tutorial.
+      A re-run on the nightly-main-a3 image (2026-11-24) verified gsm8k
+      flexible-extract 0.9007 / strict-match 0.8317 (full 1319-item set).
+    extra_args:
+      - '--served-model-name'
+      - Kimi-K2-Thinking
+      - '--max-model-len'
+      - '8192'
+      - '--max-num-batched-tokens'
+      - '8192'
+      - '--max-num-seqs'
+      - '12'
+      - '--gpu-memory-utilization'
+      - '0.9'
+      - '--trust-remote-code'
+      - '--enable-expert-parallel'
+      - '--no-enable-prefix-caching'
+      - '--compilation-config'
+      - '{"cudagraph_capture_sizes": [16, 32]}'
+    extra_env:
+      HCCL_BUFFSIZE: '1024'
+      TASK_QUEUE_ENABLE: '1'
+      OMP_PROC_BIND: 'false'
+      HCCL_OP_EXPANSION_MODE: AIV
+      PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
+    hardware_overrides:
+      ascend_910c:
+        docker_image: quay.io/ascend/vllm-ascend:v0.23.0rc1-a3
+        docker_shm_size: 1g
+        docker_serve_command: vllm serve
+
+meta:
+  hardware:
+    ascend_910c: verified
+
+strategy_hardware:
+  single_node_tp:
+    ascend_910c: supported
+    ascend_950dt: unsupported
+  single_node_tep:
+    ascend_910c: unsupported
+    ascend_950dt: unsupported
+  single_node_dep:
+    ascend_910c: unsupported
+    ascend_950dt: unsupported
+  multi_node_tp:
+    ascend_910c: unsupported
+    ascend_950dt: unsupported
+  multi_node_tp_pp:
+    ascend_910c: unsupported
+    ascend_950dt: unsupported
+  multi_node_dep:
+    ascend_910c: unsupported
+    ascend_950dt: unsupported
+  multi_node_tep:
+    ascend_910c: unsupported
+    ascend_950dt: unsupported
+  pd_cluster:
+    ascend_910c: unsupported
+    ascend_950dt: unsupported
+
+strategy_min_gpus:
+  ascend_910c: 64
+
+hardware_notes:
+  ascend_910c:
+    title: Quantization-config targets edit
+    body: >-
+      Per the vLLM-Ascend tutorial, edit
+      `quantization_config.config_groups.group_0.targets` from `["Linear"]` to
+      `["MoE"]` in `config.json` before serving. Known issue (verified
+      2026-11-24): with the targets edit applied, the nightly-main-a3 image
+      (vLLM 0.33.0) hits an NPU OOM on all 16 dies during weight loading; the
+      accuracy numbers below were produced with the un-edited `config.json`,
+      the same condition as the tutorial's published accuracy section.
+
+guide_sections:
+  ascend: |
+    ### Huawei Ascend 910C (Atlas 800 A3)
+
+    The [official tutorial](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Kimi-K2-Thinking.html)
+    deploys Kimi-K2-Thinking on one Atlas 800 A3 node (16 x 64 GB NPUs) with
+    TP16. Select **BF16 (Ascend)** in the builder; other inherited variants are
+    GPU-only and are not validated for Ascend.
+
+    - **Weights:** download `moonshotai/Kimi-K2-Thinking` (about 1 TB, 62
+      safetensors shards plus custom modeling/tokenizer files) and edit
+      `quantization_config.config_groups.group_0.targets` from `["Linear"]` to
+      `["MoE"]` in `config.json` as the tutorial directs (see the note above
+      on the nightly-image OOM issue).
+    - **Image:** use the `-a3` image tag, `quay.io/ascend/vllm-ascend:v0.23.0rc1-a3`.
+    - **Served name:** the command pins `--served-model-name Kimi-K2-Thinking`;
+      requests must use exactly that name (without it, short model names fail
+      to resolve).
+    - **CudaGraph:** `--compilation-config '{"cudagraph_capture_sizes": [16, 32]}'`
+      is required on TP16 — the default capture sizes trip a vLLM assertion on
+      current images (verified on the nightly-main-a3 image, vLLM
+      0.33.0, 2026-11-24).
+    - **Prefix caching:** the validated baseline disables it via
+      `--no-enable-prefix-caching`; remove that flag and add
+      `--enable-prefix-caching` to opt in.
+
+    #### Launch command
+
+    ```bash
+    export HCCL_BUFFSIZE=1024
+    export TASK_QUEUE_ENABLE=1
+    export OMP_PROC_BIND=false
+    export HCCL_OP_EXPANSION_MODE=AIV
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+
+    vllm serve /path/to/Kimi-K2-Thinking \
+        --tensor-parallel-size 16 \
+        --served-model-name Kimi-K2-Thinking \
+        --max-model-len 8192 \
+        --max-num-batched-tokens 8192 \
+        --max-num-seqs 12 \
+        --gpu-memory-utilization 0.9 \
+        --trust-remote-code \
+        --enable-expert-parallel \
+        --no-enable-prefix-caching \
+        --compilation-config '{"cudagraph_capture_sizes": [16, 32]}' \
+        --port 8000
+    ```
+
+    #### Accuracy reference
+
+    Full-set re-run on the nightly-main-a3 image (vLLM 0.33.0,
+    2026-11-24, lm-eval 0.4.13, gsm8k 5-shot with chat template, greedy
+    decoding): flexible-extract 0.9007 / strict-match 0.8317 (1319 items,
+    no limit), vs the tutorial's published 0.8992 / 0.8453
+    (measured on v0.20.2rc1). AISBench gsm8k (1319 items, 4-shot CoT) =
+    96.06 on the same image.
