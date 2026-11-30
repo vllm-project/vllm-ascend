@@ -311,7 +311,10 @@ python -c "from cann_ops_transformer.ops.attention.generic_block_sparse_attentio
 **Prefix cache retention.** For cold-cache workloads with a long shared prefix and different suffixes, compare the default
 retention policy with `--prefix-cache-retention-interval None` on the instance that runs Prefill.
 Use the documented prefix-caching configuration for your topology and keep the experimental support limits.
-See [Prefix Cache Retention](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#prefix-cache-retention) for the trade-offs.
+Dense retention keeps eligible prefill checkpoints and can increase cache usage.
+Compare prefix-hit tokens, TTFT, and cache usage in separate cold and prewarmed runs.
+If cache capacity is limited, also compare a positive interval aligned to the scheduler block size.
+See the [vLLM argument reference](https://docs.vllm.ai/en/latest/configuration/engine_args/#-prefix-cache-retention-interval) for parameter values.
 
 ### 5.1 Single-Node Online Deployment
 
