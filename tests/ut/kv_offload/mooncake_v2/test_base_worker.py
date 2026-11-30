@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import ctypes
+import json
+import os
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -295,19 +297,22 @@ def test_shared_page_handles_mixed_dtype_views() -> None:
     assert worker._get_shared_page_metadata((k_cache, scale_cache)) == (raw_cache.data_ptr(), 64, (48,), 1)
 
 
-def test_register_kv_caches_publishes_raw_slot_for_component_major_mla_views(monkeypatch) -> None:
-    spec = MLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=576, dtype=torch.float16)
-    raw_cache = torch.empty(4 * 128 * 576, dtype=torch.float16)
-    slot_elems = 128 * 576
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("block_scale", [1, 12])
+@pytest.mark.parametrize("padding", [0, 32])
+def test_register_kv_caches_publishes_component_major_mla_views(monkeypatch, dtype, block_scale, padding) -> None:
+    spec = MLAAttentionSpec(block_size=128 * block_scale, num_kv_heads=1, head_size=576, dtype=dtype)
+    slot_elems = 128 * 576 + padding
+    raw_cache = torch.empty(4 * block_scale * slot_elems, dtype=dtype)
     nope_cache = torch.as_strided(
         raw_cache,
-        size=(4, 128, 1, 512),
+        size=(4 * block_scale, 128, 1, 512),
         stride=(slot_elems, 512, 512, 1),
         storage_offset=0,
     )
     rope_cache = torch.as_strided(
         raw_cache,
-        size=(4, 128, 1, 64),
+        size=(4 * block_scale, 128, 1, 64),
         stride=(slot_elems, 64, 64, 1),
         storage_offset=128 * 512,
     )
@@ -330,7 +335,7 @@ def test_register_kv_caches_publishes_raw_slot_for_component_major_mla_views(mon
     worker.kv_cache_config = config
     worker.engine_id = "engine-d"
     worker.te_rpc_port = 9000
-    worker.block_size = 128
+    worker.block_size = 128 * block_scale
     worker.side_channel_host = "10.0.0.1"
     worker.handshake_port = 5000
     transfer_engine = MagicMock()
@@ -341,13 +346,23 @@ def test_register_kv_caches_publishes_raw_slot_for_component_major_mla_views(mon
 
     metadata = worker.xfer_handshake_metadata
     assert metadata is not None
-    assert metadata.kv_caches_base_addr == [[raw_cache.data_ptr()]]
-    assert metadata.block_strides == [[slot_elems * raw_cache.element_size()]]
-    assert metadata.block_lens == [[slot_elems * raw_cache.element_size()]]
-    assert metadata.block_shapes == [[(slot_elems,)]]
+    element_size = raw_cache.element_size()
+    if padding:
+        # Hybrid page padding is not part of either tensor. Publish separate
+        # component ranges with the physical stride, never a truncated page.
+        assert metadata.kv_caches_base_addr == [[nope_cache.data_ptr(), rope_cache.data_ptr()]]
+        assert metadata.block_strides == [[slot_elems * element_size] * 2]
+        assert metadata.block_lens == [[128 * 512 * element_size, 128 * 64 * element_size]]
+        assert metadata.block_shapes == [[(128, 1, 512), (128, 1, 64)]]
+        assert metadata.block_size_scales == [[block_scale, block_scale]]
+    else:
+        assert metadata.kv_caches_base_addr == [[raw_cache.data_ptr()]]
+        assert metadata.block_strides == [[slot_elems * element_size]]
+        assert metadata.block_lens == [[slot_elems * element_size]]
+        assert metadata.block_shapes == [[(slot_elems,)]]
+        assert metadata.block_size_scales == [[block_scale]]
     assert metadata.indexer_replication_sizes == [0]
     assert metadata.cp_kv_cache_interleave_size == 16
-    assert metadata.block_size_scales == [[1]]
 
 
 def test_component_major_mla_binding_rejects_token_interleaved_parent() -> None:
@@ -622,6 +637,7 @@ def make_worker_config(
             is_kv_producer=is_producer,
             kv_role="kv_consumer" if is_consumer else "kv_producer",
             kv_port=6000,
+            kv_connector_extra_config={},
         ),
         cache_config=SimpleNamespace(block_size=16),
         parallel_config=SimpleNamespace(
@@ -667,6 +683,27 @@ def patch_worker_runtime(
         )
     monkeypatch.setattr(torch.npu, "current_device", MagicMock(return_value=7))
     return global_te, tp_group
+
+
+@pytest.mark.parametrize(
+    ("is_producer", "extra", "expected_qos"),
+    [(False, {}, 3), (False, {"qos_priority": 0}, 0), (True, {"qos_priority": 7}, 7)],
+)
+def test_worker_qos_at_engine_initialization(monkeypatch, is_producer, extra, expected_qos):
+    config = make_worker_config(is_consumer=not is_producer, is_producer=is_producer)
+    config.kv_transfer_config.kv_connector_extra_config = extra
+    env = "ASCEND_GLOBAL_RESOURCE_CONFIG"
+    initial = {"comm_resource_config.qos": 3, "store": {"comm_resource_config.qos": 2}}
+    monkeypatch.setenv(env, json.dumps(initial))
+    global_te, _ = patch_worker_runtime(monkeypatch)
+
+    def get_engine(host, device_name):
+        assert json.loads(os.environ[env]) == {**initial, "comm_resource_config.qos": expected_qos}
+        return global_te.get_transfer_engine.return_value
+
+    global_te.get_transfer_engine.side_effect = get_engine
+    MooncakeBaseConnectorWorker(config, "engine", SimpleNamespace(num_blocks=1))
+    global_te.get_transfer_engine.assert_called_once()
 
 
 @pytest.mark.parametrize("independent_dp", [True, False], ids=["dense", "moe"])
