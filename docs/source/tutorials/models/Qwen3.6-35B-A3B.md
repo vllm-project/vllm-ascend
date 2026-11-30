@@ -334,7 +334,7 @@ Run P and D in separate terminals inside the container. Both services use the sa
 
 #### 5.2.1 Prefill Service
 
-Create `run_p.sh` on the 950DT host and set its NIC and IP. This service uses device 0, TP=1, DP=1, and HTTP port `30060`.
+Create `run_p.sh` inside the 950DT container and set its NIC and IP. This service uses device 0, TP=1, DP=1, and HTTP port `30060`.
 
 ```bash
 #!/usr/bin/env bash
@@ -416,7 +416,7 @@ If P does not become ready, check the visible NPU, the NIC and `local_ip` mappin
 
 #### 5.2.2 Decode Service
 
-Create `run_d.sh` on the same 950DT host. Set the same NIC and IP as P. D uses device 1, TP=1, DP=1, and HTTP port `30050`. It is a separate service instance, so no cross-node DP rank or DP RPC port is needed.
+Create `run_d.sh` inside the same 950DT container. Set the same NIC and IP as P. D uses device 1, TP=1, DP=1, and HTTP port `30050`. It is a separate service instance, so no cross-node DP rank or DP RPC port is needed.
 
 ```bash
 #!/usr/bin/env bash
