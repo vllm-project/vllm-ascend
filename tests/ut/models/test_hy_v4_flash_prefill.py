@@ -9,7 +9,7 @@ import pytest
 import torch
 
 from vllm_ascend.hisparse.c8 import pack_c8_components
-from vllm_ascend.models.hy_v4_flash import attention
+from vllm_ascend.models.hy_v4_flash import attention, attention_metadata
 from vllm_ascend.models.hy_v4_flash import c8_attention as c8_attention
 from vllm_ascend.models.hy_v4_flash import config as hy4_config
 
@@ -22,8 +22,8 @@ def test_prefill_attention_uses_current_layer_metadata(monkeypatch, other_layer_
     if other_layer_first:
         entries.reverse()
     context = SimpleNamespace(attn_metadata=dict(entries))
-    monkeypatch.setattr(attention, "get_forward_context", lambda: context)
-    monkeypatch.setattr(attention, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(attention_metadata, "get_forward_context", lambda: context)
+    monkeypatch.setattr(attention_metadata, "is_forward_context_available", lambda: True)
     layer = attention.AscendHYV4FlashAttention.__new__(attention.AscendHYV4FlashAttention)
     torch.nn.Module.__init__(layer)
     layer.layer_name = layer_name
