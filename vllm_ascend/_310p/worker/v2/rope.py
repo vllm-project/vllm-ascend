@@ -111,10 +111,11 @@ class Ascend310PRopeState:
 
         # Copy only the active columns: the staging buffer is sized for the full
         # max_num_tokens, but a decode step stages a handful of tokens. Per-dim
-        # row slices are contiguous, so each copy stays on the fast H2D path.
+        # row slices are contiguous. Complete H2D before the next step
+        # rewrites this shared host staging buffer.
         active = num_tokens_after_padding
         for dim in range(self.num_dims):
-            self.positions[dim, :active].copy_(self.positions_cpu[dim, :active], non_blocking=True)
+            self.positions[dim, :active].copy_(self.positions_cpu[dim, :active])
 
     def get_positions(self, num_tokens: int) -> torch.Tensor:
         return self.positions[:, :num_tokens]

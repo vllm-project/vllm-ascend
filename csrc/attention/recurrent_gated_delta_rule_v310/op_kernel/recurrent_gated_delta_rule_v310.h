@@ -595,6 +595,12 @@ private:
                 Compute(curSingleV, curQKOffset, curVOffset);
                 CopyOutAttn(attnOffset, curSingleV);
                 CopyOutState(curStateOutOffset, curSingleV);
+                if (seq_i + 1 < static_cast<uint64_t>(seq1)) {
+                    // Match the state a separate launch would reload from GM.
+                    LocalTensor<outType> roundedState = stateOutBuf_.Get<outType>();
+                    CastOrCopy(stateInUb, roundedState, AscendC::RoundMode::CAST_NONE, alignK_ * curSingleV);
+                    AscendC::PipeBarrier<PIPE_V>();
+                }
             }
             WaitFlag<HardEvent::MTE3_V>(evtMte3V_);
         }
