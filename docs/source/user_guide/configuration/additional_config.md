@@ -427,13 +427,39 @@ speculative configuration and add the following to `additional_config`.
 ```
 
 Omit `tree_spec_config` to keep the standard decoding path. When supplied, it
-must be an object with an integer `budget` from 1 through 128. Its only optional
-field is `candidate_size`, which defaults to 64 and must be 64. A null value,
-an empty object, or an `enabled` field raises a configuration error.
+must be an object with the following fields.
+
+| Field | Type | Default | Behavior |
+| --- | --- | --- | --- |
+| `budget` | Integer, 1–128 | Required | Maximum number of non-root nodes per request. |
+| `candidate_size` | Integer | `64` | Must be 64 for the supported DFlash2 checkpoint. |
+| `budget_by_batch_size` | List of `[min_decode_requests, budget]` integer pairs | `[]` | Use the last matching budget for the current decode load. Thresholds start at 1 or higher and strictly increase. Budgets are positive and strictly decrease from `budget`. |
+
+A null value, an empty object, or an `enabled` field raises a configuration error.
 
 The budget counts non-root nodes per request. With budget 32, the target
 verifies up to 33 rows per request and the draft runs 16 query rows.
-Asynchronous scheduling reserves space for every proposed tree node.
+To adapt verification for a variable load, set ranges in the same object.
+
+```json
+{
+  "tree_spec_config": {
+    "budget": 32,
+    "budget_by_batch_size": [[4, 16], [8, 8]]
+  }
+}
+```
+
+The scheduler counts running requests outside prefill at the start of each
+step. This example admits up to 32 nodes below four requests, 16 nodes from
+four to seven requests, and eight nodes from eight requests onward. The
+drafter and its buffer capacity still use the full configured budget. Sync
+and async schedulers verify only the admitted prefix of each proposal.
+
+FULL ACLGraph replay uses width-specific shapes where the capture settings
+allow them. Mixed widths and widths without a compatible capture use eager
+verification. Tune the thresholds by comparing throughput and P95 TPOT with
+fixed budgets on your deployment.
 
 MegaTree uses greedy verification and a draft checkpoint with contiguous
 rank-256 BF16 codebooks. Keep the pipeline and context parallel sizes at 1.

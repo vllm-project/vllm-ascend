@@ -14,13 +14,14 @@
 # limitations under the License.
 import torch
 
+from vllm_ascend.ascend_config import get_tree_spec_config
 from vllm_ascend.attention.tree_spec import (
     align_up,
     dummy_tree_visibility,
-    is_tree_verification_capture_shape,
     need_dummy_tree_visibility_for_capture,
     seq_lens_are_tree_query,
     tree_mask_query_capacity,
+    tree_verify_shape,
 )
 from vllm_ascend.platform import ModelConfig
 from vllm_ascend.utils import singleton
@@ -77,13 +78,6 @@ class AttentionMaskBuilder:
         """Pin max mask shape from VllmConfig (capture does not always have it)."""
         self._tree_spec_caps = (max_num_decode, query_len, kv_len)
 
-    def as_bsnd_fia_mask(self, batch_size: int, q_len: int) -> torch.Tensor | None:
-        """View the prepared [B, 1, Q, KV] storage as an FIA [B, Q, KV] mask."""
-        mask = self._tree_attn_mask
-        if mask is None or mask.shape[0] < batch_size or mask.shape[2] < q_len:
-            return None
-        return mask[:batch_size, 0, :q_len]
-
     def get_attn_mask(self, max_seq_len: int, dtype: torch.dtype):
         if self.attn_mask_cache is None or max_seq_len > self._seq_len_cached:
             self.attn_mask_cache = _generate_attn_mask(max_seq_len, dtype)
@@ -121,7 +115,7 @@ class AttentionMaskBuilder:
             return None
 
         if num_decode > 0:
-            tree_shaped = num_tokens > 0 and is_tree_verification_capture_shape(num_tokens, num_decode)
+            tree_shaped = tree_verify_shape(num_tokens, num_decode) is not None
             if tree_visibility is None and (
                 tree_shaped
                 if for_capture
@@ -156,10 +150,17 @@ class AttentionMaskBuilder:
         common_attn_metadata,
     ) -> torch.Tensor:
         max_nodes = tree_visibility.shape[-1]
-        query_len = 1 + max_nodes
+        query_capacity = 1 + max_nodes
         max_caps = self._tree_spec_caps or _tree_spec_mask_caps()
         if max_caps is not None:
-            query_len = max(query_len, max_caps[1])
+            query_capacity = max(query_capacity, max_caps[1])
+        qsl_cpu = common_attn_metadata.query_start_loc_cpu
+        query_len = query_capacity
+        config = get_tree_spec_config()
+        if config is not None and config.budget_by_batch_size:
+            # Keep stable storage while packing just the active query rows.
+            active_width = int(qsl_cpu[: num_decode + 1].diff().max())
+            query_len = max(1, min(query_capacity, active_width))
         num_tree_mask_reqs = min(num_decode, tree_visibility.shape[0], seq_lens.shape[0])
         # seq_lens is host metadata (CPU). Caps already cover max_model_len.
         if max_caps is not None:
@@ -171,11 +172,11 @@ class AttentionMaskBuilder:
         # Allocate to the configured capture caps so updates can fill the same
         # storage before replay, including rows beyond the actual batch.
         mask = self._tree_attn_mask
-        if mask is None or alloc_b > mask.shape[0] or query_len > mask.shape[2] or alloc_kv > mask.shape[3]:
-            mask = torch.empty(alloc_b, 1, query_len, alloc_kv, dtype=torch.bool, device=self.device)
+        if mask is None or alloc_b > mask.shape[0] or query_capacity > mask.shape[2] or alloc_kv > mask.shape[3]:
+            mask = torch.empty(alloc_b, 1, query_capacity, alloc_kv, dtype=torch.bool, device=self.device)
             self._tree_attn_mask = mask
             self._tree_mask_cache_key = None
-        attn_mask = mask[:num_decode, :, :query_len]
+        attn_mask = mask.view(-1, mask.shape[-1])[: num_decode * query_len].view(num_decode, 1, query_len, -1)
         qsl = common_attn_metadata.query_start_loc
         cached_key = self._tree_mask_cache_key
         if (
@@ -191,7 +192,6 @@ class AttentionMaskBuilder:
         if num_tree_mask_reqs:
             from vllm_ascend.ops.triton.spec_decode.tree.attention_mask import fill_tree_attention_mask_triton
 
-            qsl_cpu = common_attn_metadata.query_start_loc_cpu
             # The uniform graph gear uses the configured width. For a
             # truncated verification, subtract the input rows actually
             # submitted for this request to find its committed prefix.
@@ -207,8 +207,7 @@ class AttentionMaskBuilder:
             fill_tree_attention_mask_triton(
                 attn_mask[:num_tree_mask_reqs], tree_visibility[:num_tree_mask_reqs], root_kv_positions
             )
-        if mask.shape[0] > num_tree_mask_reqs:
-            mask[num_tree_mask_reqs:, :, :query_len].fill_(True)
+        attn_mask[num_tree_mask_reqs:].fill_(True)
         self._tree_mask_cache_key = (
             tree_visibility,
             qsl,

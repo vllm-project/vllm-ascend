@@ -258,7 +258,9 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
                 draft_counts[:real_reqs] = np.where(is_verify, drafts, -1)
                 if cudagraph_mode == CUDAGraphMode.FULL and num_reqs > real_reqs and is_verify.all():
                     padding_widths = np.diff(input_batch.query_start_loc_np[: num_reqs + 1])[real_reqs:]
-                    if np.all(padding_widths == tree_slots):
+                    desc = input_batch.tree_target_graph_desc
+                    graph_width = desc.uniform_token_count if desc is not None else tree_slots
+                    if graph_width is not None and np.all(padding_widths == graph_width):
                         draft_counts[real_reqs:] = padding_widths - 1
             num_decode_draft_tokens_cpu = torch.from_numpy(draft_counts)
 

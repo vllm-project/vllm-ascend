@@ -16,6 +16,7 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
+from collections import defaultdict
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from dataclasses import replace
@@ -37,6 +38,7 @@ from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.ubatch_utils import UBatchRunner
 from vllm.v1.worker.utils import AttentionGroup
 
+from vllm_ascend.ascend_config import TreeSpecConfig, get_tree_spec_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.compilation.acl_graph import (
     set_graph_params,
@@ -140,6 +142,63 @@ class ModelAclGraphManager(ModelCudaGraphManager):
             self._capture_descs[CUDAGraphMode.FULL] = list(remap.values())
         for key, candidates in self._candidates.items():
             self._candidates[key] = [remap[desc] for desc in candidates if desc in remap]
+
+        tree_config = get_tree_spec_config(self.vllm_config)
+        if tree_config is not None and tree_config.budget_by_batch_size and self.cudagraph_mode.has_full_cudagraphs():
+            self._add_adaptive_tree_graphs(tree_config)
+
+    def _add_adaptive_tree_graphs(self, tree_config: TreeSpecConfig) -> None:
+        # These helpers belong to the width-aware vLLM graph dispatcher.
+        from vllm.config.compilation import (
+            decode_cudagraph_capture_max_tokens,
+            decode_cudagraph_capture_shapes,
+        )
+
+        full = self._capture_descs.setdefault(CUDAGraphMode.FULL, [])
+        width_by_tokens = {desc.num_tokens: desc.uniform_token_count for desc in full}
+        request_sizes = self.decode_request_sizes
+        if request_sizes is None:
+            request_sizes = self.compilation_config.decode_cudagraph_capture_request_sizes
+        limits = {}
+        min_batch_by_width = {}
+        schedule = tree_config.budget_by_batch_size
+        for i, (min_batch, budget) in enumerate(schedule):
+            next_min_batch = schedule[i + 1][0] if i + 1 < len(schedule) else self.max_num_reqs + 1
+            width = budget + 1
+            limits[width] = min(next_min_batch - 1, self.max_num_reqs)
+            min_batch_by_width[width] = min_batch
+
+        for num_reqs, width in decode_cudagraph_capture_shapes(
+            request_sizes or [], limits, decode_cudagraph_capture_max_tokens(self.compilation_config)
+        ):
+            if num_reqs < min_batch_by_width[width]:
+                continue
+            num_tokens = num_reqs * width
+            # Ascend attention stores graph update handles by total token
+            # count. Different tree layouts cannot share the same token gear.
+            if width_by_tokens.get(num_tokens, width) != width:
+                continue
+            width_by_tokens[num_tokens] = width
+            for num_active_loras in self.lora_capture_cases:
+                full.append(
+                    BatchExecutionDescriptor(
+                        cg_mode=CUDAGraphMode.FULL,
+                        num_tokens=num_tokens,
+                        num_reqs=num_reqs,
+                        uniform_token_count=width,
+                        num_active_loras=num_active_loras,
+                    )
+                )
+
+        # Keep dispatch keyed by query width even when two batches can fit the
+        # same padded token count. A width miss falls back to the eager path.
+        full.sort(key=lambda desc: desc.num_tokens, reverse=True)
+        tables = defaultdict(list)
+        for desc in reversed(full):
+            key = (desc.uniform_token_count, desc.num_active_loras, desc.num_ubatches)
+            table = tables[key]
+            table.extend([desc] * (desc.num_reqs + 1 - len(table)))
+        self._decode_descs = dict(tables)
 
     def init_breakable_cg_runner(self, model: nn.Module) -> None:
         if self.breakable_cg_runner is None:

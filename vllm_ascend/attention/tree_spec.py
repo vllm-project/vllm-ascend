@@ -51,32 +51,27 @@ def dummy_tree_visibility(
     return vis.unsqueeze(0).expand(num_decode, -1, -1).contiguous()
 
 
-def tree_verify_shape(num_tokens: int) -> tuple[int, int] | None:
-    """``(num_decode, 1+budget)`` when the batch is tree-verify shaped."""
-    tree_q = tree_mask_query_capacity()
-    if tree_q is None or tree_q <= 0 or num_tokens < tree_q or num_tokens % tree_q != 0:
+def tree_verify_shape(num_tokens: int, num_reqs: int) -> tuple[int, int] | None:
+    """Return the uniform request shape for a configured tree verification gear."""
+    config = get_tree_spec_config()
+    if config is None or num_reqs <= 0:
         return None
-    n_dec = num_tokens // tree_q
-    if n_dec <= 0:
+    width, remainder = divmod(num_tokens, num_reqs)
+    if remainder or width not in config.verification_widths:
         return None
-    return n_dec, tree_q
-
-
-def is_tree_verification_capture_shape(num_tokens: int, num_reqs: int) -> bool:
-    """Dummy FULL capture only needs the tree layout for ``k × (1+budget)``."""
-    shaped = tree_verify_shape(num_tokens)
-    return shaped is not None and shaped[0] == num_reqs
+    return num_reqs, width
 
 
 def seq_lens_are_tree_query(seq_lens: torch.Tensor | None, num_decode: int) -> bool:
-    """Dummy FULL capture sets seq_len == query_len; tree verify is 1+budget."""
-    tree_q = tree_mask_query_capacity()
-    if tree_q is None or seq_lens is None or num_decode <= 0:
+    """Dummy FULL capture sets each sequence length to its query width."""
+    if seq_lens is None or num_decode <= 0:
         return False
     sl = seq_lens[:num_decode]
     if sl.numel() != num_decode or sl.device.type != "cpu":
         return False
-    return all(v == tree_q for v in sl.tolist())
+    lengths = sl.tolist()
+    width = lengths[0]
+    return tree_verify_shape(num_decode * width, num_decode) is not None and all(v == width for v in lengths)
 
 
 def is_draft_forward() -> bool:

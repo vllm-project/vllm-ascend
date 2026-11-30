@@ -24,7 +24,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from statistics import NormalDist
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal
 
 from pydantic import ConfigDict, Field, TypeAdapter, field_validator, model_validator
 from pydantic_core import ArgsKwargs
@@ -521,10 +521,32 @@ class ExpertOffloadConfig:
 
 @config(config=ConfigDict(frozen=True))
 class TreeSpecConfig:
-    """Configure MegaTree's fixed-width DFlash2 candidate lattice."""
+    """Configure MegaTree's candidate lattice and target verification budget."""
 
     budget: int = Field(ge=1, le=128, strict=True)
     candidate_size: Literal[64] = 64
+    budget_by_batch_size: tuple[
+        tuple[Annotated[int, Field(ge=1, strict=True)], Annotated[int, Field(ge=1, le=128, strict=True)]], ...
+    ] = ()
+
+    @model_validator(mode="after")
+    def _validate_budget_schedule(self) -> TreeSpecConfig:
+        previous_batch, previous_budget = 0, self.budget
+        for min_batch, budget in self.budget_by_batch_size:
+            if min_batch <= previous_batch or budget >= previous_budget:
+                raise ValueError("MegaTree budget thresholds must increase and their budgets must strictly decrease")
+            previous_batch, previous_budget = min_batch, budget
+        return self
+
+    def budget_for_batch_size(self, num_decode_requests: int) -> int:
+        for min_batch, budget in reversed(self.budget_by_batch_size):
+            if num_decode_requests >= min_batch:
+                return budget
+        return self.budget
+
+    @property
+    def verification_widths(self) -> tuple[int, ...]:
+        return (self.budget + 1, *(budget + 1 for _, budget in self.budget_by_batch_size))
 
     def validate_runtime(self, vllm_config: VllmConfig) -> None:
         spec = vllm_config.speculative_config

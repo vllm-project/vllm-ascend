@@ -53,14 +53,15 @@ def _padded_metadata(builder, state_pages, kv_slots, model_state, prefix):
         is_prefilling=torch.zeros(_GRAPH_ROWS, dtype=torch.bool),
     )
     prev_path, prev_sampled = model_state._tree_buffers(device)
+    capacity = model_state._tree_slots - 1
     metadata = builder.build(
         0,
         common,
         num_actual_reqs=_LIVE_ROWS,
         num_accepted_tokens=model_state.num_accepted_tokens_gpu,
         num_decode_draft_tokens_cpu=torch.tensor([_TREE_WIDTH - 1, _TREE_WIDTH - 1, -1]),
-        tree_parents=torch.zeros((_GRAPH_ROWS, _TREE_WIDTH - 1), dtype=torch.int32, device=device),
-        tree_num_nodes=torch.tensor([_TREE_WIDTH - 1, _TREE_WIDTH - 1, 0], dtype=torch.int32, device=device),
+        tree_parents=torch.zeros((_GRAPH_ROWS, capacity), dtype=torch.int32, device=device),
+        tree_num_nodes=torch.tensor([capacity, capacity, 0], dtype=torch.int32, device=device),
         prev_path_node_ids=prev_path,
         prev_num_sampled=prev_sampled,
     )
@@ -85,14 +86,18 @@ def _greedy_token(keys, values, recurrent_output):
     quantization="BF16",
     graph_mode="full_decode_only",
 )
+@pytest.mark.parametrize("capacity", [_TREE_WIDTH, _TREE_WIDTH + 2], ids=["fixed", "narrow-budget"])
 @torch.inference_mode()
-def test_padded_full_decode_tree_commit_survives_cross_request_slot_reuse():
+def test_padded_full_decode_tree_commit_survives_cross_request_slot_reuse(capacity):
     device = torch.device("npu")
     dtype = torch.bfloat16
     width = _TREE_WIDTH
     tokens_per_replay = _LIVE_ROWS * width
+    tree_config = {"budget": capacity - 1}
+    if capacity > width:
+        tree_config["budget_by_batch_size"] = [[_LIVE_ROWS, width - 1]]
     config = SimpleNamespace(
-        additional_config={"tree_spec_config": {"budget": width - 1}},
+        additional_config={"tree_spec_config": tree_config},
         cache_config=SimpleNamespace(mamba_cache_mode="none"),
         compilation_config=SimpleNamespace(
             cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
@@ -123,14 +128,14 @@ def test_padded_full_decode_tree_commit_survives_cross_request_slot_reuse():
         shapes=(conv_shape, (1, _HEAD_DIM, _HEAD_DIM)),
         dtypes=(dtype, torch.float32),
         mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
-        num_speculative_blocks=width - 1,
+        num_speculative_blocks=capacity - 1,
     )
     builder = AscendGDNAttentionMetadataBuilder(cache_spec, ["gdn"], config, device)
 
     # Provide the persistent buffers normally initialized by the full model runner.
     model_state = AscendTreeMambaHybridModelState.__new__(AscendTreeMambaHybridModelState)
     model_state.vllm_config = config
-    model_state._tree_slots = width
+    model_state._tree_slots = capacity
     model_state._align_mode = False
     model_state._use_replayssm_trackers = False
     model_state.recoverssm = None
@@ -152,7 +157,7 @@ def test_padded_full_decode_tree_commit_survives_cross_request_slot_reuse():
         req_states=SimpleNamespace(num_computed_tokens=SimpleNamespace(gpu=computed)),
         speculator=SimpleNamespace(
             tree_graph_stats=TreeGraphStats(),
-            tree_shape=SimpleNamespace(target_verification_width=width),
+            tree_shape=SimpleNamespace(target_verification_width=capacity),
         ),
     )
     runner.tree_kv_compact = TreeKVCacheCompactor(runner, bind_groups=lambda *_: bound_groups)
@@ -224,7 +229,8 @@ def test_padded_full_decode_tree_commit_survives_cross_request_slot_reuse():
         prefix = 2 * step
         block_table.copy_(torch.tensor(kv_pages, dtype=torch.int32))
         computed.fill_(prefix)
-        state_pages = torch.tensor([*gdn_pages, [0] * width], dtype=torch.int32, device=device)
+        state_pages = torch.zeros((_GRAPH_ROWS, capacity), dtype=torch.int32, device=device)
+        state_pages[:_LIVE_ROWS, :width] = torch.tensor(gdn_pages, dtype=torch.int32, device=device)
         # Only the physical page tables change. The graph keeps its metadata addresses.
         slot_table = block_table[:, prefix : prefix + width]
         kv_slots.copy_(slot_table.reshape(-1, 1))

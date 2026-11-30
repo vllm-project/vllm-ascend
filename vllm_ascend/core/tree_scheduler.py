@@ -8,6 +8,7 @@ from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.spec_decode.metrics import SpecDecodingStats
 
+from vllm_ascend.ascend_config import get_tree_spec_config
 from vllm_ascend.worker.v2.spec_decode.tree.shape import TreeShape
 
 
@@ -18,6 +19,8 @@ class TreeScheduler(Scheduler):
         super().__init__(*args, **kwargs)
         shape = TreeShape.from_config(self.vllm_config)
         assert shape is not None
+        self.tree_config = get_tree_spec_config(self.vllm_config)
+        assert self.tree_config is not None
         self.tree_budget = shape.draft_node_budget
 
         # DFlash2 drafts beyond the target query rows. The KV admission
@@ -30,14 +33,32 @@ class TreeScheduler(Scheduler):
         )
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
-        # Padding, KV admission, and async placeholders use the target's
-        # verifier width. Workers still generate at the draft depth.
+        budget = self.tree_budget
+        trimmed = []
+        if self.tree_config.budget_by_batch_size:
+            decode_requests = [request for request in self.running if not request.is_prefill_chunk]
+            budget = self.tree_config.budget_for_batch_size(len(decode_requests))
+            for request in decode_requests:
+                tokens = request.spec_token_ids
+                if len(tokens) > budget:
+                    prefix = tokens[:budget]
+                    request.spec_token_ids = prefix
+                    trimmed.append((request, tokens, prefix))
+
+        # MegaTree emits parents before their children. Trimming the proposal
+        # before scheduling keeps an ancestor-closed prefix and lets the native
+        # scheduler account for only the verification rows it actually admits.
         depth = self.num_spec_tokens
-        self.num_spec_tokens = self.tree_budget
+        self.num_spec_tokens = budget
         try:
             output = super().schedule(throttle_prefills=throttle_prefills)
         finally:
             self.num_spec_tokens = depth
+            for request, tokens, prefix in trimmed:
+                # Skipped requests can use the full proposal in a later step.
+                # Scheduled or preempted requests already replaced this list.
+                if request.spec_token_ids is prefix:
+                    request.spec_token_ids = tokens
         output.num_spec_tokens_to_schedule = depth
         return output
 
@@ -64,3 +85,13 @@ class TreeScheduler(Scheduler):
 
 class TreeAsyncScheduler(AsyncScheduler, TreeScheduler):
     """Combine native asynchronous request publication with Tree scheduling."""
+
+    def _update_after_schedule(self, scheduler_output: SchedulerOutput) -> None:
+        budget = scheduler_output.num_spec_tokens_to_schedule
+        # Publish placeholders for the next proposal at full capacity. Its
+        # eventual verification budget is selected by the next scheduler step.
+        scheduler_output.num_spec_tokens_to_schedule = self.tree_budget
+        try:
+            super()._update_after_schedule(scheduler_output)
+        finally:
+            scheduler_output.num_spec_tokens_to_schedule = budget

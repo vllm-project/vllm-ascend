@@ -884,31 +884,24 @@ class AscendAttentionBackendImpl(AttentionImpl):
         return attn_mask
 
     @staticmethod
-    def _bsnd_tree_attn_mask(attn_mask: torch.Tensor | None, batch_size: int, q_len: int) -> torch.Tensor | None:
-        """Use the capture-stable 3D view updated during attention preparation."""
-        device = attn_mask.device if attn_mask is not None else torch.device("cpu")
-        return AttentionMaskBuilder(device).as_bsnd_fia_mask(batch_size, q_len)
-
-    @staticmethod
-    def _tree_fia_bsnd_shape(num_tokens: int, num_decodes: int) -> tuple[int, int] | None:
-        """BSND only when tokens are ``k * (1+budget)`` matching ``num_decodes``.
-
-        Other capture gears keep TND + 2D splitfuse; a 4D tree mask with
-        sparse 3 is invalid.
-        """
-        bsnd = tree_verify_shape(num_tokens)
-        if bsnd is None:
+    def _tree_fia_bsnd_shape(query_ends: list[int], num_decodes: int) -> tuple[int, int] | None:
+        """Only uniform tree rows can share a BSND FIA call."""
+        if num_decodes <= 0 or len(query_ends) < num_decodes:
             return None
-        n_dec, _q_len = bsnd
-        if num_decodes > 0 and n_dec != num_decodes:
+        shape = tree_verify_shape(query_ends[num_decodes - 1], num_decodes)
+        if shape is None:
             return None
-        return bsnd
+        _, width = shape
+        if any(query_ends[i] != (i + 1) * width for i in range(num_decodes)):
+            return None
+        return shape
 
     def _tree_decode_fia_eligible(self, attn_metadata: AscendMetadata) -> bool:
         if not tree_spec_enabled():
             return False
         mask = attn_metadata.attn_mask
-        num_tokens = attn_metadata.actual_seq_lengths_q[-1]
+        query_ends = attn_metadata.actual_seq_lengths_q
+        num_decodes = attn_metadata.num_decodes
         return (
             not _EXTRA_CTX.is_draft_model
             and mask is not None
@@ -917,7 +910,8 @@ class AscendAttentionBackendImpl(AttentionImpl):
             and attn_metadata.num_decodes > 0
             and attn_metadata.block_tables is not None
             and attn_metadata.attn_state != AscendAttentionState.PrefillNoCache
-            and self._tree_fia_bsnd_shape(num_tokens, attn_metadata.num_decodes) is not None
+            and self._tree_fia_bsnd_shape(query_ends, num_decodes) is not None
+            and query_ends[num_decodes - 1] == query_ends[-1]
         )
 
     def full_graph_tree_fia(
@@ -931,7 +925,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
         """Capture tree decode FIA (BSND + custom mask), same topology as eager."""
         key, value, block_size, block_table, actual_seq_lengths_kv = self._get_fia_params(key, value, attn_metadata)
         num_tokens = attn_metadata.actual_seq_lengths_q[-1]
-        bsnd = self._tree_fia_bsnd_shape(num_tokens, attn_metadata.num_decodes)
+        bsnd = self._tree_fia_bsnd_shape(attn_metadata.actual_seq_lengths_q, attn_metadata.num_decodes)
         assert bsnd is not None
         num_decodes, q_len = bsnd
         fia_query = query[: num_decodes * q_len].view(num_decodes, q_len, self.num_heads, self.head_size)
@@ -961,7 +955,8 @@ class AscendAttentionBackendImpl(AttentionImpl):
         else:
             key = key.contiguous()
             value = value.contiguous()
-        attn_mask = self._bsnd_tree_attn_mask(attn_metadata.attn_mask, num_decodes, q_len)
+        assert attn_metadata.attn_mask is not None
+        attn_mask = attn_metadata.attn_mask[:num_decodes, 0, :q_len]
         softmax_lse = torch.empty(1, dtype=query.dtype, device=query.device)
         kwargs = {
             "query": fia_query,
@@ -1312,7 +1307,6 @@ class AscendAttentionBackendImpl(AttentionImpl):
                         block_table,
                         attn_metadata,
                         actual_seq_lengths_kv,
-                        num_tokens,
                         attn_metadata.num_decodes,
                     )
                 else:
@@ -1364,7 +1358,6 @@ class AscendAttentionBackendImpl(AttentionImpl):
         block_table: torch.Tensor,
         attn_metadata: AscendMetadata,
         actual_seq_lengths_kv,
-        num_tokens: int,
         num_decodes: int,
     ) -> torch.Tensor:
         """Verify every decode row with its ancestor mask in BSND layout."""
@@ -1406,10 +1399,10 @@ class AscendAttentionBackendImpl(AttentionImpl):
             )
             return result
 
-        shape = self._tree_fia_bsnd_shape(num_tokens, num_decodes)
+        shape = self._tree_fia_bsnd_shape(attn_metadata.actual_seq_lengths_q, num_decodes)
         if shape is not None:
             num_decodes, q_len = shape
-            mask = self._bsnd_tree_attn_mask(attn_mask, num_decodes, q_len)
+            mask = attn_mask[:num_decodes, 0, :q_len]
             return run(query.view(num_decodes, q_len, self.num_heads, self.head_size), bt, mask, kv_lens).flatten(0, 1)
 
         # TND's compressed causal mask cannot represent a truncated tree.
@@ -1457,7 +1450,6 @@ class AscendAttentionBackendImpl(AttentionImpl):
                     block_table[:num_decodes],
                     attn_metadata,
                     seq_lens_list[:num_decodes],
-                    num_decode_tokens,
                     num_decodes,
                 )
                 output[:num_decode_tokens] = decode_out
