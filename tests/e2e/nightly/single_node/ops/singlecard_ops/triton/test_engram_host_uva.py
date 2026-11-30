@@ -73,7 +73,10 @@ def test_host_uva_invalid_rows(monkeypatch, storage, head_start, graph):
                 selected_ids.fill_(vocab_start)
             ids.copy_(selected_ids)
             output.fill_(99)
-            capture.replay() if graph else run()
+            if capture is not None:
+                capture.replay()
+            else:
+                run()
             chosen = selected_ids[:, head_start : head_start + local_heads]
             owned = (chosen >= vocab_start) & (chosen < vocab_start + rows)
             expected = torch.full((4, pad_heads, width), 99, dtype=torch.bfloat16)

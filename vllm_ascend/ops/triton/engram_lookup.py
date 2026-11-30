@@ -131,12 +131,11 @@ def _engram_host_uva_gather_dequant_kernel(
         index = tl.load(ids + token * ids_stride_t + HEAD_START + head_local).to(tl.int64)
         owned = (index >= vocab_start) & (index < vocab_end)
         col = tl.arange(0, WIDTH)
-        result = tl.full((WIDTH,), 0, tl.bfloat16)
         # DEAD_ID rows from dummy ranks and DP/PCP padding need no host
         # access. Guard pointer-table loads as well as the payload, rather
         # than relying on masked loads through a potentially invalid pointer.
         if owned:
-            local_row = tl.where(owned, index - vocab_start, 0)
+            local_row = index - vocab_start
             chunk = local_row // CHUNK
             local = local_row % CHUNK
             if MXFP8:
@@ -163,7 +162,9 @@ def _engram_host_uva_gather_dequant_kernel(
                     scale = tl.load(scales + local * (WIDTH // GROUP) + col // GROUP)
                     value = value * scale
             result = value.to(tl.bfloat16)
+        else:
+            result = tl.full((WIDTH,), 0, tl.bfloat16)
         tl.store(
             output + (token * PAD_HEADS + head_local) * WIDTH + col,
-            tl.where(owned, result, tl.zeros_like(result)),
+            result,
         )
