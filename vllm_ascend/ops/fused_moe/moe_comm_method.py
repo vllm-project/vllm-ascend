@@ -72,7 +72,7 @@ def setup_moe_comm_method(moe_config, quant_type=QuantType.NONE):
         moe_config.ep_size > 1
         and quant_type == QuantType.W4A8MXFP
         and get_ascend_config().deepgemm_mega_moe
-        and get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_MXFP)
+        and get_current_hardware_profile().supports(HardwareCapability.DEEPGEMM_MEGA_MOE)
         and deepgemm_device_supported(moe_config.ep_group)
     )
     if moe_config.ep_size > 1:

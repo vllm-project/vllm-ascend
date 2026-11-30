@@ -27,7 +27,6 @@ def context():
     backend: Any = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(backend)
     config = SimpleNamespace(
-        additional_config={"enable_fused_mc2": 3, "deepgemm_mega_moe": True},
         model_config=SimpleNamespace(
             hf_text_config=SimpleNamespace(model_type="deepseek_v41", n_routed_experts=384, n_shared_experts=0)
         ),

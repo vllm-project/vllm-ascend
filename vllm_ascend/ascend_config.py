@@ -44,6 +44,11 @@ _KVPP_SUPPORTED_CONNECTORS = ("MooncakeConnectorV2", "MooncakePushConnector", "A
 _MEGA_MOE_SUPPORTED = None
 
 
+def is_deepgemm_mega_moe_requested(vllm_config: VllmConfig) -> bool:
+    kernel_config = getattr(vllm_config, "kernel_config", None)
+    return getattr(kernel_config, "moe_backend", None) == "deep_gemm_mega_moe"
+
+
 def is_mega_moe_supported() -> bool:
     """Whether the megamoe op is available at runtime.
 
@@ -581,7 +586,6 @@ class AscendConfig:
             "mega_moe_max_tokens": 0,
             "ascend_log_path": "~/ascend/log/vllm_ascend",
             "enable_fused_mc2": 0,
-            "deepgemm_mega_moe": false,
             "enable_mlapo": true,
             "mlapo_keep_prefill_weights": false,
             "msmonitor_use_daemon": false,
@@ -753,8 +757,6 @@ class AscendConfig:
     # the operator instead of the separate shared-expert forward. enable_fused_mc2=2
     # keeps the shared expert separate. Internal flag, not user-settable.
     megamoe_shared_expert_fusion: bool = False
-    # DeepSeek V4 family FP8 x FP4 backend from DeepGEMM-Ascend.
-    deepgemm_mega_moe: bool = False
     enable_mlapo: bool = True
     # When True, keep MLAPO prefill weights on NPU instead of freeing them
     # on kv_consumer D nodes. Trades NPU memory for stability — D nodes have
@@ -781,6 +783,7 @@ class AscendConfig:
     finegrained_tp_config: FinegrainedTPConfig = dataclasses.field(default_factory=lambda: FinegrainedTPConfig())
     scheduler_config: SchedulerConfig = dataclasses.field(default_factory=lambda: SchedulerConfig())
     # Still factory-injected: construction depends on vllm_config.
+    _deepgemm_mega_moe: bool = dataclasses.field(default=False, kw_only=True, repr=False)
     sparse_kv_offload_config: Any = dataclasses.field(kw_only=True)
     kvpp_config: KVPPConfig = dataclasses.field(default_factory=KVPPConfig, kw_only=True)
     expert_offload_config: ExpertOffloadConfig = dataclasses.field(default_factory=ExpertOffloadConfig)
@@ -807,6 +810,10 @@ class AscendConfig:
     _sparse_li_c4_layer_names: set[str] = dataclasses.field(default_factory=set, init=False, repr=False)
     _sparse_li_layer_filter_enabled: bool = dataclasses.field(default=False, init=False, repr=False)
 
+    @property
+    def deepgemm_mega_moe(self) -> bool:
+        return self._deepgemm_mega_moe
+
     @model_validator(mode="after")
     def _validate_user_input_ranges(self):
         if self.weight_nz_mode not in (0, 1, 2):
@@ -814,12 +821,15 @@ class AscendConfig:
         # TODO(zzzzwwjj): remove it after deprecating `enable_mc2_hierarchy_comm`.
         if self.enable_mc2_hierarchy_comm:
             self.mc2_comm_alg = "hierarchy"
-        if self.deepgemm_mega_moe and self.enable_fused_mc2 != 3:
-            raise ValueError("deepgemm_mega_moe requires enable_fused_mc2=3")
         # TODO(zzzzwwjj): Currently, there are many problems with the megamoe op.
         # We will first roll back the megamoe internally and keep `enable_fused_mc2=2`
         # to enable the megamoe for testing capabilities.
         # These codes will be removed after megamoe is ready.
+        if self.deepgemm_mega_moe:
+            if self.enable_fused_mc2 != 3:
+                raise ValueError("moe_backend='deep_gemm_mega_moe' requires enable_fused_mc2=3 when set explicitly.")
+            if self.mc2_comm_alg == "hierarchy":
+                raise ValueError("moe_backend='deep_gemm_mega_moe' cannot be used with mc2_comm_alg='hierarchy'.")
         if self.enable_fused_mc2 in (0, 1):
             # When enable_fused_mc2=1, roll back to dispatch_ffn_combine.
             self._megamoe_supported = False
@@ -2104,6 +2114,7 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         # AscendConfig field, so strip it before extra="forbid" validation.
         "enable_flashcomm1",
         # injected fields (factory passes explicitly; a copy in additional_config would conflict)
+        "_deepgemm_mega_moe",
         "scheduler_config",
         "sparse_kv_offload_config",
         # Factory-injected: derived from additional_config.enable_kvpp + TP.
@@ -2149,7 +2160,12 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         )
         kwargs = {k: v for k, v in kwargs.items() if k not in unknown_keys}
 
+    deepgemm_mega_moe = is_deepgemm_mega_moe_requested(vllm_config)
+    if deepgemm_mega_moe:
+        kwargs.setdefault("enable_fused_mc2", 3)
+
     new_config = AscendConfig(  # type: ignore[call-arg]
+        _deepgemm_mega_moe=deepgemm_mega_moe,
         scheduler_config=sched,
         sparse_kv_offload_config=sparse_kv,
         kvpp_config=kvpp_config,

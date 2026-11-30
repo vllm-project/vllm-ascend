@@ -22,4 +22,4 @@ automatically. With `--no-build-isolation`, install them first using
 
 Run `python tools/deepgemm/verify_install.py` to check the installed extension
 and JIT headers. See the [configuration guide](../../docs/source/user_guide/configuration/additional_config.md)
-to enable `deepgemm_mega_moe` with `enable_fused_mc2=3`.
+to select `deep_gemm_mega_moe` via `--kernel-config`.
