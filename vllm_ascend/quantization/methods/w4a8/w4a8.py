@@ -39,7 +39,7 @@ from vllm_ascend.utils import (
     transpose_expert_weight_last_two_dims,
 )
 
-from ...compressed_tensors_w4a8 import log_loading_memory, process_expert_matrix
+from ...compressed_tensors_w4a8 import process_expert_matrix
 from ..base import AscendLinearScheme, AscendMoEScheme, PreparedLinearInput, QuantType
 from ..registry import register_scheme
 
@@ -313,16 +313,6 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         ), f"the last dim of weight needs to be divided by {packed_bytes_per_int32} but got shape {weight.shape}"
         return weight.view(torch.int32).contiguous()
 
-    def _pack_int4_to_int8(self, weight: torch.Tensor) -> torch.Tensor:
-        shape = weight.shape
-        weight = weight.reshape(-1, _INT4_VALUES_PER_BYTE)
-        weight0 = weight[:, :1]
-        weight1 = weight[:, 1:]
-        weight1_4 = torch.bitwise_left_shift(weight1, 4)
-        weight2_4 = weight0 & 0b00001111
-        weight_add = torch.bitwise_or(weight1_4, weight2_4)
-        # The clone() call is used to break the view chain
-        return weight_add.reshape(shape[:-1] + (shape[-1] // _INT4_VALUES_PER_BYTE,)).clone()
 
     def process_weights_after_loading(self, layer):
         if self.quant_method == COMPRESSED_TENSORS_METHOD:
@@ -373,7 +363,6 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
     def process_weights_after_loading_compressed_tensors(self, layer):
         # Keep the source resident in INT4 and bound FP32 temporaries to one
         # expert. Native NZ conversion and final INT32 packing follow unchanged.
-        log_loading_memory(layer, "before_repack")
         for projection in ("w13", "w2"):
             parameter = getattr(layer, f"{projection}_weight")
             scale = getattr(layer, f"{projection}_weight_scale")
@@ -387,7 +376,6 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
             del packed, bias, parameter, scale
         layer.w13_weight_scale.data = self.w13_scale_to_runtime(layer.w13_weight_scale.data).npu()
         layer.w2_weight_scale.data = self._process_scale(layer.w2_weight_scale.data).npu()
-        log_loading_memory(layer, "after_repack")
 
     def _get_mlp_weights(self, layer):
         """Return (w1, w1_scale, w2, w2_scale) in the standard MLP layout."""

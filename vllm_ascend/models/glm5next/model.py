@@ -810,11 +810,11 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
     # Entries are (name, weight) or (name, weight, kwargs); the optional third
     # element carries per-weight loader arguments used by the fused FP8 paths.
     def load_weights(self, weights: Iterable[tuple[Any, ...]]) -> set[str]:
-        from vllm_ascend.quantization.compressed_tensors_packed import (
+        from vllm_ascend.quantization.compressed_tensors_fast_load import (
             expert_mapping_candidates,
             index_expert_mapping,
-            prepare_glm_packed_weights,
         )
+        from vllm_ascend.quantization.compressed_tensors_packed import prepare_glm_packed_weights
 
         weights = prepare_glm_packed_weights(self, weights)
         stacked_params_mapping = [

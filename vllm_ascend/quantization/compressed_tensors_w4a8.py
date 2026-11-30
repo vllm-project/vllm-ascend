@@ -6,29 +6,9 @@ CT stores offset-binary nibbles along K. Ascend consumes signed nibbles along
 N. Repack on CPU before the native TP/EP loader; do not requantize the codes.
 """
 
-import logging
-
 import torch
 
 INT4_VALUES_PER_BYTE = 2
-
-
-def log_loading_memory(layer: torch.nn.Module, stage: str) -> None:
-    """Record allocator bytes at startup; CPU tests do not need torch_npu."""
-    weight = layer.w13_weight
-    if weight.device.type != "npu":
-        return
-    device = weight.device
-    logging.getLogger("vllm").info(
-        "CT W4A8 %s: local_experts=%d w13=%s w2=%s allocated=%d reserved=%d peak=%d bytes",
-        stage,
-        weight.shape[0],
-        tuple(weight.shape),
-        tuple(layer.w2_weight.shape),
-        torch.npu.memory_allocated(device),
-        torch.npu.memory_reserved(device),
-        torch.npu.max_memory_allocated(device),
-    )
 
 
 def pack_output_int4(codes: torch.Tensor) -> torch.Tensor:

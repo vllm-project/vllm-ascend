@@ -10,15 +10,7 @@ from compressed_tensors.compressors.pack_quantized.helpers import unpack_from_in
 
 from vllm_ascend import envs
 
-from .compressed_tensors_fast_load import (
-    expert_mapping_candidates as expert_mapping_candidates,
-)
-from .compressed_tensors_fast_load import (
-    index_expert_mapping as index_expert_mapping,
-)
-from .compressed_tensors_fast_load import (
-    repack_ct_int4,
-)
+from .compressed_tensors_fast_load import repack_ct_int4
 from .compressed_tensors_w4a8 import pack_output_int4
 from .glm5next import is_glm_ct_int_config, prepare_glm_mlp_weights
 

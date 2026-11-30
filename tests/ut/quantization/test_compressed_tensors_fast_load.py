@@ -8,7 +8,7 @@ import pytest
 import torch
 from compressed_tensors.compressors.pack_quantized.helpers import pack_to_int32
 
-from tests.ut.quantization.test_compressed_tensors_packed import _module
+from tests.ut.quantization.test_compressed_tensors_packed import _fast_module, _module
 
 
 @pytest.mark.parametrize("n", [2, 4, 10])
@@ -21,7 +21,7 @@ def test_direct_repack_is_bit_exact_with_padding_and_strides(n, k, strided):
         storage = torch.empty(n, 2 * packed.shape[1], dtype=torch.int32)
         storage[:, ::2].copy_(packed)
         packed = storage[:, ::2]
-    actual = _module.repack_ct_int4(packed, (n, k))
+    actual = _fast_module.repack_ct_int4(packed, (n, k))
     assert actual.dtype == torch.int8 and actual.is_contiguous()
     assert torch.equal(actual, _module.pack_output_int4(codes))
 
@@ -55,7 +55,7 @@ def test_fast_switch_preserves_streaming_metadata_scales_and_kwargs():
 )
 def test_direct_repack_rejects_invalid_inputs(packed, shape):
     with pytest.raises(ValueError, match="Direct CT repack"):
-        _module.repack_ct_int4(packed, shape)
+        _fast_module.repack_ct_int4(packed, shape)
 
 
 def test_expanded_loader_keeps_original_codes_with_fast_switch():
@@ -73,11 +73,13 @@ def test_mapping_index_preserves_order_replicas_and_projection_selection():
     mapping = [("experts.w13_", f"experts.{i}.gate_proj.", i, "w1") for i in range(288)]
     mapping += [("experts.w13_", "experts.1.gate_proj.", 288, "w1")]
     with patch.dict(os.environ, {"VLLM_ASCEND_CT_FAST_LOAD": "1"}):
-        indexed = _module.index_expert_mapping(mapping)
+        indexed = _fast_module.index_expert_mapping(mapping)
         for expert in (0, 1, 11, 72, 143, 287):
             name = f"model.layers.45.mtp_block.mlp.experts.{expert}.gate_proj.weight_scale"
             old = [entry for entry in mapping if entry[1] in name]
-            new = [entry for entry in _module.expert_mapping_candidates(mapping, indexed, name) if entry[1] in name]
+            new = [
+                entry for entry in _fast_module.expert_mapping_candidates(mapping, indexed, name) if entry[1] in name
+            ]
             assert new == old
     assert len(indexed["1"]) == 2
 
@@ -85,18 +87,18 @@ def test_mapping_index_preserves_order_replicas_and_projection_selection():
 def test_mapping_disable_unknown_and_nonexpert_fall_back_to_original_scan():
     mapping = [("experts.w13_", "experts.1.gate_proj.", 1, "w1")]
     with patch.dict(os.environ, {"VLLM_ASCEND_CT_FAST_LOAD": "0"}):
-        assert _module.index_expert_mapping(mapping) is None
+        assert _fast_module.index_expert_mapping(mapping) is None
     with patch.dict(os.environ, {"VLLM_ASCEND_CT_FAST_LOAD": "1"}):
-        assert _module.index_expert_mapping([("w", "experts.gate_up_proj", 0, "w1")]) is None
-        index = _module.index_expert_mapping(mapping)
-        assert _module.expert_mapping_candidates(mapping, index, "layers.0.mlp.down_proj.weight") is mapping
+        assert _fast_module.index_expert_mapping([("w", "experts.gate_up_proj", 0, "w1")]) is None
+        index = _fast_module.index_expert_mapping(mapping)
+        assert _fast_module.expert_mapping_candidates(mapping, index, "layers.0.mlp.down_proj.weight") is mapping
 
 
 def test_tp8_native_slices_of_direct_pack_equal_original_pack():
     # All eight TP ranks: gate/up shard N; down shards K. Packing stays global
     # and the original native loader still slices once, with the original rank.
     codes = (torch.arange(64 * 128).reshape(64, 128) % 16 - 8).to(torch.int8)
-    packed = _module.repack_ct_int4(pack_to_int32(codes, 4), (64, 128))
+    packed = _fast_module.repack_ct_int4(pack_to_int32(codes, 4), (64, 128))
     for rank in range(8):
         assert torch.equal(
             packed[rank * 4 : (rank + 1) * 4], _module.pack_output_int4(codes[rank * 8 : (rank + 1) * 8])
