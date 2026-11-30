@@ -161,7 +161,22 @@ class MooncakeTransferAddressMixin:
             remote_base_addrs = remote_tp_metadata.kv_caches_base_addr[remote_layer_index]
             local_shapes = self.block_shapes[local_layer_index]
             remote_shapes = remote_metadata.block_shapes[remote_layer_index]
-            if not (
+            transfer = self.vllm_config.kv_transfer_config
+            decode_local_replay = (
+                transfer is not None
+                and transfer.kv_role == "kv_consumer"
+                and self.vllm_config.cache_config.use_replayssm
+                and spec.mamba_type == MambaAttentionBackendEnum.GDN_ATTN
+                and not tp_replicated
+                and local_size == remote_size
+                and len(local_base_addrs) == len(local_shapes) == len(spec.dtypes) == 3
+                and spec.dtypes == (torch.bfloat16, torch.bfloat16, torch.float32)
+                and len(local_shapes[2]) == 3
+                and local_shapes[2][-1] == sum(local_shapes[1][-2:]) + 1
+                and len(remote_base_addrs) == len(remote_shapes) == 2
+                and tuple(map(tuple, local_shapes[:2])) == tuple(map(tuple, remote_shapes))
+            )
+            if not decode_local_replay and not (
                 len(local_base_addrs)
                 == len(remote_base_addrs)
                 == len(local_shapes)

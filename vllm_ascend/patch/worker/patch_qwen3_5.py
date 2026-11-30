@@ -18,6 +18,8 @@
 
 
 import os
+from copy import copy
+from dataclasses import replace
 from functools import wraps
 
 import torch
@@ -36,7 +38,11 @@ except ImportError:
     IntermediateTensors = None
 from vllm.model_executor.models.qwen3_next import Qwen3NextForCausalLM
 
-from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention, initialize_packed_conv_weight
+from vllm_ascend.attention.gdn import (
+    AscendGatedDeltaNetAttention,
+    initialize_gdn_recoverssm_backend,
+    initialize_packed_conv_weight,
+)
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter
 from vllm_ascend.models.qwen_gdn_recoverssm import (
@@ -419,9 +425,43 @@ if get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PA
         _GDN_ORIGINAL_INIT(self, *args, **kwargs)
         self.use_gdn_recoverssm = _uses_gdn_recoverssm(self.vllm_config)
         initialize_packed_conv_weight(self)
+        initialize_gdn_recoverssm_backend(self)
         initialize_gdn_checkpoints(self)
 
     _GDN_PATCH_TARGET.__init__ = _gdn_init_with_packed_weight
     _GDN_PATCH_TARGET.forward = AscendGatedDeltaNetAttention.forward
     _GDN_PATCH_TARGET._forward_core = AscendGatedDeltaNetAttention._forward_core
     _GDN_PATCH_TARGET._warmup_prefill_kernels = AscendGatedDeltaNetAttention._warmup_prefill_kernels
+
+    try:
+        from vllm.models.qwen4_exp.common.qsa_indexer import QSACompressedKeyCache
+
+        _original_qsa_cache_spec = QSACompressedKeyCache.get_kv_cache_spec
+
+        @wraps(_original_qsa_cache_spec)
+        def _qsa_compressed_key_get_kv_cache_spec(self, vllm_config: VllmConfig):
+            spec = _original_qsa_cache_spec(self, vllm_config)
+            return replace(spec, block_size=vllm_config.cache_config.block_size)
+
+        QSACompressedKeyCache.get_kv_cache_spec = _qsa_compressed_key_get_kv_cache_spec
+    except ImportError:
+        pass
+
+    try:
+        from vllm.v1.attention.backends.short_conv_attn import PleShortConvAttentionMetadataBuilder
+    except ImportError:
+        pass
+    else:
+        _original_ple_short_conv_init = PleShortConvAttentionMetadataBuilder.__init__
+
+        @wraps(_original_ple_short_conv_init)
+        def _ple_short_conv_init(self, kv_cache_spec, layer_names, vllm_config, device):
+            if vllm_config.cache_config.use_replayssm:
+                # PLE pages contain convolution state only.
+                vllm_config = copy(vllm_config)
+                vllm_config.cache_config = copy(vllm_config.cache_config)
+                vllm_config.cache_config.use_replayssm = False
+                vllm_config.cache_config.use_kda_recoverssm = False
+            _original_ple_short_conv_init(self, kv_cache_spec, layer_names, vllm_config, device)
+
+        PleShortConvAttentionMetadataBuilder.__init__ = _ple_short_conv_init
