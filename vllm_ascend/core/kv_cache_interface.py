@@ -214,10 +214,6 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
     # Per-rank query heads used by FlashMLA layout selection. Auxiliary MLA
     # caches without query heads use the one-latent-head cache contract.
     num_heads: int = 1
-    # Legacy cache allocation contracts currently require these backend-only
-    # component dimensions, layout and RoPE dtype to be carried in the spec
-    # as a temporary compatibility measure. Remove them in a follow-up refactor
-    # that fixes runtime cache metadata ownership.
     kv_lora_rank: int | None = None
     qk_rope_head_dim: int | None = None
     mla_cache_layout: Literal["component_major", "token_interleaved"] = "component_major"

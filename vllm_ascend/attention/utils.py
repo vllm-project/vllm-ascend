@@ -79,7 +79,8 @@ MLAPO_MAX_SUPPORTED_TOKENS = 1024
 MLA_FLASH_SUPPORTED_Q_HEADS = frozenset((8, 12, 64, 96))
 
 
-# Shapes follow kernel axis order. The last dimension counts elements of the component's storage dtype.
+# Shapes follow kernel axis order. The last axis counts elements of the component's dtype.
+# For token-compressed caches, the token axis counts stored rows.
 KVCacheRuntimeShapesAndDtypes = tuple[tuple[tuple[int, ...], ...], tuple[torch.dtype, ...]]
 
 

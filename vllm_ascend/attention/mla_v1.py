@@ -171,9 +171,6 @@ class AscendMLABackend(AttentionBackend):
         prefix = (num_blocks * kernel_blocks_per_manager, block_size, spec.num_kv_heads)
         widths: tuple[int, ...] = (spec.kv_lora_rank, spec.qk_rope_head_dim)
         dtypes: tuple[torch.dtype, ...] = (spec.dtype, spec.rope_dtype if spec.rope_dtype is not None else spec.dtype)
-        # Legacy MLA specs encode page bytes through head_size/dtype. Preserve
-        # split FIA components (which can have mixed dtypes) and fused FlashMLA
-        # storage until a follow-up unifies the storage metadata.
         if spec.mla_cache_layout == "token_interleaved":
             widths = (sum(widths),)
             dtypes = (spec.dtype,)
@@ -257,8 +254,7 @@ class AscendMLAAttention(MLAAttention):
         if spec.cache_dtype_str == HIF8_C8_KV_CACHE_DTYPE and not use_sfa_hif8:
             values["kv_quant_mode"] = KVQuantMode.NONE
 
-        # FA-quantized split FIA stores NoPE in the quantized dtype and keeps
-        # RoPE in the owning model's original dtype.
+        # Quantized split FIA keeps RoPE in the owning model's dtype.
         rope_dtype = None
         if (
             getattr(self.impl, "fa_quant_layer", False)

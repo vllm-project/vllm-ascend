@@ -1455,8 +1455,7 @@ def create_kv_cache_runtime_views(
             raw_cache = backing[start : start + span]
             block_stride = descriptor.block_stride
             if is_hidden_state_cache_spec(spec):
-                # Handle the upstream cache-only backend here to avoid patching
-                # it with Ascend's runtime view hook. Its writer expects BHND.
+                # The hidden-state writer expects [block, head, state, content].
                 caches[name] = create_kv_cache_views(
                     backing,
                     spec,
@@ -1466,11 +1465,6 @@ def create_kv_cache_runtime_views(
                 )[layer_index]
                 continue
 
-            # Migrate allocation callers from get_kv_cache_shape to this interface gradually.
-            # Keep the legacy hook for other models and allocation paths until they migrate.
-            # Backend shapes already use the final runtime axis order; do not transpose between HND and NHD here.
-            # For token-compressed caches, the token axis counts stored rows after compression.
-            # The last axis counts elements of each component's storage dtype.
             cache_shapes, dtypes = group.backend.get_runtime_shapes_and_dtypes(
                 spec,
                 num_blocks,

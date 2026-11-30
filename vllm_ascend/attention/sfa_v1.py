@@ -454,7 +454,6 @@ class AscendSFABackend(AttentionBackend):
         kernel_block_size: int | None = None,
     ) -> KVCacheRuntimeShapesAndDtypes:
         """Describe the packed or split SFA main cache in storage elements."""
-        # SFA main cache stores one row per token. Packing changes the row width.
         block_size = spec.block_size if kernel_block_size is None else kernel_block_size
         if block_size <= 0 or spec.block_size % block_size:
             raise ValueError("SFA kernel block size must divide the manager block size.")
