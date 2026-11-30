@@ -125,9 +125,6 @@ runner_mapping:
   # TP2 uses two devices on the smallest available A5 runner.
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_step5_ipc\.py$:
     default: a5-4
-  # Allow explicit PR selection of the focused thinking-budget operator regression.
-  tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_thinking_budget\.py$:
-    default: a2-1
   # CANN V2 QLI selection and graph replay require A5.
   tests/e2e/pull_request/one_card/aclgraph/test_qli_metadata_a5\.py$:
     default: a5-4
