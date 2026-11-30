@@ -1,8 +1,11 @@
 import asyncio
+import json
 
+import httpx
 import pytest
 
 from examples.disaggregated_prefill_v1 import load_balance_proxy_server_example as proxy
+from examples.disaggregated_prefill_v1.sse_frame_parser import SSEFrameParser
 
 
 @pytest.mark.parametrize(
@@ -56,12 +59,22 @@ def test_failed_reassignment_releases_previous_decoder_once(monkeypatch, failure
 
 
 @pytest.mark.parametrize("layerwise", [False, True])
-@pytest.mark.parametrize("mode", ["fragmented", "cancel", "recompute", "other-error", "null", "list", "string-error"])
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "fragmented",
+        "coalesced",
+        "close",
+        "cancel",
+        "read-error",
+        "recompute",
+        "other-error",
+        "null",
+        "list",
+        "string-error",
+    ],
+)
 def test_decode_transport_framing_errors_and_close(layerwise, mode):
-    import json
-
-    import httpx
-
     from examples.disaggregated_prefill_v1 import load_balance_proxy_layerwise_server_example
 
     transport_fn = (
@@ -71,13 +84,22 @@ def test_decode_transport_framing_errors_and_close(layerwise, mode):
     )
     closed = []
     calls = []
+    consumed = []
+    waiting = asyncio.Event()
     error = {"error": {"type": "RecomputeRequiredError", "code": 500}, "partial_response": {"choices": []}}
     body = b'data: {"choices":[]}\n\ndata: [DONE]\n\n'
+    network_chunks = [body] if mode == "coalesced" else [body[:7], body[7:]]
 
     class Body(httpx.AsyncByteStream):
         async def __aiter__(self):
-            yield body[:7]
-            yield body[7:]
+            if mode == "read-error":
+                raise httpx.ReadError("decode connection failed")
+            for index, chunk in enumerate(network_chunks):
+                if mode == "cancel" and index:
+                    waiting.set()
+                    await asyncio.Future()
+                consumed.append(chunk)
+                yield chunk
 
         async def aclose(self):
             closed.append(True)
@@ -100,18 +122,46 @@ def test_decode_transport_framing_errors_and_close(layerwise, mode):
             if mode in ("other-error", "null", "list", "string-error"):
                 with pytest.raises(httpx.HTTPStatusError):
                     await anext(gen)
-            elif mode == "cancel":
-                assert await anext(gen) == b'data: {"choices":[]}\n\n'
+            elif mode == "read-error":
+                with pytest.raises(httpx.ReadError, match="decode connection failed"):
+                    await anext(gen)
+                assert consumed == []
+            elif mode in ("close", "cancel"):
+                # Transport yields bytes, even when they end inside a frame.
+                first = await anext(gen)
+                assert first == network_chunks[0]
+                parser = SSEFrameParser()
+                assert parser.feed(first) == []
+                assert parser.pending == first
+                if mode == "cancel":
+                    pending = asyncio.create_task(anext(gen))
+                    await asyncio.wait_for(waiting.wait(), timeout=1)
+                    pending.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await pending
                 await gen.aclose()
+                assert consumed == [first]
             else:
                 chunks = [chunk async for chunk in gen]
-                assert chunks == (
-                    [json.dumps(error, separators=(",", ":")).encode()]
-                    if mode == "recompute"
-                    else [b'data: {"choices":[]}\n\n', b"data: [DONE]\n\n"]
-                )
+                if mode == "recompute":
+                    assert chunks == [json.dumps(error, separators=(",", ":")).encode()]
+                else:
+                    assert chunks == network_chunks
+                    # Frame boundaries belong to the parser used by the caller.
+                    parser = SSEFrameParser()
+                    frames = []
+                    for index, chunk in enumerate(chunks):
+                        frames.extend(parser.feed(chunk))
+                        if mode == "fragmented" and index == 0:
+                            assert frames == []
+                            assert parser.pending == chunk
+                            assert not parser.done
+                    assert frames == [({"choices": []}, True)]
+                    assert parser.done
+                    assert parser.pending == b""
+                    assert parser.flush() is None
         assert len(calls) == 1
-        if mode in ("cancel", "fragmented"):
+        if mode in ("close", "cancel", "read-error", "fragmented", "coalesced"):
             assert closed == [True]
 
     asyncio.run(run())
