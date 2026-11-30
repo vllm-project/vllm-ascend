@@ -43,10 +43,7 @@ from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
 def _in_aclgraph_capture_or_warmup() -> bool:
     """Return True during ACLGraph warmup/capture, False in plain eager steps."""
     if torch.compiler.is_compiling():
-        return (
-            is_forward_context_available()
-            and get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.NONE
-        )
+        return is_forward_context_available() and get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.NONE
     if _ACTIVE_GRAPH.get() is not None:
         return True
     if is_forward_context_available() and get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.NONE:
@@ -59,6 +56,14 @@ def _in_aclgraph_capture_or_warmup() -> bool:
 _HC_DECOMPOSED_MAX_ROWS = 256
 _NEXT_HC_MODULE_ID = itertools.count(1)
 _HC_MODULES: dict[int, weakref.ReferenceType["AscendTextGatedResidual"]] = {}
+
+
+def _padded_nz_matmul_rows(rows: int) -> int:
+    """Round M > 16 up to a multiple of 16 to avoid aclnnMatmulWeightNz K=10240 scalar tail stalls."""
+    rows = int(rows)
+    if 16 < rows <= _HC_DECOMPOSED_MAX_ROWS and (rows & 15):
+        return (rows + 15) & ~15
+    return rows
 
 
 def _hc_decomposed_scope_active() -> bool:
@@ -87,9 +92,7 @@ def _should_prepare_model_nz(model: torch.nn.Module, vllm_config: Any | None = N
         return False
     is_mtp = any("MTP" in cls.__name__ or "MultiTokenPredictor" in cls.__name__ for cls in type(model).__mro__)
     spec_config = getattr(vllm_config, "speculative_config", None)
-    if is_mtp and spec_config is not None and bool(getattr(spec_config, "enforce_eager", False)):
-        return False
-    return True
+    return not (is_mtp and spec_config is not None and bool(getattr(spec_config, "enforce_eager", False)))
 
 
 def _register_hc_module(module: "AscendTextGatedResidual") -> int:
@@ -115,10 +118,15 @@ def _textgr_decomposed_mix(
     use_combine: bool,
     *,
     fuse_down_activation: bool = False,
+    valid_rows: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Run TextGR's projections and gates on an already-normalized input."""
+    actual_rows = normalized.shape[0] if valid_rows is None else int(valid_rows)
     direct_npu = normalized.device.type == "npu" and not torch.compiler.is_compiling()
     down_output = F.linear(normalized, down)
+    if actual_rows != down_output.shape[0]:
+        down_output = down_output[:actual_rows]
+        normalized = normalized[:actual_rows]
     injection = None
     if use_combine and fuse_down_activation:
         activated, injection = _hc_down_silu_inject(down_output, lowrank, hc_count)
@@ -291,18 +299,27 @@ class AscendTextGatedResidual(GatedResidual):
                 hidden_states, down, up, fuse_down_activation=fuse_down_activation
             )
         if normalized is None:
-            norm_fn = (
-                _grouped_gemma_rmsnorm
-                if hidden_states.device.type == "npu" and not torch.compiler.is_compiling()
-                else grouped_gemma_rmsnorm
-            )
-            normalized = norm_fn(hidden_states, self._textgr_gamma, self.config.rms_norm_eps, self.hc_count)
+            pad_rows = _padded_nz_matmul_rows(rows) if use_nz else rows
+            if hidden_states.device.type == "npu" and not torch.compiler.is_compiling():
+                normalized = _grouped_gemma_rmsnorm(
+                    hidden_states,
+                    self._textgr_gamma,
+                    self.config.rms_norm_eps,
+                    self.hc_count,
+                    padded_rows=pad_rows,
+                )
+            else:
+                normalized = grouped_gemma_rmsnorm(
+                    hidden_states, self._textgr_gamma, self.config.rms_norm_eps, self.hc_count
+                )
         elif (
-            normalized.shape != hidden_states.shape
+            normalized.ndim != 2
+            or normalized.shape[1] != hidden_states.shape[1]
+            or normalized.shape[0] < rows
             or normalized.dtype != hidden_states.dtype
             or normalized.device != hidden_states.device
         ):
-            raise ValueError("TextGR normalized input must match the residual shape, dtype, and device")
+            raise ValueError("TextGR normalized input must match the residual width, dtype, and device")
         mixed, injection = _textgr_decomposed_mix(
             normalized,
             down,
@@ -311,6 +328,7 @@ class AscendTextGatedResidual(GatedResidual):
             self.hc_count,
             self.use_combine,
             fuse_down_activation=fuse_down_activation,
+            valid_rows=rows,
         )
         return hidden_states, mixed, injection
 
@@ -326,14 +344,23 @@ class AscendTextGatedResidual(GatedResidual):
         group_dim = dim // self.hc_count
         mixed_out = hidden_states.new_empty((rows, group_dim))
         injection_out = hidden_states.new_empty((rows, self.hc_count)) if self.use_combine else None
-        norm_fn = (
-            _grouped_gemma_rmsnorm
-            if hidden_states.device.type == "npu" and not torch.compiler.is_compiling()
-            else grouped_gemma_rmsnorm
-        )
+        direct_npu = hidden_states.device.type == "npu" and not torch.compiler.is_compiling()
         for start in range(0, rows, _HC_DECOMPOSED_MAX_ROWS):
             end = min(start + _HC_DECOMPOSED_MAX_ROWS, rows)
-            norm_chunk = norm_fn(hidden_states[start:end], self._textgr_gamma, self.config.rms_norm_eps, self.hc_count)
+            chunk_rows = end - start
+            pad_rows = _padded_nz_matmul_rows(chunk_rows)
+            if direct_npu:
+                norm_chunk = _grouped_gemma_rmsnorm(
+                    hidden_states[start:end],
+                    self._textgr_gamma,
+                    self.config.rms_norm_eps,
+                    self.hc_count,
+                    padded_rows=pad_rows,
+                )
+            else:
+                norm_chunk = grouped_gemma_rmsnorm(
+                    hidden_states[start:end], self._textgr_gamma, self.config.rms_norm_eps, self.hc_count
+                )
             mixed_chunk, inj_chunk = _textgr_decomposed_mix(
                 norm_chunk,
                 down,
@@ -342,6 +369,7 @@ class AscendTextGatedResidual(GatedResidual):
                 self.hc_count,
                 self.use_combine,
                 fuse_down_activation=fuse_down_activation,
+                valid_rows=chunk_rows,
             )
             mixed_out[start:end].copy_(mixed_chunk)
             if injection_out is not None and inj_chunk is not None:
@@ -360,12 +388,13 @@ class AscendTextGatedResidual(GatedResidual):
         combined_out = hidden_states.new_empty(hidden_states.shape)
         mixed_out = hidden_states.new_empty((rows, group_dim))
         injection_out = hidden_states.new_empty((rows, self.hc_count)) if self.use_combine else None
-        norm_scratch = hidden_states.new_empty((min(rows, _HC_DECOMPOSED_MAX_ROWS), dim))
+        norm_scratch = hidden_states.new_empty((_HC_DECOMPOSED_MAX_ROWS, dim))
         for start in range(0, rows, _HC_DECOMPOSED_MAX_ROWS):
             end = min(start + _HC_DECOMPOSED_MAX_ROWS, rows)
             chunk_rows = end - start
+            pad_rows = _padded_nz_matmul_rows(chunk_rows)
             combine_norm = _hc_combine_final_norm_segmented if chunk_rows >= 80 else _hc_combine_final_norm
-            norm_view = norm_scratch[:chunk_rows]
+            norm_view = norm_scratch[:pad_rows]
             combine_norm(
                 hidden_states[start:end],
                 prev_block_output[start:end],
@@ -375,6 +404,7 @@ class AscendTextGatedResidual(GatedResidual):
                 self.hc_count,
                 combined_out=combined_out[start:end],
                 normalized_out=norm_view,
+                padded_normalized_rows=pad_rows,
             )
             mixed_chunk, inj_chunk = _textgr_decomposed_mix(
                 norm_view,
@@ -384,6 +414,7 @@ class AscendTextGatedResidual(GatedResidual):
                 self.hc_count,
                 self.use_combine,
                 fuse_down_activation=True,
+                valid_rows=chunk_rows,
             )
             mixed_out[start:end].copy_(mixed_chunk)
             if injection_out is not None and inj_chunk is not None:
@@ -414,9 +445,11 @@ class AscendTextGatedResidual(GatedResidual):
 
     def _combine_and_mix_impl(self, hidden_states, prev_block_output, prev_injection):
         if self._can_mix_textgr_nz(hidden_states):
-            if hidden_states.shape[0] > _HC_DECOMPOSED_MAX_ROWS:
+            rows = hidden_states.shape[0]
+            if rows > _HC_DECOMPOSED_MAX_ROWS:
                 return self._combine_and_mix_nz_chunked(hidden_states, prev_block_output, prev_injection)
-            combine_norm = _hc_combine_final_norm_segmented if hidden_states.shape[0] >= 80 else _hc_combine_final_norm
+            pad_rows = _padded_nz_matmul_rows(rows)
+            combine_norm = _hc_combine_final_norm_segmented if rows >= 80 else _hc_combine_final_norm
             combined, normalized = combine_norm(
                 hidden_states,
                 prev_block_output,
@@ -424,6 +457,7 @@ class AscendTextGatedResidual(GatedResidual):
                 self._textgr_gamma,
                 self.config.rms_norm_eps,
                 self.hc_count,
+                padded_normalized_rows=pad_rows,
             )
             return self.mix_textgr_decomposed(combined, use_nz=True, normalized=normalized, fuse_down_activation=True)
         hidden_states = self.combine(hidden_states, prev_block_output, prev_injection)
@@ -546,7 +580,7 @@ direct_register_custom_op(
 
 
 def _prewarm_hc_nz_kernels(modules: list[AscendTextGatedResidual]) -> None:
-    """Pre-compile both <80 and >=80 Triton kernels before stream capture."""
+    """Pre-compile both <80 / >=80 and unpadded / M%16-padded Triton kernels before stream capture."""
     seen_modes: set[bool] = set()
     with torch.no_grad():
         for module in modules:
@@ -557,7 +591,7 @@ def _prewarm_hc_nz_kernels(modules: list[AscendTextGatedResidual]) -> None:
             device = module._textgr_gamma.device
             dim = int(module.hyper_hidden_size)
             group_dim = dim // int(module.hc_count)
-            for warm_rows in (4, 80):
+            for warm_rows in (4, 40, 80, 88):
                 h = torch.zeros((warm_rows, dim), dtype=torch.bfloat16, device=device)
                 b = torch.zeros((warm_rows, group_dim), dtype=torch.bfloat16, device=device)
                 inj = torch.zeros((warm_rows, module.hc_count), dtype=torch.bfloat16, device=device)

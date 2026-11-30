@@ -18,10 +18,8 @@ def _load_hc_fused_symbols(*names: str, extra_globals: dict | None = None) -> di
     wanted = set(names)
     selected = []
     for node in parsed:
-        if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in wanted:
-            selected.append(node)
-        elif isinstance(node, ast.Assign) and any(
-            isinstance(t, ast.Name) and t.id in wanted for t in node.targets
+        if (isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in wanted) or (
+            isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id in wanted for t in node.targets)
         ):
             selected.append(node)
     scope = {
@@ -37,14 +35,15 @@ def _load_hc_fused_symbols(*names: str, extra_globals: dict | None = None) -> di
 
 
 @pytest.mark.parametrize(
-    ("rows", "enabled", "expected"), [(79, True, "plain"), (80, True, "segmented"), (112, False, "stock")]
+    ("rows", "enabled", "expected", "expected_pad"),
+    [(40, True, "plain", 48), (79, True, "plain", 80), (80, True, "segmented", 80), (112, False, "stock", 112)],
 )
 @pytest.mark.parametrize("use_combine", [False, True])
-def test_model_textgr_combines_final_weights_and_selects_norm(rows, enabled, expected, use_combine):
+def test_model_textgr_combines_final_weights_and_selects_norm(rows, enabled, expected, expected_pad, use_combine):
     residual = torch.ones((rows, 128), dtype=torch.bfloat16)
     block = torch.ones((rows, 32), dtype=torch.bfloat16)
     weights = torch.full((rows, 4), 1.5, dtype=torch.bfloat16)
-    normalized = torch.ones_like(residual)
+    normalized = torch.ones((expected_pad, 128), dtype=torch.bfloat16)
     combined = torch.full_like(residual, 2.5)
     stock = (combined, block, weights if use_combine else None)
     projected = (combined, block, weights if use_combine else None)
@@ -54,6 +53,7 @@ def test_model_textgr_combines_final_weights_and_selects_norm(rows, enabled, exp
     }
     scope = _load_hc_fused_symbols(
         "_HC_DECOMPOSED_MAX_ROWS",
+        "_padded_nz_matmul_rows",
         "AscendTextGatedResidual",
         extra_globals=selectors,
     )
@@ -80,6 +80,7 @@ def test_model_textgr_combines_final_weights_and_selects_norm(rows, enabled, exp
         selector = selectors["_hc_combine_final_norm" if expected == "plain" else "_hc_combine_final_norm_segmented"]
         selector.assert_called_once()
         assert selector.call_args.args[2] is weights
+        assert selector.call_args.kwargs["padded_normalized_rows"] == expected_pad
         module.mix_textgr_decomposed.assert_called_once_with(
             combined, use_nz=True, normalized=normalized, fuse_down_activation=True
         )
@@ -184,8 +185,20 @@ def test_chunked_nz_combine_and_mix_matches_unchunked_across_256_boundary():
         w = x.shape[1] // count
         return (x.float() * gate.float().sigmoid()).reshape(r, count, w).mean(1).to(x.dtype)
 
-    def ref_combine_norm(residual, block_output, injection, gamma, eps, hc_count, *, combined_out=None, normalized_out=None):
+    def ref_combine_norm(
+        residual,
+        block_output,
+        injection,
+        gamma,
+        eps,
+        hc_count,
+        *,
+        combined_out=None,
+        normalized_out=None,
+        padded_normalized_rows=None,
+    ):
         r, dim = residual.shape
+        norm_rows = r if padded_normalized_rows is None else int(padded_normalized_rows)
         gdim = dim // hc_count
         rg = residual.unflatten(-1, (hc_count, gdim)).float()
         blk = block_output.float().unsqueeze(-2)
@@ -195,6 +208,10 @@ def test_chunked_nz_combine_and_mix_matches_unchunked_across_256_boundary():
         cg = comb.unflatten(-1, (hc_count, gdim)).float()
         rrms = torch.rsqrt(cg.square().mean(dim=-1, keepdim=True) + eps)
         norm = (cg * rrms * (1.0 + gamma.reshape(1, hc_count, gdim).float())).flatten(-2).to(residual.dtype)
+        if norm_rows > r:
+            padded = torch.zeros((norm_rows, dim), dtype=residual.dtype)
+            padded[:r] = norm
+            norm = padded
         if combined_out is not None:
             combined_out.copy_(comb)
         else:
@@ -214,7 +231,13 @@ def test_chunked_nz_combine_and_mix_matches_unchunked_across_256_boundary():
         "_hc_combine_final_norm_segmented": ref_combine_norm,
     }
     exec(compile(ast.Module(body=[helper], type_ignores=[]), str(hc_source), "exec"), extra)
-    scope = _load_hc_fused_symbols("_HC_DECOMPOSED_MAX_ROWS", "_textgr_decomposed_mix", "AscendTextGatedResidual", extra_globals=extra)
+    scope = _load_hc_fused_symbols(
+        "_HC_DECOMPOSED_MAX_ROWS",
+        "_padded_nz_matmul_rows",
+        "_textgr_decomposed_mix",
+        "AscendTextGatedResidual",
+        extra_globals=extra,
+    )
     cls = scope["AscendTextGatedResidual"]
 
     rows, channels, width, lowrank = 600, 4, 16, 16
@@ -304,3 +327,69 @@ def test_release_nd_weights_zeros_parameter_storage_and_respects_eager_config():
     assert mod._textgr_up is None
     assert down_linear.weight.numel() == 0
     assert up_linear.weight.numel() == 0
+
+
+def test_padded_nz_matmul_rows_eliminates_unaligned_tail_without_changing_outputs():
+    path = Path(__file__).resolve().parents[3] / "vllm_ascend/models/qwen4_exp/hc_fused.py"
+    hc_source = path.parents[2] / "ops/triton/qwen4_exp/hc.py"
+    helper = next(
+        example
+        for example in ast.parse(hc_source.read_text(encoding="utf-8")).body
+        if isinstance(example, ast.FunctionDef) and example.name == "_hc_down_silu_inject"
+    )
+
+    def hc_silu(x, count):
+        return F.silu(x.float() / count).to(x.dtype)
+
+    def hc_gate_mix(x, gate, count):
+        r = x.shape[0]
+        w = x.shape[1] // count
+        return (x.float() * gate.float().sigmoid()).reshape(r, count, w).mean(1).to(x.dtype)
+
+    extra = {"torch": torch, "F": F, "hc_silu": hc_silu, "hc_gate_mix": hc_gate_mix}
+    exec(compile(ast.Module(body=[helper], type_ignores=[]), str(hc_source), "exec"), extra)
+    scope = _load_hc_fused_symbols(
+        "_HC_DECOMPOSED_MAX_ROWS",
+        "_padded_nz_matmul_rows",
+        "_textgr_decomposed_mix",
+        extra_globals=extra,
+    )
+    pad_fn = scope["_padded_nz_matmul_rows"]
+    expected = {
+        1: 1,
+        10: 10,
+        16: 16,
+        17: 32,
+        24: 32,
+        40: 48,
+        56: 64,
+        64: 64,
+        79: 80,
+        80: 80,
+        88: 96,
+        255: 256,
+        256: 256,
+        300: 300,
+    }
+    for rows, exp in expected.items():
+        assert pad_fn(rows) == exp
+
+    valid_rows, pad_rows, channels, width, lowrank = 40, 48, 4, 32, 16
+    dim = channels * width
+    rng = torch.Generator().manual_seed(1130)
+    norm_unpadded = torch.randn((valid_rows, dim), generator=rng, dtype=torch.bfloat16) * 0.2
+    norm_padded = torch.zeros((pad_rows, dim), dtype=torch.bfloat16)
+    norm_padded[:valid_rows] = norm_unpadded
+    down = torch.randn((lowrank + channels, dim), generator=rng, dtype=torch.bfloat16) * 0.1
+    up = torch.randn((dim, lowrank), generator=rng, dtype=torch.bfloat16) * 0.1
+
+    mixed_ref, inj_ref = scope["_textgr_decomposed_mix"](
+        norm_unpadded, down, up, lowrank, channels, True, fuse_down_activation=True
+    )
+    mixed_pad, inj_pad = scope["_textgr_decomposed_mix"](
+        norm_padded, down, up, lowrank, channels, True, fuse_down_activation=True, valid_rows=valid_rows
+    )
+    assert mixed_pad.shape == (valid_rows, width)
+    assert inj_pad.shape == (valid_rows, channels)
+    torch.testing.assert_close(mixed_pad, mixed_ref, atol=0, rtol=0)
+    torch.testing.assert_close(inj_pad, inj_ref, atol=0, rtol=0)

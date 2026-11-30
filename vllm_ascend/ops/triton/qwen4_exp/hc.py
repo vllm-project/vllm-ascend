@@ -19,18 +19,20 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_
 _HC_COMBINE_FINAL_BLOCK_SIZE = 1024
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["valid_rows"])
 def _grouped_gemma_rmsnorm_kernel(
     x_ptr,
     weight_ptr,
     output_ptr,
     stride_x_row,
     stride_output_row,
+    valid_rows,
     GROUP_DIM: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     NUM_GROUPS: tl.constexpr,
     WEIGHT_SHARED: tl.constexpr,
     EPS: tl.constexpr,
+    HAS_PAD_ROWS: tl.constexpr = False,
 ) -> None:
     program = tl.program_id(0)
     row = program // NUM_GROUPS
@@ -38,23 +40,30 @@ def _grouped_gemma_rmsnorm_kernel(
     group_offsets = tl.arange(0, BLOCK_SIZE)
     mask = group_offsets < GROUP_DIM
     offsets = group * GROUP_DIM + group_offsets
-    weight_offsets = group_offsets if WEIGHT_SHARED else offsets
-
-    values = tl.load(
-        x_ptr + row * stride_x_row + offsets,
-        mask=mask,
-        other=0.0,
-    ).to(tl.float32)
-    weights = tl.load(weight_ptr + weight_offsets, mask=mask, other=0.0)
-    reciprocal_rms = tl.rsqrt(tl.sum(values * values) / GROUP_DIM + EPS)
-    normalized = values * reciprocal_rms
-    # Gemma RMSNorm uses (1 + weight), expressed as an FMA-friendly update.
-    normalized += normalized * weights.to(tl.float32)
-    tl.store(
-        output_ptr + row * stride_output_row + offsets,
-        normalized,
-        mask=mask,
-    )
+    if HAS_PAD_ROWS and row >= valid_rows:
+        zeros = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
+        tl.store(
+            output_ptr + row * stride_output_row + offsets,
+            zeros,
+            mask=mask,
+        )
+    else:
+        weight_offsets = group_offsets if WEIGHT_SHARED else offsets
+        values = tl.load(
+            x_ptr + row * stride_x_row + offsets,
+            mask=mask,
+            other=0.0,
+        ).to(tl.float32)
+        weights = tl.load(weight_ptr + weight_offsets, mask=mask, other=0.0)
+        reciprocal_rms = tl.rsqrt(tl.sum(values * values) / GROUP_DIM + EPS)
+        normalized = values * reciprocal_rms
+        # Gemma RMSNorm uses (1 + weight), expressed as an FMA-friendly update.
+        normalized += normalized * weights.to(tl.float32)
+        tl.store(
+            output_ptr + row * stride_output_row + offsets,
+            normalized,
+            mask=mask,
+        )
 
 
 def _grouped_gemma_rmsnorm(
@@ -62,6 +71,8 @@ def _grouped_gemma_rmsnorm(
     weight: torch.Tensor,
     eps: float,
     num_groups: int,
+    *,
+    padded_rows: int | None = None,
 ) -> torch.Tensor:
     num_groups = int(num_groups)
     eps = float(eps)
@@ -69,6 +80,9 @@ def _grouped_gemma_rmsnorm(
         raise ValueError("grouped Gemma RMSNorm expects a two-dimensional input")
     rows, dim = x.shape
     dim = int(dim)
+    out_rows = rows if padded_rows is None else int(padded_rows)
+    if out_rows < rows:
+        raise ValueError("padded_rows must be >= input rows")
     if num_groups <= 0 or dim % num_groups:
         raise ValueError(f"hidden dimension {dim} is not divisible by {num_groups}")
     if x.stride(1) != 1:
@@ -80,19 +94,21 @@ def _grouped_gemma_rmsnorm(
     if weight_numel not in (group_dim, dim):
         raise ValueError(f"expected {group_dim} or {dim} norm weights, got {weight_numel}")
     block_size = triton.next_power_of_2(group_dim)
-    output = x.new_empty(x.shape)
-    if rows:
-        _grouped_gemma_rmsnorm_kernel[(rows * num_groups,)](
+    output = x.new_empty((out_rows, dim))
+    if out_rows:
+        _grouped_gemma_rmsnorm_kernel[(out_rows * num_groups,)](
             x,
             weight,
             output,
             x.stride(0),
             output.stride(0),
+            rows,
             GROUP_DIM=group_dim,
             BLOCK_SIZE=block_size,
             NUM_GROUPS=num_groups,
             WEIGHT_SHARED=weight_numel == group_dim,
             EPS=eps,
+            HAS_PAD_ROWS=out_rows > rows,
         )
     return output
 
@@ -722,7 +738,7 @@ def combine_final(
     return torch.ops.vllm.qwen4_exp_ascend_hc_combine_final(residual, block_output, injection, hc_count)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["valid_rows"])
 def _hc_combine_norm_kernel(
     residual_ptr,
     block_output_ptr,
@@ -735,6 +751,7 @@ def _hc_combine_norm_kernel(
     stride_injection_row,
     stride_combined_row,
     stride_normalized_row,
+    valid_rows,
     GROUP_DIM: tl.constexpr,
     HC_COUNT: tl.constexpr,
     HAS_INJECTION: tl.constexpr,
@@ -742,6 +759,7 @@ def _hc_combine_norm_kernel(
     BLOCK_SIZE: tl.constexpr,
     EPS: tl.constexpr,
     FINAL_INJECTION: tl.constexpr,
+    HAS_PAD_ROWS: tl.constexpr = False,
 ) -> None:
     program = tl.program_id(0)
     row = program // HC_COUNT
@@ -749,45 +767,52 @@ def _hc_combine_norm_kernel(
     inner_offsets = tl.arange(0, BLOCK_SIZE)
     mask = inner_offsets < GROUP_DIM
     offsets = stream * GROUP_DIM + inner_offsets
-    weight_offsets = inner_offsets if WEIGHT_SHARED else offsets
-
-    residual = tl.load(
-        residual_ptr + row * stride_residual_row + offsets,
-        mask=mask,
-        other=0.0,
-    ).to(tl.float32)
-    block_output = tl.load(
-        block_output_ptr + row * stride_block_row + inner_offsets,
-        mask=mask,
-        other=0.0,
-    ).to(tl.float32)
-    if HAS_INJECTION:
-        injection = tl.load(injection_ptr + row * stride_injection_row + stream).to(tl.float32)
-        if FINAL_INJECTION:
-            block_output *= injection
-        else:
-            block_output *= 2.0 * tl.sigmoid(injection / HC_COUNT)
-
-    # Preserve the unfused combine -> BF16 materialization -> RMSNorm boundary.
-    combined = (residual + block_output).to(combined_ptr.dtype.element_ty)
-    tl.store(
-        combined_ptr + row * stride_combined_row + offsets,
-        combined,
-        mask=mask,
-    )
-    combined_fp32 = combined.to(tl.float32)
-    reciprocal_rms = tl.rsqrt(tl.sum(combined_fp32 * combined_fp32) / GROUP_DIM + EPS)
-    weights = tl.load(weight_ptr + weight_offsets, mask=mask, other=0.0)
-    normalized = combined_fp32 * reciprocal_rms
-    if FINAL_INJECTION:
-        normalized *= 1.0 + weights.to(tl.float32)
+    if HAS_PAD_ROWS and row >= valid_rows:
+        zeros = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
+        tl.store(
+            normalized_ptr + row * stride_normalized_row + offsets,
+            zeros,
+            mask=mask,
+        )
     else:
-        normalized += normalized * weights.to(tl.float32)
-    tl.store(
-        normalized_ptr + row * stride_normalized_row + offsets,
-        normalized,
-        mask=mask,
-    )
+        weight_offsets = inner_offsets if WEIGHT_SHARED else offsets
+        residual = tl.load(
+            residual_ptr + row * stride_residual_row + offsets,
+            mask=mask,
+            other=0.0,
+        ).to(tl.float32)
+        block_output = tl.load(
+            block_output_ptr + row * stride_block_row + inner_offsets,
+            mask=mask,
+            other=0.0,
+        ).to(tl.float32)
+        if HAS_INJECTION:
+            injection = tl.load(injection_ptr + row * stride_injection_row + stream).to(tl.float32)
+            if FINAL_INJECTION:
+                block_output *= injection
+            else:
+                block_output *= 2.0 * tl.sigmoid(injection / HC_COUNT)
+
+        # Preserve the unfused combine -> BF16 materialization -> RMSNorm boundary.
+        combined = (residual + block_output).to(combined_ptr.dtype.element_ty)
+        tl.store(
+            combined_ptr + row * stride_combined_row + offsets,
+            combined,
+            mask=mask,
+        )
+        combined_fp32 = combined.to(tl.float32)
+        reciprocal_rms = tl.rsqrt(tl.sum(combined_fp32 * combined_fp32) / GROUP_DIM + EPS)
+        weights = tl.load(weight_ptr + weight_offsets, mask=mask, other=0.0)
+        normalized = combined_fp32 * reciprocal_rms
+        if FINAL_INJECTION:
+            normalized *= 1.0 + weights.to(tl.float32)
+        else:
+            normalized += normalized * weights.to(tl.float32)
+        tl.store(
+            normalized_ptr + row * stride_normalized_row + offsets,
+            normalized,
+            mask=mask,
+        )
 
 
 @triton.jit
@@ -808,7 +833,7 @@ def _hc_store_segmented_norm(
     tl.store(normalized_ptr + offsets, normalized, mask=mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["valid_rows"])
 def _hc_combine_final_norm_segmented_kernel(
     residual_ptr,
     block_output_ptr,
@@ -821,6 +846,7 @@ def _hc_combine_final_norm_segmented_kernel(
     stride_injection_row,
     stride_combined_row,
     stride_normalized_row,
+    valid_rows,
     GROUP_DIM: tl.constexpr,
     HC_COUNT: tl.constexpr,
     HAS_INJECTION: tl.constexpr,
@@ -830,60 +856,75 @@ def _hc_combine_final_norm_segmented_kernel(
     STREAMS_PER_PROGRAM: tl.constexpr,
     STREAM_BLOCKS: tl.constexpr,
     EPS: tl.constexpr,
+    HAS_PAD_ROWS: tl.constexpr = False,
 ) -> None:
     program = tl.program_id(0)
     row = program // STREAM_BLOCKS
     first_stream = (program % STREAM_BLOCKS) * STREAMS_PER_PROGRAM
-    residual = residual_ptr + row * stride_residual_row
-    combined = combined_ptr + row * stride_combined_row
     normalized = normalized_ptr + row * stride_normalized_row
-    block_output = block_output_ptr + row * stride_block_row
     inner = tl.arange(0, FULL_BLOCK)
-    updates = tl.load(block_output + inner).to(tl.float32)
     if TAIL_BLOCK:
         tail_inner = FULL_BLOCK + tl.arange(0, TAIL_BLOCK)
         tail_mask = tail_inner < GROUP_DIM
-        tail_updates = tl.load(block_output + tail_inner, mask=tail_mask, other=0.0).to(tl.float32)
-    if HAS_INJECTION:
-        # Load a contiguous row once. Never read into the next row or its padding.
-        gate_columns = tl.arange(0, 16)
-        gates = tl.load(injection_ptr + row * stride_injection_row + gate_columns, gate_columns < HC_COUNT, 0.0)
-        gates = gates.to(tl.float32)
+    if HAS_PAD_ROWS and row >= valid_rows:
+        zero_full = tl.zeros([FULL_BLOCK], dtype=tl.float32)
+        if TAIL_BLOCK:
+            zero_tail = tl.zeros([TAIL_BLOCK], dtype=tl.float32)
+        for lane in tl.static_range(STREAMS_PER_PROGRAM):
+            stream = first_stream + lane
+            if stream < HC_COUNT:
+                offsets = stream * GROUP_DIM + inner
+                tl.store(normalized + offsets, zero_full)
+                if TAIL_BLOCK:
+                    tail_offsets = stream * GROUP_DIM + tail_inner
+                    tl.store(normalized + tail_offsets, zero_tail, mask=tail_mask)
+    else:
+        residual = residual_ptr + row * stride_residual_row
+        combined = combined_ptr + row * stride_combined_row
+        block_output = block_output_ptr + row * stride_block_row
+        updates = tl.load(block_output + inner).to(tl.float32)
+        if TAIL_BLOCK:
+            tail_updates = tl.load(block_output + tail_inner, mask=tail_mask, other=0.0).to(tl.float32)
+        if HAS_INJECTION:
+            # Load a contiguous row once. Never read into the next row or its padding.
+            gate_columns = tl.arange(0, 16)
+            gates = tl.load(injection_ptr + row * stride_injection_row + gate_columns, gate_columns < HC_COUNT, 0.0)
+            gates = gates.to(tl.float32)
 
-    for lane in tl.static_range(STREAMS_PER_PROGRAM):
-        stream = first_stream + lane
-        if stream < HC_COUNT:
-            scale = 1.0
-            if HAS_INJECTION:
-                scale = tl.sum(tl.where(gate_columns == stream, gates, 0.0))
-            offsets = stream * GROUP_DIM + inner
-            residual_part = tl.load(residual + offsets).to(tl.float32)
-            merged = (residual_part + updates * scale).to(combined_ptr.dtype.element_ty)
-            tl.store(combined + offsets, merged)
-            values = merged.to(tl.float32)
-            squares = tl.sum(values * values)
-            if TAIL_BLOCK:
-                tail_offsets = stream * GROUP_DIM + tail_inner
-                tail_residual = tl.load(residual + tail_offsets, mask=tail_mask, other=0.0).to(tl.float32)
-                tail_merged = (tail_residual + tail_updates * scale).to(combined_ptr.dtype.element_ty)
-                tl.store(combined + tail_offsets, tail_merged, mask=tail_mask)
-                tail_values = tl.where(tail_mask, tail_merged.to(tl.float32), 0.0)
-                squares += tl.sum(tail_values * tail_values)
-            reciprocal_rms = tl.rsqrt(squares / GROUP_DIM + EPS)
-            _hc_store_segmented_norm(
-                values, weight_ptr, normalized, inner, offsets, reciprocal_rms, GROUP_DIM, WEIGHT_SHARED
-            )
-            if TAIL_BLOCK:
+        for lane in tl.static_range(STREAMS_PER_PROGRAM):
+            stream = first_stream + lane
+            if stream < HC_COUNT:
+                scale = 1.0
+                if HAS_INJECTION:
+                    scale = tl.sum(tl.where(gate_columns == stream, gates, 0.0))
+                offsets = stream * GROUP_DIM + inner
+                residual_part = tl.load(residual + offsets).to(tl.float32)
+                merged = (residual_part + updates * scale).to(combined_ptr.dtype.element_ty)
+                tl.store(combined + offsets, merged)
+                values = merged.to(tl.float32)
+                squares = tl.sum(values * values)
+                if TAIL_BLOCK:
+                    tail_offsets = stream * GROUP_DIM + tail_inner
+                    tail_residual = tl.load(residual + tail_offsets, mask=tail_mask, other=0.0).to(tl.float32)
+                    tail_merged = (tail_residual + tail_updates * scale).to(combined_ptr.dtype.element_ty)
+                    tl.store(combined + tail_offsets, tail_merged, mask=tail_mask)
+                    tail_values = tl.where(tail_mask, tail_merged.to(tl.float32), 0.0)
+                    squares += tl.sum(tail_values * tail_values)
+                reciprocal_rms = tl.rsqrt(squares / GROUP_DIM + EPS)
                 _hc_store_segmented_norm(
-                    tail_values,
-                    weight_ptr,
-                    normalized,
-                    tail_inner,
-                    tail_offsets,
-                    reciprocal_rms,
-                    GROUP_DIM,
-                    WEIGHT_SHARED,
+                    values, weight_ptr, normalized, inner, offsets, reciprocal_rms, GROUP_DIM, WEIGHT_SHARED
                 )
+                if TAIL_BLOCK:
+                    _hc_store_segmented_norm(
+                        tail_values,
+                        weight_ptr,
+                        normalized,
+                        tail_inner,
+                        tail_offsets,
+                        reciprocal_rms,
+                        GROUP_DIM,
+                        WEIGHT_SHARED,
+                    )
 
 
 def _hc_combine_norm_impl(
@@ -898,6 +939,7 @@ def _hc_combine_norm_impl(
     streams_per_program: int = 0,
     combined_out: torch.Tensor | None = None,
     normalized_out: torch.Tensor | None = None,
+    padded_normalized_rows: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     hc_count = int(hc_count)
     eps = float(eps)
@@ -914,6 +956,9 @@ def _hc_combine_norm_impl(
     norm_weight_numel = int(norm_weight.numel())
     if norm_weight_numel not in (group_dim, residual_dim):
         raise ValueError(f"expected {group_dim} or {residual_dim} norm weights, got {norm_weight_numel}")
+    norm_rows = rows if padded_normalized_rows is None else int(padded_normalized_rows)
+    if norm_rows < rows:
+        raise ValueError("padded_normalized_rows must be >= input rows")
     if combined_out is None:
         combined = residual.new_empty(residual.shape)
     else:
@@ -926,21 +971,22 @@ def _hc_combine_norm_impl(
             raise ValueError("HC combined_out must match residual shape, dtype, device, and unit inner stride")
         combined = combined_out
     if normalized_out is None:
-        normalized = residual.new_empty(residual.shape)
+        normalized = residual.new_empty((norm_rows, residual_dim))
     else:
         if (
-            normalized_out.shape != residual.shape
+            normalized_out.shape != (norm_rows, residual_dim)
             or normalized_out.dtype != residual.dtype
             or normalized_out.device != residual.device
             or normalized_out.stride(1) != 1
         ):
-            raise ValueError("HC normalized_out must match residual shape, dtype, device, and unit inner stride")
+            raise ValueError("HC normalized_out must match (norm_rows, dim), dtype, device, and unit inner stride")
         normalized = normalized_out
+    has_pad = norm_rows > rows
     if rows and group_dim and streams_per_program and hc_count <= 8 and group_dim <= 4096:
         full = 1 << (group_dim.bit_length() - 1)
         remainder = group_dim - full
         stream_blocks = triton.cdiv(hc_count, streams_per_program)
-        _hc_combine_final_norm_segmented_kernel[(rows * stream_blocks,)](
+        _hc_combine_final_norm_segmented_kernel[(norm_rows * stream_blocks,)](
             residual,
             block_output,
             residual if injection is None else injection,
@@ -952,6 +998,7 @@ def _hc_combine_norm_impl(
             0 if injection is None else injection.stride(0),
             combined.stride(0),
             normalized.stride(0),
+            rows,
             GROUP_DIM=group_dim,
             HC_COUNT=hc_count,
             HAS_INJECTION=injection is not None,
@@ -961,11 +1008,12 @@ def _hc_combine_norm_impl(
             STREAMS_PER_PROGRAM=streams_per_program,
             STREAM_BLOCKS=stream_blocks,
             EPS=eps,
+            HAS_PAD_ROWS=has_pad,
             enable_fp_fusion=False,
         )
     elif rows and group_dim:
         launch_options = {"enable_fp_fusion": False} if final_injection else {}
-        _hc_combine_norm_kernel[(rows * hc_count,)](
+        _hc_combine_norm_kernel[(norm_rows * hc_count,)](
             residual,
             block_output,
             residual if injection is None else injection,
@@ -977,6 +1025,7 @@ def _hc_combine_norm_impl(
             0 if injection is None else injection.stride(0),
             combined.stride(0),
             normalized.stride(0),
+            rows,
             GROUP_DIM=group_dim,
             HC_COUNT=hc_count,
             HAS_INJECTION=injection is not None,
@@ -984,6 +1033,7 @@ def _hc_combine_norm_impl(
             BLOCK_SIZE=triton.next_power_of_2(group_dim),
             EPS=eps,
             FINAL_INJECTION=final_injection,
+            HAS_PAD_ROWS=has_pad,
             **launch_options,
         )
     return combined, normalized
@@ -1012,6 +1062,7 @@ def _hc_combine_final_norm(
     *,
     combined_out: torch.Tensor | None = None,
     normalized_out: torch.Tensor | None = None,
+    padded_normalized_rows: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Experimental fusion for TextGR's already-activated injection weights."""
     return _hc_combine_norm_impl(
@@ -1024,6 +1075,7 @@ def _hc_combine_final_norm(
         final_injection=True,
         combined_out=combined_out,
         normalized_out=normalized_out,
+        padded_normalized_rows=padded_normalized_rows,
     )
 
 
@@ -1038,6 +1090,7 @@ def _hc_combine_final_norm_segmented(
     streams_per_program: int = 2,
     combined_out: torch.Tensor | None = None,
     normalized_out: torch.Tensor | None = None,
+    padded_normalized_rows: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Experimental final combine and norm with contiguous split feature tiles."""
     if streams_per_program not in (2, 4):
@@ -1053,6 +1106,7 @@ def _hc_combine_final_norm_segmented(
         streams_per_program=streams_per_program,
         combined_out=combined_out,
         normalized_out=normalized_out,
+        padded_normalized_rows=padded_normalized_rows,
     )
 
 
