@@ -1,0 +1,7 @@
+pr: 23828
+entries:
+  - category: feature
+    text: >-
+      Step5 BF16 target-weight Direct reload now checks fused QKV/indexer
+      checkpoint completeness across transport chunks. Incomplete updates fail
+      before finalization, and subsequent updates start with fresh shard state.
