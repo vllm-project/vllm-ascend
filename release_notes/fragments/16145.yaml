@@ -21,7 +21,7 @@ entries:
       deployment keeps serving without a full restart. Only supported MC2 kernel.
   - category: config
     text: >-
-      Added `additional_config.npu_op_timeout` for
+      Added `additional_config.npu_op_timeout_seconds` for
       `--enable-fault-tolerance` runs. It sets the NPU operator timeout and
       exports `HCCL_EXEC_TIMEOUT=T` / `HCCL_EVENT_TIMEOUT=T+1`, overriding
       values already present in the environment, so a hung collective aborts

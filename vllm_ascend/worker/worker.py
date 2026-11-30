@@ -596,9 +596,9 @@ class NPUWorker(GPUWorker):
         torch.npu.set_device(device)
 
         if self.parallel_config.enable_fault_tolerance:
-            npu_op_timeout = get_ascend_config().npu_op_timeout
+            npu_op_timeout_seconds = get_ascend_config().npu_op_timeout_seconds
             torch.npu.current_stream()
-            torch.npu.set_op_timeout_ms(npu_op_timeout * 1000)
+            torch.npu.set_op_timeout_ms(npu_op_timeout_seconds * 1000)
 
         if enable_custom_op():
             register_device_print()

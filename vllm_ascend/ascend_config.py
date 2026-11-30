@@ -731,7 +731,7 @@ class AscendConfig:
     # NPU operator timeout (ms) used by fault tolerance retry; 0 = disable.
     operator_timeout_ms: int = 0
     # NPU operator execution timeout in seconds (default: 60; values below 1 are invalid).
-    npu_op_timeout: int = 60
+    npu_op_timeout_seconds: int = 60
 
     # ---- sub-configs (no vllm_config dep): pydantic dict→dataclass coercion ----
     ascend_compilation_config: AscendCompilationConfig = dataclasses.field(default_factory=AscendCompilationConfig)
@@ -1080,8 +1080,10 @@ class AscendConfig:
             self.ascend_compilation_config.enable_npugraph_ex = False
 
         # Reject 0 because HCCL treats it as no timeout.
-        if vc.parallel_config.enable_fault_tolerance and self.npu_op_timeout < 1:
-            raise ValueError(f"npu_op_timeout must be an integer of at least 1 second, got {self.npu_op_timeout}")
+        if vc.parallel_config.enable_fault_tolerance and self.npu_op_timeout_seconds < 1:
+            raise ValueError(
+                f"npu_op_timeout_seconds must be an integer of at least 1 second, got {self.npu_op_timeout_seconds}"
+            )
         return self
 
     @property
