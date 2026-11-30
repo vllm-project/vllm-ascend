@@ -66,7 +66,6 @@ def extract_scheme(*extra_methods, **bindings):
         Any=object,
         COMPRESSED_TENSORS_METHOD="compressed-tensors",
         process_expert_matrix=helper.process_expert_matrix,
-        log_loading_memory=helper.log_loading_memory,
         _INT4_VALUES_PER_BYTE=2,
     )
     scope.update(bindings)

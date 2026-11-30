@@ -3,6 +3,7 @@
 """CPU checks for the checkpoint conversion boundary, without plugin startup."""
 
 import sys
+from importlib import import_module
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -23,6 +24,7 @@ with patch.dict(sys.modules, {_package.__name__: _package, "vllm_ascend": _ascen
     _spec = spec_from_file_location(f"{_package.__name__}.compressed_tensors_packed", _path)
     _module = module_from_spec(_spec)
     _spec.loader.exec_module(_module)
+    _fast_module = import_module(f"{_package.__name__}.compressed_tensors_fast_load")
 unpack_packed_moe_weights = _module.unpack_packed_moe_weights
 install_packed_moe_loader = _module.install_packed_moe_loader
 prepare_glm_mlp_weights = _module.prepare_glm_mlp_weights

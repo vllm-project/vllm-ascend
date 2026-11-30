@@ -141,8 +141,6 @@ class Glm5NextMultiTokenPredictorLayer(nn.Module):
 
 
 class Glm5NextMultiTokenPredictor(nn.Module):
-    packed_modules_mapping = glm5next_packed_mapping()
-
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
         config = vllm_config.model_config.hf_text_config
@@ -336,11 +334,11 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
         if (quant_config := getattr(self, "quant_config", None)) is not None:
             weights = quant_config.get_cache_scale_mapper().apply(weights)
 
-        from vllm_ascend.quantization.compressed_tensors_packed import (
+        from vllm_ascend.quantization.compressed_tensors_fast_load import (
             expert_mapping_candidates,
             index_expert_mapping,
-            prepare_glm_packed_weights,
         )
+        from vllm_ascend.quantization.compressed_tensors_packed import prepare_glm_packed_weights
 
         weights = prepare_glm_packed_weights(self, weights)
         stacked_params_mapping = [
