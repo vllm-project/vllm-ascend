@@ -48,14 +48,22 @@ class AscendEngram(nn.Module):
             profile = get_current_hardware_profile()
             if rotation is None and profile.supports(HardwareCapability.ENGRAM_UNROTATED_GATE):
                 return fused_engram_gate(hidden_states, kv, self.q_weight, self.k_weight, token_mask, self.eps)
-            if rotation is not None and profile.supports(HardwareCapability.ENGRAM_ROTATED_GATE):
+            if (
+                rotation is not None
+                and rotation.ndim == 2
+                and 0 < rotation.shape[0] == rotation.shape[1]
+                and self.dim % rotation.shape[0] == 0
+                and hidden_states.stride(-1) == 1
+                and kv.stride(-1) == 1
+                and profile.supports(HardwareCapability.ENGRAM_ROTATED_GATE)
+            ):
                 return fused_engram_gate_a3(
                     hidden_states, kv, self.q_weight, self.k_weight, rotation, token_mask, self.eps
                 )
         key, value = kv.split([self.hc_mult * self.dim, self.dim], -1)
         return engram_gate(
             hidden_states,
-            key.view(hidden_states.shape[0], self.hc_mult, self.dim),
+            key.reshape(hidden_states.shape[0], self.hc_mult, self.dim),
             value,
             self.q_weight.float() * self.k_weight.float(),
             rotation,

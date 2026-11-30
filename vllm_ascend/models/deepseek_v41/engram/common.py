@@ -134,18 +134,24 @@ def engram_gate(
     original = hidden.float()
     if rotation_block is not None:
         if rotation_block.ndim == 2:
-            original = (original.unflatten(-1, (-1, rotation_block.shape[0])) @ rotation_block.float().T).flatten(-2)
+            block_size = rotation_block.shape[0]
+            if block_size <= 0 or rotation_block.shape[1] != block_size or dim % block_size != 0:
+                raise ValueError(f"Invalid 2D rotation_block shape {tuple(rotation_block.shape)} for hidden_size={dim}")
+            original = (original.reshape(*original.shape[:-1], -1, block_size) @ rotation_block.float().T).flatten(-2)
         elif rotation_block.ndim == 3:
+            num_blocks, block_rows, block_size = rotation_block.shape
+            if block_size <= 0 or block_rows != block_size or num_blocks * block_size != dim:
+                raise ValueError(f"Invalid 3D rotation_block shape {tuple(rotation_block.shape)} for hidden_size={dim}")
             original = (
                 torch.matmul(
-                    original.unflatten(-1, (rotation_block.shape[0], _ROTATION_BLOCK_SIZE)).unsqueeze(-2),
+                    original.reshape(*original.shape[:-1], num_blocks, block_size).unsqueeze(-2),
                     rotation_block.float().transpose(-1, -2),
                 )
                 .squeeze(-2)
                 .flatten(-2)
             )
         else:
-            raise ValueError("Engram gate rotation must be a block or block table")
+            raise ValueError(f"Expected 2D or 3D rotation_block, got shape {tuple(rotation_block.shape)}")
     key = key.float()
     rstd = torch.rsqrt(original.square().mean(-1) + eps)
     rstd *= torch.rsqrt(key.square().mean(-1) + eps)
