@@ -72,9 +72,9 @@ def _apply_hf_overrides(config, overrides: dict[str, Any]) -> None:
 FIXED_WEIGHT_SEED = 20260915
 
 
-def _parameter_seed(name: str, seed: int = FIXED_WEIGHT_SEED) -> int:
+def _parameter_seed(name: str, payload_seed: int) -> int:
     """Stable per-name seed, so a payload does not depend on iteration order."""
-    digest = hashlib.sha256(f"{seed}:{name}".encode()).digest()
+    digest = hashlib.sha256(f"{payload_seed}:{name}".encode()).digest()
     return int.from_bytes(digest[:8], "little") % (2**63 - 1)
 
 
@@ -84,11 +84,11 @@ def _sampled_tensor(
     dtype: torch.dtype,
     device: torch.device,
     *,
+    payload_seed: int,
     num_experts: int,
     sample_on_cpu: bool,
     norm_suffixes: tuple[str, ...],
     integer_topk_names: tuple[str, ...] | None,
-    seed: int = FIXED_WEIGHT_SEED,
 ) -> torch.Tensor:
     """Deterministically sample one payload tensor from its name.
 
@@ -103,7 +103,7 @@ def _sampled_tensor(
     router table"; otherwise only tensors with one of those name suffixes are,
     and the rest get a plain bit table.
     """
-    seed = _parameter_seed(name, seed)
+    seed = _parameter_seed(name, payload_seed)
     torch.manual_seed(seed)
     if not sample_on_cpu:
         torch.npu.manual_seed(seed)
@@ -156,7 +156,7 @@ class FixedRandomWeightSource(WeightSource):
         config = AutoConfig.from_pretrained(case.model, trust_remote_code=case.trust_remote_code)
         _apply_hf_overrides(config, case.hf_overrides)
         self._case = case
-        self._seed = seed
+        self.seed = seed
         meta_config = getattr(config, case.meta_config_attribute) if case.meta_config_attribute else config
         with torch.device("meta"):
             meta_model = AutoModelForCausalLM.from_config(meta_config, trust_remote_code=case.trust_remote_code)
@@ -226,7 +226,7 @@ class FixedRandomWeightSource(WeightSource):
             sample_on_cpu=False,
             norm_suffixes=("norm.weight",),
             integer_topk_names=None,
-            seed=self._seed,
+            payload_seed=self.seed,
         )
 
     @cached_property
@@ -582,7 +582,7 @@ class DeepseekV41WeightSource(WeightSource):
         text = _dsv41_text_config(case)
         self._case = case
         self._device = device
-        self._seed = seed
+        self.seed = seed
         self._num_layers = int(text.get("num_hidden_layers", 40))
         self._num_experts = int(text.get("n_routed_experts", 384))
         self._num_nextn = int(text.get("num_nextn_predict_layers", 0))
@@ -698,7 +698,7 @@ class DeepseekV41WeightSource(WeightSource):
             sample_on_cpu=True,
             norm_suffixes=("norm.weight", "attn_sink"),
             integer_topk_names=("tid2eid", "eid2tid"),
-            seed=self._seed,
+            payload_seed=self.seed,
         )
 
     def __iter__(self) -> Iterator[tuple[str, torch.Tensor]]:
