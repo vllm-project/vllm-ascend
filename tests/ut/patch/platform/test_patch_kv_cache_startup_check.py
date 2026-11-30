@@ -7,6 +7,7 @@ NPU or real engine is required.
 """
 
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -78,7 +79,7 @@ def _build(
     pool: int,
     fixed_pages: int,
     tokens_per_block: int = 100,
-    additional_config: dict | None = None,
+    additional_config: Any = None,
     host_pool: int | None = None,
     reported_tokens: int = -1,
 ):
