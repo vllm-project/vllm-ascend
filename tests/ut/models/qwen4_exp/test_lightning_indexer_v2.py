@@ -47,6 +47,7 @@ def selector(monkeypatch):
 
     packing = ModuleType("vllm_ascend.ops.triton.qwen4_exp.qsa")
     packing.__dict__.update(pack_qsa_group_indices_npu=Mock(side_effect=fake_pack))
+    packing.__dict__["quantize_qsa_indexer_rows"] = Mock()
     utilities = ModuleType("vllm.utils.torch_utils")
     utilities.__dict__.update(canonicalize_singleton_dim_strides=Mock(side_effect=lambda tensor: tensor))
     preparation = ModuleType("vllm_ascend.ops.triton.qwen4_exp.lightning_v2_prepare")

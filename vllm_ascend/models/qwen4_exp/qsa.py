@@ -615,7 +615,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                 )
                 table, request_plan = layout.block_table, layout.request_plan
                 key_cache, value_cache = materialize_prepared_pages(
-                    kv_cache, current_kv, layout.pages, layout.current_rows
+                    kv_cache, current_kv, layout.pages, layout.current_destinations
                 )
                 logger.info_once("QSA Union prefill uses step-local BF16 pages from the C8 cache.")
             return dispatch_qsa_attention(

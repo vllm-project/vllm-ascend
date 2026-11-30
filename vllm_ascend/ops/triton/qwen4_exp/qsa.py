@@ -603,12 +603,32 @@ def _quantize_qsa_indexer_rows_kernel(x, y, s, heads: tl.constexpr,
     tl.store(y + group * 128 + col, fp8.to(tl.uint8, bitcast=True))
     tl.store(s + group, scale)
 
+@triton.jit
+def _quantize_qsa_indexer_tile(x, y, scales, rows, heads: tl.constexpr, token_stride: tl.constexpr,
+                             head_stride: tl.constexpr, col_stride: tl.constexpr, ROWS: tl.constexpr):
+    row = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    col = tl.arange(0, 128)
+    offset = row // heads * token_stride + row % heads * head_stride
+    valid = row < rows
+    values = tl.load(x + offset[:, None] + col[None, :] * col_stride, valid[:, None], other=0).to(tl.float32)
+    scale = tl.max(tl.abs(values), 1) * (1.0 / 448.0)
+    scale = tl.where(scale == 0.0, 1.0, scale)
+    codes = tl.div_rn(values, scale[:, None]).to(tl.float8e4nv)
+    tl.store(y + row[:, None] * 128 + col[None, :], codes.to(tl.uint8, bitcast=True), valid[:, None])
+    tl.store(scales + row, scale, valid)
+
+
 def quantize_qsa_indexer_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize each LIv2 token/head to E4M3 with a separate FP32 scale."""
     n, heads, _ = x.shape
     codes = torch.empty(x.shape, dtype=torch.uint8, device=x.device)
     scale = torch.empty((n, heads, 1), dtype=torch.float32, device=x.device)
-    if n:
+    if n >= 2048:
+        rows = n * heads
+        _quantize_qsa_indexer_tile[(triton.cdiv(rows, 32),)](
+            x, codes, scale, rows, heads, *x.stride(), ROWS=32, num_warps=1
+        )
+    elif n:
         _quantize_qsa_indexer_rows_kernel[(n * heads,)](x, codes, scale, heads, *x.stride(), num_warps=1)
     return codes.view(torch.float8_e4m3fn), scale
 

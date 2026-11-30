@@ -68,55 +68,35 @@ def _scale(byte):
 
 
 @triton.jit
-def _materialize(
-    pages,
-    current_rows,
-    k,
-    v,
-    ks,
-    vs,
-    current_k,
-    current_v,
-    out_k,
-    out_v,
-    k_row_stride,
-    v_row_stride,
-    k_col_stride,
-    v_col_stride,
-    DIM: tl.constexpr,
-    WIDTH: tl.constexpr,
-    ROWS: tl.constexpr,
-):
-    shard = tl.program_id(0)
-    dest_page = shard // (128 // ROWS)
-    src_page = tl.load(pages + dest_page)
-    row = (shard % (128 // ROWS)) * ROWS + tl.arange(0, ROWS)
+def _restore_pages(pages, k, v, ks, vs, out_k, out_v, DIM: tl.constexpr, WIDTH: tl.constexpr, ROWS: tl.constexpr):
+    tile = tl.program_id(0)
+    dst_page = tile // (128 // ROWS)
+    src_page = tl.load(pages + dst_page).to(tl.int64)
+    row = tile % (128 // ROWS) * ROWS + tl.arange(0, ROWS)
     col = tl.arange(0, WIDTH)
-    current = tl.load(current_rows + dest_page * 128 + row)
-    write_mask = col[None, :] < DIM
-    hist = (current[:, None] < 0) & write_mask
-    fresh = (current[:, None] >= 0) & write_mask
-    src = ((src_page * 128 + row[:, None]) * DIM + col[None, :]).to(tl.int64)
-    if tl.sum((current < 0).to(tl.int32), 0) > 0:
-        kb = tl.load(k + src, hist, other=0)
-        vb = tl.load(v + src, hist, other=0)
-        scale_col = tl.arange(0, WIDTH // 32)
-        scale_offset = ((src_page * 128 + row[:, None]) * (DIM // 32) + scale_col[None, :]).to(tl.int64)
-        scale_mask = (current[:, None] < 0) & (scale_col[None, :] < DIM // 32)
-        kscale = tl.load(ks + scale_offset, scale_mask, other=127)
-        kscale = tl.broadcast_to(_scale(kscale)[:, :, None], (ROWS, WIDTH // 32, 32)).reshape(ROWS, WIDTH)
-        # The two V-scale lanes and both scale tiles contain the layer's static channel scale.
-        vscale = tl.load(vs + src_page * 4 * DIM + col * 2, col < DIM, other=127)
-        kh = kb.to(tl.float8e4nv, bitcast=True).to(tl.float32) * kscale
-        vh = vb.to(tl.float8e4nv, bitcast=True).to(tl.float32) * _scale(vscale)[None, :]
-    else:
-        kh = tl.full((ROWS, WIDTH), 0, tl.float32)
-        vh = tl.full((ROWS, WIDTH), 0, tl.float32)
-    kc = tl.load(current_k + current[:, None] * k_row_stride + col[None, :] * k_col_stride, fresh, other=0)
-    vc = tl.load(current_v + current[:, None] * v_row_stride + col[None, :] * v_col_stride, fresh, other=0)
-    dest = (dest_page * 128 + row[:, None]) * DIM + col[None, :]
-    tl.store(out_k + dest, tl.where(fresh, kc, kh), write_mask)
-    tl.store(out_v + dest, tl.where(fresh, vc, vh), write_mask)
+    src_row = src_page * 128 + row
+    src = src_row[:, None] * DIM + col[None, :]
+    mask = col[None, :] < DIM
+    key = tl.load(k + src, mask, other=0).to(tl.float8e4nv, bitcast=True).to(tl.float32)
+    value = tl.load(v + src, mask, other=0).to(tl.float8e4nv, bitcast=True).to(tl.float32)
+    group = tl.arange(0, WIDTH // 32)
+    key_scale = _scale(tl.load(ks + src_row[:, None] * (DIM // 32) + group[None, :],
+                               group[None, :] < DIM // 32, other=127))
+    key = (key.reshape(ROWS, WIDTH // 32, 32) * key_scale[:, :, None]).reshape(ROWS, WIDTH)
+    value_scale = _scale(tl.load(vs + src_page * 4 * DIM + col * 2, col < DIM, other=127))
+    dst = (dst_page.to(tl.int64) * 128 + row[:, None]) * DIM + col[None, :]
+    tl.store(out_k + dst, key, mask)
+    tl.store(out_v + dst, value * value_scale[None, :], mask)
+
+
+@triton.jit
+def _scatter_current(destinations, k, v, out_k, out_v, kr, vr, kc, vc, DIM: tl.constexpr, WIDTH: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    dest = tl.load(destinations + row)
+    col = tl.arange(0, WIDTH)
+    mask = (dest >= 0) & (col < DIM)
+    tl.store(out_k + dest * DIM + col, tl.load(k + row * kr + col * kc, mask, other=0), mask)
+    tl.store(out_v + dest * DIM + col, tl.load(v + row * vr + col * vc, mask, other=0), mask)
 
 
 def prepare_union_pages(num_pages, slots, indices, positions, lengths, requests, table, request_page_limit):
@@ -156,18 +136,14 @@ def prepare_union_pages(num_pages, slots, indices, positions, lengths, requests,
         )
     pages = torch.nonzero(used).flatten()
     page_map = torch.where(used.bool(), used.cumsum(0, dtype=torch.int32) - 1, -1)
-    n = pages.numel()
-    # The extra row receives writes for unused and padded slots.
-    current = torch.full((n * 128 + 1,), -1, dtype=torch.int32, device=table.device)
     slot = slots.reshape(-1).long()
     valid_slot = (slot >= 0) & (slot < num_pages * 128)
     page = page_map[(slot // 128).clamp(0, num_pages - 1)].long()
-    dest = torch.where(valid_slot & (page >= 0), page * 128 + slot.remainder(128), n * 128)
-    current.scatter_(0, dest, torch.arange(slot.numel(), device=table.device, dtype=torch.int32))
-    return pages, current, page_map
+    dest = torch.where(valid_slot & (page >= 0), page * 128 + slot.remainder(128), -1)
+    return pages, dest, page_map
 
 
-def materialize_prepared_pages(cache, current_kv, pages, current):
+def materialize_prepared_pages(cache, current_kv, pages, destinations):
     k, v, ks, vs = cache
     current_k, current_v = current_kv
     n = pages.numel()
@@ -175,25 +151,17 @@ def materialize_prepared_pages(cache, current_kv, pages, current):
     if n:
         out_k = current_k.new_empty(shape)
         out_v = current_v.new_empty(shape)
-        _materialize[(n * 16,)](
-            pages,
-            current,
-            k.view(torch.uint8),
-            v.view(torch.uint8),
-            ks,
-            vs,
-            current_k,
-            current_v,
-            out_k,
-            out_v,
-            current_k.stride(0),
-            current_v.stride(0),
-            current_k.stride(-1),
-            current_v.stride(-1),
-            DIM=k.shape[-1],
-            WIDTH=triton.next_power_of_2(k.shape[-1]),
-            ROWS=8,
+        dim = k.shape[-1]
+        width = triton.next_power_of_2(dim)
+        _restore_pages[(n * 4,)](
+            pages, k.view(torch.uint8), v.view(torch.uint8), ks, vs, out_k, out_v, DIM=dim, WIDTH=width, ROWS=32
         )
+        rows = min(destinations.numel(), current_k.shape[0], current_v.shape[0])
+        if rows:
+            _scatter_current[(rows,)](
+                destinations, current_k, current_v, out_k, out_v, current_k.stride(0), current_v.stride(0),
+                current_k.stride(-1), current_v.stride(-1), DIM=dim, WIDTH=width
+            )
     else:
         out_k = current_k.new_zeros(shape)
         out_v = current_v.new_zeros(shape)

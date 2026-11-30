@@ -31,11 +31,9 @@ def test_padded_slots_cannot_overwrite_valid_rows():
     lengths = torch.tensor([128], dtype=torch.int32, device="npu")
     # Dense preparation uses the request table and lengths.
     indices = torch.empty((1, 4), dtype=torch.int32, device="npu")
-    pages, current_rows, _ = prepare_union_pages(2, slots, indices, lengths - 1, lengths, lengths * 0, table, 1)
+    pages, destinations, _ = prepare_union_pages(2, slots, indices, lengths - 1, lengths, lengths * 0, table, 1)
     assert pages.tolist() == [1]
-    expected = torch.full((128,), -1, dtype=torch.int32)
-    expected[0], expected[-1] = 4, 1
-    torch.testing.assert_close(current_rows[:-1].cpu(), expected)
+    assert destinations.tolist() == [-1, 127, -1, -1, 0]
 
 
 def test_invalid_page_entries_and_empty_materialization_stay_safe():

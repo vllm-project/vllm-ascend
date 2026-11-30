@@ -255,7 +255,7 @@ def test_owner_keeps_indexer_bf16_without_mutating_config(monkeypatch, prefix, i
 
 def test_fp8_cache_write_copies_encoded_bytes(monkeypatch):
     seen = []
-    monkeypatch.setattr(qsa, "qsa_store_cache_rows_fused", lambda cache, slots, rows: seen.append((cache, rows)))
+    monkeypatch.setattr(qsa, "qsa_store_cache_rows", lambda cache, slots, rows: seen.append((cache, rows)))
     cache = torch.empty(2, 128, 1, 256, dtype=torch.float8_e4m3fn)
     rows = torch.ones(2, 1, 256).to(torch.float8_e4m3fn)
     qsa._store_qsa_cache_rows(cache, torch.tensor([0, 1]), rows)

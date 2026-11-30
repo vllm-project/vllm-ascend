@@ -27,7 +27,7 @@ def fits_dense_page_budget(num_requests: int, query_tokens: int, history_tokens:
 @dataclass(frozen=True)
 class UnionPageLayout:
     pages: torch.Tensor
-    current_rows: torch.Tensor
+    current_destinations: torch.Tensor
     block_table: torch.Tensor
     request_plan: QSARequestPlan
 
@@ -50,7 +50,7 @@ def prepare_union_layout(
         if cached is not None:
             return cached
 
-    pages, current_rows, page_map = prepare_union_pages(
+    pages, current_destinations, page_map = prepare_union_pages(
         num_pages,
         slots,
         indices,
@@ -65,7 +65,7 @@ def prepare_union_layout(
         return page_map[source.long().clamp(0, num_pages - 1)].clamp_min(0)
 
     batches = tuple(replace(batch, block_table=remap(batch.block_table)) for batch in plan.prepared_union_batches)
-    layout = UnionPageLayout(pages, current_rows, remap(table), replace(plan, prepared_union_batches=batches))
+    layout = UnionPageLayout(pages, current_destinations, remap(table), replace(plan, prepared_union_batches=batches))
     if dense_layouts is not None:
         dense_layouts[signature] = layout
     return layout
