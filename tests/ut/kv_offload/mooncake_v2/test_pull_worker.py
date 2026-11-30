@@ -44,8 +44,9 @@ from .helpers import (
 )
 
 
-def make_thread(**overrides: object) -> MooncakePullRecvingThread:
-    thread = MooncakePullRecvingThread.__new__(MooncakePullRecvingThread)
+def make_thread(*, thread_cls=MooncakePullRecvingThread, **overrides: object) -> MooncakePullRecvingThread:
+    thread = thread_cls.__new__(thread_cls)
+    thread.staging_reader = None
     thread.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=16))
     thread.pull_transfer_mode = "batch"
     thread.tp_rank = 0
@@ -608,6 +609,42 @@ def test_transfer_bucket_accepts_sfa_indexer_virtual_block_sizes() -> None:
     )
 
     assert buckets[(0, 0)][0][(0, 0)] == [("request", [20, 21, 22, 23], [80, 81, 82, 83])]
+    assert request_ids == {(0, 0): {"request"}}
+
+
+def test_qsa_compressed_pull_mapping_accepts_prefill_only_pcp(
+    qsa_compressed_block_scales: tuple[int, int, int],
+) -> None:
+    manager_block_size, prefill_scale, decode_scale = qsa_compressed_block_scales
+    spec = make_full_spec(block_size=manager_block_size, num_kv_heads=1)
+    thread = make_thread(
+        pcp_size=1,
+        kv_cache_specs=[spec],
+        layer_block_sizes=[manager_block_size],
+        block_size_scales=[[decode_scale]],
+    )
+    remote = make_pp_metadata(
+        layer_block_sizes=[manager_block_size],
+        block_size_scales=[[prefill_scale]],
+    )
+    req = replace(
+        make_req_meta(local=([1, 2],), remote=([5, 6],)),
+        local_num_prompt_tokens=2048,
+        remote_num_prompt_tokens=2048,
+        num_external_tokens=2048,
+    )
+
+    buckets, request_ids = thread._build_transfer_block_buckets(
+        remote_metadata=remote,
+        layer_pairs=[(0, 0)],
+        tp_rank_groups_by_layer={(0, 0): [[0, 1]]},
+        remote_pcp_size=2,
+        remote_dcp_size=1,
+        requests={"request": req},
+        transfer_block_ids_by_spec={},
+    )
+
+    assert buckets[(0, 0)][0][(0, 0)] == [("request", [2, 3, 4, 5], [10, 11, 12, 13])]
     assert request_ids == {(0, 0): {"request"}}
 
 
@@ -1324,7 +1361,8 @@ def test_handle_requests_attributes_failed_tp_to_affected_requests(
     completed_result = MagicMock(wraps=completed_future.result)
     completed_future.result = completed_result  # type: ignore[method-assign]
 
-    def submit(_func: object, _pp: int, _pcp: int, tp_rank: int, *_args: object) -> Future[None]:
+    def submit(_func: object, _pp: int, _pcp: int, tp_rank: int, *_args: object, **kwargs: object) -> Future[None]:
+        assert kwargs == {}
         if tp_rank == 0:
             return completed_future
         if submission_error:
