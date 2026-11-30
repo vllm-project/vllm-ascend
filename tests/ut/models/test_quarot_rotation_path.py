@@ -19,6 +19,10 @@ QUAROT_LOGGER = "vllm_ascend.models.quarot_utils"
 def reset_quarot_globals(monkeypatch):
     monkeypatch.setattr(quarot_utils._warn_rotation_once, "_warnings", set(), raising=False)
     monkeypatch.setattr(ascend_utils, "_IS_ROT_WEIGHT_USED", None)
+    # vllm-ascend attaches a dedicated handler to the "vllm_ascend" logger
+    # and disables propagation; caplog lives on the root logger.
+    monkeypatch.setattr(logging.getLogger("vllm_ascend"), "propagate", True)
+    monkeypatch.setattr(quarot_utils.logger, "propagate", True)
 
 
 def make_config(model_dir, *, is_rot_used=None, declare_rotation=False, hidden_size=8):
