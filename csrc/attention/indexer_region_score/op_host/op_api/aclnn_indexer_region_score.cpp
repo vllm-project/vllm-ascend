@@ -64,6 +64,24 @@ bool IsPagedKeyView(const aclTensor *key)
 
 const aclTensor *PrepareTensor(const aclTensor *tensor, bool pagedKey, bool output, aclOpExecutor *executor)
 {
+    // Byte-preserving device materialization avoids unsupported FP8
+    // StridedSlice/Contiguous paths. Views are executor-owned; caller tensors
+    // and the score kernel's public FP8 dtype remain unchanged.
+    if (!output && tensor->GetDataType() == DataType::DT_FLOAT8_E4M3FN) {
+        auto *byteView = executor->CreateView(tensor, tensor->GetViewShape(),
+            tensor->GetStorageShape(), tensor->GetViewStrides(), tensor->GetViewOffset());
+        if (!byteView) return nullptr;
+        byteView->SetStorageShape(tensor->GetStorageShape());
+        byteView->SetDataType(DataType::DT_UINT8);
+        const auto *prepared = PrepareTensor(byteView, pagedKey, false, executor);
+        if (!prepared) return nullptr;
+        auto *fp8View = executor->CreateView(prepared, prepared->GetViewShape(),
+            prepared->GetStorageShape(), prepared->GetViewStrides(), prepared->GetViewOffset());
+        if (!fp8View) return nullptr;
+        fp8View->SetStorageShape(prepared->GetStorageShape());
+        fp8View->SetDataType(DataType::DT_FLOAT8_E4M3FN);
+        return fp8View;
+    }
     if (output && (!IsContiguous(tensor) || !IsAligned(tensor))) {
         // IRS overwrites outputs; do not read uninitialized caller buffers.
         return executor->AllocTensor(tensor->GetViewShape(), tensor->GetDataType());
@@ -75,8 +93,12 @@ const aclTensor *PrepareTensor(const aclTensor *tensor, bool pagedKey, bool outp
         if (!dense) return nullptr;
     }
     const auto *backing = dense->GetStorage() == tensor->GetStorage() ? tensor : dense;
-    return executor->CreateView(dense, dense->GetViewShape(), backing->GetStorageShape(),
+    auto *view = executor->CreateView(dense, dense->GetViewShape(), backing->GetStorageShape(),
         dense->GetViewStrides(), dense->GetViewOffset());
+    // CreateView normalizes storage extents to the logical strided span.
+    // Retain the actual backing extent for nonzero-offset shared KV views.
+    if (view) view->SetStorageShape(backing->GetStorageShape());
+    return view;
 }
 } // namespace
 namespace l0op {

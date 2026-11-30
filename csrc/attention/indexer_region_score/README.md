@@ -6,6 +6,12 @@ or FP32. `D=256`; query groups `G` can be 1 or a positive multiple of 4,
 and heads per group `H` can be any multiple of 4 from 4 through 128.
 Key summaries are shared by all query groups.
 
+Supported targets are Ascend A3 (`ascend910_93`) and A5 (`ascend950`).
+A3 uses an AIV implementation with an on-device FP8-to-FP32 lookup table,
+vector dot products, and chunked top-k selection. The A5 Cube/Vector
+implementation is selected independently by the device compiler target,
+including when both targets are configured in the same build.
+
 ```python
 import torch
 
@@ -46,6 +52,10 @@ Aligned paged cache views with contiguous page contents, gaps between
 pages, and nonzero layer offsets retain zero-copy access; other key
 layouts are materialized. The IDs buffer must not overlap internally or
 with any input.
+FP8 input preparation uses byte views so that materialization does not
+require FP8 copy or cast instructions on A3. Executor-owned views retain
+the actual backing storage extent, including offsets larger than the
+logical key view.
 
 The mutating schema and allocation-free Meta implementation describe the
 caller-owned IDs output for tracing. Standard `torch.compile` and
@@ -62,6 +72,9 @@ outside this algorithm limit. Outer input materialization and output-view
 writeback storage are additional allocations. ACLNN `GetWorkspaceSize` returns
 the full executor requirement, which may therefore exceed 256 MiB; callers
 must allocate that returned size. This is not a whole-model memory limit.
+The A3 implementation currently shares this host workspace plan, although
+its score-and-selection loop keeps candidates in local memory and does
+not consume the score pool.
 
 Compatible aligned page-inner-contiguous Key views, including inter-page
 gaps and layer offsets, retain direct reads. Other layouts are materialized.
@@ -73,9 +86,13 @@ IDs-only execution does not allocate a dense score output.
 
 At the native layer, passing `output=nullptr` to
 `aclnnIndexerRegionScoreGetWorkspaceSize` selects the same bounded
-IDs-only path. The native ACLNN entry point still supports its original
+IDs-only path. On A5, the native ACLNN entry point still supports its original
 optional dense score output when a score buffer is supplied; that
 capability is not exposed by the Torch registration.
+On A3, only IDs-only execution is supported: ACLNN callers must pass
+`output=nullptr`, and direct GE callers must set `return_score=false`.
+Requesting dense scores on A3 is rejected during tiling; this path has
+not been qualified on A3.
 The internal GE score slot has shape `[0]` when disabled. No public workspace
 budget parameter is added. The migrated scope remains D=256, K<=512 and
 cache/mask/sort modes 1/3/1.
@@ -85,6 +102,7 @@ For query token `j` within request `n`, the visible historical region count is
 0, max_region_len)`. For each visible region, the score is
 `sum_h(weights[t, g, h] * head_scale * relu(dot(query[t, g, h], key[n, r])))`
 for each query group `g`.
+Negative or out-of-range physical page IDs are treated as zero key summaries.
 Only causally visible regions compete for the selected IDs. For native
 ACLNN callers requesting scores, only visible score columns are defined;
 masked columns and extra output capacity must not be read as candidates.
@@ -102,13 +120,15 @@ Torch extension to register `_C_ascend.npu_indexer_region_score.ids_out`:
 
 ```bash
 bash csrc/build.sh --pkg --soc=ascend950 --ops=indexer_region_score -j8 -O3
+# For Ascend A3:
+bash csrc/build.sh --pkg --soc=ascend910_93 --ops=indexer_region_score -j8 -O3
 ```
 
 vLLM initializes the native extension during startup. Standalone callers can
 initialize it with `vllm_ascend.utils.enable_custom_op()` before the first
 operator call, after sourcing the installed OPP environment.
 
-The scoring stage retains the native Cube/Vector pipeline and paged key
+On A5, the scoring stage retains the native Cube/Vector pipeline and paged key
 reuse across query groups. H=4 retains its compiled specialization; other
 head counts use a common reduction with the same FP32 arithmetic order as
 the source operator. The selection stage uses the source FP32 radix threshold primitive
@@ -117,6 +137,11 @@ score keys. Short histories generate IDs directly. This keeps the large
 history path efficient while removing unused layouts, proxy dimensions and sorting
 policies. The operator builds with the CANN APIs already used by this
 repository.
+
+The A3 implementation prioritizes functionality. It assigns each query/group
+row to a vector core and traverses visible regions and heads sequentially.
+Long histories and many query rows still need performance optimization;
+support for A3 does not imply production performance qualification.
 
 The source performance records cover 26 model cases, all with G=1, H=4,
 D=256, `top_k=512`, and `region_size=8`. Those records use score-ordered output
@@ -127,7 +152,7 @@ and the complete score-and-selection kernel sequence.
 The [single-operator tests](../../../tests/e2e/nightly/single_node/ops/singlecard_ops/test_indexer_region_score.py)
 call `.ids_out` with preallocated INT32 IDs buffers and compare the resulting
 IDs exactly against a CPU mathematical golden reference. After building and
-loading the operator environment, run from the repository root on Ascend A5 (950):
+loading the operator environment, run from the repository root on Ascend A3 or A5:
 
 ```bash
 pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/test_indexer_region_score.py

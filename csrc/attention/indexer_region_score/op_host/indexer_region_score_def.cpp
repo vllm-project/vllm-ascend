@@ -40,6 +40,7 @@ public:
             .ExtendCfgInfo("opInterface.value", "indexer_region_score")
             .ExtendCfgInfo("jitCompile.flag", "static_false,dynamic_false");
         this->AICore().AddConfig("ascend950", config);
+        this->AICore().AddConfig("ascend910_93", config);
     }
 };
 OP_ADD(IndexerRegionScore);

@@ -39,8 +39,9 @@
        inside `_replay_ring` a barrier per iteration keeps the Ascend
        vectorizer from reordering cross-iteration ring reads (the trip count
        is a runtime difference).
-- **Supported modes**: Ascend A5 only (950 series, Triton-Ascend; execution
-  evidence on Ascend950DT). Graph capturable: one program per request, all controls
+- **Supported modes**: Ascend A3 and A5 (950 series), Triton-Ascend.
+  A3 uses [software E4M3FN encoding](step5_fp8_software.md), while A5
+  retains native FP8 conversion. Graph capturable: one program per request, all controls
   are device-side tensors, and the wrapper branches on
   `seq_lens.shape[0]` (static per capture bucket) — "uniform MTP verify
   update; graph capturable, no host metadata".
@@ -80,6 +81,11 @@
 - In-place behavior: `ring` and `mean` are mutated in place; inputs are
   read-only.
 
+- The `SOFTWARE_FP8` constexpr follows the immutable hardware capability
+  `STEP5_SOFTWARE_FP8`: one encoding specialization per device, not per
+  token or sequence. Both paths preserve the fp32 -> bf16 -> E4M3FN
+  rounding stages, output layout and existing int64 cache addressing.
+
 ## Origin and Differences
 
 - **Origin**: Adapted from the upstream Triton implementation
@@ -99,6 +105,12 @@
       (functionally the same `expf`).
 
 ## Test Cases
+
+The suite runs on A3 and A5, using CPU PyTorch FP8 casts as the oracle.
+An exact-byte regression case places the region mean just above an FP8
+midpoint; it detects loss of the required intermediate BF16 rounding in
+all three summary-update modes. The shared encoder also has exhaustive
+BF16 and FP32 rounding-boundary tests in `test_step5_fp8_software.py`.
 
 Single-operator tests replay verify batches (draft length 1-3, several
 requests, mixed `slot = -1` rows) against a pure-torch sequential reference

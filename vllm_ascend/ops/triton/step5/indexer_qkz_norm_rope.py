@@ -43,6 +43,9 @@ from __future__ import annotations
 import torch
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.ops.triton.step5.fp8_software import indexer_store_cast
+
 if HAS_TRITON:
     try:
         import triton.language.extra.cann.extension as _extension_module  # type: ignore
@@ -178,7 +181,7 @@ def _norm_rope_tile_npu_chunk(
     tl.store(
         out_bp,
         tl.reshape(
-            result_tail.to(x_ptr.dtype.element_ty).to(out_ptr.dtype.element_ty),
+            indexer_store_cast(result_tail, x_ptr.dtype.element_ty, out_ptr.dtype.element_ty),
             (ROWS_PER_PROGRAM, CH * head_dim),
         ),
         boundary_check=(0,),
@@ -186,12 +189,12 @@ def _norm_rope_tile_npu_chunk(
     mask_half = row_ok[:, None] & half_ok[None, :]
     tl.store(
         out_ptr + out_base[:, None] + half[None, :],
-        rotated_first.to(x_ptr.dtype.element_ty).to(out_ptr.dtype.element_ty),
+        indexer_store_cast(rotated_first, x_ptr.dtype.element_ty, out_ptr.dtype.element_ty),
         mask=mask_half,
     )
     tl.store(
         out_ptr + out_base[:, None] + rotary_dim + half[None, :],
-        rotated_second.to(x_ptr.dtype.element_ty).to(out_ptr.dtype.element_ty),
+        indexer_store_cast(rotated_second, x_ptr.dtype.element_ty, out_ptr.dtype.element_ty),
         mask=mask_half,
     )
 
@@ -534,6 +537,16 @@ def fused_indexer_qkz_norm_rope(
     out_z = index_z.new_empty((tokens, num_k_heads * head_dim))
     if tokens == 0:
         return out_q, out_k, out_z
+    software_fp8 = get_current_hardware_profile().supports(HardwareCapability.STEP5_SOFTWARE_FP8)
+    # A3 writes the E4M3FN payload through a byte view; callers still receive
+    # an FP8 tensor. A5 retains the native FP8 store specialization.
+    kernel_out_q = out_q.view(torch.uint8) if software_fp8 else out_q
+    if software_fp8 and positions.dtype == torch.int64:
+        # A3's gather lowering needs an int32 input buffer. The kernel
+        # already narrows positions to int32; valid cache rows have this
+        # range. Keep the conversion on device and leave the caller's
+        # metadata untouched (one extra allocation/launch for int64 inputs).
+        positions = positions.to(torch.int32)
     # index_q comes out pre-quantized to e4m3: its only consumer (the fused
     # indexer scoring) wants fp8, so the quantization rides along with the
     # norm+rope store instead of a separate cast at the scoring entry.
@@ -551,7 +564,7 @@ def fused_indexer_qkz_norm_rope(
         index_q,
         index_k,
         index_z,
-        out_q,
+        kernel_out_q,
         out_k,
         out_z,
         q_norm_weight,

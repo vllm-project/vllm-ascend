@@ -38,8 +38,9 @@
     2. `_write_ring`, grid `(rows,)`: stores the chunk's open-region rows.
        Launch order guarantees a long chunk cannot overwrite ring rows that
        closes in launch 1 still have to read.
-- **Supported modes**: Ascend A5 only (950 series, Triton-Ascend; execution
-  evidence on Ascend950DT). Prefill (and mixed) batches run eager on this backend, so
+- **Supported modes**: Ascend A3 and A5 (950 series), Triton-Ascend.
+  A3 uses [software E4M3FN encoding](step5_fp8_software.md), while A5
+  retains native FP8 conversion. Prefill (and mixed) batches run eager on this backend, so
   the wrapper allocates nothing capturable-dependent; both launches are
   shape-driven.
 
@@ -82,6 +83,11 @@
   launch never stores ring rows (the closing row's ring store is skipped by
   the metadata contract — its content is folded into the summary).
 
+- The `SOFTWARE_FP8` constexpr follows the immutable hardware capability
+  `STEP5_SOFTWARE_FP8`: one encoding specialization per device, not per
+  token or sequence. Both paths preserve the fp32 -> bf16 -> E4M3FN
+  rounding stages, output layout and existing int64 cache addressing.
+
 ## Origin and Differences
 
 - **Origin**: Adapted from the upstream Triton implementation
@@ -100,6 +106,12 @@
       int32 buffer. `libdevice` comes from `tl.extra.cann`.
 
 ## Test Cases
+
+The suite runs on A3 and A5, using CPU PyTorch FP8 casts as the oracle.
+An exact-byte regression case places the region mean just above an FP8
+midpoint; it detects loss of the required intermediate BF16 rounding in
+all three summary-update modes. The shared encoder also has exhaustive
+BF16 and FP32 rounding-boundary tests in `test_step5_fp8_software.py`.
 
 Single-operator tests build random prefill batches (several requests,
 unaligned chunk starts so regions straddle steps, `slot = -1` rows, ring

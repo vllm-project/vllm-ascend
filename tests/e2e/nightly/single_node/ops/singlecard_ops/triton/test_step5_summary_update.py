@@ -37,7 +37,7 @@ ROW_ELEMS = 512  # [index_k(256) | index_z(256)] bf16
 def quantize_summary(numerator, denominator):
     """fp32 -> bf16 -> e4m3 double rounding, as _store_summary does."""
     summary = numerator / torch.maximum(denominator, torch.full_like(denominator, 1e-20))
-    return summary.to(torch.bfloat16).to(torch.float8_e4m3fn).view(torch.uint8)
+    return summary.cpu().to(torch.bfloat16).to(torch.float8_e4m3fn).view(torch.uint8).to(summary.device)
 
 
 def fp8_ulp(values):
@@ -103,8 +103,8 @@ def check_summaries(state, ref_state, touched_slots):
     addresses = torch.tensor([ref_state.summary_address(s) for s in touched_slots], device=actual.device)
     lanes = torch.arange(PROXY, device=actual.device)
     flat_idx = (addresses[:, None] + lanes[None, :]).view(-1)
-    a = actual[flat_idx].view(torch.float8_e4m3fn).float()
-    r = reference[flat_idx].view(torch.float8_e4m3fn).float()
+    a = actual[flat_idx].cpu().view(torch.float8_e4m3fn).float()
+    r = reference[flat_idx].cpu().view(torch.float8_e4m3fn).float()
     bit_equal = (actual[flat_idx] == reference[flat_idx]).float().mean().item()
     assert bit_equal >= 0.99, f"only {bit_equal:.4%} summary bytes are bit-equal"
     assert ((a - r).abs() <= fp8_ulp(r) + 1e-12).all(), "summary differs by > 1 e4m3 step"
@@ -159,8 +159,8 @@ def ref_update_decode(key, z, slots, positions, ring_base, state):
 
 
 @pytest.mark.skipif(
-    get_ascend_device_type() != AscendDeviceType.A5,
-    reason="Requires Ascend A5",
+    get_ascend_device_type() not in (AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A3 or A5",
 )
 @pytest.mark.parametrize("blocks_pad", [0, 3], ids=["contiguous", "strided-blocks"])
 def test_update_decode(blocks_pad):
@@ -252,8 +252,8 @@ def ref_update_verify(key, z, slots, query_start_loc, seq_lens, ring_base, state
 
 
 @pytest.mark.skipif(
-    get_ascend_device_type() != AscendDeviceType.A5,
-    reason="Requires Ascend A5",
+    get_ascend_device_type() not in (AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A3 or A5",
 )
 @pytest.mark.parametrize("draft_tokens", [1, 2, 3])
 def test_update_verify(draft_tokens):
@@ -374,8 +374,8 @@ def ref_update_prefill(key, z, metadata, positions, ring_base, ring_slots, state
 
 
 @pytest.mark.skipif(
-    get_ascend_device_type() != AscendDeviceType.A5,
-    reason="Requires Ascend A5",
+    get_ascend_device_type() not in (AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A3 or A5",
 )
 @pytest.mark.parametrize("blocks_pad", [0, 3], ids=["contiguous", "strided-blocks"])
 def test_build_prefill_groups_and_update_prefill(blocks_pad):
@@ -453,8 +453,8 @@ def test_build_prefill_groups_and_update_prefill(blocks_pad):
 
 
 @pytest.mark.skipif(
-    get_ascend_device_type() != AscendDeviceType.A5,
-    reason="Requires Ascend A5",
+    get_ascend_device_type() not in (AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A3 or A5",
 )
 def test_summary_update_empty_batches():
     device = "npu"
@@ -489,3 +489,44 @@ def test_summary_update_empty_batches():
     )
     gc.collect()
     torch.npu.empty_cache()
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A3 or A5",
+)
+@pytest.mark.parametrize("mode", ["decode", "verify", "prefill"])
+def test_summary_preserves_bf16_rounding(mode):
+    """A region mean just above an FP8 midpoint must round through BF16."""
+    # Seven keys at 1.0625 plus one at 1.0703125 average to 1.0634765625.
+    # BF16 rounding gives the midpoint 1.0625, whose even FP8 neighbor is
+    # 1.0; skipping the BF16 rounding would instead produce 1.125.
+    signs = torch.tensor([1.0, -1.0]).repeat(PROXY // 2)
+    keys = torch.full((8, PROXY), 1.0625)
+    keys[-1] = 1.0703125
+    keys *= signs
+    mean = keys.mean(0)
+    expected = mean.to(torch.bfloat16).to(torch.float8_e4m3fn).view(torch.uint8)
+    assert torch.all(mean.to(torch.float8_e4m3fn).view(torch.uint8) != expected)
+
+    state = SummaryState(num_ring_rows=16, blocks=1, regions_per_block=16)
+    state.ring[:7, :PROXY] = keys[:7].to(torch.bfloat16).npu()
+    state.ring[:7, PROXY:] = 0
+    key = keys[-1:].to(torch.bfloat16).npu()
+    z = torch.zeros_like(key)
+    slots = torch.tensor([7], dtype=torch.int64, device="npu")
+    positions = slots.clone()
+    base = torch.zeros_like(slots)
+    spans = torch.tensor([0, 1], dtype=torch.int64, device="npu")
+    if mode == "decode":
+        update_decode(key, z, slots, positions, base, state.mean, state.ring, state.capacity)
+    elif mode == "verify":
+        seq_lens = torch.tensor([8], dtype=torch.int64, device="npu")
+        update_verify(key[:, None], z[:, None], slots, spans, seq_lens, base, state.mean, state.ring, state.capacity)
+    else:
+        metadata = build_prefill_groups(slots, positions, base, spans)
+        update_prefill(
+            key[:, None], z[:, None], metadata, positions, base, slots, state.mean, state.ring, state.capacity
+        )
+    torch.testing.assert_close(state.mean[0, 0].cpu(), expected, rtol=0, atol=0)
+    torch.testing.assert_close(state.mean[0, 1:].cpu(), torch.zeros((15, PROXY), dtype=torch.uint8), rtol=0, atol=0)

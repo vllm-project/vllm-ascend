@@ -67,8 +67,17 @@ def _assert_close(
     max_abs_err: float,
     name: str,
 ) -> None:
-    a = actual.float()
-    r = ref.float()
+    # Copy byte payloads first: A3 has no native FP8-to-float cast.
+    a = (
+        actual.view(torch.uint8).cpu().view(torch.float8_e4m3fn).float()
+        if actual.dtype == torch.float8_e4m3fn
+        else actual.cpu().float()
+    )
+    r = (
+        ref.view(torch.uint8).cpu().view(torch.float8_e4m3fn).float()
+        if ref.dtype == torch.float8_e4m3fn
+        else ref.cpu().float()
+    )
     diff = (a - r).abs()
     within = diff <= atol + rtol * r.abs()
     frac = within.float().mean().item()
@@ -142,12 +151,16 @@ def _reference_indexer_norm_rope(
 
 
 @pytest.mark.skipif(
-    get_ascend_device_type() != AscendDeviceType.A5,
-    reason="Requires Ascend A5",
+    get_ascend_device_type() not in (AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A3 or A5",
 )
-@pytest.mark.parametrize("num_tokens", [1, 333, 4096])
+@pytest.mark.parametrize(
+    "num_tokens,position_dtype", [(1, torch.int32), (333, torch.int64), (4096, torch.int32), (8192, torch.int64)]
+)
 @pytest.mark.parametrize("num_q_heads,num_k_heads", [(1, 1), (4, 1), (16, 1)])
-def test_fused_indexer_norm_rope_accuracy(num_tokens: int, num_q_heads: int, num_k_heads: int):
+def test_fused_indexer_norm_rope_accuracy(
+    num_tokens: int, position_dtype: torch.dtype, num_q_heads: int, num_k_heads: int
+):
     """Real Step5 geometry: 4 local Q heads (16 / index_tp_size=4), 1 K head;
     16 is the unsharded (index TP=1) case and 1 the sharded boundary."""
     device = "npu"
@@ -160,7 +173,8 @@ def test_fused_indexer_norm_rope_accuracy(num_tokens: int, num_q_heads: int, num
     q_weight = torch.randn(HEAD_DIM, device=device, dtype=torch.bfloat16)
     k_weight = torch.randn(HEAD_DIM, device=device, dtype=torch.bfloat16)
     k_bias = torch.randn(HEAD_DIM, device=device, dtype=torch.bfloat16)
-    positions = torch.randint(0, max_pos, (num_tokens,), device=device, dtype=torch.int32)
+    positions = torch.randint(0, max_pos, (num_tokens,), device=device, dtype=position_dtype)
+    positions_before = positions.clone()
     cos_sin_cache = _build_cos_sin_cache(max_pos, ROTARY_DIM // 2, THETA, device)
     cos, sin = cos_sin_cache.chunk(2, dim=-1)
 
@@ -209,9 +223,11 @@ def test_fused_indexer_norm_rope_accuracy(num_tokens: int, num_q_heads: int, num
         q_norm_weight_bias=1.0,
     )
 
+    torch.testing.assert_close(positions, positions_before, rtol=0, atol=0)
+
     # index_q is e4m3 (quantized at the kernel store): compare against the
     # reference cast to the same dtype under the e4m3 criterion.
-    q_ref8 = q_ref.to(torch.float8_e4m3fn)
+    q_ref8 = q_ref.cpu().to(torch.float8_e4m3fn)
     assert q_out.dtype == torch.float8_e4m3fn
     _assert_close(q_out, q_ref8, rtol=FP8_RTOL, atol=FP8_ATOL, max_abs_err=FP8_MAX_ABS_ERR, name="Q")
     _assert_close(k_out, k_ref, rtol=BF16_RTOL, atol=BF16_ATOL, max_abs_err=BF16_MAX_ABS_ERR, name="K")
@@ -219,8 +235,8 @@ def test_fused_indexer_norm_rope_accuracy(num_tokens: int, num_q_heads: int, num
 
 
 @pytest.mark.skipif(
-    get_ascend_device_type() != AscendDeviceType.A5,
-    reason="Requires Ascend A5",
+    get_ascend_device_type() not in (AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A3 or A5",
 )
 def test_fused_indexer_norm_rope_pos0_is_identity():
     """At position 0 the rope angles are 0: rotated dims must equal the
@@ -277,15 +293,15 @@ def test_fused_indexer_norm_rope_pos0_is_identity():
         q_norm_weight_bias=1.0,
     )
     # index_q is e4m3; one-ULP tolerance for the quantized comparison.
-    q_ref8 = q_ref.to(torch.float8_e4m3fn)
+    q_ref8 = q_ref.cpu().to(torch.float8_e4m3fn)
     assert q_out.dtype == torch.float8_e4m3fn
     _assert_close(q_out, q_ref8, rtol=FP8_RTOL, atol=FP8_ATOL, max_abs_err=FP8_MAX_ABS_ERR, name="Q")
     _assert_close(k_out, k_ref, rtol=BF16_RTOL, atol=BF16_ATOL, max_abs_err=BF16_MAX_ABS_ERR, name="K")
 
 
 @pytest.mark.skipif(
-    get_ascend_device_type() != AscendDeviceType.A5,
-    reason="Requires Ascend A5",
+    get_ascend_device_type() not in (AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A3 or A5",
 )
 def test_fused_indexer_norm_rope_empty_input():
     """Zero tokens must return correctly typed empty outputs without a zero-sized grid."""
@@ -325,8 +341,8 @@ def test_fused_indexer_norm_rope_empty_input():
 
 
 @pytest.mark.skipif(
-    get_ascend_device_type() != AscendDeviceType.A5,
-    reason="Requires Ascend A5",
+    get_ascend_device_type() not in (AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A3 or A5",
 )
 def test_fused_indexer_norm_rope_full_rope():
     """Full-RoPE geometry (rotary_dim == head_dim) stays on the fused path."""
@@ -378,7 +394,7 @@ def test_fused_indexer_norm_rope_full_rope():
         q_norm_weight_bias=1.0,
     )
 
-    q_ref8 = q_ref.to(torch.float8_e4m3fn)
+    q_ref8 = q_ref.cpu().to(torch.float8_e4m3fn)
     assert q_out.dtype == torch.float8_e4m3fn
     _assert_close(q_out, q_ref8, rtol=FP8_RTOL, atol=FP8_ATOL, max_abs_err=FP8_MAX_ABS_ERR, name="Q")
     _assert_close(k_out, k_ref, rtol=BF16_RTOL, atol=BF16_ATOL, max_abs_err=BF16_MAX_ABS_ERR, name="K")
@@ -386,8 +402,8 @@ def test_fused_indexer_norm_rope_full_rope():
 
 
 @pytest.mark.skipif(
-    get_ascend_device_type() != AscendDeviceType.A5,
-    reason="Requires Ascend A5",
+    get_ascend_device_type() not in (AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A3 or A5",
 )
 def test_fused_indexer_norm_rope_k_layernorm_large_mean():
     """K LayerNorm must use centered variance for a large-mean, small-spread row."""
@@ -440,7 +456,7 @@ def test_fused_indexer_norm_rope_k_layernorm_large_mean():
         q_norm_weight_bias=1.0,
     )
 
-    q_ref8 = q_ref.to(torch.float8_e4m3fn)
+    q_ref8 = q_ref.cpu().to(torch.float8_e4m3fn)
     _assert_close(q_out, q_ref8, rtol=FP8_RTOL, atol=FP8_ATOL, max_abs_err=FP8_MAX_ABS_ERR, name="Q")
     _assert_close(k_out, k_ref, rtol=BF16_RTOL, atol=BF16_ATOL, max_abs_err=BF16_MAX_ABS_ERR, name="K")
     assert torch.equal(z_ref, z_out), "Z passthrough mismatch"

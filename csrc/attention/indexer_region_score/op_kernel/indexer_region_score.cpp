@@ -1,5 +1,8 @@
 // Copyright (c) 2026 Huawei Technologies Co., Ltd.
 // Licensed under the CANN Open Software License Agreement Version 2.0.
+#if defined(__CCE_AICORE__) && __CCE_AICORE__ == 220
+#include "indexer_region_score_a3.h"
+#else
 #include "indexer_region_score_common.h"
 #include "indexer_region_score_paged.h"
 #include "indexer_region_score_select.h"
@@ -84,3 +87,4 @@ extern "C" __global__ __aicore__ void indexer_region_score(
         } while (data.batchBegin < data.totalTokens);
     }
 }
+#endif
