@@ -38,6 +38,7 @@ from vllm_ascend.ascend_config import (
     get_ascend_config,
     init_ascend_config,
     is_draft_config_context,
+    validate_expert_placement_path,
 )
 from vllm_ascend.device.hardware_profile import (
     AttentionBackendFamily,
@@ -47,7 +48,6 @@ from vllm_ascend.device.hardware_profile import (
     QuantizationBackendFamily,
     get_current_hardware_profile,
 )
-from vllm_ascend.mrv2_utils import apply_v2_model_runner_config_patch
 
 # isort: off
 from vllm_ascend.utils import (
@@ -110,7 +110,7 @@ QWEN_FA3_TARGETS = frozenset(
         "Qwen3_5MoeForConditionalGeneration",
     }
 )
-_V2_EPLB_CONFIG_FIELDS = frozenset({"load_collection_phase", "stair_config"})
+_V2_EPLB_CONFIG_FIELDS = frozenset({"load_collection_phase", "mode", "expert_placement_path", "stair_config"})
 _V2_STAIR_CONFIG_FIELDS = frozenset(StairConfig.__dataclass_fields__)
 
 _DEVICE_VISIBILITY_ENV_VAR = "ASCEND_RT_VISIBLE_DEVICES"
@@ -305,6 +305,11 @@ class NPUPlatform(Platform):
 
     @classmethod
     def get_hisparse_backend_cls(cls) -> str:
+        from vllm_ascend.hisparse.host_pool import share_host_pool_for_planning
+
+        # Core resolves this name on each lookup and caches instances by class name.
+        if share_host_pool_for_planning.get():
+            return "vllm_ascend.hisparse.backend.AscendSharedHostHiSparseBackend"
         return "vllm_ascend.hisparse.backend.AscendHiSparseBackend"
 
     @classmethod
@@ -750,15 +755,6 @@ class NPUPlatform(Platform):
 
     @classmethod
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
-        # NOTE: This still monkey-patches VllmConfig by replacing the
-        # use_v2_model_runner property (the "patch way"). It is kept here
-        # because upstream vLLM does not yet expose a platform hook to
-        # make V2 the unconditional platform default. Feature validation is
-        # left to upstream.
-        # TODO(wxsIcey): Remove this once upstream vLLM allows platforms to
-        # override the default runner selection.
-        apply_v2_model_runner_config_patch()
-
         # Lazy import vllm/vllm-ascend to avoid circular import
         from vllm_ascend.quantization.utils import maybe_auto_detect_quantization
         from vllm_ascend.logger import configure_ascend_file_logging, configure_ascend_logging
@@ -822,6 +818,7 @@ class NPUPlatform(Platform):
         # ascend_config is only used for verification, this object must NOT be modified here
         ascend_config = init_ascend_config(vllm_config)
         _validate_deepseek_v4_tp_config(vllm_config)
+        _validate_direct_reload_config(vllm_config, ascend_config)
         _check_ascend_config(vllm_config, ascend_config)
 
         # 6.Update compilation / cudagraph modes (ascend_config -> vllm_config).
@@ -1303,28 +1300,62 @@ def _validate_eplb_config(vllm_config: VllmConfig) -> None:
         additional_config = dict(additional_config)
         additional_config["eplb_config"] = eplb_config
         vllm_config.additional_config = additional_config
+    mode = eplb_config.get("mode", "dynamic")
+    if mode not in ("dynamic", "static"):
+        raise ValueError("additional_config.eplb_config.mode must be 'dynamic' or 'static'.")
+    if mode != "dynamic" and not vllm_config.parallel_config.enable_eplb and not is_draft_config_context():
+        raise ValueError("additional_config.eplb_config.mode='static' requires --enable-eplb.")
     load_collection_phase = eplb_config.get("load_collection_phase", "all")
     # Disabled drafts inherit this target-only setting but never collect
     # EPLB load. Keep target validation strict and preserve other checks.
     if load_collection_phase != "all" and not vllm_config.parallel_config.enable_eplb and not is_draft_config_context():
         raise ValueError("additional_config.eplb_config.load_collection_phase requires --enable-eplb.")
+    expert_placement_path = eplb_config.get("expert_placement_path")
+    if expert_placement_path is not None:
+        eplb_config["expert_placement_path"] = validate_expert_placement_path(
+            expert_placement_path,
+            "additional_config.eplb_config.expert_placement_path",
+        )
+        if not vllm_config.parallel_config.enable_eplb and not is_draft_config_context():
+            raise ValueError("additional_config.eplb_config.expert_placement_path requires --enable-eplb.")
+    elif mode == "static" and vllm_config.parallel_config.enable_eplb:
+        raise ValueError("Static EPLB requires additional_config.eplb_config.expert_placement_path.")
     if vllm_config.parallel_config.enable_eplb:
-        upstream_eplb_config = vllm_config.parallel_config.eplb_config
-        if upstream_eplb_config.communicator not in (None, "torch_gloo", "hixl"):
-            raise ValueError(
-                "Async EPLB on Ascend requires the torch_gloo or hixl communicator "
-                f"but got {upstream_eplb_config.communicator!r}. "
-                "Set eplb_config.communicator to 'torch_gloo' or 'hixl'."
-            )
-        if not upstream_eplb_config.use_async:
-            logger.warning(
-                "Synchronous EPLB is not supported on Ascend; "
-                "parameter=eplb_config.use_async, value=False, "
-                "action: forcing asynchronous EPLB."
-            )
-            upstream_eplb_config.use_async = True
         if vllm_config.parallel_config.enable_elastic_ep:
-            raise ValueError("Async EPLB is not supported with elastic EP on Ascend.")
+            raise ValueError("EPLB is not supported with elastic EP on Ascend.")
+        if mode == "static":
+            vllm_config.parallel_config.eplb_config.__dict__.pop("_vllm_ascend_eplb_auto_selected", None)
+            load_format = getattr(getattr(vllm_config, "load_config", None), "load_format", None)
+            if load_format in ("sharded_state", "runai_streamer_sharded", "tensorizer", "ipc_cache", "bigtensorloader"):
+                raise ValueError(f"Static EPLB does not support load_format={load_format!r}.")
+        else:
+            upstream_eplb_config = vllm_config.parallel_config.eplb_config
+            if upstream_eplb_config.communicator not in (None, "torch_gloo", "hixl"):
+                raise ValueError(
+                    "Async EPLB on Ascend requires the torch_gloo or hixl communicator "
+                    f"but got {upstream_eplb_config.communicator!r}. "
+                    "Set eplb_config.communicator to 'torch_gloo' or 'hixl'."
+                )
+            if not upstream_eplb_config.use_async:
+                logger.warning(
+                    "Synchronous EPLB is not supported on Ascend; "
+                    "parameter=eplb_config.use_async, value=False, "
+                    "action: forcing asynchronous EPLB."
+                )
+                upstream_eplb_config.use_async = True
+
+
+def _validate_direct_reload_config(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
+    if (
+        getattr(envs_vllm, "VLLM_RELOAD_MODE", None) == "direct"
+        and ascend_config.enable_fused_mc2
+        and vllm_config.model_config is not None
+        and vllm_config.model_config.is_moe
+    ):
+        raise ValueError(
+            "Direct weight reload does not support fused MC2 or MegaMoE. "
+            "Set enable_fused_mc2=0 or use VLLM_RELOAD_MODE=layerwise."
+        )
 
 
 def _check_ascend_config(vllm_config: VllmConfig, ascend_config) -> None:

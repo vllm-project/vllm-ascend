@@ -875,11 +875,9 @@ std::tuple<at::Tensor, at::Tensor> construct_quant_lightning_indexer_v2_output_t
     at::Tensor sparse_indices_out = at::empty_symint(output_size, query.options().dtype(at::kInt));
     at::Tensor sparse_values_out;
     if (return_value) {
-        // Match PR48's runtime adapter: arch22 scores are FP32, while
-        // Ascend950 retains BF16. Empty placeholders below remain BF16.
         const char *soc_name = aclrtGetSocName();
         const bool fp32_score =
-            (soc_name == nullptr) || (std::string(soc_name).find("Ascend950") == std::string::npos);
+            return_value == 2 && (soc_name == nullptr || std::string(soc_name).find("Ascend950") == std::string::npos);
         sparse_values_out = at::empty_symint(
             output_size, query.options().dtype(fp32_score ? at::kFloat : at::kBFloat16));
     } else {
@@ -904,7 +902,7 @@ std::tuple<at::Tensor, at::Tensor> npu_quant_lightning_indexer_v2_meta(
     int64_t max_seqlen_q, c10::string_view layout_q, c10::string_view layout_k,
     int64_t mask_mode, int64_t cmp_ratio, int64_t return_value,
     bool enable_dcp, int64_t cp_world, int64_t cp_rank, int64_t cp_kv_cache_interleave_size,
-    const c10::optional<at::Tensor> &causal_seqlens_kv_global)
+    const c10::optional<at::Tensor> &causal_seqlens_kv_global, bool /*initialize_outputs*/)
 {
     std::string query_layout_str = std::string(layout_q);
     std::string key_layout_str = std::string(layout_k);
@@ -1741,6 +1739,41 @@ std::tuple<at::Tensor, at::Tensor> grouped_matmul_situ_quant_list_meta(
     return make_grouped_matmul_situ_quant_meta_output(x, n);
 }
 
+std::tuple<at::Tensor, at::Tensor> make_gmm1_situ_quant_meta_output(
+    const at::Tensor &x, const c10::SymInt &n)
+{
+    TORCH_CHECK(x.scalar_type() == at::kChar, "A3 SiTU requires INT8 activations");
+    const auto m = x.sym_size(0);
+    return {at::empty_symint(c10::SymDimVector{m, n / 2}, x.options()),
+            at::empty_symint(c10::SymDimVector{m}, x.options().dtype(at::kFloat))};
+}
+
+std::tuple<at::Tensor, at::Tensor> gmm1_situ_quant_meta(
+    const at::Tensor &x, const at::Tensor &weight, const at::Tensor &weight_scale,
+    const std::optional<at::Tensor> &, const std::optional<at::Tensor> &,
+    const at::Tensor &, const std::optional<at::Tensor> &, const at::Tensor &,
+    int64_t, int64_t, int64_t, int64_t,
+    // symbolic-meta-ok: tuning_config is a non-Tensor runtime tuning argument, not an output shape.
+    const std::optional<std::vector<int64_t>> &, double, double)
+{
+    const auto experts = weight.sym_size(0);
+    const auto n = weight_scale.sym_numel() / experts;
+    return make_gmm1_situ_quant_meta_output(x, n);
+}
+
+std::tuple<at::Tensor, at::Tensor> gmm1_situ_quant_list_meta(
+    const at::Tensor &x, const std::vector<at::Tensor> &weight, const std::vector<at::Tensor> &weight_scale,
+    const std::optional<std::vector<at::Tensor>> &, const std::optional<at::Tensor> &,
+    const at::Tensor &, const std::optional<at::Tensor> &, const at::Tensor &,
+    int64_t, int64_t, int64_t, int64_t,
+    // symbolic-meta-ok: tuning_config is a non-Tensor runtime tuning argument, not an output shape.
+    const std::optional<std::vector<int64_t>> &, double, double)
+{
+    TORCH_CHECK(!weight.empty() && !weight_scale.empty(), "SiTU weight and scale lists must not be empty");
+    const auto n = weight_scale[0].sym_numel();
+    return make_gmm1_situ_quant_meta_output(x, n);
+}
+
 void npu_fused_quant_lightning_indexer_manage_meta(
     const at::Tensor &index_weights,
     const at::Tensor &query_dequant_scale,
@@ -1840,6 +1873,11 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("grouped_matmul_situ_quant_weight_nz", &vllm_ascend::meta::grouped_matmul_situ_quant_meta);
     ops.impl("grouped_matmul_situ_quant_weight_nz.list",
              &vllm_ascend::meta::grouped_matmul_situ_quant_list_meta);
+    ops.impl("gmm1_situ_quant", &vllm_ascend::meta::gmm1_situ_quant_meta);
+    ops.impl("gmm1_situ_quant.list", &vllm_ascend::meta::gmm1_situ_quant_list_meta);
+    ops.impl("gmm1_situ_quant_weight_nz", &vllm_ascend::meta::gmm1_situ_quant_meta);
+    ops.impl("gmm1_situ_quant_weight_nz.list",
+             &vllm_ascend::meta::gmm1_situ_quant_list_meta);
     // fused_quant_lightning_indexer_manage meta implementation
     ops.impl("npu_fused_quant_lightning_indexer_manage", &vllm_ascend::meta::npu_fused_quant_lightning_indexer_manage_meta);
     // Launch host print from device

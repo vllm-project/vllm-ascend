@@ -339,7 +339,7 @@ class MooncakeMetadataThread(threading.Thread):
             self.ready_event.set()
 
     def _run_busy_loop(self, sock: Any) -> None:
-        decoder = msgspec.msgpack.Decoder(type=tuple)
+        decoder: msgspec.msgpack.Decoder[tuple] = msgspec.msgpack.Decoder(type=tuple)
         while not self.stop_event.is_set():
             try:
                 frames = sock.recv_multipart()
@@ -563,7 +563,9 @@ class MooncakeBaseConnectorScheduler:
         """Return prompt tokens that will be loaded from a remote producer."""
         params = request.kv_transfer_params
         logger.debug(
-            "MooncakeConnector get_num_new_matched_tokens: num_computed_tokens=%s, kv_transfer_params=%s",
+            "MooncakeConnector get_num_new_matched_tokens: request_id=%s, num_computed_tokens=%s, "
+            "kv_transfer_params=%s",
+            request.request_id,
             num_computed_tokens,
             params,
         )
