@@ -988,21 +988,19 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 HardwareCapability.FLA_GDN_PREFILL
             )
             fla_gdn_prefill_op = _get_fla_gdn_prefill_op() if use_fla_gdn_prefill else None
-            use_chunk32_head_major = (
-                fla_gdn_prefill_op is not None
-                and get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32)
-                # The ACLNN ABI has no layout attribute for g/beta. Prefer the
-                # legacy BTH interpretation when T == H because shape alone
-                # cannot distinguish BTH from BHT.
-                and a_non_spec.shape[0] != a_non_spec.shape[1]
+            use_fla_chunk32 = fla_gdn_prefill_op is not None and get_current_hardware_profile().supports(
+                HardwareCapability.FLA_GDN_PREFILL_CHUNK32
             )
+            # FLA's layout attribute only describes Q/K/V. Gates always use
+            # BTH, including BNSD Q/K/V and square T == Hv shapes. Emit that
+            # layout directly instead of relying on a fork-specific BHT ABI.
             g_non_spec, beta_non_spec = DeviceOperator.fused_gdn_gating(
                 self.A_log,
                 a_non_spec.contiguous(),
                 b_non_spec.contiguous(),
                 self.dt_bias,
-                output_head_major=use_chunk32_head_major,
-                output_raw_beta=use_chunk32_head_major,
+                output_head_major=False,
+                output_raw_beta=use_fla_chunk32,
             )
             # The built-in fused operator is NPU-only. Keep CPU/unit-test
             # dispatch on the Triton-compatible path even when its availability
@@ -1035,24 +1033,12 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     prefill_state_indices,
                     prefill_has_initial_state,
                 )
-                beta_fla = beta_non_spec
-                if (
-                    get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32)
-                    and not use_chunk32_head_major
-                ):
-                    # Ambiguous square shapes retain the legacy BTH/raw-beta
-                    # route. The chunk32 kernel applies sigmoid internally.
-                    beta_fla = b.unsqueeze(0)
-                    if has_spec_decode:
-                        beta_fla = beta_fla.index_select(1, non_spec_token_indx)
-                    if split_non_spec:
-                        beta_fla = beta_fla[:, num_decode_tokens:]
                 (core_attn_out_non_spec, last_recurrent_state) = DeviceOperator.fla_gdn_prefill(
                     q=query_non_spec,
                     k=key_non_spec,
                     v=value_non_spec,
                     g=g_non_spec,
-                    beta=beta_fla,
+                    beta=beta_non_spec,
                     initial_state=initial_state,
                     scale=key_non_spec.shape[-1] ** -0.5,
                     prebuilt_meta=attn_metadata.non_spec_prefill_metadata.chunk,

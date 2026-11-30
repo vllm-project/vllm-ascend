@@ -92,6 +92,11 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
         return gate_g.unsqueeze(0), gate_beta.unsqueeze(0)
 
     def prefill(**kwargs):
+        # Q/K/V are BSND views at this boundary; FLA gates must be BTH even
+        # when the adaptor later recovers head-major Q/K/V storage.
+        expected_shape = (1, kwargs["q"].shape[1], kwargs["v"].shape[2])
+        assert kwargs["g"].shape == expected_shape
+        assert kwargs["beta"].shape == expected_shape
         return kwargs["v"].clone(), kwargs["initial_state"].clone()
 
     context = ForwardContext(
@@ -148,11 +153,10 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
     mocks[unused].assert_not_called()
     call = mocks[selected].call_args.kwargs
     if backend == "a5":
-        torch.testing.assert_close(call["beta"], b[prefill_tokens].transpose(0, 1).unsqueeze(0))
-        torch.testing.assert_close(call["g"], expected_g[prefill_tokens].transpose(0, 1).unsqueeze(0))
+        torch.testing.assert_close(call["beta"], b[prefill_tokens].unsqueeze(0))
     else:
         torch.testing.assert_close(call["beta"], expected_beta[prefill_tokens].unsqueeze(0))
-        torch.testing.assert_close(call["g"], expected_g[prefill_tokens].unsqueeze(0))
+    torch.testing.assert_close(call["g"], expected_g[prefill_tokens].unsqueeze(0))
     if decode_tokens is None:
         mocks["recurrent_gated_delta_rule"].assert_not_called()
     else:

@@ -4,7 +4,7 @@
 
 - **Location**:
 `vllm_ascend/ops/triton/fused_gdn_gating.py` — `fused_gdn_gating_kernel`, 1:1 wrapper `fused_gdn_gating_patch`
-- **Function**: Computes the gating pair of the GDN (Gated DeltaNet) linear attention in one fused kernel: the log-decay gate `g` and the interpolation coefficient `beta_output`. It replaces the host-side torch chain `g = -exp(A_log) * softplus(a + dt_bias); beta = sigmoid(b)` in the recurrent-attention step of `vllm_ascend/attention/gdn.py` (Qwen3-Next / Qwen3.5 hybrid GDN models). Entry: `DeviceOperator.fused_gdn_gating` (A2/950PR&950DT Products) → 1:1 wrapper `fused_gdn_gating_patch` → `fused_gdn_gating_kernel`. The A5 ChunkGDN chunk32 prefill path requests head-major outputs and raw beta so the downstream ACLNN wrapper can consume them without two standalone transposes or a discarded sigmoid.
+- **Function**: Computes the gating pair of the GDN (Gated DeltaNet) linear attention in one fused kernel: the log-decay gate `g` and the interpolation coefficient `beta_output`. It replaces the host-side torch chain `g = -exp(A_log) * softplus(a + dt_bias); beta = sigmoid(b)` in the recurrent-attention step of `vllm_ascend/attention/gdn.py` (Qwen3-Next / Qwen3.5 hybrid GDN models). Entry: `DeviceOperator.fused_gdn_gating` (A2/950PR&950DT Products) → 1:1 wrapper `fused_gdn_gating_patch` → `fused_gdn_gating_kernel`. The A5 ChunkGDN chunk32 prefill path requests sequence-major gates and raw beta directly, matching the released ACLNN ABI without a standalone transpose or a discarded sigmoid.
 - **Formula** (per token `t`, per head `h`, computed in fp32):
     - `x = a[t, h] + dt_bias[h]`
     - `softplus(x) = (1/beta) * log(1 + exp(beta * x))` when `beta * x <= threshold`, else `x` (overflow guard, identical to `torch.nn.functional.softplus(beta, threshold)`)
@@ -49,10 +49,19 @@
     - NPU adaptation for performance: fuses `softplus + exp + mul` and `sigmoid` into a single Triton launch on the vector cores (replaces the multi-op host-side torch chain); persistent-style row tiling (`BLK_BATCHES` rows per iteration per core) keeps the program count equal to the vector-core count to minimize launch overhead;
     - Modified for a specific vllm-ascend logic or different input parameters: returns `g` pre-shaped `[1, num_tokens, num_heads]` and forced to fp32 as expected by the Ascend recurrent gated-delta-rule kernel, while `beta_output` keeps `b`'s dtype.
 
+## FLA layout contract
+
+The FLA chunk32 production caller keeps `g` and raw `beta` in BTH layout,
+including when Q/K/V use BNSD storage. The Q/K/V `layout` argument does not
+change the gate layout. Emit BTH directly in the fused gating kernel; neither
+an extra transpose nor a second sigmoid is needed. Head-major output remains
+an explicit primitive option for consumers that actually support that ABI.
+
 ## Test Cases
 
-The tests compare the default Triton path against the independent PyTorch reference and additionally verify that the head-major/raw-beta mode is a contiguous transpose of the reference gate and the original beta input. The non-square case proves the intended Chunk32 layout; a square token/head case remains on the legacy path at the caller because shape-only ACLNN dispatch cannot distinguish BTH from BHT.
+The primitive tests compare the default Triton path against the independent PyTorch reference and verify the explicit head-major/raw-beta option. The FLA integration tests compare output and final state against the sequential GDN recurrence with BTH gates, both Q/K/V storage layouts, and square/non-square token/head dimensions. Mixed-batch CPU tests verify the production caller's layout and raw-beta routing.
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_fused_gdn_gating.py
+pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_fla_gdn_prefill_layout.py
 ```
