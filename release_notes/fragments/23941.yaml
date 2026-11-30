@@ -1,0 +1,4 @@
+pr: 23941
+entries:
+  - category: bugfix
+    text: Fixed Mooncake layerwise P2P block mapping when Decode advertises only suffix remote blocks or fewer blocks than Prefill plans, avoiding a Prefill IndexError and falling back to request-level recompute.
