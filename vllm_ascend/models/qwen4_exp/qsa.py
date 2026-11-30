@@ -65,7 +65,7 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa_compressed_cache import (
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 
 from .attention_dispatch import build_qsa_request_plan, dispatch_qsa_attention
-from .capabilities import use_a3_qsa_hotpath
+from .capabilities import use_qsa_hotpath
 from .gbsa import GBSA_PAGE_SIZE, qsa_gbsa_attention
 from .lightning_indexer import QSAIndexerMetadataProtocol, qsa_select_paged_tokens_lightning_v2
 from .qsa_projection_quant import (
@@ -265,7 +265,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
     @property
     def output_width(self) -> int:
         """Return the hardware-supported selection-row width."""
-        if use_a3_qsa_hotpath():
+        if use_qsa_hotpath():
             return self.token_topk // self.compress_ratio + self.compress_ratio - 1
         return self.token_topk + self.compress_ratio - 1
 
@@ -508,7 +508,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             raw_metadata = raw_metadata.write_metadata
             compressed_metadata = compressed_metadata.write_metadata
             num_write_tokens = raw_metadata.num_actual_tokens
-            allow_source_row_map = use_a3_qsa_hotpath() and not self.skip_topk
+            allow_source_row_map = use_qsa_hotpath() and not self.skip_topk
             token_k, source_row_map = _gather_pcp_cache_rows_for_store(
                 token_k,
                 pcp_context,
@@ -573,7 +573,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             pooled, first_positions = _compress_qsa_groups(*compression_args, **compression_kwargs)
             normalized = self.normalize_compressed_keys(pooled, first_positions)
             _store_qsa_cache_rows(compressed_cache, compressed_slots, normalized)
-        if use_a3_qsa_hotpath() and rope_position_cache is not None:
+        if use_qsa_hotpath() and rope_position_cache is not None:
             raw_store_args = (
                 raw_key_cache,
                 rope_position_cache,
@@ -615,7 +615,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             self.compressed_key_cache.kv_cache.shape[1],
         )
         main_store_args = (main_key, main_value, main_key_cache, main_value_cache, main_slot_mapping)
-        if not use_a3_qsa_hotpath() or any(arg is None for arg in main_store_args):
+        if not use_qsa_hotpath() or any(arg is None for arg in main_store_args):
             return qsa_select_paged_tokens_lightning_v2(
                 query,
                 self.compressed_key_cache.kv_cache,
@@ -1086,7 +1086,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
     def forward(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
         if (
             not self.attn_output_gate
-            or (hidden_states.shape[0] > 256 and not use_a3_qsa_hotpath())
+            or (hidden_states.shape[0] > 256 and not use_qsa_hotpath())
             or hidden_states.device.type != "npu"
             or not can_share_qsa_quant_input(hidden_states)
             or not can_reuse_qsa_dynamic_quant(self.qkv_proj, self.indexer.index_qk_proj)
@@ -1102,7 +1102,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         else:
             _qsa_shared_dynamic_quant_with_output(hidden_states, positions, output, gate, layer_name)
         flat_output = output.view(rows, -1)
-        if use_a3_qsa_hotpath():
+        if use_qsa_hotpath():
             torch.ops.vllm.qwen4_exp_ascend_qsa_sigmoid_mul_(
                 flat_output,
                 gate.view(rows, -1),
@@ -1121,7 +1121,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
     ) -> bool:
         section = getattr(self.rotary_emb, "mrope_section", None)
         return bool(
-            use_a3_qsa_hotpath()
+            use_qsa_hotpath()
             and self.attn_output_gate
             and qkv.dtype == torch.bfloat16
             and qkv.ndim == 2
@@ -1202,7 +1202,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         skip_topk: bool,
     ) -> bool:
         """Check the LIv2 pack-and-store contract without reading device data."""
-        if not use_a3_qsa_hotpath() or pcp_context is not None or skip_topk:
+        if not use_qsa_hotpath() or pcp_context is not None or skip_topk:
             return False
         if key.ndim != 3 or value.shape != key.shape or key.shape[1] != 1:
             return False
@@ -1303,7 +1303,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 torch.stack((key, value), dim=1),
                 pcp_context,
                 main_metadata.slot_mapping.shape[0],
-                allow_source_row_map=use_a3_qsa_hotpath() and not self.indexer.skip_topk,
+                allow_source_row_map=use_qsa_hotpath() and not self.indexer.skip_topk,
             )
             write_key, write_value = gathered_main_kv.unbind(dim=1)
         if not can_fuse_main_store:

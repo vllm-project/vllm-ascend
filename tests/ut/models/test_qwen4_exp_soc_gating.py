@@ -31,20 +31,20 @@ def _select_metadata() -> SimpleNamespace:
 
 
 @pytest.mark.parametrize(("enabled", "expected"), [(True, 515), (False, 2051)])
-def test_indexer_output_width_follows_a3_capability(monkeypatch, enabled, expected) -> None:
-    monkeypatch.setattr(ascend_qsa, "use_a3_qsa_hotpath", lambda: enabled)
+def test_indexer_output_width_follows_hotpath_capability(monkeypatch, enabled, expected) -> None:
+    monkeypatch.setattr(ascend_qsa, "use_qsa_hotpath", lambda: enabled)
     assert _make_indexer().output_width == expected
 
 
-def test_main_kv_store_falls_back_outside_a3(monkeypatch) -> None:
+def test_main_kv_store_falls_back_without_hotpath(monkeypatch) -> None:
     key = torch.zeros(2, 1, 4)
     cache = torch.zeros(1, 2, 1, 4)
     slots = torch.arange(2, dtype=torch.int64)
     check = ascend_qsa.AscendQwen4ExpQSAAttention._can_fuse_main_kv_store
 
-    monkeypatch.setattr(ascend_qsa, "use_a3_qsa_hotpath", lambda: False)
+    monkeypatch.setattr(ascend_qsa, "use_qsa_hotpath", lambda: False)
     assert not check(key, key, cache, cache, slots, 2, None, False)
-    monkeypatch.setattr(ascend_qsa, "use_a3_qsa_hotpath", lambda: True)
+    monkeypatch.setattr(ascend_qsa, "use_qsa_hotpath", lambda: True)
     assert check(key, key, cache, cache, slots, 2, None, False)
 
 
@@ -60,7 +60,7 @@ def test_select_always_uses_cann_lightning_v2(monkeypatch) -> None:
         return sentinel
 
     monkeypatch.setattr(ascend_qsa, "qsa_select_paged_tokens_lightning_v2", lightning)
-    monkeypatch.setattr(ascend_qsa, "use_a3_qsa_hotpath", lambda: False)
+    monkeypatch.setattr(ascend_qsa, "use_qsa_hotpath", lambda: False)
     result = _make_indexer()._select(torch.zeros(1, 4, 128), metadata, None)
 
     assert result is sentinel

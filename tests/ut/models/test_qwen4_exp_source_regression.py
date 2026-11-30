@@ -131,13 +131,13 @@ def test_qsa_uses_fused_sparse_backends_and_qkv_projection() -> None:
     assert "torch.ops.vllm.qwen4_exp_ascend_qsa_sigmoid_mul_(" in qsa
     assert "qsa_store_key_position_rows_fused(" in qsa
     assert "def _project_qkv_gate(" in qsa
-    assert "use_a3_qsa_hotpath()" in qsa
+    assert "use_qsa_hotpath()" in qsa
     assert "gated = flat_output * torch.sigmoid" in qsa
     assert "return self.token_topk // self.compress_ratio + self.compress_ratio - 1" in qsa
     assert "return self.token_topk + self.compress_ratio - 1" in qsa
     assert "selected_indices[:, :packed_width]" in qsa
-    assert "output_width = packed_width if a3_hotpath else token_topk + compress_ratio - 1" in lightning
-    assert "if not a3_hotpath:" in lightning
+    assert "output_width = packed_width if hotpath else token_topk + compress_ratio - 1" in lightning
+    assert "if not hotpath:" in lightning
     assert "out.fill_(-1)" in lightning
     for fallback in (
         "qsa_select_paged_tokens_reference",
@@ -155,7 +155,7 @@ def test_qsa_uses_fused_sparse_backends_and_qkv_projection() -> None:
 def test_qsa_fuses_main_kv_store_only_for_supported_non_pcp_batches() -> None:
     qsa = _source("vllm_ascend/models/qwen4_exp/qsa.py")
 
-    assert "if not use_a3_qsa_hotpath() or pcp_context is not None or skip_topk:" in qsa
+    assert "if not use_qsa_hotpath() or pcp_context is not None or skip_topk:" in qsa
     assert "key.ndim != 3 or value.shape != key.shape or key.shape[1] != 1" in qsa
     assert "slot_mapping.numel()) < num_tokens" in qsa
     assert "key_cache.shape[2] != 1 or key_cache.shape[3] != key.shape[2]" in qsa

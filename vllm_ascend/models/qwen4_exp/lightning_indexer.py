@@ -12,7 +12,7 @@ from typing import Protocol
 import torch
 from vllm.utils.torch_utils import canonicalize_singleton_dim_strides
 
-from vllm_ascend.models.qwen4_exp.capabilities import use_a3_qsa_hotpath
+from vllm_ascend.models.qwen4_exp.capabilities import use_qsa_hotpath
 from vllm_ascend.ops.triton.qwen4_exp.lightning_v2_prepare import prepare_qsa_lightning_v2_inputs
 from vllm_ascend.ops.triton.qwen4_exp.qsa import pack_qsa_group_indices_npu
 
@@ -72,14 +72,14 @@ def qsa_select_paged_tokens_lightning_v2(
     # Leave operator input and tiling validation to the upstream implementation.
     rows = query.shape[0]
     requests = attn_metadata.seq_lens.shape[0]
-    a3_hotpath = use_a3_qsa_hotpath()
+    hotpath = use_qsa_hotpath()
     packed_width = token_topk // compress_ratio + compress_ratio - 1
-    output_width = packed_width if a3_hotpath else token_topk + compress_ratio - 1
+    output_width = packed_width if hotpath else token_topk + compress_ratio - 1
     if out is None:
         out = torch.empty((rows, output_width), dtype=torch.int32, device=query.device)
     elif out.ndim != 2 or out.shape[0] < rows or out.shape[1] != output_width:
         raise ValueError("QSA selection output does not match the hardware buffer layout")
-    if not a3_hotpath:
+    if not hotpath:
         out.fill_(-1)
     if not rows:
         return out
@@ -152,7 +152,7 @@ def qsa_select_paged_tokens_lightning_v2(
         token_topk,
         out[:rows, :packed_width],
     )
-    if main_key is None or not a3_hotpath:
+    if main_key is None or not hotpath:
         pack_qsa_group_indices_npu(*pack_args)
     else:
         pack_qsa_group_indices_npu(

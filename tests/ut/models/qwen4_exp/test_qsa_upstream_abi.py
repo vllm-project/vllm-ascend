@@ -23,7 +23,7 @@ from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 @pytest.fixture(autouse=True)
 def mock_attention_stream_for_cpu_contracts(monkeypatch):
     # Model-constructor ABI tests do not exercise device execution.
-    monkeypatch.setattr(qsa, "attention_calculation_stream", Mock())
+    monkeypatch.setattr(qsa, "attention_calculation_stream", Mock(), raising=False)
 
 
 def test_replicated_qsa_draft_passes_pcp_compatibility(monkeypatch) -> None:
@@ -192,7 +192,7 @@ def test_text_only_indexer_uses_fused_rope_without_mrope_sections(monkeypatch) -
 @pytest.mark.parametrize("pcp_mode", ["none", "restore", "row_map", "skip_topk"])
 def test_fused_prepare_upstream_abi_materializes_qkv_and_gate(monkeypatch, pcp_mode) -> None:
     pcp = pcp_mode != "none"
-    monkeypatch.setattr(qsa, "use_a3_qsa_hotpath", lambda: pcp_mode in ("row_map", "skip_topk"))
+    monkeypatch.setattr(qsa, "use_qsa_hotpath", lambda: pcp_mode in ("row_map", "skip_topk"))
     layer = qsa.AscendQwen4ExpQSAAttention.__new__(qsa.AscendQwen4ExpQSAAttention)
     torch.nn.Module.__init__(layer)
     layer.layer_name = "model.layers.0.self_attn.attn"
@@ -368,11 +368,11 @@ def test_fused_prepare_zeros_gate_without_runtime_metadata(monkeypatch) -> None:
 
 
 @pytest.mark.parametrize(
-    ("a3_hotpath", "skip_topk", "row_map_enabled"),
+    ("hotpath", "skip_topk", "row_map_enabled"),
     [(False, False, False), (True, False, True), (True, True, False)],
 )
 def test_pcp_indexer_compresses_complete_groups_across_ranks(
-    monkeypatch, a3_hotpath, skip_topk, row_map_enabled
+    monkeypatch, hotpath, skip_topk, row_map_enabled
 ) -> None:
     indexer = qsa.AscendQSAIndexer.__new__(qsa.AscendQSAIndexer)
     torch.nn.Module.__init__(indexer)
@@ -407,7 +407,7 @@ def test_pcp_indexer_compresses_complete_groups_across_ranks(
     all_gather = Mock(return_value=(gathered, None))
     monkeypatch.setattr(qsa, "get_pcp_group", lambda: group)
     monkeypatch.setattr(qsa, "all_gather_async", all_gather)
-    monkeypatch.setattr(qsa, "use_a3_qsa_hotpath", lambda: a3_hotpath)
+    monkeypatch.setattr(qsa, "use_qsa_hotpath", lambda: hotpath)
     monkeypatch.setattr(qsa, "_compress_qsa_groups", compress)
     monkeypatch.setattr(qsa, "_store_qsa_cache_rows", store)
 
@@ -466,7 +466,7 @@ def test_pcp_indexer_row_map_keeps_raw_key_and_position_slots_logical(monkeypatc
     gathers = iter((gathered_keys, gathered_positions))
     monkeypatch.setattr(qsa, "get_pcp_group", lambda: object())
     monkeypatch.setattr(qsa, "all_gather_async", lambda *_args, **_kwargs: (next(gathers), None))
-    monkeypatch.setattr(qsa, "use_a3_qsa_hotpath", lambda: True)
+    monkeypatch.setattr(qsa, "use_qsa_hotpath", lambda: True)
     monkeypatch.setattr(
         qsa.qsa_indexer,
         "canonical_qsa_rope_positions",

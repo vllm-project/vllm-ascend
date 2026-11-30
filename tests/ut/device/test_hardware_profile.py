@@ -85,7 +85,7 @@ _EXPECTED_CAPABILITIES = {
         HardwareCapability.FLASH_ATTN_NPU_3,
         HardwareCapability.MOE_DISPATCH_EXTRA_ARGS,
         HardwareCapability.NPU_TOP_K_TOP_P,
-        HardwareCapability.QWEN4EXP_A3_QSA_HOTPATH,
+        HardwareCapability.QWEN4EXP_QSA_HOTPATH,
         HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
         HardwareCapability.QWEN4EXP_TEXTGR_DECOMPOSED_NZ,
     },
@@ -144,6 +144,7 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.NPUGRAPH_EX,
             HardwareCapability.NPU_TOP_K_TOP_P,
             HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
+            HardwareCapability.QWEN4EXP_QSA_HOTPATH,
             HardwareCapability.QWEN4EXP_TEXTGR_DECOMPOSED_NZ,
             HardwareCapability.RUNTIME_CUSTOM_OPS,
             HardwareCapability.STANDARD_MAMBA_PATCH,
@@ -328,13 +329,13 @@ def test_current_hardware_profile_uses_device_config() -> None:
     [
         (AscendDeviceType.A2, False),
         (AscendDeviceType.A3, True),
-        (AscendDeviceType.A5, False),
+        (AscendDeviceType.A5, True),
         (AscendDeviceType._310P, False),
     ],
 )
-def test_qwen4_exp_a3_qsa_hotpath_capability(device_type, expected) -> None:
+def test_qwen4_exp_qsa_hotpath_capability(device_type, expected) -> None:
     profile = get_hardware_profile(device_type)
-    assert profile.supports(HardwareCapability.QWEN4EXP_A3_QSA_HOTPATH) is expected
+    assert profile.supports(HardwareCapability.QWEN4EXP_QSA_HOTPATH) is expected
 
 
 def test_current_hardware_profile_is_dynamo_safe(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -54,7 +54,7 @@ def selector(monkeypatch):
 
     preparation.__dict__.update(prepare_qsa_lightning_v2_inputs=Mock(side_effect=reference_prepare))
     capabilities = ModuleType("vllm_ascend.models.qwen4_exp.capabilities")
-    capabilities.__dict__.update(use_a3_qsa_hotpath=Mock(return_value=True))
+    capabilities.__dict__.update(use_qsa_hotpath=Mock(return_value=True))
     for module in (upstream, packing, utilities, preparation, capabilities):
         monkeypatch.setitem(sys.modules, module.__name__, module)
     source = Path(__file__).resolve().parents[4] / "vllm_ascend/models/qwen4_exp/lightning_indexer.py"
@@ -85,7 +85,7 @@ def _inputs():
 
 def test_non_a3_preserves_wide_output_fallback(selector, monkeypatch):
     module, _, packing, _ = selector
-    monkeypatch.setattr(module, "use_a3_qsa_hotpath", lambda: False)
+    monkeypatch.setattr(module, "use_qsa_hotpath", lambda: False)
     inputs = _inputs()
     inputs["out"] = torch.full((6, 2051), 99, dtype=torch.int32)
 
