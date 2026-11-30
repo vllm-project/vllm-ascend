@@ -118,20 +118,22 @@ def test_topk_topp_forward_and_apply_helpers():
     assert top_k_only.shape == logits.shape
 
 
-@pytest.mark.parametrize("device", [AscendDeviceType.A3, AscendDeviceType.A5])
-def test_mrv2_top_k_top_p_dispatch(device):
+@pytest.mark.parametrize("device", list(AscendDeviceType))
+@pytest.mark.parametrize(("use_top_k", "use_top_p"), [(True, False), (False, True), (True, True)])
+def test_mrv2_top_k_top_p_dispatch(device, use_top_k, use_top_p):
     logits = torch.tensor([[0.1, 0.8, 0.1]])
-    top_k = torch.tensor([1], dtype=torch.int32)
+    top_k = torch.tensor([1], dtype=torch.int32) if use_top_k else None
+    top_p = torch.tensor([0.5], dtype=logits.dtype) if use_top_p else None
     with (
         patch.object(mrv2_top_k_top_p, "get_current_hardware_profile", return_value=get_hardware_profile(device)),
         patch.object(mrv2_top_k_top_p.torch_npu, "npu_top_k_top_p", return_value=logits, create=True) as fused,
     ):
         assert mrv2_top_k_top_p.apply_top_k_top_p_npu(logits, None, None) is logits
         fused.assert_not_called()
-        result = mrv2_top_k_top_p.apply_top_k_top_p_npu(logits, top_k, None)
-        if device == AscendDeviceType.A5:
+        result = mrv2_top_k_top_p.apply_top_k_top_p_npu(logits, top_k, top_p)
+        if device in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5):
             assert result is logits
-            fused.assert_called_once_with(logits, k=top_k, p=None)
+            fused.assert_called_once_with(logits, k=top_k, p=top_p)
         else:
             fused.assert_not_called()
             assert torch.isneginf(result).tolist() == [[True, False, True]]
