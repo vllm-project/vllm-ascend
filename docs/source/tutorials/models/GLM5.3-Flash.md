@@ -241,7 +241,9 @@ are not interchangeable.
 
     - Quantized model `GLM-5.3-Flash-w8a8-mxfp8` can be deployed on 1 950DT products (96GB × 8).
 
-    Run the following script to execute online inference.
+    Run the following script to execute online inference. AIV selects the HCCL
+    collective expansion mode. The target model uses decode graphs and the MTP
+    draft runs in eager mode.
 
     ```shell
     # Replace with the checkpoint path recorded in Section 3.1.
@@ -249,6 +251,7 @@ are not interchangeable.
     export VLLM_USE_V2_MODEL_RUNNER=1
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export HCCL_BUFFSIZE=1024
+    export HCCL_OP_EXPANSION_MODE="AIV"
 
     vllm serve "$MODEL_PATH" \
       --host 0.0.0.0 \
@@ -273,7 +276,7 @@ are not interchangeable.
       --enable-auto-tool-choice \
       --limit-mm-per-prompt '{"image":1,"video":0}' \
       --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
-      --speculative-config '{"num_speculative_tokens": 5, "method": "deepseek_mtp"}'
+      --speculative-config '{"num_speculative_tokens": 5, "method": "deepseek_mtp", "enforce_eager": true}'
     ```
 
 === "A3 series"
