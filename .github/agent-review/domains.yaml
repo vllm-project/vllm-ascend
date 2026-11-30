@@ -63,4 +63,5 @@ domains:
     description: Triton operator contracts, kernel indexing, numerics and specialization
     paths:
       - "vllm_ascend/ops/triton/**"
+      - "tests/ut/ops/test_triton_*.py"
       - "tests/e2e/nightly/single_node/ops/singlecard_ops/triton/**"
