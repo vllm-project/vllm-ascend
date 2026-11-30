@@ -57,7 +57,7 @@ Configure through `--additional-config` (or `LLM(..., additional_config=...)`):
 
 **Bootstrap overwrite:** At process start the effective config is built from **built-in defaults + `additional_config.runtime_config` overlay** (and dump-dir seed). Any pre-existing file at `runtime_config_path` is **ignored for that first load** and then **rewritten** when the worker leader persists (`(overwrote)` in the startup log). Put detectors / dump quotas you need at boot into the `runtime_config` overlay (or edit the JSON **after** start with hot-reload). Pre-seeding only the on-disk JSON without an overlay will look like “my file was wiped” — that is expected.
 
-See [Additional Configuration](../configuration/additional_config.md#runtime_guard) and the full [runtime_config reference](../configuration/runtime_config.md).
+See [Additional Configuration](../configuration/additional_config.md#runtime_guard) and the full [runtime_config.md](../configuration/runtime_config.md).
 
 ## Architecture (summary)
 
@@ -77,7 +77,7 @@ runtime/
   config/runtime_config.json
   report/
     <incident_type>/report_<ms>[_<req_id>]_pid*.json   # last-PP TP0 only
-    kv_cache/<incident_type>/<req_id>/wave_*/dp*_tp*_pp*_cp*/*.pt
+    kv_cache/<incident_type>/<req_id>/wave_*/dp*_tp*_pp*_pcp*_dcp*/*.pt
     kv_cache/<incident_type>/<req_id>/wave_*/request_info.json
 ```
 
@@ -102,7 +102,7 @@ Online KV / position meta detectors are **not** in this release; use `dump_kv` f
 | Action | Effect |
 |--------|--------|
 | `report` | Write JSON incident report (+ metric counter) |
-| `dump_kv` | D2H paged KV for the request. **Last PP × all TP** (not other PP stages): TP0 records dump jobs this step and writes `request_info.json` (report-like metadata); the next wave-head delivers the list on the merged due-bus dump lane (`config_due` may be false when hot-reload is off; `tp_size<=1` stashes locally with no TP collective), then each last-PP TP rank (including TP0) does local D2H in `end_of_wave`. Same arm wave: each `req_id` at most once (`queue_kv_dump` dedupes by `(wave, req_id)`; duplicate enqueue logs INFO). Files: `{dump_root}/{type}/{req_id}/wave_<N>/request_info.json` and `{dump_root}/{type}/{req_id}/wave_<N>/dp*_tp*_pp*_cp*/*.pt` |
+| `dump_kv` | D2H paged KV for the request. **Last PP × all TP** (not other PP stages): TP0 records dump jobs this step and writes `request_info.json` (report-like metadata); the next wave-head delivers the list on the merged due-bus dump lane (`config_due` may be false when hot-reload is off; `tp_size<=1` stashes locally with no TP collective), then each last-PP TP rank (including TP0) does local D2H in `end_of_wave`. Same arm wave: each `req_id` at most once (`queue_kv_dump` dedupes by `(wave, req_id)`; duplicate enqueue logs INFO). Files: `{dump_root}/{type}/{req_id}/wave_<N>/request_info.json` and `{dump_root}/{type}/{req_id}/wave_<N>/dp*_tp*_pp*_pcp*_dcp*/*.pt` |
 
 Default `on_trigger` is `["report"]`. Per-detector overrides:
 
@@ -145,7 +145,7 @@ Code-path analysis and live verification are tracked separately; Status below re
 | PCP | Partial | Detection must use the post-`restore_for_sampling` batch (see [#22026](https://github.com/vllm-project/vllm-ascend/issues/22026)). Dump path tags need `pcp_manager.pcp_rank` ([#22028](https://github.com/vllm-project/vllm-ascend/issues/22028)). |
 | DCP / CP interleave | Partial | Each rank dumps its **local dense shard**; no CP stitch in-tree. Treat `.pt` as per-rank shards. |
 | Spec / MTP / adaptive | Partial | `spec_acceptance` needs real draft lengths, not padded row width ([#22027](https://github.com/vllm-project/vllm-ascend/issues/22027)). |
-| Hybrid / multi KV group / draft KV | Partial | `dump_kv` must resolve `block_ids` per group ([#22025](https://github.com/vllm-project/vllm-ascend/issues/22025)). |
+| Hybrid / multi KV group / draft KV | Partial | `request_info.json` records the frozen scheduler block IDs in `manager_block_ids_by_group`. Each layer shard lists the physical pages copied in `block_ids` and records `dump_arm_wave` and `dump_copy_wave`. KV contents reflect the copy wave. A manual dump armed before any blocks exist resolves its rows at copy time. |
 | C8 (INT8 KV cache) / TQ4 (quantized sparse flash-attention KV) / kernel pages | Partial | Prefer forward-context tuple KV; expand manager→kernel ids when `blocks_per_kv_block > 1` ([#22025](https://github.com/vllm-project/vllm-ascend/issues/22025)). |
 | Prefix cache / APC | Caveat | Finish / +1-wave dump may see freed or reused pages (`request_finished_at_dump`). |
 | KV Pool / Offload / PD disagg | Caveat | Dump reads **device** `kv_caches` only; not a first-class offload/remote source. |

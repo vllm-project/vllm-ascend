@@ -166,7 +166,7 @@ class MembPullSendingThread(threading.Thread):
         self.ready_event.set()
 
         encoder = msgspec.msgpack.Encoder()
-        decoder = msgspec.msgpack.Decoder(type=tuple)
+        decoder: msgspec.msgpack.Decoder[tuple] = msgspec.msgpack.Decoder(type=tuple)
         thread_error = None
         try:
             while not self._stopped:
@@ -490,7 +490,7 @@ class MembPullSendingThread(threading.Thread):
                 if self._state.producer_pp_size > 1:
                     raise RuntimeError("SFAPD producer PP>1 requires a PP-aware D; received a legacy MF_META ACK")
             elif len(payload) == 1:
-                reply = msgspec.msgpack.Decoder(type=tuple).decode(payload[0])
+                reply: tuple = msgspec.msgpack.Decoder(type=tuple).decode(payload[0])
                 if reply != (MF_META_ACK, SFAPD_PROTOCOL_VERSION):
                     raise RuntimeError(f"MembPull P MF_META got unexpected reply: {reply!r}")
             else:
