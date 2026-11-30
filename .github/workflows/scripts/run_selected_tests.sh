@@ -254,7 +254,7 @@ run_pytest_target() {
     if [ "${overall_status}" -eq 0 ]; then
       overall_status="${status}"
     fi
-    if [ "${record_timing}" != true ] && [ "${continue_on_error}" != true ]; then
+    if [ "${record_timing}" != true ] && [ "${continue_on_error}" != true ] && [ "${keep_going}" != true ]; then
       print_summary
       exit "${status}"
     fi
@@ -338,8 +338,37 @@ print_test_info
 setup_vllm_cache_root
 
 # Operator cases are single-card tests. On a multi-card runner, split the files
-# across the visible NPUs and run one pytest process per card.
+# across the visible NPUs. Coverage runs one pytest process per test file so
+# each file gets its own covdata directory. Other runs keep one pytest process
+# per card.
 ops_test_prefix="tests/e2e/pull_request/two_card/ops/"
+keep_going=false
+
+run_ops_coverage_target() {
+  local device="$1"
+  local target="$2"
+  local log_file="$3"
+  local cache_root="$4"
+  local ext_dir="$5"
+  local line_prefix="npu${device}: "
+  local status=0
+
+  setup_coverage "${target}"
+  echo -e "\033[1;34m=== Running target: ${target} ===\033[0m"
+  set +e
+  ASCEND_RT_VISIBLE_DEVICES="${device}" \
+    VLLM_CACHE_ROOT="${cache_root}" \
+    TORCH_EXTENSIONS_DIR="${ext_dir}" \
+    MASTER_PORT="$((29500 + device))" \
+    run_prefixed_logged_command "${log_file}" "${line_prefix}" \
+      python -m coverage run --rcfile="${project_root}/tests/coveragerc" -m pytest -sv --color=yes "${target}"
+  status=$?
+  set +e
+  if [ "${status}" -ne 0 ]; then
+    echo "1" > "$(dirname "${COVERAGE_FILE}")/FAILED"
+  fi
+  return "${status}"
+}
 
 run_ops_device_worker() {
   local device="$1"
@@ -358,13 +387,27 @@ run_ops_device_worker() {
 
   # set -e is disabled for this worker. The status file is the result the parent reads.
   set +e
+  local status=0
   if [ "${enable_coverage}" = "true" ]; then
-    ASCEND_RT_VISIBLE_DEVICES="${device}" \
-      VLLM_CACHE_ROOT="${cache_root}" \
-      TORCH_EXTENSIONS_DIR="${ext_dir}" \
-      MASTER_PORT="$((29500 + device))" \
-      run_prefixed_logged_command "${log_file}" "${line_prefix}" \
-        python -m coverage run --rcfile="${project_root}/tests/coveragerc" -m pytest -sv --color=yes "${batch_targets[@]}"
+    local target
+    local file_index=0
+    local target_status=0
+    local target_log
+    local log_name
+    : > "${log_file}"
+    for target in "${batch_targets[@]}"; do
+      file_index=$((file_index + 1))
+      log_name="${target#tests/}"
+      log_name="${log_name%.py}"
+      log_name="${log_name//[^a-zA-Z0-9_.-]/_}"
+      target_log="${pytest_log_dir}/npu${device}-${file_index}-${log_name}.log"
+      run_ops_coverage_target "${device}" "${target}" "${target_log}" "${cache_root}" "${ext_dir}"
+      target_status=$?
+      echo "${target}|${target_status}|${target_log}" >> "${log_file}"
+      if [ "${target_status}" -ne 0 ] && [ "${status}" -eq 0 ]; then
+        status="${target_status}"
+      fi
+    done
   else
     ASCEND_RT_VISIBLE_DEVICES="${device}" \
       VLLM_CACHE_ROOT="${cache_root}" \
@@ -372,8 +415,8 @@ run_ops_device_worker() {
       MASTER_PORT="$((29500 + device))" \
       run_prefixed_logged_command "${log_file}" "${line_prefix}" \
         pytest -sv --color=yes "${batch_targets[@]}"
+    status=$?
   fi
-  local status=$?
   echo "${status}" > "${status_file}"
   if [ "${record_timing}" = true ]; then
     local elapsed_ns=$(( $(date +%s%N) - start_time ))
@@ -409,10 +452,6 @@ run_ops_across_devices() {
       echo "    - ${target}"
     done < "${list_file}"
   done
-
-  if [ "${enable_coverage}" = "true" ]; then
-    setup_coverage "tests/e2e/pull_request/two_card/ops"
-  fi
 
   local worker_pids=()
   local status_files=()
@@ -479,9 +518,6 @@ run_ops_across_devices() {
     fi
   done
 
-  if [ "${enable_coverage}" = "true" ] && [ "${ops_failed}" -ne 0 ]; then
-    echo "1" > "$(dirname "${COVERAGE_FILE}")/FAILED"
-  fi
   if [ "${ops_failed}" -ne 0 ] && [ "${record_timing}" != true ] && [ "${continue_on_error}" != true ]; then
     print_summary
     exit "${overall_status}"
@@ -505,6 +541,12 @@ run_packed_ops_and_regular() {
   if [ "${#ops_targets[@]}" -gt 0 ]; then
     if [ "${mode}" = "with-device" ] && [ "${num_npus}" -ge 2 ]; then
       run_ops_across_devices "${ops_targets[@]}"
+    elif [ "${enable_coverage}" = "true" ]; then
+      keep_going=true
+      for target in "${ops_targets[@]}"; do
+        run_pytest_target "${target}"
+      done
+      keep_going=false
     else
       run_pytest_batch "ops (${#ops_targets[@]} targets)" "tests/e2e/pull_request/two_card/ops" "${ops_targets[@]}"
     fi
