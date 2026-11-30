@@ -253,6 +253,164 @@ def test_index_selection_publishes_shared_output(monkeypatch, empty_cache):
     assert out is not None and out.shape == (TOKENS, TOPK)
 
 
+@pytest.mark.parametrize("mode", ["same_object", "distinct_tensor", "distinct_view", "a5_packed"])
+def test_index_selection_skips_topk_self_copy_only_when_same_object(monkeypatch, mode):
+    prefix = "model.layers.2.attn"
+    monkeypatch.setattr(
+        dsa_v41,
+        "get_forward_context",
+        lambda: SimpleNamespace(no_compile_layers={prefix: SimpleNamespace(kv_cache=None)}),
+    )
+    shared = SimpleNamespace(
+        topk_indices=torch.full((TOKENS + 2, TOPK), 7, dtype=torch.int32),
+        candidates=torch.full((TOKENS + 2, 1, 8), 5, dtype=torch.int32),
+        candidate_lengths=torch.full((TOKENS + 2,), 3, dtype=torch.int32),
+        topk_lengths=torch.full((TOKENS + 2,), 4, dtype=torch.int32),
+    )
+    expected_topk = torch.full((TOKENS, TOPK), 11, dtype=torch.int32)
+    expected_candidates = torch.full((TOKENS, 1, 8), 19, dtype=torch.int32)
+    in_select = False
+
+    def select_projected(*args, indices_output, **kwargs):
+        nonlocal in_select
+        in_select = True
+        try:
+            if mode == "same_object":
+                indices_output.copy_(expected_topk)
+                return indices_output, expected_candidates
+            if mode == "distinct_view":
+                indices_output.copy_(expected_topk)
+                return indices_output[:], expected_candidates
+            return expected_topk.clone(), expected_candidates
+        finally:
+            in_select = False
+
+    topk_copy_calls = 0
+    candidate_copy_calls = 0
+    orig_copy = torch.Tensor.copy_
+
+    def tracking_copy(self, src, *args, **kwargs):
+        nonlocal topk_copy_calls, candidate_copy_calls
+        if not in_select:
+            if self.untyped_storage().data_ptr() == shared.topk_indices.untyped_storage().data_ptr():
+                topk_copy_calls += 1
+            elif self.untyped_storage().data_ptr() == shared.candidates.untyped_storage().data_ptr():
+                candidate_copy_calls += 1
+        return orig_copy(self, src, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "copy_", tracking_copy)
+    attn = SimpleNamespace(
+        shared_state=shared,
+        indexer=SimpleNamespace(select_projected=select_projected),
+        uses_a5_packed_cache=(mode == "a5_packed"),
+    )
+    impl = _impl(
+        SimpleNamespace(
+            has_long_context=True,
+            is_index_source=True,
+            is_candidate_source=True,
+            uses_candidate_filter=False,
+        )
+    )
+
+    out = impl._select_sparse_indices(
+        attn,
+        torch.arange(TOKENS),
+        SimpleNamespace(
+            swa=SimpleNamespace(num_actual_tokens=TOKENS),
+            indexer=SimpleNamespace(cache=object()),
+        ),
+        prepared_indexer=DeepseekV41PreparedIndexer(
+            query=torch.zeros(TOKENS, 1, 8),
+            weights=torch.zeros(TOKENS, 1),
+        ),
+    )
+
+    assert candidate_copy_calls == 1
+    assert torch.equal(shared.candidates[:TOKENS], expected_candidates)
+    if mode == "same_object":
+        assert topk_copy_calls == 0
+        assert torch.equal(out, expected_topk)
+        assert torch.equal(shared.topk_indices[:TOKENS], expected_topk)
+    elif mode == "a5_packed":
+        assert topk_copy_calls == 0
+        assert torch.all(shared.topk_indices[:TOKENS] == 7)
+    else:
+        assert topk_copy_calls == 1
+        assert torch.equal(out, expected_topk)
+        assert torch.equal(shared.topk_indices[:TOKENS], expected_topk)
+
+
+def test_index_selection_real_producer_populated_then_empty_cache(monkeypatch):
+    from vllm_ascend.models.deepseek_v41.indexer import DeepseekV41Indexer
+
+    prefix = "model.layers.2.attn"
+    monkeypatch.setattr(
+        dsa_v41,
+        "get_forward_context",
+        lambda: SimpleNamespace(no_compile_layers={prefix: SimpleNamespace(kv_cache=(torch.zeros(1), torch.zeros(1)))}),
+    )
+    shared = SimpleNamespace(
+        topk_indices=torch.full((TOKENS, TOPK), 9, dtype=torch.int32),
+        candidates=torch.full((TOKENS, 1, 8), 8, dtype=torch.int32),
+        candidate_lengths=torch.full((TOKENS,), 6, dtype=torch.int32),
+        topk_lengths=torch.full((TOKENS,), 12, dtype=torch.int32),
+    )
+    indexer = DeepseekV41Indexer.__new__(DeepseekV41Indexer)
+    torch.nn.Module.__init__(indexer)
+    indexer.index_topk = TOPK
+    indexer.packed_cache_ops = None
+    indexer.compress_ratio = 2
+
+    attn = SimpleNamespace(shared_state=shared, indexer=indexer, uses_a5_packed_cache=False)
+    impl = _impl(
+        SimpleNamespace(
+            has_long_context=True,
+            is_index_source=True,
+            is_candidate_source=True,
+            uses_candidate_filter=False,
+        )
+    )
+    prepared = DeepseekV41PreparedIndexer(
+        query=torch.zeros(TOKENS, 1, 8),
+        weights=torch.zeros(TOKENS, 1),
+    )
+
+    # Step 1: Simulate a populated cache state left in shared buffers.
+    shared.topk_indices.fill_(42)
+    shared.candidates.fill_(13)
+    shared.candidate_lengths.fill_(5)
+    shared.topk_lengths.fill_(256)
+
+    # Step 2: Run the real DeepseekV41Indexer.select_projected on an empty cache.
+    topk_copy_calls = 0
+    orig_copy = torch.Tensor.copy_
+
+    def tracking_copy(self, src, *args, **kwargs):
+        nonlocal topk_copy_calls
+        if self.untyped_storage().data_ptr() == shared.topk_indices.untyped_storage().data_ptr():
+            topk_copy_calls += 1
+        return orig_copy(self, src, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "copy_", tracking_copy)
+    out = impl._select_sparse_indices(
+        attn,
+        torch.arange(TOKENS),
+        SimpleNamespace(
+            swa=SimpleNamespace(num_actual_tokens=TOKENS),
+            indexer=SimpleNamespace(cache=SimpleNamespace(max_cache_seq_len=0)),
+        ),
+        prepared_indexer=prepared,
+    )
+
+    assert topk_copy_calls == 0
+    assert torch.all(out == -1)
+    assert torch.all(shared.topk_indices == -1)
+    assert torch.all(shared.candidates == -1)
+    assert torch.all(shared.candidate_lengths == 0)
+    assert torch.all(shared.topk_lengths == 0)
+
+
 @pytest.mark.parametrize("ratio", [1, 2])
 @pytest.mark.parametrize("c2_group", [None, 0])
 def test_compressor_input_ready_before_query_quantization(monkeypatch, ratio, c2_group):

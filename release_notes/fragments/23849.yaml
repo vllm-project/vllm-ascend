@@ -1,0 +1,7 @@
+pr: 23849
+entries:
+  - category: performance
+    text: >-
+      Avoid redundant Top-K index self-copies in
+      AscendDSAV41Impl._select_sparse_indices when select_projected writes in
+      place into the caller-provided buffer on Ascend A2/A3.
