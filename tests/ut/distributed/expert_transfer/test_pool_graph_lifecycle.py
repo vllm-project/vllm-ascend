@@ -197,6 +197,37 @@ def test_existing_batch_hook_resets_stale_pool_for_real_and_dummy_steps():
         assert manager.has_prefill is want_prefill
 
 
+@pytest.mark.parametrize(
+    "state,want_prefill,want_eligible",
+    [
+        (None, True, True),
+        (make_state([6], [5], [True]), True, False),
+        (make_state([6], [5], [False]), False, True),
+        (make_state([3], [2], [False]), False, False),
+    ],
+)
+def test_pool_batch_hook_preserves_prefill_prefetch_drain(state, want_prefill, want_eligible):
+    manager, model = make_manager()
+    full_pool = manager.full_pool
+    synchronizations = []
+    full_pool.load_stream = SimpleNamespace(synchronize=lambda: synchronizations.append("drain"))
+    full_pool.inflight = True
+    manager.dspark_expert_pool.active = True
+
+    expert_offload.prepare_batch(SimpleNamespace(model=model), state)
+
+    assert manager.has_prefill is want_prefill
+    assert full_pool.has_prefill is want_prefill
+    assert full_pool.inflight is want_prefill
+    assert synchronizations == ([] if want_prefill else ["drain"])
+    assert not manager.dspark_expert_pool.active
+    assert manager.verify_graph_eligible is want_eligible
+
+    # Repeating the step must not synchronize an already drained prefetch.
+    expert_offload.prepare_batch(SimpleNamespace(model=model), state)
+    assert synchronizations == ([] if want_prefill else ["drain"])
+
+
 @pytest.mark.parametrize("structured", [False, True])
 def test_model_state_stages_current_real_roles_and_preserves_capture_roles(load_hook_class, structured):
     manager, model = make_manager()

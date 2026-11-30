@@ -169,7 +169,9 @@ def test_graph_padding_does_not_load_experts_or_change_real_outputs(
         copies = [
             call for call in native_runtime.calls if isinstance(call, tuple) and call[0] == ACL_MEMCPY_HOST_TO_DEVICE
         ]
-        assert len(copies) == expected_loads * len(binding.adapter.output_names)
+        # Contiguous expert copies may be coalesced; measure the transferred bytes.
+        expert_bytes = sum(prepared.expert_bytes for prepared in binding.host_store.prepared.values())
+        assert sum(size for _, size in copies) == expected_loads * expert_bytes
         assert set(range(84, 90)).issubset(binding.slot_to_expert)
         assert set(range(90, 102)).isdisjoint(binding.slot_to_expert)
         assert padding.tolist() == [False] * 6 + [True] * 6
