@@ -38,7 +38,12 @@ def main():
     parser.add_argument("--library", required=True)
     parser.add_argument("--user", type=int, required=True, choices=(0, 1))
     args = parser.parse_args()
-    event("process", pid=os.getpid(), user=args.user)
+    event(
+        "process",
+        pid=os.getpid(),
+        user=args.user,
+        full_mesh=os.environ.get("TEST_MF_TRANSPORT_FULL_MESH"),
+    )
     # Observe HIXL's documented tool locations without substituting a tool,
     # guessing a bond/device ID, or changing any network configuration.
     for name in ("/usr/local/Ascend/driver/tools/hccn_tool", shutil.which("hccn_tool")):

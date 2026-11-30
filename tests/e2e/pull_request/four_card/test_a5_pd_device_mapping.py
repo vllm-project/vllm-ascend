@@ -75,12 +75,13 @@ class MappingProbeServers(RemotePDServer):
                     ["--port", "18000", "--tensor-parallel-size", "1", "--prefill-context-parallel-size", "2"],
                     ["--port", "18001", "--tensor-parallel-size", "1", "--data-parallel-size", "2"],
                 ],
-                # Capture HIXL's inner endpoint-generation error in CI artifacts.
-                # Logging only: keep device, protocol and loader settings intact.
+                # Capture endpoint errors and test the requested full-mesh mode.
+                # Keep device allocation and loader settings intact.
                 env_dict={
                     "ASCEND_GLOBAL_LOG_LEVEL": "1",
                     "ASCEND_SLOG_PRINT_TO_STDOUT": "1",
                     "ASCEND_GLOBAL_EVENT_ENABLE": "1",
+                    "TEST_MF_TRANSPORT_FULL_MESH": "1",
                 }
                 if transport
                 else None,
