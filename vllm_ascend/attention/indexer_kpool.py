@@ -35,29 +35,22 @@ from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
-    _index_select_kv_blocks,
-    as_byte_view,
-    build_sfa_dcp_compact_kv_metadata,
-    get_sfa_dcp_local_block_table,
-    get_sfa_dcp_max_local_block_table_cols,
-    get_sfa_pcp_global_metadata,
-)
-from vllm_ascend.attention.context_parallel.sharded_indexer import distributed_topk
-from vllm_ascend.attention.utils import (
-    AscendCommonAttentionMetadata,
-    KVCacheRuntimeShapes,
-    has_requests_to_run_as_prefill,
-    split_decodes_and_prefills,
-)
+from vllm_ascend import envs as ascend_envs
+from vllm_ascend.attention.context_parallel.sfa_dcp_utils import get_sfa_pcp_global_metadata
+from vllm_ascend.attention.utils import AscendCommonAttentionMetadata, has_requests_to_run_as_prefill
 from vllm_ascend.core.kv_cache_interface import (
     AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
     get_kv_cache_compression_ratio,
 )
-from vllm_ascend.device.hardware_profile import AttentionBackendFamily, get_current_hardware_profile
+from vllm_ascend.device.hardware_profile import AttentionBackendFamily, HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.utils import is_pd_decode_recompute_scheduler_enabled
+
+# Largest tested decode workload with exact rollback Gate values on Ascend 950PR.
+PURE_TRITON_KEYPOOL_MAX_TOKENS = 256
+# Limit the vector tile to the measured GLM-5.3 R4/D128 resource footprint.
+PURE_TRITON_KEYPOOL_MAX_TILE_ELEMENTS = 4 * 128
 
 # Below this many query rows per rank, keep every rank scoring the whole
 # batch: short batches spend more on the extra TP gather than the removed
@@ -856,6 +849,7 @@ class AscendIndexerKPoolTailMetadata:
     cann_inputs: Any = None
     write_block_table: torch.Tensor | None = None
     write_slot_mapping: torch.Tensor | None = None
+    decode_query_bound: int = 0
 
 
 class AscendIndexerKPoolTailMetadataBuilder(AttentionMetadataBuilder):
@@ -955,11 +949,17 @@ class AscendIndexerKPoolTailMetadataBuilder(AttentionMetadataBuilder):
             self._tail_inputs[key],
             use_slot_mapping=False,
         )
+        # FULL decode replay uses a descriptor with a bounded query width.
+        # The kernel reserves R - 1 slots for history before the first query.
+        safe_query_bound = self.block_size - self._pool_size + 1
         return AscendIndexerKPoolTailMetadata(
             block_table=block_table,
             slot_mapping=slot_mapping,
             block_size=self.block_size,
             cann_inputs=cann_inputs,
+            decode_query_bound=(
+                safe_query_bound if getattr(write_common, "max_query_len", self.block_size) <= safe_query_bound else 0
+            ),
             write_block_table=write_common.block_table_tensor[: write_common.num_reqs, :1],
             write_slot_mapping=write_common.slot_mapping[: write_common.num_input_tokens],
         )
@@ -1055,6 +1055,9 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
     _head_weight_f32: torch.Tensor | None
     _kg_weight: torch.Tensor | None
 
+    _key_gate_weight: torch.Tensor | None = None
+    _pack_key_gate_for_decode: bool = False
+
     def __init__(self, vllm_indexer: nn.Module, qk_rope_head_dim: int) -> None:
         super().__init__()
         if qk_rope_head_dim != 0:
@@ -1099,7 +1102,15 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             )
         self._init_cann_ops()
         self._head_weight_f32 = None
-        self._kg_weight = None
+        offload = getattr(vllm_indexer.vllm_config, "offload_config", None)
+        pool_tile = (1 << (self.index_kpool - 1).bit_length()) * (1 << (self.head_dim - 1).bit_length())
+        self._pack_key_gate_for_decode = (
+            get_current_hardware_profile().supports(HardwareCapability.GLM_KEYPOOL_TRITON_DECODE)
+            and not ascend_envs.is_batch_invariant_enabled()
+            and pool_tile <= PURE_TRITON_KEYPOOL_MAX_TILE_ELEMENTS
+            and not self.kpool_int8
+            and (offload is None or (offload.uva.cpu_offload_gb == 0 and offload.prefetch.offload_group_size == 0))
+        )
 
     @property
     def topk_output_width(self) -> int:
@@ -1119,7 +1130,7 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         return 2 if self.enable_sparse_li_c8 or self.kpool_int8 else 1
 
     def process_weights_after_loading(self) -> None:
-        """Refill the derived weights without moving their captured addresses."""
+        """Refill derived weights without moving their captured addresses."""
         head_weight = (
             self.wk_weights_proj.weight[self.head_dim :].detach().to(dtype=torch.float32, copy=True).contiguous()
         )
@@ -1129,61 +1140,16 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             self._head_weight_f32 = head_weight
         else:
             self._head_weight_f32.copy_(head_weight)
-        tail_cache = self.tail_cache
-        # Only speculative rollback rows are projected here; plain decode
-        # keeps the tail ring at its compress ratio and never reads the
-        # stacked weight, so skip the allocation that would stay unused.
-        # Mirrors the tail metadata builder's `_lookahead` (ring_capacity >
-        # compress_ratio), the condition that makes `retained_indices`
-        # non-None and reaches `_project_tail_key_gate`; keep the two in sync
-        # so that assertion only runs when the stacked weight exists.
-        if getattr(tail_cache, "ring_capacity", 0) <= getattr(tail_cache, "compress_ratio", 0):
-            return
-        # The tail key and gate projections share their input, so stacking the
-        # two [head_dim, hidden] weights along N yields one
-        # [2 * head_dim, hidden] GEMM with no input reshuffle. Concatenate once
-        # here rather than per forward, and refresh in place so the captured
-        # address survives layerwise reloads and refits.
-        kg_weight = torch.cat(
-            (
-                self.wk_weights_proj.weight[: self.head_dim].detach(),
-                self.index_kpool_compress_gate.detach(),
-            ),
-            dim=0,
-        )
-        if self._kg_weight is None:
-            self._kg_weight = kg_weight
-        else:
-            self._kg_weight.copy_(kg_weight)
-
-    def _project_tail_key_gate(
-        self,
-        tail_hidden: torch.Tensor,
-        norm_weight: torch.Tensor | None,
-        norm_bias: torch.Tensor | None,
-        norm_eps: float,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Project the MTP rollback rows into the tail key and gate halves.
-
-        The two projections consume the same hidden rows, so one N-concatenated
-        GEMM replaces the two launches. The tail writeback consumes the result
-        through per-row key/gate strides and a gate pointer that already points
-        at the second half: without a norm both halves are views of the fused
-        buffer, with a norm the key is the layer-normed output (a fresh
-        contiguous tensor) and the gate stays a strided view into the tail of
-        the same buffer.
-        """
-        assert self._kg_weight is not None
-        fused = F.linear(tail_hidden, self._kg_weight).float()
-        # The kernel adds `cols - head_dim` to the gate pointer, so it must
-        # start at the second half rather than at the row start.
-        tail_gate = fused[:, self.head_dim :]
-        if norm_weight is None:
-            return fused, tail_gate
-        # layer_norm accepts the strided slice and returns a contiguous key,
-        # so an explicit .contiguous() here would only add a copy per layer.
-        tail_key = F.layer_norm(fused[:, : self.head_dim], (self.head_dim,), norm_weight, norm_bias, norm_eps)
-        return tail_key, tail_gate
+        if self._pack_key_gate_for_decode:
+            key = self.wk_weights_proj.weight[: self.head_dim].detach()
+            gate = self.index_kpool_compress_gate.detach()
+            if key.dtype == gate.dtype and key.shape == gate.shape:
+                if self._key_gate_weight is None:
+                    self._key_gate_weight = torch.cat((key, gate), dim=0)
+                else:
+                    # Preserve the address used by captured decode graphs on refit.
+                    self._key_gate_weight[: self.head_dim].copy_(key)
+                    self._key_gate_weight[self.head_dim :].copy_(gate)
 
     @staticmethod
     def _bound_caches(layer: Any) -> tuple[torch.Tensor, ...]:
@@ -1302,6 +1268,7 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             self._pack_keypool_indices = fused.pack_keypool_indices
             self._prepare_keypool_state = adapters.prepare_keypool_state
             self._write_keypool_caches = fused.write_keypool_caches
+            self._fused_keypool_and_write_caches = fused.fused_keypool_and_write_caches
             self._key_pool = torch.ops.cann_ops_transformer.key_pool
             self._pool_key_indexer = adapters.pool_key_indexer_nonempty
             self._cann_pool_key_indexer = torch.ops.cann_ops_transformer.pool_key_indexer
@@ -1434,50 +1401,83 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         if compute_topk and (q_values is None or weights is None):
             raise ValueError("GLM KPool top-k requires query and head weights.")
 
-        # Keep history separate: CANN can save the tail before other cores
-        # finish reading history. Whole-pool shifts preserve the pooling result.
-        # Read parameters at execution time so refits/offloading cannot leave
-        # persistent views pointing at replaced parameter storage.
-        key_weight = self.wk_weights_proj.weight[: self.head_dim]
-        gate_weight = self.index_kpool_compress_gate
         norm_weight, norm_bias = self.k_norm.weight, self.k_norm.bias
         norm_eps = getattr(self.k_norm, "eps", getattr(self.k_norm, "variance_epsilon", 1e-6))
-        state = self._prepare_keypool_state(tail_cache, cache_metadata.start_pos, tail_metadata, self.index_kpool)
-        pooled_key = self._key_pool(
-            hidden_states,
-            key_weight,
-            gate_weight,
-            self.index_kpool_compress_ape,
-            state,
-            cache_metadata.keypool_state_table,
-            cache_metadata.keypool_start_offsets,
-            norm_weight=norm_weight,
-            norm_bias=norm_bias,
-            cu_seqlens=cache_metadata.query_start_loc,
-            cmp_ratio=self.index_kpool,
-            norm_eps=norm_eps,
-        )
-        if int8:
-            pooled_key, pooled_scales = self._symmetric_int8(pooled_key)
+        inputs = tail_metadata.cann_inputs
+        # A pool reads at most R - 1 ring rows immediately before the query.
+        # The query and that prefix together fit in one ring revolution.
+        if (
+            self._key_gate_weight is not None
+            and tail_metadata.decode_query_bound > 0
+            and hidden_states.shape[0] <= PURE_TRITON_KEYPOOL_MAX_TOKENS
+            and hidden_states.dtype == self._key_gate_weight.dtype
+            and hidden_states.device == self._key_gate_weight.device
+            and norm_weight is not None
+            and norm_bias is not None
+            and indexer_metadata.pcp_hidden_restore_indices is None
+            and not int8
+            and inputs.page_rows * tail_cache.shape[-1] == tail_cache.stride(0)
+            and tail_cache.stride(1) == tail_cache.shape[-1]
+            and tail_cache.stride(2) == 1
+        ):
+            token_kv = F.linear(hidden_states, self._key_gate_weight)
+            self._fused_keypool_and_write_caches(
+                token_kv,
+                tail_cache,
+                indexer_cache,
+                indexer_scale_cache,
+                cache_metadata,
+                tail_metadata,
+                norm_weight,
+                norm_bias,
+                self.index_kpool_compress_ape,
+                norm_eps,
+                tail_metadata.decode_query_bound,
+            )
         else:
-            pooled_scales = None
-        tail_key = tail_gate = None
-        if tail_metadata.cann_inputs.retained_indices is not None:
-            # Re-project the live MTP rollback window missing from CANN state.
-            tail_hidden = self._gather_retained_hidden(hidden_states, tail_metadata.cann_inputs.retained_indices)
-            tail_key, tail_gate = self._project_tail_key_gate(tail_hidden, norm_weight, norm_bias, norm_eps)
-        self._write_keypool_caches(
-            tail_cache,
-            indexer_cache,
-            tail_key,
-            tail_gate,
-            pooled_key,
-            cache_metadata,
-            tail_metadata,
-            state,
-            scale_cache=indexer_scale_cache,
-            pooled_scales=pooled_scales,
-        )
+            # Read live parameters for refits and weight offloading.
+            key_weight = self.wk_weights_proj.weight[: self.head_dim]
+            gate_weight = self.index_kpool_compress_gate
+            # CANN can update the tail before other cores finish reading history.
+            state = self._prepare_keypool_state(tail_cache, cache_metadata.start_pos, tail_metadata, self.index_kpool)
+            pooled_key = self._key_pool(
+                hidden_states,
+                key_weight,
+                gate_weight,
+                self.index_kpool_compress_ape,
+                state,
+                cache_metadata.keypool_state_table,
+                cache_metadata.keypool_start_offsets,
+                norm_weight=norm_weight,
+                norm_bias=norm_bias,
+                cu_seqlens=cache_metadata.query_start_loc,
+                cmp_ratio=self.index_kpool,
+                norm_eps=norm_eps,
+            )
+            if int8:
+                pooled_key, pooled_scales = self._symmetric_int8(pooled_key)
+            else:
+                pooled_scales = None
+            tail_key = tail_gate = None
+            if tail_metadata.cann_inputs.retained_indices is not None:
+                # Re-project the live MTP rollback window missing from CANN state.
+                tail_hidden = self._gather_retained_hidden(hidden_states, tail_metadata.cann_inputs.retained_indices)
+                tail_key = F.linear(tail_hidden, key_weight).float()
+                if norm_weight is not None:
+                    tail_key = F.layer_norm(tail_key, (self.head_dim,), norm_weight, norm_bias, norm_eps)
+                tail_gate = F.linear(tail_hidden, gate_weight).float()
+            self._write_keypool_caches(
+                tail_cache,
+                indexer_cache,
+                tail_key,
+                tail_gate,
+                pooled_key,
+                cache_metadata,
+                tail_metadata,
+                state,
+                scale_cache=indexer_scale_cache,
+                pooled_scales=pooled_scales,
+            )
         # Sharing top-k still advances the compressed cache and raw tail.
         if not compute_topk:
             return None
