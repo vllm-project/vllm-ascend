@@ -140,6 +140,11 @@ You can also build and install `vllm-ascend` from source. Refer to [set up using
 
 ## 5 Online Service Deployment {: #5-online-service-deployment }
 
+**Prefix cache retention.** For cold-cache workloads with a long shared prefix and different suffixes, compare the default
+retention policy with `--prefix-cache-retention-interval None` on the instance that runs Prefill.
+Use a profile with prefix caching enabled. The Atlas 300I Duo example keeps prefix caching disabled.
+See [Prefix Cache Retention](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#prefix-cache-retention) for the trade-offs.
+
 ### 5.1 Single-Node Online Deployment
 
 Single-node deployment runs both Prefill and Decode on the same node. `Qwen3.6-35B-A3B-w8a8` can be deployed on 1 A3 series (64GB x 16) or 1 A2 series (64GB x 8), or Atlas 300I Duo. `Qwen3.6-35B-A3B-w8a8-mxfp8` can be deployed on a single NPU of a 950DT Products (96GB x 8) node. The quantized versions need `--quantization ascend`.

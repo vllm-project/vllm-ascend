@@ -167,6 +167,11 @@ Kimi K3 configuration, multimodal processing, reasoning parsing, and tool parsin
 
 ## 5 Online Service Deployment {: #5-online-service-deployment }
 
+**Prefix cache retention.** For cold-cache workloads with a long shared prefix and different suffixes, compare the default
+retention policy with `--prefix-cache-retention-interval None` on the instance that runs Prefill.
+This setting controls retention of the KDA state checkpoints. Keep the documented settings for the chosen platform.
+See [Prefix Cache Retention](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#prefix-cache-retention) for the trade-offs.
+
 The A2 capabilities have not changed in this release and remain consistent with **vLLM Ascend 0.23.0**; no iterative updates have been made.
 
 ### 5.1 Mixed Prefill/Decode Deployment

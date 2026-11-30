@@ -179,6 +179,11 @@ If you want to deploy a multi-node service, install the same version of vLLM and
 
 ## 5 Online Service Deployment {: #5-online-service-deployment }
 
+**Prefix cache retention.** For cold-cache workloads with a long shared prefix and different suffixes, compare the default
+retention policy with `--prefix-cache-retention-interval None` on the instance that runs Prefill.
+Use a profile with prefix caching enabled and keep the documented cache setting for the multi-node MP example.
+See [Prefix Cache Retention](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#prefix-cache-retention) for the trade-offs.
+
 ### 5.1 Single-Node Online Deployment
 
 Single-node deployment runs both Prefill and Decode on the same node. It is suitable for functional validation and long-context serving.

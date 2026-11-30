@@ -62,7 +62,7 @@ For non-layerwise complete-block transfers, adjacent MLA components sharing one 
 
 This bulk fast path uses physical-page-major object contents instead of the previous component-major segmented contents. A fresh namespace is required even when upgrading from the earlier segmented version of this fix. Writers and readers must agree on transfer mode and cache layout; do not share these objects with layerwise readers or workers using a different component layout.
 
-### Prefix Cache Retention
+### Prefix Cache Retention {: #prefix-cache-retention }
 
 Configure retention with the upstream vLLM argument `--prefix-cache-retention-interval`.
 The Ascend hybrid HBM coordinator and AscendStore scheduler/worker use the parsed
@@ -81,6 +81,24 @@ dense retention when upgrading from the stale environment-variable reader, expli
 pass `--prefix-cache-retention-interval None`; omitting the argument selects `0`.
 To migrate an intended interval of `4096`, pass `--prefix-cache-retention-interval 4096`
 on the same instances that previously exported the environment variable.
+
+For GDN and KDA models with prefix caching enabled, a cold request may end after
+the common prefix and leave its replay checkpoint inside the request-specific
+suffix. Later requests can reuse the common prefix only where a compatible
+recurrent-state checkpoint is available. The default `0` also retains shared
+prefix junctions once the engine identifies them.
+
+For cold traffic with a long shared prefix and different suffixes, add `--prefix-cache-retention-interval None`
+to the `vllm serve` command on the serving instance, or on Prefill in PD.
+Compare prefix-hit tokens, time to first token (TTFT), and local HBM and pool
+cache usage with the default under the same workload. Use fresh prefixes for
+each cold run, and measure explicitly prewarmed prefixes in a separate run.
+
+`None` retains eligible checkpoints produced by prefill. Achievable reuse still
+depends on the prefill chunk boundaries, the backend's checkpoint support,
+and whether the state survives eviction. For interleaved long conversations or
+limited cache capacity, compare `0` with a positive interval aligned to the
+effective scheduler block size.
 
 ## Scenario 1: Mooncake Backend
 

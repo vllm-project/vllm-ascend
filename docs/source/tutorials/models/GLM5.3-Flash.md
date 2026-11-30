@@ -229,6 +229,11 @@ list alone does not establish that a container has released its devices.
 
 ## 5 Online Service Deployment
 
+**Prefix cache retention.** For cold-cache workloads with a long shared prefix and different suffixes, compare the default
+retention policy with `--prefix-cache-retention-interval None` on the instance that runs Prefill.
+This setting controls retention of the KDA state checkpoints.
+See [Prefix Cache Retention](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#prefix-cache-retention) for the trade-offs.
+
 <a id="glm-common-parameters"></a>
 
 **Common Parameter Descriptions**
@@ -1513,6 +1518,9 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
     Keep `--use-replayssm` and `--enable-prefix-caching` on both roles,
     as in ordinary PD. Set `use_layerwise=true` for the Prefill
     `AscendStoreConnector` and `use_layerwise=false` for Decode.
+
+    For a cold-cache comparison on 950DT, add `--prefix-cache-retention-interval None`
+    to the Prefill `vllm serve` command in `run_dp_template.sh`.
 
     1. On the Prefill node, replace the final `--kv-transfer-config`
        argument in `run_dp_template.sh` with the following fragment.

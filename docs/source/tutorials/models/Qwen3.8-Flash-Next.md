@@ -308,6 +308,11 @@ python -c "from cann_ops_transformer.ops.attention.generic_block_sparse_attentio
 
 ## 5 Online Service Deployment {: #5-online-service-deployment }
 
+**Prefix cache retention.** For cold-cache workloads with a long shared prefix and different suffixes, compare the default
+retention policy with `--prefix-cache-retention-interval None` on the instance that runs Prefill.
+Use the documented prefix-caching configuration for your topology and keep the experimental support limits.
+See [Prefix Cache Retention](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#prefix-cache-retention) for the trade-offs.
+
 ### 5.1 Single-Node Online Deployment
 
 Prefill and decode run in the same service. Select the hardware tab below.
