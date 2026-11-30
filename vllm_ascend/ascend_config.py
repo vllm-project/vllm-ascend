@@ -13,6 +13,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+"""[Role] Validate and derive Ascend runtime configuration.
+[Invariants] DeepGEMM is opt-in, A5-only and requires mode 3 with expert parallelism.
+[Timeouts & Locks] No new waits or locks.
+[Side-Effect Policy] Configuration validation does not load native DeepGEMM or model weights.
+"""
+
 from __future__ import annotations
 
 import dataclasses
@@ -631,6 +637,7 @@ class AscendConfig:
 
     # ---- A-family (envs fallback): default = envs module value, before-validator injects ----
     enable_fused_mc2: int = 0
+    deepgemm_mega_moe: bool = False
     enable_mlapo: bool = True
     # When True, keep MLAPO prefill weights on NPU instead of freeing them
     # on kv_consumer D nodes. Trades NPU memory for stability — D nodes have
@@ -679,6 +686,21 @@ class AscendConfig:
     _sparse_li_c4_layer_names: set[str] = dataclasses.field(default_factory=set, init=False, repr=False)
     _sparse_li_layer_filter_enabled: bool = dataclasses.field(default=False, init=False, repr=False)
 
+    @model_validator(mode="before")
+    @classmethod
+    def _default_deepgemm_mode(cls, data: Any) -> Any:
+        if isinstance(data, ArgsKwargs):
+            kwargs = dict(data.kwargs or {})
+        elif isinstance(data, dict):
+            kwargs = dict(data)
+        else:
+            return data
+        if "deepgemm_mega_moe" in kwargs and validate_additional_config_bool(
+            kwargs["deepgemm_mega_moe"], "deepgemm_mega_moe"
+        ):
+            kwargs.setdefault("enable_fused_mc2", 3)
+        return ArgsKwargs(data.args, kwargs) if isinstance(data, ArgsKwargs) else kwargs
+
     @model_validator(mode="after")
     def _validate_user_input_ranges(self):
         if self.weight_nz_mode not in (0, 1, 2):
@@ -690,11 +712,18 @@ class AscendConfig:
         # We will first roll back the megamoe internally and keep `enable_fused_mc2=2`
         # to enable the megamoe for testing capabilities.
         # These codes will be removed after megamoe is ready.
+        if self.deepgemm_mega_moe:
+            if self.enable_fused_mc2 != 3:
+                raise ValueError("deepgemm_mega_moe requires enable_fused_mc2=3")
+            if not get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_MXFP):
+                raise ValueError("DeepGEMM MegaMoE requires Ascend 950 (A5)")
+        elif self.enable_fused_mc2 == 3:
+            raise ValueError("enable_fused_mc2=3 on v0.32.0rc requires deepgemm_mega_moe=true")
         global _MEGA_MOE_SUPPORTED
         if self.enable_fused_mc2 in (0, 1):
             # When enable_fused_mc2=1, roll back to dispatch_ffn_combine.
             _MEGA_MOE_SUPPORTED = False
-        elif self.enable_fused_mc2 == 2:
+        elif self.enable_fused_mc2 in (2, 3):
             _MEGA_MOE_SUPPORTED = importlib.util.find_spec("cann_ops_transformer") is not None
             self.enable_fused_mc2 = 1
         return self
@@ -828,6 +857,8 @@ class AscendConfig:
             "MiniMax M3 does not support enable_fused_mc2=1 (dispatch_ffn_combine). "
             "Set additional_config.enable_fused_mc2 to 2 to enable MegaMoe, or 0 to disable fused MC2."
         )
+        if self.deepgemm_mega_moe and not vc.parallel_config.enable_expert_parallel:
+            raise ValueError("DeepGEMM MegaMoE requires enable_expert_parallel")
         if self.enable_fused_mc2 == 1 and self.multistream_overlap_shared_expert:
             self.multistream_overlap_shared_expert = False
             logger.warning_once(
