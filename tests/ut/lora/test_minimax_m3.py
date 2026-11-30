@@ -72,7 +72,7 @@ def test_non_m3_selection_does_not_import_m3_dependencies(monkeypatch):
 @pytest.mark.parametrize("shape", [(3, 12), (1, 3, 12)])
 def test_five_adapter_slices_and_clear_previous_adapter(shape):
     wrapper = MiniMaxM3QKVIndexerWithLoRA(make_layer())
-    config = SimpleNamespace(max_lora_rank=2, lora_dtype=torch.float32, fully_sharded_loras=False)
+    config = SimpleNamespace(max_lora_rank=2, lora_dtype=torch.float32, fully_sharded_loras=False, max_loras=1)
     wrapper.create_lora_weights(1, config)
     assert len(wrapper.lora_a_stacked) == len(wrapper.lora_b_stacked) == 5
     a = [torch.ones(2, 4) for _ in range(5)]
@@ -113,7 +113,7 @@ def test_indexer_five_slices_follow_kv_replicas_and_replicated_key(tp, rank):
     base.num_kv_heads = max(2 // tp, 1)
     base.output_sizes = [16, max(4, tp * 2), max(4, tp * 2), max(4, tp * 2), 2 * tp]
     wrapper = MiniMaxM3QKVIndexerWithLoRA(base)
-    config = SimpleNamespace(max_lora_rank=2, lora_dtype=torch.float32, fully_sharded_loras=False)
+    config = SimpleNamespace(max_lora_rank=2, lora_dtype=torch.float32, fully_sharded_loras=False, max_loras=2)
     wrapper.create_lora_weights(2, config)
     aa = [torch.ones(2, 4) for _ in range(5)]
     bb = [torch.arange(size * 2).reshape(size, 2).float() for size in (16, 4, 4, 4, 2)]
@@ -124,8 +124,9 @@ def test_indexer_five_slices_follow_kv_replicas_and_replicated_key(tp, rank):
         assert torch.equal(wrapper.lora_b_stacked[index][1, 0, :width], bb[index][shard * width : (shard + 1) * width])
         assert torch.count_nonzero(wrapper.lora_b_stacked[index][0]) == 0
     wrapper.reset_lora(1)
-    assert torch.count_nonzero(wrapper.lora_a_packed) == 0
-    assert torch.count_nonzero(wrapper.lora_b_packed) == 0
+    assert wrapper.lora_a_packed is None and wrapper.lora_b_packed is None
+    assert all(torch.count_nonzero(a) == 0 for a in wrapper.lora_a_stacked)
+    assert all(torch.count_nonzero(b) == 0 for b in wrapper.lora_b_stacked)
 
 
 def test_dense_five_target_mapping_rejects_indexer_weights():
@@ -135,7 +136,7 @@ def test_dense_five_target_mapping_rejects_indexer_weights():
     base.output_sizes = base.output_sizes[:3]
     base.weight = torch.nn.Parameter(torch.zeros(8, 4))
     wrapper = MiniMaxM3DenseQKVWithLoRA(base)
-    config = SimpleNamespace(max_lora_rank=2, lora_dtype=torch.float32, fully_sharded_loras=False)
+    config = SimpleNamespace(max_lora_rank=2, lora_dtype=torch.float32, fully_sharded_loras=False, max_loras=2)
     wrapper.create_lora_weights(2, config)
     aa = [torch.ones(2, 4), None, None, None, None]
     bb = [torch.ones(4, 2), None, None, None, None]
