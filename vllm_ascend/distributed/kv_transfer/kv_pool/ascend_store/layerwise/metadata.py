@@ -12,6 +12,9 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     ReqMeta,
 )
 
+# The lease must cover the asynchronous multi-layer transfer.
+LAYERWISE_READ_LEASE_TTL_MS = 5 * 60 * 1000
+
 
 @dataclass(order=True)
 class LayerPoolKey(PoolKey):
@@ -147,6 +150,7 @@ class SharedBlockData:
     req_ids: list[str]
     is_last_chunks: list[bool | None]
     block_keys: list[str] | None = None
+    scheduler_lease_mask: np.ndarray | None = None
     save_keys: list[str] = field(default_factory=list)
     load_keys: list[str] = field(default_factory=list)
 
@@ -175,3 +179,5 @@ class LayerLoadTask:
     layer_id: int
     load_gate: AttentionLoadGate | None = None
     compute_boundary: torch.npu.Event | None = None
+    scheduler_gva_copy_deadline: float | None = None
+    mixed_scheduler_gvas: np.ndarray | None = None

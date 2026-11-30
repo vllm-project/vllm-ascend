@@ -15,6 +15,7 @@ from vllm.logger import logger
 from vllm.v1.core.kv_cache_utils import BlockHash
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
+    LAYERWISE_READ_LEASE_TTL_MS,
     get_partial_block_index,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.base import (
@@ -31,10 +32,6 @@ if TYPE_CHECKING:
         LayerwiseKVPoolWorker,
     )
 
-# Read lease TTL (ms) for the layerwise load path. batch_add_lease acquires a
-# read lease before batch_copy(G2L); the lease must cover the asynchronous
-# multi-layer load time.
-LAYERWISE_READ_LEASE_TTL_MS = 5 * 60 * 1000
 MEMCACHE_SSD_HIT_GVA = (1 << 64) - 1
 
 # A partial snapshot can be visible to readers before the rank responsible for
@@ -53,7 +50,7 @@ class _LoadGroup:
     snapshot_fallbacks: dict[int, str]
 
 
-_LoadPlan = tuple[ReqMeta, list[_LoadGroup], dict[str, None]]
+_LoadPlan = tuple[ReqMeta, list[_LoadGroup], dict[str, int]]
 
 
 class GvaDataPlane(LayerwiseDataPlane):
@@ -373,13 +370,25 @@ class GvaDataPlane(LayerwiseDataPlane):
         request.load_spec.can_load = False
 
     def _lease_step_load_gvas(self, plans: list[_LoadPlan]) -> Iterable[list[list[int]] | None]:
-        public_keys: dict[str, None] = {}
+        public_keys: dict[str, int] = {}
         for _, _, request_keys in plans:
             public_keys.update(request_keys)
 
+        worker = self._worker
+        lease = worker._scheduler_gva_read_lease
         public_gvas: dict[str, int] = {}
+        if lease is not None and time.monotonic() < lease.copy_deadline:
+            # Scheduler-owned reads bypass the worker SDK's allocation tracker.
+            # Validate the whole group page before deriving per-layer addresses.
+            page_bytes = {group: worker._global_group_alloc_size(group) for group in set(public_keys.values())}
+            for key, group in public_keys.items():
+                allocation = lease.allocations.get(key)
+                if allocation is not None and allocation[1] >= page_bytes[group]:
+                    public_gvas[key] = allocation[0]
+        pinned_gvas = tuple(public_gvas.values())
         missing_keys: set[str] = set()
-        for keys in self._worker._layerwise_key_batches(list(public_keys)):
+        remaining_keys = [key for key in public_keys if key not in public_gvas] if public_gvas else list(public_keys)
+        for keys in worker._layerwise_key_batches(remaining_keys):
             addresses = self._lease_load_gvas(keys, missing_keys=missing_keys)
             if addresses is not None:
                 public_gvas.update((key, gva) for key, gva in zip(keys, addresses, strict=True) if gva)
@@ -416,6 +425,11 @@ class GvaDataPlane(LayerwiseDataPlane):
                 [public_gvas[key] if key in public_gvas else private_gvas[key] for key in group.keys]
                 for group in groups
             ]
+
+        if pinned_gvas:
+            worker._scheduler_gva_copy_deadline = lease.copy_deadline
+            if worker._step_load_keys:
+                worker._mixed_scheduler_gvas = np.asarray(pinned_gvas, dtype=np.int64)
 
     def _lease_load_gvas(
         self, keys: list[str], *, retry_private: bool = False, missing_keys: set[str] | None = None
@@ -476,7 +490,7 @@ class GvaDataPlane(LayerwiseDataPlane):
                     gvas[index] = next((address for address in info.gva_list() if address > 0), 0)
         return gvas
 
-    def _plan_load_gvas_for_request(self, request: ReqMeta) -> tuple[list[_LoadGroup], dict[str, None]] | None:
+    def _plan_load_gvas_for_request(self, request: ReqMeta) -> tuple[list[_LoadGroup], dict[str, int]] | None:
         worker = self._worker
         assert request.load_spec is not None
         cached_tokens = request.load_spec.kvpool_cached_tokens
@@ -496,7 +510,7 @@ class GvaDataPlane(LayerwiseDataPlane):
         request.load_masks = worker._compute_reachable_load_masks(request, cached_tokens)
 
         groups: list[_LoadGroup] = []
-        public_keys: dict[str, None] = {}
+        public_keys: dict[str, int] = {}
         restore_previous_step = worker.layerwise_offload and request.load_spec.layerwise_previous_step
         for group_id in range(worker.num_kv_cache_groups):
             if group_id not in worker.cacheable_group_ids:
@@ -596,7 +610,7 @@ class GvaDataPlane(LayerwiseDataPlane):
                     key = worker._make_layerwise_full_key(group_id, block_hash)
                     is_public = True
                 if is_public:
-                    public_keys[key] = None
+                    public_keys[key] = group_id
                     if block_idx in private_snapshot:
                         snapshot_fallbacks[len(keys)] = private_snapshot[block_idx]
                 keys.append(key)

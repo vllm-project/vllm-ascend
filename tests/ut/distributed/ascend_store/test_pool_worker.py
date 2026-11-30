@@ -17,6 +17,7 @@
 
 import queue
 import threading
+import time
 import unittest
 from copy import copy
 from ctypes import addressof, c_ubyte, string_at
@@ -72,6 +73,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     KeyMetadata,
     LoadSpec,
     ReqMeta,
+    SchedulerGvaReadLease,
     StoreLookupResult,
     block_hash_to_str,
 )
@@ -3468,6 +3470,99 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         )
         self.assertEqual(sleep.call_count, 2)
         self.assertEqual(worker._step_load_keys, set(keys))
+
+    def test_scheduler_public_and_worker_private_snapshot_share_a_step(self):
+        worker = self._make_gva_worker()
+        worker._reused_layers_by_group = {0: {0}}
+        request = self._make_multi_block_gva_request(["h0", "h1"])
+        request.load_spec = LoadSpec(0, 24, True, layerwise_previous_step=True)
+        worker._snapshot_keys = {request.req_id: {0: {1: "private-tail"}}}
+        public = worker._make_layerwise_full_key(0, "h0")
+        worker._scheduler_gva_read_lease = SchedulerGvaReadLease(0, {public: (401, 64)}, time.monotonic() + 30)
+        pinned = SimpleNamespace(size=lambda: 64, gva_list=lambda: [301])
+        worker.m_store.batch_get_key_info.return_value = [pinned]
+        worker.m_store.batch_add_lease.return_value = [0]
+
+        worker._data_plane._prepare_load_gvas([request])
+
+        self.assertEqual(request.load_block_gvas_by_group_np[0].tolist(), [401, 0])
+        self.assertEqual(request.partial_load_gva_per_group, [301])
+        worker.m_store.batch_add_lease.assert_called_once()
+        self.assertEqual(worker.m_store.batch_add_lease.call_args.args[0], ["private-tail"])
+        self.assertEqual(worker._mixed_scheduler_gvas.tolist(), [401])
+
+    def test_mixed_scheduler_reads_use_the_matching_copy_mode(self):
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (
+            KVCacheStoreLayerRecvingThread,
+            LayerBatchBuilder,
+        )
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
+            LayerLoadTask,
+            SharedBlockData,
+        )
+
+        shared = SharedBlockData(np.array([0, 1]), np.array([1000, 2000]), ["req"], [False])
+        task = LayerTransferTask(0, [], shared_block_data=shared)
+        data = LayerLoadTask((), [task], 0, scheduler_gva_copy_deadline=45.0, mixed_scheduler_gvas=np.array([1000]))
+        receiver = KVCacheStoreLayerRecvingThread.__new__(KVCacheStoreLayerRecvingThread)
+        database = SimpleNamespace(
+            group_block_len={0: [2, 2]},
+            group_kv_caches_base_addr={0: [10, 20]},
+            group_block_stride={0: [2, 2]},
+            group_layer_cache_entry_offsets={0: [0, 2]},
+        )
+        receiver.group_builders = [LayerBatchBuilder(database, 4, 1)]
+        receiver.final_layer_id = 1
+        receiver.load_disabled = threading.Event()
+        receiver.layer_load_finished_events = [threading.Event()]
+        receiver.external_slot_release_waiter = None
+        receiver.max_transfer_blocks = receiver.max_transfer_bytes = 0
+        with (
+            patch.object(receiver, "_wait_for_reuse_saves", return_value=True),
+            patch.object(receiver, "_stagger_h2d_submit"),
+            patch.object(receiver, "_batch_copy_with_limits", return_value=0) as copy,
+        ):
+            self.assertTrue(receiver._copy_gva_layers(data))
+        leased, local = copy.call_args_list
+        self.assertEqual(leased.args[0].tolist(), [1000, 1002])
+        self.assertEqual(leased.kwargs["scheduler_gva_copy_deadline"], 45.0)
+        self.assertEqual(local.args[0].tolist(), [2000, 2002])
+        self.assertNotIn("scheduler_gva_copy_deadline", local.kwargs)
+
+    def test_scheduler_read_lease_falls_back_for_missing_or_short_allocations(self):
+        for size, local in ((0, True), (8, True), (64, False)):
+            with self.subTest(size=size):
+                worker = self._make_gva_worker()
+                request = self._make_gva_request(load_spec=LoadSpec(0, 16, True))
+                key = worker._make_layerwise_full_key(0, "h0")
+                worker._scheduler_gva_read_lease = SchedulerGvaReadLease(
+                    0, {key: (401, size)} if size else {}, time.monotonic() + 30
+                )
+                resident = SimpleNamespace(size=lambda: 64, gva_list=lambda: [301])
+                worker.m_store.batch_get_key_info.return_value = [resident]
+                worker.m_store.batch_add_lease.return_value = [0]
+
+                worker._data_plane._prepare_load_gvas([request])
+
+                self.assertEqual(request.load_block_gvas_by_group_np[0].tolist(), [301 if local else 401])
+                if local:
+                    worker.m_store.batch_add_lease.assert_called_once()
+                    self.assertIsNone(worker._scheduler_gva_copy_deadline)
+                else:
+                    worker.m_store.batch_get_key_info.assert_not_called()
+                    worker.m_store.batch_add_lease.assert_not_called()
+                    self.assertEqual(
+                        worker._scheduler_gva_copy_deadline, worker._scheduler_gva_read_lease.copy_deadline
+                    )
+                    meta = AscendConnectorMetadata(set())
+                    meta.scheduler_gva_read_lease = worker._scheduler_gva_read_lease
+                    worker.kv_recv_thread = MagicMock()
+                    with patch.object(worker, "_drain_attention_transfers") as drain:
+                        worker.get_finished(set(), meta)
+                        drain.assert_called_once_with(full=True)
+                    self.assertEqual(worker.build_connector_worker_meta().completed_events, {0: 1})
+                    self.assertIsNone(worker.build_connector_worker_meta())
+                    worker.m_store.batch_remove_lease.assert_not_called()
 
     @staticmethod
     def _make_multi_block_gva_request(block_hashes):

@@ -1338,6 +1338,14 @@ class ReqMeta:
         )
 
 
+@dataclass(frozen=True)
+class SchedulerGvaReadLease:
+    event_id: int
+    # Public key -> (leased base GVA, allocation size in bytes).
+    allocations: dict[str, tuple[int, int]]
+    copy_deadline: float
+
+
 class AscendConnectorMetadata(KVConnectorMetadata):
     def __init__(
         self,
@@ -1350,6 +1358,7 @@ class AscendConnectorMetadata(KVConnectorMetadata):
         self.preempted_req_ids = preempted_req_ids
         self.loading_req_ids = loading_req_ids or set()
         self.cancelled_load_req_ids = cancelled_load_req_ids if cancelled_load_req_ids is not None else set()
+        self.scheduler_gva_read_lease: SchedulerGvaReadLease | None = None
 
     def add_request(self, req_meta: ReqMeta) -> None:
         """Add a request to the metadata."""

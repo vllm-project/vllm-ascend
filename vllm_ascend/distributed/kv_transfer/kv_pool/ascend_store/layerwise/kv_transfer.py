@@ -1081,9 +1081,14 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
 
         # Build req_meta for all tasks first; if all are None, early return.
         task_metas: list[tuple[LayerTransferTask, LayerBatchReqMeta]] = []
+        copy_masks = []
         for task in transfer_tasks:
             shared = task.shared_block_data
             builder = self.group_builders[task.group_id] if self.group_builders else self.layer_batch_builder
+            if shared is None and data.mixed_scheduler_gvas is not None:
+                shared = builder.build_shared(task, is_save=False)
+                if shared is None:
+                    continue
             if shared is not None:
                 built_meta = builder.build_addrs(shared, task.layer_idx_in_group)
                 if not isinstance(built_meta, LayerBatchReqMeta):
@@ -1096,6 +1101,14 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
                 req_meta = candidate_meta
             if req_meta is not None:
                 task_metas.append((task, req_meta))
+                if data.mixed_scheduler_gvas is not None:
+                    assert shared is not None and shared.block_gvas_arr is not None
+                    if shared.scheduler_lease_mask is None:
+                        shared.scheduler_lease_mask = np.isin(shared.block_gvas_arr, data.mixed_scheduler_gvas)
+                    segments = (
+                        len(req_meta.gvas_array) // len(shared.block_gvas_arr) if len(shared.block_gvas_arr) else 0
+                    )
+                    copy_masks.append(np.repeat(shared.scheduler_lease_mask, segments))
 
         if not task_metas:
             if self.external_slot_release_waiter is not None:
@@ -1128,14 +1141,26 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         size_array = np.concatenate(all_sizes) if len(all_sizes) > 1 else all_sizes[0]
         if self.external_slot_release_waiter is not None:
             self.external_slot_release_waiter(layer_id)
-        res = self._batch_copy_with_limits(
-            gvas_array,
-            addr_array,
-            size_array,
-            1,
-            self.max_transfer_blocks,
-            self.max_transfer_bytes,
-        )
+
+        def copy_batch(gvas, addrs, sizes, deadline):
+            options = {"scheduler_gva_copy_deadline": deadline} if deadline is not None else {}
+            return self._batch_copy_with_limits(
+                gvas, addrs, sizes, 1, self.max_transfer_blocks, self.max_transfer_bytes, **options
+            )
+
+        if copy_masks:
+            scheduler_owned = np.concatenate(copy_masks)
+            res = copy_batch(
+                gvas_array[scheduler_owned],
+                addr_array[scheduler_owned],
+                size_array[scheduler_owned],
+                data.scheduler_gva_copy_deadline,
+            )
+            if res == 0:
+                worker_owned = ~scheduler_owned
+                res = copy_batch(gvas_array[worker_owned], addr_array[worker_owned], size_array[worker_owned], None)
+        else:
+            res = copy_batch(gvas_array, addr_array, size_array, data.scheduler_gva_copy_deadline)
         if layer_id <= 2 or res != 0:
             logger.debug(
                 "load_thread: layer=%d groups=%d blocks=%d res=%d",
