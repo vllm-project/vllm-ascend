@@ -5,7 +5,6 @@
 import queue
 import threading
 import time
-from collections.abc import Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import wait as wait_futures
 from dataclasses import dataclass, field
@@ -171,9 +170,11 @@ class MooncakeDecodeListenerThread(threading.Thread):
 
 @dataclass(frozen=True)
 class LayerTransferRequest:
+    """Block IDs and token progress for one layer/destination WRITE."""
+
     request_id: str
-    local_block_ids: tuple[int, ...]
-    remote_block_ids: tuple[int, ...]
+    local_block_ids: np.ndarray
+    remote_block_ids: np.ndarray
     start_token: int
     end_token: int
 
@@ -543,6 +544,66 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         start, end = max(local_start, remote_start), min(local_start + local_heads, remote_start + remote_heads)
         return (start - local_start, start - remote_start, end - start) if start < end else None
 
+    def map_push_blocks(
+        self,
+        local_blocks: tuple[int, ...],
+        remote_blocks: tuple[int, ...],
+        first: int,
+        last: int,
+        local_scale: int,
+        remote_scale: int,
+        local_dcp: tuple[int, int, int],
+        remote_dcp: tuple[int, int, int],
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Map a kernel-block interval; DCP interleaves are in kernel blocks.
+
+        The caller aligns the tables, checks kernel-block/interleave alignment,
+        and rounds the ready token range.
+        """
+        if local_dcp[0] == remote_dcp[0] == local_scale == remote_scale == 1:
+            # Slice before converting: a short tail must not copy a long prefix.
+            if first < 0 or last > min(len(local_blocks), len(remote_blocks)):
+                raise ValueError("Push block tables do not cover the ready token range")
+            local = np.asarray(local_blocks[first:last], dtype=np.uint64)
+            remote = np.asarray(remote_blocks[first:last], dtype=np.uint64)
+            local_inner = remote_inner = 0
+        else:
+            index = np.arange(first, last, dtype=np.int64)
+            indices = []
+            owned = np.ones(index.size, dtype=bool)
+            for size, rank, interleave in (local_dcp, remote_dcp):
+                if size == 1:
+                    indices.append(index)
+                else:
+                    stripe, offset = np.divmod(index, interleave)
+                    owned &= stripe % size == rank
+                    indices.append(stripe // size * interleave + offset)
+            selected = []
+            for kernel_index, blocks, scale in zip(
+                indices,
+                (local_blocks, remote_blocks),
+                (local_scale, remote_scale),
+                strict=True,
+            ):
+                page, inner = np.divmod(kernel_index[owned], scale)
+                if page.size:
+                    lo, hi = int(page[0]), int(page[-1])
+                    if lo < 0 or hi >= len(blocks):
+                        raise ValueError("Push block tables do not cover the ready token range")
+                    table = np.asarray(blocks[lo : hi + 1], dtype=np.uint64)
+                    selected.append((table[page - lo], inner.astype(np.uint64)))
+                else:
+                    selected.append((np.empty(0, dtype=np.uint64), np.empty(0, dtype=np.uint64)))
+            (local, local_inner), (remote, remote_inner) = selected
+        if np.any(local == 0) or np.any(remote == 0):
+            raise ValueError("Required Push block is not resident")
+        if local_scale != 1:
+            local = local * np.uint64(local_scale) + local_inner
+        if remote_scale != 1:
+            remote = remote * np.uint64(remote_scale) + remote_inner
+        local.flags.writeable = remote.flags.writeable = False
+        return local, remote
+
     def _build_layer_transfer_request(
         self, request_id: str, state: SendReqInfo, destination: RemoteReqInfo, layer_name: str
     ) -> tuple[LayerTransferRequest, Any] | None:
@@ -570,8 +631,8 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             return None
         local_blocks = meta.local_block_ids[self.transfer_metadata.group_indices[local_index]]
         remote_blocks = params["block_ids"][pp.group_indices[remote_index]]
-        local_ids: Sequence[int]
-        remote_ids: Sequence[int]
+        local_ids: list[int] | np.ndarray
+        remote_ids: list[int] | np.ndarray
         if isinstance(spec, MambaSpec):
             local_ids = [local_blocks[-1]]
             remote_ids = [remote_blocks[-1]]
@@ -584,8 +645,9 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             remote_scale = pp.block_size_scales[remote_index][0]
             if local_scale != remote_scale:
                 raise ValueError("Circular Push requires equal P/D physical block counts")
-            local_ids = [local_blocks[0] * local_scale + i for i in range(local_scale)]
-            remote_ids = [remote_blocks[0] * remote_scale + i for i in range(remote_scale)]
+            offsets = np.arange(local_scale, dtype=np.uint64)
+            local_ids = np.uint64(local_blocks[0] * local_scale) + offsets
+            remote_ids = np.uint64(remote_blocks[0] * remote_scale) + offsets
         elif isinstance(spec, SlidingWindowSpec):
             page_size = self.transfer_metadata.layer_block_sizes[local_index]
             if page_size != pp.layer_block_sizes[remote_index]:
@@ -599,13 +661,15 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             remote_end = params["num_computed_tokens"] + params["num_external_tokens"]
             remote_origin = max(0, cdiv(remote_end, page_size) - len(remote_blocks))
             first = max(local_origin, remote_origin, max(start, remote_end - spec.num_retained_tokens) // page_size)
-            local_ids = local_blocks[first - local_origin :]
-            remote_ids = remote_blocks[first - remote_origin :]
-            count = min(len(local_ids), len(remote_ids))
-            local_ids, remote_ids = local_ids[:count], remote_ids[:count]
+            count = min(len(local_blocks) + local_origin, len(remote_blocks) + remote_origin) - first
+            local_ids = np.asarray(local_blocks[first - local_origin : first - local_origin + count], dtype=np.uint64)
+            remote_ids = np.asarray(
+                remote_blocks[first - remote_origin : first - remote_origin + count], dtype=np.uint64
+            )
             if local_scale > 1:
-                local_ids = [block * local_scale + offset for block in local_ids for offset in range(local_scale)]
-                remote_ids = [block * remote_scale + offset for block in remote_ids for offset in range(remote_scale)]
+                offsets = np.arange(local_scale, dtype=np.uint64)
+                local_ids = (local_ids[:, None] * np.uint64(local_scale) + offsets).reshape(-1)
+                remote_ids = (remote_ids[:, None] * np.uint64(remote_scale) + offsets).reshape(-1)
         else:
             local_scale = self.transfer_metadata.block_size_scales[local_index][0]
             remote_scale = pp.block_size_scales[remote_index][0]
@@ -632,34 +696,25 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             if end <= start:
                 return None
             first, last = start // block_size, (end + block_size - 1) // block_size
-            local_ids, remote_ids = [], []
-            for index in range(first, last):
-                local_kernel_index = remote_kernel_index = index
-                # Intersect both peers' ownership within this layer's ready
-                # range. Their interleaves and logical page sizes may differ.
-                if local_dcp_size > 1:
-                    stripe, offset = divmod(index * block_size, local_interleave)
-                    if stripe % local_dcp_size != local_dcp_rank:
-                        continue
-                    local_kernel_index = (stripe // local_dcp_size * local_interleave + offset) // block_size
-                if remote_dcp_size > 1:
-                    stripe, offset = divmod(index * block_size, remote_interleave)
-                    if stripe % remote_dcp_size != remote_dcp_rank:
-                        continue
-                    remote_kernel_index = (stripe // remote_dcp_size * remote_interleave + offset) // block_size
-                if local_kernel_index // local_scale >= len(local_blocks) or remote_kernel_index // remote_scale >= len(
-                    remote_blocks
-                ):
-                    raise ValueError("Push block tables do not cover the ready token range")
-                local_block = local_blocks[local_kernel_index // local_scale]
-                remote_block = remote_blocks[remote_kernel_index // remote_scale]
-                if local_block == 0 or remote_block == 0:
-                    raise ValueError("Required Push block is not resident")
-                local_ids.append(local_block * local_scale + local_kernel_index % local_scale)
-                remote_ids.append(remote_block * remote_scale + remote_kernel_index % remote_scale)
+            local_dcp = (local_dcp_size, local_dcp_rank, local_interleave // block_size)
+            remote_dcp = (remote_dcp_size, remote_dcp_rank, remote_interleave // block_size)
+            local_ids, remote_ids = self.map_push_blocks(
+                local_blocks,
+                remote_blocks,
+                first,
+                last,
+                local_scale,
+                remote_scale,
+                local_dcp,
+                remote_dcp,
+            )
         # An empty DCP stripe still advances this destination's processed range.
         # Keep its event/future so completion follows the same WRITE ordering.
-        return LayerTransferRequest(request_id, tuple(local_ids), tuple(remote_ids), start, end), event
+        local_ids = np.asarray(local_ids, dtype=np.uint64)
+        remote_ids = np.asarray(remote_ids, dtype=np.uint64)
+        local_ids.flags.writeable = remote_ids.flags.writeable = False
+        request = LayerTransferRequest(request_id, local_ids, remote_ids, start, end)
+        return request, event
 
     def _build_attention_transfer_arrays(
         self,
@@ -733,7 +788,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                     remote.tp_size,
                     {
                         (local_index, remote_index): [
-                            (req.request_id, list(req.local_block_ids), list(req.remote_block_ids))
+                            (req.request_id, req.local_block_ids.tolist(), req.remote_block_ids.tolist())
                             for req in batch.requests
                         ]
                     },
@@ -742,17 +797,59 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                     dst_list,
                     length_list,
                 )
-                src_addrs = as_uint64_transfer_array(src_list)
-                dst_addrs = as_uint64_transfer_array(dst_list)
-                lengths = as_uint64_transfer_array(length_list)
+                src = np.asarray(src_list, dtype=np.uint64)
+                dst = np.asarray(dst_list, dtype=np.uint64)
+                lengths = np.asarray(length_list, dtype=np.uint64)
             else:
-                src_addrs, dst_addrs, lengths = self._build_attention_transfer_arrays(
-                    batch, local_index, remote_index, pp, worker, spec
+                src_parts, dst_parts, length_parts = [], [], []
+                partition = self._get_transfer_partition(batch.layer_name, remote, batch.remote_rank)
+                assert partition is not None
+                local_offset, remote_offset, heads = partition
+                whole = isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec)) or is_circular_kv_cache_spec(spec)
+                local = self.transfer_metadata
+                for req in batch.requests:
+                    if len(req.local_block_ids) != len(req.remote_block_ids):
+                        raise ValueError("P/D block counts differ")
+                for cache_index, (local_addr, remote_addr) in enumerate(
+                    zip(local.kv_caches_base_addr[local_index], worker.kv_caches_base_addr[remote_index], strict=True)
+                ):
+                    local_len = local.block_lens[local_index][cache_index]
+                    remote_len = pp.block_lens[remote_index][cache_index]
+                    if not whole:
+                        local_len //= local.block_shapes[local_index][cache_index][0]
+                        remote_len //= pp.block_shapes[remote_index][cache_index][0]
+                    if local_len != remote_len:
+                        raise ValueError("P/D cache slice lengths differ")
+                    src_base = local_addr + local_offset * local_len
+                    dst_base = remote_addr + remote_offset * remote_len
+                    local_stride = local.block_strides[local_index][cache_index]
+                    remote_stride = pp.block_strides[remote_index][cache_index]
+                    length = local_len * heads
+                    for req in batch.requests:
+                        if req.local_block_ids.size:
+                            local_ids, remote_ids = req.local_block_ids, req.remote_block_ids
+                            counts = None
+                            # Coalesce only full, unpadded blocks contiguous on both peers.
+                            if local_ids.size > 1 and local_stride == remote_stride == length:
+                                breaks = np.flatnonzero((np.diff(local_ids) != 1) | (np.diff(remote_ids) != 1)) + 1
+                                starts = np.concatenate(([0], breaks))
+                                counts = np.diff(np.concatenate((starts, [local_ids.size])))
+                                local_ids, remote_ids = local_ids[starts], remote_ids[starts]
+                            src_parts.append(local_ids * np.uint64(local_stride) + np.uint64(src_base))
+                            dst_parts.append(remote_ids * np.uint64(remote_stride) + np.uint64(dst_base))
+                            length_parts.append(
+                                np.full(local_ids.size, length, dtype=np.uint64)
+                                if counts is None
+                                else counts.astype(np.uint64) * length
+                            )
+                src, dst, lengths = (
+                    parts[0] if len(parts) == 1 else np.concatenate(parts) if parts else np.empty(0, dtype=np.uint64)
+                    for parts in (src_parts, dst_parts, length_parts)
                 )
             batch.event.synchronize()
-            if src_addrs.size:
+            if src.size:
                 session = f"{worker.local_ip}:{worker.te_rpc_port}"
-                ret = batch_transfer_sync_write(self.engine, session, src_addrs, dst_addrs, lengths)
+                ret = batch_transfer_sync_write(self.engine, session, src, dst, lengths)
                 if ret < 0:
                     return f"Mooncake WRITE failed: session={session}, ret={ret}"
         except Exception as exc:

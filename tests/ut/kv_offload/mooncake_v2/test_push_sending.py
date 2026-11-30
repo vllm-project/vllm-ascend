@@ -792,12 +792,12 @@ def test_layer_batch_groups_valid_requests_and_isolates_invalid_blocks(worker, i
     worker.start_load_kv(meta)
     worker.wait_for_save()
     assert worker.engine.batch_transfer_sync_write.call_count == 1
-    expected_src = [1032, 1064] if invalid_second else [1032, 1064, 1096, 1128]
-    expected_dst = [10320, 10352] if invalid_second else [10320, 10352, 10384, 10416]
+    expected_src = [1032] if invalid_second else [1032, 1096]
+    expected_dst = [10320] if invalid_second else [10320, 10384]
     assert worker.engine.batch_transfer_sync_write.call_args.args[1:] == (
         expected_src,
         expected_dst,
-        [32] * len(expected_src),
+        [64] * len(expected_src),
     )
     outcomes = {call.args[0]["request_id"]: call.args[1] for call in worker._send_done.call_args_list}
     assert outcomes == {
@@ -892,8 +892,8 @@ def test_layer_hook_sends_all_caches_across_groups(worker, monkeypatch):
         for call in worker.engine.batch_transfer_sync_write.call_args_list
     }
     assert transfers == {
-        (1032, 1064): ([10320, 10352], [32, 32]),
-        (2096, 2128): ([20640, 20672], [32, 32]),
+        (1032,): ([10320], [64]),
+        (2096,): ([20640], [64]),
     }
     # Another hook for the same physical layer must not send the caches twice.
     worker.save_kv_layer(indexer)
@@ -1247,8 +1247,10 @@ def test_busy_engine_does_not_block_another_engine(worker, monkeypatch):
         worker.save_kv_layer(middle)
         for future in worker._sending_futures["other"]:
             future.result(timeout=3)
-        assert any(call.args[1] == [2224, 2256] for call in worker.engine.batch_transfer_sync_write.call_args_list)
-        assert not any(call.args[1] == [2096, 2128] for call in worker.engine.batch_transfer_sync_write.call_args_list)
+        assert any(
+            call.args[1:] == ([2224], [20640], [64]) for call in worker.engine.batch_transfer_sync_write.call_args_list
+        )
+        assert not any(call.args[1] == [2096] for call in worker.engine.batch_transfer_sync_write.call_args_list)
     finally:
         release.set()
     worker.wait_for_save()
@@ -1283,14 +1285,19 @@ def test_layer_transfer_vector_addresses(mode):
     write = Mock(side_effect=lambda *args: event.synchronize.assert_called_once_with() or 0)
     worker.engine = SimpleNamespace(batch_transfer_sync_write=write)
     requests: tuple[push_worker.LayerTransferRequest, ...] = (
-        push_worker.LayerTransferRequest("a", (3, 1), (7, 4), 0, 8),
-        push_worker.LayerTransferRequest("b", (8,), (2,), 0, 4),
+        push_worker.LayerTransferRequest(
+            "a", np.array([3, 1], dtype=np.uint64), np.array([7, 4], dtype=np.uint64), 0, 8
+        ),
+        push_worker.LayerTransferRequest("b", np.array([8], dtype=np.uint64), np.array([2], dtype=np.uint64), 0, 4),
     )
     if mode == "empty":
         requests = ()
     elif mode == "mismatch":
         # Equal total counts must not hide mismatched per-request pairs.
-        requests = (replace(requests[0], remote_block_ids=(7,)), replace(requests[1], remote_block_ids=(4, 2)))
+        requests = (
+            replace(requests[0], remote_block_ids=np.array([7], dtype=np.uint64)),
+            replace(requests[1], remote_block_ids=np.array([4, 2], dtype=np.uint64)),
+        )
     batch = push_worker.LayerTransferBatch(name, (0, 0, 0), remote, requests, event)
     error = worker._execute_layer_transfer(batch)
     if mode == "mismatch":
@@ -1306,7 +1313,9 @@ def test_layer_transfer_vector_addresses(mode):
     src, dst, lengths = [], [], []
     for cache, size in enumerate((64, 128) if mode == "whole" else (16, 32)):
         for req in requests:
-            for local_block, remote_block in zip(req.local_block_ids, req.remote_block_ids, strict=True):
+            for local_block, remote_block in zip(
+                req.local_block_ids.tolist(), req.remote_block_ids.tolist(), strict=True
+            ):
                 src.append(2**63 + 1000 * (cache + 1) + local_block * (128, 256)[cache] + offsets[0] * size)
                 dst.append(2**63 + 1000 * (cache + 3) + remote_block * (96, 192)[cache] + offsets[1] * size)
                 lengths.append(size)
@@ -1491,6 +1500,136 @@ def test_mamba_layer_transfer_uses_write_arrays(worker, monkeypatch):
     np.testing.assert_array_equal(dst, [0xFF00000000010000 + 36, 0xFF00000000020000 + 12])
     np.testing.assert_array_equal(lengths, [12, 4])
 @pytest.mark.parametrize(
+    "p_scale,d_scale,p_dcp,d_dcp,p_interleave,d_interleave",
+    [
+        (1, 1, 1, 1, 1, 1),
+        (2, 4, 1, 1, 1, 1),
+        (4, 2, 2, 4, 2, 1),
+        (2, 4, 4, 2, 1, 2),
+        (4, 4, 4, 4, 2, 4),
+    ],
+)
+def test_push_block_mapping_matches_scalar(worker, p_scale, d_scale, p_dcp, d_dcp, p_interleave, d_interleave):
+    # Unequal scales/interleaves, prefix offsets, and empty ownership.
+    p_blocks = tuple(range(101, 165))
+    d_blocks = tuple(range(501, 565))
+    for p_rank in range(p_dcp):
+        for d_rank in range(d_dcp):
+            for first, last in ((0, 1), (3, 19), (17, 63)):
+                expected = [[], []]
+                for index in range(first, last):
+                    pair = []
+                    for size, rank, interleave, scale, blocks in (
+                        (p_dcp, p_rank, p_interleave, p_scale, p_blocks),
+                        (d_dcp, d_rank, d_interleave, d_scale, d_blocks),
+                    ):
+                        stripe, offset = divmod(index, interleave)
+                        if stripe % size != rank:
+                            break
+                        kernel = stripe // size * interleave + offset
+                        page, inner = divmod(kernel, scale)
+                        pair.append(blocks[page] * scale + inner)
+                    if len(pair) == 2:
+                        expected[0].append(pair[0])
+                        expected[1].append(pair[1])
+                actual = worker.map_push_blocks(
+                    p_blocks,
+                    d_blocks,
+                    first,
+                    last,
+                    p_scale,
+                    d_scale,
+                    (p_dcp, p_rank, p_interleave),
+                    (d_dcp, d_rank, d_interleave),
+                )
+                assert actual[0].tolist() == expected[0]
+                assert actual[1].tolist() == expected[1]
+                assert not actual[0].flags.writeable
+
+
+def test_push_block_mapping_rejects_missing_blocks(worker):
+    with pytest.raises(ValueError, match="not resident"):
+        worker.map_push_blocks((0,), (42,), 0, 1, 1, 1, (1, 0, 1), (1, 0, 1))
+    with pytest.raises(ValueError, match="do not cover"):
+        worker.map_push_blocks((12,), (42,), -1, 1, 1, 1, (1, 0, 1), (1, 0, 1))
+
+
+@pytest.mark.parametrize(
+    "local_stride,remote_stride,length,expected",
+    [
+        (64, 64, 64, [192, 64]),
+        (128, 64, 64, [64] * 4),
+        (64, 96, 64, [64] * 4),
+        (64, 64, 32, [32] * 4),
+    ],
+)
+def test_push_byte_ranges_preserve_padding(worker, local_stride, remote_stride, length, expected):
+    remote = remote_metadata(heads=2)
+    pp = remote.metadata_by_pp_rank[0]
+    worker.transfer_metadata.block_strides[:] = [[local_stride]]
+    pp.block_strides[:] = [[remote_stride]]
+    worker.transfer_metadata.block_lens[:] = pp.block_lens[:] = [[length]]
+    request = push_worker.LayerTransferRequest(
+        "request", np.array([3, 4, 5, 9], dtype=np.uint64), np.array([7, 8, 9, 12], dtype=np.uint64), 0, 16
+    )
+    event = Event()
+    event.record()
+    batch = push_worker.LayerTransferBatch("model.layers.0.attn", (0, 0, 0), remote, (request,), event)
+    assert worker._execute_layer_transfer(batch) is None
+    src, dst, lengths = worker.engine.batch_transfer_sync_write.call_args.args[1:]
+    indices = [0, 3] if len(expected) == 2 else [0, 1, 2, 3]
+    assert src == [1000 + int(request.local_block_ids[i]) * local_stride for i in indices]
+    assert dst == [10000 + int(request.remote_block_ids[i]) * remote_stride for i in indices]
+    assert lengths == expected
+
+
+@pytest.mark.parametrize("worker", ["multi_cache"], indirect=True)
+def test_push_block_mapping_tracks_layer_progress_and_metadata(worker, monkeypatch):
+    remote = multi_cache_remote(worker)
+    monkeypatch.setattr(worker, "_get_remote_metadata", lambda _: remote)
+    monkeypatch.setattr(worker, "_process_sending_requests", Mock())
+    target = destination_message()
+    target["block_ids"] = [[20, 21], [10, 11]]
+    meta = source_meta(scheduled=8, target=target)
+    meta.push_send_requests["p-request"] = replace(
+        meta.push_send_requests["p-request"], local_block_ids=((1, 2), (3, 4))
+    )
+    worker.start_load_kv(meta)
+    state = worker._reqs_send_state["d-request"]
+    dest = state.destinations[(0, 0, 0)]
+    dest.metadata_future.result(timeout=3)
+    names = worker.transfer_metadata.layer_names
+    event = Event()
+    event.record()
+    state.available_layers = {name: (8, event) for name in names}
+    first = worker._build_layer_transfer_request("d-request", state, dest, names[0])[0]
+    other_event = Event()
+    state.available_layers[names[2]] = (8, other_event)
+    last, last_event = worker._build_layer_transfer_request("d-request", state, dest, names[2])
+    assert first is not last
+    np.testing.assert_array_equal(first.local_block_ids, last.local_block_ids)
+    np.testing.assert_array_equal(first.remote_block_ids, last.remote_block_ids)
+    assert last_event is other_event
+    other_group = worker._build_layer_transfer_request("d-request", state, dest, names[1])[0]
+    assert other_group.local_block_ids.tolist() == [3, 4]
+    assert other_group.remote_block_ids.tolist() == [20, 21]
+    # Token progress belongs to each layer even when its block IDs are equal.
+    dest.sent_tokens[names[2]] = 1
+    partial = worker._build_layer_transfer_request("d-request", state, dest, names[2])[0]
+    assert partial is not first
+    assert (first.start_token, partial.start_token) == (0, 1)
+    assert partial.local_block_ids.tolist() == first.local_block_ids.tolist()
+    dest.sent_tokens.clear()
+    changed = replace(meta.push_send_requests["p-request"], local_block_ids=((5, 6), (3, 4)))
+    meta.push_send_requests["p-request"] = changed
+    worker.start_load_kv(meta)
+    next_step = worker._build_layer_transfer_request("d-request", state, dest, names[0])[0]
+    assert next_step is not first
+    assert first.local_block_ids.tolist() == [1, 2]
+    assert next_step.local_block_ids.tolist() == [5, 6]
+
+
+@pytest.mark.parametrize(
     "spec_type", [push_worker.SlidingWindowSpec, push_worker.SlidingWindowMLASpec, AscendSlidingWindowMLASpec]
 )
 @pytest.mark.parametrize("extra", [0, 15])
@@ -1521,6 +1660,15 @@ def test_swa_suffix_alignment_matches_full_tables(
     remote.metadata_by_pp_rank[0].layer_block_sizes[:] = [page_size]
     remote.metadata_by_pp_rank[0].block_size_scales[:] = [[scale]]
     remote.metadata_by_pp_rank[0].dcp_sharded[:] = [False]
+    shorter_layer = "model.layers.1.attn"
+    worker.kv_cache_specs.append(replace(spec, sliding_window=1, extra_retained_tokens=0))
+    worker.layer_name_to_spec_index[shorter_layer] = 1
+    worker._layer_indices[shorter_layer] = 1
+    for descriptor in (worker.transfer_metadata, remote.metadata_by_pp_rank[0]):
+        descriptor.layer_names.append(shorter_layer)
+        for field_name in ("group_indices", "layer_block_sizes", "block_size_scales", "dcp_sharded"):
+            values = getattr(descriptor, field_name)
+            values.append(values[0])
     future = Future()
     future.set_result(remote)
     p_full = tuple(101 + i * 7 for i in range((prompt + page_size - 1) // page_size))
@@ -1557,9 +1705,16 @@ def test_swa_suffix_alignment_matches_full_tables(
             future,
         )
         request, _ = worker._build_layer_transfer_request("d-request", state, destination, layer)
-        assert list(request.local_block_ids) == expected_local
-        assert list(request.remote_block_ids) == expected_remote
+        assert request.local_block_ids.tolist() == expected_local
+        assert request.remote_block_ids.tolist() == expected_remote
         assert (request.start_token, request.end_token) == (computed, remote_end)
+        assert not request.local_block_ids.flags.writeable
+
+    # Layers sharing a group still use their own SWA window.
+    state.available_layers[shorter_layer] = (prompt, event)
+    shorter = worker._build_layer_transfer_request("d-request", state, destination, shorter_layer)[0]
+    assert shorter is not request
+    assert len(shorter.local_block_ids) < len(request.local_block_ids)
 
     if isinstance(spec, push_worker.SlidingWindowMLASpec):
         # MLA transfers the complete latent page, independent of TP head slicing.
@@ -1568,9 +1723,9 @@ def test_swa_suffix_alignment_matches_full_tables(
         assert worker._execute_layer_transfer(batch) is None
         worker.engine.batch_transfer_sync_write.assert_called_once_with(
             "127.0.0.1:2",
-            [1000 + block * 32 for block in expected_local],
-            [10000 + block * 32 for block in expected_remote],
-            [32] * len(expected_local),
+            [1000 + block * 32 for block in expected_local[::scale]],
+            [10000 + block * 32 for block in expected_remote[::scale]],
+            [32 * scale] * (len(expected_local) // scale),
         )
 
 
