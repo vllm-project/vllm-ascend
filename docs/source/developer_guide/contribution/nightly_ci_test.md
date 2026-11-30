@@ -161,74 +161,24 @@ To add a new test case (no need to touch the workflow YAMLs):
 
 ## Available Test Names
 
-The test names you can pass to `/nightly` correspond to the `name` fields under
-the matching section in `.github/workflows/configs/nightly_config.yaml`. The
-tables below mirror the current contents of that file.
+The test matrix changes frequently, so this guide does not duplicate the full
+list of test names. Before posting a command, inspect
+[`nightly_config.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/configs/nightly_config.yaml)
+and use the `name` field from the appropriate platform section. For an unmerged
+PR, inspect the file on that PR branch because the command resolver reads the PR
+branch rather than `main`.
+
+- `/nightly <name>` resolves names under `a2`, `a3`, `310p`, and `a5`.
+- `/nightly <name> --a3-560t` resolves names under `a3-560t`.
+- Test names are case-sensitive and must match the configured `name` exactly.
 
 For A2 accuracy tests, use the group name to run all models in that group. To run
 one model, use `/nightly <group-name>/<model-name>` as the sole test selector;
 do not combine this form with other test names. `<model-name>` must exactly match
-an entry in that group's `model_list`.
+an entry in that group's `model_list`. Entries under `a2.accuracy.pr_only` run
+only when explicitly selected; `/nightly all` and scheduled runs skip them.
 
-### A2 workflow (`.github/workflows/schedule_nightly_test_a2.yaml`)
-
-**Single-node tests** (`a2.single_node.test_config`):
-
-| Test name | Description |
-|-----------|-------------|
-| `qwen3-30b-a3b-bf16-a2-performance` | Qwen3-30B-A3B BF16 performance test |
-| `qwen3-30b-a3b-w8a8-a2-performance` | Qwen3-30B-A3B W8A8 performance test |
-| `qwen3-vl-32b-instruct-w8a8` | Qwen3-VL-32B-Instruct W8A8 |
-| `qwen3-32b-int8` | Qwen3-32B INT8 |
-| `Qwen3.5-27B-w8a8-A2` | Qwen3.5-27B W8A8 |
-| `Qwen3.5-397B-A17B-w4a8-mtp` | Qwen3.5-397B-A17B W4A8 with MTP |
-| `gemma4` | Gemma 4 (`Gemma4.yaml`) |
-| `gemma4-31b-dense` | Gemma 4 31B Dense |
-| `Qwen3.8-27B-w8a8-A2` | Qwen3.8-27B W8A8 |
-
-**Multi-node tests** (`a2.multi_node.test_config`):
-
-| Test name | Description |
-|-----------|-------------|
-| `multi-node-qwen3-235b-dp` | Qwen3-235B-A22B, 2-node |
-
-**Accuracy tests** (`a2.accuracy.nightly` and `a2.accuracy.pr_only`):
-
-| Test name | Description | Scope |
-|-----------|-------------|-------|
-| `accuracy-group-1` | Qwen3-VL-8B-Instruct-W8A8, Qwen3-8B, Qwen2-Audio-7B-Instruct, Qwen3-8B-W8A8, Qwen3-VL-8B-Instruct, and Minitron-8B-Base | nightly |
-| `accuracy-group-3` | Qwen3-30B-A3B, Qwen3-VL-30B-A3B-Instruct, and Qwen3-30B-A3B-W8A8 | nightly |
-| `accuracy-group-4` | Qwen3-Next-80B-A3B-Instruct, Qwen3-Omni-30B-A3B-Instruct, and Mixtral-8x7B-Instruct-v0.1 | nightly |
-| `pr-accuracy-group-1` | gemma-3-4b-it, internlm3-8b-instruct, Qwen3-ASR-1.7B, InternVL3_5-8B-hf, and llava-onevision-qwen2-0.5b-ov-hf | pr_only |
-| `pr-accuracy-group-2` | Qwen2.5-Math-RM-72B and Hunyuan-A13B-Instruct | pr_only |
-
-The `pr-accuracy-group-*` entries run only when explicitly selected by name in a
-PR-triggered `/nightly` command. Both `/nightly all` and scheduled `all` runs skip
-them.
-
-### A3 workflow (`.github/workflows/schedule_nightly_test_a3.yaml`)
-
-**Multi-node tests** (`a3.multi_node.test_config`, 3- or 4-node):
-
-| Test name | Description |
-|-----------|-------------|
-| `GLM-5.3-W8A8C8-A3-ALL-COMBINED` | GLM-5.3 W8A8C8 combined test, 4-node |
-| `DeepSeek-V4-Pro-w4a8-prefix-cache-PD` | DeepSeek-V4-Pro W4A8 with prefix cache and PD, 4-node |
-| `QWEN3_235B_PD_3_5K_1_5k` | Qwen3-235B PD test (`QWEN3_235B_PD_3_5K_1_5k.yaml`), 3-node |
-| `MiniMax-M3_1-Flash-w4a8-PP-prefix-PD` | MiniMax-M3.1-Flash W4A8 with PP, prefix cache, and PD, 3-node |
-
-**Double-node tests** (`a3.double_node.test_config`, 2-node):
-
-| Test name | Description |
-|-----------|-------------|
-| `Kimi-K3-W4A8-E256-A3-PD-Accu-First100` | Kimi-K3 W4A8 E256 PD first-100 accuracy test, 2-node |
-| `Kimi-K3.1-Pro-W4A8-E256-A3-1P1D` | Kimi-K3.1-Pro W4A8 E256 1P1D test, 2-node |
-| `Kimi-K2.6-W4A8-64k-1k-TPOT50-PD` | Kimi-K2.6 W4A8 64k/1k TPOT50 PD test, 2-node |
-| `GLM-5.3-Flash-W8A8-130k-PD` | GLM-5.3-Flash W8A8 130k PD test, 2-node |
-| `multi-node-GLM-5.2-w8a8-A3` | GLM-5.2 W8A8, 2-node |
-| `DeepSeek-V4-flash-w8a8-PD-prefix` | DeepSeek-V4-Flash W8A8 PD prefix test, 2-node |
-| `DeepSeek-V4.1-Flash-w4a8-PD-MRV2` | DeepSeek-V4.1-Flash W4A8 PD MRV2 test, 2-node |
-| `DeepSeek-V4-flash-w8a8-PD-prefix-MRV2` | DeepSeek-V4-Flash W8A8 PD prefix MRV2 test, 2-node |
+### A3 multi-node scheduling
 
 !!! warning
 
@@ -241,88 +191,6 @@ Multi-node and double-node jobs use the `job_timeout` input of
 `_e2e_nightly_multi_node.yaml`, which defaults to 360 minutes (6h) for nightly
 runs. The test execution itself is bounded by `testcase_timeout`, which
 defaults to 120 minutes (2h).
-
-### A3-560T workflow (`.github/workflows/schedule_nightly_test_a3_560t.yaml`)
-
-**Single-node tests** (`a3-560t.single_node.test_config`):
-
-| Test name | Description |
-|-----------|-------------|
-| `singlecard-ops-a3` | Single-card operator pytest suite |
-| `Qwen3.8-27B-w8a8-A3` | Qwen3.8-27B W8A8 |
-| `MiniMax-M3-W8A8-A3-EAGLE3` | MiniMax-M3 W8A8 with EAGLE3 |
-| `qwen_3_6_27b_w8a8_A3` | Qwen3.6-27B W8A8 |
-| `DeepSeek-V4-Flash-W8A8-A3` | DeepSeek-V4-Flash W8A8 |
-| `DeepSeek-V4-Flash-W8A8-A3-MRV2` | DeepSeek-V4-Flash W8A8 MRV2 |
-| `Qwen3.5-122B-A10B-W8A8-A3` | Qwen3.5-122B-A10B W8A8 |
-| `kimi-k2.6_max_model_len` | Kimi-K2.6 maximum-model-length test |
-| `Kimi-K2.6-w4a8-A3` | Kimi-K2.6 W4A8 |
-| `MiniMax-M3-BF16-A3` | MiniMax-M3 BF16 |
-| `Kimi-K2.6-W4A8-PCP-DCP` | Kimi-K2.6 W4A8 with PCP and DCP |
-| `glm-5.2-W4A8C8-DSpark-PCP` | GLM-5.2 W4A8C8 with DSpark and PCP |
-| `DeepSeek-V4.1-Flash-W8A8-DSpark-PCP` | DeepSeek-V4.1-Flash W8A8 with DSpark and PCP |
-| `Qwen3.5-397B-A17B-w8a8-mtp` | Qwen3.5-397B-A17B W8A8 with MTP |
-| `Qwen3-235B-A22B-W8A8_piecewise_fullgraph_A3` | Qwen3-235B-A22B W8A8 piecewise/full-graph test |
-| `acceptance_rate_deepseekv4-flash-w8a8-mtp` | DeepSeek-V4-Flash W8A8 with MTP acceptance-rate test |
-| `glm-5.2-w4a8c8-sfa-dcp` | GLM-5.2 W4A8C8 with SFA and DCP |
-| `glm-5.2-w4a8-dspark-v2` | GLM-5.2 W4A8 DSpark V2 |
-| `glm-5.2-w4a8-mtp-v2` | GLM-5.2 W4A8 MTP V2 |
-| `DeepSeek-V4-Flash-w8a8-sleep-wakeup` | DeepSeek-V4-Flash W8A8 sleep/wake-up test |
-
-**Multi-card tests** (`a3-560t.multi_card.test_config`):
-
-| Test name | Description |
-|-----------|-------------|
-| `structured_output_qwen3` | Qwen3 structured-output pytest suite |
-| `test_qwen3_grid_exceed_65536` | Qwen3 grid-size-above-65536 pytest |
-| `qwen3-30b-acc` | Qwen3-30B accuracy pytest |
-| `Qwen3.5-27B-w8a8-A3` | Qwen3.5-27B W8A8 |
-| `qwen3-30b-a3b-w8a8` | Qwen3-30B-A3B W8A8 |
-| `Qwen3-30B-A3B-W4A8-llm-compressor` | Qwen3-30B-A3B W4A8 via llm-compressor |
-| `qwen3-32b-int8-prefix-cache` | Qwen3-32B INT8 with prefix cache |
-| `qwen3-32b-int8` | Qwen3-32B INT8 |
-| `Qwen3-30B-QuaRot` | Qwen3-30B QuaRot with Eagle3 |
-| `Qwen3-32B-QuaRot` | Qwen3-32B QuaRot with Eagle3 |
-| `Qwen3-30B-A3B-VWN-eagle3-PCP` | Qwen3-30B-A3B with VWN-Eagle3 and PCP |
-| `Qwen3.8-27B-w8a8-PP2-TP2` | Qwen3.8-27B W8A8 with PP2 and TP2 |
-
-### 310P workflow (`.github/workflows/schedule_nightly_test_310p.yaml`)
-
-**Single-node tests** (`310p.single_node.test_config`):
-
-| Test name | Description |
-|-----------|-------------|
-| `Qwen3-8B-w8a8sc-310p` | Qwen3-8B W8A8SC on 310P |
-| `Qwen3-14B-w8a8sc-310p` | Qwen3-14B W8A8SC on 310P |
-| `Qwen3-32B-w8a8sc-310p` | Qwen3-32B W8A8SC on 310P |
-| `Qwen3.6-27B-W8A8` | Qwen3.6-27B W8A8 on 310P |
-| `Qwen3.6-35B-A3B-w8a8` | Qwen3.6-35B-A3B W8A8 on 310P |
-| `Qwen3.6-35B-A3B-w8a8-310p-MTP` | Qwen3.6-35B-A3B W8A8 with MTP on 310P |
-| `Qwen3VL-8B-310p` | Qwen3-VL-8B on 310P |
-
-### A5 workflow (`.github/workflows/schedule_nightly_test_a5.yaml`)
-
-**Single-node tests** (`a5.single_node.test_config`):
-
-| Test name | Description |
-|-----------|-------------|
-| `Kimi-K3-W4A8-E256-A5-GSM8K-First100` | Kimi-K3 W4A8 E256 GSM8K first-100 test |
-| `qwen3.6-27B-w8a8c8-A5` | Qwen3.6-27B W8A8C8 |
-| `qwen3.6-35B-W4A8-A5` | Qwen3.6-35B W4A8 |
-| `singlecard-ops-a5` | A5 single-card operator pytest suite |
-| `Qwen3_32b_w8a8_A5` | Qwen3-32B W8A8 |
-| `GLM5_1_W4A4_A5` | GLM-5.1 W4A4 |
-| `glm-5.2-w4a4c8-dspark-gqa-a5-v2` | GLM-5.2 W4A4C8 DSpark GQA V2 |
-| `glm-5.3-w4a4c8-mtp-a5` | GLM-5.3 W4A4C8 with MTP |
-| `Qwen3_6_27b_A5` | Qwen3.6-27B (`Qwen3_6_27b_A5.yaml`) |
-| `Qwen3_6_27B_W8A8_A5` | Qwen3.6-27B W8A8 |
-| `Qwen3_5_35B_A3B_FP8_A5` | Qwen3.5-35B-A3B FP8 |
-| `DeepSeek_V4_Flash_A5` | DeepSeek-V4-Flash |
-| `DeepSeek_V41_Flash_FP8_A5_Mixed` | DeepSeek-V4.1-Flash FP8 mixed test |
-| `Gemma4_26B_A4B_W4A4_A5` | Gemma 4 26B-A4B W4A4 |
-| `Gemma4_31B_W4A4_A5` | Gemma 4 31B W4A4 |
-| `DeepSeek_V4_Flash_K15_dspark_A5` | DeepSeek-V4-Flash K15 DSpark |
-| `Step3_7_Flash_W8A8_A5` | Step-3.7-Flash W8A8 |
 
 ## Examples
 
@@ -341,19 +209,19 @@ Run all A3-560T nightly tests:
 Run one A2 test:
 
 ```text
-/nightly qwen3-32b-int8
+/nightly qwen3-vl-32b-instruct-w8a8
 ```
 
 Run two specific tests at once (one each on A2 and A3):
 
 ```text
-/nightly qwen3-32b-int8 multi-node-GLM-5.2-w8a8-A3
+/nightly qwen3-vl-32b-instruct-w8a8 multi-node-GLM-5.2-w8a8-A3
 ```
 
-Run the MLA, GQA and SFA context-parallel tests on A3-560T:
+Run three context-parallel tests on A3-560T:
 
 ```text
-/nightly Kimi-K2.6-W4A8-PCP-DCP Qwen3-30B-A3B-VWN-eagle3-PCP glm-5.2-W4A8C8-DSpark-PCP --a3-560t
+/nightly Kimi-K2.6-W4A8-PCP-DCP glm-5.2-W4A8C8-DSpark-PCP DeepSeek-V4.1-Flash-W8A8-DSpark-PCP --a3-560t
 ```
 
 Run a single accuracy group (with all of its models):
@@ -758,7 +626,7 @@ The workflow will:
 **Only some tests ran, not the ones I expected.**
 
 - Test names are case-sensitive and must match the `name` field in
-  `.github/workflows/configs/nightly_config.yaml` exactly (see the tables above).
+  `.github/workflows/configs/nightly_config.yaml` exactly.
 - For a PR-triggered run, the matrix is loaded from your PR's
    `nightly_config.yaml`, not main. If a name isn't in your PR's file, it won't
   be recognized and the dispatch will be skipped.
