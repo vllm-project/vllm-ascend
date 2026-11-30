@@ -89,7 +89,7 @@ def _fused_local_tree_attn_merge_kernel(
     offs_d = tl.arange(0, HEAD_DIM)
     valid_q = offs_q < qlen
     q_mask_2d = valid_q[:, None]
-    tok_offs = bos + offs_q
+    tok_offs = tl.where(valid_q, bos + offs_q, bos)
 
     # Load K_new, V_new, and tree mask once and reuse across all GQA_GROUP query heads.
     k_blk = tl.load(
@@ -186,7 +186,7 @@ def fused_tree_attn_merge(
         raise ValueError("lse_prefix must contain T * H elements")
 
     batch = query_start_loc.numel() - 1
-    lse_2d = lse_prefix.view(tokens, num_heads)
+    lse_2d = lse_prefix.reshape(tokens, num_heads)
     mask_i8 = tree_mask.to(torch.int8) if tree_mask.dtype == torch.bool else tree_mask
     if out is None:
         out = torch.empty_like(q)
