@@ -10,7 +10,7 @@ from torch import nn
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.linear import ReplicatedLinear
-from vllm.models.hy_v4_flash.nvidia.indexpool_ops import (
+from vllm.models.hy_v4_flash.nvidia.indexpool_ops import (  # type: ignore[import-not-found]
     INDEX_DIM,
     expand_groups,
     fwht_quantize,
@@ -111,19 +111,26 @@ class AscendHYV4FlashIndexPool(nn.Module):
         self.intra_group_ape = nn.Parameter(torch.empty(self.ratio, INDEX_DIM, dtype=torch.float32))
         self.cache = make_paged_cache(vllm_config, f"{prefix}.paged_keys", INDEX_DIM, INDEX_DIM)
 
-    def _write_completed_groups(self, raw_cache, pool_cache, block_tables, ranges, device):
-        owners = []
-        group_ids = []
+    def _write_completed_groups(
+        self,
+        raw_cache: torch.Tensor,
+        pool_cache: torch.Tensor,
+        block_tables: torch.Tensor,
+        ranges: list[tuple[int, int, int, int, int]],
+        device: torch.device,
+    ) -> None:
+        owner_ids: list[int] = []
+        group_ids: list[int] = []
         for request, _, _, context, length in ranges:
             first, end = context // self.ratio, length // self.ratio
             group_ids.extend(range(first, end))
-            owners.extend([request] * (end - first))
+            owner_ids.extend([request] * (end - first))
         if not group_ids:
             return
-        owners = torch.tensor(owners, device=device)
-        group_ids = torch.tensor(group_ids, device=device)
+        owners = torch.tensor(owner_ids, device=device)
+        groups = torch.tensor(group_ids, device=device)
         # The CUDA implementation anchors each group at its first token.
-        starts = group_ids * self.ratio
+        starts = groups * self.ratio
         group_tokens = starts[:, None] + torch.arange(self.ratio, device=device)
         block_size = raw_cache.shape[1]
         raw_blocks = block_tables[owners[:, None], group_tokens // block_size].long()
@@ -137,8 +144,8 @@ class AscendHYV4FlashIndexPool(nn.Module):
         ).bfloat16()
         pooled = _quantized_vectors(rotate_indexer(pooled, starts, self.rope_dim, self.rope_parameters))
         block_size = pool_cache.shape[1]
-        blocks = block_tables[owners, group_ids // block_size].long()
-        pool_cache[blocks, group_ids % block_size, 0] = pooled
+        blocks = block_tables[owners, groups // block_size].long()
+        pool_cache[blocks, groups % block_size, 0] = pooled
 
     def _select_indices(self, query, weights, keys, positions):
         # Preserve near-tied logits until the weighted reduction and top-k.

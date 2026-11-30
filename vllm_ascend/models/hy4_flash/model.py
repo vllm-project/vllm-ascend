@@ -6,6 +6,7 @@
 
 The model-specific constructors adapt the vLLM HY4 Flash NVIDIA modules to
 Ascend while retaining their checkpoint layout and inherited weight loaders.
+The verified vLLM commit used by mypy predates some required HY4 modules.
 """
 
 from copy import deepcopy
@@ -23,19 +24,26 @@ from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.model_loader.weight_utils import make_attention_sink
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.models.hy_v4.nvidia.hc import HYV4HCLayer
-from vllm.models.hy_v4.nvidia.mm_preprocess import HYV4VLDummyInputsBuilder, HYV4VLMultiModalProcessor
+from vllm.models.hy_v4.nvidia.mm_preprocess import (  # type: ignore[import-not-found]
+    HYV4VLDummyInputsBuilder,
+    HYV4VLMultiModalProcessor,
+)
 from vllm.models.hy_v4.nvidia.model import HYV4ForCausalLM, HYV4Model
-from vllm.models.hy_v4.nvidia.vl_model import HYV4VLForConditionalGeneration
-from vllm.models.hy_v4_flash.configs import SLIDING_ATTENTION, HYV4FlashConfig
-from vllm.models.hy_v4_flash.nvidia.attention import HYV4FlashAttention
-from vllm.models.hy_v4_flash.nvidia.engram import FlashEmbedding, FlashEngram, FlashNgramHashState
-from vllm.models.hy_v4_flash.nvidia.model import (
+from vllm.models.hy_v4.nvidia.vl_model import HYV4VLForConditionalGeneration  # type: ignore[import-not-found]
+from vllm.models.hy_v4_flash.configs import SLIDING_ATTENTION, HYV4FlashConfig  # type: ignore[import-not-found]
+from vllm.models.hy_v4_flash.nvidia.attention import HYV4FlashAttention  # type: ignore[import-not-found]
+from vllm.models.hy_v4_flash.nvidia.engram import (  # type: ignore[import-not-found]
+    FlashEmbedding,
+    FlashEngram,
+    FlashNgramHashState,
+)
+from vllm.models.hy_v4_flash.nvidia.model import (  # type: ignore[import-not-found]
     HYV4FlashDecoderLayer,
     HYV4FlashForCausalLM,
     HYV4FlashModel,
 )
-from vllm.models.hy_v4_flash.nvidia.moe import HYV4FlashFeedForward, HYV4FlashMoE
-from vllm.models.hy_v4_flash.nvidia.vl_model import (
+from vllm.models.hy_v4_flash.nvidia.moe import HYV4FlashFeedForward, HYV4FlashMoE  # type: ignore[import-not-found]
+from vllm.models.hy_v4_flash.nvidia.vl_model import (  # type: ignore[import-not-found]
     HYV4FlashVLForConditionalGeneration,
     HYV4FlashVLProcessingInfo,
 )
@@ -83,7 +91,7 @@ def validate_ascend_hy4_flash(vllm_config: VllmConfig) -> None:
         raise ValueError("Flash Engram requires the iHC residual stream.")
     quantization = vllm_config.model_config.quantization
     if quantization == "compressed-tensors":
-        from vllm.models.hy_v4.dfly_config import _validate_checkpoint_quantization
+        from vllm.models.hy_v4.dfly_config import _validate_checkpoint_quantization  # type: ignore[import-not-found]
 
         _validate_checkpoint_quantization(vllm_config.model_config.model_arch_config.quantization_config)
     elif quantization == "fp8":
