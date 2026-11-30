@@ -60,6 +60,7 @@ def runner_cls(mamba_state_cls):
     cls.bases = [ast.Name(id="Parent", ctx=ast.Load())]
 
     class Parent:
+        model_state: Any
         device_count: int
         events: list[str]
         num_computed_tokens_cpu: torch.Tensor

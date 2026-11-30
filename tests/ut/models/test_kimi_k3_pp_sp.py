@@ -757,7 +757,9 @@ def test_host_positions_after_rejection_or_chunk(
             }
         },
     )
-    runner = namespace["NPUModelRunner"]()
+    runner_cls = namespace["NPUModelRunner"]
+    assert isinstance(runner_cls, type) and issubclass(runner_cls, BaseStateRunner)
+    runner = runner_cls()
     runner.speculative_config = None
     runner.speculator = object() if owns_speculator else None
     runner.use_pp = use_pp
