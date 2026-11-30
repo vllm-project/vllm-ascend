@@ -104,9 +104,17 @@ Refer to [Using Docker](../../getting_started/installation.md#installation-prebu
 
 The `-v /root/.cache:/root/.cache` option mounts the host's model cache at the
 same path inside the container. If the weights are elsewhere, add
-`-v /absolute/host/checkpoint-directory:/models` and set `MODEL_PATH` (or the model
-argument to `vllm serve`) to `/models`. Check that
-`config.json` and the weight files are visible at that container path.
+`-v /absolute/host/checkpoint-directory:/models` to the `docker run` command.
+`/absolute/host/checkpoint-directory` is a placeholder: replace it with the
+absolute path of the actual model checkpoint directory on the host.
+`/models` is the corresponding path inside the container.
+
+For example, if the weights are stored at `/data/models/GLM-5.3-Flash` on the
+host, add `-v /data/models/GLM-5.3-Flash:/models` to `docker run`. Inside the
+container, set `MODEL_PATH=/models` in the serving scripts, or use `/models`
+as the model argument to `vllm serve`. The container's `/models/config.json`
+then corresponds to `/data/models/GLM-5.3-Flash/config.json` on the host.
+Check that `config.json` and the weight files are visible at the container path.
 `IMAGE` selects the software build; `NAME` identifies the container on its host.
 
 `--rm` removes the container when its main process exits. For a container that
