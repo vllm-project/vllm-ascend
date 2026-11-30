@@ -34,6 +34,35 @@ def _compute_aligned_state_indices(self, seq_lens: torch.Tensor, num_reqs: int) 
 
 mamba_utils.MambaSpecDecodeGPUContext.compute_aligned_state_indices = _compute_aligned_state_indices
 
+_upstream_initialize_from_forward_context = mamba_utils.MambaSpecDecodeGPUContext.initialize_from_forward_context
+
+
+def _initialize_from_forward_context(
+    self,
+    kv_cache_config,
+    forward_context,
+    mamba_state_copy_funcs,
+    block_tables,
+    aligned_index_block_tables=None,
+):
+    if not self.is_initialized:
+        # These are persistent tensors whose contents are refreshed in place.
+        # Keep the batch-row-ordered gather tables separate from the
+        # request-slot-ordered state-copy tables; their rows are not
+        # interchangeable when speculative requests have multiple slots.
+        self.aligned_index_block_tables = aligned_index_block_tables or block_tables
+    return _upstream_initialize_from_forward_context(
+        self,
+        kv_cache_config,
+        forward_context,
+        mamba_state_copy_funcs,
+        block_tables,
+        aligned_index_block_tables,
+    )
+
+
+mamba_utils.MambaSpecDecodeGPUContext.initialize_from_forward_context = _initialize_from_forward_context
+
 
 def _can_launch_triton_batch_memcpy() -> bool:
     return get_current_hardware_profile().supports(HardwareCapability.TRITON_BATCH_MEMCPY)

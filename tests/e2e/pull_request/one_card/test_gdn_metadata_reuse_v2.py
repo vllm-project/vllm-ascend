@@ -86,6 +86,7 @@ def test_aligned_state_indices_aclgraph_replay(num_groups, max_reqs, num_reqs, s
     ctx.is_initialized = True
     ctx.block_table_ptrs = torch.tensor([table.data_ptr() for table in tables], dtype=torch.int64, device="npu")
     ctx.aligned_index_block_table_ptrs = ctx.block_table_ptrs
+    ctx.aligned_index_block_tables = list(tables)
     ctx.block_table_stride_req = tables.stride(1)
     ctx.block_size = 16
     ctx.num_groups = num_groups
