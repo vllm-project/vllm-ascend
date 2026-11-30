@@ -177,7 +177,7 @@ def test_factory_maps_legacy_scaling_to_the_active_native_contract(scale_output,
             divide_shared_output_in_fp16=guard_shared,
         )
     kwargs = original_factory.call_args.kwargs
-    if patch_fused_moe.vllm_version_is("0.34.0"):
+    if not patch_fused_moe._SUPPORTS_ROUTED_SCALE_MODE:
         assert kwargs["apply_routed_scale_to_output"] is scale_output
         assert "routed_scale_mode" not in kwargs
         assert "divide_shared_output_in_fp16" not in kwargs
@@ -198,7 +198,7 @@ def test_factory_preserves_native_scaling_modes(mode_name):
     router = _Router()
     router_factory = MagicMock(return_value=router)
     original_factory = MagicMock(return_value=SimpleNamespace(router=router))
-    main = not patch_fused_moe.vllm_version_is("0.34.0")
+    main = patch_fused_moe._SUPPORTS_ROUTED_SCALE_MODE
     scaling: dict[str, Any] = {}
     if main:
         from vllm.model_executor.layers.fused_moe.config import RoutedScaleMode
