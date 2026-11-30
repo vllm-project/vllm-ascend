@@ -789,6 +789,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             end_token,
             self.metadata[group_id].head_or_tp_rank,
             self.pp_rank,
+            self.pcp_rank,
+            self.dcp_rank,
         )
 
     def _get_layerwise_load_snapshot(

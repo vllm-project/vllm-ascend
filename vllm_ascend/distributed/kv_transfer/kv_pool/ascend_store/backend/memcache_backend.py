@@ -28,6 +28,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import get_sharded_mamba_group_ids
 
 _MEMCACHE_PROTOCOL_KEY = "ock.mmc.local_service.protocol"
+_PCP_DCP_KEY_NAMESPACE = "memcache-pcp-dcp-v1"
 
 
 def _get_memcache_protocol(*, reject_duplicates: bool = False) -> str | None:
@@ -205,12 +206,28 @@ class MemcacheBackend(Backend):
         parallel = vllm_config.parallel_config
         pp_size = parallel.pipeline_parallel_size
         pcp_size = getattr(parallel, "prefill_context_parallel_size", 1)
+        dcp_size = getattr(parallel, "decode_context_parallel_size", 1)
         pcp_sharded_group_ids = get_sharded_mamba_group_ids(kv_cache_config)
+
+        # With TP1 and PCP=DCP, distinct KV owners all have head rank zero.
+        # Their GVA payloads start at offset zero: use separate objects instead
+        # of the shared-region layout used by standalone TP+DCP. Recurrent
+        # states already have separate PCP head-shard keys, not DCP token shards.
+        separate_dcp_shards = parallel.tensor_parallel_size == 1 and pcp_size == dcp_size and dcp_size > 1
 
         def make_key(group: int, block_hash: str, head: int, stage: int) -> str:
             return make_full_key(model_name, group, block_hash, head, num_groups, stage, pp_size)
 
-        return LayerwiseKeyBuilder(make_key, pp_size, pcp_size, pcp_sharded_group_ids)
+        return LayerwiseKeyBuilder(
+            make_key,
+            pp_size,
+            pcp_size,
+            pcp_sharded_group_ids,
+            dcp_size=dcp_size if separate_dcp_shards else 1,
+            dcp_sharded_group_ids=set(range(num_groups)) - pcp_sharded_group_ids if separate_dcp_shards else None,
+            # Old objects may contain overwritten shards; never reuse them.
+            namespace=_PCP_DCP_KEY_NAMESPACE if separate_dcp_shards else "",
+        )
 
     def __init__(
         self,
