@@ -50,7 +50,7 @@ class SelectorTests(unittest.TestCase):
     def test_reported_resource_envelope_is_required_for_all_widths(self):
         m = self.mod
         for width in (1, 128, 192, 513, 8192):
-            for cores, ub in ((None, 196608), (39, 196608), (41, 196608), (40, None), (40, 196607)):
+            for cores, ub in ((None, 196608), (40, None), (40, 196607), (48, 196607)):
                 with self.subTest(width=width, cores=cores, ub=ub):
                     self.assertEqual(
                         m._select_layernorm_launch(
@@ -90,6 +90,28 @@ class SelectorTests(unittest.TestCase):
                             ),
                             m.LaunchSpec("FT_BASE", 64),
                         )
+
+    def test_runtime_core_count_scales_the_common_boundary(self):
+        m = self.mod
+        for cores, first_hoist in ((1, 1), (39, 289), (40, 289), (41, 321), (48, 353), (64, 481), (80, 609)):
+            for rows in {max(1, first_hoist - 1), first_hoist, first_hoist + 1}:
+                with self.subTest(cores=cores, rows=rows):
+                    expected = (
+                        m.LaunchSpec("FT_PERSIST_HOIST", 32) if rows >= first_hoist else m.LaunchSpec("FT_BASE", 16)
+                    )
+                    self.assertEqual(
+                        m._select_layernorm_launch(
+                            rows, 128, 1, cores, ub_bytes=196608, base_eligible=True, hoist_eligible=True
+                        ),
+                        expected,
+                    )
+        # Different BM candidates use the same workload rule at P48.
+        for width, before, at, base, hoist in ((512, 88, 89, 16, 8), (1024, 44, 45, 8, 4)):
+            for rows, impl, bm in ((before, "FT_BASE", base), (at, "FT_PERSIST_HOIST", hoist)):
+                self.assertEqual(
+                    m._select_layernorm_launch(rows, width, 1, 48, ub_bytes=196608, wide_rms_mode="bf16_post_gate"),
+                    m.LaunchSpec(impl, bm),
+                )
 
     def test_adaptive_bms_and_each_shared_cutpoint(self):
         m = self.mod
@@ -209,8 +231,9 @@ class SelectorTests(unittest.TestCase):
                 m._select_layernorm_launch(bad, 128, 1, 40)
         with self.assertRaisesRegex(m.DispatchConfigError, "ub_bytes"):
             self.select(65, ub_bytes=0)
-        with self.assertRaisesRegex(m.DispatchConfigError, "runtime_p"):
-            m._select_layernorm_launch(65, 128, 1, 0)
+        for bad in (0, -1, True, 1.5):
+            with self.subTest(runtime_p=bad), self.assertRaisesRegex(m.DispatchConfigError, "runtime_p"):
+                m._select_layernorm_launch(65, 128, 1, bad)
 
 
 if __name__ == "__main__":

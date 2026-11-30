@@ -15,11 +15,11 @@ class LaunchSpec(NamedTuple):
 BASE_BM_CAP = 16
 HOIST_BM_CAP = 32
 
-# Calibrated on the 40-vector-core, >=192 KiB reported-UB envelope. This is not
-# SoC identification: the existing UB getter may supply its compatibility default.
+# Resource estimates are calibrated against B3 evidence, independently of P.
+# P comes from the initialized runtime; it controls workload selection and grid.
+# The existing UB getter may supply its compatibility default, not SoC identity.
 # Larger reported capacities do not expand the calibrated budget or mode scope.
 CALIBRATED_UB_BYTES = 192 * 1024
-QUALIFIED_VECTOR_CORES = 40
 GENERAL_MAX_BLOCK_N = 512
 GENERAL_HOIST_MAX_BLOCK_N = 128
 WIDE_FT_MAX_N_GROUP = 8192
@@ -148,7 +148,7 @@ def _select_layernorm_launch(
     """Qualify modes, estimate each tile independently, then apply one workload rule."""
     _validate_inputs(M, N_group, ngroups, runtime_p, ub_bytes)
     fallback = LaunchSpec("FT_BASE", 64)
-    if ngroups != 1 or runtime_p != QUALIFIED_VECTOR_CORES or ub_bytes is None or ub_bytes < CALIBRATED_UB_BYTES:
+    if ngroups != 1 or runtime_p is None or ub_bytes is None or ub_bytes < CALIBRATED_UB_BYTES:
         return fallback
     if type(element_size) is not int or element_size not in (2, 4):
         return fallback

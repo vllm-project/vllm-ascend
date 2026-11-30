@@ -419,7 +419,7 @@ class WrapperRouteTests(unittest.TestCase):
         self.addCleanup(_unload_layernorm_fakes, saved)
         x = _FakeTensor((639, 127), "bfloat16")
         w = _FakeTensor((127,), x.dtype)
-        for cores, ub in ((39, 196608), (41, 196608), (40, 196607), (40, None)):
+        for cores, ub in ((48, 196607), (40, 196607), (40, None)):
             state.update(vector_cores=cores, ub_size=ub)
             layer.layer_norm_fwd_npu(x, w, None, 1e-6)
             self.assertEqual(launches[-1][3]["BLOCK_M"], 64)
@@ -538,12 +538,40 @@ class WrapperRouteTests(unittest.TestCase):
                 layer.layer_norm_fwd_npu(x, eps=1e-5, **options)
                 self.assertEqual(launches[-1][0], "_layer_norm_fwd_1pass_kernel_npu")
                 self.assertEqual(launches[-1][3]["BLOCK_M"], 16)
-        for cores, ub_bytes, expected_bm in ((48, 196608, 64), (40, 196607, 64)):
+        for cores, ub_bytes, expected_bm in ((48, 196607, 64), (40, 196607, 64)):
             with self.subTest(cores=cores, ub_bytes=ub_bytes):
                 state.update(vector_cores=cores, ub_size=ub_bytes)
                 layer.layer_norm_fwd_npu(x, weight, None, 1e-5, z=z, is_rms_norm=True)
                 self.assertEqual(launches[-1][0], "_layer_norm_fwd_1pass_kernel_npu")
                 self.assertEqual(launches[-1][3]["BLOCK_M"], expected_bm)
+
+    def test_public_grid_uses_runtime_cores_and_available_tiles(self):
+        layer, state, launches, saved = _load_layernorm_with_fakes()
+        self.addCleanup(_unload_layernorm_fakes, saved)
+        for cores, rows, width, bm, grid, hoist in (
+            (48, 352, 128, 16, (22, 1), False),
+            (48, 353, 128, 32, (12,), True),
+            (48, 1536, 128, 32, (48,), True),
+            (48, 1537, 128, 32, (48,), True),
+            (48, 88, 512, 16, (6, 1), False),
+            (48, 89, 512, 8, (12,), True),
+            (80, 608, 128, 16, (38, 1), False),
+            (80, 609, 128, 32, (20,), True),
+            (80, 3072, 128, 32, (80,), True),
+        ):
+            with self.subTest(cores=cores, rows=rows, width=width):
+                state.update(vector_cores=cores, ub_size=196608)
+                x = _FakeTensor((rows, width), "bfloat16")
+                layer.layer_norm_fwd_npu(x, _FakeTensor((width,), x.dtype), None, 1e-6, z=x, is_rms_norm=True)
+                name, actual_grid, args, kwargs = launches[-1]
+                self.assertEqual(actual_grid, grid)
+                self.assertEqual(kwargs["BLOCK_M"], bm)
+                self.assertEqual(kwargs["BLOCK_N"], 1 << (width - 1).bit_length())
+                self.assertEqual(
+                    name, "_layer_norm_fwd_persistent_hoist_kernel_npu" if hoist else "_layer_norm_fwd_1pass_kernel_npu"
+                )
+                if hoist:
+                    self.assertEqual(args[13], (rows + bm - 1) // bm)
 
     def test_activation_ids_reach_all_launch_routes(self):
         layer, state, launches, saved = _load_layernorm_with_fakes()
