@@ -8,12 +8,12 @@ import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorTransferResults
 from vllm.logger import logger
 
-from vllm_ascend.distributed.kv_transfer.kv_p2p.pd_pool.metadata import HANDOFF_DEADLINE_MARGIN_S
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import block_hash_to_str
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import (
     MemCacheReadLeaseError,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer import draft_block_digest
+from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import HANDOFF_DEADLINE_MARGIN_S
 
 _HANDOFF_RELEASE_GRACE_S = 2.0
 _HANDOFF_LEASE_GRACE_S = 30.0

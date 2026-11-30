@@ -2,7 +2,7 @@
 
 This experimental format lets ordinary `AscendStoreConnector` and
 `LayerwisePoolConnector` share complete prefix objects. The latter lives under
-`kv_p2p/pd_pool/` and composes the ordinary pool implementation. It does not
+`pd_pool/` and composes the ordinary pool implementation. It does not
 inherit Mooncake V2's transport or replace the existing proxy.
 
 ## Implementation boundary
@@ -13,9 +13,9 @@ inherit Mooncake V2's transport or replace the existing proxy.
 | `kv_pool/ascend_store/shared_io.py` | Allocate or lease objects, copy selected ranges, publish complete objects, release client leases |
 | `kv_pool/ascend_store/shared_transfer.py` | Build ordinary request plans, find recoverable prefixes and consume layer readiness callbacks |
 | `kv_pool/ascend_store/pool_scheduler.py` | Existing request/save-range policy, committed checkpoint lifetime and completion events |
-| `kv_p2p/pd_pool/scheduler.py` | CPD request boundary and handoff metadata, composed with `KVPoolScheduler` |
-| `kv_p2p/pd_pool/worker.py` | Complete PD receives and PD-only tail/state publication, composed with `KVPoolWorker` |
-| `kv_p2p/pd_pool/connector.py` | vLLM connector callbacks, HMA loaded-group selection and MRV2 state-copy integration |
+| `pd_pool/scheduler.py` | CPD request boundary and handoff metadata, composed with `KVPoolScheduler` |
+| `pd_pool/worker.py` | Complete PD receives and PD-only tail/state publication, composed with `KVPoolWorker` |
+| `pd_pool/connector.py` | vLLM connector callbacks, HMA loaded-group selection and MRV2 state-copy integration |
 
 The only shared Mooncake extraction is the pure stateful prompt truncation
 helper, `mooncake.utils.truncate_stateful_prefill_request`. Existing V2 delegates

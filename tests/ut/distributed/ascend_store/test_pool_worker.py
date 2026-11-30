@@ -92,9 +92,9 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
 
 class TestSharedPoolConnector(unittest.TestCase):
     def test_pd_connector_callbacks_publish_tail(self):
-        from vllm_ascend.distributed.kv_transfer.kv_p2p.pd_pool.connector import LayerwisePoolConnector
-        from vllm_ascend.distributed.kv_transfer.kv_p2p.pd_pool.metadata import PoolPDMetadata, PoolPDRequest
-        from vllm_ascend.distributed.kv_transfer.kv_p2p.pd_pool.worker import PoolPDWorker
+        from vllm_ascend.distributed.kv_transfer.pd_pool.connector import LayerwisePoolConnector
+        from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import PoolPDMetadata, PoolPDRequest
+        from vllm_ascend.distributed.kv_transfer.pd_pool.worker import PoolPDWorker
 
         from .test_shared_io import MemoryBackend
         from .test_shared_transfer import step, transfer

@@ -9,10 +9,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 )
 from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 
-from vllm_ascend.distributed.kv_transfer.kv_p2p.pd_pool.failure import install_handoff_failure_handler
-from vllm_ascend.distributed.kv_transfer.kv_p2p.pd_pool.metadata import PoolPDMetadata, PoolPDWorkerMetadata
-from vllm_ascend.distributed.kv_transfer.kv_p2p.pd_pool.scheduler import PoolPDScheduler
-from vllm_ascend.distributed.kv_transfer.kv_p2p.pd_pool.worker import PoolPDWorker
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key import LookupKeyServer
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import KVPoolScheduler
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
@@ -21,6 +17,10 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer im
     transfers_mtp_cache,
     validate_shared_pool,
 )
+from vllm_ascend.distributed.kv_transfer.pd_pool.failure import install_handoff_failure_handler
+from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import PoolPDMetadata, PoolPDWorkerMetadata
+from vllm_ascend.distributed.kv_transfer.pd_pool.scheduler import PoolPDScheduler
+from vllm_ascend.distributed.kv_transfer.pd_pool.worker import PoolPDWorker
 
 
 class LayerwisePoolConnector(KVConnectorBase_V1, SupportsHMA):
