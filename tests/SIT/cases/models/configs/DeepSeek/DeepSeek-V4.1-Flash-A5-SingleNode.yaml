@@ -64,7 +64,6 @@ test_cases:
         baseline: 90.91
         threshold: 5
         thinking: true
-        reasoning_effort: 100
         temperature: 1.0
         top_p: 1.0
       perf:
