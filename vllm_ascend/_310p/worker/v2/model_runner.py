@@ -148,6 +148,7 @@ class NPUModelRunner310V2(NPUModelRunner):
         make_buffer = self._make_metadata_buffer
         self._decode_req_indices = make_buffer(self.max_num_reqs, torch.int64, pin_memory)
         self._decode_input_indices = make_buffer(self.max_num_reqs, torch.int64, pin_memory)
+        self._decode_index_copy_done: torch.npu.Event | None = None
         self._draft_positions = make_buffer(self.max_num_tokens, torch.int64, pin_memory)
         self._draft_src = make_buffer(self.max_num_tokens, torch.int64, pin_memory)
         self._idx_mapping = make_buffer(self.max_num_reqs, torch.int32, pin_memory)
@@ -1137,6 +1138,27 @@ class NPUModelRunner310V2(NPUModelRunner):
         input_ids.copy_(self.input_ids_cpu[: input_ids.shape[0]], non_blocking=True)
         next_prefill_tokens.copy_(self.next_prefill_tokens_cpu, non_blocking=True)
 
+    def _stage_decode_indices(
+        self,
+        request_indices: Sequence[int] | np.ndarray,
+        token_indices: Sequence[int] | np.ndarray,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # Input preparation and sampler writeback share these pinned buffers.
+        # Wait for the preceding H2D reads before changing their NumPy views.
+        copy_done = getattr(self, "_decode_index_copy_done", None)
+        if copy_done is not None:
+            copy_done.synchronize()
+        count = len(request_indices)
+        self._decode_req_indices.np[:count] = request_indices
+        self._decode_input_indices.np[:count] = token_indices
+        requests = self._decode_req_indices.copy_to_gpu(count)
+        tokens = self._decode_input_indices.copy_to_gpu(count)
+        if requests.device.type == "npu":
+            if copy_done is None:
+                copy_done = self._decode_index_copy_done = torch.npu.Event()
+            copy_done.record()
+        return requests, tokens
+
     def _prepare_token_inputs_cpu(
         self,
         idx_mapping: torch.Tensor,
@@ -1212,12 +1234,7 @@ class NPUModelRunner310V2(NPUModelRunner):
                 # adjacent tail element.
                 self.input_buffers.input_ids[num_decode_reqs:num_tokens_after_padding].zero_()
                 return
-            self._decode_req_indices.np[:num_decode_reqs] = decode_req_indices
-            self._decode_input_indices.np[:num_decode_reqs] = decode_input_indices
-            req_indices = self._decode_req_indices.gpu[:num_decode_reqs]
-            input_indices = self._decode_input_indices.gpu[:num_decode_reqs]
-            self._decode_req_indices.copy_to_gpu(num_decode_reqs)
-            self._decode_input_indices.copy_to_gpu(num_decode_reqs)
+            req_indices, input_indices = self._stage_decode_indices(decode_req_indices, decode_input_indices)
             decode_tokens = self.req_states.last_sampled_tokens.index_select(0, req_indices).squeeze(1)
             self.input_buffers.input_ids.index_copy_(
                 0,
@@ -1531,12 +1548,9 @@ class NPUModelRunner310V2(NPUModelRunner):
                     last_tokens = sampled_tokens[:, 0]
                 else:
                     num_valid = valid_batch_np.size
-                    self._decode_input_indices.np[:num_valid] = valid_batch_np
-                    self._decode_req_indices.np[:num_valid] = self._postprocess_idx_mapping_np[valid_batch_np]
-                    valid_batch = self._decode_input_indices.gpu[:num_valid]
-                    valid_reqs = self._decode_req_indices.gpu[:num_valid]
-                    self._decode_input_indices.copy_to_gpu(num_valid)
-                    self._decode_req_indices.copy_to_gpu(num_valid)
+                    valid_reqs, valid_batch = self._stage_decode_indices(
+                        self._postprocess_idx_mapping_np[valid_batch_np], valid_batch_np
+                    )
                     if use_device_tokens:
                         last_tokens = sampled_tokens.index_select(0, valid_batch)[:, 0]
                     else:
