@@ -135,6 +135,35 @@ def test_short_rows_stay_dense_and_long_rows_advance_through_first_decode(layout
     assert state.tolist() == [LIM_STATE_FIRST_DECODE, LIM_STATE_FIRST_DECODE, LIM_STATE_STEADY]
 
 
+def test_row_bound_is_the_padded_decode_width_not_the_prefill_capacity():
+    # 12 requests x 4 MTP query rows, graph capture sizes never exceed the
+    # request count: the bound is 48 rows, not max_num_batched_tokens (8192).
+    assert lim_ops.lim_row_bound(max_num_seqs=12, capture_size=512, query_width=4) == 2048
+    assert lim_ops.lim_row_bound(max_num_seqs=12, capture_size=8, query_width=4) == 48
+    assert lim_ops.lim_row_bound(max_num_seqs=1, capture_size=0, query_width=1) == 1
+    with pytest.raises(ValueError):
+        lim_ops.lim_row_bound(max_num_seqs=12, capture_size=8, query_width=0)
+
+
+def test_resolver_short_rows_only_skips_when_every_row_is_provably_long():
+    # upper bound = computed tokens + scheduled upper bound; long <=> computed >= 2048.
+    all_long = torch.tensor([4096 + 4, 2048 + 4, 300 + 4096], dtype=torch.int32)
+    assert lim_ops.lim_resolver_short_rows(all_long, 3, 4) is False
+    # One row whose lower bound falls below Top-K keeps the resolver on.
+    almost = torch.tensor([4096 + 4, 2047 + 4], dtype=torch.int32)
+    assert lim_ops.lim_resolver_short_rows(almost, 2, 4) is True
+    # Padding beyond the request count is ignored (zeros at the tail).
+    padded = torch.tensor([4096 + 4, 4096 + 4, 0, 0], dtype=torch.int32)
+    assert lim_ops.lim_resolver_short_rows(padded, 2, 4) is False
+    # Anything unknown or off-device falls back to the safe path.
+    assert lim_ops.lim_resolver_short_rows(None, 2, 4) is True
+    assert lim_ops.lim_resolver_short_rows(torch.tensor([4096 + 4]), 2, 4) is True
+    if torch.cuda.is_available():
+        assert lim_ops.lim_resolver_short_rows(torch.tensor([4096 + 4], device="cuda"), 1, 4) is True
+    # An empty batch has nothing for the resolver to do.
+    assert lim_ops.lim_resolver_short_rows(torch.zeros(0, dtype=torch.int32), 0, 4) is False
+
+
 def test_workspace_reset_forgets_finished_requests(layout):
     workspace = LIMWorkspace(layout, max_rows=16, max_requests=4, device=torch.device("cpu"))
     assert workspace.slot_map.shape == (layout.pool_rows, layout.source_capacity)

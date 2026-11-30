@@ -449,7 +449,7 @@ def lim_map_topk_rows_kernel(
         hot_block_index = slot // BLOCK_SIZE
         valid = valid & (hot_block_index < HOT_BLOCKS)
         hot_block = tl.load(hot_table + request * HOT_STRIDE + hot_block_index, mask=valid, other=-1)
-        valid = valid & (hot_block >= 0)
+        valid = valid & (hot_block > 0)
         destination = tl.where(valid, hot_block * BLOCK_SIZE + slot % BLOCK_SIZE, _INVALID_INDEX)
         source_valid = in_bounds & (source >= 0)
         source_block_index = source // BLOCK_SIZE
@@ -469,7 +469,7 @@ def lim_map_topk_rows_kernel(
     ring_block_index = ring_slot // BLOCK_SIZE
     tail_valid = tail_valid & (ring_block_index < HOT_BLOCKS)
     ring_block = tl.load(hot_table + request * HOT_STRIDE + ring_block_index, mask=tail_valid, other=-1)
-    tail_valid = tail_valid & (ring_block >= 0)
+    tail_valid = tail_valid & (ring_block > 0)
     tail_row = tl.where(tail_valid, ring_block * BLOCK_SIZE + ring_slot % BLOCK_SIZE, _INVALID_INDEX)
     tl.store(tail_out + row * TAIL + col, tail_row)
 
@@ -505,7 +505,7 @@ def lim_map_request_rows_kernel(
         hot_block_index = slot // BLOCK_SIZE
         valid = valid & (hot_block_index < HOT_BLOCKS)
         hot_block = tl.load(hot_table + row * HOT_STRIDE + hot_block_index, mask=valid, other=-1)
-        valid = valid & (hot_block >= 0)
+        valid = valid & (hot_block > 0)
         destination = tl.where(valid, hot_block * BLOCK_SIZE + slot % BLOCK_SIZE, _INVALID_INDEX)
         source_valid = in_bounds & (source >= 0)
         source_block_index = source // BLOCK_SIZE
@@ -554,8 +554,88 @@ def lim_tail_plan_kernel(
     hot_block_index = ring_slot // BLOCK_SIZE
     valid = valid & (hot_block_index < HOT_BLOCKS)
     hot_block = tl.load(hot_table + row * HOT_STRIDE + hot_block_index, mask=valid, other=-1)
-    valid = valid & (hot_block >= 0)
+    valid = valid & (hot_block > 0)
     destination = tl.where(valid, hot_block * BLOCK_SIZE + ring_slot % BLOCK_SIZE, _INVALID_INDEX)
     tl.store(src_out + row * TAIL + col, host_row)
     tl.store(dst_out + row * TAIL + col, destination)
     tl.store(counts + row, tl.sum(valid.to(tl.int32)))
+
+
+@triton.jit(do_not_specialize=["num_rows"])
+def lim_map_attention_rows_kernel(
+    hot_rows,
+    sources,
+    tail_rows,
+    requests,
+    pools,
+    residency,
+    long_rows,
+    visible,
+    prefix,
+    attn_topk,
+    attn_tail,
+    num_rows,
+    TOP_K: tl.constexpr,
+    TAIL: tl.constexpr,
+    CHUNK: tl.constexpr,
+    HOT_BLOCK: tl.constexpr,
+    ATTENTION_BLOCK: tl.constexpr,
+    RESIDENT_STRIDE_ROWS: tl.constexpr,
+    RES_STRIDE: tl.constexpr,
+    RES_PAGES: tl.constexpr,
+    RES_ROWS: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    HAS_RESIDENCY: tl.constexpr,
+):
+    """Final attention rows of LIM's selection: Resident pages first, Hot slots otherwise.
+
+    ``hot_rows``/``tail_rows`` are the Host -> Hot gather destinations of the
+    LIM slots (physical Hot-slab rows). A source position whose page is still
+    GPU-resident (``residency`` > 0) is read from its Resident page directly;
+    the Host mirror of a page written in this decode step is not complete
+    when the attention runs, so the Hot copy is only correct for pages that
+    were retired to the Host earlier.
+    """
+    row = tl.program_id(0)
+    request = tl.load(requests + row)
+    live = (row < num_rows) & (request >= 0)
+    pool = tl.load(pools + tl.maximum(request, 0), mask=live, other=0)
+    pool = tl.where(pool >= 0, pool, 0)
+    for start in range(0, TOP_K, CHUNK):
+        col = start + tl.arange(0, CHUNK)
+        in_bounds = (col < TOP_K) & live
+        index = row * TOP_K + col
+        hot = tl.load(hot_rows + index, mask=in_bounds, other=-1)
+        source = tl.load(sources + index, mask=in_bounds, other=-1)
+        source_valid = in_bounds & (source >= 0)
+        page = tl.maximum(source, 0) // BLOCK_SIZE
+        if HAS_RESIDENCY:
+            gpu_block = tl.load(
+                residency + pool * RES_STRIDE + page,
+                mask=source_valid & (page < RES_PAGES) & (pool < RES_ROWS),
+                other=0,
+            )
+        else:
+            gpu_block = tl.zeros((CHUNK,), dtype=tl.int32)
+        hot_attn = tl.where(hot >= 0, hot // HOT_BLOCK * ATTENTION_BLOCK + hot % HOT_BLOCK, _INVALID_INDEX)
+        resident_attn = gpu_block * RESIDENT_STRIDE_ROWS + tl.maximum(source, 0) % BLOCK_SIZE
+        value = tl.where((gpu_block > 0) & source_valid, resident_attn, hot_attn)
+        tl.store(attn_topk + index, value)
+    is_long = tl.load(long_rows + tl.maximum(request, 0), mask=live, other=0) != 0
+    row_visible = tl.load(visible + row)
+    row_prefix = tl.load(prefix + row)
+    col = tl.arange(0, TAIL)
+    tail_valid = live & is_long & (col < row_visible - row_prefix)
+    position = row_prefix + col
+    page = position // BLOCK_SIZE
+    if HAS_RESIDENCY:
+        gpu_block = tl.load(
+            residency + pool * RES_STRIDE + page, mask=tail_valid & (page < RES_PAGES) & (pool < RES_ROWS), other=0
+        )
+    else:
+        gpu_block = tl.zeros((TAIL,), dtype=tl.int32)
+    ring = tl.load(tail_rows + row * TAIL + col, mask=tail_valid, other=-1)
+    ring_attn = tl.where(ring >= 0, ring // HOT_BLOCK * ATTENTION_BLOCK + ring % HOT_BLOCK, _INVALID_INDEX)
+    resident_attn = gpu_block * RESIDENT_STRIDE_ROWS + position % BLOCK_SIZE
+    value = tl.where((gpu_block > 0) & tail_valid, resident_attn, ring_attn)
+    tl.store(attn_tail + row * TAIL + col, value)

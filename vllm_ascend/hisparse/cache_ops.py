@@ -22,6 +22,7 @@ from vllm_ascend.ops.triton.hisparse import (
     invalidate_kernel,
     invalidate_written_slots_batched,
     invalidate_written_slots_sorted,
+    lim_map_attention_rows_kernel,
     lim_map_request_rows_kernel,
     lim_map_topk_rows_kernel,
     lim_tail_plan_kernel,
@@ -651,6 +652,70 @@ def build_lim_tail_plan(
         HOT_STRIDE=hot_block_table.stride(0),
         SOURCE_STRIDE=source_block_table.stride(0),
         BLOCK_SIZE=block_size,
+        multibuffer=False,
+    )
+
+
+def map_lim_attention_rows(
+    workspace: LIMWorkspace,
+    *,
+    hot_rows: torch.Tensor,
+    sources: torch.Tensor,
+    tail_rows: torch.Tensor,
+    request_rows: torch.Tensor,
+    pools: torch.Tensor,
+    residency: torch.Tensor | None,
+    long_rows: torch.Tensor,
+    visible: torch.Tensor,
+    prefix: torch.Tensor,
+    hot_block: int,
+    attention_block_stride: int,
+    resident_stride_rows: int,
+    rows: int,
+) -> None:
+    """Map LIM's Hot-slab rows into attention rows, preferring Resident pages.
+
+    ``residency`` is the Resident page table row per request state row (GPU
+    block per page, 0 when the page is read from the Host). Pages still
+    resident are addressed directly; only Host-backed pages use the Hot copy.
+    """
+    device = workspace.attn_topk.device
+    _check_tensor(hot_rows, "hot_rows", device, (torch.int32,), shape=(rows, LIM_TOPK))
+    _check_tensor(sources, "sources", device, (torch.int32,), shape=(rows, LIM_TOPK))
+    _check_tensor(tail_rows, "tail_rows", device, (torch.int32,), shape=(rows, LIM_TAIL_TOKENS))
+    _check_tensor(request_rows, "request_rows", device, (torch.int32,), shape=(rows,))
+    if residency is not None:
+        _check_tensor(residency, "residency", device, (torch.int32,), ndim=2, contiguous=False)
+        if residency.stride(1) != 1 or residency.size(0) <= 0 or residency.size(1) <= 0:
+            raise ValueError("HiSparse fused LIM residency must be a nonempty [rows, pages] table")
+    if hot_block <= 0 or attention_block_stride < hot_block or resident_stride_rows <= 0:
+        raise ValueError("HiSparse fused LIM requires valid Hot and Resident block strides")
+    if rows == 0:
+        return
+    lim_map_attention_rows_kernel[(rows,)](
+        hot_rows,
+        sources,
+        tail_rows,
+        request_rows,
+        pools,
+        residency if residency is not None else request_rows,
+        long_rows,
+        visible,
+        prefix,
+        workspace.attn_topk[:rows],
+        workspace.attn_tail[:rows],
+        rows,
+        TOP_K=LIM_TOPK,
+        TAIL=LIM_TAIL_TOKENS,
+        CHUNK=_LIM_MAP_CHUNK,
+        HOT_BLOCK=hot_block,
+        ATTENTION_BLOCK=attention_block_stride,
+        RESIDENT_STRIDE_ROWS=resident_stride_rows,
+        RES_STRIDE=residency.stride(0) if residency is not None else 0,
+        RES_PAGES=residency.size(1) if residency is not None else 0,
+        RES_ROWS=residency.size(0) if residency is not None else 0,
+        BLOCK_SIZE=hot_block,
+        HAS_RESIDENCY=residency is not None,
         multibuffer=False,
     )
 
