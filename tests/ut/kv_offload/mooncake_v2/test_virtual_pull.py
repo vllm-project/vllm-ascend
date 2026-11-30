@@ -110,11 +110,13 @@ def test_virtual_finish_never_acknowledges_producer(allocated):
 def test_mixed_worker_batch_and_once_only_completion():
     worker = MooncakePullConnectorWorker.__new__(MooncakePullConnectorWorker)
     worker.kv_transfer_config = SimpleNamespace(is_kv_consumer=True)
+    worker._finished_sending = set()
     receiver = MooncakePullRecvingThread.__new__(MooncakePullRecvingThread)
     receiver.finished_requests = queue.SimpleQueue()
     receiver.request_queue = queue.SimpleQueue()
     worker._recving_thread = receiver
     meta = MooncakeConnectorMetadata()
+    meta.finished_sending = {"producer"}
     for name, virtual in [("virtual", True), ("normal", False)]:
         meta.add_new_req(name, ([1],), 256, 255, params(virtual))
     worker.start_load_kv(meta)
@@ -123,4 +125,6 @@ def test_mixed_worker_batch_and_once_only_completion():
     assert receiver.request_queue.empty()
     result = worker.get_transfer_results()
     assert result.finished_recving == {"virtual"} and not result.failed_recving
-    assert not worker.get_transfer_results().finished_recving
+    assert result.finished_sending == {"producer"}
+    result = worker.get_transfer_results()
+    assert not result.finished_recving and not result.finished_sending

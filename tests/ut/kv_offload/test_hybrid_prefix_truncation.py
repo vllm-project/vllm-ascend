@@ -106,6 +106,6 @@ def test_prefill_truncation_precedes_local_prefix_lookup(speculative_method, nat
     starts = run("hit", 513)
     assert starts[0] == 384
     assert run("shorter", 512)[0] == 384
-    # MTP needs proof of the next token; DSpark and plain attention do not.
-    longer_hit = 384 if speculative_method == "mtp" and not vllm_version_is("0.32.0") else 512
-    assert run("longer", 514)[0] == longer_hit
+    # After truncation, token 513 still proves the 512-token MTP prefix.
+    # Its lookahead is already included in the content hash.
+    assert run("longer", 514)[0] == 512

@@ -68,6 +68,9 @@ class NativeSchedulerReuseTest(unittest.TestCase):
         sys.modules["vllm.utils.math_utils"].__dict__.update(cdiv=lambda a, b: (a + b - 1) // b)
         cls.data = load(NATIVE + ".data", STORE / "data.py")
         stub_imports(STORE / "scheduler.py")
+        sys.modules["vllm.v1.request"].__dict__.update(
+            RequestStatus=types.SimpleNamespace(RUNNING=object(), PREEMPTED=object())
+        )
         sys.modules["vllm.v1.attention.backends.utils"].__dict__.update(NULL_BLOCK_ID=0)
         cls.native = load(NATIVE + ".scheduler", STORE / "scheduler.py")
 
@@ -84,7 +87,8 @@ class NativeSchedulerReuseTest(unittest.TestCase):
         s._boundary_state_group_ids = frozenset({1})
         s._store_group_id_by_kv_cache_group_id = {0: 0, 1: 1}
         s._store_coord = types.SimpleNamespace(
-            kv_cache_groups=[types.SimpleNamespace(kv_cache_spec=types.SimpleNamespace(block_size=4))] * 2,
+            kv_cache_groups=[types.SimpleNamespace(block_size=4, kv_cache_spec=types.SimpleNamespace(block_size=4))]
+            * 2,
             mamba_group_ids={1},
             num_hash_lookahead_tokens=0,
         )
@@ -96,6 +100,7 @@ class NativeSchedulerReuseTest(unittest.TestCase):
         s.lookup_async = False
         s.client = MagicMock()
         s.load_specs = {}
+        s._load_failed_req_ids = set()
         self.request = types.SimpleNamespace(
             request_id="r",
             block_hashes=[b"a" * 32],
@@ -103,12 +108,15 @@ class NativeSchedulerReuseTest(unittest.TestCase):
             num_tokens=4,
             num_prompt_tokens=4,
             num_computed_tokens=4,
+            status=self.native.RequestStatus.RUNNING,
         )
         s._unfinished_requests = {"r": (self.request, ())}
         s._unfinished_request_ids = {"r"}
         s._request_trackers = {"r": self.data.RequestTracker("r", 4, ([1], [2]), prefill_end_tokens=4)}
 
     def output(self, *, offload=False, finished=False, preempted=False):
+        if preempted:
+            self.request.status = self.native.RequestStatus.PREEMPTED
         return types.SimpleNamespace(
             finished_req_ids={"r"} if finished else set(),
             preempted_req_ids={"r"} if preempted else set(),
@@ -122,7 +130,9 @@ class NativeSchedulerReuseTest(unittest.TestCase):
 
     def complete_one_rank(self, job_id):
         self.scheduler.update_connector_output(
-            types.SimpleNamespace(kv_connector_worker_meta=self.data.MooncakeStoreWorkerMetadata({job_id: 1}))
+            types.SimpleNamespace(
+                kv_connector_worker_meta=self.data.MooncakeStoreWorkerMetadata({job_id: 1}), failed_recving=set()
+            )
         )
 
     def test_finish_or_preempt_keeps_dispatched_pin_until_all_ranks_complete(self):

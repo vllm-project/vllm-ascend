@@ -162,6 +162,7 @@ class NativeWorkerReuseTests(unittest.TestCase):
             time=time,
             envs=SimpleNamespace(VLLM_MOONCAKE_STORE_TIER_LOG=False),
             logger=Mock(),
+            NULL_BLOCK_ID=0,
         )
         load_classes(
             UPSTREAM_STORE / "worker.py",
@@ -172,6 +173,7 @@ class NativeWorkerReuseTests(unittest.TestCase):
         cls = self.namespace["AscendNativeStoreRecvingThread"]
         receiver = cls.__new__(cls)
         receiver.store = self.store
+        receiver.store_service = SimpleNamespace(get=self.store.batch_get_into_multi_buffers)
         self.backend._completion_unknown = False
         receiver._report_load_error = Mock()
         receiver.coord = SimpleNamespace(load_mask=lambda *args: ([True],))
@@ -201,6 +203,8 @@ class NativeWorkerReuseTests(unittest.TestCase):
             load_spec=SimpleNamespace(token_len=4, vllm_cached_tokens=0, tail_key_boundaries=()),
         )
         receiver._handle_request(request)
+        self.backend.get_checked.assert_called_once_with(["key"], [[100]], [[4]])
+        receiver._report_load_error.assert_not_called()
         self.assertEqual(steps, ["finished"])
         receiver.request_queue.task_done.assert_called_once_with()
         steps.clear()
