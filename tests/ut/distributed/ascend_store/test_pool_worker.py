@@ -4890,6 +4890,45 @@ class TestKVPoolWorkerReachableMasks(unittest.TestCase):
             request.load_masks = load_masks
         return request
 
+    def test_window_save_limits_checkpoint_to_save_range(self):
+        worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
+        worker.hash_block_size = 16
+        ids = np.asarray([10, 11, 12, 0, 14, 15, 16])
+        checkpoint = [True, True, False, True, True, True]
+        for start, end, previous_step, selected in (
+            (16, 80, False, [4, 5, 6]),  # External prefix clamps the save start.
+            (16, 80, True, [1, 4, 5, 6]),  # Continuation keeps its own save start.
+            (0, 144, True, [0, 1, 4, 5, 6]),  # Clip to the checkpoint and block table.
+            (80, 80, True, [5, 6]),  # Empty save range still retains the live window.
+        ):
+            with self.subTest(start=start, end=end, previous_step=previous_step):
+                request = self._make_request(
+                    save_start_token=start,
+                    save_end_token=end,
+                    load_spec=LoadSpec(0, 32, True, layerwise_previous_step=previous_step),
+                )
+                masks = [checkpoint]
+                worker._apply_sliding_window_masks(request, [(0, 16, ids, slice(5, 7))], masks, include_checkpoint=True)
+                expected = np.zeros(len(ids), dtype=np.bool_)
+                expected[selected] = True
+                np.testing.assert_array_equal(masks[0], expected)
+                self.assertEqual(checkpoint, [True, True, False, True, True, True])
+
+    def test_window_mask_without_checkpoint_or_on_load(self):
+        worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
+        worker.hash_block_size = 16
+        request = self._make_request(save_end_token=32)
+        windows = [(0, 16, np.asarray([10, 0, 0, 13]), slice(2, 4))]
+        for include_checkpoint, checkpoint, expected in (
+            (True, None, [True, False, False, True]),
+            (True, [], [False, False, False, True]),
+            (False, [True] * 4, [False, False, False, True]),
+        ):
+            with self.subTest(include_checkpoint=include_checkpoint, checkpoint=checkpoint):
+                masks = [checkpoint]
+                worker._apply_sliding_window_masks(request, windows, masks, include_checkpoint=include_checkpoint)
+                np.testing.assert_array_equal(masks[0], expected)
+
     def test_compute_reachable_store_masks_fallbacks(self):
         worker = self._make_worker()
         request = self._make_request()
