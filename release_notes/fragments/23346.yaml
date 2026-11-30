@@ -1,0 +1,17 @@
+pr: 23346
+entries:
+  - category: performance
+    text: >-
+      Disabled shared-expert and DeepSeek V4.1 attention multistream overlap
+      for small eager batches (up to 512 tokens across DP) on Ascend A5,
+      eliminating per-step stream-switch and cross-stream event synchronization
+      overhead when batches are too small for compute overlap to hide it while
+      keeping multistream overlap enabled for larger eager batches and ACLGraph
+      capture/replay.
+    hardware: [A5]
+  - category: bugfix
+    text: >-
+      Fixed DeepSeek V4.1 sparse-attention indexer preparation and query
+      quantization continuing to dispatch onto the auxiliary overlap stream
+      even when `multistream_dsv4_dsa_overlap` is disabled.
+    model: deepseek-v4.1
