@@ -4,16 +4,14 @@
 import importlib
 import inspect
 import sys
-from types import ModuleType, SimpleNamespace
-from unittest.mock import Mock, call
+from types import MethodType, ModuleType, SimpleNamespace
+from unittest.mock import MagicMock, Mock, call
 
 import pytest
 
 # Remove an entry and its NPUWorker stub together only after validating the
 # inherited contract.
 UNVERIFIED_GPU_WORKER_METHODS = (
-    "_get_sleep_parameters",
-    "discard",
     "checkpoint_prepare",
     "checkpoint_restore",
     "_scoped_allocator_max_split",
@@ -21,15 +19,11 @@ UNVERIFIED_GPU_WORKER_METHODS = (
     "_compile_or_warm_up_model",
     "_maybe_activate_jit_monitor",
     "_get_cudagraph_capture_context",
-    "get_draft_model",
-    "_set_draft_weight_update_target",
     "get_compilation_match_table",
-    "get_encoder_timing_stats",
     "annotate_profile",
     "randomize_dummy_inputs",
     "save_sharded_state",
     "save_tensorized_model",
-    "start_draft_weight_update",
     "elastic_ep_execute",
 )
 
@@ -55,14 +49,6 @@ def test_unverified_interface_rejects_calls_without_worker_state(name):
         method(*args, **kwargs)
 
 
-def test_weight_update_hook_rejects_draft_without_worker_state():
-    from vllm_ascend.worker.worker import NPUWorker
-
-    worker = object.__new__(NPUWorker)
-    with pytest.raises(NotImplementedError, match="Draft weight updates"):
-        worker._start_weight_update(is_draft=True)
-
-
 def test_shutdown_weight_transfer_engine_is_inherited():
     from vllm.v1.worker.gpu_worker import Worker as GPUWorker
 
@@ -70,6 +56,141 @@ def test_shutdown_weight_transfer_engine_is_inherited():
 
     # Releasing the trainer connection needs no NPU state, so it is inherited.
     assert NPUWorker.shutdown_weight_transfer_engine is GPUWorker.shutdown_weight_transfer_engine
+
+
+@pytest.mark.parametrize(
+    "name",
+    ("reset_mm_cache", "compute_weight_checksums", "reset_weights"),
+)
+def test_model_accessors_are_inherited(name):
+    from vllm.v1.worker.gpu_worker import Worker as GPUWorker
+
+    from vllm_ascend.worker.worker import NPUWorker
+
+    # Every supported runner exposes get_model()/reset_mm_cache(), so these
+    # worker RPCs need no Ascend override.
+    assert getattr(NPUWorker, name) is getattr(GPUWorker, name)
+
+
+@pytest.mark.parametrize("drafter", ["absent", "draft-model", "other-speculator"])
+def test_get_draft_model_reports_the_runner_drafter(drafter):
+    """This RPC used to raise on Ascend; it now reports the runner's drafter.
+
+    Bind the real upstream runner implementation so both branches of its
+    isinstance() gate run: a configured DraftModelSpeculator yields its draft
+    module, while no drafter (or a non-draft speculator) yields None.
+    """
+    import torch
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+    from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
+
+    from vllm_ascend.worker.worker import NPUWorker
+
+    draft_model = torch.nn.Linear(2, 2) if drafter == "draft-model" else None
+    # The runner only reads isinstance()/attribute state from this slot, so the
+    # parameterization mixes a mock with plain objects on purpose. Annotate the
+    # union up front so mypy does not pin it to the first MagicMock branch.
+    speculator: object | None
+    if drafter == "draft-model":
+        mock_speculator = MagicMock(spec=DraftModelSpeculator)
+        mock_speculator.model = draft_model
+        speculator = mock_speculator
+    elif drafter == "other-speculator":
+        speculator = object()  # e.g. a speculator that carries no draft model
+    else:
+        speculator = None
+
+    runner = SimpleNamespace(speculator=speculator)
+    runner.get_draft_model = MethodType(GPUModelRunner.get_draft_model, runner)
+
+    worker = object.__new__(NPUWorker)
+    worker.model_runner = runner
+
+    assert worker.get_draft_model() is draft_model
+
+
+@pytest.mark.parametrize("has_encoder_runner", [False, True], ids=["text-only", "multimodal"])
+def test_get_encoder_timing_stats_delegates_to_runner_and_drains_stats(monkeypatch, has_encoder_runner):
+    """This RPC used to raise on Ascend; it now inherits GPUWorker's runner delegation.
+
+    Exercise the real NPUWorker -> NPUModelRunner -> AscendModelState -> EncoderRunner
+    chain so both branches run: a text-only AscendModelState leaves encoder_runner unset
+    and yields {}, while a multimodal AscendModelState constructs the upstream
+    EncoderRunner with enable_timing=True, records per-request stats through
+    timed_encoder_operation(), returns them via NPUWorker, and clears the registry.
+    """
+    import torch
+    from vllm.v1.worker.gpu.mm import encoder_runner as encoder_runner_module
+    from vllm.v1.worker.gpu.mm.encoder_runner import EncoderRunner
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+    from vllm.v1.worker.gpu_worker import Worker as GPUWorker
+
+    from vllm_ascend._310p.worker_310p import NPUWorker310
+    from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+    from vllm_ascend.worker.v2.model_states import default as ascend_model_state_module
+    from vllm_ascend.worker.v2.model_states.default import AscendModelState
+    from vllm_ascend.worker.worker import NPUWorker
+
+    monkeypatch.setattr(
+        ascend_model_state_module,
+        "get_ascend_config",
+        lambda: SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(enabled=False)),
+    )
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            get_inputs_embeds_size=lambda: 8,
+            dtype=torch.float16,
+            enforce_eager=True,
+            max_model_len=16,
+            enable_prompt_embeds=False,
+            uses_mrope=False,
+            uses_xdrope_dim=0,
+            is_multimodal_model=has_encoder_runner,
+            supports_multimodal_inputs=has_encoder_runner,
+            is_mm_prefix_lm=False,
+            multimodal_config=None,
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=8),
+        compilation_config=SimpleNamespace(cudagraph_mm_encoder=False),
+        observability_config=SimpleNamespace(enable_mm_processor_stats=True),
+    )
+    encoder_cache = SimpleNamespace(encoder_outputs={}) if has_encoder_runner else None
+    model_state = AscendModelState(vllm_config, torch.nn.Linear(8, 8), encoder_cache, torch.device("cpu"))
+
+    runner = object.__new__(NPUModelRunner)
+    runner.model_state = model_state
+
+    worker = object.__new__(NPUWorker)
+    worker.model_runner = runner
+
+    if not has_encoder_runner:
+        assert not hasattr(model_state, "encoder_runner")
+        assert worker.get_encoder_timing_stats() == {}
+        assert NPUWorker.get_encoder_timing_stats is GPUWorker.get_encoder_timing_stats
+        assert NPUWorker310.get_encoder_timing_stats is GPUWorker.get_encoder_timing_stats
+        assert NPUModelRunner.get_encoder_timing_stats is GPUModelRunner.get_encoder_timing_stats
+        return
+
+    assert isinstance(model_state.encoder_runner, EncoderRunner)
+    assert model_state.encoder_runner.enable_timing is True
+    sync = Mock()
+    monkeypatch.setattr(encoder_runner_module.torch.accelerator, "synchronize", sync)
+    monkeypatch.setattr(encoder_runner_module.time, "perf_counter", Mock(side_effect=[10.0, 10.6]))
+
+    with model_state.encoder_runner.timed_encoder_operation(["req-1", "req-2"]):
+        pass
+
+    stats = worker.get_encoder_timing_stats()
+    assert NPUWorker.get_encoder_timing_stats is GPUWorker.get_encoder_timing_stats
+    assert NPUWorker310.get_encoder_timing_stats is GPUWorker.get_encoder_timing_stats
+    assert NPUModelRunner.get_encoder_timing_stats is GPUModelRunner.get_encoder_timing_stats
+    assert sync.call_count == 2
+    assert set(stats.keys()) == {"req-1", "req-2"}
+    for req_stats in stats.values():
+        assert req_stats["encoder_forward_secs"] == pytest.approx(0.3)
+        assert req_stats["num_encoder_calls"] == 1
+    # Reading timing stats drains the registry so subsequent polls return empty.
+    assert worker.get_encoder_timing_stats() == {}
 
 
 @pytest.mark.parametrize("configured", [False, True])
@@ -101,20 +222,6 @@ def test_shutdown_weight_transfer_engine_rejects_active_update():
     worker.weight_transfer_engine.shutdown.assert_not_called()
 
 
-@pytest.mark.parametrize("reset", [None, "absent", "callable"])
-def test_reset_mm_cache_preserves_optional_runner_method(reset):
-    from vllm_ascend.worker.worker import NPUWorker
-
-    worker = object.__new__(NPUWorker)
-    reset_fn = Mock() if reset == "callable" else reset
-    runner = SimpleNamespace() if reset == "absent" else SimpleNamespace(reset_mm_cache=reset_fn)
-    worker.model_runner = runner
-    worker.reset_mm_cache()
-    if reset == "callable":
-        reset_fn.assert_called_once_with()
-    assert worker.model_runner is runner
-
-
 @pytest.fixture
 def worker_constructor(monkeypatch):
     """Mock external setup while retaining both real Worker constructors."""
@@ -123,8 +230,8 @@ def worker_constructor(monkeypatch):
     from vllm.v1.worker import gpu_worker
 
     import vllm_ascend
-    from vllm_ascend import ascend_forward_context, mrv2_utils, utils
     from vllm_ascend import logger as ascend_logger
+    from vllm_ascend import utils
     from vllm_ascend.worker import worker as worker_module
 
     events = []
@@ -132,8 +239,6 @@ def worker_constructor(monkeypatch):
     def record(name):
         return Mock(side_effect=lambda *args, **kwargs: events.append(name))
 
-    monkeypatch.setattr(mrv2_utils, "apply_v2_model_runner_config_patch", record("runner_config"))
-    monkeypatch.setattr(ascend_forward_context, "sync_v2_extra_kwargs", record("sync"))
     monkeypatch.setattr(utils, "adapt_patch", record("patches"))
     kda = ModuleType("vllm_ascend.patch.worker.patch_kda_recoverssm")
     kda.patch_kda_recoverssm = record("kda")  # type: ignore[attr-defined]
@@ -157,7 +262,13 @@ def worker_constructor(monkeypatch):
     monkeypatch.setattr(
         worker_module,
         "get_ascend_config",
-        Mock(return_value=SimpleNamespace(ascend_compilation_config=SimpleNamespace(enable_npugraph_ex=False))),
+        Mock(
+            return_value=SimpleNamespace(
+                ascend_compilation_config=SimpleNamespace(
+                    enable_npugraph_ex=False, enable_static_kernel=False, enable_super_kernel=False
+                )
+            )
+        ),
     )
     sleep_manager = SimpleNamespace()
 
@@ -205,7 +316,6 @@ def construct_worker(setup, worker_class=None, cache_dtype="auto"):
         kernel_config=SimpleNamespace(ir_op_priority=SimpleNamespace(set_default=Mock())),
         compilation_config=SimpleNamespace(ir_enable_torch_wrap=False),
         profiler_config=SimpleNamespace(profiler="torch"),
-        use_v2_model_runner=True,
         quant_config=object(),
     )
     for name in (
@@ -237,8 +347,6 @@ def construct_worker(setup, worker_class=None, cache_dtype="auto"):
     assert worker.local_rank == 2
     assert worker.distributed_init_method == "env://"
     assert worker.is_driver_worker is True
-    assert worker._sleep_saved_buffers == {}
-    assert worker._sleep_saved_parameters == {}
     assert worker.weight_transfer_engine is None
     assert worker._weight_update_active is False
     assert worker._weight_update_is_draft is False
@@ -254,10 +362,7 @@ def construct_worker(setup, worker_class=None, cache_dtype="auto"):
     assert setup.sleep_manager.get_runner() is None
     assert worker.npugraph_memory_bytes == 0
     assert worker._kvpp_cache_allocation_plan is None
-    assert worker.use_v2_model_runner is True
     assert setup.events == [
-        "runner_config",
-        "sync",
         "patches",
         "kda",
         "ops",
