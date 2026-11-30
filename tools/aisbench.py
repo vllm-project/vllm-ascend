@@ -463,8 +463,7 @@ class AisbenchRunner:
         assert acc_value >= lower_bound, (
             "Accuracy verification failed. "
             f"The accuracy of {self.dataset_path} is {acc_value}, "
-            f"which is not greater than or equal to the lower bound {lower_bound} "
-            f"(baseline {self.baseline} - threshold {self.threshold})."
+            f"which is not greater than or equal to the lower bound {lower_bound}."
         )
         if self.threshold is not None and acc_value > self.baseline + self.threshold:
             logging.warning(
