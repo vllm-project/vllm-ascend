@@ -72,18 +72,15 @@ on:
         default: ''
         type: string
       pr_number:
-        description: "Build a pull request instead of a branch. The PR is merged into its base branch (or checked out as head when pr_ref_mode=head) and both image layers are built from it. PR builds are published only to the isolated '-presmoke' repositories with a per-PR tag suffix, so they never overwrite the standard nightly artifacts. Takes precedence over source_ref and vllm_ascend_branch."
+        description: "Preview a pull request instead of a branch. Both image layers are built from the PR head and published only to the isolated '-presmoke' repositories with a per-PR tag suffix, so they never overwrite the standard nightly artifacts. base_ref decides the tag/base image. Takes precedence over source_ref and vllm_ascend_branch."
         required: false
         default: ''
         type: string
-      pr_ref_mode:
-        description: "Which PR ref to build: merge = the PR merged into its base branch (recommended); head = the PR head commit only."
+      base_ref:
+        description: "Branch the PR preview is based on (used for tag/base image selection). Defaults to main."
         required: false
-        default: 'merge'
-        type: choice
-        options:
-          - merge
-          - head
+        default: 'main'
+        type: string
 
 permissions:
   actions: read
@@ -99,22 +96,21 @@ jobs:
       has_matrix: ${{ steps.matrix.outputs.has_matrix }}
       pr_source_ref: ${{ steps.resolve_pr.outputs.source_ref }}
       pr_base_ref: ${{ steps.resolve_pr.outputs.base_ref }}
+      pr_source_sha: ${{ steps.resolve_pr.outputs.source_sha }}
     steps:
       # Needed only to run resolve_pr_ref.sh; always check out the ref this
       # workflow file came from, never the PR under review.
       - uses: actions/checkout@v7
         if: ${{ inputs.pr_number != '' }}
         with:
-          fetch-depth: 1
+          fetch-depth: 0
 
       - name: Resolve PR ref
         id: resolve_pr
         if: ${{ inputs.pr_number != '' }}
         env:
           PR_NUMBER: ${{ inputs.pr_number }}
-          PR_REF_MODE: ${{ inputs.pr_ref_mode }}
-          GH_REPO: ${{ github.repository }}
-          GH_TOKEN: ${{ github.token }}
+          BASE_REF: ${{ inputs.base_ref }}
         run: bash .github/workflows/scripts/resolve_pr_ref.sh
 
       - name: Validate PR build options
@@ -170,6 +166,7 @@ jobs:
       vllm_ascend_branch: ${{ needs.setup-matrix.outputs.pr_base_ref || inputs.vllm_ascend_branch || 'main' }}
       base_image_branch: ${{ needs.setup-matrix.outputs.pr_base_ref || inputs.vllm_ascend_branch || 'main' }}
       source_ref: ${{ needs.setup-matrix.outputs.pr_source_ref || inputs.source_ref }}
+      source_sha: ${{ needs.setup-matrix.outputs.pr_source_sha }}
       # The standard nightly pipeline builds both architectures for every OS,
       # keeping the fixed runner mapping (and therefore the build cache).
       # PR builds reuse the isolated repositories so they cannot touch the

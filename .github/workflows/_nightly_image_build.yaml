@@ -80,6 +80,11 @@ on:
         type: string
         default: ''
         description: "Optional git ref the whole source tree is built from (e.g. refs/pull/<n>/head). When set, the build checks out this ref ('pre-merge') instead of the branch, but vllm_ascend_branch still decides the published tag. /presmoke passes the triggering PR so the test image contains the code under review. Default '' builds vllm_ascend_branch."
+      source_sha:
+        required: false
+        type: string
+        default: ''
+        description: "Immutable commit every checkout must match when source_ref is set. Empty disables the check."
       tag_suffix:
         required: false
         type: string
@@ -128,6 +133,16 @@ jobs:
         with:
           fetch-depth: 1
           ref: ${{ inputs.source_ref || inputs.base_image_branch || inputs.vllm_ascend_branch }}
+
+      - name: Verify source revision
+        if: ${{ inputs.source_sha != '' }}
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          ACTUAL=$(git rev-parse HEAD)
+          if [ "$ACTUAL" != "${{ inputs.source_sha }}" ]; then
+            echo "::error::Checked out ${ACTUAL} but expected ${{ inputs.source_sha }}; the PR moved between stages. Re-run the workflow."
+            exit 1
+          fi
 
       - id: set-matrix
         run: |
@@ -228,6 +243,16 @@ jobs:
           # The source tree (and the Dockerfile built below) comes from
           # source_ref when set ('pre-merge', e.g. /presmoke), else the branch.
           ref: ${{ inputs.source_ref || inputs.vllm_ascend_branch }}
+
+      - name: Verify source revision
+        if: ${{ inputs.source_sha != '' }}
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          ACTUAL=$(git rev-parse HEAD)
+          if [ "$ACTUAL" != "${{ inputs.source_sha }}" ]; then
+            echo "::error::Checked out ${ACTUAL} but expected ${{ inputs.source_sha }}; the PR moved between stages. Re-run the workflow."
+            exit 1
+          fi
 
       - name: Record source commit
         if: ${{ inputs.should_push }}

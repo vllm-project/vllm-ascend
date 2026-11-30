@@ -29,7 +29,7 @@ on:
   workflow_dispatch:
     inputs:
       docker_ref:
-        description: 'Branch to build (main or releases/*). Ignored when pr_number is set, where the PR base branch is used.'
+        description: 'Branch to build (main or releases/*).'
         default: "main"
         required: false
         type: choice
@@ -48,18 +48,15 @@ on:
           - 'releases/v0.20.2rc'
           - 'releases/v0.18.0'
       pr_number:
-        description: 'Build a pull request instead of a branch. The PR base branch supplies the tag; when set, this is a verification build and nothing is published.'
+        description: 'Preview the head of a pull request. When set, the PR head is built and nothing is published; base_ref decides the tag and base image.'
         required: false
         default: ''
         type: string
-      pr_ref_mode:
-        description: 'Which PR ref to build: merge = the PR merged into its base branch (recommended); head = the PR head commit only.'
+      base_ref:
+        description: 'Branch the PR preview is based on (used for tag/base image selection). Defaults to main.'
         required: false
-        default: 'merge'
-        type: choice
-        options:
-          - merge
-          - head
+        default: 'main'
+        type: string
 
 permissions:
   actions: read
@@ -75,22 +72,21 @@ jobs:
       build_meta: ${{ steps.matrix.outputs.build_meta }}
       pr_source_ref: ${{ steps.resolve_pr.outputs.source_ref }}
       pr_base_ref: ${{ steps.resolve_pr.outputs.base_ref }}
+      pr_source_sha: ${{ steps.resolve_pr.outputs.source_sha }}
     steps:
       # Needed only to run resolve_pr_ref.sh; always check out the ref this
       # workflow file came from, never the PR under review.
       - uses: actions/checkout@v7
         if: ${{ inputs.pr_number != '' }}
         with:
-          fetch-depth: 1
+          fetch-depth: 0
 
       - name: Resolve PR ref
         id: resolve_pr
         if: ${{ inputs.pr_number != '' }}
         env:
           PR_NUMBER: ${{ inputs.pr_number }}
-          PR_REF_MODE: ${{ inputs.pr_ref_mode }}
-          GH_REPO: ${{ github.repository }}
-          GH_TOKEN: ${{ github.token }}
+          BASE_REF: ${{ inputs.base_ref }}
         run: bash .github/workflows/scripts/resolve_pr_ref.sh
 
       - name: Build image matrix
@@ -128,6 +124,7 @@ jobs:
       should_push: ${{ github.repository == 'vllm-project/vllm-ascend' && github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.pr_number == '') }}
       branch_ref: ${{ needs.setup-matrix.outputs.pr_base_ref || inputs.docker_ref }}
       source_ref: ${{ needs.setup-matrix.outputs.pr_source_ref }}
+      source_sha: ${{ needs.setup-matrix.outputs.pr_source_sha }}
       schedule_tag_pattern: 'main'
     secrets:
       SWR_USERNAME: ${{ secrets.SWR_USERNAME }}

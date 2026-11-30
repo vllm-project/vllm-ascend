@@ -70,6 +70,11 @@ on:
         required: false
         type: string
         default: ''
+      source_sha:
+        description: "Immutable commit every checkout must match when source_ref is set. Empty disables the check."
+        required: false
+        type: string
+        default: ''
     secrets:
       SWR_USERNAME:
         description: 'SWR username for pushing images'
@@ -126,6 +131,16 @@ jobs:
         # still decides the published tag. Empty on tag pushes and PR events, so the
         # default event ref is used.
         ref: ${{ inputs.source_ref || inputs.branch_ref }}
+
+    - name: Verify source revision
+      if: ${{ inputs.source_sha != '' }}
+      run: |
+        git config --global --add safe.directory "$GITHUB_WORKSPACE"
+        ACTUAL=$(git rev-parse HEAD)
+        if [ "$ACTUAL" != "${{ inputs.source_sha }}" ]; then
+          echo "::error::Checked out ${ACTUAL} but expected ${{ inputs.source_sha }}; the PR moved between stages. Re-run the workflow."
+          exit 1
+        fi
 
     - name: Compute cache tag
       id: cache-tag

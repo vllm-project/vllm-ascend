@@ -49,18 +49,27 @@ number, so a PR whose merge is delayed can still be built and inspected in isola
 | Workflow | Purpose |
 |----------|---------|
 | `Image Build and Push` | Runtime (base) image only. With `pr_number` set it is a verification build and publishes nothing. |
-| `Nightly Image Build (with base)` | Full chain (runtime + nightly test image). PR builds publish only to the isolated `*-presmoke` repositories with a `-pr<N>` tag suffix. |
-| `Nightly Image Build Schedule` | Nightly test image only, on top of the standard base image of the PR base branch. Verification only. |
+| `Nightly Image Build (with base)` | Full chain (runtime + nightly test image). PR previews publish only to the isolated `*-presmoke` repositories with a `-pr<N>` tag suffix. |
+| `Nightly Image Build Schedule` | Nightly test image only, on top of the standard base image of `base_ref`. Does **not** support PR previews. |
 
-Fill in `pr_number` and optionally `pr_ref_mode`:
+Fill in `pr_number` and optionally `base_ref` (default `main`):
 
-- `merge` (default) builds `refs/pull/<n>/merge`, i.e. the PR already merged into its
-  base branch. If the PR has conflicts the run fails with an explicit error.
-- `head` builds only the PR head commit, for a PR that cannot be merged yet.
+- The workflow runs `git fetch origin refs/pull/<n>/head`, so no GitHub REST API is
+  used. Open and merged PRs can both be previewed.
+- `base_ref` decides the tag and the base image, so a PR preview based on `main` is
+  built as `main`.
+- The resolver records an immutable `source_sha`; every checkout stage verifies
+  `git rev-parse HEAD` matches it, so a push during the run fails instead of mixing
+  revisions.
 
-The PR base branch decides the tag and the base image, so a PR targeting `main` is
-built as `main`. PR builds never overwrite the standard nightly tags and are excluded
-from build-info collection.
+PR previews never overwrite the standard nightly tags and are excluded from
+build-info collection.
+
+!!! note
+
+    PR preview is not a transfer-test build. Formal transfer-test builds require
+    merged-only commits and a `good_by_daily + requirement` composition; see the
+    Daily transfer-test design document.
 
 !!! note
 
