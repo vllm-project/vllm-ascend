@@ -314,7 +314,7 @@ def rejection_sample(
     target_logits: torch.Tensor,
     # [max_num_reqs, num_speculative_steps, V] raw tensor, or the
     # upstream DraftLogitsCache in the same positional slot.
-    draft_logits_cache: "torch.Tensor | DraftLogitsCache | None",
+    draft_logits: "torch.Tensor | DraftLogitsCache | None",
     # [num_logits]
     draft_sampled: torch.Tensor,
     # [num_reqs + 1]
@@ -368,15 +368,14 @@ def rejection_sample(
     # mapping) in the same positional slot; public callers (and the frozen
     # one-card E2E) still pass the raw per-step tensor, which never carries
     # a per-row mapping.
-    if draft_logits_cache is None:
+    if draft_logits is None:
         draft_logits = None
         draft_logits_row_mapping = None
-    elif isinstance(draft_logits_cache, torch.Tensor):
-        draft_logits = draft_logits_cache
+    elif isinstance(draft_logits, torch.Tensor):
         draft_logits_row_mapping = None
     else:
-        draft_logits = draft_logits_cache.values
-        draft_logits_row_mapping = draft_logits_cache.row_mapping
+        draft_logits_row_mapping = draft_logits.row_mapping
+        draft_logits = draft_logits.values
     if draft_logits_row_mapping is not None:
         # vLLM #63554 can shard the draft logits cache across TP ranks;
         # the NPU kernels index it by request state, so reject sharding.
