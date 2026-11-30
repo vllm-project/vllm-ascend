@@ -35,7 +35,6 @@ def test_aligned_state_indices_match_torch_gather(num_groups, max_reqs, slots, l
     ctx = SimpleNamespace(
         is_initialized=True,
         block_table_ptrs=torch.tensor([table.data_ptr() for table in tables], dtype=torch.int64, device="npu"),
-        aligned_index_block_tables=list(tables),
         block_table_stride_req=tables.stride(1),
         block_size=block_size,
         aligned_state_indices=output,
