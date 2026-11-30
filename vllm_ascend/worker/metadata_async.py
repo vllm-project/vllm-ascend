@@ -100,7 +100,6 @@ class AsyncTargetDeviceMetadata:
         self._capture_sizes: frozenset[int] = frozenset()
         self._frontiers_by_bucket: dict[int, frozenset[tuple[DeviceMetadataStage, int]]] = {}
         self._captured_tokens: set[int] = set()
-        self._capture_release_pending = False
 
     def configure_capture_sizes(self, sizes: Iterable[int]) -> None:
         sizes = frozenset(sizes)
@@ -117,8 +116,6 @@ class AsyncTargetDeviceMetadata:
             raise RuntimeError("The previous metadata submission has not been retired")
 
     def run_build(self, build_fn: Callable[..., dict[str, Any]], **kwargs: Any) -> dict[str, Any]:
-        if self._capture_release_pending:
-            self.finish()
         self._check_idle()
         full_graph = kwargs.get("full_graph_mode", False) or kwargs.get("for_cudagraph_capture", False)
         num_tokens = kwargs["num_input_tokens"]
@@ -195,21 +192,12 @@ class AsyncTargetDeviceMetadata:
         if not self.executor.submission_in_flight:
             return
         try:
-            capturing = torch.npu.is_current_stream_capturing()
-            if not self._capture_release_pending:
-                # Dummy paths may not consume every group. Capture their waits too.
-                for task in self._tasks:
-                    self.executor.wait(task.stage, task.group_id)
-            if self._descriptor is not None and capturing:
+            # Dummy paths may not consume every group. Capture their waits too.
+            for task in self._tasks:
+                self.executor.wait(task.stage, task.group_id)
+            if self._descriptor is not None and torch.npu.is_current_stream_capturing():
                 self._captured_tokens.add(self._descriptor.num_tokens)
-                self._capture_release_pending = True
-                return
-            if self._capture_release_pending:
-                # Captured waits have not run. Join the external producers before
-                # recording the reuse fence on the main stream.
-                torch.npu.current_stream().wait_stream(self.executor.stream)
             self.executor.release()
-            self._capture_release_pending = False
             self._tasks = ()
             self._descriptor = None
         except BaseException:
@@ -257,4 +245,3 @@ class AsyncTargetDeviceMetadata:
             self.executor.release()
         self._tasks = ()
         self._descriptor = None
-        self._capture_release_pending = False
