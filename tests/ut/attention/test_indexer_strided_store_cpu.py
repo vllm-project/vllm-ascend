@@ -57,7 +57,7 @@ def load_writer():
     return scope["Writer"](), scope, launch, fallback
 
 
-def fixture(rows, dtype=torch.float8_e4m3fn):
+def fixture(rows, dtype=torch.float8_e4m3fn, scale_tail_stride=1):
     writer, scope, launch, fallback = load_writer()
     raw = (torch.arange(STORAGE_OFFSET + NUM_PAGES * PAGE_STRIDE + 32) % 251).to(torch.uint8)
     key = raw.view(dtype).as_strided(
@@ -67,7 +67,7 @@ def fixture(rows, dtype=torch.float8_e4m3fn):
     )
     scale = raw.view(torch.float32).as_strided(
         (NUM_PAGES, BLOCK_SIZE, 1, 1),
-        (PAGE_STRIDE // 4, 1, 1, 1),
+        (PAGE_STRIDE // 4, 1, 1, scale_tail_stride),
         (STORAGE_OFFSET + BLOCK_SIZE * KEY_WIDTH) // 4,
     )
     quant = (torch.arange(rows * KEY_WIDTH) % 256).to(torch.uint8).reshape(rows, KEY_WIDTH).view(dtype)
@@ -98,8 +98,9 @@ def fixture(rows, dtype=torch.float8_e4m3fn):
 
 @pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
 @pytest.mark.parametrize("rows", [0, 1, 4, 7, 137, 1202])
-def test_page_strided_fp8_store_preserves_full_backing(rows, dtype):
-    f = fixture(rows, dtype)
+@pytest.mark.parametrize("scale_tail_stride", [1, 7])
+def test_page_strided_fp8_store_preserves_full_backing(rows, dtype, scale_tail_stride):
+    f = fixture(rows, dtype, scale_tail_stride)
     expected = f.raw.clone()
     for row, slot in enumerate(f.slots.tolist()):
         if 0 <= slot < NUM_PAGES * BLOCK_SIZE:

@@ -692,7 +692,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 and indexer_scale_cache.shape[-1] == 1
                 and indexer_k_cache.shape[-1] > 0
                 and indexer_k_cache.shape[-1] & (indexer_k_cache.shape[-1] - 1) == 0
-                and indexer_k_cache.stride(-1) == indexer_scale_cache.stride(-1) == 1
+                and indexer_k_cache.stride(-1) == 1
                 and indexer_k_cache.stride(1) == indexer_k_cache.shape[-1]
                 and indexer_scale_cache.stride(1) == 1
                 and indexer_k_cache.stride(0) >= indexer_k_cache.shape[1] * indexer_k_cache.shape[-1]

@@ -13,10 +13,15 @@ from vllm_ascend.attention.indexer import AscendSFAIndexerBackend  # noqa: E402
 
 
 @pytest.mark.parametrize(
-    "large_storage,dtype",
-    [(False, torch.float8_e4m3fn), (False, torch.float8_e5m2), (True, torch.float8_e4m3fn)],
+    "large_storage,dtype,scale_tail_stride",
+    [
+        (False, torch.float8_e4m3fn, 1),
+        (False, torch.float8_e5m2, 1),
+        (False, torch.float8_e4m3fn, 7),
+        (True, torch.float8_e4m3fn, 1),
+    ],
 )
-def test_page_strided_fp8_cache_writer(large_storage, dtype):
+def test_page_strided_fp8_cache_writer(large_storage, dtype, scale_tail_stride):
     # The large case retains the failing allocation's storage descriptor,
     # including its >8 GB view offset. A small independent tensor alone did
     # not reproduce the native generic-scatter failure.
@@ -34,7 +39,7 @@ def test_page_strided_fp8_cache_writer(large_storage, dtype):
     key = raw.view(dtype).as_strided((pages, block_size, 1, width), (page_stride, width, width, 1), offset)
     scale = raw.view(torch.float32).as_strided(
         (pages, block_size, 1, 1),
-        (page_stride // 4, 1, 1, 1),
+        (page_stride // 4, 1, 1, scale_tail_stride),
         (offset + block_size * width) // 4,
     )
     rows = 1202

@@ -44,10 +44,7 @@ The wrapper derives these attributes from the inputs and `block_size`.
 - K and scale inputs must have one row per slot. Feature width is suitable for
   the kernel's full-row `tl.arange`; the qualified HiSparse width is 128.
 - The ordinary backend selects this store for native INT8/FP16 decode writes.
-  It also uses the store after quantization and PCP gathering for supported
-  page-strided C8 FP8 K with one FP32 scale per token. K is passed through a
-  UINT8 view, preserving its original bits, with the real K/scale page strides.
-  C4 and unsupported layouts retain their separate routing.
+  C4, PCP/DSA-CP and other ordinary backends retain their separate routing.
 - HiSparse uses block128, one K head, FP8 E4M3FN K128 and one FP32 scale per
   token. Within each page, all K rows precede the scale region. Consecutive
   physical pages need not be adjacent, so both page strides must be supplied.
@@ -79,15 +76,7 @@ These pure publication tests use exact comparison (`rtol=0`, `atol=0`).
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_sfa_dcp.py -k native_quantized
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hisparse.py -k page_strided_indexer
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_indexer_strided_store.py
 ```
-
-The production C8 writer regression covers both FP8 encodings, page gaps,
-padding and untouched backing bytes. Its large-storage case reproduces the
-22,877,683,712-byte allocation and 8,586,657,792-byte K-view offset; it skips
-when there is insufficient free HBM. CPU caller contracts are in
-`tests/ut/attention/test_indexer_strided_store_cpu.py`; they emulate the launch
-and do not establish device-kernel correctness.
 
 ## Example
 
