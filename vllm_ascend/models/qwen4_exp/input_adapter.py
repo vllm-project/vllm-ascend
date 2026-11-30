@@ -332,6 +332,12 @@ class Qwen4ExpPreparedInputAdapter:
     ) -> None:
         live_rows = int(main.num_actual_tokens)
         rows = int(raw.token_to_req.shape[0]) if full_graph else live_rows
+        if rows == 0:
+            # Uneven PCP decode partitioning can leave one rank with no local
+            # query rows. The GBSA metadata AICPU kernel rejects empty input,
+            # while the attention path already treats this shard as a no-op.
+            main.qsa_gbsa_metadata = None
+            return
         requests = int(raw.seq_lens.shape[0])
         token_to_req = raw.token_to_req[:rows].to(torch.int64)
         positions = raw.logical_positions[:rows]
