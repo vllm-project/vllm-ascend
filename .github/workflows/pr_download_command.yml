@@ -79,7 +79,7 @@ jobs:
        contains(github.event.pull_request.labels.*.name, 'model-dataset-download'))
     runs-on: linux-amd64-cpu-1-hk
     container:
-      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/act-environments-ubuntu:act-22.04
+      image: quay.io/atlas-ci/vllm-ascend-ci:lite-tools
     # The wait below is capped at 3h; this only protects against a stuck step.
     timeout-minutes: 210
     steps:

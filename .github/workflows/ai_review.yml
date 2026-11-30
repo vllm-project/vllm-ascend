@@ -28,7 +28,7 @@ jobs:
     runs-on: linux-amd64-cpu-2-hk
     timeout-minutes: 20
     container:
-      image: quay.io/ascend-ci/vllm-ascend:ai-review
+      image: quay.io/atlas-ci/vllm-ascend-ci:lite-tools
     outputs:
       authorized: ${{ steps.authorize.outputs.authorized }}
     steps:
