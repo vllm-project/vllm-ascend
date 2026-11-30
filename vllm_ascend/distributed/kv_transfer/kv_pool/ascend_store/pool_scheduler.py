@@ -1029,7 +1029,7 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         span = self.vllm_config.num_prefill_lookahead_tokens
         tokens = request.prompt_token_ids
         index = boundary // self.hash_block_size - 1
-        if not span or boundary + span > len(tokens) or index >= len(request.block_hashes):
+        if not span or tokens is None or boundary + span > len(tokens) or index >= len(request.block_hashes):
             return {}
         prefix = block_hash_to_bytes(request.block_hashes[index])
         proof = hashlib.sha256(b"ascend-store-draft-proof-v1\0")
@@ -1069,7 +1069,8 @@ class KVPoolScheduler(BaseKVPoolScheduler):
             if page_index >= len(group_blocks) or group_blocks[page_index] == NULL_BLOCK_ID:
                 return
             puts.append(BoundaryPut(group, group_blocks[page_index], boundary))
-        assert meta.boundary_puts is not None
+        if meta.boundary_puts is None:
+            meta.boundary_puts = []
         meta.boundary_puts.extend(puts)
         if meta.boundary_put_hashes is None:
             meta.boundary_put_hashes = {}
@@ -1116,6 +1117,7 @@ class KVPoolScheduler(BaseKVPoolScheduler):
             boundary_puts=mamba_puts,
         )
         req_meta.boundary_puts = [*self._partial_tail_non_mamba_puts(req_meta), *req_meta.boundary_puts]
+        self._publish_proved_tail(request, req_meta, boundary_tokens)
         assert request.request_id not in self._finished_partial_tail_metas
         # This job has no normal save range. Pin only its exact boundary sources.
         self._in_flight_save_blocks.retain(req_meta, self._block_pool)

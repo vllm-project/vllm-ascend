@@ -294,6 +294,7 @@ def test_partial_tail_non_mamba_puts_follow_upstream_eagle_drop(blocks, expected
 def finishing_tail():
     scheduler = object.__new__(KVPoolScheduler)
     scheduler.can_put = True
+    scheduler.vllm_config = SimpleNamespace(speculative_config=None)
     scheduler.enable_partial_hash_hits = True
     scheduler.cache_coordinator = SimpleNamespace(
         mamba_group_ids=[1],
@@ -355,6 +356,28 @@ def test_finished_partial_tail_pins_exact_sources_through_next_step(finishing_ta
     tracker.complete({req_meta.event_id: 1}, scheduler._block_pool)
     scheduler._block_pool.free_blocks.assert_called_once_with([50, 3])
     assert not tracker.has_pending_work()
+
+
+def test_finished_partial_tail_publishes_proof_from_shared_prompt(finishing_tail):
+    scheduler, request = finishing_tail
+    scheduler.hash_block_size = 4
+    scheduler.cache_coordinator.eagle_proof_margin_by_group = {0: 4}
+    scheduler.vllm_config = SimpleNamespace(
+        speculative_config=SimpleNamespace(
+            disable_eagle_block_drop=True,
+            disable_lookahead_block_hashes=True,
+        ),
+        num_prefill_lookahead_tokens=2,
+    )
+    request.prompt_token_ids = list(range(request.num_prompt_tokens))
+    tables = ([1, 2, 3, 4], [50])
+
+    assert scheduler.register_finished_partial_tail(request, tables, [(1, 50, 44)]) is False
+
+    req_meta = scheduler._finished_partial_tail_metas["tail"]
+    assert req_meta.boundary_put_hashes == {(0, 44): scheduler._draft_proof_keys(request, 44)[0]}
+    assert (0, 3, 44) in req_meta.boundary_puts
+    scheduler._block_pool.touch.assert_called_once_with([3, 50])
 
 
 @pytest.mark.parametrize("offloads", [[], [(1, 50, 68)], [(0, 3, 44)], [(1, 0, 44)]])
