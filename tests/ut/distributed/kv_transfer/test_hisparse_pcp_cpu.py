@@ -195,7 +195,7 @@ def test_host_mirror_mapping_shared_across_groups_and_scheduling_steps(monkeypat
     draft_meta = metadata(decode=False)
     for md in (meta, draft_meta):
         md.hisparse_num_write_tokens = 6
-        md.hisparse_write_has_prefill = True
+        md.pcp_has_global_prefill = True
     # Step 1 uses global prefill; step 2 uses sharded decode with no prefill.
     for is_prefill, requests, states, starts, indices, expected in [
         (True, ["A", "B"], [7, 9], [0, 4, 7], [0, 3, 0, 1, 4, 0], [0, 0, -1, 0, 1, -1]),
@@ -412,7 +412,7 @@ def test_empty_query_rank_still_prepares_host_mirror(monkeypatch):
     cache.num_actual_tokens = 0  # Other PCP ranks still produce gathered KV.
     meta.hisparse_num_write_tokens = 6
     write_request_ids = torch.tensor([0, -1, -1, 1, -1, -1], dtype=torch.int32)
-    meta.hisparse_write_has_prefill = False
+    meta.pcp_has_global_prefill = False
     connector._pcp_group_metadata = [(cache, meta)]
     connector._pcp_write_request_ids = write_request_ids
     cache.runtime.eager_host_mirror = True
