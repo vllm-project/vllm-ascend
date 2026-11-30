@@ -3,6 +3,10 @@ from vllm import ModelRegistry
 
 def register_model():
     ModelRegistry.register_model(
+        "Lfm2VlForConditionalGeneration",
+        "vllm_ascend.models.lfm2_vl:AscendLfm2VLForConditionalGeneration",
+    )
+    ModelRegistry.register_model(
         "HYV4FlashForCausalLM",
         "vllm_ascend.models.hy4_flash.model:AscendHYV4FlashForCausalLM",
     )
