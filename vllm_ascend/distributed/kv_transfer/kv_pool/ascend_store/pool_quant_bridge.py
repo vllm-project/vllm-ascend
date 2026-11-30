@@ -28,7 +28,10 @@ recompute. Modes that drive raw-key native paths (load_async, layerwise,
 tp_mismatch) are gated off at init.
 """
 
+from __future__ import annotations
+
 import bisect
+from typing import Any
 
 import torch
 
@@ -49,7 +52,7 @@ MAX_CHUNK_WIRE_BYTES = 112 * 1024 * 1024
 # time), read by every consumer thread afterwards. ``gen`` guards against a
 # re-initialization with different engine cache tensors: bridges snapshot the
 # bases at construction and must not survive a mismatched generation.
-_state = {
+_state: dict[str, Any] = {
     "ready": False,
     "tensors": [],
     "tokens_per_block": 0,
@@ -57,7 +60,7 @@ _state = {
     "save_q": None,
     "load_q": None,
 }
-_BRIDGE = None
+_BRIDGE: PoolQuantBridge | None = None
 
 
 def _bridge_sync() -> None:
@@ -137,7 +140,7 @@ def init_from_pool_worker(
     return True
 
 
-def try_bridge(m_store) -> "PoolQuantBridge | None":
+def try_bridge(m_store) -> PoolQuantBridge | None:
     """Return the process-wide bridge, creating it on first use.
 
     One bridge per process (not per thread): the save and load staging
@@ -192,7 +195,7 @@ class PoolQuantBridge:
         zero-size segments (they are passed through untouched so the wire
         call keeps the native shape and per-key status codes stay aligned).
         """
-        segs = []
+        segs: list[tuple[int, int, torch.Tensor, int] | None] = []
         for addr, size in zip(addrs_j, sizes_j):
             if size <= 0:
                 segs.append(None)
@@ -225,7 +228,8 @@ class PoolQuantBridge:
         with the input key order on both put and get.
         """
         chunks = []
-        cur, cur_bytes = [], 0
+        cur: list[tuple[str, list, list, list, int]] = []
+        cur_bytes = 0
         for kstr, segs, addrs_j, sizes_j in keyed:
             wire = sum(r * (d + 4) for r, d, _v, _s in (seg for seg in segs if seg is not None))
             if cur and cur_bytes + wire > MAX_CHUNK_WIRE_BYTES:
@@ -312,7 +316,7 @@ class PoolQuantBridge:
             q = self.load_q
             keyed = [(k, self._key_segments(a, s), a, s) for k, a, s in zip(keys, addrs2d, sizes2d)]
             chunks = self._chunk_keys(keyed)
-            rets = []
+            rets: list[int] = []
             for chunk in chunks:
                 q.reset()
                 groups: dict = {}

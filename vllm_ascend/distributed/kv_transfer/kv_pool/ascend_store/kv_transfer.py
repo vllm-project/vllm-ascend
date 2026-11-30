@@ -1036,7 +1036,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
             return
 
         if not getattr(self, "_pq_dispatch_logged", None):
-            self._pq_dispatch_logged = set()
+            self._pq_dispatch_logged: set[str] = set()
         _t = type(req_meta).__name__
         if _t not in self._pq_dispatch_logged:
             self._pq_dispatch_logged.add(_t)
