@@ -21,7 +21,10 @@ def test_ascend_v1_supported_features_are_not_rejected(monkeypatch):
         lambda _: [
             "prefill context parallel",
             "dspark speculative decoding",
+            # Both spellings must be filtered: upstream renamed the entry in
+            # vLLM v0.32.0 ("dflash2 drafts" -> "DFlash candidate-head drafts").
             "dflash2 drafts",
+            "DFlash candidate-head drafts",
             "pipeline parallelism with async scheduling",
             "diffusion models",
         ],

@@ -69,6 +69,70 @@ class AscendDflash2Proposer(AscendDflashProposer):
         self._anchor_indices = (
             torch.arange(self.max_batch_size, device=self.device, dtype=torch.int64) * num_query_per_req
         )
+        self._selector_input_buffers = self._allocate_selector_input_buffers()
+
+    def _allocate_selector_input_buffers(
+        self,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        """Persistent buffers for the compiled selector, or ``None`` when unused.
+
+        ``ACLGraphWrapper`` replays with the pointers recorded at capture time and
+        does not copy runtime inputs into static buffers, so every input of the
+        independently compiled ``CandidateSelector`` must live at a stable address.
+        The buffers are only needed when the draft actually runs in a piecewise
+        ACL graph; eager and full-graph-only configurations keep the zero-copy
+        path.
+        """
+        compilation_config = getattr(self, "compilation_config", None)
+        if (
+            not getattr(self, "use_cuda_graph", False)
+            or compilation_config is None
+            or not compilation_config.cudagraph_mode.has_piecewise_cudagraphs()
+        ):
+            return None
+
+        candidate_shape = (self.max_batch_size, self.num_speculative_tokens, self.selector_top_k)
+        return (
+            torch.empty(candidate_shape, dtype=torch.int64, device=self.device),
+            torch.empty(candidate_shape, dtype=torch.float32, device=self.device),
+            torch.empty(
+                (self.max_batch_size, self.num_speculative_tokens, self.hidden_size),
+                dtype=self.dtype,
+                device=self.device,
+            ),
+            torch.empty(self.max_batch_size, dtype=self.input_ids.dtype, device=self.device),
+        )
+
+    def _stage_selector_inputs(
+        self,
+        candidate_ids: torch.Tensor,
+        unary_logits: torch.Tensor,
+        hidden: torch.Tensor,
+        anchor_token_ids: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Refresh the persistent selector inputs and return the buffer views.
+
+        Without buffers (no piecewise graph) the inputs are passed through
+        unchanged, so the eager path pays no copy.
+        """
+        buffers = getattr(self, "_selector_input_buffers", None)
+        if buffers is None:
+            return candidate_ids, unary_logits, hidden, anchor_token_ids
+
+        num_reqs = hidden.shape[0]
+        num_steps = hidden.shape[1]
+        if num_reqs > self.max_batch_size or num_steps > self.num_speculative_tokens:
+            raise ValueError(
+                "DFlash2 selector staging buffers are too small: got "
+                f"batch={num_reqs} steps={num_steps}, capacity "
+                f"batch={self.max_batch_size} steps={self.num_speculative_tokens}."
+            )
+
+        staged_candidates = buffers[0][:num_reqs, :num_steps].copy_(candidate_ids)
+        staged_logits = buffers[1][:num_reqs, :num_steps].copy_(unary_logits)
+        staged_hidden = buffers[2][:num_reqs, :num_steps].copy_(hidden)
+        staged_anchors = buffers[3][:num_reqs].copy_(anchor_token_ids)
+        return staged_candidates, staged_logits, staged_hidden, staged_anchors
 
     def _maybe_share_lm_head(self, model: nn.Module) -> None:
         if getattr(self.model, "draft_id_to_target_id", None) is not None:
@@ -98,10 +162,14 @@ class AscendDflash2Proposer(AscendDflashProposer):
         candidate_ids = candidate_ids.view(num_reqs, num_steps, self.selector_top_k)
         unary_logits = unary_logits.view_as(candidate_ids)
         anchor_token_ids = self.input_ids[self._anchor_indices[:num_reqs]]
-        scores = self.model.model.candidate_selector(
+        # The selector is a separately compiled module: under a piecewise ACL
+        # graph its inputs must be refreshed in place, otherwise replay reads the
+        # capture-time pointers and faults (CANN 507011 / invalid GM address).
+        selector_inputs = self._stage_selector_inputs(
             candidate_ids,
             unary_logits,
             hidden,
             anchor_token_ids,
         )
+        scores = self.model.model.candidate_selector(*selector_inputs)
         return greedy_select_path(candidate_ids, scores).reshape(-1), None
