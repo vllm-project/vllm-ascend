@@ -12,15 +12,10 @@ from vllm_ascend.hisparse.cache_ops import HiSparseNPUOps
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
 
-@pytest.fixture(autouse=True)
-def _require_arch22():
-    if not torch.npu.is_available():
-        pytest.skip("requires an Ascend NPU")
-    if get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3):
-        pytest.skip("requires the arch22 kernel")
-    if not hasattr(torch.ops._C_ascend, "hisparse_resolve_residency"):
-        import vllm_ascend.vllm_ascend_C  # type: ignore[import-not-found, import-untyped]  # noqa: F401
-    assert hasattr(torch.ops._C_ascend, "hisparse_resolve_residency"), "rebuild the arch22 extension"
+pytestmark = pytest.mark.skipif(
+    not torch.npu.is_available() or get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3),
+    reason="requires the arch22 kernel on an Ascend NPU",
+)
 
 
 @contextmanager
