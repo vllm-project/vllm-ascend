@@ -5,6 +5,7 @@
 
 from collections.abc import Sequence
 from contextlib import nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import wraps
 from inspect import signature
@@ -21,6 +22,10 @@ from vllm.distributed.eplb import eplb_communicator as _eplb_communicator
 from vllm.distributed.eplb import eplb_state as _eplb_state
 from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import routed_experts as _routed_experts
+from vllm.model_executor.model_loader import base_loader as _base_loader
+from vllm.model_executor.model_loader import default_loader as _default_loader
+from vllm.model_executor.model_loader import ep_weight_filter as _ep_weight_filter
+from vllm.model_executor.model_loader import utils as _loader_utils
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import PIN_MEMORY
 
@@ -35,6 +40,7 @@ from vllm_ascend.distributed.eplb.eplb_state import (
     refresh_model_routing_tables,
 )
 from vllm_ascend.distributed.eplb.explicit_transfer import stage_explicit_layer_transfer
+from vllm_ascend.distributed.eplb.placement import ACTIVE_STATIC_CONTROLLER
 from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
 
 _PATCH_MARKER = "_vllm_ascend_eplb_patch"
@@ -42,6 +48,10 @@ _PATCH_MARKER = "_vllm_ascend_eplb_patch"
 # target on its per-model communicator until the last workspace commit.
 _EXPLICIT_TRANSFER_TARGET_ATTR = "_vllm_ascend_explicit_transfer_target"
 _ASCEND_EPLB_POLICIES = ("default", "stair")
+# Sentinel telling build_expert_params_mapping to omit redundant weight aliases
+# when static EPLB maps logical expert IDs directly to local slots.
+_STATIC_EXPERT_MAPPING_EP_SIZE = -1
+_STATIC_FILTER_IDS: ContextVar[set[int] | None] = ContextVar("vllm_ascend_static_eplb_filter_ids", default=None)
 
 
 @dataclass
@@ -414,18 +424,36 @@ def _with_expert_mapping_ep_size(original, ep_size_getter):
 
 def _patch_initial_expert_layout() -> None:
     build_map = _eplb_state.EplbState.build_initial_global_physical_to_logical_map
-    if "ep_size" in signature(build_map).parameters:
-        return
-    _eplb_state.EplbState.build_initial_global_physical_to_logical_map = staticmethod(
-        _build_distributed_initial_expert_map
-    )
+    if "ep_size" not in signature(build_map).parameters:
+        _eplb_state.EplbState.build_initial_global_physical_to_logical_map = staticmethod(
+            _build_distributed_initial_expert_map
+        )
     routed_experts = _routed_experts.RoutedExperts
+
+    original_build = routed_experts.build_expert_params_mapping
+    if not getattr(original_build, _PATCH_MARKER, False):
+        build_signature = signature(original_build)
+
+        @wraps(original_build)
+        def _build_expert_params_mapping(*args, **kwargs):
+            if EXPERT_MAPPING_EP_SIZE.get() == _STATIC_EXPERT_MAPPING_EP_SIZE:
+                bound = build_signature.bind(*args, **kwargs)
+                bound.arguments["num_redundant_experts"] = 0
+                return original_build(*bound.args, **bound.kwargs)
+            return original_build(*args, **kwargs)
+
+        setattr(_build_expert_params_mapping, _PATCH_MARKER, True)
+        routed_experts.build_expert_params_mapping = staticmethod(_build_expert_params_mapping)
 
     original_get = routed_experts.get_expert_mapping
     if not getattr(original_get, _PATCH_MARKER, False):
         routed_experts.get_expert_mapping = _with_expert_mapping_ep_size(
             original_get,
-            lambda self, *_args, **_kwargs: self.moe_config.ep_size,
+            lambda self, *_args, **_kwargs: (
+                _STATIC_EXPERT_MAPPING_EP_SIZE
+                if getattr(self, "_static_logical_to_local_slot", None) is not None
+                else self.moe_config.ep_size
+            ),
         )
 
     original_make = routed_experts.make_expert_params_mapping
@@ -434,10 +462,13 @@ def _patch_initial_expert_layout() -> None:
 
         def model_ep_size(*args, **kwargs):
             bound = make_signature.bind(*args, **kwargs)
+            model = bound.arguments["model"]
+            modules = [module for module in model.modules() if isinstance(module, routed_experts)]
+            if any(getattr(module, "_static_logical_to_local_slot", None) is not None for module in modules):
+                return _STATIC_EXPERT_MAPPING_EP_SIZE
             if not bound.arguments.get("num_redundant_experts", 0):
                 return 1
-            model = bound.arguments["model"]
-            ep_sizes = {module.moe_config.ep_size for module in model.modules() if isinstance(module, routed_experts)}
+            ep_sizes = {module.moe_config.ep_size for module in modules}
             if len(ep_sizes) > 1:
                 raise RuntimeError("MRV2 redundant expert loading requires one EP size")
             return ep_sizes.pop() if ep_sizes else 1
@@ -851,6 +882,13 @@ def _wrap_move_to_workspace(original_move):
                 result = original_move(*bound.args, **bound.kwargs)
             if layer_idx is not None:
                 refresh_model_routing_tables(model_state, layer_idx)
+                export_map = getattr(model_state, "_placement_export_map", None)
+                committed_layer_map = getattr(pending_result, "new_physical_to_logical_map", None)
+                if export_map is not None and committed_layer_map is not None:
+                    export_map[layer_idx].copy_(committed_layer_map)
+                    on_committed = getattr(model_state, "_on_placement_layer_committed", None)
+                    if on_committed is not None:
+                        on_committed()
                 if full_target is not None and hasattr(full_target, "predicted_mean_ratios"):
                     predicted_ratio = full_target.predicted_mean_ratios[layer_idx]
                     if np.isfinite(predicted_ratio):
@@ -890,6 +928,69 @@ def _wrap_move_to_workspace(original_move):
     return _move_to_workspace
 
 
+def _patch_static_weight_loading() -> None:
+    original_init = _loader_utils.initialize_model
+    if not getattr(original_init, _PATCH_MARKER, False):
+        init_signature = signature(original_init)
+
+        @wraps(original_init)
+        def _initialize_model(*args, **kwargs):
+            controller = ACTIVE_STATIC_CONTROLLER.get()
+            if controller is None:
+                return original_init(*args, **kwargs)
+            token = ACTIVE_STATIC_CONTROLLER.set(None)
+            try:
+                model = original_init(*args, **kwargs)
+            finally:
+                ACTIVE_STATIC_CONTROLLER.reset(token)
+            bound = init_signature.bind(*args, **kwargs)
+            bound.apply_defaults()
+            vllm_config = bound.arguments["vllm_config"]
+            model_config = bound.arguments["model_config"] or vllm_config.model_config
+            controller.bind_model_for_static_load(model, vllm_config, model_config)
+            return model
+
+        setattr(_initialize_model, _PATCH_MARKER, True)
+        _loader_utils.initialize_model = _initialize_model
+        _base_loader.initialize_model = _initialize_model
+
+    default_cls = _default_loader.DefaultModelLoader
+    original_filter = getattr(default_cls, "_init_ep_weight_filter", None)
+    if original_filter is not None and not getattr(original_filter, _PATCH_MARKER, False):
+
+        @wraps(original_filter)
+        def _init_ep_weight_filter(self, model, model_config):
+            slots = [s for m in model.modules() if (s := getattr(m, "_static_logical_to_local_slot", None)) is not None]
+            if not slots:
+                return original_filter(self, model, model_config)
+            token = _STATIC_FILTER_IDS.set({eid for s in slots for eid in s})
+            try:
+                return original_filter(self, model, model_config)
+            finally:
+                _STATIC_FILTER_IDS.reset(token)
+
+        setattr(_init_ep_weight_filter, _PATCH_MARKER, True)
+        default_cls._init_ep_weight_filter = _init_ep_weight_filter  # type: ignore[method-assign]
+
+    original_compute = _ep_weight_filter.compute_eplb_local_expert_ids
+    if not getattr(original_compute, _PATCH_MARKER, False):
+
+        @wraps(original_compute)
+        def _compute_eplb_local_expert_ids(num_experts, num_redundant_experts, ep_size, ep_rank):
+            static_ids = _STATIC_FILTER_IDS.get()
+            if static_ids is not None:
+                return static_ids if ep_size > 1 else None
+            token = EXPERT_MAPPING_EP_SIZE.set(ep_size)
+            try:
+                return original_compute(num_experts, num_redundant_experts, ep_size, ep_rank)
+            finally:
+                EXPERT_MAPPING_EP_SIZE.reset(token)
+
+        setattr(_compute_eplb_local_expert_ids, _PATCH_MARKER, True)
+        _ep_weight_filter.compute_eplb_local_expert_ids = _compute_eplb_local_expert_ids
+        _default_loader.compute_eplb_local_expert_ids = _compute_eplb_local_expert_ids
+
+
 def _patch_async_move_to_workspace() -> None:
     original_move = _eplb_state._move_to_workspace
     if not getattr(original_move, _PATCH_MARKER, False):
@@ -904,3 +1005,4 @@ _patch_communicator_factory()
 _patch_explicit_transfer_execution()
 _patch_changed_layer_transfer()
 _patch_async_move_to_workspace()
+_patch_static_weight_loading()
