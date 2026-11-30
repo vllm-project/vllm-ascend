@@ -364,7 +364,9 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             sock.setsockopt(SocketOption.SNDTIMEO, timeout)
             sock.setsockopt(SocketOption.RCVTIMEO, timeout)
             ensure_zmq_send(sock, msgspec.msgpack.encode((b"get_meta_msg", params["consumer_engine_id"])), path)
-            metadata = msgspec.msgpack.decode(ensure_zmq_recv(sock, path), type=MooncakeTransferMetadataGroups)
+            metadata: MooncakeTransferMetadataGroups = msgspec.msgpack.decode(
+                ensure_zmq_recv(sock, path), type=MooncakeTransferMetadataGroups
+            )
         finally:
             sock.close(linger=0)
         if metadata.engine_id != params["consumer_engine_id"]:
