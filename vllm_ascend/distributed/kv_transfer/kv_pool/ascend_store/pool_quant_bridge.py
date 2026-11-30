@@ -213,9 +213,9 @@ class PoolQuantBridge:
             limit = self._bases[i] + t.numel() * t.element_size()
             if addr + size > limit:
                 raise ValueError(f"pool_quant: addr {addr} crosses registered cache end")
-            flat = t.view(torch.uint8).flatten()
-            off = addr - self._bases[i]
-            view = flat[off : off + size].view(torch.bfloat16).view(rows, dkv)
+            flat = t.view(-1)
+            off = (addr - self._bases[i]) // 2
+            view = flat[off : off + size // 2].view(rows, dkv)
             segs.append((rows, dkv, view, size))
         return segs
 
