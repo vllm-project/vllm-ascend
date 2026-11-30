@@ -9,19 +9,15 @@ import time
 import traceback
 from pathlib import Path
 
+LORA_RANK = 8
+LORA_ALPHA = 16
+
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", required=True)
     parser.add_argument("--directory", required=True, type=Path)
-    parser.add_argument("--profiles", nargs="+", default=["indexer", "mlp", "shared", "experts", "all"])
-    parser.add_argument("--max-loras", type=int, default=1)
-    parser.add_argument("--target-modules", nargs="+")
-    parser.add_argument("--max-num-seqs", type=int)
-    parser.add_argument("--tp", type=int, default=1)
-    parser.add_argument("--rank", type=int, choices=(8, 16, 128), default=8)
-    parser.add_argument("--alpha", type=int)
-    parser.add_argument("--ep", action="store_true")
+    parser.add_argument("--tp", type=int, choices=(1, 2), default=1)
     args = parser.parse_args()
     args.directory.mkdir(parents=True, exist_ok=False)
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -32,8 +28,10 @@ def main():
     from vllm.lora.request import LoRARequest
 
     torch.set_num_threads(8)
-    target_modules = args.target_modules if args.target_modules is not None else list(CORE_TARGETS)
-    max_num_seqs = args.max_num_seqs if args.max_num_seqs is not None else max(1, args.max_loras + 1)
+    profiles = ["attention", "indexer", "mlp", "shared"]
+    target_modules = [target for target in CORE_TARGETS if args.tp == 1 or target != "experts"]
+    if args.tp == 1:
+        profiles.append("experts")
     llm = None
     report = {
         "cases": [],
@@ -42,12 +40,11 @@ def main():
         "started": time.time(),
         "config": {
             "tp": args.tp,
-            "ep": args.ep,
-            "max_loras": args.max_loras,
-            "rank": args.rank,
-            "alpha": args.alpha if args.alpha is not None else 2 * args.rank,
+            "max_loras": 1,
+            "rank": LORA_RANK,
+            "alpha": LORA_ALPHA,
             "target_modules": target_modules,
-            "max_num_seqs": max_num_seqs,
+            "max_num_seqs": 1,
         },
     }
 
@@ -59,20 +56,20 @@ def main():
             model=args.model,
             dtype="bfloat16",
             enable_lora=True,
-            max_loras=args.max_loras,
-            max_cpu_loras=max(2, args.max_loras),
-            max_lora_rank=args.rank,
+            max_loras=1,
+            max_cpu_loras=2,
+            max_lora_rank=LORA_RANK,
             lora_dtype="bfloat16",
             lora_target_modules=target_modules,
             enforce_eager=True,
             tensor_parallel_size=args.tp,
             data_parallel_size=1,
-            enable_expert_parallel=args.ep,
+            enable_expert_parallel=False,
             language_model_only=True,
             enable_prefix_caching=False,
             enable_chunked_prefill=False,
             skip_tokenizer_init=True,
-            max_num_seqs=max_num_seqs,
+            max_num_seqs=1,
             max_model_len=256,
             max_num_batched_tokens=256,
             block_size=128,
@@ -100,7 +97,7 @@ def main():
         base = generate()
         report["base"] = base
         persist()
-        for profile in args.profiles:
+        for profile in profiles:
             targets = select_targets(inventory, profile)
             first_a = None
             for variant in ("zero", "a", "b"):
@@ -114,8 +111,8 @@ def main():
                         args.directory / f"{profile}-{variant}",
                         targets,
                         variant=variant,
-                        rank=args.rank,
-                        alpha=args.alpha if args.alpha is not None else 2 * args.rank,
+                        rank=LORA_RANK,
+                        alpha=LORA_ALPHA,
                     )
                     request = LoRARequest(f"{profile}-{variant}", 1, str(path))
                     assert llm.llm_engine.add_lora(request)

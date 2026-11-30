@@ -110,16 +110,11 @@ def select_targets(inventory, profile):
     groups = {
         "attention": {"q", "k", "v", "o"},
         "indexer": {"index_q", "index_k"},
-        "attention-index": {"q", "k", "v", "o", "index_q", "index_k"},
         "mlp": {"mlp_gate", "mlp_up", "mlp_down"},
         "shared": {"shared_gate", "shared_up", "shared_down"},
         "experts": {"expert_w1", "expert_w2", "expert_w3"},
     }
-    kinds = groups.get(profile, {profile})
-    selected = [row for row in inventory if profile == "all" or row["kind"] in kinds]
-    if profile == "expert-subset":
-        last = max(row["expert"] for row in inventory if "expert" in row)
-        selected = [row for row in inventory if row.get("expert") in {0, 3, last}]
+    selected = [row for row in inventory if row["kind"] in groups[profile]]
     if not selected:
         raise ValueError(f"The real model has no targets for profile {profile!r}")
     return selected
@@ -365,63 +360,4 @@ class ScopeWorker:
                     result[name] = check_experts(layer, name, factors, slot)
                 else:
                     result[name] = [check_linear(layer, rows, factors, slot)]
-        return result
-
-    def m31_trace_start(self, kind="batch"):
-        if kind not in {"batch", "indexer"}:
-            raise ValueError("Unknown M3 diagnostic trace")
-        if getattr(self, "_m31_trace_handles", None):
-            raise ValueError("An M3 trace is already active")
-        self._m31_trace_records = []
-        self._m31_trace_handles = []
-        manager = self.model_runner.lora_manager._adapter_manager
-        if kind == "batch":
-            name = next(name for name in manager.modules if name.endswith(".self_attn.qkv_proj"))
-
-            def batch_hook(layer, args):
-                rows = args[0].shape[0]
-                indices = layer.punica_wrapper.token_lora_indices[:rows].detach().cpu().tolist()
-                self._m31_trace_records.append(
-                    {
-                        "kind": "batch",
-                        "rows": rows,
-                        "slots": sorted(set(indices)),
-                        "slot_ids": list(manager.lora_index_to_id),
-                    }
-                )
-
-            self._m31_trace_handles.append(manager.modules[name].register_forward_pre_hook(batch_hook))
-        else:
-
-            def tensor_identity(value):
-                raw = value.detach().cpu().contiguous()
-                return {
-                    "shape": list(raw.shape),
-                    "sha256": hashlib.sha256(raw.view(torch.uint8).numpy().tobytes()).hexdigest(),
-                }
-
-            def index_hook(layer, args, output):
-                self._m31_trace_records.append(
-                    {
-                        "kind": "indexer",
-                        "query": tensor_identity(args[0]),
-                        "selection": [
-                            tensor_identity(value) if isinstance(value, torch.Tensor) else None for value in output
-                        ],
-                    }
-                )
-
-            for name, layer in self.model_runner.model.named_modules():
-                if name.endswith(".self_attn.indexer"):
-                    self._m31_trace_handles.append(layer.register_forward_hook(index_hook))
-            if not self._m31_trace_handles:
-                raise ValueError("No real M3 indexer module found")
-        return {"kind": kind, "hooks": len(self._m31_trace_handles)}
-
-    def m31_trace_stop(self):
-        for handle in self._m31_trace_handles:
-            handle.remove()
-        self._m31_trace_handles = []
-        result = self._m31_trace_records
-        self._m31_trace_records = []
         return result
