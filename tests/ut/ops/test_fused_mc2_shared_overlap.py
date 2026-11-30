@@ -741,3 +741,76 @@ def test_shared_forward_without_stage_events_preserves_deferred_aux_reduce_scatt
         ("shared_reduce_scatter", "aux"),
     ]
     main_stream.wait_stream.assert_not_called()
+
+
+@pytest.mark.parametrize("has_early_finish_hook", [False, True])
+def test_forward_impl_handles_unset_forward_context(monkeypatch, has_early_finish_hook):
+    class _UnsetForwardContextProxy:
+        def __init__(self) -> None:
+            self.accessed = False
+
+        @property
+        def moe_comm_type(self):
+            self.accessed = True
+            raise AssertionError(
+                "Forward context is not set. Please use set_forward_context to set the forward context."
+            )
+
+    hidden_states = torch.randn(2, 4)
+    router_logits = torch.randn(2, 3)
+    routed_out = torch.randn(2, 4)
+    shared_out = torch.randn(2, 4)
+    milestones = RoutedMoEMilestones()
+    submitted_gate_up = SubmittedSharedExpertGateUp(
+        hidden_states=hidden_states,
+        gate_up=torch.randn(2, 8),
+        gate_up_input_scale=None,
+        local_dp_metadata=None,
+        path=SharedExpertMLPPath.LINEAR_WRAPPER,
+    )
+
+    shared_forward = MagicMock(return_value=shared_out)
+    early_finish_mock = MagicMock()
+    shared_stub = SimpleNamespace(
+        multistream_overlap=True,
+        parallel_mode=MagicMock(return_value=SharedExpertParallelMode.TENSOR_PARALLEL),
+        prepare_input_before_routed=MagicMock(return_value=PreparedSharedExpertInput(hidden_states)),
+        prepare_for_router_overlap=MagicMock(return_value=object()),
+        enqueue_gate_up_after_router=MagicMock(return_value=submitted_gate_up),
+        forward=shared_forward,
+    )
+    if has_early_finish_hook:
+        shared_stub.enqueue_finish_mlp_for_fused_routed = early_finish_mock
+
+    runner = AscendMoERunner.__new__(AscendMoERunner)
+    nn.Module.__init__(runner)
+    runner.routed_input_transform = None
+    runner.routed_output_transform = None
+    runner.ascend_shared_experts = shared_stub
+    runner.routed_experts = SimpleNamespace(forward_impl=MagicMock(return_value=(routed_out, milestones)))
+    runner._sequence_parallel_context = MagicMock(return_value=nullcontext())
+
+    unset_ctx = _UnsetForwardContextProxy()
+    current_stream = MagicMock()
+    monkeypatch.setattr(AscendMoERunner, "is_internal_router", property(lambda _: False))
+    monkeypatch.setattr(fused_moe_module.torch.npu, "current_stream", lambda: current_stream)
+    monkeypatch.setattr(fused_moe_module, "_EXTRA_CTX", unset_ctx)
+    monkeypatch.setattr(
+        "vllm_ascend.ops.fused_moe.moe_mlp.get_ascend_config",
+        lambda: SimpleNamespace(multistream_overlap_shared_expert=True),
+    )
+
+    result = runner._forward_impl(
+        hidden_states,
+        router_logits,
+        shared_experts_input=None,
+    )
+
+    assert result == (shared_out, routed_out)
+    assert unset_ctx.accessed is has_early_finish_hook
+    early_finish_mock.assert_not_called()
+    shared_forward.assert_called_once()
+    assert shared_forward.call_args.kwargs == {
+        "defer_output_wait": False,
+        "submitted_gate_up": submitted_gate_up,
+    }
