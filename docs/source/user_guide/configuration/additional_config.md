@@ -435,5 +435,11 @@ The budget counts non-root nodes per request. With budget 32, the target
 verifies up to 33 rows per request and the draft runs 16 query rows.
 Asynchronous scheduling reserves space for every proposed tree node.
 
-MegaTree uses greedy verification and a draft checkpoint with contiguous
-rank-256 BF16 codebooks. Keep the pipeline and context parallel sizes at 1.
+MegaTree supports greedy decoding and temperature sampling with `top_k` and
+`top_p`. The target samples each verification row using the request's
+sampling parameters, then follows the matching tree branch. Temperature
+sampling requires `min_p=0`. Logprobs, structured outputs, and other logits
+processors are currently unsupported.
+
+Use a DFlash2 draft checkpoint with contiguous rank-256 BF16 codebooks and
+pipeline and context parallel sizes of 1.

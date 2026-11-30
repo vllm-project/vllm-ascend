@@ -2,6 +2,7 @@
 
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 import torch_npu
@@ -9,16 +10,21 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
+from vllm.v1.worker.gpu.sample import states as sampling_states_module
 
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.ops.gdn_attn_builder import AscendGDNAttentionMetadataBuilder
 from vllm_ascend.ops.gdn_tree_triton import npu_recurrent_gated_delta_rule_tree_triton
+from vllm_ascend.ops.triton.sample.categorical_sample import categorical_sample
 from vllm_ascend.ops.triton.spec_decode.tree.tree_conv import tree_causal_conv1d_triton
 from vllm_ascend.worker.v2.model_states.tree_mamba_hybrid import AscendTreeMambaHybridModelState
+from vllm_ascend.worker.v2.sample.gumbel import apply_temperature
 from vllm_ascend.worker.v2.spec_decode.tree.acceptance import TreeAcceptance
 from vllm_ascend.worker.v2.spec_decode.tree.commit import TreeCommitCoordinator
 from vllm_ascend.worker.v2.spec_decode.tree.kv_compaction import TreeKVCacheCompactor
 from vllm_ascend.worker.v2.spec_decode.tree.metrics import TreeGraphStats
+from vllm_ascend.worker.v2.spec_decode.tree.rejection_sampler import TreeRejectionSampler
 
 _DRAFT_DEPTH = 15
 _LIVE_ROWS = 2
@@ -303,3 +309,102 @@ def test_padded_full_decode_tree_commit_survives_cross_request_slot_reuse():
             next_tokens[request] = next_token
 
     assert model_state.tree_graph_stats.snapshot()["post"]["replays"] == 2
+
+
+@pytest.mark.e2e_coverage(
+    arch="mamba_ssm",
+    feature="spec_decode",
+    parallel="",
+    deploy="",
+    hardware="A2",
+    quantization="BF16",
+    graph_mode="",
+)
+@pytest.mark.parametrize(
+    ("top_k", "top_p"),
+    [(2, 1.0), (128, 0.6), (2, 0.6)],
+    ids=["top-k", "top-p", "both"],
+)
+@torch.inference_mode()
+def test_tree_verification_uses_filtered_target_samples(monkeypatch, top_k, top_p):
+    device = torch.device("npu")
+    # Exercise the same temperature implementation installed by the Ascend
+    # worker patch without starting an engine for this sampler regression.
+    monkeypatch.setattr(sampling_states_module, "apply_temperature", apply_temperature)
+
+    def tensor(values, dtype=torch.int32):
+        return torch.tensor(values, dtype=dtype, device=device)
+
+    def sampling_buffer(values, dtype):
+        cpu = torch.tensor(values, dtype=dtype)
+        return SimpleNamespace(np=cpu.numpy(), gpu=cpu.to(device))
+
+    states = sampling_states_module.SamplingStates.__new__(sampling_states_module.SamplingStates)
+    states.vocab_size = 128
+    states.temperature = sampling_buffer([0.0, 0.8], torch.float32)
+    states.top_k = sampling_buffer([states.vocab_size, top_k], torch.int32)
+    states.top_p = sampling_buffer([1.0, top_p], torch.float32)
+    states.seeds = sampling_buffer([11, 67], torch.int64)
+    sampler = TreeRejectionSampler.__new__(TreeRejectionSampler)
+    sampler.sampler = SimpleNamespace(
+        sampling_states=states,
+        use_fp64_gumbel=False,
+        compute_nans=False,
+        req_states=SimpleNamespace(prefill_len=SimpleNamespace(gpu=tensor([1, 1]))),
+    )
+    sampler.device = device
+    sampler.num_speculative_steps = 2
+    sampler.async_scheduling = True
+    sampler._result_buf = None
+    sampler._buf_cap_reqs = 0
+
+    # Request 1 selects the second sibling and then a bonus token.
+    # Request 0 uses greedy and rejects both children of its root.
+    batch = SimpleNamespace(
+        num_reqs=2,
+        idx_mapping=tensor([1, 0]),
+        idx_mapping_np=np.array([1, 0]),
+        expanded_idx_mapping=tensor([1, 1, 1, 0, 0, 0]),
+        positions=tensor([11, 12, 12, 32, 33, 33], torch.long),
+        logits_indices=tensor([0, 1, 2, 3, 4, 5], torch.long),
+        cu_num_logits=tensor([0, 3, 6]),
+        query_start_loc=tensor([0, 3, 6]),
+        seq_lens=tensor([14, 35]),
+        tree_tokens=tensor([[3, 4], [1, 2]], torch.long),
+        tree_depths=tensor([[1, 1], [1, 1]]),
+        tree_parents=tensor([[0, 0], [0, 0]]),
+        tree_num_nodes=tensor([2, 2]),
+        tree_visibility=tensor([[[True, False], [False, True]]] * 2, torch.bool),
+        tree_first_child=tensor([[1, -1, -1], [1, -1, -1]]),
+        tree_next_sibling=tensor([[-1, 2, -1], [-1, 2, -1]]),
+    )
+    # Check the NPU filter and the seeded target draw against the vLLM
+    # reference on non-degenerate logits before checking path commitment.
+    base = torch.linspace(-5, 1, states.vocab_size)
+    cpu_logits = torch.stack([base.roll(7 * row) for row in range(6)]).to(torch.bfloat16)
+    reference_logits = cpu_logits.float()
+    reference_logits[:3].div_(states.temperature.np[1])
+    k_cpu = torch.tensor([top_k] * 3 + [states.vocab_size] * 3, dtype=torch.int32)
+    p_cpu = torch.tensor([top_p] * 3 + [1.0] * 3, dtype=torch.float32)
+    reference_logits = apply_top_k_top_p_pytorch(reference_logits, k_cpu, p_cpu)
+    expected_samples = categorical_sample(
+        reference_logits.to(device),
+        batch.expanded_idx_mapping,
+        states.temperature.gpu,
+        states.seeds.gpu,
+        batch.positions,
+        apply_temperature=False,
+        is_drafting=False,
+    )
+    torch.testing.assert_close(sampler._sample_target_tokens(cpu_logits.to(device), batch), expected_samples)
+
+    logits = torch.full((6, states.vocab_size), -32, dtype=torch.bfloat16, device=device)
+    logits.scatter_(1, tensor([[4], [8], [7], [9], [6], [5]], torch.long), 32)
+
+    result = sampler(logits, batch)
+
+    assert result.sampled_token_ids.cpu().tolist() == [[4, 7, -1], [9, -1, -1]]
+    assert result.num_sampled.cpu().tolist() == [2, 1]
+    assert result.num_rejected.cpu().tolist() == [1, 2]
+    assert batch.tree_acceptance.path_node_ids.cpu().tolist() == [[2, -1], [-1, -1]]
+    assert batch.tree_acceptance.last_accepted_node_id.cpu().tolist() == [2, 0]

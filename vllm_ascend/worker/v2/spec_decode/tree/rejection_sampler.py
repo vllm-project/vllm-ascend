@@ -7,6 +7,7 @@ from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
 
 from vllm_ascend.ops.triton.sample.categorical_sample import categorical_sample
 from vllm_ascend.ops.triton.spec_decode.tree.greedy_reject import verify_tree_greedy
+from vllm_ascend.worker.v2.sample.apply_top_k_top_p import apply_top_k_top_p
 from vllm_ascend.worker.v2.spec_decode.tree.acceptance import TreeAcceptance
 from vllm_ascend.worker.v2.spec_decode.tree.layout import TreeLayout
 
@@ -73,23 +74,7 @@ class TreeRejectionSampler(RejectionSampler):
         acceptance.active.copy_(~is_chunked & (num_logits > 0) & (query_cu[1:] > query_cu[:-1]))
         num_verifiable_draft_nodes = tree.verifiable_draft_node_counts(query_cu, cu)
         sampled = self._sampled_buf[:num_reqs]
-        sampling_states = self.sampler.sampling_states
-        temperatures = sampling_states.temperature.np[input_batch.idx_mapping_np]
-        if np.any(temperatures != 0):
-            # Use logical positions for RNG. Sibling nodes share a position,
-            # and only the row on the accepted path can supply the next token.
-            target_token_ids = categorical_sample(
-                logits,
-                input_batch.expanded_idx_mapping,
-                sampling_states.temperature.gpu,
-                sampling_states.seeds.gpu,
-                input_batch.positions[input_batch.logits_indices],
-                apply_temperature=True,
-                is_drafting=False,
-                use_fp64=self.sampler.use_fp64_gumbel,
-            )
-        else:
-            target_token_ids = logits.argmax(dim=-1)
+        target_token_ids = self._sample_target_tokens(logits, input_batch)
 
         verify_tree_greedy(
             tree.tokens,
@@ -119,4 +104,34 @@ class TreeRejectionSampler(RejectionSampler):
             num_nans=num_nans,
             num_sampled=num_sampled,
             num_rejected=num_rejected,
+        )
+
+    def _sample_target_tokens(self, logits: torch.Tensor, input_batch: InputBatch) -> torch.Tensor:
+        """Apply the target sampling policy independently to each verified node."""
+        states = self.sampler.sampling_states
+        request_indices = input_batch.idx_mapping_np
+        if not np.any(states.temperature.np[request_indices] != 0):
+            return logits.argmax(dim=-1)
+
+        row_requests = input_batch.expanded_idx_mapping
+        top_k, top_p, has_topp_only_rows = states.get_top_k_top_p(row_requests, request_indices, logits.shape[-1])
+        needs_filtering = top_k is not None or top_p is not None
+        if needs_filtering:
+            # Use the same FP32 precision and order as MRV2 sampling. Top-p
+            # thresholds depend on temperature, so scale before masking.
+            logits = logits.float()
+            states.apply_temperature(logits, row_requests, request_indices)
+            logits = apply_top_k_top_p(logits, top_k, top_p, has_topp_only_rows=has_topp_only_rows)
+
+        # The same request seed and logical position supply the draw used by
+        # normal target decoding. Only the verified path's samples are emitted.
+        return categorical_sample(
+            logits,
+            row_requests,
+            states.temperature.gpu,
+            states.seeds.gpu,
+            input_batch.positions[input_batch.logits_indices],
+            apply_temperature=not needs_filtering,
+            is_drafting=False,
+            use_fp64=self.sampler.use_fp64_gumbel,
         )

@@ -375,12 +375,8 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
             or params.repetition_penalty != 1
         ):
             raise ValueError("MegaTree requires sampling without logit processors or output logprobs")
-        if (
-            params is not None
-            and params.temperature > 0
-            and (params.top_k > 0 or params.top_p != 1.0 or params.min_p != 0.0)
-        ):
-            raise ValueError("MegaTree temperature sampling requires top_k=0 or -1, top_p=1, and min_p=0")
+        if params is not None and params.temperature > 0 and params.min_p != 0.0:
+            raise ValueError("MegaTree temperature sampling requires min_p=0")
         super().add_request(req_index, new_req_data)
         # The path stored here belongs to the request that occupied this slot
         # before. A new request prefills its own conv state, so its first tree
