@@ -2315,10 +2315,7 @@ Select the tab for the target hardware.
                     {
                         "kv_connector":"MooncakeConnectorV2",
                         "kv_role":"kv_producer",
-                        "kv_port":"30000",
-                        "kv_connector_extra_config": {
-                            "use_layerwise": false
-                        }
+                        "kv_port":"30000"
                     },
                     {
                         "kv_connector":"AscendStoreConnector",
@@ -2429,10 +2426,7 @@ Select the tab for the target hardware.
                     {
                         "kv_connector":"MooncakeConnectorV2",
                         "kv_role":"kv_consumer",
-                        "kv_port":"30100",
-                        "kv_connector_extra_config": {
-                            "use_layerwise": false
-                        }
+                        "kv_port":"30100"
                     },
                     {
                         "kv_connector":"AscendStoreConnector",
