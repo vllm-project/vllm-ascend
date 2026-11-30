@@ -1,0 +1,7 @@
+pr: 23946
+entries:
+  - category: bugfix
+    text: >-
+      Fixed overlapping KV cache writes with Memcache layerwise pooling for MLA
+      at TP1 with matching PCP and DCP sizes greater than one. Start with fresh
+      pool entries when upgrading an affected deployment.
