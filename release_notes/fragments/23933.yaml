@@ -1,0 +1,6 @@
+pr: 23933
+entries:
+  - category: bugfix
+    text: >-
+      Fixed incorrect expert IDs for earlier prompt tokens in long DeepSeek V4.1
+      requests when `--enable-return-routed-experts` is enabled.
