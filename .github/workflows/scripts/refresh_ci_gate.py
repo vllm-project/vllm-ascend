@@ -76,7 +76,7 @@ import urllib.request
 import codeowner_gate as owners_gate
 
 API_ROOT = "https://api.github.com"
-WORKFLOW_NAME = "E2E"
+WORKFLOW_PATH = ".github/workflows/pr_test.yaml"
 IGNORED_RUN_PREFIX = "E2E (ignored label): "
 IN_FLIGHT_STATUSES = ("queued", "requested", "waiting", "in_progress")
 
@@ -121,7 +121,7 @@ def latest_pull_request_run(repo: str, token: str, sha: str) -> dict | None:
     runs = [
         r
         for r in data.get("workflow_runs", [])
-        if r.get("name") == WORKFLOW_NAME
+        if r.get("path") == WORKFLOW_PATH
         and r.get("event") == "pull_request"
         and not r.get("display_title", "").startswith(IGNORED_RUN_PREFIX)
     ]

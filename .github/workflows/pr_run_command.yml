@@ -204,7 +204,7 @@ jobs:
 
           # Unrelated-label runs never test this commit or produce its gate.
           RUNS=$(printf '%s' "$RUNS" | jq '.workflow_runs |= map(
-            select(.name != "E2E" or (((.display_title // "") | startswith("E2E (ignored label): ")) | not)))') \
+            select(.path != ".github/workflows/pr_test.yaml" or (((.display_title // "") | startswith("E2E (ignored label): ")) | not)))') \
             || fail_lookup "could not filter ignored label runs for $PR_SHA"
 
           # action_required is counted separately: such a run already exists and is
@@ -212,10 +212,10 @@ jobs:
           # make it start any sooner. Folding it into "busy" would turn /run into a
           # no-op that looks exactly like a stuck queue.
           ACTIVE=$(printf '%s' "$RUNS" | jq '[.workflow_runs[]
-            | select(.name == "E2E" and .status != "completed" and .status != "action_required")] | length') \
+            | select(.path == ".github/workflows/pr_test.yaml" and .status != "completed" and .status != "action_required")] | length') \
             || fail_lookup "could not classify runs for $PR_SHA"
           AWAITING=$(printf '%s' "$RUNS" | jq '[.workflow_runs[]
-            | select(.name == "E2E" and .status == "action_required")] | length') \
+            | select(.path == ".github/workflows/pr_test.yaml" and .status == "action_required")] | length') \
             || fail_lookup "could not classify runs for $PR_SHA"
 
           # What this commit's E2E verdict is depends on the *newest* completed
@@ -224,7 +224,7 @@ jobs:
           # retry), but taking the latest conclusion keeps the answer right even
           # if a finished run is restarted by hand from the Actions page.
           LAST_CONCLUSION=$(printf '%s' "$RUNS" | jq -r '[.workflow_runs[]
-            | select(.name == "E2E" and .status == "completed")]
+            | select(.path == ".github/workflows/pr_test.yaml" and .status == "completed")]
             | sort_by(.updated_at) | last | .conclusion // empty') \
             || fail_lookup "could not classify runs for $PR_SHA"
 

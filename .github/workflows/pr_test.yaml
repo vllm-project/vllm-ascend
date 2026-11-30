@@ -21,7 +21,7 @@ name: E2E
 run-name: >-
   ${{ (github.event.action != 'labeled' ||
       contains(fromJSON('["ci-run","ready-precise","main2main","ready-a5","skip_ci"]'), github.event.label.name))
-      && format('E2E: {0}', github.event.pull_request.title)
+      && github.event.pull_request.title
       || format('E2E (ignored label): {0}', github.event.label.name) }}
 
 on:
