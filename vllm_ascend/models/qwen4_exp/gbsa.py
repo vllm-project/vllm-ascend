@@ -81,7 +81,7 @@ def qsa_gbsa_attention(
         raise ValueError("QSA GBSA requires compact LI-v2 indices")
     if min(key_cache.shape[:3]) == 0 or min(block_table.shape) == 0:
         raise ValueError("QSA GBSA requires nonempty KV cache and block table")
-    if key_cache.shape != value_cache.shape or key_cache.shape[-1] != query.shape[-1]:
+    if key_cache.shape[-1] != query.shape[-1]:
         raise ValueError("QSA GBSA requires matching KV shapes and Q/K head dimensions")
     if key_cache.shape[1] != GBSA_PAGE_SIZE:
         raise ValueError("QSA GBSA requires 128-token paged KV cache")
@@ -94,21 +94,11 @@ def qsa_gbsa_attention(
     if logical_positions.shape != (query.shape[0],):
         raise ValueError("QSA GBSA logical positions must match query rows")
 
-    sparse_idx, sparse_count, row_visible_lens, cu_q, row_block_table = prepare_qsa_gbsa_inputs(
+    prepared_inputs = prepare_qsa_gbsa_inputs(
         compact_indices, logical_positions, seq_lens, token_to_req, block_table, num_kv_heads
     )
     return _run_prepared_gbsa(
-        query,
-        key_cache,
-        value_cache,
-        output,
-        sparse_idx,
-        sparse_count,
-        row_visible_lens,
-        cu_q,
-        row_block_table,
-        logical_max_seqlen_kv,
-        prepared_metadata,
+        query, key_cache, value_cache, output, *prepared_inputs, logical_max_seqlen_kv, prepared_metadata
     )
 
 

@@ -144,7 +144,11 @@ def test_hisparse_batch_routes_decode_and_staged_prefill(ops, num_decodes, prefi
         head_dim=8,
     )
     plan = ops["build_qsa_request_plan"](
-        torch.tensor([0, num_prefill_tokens]), torch.tensor([prefill_length]), num_prefill_tokens, torch.tensor([True])
+        torch.tensor([0, num_prefill_tokens]),
+        torch.tensor([prefill_length]),
+        num_prefill_tokens,
+        torch.tensor([True]),
+        use_union_prefill=False,
     )
     requests = torch.tensor([*range(num_decodes), *([num_decodes] * num_prefill_tokens)], dtype=torch.int32)
     meta = SimpleNamespace(

@@ -936,12 +936,12 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             return
         main_metadata = metadata[self.layer_name]
         hisparse_cache = getattr(self, "hisparse_cache", None)
-        if hisparse_cache is None and not _qsa_cache_is_bound(self.kv_cache):
-            raise RuntimeError("QSA main K/V cache is not bound")
-        num_tokens = main_metadata.num_actual_tokens
-        # Restore main KV and indexer groups before either cache is updated.
         if hisparse_cache is None:
+            if not _qsa_cache_is_bound(self.kv_cache):
+                raise RuntimeError("QSA main K/V cache is not bound")
+            # Restore main KV and indexer groups before either cache is updated.
             wait_for_kv_layer_from_connector(self.layer_name)
+        num_tokens = main_metadata.num_actual_tokens
         side_metadata = metadata[self.indexer.raw_key_cache.prefix]
         if side_metadata.num_actual_tokens != num_tokens:
             raise RuntimeError("QSA main and side metadata token counts disagree")

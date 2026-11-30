@@ -233,6 +233,37 @@ def test_qwen4_exp_gbsa_npugraph_replays_updated_input() -> None:
     _assert_gbsa_close(captured_output, expected_replay)
 
 
+def _sparse_paged_gbsa_reference(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    table: torch.Tensor,
+    lengths: torch.Tensor,
+    *,
+    hole_row: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    rows = len(lengths)
+    compact = torch.full((rows, 515), -1, dtype=torch.int32)
+    for row, length in enumerate(lengths.tolist()):
+        compact[row, :512] = torch.randperm(length // 4, dtype=torch.int32)[:512]
+    compact[hole_row, 1] = -1
+    compact = compact.npu()
+    requests = torch.arange(rows, dtype=torch.int32, device="npu")
+    positions = (lengths - 1).long()
+    expected = qsa_gbsa_attention(
+        query,
+        key.contiguous(),
+        value.contiguous(),
+        compact,
+        table,
+        requests,
+        positions,
+        lengths,
+        torch.empty_like(query),
+    )
+    return compact, requests, positions, expected
+
+
 @pytest.mark.skipif(
     not (
         hasattr(kv_cache_interface, "KVCacheLayerConfig")
@@ -246,29 +277,13 @@ def test_resolved_rows_match_paged_gbsa() -> None:
 
     torch.manual_seed(127)
     lengths = torch.tensor([2081, 2050], dtype=torch.int32, device="npu")
-    positions = (lengths - 1).long()
     query = torch.randn(2, 8, GBSA_HEAD_DIM, dtype=torch.bfloat16, device="npu")
     block_stride = GBSA_PAGE_SIZE + 1
     storage = torch.randn(34, block_stride, 1, 2 * GBSA_HEAD_DIM, dtype=query.dtype, device="npu")
     cache = storage[:, :GBSA_PAGE_SIZE]
     table = torch.randperm(34, dtype=torch.int32).view(2, 17).npu()
-    compact = torch.full((2, 515), -1, dtype=torch.int32)
-    for row, groups in enumerate((520, 512)):
-        compact[row, :512] = torch.randperm(groups, dtype=torch.int32)[:512]
-    compact[1, 1] = -1
-    compact = compact.npu()
     key, value = cache.split(GBSA_HEAD_DIM, dim=-1)
-    reference = qsa_gbsa_attention(
-        query,
-        key.contiguous(),
-        value.contiguous(),
-        compact,
-        table,
-        torch.arange(2, dtype=torch.int32, device="npu"),
-        positions,
-        lengths,
-        torch.empty_like(query),
-    )
+    compact, _, positions, reference = _sparse_paged_gbsa_reference(query, key, value, table, lengths, hole_row=1)
     logical = torch.empty((2, 2048), dtype=torch.int32, device="npu")
     prepare_resolver_indices(compact, positions + 1, logical)
     pages = table.gather(1, (logical.clamp_min(0) // GBSA_PAGE_SIZE).long())
@@ -292,28 +307,13 @@ def test_qwen4_exp_resident_gbsa_matches_paged_attention() -> None:
     key, value = resident.unsqueeze(2).split(head_dim, dim=-1)
     table = torch.randperm(num_pages, dtype=torch.int32).view(rows, pages_per_request).npu()
     query = torch.randn((rows, 6, head_dim), dtype=torch.bfloat16, device="npu")
-    compact = torch.full((rows, 515), -1, dtype=torch.int32)
-    for row, length in enumerate(lengths.tolist()):
-        compact[row, :512] = torch.randperm(length // 4, dtype=torch.int32)[:512]
-    compact[2, 1] = -1
-    compact = compact.npu()
-    request_ids = torch.arange(rows, dtype=torch.int32, device="npu")
-    positions = (lengths - 1).long()
+    compact, request_ids, positions, expected = _sparse_paged_gbsa_reference(
+        query, key, value, table, lengths, hole_row=2
+    )
     state_indices = torch.tensor([5, 1, 7, 3], dtype=torch.int32, device="npu")
     state_table = torch.full((8, pages_per_request), -1, dtype=table.dtype, device=table.device)
     state_table[state_indices.long()] = table
 
-    expected = qsa_gbsa_attention(
-        query,
-        key.contiguous(),
-        value.contiguous(),
-        compact,
-        table,
-        request_ids,
-        positions,
-        lengths,
-        torch.empty_like(query),
-    )
     actual = qsa_resident_gbsa_attention(
         query,
         resident,

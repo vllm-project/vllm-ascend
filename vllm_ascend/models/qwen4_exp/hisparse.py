@@ -78,11 +78,13 @@ class AscendQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
                 hisparse_staging_block_capacity(lengths[num_decodes:], block_size),
             )
             prefill = AscendHiSparsePrefillMetadata(plan)
+            # The staged cache uses ordinary paged GBSA for long prefill.
             prefill_dispatch = build_qsa_request_plan(
                 common.query_start_loc_cpu[num_decodes:] - num_decode_tokens,
                 lengths[num_decodes:],
                 metadata.num_actual_tokens - num_decode_tokens,
                 common.is_prefilling[num_decodes:],
+                use_union_prefill=False,
             )
         return AscendQSAHiSparseMetadata(
             **vars(metadata),
@@ -257,24 +259,24 @@ def run_qsa_hisparse(
         attend_physical(
             query[decode_rows], group.physical_kv_cache(0), physical, layer.num_kv_heads, output[decode_rows]
         )
-    if num_decode_tokens < num_tokens:
-        prefill_rows = slice(num_decode_tokens, num_tokens)
-        host = cache.runtime.host_cache.view(-1, metadata.block_size, cache.runtime.row_width)
-        staged, table, requests = group.stage_prefill_rows(0, host, metadata)
-        keys, values = staged.unflatten(-1, (layer.num_kv_heads, 2 * layer.head_dim)).split(layer.head_dim, dim=-1)
-        # The staged pages already have a remapped table for regular paged GBSA.
-        dispatch_qsa_attention(
-            query[prefill_rows],
-            key[prefill_rows],
-            value[prefill_rows],
-            keys.contiguous(),
-            values.contiguous(),
-            compact[prefill_rows],
-            table,
-            requests[: num_tokens - num_decode_tokens],
-            indexer_metadata.logical_positions[prefill_rows],
-            indexer_metadata.seq_lens[metadata.num_decodes : metadata.num_reqs],
-            output[prefill_rows],
-            metadata.prefill_dispatch,
-            use_union_prefill=False,
-        )
+    if num_decode_tokens >= num_tokens:
+        return
+
+    prefill_rows = slice(num_decode_tokens, num_tokens)
+    host = cache.runtime.host_cache.view(-1, metadata.block_size, cache.runtime.row_width)
+    staged, table, requests = group.stage_prefill_rows(0, host, metadata)
+    keys, values = staged.unflatten(-1, (layer.num_kv_heads, 2 * layer.head_dim)).split(layer.head_dim, dim=-1)
+    dispatch_qsa_attention(
+        query[prefill_rows],
+        key[prefill_rows],
+        value[prefill_rows],
+        keys.contiguous(),
+        values.contiguous(),
+        compact[prefill_rows],
+        table,
+        requests[: num_tokens - num_decode_tokens],
+        indexer_metadata.logical_positions[prefill_rows],
+        indexer_metadata.seq_lens[metadata.num_decodes : metadata.num_reqs],
+        output[prefill_rows],
+        metadata.prefill_dispatch,
+    )
