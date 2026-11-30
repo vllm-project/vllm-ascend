@@ -254,8 +254,8 @@ def test_shared_ipc_uses_upstream_lifecycle_and_wire_schema():
             if isinstance(member, (types.FunctionType, classmethod, staticmethod))
         }
         assert methods == expected
-    assert NPUIPCTrainerWeightTransferEngine.worker_init_info_cls is NPUIPCWeightTransferEngine.init_info_cls
-    assert NPUIPCTrainerWeightTransferEngine.update_info_cls is NPUIPCWeightTransferEngine.update_info_cls
+    assert npu_ipc_engine.NPUIPCWeightTransferInitInfo is NPUIPCWeightTransferEngine.init_info_cls
+    assert npu_ipc_engine.NPUIPCWeightTransferUpdateInfo is NPUIPCWeightTransferEngine.update_info_cls
 
 
 def test_incomplete_native_arguments_do_not_reach_the_model():
