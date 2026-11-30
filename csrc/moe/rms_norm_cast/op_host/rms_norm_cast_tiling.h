@@ -18,6 +18,10 @@ TILING_DATA_FIELD_DEF(uint32_t, num_col_aligned);
 TILING_DATA_FIELD_DEF(uint32_t, rows_per_core);
 TILING_DATA_FIELD_DEF(float, inv_num_col);
 TILING_DATA_FIELD_DEF(float, epsilon);
+TILING_DATA_FIELD_DEF(int32_t, rsqrt_mode);
+TILING_DATA_FIELD_DEF(uint32_t, tile_length);
+TILING_DATA_FIELD_DEF(int32_t, use_tiled);
+TILING_DATA_FIELD_DEF(int32_t, write_fp32);
 END_TILING_DATA_DEF;
 
 struct RmsNormCastCompileInfo {

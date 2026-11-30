@@ -10,9 +10,13 @@ namespace optiling {
 namespace {
 constexpr uint32_t FP16_KEY = 1;
 constexpr uint32_t BF16_KEY = 3;
+constexpr uint32_t FP32_KEY = 2;
+constexpr uint32_t FP32_TILED_KEY = 4;
+constexpr uint32_t FP32_FAST_KEY = 5;
 constexpr uint32_t B16_PER_BLOCK = 16;
 constexpr uint64_t RESERVED_UB_BYTES = 1024;
 constexpr uint64_t BYTES_PER_COLUMN = 12;  // two b16 and two fp32 buffers
+constexpr uint64_t BYTES_PER_COLUMN_FP32 = 16;  // four fp32 buffers
 
 ge::graphStatus Tiling4RmsNormCast(gert::TilingContext* context)
 {
@@ -34,12 +38,21 @@ ge::graphStatus Tiling4RmsNormCast(gert::TilingContext* context)
     OP_CHECK_IF(total == 0 || total % num_col != 0,
                 OP_LOGE(context, "x must be non-empty"), return ge::GRAPH_FAILED);
     const uint32_t num_row = total / num_col;
+    const auto dtype = context->GetInputDesc(0)->GetDataType();
 
     auto platform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
     uint64_t ub_size = 0;
     platform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ub_size);
     const uint32_t num_col_aligned = (num_col + B16_PER_BLOCK - 1) / B16_PER_BLOCK * B16_PER_BLOCK;
-    OP_CHECK_IF(static_cast<uint64_t>(num_col_aligned) * BYTES_PER_COLUMN > ub_size - RESERVED_UB_BYTES,
+    OP_CHECK_IF(dtype == ge::DT_FLOAT && num_col % 8 != 0,
+                OP_LOGE(context, "float32 RMSNormCast requires hidden size divisible by 8"),
+                return ge::GRAPH_FAILED);
+    const uint64_t bytesPerColumn =
+        dtype == ge::DT_FLOAT ? BYTES_PER_COLUMN_FP32 : BYTES_PER_COLUMN;
+    const bool tiledRequired = dtype == ge::DT_FLOAT &&
+        (static_cast<uint64_t>(num_col_aligned) * bytesPerColumn > ub_size - RESERVED_UB_BYTES);
+    OP_CHECK_IF(!tiledRequired &&
+                static_cast<uint64_t>(num_col_aligned) * bytesPerColumn > ub_size - RESERVED_UB_BYTES,
                 OP_LOGE(context, "last dimension is too large for the fused RMSNorm kernel"),
                 return ge::GRAPH_FAILED);
 
@@ -52,10 +65,34 @@ ge::graphStatus Tiling4RmsNormCast(gert::TilingContext* context)
     OP_CHECK_NULL_WITH_CONTEXT(context, epsilon);
     OP_CHECK_IF(*epsilon < 0.0f, OP_LOGE(context, "epsilon must be non-negative"), return ge::GRAPH_FAILED);
 
-    const auto dtype = context->GetInputDesc(0)->GetDataType();
-    OP_CHECK_IF(dtype != ge::DT_FLOAT16 && dtype != ge::DT_BF16,
-                OP_LOGE(context, "x only supports float16 and bfloat16"), return ge::GRAPH_FAILED);
-    context->SetTilingKey(dtype == ge::DT_FLOAT16 ? FP16_KEY : BF16_KEY);
+    OP_CHECK_IF(dtype != ge::DT_FLOAT16 && dtype != ge::DT_BF16 && dtype != ge::DT_FLOAT,
+                OP_LOGE(context, "x only supports float16, bfloat16 and float32"),
+                return ge::GRAPH_FAILED);
+    const int64_t* rsqrtMode = attrs->GetInt(1);
+    OP_CHECK_NULL_WITH_CONTEXT(context, rsqrtMode);
+    OP_CHECK_IF(*rsqrtMode != 0 && *rsqrtMode != 1,
+                OP_LOGE(context, "rsqrt_mode must be 0 or 1"), return ge::GRAPH_FAILED);
+    const int64_t* tiledMode = attrs->GetInt(2);
+    OP_CHECK_NULL_WITH_CONTEXT(context, tiledMode);
+    OP_CHECK_IF(*tiledMode != 0 && *tiledMode != 1,
+                OP_LOGE(context, "tiled must be 0 or 1"), return ge::GRAPH_FAILED);
+    const int64_t* writeFp32 = attrs->GetInt(3);
+    OP_CHECK_NULL_WITH_CONTEXT(context, writeFp32);
+    OP_CHECK_IF(*writeFp32 != 0 && *writeFp32 != 1,
+                OP_LOGE(context, "write_y_fp32 must be 0 or 1"), return ge::GRAPH_FAILED);
+    // Independent evaluation found the whole-row FP32 path unreliable on
+    // dav-2201 (F1/F5). Route every FP32 call to the verified two-pass tiled
+    // kernel; the tiled attribute is kept for API compatibility only.
+    // FP32 whole-row fast path is valid when ReduceSumCustom has no tail block
+    // and the row fits in UB. Other FP32 shapes keep the verified two-pass path.
+    const bool useFast = dtype == ge::DT_FLOAT && num_col % 64 == 0 &&
+        num_col <= 8192 &&
+        static_cast<uint64_t>(num_col_aligned) * BYTES_PER_COLUMN_FP32 <=
+            ub_size - RESERVED_UB_BYTES;
+    const bool useTiled = dtype == ge::DT_FLOAT && !useFast;
+    context->SetTilingKey(useFast ? FP32_FAST_KEY
+                              : (useTiled ? FP32_TILED_KEY
+                              : (dtype == ge::DT_FLOAT16 ? FP16_KEY : BF16_KEY)));
     context->SetBlockDim(used_core_num);
 
     RmsNormCastTilingData tiling;
@@ -65,6 +102,17 @@ ge::graphStatus Tiling4RmsNormCast(gert::TilingContext* context)
     tiling.set_rows_per_core(rows_per_core);
     tiling.set_inv_num_col(1.0f / static_cast<float>(num_col));
     tiling.set_epsilon(*epsilon);
+    tiling.set_rsqrt_mode(static_cast<int32_t>(*rsqrtMode));
+    constexpr uint64_t bytesPerTiledColumn = 28;  // 3xT + 4xFP32 for FP32
+    uint64_t maxTile = (ub_size - RESERVED_UB_BYTES - 256) / bytesPerTiledColumn;
+    maxTile = maxTile / B16_PER_BLOCK * B16_PER_BLOCK;
+    const uint32_t tileLength = useTiled
+        ? static_cast<uint32_t>(std::min<uint64_t>(
+              std::min<uint64_t>(num_col_aligned, maxTile), 4096))
+        : num_col_aligned;
+    tiling.set_tile_length(tileLength);
+    tiling.set_use_tiled(useTiled ? 1 : 0);
+    tiling.set_write_fp32(static_cast<int32_t>(*writeFp32));
     tiling.SaveToBuffer(context->GetRawTilingData()->GetData(), context->GetRawTilingData()->GetCapacity());
     context->GetRawTilingData()->SetDataSize(tiling.GetDataSize());
     context->GetWorkspaceSizes(1)[0] = 0;

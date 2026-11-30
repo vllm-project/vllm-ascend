@@ -1,0 +1,20 @@
+pr: 0  # replace with the real PR number before submission
+entries:
+  - category: feature
+    text: npu_rms_norm_cast now accepts float32 x/gamma and returns float32 outputs.
+    hardware: [A3]
+  - category: feature
+    text: Added an optional rsqrt_mode argument (0 legacy, 1 correctly rounded) for deterministic FP32 normalization.
+    hardware: [A3]
+  - category: feature
+    text: Added framework-level tensor-parallel helpers and an opt-in tiled FP32 path for long hidden dimensions.
+    hardware: [A3]
+  - category: performance
+    text: Added a one-pass FP32 fast path and write_y_fp32=0 single-output mode for hidden dimensions divisible by 64.
+    hardware: [A3]
+  - category: config
+    text: RMSNorm now selects the FP32 fast path by input dtype by default; set VLLM_ASCEND_RMSNORM_PATH=native to keep FP16/BF16 on the fused NPU operator for every dtype, or custom to force the custom operator.
+    hardware: [A2, A3]
+  - category: feature
+    text: Added an opt-in bit-exact bfloat16 RMSNorm helper for Hidden=5120 on Ascend A3, matching the native fp32 chain byte for byte.
+    hardware: [A3]

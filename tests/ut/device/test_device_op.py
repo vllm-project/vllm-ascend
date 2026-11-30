@@ -1,14 +1,15 @@
 import math
+import os
 from types import SimpleNamespace
 from unittest import mock
 
 import pytest
 import torch
-
 from vllm_ascend.attention.indexer import QLIMetadataBuffers, QLIMetadataConfig
-from vllm_ascend.device.device_op import A5DeviceAdaptor, Ascend310PDeviceAdaptor, BaseDeviceAdaptor
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
+
+from vllm_ascend.device.device_op import A5DeviceAdaptor, Ascend310PDeviceAdaptor, BaseDeviceAdaptor
 
 
 @pytest.mark.parametrize("device", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])
@@ -40,10 +41,16 @@ def test_partial_rotary_preserves_storage_and_adapts_native_signature(device, sh
 
 @pytest.mark.parametrize("device", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])
 @pytest.mark.parametrize("custom_ops", [False, True])
-def test_rms_norm_cast_only_uses_supported_fused_operator(device, custom_ops):
-    x, weight = torch.randn(2, 8), torch.ones(8)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("path", ["auto", "native", "custom"])
+def test_rms_norm_cast_only_uses_supported_fused_operator(device, custom_ops, dtype, path):
+    x, weight = torch.randn(2, 8, dtype=dtype), torch.ones(8, dtype=dtype)
     outputs = (x, x.float())
+    supported = device in (AscendDeviceType.A2, AscendDeviceType.A3)
+    # FP16/BF16 stay on the fused NPU operator unless explicitly forced.
+    custom_path = path == "custom" or (path == "auto" and dtype == torch.float32)
     with (
+        mock.patch.dict(os.environ, {"VLLM_ASCEND_RMSNORM_PATH": path, "COSMOS3_RMSNORM_PATH": ""}),
         mock.patch(
             "vllm_ascend.device.device_op.get_current_hardware_profile", return_value=get_hardware_profile(device)
         ),
@@ -51,9 +58,12 @@ def test_rms_norm_cast_only_uses_supported_fused_operator(device, custom_ops):
         mock.patch.object(torch.ops._C_ascend, "npu_rms_norm_cast", create=True, return_value=outputs) as op,
     ):
         result = BaseDeviceAdaptor.rms_norm_cast(x, weight, 1e-6)
-    if device in (AscendDeviceType.A2, AscendDeviceType.A3) and custom_ops:
+    if supported and custom_ops and custom_path:
         assert result is outputs
-        op.assert_called_once_with(x, weight, 1e-6)
+        if dtype == torch.float32:
+            op.assert_called_once_with(x, weight, 1e-6, 1, 0, 0)
+        else:
+            op.assert_called_once_with(x, weight, 1e-6, 0)
     else:
         assert result is None
         op.assert_not_called()

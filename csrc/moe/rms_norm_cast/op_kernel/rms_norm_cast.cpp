@@ -3,6 +3,8 @@
  * Licensed under CANN Open Software License Agreement Version 2.0.
  */
 #include "rms_norm_cast.h"
+#include "rms_norm_cast_tiled.h"
+#include "rms_norm_cast_fast.h"
 
 using namespace AscendC;
 
@@ -25,5 +27,15 @@ extern "C" __global__ __aicore__ void rms_norm_cast(
 #if !(defined(__NPU_ARCH__) && __NPU_ARCH__ == 3003)
         RUN_RMS_NORM_CAST(bfloat16_t);
 #endif
+    } else if (TILING_KEY_IS(2)) {
+        RUN_RMS_NORM_CAST(float);
+    } else if (TILING_KEY_IS(4)) {
+        KernelRmsNormCastTiled<float> op(&pipe);
+        op.Init(x, gamma, y, y_fp32, &tiling_data);
+        op.Process();
+    } else if (TILING_KEY_IS(5)) {
+        RmsNormCast::KernelRmsNormCastFastV2<float> op(&pipe);
+        op.Init(x, gamma, y, y_fp32, &tiling_data);
+        op.Process();
     }
 }

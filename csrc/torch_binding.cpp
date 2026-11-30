@@ -33,6 +33,7 @@
 #include "aclnn_torch_adapter/op_api_common.h"
 #include "moe/add_rms_norm_bias/add_rms_norm_bias_torch_adpt.h"
 #include "moe/rms_norm_cast/rms_norm_cast_torch_adpt.h"
+#include "moe/bitexact_rmsnorm/bitexact_rmsnorm_torch_adpt.h"
 #include "attention/qsa_union_inputs/qsa_union_inputs_torch_adpt.h"
 #ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
 #include "mla_preprocess/mla_preprocess_torch_adpt.h"
@@ -3340,10 +3341,16 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.impl("npu_add_rms_norm_bias", torch::kPrivateUse1, &vllm_ascend::npu_add_rms_norm_bias);
 
     ops.def(
-        "npu_rms_norm_cast(Tensor x, Tensor gamma, float epsilon=1e-6)"
+        "npu_rms_norm_cast(Tensor x, Tensor gamma, float epsilon=1e-6, int rsqrt_mode=0, int tiled=0, int write_y_fp32=1)"
         " -> (Tensor y, Tensor y_fp32)"
     );
     ops.impl("npu_rms_norm_cast", torch::kPrivateUse1, &vllm_ascend::npu_rms_norm_cast);
+
+    ops.def(
+        "npu_bitexact_rmsnorm(Tensor x, Tensor gamma, Tensor mean, "
+        "Tensor te, Tensor to, float epsilon=1e-6) -> Tensor y");
+    ops.impl("npu_bitexact_rmsnorm", torch::kPrivateUse1,
+             &vllm_ascend::npu_bitexact_rmsnorm);
 
     ops.def(
         "qsa_union_inputs(Tensor compact_indices, Tensor visible_lengths, "
