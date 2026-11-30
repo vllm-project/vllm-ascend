@@ -107,8 +107,7 @@ def use_component_major_mla_pd_layout(vllm_config: VllmConfig) -> bool:
     if getattr(vllm_config.kv_transfer_config, "kv_connector", None) != "MultiConnector":
         return True
     return (
-        getattr(vllm_config, "use_v2_model_runner", False)
-        and vllm_config.model_config.hf_config.model_type == "kimi_k31"
+        vllm_config.model_config.hf_config.model_type == "kimi_k31"
         and vllm_config.speculative_config is not None
         and vllm_config.speculative_config.method == "dspark"
         and vllm_config.parallel_config.pipeline_parallel_size == 1
@@ -752,6 +751,20 @@ def round_up(val: int, align: int) -> int:
     if align == 0:
         return 0
     return -(val // -align) * align
+
+
+SPARSE_FLASH_MLA_PLAN_ENTRIES_PER_AIC = 9
+SPARSE_FLASH_MLA_PLAN_ENTRIES_PER_AIV = 8
+SPARSE_FLASH_MLA_PLAN_ALIGNMENT = 1024
+
+
+def get_sparse_flash_mla_plan_buffer_size(device: torch.device) -> int:
+    properties = torch.npu.get_device_properties(device)
+    entries = (
+        SPARSE_FLASH_MLA_PLAN_ENTRIES_PER_AIC * properties.cube_core_num
+        + SPARSE_FLASH_MLA_PLAN_ENTRIES_PER_AIV * properties.vector_core_num
+    )
+    return round_up(entries, SPARSE_FLASH_MLA_PLAN_ALIGNMENT)
 
 
 def trans_rope_weight(weight, rope_dim):

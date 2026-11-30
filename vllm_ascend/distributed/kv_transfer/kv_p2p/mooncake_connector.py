@@ -64,7 +64,6 @@ from vllm_ascend.core.kv_cache_interface import (
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
-    PD_QOS_DEFAULT,
     RegisterRegions,
     collect_storage_merged_register_regions,
     get_transfer_timeout_value,
@@ -348,7 +347,7 @@ class KVCacheSendingThread(threading.Thread):
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug("Size of encoded MooncakeAgentMetadata: %s bytes", str(size_in_bytes))
 
-        decoder = msgspec.msgpack.Decoder(type=tuple)
+        decoder: msgspec.msgpack.Decoder[tuple] = msgspec.msgpack.Decoder(type=tuple)
         while True:
             try:
                 frames = sock.recv_multipart()
@@ -515,7 +514,7 @@ class KVCacheRecvingThread(threading.Thread):
         self.task_tracker = KVCacheTaskTracker()
 
         self.encoder = msgspec.msgpack.Encoder()
-        self.decoder = msgspec.msgpack.Decoder(MooncakeAgentMetadata)
+        self.decoder: msgspec.msgpack.Decoder[MooncakeAgentMetadata] = msgspec.msgpack.Decoder(MooncakeAgentMetadata)
         self.remote_sockets_lock = threading.Lock()
         self.remote_sockets: dict[  # type: ignore
             str, deque[zmq.Socket]
@@ -1965,7 +1964,9 @@ class MooncakeConnectorScheduler:
 
         params = request.kv_transfer_params
         logger.debug(
-            "MooncakeConnector get_num_new_matched_tokens: num_computed_tokens=%s, kv_transfer_params=%s",
+            "MooncakeConnector get_num_new_matched_tokens: request_id=%s, num_computed_tokens=%s, "
+            "kv_transfer_params=%s",
+            request.request_id,
             num_computed_tokens,
             params,
         )
@@ -2052,7 +2053,10 @@ class MooncakeConnectorScheduler:
 
         params = request.kv_transfer_params
         logger.debug(
-            "MooncakeConnector request_finished, request_status=%s, kv_transfer_params=%s", request.status, params
+            "MooncakeConnector request_finished, request_id=%s, request_status=%s, kv_transfer_params=%s",
+            request.request_id,
+            request.status,
+            params,
         )
 
         if params is None:
@@ -2232,8 +2236,11 @@ class MooncakeConnectorWorker:
         device_index = (self.pp_rank * self.pcp_size + self.pcp_rank) * self.tp_size + self.tp_rank
         self.handshake_port = self.side_channel_port + device_index
         self.sockets: dict = {}
-        device_name = str(torch.npu.current_device()) if self.pp_size > 1 else None
-        inject_qos(vllm_config.kv_transfer_config.get_from_extra_config("qos_priority", PD_QOS_DEFAULT))
+        # The Ascend ADXL transport requires an explicit device binding even
+        # for single-PP workers; without it rtsHostRegister fails with an
+        # invalid device handle during HcclCommPrepare.
+        device_name = str(torch.npu.current_device())
+        inject_qos(vllm_config.kv_transfer_config.kv_connector_extra_config)
         self.engine = global_te.get_transfer_engine(
             self.side_channel_host,
             device_name=device_name,

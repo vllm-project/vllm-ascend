@@ -362,6 +362,7 @@ class TestMooncakeHybridConnectorWorker(unittest.TestCase):
             kv_transfer_config=types.SimpleNamespace(
                 kv_role=role,
                 kv_port=31000 if role == "kv_producer" else 32000,
+                kv_connector_extra_config=extra_config,
                 get_from_extra_config=extra_config.get,
             ),
             model_config=types.SimpleNamespace(
@@ -635,6 +636,7 @@ class TestMooncakeHybridConnectorRegistration(unittest.TestCase):
                 self.assertEqual([cache.stride() for cache in caches], logical_strides)
 
     def test_dense_pull_copies_payload_without_crossing_block_gaps(self):
+        """Copy strided block payloads while preserving gap bytes and validating geometry."""
         module = "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector"
         for local_gap, remote_gap, pulls, offset in ((1, 1, 1, 0), (2, 1, 1, 0), (0, 0, 1, 0), (2, 1, 2, 1)):
             with self.subTest(local_gap=local_gap, remote_gap=remote_gap, pulls=pulls):
