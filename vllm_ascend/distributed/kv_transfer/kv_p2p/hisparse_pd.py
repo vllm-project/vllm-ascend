@@ -102,13 +102,44 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
         )
         local_base = self.kv_caches_base_addr[local_index][0]
         local_stride = self.block_strides[local_index][0]
+        page_bytes = spec.block_size * row_bytes
+        can_coalesce = len(components) == 1 and local_stride == components[0][1] == page_bytes
         for _, local_blocks, remote_blocks in entries:
+            if can_coalesce and len(local_blocks) > 1:
+                if len(local_blocks) != len(remote_blocks):
+                    raise ValueError("HiSparse Pull requires matching local and remote block counts")
+                remote_base, remote_stride, _, _ = components[0]
+                self._append_block_transfer_addresses(
+                    self._prepare_host_block_transfer_ranges(local_blocks, remote_blocks),
+                    local_base,
+                    remote_base,
+                    local_stride,
+                    remote_stride,
+                    page_bytes,
+                    local_dsts,
+                    remote_srcs,
+                    lengths,
+                )
+                continue
             for local_block, remote_block in zip(local_blocks, remote_blocks, strict=True):
                 local_page = local_base + local_block * local_stride
                 if self._append_host_page_reads(
                     local_page, remote_block, components, spec.block_size, row_bytes, local_dsts, remote_srcs, lengths
                 ):
                     pages_to_reorder[local_page] = (spec.block_size, row_bytes, components[0][2])
+
+    @staticmethod
+    def _prepare_host_block_transfer_ranges(local_blocks, remote_blocks):
+        local = np.asarray(local_blocks, dtype=np.int64)
+        remote = np.asarray(remote_blocks, dtype=np.int64)
+        local_steps, remote_steps = np.diff(local), np.diff(remote)
+        joins = (local_steps == remote_steps) & (np.abs(local_steps) == 1)
+        # A direction change starts a new range, even when both sides turn.
+        joins[1:] &= (local_steps[1:] == local_steps[:-1]) | ~joins[:-1]
+        starts = np.concatenate(([0], np.flatnonzero(~joins) + 1))
+        stops = np.concatenate((starts[1:], [local.size]))
+        low_ends = np.where(local[starts] <= local[stops - 1], starts, stops - 1)
+        return local[low_ends].astype(np.uint64), remote[low_ends].astype(np.uint64), (stops - starts).astype(np.uint64)
 
     @staticmethod
     def _append_host_page_reads(
