@@ -212,10 +212,14 @@ class TestCaMem(PytestBase):
 
         runtime_data = next(data for data in allocator.pointer_to_data.values() if data.tag == "runtime")
         workspace_data = next(data for data in allocator.pointer_to_data.values() if data.tag == "workspace")
+        assert runtime_data.is_asleep
+        assert workspace_data.is_asleep
         assert runtime_data.cpu_backup_tensor is not None
         assert workspace_data.cpu_backup_tensor is None
 
         allocator.wake_up()
+        assert not runtime_data.is_asleep
+        assert not workspace_data.is_asleep
         assert torch.allclose(runtime_state, torch.ones_like(runtime_state))
         assert workspace.shape == (1024,)
 

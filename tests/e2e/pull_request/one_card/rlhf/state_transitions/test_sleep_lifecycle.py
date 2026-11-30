@@ -63,7 +63,12 @@ def test_level2_discard_reload_restores_output():
     prompt = "The capital of France is"
     golden = llm.generate([prompt], sampling)[0].outputs[0].text
 
+    runtime_before = llm.collective_rpc(_create_runtime_probe)[0]
     llm.sleep(level=2)
+    sleeping = llm.collective_rpc(_runtime_probe_state)[0]
+    assert sleeping["is_asleep"]
+    assert sleeping["has_backup"]
+    assert sleeping["backup_bytes"] > 0
     llm.wake_up(tags=["weights"])
 
     # reload_weights is currently an engine RPC rather than a public HTTP
@@ -73,6 +78,10 @@ def test_level2_discard_reload_restores_output():
         kwargs={"weights_path": MODEL_NAME},
     )
     llm.wake_up(tags=["kv_cache"])
+
+    runtime_after = llm.collective_rpc(_read_runtime_probe)[0]
+    assert not runtime_after["is_asleep"]
+    assert runtime_after["values"] == runtime_before["values"]
 
     after = llm.generate([prompt], sampling)[0].outputs[0].text
     assert after == golden
@@ -111,19 +120,27 @@ def _create_runtime_probe(worker):
     raise AssertionError("runtime probe was not registered in the sleep-mode allocator")
 
 
-def _read_runtime_probe(worker):
-    """Read the runtime probe after wake-up, including its allocator policy."""
+def _runtime_probe_state(worker):
+    """Read allocator metadata without touching device memory while asleep."""
     allocator = _allocator()
     probe = getattr(worker, _PROBE_ATTR)
     probe_ptr = probe.data_ptr()
     for ptr, data in allocator.pointer_to_data.items():
         if ptr <= probe_ptr < ptr + data.handle[1]:
+            backup = data.cpu_backup_tensor
             return {
                 "is_asleep": data.is_asleep,
-                "has_backup": data.cpu_backup_tensor is not None,
-                "values": probe.detach().cpu().tolist(),
+                "has_backup": backup is not None,
+                "backup_bytes": backup.numel() * backup.element_size() if backup is not None else 0,
             }
     raise AssertionError("runtime probe disappeared from the sleep-mode allocator")
+
+
+def _read_runtime_probe(worker):
+    """Read the runtime probe after wake-up, including its allocator policy."""
+    probe = getattr(worker, _PROBE_ATTR)
+    state = _runtime_probe_state(worker)
+    return {**state, "values": probe.detach().cpu().tolist()}
 
 
 def test_runtime_state_survives_level1_sleep():
@@ -139,14 +156,24 @@ def test_runtime_state_survives_level1_sleep():
         additional_config={"weight_nz_mode": 0},
     )
 
-    before = llm.collective_rpc(_create_runtime_probe)[0]
-    llm.sleep(level=1)
-    llm.wake_up()
+    sampling = SamplingParams(temperature=0, max_tokens=8)
+    prompt = "The capital of France is"
+    golden = llm.generate([prompt], sampling)[0].outputs[0].text
 
-    after = llm.collective_rpc(_read_runtime_probe)[0]
-    assert not after["is_asleep"]
-    assert after["has_backup"]
-    assert after["values"] == before["values"]
+    before = llm.collective_rpc(_create_runtime_probe)[0]
+    for _ in range(2):
+        llm.sleep(level=1)
+        sleeping = llm.collective_rpc(_runtime_probe_state)[0]
+        assert sleeping["is_asleep"]
+        assert sleeping["has_backup"]
+        assert sleeping["backup_bytes"] > 0
+        llm.wake_up()
+
+        after = llm.collective_rpc(_read_runtime_probe)[0]
+        assert not after["is_asleep"]
+        assert after["values"] == before["values"]
+        assert llm.generate([prompt], sampling)[0].outputs[0].text == golden
+
     assert before["runtime_allocations"] > 0
 
 
@@ -186,6 +213,12 @@ def _read_workspace_probe(worker):
     raise AssertionError("workspace probe disappeared from the sleep-mode allocator")
 
 
+def _touch_workspace(worker):
+    """Run a device op on the remapped workspace to prove it is usable."""
+    worker._sleep_workspace_probe.add_(1)
+    return True
+
+
 def _grow_workspace(worker):
     """Request a larger workspace after wake and verify its tag is preserved."""
     from vllm.v1.worker.workspace import current_workspace_manager
@@ -193,6 +226,7 @@ def _grow_workspace(worker):
     allocator = _allocator()
     manager = current_workspace_manager()
     [view] = manager.get_simultaneous(((4 << 20,), torch.int64))
+    worker._sleep_workspace_probe = view
     workspace_ptr = view.data_ptr()
     for ptr, data in allocator.pointer_to_data.items():
         if ptr <= workspace_ptr < ptr + data.handle[1]:
@@ -224,19 +258,38 @@ def test_workspace_scratch_is_discarded_and_remapped():
     assert before["tag"] == "workspace"
     assert before["has_backup"] is False
 
-    llm.sleep(level=1)
-    llm.wake_up()
+    for _ in range(2):
+        llm.sleep(level=1)
+        sleeping = llm.collective_rpc(_read_workspace_probe)[0]
+        assert sleeping["is_asleep"]
+        assert sleeping["has_backup"] is False
+        llm.wake_up()
 
-    after = llm.collective_rpc(_read_workspace_probe)[0]
-    assert after["ptr"] == before["ptr"]
-    assert after["tag"] == "workspace"
-    assert not after["is_asleep"]
-    assert after["has_backup"] is False
+        after = llm.collective_rpc(_read_workspace_probe)[0]
+        assert after["ptr"] == before["ptr"]
+        assert after["tag"] == "workspace"
+        assert not after["is_asleep"]
+        assert after["has_backup"] is False
+        assert llm.collective_rpc(_touch_workspace)[0]
 
     # The workspace manager must lazily grow after wake, still under workspace.
     grown = llm.collective_rpc(_grow_workspace)[0]
     assert grown["tag"] == "workspace"
     assert grown["bytes"] > before["bytes"]
+
+    llm.sleep(level=1)
+    grown_sleeping = llm.collective_rpc(_read_workspace_probe)[0]
+    assert grown_sleeping["tag"] == "workspace"
+    assert grown_sleeping["is_asleep"]
+    assert grown_sleeping["has_backup"] is False
+    llm.wake_up()
+
+    grown_after = llm.collective_rpc(_read_workspace_probe)[0]
+    assert grown_after["ptr"] == grown["ptr"]
+    assert grown_after["tag"] == "workspace"
+    assert not grown_after["is_asleep"]
+    assert grown_after["has_backup"] is False
+    assert llm.collective_rpc(_touch_workspace)[0]
 
     # Scratch contents are undefined, but the remapped workspace must still be usable.
     assert llm.generate([prompt], sampling)[0].outputs[0].text == golden
