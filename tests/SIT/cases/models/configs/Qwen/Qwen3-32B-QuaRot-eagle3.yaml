@@ -9,6 +9,8 @@ test_cases:
       VLLM_WORKER_MULTIPROC_METHOD: "spawn"
       SERVER_PORT: "DEFAULT_PORT"
     server_cmd:
+      - "--enable-prefix-caching"
+      - "--enable-prompt-tokens-details"
       - "--tensor-parallel-size"
       - "2"
       - "--port"
@@ -26,6 +28,11 @@ test_cases:
       - '{"cudagraph_mode": "FULL_DECODE_ONLY"}'
       - "--additional-config"
       - '{"enable_flashcomm1": true, "ascend_compilation_config":{"enable_npugraph_ex": true, "enable_static_kernel": false}}'
+    test_content:
+      - "completion"
+      - "prefix_cache"
+    prefix_cache_args:
+      spec_tokens: 3
     benchmarks:
       perf_warmup:
         case_type: performance

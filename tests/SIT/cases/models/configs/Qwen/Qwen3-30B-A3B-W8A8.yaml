@@ -4,16 +4,15 @@
 
 test_cases:
   - name: "Qwen3-30B-A3B-W8A8-TP1"
-    model: "vllm-ascend/Qwen3-30B-A3B-W8A8"
-    envs:
+    model: &model "vllm-ascend/Qwen3-30B-A3B-W8A8"
+    envs: &envs
       OMP_PROC_BIND: "false"
       OMP_NUM_THREADS: "10"
       HCCL_BUFFSIZE: "1024"
       HCCL_OP_EXPANSION_MODE: "AIV"
       PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
       SERVER_PORT: "DEFAULT_PORT"
-    server_cmd:
-      - "--no-enable-prefix-caching"
+    server_cmd: &serve
       - "--tensor-parallel-size"
       - "1"
       - "--port"
@@ -29,6 +28,8 @@ test_cases:
       - "0.9"
       - "--compilation-config"
       - '{"cudagraph_mode": "FULL_DECODE_ONLY"}'
+    server_cmd_extra:
+      - "--no-enable-prefix-caching"
     benchmarks:
       perf:
         case_type: performance
@@ -41,3 +42,14 @@ test_cases:
         request_rate: 0
         baseline: 783.4176
         threshold: 0.97
+
+  - name: "Qwen3-30B-A3B-W8A8-prefix-cache"
+    model: *model
+    envs:
+      <<: *envs
+    server_cmd: *serve
+    server_cmd_extra:
+      - "--enable-prefix-caching"
+      - "--enable-prompt-tokens-details"
+    test_content:
+      - "prefix_cache"
