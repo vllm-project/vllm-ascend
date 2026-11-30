@@ -51,6 +51,8 @@ test_cases:
       - '{"method":"dspark","num_speculative_tokens":5}'
       - "--additional-config"
       - '{"multistream_overlap_shared_expert": true,"combine_quant_mode": 4}'
+      - "--port"
+      - "$SERVER_PORT"
     benchmarks:
       acc-gpqa:
         case_type: accuracy
