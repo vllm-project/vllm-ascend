@@ -1,0 +1,7 @@
+pr: 23951
+entries:
+  - category: bugfix
+    text: >-
+      Fixed unnecessary external KV loads on warm requests using MTP and
+      whole-block Memcache pooling. Use matching hash and drafter settings
+      on all prefill and decode peers.
