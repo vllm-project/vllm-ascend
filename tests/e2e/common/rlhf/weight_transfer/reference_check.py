@@ -24,14 +24,15 @@ UPDATE_ROUNDS = 2
 
 
 def capture_update_result(server, case, *, audit: WeightUpdateAudit | None = None):
-    if audit is not None:
-        return audit.capture_result(server, case)
-    return generation_signature(
+    generation = generation_signature(
         server.get_client(),
         case.model,
         prompts=case.prompts,
         image_prompt=case.image_prompt,
     )
+    if audit is None:
+        return generation
+    return {"generation": generation, "tensors": audit.capture_tensors(server)}
 
 
 FULL_DECODE_ONLY_CONFIG = '{"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1]}'
@@ -471,13 +472,6 @@ def assert_quantized_storage_unchanged(initial, updates, case):
                 )
 
 
-def capture_quantized_result(server, case):
-    return {
-        "generation": generation_signature(server.get_client(), case.model, prompts=case.prompts),
-        "tensors": post_control(server, "collective_rpc", json={"method": "mxfp8_snapshot"}).json()["results"],
-    }
-
-
 def assert_quantized_updates(references, updates, case):
     assert len(references) == 2 and len(updates) == 3, f"{case.id}: expected A/B/A and two fresh-load baselines"
     for index, actual in enumerate(updates):
@@ -493,8 +487,8 @@ class MXFP8WeightUpdateAudit:
     """Keep MXFP8-specific RPCs and assertions outside the transport runner."""
 
     @staticmethod
-    def capture_result(server, case):
-        return capture_quantized_result(server, case)
+    def capture_tensors(server):
+        return post_control(server, "collective_rpc", json={"method": "mxfp8_snapshot"}).json()["results"]
 
     @staticmethod
     def capture_state(server):
