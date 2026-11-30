@@ -416,13 +416,30 @@ def pytest_model_cases(backend: str, *, model_cases: tuple[WeightUpdateModelCase
     return parameters
 
 
-def pytest_qwen_reload_cases(backend: str) -> list[Any]:
-    """Exercise both reload modes for unpacked Qwen transfer; keep the packed skip once."""
+def pytest_reload_cases(
+    backend: str,
+    *,
+    model_cases: tuple[WeightUpdateModelCase, ...],
+    packed: bool | None = None,
+) -> list[Any]:
+    """Expand reload modes while preserving the default packed-lane skip.
+
+    An explicitly selected lane runs both modes with only case-specific skips.
+    """
     import pytest
 
     cases = []
-    for parameter in pytest_model_cases(backend, model_cases=QWEN_CASES):
-        case, packed = parameter.values
-        for mode in ("layerwise",) if packed else ("layerwise", "direct"):
-            cases.append(pytest.param(case, packed, mode, marks=parameter.marks, id=f"{parameter.id}-{mode}"))
+    for parameter in pytest_model_cases(backend, model_cases=model_cases):
+        case, case_packed = parameter.values
+        if packed is not None and case_packed != packed:
+            continue
+        marks = parameter.marks
+        if packed is not None:
+            # The caller explicitly selects a supported lane, e.g. packed FP8.
+            # Preserve case-specific skips instead of inheriting the BF16 packed skip.
+            marks = [pytest.mark.e2e_model(case.model)]
+            if case.skip_reason:
+                marks.append(pytest.mark.skip(reason=f"{case.id}: {case.skip_reason}"))
+        for mode in ("layerwise",) if case_packed and packed is None else ("layerwise", "direct"):
+            cases.append(pytest.param(case, case_packed, mode, marks=marks, id=f"{parameter.id}-{mode}"))
     return cases
