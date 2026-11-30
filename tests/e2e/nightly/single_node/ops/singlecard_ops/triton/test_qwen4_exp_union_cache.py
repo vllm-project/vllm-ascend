@@ -14,16 +14,19 @@ from vllm_ascend.models.qwen4_exp.attention_dispatch import (
     prepare_qsa_union_batches,
 )
 from vllm_ascend.models.qwen4_exp.qsa import AscendQSAImpl
-from vllm_ascend.ops.triton.qwen4_exp.union_cache import materialize_prepared_pages, prepare_union_pages
+from vllm_ascend.ops.triton.qwen4_exp.union_cache import (
+    materialize_int8_union_pages,
+    materialize_prepared_pages,
+    prepare_union_pages,
+)
 
-pytestmark = [
-    pytest.mark.skipif(not HAS_TRITON, reason="Requires Triton"),
-    pytest.mark.skipif(
-        get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend A5 MXFP8 and Union GBSA"
-    ),
-]
+pytestmark = pytest.mark.skipif(not HAS_TRITON, reason="Requires Triton")
+requires_a5 = pytest.mark.skipif(
+    get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend A5 MXFP8 and Union GBSA"
+)
 
 
+@requires_a5
 def test_padded_slots_cannot_overwrite_valid_rows():
     # The highest physical page is selected, page zero is absent from the layout.
     slots = torch.tensor([-1, 255, 256, 7, 128], device="npu")
@@ -36,6 +39,7 @@ def test_padded_slots_cannot_overwrite_valid_rows():
     assert destinations.tolist() == [-1, 127, -1, -1, 0]
 
 
+@requires_a5
 def test_invalid_page_entries_and_empty_materialization_stay_safe():
     slots = torch.tensor([-1, -1], device="npu")
     table = torch.tensor([[-1, 99, 1], [-1, -1, -1]], dtype=torch.int32, device="npu")
@@ -90,6 +94,7 @@ def _layer_cache(num_pages, dim, slots, generator):
     return cache, (current_k.npu(), current_v.npu()), (reference_k.npu(), reference_v.npu())
 
 
+@requires_a5
 @pytest.mark.parametrize("head_dim", [192, 256])
 @torch.inference_mode()
 def test_two_layers_share_dense_layout_with_independent_kv(head_dim):
@@ -151,3 +156,35 @@ def test_two_layers_share_dense_layout_with_independent_kv(head_dim):
             first_layout = layout
         else:
             assert layout is first_layout
+
+
+@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A3, reason="Requires Ascend A3")
+@pytest.mark.parametrize(("heads", "dim"), [(1, 192), (1, 256), (2, 256)])
+@torch.inference_mode()
+def test_int8_union_pages_restore_history_and_overlay_fresh_bf16_rows(heads, dim):
+    pages, page_size = 4, 128
+    generator = torch.Generator().manual_seed(19)
+    backing = torch.randint(-128, 128, (pages, 2, page_size, heads, dim), generator=generator, dtype=torch.int8).npu()
+    key, value = backing.unbind(dim=1)
+    k_scale = torch.rand(pages, heads, page_size, generator=generator).mul_(0.1).npu()
+    v_scale = torch.rand(heads, dim, generator=generator).mul_(0.1).npu()
+    fresh = torch.randn(4, 2, heads, dim, generator=generator, dtype=torch.bfloat16).npu()
+    current_kv = fresh.unbind(1)
+    selection = torch.tensor([0, 3], device="npu")
+    destinations = torch.tensor([page_size + 19, page_size - 1, 0, -1], dtype=torch.int32, device="npu")
+
+    actual_k, actual_v = materialize_prepared_pages(
+        (key, value, k_scale), current_kv, selection, destinations, v_scale=v_scale
+    )
+    direct_k, direct_v = materialize_int8_union_pages(
+        (key, value, k_scale), current_kv, selection, destinations, v_scale
+    )
+    expected_k = (key[selection].float() * k_scale[selection].transpose(1, 2).unsqueeze(-1)).bfloat16()
+    expected_v = (value[selection].float() * v_scale).bfloat16()
+    valid = destinations[:3].long()
+    expected_k.flatten(0, 1)[valid] = current_kv[0][:3]
+    expected_v.flatten(0, 1)[valid] = current_kv[1][:3]
+    torch.testing.assert_close(actual_k, expected_k, rtol=0, atol=0)
+    torch.testing.assert_close(actual_v, expected_v, rtol=0, atol=0)
+    torch.testing.assert_close(direct_k, expected_k, rtol=0, atol=0)
+    torch.testing.assert_close(direct_v, expected_v, rtol=0, atol=0)
