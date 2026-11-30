@@ -2569,3 +2569,49 @@ def test_sfa_forward_orders_cache_writes_and_collectives(
             assert collective.call_count == int(dcp_enabled)
             assert metadata.dcp_context.gather_context is None
             torch.testing.assert_close(output, torch.full((2, 1), 3.0))
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+@pytest.mark.parametrize("computed", [0, 127])
+@pytest.mark.parametrize("draft_tokens", [0, 3, 5])
+@pytest.mark.parametrize("mixed_decode", [False, True])
+def test_sfa_dcp_one_token_prefill_keeps_decode_boundary(rank, computed, draft_tokens, mixed_decode):
+    builder = _make_builder(rank)
+    builder.use_dcp = True
+    builder.decode_threshold = query_len = 1 + draft_tokens
+    builder.vllm_config = SimpleNamespace(kv_transfer_config=None)
+    num_reqs = 1 + int(mixed_decode)
+    builder.dcp_local_seq_lens_buf = torch.empty(num_reqs, dtype=torch.int32)
+    seq_lens = torch.tensor(([computed + query_len, 128 + query_len])[:num_reqs], dtype=torch.int32)
+    slots = torch.arange(num_reqs * query_len, dtype=torch.int64)
+    blocks = torch.arange(num_reqs * 2, dtype=torch.int32).reshape(num_reqs, 2)
+    common = SimpleNamespace(
+        max_query_len=query_len,
+        num_reqs=num_reqs,
+        num_actual_tokens=num_reqs * query_len,
+        num_input_tokens=num_reqs * query_len,
+        query_start_loc_cpu=torch.arange(num_reqs + 1, dtype=torch.int32) * query_len,
+        # Runner-provided execution phase, including the fresh prompt row.
+        is_prefilling=torch.zeros(num_reqs, dtype=torch.bool),
+        slot_mapping=slots,
+        block_table_tensor=blocks,
+        seq_lens=seq_lens,
+        dcp_local_seq_lens=builder._get_dcp_local_seq_lens(seq_lens),
+    )
+    metadata = AscendSFADCPMetadata.__new__(AscendSFADCPMetadata)
+    metadata.uses_pcp_sharded_layout = True
+    metadata.pcp_has_global_prefill = False
+    with (
+        patch.object(builder, "_get_dcp_local_block_table", return_value=blocks),
+        patch.object(builder, "_build_block_table_replicated_view", return_value=blocks),
+        patch.object(builder, "_build_slot_mapping_replicated_view", return_value=slots),
+        patch.object(builder, "_build_compact_kv_gather_metadata") as gather,
+    ):
+        result = builder._build_with_metadata_view(common, lambda: metadata)
+    assert result.num_decodes == num_reqs
+    assert result.num_decode_tokens == num_reqs * query_len
+    assert result.num_prefills == 0
+    gather.assert_not_called()
+    torch.testing.assert_close(result.dcp_context.seq_lens, common.dcp_local_seq_lens)
+    if computed == 0 and rank == 1 and query_len <= builder.cp_kv_cache_interleave_size:
+        assert result.dcp_context.seq_lens[0] == 0

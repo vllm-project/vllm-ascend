@@ -139,7 +139,7 @@ from vllm_ascend.worker.v2.attn_utils import (
     skip_ring_state_update,
 )
 from vllm_ascend.worker.v2.eplb import AscendEPLBController
-from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
+from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers, prepare_cp_batch_req_state
 from vllm_ascend.worker.v2.kv_connector import MambaCopyKVConnector
 from vllm_ascend.worker.v2.kvpp import KVPPRuntime
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
@@ -912,8 +912,11 @@ class NPUModelRunner(GPUModelRunner):
 
     def gather_batch_req_state(self, scheduler_output: SchedulerOutput, dummy_run: bool):
         batch_state, uniform_token_count = super().gather_batch_req_state(scheduler_output, dummy_run)
-        if self.pcp_manager is not None:
-            batch_state = self.pcp_manager.prepare_pcp_batch_req_state(batch_state)
+        if self.pcp_manager is not None or self.dcp_size > 1:
+            if self.pcp_manager is not None:
+                batch_state = self.pcp_manager.prepare_pcp_batch_req_state(batch_state)
+            else:
+                batch_state = prepare_cp_batch_req_state(batch_state)
 
             if batch_state is not None and batch_state.prefill_runs_as_decode_np is not None:
                 max_query_len = int(batch_state.num_scheduled_tokens.max())
