@@ -204,14 +204,22 @@ class AscendEplbLayerState(_eplb_state.EplbLayerState):
             # Raise the gathered decision only while the step is still purely
             # AllGather (>= -1): an MC2 layer of the same step has already
             # dropped it to -2, and its unfiltered counts must not ride a
-            # gathered 1. Gate by the recording flag as well, so a suppressed
-            # AllGather forward cannot move the slot decision away from its
-            # -1 unset value. Device side only; the value is read once per
-            # rearrangement.
+            # gathered 1. A forward with a matching source always updates the
+            # decision; a step evaluated without one writes 0 only when the
+            # controller actually selected it for recording (should_record),
+            # so suppressed warmup/capture forwards never move the decision
+            # away from its -1 unset value. Device side only; the value is
+            # read once per rearrangement.
             decision = self.allgather_record_tensor
             has_source = token_mask.any()
             update = torch.maximum(decision, has_source.to(torch.int32))
-            decision.copy_(torch.where(self.should_record_tensor & (decision >= -1), update, decision))
+            decision.copy_(
+                torch.where(
+                    (has_source | self.should_record_tensor) & (decision >= -1),
+                    update,
+                    decision,
+                )
+            )
         if expert_tokens is None:
             raise RuntimeError("MRV2 EPLB requires operator-provided expert counts")
         expert_load_view = self.expert_load_view
