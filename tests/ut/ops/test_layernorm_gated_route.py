@@ -49,6 +49,68 @@ class RouteSourceTests(unittest.TestCase):
                             gate = 1 / (1 + math.exp(-z))
                             self.assertAlmostEqual(state[target], 2.5 * gate * (z if activation == 0 else 1))
 
+    def test_layernorm_statistics_exclude_poisoned_column_tail(self):
+        # Execute the actual gate/statistics AST with CPU tensors. This checks
+        # column masking semantics, not Triton lowering or device numerics.
+        tree = ast.parse(LAYER_NORM.read_text())
+        kernels = [node for node in tree.body if isinstance(node, ast.FunctionDef) and "kernel_npu" in node.name]
+        tl = types.SimpleNamespace(
+            sigmoid=torch.sigmoid, where=torch.where, sum=lambda value, axis: value.sum(dim=axis)
+        )
+        for kernel in kernels:
+            pre_gate = next(
+                node
+                for node in ast.walk(kernel)
+                if isinstance(node, ast.If) and ast.unparse(node.test) == "not NORM_BEFORE_GATE"
+            )
+            statistics = next(
+                node
+                for node in ast.walk(kernel)
+                if isinstance(node, ast.If)
+                and ast.unparse(node.test) == "not IS_RMS_NORM"
+                and any(
+                    isinstance(child, ast.Assign)
+                    and any(isinstance(t, ast.Name) and t.id == "mean" for t in child.targets)
+                    for child in node.body
+                )
+            )
+            code = compile(
+                ast.fix_missing_locations(ast.Module(body=[pre_gate, *statistics.body[:3]], type_ignores=[])),
+                "statistics",
+                "exec",
+            )
+            for width in (127, 128, 384):
+                block_n = 1 << (width - 1).bit_length()
+                valid_x = torch.linspace(-2.0, 2.0, 2 * width).reshape(2, width)
+                valid_z = torch.linspace(-1.0, 1.0, 2 * width).reshape(2, width)
+                for post in (False, True):
+                    for activation in (0, 1):
+                        for poison in (1000.0, float("nan"), float("inf")):
+                            with self.subTest(
+                                kernel=kernel.name, width=width, post=post, activation=activation, poison=poison
+                            ):
+                                x = torch.full((2, block_n), poison)
+                                z = torch.full_like(x, poison)
+                                x[:, :width], z[:, :width] = valid_x, valid_z
+                                expected = valid_x.clone()
+                                if not post:
+                                    gate = torch.sigmoid(valid_z)
+                                    expected *= valid_z * gate if activation == 0 else gate
+                                expected_mean = expected.mean(dim=1)
+                                expected_var = (expected - expected_mean[:, None]).square().mean(dim=1)
+                                state = {
+                                    "x": x,
+                                    "z": z,
+                                    "N": width,
+                                    "col_mask": torch.arange(block_n) < width,
+                                    "NORM_BEFORE_GATE": post,
+                                    "ACTIVATION": activation,
+                                    "tl": tl,
+                                }
+                                exec(code, state)
+                                torch.testing.assert_close(state["mean"], expected_mean)
+                                torch.testing.assert_close(state["var"], expected_var)
+
 
 class AccuracyGateTests(unittest.TestCase):
     def test_dtype_bounds(self):

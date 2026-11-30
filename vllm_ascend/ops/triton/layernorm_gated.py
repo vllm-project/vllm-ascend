@@ -91,7 +91,8 @@ def _layer_norm_fwd_1pass_kernel_npu(
 
     # Compute statistics per row
     if not IS_RMS_NORM:
-        mean = tl.sum(x, axis=1) / N  # [BLOCK_M]
+        # Masked loads leave invalid columns undefined; exclude them from the mean.
+        mean = tl.sum(tl.where(col_mask[None, :], x, 0.0), axis=1) / N  # [BLOCK_M]
         xbar = tl.where(col_mask[None, :], x - mean[:, None], 0.0)
         var = tl.sum(xbar * xbar, axis=1) / N
         tl.store(Mean + rows, mean, mask=row_mask)
@@ -183,7 +184,8 @@ def _layer_norm_fwd_persistent_hoist_kernel_npu(
                     x *= tl.sigmoid(z)
 
         if not IS_RMS_NORM:
-            mean = tl.sum(x, axis=1) / N
+            # Mask after pre-gating so invalid columns cannot affect the mean.
+            mean = tl.sum(tl.where(col_mask[None, :], x, 0.0), axis=1) / N
             xbar = tl.where(col_mask[None, :], x - mean[:, None], 0.0)
             var = tl.sum(xbar * xbar, axis=1) / N
             tl.store(Mean + rows, mean, mask=row_mask)
