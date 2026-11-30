@@ -108,6 +108,13 @@ def _plain_tail_add_enabled() -> bool:
     return not compilation_config.enable_super_kernel
 
 
+def _shared_multistream_enabled(shared_experts: object | None) -> bool:
+    use_overlap = getattr(shared_experts, "use_multistream_overlap", None)
+    if callable(use_overlap):
+        return bool(use_overlap())
+    return bool(getattr(shared_experts, "multistream_overlap", False))
+
+
 class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
     # Keeps the graph-safe path for instances built without ``__init__`` (tests
     # construct runners via ``__new__`` to exercise single helpers); ``__init__``
@@ -363,7 +370,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         return (
             routed_transform is not None
             and shared_experts is not None
-            and shared_experts.multistream_overlap
+            and _shared_multistream_enabled(shared_experts)
             and shared_experts.parallel_mode()
             in (SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY, SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL)
         )
@@ -549,7 +556,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
     ) -> PreparedSharedExpertExecution | None:
         shared_experts = self.ascend_shared_experts
         assert shared_experts is not None
-        if not getattr(shared_experts, "multistream_overlap", False):
+        if not _shared_multistream_enabled(shared_experts):
             return None
         return shared_experts.prepare_for_router_overlap(
             prepared_shared_input,

@@ -34,7 +34,7 @@ from vllm.model_executor.layers.activation import (
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig, FusedMoEMethodBase
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX, should_use_multistream_overlap, use_cann_megamoe
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_shared_expert_tp_group
 from vllm_ascend.lora.fused_moe import has_lora
@@ -847,6 +847,10 @@ class AscendSharedExperts:
             shared_out = F.pad(shared_out, (0, 0, 0, pad_size))
         return tensor_model_parallel_reduce_scatter(shared_out, dim=0)
 
+    def use_multistream_overlap(self) -> bool:
+        """Return whether multistream overlap is active for the current forward."""
+        return self.multistream_overlap and should_use_multistream_overlap()
+
     def prepare_input_async(
         self,
         hidden_states: torch.Tensor,
@@ -858,7 +862,7 @@ class AscendSharedExperts:
         a routed input transform such as Kimi-K3's latent projection.
         """
         if not (
-            self.multistream_overlap
+            self.use_multistream_overlap()
             and self.parallel_mode()
             in (SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY, SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL)
         ):
@@ -892,7 +896,7 @@ class AscendSharedExperts:
         progress across the two process groups.
         """
         if not (
-            self.multistream_overlap
+            self.use_multistream_overlap()
             and self.parallel_mode()
             in (SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY, SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL)
         ):
@@ -917,7 +921,7 @@ class AscendSharedExperts:
         name: str,
     ) -> None:
         """Wait for a required routed milestone when multistream is enabled."""
-        if not self.multistream_overlap:
+        if not self.use_multistream_overlap():
             return
         if event is None:
             raise RuntimeError(f"Missing {name} event while shared-expert multistream is enabled.")
@@ -987,7 +991,7 @@ class AscendSharedExperts:
         their complete registered linear is still ordered after
         ``router_output_ready`` and is submitted before routed TopK/dispatch.
         """
-        if not self.multistream_overlap:
+        if not self.use_multistream_overlap():
             return None
 
         mode = self.parallel_mode()
@@ -1023,7 +1027,7 @@ class AscendSharedExperts:
         hidden_states: LinearInput,
     ) -> LinearInput:
         """Run scheme-owned Vector/AIV preparation before a stage barrier."""
-        if not self.multistream_overlap or has_lora(self.lora_context):
+        if not self.use_multistream_overlap() or has_lora(self.lora_context):
             return hidden_states
         if not isinstance(hidden_states, torch.Tensor):
             # Activation may have already quantized the Down input and scale.
@@ -1052,7 +1056,7 @@ class AscendSharedExperts:
         """
         path = self._select_mlp_path()
         gate_up_input_scale = None
-        with npu_stream_switch(shared_experts_calculation_stream(), enabled=self.multistream_overlap):
+        with npu_stream_switch(shared_experts_calculation_stream(), enabled=self.use_multistream_overlap()):
             self._wait_for_milestone(router_output_ready, "router_output_ready")
             if path is SharedExpertMLPPath.A8_INT_FUSED:
                 # W8A8/W4A8: INT8 activations with INT8 or INT4 weights.
@@ -1311,8 +1315,9 @@ class AscendSharedExperts:
         submitted_gate_up: SubmittedSharedExpertGateUp | None = None,
     ) -> torch.Tensor:
         mode = self.parallel_mode()
+        use_overlap = self.use_multistream_overlap()
         if submitted_gate_up is None:
-            with npu_stream_switch(shared_experts_calculation_stream(), enabled=self.multistream_overlap):
+            with npu_stream_switch(shared_experts_calculation_stream(), enabled=use_overlap):
                 hidden_states, local_dp_metadata = self._prepare_execution_input(
                     prepared_input,
                     milestones,
@@ -1330,9 +1335,9 @@ class AscendSharedExperts:
             )
 
         local_dp_metadata = submitted_gate_up.local_dp_metadata
-        with npu_stream_switch(shared_experts_calculation_stream(), enabled=self.multistream_overlap):
+        with npu_stream_switch(shared_experts_calculation_stream(), enabled=use_overlap):
             shared_out = self._finish_shared_mlp(submitted_gate_up, milestones)
-            if self.multistream_overlap and mode in (
+            if use_overlap and mode in (
                 SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY,
                 SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL,
             ):
@@ -1342,7 +1347,7 @@ class AscendSharedExperts:
                 )
                 shared_out = self._pad_and_reduce_scatter(shared_out)
 
-        if self.multistream_overlap and (
+        if use_overlap and (
             mode
             not in (
                 SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY,
@@ -1358,7 +1363,7 @@ class AscendSharedExperts:
         elif (
             mode
             in (SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY, SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL)
-            and not self.multistream_overlap
+            and not use_overlap
         ):
             shared_out = self._pad_and_reduce_scatter(shared_out)
         return shared_out

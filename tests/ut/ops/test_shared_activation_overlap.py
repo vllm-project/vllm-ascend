@@ -48,6 +48,7 @@ class TestSharedActivationOverlap(unittest.TestCase):
             "dataclass": dataclass,
             "_EXTRA_CTX": SimpleNamespace(moe_comm_method=object()),
             "get_ascend_config": lambda: SimpleNamespace(multistream_overlap_shared_expert=True),
+            "should_use_multistream_overlap": lambda: True,
         }
         quant_source = self.root / "vllm_ascend/quantization/quant_type.py"
         self.load_ast(
@@ -184,6 +185,7 @@ class TestSharedActivationOverlap(unittest.TestCase):
         self.load_ast(source, [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "SharedExpertMLPPath"])
         cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "AscendSharedExperts")
         names = {
+            "use_multistream_overlap",
             "_run_a8_int_mlp",
             "_run_a8_mxfp_mlp",
             "_prepare_w8a8_mxfp_down_input",

@@ -38,6 +38,7 @@ from vllm_ascend.device.hardware import AscendDeviceType
 
 DCP_HEAD_SCATTER_SINGLE_ROW = 0
 DCP_HEAD_SCATTER_MULTI_ROW = 1
+A5_EAGER_MULTISTREAM_OVERLAP_MAX_DISABLED_TOKENS = 512
 
 
 class HardwareCapability(Enum):
@@ -347,6 +348,9 @@ class HardwareProfile:
     # First row count where the integrated Qwen4Exp HC gate-mix wrapper is
     # faster than the one-row kernel on this hardware family.
     qwen4exp_hc_gate_mix_row_block_min_rows: int = 2048
+    # Maximum eager token count at or below which multistream overlap is skipped
+    # because host-side stream/event overhead outweighs compute overlap.
+    eager_multistream_overlap_max_disabled_tokens: int = 0
 
     def supports(self, capability: HardwareCapability) -> bool:
         """Return whether the exact documented ``capability`` contract is available."""
@@ -506,6 +510,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             # once CANN supports Step5 and the integration is validated.
             flash_attn_npu_3_models=frozenset({FlashAttentionNpu3Model.STEP5}),
             qwen4exp_hc_gate_mix_row_block_min_rows=1024,
+            eager_multistream_overlap_max_disabled_tokens=A5_EAGER_MULTISTREAM_OVERLAP_MAX_DISABLED_TOKENS,
             dcp_head_scatter_mode=DCP_HEAD_SCATTER_MULTI_ROW,
             requires_2d_nz_linear_input=True,
             minimax_m3_gbsa_bf16_softmax_precision=1,
