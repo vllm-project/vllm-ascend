@@ -169,12 +169,23 @@ extern "C" __global__ __aicore__ void hisparse_resolve_residency(
     descriptor[54] = tilingData.hashSize;
     descriptor[55] = tilingData.attentionCapacity;
     descriptor[56] = tilingData.byteMissMask;
+    using vllm_ascend::hisparse::kOverlapBitmapMode;
+    using vllm_ascend::hisparse::kOverlapBitmapSuffix;
+    descriptor[57] = tilingData.topk + (tilingData.emitOverlapPlan == kOverlapBitmapMode ? kOverlapBitmapSuffix : 0);
     const int block = AscendC::GetBlockIdx();
-    if (tilingData.topk == 2048 && tilingData.hotSlots == 10240 && tilingData.sourceBlockSize == 128 &&
-        tilingData.residentBlockSize == 128 && tilingData.hotBlockSize == 128 && tilingData.hashSize == 16384) {
-        asc_vf_call<resolve_vf<true>>(dim3(kThreads), descriptor, scratch, block);
+    const bool qualified = tilingData.topk == 2048 && tilingData.hotSlots == 10240 &&
+        tilingData.sourceBlockSize == 128 && tilingData.residentBlockSize == 128 &&
+        tilingData.hotBlockSize == 128 && tilingData.hashSize == 16384;
+    if (tilingData.emitOverlapPlan) {
+        if (qualified) {
+            asc_vf_call<resolve_vf<true, true>>(dim3(kThreads), descriptor, scratch, block);
+        } else {
+            asc_vf_call<resolve_vf<false, true>>(dim3(kThreads), descriptor, scratch, block);
+        }
+    } else if (qualified) {
+        asc_vf_call<resolve_vf<true, false>>(dim3(kThreads), descriptor, scratch, block);
     } else {
-        asc_vf_call<resolve_vf<false>>(dim3(kThreads), descriptor, scratch, block);
+        asc_vf_call<resolve_vf<false, false>>(dim3(kThreads), descriptor, scratch, block);
     }
 }
 
