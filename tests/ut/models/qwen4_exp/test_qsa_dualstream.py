@@ -116,6 +116,7 @@ def test_overlap_submits_both_branches_before_cache_transaction(monkeypatch, sta
     assert order.index("wait_aux_main") < order.index("index_project")
     assert order.index("main_project") < order.index("wait_main_aux") < order.index("cache_transaction")
     assert order.count("index_project") == order.count("main_project") == 1
+    assert "gate_copy" not in order
 
 
 @pytest.mark.parametrize(
