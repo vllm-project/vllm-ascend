@@ -241,9 +241,12 @@ def paired_sfa_cache_config(
             )
         )
         offset += draft_layer_size
-    return KVCacheConfig(
+    config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=tensors,
         kv_cache_groups=kv_cache_groups,
         prefix_cache_retention_interval=vllm_config.cache_config.prefix_cache_retention_interval,
     )
+    # In-process planner/probe marker (dropped by MultiprocExecutor Worker IPC).
+    config.uses_shared_backing = True
+    return config

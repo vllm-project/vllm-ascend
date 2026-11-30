@@ -95,6 +95,7 @@ from vllm_ascend.core.kv_cache_placement import (
     create_kvpp_cache_allocation_plan,
     register_kvpp_draft_layers,
 )
+from vllm_ascend.core.selected_kv_config import selected_kv_enabled
 from vllm_ascend.cpu_binding import bind_cpus
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.device_allocator.camem import CaMemAllocator
@@ -481,6 +482,13 @@ class NPUWorker(GPUWorker):
         super().finish_weight_update()
         self._refresh_recurrent_gate_biases()
 
+    def _is_selected_kv_enabled(self) -> bool:
+        try:
+            cfg: Any = get_ascend_config()
+        except RuntimeError:
+            cfg = getattr(getattr(self, "model_runner", None), "ascend_config", None)
+        return selected_kv_enabled(cfg)
+
     def shutdown(self) -> None:
         model = getattr(getattr(self, "model_runner", None), "model", None)
         close_engram = getattr(model, "close_shared_engram", None)
@@ -493,6 +501,15 @@ class NPUWorker(GPUWorker):
         state = getattr(getattr(self, "model_runner", None), "eplb_state", None)
         if isinstance(state, AscendEplbState):
             state.close()
+        mr = getattr(self, "model_runner", None)
+        if (
+            mr is not None
+            and "_selected_kv_runtime" in getattr(mr, "__dict__", {})
+            and mr._selected_kv_runtime is not None
+        ):
+            from vllm_ascend.distributed.kv_transfer.selected_kv_prefill import stop_selected_kv
+
+            stop_selected_kv(mr)
         if ensure_kv_transfer_shutdown is not None:
             ensure_kv_transfer_shutdown()
         if ensure_ec_transfer_shutdown is not None:
@@ -796,13 +813,16 @@ class NPUWorker(GPUWorker):
                 GiB(self.init_snapshot.free_memory),
                 GiB(kv_cache_memory_bytes),
             )
-            # Explicit and startup-plan budgets are physical bytes too. Apply
-            # the same private multi-group allocation correction as profiling
-            # before the offload and KVPP budget conversions.
+            # Explicit and startup-plan budgets are physical bytes too. Reserve
+            # selected-KV workspace in physical bytes before private multi-group
+            # scaling and offload/KVPP budget conversions.
+            if self._is_selected_kv_enabled():
+                from vllm_ascend.distributed.kv_transfer.selected_kv_prefill import reserve_selected_kv_workspace
+
+                kv_cache_memory_bytes = reserve_selected_kv_workspace(self, kv_cache_memory_bytes)
             kv_cache_memory_bytes = self._scale_kv_cache_memory_for_multi_group(kv_cache_memory_bytes)
-            return self._apply_kvpp_memory_budget(
-                self._apply_kv_offload_decode_memory_constraints(kv_cache_memory_bytes)
-            )
+            kv_cache_memory_bytes = self._apply_kv_offload_decode_memory_constraints(kv_cache_memory_bytes)
+            return self._apply_kvpp_memory_budget(kv_cache_memory_bytes)
 
         # Execute a forward pass with dummy inputs to profile the memory usage
         # of the model.
@@ -848,6 +868,12 @@ class NPUWorker(GPUWorker):
             "isolate vLLM in its own container."
         )
         self.available_kv_cache_memory_bytes = self.requested_memory - profile_result.non_kv_cache_memory
+        if self._is_selected_kv_enabled():
+            from vllm_ascend.distributed.kv_transfer.selected_kv_prefill import reserve_selected_kv_workspace
+
+            self.available_kv_cache_memory_bytes = reserve_selected_kv_workspace(
+                self, self.available_kv_cache_memory_bytes
+            )
         self.available_kv_cache_memory_bytes = self._scale_kv_cache_memory_for_multi_group(
             self.available_kv_cache_memory_bytes,
         )
@@ -1365,6 +1391,10 @@ class NPUWorker(GPUWorker):
         from vllm_ascend.worker.v2.kv_connector import maybe_wrap_c8_v_scale_connector
 
         maybe_wrap_c8_v_scale_connector(self.model_runner, kv_cache_config, self.vllm_config.kv_transfer_config)
+        if self._is_selected_kv_enabled():
+            from vllm_ascend.distributed.kv_transfer.selected_kv_prefill import start_selected_kv
+
+            start_selected_kv(self.model_runner, kv_cache_config)
 
         # MRV2's scheduler emits new_block_ids_to_zero whenever this flag is
         # set, so its worker-side consumer must use the same condition.

@@ -32,6 +32,7 @@ from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.config_utils import config
+from vllm_ascend.core.selected_kv_config import SelectedKVConfig
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.expert_transfer.expert_offload_config import validate_expert_offload_config
@@ -638,6 +639,11 @@ class AscendConfig:
                 "dram_size_per_dp_GB": 110,
                 "keep_device_kv_cache": false,
                 "store_port_base": 8500
+            },
+            "selected_kv_config": {
+                "enabled": false,
+                "max_query_ratio": null,
+                "min_history_tokens": null
             }
         }
 
@@ -738,6 +744,7 @@ class AscendConfig:
     rejection_sampler_config: RejectionSamplerConfig = dataclasses.field(default_factory=RejectionSamplerConfig)
     rl_config: RlConfig = dataclasses.field(default_factory=RlConfig)
     quantized_all_reduce_config: QuantizedAllReduceConfig = dataclasses.field(default_factory=QuantizedAllReduceConfig)
+    selected_kv_config: SelectedKVConfig = dataclasses.field(default_factory=SelectedKVConfig)
 
     # ---- sub-configs declared later in this module ----
     # Lambdas defer class lookup until construction, after module initialization.
@@ -2148,6 +2155,7 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
     new_config.rl_config.apply(new_config)
     new_config.finegrained_tp_config._validate_preconditions(vllm_config)
     new_config.xlite_graph_config._validate_preconditions(vllm_config)
+    new_config.selected_kv_config.validate_deployment(vllm_config, new_config)
     if is_draft:
         return new_config
     if _is_ascend_config_initialized(new_config):
