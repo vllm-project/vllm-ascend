@@ -227,8 +227,6 @@ class MiniMaxFlashDSparkForCausalLM(AscendQwen3DSparkForCausalLM):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         if config.vocab_size != self.target_vocab_size:
             raise ValueError("The unembedded Flash draft must match target vocabulary")
-        self.has_own_embed_tokens = False
-        self.has_own_lm_head = False
 
     def load_weights(self, weights):
         normalized = iter_draft_weights(weights, self.config.to_dict())
