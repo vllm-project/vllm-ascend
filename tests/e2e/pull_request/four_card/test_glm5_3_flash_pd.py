@@ -14,6 +14,7 @@ import pytest
 import requests
 from vllm.utils.network_utils import get_ip, get_open_port
 
+from tests.e2e.common.glm53flash_comm_res import prepare_comm_resources
 from tests.e2e.common.glm53flash_pd_checks import check_checkpoint, check_completion, check_state_pulls
 from tests.e2e.common.multi_node.utils import get_net_interface
 from tests.e2e.conftest import RemotePDServer, wait_until_npu_memory_free
@@ -107,10 +108,11 @@ class FlashPDServer(RemotePDServer):
             raise
 
 
-def serve_args(model, port, kv_port, producer, eager, prefix_caching):
+def serve_args(model, port, kv_port, producer, eager, prefix_caching, comm_resources):
     topology = {
         "prefill": {"dp_size": 1, "tp_size": 1, "pcp_size": 2},
         "decode": {"dp_size": 2, "tp_size": 1, "pcp_size": 1},
+        "ascend_local_comm_res_path": str(comm_resources),
     }
     args = [
         str(model),
@@ -235,15 +237,19 @@ def rpc(url, method, *args):
 @wait_until_npu_memory_free()
 def test_glm53flash_pcp2_dp2(eager, prefix_caching, hixl_log_envs):
     check_checkpoint(MODEL_PATH)
+    environment = serving_env()
+    log_root = Path(hixl_log_envs[0]["ASCEND_PROCESS_LOG_PATH"]).parent
+    comm_resources = prepare_comm_resources(log_root / "discovery", environment)
+    comparison = json.loads((comm_resources.parent / "comparison.json").read_text())
     p_port, d_port = get_open_port(), get_open_port()
     p_url, d_url = f"http://127.0.0.1:{p_port}", f"http://127.0.0.1:{d_port}"
     servers = [
-        serve_args(MODEL_PATH, p_port, 26770, True, eager, prefix_caching),
-        serve_args(MODEL_PATH, d_port, 26970, False, eager, prefix_caching),
+        serve_args(MODEL_PATH, p_port, 26770, True, eager, prefix_caching, comm_resources),
+        serve_args(MODEL_PATH, d_port, 26970, False, eager, prefix_caching, comm_resources),
     ]
     with FlashPDServer(
         servers,
-        env_dict=serving_env(),
+        env_dict=environment,
         env_dicts=hixl_log_envs,
         max_wait_seconds=900,
     ):
@@ -252,7 +258,13 @@ def test_glm53flash_pcp2_dp2(eager, prefix_caching, hixl_log_envs):
             assert workers
             assert len(workers) == 2
             assert {worker["dp_rank"] for worker in workers} == set(range(expected[2]))
+            role_start = 0 if url == p_url else 2
+            role_probes = comparison["probes"]["full"][role_start : role_start + 2]
+            assert {worker["physical_device"] for worker in workers} == {probe["physical"] for probe in role_probes}
             for worker in workers:
+                assert worker["visible_devices"] == ",".join(comparison["assigned"][role_start : role_start + 2])
+                resource_file = comm_resources / f"ub_endpoint_npu_{worker['physical_device']}.json"
+                assert worker["comm_resources"] == json.loads(resource_file.read_text())
                 assert tuple(worker[key] for key in ("tp", "pcp", "dp", "ep")) == expected
                 assert worker["kda_heads"] == [64 // expected[1]] * 7
                 assert worker["replayssm"] and worker["has_speculator"]
