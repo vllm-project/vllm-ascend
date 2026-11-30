@@ -334,15 +334,12 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
                 hook(layer_name)
 
     def update_state_after_alloc(self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int):
+        # Match upstream MultiConnector by forwarding real blocks to every child,
+        # while still forwarding num_external_tokens to opt-in producer observers.
         chosen_connector = self._requests_to_connector.get(request.request_id, -1)
         for i, connector in enumerate(self._connectors):
-            # Forward real blocks to every sub-connector (matching upstream
-            # MultiConnector) so non-chosen connectors like OffloadingConnector
-            # can track allocated block IDs for pending store flush detection.
-            # Keep forwarding num_external_tokens to producer observers that
-            # opt in via requires_full_blocks_on_update_after_alloc.
-            forward_external_tokens = (
-                i == chosen_connector or getattr(connector, "requires_full_blocks_on_update_after_alloc", False) is True
+            forward_external_tokens = i == chosen_connector or bool(
+                getattr(connector, "requires_full_blocks_on_update_after_alloc", False)
             )
             connector.update_state_after_alloc(
                 request,
