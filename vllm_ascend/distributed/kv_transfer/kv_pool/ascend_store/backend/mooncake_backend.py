@@ -660,7 +660,9 @@ class MooncakeBackend(Backend):
         """Delete every object on the Mooncake master. The client stays open."""
         if not self._store_initialized or self.store is None:
             return
-        self.store.remove_all(force=True)
+        removed_count = self.store.remove_all(force=True)
+        if removed_count < 0:
+            raise RuntimeError(f"Mooncake remove_all failed with code {removed_count}")
 
     def batch_is_readable(self, keys: list[str]) -> list[bool]:
         """Map committed Mooncake objects to the common readability contract."""
