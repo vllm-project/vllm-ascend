@@ -84,15 +84,16 @@ def test_coordinator_is_disabled_without_cross_dp_expert_lora(dp_size, has_conte
     get_group.assert_not_called()
 
 
-def test_coordinator_binds_existing_contexts_without_wrapper_type_dependency():
+@pytest.mark.parametrize(("dp_size", "use_ep"), [(1, True), (2, False)])
+def test_coordinator_binds_existing_contexts_without_wrapper_type_dependency(dp_size, use_ep):
     wrapper = Mock()
     other_wrapper = Mock()
     model = torch.nn.Sequential(*(torch.nn.Linear(2, 2) for _ in range(3)))
     for layer, punica in zip(model, [wrapper, wrapper, other_wrapper]):
-        layer._ascend_moe_lora_context = SimpleNamespace(punica_wrapper=punica)
+        layer._ascend_moe_lora_context = SimpleNamespace(punica_wrapper=punica, use_ep=use_ep)
     manager = ExpertAdapterManager(0)
     with patch.object(moe_dp, "get_ep_group", return_value=SimpleNamespace(cpu_group="cpu")):
-        coordinator = MoELoRACoordinator.from_model(model, manager, dp_size=2)
+        coordinator = MoELoRACoordinator.from_model(model, manager, dp_size=dp_size)
     assert coordinator.worker_manager is manager
     assert coordinator.cpu_group == "cpu"
     assert wrapper.moe_lora_slot_ids is coordinator.slot_ids

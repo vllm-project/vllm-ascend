@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
-"""Coordinate expert LoRA residency before a cross-DP MoE forward.
+"""Coordinate expert LoRA residency before a cross-rank MoE forward.
 
 Device slots are worker-local cache entries, not adapter identities. Expert
 communication carries global adapter IDs and translates them at the receiver.
@@ -38,7 +38,7 @@ def lora_ids_to_slots(adapter_ids: torch.Tensor, slot_ids: torch.Tensor | None) 
 
 
 class MoELoRACoordinator:
-    """One coordinator per runner, used only by MoE LoRA with DP > 1.
+    """One coordinator per runner for MoE LoRA across DP or EP ranks.
 
     All ranks in the MoE group, including idle DP ranks, must call synchronize
     once per forward. It runs before graph dispatch, never inside a graph or a
@@ -53,14 +53,13 @@ class MoELoRACoordinator:
         *,
         dp_size: int,
     ) -> MoELoRACoordinator | None:
-        if dp_size <= 1:
-            return None
         # Reuse the contexts installed by the existing MoE LoRA wrapper. The
         # runner need not depend on a particular expert wrapper or quantizer.
         wrappers = {
             context.punica_wrapper
             for module in model.modules()
             if (context := getattr(module, "_ascend_moe_lora_context", None)) is not None
+            and (dp_size > 1 or getattr(context, "use_ep", False))
         }
         if not wrappers:
             return None
@@ -102,7 +101,7 @@ class MoELoRACoordinator:
                 by_id[request.lora_int_id] = request
         if len(by_id) > self.model_manager.lora_slots:
             raise ValueError(
-                f"Cross-DP MoE needs {len(by_id)} simultaneous LoRA adapters, "
+                f"Cross-rank MoE needs {len(by_id)} simultaneous LoRA adapters, "
                 f"but --max-loras={self.model_manager.lora_slots}. "
                 "Set --max-loras to cover the union of adapters scheduled across DP ranks."
             )
@@ -120,7 +119,7 @@ class MoELoRACoordinator:
         # before any rank enters the MoE device collectives.
         errors = self._gather(error)
         if any(errors):
-            raise RuntimeError(f"Cross-DP MoE LoRA activation failed on peer ranks: {errors}")
+            raise RuntimeError(f"Cross-rank MoE LoRA activation failed on peer ranks: {errors}")
         self.step_active = True
 
     def refresh_slot_ids(self) -> None:
