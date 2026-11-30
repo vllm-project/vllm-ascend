@@ -16,6 +16,7 @@
 
 import os
 
+import vllm_ascend.patch.platform.patch_anthropic_min_tokens  # noqa
 import vllm_ascend.patch.platform.patch_distributed  # noqa
 import vllm_ascend.patch.platform.patch_dp_supervisor  # noqa
 import vllm_ascend.patch.platform.patch_glm53_reasoning  # noqa
