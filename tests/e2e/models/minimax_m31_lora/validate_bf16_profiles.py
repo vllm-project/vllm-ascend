@@ -16,6 +16,8 @@ def main():
     parser.add_argument("--directory", required=True, type=Path)
     parser.add_argument("--profiles", nargs="+", default=["indexer", "mlp", "shared", "experts", "all"])
     parser.add_argument("--max-loras", type=int, default=1)
+    parser.add_argument("--target-modules", nargs="+")
+    parser.add_argument("--max-num-seqs", type=int)
     parser.add_argument("--tp", type=int, default=1)
     parser.add_argument("--rank", type=int, choices=(8, 16, 128), default=8)
     parser.add_argument("--alpha", type=int)
@@ -30,9 +32,12 @@ def main():
     from vllm.lora.request import LoRARequest
 
     torch.set_num_threads(8)
+    target_modules = args.target_modules if args.target_modules is not None else list(CORE_TARGETS)
+    max_num_seqs = args.max_num_seqs if args.max_num_seqs is not None else max(1, args.max_loras + 1)
     llm = None
     report = {
         "cases": [],
+        "lifecycle": [],
         "scope": "public-LoRA/BF16-layer-oracle",
         "started": time.time(),
         "config": {
@@ -41,6 +46,8 @@ def main():
             "max_loras": args.max_loras,
             "rank": args.rank,
             "alpha": args.alpha if args.alpha is not None else 2 * args.rank,
+            "target_modules": target_modules,
+            "max_num_seqs": max_num_seqs,
         },
     }
 
@@ -56,7 +63,7 @@ def main():
             max_cpu_loras=max(2, args.max_loras),
             max_lora_rank=args.rank,
             lora_dtype="bfloat16",
-            lora_target_modules=list(CORE_TARGETS),
+            lora_target_modules=target_modules,
             enforce_eager=True,
             tensor_parallel_size=args.tp,
             data_parallel_size=1,
@@ -65,7 +72,7 @@ def main():
             enable_prefix_caching=False,
             enable_chunked_prefill=False,
             skip_tokenizer_init=True,
-            max_num_seqs=max(1, args.max_loras + 1),
+            max_num_seqs=max_num_seqs,
             max_model_len=256,
             max_num_batched_tokens=256,
             block_size=128,
@@ -79,6 +86,7 @@ def main():
         (args.directory / "inventory.json").write_text(json.dumps(inventories, indent=2))
         inventory = inventories[0]["targets"]
         report["target_count"] = len(inventory)
+        report["manager_states"] = llm.collective_rpc("m31_scope_state")
         prompt = {"prompt_token_ids": [1, 3, 4]}
         sampling = SamplingParams(temperature=0, max_tokens=3, ignore_eos=True, logprobs=5)
 
@@ -94,6 +102,7 @@ def main():
         persist()
         for profile in args.profiles:
             targets = select_targets(inventory, profile)
+            first_a = None
             for variant in ("zero", "a", "b"):
                 case = {"profile": profile, "variant": variant, "targets": len(targets), "status": "STARTED"}
                 report["cases"].append(case)
@@ -113,6 +122,8 @@ def main():
                     case["output"] = generate(request)
                     if variant == "zero":
                         assert case["output"] == base, "Zero adapter changed base tokens/logprobs"
+                    elif variant == "a":
+                        first_a = case["output"]
                     case["layer_checks"] = llm.collective_rpc("m31_scope_check_layers", args=(str(path),))
                     metrics = [m for device in case["layer_checks"] for values in device.values() for m in values]
                     assert all(m["loaded_exact"] and m["inactive_exact"] and m["violations"] == 0 for m in metrics), (
@@ -135,6 +146,13 @@ def main():
                 if case["status"] == "FAIL":
                     report["status"] = "FAIL"
                     return 1
+            assert llm.llm_engine.remove_lora(1)
+            assert generate() == base, "Removing the adapter did not restore base tokens/logprobs"
+            request = LoRARequest(f"{profile}-a", 1, str(args.directory / f"{profile}-a"))
+            assert llm.llm_engine.add_lora(request)
+            assert generate(request) == first_a, "Reloading adapter A changed its tokens/logprobs"
+            report["lifecycle"].append({"profile": profile, "base_restored": True, "a_reloaded": True})
+            persist()
         report["status"] = "SMOKE_PASS"
         return 0
     except Exception as exc:
