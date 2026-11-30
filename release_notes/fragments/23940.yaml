@@ -1,0 +1,4 @@
+pr: 23940
+entries:
+  - category: bugfix
+    text: Fixed a KV cache corruption race when using `OffloadingConnector` inside `MultiConnector` alongside another async KV connector, where pending offload store jobs were not flushed before reused blocks were overwritten.
