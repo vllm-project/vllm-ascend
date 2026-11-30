@@ -122,7 +122,12 @@ def project_decode_qkv(impl, attn, hidden_states, swa_metadata, positions, *, pa
     from vllm_ascend.utils import npu_stream_switch
 
     q_a, kv = project_qkv(hidden_states, attn.packed_qkv_weight, attn.packed_qkv_scale, packed_input=packed_input)
-    aux_stream = dsv4_dsa_overlap_stream() if impl.multistream_dsv4_dsa_overlap else None
+    use_overlap = (
+        impl._use_multistream_overlap()
+        if hasattr(impl, "_use_multistream_overlap")
+        else impl.multistream_dsv4_dsa_overlap
+    )
+    aux_stream = dsv4_dsa_overlap_stream() if use_overlap else None
     if aux_stream is None:
         impl._write_decode_swa(attn, swa_metadata, kv, positions)
     else:

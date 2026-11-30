@@ -382,7 +382,7 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
         )
         if fused_qkv is not None:
             q, qr = fused_qkv
-        elif hidden_states.shape[0] and self.multistream_dsv4_dsa_overlap:
+        elif hidden_states.shape[0] and self._use_multistream_overlap():
             if prefill_qkv is None:
                 q, qr, finish_swa_cache_write = self._multistream_qkv(attn, hidden_states, cos, sin, local_metadata.swa)
                 if finish_swa_cache_write is not None:

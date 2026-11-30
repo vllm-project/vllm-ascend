@@ -27,6 +27,7 @@ class TestSharedMXFPActivation(unittest.TestCase):
         paths = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "SharedExpertMLPPath")
         cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "AscendSharedExperts")
         names = {
+            "use_multistream_overlap",
             "_apply_output_gate",
             "_block_fp8_down_mx_scheme",
             "_can_fuse_w8a8_mxfp_activation",
@@ -85,6 +86,7 @@ class TestSharedMXFPActivation(unittest.TestCase):
             "SubmittedSharedExpertGateUp": lambda **kwargs: SimpleNamespace(routed_output=None, **kwargs),
             "npu_stream_switch": lambda *args, **kwargs: nullcontext(),
             "shared_experts_calculation_stream": lambda: None,
+            "should_use_multistream_overlap": lambda: True,
             "PreparedLinearInput": self.prepared_cls,
             "has_lora": bool,
             "AscendSiluAndMul": self.activation_cls,
