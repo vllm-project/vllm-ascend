@@ -244,17 +244,35 @@ def test_capture_binding_and_replay_do_not_repeat_wait_reset(env):
     kwargs["full_graph_mode"] = True
     metadata.run_build(build, **kwargs)
     metadata.begin_forward()  # NONE warmup uses the padded input length.
+    reuse_event = metadata.executor._buffer_reusable.name
+    fence_record = ("main", "record", reuse_event)
+    fence_wait = ("metadata", "wait", reuse_event)
     env.capturing = True
     metadata.finish()
     resets = [c for c in env.calls if c[1] == "reset"]
     assert len(resets) == 5  # Dummy paths retire even unconsumed groups.
+    assert fence_record not in env.calls
     env.capturing = False
+    metadata.run_build(build, **(kwargs | {"num_input_tokens": 12}))
+    join = ("main", "wait_stream", "metadata")
+    assert env.calls.index(join) < env.calls.index(fence_record) < env.calls.index(fence_wait)
+
+    env.capturing = True
+    metadata.finish()
+    assert env.calls.count(fence_record) == 1
+    env.capturing = False
+    metadata.finish()  # The graph manager retires the final captured bucket.
+    assert env.calls.count(fence_record) == 2
+    all_resets = [c for c in env.calls if c[1] == "reset"]
+    assert len(all_resets) == 2 * len(resets)
+
     metadata.run_build(build, **kwargs)
     metadata.validate_replay(6)
     with pytest.raises(ValueError, match="Replay bucket"):
         metadata.validate_replay(12)
     metadata.finish_replay()
-    assert [c for c in env.calls if c[1] == "reset"] == resets
+    assert env.calls[-1] == fence_record
+    assert [c for c in env.calls if c[1] == "reset"] == all_resets
     with pytest.raises(ValueError, match="Cannot change"):
         metadata.configure_capture_sizes([6])
 
