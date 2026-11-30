@@ -60,8 +60,8 @@ using namespace AscendC;
         GET_TILING_DATA_WITH_STRUCT(tilingdataClass, tiling_data_in, tiling);                     \
         const tilingdataClass *__restrict tiling_data = &tiling_data_in;                          \
         op.Init(query, key, value, sparseIndices, keyScale, valueScale, blocktable,               \
-            actualSeqLengthsQuery, actualSeqLengthsKV,                                            \
-	    attentionOut, softmaxMax, softmaxSum, user, tiling_data, tiling, &tPipe);                 \
+            actualSeqLengthsQuery, actualSeqLengthsKV, hisparseHostCache, hisparsePlan,            \
+            attentionOut, softmaxMax, softmaxSum, user, tiling_data, tiling, &tPipe);                \
         op.Process();                                                                             \
     } while (0)
 #endif
@@ -166,6 +166,7 @@ __aicore__ inline void DispatchKernelArch22(
     __gm__ uint8_t *query, __gm__ uint8_t *key, __gm__ uint8_t *value,
     __gm__ uint8_t *sparseIndices, __gm__ uint8_t *keyScale, __gm__ uint8_t *valueScale,
     __gm__ uint8_t *blocktable, __gm__ uint8_t *actualSeqLengthsQuery, __gm__ uint8_t *actualSeqLengthsKV,
+    __gm__ uint8_t *hisparseHostCache, __gm__ uint8_t *hisparsePlan,
     __gm__ uint8_t *attentionOut, __gm__ uint8_t *softmaxMax, __gm__ uint8_t *softmaxSum,
     __gm__ uint8_t *user, __gm__ uint8_t *tiling, TPipe &tPipe)
 {
@@ -175,7 +176,8 @@ __aicore__ inline void DispatchKernelArch22(
     KvQuantSparseFlashAttentionVllmMla<KernelType> op;
     GET_TILING_DATA_WITH_STRUCT(KvQuantSparseFlashAttentionVllmTilingDataMla, tilingData, tiling);
     op.Init(query, key, value, sparseIndices, keyScale, valueScale, blocktable, actualSeqLengthsQuery,
-            actualSeqLengthsKV, attentionOut, softmaxMax, softmaxSum, user, &tilingData, tiling, &tPipe);
+            actualSeqLengthsKV, hisparseHostCache, hisparsePlan, attentionOut, softmaxMax, softmaxSum,
+            user, &tilingData, tiling, &tPipe);
     op.Process();
 }
 #endif
@@ -185,7 +187,8 @@ template<int FLASH_DECODE, int PAGE_ATTENTION, int LAYOUT_T, int KV_LAYOUT_T, in
 kv_quant_sparse_flash_attention_vllm(__gm__ uint8_t *query, __gm__ uint8_t *key, __gm__ uint8_t *value,
                        __gm__ uint8_t *sparseIndices, __gm__ uint8_t* keyScale, __gm__ uint8_t* valueScale,
                        __gm__ uint8_t *blocktable, __gm__ uint8_t *actualSeqLengthsQuery,
-                       __gm__ uint8_t *actualSeqLengthsKV, __gm__ uint8_t *attentionOut,
+                       __gm__ uint8_t *actualSeqLengthsKV, __gm__ uint8_t *hisparseHostCache,
+                       __gm__ uint8_t *hisparsePlan, __gm__ uint8_t *attentionOut,
                        __gm__ uint8_t *softmaxMax, __gm__ uint8_t *softmaxSum,
                        __gm__ uint8_t *workspace, __gm__ uint8_t *tiling)
 {
@@ -206,16 +209,19 @@ kv_quant_sparse_flash_attention_vllm(__gm__ uint8_t *query, __gm__ uint8_t *key,
             (meta->baseParams.maxBlockNumPerBatch > 256 || meta->baseParams.sparseBlockCount > 2560)) {
             DispatchKernelArch22<Q, FLASH_DECODE, LAYOUT_T, KV_LAYOUT_T, TEMPLATE_MODE, true, true>(
                 query, key, value, sparseIndices, keyScale, valueScale, blocktable, actualSeqLengthsQuery,
-                actualSeqLengthsKV, attentionOut, softmaxMax, softmaxSum, user, tiling, tPipe);
+                actualSeqLengthsKV, hisparseHostCache, hisparsePlan, attentionOut, softmaxMax, softmaxSum,
+                user, tiling, tPipe);
         } else {
             DispatchKernelArch22<Q, FLASH_DECODE, LAYOUT_T, KV_LAYOUT_T, TEMPLATE_MODE, true, false>(
                 query, key, value, sparseIndices, keyScale, valueScale, blocktable, actualSeqLengthsQuery,
-                actualSeqLengthsKV, attentionOut, softmaxMax, softmaxSum, user, tiling, tPipe);
+                actualSeqLengthsKV, hisparseHostCache, hisparsePlan, attentionOut, softmaxMax, softmaxSum,
+                user, tiling, tPipe);
         }
     } else {
         DispatchKernelArch22<Q, FLASH_DECODE, LAYOUT_T, KV_LAYOUT_T, TEMPLATE_MODE, false, false>(
             query, key, value, sparseIndices, keyScale, valueScale, blocktable, actualSeqLengthsQuery,
-            actualSeqLengthsKV, attentionOut, softmaxMax, softmaxSum, user, tiling, tPipe);
+            actualSeqLengthsKV, hisparseHostCache, hisparsePlan, attentionOut, softmaxMax, softmaxSum,
+            user, tiling, tPipe);
     }
 #endif
 }
