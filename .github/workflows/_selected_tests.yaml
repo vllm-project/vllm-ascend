@@ -105,7 +105,7 @@ jobs:
         MAX_JOBS: 4
         UV_EXTRA_INDEX_URL: >-
           ${{ matrix.group.npu_type == '310p' &&
-          'https://repo.huaweicloud.com/repository/pypi/simple' ||
+          'https://repo.huaweicloud.com/ascend/repos/pypi https://repo.huaweicloud.com/repository/pypi/simple' ||
           'https://repo.huaweicloud.com/ascend/repos/pypi https://download.pytorch.org/whl/cpu/' }}
         UV_INDEX_STRATEGY: unsafe-best-match
         UV_HTTP_TIMEOUT: 120
