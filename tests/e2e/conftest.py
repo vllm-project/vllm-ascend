@@ -105,15 +105,29 @@ def _snapshot_override_originals() -> set[int] | None:
     """Identity snapshot of the table's originals, taken before registration.
 
     Returns None when the table is not going to be installed (310P family
-    or Triton-less), mirroring the platform hook's registration gates.
-    Only ids are kept, so the snapshot itself holds no originals alive.
+    or Triton-less), mirroring the platform hook's registration gates, or
+    when registration already ran in this process: spawned engine workers
+    import this conftest through their worker extension qualname, which
+    WorkerWrapperBase.init_worker resolves only after firing the platform
+    registration hook, so the table sites already hold the replacements
+    there. Sweeping for those post-swap values would flag this repo's own
+    raw-swapped kernels as survivors. Only ids are kept, so the snapshot
+    itself holds no originals alive.
     """
     if not HAS_TRITON or (get_current_hardware_profile().device_adaptor_family is DeviceAdaptorFamily.COMPATIBILITY):
         return None
     # Imported here (not at module level) for the same reason as in the
     # tripwire below: gated environments never pull the FLA/KDA chain.
-    from vllm_ascend.triton_kernel_overrides import TRITON_KERNEL_OVERRIDES
+    from vllm_ascend.triton_kernel_overrides import (
+        TRITON_KERNEL_OVERRIDES,
+        kernels_registered,
+    )
 
+    if kernels_registered():
+        # Already registered through the platform hook; no pre-registration
+        # originals exist to sweep for, and the installed check below still
+        # runs in this process.
+        return None
     original_ids: set[int] = set()
     for key in TRITON_KERNEL_OVERRIDES:
         host, attr = _resolve_override_site(key)
@@ -186,7 +200,10 @@ NPUPlatform.register_triton_kernel_overrides()
 # one after registration. Two skips: the 310P family never installs the
 # table (it gets the sampler dispatch instead), and a Triton-less
 # environment mirrors the platform hook's HAS_TRITON guard and skips
-# registration entirely.
+# registration entirely. Spawned engine workers add a third, snapshot-only
+# skip: their init_worker fires the platform hook before resolving the
+# worker extension qualname that imports this conftest, so the snapshot is
+# None there and only the installed check runs.
 if HAS_TRITON and (get_current_hardware_profile().device_adaptor_family is not DeviceAdaptorFamily.COMPATIBILITY):
     _assert_kernel_overrides_installed()
     if _original_ids is not None:

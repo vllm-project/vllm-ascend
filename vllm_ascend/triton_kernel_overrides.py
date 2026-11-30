@@ -268,3 +268,16 @@ def register_triton_kernels() -> None:
         "Registered %d NPU Triton kernel overrides",
         len(TRITON_KERNEL_OVERRIDES),
     )
+
+
+def kernels_registered() -> bool:
+    """Whether the override table has been registered in this process.
+
+    Distinguishes "not registered yet" from the latched no-op state for
+    callers that must not trigger a registration themselves: spawned
+    engine workers import the e2e conftest only after the platform hook
+    in WorkerWrapperBase.init_worker already registered the table, so
+    the conftest skips its pre-registration snapshot instead of
+    rebuilding it from the post-swap sites.
+    """
+    return _kernels_registered
