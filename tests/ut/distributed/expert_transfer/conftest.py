@@ -85,10 +85,16 @@ def expert_factory(load_hook_class, monkeypatch):
                     weight.transpose(1, 2).contiguous(),
                     scale.transpose(1, 2).contiguous(),
                 ),
+                "MX_GROUP_SIZE": 32,
+                "DynamicMXQuantScaleAlg": SimpleNamespace(MAX_EXPONENT=0, CEIL=1),
+                "is_internal_npu_format": lambda _: False,
+                "supports_gmm_swiglu_oai_shape": lambda **_: False,
+                "has_gmm_swiglu_oai_mx_quant": lambda: False,
             },
-            helpers={"_process_batched_weights", "_is_situ", "_w13_cast_spec"},
+            helpers={"_process_batched_weights", "_is_situ", "_w13_cast_spec", "_is_swiglu_oai_weight_ready"},
         )()
         scheme.group_size = 32
+        scheme._dynamic_mx_quant_scale_alg = 0
         scheme.quant_type = QuantType.W8A8MXFP if is_fp8 else QuantType.W4A8MXFP
         scheme.use_expert_weight_list = False
         layer = torch.nn.Module()

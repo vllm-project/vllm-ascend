@@ -739,10 +739,10 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
         return [getattr(layer, name)]
 
     def apply_gmm1_act_quant(self, mlp_compute_input: MoEMlpComputeInput):
-        layer = mlp_compute_input.layer
-        assert layer is not None
+        layer = getattr(mlp_compute_input, "layer", None)
         if (
-            mlp_compute_input.activation == MoEActivation.SWIGLUOAI_UNINTERLEAVE
+            layer is not None
+            and mlp_compute_input.activation == MoEActivation.SWIGLUOAI_UNINTERLEAVE
             and getattr(layer, "_swiglu_oai_weight_ready", False)
             and supports_gmm_swiglu_oai_attrs(
                 limit=mlp_compute_input.swiglu_limit,
@@ -805,6 +805,7 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
 
         hidden_states = mlp_compute_input.hidden_states
         hidden_states, pertoken_scale = self._quant_hidden_states(hidden_states, mlp_compute_input.dynamic_scale)
+        assert layer is not None
 
         hidden_states, out_scale = torch_npu.npu_grouped_matmul_swiglu_quant_v2(
             x=hidden_states,

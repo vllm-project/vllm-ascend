@@ -941,7 +941,7 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
         self.scheme.use_expert_weight_list = False
         self.scheme._dynamic_mx_quant_scale_alg = DynamicMXQuantScaleAlg.CEIL
         # Non-32 group_size must never mark weights ready.
-        bad_group_layer = create_mxfp_moe_layer(num_experts=2, hidden_size=128, intermediate_size=64, group_size=64)
+        bad_group_layer = create_mxfp_moe_layer(num_experts=2, hidden_size=128, intermediate_size=128, group_size=64)
         self.scheme.group_size = 64
         with (
             patch(
