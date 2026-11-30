@@ -1911,6 +1911,8 @@ def _get_v41_role_builder(role: str):
 class DeepseekV41CacheBackend(AttentionBackend):
     """Cache-only backend: supplies layout and metadata, not an AttentionImpl."""
 
+    runtime_kv_cache_layout = AscendDSABackend.runtime_kv_cache_layout
+
     @staticmethod
     def get_name():
         return "ASCEND_DSA_V41_CACHE"

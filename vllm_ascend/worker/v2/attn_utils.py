@@ -54,6 +54,7 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
     compute_layer_kv_cache_shape_bytes,
 )
+from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.gpu.attn_utils import get_shared_kv_cache_layers
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.utils import AttentionGroup, customize_attention_spec, select_common_block_size
@@ -63,7 +64,7 @@ from vllm_ascend.attention.attention_c8_mxfp import (
     mxfp_cache_spec,
     mxfp_cache_views_for_spec,
 )
-from vllm_ascend.attention.attention_v1 import AscendAttentionState
+from vllm_ascend.attention.attention_v1 import AscendAttentionBackendImpl, AscendAttentionState
 from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
@@ -1499,7 +1500,7 @@ def create_kv_cache_runtime_views(
     attn_groups: Sequence[AttentionGroup],
     kernel_block_sizes: Sequence[int],
     shared_layers: Mapping[str, str],
-    layout: Any = None,
+    layout: KVCacheLayout,
 ) -> dict[str, Any]:
     """Delegate component views to backends using the descriptor placements."""
     placements = {
@@ -1583,7 +1584,7 @@ def _resolve_cache_attention_groups(
 def unified_allocate_kv_cache(
     kv_cache_config: KVCacheConfig,
     device: torch.device,
-    layout: Any,
+    layout: KVCacheLayout,
     kernel_block_sizes: list[int],
     *,
     attn_groups: Sequence[AttentionGroup] | None = None,
@@ -1591,8 +1592,8 @@ def unified_allocate_kv_cache(
 ) -> dict[str, Any]:
     """Materialize the shared pool described by upstream byte placements.
 
-    Backends interpret each layer's page through their runtime view interface;
-    allocation and component construction do not use the legacy reshape path.
+    Backends describe the logical components of each page. The worker uses
+    the resolved layout and descriptors to construct their physical views.
     """
     if not kv_cache_config.kv_cache_tensors:
         return {}
@@ -1618,6 +1619,13 @@ def unified_allocate_kv_cache(
         shared_layers,
         layout,
     )
+    # The same resolved layout must drive dense attention cache reads and writes.
+    use_bnsd = layout.layer_view_order == KVCacheLayout.LBHNC.layer_view_order
+    for name, layer in attn_layers.items():
+        if name in caches and isinstance(impl := getattr(layer, "impl", None), AscendAttentionBackendImpl):
+            impl.kv_cache_layout = layout.name
+            impl.use_bnsd_kv_cache = use_bnsd
+    return caches
 
 
 def _uses_specialized_kv_allocator(
@@ -1661,7 +1669,7 @@ def _can_use_glm_unified_kv_cache(
 def allocate_kv_cache_main(
     kv_cache_config: KVCacheConfig,
     device: torch.device,
-    layout: Any,
+    layout: KVCacheLayout,
     kernel_block_sizes: list[int],
     *,
     allocate: Callable[[int], torch.Tensor] | None = None,

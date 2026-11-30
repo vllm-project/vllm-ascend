@@ -166,13 +166,9 @@ class TestAscendAttentionBackend(TestBase):
 
     def test_get_runtime_shapes_and_dtypes(self):
         spec = FullAttentionSpec(block_size=128, num_kv_heads=4, head_size=64, head_size_v=32, dtype=torch.float16)
-        for layout, kernel_block_size, prefix in (
-            (None, None, (3, 128, 4)),
-            ("HND", 32, (12, 4, 32)),
-            ("LBHNC", 32, (12, 4, 32)),
-        ):
-            with self.subTest(layout=layout), patch.object(attn_module.envs_vllm, "VLLM_KV_CACHE_LAYOUT", layout):
-                shapes, dtypes = AscendAttentionBackend.get_runtime_shapes_and_dtypes(spec, 3, None, kernel_block_size)
+        for kernel_block_size, prefix in ((None, (3, 4, 128)), (32, (12, 4, 32))):
+            with self.subTest(kernel_block_size=kernel_block_size):
+                shapes, dtypes = AscendAttentionBackend.get_runtime_shapes_and_dtypes(spec, 3, kernel_block_size)
                 self.assertEqual(shapes, ((*prefix, 64), (*prefix, 32)))
                 self.assertEqual(dtypes, (torch.float16, torch.float16))
 
@@ -184,22 +180,21 @@ class TestAscendAttentionBackend(TestBase):
             dtype=torch.float8_e4m3fn,
             kv_quant_mode=KVQuantMode.FP8_PER_TENSOR,
         )
-        with patch.object(attn_module.envs_vllm, "VLLM_KV_CACHE_LAYOUT", None):
-            shapes, dtypes = AscendAttentionBackend.get_runtime_shapes_and_dtypes(spec, 3, None)
-        self.assertEqual(shapes, ((3, 128, 4, 64), (3, 128, 4, 64)))
+        shapes, dtypes = AscendAttentionBackend.get_runtime_shapes_and_dtypes(spec, 3)
+        self.assertEqual(shapes, ((3, 4, 128, 64), (3, 4, 128, 64)))
         self.assertEqual(dtypes, (spec.dtype, spec.dtype))
 
     def test_get_runtime_shapes_and_dtypes_rejects_invalid_block_sizes(self):
         spec = FullAttentionSpec(block_size=128, num_kv_heads=4, head_size=64, dtype=torch.float16)
         for block_size in (0, -1, 48):
             with self.subTest(block_size=block_size), self.assertRaisesRegex(ValueError, "must divide"):
-                AscendAttentionBackend.get_runtime_shapes_and_dtypes(spec, 3, None, block_size)
+                AscendAttentionBackend.get_runtime_shapes_and_dtypes(spec, 3, block_size)
 
     def test_get_runtime_shapes_and_dtypes_rejects_packed_specs(self):
         spec = FullAttentionSpec(block_size=128, num_kv_heads=4, head_size=64, dtype=torch.float16)
         for field, value in (("tokens_per_state", 2), ("num_head_slots", 1), ("state_content_bytes", 256)):
             with self.subTest(field=field), self.assertRaisesRegex(ValueError, "one unpacked K/V row"):
-                AscendAttentionBackend.get_runtime_shapes_and_dtypes(replace(spec, **{field: value}), 3, None)
+                AscendAttentionBackend.get_runtime_shapes_and_dtypes(replace(spec, **{field: value}), 3)
 
     def test_format_runtime_views_preserves_component_identity_and_order(self):
         spec = FullAttentionSpec(block_size=128, num_kv_heads=4, head_size=64, dtype=torch.float16)
