@@ -302,6 +302,7 @@ def test_backend_uses_normalized_q_c_and_separate_tail_metadata(
         torch.testing.assert_close(recorder.args[0], torch.cat((hidden + 3, hidden + 3)))
     else:
         torch.testing.assert_close(recorder.args[0], hidden[:expected_rows] + 3)
+    assert backend._head_weight_f32 is not None
     torch.testing.assert_close(backend._head_weight_f32, backend.wk_weights_proj.weight[2:].float())
     assert backend._head_weight_f32.data_ptr() != backend.wk_weights_proj.weight[2:].data_ptr()
     expected_weights = torch.nn.functional.linear(hidden[:expected_rows], backend.wk_weights_proj.weight[2:]) * (
