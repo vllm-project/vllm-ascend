@@ -23,6 +23,7 @@ from vllm.model_executor.model_loader.utils import get_model_cls
 from vllm.v1.core.kv_cache_utils import BlockHash, maybe_convert_block_hash
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
+    KVCacheGroupRole,
     MambaSpec,
     UniformTypeKVCacheSpecs,
 )
@@ -345,6 +346,18 @@ class BaseKVPoolWorker(ABC):
             self.effective_heads_per_rank = tp_mismatch_info.effective_heads_per_rank
             self.num_sub_keys = tp_mismatch_info.num_sub_keys
 
+    def _hisparse_pcp_group_sharding(self) -> tuple[tuple[int, int], ...]:
+        if self.pcp_size == 1 or not has_hisparse_cache_layout(self.kv_cache_config):
+            return ()
+        assert self.kv_cache_config is not None
+        groups = []
+        for group_id in self.cacheable_group_ids:
+            role = self.kv_cache_config.kv_cache_groups[group_id].role
+            if role not in (KVCacheGroupRole.HISPARSE_SOURCE, KVCacheGroupRole.HISPARSE_INDEXER):
+                raise ValueError(f"Invalid HiSparse PCP group {group_id}: role={role}")
+            groups.append((group_id, self.get_group_tp_size(group_id)))
+        return tuple(groups)
+
     def _init_metadata(self, model_config, vllm_config, extra_config) -> None:
         partitions = None
         if self.kv_role == "kv_consumer" and self.can_put:
@@ -370,7 +383,11 @@ class BaseKVPoolWorker(ABC):
                         partitions[-i] += 1
 
         pool_key_namespace = build_pool_key_namespace(
-            vllm_config, self.kv_cache_config, self.dcp_size, self.cache_transfer_granularity
+            vllm_config,
+            self.kv_cache_config,
+            self.dcp_size,
+            self.cache_transfer_granularity,
+            group_sharding=self._hisparse_pcp_group_sharding(),
         )
         self.metadata: list[KeyMetadata] = []
         for group_id in range(self.num_kv_cache_groups):
@@ -1524,7 +1541,7 @@ class KVPoolWorker(BaseKVPoolWorker):
                 self.m_store,
                 self.token_database,
                 self.grouped_block_size,
-                self.tp_rank,
+                self.kvpp_rank if has_hisparse_cache_layout(self.kv_cache_config) else self.tp_rank,
                 self.tp_size,
                 self.dcp_size,
                 invalid_block_ids=self._invalid_block_ids,

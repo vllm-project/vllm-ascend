@@ -577,8 +577,23 @@ class TestPCPPoolWorker(unittest.TestCase):
                     worker._start_kv_transfer_threads()
                     self.assertEqual(send_thread.call_args.args[5], pcp_rank)
                     self.assertEqual(send_thread.call_args.args[6], pcp_size)
+                    self.assertEqual(recv_thread.call_args.args[3], worker.tp_rank)
                     self.assertIs(recv_thread.call_args.args[1], worker.token_database)
                     self.doCleanups()
+
+        with self.subTest(layout="hisparse"):
+            worker = make_worker(
+                self,
+                kv_role="kv_both",
+                pcp_size=2,
+                pcp_rank=1,
+                tp_size=4,
+                tp_rank=2,
+                extra_config={"load_async": True},
+            )
+            worker.kv_cache_config.hisparse_host_num_blocks = 8
+            worker._start_kv_transfer_threads()
+            self.assertEqual(recv_thread.call_args.args[3], 6)
 
 
 class TestDFlashLayerwiseKV(unittest.TestCase):
