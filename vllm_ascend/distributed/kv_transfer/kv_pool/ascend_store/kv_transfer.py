@@ -87,7 +87,6 @@ class KVTransferThread(threading.Thread):
         self.tp_size = tp_size
         self.dcp_size = dcp_size
         self.token_database = token_database
-        self.num_addrs_per_block = len(token_database.group_block_len[0])
         self.done_task_lock = threading.Lock()
         # Serialize request submission with the transition to a fatal state.
         # Otherwise a producer can enqueue immediately after the failed
@@ -190,6 +189,29 @@ class KVTransferThread(threading.Thread):
         if self._fatal_error is not None:
             raise RuntimeError(f"{self.name} failed during asynchronous transfer") from self._fatal_error
 
+    def drain(self) -> None:
+        """Wait for copies before callers publish or release source buffers.
+
+        A failed worker may leave unstarted tasks queued. Join it first so no
+        native copy can still read the source, then discard those tasks. The
+        caller retains ownership of task resources and receives the failure.
+        """
+        pending = self.request_queue
+        with pending.all_tasks_done:
+            while pending.unfinished_tasks and self._fatal_error is None:
+                if not self.is_alive():
+                    raise RuntimeError(f"{self.name} stopped with pending transfers")
+                pending.all_tasks_done.wait(timeout=0.1)
+        if self._fatal_error is not None:
+            self.join()
+            while True:
+                try:
+                    pending.get_nowait()
+                except queue.Empty:
+                    break
+                pending.task_done()
+        self.raise_if_failed()
+
     def set_finished_request(self, req_id):
         with self.done_task_lock:
             self.finished_requests.add(req_id)
@@ -251,7 +273,9 @@ class KVTransferThread(threading.Thread):
 
         max_transfer_addrs = 0
         if max_transfer_blocks > 0:
-            max_transfer_addrs = max_transfer_blocks * self.num_addrs_per_block
+            # Shared StoreLayerTask uses planned ranges and has no legacy group 0.
+            # Resolve legacy address counts only when this copy path needs them.
+            max_transfer_addrs = max_transfer_blocks * len(self.token_database.group_block_len[0])
         if max_transfer_addrs <= 0:
             max_transfer_addrs = len(gvas)
 

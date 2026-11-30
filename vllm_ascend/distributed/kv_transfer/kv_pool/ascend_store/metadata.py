@@ -898,6 +898,7 @@ class RequestTracker:
 
     # The number of tokens that has been savd
     num_saved_tokens: int = 0
+    shared_pool_prefix_end: int = 0
 
     # The token ids that has been scheduled so far
     # NOTE: This field will only be used when you enable kv-event
@@ -1027,6 +1028,10 @@ class ReqMeta:
 
     # First token that has not been saved before this metadata was built.
     save_start_token: int = 0
+    # Exact producer-computed boundary for an admitted shared PD handoff.
+    published_prompt_end: int = 0
+    # Prefix found during admission, carried to later save-only steps as a hint.
+    shared_pool_prefix_end: int = 0
 
     # Tokens computed before this step of an uninterrupted running request.
     computed_prefix_tokens: int = 0
@@ -1101,6 +1106,9 @@ class ReqMeta:
         completed_token_len: int | None = None,
         publish_partial_tail: bool = False,
         computed_prefix_tokens: int = 0,
+        *,
+        published_prompt_end: int = 0,
+        shared_pool_prefix_end: int = 0,
     ) -> None:
         if token_len_chunk is None:
             token_len_chunk = 0 if save_end_token is None else save_end_token
@@ -1109,6 +1117,8 @@ class ReqMeta:
         self.save_end_token = token_len_chunk if save_end_token is None else save_end_token
         self.target_token_len = token_len_chunk if target_token_len is None else target_token_len
         self.save_start_token = save_start_token
+        self.published_prompt_end = published_prompt_end
+        self.shared_pool_prefix_end = shared_pool_prefix_end
         self.computed_prefix_tokens = computed_prefix_tokens
         if block_ids_by_group is None:
             block_ids_by_group = normalize_block_ids_by_group(block_ids or [])
@@ -1310,6 +1320,7 @@ class ReqMeta:
             save_end_token=num_tokens_to_save,
             target_token_len=target_token_len,
             save_start_token=previous_saved_tokens,
+            shared_pool_prefix_end=tracker.shared_pool_prefix_end,
             block_ids_by_group=tracker.allocated_block_ids_by_group,
             can_save=not skip_save,
             load_spec=load_spec,

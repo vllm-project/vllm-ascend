@@ -36,6 +36,36 @@ if TYPE_CHECKING:
 KV_CACHE_BUFFER_ALIGNMENT = 2 * 1024 * 1024
 
 
+def truncate_request_for_prefill(request, *, hash_block_size: int | None = None, lookahead: int = 0) -> None:
+    """Leave the last prompt token to D, before P performs prefix lookup.
+
+    Shared by direct-transfer and pool-backed PD. Callers decide whether the
+    cache contract requires truncation and retain any original prompt identity.
+    """
+    params = request.kv_transfer_params
+    if params is None or params.get("_p_side_truncated") or request.num_prompt_tokens <= 1:
+        return
+    if request.prompt_token_ids is not None:
+        request.prompt_token_ids.pop()
+    elif request.prompt_embeds is not None:
+        request.prompt_embeds = request.prompt_embeds[:-1]
+    else:
+        return
+    request._all_token_ids.pop()
+    request.num_prompt_tokens -= 1
+    request.max_tokens = 1
+    if hash_block_size is None:
+        request.block_hashes.clear()
+        request.update_block_hashes()
+    elif callable(truncate_hashes := getattr(request, "truncate_block_hashes", None)):
+        truncate_hashes(hash_block_size, lookahead)
+    else:
+        from vllm_ascend.distributed.kv_transfer.utils.utils import truncate_block_hashes_fallback
+
+        truncate_block_hashes_fallback(request, hash_block_size, lookahead)
+    params["_p_side_truncated"] = True
+
+
 class MooncakeMetaserverClient:
     """Submit D metadata in the background and surface failures to the scheduler."""
 

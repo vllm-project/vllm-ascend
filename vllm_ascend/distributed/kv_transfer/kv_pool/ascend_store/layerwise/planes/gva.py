@@ -44,6 +44,18 @@ PARTIAL_LEASE_RETRY_COUNT = 10
 PARTIAL_LEASE_RETRY_INTERVAL_S = 0.001
 
 
+def retry_private_read_lease(store, key: str, ttl_ms: int) -> int | None:
+    """Retry a private snapshot that was present but still being published."""
+    for _ in range(PARTIAL_LEASE_RETRY_COUNT):
+        time.sleep(PARTIAL_LEASE_RETRY_INTERVAL_S)
+        results = store.batch_add_lease([key], ttl_ms)
+        if results is None or len(results) != 1:
+            return None
+        if results[0] != MEMCACHE_UNMATCHED_STATE:
+            return results[0]
+    return MEMCACHE_UNMATCHED_STATE
+
+
 @dataclass
 class _LoadGroup:
     gvas: np.ndarray
@@ -452,14 +464,9 @@ class GvaDataPlane(LayerwiseDataPlane):
                 continue
             status = result_by_key[key]
             if retry_private and status == MEMCACHE_UNMATCHED_STATE:
-                for _ in range(PARTIAL_LEASE_RETRY_COUNT):
-                    time.sleep(PARTIAL_LEASE_RETRY_INTERVAL_S)
-                    retry = worker.m_store.batch_add_lease([key], LAYERWISE_READ_LEASE_TTL_MS)
-                    if retry is None or len(retry) != 1:
-                        return None
-                    status = retry[0]
-                    if status != MEMCACHE_UNMATCHED_STATE:
-                        break
+                status = retry_private_read_lease(worker.m_store, key, LAYERWISE_READ_LEASE_TTL_MS)
+                if status is None:
+                    return None
                 if status == 0:
                     worker._step_load_keys.add(key)
                     leased_indices.append(index)
