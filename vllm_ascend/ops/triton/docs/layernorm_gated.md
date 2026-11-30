@@ -114,7 +114,7 @@ The following finite regressions use Ascend910B3 with 40 vector cores and two se
 
 The column-tail source also passed eight local compile-only specializations targeting B3. Compilation and device numerics are separate checks. The two earlier regressions remain attributed to their tested source; they are not additional reruns of the corrected kernels. The numerical conclusions come from the returned device summaries; the full target tensor/log trees were not independently rechecked locally. No new performance measurements were taken in these three regressions.
 
-Runtime P is no longer restricted to 40. Host checks cover other core counts, including the P48 narrow-width boundary at M352/M353 and the capped public-wrapper grid. Historical A3/P48 N128 tests support the HOIST approach, but the current working-set model and shared cutoff have not been device-qualified on A3. No new device accuracy or performance run accompanies this guard change; the B3/P40 evidence above remains attributed to its tested sources.
+Host checks cover runtime vector-core counts beyond P40, including the P48 narrow-width boundary at M352/M353 and the capped public-wrapper grid. The B3/P40 device results above remain attributed to their tested sources.
 
 ## Production integration and initialization
 
