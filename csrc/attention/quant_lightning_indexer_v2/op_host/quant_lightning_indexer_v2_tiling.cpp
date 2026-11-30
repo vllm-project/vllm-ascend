@@ -1961,7 +1961,7 @@ ge::graphStatus QuantLightningIndexerV2Tiling::DoTiling(QLIV2TilingInfo *tilingI
             constexpr uint32_t CAND_SCORE_TILES_MAX = 32; // ceil(2048 块 × 8 / 512)
             constexpr uint32_t CAND_SCORE_DOUBLE_BUF = 2; // v4 跨任务延迟消费
             workspaceSize += static_cast<uint64_t>(aicNum) * CAND_SCORE_DOUBLE_BUF * S1_BASE_SIZE *
-                             CAND_SCORE_TILES_MAX * 256 * sizeof(float);
+                             CAND_SCORE_TILES_MAX * 512 * sizeof(float);
             // v22: 候选 kscale 辅助区奇偶周期 2→4（X6 根因：produce 侧单 AIV 可越过对侧
             // drain-read 覆写同 parity aux，score 区无此问题因 AIC 写被 READY 链拴住）。
             // 512KB → 1MB/核，与 kernel Init 的 CAND_AUX_SCALE_BYTES 保持一致。
