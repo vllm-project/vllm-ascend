@@ -2141,7 +2141,7 @@ Select the tab for the target hardware.
     ock.mmc.local_service.storage.enabled = false
     ```
 
-    To additionally enable **SSD pooling**, update or add the following settings
+    For optional **SSD caching**, update or add the following settings
     in `mmc-local-standalone.conf`:
 
     ```ini
@@ -2153,7 +2153,7 @@ Select the tab for the target hardware.
     ```
 
     Replace `<SSD_DEVICE_PATH>` with the path to the dedicated block device for
-    SSD pooling.
+    SSD caching.
 
     `world_size` is the maximum number of LocalServices that can join the pool, not
     the DP size. Changing it after LocalServices connect requires restarting
