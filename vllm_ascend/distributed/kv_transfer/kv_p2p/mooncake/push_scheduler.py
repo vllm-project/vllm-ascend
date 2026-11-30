@@ -105,16 +105,18 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
                 return
             # The proxy matches external IDs; workers retain the full D ID.
             external_request_id = request.request_id[:-9]
+            # D may replay the last prompt token. Align the published table's
+            # endpoint with the KV range requested from P, excluding that token.
+            remote_blocks = self._get_transfer_block_ids(
+                blocks.get_block_ids(), params["num_computed_tokens"] + num_external_tokens
+            )
             message = dict(
                 request_id=external_request_id,
                 remote_request_id=request.request_id,
                 token_ids=[],
                 do_remote_prefill=False,
                 do_remote_decode=True,
-                remote_block_ids=tuple(
-                    tuple(group)
-                    for group in self._get_transfer_block_ids(blocks.get_block_ids(), request.num_prompt_tokens)
-                ),
+                remote_block_ids=tuple(tuple(group) for group in remote_blocks),
                 remote_block_size=self.group_block_size,
                 remote_engine_id=self.engine_id,
                 remote_host=self.side_channel_host,

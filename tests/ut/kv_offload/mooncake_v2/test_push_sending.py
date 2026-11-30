@@ -6,7 +6,7 @@ import ctypes
 import queue
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -20,6 +20,7 @@ from zmq.sugar.context import Context
 
 from tests.ut.kvpp_utils import indexer_name, layer_name, make_cache_config, make_kvpp_config, make_kvpp_specs
 from vllm_ascend.ascend_config import KVPPConfig
+from vllm_ascend.core.kv_cache_interface import AscendSlidingWindowMLASpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker, push_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import MooncakeMetadataThread
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
@@ -324,7 +325,8 @@ def test_partial_block_waits_for_later_chunk(worker):
     drive(worker, lambda: worker._send_done.called)
 
 
-def test_swa_is_final_chunk_only_and_pcp_replicated(worker):
+@pytest.mark.parametrize("trimmed", [False, True])
+def test_swa_is_final_chunk_only_and_pcp_replicated(worker, trimmed):
     spec = Mock(spec=push_worker.SlidingWindowSpec)
     spec.sliding_window = 4
     spec.num_retained_tokens = 3
@@ -335,11 +337,20 @@ def test_swa_is_final_chunk_only_and_pcp_replicated(worker):
     worker.pcp_rank = 1
     assert worker._get_transfer_partition("model.layers.0.attn", remote_metadata(), (0, 0, 0)) is None
     worker.pcp_rank = 0
-    worker.start_load_kv(source_meta())
+    first = source_meta()
+    final = source_meta(4, 4)
+    if trimmed:
+        for meta in (first, final):
+            meta.push_send_requests["p-request"] = replace(
+                meta.push_send_requests["p-request"],
+                local_block_ids=((2,),),
+                remote_block_ids=((11,),),
+            )
+    worker.start_load_kv(first)
     worker.wait_for_save()
     drive(worker, lambda: worker._reqs_send_state["d-request"].destinations[(0, 0, 0)].required_layers is not None)
     assert not worker.engine.batch_transfer_sync_write.called
-    worker.start_load_kv(source_meta(4, 4))
+    worker.start_load_kv(final)
     worker.wait_for_save()
     drive(worker, lambda: worker._send_done.called)
     assert worker.engine.batch_transfer_sync_write.call_args.args[1:] == ([1064], [10352], [32])
@@ -1479,3 +1490,123 @@ def test_mamba_layer_transfer_uses_write_arrays(worker, monkeypatch):
     np.testing.assert_array_equal(src, [0xFF00000000001000 + 24, 0xFF00000000002000 + 8])
     np.testing.assert_array_equal(dst, [0xFF00000000010000 + 36, 0xFF00000000020000 + 12])
     np.testing.assert_array_equal(lengths, [12, 4])
+@pytest.mark.parametrize(
+    "spec_type", [push_worker.SlidingWindowSpec, push_worker.SlidingWindowMLASpec, AscendSlidingWindowMLASpec]
+)
+@pytest.mark.parametrize("extra", [0, 15])
+@pytest.mark.parametrize("scale", [1, 4])
+@pytest.mark.parametrize("p_dcp,d_dcp", [(1, 1), (2, 4)])
+@pytest.mark.parametrize("prompt,remote_end", [(96, 96), (97, 96), (97, 97)])
+@pytest.mark.parametrize("prefix_hit", [False, True])
+def test_swa_suffix_alignment_matches_full_tables(
+    worker, scale, p_dcp, d_dcp, prompt, remote_end, prefix_hit, spec_type, extra
+):
+    window, kernel_size = 10, 4
+    layer = "model.layers.0.attn"
+    page_size = kernel_size * scale
+    spec = spec_type(
+        block_size=page_size,
+        num_kv_heads=1,
+        head_size=2,
+        dtype=torch.float16,
+        sliding_window=window,
+        extra_retained_tokens=extra,
+        dcp_sharded=False,
+    )
+    worker.kv_cache_specs = [spec]
+    worker.tp_size = worker.dcp_size = p_dcp
+    worker.transfer_metadata.layer_block_sizes[:] = [page_size]
+    worker.transfer_metadata.block_size_scales[:] = [[scale]]
+    remote = replace(remote_metadata(tp_size=d_dcp), dcp_size=d_dcp)
+    remote.metadata_by_pp_rank[0].layer_block_sizes[:] = [page_size]
+    remote.metadata_by_pp_rank[0].block_size_scales[:] = [[scale]]
+    remote.metadata_by_pp_rank[0].dcp_sharded[:] = [False]
+    future = Future()
+    future.set_result(remote)
+    p_full = tuple(101 + i * 7 for i in range((prompt + page_size - 1) // page_size))
+    d_full = tuple(501 + i * 11 for i in range((remote_end + page_size - 1) // page_size))
+    # Mirror core allocation: pages before the retained history are null.
+    p_skip = max(0, prompt - 1 - spec.num_retained_tokens) // page_size
+    d_skip = max(0, remote_end - spec.num_retained_tokens) // page_size
+    p_full = (0,) * p_skip + p_full[p_skip:]
+    d_full = (0,) * d_skip + d_full[d_skip:]
+    keep = (window + extra + page_size - 1) // page_size + 1
+    p_tail, d_tail = p_full[-keep:], d_full[-keep:]
+    computed = remote_end - 6 if prefix_hit else 0
+    d_origin = max(d_skip, computed // page_size)
+    meta = source_meta(prompt=prompt).push_send_requests["p-request"]
+    event = Event()
+    event.record()
+    kernel_indices = range(d_origin * scale, min(len(p_full), len(d_full)) * scale)
+    expected_local = [p_full[i // scale] * scale + i % scale for i in kernel_indices]
+    expected_remote = [d_full[i // scale] * scale + i % scale for i in kernel_indices]
+    # Scheduler suffixes can retain null/cache-hit pages; the worker skips them.
+    for p_blocks, d_blocks in ((p_full, d_full), (p_tail, d_full), (p_full, d_tail), (p_tail, d_tail)):
+        state = push_worker.SendReqInfo(
+            "p-request",
+            metadata=replace(meta, local_block_ids=(p_blocks,)),
+            available_layers={layer: (prompt, event)},
+        )
+        destination = push_worker.RemoteReqInfo(
+            dict(
+                block_ids=(d_blocks,),
+                consumer_rank=(0, 0, 0),
+                num_computed_tokens=computed,
+                num_external_tokens=remote_end - computed,
+            ),
+            future,
+        )
+        request, _ = worker._build_layer_transfer_request("d-request", state, destination, layer)
+        assert list(request.local_block_ids) == expected_local
+        assert list(request.remote_block_ids) == expected_remote
+        assert (request.start_token, request.end_token) == (computed, remote_end)
+
+    if isinstance(spec, push_worker.SlidingWindowMLASpec):
+        # MLA transfers the complete latent page, independent of TP head slicing.
+        assert worker._get_transfer_partition(layer, remote, (0, 0, 0)) == (0, 0, 1)
+        batch = push_worker.LayerTransferBatch(layer, (0, 0, 0), remote, (request,), event)
+        assert worker._execute_layer_transfer(batch) is None
+        worker.engine.batch_transfer_sync_write.assert_called_once_with(
+            "127.0.0.1:2",
+            [1000 + block * 32 for block in expected_local],
+            [10000 + block * 32 for block in expected_remote],
+            [32] * len(expected_local),
+        )
+
+
+@pytest.mark.parametrize(
+    "p_page,d_page,p_scale,d_scale,error",
+    [
+        (8, 16, 2, 4, "same P/D logical block size"),
+        (8, 8, 2, 1, "equal P/D kernel block sizes"),
+    ],
+)
+def test_swa_rejects_incompatible_layout(worker, p_page, d_page, p_scale, d_scale, error):
+    layer = "model.layers.0.attn"
+    worker.kv_cache_specs = [
+        Mock(
+            spec=push_worker.SlidingWindowSpec,
+            sliding_window=4,
+            num_retained_tokens=3,
+            dcp_sharded=False,
+            is_circular=False,
+        )
+    ]
+    worker.transfer_metadata.layer_block_sizes[:] = [p_page]
+    worker.transfer_metadata.block_size_scales[:] = [[p_scale]]
+    remote = remote_metadata()
+    remote.metadata_by_pp_rank[0].layer_block_sizes[:] = [d_page]
+    remote.metadata_by_pp_rank[0].block_size_scales[:] = [[d_scale]]
+    future = Future()
+    future.set_result(remote)
+    state = push_worker.SendReqInfo(
+        "p-request",
+        metadata=source_meta().push_send_requests["p-request"],
+        available_layers={layer: (8, Event())},
+    )
+    destination = push_worker.RemoteReqInfo(
+        dict(block_ids=((10, 11),), consumer_rank=(0, 0, 0), num_computed_tokens=0, num_external_tokens=8),
+        future,
+    )
+    with pytest.raises(ValueError, match=error):
+        worker._build_layer_transfer_request("d-request", state, destination, layer)

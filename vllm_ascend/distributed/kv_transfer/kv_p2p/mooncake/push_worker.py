@@ -5,6 +5,7 @@
 import queue
 import threading
 import time
+from collections.abc import Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import wait as wait_futures
 from dataclasses import dataclass, field
@@ -18,6 +19,7 @@ from vllm import envs
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorTransferResults
 from vllm.logger import logger
 from vllm.model_executor.models.utils import extract_layer_index
+from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import make_zmq_path, make_zmq_socket
 from vllm.v1.kv_cache_interface import (
     MambaSpec,
@@ -568,8 +570,8 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             return None
         local_blocks = meta.local_block_ids[self.transfer_metadata.group_indices[local_index]]
         remote_blocks = params["block_ids"][pp.group_indices[remote_index]]
-        local_ids: list[int]
-        remote_ids: list[int]
+        local_ids: Sequence[int]
+        remote_ids: Sequence[int]
         if isinstance(spec, MambaSpec):
             local_ids = [local_blocks[-1]]
             remote_ids = [remote_blocks[-1]]
@@ -584,6 +586,26 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                 raise ValueError("Circular Push requires equal P/D physical block counts")
             local_ids = [local_blocks[0] * local_scale + i for i in range(local_scale)]
             remote_ids = [remote_blocks[0] * remote_scale + i for i in range(remote_scale)]
+        elif isinstance(spec, SlidingWindowSpec):
+            page_size = self.transfer_metadata.layer_block_sizes[local_index]
+            if page_size != pp.layer_block_sizes[remote_index]:
+                raise ValueError("Mooncake SWA requires the same P/D logical block size.")
+            local_scale = self.transfer_metadata.block_size_scales[local_index][0]
+            remote_scale = pp.block_size_scales[remote_index][0]
+            if local_scale != remote_scale:
+                raise ValueError("Push requires equal P/D kernel block sizes")
+            # Align suffixes, skipping D's null prefix and locally computed pages.
+            local_origin = max(0, cdiv(meta.num_prompt_tokens, page_size) - len(local_blocks))
+            remote_end = params["num_computed_tokens"] + params["num_external_tokens"]
+            remote_origin = max(0, cdiv(remote_end, page_size) - len(remote_blocks))
+            first = max(local_origin, remote_origin, max(start, remote_end - spec.num_retained_tokens) // page_size)
+            local_ids = local_blocks[first - local_origin :]
+            remote_ids = remote_blocks[first - remote_origin :]
+            count = min(len(local_ids), len(remote_ids))
+            local_ids, remote_ids = local_ids[:count], remote_ids[:count]
+            if local_scale > 1:
+                local_ids = [block * local_scale + offset for block in local_ids for offset in range(local_scale)]
+                remote_ids = [block * remote_scale + offset for block in remote_ids for offset in range(remote_scale)]
         else:
             local_scale = self.transfer_metadata.block_size_scales[local_index][0]
             remote_scale = pp.block_size_scales[remote_index][0]
@@ -609,9 +631,6 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                 end = end // block_size * block_size
             if end <= start:
                 return None
-            if final_only:
-                # Window tables retain logical positions, including null slots.
-                start = max(start, end - getattr(spec, "num_retained_tokens", spec.sliding_window - 1) - 1)
             first, last = start // block_size, (end + block_size - 1) // block_size
             local_ids, remote_ids = [], []
             for index in range(first, last):
@@ -634,8 +653,6 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                     raise ValueError("Push block tables do not cover the ready token range")
                 local_block = local_blocks[local_kernel_index // local_scale]
                 remote_block = remote_blocks[remote_kernel_index // remote_scale]
-                if final_only and remote_block == 0:
-                    continue
                 if local_block == 0 or remote_block == 0:
                     raise ValueError("Required Push block is not resident")
                 local_ids.append(local_block * local_scale + local_kernel_index % local_scale)
