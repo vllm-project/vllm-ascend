@@ -11,7 +11,7 @@ class LaunchSpec(NamedTuple):
 
 
 # Empirical performance caps, independent of the resource estimate below.
-# Short workloads favor smaller BASE tiles; HOIST retains persistent parameter reuse.
+# Short workloads favor smaller BASE tiles; HOIST reuses parameters across row tiles.
 BASE_BM_CAP = 16
 HOIST_BM_CAP = 32
 

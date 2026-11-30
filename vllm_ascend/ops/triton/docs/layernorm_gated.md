@@ -10,7 +10,7 @@
 - **Algorithm flow** (rows and groups are independent):
   1. Validate the two-dimensional input layout, select a row tile and execution path, and allocate output/statistics.
   2. BASE processes one row tile per program. HOIST uses a grid-stride loop with the grid capped at the vector-core count and loads the weight and optional bias before the loop.
-  3. Normalize and apply the affine transform and optional gate in fp32, then store masked outputs and group-major statistics.
+  3. Normalize and apply the affine transform and optional gate in fp32, then store masked outputs and group-major statistics. LayerNorm excludes padded columns from the mean and variance reductions and divides by the actual per-group width.
 - **Supported modes**: Ascend NPU inference with LayerNorm or RMSNorm, optional bias, and pre/post gate. The wider adaptive tiles are specific to the gated RMSNorm modes below. Hardware and runtime coverage are reported with the source version in the PR test results.
 
 ## Parameters
@@ -34,7 +34,7 @@
 - `M` and `N_group` must be positive, and `N` divisible by `group_size`. `weight` and optional `bias` have shape `[N]`; optional `z` and `out` match `x`. All require contiguous last dimensions.
 - `G=N/N_group` counts normalization groups within each row. For GDN output normalization, `[T,H_local,D_v]` is flattened to `[M,N]` with `M=T*H_local` and `N=D_v`: each row is one token/value-head pair, and model heads do not become normalization groups. `group_size=None` gives `G=1`.
 - Statistics use group-major indexing `group*M+row`. Caller-provided `out` is reused and overwritten; input `x`, `weight`, `bias`, and `z` are otherwise read only. Allocate a separate `out`; overlapping output/input storage is not qualified. No caller-visible layout or dtype conversion is introduced by this wrapper. Device, dtype compatibility and non-overlapping storage remain caller preconditions inherited from the upstream wrapper.
-- Multi-group inputs use the frozen BASE kernel with BM64. Single-group optimization requires `P=40`, a reported UB capacity of at least 192 KiB, qualified modes and signed 32-bit offsets including padded lanes. Other inputs retain BASE/BM64, which can still have the upstream UB limitation. `P`/UB describe a calibrated resource envelope, not a device model identifier; current physical evidence is from B3. Activation dtype mismatches among `x`, `z` and `out`, and unsupported resource/layout combinations, do not enter the optimized paths. Parameter precision is qualified separately.
+- Multi-group inputs retain the BASE/BM64 launch. Single-group optimization requires `P=40`, a reported UB capacity of at least 192 KiB, qualified modes and signed 32-bit offsets including padded lanes. Other inputs retain BASE/BM64, which can still have the upstream UB limitation. `P`/UB describe a calibrated resource envelope, not a device model identifier; current physical evidence is from B3. Activation dtype mismatches among `x`, `z` and `out`, and unsupported resource/layout combinations, do not enter the optimized paths. Parameter precision is qualified separately.
 - Single-group NPU calls require device properties initialized through the existing `init_device_properties_triton()` contract. The UB getter uses the detected device property or its existing compatibility default. Grouped calls do not query these properties.
 - BASE's existing `65536 / element_size` feature-width guard is separate from the compiler's full-tile UB limit.
 - Forward inference only; positive finite `eps` and finite floating inputs are the intended domain. There is no backward implementation in this module. Graph replay and full-model qualification are not established by the recorded single-operator tests.
@@ -71,14 +71,15 @@ These are effective working-set estimates calibrated from dataflow and compile/d
 
 After independently qualifying both candidates, every width uses one execution rule: select HOIST when `4 * ceil(M/HOIST_BM) >= P`, otherwise BASE. An unavailable HOIST candidate selects BASE. This is the integer form of `S = ceil(M/HOIST_BM) / P >= 0.25`; below one wave, `S` is a wave fraction rather than fractional iterations for active programs. The BM caps and quarter-wave cutoff are empirical performance choices supported by B3 comparisons and boundary probes, not UB limits or guarantees of optimal performance for every shape.
 
-Inputs outside qualification retain frozen BASE/BM64. Compared with the former narrow optimization, this also includes unknown/smaller UB, P other than 40, unsupported activation/output or parameter dtype combinations, and out-of-range padded offsets. This fallback preserves the upstream implementation; it does not guarantee that upstream resource or indexing limits are repaired.
+Inputs outside qualification use BASE/BM64: unknown/smaller UB, P other than 40, unsupported activation/output or parameter dtype combinations, and out-of-range padded offsets. This fallback retains the upstream launch configuration; it does not guarantee that upstream resource or indexing limits are repaired.
 
 ## Origin and Differences
 
 - **Origin**: The existing vLLM-Ascend gated normalization implementation is adapted from Flash Linear Attention's gated LayerNorm and the Triton LayerNorm tutorial; see the source-file header.
 - **Differences**:
     - NPU adaptation: selects smaller BASE row tiles for eligible inputs and uses persistent execution with parameter reuse for suitable workloads.
-    - The unified dispatch reuses the existing BASE and HOIST kernels and initialized device-property getters. Both activation IDs, the public signature and statistics layout are preserved.
+    - Reuses the BASE implementation, adds a persistent HOIST kernel, and uses the existing initialized device-property getters. Both activation IDs, the public signature and statistics layout are preserved.
+    - Both LayerNorm kernels explicitly mask padded columns before reducing the mean, including after pre-gating.
 
 ## Test Cases
 
@@ -101,6 +102,18 @@ pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_layernor
 
 The host suite requires CPU PyTorch. It exercises scalar dispatch, wrapper launch arguments, accuracy-assertion boundaries using real CPU tensors, and the actual pre/post gate branch AST for each kernel. It does not compile Triton or emulate its vector/reduction execution. The module-level A2/A3 skip guard covers every device test, and the autouse initialization fixture also skips unsupported devices before initializing properties.
 
+### Recorded B3 public-wrapper checks
+
+The following finite regressions use Ascend910B3 with 40 vector cores and two seeds per case. All recorded kernel/BM/BN/grid configurations matched the plan. Applicable `out`, `mean` and `rstd` tensors were finite; every element met the tolerance above, and all maximum-error checks passed. Input/parameter invariance, row strides, caller-output reuse and padding checks also passed.
+
+| Tested source | Scope | Numerical/route checks |
+| --- | --- | --- |
+| `5331b39cc` | Independent activation/parameter precision, both gate orders, BASE-only and qualified mixed-parameter HOIST | 22/22 passed |
+| `5331b39cc` | Native parameters, narrow-width cutoffs, wide small-BM routes, FP32, strided/caller output | 18/18 passed |
+| `41ab563b9` | LayerNorm column tails at N127/N384, pre/post gate, BASE/HOIST, mixed parameters and strided/caller output | 16/16 passed |
+
+The column-tail source also passed eight local compile-only specializations targeting B3. Compilation and device numerics are separate checks. The two earlier regressions remain attributed to their tested source; they are not additional reruns of the corrected kernels. The numerical conclusions come from the returned device summaries; the full target tensor/log trees were not independently rechecked locally. No new performance measurements were taken in these three regressions.
+
 ## Production integration and initialization
 
 `register_ascend_customop` in `vllm_ascend/utils.py` maps vLLM's `RMSNormGated` to `AscendRMSNormGated` in `vllm_ascend/ops/layernorm.py`. Its `forward_oot` passes the activation through `LayerNormFn.forward`, which flattens leading dimensions, ensures contiguous last dimensions/parameters, calls `layer_norm_fwd_npu`, and restores the original output shape. This is a shared model-layer operator, used by gated delta-network output normalization (Qwen3-Next/GDN); it is not a runner-only kernel. FLA's separately registered `FusedRMSNormGated` is a different path and is not covered by this optimization.
@@ -114,9 +127,9 @@ White-box analysis of the kernel arguments and launch configuration:
 | Argument/configuration | Domain and specialization behavior |
 | --- | --- |
 | `x`, `out`, `weight`, optional `bias`/`z`, statistics pointers | Floating pointer dtype and alignment classes can specialize. Optional `None` versus Tensor also changes signatures; heuristics derive `HAS_BIAS` and `HAS_Z`. Contents and full pointer addresses are not keys. |
-| Runtime row strides, `M`, per-group `N`, `eps` | Existing `do_not_specialize` annotations are preserved in both kernels. Runtime type differences still matter; explicit constexpr values are unaffected. Shape changes can still change tiling and selected kernel. |
-| HOIST `num_m_blocks` | Runtime loop bound; remains in `do_not_specialize`. Changing the grid alone is not a new specialization. |
-| `BLOCK_M`, `BLOCK_N` | Compile-time tile extents required for `tl.arange` and layout generation; values change with the existing selector and power-of-two feature width. |
+| Runtime row strides, `M`, per-group `N`, `eps` | Included in `do_not_specialize` in both kernels. Runtime type differences still matter; explicit constexpr values are unaffected. Shape changes can still change tiling and selected kernel. |
+| HOIST `num_m_blocks` | Runtime loop bound included in `do_not_specialize`. Changing the grid alone is not a new specialization. |
+| `BLOCK_M`, `BLOCK_N` | Compile-time tile extents required for `tl.arange` and layout generation; values depend on the selected BM and power-of-two feature width. |
 | `NORM_BEFORE_GATE`, `IS_RMS_NORM` | Compile-time control flow removes unused normalization/gating operations. |
 | `ACTIVATION` | Compile-time branch ID: 0 for both `swish` and `silu`, 1 for `sigmoid`. The alias shares an ID; sigmoid introduces a necessary math variant in both kernels. Validation still applies when no gate is supplied. |
 | Compiler/target/source/cache | Effective compiler options, backend/target, source and cache state can require fresh compilation. No autotuning or new compiler option is introduced. |

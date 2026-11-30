@@ -6,6 +6,7 @@ entries:
       parameter reuse on Ascend configurations with 40 vector cores and at least
       192 KiB of reported UB.
       Eligible BF16 RMSNorm with SiLU post-gating supports smaller row tiles
-      through 8192 channels per group. FP32 normalization parameters retain eligible
-      smaller row tiles with lower-precision activations. Grouped inputs keep their existing behavior;
+      through 8192 channels per group. FP32 normalization parameters can use eligible
+      adaptive row tiles with lower-precision activations. LayerNorm excludes padded
+      columns from its reductions. Grouped inputs keep their BASE/BM64 launch;
       no configuration change is required.

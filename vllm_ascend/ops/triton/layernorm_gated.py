@@ -255,16 +255,16 @@ def layer_norm_fwd_npu(
         )
         native_parameters = weight.dtype == x.dtype and (bias is None or bias.dtype == x.dtype)
         fp32_parameters = weight.dtype == torch.float32 and (bias is None or bias.dtype == torch.float32)
-        # BASE preserves its existing FP32 scale/bias support independently of
-        # activation precision. Keep X/Z/out native; do not cast caller tensors.
+        # BASE accepts native or FP32 scale/bias independently of activation
+        # precision. Keep X/Z/out native; do not cast caller tensors.
         base_eligible = (
             activations_eligible
             and weight.dtype in (x.dtype, torch.float32)
             and (bias is None or bias.dtype in (x.dtype, torch.float32))
         )
-        # HOIST has separate qualification: BF16 with FP32 parameters has its
-        # own BN128 compile evidence. FP16 mixed parameters and split W/B
-        # precisions stay BASE-only pending independent HOIST qualification.
+        # HOIST separately qualifies BF16 activations with FP32 parameters
+        # through BN128, supported by compile and B3 numerical checks. FP16
+        # mixed parameters and split W/B precisions remain BASE-only.
         hoist_eligible = activations_eligible and (native_parameters or (x.dtype == torch.bfloat16 and fp32_parameters))
         if (
             activations_eligible
@@ -310,7 +310,7 @@ def layer_norm_fwd_npu(
     mean = torch.empty((ngroups * M,), dtype=torch.float32, device=x.device) if not is_rms_norm else None
     rstd = torch.empty((ngroups * M,), dtype=torch.float32, device=x.device)
 
-    # BASE selections reuse the upstream kernel and feature-dimension guard.
+    # BASE selections retain the upstream feature-dimension guard.
     if spec.impl == "FT_BASE":
         max_fused_size = 65536 // x.element_size()
         block_n = min(max_fused_size, triton.next_power_of_2(group_size))
