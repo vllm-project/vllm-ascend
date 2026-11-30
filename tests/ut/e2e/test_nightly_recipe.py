@@ -3,6 +3,7 @@ import json
 import unittest
 from hashlib import sha256
 from pathlib import Path
+from typing import Any
 
 HELPER = Path(__file__).resolve().parents[3] / ".github/workflows/scripts/nightly_recipe.py"
 SPEC = importlib.util.spec_from_file_location("nightly_recipe", HELPER)
@@ -13,7 +14,7 @@ SPEC.loader.exec_module(nightly_recipe)
 
 class TestNightlyRecipe(unittest.TestCase):
     def setUp(self):
-        self.launch = {
+        self.launch: dict[str, Any] = {
             "argv": [
                 "vllm",
                 "serve",
@@ -27,7 +28,7 @@ class TestNightlyRecipe(unittest.TestCase):
             "env": {"HCCL_BUFFSIZE": "512", "OMP_PROC_BIND": "false"},
         }
         encoded = json.dumps(self.launch, sort_keys=True, separators=(",", ":")).encode()
-        self.config = {
+        self.config: dict[str, Any] = {
             "recipe": {
                 "hf_id": "org/model",
                 "hardware": "ascend_910b",
@@ -44,7 +45,7 @@ class TestNightlyRecipe(unittest.TestCase):
                 }
             ],
         }
-        self.render = {
+        self.render: dict[str, Any] = {
             **self.launch,
             "deploy_type": "single_node",
             "node_count": 1,
