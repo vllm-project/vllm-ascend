@@ -505,6 +505,11 @@ class AscendDSAV41Impl:
                 quantized_query=query,
                 query_scale=query_scale,
             )
+        if not self.multistream_dsv4_dsa_overlap:
+            query = indexer.project_query(qr)
+            indexer.apply_query_rope(query, cos, sin)
+            weights = indexer.project_weights(hidden_states)
+            return DeepseekV41PreparedIndexer(query=query, weights=weights)
         main_stream = torch.npu.current_stream()
         aux_stream = dsv4_dsa_overlap_stream()
 
@@ -530,6 +535,9 @@ class AscendDSAV41Impl:
 
     def _quantize_indexer_query(self, attn, prepared, metadata):
         if not self._should_quantize_indexer(prepared, metadata):
+            return
+        if not self.multistream_dsv4_dsa_overlap:
+            prepared.quantized_query, prepared.query_scale = attn.indexer.quantize_query(prepared.query)
             return
         main_stream = torch.npu.current_stream()
         aux_stream = dsv4_dsa_overlap_stream()
