@@ -14,6 +14,7 @@ from vllm import SamplingParams
 from vllm.config import KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+from vllm.platforms import current_platform
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash, resolve_kv_cache_block_sizes
 from vllm.v1.core.sched.scheduler import Scheduler
@@ -29,6 +30,7 @@ from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
+from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
 from tests.ut.kv_offload.utils import assert_scheduler_empty, create_model_runner_output, create_vllm_config
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSlidingWindowMLASpec, is_prefix_cacheable
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import pool_worker
@@ -38,7 +40,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import
     KVCacheStoreRecvingThread,
     KVCacheStoreSendingThread,
 )
-from vllm_ascend.utils import vllm_version_is
 
 
 def aligned_buffer(size):
@@ -61,7 +62,9 @@ class MemoryBackend(Backend):
     def set_device(self):
         pass
 
-    def register_buffer(self, ptrs, lengths):
+    def register_buffer(self, buffers):
+        ptrs = [buffer.address for buffer in buffers]
+        lengths = [buffer.size_bytes for buffer in buffers]
         self.regions.extend(zip(ptrs, lengths))
 
     def exists(self, keys):
@@ -71,14 +74,14 @@ class MemoryBackend(Backend):
     def check_address(self, addr, size):
         assert any(start <= addr and addr + size <= start + length for start, length in self.regions)
 
-    def put(self, keys, addrs, sizes):
+    def put(self, keys, addrs, sizes, *, memory_location=None):
         for key, row, lengths in zip(keys, addrs, sizes, strict=True):
             for addr, size in zip(row, lengths, strict=True):
                 self.check_address(addr, size)
             self.payloads[key] = [ctypes.string_at(addr, size) for addr, size in zip(row, lengths, strict=True)]
         return [True] * len(keys)
 
-    def get(self, keys, addrs, sizes):
+    def get(self, keys, addrs, sizes, *, memory_location=None):
         for key, row, lengths in zip(keys, addrs, sizes, strict=True):
             for addr, size, data in zip(row, lengths, self.payloads[key], strict=True):
                 self.check_address(addr, size)
@@ -164,6 +167,9 @@ def cache_layout(request, speculative_method):
 
 @pytest.fixture
 def devices_and_store(monkeypatch):
+    # This fixture drives the Ascend scheduler with a fake runner. Host CPU
+    # kernel availability must not decide whether speculative steps can run.
+    monkeypatch.setattr(current_platform, "uses_standalone_cpu_model_runner", lambda: False, raising=False)
     monkeypatch.setattr(MemoryBackend, "payloads", {})
     monkeypatch.setitem(backend_map, "cpu", {"path": __name__, "name": "MemoryBackend"})
     monkeypatch.setattr(pool_worker, "get_tensor_model_parallel_rank", lambda: 0)
@@ -240,10 +246,13 @@ def test_raw_sequence_lifecycle(
     )
     config.scheduler_config.disable_hybrid_kv_cache_manager = False
     config.cache_config.prefix_match_unit = prefix_unit
+    # The hit-boundary assertions below exercise dense prefix retention.
+    config.cache_config.prefix_cache_retention_interval = None
     config.cache_config.num_gpu_blocks = plan.num_blocks
     # Match the planner's role annotation so kv_both keeps the EAGLE safety drop.
     plan.kv_transfer_config = config.kv_transfer_config
     block_size, hash_size = resolve_kv_cache_block_sizes(plan, config)
+    plan = make_resolved_cache_config(config, plan)
     worker = KVConnectorFactory.create_connector(config, KVConnectorRole.WORKER, plan)
     caches = allocate()
     worker.register_kv_caches(caches)
@@ -263,6 +272,10 @@ def test_raw_sequence_lifecycle(
         block_size=block_size,
         hash_block_size=hash_size,
     )
+    # #65448 makes core lookahead hashing opt-out. AscendStore's masks still
+    # use the legacy EAGLE drop, so both hashing and local lookup must agree.
+    assert config.num_hash_lookahead_tokens == scheduler.num_hash_lookahead_tokens == 0
+    assert scheduler.use_eagle_block_drop == (speculative_method == "mtp")
     producer_tokens = list(range(512))
 
     def run_request(req_id, tokens, expected_hit, expected_local=0):
@@ -329,9 +342,7 @@ def test_raw_sequence_lifecycle(
                         if bid and start < (index + 1) * 128 <= end:
                             tensor[bid].fill_(payload_value(input_tokens, (index + 1) * 128, name, plane))
             worker.wait_for_save()
-            # Same fence the connector applies at the start of the next step:
-            # drain the saves of requests whose blocks this output released.
-            pool.handle_released_saves(meta.released_req_ids)
+            pool.wait_for_previous_save()
             sending, recving = worker.get_finished(output.finished_req_ids)
             result = create_model_runner_output([request] if scheduled else [])
             if scheduled and request.num_computed_tokens < len(tokens):
@@ -352,11 +363,10 @@ def test_raw_sequence_lifecycle(
             scheduler.update_from_output(output, result)
             if drafts:
                 expected_computed = computed_before_update - len(drafts) + accepted
-                if not vllm_version_is("0.32.0"):
-                    # vLLM main trims ``num_computed_tokens`` to cover only the
-                    # tokens actually kept when a request stops mid token-list.
-                    appended = request.num_output_tokens - output_tokens_before_update
-                    expected_computed -= (accepted + 1) - appended
+                # vLLM main trims ``num_computed_tokens`` to cover only the
+                # tokens actually kept when a request stops mid token-list.
+                appended = request.num_output_tokens - output_tokens_before_update
+                expected_computed -= (accepted + 1) - appended
                 assert request.num_computed_tokens == expected_computed
             if speculative_method:
                 scheduler.update_draft_token_ids(
@@ -366,9 +376,6 @@ def test_raw_sequence_lifecycle(
             if req_id not in scheduler.requests:
                 # Consume the finished-ID notification and release Store references.
                 output = scheduler.schedule()
-                # The connector fences this output like any other: drain the
-                # finished request's final saves before its blocks are reused.
-                worker.handle_preemptions(output.kv_connector_metadata)
                 worker.bind_connector_metadata(output.kv_connector_metadata)
                 worker.get_finished(output.finished_req_ids)
                 worker.clear_connector_metadata()
@@ -435,7 +442,13 @@ def test_raw_sequence_lifecycle(
         seed_length = 256 if speculative_method else 128
         seed_hit = 128 if speculative_method else (0 if has_private_state else 127)
         run_request("local-prefix", producer_tokens[:seed_length], seed_hit)
-        run_request("mixed-local-remote", list(range(513)), 512, expected_local=128)
+        # vLLM main caches speculative blocks in the base Scheduler; only the
+        # pure full-attention dspark layout sees the doubled local prefix hit.
+        only_full_attention = isinstance(plan.kv_cache_groups[0].kv_cache_spec, FullAttentionSpec)
+        mixed_local = 128
+        if speculative_method == "dspark" and only_full_attention:
+            mixed_local = 256
+        run_request("mixed-local-remote", list(range(513)), 512, expected_local=mixed_local)
         assert scheduler.reset_prefix_cache()
         missing_group = len(plan.kv_cache_groups) - 1
         MemoryBackend.payloads = {key: value for key, value in saved.items() if f"@group:{missing_group}@" not in key}

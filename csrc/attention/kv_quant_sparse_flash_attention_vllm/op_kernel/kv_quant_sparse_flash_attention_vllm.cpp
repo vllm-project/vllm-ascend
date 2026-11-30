@@ -123,18 +123,22 @@ __aicore__ inline void DispatchKernelDtype310(
     __gm__ uint8_t *actualSeqLengthsKV, __gm__ uint8_t *attentionOut,
     __gm__ uint8_t *softmaxMax, __gm__ uint8_t *softmaxSum, __gm__ uint8_t *user, __gm__ uint8_t *tiling, TPipe &tPipe)
 {
-    __gm__ const KvQuantSparseFlashAttentionVllmTilingDataMla *meta =
-        reinterpret_cast<__gm__ const KvQuantSparseFlashAttentionVllmTilingDataMla *>(tiling);
-    if constexpr (ORIG_DTYPE_KEY == DT_INT8 && PAGE_ATTENTION) {
-        if (qsfa_a5::CanPrecomputeAddresses(meta->baseParams.blockSize, meta->baseParams.maxBlockNumPerBatch,
-                meta->baseParams.sparseBlockCount, meta->baseParams.sparseMode,
-                IS_SPLIT_G, meta->baseParams.dSizeVInput == 528)) {
-            if (meta->baseParams.dSizeVInput == 528) {
+    GET_TILING_DATA_WITH_STRUCT(KvQuantSparseFlashAttentionVllmTilingDataMla, dispatchTiling, tiling);
+    const KvQuantSparseFlashAttentionVllmTilingDataMla *meta = &dispatchTiling;
+    constexpr auto kvDtype = ORIG_DTYPE_KEY;
+    constexpr bool isInt8 = kvDtype == DT_INT8;
+    constexpr bool isFp8E4M3 = kvDtype == DT_FLOAT8_E4M3FN;
+    const bool noRope = meta->baseParams.dSizeVInput == qsfa_a5::kNoRopePackedBytes;
+    if constexpr (PAGE_ATTENTION && (isInt8 || isFp8E4M3)) {
+        if (qsfa_a5::SupportsAddressPrecomputeKv(isInt8, isFp8E4M3, noRope) &&
+            qsfa_a5::CanPrecomputeAddresses(meta->baseParams.blockSize, meta->baseParams.maxBlockNumPerBatch,
+                meta->baseParams.sparseBlockCount, meta->baseParams.sparseMode, IS_SPLIT_G, noRope)) {
+            if (noRope) {
                 DispatchKernelDtype310Impl<FLASH_DECODE, PAGE_ATTENTION, LAYOUT_T, KV_LAYOUT_T, TEMPLATE_MODE,
                     IS_SPLIT_G, true, true>(query, key, value, sparseIndices, keyScale, valueScale, blocktable,
                     actualSeqLengthsQuery, actualSeqLengthsKV, attentionOut, softmaxMax, softmaxSum, user, tiling,
                     tPipe);
-            } else {
+            } else if constexpr (isInt8) {
                 DispatchKernelDtype310Impl<FLASH_DECODE, PAGE_ATTENTION, LAYOUT_T, KV_LAYOUT_T, TEMPLATE_MODE,
                     IS_SPLIT_G, false, true>(query, key, value, sparseIndices, keyScale, valueScale, blocktable,
                     actualSeqLengthsQuery, actualSeqLengthsKV, attentionOut, softmaxMax, softmaxSum, user, tiling,
@@ -143,8 +147,8 @@ __aicore__ inline void DispatchKernelDtype310(
             return;
         }
     }
-    if constexpr (ORIG_DTYPE_KEY == DT_INT8 || ORIG_DTYPE_KEY == DT_FLOAT8_E4M3FN) {
-        if (meta->baseParams.dSizeVInput == 528) {
+    if constexpr (isInt8 || isFp8E4M3) {
+        if (noRope) {
             DispatchKernelDtype310Impl<FLASH_DECODE, PAGE_ATTENTION, LAYOUT_T, KV_LAYOUT_T, TEMPLATE_MODE,
                 IS_SPLIT_G, true, false>(query, key, value, sparseIndices, keyScale, valueScale, blocktable,
                     actualSeqLengthsQuery, actualSeqLengthsKV, attentionOut, softmaxMax, softmaxSum, user, tiling,
@@ -199,8 +203,8 @@ kv_quant_sparse_flash_attention_vllm(__gm__ uint8_t *query, __gm__ uint8_t *key,
         actualSeqLengthsQuery, actualSeqLengthsKV, attentionOut, softmaxMax, softmaxSum, user, tiling, tPipe);
 #else
     using Q = typename std::conditional<ORIG_DTYPE_QUERY == DT_FLOAT16, half, bfloat16_t>::type;
-    __gm__ const KvQuantSparseFlashAttentionVllmTilingDataMla *meta =
-        reinterpret_cast<__gm__ const KvQuantSparseFlashAttentionVllmTilingDataMla *>(tiling);
+    GET_TILING_DATA_WITH_STRUCT(KvQuantSparseFlashAttentionVllmTilingDataMla, dispatchTiling, tiling);
+    const KvQuantSparseFlashAttentionVllmTilingDataMla *meta = &dispatchTiling;
     if (meta->baseParams.dSizeVInput == 528) {
         if (meta->baseParams.sparseBlockCount >= 256 &&
             (meta->baseParams.maxBlockNumPerBatch > 256 || meta->baseParams.sparseBlockCount > 2560)) {

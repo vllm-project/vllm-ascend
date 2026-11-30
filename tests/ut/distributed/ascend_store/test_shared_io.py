@@ -25,8 +25,8 @@ class MemoryBackend:
         self.fail_copy = False
         self.registered = {}
 
-    def register_buffer(self, addresses, sizes):
-        self.registered.update(zip(addresses, sizes, strict=True))
+    def register_buffer(self, buffers):
+        self.registered.update((buf.address, buf.size_bytes) for buf in buffers)
 
     def unregister_buffer(self, addresses, sizes):
         for address, size in zip(addresses, sizes, strict=True):

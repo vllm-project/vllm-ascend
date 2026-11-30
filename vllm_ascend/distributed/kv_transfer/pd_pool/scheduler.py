@@ -29,6 +29,7 @@ class PoolPDScheduler:
         transfer_mtp=False,
         handoff_ttl_s=0,
         request_hash_block_size=None,
+        hash_lookahead=0,
     ):
         if type(mtp_tokens) is not int or mtp_tokens < 0:
             raise ValueError("Pool PD requires a nonnegative speculative token count")
@@ -40,6 +41,7 @@ class PoolPDScheduler:
         self.transfer_mtp = transfer_mtp
         self.need_truncate = need_truncate
         self.request_hash_block_size = request_hash_block_size
+        self.hash_lookahead = hash_lookahead
         self.original_prompts = {}
         self.requests = {}
         self.receives = {}
@@ -53,7 +55,9 @@ class PoolPDScheduler:
         if self.need_truncate and params.get("do_remote_decode"):
             if request.request_id not in self.original_prompts:
                 self.original_prompts[request.request_id] = (len(request.prompt_token_ids), prompt_digest(request))
-            truncate_request_for_prefill(request, hash_block_size=self.request_hash_block_size)
+            truncate_request_for_prefill(
+                request, hash_block_size=self.request_hash_block_size, lookahead=self.hash_lookahead
+            )
 
     def get_num_new_matched_tokens(self, request, num_computed_tokens):
         self.requests[request.request_id] = request
@@ -160,12 +164,13 @@ class PoolPDScheduler:
             prompt_len = len(request.prompt_token_ids)
             if request.num_computed_tokens + scheduled < prompt_len:
                 continue
-            tracker = self.pool._request_trackers.get(rid)
-            if tracker is None:
-                raise RuntimeError("Pool PD producer has no allocated block table")
+            state = output.kv_connector_block_state
+            blocks = state.get_block_ids(rid) if state is not None else None
+            if blocks is None:
+                raise RuntimeError("Pool PD producer has no current Core block table")
             if self.handoff_ttl_s:
                 self.handoff_deadlines[rid] = time.time() + self.handoff_ttl_s
-            metadata.tails.append(self._request(request, tracker.allocated_block_ids_by_group))
+            metadata.tails.append(self._request(request, blocks))
             self.tail_scheduled.add(rid)
         return metadata
 
