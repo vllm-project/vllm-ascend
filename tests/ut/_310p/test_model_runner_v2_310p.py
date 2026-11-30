@@ -1274,6 +1274,26 @@ def test_attention_group_maps_310p_manager_block_table(_pin_memory, for_capture:
     assert received_metadata.block_table_tensor.tolist() == [[14, 15]]
 
 
+def test_310p_kernel_block_table_is_contiguous_when_manager_width_is_odd() -> None:
+    from vllm_ascend.worker.v2.attn_utils import initialize_kernel_block_table_buffers
+
+    group = AttentionGroup(
+        backend=MagicMock(),
+        layer_names=["layer"],
+        kv_cache_spec=MagicMock(block_size=192),
+        kv_cache_group_id=0,
+        kernel_block_size=64,
+        kernel_block_table=torch.zeros((1, 2, 12), dtype=torch.int32),
+        kernel_block_offsets=torch.arange(3, dtype=torch.int32),
+    )
+    initialize_kernel_block_table_buffers([group], 3, [3], exact_width=True)
+
+    manager_table = torch.tensor([[2, 3, 6], [5, 8, 10]], dtype=torch.int32)
+    mapped = group.map_to_kernel_block_table(manager_table)
+    assert mapped.is_contiguous()
+    assert mapped.tolist() == [[6, 7, 8, 9, 10, 11, 18, 19, 20], [15, 16, 17, 24, 25, 26, 30, 31, 32]]
+
+
 def test_align_draft_kernel_block_sizes_rebuilds_mismatched_draft_group() -> None:
     from vllm.v1.kv_cache_interface import FullAttentionSpec
 

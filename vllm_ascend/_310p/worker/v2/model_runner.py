@@ -863,6 +863,7 @@ class NPUModelRunner310V2(NPUModelRunner):
             (group for groups in metadata_groups for group in groups),
             self.max_num_reqs + 1,
             [table.shape[1] for table in self.block_tables.input_block_tables],
+            exact_width=True,
         )
         if self.speculator is not None:
             self.speculator.init_cudagraph_manager(cudagraph_mode)
