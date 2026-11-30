@@ -85,10 +85,10 @@ test_cases:
         num_prompts: 1000
         max_out_len: 512
         batch_size: 64
-        baseline: 72
+        baseline: 70
         temperature: 1.0
         top_p: 0.95
-        threshold: 2
+        verify_mode: "ge"
       spec_decode:
         case_type: spec_decode
         dataset_path: vllm-ascend/gsm8k
