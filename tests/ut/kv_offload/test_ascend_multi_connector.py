@@ -427,8 +427,10 @@ def test_kv_cache_events_combines_child_events_and_workers(num_event_sources):
 class _FakeBlocks:
     def __init__(self) -> None:
         self.empty = object()
+        self.new_empty_calls = 0
 
     def new_empty(self):
+        self.new_empty_calls += 1
         return self.empty
 
 
@@ -457,7 +459,10 @@ def test_update_state_after_alloc_forwards_full_blocks_to_observer():
         blocks,
         16,
     )
-    unrelated.update_state_after_alloc.assert_called_once_with(request, blocks.empty, 0)
+    # Upstream forwards the request's real blocks to every child connector and
+    # only the external token count differs (vllm-project/vllm#46865).
+    unrelated.update_state_after_alloc.assert_called_once_with(request, blocks, 0)
+    assert blocks.new_empty_calls == 0
 
 
 def test_update_state_after_alloc_forwards_observer_without_chosen_connector():
@@ -476,6 +481,38 @@ def test_update_state_after_alloc_forwards_observer_without_chosen_connector():
         blocks,
         0,
     )
+    assert blocks.new_empty_calls == 0
+
+
+def test_offloading_scheduler_tracks_blocks_allocated_by_a_sibling_connector():
+    """A sibling connector's allocation must reach the offloading scheduler.
+
+    The upstream offloading scheduler records the allocated block IDs before
+    its ``num_external_tokens == 0`` early return, so the re-allocation flush
+    can drop the store jobs that still reference those blocks
+    (vllm-project/vllm#47046). It can only see them when the fan-out hands
+    over the request's real blocks.
+    """
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
+        OffloadingConnectorScheduler,
+    )
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+    from vllm.v1.core.kv_cache_utils import KVCacheBlock
+
+    offloading_scheduler = OffloadingConnectorScheduler.__new__(OffloadingConnectorScheduler)
+    offloading_scheduler._current_batch_allocated_block_ids = set()
+    sibling = SimpleNamespace(update_state_after_alloc=offloading_scheduler.update_state_after_alloc)
+
+    chosen = _make_connector()
+    connector = AscendMultiConnector.__new__(AscendMultiConnector)
+    connector._connectors = [chosen, sibling]
+    connector._requests_to_connector = {"req-0": 0}
+    request = SimpleNamespace(request_id="req-0")
+    blocks = KVCacheBlocks(blocks=([KVCacheBlock(block_id=7), KVCacheBlock(block_id=8)],))
+
+    connector.update_state_after_alloc(request, blocks, num_external_tokens=16)
+
+    assert offloading_scheduler._current_batch_allocated_block_ids == {7, 8}
 
 
 @pytest.mark.parametrize(("has_layout", "has_fence"), [(True, False), (True, True), (False, False)])
