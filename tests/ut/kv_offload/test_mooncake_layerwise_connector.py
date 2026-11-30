@@ -602,16 +602,25 @@ class TestKVCacheRecvingLayerThread(unittest.TestCase):
 
     def test_fp4_metadata_rejects_incompatible_peers_without_addresses(self):
         identity = ("fp4_352", "scale")
+        nope_identity = ("fp4_288", "scale")
         self.meta.layer_metadata["layer0"].fp4_cache_identity = identity
+        self.meta.layer_metadata["layer1"] = _make_layer_metadata(fp4_cache_identity=nope_identity)
         thread = KVCacheRecvingLayerThread(0, 6000, 1, 1, "decode", self.meta, self.ready_event)
 
-        for producer in ({}, {"layer0": ["fp4_288", "scale"]}, {"layer0": ["fp4_352", "other"]}):
+        matching = {"layer0": list(identity), "layer1": list(nope_identity)}
+        for producer in (
+            {},
+            {"layer0": list(identity)},
+            {**matching, "layer2": list(identity)},
+            {**matching, "layer0": list(nope_identity)},
+            {**matching, "layer0": ["fp4_352", "other"]},
+        ):
             with self.subTest(producer=producer):
                 reply = thread._metadata_for_peer(producer)
-                self.assertIn("FP4 cache identity mismatch", reply.fp4_error)
+                self.assertEqual(reply.fp4_error, "Mooncake layerwise FP4 cache identity mismatch")
                 self.assertEqual(reply.layer_metadata, {})
                 self.assertEqual(reply.te_rpc_port, 0)
-        self.assertIs(thread._metadata_for_peer({"layer0": list(identity)}), self.meta)
+        self.assertIs(thread._metadata_for_peer(matching), self.meta)
 
     def test_get_and_clear_done_requests(self):
         th = KVCacheRecvingLayerThread(
@@ -1669,21 +1678,28 @@ class TestMooncakeLayerwiseConnectorWorker(unittest.TestCase):
         worker.encoder = msgspec.msgpack.Encoder()
         worker.decoder = msgspec.msgpack.Decoder(MooncakeAgentMetadata)
         req = SimpleNamespace(remote_engine_id="decoder", remote_port=6000, remote_host="localhost")
-        peer = MooncakeAgentMetadata(
-            te_rpc_port=7000, layer_metadata={layer_name: _make_layer_metadata(fp4_cache_identity=("fp4_352", "other"))}
-        )
         module = "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_layerwise_connector"
-        with (
-            patch.object(worker, "_get_remote_socket"),
-            patch(f"{module}.ensure_zmq_send") as send,
-            patch(f"{module}.ensure_zmq_recv", return_value=msgspec.msgpack.encode(peer)),
-            self.assertRaisesRegex(ValueError, "FP4 cache identity mismatch"),
+        self.mock_transfer_engine.batch_transfer_sync_write.return_value = 0
+        for peer_layers in (
+            {layer_name: _make_layer_metadata(fp4_cache_identity=("fp4_352", "other"))},
+            {
+                **worker.layer_metadata,
+                "model.layers.1.self_attn.attn": _make_layer_metadata(fp4_cache_identity=expected),
+            },
         ):
-            worker.update_decoder_info("req0", req)
-        message = msgspec.msgpack.decode(send.call_args.args[1])
-        self.assertEqual(message[2], {layer_name: list(expected)})
-        self.assertNotIn("decoder", worker.remote_layer_metadata)
-        self.mock_transfer_engine.batch_transfer_sync_write.assert_not_called()
+            peer = MooncakeAgentMetadata(te_rpc_port=7000, layer_metadata=peer_layers)
+            with (
+                self.subTest(peer_layers=peer_layers),
+                patch.object(worker, "_get_remote_socket"),
+                patch(f"{module}.ensure_zmq_send") as send,
+                patch(f"{module}.ensure_zmq_recv", return_value=msgspec.msgpack.encode(peer)),
+            ):
+                with self.assertRaisesRegex(ValueError, "FP4 cache identity mismatch"):
+                    worker.update_decoder_info("req0", req)
+                message = msgspec.msgpack.decode(send.call_args.args[1])
+                self.assertEqual(message[2], {layer_name: list(expected)})
+                self.assertNotIn("decoder", worker.remote_layer_metadata)
+                self.mock_transfer_engine.batch_transfer_sync_write.assert_not_called()
 
     def test_register_kv_caches_consumer(self):
         self.vllm_config.kv_transfer_config.is_kv_producer = False

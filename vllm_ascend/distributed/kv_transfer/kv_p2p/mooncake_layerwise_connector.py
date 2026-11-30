@@ -619,9 +619,7 @@ class KVCacheRecvingLayerThread(threading.Thread):
             producer = msgspec.convert(announced, type=dict[str, tuple[str, str]])
         except msgspec.ValidationError:
             return MooncakeAgentMetadata(te_rpc_port=0, layer_metadata={}, fp4_error=FP4_IDENTITY_MISMATCH)
-        if bool(self.fp4_cache_identities) != bool(producer) or any(
-            self.fp4_cache_identities.get(name) != identity for name, identity in producer.items()
-        ):
+        if self.fp4_cache_identities != producer:
             return MooncakeAgentMetadata(te_rpc_port=0, layer_metadata={}, fp4_error=FP4_IDENTITY_MISMATCH)
         return self.metadata
 
@@ -2129,11 +2127,10 @@ class MooncakeLayerwiseConnectorWorker:
                 if agent_meta.fp4_error is not None:
                     raise ValueError(agent_meta.fp4_error)
                 peer_ids = _fp4_cache_identities(agent_meta.layer_metadata)
-                for name, local_layer in self.layer_metadata.items():
-                    identity = producer_ids.get(name)
-                    if identity != peer_ids.get(name):
-                        raise ValueError(f"{FP4_IDENTITY_MISMATCH} for layer {name!r}")
-                    if identity is not None and local_layer.block_len != agent_meta.layer_metadata[name].block_len:
+                if producer_ids != peer_ids:
+                    raise ValueError(FP4_IDENTITY_MISMATCH)
+                for name in producer_ids:
+                    if self.layer_metadata[name].block_len != agent_meta.layer_metadata[name].block_len:
                         raise ValueError(f"Mooncake layerwise FP4 block byte length mismatch for layer {name!r}")
             except Exception as e:
                 logger.error(
