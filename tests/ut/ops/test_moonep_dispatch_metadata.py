@@ -5,7 +5,9 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from vllm.forward_context import override_forward_context
 
+from vllm_ascend import ascend_forward_context
 from vllm_ascend.ops.fused_moe import moonep_comm
 
 
@@ -94,3 +96,44 @@ def test_moonep_dispatch_metadata(monkeypatch, use_mxfp8, capabilities, weight_o
     assert source_weights.dtype == torch.float32
     torch.testing.assert_close(source_weights[:2, :2], original_weights)
     torch.testing.assert_close(source_weights[:, 2:], torch.zeros(4, 6))
+
+
+@pytest.mark.parametrize("tiers", [(16, 32, 64, 128, 256, 512, 4608, 8704, 12800, 16384), (16384,), (128, 16384)])
+@pytest.mark.parametrize("runner_v2", [False, True], ids=["v1", "v2"])
+@pytest.mark.parametrize(
+    ("local_counts", "has_dp_metadata", "shared_max", "expected"),
+    [
+        ([64, 1] * 4, True, 64, 128),
+        ([128, 1] * 4, True, 128, 128),
+        ([1, 129] * 4, True, 129, 256),
+        ([4096, 1] * 4, True, 4096, 4608),
+        ([1, 16000] * 4, True, 16000, 16384),
+        ([1, 129] * 4, False, None, 16384),
+        ([1, 129] * 4, True, None, 16384),
+    ],
+)
+def test_moonep_selects_same_capacity_across_ranks(
+    monkeypatch, tiers, runner_v2, local_counts, has_dp_metadata, shared_max, expected
+):
+    monkeypatch.setattr(ascend_forward_context, "_USE_V2_EXTRA_KWARGS", runner_v2)
+    monkeypatch.setattr(moonep_comm, "get_dp_group", lambda: SimpleNamespace(world_size=len(local_counts)))
+    key = (256, 6, 4096)
+    if expected not in tiers:
+        expected = 16384
+    pool = {tier: object() for tier in tiers}
+    runtime = SimpleNamespace(_ensure_initialized=lambda: None, _buffers={key: pool}, _pads={key: {}})
+    monkeypatch.setattr(moonep_comm, "_MOONEP_RUNTIME", runtime)
+    monkeypatch.setattr(moonep_comm, "_GEO_CACHE", {})
+    monkeypatch.setattr(moonep_comm, "MOONEP_MIN_DISPATCH_TOKENS", 128)
+    for tokens in local_counts:
+        ctx = SimpleNamespace(dp_metadata=object() if has_dp_metadata else None, additional_kwargs={})
+        # Without DP metadata the producer can only supply the local count.
+        value = shared_max if has_dp_metadata else tokens
+        if runner_v2:
+            ctx.additional_kwargs["max_tokens_across_dp"] = value
+        else:
+            ctx.max_tokens_across_dp = value
+        with override_forward_context(ctx):
+            buffer, capacity, _ = moonep_comm._select_buffer_for_step(*key, tokens)
+        assert capacity == expected
+        assert buffer is pool[expected]

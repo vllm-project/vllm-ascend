@@ -164,7 +164,7 @@ def _moonep_pool_capacities(s_max: int, cost_per_token: int = 32_768) -> list[in
     return sorted(caps)
 
 
-def _step_token_count(tokens: int):
+def _step_token_count() -> int | None:
     """Rank-symmetric token count for this step, or None when unknown.
 
     The forward context takes the maximum from DP token-count metadata,
@@ -177,10 +177,7 @@ def _step_token_count(tokens: int):
         return None
     if get_dp_group().world_size > 1 and forward_context.dp_metadata is None:
         return None
-    max_across_dp = getattr(forward_context, "max_tokens_across_dp", None)
-    if max_across_dp is None:
-        return None
-    return max(int(max_across_dp), tokens)
+    return _EXTRA_CTX.max_tokens_across_dp
 
 
 def register_moonep_layer(*, E: int, K: int, H: int, nle: int, layer=None) -> None:
@@ -600,7 +597,7 @@ def _select_buffer_for_step(E: int, K: int, H: int, tokens: int):
     pool = _MOONEP_RUNTIME._buffers[pool_key]
     geo = _geometry(E, K, H)
     s_max = geo["s_max"]
-    step_tokens = _step_token_count(tokens)
+    step_tokens = _step_token_count()
     if step_tokens is None or step_tokens > s_max:
         capacity = s_max
     else:
