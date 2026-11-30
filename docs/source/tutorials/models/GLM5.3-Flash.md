@@ -2200,8 +2200,7 @@ and role-specific settings when reproducing the deployment.
 The settings below refer to the [A3 series PD example](#glm53-flash-5-3-a3).
 Use the role-specific values in the 950DT products example when deploying on that hardware.
 
-These values are a starting point for the stated A3 topology, not universal
-optima. A3 W8A8/INT8 and 950DT MXFP8/FP8 use different execution and memory
+A3 W8A8/INT8 and 950DT MXFP8/FP8 use different execution and memory
 layouts, so do not copy all optimization switches between them. For supported
 options and constraints, see [Additional Configuration](../../user_guide/configuration/additional_config.md),
 [Context Parallelism](../../user_guide/feature_guide/context_parallel.md) and
