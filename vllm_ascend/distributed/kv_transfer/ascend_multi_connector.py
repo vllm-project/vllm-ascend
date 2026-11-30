@@ -341,8 +341,8 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
             # can track allocated block IDs for pending store flush detection.
             # Keep forwarding num_external_tokens to producer observers that
             # opt in via requires_full_blocks_on_update_after_alloc.
-            forward_external_tokens = i == chosen_connector or bool(
-                getattr(connector, "requires_full_blocks_on_update_after_alloc", False)
+            forward_external_tokens = (
+                i == chosen_connector or getattr(connector, "requires_full_blocks_on_update_after_alloc", False) is True
             )
             connector.update_state_after_alloc(
                 request,

@@ -434,8 +434,9 @@ def test_update_state_after_alloc_forwards_real_blocks_to_all_connectors():
     chosen = _make_connector()
     full_blocks_observer = _make_connector(requires_full_blocks=True)
     unrelated = _make_connector()
+    plain_mock = MagicMock()
     connector = AscendMultiConnector.__new__(AscendMultiConnector)
-    connector._connectors = [chosen, full_blocks_observer, unrelated]
+    connector._connectors = [chosen, full_blocks_observer, unrelated, plain_mock]
     connector._requests_to_connector = {"req-0": 0}
     request = SimpleNamespace(request_id="req-0")
     blocks = _FakeBlocks()
@@ -449,6 +450,7 @@ def test_update_state_after_alloc_forwards_real_blocks_to_all_connectors():
         16,
     )
     unrelated.update_state_after_alloc.assert_called_once_with(request, blocks, 0)
+    plain_mock.update_state_after_alloc.assert_called_once_with(request, blocks, 0)
     blocks.new_empty.assert_not_called()
 
 
