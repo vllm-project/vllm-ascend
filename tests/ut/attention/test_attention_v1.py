@@ -1083,7 +1083,6 @@ class TestAscendAttentionBackendImpl(TestBase):
     def test_bnsd_prefill_keeps_decode_in_tnd(self, mock_fia):
         impl = self.impl
         impl.enable_prefill_bnsd = True
-        impl.pcp_enabled = False
         impl.attn_type = attn_module.AttentionType.DECODER
         impl.num_heads = 12
         impl.num_kv_heads = 2
@@ -1147,7 +1146,6 @@ class TestAscendAttentionBackendImpl(TestBase):
     def test_bnsd_prefill_query_and_kv_thresholds(self):
         impl = self.impl
         impl.enable_prefill_bnsd = True
-        impl.pcp_enabled = False
         impl.attn_type = attn_module.AttentionType.DECODER
         impl.num_heads = 1
         impl.num_kv_heads = 1
@@ -1175,6 +1173,8 @@ class TestAscendAttentionBackendImpl(TestBase):
         self.assertFalse(eligible(1536, 24575))
         self.assertTrue(eligible(1536, 24576))
         self.assertTrue(eligible(8193, 24576))
+        with patch.object(impl, "use_pcp", True):
+            self.assertFalse(eligible(1536, 24576))
 
         impl.enable_prefill_bnsd = False
         self.assertFalse(eligible(1536, 24576))

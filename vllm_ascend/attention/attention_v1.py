@@ -1131,7 +1131,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
         """
         if (
             not self.enable_prefill_bnsd
-            or self.pcp_enabled
+            or self.use_pcp
             or self.attn_type != AttentionType.DECODER
             or self.head_size != 256
             or attn_metadata.attn_state
