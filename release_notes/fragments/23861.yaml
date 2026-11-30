@@ -1,0 +1,6 @@
+pr: 23861
+entries:
+  - category: performance
+    text: >-
+      Qwen Gated DeltaNet layers on Atlas A3 read their output gate directly from
+      the packed projection, reducing data copies before the output projection.
