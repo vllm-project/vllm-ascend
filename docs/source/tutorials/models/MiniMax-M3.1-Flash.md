@@ -515,6 +515,8 @@ Both platforms use a 1P1D topology: one Prefill service on one host and one dist
 
 The scripts keep Prefill and its DSpark draft eager, and enable target graph execution on Decode. A3 Decode also enables draft graphs; 950DT Decode keeps the draft eager on both Decode nodes. See [DSpark and KV Cache Configuration](#921-dspark-and-kv-cache-configuration).
 
+Both platforms run Decode with 128 sequences and seven draft tokens, so one decode step holds 1024 tokens and both set `max_cudagraph_capture_size` to 1024. The default capture limit is 512, which would send the oversized batch through eager execution; the note after the 950DT configuration tables covers the effect.
+
 Start Prefill, D1, and D2 within a few seconds of each other, and start the proxy only after every engine prints `Application startup complete`. Do not wait for one role to become ready before starting the next: a role that is still missing blocks the distributed rendezvous, and the roles started earlier fail when `VLLM_ENGINE_READY_TIMEOUT_S` expires before the group is complete.
 
 Monitor the role logs while weights load and graph capture completes. Startup duration depends on storage, hardware, and the selected configuration; use continuing log progress to monitor initialization, and wait for `Application startup complete` on every HTTP-serving instance to judge readiness. If logs stop progressing or report an error, follow [Startup Troubleshooting](#102-model-loading-is-still-in-progress-or-startup-fails) before starting the proxy.
@@ -538,7 +540,7 @@ The following values match the configurations in the Prefill and Decode scripts 
 | max-num-scheduled-tokens | 32768 | vLLM default |
 | long-prefill-token-threshold | 32768 | vLLM default |
 | gpu-memory-utilization | 0.86 | 0.92 |
-| Execution mode | Eager | FULL_DECODE_ONLY |
+| Execution mode | Eager | FULL_DECODE_ONLY with 1024-token graph capture |
 | HCCL_BUFFSIZE (MB) | 2048 | 1024 |
 
 **950DT products deployment configuration**
@@ -737,7 +739,7 @@ The capture size is not cosmetic: with 128 sequences and seven draft tokens, one
         --data-parallel-rank "$DP_RANK" \
         --data-parallel-address "$LOCAL_IP" \
         --data-parallel-rpc-port "$DP_RPC_PORT" \
-        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","max_cudagraph_capture_size":1024}' \
         --additional-config '{
             "enable_cpu_binding":true,
             "multistream_overlap_shared_expert":true,
@@ -831,7 +833,7 @@ The capture size is not cosmetic: with 128 sequences and seven draft tokens, one
         --data-parallel-rank "$DP_RANK" \
         --data-parallel-address "$DECODE_HEAD_IP" \
         --data-parallel-rpc-port "$DP_RPC_PORT" \
-        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","max_cudagraph_capture_size":1024}' \
         --additional-config '{
             "enable_cpu_binding":true,
             "multistream_overlap_shared_expert":true,
