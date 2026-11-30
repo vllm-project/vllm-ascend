@@ -2,17 +2,20 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 """Unit tests for DCP shard handling in the layerwise KV pool.
 
-Covers the three adaptations introduced for decode-context parallel:
+Covers layerwise save ownership and the shared GVA region layout:
 
 - ``LayerwiseKVPoolWorker._is_layerwise_save_leader``: exactly one rank per
   (pcp, dcp, head_or_tp) group must save/allocate; the plain
   ``tp_rank % put_step`` dedup drops every non-zero DCP shard.
-- ``LayerwiseKVPoolWorker._global_group_alloc_size``: with DCP>1 and put_step>1
-  the shared region must cover all shards, using a per-shard stride
-  aligned up to the GVA hugepage size (hybrid DSA groups have
-  non-uniform per-layer bytes).
+- A shared GVA region must cover all shards with a hugepage-aligned stride,
+  including when MLA uses a single TP rank and DCP spans PCP ranks.
 """
 
+from types import SimpleNamespace
+
+import numpy as np
+
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import MemcacheBackend
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker import LayerwiseKVPoolWorker
 
 GVA_ALIGN = 2 * 1024 * 1024
@@ -103,6 +106,76 @@ class TestGlobalGroupAllocSize:
         stride = region // 8
         assert stride % GVA_ALIGN == 0, "shard stride must be GVA-aligned"
         assert stride >= total, "aligned stride must still cover the shard"
+
+
+def test_mla_tp1_pcp8_dcp8_packs_all_shards_in_one_memcache_region():
+    dcp_size = 8
+    block_lengths = [131072, 65534]
+    assert sum(block_lengths) <= GVA_ALIGN
+    parallel_config = SimpleNamespace(
+        tensor_parallel_size=1,
+        pipeline_parallel_size=1,
+        prefill_context_parallel_size=dcp_size,
+        decode_context_parallel_size=dcp_size,
+    )
+    keys = MemcacheBackend.bind_layerwise_keys(
+        vllm_config=SimpleNamespace(parallel_config=parallel_config),
+        kv_cache_config=None,
+        model_name="mla",
+        use_hybrid=False,
+        grouped_block_size=[128],
+    )
+    block_hash = "deadbeef"
+    token_database = SimpleNamespace(
+        group_block_len={0: block_lengths},
+        group_kv_caches_base_addr={0: [1_000_000, 2_000_000]},
+        group_block_stride={},
+        group_layer_cache_entry_offsets={},
+    )
+    full_keys = []
+    offsets = []
+    gva_base = 512 * GVA_ALIGN
+    for rank in range(dcp_size):
+        worker = _bare_worker(
+            use_mla=True,
+            tp_size=1,
+            tp_rank=0,
+            pcp_size=dcp_size,
+            pcp_rank=rank,
+            dcp_size=dcp_size,
+            dcp_rank=rank,
+            put_step=1,
+            pp_rank=0,
+            pp_size=1,
+            num_kv_cache_groups=1,
+            num_layers=len(block_lengths),
+            total_layers=len(block_lengths),
+            group_num_layers={0: len(block_lengths)},
+            group_block_len={0: block_lengths},
+            use_block_key_layerwise=False,
+            kv_role="kv_both",
+            save_decode_cache=False,
+            sharded_mamba_group_ids=set(),
+            layerwise_keys=keys,
+            metadata=[SimpleNamespace(head_or_tp_rank=0)],
+            token_database=token_database,
+        )
+        full_keys.append(worker._make_layerwise_full_key(0, block_hash))
+        assert worker._is_layerwise_save_owner()
+        builder = worker._build_group_layer_builders()[0]
+        assert builder.page_size_bytes == GVA_ALIGN * dcp_size
+        offsets.append(builder.layer_byte_offset)
+        expected_gva = gva_base + rank * GVA_ALIGN
+        for layer, block_length in enumerate(block_lengths):
+            _, sizes, gvas = builder._build_transfer_arrays(np.array([0]), np.array([gva_base]), layer)
+            assert gvas.tolist() == [expected_gva]
+            assert sizes.tolist() == [block_length]
+            expected_gva += block_length
+        assert expected_gva <= gva_base + builder.page_size_bytes
+
+    assert set(full_keys) == set(keys.make_hit_check_keys(0, block_hash, num_ranks=1))
+    assert len(set(full_keys)) == 1
+    assert offsets == [rank * GVA_ALIGN for rank in range(dcp_size)]
 
 
 if __name__ == "__main__":

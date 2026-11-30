@@ -21,6 +21,7 @@ def _worker(layer_entries, offset=42, total_layers=78, dcp_size=1, dcp_rank=0, b
     worker.num_kv_cache_groups = 1
     worker.use_layerwise_transfer = not block_key
     worker.use_block_key_layerwise = block_key
+    worker.pcp_size = 1
     worker.dcp_size = dcp_size
     worker.dcp_rank = dcp_rank
     worker.put_step = 8 if dcp_size > 1 else 1
