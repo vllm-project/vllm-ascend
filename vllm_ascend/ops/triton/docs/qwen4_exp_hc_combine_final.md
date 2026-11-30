@@ -34,6 +34,17 @@
 
 ## Origin and Differences
 
+For BF16, four HC channels and hidden width 2560, the wrapper also provides
+a channel-reuse specialization. Each program loads a block-output tile once
+and reuses it for all four residual channels. Other dtypes/geometries retain
+the original stream-tiled implementation. Both paths honor input row strides,
+optional final injection weights, FP32 arithmetic and out-of-place output.
+
+`test_qwen_v4_tiling.py` covers this specialization and fallback with empty,
+decode-sized and prefill-sized batches, strided rows and multiple dtypes.
+This added coverage does not turn the historical A3 measurements below into
+validation results for the current main-based revision.
+
 - **Origin**: Developed for the Qwen4Exp AscendC `TextGatedResidual` integration. It is not copied from the upstream logits-based combine kernel.
 - **Differences**:
     - The upstream/Triton HC combine consumes injection logits and applies `2 * sigmoid(logits / hc_count)`. `TextGatedResidual` returns final injection weights, so this helper multiplies by them directly to avoid transforming them twice.

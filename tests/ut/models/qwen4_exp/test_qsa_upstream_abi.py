@@ -498,6 +498,7 @@ def test_qsa_padded_decode_maps_only_live_rows(cpu_token_to_req, full_graph, exp
 
 @pytest.mark.parametrize("local_live_tokens", [0, 1, 2])
 def test_pcp_qsa_full_graph_keeps_capture_and_replay_extents(monkeypatch, cpu_token_to_req, local_live_tokens) -> None:
+    """Keep graph buffers fixed while PCP live rows change between capture and replay."""
     local_table = torch.tensor([[3], [0]], dtype=torch.int32)
     global_table = torch.tensor([[3], [4], [0], [0]], dtype=torch.int32)
     global_slots = torch.full((1, 4), -1, dtype=torch.long)
