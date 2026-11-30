@@ -6,6 +6,7 @@ import pytest
 import torch
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec, KVCacheTensor, UniformTypeKVCacheSpecs
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention import dsa_v1
 from vllm_ascend.attention.dsa_v1 import AscendDSAC4Backend, AscendDSAImpl
@@ -139,7 +140,7 @@ def test_unified_dsv4_rejects_undersized_block_stride(monkeypatch):
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_args: layers)
     with pytest.raises(ValueError, match="exceeds its backing allocation"):
-        attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), None, [128])
+        attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBHNC, [128])
 
 
 def test_tq_v2_uses_one_backing_and_preserves_strided_pages(monkeypatch):
@@ -190,7 +191,7 @@ def test_tq_v2_uses_one_backing_and_preserves_strided_pages(monkeypatch):
         return torch.zeros(size, dtype=torch.int8)
 
     monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", allocate)
-    caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), None, [128, 32])
+    caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBHNC, [128, 32])
     assert allocations == [descriptors[0].size]
     views = {}
     for d in descriptors:
@@ -273,7 +274,7 @@ def test_unified_dsv4_allocates_aligned_views_and_aliases(monkeypatch, turboquan
         return buf
 
     monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", allocate)
-    actual = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), None, [128, 128])
+    actual = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBHNC, [128, 128])
     assert len(allocated) == 1 and allocated[0].numel() == pool_size
     if kv_transfer:
         assert allocated[0].data_ptr() % (2 * 1024 * 1024) == 0

@@ -22,6 +22,7 @@ from vllm.v1.attention.backend import (
     max_decode_query_len,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
@@ -261,6 +262,9 @@ def _dsa_swa_only_cmp_ratio(compress_ratio: int, vllm_config: VllmConfig) -> int
 
 
 class AscendDSABackend(AttentionBackend):
+    # DSA kernels consume BNHC data and scale views.
+    runtime_kv_cache_layout = KVCacheLayout.LBNHC
+
     accept_output_buffer: bool = True
     # What the two Ascend parts can store between them; which one applies is decided
     # per device in ``supports_kv_cache_dtype``. Everything else -- fp8_e4m3,
@@ -349,11 +353,10 @@ class AscendDSABackend(AttentionBackend):
     def get_runtime_shapes_and_dtypes(
         spec: AttentionSpec,
         num_blocks: int,
-        layout: Any,
         kernel_block_size: int | None = None,
     ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
-        """Describe the NHD data and optional scale views in storage elements."""
-        prefix = (num_blocks, spec.num_states, spec.num_kv_heads)
+        """Return logical [B, H, N, C] data and optional scale shapes and dtypes."""
+        prefix = (num_blocks, spec.num_kv_heads, spec.num_states)
         shapes: KVCacheRuntimeShapes = ((*prefix, spec.head_size),)
         dtypes: tuple[torch.dtype, ...] = (spec.dtype,)
         if getattr(spec, "scale_dim", 0):

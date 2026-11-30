@@ -146,10 +146,9 @@ class AscendAttentionBackend(AttentionBackend):
         cls,
         spec: AttentionSpec,
         num_blocks: int,
-        layout: Any,
         kernel_block_size: int | None = None,
     ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
-        """Return the final dense K and V view shapes and storage dtypes."""
+        """Return logical per-layer K and V shapes [B, H, N, C] and storage dtypes."""
         if (
             spec.tokens_per_state != 1
             or spec.num_head_slots is not None
@@ -161,12 +160,9 @@ class AscendAttentionBackend(AttentionBackend):
         if block_size <= 0 or spec.block_size % block_size:
             raise ValueError("Attention kernel block size must divide the manager block size.")
         runtime_blocks = num_blocks * (spec.block_size // block_size)
-        if envs_vllm.VLLM_KV_CACHE_LAYOUT in ("LBHNC", "HND"):
-            prefix = (runtime_blocks, spec.num_kv_heads, block_size)
-        else:
-            prefix = (runtime_blocks, block_size, spec.num_kv_heads)
+        prefix = (runtime_blocks, spec.num_kv_heads, block_size)
         key_shape = (*prefix, spec.head_size)
-        value_shape = (*key_shape[:-1], spec.head_size_v)
+        value_shape = (*prefix, spec.head_size_v)
         return (key_shape, value_shape), (spec.dtype, spec.dtype)
 
     @staticmethod

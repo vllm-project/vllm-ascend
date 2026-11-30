@@ -23,6 +23,7 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
     compute_layer_kv_cache_shape_bytes,
 )
+from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.gpu import attn_utils as upstream_attn_utils
 from vllm.v1.worker.gpu import model_runner as upstream_model_runner
 from vllm.v1.worker.utils import AttentionGroup
@@ -464,21 +465,36 @@ def test_padded_full_attention_allocation_preserves_backend_behavior(monkeypatch
     "model_type",
     ["qwen3_5_text", "qwen3_5_moe_text"],
 )
-def test_qwen35_unified_allocator_builds_dense_and_gdn_views(monkeypatch, model_type):
+@pytest.mark.parametrize(
+    ("layout", "use_bnsd"),
+    [
+        (KVCacheLayout.LBHNC, True),
+        (KVCacheLayout.BLHNC, True),
+        (KVCacheLayout.LBNHC, False),
+        (KVCacheLayout.BLNHC, False),
+    ],
+)
+def test_qwen35_unified_allocator_builds_dense_and_gdn_views(monkeypatch, model_type, layout, use_bnsd):
     num_blocks = 3
-    dense_spec = FullAttentionSpec(block_size=128, num_kv_heads=1, head_size=4, dtype=torch.float16)
-    gdn_spec = MambaSpec(block_size=128, shapes=((4,), (2,)), dtypes=(torch.float16, torch.float32))
+    dense_spec = FullAttentionSpec(block_size=128, num_kv_heads=2, head_size=4, head_size_v=8, dtype=torch.float16)
+    gdn_spec = MambaSpec(block_size=128, shapes=((4,), (2, 3, 4)), dtypes=(torch.float16, torch.float32))
     dense_page = dense_spec.page_size_bytes
     gdn_page = gdn_spec.page_size_bytes
-    pool_size = num_blocks * (dense_page + gdn_page)
+    gdn_offset = num_blocks * 2 * dense_page
+    pool_size = gdn_offset + num_blocks * gdn_page
+    dense_names = ["dense.0", "dense.1"]
+    layer_stride = dense_page if layout.is_block_outermost else num_blocks * dense_page
+    block_stride = 2 * dense_page if layout.is_block_outermost else dense_page
     config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[
-            _make_kv_cache_tensor(pool_size, ["dense"], dense_page),
-            replace(_make_kv_cache_tensor(pool_size, ["gdn"], gdn_page), offset=num_blocks * dense_page),
+            KVCacheTensor(
+                size=pool_size, layers=dense_names, offset=0, layer_stride=layer_stride, block_stride=block_stride
+            ),
+            replace(_make_kv_cache_tensor(pool_size, ["gdn"], gdn_page), offset=gdn_offset),
         ],
         kv_cache_groups=[
-            KVCacheGroupSpec(layer_names=["dense"], kv_cache_spec=dense_spec),
+            KVCacheGroupSpec(layer_names=[*dense_names, "alias"], kv_cache_spec=dense_spec),
             KVCacheGroupSpec(layer_names=["gdn"], kv_cache_spec=gdn_spec),
         ],
     )
@@ -486,28 +502,94 @@ def test_qwen35_unified_allocator_builds_dense_and_gdn_views(monkeypatch, model_
         model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type=model_type)),
         kv_transfer_config=None,
     )
-    layers = {
-        "dense": SimpleNamespace(get_attn_backend=lambda: AscendAttentionBackend),
-        "gdn": SimpleNamespace(get_attn_backend=lambda: AscendGDNAttentionBackend),
-    }
+    layers = {}
+    for name in (*dense_names, "alias"):
+        impl = AscendAttentionBackendImpl.__new__(AscendAttentionBackendImpl)
+        impl.use_bnsd_kv_cache = not use_bnsd
+        layers[name] = SimpleNamespace(get_attn_backend=lambda: AscendAttentionBackend, impl=impl)
+    layers["gdn"] = SimpleNamespace(get_attn_backend=lambda: AscendGDNAttentionBackend)
+    backing = torch.zeros(pool_size, dtype=torch.int8)
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: vllm_config)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
-    monkeypatch.setattr(attn_utils, "get_shared_kv_cache_layers", lambda _: {})
-    monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", "NHD")
+    monkeypatch.setattr(attn_utils, "get_shared_kv_cache_layers", lambda _: {"alias": "dense.1"})
+    monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", lambda *_: backing)
+    monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", "NHD" if use_bnsd else "HND")
 
-    caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), None, [128, 128])
+    caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), layout, [128, 128])
 
-    assert isinstance(caches["dense"], tuple)
     assert isinstance(caches["gdn"], list)
-    key, value = caches["dense"]
+    assert isinstance(caches["dense.1"], tuple)
+    assert caches["alias"] is caches["dense.1"]
+    assert all(layers[name].impl.use_bnsd_kv_cache == use_bnsd for name in (*dense_names, "alias"))
+    key, value = caches["dense.1"]
     conv_state, ssm_state = caches["gdn"]
-    assert key.shape == value.shape == (num_blocks, 128, 1, 4)
+    head_token_shape = (2, 128) if use_bnsd else (128, 2)
+    assert key.shape == (num_blocks, *head_token_shape, 4)
+    assert value.shape == (num_blocks, *head_token_shape, 8)
+    assert key.stride() == (block_stride // 2, head_token_shape[1] * 4, 4, 1)
+    assert value.stride() == (block_stride // 2, head_token_shape[1] * 8, 8, 1)
+    assert key.data_ptr() - backing.data_ptr() == layer_stride
+    assert value.data_ptr() - key.data_ptr() == 128 * 2 * 4 * key.element_size()
     assert conv_state.shape == (num_blocks, 4)
-    assert ssm_state.shape == (num_blocks, 2)
+    assert ssm_state.shape == (num_blocks, 2, 3, 4)
     assert key.dtype == value.dtype == conv_state.dtype == torch.float16
     assert ssm_state.dtype == torch.float32
-    assert len({view.untyped_storage().data_ptr() for view in (key, value, conv_state, ssm_state)}) == 1
-    assert conv_state.data_ptr() - key.data_ptr() == num_blocks * dense_page
+    assert conv_state.data_ptr() - backing.data_ptr() == gdn_offset
+
+    outer, inner = (1, 3) if use_bnsd else (3, 1)
+    key[1, outer, inner].fill_(1)
+    expected = torch.zeros_like(backing)
+    key_offset = layer_stride + block_stride + (outer * head_token_shape[1] + inner) * 4 * key.element_size()
+    expected[key_offset : key_offset + 4 * key.element_size()].view(key.dtype).fill_(1)
+    torch.testing.assert_close(backing, expected)
+
+
+@pytest.mark.parametrize("layout", [KVCacheLayout.LBHNC, KVCacheLayout.LBNHC])
+@pytest.mark.parametrize("stride_padding", [0, 16])
+def test_unified_dense_runtime_views_split_adjacent_kernel_pages(layout, stride_padding):
+    spec = FullAttentionSpec(block_size=8, num_kv_heads=2, head_size=4, head_size_v=8, dtype=torch.float16)
+    name = "dense"
+    num_blocks = 2
+    offset = 16
+    stride = spec.page_size_bytes + stride_padding
+    pool_size = offset + num_blocks * stride
+    descriptor = replace(_make_kv_cache_tensor(pool_size, [name], stride), offset=offset)
+    config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[descriptor],
+        kv_cache_groups=[KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec)],
+    )
+    group = AttentionGroup(backend=AscendAttentionBackend, layer_names=[name], kv_cache_spec=spec, kv_cache_group_id=0)
+    backing = torch.zeros(pool_size, dtype=torch.int8)
+    if stride_padding:
+        with pytest.raises(ValueError, match="requires adjacent physical kernel slots"):
+            attn_utils.create_kv_cache_runtime_views(config, backing, [group], [4], {}, layout)
+        return
+
+    key, value = attn_utils.create_kv_cache_runtime_views(config, backing, [group], [4], {}, layout)[name]
+    head_token_shape = (2, 4) if layout == KVCacheLayout.LBHNC else (4, 2)
+    assert key.shape == (4, *head_token_shape, 4)
+    assert value.shape == (4, *head_token_shape, 8)
+    kernel_page = spec.page_size_bytes // 2
+    assert key.stride(0) == value.stride(0) == kernel_page // key.element_size()
+    assert key[1].data_ptr() == backing.data_ptr() + offset + kernel_page
+    assert value[2].data_ptr() == key[2].data_ptr() + 4 * 2 * 4 * key.element_size()
+
+
+@pytest.mark.parametrize("layout", [KVCacheLayout.LHBNC, KVCacheLayout.BHLNC])
+def test_unified_dense_runtime_views_reject_noncompact_layout(layout):
+    spec = FullAttentionSpec(block_size=8, num_kv_heads=2, head_size=4, dtype=torch.float16)
+    name = "dense"
+    descriptor = _make_kv_cache_tensor(spec.page_size_bytes, [name], spec.page_size_bytes)
+    config = KVCacheConfig(
+        num_blocks=1,
+        kv_cache_tensors=[descriptor],
+        kv_cache_groups=[KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec)],
+    )
+    group = AttentionGroup(backend=AscendAttentionBackend, layer_names=[name], kv_cache_spec=spec, kv_cache_group_id=0)
+    backing = torch.zeros(spec.page_size_bytes, dtype=torch.int8)
+    with pytest.raises(ValueError, match=f"requires a block-compact layout, got {layout.name}"):
+        attn_utils.create_kv_cache_runtime_views(config, backing, [group], [8], {}, layout)
 
 
 def test_mrv2_mamba_views_skip_physical_page_padding():
@@ -1117,7 +1199,7 @@ def test_main_dsv4_materializes_real_planner_geometry_once(monkeypatch):
     caches = attn_utils.allocate_kv_cache_main(
         kv_cache_config,
         device=torch.device("cpu"),
-        layout=None,
+        layout=KVCacheLayout.LBHNC,
         kernel_block_sizes=[8, 8],
     )
 
@@ -1483,7 +1565,7 @@ def test_mrv2_initializes_dsv4_cache_only_layer(
         cache_dtype="auto",
         # vLLM #51718: main's init_kv_cache reads the resolved KV cache layout
         # from the cache config; the Ascend DSV4 path ignores it.
-        get_resolved_kv_cache_layout=lambda: None,
+        get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBHNC,
     )
     hf_config = SimpleNamespace(compress_ratios=[4], model_type="deepseek_v4")
     vllm_config = SimpleNamespace(
@@ -2293,7 +2375,7 @@ def test_unified_allocator_builds_hidden_state_cache_view(monkeypatch, padding_b
     monkeypatch.setattr(attn_utils, "get_shared_kv_cache_layers", lambda _: {})
     monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", lambda *_: backing)
 
-    cache = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), None, [spec.block_size])[name]
+    cache = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.BLNHC, [spec.block_size])[name]
 
     assert isinstance(cache, torch.Tensor)
     assert cache.shape == (num_blocks, 3, 16, 8)

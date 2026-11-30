@@ -8,6 +8,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 from vllm.v1.kv_cache_interface import CircularBufferSpec
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
@@ -320,6 +321,7 @@ def allocate_cache_views(config, device="cpu"):
         _get_cache_attention_groups(config, layers, {}),
         [group.kv_cache_spec.block_size for group in config.kv_cache_groups],
         {},
+        KVCacheLayout.LBHNC,
     )
     for name, cache in caches.items():
         layers[name].bind_kv_cache(cache)
