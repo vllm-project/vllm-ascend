@@ -59,7 +59,10 @@ class LayerwisePoolConnector(KVConnectorBase_V1, SupportsHMA):
             )
         else:
             pool = KVPoolWorker(vllm_config, False, kv_cache_config)
-            self.worker = PoolPDWorker(pool)
+            extra = vllm_config.kv_transfer_config.kv_connector_extra_config
+            self.worker = PoolPDWorker(
+                pool, background_receive=pool.kv_role == "kv_consumer" and extra.get("background_pd_receive", True)
+            )
             if vllm_config.parallel_config.rank == 0:
                 self.lookup_server = LookupKeyServer(pool, vllm_config)
 
@@ -72,6 +75,10 @@ class LayerwisePoolConnector(KVConnectorBase_V1, SupportsHMA):
         return config.kv_role == "kv_consumer" and not config.kv_connector_extra_config.get(
             "consumer_is_to_load", False
         )
+
+    @classmethod
+    def requires_piecewise_for_cudagraph(cls, extra_config):
+        return False
 
     @classmethod
     def get_required_kvcache_layout(cls, vllm_config):
@@ -138,8 +145,8 @@ class LayerwisePoolConnector(KVConnectorBase_V1, SupportsHMA):
         self.worker.start_load(self._connector_metadata)
 
     def wait_for_layer_load(self, layer_name):
-        # CPD loads complete in start_load_kv; ordinary P prefix hits retain
-        # the pool's configured per-layer restore timing.
+        # PD receives gate admission of the new request. Only ordinary P
+        # prefix loads have per-layer work on the current forward.
         if self.worker.transfer.layerwise:
             self.worker.transfer.load_layer(layer_name)
             if self._mamba_state is not None:
@@ -164,10 +171,10 @@ class LayerwisePoolConnector(KVConnectorBase_V1, SupportsHMA):
         self.worker.finish()
 
     def get_transfer_results(self, finished_req_ids):
-        return self.worker.take_results()
+        return self.worker.take_results(finished_req_ids)
 
     def get_finished(self, finished_req_ids):
-        result = self.worker.take_results()
+        result = self.worker.take_results(finished_req_ids)
         return result.finished_sending, result.finished_recving
 
     def get_block_ids_with_load_errors(self):

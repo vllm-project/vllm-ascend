@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import time
+from threading import Event, get_ident
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -30,6 +31,81 @@ from vllm_ascend.distributed.kv_transfer.pd_pool.worker import PoolPDWorker
 
 from .test_shared_io import MemoryBackend
 from .test_shared_transfer import step, transfer
+
+
+def test_background_pd_receive_retains_destination_through_cancel(monkeypatch):
+    import ctypes
+
+    from .test_shared_io import plan
+
+    backend = MemoryBackend()
+    common, _ = transfer(backend, 2, 0, False, False)
+    source = ctypes.create_string_buffer(b"abcdefgh", 8)
+    destination = ctypes.create_string_buffer(8)
+    published = common.io.begin([plan(source)], writing=True)
+    common.io.copy(published)
+    common.io.finish(published)
+    entered, release = Event(), Event()
+    bound = []
+    monkeypatch.setattr(backend, "set_device", lambda: bound.append(get_ident()))
+    native = backend.batch_copy
+
+    def delayed_copy(*args):
+        assert get_ident() == bound[0] != main_thread
+        entered.set()
+        assert release.wait(5)
+        return native(*args)
+
+    main_thread = get_ident()
+    monkeypatch.setattr(backend, "batch_copy", delayed_copy)
+    worker = PoolPDWorker(SimpleNamespace(shared_pool=common, shutdown=lambda: None), background_receive=True)
+    monkeypatch.setattr(worker, "_plans", lambda *a, **kw: [plan(destination)])
+    first, queued = (PoolPDRequest(rid, 2, "prompt", [[1]], []) for rid in ("in-flight", "queued"))
+    try:
+        worker.start_load(PoolPDMetadata(step(), receives=[first, queued]))
+        assert entered.wait(5)
+        worker.finish()  # Old decode can finish its step before the native read returns.
+        result = worker.take_results({"in-flight", "queued"})
+        assert result.finished_recving == {"queued"} and not result.failed_recving
+        assert backend.leases == {"shared-key"} and destination.raw == bytes(8)
+        release.set()
+        worker.receives["in-flight"].result(timeout=5)
+        assert worker.take_results().finished_recving == {"in-flight"}
+        assert not worker.take_results().finished_recving
+        assert destination.raw == source.raw and not backend.leases
+    finally:
+        release.set()
+        worker.shutdown()
+
+
+def test_background_pd_receive_never_reads_from_unpublished_local_write(monkeypatch):
+    import ctypes
+
+    from .test_shared_io import plan
+
+    backend = MemoryBackend()
+    common, _ = transfer(backend, 2, 0, False, False)
+    destination = ctypes.create_string_buffer(8)
+    local_write = common.io.begin([plan(destination)], writing=True)
+    worker = PoolPDWorker(SimpleNamespace(shared_pool=common, shutdown=lambda: None), background_receive=True)
+    monkeypatch.setattr(worker, "_plans", lambda *a, **kw: [plan(destination)])
+    request = PoolPDRequest("recv", 2, "prompt", [[1]], [])
+    try:
+        worker.start_load(PoolPDMetadata(step(), receives=[request]))
+        with pytest.raises(RuntimeError, match="read lease failed"):
+            worker.receives["recv"].result(timeout=5)
+        result = worker.take_results()
+        assert result.failed_recving == result.finished_recving == {"recv"}
+        assert not local_write.closed and backend.leases == {"shared-key"}
+        common.io.copy(local_write)
+        common.io.finish(local_write)
+        worker.start_load(PoolPDMetadata(step(), receives=[request]))
+        worker.receives["recv"].result(timeout=5)
+        result = worker.take_results()
+        assert result.finished_recving == {"recv"} and not result.failed_recving
+    finally:
+        worker.shutdown()
+        common.io.abort(local_write)
 
 
 def test_pd_forwards_pool_checkpoint_completion_and_releases_pins():
@@ -253,6 +329,7 @@ def test_pd_adopts_per_group_attention_hits_and_restores_state():
         )
 
     common = SimpleNamespace(
+        io=MagicMock(),
         prefix_layouts=lambda: [(0, layout(0), False), (1, layout(1), False), (2, layout(2, state=True), False)],
         request_state_layouts=lambda: [(3, SimpleNamespace(snapshot=lambda block, digest, end: [(3, end, block)]))],
     )

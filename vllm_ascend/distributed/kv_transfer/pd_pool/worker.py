@@ -3,13 +3,17 @@
 """PD completion and compact tails over the common pool executor."""
 
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 
 import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorTransferResults
 from vllm.logger import logger
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import block_hash_to_str
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import MemCacheAllocationError
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import (
+    MemCacheAllocationError,
+    MemcacheStoreLayoutIO,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer import draft_block_digest
 from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import PoolPDWorkerMetadata
 
@@ -17,7 +21,7 @@ _HANDOFF_LEASE_GRACE_S = 30.0
 
 
 class PoolPDWorker:
-    def __init__(self, pool):
+    def __init__(self, pool, *, background_receive=False):
         self.pool = pool
         self.transfer = pool.shared_pool
         if self.transfer is None:
@@ -28,6 +32,17 @@ class PoolPDWorker:
         self.handoff_result = None
         self.pending_handoff_result = None
         self.results = KVConnectorTransferResults()
+        self.receives: dict[str, Future[None]] = {}
+        self.receiver = None
+        self.read_io = self.transfer.io
+        if background_receive:
+            # The step thread can publish decode blocks while D restores another
+            # request. Do not borrow a local writer's lease for a remote read.
+            io = self.transfer.io
+            self.read_io = MemcacheStoreLayoutIO(io.backend, io.lease_ttl_ms, io.max_segments)
+            self.receiver = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="pool-pd-rx", initializer=io.backend.set_device
+            )
 
     def _plans(self, request, *, tail_only, writing, keys_only=False):
         plans = []
@@ -180,29 +195,35 @@ class PoolPDWorker:
     def start_load(self, metadata):
         self.transfer.start_load(metadata.pool)
         for request in metadata.receives:
-            session = None
+            rid = request.request_id
             try:
-                if request.load_error:
-                    raise ValueError(request.load_error)
-                session = self.transfer.io.begin(self._plans(request, tail_only=False, writing=False), writing=False)
-                self.transfer.io.copy(session)
-                self.transfer.io.finish(session)
-                logger.info(
-                    "Pool PD GET req=%s cache_tokens=%s objects=%d bytes=%d",
-                    request.request_id,
-                    request.cache_tokens,
-                    len(session.plans),
-                    sum(plan.size for plan in session.plans),
-                )
+                if self.receiver is not None:
+                    if rid not in self.receives:
+                        self.receives[rid] = self.receiver.submit(self._restore, request)
+                    continue
+                self._restore(request)
             except Exception:
-                # Eviction between P completion and D acquisition is a miss,
-                # not permission to consume partly restored cache.
-                logger.exception("Pool PD receive failed for %s", request.request_id)
-                self.results.failed_recving.add(request.request_id)
-            finally:
-                if session is not None:
-                    self.transfer.io.abort(session)
-            self.results.finished_recving.add(request.request_id)
+                logger.exception("Pool PD receive failed for %s", rid)
+                self.results.failed_recving.add(rid)
+            self.results.finished_recving.add(rid)
+
+    def _restore(self, request):
+        if request.load_error:
+            raise ValueError(request.load_error)
+        plans = self._plans(request, tail_only=False, writing=False)
+        session = self.read_io.begin(plans, writing=False)
+        try:
+            self.read_io.copy(session)
+            self.read_io.finish(session)
+        finally:
+            self.read_io.abort(session)
+        logger.info(
+            "Pool PD GET req=%s cache_tokens=%s objects=%d bytes=%d",
+            request.request_id,
+            request.cache_tokens,
+            len(plans),
+            sum(plan.size for plan in plans),
+        )
 
     def save_layer(self, name):
         self.transfer.save_layer(name, self.tails)
@@ -239,12 +260,32 @@ class PoolPDWorker:
         if errors:
             raise RuntimeError("PD tail lease cleanup failed") from errors[0]
 
-    def take_results(self):
+    def take_results(self, finished_req_ids=()):
+        # Core pins WAITING_FOR_REMOTE_KVS destinations on cancellation.
+        # A queued job can be cancelled immediately. An in-flight native
+        # copy must return before this rank acknowledges its destination.
+        for rid in finished_req_ids:
+            if rid in self.receives:
+                self.receives[rid].cancel()
+        for rid, future in list(self.receives.items()):
+            if not future.done():
+                continue
+            del self.receives[rid]
+            if not future.cancelled():
+                try:
+                    future.result()
+                except Exception:
+                    logger.exception("Pool PD receive failed for %s", rid)
+                    self.results.failed_recving.add(rid)
+            self.results.finished_recving.add(rid)
         result, self.results = self.results, KVConnectorTransferResults()
         return result
 
     def shutdown(self):
         try:
+            if self.receiver is not None:
+                self.receiver.shutdown(wait=True, cancel_futures=True)
+                self.receives.clear()
             self.abort()
             self._reap_handoffs(all_holds=True)
         finally:
