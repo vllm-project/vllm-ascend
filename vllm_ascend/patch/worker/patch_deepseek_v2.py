@@ -40,7 +40,7 @@ from vllm.v1.attention.backends.mla.index_group import SparseMLAIndexGroupBuilde
 
 from vllm_ascend.attention.context_parallel.common_cp import use_dcp_q_replicate
 from vllm_ascend.ops.linear import AscendDCPGroupColumnParallelLinear
-from vllm_ascend.utils import is_mtp_layer, should_reuse_topk, vllm_version_is
+from vllm_ascend.utils import is_mtp_layer, should_reuse_topk
 from vllm_ascend.worker.v2 import pp_transport
 from vllm_ascend.worker.v2.pp_transport import (
     PPTransportDataType,
@@ -335,9 +335,9 @@ DeepseekV2Model.__init__ = _patched_deepseek_v2_model_init
 
 
 # Reuse upstream slot bookkeeping; Ascend owns capture and TP gathering.
-# v0.34.0's DeepseekV2Model does not inherit EagleModelMixin yet, so the mixin
-# members have to be copied in place; the native inheritance only landed on main.
-if vllm_version_is("0.34.0"):
+# Choose the relay protocol by capability because the pinned main checkout
+# and the release can report the same vLLM version.
+if not hasattr(EagleModelMixin, "aux_hidden_state_slot_keys"):
     for _member in (
         "AUX_HIDDEN_STATE_KEY",
         "_aux_slot_base_cached",
