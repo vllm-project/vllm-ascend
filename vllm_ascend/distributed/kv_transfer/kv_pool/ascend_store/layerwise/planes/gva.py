@@ -47,24 +47,30 @@ PARTIAL_LEASE_RETRY_INTERVAL_S = 0.001
 
 @dataclass(slots=True)
 class _SaveCandidate:
+    """One request's candidate to write a Memcache KV page.
+
+    Full block-hash keys can share a writer across requests. Snapshot keys
+    belong to their request, including snapshots that use a regular block slot.
+    """
+
     key: str
     alloc_size: int
     group_id: int
-    block_idx: int | None
-    public: bool
+    block_index: int | None  # None selects the separately allocated partial tail.
+    shareable: bool
     gva: int = 0
 
 
-_SaveCandidates = dict[str, deque[_SaveCandidate]]
+_SaveCandidatesByKey = dict[str, deque[_SaveCandidate]]
 
 
 @dataclass(slots=True)
 class _SavePlan:
     request: ReqMeta
-    partial_gvas: list[int]
+    partial_tail_gvas_by_group: list[int]
     snapshots: dict[int, dict[int, str]] | None
-    block_ids: list[np.ndarray] = field(default_factory=list)
-    block_gvas: list[np.ndarray] = field(default_factory=list)
+    block_ids_by_group: list[np.ndarray] = field(default_factory=list)
+    block_gvas_by_group: list[np.ndarray] = field(default_factory=list)
     candidates: list[_SaveCandidate] = field(default_factory=list)
 
 
@@ -156,8 +162,8 @@ class GvaDataPlane(LayerwiseDataPlane):
             )
             if block_ids is None:
                 raise RuntimeError(f"Block IDs are not initialized for request {request.req_id}")
-            plan.block_ids.append(np.asarray(block_ids, dtype=np.int64))
-            plan.block_gvas.append(np.zeros(len(block_ids), dtype=np.int64))
+            plan.block_ids_by_group.append(np.asarray(block_ids, dtype=np.int64))
+            plan.block_gvas_by_group.append(np.zeros(len(block_ids), dtype=np.int64))
             save_owner = worker._is_layerwise_save_owner(group_id)
             if group_id not in worker.cacheable_group_ids or (not save_owner and not worker.layerwise_offload):
                 continue
@@ -197,8 +203,8 @@ class GvaDataPlane(LayerwiseDataPlane):
             for block_idx in range(save_start, save_end):
                 if group_mask is not None and block_idx < len(group_mask) and not group_mask[block_idx]:
                     continue
-                public = block_idx < num_hashes
-                if public:
+                shareable = block_idx < num_hashes
+                if shareable:
                     block_hash = group_hashes[block_idx]
                     hash_str = hash_strings.get(block_hash)
                     if hash_str is None:
@@ -215,7 +221,7 @@ class GvaDataPlane(LayerwiseDataPlane):
                         pages[block_idx] = key
                 # A block without a full hash may still use the regular block slot.
                 if save_owner:
-                    plan.candidates.append(_SaveCandidate(key, alloc_size, group_id, block_idx, public))
+                    plan.candidates.append(_SaveCandidate(key, alloc_size, group_id, block_idx, shareable))
 
             if worker.layerwise_offload and partial_index is not None and partial_index < len(block_ids):
                 partial_key = worker._make_layerwise_partial_key(
@@ -228,62 +234,64 @@ class GvaDataPlane(LayerwiseDataPlane):
         return plan
 
     def _allocate_save_gvas(self, plans: list[_SavePlan]) -> bool:
-        regular: _SaveCandidates = {}
-        partial: _SaveCandidates = {}
+        regular_block_candidates: _SaveCandidatesByKey = {}
+        partial_tail_candidates: _SaveCandidatesByKey = {}
         for plan in plans:
             for candidate in plan.candidates:
-                batches = partial if candidate.block_idx is None else regular
-                group = batches.get(candidate.key)
-                if group is None:
-                    batches[candidate.key] = deque([candidate])
-                elif candidate.public and group[0].public and group[0].alloc_size == candidate.alloc_size:
-                    group.append(candidate)
+                candidates_by_key = (
+                    partial_tail_candidates if candidate.block_index is None else regular_block_candidates
+                )
+                writers = candidates_by_key.get(candidate.key)
+                if writers is None:
+                    candidates_by_key[candidate.key] = deque([candidate])
+                elif candidate.shareable and writers[0].shareable and writers[0].alloc_size == candidate.alloc_size:
+                    writers.append(candidate)
                 else:
                     logger.error("Conflicting Memcache save candidates for key %s", candidate.key)
                     return False
-        if regular.keys() & partial.keys():
+        if regular_block_candidates.keys() & partial_tail_candidates.keys():
             logger.error("Memcache save key occurs in both the regular and partial batches")
             return False
 
-        return self._alloc_save_batches(regular, check_exists=True) and self._alloc_save_batches(
-            partial, check_exists=False
-        )
+        return self._allocate_save_candidates(
+            regular_block_candidates, check_exists=True
+        ) and self._allocate_save_candidates(partial_tail_candidates, check_exists=False)
 
-    def _alloc_save_batches(self, pending: _SaveCandidates, *, check_exists: bool) -> bool:
+    def _allocate_save_candidates(self, pending_candidates: _SaveCandidatesByKey, *, check_exists: bool) -> bool:
         worker = self._worker
-        while pending:
+        while pending_candidates:
             if worker._save_disabled.is_set():
                 return False
-            keys = list(pending)
+            candidate_keys = list(pending_candidates)
             if check_exists:
-                missing = worker._pool_keys_missing(keys)
-                keys = [key for key in keys if key in missing]
-            retry: _SaveCandidates = {}
-            for batch_keys in worker._layerwise_key_batches(keys):
+                missing_keys = worker._pool_keys_missing(candidate_keys)
+                candidate_keys = [key for key in candidate_keys if key in missing_keys]
+            retry_candidates: _SaveCandidatesByKey = {}
+            for batch_keys in worker._layerwise_key_batches(candidate_keys):
                 if worker._save_disabled.is_set():
                     return False
-                candidates = [pending[key][0] for key in batch_keys]
-                gvas = worker.m_store.batch_alloc(
-                    batch_keys, [candidate.alloc_size for candidate in candidates], LAYERWISE_READ_LEASE_TTL_MS
+                batch_candidates = [pending_candidates[key][0] for key in batch_keys]
+                allocated_gvas = worker.m_store.batch_alloc(
+                    batch_keys, [candidate.alloc_size for candidate in batch_candidates], LAYERWISE_READ_LEASE_TTL_MS
                 )
-                if gvas is None or len(gvas) != len(candidates):
-                    logger.error("Invalid Memcache batch_alloc result for %d save keys", len(candidates))
+                if allocated_gvas is None or len(allocated_gvas) != len(batch_candidates):
+                    logger.error("Invalid Memcache batch_alloc result for %d save keys", len(batch_candidates))
                     return False
-                failed = sum(gva <= 0 for gva in gvas)
+                failed = sum(gva <= 0 for gva in allocated_gvas)
                 if failed:
-                    logger.error("Memcache batch_alloc failed for %d of %d save keys", failed, len(candidates))
+                    logger.error("Memcache batch_alloc failed for %d of %d save keys", failed, len(batch_candidates))
                     if worker.layerwise_offload:
                         return False
-                for candidate, gva in zip(candidates, gvas, strict=True):
+                for candidate, gva in zip(batch_candidates, allocated_gvas, strict=True):
                     if 0 < gva < MEMCACHE_SSD_HIT_GVA:
                         candidate.gva = gva
                     elif gva <= 0:
-                        alternatives = pending[candidate.key]
-                        alternatives.popleft()
-                        if alternatives:
-                            retry[candidate.key] = alternatives
+                        remaining_writers = pending_candidates[candidate.key]
+                        remaining_writers.popleft()
+                        if remaining_writers:
+                            retry_candidates[candidate.key] = remaining_writers
                     # An SSD hit already represents a readable object.
-            pending = retry
+            pending_candidates = retry_candidates
         return True
 
     def _apply_save_plan(self, plan: _SavePlan) -> None:
@@ -294,24 +302,24 @@ class GvaDataPlane(LayerwiseDataPlane):
                 worker._snapshot_keys[request.req_id] = plan.snapshots
             else:
                 worker._snapshot_keys.pop(request.req_id, None)
-        if not plan.block_gvas:
+        if not plan.block_gvas_by_group:
             return
 
         save_keys = []
         for candidate in plan.candidates:
             if candidate.gva <= 0:
                 continue
-            if candidate.block_idx is None:
-                plan.partial_gvas[candidate.group_id] = candidate.gva
+            if candidate.block_index is None:
+                plan.partial_tail_gvas_by_group[candidate.group_id] = candidate.gva
             else:
-                plan.block_gvas[candidate.group_id][candidate.block_idx] = candidate.gva
+                plan.block_gvas_by_group[candidate.group_id][candidate.block_index] = candidate.gva
             save_keys.append(candidate.key)
 
         request.save_keys = save_keys
-        request.block_gvas_by_group_np = plan.block_gvas
-        request.block_ids_by_group_np = plan.block_ids
-        request.block_gvas_np = plan.block_gvas[0]
-        request.partial_save_gva_per_group = plan.partial_gvas
+        request.block_gvas_by_group_np = plan.block_gvas_by_group
+        request.block_ids_by_group_np = plan.block_ids_by_group
+        request.block_gvas_np = plan.block_gvas_by_group[0]
+        request.partial_save_gva_per_group = plan.partial_tail_gvas_by_group
         request.gva_block_offset = 0
 
     # --- load path -----------------------------------------------------------
