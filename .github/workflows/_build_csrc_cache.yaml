@@ -175,7 +175,7 @@ jobs:
       - name: Install system dependencies (openeuler)
         if: fromJSON(inputs.target).os == 'openeuler'
         run: |
-          yum install -y python3-pip net-tools numactl patch clang
+          yum install -y python3-pip net-tools gcc gcc-c++ make cmake numactl numactl-devel patch clang
           pip install uv
 
       # Stage manifests where both the job container and runner can read them.
