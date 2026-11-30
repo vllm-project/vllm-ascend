@@ -1,0 +1,8 @@
+pr: 23873
+entries:
+  - category: bugfix
+    text: >-
+      Fixed potentially incorrect continuations when Memcache layerwise KV
+      pooling uses TP1 with matching PCP and DCP sizes greater than one.
+      Upgrade all participating writers and readers together; existing prefixes
+      are initially cold because the corrected layout uses a new cache namespace.
