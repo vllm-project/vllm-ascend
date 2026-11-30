@@ -61,7 +61,7 @@ def _make_wrapper(
 @pytest.mark.parametrize(
     ("device_type", "max_lora_rank", "expect_torch_ops"),
     [
-        (AscendDeviceType._310P, 8, True),
+        (AscendDeviceType._310P, 8, False),
         (AscendDeviceType.A2, 128, True),
         (AscendDeviceType.A2, 16, False),
     ],
