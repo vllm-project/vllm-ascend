@@ -478,6 +478,35 @@ def _check_flashcomm_distributed_layout(rank, world_size, rendezvous):
         dist.destroy_process_group()
 
 
+def test_pp_35_37_matches_full_target_and_dspark_taps():
+    # A boundary tap exercises ownership even though the production taps skip 35.
+    taps = (2, 19, 35, 37, 55, 72)
+    hidden = torch.arange(12, dtype=torch.float64).reshape(3, 4) * 0.01
+    positions = torch.arange(len(hidden))
+
+    def model(start, end):
+        target = ml4.AscendMistralFlashCommModel.__new__(ml4.AscendMistralFlashCommModel)
+        torch.nn.Module.__init__(target)
+        target.layers = torch.nn.ModuleList(
+            _FlashCommLayer(False, 0, 1, False) if start <= i < end else ml4.PPMissingLayer() for i in range(72)
+        )
+        target.start_layer, target.end_layer = start, end
+        target.norm = _FlashCommNorm()
+        target.rotary_emb = None
+        target.aux_hidden_state_layers = taps
+        target._aux_upstream_total_cached = sum(i <= start for i in taps)
+        return target
+
+    full, full_taps = model(0, 72)(None, positions, inputs_embeds=hidden)
+    intermediate = model(0, 35)(None, positions, inputs_embeds=hidden)
+    assert set(intermediate.tensors) == {"hidden_states", "residual", *(f"aux_hidden_states_{i}" for i in range(3))}
+    split, split_taps = model(35, 72)(None, positions, intermediate_tensors=intermediate)
+    torch.testing.assert_close(split, full)
+    assert len(split_taps) == len(taps)
+    for actual, expected in zip(split_taps, full_taps):
+        torch.testing.assert_close(actual, expected)
+
+
 @pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="Requires CPU Gloo")
 def test_flashcomm_matches_full_layout_across_two_cpu_ranks(tmp_path):
     # Real collectives exercise single-token ambiguity, TP padding, dense/MoE
