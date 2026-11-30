@@ -135,9 +135,9 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         self._d2t_scatter_index = mapping
         if not bool(((mapping >= 0) & (mapping < cache.values.shape[-1])).all()):
             raise ValueError("DSpark vocab mapping must contain valid target ids")
-        # Check at initialization: ordered ids preserve the dense argmax's
-        # tie-break without mapped vector reductions in the sampling kernel.
-        if mapping.numel() > 0 and bool((mapping[1:] > mapping[:-1]).all()):
+        # Ordered ids preserve greedy ties. Starting at zero also preserves
+        # the sampler's all-masked fallback when remapping outside the kernel.
+        if mapping.numel() > 0 and bool((mapping[0] == 0) & (mapping[1:] > mapping[:-1]).all()):
             cache.values.fill_(float("-inf"))
             self._compact_draft_logits = torch.full(
                 (*cache.values.shape[:2], mapping.numel()),
@@ -158,7 +158,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             return super()._sample_logits(logits, idx_map, sample_pos, step, bias=bias)
         self._maybe_predict_acceptance(logits, idx_map, self._step_cols[step])
         # Preserve the dense path's cache-dtype rounding before sampling.
-        return categorical_sample(
+        sampled = categorical_sample(
             logits.to(self.draft_logits.values.dtype),
             idx_map,
             self.temperature,
@@ -170,8 +170,10 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             logits_cache_col=self._step_cols[step],
             use_fp64=self.use_fp64_gumbel,
             bias=bias,
-            vocab_mapping=self._d2t_scatter_index,
         )
+        scatter_index = self._d2t_scatter_index
+        assert scatter_index is not None
+        return torch.index_select(scatter_index, 0, sampled)
 
     def _export_compact_logits(self) -> None:
         compact_logits: torch.Tensor | None = getattr(self, "_compact_draft_logits", None)

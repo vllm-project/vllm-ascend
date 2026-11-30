@@ -24,7 +24,9 @@ from vllm_ascend.worker.v2.spec_decode.dspark.speculator import (
 _HIDDEN = 8
 
 
-@pytest.mark.parametrize("mapping", [[1, 3, 5, 7], [7], [], [5, 1, 7, 3], [5, 5, 7, 3], [-1, 1, 7, 3], [8, 1, 7, 3]])
+@pytest.mark.parametrize(
+    "mapping", [[0, 3, 5, 7], [0], [1, 3, 5, 7], [7], [], [0, 5, 3, 7], [0, 0, 5, 7], [-1, 1, 7, 3], [8, 1, 7, 3]]
+)
 def test_compact_cache_initializes_after_parent_cache(monkeypatch, mapping):
     spec = AscendDSparkSpeculator.__new__(AscendDSparkSpeculator)
     spec.device = torch.device("cpu")
@@ -42,7 +44,7 @@ def test_compact_cache_initializes_after_parent_cache(monkeypatch, mapping):
     spec._init_draft_logits(target)
     parent.assert_called_once_with(target)
     assert spec._d2t_scatter_index.dtype == torch.int64
-    if not mapping or any(a >= b for a, b in zip(mapping, mapping[1:])):
+    if not mapping or mapping[0] != 0 or any(a >= b for a, b in zip(mapping, mapping[1:])):
         assert spec._compact_draft_logits is None
         assert (cache.values == 0).all()
     else:
@@ -76,22 +78,22 @@ def test_compact_sampling_uses_public_wrapper_and_cache_precision(monkeypatch, d
     spec = AscendDSparkSpeculator.__new__(AscendDSparkSpeculator)
     spec.draft_logits = SimpleNamespace(values=torch.full((3, 2, 8), -torch.inf, dtype=dtype))
     spec._compact_draft_logits = torch.full((3, 2, 4), -torch.inf, dtype=dtype)
-    spec._d2t_scatter_index = torch.tensor([1, 3, 5, 7])
+    spec._d2t_scatter_index = torch.tensor([0, 3, 5, 7])
     spec.draft_watermarker = None
     spec.temperature, spec.seeds = torch.tensor([0.0, 0.7, 1.0]), torch.arange(3)
     spec._step_cols = torch.arange(2, dtype=torch.int32)
     spec.use_fp64_gumbel = False
     spec._maybe_predict_acceptance = MagicMock()
-    sampler = MagicMock(return_value=torch.tensor([1, 5]))
+    sampler = MagicMock(return_value=torch.tensor([0, 2]))
     monkeypatch.setattr(dspark_module, "categorical_sample", sampler)
     logits, idx, pos = torch.randn(2, 4), torch.tensor([2, 0]), torch.tensor([11, 21])
     bias = torch.ones_like(logits) if with_bias else None
-    assert spec._sample_logits(logits, idx, pos, 1, bias=bias) is sampler.return_value
+    torch.testing.assert_close(spec._sample_logits(logits, idx, pos, 1, bias=bias), torch.tensor([0, 5]))
     args, kwargs = sampler.call_args
     torch.testing.assert_close(args[0], logits.to(dtype), rtol=0, atol=0)
     torch.testing.assert_close(args[4], pos - 1)
     assert kwargs["logits_cache"] is spec._compact_draft_logits
-    assert kwargs["vocab_mapping"] is spec._d2t_scatter_index
+    assert "vocab_mapping" not in kwargs
     assert kwargs["bias"] is bias
     spec._maybe_predict_acceptance.assert_called_once_with(logits, idx, spec._step_cols[1])
 
