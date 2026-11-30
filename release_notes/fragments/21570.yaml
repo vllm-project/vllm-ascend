@@ -1,0 +1,23 @@
+pr: 21570
+entries:
+  - category: feature
+    text: >-
+      Added the `int8_qfa` KV cache dtype for GQA attention on Ascend A2/A3:
+      `--kv-cache-dtype int8_qfa` stores K/V together with the per-token K
+      dequantization scales in an INT8 packet-packed paged cache and runs
+      decode and prefill attention through the quant_flash_attn operator,
+      roughly doubling the KV cache capacity of a BF16 cache. Requires the
+      QFA quant_flash_attn operator package; V scales load from the
+      `fa_v.scale` checkpoint channel.
+    highlight: true
+    model: Qwen3.5
+    hardware: [A2, A3]
+  - category: performance
+    text: >-
+      On an A3 (910_93) server running a 27B-class Qwen3.5 hybrid model with
+      w8a8 weights, graph mode and MTP, the INT8 KV cache raised output
+      throughput from +4% to +23% as context length and concurrency grow
+      (16k input at concurrency 9 through 128k input with prefix caching at
+      concurrency 10, versus the same stack with a BF16 KV cache), reduced
+      TPOT by up to 19% at 128k, and roughly doubled the KV cache block
+      capacity.

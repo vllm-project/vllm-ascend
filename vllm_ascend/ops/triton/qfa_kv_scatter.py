@@ -41,11 +41,7 @@ def _scatter_kv_payload_kernel(
     lane_offs = tl.arange(0, 32)
     block = tl.load(block_ids + token * block_index_stride).to(tl.int64)
     pos = tl.load(pos_ids + token * pos_index_stride).to(tl.int64)
-    src_offs = (
-        (token * num_heads + head) * (num_frags * 32)
-        + frag_offs[:, None] * 32
-        + lane_offs[None, :]
-    )
+    src_offs = (token * num_heads + head) * (num_frags * 32) + frag_offs[:, None] * 32 + lane_offs[None, :]
     value = tl.load(source + src_offs)
     dst_offs = (
         block * block_stride
@@ -78,11 +74,7 @@ def _scatter_k_descale_kernel(
     block = tl.load(block_ids + token * block_index_stride).to(tl.int64)
     pos = tl.load(pos_ids + token * pos_index_stride).to(tl.int64)
     value = tl.load(source + token * num_heads + head_offs)
-    dst_offs = (
-        block * block_stride
-        + head_offs.to(tl.int64) * head_stride
-        + pos * pos_stride
-    )
+    dst_offs = block * block_stride + head_offs.to(tl.int64) * head_stride + pos * pos_stride
     tl.store(cache + dst_offs, value)
 
 
@@ -116,9 +108,7 @@ def scatter_kv_payload(
     num_elements = source.numel()
     expected_elements = num_tokens * num_heads * num_frags * 32
     if num_elements != expected_elements:
-        raise ValueError(
-            f"KV payload contains {num_elements} elements; expected {expected_elements}."
-        )
+        raise ValueError(f"KV payload contains {num_elements} elements; expected {expected_elements}.")
     _scatter_kv_payload_kernel[(num_tokens * num_heads,)](
         source,
         cache,
@@ -154,15 +144,10 @@ def scatter_k_descale(
         return
     num_heads = cache.shape[1]
     if not _is_pow2(num_heads):
-        raise ValueError(
-            f"scatter_k_descale requires a power-of-two head count (got {num_heads})."
-        )
+        raise ValueError(f"scatter_k_descale requires a power-of-two head count (got {num_heads}).")
     source = k_descale_tok.contiguous()
     if source.numel() != num_tokens * num_heads:
-        raise ValueError(
-            f"K descale contains {source.numel()} elements; "
-            f"expected {num_tokens * num_heads}."
-        )
+        raise ValueError(f"K descale contains {source.numel()} elements; expected {num_tokens * num_heads}.")
     _scatter_k_descale_kernel[(num_tokens,)](
         source,
         cache,
