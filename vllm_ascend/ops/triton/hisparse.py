@@ -106,6 +106,89 @@ def scatter_min_representatives(
     return representatives
 
 
+_STAGED_C8_BLOCK_ROWS = 128
+# Bound UB working sets. Larger block tables or K use the existing Torch path.
+_STAGED_C8_MAX_TABLE_COLUMNS = 4096
+_STAGED_C8_MAX_TOPK = 2048
+
+
+@triton.jit(do_not_specialize=["table_rows", "table_columns", "staged_pages"])
+def _map_staged_c8_indices_kernel(
+    logical_ptr,
+    table_ptr,
+    request_ptr,
+    physical_ptr,
+    table_rows,
+    table_columns,
+    staged_pages,
+    TOPK: tl.constexpr,
+    TOPK_TILE: tl.constexpr,
+    TABLE_TILE: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr,
+):
+    row = tl.program_id(0)
+    req = tl.load(request_ptr + row)
+    req = tl.where(req < 0, req + table_rows, req)
+    valid_req = (req >= 0) & (req < table_rows)
+    table_col = tl.arange(0, TABLE_TILE)
+    # Load the small lookup table contiguously once. Ascend's vector gather
+    # accepts FP32 payloads, so preserve the integer IDs via bitcast.
+    page_ids = tl.load(
+        table_ptr + req * table_columns + table_col, mask=valid_req & (table_col < table_columns), other=-1
+    )
+    col = tl.arange(0, TOPK_TILE)
+    logical = tl.load(logical_ptr + row * TOPK + col, mask=col < TOPK, other=-1)
+    page = logical // BLOCK_ROWS
+    lookup = tl.minimum(tl.maximum(page, 0), table_columns - 1)
+    staged = tl.gather(page_ids.to(tl.float32, bitcast=True), lookup, 0).to(tl.int32, bitcast=True)
+    valid = valid_req & (logical >= 0) & (page < table_columns) & (staged >= 0) & (staged < staged_pages)
+    physical = staged * BLOCK_ROWS + (logical & (BLOCK_ROWS - 1))
+    tl.store(physical_ptr + row * TOPK + col, tl.where(valid, physical, -1), mask=col < TOPK)
+
+
+def map_staged_c8_indices(
+    logical: torch.Tensor, table: torch.Tensor, requests: torch.Tensor, staged_pages: int
+) -> torch.Tensor | None:
+    """Translate logical Top-K using compact 128-row staging pages in one pass.
+
+    Keep duplicate and invalid positions unchanged. The attention caller still
+    compacts valid indices stably. Return None for unsupported tensor layouts.
+    """
+    if logical.ndim != 2 or table.ndim != 2 or requests.shape != (logical.shape[0],):
+        return None
+    rows, topk = logical.shape
+    table_rows, table_columns = table.shape
+    if (
+        logical.device.type != "npu"
+        or not (0 < topk <= _STAGED_C8_MAX_TOPK and 0 < table_columns <= _STAGED_C8_MAX_TABLE_COLUMNS)
+        or not (0 < staged_pages <= torch.iinfo(torch.int32).max // _STAGED_C8_BLOCK_ROWS)
+        or table_rows == 0
+        or any(
+            t.dtype != torch.int32 or t.device != logical.device or not t.is_contiguous()
+            for t in (logical, table, requests)
+        )
+    ):
+        return None
+    if rows == 0:
+        return logical
+    physical = torch.empty_like(logical)
+    _map_staged_c8_indices_kernel[(rows,)](
+        logical,
+        table,
+        requests,
+        physical,
+        table_rows,
+        table_columns,
+        staged_pages,
+        TOPK=topk,
+        TOPK_TILE=triton.next_power_of_2(topk),
+        TABLE_TILE=triton.next_power_of_2(table_columns),
+        BLOCK_ROWS=_STAGED_C8_BLOCK_ROWS,
+        multibuffer=False,
+    )
+    return physical
+
+
 @triton.jit
 def gather_rows_kernel(
     host_address,

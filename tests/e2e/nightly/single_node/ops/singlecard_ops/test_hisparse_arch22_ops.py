@@ -240,7 +240,8 @@ def test_fused_c8_overlap_host_misses_and_hot_replay(mapped_host_allocator, topk
 
 
 @pytest.mark.parametrize("stage_shared", [False, True])
-def test_resolver_emits_host_bitmap_and_clears_it_on_replay(stage_shared):
+@pytest.mark.parametrize("cpu_lru", [False, True], ids=["device", "cpu_lru"])
+def test_resolver_emits_host_bitmap_and_clears_it_on_replay(stage_shared, cpu_lru):
     if get_ascend_device_type() != AscendDeviceType.A3:
         pytest.skip("requires A3 fused C8 attention")
 
@@ -272,37 +273,28 @@ def test_resolver_emits_host_bitmap_and_clears_it_on_replay(stage_shared):
         swap_host, swap_device = torch.empty_like(logical), torch.empty_like(logical)
         swap_counts = torch.empty_like(request_ids)
 
+    inputs = (logical, table, request_ids, states, source, resident, valid_rows, tags, lru)
+    outputs = (physical, plan, errors, attention, None, swap_host, swap_device, swap_counts, None, stats)
+    geometry = (
+        (pages + 1) * block,
+        block,
+        block,
+        block,
+        0,
+        block,
+        rows * topk,
+        (32 + hot // block) * block,
+    )
+    if cpu_lru:
+        from vllm_ascend.hisparse.cache_ops import _CpuLruStaging
+
+        staging = _CpuLruStaging(logical.device, torch.ops._C_ascend)
+
     def resolve():
-        torch.ops._C_ascend.hisparse_resolve_residency(
-            logical,
-            table,
-            request_ids,
-            states,
-            source,
-            resident,
-            valid_rows,
-            tags,
-            lru,
-            physical,
-            plan,
-            errors,
-            attention,
-            None,
-            swap_host,
-            swap_device,
-            swap_counts,
-            None,
-            stats,
-            (pages + 1) * block,
-            block,
-            block,
-            block,
-            0,
-            block,
-            rows * topk,
-            (32 + hot // block) * block,
-            True,
-        )
+        if cpu_lru:
+            staging.resolve(inputs, outputs, geometry, emit_plan=True)
+        else:
+            torch.ops._C_ascend.hisparse_resolve_residency(*inputs, *outputs, *geometry, True)
 
     resolve()
     assert not errors[:, 0].any().item()

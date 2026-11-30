@@ -2,13 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """HiSparse NPU cache operations and fixed resolver workspaces.
 
-Decode planning and payload copies stay on the NPU, including during ACL graph
-replay. Workspaces are owned by the bound cache operations.
+Decode payload copies stay on the NPU, including during ACL graph replay.
+The optional CPU LRU planner stages metadata on the consumer stream.
 """
 
 from __future__ import annotations
 
 import math
+import os
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import torch
 from vllm.triton_utils import triton
@@ -33,6 +36,22 @@ _BATCH_INVALIDATE_MAX_WRITES = 64
 _BATCH_INVALIDATE_TILE = 2048
 # Eight int32 words keep each plan row and bitmap suffix 32-byte aligned.
 HOST_PLAN_BITMAP_PAD_WORDS = 8
+_CPU_LRU_THREAD_BUDGET = 16
+_DEVICE_RESOLVER_CAPTURE = ContextVar("hisparse_device_resolver_capture", default=False)
+
+
+@contextmanager
+def capture_with_device_resolver():
+    """Capture a resident Target graph with the device planner and ordinary SFA."""
+    token = _DEVICE_RESOLVER_CAPTURE.set(True)
+    try:
+        yield
+    finally:
+        _DEVICE_RESOLVER_CAPTURE.reset(token)
+
+
+def in_hisparse_resident_target_capture() -> bool:
+    return _DEVICE_RESOLVER_CAPTURE.get()
 
 
 def _load_resolver():
@@ -65,6 +84,70 @@ class ResolverWorkspace:
             max_rows * (self.max_topk + HOST_PLAN_BITMAP_PAD_WORDS), dtype=torch.int32, device=device
         )
         self.errors = torch.zeros((max_rows, 8), dtype=torch.int32, device=device)
+
+
+class _CpuLruStaging:
+    """Binding-owned DMA buffers addressed by the eager stream and captured graphs."""
+
+    @torch.inference_mode(False)
+    def __init__(self, device: torch.device, native) -> None:
+        if not hasattr(native, "hisparse_enqueue_resolve_residency_cpu"):
+            raise RuntimeError("Rebuild vLLM Ascend with the HiSparse CPU LRU planner.")
+        self.enqueue = native.hisparse_enqueue_resolve_residency_cpu
+        self.threads = min(_CPU_LRU_THREAD_BUDGET, len(os.sched_getaffinity(0)))
+        self.stats_delta = torch.empty((2,), dtype=torch.int64, device=device)
+        self.buffers: dict[tuple[int, torch.Size, torch.dtype], torch.Tensor] = {}
+
+    def resolve(self, inputs, outputs, geometry, emit_plan: bool) -> None:
+        if torch.autograd._profiler_enabled():
+            # Graph replay is traced through the captured copies and callback;
+            # this scope also attributes their submission during eager tracing.
+            with torch.profiler.record_function("HiSparseCpuLru::submit"):
+                self._submit(inputs, outputs, geometry, emit_plan)
+            return
+        self._submit(inputs, outputs, geometry, emit_plan)
+
+    @staticmethod
+    def publication_outputs(outputs, attention_capacity: int, emit_plan: bool):
+        raw_indices, resolved, errors, attention, *rest = outputs
+        if attention is not None and attention_capacity > 0:
+            # C8 consumes compact attention indices and the refill outputs.
+            # Raw indices remain required scratch for the CPU planner.
+            raw_indices = None
+        if not emit_plan:
+            # The separate Gather path consumes the compact swap outputs.
+            resolved = None
+        return (raw_indices, resolved, errors, attention, *rest)
+
+    def _submit(self, inputs, outputs, geometry, emit_plan: bool) -> None:
+        tensors = inputs + outputs
+        host = []
+        for index, tensor in enumerate(tensors):
+            if tensor is None:
+                host.append(None)
+                continue
+            key = (index, tensor.shape, tensor.dtype)
+            buffer = self.buffers.get(key)
+            if buffer is None:
+                with torch.inference_mode(False):
+                    buffer = torch.empty(tensor.shape, dtype=tensor.dtype, device="cpu", pin_memory=True)
+                self.buffers[key] = buffer
+            if index < len(inputs):
+                buffer.copy_(tensor, non_blocking=True)
+            host.append(buffer)
+        # The callback does CPU work only. The same stream orders it after
+        # the input copies and before publication to the graph's consumers.
+        self.enqueue(*host, *geometry, emit_plan, self.threads)
+        for device_tensor, host_tensor in zip(inputs[-2:], host[len(inputs) - 2 : len(inputs)], strict=True):
+            device_tensor.copy_(host_tensor, non_blocking=True)
+        published = self.publication_outputs(outputs, geometry[-1], emit_plan)
+        for device_tensor, host_tensor in zip(published[:-1], host[len(inputs) : -1], strict=True):
+            if device_tensor is not None:
+                device_tensor.copy_(host_tensor, non_blocking=True)
+        stats = published[-1]
+        if stats is not None:
+            self.stats_delta.copy_(host[-1], non_blocking=True)
+            stats.add_(self.stats_delta)
 
 
 def _cache_layout(host_cache: torch.Tensor, hot_cache: torch.Tensor) -> tuple[int, int, int, int]:
@@ -129,6 +212,7 @@ class HiSparseNPUOps:
         attention_capacity: int = 0,
         attention_block_stride: int | None = None,
         attention_lengths: tuple[torch.Tensor, torch.Tensor] | None = None,
+        cpu_lru: bool = False,
     ) -> None:
         self.host_mapping = host_mapping
         self.workspace = workspace
@@ -136,6 +220,20 @@ class HiSparseNPUOps:
         self.attention_block_stride = attention_block_stride
         self.attention_lengths = attention_lengths
         self.overlap_host_cache: torch.Tensor | None = None
+        self.cpu_lru = None
+        if cpu_lru:
+            assert workspace is not None
+            self.cpu_lru = _CpuLruStaging(workspace.first_refs.device, workspace.native)
+        self._use_cpu_lru = ContextVar("hisparse_use_cpu_lru", default=False)
+
+    @contextmanager
+    def cpu_lru_decode(self):
+        """Select the CPU planner during submission or capture of pure decode."""
+        token = self._use_cpu_lru.set(True)
+        try:
+            yield
+        finally:
+            self._use_cpu_lru.reset(token)
 
     def hisparse_resolve_residency(
         self,
@@ -270,7 +368,7 @@ class HiSparseNPUOps:
         rows, topk = arguments["global_indices"].shape
         plan = arguments["overlap_plan"]
         resolved = workspace.first_refs[: rows * topk].view(rows, topk) if plan is None else plan
-        workspace.native.hisparse_resolve_residency(
+        inputs = (
             arguments["global_indices"],
             arguments["hot_block_table"],
             arguments["request_ids"],
@@ -280,6 +378,8 @@ class HiSparseNPUOps:
             arguments["num_valid_rows"],
             arguments["device_global_indices"],
             arguments["lru_slots"],
+        )
+        outputs = (
             arguments["hot_indices"],
             resolved,
             workspace.errors[:rows],
@@ -290,6 +390,8 @@ class HiSparseNPUOps:
             arguments["swap_counts"],
             None,
             arguments["stats"],
+        )
+        geometry = (
             arguments["host_cache"].shape[0],
             arguments["hot_cache"].shape[1],
             arguments["source_block_size"],
@@ -298,6 +400,14 @@ class HiSparseNPUOps:
             arguments["attention_block_stride"] if self.attention_block_stride is None else self.attention_block_stride,
             arguments["max_union_rows"],
             self.attention_capacity,
+        )
+        if self.cpu_lru is not None and self._use_cpu_lru.get() and not in_hisparse_resident_target_capture():
+            self.cpu_lru.resolve(inputs, outputs, geometry, plan is not None)
+            return
+        workspace.native.hisparse_resolve_residency(
+            *inputs,
+            *outputs,
+            *geometry,
             **({"emit_overlap_plan": True} if plan is not None else {}),
         )
 
