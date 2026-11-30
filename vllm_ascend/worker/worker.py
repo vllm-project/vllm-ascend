@@ -1149,9 +1149,11 @@ class NPUWorker(GPUWorker):
         if get_ascend_config().enable_cpu_binding:
             engram_config = getattr(self.vllm_config, "engram_config", None)
             try:
+                # Resolve the bound runtime ordinal; local_rank may use a
+                # different logical mapping or worker-local visibility.
                 bind_cpus(
                     self.local_rank,
-                    npu_id=current_platform.device_id_to_physical_device_id(self.local_rank),
+                    npu_id=current_platform.visible_device_id_to_physical_device_id(self.device.index),
                     migrate_memory=not (engram_config is not None and engram_config.cpu_offload),
                 )
             except Exception as e:
