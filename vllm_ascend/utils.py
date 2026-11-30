@@ -1471,6 +1471,14 @@ def should_skip_allreduce_across_dp_group(vllm_config: VllmConfig, is_draft_mode
     if ascend_config.get_mc2_comm_alg() == "hierarchy" or is_mega_moe_supported():
         return False
 
+    parallel = vllm_config.parallel_config
+    if (
+        getattr(parallel, "embedding_tensor_parallel_size", 1) > 1
+        or getattr(parallel, "lmhead_tensor_parallel_size", 1) > 1
+    ):
+        # Upstream vocabulary layers exchange rows across DP, including dense drafts.
+        return False
+
     # For dense models, since we don't actually need dp communication, we simply skip it.
     # This usually happens when main model is moe while eagle draft model is dense.
     is_context_moe_model = is_drafter_moe_model(vllm_config) if is_draft_model else is_moe_model(vllm_config)

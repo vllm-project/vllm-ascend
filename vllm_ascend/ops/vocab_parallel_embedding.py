@@ -24,7 +24,7 @@ import torch
 import torch.distributed as dist
 from torch import nn
 from torch.nn.parameter import Parameter
-from vllm.config import get_current_vllm_config
+from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.distributed import divide
 from vllm.distributed.parallel_state import get_pcp_group, get_tp_group
 from vllm.forward_context import is_forward_context_available
@@ -208,7 +208,24 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
         prefix: str = "",
         *,
         disable_tp: bool = False,
+        is_token_embedding: bool = False,
     ):
+        config = get_current_vllm_config_or_none()
+        parallel = config.parallel_config if config is not None else None
+        if not isinstance(self, ParallelLMHead) and getattr(parallel, "embedding_tensor_parallel_size", 1) > 1:
+            super().__init__(
+                num_embeddings,
+                embedding_dim,
+                params_dtype,
+                org_num_embeddings,
+                padding_size,
+                quant_config,
+                prefix,
+                disable_tp=disable_tp,
+                is_token_embedding=is_token_embedding,
+            )
+            self.parallel_mode = VocabParallelMode.REPLICATED if disable_tp else VocabParallelMode.STANDARD
+            return
         nn.Module.__init__(self)
         self.disable_tp = disable_tp
         self.embedding_tp_capacity: int | None = None
@@ -332,6 +349,8 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
         return input_, ~vocab_mask
 
     def forward(self, input_):
+        if hasattr(self, "vocab_exchange_group"):
+            return super().forward(input_)
         if self.token_exchange_group is not None:
             return self._forward_with_token_exchange(input_)
         return self._forward_standard(input_)
@@ -466,6 +485,22 @@ class AscendParallelLMHead(ParallelLMHead):
         *,
         disable_tp: bool = False,
     ):
+        config = get_current_vllm_config_or_none()
+        parallel = config.parallel_config if config is not None else None
+        if getattr(parallel, "lmhead_tensor_parallel_size", 1) > 1:
+            super().__init__(
+                num_embeddings,
+                embedding_dim,
+                bias,
+                params_dtype,
+                org_num_embeddings,
+                padding_size,
+                quant_config,
+                prefix,
+                disable_tp=disable_tp,
+            )
+            self.parallel_mode = VocabParallelMode.REPLICATED if disable_tp else VocabParallelMode.STANDARD
+            return
         AscendVocabParallelEmbedding.__init__(
             self,
             num_embeddings,
@@ -596,6 +631,8 @@ class AscendLogitsProcessor(LogitsProcessor):
         embedding_bias: torch.Tensor | None = None,
         skip_gather: bool = False,
     ) -> torch.Tensor | None:
+        if getattr(lm_head, "vocab_exchange_group", None) is not None:
+            return super()._get_logits(hidden_states, lm_head, embedding_bias, skip_gather)
         # vLLM #50465 added skip_gather; when set, upstream returns the
         # untruncated apply_head result for spec-decode/top-k callers.
         if skip_gather:

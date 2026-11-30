@@ -161,8 +161,12 @@ def align_draft_weights(model, projection, vllm_config):
         prefix = ""
         # Rebuilt draft heads opt into fine-grained TP only; without it,
         # use standard TP even when the target enables PCP vocabulary sharding.
-        if name == "lm_head" and lmhead_tp_enable():
+        if name == "lm_head" and (
+            lmhead_tp_enable() or getattr(vllm_config.parallel_config, "lmhead_tensor_parallel_size", 1) > 1
+        ):
             prefix = "lm_head"
+        if name == "embed_tokens" and getattr(vllm_config.parallel_config, "embedding_tensor_parallel_size", 1) > 1:
+            prefix = "embed_tokens"
         with torch.device(weight.device):
             layer = layer_cls(
                 target_config.vocab_size,

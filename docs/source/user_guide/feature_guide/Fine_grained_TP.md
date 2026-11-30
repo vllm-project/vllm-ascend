@@ -2,6 +2,12 @@
 
 ## Feature Introduction
 
+With a vLLM build that exposes `--embedding-tensor-parallel-size` and
+`--lmhead-tensor-parallel-size`, those options select the shared vLLM
+implementation. The equivalent fields under `finegrained_tp_config` are
+accepted for compatibility. Use the same value if you supply both forms.
+Older vLLM builds use the Ascend implementation and configuration.
+
 Fine-Grained Tensor Parallelism (Fine-grained TP) extends standard tensor parallelism with **independent tensor-parallel sizes for different model components** — embedding, LM head, attention output projection (o_proj), MLP blocks, and QKV input projection (QKV IProj) — configured via the `finegrained_tp_config` parameter. Instead of a single global `tensor_parallel_size`, each component is sharded along the data-parallel (DP) axis with its own size, reducing per-device weight memory. The feature supports MoE models only.
 
 In the measured DeepSeek-R1-W8A8 deployment below, the four knobs together saved **9.72 GB per card** with a net TPOT improvement (see [Experimental Results](#experimental-results)). In decode-heavy workloads, where GEMMs are memory-bound, the smaller per-device weights also reduce the weight-read volume per step for the sharded GEMM modules (LM head, o_proj, and MLP).

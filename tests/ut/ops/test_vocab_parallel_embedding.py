@@ -694,6 +694,8 @@ class TestAscendLogitsProcessor(unittest.TestCase):
         self.mock_vllm_config = MagicMock()
         self.mock_vllm_config.compilation_config.custom_ops = ["all"]
         self.mock_vllm_config.model_config = None
+        self.mock_vllm_config.parallel_config.embedding_tensor_parallel_size = 1
+        self.mock_vllm_config.parallel_config.lmhead_tensor_parallel_size = 1
 
         from vllm.config.vllm import set_current_vllm_config
 
@@ -776,6 +778,7 @@ class TestAscendLogitsProcessor(unittest.TestCase):
         finegrained group would be wrong."""
         hidden_states = torch.randn(1, 4)
         replicated_head = MagicMock()
+        replicated_head.vocab_exchange_group = None
         replicated_head.tp_size = 1
         replicated_head.parallel_mode = VocabParallelMode.REPLICATED
         processor = AscendLogitsProcessor(vocab_size=self.vocab_size)
@@ -793,6 +796,7 @@ class TestAscendLogitsProcessor(unittest.TestCase):
         """A tp_size>1 lm_head keeps the lmhead_tp path (guard precision)."""
         hidden_states = torch.randn(1, 4)
         sharded_head = MagicMock()
+        sharded_head.vocab_exchange_group = None
         sharded_head.tp_size = 2
         sharded_head.parallel_mode = VocabParallelMode.FINE_GRAINED
         processor = AscendLogitsProcessor(vocab_size=self.vocab_size)
@@ -844,7 +848,7 @@ class TestAscendLogitsProcessor(unittest.TestCase):
 
     def test_get_logits_pcp_reconstructs_vocab_in_group_order(self):
         processor = AscendLogitsProcessor(vocab_size=7)
-        lm_head = MagicMock(parallel_mode=VocabParallelMode.PCP_X_TP)
+        lm_head = MagicMock(parallel_mode=VocabParallelMode.PCP_X_TP, vocab_exchange_group=None)
         events = []
 
         pcp_group = MagicMock(world_size=2)

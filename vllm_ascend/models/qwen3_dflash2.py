@@ -9,6 +9,7 @@ from vllm.config import CacheConfig, VllmConfig
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     UnquantizedEmbeddingMethod,
@@ -427,6 +428,9 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
         self.output_multiplier = float(draft_config.get("output_multiplier", 1.0))
         softcap = float(draft_config.get("final_logit_softcapping") or 0.0)
         self.final_logit_softcapping = softcap if softcap > 0 else None
+        self.candidate_logits_processor = LogitsProcessor(
+            self.config.vocab_size, scale=self.output_multiplier, soft_cap=self.final_logit_softcapping
+        )
         self.lmhead_tp_candidate_capacity = (
             vllm_config.scheduler_config.max_num_seqs * vllm_config.speculative_config.num_speculative_tokens
         )
@@ -451,6 +455,8 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
             raise ValueError("DFlash2 requires an unquantized target LM head for candidate TopK.")
 
         selector = self.model.candidate_selector
+        if getattr(self.lm_head, "vocab_exchange_group", None) is not None:
+            return self.candidate_logits_processor.get_top_k_tokens(self.lm_head, hidden_states, selector.top_k)
         num_rows = hidden_states.shape[0]
         hidden_states = _maybe_gather_lm_head_hidden_states(
             hidden_states, self.lm_head, self.lmhead_tp_candidate_capacity

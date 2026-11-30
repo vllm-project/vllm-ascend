@@ -23,6 +23,7 @@ import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from copy import copy
 from statistics import NormalDist
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
@@ -1987,6 +1988,34 @@ def _is_ascend_config_initialized(config: AscendConfig | None) -> bool:
     return hasattr(config, "ascend_compilation_config") and hasattr(config, "eplb_config")
 
 
+def _move_vocab_tp_to_upstream(ascend_config: AscendConfig, vllm_config: VllmConfig) -> None:
+    """Normalize legacy vocabulary settings on vLLM releases that own them."""
+    parallel = vllm_config.parallel_config
+    if not hasattr(parallel, "validate_vocab_parallel_sizes"):
+        return
+    fg = ascend_config.finegrained_tp_config
+    candidate = copy(parallel)
+    for name in ("embedding_tensor_parallel_size", "lmhead_tensor_parallel_size"):
+        legacy_size = max(1, getattr(fg, name))
+        upstream_size = getattr(parallel, name)
+        if legacy_size > 1 and upstream_size not in (1, legacy_size):
+            raise ValueError(f"Conflicting Ascend and vLLM values for {name}.")
+        size = max(legacy_size, upstream_size)
+        if (
+            size > 1
+            and parallel.prefill_context_parallel_size > 1
+            and ascend_config.enable_pcp_embedding_lmhead_weight_sharding
+        ):
+            raise ValueError("Cross-DP vocabulary sharding conflicts with Ascend PCP weight sharding.")
+        setattr(candidate, name, size)
+    candidate.validate_vocab_parallel_sizes()
+    for name in ("embedding_tensor_parallel_size", "lmhead_tensor_parallel_size"):
+        setattr(parallel, name, getattr(candidate, name))
+        # Older overrides consult only this field. The upstream runner and
+        # distributed state now own the collectives for this component.
+        setattr(fg, name, 1)
+
+
 def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
     additional_config = vllm_config.additional_config if vllm_config.additional_config is not None else {}
     # Upstream EngineArgs injects --gdn-prefill-backend / --kda-prefill-backend
@@ -2130,6 +2159,7 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
     new_config.quantized_all_reduce_config._validate_preconditions(vllm_config)
     new_config.rl_config.apply(new_config)
     new_config.finegrained_tp_config._validate_preconditions(vllm_config)
+    _move_vocab_tp_to_upstream(new_config, vllm_config)
     new_config.xlite_graph_config._validate_preconditions(vllm_config)
     if is_draft:
         return new_config
