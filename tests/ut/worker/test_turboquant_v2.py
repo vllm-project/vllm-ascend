@@ -163,7 +163,8 @@ def test_tq_v2_uses_one_backing_and_preserves_strided_pages(monkeypatch):
         KVCacheGroupSpec(layer_names=list(specs), kv_cache_spec=UniformTypeKVCacheSpecs.from_specs(specs)),
         KVCacheGroupSpec(layer_names=["swa"], kv_cache_spec=UniformTypeKVCacheSpecs.from_specs({"swa": swa})),
     ]
-    layers = {name: SimpleNamespace(get_attn_backend=lambda: AscendDSAC4Backend) for name in (*specs, "swa")}
+    layers = {name: SimpleNamespace(get_attn_backend=lambda: AscendDSAC4Backend) for name in specs}
+    layers["swa"] = SimpleNamespace(get_attn_backend=lambda: dsa_v1.AscendDSASWABackend)
     runtime = SimpleNamespace(
         additional_config={},
         cache_config=SimpleNamespace(num_gpu_blocks_override=None),

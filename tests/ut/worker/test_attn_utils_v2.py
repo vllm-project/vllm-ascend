@@ -986,8 +986,9 @@ def test_main_dsv4_materializes_real_planner_geometry_once(monkeypatch):
     large_name = "model.layers.1.self_attn.attn"
     aliased_large_name = "model.layers.2.self_attn.attn"
     mtp_name = "model.mtp.layers.0.self_attn.attn"
+    block_size = 128
     small_spec = AscendMLAAttentionSpec(
-        block_size=8,
+        block_size=block_size,
         num_kv_heads=1,
         head_size=4,
         dtype=torch.float16,
@@ -995,7 +996,7 @@ def test_main_dsv4_materializes_real_planner_geometry_once(monkeypatch):
         tokens_per_state=1,
     )
     large_spec = AscendMLAAttentionSpec(
-        block_size=8,
+        block_size=block_size,
         num_kv_heads=1,
         head_size=8,
         dtype=torch.float16,
@@ -1068,7 +1069,7 @@ def test_main_dsv4_materializes_real_planner_geometry_once(monkeypatch):
         kv_cache_config,
         device=torch.device("cpu"),
         layout=None,
-        kernel_block_sizes=[8, 8],
+        kernel_block_sizes=[block_size, block_size],
     )
 
     assert allocations == [backing_size]
