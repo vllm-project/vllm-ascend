@@ -153,8 +153,7 @@ def assert_hit_tokens_at_least(
         f"baseline {minimum}"
     )
     assert delta >= minimum, (
-        f"[{tag}] H2 failed: hit tokens Δ{delta:.0f} < baseline {minimum} "
-        f"(queries Δ{before.delta_queries(after):.0f})"
+        f"[{tag}] H2 failed: hit tokens Δ{delta:.0f} < baseline {minimum} (queries Δ{before.delta_queries(after):.0f})"
     )
     return delta
 
@@ -291,9 +290,7 @@ def run_pool_hit_sequence(
     assert not (min_hit_tokens is not None and expected_hit_tokens is not None), (
         "pass min_hit_tokens or expected_hit_tokens, not both"
     )
-    assert min_hit_tokens is None or lcm_block_size is not None, (
-        "min_hit_tokens requires lcm_block_size"
-    )
+    assert min_hit_tokens is None or lcm_block_size is not None, "min_hit_tokens requires lcm_block_size"
     if min_hit_tokens is not None:
         expected_hits = min_hit_tokens
     elif expected_hit_tokens is None:
@@ -328,9 +325,7 @@ def run_pool_hit_sequence(
         if lcm_block_size:
             # One prompt copy per DP rank, so hits scale with replicas.
             if min_hit_tokens is not None:
-                return assert_hit_tokens_at_least(
-                    before, after, minimum=min_hit_tokens * replicas, tag=round_full_tag
-                )
+                return assert_hit_tokens_at_least(before, after, minimum=min_hit_tokens * replicas, tag=round_full_tag)
             return assert_hit_tokens(before, after, expected=expected_hits * replicas, tag=round_full_tag)
         return assert_hit_ratio(
             before,
