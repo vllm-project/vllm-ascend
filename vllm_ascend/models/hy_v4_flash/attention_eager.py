@@ -99,7 +99,9 @@ class EagerAttentionMixin:
             lo = start + offset
             write_output(lo, lo + context.size(0), _head_bmm(context, wv))
 
-    def _attend_prefill_window_tail(self, query, cache, block_table, block_size, seq_len, loop_stop, stop, snapshot, wv):
+    def _attend_prefill_window_tail(
+        self, query, cache, block_table, block_size, seq_len, loop_stop, stop, snapshot, wv
+    ):
         context = attend_c8_window(
             query[loop_stop:stop],
             cache,
@@ -341,7 +343,15 @@ class EagerAttentionMixin:
             processed_until = start
             if batch_early_window:
                 self._write_early_prefill_windows(
-                    prefill_query, shared_kv, first_position, history_start, seq_len, start, query.dtype, wv, write_output
+                    prefill_query,
+                    shared_kv,
+                    first_position,
+                    history_start,
+                    seq_len,
+                    start,
+                    query.dtype,
+                    wv,
+                    write_output,
                 )
                 processed_until = loop_stop
             chunk = 1 if verify else QUERY_CHUNK

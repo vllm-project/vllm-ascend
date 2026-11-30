@@ -65,7 +65,6 @@ from .attention_ops import (
     is_decode_batch,
     native_mla_context,
     native_rms_norm,
-    reuse_prefill_metadata,
     uses_decode_fusions,
 )
 from .cache_config import PACKED_CACHE_FORMAT

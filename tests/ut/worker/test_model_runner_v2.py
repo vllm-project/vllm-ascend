@@ -39,6 +39,11 @@ from vllm_ascend.worker.v2.utils import C8KVBlockZeroer
 
 def _make_runner(*args, **kwargs):
     runner = NPUModelRunner.__new__(NPUModelRunner)
+    runner._use_hy4_prefill_fusions = False
+    runner._hy4_prefill_writes = None
+    runner._hy4_prefill_logit_offsets = None
+    runner._hy4_prefill_local_positions = None
+    runner._hy4_prefill_no_padding = None
     runner.ascend_config = SimpleNamespace(
         scheduler_config=SimpleNamespace(),
         sparse_kv_offload_config=SimpleNamespace(enabled=False),
