@@ -9,6 +9,9 @@ from inspect import signature
 from typing import Any
 
 import torch
+import vllm.envs as envs
+from vllm.config import CUDAGraphMode
+from vllm.forward_context import get_forward_context, is_forward_context_available
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.triton.msa.msa_m3_index_postprocess import index_decode_topk_fused
@@ -298,6 +301,7 @@ def _run_generic_block_sparse_attention(
     dequant_scale: torch.Tensor | None = None,
     gbsa_metadata_cache: dict[tuple[Any, ...], torch.Tensor] | None = None,
     indices_are_sorted: bool = False,
+    is_decode: bool = False,
 ) -> torch.Tensor:
     """Run MiniMax-M3 sparse attention through CANN Ops GBSA."""
     del dequant_scale
@@ -323,6 +327,45 @@ def _run_generic_block_sparse_attention(
         quant_kwargs = {"attention_out_dtype": torch.bfloat16}
     elif q.dtype != key.dtype or value.dtype != key.dtype:
         raise TypeError("MiniMax-M3 sparse attention requires Q, K, and V to have the same dtype")
+
+    if (
+        is_decode
+        and envs.VLLM_BATCH_INVARIANT
+        and key.dtype == torch.bfloat16
+        and softmax_precision == _GBSA_SOFTMAX_PRECISION
+        and block_size == _MSA_INDEX_BLOCK_SIZE
+        and max_query_len == 1
+        and q.shape[0] > 1
+        and q.shape[0] == seq_lens.numel()
+        and is_forward_context_available()
+        and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.NONE
+        and not torch.npu.is_current_stream_capturing()
+    ):
+        # Keep the eager BI decode reduction independent of other requests.
+        # Each row needs its own schedule; preserve every selected block.
+        return torch.cat(
+            [
+                _run_generic_block_sparse_attention(
+                    q[row : row + 1],
+                    key,
+                    value,
+                    topk_idx[:, row : row + 1].contiguous(),
+                    block_table[row : row + 1],
+                    select_num_idx[:, row : row + 1].contiguous(),
+                    cu_seqlens_q[row : row + 2] - cu_seqlens_q[row : row + 1],
+                    seq_lens[row : row + 1],
+                    num_kv_heads=num_kv_heads,
+                    sm_scale=sm_scale,
+                    block_size=block_size,
+                    max_query_len=1,
+                    gbsa_metadata_cache=None,
+                    indices_are_sorted=True,
+                    is_decode=True,
+                )
+                for row in range(q.shape[0])
+            ],
+            dim=0,
+        )
 
     block_shape = [1, block_size]
     from cann_ops_transformer.ops import generic_block_sparse_attention
@@ -865,5 +908,6 @@ def minimax_m3_sparse_attn_decode(
         dequant_scale=dequant_scale,
         gbsa_metadata_cache=gbsa_metadata_cache,
         indices_are_sorted=indices_are_sorted,
+        is_decode=True,
     )
     output.copy_(out)

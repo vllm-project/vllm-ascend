@@ -2540,6 +2540,160 @@ def test_sparse_attn_prefill_kv_gather_q_forwards_csr_metadata(
     assert torch.equal(output, torch.ones_like(output))
 
 
+@pytest.mark.parametrize("indices_are_sorted", [False, True])
+def test_gbsa_bf16_batch_invariant_decode_preserves_rows_and_selection(mock_gbsa_ops, monkeypatch, indices_are_sorted):
+    monkeypatch.setattr(msa_m3_npu_module.envs, "VLLM_BATCH_INVARIANT", True)
+    monkeypatch.setattr(msa_m3_npu_module, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(
+        msa_m3_npu_module, "get_forward_context", lambda: SimpleNamespace(cudagraph_runtime_mode=CUDAGraphMode.NONE)
+    )
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(
+        msa_m3_npu_module, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A3)
+    )
+    metadata_op, attention_op = mock_gbsa_ops
+    schedules = [torch.full((1024,), index, dtype=torch.int32) for index in range(6)]
+    metadata_op.side_effect = schedules
+    outputs = []
+
+    def attention(query, *args, **kwargs):
+        result = query + len(outputs) + 1
+        outputs.append(result)
+        return result, torch.empty(0)
+
+    attention_op.side_effect = attention
+    q = torch.arange(24, dtype=torch.bfloat16).reshape(3, 2, 4)
+    key = torch.zeros((16, 128, 2, 4), dtype=q.dtype)
+    value = torch.ones_like(key)
+    counts = torch.tensor([[12, 13, 16], [16, 12, 15]], dtype=torch.int32)
+    indices = torch.arange(16, dtype=torch.int32).repeat(2, 3, 1)
+    if not indices_are_sorted:
+        indices = indices.flip(-1)
+    expected_indices = indices if indices_are_sorted else msa_m3_npu_module._sort_valid_gbsa_prefix(indices, counts)
+    table = torch.arange(16, dtype=torch.int32).repeat(3, 1)
+    lengths = torch.tensor([2048, 2047, 2000], dtype=torch.int32)
+    prefix = torch.arange(4, dtype=torch.int64)
+    prepared = torch.zeros(1024, dtype=torch.int32)
+    cache = {("prepared",): prepared}
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("BI decode must not read device data on the host")
+
+    for _ in range(2):
+        with monkeypatch.context() as guard:
+            for name in ("cpu", "item", "tolist", "__bool__"):
+                guard.setattr(torch.Tensor, name, forbidden)
+            guard.setattr(torch.npu, "synchronize", forbidden)
+            actual = torch.empty_like(q)
+            minimax_m3_sparse_attn_decode_npu(
+                q,
+                (key, value),
+                indices,
+                table,
+                lengths,
+                2,
+                0.5,
+                actual,
+                1,
+                select_num_idx=counts,
+                cu_seqlens_q=prefix,
+                gbsa_metadata_cache=cache,
+                indices_are_sorted=indices_are_sorted,
+            )
+        torch.testing.assert_close(actual, torch.cat(outputs[-3:]), rtol=0, atol=0)
+
+    assert metadata_op.call_count == attention_op.call_count == 6
+    assert list(cache) == [("prepared",)] and cache[("prepared",)] is prepared
+    for index, (schedule_call, attention_call) in enumerate(
+        zip(metadata_op.call_args_list, attention_op.call_args_list)
+    ):
+        row = index % 3
+        args, kwargs = attention_call
+        assert args[1] is key and args[2] is value
+        assert args[3].shape == (2, 1, 16) and args[3].is_contiguous() and args[4].is_contiguous()
+        torch.testing.assert_close(args[0], q[row : row + 1], rtol=0, atol=0)
+        torch.testing.assert_close(args[3], expected_indices[:, row : row + 1], rtol=0, atol=0)
+        torch.testing.assert_close(args[4], counts[:, row : row + 1], rtol=0, atol=0)
+        torch.testing.assert_close(kwargs["block_table"], table[row : row + 1], rtol=0, atol=0)
+        torch.testing.assert_close(kwargs["seqused_kv"], lengths[row : row + 1], rtol=0, atol=0)
+        torch.testing.assert_close(kwargs["cu_seqlens_q"], torch.tensor([0, 1]), rtol=0, atol=0)
+        assert kwargs["metadata"] is schedules[index]
+        assert schedule_call.args[0] is args[3] and schedule_call.args[1] is args[4]
+        assert schedule_call.kwargs["softmax_precision"] == kwargs["softmax_precision"] == 0
+        assert kwargs["softmax_scale"] == 0.5 and args[5] == [1, 128]
+
+
+@pytest.mark.parametrize(
+    "case", ["bi0", "prefill", "b1", "fp8", "precision1", "no_context", "full", "piecewise", "capture", "multi_query"]
+)
+def test_gbsa_bf16_batch_invariant_decode_keeps_other_paths_batched(mock_gbsa_ops, monkeypatch, case):
+    monkeypatch.setattr(msa_m3_npu_module.envs, "VLLM_BATCH_INVARIANT", case != "bi0")
+    monkeypatch.setattr(msa_m3_npu_module, "is_forward_context_available", lambda: case != "no_context")
+    mode = {"full": CUDAGraphMode.FULL, "piecewise": CUDAGraphMode.PIECEWISE}.get(case, CUDAGraphMode.NONE)
+    monkeypatch.setattr(msa_m3_npu_module, "get_forward_context", lambda: SimpleNamespace(cudagraph_runtime_mode=mode))
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: case == "capture")
+    device = AscendDeviceType.A5 if case in ("fp8", "precision1") else AscendDeviceType.A3
+    monkeypatch.setattr(msa_m3_npu_module, "get_current_hardware_profile", lambda: get_hardware_profile(device))
+    requests, query_len = (1 if case == "b1" else 3), (2 if case == "multi_query" else 1)
+    q = torch.zeros((requests * query_len, 2, 4), dtype=torch.bfloat16)
+    dtype = torch.float8_e4m3fn if case == "fp8" else q.dtype
+    key = torch.zeros((16, 128, 2, 4), dtype=dtype)
+    counts = torch.full((2, q.shape[0]), 12, dtype=torch.int32)
+    metadata_op, attention_op = mock_gbsa_ops
+    attention_op.return_value = (q, torch.empty(0))
+    cache = {}
+    for _ in range(2):
+        result = msa_m3_npu_module._run_generic_block_sparse_attention(
+            q,
+            key,
+            key,
+            torch.zeros((2, q.shape[0], 16), dtype=torch.int32),
+            torch.zeros((requests, 16), dtype=torch.int32),
+            counts,
+            torch.arange(requests + 1, dtype=torch.int64) * query_len,
+            torch.full((requests,), 2048, dtype=torch.int32),
+            num_kv_heads=2,
+            sm_scale=0.5,
+            block_size=128,
+            max_query_len=query_len,
+            gbsa_metadata_cache=cache,
+            indices_are_sorted=True,
+            is_decode=case != "prefill",
+        )
+        assert result is q
+    assert metadata_op.call_count == 1 and attention_op.call_count == 2 and len(cache) == 1
+    assert all(call.args[0].shape[0] == q.shape[0] and call.args[1] is key for call in attention_op.call_args_list)
+
+
+@pytest.mark.parametrize("invalid", ["dtype", "stride"])
+def test_gbsa_bf16_batch_invariant_decode_rejects_invalid_presorted_indices(mock_gbsa_ops, monkeypatch, invalid):
+    monkeypatch.setattr(msa_m3_npu_module.envs, "VLLM_BATCH_INVARIANT", True)
+    indices = torch.zeros((2, 3, 32), dtype=torch.int32)[..., ::2]
+    if invalid == "dtype":
+        indices = indices.to(torch.int64).contiguous()
+    q = torch.zeros((3, 2, 4), dtype=torch.bfloat16)
+    key = torch.zeros((16, 128, 2, 4), dtype=q.dtype)
+    with pytest.raises(ValueError, match="Pre-sorted GBSA indices must be contiguous int32"):
+        msa_m3_npu_module._run_generic_block_sparse_attention(
+            q,
+            key,
+            key,
+            indices,
+            torch.zeros((3, 16), dtype=torch.int32),
+            torch.full((2, 3), 12, dtype=torch.int32),
+            torch.arange(4, dtype=torch.int64),
+            torch.full((3,), 2048, dtype=torch.int32),
+            num_kv_heads=2,
+            sm_scale=0.5,
+            block_size=128,
+            max_query_len=1,
+            indices_are_sorted=True,
+            is_decode=True,
+        )
+    for op in mock_gbsa_ops:
+        op.assert_not_called()
+
+
 @pytest.mark.parametrize("reuse_prefix", [False, True])
 @pytest.mark.parametrize("device_type", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])
 def test_sparse_attn_decode_npu_forwards_runtime_metadata(
