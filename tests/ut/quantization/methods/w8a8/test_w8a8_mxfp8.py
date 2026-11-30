@@ -981,6 +981,7 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
                     patch(
                         "vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.torch_npu.npu_swiglu_mx_quant",
                         return_value=(fallback_out, fallback_scale),
+                        create=True,
                     ) as mock_swiglu,
                     patch(
                         "vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.maybe_normalize_mxfp_scale_layout",
