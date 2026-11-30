@@ -116,19 +116,23 @@ def generic_block_sparse_attention(
     residual_block_mode: int = 0,
     is_consistent_topk: bool = False,
     attention_out_dtype: torch.dtype | None = None,
+    out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run GBSA using metadata generated for the same inputs and attributes."""
     from cann_ops_transformer.ops.attention.generic_block_sparse_attention import (
         generic_block_sparse_attention as cann_gbsa,
     )
 
-    return cann_gbsa(
+    op = cann_gbsa if out is None else torch.ops._C_ascend.npu_generic_block_sparse_attention_out
+    output_args = () if out is None else (out,)
+    result = op(
         q,
         k,
         v,
         sparse_block_idx,
         sparse_block_count,
         block_shape,
+        *output_args,
         metadata=metadata,
         attn_mask=attn_mask,
         q_dequant_scale=q_dequant_scale,
@@ -155,6 +159,7 @@ def generic_block_sparse_attention(
         is_consistent_topk=is_consistent_topk,
         attention_out_dtype=attention_out_dtype,
     )
+    return result if out is None else (out, result)
 
 
 __all__ = [
