@@ -1223,7 +1223,7 @@ class BaseKVPoolWorker(ABC):
             if index >= len(hashes):
                 continue
             group_hashes = draft_proofs[boundary]
-            if not isinstance(group_hashes, dict) or set(group_hashes) != draft_groups:
+            if set(group_hashes) != draft_groups:
                 continue
             if any(not isinstance(digest, bytes) or len(digest) != 32 for digest in group_hashes.values()):
                 continue

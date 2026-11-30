@@ -208,7 +208,6 @@ class TestLookupKeyServer(unittest.TestCase):
                         48,
                         [b"hash"],
                         [0, 1],
-                        accept_proof_keys=accept_proof_keys,
                         draft_proofs={32: {1: b"proof"}} if accept_proof_keys else None,
                     ),
                     result,

@@ -84,7 +84,6 @@ class LookupKeyClient:
         kv_cache_group_ids: list[int] | None = None,
         hbm_hit_tokens: int = 0,
         *,
-        accept_proof_keys: bool = False,
         draft_proofs: dict[int, dict[int, bytes]] | None = None,
     ) -> StoreLookupResult:
         """Return the recoverable prefix length and per-group tail-key boundaries."""
@@ -96,19 +95,14 @@ class LookupKeyClient:
         hash_frames = self.encoder.encode(hash_strs)
         kv_group_frames = self.encoder.encode(kv_cache_group_ids)
         all_frames = [
-            LOOKUP_WITH_PROOF_MSG if accept_proof_keys else LOOKUP_MSG,
+            LOOKUP_WITH_PROOF_MSG if draft_proofs else LOOKUP_MSG,
             token_len.to_bytes(_LOOKUP_INT_BYTES_LEN, byteorder="big"),
             *kv_group_frames,
             hbm_hit_tokens.to_bytes(_LOOKUP_INT_BYTES_LEN, byteorder="big"),
             *hash_frames,
         ]
-        if accept_proof_keys:
-            proof_frames = self.encoder.encode(draft_proofs or {})
-            if len(proof_frames) != 1:
-                raise ValueError("Invalid Store proof request frames")
-            all_frames.insert(4, proof_frames[0])
-        elif draft_proofs:
-            raise ValueError("Store proof keys require proof lookup negotiation")
+        if draft_proofs:
+            all_frames[4:4] = self.encoder.encode(draft_proofs)
         try:
             self.socket.send_multipart(all_frames, copy=False)
             resp = self.socket.recv_multipart()
@@ -117,10 +111,7 @@ class LookupKeyClient:
             self.close()
             return StoreLookupResult(0)
 
-        if accept_proof_keys:
-            if len(resp) == 1 and bytes(resp[0]) == RESP_ERR:
-                # An older local lookup server cannot negotiate proof keys.
-                return self.lookup(token_len, block_hashes, kv_cache_group_ids, hbm_hit_tokens=hbm_hit_tokens)
+        if draft_proofs:
             hit_length, boundaries, hashes = self.proof_decoder.decode(resp)
             return StoreLookupResult(
                 hit_length, boundaries, {group: BlockHash(digest) for group, digest in hashes.items()} or None
@@ -218,9 +209,6 @@ class LookupKeyServer:
                                 response = self.encoder.encode(
                                     (result.hit_length, result.tail_key_boundaries, result.tail_key_hashes or {})
                                 )
-                            elif result.tail_key_hashes:
-                                # A legacy loader cannot resolve proof-keyed pages.
-                                response = self.encoder.encode((0, ()))
                             else:
                                 response = self.encoder.encode((result.hit_length, result.tail_key_boundaries))
                         elif msg_type == RESET_MSG:

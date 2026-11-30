@@ -1054,9 +1054,9 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         # it does not add those lookahead inputs to num_computed_tokens.
         if not keys or request.num_computed_tokens < boundary:
             return
-        if {
+        if not meta.boundary_puts or {
             put.group_id
-            for put in meta.boundary_puts or ()
+            for put in meta.boundary_puts
             if put.num_tokens == boundary and put.group_id in coord.mamba_group_ids
         } != set(coord.mamba_group_ids):
             return
@@ -1069,8 +1069,6 @@ class KVPoolScheduler(BaseKVPoolScheduler):
             if page_index >= len(group_blocks) or group_blocks[page_index] == NULL_BLOCK_ID:
                 return
             puts.append(BoundaryPut(group, group_blocks[page_index], boundary))
-        if meta.boundary_puts is None:
-            meta.boundary_puts = []
         meta.boundary_puts.extend(puts)
         if meta.boundary_put_hashes is None:
             meta.boundary_put_hashes = {}
@@ -1116,7 +1114,7 @@ class KVPoolScheduler(BaseKVPoolScheduler):
             completed_token_len=request.num_computed_tokens,
             boundary_puts=mamba_puts,
         )
-        req_meta.boundary_puts = [*self._partial_tail_non_mamba_puts(req_meta), *req_meta.boundary_puts]
+        req_meta.boundary_puts = [*self._partial_tail_non_mamba_puts(req_meta), *mamba_puts]
         self._publish_proved_tail(request, req_meta, boundary_tokens)
         assert request.request_id not in self._finished_partial_tail_metas
         # This job has no normal save range. Pin only its exact boundary sources.
@@ -1147,14 +1145,14 @@ class KVPoolScheduler(BaseKVPoolScheduler):
             return None
         if self.client is None or self.client.closed:
             self.client = LookupKeyClient(self.vllm_config)
-        proof_args: dict[str, Any] = {}
+        proof_args = {}
         speculative = self.vllm_config.speculative_config
         if (
             not num_computed_tokens
+            and self.enable_partial_hash_hits
             and speculative is not None
             and speculative.disable_eagle_block_drop
             and speculative.disable_lookahead_block_hashes
-            and self.enable_partial_hash_hits
         ):
             draft_proofs = {
                 boundary: keys
@@ -1162,7 +1160,7 @@ class KVPoolScheduler(BaseKVPoolScheduler):
                 if (keys := self._draft_proof_keys(request, boundary))
             }
             if draft_proofs:
-                proof_args = {"accept_proof_keys": True, "draft_proofs": draft_proofs}
+                proof_args = {"draft_proofs": draft_proofs}
         return self.client.lookup(
             token_len,
             request.block_hashes,
