@@ -86,7 +86,7 @@ def projection():
     return SimpleNamespace(**ns)
 
 
-@pytest.mark.parametrize(("total", "active"), [(1, 1), (9, 7), (64, 17), (32, 32)])
+@pytest.mark.parametrize(("total", "active"), [(1, 1), (9, 7), (64, 17), (32, 32), (2048, 2048)])
 def test_sharing_matches_both_projections_and_saves_one_quantization(projection, total, active):
     torch.manual_seed(113)
     hidden = torch.randn(total, 8, dtype=torch.bfloat16)

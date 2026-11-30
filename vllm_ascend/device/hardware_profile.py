@@ -189,6 +189,10 @@ class HardwareCapability(Enum):
     QWEN4EXP_HC_GATE_MIX_ROW_BLOCK = auto()
     # Run the decomposed TextGR projections with prepacked BF16 NZ weights.
     QWEN4EXP_TEXTGR_DECOMPOSED_NZ = auto()
+    # Enable the A3-validated Qwen4Exp QSA hot-path bundle: shared projection,
+    # compact selection rows, and fused gate/cache stores. Other profiles keep
+    # the established QSA layout and operator sequence.
+    QWEN4EXP_A3_QSA_HOTPATH = auto()
     # Inspect PCIe topology to distinguish 310P Root-Complex and endpoint deployments.
     RC_DEVICE_DISCOVERY = auto()
     # Fused RMSNorm+cast is available for the A2/A3 (CANN 9.1) path.
@@ -423,6 +427,7 @@ _A3_CAPABILITIES = _STANDARD_CAPABILITIES | {
     HardwareCapability.MM_REDUCE_SCATTER_BF16,
     HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
     HardwareCapability.QWEN4EXP_TEXTGR_DECOMPOSED_NZ,
+    HardwareCapability.QWEN4EXP_A3_QSA_HOTPATH,
     HardwareCapability.RMS_NORM_CAST,
 }
 _DEFAULT_WORKER_CLS = "vllm_ascend.worker.worker.NPUWorker"

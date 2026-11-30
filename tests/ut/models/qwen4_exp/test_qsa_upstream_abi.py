@@ -189,8 +189,10 @@ def test_text_only_indexer_uses_fused_rope_without_mrope_sections(monkeypatch) -
         torch.testing.assert_close(call.kwargs["positions"], positions)
 
 
-@pytest.mark.parametrize("pcp", [False, True])
-def test_fused_prepare_upstream_abi_materializes_qkv_and_gate(monkeypatch, pcp) -> None:
+@pytest.mark.parametrize("pcp_mode", ["none", "restore", "row_map", "skip_topk"])
+def test_fused_prepare_upstream_abi_materializes_qkv_and_gate(monkeypatch, pcp_mode) -> None:
+    pcp = pcp_mode != "none"
+    monkeypatch.setattr(qsa, "use_a3_qsa_hotpath", lambda: pcp_mode in ("row_map", "skip_topk"))
     layer = qsa.AscendQwen4ExpQSAAttention.__new__(qsa.AscendQwen4ExpQSAAttention)
     torch.nn.Module.__init__(layer)
     layer.layer_name = "model.layers.0.self_attn.attn"
@@ -236,6 +238,7 @@ def test_fused_prepare_upstream_abi_materializes_qkv_and_gate(monkeypatch, pcp) 
     # Main's indexer returns (selection, prepared main outputs).
     indexer = Mock(return_value=(selected, None))
     indexer.output_width = 3
+    indexer.skip_topk = pcp_mode == "skip_topk"
     indexer.raw_key_cache = SimpleNamespace(prefix=side_prefix)
     layer.indexer = indexer
     layer.impl = Mock()
@@ -274,17 +277,68 @@ def test_fused_prepare_upstream_abi_materializes_qkv_and_gate(monkeypatch, pcp) 
     update_args = layer.impl.do_kv_cache_update.call_args.args
     expected_key = projected_k.view(2, 1, 4)
     expected_value = projected_v.view(2, 1, 4)
-    if pcp:
+    if pcp_mode in ("restore", "skip_topk"):
         order = [0, 2, 3, 1]
         expected_key = torch.cat((expected_key, expected_key + 100))[order]
         expected_value = torch.cat((expected_value, expected_value + 100))[order]
+    elif pcp_mode == "row_map":
+        expected_key = torch.cat((expected_key, expected_key + 100))
+        expected_value = torch.cat((expected_value, expected_value + 100))
     torch.testing.assert_close(update_args[1], expected_key)
     torch.testing.assert_close(update_args[2], expected_value)
     torch.testing.assert_close(update_args[4], main_metadata.slot_mapping)
+    update_kwargs = layer.impl.do_kv_cache_update.call_args.kwargs
+    if pcp_mode == "row_map":
+        torch.testing.assert_close(update_kwargs["source_row_map"], side_metadata.pcp_context.hidden_restore_idx)
+    else:
+        assert update_kwargs == {}
     assert layer.impl.forward_qsa.call_count + layer.impl.forward.call_count == 1
     forward_call = layer.impl.forward
     forward_args = forward_call.call_args.args
     torch.testing.assert_close(forward_args[1], projected_q.view(2, 2, 4))
+
+
+def test_pcp_row_map_keeps_full_graph_padding_slots_as_destinations(monkeypatch) -> None:
+    local_rows = torch.arange(3, dtype=torch.float32).view(3, 1, 1)
+    gathered_rows = torch.arange(6, dtype=torch.float32).view(6, 1, 1)
+    restore_idx = torch.tensor([0, 3, 4, 1, 0, 0], dtype=torch.int64)
+    context = SimpleNamespace(local_num_tokens=3, hidden_restore_idx=restore_idx)
+    monkeypatch.setattr(qsa, "get_pcp_group", lambda: object())
+    monkeypatch.setattr(qsa, "all_gather_async", lambda *_args, **_kwargs: (gathered_rows, None))
+
+    rows, source_row_map = qsa._gather_pcp_cache_rows_for_store(
+        local_rows,
+        context,
+        6,
+        allow_source_row_map=True,
+    )
+
+    assert rows is gathered_rows
+    assert source_row_map is restore_idx
+    assert source_row_map.shape == (6,)
+    torch.testing.assert_close(source_row_map[-2:], torch.zeros(2, dtype=torch.int64))
+
+    slots = torch.tensor([40, 41, 42, 43, -1, -1])
+    stores = Mock()
+    monkeypatch.setattr(qsa, "_store_qsa_cache_rows", stores)
+    key_cache, value_cache = object(), object()
+    qsa.AscendQSAImpl.do_kv_cache_update(
+        object(),
+        object(),
+        rows,
+        rows + 100,
+        (key_cache, value_cache),
+        slots,
+        source_row_map=source_row_map,
+    )
+
+    assert stores.call_count == 2
+    assert stores.call_args_list[0].args[0] is key_cache
+    assert stores.call_args_list[1].args[0] is value_cache
+    for call in stores.call_args_list:
+        torch.testing.assert_close(call.args[1], slots)
+        assert call.args[3] is source_row_map
+        torch.testing.assert_close(call.args[1][-2:], torch.tensor([-1, -1]))
 
 
 def test_fused_prepare_zeros_gate_without_runtime_metadata(monkeypatch) -> None:
@@ -313,10 +367,17 @@ def test_fused_prepare_zeros_gate_without_runtime_metadata(monkeypatch) -> None:
     assert not gate.any()
 
 
-def test_pcp_indexer_compresses_complete_groups_across_ranks(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("a3_hotpath", "skip_topk", "row_map_enabled"),
+    [(False, False, False), (True, False, True), (True, True, False)],
+)
+def test_pcp_indexer_compresses_complete_groups_across_ranks(
+    monkeypatch, a3_hotpath, skip_topk, row_map_enabled
+) -> None:
     indexer = qsa.AscendQSAIndexer.__new__(qsa.AscendQSAIndexer)
     torch.nn.Module.__init__(indexer)
     indexer.compress_ratio = 4
+    indexer.skip_topk = skip_topk
     indexer._fused_norm_rope_eligible = Mock(return_value=False)
     indexer._fused_compression_eligible = Mock(return_value=False)
     indexer.rotary_emb = SimpleNamespace(_match_cos_sin_cache_dtype=lambda _: torch.empty(1))
@@ -346,17 +407,91 @@ def test_pcp_indexer_compresses_complete_groups_across_ranks(monkeypatch) -> Non
     all_gather = Mock(return_value=(gathered, None))
     monkeypatch.setattr(qsa, "get_pcp_group", lambda: group)
     monkeypatch.setattr(qsa, "all_gather_async", all_gather)
-    monkeypatch.setattr(qsa, "qsa_compress_groups_with_ratio", compress)
+    monkeypatch.setattr(qsa, "use_a3_qsa_hotpath", lambda: a3_hotpath)
+    monkeypatch.setattr(qsa, "_compress_qsa_groups", compress)
     monkeypatch.setattr(qsa, "_store_qsa_cache_rows", store)
 
     indexer._update_and_compress(local_keys, torch.tensor([0, 3, 0]), raw, compressed)
 
     all_gather.assert_called_once_with(local_keys, group, async_op=False)
     compression_args = compress.call_args.args
-    torch.testing.assert_close(compression_args[0], global_keys)
+    compression_kwargs = compress.call_args.kwargs
+    if row_map_enabled:
+        torch.testing.assert_close(compression_args[0], gathered)
+        torch.testing.assert_close(compression_kwargs["source_row_map"], context.hidden_restore_idx[:4])
+        torch.testing.assert_close(compression_args[0].index_select(0, compression_kwargs["source_row_map"]), global_keys)
+    else:
+        torch.testing.assert_close(compression_args[0], global_keys)
+        assert compression_kwargs == {}
     torch.testing.assert_close(compression_args[6], raw_write.logical_positions)
     torch.testing.assert_close(compression_args[7], compressed_write.slot_mapping)
     torch.testing.assert_close(store.call_args_list[1].args[1], raw_write.slot_mapping)
+    if row_map_enabled:
+        torch.testing.assert_close(store.call_args_list[1].args[3], context.hidden_restore_idx[:4])
+    else:
+        assert len(store.call_args_list[1].args) == 3
+
+
+def test_pcp_indexer_row_map_keeps_raw_key_and_position_slots_logical(monkeypatch) -> None:
+    indexer = qsa.AscendQSAIndexer.__new__(qsa.AscendQSAIndexer)
+    torch.nn.Module.__init__(indexer)
+    indexer.compress_ratio = 4
+    indexer.skip_topk = False
+    indexer._fused_norm_rope_eligible = Mock(return_value=False)
+    indexer.rotary_emb = SimpleNamespace(_match_cos_sin_cache_dtype=lambda _: torch.empty(1))
+    raw_cache = torch.empty(1)
+    position_cache = torch.empty(1)
+    indexer.raw_key_cache = SimpleNamespace(key_cache=raw_cache, rope_position_cache=position_cache)
+    indexer.compressed_key_cache = SimpleNamespace(kv_cache=torch.empty(1))
+    indexer.normalize_compressed_keys = lambda keys, positions: keys
+    local_keys = torch.tensor([10, 13, 10]).view(3, 1, 1)
+    local_positions = torch.tensor([[0, 3, 0], [10, 13, 10], [20, 23, 20]])
+    gathered_keys = torch.tensor([10, 13, 10, 11, 12, 10]).view(6, 1, 1)
+    gathered_positions = torch.tensor(
+        [[0, 10, 20], [3, 13, 23], [0, 10, 20], [1, 11, 21], [2, 12, 22], [0, 10, 20]]
+    )
+    row_map = torch.tensor([0, 3, 4, 1, 0, 0], dtype=torch.int64)
+    context = SimpleNamespace(local_num_tokens=3, hidden_restore_idx=row_map)
+    raw_write = SimpleNamespace(
+        num_actual_tokens=6,
+        block_table=torch.tensor([[1]]),
+        token_to_req=torch.tensor([0, 0, 0, 0, 0, 0]),
+        query_start_loc=torch.tensor([0, 4]),
+        logical_positions=torch.arange(6),
+        slot_mapping=torch.tensor([40, 41, 42, 43, -1, -1]),
+    )
+    compressed_write = SimpleNamespace(slot_mapping=torch.tensor([-1, -1, -1, 80, -1, -1]))
+    raw = SimpleNamespace(pcp_context=context, write_metadata=raw_write)
+    compressed = SimpleNamespace(write_metadata=compressed_write)
+    gathers = iter((gathered_keys, gathered_positions))
+    monkeypatch.setattr(qsa, "get_pcp_group", lambda: object())
+    monkeypatch.setattr(qsa, "all_gather_async", lambda *_args, **_kwargs: (next(gathers), None))
+    monkeypatch.setattr(qsa, "use_a3_qsa_hotpath", lambda: True)
+    monkeypatch.setattr(
+        qsa.qsa_indexer,
+        "canonical_qsa_rope_positions",
+        lambda positions: positions.movedim(0, -1).unsqueeze(1),
+    )
+    compress = Mock(return_value=(torch.empty(1), torch.empty(1)))
+    monkeypatch.setattr(qsa, "_compress_qsa_groups", compress)
+    monkeypatch.setattr(qsa, "_store_qsa_cache_rows", Mock())
+    paired_store = Mock()
+    monkeypatch.setattr(qsa, "qsa_store_key_position_rows_fused", paired_store)
+
+    indexer._update_and_compress(local_keys, local_positions, raw, compressed)
+
+    compression_args = compress.call_args.args
+    torch.testing.assert_close(compression_args[0], gathered_keys)
+    torch.testing.assert_close(compression_args[1], gathered_positions.unsqueeze(1))
+    torch.testing.assert_close(compress.call_args.kwargs["source_row_map"], row_map)
+    store_args = paired_store.call_args.args
+    assert store_args[0] is raw_cache and store_args[1] is position_cache
+    torch.testing.assert_close(store_args[2], raw_write.slot_mapping)
+    torch.testing.assert_close(store_args[3], gathered_keys)
+    torch.testing.assert_close(store_args[4], gathered_positions.unsqueeze(1))
+    torch.testing.assert_close(store_args[5], row_map)
+    torch.testing.assert_close(store_args[2][-2:], torch.tensor([-1, -1]))
+    torch.testing.assert_close(compression_args[7][-2:], torch.tensor([-1, -1]))
 
 
 def test_pcp_indexer_replaces_registered_cache_owners() -> None:

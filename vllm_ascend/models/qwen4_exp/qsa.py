@@ -49,11 +49,15 @@ from vllm_ascend.attention.utils import (
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.triton.linearnorm import qsa_rmsnorm_mrope as _qsa_rmsnorm_mrope  # noqa: F401
+from vllm_ascend.ops.triton.qwen4_exp import gate as _qsa_gate  # noqa: F401
 from vllm_ascend.ops.triton.qwen4_exp.qsa import (
     qsa_compress_groups_with_ratio as qsa_compress_groups_with_ratio_fused,
 )
 from vllm_ascend.ops.triton.qwen4_exp.qsa import (
     qsa_store_cache_rows as qsa_store_cache_rows_fused,
+)
+from vllm_ascend.ops.triton.qwen4_exp.qsa import (
+    qsa_store_key_position_rows as qsa_store_key_position_rows_fused,
 )
 from vllm_ascend.ops.triton.qwen4_exp.qsa_compressed_cache import (
     try_qsa_compress_groups_norm_rope_store,
@@ -61,6 +65,7 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa_compressed_cache import (
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 
 from .attention_dispatch import build_qsa_request_plan, dispatch_qsa_attention
+from .capabilities import use_a3_qsa_hotpath
 from .gbsa import GBSA_PAGE_SIZE, qsa_gbsa_attention
 from .lightning_indexer import QSAIndexerMetadataProtocol, qsa_select_paged_tokens_lightning_v2
 from .qsa_projection_quant import (
@@ -104,16 +109,48 @@ QSAKVCache: TypeAlias = tuple[torch.Tensor, torch.Tensor]
 def _gather_pcp_cache_rows(
     rows: torch.Tensor, pcp_context: "AscendPCPAttentionContext", num_write_tokens: int
 ) -> torch.Tensor:
+    gathered, source_row_map = _gather_pcp_cache_rows_for_store(
+        rows,
+        pcp_context,
+        num_write_tokens,
+        allow_source_row_map=False,
+    )
+    assert source_row_map is None
+    return gathered
+
+
+def _gather_pcp_cache_rows_for_store(
+    rows: torch.Tensor,
+    pcp_context: "AscendPCPAttentionContext",
+    num_write_tokens: int,
+    *,
+    allow_source_row_map: bool,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Gather PCP rows, optionally deferring logical-order restoration."""
     if rows.shape[0] != pcp_context.local_num_tokens:
         raise ValueError("QSA PCP cache input must include the rank-local padding")
     gathered, _ = all_gather_async(rows.contiguous(), get_pcp_group(), async_op=False)
-    return gathered.index_select(0, pcp_context.hidden_restore_idx[:num_write_tokens])
+    restore_idx = pcp_context.hidden_restore_idx[:num_write_tokens]
+    source_row_map = None
+    if (
+        allow_source_row_map
+        and restore_idx.shape == (num_write_tokens,)
+        and restore_idx.dtype == torch.int64
+        and restore_idx.device == gathered.device
+        and restore_idx.is_contiguous()
+        and (not num_write_tokens or gathered.shape[0] > 0)
+    ):
+        source_row_map = restore_idx
+    if source_row_map is None:
+        return gathered.index_select(0, restore_idx), None
+    return gathered, source_row_map
 
 
 def _store_qsa_cache_rows(
     cache: torch.Tensor,
     slot_mapping: torch.Tensor,
     rows: torch.Tensor,
+    source_row_map: torch.Tensor | None = None,
 ) -> None:
     """Store rows with the fused kernel without compacting a strided cache."""
     if cache.shape[2] > 1:
@@ -121,7 +158,10 @@ def _store_qsa_cache_rows(
         cache = cache.view(cache.shape[0], cache.shape[1], 1, -1)
         rows = rows.flatten(1)
     flat_slots = slot_mapping.reshape(-1)
-    qsa_store_cache_rows_fused(cache, flat_slots, rows)
+    if source_row_map is None:
+        qsa_store_cache_rows_fused(cache, flat_slots, rows)
+    else:
+        qsa_store_cache_rows_fused(cache, flat_slots, rows, source_row_map)
 
 
 def _compress_qsa_groups(
@@ -135,9 +175,11 @@ def _compress_qsa_groups(
     compressed_slots: torch.Tensor,
     compress_ratio: int,
     rope_cache: torch.Tensor | None,
+    *,
+    source_row_map: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Pool completed groups with the fused QSA compression kernel."""
-    return qsa_compress_groups_with_ratio_fused(
+    args = (
         raw_keys,
         raw_positions,
         compressor_state_cache,
@@ -149,6 +191,9 @@ def _compress_qsa_groups(
         compress_ratio,
         rope_cache,
     )
+    if source_row_map is None:
+        return qsa_compress_groups_with_ratio_fused(*args)
+    return qsa_compress_groups_with_ratio_fused(*args, source_row_map=source_row_map)
 
 
 def _qsa_cache_is_bound(kv_cache: QSAKVCache) -> bool:
@@ -216,6 +261,13 @@ def apply_qsa_rope(
 
 class AscendQSAIndexer(upstream_indexer.QSAIndexer):
     """QSA indexer using NPU-compatible cache, RoPE and top-k operators."""
+
+    @property
+    def output_width(self) -> int:
+        """Return the hardware-supported selection-row width."""
+        if use_a3_qsa_hotpath():
+            return self.token_topk // self.compress_ratio + self.compress_ratio - 1
+        return self.token_topk + self.compress_ratio - 1
 
     if TYPE_CHECKING:
         raw_key_cache: QSARawKeyCache
@@ -356,6 +408,11 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         slot_mapping: torch.Tensor | None = None,
         gate_out: torch.Tensor | None = None,
         prepared_input: PreparedLinearInput | None = None,
+        main_key: torch.Tensor | None = None,
+        main_value: torch.Tensor | None = None,
+        main_key_cache: torch.Tensor | None = None,
+        main_value_cache: torch.Tensor | None = None,
+        main_slot_mapping: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
         """Run separate Ascend preparation with main's packed-input ABI."""
         del attn, qkv, slot_mapping, gate_out
@@ -398,7 +455,19 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             if out is None:
                 raise RuntimeError("QSA top-k reuse requires an output buffer")
             return out, None
-        return self._select(query[:num_tokens] if pcp_active else query, compressed_metadata, out), None
+        return (
+            self._select(
+                query[:num_tokens] if pcp_active else query,
+                compressed_metadata,
+                out,
+                main_key=main_key,
+                main_value=main_value,
+                main_key_cache=main_key_cache,
+                main_value_cache=main_value_cache,
+                main_slot_mapping=main_slot_mapping,
+            ),
+            None,
+        )
 
     def project_qk(
         self,
@@ -431,6 +500,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         compressed_metadata: QSAIndexerMetadataProtocol,
     ) -> None:
         pcp_context = getattr(raw_metadata, "pcp_context", None)
+        source_row_map = None
         if pcp_context is not None:
             if TYPE_CHECKING:
                 raw_metadata = cast(_PCPQSAIndexerMetadata, raw_metadata)
@@ -438,9 +508,24 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             raw_metadata = raw_metadata.write_metadata
             compressed_metadata = compressed_metadata.write_metadata
             num_write_tokens = raw_metadata.num_actual_tokens
-            token_k = _gather_pcp_cache_rows(token_k, pcp_context, num_write_tokens)
+            allow_source_row_map = use_a3_qsa_hotpath() and not self.skip_topk
+            token_k, source_row_map = _gather_pcp_cache_rows_for_store(
+                token_k,
+                pcp_context,
+                num_write_tokens,
+                allow_source_row_map=allow_source_row_map,
+            )
             if self.raw_key_cache.rope_position_cache is not None:
-                gathered_positions = _gather_pcp_cache_rows(positions.movedim(-1, 0), pcp_context, num_write_tokens)
+                gathered_positions, position_source_row_map = _gather_pcp_cache_rows_for_store(
+                    positions.movedim(-1, 0),
+                    pcp_context,
+                    num_write_tokens,
+                    allow_source_row_map=source_row_map is not None,
+                )
+                if source_row_map is not None and position_source_row_map is None:
+                    # Both raw tensors must use the same source-row layout.
+                    token_k = token_k.index_select(0, source_row_map)
+                    source_row_map = None
                 positions = gathered_positions.movedim(0, -1)
         num_tokens = raw_metadata.num_actual_tokens
         raw_key_cache = self.raw_key_cache.key_cache
@@ -448,10 +533,11 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         if rope_position_cache is None:
             position_rows = raw_metadata.logical_positions.view(-1, 1, 1).expand(-1, 1, 3)
         else:
-            position_rows = qsa_indexer.canonical_qsa_rope_positions(positions)[:num_tokens].to(
-                device=raw_key_cache.device
-            )
-        raw_rows = token_k[:num_tokens]
+            position_rows = qsa_indexer.canonical_qsa_rope_positions(positions)
+            if source_row_map is None:
+                position_rows = position_rows[:num_tokens]
+            position_rows = position_rows.to(device=raw_key_cache.device)
+        raw_rows = token_k if source_row_map is not None else token_k[:num_tokens]
         compressed_cache = self.compressed_key_cache.kv_cache
         compressed_slots = compressed_metadata.slot_mapping
         compression_args = (
@@ -467,6 +553,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             rope_position_cache,
         )
         fused = False
+        compression_kwargs = {} if source_row_map is None else {"source_row_map": source_row_map}
         if (
             self.compress_ratio == 4
             and self._fused_norm_rope_eligible(raw_rows, positions)
@@ -475,30 +562,68 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             norm = self.k_layernorm
             rotary_cache = self.rotary_emb._match_cos_sin_cache_dtype(raw_rows)  # noqa: SLF001
             fused = try_qsa_compress_groups_norm_rope_store(
-                *compression_args, norm.weight, rotary_cache, compressed_cache, norm.variance_epsilon
+                *compression_args,
+                norm.weight,
+                rotary_cache,
+                compressed_cache,
+                norm.variance_epsilon,
+                **compression_kwargs,
             )
         if not fused:
-            pooled, first_positions = _compress_qsa_groups(*compression_args)
+            pooled, first_positions = _compress_qsa_groups(*compression_args, **compression_kwargs)
             normalized = self.normalize_compressed_keys(pooled, first_positions)
             _store_qsa_cache_rows(compressed_cache, compressed_slots, normalized)
-        _store_qsa_cache_rows(raw_key_cache, raw_metadata.slot_mapping, raw_rows)
-        if rope_position_cache is not None:
-            _store_qsa_cache_rows(
+        if use_a3_qsa_hotpath() and rope_position_cache is not None:
+            raw_store_args = (
+                raw_key_cache,
                 rope_position_cache,
                 raw_metadata.slot_mapping,
+                raw_rows,
                 position_rows,
             )
+            if source_row_map is None:
+                qsa_store_key_position_rows_fused(*raw_store_args)
+            else:
+                qsa_store_key_position_rows_fused(*raw_store_args, source_row_map)
+        else:
+            raw_store_args = (raw_key_cache, raw_metadata.slot_mapping, raw_rows)
+            if source_row_map is None:
+                _store_qsa_cache_rows(*raw_store_args)
+            else:
+                _store_qsa_cache_rows(*raw_store_args, source_row_map)
+            if rope_position_cache is not None:
+                position_store_args = (rope_position_cache, raw_metadata.slot_mapping, position_rows)
+                if source_row_map is None:
+                    _store_qsa_cache_rows(*position_store_args)
+                else:
+                    _store_qsa_cache_rows(*position_store_args, source_row_map)
 
     def _select(
         self,
         query: torch.Tensor,
         metadata: QSAIndexerMetadataProtocol,
         out: torch.Tensor | None,
+        *,
+        main_key: torch.Tensor | None = None,
+        main_value: torch.Tensor | None = None,
+        main_key_cache: torch.Tensor | None = None,
+        main_value_cache: torch.Tensor | None = None,
+        main_slot_mapping: torch.Tensor | None = None,
     ) -> torch.Tensor:
         logger.info_once(
             "QSA is using native request-batched LightningIndexerV2 through the CANN Torch interface (page_size=%d).",
             self.compressed_key_cache.kv_cache.shape[1],
         )
+        main_store_args = (main_key, main_value, main_key_cache, main_value_cache, main_slot_mapping)
+        if not use_a3_qsa_hotpath() or any(arg is None for arg in main_store_args):
+            return qsa_select_paged_tokens_lightning_v2(
+                query,
+                self.compressed_key_cache.kv_cache,
+                metadata,
+                self.token_topk,
+                self.compress_ratio,
+                out,
+            )
         return qsa_select_paged_tokens_lightning_v2(
             query,
             self.compressed_key_cache.kv_cache,
@@ -506,6 +631,11 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             self.token_topk,
             self.compress_ratio,
             out,
+            main_key=main_key,
+            main_value=main_value,
+            main_key_cache=main_key_cache,
+            main_value_cache=main_value_cache,
+            main_slot_mapping=main_slot_mapping,
         )
 
 
@@ -541,11 +671,19 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         value: torch.Tensor,
         kv_cache: QSAKVCache,
         slot_mapping: torch.Tensor,
+        *,
+        source_row_map: torch.Tensor | None = None,
     ) -> None:
         del layer
         key_cache, value_cache = kv_cache
-        _store_qsa_cache_rows(key_cache, slot_mapping, key)
-        _store_qsa_cache_rows(value_cache, slot_mapping, value)
+        key_store_args = (key_cache, slot_mapping, key)
+        value_store_args = (value_cache, slot_mapping, value)
+        if source_row_map is None:
+            _store_qsa_cache_rows(*key_store_args)
+            _store_qsa_cache_rows(*value_store_args)
+        else:
+            _store_qsa_cache_rows(*key_store_args, source_row_map)
+            _store_qsa_cache_rows(*value_store_args, source_row_map)
 
     def forward(  # type: ignore[misc]
         self,
@@ -594,11 +732,11 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         if num_tokens == 0:
             return output
         selected_indices = layer.topk_indices_buffer[:num_tokens]
+        packed_width = layer.indexer.token_topk // layer.indexer.compress_ratio + layer.indexer.compress_ratio - 1
+        compact_indices = selected_indices[:, :packed_width]
         key_cache, value_cache = kv_cache
         key_cache = canonicalize_singleton_dim_strides(key_cache)
         value_cache = canonicalize_singleton_dim_strides(value_cache)
-        packed_width = layer.indexer.token_topk // layer.indexer.compress_ratio + layer.indexer.compress_ratio - 1
-        compact_indices = selected_indices[:, :packed_width]
         request_plan = getattr(attn_metadata, "qsa_request_plan", None)
         if request_plan is None:
             logger.info_once("QSA attention is using the CANN GBSA backend.")
@@ -937,10 +1075,18 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         # The raw/compressed cache owners were built by the same local constructor.
         self.indexer.configure_pcp_cache_backends(vllm_config)
 
+    def _num_actual_tokens(self) -> int:
+        metadata = get_forward_context().attn_metadata
+        if isinstance(metadata, list):
+            metadata = metadata[0]
+        if not isinstance(metadata, dict):
+            return 0
+        return cast(QSAIndexerMetadataProtocol, metadata[self.layer_name]).num_actual_tokens
+
     def forward(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
         if (
             not self.attn_output_gate
-            or hidden_states.shape[0] > 256
+            or (hidden_states.shape[0] > 256 and not use_a3_qsa_hotpath())
             or hidden_states.device.type != "npu"
             or not can_share_qsa_quant_input(hidden_states)
             or not can_reuse_qsa_dynamic_quant(self.qkv_proj, self.indexer.index_qk_proj)
@@ -955,12 +1101,122 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             torch.ops.vllm.ascend_qsa_shared_dynamic_quant(hidden_states, positions, output, gate, layer_name)
         else:
             _qsa_shared_dynamic_quant_with_output(hidden_states, positions, output, gate, layer_name)
-        gated = output.view(rows, -1) * torch.sigmoid(gate.view(rows, -1))
+        flat_output = output.view(rows, -1)
+        if use_a3_qsa_hotpath():
+            torch.ops.vllm.qwen4_exp_ascend_qsa_sigmoid_mul_(
+                flat_output,
+                gate.view(rows, -1),
+                self._num_actual_tokens(),
+            )
+            gated = flat_output
+        else:
+            gated = flat_output * torch.sigmoid(gate.view(rows, -1))
         result, _ = self.o_proj(gated)
         return result
 
+    def _main_fused_norm_rope_eligible(
+        self,
+        qkv: torch.Tensor,
+        positions: torch.Tensor,
+    ) -> bool:
+        section = getattr(self.rotary_emb, "mrope_section", None)
+        return bool(
+            use_a3_qsa_hotpath()
+            and self.attn_output_gate
+            and qkv.dtype == torch.bfloat16
+            and qkv.ndim == 2
+            and qkv.is_contiguous()
+            and qkv.shape[1] == 2 * self.q_size + 2 * self.kv_size
+            and self.num_heads > 0
+            and self.num_kv_heads > 0
+            and self.head_dim == 256
+            and getattr(self.rotary_emb, "rotary_dim", None) == 64
+            and getattr(self.rotary_emb, "is_neox_style", False)
+            and getattr(self.rotary_emb, "mrope_interleaved", False)
+            and section is not None
+            and list(section) == [11, 11, 10]
+            and positions.ndim in (1, 2)
+            and (positions.ndim == 1 or positions.shape[0] == 3)
+        )
+
+    def _project_qkv_gate(
+        self,
+        qkv: torch.Tensor,
+        positions: torch.Tensor,
+        gate_out: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        # MTP FULL graph reuses the temporary rotary-cache workspace, so keep
+        # the graph-safe decomposition for the draft layer.
+        if self.layer_name.startswith("mtp.") or not self._main_fused_norm_rope_eligible(qkv, positions):
+            result = super()._project_qkv_gate(qkv, positions)
+            if gate_out is None:
+                return result
+            q, k, v, projected_gate = result
+            if projected_gate is not None:
+                gate_out.copy_(projected_gate.view_as(gate_out))
+                projected_gate = gate_out.view(projected_gate.shape)
+            return q, k, v, projected_gate
+
+        cache = self.rotary_emb._match_cos_sin_cache_dtype(qkv)  # noqa: SLF001
+        op_kwargs = dict(
+            qkv=qkv,
+            q_weight=self.q_norm.weight,
+            k_weight=self.k_norm.weight,
+            num_q_heads=self.num_heads,
+            num_kv_heads=self.num_kv_heads,
+            head_size=self.head_dim,
+            eps=self.q_norm.variance_epsilon,
+            mrope_section=list(self.rotary_emb.mrope_section),
+            is_interleaved=self.rotary_emb.mrope_interleaved,
+            rope_dim=self.rotary_emb.rotary_dim,
+            weight_offset=1.0,
+        )
+        if gate_out is None:
+            return torch.ops.vllm.triton_split_qkv_rmsnorm_mrope(
+                **op_kwargs,
+                cos_sin=cache,
+                positions=positions,
+                has_gate=True,
+            )
+        flat_gate = gate_out.view(qkv.shape[0], -1)
+        q, k, v = torch.ops.vllm.triton_split_qkv_rmsnorm_mrope_with_gate_out(
+            **op_kwargs,
+            cos_sin=cache,
+            positions=positions,
+            gate_output=flat_gate,
+        )
+        return q, k, v, flat_gate
+
     def bind_kv_cache(self, kv_cache: QSAKVCache) -> None:
         self.kv_cache = kv_cache
+
+    @staticmethod
+    def _can_fuse_main_kv_store(
+        key: torch.Tensor,
+        value: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        slot_mapping: torch.Tensor,
+        num_tokens: int,
+        pcp_context: object | None,
+        skip_topk: bool,
+    ) -> bool:
+        """Check the LIv2 pack-and-store contract without reading device data."""
+        if not use_a3_qsa_hotpath() or pcp_context is not None or skip_topk:
+            return False
+        if key.ndim != 3 or value.shape != key.shape or key.shape[1] != 1:
+            return False
+        if min(key.shape[0], value.shape[0], slot_mapping.numel()) < num_tokens:
+            return False
+        if key_cache.ndim != 4 or value_cache.shape != key_cache.shape:
+            return False
+        if not all(key_cache.shape) or key_cache.shape[2] != 1 or key_cache.shape[3] != key.shape[2]:
+            return False
+        if not (key.dtype == value.dtype == key_cache.dtype == value_cache.dtype):
+            return False
+        if not (key.device == value.device == key_cache.device == value_cache.device == slot_mapping.device):
+            return False
+        return slot_mapping.dtype in (torch.int32, torch.int64)
 
     def _run_qsa(
         self,
@@ -998,40 +1254,70 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         # the inherited projection before its separate indexer preparation
         # and the existing cache/update transaction.
         if qkv is not None:
-            q, k, v, projected_gate = self._project_qkv_gate(qkv, positions)
+            if gate is None:
+                raise RuntimeError("Fused QSA preparation requires an output gate")
+            q, k, v, projected_gate = self._project_qkv_gate(qkv, positions, gate_out=gate)
             query = q.view(-1, self.num_heads, self.head_dim)
             key = k.view(-1, self.num_kv_heads, self.head_dim)
             value = v.view(-1, self.num_kv_heads, self.head_dim)
-            if gate is None or projected_gate is None:
+            if projected_gate is None:
                 raise RuntimeError("Fused QSA preparation requires an output gate")
-            gate.copy_(projected_gate.view_as(gate))
 
-        # Main's indexer returns (selection, prepared main outputs); Ascend
-        # fuses its own Q/K/V preparation, so the second element stays None.
+        if query is None or key is None or value is None:
+            raise RuntimeError("QSA preparation did not produce Q/K/V tensors")
+        pcp_context = getattr(side_metadata, "pcp_context", None)
+        main_key_cache, main_value_cache = self.kv_cache
+        can_fuse_main_store = self._can_fuse_main_kv_store(
+            key,
+            value,
+            main_key_cache,
+            main_value_cache,
+            main_metadata.slot_mapping,
+            num_tokens,
+            pcp_context,
+            self.indexer.skip_topk,
+        )
+        fused_key_cache = canonicalize_singleton_dim_strides(main_key_cache) if can_fuse_main_store else None
+        fused_value_cache = canonicalize_singleton_dim_strides(main_value_cache) if can_fuse_main_store else None
+
+        # Main's indexer returns (selection, prepared main outputs).  On the
+        # supported non-PCP layout, its LIv2 pack launch also stores main K/V.
         selected = self.indexer(
             hidden_states,
             positions,
             self.topk_indices_buffer[:num_tokens],
             attn=self,  # type: ignore[call-arg]
             prepared_input=prepared_input,
+            main_key=key if can_fuse_main_store else None,
+            main_value=value if can_fuse_main_store else None,
+            main_key_cache=fused_key_cache if can_fuse_main_store else None,
+            main_value_cache=fused_value_cache if can_fuse_main_store else None,
+            main_slot_mapping=main_metadata.slot_mapping if can_fuse_main_store else None,
         )[0]
         if selected.shape != (num_tokens, self.indexer.output_width):
             raise RuntimeError("QSA indexer returned an invalid selection shape")
-        if query is None or key is None or value is None:
-            raise RuntimeError("QSA preparation did not produce Q/K/V tensors")
-        pcp_context = getattr(side_metadata, "pcp_context", None)
         write_key, write_value = key, value
+        source_row_map = None
         if pcp_context is not None:
-            write_key, write_value = _gather_pcp_cache_rows(
-                torch.stack((key, value), dim=1), pcp_context, main_metadata.slot_mapping.shape[0]
-            ).unbind(dim=1)
-        self.impl.do_kv_cache_update(
-            self,
-            write_key,
-            write_value,
-            self.kv_cache,
-            main_metadata.slot_mapping,
-        )
+            gathered_main_kv, source_row_map = _gather_pcp_cache_rows_for_store(
+                torch.stack((key, value), dim=1),
+                pcp_context,
+                main_metadata.slot_mapping.shape[0],
+                allow_source_row_map=use_a3_qsa_hotpath() and not self.indexer.skip_topk,
+            )
+            write_key, write_value = gathered_main_kv.unbind(dim=1)
+        if not can_fuse_main_store:
+            cache_update_args = (
+                self,
+                write_key,
+                write_value,
+                self.kv_cache,
+                main_metadata.slot_mapping,
+            )
+            if source_row_map is None:
+                self.impl.do_kv_cache_update(*cache_update_args)
+            else:
+                self.impl.do_kv_cache_update(*cache_update_args, source_row_map=source_row_map)
         # `impl` is the class patched onto the upstream module, so its method
         # name and signature follow the tree's upstream ABI.
         impl: Any = self.impl
