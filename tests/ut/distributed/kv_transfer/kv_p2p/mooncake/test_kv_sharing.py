@@ -253,7 +253,7 @@ def pull_one_request(
     engine = CopyingTransferEngine()
     thread = make_consumer_thread(consumer, engine, mode)
     try:
-        with serve_producer_metadata(producer) as (sending, port):
+        with serve_producer_metadata(producer) as (sending, port), pytest.MonkeyPatch.context() as patcher:
             nonce = sending.add_delayed_request("request-p")
             if release_during_read:
                 read = engine.batch_transfer_sync_read
@@ -264,7 +264,7 @@ def pull_one_request(
                     sending._handle_finished_request("request-p", nonce)
                     return result
 
-                engine.batch_transfer_sync_read = read_and_release
+                patcher.setattr(engine, "batch_transfer_sync_read", read_and_release)
             request = ReqMeta(
                 local_block_ids=(CONSUMER_BLOCKS,),
                 local_num_prompt_tokens=PROMPT_TOKENS,
