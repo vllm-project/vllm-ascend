@@ -24,6 +24,7 @@ from vllm_ascend.distributed.weight_transfer.packed_tensor import (
     DEFAULT_PACKED_NUM_BUFFERS,
     packed_broadcast_consumer,
 )
+from vllm_ascend.distributed.weight_transfer.update_window import EngramWeightUpdateWindow
 
 
 @dataclass
@@ -102,7 +103,9 @@ class HCCLWeightTransferUpdateInfo(WeightTransferUpdateInfo):
             )
 
 
-class HCCLWeightTransferEngine(WeightTransferEngine[HCCLWeightTransferInitInfo, HCCLWeightTransferUpdateInfo]):
+class HCCLWeightTransferEngine(
+    EngramWeightUpdateWindow, WeightTransferEngine[HCCLWeightTransferInitInfo, HCCLWeightTransferUpdateInfo]
+):
     """
     Weight transfer engine using HCCL for communication between trainer and workers.
 

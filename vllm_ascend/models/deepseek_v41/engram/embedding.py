@@ -32,6 +32,8 @@ from vllm.model_executor.utils import set_weight_attrs
 # Upstream #56741 normalized the V4.1 model package name.
 from vllm.models.deepseek_v41.common.engram import ParallelEngramEmbedding
 
+from vllm_ascend.distributed.weight_transfer.update_window import engram_weight_update_active
+
 from .npu import (
     HostUvaBuffer,
     SharedUvaBuffer,
@@ -46,6 +48,35 @@ from .parallel import (
     get_engram_dp_group,
     get_engram_dp_size,
 )
+
+HOST_OFFLOAD_STORAGE_ATTR = "_host_offload_storage"
+
+_HOST_OFFLOAD_PARAMS = (
+    ("weight", "_codes_uva"),
+    ("weight_scale_inv", "_scales_uva"),
+)
+
+
+def register_host_offload_storage(module: nn.Module) -> None:
+    """Expose a host-offloaded table's storage to reload and weight updates.
+
+    ``cpu_offload`` aliases ``weight``/``weight_scale_inv`` onto registered host
+    memory. A layerwise reload moves the parameters to the meta device and would
+    materialize them again on the device - a full per-rank allocation for a table
+    this large. Attaching the host range here gives the reload the tensor to rebuild
+    the parameter on, so an update lands in the storage the lookup kernel reads.
+    """
+    for param_name, holder_attr in _HOST_OFFLOAD_PARAMS:
+        param = getattr(module, param_name, None)
+        holder = getattr(module, holder_attr, None)
+        if holder is None:
+            continue
+        if not isinstance(param, nn.Parameter):
+            raise TypeError(f"{type(module).__name__}.{param_name} must be a Parameter to carry {holder_attr}")
+        # Registered storage, not a registered buffer: a non-persistent buffer that
+        # aliases a parameter's storage is deliberately not captured for reloading,
+        # and the quantized scale parameter is a second alias of the codes range.
+        param.__dict__[HOST_OFFLOAD_STORAGE_ATTR] = holder.tensor
 
 
 class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
@@ -132,6 +163,8 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
                 / 1024**3,
             )
 
+        register_host_offload_storage(self)
+
     def _get_shard_info(self) -> tuple[int, int]:
         if self.dp_size == 1:
             return self.tp_size, get_tensor_model_parallel_rank()
@@ -154,13 +187,17 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         if self._shared_group is not None:
             # One physical copy of the mapped range, registered by each
             # rank in the sharing group.
-            self._codes_uva = SharedUvaBuffer(codes_shape, self.storage_dtype, device, self._shared_group)
+            self._codes_uva = SharedUvaBuffer(
+                codes_shape, self.storage_dtype, device, self._shared_group, "_codes_uva", self
+            )
             if quantized:
-                self._scales_uva = SharedUvaBuffer(scales_shape, self.scale_dtype, device, self._shared_group)
+                self._scales_uva = SharedUvaBuffer(
+                    scales_shape, self.scale_dtype, device, self._shared_group, "_scales_uva", self
+                )
             return self._codes_uva.tensor, self._scales_uva.tensor if self._scales_uva is not None else None
-        self._codes_uva = HostUvaBuffer(codes_shape, self.storage_dtype, device)
+        self._codes_uva = HostUvaBuffer(codes_shape, self.storage_dtype, device, "_codes_uva", self)
         if quantized:
-            self._scales_uva = HostUvaBuffer(scales_shape, self.scale_dtype, device)
+            self._scales_uva = HostUvaBuffer(scales_shape, self.scale_dtype, device, "_scales_uva", self)
             self._scales_uva.tensor.zero_()
         # Same reason as the device path: aclrtMallocHost hands back whatever
         # was in the pages, and the profiling forward looks up before the
@@ -189,6 +226,11 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
             buffer.close()
             setattr(self, name, None)
             param = getattr(self, alias)
+            # The released range is gone; drop the host storage the alias was
+            # rebuilt on so a later reload cannot materialize a parameter into
+            # unmapped host memory.
+            if isinstance(param, nn.Parameter):
+                param.__dict__.pop(HOST_OFFLOAD_STORAGE_ATTR, None)
             setattr(
                 self,
                 alias,
@@ -209,8 +251,65 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         self._checkpoint_key = key
 
     def _weight_loader(self, param, loaded_weight) -> None:
+        """Install the tensor a load hands us, or stream the bound shard.
+
+        A weight update (``start_weight_update`` .. ``finish_weight_update``) owns the
+        model: the payload is in ``loaded_weight`` and the checkpoint on disk is
+        stale, so the rows have to be installed from it. Startup keeps streaming from
+        the bound shard, because the loader there either receives a profiling dummy or
+        would have to materialize a multi-GiB table first.
+        """
+        if engram_weight_update_active() or self._host_storage_was_replaced(param):
+            self._copy_loaded_rows(param, loaded_weight)
+            return
         if param is self.weight:
             self.load_checkpoint(self._checkpoint_path, self._checkpoint_key)
+
+    def _host_storage_was_replaced(self, param) -> bool:
+        """Whether ``param`` no longer aliases the host range it was built on.
+
+        A layerwise reload rebuilds the parameters as fresh tensors, so this is true
+        exactly while an update installs them. It is only meaningful for
+        ``cpu_offload``; other parameters have no host range and keep streaming.
+        """
+        holder = self._codes_uva if param is self.weight else self._scales_uva
+        storage = getattr(holder, "tensor", None)
+        return storage is not None and param.data_ptr() != storage.data_ptr()
+
+    def _copy_loaded_rows(self, param, loaded_weight) -> None:
+        """Install this rank's head bucket from a weight update's tensor.
+
+        Every rank writes its own rows, including when the table is shared across DP
+        replicas: the replicas hold the same values for the same head shard, so the
+        copies are idempotent, and a rank that wrote nothing would be counted as not
+        loading the layer. That count drives vLLM's layerwise reload
+        (``get_numel_loaded``), and a rank that skips the copy never reaches the
+        layer's total, so it would not materialise the layer while its peers replay
+        the loader. A collective in a weight loader is unsafe for the same reason: the
+        loader runs once for counting and again on the materialised tensors.
+        """
+        # A torch build without the ue8m0 dtype (or a payload that never uses it)
+        # must not turn this into an AttributeError.
+        e8m0 = getattr(torch, "float8_e8m0fnu", None)
+        if e8m0 is not None and loaded_weight.dtype == e8m0:
+            # ue8m0 scales arrive in that dtype while the parameter stores bytes.
+            loaded_weight = loaded_weight.view(torch.uint8)
+        if loaded_weight.dtype != param.dtype:
+            raise ValueError(
+                f"Engram update payload is {loaded_weight.dtype} but the table stores {param.dtype}; "
+                "a checkpoint whose Engram rows are FP8/E8M0 needs the payload quantized to the "
+                "table's INT8/FP32 storage first (the startup path decodes and requantizes it), "
+                "or native MXFP8 storage so the bits can be copied."
+            )
+        part_rows = param.shape[0]
+        # The loader is bound with the attribute, but a parameter rebuilt outside
+        # `_bind_parameters` (a reload in a future engine) may not carry it.
+        vocab_start = getattr(param, "engram_vocab_start", None)
+        if vocab_start is None:
+            vocab_start = self.vocab_start_idx
+        shard = loaded_weight.narrow(0, vocab_start, part_rows)
+        assert shard.shape == param.shape, f"engram shard {tuple(shard.shape)} does not fit param {tuple(param.shape)}"
+        param.data.copy_(shard)
 
     def load_checkpoint(self, model_path, key, chunk_rows=65536):
         """Stream assigned rows, preserving BF16 in non-quantized models.

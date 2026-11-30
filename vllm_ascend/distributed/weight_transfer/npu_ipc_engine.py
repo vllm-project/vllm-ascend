@@ -29,6 +29,7 @@ from vllm_ascend.distributed.weight_transfer.packed_tensor import (
     packed_npu_ipc_consumer,
     packed_npu_ipc_producer,
 )
+from vllm_ascend.distributed.weight_transfer.update_window import EngramWeightUpdateWindow
 
 if TYPE_CHECKING:
     from vllm.distributed.weight_transfer.base import (
@@ -110,6 +111,7 @@ class NPUIPCWeightTransferUpdateInfo(IPCWeightTransferUpdateInfo):  # type: igno
 
 
 class NPUIPCWeightTransferEngine(  # type: ignore[no-redef]
+    EngramWeightUpdateWindow,
     WeightTransferEngine[NPUIPCWeightTransferInitInfo, NPUIPCWeightTransferUpdateInfo],
 ):
     """

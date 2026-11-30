@@ -1891,8 +1891,13 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
                     param.data.copy_(loaded_weight)
                 else:
                     # Handle attention sinks (distributed across ranks)
+                    # Route the write through the parameter's loader: a live weight
+                    # update runs inside vLLM's layerwise reload, which parks the
+                    # layer on the meta device and only replays loads made through
+                    # ``weight_loader``; a direct ``param.data.copy_`` is lost.
+                    weight_loader = getattr(param, "weight_loader", default_weight_loader)
                     narrow_weight = loaded_weight.narrow(0, head_start, heads_per_rank)
-                    param.data.copy_(narrow_weight)
+                    weight_loader(param, narrow_weight)
                 loaded_params.add(name)
                 continue
 
