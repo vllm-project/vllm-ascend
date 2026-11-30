@@ -226,7 +226,7 @@ def test_interleaved_expert_staging_and_full_retry():
             super().__init__()
             self.moe_config = SimpleNamespace(is_act_and_mul=True)
             self.quant_method = SimpleNamespace(_process_expert_weights=self.postprocess)
-            self.flushes = 0
+            self.flushes = []
             for name, rows in (("w13_weight", 4), ("w2_weight", 2)):
                 tensor = torch.zeros(2, rows, 2, dtype=torch.bfloat16)
                 param = torch.nn.Parameter(tensor, requires_grad=False)
@@ -251,7 +251,7 @@ def test_interleaved_expert_staging_and_full_retry():
             for name in names:
                 param = getattr(layer, name)
                 param._direct_reload_runtime.copy_(param.data.transpose(1, 2).contiguous())
-            self.flushes += 1
+            self.flushes.extend(names)
 
         def send(self, shard, expert, value):
             name = "w2_weight" if shard == "w2" else "w13_weight"
@@ -273,14 +273,21 @@ def test_interleaved_expert_staging_and_full_retry():
     assert a.send("w3", 1, 9)
     assert a.send("w3", 1, 8)
     assert b.send("w2", 0, 7)
+    assert a.send("w2", 0, 9)
+    assert a.send("w2", 1, 9)
+    assert a.flushes == ["w2_weight"] and a.stage.allocated == {"w13_weight"}
     with pytest.raises(RuntimeError, match="incomplete"):
         a.stage.finish()
     a.stage.begin()
     for expert in (1, 0):
-        for shard, value in (("w3", 3), ("w2", 2), ("w1", 1)):
+        for shard, value in (("w3", 3), ("w1", 1)):
             assert a.send(shard, expert, value)
-    assert a.flushes == 1 and not a.stage.allocated
-    assert b.flushes == 0 and b.stage.allocated == {"w2_weight"}
+    assert a.flushes == ["w2_weight", "w13_weight"] and not a.stage.allocated
+    assert a.w13_weight.data_ptr() == a.w13_weight._direct_reload_runtime.data_ptr()
+    for expert in (1, 0):
+        assert a.send("w2", expert, 2)
+    assert a.flushes == ["w2_weight", "w13_weight", "w2_weight"] and not a.stage.allocated
+    assert not b.flushes and b.stage.allocated == {"w2_weight"}
     a.stage.finish()
     assert torch.all(a.w13_weight[:, :, :2] == 1) and torch.all(a.w13_weight[:, :, 2:] == 3)
     assert torch.all(a.w2_weight == 2)

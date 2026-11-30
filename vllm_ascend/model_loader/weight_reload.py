@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
-"""Runtime allocation and checkpoint staging for unquantized BF16 experts."""
+"""Runtime allocation and checkpoint staging for unquantized experts."""
 
 from functools import wraps
 
@@ -19,7 +19,7 @@ _UPSTREAM_CHECKPOINT_VIEWS = vllm_direct._checkpoint_views
 
 def can_borrow_expert_storage(param, runtime):
     ckpt = getattr(param, "_ckpt", None)
-    if ckpt is None or runtime.device.type != "npu" or runtime.dtype != torch.bfloat16 or runtime.ndim != 3:
+    if ckpt is None or runtime.device.type != "npu" or runtime.ndim != 3:
         return False
     if not get_current_hardware_profile().supports(HardwareCapability.EXPERT_RELOAD_STORAGE_ALIAS):
         return False
@@ -116,7 +116,7 @@ class ExpertModuleStaging:
         if getattr(layer, "expert_substitution", None) is not None or not layer.moe_config.is_act_and_mul:
             return False
         return all(
-            hasattr(p, "_ckpt") and len(p._ckpt[1][0]) == 3 and p.dtype == torch.bfloat16 and p.weight_loader == loader
+            hasattr(p, "_ckpt") and len(p._ckpt[1][0]) == 3 and p.weight_loader == loader
             for p in (layer.w13_weight, layer.w2_weight)
         )
 
@@ -137,11 +137,6 @@ class ExpertModuleStaging:
             param._ascend_expert_stage = self
             param.weight_loader = self.wrap_loader(name, param.weight_loader)
 
-    def _restore_targets(self):
-        for name, target in self.targets.items():
-            getattr(self.layer, name).data = target
-        self.allocated.clear()
-
     def begin(self):
         # A fresh full update can repair an interrupted transfer or post-load.
         if self.writer is not None:
@@ -153,12 +148,14 @@ class ExpertModuleStaging:
             getattr(self.layer, name).data = target.new_empty(0)
         self.allocated.clear()
         self.writer = None
-        # Each local expert must receive each of its projections exactly once for
-        # completion accounting; resending a projection can overwrite its value.
+        # Track each parameter independently. A repeated projection can still
+        # overwrite its value while that parameter is being staged.
         self.missing = {
-            (name, shard): set(range(getattr(self.layer, name)._ckpt[1][0][0]))
+            name: {
+                shard: set(range(getattr(self.layer, name)._ckpt[1][0][0]))
+                for shard in (("w1", "w3") if name == "w13_weight" else ("w2",))
+            }
             for name in self.names
-            for shard in (("w1", "w3") if name == "w13_weight" else ("w2",))
         }
 
     def wrap_loader(self, name, loader):
@@ -169,7 +166,10 @@ class ExpertModuleStaging:
                 return False if return_success else None
             if not self.missing:
                 raise RuntimeError("expert checkpoint shard outside an active module reload")
-            if (name, shard_id) not in self.missing:
+            shards = self.missing.get(name)
+            if shards is None:
+                raise RuntimeError(f"{name}: expert checkpoint shard after parameter refill")
+            if shard_id not in shards:
                 raise ValueError(f"{name}: unexpected expert shard {shard_id}")
             if param.device.type == "npu":
                 writer = torch.npu.current_stream(param.device)
@@ -183,28 +183,19 @@ class ExpertModuleStaging:
                 param.data.record_stream(self.writer)
             ok = loader(param, loaded_weight, weight_name, shard_id, expert_id, return_success=True)
             if ok:
-                missing = self.missing[name, shard_id]
+                missing = shards[shard_id]
                 if loaded_weight.ndim == 3:
                     missing.clear()
                 else:
                     missing.discard(local_id)
-                if not any(self.missing.values()):
-                    self.flush()
+                if not any(shards.values()):
+                    self.layer.quant_method._process_expert_weights(self.layer, (name,))
+                    param.data = self.targets[name]
+                    self.allocated.remove(name)
+                    del self.missing[name]
             return ok if return_success else None
 
         return load
-
-    def flush(self):
-        if self.missing is None:
-            raise RuntimeError("expert staging is not active")
-        if self.writer is not None:
-            # Packed transfers may deliver the two parameters on different streams.
-            # Their allocations must survive all reads on the final writer stream.
-            for name in self.names:
-                getattr(self.layer, name).data.record_stream(self.writer)
-        self.layer.quant_method._process_expert_weights(self.layer, self.names)
-        self._restore_targets()
-        self.missing.clear()  # Mark completion only after a successful refill.
 
     def finish(self):
         if self.missing != {}:
