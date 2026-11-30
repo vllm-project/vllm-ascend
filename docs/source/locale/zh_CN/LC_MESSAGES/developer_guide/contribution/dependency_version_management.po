@@ -67,11 +67,11 @@ msgstr ""
 " | Ascend 镜像源（稳定版）<https://repo.huaweicloud.com/ascend/repos/pypi> |"
 
 msgid ""
-"| memfabric-hybrid / memcache-hybrid | 1.5.0.dev20261125 | "
+"| memfabric-hybrid / memcache-hybrid | 1.5.0.dev20261128 | "
 "`requirements.txt`<br>`pyproject.toml` `[build-system]` | Ascend mirror "
 "(nightly) <https://repo.huaweicloud.com/ascend/repos/pypi/nightly> |"
 msgstr ""
-"| memfabric-hybrid / memcache-hybrid | 1.5.0.dev20261125 | "
+"| memfabric-hybrid / memcache-hybrid | 1.5.0.dev20261128 | "
 "`requirements.txt`<br>`pyproject.toml` `[build-system]` | Ascend "
 "镜像源（nightly）<https://repo.huaweicloud.com/ascend/repos/pypi/nightly> |"
 
