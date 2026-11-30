@@ -80,11 +80,12 @@ def _build(
     tokens_per_block: int = 100,
     additional_config: dict | None = None,
     host_pool: int | None = None,
+    reported_tokens: int = -1,
 ):
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(max_model_len=max_model_len),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=16384, scheduler_reserve_full_isl=True),
-        cache_config=SimpleNamespace(kv_cache_size_tokens=-1),
+        cache_config=SimpleNamespace(kv_cache_size_tokens=reported_tokens),
         additional_config=additional_config if additional_config is not None else {},
     )
     groups = [
@@ -181,3 +182,52 @@ def test_apply_patch_is_idempotent():
     assert getattr(wrapped, "_ascend_kvcap", False) is True
     kvcap.apply_patch()
     assert kv_cache_utils.update_kv_cache_capacity is wrapped
+
+
+def test_mode_reads_object_style_additional_config():
+    # ``additional_config`` may be a parsed config object (AscendConfig or a
+    # SupportsHash payload) instead of a plain dict.
+    additional_config = SimpleNamespace(kv_capacity_check=SimpleNamespace(mode="error"))
+    vllm_config, kv_cache_config = _build(
+        40000, pool=1000, fixed_pages=700, tokens_per_block=100, additional_config=additional_config
+    )
+    assert kvcap._mode(vllm_config) == "error"
+    with pytest.raises(ValueError, match=r"\[KVCAP\] max_model_len=40000"):
+        kvcap._startup_check(vllm_config, kv_cache_config)
+
+
+def test_off_mode_keeps_reported_capacity(monkeypatch, logs):
+    vllm_config, kv_cache_config = _build(
+        40000,
+        pool=1000,
+        fixed_pages=700,
+        tokens_per_block=100,
+        additional_config={"kv_capacity_check": {"mode": "off"}},
+    )
+    monkeypatch.setattr(kvcap, "_original_get_kv_cache_capacity", lambda cfg, kv: (40000, 1.0))
+    assert kvcap._patched_get_kv_cache_capacity(vllm_config, kv_cache_config) == (40000, 1.0)
+    assert vllm_config.cache_config.kv_cache_size_tokens == -1
+    assert not any("[KVCAP]" in message for message in logs.messages())
+
+
+def test_get_kv_cache_capacity_stores_corrected_value(monkeypatch, logs):
+    vllm_config, kv_cache_config = _build(40000, pool=1000, fixed_pages=700, tokens_per_block=100)
+    monkeypatch.setattr(kvcap, "_original_get_kv_cache_capacity", lambda cfg, kv: (40000, 1.0))
+    assert kvcap._patched_get_kv_cache_capacity(vllm_config, kv_cache_config) == (30000, 1.0)
+    assert vllm_config.cache_config.kv_cache_size_tokens == 30000
+
+
+def test_startup_check_reuses_stored_capacity(monkeypatch, logs):
+    # The capacity was already corrected by the patched getter: the check must
+    # not run the binary search again.
+    vllm_config, kv_cache_config = _build(
+        40000, pool=1000, fixed_pages=700, tokens_per_block=100, reported_tokens=30000
+    )
+
+    def _no_search(*args, **kwargs):
+        raise AssertionError("longest_admissible_len must not run twice")
+
+    monkeypatch.setattr(kvcap, "longest_admissible_len", _no_search)
+    kvcap._startup_check(vllm_config, kv_cache_config)
+    warnings = logs.messages("warning")
+    assert any("[KVCAP]" in message and "30000" in message for message in warnings)

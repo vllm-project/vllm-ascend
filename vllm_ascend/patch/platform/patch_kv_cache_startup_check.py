@@ -42,12 +42,36 @@ def _cdiv(a: int, b: int) -> int:
     return -(-a // b)
 
 
+def _configured_check(vllm_config):
+    """The ``kv_capacity_check`` value, typed config first.
+
+    ``init_ascend_config`` turns the raw dict into ``AscendConfig``, and
+    ``additional_config`` may also be a ``SupportsHash`` object upstream, so the
+    value is read from the typed config when it is available and from either a
+    mapping or an attribute accessor otherwise.
+    """
+    try:
+        from vllm_ascend.ascend_config import get_ascend_config
+
+        configured = getattr(get_ascend_config(vllm_config), "kv_capacity_check", None)
+        if configured is not None:
+            return configured
+    except Exception:
+        # AscendConfig is not initialised (unit tests, non-Ascend path).
+        pass
+    additional_config = getattr(vllm_config, "additional_config", None)
+    if isinstance(additional_config, dict):
+        return additional_config.get("kv_capacity_check")
+    return getattr(additional_config, "kv_capacity_check", None)
+
+
 def _mode(vllm_config) -> str:
-    additional_config = getattr(vllm_config, "additional_config", None) or {}
-    raw = additional_config.get("kv_capacity_check") or {}
-    if not isinstance(raw, dict):
-        raw = {}
-    mode = str(raw.get("mode", _DEFAULT_MODE)).strip().lower()
+    configured = _configured_check(vllm_config)
+    if isinstance(configured, dict):
+        mode = configured.get("mode", _DEFAULT_MODE)
+    else:
+        mode = getattr(configured, "mode", _DEFAULT_MODE)
+    mode = str(mode).strip().lower()
     return mode if mode in _VALID_MODES else _DEFAULT_MODE
 
 
@@ -111,7 +135,12 @@ def _startup_check(vllm_config, kv_cache_config) -> None:
         max_model_len = int(vllm_config.model_config.max_model_len)
         pool = int(kv_cache_config.num_blocks)
         need_max, _ = _blocks_per_request(vllm_config, kv_cache_config, max_model_len)
-        longest = longest_admissible_len(vllm_config, kv_cache_config)
+        reported = int(getattr(vllm_config.cache_config, "kv_cache_size_tokens", -1) or -1)
+        if 0 < reported < max_model_len:
+            # ``_patched_get_kv_cache_capacity`` already found and stored it.
+            longest = reported
+        else:
+            longest = longest_admissible_len(vllm_config, kv_cache_config)
     except Exception:
         logger.exception("[KVCAP] startup capacity self-check failed; continuing")
         return
@@ -154,11 +183,16 @@ def _patched_update_kv_cache_capacity(vllm_config, kv_cache_config) -> None:
 
 def _patched_get_kv_cache_capacity(vllm_config, kv_cache_config):
     num_tokens, max_concurrency = _original_get_kv_cache_capacity(vllm_config, kv_cache_config)
+    if _mode(vllm_config) == "off":
+        return num_tokens, max_concurrency
     try:
         longest = longest_admissible_len(vllm_config, kv_cache_config)
     except Exception:
         return num_tokens, max_concurrency
     if longest and longest < vllm_config.model_config.max_model_len:
+        # Store it so ``_startup_check`` reuses the result instead of running
+        # the same binary search a second time during this startup.
+        vllm_config.cache_config.kv_cache_size_tokens = longest
         logger.info(
             "[KVCAP] KV capacity corrected: %d -> %d tokens (the derived value assumes no fixed reservation)",
             num_tokens,
@@ -189,6 +223,11 @@ def apply_patch() -> None:
         logger.info("[KVCAP] vllm.v1.engine.core not imported yet; capacity module patched only")
         return
     engine_core.update_kv_cache_capacity = _patched_update_kv_cache_capacity
+    # Newer vLLM releases bind ``get_kv_cache_capacity`` in this module as well;
+    # rebind it when present, and stay silent on releases that only import the
+    # wrapper (0.30 imports ``update_kv_cache_capacity`` alone).
+    if hasattr(engine_core, "get_kv_cache_capacity"):
+        engine_core.get_kv_cache_capacity = _patched_get_kv_cache_capacity
 
 
 apply_patch()
