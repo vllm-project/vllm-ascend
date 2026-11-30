@@ -411,8 +411,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             )
             # PP stages have distinct keys. Within a shared GVA region, the
             # DCP rank selects an aligned shard of the allocated region.
-            # Match _global_group_alloc_size: MLA with TP=1 also shares the
-            # region when DCP spans PCP, even though put_step is 1.
+            # Match _global_group_alloc_size: with TP=1 and DCP spanning
+            # PCP, ranks share the region even when put_step is 1.
             layer_byte_offset = 0
             gbl = self.group_block_len.get(group_id) or []
             if (
@@ -420,7 +420,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 and gbl
                 and group_num_layers > 0
                 and self.dcp_size > 1
-                and (self.put_step > 1 or (self.pcp_size > 1 and self.tp_size == 1 and self.use_mla))
+                and (self.put_step > 1 or (self.pcp_size > 1 and self.tp_size == 1))
             ):
                 shard_stride = group_page_size // self.dcp_size
                 layer_byte_offset = self.dcp_rank * shard_stride

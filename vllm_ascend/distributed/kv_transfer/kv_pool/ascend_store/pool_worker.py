@@ -621,9 +621,9 @@ class BaseKVPoolWorker(ABC):
         shard_bytes = sum(gbl)
         # The shared region covers every DCP shard's stage-local payload.
         # TP ranks grouped by KV head share a key. With TP=1 and DCP
-        # spanning PCP, MLA ranks also share the single head's GVA key.
+        # spanning PCP, different DCP ranks also share the same GVA key.
         # Align each shard start to a GVA hugepage for SDMA.
-        if self.dcp_size > 1 and (self.put_step > 1 or (self.pcp_size > 1 and self.tp_size == 1 and self.use_mla)):
+        if self.dcp_size > 1 and (self.put_step > 1 or (self.pcp_size > 1 and self.tp_size == 1)):
             gva_align = 2 * 1024 * 1024
             shard_stride = (shard_bytes + gva_align - 1) // gva_align * gva_align
             return shard_stride * self.dcp_size
