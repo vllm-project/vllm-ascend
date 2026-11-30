@@ -42,6 +42,8 @@ if TYPE_CHECKING:
 
 _KVPP_SUPPORTED_CONNECTORS = ("MooncakeConnectorV2", "MooncakePushConnector", "AscendStoreConnector")
 _MEGA_MOE_SUPPORTED = None
+# The coarse-select and refine kernels accept groups of at most this many queries.
+PIVOT_MAX_GROUP_SIZE = 16
 
 
 def is_mega_moe_supported() -> bool:
@@ -310,6 +312,16 @@ class EplbConfig:
 
 
 @config
+class PivotConfig:
+    """Configuration for opt-in PIVOT selection over the BF16 indexer cache."""
+
+    enabled: bool = False
+    mode: Literal["reuse", "refine"] = "refine"
+    enable_decode: bool = True
+    prefill_group_size: int = Field(default=0, ge=0, le=PIVOT_MAX_GROUP_SIZE)
+
+
+@config
 class RejectionSamplerConfig:
     """Configuration for Block Verify and Entropy Verify in Rejection Sampler.
 
@@ -564,6 +576,12 @@ class AscendConfig:
             "enable_sparse_sfa_c8": false,
             "enable_sparse_li_c8": false,
             "enable_sparse_li_c4": false,
+            "pivot_config": {
+                "enabled": false,
+                "mode": "refine",
+                "enable_decode": true,
+                "prefill_group_size": 0
+            },
             "ascend_compilation_config": {
                 "enable_npugraph_ex": true,
                 "enable_static_kernel": false,
@@ -734,6 +752,7 @@ class AscendConfig:
     ascend_fusion_config: AscendFusionConfig = dataclasses.field(default_factory=AscendFusionConfig)
     ascend_warmup_config: AscendWarmupConfig = dataclasses.field(default_factory=AscendWarmupConfig)
     eplb_config: EplbConfig = dataclasses.field(default_factory=EplbConfig)
+    pivot_config: PivotConfig = dataclasses.field(default_factory=PivotConfig)
     rejection_sampler_config: RejectionSamplerConfig = dataclasses.field(default_factory=RejectionSamplerConfig)
     rl_config: RlConfig = dataclasses.field(default_factory=RlConfig)
     quantized_all_reduce_config: QuantizedAllReduceConfig = dataclasses.field(default_factory=QuantizedAllReduceConfig)
@@ -806,6 +825,10 @@ class AscendConfig:
         from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 
         vc = vllm_config
+        if self.pivot_config.enabled and not get_current_hardware_profile().supports(
+            HardwareCapability.PIVOT_BF16_INDEXER
+        ):
+            raise ValueError("additional_config.pivot_config requires Ascend 910B or 910C.")
         validate_expert_offload_config(self.expert_offload_config, vc, self)
         if self.shared_engram is not None and self.shared_engram.backend in ("a2", "a5"):
             if getattr(vc, "shutdown_timeout", 0) <= 0:
