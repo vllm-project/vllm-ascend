@@ -82,6 +82,19 @@ def _estimate_ub_bytes(bm, bn, element_size, has_gate, has_bias, norm_before_gat
 
 
 def _select_block_m(bn, element_size, has_gate, has_bias, norm_before_gate, *, hoist):
+    """Choose the largest power-of-two BM within the calibrated UB budget.
+
+    Args:
+        bn: Column tile, rounded up from the per-group width to a power of two.
+        element_size: Activation storage bytes (2 or 4), not parameter precision.
+        has_gate: Whether a gate tensor is present.
+        has_bias: Whether a bias tensor is present.
+        norm_before_gate: True for normalization followed by gating.
+        hoist: Use the HOIST estimate and BM cap if true; otherwise use BASE.
+
+    Returns:
+        The largest fitting BM up to the selected cap, or None if even BM1 fails.
+    """
     bm = HOIST_BM_CAP if hoist else BASE_BM_CAP
     while bm >= 1:
         if (
