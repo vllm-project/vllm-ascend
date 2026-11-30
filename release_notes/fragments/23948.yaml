@@ -1,0 +1,7 @@
+pr: 23948
+entries:
+  - category: bugfix
+    text: >-
+      The layerwise PD example proxy resumes single tokenized completions after
+      decode-side recomputation. Retries dispatch the updated token IDs to
+      prefill and report usage for the original client request.
