@@ -11,10 +11,18 @@ pytest.importorskip("vllm")
 
 from vllm.config import KVTransferConfig  # noqa: E402
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole  # noqa: E402
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (  # noqa: E402
+    OffloadingConnectorScheduler,
+)
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks  # noqa: E402
+from vllm.v1.core.kv_cache_utils import KVCacheBlock  # noqa: E402
 
 from vllm_ascend.distributed.kv_transfer.ascend_multi_connector import (  # noqa: E402
     AscendMultiConnector,
     MultiConnector,
+)
+from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.offloading_connector import (  # noqa: E402
+    AscendOffloadingConnector,
 )
 
 
@@ -412,10 +420,7 @@ def test_kv_cache_events_combines_child_events_and_workers(num_event_sources):
 
 class _FakeBlocks:
     def __init__(self) -> None:
-        self.empty = object()
-
-    def new_empty(self):
-        return self.empty
+        self.new_empty = MagicMock(side_effect=AssertionError("new_empty should not be called"))
 
 
 def _make_connector(*, requires_full_blocks: bool = False):
@@ -425,7 +430,7 @@ def _make_connector(*, requires_full_blocks: bool = False):
     )
 
 
-def test_update_state_after_alloc_forwards_full_blocks_to_observer():
+def test_update_state_after_alloc_forwards_real_blocks_to_all_connectors():
     chosen = _make_connector()
     full_blocks_observer = _make_connector(requires_full_blocks=True)
     unrelated = _make_connector()
@@ -443,13 +448,15 @@ def test_update_state_after_alloc_forwards_full_blocks_to_observer():
         blocks,
         16,
     )
-    unrelated.update_state_after_alloc.assert_called_once_with(request, blocks.empty, 0)
+    unrelated.update_state_after_alloc.assert_called_once_with(request, blocks, 0)
+    blocks.new_empty.assert_not_called()
 
 
 def test_update_state_after_alloc_forwards_observer_without_chosen_connector():
     full_blocks_observer = _make_connector(requires_full_blocks=True)
+    unrelated = _make_connector()
     connector = AscendMultiConnector.__new__(AscendMultiConnector)
-    connector._connectors = [full_blocks_observer]
+    connector._connectors = [full_blocks_observer, unrelated]
     connector._requests_to_connector = {}
     connector._requires_full_dspark_prompt = True
     request = SimpleNamespace(request_id="req-0")
@@ -462,6 +469,32 @@ def test_update_state_after_alloc_forwards_observer_without_chosen_connector():
         blocks,
         0,
     )
+    unrelated.update_state_after_alloc.assert_called_once_with(request, blocks, 0)
+    blocks.new_empty.assert_not_called()
+
+
+def test_update_state_after_alloc_tracks_offloading_blocks_when_sibling_chosen():
+    chosen = _make_connector()
+    offloading_scheduler = OffloadingConnectorScheduler.__new__(OffloadingConnectorScheduler)
+    offloading_scheduler._current_batch_allocated_block_ids = set()
+    offloading_connector = AscendOffloadingConnector.__new__(AscendOffloadingConnector)
+    offloading_connector.connector_scheduler = offloading_scheduler
+
+    connector = AscendMultiConnector.__new__(AscendMultiConnector)
+    connector._connectors = [chosen, offloading_connector]
+    connector._requests_to_connector = {"req-0": 0}
+    request = SimpleNamespace(request_id="req-0")
+    blocks = KVCacheBlocks(
+        blocks=(
+            [KVCacheBlock(block_id=0), KVCacheBlock(block_id=7), KVCacheBlock(block_id=8)],
+            [KVCacheBlock(block_id=12)],
+        )
+    )
+
+    connector.update_state_after_alloc(request, blocks, num_external_tokens=16)
+
+    chosen.update_state_after_alloc.assert_called_once_with(request, blocks, 16)
+    assert offloading_scheduler._current_batch_allocated_block_ids == {7, 8, 12}
 
 
 def test_layerwise_reuse_completion_is_wired_and_provider_hooks_run_first():
