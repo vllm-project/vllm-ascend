@@ -151,8 +151,8 @@ class AscendKVBlockZeroer310(KVBlockZeroer):
 
         # Compatibility fallback when tests populate _kv_tensors directly without init_meta().
         if len(self._kv_meta) != len(self._kv_tensors):
-            ranges = _coalesce_block_ranges(block_ids, self._logical_page_ratio)
-            for start, end in ranges:
+            fallback_ranges = _coalesce_block_ranges(block_ids, self._logical_page_ratio)
+            for start, end in fallback_ranges:
                 for kv in self._kv_tensors:
                     kv[start:end].zero_()
             return
