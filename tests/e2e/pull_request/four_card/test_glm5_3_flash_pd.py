@@ -33,6 +33,7 @@ def serving_env():
         "VLLM_USE_V2_MODEL_RUNNER": "1",
         "VLLM_SERVER_DEV_MODE": "1",
         "VLLM_LOGGING_LEVEL": "INFO",
+        "TEST_MF_TRANSPORT_FULL_MESH": "1",
         "HCCL_OP_EXPANSION_MODE": "AIV",
         "HCCL_BUFFSIZE": "400",
         "VLLM_HOST_IP": host_ip,
@@ -50,6 +51,7 @@ def serving_env():
         "ASCEND_GLOBAL_RESOURCE_CONFIG",
         "MC_ASCEND_GLOBAL_RESOURCE_CONFIG",
         "HCCL_INTRA_ROCE_ENABLE",
+        "TEST_MF_TRANSPORT_FULL_MESH",
     )
     print(
         "Flash PD communication setup:",
