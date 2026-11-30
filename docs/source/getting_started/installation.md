@@ -178,7 +178,7 @@ The commands below use `hccn_tool` (Huawei Collective Communications Network Too
 #### Physical link requirements {: #installation-multi-node-physical }
 
 - The physical machines must be on the same LAN and able to communicate with each other.
-- For device RoCE deployments, all required NPU ports must be connected through optical modules and the links must be healthy. For HCCS or UB deployments, verify the corresponding fabric instead.
+- All NPUs must be connected through optical modules, and all connections must be healthy.
 
 ???+ important "950DT Products server precheck"
 
@@ -189,14 +189,6 @@ The commands below use `hccn_tool` (Huawei Collective Communications Network Too
     - When deploying a 950DT Products inference service, confirm on each server that `/lib/route.conf`, `/etc/hccl_rootinfo.json`, and the `/etc/hixlep` directory that describes the UB link topology exist and are configured correctly. If any item is missing or misconfigured, follow the [HiXLEP configuration file generation guide](https://gitcode.com/cann/hixl/wiki/A5%20LocalCommRes%E9%85%8D%E7%BD%AE%E6%8C%87%E5%8D%97.md) to generate the required content. Select the "D2D scenario" when generating `/etc/hixlep`.
 
 #### Check each node {: #installation-multi-node-node-check }
-
-The `hccn_tool` Ethernet link and network-health expectations below apply to
-device RoCE links used by the deployment. On an A3 HCCS supernode, unused RoCE
-ports can report `DOWN` or `Init`; this alone does not establish an HCCS fault.
-Confirm the actual fabric and its health with the cluster administrator, and
-use the communication configuration for that topology. Host socket connectivity
-and an HCCL collective check across the selected devices are still required;
-do not skip all communication validation because RoCE is unused.
 
 Run the following commands on each node in order:
 
