@@ -9,13 +9,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorTransfe
 from vllm.logger import logger
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import block_hash_to_str
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import (
-    MemCacheReadLeaseError,
-)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer import draft_block_digest
-from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import HANDOFF_DEADLINE_MARGIN_S
+from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import PoolPDWorkerMetadata
 
-_HANDOFF_RELEASE_GRACE_S = 2.0
 _HANDOFF_LEASE_GRACE_S = 30.0
 
 
@@ -28,7 +24,8 @@ class PoolPDWorker:
         self.tails = []
         self.handoff_requests = []
         self.handoff_holds = []
-        self.failed_handoffs: set[str] = set()
+        self.handoff_result = None
+        self.pending_handoff_result = None
         self.results = KVConnectorTransferResults()
 
     def _plans(self, request, *, tail_only, writing, keys_only=False):
@@ -126,33 +123,31 @@ class PoolPDWorker:
 
     def _protect_handoffs(self):
         for request in self.handoff_requests:
-            remaining = request.handoff_deadline - time.time()
-            if remaining <= HANDOFF_DEADLINE_MARGIN_S:
-                self.failed_handoffs.add(request.request_id)
-                logger.warning("Pool PD handoff expired before acquisition req=%s", request.request_id)
-                continue
-            # The producer protects published keys. The consumer builds the
-            # copy ranges and validates the object size when it restores them.
-            ttl_ms = int((remaining + _HANDOFF_LEASE_GRACE_S) * 1000)
+            deadline = time.monotonic() + request.handoff_ttl_s
+            ttl_ms = int((request.handoff_ttl_s + _HANDOFF_LEASE_GRACE_S) * 1000)
             keys = self._plans(request, tail_only=False, writing=True, keys_only=True)
             try:
                 self.transfer.io.hold_keys(keys, ttl_ms)
-            except MemCacheReadLeaseError as error:
-                self.failed_handoffs.add(request.request_id)
-                logger.warning("Pool PD handoff failed req=%s: %s", request.request_id, error)
+            except Exception:
+                # An SDK error on one handoff must not suppress its healthy siblings.
+                self.handoff_result.failed_handoffs.add(request.request_id)
+                logger.exception("Pool PD handoff lease acquisition failed req=%s", request.request_id)
                 continue
-            self.handoff_holds.append((time.monotonic() + remaining + _HANDOFF_RELEASE_GRACE_S, keys))
-            if time.time() + HANDOFF_DEADLINE_MARGIN_S >= request.handoff_deadline:
-                self.failed_handoffs.add(request.request_id)
+            self.handoff_holds.append((deadline, keys))
+            if time.monotonic() >= deadline:
+                self.handoff_result.failed_handoffs.add(request.request_id)
                 logger.warning("Pool PD handoff expired during acquisition req=%s", request.request_id)
                 continue
-            logger.info(
-                "Pool PD HOLD req=%s objects=%d deadline=%.3f", request.request_id, len(keys), request.handoff_deadline
-            )
+            self.handoff_result.ready_ranks[request.request_id] = 1 << self.pool.tp_rank
+            logger.info("Pool PD HOLD req=%s objects=%d ttl_s=%s", request.request_id, len(keys), request.handoff_ttl_s)
 
     def prepare(self, metadata):
         self._reap_handoffs()
-        self.handoff_requests = [r for r in metadata.tails if r.handoff_deadline is not None]
+        self.handoff_requests = [r for r in metadata.tails if r.handoff_ttl_s]
+        # MRV2 with a drafter collects connector output before finalize_step.
+        # The runner serializes it only after the deferred publication finishes.
+        self.handoff_result = PoolPDWorkerMetadata() if self.handoff_requests else None
+        self.pending_handoff_result = self.handoff_result
         if self.tails:
             raise RuntimeError("Previous PD tail saves have not drained")
         self.transfer.prepare_step(metadata.pool)
@@ -176,17 +171,7 @@ class PoolPDWorker:
         for request in metadata.receives:
             session = None
             try:
-                if (
-                    request.handoff_deadline is not None
-                    and time.time() + HANDOFF_DEADLINE_MARGIN_S >= request.handoff_deadline
-                ):
-                    raise RuntimeError("Pool PD handoff protection expired before receive")
                 session = self.transfer.io.begin(self._plans(request, tail_only=False, writing=False), writing=False)
-                if (
-                    request.handoff_deadline is not None
-                    and time.time() + HANDOFF_DEADLINE_MARGIN_S >= request.handoff_deadline
-                ):
-                    raise RuntimeError("Pool PD handoff protection expired during receive acquisition")
                 self.transfer.io.copy(session)
                 self.transfer.io.finish(session)
                 logger.info(
@@ -237,6 +222,7 @@ class PoolPDWorker:
                 errors.append(error)
         self.tails.clear()
         self.handoff_requests.clear()
+        self.handoff_result = None
         if errors:
             raise RuntimeError("PD tail lease cleanup failed") from errors[0]
 

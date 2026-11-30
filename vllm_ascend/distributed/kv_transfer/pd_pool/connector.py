@@ -17,7 +17,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer im
     transfers_mtp_cache,
     validate_shared_pool,
 )
-from vllm_ascend.distributed.kv_transfer.pd_pool.failure import install_handoff_failure_handler
 from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import PoolPDMetadata, PoolPDWorkerMetadata
 from vllm_ascend.distributed.kv_transfer.pd_pool.scheduler import PoolPDScheduler
 from vllm_ascend.distributed.kv_transfer.pd_pool.worker import PoolPDWorker
@@ -33,16 +32,15 @@ class LayerwisePoolConnector(KVConnectorBase_V1, SupportsHMA):
         self.worker = None
         self.lookup_server = None
         self._mamba_state = None
-        handoff_ttl_s = vllm_config.kv_transfer_config.kv_connector_extra_config.get("handoff_ttl_s", 60)
-        if type(handoff_ttl_s) not in (int, float) or not 5 <= handoff_ttl_s <= 300:
-            raise ValueError("Pool PD handoff_ttl_s must be between 5 and 300 seconds")
+        handoff_ttl_s = vllm_config.kv_transfer_config.kv_connector_extra_config.get("handoff_ttl_s", 600)
+        if type(handoff_ttl_s) not in (int, float) or not 5 <= handoff_ttl_s <= 3600:
+            raise ValueError("Pool PD handoff_ttl_s must be between 5 and 3600 seconds")
         layerwise = shared_pool_uses_layerwise(vllm_config)
         # Use the same MRV2 extension points as ordinary AscendStore. The
         # runner owns checkpoint src/dst selection and the actual state copy.
         self.requires_mamba_state_copy_after_layer_load = layerwise
         self.requires_mamba_state_copy_after_load = not layerwise
         if role == KVConnectorRole.SCHEDULER:
-            install_handoff_failure_handler()
             pool_scheduler = KVPoolScheduler(vllm_config, False, kv_cache_config)
             groups = pool_scheduler.shared_groups
             self.target_groups = tuple(groups["target_groups"])
@@ -53,6 +51,7 @@ class LayerwisePoolConnector(KVConnectorBase_V1, SupportsHMA):
                 need_truncate=groups["stateful"],
                 request_hash_block_size=hash_block_size,
                 handoff_ttl_s=handoff_ttl_s,
+                producer_tp=vllm_config.parallel_config.tensor_parallel_size,
                 transfer_mtp=transfers_mtp_cache(vllm_config),
                 mtp_tokens=getattr(vllm_config.speculative_config, "num_speculative_tokens", 0),
             )
@@ -113,11 +112,13 @@ class LayerwisePoolConnector(KVConnectorBase_V1, SupportsHMA):
         # acknowledged publication. Forward the existing event protocol so
         # those references are released even after a request is cancelled.
         pool_meta = self.worker.pool.build_connector_worker_meta()
-        failures = self.worker.failed_handoffs
-        self.worker.failed_handoffs = set()
-        if pool_meta is None and not failures:
-            return None
-        return PoolPDWorkerMetadata(pool_meta.completed_events if pool_meta is not None else {}, failures)
+        result = self.worker.pending_handoff_result
+        self.worker.pending_handoff_result = None
+        if pool_meta is not None:
+            if result is None:
+                return PoolPDWorkerMetadata(pool_meta.completed_events)
+            result.completed_events = pool_meta.completed_events
+        return result
 
     def has_pending_push_work(self):
         return bool(self.scheduler and self.scheduler.pool.has_pending_push_work())

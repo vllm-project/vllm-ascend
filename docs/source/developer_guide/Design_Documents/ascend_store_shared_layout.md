@@ -149,7 +149,7 @@ in-flight lease guarantees and performance need further production validation.
 See [Flash integration and validation](glm53flash_pool_stage1.md) for the
 validated model configuration and explicit limitations.
 
-### MemCache 1.3.0 lease pairing and bounded PD handoff
+### MemCache lease pairing and bounded PD handoff
 
 `batch_alloc` owns a write lease; successful `batch_write_finish(WRITE_OK)`
 consumes that lease and publishes the object. Do not subsequently call
@@ -160,25 +160,38 @@ An incomplete write remains unpublished and expires by native TTL.
 independent read operations for the same key. Returned read cleanup errors
 are logged after copies have drained; TTL handles residual ownership.
 
-Protocol `ascend_shared_v2` adds `pool_pd_handoff_deadline`. After publishing,
-each P shard acquires read leases for all its handoff objects, including full
-blocks, attention tails and recurrent state. P emits the handoff only after
-all workers complete acquisition. A publication-to-acquisition miss fails the
-handoff instead of forwarding an unprotected key. D must acquire its own read
-leases before the deadline and then keeps them through the synchronous copy.
+After publishing, each P worker acquires read leases for its handoff objects,
+including full blocks, attention tails and recurrent state. The producer
+scheduler requires a positive acknowledgement from each distinct TP rank
+before Core constructs the prefill response. With MTP the runner collects
+worker metadata before the draft forward. Deferred publication fills the same
+step result before it leaves the worker. A missing rank or a lease failure
+rejects that handoff. Healthy requests in the same step can complete. A
+custom producer scheduler can inherit `PoolPDProducerSchedulerMixin` to
+participate in this ordering. Consumer engines use their configured scheduler.
 
-`handoff_ttl_s` defaults to 60 seconds (allowed 5–300), measured from scheduling
-the final P step. P releases holds on a later step after that deadline plus
-two seconds; idle or failed workers rely on native TTL (deadline plus 30
-seconds). D rejects an expired handoff with a one-second safety margin.
-Cross-host deployments require synchronized clocks with less than one second
-of skew; colocated P/D share a host clock. This is a bounded handoff window,
-not a D-ACK protocol or an indefinite pin. It protects against normal eviction,
-not explicit object deletion, pool process failure or lease expiry. Requests
-queued beyond the deadline fail rather than consume potentially stale data.
+`handoff_ttl_s` defaults to 600 seconds and accepts values from 5 to 3600.
+The P scheduler bounds response delivery from dispatch of the final step.
+Each worker times its hold from lease acquisition with its own monotonic
+clock. Subsequent steps release expired holds. If P becomes idle or exits,
+the native lease TTL bounds protection, with a 30-second cleanup allowance.
+
+D acquires its own leases on the required keys, verifies their allocation
+sizes and retains protection through the copy. A late request can still
+restore a resident object. A missing object fails the transfer for that
+request. Private objects reported as temporarily unpublished use the
+ordinary layerwise read path's bounded retry. Partial acquisitions release
+only keys with a confirmed successful result.
+
+Upgrade consumers before producers. An upgraded D accepts an older P's
+handoff and ignores its absolute timestamp. An older D requires its legacy
+timestamp and cannot consume envelopes from an upgraded P.
 
 The contract was checked against Ascend/memcache GitCode release/1.3.0
 `cfe30446f43d533ff18d746f2e14b633e518ca6f` and the installed 1.3.0 SDK:
 WRITE_OK followed by read-lease removal reproduces -3106; overlapping P/D read
 leases allow D to retain exact bytes after P releases and under allocation
-pressure exceeding the test pool's capacity.
+pressure exceeding the test pool's capacity. MemCache 1.5.0.dev20261128
+(`f78630496b9dae7a0d632c0aae576d8020c6e1b9`) also requires one removal
+per successful repeated acquisition on the same client and key. A mixed
+batch containing one missing key can succeed for the remaining entries.
