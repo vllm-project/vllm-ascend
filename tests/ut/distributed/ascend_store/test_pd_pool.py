@@ -13,7 +13,6 @@ from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolTailSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import KeyMetadata, ReqMeta
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout import RequestStateLayout
 from vllm_ascend.distributed.kv_transfer.pd_pool.connector import LayerwisePoolConnector
-from vllm_ascend.distributed.kv_transfer.pd_pool.failure import install_handoff_failure_handler
 from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import (
     POOL_PD_MTP_PROTOCOL,
     POOL_PD_PROTOCOL,
@@ -21,6 +20,10 @@ from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import (
     PoolPDRequest,
     PoolPDWorkerMetadata,
     prompt_digest,
+)
+from vllm_ascend.distributed.kv_transfer.pd_pool.producer_scheduler import (
+    PoolPDProducerScheduler,
+    configure_producer_scheduler,
 )
 from vllm_ascend.distributed.kv_transfer.pd_pool.scheduler import PoolPDScheduler
 from vllm_ascend.distributed.kv_transfer.pd_pool.worker import PoolPDWorker
@@ -69,7 +72,7 @@ def test_pd_forwards_pool_checkpoint_completion_and_releases_pins():
     for rank in range(8):
         worker = object.__new__(KVPoolWorker)
         worker.shared_pool = SimpleNamespace(completed_events={meta.event_id: 1})
-        connector.worker = SimpleNamespace(pool=worker, failed_handoffs=set())
+        connector.worker = SimpleNamespace(pool=worker, pending_handoff_result=None)
         ack = connector.build_connector_worker_meta()
         assert connector.build_connector_worker_meta() is None
         connector.update_connector_output(
@@ -125,7 +128,7 @@ def test_pd_tail_and_full_block_copy_and_retention(monkeypatch, layerwise, lengt
     backend = MemoryBackend()
     for rank in range(2):
         common, caches = transfer(backend, 2, rank, layerwise, True)
-        producer = PoolPDWorker(SimpleNamespace(shared_pool=common))
+        producer = PoolPDWorker(SimpleNamespace(shared_pool=common, tp_rank=0))
         tail = PoolPDRequest("p", length, "prompt", [[1]], [b"h2", b"h4"])
         full = ReqMeta(
             "p", block_ids_by_group=[[1]], block_hashes=tail.block_hashes, can_save=True, save_end_token=length // 4 * 4
@@ -141,7 +144,7 @@ def test_pd_tail_and_full_block_copy_and_retention(monkeypatch, layerwise, lengt
     for rank in range(4):
         common, actual = transfer(backend, 4, rank, False, False)
         _, expected = transfer(MemoryBackend(), 4, rank, False, True)
-        decoder = PoolPDWorker(SimpleNamespace(shared_pool=common))
+        decoder = PoolPDWorker(SimpleNamespace(shared_pool=common, tp_rank=0))
         metadata = PoolPDMetadata(step(), receives=[PoolPDRequest("d", length, "prompt", [[2]], [b"h2", b"h4"])])
         decoder.prepare(metadata)
         decoder.start_load(metadata)
@@ -176,7 +179,7 @@ def test_mtp_handoff_transfers_draft_history_without_changing_target_keys(monkey
         common, caches = transfer(backend, 2, rank, layerwise, True, mtp=True)
         baseline, _ = transfer(MemoryBackend(), 2, rank, False, True)
         assert common.layouts[0].key(0, "prefix") == baseline.layouts[0].key(0, "prefix")
-        producer = PoolPDWorker(SimpleNamespace(shared_pool=common))
+        producer = PoolPDWorker(SimpleNamespace(shared_pool=common, tp_rank=0))
         meta = PoolPDMetadata(step(full), tails=[source])
         producer.prepare(meta)
         producer.start_load(meta)
@@ -187,7 +190,7 @@ def test_mtp_handoff_transfers_draft_history_without_changing_target_keys(monkey
     common, actual = transfer(backend, 2, 0, False, False, mtp=True)
     _, expected = transfer(MemoryBackend(), 2, 0, False, True, mtp=True)
     receive = PoolPDRequest("d", prompt_tokens, "prompt", [[1, 2]], hashes, cache_tokens=cache_end)
-    consumer = PoolPDWorker(SimpleNamespace(shared_pool=common))
+    consumer = PoolPDWorker(SimpleNamespace(shared_pool=common, tp_rank=0))
     consumer.start_load(PoolPDMetadata(step(), receives=[receive]))
     assert consumer.take_results().finished_recving == {"d"}
     for name in actual:
@@ -256,7 +259,7 @@ def test_pd_adopts_per_group_attention_hits_and_restores_state():
         prefix_layouts=lambda: [(0, layout(0), False), (1, layout(1), False), (2, layout(2, state=True), False)],
         request_state_layouts=lambda: [(3, SimpleNamespace(snapshot=lambda block, digest, end: [(3, end, block)]))],
     )
-    worker = PoolPDWorker(SimpleNamespace(shared_pool=common))
+    worker = PoolPDWorker(SimpleNamespace(shared_pool=common, tp_rank=0))
     receive = scheduler.receives["r"]
     # The second attention group missed a block inside the first group's
     # local hit. Restore it, both tails and the exact recurrent/ring state.
@@ -276,7 +279,7 @@ def test_pd_receive_does_not_require_recomputed_token_block(monkeypatch):
     # scheduler allocates one block, and the PD-only one-token tail may be absent.
     for rank in range(2):
         common, _ = transfer(backend, 2, rank, False, True)
-        producer = PoolPDWorker(SimpleNamespace(shared_pool=common))
+        producer = PoolPDWorker(SimpleNamespace(shared_pool=common, tp_rank=0))
         full = ReqMeta("p", block_ids_by_group=[[1]], block_hashes=[b"h2", b"h4"], can_save=True, save_end_token=4)
         metadata = PoolPDMetadata(step(full))
         producer.prepare(metadata)
@@ -285,7 +288,7 @@ def test_pd_receive_does_not_require_recomputed_token_block(monkeypatch):
     for rank in range(4):
         common, actual = transfer(backend, 4, rank, False, False)
         _, expected = transfer(MemoryBackend(), 4, rank, False, True)
-        decoder = PoolPDWorker(SimpleNamespace(shared_pool=common))
+        decoder = PoolPDWorker(SimpleNamespace(shared_pool=common, tp_rank=0))
         metadata = PoolPDMetadata(step(), receives=[PoolPDRequest("d", 5, "no-tail", [[2]], [b"h2", b"h4"])])
         decoder.prepare(metadata)
         decoder.start_load(metadata)
@@ -302,7 +305,7 @@ def test_pd_miss_reports_failed_receive_and_never_holds_blocks(monkeypatch):
     monkeypatch.setattr(torch, "npu", SimpleNamespace(Event=MagicMock), raising=False)
     backend = MemoryBackend()
     common, _ = transfer(backend, 4, 0, False, False)
-    worker = PoolPDWorker(SimpleNamespace(shared_pool=common))
+    worker = PoolPDWorker(SimpleNamespace(shared_pool=common, tp_rank=0))
     metadata = PoolPDMetadata(step(), receives=[PoolPDRequest("d", 3, "missing", [[2]], [])])
     worker.prepare(metadata)
     worker.start_load(metadata)
@@ -319,7 +322,7 @@ def test_partial_pd_copy_failure_invalidates_destination_and_preserves_pool(monk
     monkeypatch.setattr(torch, "npu", SimpleNamespace(Event=MagicMock), raising=False)
     backend = MemoryBackend()
     common, _ = transfer(backend, 2, 0, False, True)
-    producer = PoolPDWorker(SimpleNamespace(shared_pool=common))
+    producer = PoolPDWorker(SimpleNamespace(shared_pool=common, tp_rank=0))
     source = PoolPDRequest("p", 3, "prompt", [[1]], [])
     metadata = PoolPDMetadata(step(), tails=[source])
     producer.prepare(metadata)
@@ -327,7 +330,7 @@ def test_partial_pd_copy_failure_invalidates_destination_and_preserves_pool(monk
     producer.finish()
     published = set(backend.readable)
     common, caches = transfer(backend, 2, 0, False, False)
-    decoder = PoolPDWorker(SimpleNamespace(shared_pool=common))
+    decoder = PoolPDWorker(SimpleNamespace(shared_pool=common, tp_rank=0))
     destination = PoolPDRequest("d", 3, "prompt", [[2]], [])
     metadata = PoolPDMetadata(step(), receives=[destination])
     copy = backend.batch_copy
@@ -576,7 +579,7 @@ def test_stateful_prefill_preserves_original_identity_and_is_idempotent(length):
 
 def test_stateful_attention_transfer_ends_before_recomputed_token():
     common, _ = transfer(MemoryBackend(), 2, 0, False, False)
-    worker = PoolPDWorker(SimpleNamespace(shared_pool=common))
+    worker = PoolPDWorker(SimpleNamespace(shared_pool=common, tp_rank=0))
     handoff = PoolPDRequest("d", 5, "original", [[2]], [b"h2", b"h4"], cache_tokens=4)
     assert worker._plans(handoff, tail_only=True, writing=True) == ()
     plans = worker._plans(handoff, tail_only=False, writing=False)
@@ -609,7 +612,7 @@ def test_pd_circular_state_copies_payload_without_padding(monkeypatch, layerwise
         layout = RequestStateLayout(KeyMetadata("model", 0, 0, 0), {owner: spec}, {owner: (cache,)}, 3, "weights", 0)
         common.layouts = {}
         common.request_states = {0: layout}
-        worker = PoolPDWorker(SimpleNamespace(shared_pool=common))
+        worker = PoolPDWorker(SimpleNamespace(shared_pool=common, tp_rank=0))
         req = PoolPDRequest("r", 7, "prompt", [[1 if writing else 2]], [], cache_tokens=6)
         keys.append(worker._plans(req, tail_only=writing, writing=writing)[0].key)
         meta = PoolPDMetadata(step(), tails=[req] if writing else [], receives=[] if writing else [req])
@@ -668,8 +671,8 @@ def test_protected_handoff_holds_full_blocks_and_tail_until_deadline(monkeypatch
     monkeypatch.setattr(torch, "npu", SimpleNamespace(Event=MagicMock), raising=False)
     backend = MemoryBackend()
     common, _ = transfer(backend, 2, 0, False, True)
-    worker = PoolPDWorker(SimpleNamespace(shared_pool=common))
-    req = PoolPDRequest("p", length, "prompt", [[1, 2]], [b"h2", b"h4"], handoff_deadline=time.time() + 60)
+    worker = PoolPDWorker(SimpleNamespace(shared_pool=common, tp_rank=0))
+    req = PoolPDRequest("p", length, "prompt", [[1, 2]], [b"h2", b"h4"], handoff_ttl_s=60)
     full = ReqMeta(
         "p", block_ids_by_group=[[1, 2]], block_hashes=req.block_hashes, can_save=True, save_end_token=(length // 4) * 4
     )
@@ -684,39 +687,41 @@ def test_protected_handoff_holds_full_blocks_and_tail_until_deadline(monkeypatch
     assert keys and keys <= backend.leases
     worker._reap_handoffs()
     assert keys <= backend.leases
-    worker._reap_handoffs(all_holds=True)
+    deadline = worker.handoff_holds[0][0]
+    monkeypatch.setattr(time, "monotonic", lambda: deadline)
+    worker._reap_handoffs()
     assert not backend.leases and not worker.handoff_holds
 
 
-def test_expired_handoff_never_copies(monkeypatch):
-    backend = MemoryBackend()
-    common, _ = transfer(backend, 2, 0, False, False)
-    worker = PoolPDWorker(SimpleNamespace(shared_pool=common))
-    req = PoolPDRequest("d", 3, "prompt", [[2]], [], handoff_deadline=time.time() - 1)
-    monkeypatch.setattr(backend, "batch_copy", lambda *a: pytest.fail("expired handoff copied"))
-    worker.start_load(PoolPDMetadata(step(), receives=[req]))
-    assert worker.take_results().failed_recving == {"d"}
-
-
-def test_scheduler_protected_handoff_requires_fresh_deadline():
+@pytest.mark.parametrize("legacy_deadline", [None, -1.0, 10**20])
+def test_consumer_accepts_readable_handoff_independent_of_system_clocks(monkeypatch, legacy_deadline):
     scheduler = PoolPDScheduler(MagicMock(), handoff_ttl_s=60)
     req = request([1, 2, 3])
     req.kv_transfer_params = dict(do_remote_prefill=True, pool_pd_protocol=POOL_PD_PROTOCOL, remote_num_prompt_tokens=3)
-    for deadline in [None, float("nan"), time.time() - 1]:
-        req.kv_transfer_params["pool_pd_handoff_deadline"] = deadline
-        with pytest.raises(ValueError, match="protection expired"):
-            scheduler.get_num_new_matched_tokens(req, 0)
-    req.kv_transfer_params["pool_pd_handoff_deadline"] = time.time() + 60
+    if legacy_deadline is not None:
+        req.kv_transfer_params["pool_pd_handoff_deadline"] = legacy_deadline
     assert scheduler.get_num_new_matched_tokens(req, 0) == (2, True)
+    backend = MemoryBackend()
+    producer, _ = transfer(backend, 2, 0, False, True)
+    consumer, _ = transfer(backend, 2, 0, False, False)
+    tail = PoolPDRequest("p", 3, "same", [[1]], [])
+    sender = PoolPDWorker(SimpleNamespace(shared_pool=producer))
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(Event=MagicMock), raising=False)
+    sender.prepare(PoolPDMetadata(step(), tails=[tail]))
+    sender.finish()
+    worker = PoolPDWorker(SimpleNamespace(shared_pool=consumer))
+    worker.start_load(PoolPDMetadata(step(), receives=[PoolPDRequest("d", 3, "same", [[2]], [])]))
+    result = worker.take_results()
+    assert result.finished_recving == {"d"} and not result.failed_recving
 
 
 def test_handoff_acquisition_failure_does_not_stop_other_handoffs(monkeypatch):
     monkeypatch.setattr(torch, "npu", SimpleNamespace(Event=MagicMock), raising=False)
     backend = MemoryBackend()
     common, _ = transfer(backend, 2, 0, False, True)
-    worker = PoolPDWorker(SimpleNamespace(shared_pool=common))
-    missing = PoolPDRequest("missing", 3, "missing", [[1]], [], handoff_deadline=time.time() + 60)
-    healthy = PoolPDRequest("healthy", 3, "healthy", [[2]], [], handoff_deadline=time.time() + 60)
+    worker = PoolPDWorker(SimpleNamespace(shared_pool=common, tp_rank=0))
+    missing = PoolPDRequest("missing", 3, "missing", [[1]], [], handoff_ttl_s=60)
+    healthy = PoolPDRequest("healthy", 3, "healthy", [[2]], [], handoff_ttl_s=60)
     metadata = PoolPDMetadata(step(), tails=[missing, healthy])
     worker.prepare(metadata)
     missing_keys = {plan.key for plan in worker._plans(missing, tail_only=False, writing=True)}
@@ -729,7 +734,8 @@ def test_handoff_acquisition_failure_does_not_stop_other_handoffs(monkeypatch):
 
     monkeypatch.setattr(backend, "batch_add_lease", evict_before_protection)
     worker.finish()
-    assert worker.failed_handoffs == {"missing"}
+    assert worker.pending_handoff_result.failed_handoffs == {"missing"}
+    assert worker.pending_handoff_result.ready_ranks == {"healthy": 1}
     assert len(worker.handoff_holds) == 1
     assert backend.leases == {p.key for p in worker._plans(healthy, tail_only=False, writing=True)}
     worker._reap_handoffs(all_holds=True)
@@ -757,14 +763,120 @@ def test_aggregated_rank_failure_is_finished_before_handoff(monkeypatch):
         return {0: EngineCoreOutputs(outputs=[EngineCoreOutput(request_id="healthy", new_token_ids=[1])])}
 
     monkeypatch.setattr(Scheduler, "update_from_output", update_from_output)
-    install_handoff_failure_handler()
-    install_handoff_failure_handler()  # Multiple pool schedulers share the class.
     meta = PoolPDWorkerMetadata({1: 1}).aggregate(PoolPDWorkerMetadata({1: 1}, {"missing"}))
     assert meta.completed_events == {1: 2}
     model_output = SimpleNamespace(kv_connector_output=SimpleNamespace(kv_connector_worker_meta=meta))
-    outputs = Scheduler.update_from_output(SimpleNamespace(finish_requests=finish_requests), None, model_output)
+    scheduler = PoolPDProducerScheduler.__new__(PoolPDProducerScheduler)
+    scheduler.finish_requests = finish_requests
+    scheduler.connector = SimpleNamespace(scheduler=PoolPDScheduler(MagicMock()))
+    outputs = scheduler.update_from_output(SimpleNamespace(kv_connector_metadata=PoolPDMetadata(step())), model_output)
+    assert Scheduler.update_from_output is update_from_output
     healthy_output, failed_output = outputs[0].outputs
     assert healthy_output.request_id == "healthy"
     assert failed_output.request_id == "missing"
     assert failed_output.finish_reason == FinishReason.ERROR
     assert failed_output.kv_transfer_params is None
+
+
+@pytest.mark.parametrize("asynchronous", [True, False])
+def test_producer_scheduler_selection_is_scoped_and_idempotent(asynchronous):
+    from vllm.config import KVTransferConfig, SchedulerConfig
+
+    sched = SchedulerConfig(max_model_len=2048, is_encoder_decoder=False, async_scheduling=asynchronous)
+    base = sched.get_scheduler_cls()
+    for name, role in (("LayerwisePoolConnector", "kv_consumer"), ("AscendStoreConnector", "kv_producer")):
+        config = SimpleNamespace(
+            scheduler_config=sched, kv_transfer_config=KVTransferConfig(kv_connector=name, kv_role=role)
+        )
+        configure_producer_scheduler(config)
+        assert sched.get_scheduler_cls() is base
+    config.kv_transfer_config = KVTransferConfig(kv_connector="LayerwisePoolConnector", kv_role="kv_producer")
+    configure_producer_scheduler(config)
+    selected = sched.get_scheduler_cls()
+    assert selected is not base and issubclass(selected, base)
+    configure_producer_scheduler(config)
+    assert sched.get_scheduler_cls() is selected
+
+
+def test_producer_expiration_checks_only_its_local_dispatch_clock(monkeypatch):
+    scheduler = PoolPDScheduler(MagicMock(), handoff_ttl_s=600)
+    scheduler.handoff_deadlines = {"late": 100, "healthy": 101, "other-step": 99}
+    monkeypatch.setattr(time, "monotonic", lambda: 100)
+    assert scheduler.expired_handoffs(["late", "healthy", "unknown"]) == {"late"}
+
+
+def test_shared_read_leases_roll_back_only_confirmed_acquisitions():
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import MemcacheStoreLayoutIO
+
+    backend = MagicMock()
+    io = MemcacheStoreLayoutIO(backend)
+    backend.batch_remove_lease.return_value = 0
+    backend.batch_add_lease.return_value = [0, -3102]
+    with pytest.raises(RuntimeError, match="incomplete"):
+        io.hold_keys(("acquired", "missing", "unknown"), 60000)
+    backend.batch_remove_lease.assert_called_once_with(["acquired"])
+    backend.batch_add_lease.side_effect = [[0, -3101, -3102], [0]]
+    with pytest.raises(RuntimeError, match="-3102"):
+        io.hold_keys(("acquired", "k@partial_45_x", "missing"), 60000)
+    backend.batch_remove_lease.assert_called_with(["acquired", "k@partial_45_x"])
+
+
+def test_multi_connector_routes_only_the_pool_producer_failures():
+    from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
+        MultiKVConnectorMetadata,
+        MultiKVConnectorWorkerMetadata,
+    )
+
+    from vllm_ascend.distributed.kv_transfer.pd_pool.producer_scheduler import _failed_handoffs
+
+    scheduler = PoolPDScheduler(MagicMock(), handoff_ttl_s=600)
+    scheduler.handoff_deadlines["late"] = time.monotonic() - 1
+    pool_step = PoolPDMetadata(step(), tails=[PoolPDRequest("late", 2, "d", [[1]], [])])
+    root = SimpleNamespace(sub_connectors=[MagicMock(), SimpleNamespace(scheduler=scheduler)])
+    output = MultiKVConnectorWorkerMetadata((None, PoolPDWorkerMetadata({}, {"missing"})))
+    assert _failed_handoffs(root, MultiKVConnectorMetadata((None, pool_step)), output) == {"late", "missing"}
+    root.sub_connectors[0].scheduler.expired_handoffs.assert_not_called()
+
+
+def test_cleanup_exception_cannot_turn_a_completed_copy_into_request_failure():
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import MemcacheStoreLayoutIO
+
+    backend = MagicMock()
+    backend.batch_remove_lease.side_effect = RuntimeError("client is closing")
+    MemcacheStoreLayoutIO(backend).release_keys(("drained",))
+    backend.batch_remove_lease.assert_called_once_with(["drained"])
+
+
+def test_deferred_draft_publication_updates_same_step_output_and_requires_every_rank(monkeypatch):
+    from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
+
+    from vllm_ascend.distributed.kv_transfer.pd_pool.producer_scheduler import _failed_handoffs
+
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(Event=MagicMock), raising=False)
+    request = PoolPDRequest("r", 3, "ok", [[1]], [], handoff_ttl_s=60)
+    metadata = PoolPDMetadata(step(), tails=[request])
+    sched = SimpleNamespace(scheduler=PoolPDScheduler(MagicMock(), handoff_ttl_s=60, producer_tp=2))
+    combined = None
+    for rank in (0, 1):
+        common, _ = transfer(MemoryBackend(), 2, rank, False, True)
+        worker = PoolPDWorker(
+            SimpleNamespace(shared_pool=common, tp_rank=rank, build_connector_worker_meta=lambda: None)
+        )
+        worker.prepare(metadata)
+        connector = object.__new__(LayerwisePoolConnector)
+        connector.worker = worker
+        connector._connector_metadata = metadata
+        runtime = object.__new__(ActiveKVConnector)
+        runtime._disabled = False
+        runtime._pending_load_kwargs = None
+        runtime.kv_connector = connector
+        out = runtime.post_forward(set(), defer_finalize=True)
+        report = out.kv_connector_worker_meta
+        assert report is not None and not report.ready_ranks
+        runtime.finalize_step()
+        assert report.ready_ranks == {"r": 1 << rank}
+        assert connector.build_connector_worker_meta() is None
+        assert _failed_handoffs(sched, metadata, report.aggregate(report)) == {"r"}
+        combined = report if combined is None else combined.aggregate(report)
+    assert _failed_handoffs(sched, metadata, combined) == set()
+    assert _failed_handoffs(sched, metadata, None) == {"r"}

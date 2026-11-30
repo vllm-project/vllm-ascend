@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CPD handoff composed with ordinary full-block pool scheduling."""
 
-import math
 import time
 
 from vllm.logger import logger
@@ -10,7 +9,6 @@ from vllm.v1.request import RequestStatus
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import truncate_request_for_prefill
 from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import (
-    HANDOFF_DEADLINE_MARGIN_S,
     POOL_PD_MTP_PROTOCOL,
     POOL_PD_PROTOCOL,
     PoolPDMetadata,
@@ -28,12 +26,14 @@ class PoolPDScheduler:
         mtp_tokens=0,
         transfer_mtp=False,
         handoff_ttl_s=0,
+        producer_tp=1,
         request_hash_block_size=None,
         hash_lookahead=0,
     ):
         if type(mtp_tokens) is not int or mtp_tokens < 0:
             raise ValueError("Pool PD requires a nonnegative speculative token count")
         self.handoff_ttl_s = handoff_ttl_s
+        self.producer_rank_mask = (1 << producer_tp) - 1
         self.handoff_deadlines = {}
         self.pool = pool
         self.mtp_tokens = mtp_tokens
@@ -73,14 +73,6 @@ class PoolPDScheduler:
         length = len(request.prompt_token_ids or ())
         if params.get("remote_num_prompt_tokens") != length:
             raise ValueError("Pool PD handoff prompt length differs from the decode request")
-        if self.handoff_ttl_s:
-            deadline = params.get("pool_pd_handoff_deadline")
-            if (
-                not isinstance(deadline, (int, float))
-                or not math.isfinite(deadline)
-                or time.time() + HANDOFF_DEADLINE_MARGIN_S >= deadline
-            ):
-                raise ValueError("Pool PD handoff protection expired or missing")
         # Keep the CPD last-token recomputation on D.
         count = max(0, length - 1 - num_computed_tokens)
         if count:
@@ -125,9 +117,7 @@ class PoolPDScheduler:
             list(request.block_hashes),
             local,
             self._cache_tokens(length),
-            self.handoff_deadlines.get(request.request_id)
-            if (request.kv_transfer_params or {}).get("do_remote_decode")
-            else (request.kv_transfer_params or {}).get("pool_pd_handoff_deadline"),
+            self.handoff_ttl_s if (request.kv_transfer_params or {}).get("do_remote_decode") else 0,
         )
 
     def build_connector_meta(self, output):
@@ -169,10 +159,16 @@ class PoolPDScheduler:
             if blocks is None:
                 raise RuntimeError("Pool PD producer has no current Core block table")
             if self.handoff_ttl_s:
-                self.handoff_deadlines[rid] = time.time() + self.handoff_ttl_s
+                self.handoff_deadlines[rid] = time.monotonic() + self.handoff_ttl_s
             metadata.tails.append(self._request(request, blocks))
             self.tail_scheduled.add(rid)
         return metadata
+
+    def expired_handoffs(self, scheduled_ids):
+        # A producer response can itself be delayed after the workers finish.
+        # This conservative clock starts at dispatch and stays in this scheduler.
+        now = time.monotonic()
+        return {rid for rid in scheduled_ids if rid in self.handoff_deadlines and now >= self.handoff_deadlines[rid]}
 
     def request_finished(self, request, block_ids):
         params = request.kv_transfer_params or {}
@@ -190,11 +186,6 @@ class PoolPDScheduler:
                     request.request_id, (len(request.prompt_token_ids), None)
                 )[0],
             }
-            if self.handoff_ttl_s:
-                deadline = self.handoff_deadlines[request.request_id]
-                if time.time() + HANDOFF_DEADLINE_MARGIN_S >= deadline:
-                    raise RuntimeError("Pool PD handoff protection expired before response")
-                handoff["pool_pd_handoff_deadline"] = deadline
             if self.need_truncate or self.mtp_tokens:
                 handoff["pool_pd_mtp_tokens"] = self.mtp_tokens
             logger.info(

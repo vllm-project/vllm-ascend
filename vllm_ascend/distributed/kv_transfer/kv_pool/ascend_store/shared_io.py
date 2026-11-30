@@ -11,6 +11,10 @@ from heapq import merge
 import numpy as np
 from vllm.logger import logger
 
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.gva import (
+    MEMCACHE_UNMATCHED_STATE,
+    retry_private_read_lease,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout import PoolObject, PoolRange, PoolRangeIndex
 
 
@@ -97,26 +101,47 @@ class MemcacheStoreLayoutIO:
             raise RuntimeError("MemCache returned an incomplete readability response")
         return [int(value) for value in values]
 
-    def hold_keys(self, keys: tuple[str, ...], lease_ttl_ms: int) -> None:
-        """Protect published keys without materializing a copy session."""
-        if len(set(keys)) != len(keys):
-            raise ValueError("One handoff must contain unique object keys")
+    def hold_keys(self, keys: Sequence[str], lease_ttl_ms: int) -> None:
+        """Acquire every requested read lease or release the successful entries."""
         if not keys:
             return
+        if len(set(keys)) != len(keys):
+            raise ValueError("One acquisition must contain unique object keys")
         results = self.backend.batch_add_lease(list(keys), lease_ttl_ms)
-        if len(results) == len(keys) and all(result == 0 for result in results):
+        if results is not None and len(results) == len(keys) and all(result == 0 for result in results):
             return
-        self.release_keys(tuple(key for key, result in zip(keys, results, strict=False) if result == 0))
-        if len(results) != len(keys):
-            raise RuntimeError("MemCache returned an incomplete handoff lease response")
-        raise MemCacheReadLeaseError({result for result in results if result != 0})
+        statuses = dict(zip(keys, results if results is not None else (), strict=False))
+        try:
+            if results is None or len(results) != len(keys):
+                raise RuntimeError("MemCache returned an incomplete read lease response")
+            for key, status in statuses.items():
+                if status == MEMCACHE_UNMATCHED_STATE and key.rsplit("@", 1)[-1].startswith(
+                    ("partial_", "pd_state_", "pd_mtp_")
+                ):
+                    retry = retry_private_read_lease(self.backend, key, lease_ttl_ms)
+                    if retry is None:
+                        raise RuntimeError("MemCache returned an incomplete read lease retry")
+                    statuses[key] = retry
+            failed = {status for status in statuses.values() if status != 0}
+            if failed:
+                raise MemCacheReadLeaseError(failed)
+        except Exception:
+            self.release_keys(tuple(key for key, status in statuses.items() if status == 0))
+            raise
 
     def release_keys(self, keys: tuple[str, ...]) -> None:
-        if keys and (result := self.backend.batch_remove_lease(sorted(keys))) != 0:
+        if not keys:
+            return
+        try:
+            result = self.backend.batch_remove_lease(sorted(keys))
+        except Exception:
+            logger.exception(
+                "Shared pool read lease cleanup failed for %d keys; backend TTL will reclaim them", len(keys)
+            )
+            return
+        if result != 0:
             logger.error(
-                "Shared pool lease cleanup returned %s for %d keys; backend TTL will reclaim leases",
-                result,
-                len(keys),
+                "Shared pool lease cleanup returned %s for %d keys; backend TTL will reclaim leases", result, len(keys)
             )
 
     def begin(self, plans: Sequence[PoolObject], *, writing: bool) -> StoreIOSession:
@@ -134,6 +159,8 @@ class MemcacheStoreLayoutIO:
         if writing and any(key in self._references for key in keys):
             raise RuntimeError("An unpublished object already has an active local writer")
         fresh = [key for key in keys if key not in self._references]
+        if not writing:
+            self.hold_keys(fresh, self.lease_ttl_ms)
         for key in fresh:
             self._deadlines[key] = deadline
         deadline = min((self._deadlines[key] for key in keys), default=deadline)
@@ -144,22 +171,7 @@ class MemcacheStoreLayoutIO:
             if writing:
                 gvas = self.backend.batch_alloc(keys, [plan.size for plan in plans], self.lease_ttl_ms) if keys else []
             else:
-                # AddLease returns status codes, not addresses. Shared reads
-                # keep the first lease until their last local consumer finishes.
-                results = self.backend.batch_add_lease(fresh, self.lease_ttl_ms) if fresh else []
                 gvas = []
-                if len(results) != len(fresh):
-                    raise RuntimeError("MemCache returned an incomplete read lease response")
-                # Failed AddLease entries acquired no lease. Removing
-                # them is an SDK error, not cleanup, and would poison the
-                # client's pending-release set after an ordinary miss.
-                failed = {key: status for key, status in zip(fresh, results, strict=True) if status != 0}
-                if failed:
-                    session.plans = tuple(plan for plan in plans if plan.key not in failed)
-                    for key in failed:
-                        del self._references[key]
-                        del self._deadlines[key]
-                    raise MemCacheReadLeaseError(set(failed.values()))
             if not writing and keys:
                 infos = self.backend.batch_get_key_info(keys, for_load=True)
                 if len(infos) != len(plans) or any(

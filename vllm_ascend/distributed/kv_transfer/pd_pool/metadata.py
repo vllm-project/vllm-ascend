@@ -18,7 +18,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
 
 POOL_PD_PROTOCOL = "ascend_shared_v2"
 POOL_PD_MTP_PROTOCOL = "ascend_shared_mtp_v1"
-HANDOFF_DEADLINE_MARGIN_S = 1.0
 
 
 def _encode_prompt_tokens(tokens: list[int]) -> bytes:
@@ -66,7 +65,7 @@ class PoolPDRequest:
     block_hashes: list[bytes]
     local_tokens: int = 0
     cache_tokens: int | None = None
-    handoff_deadline: float | None = None
+    handoff_ttl_s: float = 0
     unhashed_block_ids: list[list[int]] | None = None
 
 
@@ -80,8 +79,12 @@ class PoolPDMetadata(KVConnectorMetadata):
 @dataclass
 class PoolPDWorkerMetadata(AscendStoreKVConnectorWorkerMetadata):
     failed_handoffs: set[str] = field(default_factory=set)
+    ready_ranks: dict[str, int] = field(default_factory=dict)
 
     def aggregate(self, other: KVConnectorWorkerMetadata) -> KVConnectorWorkerMetadata:
         assert isinstance(other, PoolPDWorkerMetadata)
         events = super().aggregate(other)
-        return PoolPDWorkerMetadata(events.completed_events, self.failed_handoffs | other.failed_handoffs)
+        ranks = self.ready_ranks.copy()
+        for rid, mask in other.ready_ranks.items():
+            ranks[rid] = ranks.get(rid, 0) | mask
+        return PoolPDWorkerMetadata(events.completed_events, self.failed_handoffs | other.failed_handoffs, ranks)

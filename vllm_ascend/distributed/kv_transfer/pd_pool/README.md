@@ -171,9 +171,9 @@ the common layout adds schema, logical shard and valid tail length.
 
 Both connectors require `backend=memcache`, an explicit shared `cache_prefix`
 and compatible `store_tp_size`. P normally uses `kv_producer`; D uses
-`kv_consumer` and may set `save_decode_cache=true`. Both currently require
-MRV2 eager and PP=PCP=DCP=1. P `use_layerwise` can be true or false; CPD D loads
-the whole request before reporting receive completion. The ordinary pool
+`kv_consumer` and may set `save_decode_cache=true`. Both use MRV2 with PP=PCP=DCP=1. P uses layerwise callbacks in eager mode
+when `use_layerwise` is enabled. D supports FULL_DECODE_ONLY and loads the
+whole request before reporting receive completion. The ordinary pool
 prefix path still supports either read timing.
 
 PD read failures are reported per request, without hybrid block-ID rollback.
