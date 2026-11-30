@@ -97,14 +97,16 @@ def ancestor_table(
         ``depth`` has shape ``[T]`` (``int32``).
     """
     total = parent.numel()
-    anc = torch.full((total, max_depth), -1, dtype=torch.int32)
-    depth = torch.zeros(total, dtype=torch.int32)
+    if total == 0:
+        return torch.empty((0, max_depth), dtype=torch.int32), torch.empty((0,), dtype=torch.int32)
+    anc_list = [[-1] * max_depth for _ in range(total)]
+    depth_list = [0] * total
     p = parent.tolist()
     for bos, eos in _requests(query_start_loc):
         paths: list[list[int]] = []
         for i in range(eos - bos):
             path = [0] if i == 0 else paths[p[bos + i]] + [i]
             paths.append(path)
-            depth[bos + i] = len(path) - 1
-            anc[bos + i, : len(path)] = torch.tensor(path, dtype=torch.int32)
-    return anc, depth
+            depth_list[bos + i] = len(path) - 1
+            anc_list[bos + i][: len(path)] = path
+    return torch.tensor(anc_list, dtype=torch.int32), torch.tensor(depth_list, dtype=torch.int32)

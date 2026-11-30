@@ -93,6 +93,11 @@ def greedy_accept_tree_device(
             torch.empty((0,), dtype=target_argmax.dtype, device=device),
         )
     if anc is None or depth is None:
+        if device.type != "cpu":
+            raise ValueError(
+                "anc and depth must be provided for non-CPU devices to avoid "
+                "host-device synchronization in the hot path."
+            )
         anc, depth = ancestor_table(parent.cpu(), query_start_loc.cpu(), max_depth=D_MAX)
         anc, depth = anc.to(device=device), depth.to(device=device)
 

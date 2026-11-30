@@ -165,6 +165,19 @@ def test_tree_accept_branches_ties_and_edge_cases():
     )
     assert pos_e.shape == (0, D_MAX) and n_e.shape == (0,) and b_e.shape == (0,)
 
+    # Empty ancestor_table preserves 2D shape (0, D_MAX)
+    anc_e, depth_e = ancestor_table(torch.empty((0,), dtype=torch.int32), torch.zeros((1,), dtype=torch.int32))
+    assert anc_e.shape == (0, D_MAX) and depth_e.shape == (0,)
+
+    # Non-CPU device without precomputed anc/depth raises ValueError to prevent silent host sync
+    with pytest.raises(ValueError, match="non-CPU"):
+        greedy_accept_tree_device(
+            torch.empty((2,), dtype=torch.long, device="meta"),
+            torch.empty((2,), dtype=torch.int32, device="meta"),
+            torch.empty((2,), dtype=torch.long, device="meta"),
+            torch.empty((2,), dtype=torch.int32, device="meta"),
+        )
+
 
 def test_batch_global_zero_extra_token_reallocation_and_errors():
     # Empty batch returns empty plan cleanly
