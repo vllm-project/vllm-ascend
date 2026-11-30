@@ -532,6 +532,25 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
                 compressed_cache=compressed_cache,
                 norm_eps=self.k_layernorm.variance_epsilon,
             )
+        elif rotary_cache is not None and self._fused_norm_rope_eligible(token_k, positions, compressed_cache):
+            # Preserve main's fused path for ratios/layouts outside the tuned
+            # row-tiled specialization, rather than decomposing them again.
+            qsa_compress_groups_with_ratio(
+                token_k[:num_tokens],
+                position_rows,
+                raw_key_cache,
+                raw_metadata.block_table,
+                raw_metadata.token_to_req,
+                raw_metadata.query_start_loc,
+                raw_metadata.logical_positions,
+                compressed_metadata.slot_mapping,
+                self.compress_ratio,
+                rope_position_cache,
+                norm_weight=self.k_layernorm.weight,
+                rotary_cache=rotary_cache,
+                compressed_cache=compressed_cache,
+                norm_eps=self.k_layernorm.variance_epsilon,
+            )
         else:
             pooled, first_positions = _compress_qsa_groups(
                 token_k[:num_tokens],
