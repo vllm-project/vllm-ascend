@@ -16,7 +16,7 @@ import torch
 
 ROOT = Path(__file__).resolve().parents[3]
 MLA = "vllm_ascend/attention/mla_v1.py"
-MODEL = "vllm_ascend/models/kimi_k3.py"
+MODEL = "vllm_ascend/models/kimi_k3/kimi_k3.py"
 
 
 def load(path, owner, name, scope):
@@ -34,20 +34,23 @@ def load(path, owner, name, scope):
 @pytest.mark.parametrize("enabled", [False, True])
 @pytest.mark.parametrize("pcp", [1, 2])
 @pytest.mark.parametrize(
-    "mode,runner,draft_prefix",
+    "mode,runner,draft_prefix,model_type",
     [
-        ("C16", "generate", False),
-        ("C16", "draft", False),
-        ("C8", "generate", False),
-        ("C8", "generate", True),
-        ("C8", "draft", True),
+        ("C16", "generate", False, "kimi_k3"),
+        ("C16", "generate", False, "kimi_k31"),
+        ("C16", "draft", False, "kimi_k3"),
+        ("C8", "generate", False, "kimi_k3"),
+        ("C8", "generate", True, "kimi_k3"),
+        ("C8", "draft", True, "kimi_k3"),
     ],
 )
-def test_pa_nz_flag_preserves_c8_target_draft_and_pcp_routes(enabled, pcp, mode, runner, draft_prefix):
+def test_pa_nz_flag_preserves_target_draft_and_pcp_routes(enabled, pcp, mode, runner, draft_prefix, model_type):
     config = SimpleNamespace(
         use_v2_model_runner=True,
         speculative_config=None,
-        model_config=SimpleNamespace(runner_type=runner, dtype=torch.bfloat16),
+        model_config=SimpleNamespace(
+            runner_type=runner, dtype=torch.bfloat16, hf_config=SimpleNamespace(model_type=model_type)
+        ),
         cache_config=SimpleNamespace(cache_dtype="auto", block_size=128),
         parallel_config=SimpleNamespace(
             prefill_context_parallel_size=pcp,
@@ -59,6 +62,7 @@ def test_pa_nz_flag_preserves_c8_target_draft_and_pcp_routes(enabled, pcp, mode,
     scope = {
         "torch": torch,
         "get_current_vllm_config": lambda: config,
+        "vllm_version_is": lambda version: version == "0.30.0",
         "get_ascend_config": lambda: SimpleNamespace(mla_cache_mode=mode, enable_kv_nz=False),
         "get_current_hardware_profile": lambda: SimpleNamespace(supports=lambda _: True),
         "HardwareCapability": SimpleNamespace(FP8_ATTENTION="fp8", MLA_FLASH="mla"),
@@ -106,12 +110,12 @@ def test_pa_nz_flag_preserves_c8_target_draft_and_pcp_routes(enabled, pcp, mode,
         use_mla_rope=False,
         layer_name="draft.layer" if draft_prefix else "target.layer",
     )
-    expected_pa_nz = enabled and mode == "C16" and runner != "draft" and pcp == 1
+    expected_pa_nz = enabled and mode == "C16" and runner != "draft" and pcp == 1 and model_type != "kimi_k31"
     assert impl.use_flashmla_pa_nz is expected_pa_nz
     assert impl.flash_mla_layout == ("pa_nz" if expected_pa_nz else "pa_bbnd")
     assert impl.kimi_c8_mode is (mode == "C8" and not draft_prefix)
     assert impl.is_draft_cache is (mode == "C8" and draft_prefix)
-    assert impl.use_flashmla is (pcp == 1 and not impl.kimi_c8_mode)
+    assert impl.use_flashmla is (pcp == 1 and not impl.kimi_c8_mode and model_type != "kimi_k31")
     if expected_pa_nz:
         validate.assert_called_once_with()
     else:

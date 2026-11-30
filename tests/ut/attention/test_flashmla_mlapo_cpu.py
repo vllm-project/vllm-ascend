@@ -400,7 +400,7 @@ def test_forward_routes_token_fused_decode_with_real_eligibility_helper(case, ex
         "maybe_save_kv_layer_to_connector": Mock(),
         "wait_for_kv_layer_from_connector": Mock(),
     }
-    bind(impl, namespace, "forward")
+    bind(impl, namespace, "_stage_gate", "_late_fork_gate", "forward")
     output = torch.empty(tokens, 12 * 128)
     assert impl.forward("mla", torch.zeros(tokens, 16), history, metadata, output) is output
     torch.testing.assert_close(output, torch.ones_like(output))

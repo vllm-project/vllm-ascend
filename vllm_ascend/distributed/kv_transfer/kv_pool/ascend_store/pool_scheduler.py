@@ -10,12 +10,14 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadat
 from vllm.logger import logger
 from vllm.utils.network_utils import make_zmq_socket
 from vllm.v1.core.block_pool import BlockPool
-from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     MambaSpec,
+    RSWASpec,
+    SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
 from vllm.v1.outputs import KVConnectorOutput
@@ -124,6 +126,21 @@ class KVPoolScheduler:
         self.use_eagle = use_eagle_fn() is True if callable(use_eagle_fn) else False
         self.original_block_size = infer_group_block_sizes(vllm_config.cache_config.block_size, kv_cache_groups)
         self.cacheable_group_ids = infer_cacheable_group_ids(kv_cache_groups)
+        self.swa_group_ids = {
+            group_id
+            for group_id in self.cacheable_group_ids
+            if kv_cache_groups is not None
+            and (
+                isinstance(kv_cache_groups[group_id].kv_cache_spec, (SlidingWindowSpec, RSWASpec))
+                or (
+                    isinstance(kv_cache_groups[group_id].kv_cache_spec, UniformTypeKVCacheSpecs)
+                    and any(
+                        isinstance(spec, (SlidingWindowSpec, RSWASpec))
+                        for spec in kv_cache_groups[group_id].kv_cache_spec.kv_cache_specs.values()
+                    )
+                )
+            )
+        }
         cacheable_block_sizes = [self.original_block_size[i] for i in self.cacheable_group_ids]
         if (
             self.use_layerwise
@@ -159,6 +176,7 @@ class KVPoolScheduler:
         self._loading_req_ids: set[str] = set()
 
         self._block_pool: BlockPool | None = None
+        self._kv_cache_manager: KVCacheManager | None = None
         self.sending_event_id = 0
         # {event_id, flattened block_ids}
         self.sending_blocks: dict[int, list[int]] = {}
@@ -930,6 +948,7 @@ class KVPoolScheduler:
             raise ValueError(f"Request {req_id} is not in _unfinished_requests, but it is scheduled to be cached")
         if new_block_ids is not None:
             request_tracker.update(new_block_ids, request.num_computed_tokens)
+        self._sync_swa_block_ids(request_tracker)
         load_spec = None
         if self.layerwise_offload and num_current_tokens > 0:
             load_spec = LoadSpec(
@@ -948,6 +967,16 @@ class KVPoolScheduler:
             request.prompt_token_ids,
             force_skip_save,
         )
+
+    def _sync_swa_block_ids(self, tracker: RequestTracker) -> None:
+        """Use the current request table rather than retained SWA block IDs."""
+        if not self.swa_group_ids:
+            return
+        assert self._kv_cache_manager is not None
+        current_ids = self._kv_cache_manager.get_block_ids(tracker.req_id)
+        for group_id in self.swa_group_ids:
+            if group_id < len(current_ids) and group_id < len(tracker.allocated_block_ids_by_group):
+                tracker.allocated_block_ids_by_group[group_id][:] = current_ids[group_id]
 
     def _process_async_load_request(
         self,
@@ -1012,17 +1041,11 @@ class KVPoolScheduler:
             scheduler_output.preempted_req_ids,
             self._loading_req_ids.copy(),
         )
-        # Immediate block free: requests finished in the previous output
-        # processing and requests preempted by this schedule released their
-        # blocks; the worker fences their queued saves before reuse.
-        meta.released_req_ids = set(scheduler_output.preempted_req_ids or ()) | set(
-            scheduler_output.finished_req_ids or ()
-        )
 
         for request in scheduler_output.scheduled_new_reqs:
             req_meta = self._process_new_request(request, scheduler_output, force_skip_save)
             if req_meta is not None:
-                self.touch_sending_mamba_blocks(req_meta)
+                self.retain_blocks_for_save(req_meta)
                 meta.add_request(req_meta)
 
         cached_reqs = scheduler_output.scheduled_cached_reqs
@@ -1057,7 +1080,7 @@ class KVPoolScheduler:
                         force_skip_save,
                     )
                 if req_meta is not None:
-                    self.touch_sending_mamba_blocks(req_meta)
+                    self.retain_blocks_for_save(req_meta)
                     meta.add_request(req_meta)
 
         request_ids = [req.req_id for req in scheduler_output.scheduled_new_reqs]
@@ -1065,7 +1088,7 @@ class KVPoolScheduler:
             if request_id not in request_ids and request_id not in cached_reqs.req_ids:
                 req_meta = self._process_async_load_request(request_id, request, block_ids)
                 if req_meta is not None:
-                    self.touch_sending_mamba_blocks(req_meta)
+                    self.retain_blocks_for_save(req_meta)
                     meta.add_request(req_meta)
 
         return meta
@@ -1079,22 +1102,21 @@ class KVPoolScheduler:
         self.sending_event_id += 1
         return using_id
 
-    def touch_sending_mamba_blocks(self, req_meta: ReqMeta):
-        """
-        keep the reference of all non-null mamba blocks that will send to external kv store
-        """
-        if not self.use_hybrid or not self.num_speculative_blocks_by_group or not req_meta.can_save:
+    def retain_blocks_for_save(self, req_meta: ReqMeta):
+        """Hold SWA and Mamba source blocks until all workers finish saving."""
+        if self.use_layerwise or not req_meta.can_save:
             return
-        # Layerwise transfer frees mamba blocks layer by layer on its own
-        # completion path (see KVCacheStoreSendingThread); bulk-touching them
-        # here would double-reference the block pool and leak blocks.
-        if self.use_layerwise:
+        scratch_blocks_by_group = dict.fromkeys(self.swa_group_ids, 0) | self.num_speculative_blocks_by_group
+        if not scratch_blocks_by_group:
             return
-        using_event_id = self.get_sending_event_id()
-        req_meta.event_id = using_event_id
         current_step_sending: list[int] = []
-        for group_id, num_speculative_blocks in self.num_speculative_blocks_by_group.items():
-            group_block_ids = req_meta.block_ids_by_group[group_id]
+        # Running requests can refresh their block table before the sender reads it.
+        req_meta.block_ids_by_group = req_meta.block_ids_by_group.copy()
+        for group_id, group_block_ids in enumerate(req_meta.block_ids_by_group):
+            num_speculative_blocks = scratch_blocks_by_group.get(group_id)
+            if num_speculative_blocks is None:
+                continue
+            req_meta.block_ids_by_group[group_id] = group_block_ids.copy()
             # The last num_speculative_blocks slots are speculative scratch
             # blocks that the allocator relocates in place; relocation requires
             # them exclusively owned (ref_cnt == 1), so they must never be
@@ -1103,6 +1125,11 @@ class KVPoolScheduler:
                 group_block_ids[:-num_speculative_blocks] if num_speculative_blocks > 0 else group_block_ids
             )
             current_step_sending.extend([block_id for block_id in non_spec_block_ids if block_id > 0])
+        if not current_step_sending:
+            return
+
+        using_event_id = self.get_sending_event_id()
+        req_meta.event_id = using_event_id
         logger.debug("event: %s touch blocks: %s", using_event_id, current_step_sending)
         assert self._block_pool is not None
         self._block_pool.touch([self._block_pool.blocks[block_id] for block_id in current_step_sending])
@@ -1110,9 +1137,7 @@ class KVPoolScheduler:
         self.sending_blocks[using_event_id] = current_step_sending
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
-        """
-        hand the connector_output, free non-null mamba blocks and so on.
-        """
+        """Process receive completions and release acknowledged bulk-save references."""
         self.update_finished_recving(connector_output.finished_recving)
 
         meta = connector_output.kv_connector_worker_meta
@@ -1140,7 +1165,7 @@ class KVPoolScheduler:
         request: "Request",
         block_ids: list[int],
     ) -> tuple[bool, dict[str, Any] | None]:
-        """Allow the scheduler to free blocks after synchronous saving."""
+        """Release request ownership; bulk save events hold their own block references."""
         return False, None
 
     def request_finished_all_groups(
@@ -1148,8 +1173,11 @@ class KVPoolScheduler:
         request: "Request",
         block_ids: tuple[list[int], ...],
     ) -> tuple[bool, dict[str, Any] | None]:
-        """Allow the scheduler to free all groups after synchronous saving."""
+        """Release request ownership across all groups."""
         return False, None
+
+    def bind_kv_cache_manager(self, kv_cache_manager: KVCacheManager) -> None:
+        self._kv_cache_manager = kv_cache_manager
 
     def bind_gpu_block_pool(self, gpu_block_pool: "BlockPool") -> None:
         self._block_pool = gpu_block_pool

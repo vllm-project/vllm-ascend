@@ -82,6 +82,7 @@ from vllm_ascend.device.paged_mla_cache_read import load_mla_cache_rows_by_slots
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import record_attention_compute_start
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
 from vllm_ascend.ops.triton.dcp.dcp_a2a import exchange_and_combine_dcp_output, pack_dcp_output_lse
+from vllm_ascend.ops.triton.flash_attention_output import flash_attention_gate, register_flash_attention_gate_warmup
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
 from vllm_ascend.quantization.methods import (
     AscendW8A8DynamicLinearMethod,
@@ -98,6 +99,7 @@ from vllm_ascend.utils import (
     maybe_trans_nz,
     mla_gate_stream,
     npu_stream_switch,
+    vllm_version_is,
     weak_ref_tensors,
 )
 from vllm_ascend.worker.npu_input_batch import NPUInputBatch
@@ -372,8 +374,10 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
         self.kimi_c8_static_fp8 = getattr(kv_cache_spec, "static_fp8_pa_nz", False) is True
         self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
         self.pcp_enabled = self.pcp_size > 1
+        self.use_pcp = self.pcp_enabled
         self.is_pcp_decode_sharded = is_pcp_decode_sharding_enabled(vllm_config)
         self.dcp_enabled = enable_dcp()
+        self.use_dcp = self.dcp_enabled
 
         scheduler_config = vllm_config.scheduler_config
 
@@ -1142,7 +1146,28 @@ class AscendMLAImpl(MLAAttentionImpl):
         self.kv_b_proj = kwargs["kv_b_proj"]
         self.o_proj = kwargs["o_proj"]
         self.g_proj = kwargs.get("g_proj")
-        self.use_output_gate = self.g_proj is not None
+        # vLLM main fuses Kimi-K3's output gate into the QKV-A projection as a
+        # trailing shard, making its per-rank layout ``[q_a | kv_a | gate]`` and
+        # dropping the standalone ``g_proj``. Release v0.32.0 keeps the separate
+        # ``g_proj`` and a two-shard projection.
+        if vllm_version_is("0.30.0") or vllm_version_is("0.32.0"):
+            self.qkv_a_gate_fused = False
+            self.use_output_gate = self.g_proj is not None
+        else:
+            # The plain MLA projection also only has the two latent shards, so
+            # the shard count identifies the fused layout without importing the
+            # Kimi-specific linear class.
+            fused_output_sizes = getattr(self.fused_qkv_a_proj, "output_sizes", None)
+            self.qkv_a_gate_fused = fused_output_sizes is not None and len(fused_output_sizes) == 3
+            self.use_output_gate = self.g_proj is not None or self.qkv_a_gate_fused
+        if self.g_proj is not None:
+            register_flash_attention_gate_warmup(self.vllm_config.model_config.dtype, self.num_heads * self.v_head_dim)
+        if self.qkv_a_gate_fused:
+            register_flash_attention_gate_warmup(
+                self.vllm_config.model_config.dtype,
+                self.num_heads * self.v_head_dim,
+                gate_prefix=self.q_lora_rank + self.kv_lora_rank + self.qk_rope_head_dim,
+            )
         self._gate_stream: torch.npu.Stream | None = None
         self._gate_in_event: torch.npu.Event | None = None
         self._gate_done_event: torch.npu.Event | None = None
@@ -1163,6 +1188,8 @@ class AscendMLAImpl(MLAAttentionImpl):
         self.dcp_size = self.vllm_config.parallel_config.decode_context_parallel_size
         self.dcp_rank = get_dcp_group().rank_in_group if self.dcp_size > 1 else 0
         self.dcp_enabled = self.dcp_size > 1
+        self.use_pcp = self.pcp_enabled
+        self.use_dcp = self.dcp_enabled
         self.is_pcp_decode_sharded = is_pcp_decode_sharding_enabled(self.vllm_config)
         self.kv_a_proj_with_mqa = kwargs.get("kv_a_proj_with_mqa")
         self.kv_a_layernorm = kwargs.get("kv_a_layernorm")
@@ -1176,6 +1203,9 @@ class AscendMLAImpl(MLAAttentionImpl):
 
         self.speculative_config = self.vllm_config.speculative_config
         self.is_draft_model = self.vllm_config.model_config.runner_type == "draft"
+        # Replicated MLA layers use ordinary, non-interleaved KV.
+        if not self.use_pcp and not self.use_dcp:
+            self.supports_mtp_with_cp_non_trivial_interleave_size = True
         self.enable_mlapo = not self.is_draft_model and enabling_mlapo(self.vllm_config)
 
         self._kimi_c8_enabled = getattr(ascend_config, "mla_cache_mode", "C16") == "C8"
@@ -1215,6 +1245,7 @@ class AscendMLAImpl(MLAAttentionImpl):
         self.flash_mla_layout = (
             "pa_nz"
             if self.flash_mla_pa_nz_requested
+            and self.vllm_config.model_config.hf_config.model_type != "kimi_k31"
             and not self.is_draft_model
             and not self._kimi_c8_enabled
             and not self.flash_mla_feature_mode
@@ -1304,7 +1335,8 @@ class AscendMLAImpl(MLAAttentionImpl):
             # _validate_flash_mla_pa_nz_layer().
             return True
         config = self.vllm_config
-        if getattr(self, "kimi_c8_mode", False):
+        # K3.1 drafts and static C8 have separate cache/operator contracts.
+        if config.model_config.hf_config.model_type == "kimi_k31" or getattr(self, "kimi_c8_mode", False):
             return False
         if not getattr(config, "use_v2_model_runner", False):
             return False
@@ -4713,7 +4745,7 @@ class AscendMLAImpl(MLAAttentionImpl):
             o_proj_input[num_decode_tokens:num_actual_tokens] = output_prefill
         if self._gate is not None:
             self._join_gate()
-            o_proj_input.mul_(torch.sigmoid(self._gate))
+            flash_attention_gate(o_proj_input, self._gate)
             # Drop the reference: a padded prefill gate can be large and the
             # next step's fork replaces it anyway.
             self._gate = None

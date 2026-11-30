@@ -1315,7 +1315,7 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
         kwargs["invalid_block_ids"].add(7)
         self.assertEqual(worker.get_block_ids_with_load_errors(), {7})
 
-    def test_wait_for_save_submits_batch_without_joining_queue(self):
+    def test_wait_for_save_submits_batch_without_draining_queue(self):
         worker = self._make_worker()
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import KVCacheStoreSendingThread
 
@@ -1338,11 +1338,15 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
             worker.wait_for_save(meta)
         worker.kv_send_thread.add_save_batch.assert_called_once_with([req])
         worker.kv_send_thread.request_queue.join.assert_not_called()
+        worker.kv_send_thread.raise_if_failed.assert_called_once_with()
         self.assertIs(worker._previous_save_batch, save_batch)
 
-    def test_wait_for_save_skip_non_save(self):
+    def test_wait_for_save_skips_queue_without_new_saves(self):
         worker = self._make_worker()
-        worker.kv_send_thread = MagicMock()
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import KVCacheStoreSendingThread
+
+        worker.kv_send_thread = MagicMock(spec=KVCacheStoreSendingThread)
+        worker.kv_send_thread.request_queue = MagicMock()
 
         req = ReqMeta(
             req_id="r1",
@@ -1356,33 +1360,24 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
         worker.wait_for_save(meta)
         worker.kv_send_thread.add_stored_request.assert_not_called()
         worker.kv_send_thread.request_queue.join.assert_not_called()
+        worker.kv_send_thread.raise_if_failed.assert_called_once_with()
 
-    def test_handle_released_saves_noop_without_send_thread(self):
-        worker = self._make_worker()
-        worker.kv_send_thread = None
-        worker.handle_released_saves({"r1"})
-
-    def test_handle_released_saves_drains_only_released_requests(self):
-        worker = self._make_worker()
+    def test_wait_for_save_propagates_known_sender_failure(self):
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import KVCacheStoreSendingThread
 
-        worker.kv_send_thread = MagicMock(spec=KVCacheStoreSendingThread)
-        released = {"r1", "r2"}
-        worker.handle_released_saves(released)
-        worker.kv_send_thread.raise_if_failed.assert_called_once_with()
-        worker.kv_send_thread.wait_for_requests_saved.assert_called_once_with(released)
-
-    def test_handle_released_saves_skips_layerwise_thread(self):
         worker = self._make_worker()
-        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import KVCacheStoreLayerSendingThread
+        worker.kv_send_thread = MagicMock(spec=KVCacheStoreSendingThread)
+        worker.kv_send_thread.request_queue = MagicMock()
+        worker.kv_send_thread.raise_if_failed.side_effect = RuntimeError("save failed")
+        meta = AscendConnectorMetadata(set(), set())
 
-        # A spec'd layerwise-thread mock has no wait_for_requests_saved member,
-        # so a wrong dispatch would raise AttributeError here.
-        worker.kv_send_thread = MagicMock(spec=KVCacheStoreLayerSendingThread)
-        worker.handle_released_saves({"r1"})
+        with self.assertRaisesRegex(RuntimeError, "save failed"):
+            worker.wait_for_save(meta)
+
+        worker.kv_send_thread.add_save_batch.assert_not_called()
         worker.kv_send_thread.raise_if_failed.assert_called_once_with()
 
-    def test_get_finished_producer_clears_synchronous_completions(self):
+    def test_get_finished_producer_clears_request_level_completions(self):
         worker = self._make_worker(kv_role="kv_producer")
 
         send_thread = MagicMock()
@@ -1495,7 +1490,13 @@ class TestKVPoolWorkerBuildConnectorWorkerMeta(unittest.TestCase):
     def test_build_connector_worker_meta(self):
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import KVCacheStoreSendingThread
 
-        cases = [(False, None, None), (True, None, None), (True, {}, None), (True, {1: 2}, {1: 2})]
+        cases = [
+            (False, None, None),
+            (True, None, None),
+            (True, {}, None),
+            (True, {1: 2}, {1: 2}),
+            (False, {1: 2}, {1: 2}),
+        ]
         for use_mamba, events, expected in cases:
             with self.subTest(use_mamba=use_mamba, events=events):
                 worker = self._make_worker()

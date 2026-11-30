@@ -155,6 +155,8 @@ def test_external_forward_reuses_upstream_dcp_prolog(dcp, causal, speculative, h
         "mla_preprocess_prolog_v3",
         "_get_dcp_current_kv_workspace",
         "wait_flash_mla_metadata",
+        "_stage_gate",
+        "_late_fork_gate",
         "forward",
     ):
         setattr(impl, name, MethodType(load(MLA, name, scope, "AscendMLAImpl"), impl))

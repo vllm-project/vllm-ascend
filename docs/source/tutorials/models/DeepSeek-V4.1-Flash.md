@@ -107,7 +107,7 @@ Use the same image version on every node in a deployment.
 === "950DT products"
 
     The official image includes CANN `{{ release_cann_version }}` and the
-    inference runtime. Prepare Ascend HDK `{{ release_hdk_version }}` on each
+    inference runtime. Prepare Ascend HDK `{{ release_hdk_version_a5 }}` on each
     host and verify the driver and firmware with `npu-smi info`; see the
     [validated software stack](../../getting_started/installation.md#installation-hardware-software-stack).
     The command below uses the Ubuntu image. For openEuler, replace its
@@ -258,6 +258,16 @@ use the matching vLLM revision recorded in
 `.github/vllm-main-verified.commit` on the selected branch.
 
 ## 5 Online Service Deployment
+
+!!! warning
+
+    On a low-memory server, for example a 1 TB machine, free the host from
+    long-lived large memory consumers before deploying, so that enough
+    contiguous 2 MB host pages are available. Otherwise a pinned host
+    allocation can fail with `207001` or `EL0018 ... Insufficient_Host_Memory`
+    during startup or serving, even though the host has free memory. See
+    [FAQ 26](../../faqs.md#faq-host-pinned-memory-207001) for checks and
+    recovery commands.
 
 ### 5.1 Single-Node Colocated Deployment
 

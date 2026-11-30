@@ -322,7 +322,7 @@ def builder(monkeypatch):
 
     monkeypatch.setattr(mla_v1.MLACommonMetadataBuilder, "__init__", parent)
     monkeypatch.setattr(mla_v1, "enable_dcp", lambda: False)
-    monkeypatch.setattr(mla_v1, "get_ascend_config", lambda: Ns())
+    monkeypatch.setattr(mla_v1, "get_ascend_config", lambda: Ns(enable_multi_streams=False))
     spec = AscendMLAAttentionSpec(
         block_size=1664, num_kv_heads=1, head_size=576, dtype=torch.float8_e4m3fn, static_fp8_pa_nz=True
     )
