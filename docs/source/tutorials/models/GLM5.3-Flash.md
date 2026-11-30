@@ -102,6 +102,25 @@ If you want to deploy multi-node environment, you need to verify multi-node comm
 Select an image for your hardware and start a container on each node.
 Refer to [Using Docker](../../getting_started/installation.md#installation-prebuilt-image) for details.
 
+The `-v /root/.cache:/root/.cache` option mounts the host's model cache at the
+same path inside the container. If the weights are elsewhere, add
+`-v /absolute/host/checkpoint-directory:/models` and set `MODEL_PATH` (or the model
+argument to `vllm serve`) to `/models`. Check that
+`config.json` and the weight files are visible at that container path.
+`IMAGE` selects the software build; `NAME` identifies the container on its host.
+
+`--rm` removes the container when its main process exits. For a container that
+you want to reuse, omit `--rm`; resume it with `docker start -ai "$NAME"`.
+To leave an attached session without stopping it, use Ctrl-P followed by Ctrl-Q.
+With a detached container, enter it with `docker exec -it "$NAME" bash`.
+Adding `--privileged` is not required for container persistence.
+
+Run `npu-smi info` inside each container before starting vLLM. If it reports
+that the device is already used, check for other containers assigned the same
+NPUs using the [Ascend device-occupancy troubleshooting procedure](https://www.hiascend.com/document/caselibrary/detail/topic_0000002238354198).
+Coordinate with their owners before stopping them; an empty compute-process
+list alone does not establish that a container has released its devices.
+
 === "950DT products"
 
     Start the Docker container on each node.
@@ -505,7 +524,24 @@ Before starting any role script, verify [Multi-node Communication Environment](.
 
 The 950DT products, A3 series and A2 series deployments use the same `launch_online_dp.py` script to
 start one vLLM process per local DP rank. Save it on every Prefill and Decode
-node before following the platform-specific instructions below.
+node before following the platform-specific instructions below. Save the
+code block below as `launch_online_dp.py` in the same working directory as the
+role scripts on each node. Use this tutorial's launcher, rather than a different
+copy found in an older image; its arguments and DP1 handling are part of these
+examples. Use `python3` in the same environment as `vllm`.
+
+With `--net=host`, `LOCAL_IP` is this host's peer-reachable communication IP,
+and `NIC_NAME` is the interface that owns it. Inspect them inside the container:
+
+```shell
+ip -br -4 addr
+ip route get "<PEER_HOST_IP>"
+```
+
+The route's `src` and `dev` identify the selected source IP and interface.
+Confirm they are the intended communication network on both hosts. Use that
+interface for the socket variables and its IP for `HCCL_IF_IP` and
+`VLLM_HOST_IP`; do not use `127.0.0.1` for endpoints advertised to another host.
 
 ```python
 import argparse
@@ -578,6 +614,15 @@ if __name__ == "__main__":
     for process in processes:
         process.join()
 ```
+
+Check the saved launcher before starting any ranks:
+
+```shell
+python3 ./launch_online_dp.py --help
+```
+
+The output must include `--template` and `--pcp-size`. If either is missing,
+replace the local copy with the code block above.
 
 The launcher passes visible devices, engine port, global DP size, DP rank, DP
 address, DP RPC port, TP size, and PCP size to each role script as `$1` through
@@ -752,7 +797,7 @@ For DP>1, the launcher executes the role script without filtering.
 
         ```shell
         P0_IP="<P0_IP>"
-        python launch_online_dp.py --template ./run_dp_template.sh \
+        python3 launch_online_dp.py --template ./run_dp_template.sh \
             --dp-size 1 --tp-size 1 --pcp-size 8 --dp-size-local 1 \
             --dp-rank-start 0 --dp-address "$P0_IP" --dp-rpc-port 12325 \
             --vllm-start-port 8000
@@ -762,7 +807,7 @@ For DP>1, the launcher executes the role script without filtering.
 
         ```shell
         D0_IP="<D0_IP>"
-        python launch_online_dp.py --template ./run_dp_template.sh \
+        python3 launch_online_dp.py --template ./run_dp_template.sh \
             --dp-size 8 --tp-size 1 --dp-size-local 8 \
             --dp-rank-start 0 --dp-address "$D0_IP" --dp-rpc-port 12325 \
             --vllm-start-port 8000
@@ -776,7 +821,7 @@ For DP>1, the launcher executes the role script without filtering.
     P0_IP="<P0_IP>"
     D0_IP="<D0_IP>"
 
-    python /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
+    python3 /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
         --host 0.0.0.0 --port 8000 \
         --prefiller-hosts "$P0_IP" --prefiller-ports 8000 \
         --decoder-hosts "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" \
@@ -840,7 +885,8 @@ For DP>1, the launcher executes the role script without filtering.
     communication; the socket interface variables still select the host
     network. Adjust the resource configuration for other network topologies.
 
-    Start Decode first, then Prefill. In another terminal, check `<DECODE_NODE_IP>:9900/health` through port `9907` and `<PREFILL_NODE_IP>:9081/health` through port `9082` with `curl --fail`. Start the proxy only after all ten endpoints respond successfully; inspect each launcher terminal if a rank fails to initialize.
+    Save both role scripts first; their listing order is not the startup order.
+    Run the Decode launch command first, then the Prefill launch command. In another terminal, check `<DECODE_NODE_IP>:9900/health` through port `9907` and `<PREFILL_NODE_IP>:9081/health` through port `9082` with `curl --fail`. Start the proxy only after all ten endpoints respond successfully; inspect each launcher terminal if a rank fails to initialize.
 
     ##### A3 series Serving Scripts and Startup Commands
 
@@ -913,7 +959,7 @@ For DP>1, the launcher executes the role script without filtering.
     The launcher assigns API ports `9081-9082`.
 
     ```shell
-    python launch_online_dp.py \
+    python3 launch_online_dp.py \
       --template ./run_p.sh \
       --dp-size 2 \
       --tp-size 1 \
@@ -991,7 +1037,7 @@ For DP>1, the launcher executes the role script without filtering.
     IP. The launcher assigns API ports `9900-9907`.
 
     ```shell
-    python launch_online_dp.py \
+    python3 launch_online_dp.py \
       --template ./run_d.sh \
       --dp-size 8 \
       --tp-size 2 \
@@ -1021,7 +1067,7 @@ For DP>1, the launcher executes the role script without filtering.
     D_PORT0=${D_PORT0:-9900}
 
     unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
-    python /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
+    python3 /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
       --host 0.0.0.0 \
       --port 8081 \
       --prefiller-hosts $(printf "$P_IP %.0s" $(seq 1 "$P_N")) \
@@ -1203,7 +1249,7 @@ For DP>1, the launcher executes the role script without filtering.
 
     ```shell
     # P0
-    python launch_online_dp.py \
+    python3 launch_online_dp.py \
       --template ./run_p0.sh \
       --dp-size 2 \
       --tp-size 1 \
@@ -1215,7 +1261,7 @@ For DP>1, the launcher executes the role script without filtering.
       --vllm-start-port 9081
 
     # P1
-    python launch_online_dp.py \
+    python3 launch_online_dp.py \
       --template ./run_p1.sh \
       --dp-size 2 \
       --tp-size 1 \
@@ -1350,7 +1396,7 @@ For DP>1, the launcher executes the role script without filtering.
 
     ```shell
     # D0
-    python launch_online_dp.py \
+    python3 launch_online_dp.py \
       --template ./run_d0.sh \
       --dp-size 8 \
       --tp-size 2 \
@@ -1360,7 +1406,7 @@ For DP>1, the launcher executes the role script without filtering.
       --vllm-start-port 9900
 
     # D1
-    python launch_online_dp.py \
+    python3 launch_online_dp.py \
       --template ./run_d1.sh \
       --dp-size 8 \
       --tp-size 2 \
@@ -1406,7 +1452,7 @@ For DP>1, the launcher executes the role script without filtering.
     D1_IP="${D1_IP:-<DECODE_NODE1_IP>}"
 
     unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
-    python /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
+    python3 /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
       --host 0.0.0.0 \
       --port 8081 \
       --prefiller-hosts "$P0_IP" \
@@ -1791,7 +1837,7 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
        the configured DDR pool memory.
 
        ```shell
-       python launch_online_dp.py --template ./run_d.sh \
+       python3 launch_online_dp.py --template ./run_d.sh \
          --dp-size 8 --tp-size 2 --dp-address "<DECODE_NODE_IP>" \
          --vllm-start-port 9900
        ```
@@ -1801,7 +1847,7 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
        the configured DDR pool memory.
 
        ```shell
-       python launch_online_dp.py --template ./run_p.sh \
+       python3 launch_online_dp.py --template ./run_p.sh \
          --dp-size 2 --tp-size 1 --pcp-size 8 --dp-address "<PREFILL_NODE_IP>" \
          --vllm-start-port 9081
        ```
@@ -2130,7 +2176,7 @@ Refer to [Using AISBench for performance evaluation](../../developer_guide/evalu
 
 ### 8.2 Using vLLM Benchmark
 
-Refer to [vllm benchmark](https://docs.vllm.ai/en/latest/benchmarking/) for more details.
+Follow the [vLLM-Ascend performance benchmark guide](../../developer_guide/performance_and_debug/performance_benchmark.md) for setup and workload examples. The [upstream vLLM benchmark reference](https://docs.vllm.ai/en/latest/benchmarking/) documents the shared benchmark CLI.
 
 ## 9 Performance Tuning
 
@@ -2154,6 +2200,13 @@ and role-specific settings when reproducing the deployment.
 
 The settings below refer to the [A3 series PD example](#glm53-flash-5-3-a3).
 Use the role-specific values in the 950DT products example when deploying on that hardware.
+
+These values are a starting point for the stated A3 topology, not universal
+optima. A3 W8A8/INT8 and 950DT MXFP8/FP8 use different execution and memory
+layouts, so do not copy all optimization switches between them. For supported
+options and constraints, see [Additional Configuration](../../user_guide/configuration/additional_config.md),
+[Context Parallelism](../../user_guide/feature_guide/context_parallel.md) and
+[Graph Mode](../../user_guide/feature_guide/graph_mode.md).
 
 - Tune `--max-num-seqs` and `--max-num-batched-tokens` independently on each
   role. The reference uses 32 sequences and 16384 batched tokens on Prefill,
@@ -2192,3 +2245,31 @@ For common environment, installation, and general parameter issues, please refer
 - **Q: Does GLM-5.3-Flash support `enable_thinking: false`?**
 
   A: No, GLM-5.3-Flash does not support `enable_thinking`.
+
+- **Q: What if A3 PD startup fails with host pinned-memory error 207001 / EL0018?**
+
+  A: This is a host pinned-memory allocation failure, not by itself evidence
+  that NPU HBM is exhausted. Check the first failing worker log, available
+  host memory and possible host-memory fragmentation before changing NPU
+  memory limits.
+  On a stack supporting `pin_memory_expandable_segments`, add it to the existing
+  allocator setting in **both role scripts**, before starting their workers:
+
+  ```shell
+  export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True,pin_memory_expandable_segments:True
+  ```
+
+  This option requires TorchNPU 7.3.0+, Ascend HDK 25.5.0+ and CANN 8.5.0+,
+  according to the [TorchNPU allocator reference](https://github.com/Ascend/pytorch/blob/master/docs/zh/api/environment_variable/memory_management/PYTORCH_NPU_ALLOC_CONF.md).
+  It cannot be combined with `pinned_mem_register:True`. Retain other compatible
+  allocator options already required by your environment. This is a conditional
+  workaround; check all role endpoints again after restarting the affected services.
+
+- **Q: What if `vllm serve` rejects `--use-replayssm`?**
+
+  A: The running image and the selected tutorial configuration are incompatible.
+  Record `vllm --version` and `python3 -m pip show vllm vllm-ascend torch-npu`,
+  and use the image specified in Section 4 on both roles. An early fixed RC image
+  does not necessarily contain the maintenance updates in a release-branch
+  nightly image. Do not simply remove the flag from a configuration that relies
+  on it; use the matching image or the tutorial for that image revision.
