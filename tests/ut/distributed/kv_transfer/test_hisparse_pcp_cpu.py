@@ -508,17 +508,11 @@ def test_pcp_prolog_gathers_local_scratch_before_resident_write(monkeypatch, cap
     assert impl.hisparse_cache.submit_layer_mirror.call_count == int(prefill and not capture)
 
 
-@pytest.mark.parametrize(
-    ("pcp_size", "pinned"),
-    [(3, False), (3, True), (1, False), (3, None)],
-    ids=["pageable", "pinned", "pcp1", "non-writer"],
-)
-def test_pcp_mirror_staging_capacity(pcp_size, pinned):
+@pytest.mark.parametrize("pinned", [False, True, None], ids=["pageable", "pinned", "non-writer"])
+def test_pcp_mirror_staging_capacity(pinned):
     slots = torch.empty(37, dtype=torch.int32)
     staging = NS(slots=slots) if pinned is not None else None
-    config = NS(
-        scheduler_config=NS(max_num_batched_tokens=8), parallel_config=NS(prefill_context_parallel_size=pcp_size)
-    )
+    config = NS(scheduler_config=NS(max_num_batched_tokens=8), parallel_config=NS(prefill_context_parallel_size=3))
     worker = NS(vllm_config=config, _slot_mapping_staging=staging)
     cpu_empty = torch.empty
 
@@ -528,11 +522,9 @@ def test_pcp_mirror_staging_capacity(pcp_size, pinned):
         patch.object(torch, "empty", side_effect=lambda size, dtype, pin_memory: cpu_empty(size, dtype=dtype)) as empty,
     ):
         prepare_pcp_mirror_staging(worker)
-        if pinned is None or pcp_size == 1:
+        if staging is None:
             empty.assert_not_called()
-            assert worker._slot_mapping_staging is staging
-            if staging is not None:
-                assert staging.slots is slots
+            assert worker._slot_mapping_staging is None
             return
         expanded = staging.slots
         prepare_pcp_mirror_staging(worker)

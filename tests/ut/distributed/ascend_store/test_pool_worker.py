@@ -579,6 +579,21 @@ class TestPCPPoolWorker(unittest.TestCase):
                     self.assertIs(recv_thread.call_args.args[1], worker.token_database)
                     self.doCleanups()
 
+        with self.subTest(layout="hisparse"):
+            worker = make_worker(
+                self,
+                kv_role="kv_both",
+                pcp_size=2,
+                pcp_rank=1,
+                tp_size=4,
+                tp_rank=2,
+                extra_config={"load_async": True},
+            )
+            worker.kv_cache_config.hisparse_host_num_blocks = 8
+            worker._start_kv_transfer_threads()
+            self.assertEqual(recv_thread.call_args.kwargs["kvpp_rank"], 6)
+            self.assertIs(recv_thread.call_args.kwargs["hisparse_layout"], True)
+
 
 class TestDFlashLayerwiseKV(unittest.TestCase):
     def make_worker(self, kv_role="kv_both", reuse=False):
@@ -1757,8 +1772,6 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
     def test_transfer_threads_use_grouped_block_sizes(self, send_thread, recv_thread):
         worker = self._make_worker(kv_role="kv_both", extra_config={"backend": "mooncake", "load_async": True})
         worker.grouped_block_size = [128, 128, 128, 128, 8, 32]
-        worker.kv_cache_config.hisparse_host_num_blocks = 8
-        worker.kvpp_rank = 5
 
         worker._start_kv_transfer_threads()
 
@@ -1766,8 +1779,6 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
         self.assertEqual(recv_thread.call_args.args[2], worker.grouped_block_size)
         self.assertIsNone(send_thread.call_args.kwargs["worker"])
         self.assertIsNone(recv_thread.call_args.kwargs["worker"])
-        self.assertEqual(recv_thread.call_args.kwargs["kvpp_rank"], 5)
-        self.assertTrue(recv_thread.call_args.kwargs["hisparse_layout"])
         for thread in (send_thread.return_value, recv_thread.return_value):
             thread.ready_event.wait.assert_called_once_with()
             thread.raise_if_failed.assert_called_once_with()

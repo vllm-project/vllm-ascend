@@ -910,7 +910,7 @@ def test_pcp_pool_keys_preserve_legacy_and_distinguish_topologies():
     parallel.prefill_context_parallel_size = 2
     groups = (CacheGroupSharding(0, 1, 4), CacheGroupSharding(1, 2, 2))
     original = key(groups)
-    assert original.startswith("hisparse-ascendstore-pcp-v1:")
+    assert original == "hisparse-ascendstore-pcp-v1:dfc3458dafe4c986514eac07"
     assert key(groups[::-1]) == original
     assert key((groups[0], CacheGroupSharding(1, 1, 4))) != original
     parallel.prefill_context_parallel_size = 4
