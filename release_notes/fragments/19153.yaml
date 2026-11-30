@@ -1,0 +1,8 @@
+pr: 19153
+entries:
+  - category: bugfix
+    text: Fixed Mamba state copies during ReplaySSM speculative decoding on hybrid
+      models (GLM KDA, Qwen GDN). The temporal token bias was applied to pure SSM
+      layers when copying states for replay, so those layers could read the wrong
+      state slot and corrupt replay results. The bias is now reset for pure SSM
+      layers during replay, matching upstream vLLM.
