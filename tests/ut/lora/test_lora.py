@@ -3,6 +3,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 import torch
+from vllm.lora.layers import LoRAMapping
 from vllm.lora.layers.base import BaseLayerWithLoRA
 from vllm.lora.layers.fused_moe import FusedMoEWithLoRA
 from vllm.lora.punica_wrapper.punica_base import PunicaWrapperBase
@@ -14,6 +15,7 @@ from vllm_ascend.lora.fused_moe import (
     _recover_moe_lora_routing_allgather,
     all2all_lora_indices,
     has_lora,
+    local_token_slots,
     moe_lora_apply_w2,
     moe_lora_apply_w13,
     postprocess_lora_indices,
@@ -151,7 +153,7 @@ def test_moe_lora_apply_skips_empty_ep_rank() -> None:
 def test_allgather_routing_preserves_multi_adapter_and_base_mapping() -> None:
     context = SimpleNamespace(
         top_k=2,
-        punica_wrapper=SimpleNamespace(token_lora_indices=torch.tensor([0, -1, 1])),
+        punica_wrapper=SimpleNamespace(moe_token_slots=torch.tensor([0, -1, 1])),
     )
     topk_ids = torch.tensor([[1, 0], [0, 1], [1, 1]])
     # Original flat rows [0..5] land at these expert-sorted positions.
@@ -206,13 +208,13 @@ def test_reset_lora_indices_drops_only_present_fields() -> None:
 
 
 def test_prepare_lora_indices_pads_inactive_slots() -> None:
-    context = SimpleNamespace(punica_wrapper=SimpleNamespace(token_lora_indices=torch.tensor([3, 1, 0, 9, 9])))
+    context = SimpleNamespace(punica_wrapper=SimpleNamespace(moe_token_slots=torch.tensor([3, 1, 0, 9, 9])))
     prepare_lora_indices(context, num_tokens=3, pad_size=2, tp_size=1, tp_rank=0)
     assert torch.equal(context.split_lora_indices, torch.tensor([3, 1, 0, -1, -1]))
 
 
 def test_prepare_lora_indices_tp_splits_local_rank() -> None:
-    context = SimpleNamespace(punica_wrapper=SimpleNamespace(token_lora_indices=torch.arange(8)))
+    context = SimpleNamespace(punica_wrapper=SimpleNamespace(moe_token_slots=torch.arange(8)))
     prepare_lora_indices(context, num_tokens=8, pad_size=0, tp_size=4, tp_rank=2)
     assert torch.equal(context.split_lora_indices, torch.tensor([4, 5]))
 
@@ -253,7 +255,10 @@ def test_all2all_lora_indices_skips_missing_permuted() -> None:
 
 
 def test_all2all_lora_indices_restores_dtype_after_exchange() -> None:
-    context = SimpleNamespace(permuted_lora_indices=torch.tensor([1, 2], dtype=torch.int32))
+    context = SimpleNamespace(
+        punica_wrapper=SimpleNamespace(moe_lora_slot_ids=None),
+        permuted_lora_indices=torch.tensor([1, 2], dtype=torch.int32),
+    )
     exchanged = torch.tensor([7, 8], dtype=torch.int64)
     handle = Mock()
     with patch(
@@ -387,3 +392,29 @@ def test_packed_single_lora_matmul(add_inputs: bool) -> None:
     if add_inputs:
         expected.add_(original)
     torch.testing.assert_close(y, expected)
+
+
+def test_cross_dp_graph_rows_follow_live_mapping_on_replay():
+    # Keep the same four-row view as a captured graph while real batches
+    # grow, shrink and switch adapter slots.
+    wrapper = object.__new__(PunicaWrapperNPU)
+    PunicaWrapperBase.__init__(wrapper, 4, 4, "cpu")
+    wrapper._single_lora_mask = None
+    wrapper.moe_lora_slot_ids = torch.tensor([11, 22])
+    context = SimpleNamespace(punica_wrapper=wrapper)
+
+    def update(ids):
+        wrapper._update_base_metadata(LoRAMapping(ids, ids, is_prefill=False), [11, 22], 3, 100)
+
+    def read_bucket(slot_buffer):
+        wrapper._token_lora_indices = slot_buffer
+        return local_token_slots(context, 4)
+
+    update((11,))
+    storage = wrapper._token_lora_indices
+    replay = torch.jit.trace(read_bucket, storage, check_trace=False)
+    torch.testing.assert_close(replay(storage), torch.tensor([0, -1, -1, -1]))
+    update((22, 11, 22))
+    torch.testing.assert_close(replay(storage), torch.tensor([1, 0, 1, -1]))
+    update((0,))
+    torch.testing.assert_close(replay(storage), torch.full((4,), -1))

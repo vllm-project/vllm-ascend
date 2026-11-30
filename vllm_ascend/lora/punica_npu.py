@@ -20,6 +20,8 @@ class PunicaWrapperNPU(PunicaWrapperBase):
     Multi-LoRA, and to provide the interface for the pytorch punica ops.
     """
 
+    moe_lora_slot_ids: torch.Tensor | None = None
+
     def __init__(self, max_num_batched_tokens: int, max_batches: int, device: torch.device | str, **kwargs):
         PunicaWrapperBase.__init__(self, max_num_batched_tokens, max_batches, device)
         refresh_all_lora_classes()
@@ -75,6 +77,12 @@ class PunicaWrapperNPU(PunicaWrapperBase):
                 device=device,
             )
 
+    @property
+    def moe_token_slots(self) -> torch.Tensor:
+        # A replay reads the captured row count even if this step has fewer
+        # real tokens. The unused tail is maintained by _update_base_metadata.
+        return self.token_lora_indices if self.moe_lora_slot_ids is None else self._token_lora_indices
+
     def _update_base_metadata(
         self,
         mapping,
@@ -82,7 +90,15 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         max_loras: int,
         vocab_size: int,
     ) -> None:
+        previous_rows = self.indices_len[0]
         super()._update_base_metadata(mapping, lora_index_to_id, max_loras, vocab_size)
+        if self.moe_lora_slot_ids is not None:
+            # Initialize padding once, then clear only the prefix vacated by
+            # a shorter batch. All lengths are CPU metadata.
+            rows = self.indices_len[0]
+            assert rows is not None
+            if previous_rows is None or rows < previous_rows:
+                self._token_lora_indices[rows:previous_rows].fill_(-1)
         if self._single_lora_mask is None:
             return
 

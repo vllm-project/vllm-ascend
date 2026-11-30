@@ -43,6 +43,8 @@ For a fused PEFT MoE adapter, set `is_3d_lora_weight` to `true`. The expert LoRA
 
 `--max-lora-rank` must be one of 8, 16, 32, or 64, and it must be at least the rank `r` in `adapter_config.json`. `--max-loras 1` keeps a single device slot. That is the setting used by the fast path in the next section.
 
+With cross-DP routed experts, set `--max-loras` to cover the union of adapters used in the same step across ranks that share experts. For example, concurrent requests for A on DP0 and B on DP1 require at least two slots on each expert owner. Each owner must be able to load both adapters from their registered paths.
+
 ### `--fully-sharded-loras`
 
 Without this flag, tensor parallelism shards only part of the LoRA computation. `--fully-sharded-loras` shards the rest as well. Use it when the sequence is long, the rank is high, or the tensor-parallel size is large. It does not change the request `model` name. The checked launches in this page leave it off.
