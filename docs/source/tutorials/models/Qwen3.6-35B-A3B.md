@@ -330,11 +330,11 @@ Start a 950DT container that can access devices 0 and 1, using the container set
 -v /path/to/vllm-ascend:/workspace/vllm-ascend \
 ```
 
-Run P and D in separate terminals inside the container. Both services use the same service NIC, service IP, and local model path; their HTTP and Mooncake ports differ, and their NPU assignments must not overlap. Set `nic_name`, `local_ip`, and `MODEL_PATH` to values for the host. The scripts use Model Runner V2.
+Run P and D in separate terminals inside the container. Both services use the same service NIC, service IP, and `Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8` model; their HTTP and Mooncake ports differ, and their NPU assignments must not overlap. Set `nic_name` and `local_ip` to values for the host. The scripts load the model from ModelScope and use Model Runner V2.
 
 #### 5.2.1 Prefill Service
 
-Create `run_p.sh` on the 950DT host. This service uses device 0, TP=1, DP=1, and HTTP port `30060`.
+Create `run_p.sh` on the 950DT host and set its NIC and IP. This service uses device 0, TP=1, DP=1, and HTTP port `30060`.
 
 ```bash
 #!/usr/bin/env bash
@@ -342,8 +342,8 @@ set -euo pipefail
 
 nic_name="<SERVICE_NIC>"
 local_ip="<LOCAL_SERVICE_IP>"
-MODEL_PATH="<LOCAL_MODEL_PATH>"
 
+export VLLM_USE_MODELSCOPE=True
 export ASCEND_RT_VISIBLE_DEVICES=0
 export VLLM_USE_V2_MODEL_RUNNER=1
 export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
@@ -366,7 +366,7 @@ export VLLM_HOST_IP="$local_ip"
 export VLLM_KV_CACHE_LAYOUT=HND
 export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
 
-vllm serve "$MODEL_PATH" \
+vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8 \
   --host "$local_ip" \
   --port 30060 \
   --served-model-name qwen3.6 \
@@ -416,7 +416,7 @@ If P does not become ready, check the visible NPU, the NIC and `local_ip` mappin
 
 #### 5.2.2 Decode Service
 
-Create `run_d.sh` on the same 950DT host. Set the same NIC, IP, and model path as P. D uses device 1, TP=1, DP=1, and HTTP port `30050`. It is a separate service instance, so no cross-node DP rank or DP RPC port is needed.
+Create `run_d.sh` on the same 950DT host. Set the same NIC and IP as P. D uses device 1, TP=1, DP=1, and HTTP port `30050`. It is a separate service instance, so no cross-node DP rank or DP RPC port is needed.
 
 ```bash
 #!/usr/bin/env bash
@@ -424,8 +424,8 @@ set -euo pipefail
 
 nic_name="<SERVICE_NIC>"
 local_ip="<LOCAL_SERVICE_IP>"
-MODEL_PATH="<LOCAL_MODEL_PATH>"
 
+export VLLM_USE_MODELSCOPE=True
 export ASCEND_RT_VISIBLE_DEVICES=1
 export VLLM_USE_V2_MODEL_RUNNER=1
 export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
@@ -448,7 +448,7 @@ export VLLM_HOST_IP="$local_ip"
 export VLLM_KV_CACHE_LAYOUT=HND
 export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
 
-vllm serve "$MODEL_PATH" \
+vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8 \
   --host "$local_ip" \
   --port 30050 \
   --served-model-name qwen3.6 \
