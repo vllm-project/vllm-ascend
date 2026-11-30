@@ -200,9 +200,9 @@ async def iter_response_frames(source: AsyncGenerator[bytes, None]) -> AsyncGene
         async for chunk in source:
             for frame in parser.feed(chunk):
                 yield frame
-        frame = parser.flush()
-        if frame is not None:
-            yield frame
+        final_frame = parser.flush()
+        if final_frame is not None:
+            yield final_frame
 
 
 logger = init_logger(__name__)
