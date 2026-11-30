@@ -136,6 +136,11 @@ repos:
     entry: python3 tools/check_symbolic_meta.py
     language: system
     pass_filenames: false
+  - id: forbid-removed-fused-mc2-env
+    name: Forbid the removed VLLM_ASCEND_ENABLE_FUSED_MC2 env var (use additional_config.enable_fused_mc2)
+    entry: VLLM_ASCEND_ENABLE_FUSED_MC2
+    language: pygrep
+    files: ^(vllm_ascend|tests|examples|benchmarks)/
   # Keep `suggestion` last
   - id: suggestion
     name: Suggestion
