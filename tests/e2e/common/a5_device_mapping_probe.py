@@ -2,11 +2,14 @@
 """Model-free SDK probe coordinator; every selected device gets a fresh process."""
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import regex as re
@@ -14,6 +17,9 @@ import regex as re
 DEVICE_TIMEOUT_SECONDS = 60
 TRANSPORT_TIMEOUT_SECONDS = 120
 QUERY_TIMEOUT_SECONDS = 10
+MAX_TRACE_BYTES = 256 * 1024
+MAX_CONFIG_BYTES = 1024 * 1024
+CONFIG_PATHS = ("/etc/hccn.conf", "/etc/ascend_install.info", "/usr/local/Ascend/driver/version.info")
 ENV_KEYS = (
     "ASCEND_VISIBLE_DEVICES",
     "ASCEND_RT_VISIBLE_DEVICES",
@@ -131,8 +137,119 @@ def validate_transport_reports(reports):
     return errors
 
 
-def query_observed_bond(stdout, pid, events):
-    """Repeat only HIXL's read-only query, using IDs observed in this child.
+def file_visibility(name):
+    """Record metadata, never configuration contents or files outside the container."""
+    path = Path(name)
+    result = {"path": name, "resolved": str(path.resolve())}
+    try:
+        info = path.stat()
+        result.update(size=info.st_size, mode=oct(stat.S_IMODE(info.st_mode)))
+        if stat.S_ISCHR(info.st_mode):
+            result.update(major=os.major(info.st_rdev), minor=os.minor(info.st_rdev))
+        elif stat.S_ISREG(info.st_mode) and info.st_size <= MAX_CONFIG_BYTES:
+            with path.open("rb") as stream:
+                content = stream.read(MAX_CONFIG_BYTES + 1)
+            if len(content) <= MAX_CONFIG_BYTES:
+                result["sha256"] = hashlib.sha256(content).hexdigest()
+    except OSError as exc:
+        result.update(error=str(exc), errno=exc.errno)
+    return result
+
+
+def configuration_visibility():
+    """Observe the job container only; PID 1 and mount roots are not host evidence."""
+    result = {"scope": "job_container", "files": [file_visibility(name) for name in CONFIG_PATHS]}
+    result["devices"] = [
+        file_visibility(str(path))
+        for path in sorted(Path("/dev").glob("*"))
+        if path.name.startswith(("davinci", "devmm", "hisi_hdc"))
+    ]
+    result["namespaces"] = {}
+    for name in ("mnt", "net", "pid", "user"):
+        try:
+            result["namespaces"][name] = os.readlink(f"/proc/self/ns/{name}")
+        except OSError as exc:
+            result["namespaces"][name] = str(exc)
+    try:
+        # Only mount topology, not options/sources that might contain credentials.
+        mounts = []
+        targets = (*CONFIG_PATHS, "/dev", "/sys", "/usr/local/Ascend/driver")
+        for line in Path("/proc/self/mountinfo").read_text().splitlines():
+            fields = line.split()
+            mount = fields[4]
+            if any(t == mount or t.startswith(mount.rstrip("/") + "/") for t in targets):
+                mounts.append({"mountpoint": mount, "root": fields[3], "filesystem": fields[fields.index("-") + 1]})
+        result["mounts"] = mounts
+    except OSError as exc:
+        result["mounts_error"] = str(exc)
+    return result
+
+
+def available_file_tracer():
+    """Check ptrace permission without touching an NPU or changing capabilities."""
+    tracer = shutil.which("strace")
+    if tracer is None:
+        return None, {"unavailable": "strace is not installed"}
+    try:
+        check = subprocess.run(
+            [tracer, "--kill-on-exit", "-e", "trace=%file", "-o", os.devnull, "/bin/true"],
+            capture_output=True,
+            timeout=QUERY_TIMEOUT_SECONDS,
+        )
+        report = {"returncode": check.returncode, "stderr": check.stderr.decode("utf-8", errors="replace")}
+        return (tracer if check.returncode == 0 else None), report
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return None, {"unavailable": str(exc)}
+
+
+def run_bond_query(command, tracer=None):
+    result = {"command": command}
+    # Trace filenames and syscall results only, never read buffers or configuration
+    # contents. Each query executes once, including when tracing fails.
+    with tempfile.TemporaryDirectory(prefix="a5-bond-query-") as directory:
+        trace = Path(directory) / "files.log"
+        actual = (
+            [tracer, "--kill-on-exit", "-f", "-s", "256", "-e", "trace=%file", "-o", str(trace), *command]
+            if tracer
+            else command
+        )
+        try:
+            query = subprocess.run(actual, capture_output=True, timeout=QUERY_TIMEOUT_SECONDS)
+            result.update(
+                returncode=query.returncode,
+                stdout=query.stdout.decode("utf-8", errors="replace"),
+                stderr=query.stderr.decode("utf-8", errors="replace"),
+            )
+        except subprocess.TimeoutExpired as exc:
+            result.update(
+                timeout=True,
+                stdout=(exc.stdout or b"").decode("utf-8", errors="replace"),
+                stderr=(exc.stderr or b"").decode("utf-8", errors="replace"),
+            )
+        except OSError as exc:
+            result["error"] = str(exc)
+        if tracer:
+            try:
+                with trace.open("rb") as stream:
+                    raw = stream.read(MAX_TRACE_BYTES + 1)
+                text = raw[:MAX_TRACE_BYTES].decode("utf-8", errors="replace")
+                result["file_trace"] = {"text": text, "truncated": len(raw) > MAX_TRACE_BYTES}
+                configs = sorted(
+                    {
+                        name
+                        for name in re.findall(r'"(/[^"\n]+)"', text)
+                        if name.startswith(("/etc/", "/usr/local/Ascend/"))
+                        and name.endswith((".conf", ".cfg", ".ini", ".json"))
+                    }
+                )
+                result["accessed_configs"] = [file_visibility(name) for name in configs]
+            except OSError as exc:
+                result["file_trace"] = {"unavailable": str(exc)}
+    return result
+
+
+def query_observed_bond(stdout, pid, events, tracer=None):
+    """Compare HIXL's logical argument with the observed physical ID, same bond.
 
     Run after the transport child exits so diagnostics cannot affect its result.
     Never guess a slot from the allocation string or query an unobserved device.
@@ -149,22 +266,21 @@ def query_observed_bond(stdout, pid, events):
     if tool is None:
         return {"unavailable": "hccn_tool is not executable"}
     command = [tool, "-g", "-ip", "-i", logical, "-d", f"bond{slot}"]
-    result = {"command": command, "logical": logical, "slot": slot}
-    try:
-        query = subprocess.run(command, capture_output=True, timeout=QUERY_TIMEOUT_SECONDS)
-        result.update(
-            returncode=query.returncode,
-            stdout=query.stdout.decode("utf-8", errors="replace"),
-            stderr=query.stderr.decode("utf-8", errors="replace"),
-        )
-    except subprocess.TimeoutExpired as exc:
-        result.update(
-            timeout=True,
-            stdout=(exc.stdout or b"").decode("utf-8", errors="replace"),
-            stderr=(exc.stderr or b"").decode("utf-8", errors="replace"),
-        )
-    except OSError as exc:
-        result["error"] = str(exc)
+    result = {**run_bond_query(command, tracer), "logical": logical, "slot": slot}
+    mappings = [e for e in events if e.get("event") == "mapping"]
+    physical_ids = {e.get("physical") for e in mappings}
+    if len(physical_ids) != 1 or any(type(value) is not int or value < 0 for value in physical_ids):
+        result["physical_query"] = {"unavailable": "Missing or unstable SDK physical ID; no alternate query"}
+        return result
+    physical = physical_ids.pop()
+    result["physical"] = physical
+    if str(physical) == logical:
+        result["physical_query"] = {"same_as_logical_query": True}
+    else:
+        # This is an argument-semantics experiment, not an assertion that the tool
+        # accepts physical IDs. Do not change the mask, bond, protocol or result.
+        alternate = [tool, "-g", "-ip", "-i", str(physical), "-d", f"bond{slot}"]
+        result["physical_query"] = run_bond_query(alternate, tracer)
     return result
 
 
@@ -176,6 +292,10 @@ def main():
     parser.add_argument("--transport-library")
     args = parser.parse_args()
     report = {"role": args.role, "pid": os.getpid(), "env": {k: os.environ.get(k) for k in ENV_KEYS}, "probes": []}
+    tracer = None
+    if args.transport_library:
+        report["configuration_visibility"] = configuration_visibility()
+        tracer, report["file_tracer"] = available_file_tracer()
     output = Path(args.output)
     # Preserve the effective child environment even if the native SDK hangs.
     output.write_text(json.dumps(report, indent=2), encoding="utf-8")
@@ -214,7 +334,7 @@ def main():
             if isinstance(event, dict) and "event" in event:
                 events.append(event)
         if args.transport_library:
-            probe["bond_query"] = query_observed_bond(stdout_text, probe["pid"], events)
+            probe["bond_query"] = query_observed_bond(stdout_text, probe["pid"], events, tracer)
         report["probes"].append(probe)
         output.write_text(json.dumps(report, indent=2), encoding="utf-8")
         print("A5_DEVICE_MAPPING " + json.dumps({**report, "probes": [probe]}), flush=True)

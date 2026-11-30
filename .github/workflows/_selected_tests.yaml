@@ -156,6 +156,12 @@ jobs:
           RUNNER_NAME: ${{ runner.name }}
         run: |
           set -euo pipefail
+          . /etc/os-release
+          case "$ID" in
+            ubuntu) apt-get install -y --no-install-recommends strace ;;
+            openEuler) yum install -y strace ;;
+            *) echo "Unsupported diagnostic image OS: $ID" >&2; exit 1 ;;
+          esac
           mkdir -p "$RUNNER_TEMP/selected-tests-a5-abi"
           (
             printf 'runner=%s image_tag=%s\n' "$RUNNER_NAME" "$IMAGE_TAG"
