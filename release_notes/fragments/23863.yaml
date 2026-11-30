@@ -1,0 +1,7 @@
+pr: 23863
+entries:
+  - category: performance
+    hardware: [A5]
+    text: >-
+      Model Runner V2 uses the fused NPU operator for Top-K and Top-P sampling
+      on Ascend 950 (A5).
