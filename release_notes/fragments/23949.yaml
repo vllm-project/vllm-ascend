@@ -1,0 +1,7 @@
+pr: 23949
+entries:
+  - category: bugfix
+    text: >-
+      Fixed CPU binding selecting the wrong CPU, NUMA, or IRQ pool when worker
+      device visibility or container remapping differs from logical device ranks.
+      Workers now use the physical NPU resolved from their bound runtime device.
