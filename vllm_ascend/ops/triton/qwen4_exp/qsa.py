@@ -648,8 +648,6 @@ def qsa_compress_groups_with_ratio(
     return None if fuse_norm_store else (pooled, first_positions)
 
 
-
-
 @triton.jit
 def _pack_qsa_group_indices_and_store_kv_kernel(
     block_indices_ptr,
@@ -757,7 +755,6 @@ def _pack_qsa_group_indices_and_store_kv_kernel(
         value_values,
         mask=valid_slot & (columns < KV_WIDTH),
     )
-
 
 
 @triton.jit
@@ -991,7 +988,6 @@ def _compress_qsa_groups_norm_mrope_store_kernel(
     )
 
 
-
 @triton.jit
 def _store_qsa_key_position_rows_kernel(
     key_cache_ptr,
@@ -1047,7 +1043,6 @@ def _store_qsa_key_position_rows_kernel(
         position_values,
         mask=valid & (dims < POSITION_WIDTH),
     )
-
 
 
 def qsa_store_key_position_rows(
@@ -1113,7 +1108,6 @@ def qsa_store_key_position_rows(
     )
 
 
-
 def qsa_store_kv_rows(
     key_cache: torch.Tensor,
     value_cache: torch.Tensor,
@@ -1165,7 +1159,6 @@ def qsa_store_kv_rows(
     )
 
 
-
 def _validate_qsa_compression_inputs(
     raw_keys: torch.Tensor,
     raw_positions: torch.Tensor,
@@ -1215,7 +1208,6 @@ def _validate_qsa_compression_inputs(
     if rows and (not all(compressor_state_cache.shape) or not all(compressor_state_block_table.shape)):
         raise ValueError("QSA compressor-state cache and block table must be nonempty")
     return rows, num_requests
-
 
 
 def qsa_compress_norm_mrope_store(
@@ -1340,4 +1332,12 @@ def qsa_compress_norm_mrope_store(
     )
 
 
-__all__ = ['can_fuse_qsa_compress_norm_store', 'pack_qsa_group_indices_npu', 'qsa_compress_groups_with_ratio', 'qsa_compress_norm_mrope_store', 'qsa_store_cache_rows', 'qsa_store_key_position_rows', 'qsa_store_kv_rows']
+__all__ = [
+    "can_fuse_qsa_compress_norm_store",
+    "pack_qsa_group_indices_npu",
+    "qsa_compress_groups_with_ratio",
+    "qsa_compress_norm_mrope_store",
+    "qsa_store_cache_rows",
+    "qsa_store_key_position_rows",
+    "qsa_store_kv_rows",
+]

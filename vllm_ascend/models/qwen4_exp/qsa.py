@@ -52,14 +52,11 @@ from vllm_ascend.ops.triton.linearnorm import qsa_rmsnorm_mrope as _qsa_rmsnorm_
 from vllm_ascend.ops.triton.qwen4_exp import gate as _qsa_gate  # noqa: F401
 from vllm_ascend.ops.triton.qwen4_exp.qsa import (
     can_fuse_qsa_compress_norm_store,
-    qsa_store_cache_rows,
-    qsa_compress_groups_with_ratio as qsa_compress_groups_with_ratio_fused,
-)
-from vllm_ascend.ops.triton.qwen4_exp.qsa import (
     qsa_compress_norm_mrope_store,
+    qsa_store_cache_rows,
 )
 from vllm_ascend.ops.triton.qwen4_exp.qsa import (
-    qsa_store_cache_rows as qsa_store_cache_rows_fused,
+    qsa_compress_groups_with_ratio as qsa_compress_groups_with_ratio_fused,
 )
 from vllm_ascend.ops.triton.qwen4_exp.qsa import (
     qsa_store_key_position_rows as qsa_store_key_position_rows_fused,
@@ -1202,7 +1199,6 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             query, key, value, projected_gate = self._project_qkv_gate(qkv, positions, gate_out=gate)
             if projected_gate is None:
                 raise RuntimeError("QSA preparation requires an output gate")
-            gate.copy_(projected_gate.view_as(gate))
             index_query, index_key = self.indexer.project_qk(
                 hidden_states[: metadata.num_actual_tokens],
                 positions[..., : metadata.num_actual_tokens],
@@ -1255,7 +1251,6 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         query, key, value, projected_gate = self._project_qkv_gate(qkv, positions, gate_out=gate)
         if projected_gate is None:
             raise RuntimeError("QSA overlap requires an output gate")
-        gate.copy_(projected_gate.view_as(gate))
         # This is a device-side dependency, not a host synchronize. Submit the
         # main projection/Norm/RoPE before joining the auxiliary projection.
         main_stream.wait_event(index_ready)
@@ -1415,7 +1410,6 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             value = v.view(-1, self.num_kv_heads, self.head_dim)
             if gate is None or projected_gate is None:
                 raise RuntimeError("Fused QSA preparation requires an output gate")
-            gate.copy_(projected_gate.view_as(gate))
 
         if query is None or key is None or value is None:
             raise RuntimeError("QSA preparation did not produce Q/K/V tensors")

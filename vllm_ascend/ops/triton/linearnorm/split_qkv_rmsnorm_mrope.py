@@ -109,8 +109,12 @@ def split_qkv_rmsnorm_mrope_kernel(
 
     if WEIGHT_OFFSET != 0.0 or GATHER_CACHE:
         # Match (1 + weight) in the parameter dtype, including BF16 rounding.
-        q_rmsnorm_weight = (q_rmsnorm_weight.to(tl.float32) + (WEIGHT_OFFSET if WEIGHT_OFFSET != 0.0 else 1.0)).to(q_rmsnorm_weight.dtype)
-        k_rmsnorm_weight = (k_rmsnorm_weight.to(tl.float32) + (WEIGHT_OFFSET if WEIGHT_OFFSET != 0.0 else 1.0)).to(k_rmsnorm_weight.dtype)
+        q_rmsnorm_weight = (q_rmsnorm_weight.to(tl.float32) + (WEIGHT_OFFSET if WEIGHT_OFFSET != 0.0 else 1.0)).to(
+            q_rmsnorm_weight.dtype
+        )
+        k_rmsnorm_weight = (k_rmsnorm_weight.to(tl.float32) + (WEIGHT_OFFSET if WEIGHT_OFFSET != 0.0 else 1.0)).to(
+            k_rmsnorm_weight.dtype
+        )
 
     if HAS_BIAS:
         q_bias = tl.load(q_bias_ptr + tl.arange(0, HEAD_SIZE))
@@ -394,8 +398,12 @@ def _triton_split_qkv_rmsnorm_mrope(
     v_output = torch.empty(num_tokens, kv_size, device=qkv.device, dtype=qkv.dtype)
     if gate_output is None:
         gate_output = torch.empty(num_tokens, gate_size, device=qkv.device, dtype=qkv.dtype)
-    elif (gate_output.shape != (num_tokens, gate_size) or not gate_output.is_contiguous()
-          or gate_output.dtype != qkv.dtype or gate_output.device != qkv.device):
+    elif (
+        gate_output.shape != (num_tokens, gate_size)
+        or not gate_output.is_contiguous()
+        or gate_output.dtype != qkv.dtype
+        or gate_output.device != qkv.device
+    ):
         raise ValueError("gate_output must match the packed gate shape, dtype and device")
 
     if not num_tokens:
