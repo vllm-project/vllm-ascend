@@ -1143,16 +1143,19 @@ class NPUWorker(GPUWorker):
         # may cause performance degradation at runtime.
         if get_current_hardware_profile().supports(HardwareCapability.ATB_WARMUP):
             self._warm_up_atb()
-        # Keep thread affinity after warmup and capture. Engram HOST_UVA tables
-        # are already registered here; process-wide migration must not revisit
-        # their pinned backing, which may also be shared across NUMA nodes.
+        # Keep thread affinity after warmup and capture, but do not migrate
+        # registered host pools. Engram HOST_UVA and layerwise GVA stores have
+        # pinned backing and active transport threads by this point.
         if get_ascend_config().enable_cpu_binding:
             engram_config = getattr(self.vllm_config, "engram_config", None)
+            has_registered_host_pool = (
+                engram_config is not None and engram_config.cpu_offload
+            ) or get_layerwise_gva_config(self.vllm_config.kv_transfer_config) is not None
             try:
                 bind_cpus(
                     self.local_rank,
                     npu_id=current_platform.device_id_to_physical_device_id(self.local_rank),
-                    migrate_memory=not (engram_config is not None and engram_config.cpu_offload),
+                    migrate_memory=not has_registered_host_pool,
                 )
             except Exception as e:
                 logger.warning("Bind cpus failed in rank%s: %s Skip binding cpu.", self.local_rank, e)

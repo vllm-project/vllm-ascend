@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import threading
 from collections.abc import Callable, Sequence
 from contextlib import suppress
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import torch
@@ -22,6 +24,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
 )
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     get_attention_load_gate,
     reset_attention_gates,
@@ -74,6 +77,10 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import BaseKVPoolWorker
 
+if TYPE_CHECKING:
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pcp_load import PcpLayerwiseLoad
+
+
 # PERF-TUNE switch: defer the last layer's save drain out of the forward
 # critical path; the drain runs at the start of the next step's start_load_kv.
 # Opt-in (default off): the synchronous inline drain is the long-standing
@@ -106,6 +113,31 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self._dspark_prefix_keys: DSparkPrefixKeys | None = None
         self.dspark_prefix_cache: DSparkPrefixCache | None = None
         self._init_layerwise_config()
+        self.pcp_load: PcpLayerwiseLoad | None = None
+        self._pcp_overlap_layer: int | None = None
+        self._pcp_h2d_prefetch_layer: int | None = None
+        # Direct-read connectors need not initialize the optional Ascend config.
+        self.pcp_load_enabled = (
+            "kv_pool_pcp_h2d_allgather" in vllm_config.additional_config
+            and get_ascend_config().kv_pool_pcp_h2d_allgather
+            and self.pcp_size > 1
+        )
+        if self.pcp_load_enabled and not vllm_config.model_config.enforce_eager:
+            raise ValueError("kv_pool_pcp_h2d_allgather requires enforce_eager=True")
+        if self.pcp_load_enabled and not (
+            self.backend_name == "memcache"
+            and self.layerwise_offload
+            and self.use_mla
+            and self.dcp_size == 1
+            and self.pp_size == 1
+            and not self.use_mamba
+            and not self.use_kvpp
+            and not self.has_shared_kv
+        ):
+            raise ValueError(
+                "kv_pool_pcp_h2d_allgather requires memcache layerwise offload, "
+                "replicated MLA KV, DCP=1 and PP=1 (without Mamba/shared-source/KVPP)"
+            )
 
     def _init_kv_transfer_config(self, vllm_config, extra_config, use_layerwise, kv_cache_config) -> None:
         backend_name = extra_config.get("backend", "mooncake").lower()
@@ -480,6 +512,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                     logger.error("AscendStore shutdown lease cleanup returned %s", result)
                 self._step_load_keys.clear()
         finally:
+            if getattr(self, "pcp_load", None) is not None:
+                self.pcp_load.close()
             self.m_store.close()
         self._closed = True
 
@@ -540,6 +574,10 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             )
             self.kv_send_thread.start()
             ready_event_sending.wait()
+        if getattr(self, "pcp_load_enabled", False):
+            from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pcp_load import PcpLayerwiseLoad
+
+            self.pcp_load = PcpLayerwiseLoad(self.m_store, get_pcp_group())
         ready_event = threading.Event()
         self.kv_recv_thread = KVCacheStoreLayerRecvingThread(
             self.m_store,
@@ -563,6 +601,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             invalid_block_ids=self._invalid_block_ids,
             invalid_block_ids_lock=self._invalid_block_ids_lock,
             load_abort_event=self._layer_load_aborted,
+            pcp_load=getattr(self, "pcp_load", None),
         )
         self.kv_recv_thread.save_disabled = self._save_disabled
         if self.kv_send_thread is not None:
@@ -668,13 +707,14 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         if self.use_layerwise_transfer and self.layerwise_offload:
             if self.tp_size > 1:
                 get_tp_group().barrier()
-            if self.pcp_size > 1:
+            if self.pcp_size > 1 and getattr(self, "pcp_load", None) is None:
                 get_pcp_group().barrier()
         self.current_layer = 0
         self._dflash_save_pending = False
         self.layerwise_retrievers: list[Any] = []
         self.next_layer_to_submit = 0
         reset_attention_gates()
+        self._pcp_h2d_prefetch_layer = None
         if self.use_kvpp:
             assert self.layer_load_finished_events is not None
             for event in self.layer_load_finished_events:
@@ -683,7 +723,40 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self._save_disabled.clear()
         if self.kv_recv_thread is not None:
             self.kv_recv_thread.load_disabled.clear()
+        pcp_load = getattr(self, "pcp_load", None)
+        if pcp_load is not None:
+            # Wait for the PCP save owner before resolving previous-step GVAs.
+            torch.distributed.barrier(group=pcp_load.control_group)
         self.process_layer_data(metadata.requests)
+        if pcp_load is not None:
+            self._validate_pcp_load_plan()
+
+    def _validate_pcp_load_plan(self) -> None:
+        assert self.pcp_load is not None
+        signature = hashlib.sha256()
+        shared_signatures: dict[int, bytes] = {}
+        for layer_id, tasks in enumerate(self.layer_load_tasks):
+            signature.update(json.dumps((layer_id, len(tasks))).encode())
+            for task in tasks:
+                shared = task.shared_block_data
+                if shared is None:
+                    raise RuntimeError("PCP load requires shared block metadata")
+                shared_id = id(shared)
+                if shared_id not in shared_signatures:
+                    selected = hashlib.sha256()
+                    selected.update(json.dumps((shared.req_ids, sorted(shared.load_keys))).encode())
+                    selected.update(shared.block_ids_arr.tobytes())
+                    if shared.block_gvas_arr is not None:
+                        selected.update((shared.block_gvas_arr > 0).tobytes())
+                    shared_signatures[shared_id] = selected.digest()
+                signature.update(shared_signatures[shared_id])
+                signature.update(json.dumps((task.group_id, task.layer_idx_in_group)).encode())
+        signature.update(json.dumps(self.group_block_len, sort_keys=True).encode())
+        # Eligibility must be identical on every rank, including ranks
+        # without local query tokens. Addresses remain process-local.
+        signature.update(json.dumps(self.prefetch_layer_map, sort_keys=True).encode())
+        signature.update(json.dumps(getattr(self, "_dflash_draft_start_layer", None)).encode())
+        self.pcp_load.validate_plan(signature.hexdigest())
 
     def _is_layerwise_save_leader(self) -> bool:
         """Exactly one rank per (pcp, dcp, head_or_tp) group saves/allocates.
@@ -1664,7 +1737,11 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             )
             return True
 
-        if getattr(self, "has_shared_kv", False):
+        if getattr(self, "pcp_load", None) is not None:
+            # KV and model collectives must have the same global order on every
+            # rank. Background prefetch can otherwise race attention or MC2.
+            window_end = self.current_layer
+        elif getattr(self, "has_shared_kv", False):
             assert self.hf_config is not None
             source_layers = self.hf_config.kv_source_layer_ids
             window_end = self.current_layer
@@ -1689,8 +1766,89 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         while self.next_layer_to_submit <= window_end:
             layer_id = self.next_layer_to_submit
             self.next_layer_to_submit += 1
-            if submit_layer_load(layer_id, compute_boundary):
+            submitted = submit_layer_load(layer_id, compute_boundary)
+            if submitted:
                 compute_boundary = None
+            if submitted or getattr(self, "pcp_load", None) is not None:
+                # A resident/empty current layer still has compute that can
+                # hide the next layer's H2D. Do not wait for its LI/SFA hook.
+                self._submit_pcp_h2d_prefetch(layer_id + 1)
+
+    def _submit_pcp_h2d_prefetch(self, layer_id: int) -> None:
+        pcp_load = getattr(self, "pcp_load", None)
+        previous = getattr(self, "_pcp_h2d_prefetch_layer", None)
+        draft_start = getattr(self, "_dflash_draft_start_layer", None)
+        if (
+            pcp_load is not None
+            and layer_id < self.num_layers
+            and (previous is None or layer_id > previous)
+            and (draft_start is None or layer_id < draft_start)
+            and self.layer_load_tasks[layer_id]
+        ):
+            assert self.kv_recv_thread is not None
+            # FIFO ownership: demand/overlap restore finishes before local
+            # staging is reused by the following layer's H2D-only lookahead.
+            self.kv_recv_thread.add_request(
+                LayerLoadTask(
+                    wait_for_save_layers=(),
+                    transfer_tasks=self.layer_load_tasks[layer_id],
+                    layer_id=layer_id,
+                    pcp_prefetch_only=True,
+                )
+            )
+            self._pcp_h2d_prefetch_layer = layer_id
+
+    def _start_pcp_overlap_window(self, layer_id: int) -> None:
+        """Restore L+1 while L submits only local attention computation."""
+        next_layer = layer_id + 1
+        draft_start = getattr(self, "_dflash_draft_start_layer", None)
+        layer_limit = self.num_layers if draft_start is None else min(self.num_layers, draft_start)
+        if (
+            next_layer >= layer_limit
+            or self.next_layer_to_submit != next_layer
+            or not self.layer_load_tasks[next_layer]
+            or any(source >= layer_id for source in self.prefetch_layer_map.get(next_layer, ()))
+        ):
+            # A slot still read by L cannot be overwritten during L. Preserve
+            # demand loading for that layout and for draft/cold/empty tails.
+            return
+        assert self.pcp_load is not None and self.kv_recv_thread is not None
+        assert self._pcp_overlap_layer is None
+        self.kv_recv_thread.raise_if_failed()
+        # Finish prior model communication on auxiliary streams as well as the
+        # main stream (e.g. O-proj weight prefetch). No model collective may
+        # enter the explicitly bounded SFA compute window that follows.
+        with torch.profiler.record_function("kv_pool_pcp_overlap_entry_fence"):
+            torch.npu.synchronize(self.pcp_load.device)
+        self.kv_recv_thread.add_request(
+            LayerLoadTask(
+                wait_for_save_layers=self.prefetch_layer_map.get(next_layer, ()),
+                transfer_tasks=self.layer_load_tasks[next_layer],
+                layer_id=next_layer,
+            )
+        )
+        self._pcp_overlap_layer = next_layer
+        self.next_layer_to_submit = next_layer + 1
+        self._submit_pcp_h2d_prefetch(next_layer + 1)
+
+    def _finish_pcp_overlap_window(self) -> None:
+        """Join only the prefetched restore before the next model collective."""
+        layer_id = self._pcp_overlap_layer
+        if layer_id is None:
+            return
+        assert self.layer_load_finished_events is not None and self.kv_recv_thread is not None
+        try:
+            with torch.profiler.record_function("kv_pool_pcp_overlap_join"):
+                while not self.layer_load_finished_events[layer_id].wait(timeout=0.1):
+                    self.kv_recv_thread.raise_if_failed()
+                self.kv_recv_thread.raise_if_failed()
+            # The receiver sets this CPU event only after its stream completes.
+            # Keep it set for L+1's normal consumer; do not drain H2D lookahead.
+        except Exception:
+            self._layer_load_aborted.set()
+            raise
+        finally:
+            self._pcp_overlap_layer = None
 
     def wait_for_layer_load_ready(self, layer_name: str) -> None:
         physical_layer = self._extract_physical_layer_index(layer_name)
@@ -1755,6 +1913,10 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         load_gate, save_gate = reset_attention_gates()
         try:
             self.kv_recv_thread.raise_if_failed()
+            if getattr(self, "pcp_load", None) is not None:
+                layer_id = self.current_layer
+                load_gate.on_overlap_start = lambda: self._start_pcp_overlap_window(layer_id)
+                load_gate.on_overlap_finish = self._finish_pcp_overlap_window
             if getattr(self, "block_key_hybrid", False):
                 layer_id = self.current_layer
                 # Conv/recurrent state is updated inside attention, after this
@@ -1771,7 +1933,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             # A shared-source segment can start with an empty layer. Fence
             # upcoming reads, including lookahead, only when there is work.
             if (
-                getattr(self, "block_key_hybrid", False)
+                (getattr(self, "block_key_hybrid", False) or getattr(self, "pcp_load", None) is not None)
                 and self.next_layer_to_submit <= self.current_layer
                 and (not getattr(self, "has_shared_kv", False) or any(self.layer_load_tasks))
             ):

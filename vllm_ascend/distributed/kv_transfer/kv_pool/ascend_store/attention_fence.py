@@ -36,7 +36,28 @@ class AttentionLoadGate:
 
     def __init__(self) -> None:
         self._condition = threading.Condition()
+        # Only explicitly bounded, collective-free attention implementations
+        # may open this window. A bare record() must never launch PCP collectives.
+        self.on_overlap_start: Callable[[], None] | None = None
+        self.on_overlap_finish: Callable[[], None] | None = None
         self._event: torch.npu.Event | None = None
+        self.indexer_scope_depth = 0
+        self.deferred_join_depth = 0
+        self._overlap_started = False
+        self._overlap_finished = False
+
+    def start_overlap(self) -> None:
+        """Start once per layer, even when LI and SFA share the window."""
+        if not self._overlap_started and self.on_overlap_start is not None:
+            # Mark before invoking: an enqueue failure may leave work to join.
+            self._overlap_started = True
+            self.on_overlap_start()
+
+    def finish_overlap(self) -> None:
+        if self._overlap_started and not self._overlap_finished:
+            self._overlap_finished = True
+            if self.on_overlap_finish is not None:
+                self.on_overlap_finish()
 
     def record(
         self,
@@ -51,6 +72,8 @@ class AttentionLoadGate:
 
     def cancel(self) -> None:
         """Release gated tasks after their caller has set its transfer abort flag."""
+        self.on_overlap_start = None
+        self.on_overlap_finish = None
         self.record()
 
     def wait(self, timeout: float = 10.0) -> bool:
@@ -93,6 +116,7 @@ def reset_attention_gates() -> tuple[AttentionLoadGate, AttentionSaveGate]:
     Layerwise prefetch tasks retain their load gate after the current pair is
     replaced for the next layer.
     """
+    finish_attention_transfer_overlap()
     global _attention_load_gate, _attention_save_gate
     load_gate = AttentionLoadGate()
     save_gate = AttentionSaveGate()
@@ -128,8 +152,54 @@ def record_attention_compute_start() -> None:
         save_gate.record()
 
 
+def finish_attention_transfer_overlap() -> None:
+    """Join deferred restore before model communication or the next KV user."""
+    with _lock:
+        gate = _attention_load_gate
+    if gate is not None:
+        gate.finish_overlap()
+
+
 @contextmanager
-def attention_transfer_window():
+def indexer_attention_transfer_window(*, defer_join: bool = False):
+    """Bound an optional local-LI start through the following SFA submission.
+
+    Entering this scope does not start transfers: the indexer must first finish
+    its cache writes and model collectives. Keep the legacy save gate at SFA.
+    The outer finally also joins work if LI raises before reaching SFA.
+    """
+    with _lock:
+        gate = _attention_load_gate
+    if gate is None:
+        yield
+        return
+    # Legacy recurrent/save callbacks retain their original bounded window.
+    with _lock:
+        save_gate = _attention_save_gate
+    defer_join = defer_join and (save_gate is None or save_gate.on_finish is None)
+    gate.indexer_scope_depth += 1
+    gate.deferred_join_depth += int(defer_join)
+    failed = True
+    try:
+        yield
+        failed = False
+    finally:
+        gate.indexer_scope_depth -= 1
+        gate.deferred_join_depth -= int(defer_join)
+        if gate.indexer_scope_depth == 0 and (failed or not defer_join):
+            gate.finish_overlap()
+
+
+def start_local_indexer_transfer_overlap() -> None:
+    """Open PCP restore only inside an explicitly bounded LI/SFA scope."""
+    with _lock:
+        gate = _attention_load_gate
+    if gate is not None and gate.indexer_scope_depth:
+        gate.start_overlap()
+
+
+@contextmanager
+def attention_transfer_window(*, allow_pcp_overlap: bool = False):
     """Run the configured transfer completion policy after attention submission.
 
     The save event is recorded after cache writes and preceding collectives.
@@ -143,7 +213,13 @@ def attention_transfer_window():
     try:
         load_gate.record()
         save_gate.record()
+        if allow_pcp_overlap:
+            load_gate.start_overlap()
         yield
     finally:
-        if save_gate.on_finish is not None:
-            save_gate.on_finish()
+        try:
+            if allow_pcp_overlap and not load_gate.deferred_join_depth:
+                load_gate.finish_overlap()
+        finally:
+            if save_gate.on_finish is not None:
+                save_gate.on_finish()

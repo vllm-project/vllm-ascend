@@ -26,6 +26,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
+import pytest
 from vllm.config import DeviceConfig, KVTransferConfig
 from vllm.config import VllmConfig as _VllmConfig
 from vllm.config.compilation import CUDAGraphMode
@@ -2703,3 +2704,30 @@ class TestEngramSharedMemoryDefaults(TestBase):
         config.engram_config = None
         AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig()).derive_and_validate(config)
         self.assertIsNone(config.engram_config)
+
+
+def test_pcp_restore_has_one_switch_and_defaults_off():
+    config = AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig())
+    assert config.kv_pool_pcp_h2d_allgather is False
+    assert [key for key in AscendConfig.__dataclass_fields__ if key.startswith("kv_pool_pcp_")] == [
+        "kv_pool_pcp_h2d_allgather"
+    ]
+
+
+@pytest.mark.parametrize("value,expected", [(True, True), (False, False), ("true", True), ("false", False)])
+def test_pcp_restore_switch_is_typed(value, expected):
+    config = AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig(), kv_pool_pcp_h2d_allgather=value)
+    assert config.kv_pool_pcp_h2d_allgather is expected
+
+
+@pytest.mark.parametrize("value", ["invalid", 2, [], {}])
+def test_pcp_restore_rejects_invalid_switch(value):
+    with pytest.raises(ValueError):
+        AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig(), kv_pool_pcp_h2d_allgather=value)
+
+
+@pytest.mark.parametrize("key", ["kv_pool_pcp_h2d_prefetch", "kv_pool_pcp_restore_overlap"])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_pcp_restore_rejects_removed_experiment_switches(key, enabled):
+    with pytest.raises(ValueError, match=key):
+        AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig(), **{key: enabled})

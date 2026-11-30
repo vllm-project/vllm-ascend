@@ -17,6 +17,7 @@ from vllm_ascend import ascend_forward_context
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPImpl, AscendSFADCPMetadata
 from vllm_ascend.attention.sfa_v1 import AscendSFAImpl, AscendSFAMetadata, PreprocessType
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import attention_fence
 from vllm_ascend.models.kimi_k3.kimi_k3 import _make_dsa_gate_projection
 from vllm_ascend.ops import linear_op
 from vllm_ascend.ops.linear import AscendRowParallelLinear, AscendUnquantizedLinearMethod
@@ -33,6 +34,9 @@ def mock_scatter_nd_update(monkeypatch):
         return cache
 
     monkeypatch.setattr(sparse_mla.torch_npu, "npu_scatter_nd_update_", scatter, raising=False)
+    # Native extensions may be importable even when all UT tensors are on CPU.
+    # Keep the optimized cache-store dispatch on the same numerical reference.
+    monkeypatch.setattr(torch.ops._C_ascend, "npu_scatter_nd_update_sk", scatter, raising=False)
 
 
 @pytest.mark.parametrize("block_size", [128, 640])
@@ -520,7 +524,7 @@ def test_sparse_mla_full_forward_uses_real_rows_and_latent_values(graph_mode, em
     [(False, False, True), (False, True, False), (True, False, True)],
 )
 def test_nope_pcp_forward_preserves_collective_rows_on_empty_and_uneven_ranks(
-    dcp_enabled, sharded_decode, global_prefill, actual_tokens, graph_mode, gate_tp_enabled, has_indexer
+    monkeypatch, dcp_enabled, sharded_decode, global_prefill, actual_tokens, graph_mode, gate_tp_enabled, has_indexer
 ):
     """Run the real forward entry; PCP peers need the same padded row count."""
     impl_cls = AscendSFADCPImpl if dcp_enabled else AscendSFAImpl
@@ -600,19 +604,44 @@ def test_nope_pcp_forward_preserves_collective_rows_on_empty_and_uneven_ranks(
     impl._v_up_proj = lambda value: value
     impl.o_proj = None
     impl._finalize_o_proj = MagicMock(side_effect=lambda value, output: output.copy_(value))
+    monkeypatch.setattr(attention_fence, "_attention_load_gate", None)
+    monkeypatch.setattr(attention_fence, "_attention_save_gate", None)
+    monkeypatch.setattr(torch.npu, "Event", MagicMock())
+    gate, save_gate = attention_fence.reset_attention_gates()
+    save_gate.event = MagicMock()
+    order = []
+    gate.on_overlap_start = lambda: order.append("restore_start")
+    gate.on_overlap_finish = lambda: order.append("restore_join")
+    save_gate.on_start = lambda: order.append("save_gate")
+
+    def indexer(*args, **kwargs):
+        if not dcp_enabled:
+            attention_fence.start_local_indexer_transfer_overlap()
+        trace.append("indexer-vector")
+        order.append("indexer")
+        return torch.zeros(4, 1, 1, dtype=torch.int32)
+
+    impl.indexer.side_effect = indexer
+    impl._execute_sparse_flash_attention_process.side_effect = lambda *args: (
+        trace.append("SFA") or order.append("sfa") or torch.ones(4, 2)
+    )
     with (
         patch.object(
             sparse_mla, "get_forward_context", return_value=SimpleNamespace(cudagraph_runtime_mode=graph_mode)
         ),
         patch.object(sparse_mla, "wait_for_kv_layer_from_connector"),
-        patch.object(sparse_mla, "notify_kv_cache_written"),
-        patch.object(sparse_mla, "attention_transfer_window"),
+        patch.object(sparse_mla, "notify_kv_cache_written", side_effect=lambda *args: order.append("cache_notify")),
         patch.object(sparse_mla, "maybe_save_kv_layer_to_connector"),
         patch.object(sparse_mla, "flash_attention_gate"),
     ):
         output = torch.empty_like(hidden)
         assert impl.forward("layer", hidden, (), metadata, output) is output
     impl._get_sfa_kv_slot_mapping.assert_called_once_with(metadata)
+    expected = (["indexer"] if has_indexer else []) + ["cache_notify", "save_gate"]
+    expected.insert(0 if has_indexer and not dcp_enabled else len(expected), "restore_start")
+    if actual_tokens:
+        expected.append("sfa")
+    assert order == expected + ["restore_join"]
     assert impl.exec_kv.call_args.args[0].shape[0] == 4
     assert impl.exec_kv.call_args.args[4] is metadata.slot_mapping
     assert impl.exec_kv.call_args.kwargs == {"defer_wait": True}
@@ -662,7 +691,7 @@ def test_sfa_oproj_tp_aligns_uneven_and_idle_owners(monkeypatch, graph_mode, gat
     )
     for hook in ("wait_for_kv_layer_from_connector", "notify_kv_cache_written", "maybe_save_kv_layer_to_connector"):
         monkeypatch.setattr(sparse_mla, hook, lambda *args: None)
-    monkeypatch.setattr(sparse_mla, "attention_transfer_window", nullcontext)
+    monkeypatch.setattr(sparse_mla, "attention_transfer_window", lambda **kwargs: nullcontext())
 
     monkeypatch.setattr(sparse_mla, "flash_attention_gate", lambda values, gate: values.mul_(gate.sigmoid()))
     monkeypatch.setattr(torch.npu, "current_stream", MagicMock())
