@@ -53,8 +53,15 @@ Page padding is excluded. NHD-to-HND conversion is not provided.
 One-head MLA/indexer uses replicated content: rank zero writes, all ranks read,
 and physical TP does not multiply its key space. Actual component widths,
 dtypes and compression ratios determine ranges. Empty rope components are
-omitted. Recurrent state uses upstream component splitting and exact checkpoint
-boundaries; runtime state sharing currently requires equal TP and Store TP.
+omitted. Set `store_tp_size` to producer TP on both PD engines. Consumer
+TP must divide producer TP. Where a GQA head has several physical replicas,
+one member writes and every member can read that head's logical shard.
+For GDN checkpoints the upstream Mamba layout slices Q, K and V separately
+and assigns whole recurrent units. Each D rank restores all its Store shards.
+Configure a common block and hash granularity for hybrid models whose
+automatically selected page sizes vary with TP. The handoff includes an
+identifier derived from the registered schemas. Incompatible receivers report
+a request-level load failure before touching any destination pages.
 
 ## Ordinary pool lifecycle
 

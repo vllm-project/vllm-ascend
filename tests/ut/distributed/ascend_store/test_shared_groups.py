@@ -40,14 +40,20 @@ def test_registered_layouts_are_authoritative():
     transfer = object.__new__(SharedPoolTransfer)
     transfer._registered = False
     transfer.worker = SimpleNamespace(kv_cache_config=SimpleNamespace(kv_cache_groups=[None] * 4))
-    transfer.layouts = {0: SimpleNamespace(specs={}), 3: SimpleNamespace(specs={})}
-    transfer.request_states = {2: object()}
+    transfer.layouts = {0: SimpleNamespace(specs={}, family="full"), 3: SimpleNamespace(specs={}, family="state")}
+    transfer.request_states = {2: SimpleNamespace(metadata=SimpleNamespace(cache_family="ring"))}
     transfer.draft_layouts = {}
     transfer.draft_request_states = {}
     with pytest.raises(RuntimeError, match="not been registered"):
         transfer.describe_groups()
     transfer._registered = True
-    assert transfer.describe_groups() == description()
+    manifest = transfer.describe_groups()
+    schema = manifest.pop("handoff_schema")
+    assert len(schema) == 64 and manifest == description()
+    transfer.layouts = {1: transfer.layouts[3], 0: transfer.layouts[0]}
+    assert transfer.describe_groups()["handoff_schema"] == schema
+    transfer.draft_layouts[1] = transfer.layouts.pop(1)
+    assert transfer.describe_groups()["handoff_schema"] != schema
 
 
 @pytest.mark.parametrize("bad_reply", [False, True])
