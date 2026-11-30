@@ -229,14 +229,6 @@ list alone does not establish that a container has released its devices.
 
 ## 5 Online Service Deployment
 
-**Prefix cache retention.** For cold-cache workloads with a long shared prefix and different suffixes, compare the default
-retention policy with `--prefix-cache-retention-interval None` on the instance that runs Prefill.
-This setting controls retention of the KDA state checkpoints.
-Dense retention keeps eligible prefill checkpoints and can increase cache usage.
-Compare prefix-hit tokens, TTFT, and cache usage in separate cold and prewarmed runs.
-If cache capacity is limited, also compare a positive interval aligned to the scheduler block size.
-See the [vLLM argument reference](https://docs.vllm.ai/en/latest/configuration/engine_args/#-prefix-cache-retention-interval) for parameter values.
-
 <a id="glm-common-parameters"></a>
 
 **Common Parameter Descriptions**
@@ -1522,8 +1514,9 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
     as in ordinary PD. Set `use_layerwise=true` for the Prefill
     `AscendStoreConnector` and `use_layerwise=false` for Decode.
 
-    For a cold-cache comparison on 950DT, add `--prefix-cache-retention-interval None`
-    to the Prefill `vllm serve` command in `run_dp_template.sh`.
+    For cold traffic with a long shared prefix and different suffixes, try adding
+    [`--prefix-cache-retention-interval None`](https://docs.vllm.ai/en/latest/configuration/engine_args/#-prefix-cache-retention-interval) to the Prefill command.
+    Check HBM and pool usage, since retaining more checkpoints can increase cache use.
 
     1. On the Prefill node, replace the final `--kv-transfer-config`
        argument in `run_dp_template.sh` with the following fragment.

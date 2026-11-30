@@ -140,14 +140,6 @@ You can also build and install `vllm-ascend` from source. Refer to [set up using
 
 ## 5 Online Service Deployment {: #5-online-service-deployment }
 
-**Prefix cache retention.** For cold-cache workloads with a long shared prefix and different suffixes, compare the default
-retention policy with `--prefix-cache-retention-interval None` on the instance that runs Prefill.
-Use a profile with prefix caching enabled. The Atlas 300I Duo example keeps prefix caching disabled.
-Dense retention keeps eligible prefill checkpoints and can increase cache usage.
-Compare prefix-hit tokens, TTFT, and cache usage in separate cold and prewarmed runs.
-If cache capacity is limited, also compare a positive interval aligned to the scheduler block size.
-See the [vLLM argument reference](https://docs.vllm.ai/en/latest/configuration/engine_args/#-prefix-cache-retention-interval) for parameter values.
-
 ### 5.1 Single-Node Online Deployment
 
 Single-node deployment runs both Prefill and Decode on the same node. `Qwen3.6-35B-A3B-w8a8` can be deployed on 1 A3 series (64GB x 16) or 1 A2 series (64GB x 8), or Atlas 300I Duo. `Qwen3.6-35B-A3B-w8a8-mxfp8` can be deployed on a single NPU of a 950DT Products (96GB x 8) node. The quantized versions need `--quantization ascend`.
@@ -649,6 +641,10 @@ Recommended tuning order:
 4. Tune `--max-num-seqs` according to service concurrency. Requests above this value wait in the queue and the waiting time is counted in TTFT and TPOT.
 5. Tune `--gpu-memory-utilization`. Increase it to provide more KV cache, but leave headroom for runtime memory fluctuation and expert imbalance.
 6. Tune ACLGraph capture. `FULL_DECODE_ONLY` is recommended for decode. If you set `cudagraph_capture_sizes` manually, include common decode batch sizes. With sequence parallelism, use capture sizes that are multiples of TP size.
+
+**Prefix cache retention.** With prefix caching enabled, try adding [`--prefix-cache-retention-interval None`](https://docs.vllm.ai/en/latest/configuration/engine_args/#-prefix-cache-retention-interval) to the serving command (Prefill in PD)
+for cold requests that share a long prefix and have different suffixes.
+Check HBM usage, since retaining more checkpoints can increase cache use.
 
 ### 9.3 Model-Specific Optimizations
 

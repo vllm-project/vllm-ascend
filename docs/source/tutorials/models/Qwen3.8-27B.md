@@ -155,14 +155,6 @@ If you want to deploy a multi-node service, install the same version of vLLM and
 
 ## 5 Online Service Deployment {: #5-online-service-deployment }
 
-**Prefix cache retention.** For cold-cache workloads with a long shared prefix and different suffixes, compare the default
-retention policy with `--prefix-cache-retention-interval None` on the instance that runs Prefill.
-For PD, first follow the documented prefix-caching setup on both roles.
-Dense retention keeps eligible prefill checkpoints and can increase cache usage.
-Compare prefix-hit tokens, TTFT, and cache usage in separate cold and prewarmed runs.
-If cache capacity is limited, also compare a positive interval aligned to the scheduler block size.
-See the [vLLM argument reference](https://docs.vllm.ai/en/latest/configuration/engine_args/#-prefix-cache-retention-interval) for parameter values.
-
 ### 5.1 Single-Node Online Deployment
 
 Single-node deployment completes both Prefill and Decode within the same node, suitable for development, testing, and medium-scale inference scenarios. On Atlas 300I Duo, at least 2 devices are required.
@@ -897,6 +889,10 @@ Refer to [vllm benchmark](https://docs.vllm.ai/en/latest/benchmarking/) for more
 > **950PR&950DT Products**: The `Qwen3.8-27B-w8a8c8-mxfp8` model weight easily fits in a single NPU (96 GB HBM per NPU on 950DT Products, 128 GB on 950PR Products). Following the **DP-first** principle, **TP=1 is the recommended default** for most scenarios, and the remaining NPUs should be allocated to DP for parallel request batches. The C8 weights are recommended for long-sequence scenarios and are served with `--kv-cache-dtype mxfp8`; for short-sequence scenarios (e.g., 16k input), use `Qwen3.8-27B-w8a8-mxfp8` without `--kv-cache-dtype mxfp8`. `--max-model-len` can support up to **262144** in the same TP=1 + DP=8 layout.
 
 ### 9.2 Tuning Guidelines {: #92-tuning-guidelines }
+
+**Prefix cache retention.** With prefix caching enabled, try adding [`--prefix-cache-retention-interval None`](https://docs.vllm.ai/en/latest/configuration/engine_args/#-prefix-cache-retention-interval) to the serving command (Prefill in PD)
+for cold requests that share a long prefix and have different suffixes.
+Check HBM usage, since retaining more checkpoints can increase cache use.
 
 #### 9.2.1 General Tuning Reference
 

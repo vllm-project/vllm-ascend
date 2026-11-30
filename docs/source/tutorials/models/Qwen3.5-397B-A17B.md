@@ -179,14 +179,6 @@ If you want to deploy a multi-node service, install the same version of vLLM and
 
 ## 5 Online Service Deployment {: #5-online-service-deployment }
 
-**Prefix cache retention.** For cold-cache workloads with a long shared prefix and different suffixes, compare the default
-retention policy with `--prefix-cache-retention-interval None` on the instance that runs Prefill.
-Use a profile with prefix caching enabled and keep the documented cache setting for the multi-node MP example.
-Dense retention keeps eligible prefill checkpoints and can increase cache usage.
-Compare prefix-hit tokens, TTFT, and cache usage in separate cold and prewarmed runs.
-If cache capacity is limited, also compare a positive interval aligned to the scheduler block size.
-See the [vLLM argument reference](https://docs.vllm.ai/en/latest/configuration/engine_args/#-prefix-cache-retention-interval) for parameter values.
-
 ### 5.1 Single-Node Online Deployment
 
 Single-node deployment runs both Prefill and Decode on the same node. It is suitable for functional validation and long-context serving.
@@ -1327,6 +1319,10 @@ Refer to [Public Performance Tuning Documentation](../../developer_guide/perform
 2. Set `--max-model-len` for the workload, then balance `--max-num-seqs` and `--gpu-memory-utilization` against KV cache capacity and runtime memory usage.
 3. Tune `--max-num-batched-tokens` separately for Prefill and Decode. Compare throughput, TTFT, and TPOT using the methods in [Section 8](#8-performance-evaluation).
 4. Compare MTP, ACLGraph, and the optimizations below one at a time, checking output correctness as well as performance.
+
+**Prefix cache retention.** With prefix caching enabled, try adding [`--prefix-cache-retention-interval None`](https://docs.vllm.ai/en/latest/configuration/engine_args/#-prefix-cache-retention-interval) to the serving command (Prefill in PD)
+for cold requests that share a long prefix and have different suffixes.
+Check HBM usage, since retaining more checkpoints can increase cache use.
 
 ### 9.3 Model-Specific Optimizations
 

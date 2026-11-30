@@ -167,14 +167,6 @@ Kimi K3 configuration, multimodal processing, reasoning parsing, and tool parsin
 
 ## 5 Online Service Deployment {: #5-online-service-deployment }
 
-**Prefix cache retention.** For cold-cache workloads with a long shared prefix and different suffixes, compare the default
-retention policy with `--prefix-cache-retention-interval None` on the instance that runs Prefill.
-This setting controls retention of the KDA state checkpoints. Keep the documented settings for the chosen platform.
-Dense retention keeps eligible prefill checkpoints and can increase cache usage.
-Compare prefix-hit tokens, TTFT, and cache usage in separate cold and prewarmed runs.
-If cache capacity is limited, also compare a positive interval aligned to the scheduler block size.
-See the [vLLM argument reference](https://docs.vllm.ai/en/latest/configuration/engine_args/#-prefix-cache-retention-interval) for parameter values.
-
 The A2 capabilities have not changed in this release and remain consistent with **vLLM Ascend 0.23.0**; no iterative updates have been made.
 
 ### 5.1 Mixed Prefill/Decode Deployment
@@ -2277,6 +2269,10 @@ The recommended configurations are the same as those specified in [Section 5](#5
 Use the validated deployment values above as a baseline. Adjust `max-model-len`, `max-num-seqs`, `max-num-batched-tokens`, and `gpu-memory-utilization` together for the target workload.
 
 Refer to the [performance tuning guide](../../developer_guide/performance_and_debug/optimization_and_tuning.md) and the [feature matrix](../../user_guide/support_matrix/feature_matrix.md) for additional guidance.
+
+**Prefix cache retention.** Try adding [`--prefix-cache-retention-interval None`](https://docs.vllm.ai/en/latest/configuration/engine_args/#-prefix-cache-retention-interval) to the serving command (Prefill in PD)
+for cold requests that share a long prefix and have different suffixes.
+Check HBM usage, since retaining more checkpoints can increase cache use.
 
 ## 10 FAQ
 
