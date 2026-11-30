@@ -18,6 +18,7 @@ DEVICE_TIMEOUT_SECONDS = 60
 TRANSPORT_TIMEOUT_SECONDS = 120
 QUERY_TIMEOUT_SECONDS = 10
 MAX_TRACE_BYTES = 256 * 1024
+MAX_TRACE_SCAN_BYTES = 16 * 1024 * 1024
 MAX_CONFIG_BYTES = 1024 * 1024
 CONFIG_PATHS = ("/etc/hccn.conf", "/etc/ascend_install.info", "/usr/local/Ascend/driver/version.info")
 ENV_KEYS = (
@@ -232,9 +233,29 @@ def run_bond_query(command, tracer=None):
         if tracer:
             try:
                 with trace.open("rb") as stream:
-                    raw = stream.read(MAX_TRACE_BYTES + 1)
-                text = raw[:MAX_TRACE_BYTES].decode("utf-8", errors="replace")
-                result["file_trace"] = {"text": text, "truncated": len(raw) > MAX_TRACE_BYTES}
+                    raw = stream.read(MAX_TRACE_SCAN_BYTES + 1)
+                scanned = raw[:MAX_TRACE_SCAN_BYTES]
+                text = scanned.decode("utf-8", errors="replace")
+                # Repetitive sysfs enumeration can fill the preview before the
+                # actual IP lookup. Scan beyond it, retaining configuration calls
+                # separately and both ends of the trace, with explicit limits.
+                preview = scanned
+                if len(scanned) > MAX_TRACE_BYTES:
+                    half = MAX_TRACE_BYTES // 2
+                    preview = scanned[:half] + b"\n... preview omitted ...\n" + scanned[-half:]
+                config_calls = "\n".join(
+                    line for line in text.splitlines() if re.search(r'\.(conf|cfg|ini|json)"', line)
+                )
+                config_bytes = config_calls.encode("utf-8")
+                result["file_trace"] = {
+                    "text": preview.decode("utf-8", errors="replace"),
+                    "truncated": len(scanned) > MAX_TRACE_BYTES,
+                    "scan_truncated": len(raw) > MAX_TRACE_SCAN_BYTES,
+                    "scanned_bytes": len(scanned),
+                    "scanned_sha256": hashlib.sha256(scanned).hexdigest(),
+                    "config_calls": config_bytes[:MAX_TRACE_BYTES].decode("utf-8", errors="replace"),
+                    "config_calls_truncated": len(config_bytes) > MAX_TRACE_BYTES,
+                }
                 configs = sorted(
                     {
                         name
