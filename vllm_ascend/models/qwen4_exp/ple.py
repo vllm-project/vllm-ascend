@@ -31,6 +31,7 @@ from vllm.v1.attention.backends.short_conv_attn import (
     PleShortConvAttentionMetadataBuilder,
 )
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+from vllm.v1.kv_cache_interface import MambaSpec
 
 from vllm_ascend.attention.utils import wait_for_kv_layer_from_connector
 from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin, pcp_gather_tokens, pcp_scatter_tokens
@@ -325,11 +326,22 @@ def _wrap_ple_short_conv(original: Callable[..., Any]) -> Callable[..., Any]:
     return wrapped
 
 
+class AscendPLEBackend(PleShortConvAttentionBackend):
+    @staticmethod
+    def get_runtime_shapes_and_dtypes(
+        spec: MambaSpec,
+        num_blocks: int,
+        kernel_block_size: int | None = None,
+    ) -> tuple[tuple[tuple[int, ...], ...], tuple[torch.dtype, ...]]:
+        # The leading state dimension indexes manager blocks.
+        return tuple((num_blocks, *shape) for shape in spec.shapes), spec.dtypes
+
+
 class AscendPCPPLEMetadataBuilder(PCPRecurrentMetadataBuilderMixin, PleShortConvAttentionMetadataBuilder):
     pass
 
 
-class AscendPCPPLEBackend(PleShortConvAttentionBackend):
+class AscendPCPPLEBackend(AscendPLEBackend):
     @classmethod
     def supports_pcp(cls) -> bool:
         return True
@@ -339,7 +351,12 @@ class AscendPCPPLEBackend(PleShortConvAttentionBackend):
         return AscendPCPPLEMetadataBuilder
 
 
-class AscendPCPPLELayer(Qwen4ExpPLELayer):
+class AscendPLELayer(Qwen4ExpPLELayer):
+    def get_attn_backend(self) -> type[AscendPLEBackend]:
+        return AscendPLEBackend
+
+
+class AscendPCPPLELayer(AscendPLELayer):
     def get_attn_backend(self) -> type[AscendPCPPLEBackend]:
         return AscendPCPPLEBackend
 
@@ -383,4 +400,10 @@ def patch_upstream_ple_short_conv() -> None:
     _patch_legacy_prefill(Qwen4ExpPLELayer)
 
 
-__all__ = ["patch_upstream_ple_short_conv"]
+__all__ = [
+    "AscendPCPPLEBackend",
+    "AscendPCPPLELayer",
+    "AscendPLEBackend",
+    "AscendPLELayer",
+    "patch_upstream_ple_short_conv",
+]

@@ -98,17 +98,6 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     reshape_kv_cache_tensors_for_sparse_kv_offload,
 )
 from vllm_ascend.models.glm5next.cache_views import view_compressed_indexer_cache, view_kpool_tail_cache
-from vllm_ascend.models.qwen4_exp.cache_config import (
-    GDN,
-    HIDDEN,
-    PLE,
-    QSA_COMPRESSED,
-    QSA_MAIN,
-    QSA_RAW,
-    build_qwen4_kv_cache_layout,
-    make_qsa_kernel_page_cache,
-    make_slab_view,
-)
 from vllm_ascend.quantization.methods.kv_cache.turboquant.cache import uses_turboquant_groups
 from vllm_ascend.quantization.utils import enable_fa_quant
 from vllm_ascend.utils import (
@@ -1076,36 +1065,6 @@ def _allocate_kv_cache(
         "step5_mtp",
     )
 
-    # Qwen4 QSA hybrids (Qwen3.8 Flash Next): use the model-owned planner and
-    # build the layout from the cache groups themselves. Allocate
-    # slot_count shared slabs plus one dense bank per PLE/hidden owner.
-    # Reshape must preserve the physical byte strides used by this planner.
-    qwen4_cache_layout = build_qwen4_kv_cache_layout(
-        kv_cache_config.kv_cache_groups,
-        kv_cache_config.num_blocks,
-    )
-    if qwen4_cache_layout is not None:
-        backing = _allocate_int8_cache_tensor(
-            qwen4_cache_layout.slot_count * qwen4_cache_layout.slot_backing_size,
-            alignment,
-            device,
-        )
-        for cache_owner in qwen4_cache_layout.owners:
-            if cache_owner.role in (PLE, HIDDEN):
-                # PLE indexed updates require dense blocks; r2's larger
-                # stride would materialize the entire state pool.
-                size = (
-                    cache_owner.spec.state_content_size_bytes
-                    if isinstance(cache_owner.spec, MambaSpec)
-                    else cache_owner.spec.page_size_bytes
-                )
-                kv_cache_raw_tensors[cache_owner.layer_name] = _allocate_int8_cache_tensor(
-                    kv_cache_config.num_blocks * size, alignment, device
-                )
-            else:
-                kv_cache_raw_tensors[cache_owner.layer_name] = backing
-        return kv_cache_raw_tensors
-
     # Hybrid groups share one backing; descriptors carry per-layer offsets.
     hybrid_backing: torch.Tensor | None = None
     step_backings: dict[tuple[int, int], torch.Tensor] = {}
@@ -1712,7 +1671,16 @@ def allocate_kv_cache_main(
         raise NotImplementedError("Extensible KV cache allocation is not supported on Ascend.")
     vllm_config = get_current_vllm_config()
     model_type = getattr(getattr(vllm_config.model_config, "hf_text_config", None), "model_type", None)
-    if model_type in ("deepseek_v4", "deepseek_v41", "deepseek_v41_text", "qwen3_5_text", "qwen3_5_moe_text"):
+    if model_type in (
+        "deepseek_v4",
+        "deepseek_v41",
+        "deepseek_v41_text",
+        "qwen3_5_text",
+        "qwen3_5_moe_text",
+        "qwen4_exp",
+        "qwen4_exp_text",
+        "qwen4_exp_mtp",
+    ):
         return unified_allocate_kv_cache(kv_cache_config, device, layout, kernel_block_sizes)
 
     attn_layers, shared_layers, attn_groups = _resolve_cache_attention_groups(
@@ -1794,13 +1762,6 @@ def _reshape_kv_cache_v2(
     vllm_config = get_current_vllm_config()
     layer_kv_cache_spec = _get_layer_kv_cache_specs(kv_cache_config)
     kv_caches: dict[str, Any] = {}
-    # Qwen4 QSA hybrids (Qwen3.8 Flash Next) reconstruct every owner's
-    # view from the same deterministic layout that _allocate_kv_cache used:
-    # Shared slabs hold QSA/GDN slots and indexer regions; PLE/hidden banks are private.
-    qwen4_cache_layout = build_qwen4_kv_cache_layout(
-        kv_cache_config.kv_cache_groups,
-        kv_cache_config.num_blocks,
-    )
     for group, selected_kernel_block_size in _runtime_cache_groups(attn_groups, kernel_block_sizes):
         group_spec = group.kv_cache_spec
         kernel_block_size = selected_kernel_block_size
@@ -1823,115 +1784,6 @@ def _reshape_kv_cache_v2(
                     raise ValueError("C8_MXFP requires one combined raw allocation per layer.")
                 kv_caches[layer_name] = mxfp_cache_views_for_spec(raw_cache, kv_cache_spec, kernel_block_size)
                 continue
-
-            if qwen4_cache_layout is not None:
-                # Model-owned Qwen4 hybrid view construction: each
-                # owner addresses its role's regions inside its own slot of
-                # the shared contiguous backing.
-                owner = qwen4_cache_layout.owner(layer_name)
-                raw_slab = kv_cache_raw_tensors[layer_name]
-                if not isinstance(raw_slab, torch.Tensor):
-                    raise ValueError(f"Qwen4 hybrid cache for {layer_name} must use one raw tensor.")
-                slot_offset = owner.slot * qwen4_cache_layout.slot_backing_size
-                if get_layerwise_reuse_layout(kv_cache_config) is not None and owner.role not in (PLE, HIDDEN):
-                    # Reuse allocation already returns this owner's byte window.
-                    # Keep component offsets relative to that window.
-                    region_name = qwen4_cache_layout.region_name_for_owner(layer_name)
-                    slot_offset = -qwen4_cache_layout.region(region_name).offset
-                if owner.role == QSA_MAIN:
-                    assert isinstance(kv_cache_spec, FullAttentionSpec)
-                    region = qwen4_cache_layout.region("r0")
-                    kv_caches[layer_name] = make_qsa_kernel_page_cache(
-                        raw_slab,
-                        dtype=kv_cache_spec.dtype,
-                        num_blocks=kv_cache_config.num_blocks,
-                        manager_block_size=kv_cache_spec.block_size,
-                        kernel_block_size=kernel_block_size,
-                        num_kv_heads=kv_cache_spec.num_kv_heads,
-                        head_size=kv_cache_spec.head_size,
-                        head_size_v=kv_cache_spec.head_size_v,
-                        storage_offset=slot_offset + region.offset,
-                        block_stride=region.block_stride,
-                    )
-                    continue
-                if owner.role in (QSA_RAW, QSA_COMPRESSED):
-                    assert isinstance(kv_cache_spec, AttentionSpec)
-                    # ``tokens_per_state`` is the compressed cache's physical
-                    # row ratio on current vLLM. QSA_RAW keeps the logical
-                    # 768-token scheduler block; QSA_COMPRESSED stores
-                    # block_size/ratio states per page.
-                    storage_block_size = kv_cache_spec.block_size if owner.role == QSA_RAW else kv_cache_spec.num_states
-                    region = qwen4_cache_layout.region("r4" if owner.role == QSA_RAW else "r5")
-                    expected_page_bytes = (
-                        storage_block_size
-                        * kv_cache_spec.num_kv_heads
-                        * kv_cache_spec.head_size
-                        * get_dtype_size(kv_cache_spec.dtype)
-                    )
-                    if expected_page_bytes != region.page_size_bytes:
-                        raise ValueError(
-                            f"{layer_name} Qwen4 hybrid page mismatch: "
-                            f"view={expected_page_bytes}, "
-                            f"region={region.page_size_bytes}."
-                        )
-                    num_view_blocks = kv_cache_config.num_blocks
-                    if owner.role == QSA_COMPRESSED:
-                        # Match MRV2's virtual block table and builder spec:
-                        # each kernel page owns selected_kernel_block_size / ratio keys.
-                        kernel_pages = kv_cache_spec.block_size // selected_kernel_block_size
-                        num_view_blocks *= kernel_pages
-                        storage_block_size = kv_cache_spec.get_num_kernel_states(selected_kernel_block_size)
-                    kv_caches[layer_name] = make_slab_view(
-                        raw_slab,
-                        dtype=kv_cache_spec.dtype,
-                        num_blocks=num_view_blocks,
-                        item_shape=(
-                            kv_cache_spec.num_kv_heads,
-                            storage_block_size,
-                            kv_cache_spec.head_size,
-                        ),
-                        storage_offset=slot_offset + region.offset,
-                    ).transpose(1, 2)
-                    continue
-                if owner.role == PLE:
-                    assert isinstance(kv_cache_spec, MambaSpec)
-                    kv_caches[layer_name] = [
-                        make_slab_view(
-                            raw_slab,
-                            dtype=kv_cache_spec.dtypes[0],
-                            num_blocks=kv_cache_config.num_blocks,
-                            item_shape=tuple(kv_cache_spec.shapes[0]),
-                            storage_offset=0,
-                        )
-                    ]
-                    continue
-                if owner.role == GDN:
-                    assert isinstance(kv_cache_spec, MambaSpec)
-                    region_names = ("r1", "r2")
-                    if len(region_names) != len(kv_cache_spec.shapes):
-                        raise RuntimeError(
-                            f"Invalid Qwen4 hybrid Mamba role/shape for {layer_name}: "
-                            f"role={owner.role}, shapes={kv_cache_spec.shapes}."
-                        )
-                    kv_caches[layer_name] = [
-                        make_slab_view(
-                            raw_slab,
-                            dtype=dtype,
-                            num_blocks=kv_cache_config.num_blocks,
-                            item_shape=tuple(shape),
-                            storage_offset=slot_offset + qwen4_cache_layout.region(region_name).offset,
-                            block_stride=qwen4_cache_layout.region(region_name).block_stride,
-                        )
-                        for shape, dtype, region_name in zip(
-                            kv_cache_spec.shapes,
-                            kv_cache_spec.dtypes,
-                            region_names,
-                            strict=True,
-                        )
-                    ]
-                    continue
-                if owner.role != HIDDEN:
-                    raise RuntimeError(f"Unsupported Qwen4 hybrid owner {owner}.")
 
             raw_cache = kv_cache_raw_tensors[layer_name]
             if isinstance(group_spec, AscendSFAIndexerCacheSpec):
