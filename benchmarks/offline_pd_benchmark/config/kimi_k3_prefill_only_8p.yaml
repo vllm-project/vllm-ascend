@@ -1,0 +1,58 @@
+# Kimi K3 prefill-only benchmark: single Ascend 950DT node (8 dies), TP=8.
+# Prefill runs normally; max_new_tokens=1 makes the decode loop empty.
+# Baseline: prefill latency (TTFT) + prefill throughput.
+#
+# 对齐在线基线 (start_prefill.sh 服务 + aisbench --input_len 131072 --concurrency 45):
+#   服务端: chunk 16384 / max_num_seqs 64 / block 896 / gpu_mem 0.94 / eager + --enable-prefix-caching
+#   本配置=在线命中口径(对标在线 avg TTFT 2709ms): prefix_cache 数据集 repeat_rate=1
+#   全部 300 条相同 prompt, 在线 warmup 1 条暖缓存后实测全部命中; 离线开 prefix+warmup
+#   复现同语义(warmup 批 = 1 条真 131k prefill + 44 命中, 不计量; 计量批 45 条全命中)。
+#   注意: 在线 avg TTFT 以 mooncake 向 decode 节点传输 131k KV(~秒级)为主;
+#   离线无传输, 测得的是命中路径的纯计算+调度部分(预期远小于 2.7s)。
+#   真算力口径(对标在线 max TTFT 21984ms ≈ 6k tok/s)需用 prefix OFF 配置另测(见 .23 节点同目录配置)。
+model_name: "kimi_k3"
+model_path: "/path/to/kimi_k3_amct_model"          # e.g. Kimi-K3-vllm-c8-experts224
+draft_model_path: ""            # prefill_only 只算 1 个输出 token, 无解码步, 投机不参与
+devices: "0,1,2,3,4,5,6,7"
+test_mode: "prefill_only"       # skip_prefill=false + max_new_tokens=1
+output_dir: "results"
+warmup: true                     # 先跑一批(不计量)暖前缀, 对齐 aisbench warmup 语义; 计量批 45 条全命中
+
+env:                            # applied before vllm import
+  VLLM_USE_V2_MODEL_RUNNER: "1"     # required by enable_mega_kda_replayssm
+  TASK_QUEUE_ENABLE: "1"
+  PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
+  HCCL_BUFFSIZE: "800"              # 同 start_prefill.sh
+  HCCL_OP_EXPANSION_MODE: "CCU_SCHED"
+
+engine_config:                  # free-form kwargs passed to vllm.LLM(...)
+  tensor_parallel_size: 8
+  enable_expert_parallel: true
+  max_model_len: 262144                 # 同服务
+  max_num_seqs: 64                      # 同服务
+  max_num_batched_tokens: 16384         # 同服务 chunk 大小
+  block_size: 896                       # 同服务
+  gpu_memory_utilization: 0.91          # 服务为 0.94; 命中口径下池大小影响极小, 保持 0.91 留余量
+  seed: 1024                            # 同服务
+  enforce_eager: true                   # 同服务; prefill 路径无解码图收益
+  enable_prefix_caching: true          # 在线命中口径: 全同 prompt 间共享 131k 前缀(服务同款 --enable-prefix-caching)
+  additional_config: {
+    "enable_flashcomm1": true,
+    "multistream_overlap_shared_expert": false,
+    "enable_shared_expert_dp": false,
+    "enable_fused_mc2": 2,
+    "enable_mega_kda_replayssm": true
+  }
+
+speculative_config:             # prefill_only 下不启用 (draft_model_path 为空)
+  method: "dspark"
+  num_speculative_tokens: 3
+  draft_tensor_parallel_size: 8
+
+data_config:
+  dataset: "default"            # "default" or path to .txt/.json ({"text": ...})
+  input_max_len: 131072         # aisbench --input_len
+  max_new_tokens: 1             # required for prefill-only
+  batch_size: 45                # 45条全量驻留: 命中后每条仅占~2块私有KV(尾块+1 token), 单波无排队
+  temperature: 0.0
+  ignore_eos: true

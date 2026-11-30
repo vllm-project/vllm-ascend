@@ -1,0 +1,85 @@
+# Kimi K3 decode-only benchmark: single Ascend 950DT node (8 dies), TP=8 + DCP=8.
+# Prefill is skipped: DecodeBenchConnector dummy-fills the KV/KDA caches and
+# each request enters decode directly with a fake KV history of input_max_len
+# tokens. Generated text is invalid; only decode timing is meaningful.
+#
+# 对齐在线基线 (start_decode.sh 服务 + aisbench 命令):
+#   服务端: DCP8 / block 896 / max_num_batched_tokens 512 / gpu_mem 0.91 /
+#           投机 dspark n=3, synthetic acceptance_length 3.4
+#
+# 45并发全量驻留(单波, 无排队) + 前缀共享(vllm_infer.py 已切换 DecodeBenchSharedConnector):
+#   根因(2026-11-25 复盘): 上游 DecodeBenchConnector 只注册 FA 组 external 块哈希,
+#     KDA(Mamba-align) 组哑填充块为 null 不注册哈希; 混合模型的前缀查找要求所有组
+#     同时命中 -> min(FA命中, mamba=0)=0, 同 prompt 请求间完全无法共享 ->
+#     每条各持全量 ISL KV, 池(132,608 的 18.59x)装不下 45 条 -> 分波(实测268.8s,
+#     且被抢占的请求走真实 131k 分块重预填 ~140s)。
+#   修复(decode_bench_shared.py): supports_divergent_local_hybrid_hits=True
+#     (在线 MooncakeConnectorV2 同款能力) -> 调度器取 FA 组局部命中, connector 填充
+#     尾部+KDA状态; 另修复抢占后不再哑填充、退化为真实重预填的问题。
+#   CPU 生产规模复现(45x131072, DCP8, 混合align): 修复前 16条分波/0%命中/0共享块;
+#     修复后 45条单波/97.6%命中/FA前缀18块共享(总并集仅63块), 无抢占。
+#   解码行为与在线一致: 45条读同一份共享前缀KV, 每步注意力负载等价。
+model_name: "kimi_k3"
+model_path: "/path/to/kimi_k3_amct_model"          # e.g. kimi_k3_27_amct-experts112
+draft_model_path: "/path/to/Kimi-K3-DSpark-Block5"  # 投机解码; 置 "" 关闭
+devices: "0,1,2,3,4,5,6,7"
+test_mode: "decode_only"        # skip_prefill=true, 哑填充KV直接进decode
+output_dir: "results"
+warmup: false
+
+env:                            # applied before vllm import
+  VLLM_USE_V2_MODEL_RUNNER: "1"     # required by enable_mega_kda_replayssm
+  TASK_QUEUE_ENABLE: "1"
+  PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
+  HCCL_BUFFSIZE: "800"              # 同 start_decode.sh
+  HCCL_OP_EXPANSION_MODE: "CCU_SCHED"
+  VLLM_CACHE_ROOT: "/path/to/vllm-infer/.vllm_cache"  # 编译缓存根目录(自动哈希失效, 免清理); 改为本目录绝对路径
+
+engine_config:                  # free-form kwargs passed to vllm.LLM(...)
+  tensor_parallel_size: 8
+  enable_expert_parallel: true
+  decode_context_parallel_size: 8       # 同服务 --decode-context-parallel-size 8
+  cp_kv_cache_interleave_size: 896      # 同服务 --cp-kv-cache-interleave-size 896
+  max_model_len: 132608                 # 131072+1024+512
+  max_num_seqs: 45                      # 45条全部同时驻留(见顶部容量计算)
+  max_num_batched_tokens: 512           # 同服务; decode步 45*(1+3)=180 token
+  block_size: 896                       # 同服务
+  gpu_memory_utilization: 0.91          # 0.94会OOM: 池19.38GiB+weights+graphs=88.66>86.24预算,
+                                         # 首步MLA prefill K物化~1GiB瞬态无处安放(worker.py:964实测);
+                                         # 0.91池~16.4GiB, 前缀共享仅需~260块(1.2GiB), 余量充足
+  seed: 1024                            # 同服务
+  enable_prefix_caching: true          # FA external 块注册哈希 + Shared connector 混合命中 -> 请求间共享
+  compilation_config: {
+    "cudagraph_mode": "FULL_DECODE_ONLY",
+    "cudagraph_capture_sizes": [32, 64, 80, 96, 100, 128, 160, 180]  # 180=45*(1+3)单波精确命中
+  }
+  additional_config: {
+    "multistream_overlap_shared_expert": true,
+    "enable_mlapo": true,
+    "enable_mega_kda_replayssm": true,
+    "ascend_compilation_config": {
+      "enable_npugraph_ex": true,
+      "enable_static_kernel": true,
+      "enable_super_kernel": true
+    }
+  }
+
+decode_bench:                   # DecodeBenchConnector fill options
+  fill_mean: 0.015
+  fill_std: 0.0
+
+speculative_config:             # only used when draft_model_path is set
+  method: "dspark"
+  num_speculative_tokens: 3
+  draft_tensor_parallel_size: 8
+  rejection_sample_method: "synthetic"       # 同服务: 合成接受率
+  synthetic_acceptance_length: 3.4           # 同服务: 平均接受长度 3.4
+  enforce_eager: false                        # 同服务 spec 配置
+
+data_config:
+  dataset: "default"            # only used for the seed prompt text
+  input_max_len: 131072         # aisbench --input_len 完整口径(前缀共享承载)
+  max_new_tokens: 1024          # aisbench --output_len
+  batch_size: 45                # 45条同时驻留解码(单波, 第1条填充+后续命中共享)
+  temperature: 0.0
+  ignore_eos: true
