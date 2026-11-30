@@ -581,6 +581,38 @@ def calculate_messages_size(ori_req_data, ori_req_body):
     return stats
 
 
+def _append_generated_to_last_user_message(messages, generated_token: str) -> str:
+    """Append a continuation to the last user turn, keeping multimodal content intact.
+
+    Recompute must not rebuild the request by flattening content into a string:
+    that discards image_url parts and assumes messages[0] is the user prompt, which
+    breaks whenever a system message comes first.
+    """
+    for msg in reversed(messages):
+        if not isinstance(msg, dict) or msg.get("role") != "user":
+            continue
+        content = msg.get("content")
+        if isinstance(content, str):
+            msg["content"] = content + generated_token
+            return generated_token
+        if isinstance(content, list):
+            text_item = next(
+                (
+                    item
+                    for item in reversed(content)
+                    if isinstance(item, dict) and item.get("type") == "text"
+                ),
+                None,
+            )
+            if text_item is not None:
+                text_item["text"] = text_item.get("text", "") + generated_token
+            else:
+                content.append({"type": "text", "text": generated_token})
+            return generated_token
+    messages.append({"role": "user", "content": generated_token})
+    return generated_token
+
+
 def get_api_request_id(api, req_id):
     if api == "/completions":
         return "cmpl-" + req_id + "-0"
@@ -693,9 +725,7 @@ async def _handle_completions(api: str, request: Request):
                 origin_prompt = req_data["prompt"]
             elif chat_flag:
                 messages = req_data["messages"]
-                origin_prompt = messages[0].get("content", "")
-                if isinstance(origin_prompt, list):
-                    origin_prompt = origin_prompt[0].get("text", "")
+                origin_prompt = None
             else:
                 origin_prompt = ""
             # refer to vLLM sampling_params: max_token default value
@@ -759,7 +789,12 @@ async def _handle_completions(api: str, request: Request):
                                 retry = True
                                 retry_count += 1
                                 if chat_flag:
-                                    messages[0]["content"] = origin_prompt + generated_token
+                                    # Append the continuation to the last user message
+                                    # instead of replacing messages[0]. Overwriting it
+                                    # with a plain string drops image_url items (breaking
+                                    # multimodal recompute) and corrupts the system
+                                    # message whenever one precedes the user turn.
+                                    _append_generated_to_last_user_message(messages, generated_token)
                                 else:
                                     req_data["prompt"] = origin_prompt + generated_token
                                 req_data["max_tokens"] = origin_max_tokens - completion_tokens + retry_count

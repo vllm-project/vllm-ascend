@@ -42,6 +42,7 @@ import json
 import math
 import os
 import sys
+import time
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -82,9 +83,21 @@ class ServerState:
         )
         self.active_tokens = 0
         self.active_kv_cache = 0
+        # Explicit in-flight request counter. active_tokens is only an estimate of
+        # workload and can be 0 for a live request (e.g. plain-text chat content is
+        # skipped by calculate_messages_size), so scale-in must never rely on it
+        # alone to decide whether an instance is idle.
         self.active_requests = 0
+        # True when the instance was explicitly retired via /instances/remove.
+        # Autoscaling must never resurrect such an instance: it is being drained
+        # on purpose, not paused because of a temporary load dip.
+        self.retiring = False
         self.aborted_requests = set()
         self.status = "working"  # could be "working" or "unhealthy"
+        # Monotonic birth stamp. Model initialization is expensive, so
+        # cluster_manager uses this to enforce --scale-cooldown before allowing a
+        # freshly scaled-out instance to be scaled in again.
+        self.started_at = time.monotonic()
 
     def __eq__(self, other):
         self_host = self.host.replace("localhost", "0.0.0.0").replace("127.0.0.1", "0.0.0.0")
@@ -146,10 +159,10 @@ class ProxyState:
         self.req_id_lock = asyncio.Lock()
         self.instances_lock = asyncio.Lock()
 
-        self.prefiller_heap = [(0, i, server) for i, server in enumerate(self.prefillers)]
-        self.decoder_heap = [(0, i, server) for i, server in enumerate(self.decoders)]
-        self.encoder_heap = [(0, i, server) for i, server in enumerate(self.encoders)]
-        self.pd_heap = [(0, i, server) for i, server in enumerate(self.pds)]
+        self.prefiller_heap = [(s.active_tokens, id(s), s) for s in self.prefillers]
+        self.decoder_heap = [(s.active_tokens, id(s), s) for s in self.decoders]
+        self.encoder_heap = [(s.active_tokens, id(s), s) for s in self.encoders]
+        self.pd_heap = [(s.active_tokens + s.active_kv_cache * 0.3, id(s), s) for s in self.pds]
 
         heapq.heapify(self.prefiller_heap)
         heapq.heapify(self.decoder_heap)
@@ -160,23 +173,33 @@ class ProxyState:
         self.req_data_dict = {}
 
     def _rebuild_encoder_heap(self):
-        """Rebuild encoder min-heap (call after adding/removing instances)."""
-        self.encoder_heap = [(0, i, server) for i, server in enumerate(self.encoders)]
+        """Rebuild encoder min-heap (call after adding/removing instances).
+
+        Priorities are recomputed from the *current* workload instead of being reset
+        to zero, and instances that are draining are left out of the dispatch queue.
+        """
+        self.encoder_heap = [(s.active_tokens, id(s), s) for s in self.encoders if s.status == "working"]
         heapq.heapify(self.encoder_heap)
 
     def _rebuild_prefiller_heap(self):
         """Rebuild prefiller min-heap (call after adding/removing instances)."""
-        self.prefiller_heap = [(0, i, server) for i, server in enumerate(self.prefillers)]
+        self.prefiller_heap = [
+            (s.active_tokens + s.active_kv_cache * 0.3, id(s), s)
+            for s in self.prefillers
+            if s.status == "working"
+        ]
         heapq.heapify(self.prefiller_heap)
 
     def _rebuild_decoder_heap(self):
         """Rebuild decoder min-heap (call after adding/removing instances)."""
-        self.decoder_heap = [(0, i, server) for i, server in enumerate(self.decoders)]
+        self.decoder_heap = [(s.active_tokens, id(s), s) for s in self.decoders if s.status == "working"]
         heapq.heapify(self.decoder_heap)
 
     def _rebuild_pd_heap(self):
         """Rebuild pd min-heap (call after adding/removing instances)."""
-        self.pd_heap = [(0, i, server) for i, server in enumerate(self.pds)]
+        self.pd_heap = [
+            (s.active_tokens + s.active_kv_cache * 0.3, id(s), s) for s in self.pds if s.status == "working"
+        ]
         heapq.heapify(self.pd_heap)
 
     async def add_instances(self, instance_type: str, instances: list["ServerState"]):
@@ -209,6 +232,33 @@ class ProxyState:
                 self._rebuild_pd_heap()
             return added
 
+    def get_instances(self, instance_type: str) -> list["ServerState"]:
+        """Return the live instance list for an instance type."""
+        if instance_type == InstanceType.ENCODE:
+            return self.encoders
+        if instance_type == InstanceType.PREFILL:
+            return self.prefillers
+        if instance_type == InstanceType.DECODE:
+            return self.decoders
+        if instance_type == InstanceType.PD:
+            return self.pds
+        return []
+
+    def remove_from_dispatch(self, instance_type: str, server: "ServerState") -> None:
+        """Drop an instance from its dispatch heap without touching the instance list."""
+        if instance_type == InstanceType.ENCODE:
+            self.encoder_heap = [(p, i, s) for p, i, s in self.encoder_heap if s is not server]
+            heapq.heapify(self.encoder_heap)
+        elif instance_type == InstanceType.PREFILL:
+            self.prefiller_heap = [(p, i, s) for p, i, s in self.prefiller_heap if s is not server]
+            heapq.heapify(self.prefiller_heap)
+        elif instance_type == InstanceType.DECODE:
+            self.decoder_heap = [(p, i, s) for p, i, s in self.decoder_heap if s is not server]
+            heapq.heapify(self.decoder_heap)
+        elif instance_type == InstanceType.PD:
+            self.pd_heap = [(p, i, s) for p, i, s in self.pd_heap if s is not server]
+            heapq.heapify(self.pd_heap)
+
     async def remove_instances(self, instance_type: str, instances: list["ServerState"]):
         """Dynamically remove backend instances and rebuild the corresponding heap."""
         async with self.instances_lock:
@@ -240,48 +290,44 @@ class ProxyState:
                 self._rebuild_pd_heap()
             return removed
 
-    def _update_pd_priority(self, server_idx: int):
-        server = self.pds[server_idx]
+    def _update_pd_priority(self, server: "ServerState"):
         priority = server.active_tokens + server.active_kv_cache * 0.3
-        self.pd_heap = [(p, i, s) for p, i, s in self.pd_heap if i != server_idx]
-        if server.status == "working":
-            heapq.heappush(self.pd_heap, (priority, server_idx, server))  # type: ignore[misc]
+        self.pd_heap = [(p, i, s) for p, i, s in self.pd_heap if s is not server]
+        if server.status == "working" and server in self.pds:
+            heapq.heappush(self.pd_heap, (priority, id(server), server))  # type: ignore[misc]
 
-    def _update_prefiller_priority(self, server_idx: int):
-        server = self.prefillers[server_idx]
+    def _update_prefiller_priority(self, server: "ServerState"):
         priority = server.active_tokens + server.active_kv_cache * 0.3
-        self.prefiller_heap = [(p, i, s) for p, i, s in self.prefiller_heap if i != server_idx]
-        if server.status == "working":
-            heapq.heappush(self.prefiller_heap, (priority, server_idx, server))  # type: ignore[misc]
+        self.prefiller_heap = [(p, i, s) for p, i, s in self.prefiller_heap if s is not server]
+        if server.status == "working" and server in self.prefillers:
+            heapq.heappush(self.prefiller_heap, (priority, id(server), server))  # type: ignore[misc]
 
-    def _update_decoder_priority(self, server_idx: int):
-        server = self.decoders[server_idx]
+    def _update_decoder_priority(self, server: "ServerState"):
         priority = server.active_tokens
-        self.decoder_heap = [(p, i, s) for p, i, s in self.decoder_heap if i != server_idx]
-        if server.status == "working":
-            heapq.heappush(self.decoder_heap, (priority, server_idx, server))
+        self.decoder_heap = [(p, i, s) for p, i, s in self.decoder_heap if s is not server]
+        if server.status == "working" and server in self.decoders:
+            heapq.heappush(self.decoder_heap, (priority, id(server), server))
 
-    def _update_encoder_priority(self, server_idx: int):
-        server = self.encoders[server_idx]
+    def _update_encoder_priority(self, server: "ServerState"):
         priority = server.active_tokens
-        self.encoder_heap = [(p, i, s) for p, i, s in self.encoder_heap if i != server_idx]
-        if server.status == "working":
-            heapq.heappush(self.encoder_heap, (priority, server_idx, server))
+        self.encoder_heap = [(p, i, s) for p, i, s in self.encoder_heap if s is not server]
+        if server.status == "working" and server in self.encoders:
+            heapq.heappush(self.encoder_heap, (priority, id(server), server))
 
-    def abort_pd_request(self, server_idx: int, request_id):
-        self.pds[server_idx].aborted_requests.add(request_id)
+    def abort_pd_request(self, server: "ServerState", request_id):
+        server.aborted_requests.add(request_id)
 
-    def acquire_aborted_pd_requests(self, server_idx: int):
-        aborted_requests = self.pds[server_idx].aborted_requests.copy()
-        self.pds[server_idx].aborted_requests.clear()
+    def acquire_aborted_pd_requests(self, server: "ServerState"):
+        aborted_requests = server.aborted_requests.copy()
+        server.aborted_requests.clear()
         return aborted_requests
 
-    def abort_prefiller_request(self, server_idx: int, request_id):
-        self.prefillers[server_idx].aborted_requests.add(request_id)
+    def abort_prefiller_request(self, server: "ServerState", request_id):
+        server.aborted_requests.add(request_id)
 
-    def acquire_aborted_prefiller_requests(self, server_idx: int):
-        aborted_requests = self.prefillers[server_idx].aborted_requests.copy()
-        self.prefillers[server_idx].aborted_requests.clear()
+    def acquire_aborted_prefiller_requests(self, server: "ServerState"):
+        aborted_requests = server.aborted_requests.copy()
+        server.aborted_requests.clear()
         return aborted_requests
 
     async def next_req_id(self):
@@ -291,57 +337,70 @@ class ProxyState:
     def select_pd(self, token_count):
         if not self.pd_heap:
             raise RuntimeError("No pd servers available")
-        priority, chosen, server = heapq.heappop(self.pd_heap)
-        self.pds[chosen].active_tokens += token_count
-        self.pds[chosen].active_kv_cache += token_count
-        self._update_pd_priority(chosen)
-        return chosen
+        _, _, server = heapq.heappop(self.pd_heap)
+        server.active_tokens += token_count
+        server.active_kv_cache += token_count
+        server.active_requests += 1
+        self._update_pd_priority(server)
+        return server
 
-    def release_pd(self, idx, token_count):
-        self.pds[idx].active_tokens -= token_count
-        self._update_pd_priority(idx)
+    def release_pd(self, server: "ServerState", token_count):
+        server.active_tokens -= token_count
+        # select_pd() credits both counters, so both must be released here.
+        # Otherwise the scheduling priority (which weights active_kv_cache)
+        # drifts upwards forever and no longer reflects live load.
+        if server.active_kv_cache > 0:
+            server.active_kv_cache -= token_count
+        server.active_requests = max(0, server.active_requests - 1)
+        self._update_pd_priority(server)
 
     def select_prefiller(self, token_count):
         if not self.prefiller_heap:
             raise RuntimeError("No prefiller servers available")
-        priority, chosen, server = heapq.heappop(self.prefiller_heap)
-        self.prefillers[chosen].active_tokens += token_count
-        self.prefillers[chosen].active_kv_cache += token_count
-        self._update_prefiller_priority(chosen)
-        return chosen
+        _, _, server = heapq.heappop(self.prefiller_heap)
+        server.active_tokens += token_count
+        server.active_kv_cache += token_count
+        server.active_requests += 1
+        self._update_prefiller_priority(server)
+        return server
 
-    def release_prefiller(self, idx, token_count):
-        self.prefillers[idx].active_tokens -= token_count
-        self._update_prefiller_priority(idx)
+    def release_prefiller(self, server: "ServerState", token_count):
+        server.active_tokens -= token_count
+        server.active_requests = max(0, server.active_requests - 1)
+        self._update_prefiller_priority(server)
 
-    def release_prefiller_kv(self, idx, token_count):
-        if self.prefillers[idx].active_kv_cache > 0:
-            self.prefillers[idx].active_kv_cache -= token_count
-        self._update_prefiller_priority(idx)
+    def release_prefiller_kv(self, server: "ServerState", token_count):
+        if server.active_kv_cache > 0:
+            server.active_kv_cache -= token_count
+        self._update_prefiller_priority(server)
 
     def select_decoder(self, token_count):
         if not self.decoder_heap:
             raise RuntimeError("No decoder servers available")
-        priority, chosen, server = heapq.heappop(self.decoder_heap)
-        self.decoders[chosen].active_tokens += token_count
-        self._update_decoder_priority(chosen)
-        return chosen
+        _, _, server = heapq.heappop(self.decoder_heap)
+        server.active_tokens += token_count
+        server.active_requests += 1
+        self._update_decoder_priority(server)
+        return server
 
-    def release_decoder(self, idx, token_count):
-        self.decoders[idx].active_tokens -= token_count
-        self._update_decoder_priority(idx)
+    def release_decoder(self, server: "ServerState", token_count):
+        server.active_tokens -= token_count
+        server.active_requests = max(0, server.active_requests - 1)
+        self._update_decoder_priority(server)
 
     def select_encoder(self, token_count):
         if not self.encoder_heap:
             raise RuntimeError("No encoder servers available")
-        priority, chosen, server = heapq.heappop(self.encoder_heap)
-        self.encoders[chosen].active_tokens += token_count
-        self._update_encoder_priority(chosen)
-        return chosen
+        _, _, server = heapq.heappop(self.encoder_heap)
+        server.active_tokens += token_count
+        server.active_requests += 1
+        self._update_encoder_priority(server)
+        return server
 
-    def release_encoder(self, idx, token_count):
-        self.encoders[idx].active_tokens -= token_count
-        self._update_encoder_priority(idx)
+    def release_encoder(self, server: "ServerState", token_count):
+        server.active_tokens -= token_count
+        server.active_requests = max(0, server.active_requests - 1)
+        self._update_encoder_priority(server)
 
     def calculate_prefill_scores(self, text_length: int) -> float:
         length_score = text_length / 4.0
@@ -383,6 +442,25 @@ def parse_args():
     parser.add_argument("--pd-threshold", type=int, default=3000, help="Active tokens threshold to scale encoders")
     parser.add_argument("--scale-interval", type=float, default=0.5, help="Autoscaling check interval (seconds)")
     parser.add_argument("--scale-in-ratio", type=float, default=5, help="Scale-in threshold ratio of scale-out")
+    parser.add_argument(
+        "--scale-cooldown",
+        type=float,
+        default=0.0,
+        help=(
+            "Minimum seconds an instance must have been alive before it may be scaled in. "
+            "Default 0 disables the guard, preserving pre-existing scale-in behaviour; "
+            "set to e.g. 30 to suppress scale-out/scale-in oscillation."
+        ),
+    )
+    parser.add_argument(
+        "--scale-in-consecutive",
+        type=int,
+        default=1,
+        help=(
+            "Consecutive monitoring intervals the scale-in condition must hold before acting. "
+            "Default 1 preserves pre-existing behaviour; 3 debounces brief load dips."
+        ),
+    )
     parser.add_argument("--encoder-port-start", type=int, default=23001)
     parser.add_argument("--prefill-port-start", type=int, default=24001)
     parser.add_argument("--decoder-port-start", type=int, default=25001)
@@ -510,14 +588,14 @@ app = FastAPI(lifespan=lifespan)
 
 async def send_request_to_service(
     client: httpx.AsyncClient,
-    prefiller_id: int,
+    prefiller: "ServerState",
     endpoint: str,
     req_data: dict,
     request_id: str,
     max_retries: int = 3,
     base_delay: float = 0.2,
 ):
-    proxy_state.acquire_aborted_prefiller_requests(prefiller_id)
+    proxy_state.acquire_aborted_prefiller_requests(prefiller)
     req_data = req_data.copy()
     req_data["stream"] = False
     req_data["max_tokens"] = 1
@@ -548,7 +626,7 @@ async def send_request_to_service(
 
 async def send_request_to_encode_service(
     client: httpx.AsyncClient,
-    encoder_id: int,
+    encoder: "ServerState",
     endpoint: str,
     req_data: dict,
     request_id: str,
@@ -702,10 +780,18 @@ def calculate_messages_size(ori_req_data, ori_req_body):
         "mul_token": 0,
     }
     for msg in messages:
-        if not isinstance(msg.get("content"), list):
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        # Plain-text chat requests use a bare string here. Skipping them yields a
+        # zero token score, which makes a live request look idle to the autoscaler.
+        if isinstance(content, str):
+            stats["text_char_count"] += len(content)
+            continue
+        if not isinstance(content, list):
             continue
 
-        for content_item in msg["content"]:
+        for content_item in content:
             content_type = content_item.get("type")
             if not content_type:
                 continue
@@ -774,25 +860,28 @@ async def _handle_completions(api: str, request: Request):
             mul_flag = True
 
         if mul_flag and proxy_state.encoders:
-            encoder_idx = proxy_state.select_encoder(encoder_score)
-            encoder = proxy_state.encoders[encoder_idx]
+            encoder = proxy_state.select_encoder(encoder_score)
             logger.debug("Sending to encoder: %s", encoder.url)
-            _ = await send_request_to_encode_service(
-                encoder.client,
-                encoder_idx,
-                api,
-                req_data,
-                request_id,
-                max_retries=global_args.max_retries,
-                base_delay=global_args.retry_delay,
-            )
-            proxy_state.release_encoder(encoder_idx, encoder_score)
+            try:
+                _ = await send_request_to_encode_service(
+                    encoder.client,
+                    encoder,
+                    api,
+                    req_data,
+                    request_id,
+                    max_retries=global_args.max_retries,
+                    base_delay=global_args.retry_delay,
+                )
+            finally:
+                # Must run even when the encode request fails or the client
+                # disconnects; otherwise active_tokens stays inflated forever and
+                # the autoscaler can never scale this instance back in.
+                proxy_state.release_encoder(encoder, encoder_score)
 
         token_score = encoder_score + text_length
 
         if proxy_state.pds:
-            pd_idx = proxy_state.select_pd(token_score)
-            pd = proxy_state.pds[pd_idx]
+            pd = proxy_state.select_pd(token_score)
 
             async def generate_stream():
                 try:
@@ -807,9 +896,9 @@ async def _handle_completions(api: str, request: Request):
                         yield chunk
                 except Exception as e:
                     logger.error("Error during streaming from pd %s: %s", pd.url, str(e))
-                    proxy_state.abort_pd_request(pd_idx, request_id)
+                    proxy_state.abort_pd_request(pd, request_id)
                 finally:
-                    proxy_state.release_pd(pd_idx, token_score)
+                    proxy_state.release_pd(pd, token_score)
 
             return StreamingResponse(generate_stream(), media_type="application/json")
         else:
@@ -824,9 +913,7 @@ async def _handle_completions(api: str, request: Request):
             decoder_score = proxy_state.calculate_decode_scores(token_score)
             logger.debug("Decoder score: %f", decoder_score)
             # Use the prefiller's kv_transfer_params to select decoder
-            decoder_idx = proxy_state.select_decoder(decoder_score)
-
-            decoder = proxy_state.decoders[decoder_idx]
+            decoder = proxy_state.select_decoder(decoder_score)
             # logger.debug("Using %s %s", prefiller.url, decoder.url)
             # Stream response from decoder
             released_kv = False
@@ -927,7 +1014,7 @@ async def _handle_completions(api: str, request: Request):
                     )
 
                 # After streaming done, release tokens
-                proxy_state.release_decoder(decoder_idx, decoder_score)
+                proxy_state.release_decoder(decoder, decoder_score)
 
             if stream_flag:
                 return StreamingResponse(generate_stream(), media_type="text/event-stream")
@@ -992,8 +1079,26 @@ async def _handle_adjust_instances(adjust_mode: str, request: Request):
             added_nodes = await proxy_state.add_instances(instance_type, instances)
             all_msg = f"{adjust_mode} {instance_type} instances: {added_nodes}."
         elif adjust_mode == "remove":
-            removed_nodes = await proxy_state.remove_instances(instance_type, instances)
-            all_msg = f"{adjust_mode} {instance_type} instances: {removed_nodes}."
+            # Route manual removal through the same draining path as automatic
+            # scale-in: mark the instance as stopping so in-flight requests finish,
+            # then let _cleanup_stopping kill the process and hand the device back
+            # to the pool. Deleting straight out of the list would drop live
+            # requests, leak the child process and skip device release.
+            target = proxy_state.get_instances(instance_type)
+            working = [s for s in target if s.status == "working"]
+            marked = []
+            for server in instances:
+                target_server = next((s for s in target if s == server), None)
+                if target_server is None or target_server.status != "working":
+                    continue
+                if len(working) <= 1:
+                    return {"error": f"Refusing to remove the last working {instance_type} instance"}
+                target_server.status = "stopping"
+                target_server.retiring = True
+                proxy_state.remove_from_dispatch(instance_type, target_server)
+                working.remove(target_server)
+                marked.append(target_server)
+            all_msg = f"{adjust_mode} {instance_type} instances marked for draining: {marked}."
 
         return {
             "message": all_msg,
@@ -1032,26 +1137,25 @@ async def metaserver(request: Request):
         logger.debug("Prefiller score: %s", token_score)
 
         # Select prefiller
-        prefiller_idx = proxy_state.select_prefiller(token_score)
-        prefiller = proxy_state.prefillers[prefiller_idx]
+        prefiller = proxy_state.select_prefiller(token_score)
         logger.debug("Using prefill prefiller.url=%r req_data=%r", prefiller.url, req_data)
         # Send request to prefiller
         _ = await send_request_to_service(
             prefiller.client,
-            prefiller_idx,
+            prefiller,
             api,
             req_data,
             request_id,
             max_retries=global_args.max_retries,
             base_delay=global_args.retry_delay,
         )
-        proxy_state.release_prefiller(prefiller_idx, token_score)
-        proxy_state.release_prefiller_kv(prefiller_idx, token_score)
+        proxy_state.release_prefiller(prefiller, token_score)
+        proxy_state.release_prefiller_kv(prefiller, token_score)
 
     except Exception as e:
         logger.error("Post metaserver failed with: %s", str(e))
-        proxy_state.release_prefiller(prefiller_idx, token_score)
-        proxy_state.release_prefiller_kv(prefiller_idx, token_score)
+        proxy_state.release_prefiller(prefiller, token_score)
+        proxy_state.release_prefiller_kv(prefiller, token_score)
 
 
 ######################################     profile     ######################################

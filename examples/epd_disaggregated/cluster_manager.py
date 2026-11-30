@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from typing import Any
 
 from vllm.logger import init_logger
@@ -154,6 +155,9 @@ class ClusterManager:
         self.next_engine_id = args.engine_id_start
 
         self.lock = asyncio.Lock()
+        # Consecutive low-load observations per instance type, used to debounce
+        # scale-in so a brief dip does not tear down a warm instance.
+        self._low_load_streak: dict[str, int] = {}
 
     def _alloc_device(self) -> int:
         if not self.available_devices:
@@ -234,7 +238,15 @@ class ClusterManager:
                 logger.error("Failed to start %s instance", type_name)
                 sys.exit(1)
             server = ServerState(inst.host, inst.port)
-            await self._wait_ready(server)
+            if not await self._wait_ready(server):
+                logger.error(
+                    "Instance %s on device %s (port %s) failed to become ready; aborting cluster start",
+                    type_name,
+                    inst.device_id,
+                    inst.port,
+                )
+                await self._kill_process_by_port(inst.port)
+                sys.exit(1)
             result[type_name] = [server]
         return result
 
@@ -307,6 +319,10 @@ class ClusterManager:
         for server in list(servers):
             if server.status != "stopping":
                 continue
+            # active_tokens is only an estimate: a live plain-text request can score
+            # 0, so an in-flight counter is required before the process is killed.
+            if getattr(server, "active_requests", 0) > 0:
+                continue
             if server.active_tokens > 0.1:
                 continue
             if instance_type == self.InstanceType.PREFILL and server.active_kv_cache > 0.1:
@@ -321,6 +337,9 @@ class ClusterManager:
 
         working = [s for s in servers if s.status == "working"]
         stopping = [s for s in servers if s.status == "stopping"]
+        # Instances retired via /instances/remove are excluded from the scale-out
+        # pool; resurrecting them would silently undo the operator's request.
+        reusable = [s for s in stopping if not getattr(s, "retiring", False)]
         if not working:
             return
 
@@ -331,18 +350,46 @@ class ClusterManager:
 
         if min_tokens >= threshold:
             async with self.lock:
-                if stopping:
-                    self._set_instance_status(proxy_state, instance_type, stopping[0], "working")
+                if reusable:
+                    self._set_instance_status(proxy_state, instance_type, reusable[0], "working")
                 else:
                     new_inst = self.spawn_instance(instance_type, action="scale_out")
                     if not new_inst:
                         return
                     server = server_cls(new_inst.host, new_inst.port)
-                    await self._wait_ready(server)
+                    if not await self._wait_ready(server):
+                        logger.error(
+                            "Scaled-out %s on device %s (port %s) failed to become ready; rolling back",
+                            instance_type,
+                            new_inst.device_id,
+                            new_inst.port,
+                        )
+                        # Close the client, stop the process and return the device
+                        # to the pool; otherwise devices leak on every failure and
+                        # scale-out eventually becomes impossible.
+                        await server.client.aclose()
+                        await self._kill_process_by_port(new_inst.port)
+                        return
                     await proxy_state.add_instances(instance_type, [server])
+                    self._low_load_streak[instance_type] = 0
         elif max_tokens < scale_in_threshold and len(working) > 1:
+            self._low_load_streak[instance_type] = self._low_load_streak.get(instance_type, 0) + 1
+            if self._low_load_streak[instance_type] < self.args.scale_in_consecutive:
+                return
             victim = min(working, key=lambda s: s.active_tokens)
+            # Model initialization is expensive: never scale in an instance that
+            # has not survived --scale-cooldown seconds yet.
+            if time.monotonic() - getattr(victim, "started_at", 0.0) < self.args.scale_cooldown:
+                logger.info(
+                    "Skipping scale-in of %s: instance is younger than the %.1fs cooldown",
+                    victim,
+                    self.args.scale_cooldown,
+                )
+                return
+            self._low_load_streak[instance_type] = 0
             self._set_instance_status(proxy_state, instance_type, victim, "stopping")
+        else:
+            self._low_load_streak[instance_type] = 0
 
     async def _kill_process_by_port(self, port: int):
         target_inst = None
