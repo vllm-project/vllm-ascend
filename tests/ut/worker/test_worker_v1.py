@@ -752,8 +752,10 @@ class TestNPUWorker(TestBase):
                     )
                 ),
             ),
-            patch("vllm_ascend.worker.worker.init_workspace_manager"),
-            patch("vllm_ascend.worker.worker.report_usage_stats") as report_usage_stats,
+            patch(
+                "vllm.v1.worker.gpu_worker.Worker._init_workspace_and_model_runner",
+                new=lambda self: setattr(self, "model_runner", self._make_model_runner()),
+            ),
             patch("vllm_ascend.worker.v2.utils.torch_cuda_wrapper", wrapper),
             patch("vllm.v1.worker.mm_encoder_model_runner.MMEncoderModelRunner") as mm_encoder_runner,
         ):
@@ -767,7 +769,45 @@ class TestNPUWorker(TestBase):
         wrapper_context.__enter__.assert_called_once_with()
         mm_encoder_runner.assert_called_once_with(worker.vllm_config, device)
         self.assertIs(worker.model_runner, mm_encoder_runner.return_value)
-        report_usage_stats.assert_not_called()
+
+    def test_init_workspace_and_model_runner_uses_runtime_and_workspace_pools(self):
+        from vllm_ascend.worker.worker import NPUWorker
+
+        events = []
+
+        class Context:
+            def __init__(self, tag):
+                self.tag = tag
+
+            def __enter__(self):
+                events.append(("enter", self.tag))
+
+            def __exit__(self, *args):
+                events.append(("exit", self.tag))
+
+        worker = NPUWorker.__new__(NPUWorker)
+        worker.device = torch.device("npu:0")
+        worker.rank = 1
+        worker.vllm_config = SimpleNamespace(
+            parallel_config=SimpleNamespace(enable_dbo=False, dbo_schedule=""),
+            speculative_config=None,
+            model_config=SimpleNamespace(enable_sleep_mode=True),
+        )
+        worker._maybe_get_memory_pool_context = Context
+        worker._make_model_runner = lambda: events.append(("runner",)) or MagicMock()
+
+        with (
+            patch("vllm.v1.worker.gpu_worker.init_workspace_manager") as init_workspace,
+            patch("vllm.v1.worker.gpu_worker.report_usage_stats"),
+        ):
+            worker._init_workspace_and_model_runner()
+
+        assert events == [("enter", "runtime"), ("runner",), ("exit", "runtime")]
+        workspace_events = []
+        with init_workspace.call_args.kwargs["alloc_context"]():
+            workspace_events.append(("inside", "workspace"))
+        assert workspace_events == [("inside", "workspace")]
+        assert events[-2:] == [("enter", "workspace"), ("exit", "workspace")]
 
     def test_memory_utilization_resolves_default_and_preserves_explicit_budget(self):
         from vllm_ascend.worker.worker import NPUWorker
@@ -1462,7 +1502,6 @@ class TestNPUWorker(TestBase):
 
             # Setup allocator mock
             mock_allocator = MagicMock()
-            mock_allocator.get_current_usage.return_value = 0
             mock_context = MagicMock()
             mock_allocator.use_memory_pool.return_value = mock_context
             mock_allocator_class.get_instance.return_value = mock_allocator
@@ -1472,7 +1511,6 @@ class TestNPUWorker(TestBase):
 
             # Verify calls
             mock_allocator_class.get_instance.assert_called_once()
-            mock_allocator.get_current_usage.assert_called_once()
             mock_allocator.use_memory_pool.assert_called_once_with(tag="weights")
             worker.model_runner.load_model.assert_called_once()
 
@@ -1496,30 +1534,6 @@ class TestNPUWorker(TestBase):
 
             worker.model_runner.load_model.assert_called_once()
             join_nz.assert_not_called()
-
-    @patch("vllm_ascend.worker.worker.CaMemAllocator")
-    def test_load_model_sleep_mode_assertion_error(self, mock_allocator_class):
-        """Test load_model method - assertion error in sleep mode"""
-        from vllm_ascend.worker.worker import NPUWorker
-
-        # Create worker mock
-        with patch.object(NPUWorker, "__init__", lambda x, **kwargs: None):
-            worker = NPUWorker()
-            worker.model_runner = MagicMock()
-            worker.vllm_config = MagicMock()
-            worker.vllm_config.model_config = MagicMock()
-            worker.vllm_config.model_config.enable_sleep_mode = True
-
-            # Setup allocator mock - current usage is not 0
-            mock_allocator = MagicMock()
-            mock_allocator.get_current_usage.return_value = 100  # Non-zero value
-            mock_allocator_class.get_instance.return_value = mock_allocator
-
-            # Test should throw assertion error
-            with self.assertRaises(AssertionError) as cm:
-                worker.load_model()
-
-            self.assertIn("Sleep mode can only be", str(cm.exception))
 
     @patch("vllm_ascend.worker.worker.set_random_seed")
     @patch("vllm_ascend.worker.worker.get_current_hardware_profile")

@@ -201,6 +201,24 @@ class TestCaMem(PytestBase):
         assert all(not data.is_asleep for data in allocator.pointer_to_data.values())
         assert kv_cache.shape == (512, 512)
 
+    def test_runtime_offloaded_and_workspace_discarded(self, _npu_camem_allocator):
+        allocator = _npu_camem_allocator
+        with allocator.use_memory_pool("runtime"):
+            runtime_state = torch.ones(1024, device="npu")
+        with allocator.use_memory_pool("workspace"):
+            workspace = torch.ones(1024, device="npu")
+
+        allocator.sleep(offload_tags=("weights", "runtime", "cudagraph"))
+
+        runtime_data = next(data for data in allocator.pointer_to_data.values() if data.tag == "runtime")
+        workspace_data = next(data for data in allocator.pointer_to_data.values() if data.tag == "workspace")
+        assert runtime_data.cpu_backup_tensor is not None
+        assert workspace_data.cpu_backup_tensor is None
+
+        allocator.wake_up()
+        assert torch.allclose(runtime_state, torch.ones_like(runtime_state))
+        assert workspace.shape == (1024,)
+
     @pytest.mark.parametrize("tag", ["workspace", None], ids=["workspace", "default"])
     def test_selective_wake_restores_requested_tags(self, _npu_camem_allocator, tag):
         allocator = _npu_camem_allocator
