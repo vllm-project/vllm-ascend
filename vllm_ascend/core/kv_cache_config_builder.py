@@ -129,12 +129,10 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
 
         if groups is None:
             groups = super().get_kv_cache_groups(vllm_config, kv_cache_spec)
-            transfer_config = vllm_config.kv_transfer_config
-            if (
-                vllm_config.attention_config.hisparse_config is not None
-                and transfer_config is not None
-                and transfer_config.has_connector("AscendStoreConnector")
-            ):
+            transfer_config = (
+                vllm_config.kv_transfer_config if vllm_config.attention_config.hisparse_config is not None else None
+            )
+            if transfer_config is not None and transfer_config.has_connector("AscendStoreConnector"):
                 from vllm.v1.kv_cache_interface import HiSparseResidentSpec
 
                 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.admission import (
