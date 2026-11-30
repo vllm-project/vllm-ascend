@@ -1,0 +1,4 @@
+pr: 23978
+entries:
+  - category: bugfix
+    text: Fused MoE layers no longer fail to build when the installed vLLM reports a release version but provides the newer routed-scaling factory contract. Expert-parallel MoE launches such as Qwen3.6-35B-A3B MXFP8 on TP2 reach model construction instead of raising an unexpected-argument error.
