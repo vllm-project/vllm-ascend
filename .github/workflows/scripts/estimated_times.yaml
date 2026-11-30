@@ -116,6 +116,7 @@ estimated_times:
   tests/e2e/pull_request/one_card/kv_pool/test_qwen38_mooncake_pool_ab_a2.py: 1700
   tests/e2e/pull_request/two_card/lora/test_ilama_lora_tp2.py: 170
   tests/e2e/pull_request/two_card/lora/test_llama32_lora_tp2.py: 430
+  tests/e2e/pull_request/two_card/lora/test_moe_dp_routing.py: 30
   tests/e2e/pull_request/two_card/lora/test_qwen3moe_lora.py: 570
   tests/e2e/pull_request/two_card/lora/test_qwen35_densemodel_lora_tp.py: 550
   tests/e2e/pull_request/two_card/lora/test_qwen35_4b_multi_lora_mtp_aclgraph.py: 600

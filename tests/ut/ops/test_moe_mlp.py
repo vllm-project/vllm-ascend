@@ -514,7 +514,7 @@ class TestApplyMoeMlp(unittest.TestCase):
         quant_method = self._quant_method(fused=False)
         mlp_compute_input = _mlp_compute_input(
             quant=MoEQuantParams(quant_type=QuantType.W8A8),
-            lora_context=SimpleNamespace(),
+            lora_context=SimpleNamespace(punica_wrapper=SimpleNamespace(moe_lora_slot_ids=None)),
         )
         with (
             patch("vllm_ascend.lora.fused_moe.has_lora", return_value=True),
@@ -534,7 +534,7 @@ class TestApplyMoeMlp(unittest.TestCase):
         quant_method = self._quant_method(fused=True)
         mlp_compute_input = _mlp_compute_input(
             quant=MoEQuantParams(quant_type=QuantType.W8A8),
-            lora_context=SimpleNamespace(),
+            lora_context=SimpleNamespace(punica_wrapper=SimpleNamespace(moe_lora_slot_ids=None)),
         )
         with (
             patch("vllm_ascend.lora.fused_moe.has_lora", return_value=False),
