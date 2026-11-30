@@ -18,7 +18,7 @@ aclTensor* MixedW2W4GroupedMatmulSwigluQuantDownWeightNz(
     const aclTensor* x, const aclTensor* gateUpWeight, const aclTensor* gateUpWeightAux,
     const aclTensor* gateUpNormScale, const aclTensor* downWeight, const aclTensor* downWeightAux,
     const aclTensor* downNormScale, const aclTensor* xScale, const aclTensor* groupList,
-    const aclTensor* isGateUpWeightW4, const aclTensor* isDownWeightW4, int64_t swigluVariant, aclTensor* output, aclTensor* intermediateScale,
+    const aclTensor* isGateUpWeightW4, const aclTensor* isDownWeightW4, int64_t swigluVariant, aclTensor* output,
     aclOpExecutor* executor);
 } // namespace l0op
 

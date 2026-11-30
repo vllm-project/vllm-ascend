@@ -1,0 +1,24 @@
+{
+  "cases": [
+    {
+      "name": "long_ds4_gmm1_m1m_w2",
+      "suite": "smoke",
+      "k": 4096,
+      "n": 4096,
+      "d": 4096,
+      "m": 1048576,
+      "e": 8,
+      "swiglu_variant": 1,
+      "warmup": 10,
+      "test_iters": 100,
+      "n_samples": 100,
+      "min_us": 42433.128,
+      "mean_us": 42443.391,
+      "max_us": 42449.426,
+      "std_us": 2.973,
+      "db_path": "/home/xxz/ops-transformer-master/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/examples/arch35/mixed_w2_w4_test/perf_runs/20261031T112156Z_13c714b5/long_ds4_gmm1_m1m_w2/prof/PROF_000001_20261031112805908_00916196RMLIIIJF/msprof_20261031112916.db",
+      "status": "PASS"
+    }
+  ],
+  "status": "PASS"
+}

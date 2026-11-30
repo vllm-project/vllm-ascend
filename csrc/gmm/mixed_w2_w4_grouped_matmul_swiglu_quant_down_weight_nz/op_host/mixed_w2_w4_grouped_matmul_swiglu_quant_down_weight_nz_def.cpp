@@ -63,10 +63,6 @@ public:
             .ParamType(REQUIRED)
             .DataType({ge::DT_BF16})
             .Format({ge::FORMAT_ND});
-        this->Output("intermediate_scale")
-            .ParamType(REQUIRED)
-            .DataType({ge::DT_UINT8})
-            .Format({ge::FORMAT_ND});
         this->Attr("swiglu_variant").AttrType(OPTIONAL).Int(0);
 
         OpAICoreConfig config;

@@ -297,11 +297,14 @@ def fusion_metrics_accepted(metrics):
 class CapturedBank:
     """Own all graph addresses and perform the required external validity check."""
 
-    def __init__(self, runtime, bank, hidden, groups, group_type, *, validity=None, measure_capture=False):
+    def __init__(
+        self, runtime, bank, hidden, groups, group_type, *, validity=None, measure_capture=False, dynamic_scale=None
+    ):
         self.runtime = runtime
         self.bank = bank
         self.hidden = hidden.clone()
         self.groups = groups.clone()
+        self.dynamic_scale = None if dynamic_scale is None else dynamic_scale.clone()
         self.group_type = group_type
         self.replays = 0
         torch = runtime.torch
@@ -312,7 +315,7 @@ class CapturedBank:
         bank.defer_validity = True
         for _ in range(WARMUP_REPEATS):
             self.validity.zero_()
-            bank.apply(self.hidden, self.groups, group_type, runtime.limit)
+            bank.apply(self.hidden, self.groups, group_type, runtime.limit, dynamic_scale=self.dynamic_scale)
             assert bool(self.validity.cpu()), "The device bank must pass eager warmup before capture."
         torch.npu.synchronize()
         self.capture_metrics = None
@@ -325,7 +328,9 @@ class CapturedBank:
         # were prepared on the original stream and must support this handoff.
         started = perf_counter()
         with torch.npu.graph(self.graph):
-            self.output, event = bank.apply(self.hidden, self.groups, group_type, runtime.limit)
+            self.output, event = bank.apply(
+                self.hidden, self.groups, group_type, runtime.limit, dynamic_scale=self.dynamic_scale
+            )
         if measure_capture:
             torch.npu.synchronize()
             self.capture_metrics = {
@@ -340,20 +345,24 @@ class CapturedBank:
             self.groups.data_ptr(),
             self.output.data_ptr(),
             self.validity.data_ptr(),
+            None if self.dynamic_scale is None else self.dynamic_scale.data_ptr(),
         )
 
-    def poison_buffers(self, intermediate_scales):
+    def poison_buffers(self):
         """Corrupt captured buffers in place, retaining the graph's addresses."""
         # bank.apply creates these tensors under inference_mode; no_grad alone
         # does not permit mutating them after leaving that context.
         with self.runtime.torch.inference_mode():
             self.output.fill_(float("nan"))
-            intermediate_scales.fill_(255)
 
-    def replay_checked(self, hidden, groups, *, timing_ms=None):
+    def replay_checked(self, hidden, groups, *, timing_ms=None, dynamic_scale=None):
         torch = self.runtime.torch
+        if (dynamic_scale is None) != (self.dynamic_scale is None):
+            raise ValueError("Replay must preserve the captured quantized input contract.")
         self.hidden.copy_(hidden)
         self.groups.copy_(groups)
+        if self.dynamic_scale is not None:
+            self.dynamic_scale.copy_(dynamic_scale)
         self.validity.zero_()
         if timing_ms is not None:
             begin, end = torch.npu.Event(enable_timing=True), torch.npu.Event(enable_timing=True)
@@ -368,6 +377,7 @@ class CapturedBank:
             self.groups.data_ptr(),
             self.output.data_ptr(),
             self.validity.data_ptr(),
+            None if self.dynamic_scale is None else self.dynamic_scale.data_ptr(),
         )
         if not bool(self.validity.cpu()):
             raise ValueError("GS32 graph replay failed deferred validity checks.")

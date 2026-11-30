@@ -8,6 +8,11 @@
 ## 来源与接口
 
 - 源码：`csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/`；通过 Torch 扩展和 ACLNN 包接入。
+- 当前完整使用 PR 15071 的 `a984d12b` 算子，返回单个 BF16 `[M,D]`，中间 scale 属于算子内部 workspace。
+  框架在设备侧生成总和为 M 的启动 counts，并将尾部占位行初始化为零；真实路由信息独立保留。
+  有效性检查覆盖输入、路由及最终输出，不再提供旧的中间 scale 异常诊断。
+  新旧同名 ACLNN 库的参数数量不同，必须成套重建 extension 和算子包；
+  来源校验、graph 行为变化及真实 28/32 核验收见[迁移说明](operator_pr15071_migration.md)。
 - 模型使用 `quantization=vq2a8`、source-v3 自然列顺序权重；加载时转换为 NZ 布局，不接受旧 `.perm`。
 - 支持 VQ2/VQ2、VQ2/MXFP4、MXFP4/MXFP4；不支持 MXFP4/VQ2。`swiglu_limit` 仅支持 0 和 10。
 - VQ2 `out_dim_scale`：uint64 高 32 位为零，低 32 位为正有限 FP32，且 FP32 低 13 位为零。
@@ -50,8 +55,15 @@ GS32 自动 KV 前的额外图内存测量仍排除 PD，首次验证可先使�
 已有匹配的 vLLM、Torch/TorchNPU、Triton 和构建依赖时，完整安装使用：
 
 ```bash
-python -m pip install -e . --no-build-isolation --no-deps -v
+python tools/check_vq2a8_upstream.py
+COMPILE_CUSTOM_KERNELS=1 python -m pip install -e . --no-build-isolation --no-deps -v
+source "$PWD/vllm_ascend/_cann_ops_custom/vendors/custom_transformer/bin/set_env.bash"
 ```
+
+**首次从旧算子迁移到 PR 15071 必须执行这组完整构建命令。** 本次 ACLNN 和 Torch 的输出接口同时改变，
+仅运行下面的 ACLNN 增量构建不能更新 Torch 扩展。显式设置 `COMPILE_CUSTOM_KERNELS=1` 可避免继承
+CPU 测试环境中的跳过编译配置。`SOC_VERSION` 默认通过 `npu-smi` 识别；若需显式指定，使用实际设备对应的
+`ascend950...` 值。28/32 核不需要不同的构建参数，也不需要启用 experimental：本仓仍从 `csrc/gmm/` 构建。
 
 **可以加 `--no-deps`**：它让 pip 不安装项目依赖，适合复用已验证的推理环境；不跳过本项目的原生编译。
 `--no-build-isolation` 则使用当前环境的构建依赖，缺包需先补齐，不能把这条命令当作新环境的一键安装。
@@ -64,10 +76,10 @@ python -m pip install -e . --no-build-isolation --no-deps -v
 | --- | --- |
 | Python / Triton 源码，已有 editable 安装 | 重启服务/测试进程；Triton 按需 JIT，无需重编 ACLNN/Torch 扩展 |
 | 算子的 `op_kernel/`、`op_host/`、`op_api/` 实现，外部接口不变 | 使用下方 ACLNN 单独构建命令 |
-| Torch schema、`torch_binding.cpp`、`mixed_w2_w4_grouped_matmul_torch_adpt.h`、`csrc/aclnn_torch_adapter/` 或算子对外接口 | 重新执行上方完整安装，更新两侧产物 |
+| Torch schema、`torch_binding.cpp`、`csrc/aclnn_torch_adapter/mixed_w2_w4_grouped_ffn.h` 或算子对外接口 | 重新执行上方完整安装，更新两侧产物 |
 | 更换 CANN、Torch/TorchNPU、Python ABI 或硬件架构 | 在匹配环境重新完整构建，不能继续使用旧二进制 |
 
-**只修算子实现时，无需重跑 pip 安装。** 先停止使用当前 checkout 的服务，复用首次构建的环境：
+**完成本次首次迁移后，后续只修算子实现且 ABI 不变时，无需重跑 pip 安装。** 先停止使用当前 checkout 的服务，复用首次构建的环境：
 
 ```bash
 bash csrc/build_aclnn.sh "$PWD" ascend950 &&
@@ -154,5 +166,7 @@ python tools/tests/run_vq2a8_npu_ci.py \
 ```
 
 注册预检只确认 schema 和可见产物身份，不证明内核数值或图回放通过。
+验收实际 28 核设备时，在上面的 NPU CI 命令增加 `--expect-aic-cores 28`；32 核回归改为 `32`。
+该选项检查设备资源，不控制算子 launch 核数。服务启动沿用现有 TP/EP/DP 参数，无需额外核数参数。
 组件回归含真实专家独立 oracle 和 `full-ep-ffn-profile.json`；该 profile 是单卡 EP 本地库存测量，不包含四卡通信。
 整模型改动继续按 [NPU CI](vq2a8_npu_ci.md)选择 `tp4-b64` 或对应 DP/DSpark 套件，再按范围执行精度与吞吐测试。

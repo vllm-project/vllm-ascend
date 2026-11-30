@@ -76,7 +76,7 @@ InputCase LoadCase(const fs::path& directory) {
         data.files.emplace(name, ReadFile(directory / name));
     }
     data.e = DivideExact(data.Data("input_group_list.bin").size(), sizeof(int64_t), "groupList");
-    if (data.e > 256) throw std::runtime_error("expert count must be 1..256");
+    if (data.e < 1) throw std::runtime_error("expert count must be >= 1");
     for (size_t i = 0; i < data.e; ++i) {
         const int64_t count = ReadElement<int64_t>(data.Data("input_group_list.bin"), i);
         if (count < 0) throw std::runtime_error("invalid groupList count");
@@ -157,9 +157,6 @@ std::vector<double> RunBench(const InputCase& data, int32_t deviceId, const fs::
     void* devOut;
     CheckStatus(aclrtMalloc(&devOut, outBytes, ACL_MEM_MALLOC_HUGE_FIRST), "aclrtMalloc out");
     CheckStatus(aclrtMemset(devOut, outBytes, 0xFF, outBytes), "memset out");
-    void* devIntermediateScale = nullptr;
-    CheckStatus(aclrtMalloc(&devIntermediateScale, M * N / 64, ACL_MEM_MALLOC_HUGE_FIRST),
-                "aclrtMalloc intermediate_scale");
 
     // Helper to create tensors
     auto makeTensor = [](void* dev, std::initializer_list<uint64_t> dims, aclDataType dtype, const char* name) -> aclTensor* {
@@ -189,14 +186,13 @@ std::vector<double> RunBench(const InputCase& data, int32_t deviceId, const fs::
     aclTensor* tGuW4 = makeTensor(devGuW4, {(E + 31) / 32}, ACL_UINT32, "guW4");
     aclTensor* tDnW4 = makeTensor(devDnW4, {(E + 31) / 32}, ACL_UINT32, "dnW4");
     aclTensor* tOut = makeTensor(devOut, {M, D}, ACL_BF16, "output");
-    aclTensor* tIntermediateScale = makeTensor(devIntermediateScale, {M, N / 64}, ACL_UINT8, "intermediate_scale");
 
     // Workspace + executor
     uint64_t wsSize = 0;
     aclOpExecutor* executor = nullptr;
     CheckStatus(aclnnMixedW2W4GroupedMatmulSwigluQuantDownWeightNzGetWorkspaceSize(
                     tX, tGuW, tGuAux, tGuScale, tDnW, tDnAux, tDnScale, tXScale, tGl, tGuW4, tDnW4,
-                    variant, tOut, tIntermediateScale, &wsSize, &executor), "GetWorkspaceSize");
+                    variant, tOut, &wsSize, &executor), "GetWorkspaceSize");
     if (!executor) throw std::runtime_error("GetWorkspaceSize returned null executor");
     std::cout << "workspaceSize=" << wsSize << std::endl;
     void* ws = nullptr;
@@ -208,7 +204,7 @@ std::vector<double> RunBench(const InputCase& data, int32_t deviceId, const fs::
         aclOpExecutor* exec = nullptr;
         CheckStatus(aclnnMixedW2W4GroupedMatmulSwigluQuantDownWeightNzGetWorkspaceSize(
                         tX, tGuW, tGuAux, tGuScale, tDnW, tDnAux, tDnScale, tXScale, tGl, tGuW4, tDnW4,
-                        variant, tOut, tIntermediateScale, &ws2, &exec), "GetWorkspaceSize iter");
+                        variant, tOut, &ws2, &exec), "GetWorkspaceSize iter");
         CheckStatus(aclnnMixedW2W4GroupedMatmulSwigluQuantDownWeightNz(ws, ws2, exec, stream), "execute");
         CheckStatus(aclrtSynchronizeStream(stream), "sync");
     };
@@ -248,11 +244,9 @@ std::vector<double> RunBench(const InputCase& data, int32_t deviceId, const fs::
     aclDestroyTensor(tX); aclDestroyTensor(tGuW); aclDestroyTensor(tGuAux); aclDestroyTensor(tGuScale);
     aclDestroyTensor(tDnW); aclDestroyTensor(tDnAux); aclDestroyTensor(tDnScale); aclDestroyTensor(tXScale);
     aclDestroyTensor(tGl); aclDestroyTensor(tGuW4); aclDestroyTensor(tDnW4); aclDestroyTensor(tOut);
-    aclDestroyTensor(tIntermediateScale);
     for (auto& b : bufs) aclrtFree(b.ptr);
     if (ws) aclrtFree(ws);
     if (devOut) aclrtFree(devOut);
-    if (devIntermediateScale) aclrtFree(devIntermediateScale);
     if (stream) aclrtDestroyStream(stream);
     (void)aclrtResetDevice(deviceId);
     (void)aclFinalize();

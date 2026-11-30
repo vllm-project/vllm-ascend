@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 
+
 ZN_K0 = 16
 ZN_N0 = 32
 MX_SCALE_GROUP = 32
@@ -12,12 +13,14 @@ FP4_LUT_BYTES = 2 * FP4_LUT_HALF_BYTES
 
 # E2M1 code order is s|ee|m.  Code 0x8 is negative zero.
 E2M1_VALUES = np.asarray(
-    [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+    [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+     -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
     dtype=np.float32,
 )
 
 E2M1_TO_E4M3_BITS = np.asarray(
-    [0x00, 0x30, 0x38, 0x3C, 0x40, 0x44, 0x48, 0x4C, 0x80, 0xB0, 0xB8, 0xBC, 0xC0, 0xC4, 0xC8, 0xCC],
+    [0x00, 0x30, 0x38, 0x3C, 0x40, 0x44, 0x48, 0x4C,
+     0x80, 0xB0, 0xB8, 0xBC, 0xC0, 0xC4, 0xC8, 0xCC],
     dtype=np.uint8,
 )
 
@@ -100,12 +103,10 @@ def encode_e2m1_as_e4m3(codes: np.ndarray) -> np.ndarray:
 def build_fp4_to_fp8_lut() -> np.ndarray:
     """Return [low[256], high[256]] bytes indexed by the full packed byte."""
     packed = np.arange(FP4_LUT_HALF_BYTES, dtype=np.uint8)
-    return np.concatenate(
-        (
-            encode_e2m1_as_e4m3(packed & np.uint8(0x0F)),
-            encode_e2m1_as_e4m3(packed >> np.uint8(4)),
-        )
-    )
+    return np.concatenate((
+        encode_e2m1_as_e4m3(packed & np.uint8(0x0F)),
+        encode_e2m1_as_e4m3(packed >> np.uint8(4)),
+    ))
 
 
 def gather_packed_fp4_to_e4m3(packed: np.ndarray) -> np.ndarray:
@@ -125,7 +126,7 @@ def decode_e4m3fn(bits: np.ndarray) -> np.ndarray:
     exponent = ((bits >> np.uint8(3)) & np.uint8(0x0F)).astype(np.int32)
     mantissa = (bits & np.uint8(0x07)).astype(np.float32)
 
-    subnormal = (mantissa / np.float32(8.0)) * np.float32(2.0**-6)
+    subnormal = (mantissa / np.float32(8.0)) * np.float32(2.0 ** -6)
     normal = (np.float32(1.0) + mantissa / np.float32(8.0)) * np.exp2(exponent - 7).astype(np.float32)
     value = np.where(exponent == 0, subnormal, normal).astype(np.float32)
     if np.any((exponent == 15) & (mantissa == 7)):

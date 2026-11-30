@@ -213,7 +213,7 @@ std::tuple<at::Tensor, at::Tensor> grouped_matmul_swiglu_quant_v2_meta(
 
     return std::tuple<at::Tensor, at::Tensor>(output, output_scale);
 }
-std::tuple<at::Tensor, at::Tensor> mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz_meta(
+at::Tensor mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz_meta(
     const at::Tensor& x, const at::Tensor& gate_weight, const at::Tensor& gate_aux,
     const at::Tensor& gate_norm, const at::Tensor& down_weight, const at::Tensor& down_aux,
     const at::Tensor& down_norm, const at::Tensor& x_scale, const at::Tensor& counts,
@@ -221,10 +221,8 @@ std::tuple<at::Tensor, at::Tensor> mixed_w2_w4_grouped_matmul_swiglu_quant_down_
 {
     TORCH_CHECK(x.dim() == 2 && gate_norm.dim() == 2 && down_norm.dim() == 2,
                 "x and norm scales must be rank 2");
-    c10::SymDimVector outputShape = {x.sym_size(0), down_norm.sym_size(1)};
-    c10::SymDimVector scaleShape = {x.sym_size(0), gate_norm.sym_size(1) / c10::SymInt(64)};
-    return {at::empty_symint(outputShape, x.options().dtype(at::kBFloat16)),
-            at::empty_symint(scaleShape, x.options().dtype(at::kByte))};
+    c10::SymDimVector output_shape = {x.sym_size(0), down_norm.sym_size(1)};
+    return at::empty_symint(output_shape, x.options().dtype(at::kBFloat16));
 }
 
 std::tuple<at::Tensor&, at::Tensor&> dispatch_ffn_combine_meta(

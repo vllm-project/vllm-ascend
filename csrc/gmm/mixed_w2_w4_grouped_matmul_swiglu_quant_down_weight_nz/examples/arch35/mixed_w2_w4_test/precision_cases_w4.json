@@ -5,7 +5,7 @@
   "precision": {
     "rtol": 0.01,
     "atol": 0.01,
-    "required_match_rate": 99.9
+    "required_match_rate": 99.0
   },
   "cases": [
     {

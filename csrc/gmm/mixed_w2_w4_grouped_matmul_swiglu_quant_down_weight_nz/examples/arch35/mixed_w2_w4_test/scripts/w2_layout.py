@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 
+
 ZN_K0 = 16
 ZN_N0 = 32
 CODEBOOK_K = 32
@@ -93,9 +94,7 @@ def reshape_codes_by_codebook(codes: np.ndarray) -> np.ndarray:
     prefix = codes.shape[:-2]
     dims = tuple(range(len(prefix)))
     grouped = codes.reshape(prefix + (n // CODEBOOK_N, CODEBOOK_N, k // CODEBOOK_K, CODEBOOK_K))
-    return np.ascontiguousarray(
-        grouped.transpose(dims + (len(prefix), len(prefix) + 2, len(prefix) + 1, len(prefix) + 3))
-    )
+    return np.ascontiguousarray(grouped.transpose(dims + (len(prefix), len(prefix) + 2, len(prefix) + 1, len(prefix) + 3)))
 
 
 def restore_codes_from_codebook_groups(grouped: np.ndarray) -> np.ndarray:

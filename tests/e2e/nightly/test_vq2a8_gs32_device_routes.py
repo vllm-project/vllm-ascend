@@ -53,8 +53,9 @@ def test_identity_metadata_graph_matches_general_route_oracle_with_empty_experts
     torch.npu.synchronize()
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
-        counts, flags, summary = forward()
-    addresses = tuple(value.data_ptr() for value in (counts, flags, summary))
+        counts, launch_counts, flags, summary = forward()
+    addresses = tuple(value.data_ptr() for value in (counts, launch_counts, flags, summary))
+    assert counts.data_ptr() != launch_counts.data_ptr()
     cases = (
         [0, 0, 0, 0, 0],
         [2, 0, 3, 0, 1],
@@ -76,6 +77,10 @@ def test_identity_metadata_graph_matches_general_route_oracle_with_empty_experts
             host.tolist(), group_type, ids, slots, capacity, allow_padding=True, max_count=None
         )
         assert counts.cpu().tolist() == physical
+        expected_launch = physical.copy()
+        expected_launch[-1] += capacity - sum(physical)
+        assert launch_counts.cpu().tolist() == expected_launch
+        assert int(launch_counts.sum().cpu()) == capacity
         assert flags.cpu().tolist() == [valid]
         assert summary.cpu().tolist() == [sum(physical), valid]
         generic = runtime.metadata(hidden, groups, group_type, expert_ids, logical_slots, allow_padding=True)
@@ -86,7 +91,7 @@ def test_identity_metadata_graph_matches_general_route_oracle_with_empty_experts
             assert gather == inverse == [*range(active), *([-1] * (capacity - active))]
             assert generic[1].cpu().tolist() == gather
             assert generic[2].cpu().tolist() == inverse
-        assert addresses == tuple(value.data_ptr() for value in (counts, flags, summary))
+        assert addresses == tuple(value.data_ptr() for value in (counts, launch_counts, flags, summary))
 
 
 @pytest.mark.parametrize(
@@ -325,8 +330,12 @@ def test_prefill_metadata_wide_banks_correctness_and_timing(route_runtime, exper
     def check(actual):
         if identity:
             assert actual[0].cpu().tolist() == expected[0]
-            assert actual[1].cpu().tolist() == [1]
-            assert actual[2].cpu().tolist() == [sum(counts), 1]
+            launch = expected[0].copy()
+            launch[-1] += rows - sum(counts)
+            assert actual[1].cpu().tolist() == launch
+            assert actual[0].data_ptr() != actual[1].data_ptr()
+            assert actual[2].cpu().tolist() == [1]
+            assert actual[3].cpu().tolist() == [sum(counts), 1]
             return
         for result, reference in zip(actual[:3], expected[:3], strict=True):
             assert result.cpu().tolist() == reference

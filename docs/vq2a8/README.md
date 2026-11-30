@@ -3,8 +3,10 @@
 本分支基于现有 vLLM Ascend v0.30.0 集成，使用 source-v3 无 perm 混精权重和
 标准 ACLNN 完整 FFN。默认 decode 图回放，prefill eager；通过 `quantization=vq2a8` 接入。
 
-当前分支为 `feat/vq2a8_v0.4`，已于 2026-11-20 rebase 到官方 `releases/v0.30.0` 的 `0c002b4b4`。
-相对上游的改动、公共路径影响与验证边界见[分支审计](vq2a8_v0.4_review.md)。
+当前 `feat/vq2a8-gs32-28core` 基于 `feat/test_vq2a8_v0.4_v2` 的 `961940602`，
+完整导入 PR 15071 泛化核数算子并适配其单输出接口，详见[迁移与验收说明](operator_pr15071_migration.md)。
+v0.4 基线曾于 2026-11-20 rebase 到官方 `releases/v0.30.0` 的 `0c002b4b4`；
+该基线相对上游的改动与验证边界见[分支审计](vq2a8_v0.4_review.md)。
 运行、评测与 profiling 统一使用以下 scale repack 输出：
 
 ```bash
@@ -19,6 +21,7 @@ export MODEL=/mnt/share/g00872988/DeepSeek-V4-Flash-0731-32x32-noperm-hot5050125
 | 工作 | 入口 |
 | --- | --- |
 | 功能、模型格式与支持边界 | [集成说明](vq2a8_gs32.md)、[运行时契约](vq2a8_gs32_runtime.md) |
+| 新版算子与 28/32 核验收 | [PR 15071 完整替换及框架适配](operator_pr15071_migration.md) |
 | VQ2A8 1/2/4/8 卡吞吐 | [启动、测评命令与统计口径](vq2a8_batch_throughput.md) |
 | VQ2A8 + 原始 DSpark 草稿 TP4 / DP4 | [DSpark NPU 验收](vq2a8_npu_ci.md#dspark) |
 | 原始权重 baseline TP4 / DP4 | [baseline 命令](baseline_batch_throughput.md) |

@@ -31,8 +31,8 @@ constexpr uint64_t DOWN_W4_TILING_BYTES = 640;
 constexpr uint64_t TILING_BYTES = 1664;
 
 constexpr uint64_t TILING_MAGIC = 0x4D4F455732573441ULL; // "MOEW2W4A"
-// Version 7 exposes intermediate scales and permits capacity-padded routed rows.
-constexpr uint64_t TILING_VERSION = 7;
+// Version 6 uses interleaved Gate/Up Post input and independent MX scale windows.
+constexpr uint64_t TILING_VERSION = 6;
 
 constexpr uint64_t STAGE_GATE_W2 = 1ULL << 0;
 constexpr uint64_t STAGE_GATE_W4 = 1ULL << 1;

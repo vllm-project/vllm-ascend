@@ -41,9 +41,16 @@ constexpr uint64_t kL1Capacity = 512 * 1024;
 constexpr uint64_t kL0ACapacity = 64 * 1024;
 constexpr uint64_t kL0BCapacity = 64 * 1024;
 constexpr uint64_t kL0CCapacity = 256 * 1024;
+// N Tile 宽度封顶：超限形状沿 N 轴多轮执行。小档受 L0C 双缓冲约束
+// （2 * small_m_limit * nbs * 4 <= kL0CCapacity，small_m_limit <= 96），
+// 宽档受 Post 区列数约束（nbs / 2 <= kFusedColumns）。
+constexpr uint64_t kMaxNarrowNbs = 320;
+constexpr uint64_t kMaxWideNbs = 2 * kFusedColumns;
 
 // Performance knob: update this Host-side table after profiling a new N shape.
 // N values not listed here use kDefaultWideMStart.
+// 新增表项须保持 small_m_limit <= 96（即 wide_m_start <= 97），否则需同步下调
+// kMaxNarrowNbs；越界形状会被 L0C 容量检查显式拒绝，不会静默算错。
 struct WideMStartConfig {
     uint64_t n;
     uint64_t wide_m_start;
@@ -310,8 +317,8 @@ MixedW2W4TilingData BuildTiling(uint64_t k, uint64_t n)
     }
 
     MixedW2W4TilingData tiling {};
-    tiling.narrow_nbs = ComputeNBlock(n, kMixedW2W4NarrowNCoreCount);
-    tiling.wide_nbs = ComputeNBlock(n, kMixedW2W4WideNCoreCount);
+    tiling.narrow_nbs = std::min(ComputeNBlock(n, kMixedW2W4NarrowNCoreCount), kMaxNarrowNbs);
+    tiling.wide_nbs = std::min(ComputeNBlock(n, kMixedW2W4WideNCoreCount), kMaxWideNbs);
     tiling.small_m_limit = AlignUp(wide_m_start - 1, kMAlignment);
     tiling.n_only_mode = 0;
     tiling.wide_m_start = wide_m_start;
@@ -335,10 +342,8 @@ MixedW2W4TilingData BuildTiling(uint64_t k, uint64_t n)
     tiling.post_ub_offset = PostUbOffset(dequant_bytes);
     tiling.post_ub_bytes = PostUbBytes(dequant_bytes);
 
-    if (tiling.narrow_nbs % kNAlignment != 0 || tiling.wide_nbs % kNAlignment != 0 ||
-        MixedW2W4NTileCount(n, tiling.narrow_nbs) > kMixedW2W4NarrowNCoreCount ||
-        MixedW2W4NTileCount(n, tiling.wide_nbs) > kMixedW2W4WideNCoreCount) {
-        throw std::logic_error("automatic paired-N tiling does not fit the available N lanes");
+    if (tiling.narrow_nbs % kNAlignment != 0 || tiling.wide_nbs % kNAlignment != 0) {
+        throw std::logic_error("automatic paired-N tiling is not N-aligned");
     }
     const MixedW2W4NTileDesc narrow_tail = MixedW2W4GetNTile(
         n, tiling.narrow_nbs, MixedW2W4NTileCount(n, tiling.narrow_nbs) - 1);

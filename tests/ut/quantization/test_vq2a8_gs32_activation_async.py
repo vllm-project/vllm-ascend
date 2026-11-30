@@ -115,7 +115,6 @@ def test_identity_prepare_rejects_invalid_summary_before_launch(activation, monk
 def finish_inputs():
     return [
         tagged(torch.ones(3, 64, dtype=torch.bfloat16)),
-        tagged(torch.full((3, 2), 127, dtype=torch.uint8)),
         tagged(torch.ones(3, dtype=torch.int32)),
         tagged(torch.ones(1, dtype=torch.int32)),
         tagged(torch.tensor([2, 1], dtype=torch.int64)),
@@ -144,8 +143,6 @@ def test_finish_forwards_original_storage_and_status_without_host_reads(activati
     [
         "output_dtype",
         "zero_rows",
-        "scale_dtype",
-        "scale_rows",
         "input_dtype",
         "input_rows",
         "route_dtype",
@@ -164,26 +161,24 @@ def test_finish_rejects_bad_buffers_before_launch(activation, monkeypatch, fault
     replacements = {
         "output_dtype": (0, torch.ones(3, 64)),
         "zero_rows": (0, torch.empty(0, 64, dtype=torch.bfloat16)),
-        "scale_dtype": (1, torch.ones(3, 2, dtype=torch.int32)),
-        "scale_rows": (1, torch.ones(2, 2, dtype=torch.uint8)),
-        "input_dtype": (2, torch.ones(3, dtype=torch.int64)),
-        "input_rows": (2, torch.ones(2, dtype=torch.int32)),
-        "route_dtype": (3, torch.ones(1, dtype=torch.int64)),
-        "metadata_dtype": (4, torch.ones(2, dtype=torch.int32)),
-        "metadata_shape": (4, torch.ones(3, dtype=torch.int64)),
-        "status_dtype": (5, torch.ones((), dtype=torch.uint8)),
-        "status_shape": (5, torch.ones(1, dtype=torch.bool)),
-        "noncontiguous": (1, torch.ones(3, 4, dtype=torch.uint8)[:, ::2]),
+        "input_dtype": (1, torch.ones(3, dtype=torch.int64)),
+        "input_rows": (1, torch.ones(2, dtype=torch.int32)),
+        "route_dtype": (2, torch.ones(1, dtype=torch.int64)),
+        "metadata_dtype": (3, torch.ones(2, dtype=torch.int32)),
+        "metadata_shape": (3, torch.ones(3, dtype=torch.int64)),
+        "status_dtype": (4, torch.ones((), dtype=torch.uint8)),
+        "status_shape": (4, torch.ones(1, dtype=torch.bool)),
+        "noncontiguous": (1, torch.ones(6, dtype=torch.int32)[::2]),
     }
     if fault in replacements:
         index, replacement = replacements[fault]
         inputs[index] = tagged(replacement)
     if fault == "device":
-        inputs[4] = tagged(torch.ones(1, dtype=torch.int32), index=1)
+        inputs[2] = tagged(torch.ones(1, dtype=torch.int32), index=1)
     if fault == "output_alias":
-        inputs[1] = tagged(inputs[0].view(torch.uint8).reshape(-1)[:6].view(3, 2))
+        inputs[1] = tagged(inputs[0].view(torch.int32).reshape(-1)[:3])
     if fault == "status_alias":
-        inputs[5] = tagged(inputs[1].view(torch.bool).reshape(-1)[0])
+        inputs[4] = tagged(inputs[1].view(torch.bool).reshape(-1)[0])
     monkeypatch.setitem(
         sys.modules,
         "vllm_ascend.ops.triton.activation.vq2a8_gs32",
@@ -216,7 +211,7 @@ def activation_kernel_path():
     ]
     + [(32, "none"), (4096, "none"), (4096, "positive_nan"), (4096, "scale255")],
 )
-def test_quantized_prepare_checks_live_rows_without_touching_excluded_rows(monkeypatch, width, fault):
+def test_quantized_prepare_does_not_read_excluded_rows_and_writes_safe_dummy_inputs(monkeypatch, width, fault):
     rows, live = 4, 2
     data = torch.full((rows, width), 127, dtype=torch.uint8)
     scales = torch.full((rows, width // 32), 255, dtype=torch.uint8)
@@ -259,14 +254,14 @@ def test_quantized_prepare_checks_live_rows_without_touching_excluded_rows(monke
         selected = route_valid and row < live
         assert len(reductions) == (2 if selected else 0)
         assert int(writes["flags_ptr"][row]) == 1
-        assert int(writes["output_ptr"].sum()) == (width if selected else 0)
-        assert int(writes["output_scales_ptr"].sum()) == (width // 32 if selected else 0)
+        assert int(writes["output_ptr"].sum()) == width
+        assert int(writes["output_scales_ptr"].sum()) == width // 32
         if not selected:
             assert not any(name in ("data_ptr", "scales_ptr") for _, name, _ in accesses)
     selected = (torch.arange(rows) < live) & route_valid
-    expected_data = snapshots["output_ptr"]
+    expected_data = torch.zeros_like(data)
     expected_data[selected] = torch.where((data[selected] & 127) != 127, data[selected], 0)
-    expected_scales = snapshots["output_scales_ptr"]
+    expected_scales = torch.full_like(scales, 127)
     expected_scales[selected] = torch.where(scales[selected] != 255, scales[selected], 127)
     expected_flags = torch.full((rows,), int(route_valid), dtype=torch.int32)
     if fault in ("positive_nan", "negative_nan", "scale255"):
@@ -284,8 +279,6 @@ def test_quantized_prepare_checks_live_rows_without_touching_excluded_rows(monke
         "none",
         "live_nan",
         "live_inf",
-        "scale255",
-        "padding_scale255",
         "input",
         "padding_input",
         "route",
@@ -301,7 +294,6 @@ def test_finish_kernel_register_semantics_ignore_padding_and_keep_all_validity_s
     output[2].fill_(float("nan"))
     tensors = {
         "output_ptr": output,
-        "middle_scales_ptr": torch.full((rows, 2), 127, dtype=torch.uint8),
         "input_flags_ptr": torch.ones(rows, dtype=torch.int32),
         "route_flags_ptr": torch.ones(1, dtype=torch.int32),
         "route_metadata_ptr": torch.tensor([live, 1], dtype=torch.int64),
@@ -309,8 +301,6 @@ def test_finish_kernel_register_semantics_ignore_padding_and_keep_all_validity_s
     }
     if fault in ("live_nan", "live_inf"):
         output[0, width - 1] = float("nan" if fault == "live_nan" else "inf")
-    if fault in ("scale255", "padding_scale255"):
-        tensors["middle_scales_ptr"][2 if fault == "padding_scale255" else 0, 0] = 255
     if fault in ("input", "padding_input"):
         tensors["input_flags_ptr"][2 if fault == "padding_input" else 0] = 0
     if fault in ("route",):
@@ -329,22 +319,17 @@ def test_finish_kernel_register_semantics_ignore_padding_and_keep_all_validity_s
                 {
                     "ROWS": rows,
                     "WIDTH": width,
-                    "SCALE_WIDTH": 2,
                     "COLUMN_BLOCK": min(4096, 1 << (width - 1).bit_length()),
-                    "SCALE_BLOCK": 2,
                     "COLUMN_BLOCKS": blocks,
-                    "NONFINITE_SCALE": 255,
                 },
                 (row, block),
                 source_path=activation_kernel_path(),
             )
             if row >= live or fault in ("route", "metadata", "negative_live", "oversized_live"):
                 assert all(
-                    count == 0
-                    for operation, name, count in accesses
-                    if operation == "load" and name in ("output_ptr", "middle_scales_ptr")
+                    count == 0 for operation, name, count in accesses if operation == "load" and name == "output_ptr"
                 )
-    assert bool((tensors["block_flags_ptr"] == 1).all()) == (fault in ("none", "empty", "padding_scale255"))
+    assert bool((tensors["block_flags_ptr"] == 1).all()) == (fault in ("none", "empty"))
     assert bool(torch.isfinite(output).all())
     if fault in ("route", "metadata", "negative_live", "oversized_live", "empty"):
         assert not output.count_nonzero()

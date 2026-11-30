@@ -25,6 +25,7 @@ def _sum_int64_counts(values):
 def _prefill_metadata_kernel(
     group_ptr,
     counts_ptr,
+    launch_counts_ptr,
     restore_metadata_ptr,
     flags_ptr,
     ROWS,
@@ -51,19 +52,28 @@ def _prefill_metadata_kernel(
     valid = valid & total_valid & ((total <= ROWS) if ALLOW_PADDING else (total == ROWS))
     safe_counts = tl.where(valid, logical_counts, 0)
     tl.store(counts_ptr + logical, safe_counts, mask=logical_active)
-    # Complete, ordered banks use the same counts vector: no gather or re-sum.
-    tl.store(restore_metadata_ptr, tl.where(valid, total, 0))
+    live_rows = tl.where(valid, total, 0)
+    # Padding is a suffix of the complete, ordered expert bank. Assigning it
+    # to the last expert leaves every live row in its original expert segment.
+    # On invalid routes all data is sanitized and the last expert consumes
+    # the full capacity, satisfying the native contract without a host check.
+    padding_rows = ROWS - live_rows
+    launch_counts = safe_counts + tl.where(logical == LOGICAL - 1, padding_rows, 0)
+    tl.store(launch_counts_ptr + logical, launch_counts, mask=logical_active)
+    tl.store(restore_metadata_ptr, live_rows)
     tl.store(restore_metadata_ptr + 1, valid.to(tl.int64))
     tl.store(flags_ptr, valid.to(tl.int32))
 
 
 def prepare_identity_metadata(hidden, group_list, group_type, *, allow_padding=False):
     counts = torch.empty_like(group_list, dtype=torch.int64)
+    launch_counts = torch.empty_like(group_list, dtype=torch.int64)
     metadata = torch.empty((2,), device=hidden.device, dtype=torch.int64)
     flags = torch.empty((1,), device=hidden.device, dtype=torch.int32)
     _prefill_metadata_kernel[(1,)](
         group_list,
         counts,
+        launch_counts,
         metadata,
         flags,
         ROWS=hidden.shape[0],
@@ -73,4 +83,4 @@ def prepare_identity_metadata(hidden, group_list, group_type, *, allow_padding=F
         ALLOW_PADDING=allow_padding,
         enable_auto_vectorize_v2=False,
     )
-    return counts, flags, metadata
+    return counts, launch_counts, flags, metadata

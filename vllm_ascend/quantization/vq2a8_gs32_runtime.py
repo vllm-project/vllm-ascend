@@ -14,7 +14,7 @@ OPERATOR_NAME = "_C_ascend::mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_
 OPERATOR_SCHEMA = (
     f"{OPERATOR_NAME}(Tensor x, Tensor gate_weight, Tensor gate_aux, Tensor gate_norm, "
     "Tensor down_weight, Tensor down_aux, Tensor down_norm, Tensor x_scale, Tensor counts, "
-    "Tensor gate_bitmap, Tensor down_bitmap, int swiglu_variant) -> (Tensor output, Tensor intermediate_scale)"
+    "Tensor gate_bitmap, Tensor down_bitmap, int swiglu_variant) -> Tensor"
 )
 EXTENSION_MODULE = "vllm_ascend.vllm_ascend_C"
 

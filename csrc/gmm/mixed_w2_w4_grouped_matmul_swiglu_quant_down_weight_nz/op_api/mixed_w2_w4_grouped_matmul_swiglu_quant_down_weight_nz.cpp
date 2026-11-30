@@ -23,13 +23,13 @@ aclTensor* MixedW2W4GroupedMatmulSwigluQuantDownWeightNz(
     const aclTensor* x, const aclTensor* gateUpWeight, const aclTensor* gateUpWeightAux,
     const aclTensor* gateUpNormScale, const aclTensor* downWeight, const aclTensor* downWeightAux,
     const aclTensor* downNormScale, const aclTensor* xScale, const aclTensor* groupList,
-    const aclTensor* isGateUpWeightW4, const aclTensor* isDownWeightW4, int64_t swigluVariant, aclTensor* output, aclTensor* intermediateScale,
+    const aclTensor* isGateUpWeightW4, const aclTensor* isDownWeightW4, int64_t swigluVariant, aclTensor* output,
     aclOpExecutor* executor)
 {
     L0_DFX(MixedW2W4GroupedMatmulSwigluQuantDownWeightNz, x, gateUpWeight, gateUpWeightAux, gateUpNormScale,
            downWeight, downWeightAux, downNormScale, xScale, groupList, isGateUpWeightW4, isDownWeightW4,
-           swigluVariant, output, intermediateScale);
-    if (executor == nullptr || output == nullptr || intermediateScale == nullptr) {
+           swigluVariant, output);
+    if (executor == nullptr || output == nullptr) {
         OP_LOGE(ACLNN_ERR_INNER_NULLPTR, "executor and output must not be nullptr");
         return nullptr;
     }
@@ -38,7 +38,7 @@ aclTensor* MixedW2W4GroupedMatmulSwigluQuantDownWeightNz(
         MixedW2W4GroupedMatmulSwigluQuantDownWeightNz,
         OP_INPUT(x, gateUpWeight, gateUpWeightAux, gateUpNormScale, downWeight, downWeightAux, downNormScale,
                  xScale, groupList, isGateUpWeightW4, isDownWeightW4),
-        OP_OUTPUT(output, intermediateScale), OP_ATTR(swigluVariant));
+        OP_OUTPUT(output), OP_ATTR(swigluVariant));
     if (ret != ACLNN_SUCCESS) {
         OP_LOGE(ACLNN_ERR_PARAM_INVALID, "InferShape failed for MixedW2W4GroupedMatmulSwigluQuantDownWeightNz");
         return nullptr;
@@ -48,7 +48,7 @@ aclTensor* MixedW2W4GroupedMatmulSwigluQuantDownWeightNz(
         MixedW2W4GroupedMatmulSwigluQuantDownWeightNz,
         OP_INPUT(x, gateUpWeight, gateUpWeightAux, gateUpNormScale, downWeight, downWeightAux, downNormScale,
                  xScale, groupList, isGateUpWeightW4, isDownWeightW4),
-        OP_OUTPUT(output, intermediateScale), OP_ATTR(swigluVariant));
+        OP_OUTPUT(output), OP_ATTR(swigluVariant));
     if (ret != ACLNN_SUCCESS) {
         OP_LOGE(ACLNN_ERR_INNER, "failed to add MixedW2W4GroupedMatmulSwigluQuantDownWeightNz to launcher list");
         return nullptr;

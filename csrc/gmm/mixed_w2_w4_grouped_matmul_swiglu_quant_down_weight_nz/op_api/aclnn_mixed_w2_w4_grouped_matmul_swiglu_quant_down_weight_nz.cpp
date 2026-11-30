@@ -14,7 +14,7 @@
 #include <initializer_list>
 #include <limits>
 
-#include "gmm_tensor_storage_check.h"
+#include "../../common/op_api/gmm_tensor_storage_check.h"
 #include "aclnn_kernels/common/op_error_check.h"
 #include "mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz.h"
 #include "opdev/format_utils.h"
@@ -31,7 +31,6 @@ using namespace op;
 namespace {
 constexpr char API_NAME[] = "aclnnMixedW2W4GroupedMatmulSwigluQuantDownWeightNzGetWorkspaceSize";
 constexpr char EXECUTE_API_NAME[] = "aclnnMixedW2W4GroupedMatmulSwigluQuantDownWeightNz";
-constexpr int64_t MAX_EXPERT_COUNT = 256;
 constexpr int64_t MX_GROUP_SIZE = 32;
 
 #define MIXED_W2_W4_CHECK(cond, code, ...) \
@@ -84,7 +83,7 @@ aclnnStatus CheckRequiredInputs(
     const aclTensor* x, const aclTensor* gateUpWeight, const aclTensor* gateUpWeightAux,
     const aclTensor* gateUpNormScale, const aclTensor* downWeight, const aclTensor* downWeightAux,
     const aclTensor* downNormScale, const aclTensor* xScale, const aclTensor* groupList,
-    const aclTensor* isGateUpWeightW4, const aclTensor* isDownWeightW4, const aclTensor* output, const aclTensor* intermediateScale)
+    const aclTensor* isGateUpWeightW4, const aclTensor* isDownWeightW4, const aclTensor* output)
 {
     const aclTensor* tensors[] = {x,
                                   gateUpWeight,
@@ -97,8 +96,7 @@ aclnnStatus CheckRequiredInputs(
                                   groupList,
                                   isGateUpWeightW4,
                                   isDownWeightW4,
-                                  output,
-                                  intermediateScale};
+                                  output};
     const char* names[] = {"x",
                            "gateUpWeight",
                            "gateUpWeightAux",
@@ -110,8 +108,7 @@ aclnnStatus CheckRequiredInputs(
                            "groupList",
                            "isGateUpWeightW4",
                            "isDownWeightW4",
-                           "output",
-                           "intermediateScale"};
+                           "output"};
     for (size_t index = 0; index < sizeof(tensors) / sizeof(tensors[0]); ++index) {
         MIXED_W2_W4_CHECK(tensors[index] != nullptr, ACLNN_ERR_PARAM_NULLPTR, "%s: %s must not be nullptr", API_NAME,
                           names[index]);
@@ -130,7 +127,7 @@ aclnnStatus CheckDtypes(
     const aclTensor* x, const aclTensor* gateUpWeight, const aclTensor* gateUpWeightAux,
     const aclTensor* gateUpNormScale, const aclTensor* downWeight, const aclTensor* downWeightAux,
     const aclTensor* downNormScale, const aclTensor* xScale, const aclTensor* groupList,
-    const aclTensor* isGateUpWeightW4, const aclTensor* isDownWeightW4, const aclTensor* output, const aclTensor* intermediateScale)
+    const aclTensor* isGateUpWeightW4, const aclTensor* isDownWeightW4, const aclTensor* output)
 {
     MIXED_W2_W4_CHECK(x->GetDataType() == DataType::DT_FLOAT8_E4M3FN, ACLNN_ERR_PARAM_INVALID,
                       "%s: x must be FLOAT8_E4M3FN", API_NAME);
@@ -151,8 +148,6 @@ aclnnStatus CheckDtypes(
                       ACLNN_ERR_PARAM_INVALID, "%s: W4 route bitmaps must be UINT32", API_NAME);
     MIXED_W2_W4_CHECK(output->GetDataType() == DataType::DT_BF16, ACLNN_ERR_PARAM_INVALID,
                       "%s: output must be BFLOAT16", API_NAME);
-    MIXED_W2_W4_CHECK(intermediateScale->GetDataType() == DataType::DT_UINT8, ACLNN_ERR_PARAM_INVALID,
-                      "%s: intermediateScale must be UINT8", API_NAME);
     return ACLNN_SUCCESS;
 }
 
@@ -160,12 +155,11 @@ aclnnStatus CheckRanks(
     const aclTensor* x, const aclTensor* gateUpWeight, const aclTensor* gateUpWeightAux,
     const aclTensor* gateUpNormScale, const aclTensor* downWeight, const aclTensor* downWeightAux,
     const aclTensor* downNormScale, const aclTensor* xScale, const aclTensor* groupList,
-    const aclTensor* isGateUpWeightW4, const aclTensor* isDownWeightW4, const aclTensor* output, const aclTensor* intermediateScale)
+    const aclTensor* isGateUpWeightW4, const aclTensor* isDownWeightW4, const aclTensor* output)
 {
     MIXED_W2_W4_CHECK(x->GetViewShape().GetDimNum() == 2 && gateUpNormScale->GetViewShape().GetDimNum() == 2 &&
                           downNormScale->GetViewShape().GetDimNum() == 2 &&
-                          output->GetViewShape().GetDimNum() == 2 &&
-                          intermediateScale->GetViewShape().GetDimNum() == 2,
+                          output->GetViewShape().GetDimNum() == 2,
                       ACLNN_ERR_PARAM_INVALID, "%s: x, norm scales and output must be two-dimensional", API_NAME);
     MIXED_W2_W4_CHECK(xScale->GetViewShape().GetDimNum() == 3, ACLNN_ERR_PARAM_INVALID,
                       "%s: xScale must be three-dimensional", API_NAME);
@@ -185,7 +179,7 @@ aclnnStatus CheckShapes(
     const aclTensor* x, const aclTensor* gateUpWeight, const aclTensor* gateUpWeightAux,
     const aclTensor* gateUpNormScale, const aclTensor* downWeight, const aclTensor* downWeightAux,
     const aclTensor* downNormScale, const aclTensor* xScale, const aclTensor* groupList,
-    const aclTensor* isGateUpWeightW4, const aclTensor* isDownWeightW4, const aclTensor* output, const aclTensor* intermediateScale)
+    const aclTensor* isGateUpWeightW4, const aclTensor* isDownWeightW4, const aclTensor* output)
 {
     const auto& xShape = x->GetViewShape();
     const auto& gateScaleShape = gateUpNormScale->GetViewShape();
@@ -195,10 +189,10 @@ aclnnStatus CheckShapes(
     const int64_t expertCount = groupList->GetViewShape().GetDim(0);
     const int64_t n = gateScaleShape.GetDim(1);
     const int64_t d = downScaleShape.GetDim(1);
-    MIXED_W2_W4_CHECK(m >= 0 && k > 0 && k % 64 == 0, ACLNN_ERR_PARAM_INVALID,
-                      "%s: M must be nonnegative and K must be a positive multiple of 64", API_NAME);
-    MIXED_W2_W4_CHECK(expertCount >= 1 && expertCount <= MAX_EXPERT_COUNT, ACLNN_ERR_PARAM_INVALID,
-                      "%s: expert count must be in [1, 256]", API_NAME);
+    MIXED_W2_W4_CHECK(m > 0 && k > 0 && k % 64 == 0, ACLNN_ERR_PARAM_INVALID,
+                      "%s: M must be positive and K must be a positive multiple of 64", API_NAME);
+    MIXED_W2_W4_CHECK(expertCount >= 1, ACLNN_ERR_PARAM_INVALID,
+                      "%s: expert count must be positive", API_NAME);
     MIXED_W2_W4_CHECK(n > 0 && n % 128 == 0 && d > 0 && d % 32 == 0, ACLNN_ERR_PARAM_INVALID,
                       "%s: N must be a positive multiple of 128 and D a positive multiple of 32", API_NAME);
     MIXED_W2_W4_CHECK(gateScaleShape.GetDim(0) == expertCount && downScaleShape.GetDim(0) == expertCount,
@@ -214,9 +208,6 @@ aclnnStatus CheckShapes(
                       ACLNN_ERR_PARAM_INVALID, "%s: both bitmaps must have ceil(E/32) words", API_NAME);
     MIXED_W2_W4_CHECK(output->GetViewShape().GetDim(0) == m && output->GetViewShape().GetDim(1) == d,
                       ACLNN_ERR_PARAM_INVALID, "%s: output shape must be [M, D]", API_NAME);
-    MIXED_W2_W4_CHECK(intermediateScale->GetViewShape().GetDim(0) == m &&
-                          intermediateScale->GetViewShape().GetDim(1) == n / 64,
-                      ACLNN_ERR_PARAM_INVALID, "%s: intermediateScale shape must be [M, N/64]", API_NAME);
 
     uint64_t gateBase = 0;
     uint64_t downBase = 0;
@@ -269,6 +260,7 @@ aclnnStatus CheckHostGroupList(const aclTensor* x, const aclTensor* groupList)
                           "%s: groupList values must be nonnegative and their sum must not exceed M", API_NAME);
         sum += values[index];
     }
+    MIXED_W2_W4_CHECK(sum == m, ACLNN_ERR_PARAM_INVALID, "%s: sum(groupList) must equal M", API_NAME);
     return ACLNN_SUCCESS;
 }
 
@@ -382,18 +374,18 @@ aclnnStatus CheckParams(
     const aclTensor* x, const aclTensor* gateUpWeight, const aclTensor* gateUpWeightAux,
     const aclTensor* gateUpNormScale, const aclTensor* downWeight, const aclTensor* downWeightAux,
     const aclTensor* downNormScale, const aclTensor* xScale, const aclTensor* groupList,
-    const aclTensor* isGateUpWeightW4, const aclTensor* isDownWeightW4, int64_t swigluVariant, const aclTensor* output, const aclTensor* intermediateScale)
+    const aclTensor* isGateUpWeightW4, const aclTensor* isDownWeightW4, int64_t swigluVariant, const aclTensor* output)
 {
     CHECK_RET(CheckDtypes(x, gateUpWeight, gateUpWeightAux, gateUpNormScale, downWeight, downWeightAux,
-                          downNormScale, xScale, groupList, isGateUpWeightW4, isDownWeightW4, output, intermediateScale) ==
+                          downNormScale, xScale, groupList, isGateUpWeightW4, isDownWeightW4, output) ==
                   ACLNN_SUCCESS,
               ACLNN_ERR_PARAM_INVALID);
     CHECK_RET(CheckRanks(x, gateUpWeight, gateUpWeightAux, gateUpNormScale, downWeight, downWeightAux,
-                         downNormScale, xScale, groupList, isGateUpWeightW4, isDownWeightW4, output, intermediateScale) ==
+                         downNormScale, xScale, groupList, isGateUpWeightW4, isDownWeightW4, output) ==
                   ACLNN_SUCCESS,
               ACLNN_ERR_PARAM_INVALID);
     CHECK_RET(CheckShapes(x, gateUpWeight, gateUpWeightAux, gateUpNormScale, downWeight, downWeightAux,
-                          downNormScale, xScale, groupList, isGateUpWeightW4, isDownWeightW4, output, intermediateScale) ==
+                          downNormScale, xScale, groupList, isGateUpWeightW4, isDownWeightW4, output) ==
                   ACLNN_SUCCESS,
               ACLNN_ERR_PARAM_INVALID);
     MIXED_W2_W4_CHECK(swigluVariant >= 0 && swigluVariant <= 2, ACLNN_ERR_PARAM_INVALID,
@@ -437,13 +429,13 @@ aclnnStatus aclnnMixedW2W4GroupedMatmulSwigluQuantDownWeightNzGetWorkspaceSize(
     const aclTensor* x, const aclTensor* gateUpWeight, const aclTensor* gateUpWeightAux,
     const aclTensor* gateUpNormScale, const aclTensor* downWeight, const aclTensor* downWeightAux,
     const aclTensor* downNormScale, const aclTensor* xScale, const aclTensor* groupList,
-    const aclTensor* isGateUpWeightW4, const aclTensor* isDownWeightW4, int64_t swigluVariant, aclTensor* output, aclTensor* intermediateScale,
+    const aclTensor* isGateUpWeightW4, const aclTensor* isDownWeightW4, int64_t swigluVariant, aclTensor* output,
     uint64_t* workspaceSize, aclOpExecutor** executor)
 {
     OP_CHECK_COMM_INPUT(workspaceSize, executor);
     aclnnStatus status = CheckRequiredInputs(x, gateUpWeight, gateUpWeightAux, gateUpNormScale, downWeight,
                                              downWeightAux, downNormScale, xScale, groupList, isGateUpWeightW4,
-                                             isDownWeightW4, output, intermediateScale);
+                                             isDownWeightW4, output);
     if (status != ACLNN_SUCCESS) {
         return status;
     }
@@ -451,18 +443,18 @@ aclnnStatus aclnnMixedW2W4GroupedMatmulSwigluQuantDownWeightNzGetWorkspaceSize(
     L2_DFX_PHASE_1(aclnnMixedW2W4GroupedMatmulSwigluQuantDownWeightNz,
                    DFX_IN(x, gateUpWeight, gateUpWeightAux, gateUpNormScale, downWeight, downWeightAux,
                           downNormScale, xScale, groupList, isGateUpWeightW4, isDownWeightW4, swigluVariant),
-                   DFX_OUT(output, intermediateScale));
+                   DFX_OUT(output));
 
     auto uniqueExecutor = CREATE_EXECUTOR();
     CHECK_RET(uniqueExecutor.get() != nullptr, ACLNN_ERR_INNER_CREATE_EXECUTOR);
     CHECK_RET(CheckParams(x, gateUpWeight, gateUpWeightAux, gateUpNormScale, downWeight, downWeightAux,
                           downNormScale, xScale, groupList, isGateUpWeightW4, isDownWeightW4, swigluVariant,
-                          output, intermediateScale) == ACLNN_SUCCESS,
+                          output) == ACLNN_SUCCESS,
               ACLNN_ERR_PARAM_INVALID);
 
     aclTensor* result = l0op::MixedW2W4GroupedMatmulSwigluQuantDownWeightNz(
         x, gateUpWeight, gateUpWeightAux, gateUpNormScale, downWeight, downWeightAux, downNormScale, xScale,
-        groupList, isGateUpWeightW4, isDownWeightW4, swigluVariant, output, intermediateScale, uniqueExecutor.get());
+        groupList, isGateUpWeightW4, isDownWeightW4, swigluVariant, output, uniqueExecutor.get());
     CHECK_RET(result != nullptr, ACLNN_ERR_INNER_NULLPTR);
 
     *workspaceSize = uniqueExecutor->GetWorkspaceSize();

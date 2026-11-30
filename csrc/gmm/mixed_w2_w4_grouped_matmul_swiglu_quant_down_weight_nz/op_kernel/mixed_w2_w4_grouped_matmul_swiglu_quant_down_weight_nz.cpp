@@ -13,7 +13,6 @@
 #include "kernel_tiling/kernel_tiling.h"
 
 #include "arch35/mx_scale_window.h"
-#include "arch35/routed_row_bounds.h"
 #include "arch35/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz_route.h"
 #include "arch35/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz_tiling_data.h"
 
@@ -77,7 +76,7 @@ __aicore__ inline void ComponentBarrier()
 extern "C" __global__ __aicore__ void mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz(
     GM_ADDR x, GM_ADDR gateUpWeight, GM_ADDR gateUpWeightAux, GM_ADDR gateUpNormScale, GM_ADDR downWeight,
     GM_ADDR downWeightAux, GM_ADDR downNormScale, GM_ADDR xScale, GM_ADDR groupList, GM_ADDR isGateUpWeightW4,
-    GM_ADDR isDownWeightW4, GM_ADDR output, GM_ADDR intermediateScale, GM_ADDR workspace, GM_ADDR tiling)
+    GM_ADDR isDownWeightW4, GM_ADDR output, GM_ADDR workspace, GM_ADDR tiling)
 {
     REGISTER_TILING_DEFAULT(MixedW2W4GroupedMatmulSwigluQuantDownWeightNz::TilingData);
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
@@ -90,35 +89,13 @@ extern "C" __global__ __aicore__ void mixed_w2_w4_grouped_matmul_swiglu_quant_do
     __gm__ uint8_t* tilingBase = (__gm__ uint8_t*)tiling;
     __gm__ uint8_t* userWorkspace = (__gm__ uint8_t*)GetUserWorkspace(workspace);
     GM_ADDR quantizedHidden = userWorkspace + header->quantizedHiddenOffset;
-    GM_ADDR hiddenScale = intermediateScale;
+    GM_ADDR hiddenScale = userWorkspace + header->hiddenScaleOffset;
 
     const uint64_t expertCount = header->expertCount;
     const uint64_t k = header->k;
     const uint64_t n = header->n;
     const uint64_t d = header->d;
     const uint64_t stageMask = header->stageMask;
-    GlobalTensor<int64_t> counts;
-    counts.SetGlobalBuffer((__gm__ int64_t*)groupList);
-    uint64_t liveRows = 0;
-    if (!CheckRoutedRowBounds(counts, expertCount, header->m, liveRows)) {
-#if defined(__DAV_C310_VEC__)
-        // Fail closed without reading/writing routed activations out of bounds.
-        // All cores observe the same immutable counts; one writes diagnostics.
-        if (GetBlockIdx() == 0 && GetSubBlockIdx() == 0) {
-            GlobalTensor<uint8_t> invalidScale;
-            invalidScale.SetGlobalBuffer((__gm__ uint8_t*)intermediateScale);
-            for (uint64_t index = 0; index < header->hiddenScaleBytes; ++index) {
-                invalidScale.SetValue(index, static_cast<uint8_t>(255));
-            }
-            DataCacheCleanAndInvalid<uint8_t, CacheLine::ENTIRE_DATA_CACHE,
-                                     DcciDst::CACHELINE_OUT>(invalidScale);
-        }
-#endif
-        return;
-    }
-    if (liveRows == 0) {
-        return;
-    }
 
 #if defined(__DAV_C310_CUBE__)
     if ((stageMask & STAGE_GATE_W2) != 0) {

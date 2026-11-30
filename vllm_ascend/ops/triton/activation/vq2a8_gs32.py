@@ -9,7 +9,6 @@ MX_GROUP = 32
 FLOAT32_MAX = 3.4028234663852886e38
 FULL_FFN_CHECK_COLUMNS = 4096
 FULL_FFN_CHECK_FLAGS = 1024
-MXFP8_NONFINITE_SCALE = 255
 
 
 @triton.jit
@@ -136,9 +135,9 @@ def _prepare_routed_quantized_kernel(
     route_valid = (tl.load(route_flags_ptr) == 1) & (tl.load(route_metadata_ptr + 1) == 1)
     route_valid = route_valid & (live >= 0) & (live <= ROWS)
     selected = route_valid & (row < live)
+    cols = tl.arange(0, BLOCK_K)
+    groups = tl.arange(0, BLOCK_K // 32)
     if selected:
-        cols = tl.arange(0, BLOCK_K)
-        groups = tl.arange(0, BLOCK_K // 32)
         data = tl.load(data_ptr + row * K + cols, mask=cols < K, other=0)
         scales = tl.load(scales_ptr + row * (K // 32) + groups, mask=groups < K // 32, other=127)
         data_valid = (data & 127) != 127
@@ -151,8 +150,10 @@ def _prepare_routed_quantized_kernel(
         valid = valid & (tl.min(tl.where(groups < K // 32, scale_valid, True).to(tl.int32), axis=0) == 1)
         tl.store(flags_ptr + row, valid.to(tl.int32))
     else:
-        # Safe counts exclude these rows from native GM reads. Finish defines
-        # output padding, so neither input copies nor reductions are needed.
+        # Launch counts include the whole capacity. Do not read stale routed
+        # padding: provide finite zero activations with neutral E8M0 scales.
+        tl.store(output_ptr + row * K + cols, 0, mask=cols < K)
+        tl.store(output_scales_ptr + row * (K // 32) + groups, 127, mask=groups < K // 32)
         tl.store(flags_ptr + row, route_valid.to(tl.int32))
 
 
@@ -179,18 +180,14 @@ def prepare_routed_quantized(hidden, scales, route_flags, route_metadata):
 @triton.jit(do_not_specialize=["ROWS"])
 def _finish_full_ffn_kernel(
     output_ptr,
-    middle_scales_ptr,
     input_flags_ptr,
     route_flags_ptr,
     route_metadata_ptr,
     block_flags_ptr,
     ROWS,
     WIDTH: tl.constexpr,
-    SCALE_WIDTH: tl.constexpr,
     COLUMN_BLOCK: tl.constexpr,
-    SCALE_BLOCK: tl.constexpr,
     COLUMN_BLOCKS: tl.constexpr,
-    NONFINITE_SCALE: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     column_block = tl.program_id(1)
@@ -207,9 +204,6 @@ def _finish_full_ffn_kernel(
     tl.store(output_ptr + row * WIDTH + columns, 0, mask=active & ((~finite) | (~selected)))
     valid = route_valid & (tl.load(input_flags_ptr + row) == 1)
     valid = valid & (tl.min(tl.where(active, finite, True).to(tl.int32), axis=0) == 1)
-    groups = tl.arange(0, SCALE_BLOCK).to(tl.int64)
-    scales = tl.load(middle_scales_ptr + row * SCALE_WIDTH + groups, mask=(groups < SCALE_WIDTH) & selected, other=127)
-    valid = valid & (tl.min((scales != NONFINITE_SCALE).to(tl.int32), axis=0) == 1)
     tl.store(block_flags_ptr + row * COLUMN_BLOCKS + column_block, valid.to(tl.int32))
 
 
@@ -226,25 +220,21 @@ def _reduce_full_ffn_validity_kernel(block_flags_ptr, validity_ptr, FLAGS, BLOCK
     tl.store(validity_ptr, tl.min(valid, axis=0) == 1)
 
 
-def finish_full_ffn(output, middle_scales, input_flags, route_flags, route_metadata, validity):
+def finish_full_ffn(output, input_flags, route_flags, route_metadata, validity):
     rows, width = output.shape
     column_block = min(FULL_FFN_CHECK_COLUMNS, triton.next_power_of_2(width))
     column_blocks = triton.cdiv(width, column_block)
     block_flags = torch.empty((rows * column_blocks,), dtype=torch.int32, device=output.device)
     _finish_full_ffn_kernel[(rows, column_blocks)](
         output,
-        middle_scales,
         input_flags,
         route_flags,
         route_metadata,
         block_flags,
         ROWS=rows,
         WIDTH=width,
-        SCALE_WIDTH=middle_scales.shape[1],
         COLUMN_BLOCK=column_block,
-        SCALE_BLOCK=triton.next_power_of_2(middle_scales.shape[1]),
         COLUMN_BLOCKS=column_blocks,
-        NONFINITE_SCALE=MXFP8_NONFINITE_SCALE,
     )
     _reduce_full_ffn_validity_kernel[(1,)](block_flags, validity, FLAGS=block_flags.numel(), BLOCK=FULL_FFN_CHECK_FLAGS)
     return block_flags

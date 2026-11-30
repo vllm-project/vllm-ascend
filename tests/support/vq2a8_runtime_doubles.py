@@ -29,7 +29,7 @@ class CpuActivation:
         scale[padding] = 127
         return data, scale, valid.int()
 
-    def finish_full_ffn(self, output, middle_scales, input_flags, route_flags, route_metadata, validity):
+    def finish_full_ffn(self, output, input_flags, route_flags, route_metadata, validity):
         live_rows, metadata_valid = route_metadata.tolist()
         route_valid = metadata_valid == 1 and 0 <= live_rows <= output.shape[0] and bool((route_flags == 1).all())
         live = (
@@ -38,7 +38,7 @@ class CpuActivation:
         finite = torch.isfinite(output[live]).all()
         output[~live] = 0
         output.masked_fill_(~torch.isfinite(output), 0)
-        status = finite & route_valid & (input_flags == 1).all() & (middle_scales[live] != 255).all()
+        status = finite & route_valid & (input_flags == 1).all()
         validity.copy_(status)
         return status.int().reshape(1)
 
@@ -88,8 +88,12 @@ class CpuRouter:
         valid = all(0 <= value <= capacity for value in values) and all(count >= 0 for count in counts)
         valid &= sum(counts) <= capacity if allow_padding else sum(counts) == capacity
         physical = [counts[expert] for expert in ids] if valid else [0] * len(ids)
+        launch_counts = physical.copy()
+        if launch_counts:
+            launch_counts[-1] += capacity - sum(physical)
         result = (
             torch.tensor(physical, dtype=torch.int64),
+            torch.tensor(launch_counts, dtype=torch.int64),
             torch.tensor([int(valid)], dtype=torch.int32),
             torch.tensor([sum(physical), int(valid)], dtype=torch.int64),
         )

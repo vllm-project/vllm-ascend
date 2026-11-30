@@ -60,42 +60,54 @@ private:
     }
 
     // Data k_offset selects the current Kb; MX pitch/offset select its independent scale window.
-    __aicore__ inline void CopyL1ToL0AMx(__ca__ void *l0a, __cbuf__ void *l1, __cbuf__ void *l1mx,
-                                         uint64_t row_offset, uint64_t k_offset, uint64_t m, uint64_t k,
-                                         uint64_t source_row_stride, uint64_t scale_source_k,
-                                         uint64_t scale_k_offset)
+    __aicore__ inline void l1_l0a(__ca__ void *l0a, __cbuf__ void *l1, uint64_t row_offset, uint64_t reduction_offset,
+                                 uint64_t rows, uint64_t reduction, uint64_t source_row_stride)
     {
-        AscendC::LocalTensor<fp8_e4m3fn_t> destination(
-            AscendC::TPosition::A2, static_cast<uint64_t>((uint64_t)l0a), m * k);
-        AscendC::LocalTensor<fp8_e4m3fn_t> source(
-            AscendC::TPosition::A1, static_cast<uint64_t>((uint64_t)l1), source_row_stride * (k_offset + k));
-        AscendC::LoadData2DParamsV2 data_params(
-            row_offset >> 4, k_offset >> 5, m >> 4, k >> 5,
-            source_row_stride >> 4, m >> 4, false, 0);
-#ifdef test_sync
-        AscendC::LoadData(destination, source, data_params);
-        return;
-#endif
-        AscendC::LocalTensor<fp8_e8m0_t> scale(
-            AscendC::TPosition::A1, static_cast<uint64_t>((uint64_t)l1mx), m * scale_source_k / kMxScaleGroupSize);
-        AscendC::LoadData2DMxParams scale_params(
-            0, scale_k_offset >> 6, m >> 4, k >> 6, scale_source_k >> 6, k >> 6);
-        AscendC::LoadData(destination, source, scale, data_params, scale_params);
+        uint64_t cfg0 = 0;
+        cfg0 |= row_offset >> 4;
+        cfg0 |= (reduction_offset >> 5) << 16;
+        cfg0 |= (rows >> 4) << 32;
+        cfg0 |= (reduction >> 5) << 40;
+
+        uint64_t cfg1 = source_row_stride >> 4;
+        cfg1 |= (rows >> 4) << 16;
+        load_cbuf_to_ca((__ca__ float8_e4m3_t *)l0a, (__cbuf__ float8_e4m3_t *)l1, cfg0, cfg1, false);
     }
 
-    __aicore__ inline void CopyL1ToL0B(__cb__ void *l0b, __cbuf__ void *l1, uint64_t k_offset,
-                                      uint64_t n_offset, uint64_t k_extent, uint64_t n_extent,
-                                      uint64_t source_k_stride)
+    __aicore__ inline void l1_l0b(__cb__ void *l0b, __cbuf__ void *l1, uint64_t k_offset, uint64_t n_offset,
+                                 uint64_t k_extent, uint64_t n_extent, uint64_t source_k_stride)
     {
+        uint64_t cfg0 = 0;
+        cfg0 |= k_offset >> 4;
+        cfg0 |= (n_offset >> 5) << 16;
+        cfg0 |= (k_extent >> 4) << 32;
+        cfg0 |= (n_extent >> 5) << 40;
+
+        uint64_t cfg1 = source_k_stride >> 4;
+        cfg1 |= (n_extent >> 4) << 16;
+
         // MTE1 将 L1B zN [K0=16,N0=32] 转为 L0B nZ [K0=32,N0=16]。
-        AscendC::LocalTensor<fp8_e4m3fn_t> destination(
-            AscendC::TPosition::B2, static_cast<uint64_t>((uint64_t)l0b), k_extent * n_extent);
-        AscendC::LocalTensor<fp8_e4m3fn_t> source(
-            AscendC::TPosition::B1, static_cast<uint64_t>((uint64_t)l1), source_k_stride * n_extent);
-        AscendC::LoadData2DParamsV2 params(
-            k_offset >> 4, n_offset >> 5, k_extent >> 4, n_extent >> 5,
-            source_k_stride >> 4, n_extent >> 4, true, 0);
-        AscendC::LoadData(destination, source, params);
+        load_cbuf_to_cb((__cb__ float8_e4m3_t *)l0b, (__cbuf__ float8_e4m3_t *)l1, cfg0, cfg1, true);
+    }
+
+    __aicore__ inline void l1_l0a_mx(__cbuf__ void *l1mx, __ca__ void *l0a, uint64_t m, uint64_t k,
+                                     uint64_t source_k, uint64_t k_offset)
+    {
+#ifdef test_sync
+        return;
+#endif
+        uint64_t cfg0 = 0;
+        // [31:16] Y start：在完整L1 scale tile中的K方向起点，单位32B/K64。
+        cfg0 |= (k_offset >> 6) << 16;
+        // [39:32] X step：M方向搬运的16行分形数。
+        cfg0 |= (m >> 4) << 32;
+        // [47:40] Y step：当前MAD在K方向搬运的32B/K64分形数。
+        cfg0 |= (k >> 6) << 40;
+
+        // srcStride必须保持完整L1源矩阵的行跨度；dst按当前mad_k紧密排布。
+        uint64_t cfg1 = source_k >> 6;
+        cfg1 |= (k >> 6) << 16;
+        load_cbuf_to_ca_mx(((uint64_t)l0a) >> 4, (__cbuf__ void *)l1mx, cfg0, cfg1);
     }
 
     __aicore__ inline void CopyL1ToL0BMx(__cbuf__ void *l1mx, __cb__ void *l0b,
@@ -188,26 +200,18 @@ private:
         AscendC::Fixpipe<bfloat16_t, float, AscendC::CFG_ROW_MAJOR>(destination, source, params);
     }
 
-    __aicore__ inline void MmadMxTile(__cc__ void *l0c, __ca__ void *l0a, __cb__ void *l0b,
-                                     uint64_t rows, uint64_t reduction, uint64_t columns,
-                                     bool clear_accumulator)
+    __aicore__ inline void MmadMxTile(__cc__ void *l0c, __ca__ void *l0a, __cb__ void *l0b, uint64_t rows,
+                               uint64_t reduction, uint64_t columns, bool clear_accumulator)
     {
-        const uint64_t aligned_rows = (rows + 15) / 16 * 16;
-        AscendC::LocalTensor<float> destination(
-            AscendC::TPosition::CO1, static_cast<uint64_t>((uint64_t)l0c), aligned_rows * columns);
-        AscendC::LocalTensor<fp8_e4m3fn_t> left(
-            AscendC::TPosition::A2, static_cast<uint64_t>((uint64_t)l0a), aligned_rows * reduction);
-        AscendC::LocalTensor<fp8_e4m3fn_t> right(
-            AscendC::TPosition::B2, static_cast<uint64_t>((uint64_t)l0b), reduction * columns);
-        AscendC::MmadParams params {};
-        params.m = rows;
-        params.n = columns;
-        params.k = reduction;
-        params.unitFlag = 0;
-        params.disableGemv = true;
-        params.cmatrixSource = false;
-        params.cmatrixInitVal = clear_accumulator;
-        AscendC::MmadMx(destination, left, right, params);
+        uint64_t cfg = rows;
+        cfg |= reduction << 12;
+        cfg |= columns << 24;
+
+        // L1/L0A 将 M 对齐到 16，最终仅写回有效行。
+        cfg |= static_cast<uint64_t>(1) << 61;
+        cfg |= static_cast<uint64_t>(clear_accumulator) << 63;
+        // 当前实现沿用显式 PIPE_M/PIPE_FIX 同步，unit-flag 保持关闭。
+        mad_mx((__cc__ float *)l0c, (__ca__ float8_e4m3_t *)l0a, (__cb__ float8_e4m3_t *)l0b, cfg);
     }
 
     __aicore__ inline void InitBuffer()
@@ -328,10 +332,11 @@ private:
                 const uint64_t cnt = ki2 & 1;
                 AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(cnt);
 
-                CopyL1ToL0AMx(a0[cnt], a1_addr, a1_scale_addr, 0, ki2 * mad_k,
-                              act_m, mad_k, act_m, scale_window.extent,
-                              scale_k_offset + ki2 * mad_k);
-                CopyL1ToL0B(b0[cnt], b1_addr, ki2 * mad_k, 0, mad_k, tile_n, actual_aic_k);
+                l1_l0a(a0[cnt], a1_addr, 0, ki2 * mad_k, act_m, mad_k, act_m);
+                l1_l0b(b0[cnt], b1_addr, ki2 * mad_k, 0, mad_k, tile_n, actual_aic_k);
+
+                l1_l0a_mx(a1_scale_addr, a0[cnt], act_m, mad_k,
+                           scale_window.extent, scale_k_offset + ki2 * mad_k);
 
                 AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(cnt);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(cnt);
@@ -431,6 +436,10 @@ public:
         uint64_t row_begin = 0;
         bool has_previous_mode = false;
         bool previous_single_l0c = false;
+        // 动态核数：AIC 与 AIV 使用同一组 M/N 映射，block_num 为逻辑 Block 数。
+        const uint64_t block_num = static_cast<uint64_t>(AscendC::GetBlockNum());
+        // 跨 expert 轮转游标：决定本 expert 内本核的第一个任务编号。
+        uint64_t task_base_mod = 0;
 
         // group_list 保存非累计 M_i；A_i/C_i 起点为之前各组 M_i 之和。
         for (uint64_t group_id = 0; group_id < G; ++group_id) {
@@ -460,8 +469,10 @@ public:
 
             if (n_only_mode != 0) {
                 const uint64_t nb = MixedW2W4NTileCount(N, narrow_nbs);
+                const uint64_t first_task = (static_cast<uint64_t>(coreid) + block_num - task_base_mod) % block_num;
+                task_base_mod = (task_base_mod + nb % block_num) % block_num;
                 const uint64_t m_tile_count = MixedW2W4NOnlyTileCount(group_m);
-                for (uint64_t ni = static_cast<uint64_t>(coreid); ni < nb; ni += kMixedW2W4NarrowNCoreCount) {
+                for (uint64_t ni = first_task; ni < nb; ni += block_num) {
                     for (uint64_t mi = 0; mi < m_tile_count; ++mi) {
                         ProcessTile(group_a, group_a_scale, group_c, group_quant_scale,
                                     MixedW2W4GetNTile(N, narrow_nbs, ni),
@@ -471,8 +482,10 @@ public:
                 }
             } else if (!wide_group) {
                 const uint64_t nb = MixedW2W4NTileCount(N, narrow_nbs);
+                const uint64_t first_task = (static_cast<uint64_t>(coreid) + block_num - task_base_mod) % block_num;
+                task_base_mod = (task_base_mod + nb % block_num) % block_num;
                 const uint64_t m_tile_count = MixedW2W4NarrowTileCount(group_m);
-                for (uint64_t ni = static_cast<uint64_t>(coreid); ni < nb; ni += kMixedW2W4NarrowNCoreCount) {
+                for (uint64_t ni = first_task; ni < nb; ni += block_num) {
                     for (uint64_t mi = 0; mi < m_tile_count; ++mi) {
                         ProcessTile(group_a, group_a_scale, group_c, group_quant_scale,
                                     MixedW2W4GetNTile(N, narrow_nbs, ni),
@@ -481,14 +494,16 @@ public:
                     }
                 }
             } else {
-                const uint64_t m_lane = static_cast<uint64_t>(coreid) / kMixedW2W4WideNCoreCount;
-                const uint64_t n_lane = static_cast<uint64_t>(coreid) % kMixedW2W4WideNCoreCount;
-                const uint64_t first_local_m = MixedW2W4SplitNearHalf16(group_m);
-                const uint64_t local_begin = m_lane == 0 ? 0 : first_local_m;
-                const uint64_t local_m = m_lane == 0 ? first_local_m : group_m - first_local_m;
                 const uint64_t nb = MixedW2W4NTileCount(N, wide_nbs);
-                const uint64_t m_tile_count = MixedW2W4WideTileCount(local_m, wide_m_limit);
-                for (uint64_t ni = n_lane; ni < nb; ni += kMixedW2W4WideNCoreCount) {
+                const uint64_t first_task = (static_cast<uint64_t>(coreid) + block_num - task_base_mod) % block_num;
+                task_base_mod = (task_base_mod + (2 * nb) % block_num) % block_num;
+                for (uint64_t task = first_task; task < 2 * nb; task += block_num) {
+                    const uint64_t m_lane = task / nb;
+                    const uint64_t ni = task % nb;
+                    const uint64_t first_local_m = MixedW2W4SplitNearHalf16(group_m);
+                    const uint64_t local_begin = m_lane == 0 ? 0 : first_local_m;
+                    const uint64_t local_m = m_lane == 0 ? first_local_m : group_m - first_local_m;
+                    const uint64_t m_tile_count = MixedW2W4WideTileCount(local_m, wide_m_limit);
                     for (uint64_t mi = 0; mi < m_tile_count; ++mi) {
                         MixedW2W4TileDesc tile = MixedW2W4GetWideTile(local_m, mi, wide_m_limit);
                         tile.offset += local_begin;

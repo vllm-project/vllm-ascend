@@ -122,18 +122,9 @@ __simd_callee__ inline void ApplySwiglu(
     MaskReg& active, RegTensor<float>& zero, RegTensor<float>& tanhOne,
     RegTensor<float>& tanhThreshold, RegTensor<float>& tanhCoefficient4,
     RegTensor<float>& tanhCoefficient2, RegTensor<uint32_t>& tanhSignMask,
-    RegTensor<float>& situBeta, RegTensor<uint32_t>& absoluteMask,
-    RegTensor<uint32_t>& finiteMax, RegTensor<uint32_t>& invalidBits)
+    RegTensor<float>& situBeta)
 {
     RegTensor<float> temporary, denominator;
-    // Clipping/SiTU must not conceal invalid Gate/Up values. Quantization
-    // reduces absolute BF16 bit patterns as UINT16, so +Inf produces E8M0 255.
-    RegTensor<uint32_t> gateBits, upBits;
-    MaskReg nonfinite;
-    And(gateBits, (RegTensor<uint32_t>&)gate32, absoluteMask, active);
-    And(upBits, (RegTensor<uint32_t>&)up32, absoluteMask, active);
-    Max(gateBits, gateBits, upBits, active);
-    Compare<uint32_t, CMPMODE::GT>(nonfinite, gateBits, finiteMax, active);
     if constexpr (kVariant == 1) {
         RegTensor<float> upper, lower;
         Duplicate(upper, 10.0F);
@@ -165,7 +156,6 @@ __simd_callee__ inline void ApplySwiglu(
         Div(result32, gate32, denominator, active);
         Mul(result32, result32, up32, active);
     }
-    Select(result32, (RegTensor<float>&)invalidBits, result32, nonfinite);
 }
 
 template <uint64_t kVariant>
@@ -176,10 +166,6 @@ __aicore__ inline void ComputeSwigluTile(__ubuf__ bfloat16_t* gate, __ubuf__ bfl
     __VEC_SCOPE__ {
         RegTensor<bfloat16_t> gate16, up16, result16;
         RegTensor<float> gate32, up32, result32, zero;
-        RegTensor<uint32_t> absoluteMask, finiteMax, invalidBits;
-        Duplicate(absoluteMask, static_cast<uint32_t>(0x7FFFFFFF));
-        Duplicate(finiteMax, static_cast<uint32_t>(0x7F7FFFFF));
-        Duplicate(invalidBits, static_cast<uint32_t>(0x7F800000));
         Duplicate(zero, 0.0F);
         RegTensor<float> tanhOne, tanhThreshold, tanhCoefficient4, tanhCoefficient2, situBeta;
         RegTensor<uint32_t> tanhSignMask;
@@ -202,7 +188,7 @@ __aicore__ inline void ComputeSwigluTile(__ubuf__ bfloat16_t* gate, __ubuf__ bfl
             Cast<float, bfloat16_t, kBf16ToFloat0>(gate32, gate16, active);
             Cast<float, bfloat16_t, kBf16ToFloat0>(up32, up16, active);
             ApplySwiglu<kVariant>(result32, gate32, up32, active, zero, tanhOne, tanhThreshold,
-                tanhCoefficient4, tanhCoefficient2, tanhSignMask, situBeta, absoluteMask, finiteMax, invalidBits);
+                tanhCoefficient4, tanhCoefficient2, tanhSignMask, situBeta);
             Cast<bfloat16_t, float, kFloatToBf16>(result16, result32, active);
             MicroAPI::DataCopy<bfloat16_t, StoreDist::DIST_PACK_B32>(gate + offset, result16, active);
         }
@@ -222,10 +208,6 @@ __aicore__ inline void ComputeSwigluTileInterleaved(
     __VEC_SCOPE__ {
         RegTensor<bfloat16_t> gate16, up16, resultEven, resultOdd;
         RegTensor<float> gate32, up32, result32, zero;
-        RegTensor<uint32_t> absoluteMask, finiteMax, invalidBits;
-        Duplicate(absoluteMask, static_cast<uint32_t>(0x7FFFFFFF));
-        Duplicate(finiteMax, static_cast<uint32_t>(0x7F7FFFFF));
-        Duplicate(invalidBits, static_cast<uint32_t>(0x7F800000));
         Duplicate(zero, 0.0F);
         RegTensor<float> tanhOne, tanhThreshold, tanhCoefficient4, tanhCoefficient2, situBeta;
         RegTensor<uint32_t> tanhSignMask;
@@ -260,14 +242,12 @@ __aicore__ inline void ComputeSwigluTileInterleaved(
                 Cast<float, bfloat16_t, kBf16ToFloat0>(gate32, gate16, dataMask);
                 Cast<float, bfloat16_t, kBf16ToFloat0>(up32, up16, dataMask);
                 ApplySwiglu<kVariant>(result32, gate32, up32, active, zero, tanhOne,
-                    tanhThreshold, tanhCoefficient4, tanhCoefficient2, tanhSignMask, situBeta,
-                    absoluteMask, finiteMax, invalidBits);
+                    tanhThreshold, tanhCoefficient4, tanhCoefficient2, tanhSignMask, situBeta);
                 Cast<bfloat16_t, float, kFloatToBf16>(resultEven, result32, active);
                 Cast<float, bfloat16_t, kBf16ToFloat1>(gate32, gate16, dataMask);
                 Cast<float, bfloat16_t, kBf16ToFloat1>(up32, up16, dataMask);
                 ApplySwiglu<kVariant>(result32, gate32, up32, active, zero, tanhOne,
-                    tanhThreshold, tanhCoefficient4, tanhCoefficient2, tanhSignMask, situBeta,
-                    absoluteMask, finiteMax, invalidBits);
+                    tanhThreshold, tanhCoefficient4, tanhCoefficient2, tanhSignMask, situBeta);
                 Cast<bfloat16_t, float, kFloatToBf16One>(resultOdd, result32, active);
                 Or((RegTensor<uint16_t>&)resultEven, (RegTensor<uint16_t>&)resultEven,
                    (RegTensor<uint16_t>&)resultOdd, dataMask);

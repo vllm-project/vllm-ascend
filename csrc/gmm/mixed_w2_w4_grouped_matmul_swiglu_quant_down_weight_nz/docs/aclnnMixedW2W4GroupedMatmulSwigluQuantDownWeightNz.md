@@ -62,7 +62,7 @@
   | --- | --- |
   | $E$ | 专家数量 |
   | $M_e$ | 专家 $e$ 对应的token数量 |
-  | $M$ | 输入行容量，$0\le\sum_{e=0}^{E-1}M_e\le M$；有效token连续位于开头 |
+  | $M$ | 输入token总数，$M=\sum_{e=0}^{E-1}M_e$ |
   | $K$ | Gate/Up Matmul的归约维度 |
   | $N$ | Gate和Up的总输出宽度 |
   | $H$ | SwiGLU输出宽度及Down Matmul的归约维度，$H=N/2$ |
@@ -136,7 +136,7 @@
 
      $$Q_{e,g,j}=\operatorname{cast}_{\mathrm{E4M3FN},\mathrm{RNE},\mathrm{SAT}}\!\left(\operatorname{BF16}\!\left(V_{e,g,j}\cdot\operatorname{BF16}\!\left(\frac{1}{s_{e,g}^{Q}}\right)\right)\right)$$
 
-     $s_{e,g}^{Q}$以带偏置的E8M0编码保存；每64个元素连续保存两个K32 scale。全零组使用单位scale，数值为$2^0=1$，对应E8M0编码`127`，量化结果为0。$Q_e$保存在workspace中；$s_e^Q$通过`intermediateScale`输出。Gate/Up在限幅之前出现NaN或Inf，或SwiGLU结果非有限时，对应scale编码为`255`，调用方必须拒绝该结果。
+     $s_{e,g}^{Q}$以带偏置的E8M0编码保存；每64个元素连续保存两个K32 scale。全零组使用单位scale，数值为$2^0=1$，对应E8M0编码`127`，量化结果为0。$Q_e$和$s_e^Q$均为workspace中的内部中间结果，不是接口输出。
 
   6. 当`isDownWeightW4`中专家 $e$ 的bit为0时，执行W2 Down路径。W2权重同样由N32×K32 pair LUT解码；完成FP32累加后，逐输出通道应用W2随路scale并转为BF16。下式 $s_e^Q[m,g]$ 表示内部E8M0编码解码后的实际scale：
 
@@ -153,6 +153,7 @@
      W4路径不读取`downNormScale`。
 
   8. 所有 $Y_e$按专家顺序拼接为最终`output`。
+
 
 ## 函数原型
 
@@ -173,7 +174,6 @@ aclnnStatus aclnnMixedW2W4GroupedMatmulSwigluQuantDownWeightNzGetWorkspaceSize(
     const aclTensor*  isDownWeightW4,
     int64_t           swigluVariant,
     aclTensor*        output,
-    aclTensor*        intermediateScale,
     uint64_t*         workspaceSize,
     aclOpExecutor**   executor);
 ```
@@ -198,26 +198,25 @@ aclnnStatus aclnnMixedW2W4GroupedMatmulSwigluQuantDownWeightNz(
   </colgroup>
   <thead><tr><th style="white-space:nowrap">参数名</th><th style="white-space:nowrap">输入/输出</th><th>描述</th><th>使用说明</th><th>数据类型</th><th>数据格式</th><th style="white-space:nowrap">维度(shape)</th><th>非连续Tensor</th></tr></thead>
   <tbody>
-    <tr><td style="white-space:nowrap">x（aclTensor*）</td><td>输入</td><td>MXFP8格式的输入激活。</td><td>$M$非负，$K$为64的正整数倍；同一专家的token连续存放，支持尾部容量padding。</td><td>FLOAT8_E4M3FN</td><td>ND</td><td>2维，$[M,K]$</td><td>×</td></tr>
-    <tr><td style="white-space:nowrap">gateUpWeight（aclTensor*）</td><td>输入</td><td>预打包的Gate/Up权重。</td><td>不支持空Tensor。按专家编号拼接为连续Byte Tensor；各段编码和长度由`isGateUpWeightW4`决定。逻辑列顺序为`[Gate,Up]`，设备段内部按Gate32、Up32交错。</td><td>UINT8</td><td>ND</td><td>1维，$[gateUpWeightBytes]$</td><td>×</td></tr>
-    <tr><td style="white-space:nowrap">gateUpWeightAux（aclTensor*）</td><td>输入</td><td>Gate/Up权重的辅助数据。</td><td>不支持空Tensor。按专家编号拼接；W2段保存N32×K32 pair LUT，W4段保存K32 E8M0 scale，沿N方向按Gate32、Up32交错，与对应权重的物理通道顺序一致；每个通道连续保存K/32个scale，每个W4专家段内部布局等价于`[N,K/64,2]`，公开输入仍为拼接后的一维UINT8 Tensor。W4段中的`0xFF`无效。</td><td>UINT8</td><td>ND</td><td>1维，$[gateUpAuxBytes]$</td><td>×</td></tr>
-    <tr><td style="white-space:nowrap">gateUpNormScale（aclTensor*）</td><td>输入</td><td>W2 Gate/Up累加结果的逐输出通道随路scale。</td><td>不支持空Tensor。$N$为128的正整数倍；每行对应一个专家，列顺序保持逻辑`[Gate,Up]`。W4专家对应行保留但不参与计算；编码要求见参数补充说明。</td><td>UINT64</td><td>ND</td><td>2维，[E,N]</td><td>×</td></tr>
-    <tr><td style="white-space:nowrap">downWeight（aclTensor*）</td><td>输入</td><td>预打包的Down权重。</td><td>不支持空Tensor。按专家编号拼接为连续Byte Tensor；各段编码和长度由`isDownWeightW4`决定。</td><td>UINT8</td><td>ND</td><td>1维，[downWeightBytes]</td><td>×</td></tr>
-    <tr><td style="white-space:nowrap">downWeightAux（aclTensor*）</td><td>输入</td><td>Down权重的辅助数据。</td><td>不支持空Tensor。按专家编号拼接；W2段保存N32×K32 pair LUT，W4段保存K32 E8M0 scale。W4段中的`0xFF`无效。</td><td>UINT8</td><td>ND</td><td>1维，$[downAuxBytes]$</td><td>×</td></tr>
-    <tr><td style="white-space:nowrap">downNormScale（aclTensor*）</td><td>输入</td><td>W2 Down累加结果的逐输出通道随路scale。</td><td>不支持空Tensor。每行对应一个专家；W4专家对应行保留但不参与计算；编码要求见参数补充说明。</td><td>UINT64</td><td>ND</td><td>2维，$[E,D]$</td><td>×</td></tr>
-    <tr><td style="white-space:nowrap">xScale（aclTensor*）</td><td>输入</td><td>输入激活的MX量化因子。</td><td>不支持空Tensor。沿$K$方向每64个元素存储两个连续的K32 E8M0 scale；`0xFF`不是有效编码。</td><td>FLOAT8_E8M0</td><td>ND</td><td>3维，$[M,\lceil K/64\rceil,2]$</td><td>×</td></tr>
-    <tr><td style="white-space:nowrap">groupList（aclTensor*）</td><td>输入</td><td>各专家的token数量。</td><td>长度为$E$，$E$的取值范围为$[1,256]$；元素非负，允许全0，总和不得超过$M$。</td><td>INT64</td><td>ND</td><td>1维，$[E]$</td><td>×</td></tr>
-    <tr><td style="white-space:nowrap">isGateUpWeightW4（aclTensor*）</td><td>输入</td><td>Gate/Up权重路径的1-bit专家位图。</td><td>不支持空Tensor。每个专家占1 bit；0表示W2，1表示W4。末尾word中超出专家数量的高位必须为0。</td><td>UINT32</td><td>ND</td><td>1维，$[\lceil E/32\rceil]$</td><td>×</td></tr>
-    <tr><td style="white-space:nowrap">isDownWeightW4（aclTensor*）</td><td>输入</td><td>Down权重路径的1-bit专家位图。</td><td>不支持空Tensor。每个专家占1 bit；0表示W2，1表示W4。末尾word中超出专家数量的高位必须为0。</td><td>UINT32</td><td>ND</td><td>1维，$[\lceil E/32\rceil]$</td><td>×</td></tr>
-    <tr><td style="white-space:nowrap">swigluVariant（int64_t）</td><td>输入</td><td>SwiGLU变种选择。</td><td>对本次调用的所有专家统一生效；0表示标准SwiGLU，1表示DeepSeek-V4限幅SwiGLU，2表示Kimi SiTU-GLU。</td><td>-</td><td>-</td><td>-</td><td>-</td></tr>
-    <tr><td style="white-space:nowrap">output（aclTensor*）</td><td>输出</td><td>最终Down Matmul输出。</td><td>由调用方创建并传入；$D$为32的正整数倍。只写有效行，padding内容未定义。</td><td>BFLOAT16</td><td>ND</td><td>2维，$[M,D]$</td><td>×</td></tr>
-    <tr><td style="white-space:nowrap">intermediateScale（aclTensor*）</td><td>输出</td><td>SwiGLU后的E8M0 scale原始编码。</td><td>只读取有效行；`255`表示非有限中间结果。padding不初始化。</td><td>UINT8</td><td>ND</td><td>2维，$[M,N/64]$</td><td>×</td></tr>
-    <tr><td style="white-space:nowrap">workspaceSize（uint64_t*）</td><td>输出</td><td>Device侧workspace大小。</td><td>不支持空指针；由第一段接口写入。</td><td>-</td><td>-</td><td>-</td><td>-</td></tr>
-    <tr><td style="white-space:nowrap">executor（aclOpExecutor**）</td><td>输出</td><td>包含算子计算流程的执行器。</td><td>不支持空指针；由第一段接口写入并传给第二段接口。</td><td>-</td><td>-</td><td>-</td><td>-</td></tr>
+    <tr><td style="white-space:nowrap">x（aclTensor*）</td><td>输入</td><td>MXFP8格式的输入激活。</td><td>-</td><td>FLOAT8_E4M3FN</td><td>ND</td><td>2维, [M,K]</td><td>×</td></tr>
+    <tr><td style="white-space:nowrap">gateUpWeight（aclTensor*）</td><td>输入</td><td>预打包的Gate/Up权重。</td><td><li>权重展平并按专家编号拼接为连续Tensor。</li><li>各段编码和长度由参数isGateUpWeightW4决定。</li><li>逻辑列顺序为[Gate,Up]，按32列Gate、32列Up交错排列。</li></td><td>UINT8</td><td>ND</td><td>1维, [gateUpWeightBytes]</td><td>×</td></tr>
+    <tr><td style="white-space:nowrap">gateUpWeightAux（aclTensor*）</td><td>输入</td><td>Gate/Up权重的辅助数据。</td><td><li>按专家编号拼接。</li><li>W2段保存N32×K32 pair LUT，W4段保存K32 E8M0 scale。</li><li>沿N方向按32列Gate、32列Up交错排列。</li></td><td>UINT8</td><td>ND</td><td>1维, [gateUpAuxBytes]</td><td>×</td></tr>
+    <tr><td style="white-space:nowrap">gateUpNormScale（aclTensor*）</td><td>输入</td><td>W2 Gate/Up累加结果的逐输出通道随路scale。</td><td><li>形状为[E,N]，列顺序保持逻辑先Gate后Up。</li><li>W4专家对应行保留但不参与计算。</li><li>编码方式见补充说明。</li></td><td>UINT64</td><td>ND</td><td>2维, [E,N]</td><td>×</td></tr>
+    <tr><td style="white-space:nowrap">downWeight（aclTensor*）</td><td>输入</td><td>预打包的Down权重。</td><td><li>权重展平并按专家编号拼接为连续Tensor。</li><li>各段编码和长度由isDownWeightW4决定。</li></td><td>UINT8</td><td>ND</td><td>1维, [downWeightBytes]</td><td>×</td></tr>
+    <tr><td style="white-space:nowrap">downWeightAux（aclTensor*）</td><td>输入</td><td>Down权重的辅助数据。</td><td><li>按专家编号拼接；W2段保存N32×K32 pair LUT，W4段保存K32 E8M0 scale。</li></td><td>UINT8</td><td>ND</td><td>1维, [downAuxBytes]</td><td>×</td></tr>
+    <tr><td style="white-space:nowrap">downNormScale（aclTensor*）</td><td>输入</td><td>W2 Down累加结果的逐输出通道随路scale。</td><td><li>形状为[E,N]，列顺序保持逻辑先Gate后Up。</li><li>W4专家对应行保留但不参与计算。</li><li>编码方式见补充说明。</li></td><td>UINT64</td><td>ND</td><td>2维, [E,N]</td><td>×</td></tr>
+    <tr><td style="white-space:nowrap">xScale（aclTensor*）</td><td>输入</td><td>输入激活的MX量化因子。</td><td><li>沿K方向每64个元素存储两个连续的K32 E8M0 scale,形状为[M,K/64,2]。</li></td><td>FLOAT8_E8M0</td><td>ND</td><td>3维, [M,K/64,2]</td><td>×</td></tr>
+    <tr><td style="white-space:nowrap">groupList（aclTensor*）</td><td>输入</td><td>各专家的token数量。</td><td><li>长度需与weight的首轴维度相等。</li><li>>=0，所有元素之和必须等于M。</li></td><td>INT64</td><td>ND</td><td>1维, [E]</td><td>×</td></tr>
+    <tr><td style="white-space:nowrap">isGateUpWeightW4（aclTensor*）</td><td>输入</td><td>Gate/Up权重路径的1-bit专家位图。</td><td><li>每个专家占1 bit,0表示W2，1表示W4。</li><li>uint32的末尾位中超出专家数量的高位必须为0。</li></td><td>UINT32</td><td>ND</td><td>1维, [ceil(E/32)]</td><td>×</td></tr>
+    <tr><td style="white-space:nowrap">isDownWeightW4（aclTensor*）</td><td>输入</td><td>Down权重路径的1-bit专家位图。</td><td><li>每个专家占1 bit,0表示W2，1表示W4。</li><li>uint32的末尾位中超出专家数量的高位必须为0。</li></td><td>UINT32</td><td>ND</td><td>1维, [ceil(E/32)]</td><td>×</td></tr>
+    <tr><td style="white-space:nowrap">swigluVariant（int64_t）</td><td>输入</td><td>SwiGLU变种选择。</td><td><li>0表示标准SwiGLU。</li><li>1表示DeepSeek-V4限幅SwiGLU。</li><li>2表示Kimi SiTU-GLU。</li></td><td>-</td><td>-</td><td>-</td><td>-</td></tr>
+    <tr><td style="white-space:nowrap">output（aclTensor*）</td><td>输出</td><td>最终Down Matmul输出。</td><td>-</td><td>BFLOAT16</td><td>ND</td><td>2维, [M,D]</td><td>×</td></tr>
+    <tr><td style="white-space:nowrap">workspaceSize（uint64_t*）</td><td>输出</td><td>Device侧workspace大小。</td><td>由第一段接口写入。</td><td>-</td><td>-</td><td>-</td><td>-</td></tr>
+    <tr><td style="white-space:nowrap">executor（aclOpExecutor**）</td><td>输出</td><td>包含算子计算流程的执行器。</td><td>由第一段接口写入并传给第二段接口。</td><td>-</td><td>-</td><td>-</td><td>-</td></tr>
   </tbody>
   </table>
 
-### 参数补充说明
+#### 参数补充说明
 
 两项当前都是必填输入。虽然 W4 路径不读取它们，纯 W4 调用仍需提供 `[E,N]`、`[E,D]` 的合法 Tensor；
 API 校验、InferShape 和 tiling 使用这些 shape 获取 N/D，暂不支持 `nullptr` 或空 Tensor。
@@ -246,9 +245,9 @@ W4 权重的 MX E8M0 scale 位于 WeightAux 中，仍按原约定提供。
 <tbody>
 <tr><td>ACLNN_ERR_PARAM_NULLPTR</td><td>161001</td><td>x、gateUpWeight、gateUpWeightAux、gateUpNormScale、downWeight、downWeightAux、downNormScale、xScale、groupList、isGateUpWeightW4、isDownWeightW4、output、workspaceSize或executor为空指针。</td></tr>
 <tr><td rowspan="6">ACLNN_ERR_PARAM_INVALID</td><td rowspan="6">161002</td><td>输入或输出的数据类型、数据格式、维度或shape不满足支持范围。</td></tr>
-<tr><td>两个W4位图的长度不等于$\lceil E/32\rceil$、末尾高位不为0，或存在不支持的W4 Gate/Up + W2 Down路径。</td></tr>
+<tr><td>两个W4位图的长度不等于ceil(E/32)、末尾高位不为0，或存在不支持的W4 Gate/Up + W2 Down路径。</td></tr>
 <tr><td>权重或权重辅助数据的实际Byte数与两个W4位图推导出的总长度不一致。</td></tr>
-<tr><td>Host `groupList`含负数，长度不等于$E$，或元素之和大于$M$。Device counts在kernel入口校验；非法时停止计算并将diagnostic输出设为`255`。</td></tr>
+<tr><td>`groupList`含负数，长度不等于E，或元素之和不等于M。</td></tr>
 <tr><td>`swigluVariant`不为0、1或2。</td></tr>
 <tr><td>当前设备不属于Ascend 950PR&950DT系列产品。</td></tr>
 </tbody>
@@ -280,20 +279,19 @@ W4 权重的 MX E8M0 scale 位于 WeightAux 中，仍按原约定提供。
 <!-- npu="950" id7 -->
 - <term>Ascend 950PR&950DT系列产品</term>：
 
-    - 所有关联参数必须使用同一组 $E$、$M$、$K$、$N$、$H$ 和 $D$。`xScale`、`groupList`、两个W4位图、两组随路scale、`output`以及四个权重或辅助数据blob之间的shape和长度必须相互匹配。
-    - 不支持某个专家的Gate/Up bit为1且Down bit为0，即W4 Gate/Up + W2 Down路径。
-    - 每个零token专家仍须保留完整的权重段、辅助数据段和随路scale行。
-    - `swigluVariant`只支持0、1和2；固定公式及常量见“计算公式”，不提供额外变种参数。
-    - SwiGLU后的MXFP8动态量化固定采用cuBLAS方式和RNE舍入，不提供量化算法或舍入模式参数。
+  - 所有关联参数必须使用同一组 $E$、$M$、$K$、$N$、$H$ 和 $D$。`xScale`、`groupList`、两个W4位图、两组随路scale、`output`以及四个权重或辅助数据blob之间的shape和长度必须相互匹配。
+  - K为64的整数倍；N为128的整数倍；D为32的整数倍。
+  - 不支持某个专家的Gate/Up bit为1且Down bit为0，即W4 Gate/Up + W2 Down路径。
+  - 每个零token专家仍须保留完整的权重段、辅助数据段和随路scale行。
+  - `swigluVariant`只支持0、1和2；固定公式及常量见“计算公式”，不提供额外变种参数。
+  - SwiGLU后的MXFP8动态量化固定采用cuBLAS方式和RNE舍入，不提供量化算法或舍入模式参数。
 <!-- end id7 -->
 
 ### `groupList`语义
 
 `groupList[e]`固定表示专家 $e$ 的token数，即 $M_e$。所有元素必须非负，且满足：
 
-$$0\le\sum_{e=0}^{E-1}groupList[e]\le M$$
-
-记有效行数为`live_rows=sum(groupList)`。输出和diagnostic只对`[0, live_rows)`有效；所有后续读取必须mask掉padding。当`live_rows=0`时不执行GEMM，不写任何输出。调用方还须校验counts非负且总和不超过容量，不能仅检查有效行的scale。
+$$\sum_{e=0}^{E-1}groupList[e]=M$$
 
 例如：
 
@@ -336,7 +334,6 @@ groupList = [3,1,0,2]
       const aclTensor *isGateUpWeightW4,
       const aclTensor *isDownWeightW4,
       aclTensor *output,
-      aclTensor *intermediateScale,
       aclrtStream stream)
   {
       // 0: 标准SwiGLU；1: DeepSeek-V4限幅SwiGLU；2: Kimi SiTU-GLU。
@@ -358,7 +355,6 @@ groupList = [3,1,0,2]
           isDownWeightW4,
           swigluVariant,
           output,
-          intermediateScale,
           &workspaceSize,
           &executor);
       if (ret != ACL_SUCCESS) {

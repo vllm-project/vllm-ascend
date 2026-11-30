@@ -22,6 +22,7 @@ from types import MappingProxyType
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from tools.check_vq2a8_upstream import verify_sources  # noqa: E402
 from tools.tests.vq2a8_benchmark_common import validate_artifact_record, validate_operator_record  # noqa: E402
 from tools.vq2a8_live_log import LiveChildLog  # noqa: E402
 
@@ -59,6 +60,11 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True, help="Local source-v3 checkpoint directory")
     parser.add_argument("--devices", required=True, help="Visible physical device IDs, e.g. 4,5; use idle NPUs")
+    parser.add_argument(
+        "--expect-aic-cores",
+        type=int,
+        help="Require this many runtime cube cores and enough vector cores on every visible NPU (e.g. 28)",
+    )
     parser.add_argument("--suite", choices=("kernels", "pr", "nightly", *MODEL_PROFILES), default="pr")
     parser.add_argument(
         "--dspark-model", type=Path, help="Original-format draft checkpoint; required for DSpark profiles"
@@ -82,6 +88,8 @@ def parse_args(argv=None):
     parser.add_argument("--result-dir", type=Path, default=REPO_ROOT / "benchmark-results/npu-ci")
     parser.add_argument("--dry-run", action="store_true", help="Print plan only; no NPU initialization or output files")
     args = parser.parse_args(argv)
+    if args.expect_aic_cores is not None and args.expect_aic_cores <= 0:
+        parser.error("--expect-aic-cores must be positive")
     devices = args.devices.split(",")
     if any(not device.isascii() or not device.isdecimal() for device in devices):
         parser.error("--devices must be comma-separated nonnegative integers")
@@ -224,6 +232,9 @@ def preflight(args, result_dir):
         (args.dspark_model / name).is_file() for name in ("config.json", "model.safetensors.index.json")
     ):
         raise ValueError("DSpark profile requires an existing draft checkpoint with config and safetensors index")
+    upstream_sources = verify_sources(REPO_ROOT)
+    if upstream_sources["errors"]:
+        raise ValueError(f"VQ2A8 upstream source verification failed: {upstream_sources['errors']}")
     evidence_path = result_dir / "native-preflight.json"
     command = [
         sys.executable,
@@ -243,9 +254,13 @@ def preflight(args, result_dir):
                 "    OPERATOR_NAME, OPERATOR_SCHEMA, verify_registered_operator, runtime_artifacts)",
                 "require_deepseek_v4_native_ops()",
                 "verify_registered_operator(torch)",
+                "from tools.tests.vq2a8_npu_topology import collect_device_topology",
+                f"topology = collect_device_topology(torch, {args.expect_aic_cores!r})",
                 "evidence = {'environment': {'python': sys.version, 'torch': torch.__version__,",
                 "'torch_npu': torch_npu.__version__, 'triton': triton.__version__, 'vllm': vllm.__version__,",
-                "'ascend_path': str(source), 'devices': names},",
+                "'ascend_path': str(source), 'devices': names, 'topology': topology},",
+                f"'expected_aic_cores': {args.expect_aic_cores!r},",
+                f"'upstream_sources': {upstream_sources!r},",
                 "'operator': {'name': OPERATOR_NAME, 'schema': OPERATOR_SCHEMA},",
                 "'artifacts': runtime_artifacts(torch),",
                 "'scope': 'Environment, registered operator and artifact identity only; '",
@@ -435,6 +450,9 @@ def checkpoint_coverage_gaps(stage, allowed_pairs):
         label = tuple(pair.split("_to_"))
         reason = f"No real {label} expert in this checkpoint; this precision pair was not tested."
         allowed[(f"test_gs32_real_experts_full_ffn_compare[{pair}]", reason)] = pair
+        padding_reason = f"No real {label} expert in this checkpoint; dummy-padding precision was not tested."
+        padding_test = f"test_gs32_full_ffn_dummy_padding_preserves_live_rows_across_tiling_boundaries[{pair}]"
+        allowed[(padding_test, padding_reason)] = pair
     gaps = []
     for skipped in stage["skipped_tests"]:
         pair = allowed.get((skipped["name"], skipped["reason"]))

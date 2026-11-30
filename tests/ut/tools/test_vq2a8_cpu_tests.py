@@ -125,7 +125,7 @@ def test_real_child_processes_isolate_namespace_packages_between_suites(tmp_path
         ),
         (
             "kernel-host",
-            "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/tests",
+            "tests/ut/kernels/vq2a8",
             "assert 'vllm_ascend' not in sys.modules\n    assert 'torch' not in sys.modules",
         ),
     ):

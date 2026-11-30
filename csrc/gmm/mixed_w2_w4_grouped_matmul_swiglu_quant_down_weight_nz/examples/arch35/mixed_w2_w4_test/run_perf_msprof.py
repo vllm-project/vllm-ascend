@@ -6,12 +6,7 @@ The harness runs warmup + test_iters iterations; we skip the first warmup entrie
 """
 
 from __future__ import annotations
-
-import argparse
-import json
-import sqlite3
-import subprocess
-import sys
+import argparse, json, os, sqlite3, subprocess, sys
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -50,22 +45,13 @@ def gen_data(case, run_dir):
     dw4 = ",".join(str(v) for v in case["down_w4"])
     variant = case.get("swiglu_variant", 0)
     cmd = [
-        "/home/Anaconda3/envs/xxz/bin/python3",
-        str(SCRIPTS / "gen_data.py"),
-        str(len(case["group_list"])),
-        str(case["k"]),
-        str(case["n"]),
-        str(case["d"]),
-        "--group-list",
-        gl,
-        "--is-gate-up-weight-w4",
-        gw4,
-        "--is-down-weight-w4",
-        dw4,
-        "--seed",
-        str(case.get("seed", 1234)),
-        "--swiglu-variant",
-        str(variant),
+        "/home/Anaconda3/envs/xxz/bin/python3", str(SCRIPTS / "gen_data.py"),
+        str(len(case["group_list"])), str(case["k"]), str(case["n"]), str(case["d"]),
+        "--group-list", gl,
+        "--is-gate-up-weight-w4", gw4,
+        "--is-down-weight-w4", dw4,
+        "--seed", str(case.get("seed", 1234)),
+        "--swiglu-variant", str(variant),
     ]
     log_path = case_dir / "gen_data.log"
     with log_path.open("w") as log:
@@ -82,19 +68,11 @@ def run_msprof(case, run_dir, harness, warmup, test_iters):
     prof_dir = case_dir / "prof"
     if prof_dir.exists():
         import shutil
-
         shutil.rmtree(prof_dir)
 
     cmd = [
-        "msprof",
-        f"--output={prof_dir}",
-        harness,
-        "0",
-        str(warmup),
-        str(test_iters),
-        str(input_dir),
-        str(output_dir),
-        str(variant),
+        "msprof", f"--output={prof_dir}",
+        harness, "0", str(warmup), str(test_iters), str(input_dir), str(output_dir), str(variant),
     ]
     log_path = case_dir / "msprof.log"
     with log_path.open("w") as log:
@@ -108,21 +86,31 @@ def run_msprof(case, run_dir, harness, warmup, test_iters):
         raise RuntimeError(f"No PROF_ directory found in {prof_dir}")
     prof_root = prof_dirs[0]
     db_path = prof_root / "device_0" / "sqlite" / "ai_core_op_summary.db"
-    if not db_path.exists():
-        raise RuntimeError(f"ai_core_op_summary.db not found at {db_path}")
+    if db_path.exists():
+        # CANN 9.2.0 layout
+        db = sqlite3.connect(str(db_path))
+        cur = db.cursor()
+        cur.execute("SELECT task_id, duration_time FROM task_time ORDER BY start_time")
+        rows = cur.fetchall()
+        db.close()
+        all_durations_ns = [r[1] for r in rows]
+    else:
+        # CANN 9.3.0 layout: TASK table (startNs/endNs) in msprof_*.db at prof root
+        import glob as _glob
+        cands = sorted(_glob.glob(str(prof_root / "msprof_*.db")))
+        if not cands:
+            raise RuntimeError(f"No ai_core_op_summary.db and no msprof_*.db under {prof_root}")
+        db_path = Path(cands[0])
+        db = sqlite3.connect(str(db_path))
+        cur = db.cursor()
+        rows = cur.execute("SELECT startNs, endNs FROM TASK ORDER BY startNs").fetchall()
+        db.close()
+        all_durations_ns = [e - s for s, e in rows]
 
-    # Query task_time table: (task_id, stream_id, start_time, duration_time, wait_time, task_type, ...)
-    db = sqlite3.connect(str(db_path))
-    cur = db.cursor()
-    cur.execute("SELECT task_id, duration_time FROM task_time ORDER BY start_time")
-    rows = cur.fetchall()
-    db.close()
-
-    if not rows:
+    if not all_durations_ns:
         raise RuntimeError("task_time table is empty")
 
-    # duration_time is in nanoseconds. Skip warmup iterations.
-    all_durations_ns = [r[1] for r in rows]
+    # duration in nanoseconds. Skip warmup iterations.
     if len(all_durations_ns) < warmup + 1:
         raise RuntimeError(f"Only {len(all_durations_ns)} iterations found, need at least {warmup + 1}")
     test_durations_ns = all_durations_ns[warmup:]
@@ -146,11 +134,7 @@ def main():
         print("No cases selected.", file=sys.stderr)
         return 2
 
-    run_dir = (
-        Path(args.run_dir)
-        if args.run_dir
-        else ROOT / "perf_runs" / f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}_{uuid4().hex[:8]}"
-    )
+    run_dir = Path(args.run_dir) if args.run_dir else ROOT / "perf_runs" / f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}_{uuid4().hex[:8]}"
     run_dir.mkdir(parents=True, exist_ok=True)
     print(f"run_dir: {run_dir}", flush=True)
 
@@ -159,7 +143,7 @@ def main():
         name = case["name"]
         print(f"\n=== {name} ===", flush=True)
         gen_data(case, run_dir)
-        print("  data generated", flush=True)
+        print(f"  data generated", flush=True)
         try:
             durations_ns, db_path = run_msprof(case, run_dir, args.harness, args.warmup, args.test_iters)
             durations_us = [d / 1000.0 for d in durations_ns]
@@ -168,27 +152,18 @@ def main():
             mean = sum(durations_us) / len(durations_us)
             std = (sum((v - mean) ** 2 for v in durations_us) / len(durations_us)) ** 0.5
             entry = {
-                "name": name,
-                "suite": case["suite"],
-                "k": case["k"],
-                "n": case["n"],
-                "d": case["d"],
-                "m": sum(case["group_list"]),
-                "e": len(case["group_list"]),
+                "name": name, "suite": case["suite"],
+                "k": case["k"], "n": case["n"], "d": case["d"],
+                "m": sum(case["group_list"]), "e": len(case["group_list"]),
                 "swiglu_variant": case.get("swiglu_variant", 0),
-                "warmup": args.warmup,
-                "test_iters": args.test_iters,
+                "warmup": args.warmup, "test_iters": args.test_iters,
                 "n_samples": len(durations_us),
-                "min_us": round(mn, 3),
-                "mean_us": round(mean, 3),
-                "max_us": round(mx, 3),
-                "std_us": round(std, 3),
+                "min_us": round(mn, 3), "mean_us": round(mean, 3),
+                "max_us": round(mx, 3), "std_us": round(std, 3),
                 "db_path": db_path,
                 "status": "PASS",
             }
-            print(
-                f"  n={len(durations_us)} min={mn:.2f}us mean={mean:.2f}us max={mx:.2f}us std={std:.2f}us", flush=True
-            )
+            print(f"  n={len(durations_us)} min={mn:.2f}us mean={mean:.2f}us max={mx:.2f}us std={std:.2f}us", flush=True)
             results.append(entry)
         except Exception as e:
             entry = {"name": name, "status": "ERROR", "error": str(e)}

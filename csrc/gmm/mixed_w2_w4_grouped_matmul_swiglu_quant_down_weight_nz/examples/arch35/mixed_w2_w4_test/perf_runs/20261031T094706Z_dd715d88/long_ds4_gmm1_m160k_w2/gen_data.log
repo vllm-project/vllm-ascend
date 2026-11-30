@@ -1,0 +1,24 @@
+GateUp expert 1/8, M_i=20480, W2
+GateUp expert 2/8, M_i=20480, W2
+GateUp expert 3/8, M_i=20480, W2
+GateUp expert 4/8, M_i=20480, W2
+GateUp expert 5/8, M_i=20480, W2
+GateUp expert 6/8, M_i=20480, W2
+GateUp expert 7/8, M_i=20480, W2
+GateUp expert 8/8, M_i=20480, W2
+Down expert 1/8, M_i=20480, W2
+Down expert 2/8, M_i=20480, W2
+Down expert 3/8, M_i=20480, W2
+Down expert 4/8, M_i=20480, W2
+Down expert 5/8, M_i=20480, W2
+Down expert 6/8, M_i=20480, W2
+Down expert 7/8, M_i=20480, W2
+Down expert 8/8, M_i=20480, W2
+group_list: [20480, 20480, 20480, 20480, 20480, 20480, 20480, 20480] (T=163840)
+routes:     ['00', '00', '00', '00', '00', '00', '00', '00']
+swigluVariant: 1
+stage mask: 0x5 (GateW2/W4,DownW2/W4 bits 0..3)
+W4 bitmap bytes: 4 each
+Gate W/table bytes: 33554432/4194304
+Down W/table bytes: 16777216/2097152
+Golden output: (163840, 4096) BF16, 1342177280 bytes

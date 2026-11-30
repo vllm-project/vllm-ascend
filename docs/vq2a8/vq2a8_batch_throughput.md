@@ -67,12 +67,13 @@ DeepSeek V4 的 C128 压缩缓存组在 block size 32 下按 `128 × 32 = 4096` 
 在已准备好运行及构建依赖、匹配当前硬件的 CANN、Torch/TorchNPU、vLLM 环境中，从仓库根目录构建：
 
 ```bash
-python -m pip install -e . --no-build-isolation --no-deps -v
+COMPILE_CUSTOM_KERNELS=1 python -m pip install -e . --no-build-isolation --no-deps -v
 ```
 
 完整 FFN 通过 `_C_ascend` 扩展调用自定义 ACLNN 包，无需指定 GS32 `.o/.so` 路径。
 `--no-deps` 保留既有 Python 依赖；算子实现小改可按[增量构建说明](vq2a8_gs32_runtime.md#小改后如何重建)只重建 ACLNN 包。
-首次迁移必须重建，并先通过 [NPU 验收](vq2a8_npu_ci.md)。支持的权重和 scale 约束见
+首次迁移到 PR 15071 必须执行完整构建，同时更新 ACLNN 与 Torch 扩展，不能只重建算子包；
+详细步骤见[构建与重启](vq2a8_gs32_runtime.md#在目标主机上构建)，然后执行 [NPU 验收](vq2a8_npu_ci.md)。支持的权重和 scale 约束见
 [运行时接口](vq2a8_gs32_runtime.md#来源与接口)；不会自动修改 checkpoint。
 
 比较前后性能时固定服务器、设备、模型、CANN、图桶、显存比例与调度预算，预热后重复测量。

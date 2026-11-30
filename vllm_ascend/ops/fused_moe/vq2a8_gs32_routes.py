@@ -13,9 +13,13 @@ NATIVE_ALIGNMENT = 32
 def prepare_identity_metadata(hidden, group_list, group_type, *, allow_padding=False, allow_quantized=False):
     """Validate dynamic counts after the FFN owner checks the complete bank once.
 
-    Return safe int64 counts, int32 validity and int64 [live_rows, valid].
-    Invalid metadata produces zero counts and zero live rows. All outputs
-    belong to this forward; no expert maps or row permutations are needed.
+    Return safe logical counts, independent launch counts, int32 validity and
+    int64 [live_rows, valid]. Launch counts assign all physical padding to the
+    last expert so their sum equals the input capacity. Invalid metadata
+    produces zero logical counts/live rows and an invalid status, but still
+    safe full-capacity launch counts. Input preparation must initialize every
+    excluded row to zero data and neutral scales before native execution.
+    All outputs belong to this forward; dispatcher metadata is never mutated.
     """
     for name, tensor in (("hidden", hidden), ("group_list", group_list)):
         _require_npu_tensor(tensor, name)

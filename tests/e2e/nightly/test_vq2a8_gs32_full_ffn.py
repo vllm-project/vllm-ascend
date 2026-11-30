@@ -14,7 +14,6 @@ import pytest
 from tests.e2e.nightly.vq2a8_gs32_full_ffn_helpers import (
     CapturedBank,
     full_inventory_route_patterns,
-    fusion_byte_metrics,
     fusion_error_metrics,
     fusion_metrics_accepted,
     localize_profile_layer,
@@ -57,21 +56,21 @@ def select_mixed_layer(entries):
 
 
 class FullFFNLaunchCapture:
-    """Observe the real native call and intermediate buffers without device copies."""
+    """Retain native input references for post-execution contract assertions."""
 
     def __init__(self, ops):
         self.ops = ops
         self.calls = 0
-        self.scales = None
+        self.inputs = None
 
     def __getattr__(self, name):
         return getattr(self.ops, name)
 
     def full_ffn(self, data, scales, counts, bank):
-        output, middle_scales = self.ops.full_ffn(data, scales, counts, bank)
+        output = self.ops.full_ffn(data, scales, counts, bank)
         self.calls += 1
-        self.scales = middle_scales
-        return output, middle_scales
+        self.inputs = (data, scales, counts)
+        return output
 
 
 def load_runtime(paths, layer_index, positions, *, execution="fused", placement=None, with_oracle=True):
@@ -154,16 +153,126 @@ def test_gs32_real_experts_full_ffn_compare(request, pair):
         hidden = (torch.randn(rows, spec.specs["gate_up"].columns, generator=generator) * 0.1).bfloat16()
         hidden = hidden.to(runtime.device)
         groups = route_counts(torch, runtime.layer, spec, (rows,), runtime.device, 1)
-        expected, intermediate = runtime.oracle(hidden, groups, 1, runtime.limit)
+        expected, _ = runtime.oracle(hidden, groups, 1, runtime.limit)
         calls = runtime.launch.calls
         actual = runtime.bank.apply(hidden, groups, 1, runtime.limit)[0]
         torch.npu.synchronize()
         assert runtime.launch.calls == calls + 1, "The candidate must submit the actual grouped FFN op."
         context = {**selected, "rows": rows, "execution": "fused"}
         assert_outputs(runtime, expected, actual, context)
-        scales = fusion_byte_metrics(torch, intermediate["scales"], runtime.launch.scales.cpu())
-        print("VQ2A8_GS32_FULL_FFN_MIDDLE=" + json.dumps({**context, "scales": scales}), flush=True)
-        assert scales["different"] == 0, "Full FFN changed the GS32 E8M0 scale algorithm."
+        # Upstream has one public output. Internal MX scales are not observable;
+        # final-output oracle thresholds above remain unchanged.
+
+
+@pytest.mark.parametrize("pair", FULL_FFN_PAIRS, ids=lambda pair: "_to_".join(pair))
+def test_gs32_full_ffn_dummy_padding_preserves_live_rows_across_tiling_boundaries(request, pair):
+    """Compare the same real tokens before/after last-expert dummy expansion."""
+    paths = selected_paths(request)
+    _, _, entries = checkpoint_inventory(paths["model"])
+    selected = select_fusion_expert(entries, pair)
+    if selected is None:
+        pytest.skip(f"No real {pair} expert in this checkpoint; dummy-padding precision was not tested.")
+    runtime = load_runtime(paths, selected["layer"], (selected["position"],))
+    torch = runtime.torch
+    generator = torch.Generator(device="cpu").manual_seed(1507128)
+    # Probe candidate wide thresholds (65/81/96, depending on N), larger
+    # tiling pressure and a low-occupancy launch; do not infer selected tiling.
+    for rows, capacity in ((64, 65), (80, 81), (95, 96), (128, 129), (256, 257), (1, 384)):
+        hidden = (torch.randn(rows, runtime.spec.specs["gate_up"].columns, generator=generator) * 0.1).bfloat16()
+        hidden = hidden.to(runtime.device)
+        padded = torch.full((capacity, hidden.shape[1]), float("nan"), dtype=hidden.dtype, device=runtime.device)
+        padded[:rows] = hidden
+        groups = route_counts(torch, runtime.layer, runtime.spec, (rows,), runtime.device, 1)
+        expected, _ = runtime.oracle(hidden, groups, 1, runtime.limit)
+        compact_output = runtime.bank.apply(hidden, groups, 1, runtime.limit)[0]
+        padded_output = runtime.bank.apply(padded, groups, 1, runtime.limit)[0]
+        torch.npu.synchronize()
+        context = {
+            **selected,
+            "rows": rows,
+            "capacity": capacity,
+            "input_width": hidden.shape[1],
+            "gate_up_width": runtime.spec.specs["gate_up"].rows,
+            "down_input_width": runtime.spec.specs["down"].columns,
+            "output_width": runtime.spec.specs["down"].rows,
+        }
+        assert_outputs(runtime, expected, compact_output, {**context, "comparison": "compact_oracle"})
+        assert_outputs(runtime, expected, padded_output[:rows], {**context, "comparison": "padded_oracle"})
+        assert_outputs(runtime, compact_output, padded_output[:rows], {**context, "comparison": "compact_padded"})
+        assert not padded_output[rows:].count_nonzero()
+        data, scales, counts = runtime.launch.inputs
+        assert counts.cpu().tolist() == [capacity]
+        assert not data[rows:].cpu().count_nonzero()
+        assert bool((scales[rows:].cpu() == 127).all())
+        runtime.bank.defer_validity = True
+        timings = {}
+        try:
+            for name, inputs in (("compact", hidden), ("padded", padded)):
+
+                def submit(inputs=inputs, groups=groups):
+                    runtime.bank.apply(inputs, groups, 1, runtime.limit)
+
+                def check():
+                    assert bool(runtime.bank.validity_buffer.cpu())
+
+                timings[name] = measure_npu_submissions(
+                    runtime, submit, check, warmups=TIMING_WARMUPS, repeats=TIMING_REPEATS
+                )
+        finally:
+            runtime.bank.defer_validity = False
+        print("VQ2A8_GS32_DUMMY_PADDING=" + json.dumps({**context, "timings": timings}), flush=True)
+
+
+def test_gs32_quantized_input_full_ffn_eager_and_graph_recovery(request):
+    """Exercise the MC2 input representation; this does not run a collective."""
+    paths = selected_paths(request)
+    _, _, entries = checkpoint_inventory(paths["model"])
+    selected = select_mixed_layer(entries)
+    if selected is None:
+        pytest.skip("No single real layer contains all W2/W2, W2/W4 and W4/W4 pairs; mixed launch was not tested.")
+    runtime = load_runtime(paths, *selected, execution="full_graph")
+    eager = load_runtime(paths, *selected, execution="fused")
+    torch, capacity = runtime.torch, 129
+    generator = torch.Generator(device="cpu").manual_seed(1507129)
+    hidden = (torch.randn(capacity, runtime.spec.specs["gate_up"].columns, generator=generator) * 0.1).bfloat16()
+    hidden = hidden.to(runtime.device)
+    data, scales, flags = runtime.bank.activation.prepare_unchecked(hidden)
+    assert bool(flags.cpu().all())
+    empty = route_counts(torch, runtime.layer, runtime.spec, (0, 0, 0), runtime.device, 1)
+    capture = CapturedBank(runtime, runtime.bank, data.view(torch.float8_e4m3fn), empty, 1, dynamic_scale=scales)
+    native_data, native_scales, launch_counts = runtime.launch.inputs
+    submissions = runtime.launch.calls
+    for counts in ((0, 0, 0), (2, 2, 2), (0, 0, 0), (43, 43, 43), (0, 0, 1), (0, 0, 0)):
+        live = sum(counts)
+        groups = route_counts(torch, runtime.layer, runtime.spec, counts, runtime.device, 1)
+        input_bytes, input_scales = data.clone(), scales.clone()
+        input_bytes[live:] = 127  # E4M3 NaNs must never be read as live inputs.
+        input_scales[live:] = 255
+        quantized = input_bytes.view(torch.float8_e4m3fn)
+        expected, _ = runtime.oracle(hidden, groups, 1, runtime.limit)
+        actual_eager = eager.bank.apply(quantized, groups, 1, runtime.limit, dynamic_scale=input_scales)[0]
+        capture.poison_buffers()
+        actual_graph = capture.replay_checked(quantized, groups, dynamic_scale=input_scales)
+        context = {"counts": counts, "input": "E4M3_E8M0", "capacity": capacity}
+        assert_outputs(runtime, expected, actual_eager, {**context, "execution": "eager"})
+        assert_outputs(runtime, expected, actual_graph, {**context, "execution": "graph"})
+        torch.testing.assert_close(actual_graph, actual_eager.cpu(), rtol=0, atol=0)
+        # Same source BF16 quantization bytes reach the native single-output op.
+        torch.testing.assert_close(native_data[:live].cpu(), data[:live].cpu(), rtol=0, atol=0)
+        torch.testing.assert_close(native_scales[:live].cpu(), scales[:live].cpu(), rtol=0, atol=0)
+        assert not native_data[live:].cpu().count_nonzero()
+        assert bool((native_scales[live:].cpu() == 127).all())
+        assert launch_counts.cpu().tolist() == [counts[0], counts[1], counts[2] + capacity - live]
+        assert not actual_graph[live:].count_nonzero()
+    groups = route_counts(torch, runtime.layer, runtime.spec, (1, 0, 0), runtime.device, 1)
+    bad_scales = scales.clone()
+    bad_scales[0, 0] = 255
+    with pytest.raises(ValueError, match="deferred validity"):
+        capture.replay_checked(data.view(torch.float8_e4m3fn), groups, dynamic_scale=bad_scales)
+    recovered = capture.replay_checked(data.view(torch.float8_e4m3fn), groups, dynamic_scale=scales)
+    expected, _ = runtime.oracle(hidden, groups, 1, runtime.limit)
+    assert_outputs(runtime, expected, recovered, {"input": "E4M3_E8M0", "recovery": "invalid live scale"})
+    assert runtime.launch.calls == submissions, "Graph replay must reuse the captured native submission."
 
 
 @pytest.mark.parametrize("group_type", (0, 1), ids=("prefix", "counts"))
@@ -178,7 +287,7 @@ def test_gs32_full_ffn_mixed_graph_routes_and_buckets(request, group_type):
     torch, spec = runtime.torch, runtime.spec
     bank = runtime.bank
     generator = torch.Generator(device="cpu").manual_seed(950384)
-    originals, captures, scale_buffers = {}, {}, {}
+    originals, captures, launch_buffers = {}, {}, {}
     # Capture with no active routes. Replay must update scheduling on device;
     # no Python branch may freeze an initially inactive precision stage.
     empty = route_counts(torch, runtime.layer, spec, (0, 0, 0), runtime.device, group_type)
@@ -188,7 +297,7 @@ def test_gs32_full_ffn_mixed_graph_routes_and_buckets(request, group_type):
         captures[capacity] = CapturedBank(
             runtime, bank, originals[capacity], empty, group_type, validity=bank.validity_buffer
         )
-        scale_buffers[capacity] = runtime.launch.scales
+        launch_buffers[capacity] = runtime.launch.inputs
     assert len(bank.capture_owners) == len(GRAPH_CAPACITIES)
     assert len({capture.output.data_ptr() for capture in captures.values()}) == len(GRAPH_CAPACITIES)
     submissions = runtime.launch.calls
@@ -203,6 +312,7 @@ def test_gs32_full_ffn_mixed_graph_routes_and_buckets(request, group_type):
             (capacity // 3, capacity // 3, capacity - 2 * (capacity // 3)),
             (0, 0, 0),
             (1, 0, 1),
+            (1, 0, 0),
         )
         for counts in cases:
             groups = route_counts(torch, runtime.layer, spec, counts, runtime.device, group_type)
@@ -214,19 +324,22 @@ def test_gs32_full_ffn_mixed_graph_routes_and_buckets(request, group_type):
                 inputs[-1] = float("inf")
             expected, _ = runtime.oracle(inputs, groups, group_type, runtime.limit)
             eager = eager_runtime.bank.apply(inputs, groups, group_type, runtime.limit)[0]
-            # Poison retained graph workspaces before every replay. Padding is
-            # no longer cleared by the GS32 dispatcher; neither stale input nor
-            # intermediate/output bytes may leak through active -> empty -> active.
-            captures[capacity].poison_buffers(scale_buffers[capacity])
+            # Poison the public output before replay; the upstream private
+            # workspace is intentionally not treated as a framework output.
+            captures[capacity].poison_buffers()
             actual = captures[capacity].replay_checked(inputs, groups)
             assert_outputs(
                 runtime, expected, actual, {"capacity": capacity, "counts": counts, "group_type": group_type}
             )
             torch.testing.assert_close(actual, eager.cpu(), rtol=0, atol=0)
             assert torch.count_nonzero(actual[active:]) == 0
-            scales = scale_buffers[capacity]
-            assert bool((scales[:active].cpu() != 255).all()), "Live intermediate scales must remain finite."
-            # Padding scales are deliberately unspecified and masked by finish.
+            data, scales, native_counts = launch_buffers[capacity]
+            expected_counts = list(counts)
+            expected_counts[-1] += capacity - active
+            assert native_counts.cpu().tolist() == expected_counts
+            assert int(native_counts.sum().cpu()) == capacity
+            assert not data[active:].cpu().count_nonzero()
+            assert bool((scales[active:].cpu() == 127).all())
     assert runtime.launch.calls == submissions, "Graph replay must not resubmit through the Python launch wrapper."
     # A failed replay must not poison the next graph or retain a stale success flag.
     bad = originals[384].clone()

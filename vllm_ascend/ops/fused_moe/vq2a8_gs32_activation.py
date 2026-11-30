@@ -74,8 +74,9 @@ def prepare_unchecked(hidden, *, source_rows=None, route_flags=None, route_metad
 def prepare_quantized(hidden, scales, *, route_flags, route_metadata):
     """Validate and sanitize live fused routing output without requantizing it.
 
-    Excluded data/scale rows remain unwritten. The native FFN must use the
-    matching safe counts; finish_full_ffn defines output padding and validity.
+    Excluded rows receive zero data and neutral E8M0 scales. The upstream FFN
+    consumes the full capacity using launch counts, including those rows;
+    finish_full_ffn defines logical output padding and observable validity.
     """
     for name, tensor in (
         ("hidden", hidden),
@@ -100,19 +101,19 @@ def prepare_quantized(hidden, scales, *, route_flags, route_metadata):
         return prepare_routed_quantized(hidden, scales, route_flags, route_metadata)
 
 
-def finish_full_ffn(output, middle_scales, input_flags, route_flags, route_metadata, validity):
+def finish_full_ffn(output, input_flags, route_flags, route_metadata, validity):
     """Sanitize live outputs and overwrite the owning forward's device status.
 
-    The grouped operator writes only live output/scale rows. Excluded rows
-    are zeroed without reading either output, including stale graph storage.
-    Live intermediate scale bytes preserve pre-clamp nonfinite diagnostics.
+    Check input/route validity and finite live outputs. Excluded rows are
+    zeroed without reading their output, including stale graph storage.
+    The single-output native ABI cannot expose intermediate nonfinite values
+    that become finite after internal clipping or quantization.
     Returns scratch block flags that the graph owner retains until release.
     """
     from vllm_ascend.ops.triton.activation.vq2a8_gs32 import finish_full_ffn as launch
 
     tensors = {
         "output": output,
-        "middle_scales": middle_scales,
         "input_flags": input_flags,
         "route_flags": route_flags,
         "route_metadata": route_metadata,
@@ -125,13 +126,6 @@ def finish_full_ffn(output, middle_scales, input_flags, route_flags, route_metad
     if output.dtype != torch.bfloat16 or output.ndim != 2 or min(output.shape) < 1:
         raise ValueError("GS32 full FFN validity requires positive BF16 output [R,D].")
     rows = output.shape[0]
-    if (
-        middle_scales.dtype != torch.uint8
-        or middle_scales.ndim != 2
-        or middle_scales.shape[0] != rows
-        or middle_scales.shape[1] < 1
-    ):
-        raise ValueError("GS32 full FFN middle_scales must be uint8 [R,S], S>0.")
     for name, shape in (("input_flags", (rows,)), ("route_flags", (1,))):
         if tensors[name].dtype != torch.int32 or tensors[name].shape != shape:
             raise ValueError(f"GS32 full FFN {name} must be int32 {shape}.")
@@ -150,4 +144,4 @@ def finish_full_ffn(output, middle_scales, input_flags, route_flags, route_metad
         if any(name != writable and start < other_end and other_start < end for name, other_start, other_end in ranges):
             raise ValueError("GS32 full FFN output/validity must not overlap other tensors.")
     with torch.npu.device(output.device):
-        return launch(output, middle_scales, input_flags, route_flags, route_metadata, validity)
+        return launch(output, input_flags, route_flags, route_metadata, validity)

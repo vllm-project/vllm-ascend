@@ -325,7 +325,7 @@ def test_gs32_comm_setup_keeps_shape_owned_v030_cache(gs32):
         "_MoECommMethods": {},
         "gs32_ep_uses_allgather": lambda _: gs32,
         "gs32_mc2_enabled": lambda _: False,
-        "get_current_vllm_config": lambda: object(),
+        "get_current_vllm_config": lambda: NS(additional_config={}),
         **constructors,
     }
     source = "vllm_ascend/ops/fused_moe/moe_comm_method.py"

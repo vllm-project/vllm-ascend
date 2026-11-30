@@ -90,6 +90,10 @@ def test_identity_register_arithmetic_matches_independent_generic_routes(group_t
     )
     assert bool(actual["valid"]) == bool(valid)
     assert actual["safe_counts"][: len(experts)].tolist() == expected_counts
+    launch_counts = expected_counts.copy()
+    launch_counts[-1] += capacity - sum(expected_counts)
+    assert actual["launch_counts"][: len(experts)].tolist() == launch_counts
+    assert sum(launch_counts) == capacity
     if valid:
         live_rows = sum(expected_counts)
         assert gather == inverse == [*range(live_rows), *([-1] * (capacity - live_rows))]
@@ -504,6 +508,7 @@ def test_complete_metadata_writes_counts_summary_and_recovers(group_type):
     tensors = {
         "group_ptr": torch.empty(experts, dtype=torch.int32),
         "counts_ptr": torch.full((experts,), 99, dtype=torch.int64),
+        "launch_counts_ptr": torch.full((experts,), 99, dtype=torch.int64),
         "restore_metadata_ptr": torch.full((2,), 99, dtype=torch.int64),
         "flags_ptr": torch.full((1,), 99, dtype=torch.int32),
     }
@@ -526,10 +531,14 @@ def test_complete_metadata_writes_counts_summary_and_recovers(group_type):
             source_path=source,
         )
         assert tensors["counts_ptr"].tolist() == (counts if valid else [0] * experts)
+        launch = counts.copy() if valid else [0] * experts
+        launch[-1] += capacity - sum(launch)
+        assert tensors["launch_counts_ptr"].tolist() == launch
+        assert tensors["launch_counts_ptr"].data_ptr() != tensors["counts_ptr"].data_ptr()
         assert tensors["restore_metadata_ptr"].tolist() == ([sum(counts), 1] if valid else [0, 0])
         assert tensors["flags_ptr"].tolist() == [int(valid)]
         assert all(name == "group_ptr" for kind, name, _ in accesses if kind == "load")
-        for name in ("counts_ptr", "restore_metadata_ptr", "flags_ptr"):
+        for name in ("counts_ptr", "launch_counts_ptr", "restore_metadata_ptr", "flags_ptr"):
             assert bool((writes[name] == 1).all())
 
 

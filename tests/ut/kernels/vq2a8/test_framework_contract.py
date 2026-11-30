@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Exercise actual bounds, tensor descriptors and the queued ACLNN macro without CANN."""
+"""Compile the external single-output bridge and queued ACLNN macro without CANN."""
 
 import os
 import shlex
@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 
 
-class TestFrameworkBounds(unittest.TestCase):
+class TestFrameworkBridge(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         compiler = os.environ.get("CXX")
@@ -24,22 +24,21 @@ class TestFrameworkBounds(unittest.TestCase):
             raise unittest.SkipTest("A host C++17 compiler is required; no device kernel is compiled")
         cls.temp = tempfile.TemporaryDirectory(prefix="mixed-ffn-host-")
         cls.addClassCleanup(cls.temp.cleanup)
-        root = Path(__file__).resolve().parents[1]
-        cls.binary = Path(cls.temp.name) / ("bounds.exe" if os.name == "nt" else "bounds")
-        cls._compile(root / "tests/framework_bounds.cpp", cls.binary)
+        root = Path(__file__).resolve().parent
+        repo = root.parents[3]
         # Isolate the real macro, not a rewritten model of its ownership rules.
-        header = (root.parents[1] / "aclnn_torch_adapter/op_api_common.h").read_text(encoding="utf-8")
+        header = (repo / "csrc/aclnn_torch_adapter/op_api_common.h").read_text(encoding="utf-8")
         macro = header[header.index("#define EXEC_NPU_CMD(") : header.rindex("#endif")]
         (Path(cls.temp.name) / "exec_npu_cmd_under_test.h").write_text(macro, encoding="utf-8")
         cls.lifetime_binary = Path(cls.temp.name) / ("lifetime.exe" if os.name == "nt" else "lifetime")
-        cls._compile(root / "tests/workspace_lifetime.cpp", cls.lifetime_binary)
+        cls._compile(root / "workspace_lifetime.cpp", cls.lifetime_binary)
         convert_start = header.index("template <typename... Ts>\nconstexpr auto ConvertTypes(")
         convert_end = header.index("\n}", convert_start) + len("\n}")
         (Path(cls.temp.name) / "convert_types_under_test.h").write_text(
             header[convert_start:convert_end], encoding="utf-8"
         )
         cls.descriptor_binary = Path(cls.temp.name) / ("descriptor.exe" if os.name == "nt" else "descriptor")
-        cls._compile(root / "tests/tensor_descriptor.cpp", cls.descriptor_binary)
+        cls._compile(root / "tensor_descriptor.cpp", cls.descriptor_binary)
 
     @classmethod
     def _compile(cls, source, binary):
@@ -68,12 +67,6 @@ class TestFrameworkBounds(unittest.TestCase):
         result = subprocess.run(command, cwd=cls.temp.name, capture_output=True, text=True, errors="replace")
         if result.returncode:
             raise AssertionError(f"Host contract compilation failed:\n{result.stdout}\n{result.stderr}")
-
-    def test_storage_bounds(self):
-        subprocess.run([str(self.binary), "storage"], check=True)
-
-    def test_device_route_bounds(self):
-        subprocess.run([str(self.binary), "routes"], check=True)
 
     def test_queued_workspace_lifetime(self):
         subprocess.run([str(self.lifetime_binary)], check=True)

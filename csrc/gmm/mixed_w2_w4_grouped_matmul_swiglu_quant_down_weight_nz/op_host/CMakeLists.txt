@@ -8,9 +8,9 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-add_op_to_compiled_list()
-
 if(BUILD_OPEN_PROJECT)
+    set(mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz_depends gmm/common CACHE INTERNAL
+        "Dependencies for mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz")
     target_sources(op_host_aclnnExc PRIVATE
         mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz_def.cpp)
 

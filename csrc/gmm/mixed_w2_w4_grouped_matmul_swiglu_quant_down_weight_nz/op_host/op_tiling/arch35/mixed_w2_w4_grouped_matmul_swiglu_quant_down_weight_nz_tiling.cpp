@@ -17,7 +17,7 @@
 
 #include "log/log.h"
 #include "err/ops_err.h"
-#include "tiling_base/tiling_base.h"
+#include "op_host/tiling_base.h"
 #include "platform/platform_infos_def.h"
 #include "register/op_def_registry.h"
 #include "register/op_impl_registry.h"
@@ -63,7 +63,6 @@ constexpr size_t DOWN_WEIGHT_INDEX = 4;
 constexpr size_t DOWN_NORM_SCALE_INDEX = 6;
 constexpr size_t GROUP_LIST_INDEX = 8;
 constexpr size_t SWIGLU_VARIANT_ATTR_INDEX = 0;
-constexpr uint32_t BLOCK_DIM = 32;
 constexpr uint32_t BATCH_MODE_SCHEDULE = 1;
 
 uint64_t AlignUp(uint64_t value, uint64_t alignment)
@@ -141,8 +140,8 @@ ge::graphStatus TilingMixedW2W4GroupedMatmulSwigluQuantDownWeightNz(gert::Tiling
     const int64_t dValue = downScaleShape.GetDim(1);
     const int64_t gateWeightBytesValue = gateWeightShape.GetDim(0);
     const int64_t downWeightBytesValue = downWeightShape.GetDim(0);
-    OP_CHECK_IF(mValue < 0 || kValue <= 0 || expertCountValue <= 0 || nValue <= 0 || dValue <= 0,
-                OP_LOGE(context->GetNodeName(), "tiling requires nonnegative M and positive K, E, N and D"),
+    OP_CHECK_IF(mValue <= 0 || kValue <= 0 || expertCountValue <= 0 || nValue <= 0 || dValue <= 0,
+                OP_LOGE(context->GetNodeName(), "tiling requires positive M, K, E, N and D"),
                 return ge::GRAPH_FAILED);
     OP_CHECK_IF(kValue % 64 != 0 || nValue % 128 != 0 || dValue % 32 != 0 ||
                     gateWeightBytesValue <= 0 || downWeightBytesValue <= 0,
@@ -175,9 +174,10 @@ ge::graphStatus TilingMixedW2W4GroupedMatmulSwigluQuantDownWeightNz(gert::Tiling
         const uint64_t quantizedHiddenBytes = CheckedMultiply(m, hidden);
         const uint64_t hiddenScaleBytes = quantizedHiddenBytes / 32;
         const uint64_t quantizedHiddenOffset = 0;
-        // Intermediate scales are a public output, not hidden workspace.
-        const uint64_t hiddenScaleOffset = 0;
-        const uint64_t userWorkspaceBytes = AlignUp(quantizedHiddenBytes, WORKSPACE_ALIGNMENT);
+        const uint64_t hiddenScaleOffset = AlignUp(quantizedHiddenBytes, WORKSPACE_ALIGNMENT);
+        OP_CHECK_IF(hiddenScaleBytes > std::numeric_limits<uint64_t>::max() - hiddenScaleOffset,
+                    OP_LOGE(context->GetNodeName(), "workspace size overflow"), return ge::GRAPH_FAILED);
+        const uint64_t userWorkspaceBytes = AlignUp(hiddenScaleOffset + hiddenScaleBytes, WORKSPACE_ALIGNMENT);
 
         MixedW2W4GroupedMatmulSwigluQuantDownWeightNz::TilingData tilingData {};
         tilingData.header = TilingDataHeader {
@@ -230,7 +230,13 @@ ge::graphStatus TilingMixedW2W4GroupedMatmulSwigluQuantDownWeightNz(gert::Tiling
         OP_CHECK_IF(userWorkspaceBytes > std::numeric_limits<size_t>::max() - SYSTEM_WORKSPACE_BYTES,
                     OP_LOGE(context->GetNodeName(), "workspace size exceeds size_t"), return ge::GRAPH_FAILED);
         workspaceSizes[0] = static_cast<size_t>(SYSTEM_WORKSPACE_BYTES + userWorkspaceBytes);
-        context->SetBlockDim(BLOCK_DIM);
+        const auto* compiledInfo = context->GetCompileInfo<MixedW2W4CompileInfo>();
+        OP_CHECK_NULL_WITH_CONTEXT(context, compiledInfo);
+        // 每个逻辑 Block 需要 1 个 AIC 与 2 个 AIV；用可用资源决定实际启动核数。
+        const uint64_t blockDim = std::min<uint64_t>(compiledInfo->aicNum_, compiledInfo->aivNum_ / 2);
+        OP_CHECK_IF(blockDim == 0, OP_LOGE(context->GetNodeName(), "device core count is zero"),
+                    return ge::GRAPH_FAILED);
+        context->SetBlockDim(static_cast<uint32_t>(blockDim));
         context->SetScheduleMode(BATCH_MODE_SCHEDULE);
         return ge::GRAPH_SUCCESS;
     } catch (const std::exception& error) {

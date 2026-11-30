@@ -49,7 +49,7 @@ P0 直接关闭 APC，不再用独立 `cache_salt` 模拟零命中。P90 每轮�
 在已准备好运行及构建依赖、匹配当前硬件的 CANN、Torch/TorchNPU、vLLM 环境中，从仓库根目录构建：
 
 ```bash
-python -m pip install -e . --no-build-isolation --no-deps -v
+COMPILE_CUSTOM_KERNELS=1 python -m pip install -e . --no-build-isolation --no-deps -v
 ```
 
 完整 FFN 通过 `_C_ascend` 扩展调用自定义 ACLNN 包，无需指定 GS32 `.o/.so` 路径。

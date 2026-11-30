@@ -40,7 +40,7 @@ def select_tests(repo, suite):
             if "vq2a8" in path.name or path.name.startswith(("test_evalscope_", "test_convert_vq2_"))
         )
     elif suite == "kernel-host":
-        paths = (repo / "csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/tests").glob("test_*.py")
+        paths = (repo / "tests/ut/kernels/vq2a8").glob("test_*.py")
     else:
         raise ValueError(f"Unknown CPU suite: {suite}")
     tests = sorted(paths)

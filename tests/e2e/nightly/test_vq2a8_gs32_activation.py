@@ -221,7 +221,7 @@ def test_identity_activation_graph_masks_nan_padding_and_recovers(activation_run
 
 
 @pytest.mark.parametrize("capacity,width", [(7, 64), (129, 4096)])
-def test_quantized_prepare_graph_leaves_padding_unwritten_and_recovers(activation_runtime, capacity, width):
+def test_quantized_prepare_graph_writes_safe_dummy_rows_and_recovers(activation_runtime, capacity, width):
     """Check graph recovery and measure preparation with empty, sparse and full rows."""
     from vllm_ascend.ops.triton.activation.vq2a8_gs32 import _prepare_routed_quantized_kernel
 
@@ -281,8 +281,8 @@ def test_quantized_prepare_graph_leaves_padding_unwritten_and_recovers(activatio
         torch.npu.synchronize()
         valid_route = meta_valid == route_valid == 1 and 0 <= live <= capacity
         selected = bounded if valid_route else 0
-        expected_data = torch.full_like(host_data, 127)
-        expected_scales = torch.full_like(host_scales, 255)
+        expected_data = torch.zeros_like(host_data)
+        expected_scales = torch.full_like(host_scales, 127)
         expected_data[:selected] = torch.where((host_data[:selected] & 127) != 127, host_data[:selected], 0)
         expected_scales[:selected] = torch.where(host_scales[:selected] != 255, host_scales[:selected], 127)
         expected_flags = torch.full((capacity,), int(valid_route), dtype=torch.int32)
@@ -314,12 +314,11 @@ def test_quantized_prepare_graph_leaves_padding_unwritten_and_recovers(activatio
 def test_finish_full_ffn_graph_checks_all_states_and_recovers(activation_runtime, capacity, width):
     runtime, torch = activation_runtime, activation_runtime.torch
     output = torch.ones(capacity, width, dtype=torch.bfloat16, device=runtime.device)
-    middle_scales = torch.full((capacity, 2), 127, dtype=torch.uint8, device=runtime.device)
     input_flags = torch.ones(capacity, dtype=torch.int32, device=runtime.device)
     route_flags = torch.ones(1, dtype=torch.int32, device=runtime.device)
     metadata = torch.tensor([capacity - 1, 1], dtype=torch.int64, device=runtime.device)
     validity = torch.zeros((), dtype=torch.bool, device=runtime.device)
-    inputs = (output, middle_scales, input_flags, route_flags, metadata, validity)
+    inputs = (output, input_flags, route_flags, metadata, validity)
     for _ in range(2):
         runtime.finish(*inputs)
     torch.npu.synchronize()
@@ -331,8 +330,6 @@ def test_finish_full_ffn_graph_checks_all_states_and_recovers(activation_runtime
         "none",
         "live_nan",
         "live_inf",
-        "scale255",
-        "padding_scale255",
         "input",
         "padding_input",
         "route",
@@ -348,14 +345,11 @@ def test_finish_full_ffn_graph_checks_all_states_and_recovers(activation_runtime
             live = capacity - 1
             output.fill_(2)
             output[-1].fill_(float("nan"))
-            middle_scales.fill_(127)
             input_flags.fill_(1)
             route_flags.fill_(1)
             validity.fill_(True)
             if case in ("live_nan", "live_inf"):
                 output[0, 0] = float("nan" if case == "live_nan" else "inf")
-            if case in ("scale255", "padding_scale255"):
-                middle_scales[-1 if case == "padding_scale255" else 0, 0] = 255
             if case in ("input", "padding_input"):
                 input_flags[-1 if case == "padding_input" else 0] = 0
             if case == "route":
@@ -370,7 +364,7 @@ def test_finish_full_ffn_graph_checks_all_states_and_recovers(activation_runtime
             metadata.copy_(torch.tensor([live, 0 if case == "metadata" else 1], dtype=torch.int64))
             graph.replay()
             torch.npu.synchronize()
-            assert bool(validity.cpu()) == (case in ("none", "empty", "padding_scale255"))
+            assert bool(validity.cpu()) == (case in ("none", "empty"))
             result = output.cpu()
             assert bool(torch.isfinite(result).all())
             if case in ("route", "metadata", "negative_live", "oversized_live", "empty"):

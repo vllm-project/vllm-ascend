@@ -95,8 +95,8 @@ InputCase LoadCase(const fs::path& directory)
         data.files.emplace(name, ReadFile(directory / name));
     }
     data.e = DivideExact(data.Data("input_group_list.bin").size(), sizeof(int64_t), "groupList");
-    if (data.e > 256) {
-        throw std::runtime_error("expert count must be 1..256");
+    if (data.e < 1) {
+        throw std::runtime_error("expert count must be >= 1");
     }
     for (size_t i = 0; i < data.e; ++i) {
         const int64_t count = ReadElement<int64_t>(data.Data("input_group_list.bin"), i);
@@ -281,16 +281,11 @@ void RunDevice(const InputCase& data, int32_t deviceId, const fs::path& outputDi
     aclTensor* output = resources.Tensor(nullptr, {static_cast<int64_t>(data.m), static_cast<int64_t>(data.d)},
                                          ACL_BF16, outputBytes, "output");
     void* outputDevice = resources.LastTensorData();
-    const uint64_t scaleBytes = Product({data.m, data.n / 64});
-    aclTensor* intermediateScale = resources.Tensor(
-        nullptr, {static_cast<int64_t>(data.m), static_cast<int64_t>(data.n / 64)},
-        ACL_UINT8, scaleBytes, "intermediate_scale");
-    void* scaleDevice = resources.LastTensorData();
     uint64_t workspaceSize = 0;
     aclOpExecutor* executor = nullptr;
     CheckStatus(aclnnMixedW2W4GroupedMatmulSwigluQuantDownWeightNzGetWorkspaceSize(
                     x, gateWeight, gateAux, gateScale, downWeight, downAux, downScale, xScale, groupList,
-                    gateW4, downW4, variant, output, intermediateScale, &workspaceSize, &executor), "GetWorkspaceSize");
+                    gateW4, downW4, variant, output, &workspaceSize, &executor), "GetWorkspaceSize");
     if (!executor) { throw std::runtime_error("GetWorkspaceSize returned a null executor"); }
     std::cout << "workspaceSize=" << workspaceSize << "; launch once\n" << std::flush;
     // Default nonrepeatable executor: stage 2 consumes it. No explicit destroy or reuse.
@@ -298,12 +293,6 @@ void RunDevice(const InputCase& data, int32_t deviceId, const fs::path& outputDi
                     resources.Workspace(workspaceSize), workspaceSize, executor, resources.Stream()), "execute");
     executor = nullptr;
     CheckStatus(aclrtSynchronizeStream(resources.Stream()), "synchronize");
-    Bytes hostScale(static_cast<size_t>(scaleBytes));
-    CheckStatus(aclrtMemcpy(hostScale.data(), scaleBytes, scaleDevice, scaleBytes, ACL_MEMCPY_DEVICE_TO_HOST),
-                "D2H intermediate scale");
-    if (std::find(hostScale.begin(), hostScale.end(), static_cast<uint8_t>(255)) != hostScale.end()) {
-        throw std::runtime_error("nonfinite Gate/Up/SwiGLU intermediate detected");
-    }
     Bytes hostOutput(static_cast<size_t>(outputBytes));
     CheckStatus(aclrtMemcpy(hostOutput.data(), outputBytes, outputDevice, outputBytes, ACL_MEMCPY_DEVICE_TO_HOST), "D2H output");
     std::ofstream file(outputFile, std::ios::binary | std::ios::trunc);

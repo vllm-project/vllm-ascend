@@ -10,7 +10,7 @@ import torch
 from vllm_ascend.quantization.vq2a8_gs32_runtime import OPERATOR_NAME, OPERATOR_SCHEMA, verify_registered_operator
 
 
-@pytest.mark.parametrize("fault", [None, "missing", "old_single_output", "missing_device", "missing_meta"])
+@pytest.mark.parametrize("fault", [None, "missing", "old_dual_output", "missing_device", "missing_meta"])
 def test_grouped_operator_requires_the_complete_schema_and_dispatch(fault):
     calls = []
 
@@ -19,8 +19,8 @@ def test_grouped_operator_requires_the_complete_schema_and_dispatch(fault):
         if fault == "missing":
             raise RuntimeError("operator missing")
         value = OPERATOR_SCHEMA
-        if fault == "old_single_output":
-            value = value.replace("(Tensor output, Tensor intermediate_scale)", "Tensor")
+        if fault == "old_dual_output":
+            value = value.rsplit(" -> ", 1)[0] + " -> (Tensor output, Tensor intermediate_scale)"
         return SimpleNamespace(schema=lambda: value)
 
     def dispatch(name, key):
@@ -58,7 +58,7 @@ def test_framework_adapter_reinterprets_bytes_and_preserves_grouped_tensor_ident
         "down_w4": torch.tensor([3], dtype=torch.uint32),
         "swiglu_variant": 1,
     }
-    output, middle_scales = object(), object()
+    output = object()
 
     def operator(*args):
         x, gate_weight, gate_aux, gate_norm, down_weight, down_aux, down_norm, x_scale, routed, gate, down, variant = (
@@ -76,9 +76,8 @@ def test_framework_adapter_reinterprets_bytes_and_preserves_grouped_tensor_ident
         assert gate_norm.data_ptr() == fields["gate_row_scale"].data_ptr()
         assert down_norm.data_ptr() == fields["down_row_scale"].data_ptr()
         assert routed is counts and gate is bank["gate_w4"] and down is bank["down_w4"] and variant == 1
-        return output, middle_scales
+        return output
 
     adapter = object.__new__(_GroupedFullFFNOps)
     adapter.operator = operator
-    actual, actual_scales = adapter.full_ffn(data, scales, counts, bank)
-    assert actual is output and actual_scales is middle_scales
+    assert adapter.full_ffn(data, scales, counts, bank) is output

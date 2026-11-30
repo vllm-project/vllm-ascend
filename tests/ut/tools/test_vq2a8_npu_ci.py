@@ -491,6 +491,8 @@ def test_only_one_tp4_full_ffn_batch_test_is_collected(driver):
         ("--devices", "-1,5"),
         ("--timeout", "0"),
         ("--timeout", "nan"),
+        ("--expect-aic-cores", "0"),
+        ("--expect-aic-cores", "-28"),
         ("--model-runners", "v2", "v2"),
         ("--allow-missing-checkpoint-pairs", "unknown_pair"),
         ("--allow-missing-checkpoint-pairs", "vq2_to_vq2", "vq2_to_vq2"),
@@ -501,6 +503,44 @@ def test_invalid_configuration_is_rejected_before_output_creation(assets, argume
     result = run_cli(assets, *arguments, "--dry-run")
     assert result.returncode != 0
     assert not assets.results.exists()
+
+
+@pytest.mark.parametrize("cores", [28, 32])
+def test_expected_aic_cores_is_preserved_in_probe(assets, driver, monkeypatch, cores):
+    monkeypatch.setattr(driver.sys, "platform", "linux")
+    args = driver.parse_args([*assets.argv, "--expect-aic-cores", str(cores)])
+    assert args.expect_aic_cores == cores
+    calls = []
+
+    def probe(command, environment, log, timeout):
+        code = command[command.index("-c") + 1]
+        calls.append(code)
+        assert f"collect_device_topology(torch, {cores})" in code
+        compile(code, "npu_environment_probe", "exec")
+        Path(command[-1]).write_text("{}", encoding="utf-8")
+        return 0
+
+    monkeypatch.setattr(driver, "execute", probe)
+    assets.results.mkdir()
+    driver.preflight(args, assets.results)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("allowed", [False, True])
+def test_dummy_padding_checkpoint_gap_requires_exact_explicit_pair(driver, allowed):
+    pair = "vq2_to_mxfp4"
+    skipped = {
+        "classname": "tests.e2e.nightly.test_vq2a8_gs32_full_ffn",
+        "name": f"test_gs32_full_ffn_dummy_padding_preserves_live_rows_across_tiling_boundaries[{pair}]",
+        "reason": "No real ('vq2', 'mxfp4') expert in this checkpoint; dummy-padding precision was not tested.",
+        "type": "pytest.skip",
+    }
+    stage = {"name": "full_ffn", "skipped_tests": [skipped]}
+    pairs = [pair] if allowed else []
+    assert bool(driver.checkpoint_coverage_gaps(stage, pairs)) is allowed
+    for field, value in (("reason", "no NPU available"), ("type", "pytest.xfail"), ("name", "test_unrelated")):
+        stage["skipped_tests"] = [{**skipped, field: value}]
+        assert not driver.checkpoint_coverage_gaps(stage, [pair])
 
 
 @pytest.fixture
@@ -927,6 +967,10 @@ def test_preflight_executes_shared_native_validation_before_any_weight_stage(
         saved = json.loads(evidence.read_text(encoding="utf-8"))
         assert saved["artifacts"] == artifact_identity(assets)
         assert saved["operator"] == operator_identity()
+        assert saved["upstream_sources"]["operator_files"] == 104
+        assert saved["upstream_sources"]["total_files"] == 105
+        assert not saved["upstream_sources"]["errors"]
+        assert saved["upstream_sources"]["scope"] == "source provenance only; not compilation or NPU execution proof"
         assert "no weights loaded" in saved["scope"]
         assert report["preflight"] == {
             "file": str(evidence),
@@ -934,6 +978,14 @@ def test_preflight_executes_shared_native_validation_before_any_weight_stage(
         }
         assert "artifacts" in capsys.readouterr().out
     assert calls == ["operator"]
+
+
+def test_preflight_rejects_modified_upstream_sources_before_loading_npu(assets, driver, monkeypatch):
+    monkeypatch.setattr(driver.sys, "platform", "linux")
+    monkeypatch.setattr(driver, "verify_sources", lambda repo: {"errors": ["Upstream SHA256 mismatch: fixture"]})
+    monkeypatch.setattr(driver, "execute", lambda *args: pytest.fail("Modified sources must fail before NPU probe"))
+    with pytest.raises(ValueError, match="upstream source verification failed"):
+        driver.preflight(driver.parse_args(assets.argv), assets.results)
 
 
 @pytest.fixture

@@ -33,27 +33,26 @@ class FullRouter(CpuRouter):
 class FullNative(CpuNative):
     def __init__(self):
         super().__init__()
-        self.invalid_scale = False
+        self.nonfinite_output = False
         self.outputs = []
 
     def full_ffn(self, data, scales, counts, bank):
         routes = counts.as_subclass(torch.Tensor).tolist()
         self.route_calls.append(routes)
         output = torch.empty((data.shape[0], 64), dtype=torch.bfloat16)
-        middle_scales = torch.empty((data.shape[0], 2), dtype=torch.uint8)
+        assert all(count >= 0 for count in routes) and sum(routes) == data.shape[0]
         # An intentionally simple output labels each active physical expert.
         # This tests routing/order/padding independently of kernel arithmetic.
         output.zero_()
-        middle_scales.fill_(127)
         start = 0
         for slot, count in enumerate(routes):
             output[start : start + count].fill_(slot + 1)
             start += count
-        if self.invalid_scale:
-            middle_scales[0, 0] = 255
+        if self.nonfinite_output:
+            output[0, 0] = float("nan")
         self.launches += 1
         self.outputs.append(output)
-        return output, middle_scales
+        return output
 
 
 def make_bank(monkeypatch, execution="full_graph", experts=(0, 1, 2), capacity=384):
@@ -116,6 +115,9 @@ def test_full_ffn_uses_one_quantization_and_grouped_submission_for_changing_rout
         assert not result[sum(counts) :].count_nonzero()
         assert event is None and bank.validity_buffer
         assert result is native.outputs[-1]
+        launch_counts = list(counts)
+        launch_counts[-1] += result.shape[0] - sum(counts)
+        assert native.route_calls[-1] == launch_counts
     assert activation.calls == native.launches == bank.full_ffn_submissions == 4
     assert not bank.capture_owners
 
@@ -152,8 +154,10 @@ def test_full_ffn_capture_retains_metadata_and_rejects_over_capacity(monkeypatch
     bank.apply(torch.ones(8, 64, dtype=torch.bfloat16), torch.tensor([2, 3, 3]), 1, 10.0)
     assert bank.full_ffn_graph_captures == 1
     # Counts, route flags and summary are returned buffers, not hidden scratch.
-    counts, flags, summary = bank.capture_owners[0][3:6]
+    counts, launch_counts, flags, summary = bank.capture_owners[0][3:7]
     assert counts.tolist() == [2, 3, 3]
+    assert launch_counts.tolist() == [2, 3, 3]
+    assert launch_counts.data_ptr() != counts.data_ptr()
     assert flags.tolist() == [1] and summary.tolist() == [8, 1]
     with pytest.raises(RuntimeError, match="at most 8"):
         bank.apply(torch.ones(9, 64, dtype=torch.bfloat16), torch.tensor([3, 3, 3]), 1, 10.0)
@@ -163,7 +167,7 @@ def test_full_ffn_capture_retains_metadata_and_rejects_over_capacity(monkeypatch
 @pytest.mark.parametrize("fault", ["nonfinite", "invalid_count", "changed_limit"])
 def test_full_ffn_does_not_hide_invalid_input_or_switch_to_staged(monkeypatch, fault):
     bank, native, _ = make_bank(monkeypatch, "fused")
-    native.invalid_scale = fault == "nonfinite"
+    native.nonfinite_output = fault == "nonfinite"
     groups = torch.tensor([-1, 1, 1] if fault == "invalid_count" else [1, 1, 1])
     with pytest.raises(ValueError, match="validity|loaded bank"):
         bank.apply(torch.ones(3, 64, dtype=torch.bfloat16), groups, 1, 9.0 if fault == "changed_limit" else 10.0)

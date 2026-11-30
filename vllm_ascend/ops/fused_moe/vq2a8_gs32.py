@@ -6,7 +6,7 @@ import torch
 
 from vllm_ascend.quantization.methods.w2a8.vq2a8_gs32_contract import gs32_graph_enabled
 
-MAX_GROUPED_EXPERTS = 256  # Imported mixed kernel host validation limit.
+MAX_GROUPED_EXPERTS = 256  # Framework routing validation limit.
 DEFAULT_GRAPH_ROW_CAPACITY = 8  # One decode query with top-k up to eight.
 
 
@@ -176,7 +176,7 @@ class GS32ExpertWeights:
             return result
         # Initialization guarantees that every local expert occupies its own
         # count position, so dynamic metadata needs no mapping or gather.
-        counts, route_flags, route_metadata = self.device_router.prepare_identity_metadata(
+        logical_counts, launch_counts, route_flags, route_metadata = self.device_router.prepare_identity_metadata(
             hidden,
             group_list,
             group_type,
@@ -191,13 +191,15 @@ class GS32ExpertWeights:
             data, scales, flags = self.activation.prepare_quantized(
                 hidden, dynamic_scale, route_flags=route_flags, route_metadata=route_metadata
             )
-        output, middle_scales = self.ops.full_ffn(data, scales, counts, self.full_ffn_bank)
+        # Upstream requires every physical row to belong to an expert. The
+        # independent launch counts assign sanitized padding to the last one;
+        # logical metadata still controls which outputs belong to this route.
+        output = self.ops.full_ffn(data, scales, launch_counts, self.full_ffn_bank)
         self.full_ffn_submissions += 1
-        # Preserve finite-output sanitization and all preparation/scale checks
-        # while writing the stable per-layer status directly on device.
+        # Check observable inputs, routes and final outputs. The upstream
+        # single-output ABI does not expose intermediate quantization validity.
         block_flags = self.activation.finish_full_ffn(
             output,
-            middle_scales,
             flags,
             route_flags,
             route_metadata,
@@ -209,13 +211,13 @@ class GS32ExpertWeights:
             self.capture_owners.append(
                 (
                     *retained,
-                    counts,
+                    logical_counts,
+                    launch_counts,
                     route_flags,
                     route_metadata,
                     data,
                     scales,
                     flags,
-                    middle_scales,
                     output,
                     block_flags,
                     self.validity_buffer,

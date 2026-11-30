@@ -1,0 +1,3 @@
+# Keep imported operator sources byte-identical to the pinned upstream Git blobs.
+/csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/** -text
+/csrc/gmm/common/op_api/gmm_tensor_storage_check.h -text

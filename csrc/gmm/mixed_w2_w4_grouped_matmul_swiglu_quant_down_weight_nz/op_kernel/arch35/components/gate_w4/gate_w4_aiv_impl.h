@@ -416,6 +416,10 @@ public:
         uint64_t row_begin = 0;
         uint64_t b_offset = 0;
         PendingPost pending_post {};
+        // 动态核数：AIC 与 AIV 使用同一组 M/N 映射，block_num 为逻辑 Block 数。
+        const uint64_t block_num = static_cast<uint64_t>(AscendC::GetBlockNum());
+        // 跨 expert 轮转游标：决定本 expert 内本核的第一个任务编号。
+        uint64_t task_base_mod = 0;
 
         // AIC/AIV 同步跳过空组，event 保护跨组复用的共享 L1B。
         for (uint64_t group_id = 0; group_id < G; ++group_id) {
@@ -435,8 +439,10 @@ public:
             uint64_t cnt_k = 0;
             if (n_only_mode != 0) {
                 const uint64_t nb = MixedW2W4NTileCount(N, narrow_nbs);
+                const uint64_t first_task = (static_cast<uint64_t>(coreid) + block_num - task_base_mod) % block_num;
+                task_base_mod = (task_base_mod + nb % block_num) % block_num;
                 const uint64_t m_tile_count = MixedW2W4NOnlyTileCount(group_m);
-                for (uint64_t ni = static_cast<uint64_t>(coreid); ni < nb; ni += kMixedW2W4NarrowNCoreCount) {
+                for (uint64_t ni = first_task; ni < nb; ni += block_num) {
                     const MixedW2W4NTileDesc n_tile = MixedW2W4GetNTile(N, narrow_nbs, ni);
                     for (uint64_t mi = 0; mi < m_tile_count; ++mi) {
                         ProcessFusedTile(
@@ -447,8 +453,10 @@ public:
                 }
             } else if (!wide_group) {
                 const uint64_t nb = MixedW2W4NTileCount(N, narrow_nbs);
+                const uint64_t first_task = (static_cast<uint64_t>(coreid) + block_num - task_base_mod) % block_num;
+                task_base_mod = (task_base_mod + nb % block_num) % block_num;
                 const uint64_t m_tile_count = MixedW2W4NarrowTileCount(group_m);
-                for (uint64_t ni = static_cast<uint64_t>(coreid); ni < nb; ni += kMixedW2W4NarrowNCoreCount) {
+                for (uint64_t ni = first_task; ni < nb; ni += block_num) {
                     const MixedW2W4NTileDesc n_tile = MixedW2W4GetNTile(N, narrow_nbs, ni);
                     for (uint64_t mi = 0; mi < m_tile_count; ++mi) {
                         ProcessFusedTile(
@@ -458,16 +466,18 @@ public:
                     }
                 }
             } else {
-                const uint64_t m_lane = static_cast<uint64_t>(coreid) / kMixedW2W4WideNCoreCount;
-                const uint64_t n_lane = static_cast<uint64_t>(coreid) % kMixedW2W4WideNCoreCount;
-                const uint64_t first_local_m = MixedW2W4SplitNearHalf16(group_m);
-                const uint64_t local_m = m_lane == 0 ? first_local_m : group_m - first_local_m;
-                const uint64_t local_begin = m_lane == 0 ? 0 : first_local_m;
                 const uint64_t nb = MixedW2W4NTileCount(N, wide_nbs);
-                const uint64_t m_tile_count = MixedW2W4WideTileCount(local_m, wide_m_limit);
-                for (uint64_t ni = n_lane; ni < nb; ni += kMixedW2W4WideNCoreCount) {
-                    const MixedW2W4NTileDesc n_tile = MixedW2W4GetNTile(N, wide_nbs, ni);
+                const uint64_t first_task = (static_cast<uint64_t>(coreid) + block_num - task_base_mod) % block_num;
+                task_base_mod = (task_base_mod + (2 * nb) % block_num) % block_num;
+                for (uint64_t task = first_task; task < 2 * nb; task += block_num) {
+                    const uint64_t m_lane = task / nb;
+                    const uint64_t ni = task % nb;
+                    const uint64_t first_local_m = MixedW2W4SplitNearHalf16(group_m);
+                    const uint64_t local_m = m_lane == 0 ? first_local_m : group_m - first_local_m;
+                    const uint64_t local_begin = m_lane == 0 ? 0 : first_local_m;
+                    const uint64_t m_tile_count = MixedW2W4WideTileCount(local_m, wide_m_limit);
                     for (uint64_t mi = 0; mi < m_tile_count; ++mi) {
+                        const MixedW2W4NTileDesc n_tile = MixedW2W4GetNTile(N, wide_nbs, ni);
                         ProcessFusedTile(
                             group_b, n_tile,
                             MixedW2W4GetWideTile(local_m, mi, wide_m_limit),

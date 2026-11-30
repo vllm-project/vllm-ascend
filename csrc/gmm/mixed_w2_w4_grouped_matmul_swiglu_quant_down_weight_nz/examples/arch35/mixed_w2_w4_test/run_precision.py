@@ -8,40 +8,32 @@ import hashlib
 import json
 import math
 import os
+from pathlib import Path
 import re
 import shlex
 import subprocess
 import sys
 from datetime import datetime, timezone
-from pathlib import Path
 from uuid import uuid4
+
 
 ROOT = Path(__file__).resolve().parent
 SCRIPTS = ROOT / "scripts"
 INPUT_FILES = (
-    "input_x.bin",
-    "input_x_scale.bin",
-    "input_gate_up_weight.bin",
-    "input_gate_up_weight_aux.bin",
-    "input_gate_up_norm_scale.bin",
-    "input_down_weight.bin",
-    "input_down_weight_aux.bin",
-    "input_down_norm_scale.bin",
-    "input_group_list.bin",
-    "input_is_gate_up_weight_w4.bin",
-    "input_is_down_weight_w4.bin",
+    "input_x.bin", "input_x_scale.bin", "input_gate_up_weight.bin",
+    "input_gate_up_weight_aux.bin", "input_gate_up_norm_scale.bin",
+    "input_down_weight.bin", "input_down_weight_aux.bin", "input_down_norm_scale.bin",
+    "input_group_list.bin", "input_is_gate_up_weight_w4.bin", "input_is_down_weight_w4.bin",
 )
 GOLDEN_FILES = (
-    "golden_output.bin",
-    "golden_output_fp32.bin",
-    "golden_gate_up_bf16.bin",
-    "golden_hidden_fp8.bin",
-    "golden_hidden_scale.bin",
+    "golden_output.bin", "golden_output_fp32.bin", "golden_gate_up_bf16.bin",
+    "golden_hidden_fp8.bin", "golden_hidden_scale.bin",
 )
 
 
 def write_json(path, value):
-    path.write_text(json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
+    path.write_text(json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                    encoding="utf-8")
 
 
 def read_json(path):
@@ -75,8 +67,8 @@ def validate_case(case):
         if integer(case[key], key, 1) % multiple:
             raise ValueError(f"{case['name']}: {key} must be divisible by {multiple}")
     groups = case["group_list"]
-    if not isinstance(groups, list) or not 1 <= len(groups) <= 256:
-        raise ValueError("group_list requires 1..256 expert counts")
+    if not isinstance(groups, list) or len(groups) < 1:
+        raise ValueError("group_list requires at least 1 expert count")
     for value in groups:
         integer(value, "M_i")
     if not sum(groups):
@@ -115,20 +107,13 @@ def sha256(path):
 
 
 def case_files():
-    return (
-        [f"input/{name}" for name in INPUT_FILES]
-        + ["input/metadata.json"]
-        + [f"golden/{name}" for name in GOLDEN_FILES]
-    )
+    return ([f"input/{name}" for name in INPUT_FILES] + ["input/metadata.json"]
+            + [f"golden/{name}" for name in GOLDEN_FILES])
 
 
 def seal_case(case_dir, case, variant):
-    manifest = {
-        "schema_version": 1,
-        "case": case,
-        "swiglu_variant": variant,
-        "files": {name: sha256(case_dir / name) for name in case_files()},
-    }
+    manifest = {"schema_version": 1, "case": case, "swiglu_variant": variant,
+                "files": {name: sha256(case_dir / name) for name in case_files()}}
     write_json(case_dir / "case_manifest.json", manifest)
 
 
@@ -150,9 +135,8 @@ def command(cmd, cwd, log):
     with log.open("w", encoding="utf-8") as handle:
         handle.write(f"$ {shlex.join(str(arg) for arg in cmd)}\n")
         handle.flush()
-        process = subprocess.Popen(
-            cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace"
-        )
+        process = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, text=True, errors="replace")
         try:
             for line in process.stdout:
                 print(line, end="", flush=True)
@@ -172,28 +156,11 @@ def command(cmd, cwd, log):
 def generate(case_dir, case, variant):
     def csv(key):
         return ",".join(str(v) for v in case[key])
-
-    cmd = [
-        "/home/Anaconda3/envs/xxz/bin/python3",
-        "-u",
-        str(SCRIPTS / "gen_data.py"),
-        str(len(case["group_list"])),
-        str(case["k"]),
-        str(case["n"]),
-        str(case["d"]),
-        "--group-list",
-        csv("group_list"),
-        "--is-gate-up-weight-w4",
-        csv("gate_up_w4"),
-        "--is-down-weight-w4",
-        csv("down_w4"),
-        "--seed",
-        str(case.get("seed", 1234)),
-        "--x-mode",
-        case.get("x_mode", "normal"),
-        "--swiglu-variant",
-        str(variant),
-    ]
+    cmd = ["/home/Anaconda3/envs/xxz/bin/python3", "-u", str(SCRIPTS / "gen_data.py"), str(len(case["group_list"])),
+           str(case["k"]), str(case["n"]), str(case["d"]),
+           "--group-list", csv("group_list"), "--is-gate-up-weight-w4", csv("gate_up_w4"),
+           "--is-down-weight-w4", csv("down_w4"), "--seed", str(case.get("seed", 1234)),
+           "--x-mode", case.get("x_mode", "normal"), "--swiglu-variant", str(variant)]
     code = command(cmd, case_dir, case_dir / "generate.log")
     if code:
         return code
@@ -205,27 +172,14 @@ def generate(case_dir, case, variant):
 
 
 def verify(case_dir, precision, output_file, variant):
-    check_cmd = [
-        "/home/Anaconda3/envs/xxz/bin/python3",
-        "-u",
-        str(SCRIPTS / "verify_mixed_w2_w4.py"),
-        "--input-dir",
-        str(case_dir / "input"),
-        "--output-dir",
-        str(case_dir / "golden"),
-        "--output",
-        str(case_dir / "output" / output_file),
-        "--swiglu-variant",
-        str(variant),
-        "--rtol",
-        str(precision["rtol"]),
-        "--atol",
-        str(precision["atol"]),
-        "--required-match-rate",
-        str(precision["required_match_rate"]),
-        "--report",
-        str(case_dir / "precision_report.json"),
-    ]
+    check_cmd = ["/home/Anaconda3/envs/xxz/bin/python3", "-u", str(SCRIPTS / "verify_mixed_w2_w4.py"),
+                 "--input-dir", str(case_dir / "input"),
+                 "--output-dir", str(case_dir / "golden"),
+                 "--output", str(case_dir / "output" / output_file),
+                 "--swiglu-variant", str(variant), "--rtol", str(precision["rtol"]),
+                 "--atol", str(precision["atol"]),
+                 "--required-match-rate", str(precision["required_match_rate"]),
+                 "--report", str(case_dir / "precision_report.json")]
     # output-dir points to golden/ so the verifier also validates the BF16/FP32 golden pair.
     return command(check_cmd, case_dir, case_dir / "verify.log")
 
@@ -242,9 +196,8 @@ def parse_args():
     modes.add_argument("--verify-only", type=Path, metavar="RUN_DIR", help="verify an existing generated run")
     parser.add_argument("--run-dir", type=Path, help="new run directory; must not already exist")
     parser.add_argument("--harness", type=Path, help="default ../test_mixed_w2_w4_dynamic; build with build_harness.sh")
-    parser.add_argument(
-        "--swiglu-variant", type=int, choices=(0, 1, 2), help="override the variant for every selected case"
-    )
+    parser.add_argument("--swiglu-variant", type=int, choices=(0, 1, 2),
+                        help="override the variant for every selected case")
     parser.add_argument("--output-file", help="raw BF16 basename written by harness; default output.bin")
     parser.add_argument("--rtol", type=float)
     parser.add_argument("--atol", type=float)
@@ -288,13 +241,8 @@ def run(args):
             suite = args.suite or "smoke"
             if suite != "all" and not args.list:
                 cases = [case for case in cases if case.get("suite") == suite]
-        run_dir = (
-            args.run_dir.resolve()
-            if args.run_dir
-            else ROOT
-            / "precision_runs"
-            / (datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "_" + uuid4().hex[:8])
-        )
+        run_dir = (args.run_dir.resolve() if args.run_dir else ROOT / "precision_runs" /
+                   (datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "_" + uuid4().hex[:8]))
     filename(output_file, "output_file")
     # Do not allow a reference filename to be mistaken for the device output.
     if output_file in GOLDEN_FILES:
@@ -322,21 +270,18 @@ def run(args):
             if args.swiglu_variant is not None and args.swiglu_variant != case_variant:
                 raise ValueError(f"--verify-only: {name} must use recorded SwiGLU variant {case_variant}")
         else:
-            case_variant = (
-                args.swiglu_variant if args.swiglu_variant is not None else case.get("swiglu_variant", default_variant)
-            )
+            case_variant = (args.swiglu_variant if args.swiglu_variant is not None else
+                            case.get("swiglu_variant", default_variant))
         case_variants[name] = case_variant
     values = set(case_variants.values())
     run_variant = next(iter(values)) if len(values) == 1 else None
     if args.list:
         for case in cases:
-            print(
-                f"{case['name']:<24} suite={case.get('suite', '-'):8} "
-                f"G/M/K/N/D={len(case['group_list'])}/{sum(case['group_list'])}/"
-                f"{case['k']}/{case['n']}/{case['d']} "
-                f"group_list={case['group_list']}, x={case.get('x_mode', 'normal')}, "
-                f"swiglu_variant={case_variants[case['name']]}"
-            )
+            print(f"{case['name']:<24} suite={case.get('suite', '-'):8} "
+                  f"G/M/K/N/D={len(case['group_list'])}/{sum(case['group_list'])}/"
+                  f"{case['k']}/{case['n']}/{case['d']} "
+                  f"group_list={case['group_list']}, x={case.get('x_mode', 'normal')}, "
+                  f"swiglu_variant={case_variants[case['name']]}")
         return 0
     # Check before creating data; no CPU golden is ever substituted for device output.
     try:
@@ -344,44 +289,27 @@ def run(args):
         if not args.verify_only:
             __import__("ml_dtypes")
     except ImportError as error:
-        raise ValueError(
-            f"missing Python dependency: {error}; install requirements.txt using the same Python interpreter"
-        ) from error
+        raise ValueError(f"missing Python dependency: {error}; install requirements.txt "
+                         "using the same Python interpreter") from error
     if not args.generate_only and not args.verify_only:
         if not harness.is_file() or not os.access(harness, os.X_OK):
-            raise ValueError(
-                f"harness is missing or not executable: {harness}; "
-                "run bash mixed_w2_w4_test/build_harness.sh, or use --harness PATH"
-            )
+            raise ValueError(f"harness is missing or not executable: {harness}; "
+                             "run bash mixed_w2_w4_test/build_harness.sh, or use --harness PATH")
         if not os.environ.get("ASCEND_CUSTOM_OPP_PATH"):
             raise ValueError("ASCEND_CUSTOM_OPP_PATH is not set; export the working pkg path first")
     if not args.verify_only:
         run_dir.mkdir(parents=True, exist_ok=False)
-        write_json(
-            run_dir / "run_manifest.json",
-            {
-                "schema_version": 2,
-                "swiglu_variant": run_variant,
-                "case_swiglu_variants": case_variants,
-                "cases": cases,
-                "precision": precision,
-                "output_file": output_file,
-                "harness": str(harness),
-                "harness_prefix": ["0", "0", "1"],
-                "python": sys.executable,
-            },
-        )
-    summary = {
-        "run_dir": str(run_dir),
-        "mode": "verify" if args.verify_only else "generate" if args.generate_only else "generate_run_verify",
-        "precision": precision,
-        "cases": [],
-        "swiglu_variant": run_variant,
-        "case_swiglu_variants": case_variants,
-    }
-    print(
-        f"Run directory: {run_dir}, swigluVariant={run_variant if run_variant is not None else 'per-case'}", flush=True
-    )
+        write_json(run_dir / "run_manifest.json", {
+            "schema_version": 2, "swiglu_variant": run_variant, "case_swiglu_variants": case_variants,
+            "cases": cases, "precision": precision,
+            "output_file": output_file, "harness": str(harness),
+            "harness_prefix": ["0", "0", "1"], "python": sys.executable,
+        })
+    summary = {"run_dir": str(run_dir), "mode": "verify" if args.verify_only else
+               "generate" if args.generate_only else "generate_run_verify", "precision": precision,
+               "cases": [], "swiglu_variant": run_variant, "case_swiglu_variants": case_variants}
+    print(f"Run directory: {run_dir}, swigluVariant={run_variant if run_variant is not None else 'per-case'}",
+          flush=True)
     for index, case in enumerate(cases, 1):
         variant = case_variants[case["name"]]
         print(f"\n[{index}/{len(cases)}] {case['name']}, swigluVariant={variant}", flush=True)
@@ -419,15 +347,8 @@ def run(args):
         write_json(run_dir / "summary.json", summary)
         print(f"{case['name']}: {entry['status']}", flush=True)
     statuses = [entry["status"] for entry in summary["cases"]]
-    summary["status"] = (
-        "ERROR"
-        if "ERROR" in statuses
-        else "FAIL"
-        if "FAIL" in statuses
-        else "GENERATED"
-        if args.generate_only
-        else "PASS"
-    )
+    summary["status"] = ("ERROR" if "ERROR" in statuses else "FAIL" if "FAIL" in statuses else
+                         "GENERATED" if args.generate_only else "PASS")
     write_json(run_dir / "summary.json", summary)
     print(f"\n{summary['status']} — {run_dir / 'summary.json'}", flush=True)
     return 2 if summary["status"] == "ERROR" else 1 if summary["status"] == "FAIL" else 0
