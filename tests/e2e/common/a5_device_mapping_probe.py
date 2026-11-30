@@ -158,18 +158,19 @@ def file_visibility(name):
 
 def configuration_visibility():
     """Observe the job container only; PID 1 and mount roots are not host evidence."""
-    result = {"scope": "job_container", "files": [file_visibility(name) for name in CONFIG_PATHS]}
+    result: dict[str, object] = {"scope": "job_container", "files": [file_visibility(name) for name in CONFIG_PATHS]}
     result["devices"] = [
         file_visibility(str(path))
         for path in sorted(Path("/dev").glob("*"))
         if path.name.startswith(("davinci", "devmm", "hisi_hdc"))
     ]
-    result["namespaces"] = {}
+    namespaces = {}
     for name in ("mnt", "net", "pid", "user"):
         try:
-            result["namespaces"][name] = os.readlink(f"/proc/self/ns/{name}")
+            namespaces[name] = os.readlink(f"/proc/self/ns/{name}")
         except OSError as exc:
-            result["namespaces"][name] = str(exc)
+            namespaces[name] = str(exc)
+    result["namespaces"] = namespaces
     try:
         # Only mount topology, not options/sources that might contain credentials.
         mounts = []
