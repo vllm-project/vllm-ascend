@@ -8,6 +8,7 @@ from typing import cast
 import torch
 import torch_npu
 from torch import nn
+from vllm.logger import init_logger
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 
@@ -36,6 +37,8 @@ from vllm_ascend.worker.device_metadata import (
     DeviceMetadataStage,
     wait_for_device_metadata,
 )
+
+logger = init_logger(__name__)
 
 _QW_FLASH_SHAPE = (5120, 1280, 32, 128, 64)
 
@@ -98,8 +101,15 @@ class DeepseekV41Indexer(nn.Module):
             and self.weights_proj.weight.dtype == torch.bfloat16
             and main_q_projection.can_share_mxfp8_input(self.wq_b, group_size=32)
         ):
-            from ops.indexer_prologue_qw_vllm import indexer_prologue_qw  # type: ignore[import-not-found]
-
+            try:
+                from ops.indexer_prologue_qw_vllm import indexer_prologue_qw  # type: ignore[import-not-found]
+            except ImportError:
+                # The vLLM net-ops binding is an optional fused kernel; keep
+                # the standard indexer projections when the wheel lacks it.
+                logger.warning_once(
+                    "ops.indexer_prologue_qw_vllm is unavailable; using the standard indexer projections."
+                )
+                indexer_prologue_qw = None
             self.fused_prologue_qw = indexer_prologue_qw
         if owns_k:
             self.wk = nn.Linear(
@@ -122,7 +132,9 @@ class DeepseekV41Indexer(nn.Module):
                 DeepseekV41CacheLayer(
                     vllm_config,
                     f"{prefix}.k_cache_folded",
-                    make_folded_index_cache_spec(block_size=vllm_config.cache_config.block_size),
+                    make_folded_index_cache_spec(
+                        block_size=vllm_config.cache_config.block_size, compress_ratio=compress_ratio
+                    ),
                 )
                 if is_candidate_source and uses_a5_packed_cache()
                 else None
