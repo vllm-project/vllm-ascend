@@ -5,6 +5,7 @@ import pytest
 import torch
 from torch import nn
 from vllm.config import CacheConfig, CompilationConfig, VllmConfig
+from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import ForwardContext
 from vllm.model_executor.layers.mla import MLAModules
 
@@ -24,7 +25,8 @@ class TestAscendSFAIndexerBackend(TestBase):
         sharded.start()
         self.addCleanup(sharded.stop)
 
-    def _make_vllm_indexer(self):
+    @staticmethod
+    def _make_vllm_indexer():
         mock_indexer = MagicMock()
         mock_indexer.config = SimpleNamespace()
         mock_indexer.n_head = 64
@@ -131,6 +133,8 @@ class TestAscendSFAIndexerBackend(TestBase):
         indexer.use_torch_npu_lightning_indexer = False
         indexer._use_fused_cache_store = False
         indexer._sharded_dcp = False
+        indexer._li_v2_disabled = "model"
+        indexer._is_kimi_k31 = False
         indexer._local_topk = False
         indexer.wk_weights_proj = MagicMock(return_value=(torch.zeros(2, 128 + 4), None))
         indexer.wq_b = MagicMock(return_value=(torch.zeros(2, 2 * 128), None))
@@ -142,7 +146,8 @@ class TestAscendSFAIndexerBackend(TestBase):
         indexer.k_cache = SimpleNamespace(kv_cache=(indexer_k_cache,))
         return indexer
 
-    def _make_indexer_metadata(self):
+    @staticmethod
+    def _make_indexer_metadata():
         return SimpleNamespace(
             slot_mapping=MagicMock(name="slot_mapping"),
             cache_scatter_indices=MagicMock(name="cache_scatter_indices"),
@@ -329,6 +334,152 @@ class TestAscendSFAIndexerBackend(TestBase):
         self.assertEqual(mock_scatter.call_args.args[1].data_ptr(), slot_mapping.data_ptr())
         self.assertEqual(mock_scatter.call_args.args[2].data_ptr(), k_li.data_ptr())
         self.assertEqual(len(mock_scatter.call_args.args), 3)
+
+
+@pytest.mark.parametrize(
+    "dcp,scenario,expected,reason",
+    [
+        (1, "bf16", "causal", None),
+        (8, "bf16", "window", None),
+        (1, "missing-symbol", "postprocess", "missing aclnnLightningIndexerV2"),
+        (8, "missing-symbol", "paged", "missing aclnnLightningIndexerV2"),
+        (1, "quantized", "postprocess", "quantized_indexer"),
+        (8, "custom", "custom", "metadata_selector"),
+        (1, "full-graph", "causal", None),
+        (1, "runtime-full", "causal", None),
+        (1, "padded", "causal", None),
+        (1, "old-padding-abi", "postprocess", "missing seqused_q"),
+        (8, "A3", "paged", "requires_ascend_950"),
+        (8, "workspace", "paged", "sort_workspace_limit"),
+        (8, "no-pages", "paged", "no_local_pages"),
+        (8, "request-rows", "paged", "missing_request_rows"),
+        (8, "kv-layout", "paged", "kv_layout"),
+        (8, "skip", "skip", "topk_not_requested"),
+        (1, "native-error", "causal", None),
+    ],
+)
+def test_kimi_lightning_indexer_v2_forward_dispatch(monkeypatch, dcp, scenario, expected, reason):
+    from vllm_ascend.attention import indexer as module
+    from vllm_ascend.attention.context_parallel import sharded_indexer
+
+    quantized = scenario == "quantized"
+    graph = dcp > 1 or scenario in ("full-graph", "runtime-full", "old-padding-abi")
+    cfg = MagicMock()
+    cfg.model_config.hf_config.model_type = "kimi_k31"
+    cfg.model_config.dtype = torch.bfloat16
+    cfg.model_config.max_model_len = 8192
+    cfg.model_config.hf_text_config.index_n_heads = 64
+    cfg.parallel_config.prefill_context_parallel_size = 1
+    cfg.parallel_config.decode_context_parallel_size = dcp
+    cfg.parallel_config.cp_kv_cache_interleave_size = 768
+    cfg.attention_config.indexer_kv_dtype = "int8" if quantized else "bf16"
+    cfg.additional_config = {}
+    ascend = MagicMock()
+    ascend.is_sparse_li_c8_layer.return_value = quantized
+    ascend.is_sparse_li_c4_layer.return_value = False
+    monkeypatch.setattr(module, "get_current_vllm_config", lambda: cfg)
+    monkeypatch.setattr(module, "get_ascend_config", lambda: ascend)
+    monkeypatch.setattr(module, "enable_sfa_dcp_sharded_indexer", lambda: dcp > 1)
+    startup_log, forward_log = MagicMock(), MagicMock()
+    monkeypatch.setattr(module.logger, "info_once", startup_log)
+    monkeypatch.setattr(module.logger, "info", forward_log)
+
+    def probe(*, require_seqused_q=False):
+        if scenario == "missing-symbol":
+            return "missing aclnnLightningIndexerV2"
+        if require_seqused_q and scenario == "old-padding-abi":
+            return "missing seqused_q"
+        return None
+
+    monkeypatch.setattr(module, "get_lightning_indexer_v2_unavailable_reason", probe)
+    size_probe = MagicMock(return_value=1024)
+    monkeypatch.setattr(module, "get_lightning_indexer_v2_metadata_size", size_probe)
+    if scenario == "workspace":
+        monkeypatch.setattr(module, "_BF16_LI_V2_MAX_SORT_ELEMENTS", 1024)
+    monkeypatch.setattr(module, "is_950", lambda: scenario != "A3")
+    monkeypatch.setattr(module, "enable_dsa_cp", lambda: False)
+    monkeypatch.setattr(module, "get_pcp_group", lambda: SimpleNamespace(world_size=1))
+    monkeypatch.setattr(module, "get_dcp_group", lambda: SimpleNamespace(world_size=dcp))
+    context = SimpleNamespace(cudagraph_runtime_mode=CUDAGraphMode.FULL if graph else CUDAGraphMode.NONE)
+    monkeypatch.setattr(module, "get_forward_context", lambda: context)
+
+    backend = AscendSFAIndexerBackend(TestAscendSFAIndexerBackend._make_vllm_indexer(), qk_rope_head_dim=64)
+    dtype = torch.int8 if quantized else torch.bfloat16
+    key = torch.empty(3, 128, 1, 256 if scenario == "kv-layout" else 128, dtype=dtype)
+    if scenario == "kv-layout":
+        key = key[..., ::2]
+    backend.k_cache.kv_cache = (key, torch.empty(3, 128, 1, 1)) if quantized else (key,)
+    query = torch.zeros(2, 64, 128, dtype=dtype)
+    weights = torch.ones(2, 64)
+    monkeypatch.setattr(backend, "forward_k", MagicMock(return_value=(query[:, 0], None, weights)))
+    monkeypatch.setattr(backend, "_forward_q", MagicMock(return_value=(query, None, query.shape)))
+    monkeypatch.setattr(backend, "write_cache", MagicMock())
+    metadata = TestAscendSFAIndexerBackend._make_indexer_metadata()
+    metadata.block_table = torch.tensor([[1, 2]], dtype=torch.int32)
+    metadata.query_start_loc = torch.tensor([0, 1 if scenario == "padded" else 2], dtype=torch.int32)
+    metadata.actual_seq_lengths_query = metadata.query_start_loc[1:]
+    metadata.actual_seq_lengths_key = torch.tensor([4], dtype=torch.int32)
+    metadata.local_visible_lengths = torch.tensor([3, 4], dtype=torch.int32)
+    metadata.request_rows = None if scenario == "request-rows" else torch.zeros(2, dtype=torch.int32)
+    metadata.num_actual_tokens = 1 if scenario == "padded" else 2
+    metadata.max_local_indexer_pages = 0 if scenario == "no-pages" else 2
+    metadata.first_valid_indexer_page = 1
+    metadata.full_graph_mode = graph and scenario != "runtime-full"
+    selectors = {name: MagicMock() for name in ("causal", "window", "paged", "postprocess", "custom")}
+    ids = torch.empty(2, 1, 2048, dtype=torch.int32)
+    scores = torch.empty_like(ids, dtype=torch.float32)
+    for name, selector in selectors.items():
+        selector.return_value = (ids, scores) if name in ("causal", "window", "paged") else ids
+    metadata.topk_selector = selectors["custom"] if scenario == "custom" else None
+    monkeypatch.setattr(torch.ops._C_ascend, "npu_lightning_indexer_v2_metadata", MagicMock(), raising=False)
+    monkeypatch.setattr(torch.ops._C_ascend, "npu_lightning_indexer_v2", selectors["causal"], raising=False)
+    monkeypatch.setattr(module, "lightning_indexer_v2_candidates", selectors["window"])
+    plan = SimpleNamespace(windows=3)
+    monkeypatch.setattr(backend, "_get_bf16_li_v2_plan", MagicMock(return_value=plan))
+    monkeypatch.setattr(module, "bf16_paged_indexer_candidates", selectors["paged"])
+    monkeypatch.setattr(module.DeviceOperator, "indexer_select_post_process", selectors["postprocess"])
+    merge = MagicMock(return_value=ids)
+    monkeypatch.setattr(sharded_indexer, "distributed_topk", merge)
+    disabled = scenario in ("missing-symbol", "quantized", "A3")
+    assert startup_log.call_args.args[1] == ("disabled" if disabled else "eligible")
+    assert size_probe.call_count == int(not disabled)
+    assert startup_log.call_args.args[-1] == (None if disabled else 1024)
+    if scenario == "native-error":
+        selectors["causal"].side_effect = RuntimeError("native launch failed")
+        with pytest.raises(RuntimeError, match="native launch failed"):
+            backend(query, query, query, metadata)
+        assert [call.args[1] for call in forward_log.call_args_list] == ["enter_causal"]
+        selectors["postprocess"].assert_not_called()
+        return
+    for _ in range(2):
+        out = backend(query, query, query, metadata, compute_topk=scenario != "skip")
+        assert out is (None if scenario == "skip" else ids)
+    assert [name for name, selector in selectors.items() if selector.called] == (
+        [] if expected == "skip" else [expected]
+    )
+    decisions = [(call.args[1], call.args[2]) for call in forward_log.call_args_list]
+    if expected in ("window", "causal"):
+        padded = graph and dcp == 1 or scenario == "padded"
+        suffix = "dcp_windows" if dcp > 1 else ("causal_padded" if padded else "causal")
+        assert decisions == [("enter_" + suffix, None), ("dispatched_" + suffix, None)]
+        if expected == "causal":
+            assert ("seqused_q" in selectors["causal"].call_args.kwargs) == padded
+        else:
+            selectors["window"].assert_called_with(query, weights, key, plan, 2048, for_dcp_merge=True)
+            dispatched = forward_log.call_args
+            assert "windows=3 scorer_calls=1" in dispatched.args[0] % dispatched.args[1:]
+    else:
+        route = {
+            "custom": "custom_selector",
+            "skip": "skip_topk",
+            "paged": "bf16_paged_fallback",
+            "postprocess": "device_postprocess",
+        }[expected]
+        assert decisions == [(route, reason)]
+    assert merge.called == (expected in ("window", "paged"))
+    if merge.called:
+        assert merge.call_args.args[:2] == (ids, scores)
+        assert merge.call_args.kwargs["input_sorted"]
 
 
 class TestIndexerWrapper(TestBase):

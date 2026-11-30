@@ -3,7 +3,7 @@
 """Preflight and launch the v30 Kimi K3.1 backport on one 950DT node.
 
 The default is a small eager, text-only acceptance run using the complete
-W4A8_MXFP checkpoint. See docs/source/tutorials/models/Kimi-K3.1-v30-950.md.
+W4A8_MXFP checkpoint.
 """
 
 import argparse

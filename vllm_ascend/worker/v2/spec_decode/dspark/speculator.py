@@ -16,6 +16,7 @@
 # This file is a part of the vllm-ascend project.
 #
 from collections.abc import Mapping, Sequence
+from copy import copy
 from typing import Any, cast
 
 import numpy as np
@@ -23,6 +24,7 @@ import torch
 from vllm.config import VllmConfig, get_layers_from_vllm_config, set_current_vllm_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import get_dcp_group
+from vllm.logger import logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
@@ -35,6 +37,7 @@ from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import get_eagle3_aux_lay
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, all_mla_use_flashmla
+from vllm_ascend.core.kv_cache_interface import uses_kimi_k31_gqa_draft, with_kimi_k31_gqa_draft_dcp_config
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     DSparkContextChunk,
     initialize_draft_context_chunk,
@@ -69,6 +72,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         super().__init__(vllm_config, device)
         self._lmhead_tp_validate_draft_sampling()
         self.input_batch: InputBatch | None = None
+        self._serving_draft_batch = False
         self.attn_architecture: str | None = None
         self._draft_mla_uses_device_lengths = False
         self._init_dcp()
@@ -87,6 +91,35 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             vllm_config=self.attn_vllm_config,
             use_async_scheduling=self.vllm_config.scheduler_config.async_scheduling,
         )
+
+    @property
+    def attn_vllm_config(self) -> VllmConfig:
+        return with_kimi_k31_gqa_draft_dcp_config(super().attn_vllm_config)
+
+    def _combine_aux_hidden_states(self, states: list[torch.Tensor]) -> torch.Tensor:
+        if uses_kimi_k31_gqa_draft(self.vllm_config):
+            first = states[0]
+            if first.ndim == 2 and first.numel():
+                rows, width = first.shape
+                packed_width = width * len(states)
+                storage = first.untyped_storage()
+                offset = first.storage_offset()
+                if all(
+                    state.dtype == first.dtype
+                    and state.device == first.device
+                    and state.shape == first.shape
+                    and state.stride() == (packed_width, 1)
+                    and state.untyped_storage().data_ptr() == storage.data_ptr()
+                    and state.storage_offset() == offset + i * width
+                    for i, state in enumerate(states)
+                ):
+                    # These are the ordered column views of one dense matrix
+                    # returned by SP or the graph's persistent output buffers.
+                    packed = first.as_strided((rows, packed_width), (packed_width, 1))
+                    return self.model.combine_hidden_states(packed)
+        # Stock v0.30 projects the concatenation directly in propose().
+        # Independent or reordered columns need that same operation.
+        return self.model.combine_hidden_states(torch.cat(states, dim=-1))
 
     def load_draft_model(
         self,
@@ -145,6 +178,16 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         # It needs this speculator to update full-graph params, so set it here.
         self.query_cudagraph_manager.speculator = self
         self.query_cudagraph_manager.update_stream = self.update_stream
+        if self.query_cudagraph_manager.is_kimi_gqa_draft:
+            logger.info(
+                "Kimi K3.1 DSpark draft graph stage=init mode=%s query_tokens_per_req=%d "
+                "max_num_reqs=%d target_capture_sizes=%s draft_capture_sizes=%s",
+                self.query_cudagraph_manager.cudagraph_mode.name,
+                self.num_query_per_req,
+                self.max_num_reqs,
+                self.vllm_config.compilation_config.cudagraph_capture_sizes,
+                self.query_cudagraph_manager.capture_sizes,
+            )
 
     @torch.inference_mode()
     def get_draft_context_group_layout(self) -> tuple[tuple[int, ...], tuple[int, ...], dict[int, int]]:
@@ -220,12 +263,21 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         target_input_buffers: Any,
         target_attn_groups: Any,
     ) -> None:
-        # Initialize the draft attention backend with its PCP=1 config.
-        with set_current_vllm_config(self.attn_vllm_config):
+        draft_config = self.attn_vllm_config
+        draft_block_tables = block_tables
+        uses_local_draft = block_tables.cp_size > 1 and uses_kimi_k31_gqa_draft(self.vllm_config)
+        if uses_local_draft:
+            # Share the same block IDs and graph-stable tensors. Only the
+            # token-to-slot geometry differs for this draft's own groups.
+            draft_block_tables = copy(block_tables)
+            draft_block_tables.cp_size = 1
+            draft_block_tables.cp_rank = 0
+            draft_block_tables.cp_interleave = 1
+        with set_current_vllm_config(draft_config):
             super().set_attn(
                 model_state,
                 kv_cache_config,
-                block_tables,
+                draft_block_tables,
                 target_input_buffers,
                 target_attn_groups,
             )
@@ -257,7 +309,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             # Read each draft MLA layer's final backend selection.
             self._draft_mla_uses_device_lengths = self.attn_architecture == "MLA" and all_mla_use_flashmla(self.model)
             dflash_speculator.prepare_dflash_inputs = prepare_dflash_inputs_factory(
-                self.vllm_config.cache_config.block_size
+                None if uses_local_draft else self.vllm_config.cache_config.block_size
             )
 
     def _prepare_draft_dcp_metadata_inputs(
@@ -427,6 +479,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         is_profile: bool = False,
     ) -> torch.Tensor:
         self.input_batch = input_batch
+        self._serving_draft_batch = not (dummy_run or is_profile)
         assert self.input_batch is not None
         # TODO: Remove the adaptive verification condition once upstream vLLM
         # synchronizes the draft DP shape independently of the target.

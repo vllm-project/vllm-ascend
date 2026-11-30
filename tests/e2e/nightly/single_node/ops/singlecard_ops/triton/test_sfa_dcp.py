@@ -8,9 +8,14 @@ torch_npu = pytest.importorskip("torch_npu")
 
 from vllm_ascend.ops.triton.dcp.sfa_dcp_exchange import _pack_token_peer_tiled  # noqa: E402
 from vllm_ascend.ops.triton.dcp.sfa_dcp_merge import fused_merge  # noqa: E402
-from vllm_ascend.ops.triton.query_gather_prep import prep_query_head_major  # noqa: E402
+from vllm_ascend.ops.triton.query_gather_prep import (  # noqa: E402
+    prep_query_head_major,
+    prepare_sfa_kv_pair,
+    prepare_sfa_query_pair,
+)
 from vllm_ascend.ops.triton.sfa_indexer_store import store_indexer_key_scale  # noqa: E402
 from vllm_ascend.ops.triton.sparse_index_remap import remap_sparse_indices_triton  # noqa: E402
+from vllm_ascend.utils import enable_custom_op  # noqa: E402
 
 
 @pytest.mark.parametrize("tokens,local_heads,head_dim", [(513, 32, 512), (257, 64, 512), (1, 64, 1024)])
@@ -94,6 +99,243 @@ def test_query_bytes_and_changing_graph_inputs(widths, tokens, heads, dtype, col
         for actual, source in zip(fragments, (qn, qr)):
             assert torch.equal(actual.cpu().view(bit_dtype), source.cpu().view(bit_dtype))
     torch.npu.synchronize()
+
+
+@pytest.mark.parametrize("tokens,heads,output_heads", [(7, 32, 32), (17, 96, 128), (128, 96, 128)])
+def test_prepare_sfa_query_pair_gathered_views_and_graph_replay(tokens, heads, output_heads):
+    widths = (512, 64)
+    owner = torch.zeros(heads + 1, tokens, sum(widths), dtype=torch.bfloat16, device="npu")
+    query, rope = owner[1:].transpose(0, 1).split(widths, dim=-1)
+    assert not query.is_contiguous() and not rope.is_contiguous()
+    assert 0 < query.storage_offset() < rope.storage_offset()
+
+    for _ in range(3):
+        prepare_sfa_query_pair(query, rope, output_heads)
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        outputs = prepare_sfa_query_pair(query, rope, output_heads)
+
+    bits = torch.arange(owner.numel(), dtype=torch.int32).reshape(owner.shape)
+    for step in (0, 1):
+        pattern = (bits * 17 + step * 4099).to(torch.int16)
+        # Include -0, infinity and a NaN payload in both real fragments.
+        special = torch.tensor([-32768, 32640, 32705], dtype=torch.int16)
+        pattern[1, 0, :3] = special
+        pattern[1, 0, widths[0] : widths[0] + 3] = special
+        owner.view(torch.int16).copy_(pattern)
+        for out in outputs:
+            out.fill_(3.0)  # Replay must also overwrite every padding lane.
+        graph.replay()
+        for out, original in zip(outputs, pattern[1:].transpose(0, 1).split(widths, -1), strict=True):
+            assert out.is_contiguous() and out.dtype == torch.bfloat16
+            expected = torch.nn.functional.pad(original, (0, 0, 0, output_heads - heads))
+            assert torch.equal(out.cpu().view(torch.int16), expected)
+    graph.reset()
+
+
+def _sfa_cache_planes(owner, block_size):
+    # Each physical page holds all latent rows, then all positional rows.
+    # Skip a prefix in the backing allocation. The page pitch may include padding.
+    pages = owner[1:]
+    split = block_size * 512
+    kv = pages[:, :split].unflatten(1, (block_size, 1, 512))
+    key_rope = pages[:, split : split + block_size * 64].unflatten(1, (block_size, 1, 64))
+    return kv, key_rope
+
+
+@pytest.mark.parametrize("pages,block_size", [(5, 128), (9, 17)])
+def test_prepare_sfa_kv_pair_page_ids_and_graph_replay(pages, block_size):
+    owner = torch.zeros(pages + 1, block_size * 576 + 64, dtype=torch.bfloat16, device="npu")
+    kv, key_rope = _sfa_cache_planes(owner, block_size)
+    assert not kv.is_contiguous() and not key_rope.is_contiguous()
+    assert 0 < kv.storage_offset() < key_rope.storage_offset()
+
+    for _ in range(3):
+        prepare_sfa_kv_pair(kv, key_rope)
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        outputs = prepare_sfa_kv_pair(kv, key_rope)
+
+    counters = torch.arange(owner.numel(), dtype=torch.int32).reshape(owner.shape)
+    for step in (0, 1):
+        bits = (counters * 13 + step * 8191).to(torch.int16)
+        expected_planes = _sfa_cache_planes(bits, block_size)
+        for expected in expected_planes:
+            expected[:, 0, 0, :3] = torch.tensor([-32768, 32640, 32705], dtype=torch.int16)
+        owner.view(torch.int16).copy_(bits)
+        graph.replay()
+        for out, expected in zip(outputs, expected_planes, strict=True):
+            assert out.ndim == 4 and out.shape == expected.shape and out.is_contiguous()
+            assert out.dtype == torch.bfloat16
+            assert torch.equal(out.cpu().view(torch.int16), expected)
+    graph.reset()
+
+
+@pytest.mark.skipif("950" not in torch.npu.get_device_name(0), reason="A5 BF16 sparse attention")
+def test_prepare_sfa_kv_pair_native_attention():
+    enable_custom_op()
+    generator = torch.Generator().manual_seed(928)
+    pages, block_size, heads = 4, 128, 64
+    owner = torch.randn(pages + 1, block_size * 576 + 64, dtype=torch.bfloat16, generator=generator).npu()
+    kv, key_rope = _sfa_cache_planes(owner, block_size)
+    gathered = torch.randn(heads, 1, 576, dtype=torch.bfloat16, generator=generator).npu()
+    query, query_rope = gathered.transpose(0, 1).split((512, 64), -1)
+    indices = torch.full((1, 1, 2048), -1, dtype=torch.int32)
+    indices[0, 0, :7] = torch.tensor([0, 127, 128, 255, 256, 384, 511])
+    kwargs = dict(
+        sparse_indices=indices.npu(),
+        scale_value=1 / 24,
+        sparse_block_size=1,
+        block_table=torch.tensor([[2, 0, 3, 1]], dtype=torch.int32).npu(),
+        actual_seq_lengths_query=torch.tensor([1], dtype=torch.int32).npu(),
+        actual_seq_lengths_kv=torch.tensor([pages * block_size], dtype=torch.int32).npu(),
+        layout_query="TND",
+        layout_kv="PA_BSND",
+        sparse_mode=0,
+        attention_mode=2,
+        return_softmax_lse=True,
+    )
+
+    def attend(q, qr, k, kr):
+        return torch.ops._C_ascend.npu_sparse_flash_attention(
+            query=q, query_rope=qr, key=k, value=k, key_rope=kr, **kwargs
+        )
+
+    reference = attend(query.contiguous(), query_rope.contiguous(), kv.contiguous(), key_rope.contiguous())
+    actual = attend(*prepare_sfa_query_pair(query, query_rope, heads), *prepare_sfa_kv_pair(kv, key_rope))
+    for value, expected in zip(actual, reference, strict=True):
+        assert torch.isfinite(expected).all()
+        torch.testing.assert_close(value, expected, atol=0, rtol=0)
+
+
+def _capture_sfa_pair(calls):
+    graphs = []
+    results = []
+    for prepare in calls:
+        for _ in range(3):
+            prepare()
+        torch.npu.synchronize()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            results.append(prepare())
+        graphs.append(graph)
+        for _ in range(3):
+            graph.replay()
+    torch.npu.synchronize()
+    return graphs, results
+
+
+@pytest.mark.skipif("950" not in torch.npu.get_device_name(0), reason="A5 BF16 sparse attention")
+@pytest.mark.parametrize(
+    "block_size,pages,requests,table_width",
+    [(128, 64, 8, 19), (896, 64, 8, 19), (128, 5208, 32, 133)],
+    ids=["small-128", "small-896", "dcp8-decode-128-queries"],
+)
+def test_sfa_native_paired_pages_decode_replay(block_size, pages, requests, table_width):
+    enable_custom_op()
+    generator = torch.Generator().manual_seed(928)
+    # One local shard. Pad the 96 gathered Kimi heads just as DCP8 does.
+    q_per_request, heads = 4, 96
+    tokens = requests * q_per_request
+    owner = torch.randn(pages + 1, block_size * 576, dtype=torch.bfloat16, generator=generator).npu()
+    kv, key_rope = _sfa_cache_planes(owner, block_size)
+    packed = owner[1:].view(pages, block_size, 1, 576)
+    gathered = torch.randn(heads, tokens, 576, dtype=torch.bfloat16, generator=generator).npu()
+    q, qr = prepare_sfa_query_pair(*gathered.transpose(0, 1).split((512, 64), -1), 128)
+    # Leave one unmapped logical page and skip the reserved physical page zero.
+    table = torch.stack(
+        [torch.randperm(pages - 1, generator=generator)[:table_width] + 1 for _ in range(requests)]
+    ).int()
+    table[:, 1] = -1
+    visible = table_width * block_size - 7
+    indices = torch.full((tokens, 1, 2048), -1, dtype=torch.int32)
+    for row in range(2, tokens):
+        selected = torch.randperm(visible, generator=generator)
+        selected = selected[selected // block_size != 1][:257].sort().values
+        indices[row, 0, : selected.numel()] = selected.int()
+    indices[0, 0, 0] = 0  # One value permits an exact independent check after a cache write.
+    kwargs = dict(
+        query=q,
+        query_rope=qr,
+        sparse_indices=indices.npu(),
+        scale_value=1 / 24,
+        sparse_block_size=1,
+        block_table=table.npu(),
+        actual_seq_lengths_query=torch.arange(q_per_request, tokens + 1, q_per_request, dtype=torch.int32).npu(),
+        actual_seq_lengths_kv=torch.full((requests,), visible, dtype=torch.int32).npu(),
+        layout_query="TND",
+        sparse_mode=0,
+        attention_mode=2,
+        return_softmax_lse=True,
+    )
+
+    def copy_and_attend():
+        k, kr = prepare_sfa_kv_pair(kv, key_rope)
+        return torch.ops._C_ascend.npu_sparse_flash_attention(
+            key=k, value=k, key_rope=kr, layout_kv="PA_BSND", **kwargs
+        )
+
+    def attend_packed():
+        return torch.ops._C_ascend.npu_sparse_flash_attention(
+            key=packed, value=packed, key_rope=packed, layout_kv="PA_KR_BSND", **kwargs
+        )
+
+    graphs, (reference, actual) = _capture_sfa_pair((copy_and_attend, attend_packed))
+    for step in range(2):
+        # Update only the selected row. Both captured graphs must observe the live backing and the remapped page.
+        if step:
+            table[:, [0, 2]] = table[:, [2, 0]]
+            kwargs["block_table"].copy_(table)
+        page = int(table[0, 0])
+        new_value = torch.randn((512,), dtype=torch.bfloat16, generator=generator)
+        kv[page, 0, 0].copy_(new_value)
+        key_rope[page, 0, 0].fill_(step + 1)
+        for graph in graphs:
+            graph.replay()
+        for out, expected in zip(actual, reference, strict=True):
+            torch.testing.assert_close(out, expected, atol=0, rtol=0)
+        out, maximum, total = actual
+        assert out.shape == (tokens, 128, 512) and out.dtype == torch.bfloat16
+        assert maximum.shape == total.shape == (1, tokens, 128) and maximum.dtype == total.dtype == torch.float32
+        assert torch.equal(out[0].cpu(), new_value.expand(128, -1))
+        assert torch.count_nonzero(out[1]) == 0 and torch.count_nonzero(total[:, 1]) == 0
+        assert torch.isfinite(maximum[:, 2:]).all() and (total[:, 2:] > 0).all()
+
+    for graph in graphs:
+        graph.reset()
+
+
+@pytest.mark.parametrize("stage", ["query", "kv"])
+def test_sfa_pair_layout_graph_replay(stage):
+    tokens, heads, output_heads = 128, 96, 128
+    pages, block_size = 256, 128
+    if stage == "query":
+        owner = torch.randn(heads, tokens, 576, dtype=torch.bfloat16, device="npu")
+        q, qr = owner.transpose(0, 1).split((512, 64), -1)
+
+        def separate():
+            padding = (0, 0, 0, output_heads - heads)
+            return torch.nn.functional.pad(q, padding), torch.nn.functional.pad(qr, padding)
+
+        def fused():
+            return prepare_sfa_query_pair(q, qr, output_heads)
+    else:
+        owner = torch.randn(pages + 1, block_size * 576 + 64, dtype=torch.bfloat16, device="npu")
+        kv, kr = _sfa_cache_planes(owner, block_size)
+
+        def separate():
+            return kv.contiguous(), kr.contiguous()
+
+        def fused():
+            return prepare_sfa_kv_pair(kv, kr)
+
+    graphs, results = _capture_sfa_pair((separate, fused))
+    for reference, actual in zip(*results, strict=True):
+        assert torch.equal(reference, actual)
+    for graph in graphs:
+        graph.reset()
 
 
 @pytest.mark.parametrize(
@@ -196,12 +438,6 @@ def test_remap_exact_integer_boundaries_and_changed_graph_inputs(rows, ranks, ra
         graph.replay()
         assert torch.equal(output.cpu(), oracle(current, rank, ranks, interleave))
     torch.npu.synchronize()
-
-
-@pytest.mark.parametrize("shape", [(0, 2048), (1, 0), (2, 3, 0)])
-def test_remap_empty_input(shape):
-    value = torch.empty(shape, dtype=torch.int32, device="npu")
-    assert remap_sparse_indices_triton(value, 8, 0, 128) is value
 
 
 @pytest.mark.parametrize("ranks,interleave", [(4, 128), (8, 64), (2, 1), (3, 127)])

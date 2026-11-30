@@ -157,7 +157,8 @@ def initialize_attention(monkeypatch, draft_backend, target_backend=AscendMLABac
 
     monkeypatch.setattr(shared, "get_layers_from_vllm_config", get_layers)
     cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=["target", "draft"])])
-    spec.set_attn(None, cache_config, None, None, target_groups)
+    block_tables = SimpleNamespace(cp_size=config.parallel_config.decode_context_parallel_size)
+    spec.set_attn(None, cache_config, block_tables, None, target_groups)
     assert spec._context_slot_mappings.dtype == torch.int32
     return spec
 
@@ -262,6 +263,7 @@ def test_empty_metadata_is_a_noop(architecture):
 @pytest.mark.parametrize("fail", [False, True])
 def test_capture_delegates_and_restores_contexts(monkeypatch, architecture, fail):
     manager = graph.DFlashAclGraphManager.__new__(graph.DFlashAclGraphManager)
+    manager.is_kimi_gqa_draft = False
     manager.speculator = SimpleNamespace(attn_architecture=architecture)
     events = []
 

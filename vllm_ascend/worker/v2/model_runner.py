@@ -70,7 +70,7 @@ from vllm_ascend.attention.attention_c8_mxfp import (
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state
 from vllm_ascend.attention.mla_v1 import AscendFlashMLABackend, AscendMLABackend, all_mla_use_flashmla
-from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
+from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec, uses_kimi_k31_gqa_draft
 from vllm_ascend.core.profiling_chunk_predictor import (
     _finish_profiling_chunk_timing,
     _start_profiling_chunk_timing,
@@ -107,11 +107,12 @@ from vllm_ascend.utils import (
     should_skip_allreduce_across_dp_group,
 )
 from vllm_ascend.worker.device_metadata import TargetDeviceMetadata
-from vllm_ascend.worker.utils import disable_compilation
+from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace, disable_compilation
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.async_utils import NonFinalPrefillSamplerOutput
 from vllm_ascend.worker.v2.attn_utils import (
     build_attn_state,
+    mark_kimi_k31_gqa_draft_specs,
     skip_ring_state_update,
 )
 from vllm_ascend.worker.v2.eplb import AscendEPLBController
@@ -401,6 +402,11 @@ class NPUModelRunner(GPUModelRunner):
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
         kv_cache_spec = super().get_kv_cache_spec()
 
+        if self.speculator is not None and uses_kimi_k31_gqa_draft(self.vllm_config):
+            kv_cache_spec = mark_kimi_k31_gqa_draft_specs(
+                self.vllm_config, kv_cache_spec, sorted(self.speculator.draft_attn_layer_names)
+            )
+
         return apply_dspark_resident_kv_specs(
             kv_cache_spec,
             self.vllm_config,
@@ -412,6 +418,25 @@ class NPUModelRunner(GPUModelRunner):
 
     def _init_kv_zero_meta(self) -> None:
         """Use a tuple-aware zeroer for Ascend V1-compatible cache protocols."""
+        if getattr(self.kv_cache_config, "block_pool_ids", None):
+            self._pool_zeroers = {
+                pool: AscendV2KVBlockZeroer(
+                    self.device,
+                    attn_groups_iter=(
+                        g
+                        for group_index, groups in enumerate(self.attn_groups)
+                        if self.kv_cache_config.block_pool_ids[group_index] == pool
+                        for g in groups
+                    ),
+                    kernel_block_sizes=self.kernel_block_sizes,
+                    static_forward_context=self.compilation_config.static_forward_context,
+                    num_blocks=capacity,
+                    cache_dtype=self.cache_config.cache_dtype,
+                )
+                for pool, (capacity, _) in self._pool_cache_views.items()
+            }
+            self.kv_block_zeroer = self._pool_zeroers[0]
+            return
         self.kv_block_zeroer = AscendV2KVBlockZeroer(
             self.device,
             attn_groups_iter=(g for groups in self.attn_groups for g in groups),
@@ -427,11 +452,40 @@ class NPUModelRunner(GPUModelRunner):
                 self.kv_block_zeroer, self._c8_mxfp_v_scale_caches, fill_mxfp_v_scale_cache
             )
 
+    def update_requests(self, scheduler_output: SchedulerOutput) -> None:
+        if not getattr(self, "_pool_cache_views", None):
+            return super().update_requests(scheduler_output)
+
+        if not hasattr(scheduler_output, "new_block_ids_to_zero_by_pool") or not hasattr(
+            scheduler_output, "kv_cache_block_copies_by_pool"
+        ):
+            raise ValueError("Kimi K3.1 split-pool worker requires a pool-aware SchedulerOutput")
+
+        # The base method updates block tables and zeros pool 0. Its legacy
+        # copy routine walks every cache, including those owned by other pools.
+        copies = scheduler_output.kv_cache_block_copies
+        super().update_requests(replace(scheduler_output, kv_cache_block_copies=None) if copies else scheduler_output)
+        for pool, ids in (scheduler_output.new_block_ids_to_zero_by_pool or {}).items():
+            self._pool_zeroers[pool].zero_block_ids(ids)
+        if copies:
+            capacity, views = self._pool_cache_views[0]
+            copy_kv_cache_blocks_inplace(views, capacity, copies)
+        for pool, pool_copies in (scheduler_output.kv_cache_block_copies_by_pool or {}).items():
+            capacity, views = self._pool_cache_views[pool]
+            copy_kv_cache_blocks_inplace(views, capacity, pool_copies)
+
     def initialize_kv_cache(
         self,
         kv_cache_config: KVCacheConfig,
         kv_cache_allocation_context: AbstractContextManager | None = None,
     ) -> None:
+        if getattr(kv_cache_config, "block_pool_ids", None):
+            from vllm.v1.worker.gpu import warmup
+
+            if not getattr(warmup, "SUPPORTS_INDEPENDENT_KV_BLOCK_POOLS", False) or not getattr(
+                vllm_model_runner.GPUModelRunner, "supports_independent_kv_block_pools", False
+            ):
+                raise ValueError("Kimi K3.1 split-pool plan requires a pool-aware vLLM worker and warmup on every rank")
         # Reinitialization can change the active attention backends.
         self._skip_spec_cpu_length_sync = False
         # Match V1's physical buffer plan without mutating the scheduler's
@@ -467,6 +521,17 @@ class NPUModelRunner(GPUModelRunner):
                 kv_cache_config,
                 kv_cache_allocation_context=kv_cache_allocation_context,
             )
+            self._pool_cache_views = {}
+            if getattr(kv_cache_config, "block_pool_ids", None):
+                context = self.compilation_config.static_forward_context
+                for pool, capacity, group in zip(
+                    kv_cache_config.block_pool_ids,
+                    kv_cache_config.num_blocks_per_group,
+                    kv_cache_config.kv_cache_groups,
+                    strict=True,
+                ):
+                    _, views = self._pool_cache_views.setdefault(pool, (capacity, []))
+                    views.extend(context[name].kv_cache for name in group.layer_names)
             self._uses_flashmla = any(
                 getattr(group.get_metadata_builder(0), "flashmla_state", None) is not None
                 for groups in self.attn_groups
@@ -573,6 +638,10 @@ class NPUModelRunner(GPUModelRunner):
                 fill_mxfp_v_scale_cache(layer.v_cache_scale, value_scale_cache)
 
     def shutdown(self) -> None:
+        if getattr(self, "_pool_cache_views", None):
+            self._pool_cache_views.clear()
+            if hasattr(self, "_pool_zeroers"):
+                self._pool_zeroers.clear()
         # Drop C8 packet views before the parent collects tensors and
         # empties the allocator cache.
         entries = getattr(self, "_c8_mxfp_v_scale_caches", None)

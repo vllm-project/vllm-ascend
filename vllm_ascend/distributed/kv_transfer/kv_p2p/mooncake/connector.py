@@ -31,9 +31,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
     PromMetricT,
 )
 from vllm.logger import logger
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.outputs import KVConnectorOutput
 
+from vllm_ascend.core.kv_cache_interface import uses_kimi_k31_gqa_draft
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import (
     MooncakeBaseConnectorScheduler,
 )
@@ -53,6 +56,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import (
     MooncakeKVConnectorStats,
     MooncakePromMetrics,
 )
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import uses_kimi_k31_bf16_cache
 
 if TYPE_CHECKING:
     from vllm.forward_context import ForwardContext
@@ -67,7 +71,9 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
 
     @property
     def supports_divergent_local_hybrid_hits(self) -> bool:
-        return True
+        # The request exposes one local token count. It cannot represent a
+        # shorter local hit for either of the independent GQA draft groups.
+        return not (uses_kimi_k31_bf16_cache(self._vllm_config) and uses_kimi_k31_gqa_draft(self._vllm_config))
 
     def __init__(
         self,
@@ -92,16 +98,18 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
     @classmethod
     def get_required_kvcache_layout(cls, vllm_config: VllmConfig) -> str | None:
         """Use HND to avoid reformatting KV cache before D2D transfer."""
-        if vllm_config.model_config is None:
+        model_config = vllm_config.model_config
+        if model_config is None:
             logger.warning_once(
                 "Unable to detect the current vLLM model config; falling back to the default KV cache layout."
             )
             return None
 
-        if vllm_config.model_config.use_mla:
-            # MLA has no separate head dimension, so HND versus NHD does not
-            # affect its transfer layout.
-            return None
+        if model_config.use_mla:
+            # A pure MLA cache has no separate head dimension. Kimi K3.1 can
+            # also have a GQA DSpark draft whose KV transfer is head-strided.
+            if not uses_kimi_k31_gqa_draft(vllm_config):
+                return None
 
         logger.info_once("MooncakeConnector is setting the KV cache layout to HND for direct D2D transfer.")
         return "HND"
@@ -251,6 +259,67 @@ class MooncakePullConnector(MooncakeBaseConnector):
             self.connector_worker = MooncakePullConnectorWorker(vllm_config, str(self.engine_id), kv_cache_config)
         else:
             raise ValueError(f"Unsupported KVConnectorRole: {role}")
+
+    def request_finished_all_groups(
+        self, request: "Request", block_ids: tuple[list[int], ...]
+    ) -> tuple[bool, dict[str, Any] | None]:
+        delay_free, params = super().request_finished_all_groups(request, block_ids)
+        if delay_free and params is not None:
+            self._free_prefill_mamba_scratch(request, params["remote_block_ids"])
+        return delay_free, params
+
+    def _free_prefill_mamba_scratch(self, request: "Request", transfer_ids: tuple[list[int], ...]) -> None:
+        config = self._vllm_config
+        # The cache builder attaches the top-level connector config. A child
+        # of MultiConnector cannot account for another child's async readers.
+        transfer = getattr(self.kv_cache_config, "kv_transfer_config", None)
+        if (
+            transfer is None
+            or transfer.kv_role != "kv_producer"
+            or transfer.kv_connector not in ("MooncakeConnectorV2", "MooncakePullConnector")
+            or not uses_kimi_k31_bf16_cache(config)
+            or not uses_kimi_k31_gqa_draft(config)
+            or not config.use_v2_model_runner
+            or config.parallel_config.pipeline_parallel_size != 1
+            or config.parallel_config.prefill_context_parallel_size != 1
+            or config.cache_config.use_kda_recoverssm
+            or request.max_tokens != 1
+            or request.num_output_tokens != 1
+            or request.num_computed_tokens != request.num_prompt_tokens
+            or request.num_in_flight_tokens
+            or self._kv_cache_manager is None
+        ):
+            return
+        # A single prefill sample gives align postprocess a zero acceptance
+        # bias, so even if it trails AsyncOutput it never reads a scratch
+        # column. The Qwen3 drafter only touches its own attention groups.
+        managers = self._kv_cache_manager.coordinator.single_type_managers
+        pool_ids = getattr(self.kv_cache_config, "block_pool_ids", None) or (0,) * len(transfer_ids)
+        published = {
+            (pool_id, block_id) for pool_id, group in zip(pool_ids, transfer_ids, strict=True) for block_id in group
+        }
+        for manager, group_ids, pool_id in zip(managers, transfer_ids, pool_ids, strict=True):
+            if not isinstance(manager, MambaManager) or manager.mamba_cache_mode != "align":
+                continue
+            state_end = cdiv(request.num_prompt_tokens, manager.block_size)
+            blocks = manager.req_to_blocks.get(request.request_id)
+            if (
+                not manager.num_speculative_blocks
+                or not state_end
+                or blocks is None
+                or len(blocks) != state_end + manager.num_speculative_blocks
+                or group_ids != [blocks[state_end - 1].block_id]
+            ):
+                continue
+            scratch = blocks[state_end:]
+            if all(
+                (pool_id, block.block_id) not in published and manager.block_pool.is_block_writable(block)
+                for block in scratch
+            ):
+                # Detach first. The normal ACK/timeout can safely free the
+                # retained prefix even after another request reuses these IDs.
+                del blocks[state_end:]
+                manager.block_pool.free_blocks(reversed(scratch))
 
 
 class MooncakePushConnector(MooncakeBaseConnector):

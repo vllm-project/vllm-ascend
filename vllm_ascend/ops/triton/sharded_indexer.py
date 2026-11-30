@@ -3,6 +3,7 @@
 """Candidate transport and causal metadata for a token-sharded indexer."""
 
 import torch
+from vllm.logger import logger
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.ops.triton.sparse_index_remap import _sort
@@ -15,6 +16,232 @@ PACK_COL_BLOCK = 256
 MERGE_RANKS_PER_GROUP = 4
 MIN_GROUPED_MERGE_SAVING_PERCENT = 10
 MIN_FUSED_SORT_ROW_PERCENT = 75
+
+
+@triton.jit
+def _build_li_v2_batched_inputs(
+    table,
+    request_rows,
+    lengths,
+    cu_query,
+    visible,
+    pages,
+    valid_pages,
+    table_row_stride,
+    table_col_stride,
+    owner_stride,
+    length_stride,
+    num_cache_pages,
+    first_valid_page,
+    ROWS: tl.constexpr,
+    REQUESTS: tl.constexpr,
+    TABLE_COLS: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    PAGES_PER_WINDOW: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    batch = tl.program_id(0)
+    window = batch // ROWS
+    row = batch % ROWS
+    owner = tl.load(request_rows + row * owner_stride).to(tl.int64)
+    owner_valid = (owner >= 0) & (owner < REQUESTS)
+    start = window * PAGES_PER_WINDOW
+    lane = tl.arange(0, BLOCK)
+    source_col = start + lane
+    in_table = (lane < PAGES_PER_WINDOW) & (source_col < TABLE_COLS) & owner_valid
+    page = tl.load(table + owner * table_row_stride + source_col * table_col_stride, mask=in_table, other=0)
+    valid = in_table & (page >= first_valid_page) & (page < num_cache_pages)
+    destination = batch.to(tl.int64) * PAGES_PER_WINDOW + lane
+    tl.store(pages + destination, tl.where(valid, page, 0), mask=lane < PAGES_PER_WINDOW)
+    tl.store(valid_pages + destination, valid, mask=lane < PAGES_PER_WINDOW)
+
+    length = tl.load(lengths + row * length_stride)
+    window_tokens = tl.maximum(0, tl.minimum(TABLE_COLS - start, PAGES_PER_WINDOW)) * PAGE_SIZE
+    local_visible = tl.minimum(tl.maximum(length - start * PAGE_SIZE, 0), window_tokens)
+    tl.store(visible + batch, tl.where(owner_valid, local_visible, 0))
+    tl.store(cu_query + batch + 1, batch + 1)
+    tl.store(cu_query, 0, mask=batch == 0)
+
+
+def build_li_v2_batched_inputs(
+    table, request_rows, lengths, num_cache_pages, page_size, first_valid_page, pages_per_window, windows
+):
+    """Build one paged, single-query CANN request for each (window, query row)."""
+    rows = request_rows.numel()
+    batches = windows * rows
+    cu_query = torch.empty(batches + 1, dtype=torch.int32, device=table.device)
+    visible = torch.empty((batches,), dtype=torch.int32, device=table.device)
+    pages = torch.empty((batches, pages_per_window), dtype=torch.int32, device=table.device)
+    valid_pages = torch.empty_like(pages, dtype=torch.bool)
+    if batches:
+        _build_li_v2_batched_inputs[(batches,)](
+            table,
+            request_rows,
+            lengths,
+            cu_query,
+            visible,
+            pages,
+            valid_pages,
+            table.stride(0),
+            table.stride(1),
+            request_rows.stride(0),
+            lengths.stride(0),
+            num_cache_pages,
+            first_valid_page,
+            rows,
+            table.shape[0],
+            table.shape[1],
+            page_size,
+            pages_per_window,
+            triton.next_power_of_2(pages_per_window),
+        )
+    else:
+        cu_query.zero_()
+    return cu_query, visible, pages, valid_pages
+
+
+@triton.jit
+def _pack_li_v2_window_queries(
+    query,
+    weights,
+    packed_query,
+    packed_weights,
+    dense,
+    q_row_stride,
+    q_head_stride,
+    q_dim_stride,
+    w_row_stride,
+    w_head_stride,
+    ROWS: tl.constexpr,
+    BATCHES: tl.constexpr,
+    SCORE_ELEMENTS: tl.constexpr,
+    HEADS: tl.constexpr,
+    DIM: tl.constexpr,
+    HEAD_BLOCK: tl.constexpr,
+    DIM_BLOCK: tl.constexpr,
+    FILL_BLOCK: tl.constexpr,
+    COPY_Q: tl.constexpr,
+    COPY_W: tl.constexpr,
+):
+    batch = tl.program_id(0).to(tl.int64)
+    if batch < BATCHES:
+        row = batch % ROWS
+        head = tl.arange(0, HEAD_BLOCK)
+        if COPY_Q:
+            dim = tl.arange(0, DIM_BLOCK)
+            mask = (head[:, None] < HEADS) & (dim[None, :] < DIM)
+            q = tl.load(
+                query + row * q_row_stride + head[:, None] * q_head_stride + dim[None, :] * q_dim_stride,
+                mask=mask,
+                other=0,
+            )
+            tl.store(packed_query + batch * HEADS * DIM + head[:, None] * DIM + dim[None, :], q, mask=mask)
+        if COPY_W:
+            w = tl.load(weights + row * w_row_stride + head * w_head_stride, mask=head < HEADS, other=0)
+            tl.store(packed_weights + batch * HEADS + head, w.to(tl.float32), mask=head < HEADS)
+    # Every program owns a disjoint score tile. The first BATCHES programs
+    # also pack inputs, so short contexts need only one program per query.
+    offset = batch * FILL_BLOCK + tl.arange(0, FILL_BLOCK)
+    tl.store(dense + offset, -float("inf"), mask=offset < SCORE_ELEMENTS)
+
+
+def pack_li_v2_window_queries(query, weights, windows, dense):
+    """Prepare CANN inputs and initialize the contiguous FP32 score scratch."""
+    copy_q = windows != 1 or not query.is_contiguous()
+    copy_w = windows != 1 or weights.dtype != torch.float32 or not weights.is_contiguous()
+    if not (copy_q or copy_w):
+        dense.fill_(-torch.inf)
+        logger.info_once("Kimi K3.1 LightningIndexerV2 score_scratch_init=fill (Q and weights ready)", scope="process")
+        return query, weights
+    rows, heads, dim = query.shape
+    batches = windows * rows
+    packed_query = torch.empty((batches, heads, dim), device=query.device, dtype=query.dtype) if copy_q else query
+    packed_weights = torch.empty((batches, heads), device=weights.device, dtype=torch.float32) if copy_w else weights
+    if batches:
+        fill_block = 2048
+        _pack_li_v2_window_queries[(max(batches, triton.cdiv(dense.numel(), fill_block)),)](
+            query,
+            weights,
+            packed_query,
+            packed_weights,
+            dense,
+            *query.stride(),
+            *weights.stride(),
+            rows,
+            batches,
+            dense.numel(),
+            heads,
+            dim,
+            triton.next_power_of_2(heads),
+            triton.next_power_of_2(dim),
+            fill_block,
+            copy_q,
+            copy_w,
+        )
+        logger.info_once("Kimi K3.1 LightningIndexerV2 score_scratch_init=query_weight_pack", scope="process")
+    return packed_query, packed_weights
+
+
+@triton.jit
+def _restore_li_v2_scores(
+    ids,
+    scores,
+    pages,
+    lengths,
+    dense,
+    offset,
+    dense_stride,
+    page_stride,
+    WIDTH: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    BLOCK: tl.constexpr,
+    ROWS_PER_WINDOW: tl.constexpr = None,
+    DENSE_WIDTH: tl.constexpr = None,
+):
+    row = tl.program_id(0).to(tl.int64)
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    idx = tl.load(ids + row * WIDTH + col, col < WIDTH, -1)
+    score = tl.load(scores + row * WIDTH + col, col < WIDTH, 0.0)
+    visible = tl.load(lengths + row)
+    valid = (idx >= 0) & (idx < WIDTH) & (idx < visible)
+    safe_idx = tl.where(valid, idx, 0)
+    # Ascend Triton can load the page flag as a byte. A store mask needs an i1 predicate.
+    valid_page = tl.load(pages + row * page_stride + safe_idx // PAGE_SIZE) != 0
+    # Native IDs within a window are unique. Masked slots keep their -inf
+    # initializer, including holes that used physical page zero for safety.
+    output_row = row
+    output_col = offset + safe_idx
+    if ROWS_PER_WINDOW is not None:
+        output_row = row % ROWS_PER_WINDOW
+        output_col = output_col + (row // ROWS_PER_WINDOW) * WIDTH
+        # The final equal-width CANN window can extend beyond the dense score row.
+        valid = valid & (output_col < DENSE_WIDTH)
+    tl.store(dense + output_row * dense_stride + output_col, score, valid & valid_page)
+
+
+def restore_li_v2_scores(ids, scores, valid_pages, lengths, dense, offset, page_size, rows_per_window=None):
+    rows, _, width = ids.shape
+    if not rows:
+        return
+    if rows_per_window is not None and (
+        rows_per_window <= 0 or rows_per_window != dense.shape[0] or rows % rows_per_window
+    ):
+        raise ValueError("batched LightningIndexerV2 scores must contain a whole number of dense row groups")
+    _restore_li_v2_scores[(rows, triton.cdiv(width, 256))](
+        ids,
+        scores,
+        valid_pages,
+        lengths,
+        dense,
+        offset,
+        dense.stride(0),
+        valid_pages.stride(0),
+        width,
+        page_size,
+        256,
+        rows_per_window,
+        dense.shape[1],
+    )
 
 
 @triton.jit(do_not_specialize=["ROWS"])
@@ -183,6 +410,7 @@ def _pack_sorted_candidates(
     RANK: tl.constexpr,
     INTERLEAVE: tl.constexpr,
     LOG_BLOCK: tl.constexpr,
+    INPUT_SORTED: tl.constexpr,
 ):
     BLOCK: tl.constexpr = 1 << LOG_BLOCK
     col = tl.arange(0, BLOCK)
@@ -196,7 +424,19 @@ def _pack_sorted_candidates(
         # local keys preserves global-ID ties without rounding mapped IDs.
         keys = tl.where(valid, local.to(tl.float32), 0.0 if scores.dtype.element_ty == tl.bfloat16 else float("inf"))
         score = tl.where(valid, score, -float("inf"))
-        if scores.dtype.element_ty == tl.bfloat16:
+        if INPUT_SORTED:
+            # BF16 paged scoring returns ordered FP32 scores. Invalidating
+            # NaN/+inf after its local Top-K cutoff can leave holes before
+            # finite winners. Compact those rows in their existing order.
+            last_valid = tl.max(tl.where(valid, col + 1, 0), axis=0)
+            if last_valid != tl.sum(valid.to(tl.int32), axis=0):
+                # Invalid positions sort after all valid positions. The
+                # permutation is unique even for signed zeros or tied scores.
+                positions = tl.where(valid, col, col + BLOCK).to(tl.float32)
+                lookup = _sort(positions, descending=False).to(tl.int32) % BLOCK
+                score = tl.gather(score, lookup, 0)
+                keys = tl.gather(keys, lookup, 0)
+        elif scores.dtype.element_ty == tl.bfloat16:
             SCORE_BITS: tl.constexpr = 16
             DIGIT_BITS: tl.constexpr = 24 - LOG_BLOCK
             # Include the exact 2**24 boundary ID. An on-device range check
@@ -478,13 +718,21 @@ def _sort_local_candidates(indices, scores):
 
 
 def pack_local_candidates(
-    indices, scores, world_size: int, rank: int, interleave: int, *, sort_candidates=False, fuse_sort=False
+    indices,
+    scores,
+    world_size: int,
+    rank: int,
+    interleave: int,
+    *,
+    sort_candidates=False,
+    fuse_sort=False,
+    input_sorted=False,
 ):
-    """Transport exact pairs; fuse_sort permits fusion when its work amortizes."""
+    """Pack exact pairs. input_sorted promises finite entries in score-descending, ID-ascending order."""
     rows, _, topk = indices.shape
     packed = torch.empty((rows, topk, 2), dtype=torch.int32, device=indices.device)
     if rows:
-        if sort_candidates and fuse_sort and topk == MAX_FUSED_TOPK:
+        if sort_candidates and (input_sorted or fuse_sort) and topk == MAX_FUSED_TOPK:
             init_device_properties_triton()
             cores = get_vectorcore_num()
             log_block = MAX_FUSED_TOPK.bit_length() - 1
@@ -494,7 +742,9 @@ def pack_local_candidates(
             # occupancy and enough downstream merge work to pay off.
             # Small workloads retain native preparation but still use the
             # exact owner-prefix merge. No device-model whitelist is needed.
-            if rows * 100 >= cores * MIN_FUSED_SORT_ROW_PERCENT and serial_merge_levels >= local_sort_levels:
+            if input_sorted or (
+                rows * 100 >= cores * MIN_FUSED_SORT_ROW_PERCENT and serial_merge_levels >= local_sort_levels
+            ):
                 _pack_sorted_candidates[(min(rows, cores),)](
                     indices,
                     scores,
@@ -508,6 +758,7 @@ def pack_local_candidates(
                     rank,
                     interleave,
                     log_block,
+                    input_sorted,
                     multibuffer=False,
                 )
                 return packed
@@ -656,6 +907,7 @@ def _local_lengths_small_batch(
     query_ends,
     key_lengths,
     visible_lengths,
+    request_rows,
     REQUESTS,
     ROWS,
     WORLD: tl.constexpr,
@@ -677,6 +929,10 @@ def _local_lengths_small_batch(
     # row/request mask avoids dependent random GM loads during binary search.
     own = (row[:, None] >= start[None, :]) & (row[:, None] < end[None, :])
     own &= request[None, :] < REQUESTS
+    if request_rows is not None:
+        # Padded rows may safely read the last request's table; they have zero visible keys.
+        owner = tl.min(tl.where(own, request[None, :], REQUESTS - 1), 1)
+        tl.store(request_rows + row, owner, row < ROWS)
     visible = tl.maximum(seq[None, :] - end[None, :] + row[:, None] + 1, 0)
     visible = tl.sum(tl.where(own, visible, 0), 1)
     local = visible // (WORLD * INTERLEAVE) * INTERLEAVE
@@ -690,6 +946,7 @@ def _local_lengths(
     query_ends,
     key_lengths,
     visible_lengths,
+    request_rows,
     REQUESTS,
     ROWS,
     WORLD: tl.constexpr,
@@ -714,6 +971,8 @@ def _local_lengths(
         lower = tl.where(right, mid + 1, lower)
         upper = tl.where(right, upper, mid)
     request = tl.minimum(lower, REQUESTS - 1)
+    if request_rows is not None:
+        tl.store(request_rows + offsets, request, offsets < ROWS)
     seq = tl.load(seq_lens + request)
     end = tl.load(query_ends + request)
     total = tl.load(query_ends + REQUESTS - 1)
@@ -725,19 +984,36 @@ def _local_lengths(
 
 
 @triton.jit(do_not_specialize=["ROWS"])
-def _zero_visible_lengths(visible_lengths, ROWS, BLOCK: tl.constexpr):
+def _zero_visible_lengths(visible_lengths, request_rows, ROWS, BLOCK: tl.constexpr):
     row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     tl.store(visible_lengths + row, 0, row < ROWS)
+    if request_rows is not None:
+        tl.store(request_rows + row, 0, row < ROWS)
 
 
 def build_local_lengths(
-    seq_lens, query_ends, key_lengths, visible_lengths, world_size: int, rank: int, interleave: int
+    seq_lens,
+    query_ends,
+    key_lengths,
+    visible_lengths,
+    world_size: int,
+    rank: int,
+    interleave: int,
+    *,
+    request_rows: torch.Tensor | None = None,
 ):
-    """Write stable metadata buffers used by native causal local QLI."""
+    """Write rank-local lengths and optionally the BF16 scorer's row-to-request map."""
     requests, rows = seq_lens.numel(), visible_lengths.numel()
+    if request_rows is not None and (
+        request_rows.shape != (rows,)
+        or request_rows.dtype != torch.int32
+        or request_rows.device != visible_lengths.device
+        or not request_rows.is_contiguous()
+    ):
+        raise ValueError("Expected a contiguous int32 request index per query row on the lengths device.")
     if requests == 0:
         if rows:
-            _zero_visible_lengths[(triton.cdiv(rows, 256),)](visible_lengths, rows, 256)
+            _zero_visible_lengths[(triton.cdiv(rows, 256),)](visible_lengths, request_rows, rows, 256)
         return
     if requests <= 32 and rows:
         _local_lengths_small_batch[(triton.cdiv(rows, 32),)](
@@ -745,6 +1021,7 @@ def build_local_lengths(
             query_ends,
             key_lengths,
             visible_lengths,
+            request_rows,
             requests,
             rows,
             world_size,
@@ -759,6 +1036,7 @@ def build_local_lengths(
         query_ends,
         key_lengths,
         visible_lengths,
+        request_rows,
         requests,
         rows,
         world_size,

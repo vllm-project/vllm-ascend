@@ -2,11 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections.abc import Iterable
+from copy import copy
 from dataclasses import dataclass, field, replace
 
 import torch
 from typing_extensions import Self
-from vllm.config import VllmConfig
+from vllm.config import ModelConfig, VllmConfig
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
@@ -21,6 +22,96 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
 )
 from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
+
+
+@dataclass(frozen=True, kw_only=True)
+class AscendGQADraftFullAttentionSpec(FullAttentionSpec):
+    """Full-history GQA cache owned by the Kimi K3.1 DSpark draft."""
+
+    is_draft: bool = field(default=True, init=False)
+    separate_block_pool: bool = False
+
+    def max_num_blocks_per_req(self, vllm_config: VllmConfig, max_len: int) -> int:
+        return cdiv(max_len, self.block_size)
+
+    def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
+        return cdiv(vllm_config.model_config.max_model_len, self.block_size) * self.page_size_bytes
+
+
+@dataclass(frozen=True, kw_only=True)
+class AscendGQADraftSlidingWindowSpec(SlidingWindowSpec):
+    """Sliding-window GQA cache owned by the Kimi K3.1 DSpark draft."""
+
+    is_draft: bool = field(default=True, init=False)
+    separate_block_pool: bool = False
+    # The paired planner checks the target indexer layout before granting
+    # this capability. Worker projection retains it for local pool sizing.
+    can_overlay_indexer: bool = field(default=False, compare=False)
+
+    def max_num_blocks_per_req(self, vllm_config: VllmConfig, max_len: int) -> int:
+        return cdiv(max_len, self.block_size)
+
+    def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
+        return (
+            self.max_admission_blocks_per_request(
+                max_in_flight_tokens=vllm_config.max_in_flight_tokens,
+                max_model_len=vllm_config.model_config.max_model_len,
+            )
+            * self.page_size_bytes
+        )
+
+
+def is_kimi_k31_model_config(model_config: ModelConfig | None) -> bool:
+    """Recognize both the K3.1 wrapper and its typed text configuration."""
+    hf_config = getattr(model_config, "hf_config", None)
+    return getattr(hf_config, "model_type", None) == "kimi_k31" or getattr(type(hf_config), "is_kimi_k31", False)
+
+
+def uses_kimi_k31_bf16_cache(vllm_config: VllmConfig) -> bool:
+    """Select the native BF16 K3.1 handoff contract."""
+    model = getattr(vllm_config, "model_config", None)
+    cache = getattr(vllm_config, "cache_config", None)
+    attention = getattr(vllm_config, "attention_config", None)
+    additional = getattr(vllm_config, "additional_config", None) or {}
+    return (
+        getattr(getattr(model, "hf_config", None), "model_type", None) == "kimi_k31"
+        and getattr(model, "dtype", None) == torch.bfloat16
+        and getattr(cache, "cache_dtype", None) in ("auto", "bfloat16")
+        and getattr(attention, "indexer_kv_dtype", "auto") in ("auto", "bfloat16", "bf16")
+        and (not isinstance(additional, dict) or str(additional.get("mla_cache_mode", "C16")).strip().upper() != "C8")
+    )
+
+
+def uses_kimi_k31_gqa_draft(vllm_config: VllmConfig) -> bool:
+    """Select the K3.1 draft that keeps its TP-sharded heads on every token."""
+    speculative_config = getattr(vllm_config, "speculative_config", None)
+    draft = getattr(speculative_config, "draft_model_config", None)
+    return (
+        is_kimi_k31_model_config(getattr(vllm_config, "model_config", None))
+        and getattr(speculative_config, "method", None) == "dspark"
+        and "Qwen3DSparkModel" in (getattr(draft, "architectures", None) or ())
+    )
+
+
+def get_kv_cache_dcp_size(spec: KVCacheSpec, process_dcp_size: int) -> int:
+    """Use the process DCP size for sharded cache groups and 1 for the GQA draft."""
+    if isinstance(spec, UniformTypeKVCacheSpecs):
+        spec = spec.first_spec
+    if isinstance(spec, (AscendGQADraftFullAttentionSpec, AscendGQADraftSlidingWindowSpec)):
+        return 1
+    return process_dcp_size
+
+
+def with_kimi_k31_gqa_draft_dcp_config(vllm_config: VllmConfig) -> VllmConfig:
+    """Retain TP and the shared forward context while configuring draft attention."""
+    if not uses_kimi_k31_gqa_draft(vllm_config) or vllm_config.parallel_config.decode_context_parallel_size == 1:
+        return vllm_config
+    draft_config = copy(vllm_config)
+    draft_config.parallel_config = copy(vllm_config.parallel_config)
+    draft_config.parallel_config.decode_context_parallel_size = 1
+    draft_config.parallel_config.cp_kv_cache_interleave_size = 1
+    draft_config.cache_config = copy(vllm_config.cache_config)
+    return draft_config
 
 
 def get_kv_cache_compression_ratio(kv_cache_spec: KVCacheSpec) -> int:
@@ -497,6 +588,9 @@ class AscendCircularBufferSpec(CircularBufferSpec):
 def register_ascend_kv_cache_specs() -> None:
     from vllm_ascend.core.single_type_kv_cache_manager import AscendCircularBufferManager
     from vllm_ascend.models.glm5next.kv_cache import KpoolTailManager
+
+    KVCacheSpecRegistry.register(AscendGQADraftFullAttentionSpec, FullAttentionManager, FullAttentionSpec)
+    KVCacheSpecRegistry.register(AscendGQADraftSlidingWindowSpec, SlidingWindowManager, SlidingWindowSpec)
 
     KVCacheSpecRegistry.register(
         kvcache_spec_cls=AscendCircularBufferSpec,

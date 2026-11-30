@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole, KVConnectorTransferResults
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import connector as connector_module
@@ -39,6 +40,28 @@ def test_required_layout_is_hnd_for_regular_attention_and_none_for_mla() -> None
     assert MooncakeBaseConnector.get_required_kvcache_layout(config) is None  # type: ignore[arg-type]
 
 
+@pytest.mark.parametrize("role", ["kv_producer", "kv_consumer"])
+@pytest.mark.parametrize(
+    ("model_type", "method", "architecture", "layout"),
+    [
+        ("kimi_k31", "dspark", "Qwen3DSparkModel", "HND"),
+        ("kimi_k31", "dspark", "K3DSparkModel", None),
+        ("kimi_k31", "mtp", "Qwen3DSparkModel", None),
+        ("kimi_k3", "dspark", "Qwen3DSparkModel", None),
+    ],
+)
+def test_k31_gqa_draft_requests_hnd_from_both_roles(role, model_type, method, architecture, layout) -> None:
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(use_mla=True, hf_config=SimpleNamespace(model_type=model_type)),
+        speculative_config=SimpleNamespace(
+            method=method, draft_model_config=SimpleNamespace(architectures=[architecture])
+        ),
+        kv_transfer_config=SimpleNamespace(kv_role=role),
+    )
+
+    assert MooncakeConnector.get_required_kvcache_layout(config) == layout  # type: ignore[arg-type]
+
+
 def test_facade_delegates_scheduler_methods() -> None:
     connector = make_facade()
     request = MagicMock()
@@ -54,6 +77,20 @@ def test_facade_delegates_scheduler_methods() -> None:
 
     connector.connector_scheduler.update_state_after_alloc.assert_called_once_with(request, blocks, 8)
     connector.connector_scheduler.request_finished.assert_called_once_with(request, ([1, 2],))
+
+
+def test_kimi_k31_bf16_gqa_draft_uses_a_common_local_prefix() -> None:
+    connector = make_facade()
+    connector._vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(dtype=torch.bfloat16, hf_config=SimpleNamespace(model_type="kimi_k31")),
+        cache_config=SimpleNamespace(cache_dtype="auto"),
+        speculative_config=SimpleNamespace(
+            method="dspark", draft_model_config=SimpleNamespace(architectures=["Qwen3DSparkModel"])
+        ),
+    )
+    assert not connector.supports_divergent_local_hybrid_hits
+    connector._vllm_config.speculative_config = None
+    assert connector.supports_divergent_local_hybrid_hits
 
 
 def test_facade_delegates_worker_methods_and_metadata() -> None:

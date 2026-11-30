@@ -49,6 +49,7 @@ from vllm_ascend.compilation.updatable_graph import (
     ContextSource,
     UpdatableGraph,
 )
+from vllm_ascend.core.kv_cache_interface import uses_kimi_k31_gqa_draft
 from vllm_ascend.utils import use_updatable_graph
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 from vllm_ascend.worker.v2.utils import communicator_switch
@@ -171,6 +172,20 @@ class ModelAclGraphManager(ModelCudaGraphManager):
         if self.breakable_cg_runner is None:
             self.breakable_cg_runner = BreakableACLGraphWrapper(model, self.vllm_config)
 
+    def _allocate_aux_hidden_states(self, states: list[torch.Tensor]) -> list[torch.Tensor]:
+        if states and uses_kimi_k31_gqa_draft(self.vllm_config):
+            first = states[0]
+            if first.ndim == 2 and all(
+                x.shape == first.shape and x.dtype == first.dtype and x.device == first.device for x in states
+            ):
+                # Capture copies each layer into its own columns. The eager
+                # draft projection then reads all columns as one dense matrix.
+                rows, width = first.shape
+                return list(first.new_empty((rows, width * len(states))).split(width, dim=1))
+        # Stock v0.30 allocates these buffers inline in capture(). Its
+        # manager has no allocation hook to delegate to.
+        return [torch.empty_like(state) for state in states]
+
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Override run_fullgraph to update full graph params in run_fullgraph."""
         num_tokens = desc.num_tokens
@@ -199,9 +214,13 @@ class ModelAclGraphManager(ModelCudaGraphManager):
                     prepare_engram()
             if use_updatable_graph(attn_backend):
                 return self._updatable_graph_replay(desc, attn_metadata)
-            else:
+            if getattr(attn_backend, "requires_graph_param_update", True):
                 # This will be removed once the refactoring is fully complete.
-                return self._graph_relay(attn_backend, desc, num_tokens, attn_metadata)
+                ret = self._graph_relay(attn_backend, desc, num_tokens, attn_metadata)
+            else:
+                ret = super().run_fullgraph(desc)
+            logger.info_once("ACL graph replay is active for the V2 target model (logged once).")
+            return ret
         finally:
             if metadata is not None:
                 metadata.finish_replay()
@@ -241,7 +260,6 @@ class ModelAclGraphManager(ModelCudaGraphManager):
                 self.vllm_config,
                 self.model_runner.speculative_config,
             )
-        logger.info_once("ACL graph replay is active for the V2 target model (logged once).")
         return ret
 
     def _updatable_graph_replay(self, desc, attn_metadata):
@@ -385,6 +403,11 @@ class ModelWithContext(nn.Module):
 
     def markov_bias(self, markov_embed: torch.Tensor):
         return self.original_model.markov_bias(markov_embed)
+
+    def apply_markov_bias_gathered(
+        self, markov_embed: torch.Tensor, logits: torch.Tensor, values: torch.Tensor, index: torch.Tensor
+    ):
+        return self.original_model.apply_markov_bias_gathered(markov_embed, logits, values, index)
 
     def map_draft_to_target(self, draft_ids: torch.Tensor):
         return self.original_model.map_draft_to_target(draft_ids)

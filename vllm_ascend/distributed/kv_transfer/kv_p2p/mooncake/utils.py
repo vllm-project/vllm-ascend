@@ -18,6 +18,7 @@ import zmq
 from vllm.logger import logger
 from vllm.utils.network_utils import make_zmq_socket
 
+from vllm_ascend.core.kv_cache_interface import uses_kimi_k31_bf16_cache as uses_kimi_k31_bf16_cache
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
     RegisterRegions,
     tensor_storage_key,

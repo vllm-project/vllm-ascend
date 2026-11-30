@@ -27,6 +27,9 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import (
     MooncakeBaseConnectorScheduler,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
+    POOL_LAYOUT_MISMATCH,
+    POOL_LOCAL_IDS_V1,
+    CacheTensorGeometry,
     MooncakeConnectorMetadata,
     MooncakePCPTransferMetadata,
     MooncakePPTransferMetadata,
@@ -81,6 +84,7 @@ class MooncakeSchedulerSendingThread(threading.Thread):
         if self.use_kv_pp and self.dcp_size != 1:
             raise ValueError(f"Mooncake KVPP cannot be combined with DCP, got dcp_size={self.dcp_size}")
         metadata_by_pp_rank = self._merge_metadata_by_pp_rank(metadata)
+        self.uses_pool_local_ids = any(pp.block_pool_ids for pp in metadata_by_pp_rank.values())
         self.encoded_metadata = encoder.encode(
             MooncakeTransferMetadataGroups(
                 engine_id=engine_id,
@@ -191,7 +195,13 @@ class MooncakeSchedulerSendingThread(threading.Thread):
                 for tp_rank, worker_metadata in workers_by_tp_rank.items():
                     mismatched_fields = [
                         field_name
-                        for field_name in ("block_size", "num_blocks", "cp_kv_cache_interleave_size")
+                        for field_name in (
+                            "block_size",
+                            "num_blocks",
+                            "cp_kv_cache_interleave_size",
+                            "block_pool_ids",
+                            "num_blocks_per_group",
+                        )
                         if getattr(worker_metadata, field_name) != getattr(reference, field_name)
                     ]
                     if mismatched_fields:
@@ -236,6 +246,9 @@ class MooncakeSchedulerSendingThread(threading.Thread):
                             worker_metadata.kimi_c8_contracts[local_layer_index]
                             if worker_metadata.kimi_c8_contracts
                             else None,
+                            worker_metadata.kimi_k31_bf16_geometry[local_layer_index]
+                            if worker_metadata.kimi_k31_bf16_geometry
+                            else (),
                         )
                         previous_signature = layer_signature_by_name.get(layer_name)
                         if previous_signature is not None and previous_signature != layer_signature:
@@ -248,6 +261,7 @@ class MooncakeSchedulerSendingThread(threading.Thread):
                                 "block_size_scales",
                                 "indexer_replication_sizes",
                                 "kimi_c8_contracts",
+                                "kimi_k31_bf16_geometry",
                             )
                             mismatched_layer_fields = [
                                 field_name
@@ -272,6 +286,7 @@ class MooncakeSchedulerSendingThread(threading.Thread):
             block_size_scales: list[list[int]] = []
             indexer_replication_sizes: list[int] = []
             kimi_c8_contracts: list[tuple[str, float] | None] = []
+            kimi_k31_bf16_geometry: list[tuple[CacheTensorGeometry, ...]] = []
             for layer_name in layer_names:
                 worker_metadata, local_layer_index = layer_source_by_name[layer_name]
                 layer_block_sizes.append(worker_metadata.layer_block_sizes[local_layer_index])
@@ -283,6 +298,11 @@ class MooncakeSchedulerSendingThread(threading.Thread):
                 indexer_replication_sizes.append(worker_metadata.indexer_replication_sizes[local_layer_index])
                 kimi_c8_contracts.append(
                     worker_metadata.kimi_c8_contracts[local_layer_index] if worker_metadata.kimi_c8_contracts else None
+                )
+                kimi_k31_bf16_geometry.append(
+                    worker_metadata.kimi_k31_bf16_geometry[local_layer_index]
+                    if worker_metadata.kimi_k31_bf16_geometry
+                    else ()
                 )
 
             layer_index_by_name = {layer_name: layer_index for layer_index, layer_name in enumerate(layer_names)}
@@ -312,6 +332,8 @@ class MooncakeSchedulerSendingThread(threading.Thread):
                 block_size=reference.block_size,
                 cp_kv_cache_interleave_size=reference.cp_kv_cache_interleave_size,
                 num_blocks=reference.num_blocks,
+                block_pool_ids=reference.block_pool_ids,
+                num_blocks_per_group=reference.num_blocks_per_group,
                 layer_names=layer_names,
                 layer_block_sizes=layer_block_sizes,
                 group_indices=group_indices,
@@ -322,6 +344,7 @@ class MooncakeSchedulerSendingThread(threading.Thread):
                 metadata_by_pcp_rank=metadata_by_pcp_rank,
                 indexer_replication_sizes=indexer_replication_sizes,
                 kimi_c8_contracts=kimi_c8_contracts,
+                kimi_k31_bf16_geometry=kimi_k31_bf16_geometry if any(kimi_k31_bf16_geometry) else [],
             )
         return merged
 
@@ -378,7 +401,11 @@ class MooncakeSchedulerSendingThread(threading.Thread):
             try:
                 msg = decoder.decode(payload[0])
                 if msg and msg[0] == GET_META_MSG:
-                    sock.send_multipart((identity, b"", self.encoded_metadata))
+                    if self.uses_pool_local_ids and msg[1:] != (POOL_LOCAL_IDS_V1,):
+                        logger.warning("Rejecting Mooncake metadata request from a shared-pool consumer")
+                        sock.send_multipart((identity, b"", POOL_LAYOUT_MISMATCH))
+                    else:
+                        sock.send_multipart((identity, b"", self.encoded_metadata))
                 elif msg[0] == DONE_RECVING_MSG and len(msg) == 2:
                     self._handle_finished_request(str(msg[1]))
                     sock.send_multipart((identity, b"", ACK_MSG))
@@ -602,14 +629,21 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
 
         if params is not None and params.get("do_remote_prefill"):
             token_ids = request.prompt_token_ids or []
-            actual = self._state_prefill_token_count(len(token_ids))
+            kimi_k31_bf16 = getattr(self, "_kimi_k31_bf16", False)
+            prompt_len = request.num_prompt_tokens if kimi_k31_bf16 else len(token_ids)
+            actual = self._state_prefill_token_count(prompt_len)
             remote_tokens = params.get("remote_num_prompt_tokens")
-            if getattr(self, "_kimi_c8_enabled", False) and remote_tokens is not None:
+            if (getattr(self, "_kimi_c8_enabled", False) or kimi_k31_bf16) and remote_tokens is not None:
                 if not isinstance(remote_tokens, int) or remote_tokens < 0:
                     raise ValueError("Mooncake remote_num_prompt_tokens must be a non-negative integer")
                 # A consumer must never claim positions absent from the
                 # published producer state, including mixed-version handoffs.
-                actual = min(actual, remote_tokens)
+                if kimi_k31_bf16 and self.need_truncate and remote_tokens > actual:
+                    # The recurrent checkpoint contains the state after the
+                    # advertised producer token. It cannot be cropped.
+                    actual = 0
+                else:
+                    actual = min(actual, remote_tokens)
             params["num_computed_tokens"] = num_computed_tokens
             count = max(actual - num_computed_tokens, 0)
             if count > 0:
@@ -732,24 +766,26 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
             return False, None
 
         prompt_token_ids = request.prompt_token_ids or []
-        prompt_len = len(prompt_token_ids)
+        prompt_len = request.num_prompt_tokens if getattr(self, "_kimi_k31_bf16", False) else len(prompt_token_ids)
         computed_block_ids = self._get_transfer_block_ids(block_ids, prompt_len)
         num_computed_blocks = sum(len(group_block_ids) for group_block_ids in computed_block_ids)
         delay_free_blocks = num_computed_blocks > 0
-        if delay_free_blocks:
+        # Keep the original lease on re-publication, including the interval
+        # after DONE arrives and before the scheduler drains that completion.
+        if delay_free_blocks and request.request_id not in self._reqs_need_send:
             logger.info(
                 "Delaying free of %d blocks for request %s",
                 num_computed_blocks,
                 request.request_id,
             )
             delay_start_time = time.time()
-            self._reqs_need_send[request.request_id] = delay_start_time
             if self._sending_thread is None:
                 raise RuntimeError("Mooncake scheduler metadata has not been initialized")
             self._sending_thread.add_delayed_request(
                 request.request_id,
                 delay_start_time,
             )
+            self._reqs_need_send[request.request_id] = delay_start_time
 
         return delay_free_blocks, {
             "do_remote_prefill": True,

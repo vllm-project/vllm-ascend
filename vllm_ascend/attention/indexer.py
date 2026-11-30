@@ -10,8 +10,10 @@ import torch
 import torch_npu
 from torch import nn
 from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import get_dcp_group, get_pcp_group, get_tp_group
 from vllm.forward_context import get_forward_context
+from vllm.logger import logger
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
@@ -43,9 +45,22 @@ from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
 )
 from vllm_ascend.attention.context_parallel.sharded_indexer import use_local_topk_output
 from vllm_ascend.attention.utils import split_decodes_and_prefills, uses_pcp_sharded_layout
+from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.utils import all_gather_async
+from vllm_ascend.ops.bf16_sharded_indexer import (
+    DEFAULT_QUERY_ROWS_PER_TILE,
+    bf16_paged_indexer_candidates,
+)
+from vllm_ascend.ops.lightning_indexer_v2 import (
+    LightningIndexerV2Plan,
+    build_lightning_indexer_v2_plan,
+    get_lightning_indexer_v2_metadata_size,
+    get_lightning_indexer_v2_unavailable_reason,
+    lightning_indexer_v2_candidates,
+)
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
 from vllm_ascend.ops.triton.rope import rope_forward_triton_siso
 from vllm_ascend.ops.triton.sfa_indexer_store import store_indexer_key_scale
@@ -80,6 +95,20 @@ def _indexer_qk_stream() -> torch.npu.Stream:
 # tuple (the scale slot exists only when LI C8 is enabled).
 INDEXER_K_CACHE_SLOT = 0
 INDEXER_SCALE_CACHE_SLOT = 1
+
+# Full-score storage and stable sort outputs (FP32 + FP32 + INT64).
+# Large eager batches retain the row-tiled scorer's bounded scratch space.
+_BF16_LI_V2_MAX_SORT_ELEMENTS = (256 << 20) // (4 + 4 + 8)
+
+
+def _uses_kimi_k31_bf16_indexer(vllm_config: VllmConfig) -> bool:
+    model_config = vllm_config.model_config
+    hf_config = getattr(model_config, "hf_config", None)
+    return (
+        (getattr(hf_config, "model_type", None) == "kimi_k31" or getattr(type(hf_config), "is_kimi_k31", False))
+        and model_config.dtype == torch.bfloat16
+        and vllm_config.attention_config.indexer_kv_dtype in ("auto", "bf16")
+    )
 
 
 @dataclass
@@ -122,6 +151,10 @@ class AscendSFAIndexerMetadata:
     # ``q_li_scale`` is set only when LI C8 has already quantized ``q_li``.
     topk_selector: Any | None = None
     local_visible_lengths: torch.Tensor | None = None
+    first_valid_indexer_page: int = 1
+    # Eager-only host bound. A full graph always uses the page table capacity.
+    max_local_indexer_pages: int | None = None
+    full_graph_mode: bool = False
     # Shared verbatim by the A5 metadata producer and QLI consumer.
     qli_dcp_args: dict[str, Any] | None = None
     # Includes the leading zero; shared by every layer in this metadata group.
@@ -129,6 +162,9 @@ class AscendSFAIndexerMetadata:
     # V2's deferred producer fills this before the first indexer consumes it.
     qli_metadata: torch.Tensor | None = None
     qli_metadata_group_id: int | None = None
+    # BF16 DCP shares the query-row owner across indexer layers. Padded rows
+    # point at the final request and have zero local visibility.
+    request_rows: torch.Tensor | None = None
 
 
 class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
@@ -246,17 +282,18 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             self.c4_k_cache_dtype, self.c4_k_scale_cache_dtype = torch.uint8, torch.float8_e8m0fnu
             self.c4_k_op_dtype = torch_npu.float4_e2m1fn_x2
 
-        model_type = get_current_vllm_config().model_config.hf_config.model_type
+        config = get_current_vllm_config()
+        model_type = config.model_config.hf_config.model_type
         self.is_rope_neox_style = model_type not in ["glm_moe_dsa"]
         self.use_torch_npu_lightning_indexer = model_type in ["glm_moe_dsa", "kimi_k31"]
 
         # Cache-write gathers for parallel layouts: PCP all-gathers every
         # non-replicated token across the CP group, DSA-CP all-gathers the
         # indexer k across the TP group. Both are no-ops in the base layout.
-        parallel_config = get_current_vllm_config().parallel_config
+        parallel_config = config.parallel_config
         self.use_pcp = parallel_config.prefill_context_parallel_size > 1
         self._pcp_active = self.use_pcp
-        self._is_pcp_decode_sharded = is_pcp_decode_sharding_enabled(get_current_vllm_config())
+        self._is_pcp_decode_sharded = is_pcp_decode_sharding_enabled(config)
         self._dsa_cp_active = enable_dsa_cp()
         self._use_fused_cache_store = (
             type(self) is AscendSFAIndexerBackend
@@ -265,8 +302,46 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             and self.c8_k_cache_dtype == torch.int8  # INT8 config uses FP16 scales; C8 may also be FP8.
             and self.head_dim & (self.head_dim - 1) == 0  # Full-row tl.arange requires a power-of-two width.
         )
-        self._pcp_active = self.use_pcp
         self._sharded_dcp = enable_sfa_dcp_sharded_indexer()
+        self._sharded_bf16 = self._sharded_dcp and _uses_kimi_k31_bf16_indexer(config)
+        self._is_kimi_k31 = model_type == "kimi_k31" or getattr(
+            type(config.model_config.hf_config), "is_kimi_k31", False
+        )
+        self._li_v2_disabled = self._bf16_li_v2_config_reason(config)
+        self._li_v2_metadata_size = (
+            get_lightning_indexer_v2_metadata_size(torch.device(torch.npu.current_device()))
+            if self._li_v2_disabled is None
+            else None
+        )
+        self._li_v2_padding_disabled = None
+        if self._li_v2_disabled is None and not self._sharded_dcp:
+            self._li_v2_padding_disabled = get_lightning_indexer_v2_unavailable_reason(require_seqused_q=True)
+        self._li_v2_logged: set[tuple[str, str | None, bool]] = set()
+        if self._is_kimi_k31:
+            logger.info_once(
+                "Kimi K3.1 LightningIndexerV2 stage=init status=%s reason=%s dcp=%s pcp=%s "
+                "model_dtype=%s indexer_kv_dtype=%s heads=%s head_dim=%s topk=%s padding_abi_issue=%s "
+                "planned_route=%s metadata_elements=%s",
+                "disabled" if self._li_v2_disabled else "eligible",
+                self._li_v2_disabled,
+                parallel_config.decode_context_parallel_size,
+                parallel_config.prefill_context_parallel_size,
+                config.model_config.dtype,
+                config.attention_config.indexer_kv_dtype,
+                self.n_head,
+                self.head_dim,
+                self.topk_tokens,
+                self._li_v2_padding_disabled,
+                ("dcp_windows" if self._sharded_bf16 else "causal") if self._li_v2_disabled is None else None,
+                self._li_v2_metadata_size,
+                scope="process",
+            )
+        if self._sharded_bf16:
+            options = get_current_vllm_config().additional_config or {}
+            rows = options.get("bf16_indexer_query_rows_per_tile", DEFAULT_QUERY_ROWS_PER_TILE)
+            if type(rows) is not int or rows not in (16, 32):
+                raise ValueError("bf16_indexer_query_rows_per_tile must be 16 or 32.")
+            self._query_rows_per_tile = rows
         self._local_topk = False
         self._dcp_interleave = parallel_config.cp_kv_cache_interleave_size
         if self._sharded_dcp:
@@ -284,6 +359,11 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             expected_heads = getattr(text_config, "index_n_heads", getattr(text_config, "index_num_heads", self.n_head))
             if self.n_head != expected_heads:
                 raise ValueError("Sharded QLI requires complete replicated indexer heads on every DCP rank.")
+            if not self._sharded_bf16 and (not self.enable_sparse_li_c8 or self.enable_sparse_li_c4):
+                raise ValueError(
+                    f"Sharded Kimi indexer layer {self.k_cache.prefix} requires native C8 QLI "
+                    "or Kimi K3.1 with a BF16 model and indexer_kv_dtype=bf16."
+                )
 
         # The LI C8 Hadamard matrices are created while the sleep-mode weights
         # mem-pool is active and are read by every forward, so they must survive
@@ -293,14 +373,80 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         # its device storage is discarded and remapped empty.
         self.register_buffer("q_hadamard", None, persistent=False)
         self.register_buffer("k_hadamard", None, persistent=False)
-        hf_config = get_current_vllm_config().model_config.hf_config
-        self._is_kimi_k31 = hf_config.model_type == "kimi_k31" or getattr(type(hf_config), "is_kimi_k31", False)
         self._q_stream: torch.npu.Stream | None = None
         self._fused_k_cache: Callable[..., None] | None = None
 
     @property
     def enable_sparse_li_quant(self) -> bool:
         return self.enable_sparse_li_c8 or self.enable_sparse_li_c4
+
+    def _bf16_li_v2_config_reason(self, config: VllmConfig) -> str | None:
+        if not self._is_kimi_k31:
+            return "model"
+        if self.enable_sparse_li_quant:
+            return "quantized_indexer"
+        if not _uses_kimi_k31_bf16_indexer(config):
+            return "indexer_dtype"
+        if self.use_pcp or self._dsa_cp_active:
+            return "pcp_or_dsa_cp"
+        if not self._sharded_bf16 and config.parallel_config.decode_context_parallel_size != 1:
+            return "replicated_dcp"
+        if not (1 <= self.n_head <= 64 and self.head_dim == 128 and self.topk_tokens == 2048):
+            return "indexer_geometry"
+        if not is_950():
+            return "requires_ascend_950"
+        return get_lightning_indexer_v2_unavailable_reason()
+
+    @staticmethod
+    def _bf16_li_v2_batch_reason(query: torch.Tensor, key: torch.Tensor, table: torch.Tensor) -> str | None:
+        if query.shape[0] == 0 or key.shape[0] == 0 or table.numel() == 0:
+            return "empty_input"
+        if query.dtype != torch.bfloat16 or key.dtype != torch.bfloat16:
+            return "runtime_dtype"
+        if key.shape[1:] != (128, 1, 128) or key.stride(-1) != 1 or key.stride(1) != 128 or key.stride(0) < 128 * 128:
+            return "kv_layout"
+        return None
+
+    def _log_li_v2_route(
+        self,
+        route: str,
+        reason: str | None,
+        metadata: AscendSFAIndexerMetadata,
+        query: torch.Tensor,
+        key: torch.Tensor | None = None,
+        *,
+        windows: int = 0,
+        scorer_calls: int = 0,
+        sort_elements: int = 0,
+    ) -> None:
+        if not self._is_kimi_k31:
+            return
+        # Report the first example of each decision per layer and graph mode.
+        # Only inspect host-side tensor descriptors, including during capture.
+        decision = (route, reason, metadata.full_graph_mode)
+        if decision in self._li_v2_logged:
+            return
+        self._li_v2_logged.add(decision)
+        logger.info(
+            "Kimi K3.1 LightningIndexerV2 stage=forward route=%s reason=%s layer=%s capture_metadata=%s "
+            "query_rows=%s actual_tokens=%s query_dtype=%s kv_dtype=%s kv_shape=%s kv_stride=%s "
+            "table_shape=%s windows=%s scorer_calls=%s sort_elements=%s sort_limit=%s",
+            route,
+            reason,
+            self.k_cache.prefix,
+            metadata.full_graph_mode,
+            query.shape[0],
+            metadata.num_actual_tokens,
+            query.dtype,
+            key.dtype if key is not None else None,
+            tuple(key.shape) if key is not None else None,
+            key.stride() if key is not None else None,
+            tuple(metadata.block_table.shape),
+            windows,
+            scorer_calls,
+            sort_elements,
+            _BF16_LI_V2_MAX_SORT_ELEMENTS,
+        )
 
     def process_weights_after_loading(self) -> None:
         if not self.enable_sparse_li_quant:
@@ -575,6 +721,98 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 scale_handle.wait()
         return k_li, k_li_scale, slot_mapping
 
+    @staticmethod
+    def _get_bf16_li_v2_cache() -> dict:
+        context = get_forward_context()
+        cache = getattr(context, "bf16_li_v2_plans", None)
+        if cache is None:
+            cache = context.bf16_li_v2_plans = {}
+        return cache
+
+    def _get_bf16_li_v2_causal_inputs(
+        self, indexer_metadata: AscendSFAIndexerMetadata, num_rows: int, padded: bool
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]:
+        cu_query = indexer_metadata.query_start_loc
+        lengths = indexer_metadata.actual_seq_lengths_key
+        assert cu_query is not None and lengths is not None and lengths.numel() > 0
+        cache = AscendSFAIndexerBackend._get_bf16_li_v2_cache()
+        key = (
+            "causal",
+            id(indexer_metadata),
+            id(cu_query),
+            id(lengths),
+            self.n_head,
+            self.topk_tokens,
+            num_rows,
+            padded,
+        )
+        owner = self.k_cache.prefix
+        cached = cache.get(key)
+        if cached is None or cached[0] == owner:
+            used_query = None
+            if padded:
+                # Live requests have KV length >= their query length. RunnerV2
+                # clears the KV length of each dummy request on every replay.
+                used_query = torch.minimum(cu_query.diff(), lengths)
+                # Earlier producers describe only the live prefix. Assign the
+                # trailing storage to the last request while keeping its valid
+                # length and right-aligned causal positions from the original.
+                cu_query = cu_query.clone()
+                cu_query[-1] = num_rows
+            kwargs = {"seqused_q": used_query} if padded else {}
+            metadata = torch.ops._C_ascend.npu_lightning_indexer_v2_metadata(
+                cu_query,
+                lengths,
+                self.n_head,
+                self.topk_tokens,
+                True,
+                metadata_size=self._li_v2_metadata_size,
+                **kwargs,
+            )
+            cached = (owner, (cu_query, lengths, used_query, metadata))
+            cache[key] = cached
+        return cached[1]
+
+    def _get_bf16_li_v2_plan(
+        self, indexer_metadata: AscendSFAIndexerMetadata, key_cache: torch.Tensor
+    ) -> LightningIndexerV2Plan:
+        request_rows = indexer_metadata.request_rows
+        lengths = indexer_metadata.local_visible_lengths
+        assert request_rows is not None and lengths is not None
+        table = indexer_metadata.block_table
+        num_pages, page_size = key_cache.shape[:2]
+        cache = AscendSFAIndexerBackend._get_bf16_li_v2_cache()
+        key = (
+            id(indexer_metadata),
+            id(table),
+            id(request_rows),
+            id(lengths),
+            indexer_metadata.max_local_indexer_pages,
+            indexer_metadata.first_valid_indexer_page,
+            num_pages,
+            page_size,
+            self.n_head,
+        )
+        owner = self.k_cache.prefix
+        cached = cache.get(key)
+        # Warmup and capture can share a forward context. The first consuming
+        # layer must record the metadata operations again during capture.
+        if cached is None or cached[0] == owner:
+            assert self._li_v2_metadata_size is not None
+            plan = build_lightning_indexer_v2_plan(
+                table[:, : indexer_metadata.max_local_indexer_pages],
+                request_rows,
+                lengths,
+                num_pages,
+                page_size,
+                indexer_metadata.first_valid_indexer_page,
+                self.n_head,
+                self._li_v2_metadata_size,
+            )
+            cached = (owner, plan)
+            cache[key] = cached
+        return cached[1]
+
     def _get_local_qli_inputs(
         self, indexer_metadata: AscendSFAIndexerMetadata
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -832,6 +1070,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         else:
             self.write_cache(k_li, k_li_scale, slot_mapping, indexer_metadata.cache_scatter_indices)
         if not compute_topk:
+            self._log_li_v2_route("skip_topk", "topk_not_requested", indexer_metadata, hidden_states)
             return None
 
         assert self.wk_weights_proj is not None
@@ -854,12 +1093,74 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
 
         topk_selector = getattr(indexer_metadata, "topk_selector", None)
         if topk_selector is not None:
+            self._log_li_v2_route("custom_selector", "metadata_selector", indexer_metadata, q_li)
             return topk_selector(q_li, weights, self, indexer_metadata, q_li_scale)
+        key_cache = self.k_cache.kv_cache[INDEXER_K_CACHE_SLOT]
+        reason = self._li_v2_disabled or self._bf16_li_v2_batch_reason(q_li, key_cache, indexer_metadata.block_table)
         if self._sharded_dcp:
             from vllm_ascend.attention.context_parallel.sharded_indexer import distributed_topk
 
-            if not self.enable_sparse_li_c8 or self.enable_sparse_li_c4:
-                raise NotImplementedError("Sharded Kimi indexer requires the native C8 QLI path.")
+            if self._sharded_bf16:
+                assert indexer_metadata.local_visible_lengths is not None
+                table = indexer_metadata.block_table[:, : indexer_metadata.max_local_indexer_pages]
+                width = max(self.topk_tokens, table.shape[1] * key_cache.shape[1])
+                sort_elements = q_li.shape[0] * width
+                if reason is None:
+                    if table.shape[1] == 0:
+                        reason = "no_local_pages"
+                    elif indexer_metadata.request_rows is None:
+                        reason = "missing_request_rows"
+                    elif sort_elements > _BF16_LI_V2_MAX_SORT_ELEMENTS:
+                        reason = "sort_workspace_limit"
+                if reason is None:
+                    self._log_li_v2_route("enter_dcp_windows", None, indexer_metadata, q_li, key_cache)
+                    plan = self._get_bf16_li_v2_plan(indexer_metadata, key_cache)
+                    indices, scores = lightning_indexer_v2_candidates(
+                        q_li, weights, key_cache, plan, self.topk_tokens, for_dcp_merge=True
+                    )
+                    self._log_li_v2_route(
+                        "dispatched_dcp_windows",
+                        None,
+                        indexer_metadata,
+                        q_li,
+                        key_cache,
+                        windows=plan.windows,
+                        scorer_calls=1,
+                        sort_elements=sort_elements,
+                    )
+                else:
+                    self._log_li_v2_route(
+                        "bf16_paged_fallback",
+                        reason,
+                        indexer_metadata,
+                        q_li,
+                        key_cache,
+                        sort_elements=sort_elements,
+                    )
+                    indices, scores = bf16_paged_indexer_candidates(
+                        q_li,
+                        weights,
+                        key_cache,
+                        table,
+                        indexer_metadata.actual_seq_lengths_query,
+                        indexer_metadata.local_visible_lengths,
+                        self.topk_tokens,
+                        first_valid_page=indexer_metadata.first_valid_indexer_page,
+                        full_graph=indexer_metadata.full_graph_mode,
+                        query_rows_per_tile=self._query_rows_per_tile,
+                        request_rows=indexer_metadata.request_rows,
+                    )
+                return distributed_topk(
+                    indices,
+                    scores,
+                    get_dcp_group(),
+                    self.topk_tokens,
+                    self._dcp_interleave,
+                    return_local=self._local_topk,
+                    # The BF16 scorer already broke ties by ascending local ID.
+                    input_sorted=True,
+                )
+            self._log_li_v2_route("quantized_dcp", reason, indexer_metadata, q_li, key_cache)
             cu_seqlens_q, seqused_k, qli_metadata = self._get_local_qli_inputs(indexer_metadata)
             if indexer_metadata.qli_dcp_args is not None:
                 indices, scores = DeviceOperator.indexer_select_dcp_candidates(
@@ -915,6 +1216,35 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 self._dcp_interleave,
                 return_local=self._local_topk,
             )
+        padded = reason is None and (
+            q_li.shape[0] != indexer_metadata.num_actual_tokens
+            or indexer_metadata.full_graph_mode
+            or get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL
+        )
+        if padded:
+            reason = self._li_v2_padding_disabled
+        if reason is None:
+            route = "causal_padded" if padded else "causal"
+            self._log_li_v2_route("enter_" + route, None, indexer_metadata, q_li, key_cache)
+            cu_query, lengths, used_query, tiling = self._get_bf16_li_v2_causal_inputs(
+                indexer_metadata, q_li.shape[0], padded
+            )
+            indices, _ = torch.ops._C_ascend.npu_lightning_indexer_v2(
+                q_li.contiguous(),
+                key_cache,
+                weights.float().contiguous(),
+                cu_query,
+                lengths,
+                indexer_metadata.block_table.contiguous(),
+                tiling,
+                self.topk_tokens,
+                causal=True,
+                return_values=False,
+                **({"seqused_q": used_query} if padded else {}),
+            )
+            self._log_li_v2_route("dispatched_" + route, None, indexer_metadata, q_li, key_cache, scorer_calls=1)
+            return indices
+        self._log_li_v2_route("device_postprocess", reason, indexer_metadata, q_li, key_cache)
         return DeviceOperator.indexer_select_post_process(
             q_li,
             q_li_scale,
@@ -957,6 +1287,11 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         # Match the logical block size selected for BlockTable.
         self.kernel_block_size = select_common_block_size(kv_cache_spec.block_size, [AscendSFAIndexerBackend])
         self.use_rope = getattr(vllm_config.model_config.hf_text_config, "index_rope_dim", None) != 0
+        # The runner reshapes a scale-free indexer allocation directly into
+        # dense K pages. _write_cache_tensor addresses them with flat slots.
+        self._needs_scatter_indices = not (
+            isinstance(kv_cache_spec, AscendSFAIndexerCacheSpec) and kv_cache_spec.scale_dim == 0
+        )
         scheduler_config = vllm_config.scheduler_config
         self.decode_threshold = 1
         self.speculative_config = vllm_config.speculative_config
@@ -966,6 +1301,13 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
 
         self.use_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
         self.use_dsa_cp = enable_dsa_cp()
+        if _uses_kimi_k31_bf16_indexer(vllm_config):
+            logger.info_once(
+                "Kimi K3.1 BF16 indexer metadata cache_write_indices=%s indexer_rope=%s",
+                "block_token" if self._needs_scatter_indices else "flat_slots",
+                "enabled" if self.use_rope else "disabled",
+                scope="process",
+            )
         self._is_pcp_decode_sharded = is_pcp_decode_sharding_enabled(vllm_config)
         self._group_metadata_buffers: dict[
             object,
@@ -977,7 +1319,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         self._dsa_cp_seq_buffers: dict[object, tuple[torch.Tensor, torch.Tensor]] = {}
         self._dcp_block_table_buffers: dict[object, torch.Tensor] = {}
         self._dcp_slot_mapping_buffers: dict[object, torch.Tensor] = {}
-        self._sharded_seq_buffers: dict[object, tuple[torch.Tensor, torch.Tensor]] = {}
+        self._sharded_seq_buffers: dict[object, tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]] = {}
         self._pcp_indexer_slot_mapping_buffers: dict[object, torch.Tensor] = {}
         self._lim_token_masks: dict[object, CpuGpuBuffer] = {}
         self._cache_scatter_indices_buffers: dict[object, torch.Tensor] = {}
@@ -1009,14 +1351,18 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
                     max_num_reqs * (spec_tokens + 1) + 1,
                 )
         self.use_sharded_dcp = enable_sfa_dcp_sharded_indexer(vllm_config)
-        self.use_native_dcp_qli = self.use_sharded_dcp and DeviceOperator.native_dcp_indexer
+        self.use_sharded_bf16 = self.use_sharded_dcp and _uses_kimi_k31_bf16_indexer(vllm_config)
+        physical_block_size = getattr(kv_cache_spec, "block_table_block_size", None) or kv_cache_spec.block_size
+        self.first_valid_indexer_page = physical_block_size // self.kernel_block_size
+        self.use_native_dcp_qli = (
+            self.use_sharded_dcp and not self.use_sharded_bf16 and DeviceOperator.native_dcp_indexer
+        )
         self.use_dcp = enable_sfa_dcp_replicated_indexer(vllm_config) and not self.use_sharded_dcp
         if not self.use_dcp:
             return
 
         self.dcp_size = vllm_config.parallel_config.decode_context_parallel_size
         self.replicated_view_block_size = self.kernel_block_size
-        physical_block_size = getattr(kv_cache_spec, "block_table_block_size", None) or kv_cache_spec.block_size
         if physical_block_size % self.replicated_view_block_size != 0:
             raise RuntimeError(
                 "SFA replicated indexer metadata requires the physical block "
@@ -1049,6 +1395,10 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         vllm_config: VllmConfig,
         kv_cache_spec: AttentionSpec,
     ) -> AttentionCGSupport:
+        if enable_sfa_dcp_sharded_indexer(vllm_config) and _uses_kimi_k31_bf16_indexer(vllm_config):
+            if vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY:
+                return AttentionCGSupport.UNIFORM_BATCH
+            return AttentionCGSupport.NEVER
         speculative_config = vllm_config.speculative_config
         if (
             speculative_config is not None
@@ -1361,7 +1711,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
     def defer_device_metadata(self, *, in_graph: bool = False):
         """Opt in only inside V2's target build scope, never its draft builders."""
         was_enabled = self._device_metadata_enabled
-        self._device_metadata_enabled = self.use_sharded_dcp
+        self._device_metadata_enabled = self.use_sharded_dcp and not self.use_sharded_bf16
         try:
             yield
         finally:
@@ -1434,11 +1784,14 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
     def build_for_cudagraph_capture(
         self,
         common_attn_metadata: CommonAttentionMetadata,
+        *,
+        full_graph_mode: bool = True,
         **kwargs,
     ) -> AscendSFAIndexerMetadata:
         return self.build(
             common_prefix_len=0,
             common_attn_metadata=common_attn_metadata,
+            full_graph_mode=full_graph_mode,
             **kwargs,
         )
 
@@ -1508,7 +1861,9 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         num_decode_tokens: int,
         is_pcp_sharded: bool,
         buffer_key: object,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | None:
+        if not self._needs_scatter_indices:
+            return None
         slots = slot_mapping
         if self.use_pcp:
             # Match _gather_cache_inputs / _gather_prefill_cache_inputs without
@@ -1550,6 +1905,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         buffer_key: object,
         use_cached_rope: bool,
         copy_rope: bool,
+        full_graph_mode: bool = False,
         **kwargs,
     ) -> AscendSFAIndexerMetadata:
         num_reqs = common_attn_metadata.num_reqs
@@ -1577,7 +1933,9 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
                 buffer_key,
             )
         self._mask_lim_slot_mapping(common_attn_metadata, slot_mapping, buffer_key)
-        input_positions = common_attn_metadata.positions[:num_input_tokens].long()
+        input_positions = common_attn_metadata.positions[:num_input_tokens]
+        if self.use_rope:
+            input_positions = input_positions.long()
         block_size = self.kernel_block_size
 
         cos, sin = get_cos_and_sin_mla(input_positions, use_cache=use_cached_rope, use_rope=self.use_rope)
@@ -1589,12 +1947,21 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         actual_seq_lengths_key = seq_lens
         query_start_loc = common_attn_metadata.query_start_loc[: num_reqs + 1]
         local_visible = None
+        request_rows = None
+        max_local_indexer_pages = None
         qli_dcp_args = None
         if self.use_sharded_dcp:
             from vllm_ascend.ops.triton.sharded_indexer import build_local_key_lengths, build_local_lengths
 
             group = get_dcp_group()
             interleave = self.vllm_config.parallel_config.cp_kv_cache_interleave_size
+            if self.use_sharded_bf16 and not full_graph_mode:
+                upper_bound = common_attn_metadata.max_seq_len
+                complete_cycles, tail = divmod(upper_bound, group.world_size * interleave)
+                local_upper_bound = complete_cycles * interleave + min(
+                    max(tail - group.rank_in_group * interleave, 0), interleave
+                )
+                max_local_indexer_pages = (local_upper_bound + block_size - 1) // block_size
             buffers = self._sharded_seq_buffers.get(buffer_key)
             if buffers is None:
                 buffers = (
@@ -1604,9 +1971,12 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
                         dtype=torch.int32,
                         device=self.device,
                     ),
+                    torch.empty(self._slot_capacity, dtype=torch.int32, device=self.device)
+                    if self.use_sharded_bf16
+                    else None,
                 )
                 self._sharded_seq_buffers[buffer_key] = buffers
-            key_buffer, visible_buffer = buffers
+            key_buffer, visible_buffer, request_buffer = buffers
             if num_reqs > key_buffer.numel():
                 raise ValueError(f"Sharded indexer request count {num_reqs} exceeds capacity {key_buffer.numel()}")
             actual_seq_lengths_key = key_buffer[:num_reqs]
@@ -1620,12 +1990,16 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
                     cp_rank=group.rank_in_group,
                     cp_interleave=interleave,
                 )
-            elif get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE):
+            elif not self.use_sharded_bf16 and get_current_hardware_profile().supports(
+                HardwareCapability.NATIVE_INT8_SPARSE
+            ):
                 build_local_key_lengths(
                     seq_lens, actual_seq_lengths_key, group.world_size, group.rank_in_group, interleave
                 )
             else:
                 local_visible = visible_buffer[:num_input_tokens]
+                if request_buffer is not None:
+                    request_rows = request_buffer[:num_input_tokens]
                 build_local_lengths(
                     seq_lens,
                     cum_query_lens,
@@ -1634,6 +2008,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
                     group.world_size,
                     group.rank_in_group,
                     interleave,
+                    request_rows=request_rows,
                 )
         if self.use_dsa_cp and not self.use_pcp:
             (
@@ -1647,7 +2022,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
                 sin,
                 buffer_key,
             )
-        elif copy_rope:
+        elif self.use_rope and (copy_rope or (self.use_sharded_bf16 and full_graph_mode)):
             cos, sin = self._copy_rope_to_metadata_buffers(
                 cos,
                 sin,
@@ -1687,6 +2062,10 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             num_decode_tokens=num_decode_tokens,
             uses_pcp_sharded_layout=is_pcp_sharded,
             local_visible_lengths=local_visible,
+            request_rows=request_rows,
+            first_valid_indexer_page=self.first_valid_indexer_page,
+            max_local_indexer_pages=max_local_indexer_pages,
+            full_graph_mode=full_graph_mode,
             qli_dcp_args=qli_dcp_args,
             query_start_loc=query_start_loc,
         )
