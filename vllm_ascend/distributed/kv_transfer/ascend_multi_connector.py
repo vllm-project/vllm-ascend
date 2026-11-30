@@ -335,16 +335,19 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
 
     def update_state_after_alloc(self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int):
         chosen_connector = self._requests_to_connector.get(request.request_id, -1)
-        empty_blocks = blocks.new_empty()
         for i, connector in enumerate(self._connectors):
-            needs_full_blocks = i == chosen_connector or bool(
+            needs_full_lookup = i == chosen_connector or bool(
                 getattr(connector, "requires_full_blocks_on_update_after_alloc", False)
             )
-            connector.update_state_after_alloc(
-                request,
-                blocks if needs_full_blocks else empty_blocks,
-                num_external_tokens if needs_full_blocks else 0,
-            )
+            if needs_full_lookup:
+                connector.update_state_after_alloc(request, blocks, num_external_tokens)
+            else:
+                # Match upstream MultiConnector (vllm-project/vllm#46865):
+                # non-chosen connectors still observe the real blocks with
+                # num_external_tokens=0, so reuse-tracking connectors such as
+                # OffloadingConnector can detect reallocations of blocks with
+                # pending async stores (vllm-project/vllm#47046).
+                connector.update_state_after_alloc(request, blocks, 0)
 
     def get_num_new_matched_tokens(
         self,

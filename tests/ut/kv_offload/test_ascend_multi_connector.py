@@ -412,10 +412,7 @@ def test_kv_cache_events_combines_child_events_and_workers(num_event_sources):
 
 class _FakeBlocks:
     def __init__(self) -> None:
-        self.empty = object()
-
-    def new_empty(self):
-        return self.empty
+        self.blocks = ((object(),),)
 
 
 def _make_connector(*, requires_full_blocks: bool = False):
@@ -443,7 +440,29 @@ def test_update_state_after_alloc_forwards_full_blocks_to_observer():
         blocks,
         16,
     )
-    unrelated.update_state_after_alloc.assert_called_once_with(request, blocks.empty, 0)
+    unrelated.update_state_after_alloc.assert_called_once_with(request, blocks, 0)
+
+
+def test_update_state_after_alloc_lets_unchosen_connector_track_allocated_blocks():
+    """Regression test for vllm-project/vllm-ascend#23916.
+
+    An unchosen OffloadingConnector must still see the real blocks (with
+    num_external_tokens=0) so its scheduler records every allocated block id,
+    mirroring upstream MultiConnector (vllm-project/vllm#46865) and
+    OffloadingConnectorScheduler (vllm-project/vllm#47046).
+    """
+    offloading = _make_connector()
+    chosen = _make_connector()
+    connector = AscendMultiConnector.__new__(AscendMultiConnector)
+    connector._connectors = [offloading, chosen]
+    connector._requests_to_connector = {"req-0": 1}
+    request = SimpleNamespace(request_id="req-0")
+    blocks = _FakeBlocks()
+
+    connector.update_state_after_alloc(request, blocks, num_external_tokens=16)
+
+    offloading.update_state_after_alloc.assert_called_once_with(request, blocks, 0)
+    chosen.update_state_after_alloc.assert_called_once_with(request, blocks, 16)
 
 
 def test_update_state_after_alloc_forwards_observer_without_chosen_connector():
