@@ -166,6 +166,18 @@ class TestAscendW4A8MXFP4MoEMethod(TestBase):
         self.mock_nz_npu.float4_e2m1fn_x2 = 296
         self.mock_nz_npu.npu_format_cast.side_effect = lambda tensor, *args, **kwargs: tensor
 
+    def test_validate_weight_shapes_for_swiglu_mxfp_quant(self):
+        layer = nn.Module()
+        layer.activation = MoEActivation.SILU
+        self.scheme.group_size = 32
+
+        with self.assertRaisesRegex(ValueError, r"npu_swiglu_group_quant.*got 288.*--enable-expert-parallel"):
+            self.scheme.validate_weight_shapes(layer, 288)
+
+        self.scheme.validate_weight_shapes(layer, 256)
+        layer.activation = MoEActivation.SITU
+        self.scheme.validate_weight_shapes(layer, 288)
+
     def test_v2_eplb_uses_expert_weight_list(self):
         vllm_config = create_mock_vllm_config()
         vllm_config.parallel_config.enable_eplb = True
