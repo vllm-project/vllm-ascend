@@ -1,0 +1,18 @@
+pr: 23878
+entries:
+  - category: feature
+    text: >-
+      Added DeepSeek-V4.1 W4A4 checkpoint support on Ascend 950DT. Checkpoints
+      whose text config is `deepseek_v41_text` now load their MXFP8 linears with
+      32x32 block scales, and candidate indexer sources with a compression ratio
+      greater than one use the folded FP4 index cache, so the A5 packed FP4 main
+      KV cache (320 B/token) is selected automatically.
+    model: deepseek-v4.1
+    hardware: [A5]
+    highlight: true
+  - category: bugfix
+    text: >-
+      DeepSeek-V4.1 now uses `FULL_DECODE_ONLY` CUDA graphs instead of the
+      default `FULL_AND_PIECEWISE` mode. Piecewise prefill capture could not
+      submit the device-side attention metadata and failed at engine startup;
+      decode batches keep full graphs and prefill/mixed batches run eagerly.
