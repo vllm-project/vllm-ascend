@@ -227,9 +227,6 @@ def build_compressor_metadata_out(
     )
 
 
-_LIMITED_AUX_STREAM_IDS: set[tuple[object, object, int]] = set()
-
-
 def _stream_identity(stream: object) -> tuple[object, object, int]:
     return (
         getattr(stream, "device_type", None),
@@ -253,16 +250,12 @@ def _ensure_aux_stream_vector_limit(stream: torch.npu.Stream) -> torch.npu.Strea
             cur = None
         if cur is not None and _stream_identity(stream) == _stream_identity(cur):
             return stream
-    stream_key = _stream_identity(stream)
-    if stream_key in _LIMITED_AUX_STREAM_IDS:
-        return stream
     set_limit = getattr(torch_npu.npu, "set_stream_limit", None)
     if callable(set_limit):
         try:
             from vllm_ascend.ops.triton.dsv41_swa_rope import swa_aux_vector_core_budget
 
             set_limit(stream, -1, swa_aux_vector_core_budget())
-            _LIMITED_AUX_STREAM_IDS.add(stream_key)
         except Exception:
             pass
     return stream
@@ -271,8 +264,8 @@ def _ensure_aux_stream_vector_limit(stream: torch.npu.Stream) -> torch.npu.Strea
 def dsv4_dsa_overlap_stream() -> torch.npu.Stream:
     global _DSV4_DSA_OVERLAP_STREAM
     if _DSV4_DSA_OVERLAP_STREAM is None:
-        _DSV4_DSA_OVERLAP_STREAM = torch_npu.npu.Stream()
-    return _ensure_aux_stream_vector_limit(_DSV4_DSA_OVERLAP_STREAM)
+        _DSV4_DSA_OVERLAP_STREAM = _ensure_aux_stream_vector_limit(torch_npu.npu.Stream())
+    return _DSV4_DSA_OVERLAP_STREAM
 
 
 def _is_w8a8_dynamic(linear) -> bool:

@@ -306,9 +306,10 @@ def test_swa_aux_vector_core_budget_and_stream_limit(monkeypatch):
         raising=False,
     )
     fake_stream = object()
-    monkeypatch.setattr(dsa_v1, "_LIMITED_AUX_STREAM_IDS", set())
-    assert dsa_v1._ensure_aux_stream_vector_limit(fake_stream) is fake_stream
-    assert dsa_v1._ensure_aux_stream_vector_limit(fake_stream) is fake_stream
+    monkeypatch.setattr(dsa_v1, "_DSV4_DSA_OVERLAP_STREAM", None)
+    monkeypatch.setattr(torch_npu.npu, "Stream", lambda: fake_stream)
+    assert dsa_v1.dsv4_dsa_overlap_stream() is fake_stream
+    assert dsa_v1.dsv4_dsa_overlap_stream() is fake_stream
     assert calls == [(fake_stream, -1, 8)]
 
     # Main stream (including distinct wrapper with same NPU stream identity) must never be throttled.
@@ -317,14 +318,13 @@ def test_swa_aux_vector_core_budget_and_stream_limit(monkeypatch):
     aux_stream = SimpleNamespace(device_type=20, device_index=0, stream_id=202)
     aux_alias = SimpleNamespace(device_type=20, device_index=0, stream_id=202)
     monkeypatch.setattr(torch_npu.npu, "current_stream", lambda: main_stream, raising=False)
-    monkeypatch.setattr(dsa_v1, "_LIMITED_AUX_STREAM_IDS", set())
     calls.clear()
     assert dsa_v1._ensure_aux_stream_vector_limit(main_stream) is main_stream
     assert dsa_v1._ensure_aux_stream_vector_limit(main_alias) is main_alias
     assert calls == []
     assert dsa_v1._ensure_aux_stream_vector_limit(aux_stream) is aux_stream
     assert dsa_v1._ensure_aux_stream_vector_limit(aux_alias) is aux_alias
-    assert calls == [(aux_stream, -1, 8)]
+    assert calls == [(aux_stream, -1, 8), (aux_alias, -1, 8)]
 
 
 def test_store_swa_with_rope_caps_persistent_grid(monkeypatch):
@@ -344,6 +344,7 @@ def test_store_swa_with_rope_caps_persistent_grid(monkeypatch):
 
     monkeypatch.setattr(dsv41_swa_rope, "swa_aux_vector_core_budget", lambda: 8)
     monkeypatch.setattr(dsv41_swa_rope, "_store_swa_with_rope_kernel", _FakeKernel())
+    monkeypatch.setattr(dsv41_swa_rope.triton, "next_power_of_2", lambda n: 1 << (n - 1).bit_length(), raising=False)
 
     for num_tokens, expected_grid in ((6, (6,)), (384, (8,))):
         kv = torch.empty((num_tokens, 512), dtype=torch.bfloat16)

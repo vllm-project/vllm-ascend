@@ -1,0 +1,4 @@
+pr: 23464
+entries:
+  - category: performance
+    text: DeepSeek V4.1 native BF16 SWA cache writes combine rotary embedding and cache updates while limiting auxiliary vector work, reducing separate launches and contention with decode computation.
