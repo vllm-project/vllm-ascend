@@ -1372,6 +1372,7 @@ def test_init_selects_prefetch_offloader(enforce_eager, offload_backend, use_asc
     vllm_config = SimpleNamespace(
         parallel_config=SimpleNamespace(enable_eplb=False, pipeline_parallel_size=1),
         speculative_config=None,
+        num_prefill_lookahead_tokens=0,
         offload_config=OffloadConfig(
             offload_backend=offload_backend,
             prefetch=PrefetchOffloadConfig(offload_group_size=2, offload_num_in_group=1),
@@ -1447,6 +1448,7 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
 
     vllm_config = SimpleNamespace(
         parallel_config=SimpleNamespace(enable_eplb=False, pipeline_parallel_size=2 if use_pp else 1),
+        num_prefill_lookahead_tokens=0,
         offload_config=OffloadConfig(),
     )
     ascend_config = SimpleNamespace(eplb_config=SimpleNamespace(load_collection_phase="all"), dump_config_path=None)
@@ -1544,8 +1546,10 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
 
 @pytest.mark.parametrize("method", ["mtp", "ngram", "ngram_gpu"])
 def test_init_spec_pp_full_graph_and_speculator(method):
+    lookahead = 3 if method == "mtp" else 0
     vllm_config = SimpleNamespace(
         parallel_config=SimpleNamespace(enable_eplb=True, pipeline_parallel_size=2),
+        num_prefill_lookahead_tokens=lookahead,
         offload_config=OffloadConfig(),
     )
     ascend_config = SimpleNamespace(eplb_config=SimpleNamespace(load_collection_phase="decode"), dump_config_path=None)
@@ -1605,6 +1609,7 @@ def test_init_spec_pp_full_graph_and_speculator(method):
     assert runner._dspark_prefill_progress == {}
     speculator_factory.assert_called_once_with(vllm_config, runner.device, runner.req_states)
     assert request_state_cls.call_args.kwargs["use_dense_all_token_ids"] is (method in ("ngram", "ngram_gpu"))
+    assert request_state_cls.call_args.kwargs["num_prefill_lookahead"] == max(1, lookahead)
     assert speculator.update_stream is runner.update_stream
     assert runner.sync_spec_pp_cpu_counts is True
     assert runner.pp_handler.broadcast_group is broadcast_group

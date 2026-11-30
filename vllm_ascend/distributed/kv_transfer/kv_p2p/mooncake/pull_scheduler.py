@@ -395,6 +395,8 @@ class MooncakeSchedulerRecvingThread(threading.Thread):
 class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
     """Scheduler-side Mooncake pull connector implementation."""
 
+    _mtp_prefill_lookahead_tokens = 0
+
     def __init__(
         self,
         vllm_config: "VllmConfig",
@@ -402,6 +404,12 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
         kv_cache_config: "KVCacheConfig",
     ) -> None:
         super().__init__(vllm_config, engine_id, kv_cache_config)
+
+        # Only the multi-module MTP speculator has prefill lookahead > 1.
+        lookahead = getattr(vllm_config, "num_prefill_lookahead_tokens", 0)
+        if lookahead > 1 and self.need_truncate:
+            self._mtp_prefill_lookahead_tokens = lookahead
+        self._mtp_prefill_handoffs: dict[str, tuple[int, tuple[int, ...]]] = {}
 
         # Requests waiting for the worker to start a READ transfer.
         self._reqs_need_recv: dict[str, tuple[Request, BlockIds, BlockIds, int]] = {}
@@ -446,8 +454,23 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
 
     def on_new_request(self, request: "Request") -> None:
         """Track remote KV leases from scheduler admission until receive completion."""
-        super().on_new_request(request)
         params = request.kv_transfer_params
+        lookahead = self._mtp_prefill_lookahead_tokens
+        if lookahead and params is not None and params.get("do_remote_decode"):
+            token_ids = request.prompt_token_ids
+            if (
+                not params.get("_p_side_truncated")
+                and request.num_prompt_tokens > lookahead
+                and token_ids is not None
+                and request.prompt_embeds is None
+                and not request.has_encoder_inputs
+            ):
+                tail = tuple(token_ids[-lookahead:])
+                self._truncate_request_for_prefill(request, lookahead)
+                self._mtp_prefill_handoffs[request.request_id] = (request.num_prompt_tokens, tail)
+        else:
+            super().on_new_request(request)
+
         if (
             self._heartbeat_thread is not None
             and params is not None
@@ -468,6 +491,33 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
             self._heartbeat_thread.add_request(
                 request.request_id, params["remote_host"], params["remote_port"], params["remote_request_id"]
             )
+
+    def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int, bool]:
+        params = request.kv_transfer_params
+        lookahead = self._mtp_prefill_lookahead_tokens
+        if not params or not params.get("do_remote_prefill") or params.get("do_virtual"):
+            return super().get_num_new_matched_tokens(request, num_computed_tokens)
+
+        remote_lookahead = params.get("mtp_prefill_lookahead_tokens")
+        if not lookahead and remote_lookahead is None:
+            return super().get_num_new_matched_tokens(request, num_computed_tokens)
+
+        params["num_computed_tokens"] = num_computed_tokens
+        remote_count = params.get("remote_num_prompt_tokens")
+        if (
+            not lookahead
+            or type(remote_count) is not int
+            or remote_count != request.num_prompt_tokens - lookahead
+            or remote_count <= 0
+            or type(remote_lookahead) is not int
+            or remote_lookahead != lookahead
+            or not any(params.get("remote_block_ids") or ())
+        ):
+            # An old or incompatible producer cannot supply valid draft KV.
+            # The regular zero-token allocation path releases its lease.
+            return 0, False
+        count = max(remote_count - num_computed_tokens, 0)
+        return count, count > 0
 
     def _validate_remote_lease_duration(self, remote_duration: Any, host: str, port: int) -> None:
         """Validate a new producer configuration before any heartbeat or READ."""
@@ -496,6 +546,8 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
         self._reqs_in_batch.clear()
         self._reqs_recv_info.clear()
         self._validated_producer_leases.clear()
+        if self._mtp_prefill_lookahead_tokens:
+            self._mtp_prefill_handoffs.clear()
 
     def set_xfer_handshake_metadata_from_workers(
         self,
@@ -583,6 +635,22 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
     def build_connector_meta(self, scheduler_output: SchedulerOutput) -> KVConnectorMetadata:
         meta = MooncakeConnectorMetadata()
 
+        if self._mtp_prefill_lookahead_tokens and self._mtp_prefill_handoffs:
+            cached = scheduler_output.scheduled_cached_reqs
+            computed = dict(zip(cached.req_ids, cached.num_computed_tokens, strict=True))
+            computed.update((req.req_id, req.num_computed_tokens) for req in scheduler_output.scheduled_new_reqs)
+            for req_id, num_scheduled in scheduler_output.num_scheduled_tokens.items():
+                handoff = self._mtp_prefill_handoffs.get(req_id)
+                if handoff is None:
+                    continue
+                prefix_length, tail = handoff
+                start = computed[req_id]
+                if start >= prefix_length:
+                    continue
+                padded = len(scheduler_output.scheduled_spec_decode_tokens.get(req_id, ()))
+                end = start + num_scheduled - padded
+                meta.mtp_prefill_lookahead_token_ids[req_id] = tail if end == prefix_length else ()
+
         for (
             req_id,
             (req, block_ids, full_block_ids, num_external_tokens),
@@ -609,6 +677,7 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
     ) -> tuple[bool, dict[str, Any] | None]:
         """Release unstarted consumer transfers or expose completed producer blocks."""
         params = request.kv_transfer_params
+        handoff = self._mtp_prefill_handoffs.pop(request.request_id, None) if self._mtp_prefill_lookahead_tokens else None
         if params is not None and params.get("do_virtual", False) and self.kv_transfer_config.is_kv_consumer:
             # Health probes never own remote KV blocks or a producer lease.
             self._reqs_need_recv.pop(request.request_id, None)
@@ -654,6 +723,10 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
         ):
             return False, None
 
+        if self._mtp_prefill_lookahead_tokens and handoff is None:
+            # Leave short and embedding-based prompts to D's normal prefill.
+            return False, {"do_remote_prefill": False, "do_remote_decode": False}
+
         prompt_token_ids = request.prompt_token_ids or []
         prompt_len = len(prompt_token_ids)
         computed_block_ids = self._get_transfer_block_ids(block_ids, prompt_len)
@@ -671,7 +744,7 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
                 raise RuntimeError("Mooncake scheduler metadata has not been initialized")
             self._sending_thread.add_delayed_request(request.request_id)
 
-        return delay_free_blocks, {
+        remote_params = {
             "do_remote_prefill": True,
             "do_remote_decode": False,
             "remote_block_ids": computed_block_ids,
@@ -683,6 +756,9 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
             "remote_kv_lease_duration": self._kv_lease_duration,
             "last_token_id": request.output_token_ids[-1],
         }
+        if handoff is not None:
+            remote_params["mtp_prefill_lookahead_tokens"] = len(handoff[1])
+        return delay_free_blocks, remote_params
 
     def update_connector_output(
         self,

@@ -31,6 +31,7 @@ from vllm.compilation.cuda_graph import CUDAGraphWrapper
 from vllm.config import VllmConfig
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
+from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiKVConnectorMetadata
 from vllm.distributed.parallel_state import get_pp_group
 from vllm.distributed.utils import get_distributed_timeout_or_none
 from vllm.logger import logger
@@ -78,6 +79,7 @@ from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import MooncakeConnectorMetadata
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     bind_dspark_context_receiver,
     configure_dspark_kv_transfer,
@@ -269,6 +271,7 @@ class NPUModelRunner(GPUModelRunner):
             num_speculative_steps=self.num_speculative_steps,
             vocab_size=self.vocab_size,
             device=self.device,
+            num_prefill_lookahead=max(1, self.vllm_config.num_prefill_lookahead_tokens),
             use_dense_all_token_ids=(
                 self.speculative_config is not None and self.speculative_config.method in ("ngram", "ngram_gpu")
             ),
@@ -795,6 +798,10 @@ class NPUModelRunner(GPUModelRunner):
         forward_failed = True
         with dp_coordination_context:
             d2h_retire(self, getattr(scheduler_output, "preempted_req_ids", None))
+            skip_drafts = scheduler_output.skip_drafts
+            if self._mtp_prefill_lookahead(scheduler_output):
+                # Draft KV is consumed on D even if P won't verify the proposals.
+                scheduler_output.skip_drafts = False
             try:
                 output = super().execute_model(
                     scheduler_output,
@@ -808,6 +815,7 @@ class NPUModelRunner(GPUModelRunner):
                 )
                 forward_failed = False
             finally:
+                scheduler_output.skip_drafts = skip_drafts
                 finish_execution = getattr(self.model_state, "finish_execution", None)
                 if finish_execution is not None:
                     finish_execution(failed=forward_failed)
@@ -1222,6 +1230,15 @@ class NPUModelRunner(GPUModelRunner):
 
         return input_batch
 
+    @staticmethod
+    def _mtp_prefill_lookahead(scheduler_output: SchedulerOutput) -> dict[str, tuple[int, ...]] | None:
+        metadata = scheduler_output.kv_connector_metadata
+        children = metadata.metadata if isinstance(metadata, MultiKVConnectorMetadata) else (metadata,)
+        for child in children:
+            if isinstance(child, MooncakeConnectorMetadata) and child.mtp_prefill_lookahead_token_ids:
+                return child.mtp_prefill_lookahead_token_ids
+        return None
+
     def prepare_inputs(
         self,
         scheduler_output: SchedulerOutput,
@@ -1231,7 +1248,9 @@ class NPUModelRunner(GPUModelRunner):
     ) -> AscendInputBatch:
         # vLLM #56456 added num_active_loras to prepare_inputs on main; it
         # only feeds FastPrefillHelper, which this Ascend path does not use.
-        return self._prepare_inputs_impl(scheduler_output, batch_req_state, batch_desc)
+        input_batch = self._prepare_inputs_impl(scheduler_output, batch_req_state, batch_desc)
+        input_batch.mtp_prefill_lookahead_token_ids = self._mtp_prefill_lookahead(scheduler_output)
+        return input_batch
 
     def prepare_dummy_attn(
         self, input_batch: AscendInputBatch, valid_state_slots: bool = False

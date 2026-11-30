@@ -25,6 +25,7 @@ def test_request_state_preserves_dense_history_option(dense):
         num_speculative_steps,
         vocab_size,
         device,
+        num_prefill_lookahead=1,
         use_dense_all_token_ids=False,
     ):
         self.num_computed_tokens_np = counts
@@ -35,3 +36,14 @@ def test_request_state_preserves_dense_history_option(dense):
     assert dense_options == [dense]
     state.num_computed_tokens_cpu[0] = 7
     assert counts[0] == 7
+
+
+@pytest.mark.parametrize("lookahead", [1, 3])
+def test_request_state_allocates_prefill_lookahead_rows(lookahead):
+    with (
+        patch("vllm.v1.worker.gpu.states.UvaBackedTensor"),
+        patch("vllm.v1.worker.gpu.states.StagedWriteTensor"),
+    ):
+        state = AscendRequestState(2, 32, 8, 3, 16, torch.device("cpu"), num_prefill_lookahead=lookahead)
+
+    assert state.next_prefill_tokens.shape == (lookahead, 2)

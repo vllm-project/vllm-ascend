@@ -1040,6 +1040,37 @@ def test_non_producer_requests_are_not_truncated(prefix_connector, params):
         assert request.num_prompt_tokens == 513
 
 
+def test_multi_module_mtp_handoff_keeps_prompt_tail_for_draft_kv():
+    scheduler = make_pull_scheduler()
+    scheduler.need_truncate = True
+    scheduler._mtp_prefill_lookahead_tokens = 3
+    scheduler._mtp_prefill_handoffs = {}
+    scheduler.kv_cache_config = SimpleNamespace(hash_block_size=128)
+    scheduler.vllm_config = SimpleNamespace(num_hash_lookahead_tokens=3)
+    producer = make_prefix_request(147, {"do_remote_decode": True})
+    scheduler.on_new_request(producer)
+    scheduler.on_new_request(producer)
+
+    assert producer.num_prompt_tokens == 144
+    assert producer.prompt_token_ids == list(range(144))
+
+    output = SimpleNamespace(
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=SimpleNamespace(req_ids=[producer.request_id], num_computed_tokens=[128]),
+        num_scheduled_tokens={producer.request_id: 16},
+        scheduled_spec_decode_tokens={},
+    )
+    assert scheduler.build_connector_meta(output).mtp_prefill_lookahead_token_ids == {
+        producer.request_id: (144, 145, 146)
+    }
+
+    lease = {"do_remote_prefill": True, "remote_num_prompt_tokens": 144, "remote_block_ids": ([1],)}
+    consumer = make_prefix_request(147, lease)
+    assert scheduler.get_num_new_matched_tokens(consumer, 128) == (0, False)
+    lease["mtp_prefill_lookahead_tokens"] = 3
+    assert scheduler.get_num_new_matched_tokens(consumer, 128) == (16, True)
+
+
 @pytest.mark.parametrize("need_truncate,num_tokens", [(False, 513), (True, 1)])
 def test_truncation_guards(prefix_connector, need_truncate, num_tokens):
     prefix_connector.connector_scheduler.need_truncate = need_truncate
@@ -1761,7 +1792,7 @@ def test_invalid_lease_configuration_fails_before_starting_threads(monkeypatch, 
         MooncakeBaseConnectorScheduler, "__init__", lambda self, *args: setattr(self, "kv_transfer_config", config)
     )
     with pytest.raises(ValueError, match="kv_lease_duration"):
-        MooncakePullConnectorScheduler(MagicMock(), "engine", MagicMock())
+        MooncakePullConnectorScheduler(MagicMock(num_prefill_lookahead_tokens=0), "engine", MagicMock())
 
 
 def test_heartbeat_batches_large_groups_and_reconnects_after_bad_ack(monkeypatch) -> None:
@@ -1978,7 +2009,7 @@ def test_consumer_always_starts_heartbeat_with_configured_interval(monkeypatch, 
     monkeypatch.setattr(pull_scheduler, "MooncakeSchedulerRecvingThread", create_receiver)
     heartbeat = MagicMock()
     monkeypatch.setattr(pull_scheduler, "MooncakeHeartbeatThread", heartbeat)
-    scheduler = MooncakePullConnectorScheduler(MagicMock(), "engine", MagicMock())
+    scheduler = MooncakePullConnectorScheduler(MagicMock(num_prefill_lookahead_tokens=0), "engine", MagicMock())
     logger.debug.assert_called_once()
     message, *args = logger.debug.call_args.args
     assert message % tuple(args) == (

@@ -206,6 +206,9 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
         self.push_failed_requests: dict[str, bool] = {}
         self.requests_to_send: dict[str, float] = {}
         self.reqs_in_batch: set[str] = set()
+        # Request IDs for producer prefill steps that must populate draft KV.
+        # Only the terminal step carries the true tokens past the cut.
+        self.mtp_prefill_lookahead_token_ids: dict[str, tuple[int, ...]] = {}
 
     def add_new_req(
         self,

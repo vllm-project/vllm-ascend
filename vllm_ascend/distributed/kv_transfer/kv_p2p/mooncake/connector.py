@@ -256,6 +256,13 @@ class MooncakePullConnector(MooncakeBaseConnector):
         else:
             raise ValueError(f"Unsupported KVConnectorRole: {role}")
 
+    def wait_for_save(self) -> None:
+        metadata = self._connector_metadata
+        if isinstance(metadata, MooncakeConnectorMetadata) and any(metadata.mtp_prefill_lookahead_token_ids.values()):
+            # The lease makes these buffers readable by remote DMA. Finish
+            # the terminal MTP writes before this worker returns its output.
+            torch.npu.current_stream().synchronize()
+
 
 class MooncakePushConnector(MooncakeBaseConnector):
     """Layerwise Push facade with role-specific initialization."""

@@ -514,30 +514,35 @@ class MooncakeBaseConnectorScheduler:
             return num_prompt_tokens - 1
         return num_prompt_tokens
 
-    def _truncate_request_for_prefill(self, request: "Request") -> None:
-        """Drop the last P-side prompt token for stateful model transfer."""
+    def _truncate_request_for_prefill(self, request: "Request", num_tail_tokens: int = 1) -> None:
+        """Leave the last P-side prompt tokens for D to prefill."""
         params = request.kv_transfer_params
         if (
             params is None
             or not self.need_truncate
             or params.get("_p_side_truncated")
-            or request.num_prompt_tokens <= 1
+            or request.num_prompt_tokens <= num_tail_tokens
         ):
             return
 
         if request.prompt_token_ids is not None:
-            request.prompt_token_ids.pop()
+            del request.prompt_token_ids[-num_tail_tokens:]
         elif request.prompt_embeds is not None:
-            request.prompt_embeds = request.prompt_embeds[:-1]
+            request.prompt_embeds = request.prompt_embeds[:-num_tail_tokens]
         else:
             return
 
-        request._all_token_ids.pop()
-        request.num_prompt_tokens -= 1
+        del request._all_token_ids[-num_tail_tokens:]
+        request.num_prompt_tokens -= num_tail_tokens
         request.max_tokens = 1
         hash_block_size = self.kv_cache_config.hash_block_size
         assert hash_block_size is not None
         lookahead = self.vllm_config.num_hash_lookahead_tokens
+        if num_tail_tokens > 1:
+            # Multi-module MTP still consumes the original tail. Retain the
+            # original hashes for those complete blocks so the P sampler's
+            # output cannot rehash them with a different lookahead token.
+            lookahead = max(0, lookahead - num_tail_tokens)
         truncate_hashes = getattr(request, "truncate_block_hashes", None)
         if callable(truncate_hashes):
             truncate_hashes(hash_block_size, lookahead)

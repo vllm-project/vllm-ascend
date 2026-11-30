@@ -18,6 +18,7 @@ import torch
 from vllm.config import VllmConfig, replace
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.models.utils import get_draft_quant_config
+from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.spec_decode.eagle.utils import load_eagle_model
@@ -54,6 +55,50 @@ class AscendMultiModuleMTPSpeculator(MultiModuleMTPSpeculator):
     def supports_batch_sharded_draft_logits(self) -> bool:
         # NPU draft-logits kernels index the cache by request state.
         return False
+
+    def _prepare_inputs(
+        self,
+        target_hidden_states: torch.Tensor,
+        input_batch: InputBatch,
+        num_tokens: int,
+        max_query_len: int,
+        num_sampled: torch.Tensor,
+        num_rejected: torch.Tensor,
+        last_sampled: torch.Tensor,
+        next_prefill_tokens: torch.Tensor,
+        mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
+    ) -> None:
+        if isinstance(input_batch, AscendInputBatch) and (lookahead := input_batch.mtp_prefill_lookahead_token_ids):
+            rows = []
+            tails = []
+            for row, req_id in enumerate(input_batch.req_ids):
+                if tail := lookahead.get(req_id):
+                    rows.append(row)
+                    tails.append(tail)
+            if rows:
+                draft_rows = async_tensor_h2d(rows, device=num_sampled.device, dtype=torch.int64)
+                state_slots = input_batch.idx_mapping.index_select(0, draft_rows).long()
+                draft_lookahead = async_tensor_h2d(
+                    list(zip(*tails)), device=next_prefill_tokens.device, dtype=next_prefill_tokens.dtype
+                )
+                # The transferred draft KV is for an unfinished prompt. Use the
+                # known prefill inputs for each module, independent of P's sampling.
+                num_sampled = num_sampled.clone()
+                num_sampled.index_fill_(0, draft_rows, 0)
+                next_prefill_tokens = next_prefill_tokens.clone()
+                next_prefill_tokens.index_copy_(1, state_slots, draft_lookahead)
+
+        super()._prepare_inputs(
+            target_hidden_states,
+            input_batch,
+            num_tokens,
+            max_query_len,
+            num_sampled,
+            num_rejected,
+            last_sampled,
+            next_prefill_tokens,
+            mm_inputs,
+        )
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         super().__init__(vllm_config, device)
@@ -139,8 +184,8 @@ class AscendMultiModuleMTPSpeculator(MultiModuleMTPSpeculator):
         assert self.cudagraph_manager is not None
         if not self.cudagraph_manager.needs_capture():
             return
-        # Reset indices to zeros to prevent stale values from prior dummy
-        # runs from causing out-of-bounds indexing during capture.
+        # Capture uses dummy rows. Keep them from updating a live history slot.
+        self.idx_mapping.fill_(-1)
         self.last_token_indices.zero_()
         if self.cudagraph_manager.use_breakable_cg:
             self.cudagraph_manager.init_breakable_cg_runner(self.model)

@@ -30,6 +30,28 @@ def _make_speculator(**attrs):
     return speculator
 
 
+def test_prepare_inputs_uses_known_prompt_tail_only_for_mtp_handoff():
+    speculator = _make_speculator()
+    batch = AscendInputBatch.__new__(AscendInputBatch)
+    batch.req_ids = ["decode", "handoff"]
+    batch.idx_mapping = torch.tensor([2, 0], dtype=torch.int32)
+    batch.mtp_prefill_lookahead_token_ids = {"handoff": (15059, 201, 128798)}
+    num_sampled = torch.tensor([1, 1], dtype=torch.int32)
+    last_sampled = torch.tensor([2581, 0, 123])
+    next_prefill_tokens = torch.full((3, 3), -1, dtype=torch.int32)
+
+    with patch.object(MultiModuleMTPSpeculator, "_prepare_inputs") as prepare:
+        speculator._prepare_inputs(
+            torch.empty(2, 1), batch, 2, 1, num_sampled, torch.zeros_like(num_sampled), last_sampled, next_prefill_tokens
+        )
+
+    assert prepare.call_args.args[4].tolist() == [1, 0]
+    assert prepare.call_args.args[6] is last_sampled
+    assert prepare.call_args.args[7].tolist() == [[15059, -1, -1], [201, -1, -1], [128798, -1, -1]]
+    assert num_sampled.tolist() == [1, 1]
+    assert next_prefill_tokens.tolist() == [[-1] * 3] * 3
+
+
 @pytest.mark.parametrize(
     "mode,expected_mode",
     [
