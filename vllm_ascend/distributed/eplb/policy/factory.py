@@ -26,13 +26,17 @@ class AscendDefaultEplbPolicy(DefaultEplbPolicy):
         if old_global_expert_indices is not None:
             candidate = old_global_expert_indices.to(device="cpu", dtype=torch.long)
             # Elastic EP scaling hands over a table of the new width with -1 in
-            # freshly added slots; only a complete, matching placement can be
-            # preserved for zero-load layers.
+            # freshly added slots. Such a table must neither be preserved for
+            # zero-load layers nor handed back to the upstream preserve pass,
+            # which indexes it by replica slot and breaks on a mismatched
+            # width.
             if candidate.shape == (weight.shape[0], num_replicas) and bool((candidate >= 0).all()):
                 old_cpu = candidate
                 zero_layers = ~weight.cpu().any(dim=-1)
                 if bool(zero_layers.all()):
                     return old_cpu.clone()
+            else:
+                old_global_expert_indices = None
 
         new_indices = super().rebalance_experts(
             weight,

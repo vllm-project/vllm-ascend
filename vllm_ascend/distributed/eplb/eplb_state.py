@@ -148,6 +148,20 @@ class AscendEplbLayerState(_eplb_state.EplbLayerState):
         if not self.load_recording_enabled:
             return
         local_load = None
+        if (
+            all_gather_mask is None
+            and self.allgather_record_tensor is not None
+            and self.should_record_tensor is not None
+        ):
+            # Operator counts bypass the per-source phase filter. Poison the
+            # gathered slot decision so this mixed AllGather/MC2 step cannot
+            # commit the MC2 counts behind a gathered decision at rearrange
+            # time; the host flags decide instead. Gating by the recording
+            # flag keeps suppressed or bypass forwards from poisoning the
+            # decision of the real step that shares this slot.
+            decision = self.allgather_record_tensor
+            poison = torch.where(self.should_record_tensor, torch.full_like(decision, -2), decision)
+            decision.copy_(poison)
         if all_gather_mask is not None:
             assert self.num_unpadded_tokens_tensors is not None and self.should_record_tensor is not None
             num_unpadded_tokens = self.num_unpadded_tokens_tensors[dbo_current_ubatch_id()]
@@ -187,11 +201,14 @@ class AscendEplbLayerState(_eplb_state.EplbLayerState):
                 slots[ubatch] = token_mask
             local_load = count_allgather_tokens(topk_ids, token_mask, self.local_expert_start, self.local_expert_count)
             assert self.allgather_record_tensor is not None
-            torch.maximum(
-                self.allgather_record_tensor,
-                token_mask.any().to(torch.int32),
-                out=self.allgather_record_tensor,
-            )
+            # Raise the gathered decision only while the step is still purely
+            # AllGather (>= -1): an MC2 layer of the same step has already
+            # dropped it to -2, and its unfiltered counts must not ride a
+            # gathered 1. Device side only; the value is read once per
+            # rearrangement.
+            decision = self.allgather_record_tensor
+            update = torch.maximum(decision, token_mask.any().to(torch.int32))
+            decision.copy_(torch.where(decision >= -1, update, decision))
         if expert_tokens is None:
             raise RuntimeError("MRV2 EPLB requires operator-provided expert counts")
         expert_load_view = self.expert_load_view
@@ -782,7 +799,8 @@ class AscendEplbState(_eplb_state.EplbState):
             return
         reduced = value.to(self.device)
         all_reduce(reduced, group=device_group)
-        value.copy_(reduced.cpu())
+        with gpu_sync_allowed():
+            value.copy_(reduced.cpu())
 
     def _reduce_load_slots(self) -> torch.Tensor:
         """Return per-slot ``[active ranks, active ranks outside the phase]``.
@@ -818,7 +836,10 @@ class AscendEplbState(_eplb_state.EplbState):
         included = (active > 0) & (out_of_phase == 0)
         slot_gathered = getattr(self, "_slot_gathered", None)
         if slot_gathered is not None:
-            gathered = slot_gathered[self._ordered_load_step_indices()].cpu()
+            # Read once per rearrangement; the gathered values are equal on
+            # every rank, so this needs no reduction.
+            with gpu_sync_allowed():
+                gathered = slot_gathered[self._ordered_load_step_indices()].cpu()
             included = torch.where(gathered >= 0, gathered > 0, included)
         return included
 
@@ -850,7 +871,8 @@ class AscendEplbState(_eplb_state.EplbState):
         excluded = torch.arange(self.expert_load_window_size)[~keep]
         if excluded.numel() == 0:
             return
-        device_rows = excluded.to(self.device, non_blocking=True)
+        with gpu_sync_allowed():
+            device_rows = excluded.to(self.device, non_blocking=True)
         for model_state in self.model_states.values():
             model_state.expert_load_window.index_fill_(0, device_rows, 0)
 
@@ -981,6 +1003,9 @@ class AscendEplbState(_eplb_state.EplbState):
             result = None
         else:
             if getattr(self, "_exporter", None) is not None and not is_profile and rank_mapping is None:
+                # Elastic EP bypasses the gate above and holds no slot flags,
+                # so its export evaluates the full window; its commits clear
+                # the windows through refresh_model_routing_tables anyway.
                 self._maybe_evaluate_and_export_placement(
                     included_steps=None if included is None else self._ordered_load_step_indices()[included]
                 )

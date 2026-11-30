@@ -218,6 +218,7 @@ def _booked_state(policy, *, active, out_of_phase, rows=None, gathered=None):
     state.expert_load_window_size = _WINDOW_SIZE
     state._slot_active = torch.tensor(active, dtype=torch.int32)
     state._slot_out_of_phase = torch.tensor(out_of_phase, dtype=torch.int32)
+    state._slot_booked = torch.ones(_WINDOW_SIZE, dtype=torch.bool)
     state._physical_load_sample_slots = torch.arange(_WINDOW_SIZE)
     state._slot_gathered = None if gathered is None else torch.tensor(gathered, dtype=torch.int32)
     state._num_recorded_load_steps = _WINDOW_SIZE
@@ -319,6 +320,31 @@ def test_default_policy_preserves_placement_on_zero_load_layers():
     assert int((mixed[1] == 0).sum()) > 1
 
 
+@pytest.mark.parametrize(
+    "broken_old_map", [torch.tensor([[0, 1, 2], [0, 1, 2]]), torch.tensor([[0, 1, 2, -1, 2, 3], [0, 1, 2, 3, 1, 2]])]
+)
+def test_default_policy_rebalances_when_the_old_map_does_not_fit(broken_old_map):
+    # Elastic EP scaling hands over a table of the new width or with -1 in
+    # freshly added slots; such a table must not be preserved for zero-load
+    # layers, or the active slots would hold stale or unset experts.
+    policy = create_eplb_policy("default", StairConfig())
+    weight = torch.tensor([[0, 0, 0, 0], [100, 1, 1, 1]], dtype=torch.int64)
+
+    result = policy.rebalance_experts(
+        weight,
+        num_replicas=6,
+        num_groups=2,
+        num_nodes=1,
+        num_ranks=2,
+        old_global_expert_indices=broken_old_map,
+    )
+
+    assert result.shape == (2, 6)
+    # Layer 0 had zero load but gets a fresh rebalance, not the broken map:
+    # no slot of the preserved row may stay unset (-1).
+    assert bool((result[0] >= 0).all())
+
+
 def test_slot_without_an_active_rank_is_dropped_with_its_stale_load(monkeypatch):
     _install_groups(monkeypatch)
     state = _booked_state(DefaultEplbPolicy(), active=[0, 0], out_of_phase=[0, 0], rows=[[[5, 7]], [[9, 11]]])
@@ -339,6 +365,10 @@ def test_slot_without_an_active_rank_is_dropped_with_its_stale_load(monkeypatch)
         # The sources filter by their own phase, which is finer than the slot flags.
         ([-1, 1], [[[9, 11]]]),
         ([-1, -1], None),
+        # -2 marks a step that mixed AllGather and MC2 layers; the gathered
+        # value never overrides the host flags for such a slot.
+        ([1, -2], [[[5, 7]]]),
+        ([0, -2], None),
     ],
 )
 def test_allgather_slots_follow_the_gathered_sources(monkeypatch, gathered, expected_rows):
@@ -434,6 +464,7 @@ def _live_state(monkeypatch, policy):
     state.should_record_tensor = None
     state._slot_active = torch.zeros(_WINDOW_SIZE, dtype=torch.int32)
     state._slot_out_of_phase = torch.zeros(_WINDOW_SIZE, dtype=torch.int32)
+    state._slot_booked = torch.zeros(_WINDOW_SIZE, dtype=torch.bool)
     state._physical_load_sample_slots = torch.full((_WINDOW_SIZE,), -1)
     state._slot_gathered = None
     state._num_recorded_load_steps = 0

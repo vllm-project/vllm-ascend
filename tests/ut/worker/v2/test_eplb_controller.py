@@ -212,6 +212,50 @@ class TestAscendEPLBController(unittest.TestCase):
         self.assertTrue(state._is_load_sampling_step)
         self.assertTrue(state._load_collection_phase_matched)
 
+    def test_suppress_gates_the_allgather_source_record(self):
+        # Warmup and graph-capture forwards hold dummy counts: neither the
+        # shared gate nor the per-source AllGather gate may record, and no
+        # window slot may be booked for them.
+        controller = self._make_controller()
+        controller.state = state = self._sampling_state()
+        state.allgather_source_record_tensor = torch.tensor(True)
+        model_config = SimpleNamespace()
+
+        with patch(
+            "vllm_ascend.worker.v2.eplb.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType.A5),
+        ):
+            with controller.suppress():
+                controller.prepare_forward(model_config, 3)
+                self.assertFalse(state.should_record_tensor.item())
+                self.assertFalse(state.allgather_source_record_tensor.item())
+                self.assertFalse(state._is_load_sampling_step)
+            # The saved source gate comes back once suppression ends.
+            self.assertTrue(state.allgather_source_record_tensor.item())
+            controller.prepare_forward(model_config, 3)
+            self.assertTrue(state.should_record_tensor.item())
+            self.assertTrue(state._is_load_sampling_step)
+
+    def test_nested_suppress_restores_the_source_gate_in_order(self):
+        controller = self._make_controller()
+        controller.state = state = self._sampling_state()
+        state.allgather_source_record_tensor = torch.tensor(True)
+        model_config = SimpleNamespace()
+
+        with patch(
+            "vllm_ascend.worker.v2.eplb.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType.A5),
+        ):
+            with controller.suppress():
+                self.assertFalse(state.allgather_source_record_tensor.item())
+                with controller.suppress():
+                    controller.prepare_forward(model_config, 3)
+                    self.assertFalse(state.allgather_source_record_tensor.item())
+                # The inner block restores the value it saw at entry: still
+                # cleared by the outer block.
+                self.assertFalse(state.allgather_source_record_tensor.item())
+            self.assertTrue(state.allgather_source_record_tensor.item())
+
     def test_prepare_forward_records_nonmatching_phase_for_the_slot_flags(self):
         controller = self._make_controller(log_balancedness=True)
         controller.load_collection_phase = "prefill"

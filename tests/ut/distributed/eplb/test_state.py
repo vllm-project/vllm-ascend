@@ -18,6 +18,7 @@ from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.distributed.eplb import eplb_state
 from vllm_ascend.distributed.eplb.eplb_communicator import AscendHixlEplbCommunicator, _HixlSession
 from vllm_ascend.distributed.eplb.eplb_state import (
+    AscendDefaultEplbPolicy,
     AscendEplbLayerState,
     AscendEplbState,
 )
@@ -396,7 +397,32 @@ def test_from_mapping_refreshes_final_mapping(monkeypatch):
     )
 
     assert isinstance(state, AscendEplbState)
+    # The config selects "default", so the resolved policy must match
+    # ``__init__`` instead of being reset to None after the upstream state
+    # configured its own default policy.
+    assert isinstance(state.policy, AscendDefaultEplbPolicy)
+    assert state._configured_policy is state.policy
     refresh.assert_called_once_with(model_state)
+
+
+def test_zero_excluded_slots_drops_stale_rows_beyond_recorded_slots():
+    # A draft-only commit resets the slot table without zeroing the target
+    # window. Zeroing by recorded slot index alone would keep those stale
+    # rows and leak them into the full-window sum of the default policy, so
+    # the keep mask must cover every window row.
+    state = AscendEplbState.__new__(AscendEplbState)
+    state.device = torch.device("cpu")
+    state.expert_load_window_size = 4
+    state._load_stats_window_start_index = 0
+    state._physical_load_sample_slots = torch.tensor([-1, 2, -1, -1])
+    window = torch.full((4, 1, 1), 9, dtype=torch.int32)
+    state.model_states = {"m": SimpleNamespace(expert_load_window=window)}
+
+    # Slot 1 is included and recorded on row 2; the other rows are stale or
+    # excluded and must be zeroed even though their slots record no row.
+    state._zero_excluded_slots(torch.tensor([True, True, False, False]))
+
+    torch.testing.assert_close(window, torch.tensor([[[0]], [[0]], [[9]], [[0]]], dtype=torch.int32))
 
 
 def test_from_mapping_forwards_release_valid_expert_count(monkeypatch):
