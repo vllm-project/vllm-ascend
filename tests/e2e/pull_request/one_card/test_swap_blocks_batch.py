@@ -1,6 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""swap-blocks-batch single-op accuracy tests on the A2/A3 arch22 kernel."""
+"""ACL Runtime D2H batch copy into a mapped Host allocation, read back by AIV.
+
+``swap_blocks_batch`` is a host-side ACL Runtime copy wrapper registered on CPU
+dispatch (``csrc/torch_binding.cpp``), not an AscendC or Triton kernel: it walks
+the descriptor arrays and submits ``aclrtMemcpy``/``aclrtMemcpyBatchAsync``.
+HiSparse hands it every cold KV row it evicts, so the binding must write the same
+allocation the AIV cores read back.
+"""
 
 import ctypes
 from functools import partial
@@ -10,24 +17,21 @@ import torch
 import torch_npu  # noqa: F401
 
 from vllm_ascend.hisparse.host_pool import _ACL_HAC_AIV, allocate_mapped_host
-from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
 _ACL_ERROR_RT_FEATURE_NOT_SUPPORT = 207000
 
 
 @pytest.fixture(autouse=True)
-def _require_arch22():
+def _require_npu():
     if not torch.npu.is_available():
         pytest.skip("requires an Ascend NPU")
-    if get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3):
-        pytest.skip("requires the arch22 kernel")
-    if not hasattr(torch.ops._C_ascend, "hisparse_resolve_residency"):
+    if not hasattr(torch.ops._C_ascend, "swap_blocks_batch"):
         import vllm_ascend.vllm_ascend_C  # type: ignore[import-not-found, import-untyped]  # noqa: F401
-    assert hasattr(torch.ops._C_ascend, "hisparse_resolve_residency"), "rebuild the arch22 extension"
+    assert hasattr(torch.ops._C_ascend, "swap_blocks_batch"), "rebuild the vllm_ascend_C extension"
 
 
 @pytest.fixture
-def mapped_host_allocator(_require_arch22):
+def mapped_host_allocator(_require_npu):
     """Prefer native mapping; require working MemFabric when it is unsupported."""
     device = torch.npu.current_device()
     acl = ctypes.CDLL("libascendcl.so")
@@ -45,11 +49,13 @@ def mapped_host_allocator(_require_arch22):
     return allocate_mapped_host
 
 
+# One descriptor is the smallest batch the binding sees. 2047 is where
+# vllm_ascend/hisparse/backend.py stops handing a batch to the binding in one
+# call (_D2H_BATCH_LIMIT) and starts splitting it, so the pair pins both ends of
+# the contract the HiSparse D2H path relies on.
 @pytest.mark.parametrize("count", [1, 2047])
 def test_swap_blocks_batch_dma_to_mapped_host(count, mapped_host_allocator):
-    """The existing D2H ABI writes the same allocation that AIV reads."""
-    if not hasattr(torch.ops._C_ascend, "swap_blocks_batch"):
-        import vllm_ascend.vllm_ascend_C  # type: ignore[import-not-found, import-untyped]  # noqa: F401
+    """The four-argument D2H ABI writes the same allocation that AIV reads."""
     host = mapped_host_allocator((count, 576), torch.bfloat16)
     source = (torch.arange(count, device="npu") % 97).to(torch.bfloat16)[:, None].expand(count, 576).contiguous()
     row_bytes = 576 * source.element_size()
