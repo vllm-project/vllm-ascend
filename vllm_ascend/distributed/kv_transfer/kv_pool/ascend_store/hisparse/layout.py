@@ -27,7 +27,6 @@ if TYPE_CHECKING:
     from vllm.config import LoadConfig, ModelConfig, VllmConfig
 
 _HISPARSE_POOL_KEY_NAMESPACE = "hisparse-ascendstore-v1"
-_HISPARSE_PCP_POOL_KEY_NAMESPACE = "hisparse-ascendstore-pcp-v1"
 _HF_CONFIG_METADATA = frozenset({"_name_or_path", "transformers_version"})
 
 
@@ -109,7 +108,6 @@ def build_pool_key_namespace(
         _model_cache_identity(draft, get_draft_load_config(vllm_config)) if draft is not None else None,
         _hisparse_page_geometry(config, dcp_size, granularity),
     )
-    namespace = _HISPARSE_POOL_KEY_NAMESPACE
     parallel = vllm_config.parallel_config
     pcp_size = parallel.prefill_context_parallel_size
     if pcp_size > 1:
@@ -117,13 +115,11 @@ def build_pool_key_namespace(
             "pcp_size": pcp_size,
             "tp_size": parallel.tensor_parallel_size,
             "pcp_kv_layout": "pcp-replicated",
-            # Keep the serialized key "groups" compatible with the published PCP pool key namespace.
             "groups": sorted(group_sharding),
         }
         identity = (*identity, topology)
-        namespace = _HISPARSE_PCP_POOL_KEY_NAMESPACE
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:24]
-    return f"{namespace}:{digest}"
+    return f"{_HISPARSE_POOL_KEY_NAMESPACE}:{digest}"
 
 
 def aligned_hisparse_allocation_config(kv_cache_config: KVCacheConfig) -> KVCacheConfig:

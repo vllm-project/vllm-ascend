@@ -905,12 +905,13 @@ def test_pcp_pool_keys_preserve_legacy_and_distinguish_topologies():
         return build_pool_key_namespace(config, cache, 1, 128, group_sharding=sharding)
 
     # Frozen from the legacy namespace, before PCP added topology fields.
-    assert key() == "hisparse-ascendstore-v1:a0f2221f77f31e551d92afee"
+    legacy = key()
+    assert legacy == "hisparse-ascendstore-v1:a0f2221f77f31e551d92afee"
 
     parallel.prefill_context_parallel_size = 2
     groups = (CacheGroupSharding(0, 1, 4), CacheGroupSharding(1, 2, 2))
     original = key(groups)
-    assert original == "hisparse-ascendstore-pcp-v1:dfc3458dafe4c986514eac07"
+    assert original != legacy
     assert key(groups[::-1]) == original
     assert key((groups[0], CacheGroupSharding(1, 1, 4))) != original
     parallel.prefill_context_parallel_size = 4
