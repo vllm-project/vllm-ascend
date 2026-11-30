@@ -9,7 +9,7 @@ from vllm.logger import logger
 from vllm.v1.request import RequestStatus
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import truncate_request_for_prefill
-from vllm_ascend.distributed.kv_transfer.kv_p2p.pd_pool.metadata import (
+from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import (
     HANDOFF_DEADLINE_MARGIN_S,
     POOL_PD_MTP_PROTOCOL,
     POOL_PD_PROTOCOL,

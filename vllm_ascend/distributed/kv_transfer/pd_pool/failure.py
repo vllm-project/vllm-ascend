@@ -7,7 +7,7 @@ from functools import wraps
 from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs
 from vllm.v1.request import RequestStatus
 
-from vllm_ascend.distributed.kv_transfer.kv_p2p.pd_pool.metadata import PoolPDWorkerMetadata
+from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import PoolPDWorkerMetadata
 
 
 def install_handoff_failure_handler() -> None:

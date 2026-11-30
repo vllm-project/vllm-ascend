@@ -24,7 +24,7 @@ The phase-one target is GLM-5.3-Flash BF16 with its actual MLA/indexer,
 KDA recurrent state and circular indexer-tail layout. Do not change model
 structure, forward computation or the speculative algorithm to fit the connector.
 
-Reference `../mooncake/` for the separation of vLLM connector callbacks,
+Reference `../kv_p2p/mooncake/` for the separation of vLLM connector callbacks,
 scheduler-side request ownership, worker-side execution and serializable
 metadata. Use pool-backed transport by composition, without inheriting an
 entire Mooncake or AscendStore connector or copying their transport code.
@@ -135,8 +135,8 @@ registration. Any model, runner, attention, core scheduler/allocator, global
 patch or upstream change requires a concrete blocker and a separately explained
 minimal fix. Corresponding tests and documentation use their normal directories.
 
-See the [Flash phase-one design and acceptance status](../../../../../docs/source/developer_guide/Design_Documents/glm53flash_pool_stage1.md)
-and the [shared pool design](../../../../../docs/source/developer_guide/Design_Documents/ascend_store_shared_layout.md).
+See the [Flash phase-one design and acceptance status](../../../../docs/source/developer_guide/Design_Documents/glm53flash_pool_stage1.md)
+and the [shared pool design](../../../../docs/source/developer_guide/Design_Documents/ascend_store_shared_layout.md).
 
 ## Current request flow
 

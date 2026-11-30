@@ -10,9 +10,11 @@ from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs, FinishReason
 from vllm.v1.request import RequestStatus
 
 from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolTailSpec
-from vllm_ascend.distributed.kv_transfer.kv_p2p.pd_pool.connector import LayerwisePoolConnector
-from vllm_ascend.distributed.kv_transfer.kv_p2p.pd_pool.failure import install_handoff_failure_handler
-from vllm_ascend.distributed.kv_transfer.kv_p2p.pd_pool.metadata import (
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import KeyMetadata, ReqMeta
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout import RequestStateLayout
+from vllm_ascend.distributed.kv_transfer.pd_pool.connector import LayerwisePoolConnector
+from vllm_ascend.distributed.kv_transfer.pd_pool.failure import install_handoff_failure_handler
+from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import (
     POOL_PD_MTP_PROTOCOL,
     POOL_PD_PROTOCOL,
     PoolPDMetadata,
@@ -20,10 +22,8 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.pd_pool.metadata import (
     PoolPDWorkerMetadata,
     prompt_digest,
 )
-from vllm_ascend.distributed.kv_transfer.kv_p2p.pd_pool.scheduler import PoolPDScheduler
-from vllm_ascend.distributed.kv_transfer.kv_p2p.pd_pool.worker import PoolPDWorker
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import KeyMetadata, ReqMeta
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout import RequestStateLayout
+from vllm_ascend.distributed.kv_transfer.pd_pool.scheduler import PoolPDScheduler
+from vllm_ascend.distributed.kv_transfer.pd_pool.worker import PoolPDWorker
 
 from .test_shared_io import MemoryBackend
 from .test_shared_transfer import step, transfer
@@ -408,7 +408,7 @@ def test_preempted_producer_republishes_from_new_blocks_without_retruncating(mon
     )
     digest = prompt_digest(req)
     digest_fn = MagicMock(wraps=prompt_digest)
-    monkeypatch.setattr("vllm_ascend.distributed.kv_transfer.kv_p2p.pd_pool.scheduler.prompt_digest", digest_fn)
+    monkeypatch.setattr("vllm_ascend.distributed.kv_transfer.pd_pool.scheduler.prompt_digest", digest_fn)
     scheduler.on_new_request(req)
     scheduler.get_num_new_matched_tokens(req, 0)
     output = SimpleNamespace(finished_req_ids=set(), preempted_req_ids=set(), num_scheduled_tokens={"r": 2})

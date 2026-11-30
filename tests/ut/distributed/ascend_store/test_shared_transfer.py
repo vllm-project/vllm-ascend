@@ -34,8 +34,8 @@ from .test_shared_layout import attention
 
 @pytest.mark.parametrize("cancel", [False, True])
 def test_pd_live_state_waits_for_copy_before_finish_or_cancel(monkeypatch, cancel):
-    from vllm_ascend.distributed.kv_transfer.kv_p2p.pd_pool.worker import PoolPDWorker
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout import PoolObject, PoolRange
+    from vllm_ascend.distributed.kv_transfer.pd_pool.worker import PoolPDWorker
 
     copying, proceed, returned = threading.Event(), threading.Event(), threading.Event()
     monkeypatch.setattr(torch, "npu", SimpleNamespace(Event=MagicMock), raising=False)

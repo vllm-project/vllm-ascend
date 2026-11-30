@@ -102,7 +102,7 @@ def register_connector():
 
     KVConnectorFactory.register_connector(
         "LayerwisePoolConnector",
-        "vllm_ascend.distributed.kv_transfer.kv_p2p.pd_pool.connector",
+        "vllm_ascend.distributed.kv_transfer.pd_pool.connector",
         "LayerwisePoolConnector",
     )
 
