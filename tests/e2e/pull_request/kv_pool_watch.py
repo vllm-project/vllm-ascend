@@ -526,16 +526,19 @@ def _collect_perf(
         wave_elapsed = time.perf_counter() - wave_begin
         if timed:
             elapsed += wave_elapsed
+        hit_text = ""
         if before_wave is not None:
             wave_hit = before_wave.delta_hits(snapshot_metrics(runner))
             if timed:
                 timed_hits.append(wave_hit)
-                print(
-                    f"[kv_pool_perf] timed_wave={len(timed_hits)}/{AB_TIMED_WAVES} external_hits={int(wave_hit)}",
-                    flush=True,
-                )
-            else:
-                print(f"[kv_pool_perf] discarded_wave={wave} external_hits={int(wave_hit)}", flush=True)
+            hit_text = f" external_hits={int(wave_hit)}"
+        print(
+            f"[kv_pool_perf] wave={wave}/{AB_WAVES} timed={int(timed)} "
+            f"elapsed={wave_elapsed:.3f}s "
+            f"throughput={AB_CONCURRENCY * prompt_tokens / wave_elapsed:.1f} tok/s"
+            f"{hit_text}",
+            flush=True,
+        )
 
     if timed_hits:
         # Only timed waves gate. The discarded first wave may legitimately have
