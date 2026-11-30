@@ -15,6 +15,8 @@ from vllm_ascend.attention.attention_v1 import (
     AttentionType,
     FIAParamProvider,
 )
+from vllm_ascend.compilation.updatable_graph import GraphUpdateTask
+from vllm_ascend.device.device_op import A5DeviceAdaptor, BaseDeviceAdaptor
 
 
 def _make_impl(impl_cls=AscendAttentionBackendImpl):
@@ -308,3 +310,196 @@ def test_graph_provider_preserves_captured_pa_mode(sliding_window, is_draft_mode
     assert params["actual_seq_lengths"] is metadata.actual_seq_lengths_q
     assert params["actual_seq_lengths_kv"] is metadata.seq_lens_list
     assert params["block_table"] is (None if is_non_pa else metadata.block_tables)
+
+
+def _capture_full_graph_fia_head256(
+    *,
+    adaptor=BaseDeviceAdaptor,
+    capture_q_lens: list[int] | None = None,
+    capture_kv_lens: list[int] | None = None,
+    sliding_window: int | None = None,
+    head_size: int = 256,
+    num_heads: int = 16,
+    num_kv_heads: int = 2,
+):
+    impl = _make_impl()
+    impl.head_size = head_size
+    impl.num_heads = num_heads
+    impl.num_kv_heads = num_kv_heads
+    impl.sliding_window = sliding_window
+    impl.key_cache = torch.empty(2, 4, num_kv_heads, head_size, dtype=torch.bfloat16)
+    impl.value_cache = torch.empty_like(impl.key_cache)
+
+    q_lens = capture_q_lens or [1] * 16
+    cum_q: list[int] = []
+    total = 0
+    for q_len in q_lens:
+        total += q_len
+        cum_q.append(total)
+    kv_lens = capture_kv_lens or [16] * len(q_lens)
+
+    capture_metadata = _make_metadata(AscendAttentionState.DecodeOnly)
+    capture_metadata.actual_seq_lengths_q = cum_q
+    capture_metadata.max_query_len = max(q_lens)
+    capture_metadata.seq_lens_list = kv_lens
+    capture_metadata.seq_lens = torch.tensor(kv_lens, dtype=torch.int32)
+    capture_metadata.block_tables = torch.arange(len(q_lens) * 4, dtype=torch.int32).view(len(q_lens), 4)
+    capture_metadata.num_actual_tokens = total
+    capture_metadata.attn_mask = torch.zeros(4, 4, dtype=torch.bool)
+
+    query = torch.zeros(total, num_heads, head_size, dtype=torch.bfloat16)
+    key = torch.zeros(total, num_kv_heads, head_size, dtype=torch.bfloat16)
+    value = torch.zeros_like(key)
+    output = torch.empty_like(query)
+
+    with (
+        patch.object(attn_module, "DeviceOperator", adaptor),
+        patch.object(attn_module, "_EXTRA_CTX", SimpleNamespace(is_draft_model=False)),
+        patch.object(attn_module.torch_npu, "npu_fused_infer_attention_score", create=True),
+        patch.object(
+            attn_module.torch_npu, "_npu_fused_infer_attention_score_get_max_workspace", create=True
+        ) as get_ws,
+        patch.object(attn_module, "get_capture_resource", side_effect=lambda _, factory, *args: factory()),
+        patch.object(attn_module, "register_task") as register,
+    ):
+        impl.full_graph_fia(query, key, value, capture_metadata, output)
+
+    return get_ws.call_args.kwargs, register.call_args.args, capture_metadata
+
+
+@pytest.mark.parametrize("q_len", list(range(9, 16)))
+@pytest.mark.parametrize("kv_len", [1024, 4106])
+def test_full_graph_fia_replay_splits_changed_query_lengths_9_to_15(q_len, kv_len):
+    ws_kwargs, (op, task_kwargs, provider), capture_meta = _capture_full_graph_fia_head256()
+    # Capture dummy has q_len=1 per request, so capture stays unsplit.
+    assert ws_kwargs["actual_seq_lengths"] == capture_meta.actual_seq_lengths_q
+    assert task_kwargs["actual_seq_lengths"] == capture_meta.actual_seq_lengths_q
+    task = GraphUpdateTask(op, task_kwargs, provider, 0, object(), Mock())
+
+    # Replay 1: changed length into the Split-K bug window (9..15, kv_len >= 1024).
+    replay_meta = _make_metadata(AscendAttentionState.ChunkedPrefill)
+    replay_meta.actual_seq_lengths_q = [q_len]
+    replay_meta.max_query_len = q_len
+    replay_meta.seq_lens_list = [kv_len]
+    replay_meta.block_tables = torch.tensor([[10, 11, 12, 13]], dtype=torch.int32)
+
+    with patch.object(attn_module, "DeviceOperator", BaseDeviceAdaptor):
+        bound_split = task.bind(provider.resolve({"layer": replay_meta}))
+
+    assert bound_split.kwargs["actual_seq_lengths"] == [8, q_len]
+    assert bound_split.kwargs["actual_seq_lengths_kv"] == [kv_len - (q_len - 8), kv_len]
+    assert bound_split.kwargs["sparse_mode"] == 3
+    torch.testing.assert_close(bound_split.kwargs["block_table"], replay_meta.block_tables[[0, 0]])
+    # Base captured task kwargs must stay unmutated across replays.
+    assert task.kwargs["actual_seq_lengths"] == capture_meta.actual_seq_lengths_q
+
+    # Replay 2: same captured task switches back to unsplit single-token decode.
+    decode_meta = _make_metadata(AscendAttentionState.DecodeOnly)
+    decode_meta.actual_seq_lengths_q = [1]
+    decode_meta.max_query_len = 1
+    decode_meta.seq_lens_list = [kv_len]
+    decode_meta.block_tables = torch.tensor([[20, 21, 22, 23]], dtype=torch.int32)
+
+    with patch.object(attn_module, "DeviceOperator", BaseDeviceAdaptor):
+        bound_decode = task.bind(provider.resolve({"layer": decode_meta}))
+
+    assert bound_decode.kwargs["actual_seq_lengths"] is decode_meta.actual_seq_lengths_q
+    assert bound_decode.kwargs["actual_seq_lengths_kv"] is decode_meta.seq_lens_list
+    assert bound_decode.kwargs["block_table"] is decode_meta.block_tables
+    assert bound_decode.kwargs["sparse_mode"] == 0
+    assert bound_decode.kwargs["atten_mask"] is None
+
+
+def test_full_graph_fia_replay_splits_mixed_batch_with_changed_lengths():
+    _, (op, task_kwargs, provider), _ = _capture_full_graph_fia_head256()
+    task = GraphUpdateTask(op, task_kwargs, provider, 0, object(), Mock())
+
+    mixed_meta = _make_metadata(AscendAttentionState.ChunkedPrefill)
+    mixed_meta.actual_seq_lengths_q = [1, 12, 16]
+    mixed_meta.max_query_len = 11
+    mixed_meta.seq_lens_list = [2048, 1024, 512]
+    mixed_meta.block_tables = torch.arange(24, dtype=torch.int32).view(6, 4)
+
+    with patch.object(attn_module, "DeviceOperator", BaseDeviceAdaptor):
+        bound = task.bind(provider.resolve({"layer": mixed_meta}))
+
+    assert bound.kwargs["actual_seq_lengths"] == [1, 9, 12, 16]
+    assert bound.kwargs["actual_seq_lengths_kv"] == [2048, 1021, 1024, 512]
+    torch.testing.assert_close(bound.kwargs["block_table"], mixed_meta.block_tables[[0, 1, 1, 2]])
+
+
+def test_full_graph_fia_capture_splits_affected_dummy_consistently():
+    ws_kwargs, (_, task_kwargs, _), capture_meta = _capture_full_graph_fia_head256(
+        capture_q_lens=[11],
+        capture_kv_lens=[1024],
+    )
+    assert ws_kwargs["actual_seq_lengths"] == [8, 11]
+    assert ws_kwargs["actual_seq_lengths_kv"] == [1021, 1024]
+    torch.testing.assert_close(ws_kwargs["block_table"], capture_meta.block_tables[[0, 0]])
+    assert task_kwargs["actual_seq_lengths"] == [8, 11]
+    assert task_kwargs["actual_seq_lengths_kv"] == [1021, 1024]
+    torch.testing.assert_close(task_kwargs["block_table"], capture_meta.block_tables[[0, 0]])
+
+
+def test_full_graph_fia_swa_replay_splits_and_binds_unsplit_block_table():
+    _, (op, task_kwargs, provider), _ = _capture_full_graph_fia_head256(sliding_window=512)
+    task = GraphUpdateTask(op, task_kwargs, provider, 0, object(), Mock())
+
+    split_meta = _make_metadata(AscendAttentionState.ChunkedPrefill)
+    split_meta.actual_seq_lengths_q = [11]
+    split_meta.max_query_len = 11
+    split_meta.seq_lens_list = [1024]
+    split_meta.block_tables = torch.tensor([[30, 31, 32, 33]], dtype=torch.int32)
+
+    with patch.object(attn_module, "DeviceOperator", BaseDeviceAdaptor):
+        bound_split = task.bind(provider.resolve({"layer": split_meta}))
+    assert bound_split.kwargs["actual_seq_lengths"] == [8, 11]
+    assert bound_split.kwargs["actual_seq_lengths_kv"] == [1021, 1024]
+    torch.testing.assert_close(bound_split.kwargs["block_table"], split_meta.block_tables[[0, 0]])
+
+    unsplit_meta = _make_metadata(AscendAttentionState.ChunkedPrefill)
+    unsplit_meta.actual_seq_lengths_q = [4]
+    unsplit_meta.max_query_len = 4
+    unsplit_meta.seq_lens_list = [1024]
+    unsplit_meta.block_tables = torch.tensor([[40, 41, 42, 43]], dtype=torch.int32)
+
+    with patch.object(attn_module, "DeviceOperator", BaseDeviceAdaptor):
+        bound_unsplit = task.bind(provider.resolve({"layer": unsplit_meta}))
+    assert bound_unsplit.kwargs["actual_seq_lengths"] is unsplit_meta.actual_seq_lengths_q
+    assert bound_unsplit.kwargs["actual_seq_lengths_kv"] is unsplit_meta.seq_lens_list
+    assert bound_unsplit.kwargs["block_table"] is unsplit_meta.block_tables
+
+
+@pytest.mark.parametrize(
+    ("adaptor", "head_size", "num_heads", "num_kv_heads", "q_len", "kv_len"),
+    [
+        (A5DeviceAdaptor, 256, 16, 2, 11, 1024),
+        (BaseDeviceAdaptor, 128, 16, 2, 11, 1024),
+        (BaseDeviceAdaptor, 256, 8, 1, 11, 1024),
+        (BaseDeviceAdaptor, 256, 16, 2, 8, 1024),
+        (BaseDeviceAdaptor, 256, 16, 2, 16, 1024),
+        (BaseDeviceAdaptor, 256, 16, 2, 11, 1023),
+    ],
+)
+def test_full_graph_fia_replay_skips_split_for_unaffected_configurations(
+    adaptor, head_size, num_heads, num_kv_heads, q_len, kv_len
+):
+    _, (op, task_kwargs, provider), _ = _capture_full_graph_fia_head256(
+        adaptor=adaptor,
+        head_size=head_size,
+        num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+    )
+    task = GraphUpdateTask(op, task_kwargs, provider, 0, object(), Mock())
+    replay_meta = _make_metadata(AscendAttentionState.ChunkedPrefill)
+    replay_meta.actual_seq_lengths_q = [q_len]
+    replay_meta.max_query_len = q_len
+    replay_meta.seq_lens_list = [kv_len]
+    replay_meta.block_tables = torch.tensor([[50, 51, 52, 53]], dtype=torch.int32)
+
+    with patch.object(attn_module, "DeviceOperator", adaptor):
+        bound = task.bind(provider.resolve({"layer": replay_meta}))
+
+    assert bound.kwargs["actual_seq_lengths"] is replay_meta.actual_seq_lengths_q
+    assert bound.kwargs["actual_seq_lengths_kv"] is replay_meta.seq_lens_list
+    assert bound.kwargs["block_table"] is replay_meta.block_tables
