@@ -279,8 +279,8 @@ with complete, known-good checkpoints before resuming.
 
 The repository contains runnable tests for draft weight transfer:
 
-- [`test_qwen_hccl.py`](https://github.com/vllm-project/vllm-ascend/blob/4194b1810a2ae90407a5c523d72f6ca5f9365940/tests/e2e/pull_request/two_card/rlhf/weight_transfer/hccl/test_qwen_hccl.py)
-- [`test_deepseek_hccl.py`](https://github.com/vllm-project/vllm-ascend/blob/4194b1810a2ae90407a5c523d72f6ca5f9365940/tests/e2e/pull_request/two_card/rlhf/weight_transfer/hccl/test_deepseek_hccl.py)
+- [`test_qwen_hccl.py`](https://github.com/vllm-project/vllm-ascend/blob/ab3c2612639aadcdbf8d2902f341135a498ea028/tests/e2e/pull_request/two_card/rlhf/weight_transfer/hccl/draft/test_qwen_hccl.py)
+- [`test_deepseek_hccl.py`](https://github.com/vllm-project/vllm-ascend/blob/ab3c2612639aadcdbf8d2902f341135a498ea028/tests/e2e/pull_request/two_card/rlhf/weight_transfer/hccl/draft/test_deepseek_hccl.py)
 
 ### Pause and resume generation
 
