@@ -25,6 +25,7 @@ from vllm.v1.kv_cache_interface import (
     CrossAttentionSpec,
     FullAttentionSpec,
     KVCacheSpec,
+    MambaSpec,
     MLAAttentionSpec,
     SlidingWindowMLASpec,
 )
@@ -81,6 +82,20 @@ MLA_FLASH_SUPPORTED_Q_HEADS = frozenset((8, 12, 64, 96))
 
 RuntimeComponentShape = tuple[int, int, int, int]
 KVCacheRuntimeShapes = tuple[RuntimeComponentShape, ...]
+KVCacheRuntimeShapesAndDtypes = tuple[tuple[tuple[int, ...], ...], tuple[torch.dtype, ...]]
+
+
+class AscendMambaRuntimeViewMixin:
+    """Provide unified runtime cache views for MambaSpec-backed backends."""
+
+    @staticmethod
+    def get_runtime_shapes_and_dtypes(
+        spec: MambaSpec,
+        num_blocks: int,
+        layout: Any,
+        kernel_block_size: int | None = None,
+    ) -> KVCacheRuntimeShapesAndDtypes:
+        return tuple((num_blocks, *shape) for shape in spec.shapes), spec.dtypes
 
 
 def combine_cache_components(data: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
