@@ -31,9 +31,9 @@ For full-graph expert LoRA, use the following settings.
 - Set the prefill context parallelism (PCP) size to 1 with `--prefill-context-parallel-size 1`.
 - Disable MoE sequence parallelism by leaving `additional_config.enable_flashcomm1` unset. If your environment sets `VLLM_ASCEND_ENABLE_FLASHCOMM1`, unset it as well.
 - Leave `--fully-sharded-loras` off.
-- Set `--data-parallel-size 1`. With one data parallel (DP) rank, tensor parallel (TP) ranks share the same token rows and combine expert contributions with AllReduce.
+- With multiple data parallel (DP) ranks, each expert owner needs access to all active adapters. See the slot requirements below.
 
-For example, use `--tensor-parallel-size 2 --data-parallel-size 1 --enable-expert-parallel` for two EP ranks. Full-graph expert LoRA currently rejects multiple DP ranks because each rank knows only its own token-to-adapter mapping. Applying a local adapter slot to a remote token could select the wrong adapter.
+For example, use `--tensor-parallel-size 2 --data-parallel-size 1 --enable-expert-parallel` for two EP ranks. When routing across DP ranks, the receiver maps each token’s adapter ID to its own local slot.
 
 ## LoRA Parameters
 
@@ -58,6 +58,8 @@ For a fused PEFT MoE adapter, set `is_3d_lora_weight` to `true`. The expert LoRA
 ### --max-loras and --max-lora-rank
 
 `--max-lora-rank` must be one of 8, 16, 32, or 64, and it must be at least the rank `r` in `adapter_config.json`. `--max-loras 1` keeps a single device slot. That is the setting used by the fast path in the next section.
+
+With cross-DP routed experts, set `--max-loras` to cover the union of adapters used in the same step across ranks that share experts. For example, concurrent requests for A on DP0 and B on DP1 require at least two slots on each expert owner. Each owner must be able to load both adapters from their registered paths.
 
 ### --fully-sharded-loras
 

@@ -23,6 +23,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
     """
 
     _use_triton_lora = False
+    moe_lora_slot_ids: torch.Tensor | None = None
 
     def __init__(self, max_num_batched_tokens: int, max_batches: int, device: torch.device | str, **kwargs):
         PunicaWrapperBase.__init__(self, max_num_batched_tokens, max_batches, device)
@@ -87,6 +88,11 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             if self._use_triton_lora:
                 self._single_lora_mask.zero_()
 
+    @property
+    def moe_token_slots(self) -> torch.Tensor:
+        # Cross-DP graph replay reads a fixed bucket, including padding rows.
+        return self.token_lora_indices if self.moe_lora_slot_ids is None else self._token_lora_indices
+
     def update_metadata(
         self,
         mapping,
@@ -103,16 +109,16 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             vocab_size,
             **kwargs,
         )
-        if self._use_triton_lora:
+        if self._use_triton_lora or self.moe_lora_slot_ids is not None:
             # Upstream updates only the live prefixes. Invalidate retired rows
             # before replaying a graph whose bucket includes padding.
             tokens, samples = self.indices_len[:2]
             assert tokens is not None and samples is not None
-            if old_tokens and tokens < old_tokens:
+            if old_tokens is None or tokens < old_tokens:
                 self._token_lora_indices[tokens:old_tokens].fill_(-1)
                 if self._single_lora_mask is not None:
                     self._single_lora_mask[tokens:old_tokens].zero_()
-            if old_samples and samples < old_samples:
+            if self._use_triton_lora and old_samples and samples < old_samples:
                 self._sampler_indices[samples:old_samples].fill_(-1)
         if self._single_lora_mask is not None:
             token_count = self.indices_len[0]

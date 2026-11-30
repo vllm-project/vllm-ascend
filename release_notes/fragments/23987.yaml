@@ -1,0 +1,4 @@
+pr: 23987
+entries:
+  - category: bugfix
+    text: Preserved the selected LoRA adapter for MoE tokens routed across data-parallel ranks, including when an expert worker is idle.
