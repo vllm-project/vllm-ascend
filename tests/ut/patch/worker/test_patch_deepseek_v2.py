@@ -6,13 +6,12 @@ from unittest.mock import Mock
 import pytest
 import torch
 from vllm.model_executor.models.deepseek_v2 import DeepseekV2ForCausalLM, DeepseekV2Model
+from vllm.model_executor.models.interfaces import EagleModelMixin
 from vllm.sequence import IntermediateTensors
 from vllm.v1.worker.gpu.pp_utils import PPHandler
 
 import vllm_ascend.patch.worker.patch_deepseek_v2 as patch_deepseek_v2
 import vllm_ascend.worker.v2.pp_transport as pp_transport
-from vllm.model_executor.models.interfaces import EagleModelMixin
-
 from vllm_ascend.patch.worker.patch_deepseek_v2 import (
     _patched_deepseek_v2_model_init,
     _patched_forward,
