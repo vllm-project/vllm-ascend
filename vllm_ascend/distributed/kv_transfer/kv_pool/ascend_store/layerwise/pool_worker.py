@@ -239,7 +239,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 and getattr(self, "_dspark_prefix_keys", None) is None
             ):
                 # Draft KV stays in the pool and must be saved after the speculator writes it.
-                dflash_draft_names = dflash_draft_names.union(draft_names)
+                dflash_draft_names.update(draft_names)
                 self._dspark_draft_layer_names = draft_names = set()
                 target_specs = layer_specs
             physical_layers = {
