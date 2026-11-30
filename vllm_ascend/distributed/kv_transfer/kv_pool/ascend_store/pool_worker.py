@@ -41,7 +41,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import
     ExternalCachedBlockPool,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import (
-    CacheGroupSharding,
     HiSparseTransferLayout,
     build_pool_key_namespace,
     has_hisparse_cache_layout,
@@ -346,7 +345,7 @@ class BaseKVPoolWorker(ABC):
             self.effective_heads_per_rank = tp_mismatch_info.effective_heads_per_rank
             self.num_sub_keys = tp_mismatch_info.num_sub_keys
 
-    def _hisparse_pcp_group_sharding(self) -> tuple[CacheGroupSharding, ...]:
+    def _hisparse_pcp_group_sharding(self) -> tuple[tuple[int, int], ...]:
         if self.pcp_size == 1 or not has_hisparse_cache_layout(self.kv_cache_config):
             return ()
         cache = cast(KVCacheConfig, self.kv_cache_config)
@@ -355,8 +354,7 @@ class BaseKVPoolWorker(ABC):
             role = cache.kv_cache_groups[group_id].role
             if role not in (KVCacheGroupRole.HISPARSE_SOURCE, KVCacheGroupRole.HISPARSE_INDEXER):
                 raise ValueError(f"Invalid HiSparse PCP group {group_id}: role={role}")
-            partitions = self.get_group_tp_size(group_id)
-            groups.append(CacheGroupSharding(group_id, partitions, self.tp_size // partitions))
+            groups.append((group_id, self.get_group_tp_size(group_id)))
         return tuple(groups)
 
     def _init_metadata(self, model_config, vllm_config, extra_config) -> None:
@@ -1542,7 +1540,7 @@ class KVPoolWorker(BaseKVPoolWorker):
                 self.m_store,
                 self.token_database,
                 self.grouped_block_size,
-                self.tp_rank,
+                read_rank,
                 self.tp_size,
                 self.dcp_size,
                 invalid_block_ids=self._invalid_block_ids,
@@ -1550,7 +1548,6 @@ class KVPoolWorker(BaseKVPoolWorker):
                 worker=self if self.tp_mismatch else None,
                 record_operation=self._record_kv_connector_operation,
                 host_memory_group_ids=host_memory_group_ids,
-                read_rank=read_rank,
             )
         try:
             for thread in (self.kv_send_thread, self.kv_recv_thread):

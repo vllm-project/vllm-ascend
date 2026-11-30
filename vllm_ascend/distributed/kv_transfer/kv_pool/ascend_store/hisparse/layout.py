@@ -10,11 +10,11 @@ import os
 from collections.abc import Callable
 from copy import copy
 from dataclasses import dataclass, fields
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any
 
 import torch
 from vllm.model_executor.model_loader.utils import get_draft_load_config
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupRole, KVCacheTensor, UniformTypeKVCacheSpecs
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor, UniformTypeKVCacheSpecs
 
 from vllm_ascend.core.kv_cache_interface import AlignedKVCacheTensor
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
@@ -30,20 +30,13 @@ _HISPARSE_POOL_KEY_NAMESPACE = "hisparse-ascendstore-v1"
 _HF_CONFIG_METADATA = frozenset({"_name_or_path", "transformers_version"})
 
 
-class CacheGroupSharding(NamedTuple):
-    group_id: int
-    tp_partitions: int
-    tp_replicas: int
-
-
 def has_hisparse_cache_layout(config: KVCacheConfig | None) -> bool:
     """Detect HiSparse cache planning before or after Host pool sizing."""
     if config is None:
         return False
     host_blocks = getattr(config, "hisparse_host_num_blocks", None)
     return (isinstance(host_blocks, int) and not isinstance(host_blocks, bool)) or any(
-        getattr(group, "role", None) == KVCacheGroupRole.HISPARSE_SOURCE
-        for group in getattr(config, "kv_cache_groups", ())
+        getattr(group, "role", None) == "hisparse_source" for group in getattr(config, "kv_cache_groups", ())
     )
 
 
@@ -91,7 +84,7 @@ def build_pool_key_namespace(
     dcp_size: int,
     granularity: int,
     *,
-    group_sharding: tuple[CacheGroupSharding, ...] = (),
+    group_sharding: tuple[tuple[int, int], ...] = (),
 ) -> str:
     """Fingerprint the model and transferable pages, including cache group sharding under PCP."""
     model = vllm_config.model_config
@@ -111,7 +104,6 @@ def build_pool_key_namespace(
         topology = {
             "pcp_size": pcp_size,
             "tp_size": parallel.tensor_parallel_size,
-            "pcp_kv_layout": "pcp-replicated",
             "groups": sorted(group_sharding),
         }
         identity = (*identity, topology)
@@ -198,7 +190,7 @@ def plan_hisparse_store_views(
             host_memory_group_ids.add(group_id)
         for name in group.layer_names:
             parts = as_cache_tuple(kv_caches[name])
-            if group.role == KVCacheGroupRole.HISPARSE_INDEXER:
+            if group.role == "hisparse_indexer":
                 parts = hisparse_indexer_transfer_views(parts, forward_context[name])
             normalized_caches[name] = parts
             if group.host_resident:

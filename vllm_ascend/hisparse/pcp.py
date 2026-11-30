@@ -6,18 +6,10 @@ C8 PCP prefill and request-sharded decode, including full graphs.
 Core retains residency scheduling, DMA and the Host write completion fence.
 """
 
-from typing import TYPE_CHECKING, cast
-
 import torch
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.v1.kv_cache_interface import HiSparseHotSpec, HiSparseResidentSpec
 from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
-
-if TYPE_CHECKING:
-    from vllm.v1.hisparse.runtime import HiSparseCacheHandle
-
-    from vllm_ascend.attention.sfa_hisparse import AscendHiSparseMetadata
-    from vllm_ascend.hisparse.worker import AscendHiSparseConnectorWorker
 
 
 def prepare_pcp_query_metadata(metadata, states, local_states, world_size):
@@ -78,13 +70,11 @@ def prepare_pcp_mirror_staging(worker):
 class PCPHiSparseConnector(ActiveKVConnector):
     """Use canonical requests for Core and gathered slots for Resident/Host DMA."""
 
-    def __init__(
-        self, connector, manager, block_tables, host_group_id, *, hisparse_worker: "AscendHiSparseConnectorWorker"
-    ):
+    def __init__(self, connector, manager, block_tables, host_group_id, *, hisparse_worker):
         self.__dict__.update(connector.__dict__)
         self._hisparse_worker = hisparse_worker
         self._pcp_manager = manager
-        self._pcp_group_metadata: list[tuple[HiSparseCacheHandle, AscendHiSparseMetadata]] = []
+        self._pcp_group_metadata = []
         self._pcp_write_request_ids = None
         self._global_block_tables = block_tables
         groups = hisparse_worker.kv_cache_config.kv_cache_groups
@@ -205,7 +195,7 @@ def adapt_pcp_hisparse_connector(runner):
         if type(inner) is not AscendMultiConnector:
             raise ValueError(f"Unsupported HiSparse PCP connector: {type(inner).__name__}.")
         source = inner.get_hisparse_child()
-    worker = cast("AscendHiSparseConnectorWorker", source.connector_worker)
+    worker = source.connector_worker
     prepare_pcp_mirror_staging(worker)
     # Core disables shared Host pools under PCP (vllm/v1/hisparse/runtime.py:300)
     # and selects exactly one host-resident group (vllm/v1/hisparse/layout.py:317).

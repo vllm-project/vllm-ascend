@@ -35,9 +35,9 @@ def get_bulk_by_memory_location(
     sizes: list[list[int]],
     *,
     memory_locations: list[MemoryLocation],
-    read_rank: int = 0,
+    tp_rank: int = 0,
 ) -> list[int] | None:
-    """Rotate each memory-location batch by read_rank and restore the original key order."""
+    """Group and rotate homogeneous batches, then restore input key order."""
     if not len(keys) == len(addrs) == len(sizes) == len(memory_locations):
         raise ValueError("Bulk GET requires one buffer list and memory location per key")
     indices_by_location: dict[MemoryLocation, list[int]] = {MemoryLocation.DEVICE: [], MemoryLocation.HOST: []}
@@ -50,9 +50,8 @@ def get_bulk_by_memory_location(
     for memory_location, indices in indices_by_location.items():
         if not indices:
             continue
-        # Short batches can share a starting key (always for length one).
-        # Rotation changes order only: each replica still reads every byte.
-        rotation = read_rank % len(indices)
+        # Start each TP rank at a different key to spread concurrent reads across the pool.
+        rotation = tp_rank % len(indices)
         indices = indices[rotation:] + indices[:rotation]
         batch_keys = [keys[i] for i in indices]
         codes = backend.get(
@@ -1188,8 +1187,6 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
         worker: Any = None,
         record_operation: Callable[[str, float, int], None] | None = None,
         host_memory_group_ids: frozenset[int] = frozenset(),
-        *,
-        read_rank: int | None = None,
     ):
         super().__init__(
             m_store,
@@ -1202,7 +1199,6 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
             name="KVCacheStoreRecvingThread",
         )
         self.host_memory_group_ids = host_memory_group_ids
-        self._read_rank = tp_rank if read_rank is None else read_rank
         self._invalid_block_ids = invalid_block_ids if invalid_block_ids is not None else set()
         self._invalid_block_ids_lock = invalid_block_ids_lock or threading.Lock()
         self.worker = worker
@@ -1322,7 +1318,7 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
                 return
             # With explicit memory locations, rotate keys within each group and restore input order.
             # Otherwise rotate the whole batch together with its block IDs.
-            rotation = self._read_rank % len(key_list)
+            rotation = self.tp_rank % len(key_list)
             if memory_locations is None and rotation:
                 key_list = key_list[rotation:] + key_list[:rotation]
                 addr_list = addr_list[rotation:] + addr_list[:rotation]
@@ -1345,7 +1341,7 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
                     key_list,
                     addr_list,
                     size_list,
-                    read_rank=self._read_rank,
+                    tp_rank=self.tp_rank,
                     memory_locations=memory_locations,
                 )
             if self._record_operation_cb is not None:

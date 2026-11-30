@@ -1835,9 +1835,8 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
             store,
             FakeTokenDatabase(),
             16,
-            tp_rank=1,
+            tp_rank=5,
             host_memory_group_ids=frozenset({0}),
-            read_rank=5,
         )
         request = ReqMeta(
             req_id="pcp",
@@ -2088,7 +2087,7 @@ def test_bulk_get_rotates_within_memory_kinds_and_restores_original_order():
             MemoryLocation.DEVICE,
             MemoryLocation.HOST,
         ],
-        read_rank=1,
+        tp_rank=1,
     ) == list(range(5))
     assert seen == [(["device3", "device1"], MemoryLocation.DEVICE), (["host2", "host4", "host0"], MemoryLocation.HOST)]
 
