@@ -2,12 +2,17 @@ import gc
 
 import pytest
 import torch
-import torch.nn.functional as F
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.fla.l2norm import l2norm_fwd
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
+
+
+def _l2norm_ref(x: torch.Tensor, eps: float = 1e-6, output_dtype: torch.dtype | None = None) -> torch.Tensor:
+    x_fp32 = x.float()
+    out = x_fp32 * torch.rsqrt((x_fp32 * x_fp32).sum(dim=-1, keepdim=True) + eps)
+    return out.to(output_dtype or x.dtype)
 
 
 @pytest.mark.skipif(
@@ -39,7 +44,7 @@ def test_l2norm(B: int, T: int, H: int, D: int, dtype: torch.dtype):
     x = torch.randn(B, T, H, D, dtype=dtype).to(device).requires_grad_(True)
     x = x * 0.5 + 0.3
 
-    ref = F.normalize(x.float(), dim=-1, p=2).to(dtype)
+    ref = _l2norm_ref(x)
     tri = l2norm_fwd(x)
 
     assert torch.allclose(tri, ref, rtol=rtol, atol=atol)
@@ -59,13 +64,13 @@ def test_l2norm_non_contiguous_and_edge_cases():
     # Non-contiguous 2D slice (previously corrupted silently)
     full = torch.randn(32, 256, device=device, dtype=torch.bfloat16)
     sl = full[:, :128]
-    ref_sl = F.normalize(sl.float(), dim=-1, p=2).to(torch.bfloat16)
+    ref_sl = _l2norm_ref(sl)
     tri_sl = l2norm_fwd(sl)
     torch.testing.assert_close(tri_sl, ref_sl, rtol=1e-2, atol=1e-2)
 
     # Non-contiguous 4D transposed view
     x4 = torch.randn(2, 16, 32, 128, device=device, dtype=torch.bfloat16).transpose(1, 2)
-    ref4 = F.normalize(x4.float(), dim=-1, p=2).to(torch.bfloat16)
+    ref4 = _l2norm_ref(x4)
     tri4 = l2norm_fwd(x4)
     torch.testing.assert_close(tri4, ref4, rtol=1e-2, atol=1e-2)
 
@@ -83,5 +88,31 @@ def test_l2norm_non_contiguous_and_edge_cases():
     x_buf.copy_(torch.randn(64, 128, device=device, dtype=torch.bfloat16))
     g.replay()
     torch.npu.synchronize()
-    ref_g = F.normalize(x_buf.float(), dim=-1, p=2).to(torch.bfloat16)
+    ref_g = _l2norm_ref(x_buf)
     torch.testing.assert_close(out_buf, ref_g, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+def test_l2norm_small_norm_epsilon(dtype: torch.dtype):
+    init_device_properties_triton()
+    device = "npu"
+    rtol, atol = (3e-4, 1e-4) if dtype == torch.float32 else (1e-2, 1e-3)
+
+    # Row 0: single 1e-4 entry; default eps=1e-6 yields ~0.0995 (vs F.normalize's 1.0)
+    # Row 1: all-zero row (must stay zero without NaN)
+    # Row 2: normal-scale row in the same tile
+    x = torch.zeros(3, 128, device=device, dtype=dtype)
+    x[0, 0] = 1e-4
+    x[2] = 0.5
+
+    ref = _l2norm_ref(x)
+    tri = l2norm_fwd(x)
+    torch.testing.assert_close(tri, ref, rtol=rtol, atol=atol)
+
+    # Non-default eps check (guards do_not_specialize=["eps", ...])
+    ref_eps = _l2norm_ref(x, eps=1e-4)
+    tri_eps = l2norm_fwd(x, eps=1e-4)
+    torch.testing.assert_close(tri_eps, ref_eps, rtol=rtol, atol=atol)
