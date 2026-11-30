@@ -119,9 +119,7 @@ def test_compute_topk_scores_bindings():
         "vllm.v1.worker.gpu.sample.prompt_logprob",
         "vllm.v1.worker.gpu.spec_decode.rejection_sampler",
     ):
-        assert _is_ascend_score_fn(
-            importlib.import_module(module_name).compute_topk_scores
-        ), module_name
+        assert _is_ascend_score_fn(importlib.import_module(module_name).compute_topk_scores), module_name
 
 
 @pytest.mark.parametrize("num_logprobs", [0, 2])
