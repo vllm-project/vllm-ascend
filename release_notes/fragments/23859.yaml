@@ -1,0 +1,7 @@
+pr: 23859
+entries:
+  - category: performance
+    text: >-
+      Fuse Ascend A2/A3 DSA indexer query INT8 quantization with raw weight
+      scaling and FP16 conversion, register Triton JIT warmup for the fused
+      kernel, and schedule eligible non-KV-source layers on the main stream.
