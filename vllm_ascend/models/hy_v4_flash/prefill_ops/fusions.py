@@ -10,19 +10,6 @@ from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
 
 from ..attention_ops import build_mla_logits as _build_window_logits
 from ..attention_ops import logical_positions, reuse_prefill_metadata
-from .engram import (
-    apply_lookup_norm as apply_lookup_norm,
-    engram_batched_dots as engram_batched_dots,
-    engram_gate_epilogue as engram_gate_epilogue,
-    engram_gate_residual as engram_gate_residual,
-    engram_gates as engram_gates,
-    engram_normalized_dot as engram_normalized_dot,
-    engram_residual as engram_residual,
-    engram_value_inverse as engram_value_inverse,
-    gate_dot as gate_dot,
-    gate_value_inverse as gate_value_inverse,
-)
-from .moe import mask_local_experts as mask_local_experts
 
 
 @triton.jit(do_not_specialize=["rows"])
