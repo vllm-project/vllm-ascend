@@ -1032,6 +1032,7 @@ class TestKVCacheStoreSendingThread(unittest.TestCase):
 
     def test_failed_store_retries_suffix_and_events(self):
         t, store = self._make_thread([0, 0], enable_kv_event=True)
+        t.num_hash_lookahead_tokens = 1
         store.put = MagicMock(return_value=False)
         first = ReqMeta(
             req_id="r1",
@@ -1039,7 +1040,7 @@ class TestKVCacheStoreSendingThread(unittest.TestCase):
             save_start_token=0,
             block_ids=[1],
             block_hashes=[b"h0"],  # type: ignore[arg-type]
-            token_ids=list(range(16)),
+            token_ids=list(range(17)),
             original_block_size=16,
             store_job_id=1,
         )
@@ -1057,7 +1058,7 @@ class TestKVCacheStoreSendingThread(unittest.TestCase):
             save_start_token=16,
             block_ids=[1, 2],
             block_hashes=[b"h0", b"h1"],  # type: ignore[arg-type]
-            token_ids=list(range(16, 32)),
+            token_ids=list(range(16, 33)),
             original_block_size=16,
             store_job_id=2,
         )
@@ -1066,10 +1067,12 @@ class TestKVCacheStoreSendingThread(unittest.TestCase):
         t._handle_request(second)
 
         self.assertEqual(t.get_saved_offset("r1"), 32)
+        events = t.get_kv_events()
         self.assertEqual(
-            [event.token_ids for event in t.get_kv_events()],
+            [event.token_ids for event in events],
             [list(range(16)), list(range(16, 32))],
         )
+        self.assertEqual([event.lookahead_token_ids for event in events], [[[16]], [[32]]])
 
     def test_stale_store_job_cannot_mutate_reused_request_id(self):
         t, store = self._make_thread([0])
