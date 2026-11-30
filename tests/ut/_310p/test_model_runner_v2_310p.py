@@ -527,6 +527,36 @@ def test_post_update_cpu_matches_upstream_bookkeeping() -> None:
     )
 
 
+def test_decode_index_staging_waits_before_reusing_cpu_buffer() -> None:
+    runner = object.__new__(NPUModelRunner310V2)
+    runner._decode_index_copy_done = None
+    pending = []
+    transferred = []
+
+    def buffer():
+        host = np.zeros(3, dtype=np.int64)
+        device = SimpleNamespace(device=SimpleNamespace(type="npu"))
+
+        def copy_to_gpu(count):
+            pending.append(host[:count])
+            return device
+
+        return SimpleNamespace(np=host, copy_to_gpu=copy_to_gpu)
+
+    runner._decode_req_indices = buffer()
+    runner._decode_input_indices = buffer()
+    event = MagicMock()
+    event.synchronize.side_effect = lambda: transferred.extend(view.tolist() for view in pending)
+
+    with patch.object(torch.npu, "Event", return_value=event):
+        runner._stage_decode_indices([1, 0, 2], [0, 1, 2])
+        runner._stage_decode_indices([0, 1, 2], [0, 1, 2])
+
+    assert transferred == [[1, 0, 2], [0, 1, 2]]
+    event.synchronize.assert_called_once_with()
+    assert event.record.call_count == 2
+
+
 def test_postprocess_sampled_keeps_last_token_on_device() -> None:
     runner = object.__new__(NPUModelRunner310V2)
     runner.device = torch.device("cpu")
