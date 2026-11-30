@@ -108,13 +108,10 @@ def test_union_tail_lookup_covers_full_union_width():
     visible = torch.tensor([5] + [4096] * 7, dtype=torch.int32)
     row_map = torch.arange(8, dtype=torch.int32).reshape(1, 8)
 
-    indices, counts, mask = torch.ops._C_ascend.qsa_union_inputs(
-        compact.npu(), visible.npu(), row_map.npu())
+    indices, counts, mask = torch.ops._C_ascend.qsa_union_inputs(compact.npu(), visible.npu(), row_map.npu())
 
     assert counts.cpu().tolist() == [[1024]]
-    torch.testing.assert_close(
-        indices.cpu()[0, 0, :1024], torch.arange(1024, dtype=torch.int32),
-        rtol=0, atol=0)
+    torch.testing.assert_close(indices.cpu()[0, 0, :1024], torch.arange(1024, dtype=torch.int32), rtol=0, atol=0)
     assert mask.cpu()[0, 0, 4:8].tolist() == [231, 230, 230, 230]
 
 
