@@ -32,7 +32,7 @@ from vllm_ascend.core.kv_cache_compat import (
     get_group_layout,
 )
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import truncate_stateful_prefill_request
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import truncate_request_for_prefill
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -529,17 +529,12 @@ class MooncakeBaseConnectorScheduler:
             return num_prompt_tokens - 1
         return num_prompt_tokens
 
-    def _truncate_request_for_prefill(self, request: "Request") -> None:
-        """Drop the last P-side prompt token for stateful model transfer."""
-        if self.need_truncate:
-            truncate_stateful_prefill_request(request)
-
     def on_new_request(self, request: "Request") -> None:
         # Truncate before local prefix-cache lookup so its hit count stays
         # consistent with the prompt length used by the scheduler.
         params = request.kv_transfer_params
         if params is not None and params.get("do_remote_decode") and self.need_truncate:
-            self._truncate_request_for_prefill(request)
+            truncate_request_for_prefill(request)
 
     def shutdown(self) -> None:
         """Release scheduler-side resources when the engine shuts down."""

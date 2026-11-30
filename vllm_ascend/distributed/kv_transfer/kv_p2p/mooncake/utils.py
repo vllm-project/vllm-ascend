@@ -36,7 +36,7 @@ if TYPE_CHECKING:
 KV_CACHE_BUFFER_ALIGNMENT = 2 * 1024 * 1024
 
 
-def truncate_stateful_prefill_request(request, *, hash_block_size: int | None = None) -> None:
+def truncate_request_for_prefill(request, *, hash_block_size: int | None = None) -> None:
     """Leave the last prompt token to D, before P performs prefix lookup.
 
     Shared by direct-transfer and pool-backed PD. Callers decide whether the

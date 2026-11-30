@@ -8,7 +8,7 @@ import time
 from vllm.logger import logger
 from vllm.v1.request import RequestStatus
 
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import truncate_stateful_prefill_request
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import truncate_request_for_prefill
 from vllm_ascend.distributed.kv_transfer.kv_p2p.pd_pool.metadata import (
     HANDOFF_DEADLINE_MARGIN_S,
     POOL_PD_MTP_PROTOCOL,
@@ -53,7 +53,7 @@ class PoolPDScheduler:
         if self.need_truncate and params.get("do_remote_decode"):
             if request.request_id not in self.original_prompts:
                 self.original_prompts[request.request_id] = (len(request.prompt_token_ids), prompt_digest(request))
-            truncate_stateful_prefill_request(request, hash_block_size=self.request_hash_block_size)
+            truncate_request_for_prefill(request, hash_block_size=self.request_hash_block_size)
 
     def get_num_new_matched_tokens(self, request, num_computed_tokens):
         self.requests[request.request_id] = request
