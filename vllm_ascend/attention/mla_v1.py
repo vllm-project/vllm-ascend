@@ -1270,6 +1270,9 @@ class AscendMLAImpl(MLAAttentionImpl):
         if type(quant_method) in (AscendW8A8LinearMethod, AscendW8A8DynamicLinearMethod):
             if self.supports_prolog_v3_writer():
                 return PreprocessType.PROLOG_V3
+            # INT8 NoPE MLAPO also splits the combined projection before NZ packing.
+            if self.enable_mlapo and not self.use_mla_rope and not self.support_fp8_attention:
+                return PreprocessType.MLAPO
         # Strided-cache PROLOG_V3 also runs for MXFP8 drafts with MLAPO disabled.
         elif (
             self.support_fp8_attention

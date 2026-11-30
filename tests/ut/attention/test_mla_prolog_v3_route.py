@@ -104,6 +104,25 @@ def test_int8_writer_owns_projection_nz(scheme_type, is_draft, overrides, manage
 
 
 @pytest.mark.parametrize("scheme_type", [AscendW8A8LinearMethod, AscendW8A8DynamicLinearMethod])
+@pytest.mark.parametrize(
+    "enable_mlapo,support_fp8,managed", [(True, False, True), (False, False, False), (True, True, False)]
+)
+def test_nope_int8_mlapo_defers_projection_nz(scheme_type, enable_mlapo, support_fp8, managed):
+    impl = _make_impl()
+    impl.use_mla_rope = False
+    impl.enable_mlapo = enable_mlapo
+    impl.support_fp8_attention = support_fp8
+    scheme = scheme_type.__new__(scheme_type)
+    for layer in (impl.fused_qkv_a_proj, impl.q_proj):
+        layer.quant_method = SimpleNamespace(quant_method=scheme)
+
+    mark_fused_preprocess_weights(impl)
+
+    assert impl.fused_qkv_a_proj._fused_preprocess_managed is managed
+    assert impl.q_proj._fused_preprocess_managed is managed
+
+
+@pytest.mark.parametrize("scheme_type", [AscendW8A8LinearMethod, AscendW8A8DynamicLinearMethod])
 @pytest.mark.parametrize("managed", [False, True])
 def test_int8_projections_split_before_nz_conversion(scheme_type, managed):
     impl = _make_impl()
