@@ -204,19 +204,26 @@ class AscendEplbLayerState(_eplb_state.EplbLayerState):
             # Raise the gathered decision only while the step is still purely
             # AllGather (>= -1): an MC2 layer of the same step has already
             # dropped it to -2, and its unfiltered counts must not ride a
-            # gathered 1. Device side only; the value is read once per
+            # gathered 1. Gate by the recording flag as well, so a suppressed
+            # AllGather forward cannot move the slot decision away from its
+            # -1 unset value. Device side only; the value is read once per
             # rearrangement.
             decision = self.allgather_record_tensor
-            update = torch.maximum(decision, token_mask.any().to(torch.int32))
-            decision.copy_(torch.where(decision >= -1, update, decision))
+            has_source = token_mask.any()
+            update = torch.maximum(decision, has_source.to(torch.int32))
+            decision.copy_(torch.where(self.should_record_tensor & (decision >= -1), update, decision))
         if expert_tokens is None:
             raise RuntimeError("MRV2 EPLB requires operator-provided expert counts")
         expert_load_view = self.expert_load_view
         record_enabled = self.should_record_tensor
         if local_load is not None:
             expert_tokens = local_load
-            assert self.allgather_record_tensor is not None
-            record_enabled = self.allgather_record_tensor > 0
+            # Source-filtered counts are recorded whenever this forward has a
+            # matching source, even if an MC2 layer of the same step has
+            # poisoned the gathered decision to -2: the slot is decided from
+            # the host flags at rearrangement time. has_source already covers
+            # suppressed forwards, whose source mask is all False.
+            record_enabled = has_source
             group_list_type = 1
         if expert_load_view is None or record_enabled is None:
             raise RuntimeError("MRV2 EPLB load-recording state is not initialized")

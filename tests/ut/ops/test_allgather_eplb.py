@@ -239,6 +239,7 @@ def test_mixed_allgather_and_mc2_step_poisons_the_gathered_decision(monkeypatch)
 
     _record(state, prepare.all_gather_eplb_mask)
     assert state.allgather_record_tensor.item() == 1
+    assert state.expert_load_view.item() == 2
 
     # The MC2 layer of the same step poisons the gathered decision.
     state.record_load(
@@ -248,10 +249,14 @@ def test_mixed_allgather_and_mc2_step_poisons_the_gathered_decision(monkeypatch)
         num_source_tokens=2,
     )
     assert state.allgather_record_tensor.item() == -2
+    assert state.expert_load_view.item() == 4
 
-    # A later AllGather layer of the same step cannot raise it back.
+    # A later AllGather layer of the same step cannot raise it back, but its
+    # own source-filtered counts are still recorded: the poisoned decision
+    # only defers the slot verdict to the host flags at rearrangement time.
     _record(state, prepare.all_gather_eplb_mask)
     assert state.allgather_record_tensor.item() == -2
+    assert state.expert_load_view.item() == 6
 
     # A bypass forward with the recording gate off must not poison the
     # decision of the real step that shares this slot.
@@ -263,6 +268,27 @@ def test_mixed_allgather_and_mc2_step_poisons_the_gathered_decision(monkeypatch)
         num_source_tokens=2,
     )
     assert state.allgather_record_tensor.item() == -2
+    assert state.expert_load_view.item() == 6
+
+
+def test_suppressed_allgather_forward_does_not_move_the_gathered_decision(monkeypatch):
+    # A suppressed AllGather forward (warmup, graph capture) must leave the
+    # slot decision at its -1 unset value: an update to 0 would drop the valid
+    # slot of the real step that shares it, and an update to 1 would admit it
+    # behind a source mask a suppressed forward gathered. In production the
+    # suppressed forward has a zeroed source gate, so its mask is all False
+    # and the update is a no-op only because of the recording-flag gate.
+    state = _mask_layer_state()
+    prepare = MagicMock(spec=PrepareAndFinalizeWithAllGather)
+    prepare.all_gather_eplb_mask.side_effect = lambda mask: mask
+    monkeypatch.setattr(state_module, "get_forward_context", _forward_context)
+    monkeypatch.setattr(state_module, "dbo_current_ubatch_id", lambda: 0)
+    monkeypatch.setattr(torch.ops.vllm, "ascend_eplb_record_expert_tokens", record_expert_tokens)
+
+    state.should_record_tensor.fill_(False)
+    _record(state, prepare.all_gather_eplb_mask)
+    assert state.allgather_record_tensor.item() == -1
+    assert state.expert_load_view.item() == 0
 
 
 def _mask_layer_state():
