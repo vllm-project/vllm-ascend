@@ -303,7 +303,7 @@ class LookupKeyClient:
         try:
             retiring.close(linger=0)
         except Exception as exc:  # pragma: no cover - retirement must not mask the fail-open
-            logger.debug("KV pool lookup REQ retirement raised: %s", _sanitize(exc))
+            logger.debug("KV pool lookup REQ retirement raised: %s", type(exc).__name__)
         try:
             self.socket = self._open_socket()
         except Exception as exc:
@@ -376,7 +376,7 @@ class LookupKeyClient:
         except ProtocolViolation as viol:
             return self._fail(viol.code, detail)
         except Exception as exc:  # decoder faults stay fail-open (M34 guards the redaction)
-            logger.debug("KV pool lookup response decode raised: %s", _sanitize(exc))
+            logger.debug("KV pool lookup response decode raised: %s", type(exc).__name__)
             return self._fail("decode:decode_error", detail)
 
         # Validation is inside the same budget; a reply that only becomes usable
@@ -508,11 +508,11 @@ class LookupKeyServer:
         try:
             poller.unregister(retiring)
         except Exception as exc:  # pragma: no cover - best effort on a broken handle
-            logger.debug("KV pool lookup REP unregister raised: %s", _sanitize(exc))
+            logger.debug("KV pool lookup REP unregister raised: %s", type(exc).__name__)
         try:
             retiring.close(linger=0)
         except Exception as exc:  # pragma: no cover - rebuild stays bounded
-            logger.debug("KV pool lookup REP retirement raised: %s", _sanitize(exc))
+            logger.debug("KV pool lookup REP retirement raised: %s", type(exc).__name__)
         try:
             self.socket = self._open_socket()
         except Exception as exc:
@@ -580,8 +580,8 @@ class LookupKeyServer:
             )
         except Exception as exc:
             self._note_failure("server:backend_error", detail)
-            logger.debug("KV pool lookup backend raised: %s", _sanitize(exc))
-            return self._encode(_error_envelope("backend_error", _sanitize(exc)))
+            logger.debug("KV pool lookup backend raised: %s", type(exc).__name__)
+            return self._encode(_error_envelope("backend_error", "backend lookup failed"))
 
         if not isinstance(result, StoreLookupResult):
             self._note_failure("server:field_invalid", detail)
@@ -612,7 +612,7 @@ class LookupKeyServer:
             self.pool_worker.reset_store()
         except Exception as exc:
             self._note_failure("reset:backend_error", "op=reset")
-            logger.warning("AscendStore reset via remove_all failed: %s", _sanitize(exc))
+            logger.warning("AscendStore reset via remove_all failed: %s", type(exc).__name__)
             return [RESP_ERR]
         logger.info("AscendStore reset via remove_all succeeded.")
         return [RESP_OK]
@@ -638,7 +638,7 @@ class LookupKeyServer:
             # polling a dead endpoint and the server goes permanently deaf while
             # its thread stays alive -- the contract's "unrecoverable REP" case.
             self._note_failure(classify_zmq_error(exc, "server"), "op=poll")
-            logger.debug("KV pool lookup poll failed; rebuilding REP handle: %s", _sanitize(exc))
+            logger.debug("KV pool lookup poll failed; rebuilding REP handle: %s", type(exc).__name__)
             self._rebuild_socket(poller)
             return
         if not readable:
@@ -654,7 +654,7 @@ class LookupKeyServer:
                 # same REP handle.
                 return
             self._note_failure("server:transport", "op=recv")
-            logger.debug("Failed to receive KV pool lookup request: %s", _sanitize(exc))
+            logger.debug("Failed to receive KV pool lookup request: %s", type(exc).__name__)
             self._rebuild_socket(poller)
             return
 
@@ -684,7 +684,7 @@ class LookupKeyServer:
                 )
             except Exception as exc:  # pragma: no cover - loop must survive the unexpected
                 self._note_failure("unexpected:internal_error", detail)
-                logger.error("Error handling lookup request: %s", _sanitize(exc))
+                logger.error("Error handling lookup request: %s", type(exc).__name__)
                 response = self._encode(_error_envelope("internal_error", "internal lookup failure"))
 
         try:
@@ -692,7 +692,7 @@ class LookupKeyServer:
         except zmq.ZMQError as exc:  # type: ignore[attr-defined]
             if self.running:
                 self._note_failure("server:transport", "op=send")
-                logger.debug("Failed to send KV pool lookup response: %s", _sanitize(exc))
+                logger.debug("Failed to send KV pool lookup response: %s", type(exc).__name__)
                 self._rebuild_socket(poller)
 
     def _serve(self) -> None:
@@ -704,13 +704,13 @@ class LookupKeyServer:
                     self._serve_iteration(poller)
                 except Exception as exc:  # pragma: no cover - one bad request must not end the loop
                     self._note_failure("unexpected:internal_error", "stage=loop")
-                    logger.error("KV pool lookup server iteration raised: %s", _sanitize(exc))
+                    logger.error("KV pool lookup server iteration raised: %s", type(exc).__name__)
         finally:
             if self.socket is not None:
                 try:
                     poller.unregister(self.socket)
                 except Exception as exc:  # pragma: no cover - shutdown is best effort
-                    logger.debug("KV pool lookup server unregister raised: %s", _sanitize(exc))
+                    logger.debug("KV pool lookup server unregister raised: %s", type(exc).__name__)
                 self.socket.close(linger=0)
             self.ctx.term()
 

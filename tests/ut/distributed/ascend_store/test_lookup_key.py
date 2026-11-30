@@ -809,14 +809,15 @@ def test_counter_keys_stay_inside_the_closed_set(sockets):
 def test_server_error_message_carries_no_exception_payload(sockets):
     server = build_server(sockets)
     use_decodes(server, [0], [HASH_HEX])
-    server.pool_worker.lookup_scheduler.side_effect = RuntimeError(f"keys {HASH_HEX} unreadable " + "y" * 400)
+    secret = "sensitive-lookup-key"
+    server.pool_worker.lookup_scheduler.side_effect = RuntimeError(f"keys {secret} unreadable " + "y" * 400)
 
     with capture_lookup_logs(logging.DEBUG) as records:
         server._handle_lookup(lookup_frames(groups=b"g"))
 
-    assert HASH_HEX not in server.envelopes[-1]["message"]
+    assert secret not in server.envelopes[-1]["message"]
     assert len(server.envelopes[-1]["message"]) <= 160
-    assert HASH_HEX not in "\n".join(logging.Formatter().format(record) for record in records)
+    assert secret not in "\n".join(logging.Formatter().format(record) for record in records)
 
 
 # --------------------------------------------------------------------------------------
@@ -862,6 +863,13 @@ def test_error_envelope_surfaces_the_server_code():
     with pytest.raises(lookup_key.ProtocolViolation) as excinfo:
         decode_lookup_result(err_payload("backend_error"), 64)
     assert excinfo.value.code == "server:backend_error"
+
+
+def test_error_envelope_redacts_key_material():
+    envelope = lookup_key._error_envelope("internal_error", f"key={HASH_HEX}")
+
+    assert HASH_HEX not in envelope["message"]
+    assert "<redacted>" in envelope["message"]
 
 
 @pytest.mark.parametrize("code", ["", "not_a_code", HASH_HEX, "backend_error\nextra"])

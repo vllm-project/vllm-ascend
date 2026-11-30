@@ -1722,10 +1722,15 @@ class TestKVPoolSchedulerResetStore(unittest.TestCase):
         scheduler.client.reset.return_value = False
         self.assertFalse(scheduler.reset_store())
 
-    def test_reset_store_rpc_error(self):
+    def test_reset_store_rpc_error_does_not_log_exception_payload(self):
         scheduler = self._scheduler()
-        scheduler.client.reset.side_effect = RuntimeError("zmq")
-        self.assertFalse(scheduler.reset_store())
+        secret = "sensitive-lookup-key"
+        scheduler.client.reset.side_effect = RuntimeError(f"reset failed for {secret}")
+
+        with self.assertLogs("vllm", level="DEBUG") as logs:
+            self.assertFalse(scheduler.reset_store())
+
+        self.assertNotIn(secret, "\n".join(logs.output))
 
     def test_reset_store_rejects_inflight_sends(self):
         scheduler = self._scheduler()

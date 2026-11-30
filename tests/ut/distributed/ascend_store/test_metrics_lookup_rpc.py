@@ -66,13 +66,17 @@ def test_lookup_counts_reach_a_real_prometheus_gauge():
     raise AssertionError("the lookup RPC gauge was not registered")
 
 
-def test_scheduler_counts_survive_aggregation_into_worker_stats():
+def test_cumulative_scheduler_snapshots_replace_previous_counts():
     worker = AscendStoreKVConnectorStats()
     worker.record_operation("load_get", 0.01, 3)
-    worker.aggregate(AscendStoreKVConnectorStats(data={LOOKUP_RPC_FAILURES_KEY: {"recv:timeout": 2}}))
+    snapshot = AscendStoreKVConnectorStats(data={LOOKUP_RPC_FAILURES_KEY: {"recv:timeout": 2}})
+    worker.aggregate(snapshot)
+    worker.aggregate(snapshot)
+
+    assert worker.data[LOOKUP_RPC_FAILURES_KEY] == {"recv:timeout": 2}
     worker.aggregate(AscendStoreKVConnectorStats(data={LOOKUP_RPC_FAILURES_KEY: {"recv:timeout": 5}}))
 
-    assert worker.data[LOOKUP_RPC_FAILURES_KEY] == {"recv:timeout": 7}
+    assert worker.data[LOOKUP_RPC_FAILURES_KEY] == {"recv:timeout": 5}
     assert worker.data["load_get_keys"] == 3
 
 

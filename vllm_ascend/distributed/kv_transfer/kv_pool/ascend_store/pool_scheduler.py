@@ -888,7 +888,7 @@ class BaseKVPoolScheduler(ABC):
                 logger.warning("AscendStore reset returned NACK from worker.")
             return ok
         except Exception as e:
-            logger.error("AscendStore reset_store RPC failed: %s", e)
+            logger.error("AscendStore reset_store RPC failed: %s", type(e).__name__)
             return False
 
     def get_stats(self) -> AscendStoreKVConnectorStats | None:

@@ -49,10 +49,9 @@ class AscendStoreKVConnectorStats(KVConnectorStats):
         # Scheduler-side counts arrive as `other`; the worker never writes this key,
         # so anything not carried here is dropped on the floor.
         if lookup := other.data.get(LOOKUP_RPC_FAILURES_KEY):
-            merged = dict(self.data.get(LOOKUP_RPC_FAILURES_KEY) or {})
-            for category, count in lookup.items():
-                merged[category] = merged.get(category, 0) + count
-            self.data[LOOKUP_RPC_FAILURES_KEY] = merged
+            # The scheduler publishes a cumulative snapshot; the worker never
+            # writes this key, so the newest snapshot replaces the previous one.
+            self.data[LOOKUP_RPC_FAILURES_KEY] = dict(lookup)
         if durations := other.data.get("load_get_duration_seconds"):
             self.data.setdefault("load_get_duration_seconds", []).extend(durations)
         if num_keys := other.data.get("load_get_keys"):
