@@ -195,6 +195,27 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
             raise RuntimeError("Fused EPLB mapping requires an initialized expert replica routing table.")
         return table
 
+    def route_local(
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        *,
+        pad_size: int,
+        input_ids: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Route one local PCP shard without gathering token IDs across PCP."""
+        if pad_size > 0:
+            router_logits = torch.nn.functional.pad(router_logits, (0, 0, 0, pad_size))
+            if input_ids is not None and (self.tid2eid is not None or self.bias_vl is not None):
+                input_ids = torch.nn.functional.pad(input_ids, (0, pad_size))
+        return self._compute_routing(
+            hidden_states,
+            router_logits,
+            None,
+            input_ids=input_ids,
+            prepare_input_ids=False,
+        )
+
     def _compute_routing(
         self,
         hidden_states: torch.Tensor,
@@ -202,6 +223,7 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
         indices_type: torch.dtype | None,
         *,
         input_ids: torch.Tensor | None = None,
+        prepare_input_ids: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         binding = self._expert_pool_binding
         pool = binding.dspark_expert_pool if binding is not None else None
@@ -209,9 +231,13 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
             routed = pool.route(self, router_logits)
             if not pool.has_native_rows:
                 return routed
-            native = self._compute_native_routing(hidden_states, router_logits, indices_type, input_ids=input_ids)
+            native = self._compute_native_routing(
+                hidden_states, router_logits, indices_type, input_ids=input_ids, prepare_input_ids=prepare_input_ids
+            )
             return pool.merge_native(routed, native)
-        return self._compute_native_routing(hidden_states, router_logits, indices_type, input_ids=input_ids)
+        return self._compute_native_routing(
+            hidden_states, router_logits, indices_type, input_ids=input_ids, prepare_input_ids=prepare_input_ids
+        )
 
     def _compute_native_routing(
         self,
@@ -220,6 +246,7 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
         indices_type: torch.dtype | None,
         *,
         input_ids: torch.Tensor | None = None,
+        prepare_input_ids: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if self._use_gating_top_k_with_map is None:
             self._use_gating_top_k_with_map = self._can_fuse_gating_map(hidden_states)
@@ -238,7 +265,8 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
             if self.tid2eid is not None or self.bias_vl is not None:
                 if input_ids is None:
                     raise ValueError("DeepSeek V4 vision/hash MoE routing requires input_ids.")
-                input_ids = self._prepare_routing_input_ids(input_ids, router_logits.shape[0])
+                if prepare_input_ids:
+                    input_ids = self._prepare_routing_input_ids(input_ids, router_logits.shape[0])
                 tid2eid_ones = self.tid2eid.to(torch.int32) if self.tid2eid is not None else None
             else:
                 input_ids = None
