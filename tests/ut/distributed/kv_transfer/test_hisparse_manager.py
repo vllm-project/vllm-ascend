@@ -126,6 +126,8 @@ def test_existing_private_allocator_does_not_replace_core_shared_allocator(monke
         ("pd_default", 2, False),
         ("pd_memfabric", 2, True),
         ("pd_memfabric", 1, False),
+        ("pd_host_rdma", 2, True),
+        ("pd_host_rdma", 1, False),
         ("ascendstore", 2, False),
         ("ascendstore_memfabric", 2, False),
     ],
@@ -142,10 +144,14 @@ def test_core_pool_plan_selects_memfabric_allocator(
     from vllm_ascend.platform import NPUPlatform
 
     use_private_memfabric = connector == "ascendstore_memfabric"
+    uses_pd_manager = connector in ("pd_memfabric", "pd_host_rdma")
     if connector == "standalone":
         config.kv_transfer_config.kv_connector = "HiSparseConnector"
     elif connector == "pd_default":
         config.kv_transfer_config.kv_connector_extra_config["connectors"][1].pop("kv_connector_extra_config")
+    elif connector == "pd_host_rdma":
+        mooncake = config.kv_transfer_config.kv_connector_extra_config["connectors"][1]
+        mooncake["kv_connector_extra_config"]["memfabric_transfer_protocol"] = " HOST_RDMA "
     elif connector in ("ascendstore", "ascendstore_memfabric"):
         children = config.kv_transfer_config.kv_connector_extra_config["connectors"]
         children[0]["kv_role"] = "kv_both"
@@ -183,14 +189,16 @@ def test_core_pool_plan_selects_memfabric_allocator(
         assert group is (tp_group if shared else None)
         return region
 
-    def allocate_private(shape, dtype, *, memfabric):
+    def allocate_private(shape, dtype, *, memfabric=False, private_hugepages=False):
         assert not shared and connector != "pd_memfabric"
         assert shape == (64,) and dtype == torch.int8
         assert memfabric is use_private_memfabric
+        assert private_hugepages is (connector == "pd_host_rdma")
         return backing
 
     monkeypatch.setattr(host_pool, "MemFabricSharedHostRegion", allocate_shared)
     monkeypatch.setattr(host_pool, "allocate_mapped_host", allocate_private)
+    monkeypatch.setattr(host_pool, "_shared_owners", [])
     monkeypatch.setattr(runtime, "check_hisparse_host_memory", lambda size: None)
     monkeypatch.setattr(distributed, "get_tp_group", lambda: tp_group)
     monkeypatch.setattr(runtime.HiSparseHostPool, "allocate", runtime.HiSparseHostPool.allocate)
@@ -201,7 +209,7 @@ def test_core_pool_plan_selects_memfabric_allocator(
     )
     pool = runtime.HiSparseHostPool(config, cache_config)
     source = pool.allocate(64)
-    if shared or connector == "pd_memfabric":
+    if uses_pd_manager:
         manager = AscendHiSparseOffloadManager.from_host_pool(pool)
         assert manager.shared_region is pool.shared_region is (region if shared else None)
     else:
@@ -220,6 +228,19 @@ def test_manager_rejects_foreign_host_pool():
 
     with pytest.raises(RuntimeError, match="manager-owned"):
         AscendHiSparseOffloadManager.from_host_pool(NS(registered=torch.empty(1)))
+
+
+@pytest.mark.usefixtures("core_hisparse_backend")
+def test_host_rdma_reports_hugepage_reservation_failure(monkeypatch):
+    from vllm.v1.hisparse import runtime
+
+    def fail(size):
+        raise OSError("insufficient huge pages")
+
+    monkeypatch.setattr(runtime, "check_hisparse_host_memory", lambda size: None)
+    monkeypatch.setattr(host_pool, "_allocate_private_hugepages", fail)
+    with pytest.raises(RuntimeError, match="available 2 MiB huge pages"):
+        host_pool.AscendHiSparseOffloadManager(64, shared=False, private_hugepages=True)
 
 
 @pytest.mark.usefixtures("core_hisparse_backend")

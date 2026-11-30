@@ -38,7 +38,7 @@ across requests.
 | --- | --- |
 | Hardware and software | A2/A3 with the arch22 custom operators, or 950PR&950DT Products with a SIMT-capable CANN 9.2 toolchain. |
 | Cache formats | A2/A3: INT8 C8. 950PR&950DT Products: BF16 or native E4M3FN C8. C4 and TurboQuant are outside the current support scope. |
-| Parallelism and transport | Supports PCP (prefill and decode request sharding). DCP and external P/D transport are outside the current support scope. |
+| Parallelism and transport | Colocated serving supports PCP (prefill and decode request sharding). See [Mooncake bulk Pull](#mooncake-bulk-pull-over-host-rdma-on-ascend-950pr) for split serving with DCP=1. |
 | Host storage | Use private Host pools per tensor-parallel rank and Core eager Host mirroring. |
 | TopK | The existing SFA requirement of divisibility by 128 applies. |
 | Feature mutual exclusion | HiSparse and `additional_config.sparse_kv_offload_config.enabled` cannot be enabled together. |
@@ -88,6 +88,44 @@ If the extension is missing, source the CANN environment and build it with
 For a `MultiConnector` configuration, put `transfer_backend` in the
 `HiSparseConnector` child's extra configuration. This setting selects
 the private Host allocator. Omitting it uses native ACL Host-memory registration.
+
+### Mooncake bulk Pull over Host RDMA on Ascend 950PR
+
+Follow the [Mooncake MemFabric Pull setup](https://github.com/vllm-project/vllm-ascend/pull/22109)
+with ordinary Prefill KV, HiSparse Decode and the Prefill-first Mooncake proxy.
+Use matching TP sizes, DCP=1 on both endpoints and PCP=1 on Decode.
+Use `MooncakeConnectorV2` with `kv_role=kv_producer` on Prefill. On Decode,
+use `MultiConnector` with `HiSparseConnector` before `MooncakeConnectorV2`,
+and set the parent and both children to `kv_role=kv_consumer`.
+Add these options to the Mooncake connector's `kv_connector_extra_config`
+on each endpoint:
+
+```json
+{
+  "use_layerwise": false,
+  "transfer_backend": "memfabric",
+  "memfabric_transfer_protocol": "host_rdma",
+  "host_rdma_ip": "192.0.2.10",
+  "host_rdma_port_base": 41000
+}
+```
+
+Use each node's local RoCE IPv4 address. The HCOM port starts at
+`host_rdma_port_base + 16 * device_id`, and the SDK may add entity-rank and
+retry offsets. Give colocated DP workers distinct bases if they see the
+same device index, and reserve the SDK listener ports. Keep the Mooncake
+side-channel address and `kv_port` reachable for peer discovery.
+
+Use a MemFabric SDK that supports Host RDMA reads from remote device memory
+into local Host memory and the HCOM sessions for the configured peers.
+TP1 HiSparse Decode uses a private mapped 2 MiB huge-page pool. Reserve
+enough huge pages on its NUMA nodes for the sum of `host_pool_gib` across the
+local replicas.
+
+Prefill keeps each layer's device KV resident until Decode finishes reading.
+If Prefill also uses AscendStore for prefix caching, keep one device buffer
+per layer. Omit `layerwise_num_shared_buffers` or set
+`layerwise_independent_layers` to `"all"` in the AscendStore child.
 
 ### Combining HiSparse with AscendStore
 
