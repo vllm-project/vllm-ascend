@@ -1092,14 +1092,6 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 a_non_spec = a_non_spec[num_decode_tokens:]
                 b_non_spec = b_non_spec[num_decode_tokens:]
 
-            if fuse_recurrent:
-                g_non_spec, beta_non_spec = DeviceOperator.fused_gdn_gating(
-                    self.A_log,
-                    g_non_spec.squeeze(0).contiguous(),
-                    beta_non_spec.squeeze(0).contiguous(),
-                    self.dt_bias,
-                )
-
             # Both fused prefill kernels (torch_npu.npu_chunk_gated_delta_rule and
             # fla_npu's chunk_gated_delta_rule_fwd) only support bfloat16 inputs.
             # Gate on the model dtype so fp16 models (e.g. ColQwen3.5) fall back
