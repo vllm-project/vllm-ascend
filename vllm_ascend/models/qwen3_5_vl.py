@@ -61,6 +61,7 @@ from vllm.model_executor.models.vision import run_dp_sharded_mrope_vision_model
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFieldConfig
 
+from vllm_ascend.models.qwen3_vl import AscendQwen3VisionMixin
 from vllm_ascend.models.qwen_gdn_recoverssm import (
     gdn_mamba_state_dtype_from_config,
     gdn_mamba_state_shape_from_config,
@@ -202,7 +203,7 @@ class AscendQwen3_5VLProcessor(Qwen3VLMultiModalProcessor):
         return config
 
 
-class _AscendVLPreprocessMixin:
+class _AscendVLPreprocessMixin(AscendQwen3VisionMixin):
     """Device-side resize/patchify + normalize for Qwen3.5-VL."""
 
     supports_mm_device_do_normalize = True
