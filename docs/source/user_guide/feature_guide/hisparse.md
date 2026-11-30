@@ -27,7 +27,7 @@ and native C8 (E4M3FN values with FP32 scales), with independent Main and
 Indexer KV dtype selection. The A2/A3 extension does not add a BF16 HiSparse
 serving path or change the existing non-HiSparse BF16 path.
 
-On a single Ascend 950 node with colocated Prefill and Decode, you can
+On a single A3 or Ascend 950 node with colocated Prefill and Decode, you can
 [combine HiSparse with AscendStore](#combining-hisparse-with-ascendstore)
 to offload historical KV to local DDR and reuse full KV blocks from MemCache
 across requests.
@@ -132,7 +132,8 @@ a persistent pool. Use a versioned directory when replacing local weights.
 #### Request-sharded decode with AscendStore
 
 Use the AscendStore configuration above and set `--prefill-context-parallel-size`
-greater than 1. Keep `--scheduler-reserve-full-isl` enabled (the default).
+greater than 1. Keep `--scheduler-reserve-full-isl` enabled (the default) so the
+scheduler checks that the full input fits in the KV cache before admitting a request.
 
 - Run Prefill and Decode on the same node with DCP=1, PP=1, and KVPP disabled.
   The `FULL` graph mode is unsupported.

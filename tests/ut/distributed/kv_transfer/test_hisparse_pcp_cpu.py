@@ -508,12 +508,22 @@ def test_pcp_prolog_gathers_local_scratch_before_resident_write(monkeypatch, cap
     assert impl.hisparse_cache.submit_layer_mirror.call_count == int(prefill and not capture)
 
 
-@pytest.mark.parametrize("pinned", [False, True, None], ids=["pageable", "pinned", "non-writer"])
-def test_pcp_mirror_staging_capacity(pinned):
-    slots = torch.empty(37, dtype=torch.int32)
+@pytest.mark.parametrize(
+    ("pinned", "initial_capacity"),
+    [(False, 17), (True, 17), (None, 0), (True, 33)],
+    ids=["pageable", "pinned", "non-writer", "already-sized"],
+)
+def test_pcp_mirror_staging_capacity(pinned, initial_capacity):
+    slots = torch.empty(initial_capacity, dtype=torch.int32)
     staging = NS(slots=slots) if pinned is not None else None
-    config = NS(scheduler_config=NS(max_num_batched_tokens=8), parallel_config=NS(prefill_context_parallel_size=3))
-    worker = NS(vllm_config=config, _slot_mapping_staging=staging)
+    config = NS(
+        scheduler_config=NS(max_num_batched_tokens=8),
+        parallel_config=NS(prefill_context_parallel_size=3),
+        num_lookahead_tokens=2,
+    )
+    worker = NS(
+        vllm_config=config, _slot_mapping_staging=staging, request_state_indices=torch.empty(3, dtype=torch.int32)
+    )
     cpu_empty = torch.empty
 
     # CPU UT checks the pinning flag without requiring a pinned allocator.
@@ -528,8 +538,12 @@ def test_pcp_mirror_staging_capacity(pinned):
             return
         expanded = staging.slots
         prepare_pcp_mirror_staging(worker)
-        empty.assert_called_once_with(53, dtype=slots.dtype, pin_memory=pinned)
-        assert staging.slots is expanded and expanded.numel() == 53
+        if initial_capacity == 33:
+            empty.assert_not_called()
+            assert expanded is slots
+        else:
+            empty.assert_called_once_with(33, dtype=slots.dtype, pin_memory=pinned)
+        assert staging.slots is expanded and expanded.numel() == 33
 
 
 def test_pcp_empty_load_keeps_core_lifecycle_without_rebinding(monkeypatch):

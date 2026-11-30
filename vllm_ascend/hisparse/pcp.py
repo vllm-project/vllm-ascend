@@ -45,9 +45,11 @@ def prepare_pcp_query_states(cache, metadata):
     """Bind local query states before the leader prefetches its followers."""
     states = getattr(metadata, "hisparse_request_state_indices", None)
     if states is not None:
+        has_prefill = metadata.hisparse_write_has_prefill
+        assert has_prefill is not None
         for member in cache.index_group_caches:
             member.runtime.request_state_indices = states
-            member.host_mirror_required = metadata.hisparse_write_has_prefill or member.runtime.eager_host_mirror
+            member.host_mirror_required = has_prefill or member.runtime.eager_host_mirror
 
 
 def hisparse_write_target(cache, metadata, num_input_rows, num_slot_rows):
@@ -71,9 +73,10 @@ def prepare_pcp_mirror_staging(worker):
     if staging is None or pcp_size == 1:
         return
     slots = staging.slots
-    if not hasattr(staging, "_pcp_base_capacity"):
-        staging._pcp_base_capacity = slots.numel()
-    capacity = staging._pcp_base_capacity + config.scheduler_config.max_num_batched_tokens * (pcp_size - 1)
+    # Keep Core's lookahead allowance alongside the gathered PCP rows.
+    capacity = config.scheduler_config.max_num_batched_tokens * pcp_size + worker.request_state_indices.numel() * (
+        config.num_lookahead_tokens + 1
+    )
     if slots.numel() < capacity:
         staging.slots = torch.empty(capacity, dtype=slots.dtype, pin_memory=slots.is_pinned())
 
@@ -174,12 +177,15 @@ class PCPHiSparseConnector(ActiveKVConnector):
 
     def prepare_host_mirror(self):
         for leader, metadata in self._pcp_group_metadata:
+            num_write_tokens = metadata.hisparse_num_write_tokens
+            has_prefill = metadata.hisparse_write_has_prefill
+            assert num_write_tokens is not None and has_prefill is not None
             for cache in leader.index_group_caches:
-                cache.num_actual_tokens = metadata.hisparse_num_write_tokens
+                cache.num_actual_tokens = num_write_tokens
                 cache.req_id_per_token = (
                     metadata.req_id_per_token if self._pcp_write_request_ids is None else self._pcp_write_request_ids
                 )
-                cache.host_mirror_required = metadata.hisparse_write_has_prefill or cache.runtime.eager_host_mirror
+                cache.host_mirror_required = has_prefill or cache.runtime.eager_host_mirror
 
     def finish_forward(self):
         if not self._disabled:
