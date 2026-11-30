@@ -281,6 +281,22 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
     __ubuf__ int* sums = offsets + (hot + 31) / 32;
     if (tid < kWarps + 8) sums[tid] = 0;
     if (tid < 8 && errors) errors[first * 8 + tid] = 0;
+    const int source_blocks = int(d[40]), resident_blocks = int(d[44]);
+    const bool stage_page_rows = !kQualified && can_translate_resident && compact && num_valid_rows &&
+        valid_rows == 6 && first == 0 && end == valid_rows &&
+        source && resident && state_valid && state < int(d[43]) && request >= 0 && request < int(d[39]) &&
+        source_blocks > 0 && source_blocks <= minimum(topk, hash_size) &&
+        resident_blocks > 0 && resident_blocks <= minimum(topk, hash_size);
+    // The leader's hash storage is idle until translation finishes. Fetch
+    // each page row once for all six queries without enlarging scratch.
+    if (stage_page_rows) {
+        for (int col = tid; col < source_blocks; col += kThreads) {
+            keys[col] = source[int64_t(request) * d[41] + col];
+        }
+        for (int col = tid; col < resident_blocks; col += kThreads) {
+            values[col] = resident[int64_t(state) * d[45] + col];
+        }
+    }
     asc_syncthreads();
     int cold_references = 0;
     for (int row = first; row < end; ++row) {
@@ -288,7 +304,15 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
         for (int i = tid; i < topk; i += kThreads) {
             int token = logical[int64_t(row) * d[36] + i];
             int host = token, device = -1;
-            if (source) {
+            if (stage_page_rows) {
+                const int col = token >= 0 ? token >> 7 : -1;
+                const int offset = token & 127;
+                const int source_page = col >= 0 && col < source_blocks ? keys[col] : 0;
+                const int null_page = int(d[47]);
+                const int resident_page = col >= 0 && col < resident_blocks ? values[col] : null_page;
+                host = source_page > 0 ? source_page * 128 + offset : -1;
+                device = resident_page >= 0 && resident_page != null_page ? resident_page * 128 + offset : -1;
+            } else if (source) {
                 int col = token >= 0 ? token / int(d[42]) : -1;
                 bool valid = state_valid && token >= 0 && request >= 0 && request < int(d[39]) && col < int(d[40]);
                 int page = valid ? source[int64_t(request) * d[41] + col] : 0;
