@@ -15,6 +15,7 @@ from vllm.v1.request import RequestStatus
 from zmq.constants import SocketOption, SocketType
 from zmq.sugar.context import Context
 
+from tests.ut.kv_offload.mooncake_v2.helpers import make_sliding_spec
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import utils
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import GET_META_MSG
@@ -361,7 +362,7 @@ def test_metaserver_dispatch_is_concurrent_and_snapshots_blocks(scheduler, exter
         assert len(meta.push_requests) == (2 if external_tokens else 0)
         assert {message["request_id"] for message in messages} == {"cmpl-parent-0", "cmpl-parent-1"}
         for message in messages:
-            assert message["remote_block_ids"] == [[1, 2], [3, 4]]
+            assert message["remote_block_ids"] == ([[1, 2], [3, 4]] if external_tokens else [[1], [3]])
             assert message["remote_request_id"] == message["request_id"] + "-12345678"
             assert len(message["remote_worker_addresses"]) == 8
             assert message["remote_num_external_tokens"] == external_tokens
@@ -509,3 +510,22 @@ def test_scheduler_shutdown_stops_metadata_even_if_client_cleanup_fails(schedule
     thread.shutdown.assert_called_once_with()
     assert scheduler.metaserver_client is None
     assert scheduler._metadata_thread is None
+
+
+@pytest.mark.parametrize("cp", [1, 4])
+def test_swa_destination_table_ends_before_replayed_token(scheduler, cp):
+    scheduler.dcp_size = cp
+    scheduler.group_block_size = [16]
+    scheduler.group_unique_specs = [[replace(make_sliding_spec(), sliding_window=16)]]
+    scheduler.metaserver_client = Mock()
+    # The replay token starts a new page; publishing it would shift the suffix.
+    request = SimpleNamespace(
+        request_id="cmpl-test-12345678",
+        num_prompt_tokens=129,
+        kv_transfer_params={"do_remote_prefill": True, "num_computed_tokens": 16},
+    )
+    scheduler.update_state_after_alloc(request, SimpleNamespace(get_block_ids=lambda: ([0] * 7 + [108, 109],)), 112)
+    message = scheduler.metaserver_client.submit.call_args.args[2]
+    # Window clipping preserves the boundary null page for the worker to skip.
+    assert message["remote_block_ids"] == ((0, 108),)
+    assert message["remote_num_computed_tokens"] + message["remote_num_external_tokens"] == 128
