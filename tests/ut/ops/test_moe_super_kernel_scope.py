@@ -287,8 +287,53 @@ class ScopeTest(unittest.TestCase):
             self.assertEqual(self.stacks["shared"], ["full_model"])
         self.assertEqual(self.stacks, {"main": ["full_model"], "shared": ["full_model"]})
 
+    def test_async_gather_joins_capture_before_scope_for_both_tp_modes(self):
+        modes = NS(SEQUENCE_PARALLEL_ONLY=1, FINE_GRAINED_TENSOR_PARALLEL=2)
+        self.ns.update(SharedExpertParallelMode=modes, PreparedSharedExpertInput=NS)
+        prepare = load_function(
+            "vllm_ascend/ops/fused_moe/shared_experts.py", "prepare_input_async", self.ns, "AscendSharedExperts"
+        )
+        for mode in (modes.SEQUENCE_PARALLEL_ONLY, modes.FINE_GRAINED_TENSOR_PARALLEL):
+            for enabled in (False, True):
+                events: list[str] = []
+
+                def record(*, enabled=enabled, events=events):
+                    if self.stream == "main":
+                        self.assertEqual(self.stacks["main"], [])
+                        return "input-ready"
+                    self.assert_work_scope(enabled, "shared", "moe_shared")
+                    events.append("record")
+                    return "gather-done"
+
+                def wait(event, *, events=events):
+                    self.assertEqual(event, "input-ready")
+                    self.assertEqual(self.stream, "shared")
+                    self.assertEqual(self.stacks["shared"], [])
+                    events.append("join")
+
+                def gather(value, dim=0, *, enabled=enabled, events=events):
+                    self.assertEqual(events, ["join"])
+                    self.assert_work_scope(enabled, "shared", "moe_shared")
+                    events.append("gather")
+                    return value
+
+                self.ns["torch"].npu.current_stream = lambda: NS(record_event=record, wait_event=wait)
+                self.ns["tensor_model_parallel_all_gather"] = gather
+                executor = NS(
+                    _enable_moe_super_kernel_scopes=enabled,
+                    multistream_overlap=True,
+                    parallel_mode=lambda mode=mode: mode,
+                    _gather_sp_input=lambda value: gather(value + "-finegrained"),
+                )
+                result = prepare(executor, "input")
+                expected = "input-finegrained" if mode is modes.FINE_GRAINED_TENSOR_PARALLEL else "input"
+                self.assertEqual(result.hidden_states, expected)
+                self.assertEqual(result.ready_event, "gather-done")
+                self.assertEqual(events, ["join", "gather", "record"])
+                self.assertEqual(self.stacks, {"main": [], "shared": []})
+
     def test_shared_collectives_on_main_keep_shared_scope(self):
-        modes = NS(SEQUENCE_PARALLEL_ONLY=1, SHARED_EXPERT_DATA_PARALLEL_ONLY=2)
+        modes = NS(SEQUENCE_PARALLEL_ONLY=1, SHARED_EXPERT_DATA_PARALLEL_ONLY=2, FINE_GRAINED_TENSOR_PARALLEL=3)
         self.ns.update(SharedExpertParallelMode=modes, PreparedSharedExpertInput=NS)
 
         def collective(value, *args, **kwargs):
@@ -301,14 +346,21 @@ class ScopeTest(unittest.TestCase):
             "vllm_ascend/ops/fused_moe/shared_experts.py", "prepare_input_before_routed", self.ns, "AscendSharedExperts"
         )
         finish = load_function("vllm_ascend/ops/fused_moe/shared_experts.py", "forward", self.ns, "AscendSharedExperts")
-        executor = NS(
-            _enable_moe_super_kernel_scopes=True,
-            multistream_overlap=True,
-            parallel_mode=lambda: modes.SEQUENCE_PARALLEL_ONLY,
-        )
-        with self.ns["super_kernel_scope"]("moe_routed", True):
-            self.assertEqual(prepare(executor, "input").hidden_states, "input")
-        for mode, overlap in [(modes.SHARED_EXPERT_DATA_PARALLEL_ONLY, True), (modes.SEQUENCE_PARALLEL_ONLY, False)]:
+        for mode in (modes.SEQUENCE_PARALLEL_ONLY, modes.FINE_GRAINED_TENSOR_PARALLEL):
+            executor = NS(
+                _enable_moe_super_kernel_scopes=True,
+                multistream_overlap=True,
+                parallel_mode=lambda mode=mode: mode,
+                _gather_sp_input=lambda value: collective(value + "-finegrained"),
+            )
+            expected = "input-finegrained" if mode is modes.FINE_GRAINED_TENSOR_PARALLEL else "input"
+            with self.ns["super_kernel_scope"]("moe_routed", True):
+                self.assertEqual(prepare(executor, "input").hidden_states, expected)
+        for mode, overlap in [
+            (modes.SHARED_EXPERT_DATA_PARALLEL_ONLY, True),
+            (modes.SEQUENCE_PARALLEL_ONLY, False),
+            (modes.FINE_GRAINED_TENSOR_PARALLEL, False),
+        ]:
             executor = NS(
                 _enable_moe_super_kernel_scopes=True,
                 multistream_overlap=overlap,
