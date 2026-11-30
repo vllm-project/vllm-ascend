@@ -80,13 +80,46 @@ struct ColdEntry {
 
 struct Scratch {
     std::vector<ColdEntry> entries;
-    std::vector<int32_t> buckets, positions;
+    std::vector<int32_t> buckets, positions, logical_memo;
     std::vector<int16_t> evictable, hits;
     uint32_t hash_shift = 0;
+    std::vector<uint16_t> dense_entries;
+    int32_t dense_base = 0;
+    int32_t dense_rows = 0;
 
-    void begin_cold(int32_t capacity) {
+    void begin_cold(int32_t capacity, const CpuLruBuffers &b, const int32_t *source) {
+        if (dense_rows) {
+            for (const auto &entry : entries) dense_entries[static_cast<size_t>(entry.host - dense_base)] = 0;
+        }
         entries.clear();
         entries.reserve(capacity);
+        dense_rows = 0;
+        constexpr int32_t max_dense_rows = 1 << 18;
+        if (source && b.source_block > 0 && b.host_rows > 0 &&
+            capacity <= std::numeric_limits<uint16_t>::max()) {
+            // The request can cover a tight range inside a much larger Host pool.
+            const int32_t last_valid_page = (b.host_rows - 1) / b.source_block;
+            int32_t first_page = last_valid_page;
+            int32_t last_page = 0;
+            for (int32_t col = 0; col < b.source.width; ++col) {
+                const int32_t page = source[col];
+                if (page <= 0 || page > last_valid_page) continue;
+                first_page = std::min(first_page, page);
+                last_page = std::max(last_page, page);
+            }
+            if (last_page) {
+                const int32_t first = first_page * b.source_block;
+                const int64_t end = std::min<int64_t>(
+                    b.host_rows, (static_cast<int64_t>(last_page) + 1) * b.source_block);
+                const size_t rows = static_cast<size_t>(end - first);
+                if (rows <= static_cast<size_t>(max_dense_rows)) {
+                    if (dense_entries.size() < rows) dense_entries.resize(rows);
+                    dense_base = first;
+                    dense_rows = static_cast<int32_t>(rows);
+                    return;
+                }
+            }
+        }
         uint32_t size = 1;
         hash_shift = 32;
         while (size < 2 * static_cast<uint32_t>(capacity)) {
@@ -97,6 +130,18 @@ struct Scratch {
     }
 
     int32_t lookup(int32_t host, bool insert = false) {
+        if (dense_rows) {
+            const uint32_t offset = static_cast<uint32_t>(host) - static_cast<uint32_t>(dense_base);
+            if (offset >= static_cast<uint32_t>(dense_rows)) return -1;
+            // Index+1 reserves zero for rows absent from this request's union.
+            auto &bucket = dense_entries[offset];
+            if (bucket) return bucket - 1;
+            if (!insert) return -1;
+            const int32_t index = static_cast<int32_t>(entries.size());
+            entries.emplace_back(ColdEntry{host});
+            bucket = static_cast<uint16_t>(index + 1);
+            return index;
+        }
         uint32_t i = (static_cast<uint32_t>(host) * 2654435761U) >> hash_shift;
         const uint32_t mask = buckets.size() - 1;
         for (; buckets[i] != -1; i = (i + 1) & mask) {
@@ -279,7 +324,8 @@ inline void finish_group(const CpuLruBuffers &b, const RequestGroup &group, Scra
     }
 }
 
-inline void resolve_group(const CpuLruBuffers &b, const RequestGroup &group)
+template <bool Memoize>
+inline void resolve_group(const CpuLruBuffers &b, const RequestGroup &group, int32_t token_limit)
 {
     const int32_t request = group.request;
     const int32_t state = group.state;
@@ -290,12 +336,33 @@ inline void resolve_group(const CpuLruBuffers &b, const RequestGroup &group)
     const int32_t topk = b.logical.width;
     int32_t references = 0;
     thread_local Scratch scratch;
+    constexpr int32_t unseen = std::numeric_limits<int32_t>::min();
+    if constexpr (Memoize) {
+        scratch.logical_memo.assign(token_limit, unseen);
+    }
     for (int32_t row = group.first; row < group.end; ++row) {
         const auto *logical = b.logical[row];
         auto *output = b.output[row];
         auto *resolved = b.resolved[row];
         for (int32_t col = 0; col < topk; ++col) {
             const int32_t token = logical[col];
+            int32_t *memo = nullptr;
+            if constexpr (Memoize) {
+                if (token >= 0 && token < token_limit) memo = &scratch.logical_memo[token];
+                if (memo && *memo != unseen) {
+                    // Store physical resident rows as-is and cold union indices below -1.
+                    const int32_t cached = *memo;
+                    output[col] = std::max(cached, -1);
+                    if (cached < -1) {
+                        const int32_t entry = -cached - 2;
+                        const int64_t position = static_cast<int64_t>(row - group.first) * topk + col;
+                        ++references;
+                        ++scratch.entries[entry].references;
+                        scratch.positions[position] = entry;
+                    }
+                    continue;
+                }
+            }
             int32_t host = -1, device = -1;
             if (token >= 0) {
                 if (resident) {
@@ -311,11 +378,16 @@ inline void resolve_group(const CpuLruBuffers &b, const RequestGroup &group)
             }
             if (!b.overlap) resolved[col] = host;
             output[col] = device;
-            if (device >= 0 || host < 0) continue;
+            if (device >= 0 || host < 0) {
+                if constexpr (Memoize) {
+                    if (memo) *memo = device;
+                }
+                continue;
+            }
             if (references++ == 0) {
                 // Entirely resident groups avoid hash construction, scanning
                 // and updating the shared Hot/LRU state.
-                scratch.begin_cold(b.union_rows + 1);
+                scratch.begin_cold(b.union_rows + 1, b, source);
                 scratch.positions.assign(static_cast<size_t>(group.end - group.first) * topk, -1);
             }
             const int32_t entry = scratch.lookup(host, true);
@@ -326,9 +398,26 @@ inline void resolve_group(const CpuLruBuffers &b, const RequestGroup &group)
             const int64_t position = static_cast<int64_t>(row - group.first) * topk + col;
             ++scratch.entries[entry].references;
             scratch.positions[position] = entry;
+            if constexpr (Memoize) {
+                if (memo) *memo = -entry - 2;
+            }
         }
     }
     finish_group(b, group, scratch, references);
+}
+
+inline void resolve_group(const CpuLruBuffers &b, const RequestGroup &group)
+{
+    constexpr int64_t max_memo_tokens = 1 << 16;
+    const int64_t source_tokens = static_cast<int64_t>(b.source.width) * b.source_block;
+    // A padded page table can exceed the scratch budget. Tokens outside the memoized prefix use the usual lookup.
+    const int64_t token_limit = std::min(source_tokens, max_memo_tokens);
+    if (b.overlap && b.attention_capacity > 0 && group.end - group.first > 1 && b.source.data &&
+        group.request >= 0 && group.request < b.source.rows && token_limit > 0) {
+        resolve_group<true>(b, group, static_cast<int32_t>(token_limit));
+    } else {
+        resolve_group<false>(b, group, 0);
+    }
 }
 
 } // namespace cpu_lru_detail
