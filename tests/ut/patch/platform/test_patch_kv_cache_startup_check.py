@@ -83,38 +83,28 @@ def _build(
 ):
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(max_model_len=max_model_len),
-        scheduler_config=SimpleNamespace(
-            max_num_batched_tokens=16384, scheduler_reserve_full_isl=True
-        ),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=16384, scheduler_reserve_full_isl=True),
         cache_config=SimpleNamespace(kv_cache_size_tokens=-1),
         additional_config=additional_config if additional_config is not None else {},
     )
     groups = [
         SimpleNamespace(kv_cache_spec=_FixedSpec(fixed_pages), host_resident=False),
-        SimpleNamespace(
-            kv_cache_spec=_ScalingSpec(tokens_per_block), host_resident=False
-        ),
+        SimpleNamespace(kv_cache_spec=_ScalingSpec(tokens_per_block), host_resident=False),
     ]
-    kv_cache_config = SimpleNamespace(
-        num_blocks=pool, hisparse_host_num_blocks=host_pool, kv_cache_groups=groups
-    )
+    kv_cache_config = SimpleNamespace(num_blocks=pool, hisparse_host_num_blocks=host_pool, kv_cache_groups=groups)
     return vllm_config, kv_cache_config
 
 
 def test_longest_admissible_len_subtracts_fixed_reservation():
     # 1000 blocks, 700 of them reserved: only 300 blocks scale with the length,
     # and one block covers 100 tokens.
-    vllm_config, kv_cache_config = _build(
-        40000, pool=1000, fixed_pages=700, tokens_per_block=100
-    )
+    vllm_config, kv_cache_config = _build(40000, pool=1000, fixed_pages=700, tokens_per_block=100)
     assert kvcap.longest_admissible_len(vllm_config, kv_cache_config) == 30000
 
 
 def test_dense_only_cache_is_admissible_at_configured_length():
     # No fixed reservation: 1000 blocks x 100 tokens is plenty for 40000 tokens.
-    vllm_config, kv_cache_config = _build(
-        40000, pool=1000, fixed_pages=0, tokens_per_block=100
-    )
+    vllm_config, kv_cache_config = _build(40000, pool=1000, fixed_pages=0, tokens_per_block=100)
     assert kvcap.longest_admissible_len(vllm_config, kv_cache_config) == 40000
 
 
@@ -133,9 +123,7 @@ def test_warn_mode_corrects_capacity_and_logs(logs):
 
 
 def test_missing_config_defaults_to_warn(logs):
-    vllm_config, kv_cache_config = _build(
-        40000, pool=1000, fixed_pages=700, tokens_per_block=100
-    )
+    vllm_config, kv_cache_config = _build(40000, pool=1000, fixed_pages=700, tokens_per_block=100)
     kvcap._startup_check(vllm_config, kv_cache_config)
     assert vllm_config.cache_config.kv_cache_size_tokens == 30000
     assert any("[KVCAP]" in message for message in logs.messages("warning"))
@@ -180,9 +168,7 @@ def test_invalid_mode_falls_back_to_warn(logs):
 
 
 def test_admissible_configuration_does_not_warn(logs):
-    vllm_config, kv_cache_config = _build(
-        20000, pool=1000, fixed_pages=700, tokens_per_block=100
-    )
+    vllm_config, kv_cache_config = _build(20000, pool=1000, fixed_pages=700, tokens_per_block=100)
     kvcap._startup_check(vllm_config, kv_cache_config)
     assert vllm_config.cache_config.kv_cache_size_tokens == -1
     assert not any("[KVCAP]" in message for message in logs.messages("warning"))

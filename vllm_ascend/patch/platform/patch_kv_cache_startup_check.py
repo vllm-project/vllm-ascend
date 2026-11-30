@@ -119,8 +119,7 @@ def _startup_check(vllm_config, kv_cache_config) -> None:
     max_num_batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens
     if longest >= max_model_len:
         logger.info(
-            "[KVCAP] max_model_len=%d is admissible (needs %d of %d blocks, "
-            "max_num_batched_tokens=%d)",
+            "[KVCAP] max_model_len=%d is admissible (needs %d of %d blocks, max_num_batched_tokens=%d)",
             max_model_len,
             need_max,
             pool,
@@ -161,8 +160,7 @@ def _patched_get_kv_cache_capacity(vllm_config, kv_cache_config):
         return num_tokens, max_concurrency
     if longest and longest < vllm_config.model_config.max_model_len:
         logger.info(
-            "[KVCAP] KV capacity corrected: %d -> %d tokens "
-            "(the derived value assumes no fixed reservation)",
+            "[KVCAP] KV capacity corrected: %d -> %d tokens (the derived value assumes no fixed reservation)",
             num_tokens,
             longest,
         )
