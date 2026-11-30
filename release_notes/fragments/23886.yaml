@@ -1,0 +1,4 @@
+pr: 23886
+entries:
+  - category: other
+    text: Static kernel compilation for SuperKernel now uses the CANN compiler's default cache flush policy. On Model Runner V2, rank 0 reports progress while optimizing Breakable ACL graph segments at startup.
