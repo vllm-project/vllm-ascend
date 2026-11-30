@@ -540,7 +540,7 @@ ip route get "<PEER_HOST_IP>"
 The route's `src` and `dev` identify the selected source IP and interface.
 Confirm they are the intended communication network on both hosts. Use that
 interface for the socket variables and its IP for `HCCL_IF_IP` and
-`VLLM_HOST_IP`; do not use `127.0.0.1` for endpoints advertised to another host.
+`VLLM_HOST_IP`.
 
 ```python
 import argparse
