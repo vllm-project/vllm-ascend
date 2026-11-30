@@ -56,27 +56,30 @@ def test_long_flash_paged_rows_with_remapped_pages():
 
 
 def test_long_flash_indexpool_ranks_groups_and_unconditionally_includes_tail():
-    from types import SimpleNamespace
-
     from vllm_ascend.models.hy4_flash.long_context import AscendHYV4FlashIndexPool
 
-    indexer = SimpleNamespace(num_heads=1, group_budget=2, ratio=4)
+    indexer = AscendHYV4FlashIndexPool.__new__(AscendHYV4FlashIndexPool)
+    nn.Module.__init__(indexer)
+    indexer.num_heads, indexer.group_budget, indexer.ratio = 1, 2, 4
     query = torch.ones((2, 1, 128), dtype=torch.bfloat16)
     weights = torch.ones((2, 1), dtype=torch.float32)
     keys = torch.arange(1, 6, dtype=torch.bfloat16)[:, None].expand(-1, 128)
-    output = AscendHYV4FlashIndexPool._select_indices(indexer, query, weights, keys, torch.tensor([1, 18]))
+    output = indexer._select_indices(query, weights, keys, torch.tensor([1, 18]))
     assert output[0].tolist() == [0, 1] + [-1] * 10
     assert output[1].tolist() == list(range(8, 19)) + [-1]
 
 
 def test_long_flash_indexpool_preserves_near_tie_at_topk_cutoff():
-    from types import SimpleNamespace
-
-    from vllm.models.hy_v4_flash.nvidia.indexpool_ops import expand_groups, select_groups
+    from vllm.models.hy_v4_flash.nvidia.indexpool_ops import (  # type: ignore[import-not-found]
+        expand_groups,
+        select_groups,
+    )
 
     from vllm_ascend.models.hy4_flash.long_context import AscendHYV4FlashIndexPool
 
-    indexer = SimpleNamespace(num_heads=2, group_budget=1, ratio=4)
+    indexer = AscendHYV4FlashIndexPool.__new__(AscendHYV4FlashIndexPool)
+    nn.Module.__init__(indexer)
+    indexer.num_heads, indexer.group_budget, indexer.ratio = 2, 1, 4
     query = torch.ones((1, 2, 128), dtype=torch.bfloat16)
     query[0, 1].zero_()
     query[0, 1, 1] = 1
@@ -91,16 +94,14 @@ def test_long_flash_indexpool_preserves_near_tie_at_topk_cutoff():
     groups = select_groups(logits, positions // indexer.ratio, indexer.group_budget)
     expected = expand_groups(groups, positions, indexer.ratio)
 
-    output = AscendHYV4FlashIndexPool._select_indices(indexer, query, weights, keys, positions)
+    output = indexer._select_indices(query, weights, keys, positions)
 
     assert expected.tolist() == [[4, 5, 6, 7, 8, 9, -1, -1]]
     torch.testing.assert_close(output, expected)
 
 
 def test_long_flash_indexpool_completes_group_across_prefill_chunks():
-    from types import SimpleNamespace
-
-    from vllm.models.hy_v4_flash.nvidia.indexpool_ops import gated_pool
+    from vllm.models.hy_v4_flash.nvidia.indexpool_ops import gated_pool  # type: ignore[import-not-found]
 
     from vllm_ascend.models.hy4_flash.long_context import (
         AscendHYV4FlashIndexPool,
@@ -116,23 +117,19 @@ def test_long_flash_indexpool_completes_group_across_prefill_chunks():
     slots = block_table[positions // 2] * 2 + positions % 2
     keys = torch.arange(1, 9, dtype=torch.bfloat16)[:, None].expand(-1, 128)
     _write_cache_rows(raw, slots, keys)
-    indexer = SimpleNamespace(
-        ratio=4,
-        key_value_projection=lambda x: x,
-        key_gate_projection=lambda x: x,
-        intra_group_ape=torch.zeros(4, 128),
-        key_norm=SimpleNamespace(weight=torch.ones(128)),
-        eps=1e-6,
-        rope_dim=0,
-        rope_parameters={},
-    )
-    AscendHYV4FlashIndexPool._write_completed_groups(
-        indexer, raw, pool, block_table[None], [(0, 0, 4, 3, 7)], raw.device
-    )
+    indexer = AscendHYV4FlashIndexPool.__new__(AscendHYV4FlashIndexPool)
+    nn.Module.__init__(indexer)
+    indexer.ratio = 4
+    indexer.key_value_projection = nn.Identity()
+    indexer.key_gate_projection = nn.Identity()
+    indexer.intra_group_ape = nn.Parameter(torch.zeros(4, 128))
+    indexer.eps = 1e-6
+    indexer.key_norm = nn.RMSNorm(128, eps=indexer.eps)
+    indexer.rope_dim = 0
+    indexer.rope_parameters = {}
+    indexer._write_completed_groups(raw, pool, block_table[None], [(0, 0, 4, 3, 7)], raw.device)
     assert torch.count_nonzero(_cache_rows(pool, block_table, torch.tensor([1]))) == 0
-    AscendHYV4FlashIndexPool._write_completed_groups(
-        indexer, raw, pool, block_table[None], [(0, 0, 1, 7, 8)], raw.device
-    )
+    indexer._write_completed_groups(raw, pool, block_table[None], [(0, 0, 1, 7, 8)], raw.device)
     groups = keys.view(2, 4, 128).float()
     expected = gated_pool(groups, groups, torch.zeros(4, 128), torch.ones(128), 1e-6).bfloat16()
     torch.testing.assert_close(_cache_rows(pool, block_table, torch.arange(2)), _quantized_vectors(expected))
