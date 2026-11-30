@@ -53,7 +53,7 @@ def _configured_check(vllm_config):
     try:
         from vllm_ascend.ascend_config import get_ascend_config
 
-        configured = getattr(get_ascend_config(vllm_config), "kv_capacity_check", None)
+        configured = getattr(get_ascend_config(), "kv_capacity_check", None)
         if configured is not None:
             return configured
     except Exception:
