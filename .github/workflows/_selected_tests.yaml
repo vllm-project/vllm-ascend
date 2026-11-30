@@ -138,7 +138,11 @@ jobs:
               apt-get install -y python3-pip git vim wget net-tools gcc g++ cmake libnuma-dev curl gnupg2 zstd
               ;;
             openEuler)
-              yum install -y python3-pip git vim wget net-tools gcc gcc-c++ make cmake numactl-devel curl gnupg2 zstd
+              # Match the build dependencies of Dockerfile.a5.openEuler,
+              # including patch for CANN's third-party C++ build.
+              yum install -y python3-pip git vim wget net-tools gcc gcc-c++ make cmake \
+                numactl numactl-devel curl gnupg2 zstd clang patch \
+                protobuf protobuf-devel protobuf-compiler libibverbs-devel hiredis-devel
               ;;
             *) echo "Unsupported CI image OS: $ID" >&2; exit 1 ;;
           esac
@@ -152,23 +156,26 @@ jobs:
           RUNNER_NAME: ${{ runner.name }}
         run: |
           set -euo pipefail
-          printf 'runner=%s image_tag=%s\n' "$RUNNER_NAME" "$IMAGE_TAG"
-          cat /etc/os-release
-          ldd --version
-          tool=/usr/local/Ascend/driver/tools/hccn_tool
-          test -x "$tool"
-          sha256sum "$tool"
-          # The tool is mounted from the host driver; check it against the
-          # container loader without changing the tool, libc, or library path.
-          ldd "$tool" > "$RUNNER_TEMP/a5-hccn-ldd.txt" 2>&1 || {
+          mkdir -p "$RUNNER_TEMP/selected-tests-a5-abi"
+          (
+            printf 'runner=%s image_tag=%s\n' "$RUNNER_NAME" "$IMAGE_TAG"
+            cat /etc/os-release
+            ldd --version
+            tool=/usr/local/Ascend/driver/tools/hccn_tool
+            test -x "$tool"
+            sha256sum "$tool"
+            # The tool is mounted from the host driver; check it against the
+            # container loader without changing the tool, libc, or library path.
+            ldd "$tool" > "$RUNNER_TEMP/a5-hccn-ldd.txt" 2>&1 || {
+              cat "$RUNNER_TEMP/a5-hccn-ldd.txt"
+              exit 1
+            }
             cat "$RUNNER_TEMP/a5-hccn-ldd.txt"
-            exit 1
-          }
-          cat "$RUNNER_TEMP/a5-hccn-ldd.txt"
-          if grep -q 'not found' "$RUNNER_TEMP/a5-hccn-ldd.txt"; then
-            echo "::error::Host driver tool cannot load in the CI container."
-            exit 1
-          fi
+            if grep -q 'not found' "$RUNNER_TEMP/a5-hccn-ldd.txt"; then
+              echo "::error::Host driver tool cannot load in the CI container."
+              exit 1
+            fi
+          ) 2>&1 | tee "$RUNNER_TEMP/selected-tests-a5-abi/report.log"
 
       - name: Checkout vllm-project/vllm repo
         uses: actions/checkout@v7
