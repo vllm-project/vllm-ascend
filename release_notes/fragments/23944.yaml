@@ -1,0 +1,7 @@
+pr: 23944
+entries:
+  - category: performance
+    text: >
+      Eligible Qwen3-Next and Qwen3.5-family deployments on Ascend A2/A3 automatically use
+      device-side FA3 tiling for full attention when `flash-attn-npu` is installed and
+      `num_speculative_tokens` is set to 1 for MTP.
