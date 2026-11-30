@@ -174,7 +174,10 @@ def _commit_gdn_tree_state_kernel(
         for token_offset in tl.static_range(SPEC_QUERY_LEN):
             if token_offset < commit_len:
                 step_idx = commit_len - token_offset - 1
-                token_record_pos = tl.load(acc_row + step_idx).to(tl.int64)
+                mask_step = step_idx >= 0
+                token_record_pos = tl.load(acc_row + tl.where(mask_step, step_idx, 0), mask=mask_step, other=0).to(
+                    tl.int64
+                )
                 final_decay, final_correction, boundary_decay, boundary_correction = _accumulate_gdn_tree_commit_step(
                     replay_ptr,
                     step_idx,
@@ -199,7 +202,10 @@ def _commit_gdn_tree_state_kernel(
         for token_offset in range(tl.minimum(commit_len, SPEC_QUERY_LEN)):
             if token_offset < commit_len:
                 step_idx = commit_len - token_offset - 1
-                token_record_pos = tl.load(acc_row + step_idx).to(tl.int64)
+                mask_step = step_idx >= 0
+                token_record_pos = tl.load(acc_row + tl.where(mask_step, step_idx, 0), mask=mask_step, other=0).to(
+                    tl.int64
+                )
                 final_decay, final_correction, boundary_decay, boundary_correction = _accumulate_gdn_tree_commit_step(
                     replay_ptr,
                     step_idx,
@@ -411,6 +417,7 @@ def gdn_tree_commit(
         raise ValueError("GDN tree commit requires 4D state and replay tensors")
     if state_commit_cache_address_stride_table.ndim != 3 or state_commit_cache_address_stride_table.shape[:2] != (2, 2):
         raise ValueError("state_commit_cache_address_stride_table must have shape [2, 2, num_layers]")
+    state_commit_cache_address_stride_table = state_commit_cache_address_stride_table.contiguous()
     if spec_query_len < 1:
         raise ValueError(f"spec_query_len must be >= 1, got {spec_query_len}")
     if replay_indices is None:

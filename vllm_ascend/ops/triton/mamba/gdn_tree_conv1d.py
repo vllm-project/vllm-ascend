@@ -152,7 +152,10 @@ def _gdn_tree_conv1d_kernel(
             w_val = w0 if w == 0 else (w1 if w == 1 else (w2 if w == 2 else (w3 if w == 3 else (w4 if w == 4 else w5))))
             anc_idx = d_i - lag
             if anc_idx >= 0:
-                src_pos = tl.load(anc_ptr + token * DMAX + anc_idx).to(tl.int64)
+                mask_anc = anc_idx >= 0
+                src_pos = tl.load(anc_ptr + token * DMAX + tl.where(mask_anc, anc_idx, 0), mask=mask_anc, other=0).to(
+                    tl.int64
+                )
                 x_val = tl.load(x_base + src_pos * stride_x_token, mask=mask_d, other=0.0).to(tl.float32)
             else:
                 hist_idx = (KERNEL_WIDTH - 1) + anc_idx
@@ -348,7 +351,8 @@ def _tree_compact_conv_state_kernel(
         if step_idx < 0:
             src_slot = (hist_shift + step_idx).to(tl.int64)
         else:
-            pos = tl.load(acc_row + step_idx).to(tl.int64)
+            mask_step = step_idx >= 0
+            pos = tl.load(acc_row + tl.where(mask_step, step_idx, 0), mask=mask_step, other=0).to(tl.int64)
             src_slot = hist_shift + pos
         val = tl.load(source_ptr + d_offs + src_slot * token_stride, mask=mask_d, other=0)
         if h == 0:
@@ -372,7 +376,8 @@ def _tree_compact_conv_state_kernel(
                 if b_step < 0:
                     b_slot = (hist_shift + b_step).to(tl.int64)
                 else:
-                    b_pos = tl.load(acc_row + b_step).to(tl.int64)
+                    mask_b = b_step >= 0
+                    b_pos = tl.load(acc_row + tl.where(mask_b, b_step, 0), mask=mask_b, other=0).to(tl.int64)
                     b_slot = hist_shift + b_pos
                 b_val = tl.load(source_ptr + d_offs + b_slot * token_stride, mask=mask_d, other=0)
                 tl.store(boundary_ptr + d_offs + h * token_stride, b_val, mask=mask_d)
@@ -400,6 +405,10 @@ def tree_compact_conv_state(
     null_block_id: int = 0,
 ) -> None:
     """Single-launch multi-layer tree conv-state commit."""
+    conv_state_base_addrs = conv_state_base_addrs.contiguous()
+    conv_state_block_strides = conv_state_block_strides.contiguous()
+    conv_state_dim_strides = conv_state_dim_strides.contiguous()
+    conv_state_token_strides = conv_state_token_strides.contiguous()
     num_layers = conv_state_base_addrs.numel()
     batch = state_indices.numel()
     conv_dim = conv_state_ref.shape[-1]
