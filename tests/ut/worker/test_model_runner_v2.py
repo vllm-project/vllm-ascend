@@ -22,6 +22,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu import model_runner as vllm_model_runner
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_runner import BatchReqState, ExecuteModelState, GPUModelRunner
+from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 
 from vllm_ascend.ascend_config import FinegrainedTPConfig
@@ -38,6 +39,7 @@ from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAImpl
 from vllm_ascend.model_executor.offloader import AscendPrefetchOffloader
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.spec_decode import pcp_utils as draft_pcp_utils
 from vllm_ascend.worker.v2.spec_decode.dflash import speculator as ascend_dflash
@@ -2124,6 +2126,52 @@ def test_prepare_inputs_covers_draft_full_dcp_pp_and_rswa():
     assert runner.req_states.num_computed_tokens_cpu[0] == 3
 
 
+@pytest.mark.parametrize(
+    "model_type,method,recover,early",
+    [
+        ("qwen3_5_text", "mtp", True, True),
+        ("qwen3_5_text", "mtp", False, False),
+        ("qwen3_5_text", "dflash", True, False),
+        ("glm5_next_text", "mtp", True, False),
+    ],
+)
+def test_sampled_count_snapshot_at_state_postprocess(monkeypatch, model_type, method, recover, early):
+    runner = _make_runner()
+    runner.is_last_pp_rank = True
+    runner.sampler = MagicMock()
+    runner.speculator = object()
+    runner.speculative_config = SimpleNamespace(method=method)
+    runner.vllm_config.model_config = SimpleNamespace(hf_text_config=SimpleNamespace(model_type=model_type))
+    state = AscendMambaHybridModelState.__new__(AscendMambaHybridModelState)
+    state.recoverssm = object() if recover else None
+    runner.model_state = state
+
+    counts = torch.tensor([19])
+    snapshot = torch.tensor([-1])
+    runner.req_states = MagicMock()
+    runner.req_states.num_computed_tokens.gpu = counts
+    copy = Mock(side_effect=lambda: snapshot.copy_(counts))
+    monkeypatch.setattr(runner, "_copy_num_computed_tokens_to_cpu", copy)
+
+    def reject(idx, device_counts, last_tokens, bins, tokens, sampled, rejected, *args):
+        device_counts[idx] -= rejected
+
+    seen_at_postprocess = []
+    monkeypatch.setattr(vllm_model_runner, "post_update", reject)
+    monkeypatch.setattr(
+        MambaHybridModelState, "postprocess_state", lambda *args: seen_at_postprocess.append(snapshot.item())
+    )
+    runner.initialize_spec_cpu_length_sync()
+    idx = torch.tensor([0])
+    runner.postprocess_sampled(idx, None, torch.tensor([1]), torch.tensor([2]))
+
+    assert seen_at_postprocess == ([17] if early else [-1])
+    assert snapshot.item() == 17
+    # The direct call for unsampled PP chunks has its own count-update path.
+    state.postprocess_state(idx, 0)
+    copy.assert_called_once_with()
+
+
 def test_postprocess_sampled_copies_only_with_speculator():
     runner = _make_runner()
     runner.speculator = object()
@@ -2549,8 +2597,6 @@ def test_glm_dflash2_device_lengths_do_not_require_attention_groups(model_type):
     ],
 )
 def test_qwen_dflash2_cpu_length_sync(target_arch, draft_arch, draft_uses_fa3, kv_transfer, expected):
-    from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState
-
     fa3 = SimpleNamespace(
         full_cls_name=lambda: ("vllm_ascend.attention.flash_attention_v3", "AscendFlashAttentionBackend")
     )

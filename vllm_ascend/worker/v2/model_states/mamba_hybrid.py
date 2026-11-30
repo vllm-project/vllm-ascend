@@ -16,7 +16,9 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 
+from collections.abc import Callable
 from dataclasses import dataclass
+from functools import wraps
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -40,6 +42,7 @@ from vllm.v1.worker.mamba_utils import (
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionMetadataBuilder
+from vllm_ascend.models.qwen_gdn_recoverssm import is_gdn_model
 from vllm_ascend.utils import model_uses_kimi_kda, model_uses_kpool_indexer
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
@@ -50,6 +53,7 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheSpec
 
     from vllm_ascend.ops.triton.mamba.graph_state import GDNGraphStateUpdater
+    from vllm_ascend.worker.v2.model_runner import NPUModelRunner
     from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
 # Copy block size used by the upstream fused mamba kernels.
@@ -115,12 +119,38 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
     # analyze the upstream base class body where these are defined.
     _mamba_ctx: MambaSpecDecodeGPUContext | None
     _mamba_state_copy_funcs: Any
+    copy_sampled_counts: Callable[[], None] | None = None
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._layerwise_mamba_copy: _LayerwiseMambaCopyState | None = None
         self._layer_state_ranges: dict[str, tuple[int, int]] | None = None
         self._pending_bulk_copy: tuple[MambaSpecDecodeGPUContext, int, torch.Tensor] | None = None
+
+    def initialize_spec_cpu_length_sync(self, runner: "NPUModelRunner") -> None:
+        self.copy_sampled_counts = None
+        spec = runner.speculative_config
+        if (
+            runner.speculator is not None
+            and spec is not None
+            and spec.method == "mtp"
+            and self.recoverssm is not None
+            and is_gdn_model(runner.vllm_config)
+        ):
+            self.copy_sampled_counts = runner._copy_num_computed_tokens_to_cpu
+
+    @wraps(MambaHybridModelState.postprocess_state)
+    def postprocess_state(
+        self,
+        idx_mapping: torch.Tensor,
+        num_sampled: torch.Tensor | int,
+        num_computed_tokens: torch.Tensor | None = None,
+    ) -> None:
+        # Sampled counts are final after post_update. Start the D2H before
+        # RecoverSSM enqueues its commit on the compute stream.
+        if num_computed_tokens is not None and self.copy_sampled_counts is not None:
+            self.copy_sampled_counts()
+        super().postprocess_state(idx_mapping, num_sampled, num_computed_tokens)
 
     def _get_aligned_state_index_views(self, indices: torch.Tensor) -> tuple[torch.Tensor, ...]:
         # The gather refreshes values in fixed storage. Reuse only row views;
