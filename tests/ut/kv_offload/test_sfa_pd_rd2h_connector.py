@@ -2,6 +2,7 @@
 
 import asyncio
 import threading
+import time
 from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -166,7 +167,8 @@ def _make_read_thread() -> MembPullReadThread:
         indexer_tensors=[],
         indexer_scale_tensors=[],
         dest_blocks_by_req={"req-0": ([3, 4], [8])},
-        get_offload_layer_id=lambda _: 0,
+        per_rank_dest=[False],
+        topk_base_index=[0],
     )
     return thread
 
@@ -181,6 +183,7 @@ def _make_layer(
         "layer_name": "model.layers.0.self_attn",
         "pool_idx": 0,
         "offload_id": 0,
+        "per_rank_dest": False,
         "p_k_base": 1000,
         "p_v_base": 2000,
         "p_k_len": 10,
@@ -596,6 +599,34 @@ def test_read_descriptor_rejects_missing_destination_blocks():
             p_indexer_block_ids=[],
             want_info=False,
         )
+
+
+def test_read_descriptor_waits_for_late_destination_blocks():
+    thread = _make_read_thread()
+    thread._state.dest_blocks_by_req.clear()
+    thread._stop_event = threading.Event()
+
+    def register_late_dest_blocks():
+        time.sleep(0.02)
+        thread._state.dest_blocks_by_req["req-0"] = ([3, 4], [])
+
+    register_thread = threading.Thread(target=register_late_dest_blocks)
+    register_thread.start()
+    try:
+        local, peer, lengths, info = thread._build_req_descriptors(
+            _make_layer(k_cpu_ptr=3000, v_cpu_ptr=4000, has_indexer=False),
+            "req-0",
+            p_main_block_ids=[1, 2],
+            p_indexer_block_ids=[],
+            want_info=True,
+        )
+    finally:
+        register_thread.join(timeout=1)
+
+    assert local == [3030, 4060]
+    assert peer == [1010, 2020]
+    assert lengths == [20, 40]
+    assert info is not None
 
 
 def test_read_descriptor_rejects_incomplete_indexer_transfer():
@@ -1269,7 +1300,8 @@ def _make_indexer_only_read_thread(indexer_dest: list[int], main_dest: list[int]
         indexer_tensors=[],
         indexer_scale_tensors=[],
         dest_blocks_by_req={"req-0": (main_dest or [], indexer_dest)},
-        get_offload_layer_id=lambda _: 0,
+        per_rank_dest=[False],
+        topk_base_index=[0],
     )
     return thread
 

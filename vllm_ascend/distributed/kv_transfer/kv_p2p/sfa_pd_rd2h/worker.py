@@ -312,18 +312,31 @@ class SFAPDRD2HConsumerWorker:
             indexer_tensors=self._indexer_tensors,
             indexer_scale_tensors=self._indexer_scale_tensors,
             dest_blocks_by_req=self._dest_blocks_by_req,
-            get_offload_layer_id=self.offload_manager._get_offload_layer_id,
+            per_rank_dest=self._per_rank_dest,
+            topk_base_index=self._topk_base_index,
         )
 
     def _register_memfabric_pull(
         self,
         kv_caches: dict[str, torch.Tensor],
     ) -> None:
-        """Start D pull thread with manager CPU KV and rank-local indexer HBM."""
+        """Start D pull thread with manager KV destinations and rank-local indexer HBM.
+
+        Offloaded (shared-indexer) layers pull into the TP-shared CPU pool;
+        device-resident full layers (offload_shared_indexer_only) pull into
+        their rank-local NPU paged caches instead, so their destination
+        entries carry per-rank HBM bases and are never split across D TP.
+        """
         assert self.offload_manager is not None
         assert self.kv_cache_config is not None
         num_blocks = self.kv_cache_config.num_blocks
-        main_names = list(self.offload_manager.offload_layer_names)
+        offload_names = list(self.offload_manager.offload_layer_names)
+        full_resident_names = list(getattr(self.offload_manager, "full_resident_layer_names", []) or [])
+        # Combined pull list in layer order; the destination arrays below
+        # follow the same order so pool_idx indexes them directly.
+        main_names = sorted(offload_names + full_resident_names, key=_layer_idx)
+        offload_pos = {name: idx for idx, name in enumerate(offload_names)}
+        full_pos = {name: idx for idx, name in enumerate(full_resident_names)}
         indexer_by_layer = {_layer_idx(name): name for name in kv_caches if "indexer" in name.lower()}
 
         # Store layer info for MembPullReadThread
@@ -333,18 +346,40 @@ class SFAPDRD2HConsumerWorker:
         v_caches_cpu = self.offload_manager.v_caches_cpu
         gvas_k = self.offload_manager.gvas_k_bases
         gvas_v = self.offload_manager.gvas_v_bases
-        if len(gvas_k) != len(main_names) or len(gvas_v) != len(main_names):
+        if len(gvas_k) != len(offload_names) or len(gvas_v) != len(offload_names):
             raise RuntimeError("SparseKVOffloadManager shared CPU GVA/layer count mismatch")
-        self._main_gva_bases = list(zip(gvas_k, gvas_v))
-        self._main_block_lens = self.offload_manager.cpu_block_lens
-        if len(self._main_block_lens) != len(main_names):
+        cpu_block_lens = self.offload_manager.cpu_block_lens
+        if len(cpu_block_lens) != len(offload_names):
             raise RuntimeError("SparseKVOffloadManager shared CPU block-size/layer count mismatch")
+        full_k_bases = getattr(self.offload_manager, "full_resident_k_bases", []) or []
+        full_v_bases = getattr(self.offload_manager, "full_resident_v_bases", []) or []
+        full_block_lens = getattr(self.offload_manager, "full_resident_block_lens", []) or []
+        if len(full_k_bases) != len(full_resident_names) or len(full_v_bases) != len(full_resident_names):
+            raise RuntimeError("SparseKVOffloadManager full-resident base/layer count mismatch")
+        if len(full_block_lens) != len(full_resident_names):
+            raise RuntimeError("SparseKVOffloadManager full-resident block-size/layer count mismatch")
+        self._main_gva_bases: list[tuple[int, int] | None] = [None] * len(main_names)
+        self._main_block_lens: list[tuple[int, int] | None] = [None] * len(main_names)
+        self._per_rank_dest: list[bool] = [False] * len(main_names)
+        self._topk_base_index: list[int] = [-1] * len(main_names)
+        self._cpu_pools: list[tuple[torch.Tensor, torch.Tensor] | None] = [None] * len(main_names)
         if self.tp_rank == 0:
-            if len(k_caches_cpu) != len(main_names) or len(v_caches_cpu) != len(main_names):
+            if len(k_caches_cpu) != len(offload_names) or len(v_caches_cpu) != len(offload_names):
                 raise RuntimeError("SparseKVOffloadManager CPU pool/layer count mismatch")
-            self._cpu_pools = list(zip(k_caches_cpu, v_caches_cpu))
-        else:
-            self._cpu_pools = [None] * len(main_names)
+        for name in offload_names:
+            idx = self._main_name_to_idx[name]
+            offload_id = offload_pos[name]
+            self._main_gva_bases[idx] = (gvas_k[offload_id], gvas_v[offload_id])
+            self._main_block_lens[idx] = cpu_block_lens[offload_id]
+            self._topk_base_index[idx] = offload_id
+            if self.tp_rank == 0:
+                self._cpu_pools[idx] = (k_caches_cpu[offload_id], v_caches_cpu[offload_id])
+        for name in full_resident_names:
+            idx = self._main_name_to_idx[name]
+            full_id = full_pos[name]
+            self._main_gva_bases[idx] = (full_k_bases[full_id], full_v_bases[full_id])
+            self._main_block_lens[idx] = full_block_lens[full_id]
+            self._per_rank_dest[idx] = True
         self._indexer_tensors = []
         self._indexer_scale_tensors: list[torch.Tensor | None] = []
         for main_name in main_names:
@@ -363,8 +398,18 @@ class SFAPDRD2HConsumerWorker:
         for pool_idx, mname in enumerate(main_names):
             indexer_t = self._indexer_tensors[pool_idx]
             indexer_scale_t = self._indexer_scale_tensors[pool_idx]
+            per_rank_dest = self._per_rank_dest[pool_idx]
             cpu_pool = self._cpu_pools[pool_idx]
-            if cpu_pool is not None:
+            if per_rank_dest:
+                # Full-resident layer: destination is this rank's own NPU
+                # paged (k, v) cache; every TP rank registers its local HBM
+                # bases and pulls without a D-TP split.
+                k_base, v_base = self._main_gva_bases[pool_idx]
+                k_len, v_len = self._main_block_lens[pool_idx]
+                addrs = [k_base, v_base]
+                block_lens = [k_len, v_len]
+                scales = [1, 1]
+            elif cpu_pool is not None:
                 k_cpu, v_cpu = cpu_pool
                 addrs = [k_cpu.data_ptr(), v_cpu.data_ptr()]
                 block_lens = [
@@ -390,7 +435,7 @@ class SFAPDRD2HConsumerWorker:
                 kv_caches_base_addr=addrs,
                 block_len=block_lens,
                 block_size_scale=scales,
-                main_tensor_count=2 if cpu_pool is not None else 0,
+                main_tensor_count=2 if (cpu_pool is not None or per_rank_dest) else 0,
                 has_indexer=indexer_t is not None,
             )
 
