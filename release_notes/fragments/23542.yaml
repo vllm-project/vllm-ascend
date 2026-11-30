@@ -1,0 +1,9 @@
+pr: 23542
+entries:
+  - category: hardware
+    text: >-
+      Added an initial Ascend 960DT (A6) build and device path for the AttnResFwd
+      custom operator. The target CANN/runtime mapping and real-hardware
+      correctness are not yet validated, so this does not add validated Kimi K3
+      serving support for 960DT.
+    hardware: [960DT]
