@@ -299,3 +299,16 @@ class TestChunk32Prebuilt(TestCase):
 
 if __name__ == "__main__":
     main(verbosity=2)
+
+
+def test_optional_beta_output_preserves_released_fla_abi():
+    from vllm_ascend.device.device_op import _fla_gdn_supports_optional_beta_output
+
+    def released(q, k, v, g, beta, *, layout="BNSD"):
+        pass
+
+    def extended(q, k, v, g, beta, *, output_beta_eff=True):
+        pass
+
+    assert not _fla_gdn_supports_optional_beta_output(released)
+    assert _fla_gdn_supports_optional_beta_output(extended)
