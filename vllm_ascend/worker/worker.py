@@ -1415,6 +1415,8 @@ class NPUWorker(GPUWorker):
         self.model_runner.update_config(overrides)
 
     def _refresh_recurrent_gate_biases(self) -> None:
+        # TODO: Once recurrentGDN supports BF16 self.dt_bias and GDN uses it directly,
+        # remove the derived FP32 bias refresh hooks from weight updates and reloads.
         if not get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_RECURRENT_FUSION):
             return
 

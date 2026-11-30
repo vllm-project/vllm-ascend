@@ -153,6 +153,8 @@ def initialize_packed_conv_weight(layer: nn.Module) -> None:
         and get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_RECURRENT_FUSION)
         and not hasattr(layer, "_recurrent_dt_bias_fp32")
     ):
+        # TODO: Add recurrentGDN API support for BF16 self.dt_bias so the original
+        # parameter can be passed directly without this derived FP32 buffer.
         layer.register_buffer(
             "_recurrent_dt_bias_fp32",
             torch.empty_like(layer.dt_bias, dtype=torch.float32),
