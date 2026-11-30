@@ -324,7 +324,13 @@ This example deploys one Prefill (P) and one Decode (D) service on two NPUs of a
 
 The `MooncakeConnectorV2` configuration below uses `ascend_local_comm_res_path=/etc/hixlep`. Follow the [950PR&950DT communication configuration guide](https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/tutorials/features/pd_disaggregation_mooncake_multi_node.md#950pr950dt-products-communication-configuration) to prepare HIXL endpoint files for physical devices 0 and 1, and mount the directory into the container at `/etc/hixlep`. Use the same vLLM-Ascend version on both sides and keep their KV transfer topology settings consistent.
 
-Start a 950DT container that can access devices 0 and 1, using the container setup in [Section 4.1](#41-docker-image-installation). Run P and D in separate terminals inside the container. Both services use the same service NIC, service IP, and local model path; their HTTP and Mooncake ports differ, and their NPU assignments must not overlap. Set `nic_name`, `local_ip`, and `MODEL_PATH` to values for the host. The scripts use Model Runner V2.
+Start a 950DT container that can access devices 0 and 1, using the container setup in [Section 4.1](#41-docker-image-installation). To run the proxy inside that container, add the following bind mount to the `docker run` command, pointing to a host checkout that matches the installed vLLM-Ascend version:
+
+```bash
+-v /path/to/vllm-ascend:/workspace/vllm-ascend \
+```
+
+Run P and D in separate terminals inside the container. Both services use the same service NIC, service IP, and local model path; their HTTP and Mooncake ports differ, and their NPU assignments must not overlap. Set `nic_name`, `local_ip`, and `MODEL_PATH` to values for the host. The scripts use Model Runner V2.
 
 #### 5.2.1 Prefill Service
 
@@ -492,9 +498,10 @@ If D does not become ready, check the visible NPU, the NIC and `local_ip` mappin
 
 #### 5.2.3 Proxy and Functional Verification
 
-After P and D are ready, run the standard Pull proxy for `MooncakeConnectorV2` on the same host. Use `load_balance_proxy_server_example.py` from `examples/disaggregated_prefill_v1/` in the matching vLLM-Ascend revision. Run the command from that directory. P, D, and the proxy share the service IP and use different HTTP ports:
+After P and D are ready, run the standard Pull proxy for `MooncakeConnectorV2` in a third terminal in the container. The script is at [`examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py`](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py), relative to the repository root. With the bind mount above, enter its directory before starting the proxy. P, D, and the proxy share the service IP and use different HTTP ports:
 
 ```bash
+cd /workspace/vllm-ascend/examples/disaggregated_prefill_v1
 LOCAL_SERVICE_IP="<LOCAL_SERVICE_IP>"
 
 python3 load_balance_proxy_server_example.py \
