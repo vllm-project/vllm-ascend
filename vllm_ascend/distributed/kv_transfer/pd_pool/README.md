@@ -122,8 +122,9 @@ speculative algorithm or Flash recurrent-state recovery here.
    read by ordinary pooling, including D full-block writeback reused by P.
 3. Matching MTP configuration, accepted/rejected-token writeback, the four
    bulk/layerwise combinations and cancellation/concurrency/preemption.
-4. Heterogeneous TP/PCP/DCP and additional quantized model deployments are
-   outside this phase's model acceptance scope.
+4. Divisible P TP ≥ D TP with P TP as the configured Store TP on both
+   endpoints. Match block and hash granularity. PCP/DCP and additional
+   quantized KV formats have separate validation requirements.
 
 Test the facade and lifecycle separately from component byte recovery. Include
 incomplete publication, receive failure, repeated requests and concurrent

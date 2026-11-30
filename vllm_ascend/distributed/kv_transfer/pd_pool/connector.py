@@ -52,7 +52,9 @@ class LayerwisePoolConnector(KVConnectorBase_V1, SupportsHMA):
                 request_hash_block_size=hash_block_size,
                 hash_lookahead=vllm_config.num_hash_lookahead_tokens,
                 handoff_ttl_s=handoff_ttl_s,
-                producer_tp=vllm_config.parallel_config.tensor_parallel_size,
+                local_tp=vllm_config.parallel_config.tensor_parallel_size,
+                store_tp=vllm_config.kv_transfer_config.kv_connector_extra_config["store_tp_size"],
+                handoff_schema=groups["handoff_schema"],
                 transfer_mtp=transfers_mtp_cache(vllm_config),
                 mtp_tokens=getattr(vllm_config.speculative_config, "num_speculative_tokens", 0),
             )

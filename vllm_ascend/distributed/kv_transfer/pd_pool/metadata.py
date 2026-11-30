@@ -67,6 +67,7 @@ class PoolPDRequest:
     cache_tokens: int | None = None
     handoff_ttl_s: float = 0
     unhashed_block_ids: list[list[int]] | None = None
+    load_error: str | None = None
 
 
 @dataclass

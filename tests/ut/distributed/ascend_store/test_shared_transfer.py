@@ -10,7 +10,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec, UniformTypeKVCacheSpecs
+from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec, MLAAttentionSpec, UniformTypeKVCacheSpecs
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendConnectorMetadata,
@@ -189,7 +189,7 @@ def transfer(
     worker = SimpleNamespace(
         vllm_config=SimpleNamespace(
             model_config=SimpleNamespace(enforce_eager=enforce_eager),
-            speculative_config=SimpleNamespace(method="mtp") if mtp else None,
+            speculative_config=SimpleNamespace(method="mtp", draft_model_config=None) if mtp else None,
             kv_transfer_config=SimpleNamespace(
                 kv_connector="LayerwisePoolConnector",
                 kv_role=kv_role,
@@ -917,7 +917,7 @@ def test_supported_contract_and_fail_fast_on_unsupported_features():
     validate_shared_pool(config, cache_config)
     config.model_config.enforce_eager = False
     validate_shared_pool(config, cache_config)
-    for changed in (replace(spec, non_causal=True), replace(spec, tokens_per_state=2), replace(spec, max_tp_shards=1)):
+    for changed in (replace(spec, non_causal=True), replace(spec, tokens_per_state=2)):
         cache_config.kv_cache_groups[0].kv_cache_spec = changed
         with pytest.raises(ValueError):
             validate_shared_pool(config, cache_config)
@@ -957,3 +957,24 @@ def test_supported_contract_and_fail_fast_on_unsupported_features():
         tokens_per_state=4,
     )
     validate_shared_pool(config, cache_config)
+
+
+def test_cpu_gqa_replica_ownership_uses_target_and_draft_architectures():
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer import _head_ownership
+
+    target = FullAttentionSpec(block_size=4, num_kv_heads=1, head_size=2, dtype=torch.float32)
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(tensor_parallel_size=8),
+        model_config=SimpleNamespace(model_arch_config=SimpleNamespace(total_num_kv_heads=4, per_layer_overrides=None)),
+        speculative_config=SimpleNamespace(
+            draft_model_config=SimpleNamespace(
+                model_arch_config=SimpleNamespace(total_num_kv_heads=2, per_layer_overrides=None)
+            )
+        ),
+    )
+    owners = _head_ownership({"target": target, "draft": replace(target, is_draft=True)}, config)
+    assert [spec.max_tp_shards for spec in owners.values()] == [4, 2]
+    explicit = replace(target, max_tp_shards=1)
+    assert _head_ownership({"explicit": explicit}, config)["explicit"] is explicit
+    with pytest.raises(ValueError, match="ownership disagrees"):
+        _head_ownership({"target": replace(target, num_kv_heads=2)}, config)

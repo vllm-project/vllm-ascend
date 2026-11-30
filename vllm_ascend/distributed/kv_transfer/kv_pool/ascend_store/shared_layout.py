@@ -263,11 +263,24 @@ class SharedPoolLayout:
         # already contains the ordered target owners; allocator group IDs must
         # not be part of persistent object identity.
         self.metadata = replace(metadata, kv_cache_group_id=0)
-        self.local_tp, self.store_tp, self.rank = local_tp, store_tp, rank
-        self.writer_rank = rank
-        self.replicated = all(isinstance(spec, MLAAttentionSpec) for spec in specs.values())
-        if self.replicated:
-            self.local_tp, self.store_tp, self.rank = 1, 1, 0
+        self.mla = all(isinstance(spec, MLAAttentionSpec) for spec in specs.values())
+        # MLA is fully replicated. GQA replicates each complete head on
+        # adjacent TP ranks when there are fewer independent heads than ranks.
+        # Give StoreLayout logical ranks so each head has a single object.
+        limits = {
+            min(store_tp, spec.max_tp_shards) if spec.max_tp_shards is not None else store_tp
+            for spec in specs.values()
+            if type(spec) is FullAttentionSpec
+        }
+        if len(limits) > 1:
+            raise ValueError("A Store object requires the same head shard ownership across its layers")
+        self.store_tp = 1 if self.mla else next(iter(limits), store_tp)
+        self.local_tp = min(local_tp, self.store_tp)
+        if self.local_tp <= 0 or local_tp % self.local_tp or self.store_tp % self.local_tp or store_tp % self.store_tp:
+            raise ValueError("KV head shards must divide the physical TP and Store topology")
+        replicas = local_tp // self.local_tp
+        self.rank, self.writer_rank = divmod(rank, replicas)
+        self.replicated = self.mla or replicas > 1
         self.hash_block_size = hash_block_size
         self.cache_prefix = cache_prefix
         blocks = {spec.block_size for spec in specs.values()}
@@ -280,7 +293,7 @@ class SharedPoolLayout:
                 raise ValueError("Recurrent checkpoints cannot be sliced along tokens")
             layout_cls = MambaStoreLayout
             layout_specs = tuple(specs.values())
-        elif self.replicated:
+        elif self.mla:
             # Actual Ascend views carry split and mixed-dtype component sizes.
             self.layout_cls = HeadMajorStoreLayout
             self.component_views = {}
@@ -319,7 +332,7 @@ class SharedPoolLayout:
             self.store_tp,
             self.cache_prefix,
         )
-        if self.replicated:
+        if self.mla:
             # Equal widths do not imply equal quantization semantics (e.g.
             # packed C8 versus another packed encoding). Preserve the source
             # spec contract as well as the registered component byte format.
@@ -388,7 +401,7 @@ class SharedPoolLayout:
                 if self.state
                 else (
                     _mla_components(spec, tensors, num_blocks)
-                    if self.replicated
+                    if self.mla
                     else _hnd_components(spec, tensors, num_blocks)
                 )
             )
@@ -399,7 +412,7 @@ class SharedPoolLayout:
             self.component_views[name] = parts
             views.extend(layer_views)
             self._refs.extend(tensors)
-        if self.replicated:
+        if self.mla:
             self._initialize_layout(tuple(spec for parts in self.component_views.values() for spec, _ in parts))
         self.layout.register_kv_caches(views, num_blocks)
         self._owners_by_offset = self._validate_layer_ranges(layer_layouts, num_blocks)

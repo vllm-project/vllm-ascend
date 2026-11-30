@@ -171,6 +171,8 @@ class PoolPDWorker:
         for request in metadata.receives:
             session = None
             try:
+                if request.load_error:
+                    raise ValueError(request.load_error)
                 session = self.transfer.io.begin(self._plans(request, tail_only=False, writing=False), writing=False)
                 self.transfer.io.copy(session)
                 self.transfer.io.finish(session)

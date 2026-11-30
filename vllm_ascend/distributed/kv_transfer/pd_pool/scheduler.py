@@ -26,14 +26,19 @@ class PoolPDScheduler:
         mtp_tokens=0,
         transfer_mtp=False,
         handoff_ttl_s=0,
-        producer_tp=1,
+        local_tp=1,
+        store_tp=None,
+        handoff_schema=None,
         request_hash_block_size=None,
         hash_lookahead=0,
     ):
         if type(mtp_tokens) is not int or mtp_tokens < 0:
             raise ValueError("Pool PD requires a nonnegative speculative token count")
         self.handoff_ttl_s = handoff_ttl_s
-        self.producer_rank_mask = (1 << producer_tp) - 1
+        self.handoff_schema = handoff_schema
+        self.local_tp = local_tp
+        self.store_tp = local_tp if store_tp is None else store_tp
+        self.producer_rank_mask = (1 << local_tp) - 1
         self.handoff_deadlines = {}
         self.pool = pool
         self.mtp_tokens = mtp_tokens
@@ -88,6 +93,18 @@ class PoolPDScheduler:
         local = self.matches.pop(request.request_id)
         if num_external_tokens:
             receive = self._request(request, blocks.get_block_ids(), local)
+            remote_tp = request.kv_transfer_params.get("pool_pd_store_tp", self.local_tp)
+            if type(remote_tp) is not int or remote_tp != self.store_tp:
+                receive.load_error = f"Incompatible pool PD Store TP: producer {remote_tp!r}, consumer {self.store_tp}"
+            elif self.handoff_schema is not None:
+                remote_schema = request.kv_transfer_params.get("pool_pd_schema")
+                if remote_schema != self.handoff_schema and (
+                    remote_schema is not None or self.store_tp != self.local_tp
+                ):
+                    receive.load_error = (
+                        "Incompatible pool PD cache schema: check block size, hash granularity, "
+                        "model epoch and layer layouts"
+                    )
             receive.unhashed_block_ids = blocks.get_unhashed_block_ids_all_groups()
             self.receives[request.request_id] = receive
         # The validated handoff covers P's computed prompt, including locally
@@ -182,10 +199,13 @@ class PoolPDScheduler:
                 "do_remote_prefill": True,
                 "do_remote_decode": False,
                 "pool_pd_protocol": self.handoff_protocol,
+                "pool_pd_store_tp": self.store_tp,
                 "remote_num_prompt_tokens": self.original_prompts.get(
                     request.request_id, (len(request.prompt_token_ids), None)
                 )[0],
             }
+            if self.handoff_schema is not None:
+                handoff["pool_pd_schema"] = self.handoff_schema
             if self.need_truncate or self.mtp_tokens:
                 handoff["pool_pd_mtp_tokens"] = self.mtp_tokens
             logger.info(

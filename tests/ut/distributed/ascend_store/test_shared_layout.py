@@ -84,11 +84,11 @@ def test_hnd_shards_restore_distinct_k_v_and_kernel_pages(writer_tp, reader_tp, 
     assert not backend.leases
 
 
-def state(tp, rank, source, orientation):
-    qk, v = 8 // tp, 24 // tp
+def state(tp, rank, source, orientation, store_tp=4):
+    qk, v = 8 // tp, 48 // tp
     width = 2 * qk + v
     conv_shape = (3, width) if orientation == "SD" else (width, 3)
-    shape = (8 // tp, 3, 2)
+    shape = (16 // tp, 3, 2)
     spec = MambaSpec(
         block_size=4,
         shapes=(conv_shape, shape),
@@ -119,7 +119,7 @@ def state(tp, rank, source, orientation):
         KeyMetadata("gdn", rank, 0, 0),
         {"model.layers.0.linear": spec},
         local_tp=tp,
-        store_tp=4,
+        store_tp=store_tp,
         rank=rank,
         chunk_size=4,
         hash_block_size=4,
@@ -130,18 +130,18 @@ def state(tp, rank, source, orientation):
 
 
 @pytest.mark.parametrize("orientation", ["SD", "DS"])
-@pytest.mark.parametrize("writer_tp,reader_tp", [(2, 4), (4, 2)])
+@pytest.mark.parametrize("writer_tp,reader_tp", [(2, 4), (4, 2), (8, 4)])
 def test_gdn_uses_upstream_component_split_with_page_padding(monkeypatch, orientation, writer_tp, reader_tp):
     monkeypatch.setenv("VLLM_SSM_CONV_STATE_LAYOUT", orientation)
     get_conv_state_layout.cache_clear()
     try:
         backend = MemoryBackend()
         for rank in range(writer_tp):
-            layout, _, _ = state(writer_tp, rank, True, orientation)
+            layout, _, _ = state(writer_tp, rank, True, orientation, max(writer_tp, reader_tp))
             copy_modes(MemcacheStoreLayoutIO(backend), layout.objects(0, 1, "boundary"), True, True)
         for rank in range(reader_tp):
-            layout, tensors, backing = state(reader_tp, rank, False, orientation)
-            _, expected, _ = state(reader_tp, rank, True, orientation)
+            layout, tensors, backing = state(reader_tp, rank, False, orientation, max(writer_tp, reader_tp))
+            _, expected, _ = state(reader_tp, rank, True, orientation, max(writer_tp, reader_tp))
             copy_modes(MemcacheStoreLayoutIO(backend), layout.objects(0, 2, "boundary"), False, False)
             for actual, wanted in zip(tensors, expected):
                 torch.testing.assert_close(actual[2], wanted[1], rtol=0, atol=0)
@@ -250,3 +250,65 @@ def test_flash_kda_allocated_page_layout(monkeypatch, layerwise):
             torch.testing.assert_close(source[1], target[2], rtol=0, atol=0)
     finally:
         get_conv_state_layout.cache_clear()
+
+
+@pytest.mark.parametrize("kv_heads,reader_tp", [(2, 4), (4, 4), (4, 2), (8, 4)])
+@pytest.mark.parametrize("valid_tokens", [3, 4])
+def test_pd_eight_writers_hnd_replica_ownership(kv_heads, reader_tp, valid_tokens):
+    backend = MemoryBackend()
+    written_keys = set()
+    digest = "prompt"
+
+    def rank_layout(tp, rank):
+        heads = max(1, kv_heads // tp)
+        spec = FullAttentionSpec(
+            block_size=4, num_kv_heads=heads, max_tp_shards=kv_heads, head_size=2, dtype=torch.float32
+        )
+        layout = SharedPoolLayout(
+            KeyMetadata("gqa", rank, 0, 0),
+            {"attn": spec},
+            local_tp=tp,
+            store_tp=8,
+            rank=rank,
+            chunk_size=4,
+            hash_block_size=4,
+            cache_prefix="epoch",
+        )
+        kv = tuple(torch.full((3, heads, 4, 2), -1.0) for _ in range(2))
+        layout.register({"attn": kv}, 3)
+        return layout, kv
+
+    def plans(layout, block):
+        if valid_tokens == 4:
+            return layout.objects(0, block, digest)
+        return layout.partial_objects(0, block, digest, valid_tokens)
+
+    def values(head, component):
+        return torch.arange(8).view(4, 2) + 100 * head + 1000 * component
+
+    for rank in range(8):
+        layout, kv = rank_layout(8, rank)
+        head = rank // (8 // kv_heads)
+        for component, tensor in enumerate(kv):
+            tensor[1, 0].copy_(values(head, component))
+        if layout.writer_rank != 0 and layout.replicated:
+            continue
+        objects = plans(layout, 1)
+        assert written_keys.isdisjoint(obj.key for obj in objects)
+        written_keys.update(obj.key for obj in objects)
+        copy_modes(MemcacheStoreLayoutIO(backend), objects, True, True)
+    assert len(written_keys) == kv_heads
+    for rank in range(reader_tp):
+        layout, kv = rank_layout(reader_tp, rank)
+        copy_modes(MemcacheStoreLayoutIO(backend), plans(layout, 2), False, False)
+        for component, tensor in enumerate(kv):
+            for head in range(tensor.shape[1]):
+                global_head = rank * kv_heads // reader_tp + head
+                torch.testing.assert_close(
+                    tensor[2, head, :valid_tokens],
+                    values(global_head, component)[:valid_tokens].float(),
+                    rtol=0,
+                    atol=0,
+                )
+            assert (tensor[2, :, valid_tokens:] == -1).all()
+    assert not backend.leases

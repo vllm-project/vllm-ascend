@@ -382,7 +382,11 @@ def test_scheduler_cpd_contract_and_last_token_recompute():
     delay, params = scheduler.request_finished(req, [[1]])
     assert not delay
     assert params == dict(
-        do_remote_prefill=True, do_remote_decode=False, pool_pd_protocol=POOL_PD_PROTOCOL, remote_num_prompt_tokens=3
+        do_remote_prefill=True,
+        do_remote_decode=False,
+        pool_pd_protocol=POOL_PD_PROTOCOL,
+        pool_pd_store_tp=1,
+        remote_num_prompt_tokens=3,
     )
     decoder = PoolPDScheduler(MagicMock())
     req.kv_transfer_params = params
@@ -855,7 +859,7 @@ def test_deferred_draft_publication_updates_same_step_output_and_requires_every_
     monkeypatch.setattr(torch, "npu", SimpleNamespace(Event=MagicMock), raising=False)
     request = PoolPDRequest("r", 3, "ok", [[1]], [], handoff_ttl_s=60)
     metadata = PoolPDMetadata(step(), tails=[request])
-    sched = SimpleNamespace(scheduler=PoolPDScheduler(MagicMock(), handoff_ttl_s=60, producer_tp=2))
+    sched = SimpleNamespace(scheduler=PoolPDScheduler(MagicMock(), handoff_ttl_s=60, local_tp=2))
     combined = None
     for rank in (0, 1):
         common, _ = transfer(MemoryBackend(), 2, rank, False, True)
@@ -880,3 +884,42 @@ def test_deferred_draft_publication_updates_same_step_output_and_requires_every_
         combined = report if combined is None else combined.aggregate(report)
     assert _failed_handoffs(sched, metadata, combined) == set()
     assert _failed_handoffs(sched, metadata, None) == {"r"}
+
+
+@pytest.mark.parametrize(
+    "advertised,local_tp,expected_error", [(8, 4, False), (4, 4, True), (None, 4, True), (None, 8, False)]
+)
+def test_pool_pd_store_topology_validated_before_copy(advertised, local_tp, expected_error):
+    scheduler = PoolPDScheduler(MagicMock(), local_tp=local_tp, store_tp=8)
+    req = request([1, 2, 3])
+    req.kv_transfer_params = dict(do_remote_prefill=True, pool_pd_protocol=POOL_PD_PROTOCOL, remote_num_prompt_tokens=3)
+    if advertised is not None:
+        req.kv_transfer_params["pool_pd_store_tp"] = advertised
+    assert scheduler.get_num_new_matched_tokens(req, 0) == (2, True)
+    scheduler.update_state_after_alloc(
+        req, SimpleNamespace(get_block_ids=lambda: [[1]], get_unhashed_block_ids_all_groups=lambda: [[1]]), 2
+    )
+    receive = scheduler.receives["r"]
+    assert bool(receive.load_error) == expected_error
+    if expected_error:
+        common = MagicMock()
+        worker = PoolPDWorker(SimpleNamespace(shared_pool=common))
+        worker.start_load(PoolPDMetadata(step(), receives=[receive]))
+        common.io.begin.assert_not_called()
+        assert worker.take_results().failed_recving == {"r"}
+
+
+def test_pd_incompatible_group_schema_reaches_request_load_failure():
+    scheduler = PoolPDScheduler(MagicMock(), local_tp=4, store_tp=8, handoff_schema="local")
+    req = request([1, 2, 3])
+    req.kv_transfer_params = dict(
+        do_remote_prefill=True,
+        pool_pd_protocol=POOL_PD_PROTOCOL,
+        remote_num_prompt_tokens=3,
+        pool_pd_store_tp=8,
+        pool_pd_schema="other",
+    )
+    assert scheduler.get_num_new_matched_tokens(req, 0) == (2, True)
+    blocks = SimpleNamespace(get_block_ids=lambda: [[2]], get_unhashed_block_ids_all_groups=lambda: [[2]])
+    scheduler.update_state_after_alloc(req, blocks, 2)
+    assert "cache schema" in scheduler.receives["r"].load_error

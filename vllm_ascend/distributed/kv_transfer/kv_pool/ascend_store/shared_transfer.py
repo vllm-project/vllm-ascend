@@ -8,11 +8,12 @@ supplies step metadata and layer readiness; the existing backend owns transport.
 
 from __future__ import annotations
 
+import hashlib
 import math
 import threading
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 from vllm.logger import logger
@@ -107,6 +108,31 @@ def shared_pool_uses_layerwise(config):
     return bool(extra.get("use_layerwise", False)) and config.model_config.enforce_eager
 
 
+def _head_ownership(specs, config):
+    """Supply per-layer GQA ownership when upstream only describes local HND heads."""
+    resolved = {}
+    for name, spec in specs.items():
+        if type(spec) is FullAttentionSpec and spec.max_tp_shards is None:
+            model = config.model_config
+            if spec.is_draft and config.speculative_config is not None:
+                model = config.speculative_config.draft_model_config or model
+            arch = getattr(model, "model_arch_config", None)
+            if arch is not None:
+                if arch.per_layer_overrides is not None:
+                    from vllm.model_executor.models.utils import extract_layer_index
+
+                    arch = arch[extract_layer_index(name)]
+                total = arch.total_num_kv_heads
+                tp = config.parallel_config.tensor_parallel_size
+                if total < 1 or max(tp, total) % min(tp, total) or max(1, total // tp) != spec.num_kv_heads:
+                    raise ValueError(f"{name}: model KV head ownership disagrees with the local HND spec")
+                spec = replace(spec, max_tp_shards=total)
+            elif spec.num_kv_heads == 1 and config.parallel_config.tensor_parallel_size > 1:
+                raise ValueError(f"{name}: a single local HND head needs its global head count or max_tp_shards")
+        resolved[name] = spec
+    return resolved
+
+
 def validate_shared_pool(config, cache_config, *, worker=True):
     """Reject unsupported contracts before constructing native clients."""
     extra = config.kv_transfer_config.kv_connector_extra_config
@@ -114,6 +140,12 @@ def validate_shared_pool(config, cache_config, *, worker=True):
     tp = config.parallel_config.tensor_parallel_size
     if type(store_tp) is not int or store_tp < tp or store_tp % tp:
         raise ValueError("store_tp_size must be a positive multiple of local TP")
+    if (
+        getattr(config.kv_transfer_config, "kv_connector", None) == "LayerwisePoolConnector"
+        and config.kv_transfer_config.kv_role == "kv_producer"
+        and store_tp != tp
+    ):
+        raise ValueError("Pool PD producers require store_tp_size equal to producer TP")
     if not isinstance(extra.get("cache_prefix"), str) or not extra["cache_prefix"]:
         raise ValueError("Shared pool requires an explicit cache_prefix for model weights/epoch")
     if cache_config is None or not cache_config.kv_cache_groups:
@@ -161,8 +193,6 @@ def validate_shared_pool(config, cache_config, *, worker=True):
             if isinstance(item, MambaSpec):
                 if item.mamba_cache_mode != "align" or len(item.shapes) != 2:
                     raise ValueError("Shared state requires aligned committed conv/recurrent checkpoints")
-                if store_tp != tp:
-                    raise ValueError("Shared state runtime currently requires matching TP and Store TP")
                 continue
             if isinstance(item, MLAAttentionSpec):
                 ratio = item.tokens_per_state
@@ -177,10 +207,6 @@ def validate_shared_pool(config, cache_config, *, worker=True):
                 raise ValueError("Shared pool currently requires causal full-context attention")
             if item.tokens_per_state != 1 or item.num_heads != item.num_kv_heads:
                 raise ValueError("Compressed/special head-slot content needs an explicit adapter")
-            if item.max_tp_shards is not None and tp > item.max_tp_shards:
-                raise ValueError("Replicated KV heads need a shared-shard ownership policy")
-            if item.num_heads * tp % store_tp:
-                raise ValueError("KV heads must divide into whole Store shards")
             expected = (item.head_size + item.head_size_v) * torch.empty((), dtype=item.dtype).element_size()
             if item.kv_quant_mode != KVQuantMode.NONE or item.state_content_size_bytes != expected:
                 raise ValueError("Quantized/split-scale shared content needs an explicit adapter")
@@ -420,7 +446,7 @@ class SharedPoolTransfer:
         else:
             layout = SharedPoolLayout(
                 identity,
-                specs,
+                _head_ownership(specs, worker.vllm_config),
                 local_tp=worker.tp_size,
                 store_tp=extra["store_tp_size"],
                 rank=worker.tp_rank,
@@ -450,8 +476,12 @@ class SharedPoolTransfer:
             raise RuntimeError("Shared pool caches have not been registered")
         prefix_groups = set(self.layouts) | set(self.draft_layouts)
         state_groups = set(self.request_states) | set(self.draft_request_states)
+        families = [(draft, layout.family) for _, layout, draft in self.prefix_layouts()]
+        for draft, states in ((False, self.request_states), (True, self.draft_request_states)):
+            families.extend((draft, layout.metadata.cache_family) for layout in states.values())
         return {
             "version": 1,
+            "handoff_schema": hashlib.sha256(repr(sorted(families)).encode()).hexdigest(),
             "group_count": len(self.worker.kv_cache_config.kv_cache_groups),
             "target_groups": sorted(prefix_groups | state_groups),
             "prefix_groups": sorted(prefix_groups),
