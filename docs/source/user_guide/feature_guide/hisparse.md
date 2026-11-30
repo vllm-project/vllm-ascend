@@ -135,7 +135,7 @@ Use the AscendStore configuration above and set `--prefill-context-parallel-size
 greater than 1. Keep `--scheduler-reserve-full-isl` enabled (the default).
 
 - Run Prefill and Decode on the same node with DCP=1, PP=1, and KVPP disabled.
-  Use eager mode, `FULL_DECODE_ONLY`, or `FULL_AND_PIECEWISE`.
+  The `FULL` graph mode is unsupported.
 - Budget `host_pool_gib` per worker.
 - Existing external cache entries remain usable with PCP=1. Warm the external
   cache when enabling PCP or changing the TP or PCP size of a PCP deployment.
