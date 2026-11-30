@@ -12,8 +12,7 @@ import pytest
 @pytest.fixture(scope="module")
 def stream_resource_helper(tmp_path_factory):
     compiler = shutil.which("c++")
-    if compiler is None:
-        pytest.skip("a C++ compiler is required for the stream resource regression")
+    assert compiler is not None, "a C++ compiler is required for the stream resource regression"
     header = Path(__file__).resolve().parents[3] / "csrc/aclnn_torch_adapter/op_api_common.h"
     source = header.read_text()
     helper = source.split("inline void SyncStreamResInCurrentThread", 1)[1].split("#define EXEC_NPU_CMD", 1)[0]
