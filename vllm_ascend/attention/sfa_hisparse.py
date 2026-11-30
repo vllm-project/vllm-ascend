@@ -4,6 +4,7 @@
 
 import math
 from dataclasses import dataclass
+from functools import cached_property
 from typing import cast
 
 import torch
@@ -18,6 +19,7 @@ from vllm.v1.hisparse.runtime import HiSparsePrefillStagingPlan
 from vllm.v1.hisparse.runtime import build_hisparse_prefill_staging_plan as build_core_prefill_plan
 from vllm.v1.worker.workspace import current_workspace_manager
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.context_parallel.common_cp import get_cp_max_num_reqs
 from vllm_ascend.attention.sfa_v1 import (
     AscendSFAImpl,
@@ -25,8 +27,9 @@ from vllm_ascend.attention.sfa_v1 import (
     AscendSFAMetadataBuilder,
     needs_pcp_kv_gather,
 )
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.utils import all_gather_async
-from vllm_ascend.hisparse import cache_ops
+from vllm_ascend.hisparse import cache_ops, fused_prefetch
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.hisparse.pcp import hisparse_write_target, prepare_pcp_query_metadata, prepare_pcp_query_states
 from vllm_ascend.ops.triton.hisparse import _TRITON_SCATTER_MIN_REPRESENTATIVES, scatter_min_representatives
@@ -212,6 +215,16 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
 class AscendHiSparseImpl(AscendSFAImpl):
     """Keep HiSparse residency decisions on device, with an SFA layout bridge."""
 
+    _enable_fused_prefetch = False
+
+    @cached_property
+    def _fused_prefetch_op(self):
+        # The HiSparse backend loads the DMA extension when binding the caches.
+        # Resolve the op at first attention dispatch, after that registration.
+        if self._enable_fused_prefetch:
+            return getattr(torch.ops._C_ascend, "FusedPrefetchSFA", None)
+        return None
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         if self.enable_sparse_sfa_turboquant:
@@ -244,6 +257,16 @@ class AscendHiSparseImpl(AscendSFAImpl):
         if not isinstance(self.index_group, HiSparseMLAIndexGroup):
             raise RuntimeError("Ascend HiSparse was initialized without a HiSparse index group")
         self.hisparse_cache = self.index_group.cache(self.index_group_index)
+        self._enable_fused_prefetch = (
+            get_ascend_config().enable_hisparse_fused_prefetch_sfa
+            and get_current_hardware_profile().supports(HardwareCapability.HISPARSE_FUSED_PREFETCH_SFA)
+            and self.enable_sparse_sfa_c8
+            and self.c8_cache_dtype == torch.float8_e4m3fn
+            and fused_prefetch.model_supported(self.vllm_config.model_config.hf_config)
+            and fused_prefetch.model_supported(self.vllm_config.model_config.hf_text_config)
+            and self.vllm_config.speculative_config is None
+            and not self.pcp_enabled
+        )
         self.topk = self.index_group.logical_topk_indices.shape[-1]
         if self.topk % 128:
             raise ValueError("Ascend HiSparse SFA requires top-k to be divisible by 128")
@@ -509,7 +532,9 @@ class AscendHiSparseImpl(AscendSFAImpl):
         # which would duplicate the write and can overwrite unrelated slab rows.
         return
 
-    def _c8_physical_attention(self, query, query_rope, cache, indices, *, indices_are_mapped=False, lengths=None):
+    def _c8_physical_attention(
+        self, query, query_rope, cache, indices, *, indices_are_mapped=False, lengths=None, prefetch=None
+    ):
         """Adapt native packed rows to the existing quantized SFA operation.
 
         Keep compaction stable, including duplicates. Decode lengths describe
@@ -545,6 +570,33 @@ class AscendHiSparseImpl(AscendSFAImpl):
         if lengths is None:
             query_ends.fill_(rows)
             key_length.fill_(view.shape[0])
+        if prefetch is not None:
+            target, plan = prefetch
+            hot = target.hot.cache
+            host = target.host_cache
+            span = (hot.size(0) - 1) * hot.stride(0) + hot.size(1) * C8_ROW_BYTES
+            hot_bytes = hot.view(torch.uint8).as_strided((span,), (1,))
+            result = self._fused_prefetch_op(
+                packed_query,
+                view,
+                mapped.unsqueeze(1),
+                query_ends,
+                key_length,
+                host,
+                hot_bytes,
+                *plan,
+                scale,
+                target.cache_ops.host_mapping.address_of(host),
+                hot.size(0) * hot.size(1),
+                hot.size(1),
+                hot.stride(0),
+                fused_prefetch.PREFETCH_CUBE_GROUPS,
+            )
+            # Publish only after the H2D + QSFA kernel is on this stream.
+            target.cache_ops.completed_prefetch = fused_prefetch.CompletedPrefetch(
+                (host, hot, *plan), torch.accelerator.current_stream()
+            )
+            return result
         result = torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm(
             query=packed_query,
             key=view,
@@ -580,6 +632,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
         *,
         indices_are_mapped=False,
         lengths=None,
+        prefetch=None,
     ):
         if self.enable_sparse_sfa_c8:
             return self._c8_physical_attention(
@@ -589,6 +642,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 physical_topk,
                 indices_are_mapped=indices_are_mapped,
                 lengths=lengths,
+                prefetch=prefetch,
             )
         from vllm_ascend.hisparse.cache_ops import pack_attention_rows
 
@@ -698,6 +752,36 @@ class AscendHiSparseImpl(AscendSFAImpl):
         logger.info_once("[hisparse] Resident paged Prefill active: mixed=%s", bool(num_decodes), scope="process")
         return output
 
+    def _fuse_next_follower(self, metadata, query, query_rope, logical) -> bool:
+        if self._fused_prefetch_op is None:
+            return False
+        index = self.index_group_index
+        if index == 0:
+            # A new forward starts a new plan even when Core reuses the same buffers.
+            # Normally all tickets were consumed. Order an abandoned producer before
+            # allowing this step's copy stream to write the same Hot rows.
+            for handle in self.index_group.caches[1:]:
+                ops = handle.runtime.cache_ops
+                if ops.completed_prefetch is not None:
+                    handle.runtime.index_group.copy_stream.wait_stream(ops.completed_prefetch.stream)
+                    ops.completed_prefetch = None
+        if (
+            index + 1 >= len(self.index_group.caches)
+            or not fused_prefetch.decode_supported(metadata, query, logical)
+            or query_rope is None
+            or query_rope.shape != (*query.shape[:-1], 64)
+            or query_rope.dtype != query.dtype
+        ):
+            return False
+        if index == 0:
+            # Connector metadata can still be dummy during decode graph capture.
+            cache = self.hisparse_cache
+            return (
+                cache.prefetch_decode_group or cache.dummy_batch or metadata.hisparse_for_capture
+            ) and fused_prefetch.group_supported(self.index_group)
+        # Only continue a chain that its leader qualified for this forward.
+        return self.hisparse_cache.runtime.cache_ops.completed_prefetch is not None
+
     def _execute_sparse_flash_attention_process(
         self,
         ql_nope,
@@ -727,13 +811,27 @@ class AscendHiSparseImpl(AscendSFAImpl):
             # Keep mixed prefill/decode batches on the NPU residency resolver.
             # The generic index-group resident shortcut uses the CUDA sparse
             # index converter when a batch also contains prefill tokens.
-            physical = cache.swap_in(
-                metadata.req_id_per_token[:num_decode],
-                block_table=cache.source_block_table,
-                logical_topk_indices=logical[:num_decode],
-                block_size=metadata.block_size,
-                num_valid_rows=metadata.query_start_loc[-1:],
-            )
+            fuse_next = self._fuse_next_follower(metadata, ql_nope, q_pe, logical)
+            defer_group = fuse_next and self.index_group_index == 0
+            if defer_group:
+                original_prefetch = cache.prefetch_decode_group
+                cache.prefetch_decode_group = False
+            try:
+                physical = cache.swap_in(
+                    metadata.req_id_per_token[:num_decode],
+                    block_table=cache.source_block_table,
+                    logical_topk_indices=logical[:num_decode],
+                    block_size=metadata.block_size,
+                    num_valid_rows=metadata.query_start_loc[-1:],
+                )
+            finally:
+                if defer_group:
+                    cache.prefetch_decode_group = original_prefetch
+            prefetch = None
+            if fuse_next:
+                plan = fused_prefetch.compact_plan(physical, cache.runtime.index_group.shared_topk)
+                if plan is not None:
+                    prefetch = (self.index_group.cache(self.index_group_index + 1).runtime, plan)
             lengths = None
             if self.enable_sparse_sfa_c8:
                 query_lengths, key_length = cache.runtime.cache_ops.attention_lengths
@@ -746,6 +844,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
                     physical,
                     indices_are_mapped=cache.runtime.cache_ops.attention_capacity > 0,
                     lengths=lengths,
+                    prefetch=prefetch,
                 )
             )
         if metadata.num_prefills:

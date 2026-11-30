@@ -14,6 +14,7 @@ import torch
 from vllm.triton_utils import triton
 
 from vllm_ascend.device.device_config import is_950
+from vllm_ascend.hisparse.fused_prefetch import CompletedPrefetch
 from vllm_ascend.hisparse.host_pool import MappedHostTensor
 from vllm_ascend.ops.triton.hisparse import (
     gather_resident_rows_kernel,
@@ -131,6 +132,7 @@ class HiSparseNPUOps:
         self.attention_capacity = attention_capacity
         self.attention_block_stride = attention_block_stride
         self.attention_lengths = attention_lengths
+        self.completed_prefetch: CompletedPrefetch | None = None
 
     def hisparse_resolve_residency(
         self,
@@ -292,6 +294,12 @@ class HiSparseNPUOps:
     def hisparse_gather_compact(
         self, host_cache, hot_cache, miss_global_indices, miss_hot_indices, miss_counts
     ) -> None:
+        completed = self.completed_prefetch
+        if completed is not None:
+            self.completed_prefetch = None
+            completed.wait()
+            if completed.matches((host_cache, hot_cache, miss_global_indices, miss_hot_indices, miss_counts)):
+                return
         self._gather(host_cache, hot_cache, miss_global_indices, miss_hot_indices, miss_counts, None, None, None, 0)
 
     def hisparse_gather_plan(

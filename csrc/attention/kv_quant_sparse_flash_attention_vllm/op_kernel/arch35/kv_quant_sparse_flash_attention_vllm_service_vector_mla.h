@@ -60,11 +60,15 @@ public:
 
     // ==================== Functions ======================
     __aicore__ inline QSFAVectorService() {};
-    __aicore__ inline void InitVecBlock(TPipe *pipe, const KvQuantSparseFlashAttentionVllmTilingDataMla *__restrict tiling,
-        CVSharedParams &sharedParams, int32_t aicIdx, uint8_t subBlockIdx, __gm__ uint8_t *actualSeqLengthsQ, __gm__ uint8_t *actualSeqLengths)
+    template <typename TilingData>
+    __aicore__ inline void InitVecBlock(TPipe *pipe, const TilingData *__restrict tiling,
+        CVSharedParams &sharedParams, int32_t aicIdx, uint8_t subBlockIdx, __gm__ uint8_t *actualSeqLengthsQ, __gm__ uint8_t *actualSeqLengths,
+        bool fusedPrefetch)
     {
         if ASCEND_IS_AIV {
-            tilingData = tiling;
+            returnSoftmaxLse = tiling->baseParams.returnSoftmaxLse;
+            fusedPrefetch_ = fusedPrefetch;
+            prefetchLane_ = fusedPrefetch && static_cast<uint32_t>(aicIdx) >= tiling->singleCoreParams.usedCoreNum;
             tPipe = pipe;
             if (actualSeqLengths != nullptr) {
                 actualSeqLengthsKVGm.SetGlobalBuffer((__gm__ int32_t *)actualSeqLengths);
@@ -73,7 +77,7 @@ public:
                 cuSeqlensQGm.SetGlobalBuffer((__gm__ int32_t *)actualSeqLengthsQ);
             }
 
-            this->InitCubeVecSharedParams(sharedParams, aicIdx, subBlockIdx);
+            this->InitCubeVecSharedParams(*tiling, sharedParams, aicIdx, subBlockIdx);
             this->GetExtremeValue(this->negativeFloatScalar);
         }
     }
@@ -151,12 +155,14 @@ private:
         RunInfo &runInfo, ConstInfo &constInfo, LocalTensor<VEC2_RES_T> &vec2ResUb, int64_t vec2S1Idx,
         int64_t qsfaVec2CalcSize);
     __aicore__ inline void SoftmaxInitBuffer();
-    __aicore__ inline void InitCubeVecSharedParams(CVSharedParams &sharedParams, int32_t aicIdx, uint8_t subBlockIdx);
+    template <typename TilingData>
+    __aicore__ inline void InitCubeVecSharedParams(const TilingData &tiling, CVSharedParams &sharedParams, int32_t aicIdx, uint8_t subBlockIdx);
     __aicore__ inline void ComputeNeedInitQSFA(CVSharedParams &sharedParams) const;
     __aicore__ inline void GetExtremeValue(T &negativeScalar);
 
     TPipe *tPipe;
-    const KvQuantSparseFlashAttentionVllmTilingDataMla *__restrict tilingData;
+    bool fusedPrefetch_ = false;
+    bool prefetchLane_ = false;
 
     GlobalTensor<OUTPUT_T> attentionOutGm;
     GlobalTensor<float> softmaxMaxGm;
@@ -865,6 +871,13 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::InitOutputTail(ConstInf
         SetFlag<HardEvent::MTE3_V>(eventId);
         WaitFlag<HardEvent::MTE3_V>(eventId);
         GetTPipePtr()->ReleaseEventID<HardEvent::MTE3_V>(eventId);
+        if (prefetchLane_) {
+            // This lane reuses the temporary UB for gather loads via MTE2.
+            // Order that pipe directly after the padded-output store.
+            const auto id = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE3_MTE2));
+            SetFlag<HardEvent::MTE3_MTE2>(id);
+            WaitFlag<HardEvent::MTE3_MTE2>(id);
+        }
     }
 }
 
@@ -883,10 +896,14 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::InitOutputSingleCore(Co
 
     if (coreNum != 0) {
         uint64_t singleCoreSize = (totalOutputSize + (CV_RATIO * coreNum) - 1) / (CV_RATIO * coreNum);
-        uint64_t tailSize = totalOutputSize - constInfo.aivIdx * singleCoreSize;
-        uint64_t singleInitOutputSize = tailSize < singleCoreSize ? tailSize : singleCoreSize;
-        if (singleInitOutputSize > 0) {
-            matmul::InitOutput<OUTPUT_T>(this->attentionOutGm[constInfo.aivIdx * singleCoreSize], singleInitOutputSize, 0);
+        if (fusedPrefetch_) {
+            constexpr uint64_t align = BUFFER_SIZE_BYTE_32B / sizeof(OUTPUT_T);
+            singleCoreSize = (singleCoreSize + align - 1) / align * align;
+        }
+        const uint64_t begin = constInfo.aivIdx * singleCoreSize;
+        if (begin < totalOutputSize) {
+            const uint64_t length = Min(singleCoreSize, totalOutputSize - begin);
+            matmul::InitOutput<OUTPUT_T>(this->attentionOutGm[begin], length, 0);
         }
     }
     SyncAll();
@@ -909,7 +926,6 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::CleanOutput(__gm__ uint
 {
     if ASCEND_IS_AIV {
         this->attentionOutGm.SetGlobalBuffer((__gm__ OUTPUT_T *)attentionOut);
-        returnSoftmaxLse = this->tilingData->baseParams.returnSoftmaxLse;
         if (returnSoftmaxLse) {
             softmaxMaxGm.SetGlobalBuffer((__gm__ float *)softmaxMax);
             softmaxSumGm.SetGlobalBuffer((__gm__ float *)softmaxSum);
@@ -980,10 +996,12 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::InitLocalBuffer(TPipe *
     SetFlag<HardEvent::MTE3_V>(mte3ToVId[1]);
 }
 
-TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::InitCubeVecSharedParams(
-    CVSharedParams &sharedParams, int32_t aicIdx, uint8_t subBlockIdx)
+TEMPLATES_DEF_NO_DEFAULT
+template <typename TilingData>
+__aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::InitCubeVecSharedParams(
+    const TilingData &tiling, CVSharedParams &sharedParams, int32_t aicIdx, uint8_t subBlockIdx)
 {
-    auto &sparseAttnSharedkvBaseParams = this->tilingData->baseParams;
+    auto &sparseAttnSharedkvBaseParams = tiling.baseParams;
     sharedParams.bSize = sparseAttnSharedkvBaseParams.batchSize;
     sharedParams.n2Size = 1;
     sharedParams.s1Size = sparseAttnSharedkvBaseParams.qSeqSize;
@@ -998,7 +1016,7 @@ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>
     sharedParams.softmaxScale = sparseAttnSharedkvBaseParams.scaleValue;
     sharedParams.dSize = NO_ROPE ? 512 : 576;
     sharedParams.dSizeVInput = sparseAttnSharedkvBaseParams.dSizeVInput;
-    sharedParams.usedCoreNum = this->tilingData->singleCoreParams.usedCoreNum;
+    sharedParams.usedCoreNum = tiling.singleCoreParams.usedCoreNum;
     if constexpr (isPa) {
         sharedParams.oriBlockSize = sparseAttnSharedkvBaseParams.blockSize;
         sharedParams.oriMaxBlockNumPerBatch = sparseAttnSharedkvBaseParams.maxBlockNumPerBatch;
@@ -1524,8 +1542,10 @@ public:
     __aicore__ inline void CleanOutput(__gm__ uint8_t *attentionOut, __gm__ uint8_t *softmaxMax, __gm__ uint8_t *softmaxSum, ConstInfo &constInfo) {}
     __aicore__ inline void InitGlobalBuffer(__gm__ uint8_t *key, __gm__ uint8_t *value, __gm__ uint8_t *sparseIndices,
         __gm__ uint8_t *blockTable) {}
-    __aicore__ inline void InitVecBlock(TPipe *pipe, const KvQuantSparseFlashAttentionVllmTilingDataMla *__restrict tiling,
-        CVSharedParams &sharedParams, int32_t aicIdx, uint8_t subBlockIdx, __gm__ uint8_t *actualSeqLengthsQ, __gm__ uint8_t *actualSeqLengths) {};
+    template <typename TilingData>
+    __aicore__ inline void InitVecBlock(TPipe *pipe, const TilingData *__restrict tiling,
+        CVSharedParams &sharedParams, int32_t aicIdx, uint8_t subBlockIdx, __gm__ uint8_t *actualSeqLengthsQ, __gm__ uint8_t *actualSeqLengths,
+        bool fusedPrefetch) {};
     __aicore__ inline void InitLocalBuffer(TPipe *pipe, ConstInfo &constInfo) {}
 
     __aicore__ inline void ProcessVec1(Buffer<BufferType::L1, SyncType::CROSS_CORE_SYNC_FORWARD> &outputBuf,
