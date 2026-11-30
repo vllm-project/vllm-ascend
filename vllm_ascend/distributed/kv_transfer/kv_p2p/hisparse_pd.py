@@ -58,8 +58,10 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
         dst_list,
         length_list,
     ) -> Callable[[], None] | None:
-        if self.pcp_size != 1 or remote_dcp_size != 1:
-            raise ValueError("HiSparse Pull requires D PCP=1 and P DCP=1")
+        if self.pcp_size != 1:
+            raise ValueError("HiSparse Pull requires D PCP=1")
+        if remote_dcp_size > 1 and self.dcp_size != 1:
+            raise ValueError("HiSparse Pull from a DCP producer requires D DCP=1")
         host_layers = {
             pair: entries
             for pair, entries in transfer_entries_by_layer.items()
@@ -90,6 +92,15 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
         spec = self.kv_cache_specs[spec_index]
         peer = remote_metadata.metadata_by_pcp_rank[remote_pcp_rank].metadata_by_tp_rank[remote_tp_rank]
         for (local_index, remote_index), entries in host_layers.items():
+            # The parent maps sequence stripes to kernel block IDs. Each Host
+            # destination must be a full page so that its bucket can reorder
+            # NoPE/RoPE in place as soon as the READ completes.
+            if remote_dcp_size > 1 and (
+                self.block_size_scales[local_index][0] != 1
+                or remote_metadata.layer_block_sizes[remote_index]
+                != spec.block_size * remote_metadata.block_size_scales[remote_index][0]
+            ):
+                raise ValueError("HiSparse DCP Pull requires one kernel block per Host Source page")
             self._append_host_layer_reads(
                 spec,
                 local_index,
