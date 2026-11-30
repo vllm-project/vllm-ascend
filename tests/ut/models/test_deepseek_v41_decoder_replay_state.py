@@ -252,7 +252,7 @@ def pcp_prefix_hit_inputs(world, rank, *, seq_len=16):
         local_token_indices=torch.tensor(owned),
     )
     return replay_mod.DecoderReplayInputs(
-        local_batch, (), torch.empty(1, 2 * query_len), [], torch.zeros(2, dtype=torch.int32), context
+        local_batch, (), torch.empty(1, query_len), [], torch.zeros(2, dtype=torch.int32), context
     )
 
 
@@ -301,8 +301,8 @@ def test_pcp_prefix_hit_prepare_uses_compact_replay(state, monkeypatch):
     assert state._gather.call_args.args[0].encoder_replay_start.tolist() == [14, 14]
 
 
-@pytest.mark.parametrize("keep_prompt_rows", [False, True])
-def test_pcp_prefix_hit_keeps_global_window_with_local_padding(state, monkeypatch, keep_prompt_rows):
+@pytest.mark.parametrize("prompt_logprob_reqs", [0, 1, 15])
+def test_pcp_prefix_hit_keeps_global_window_with_local_padding(state, monkeypatch, prompt_logprob_reqs):
     # PCP4 splits each 256-token query into eight 32-token chunks.
     # Rank 0 owns the first and last chunks of each of the 16 queries.
     num_reqs, query_len, chunk_len = 16, 256, 32
@@ -314,7 +314,7 @@ def test_pcp_prefix_hit_keeps_global_window_with_local_padding(state, monkeypatc
     state.config.scheduler_config.max_num_batched_tokens = num_reqs * query_len
     state.layers.window = 128
     state = replay_mod.DecoderReplayState(state.config, state.layers, torch.device("cpu"))
-    state.keeps_rows[0] = keep_prompt_rows
+    state.keeps_rows[:prompt_logprob_reqs] = True
     state.slots = torch.empty((1, num_reqs * query_len), dtype=torch.int64)
     monkeypatch.setattr(state, "_gather", Mock())
     monkeypatch.setattr(state, "_build_metadata", Mock(return_value={}))
@@ -348,9 +348,10 @@ def test_pcp_prefix_hit_keeps_global_window_with_local_padding(state, monkeypatc
     state.prepare(replay_inputs, CUDAGraphMode.NONE)
 
     assert state.layers.num_padded_rows == local_width
-    assert state.layers.rows.numel() == (num_reqs + keep_prompt_rows) * chunk_len
+    assert state.layers.rows.numel() == (num_reqs + prompt_logprob_reqs) * chunk_len
+    assert state.layers.rows.numel() <= state.layers.num_padded_rows
     global_kept = build_pcp_context.call_args.args[1]
-    assert global_kept.tolist() == [query_len if keep_prompt_rows else 128] + [128] * (num_reqs - 1)
+    assert global_kept.tolist() == [query_len] * prompt_logprob_reqs + [128] * (num_reqs - prompt_logprob_reqs)
 
 
 def test_pcp_decoder_replay_keeps_prompt_logprob_rows(state):

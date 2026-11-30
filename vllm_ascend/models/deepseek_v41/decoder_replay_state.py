@@ -104,8 +104,8 @@ class DecoderReplayState:
         # A prefix hit re-indexes the replay window across ranks, so the PCP
         # branch must compact even when the global window is wider than one
         # rank's shard. Without cached context, keep ordinary replay when the
-        # global window is at least as wide as the nominal shard. Use global
-        # counts so all PCP ranks reach the same decision.
+        # global window is at least as wide as the nominal shard. Both counts
+        # come from the global batch, so every PCP rank takes the same branch.
         has_cached_context = bool((trimmed & (global_batch.seq_lens_np[:num_global_reqs] > global_lens)).any())
         global_extent = int(global_batch.query_start_loc_np[num_global_reqs])
         pcp_size = max(getattr(self.config.parallel_config, "prefill_context_parallel_size", 1), 1)
@@ -128,11 +128,13 @@ class DecoderReplayState:
             inputs.encoder_replay_start[: batch.num_reqs],
             self._pcp_replay_start.gpu[: batch.num_reqs],
         )
-        # Each rank keeps a subset of its original queries. The original padded
-        # width is shared across ranks and bounds the local replay, even when
-        # the combined window is larger than the PCP-local MegaMoe capacity.
-        padded_width = min(global_kept_count, batch.num_tokens_after_padding)
-        return kept_lens, padded_width, replay_start
+        # The partitioner lays out one equally padded slot shard per PCP rank,
+        # including empty ranks. Derive the collective width from this shared
+        # layout to keep replay within the original per-rank MegaMoe budget.
+        original_rank_width = inputs.slot_mappings.shape[1] // pcp_size
+        replay_num_tokens = min(global_kept_count, original_rank_width)
+        assert kept_lens.sum() <= replay_num_tokens, "PCP replay retains more rows than its padded width"
+        return kept_lens, replay_num_tokens, replay_start
 
     def _build_replay_pcp_context(
         self, inputs: DecoderReplayInputs, global_kept_lens: np.ndarray
@@ -182,8 +184,10 @@ class DecoderReplayState:
         return replace(
             context,
             global_batch=compact_batch,
+            # KPool pads each rank's keys to this width before all-gather.
             local_num_tokens=self.num_tokens,
             global_slot_mappings=context.global_slot_mappings.index_select(1, global_rows),
+            # One index per retained global row restores the gathered keys.
             hidden_restore_idx=restore_idx,
             padded_gather_idx=None,
             gathered_kv_write_mask=None,
@@ -293,12 +297,12 @@ class DecoderReplayState:
         query_lens = np.diff(batch.query_start_loc_np[: num_reqs + 1])
         pcp_replay = self._pcp_kept_lengths(inputs)
         if pcp_replay is not None:
-            kept_lens, num_padded, replay_start = pcp_replay
+            kept_lens, replay_num_tokens, replay_start = pcp_replay
             # PCP retains owners of the global tail window; empty ranks still participate.
             return _DecoderReplayPlan(
                 kept_lens=kept_lens,
                 replay_inputs=replace(inputs, encoder_replay_start=replay_start),
-                num_tokens=num_padded,
+                num_tokens=replay_num_tokens,
                 requires_compaction=True,
                 uses_pcp_replay=True,
             )
