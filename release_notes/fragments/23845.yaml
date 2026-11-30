@@ -1,0 +1,8 @@
+pr: 23845
+entries:
+  - category: feature
+    text: >-
+      Added integration with vLLM builds exposing --embedding-tensor-parallel-size
+      and --lmhead-tensor-parallel-size. Existing finegrained_tp_config vocabulary
+      settings select the shared implementation when available, and conflicting
+      settings fail at initialization.
