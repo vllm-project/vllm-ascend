@@ -49,8 +49,9 @@ defaults:
     shell: bash -el {0}
 
 concurrency:
-  # Label, push and /download requests for one PR share a waiter. Unrelated
-  # labels and manual downloads cannot cancel that waiter, even while pending.
+  # Label and push requests share a PR waiter. Keep /download in its own PR
+  # group so a fork push without secrets cannot cancel its fallback download.
+  # Unrelated labels and manual downloads each get an isolated run group.
   group: >-
     model-downloader-${{
       (github.event_name == 'pull_request' &&
@@ -59,7 +60,7 @@ concurrency:
             contains(github.event.pull_request.labels.*.name, 'model-dataset-download'))) &&
         format('pr-{0}', github.event.pull_request.number)) ||
       (github.event_name == 'repository_dispatch' &&
-        format('pr-{0}', github.event.client_payload.pull_request.number)) ||
+        format('dispatch-pr-{0}', github.event.client_payload.pull_request.number)) ||
       format('run-{0}', github.run_id) }}
   cancel-in-progress: true
 
