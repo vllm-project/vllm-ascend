@@ -43,6 +43,7 @@ from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionMetadataBui
 from vllm_ascend.utils import model_uses_kimi_kda, model_uses_kpool_indexer
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
+from vllm_ascend.worker.v2.kv_connector import needs_mamba_state_copy_after_load
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
 if TYPE_CHECKING:
@@ -328,7 +329,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             # Per-layer copies are executed by the connector right after each
             # layer's KV load finishes (do_mamba_copy_for_layer).
             return
-        if has_kv_transfer_group() and getattr(get_kv_transfer_group(), "requires_mamba_state_copy_after_load", False):
+        if has_kv_transfer_group() and needs_mamba_state_copy_after_load(get_kv_transfer_group()):
             # Sync KV loads run later in KVConnector.pre_forward. Keep the
             # decision kernel above before attention metadata construction,
             # but copy the loaded state only after pre_forward has completed.
@@ -513,22 +514,15 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             num_draft_tokens_per_req = input_batch.num_draft_tokens_per_req
             if num_draft_tokens_per_req is None:
                 num_draft_tokens_per_req = np.zeros(input_batch.num_reqs, dtype=np.int32)
-            # Match upstream request-state classification. Adaptive verification
-            # changes query lengths independently of the scheduled draft count.
+            # Match upstream request-state classification: no-draft decode
+            # rows still need the previous accepted-state offset. Adaptive
+            # verification also changes query lengths independently of drafts.
             scheduled_tokens = input_batch.num_scheduled_tokens[: input_batch.num_reqs]
             spec_decode_mask = (
                 ~is_prefilling_np
                 & (scheduled_tokens > 0)
                 & (scheduled_tokens <= self.vllm_config.num_speculative_tokens + 1)
             )
-            spec_config = getattr(self.vllm_config, "speculative_config", None)
-            if not (spec_config and getattr(spec_config, "enable_adaptive_verification", False)):
-                # Static graphs retain the native recurrent operator and its
-                # original no-draft decode route. Adaptive graphs use vLLM's
-                # strided operator even for one-token capture/replay rows.
-                spec_decode_mask &= (num_draft_tokens_per_req[: input_batch.num_reqs] > 0) & (
-                    scheduled_tokens == num_draft_tokens_per_req[: input_batch.num_reqs] + 1
-                )
             num_decode_draft_tokens_np[: input_batch.num_reqs] = np.where(
                 spec_decode_mask, num_draft_tokens_per_req[: input_batch.num_reqs], -1
             )
