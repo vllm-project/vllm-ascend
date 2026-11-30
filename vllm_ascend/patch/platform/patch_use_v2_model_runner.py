@@ -9,7 +9,12 @@ apply_v2_model_runner_config_patch()
 _ASCEND_V1_SUPPORTED_FEATURES = frozenset(
     {
         "dspark speculative decoding",
+        # Upstream vLLM renamed this entry to "DFlash candidate-head drafts"
+        # (vLLM >= v0.32.0). Keep both spellings: the allow-list is a string
+        # filter over the upstream list, so listing both stays correct across
+        # the supported vLLM versions.
         "dflash2 drafts",
+        "DFlash candidate-head drafts",
         # Ascend V1 has its own PP communication and scheduler adaptations.
         "pipeline parallelism with async scheduling",
     }
