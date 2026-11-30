@@ -20,6 +20,12 @@ from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
 
+@pytest.fixture(autouse=True)
+def mock_attention_stream_for_cpu_contracts(monkeypatch):
+    # Model-constructor ABI tests do not exercise device execution.
+    monkeypatch.setattr(qsa, "attention_calculation_stream", Mock())
+
+
 def test_replicated_qsa_draft_passes_pcp_compatibility(monkeypatch) -> None:
     impl = qsa.AscendQSAImpl(2, 256, 0.0625, 1, "auto")
     layers = {"mtp.layers.0.self_attn": SimpleNamespace(impl=impl)}
@@ -238,7 +244,12 @@ def test_fused_prepare_upstream_abi_materializes_qkv_and_gate(monkeypatch, pcp) 
     projected_k = torch.arange(8, dtype=torch.float32).reshape(2, 4)
     projected_v = projected_k + 10
     projected_gate = projected_q + 20
-    layer._project_qkv_gate = Mock(return_value=(projected_q, projected_k, projected_v, projected_gate))
+
+    def project_into_gate(qkv, positions, *, gate_out):
+        gate_out.copy_(projected_gate.view_as(gate_out))
+        return projected_q, projected_k, projected_v, gate_out
+
+    layer._project_qkv_gate = Mock(side_effect=project_into_gate)
 
     hidden_states = torch.empty((2, 8))
     positions = torch.arange(2)
@@ -257,7 +268,7 @@ def test_fused_prepare_upstream_abi_materializes_qkv_and_gate(monkeypatch, pcp) 
         gate=gate,
     )
 
-    layer._project_qkv_gate.assert_called_once_with(qkv, positions)
+    layer._project_qkv_gate.assert_called_once_with(qkv, positions, gate_out=gate)
     torch.testing.assert_close(gate, projected_gate.view_as(gate))
     layer.impl.do_kv_cache_update.assert_called_once()
     update_args = layer.impl.do_kv_cache_update.call_args.args
@@ -307,6 +318,8 @@ def test_pcp_indexer_compresses_complete_groups_across_ranks(monkeypatch) -> Non
     torch.nn.Module.__init__(indexer)
     indexer.compress_ratio = 4
     indexer._fused_norm_rope_eligible = Mock(return_value=False)
+    indexer._fused_compression_eligible = Mock(return_value=False)
+    indexer.rotary_emb = SimpleNamespace(_match_cos_sin_cache_dtype=lambda _: torch.empty(1))
     indexer.raw_key_cache = SimpleNamespace(key_cache=torch.empty(1), rope_position_cache=None)
     indexer.compressed_key_cache = SimpleNamespace(kv_cache=torch.empty(1))
     indexer.normalize_compressed_keys = lambda keys, positions: keys
@@ -437,6 +450,7 @@ def cpu_token_to_req(monkeypatch):
 def test_qsa_padded_decode_maps_only_live_rows(cpu_token_to_req, full_graph, expected_rows):
     spec = MLAAttentionSpec(block_size=16, num_kv_heads=1, head_size=128, dtype=torch.bfloat16, tokens_per_state=4)
     config = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context={}),
         scheduler_config=SimpleNamespace(max_num_seqs=14, max_num_batched_tokens=56),
         speculative_config=SimpleNamespace(
             num_speculative_tokens=3, parallel_drafting=False, max_num_new_slots_for_drafting=0
@@ -489,6 +503,7 @@ def test_pcp_qsa_full_graph_keeps_capture_and_replay_extents(monkeypatch, cpu_to
     global_slots = torch.full((1, 4), -1, dtype=torch.long)
     restore = torch.arange(4)
     main_builder = object.__new__(qsa.AscendQSAMetadataBuilder)
+    main_builder.vllm_config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={}))
     kv_cache_spec = MLAAttentionSpec(
         block_size=16, num_kv_heads=1, head_size=128, dtype=torch.bfloat16, tokens_per_state=4
     )
