@@ -1,0 +1,54 @@
+# Overlay for Qwen/Qwen3-235B-A22B-Instruct-2507 on Huawei Ascend (PD W8A8 1P+2D).
+# Verified LightFight1 Atlas A3 cluster with Mooncake + proxy :38085.
+meta:
+  date_updated: 2026-11-29
+  hardware:
+    ascend_910c: verified
+
+strategy_hardware:
+  single_node_tp:
+    ascend_910c: unsupported
+  pd_cluster:
+    ascend_910c: supported
+
+variants:
+  ascend_w8a8_pd:
+    model_id: Modelers_Park/Qwen3-235B-A22B-w8a8
+    precision: int8
+    label: W8A8 PD 1P+2D (Ascend A3)
+    vram_minimum_gb: 282
+    description: Three-node Atlas 800 A3 PD (1 Prefill + 2 Decode) W8A8 with MooncakeConnector.
+    supported_hardware:
+      - ascend_910c
+    min_vllm_version: 0.23.0
+    extra_args:
+      - '--trust-remote-code'
+      - '--quantization'
+      - 'ascend'
+      - '--served-model-name'
+      - 'qwen3_235b'
+      - '--max-model-len'
+      - '40960'
+    extra_env:
+      HCCL_BUFFSIZE: '1024'
+      PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
+    hardware_overrides:
+      ascend_910c:
+        docker_image: quay.io/ascend/vllm-ascend:v0.23.0-a3
+        docker_serve_command: vllm serve
+
+guide_sections:
+  ascend: |
+    ### Ascend Atlas 800 A3 — PD W8A8 1P+2D
+
+    Verified on three Atlas 800 A3 nodes (Prefill DP2×TP8 + Decode0/1 DP ranks
+    with TP4) and proxy `:38085`, image `v0.23.0-a3`, max-model-len **40960**.
+
+    LightFight1 AISBench (tutorial ACC max_out=32768 / batch=32):
+    - CEval **91.38**
+    - GSM8K **96.36**
+    - AIME2024 **63.33** (PARTIAL vs tutorial reference ≈83.33)
+    - PERF nostream MaxConc≈140 PASS
+
+    Prefer the Ascend tutorial PD Mooncake multi-node guide and the downstream
+    recipe `Qwen3-235B-A22B-Instruct-2507` PD scenarios.
