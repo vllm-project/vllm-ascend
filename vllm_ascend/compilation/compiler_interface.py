@@ -32,10 +32,13 @@ from vllm.compilation.compiler_interface import CompilerInterface
 from vllm.config import VllmConfig
 from vllm.config.utils import Range
 from vllm.logger import logger
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.math_utils import round_up
 
 from vllm_ascend.ascend_config import AscendCompilationConfig, get_ascend_config
+from vllm_ascend.compilation.passes.output_row_padding import rewrite_output_row_padding
 from vllm_ascend.compilation.static_kernel import initialize_static_kernel_runtime
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.utils import COMPILATION_PASS_KEY
 
 
@@ -244,6 +247,8 @@ class AscendCompiler(CompilerInterface):
             "enable_npugraph_ex": ascend_compilation_config.enable_npugraph_ex,
             "enable_static_kernel": ascend_compilation_config.enable_static_kernel,
             "enable_super_kernel": ascend_compilation_config.enable_super_kernel,
+            "small_row_padding": HAS_TRITON
+            and get_current_hardware_profile().supports(HardwareCapability.SMALL_ROW_PAD),
         }
         logger.info("AscendCompiler hash factors: %s", factors)
         return factors
@@ -267,6 +272,9 @@ class AscendCompiler(CompilerInterface):
         # inductor can inplace modify the graph, so we need to copy it
         # see https://github.com/pytorch/pytorch/issues/138980
         graph = copy.deepcopy(graph)
+        if HAS_TRITON and get_current_hardware_profile().supports(HardwareCapability.SMALL_ROW_PAD):
+            rewritten = rewrite_output_row_padding(graph)
+            logger.debug("Rewrote %d output row pads before reduce-scatter", rewritten)
 
         from torch._guards import detect_fake_mode
 

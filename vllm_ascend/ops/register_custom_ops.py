@@ -11,6 +11,7 @@ from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
 from vllm_ascend.ops.rotary_embedding import rope_forward_oot
+from vllm_ascend.ops.triton.decode_row_pad import pad_rows_fake, pad_rows_impl
 from vllm_ascend.ops.triton.muls_add import muls_add_triton
 
 
@@ -248,6 +249,14 @@ def _muls_add_impl_fake(
 ) -> torch.Tensor:
     return torch.empty_like(x)
 
+
+direct_register_custom_op(
+    op_name="ascend_pad_rows_for_reduce_scatter",
+    op_func=pad_rows_impl,
+    fake_impl=pad_rows_fake,
+    mutates_args=[],
+    dispatch_key="PrivateUse1",
+)
 
 direct_register_custom_op(
     op_name="maybe_all_gather_and_maybe_unpad",

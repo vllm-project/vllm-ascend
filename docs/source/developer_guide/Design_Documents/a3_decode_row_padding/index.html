@@ -1,0 +1,249 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="Ascend A3 小批量 decode 的 token 补行融合设计、设备回放验证及三轮 TP16 端到端测量。">
+<title>A3 decode 的补行融合 · 设计与实测</title>
+<style>
+:root { color-scheme: light; --ink: #172e2b; --muted: #455d57; --line: #c8d6cf; --green: #0e6657; --bg: #f7f9f6; --paper: #fff; --warm: #866020; }
+* { box-sizing: border-box; }
+body { margin: 0; color: var(--ink); background: var(--bg); font: 16px/1.7 Inter, "Microsoft YaHei", "PingFang SC", sans-serif; }
+main, .wrap { width: min(1050px, 94%); margin: auto; }
+header { padding: 38px 0 28px; background: #12372f; color: #fbfff9; }
+header p { color: #dbece1; max-width: 80ch; }
+h1 { font-size: clamp(1.9rem, 4.5vw, 3.25rem); line-height: 1.16; margin: 8px 0 16px; }
+h2 { font-size: clamp(1.45rem, 2.8vw, 1.95rem); line-height: 1.35; margin: 0 0 .5em; }
+h3 { font-size: 1.12rem; margin: 1.3em 0 .45em; }
+p { margin: .5em 0 .85em; }
+nav { display: flex; flex-wrap: wrap; gap: .35rem 1.1rem; margin: 16px 0 25px; }
+a { color: var(--green); text-underline-offset: 3px; }
+a:focus-visible, summary:focus-visible { outline: 3px solid #a76b24; outline-offset: 3px; }
+section { padding: 22px 0 24px; border-top: 1px solid var(--line); }
+code { font: .9em/1.5 "IBM Plex Mono", Consolas, monospace; background: #e9f0ec; padding: 1px 4px; border-radius: 3px; overflow-wrap: anywhere; }
+pre { margin: 12px 0; padding: 16px 18px; background: #16342f; color: #eff7ef; border-radius: 6px; overflow-x: auto; }
+pre code { font-size: .86rem; color: inherit; background: transparent; padding: 0; white-space: pre; overflow-wrap: normal; }
+.table-scroll, .timeline { overflow-x: auto; margin: 10px 0 13px; }
+table { width: 100%; border-collapse: collapse; background: var(--paper); font-variant-numeric: tabular-nums; font-size: .9rem; }
+th, td { text-align: left; border-bottom: 1px solid var(--line); padding: .5em .68em; }
+thead { background: #e5eee8; }
+tbody tr:nth-child(even) { background: #f4f7f3; }
+.table-scroll th { white-space: nowrap; }
+#run-results td, #cohorts td, #tails td { white-space: nowrap; }
+small, .note, figcaption { color: var(--muted); font-size: .88rem; }
+header small { color: #c4dece; }
+figure { margin: 14px 0; }
+.flows { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.lane { background: #fff; border: 1px solid var(--line); border-top: 4px solid var(--warm); border-radius: 6px; padding: 12px; }
+.lane.after { border-top-color: var(--green); }
+.lane h3 { margin: 0 0 5px; }
+.lane svg { display: block; width: 100%; max-height: 330px; }
+.lane svg text { fill: var(--ink); font: 13px "Microsoft YaHei", sans-serif; text-anchor: middle; }
+.lane svg .small { font-size: 11.5px; }
+.lane svg .arrow { fill: none; stroke: #57716a; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.timeline svg { background: #fff; }
+details { background: var(--paper); border: 1px solid var(--line); padding: 9px 14px; margin: 12px 0; border-radius: 5px; }
+summary { cursor: pointer; font-weight: 600; }
+ul { margin: .35em 0 .8em; padding-left: 1.4em; }
+li { margin: .3em 0; }
+.downloads { display: flex; gap: .6rem 1.3rem; flex-wrap: wrap; }
+@media (max-width: 650px) { .flows { grid-template-columns: 1fr; } th, td { padding: .45em; } header { padding-top: 24px; } }
+@media print { body { background: #fff; } main, .wrap { width: 100%; } nav { display: none; } section { break-inside: auto; } tr, figure { break-inside: avoid; } .table-scroll { overflow: visible; } pre { white-space: pre-wrap; } }
+</style>
+</head>
+<body>
+<header><div class="wrap">
+<small>vLLM Ascend · 技术方案与 A3 实测 · 2026-11-30</small>
+<h1>在 reduce-scatter 前一次写出补齐的 token 行</h1>
+<p>GLM-5.1 W4A8 在 TP16 小批量 decode 时，两个有效 token 行会扩成 16 行，再交给张量并行归约。把这一步合成一次设备写出后，三轮平均 TPOT 下降 <strong>6.43%</strong>。仅取两侧共享容器状态一致的第 1、3 轮，平均 TPOT 下降 <strong>7.26%</strong>。</p>
+</div></header>
+<main>
+<nav aria-label="方案导航"><a href="#motivation">瓶颈证据</a><a href="#design">AS-IS / TO-BE</a><a href="#implementation">实现与使能</a><a href="#device">真卡验证</a><a href="#service">端到端结果</a><a href="#reproduce">复核与数据</a></nav>
+
+<section id="motivation">
+<h2>1. 从 decode 时间线找到补行开销</h2>
+<p>TP（张量并行）把计算分布到多个进程，每个进程称为一个 rank。启用序列并行的部分路径还按 token 行分片。维度 0 上的 reduce-scatter 先将各 rank 的部分结果求和，再把等长行块交给对应 rank。有效行数无法被 TP 大小整除时，需要在矩阵尾部补零。</p>
+<p>在原生 main 的设备 profile 中，16 个 rank 各截取 23 个完整稳态周期。每步每 rank 有 <strong>151 次</strong> BF16 矩阵从 <code>[2, 6144]</code> 扩成 <code>[16, 6144]</code>。每次 <code>PadV3</code> 前都能在同一捕获流上匹配到相邻的 <code>MemSet</code>。这组任务累计占 <strong>4.468 ms/步</strong>。</p>
+<p>原生主线程每步约提交 216 次，入队结束到开始消费的 P50 为 2.26 µs。<code>prepare_inputs</code> 的包含式墙钟中位数为 29.484 ms，其中的同步等待与前一目标图执行重叠。<code>draft.propose</code> 的 CPU 包含式墙钟为 11.796 ms，内部又包含 <code>draft.model</code>。设备时间线把反复出现的补行定位到了目标 decode 图的 forward 阶段。</p>
+<details><summary>展开原生 rank 0 两个连续周期的实测时间线</summary><div class="timeline"><svg role="img" aria-label="rank 0 两个实际 decode 周期的 CPU 与 NPU 时间线" viewBox="0 0 832 207" style="width:100%;min-width:620px;display:block"><title>rank 0 的连续两个实际周期，按 CANN 时钟对齐</title><path d="M164.0 22v170" stroke="#dce4dd"/><text x="164.0" y="17" font-size="11" text-anchor="middle">0 ms</text><path d="M233.6 22v170" stroke="#dce4dd"/><text x="233.6" y="17" font-size="11" text-anchor="middle">10 ms</text><path d="M303.1 22v170" stroke="#dce4dd"/><text x="303.1" y="17" font-size="11" text-anchor="middle">20 ms</text><path d="M372.7 22v170" stroke="#dce4dd"/><text x="372.7" y="17" font-size="11" text-anchor="middle">30 ms</text><path d="M442.2 22v170" stroke="#dce4dd"/><text x="442.2" y="17" font-size="11" text-anchor="middle">40 ms</text><path d="M511.8 22v170" stroke="#dce4dd"/><text x="511.8" y="17" font-size="11" text-anchor="middle">50 ms</text><path d="M581.4 22v170" stroke="#dce4dd"/><text x="581.4" y="17" font-size="11" text-anchor="middle">60 ms</text><path d="M650.9 22v170" stroke="#dce4dd"/><text x="650.9" y="17" font-size="11" text-anchor="middle">70 ms</text><path d="M720.5 22v170" stroke="#dce4dd"/><text x="720.5" y="17" font-size="11" text-anchor="middle">80 ms</text><path d="M790.1 22v170" stroke="#dce4dd"/><text x="790.1" y="17" font-size="11" text-anchor="middle">90 ms</text><text x="8" y="44" font-size="13">目标图 · 设备</text><rect x="164.00" y="32" width="299.46" height="15" rx="2" fill="#187060"><title>目标图 · 设备 0.000–43.049 ms</title></rect><rect x="484.50" y="32" width="298.73" height="15" rx="2" fill="#187060"><title>目标图 · 设备 46.075–89.020 ms</title></rect><text x="8" y="71" font-size="13">prepare_inputs · CPU</text><rect x="268.06" y="59" width="205.95" height="15" rx="2" fill="#57926a"><title>prepare_inputs · CPU 14.960–44.566 ms</title></rect><rect x="587.60" y="59" width="206.87" height="15" rx="2" fill="#57926a"><title>prepare_inputs · CPU 60.896–90.636 ms</title></rect><text x="8" y="98" font-size="13">同步事件 · CPU</text><rect x="268.37" y="86" width="197.75" height="15" rx="2" fill="#b87530"><title>同步事件 · CPU 15.003–43.431 ms</title></rect><rect x="587.91" y="86" width="198.21" height="15" rx="2" fill="#b87530"><title>同步事件 · CPU 60.940–89.435 ms</title></rect><text x="8" y="125" font-size="13">目标采样 · CPU</text><rect x="167.26" y="113" width="9.73" height="15" rx="2" fill="#697eab"><title>目标采样 · CPU 0.468–1.867 ms</title></rect><rect x="487.89" y="113" width="10.27" height="15" rx="2" fill="#697eab"><title>目标采样 · CPU 46.561–48.037 ms</title></rect><text x="8" y="152" font-size="13">draft.propose · CPU</text><rect x="182.34" y="140" width="81.94" height="15" rx="2" fill="#4b7494"><title>draft.propose · CPU 2.637–14.416 ms</title></rect><rect x="503.19" y="140" width="80.66" height="15" rx="2" fill="#4b7494"><title>draft.propose · CPU 48.762–60.357 ms</title></rect><text x="8" y="179" font-size="13">└ draft.model · CPU</text><rect x="187.04" y="167" width="71.19" height="15" rx="2" fill="#86a5b5"><title>└ draft.model · CPU 3.313–13.547 ms</title></rect><rect x="507.72" y="167" width="70.57" height="15" rx="2" fill="#86a5b5"><title>└ draft.model · CPU 49.413–59.558 ms</title></rect></svg></div>
+<p class="note">横轴从第一段目标图的设备启动开始，CPU 区间与 NPU 工作可能重叠。父子调用的墙钟也可能重叠，图内与客户端耗时在下文分别计量。</p></details>
+</section>
+
+<section id="design">
+<h2>2. AS-IS / TO-BE 与数据流</h2>
+<p>记有效行数为 <em>T</em>，宽度为 <em>H</em>，尾部需补 <em>p</em> 行，输出行数 <em>P = T + p</em>。共享专家输出取 <code>p = (TP - T % TP) % TP</code>。实测形状中，2 行有效 BF16 数据占 24 KiB，14 行零尾占 168 KiB，集合通信接收一块连续的 192 KiB 矩阵。</p>
+<figure>
+<div class="flows">
+<div class="lane"><h3>AS-IS · 通用零填充</h3>
+<svg viewBox="0 0 328 280" role="img" aria-labelledby="asis-title asis-desc">
+<title id="asis-title">原生 F.pad 在目标图上的两项设备任务</title><desc id="asis-desc">两行输入经过相邻的 MemSet 和 PadV3 任务，生成十六行矩阵，交给维度零的 reduce-scatter。</desc>
+<rect x="10" y="4" width="308" height="34" rx="5" fill="#ecf2ed"/><text x="164" y="26">输入 · 2 行有效 BF16，宽度 6144</text>
+<path class="arrow" d="M164 39v10m-4-4 4 4 4-4"/>
+<rect x="30" y="53" width="268" height="31" rx="4" fill="#f7e6c6"/><text x="164" y="74">MemSet</text>
+<path class="arrow" d="M164 85v9m-4-4 4 4 4-4"/>
+<rect x="30" y="97" width="268" height="31" rx="4" fill="#f7e6c6"/><text x="164" y="118">PadV3</text>
+<path class="arrow" d="M164 130v15m-4-4 4 4 4-4"/>
+<text x="164" y="165">归约输入 · [16, 6144]</text>
+<rect x="20" y="180" width="14" height="17" rx="2" fill="#127364"/><rect x="38" y="180" width="14" height="17" rx="2" fill="#127364"/><rect x="56" y="180" width="14" height="17" rx="2" fill="#cbd5ce"/><rect x="74" y="180" width="14" height="17" rx="2" fill="#cbd5ce"/><rect x="92" y="180" width="14" height="17" rx="2" fill="#cbd5ce"/><rect x="110" y="180" width="14" height="17" rx="2" fill="#cbd5ce"/><rect x="128" y="180" width="14" height="17" rx="2" fill="#cbd5ce"/><rect x="146" y="180" width="14" height="17" rx="2" fill="#cbd5ce"/><rect x="164" y="180" width="14" height="17" rx="2" fill="#cbd5ce"/><rect x="182" y="180" width="14" height="17" rx="2" fill="#cbd5ce"/><rect x="200" y="180" width="14" height="17" rx="2" fill="#cbd5ce"/><rect x="218" y="180" width="14" height="17" rx="2" fill="#cbd5ce"/><rect x="236" y="180" width="14" height="17" rx="2" fill="#cbd5ce"/><rect x="254" y="180" width="14" height="17" rx="2" fill="#cbd5ce"/><rect x="272" y="180" width="14" height="17" rx="2" fill="#cbd5ce"/><rect x="290" y="180" width="14" height="17" rx="2" fill="#cbd5ce"/>
+<text class="small" x="164" y="216">每格一行 · 深绿为有效值，灰色为零尾</text>
+<path class="arrow" d="M164 220v15m-4-4 4 4 4-4"/>
+<rect x="10" y="240" width="308" height="32" rx="5" fill="#e3ebe6"/><text x="164" y="261">dim-0 reduce-scatter · 每 rank [1, 6144]</text>
+</svg></div>
+<div class="lane after"><h3>TO-BE · 一次掩码写出</h3>
+<svg viewBox="0 0 328 280" role="img" aria-labelledby="tobe-title tobe-desc">
+<title id="tobe-title">融合内核用一次输出写入复制有效前缀并填零</title><desc id="tobe-desc">掩码允许读取有效的两行，其余位置生成正零，内核一次写出十六行。集合通信输入形状及 rank 分片与原路径相同。</desc>
+<rect x="10" y="4" width="308" height="34" rx="5" fill="#ecf2ed"/><text x="164" y="26">输入 · 2 行有效 BF16，宽度 6144</text>
+<path class="arrow" d="M164 39v10m-4-4 4 4 4-4"/>
+<rect x="30" y="53" width="268" height="75" rx="4" fill="#d7eadd"/><text x="164" y="81">一个 Triton 补行内核</text><text class="small" x="164" y="106">掩码读有效前缀，其余位置直接产生正零</text>
+<path class="arrow" d="M164 130v15m-4-4 4 4 4-4"/>
+<text x="164" y="165">归约输入 · [16, 6144]</text>
+<rect x="20" y="180" width="14" height="17" rx="2" fill="#127364"/><rect x="38" y="180" width="14" height="17" rx="2" fill="#127364"/><rect x="56" y="180" width="14" height="17" rx="2" fill="#cbd5ce"/><rect x="74" y="180" width="14" height="17" rx="2" fill="#cbd5ce"/><rect x="92" y="180" width="14" height="17" rx="2" fill="#cbd5ce"/><rect x="110" y="180" width="14" height="17" rx="2" fill="#cbd5ce"/><rect x="128" y="180" width="14" height="17" rx="2" fill="#cbd5ce"/><rect x="146" y="180" width="14" height="17" rx="2" fill="#cbd5ce"/><rect x="164" y="180" width="14" height="17" rx="2" fill="#cbd5ce"/><rect x="182" y="180" width="14" height="17" rx="2" fill="#cbd5ce"/><rect x="200" y="180" width="14" height="17" rx="2" fill="#cbd5ce"/><rect x="218" y="180" width="14" height="17" rx="2" fill="#cbd5ce"/><rect x="236" y="180" width="14" height="17" rx="2" fill="#cbd5ce"/><rect x="254" y="180" width="14" height="17" rx="2" fill="#cbd5ce"/><rect x="272" y="180" width="14" height="17" rx="2" fill="#cbd5ce"/><rect x="290" y="180" width="14" height="17" rx="2" fill="#cbd5ce"/>
+<text class="small" x="164" y="216">每格一行 · 深绿为有效值，灰色为零尾</text>
+<path class="arrow" d="M164 220v15m-4-4 4 4 4-4"/>
+<rect x="10" y="240" width="308" height="32" rx="5" fill="#e3ebe6"/><text x="164" y="261">dim-0 reduce-scatter · 每 rank [1, 6144]</text>
+</svg></div></div>
+<figcaption>图 1 · 实测 BF16 数据布局与任务顺序。AS-IS 的配对来自设备时间戳，trace 能确认相邻执行；各任务逐地址的写入量未采集。</figcaption>
+</figure>
+<h3>从一个小例子看归约语义</h3>
+<p>设 TP=4、H=1，每个 rank <em>i</em> 提供两行部分结果 <code>[aᵢ, bᵢ]</code>。交给归约的本地输入是 <code>[aᵢ, bᵢ, 0, 0]</code>。求和和分片后，rank 0 得到 <code>Σaᵢ</code>，rank 1 得到 <code>Σbᵢ</code>，rank 2、3 对应零尾。两条路径给集合通信提供相同的行顺序和数据类型。</p>
+<h3>内核如何处理边界</h3>
+<p>内核把二维连续矩阵看作一段元素序列。令 <code>L = T × H</code>、<code>N = P × H</code>，网格大小为 <code>ceil(N / 4096)</code>。每个程序处理一个 4096 元素的区间，输入掩码只允许读取 <code>offset &lt; L</code> 的值，其他位置取正零。输出掩码只允许写入 <code>offset &lt; N</code> 的位置，最后一个非整块也得到完整覆盖。</p>
+<p>在图 1 中，L=12288、N=98304，共 24 个分块。调用通过 <code>x.new_empty((P, H))</code> 分配独立输出，每个有效输出位置写一次。有效和输出元素数作为运行时参数，不按具体数值专门化；4096 是编译期块大小。</p>
+</section>
+
+<section id="implementation">
+<h2>3. 生产接入、使能条件与回退</h2>
+<h3>共享专家输出</h3>
+<p><code>AscendSharedExperts._pad_and_reduce_scatter</code> 在需要补行时，通过 <code>pad_rows_for_reduce_scatter(shared_out, pad_size)</code> 构造归约输入，随后调用原 <code>tensor_model_parallel_reduce_scatter(..., dim=0)</code>。行数已经对齐时可直接进入集合通信。</p>
+<h3>编译目标图</h3>
+<p><code>AscendCompiler.compile</code> 在复制得到的 FX 图上调用 <code>rewrite_output_row_padding</code>。它匹配 NPU 新分配输出缓冲区的二维 view/reshape，要求该缓冲区还有其他用户。补行节点只允许一个消费者，须为维 0 的 <code>vllm.reduce_scatter</code>。填充描述的前三项须为整数零，最后一项为行尾长度，填充值须为默认值或正零。示例元数据还要满足半精度二维张量且无梯度。</p>
+<p>改写把该节点替换为 <code>vllm.ascend_pad_rows_for_reduce_scatter</code>，归约的维度、组和其他参数保留。选择输出缓冲区视图这一模式，可以给直接连接到归约的 GEMM 保留既有融合机会。编译缓存哈希包含当前设备与 Triton 是否支持短行补零，防止跨能力误用缓存图。</p>
+<div class="table-scroll"><table><thead><tr><th scope="col">检查层</th><th scope="col">进入单遍写出的条件</th><th scope="col">其他输入的处理</th></tr></thead><tbody>
+<tr><td>设备与执行模式</td><td>有 Triton、NPU 设备具备 A3 的 SMALL_ROW_PAD 能力，关闭梯度记录和 NPU autocast</td><td>按原生填充语义执行</td></tr>
+<tr><td>张量与布局</td><td>二维连续 ND，FP16 或 BF16，惰性负视图标记为假；普通负值可以直接按位复制</td><td>保留 <code>F.pad</code> 的类型与布局处理</td></tr>
+<tr><td>行数与宽度</td><td><code>p &gt; 0</code>、<code>0 &lt; T &lt; P ≤ 32</code>、<code>1024 ≤ H ≤ 8192</code></td><td>零行、裁剪和其他尺寸使用通用路径</td></tr>
+<tr><td>图模式</td><td>仅匹配前述输出缓冲区视图、行尾零填充和唯一的 dim-0 归约消费者</td><td>其他 FX 节点继续执行原图，含非零或负零填充、多消费者和其他维度</td></tr>
+</tbody></table></div>
+<p>公开包装函数将二维 NPU 推理输入分派给自定义算子，完整快路径条件在 <code>pad_rows_impl</code> 中检查。算子注册在 <code>PrivateUse1</code>，声明 <code>mutates_args=[]</code>；二维 fake 实现推导 <code>(T+p, H)</code> 输出。每次前向使用新的输出 storage，输入存储偏移和不同图回放的数据均由测试覆盖。模型名、TP16 和 MTP K=1 是本实验的用例条件，代码依据硬件、布局和归约调用点选路，沿用原 serve 参数即可。</p>
+<p class="note">实现入口分别位于 <code>vllm_ascend/ops/triton/decode_row_pad.py</code>、<code>vllm_ascend/compilation/passes/output_row_padding.py</code>、<code>vllm_ascend/ops/fused_moe/shared_experts.py</code> 和 <code>vllm_ascend/ops/register_custom_ops.py</code>。</p>
+</section>
+
+<section id="device">
+<h2>4. 从内核到真实模型的验证</h2>
+<h3>单卡与跨 rank 正确性</h3>
+<p>以 <code>F.pad</code> 为参考，对 FP16/BF16 的 16 位表示逐位比较。用例覆盖非零 storage offset、非整块宽度、回放前修改输入，以及回退尺寸与布局。A3 的 19 项设备用例和 115 项相关单测通过。TP16 上用可精确表示的输入检查补行、reduce-scatter 和 all-gather，并校验 all-to-all。舍入边界附近的 BF16 数据在重复集合通信中出现末位波动。</p>
+<p>隔离 CPU 环境的全量单测有 24410 项通过、152 项跳过、3 项失败。三项在同环境原生 main 上均可复现，涉及 Triton 测试替身、已安装 FLA 内核的窗口边界及离线版本标签解析。</p>
+<div class="table-scroll"><table id="micro"><thead><tr><th scope="col">单卡图回放 · 相同输入形状</th><th scope="col">中位耗时（µs/次）</th></tr></thead><tbody>
+<tr><td>通用 F.pad</td><td>17.578</td></tr>
+<tr><td>主线已有缓存零块拼接</td><td>5.085</td></tr>
+<tr><td>单遍补行 · 4096 元素分块</td><td>2.027</td></tr>
+</tbody></table></div>
+<p class="note">上表为 A3 单卡图回放，同一个 <code>[2,6144] → [16,6144]</code> 输入。主线缓存零块拼接仅作为单算子对照。下面的端到端两组数据都以原生 main 为基线。</p>
+<h3>真实 TP16 回放</h3>
+<div class="table-scroll"><table id="profiles"><thead><tr><th scope="col">每 rank 的稳态观测</th><th scope="col">原生 main</th><th scope="col">补行融合</th></tr></thead><tbody>
+<tr><td>目标形状的原生补行（次/步）</td><td>151</td><td>1</td></tr>
+<tr><td>专用补行内核（次/步）</td><td>0</td><td>150</td></tr>
+<tr><td>补行相关设备耗时（ms/步）</td><td>4.468</td><td>0.782</td></tr>
+<tr><td>目标图内工作任务（个/步）</td><td>2437</td><td>2287</td></tr>
+<tr><td>主机队列提交（次/步）</td><td>216</td><td>216</td></tr>
+<tr><td>目标图回放（ms）</td><td>42.946</td><td>38.496</td></tr>
+<tr><td>图后尾部（ms）</td><td>3.036</td><td>3.076</td></tr>
+<tr><td>整步（ms）</td><td>46.005</td><td>41.542</td></tr>
+</tbody></table></div>
+<p>表中先按 rank 内稳态步取中位数，再跨 rank 取中位数。两侧各有 368 个 rank × 步样本，优化版每个样本均执行 150 次专用内核，并保留 1 次同形状原生补行。rank 0 的两条捕获流各命中 75 次。主机队列提交维持 216 次；目标图内工作任务减少 150 个。另在正式计时结束后核对 6 次启服的 96 份编译图，每份均有 75 处显式补行接归约；这些调用归一化后，同轮同 rank 的 forward 结构一致。六次服务的 KV 缓存容量均为 320409 token。</p>
+<details><summary>设备 profile 中的三个慢步</summary>
+<p>每步取最后一个 rank 完成目标图的时刻，23 个完成时刻产生 22 个相邻间隔。中位数为 46.010 → 41.535 ms，样本 P95 为 46.205 → 55.493 ms。优化侧的 3 个慢步分别有一个 rank 晚 13–15 ms 提交目标图，其余 15 个 rank 在同一个 BF16 all-reduce 上等待。这段记录不足以区分提交前空档内的 OS 调度和 Python GC。端到端客户端 P99 在关闭 profiler 的测量中单独核验。</p></details>
+</section>
+
+<section id="service">
+<h2>5. 正式端到端 A/B 与两组平均 TPOT</h2>
+<p>测试基点为 vLLM Ascend main <code>7f837ca08</code>，在 A3 上运行 GLM-5.1 W4A8、DP1、TP16、EP、并发 1 和 MTP K=1。目标模型使用 FULL_DECODE_ONLY，draft 使用 eager。每侧独立启服，以相同种子生成 4 个正式请求，之前显式预热 1 个。输入参数 131072 token，聊天模板处理后每请求实际 131077 token，输出固定为 1024 token。正式服务关闭 profiler。两侧 Indexer K 都调用原生 <code>self.k_norm(k_li)</code>，两侧 profile 中 <code>LayerNormV3</code> 都是每步每 rank 中位 21 次。</p>
+<div class="table-scroll"><table id="cohorts"><thead><tr><th scope="col">口径</th><th scope="col">轮次</th><th scope="col">每侧请求</th><th scope="col">原生平均 TPOT</th><th scope="col">融合平均 TPOT</th><th scope="col">下降</th></tr></thead><tbody>
+<tr><td>全部三轮</td><td>1、2、3</td><td>12</td><td>23.813</td><td>22.283</td><td>6.43%</td></tr>
+<tr><td>同环境两轮</td><td>1、3</td><td>8</td><td>23.813</td><td>22.083</td><td>7.26%</td></tr>
+</tbody></table></div>
+<p>表中平均 TPOT 单位为 ms/token。每个请求按 <code>1000 × (完整时延秒 − 首 token 时延秒) / (输出 token 数 − 1)</code> 计算，再在该口径内等权平均。下降百分比使用未舍入的数值。</p>
+<p><strong>“同环境两轮”取同一批实测的第 1、3 轮。</strong> 三轮都在同一台 A3，计入的 335 次有效占卡采样均显示本任务持有全部 16 卡。第 2 轮原生侧的设备采样通过，但共享容器曾提前恢复，其 CPU 任务的暂停状态无法逐时确认。第 1、3 轮各自组内两侧的共享容器状态可匹配，故单列此子集作敏感性复核。两组存在样本重叠，均为补行融合单项相对原生 main 的收益。</p>
+<h3>六次实际启服</h3>
+<div class="table-scroll"><table id="run-results"><thead><tr><th scope="col">轮 / 顺位</th><th scope="col">版本</th><th scope="col">平均 TPOT</th><th scope="col">平均 ITL</th><th scope="col">TPOT P99</th><th scope="col">ITL P99</th><th scope="col">输出吞吐</th><th scope="col">总吞吐</th><th scope="col">MTP 接受率</th></tr></thead><tbody>
+<tr><td>1 / 1</td><td>原生 main</td><td>23.856</td><td>44.800</td><td>24.645</td><td>48.749</td><td>12.733</td><td>1642.58</td><td>87.41%</td></tr>
+<tr><td>1 / 2</td><td>补行融合</td><td>21.810</td><td>40.715</td><td>22.369</td><td>46.474</td><td>13.042</td><td>1682.46</td><td>86.25%</td></tr>
+<tr><td>2 / 1</td><td>补行融合</td><td>22.683</td><td>40.908</td><td>24.020</td><td>45.844</td><td>12.880</td><td>1661.60</td><td>79.61%</td></tr>
+<tr><td>2 / 2</td><td>原生 main</td><td>23.814</td><td>44.825</td><td>24.833</td><td>50.319</td><td>12.690</td><td>1637.11</td><td>87.80%</td></tr>
+<tr><td>3 / 1</td><td>原生 main</td><td>23.769</td><td>44.719</td><td>24.127</td><td>48.424</td><td>12.723</td><td>1641.37</td><td>87.88%</td></tr>
+<tr><td>3 / 2</td><td>补行融合</td><td>22.356</td><td>40.840</td><td>23.110</td><td>45.522</td><td>12.969</td><td>1673.10</td><td>82.41%</td></tr>
+</tbody></table></div>
+<p class="note">表中 TPOT 为 ms/token，ITL 为相邻流式响应间隔的 ms，吞吐为 token/s。轮 / 顺位给出真实执行顺序。总吞吐包含输入与输出，输出吞吐的分母也是整段 benchmark 耗时。</p>
+<div class="table-scroll"><table id="overall"><thead><tr><th scope="col">三轮汇总</th><th scope="col">原生 main</th><th scope="col">补行融合</th><th scope="col">变化</th></tr></thead><tbody>
+<tr><td>平均 TPOT（ms/token）</td><td>23.813</td><td>22.283</td><td>−6.43%</td></tr>
+<tr><td>平均 ITL（ms）</td><td>44.781</td><td>40.821</td><td>−8.84%</td></tr>
+<tr><td>TPOT P99（ms/token）</td><td>24.841</td><td>23.974</td><td>−3.49%</td></tr>
+<tr><td>ITL P99（ms）</td><td>49.001</td><td>46.053</td><td>−6.02%</td></tr>
+<tr><td>输出吞吐（token/s）</td><td>12.715</td><td>12.963</td><td>+1.95%</td></tr>
+<tr><td>总吞吐（token/s）</td><td>1640.35</td><td>1672.34</td><td>+1.95%</td></tr>
+<tr><td>MTP 接受率（%）</td><td>87.70</td><td>82.71</td><td>-4.99 个百分点</td></tr>
+<tr><td>流式耗时 / 起草次数（ms）</td><td>44.665</td><td>40.694</td><td>−8.89%</td></tr>
+<tr><td>整请求 P99（s）</td><td>100.045</td><td>99.145</td><td>−0.90%</td></tr>
+</tbody></table></div>
+<p>每侧共有 12 个请求。TPOT 和 ITL 均值按独立启服均值等权汇总。汇总 P99 从全部原始样本重新计算，ITL 的原生侧有 6528 个间隔，优化侧有 6701 个。吞吐用累计 token 数除以累计 benchmark 时间，MTP 接受率用累计接受数除以累计起草数。</p>
+<h3>尾延迟与 MTP 接受率</h3>
+<div class="table-scroll"><table id="tails"><thead><tr><th scope="col">轮次</th><th scope="col">TPOT 变化</th><th scope="col">ITL P99 变化</th><th scope="col">ITL P99.9（ms）</th><th scope="col">最大 ITL（ms）</th><th scope="col">逐请求 ITL P99 下降数</th></tr></thead><tbody>
+<tr><td>1</td><td>−8.58%</td><td>−4.67%</td><td>60.816 → 62.050</td><td>67.334 → 64.611</td><td>4/4</td></tr>
+<tr><td>2</td><td>−4.75%</td><td>−8.89%</td><td>78.737 → 63.905</td><td>139.138 → 69.604</td><td>4/4</td></tr>
+<tr><td>3</td><td>−5.94%</td><td>−5.99%</td><td>66.900 → 73.087</td><td>83.410 → 99.972</td><td>3/4</td></tr>
+</tbody></table></div>
+<p>上表箭头统一表示原生 → 补行融合。三轮的 TPOT P99 和 ITL P99 均下降，12 个同位置请求中有 11 个的 ITL P99 下降。第 1、3 轮的 ITL P99.9 分别上升 2.03% 和 9.25%，第 3 轮最大间隔上升 19.86%。仅合并同环境两轮时，ITL P99 由 48.498 降至 46.054 ms，P99.9 由 62.314 升至 65.657 ms。每轮请求级 P99 只有 4 个请求，接近本轮最慢请求。</p>
+<p>相同输出长度下，原生侧共接受 5740 / 6545 个起草 token，融合侧为 5560 / 6722。首 token 后的客户端流式耗时除以实际起草次数为 44.665 → 40.694 ms，下降 8.89%。接受率降低抵消了部分单步收益。基线约 70% 的整段时间用于等待首 token，因此输出吞吐提升 1.95%。两侧自身跨轮的生成文本也会不同；任务质量仍需单独的精度评测。</p>
+</section>
+
+<section id="reproduce">
+<h2>6. 数据与复核</h2>
+<p class="downloads"><a href="tpot_summary.csv" download>两组平均 TPOT（CSV）</a><a href="runs.csv" download>六次启服指标（CSV）</a><a href="measurements.json" download>逐请求计时与设备摘要（JSON）</a></p>
+<p>JSON 中的 <code>latency_s</code>、<code>ttft_s</code>、<code>inter_chunk_s</code> 均为秒。每次启服保留有效请求、起草及接受计数、计时窗口采样数和原始 benchmark 文件的 SHA-256。在本页所在目录执行以下代码，可直接复算两组平均 TPOT。</p>
+<pre><code>from json import load
+from statistics import fmean
+
+with open("measurements.json", encoding="utf-8") as source:
+    runs = load(source)["formal_runs"]
+for pairs in ((1, 2, 3), (1, 3)):
+    tpot = {"main": [], "row_pad": []}
+    for run in runs:
+        if run["pair"] in pairs:
+            for req in run["requests"]:
+                ms = 1000 * (req["latency_s"] - req["ttft_s"]) / (req["output_tokens"] - 1)
+                tpot[run["variant"]].append(ms)
+    base, fused = (fmean(tpot[key]) for key in ("main", "row_pad"))
+    print(pairs, f"{base:.3f} → {fused:.3f} ms/token", f"{100 * (1 - fused/base):.2f}%")</code></pre>
+<details><summary>A3 服务与 benchmark 命令</summary>
+<p>在两个终端设置相同的 <code>MODEL_PATH</code>，指向 GLM-5.1 W4A8 权重。六次启服固定使用 vLLM 0.34.0、PyTorch 2.10.0、torch-npu 2.10.0.post7 和 CANN 9.3.0。各侧每次启动都使用独立的编译和 Triton 缓存目录。</p>
+<h3>启动服务</h3><pre><code>export HCCL_BUFFSIZE=200 HCCL_OP_EXPANSION_MODE=AIV
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+vllm serve &quot;$MODEL_PATH&quot; --host 0.0.0.0 --port 8000 \
+  --data-parallel-size 1 --tensor-parallel-size 16 --enable-expert-parallel \
+  --seed 1024 --served-model-name glm-5.1 --max-num-seqs 16 \
+  --max-model-len 200000 --max-num-batched-tokens 4096 --trust-remote-code \
+  --gpu-memory-utilization 0.95 --quantization ascend \
+  --enable-chunked-prefill --enable-prefix-caching \
+  --compilation-config &#x27;{&quot;cudagraph_mode&quot;:&quot;FULL_DECODE_ONLY&quot;}&#x27; \
+  --hf-overrides &#x27;{&quot;use_index_cache&quot;:true,&quot;index_topk_freq&quot;:4}&#x27; \
+  --speculative-config &#x27;{&quot;num_speculative_tokens&quot;:1,&quot;method&quot;:&quot;deepseek_mtp&quot;,&quot;enforce_eager&quot;:true}&#x27; \
+  --additional-config &#x27;{&quot;multistream_overlap_shared_expert&quot;:true,&quot;enable_balance_scheduling&quot;:true,&quot;enable_flashcomm1&quot;:true}&#x27;</code></pre>
+<h3>正式请求</h3><pre><code>RESULT_DIR=$(mktemp -d)
+vllm bench serve --backend openai-chat --base-url http://127.0.0.1:8000 \
+  --endpoint /v1/chat/completions --model glm-5.1 --served-model-name glm-5.1 \
+  --tokenizer &quot;$MODEL_PATH&quot; --num-warmups 1 --dataset-name random \
+  --random-input-len 131072 --random-output-len 1024 --random-range-ratio 0 \
+  --seed 0 --num-prompts 4 --max-concurrency 1 --request-rate inf \
+  --ignore-eos --temperature 0 --save-result --save-detailed \
+  --result-dir &quot;$RESULT_DIR&quot; --result-filename bench.json</code></pre>
+</details>
+<details><summary>代码与测试入口</summary>
+<ul>
+<li><code>vllm_ascend/ops/triton/decode_row_pad.py</code> 定义公开包装函数、fake 实现和设备内核。</li>
+<li><code>vllm_ascend/compilation/passes/output_row_padding.py</code> 定义 FX 模式、归约消费者检查及节点替换。</li>
+<li><code>tests/ut/compilation/test_output_row_padding.py</code> 检查图改写、幂等性、CPU 回退及高维语义。</li>
+<li><code>tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_decode_row_pad.py</code> 在 A3 比较位模式、独立存储以及图回放后的输出。</li>
+</ul></details>
+</section></main>
+</body>
+</html>

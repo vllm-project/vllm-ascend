@@ -176,6 +176,8 @@ class HardwareCapability(Enum):
     # Fuse an unquantized BF16 matmul with the TP ReduceScatter over AIV
     # communication, returning the SP token shard.
     MM_REDUCE_SCATTER_BF16 = auto()
+    # Single-pass zero padding of short contiguous half-precision token matrices.
+    SMALL_ROW_PAD = auto()
     NPUGRAPH_EX = auto()
     # Use ``torch_npu.npu_top_k_top_p`` for sampling instead of pytorch fallback.
     NPU_TOP_K_TOP_P = auto()
@@ -408,6 +410,7 @@ _STANDARD_CAPABILITIES = frozenset(
 )
 _A3_CAPABILITIES = _STANDARD_CAPABILITIES | {
     HardwareCapability.GMM1_SITU_QUANT_MSD,
+    HardwareCapability.SMALL_ROW_PAD,
     HardwareCapability.ENGRAM_LOCAL_HOST_VMM,
     HardwareCapability.KDA_INT8_QUANT_OVERLAP,
     HardwareCapability.NATIVE_INT8_SPARSE,
