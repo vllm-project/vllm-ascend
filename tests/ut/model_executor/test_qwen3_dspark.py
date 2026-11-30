@@ -138,6 +138,43 @@ def test_quarot_loads_missing_target_vocab_shards(tmp_path, model_cls, embed_nam
     assert model.has_own_lm_head
 
 
+@pytest.mark.parametrize("indexed_fallback", [False, True])
+@pytest.mark.parametrize("has_saved_head", [False, True])
+def test_quarot_target_lookup_scans_each_checkpoint_file_once(tmp_path, indexed_fallback, has_saved_head):
+    embed_name = "model.embed_tokens.weight"
+    head_name = "lm_head.weight"
+    weight = torch.ones(4, 2)
+    save_file({embed_name: weight}, tmp_path / "a-embedding.safetensors")
+    save_file({"unrelated.weight": weight}, tmp_path / "m-other.safetensors")
+    fallback_shard = "a-embedding.safetensors"
+    if indexed_fallback:
+        fallback_shard = "z-embedding.safetensors"
+        save_file({embed_name: weight + 1}, tmp_path / fallback_shard)
+        (tmp_path / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {embed_name: fallback_shard}}), encoding="utf-8"
+        )
+    if has_saved_head:
+        # This explicit head is intentionally absent from the embedding index.
+        save_file({head_name: weight + 10}, tmp_path / "zz-head.safetensors")
+
+    with (
+        patch.object(quarot_utils, "safe_open", wraps=quarot_utils.safe_open) as header_open,
+        patch.object(quarot_utils.json, "load", wraps=json.load) as index_load,
+    ):
+        result = quarot_utils._find_safetensors_weight(
+            tmp_path,
+            quarot_utils.TARGET_LM_HEAD_WEIGHT_NAMES,
+            fallback_weight_names=quarot_utils.TARGET_EMBED_WEIGHT_NAMES,
+        )
+
+    expected = (
+        (tmp_path / "zz-head.safetensors", head_name) if has_saved_head else (tmp_path / fallback_shard, embed_name)
+    )
+    assert result == expected
+    assert index_load.call_count == int(indexed_fallback)
+    assert [call.args[0] for call in header_open.call_args_list] == sorted(tmp_path.glob("*.safetensors"))
+
+
 @pytest.mark.parametrize("tie_word_embeddings", [False, True])
 @pytest.mark.parametrize("has_saved_head", [False, True])
 @pytest.mark.parametrize("indexed", [False, True])
