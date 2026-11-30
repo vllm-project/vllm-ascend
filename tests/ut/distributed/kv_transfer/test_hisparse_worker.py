@@ -112,11 +112,14 @@ def test_host_mirror_ineligible_forward_keeps_connector_finish(monkeypatch, reas
     worker, output_stream, sources = Mock(), Mock(), Mock()
     proxy = HostMirrorConnector(connector, worker, output_stream, sources)
     scheduler_output = NS(has_sync_kv_loads=reason != "no_sync_loads")
-    batch = NS(has_prefill=reason == "prefill", num_tokens=0 if reason == "zero_tokens" else 1)
-    batch.num_tokens_after_padding = 8
+    batch: NS | None = NS(
+        has_prefill=reason == "prefill",
+        num_tokens=0 if reason == "zero_tokens" else 1,
+        num_tokens_after_padding=8,
+    )
     if reason == "missing_batch":
         batch = None
-    metadata = None if reason == "missing_metadata" else {}
+    metadata: dict[str, object] | None = None if reason == "missing_metadata" else {}
 
     proxy.begin_execution(reason != "step_disabled")
     result = proxy.pre_forward(scheduler_output, batch, attn_metadata=metadata)
