@@ -13,17 +13,8 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
 from vllm.models.minimax_m3.common.dspark import MiniMaxM3DSparkForCausalLM
-
-
-def test_hf_parser_sentinel_does_not_require_checkpoint_metadata(adapter_modules):
-    sentinel = SimpleNamespace(model_type="dummy_minimax_m3_vl")
-    assert adapter_modules.weights.draft_hf_override(sentinel) is sentinel
-
-
-class _StubMiniMaxTextConfig:
-    def __init__(self, **kwargs):
-        self.__dict__.update(kwargs)
 
 
 def _load_model_module(monkeypatch, *, draft_loader=None):
@@ -33,7 +24,6 @@ def _load_model_module(monkeypatch, *, draft_loader=None):
             return set(self.received)
 
     modules = {
-        "vllm.transformers_utils.configs.minimax_m3": SimpleNamespace(MiniMaxM3TextConfig=_StubMiniMaxTextConfig),
         "vllm.model_executor.layers.layernorm": SimpleNamespace(GemmaRMSNorm=object, RMSNorm=object),
         "vllm.model_executor.models.qwen3_dflash": SimpleNamespace(
             DFlashQwen3Attention=object,
@@ -129,9 +119,11 @@ def _constructor_config(*, target_vocab=6, confidence=True):
 
 
 @pytest.mark.parametrize("confidence", [True, False])
-def test_constructor_delegates_to_dspark_parent(constructor_model_module, confidence):
+@pytest.mark.parametrize("activation", ["swigluoai", "silu"])
+def test_constructor_delegates_to_dspark_parent(constructor_model_module, confidence, activation):
     module = constructor_model_module
     vllm_config = _constructor_config(confidence=confidence)
+    vllm_config.speculative_config.draft_model_config.hf_config.hidden_act = activation
     model = module.model_cls(vllm_config=vllm_config, prefix="draft")
 
     assert module.parent_calls == [(vllm_config, "draft")]
@@ -212,28 +204,33 @@ def _header(tensors):
     return {name: {"shape": list(value.shape), "dtype": "BF16"} for name, value in tensors.items()}
 
 
-def test_hf_override_uses_versioned_config_class(adapter_modules, checkpoint, monkeypatch, tmp_path):
-    module = adapter_modules.weights
-    source, tensors = checkpoint
-    source = {**source, "architectures": [module.ADAPTER_ARCHITECTURE], "bos_token_id": 0, "eos_token_id": 1}
-    hf_config = SimpleNamespace(
-        model_type="minimax_m3_text", _name_or_path=str(tmp_path / "dspark"), to_dict=lambda: source
+def test_mxfp8_quantization_excludes_bf16_draft_modules(adapter_modules):
+    quant = ModelOptMxFp8Config.from_config(
+        {
+            "quant_method": "mxfp8",
+            "weight_block_size": [1, 32],
+            "group_size": 16,
+            "moe_quant_algo": "NVFP4",
+            "moe_quant_format": "nvfp4-pack-quantized",
+            "ignored_layers": [
+                "language_model.model.dspark.fc",
+                "language_model.model.dspark.markov_head.markov_w1",
+                "language_model.model.dspark.markov_head.markov_w2",
+                "language_model.model.dspark.confidence_head.proj",
+            ],
+        }
     )
-    read_header = Mock(return_value=_header(tensors))
-    monkeypatch.setattr(module, "read_draft_header", read_header)
-
-    actual = module.draft_hf_override(hf_config)
-
-    from transformers import MiniMaxM3VLTextConfig
-
-    assert isinstance(actual, MiniMaxM3VLTextConfig)
-    read_header.assert_called_once_with(tmp_path)
-    assert actual.num_hidden_layers == source["num_hidden_layers"]
-    assert actual.hidden_size == source["hidden_size"]
-    assert actual.intermediate_size == source["dspark_ffn_hidden_size"]
-    assert actual.target_layer_ids == source["dspark_target_layer_ids"]
-    assert actual.n_predict == source["dspark_block_size"]
-    assert actual.rope_parameters["rope_theta"] == source["rope_theta"]
+    assert not quant.is_layer_excluded("model.fc")
+    quant.apply_vllm_mapper(adapter_modules.model.MiniMaxFlashDSparkModel.quant_config_mapper)
+    for name in (
+        "model.fc",
+        "model.markov_head.markov_w1",
+        "model.markov_head.markov_w2",
+        "model.confidence_head.proj",
+    ):
+        assert quant.is_layer_excluded(name)
+    assert not quant.is_layer_excluded("model.layers.60.self_attn.qkv_proj")
+    assert not quant.is_layer_excluded("model.layers.60.mlp.gate_up_proj")
 
 
 def test_native_bf16_loading_preserves_tensor_identity_and_values(adapter_modules, checkpoint):

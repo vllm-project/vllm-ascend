@@ -438,21 +438,17 @@
 #       preservation in vllm#64111). The remaining Ascend deltas are legacy
 #       checkpoint normalizations upstream does not cover (Kimi K2.5 DFlash
 #       YaRN amplitude, un-converted Qwen3 DSpark drafts, and the VL
-#       glm5_next_text wrapper) plus MiniMax DSpark's Ascend config
-#       normalization and weight-header-derived quantization metadata.
+#       glm5_next_text wrapper).
 #    How：
-#       Route MiniMax DSpark drafts through `draft_hf_override`; otherwise call
-#       upstream `hf_config_override` first and apply the legacy normalizations
-#       on top.
+#       Call upstream `hf_config_override` first, then apply the remaining
+#       legacy checkpoint normalizations.
 #    Related PR (if no, explain why):
 #       https://github.com/vllm-project/vllm/pull/64111 handles native MiniMax
-#       DSpark recognition and default checkpoint selection. No upstream PR
-#       covers the remaining legacy compatibility or Ascend weight-header
-#       quantization metadata.
+#       DSpark recognition and default checkpoint selection. The remaining
+#       changes provide legacy checkpoint compatibility.
 #    Future Plan:
 #       Remove these normalizations once the checkpoints ship converted
-#       configs, upstream handles glm5_next_text MTP remapping, and Ascend can
-#       derive MiniMax metadata through a loader extension point.
+#       configs and upstream handles glm5_next_text MTP remapping.
 #
 #   2. `vllm.config.speculative.SpeculativeConfig.__post_init__`
 #    Why:
