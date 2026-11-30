@@ -1906,6 +1906,22 @@ class TestUpstreamConfigCompatibility(TestBase):
         "vllm_ascend.device.hardware_profile.get_current_hardware_profile",
         return_value=get_hardware_profile(AscendDeviceType.A5),
     )
+    def test_mc2_hierarchy_comm_accepts_a5(self, _mock_profile):
+        vllm_config = SimpleNamespace(model_config=SimpleNamespace(get_num_experts=lambda: 512))
+
+        config = AscendConfig(
+            sparse_kv_offload_config=SimpleNamespace(enabled=False),
+            mc2_comm_alg="hierarchy",
+        )
+
+        config._validate_mc2_comm_alg(vllm_config)
+        self.assertEqual(config.enable_fused_mc2, 0)
+        self.assertEqual(config.get_mc2_comm_alg(), "hierarchy")
+
+    @patch(
+        "vllm_ascend.device.hardware_profile.get_current_hardware_profile",
+        return_value=get_hardware_profile(AscendDeviceType._310P),
+    )
     def test_mc2_hierarchy_comm_rejects_unsupported_device(self, _mock_profile):
         config = AscendConfig(
             sparse_kv_offload_config=SimpleNamespace(enabled=False),
