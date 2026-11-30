@@ -635,8 +635,10 @@ class AscendAttentionBackendImpl(AttentionImpl):
 
             # MXFP8 / QFA-INT8 are switched on by --kv-cache-dtype itself, so
             # they must not be gated by the recipe-derived C8 flag.
-            if not self.enable_c8_quant and not is_c8_mxfp_kv_quant(self.vllm_config) and not is_qfa_int8_kv_quant(
-                self.vllm_config
+            if (
+                not self.enable_c8_quant
+                and not is_c8_mxfp_kv_quant(self.vllm_config)
+                and not is_qfa_int8_kv_quant(self.vllm_config)
             ):
                 raise ValueError(
                     "The current GQA‑related models adopt static quantization. "
