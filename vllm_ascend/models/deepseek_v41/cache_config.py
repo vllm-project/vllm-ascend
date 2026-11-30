@@ -115,16 +115,22 @@ def make_index_cache_spec(*, block_size, head_size, compress_ratio):
     )
 
 
-def make_folded_index_cache_spec(*, block_size):
-    """QSLI candidate-source view: eight K/scale rows per 544-byte row."""
-    if block_size % INDEX_FOLD_ROWS:
-        raise ValueError("A5 folded index page must contain full 8-token groups")
+def make_folded_index_cache_spec(*, block_size, compress_ratio=1):
+    """QSLI candidate-source view: eight compressed index rows per 544-byte row.
+
+    A candidate source with compress ratio R holds block_size / R index rows
+    per scheduler block, so the folded page keeps the scheduler block size
+    (group uniformity) and advances once per INDEX_FOLD_ROWS * R rows.
+    """
+    tokens_per_state = INDEX_FOLD_ROWS * compress_ratio
+    if block_size % tokens_per_state:
+        raise ValueError("A5 folded index page must contain full eight-row groups")
     return AscendMLAAttentionSpec(
         block_size=block_size,
         num_kv_heads=1,
         head_size=INDEX_FOLD_ROWS * (INDEX_HEAD_DIM // 2 + INDEX_HEAD_DIM // 32),
         dtype=torch.uint8,
-        tokens_per_state=INDEX_FOLD_ROWS,
+        tokens_per_state=tokens_per_state,
         model_version="deepseek_v41",
     )
 
