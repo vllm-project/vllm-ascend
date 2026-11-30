@@ -1,0 +1,7 @@
+pr: 23858
+entries:
+  - category: performance
+    text: >-
+      Fuse C2 pure-decode pooling and FP32 ring-state update into a single
+      Triton launch for eligible non-A5, non-PCP multi-request batches
+      (2 <= batches <= 64, max_query_len <= 32) in DeepseekV41Compressor.
