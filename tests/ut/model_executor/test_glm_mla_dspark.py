@@ -222,7 +222,9 @@ def test_glm_architecture_with_gqa_weights_is_rejected(monkeypatch):
     config = SpeculatorsConfig(architectures=["Qwen3DSparkModel"])
     spec = SimpleNamespace(draft_model_config=SimpleNamespace(hf_config=config, model="/test/gqa"))
     monkeypatch.setattr(
-        SpeculatorsConfig, "get_config_dict", lambda model, *, revision=None: ({"architectures": ["Glm5DSparkForCausalLM"]}, {})
+        SpeculatorsConfig,
+        "get_config_dict",
+        lambda model, *, revision=None: ({"architectures": ["Glm5DSparkForCausalLM"]}, {}),
     )
     with pytest.raises(ValueError, match="cannot use GQA"):
         patch_speculative_config._normalize_glm_mla_dspark(spec)
