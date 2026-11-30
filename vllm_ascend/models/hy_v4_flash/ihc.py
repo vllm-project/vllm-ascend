@@ -438,9 +438,9 @@ class FlashHCPreLayer(HYV4HCPreLayer):
             token_ids = get_forward_context().additional_kwargs["hy4_first_ihc_token_ids"]
             gates = getattr(self, self.broadcast_gate_buffers[x.shape[0]])
             return first_ihc_pre(x, token_ids, gates)
+        # MHC pre normalizes and mixes each token independently on its owning rank.
         if (
             self.cann_pre_op is not None
-            and not self.sequence_parallel_input
             and self.magnitude == 2.0
             and x.device.type == "npu"
             and x.dtype == torch.bfloat16
