@@ -27,9 +27,7 @@ What is guarded here (everything reachable from CPU UT):
 * the Mamba-aligned waiting path can schedule a request through the real
   upstream helper without an argument mismatch;
 * the 2 balance deltas (disabled-path early return and waiting-loop freeze
-  gate) remain present at the expected AST positions in ``schedule()``
-  (intent lock; full line-by-line parity with upstream ``Scheduler.schedule()``
-  is enforced by ``tests/ut/core/test_scheduler_upstream_parity.py``).
+  gate) remain present at the expected AST positions in ``schedule()``.
 
 What is NOT guarded here (structurally unreachable without a real engine):
 
