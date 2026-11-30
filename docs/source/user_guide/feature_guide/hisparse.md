@@ -126,38 +126,19 @@ for the metrics to check after startup.
 Mooncake support is deferred pending a fix for
 [PUT timeout data corruption](https://github.com/kvcache-ai/Mooncake/issues/4491).
 
-With PCP=1, HiSparse uses the existing `hisparse-ascendstore-v1` namespace.
-With PCP > 1, `hisparse-ascendstore-pcp-v1` isolates pages by TP size, PCP size
-and physical KV partition layout. The keys include the
-target and draft checkpoint identities, resolved revisions, dummy-weight mode,
-filename patterns for `sharded_state` and `runai_streamer_sharded`, effective
-model configurations (including RoPE settings), and page layout. If the Hub revision
-resolver is unavailable, pin the checkpoint commit when sharing a persistent
-pool. Use a versioned directory when replacing local weights in a persistent
-pool. Files overwritten in place keep the same model path.
+If the Hub revision resolver is unavailable, pin the checkpoint commit when sharing
+a persistent pool. Use a versioned directory when replacing local weights.
 
 #### Request-sharded decode with AscendStore
 
-Use the AscendStore configuration above, set `--prefill-context-parallel-size`
-greater than 1, and add `--scheduler-reserve-full-isl`.
+Use the AscendStore configuration above and set `--prefill-context-parallel-size`
+greater than 1. Keep `--scheduler-reserve-full-isl` enabled (the default).
 
-- **Supported setup** — Sparse MLA/SFA on one node with colocated Prefill and
-  Decode. Keep DCP=1, PP=1, and KVPP disabled. Use eager mode,
-  `FULL_DECODE_ONLY`, or `FULL_AND_PIECEWISE`. Cacheable groups must be
-  HiSparse Source or Indexer groups.
-- **Memory budget** — Each worker needs a private Host Source pool and NPU
-  Indexer capacity for the full history. Budget `host_pool_gib` per worker
-  and account for MemCache DRAM, Resident pages, and Hot slots separately.
-  Each Host pool needs at least `ceil(max_model_len / host_block_size) + 2` pages.
-- **External loads** — A prefix is ready when all TP × PCP workers finish.
-  MemCache GET has no per-request timeout. Use an SDK whose `host_tcp` GET
-  stops writing before returning on success or error.
-
-Set `save_decode_cache=true` to save committed decode pages in addition to
-complete prompt pages.
-
-Device validation covered GLM-5.3 W4A4C8 with native FP8 E4M3FN KV on A5,
-at TP4 × PCP2 with one DP group, `FULL_DECODE_ONLY`, and MTP=3.
+- Run Prefill and Decode on the same node with DCP=1, PP=1, and KVPP disabled.
+  Use eager mode, `FULL_DECODE_ONLY`, or `FULL_AND_PIECEWISE`.
+- Budget `host_pool_gib` per worker.
+- Existing external cache entries remain usable with PCP=1. Warm the external
+  cache when enabling PCP or changing the TP or PCP size of a PCP deployment.
 
 ### Verifying the Feature
 
