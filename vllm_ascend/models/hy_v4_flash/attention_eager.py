@@ -56,14 +56,15 @@ class EagerAttentionMixin:
         index_query = index_weight = None
         all_prefill = uses_indexpool and self.use_cann_prefill and bool(meta.prefill_reqs and all(meta.prefill_reqs))
         if uses_indexpool:
-            # Whole indexer chunks can store the FP8 bins in the dtype consumed by LI.
+            # The E4M3 bins with power-of-two scaling are exactly representable
+            # in BF16. Store them in the LI dtype and restore FP32 for fallback.
             can_store_bf16 = (
                 all_prefill
                 and self.fuse_c8_qk
                 and query.dtype == torch.bfloat16
                 and cache.dtype == torch.uint8
-                and all(
-                    (stop - start) % QUERY_CHUNK == 0
+                and any(
+                    stop - start >= QUERY_CHUNK
                     and seq_len - (stop - start) >= (self.indexer.budget + 1) * self.indexer.ratio
                     for seq_len, start, stop in zip(meta.seq_lens, meta.query_start_loc, meta.query_start_loc[1:])
                     if stop > start
@@ -398,6 +399,7 @@ class EagerAttentionMixin:
                                 from .prefill_ops.indexer import select_partial_prefill_pool
 
                                 select_candidates = select_partial_prefill_pool
+                            if use_cann_sparse or can_store_bf16:
                                 q_index = q_index.float()
                             selected = select_candidates(
                                 q_index,
