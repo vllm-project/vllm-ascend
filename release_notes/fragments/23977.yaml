@@ -1,0 +1,4 @@
+pr: 23977
+entries:
+  - category: bugfix
+    text: Fixed DeepSeek Eagle speculative decoding compatibility with pipeline parallel deployments when the installed vLLM provides native auxiliary hidden-state relay support.
