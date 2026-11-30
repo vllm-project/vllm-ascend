@@ -22,6 +22,6 @@ extern "C" const char* __wrap_aclrtGetSocName() {
     return soc_name;
 }
 
-extern "C" bool direct_kernel_soc_query_failed() noexcept {
+extern "C" __attribute__((visibility("default"))) bool direct_kernel_soc_query_failed() noexcept {
     return soc_query_failed.load(std::memory_order_relaxed);
 }
