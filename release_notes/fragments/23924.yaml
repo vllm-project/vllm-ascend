@@ -1,0 +1,13 @@
+pr: 23924
+entries:
+  - category: feature
+    text: >-
+      The layerwise Mooncake PD example proxy supports multiple processes with
+      --workers. For N workers above one, make callback ports from --port + 1
+      through --port + N reachable from decode instances.
+  - category: performance
+    text: >-
+      The layerwise proxy spends less CPU time registering and forwarding long
+      tokenized prompts. In a CPU HTTP test with 128K-token prompts and 16
+      concurrent requests, single-worker throughput rose from 4.66 to 16.75
+      requests per second with mock prefill and decode backends.
