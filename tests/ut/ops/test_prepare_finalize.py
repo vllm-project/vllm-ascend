@@ -173,6 +173,7 @@ class TestPrepareAndFinalize(unittest.TestCase):
             "in_profile_run": False,
         }
         context.is_padding = is_padding
+        context.use_mega_moe = False
         patches = (
             patch("vllm_ascend.ascend_forward_context.get_forward_context", return_value=context),
             patch("vllm_ascend.ops.fused_moe.prepare_finalize.get_forward_context", return_value=context),
