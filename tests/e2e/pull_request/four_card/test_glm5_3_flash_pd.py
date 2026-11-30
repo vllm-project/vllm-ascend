@@ -6,6 +6,7 @@ This is functional coverage, not checkpoint accuracy or MTP acceptance quality.
 
 import json
 import os
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -28,11 +29,20 @@ def serving_env():
     # launcher's NIC binding. HTTP clients can still use loopback.
     host_ip = os.environ.get("VLLM_HOST_IP") or os.environ.get("HCCL_IF_IP") or get_ip()
     interface = get_net_interface(host_ip)
+    # HIXL uses the CANN GE logging module. Preserve other module settings.
+    log_levels = [
+        item
+        for item in os.environ.get("ASCEND_MODULE_LOG_LEVEL", "").split(":")
+        if item and item.partition("=")[0] != "GE"
+    ]
     env = {
         "LD_LIBRARY_PATH": f"/usr/local/lib:{os.environ.get('LD_LIBRARY_PATH', '')}",
         "VLLM_USE_V2_MODEL_RUNNER": "1",
         "VLLM_SERVER_DEV_MODE": "1",
         "VLLM_LOGGING_LEVEL": "INFO",
+        "ASCEND_MODULE_LOG_LEVEL": ":".join([*log_levels, "GE=0"]),
+        # Keep full debug plogs on disk, outside the Actions console log limit.
+        "ASCEND_SLOG_PRINT_TO_STDOUT": "0",
         "TEST_MF_TRANSPORT_FULL_MESH": "1",
         "HCCL_OP_EXPANSION_MODE": "AIV",
         "HCCL_BUFFSIZE": "400",
@@ -52,6 +62,8 @@ def serving_env():
         "MC_ASCEND_GLOBAL_RESOURCE_CONFIG",
         "HCCL_INTRA_ROCE_ENABLE",
         "TEST_MF_TRANSPORT_FULL_MESH",
+        "ASCEND_MODULE_LOG_LEVEL",
+        "ASCEND_SLOG_PRINT_TO_STDOUT",
     )
     print(
         "Flash PD communication setup:",
@@ -63,6 +75,26 @@ def serving_env():
         flush=True,
     )
     return env
+
+
+@pytest.fixture
+def hixl_log_envs(tmp_path, eager):
+    # The existing selected-tests artifact step collects this prefix, even
+    # after a test failure. A fresh directory isolates each parametrized case.
+    runner_temp = os.environ.get("RUNNER_TEMP")
+    mode = "eager" if eager else "graph-prefix"
+    log_root = (
+        Path(tempfile.mkdtemp(prefix=f"selected-tests-glm53flash-hixl-{mode}-", dir=runner_temp))
+        if runner_temp
+        else tmp_path
+    )
+    environments = []
+    for role in ("prefill", "decode"):
+        path = log_root / role
+        path.mkdir(parents=True, exist_ok=True)
+        environments.append({"ASCEND_PROCESS_LOG_PATH": str(path)})
+    print("Flash PD HIXL log directories:", environments, flush=True)
+    return environments
 
 
 class FlashPDServer(RemotePDServer):
@@ -201,7 +233,7 @@ def rpc(url, method, *args):
     graph_mode="eager,full_decode_only",
 )
 @wait_until_npu_memory_free()
-def test_glm53flash_pcp2_dp2(eager, prefix_caching):
+def test_glm53flash_pcp2_dp2(eager, prefix_caching, hixl_log_envs):
     check_checkpoint(MODEL_PATH)
     p_port, d_port = get_open_port(), get_open_port()
     p_url, d_url = f"http://127.0.0.1:{p_port}", f"http://127.0.0.1:{d_port}"
@@ -212,6 +244,7 @@ def test_glm53flash_pcp2_dp2(eager, prefix_caching):
     with FlashPDServer(
         servers,
         env_dict=serving_env(),
+        env_dicts=hixl_log_envs,
         max_wait_seconds=900,
     ):
         for url, expected in ((p_url, (1, 2, 1, 2)), (d_url, (1, 1, 2, 2))):
