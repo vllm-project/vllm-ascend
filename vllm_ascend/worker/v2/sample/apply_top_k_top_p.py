@@ -1,5 +1,7 @@
 import torch
+import torch_npu
 
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.utils import vllm_version_is
 
 
@@ -47,21 +49,26 @@ def _apply_top_k_top_p_pytorch(
 # As a result, its workspace is not reserved during warmup, which may lead to an OOM
 # when the op is executed later.
 # TODO: Fix the workspace reservation issue in the future.
+def _apply_top_k_top_p(logits: torch.Tensor, k: torch.Tensor | None, p: torch.Tensor | None) -> torch.Tensor:
+    if k is None and p is None:
+        return logits
+    if get_current_hardware_profile().supports(HardwareCapability.NPU_TOP_K_TOP_P):
+        return torch_npu.npu_top_k_top_p(logits, k=k, p=p)
+    return _apply_top_k_top_p_pytorch(logits, k, p)
+
+
 if vllm_version_is("0.32.0"):
 
     def apply_top_k_top_p_npu(logits: torch.Tensor, k: torch.Tensor | None, p: torch.Tensor | None) -> torch.Tensor:
-        # use pytorch ops
-        return _apply_top_k_top_p_pytorch(logits, k, p)
+        return _apply_top_k_top_p(logits, k, p)
 
 else:
     # vLLM main added `has_topp_only_rows` to select the split top-p Triton
-    # pipeline. This override delegates to the PyTorch reference, which handles
-    # top-p-only rows either way, so the value is accepted but unused.
+    # pipeline. The Ascend paths already handle top-p-only rows.
     def apply_top_k_top_p_npu(  # type: ignore[misc]
         logits: torch.Tensor,
         k: torch.Tensor | None,
         p: torch.Tensor | None,
         has_topp_only_rows: bool = True,
     ) -> torch.Tensor:
-        # use pytorch ops
-        return _apply_top_k_top_p_pytorch(logits, k, p)
+        return _apply_top_k_top_p(logits, k, p)
