@@ -13,6 +13,7 @@ Run with:
 """
 
 import os
+from importlib.util import find_spec
 from unittest.mock import patch
 
 import pytest
@@ -22,6 +23,7 @@ from vllm.v1.metrics.reader import Counter, Metric
 
 from tests.e2e.conftest import VllmRunner, wait_until_npu_memory_free
 from tests.e2e.pull_request.utils import SPEC_DECODE_PROMPTS, assert_valid_generation_outputs
+from vllm_ascend.device.hardware_profile import FlashAttentionNpu3Model, get_current_hardware_profile
 
 QWEN36_MOE_MODEL = "Qwen/Qwen3.6-35B-A3B"
 QWEN36_DENSE_MODEL = "Qwen/Qwen3.6-27B"
@@ -175,3 +177,45 @@ def test_qwen3_6_mtp_acceptance_tp2(
             f"num_drafts={num_drafts}\n"
             f"num_accepted_tokens={num_accepted_tokens}"
         )
+
+
+@pytest.mark.e2e_model(QWEN36_DENSE_MODEL)
+@pytest.mark.e2e_coverage(
+    arch="dense",
+    feature="mtp,aclgraph",
+    parallel="TP",
+    deploy="pd_mix",
+    hardware="A3",
+    quantization="BF16",
+    graph_mode="full_decode_only",
+)
+@patch.dict(os.environ, {"VLLM_WORKER_MULTIPROC_METHOD": "spawn"})
+@wait_until_npu_memory_free()
+def test_qwen3_6_fa3_single_token_mtp_tp2() -> None:
+    profile = get_current_hardware_profile()
+    if FlashAttentionNpu3Model.QWEN not in profile.flash_attn_npu_3_models or find_spec("flash_attn_npu_3") is None:
+        pytest.skip("Qwen device-side FA3 requires an enabled hardware profile and flash-attn-npu")
+
+    prompts = SPEC_DECODE_PROMPTS[:3]
+    with VllmRunner(
+        QWEN36_DENSE_MODEL,
+        dtype="bfloat16",
+        tensor_parallel_size=2,
+        distributed_executor_backend="mp",
+        max_model_len=2048,
+        max_num_seqs=4,
+        disable_log_stats=False,
+        enable_prefix_caching=False,
+        async_scheduling=True,
+        generation_config="vllm",
+        speculative_config={"method": "mtp", "num_speculative_tokens": 1},
+        compilation_config=CompilationConfig(cudagraph_mode="FULL_DECODE_ONLY", cudagraph_capture_sizes=[2, 4, 8]),
+    ) as runner:
+        model = runner.model
+        vocab_size = model.llm_engine.model_config.get_vocab_size()
+        _, accepted_before = _read_mtp_counters(model.get_metrics())
+        outputs = model.generate(prompts, SamplingParams(temperature=0.0, max_tokens=32, ignore_eos=True))
+        _, accepted_after = _read_mtp_counters(model.get_metrics())
+
+    assert_valid_generation_outputs(outputs, len(prompts), vocab_size)
+    assert accepted_after > accepted_before

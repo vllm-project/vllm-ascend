@@ -3,11 +3,13 @@
 """FULL-graph draft updates preserve row alignment after builder padding."""
 
 import sys
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
 import torch
+from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import TargetDependentARSpeculator
 
 from vllm_ascend.attention.attention_c8_mxfp import AscendC8MXFPAttentionBackend
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
@@ -18,6 +20,8 @@ from vllm_ascend.attention.fa_v1 import (
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import AscendDFlashSpeculator
 from vllm_ascend.worker.v2.spec_decode.dspark.speculator import AscendDSparkSpeculator
+from vllm_ascend.worker.v2.spec_decode.mtp.speculator import AscendMTPSpeculator
+from vllm_ascend.worker.v2.spec_decode.target_dependent_ar import speculator as ar_speculator
 
 # These CPU tests inspect the real FA3 backend class, without invoking its
 # optional device kernels. Keep the extension mock scoped to this import so
@@ -26,6 +30,18 @@ with patch.dict(sys.modules, {"flash_attn_npu_3": Mock()}):
     from vllm_ascend.attention.flash_attention_v3 import (
         AscendFlashAttentionBackend as NativeFA3Backend,
     )
+
+
+def test_mtp_recognizes_device_fa3_draft_backend(monkeypatch):
+    speculator = AscendMTPSpeculator.__new__(AscendMTPSpeculator)
+    speculator.attn_groups = [[SimpleNamespace(backend=NativeFA3Backend)]]
+    monkeypatch.setattr(AscendMTPSpeculator, "attn_vllm_config", None)
+    monkeypatch.setattr(ar_speculator, "set_current_vllm_config", lambda _: nullcontext())
+    monkeypatch.setattr(TargetDependentARSpeculator, "set_attn", lambda *args: None)
+
+    speculator.set_attn(None, None, None, None, [])
+
+    assert speculator.attn_architecture == "GQA"
 
 
 def _speculator(kind, query_count):
