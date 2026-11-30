@@ -177,7 +177,9 @@ def test_glm_dsa_reuses_mla_and_indexer_and_preserves_views(monkeypatch, dtype):
     handshake = MooncakeMetadataThread(
         "127.0.0.1", 9000, "d", {0: consumer.transfer_metadata}, 1, 1, 1, 1, False, Event()
     )
-    remote = msgspec.msgpack.decode(handshake.encoded_metadata, type=MooncakeTransferMetadataGroups)
+    remote: MooncakeTransferMetadataGroups = msgspec.msgpack.decode(
+        handshake.encoded_metadata, type=MooncakeTransferMetadataGroups
+    )
     request = push_worker.LayerTransferRequest("request", (1, 2), (2, 4), 0, 2 * main.block_size)
     ready = SimpleNamespace(synchronize=lambda: None)
 
