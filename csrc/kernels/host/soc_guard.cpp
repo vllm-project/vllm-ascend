@@ -9,7 +9,7 @@ namespace {
 std::atomic<bool> soc_query_failed{false};
 }
 
-extern "C" decltype(aclrtGetSocName) __real_aclrtGetSocName;
+extern "C" const char* __real_aclrtGetSocName();
 
 extern "C" const char* __wrap_aclrtGetSocName() {
     const char* soc_name = __real_aclrtGetSocName();
