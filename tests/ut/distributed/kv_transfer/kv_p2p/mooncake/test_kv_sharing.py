@@ -12,16 +12,18 @@ that land in the consumer's caches.
 
 import ctypes
 import threading
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 import torch
+import zmq
 from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
 
 from tests.ut.kv_offload.mooncake_v2.helpers import make_kv_cache_tensor
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker, pull_worker
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import ReqMeta
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_scheduler import MooncakeSchedulerSendingThread
@@ -171,7 +173,10 @@ class CopyingTransferEngine:
         return 0
 
 
-def make_consumer_thread(worker: MooncakeBaseConnectorWorker, engine: object) -> MooncakePullRecvingThread:
+def make_consumer_thread(
+    worker: MooncakeBaseConnectorWorker, engine: object, mode: str = "request"
+) -> MooncakePullRecvingThread:
+    worker.vllm_config.kv_transfer_config.get_from_extra_config = {"pull_transfer_mode": mode}.get
     # The arguments MooncakePullConnectorWorker.register_kv_caches passes.
     return MooncakePullRecvingThread(
         engine=engine,
@@ -196,8 +201,11 @@ def make_consumer_thread(worker: MooncakeBaseConnectorWorker, engine: object) ->
     )
 
 
-def serve_producer_metadata(monkeypatch: pytest.MonkeyPatch, producer: MooncakeBaseConnectorWorker) -> None:
-    """Answer the consumer's metadata request with what the producer publishes."""
+@contextmanager
+def serve_producer_metadata(
+    producer: MooncakeBaseConnectorWorker,
+) -> Iterator[tuple[MooncakeSchedulerSendingThread, int]]:
+    """Serve real metadata and post-read lease checks over the control protocol."""
     sending = MooncakeSchedulerSendingThread(
         host="127.0.0.1",
         port=6000,
@@ -210,11 +218,25 @@ def serve_producer_metadata(monkeypatch: pytest.MonkeyPatch, producer: MooncakeB
         use_kv_pp=False,
         ready_event=threading.Event(),
     )
-    context = MagicMock()
-    context.__enter__.return_value = MagicMock()
-    monkeypatch.setattr(pull_worker, "zmq_ctx", MagicMock(return_value=context))
-    monkeypatch.setattr(pull_worker, "ensure_zmq_send", MagicMock())
-    monkeypatch.setattr(pull_worker, "ensure_zmq_recv", MagicMock(return_value=sending.encoded_metadata))
+    ready = threading.Event()
+    ports = []
+
+    def serve():
+        with zmq.Context() as context, context.socket(zmq.ROUTER) as socket:  # type: ignore[attr-defined]
+            socket.setsockopt(zmq.RCVTIMEO, 50)  # type: ignore[attr-defined]
+            ports.append(socket.bind_to_random_port("tcp://127.0.0.1"))
+            ready.set()
+            sending._run_busy_loop(socket)
+
+    server = threading.Thread(target=serve, daemon=True)
+    server.start()
+    try:
+        assert ready.wait(5)
+        yield sending, ports[0]
+    finally:
+        sending.stop_event.set()
+        server.join(5)
+        assert not server.is_alive()
 
 
 PRODUCER_BLOCKS = [5, 2, 6]
@@ -222,34 +244,50 @@ CONSUMER_BLOCKS = [1, 4, 3]
 
 
 def pull_one_request(
-    monkeypatch: pytest.MonkeyPatch,
     producer: MooncakeBaseConnectorWorker,
     consumer: MooncakeBaseConnectorWorker,
+    mode: str,
+    *,
+    release_during_read: bool = False,
 ) -> CopyingTransferEngine:
-    serve_producer_metadata(monkeypatch, producer)
     engine = CopyingTransferEngine()
-    thread = make_consumer_thread(consumer, engine)
-    request = ReqMeta(
-        local_block_ids=(CONSUMER_BLOCKS,),
-        local_num_prompt_tokens=PROMPT_TOKENS,
-        num_external_tokens=PROMPT_TOKENS,
-        num_computed_tokens=0,
-        remote_block_ids=(PRODUCER_BLOCKS,),
-        remote_host="127.0.0.1",
-        remote_port=6000,
-        remote_engine_id="engine-p",
-        remote_request_id="request-p",
-        remote_num_prompt_tokens=PROMPT_TOKENS,
-        local_full_block_ids=(CONSUMER_BLOCKS,),
-    )
+    thread = make_consumer_thread(consumer, engine, mode)
     try:
-        thread.add_requests("engine-p", {"request-d": request})
-        thread._process_next()
+        with serve_producer_metadata(producer) as (sending, port):
+            nonce = sending.add_delayed_request("request-p")
+            if release_during_read:
+                read = engine.batch_transfer_sync_read
+
+                def read_and_release(*args):
+                    result = read(*args)
+                    # Bytes really landed, but the hold ended before verification.
+                    sending._handle_finished_request("request-p", nonce)
+                    return result
+
+                engine.batch_transfer_sync_read = read_and_release
+            request = ReqMeta(
+                local_block_ids=(CONSUMER_BLOCKS,),
+                local_num_prompt_tokens=PROMPT_TOKENS,
+                num_external_tokens=PROMPT_TOKENS,
+                num_computed_tokens=0,
+                remote_block_ids=(PRODUCER_BLOCKS,),
+                remote_host="127.0.0.1",
+                remote_port=port,
+                remote_engine_id="engine-p",
+                remote_request_id="request-p",
+                remote_lease_nonce=nonce,
+                remote_num_prompt_tokens=PROMPT_TOKENS,
+                local_full_block_ids=(CONSUMER_BLOCKS,),
+            )
+            thread.add_requests("engine-p", {"request-d": request})
+            thread._process_next()
+            thread.executor.shutdown(wait=True)
+            results = thread.get_and_clear_finished_requests()
+            assert results.finished_recving == {"request-d"}
+            assert results.failed_recving == ({"request-d"} if release_during_read else set())
+            assert thread.get_and_clear_finished_requests().finished_recving == set()
     finally:
         thread.executor.shutdown(wait=True)
-    results = thread.get_and_clear_finished_requests()
-    assert results.finished_recving == {"request-d"}
-    assert not results.failed_recving
     return engine
 
 
@@ -259,14 +297,16 @@ def assert_prompt_blocks_equal(local: list[torch.Tensor], remote: list[torch.Ten
             assert torch.equal(local_cache[consumer_block], remote_cache[producer_block]), (name, consumer_block)
 
 
+@pytest.mark.parametrize("mode", ["batch", "request"])
+@pytest.mark.parametrize("release_during_read", [False, True])
 def test_pull_transfers_each_owner_once_and_borrowers_read_it(
-    monkeypatch: pytest.MonkeyPatch, transfer_engine: MagicMock
+    transfer_engine: MagicMock, mode: str, release_during_read: bool
 ) -> None:
     torch.manual_seed(0)
     producer, producer_caches = register_peer("engine-p", PRODUCER_NUM_BLOCKS, SHARING_TARGETS, fill=True)
     consumer, consumer_caches = register_peer("engine-d", CONSUMER_NUM_BLOCKS, SHARING_TARGETS, fill=False)
 
-    engine = pull_one_request(monkeypatch, producer, consumer)
+    engine = pull_one_request(producer, consumer, mode, release_during_read=release_during_read)
 
     expected_bytes = 0
     for name in owners_of(SHARING_TARGETS):
@@ -283,9 +323,8 @@ def test_pull_transfers_each_owner_once_and_borrowers_read_it(
         assert_prompt_blocks_equal(consumer.kv_caches[borrower], producer_caches[owner], borrower)
 
 
-def test_pull_accepts_a_layer_that_only_the_consumer_shares(
-    monkeypatch: pytest.MonkeyPatch, transfer_engine: MagicMock
-) -> None:
+@pytest.mark.parametrize("mode", ["batch", "request"])
+def test_pull_accepts_a_layer_that_only_the_consumer_shares(transfer_engine: MagicMock, mode: str) -> None:
     """The consumer reads its owner's KV; the producer's own copy of the layer is not pulled."""
     torch.manual_seed(0)
     consumer_only = layer_name(5)
@@ -294,7 +333,7 @@ def test_pull_accepts_a_layer_that_only_the_consumer_shares(
     consumer, consumer_caches = register_peer("engine-d", CONSUMER_NUM_BLOCKS, SHARING_TARGETS, fill=False)
     assert consumer_only in producer.xfer_handshake_metadata.layer_names
 
-    engine = pull_one_request(monkeypatch, producer, consumer)
+    engine = pull_one_request(producer, consumer, mode)
 
     block_bytes = consumer_caches[layer_name(0)][0][0].nbytes
     assert engine.num_bytes == len(owners_of(SHARING_TARGETS)) * 2 * len(CONSUMER_BLOCKS) * block_bytes
@@ -302,20 +341,20 @@ def test_pull_accepts_a_layer_that_only_the_consumer_shares(
     assert_prompt_blocks_equal(consumer.kv_caches[consumer_only], producer_caches[owner], consumer_only)
 
 
-def test_pull_rejects_a_layer_that_only_the_producer_shares(
-    monkeypatch: pytest.MonkeyPatch, transfer_engine: MagicMock
-) -> None:
+def test_pull_rejects_a_layer_that_only_the_producer_shares(transfer_engine: MagicMock) -> None:
     """The consumer owns a cache for the layer, but the producer publishes no KV for it."""
     producer_only = layer_name(5)
     consumer_targets = {name: target for name, target in SHARING_TARGETS.items() if name != producer_only}
     producer, _ = register_peer("engine-p", PRODUCER_NUM_BLOCKS, SHARING_TARGETS, fill=True)
     consumer, _ = register_peer("engine-d", CONSUMER_NUM_BLOCKS, consumer_targets, fill=False)
-    serve_producer_metadata(monkeypatch, producer)
     thread = make_consumer_thread(consumer, CopyingTransferEngine())
 
     try:
-        with pytest.raises(ValueError, match="missing layers required by this worker") as error:
-            thread._get_remote_metadata("engine-p", "127.0.0.1", 6000)
+        with (
+            serve_producer_metadata(producer) as (_, port),
+            pytest.raises(ValueError, match="missing layers required by this worker") as error,
+        ):
+            thread._get_remote_metadata("engine-p", "127.0.0.1", port)
     finally:
         thread.executor.shutdown(wait=True)
     assert producer_only in str(error.value)

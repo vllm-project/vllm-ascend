@@ -1504,12 +1504,14 @@ def test_validate_remote_metadata_rejects_invalid_topology(
 
 @pytest.mark.parametrize("can_report", [True, False])
 @pytest.mark.parametrize("batch_error", [False, True])
+@pytest.mark.parametrize("lease_valid", [True, False])
 @pytest.mark.parametrize("mode", ["batch", "request"])
 def test_worker_run_marks_only_failed_requests_and_finishes_the_batch(
     mode: str,
     monkeypatch: pytest.MonkeyPatch,
     can_report: bool,
     batch_error: bool,
+    lease_valid: bool,
 ) -> None:
     thread = make_thread(
         pull_transfer_mode=mode, device=0, ready_event=threading.Event(), can_report_invalid_block_ids=can_report
@@ -1537,6 +1539,7 @@ def test_worker_run_marks_only_failed_requests_and_finishes_the_batch(
         return futures, None
 
     thread._submit_transfer_group = MagicMock(side_effect=submit_group)
+    thread._verify_remote_leases = MagicMock(return_value=set() if lease_valid else {"request-a"})
     set_device = MagicMock()
     monkeypatch.setattr(torch.npu, "set_device", set_device)
 
@@ -1545,8 +1548,14 @@ def test_worker_run_marks_only_failed_requests_and_finishes_the_batch(
 
     set_device.assert_called_once_with(0)
     assert thread.ready_event.is_set()
-    expected_failed = set(requests) if batch_error else {"request-b"}
-    assert thread.invalid_block_ids == (({10, 20} if batch_error else {20}) if can_report else set())
+    if batch_error:
+        thread._verify_remote_leases.assert_not_called()
+    else:
+        # A failed READ must never enter the post-read lease verification group.
+        thread._verify_remote_leases.assert_called_once_with("10.0.0.1", 6000, {"request-a": requests["request-a"]})
+    expected_failed = set(requests) if batch_error or not lease_valid else {"request-b"}
+    expected_invalid = {block for request_id in expected_failed for block in requests[request_id].local_block_ids[0]}
+    assert thread.invalid_block_ids == (expected_invalid if can_report else set())
     assert thread.get_and_clear_finished_requests() == KVConnectorTransferResults(
         finished_recving=set(requests), failed_recving=expected_failed
     )
