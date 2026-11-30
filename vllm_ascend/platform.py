@@ -1863,7 +1863,30 @@ def _uses_kimi_fp8_mooncake(vllm_config: VllmConfig) -> bool:
     )
 
 
+def _apply_legacy_dcp_kv_interleave(vllm_config: VllmConfig) -> None:
+    # TODO: Remove this helper when upstream removes --dcp-kv-cache-interleave-size.
+    parallel_config = vllm_config.parallel_config
+    kv_transfer_config = vllm_config.kv_transfer_config
+    if (
+        parallel_config.decode_context_parallel_size <= 1
+        or kv_transfer_config is None
+        or not kv_transfer_config.is_kv_transfer_instance
+    ):
+        return
+
+    # Match EngineCore's precedence for an explicitly set legacy value.
+    legacy_interleave = parallel_config.dcp_kv_cache_interleave_size
+    if legacy_interleave > 1 and legacy_interleave != parallel_config.cp_kv_cache_interleave_size:
+        parallel_config.cp_kv_cache_interleave_size = legacy_interleave
+        logger.warning_once(
+            "cp_kv_cache_interleave_size is overridden by dcp_kv_cache"
+            "_interleave_size. And dcp-kv-cache-interleave-size will be "
+            "deprecated when PCP is fully supported."
+        )
+
+
 def validate_dcp_kv_interleave(vllm_config: VllmConfig, block_size: int) -> None:
+    _apply_legacy_dcp_kv_interleave(vllm_config)
     parallel_config = vllm_config.parallel_config
     kv_transfer_config = vllm_config.kv_transfer_config
 

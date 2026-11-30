@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
-from vllm.config import CompilationConfig, VllmConfig, set_current_vllm_config
+from vllm.config import CacheConfig, CompilationConfig, KVTransferConfig, VllmConfig, set_current_vllm_config
 from vllm.config.attention import AttentionConfig, HiSparseConfig
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.platforms import PlatformEnum
@@ -42,13 +42,55 @@ from vllm_ascend.utils import (
 )
 
 
+@pytest.mark.parametrize(
+    "connector,dcp_size,allow_auto_resolve,interleave,legacy_interleave,initial_interleave,expected_interleave",
+    [
+        ("AscendStoreConnector", 1, True, 1, 384, 1, 1),
+        ("AscendStoreConnector", 8, True, 1, 128, 128, None),
+        ("AscendStoreConnector", 8, True, 1, 384, 384, 384),
+        ("AscendStoreConnector", 8, False, 384, 128, 128, None),
+    ],
+)
+def test_dcp_kv_transfer_interleave_defaults(
+    connector, dcp_size, allow_auto_resolve, interleave, legacy_interleave, initial_interleave, expected_interleave
+):
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(),
+        cache_config=CacheConfig(block_size=384),
+        parallel_config=SimpleNamespace(
+            decode_context_parallel_size=dcp_size,
+            cp_kv_cache_interleave_size=interleave,
+            dcp_kv_cache_interleave_size=legacy_interleave,
+            _allow_auto_resolve_cp_interleave_size=allow_auto_resolve,
+        ),
+        kv_transfer_config=KVTransferConfig(kv_connector=connector, kv_role="kv_consumer"),
+    )
+    with patch("vllm_ascend.platform.model_uses_sfa_sparse", return_value=True):
+        if expected_interleave is None:
+            with pytest.raises(
+                AssertionError, match=rf"cp_kv_cache_interleave_size\({initial_interleave}\) and block_size"
+            ):
+                _validate_initial_dcp_kv_interleave(config)
+        else:
+            _validate_initial_dcp_kv_interleave(config)
+            assert config.parallel_config.cp_kv_cache_interleave_size == initial_interleave
+            groups = [SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=384))]
+            VllmConfig.adjust_dcp_kv_cache_interleave_size(config, groups)
+            VllmConfig.validate_block_size(config)
+            assert config.parallel_config.cp_kv_cache_interleave_size == expected_interleave
+
+
 @pytest.mark.parametrize("block_size,interleave", [(768, 128), (768, 384), (768, 768), (1536, 768), (1536, 1536)])
 def test_kimi_hybrid_pd_keeps_kernel_interleave_after_manager_block_growth(block_size, interleave):
     config = SimpleNamespace(
         model_config=SimpleNamespace(architecture="KimiK31ForConditionalGeneration"),
         cache_config=SimpleNamespace(block_size=block_size, cache_dtype="fp8"),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=8, cp_kv_cache_interleave_size=interleave),
-        kv_transfer_config=SimpleNamespace(kv_connector="MooncakeConnectorV2"),
+        parallel_config=SimpleNamespace(
+            decode_context_parallel_size=8,
+            cp_kv_cache_interleave_size=interleave,
+            dcp_kv_cache_interleave_size=1,
+        ),
+        kv_transfer_config=KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role="kv_consumer"),
     )
     with patch("vllm_ascend.platform.model_uses_sfa_sparse", return_value=True):
         _validate_initial_dcp_kv_interleave(config)
@@ -60,8 +102,12 @@ def test_kimi_hybrid_pd_rejects_sub_kernel_interleave(connector, interleave):
     config = SimpleNamespace(
         model_config=SimpleNamespace(architecture="KimiK31ForConditionalGeneration"),
         cache_config=SimpleNamespace(block_size=768, cache_dtype="fp8"),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=2, cp_kv_cache_interleave_size=interleave),
-        kv_transfer_config=SimpleNamespace(kv_connector=connector),
+        parallel_config=SimpleNamespace(
+            decode_context_parallel_size=2,
+            cp_kv_cache_interleave_size=interleave,
+            dcp_kv_cache_interleave_size=1,
+        ),
+        kv_transfer_config=KVTransferConfig(kv_connector=connector, kv_role="kv_consumer"),
     )
     with (
         patch("vllm_ascend.platform.model_uses_sfa_sparse", return_value=True),
