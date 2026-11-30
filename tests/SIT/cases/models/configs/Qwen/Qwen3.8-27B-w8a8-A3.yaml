@@ -24,6 +24,7 @@ test_cases:
       - "--max-model-len"
       - "133120"
       - "--enable-prefix-caching"
+      - "--enable-prompt-tokens-details"
       - "--max-num-batched-tokens"
       - "16384"
       - "--max-num-seqs"
@@ -50,6 +51,13 @@ test_cases:
       - '{"enable_cpu_binding":true}'
       - "--api-server-count"
       - "4"
+    test_content:
+      - "completion"
+      - "prefix_cache"
+    prefix_cache_args:
+      # Exceed max-num-batched-tokens to exercise chunked prefill with MTP.
+      prefix_tokens: 32768
+      spec_tokens: 3
     benchmarks:
       perf:
         case_type: performance
