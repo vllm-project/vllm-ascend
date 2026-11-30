@@ -2093,8 +2093,6 @@ Select the tab for the target hardware.
     Prefill DP16/PCP1/TP1 with EPLB, Decode DP16/TP1 with a 432-token budget and
     72 sequences, and `weight_nz_mode: 2` on both roles. Both containers must
     include `fastokens>=0.3.5`.
-    Use the same non-layerwise P-to-D KV transfer as Section 5.2 by setting
-    `use_layerwise: false` in the `MooncakeConnectorV2` child on both nodes.
     The `AscendStoreConnector` child handles pool access. Check connector port allocations
     as described in the [KV transfer configuration guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#kv-transfer-config-common-parameters).
 
