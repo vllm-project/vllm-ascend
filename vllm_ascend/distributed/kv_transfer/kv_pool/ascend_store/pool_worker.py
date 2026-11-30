@@ -103,6 +103,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metrics import (
     AscendStoreKVConnectorStats,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_quant import q8_keys
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_quant_bridge import init_from_pool_worker, try_bridge
 from vllm_ascend.distributed.utils import (
     get_decode_context_model_parallel_rank,
     get_decode_context_model_parallel_world_size,
@@ -1299,8 +1300,6 @@ class KVPoolWorker:
 
         self._align_kv_ptrs(registered_regions)
         try:
-            from .pool_quant_bridge import init_from_pool_worker
-
             logger.info(
                 "pool_quant[worker]: cfg use_layerwise=%s block_key=%s gva=%s kv_role=%s "
                 "backend=%s load_async=%s block_size=%s num_blocks=%s tensors=%d",
@@ -1408,8 +1407,6 @@ class KVPoolWorker:
 
     def _pool_quant(self):
         try:
-            from .pool_quant_bridge import try_bridge
-
             return try_bridge(self.m_store)
         except Exception:
             logger.exception("pool_quant bridge init failed")

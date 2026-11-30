@@ -15,7 +15,12 @@ import pytest
 import torch
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import pool_quant_bridge as bridge_mod
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_quant import PoolQuant, q8_key, q8_keys
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_quant import (
+    PoolQuant,
+    q8_key,
+    q8_keys,
+    set_pool_quant_active,
+)
 
 
 class _FakeNpu:
@@ -228,14 +233,15 @@ def test_disabled_state_is_native(init_state):
 
 def test_prefix_gating(monkeypatch):
     monkeypatch.setenv("VLLM_ASCEND_KV_POOL_QUANT", "1")
+    set_pool_quant_active(True)
     assert q8_key("abc") == "q8:abc"
     assert q8_key("q8:abc") == "q8:abc"  # idempotent
     assert q8_keys(["abc"]) == ["q8:abc"]
-    monkeypatch.delenv("VLLM_ASCEND_KV_POOL_QUANT")
-    assert q8_keys(["abc"]) == ["abc"]
+    set_pool_quant_active(False)
+    assert q8_keys(["abc"]) == ["abc"]  # inactive -> raw keys even with env on
     with pytest.raises(ValueError):
         monkeypatch.setenv("VLLM_ASCEND_KV_POOL_QUANT", "2")
-        q8_keys(["abc"])
+        bridge_mod.pool_quant_enabled()  # strict binary env fails fast
 
 
 def test_exists_namespace_and_q8_keys_helper(init_state, monkeypatch):
@@ -253,15 +259,15 @@ def test_exists_namespace_and_q8_keys_helper(init_state, monkeypatch):
     assert store.exists(q8_keys(["blk0"])) == [1]
     assert store.exists(["blk0"]) == [0]  # raw key invisible under quant
     assert q8_keys(["a", "b"]) == ["q8:a", "q8:b"]
-    monkeypatch.delenv("VLLM_ASCEND_KV_POOL_QUANT", raising=False)
-    assert q8_keys(["a", "b"]) == ["a", "b"]  # gate off -> raw namespace
+    set_pool_quant_active(False)
+    assert q8_keys(["a", "b"]) == ["a", "b"]  # inactive -> raw namespace
 
 
 def test_init_gate_unsupported_modes(monkeypatch):
     """load_async/layerwise/tp_mismatch drive raw-key native paths: quant
     must refuse to enable instead of silently missing on every lookup.
-    The enable check comes first, so unsupported modes with quantization
-    off take the silent skip (no spurious warning)."""
+    The refusal also deactivates q8_keys so exists lookups stay raw-key
+    (matching the raw-key writes)."""
     monkeypatch.setattr(bridge_mod, "PoolQuant", lambda nbytes: PoolQuant(nbytes, device="cpu"))
     tensors = [torch.zeros(16, 512, dtype=torch.bfloat16)]
     monkeypatch.delenv("VLLM_ASCEND_KV_POOL_QUANT", raising=False)
@@ -269,6 +275,25 @@ def test_init_gate_unsupported_modes(monkeypatch):
     monkeypatch.setenv("VLLM_ASCEND_KV_POOL_QUANT", "1")
     for kwargs in ({"load_async": True}, {"layerwise": True}, {"tp_mismatch": True}):
         assert bridge_mod.init_from_pool_worker(tensors, 8, **kwargs) is False
+        assert q8_keys(["k"]) == ["k"]  # gate refusal -> raw-key lookups (N1/R5)
         assert bridge_mod.try_bridge(FakeStore()) is None
     assert bridge_mod.init_from_pool_worker(tensors, 8) is True
+    assert q8_keys(["k"]) == ["q8:k"]
     assert bridge_mod.try_bridge(FakeStore()) is not None
+
+
+def test_init_rejects_non_bf16_caches(monkeypatch):
+    """Fail closed: quantization assumes bf16 engine caches."""
+    monkeypatch.setenv("VLLM_ASCEND_KV_POOL_QUANT", "1")
+    monkeypatch.setattr(bridge_mod, "PoolQuant", lambda nbytes: PoolQuant(nbytes, device="cpu"))
+    tensors = [torch.zeros(16, 512, dtype=torch.float16)]
+    assert bridge_mod.init_from_pool_worker(tensors, 8) is False
+    assert q8_keys(["k"]) == ["k"]
+
+
+def test_ring_reset():
+    q = PoolQuant(1024, device="cpu")
+    q._alloc(600)
+    q._alloc(600)  # wrapped
+    q.reset()
+    assert q._alloc(300) == q._base

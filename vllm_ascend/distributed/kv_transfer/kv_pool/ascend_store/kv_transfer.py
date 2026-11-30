@@ -29,6 +29,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.session_tr
     LayerwiseSessionTracker,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_quant import q8_keys
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_quant_bridge import try_bridge
 
 # isort: off
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
@@ -809,8 +810,6 @@ class KVTransferThread(threading.Thread):
 
     def _pool_quant(self):
         try:
-            from .pool_quant_bridge import try_bridge
-
             return try_bridge(self.m_store)
         except Exception:
             logger.exception("pool_quant bridge init failed")

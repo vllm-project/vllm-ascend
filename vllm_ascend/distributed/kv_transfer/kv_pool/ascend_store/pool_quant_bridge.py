@@ -41,7 +41,7 @@ from vllm.logger import logger
 
 from vllm_ascend import envs
 
-from .pool_quant import PoolQuant, q8_key
+from .pool_quant import PoolQuant, q8_key, set_pool_quant_active
 
 STAGING_BYTES = 256 * 1024 * 1024
 MAX_CHUNK_WIRE_BYTES = 112 * 1024 * 1024
@@ -95,12 +95,14 @@ def init_from_pool_worker(
     global _BRIDGE
     if not pool_quant_enabled():
         logger.debug("pool_quant[init]: SKIP (VLLM_ASCEND_KV_POOL_QUANT not enabled in this process)")
+        set_pool_quant_active(False)
         return False
     if load_async or layerwise or tp_mismatch:
         # Fail-closed: a refusal must not leave a previously-initialized
         # state (or stale bridge) behind in this process.
         _state["ready"] = False
         _BRIDGE = None
+        set_pool_quant_active(False)
         logger.warning(
             "pool_quant[init]: SKIP (VLLM_ASCEND_KV_POOL_QUANT supports only the synchronous "
             "flat path; load_async=%s layerwise=%s tp_mismatch=%s use raw-key native paths)",
@@ -109,12 +111,22 @@ def init_from_pool_worker(
             tp_mismatch,
         )
         return False
+    if any(t.dtype != torch.bfloat16 for t in flat_tensors):
+        # Fail closed: the quantization kernels and the bf16 view reconstruction
+        # assume bf16 engine caches; anything else would corrupt silently.
+        logger.warning(
+            "pool_quant[init]: SKIP (non-bf16 engine cache tensors: %s)",
+            sorted({str(t.dtype) for t in flat_tensors}),
+        )
+        set_pool_quant_active(False)
+        return False
     _state["tensors"] = list(flat_tensors)
     _state["tokens_per_block"] = int(tokens_per_block)
     _state["gen"] += 1
     _state["save_q"] = PoolQuant(STAGING_BYTES // 2)
     _state["load_q"] = PoolQuant(STAGING_BYTES // 2)
     _state["ready"] = True
+    set_pool_quant_active(True)
     _BRIDGE = None
     logger.info(
         "pool_quant[init]: OK tensors=%d tokens_per_block=%d gen=%d",
@@ -139,10 +151,17 @@ def try_bridge(m_store) -> "PoolQuantBridge | None":
         return None
     if _BRIDGE is not None and _BRIDGE.gen == _state["gen"]:
         return _BRIDGE
-    bridge = PoolQuantBridge()
-    bridge.save_q.register(m_store)
-    bridge.load_q.register(m_store)
-    _BRIDGE = bridge
+    try:
+        bridge = PoolQuantBridge()
+        bridge.save_q.register(m_store)
+        bridge.load_q.register(m_store)
+        _BRIDGE = bridge
+        set_pool_quant_active(True)
+    except Exception:
+        # Fail closed: without a bridge the flat paths go native raw-key;
+        # lookups must match (raw keys) instead of querying q8-prefixed keys.
+        set_pool_quant_active(False)
+        raise
     logger.info(
         "pool_quant[bridge]: CREATED staging=2x%dMB sync=%s gen=%d",
         (STAGING_BYTES // 2) >> 20,
@@ -182,8 +201,8 @@ class PoolQuantBridge:
             if i < 0:
                 raise ValueError(f"pool_quant: addr {addr} below first registered cache")
             t = self._tensors[i]
-            if t.element_size() != 2:
-                raise ValueError("pool_quant: cache tensor is not bf16")
+            if t.dtype != torch.bfloat16:
+                raise ValueError(f"pool_quant: cache tensor dtype {t.dtype} is not bf16")
             dkv = int(t.shape[-1])
             if dkv <= 0 or dkv % 16 or size % (2 * dkv):
                 raise ValueError(f"pool_quant: segment size {size} unaligned for dkv {dkv}")
@@ -226,6 +245,7 @@ class PoolQuantBridge:
             total_wire = 0
             total_bf16 = 0
             for chunk in chunks:
+                q.reset()
                 groups: dict = {}
                 group_rows: dict = {}
                 for ci, (_kstr, segs, _a, _s, _w) in enumerate(chunk):
@@ -294,6 +314,7 @@ class PoolQuantBridge:
             chunks = self._chunk_keys(keyed)
             rets = []
             for chunk in chunks:
+                q.reset()
                 groups: dict = {}
                 group_rows: dict = {}
                 for ki, (_kstr, segs, _a, _s, _w) in enumerate(chunk):
