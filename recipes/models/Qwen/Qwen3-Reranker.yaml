@@ -1,0 +1,119 @@
+# yaml-language-server: $schema=https://recipes.vllm.ai/recipe.schema.json
+# Ascend-owned Qwen3-Reranker recipe. Verified on Atlas 800 A3 (LightFight1).
+meta:
+  title: "Qwen3-Reranker (Ascend)"
+  slug: "qwen3-reranker"
+  provider: "Qwen"
+  description: "Qwen3 Reranker (0.6B / 4B / 8B) on Ascend with pooling runner and /v1/rerank. Verified on Atlas 800 A3."
+  date_added: "2026-11-04"
+  date_updated: "2026-11-30"
+  tasks:
+    - embedding
+  performance_headline: "A3 single-NPU /v1/rerank PASS (Beijing ~0.99946)"
+  default_hardware: ascend_910c
+  hardware:
+    ascend_910c: verified
+
+model:
+  model_id: "Qwen/Qwen3-Reranker-0.6B"
+  min_vllm_version: "0.23.0"
+  install:
+    docker:
+      command: "docker pull quay.io/ascend/vllm-ascend:v0.23.0-a3"
+      note: "Official Ascend A3 image used for lab verification."
+    pip: false
+  architecture: dense
+  parameter_count: "0.6B"
+  active_parameters: "0.6B"
+  context_length: 40960
+  base_args:
+    - "--runner"
+    - "pooling"
+    - "--hf-overrides"
+    - '{"architectures":["Qwen3ForSequenceClassification"],"classifier_from_token":["no","yes"],"is_original_qwen3_reranker":true}'
+    - "--served-model-name"
+    - "Qwen/Qwen3-Reranker-0.6B"
+    - "--dtype"
+    - "bfloat16"
+    - "--max-model-len"
+    - "1024"
+    - "--port"
+    - "8000"
+  base_env:
+    ASCEND_RT_VISIBLE_DEVICES: "0"
+    OMP_PROC_BIND: "false"
+    OMP_NUM_THREADS: "1"
+    PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
+
+variants:
+  default:
+    precision: bf16
+    vram_minimum_gb: 2
+    description: "BF16 Qwen3-Reranker-0.6B, single NPU, Atlas 800 A3"
+    supported_hardware: [ascend_910c]
+    hardware_overrides:
+      ascend_910c:
+        docker_image: "quay.io/ascend/vllm-ascend:v0.23.0-a3"
+        docker_serve_command: "vllm serve"
+  reranker_4b:
+    model_id: "Qwen/Qwen3-Reranker-4B"
+    precision: bf16
+    vram_minimum_gb: 10
+    description: "BF16 Qwen3-Reranker-4B"
+    supported_hardware: [ascend_910c]
+    hardware_overrides:
+      ascend_910c:
+        docker_image: "quay.io/ascend/vllm-ascend:v0.23.0-a3"
+        docker_serve_command: "vllm serve"
+  reranker_8b:
+    model_id: "Qwen/Qwen3-Reranker-8B"
+    precision: bf16
+    vram_minimum_gb: 18
+    description: "BF16 Qwen3-Reranker-8B"
+    supported_hardware: [ascend_910c]
+    hardware_overrides:
+      ascend_910c:
+        docker_image: "quay.io/ascend/vllm-ascend:v0.23.0-a3"
+        docker_serve_command: "vllm serve"
+
+compatible_strategies:
+  - single_node_tp
+
+strategy_overrides:
+  single_node_tp:
+    tp: 1
+
+guide: |
+  ## Overview
+
+  Qwen3-Reranker on Ascend Atlas 800 A3 with the pooling runner and
+  `/v1/rerank`. LightFight1 verified `Qwen/Qwen3-Reranker-0.6B` on A3:
+  `/v1/models` and `/v1/rerank` HTTP 200; Beijing score ~0.99946 vs gravity
+  ~4.44e-06.
+
+  ## Launch (A3 single NPU)
+
+  ```bash
+  export ASCEND_RT_VISIBLE_DEVICES=0
+  export OMP_PROC_BIND=false
+  export OMP_NUM_THREADS=1
+  export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+
+  vllm serve Qwen/Qwen3-Reranker-0.6B \
+    --served-model-name Qwen/Qwen3-Reranker-0.6B \
+    --runner pooling \
+    --hf-overrides '{"architectures":["Qwen3ForSequenceClassification"],"classifier_from_token":["no","yes"],"is_original_qwen3_reranker":true}' \
+    --dtype bfloat16 \
+    --max-model-len 1024 \
+    --port 8000
+  ```
+
+  Replace the model id with `Qwen/Qwen3-Reranker-4B` or `Qwen/Qwen3-Reranker-8B` as needed.
+
+  ## Smoke
+
+  ```bash
+  curl http://127.0.0.1:8000/v1/rerank \
+    -H "Content-Type: application/json" \
+    -d '{"model":"Qwen/Qwen3-Reranker-0.6B","query":"What is the capital of China?","documents":["The capital of China is Beijing.","Gravity is a force."]}'
+  ```
