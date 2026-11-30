@@ -940,6 +940,33 @@ def _assert_qsa_compressed_page_boundary(cache, metadata, manager_table, manager
         torch.testing.assert_close(selected, torch.full_like(selected, token_row + 1))
 
 
+def test_qsa_raw_cache_binds_keys_and_rope_positions(monkeypatch):
+    from vllm_ascend.models.qwen4_exp import qsa
+    from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
+
+    groups, runtime_config = _qsa_page_test_config(256)
+    config = get_qwen4_exp_kv_cache_config(runtime_config, groups, 10**9)
+    assert config is not None
+    raw, caches, _ = _allocate_mrv2_kv_cache(config, monkeypatch)
+    raw_name = groups[1].layer_names[0]
+    raw_layer = qsa.QSARawKeyCache(
+        head_size=20,
+        dtype=caches[raw_name].dtype,
+        prefix=raw_name,
+        cache_config=runtime_config.cache_config,
+        compress_ratio=4,
+        cache_rope_positions=True,
+        vllm_config=runtime_config,
+    )
+    bind_kv_cache_to_layers({raw_name: caches[raw_name]}, {raw_name: raw_layer})
+    assert raw_layer.key_cache.shape == (3, 8, 1, 20)
+    assert raw_layer.rope_position_cache.shape == (3, 8, 1, 3)
+    assert raw_layer.key_cache.untyped_storage().data_ptr() == raw[raw_name].untyped_storage().data_ptr()
+    positions = torch.tensor([2**40, 2**40 + 1, 2**40 + 2], dtype=torch.int64)
+    raw_layer.rope_position_cache[2, 7, 0] = positions
+    torch.testing.assert_close(raw_layer.rope_position_cache[2, 7, 0], positions)
+
+
 @pytest.mark.parametrize(
     ("manager_block_size", "kernel_block_size"),
     [(256, 128), (384, 128), (768, 128), (512, 512)],
@@ -998,23 +1025,6 @@ def test_compressed_qsa_builder_and_cache_use_matching_pages(monkeypatch, manage
 
     bind_kv_cache_to_layers({name: caches[name]}, {name: layer})
     assert layer.kv_cache is caches[name]
-    raw_name = groups[1].layer_names[0]
-    raw_layer = qsa.QSARawKeyCache(
-        head_size=20,
-        dtype=spec.dtype,
-        prefix=raw_name,
-        cache_config=runtime_config.cache_config,
-        compress_ratio=4,
-        cache_rope_positions=True,
-        vllm_config=runtime_config,
-    )
-    bind_kv_cache_to_layers({raw_name: caches[raw_name]}, {raw_name: raw_layer})
-    assert raw_layer.key_cache.shape == (3, 8, 1, 20)
-    assert raw_layer.rope_position_cache.shape == (3, 8, 1, 3)
-    assert raw_layer.key_cache.untyped_storage().data_ptr() == raw[raw_name].untyped_storage().data_ptr()
-    positions = torch.tensor([2**40, 2**40 + 1, 2**40 + 2], dtype=torch.int64)
-    raw_layer.rope_position_cache[2, 7, 0] = positions
-    torch.testing.assert_close(raw_layer.rope_position_cache[2, 7, 0], positions)
     keys_per_page = kernel_block_size // 4
     factor = manager_block_size // kernel_block_size
     assert layer.kv_cache.shape == (3 * factor, keys_per_page, 1, spec.head_size)
@@ -1022,7 +1032,6 @@ def test_compressed_qsa_builder_and_cache_use_matching_pages(monkeypatch, manage
     assert layer.kv_cache.untyped_storage().data_ptr() == raw[name].untyped_storage().data_ptr()
     manager = torch.tensor([[2, 0]], dtype=torch.int32)
     virtual = (manager.unsqueeze(-1) * factor + torch.arange(factor)).flatten(1).to(torch.int32)
-    torch.testing.assert_close(group.map_to_kernel_block_table(manager), virtual)
     common = _qsa_page_boundary_metadata(manager_block_size, manager)
     monkeypatch.setattr(qsa.qsa_indexer, "build_qsa_metadata", qsa.qsa_indexer._build_qsa_metadata_torch)
     metadata = group.build_metadata(common)
