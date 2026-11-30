@@ -4,11 +4,12 @@
 import argparse
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+import regex as re
 
 DEVICE_TIMEOUT_SECONDS = 60
 TRANSPORT_TIMEOUT_SECONDS = 120
