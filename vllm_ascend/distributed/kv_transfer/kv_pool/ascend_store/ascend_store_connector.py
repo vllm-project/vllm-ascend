@@ -158,10 +158,10 @@ class AscendStoreKVEvents(KVConnectorKVEvents):
 class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
     @classmethod
     def supports_lookahead_block_hashes(cls, kv_transfer_config: KVTransferConfig) -> bool:
-        # AscendStore's external coordinator retains the trailing EAGLE-block
-        # drop and prompt-token replay boundaries. It does not propagate the
-        # core lookahead length through its store/lookup masks.
-        return False
+        extra_config = kv_transfer_config.kv_connector_extra_config
+        return extra_config.get("backend", "mooncake").lower() == "memcache" and not extra_config.get(
+            "use_layerwise", False
+        )
 
     @classmethod
     def requires_piecewise_for_cudagraph(cls, extra_config: dict[str, Any]) -> bool:
