@@ -16,11 +16,12 @@ _TILE_SIZE = 32
 _MAX_PROGRAMS = 65535
 
 
-@triton.jit(do_not_specialize=["num_reqs"])
+@triton.jit(do_not_specialize=["num_reqs", "output_addr"])
 def _aligned_indices_kernel(
     table_ptrs,
     seq_lens,
     output,
+    output_addr: tl.int64,
     table_stride: tl.int64,
     seq_stride: tl.constexpr,
     num_reqs,
@@ -45,8 +46,10 @@ def _aligned_indices_kernel(
         last_group = tl.minimum(tl.cdiv(program_start + BLOCK, MAX_REQS * STATE_SLOTS), NUM_GROUPS)
         values = tl.full((BLOCK,), 0, tl.int32)
         for group in range(first_group, last_group):
-            # Triton-Ascend requires a scalar table base for each load.
-            table_base = tl.load(table_ptrs + group).to(tl.pointer_type(tl.int32))
+            # Rebase the runtime table address on a real int32* argument. This
+            # avoids tt.int_to_ptr followed by a scalar-pointer splat.
+            table_addr = tl.load(table_ptrs + group)
+            table_base = output + ((table_addr - output_addr) >> 2)
             group_mask = valid & (groups == group)
             group_values = tl.load(
                 table_base + rows.to(tl.int64) * table_stride + first_slot + slots, group_mask, other=0
@@ -87,6 +90,7 @@ def compute_aligned_state_indices(
         table_ptrs,
         seq_lens,
         output,
+        output.data_ptr(),
         table_stride,
         seq_lens.stride(0),
         num_reqs,

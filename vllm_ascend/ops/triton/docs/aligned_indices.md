@@ -35,13 +35,17 @@ Each tile owns complete 32-byte spans, including spans shared by adjacent cache
 groups. It reads one scalar block-table pointer for each group intersecting the
 tile, gathers the selected INT32 values, and writes only live rows. The grid is capped at 65535
 programs. Larger outputs assign multiple tiles to each program. The live batch
-count is a runtime argument marked `do_not_specialize`.
+count and output address are runtime arguments marked `do_not_specialize`.
 
 Upstream's `get_aligned_state_indices_multi_group_kernel` loads a vector of
 table pointers. On A3 with Triton 3.6.0, compiling that kernel for 24 groups,
 8 requests and 4 slots fails in `TritonToUnstructure` during pointer-offset
 analysis. The Ascend kernel keeps the same index formula using scalar table
-pointers.
+pointers. Each runtime table address is rebased as a scalar INT32-element offset
+from the output pointer, avoiding an `int_to_ptr` followed by a scalar-pointer
+`splat`. Both addresses are INT32-aligned, so the byte-address difference is
+exactly divisible by four. This preserves the single launch and the original
+memory accesses without requiring the independent block tables to be contiguous.
 
 ## Tests
 

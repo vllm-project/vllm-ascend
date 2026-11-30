@@ -42,7 +42,7 @@ def test_gather_uses_existing_output(monkeypatch, num_reqs, separate_tables):
     launch.assert_called_once()
     args, _ = launch.call_args
     assert args[0] is table_ptrs and args[1] is seq_lens and args[2] is output
-    assert args[3:] == (64, 2, num_reqs)
+    assert args[3:] == (output.data_ptr(), 64, 2, num_reqs)
 
 
 def test_npu_gather_rejects_non_contiguous_output():
