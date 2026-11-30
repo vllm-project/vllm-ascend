@@ -1059,52 +1059,34 @@ class NPUModelRunner(GPUModelRunner):
         query_start_loc = query_start_loc[: num_reqs_padded + 1]
         self.eplb.set_batch_phase(batch_req_state.has_prefill)
 
-        prefill_progress = batch_req_state.num_computed_prefill_tokens_np
-        prefill_lens = batch_req_state.prefill_len_np
-        hy4_pure_prefill = (
-            self._use_hy4_prefill_fusions
-            and type(self.model_state).__name__ == "FlashModelState"
-            and self.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
-            and batch_desc.cg_mode == CUDAGraphMode.NONE
-            and num_reqs == num_reqs_padded
-            and num_tokens == num_tokens_after_padding
-            and not self.model_state.kvpp_is_dummy_run
-            and not draft_tokens
-            and self.model_state.num_new_sampled_tokens_per_step == 1
-            and np.all(prefill_progress < prefill_lens)
-            and np.all(prefill_progress + num_scheduled_tokens_np <= prefill_lens)
-        )
-        hy4_lookback = None
-        hy4_attention_inputs = None
-        hy4_rope_positions = None
-        hy4_vocab_indices = None
-        padding_mask_prepared = False
-        if hy4_pure_prefill:
-            from vllm_ascend.worker.v2.hy4_prefill_inputs import prepare_hy4_prefill_inputs
+        hy4_inputs = None
+        if self._use_hy4_prefill_fusions:
+            from .hy4_prefill_inputs import try_prepare_hy4_prefill_batch
 
-            lookback_depth = getattr(self.model_state.model, "token_lookback_depth", 0)
-            fuse_cache_mapping = (
-                self.pcp_manager is None
-                and self.dcp_size == 1
-                and self.block_tables.num_kv_cache_groups > 0
-                and self.block_tables.cp_size == 1
-                and hasattr(self.block_tables, "kernel_block_sizes_tensor")
-            )
-            rope = self.model_state.rope_state if fuse_cache_mapping else None
-            vocab = self.model_state.prefill_vocab_parameters() if fuse_cache_mapping else None
-            logits_indices, hy4_lookback, hy4_attention_inputs, hy4_vocab_indices = prepare_hy4_prefill_inputs(
+            hy4_inputs = try_prepare_hy4_prefill_batch(
                 self.input_buffers,
                 self.req_states,
+                self.model_state,
+                self.block_tables,
+                batch_req_state,
+                batch_desc,
                 idx_mapping,
                 query_start_loc,
-                lookback_depth=lookback_depth if self.pcp_manager is None else 0,
-                tables=self.block_tables if fuse_cache_mapping else None,
+                num_scheduled_tokens_np,
+                cudagraph_mode=self.compilation_config.cudagraph_mode,
+                pcp_manager=self.pcp_manager,
+                dcp_size=self.dcp_size,
+                draft_tokens=draft_tokens,
+                num_reqs=num_reqs,
+                num_reqs_padded=num_reqs_padded,
                 num_tokens=num_tokens,
-                rope=rope,
-                vocab=vocab or (),
+                num_tokens_after_padding=num_tokens_after_padding,
             )
-            if rope is not None:
-                hy4_rope_positions = rope.get_positions(num_tokens)
+        hy4_pure_prefill = hy4_inputs is not None
+        hy4_lookback = hy4_attention_inputs = hy4_rope_positions = hy4_vocab_indices = None
+        padding_mask_prepared = False
+        if hy4_inputs is not None:
+            logits_indices, hy4_lookback, hy4_attention_inputs, hy4_rope_positions, hy4_vocab_indices = hy4_inputs
         else:
             # Graph dispatch may classify a PD prompt-tail step as decode, but
             # its input still comes from all_token_ids rather than sampled tokens.

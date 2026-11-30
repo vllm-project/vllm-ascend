@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Eager prompt-only input preparation."""
 
+import numpy as np
 import torch
+from vllm.config import CUDAGraphMode
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.worker.gpu.block_table import _load_ptr
@@ -449,3 +451,66 @@ def prepare_hy4_prefill_inputs(
             tables.slot_mappings[:, :num_tokens],
         )
     return logits_indices, history, attention_inputs, vocab_indices
+
+
+def try_prepare_hy4_prefill_batch(
+    input_buffers,
+    req_states,
+    model_state,
+    block_tables,
+    batch_req_state,
+    batch_desc,
+    idx_mapping,
+    query_start_loc,
+    num_scheduled_tokens_np,
+    *,
+    cudagraph_mode,
+    pcp_manager,
+    dcp_size,
+    draft_tokens,
+    num_reqs,
+    num_reqs_padded,
+    num_tokens,
+    num_tokens_after_padding,
+):
+    """Prepare fused HY4 prompt inputs when the batch satisfies the eager path constraints."""
+    prefill_progress = batch_req_state.num_computed_prefill_tokens_np
+    prefill_lens = batch_req_state.prefill_len_np
+    hy4_pure_prefill = (
+        type(model_state).__name__ == "FlashModelState"
+        and cudagraph_mode == CUDAGraphMode.NONE
+        and batch_desc.cg_mode == CUDAGraphMode.NONE
+        and num_reqs == num_reqs_padded
+        and num_tokens == num_tokens_after_padding
+        and not model_state.kvpp_is_dummy_run
+        and not draft_tokens
+        and model_state.num_new_sampled_tokens_per_step == 1
+        and np.all(prefill_progress < prefill_lens)
+        and np.all(prefill_progress + num_scheduled_tokens_np <= prefill_lens)
+    )
+    if not hy4_pure_prefill:
+        return None
+
+    lookback_depth = getattr(model_state.model, "token_lookback_depth", 0)
+    fuse_cache_mapping = (
+        pcp_manager is None
+        and dcp_size == 1
+        and block_tables.num_kv_cache_groups > 0
+        and block_tables.cp_size == 1
+        and hasattr(block_tables, "kernel_block_sizes_tensor")
+    )
+    rope = model_state.rope_state if fuse_cache_mapping else None
+    vocab = model_state.prefill_vocab_parameters() if fuse_cache_mapping else None
+    logits_indices, hy4_lookback, hy4_attention_inputs, hy4_vocab_indices = prepare_hy4_prefill_inputs(
+        input_buffers,
+        req_states,
+        idx_mapping,
+        query_start_loc,
+        lookback_depth=lookback_depth if pcp_manager is None else 0,
+        tables=block_tables if fuse_cache_mapping else None,
+        num_tokens=num_tokens,
+        rope=rope,
+        vocab=vocab or (),
+    )
+    hy4_rope_positions = rope.get_positions(num_tokens) if rope is not None else None
+    return logits_indices, hy4_lookback, hy4_attention_inputs, hy4_rope_positions, hy4_vocab_indices
