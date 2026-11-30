@@ -317,6 +317,22 @@ class BaseDeviceAdaptor:
         )
 
     @classmethod
+    def split_fia_tnd_head256_chunked_queries(
+        cls,
+        *,
+        head_size: int,
+        num_heads: int,
+        num_key_value_heads: int,
+        kwargs: dict[str, Any],
+    ) -> dict[str, Any]:
+        return device_utils.split_fia_tnd_head256_chunked_queries(
+            head_size=head_size,
+            num_heads=num_heads,
+            num_key_value_heads=num_key_value_heads,
+            kwargs=kwargs,
+        )
+
+    @classmethod
     def npu_fused_infer_attention_score(
         cls,
         query: torch.Tensor,
@@ -358,7 +374,7 @@ class BaseDeviceAdaptor:
             key = key.contiguous()
             value = value.contiguous()
         else:
-            kwargs = device_utils.split_fia_tnd_head256_chunked_queries(
+            kwargs = cls.split_fia_tnd_head256_chunked_queries(
                 head_size=head_size,
                 num_heads=num_heads,
                 num_key_value_heads=num_key_value_heads,
@@ -1245,6 +1261,17 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             key_cache = key_cache.permute(0, 2, 1, 3)
             value_cache = value_cache.permute(0, 2, 1, 3)
         super().reshape_and_cache(key, value, key_cache, value_cache, slot_mapping)
+
+    @classmethod
+    def split_fia_tnd_head256_chunked_queries(
+        cls,
+        *,
+        head_size: int,
+        num_heads: int,
+        num_key_value_heads: int,
+        kwargs: dict[str, Any],
+    ) -> dict[str, Any]:
+        return kwargs
 
     @classmethod
     def npu_fused_infer_attention_score(
