@@ -123,14 +123,33 @@ async def _run_proxy(chunks_per_attempt: list[list[bytes]]) -> list[bytes]:
         monkeypatch.undo()
 
 
+def _recompute_frame(content: str) -> bytes:
+    partial = {
+        "id": "x",
+        "choices": [
+            {
+                "index": 0,
+                "delta": {"content": content},
+                "finish_reason": "stop",
+                "stop_reason": -1,
+            },
+        ],
+    }
+    payload = {
+        "error": {"type": "RecomputeRequiredError", "code": 500},
+        "partial_response": partial,
+    }
+    return b"data: " + json.dumps(payload).encode("utf-8") + b"\n\n"
+
+
 def test_frame_split_across_chunks_is_reassembled():
     """A frame split across two reads still drives the recompute retry.
 
-    The recompute signal travels in the frame's stop_reason. When the frame is
-    split across reads, a per-chunk parse misses it and the proxy never
+    The recompute signal travels in the RecomputeRequiredError frame. When the
+    frame is split across reads, a per-chunk parse misses it and the proxy never
     retries, so the aborted generation reaches the client.
     """
-    frame = _frame("gen", stop_reason="recomputed")
+    frame = _recompute_frame("gen")
     cut = len(frame) // 2
 
     chunks = asyncio.run(
@@ -144,7 +163,7 @@ def test_frame_split_across_chunks_is_reassembled():
 
     body = b"".join(chunks)
     assert b"retried" in body
-    assert b"recomputed" not in body
+    assert b"RecomputeRequiredError" not in body
 
 
 def test_coalesced_frames_are_reassembled():
@@ -152,7 +171,7 @@ def test_coalesced_frames_are_reassembled():
     chunks = asyncio.run(
         _run_proxy(
             [
-                [_frame("gen", stop_reason="recomputed") + DONE],
+                [_recompute_frame("gen") + DONE],
                 [_frame("retried"), DONE],
             ]
         )
@@ -160,7 +179,7 @@ def test_coalesced_frames_are_reassembled():
 
     body = b"".join(chunks)
     assert b"retried" in body
-    assert b"recomputed" not in body
+    assert b"RecomputeRequiredError" not in body
 
 
 def test_plain_stream_is_forwarded_unchanged():
