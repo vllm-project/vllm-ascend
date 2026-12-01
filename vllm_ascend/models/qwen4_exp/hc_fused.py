@@ -9,6 +9,7 @@ Injection tensors in this class are final weights, unlike upstream logits.
 
 import torch
 from vllm.logger import logger
+from vllm.model_executor.utils import refill_derived
 from vllm.models.qwen4_exp.amd.hyperconnection import GatedResidual
 
 from vllm_ascend.ops.triton.qwen4_exp.hc import combine_final
@@ -17,24 +18,24 @@ from vllm_ascend.ops.triton.qwen4_exp.hc import combine_final
 class AscendTextGatedResidual(GatedResidual):
     """Preserve upstream weight loading, execute read/mix/inject via ACLNN."""
 
+    _textgr_gamma: torch.Tensor | None
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._textgr_enabled = bool(getattr(self.config, "hc_per_branch_norm", True))
-        self.register_buffer("_textgr_gamma", None, persistent=False)
-        self.register_buffer("_textgr_down", None, persistent=False)
-        self.register_buffer("_textgr_up", None, persistent=False)
-        self.register_buffer("_textgr_gate", None, persistent=False)
-
-    def _update_textgr_buffer(self, name: str, value: torch.Tensor) -> None:
-        buffer = getattr(self, name)
-        if buffer is None:
-            setattr(self, name, value.contiguous())
-        elif not buffer.is_set_to(value):
-            # Weight reload must preserve addresses recorded by ACL graphs.
-            buffer.copy_(value)
+        # Derived FP32 norm affine kept as a plain attribute so level-2 sleep
+        # skips redundant buffer backups while refill_derived preserves its
+        # ACLGraph address across weight reloads.
+        self._textgr_gamma = None
+        # Must be set before Linear post-load processing; the vendor ABI
+        # consumes ND weights, not linear-layer NZ storage.
+        if self._textgr_enabled:
+            down = self.input_mix_weight_down_block_inject if self.use_combine else self.input_mix_weight_down
+            down.skip_weight_nz_conversion = True
+            self.input_mix_weight_up.skip_weight_nz_conversion = True
 
     def prepare_textgr_weights(self) -> None:
-        """Refresh the inference buffers after checkpoint loading or reload."""
+        """Refresh the derived FP32 norm affine after checkpoint loading or reload."""
         if not getattr(self, "_textgr_enabled", True):
             return
 
@@ -55,22 +56,8 @@ class AscendTextGatedResidual(GatedResidual):
             )
             return
 
-        down = self.input_mix_weight_down_block_inject if self.use_combine else self.input_mix_weight_down
-        # The vendor ABI consumes ND weights, not linear-layer NZ storage.
-        down.skip_weight_nz_conversion = True
-        self.input_mix_weight_up.skip_weight_nz_conversion = True
-        gamma = self.hc_norm.weight.detach().to(dtype=torch.float32)
-        self._update_textgr_buffer("_textgr_gamma", gamma)
-        if self.use_combine:
-            merged = down.weight.detach()
-            self._update_textgr_buffer("_textgr_down", merged[: self.config.hc_lowrank])
-            self._update_textgr_buffer(
-                "_textgr_gate", merged[self.config.hc_lowrank : self.config.hc_lowrank + self.hc_count]
-            )
-        else:
-            self._update_textgr_buffer("_textgr_down", down.weight.detach())
-            self._textgr_gate = None
-        self._update_textgr_buffer("_textgr_up", self.input_mix_weight_up.weight.detach())
+        gamma = self.hc_norm.weight.detach().to(dtype=torch.float32, copy=True).contiguous()
+        refill_derived(self, "_textgr_gamma", gamma)
 
     def mix(self, hidden_states: torch.Tensor):
         if not getattr(self, "_textgr_enabled", True):
@@ -80,11 +67,19 @@ class AscendTextGatedResidual(GatedResidual):
             raise ValueError("TextGatedResidual model input must be [tokens, C*H]")
         if self._textgr_gamma is None:
             raise RuntimeError("Prepare HC weights after checkpoint loading, before requests")
+        down = self.input_mix_weight_down_block_inject if self.use_combine else self.input_mix_weight_down
+        if self.use_combine:
+            merged = down.weight.detach()
+            w_down = merged[: self.config.hc_lowrank]
+            w_gate = merged[self.config.hc_lowrank : self.config.hc_lowrank + self.hc_count]
+        else:
+            w_down = down.weight.detach()
+            w_gate = None
         outputs = torch.ops.cann_ops_transformer.text_gated_residual(
             hidden_states.unsqueeze(0),
-            self._textgr_down,
-            self._textgr_up,
-            w_gate=self._textgr_gate,
+            w_down,
+            self.input_mix_weight_up.weight.detach(),
+            w_gate=w_gate,
             channels=self.hc_count,
             gamma=self._textgr_gamma,
             eps=self.config.rms_norm_eps,
