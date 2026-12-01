@@ -427,12 +427,6 @@ that includes that change to get the optimization with the same serving flags.
     server; it does not configure the PD proxy's worker count.
     `MooncakeConnectorV2` uses its default non-layerwise pull mode.
 
-    Prefill enables EPLB with the `stair` policy and 16 redundant experts across
-    the EP group. The `64`-step load window and `128`-step rearrangement interval
-    suit short benchmarks. For production, use `window_size: 1000` and
-    `step_interval: 3000` as described in the
-    [EPLB guide](../../user_guide/feature_guide/expert_parallelism_load_balancer.md).
-
     `multistream_engram_overlap` uses an auxiliary NPU stream to overlap Engram
     preparation (hash calculation, table lookups, and DP/TP exchanges) with
     model computation.
@@ -742,13 +736,6 @@ that includes that change to get the optimization with the same serving flags.
         --prefill-context-parallel-size $8 \
         --pipeline-parallel-size $9 \
         --enable-expert-parallel \
-        --enable-eplb \
-        --eplb-config '{
-            "window_size": 64,
-            "step_interval": 128,
-            "policy": "stair",
-            "num_redundant_experts": 16
-        }' \
         --max-model-len 1048576 \
         --max-num-batched-tokens 8192 \
         --max-num-seqs 16 \
@@ -1099,12 +1086,6 @@ that includes that change to get the optimization with the same serving flags.
     `LOCAL_IP`, `NIC_NAME`, and `MODEL_PATH` to the Prefill node's service IP,
     network interface, and local checkpoint path.
 
-    The `--eplb-config` settings below use `window_size: 64` and
-    `step_interval: 128` for short benchmark runs. These smaller values provide
-    faster load feedback and more frequent expert rearrangements. For production
-    deployments, use `window_size: 1000` and `step_interval: 3000` for more stable
-    behavior, as recommended in the [EPLB guide](../../user_guide/feature_guide/expert_parallelism_load_balancer.md).
-
     ```shell
     #!/usr/bin/env bash
 
@@ -1139,13 +1120,6 @@ that includes that change to get the optimization with the same serving flags.
         --tensor-parallel-size $7 \
         --prefill-context-parallel-size $8 \
         --enable-expert-parallel \
-        --enable-eplb \
-        --eplb-config '{
-            "window_size":64,
-            "step_interval":128,
-            "policy":"stair",
-            "num_redundant_experts":16
-        }' \
         --seed 1024 \
         --served-model-name dsv41 \
         --max-model-len 1048576 \
@@ -1329,25 +1303,6 @@ that includes that change to get the optimization with the same serving flags.
     - `VLLM_USE_V2_MODEL_RUNNER=1` selects model runner V2 on both roles.
     - `VLLM_USE_FASTOKENS=1` enables the fastokens tokenizer backend. Both
       containers must include `fastokens>=0.3.5`.
-    - `--enable-eplb` enables expert parallel load balancing on Prefill.
-      `--eplb-config` configures the following parameters:
-
-        - `window_size: 64`: Number of recent steps used to record expert load.
-        - `step_interval: 128`: Number of steps between expert rearrangement
-          attempts. When this exceeds `window_size`, only metrics from the last
-          `window_size` steps are used.
-        - `policy: "stair"`: Selects Ascend's STAIR expert load-balancing policy.
-        - `num_redundant_experts: 16`: Total number of redundant physical experts
-          across the EP group, not per rank. Redundant experts consume additional
-          device memory, and `(num_experts + num_redundant_experts)` must be
-          divisible by the expert-parallel size.
-
-        As in Section 5.2.1.2, `window_size: 64` and `step_interval: 128` are
-        intended for short benchmark runs, providing faster load feedback and
-        more opportunities for expert rearrangement. For production deployments,
-        use `window_size: 1000` and `step_interval: 3000` for more stable behavior.
-        See [Expert Parallel Load Balancing](../../user_guide/feature_guide/expert_parallelism_load_balancer.md).
-
     - `--data-parallel-size`, `--prefill-context-parallel-size`, and
       `--tensor-parallel-size` define DP16/PCP1/TP1 on both nodes. The launcher
       assigns one logical device to each DP rank.
@@ -1774,7 +1729,7 @@ Select the tab for the target hardware.
     `use_layerwise: false` in the Decode child.
 
     Both roles retain the MegaMoE, fastokens, and renderer settings from ordinary
-    PD deployment. Prefill uses the same EPLB settings. Keep
+    PD deployment. On Prefill, keep
     `--max-num-batched-tokens` at `8192`, enable local prefix caching and
     `--swa-bounded-replay`, and keep `multistream_engram_overlap: false`.
     On Decode, set `--max-num-batched-tokens` to `384`, enable local prefix
@@ -2022,13 +1977,6 @@ Select the tab for the target hardware.
         --prefill-context-parallel-size $8 \
         --pipeline-parallel-size $9 \
         --enable-expert-parallel \
-        --enable-eplb \
-        --eplb-config '{
-            "window_size": 64,
-            "step_interval": 128,
-            "policy": "stair",
-            "num_redundant_experts": 16
-        }' \
         --max-model-len 1048576 \
         --max-num-batched-tokens 8192 \
         --max-num-seqs 16 \
@@ -2158,7 +2106,7 @@ Check `GET /health` on every backend API endpoint (`7100-7107` on each
     `MultiConnector`.
 
     Use the same W4A8 checkpoint as [Section 5.2](#52-1p1d-pd-disaggregated-deployment). This recipe uses
-    Prefill DP16/PCP1/TP1 with EPLB, Decode DP16/TP1 with a 432-token budget and
+    Prefill DP16/PCP1/TP1, Decode DP16/TP1 with a 432-token budget and
     72 sequences, and `weight_nz_mode: 2` on both roles. Both containers must
     include `fastokens>=0.3.5`.
     The `AscendStoreConnector` child handles pool access. Check connector port allocations
@@ -2286,12 +2234,6 @@ Check `GET /health` on every backend API endpoint (`7100-7107` on each
     Set `LOCAL_IP`, `NIC_NAME`, `MODEL_PATH`, `MEMCACHE_INSTALL_PATH`, and
     `MEMCACHE_CONFIG_DIR` for the local environment.
 
-    The `--eplb-config` settings below use `window_size: 64` and
-    `step_interval: 128` for short benchmark runs. These smaller values provide
-    faster load feedback and more frequent expert rearrangements. For production
-    deployments, use `window_size: 1000` and `step_interval: 3000` for more stable
-    behavior, as recommended in the [EPLB guide](../../user_guide/feature_guide/expert_parallelism_load_balancer.md).
-
     ```shell
     #!/usr/bin/env bash
 
@@ -2331,13 +2273,6 @@ Check `GET /health` on every backend API endpoint (`7100-7107` on each
         --tensor-parallel-size $7 \
         --prefill-context-parallel-size $8 \
         --enable-expert-parallel \
-        --enable-eplb \
-        --eplb-config '{
-            "window_size": 64,
-            "step_interval": 128,
-            "policy": "stair",
-            "num_redundant_experts": 16
-        }' \
         --seed 1024 \
         --served-model-name dsv41 \
         --max-model-len 1048576 \
