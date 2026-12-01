@@ -191,44 +191,20 @@ peak.
 
 ### Native free-callback failures
 
-The pluggable allocator's void free callback can run through a tensor context's
-destructor. An exception escaping that callback can terminate the process; C
-linkage by itself is not the reason. The native callback therefore catches
-exceptions and records a sticky terminal failure. Merely logging and continuing,
-or unconditionally deleting a record after a failed driver operation, would
-conceal outstanding allocation ownership.
+CaMem uses the upstream two-callback interface, `init_module(malloc, free)`.
+Before freeing an active allocation, the Python callback synchronizes its NPU
+and returns the allocation handle to the native deleter. A synchronization
+failure leaves the entry in the active inventory. After a successful handoff
+the driver releases the mapping, physical pages and virtual address. The native
+deleter holds the GIL through those operations so graph retirement can check
+their outcome before recapturing.
 
-CaMem uses `init_module(malloc, lookup, complete)`: after synchronization, lookup
-moves the allocation from the active `pointer_to_data` inventory to a separate
-pending-free table, keeping its handle and CPU backup alive. A retiring allocation
-is therefore excluded from sleep offload and graph certificates while native
-cleanup proceeds. Completion removes the pending record only after unmap,
-physical free and virtual-address release succeed. A synchronization failure
-leaves the record active because native cleanup has not started. The optional third callback keeps
-`init_module(malloc, free)` accepted for legacy callers, whose callback still
-owns its original retirement semantics. The legacy path cannot recover a Python
-record that its own callback already removed. The CaMem singleton keeps borrowed
-callback objects alive.
-
-This retains the existing serialized worker sleep/inference lifecycle; it does
-not establish arbitrary external allocation/GC thread safety.
-
-After a native free failure, new mappings, sleep/wake and worker inference
-boundaries reject further use. Reuse-enabled execution enters `ERROR`; the flag
-cannot be cleared by reinitializing callbacks. When reuse is disabled, execution
-still checks an already-existing CaMem singleton before and after the call, but
-does not create one solely for this check. These checks add no per-step rank
-collective. Final-source A/B measurements include these checks in both arms;
-they do not isolate the query guard's own cost.
-
-The failure can occur at different points: unmap may leave a live mapping,
-physical free may leave an unmapped physical allocation, virtual-address release
-may fail after physical memory was freed, and completion notification may fail
-after the virtual address was released. A retained ownership record therefore
-does not imply a retained valid address. Such a worker must restart: this is
-neither successful graph recapture nor a claim that failed cleanup releases all
-memory. Null opaque handles are rejected before dereference, but an arbitrary
-forged nonzero pointer is outside the internal handle ownership contract.
+An ACL release error can leave a mapping or physical handle outstanding. The
+native extension records a terminal error and the worker rejects subsequent
+sleep, wake and inference until restart. If only the graph *restore* fails and
+native ownership is intact, all ranks can retire the graph and recapture.
+Model execution checks the native error without a rank collective. These checks
+also apply to an existing CaMem allocator when graph reuse is disabled.
 
 ### Configuration behavior
 
@@ -284,7 +260,7 @@ successful fallback or permission to replay an old graph.
 
 The [PR evidence section](https://github.com/vllm-project/vllm-ascend/pull/20427)
 links the R9 acceptance report, complete data package and exact final local/public
-source mapping. This supplements the immutable R7 archive below. The runtime
+source mapping. This supplements the immutable R7 archive below. The archived R9 runtime
 includes the native allocator corrections: no throwing tensor deleter, active to
 pending-free ownership and terminal failure guards. Later test, CI and documentation
 changes have separate source indices. R7 timings do not validate these corrections.
