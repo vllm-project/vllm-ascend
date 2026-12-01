@@ -2,6 +2,6 @@ pr: 21327
 entries:
   - category: bugfix
     text: >-
-      Fixed default rotary-dimension inference for SISO Triton RoPE with separate
-      cosine and sine inputs. Inferred dimensions are now checked and padded
-      before kernel launch.
+      Fixed SISO Triton RoPE failures when rope_dim is omitted or set to -1
+      with separate cosine and sine tables or a packed cache and token positions.
+      The resolved dimension must be positive, even, and within the head size.
