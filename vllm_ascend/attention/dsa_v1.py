@@ -262,9 +262,6 @@ def _dsa_swa_only_cmp_ratio(compress_ratio: int, vllm_config: VllmConfig) -> int
 
 
 class AscendDSABackend(AttentionBackend):
-    # DSA kernels consume BNHC data and scale views.
-    runtime_kv_cache_layout = KVCacheLayout.LBNHC
-
     accept_output_buffer: bool = True
     # What the two Ascend parts can store between them; which one applies is decided
     # per device in ``supports_kv_cache_dtype``. Everything else -- fp8_e4m3,
@@ -276,6 +273,11 @@ class AscendDSABackend(AttentionBackend):
         "int8",
         "turboquant_4bit_nc",
     ]
+
+    @classmethod
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+        # DSA kernels consume per-layer BNHC data and scale views.
+        return (KVCacheLayout.LBNHC,)
 
     @classmethod
     def supports_kv_cache_dtype(cls, kv_cache_dtype: CacheDType | None) -> bool:
