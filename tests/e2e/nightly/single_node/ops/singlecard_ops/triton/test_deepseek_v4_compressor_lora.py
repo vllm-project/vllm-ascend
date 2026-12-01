@@ -11,7 +11,9 @@ from vllm.config import LoRAConfig
 from vllm.lora.layers import LoRAMapping
 from vllm.lora.utils import from_layer
 
-from tests.e2e.nightly.single_node.ops.singlecard_lora.triton.test_dsv4_compressor import projected_reference
+from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.test_deepseek_v4_compressor_from_projected import (
+    projected_reference,
+)
 from vllm_ascend.lora.punica_npu import PunicaWrapperNPU
 from vllm_ascend.lora.utils import register_lora_wrappers
 from vllm_ascend.models.deepseek_v4.compressor import (
