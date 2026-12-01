@@ -785,18 +785,25 @@ jobs:
 
       - name: Select A5 tests
         id: scope-a5
-        # Temporarily keep A5 allocation opt-in while runner capacity is limited.
-        if: contains(github.event.pull_request.labels.*.name, 'ready-a5') && needs.pre-commit.outputs.src == 'true'
+        # ready-precise always includes Flash PD; ready-a5 opts into the full
+        # A5 suite for source changes. Select one suite to avoid duplicate PD runs.
+        if: contains(github.event.pull_request.labels.*.name, 'ready-precise') || (contains(github.event.pull_request.labels.*.name, 'ready-a5') && needs.pre-commit.outputs.src == 'true')
+        env:
+          FULL_A5_SUITE: ${{ contains(github.event.pull_request.labels.*.name, 'ready-a5') && needs.pre-commit.outputs.src == 'true' }}
         run: |
           git config --global --add safe.directory /__w/vllm-ascend/vllm-ascend
           pip install regex
+          SUITE=a5_pd
+          if [ "$FULL_A5_SUITE" = "true" ]; then
+            SUITE=a5
+          fi
           python3 .github/workflows/scripts/select_tests.py \
-            --curated a5 \
+            --curated "$SUITE" \
             --runner-label-override linux-aarch64-a5-4
 
-      - name: Set no-tests output for A5 when not requested or source paths unchanged
+      - name: Set no-tests output when neither A5 selection is requested
         id: noop-a5
-        if: ${{ !contains(github.event.pull_request.labels.*.name, 'ready-a5') || needs.pre-commit.outputs.src != 'true' }}
+        if: ${{ !contains(github.event.pull_request.labels.*.name, 'ready-precise') && (!contains(github.event.pull_request.labels.*.name, 'ready-a5') || needs.pre-commit.outputs.src != 'true') }}
         run: |
           {
             echo "has_tests=false"
@@ -942,8 +949,7 @@ jobs:
           needs.select-tests.outputs.has_ut != 'true' ||
           needs.cpu-ut.result == 'success'
         ) &&
-        needs.select-tests.outputs.has_tests_a5 == 'true' &&
-        contains(github.event.pull_request.labels.*.name, 'ready-a5')
+        needs.select-tests.outputs.has_tests_a5 == 'true'
       }}
     name: run-selected-tests-a5 (vllm@${{ matrix.vllm_version }})
     strategy:
@@ -1244,12 +1250,8 @@ jobs:
                 if [ "${HAS_TESTS_A5}" = "true" ]; then
                   TESTS_A5_RESULT="${{ needs.run-selected-tests-a5.result }}"
                   echo "run-selected-tests-a5: ${TESTS_A5_RESULT}"
-                  if [ "${TESTS_A5_RESULT}" = "skipped" ] && [ "${HAS_READY_A5_LABEL}" != "true" ]; then
-                    echo "::notice::run-selected-tests-a5 was skipped because ready-a5 is not set"
-                  elif [ "${TESTS_A5_RESULT}" = "failure" ]; then
-                    add "The A5 test suite failed. Open the failed run-selected-tests-a5 job above for details."
-                  elif [ "${TESTS_A5_RESULT}" = "skipped" ] && [ "${HAS_READY_A5_LABEL}" = "true" ]; then
-                    add "run-selected-tests-a5 was skipped although the ready-a5 label is set. Open the run-selected-tests-a5 job above for why it was skipped."
+                  if [ "${TESTS_A5_RESULT}" != "success" ]; then
+                    add "The selected A5 tests did not succeed (result=${TESTS_A5_RESULT}). Open the run-selected-tests-a5 job above for details."
                   fi
                 fi
               fi

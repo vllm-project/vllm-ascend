@@ -39,6 +39,9 @@
 # === Curated Test Suites ===
 # Named test lists selected via ``select_tests.py --curated <name>``.
 curated_tests:
+  # Always included by ready-precise, independently of coverage recommendations.
+  a5_pd:
+    - tests/e2e/pull_request/four_card/test_glm5_3_flash_pd.py
   kvpp:
     - tests/e2e/pull_request/two_card/test_kvpp.py
   # A5 (Ascend 950) curated test suite
