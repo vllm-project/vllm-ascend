@@ -679,7 +679,7 @@ This performance-oriented example deploys 1P1D on two 8-NPU 950DT hosts with the
 | Node role | NPUs | TP | DP | EP world size |
 |-----------|------|----|----|---------------|
 | Prefill | 8 | 8 | 1 | 8 |
-| Decode | 8 | 4 | 2 | 8 |
+| Decode | 8 | 2 | 4 | 8 |
 
 Both nodes must use the same checkpoint revision, tokenizer, quantization metadata, and `--kv-cache-dtype mxfp8`. This example uses `MooncakeConnectorV2`: the proxy calls Prefill first, and Decode pulls the KV cache. The connector topology must remain DP1/TP8 for Prefill and DP4/TP2 for Decode.
 
@@ -936,7 +936,7 @@ C8 KV cache is part of this performance recipe, not just a model-name convention
 - Use `MooncakeConnectorV2` and the standard Pull proxy in [Section 5.7](#57-request-forwarding).
 - Use a Model Runner V2 build verified to preserve MXFP8 KV scales during Mooncake V2 transfers.
 - Keep the connector topology consistent with P DP1/TP8 and D DP4/TP2.
-- Keep MTP settings identical on P and D. To run an MTP-off comparison, remove `--speculative-config` from both commands.
+- Use the same MTP method and `num_speculative_tokens` on P and D. Prefill sets `"enforce_eager": true` in `--speculative-config`, and Decode uses the default. To run an MTP-off comparison, remove `--speculative-config` from both commands.
 - Prefix caching and asynchronous scheduling are enabled on both nodes for this performance case.
 - Prefill uses eager execution. Decode uses `FULL_DECODE_ONLY` and enables NPU graph extensions.
 - `enable_fused_mc2=0` and `enable_prefill_mc2=false` reproduce this performance case. Do not infer the active setting from a profiling directory name.
@@ -1703,6 +1703,8 @@ The table summarizes the deployment examples in [Section 5](#5-online-service-de
 | [5.5 950DT W4A8C8 PD](#55-prefill-decode-disaggregation-950dt-products) | Decode | 8 | 2 | 4/4 | 133120 | 100 per DP | 300 per DP | 3 | On |
 | [5.6 A2 PD](#56-prefill-decode-disaggregation-a2) | Prefill | 8 | 8 | 1/1 | 133120 | 64 | 16384 | 3 | On |
 | [5.6 A2 PD](#56-prefill-decode-disaggregation-a2) | Decode | 8 | 8 | 1/1 | 133120 | 200 | 300 | 3 | On |
+| [5.8 950DT W4A8C8 pooled PD](#58-pooled-prefill-decode-disaggregation-950dt-products) | Prefill | 8 | 8 | 1/1 | 133120 | 64 | 20480 | 3 | On |
+| [5.8 950DT W4A8C8 pooled PD](#58-pooled-prefill-decode-disaggregation-950dt-products) | Decode | 8 | 2 | 4/4 | 133120 | 100 per DP | 300 per DP | 3 | On |
 
 ### 9.2 Tuning Guidelines
 
