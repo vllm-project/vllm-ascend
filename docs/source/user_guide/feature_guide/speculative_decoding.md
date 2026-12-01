@@ -269,6 +269,25 @@ The following code configures vLLM Ascend to use speculative decoding where prop
       --speculative-config '{"method": "dflash", "model": "z-lab/Qwen3-8B-DFlash-b16", "num_speculative_tokens": 7}'
     ```
 
+## GLM-5.3-Flash with DFly2
+
+GLM-5.3-Flash can use the standalone
+[AngelSlim/GLM-5.3-Flash-DFly2-B6](https://huggingface.co/AngelSlim/GLM-5.3-Flash-DFly2-B6)
+checkpoint to propose five tokens per step. This requires a vLLM build with
+[GLM-5.3-Flash DFly2 support](https://github.com/vllm-project/vllm/pull/70843)
+and the corresponding Ascend integration.
+
+Add these flags to the GLM-5.3-Flash serving command:
+
+```bash
+--enforce-eager --kv-cache-dtype bfloat16 \
+--speculative-config '{"method":"dfly","model":"/path/to/GLM-5.3-Flash-DFly2-B6","num_speculative_tokens":5}'
+```
+
+Use a single tensor-parallel group and the same tensor-parallel size for the
+target and the draft. The Ascend draft runs in eager mode and requires BF16
+KV cache.
+
 ## Speculating using DFlash2
 
 The following code configures vLLM Ascend to use speculative decoding where

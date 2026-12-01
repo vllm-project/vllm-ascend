@@ -443,8 +443,10 @@
 #    How：
 #       Route MiniMax DSpark drafts through `draft_hf_override`; otherwise call
 #       upstream `hf_config_override` first and apply the legacy normalizations
-#       on top.
+#       on top. Preserve the standalone GLM DFly2 draft architecture so the
+#       legacy glm5_next_text MTP rewrite only applies to MTP checkpoints.
 #    Related PR (if no, explain why):
+#       https://github.com/vllm-project/vllm/pull/70843 adds the GLM drafter.
 #       https://github.com/vllm-project/vllm/pull/64111 handles native MiniMax
 #       DSpark recognition and default checkpoint selection. No upstream PR
 #       covers the remaining legacy compatibility or Ascend weight-header

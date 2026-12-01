@@ -102,6 +102,9 @@ def _normalize_legacy_qwen3_dspark_config(
         return _orig_hf_config_override(  # type: ignore[call-arg]
             hf_config, transformers_mtp_overrides
         )
+    if "DFlyGlm53DraftModel" in (getattr(hf_config, "architectures", None) or ()):
+        # This standalone text checkpoint already declares its draft architecture.
+        return hf_config
     if _is_minimax_dspark_draft_config(hf_config):
         # The MiniMax-M3 DSpark draft loads from its own ``dspark/``
         # subfolder checkpoint; normalize it here, before the generic

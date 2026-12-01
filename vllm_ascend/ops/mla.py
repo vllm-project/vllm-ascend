@@ -159,6 +159,14 @@ class AscendMultiHeadLatentAttention(MultiHeadLatentAttentionWrapper):
             impl.topk_indices_buffer = value
 
     @property
+    def topk_snapshot(self) -> torch.Tensor | None:
+        return getattr(self.mla_attn.impl, "topk_snapshot", None)
+
+    @topk_snapshot.setter
+    def topk_snapshot(self, snapshot: torch.Tensor | None) -> None:
+        self.mla_attn.impl.topk_snapshot = snapshot
+
+    @property
     def uses_lim_topk_metadata(self) -> bool:
         impl = getattr(getattr(self, "mla_attn", None), "impl", None)
         return bool(getattr(impl, "use_fused_copy_sfa", False))
