@@ -44,12 +44,18 @@ class AscendBailingMoeV3KimiDeltaAttention(BailingMoeV3KimiDeltaAttention):
         mixed = torch.cat(projections, dim=-1)
         # The native convolution needs dense activation-dtype SD rows. A cache
         # row can be FP16 and its outer stride includes the other hybrid state.
-        rows = gather_ssm_states(state, indices, keep, output_dtype=mixed.dtype)
+        # AscendC UPDATE disables its null-block check for negative sentinels.
+        # Keep packed request zero usable and reserve one real row for padding.
+        null_row = indices.numel()
+        rows = gather_ssm_states(
+            state,
+            torch.nn.functional.pad(indices, (0, 1)),
+            torch.nn.functional.pad(keep, (0, 1)),
+            output_dtype=mixed.dtype,
+        )
         if is_conv_state_dim_first():
             rows = rows.transpose(1, 2).contiguous()
-        compact = torch.where(
-            active, torch.arange(indices.numel(), device=indices.device, dtype=indices.dtype), PAD_SLOT_ID
-        )
+        compact = torch.where(active, torch.arange(null_row, device=indices.device, dtype=indices.dtype), null_row)
         convs = (self.q_conv1d, self.k_conv1d, self.v_conv1d)
         weights = torch.cat([c.weight.squeeze(1) for c in convs]).T.contiguous().to(mixed.dtype)
         bias = torch.cat([c.bias for c in convs]).to(mixed.dtype) if convs[0].bias is not None else None
@@ -64,7 +70,7 @@ class AscendBailingMoeV3KimiDeltaAttention(BailingMoeV3KimiDeltaAttention):
                 has_initial_state=keep,
                 activation="silu",
                 pad_slot_id=PAD_SLOT_ID,
-                null_block_id=PAD_SLOT_ID,
+                null_block_id=null_row,
             )
         else:
             result = causal_conv1d_update(
@@ -76,12 +82,12 @@ class AscendBailingMoeV3KimiDeltaAttention(BailingMoeV3KimiDeltaAttention):
                 conv_state_indices=compact,
                 query_start_loc=starts,
                 max_query_len=1,
-                null_block_id=PAD_SLOT_ID,
-                out=torch.empty_like(mixed),
+                null_block_id=null_row,
+                out=torch.zeros_like(mixed),
             )
         if is_conv_state_dim_first():
             rows = rows.transpose(1, 2).contiguous()
-        scatter_ssm_states_(state, indices, rows, active_rows=active)
+        scatter_ssm_states_(state, indices, rows[:null_row], active_rows=active)
         return [x.reshape(1, mixed.shape[0], self.local_num_heads, self.head_dim) for x in result.chunk(3, dim=-1)]
 
     def _forward(self, q_proj_states, k_proj_states, v_proj_states, g1, beta, core_attn_out):

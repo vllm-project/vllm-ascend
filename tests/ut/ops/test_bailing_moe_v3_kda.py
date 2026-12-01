@@ -111,14 +111,17 @@ def test_compact_conv_writes_only_live_rows(monkeypatch, dim_first, prefill):
         cache[ids[active_rows]] = rows[active_rows].to(cache.dtype)
 
     def update(x, rows, weights, **kwargs):
-        assert rows.dtype == torch.bfloat16 and rows.shape == (3, 2, 6) and rows.is_contiguous()
-        assert kwargs["conv_state_indices"].tolist() == [0, -1, -1]
+        assert rows.dtype == torch.bfloat16 and rows.shape == (4, 2, 6) and rows.is_contiguous()
+        assert kwargs["null_block_id"] == 3
+        assert kwargs["conv_state_indices"].tolist() == [0, 3, 3]
+        if not prefill:
+            assert kwargs["out"].count_nonzero() == 0
         assert rows[0].eq(0 if prefill else 37).all()
         rows.fill_(11)
         return x
 
     def chunk(x, weights, bias, *, conv_states, cache_indices, **kwargs):
-        return update(x, conv_states, weights, conv_state_indices=cache_indices)
+        return update(x, conv_states, weights, conv_state_indices=cache_indices, **kwargs)
 
     monkeypatch.setattr(bailing, "gather_ssm_states", gather)
     monkeypatch.setattr(bailing, "scatter_ssm_states_", scatter)
