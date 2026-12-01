@@ -60,8 +60,18 @@ from vllm_ascend.ops.triton.fla.utils import clear_ssm_states
 from vllm_ascend.ops.triton.gdn.gdn_recoverssm_verify import gdn_recoverssm_verify
 from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_varlen, extract_last_width
 from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_ssm_states_
+from vllm_ascend.utils import npu_stream_switch
 
 _PACKED_CONV_WEIGHT_NAME = "ascend_conv1d_weight"
+_GDN_BA_STREAM: torch.npu.Stream | None = None
+
+
+def _gdn_ba_stream() -> torch.npu.Stream:
+    """Share one persistent auxiliary projection stream across GDN layers."""
+    global _GDN_BA_STREAM
+    if _GDN_BA_STREAM is None:
+        _GDN_BA_STREAM = torch_npu.npu.Stream()
+    return _GDN_BA_STREAM
 
 
 @lru_cache(maxsize=1)
@@ -578,8 +588,17 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             a = a.contiguous()
         else:
             if not self.gqa_interleaved_layout:
+                main_stream = torch.npu.current_stream()
+                ba_stream = _gdn_ba_stream()
+                hidden_ready = main_stream.record_event()
+                hidden_states.record_stream(ba_stream)
+                with npu_stream_switch(ba_stream):
+                    ba_stream.wait_event(hidden_ready)
+                    packed_ba, _ = self.in_proj_ba(hidden_states)
+                    ba_ready = ba_stream.record_event()
                 packed_qkvz, _ = self.in_proj_qkvz(hidden_states)
-                packed_ba, _ = self.in_proj_ba(hidden_states)
+                packed_ba.record_stream(main_stream)
+                main_stream.wait_event(ba_ready)
                 num_tokens = packed_qkvz.size(0)
             else:
                 projected_states_qkvz, _ = self.in_proj_qkvz(hidden_states)
@@ -640,9 +659,18 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             self.head_v_dim,
         )
         core_attn_out = rearrange(core_attn_out, "... h d -> ... (h d)")
-        out, _ = self.out_proj(core_attn_out)
-        if pcp_group is not None:
-            out = torch.ops.vllm.pcp_scatter_tokens(out, pcp_group.world_size, self.prefix)
+        metadata = (get_forward_context().attn_metadata or {}).get(self.prefix)
+        use_combined_scatter = pcp_group is not None and metadata is not None
+        if use_combined_scatter:
+            out, _ = self.out_proj(
+                core_attn_out,
+                scatter_idx=metadata.pcp_scatter_idx,
+                scatter_mask=metadata.pcp_scatter_mask,
+            )
+        else:
+            out, _ = self.out_proj(core_attn_out)
+            if pcp_group is not None:
+                out = torch.ops.vllm.pcp_scatter_tokens(out, pcp_group.world_size, self.prefix)
         if output is not None:
             output[: out.shape[0]] = out
         return out
