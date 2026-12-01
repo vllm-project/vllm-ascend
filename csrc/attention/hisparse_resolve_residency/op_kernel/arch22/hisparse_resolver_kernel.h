@@ -770,6 +770,10 @@ public:
                 PipeBarrier<PIPE_V>();
                 CompareScalar(vMask, scratch.ReinterpretCast<float>(), 0.0f, CMPMODE::GE, extent);
                 PipeBarrier<PIPE_V>();
+                // CreateVecIndex seeds its first block with scalar stores and
+                // derives the rest from them, so the vector writes above have to
+                // reach UB before the tile is reused as the index source.
+                Sync<HardEvent::V_S>();
                 CreateVecIndex(scratch, int32_t(0), uint32_t(extent));
                 PipeBarrier<PIPE_V>();
                 Sync<HardEvent::V_S>();
@@ -861,21 +865,25 @@ public:
         // row-per-program mapping stays as the fallback for tables that do not
         // fit.
         const bool grouped = d.pointers[1] && rows <= 2 * kTile;
-        // Every program proves its own row first: the proof only reads the
-        // request tables, so all rows of a request publish in parallel.
         first = GetBlockIdx();
         end = first + 1;
         bool valid = BindRow(first, validRows);
-        if (valid && PublishResident()) return;
         if (!grouped) {
+            // The proof only reads the request tables, so every row of a
+            // resident request publishes itself and the rows stay parallel.
+            if (valid && PublishResident()) return;
             if (first < validRows && first && d.pointers[1] && Request(first - 1) == request) return;
             while (d.pointers[1] && end < validRows && Request(end) == request) ++end;
         } else {
             // Mixed requests retain a single writer for their union and all
             // rows, so a program owns the request group with its own index and
-            // no follower programs exist.
+            // no follower programs exist. Ownership has to be settled before
+            // the resident proof: a block whose own row belongs to an earlier
+            // request would otherwise publish that row and return while the
+            // group it owns still needs the swap-in path.
             if (!SelectGroup(validRows)) return;
             valid = BindRow(first, validRows);
+            if (valid && PublishResident()) return;
         }
         if (!valid) {
             Publish(false);
