@@ -1,12 +1,17 @@
 # Standard
+import hashlib
+import json
 import os
 import threading
 import time
+from copy import copy
 from enum import Enum
 from typing import Any
 
 import torch
 from vllm.config import ParallelConfig
+from vllm.config.utils import hash_config
+from vllm.distributed.utils import get_pp_indices
 from vllm.logger import logger
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
@@ -25,9 +30,47 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
     MemoryLocation,
     buffer_arrays,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import get_sharded_mamba_group_ids
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
+    get_sharded_mamba_group_ids,
+    infer_group_block_sizes,
+)
 
 _MEMCACHE_PROTOCOL_KEY = "ock.mmc.local_service.protocol"
+_PCP_DCP_KEY_NAMESPACE = "memcache-cp-v2"
+
+
+def _cp_layout_namespace(vllm_config: Any, kv_cache_config: Any, block_sizes: list[int]) -> str:
+    """Bind one identity shared by the scheduler and every projected PP stage."""
+    parallel = vllm_config.parallel_config
+    model = vllm_config.model_config
+    cache = copy(vllm_config.cache_config)
+    # Core can rewrite CacheConfig.block_size after workers are spawned.
+    # Use the resolved group specs, never worker-local layer membership.
+    cache.block_size = min(infer_group_block_sizes(cache.block_size, kv_cache_config.kv_cache_groups))
+    partitions = [
+        get_pp_indices(model.get_total_num_hidden_layers(), stage, parallel.pipeline_parallel_size)
+        for stage in range(parallel.pipeline_parallel_size)
+    ]
+    speculative = vllm_config.speculative_config
+    load_config = getattr(vllm_config, "load_config", None)
+    revision = getattr(model, "revision", None)
+    identity = (
+        str(model.model),
+        str(getattr(revision, "resolved", revision)),
+        str(getattr(model, "code_revision", None)),
+        hash_config(model),
+        hash_config(cache),
+        hash_config(speculative) if speculative is not None else None,
+        hash_config(load_config) if load_config is not None else None,
+        parallel.tensor_parallel_size,
+        parallel.prefill_context_parallel_size,
+        parallel.decode_context_parallel_size,
+        parallel.cp_kv_cache_interleave_size,
+        partitions,
+        block_sizes,
+    )
+    digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    return f"{_PCP_DCP_KEY_NAMESPACE}:{digest}"
 
 
 def _get_memcache_protocol(*, reject_duplicates: bool = False) -> str | None:
@@ -207,21 +250,39 @@ class MemcacheBackend(Backend):
         pcp_size = getattr(parallel, "prefill_context_parallel_size", 1)
         dcp_size = getattr(parallel, "decode_context_parallel_size", 1)
         pcp_sharded_group_ids = get_sharded_mamba_group_ids(kv_cache_config)
-        # DCP groups enumerate PCP workers first, even when TP >= DCP.
-        # Give each worker its own completion key for the local shard.
-        pcp_shard_namespace = ""
-        if pcp_size > 1 and dcp_size > 1:
+        # With TP1 and PCP=DCP, distinct KV owners all have head rank zero.
+        # Their GVA payloads start at offset zero: use separate objects instead
+        # of the shared-region layout used by standalone TP+DCP. Recurrent
+        # states already have separate PCP head-shard keys, not DCP token shards.
+        separate_dcp_shards = parallel.tensor_parallel_size == 1 and pcp_size == dcp_size and dcp_size > 1
+        # Outside the one-to-one TP1 layout, keep each physical PCP/TP
+        # worker's GVA shard addressable through its own completion key.
+        use_physical_shards = pcp_size > 1 and dcp_size > 1 and not separate_dcp_shards
+        if use_physical_shards:
             pcp_sharded_group_ids = set(range(num_groups))
-            pcp_shard_namespace = (
-                f"@pp_size:{pp_size}@tp_size:{parallel.tensor_parallel_size}@dcp_size:{dcp_size}"
-                f"@interleave:{parallel.cp_kv_cache_interleave_size}"
-            )
+        groups = kv_cache_config.kv_cache_groups if kv_cache_config is not None else None
+        raw_block_sizes = infer_group_block_sizes(1, groups)
+        corrected_state_spans = groups is not None and infer_group_block_sizes(1, groups, dcp_size=dcp_size) != [
+            size * dcp_size for size in raw_block_sizes
+        ]
+        namespace = (
+            _cp_layout_namespace(vllm_config, kv_cache_config, grouped_block_size)
+            if separate_dcp_shards or use_physical_shards or corrected_state_spans
+            else ""
+        )
 
         def make_key(group: int, block_hash: str, head: int, stage: int) -> str:
             return make_full_key(model_name, group, block_hash, head, num_groups, stage, pp_size)
 
         return LayerwiseKeyBuilder(
-            make_key, pp_size, pcp_size, pcp_sharded_group_ids, pcp_shard_namespace=pcp_shard_namespace
+            make_key,
+            pp_size,
+            pcp_size,
+            pcp_sharded_group_ids,
+            dcp_size=dcp_size if separate_dcp_shards else 1,
+            dcp_sharded_group_ids=set(range(num_groups)) - pcp_sharded_group_ids if separate_dcp_shards else None,
+            # Old objects may contain overwritten shards; never reuse them.
+            namespace=namespace,
         )
 
     def __init__(

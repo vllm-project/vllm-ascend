@@ -5,6 +5,7 @@
 import __future__
 
 import ast
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -16,7 +17,12 @@ import torch
 
 @pytest.fixture
 def mamba_state_cls():
-    return type("MambaHybridModelState", (), {})
+    class MambaHybridModelState:
+        # The early-copy context manager wraps this RecoverSSM stand-in.
+        def postprocess_state(self, *args, **kwargs):
+            pass
+
+    return MambaHybridModelState
 
 
 @pytest.fixture
@@ -24,6 +30,11 @@ def runner_cls(mamba_state_cls):
     source = Path(__file__).resolve().parents[3] / "vllm_ascend/worker/v2/model_runner.py"
     tree = ast.parse(source.read_text())
     cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "NPUModelRunner")
+    copy_ctx = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "early_num_computed_tokens_copy"
+    )
     init = next(node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == "__init__")
     assignment = next(
         node
@@ -49,13 +60,24 @@ def runner_cls(mamba_state_cls):
     cls.bases = [ast.Name(id="Parent", ctx=ast.Load())]
 
     class Parent:
+        model_state: Any
         device_count: int
         events: list[str]
         num_computed_tokens_cpu: torch.Tensor
 
-        def postprocess_sampled(self, idx_mapping, sampled_tokens, num_sampled, num_rejected, query_start_loc=None):
+        def postprocess_sampled(
+            self,
+            idx_mapping,
+            sampled_tokens,
+            num_sampled,
+            num_rejected,
+            query_start_loc=None,
+            draft_tokens=None,
+        ):
             self.last_idx_mapping = idx_mapping
             self.device_count -= num_rejected
+            # Mirror the upstream post_update -> postprocess_state order.
+            self.model_state.postprocess_state(idx_mapping, num_sampled, self.device_count)
             self.events.append("reject")
 
         def postprocess_num_computed_tokens(self, batch):
@@ -70,12 +92,13 @@ def runner_cls(mamba_state_cls):
         "Parent": Parent,
         "MambaHybridModelState": mamba_state_cls,
         "QWEN_FA3_TARGETS": {"Qwen3_5ForConditionalGeneration"},
+        "contextmanager": contextmanager,
     }
     utils = ast.parse((source.parents[2] / "utils.py").read_text())
     predicate = next(
         node for node in utils.body if isinstance(node, ast.FunctionDef) and node.name == "is_deepseek_v41"
     )
-    module = ast.fix_missing_locations(ast.Module(body=[predicate, cls], type_ignores=[]))
+    module = ast.fix_missing_locations(ast.Module(body=[predicate, copy_ctx, cls], type_ignores=[]))
     exec(compile(module, str(source), "exec", flags=__future__.annotations.compiler_flag), namespace)
     return namespace["NPUModelRunner"]
 
@@ -100,7 +123,7 @@ def test_exact_counts_after_rejection_or_chunk(
     runner = runner_cls.__new__(runner_cls)
     runner.use_pp = use_pp
     runner.is_last_pp_rank = False
-    runner.model_state = object()
+    runner.model_state = SimpleNamespace(postprocess_state=lambda *args, **kwargs: None)
     runner.num_speculative_steps = steps
     runner.model_config = SimpleNamespace(
         architecture=architecture, hf_config=SimpleNamespace(architectures=[architecture])
@@ -129,9 +152,14 @@ def test_exact_counts_after_rejection_or_chunk(
     runner._update_seq_lens_cpu(scheduler, ["cached", "new"])
     needs_sync = owns_speculator or runner.sync_spec_pp_cpu_counts
     copies = runner.sync_spec_pp_cpu_counts if prefill_chunk else needs_sync
-    expected_events = ["advance" if prefill_chunk else "reject"]
-    if copies:
-        expected_events.append("copy")
+    if prefill_chunk:
+        expected_events = ["advance"]
+        if copies:
+            expected_events.append("copy")
+    else:
+        # The early D2H copy precedes the parent's post_update bookkeeping.
+        expected_events = ["copy"] if copies else []
+        expected_events.append("reject")
     if needs_sync:
         expected_events.append("wait")
     assert runner.events == expected_events
@@ -157,7 +185,8 @@ def test_deferred_mamba_postprocess_restores_batch_rows(
     runner = runner_cls.__new__(runner_cls)
     runner.use_pp = use_pp
     runner.is_last_pp_rank = last_rank
-    runner.model_state = mamba_state_cls() if hybrid else object()
+    plain_state = SimpleNamespace(postprocess_state=lambda *args, **kwargs: None)
+    runner.model_state = mamba_state_cls() if hybrid else plain_state
     runner.cache_config = SimpleNamespace(mamba_cache_mode=cache_mode)
     runner.speculator = None
     runner.sync_spec_pp_cpu_counts = False

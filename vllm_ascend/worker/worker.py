@@ -294,9 +294,6 @@ class NPUWorker(GPUWorker):
     def get_compilation_match_table(self) -> dict[str, int]:
         raise NotImplementedError("GPUWorker.get_compilation_match_table is not validated on Ascend.")
 
-    def get_encoder_timing_stats(self) -> dict[str, dict[str, float | int]]:
-        raise NotImplementedError("GPUWorker.get_encoder_timing_stats is not validated on Ascend.")
-
     def annotate_profile(self, scheduler_output):
         raise NotImplementedError("GPUWorker.annotate_profile is not validated on Ascend.")
 
@@ -462,6 +459,10 @@ class NPUWorker(GPUWorker):
     def _start_weight_update(self, is_draft: bool = False) -> None:
         self._check_nz_disabled()
         super()._start_weight_update(is_draft=is_draft)
+
+    def finish_weight_update(self) -> None:
+        super().finish_weight_update()
+        self._refresh_recurrent_gate_biases()
 
     def shutdown(self) -> None:
         model = getattr(getattr(self, "model_runner", None), "model", None)
@@ -1080,17 +1081,21 @@ class NPUWorker(GPUWorker):
                 if not any(x in compile_range for x in all_sizes):
                     warmup_sizes.append(compile_range.end)
 
-        for size in sorted(warmup_sizes, reverse=True):
-            logger.info("Compile and warming up model for size %d", size)
-            self.model_runner._dummy_run(size)
-
         from vllm_ascend.model_executor.warmup.kernel_warmup import kernel_warmup
 
-        kernel_warmup(self)
-
+        eplb = getattr(self.model_runner, "eplb", None)
         npugraph_memory_bytes = 0
-        if not self.model_config.enforce_eager:
-            npugraph_memory_bytes = self.model_runner.capture_model()
+        # Warmup and graph-capture forwards hold dummy routing counts and must
+        # neither advance the EPLB step clock nor pollute expert_load_pass.
+        with eplb.suppress() if eplb is not None else nullcontext():
+            for size in sorted(warmup_sizes, reverse=True):
+                logger.info("Compile and warming up model for size %d", size)
+                self.model_runner._dummy_run(size)
+
+            kernel_warmup(self)
+
+            if not self.model_config.enforce_eager:
+                npugraph_memory_bytes = self.model_runner.capture_model()
 
         # Suggest an optimal --kv-cache-memory value for future runs.
         # Only emitted when we ran full profiling (kv_cache_memory_bytes was not
@@ -1410,8 +1415,21 @@ class NPUWorker(GPUWorker):
     def update_config(self, overrides: dict[str, Any]) -> None:
         self.model_runner.update_config(overrides)
 
+    def _refresh_recurrent_gate_biases(self) -> None:
+        # TODO: Once recurrentGDN supports BF16 self.dt_bias and GDN uses it directly,
+        # remove the derived FP32 bias refresh hooks from weight updates and reloads.
+        if not get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_RECURRENT_FUSION):
+            return
+
+        # Workers without FLA_GDN_RECURRENT_FUSION (e.g. 310P) return before
+        # importing optional GDN dependencies. Keep this import lazy.
+        from vllm_ascend.attention.gdn import refresh_recurrent_gate_biases
+
+        refresh_recurrent_gate_biases(self.model_runner.get_model())
+
     def reload_weights(self, *args, **kwargs) -> None:
         self.model_runner.reload_weights(*args, **kwargs)
+        self._refresh_recurrent_gate_biases()
 
     def check_health(self) -> None:
         logger.debug("check_health starting for rank %s...", self.local_rank)

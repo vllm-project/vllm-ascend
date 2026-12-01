@@ -477,6 +477,9 @@ class TestGLM53Store(unittest.TestCase):
         hit_request = SimpleNamespace(
             request_id="hit", prompt_token_ids=[1] * (tokens + 1), num_tokens=tokens + 1, block_hashes=hashes
         )
+        for group_id in (0, 2, 3, 4):
+            expected = set(scheduler._make_layerwise_hit_check_keys(group_id, block_hash.hex()))
+            self.assertFalse(expected - readable, (group_id, sorted(expected - readable)))
         self.assertEqual(scheduler.get_num_new_matched_tokens(hit_request, 0), (tokens, False))
         self.assertEqual(len(scheduler._make_layerwise_hit_check_keys(2, block_hash.hex())), pp_size * state_shards)
 
