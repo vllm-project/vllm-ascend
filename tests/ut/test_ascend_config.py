@@ -26,7 +26,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
-from vllm.config import DeviceConfig, KVTransferConfig
+from vllm.config import DeviceConfig, KVTransferConfig, LoadConfig
 from vllm.config import VllmConfig as _VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 
@@ -2687,6 +2687,21 @@ class TestEngramSharedMemoryDefaults(TestBase):
             self.assertRaisesRegex(ValueError, "requires Ascend A5"),
         ):
             ascend_config.derive_and_validate(config)
+
+    def test_node_owner_rejects_non_dict_loader_options(self):
+        config = VllmConfig(device_config=DeviceConfig(device="cpu"))
+        config.engram_config = SimpleNamespace(cpu_offload=True, dp_shared_memory=True)
+        config.model_config.enable_sleep_mode = False
+        ascend_config = AscendConfig(
+            engram_node_shared_endpoint="/tmp/owner.sock",
+            engram_node_shared_generation="gen",
+            sparse_kv_offload_config=SparseKVOffloadConfig(),
+        )
+        with patch("vllm_ascend.ascend_config.is_950", return_value=True):
+            for value in (None, "null"):
+                config.load_config = LoadConfig(model_loader_extra_config=value)
+                with self.subTest(value=value), self.assertRaisesRegex(ValueError, "model_loader_extra_config"):
+                    ascend_config.derive_and_validate(config)
 
     def test_shared_tables_are_derived_for_mrv2_dp_or_pcp(self):
         topologies = (

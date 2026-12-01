@@ -835,10 +835,13 @@ class AscendConfig:
                 raise ValueError("Node-shared Engram currently supports TP1/PP1 full tables")
             if vc.model_config.enable_sleep_mode:
                 raise ValueError("Node-shared Engram does not support sleep mode")
+            loader_options = vc.load_config.model_loader_extra_config
+            if not isinstance(loader_options, dict):
+                raise ValueError("Node-shared Engram requires model_loader_extra_config to be a dict")
             if (
                 vc.load_config.load_format not in ("auto", "safetensors")
                 or vc.load_config.safetensors_load_strategy not in (None, "lazy")
-                or vc.load_config.model_loader_extra_config.get("enable_multithread_load")
+                or loader_options.get("enable_multithread_load")
             ):
                 raise ValueError("Node-shared Engram requires default lazy safetensors loading")
         elif self.engram_node_shared_generation is not None:
