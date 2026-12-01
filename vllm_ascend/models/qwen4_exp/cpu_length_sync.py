@@ -67,8 +67,18 @@ def can_skip_qwen_cpu_length_sync(runner: Any) -> bool:
         ascend_state_builder = getattr(ascend_qsa, "AscendQSAStateMetadataBuilder", None)
         if isinstance(ascend_state_builder, type) and issubclass(ascend_state_builder, QSAMetadataBuilder):
             qsa_state_builders += (ascend_state_builder,)
+        # Ascend installs its own QSA metadata builder, a subclass of the
+        # upstream one, through ``AscendQSABackend.get_builder_cls()``. The
+        # exact-type whitelist above therefore never matches on this backend.
+        # Accept the audited subclass as well: it only adds the prefill
+        # request plan and reads the scheduler CPU length upper bound, never
+        # an exact device-count mirror.
+        qsa_builders: tuple[type, ...] = (Qwen4ExpQSAMetadataBuilder,)
+        ascend_qsa_builder = getattr(ascend_qsa, "AscendQSAMetadataBuilder", None)
+        if isinstance(ascend_qsa_builder, type) and issubclass(ascend_qsa_builder, Qwen4ExpQSAMetadataBuilder):
+            qsa_builders += (ascend_qsa_builder,)
         allowed_builders = {
-            AscendQSABackend: (Qwen4ExpQSAMetadataBuilder,),
+            AscendQSABackend: qsa_builders,
             QSAStateBackend: qsa_state_builders,
             AscendGDNAttentionBackend: (AscendGDNAttentionMetadataBuilder,),
             AscendGDNHostMetadataBackend: (AscendGDNHostMetadataBuilder,),
