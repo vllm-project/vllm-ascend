@@ -49,7 +49,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.request_state impo
     RequestTracker,
     normalize_block_ids_by_group,
 )
-from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_mtp import draft_key_suffixes, transfers_mtp_cache
 
 
 def _new_req_prefill_tokens(request: NewRequestData) -> list[int]:
@@ -62,6 +62,7 @@ def _new_req_prefill_tokens(request: NewRequestData) -> list[int]:
 
 class KVPoolScheduler:
     shared_pool_enabled = False
+    shared_mtp_lookahead: int | None = None
 
     def __init__(
         self,
@@ -70,6 +71,8 @@ class KVPoolScheduler:
         kv_cache_config: KVCacheConfig | None = None,
     ):
         self.vllm_config = vllm_config
+        if transfers_mtp_cache(vllm_config):
+            self.shared_mtp_lookahead = vllm_config.num_prefill_lookahead_tokens
         self.use_layerwise = use_layerwise
         self.kv_cache_config = kv_cache_config
         extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
@@ -1108,9 +1111,13 @@ class KVPoolScheduler(BaseKVPoolScheduler):
             return None
         if self.client is None or self.client.closed:
             self.client = LookupKeyClient(self.vllm_config)
+        kwargs = {}
+        if self.shared_mtp_lookahead is not None:
+            kwargs["draft_suffixes"] = draft_key_suffixes(request, self.hash_block_size, self.shared_mtp_lookahead)
         return self.client.lookup(
             token_len,
             request.block_hashes,
             self.kv_cache_group_ids,
             hbm_hit_tokens=num_computed_tokens,
+            **kwargs,
         )

@@ -12,9 +12,9 @@ from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key import LookupKeyServer
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import KVPoolScheduler
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_mtp import transfers_mtp_cache
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer import (
     shared_pool_uses_layerwise,
-    transfers_mtp_cache,
     validate_shared_pool,
 )
 from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import PoolPDMetadata, PoolPDWorkerMetadata

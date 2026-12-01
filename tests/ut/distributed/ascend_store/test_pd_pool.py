@@ -13,6 +13,7 @@ from vllm.v1.request import RequestStatus
 from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolTailSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import KeyMetadata, ReqMeta
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout import RequestStateLayout
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_mtp import draft_key_suffixes
 from vllm_ascend.distributed.kv_transfer.pd_pool.connector import LayerwisePoolConnector
 from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import (
     POOL_PD_MTP_PROTOCOL,
@@ -238,15 +239,23 @@ def test_pd_tail_and_full_block_copy_and_retention(monkeypatch, layerwise, lengt
 
 
 @pytest.mark.parametrize("layerwise", [False, True])
-@pytest.mark.parametrize("cache_end", [4, 7, 8])
+@pytest.mark.parametrize("cache_end", [4, 5, 7, 8])
 def test_mtp_handoff_transfers_draft_history_without_changing_target_keys(monkeypatch, layerwise, cache_end):
     monkeypatch.setattr(torch, "npu", SimpleNamespace(Event=MagicMock), raising=False)
     backend = MemoryBackend()
     hashes = [b"h2", b"h4", b"h6", b"h8"][: cache_end // 2]
     prompt_tokens = cache_end + 1
-    source = PoolPDRequest("p", prompt_tokens, "prompt", [[1, 2]], hashes, cache_tokens=cache_end)
+    suffixes = draft_key_suffixes(request(list(range(prompt_tokens))), 2, 1, cache_end)
+    source = PoolPDRequest(
+        "p", prompt_tokens, "prompt", [[1, 2]], hashes, cache_tokens=cache_end, draft_key_suffixes=suffixes
+    )
     full = ReqMeta(
-        "p", block_ids_by_group=[[1, 2]], block_hashes=hashes, can_save=True, save_end_token=cache_end // 4 * 4
+        "p",
+        block_ids_by_group=[[1, 2]],
+        block_hashes=hashes,
+        draft_key_suffixes=suffixes,
+        can_save=True,
+        save_end_token=cache_end // 4 * 4,
     )
     for rank in range(2):
         common, caches = transfer(backend, 2, rank, layerwise, True, mtp=True)
@@ -262,7 +271,9 @@ def test_mtp_handoff_transfers_draft_history_without_changing_target_keys(monkey
         producer.finish()
     common, actual = transfer(backend, 2, 0, False, False, mtp=True)
     _, expected = transfer(MemoryBackend(), 2, 0, False, True, mtp=True)
-    receive = PoolPDRequest("d", prompt_tokens, "prompt", [[1, 2]], hashes, cache_tokens=cache_end)
+    receive = PoolPDRequest(
+        "d", prompt_tokens, "prompt", [[1, 2]], hashes, cache_tokens=cache_end, draft_key_suffixes=suffixes
+    )
     consumer = PoolPDWorker(SimpleNamespace(shared_pool=common, tp_rank=0))
     consumer.start_load(PoolPDMetadata(step(), receives=[receive]))
     assert consumer.take_results().finished_recving == {"d"}
@@ -272,18 +283,34 @@ def test_mtp_handoff_transfers_draft_history_without_changing_target_keys(monkey
             wanted = reference[2:6].transpose(0, 1).flatten(1, 2)
             torch.testing.assert_close(flattened[:, :cache_end], wanted[:, :cache_end], rtol=0, atol=0)
             assert (flattened[:, cache_end:] == -99).all()
-    assert common.lookup(4, hashes) == (4 if cache_end >= 6 else 0)
-    assert common.lookup(4, [b"h2", b"h4", b"other-next-token"]) == 0
+    # Only the first successor is consumed. The rest of its block can diverge.
+    assert common.lookup(4, [b"h2", b"h4", b"different"], [2, 4]) == (4 if cache_end >= 5 else 0)
+    assert common.lookup(4, hashes, [2, 99]) == 0
+    assert common.lookup(4, hashes, [2]) == 0
     assert not backend.leases
 
 
-def test_mtp_handoff_rejects_target_only_protocol():
+def test_mtp_suffixes_cover_actual_lookahead_and_side_inputs():
+    a = request([0, 1, 2, 3, 4, 5, 6])
+    b = request([0, 1, 2, 3, 4, 55, 6])
+    assert draft_key_suffixes(a, 4, 1) == draft_key_suffixes(b, 4, 1) == [4]
+    assert draft_key_suffixes(a, 4, 2) != draft_key_suffixes(b, 4, 2)
+    assert draft_key_suffixes(a, 4, 2, token_limit=5) == []
+    for req in (a, b):
+        req.mm_features = [SimpleNamespace(identifier="image", mm_position=SimpleNamespace(offset=4, length=1))]
+    assert draft_key_suffixes(a, 4, 1) == draft_key_suffixes(b, 4, 1)
+    b.mm_features[0].identifier = "another-image"
+    assert draft_key_suffixes(a, 4, 1) != draft_key_suffixes(b, 4, 1)
+
+
+@pytest.mark.parametrize("protocol", [POOL_PD_PROTOCOL, "ascend_shared_mtp_v1"])
+def test_mtp_handoff_rejects_incompatible_draft_keys(protocol):
     consumer = PoolPDScheduler(MagicMock(), transfer_mtp=True, mtp_tokens=3)
     req = request(
         [1, 2, 3, 4],
         kv_transfer_params=dict(
             do_remote_prefill=True,
-            pool_pd_protocol=POOL_PD_PROTOCOL,
+            pool_pd_protocol=protocol,
             remote_num_prompt_tokens=4,
             pool_pd_mtp_tokens=3,
         ),
@@ -795,11 +822,21 @@ def test_pd_allocation_failure_does_not_abort_forward_or_ack_missing_handoff(mon
         return [0] * len(keys) if bad_keys.intersection(keys) else alloc(keys, sizes, ttl)
 
     monkeypatch.setattr(backend, "batch_alloc", reject_bad)
-    saves = [
-        ReqMeta(r.request_id, block_ids_by_group=r.block_ids, block_hashes=r.block_hashes, can_save=True,
-                save_end_token=4, event_id=i)
-        for i, r in enumerate((bad, good), 1)
-    ] if full else []
+    saves = (
+        [
+            ReqMeta(
+                r.request_id,
+                block_ids_by_group=r.block_ids,
+                block_hashes=r.block_hashes,
+                can_save=True,
+                save_end_token=4,
+                event_id=i,
+            )
+            for i, r in enumerate((bad, good), 1)
+        ]
+        if full
+        else []
+    )
     worker.prepare(PoolPDMetadata(step(*saves), tails=[bad, good]))
     worker.finish()
     assert worker.pending_handoff_result.failed_handoffs == {"bad"}

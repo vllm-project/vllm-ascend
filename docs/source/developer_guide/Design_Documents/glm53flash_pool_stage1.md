@@ -123,7 +123,7 @@ storage for this Flash configuration.
 
 `shared_draft_names` identifies draft attention and auxiliary indexer owners.
 Target objects keep their existing layout. Separate draft objects commit to
-the following prefix hash when MTP consumes the next token, with a
+the current Core block hash plus the drafter’s prefill lookahead, with a
 request-specific key at the terminal handoff boundary. A worker-generated
 manifest describes the restored groups.
 
