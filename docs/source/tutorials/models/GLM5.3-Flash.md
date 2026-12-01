@@ -109,23 +109,6 @@ Inside the container, set `MODEL_PATH=/models` in the serving scripts.
 
 `IMAGE` selects the software build; `NAME` identifies the container on its host.
 
-<a id="glm53-flash-host-network"></a>
-
-With `--net=host`, `LOCAL_IP` is this host's peer-reachable communication IP,
-and `NIC_NAME` is the interface that owns it. After starting each container, inspect them inside it before configuring
-multi-node or PD serving:
-
-```shell
-ip -br -4 addr
-ip route get "<PEER_HOST_IP>"
-```
-
-Replace `<PEER_HOST_IP>` with the other host's communication IP.
-The route's `src` and `dev` identify the selected source IP and interface.
-Confirm they are the intended communication network on both hosts. Use that
-interface for the socket variables and its IP for `HCCL_IF_IP` and
-`VLLM_HOST_IP`.
-
 `--rm` removes the container when its main process exits. For a container that
 you want to reuse, omit `--rm`; resume it with `docker start -ai "$NAME"`.
 To leave an attached session without stopping it, use Ctrl-P followed by Ctrl-Q.
@@ -546,8 +529,18 @@ role scripts on each node. Use this tutorial's launcher, rather than a different
 copy found in an older image; its arguments and DP1 handling are part of these
 examples. Use `python3` in the same environment as `vllm`.
 
-Use the host IP and interface identified in [Installation](#glm53-flash-host-network)
-for the role scripts below.
+With `--net=host`, `LOCAL_IP` is this host's peer-reachable communication IP,
+and `NIC_NAME` is the interface that owns it. Inspect them inside the container:
+
+```shell
+ip -br -4 addr
+ip route get "<PEER_HOST_IP>"
+```
+
+The route's `src` and `dev` identify the selected source IP and interface.
+Confirm they are the intended communication network on both hosts. Use that
+interface for the socket variables and its IP for `HCCL_IF_IP` and
+`VLLM_HOST_IP`.
 
 ```python
 import argparse
