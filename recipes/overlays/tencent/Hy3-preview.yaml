@@ -28,8 +28,6 @@ variants:
           - --served-model-name
           - hy3-preview
           - --enable-ep-weight-filter
-          - --speculative-config
-          - '{"method":"mtp","num_speculative_tokens":1,"enforce_eager":true}'
           - --max-model-len
           - "32768"
           - --max-num-seqs
@@ -44,6 +42,14 @@ variants:
 strategy_hardware:
   single_node_tep:
     ascend_910c: supported
+
+features:
+  spec_decoding:
+    hardware_overrides:
+      ascend_910c:
+        args:
+          - --speculative-config
+          - '{"method":"mtp","num_speculative_tokens":1,"enforce_eager":true}'
 
 presets:
   a3_bf16:
@@ -61,6 +67,7 @@ presets:
       features:
         tool_calling: true
         reasoning: true
+        spec_decoding: true
     remove_args: [--trust-remote-code]
 
 hardware_notes:
