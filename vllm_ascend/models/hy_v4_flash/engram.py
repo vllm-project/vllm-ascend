@@ -25,7 +25,8 @@ from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.device.device_config import is_950
 
-from .attention_ops import uses_decode_fusions
+from .attention_metadata import get_flash_attention_metadata
+from .attention_ops import is_decode_batch, uses_decode_fusions
 from .config import uses_prefill_ops
 
 _CANN_ENGRAM_MAX_TOKENS = 512
@@ -33,9 +34,6 @@ _CANN_RMS_ALIGNMENT = 32
 
 
 def _engram_inverse_rms(value, weight, epsilon, use_cann, *, layer_name=None):
-    from .attention import get_flash_attention_metadata
-    from .attention_ops import is_decode_batch
-
     if is_decode_batch(get_flash_attention_metadata(layer_name)):
         return torch_npu.npu_rms_norm(value, weight, epsilon)[1]
     if (
@@ -680,9 +678,6 @@ class FlashEngram(nn.Module):
         return result
 
     def forward(self, hidden, hashes, embedding_rows=None):
-        from .attention import get_flash_attention_metadata
-        from .attention_ops import is_decode_batch
-
         if (
             is_decode_batch(get_flash_attention_metadata(self.metadata_layer_name))
             and hidden.device.type == "npu"
@@ -880,9 +875,6 @@ class FlashEngram(nn.Module):
         return hidden + result.masked_fill((hashes < 0).all(-1)[:, None, None], 0)
 
     def _forward_decode(self, hidden, hashes, embedding_rows=None):
-        from .attention import get_flash_attention_metadata
-        from .attention_ops import is_decode_batch
-
         native_norm = is_decode_batch(get_flash_attention_metadata(self.metadata_layer_name))
         rows = self.multi_head_embedding(hashes) if embedding_rows is None else embedding_rows
         eps = torch.finfo(torch.float32).eps

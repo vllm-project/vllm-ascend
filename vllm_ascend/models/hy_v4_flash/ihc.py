@@ -15,7 +15,7 @@ from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.logger import init_logger_ascend
 
-from .attention import get_flash_attention_metadata
+from .attention_metadata import get_flash_attention_metadata
 from .attention_ops import is_decode_batch
 
 

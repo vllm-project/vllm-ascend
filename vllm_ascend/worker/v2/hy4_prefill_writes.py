@@ -43,10 +43,12 @@ class PrefillWrites:
         _install_write_hooks()
 
     def for_step(self, runner, output):
+        from vllm_ascend.models.hy_v4_flash.model_state import FlashModelState
+
         sampler = runner.sampler
         if (
             output.scheduled_new_reqs
-            and type(runner.model_state).__name__ == "FlashModelState"
+            and type(runner.model_state) is FlashModelState
             and sampler is not None
             and len(sampler.logits_processors) == 3
             and all(
