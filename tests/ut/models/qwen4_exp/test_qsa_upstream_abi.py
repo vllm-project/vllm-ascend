@@ -441,18 +441,23 @@ def test_qwen_model_state_scopes_full_graph_to_parent_build(monkeypatch):
     state = AscendQwen4ExpModelState.__new__(AscendQwen4ExpModelState)
     adapter = Mock()
     state.qsa_prepared_input_adapter = adapter
+    state._use_triton_indexer_metadata = True
     observed = []
 
     def build(*args, **kwargs):
-        observed.append(qsa._qsa_full_graph_replay.get())
+        observed.append((qsa._qsa_full_graph_replay.get(), qsa._use_triton_indexer_metadata.get()))
         return {}
 
     monkeypatch.setattr(AscendMambaHybridModelState, "prepare_attn", build)
     state.prepare_attn(None, CUDAGraphMode.FULL)
-    assert not qsa._qsa_full_graph_replay.get()
+    state.prepare_attn(None, cudagraph_mode=CUDAGraphMode.NONE, for_capture=True)
     state.prepare_attn(None, cudagraph_mode=CUDAGraphMode.NONE)
-    assert observed == [True, False]
-    assert [call.kwargs["full_graph"] for call in adapter.prepare_attention_metadata.call_args_list] == observed
+    assert observed == [(True, False), (False, False), (False, True)]
+    assert not qsa._qsa_full_graph_replay.get()
+    assert not qsa._use_triton_indexer_metadata.get()
+    assert [call.kwargs["full_graph"] for call in adapter.prepare_attention_metadata.call_args_list] == [
+        full_graph for full_graph, _ in observed
+    ]
 
 
 @pytest.mark.parametrize("full_graph", [True, False])

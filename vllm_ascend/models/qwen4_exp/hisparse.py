@@ -26,7 +26,14 @@ from vllm_ascend.attention.sfa_hisparse import (
     finish_hisparse_kv_update,
 )
 
-from .gbsa import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE, GBSA_RESIDUAL_TOKENS, qsa_gbsa_attention
+from .gbsa import (
+    GBSA_COMPRESS_RATIO,
+    GBSA_PAGE_SIZE,
+    GBSA_RESIDUAL_TOKENS,
+    prepare_qsa_gbsa_inputs,
+    qsa_gbsa_attention,
+    run_packed_qsa_gbsa,
+)
 from .lightning_indexer import QSAIndexerMetadataProtocol
 from .qsa import AscendQSABackend, AscendQwen4ExpQSAAttention, _store_qsa_cache_rows
 
@@ -165,11 +172,10 @@ def _attend_resolved_rows(
     physical: torch.Tensor,
     num_kv_heads: int,
     output: torch.Tensor,
-) -> None:
+) -> torch.Tensor:
     """Pack the resolver's BF16 token rows into pages for GBSA."""
-    num_queries, _, dim = query.shape
+    num_queries = query.shape[0]
     width = physical.shape[1]
-    pages = (width + GBSA_PAGE_SIZE - 1) // GBSA_PAGE_SIZE
     # Physical IDs include inter-block gaps in the hot cache's row space.
     blocks, block_size, _ = packed.shape
     row_stride = packed.stride(1)
@@ -181,22 +187,35 @@ def _attend_resolved_rows(
     # group order and leaving the causal tail after all complete groups.
     lanes = torch.arange(width, device=physical.device, dtype=torch.float32)
     order = torch.where(valid, lanes, lanes + width).argsort(dim=1)
-    indices = torch.nn.functional.pad(physical.gather(1, order), (0, pages * GBSA_PAGE_SIZE - width), value=-1)
-    rows = packed.as_strided((num_rows, num_kv_heads, 2 * dim), (row_stride, 2 * dim, 1))
-    selected = rows.index_select(0, indices.clamp_min(0).long().flatten())
-    selected.masked_fill_(indices.reshape(-1, 1, 1) < 0, 0)
-    key, value = selected.reshape(num_queries * pages, GBSA_PAGE_SIZE, num_kv_heads, 2 * dim).split(dim, dim=-1)
+    indices = physical.gather(1, order)
+    counts = (lengths // GBSA_COMPRESS_RATIO).expand(num_kv_heads, -1).contiguous()
+    cu_q = torch.arange(num_queries + 1, device=query.device, dtype=torch.int64)
+    return run_packed_qsa_gbsa(query, packed, indices, counts, lengths, None, cu_q, output)
 
-    group_ids = torch.arange(width // GBSA_COMPRESS_RATIO, device=query.device, dtype=torch.int32)
-    tail_start = lengths[:, None] // GBSA_COMPRESS_RATIO * GBSA_COMPRESS_RATIO
-    tail = tail_start + torch.arange(GBSA_RESIDUAL_TOKENS, device=query.device, dtype=torch.int32)
-    compact = torch.cat((group_ids.expand(num_queries, -1), tail.masked_fill(tail >= lengths[:, None], -1)), dim=1)
-    table = torch.arange(num_queries * pages, device=query.device, dtype=torch.int32).reshape(num_queries, pages)
-    requests = torch.arange(num_queries, device=query.device, dtype=torch.int32)
-    qsa_gbsa_attention(
-        query, key.contiguous(), value.contiguous(), compact, table, requests, lengths - 1, lengths, output
+
+def attend_resident_qsa(
+    query: torch.Tensor,
+    resident: torch.Tensor,
+    compact: torch.Tensor,
+    block_table: torch.Tensor,
+    request_states: torch.Tensor,
+    inputs: QSAIndexerMetadataProtocol,
+    num_reqs: int,
+    num_kv_heads: int,
+    output: torch.Tensor,
+) -> torch.Tensor:
+    # LI-v2 metadata uses batch order, while the connector indexes its table
+    # by persistent request state. Translate only the active request rows.
+    table = block_table.index_select(0, request_states[:num_reqs].long())
+    groups, counts, visible, cu_q, source_table = prepare_qsa_gbsa_inputs(
+        compact,
+        inputs.logical_positions[: query.shape[0]],
+        inputs.seq_lens[:num_reqs],
+        inputs.token_to_req[: query.shape[0]],
+        table,
+        num_kv_heads,
     )
-    output.masked_fill_(lengths[:, None, None] == 0, 0)
+    return run_packed_qsa_gbsa(query, resident, groups, counts, visible, source_table, cu_q, output)
 
 
 def run_qsa_hisparse(
@@ -224,17 +243,41 @@ def run_qsa_hisparse(
     num_decode_tokens = metadata.num_decode_tokens
     if num_decode_tokens:
         decode = slice(num_decode_tokens)
-        logical = group.logical_topk_indices[decode]
-        logical.copy_(_expand_decode_indices(compact[decode]))
-        group.set_logical_topk_ready(0)
-        physical = cache.swap_in(
-            metadata.req_id_per_token[decode],
-            block_table=cache.source_block_table,
-            logical_topk_indices=logical,
-            block_size=metadata.block_size,
-            num_valid_rows=metadata.query_start_loc[-1:],
-        )
-        _attend_resolved_rows(query[decode], group.physical_kv_cache(0), physical, layer.num_kv_heads, output[decode])
+        decode_output = output[decode]
+        # Replay resolves live residency before packing the selected physical rows.
+        if (
+            not metadata.hisparse_for_capture
+            and num_decode_tokens == num_tokens
+            and cache.all_context_pages_resident
+            and resident.shape[1] == GBSA_PAGE_SIZE
+        ):
+            # Core binds the residency table and request states during cache initialization.
+            lengths = attend_resident_qsa(
+                query[decode],
+                resident,
+                compact,
+                cast(torch.Tensor, cache.block_table),
+                cast(torch.Tensor, cache.runtime.request_state_indices),
+                indexer_metadata,
+                metadata.num_reqs,
+                layer.num_kv_heads,
+                decode_output,
+            )
+        else:
+            logical = group.logical_topk_indices[decode]
+            logical.copy_(_expand_decode_indices(compact[decode]))
+            group.set_logical_topk_ready(0)
+            physical = cache.swap_in(
+                metadata.req_id_per_token[decode],
+                block_table=cache.source_block_table,
+                logical_topk_indices=logical,
+                block_size=metadata.block_size,
+                num_valid_rows=metadata.query_start_loc[-1:],
+            )
+            lengths = _attend_resolved_rows(
+                query[decode], group.physical_kv_cache(0), physical, layer.num_kv_heads, decode_output
+            )
+        decode_output.masked_fill_(lengths[:, None, None] == 0, 0)
     if num_decode_tokens == num_tokens:
         return
 

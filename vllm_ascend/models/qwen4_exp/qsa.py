@@ -846,9 +846,35 @@ upstream_qsa.Qwen4ExpQSABackend = AscendQSABackend  # type: ignore[attr-defined]
 # required before LightningIndexer or the Triton QSA selector consumes them.
 QSAIndexerBackend.uses_descriptor_cache_view = True
 
-# The indexer module selects its Triton metadata builder at import time. The
-# upstream kernel uses CUDA PDL intrinsics, so Ascend uses the Torch path.
-qsa_indexer.build_qsa_metadata = qsa_indexer._build_qsa_metadata_torch
+# The upstream builder resolves the metadata function from its module globals.
+# Scope the Triton path to the active model's attention preparation.
+_use_triton_indexer_metadata = ContextVar("qwen4_use_triton_indexer_metadata", default=False)
+
+
+@contextmanager
+def use_triton_qsa_indexer_metadata(enabled: bool) -> Iterator[None]:
+    token = _use_triton_indexer_metadata.set(enabled)
+    try:
+        yield
+    finally:
+        _use_triton_indexer_metadata.reset(token)
+
+
+def _build_qsa_indexer_metadata(common: CommonAttentionMetadata, *buffers, **kwargs):
+    if (
+        _use_triton_indexer_metadata.get()
+        and common.max_query_len == 1
+        and 0 < common.num_actual_tokens == common.num_reqs
+        and common.query_start_loc.device.type == "npu"
+        and not cast(torch.Tensor, common.is_prefilling).any()
+    ):
+        # Core disables CUDA PDL on Ascend. One launch fills positions, slots
+        # and compression work for this indexer cache group.
+        return qsa_indexer.build_qsa_metadata_triton(common, *buffers, **kwargs)
+    return qsa_indexer._build_qsa_metadata_torch(common, *buffers, **kwargs)
+
+
+qsa_indexer.build_qsa_metadata = _build_qsa_indexer_metadata
 
 
 class AscendPCPQSAIndexerMetadataBuilder(QSAIndexerMetadataBuilder):
