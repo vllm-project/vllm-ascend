@@ -4890,6 +4890,25 @@ class TestKVPoolWorkerReachableMasks(unittest.TestCase):
             request.load_masks = load_masks
         return request
 
+    def test_store_mask_preparation_preserves_publication_barrier_on_error(self):
+        worker = self._make_worker()
+        worker.tp_size = 2
+        worker.pcp_size = 1
+        request = self._make_request()
+        metadata = AscendConnectorMetadata(set(), set())
+        metadata.requests.append(request)
+        worker._compute_reachable_store_masks = MagicMock(side_effect=ValueError("invalid store mask"))
+        worker.process_layer_data = MagicMock()
+
+        with patch(
+            "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker.get_tp_group"
+        ) as get_tp_group:
+            with self.assertRaisesRegex(ValueError, "invalid store mask"):
+                worker.prepare_layerwise_step(metadata)
+            get_tp_group.return_value.barrier.assert_called_once_with()
+
+        worker.process_layer_data.assert_not_called()
+
     def test_compute_reachable_store_masks_fallbacks(self):
         worker = self._make_worker()
         request = self._make_request()
@@ -4930,6 +4949,8 @@ class TestKVPoolWorkerReachableMasks(unittest.TestCase):
                     save_end_token=end,
                     num_prompt_tokens=prompt,
                 )
+                np.testing.assert_array_equal(worker._compute_reachable_store_masks(request)[0], expected)
+                request.block_ids_by_group_np = None
                 self.assertEqual(worker._compute_reachable_store_masks(request), (expected,))
 
     def test_alloc_gvas_for_save_respects_store_mask(self):
