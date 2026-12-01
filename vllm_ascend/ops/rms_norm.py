@@ -92,7 +92,9 @@ def rms_norm_cast_pair(
     if op is None:
         return None
     if x.dtype == torch.float32:
-        return op(x, weight, float(eps), 1, 0, 0)
+        # write_y_fp32=1 keeps the pair contract: both returned tensors are
+        # written by the kernel, so callers may read either output.
+        return op(x, weight, float(eps), 1, 0, 1)
     return op(x, weight, float(eps), 0)
 
 

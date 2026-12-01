@@ -31,6 +31,12 @@ std::tuple<at::Tensor, at::Tensor> npu_rms_norm_cast(
     at::Tensor y_fp32 = at::empty(x.sizes(), x.options().dtype(at::kFloat));
     EXEC_NPU_CMD(aclnnRmsNormCast, x, gamma, epsilon, rsqrt_mode, tiled,
                  write_y_fp32, y, y_fp32);
+    // The (y, y_fp32) pair is the public contract and callers may read both
+    // tensors. With write_y_fp32=0 the kernel skips the fp32 store, so alias
+    // y_fp32 to y instead of returning the uninitialized at::empty buffer.
+    if (write_y_fp32 == 0) {
+        return {y, y};
+    }
     return {y, y_fp32};
 }
 }  // namespace vllm_ascend

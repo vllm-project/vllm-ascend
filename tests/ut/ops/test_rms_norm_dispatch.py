@@ -59,7 +59,10 @@ def test_auto_dispatch_custom_op_arguments(dtype):
         pair = rms_norm_cast_pair(x, weight, 1e-6)
     if dtype == torch.float32:
         assert pair is outputs
-        op.assert_called_once_with(x, weight, 1e-6, 1, 0, 0)
+        # write_y_fp32=1: the pair contract guarantees both outputs are
+        # written by the kernel (an at::empty second output would expose
+        # uninitialized memory to callers of rms_norm_cast_pair).
+        op.assert_called_once_with(x, weight, 1e-6, 1, 0, 1)
     else:
         assert pair is None
         op.assert_not_called()

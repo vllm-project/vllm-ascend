@@ -109,7 +109,7 @@ def test_fp32_rms_norm_dispatch_and_kill_switch():
     torch.manual_seed(43)
     x = torch.randn(16, 5120, dtype=torch.float32, device="npu")
     gamma = torch.randn(5120, dtype=torch.float32, device="npu")
-    fast, _ = torch.ops._C_ascend.npu_rms_norm_cast(x, gamma, 1e-6, 1, 0, 0)
+    fast, _ = torch.ops._C_ascend.npu_rms_norm_cast(x, gamma, 1e-6, 1, 0, 1)
     with pytest.MonkeyPatch.context() as patch_env:
         patch_env.setenv("VLLM_ASCEND_RMSNORM_PATH", "auto")
         torch.testing.assert_close(rms_norm(x, gamma, 1e-6), fast, rtol=0, atol=0)
@@ -127,11 +127,15 @@ def test_rms_norm_cast_fast_single_output(hidden: int):
     torch.manual_seed(37)
     x = torch.randn(16, hidden, dtype=torch.float32, device="npu")
     gamma = torch.randn(hidden, dtype=torch.float32, device="npu")
-    actual, _ = torch.ops._C_ascend.npu_rms_norm_cast(x, gamma, 1e-6, 1, 0, 0)
+    actual, y_fp32 = torch.ops._C_ascend.npu_rms_norm_cast(x, gamma, 1e-6, 1, 0, 0)
     x64, w64 = x.double(), gamma.double()
     var = x64.pow(2).mean(-1, keepdim=True)
     ref = ((x64 * torch.rsqrt(var + 1e-6)) * w64).float()
     torch.testing.assert_close(actual, ref, rtol=1e-5, atol=1e-6)
+    # write_y_fp32=0: the pair contract still returns a second tensor, so the
+    # kernel must alias it to the computed y instead of leaving it untouched
+    # (an unwritten at::empty would expose uninitialized memory).
+    torch.testing.assert_close(y_fp32, actual, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(
