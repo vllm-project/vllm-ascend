@@ -70,7 +70,9 @@ jobs:
       - name: Checkout vllm-project/vllm-ascend repo
         uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.vllm_ascend_ref || 'main' }}
+          # PR runs must use the current branch tip, not main. Checking out
+          # main would drop the PR's coveragerc / collector changes.
+          ref: ${{ inputs.vllm_ascend_ref || github.event.pull_request.head.sha || github.ref_name }}
           fetch-depth: 0
 
       - name: Checkout coverage helper from main
@@ -85,7 +87,7 @@ jobs:
       - name: Resolve refs and select tests
         id: plan
         env:
-          VLLM_ASCEND_REF: ${{ inputs.vllm_ascend_ref || 'main' }}
+          VLLM_ASCEND_REF: ${{ inputs.vllm_ascend_ref || github.event.pull_request.head.sha || github.ref_name }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           HELPER_SCRIPT: ${{ github.workspace }}/workflow-src/.github/workflows/scripts/resolve_latest_release_branch.py
         run: |
