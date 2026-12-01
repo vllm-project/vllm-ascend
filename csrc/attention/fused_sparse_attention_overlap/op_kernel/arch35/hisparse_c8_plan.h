@@ -17,6 +17,11 @@ class HiSparseC8Plan {
     static constexpr int32_t DEVICE_HIT = -1;
 
 public:
+    struct HotWrite {
+        uint32_t localRow;
+        uint32_t deviceRow;
+    };
+
     __aicore__ inline void Init(GM_ADDR host, GM_ADDR plan, uint32_t hostRows, uint32_t deviceRows, uint32_t stride)
     {
         if (hostRows != 0 && deviceRows != 0 && host != nullptr && plan != nullptr) {
@@ -69,8 +74,9 @@ public:
     // Negative entries below -1 are duplicate readers of the same Host row.
     // Only the resolver-designated writer modifies the shared device cache.
     // The packed row also contains BF16 and FP32 fields, so move it as bytes.
-    __aicore__ inline int64_t CopyRow(AscendC::LocalTensor<int8_t> packed, uint32_t localRow,
-        AscendC::GlobalTensor<int8_t> key, int64_t deviceRow, int32_t source)
+    __aicore__ inline void CopyRow(AscendC::LocalTensor<int8_t> packed, uint32_t localRow,
+        AscendC::GlobalTensor<int8_t> key, int64_t deviceRow, int32_t source,
+        HotWrite *writes, uint32_t &writeCount)
     {
         const int64_t hostRow = source >= 0 ? source : -2 - static_cast<int64_t>(source);
         const bool readHost = source != DEVICE_HIT && hostRow >= 0 && hostRow < hostRows_;
@@ -78,18 +84,20 @@ public:
         const AscendC::DataCopyExtParams params{1, PACKED_BYTES, 0, 0, 0};
         const AscendC::DataCopyPadExtParams<int8_t> padding{true, 0, LOCAL_ROW_BYTES - PACKED_BYTES, 0};
         AscendC::DataCopyPad(packed[localRow * LOCAL_ROW_BYTES], input, params, padding);
-        return readHost && source >= 0 ? deviceRow : -1;
+        if (readHost && source >= 0) {
+            writes[writeCount++] = {localRow, static_cast<uint32_t>(deviceRow)};
+        }
     }
 
     __aicore__ inline void WriteBack(AscendC::GlobalTensor<int8_t> key, AscendC::LocalTensor<int8_t> packed,
-        const int64_t *writeRows, uint32_t rows)
+        const HotWrite *writes, uint32_t writeCount)
     {
         Sync<AscendC::HardEvent::MTE2_MTE3>();
         const AscendC::DataCopyExtParams params{1, PACKED_BYTES, 0, 0, 0};
-        for (uint32_t row = 0; row < rows; ++row) {
-            if (writeRows[row] >= 0) {
-                AscendC::DataCopyPad(key[writeRows[row] * PACKED_BYTES], packed[row * LOCAL_ROW_BYTES], params);
-            }
+        for (uint32_t i = 0; i < writeCount; ++i) {
+            const auto &write = writes[i];
+            AscendC::DataCopyPad(key[static_cast<uint64_t>(write.deviceRow) * PACKED_BYTES],
+                packed[write.localRow * LOCAL_ROW_BYTES], params);
         }
     }
 
