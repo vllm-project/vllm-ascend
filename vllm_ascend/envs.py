@@ -90,6 +90,10 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # Control 1 GiB hugepage allocation (ACL_MEM_MALLOC_HUGE1G_ONLY) for KV cache
+    # backing slabs on supported Ascend devices (e.g. Atlas 950 / A5).
+    # "1": force enable, "0": force disable, None: follow AscendConfig default.
+    "VLLM_ASCEND_ENABLE_KV_CACHE_HUGE1G": lambda: os.getenv("VLLM_ASCEND_ENABLE_KV_CACHE_HUGE1G", None),
 }
 
 # end-env-vars-definition

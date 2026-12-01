@@ -676,6 +676,13 @@ class AscendConfig:
     enable_prefill_mc2: bool = False
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False
+    # Allocate large KV-cache backing slabs with 1 GiB device hugepages
+    # (ACL_MEM_MALLOC_HUGE1G_ONLY) to avoid L1/L2 TLB misses on long-context
+    # paged KV gathers. Defaults to True on hardware profiles that advertise
+    # HardwareCapability.HUGE1G_KV_CACHE (Atlas 950 / A5).
+    enable_kv_cache_huge1g: bool = dataclasses.field(
+        default_factory=lambda: get_current_hardware_profile().supports(HardwareCapability.HUGE1G_KV_CACHE)
+    )
     kv_pool_range_debug: bool = False
     sfa_dcp_force_tmajor_restore: bool = False
     enable_force_eplb: bool = False

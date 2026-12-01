@@ -182,6 +182,23 @@ else()
   message(STATUS "aclrtHostRegisterV2: pinned host registration unavailable; ECCPUConnector will be rejected")
 endif()
 
+# Detect 1 GiB device hugepage allocation (ACL_MEM_MALLOC_HUGE1G_ONLY) used to
+# reduce L1/L2 TLB misses on large paged KV-cache slabs (e.g., Atlas 950 / A5).
+check_cxx_source_compiles("
+  #include <acl/acl_rt.h>
+  int main() {
+    void* ptr = nullptr;
+    (void)aclrtMalloc(&ptr, 0, ACL_MEM_MALLOC_HUGE1G_ONLY);
+    return 0;
+  }
+" HAVE_ACLRT_MALLOC_HUGE1G_ONLY)
+if(HAVE_ACLRT_MALLOC_HUGE1G_ONLY)
+  message(STATUS "aclrtMalloc: ACL_MEM_MALLOC_HUGE1G_ONLY available")
+  target_compile_definitions(vllm_ascend_C PRIVATE CANN_MEM_MALLOC_HUGE1G)
+else()
+  message(STATUS "aclrtMalloc: ACL_MEM_MALLOC_HUGE1G_ONLY unavailable; 1 GiB hugepage KV cache disabled")
+endif()
+
 if(SOC_VERSION MATCHES "ascend310p.*")
     target_compile_definitions(vllm_ascend_C PRIVATE -DASCEND_PLATFORM_310P)
 endif()

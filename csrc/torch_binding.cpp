@@ -168,6 +168,68 @@ int64_t get_physical_device_id(int64_t user_device_id)
 #endif
 }
 
+bool supports_huge1g_malloc()
+{
+#if defined(CANN_MEM_MALLOC_HUGE1G)
+    return true;
+#else
+    return false;
+#endif
+}
+
+c10::optional<at::Tensor> allocate_huge1g_int8_tensor(int64_t num_bytes, int64_t device_index)
+{
+    TORCH_CHECK(num_bytes > 0, "allocate_huge1g_int8_tensor requires num_bytes > 0, got ", num_bytes);
+    TORCH_CHECK(device_index >= 0 && device_index <= std::numeric_limits<c10::DeviceIndex>::max(),
+                "Invalid NPU device index: ", device_index);
+#if defined(CANN_MEM_MALLOC_HUGE1G)
+    constexpr size_t kHuge1GBytes = 1ULL << 30;
+    const size_t req_bytes = static_cast<size_t>(num_bytes);
+    if (req_bytes > std::numeric_limits<size_t>::max() - (kHuge1GBytes - 1)) {
+        return c10::nullopt;
+    }
+    const size_t aligned_bytes = ((req_bytes + kHuge1GBytes - 1) / kHuge1GBytes) * kHuge1GBytes;
+
+    const c10::Device npu_device(c10::DeviceType::PrivateUse1, static_cast<c10::DeviceIndex>(device_index));
+    c10_npu::NPUGuard guard(npu_device);
+
+    void* ptr = nullptr;
+    const aclError ret = aclrtMalloc(&ptr, aligned_bytes, ACL_MEM_MALLOC_HUGE1G_ONLY);
+    if (ret != ACL_SUCCESS || ptr == nullptr) {
+        return c10::nullopt;
+    }
+
+    auto owner = std::shared_ptr<void>(ptr, [npu_device](void* p) {
+        if (p == nullptr) {
+            return;
+        }
+        try {
+            c10_npu::NPUGuard free_guard(npu_device);
+            (void)aclrtSynchronizeDevice();
+            (void)aclrtFree(p);
+        } catch (...) {
+            // Avoid terminating during process teardown if the NPU runtime
+            // has already finalized.
+        }
+    });
+
+    const auto options = at::TensorOptions().dtype(at::kChar).device(npu_device);
+    auto release_owner = [owner](void*) mutable { owner.reset(); };
+    return at_npu::native::from_blob(
+        ptr,
+        {num_bytes},
+        {1},
+        0,
+        release_owner,
+        options,
+        npu_device);
+#else
+    (void)num_bytes;
+    (void)device_index;
+    return c10::nullopt;
+#endif
+}
+
 // Required by EXEC_NPU_CMD hash helpers in aclnn_torch_adapter/op_api_common.h
 thread_local char g_hashBuf[kHashBufSize];
 thread_local int g_hashOffset = 0;
@@ -2866,6 +2928,12 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.def("get_physical_device_id(int user_device_id) -> int");
     ops.impl("get_physical_device_id", c10::DispatchKey::CompositeExplicitAutograd,
              &vllm_ascend::get_physical_device_id);
+    ops.def("supports_huge1g_malloc() -> bool");
+    ops.impl("supports_huge1g_malloc", c10::DispatchKey::CompositeExplicitAutograd,
+             &vllm_ascend::supports_huge1g_malloc);
+    ops.def("allocate_huge1g_int8_tensor(int num_bytes, int device_index) -> Tensor?");
+    ops.impl("allocate_huge1g_int8_tensor", c10::DispatchKey::CompositeExplicitAutograd,
+             &vllm_ascend::allocate_huge1g_int8_tensor);
     ops.def(
         "npu_causal_conv1d_310(Tensor x, "
         "                         Tensor weight, "
@@ -2927,6 +2995,12 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.def("get_physical_device_id(int user_device_id) -> int");
     ops.impl("get_physical_device_id", c10::DispatchKey::CompositeExplicitAutograd,
              &vllm_ascend::get_physical_device_id);
+    ops.def("supports_huge1g_malloc() -> bool");
+    ops.impl("supports_huge1g_malloc", c10::DispatchKey::CompositeExplicitAutograd,
+             &vllm_ascend::supports_huge1g_malloc);
+    ops.def("allocate_huge1g_int8_tensor(int num_bytes, int device_index) -> Tensor?");
+    ops.impl("allocate_huge1g_int8_tensor", c10::DispatchKey::CompositeExplicitAutograd,
+             &vllm_ascend::allocate_huge1g_int8_tensor);
 
     // vLLM-Ascend custom ops
     // Gemma RmsNorm

@@ -118,6 +118,18 @@ int64_t get_physical_device_id_meta(int64_t user_device_id)
     return user_device_id;
 }
 
+bool supports_huge1g_malloc_meta()
+{
+    return false;
+}
+
+c10::optional<at::Tensor> allocate_huge1g_int8_tensor_meta(int64_t num_bytes, int64_t device_index)
+{
+    (void)device_index;
+    TORCH_CHECK(num_bytes > 0, "allocate_huge1g_int8_tensor requires num_bytes > 0, got ", num_bytes);
+    return at::empty({num_bytes}, at::TensorOptions().dtype(at::kChar).device(at::kMeta));
+}
+
 std::tuple<at::Tensor, at::Tensor, at::Tensor> attn_res_fwd_meta(
     const at::Tensor& prefix, const c10::optional<at::Tensor>& addend,
     at::Tensor blocks, const at::Tensor& proj, const at::Tensor& norm,
@@ -1773,6 +1785,8 @@ void npu_indexer_region_score_ids_out_meta(
 namespace {
 TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("get_physical_device_id", &vllm_ascend::meta::get_physical_device_id_meta);
+    ops.impl("supports_huge1g_malloc", &vllm_ascend::meta::supports_huge1g_malloc_meta);
+    ops.impl("allocate_huge1g_int8_tensor", &vllm_ascend::meta::allocate_huge1g_int8_tensor_meta);
     // causal_conv1d_310
     ops.impl("npu_causal_conv1d_310", &vllm_ascend::meta::npu_causal_conv1d_310_meta);
     // npu_recurrent_gated_delta_rule_310
@@ -1788,6 +1802,8 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
 namespace {
 TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("get_physical_device_id", &vllm_ascend::meta::get_physical_device_id_meta);
+    ops.impl("supports_huge1g_malloc", &vllm_ascend::meta::supports_huge1g_malloc_meta);
+    ops.impl("allocate_huge1g_int8_tensor", &vllm_ascend::meta::allocate_huge1g_int8_tensor_meta);
     //Gemma rmsnorm meta implementation
     ops.impl("npu_gemma_rms_norm", &vllm_ascend::meta::npu_gemma_rms_norm_meta);
     ops.impl("dequant_situ_quant", &vllm_ascend::meta::dequant_situ_quant_meta);

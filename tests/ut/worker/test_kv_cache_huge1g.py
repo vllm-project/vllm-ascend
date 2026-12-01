@@ -1,0 +1,201 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+import torch
+
+from vllm_ascend.ascend_config import AscendConfig
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_hardware_profile
+from vllm_ascend.worker.v2 import attn_utils, huge1g_kv_allocator
+
+
+@pytest.mark.parametrize(
+    ("device", "expected"),
+    [
+        (AscendDeviceType.A2, False),
+        (AscendDeviceType.A3, False),
+        (AscendDeviceType._310P, False),
+        (AscendDeviceType.A5, True),
+    ],
+)
+def test_hardware_profile_huge1g_capability_and_config_default(monkeypatch, device, expected):
+    profile = get_hardware_profile(device)
+    assert profile.supports(HardwareCapability.HUGE1G_KV_CACHE) is expected
+
+    monkeypatch.setattr("vllm_ascend.ascend_config.get_current_hardware_profile", lambda: profile)
+    config = AscendConfig(sparse_kv_offload_config=SimpleNamespace(enabled=False))
+    assert config.enable_kv_cache_huge1g is expected
+
+    overridden = AscendConfig(
+        sparse_kv_offload_config=SimpleNamespace(enabled=False),
+        enable_kv_cache_huge1g=not expected,
+    )
+    assert overridden.enable_kv_cache_huge1g is (not expected)
+
+
+def test_is_huge1g_kv_cache_enabled_respects_sleep_mode_and_env(monkeypatch):
+    monkeypatch.setattr(
+        huge1g_kv_allocator,
+        "get_ascend_config",
+        lambda: SimpleNamespace(enable_kv_cache_huge1g=True),
+    )
+    monkeypatch.delenv("VLLM_ASCEND_ENABLE_KV_CACHE_HUGE1G", raising=False)
+
+    normal_cfg = SimpleNamespace(model_config=SimpleNamespace(enable_sleep_mode=False))
+    sleep_cfg = SimpleNamespace(model_config=SimpleNamespace(enable_sleep_mode=True))
+
+    assert huge1g_kv_allocator.is_huge1g_kv_cache_enabled(normal_cfg) is True
+    assert huge1g_kv_allocator.is_huge1g_kv_cache_enabled(sleep_cfg) is False
+
+    monkeypatch.setenv("VLLM_ASCEND_ENABLE_KV_CACHE_HUGE1G", "0")
+    assert huge1g_kv_allocator.is_huge1g_kv_cache_enabled(normal_cfg) is False
+
+    monkeypatch.setenv("VLLM_ASCEND_ENABLE_KV_CACHE_HUGE1G", "1")
+    monkeypatch.setattr(
+        huge1g_kv_allocator,
+        "get_ascend_config",
+        lambda: SimpleNamespace(enable_kv_cache_huge1g=False),
+    )
+    assert huge1g_kv_allocator.is_huge1g_kv_cache_enabled(normal_cfg) is True
+    # Sleep mode still blocks huge1g even if env override is set.
+    assert huge1g_kv_allocator.is_huge1g_kv_cache_enabled(sleep_cfg) is False
+
+    monkeypatch.setenv("VLLM_ASCEND_ENABLE_KV_CACHE_HUGE1G", "invalid")
+    with pytest.raises(ValueError, match="VLLM_ASCEND_ENABLE_KV_CACHE_HUGE1G"):
+        huge1g_kv_allocator.is_huge1g_kv_cache_enabled(normal_cfg)
+
+
+def test_slab_pool_carves_non_overlapping_aligned_views_and_handles_overflow():
+    # Use a CPU tensor to verify alignment math, storage sharing, and overflow fallback.
+    slab = torch.zeros(4096, dtype=torch.int8, device="cpu")
+    pool = huge1g_kv_allocator.Huge1GKVCacheSlabPool(slab, torch.device("cpu"), min_slice_alignment=256)
+
+    v1 = pool.allocate(300, alignment=256)
+    v2 = pool.allocate(512, alignment=512)
+    v3 = pool.allocate(128, alignment=256)
+
+    assert v1 is not None and v2 is not None and v3 is not None
+    assert v1.is_contiguous() and v2.is_contiguous() and v3.is_contiguous()
+    assert v1.numel() == 300 and v2.numel() == 512 and v3.numel() == 128
+    assert v1.data_ptr() % 256 == 0
+    assert v2.data_ptr() % 512 == 0
+    assert v3.data_ptr() % 256 == 0
+    assert v1.untyped_storage().data_ptr() == slab.untyped_storage().data_ptr()
+    assert v2.untyped_storage().data_ptr() == slab.untyped_storage().data_ptr()
+    assert v3.untyped_storage().data_ptr() == slab.untyped_storage().data_ptr()
+    assert v1.data_ptr() + v1.nbytes <= v2.data_ptr()
+    assert v2.data_ptr() + v2.nbytes <= v3.data_ptr()
+    assert pool.alloc_count == 3
+    assert pool.overflow_count == 0
+
+    # Writing distinct patterns must not alias across layer views.
+    v1.fill_(1)
+    v2.fill_(2)
+    v3.fill_(3)
+    assert bool((v1 == 1).all())
+    assert bool((v2 == 2).all())
+    assert bool((v3 == 3).all())
+
+    # Oversized allocation overflows cleanly and returns None.
+    overflow = pool.allocate(8192, alignment=256)
+    assert overflow is None
+    assert pool.overflow_count == 1
+
+
+def test_try_allocate_huge1g_checks_size_device_and_fallback(monkeypatch):
+    cfg = SimpleNamespace(model_config=SimpleNamespace(enable_sleep_mode=False))
+    monkeypatch.setattr(huge1g_kv_allocator, "is_huge1g_kv_cache_enabled", lambda _: True)
+    monkeypatch.setattr(huge1g_kv_allocator, "supports_huge1g_malloc", lambda: True)
+
+    # Below 1 GiB threshold -> returns None without invoking C++ op.
+    assert huge1g_kv_allocator.try_allocate_huge1g_int8_tensor(1024, torch.device("npu:0"), vllm_config=cfg) is None
+    # Non-NPU device -> returns None.
+    assert (
+        huge1g_kv_allocator.try_allocate_huge1g_int8_tensor(
+            huge1g_kv_allocator.HUGE1G_PAGE_BYTES, torch.device("cpu"), vllm_config=cfg
+        )
+        is None
+    )
+
+    # Simulate C++ allocator returning None (e.g. insufficient contiguous 1 GiB HBM).
+    empty_cache_mock = MagicMock()
+    monkeypatch.setattr(huge1g_kv_allocator, "_release_cached_npu_memory", empty_cache_mock)
+    fake_alloc = MagicMock(return_value=None)
+    fake_ops = SimpleNamespace(supports_huge1g_malloc=lambda: True, allocate_huge1g_int8_tensor=fake_alloc)
+    monkeypatch.setattr(torch.ops, "_C_ascend", fake_ops, raising=False)
+
+    out = huge1g_kv_allocator.try_allocate_huge1g_int8_tensor(
+        huge1g_kv_allocator.HUGE1G_PAGE_BYTES,
+        torch.device("npu:2"),
+        vllm_config=cfg,
+    )
+    assert out is None
+    empty_cache_mock.assert_called_once()
+    fake_alloc.assert_called_once_with(huge1g_kv_allocator.HUGE1G_PAGE_BYTES, 2)
+
+
+def test_slab_pool_partial_fallback_on_ceil_oom(monkeypatch):
+    cfg = SimpleNamespace(model_config=SimpleNamespace(enable_sleep_mode=False))
+    calls: list[int] = []
+    fake_slab = torch.zeros(1024, dtype=torch.int8, device="cpu")
+
+    def fake_try_alloc(num_bytes, device, *, vllm_config=None, zero_init=True):
+        calls.append(num_bytes)
+        if num_bytes == 2 * huge1g_kv_allocator.HUGE1G_PAGE_BYTES + 512:
+            return None
+        return fake_slab
+
+    monkeypatch.setattr(huge1g_kv_allocator, "try_allocate_huge1g_int8_tensor", fake_try_alloc)
+
+    pool = huge1g_kv_allocator.Huge1GKVCacheSlabPool.try_create(
+        2 * huge1g_kv_allocator.HUGE1G_PAGE_BYTES + 512,
+        torch.device("npu:0"),
+        vllm_config=cfg,
+        allow_partial=True,
+    )
+    assert pool is not None
+    assert calls == [
+        2 * huge1g_kv_allocator.HUGE1G_PAGE_BYTES + 512,
+        2 * huge1g_kv_allocator.HUGE1G_PAGE_BYTES,
+    ]
+
+
+def test_allocate_int8_cache_tensor_uses_active_slab_pool_and_falls_back_on_overflow(monkeypatch):
+    cfg = SimpleNamespace(kv_transfer_config=object(), model_config=SimpleNamespace(enable_sleep_mode=False))
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: cfg)
+
+    slab = torch.zeros(2048, dtype=torch.int8, device="cpu")
+    pool = huge1g_kv_allocator.Huge1GKVCacheSlabPool(slab, torch.device("cpu"), min_slice_alignment=256)
+
+    with huge1g_kv_allocator.active_huge1g_slab_pool(pool):
+        t1 = attn_utils._allocate_int8_cache_tensor(256, 256, torch.device("cpu"))
+        t2 = attn_utils._allocate_int8_cache_tensor(256, 512, torch.device("cpu"))
+        # Force overflow beyond remaining slab capacity -> falls back to torch.zeros.
+        t3 = attn_utils._allocate_int8_cache_tensor(4096, 64, torch.device("cpu"))
+
+    assert t1.untyped_storage().data_ptr() == slab.untyped_storage().data_ptr()
+    assert t2.untyped_storage().data_ptr() == slab.untyped_storage().data_ptr()
+    assert t1.data_ptr() % 256 == 0
+    assert t2.data_ptr() % 512 == 0
+    assert t3.untyped_storage().data_ptr() != slab.untyped_storage().data_ptr()
+    assert t3.numel() == 4096
+    assert t3.data_ptr() % 64 == 0
+    assert pool.alloc_count == 2
+    assert pool.overflow_count == 1
