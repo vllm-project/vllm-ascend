@@ -257,6 +257,8 @@ class AscendHiSparseImpl(AscendSFAImpl):
         if not isinstance(self.index_group, HiSparseMLAIndexGroup):
             raise RuntimeError("Ascend HiSparse was initialized without a HiSparse index group")
         self.hisparse_cache = self.index_group.cache(self.index_group_index)
+        spec = self.vllm_config.speculative_config
+        self._fused_decode_query_len = 1 if spec is None else 1 + (spec.num_speculative_tokens or 0)
         self._enable_fused_prefetch = (
             get_ascend_config().enable_hisparse_fused_prefetch_sfa
             and get_current_hardware_profile().supports(HardwareCapability.HISPARSE_FUSED_PREFETCH_SFA)
@@ -264,7 +266,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
             and self.c8_cache_dtype == torch.float8_e4m3fn
             and fused_prefetch.model_supported(self.vllm_config.model_config.hf_config)
             and fused_prefetch.model_supported(self.vllm_config.model_config.hf_text_config)
-            and self.vllm_config.speculative_config is None
+            and (spec is None or spec.method == "mtp")
             and not self.pcp_enabled
         )
         self.topk = self.index_group.logical_topk_indices.shape[-1]
@@ -767,7 +769,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
                     ops.completed_prefetch = None
         if (
             index + 1 >= len(self.index_group.caches)
-            or not fused_prefetch.decode_supported(metadata, query, logical)
+            or not fused_prefetch.decode_supported(metadata, query, logical, max_query_len=self._fused_decode_query_len)
             or query_rope is None
             or query_rope.shape != (*query.shape[:-1], 64)
             or query_rope.dtype != query.dtype

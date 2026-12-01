@@ -10,7 +10,9 @@ import torch
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 
 _GROUP_SIZE = 4
-_MAX_DECODE_ROWS = 32
+_MAX_DECODE_REQUESTS = 32
+# The packed QSFA tiling and compact prefetch count buffer both support 1024 rows.
+_MAX_DECODE_ROWS = 1024
 _TOPK = 2048
 # The 950 MIX kernel assigns four 1:2 AIC/AIV groups to H2D.
 PREFETCH_CUBE_GROUPS = 4
@@ -23,13 +25,16 @@ def model_supported(config) -> bool:
     )
 
 
-def decode_supported(metadata, query: torch.Tensor, logical: torch.Tensor) -> bool:
+def decode_supported(metadata, query: torch.Tensor, logical: torch.Tensor, *, max_query_len: int) -> bool:
     rows = metadata.num_decode_tokens
+    # MTP verification appends query rows per request. On FULL graph capture,
+    # the bucket can include padding that the resolver masks on replay.
+    row_limit = min(_MAX_DECODE_ROWS, _MAX_DECODE_REQUESTS * max_query_len)
     return (
         metadata.num_prefills == 0
-        and metadata.num_decodes > 0
-        and metadata.max_query_len == 1
-        and 1 <= rows <= _MAX_DECODE_ROWS
+        and 1 <= metadata.num_decodes <= min(rows, _MAX_DECODE_REQUESTS)
+        and 1 <= metadata.max_query_len <= max_query_len
+        and 1 <= rows <= row_limit
         and query.dtype == torch.bfloat16
         and query.ndim == 3
         and query.size(0) >= rows
