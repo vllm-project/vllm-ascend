@@ -11,6 +11,7 @@ indices are different coordinate systems; callers must not interchange them.
 | `packed_cache_slot_mapping.py`: `build_packed_cache_slot_mapping` | INT64 physical slots and positions, INT32 query boundaries; coordinate `[T,2]` and flat `[T]` output buffers | Convert physical slots to page/row coordinates. Ratio 2 writes only completed pairs. Mask negative slots, graph padding and skipped state updates to `-1`. |
 | `build_window_indices.py`: `build_window_indices_triton` | Positions `[T]`; INT32 indices `[T,1,W]` and lengths `[T,1]` | Enumerate visible positions within each query's sliding window; unused entries are `-1`. Optional output buffers retain their addresses for graph replay. |
 | `c2_ring_metadata.py`: `build_c2_ring_metadata` | Request boundaries, positions, block tables and ring controls | Derive compressor state addresses and request controls on device, avoiding per-request host synchronization. |
+| `compressor/compressor_triton.py`: [pack_pcp_c2_rows](#pcp-c2-packing) | FP32 KV/gate projections and INT64/BOOL send controls; FP32 `[S,2D]` output | Pack selected C2 communication rows directly and zero invalid rows. |
 | `compressor/compressor_triton.py`: [compressor_from_projected](#c2-pooling) | FP32 KV/gate projections and ring controls; token-aligned BF16 output | Pool C2 pairs, reading leading predecessors from gathered rows or the persistent ring. |
 | `compressor/compressor_triton.py`: [write_pcp_ring_rows](#pcp-ring-writes) | Gathered FP32 KV/gate rows and request-relative offsets; persistent ring | Write canonical PCP request tails after local pooling reads complete. |
 | `quantize_mxfp4_indexer.py`: `quantize_mxfp4_indexer` | BF16 query with final dimension 128; UINT8 packed data and scales | Quantize groups of 32 to FP4, packing two values per byte. Store power-of-two scales in E8M0. |
@@ -74,6 +75,73 @@ softmax-pool complete token pairs into BF16 output, then applies RMSNorm.
 - `max_query_len` bounds segment length; `num_cores` bounds launch parallelism.
   Inputs must be contiguous on the same NPU, with valid extents and
   rejection-corrected start positions. Inactive segments use block zero.
+
+## PCP C2 packing
+
+`AscendDSAV41PCPImpl._compress_local_c2` calls `pack_pcp_c2_rows` before
+the existing PCP `all_gather`. For row `r`, let `i = send_indices[r]`.
+The output is `[kv[i], scores[i]]` when `valid_mask[r]` is true and
+`0 <= i < T`; otherwise the entire row is zero.
+
+| Parameter | Direction | Type and shape |
+| --- | --- | --- |
+| `kv`, `scores` | Input | FP32 strided `[T,D]`, matching shapes, `D > 0` |
+| `send_indices` | Input | Contiguous INT64 `[S]` |
+| `valid_mask` | Input | Contiguous BOOL `[S]` |
+| `packed_output` | Output | Caller-provided contiguous FP32 `[S,2D]` |
+
+All tensors must be on the same NPU. Positive and zero projection strides
+and storage offsets are supported; projection layouts may differ. Nonempty
+output must not share storage with any nonempty input, even through disjoint
+views. Only output is modified, and the same output object is returned.
+
+A program handles one send row and one 128-column tile. It explicitly
+converts Ascend BOOL loads to a predicate before masking both projection
+loads. Negative and upper-bound indices produce zero rows without reading
+projection data. Every output element is overwritten, including invalid
+rows. `T=0` with `S>0` still launches to write zeros; `S=0` returns without
+launching.
+
+The caller allocates the send tensor per invocation with `kv.new_empty`;
+the kernel fully initializes it. The existing allocating `all_gather`,
+rank-major communication layout, cache-row gather/restore path and
+pooling-before-ring-write order remain unchanged. This change adds no
+persistent PCP row workspace. It replaces the former
+`cat -> index_select -> copy -> masked_fill` sequence with one packing launch.
+
+### Warmup and specialization
+
+The PCP compressor-state metadata builder registers the shared
+`_PACK_PCP_C2_ROWS_KERNEL` instance when PCP world size is greater than one.
+`PackPCPC2RowsKernel` uses the same decorated launcher for runtime and
+compile-only warmup. `TritonWarmupTensor` describes inputs without allocating
+device storage, executing packing or running collectives.
+
+The compile key includes `D` and the four projection strides. The default
+warmup domain uses the model `head_dim` and contiguous `(D,1)` projections.
+Another fixed layout can register `projection_strides`. `T` uses
+`do_not_specialize`; `S` affects only the launch grid. Pointer types and the
+128-element tile are fixed. Backend alignment classes, scalar types,
+compiler options and target changes may still create specializations.
+Graph replay retains captured addresses and compatible tensor metadata;
+projection and control contents may change between replays.
+
+### Packing validation
+
+Tests compare valid rows bit-for-bit against independent CPU selection and
+concatenation and require exact zeros for invalid rows. Coverage includes
+empty inputs, duplicate/negative/out-of-range INT64 indices, tile tails,
+projection strides and offsets, output guards, unchanged inputs, interface
+validation and graph replay with changed projections and controls.
+
+```bash
+python -m pytest -q tests/ut/model_executor/warmup/test_jit_warmup_pack_pcp_c2_rows.py
+python -m pytest -q tests/ut/attention/test_dsa_v41_cp.py
+python -m pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_compressor_triton.py -k pack_pcp_c2_rows
+VLLM_PCP_C2_CASES_JSON=/path/to/observed_cases.json python -m pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_compressor_triton.py -k observed_model_cases
+```
+
+The observed-model-case test skips unless a nonempty case file is supplied.
 
 ## PCP ring writes
 

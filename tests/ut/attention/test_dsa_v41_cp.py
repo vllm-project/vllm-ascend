@@ -431,6 +431,23 @@ def builders(monkeypatch):
     return make_specialized
 
 
+@pytest.mark.parametrize("world", [1, 2])
+@pytest.mark.parametrize("specialized", [False, True])
+def test_c2_packing_warmup_registers_in_selected_builder_window(builders, world, specialized):
+    from tests.ut.model_executor.warmup.helpers import make_registry
+    from vllm_ascend.ops.triton.compressor.compressor_triton import _PACK_PCP_C2_ROWS_KERNEL
+
+    registry = make_registry()
+    builders(world=world, specialized=specialized)
+    assert _PACK_PCP_C2_ROWS_KERNEL not in registry._registrations
+    with registry.activate():
+        builders(world=world, specialized=specialized)
+    if world == 1:
+        assert _PACK_PCP_C2_ROWS_KERNEL not in registry._registrations
+    else:
+        assert registry._registrations[_PACK_PCP_C2_ROWS_KERNEL] == [((), {"width": 2})]
+
+
 def _batch(world, rank, scenario, *, decode_sharded=False):
     """The runner's local view and independent canonical global context."""
     if scenario == "prefill":
@@ -1184,6 +1201,12 @@ class TestPCPBatchLifecycle:
             output.copy_(kv)
             return output
 
+        def pack(kv, scores, indices, valid_mask, output):
+            output.zero_()
+            valid = valid_mask & (indices >= 0) & (indices < kv.shape[0])
+            output[valid] = torch.cat((kv[indices[valid]], scores[indices[valid]]), dim=-1)
+            return output
+
         def write_ring_rows(
             gathered_kv_scores, ring_state, ring_metadata, source_row_indices, request_indices, token_offsets
         ):
@@ -1225,6 +1248,7 @@ class TestPCPBatchLifecycle:
             attn.window_size = 4
 
         monkeypatch.setattr("vllm_ascend.ops.triton.compressor.compressor_triton.compressor_from_projected", pool)
+        monkeypatch.setattr("vllm_ascend.ops.triton.compressor.compressor_triton.pack_pcp_c2_rows", pack)
         monkeypatch.setattr("vllm_ascend.ops.triton.compressor.compressor_triton.write_pcp_ring_rows", write_ring_rows)
         monkeypatch.setattr(torch.ops._C_ascend, "npu_scatter_nd_update_sk", scatter)
         monkeypatch.setattr(

@@ -281,6 +281,15 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
         self._pcp_context_owner = self
         self._pcp_rope_buffers: dict[str, tuple[torch.Tensor, ...]] = {}
         self._c2_metadata_buffers: dict[str, torch.Tensor] = {}
+        if self.use_pcp and self._cache_kind == "compressor_state":
+            # The runner activates its registry while constructing metadata
+            # builders. State-cache owners select the ratio-2 PCP packing path.
+            # Keep Triton loading scoped to that worker initialization path.
+            from vllm_ascend.ops.triton.compressor.compressor_triton import _PACK_PCP_C2_ROWS_KERNEL
+
+            _PACK_PCP_C2_ROWS_KERNEL.register_warmup(
+                width=int(v41._config_value(vllm_config.model_config.hf_text_config, "head_dim"))
+            )
 
     @staticmethod
     def prepare_shared_buffers(builders) -> None:
@@ -668,21 +677,14 @@ class AscendDSAV41PCPImpl(_ReplicatedCacheImpl):
 
     def _compress_local_c2(self, attn, hidden_states, local_metadata, global_metadata):
         """Pool each local chunk with its predecessor, then update the persistent request rings."""
-        from vllm_ascend.ops.triton.compressor.compressor_triton import write_pcp_ring_rows
+        from vllm_ascend.ops.triton.compressor.compressor_triton import pack_pcp_c2_rows, write_pcp_ring_rows
 
         c2_metadata = local_metadata.swa.c2_metadata
         compressor = attn.compressor
         hidden_states_fp32 = hidden_states.float()
         kv, scores = compressor.wkv(hidden_states_fp32), compressor.wgate(hidden_states_fp32)
-        send_kv_scores = kv.new_zeros((c2_metadata.send_token_indices.numel(), 2 * compressor.width))
-        if hidden_states.shape[0]:
-            send_kv_scores.copy_(
-                torch.cat((kv, scores), dim=-1).index_select(
-                    0, c2_metadata.send_token_indices.clamp_max(hidden_states.shape[0] - 1)
-                )
-            )
-            valid_send_rows = c2_metadata.send_valid_mask & (c2_metadata.send_token_indices < hidden_states.shape[0])
-            send_kv_scores.masked_fill_(~valid_send_rows[:, None], 0)
+        send_kv_scores = kv.new_empty((c2_metadata.send_token_indices.numel(), 2 * compressor.width))
+        pack_pcp_c2_rows(kv, scores, c2_metadata.send_token_indices, c2_metadata.send_valid_mask, send_kv_scores)
         gathered_kv_scores = get_pcp_group().all_gather(send_kv_scores, dim=0)
         ring_state = compressor.state_cache.kv_cache.squeeze(-2)
         if hidden_states.shape[0]:
