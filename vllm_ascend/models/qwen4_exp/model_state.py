@@ -86,9 +86,12 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         cudagraph_mode = kwargs.get("cudagraph_mode")
         if cudagraph_mode is None and len(args) > 1:
             cudagraph_mode = args[1]
+        for_capture = kwargs.get("for_capture")
+        if for_capture is None and len(args) > 6:
+            for_capture = args[6]
         self.qsa_prepared_input_adapter.prepare_attention_metadata(
             metadata,
-            full_graph=cudagraph_mode == CUDAGraphMode.FULL,
+            full_graph=(cudagraph_mode == CUDAGraphMode.FULL) or bool(for_capture),
         )
         return metadata
 

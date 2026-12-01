@@ -783,3 +783,34 @@ def test_full_graph_lightning_reuses_persistent_buffer_when_live_requests_or_ten
     assert replayed_buf.data_ptr() == captured_ptr
     assert not torch.equal(replayed_buf, captured_snapshot)
     assert (len(c8_qli_calls) if quantized else calls["li"]) == 2
+
+
+def test_model_state_prepare_attn_uses_full_graph_buffers_during_capture(monkeypatch):
+    from vllm.config.compilation import CUDAGraphMode
+
+    from vllm_ascend.models.qwen4_exp import model_state as model_state_mod
+
+    seen: list[bool] = []
+    dummy_metadata = {"layer": SimpleNamespace()}
+
+    monkeypatch.setattr(
+        model_state_mod.AscendMambaHybridModelState,
+        "prepare_attn",
+        lambda self, *args, **kwargs: dummy_metadata,
+    )
+
+    state = object.__new__(model_state_mod.AscendQwen4ExpModelState)
+    state.qsa_prepared_input_adapter = SimpleNamespace(
+        prepare_attention_metadata=lambda metadata, *, full_graph: seen.append(full_graph)
+    )
+
+    # Full graph capture passes CUDAGraphMode.NONE with for_capture=True.
+    state.prepare_attn("batch", CUDAGraphMode.NONE, (), None, [], None, for_capture=True)
+    # Positional for_capture=True (arg index 6) must also enable full_graph.
+    state.prepare_attn("batch", CUDAGraphMode.NONE, (), None, [], None, True)
+    # Full graph replay passes CUDAGraphMode.FULL with for_capture=False.
+    state.prepare_attn("batch", CUDAGraphMode.FULL, (), None, [], None, for_capture=False)
+    # Piecewise / eager passes CUDAGraphMode.NONE with for_capture=False.
+    state.prepare_attn("batch", CUDAGraphMode.NONE, (), None, [], None, for_capture=False)
+
+    assert seen == [True, True, True, False]
