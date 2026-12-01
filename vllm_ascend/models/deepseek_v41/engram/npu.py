@@ -17,7 +17,7 @@ import os
 from functools import cache
 from multiprocessing import shared_memory
 from time import monotonic
-from typing import cast
+from typing import Protocol, cast
 from unittest.mock import patch
 
 import torch
@@ -242,9 +242,17 @@ class HostUvaBuffer:
         self.pointer = ctypes.c_void_p()
 
 
+class _UvaLookupBuffer(Protocol):
+    @property
+    def tensor(self) -> torch.Tensor | None: ...
+
+    @property
+    def ptrs(self) -> torch.Tensor | None: ...
+
+
 def gather_dequantize_host_uva(
-    codes: HostUvaBuffer,
-    scales: HostUvaBuffer | None,
+    codes: _UvaLookupBuffer,
+    scales: _UvaLookupBuffer | None,
     ids: torch.Tensor,
     *,
     head_start: int = 0,

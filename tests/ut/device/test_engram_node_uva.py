@@ -4,6 +4,7 @@
 import fcntl
 import mmap
 import os
+from collections.abc import Callable
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -39,6 +40,7 @@ def test_node_buffer_retries_only_outstanding_registrations(monkeypatch):
         os.ftruncate(fd, rows)
         fcntl.fcntl(fd, fcntl.F_ADD_SEALS, fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK)
         buffer = npu.NodeUvaBuffer(fd, (rows, 1), torch.uint8, "cpu")
+        assert buffer.ptrs is not None
         first, second = buffer.ptrs.tolist()
         results = iter([0, 17, 0])
         with pytest.raises(RuntimeError, match="rc=17"):
@@ -66,7 +68,7 @@ def test_scale_registration_failure_retains_lease_until_unregistered(monkeypatch
     monkeypatch.setattr(embedding, "NodeUvaBuffer", Mock(side_effect=[codes, error]))
     scales.close.side_effect = [RuntimeError("unregister"), None]
     # The production rollback helper retains failed cleanups until process exit.
-    retained = []
+    retained: list[Callable[[], None]] = []
     monkeypatch.setattr(shared_pool, "_failed_startup_cleanups", retained)
     config = {"endpoint": "owner", "generation": "g1", "fingerprint": "fp", "timeout": 1}
     with pytest.raises(npu.HostUvaBufferCleanupError):

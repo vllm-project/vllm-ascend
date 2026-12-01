@@ -61,7 +61,8 @@ def _worker(rank, endpoint, fingerprint, pipe):
         buffers.append(NodeUvaBuffer(lease.fds[1], (ROWS, WIDTH // 32), torch.uint8, device))
         with pipe:
             while True:
-                actual = gather_dequantize_host_uva(*buffers, indices).cpu()
+                codes, scales = buffers
+                actual = gather_dequantize_host_uva(codes, scales, indices).cpu()
                 torch.testing.assert_close(actual, expected, rtol=0, atol=0)
                 pipe.send([os.fstat(fd).st_ino for fd in lease.fds])
                 assert pipe.poll(2 * TIMEOUT), "parent did not request the next lookup or shutdown"
