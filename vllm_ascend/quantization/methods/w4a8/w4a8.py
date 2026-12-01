@@ -39,7 +39,7 @@ from vllm_ascend.utils import (
     transpose_expert_weight_last_two_dims,
 )
 
-from ...compressed_tensors_w4a8 import process_expert_matrix
+from ...compressed_tensors_packed import process_expert_matrix
 from ..base import AscendLinearScheme, AscendMoEScheme, PreparedLinearInput, QuantType
 from ..registry import register_scheme
 
@@ -138,8 +138,8 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         group_size = vllm_config.quant_config.quant_description.get("group_size", 0)
         if group_size > 0:
             raise ValueError(
-                "The current weights use Per鈥慓roup quantization, which is no longer supported. Please "
-                "switch to Per鈥慍hannel quantized weights."
+                "The current weights use Per‑Group quantization, which is no longer supported. Please "
+                "switch to Per‑Channel quantized weights."
             )
 
         # Only per-channel W4A8 is supported, this parameter will be removed soon.
@@ -160,17 +160,6 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
             self.moe_all_to_all_group_name = backend.get_hccl_comm_name(local_rank)
         except AttributeError:
             self.moe_all_to_all_group_name = ""
-
-    def supports_fused_activation(self, activation) -> bool:
-        # The config marks packed CT after construction. Limit its correction-
-        # assist workaround to that format, retaining legacy activation dispatch.
-        if (
-            self.quant_method == COMPRESSED_TENSORS_METHOD
-            and getattr(self, "is_ct_packed", False)
-            and getattr(activation, "value", activation) == "silu"
-        ):
-            return False
-        return super().supports_fused_activation(activation)
 
     def get_weight(
         self, num_experts: int, intermediate_size_per_partition: int, hidden_sizes: int, params_dtype: torch.dtype
@@ -550,6 +539,14 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         )
 
     def supports_fused_activation(self, activation: MoEActivation | str) -> bool:
+        # The config marks packed CT after construction. Limit its correction-
+        # assist workaround to that format, retaining legacy activation dispatch.
+        if (
+            self.quant_method == COMPRESSED_TENSORS_METHOD
+            and getattr(self, "is_ct_packed", False)
+            and getattr(activation, "value", activation) == "silu"
+        ):
+            return False
         if not super().supports_fused_activation(activation):
             return False
         if MoEActivation(activation) == MoEActivation.SITU:

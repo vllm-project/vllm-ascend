@@ -11,7 +11,7 @@ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
 from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type
 from vllm_ascend.ops.fused_moe.moe_mlp import _unified_apply_activation
-from vllm_ascend.quantization.compressed_tensors_w4a8 import pack_output_int4
+from vllm_ascend.quantization.compressed_tensors_packed import pack_output_int4
 from vllm_ascend.quantization.methods.w4a8.w4a8 import AscendW4A8DynamicFusedMoEMethod
 from vllm_ascend.utils import COMPRESSED_TENSORS_METHOD
 

@@ -6,7 +6,7 @@ import pytest
 import torch
 import torch_npu
 
-from vllm_ascend.quantization.compressed_tensors_w4a8 import pack_output_int4, process_expert_matrix
+from vllm_ascend.quantization.compressed_tensors_packed import pack_output_int4, process_expert_matrix
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
 
 

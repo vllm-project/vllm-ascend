@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""GLM MLP-only CT metadata and floating checkpoint name compatibility."""
+"""GLM CT loader integration, checkpoint compatibility and expert lookup."""
 
 import re
 
+from vllm_ascend.quantization.compressed_tensors_packed import unpack_packed_moe_weights
+
+_EXPERT_NAME = re.compile(r"^((?:.*\.)?experts)\.(\d+)\.")
 _MLP_PROJECTION = re.compile(r"(?:.*\.)?mlp\.(?:(?:experts\.\d+|shared_experts)\.)?(?:gate|up|down|gate_up)_proj")
 _QUANTIZED_SUFFIXES = frozenset(
     {
@@ -84,3 +87,49 @@ def prepare_glm_mlp_weights(weights):
                 "or the earlier broad-scope serving revision."
             )
         yield (name, tensor, *extra)
+
+
+def prepare_glm_packed_weights(model, weights):
+    """Adapt GLM's model-owned loader without import-time class monkeypatches.
+
+    GLM loads expert parameters directly, bypassing RoutedExperts.load_weights.
+    Inspect the instantiated schemes, so BF16 and other quantizers are unchanged.
+    """
+    layouts = {
+        getattr(module.scheme, "ct_packed_output", False)
+        for module in model.modules()
+        if getattr(getattr(module, "scheme", None), "is_ct_packed", False)
+    }
+    if layouts or is_glm_ct_int_config(getattr(model, "quant_config", None)):
+        weights = prepare_glm_mlp_weights(weights)
+    if not layouts:
+        return weights
+    if len(layouts) != 1:
+        raise ValueError("Mixed CT expert loading layouts in the same GLM model")
+    config = model.config
+    hidden, intermediate = config.hidden_size, config.moe_intermediate_size
+    shapes = {
+        "gate_proj": (intermediate, hidden),
+        "up_proj": (intermediate, hidden),
+        "down_proj": (hidden, intermediate),
+    }
+    return unpack_packed_moe_weights(weights, shapes, packed_output=layouts.pop())
+
+
+def index_expert_mapping(mapping):
+    """Index logical checkpoint IDs, preserving physical-replica entry order."""
+    indexed = {}
+    for entry in mapping:
+        match = _EXPERT_NAME.match(entry[1])
+        if match is None or match[1] != "experts":
+            return None  # Retain the original full scan for other formats.
+        indexed.setdefault(match[2], []).append(entry)
+    return indexed
+
+
+def expert_mapping_candidates(mapping, indexed, name):
+    if indexed is not None:
+        match = _EXPERT_NAME.match(name)
+        if match is not None:
+            return indexed.get(match[2], ())
+    return mapping

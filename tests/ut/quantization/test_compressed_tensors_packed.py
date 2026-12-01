@@ -3,7 +3,6 @@
 """CPU checks for the checkpoint conversion boundary, without plugin startup."""
 
 import sys
-from importlib import import_module
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -16,19 +15,21 @@ from compressed_tensors.compressors.pack_quantized.helpers import pack_to_int32
 # This module intentionally has no vLLM/NPU dependency. It can also run with
 # --confcutdir=tests/ut/quantization in a standalone torch CPU environment.
 _path = Path(__file__).resolve().parents[3] / "vllm_ascend/quantization/compressed_tensors_packed.py"
-_package = ModuleType("ct_packed_test_fixture")
-_package.__path__ = [str(_path.parent)]
 _ascend_package = ModuleType("vllm_ascend")
 _ascend_package.__path__ = [str(_path.parent.parent)]
-with patch.dict(sys.modules, {_package.__name__: _package, "vllm_ascend": _ascend_package}):
-    _spec = spec_from_file_location(f"{_package.__name__}.compressed_tensors_packed", _path)
+_quant_package = ModuleType("vllm_ascend.quantization")
+_quant_package.__path__ = [str(_path.parent)]
+with patch.dict(sys.modules, {"vllm_ascend": _ascend_package, "vllm_ascend.quantization": _quant_package}):
+    _spec = spec_from_file_location("vllm_ascend.quantization.compressed_tensors_packed", _path)
     _module = module_from_spec(_spec)
+    sys.modules[_spec.name] = _module
     _spec.loader.exec_module(_module)
-    _fast_module = import_module(f"{_package.__name__}.compressed_tensors_fast_load")
-    _w4a8_module = import_module(f"{_package.__name__}.compressed_tensors_w4a8")
+    _spec = spec_from_file_location("ct_glm_loader_fixture", _path.parents[1] / "models/glm5next/ct_loader.py")
+    _glm_module = module_from_spec(_spec)
+    _spec.loader.exec_module(_glm_module)
 unpack_packed_moe_weights = _module.unpack_packed_moe_weights
 install_packed_moe_loader = _module.install_packed_moe_loader
-prepare_glm_mlp_weights = _module.prepare_glm_mlp_weights
+prepare_glm_mlp_weights = _glm_module.prepare_glm_mlp_weights
 
 
 @pytest.mark.parametrize("projection", ["q_a_proj", "kv_b_proj", "indexer.wk", "indexer.index_kpool_compress_gate"])
@@ -81,7 +82,7 @@ def test_duplicate_bare_and_linear_kpool_aliases_are_rejected():
 def test_non_ct_loader_leaves_native_checkpoint_stream_untouched():
     model = torch.nn.Module()
     weights = iter([("layers.0.self_attn.kv_b_proj.weight", torch.ones(4, 4))])
-    assert _module.prepare_glm_packed_weights(model, weights) is weights
+    assert _glm_module.prepare_glm_packed_weights(model, weights) is weights
 
 
 @pytest.mark.parametrize("method", ["ascend", "fp8", "compressed-tensors"])
@@ -94,7 +95,7 @@ def test_native_modelslim_and_float_ct_formats_do_not_enter_mlp_only_validation(
         },
     )
     weights = iter([("layers.0.self_attn.kv_b_proj.weight_scale_inv", torch.ones(4))])
-    assert _module.prepare_glm_packed_weights(model, weights) is weights
+    assert _glm_module.prepare_glm_packed_weights(model, weights) is weights
 
 
 def test_model_owned_loader_keeps_packed_expert_codes_scales_and_kwargs():
@@ -107,7 +108,7 @@ def test_model_owned_loader_keeps_packed_expert_codes_scales_and_kwargs():
     kwargs = {"sentinel": object()}
     stem = "layers.11.mlp.experts.0.gate_proj"
     result = list(
-        _module.prepare_glm_packed_weights(
+        _glm_module.prepare_glm_packed_weights(
             model,
             [
                 (stem + ".weight_shape", torch.tensor([10, 19])),
@@ -118,11 +119,7 @@ def test_model_owned_loader_keeps_packed_expert_codes_scales_and_kwargs():
     )
     assert result[0][0] == stem + ".weight" and result[0][2] is kwargs
     assert result[0][1].shape == (5, 19)
-    from importlib import import_module
-
-    with patch.dict(sys.modules, {_package.__name__: _package}):
-        helper = import_module(f"{_package.__name__}.compressed_tensors_w4a8")
-    torch.testing.assert_close(helper.unpack_output_int4(result[0][1]), codes, rtol=0, atol=0)
+    torch.testing.assert_close(_module.unpack_output_int4(result[0][1]), codes, rtol=0, atol=0)
     assert result[1][0] == stem + ".weight_scale" and result[1][1] is scale
 
 
