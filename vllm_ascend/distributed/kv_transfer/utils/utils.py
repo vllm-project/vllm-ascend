@@ -4,7 +4,7 @@ import os
 from collections import OrderedDict, defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed as dist
@@ -12,18 +12,55 @@ from vllm.logger import logger
 
 from vllm_ascend.distributed.parallel_state import get_p_tp_group
 
+if TYPE_CHECKING:
+    from vllm.v1.request import Request
+
+
 MAX_HCCL_REGISTER_REGIONS = 256
 REGISTER_MERGE_GAP_BYTES = 4096
 
 QOS_KEY = "comm_resource_config.qos"
-PD_QOS_DEFAULT = 1
-QOS_MAX = 4
+QOS_MAX = 7
+QOS_WARNING_THRESHOLD = 4
+
+ASCEND_STORE_CONNECTORS = ("AscendStoreConnector", "MooncakeConnectorStoreV1")
 
 
-def inject_qos(qos: int) -> None:
+def get_ascend_store_extra_config(kv_transfer_config: Any) -> dict[str, Any] | None:
+    """Return direct or nested AscendStore extra config, or None when absent."""
+    if kv_transfer_config is None:
+        return None
+    connector_name = getattr(kv_transfer_config, "kv_connector", None)
+    extra_config = getattr(kv_transfer_config, "kv_connector_extra_config", None)
+    if connector_name in ASCEND_STORE_CONNECTORS:
+        return extra_config or {}
+    if connector_name != "MultiConnector" or not isinstance(extra_config, dict):
+        return None
+    for child_config in extra_config.get("connectors") or ():
+        if isinstance(child_config, dict) and child_config.get("kv_connector") in ASCEND_STORE_CONNECTORS:
+            return child_config.get("kv_connector_extra_config") or {}
+    return None
+
+
+def uses_ascend_store(kv_transfer_config: Any) -> bool:
+    """Return whether the direct or MultiConnector configuration includes AscendStore."""
+    return get_ascend_store_extra_config(kv_transfer_config) is not None
+
+
+def truncate_block_hashes_fallback(request: "Request", hash_block_size: int, num_hash_lookahead_tokens: int) -> None:
+    """Discard hashes invalidated by P-side truncation on vLLM versions earlier than 0.34."""
+    num_valid_hashes = max(0, request.num_tokens - num_hash_lookahead_tokens) // hash_block_size
+    del request.block_hashes[num_valid_hashes:]
+    request._prompt_embeds_per_block_hashes.clear()
+
+
+def inject_qos(extra_config: dict[str, Any]) -> None:
     """Merge P/D QoS before engine initialization, preserving all other fields."""
+    if "qos_priority" not in extra_config:
+        return
+    qos = extra_config["qos_priority"]
     if type(qos) is not int or not 0 <= qos <= QOS_MAX:
-        raise ValueError("kv_connector_extra_config.qos_priority must be an integer in [0, 4]")
+        raise ValueError(f"kv_connector_extra_config.qos_priority must be an integer in [0, {QOS_MAX}]")
     raw = os.getenv("ASCEND_GLOBAL_RESOURCE_CONFIG", "")
     try:
         config = json.loads(raw) if raw else {}
@@ -34,15 +71,21 @@ def inject_qos(qos: int) -> None:
     if QOS_KEY in config:
         logger.warning(
             "Overriding comm_resource_config.qos=%s from ASCEND_GLOBAL_RESOURCE_CONFIG "
-            "with qos=%s from kv_connector_extra_config (or the P/D default).",
+            "with qos=%s from kv_connector_extra_config.",
             config[QOS_KEY],
             qos,
+        )
+    if qos > QOS_WARNING_THRESHOLD:
+        logger.warning(
+            "QoS %d in kv_connector_extra_config.qos_priority exceeds %d. "
+            "Verify that the transfer backend and switch are configured for this priority.",
+            qos,
+            QOS_WARNING_THRESHOLD,
         )
     config[QOS_KEY] = qos
     os.environ["ASCEND_GLOBAL_RESOURCE_CONFIG"] = json.dumps(config)
     logger.info(
-        "Injected comm_resource_config.qos=%d from kv_connector_extra_config "
-        "(or the P/D default) into ASCEND_GLOBAL_RESOURCE_CONFIG.",
+        "Injected comm_resource_config.qos=%d from kv_connector_extra_config into ASCEND_GLOBAL_RESOURCE_CONFIG.",
         qos,
     )
 
