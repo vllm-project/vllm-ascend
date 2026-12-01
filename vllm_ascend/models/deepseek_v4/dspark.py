@@ -684,16 +684,9 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV2MixtureOfExperts, Support
             layer_idx = first_layer_idx + stage
         name = f"model.layers.{layer_idx}.{rest}"
 
-        replacements = (
-            (".attn.", ".self_attn."),
-            (".ffn_norm.", ".post_attention_layernorm."),
-            (".attn_norm.", ".input_layernorm."),
-            (".ffn.", ".mlp."),
-            (".w1.", ".gate_proj."),
-            (".w2.", ".down_proj."),
-            (".w3.", ".up_proj."),
-            (".mlp.gate.bias", ".mlp.gate.e_score_correction_bias"),
-        )
-        for checkpoint_name, param_name in replacements:
-            name = name.replace(checkpoint_name, param_name)
-        return name
+        if ".gate.bias" in name:
+            name = name.replace(".gate.bias", ".gate.e_score_correction_bias")
+
+        # The remaining checkpoint renames (w1/w3/w2, attn/ffn/norm) are
+        # shared with the main model.
+        return self.hf_to_vllm_mapper._map_name(name)

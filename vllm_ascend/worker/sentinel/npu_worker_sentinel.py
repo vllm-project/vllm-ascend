@@ -39,6 +39,7 @@ from vllm_ascend.platform import NPUPlatform
 from vllm_ascend.worker.sentinel.eplb_redistribute import (
     densify_routing_tables,
     reload_experts_from_disk,
+    validate_expert_checkpoint_layout,
 )
 
 if TYPE_CHECKING:
@@ -181,14 +182,14 @@ class WorkerSentinel(GPUWorkerSentinel):
             raise ValueError(
                 "[FT] scale_down requires EPLB with num_redundant_experts > 0 to re-host the dead rank's experts."
             )
-        self._find_eplb_drafter()
+        self._get_drafter_reload_info()
         ascend_config = get_ascend_config()
         if ascend_config.enable_fused_mc2:
             raise ValueError(
                 "[FT] scale_down is not supported with enable_fused_mc2: the "
                 "fused dispatch_ffn_combine operators take no elastic_info."
             )
-        if ascend_config.enable_mc2_hierarchy_comm:
+        if ascend_config.get_mc2_comm_alg() == "hierarchy":
             raise ValueError(
                 "[FT] scale_down (elastic_info) is mutually exclusive with mc2 hierarchy comm (comm_alg='hierarchy')."
             )
@@ -198,6 +199,11 @@ class WorkerSentinel(GPUWorkerSentinel):
                 "[FT] scale_down requires npu_moe_distribute_dispatch_v2 "
                 "(aclnn V3+); please upgrade the CANN/torch_npu version."
             )
+        validate_expert_checkpoint_layout(
+            self._eplb_model_state().model,
+            self.worker.vllm_config.model_config,
+            self.worker.vllm_config.load_config,
+        )
 
     def _max_reachable_num_tokens(self) -> int:
         """Largest batch in tokens: max_num_batched_tokens or the largest graph capture size."""
@@ -240,15 +246,16 @@ class WorkerSentinel(GPUWorkerSentinel):
         model (main model and drafter) is redistributed against its own
         placement and reloaded from its own checkpoint.
         """
-        model_runner = self.worker.model_runner
         vllm_config = self.worker.vllm_config
 
+        eplb_model_state = self._eplb_model_state()
         models: list[tuple[torch.nn.Module, EplbModelState, ModelConfig, LoadConfig]] = [
-            (model_runner.model, self._eplb_model_state(), vllm_config.model_config, vllm_config.load_config)
+            (eplb_model_state.model, eplb_model_state, vllm_config.model_config, vllm_config.load_config)
         ]
-        drafter = self._find_eplb_drafter()
-        if drafter is not None:
-            draft_layer = drafter[1].model.moe_layers[0]
+        drafter_info = self._get_drafter_reload_info()
+        if drafter_info is not None:
+            drafter_state, draft_model_config, draft_load_config = drafter_info
+            draft_layer = drafter_state.model.moe_layers[0]
             draft_ep_size = getattr(draft_layer, "routed_experts", draft_layer).moe_config.ep_size
             target_ep_size = get_ep_group().world_size
             if draft_ep_size != target_ep_size:
@@ -257,7 +264,7 @@ class WorkerSentinel(GPUWorkerSentinel):
                     f"target's ({target_ep_size}); otherwise expert weights are reloaded into the "
                     f"wrong physical slots."
                 )
-            models.append(drafter)
+            models.append((drafter_state.model, drafter_state, draft_model_config, draft_load_config))
 
         for model, model_state, model_config, load_config in models:
             self._redistribute_model(model, model_state, model_config, load_config, dead_ep_ranks)
@@ -296,8 +303,8 @@ class WorkerSentinel(GPUWorkerSentinel):
             num_local_experts,
         )
 
-    def _find_eplb_drafter(self) -> tuple[torch.nn.Module, EplbModelState, ModelConfig, LoadConfig] | None:
-        """Find the MoE drafter's EPLB state and checkpoint, rejecting an unregistered drafter."""
+    def _get_drafter_reload_info(self) -> tuple[EplbModelState, ModelConfig, LoadConfig] | None:
+        """Return the drafter's EPLB state and draft checkpoint config; reject an unregistered drafter."""
         model_runner = self.worker.model_runner
         drafter = getattr(getattr(model_runner, "speculator", None), "model", None)
         draft_moe = get_mixture_of_experts_model(drafter)
@@ -312,4 +319,4 @@ class WorkerSentinel(GPUWorkerSentinel):
             )
         if spec is None or spec.draft_model_config is None:
             raise ValueError("[FT] scale_down requires draft_model_config for an EPLB-registered drafter.")
-        return drafter, state, spec.draft_model_config, get_draft_load_config(self.worker.vllm_config)
+        return state, spec.draft_model_config, get_draft_load_config(self.worker.vllm_config)

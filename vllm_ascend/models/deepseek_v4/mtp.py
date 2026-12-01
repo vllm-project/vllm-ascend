@@ -341,16 +341,6 @@ class DeepSeekV4MTP(nn.Module, SupportsPP, DeepseekV2MixtureOfExperts):
             else:
                 name = name.replace("mtp.0.", "model.layers.0.mtp_block.")
 
-            if ".w1." in name:
-                name = name.replace(".w1.", ".gate_proj.")
-            if ".w2." in name:
-                name = name.replace(".w2.", ".down_proj.")
-            if ".w3." in name:
-                name = name.replace(".w3.", ".up_proj.")
-
-            if name.endswith(".scale"):
-                name = name.replace(".scale", ".weight_scale")
-
             if ".head." in name:
                 name = name.replace(".head.", ".shared_head.head.")
 
@@ -360,17 +350,15 @@ class DeepSeekV4MTP(nn.Module, SupportsPP, DeepseekV2MixtureOfExperts):
             if ".emb.tok_emb." in name:
                 name = name.replace(".emb.tok_emb.", ".embed_tokens.")
 
-            if "attn" in name and "self_attn" not in name:
-                name = name.replace(".attn.", ".self_attn.")
-            if ".ffn." in name:
-                name = name.replace(".ffn.", ".mlp.")
-            if ".ffn_norm." in name:
-                name = name.replace(".ffn_norm.", ".post_attention_layernorm.")
-            if ".attn_norm." in name:
-                name = name.replace(".attn_norm.", ".input_layernorm.")
-
             if ".gate.bias" in name:
                 name = name.replace(".gate.bias", ".gate.e_score_correction_bias")
+
+            # The remaining checkpoint renames (w1/w3/w2, attn/ffn/norm, .scale)
+            # are shared with the main model.
+            mapped_name = self.hf_to_vllm_mapper._map_name(name)
+            if mapped_name is None:
+                continue
+            name = mapped_name
 
             if "sink" in name:
                 param = params_dict[name]

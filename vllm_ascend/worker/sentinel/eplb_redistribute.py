@@ -31,6 +31,7 @@ from vllm_ascend.worker.sentinel.eplb_quant_schemes import (
 __all__ = [
     "densify_routing_tables",
     "reload_experts_from_disk",
+    "validate_expert_checkpoint_layout",
 ]
 
 # Experts are reloaded in batches; stacking a batch lets one H2D copy and one
@@ -189,6 +190,26 @@ def _get_ckpt_name_mapper(model: torch.nn.Module) -> Callable[[str], str]:
     return lambda name: mapper._map_name(name) or name
 
 
+def _layer_lookup_keys(layer: torch.nn.Module, module_paths: dict[int, str]) -> set[str]:
+    """Build lookup keys to find this MoE layer's expert weights in a checkpoint.
+
+    Checkpoint names and module paths may differ for the same MoE layer.
+    Draft models may use ``model.mtp.N`` in checkpoint names but
+    ``model.layers.N`` in module paths. Multimodal models may add
+    ``language_model.`` only to the constructor prefix.
+
+    Return both prefixes, e.g.
+    ``{"model.mtp.0.mlp.experts", "model.layers.43.mlp.experts"}``.
+    """
+    path = module_paths.get(id(layer))
+    assert path is not None, f"[FT] MoE layer {type(layer).__name__} is not a module of the reloaded model"
+    keys = {path.removesuffix(".routed_experts")}
+    layer_name = getattr(getattr(layer, "routed_experts", layer), "layer_name", None)
+    if layer_name:
+        keys.add(layer_name)
+    return keys
+
+
 def _match_expert_tensor(
     name: str,
     wanted_experts: dict[str, dict[int, tuple[int, int]]],
@@ -232,6 +253,41 @@ def _collect_safetensors_files(
             f"'{model_config.model}' resolved to non-safetensors files ({sample_files})."
         )
     return sorted(f for f in files if f.endswith(".safetensors"))
+
+
+# Expert checkpoints come in two layouts, told apart by what follows
+# ".experts." in a weight name:
+# - per-expert: "<layer>.experts.<expert_id>.<tensor>", one key per expert
+#   (e.g. "model.layers.3.mlp.experts.17.gate_proj.weight"). The reload can
+#   address one expert by name, so this layout is supported.
+# - per-layer (expert-stacked): "<layer>.experts.<tensor>", one key for the
+#   whole layer with the expert dimension folded into the tensor (e.g.
+#   Qwen3.5-35B-A3B's "experts.gate_up_proj"/"experts.down_proj"). The key
+#   carries no expert id; scale-down does not support this layout yet (TODO).
+def validate_expert_checkpoint_layout(
+    model: torch.nn.Module,
+    model_config: ModelConfig,
+    load_config: LoadConfig,
+) -> None:
+    """Check that the checkpoint uses the expert layout scale-down currently supports."""
+    name_mapper = _get_ckpt_name_mapper(model)
+    sample: str | None = None
+    for file_path in _collect_safetensors_files(model_config, load_config, model):
+        with safe_open(file_path, framework="pt") as f:
+            for raw_name in f.keys():  # noqa: SIM118
+                name = name_mapper(raw_name)
+                _, sep, tail = name.partition(".experts.")
+                if not sep:
+                    continue
+                if tail.split(".", 1)[0].isdigit():
+                    return
+                if sample is None:
+                    sample = name
+    if sample is not None:
+        raise ValueError(
+            f"[FT] scale_down currently only supports per-expert checkpoints: no key under "
+            f"'.experts.' carries an expert id (e.g. '{sample}'). Use a full restart instead."
+        )
 
 
 def _collect_matching_weights(
@@ -295,10 +351,11 @@ def reload_experts_from_disk(
 
     The tensors must end up exactly as ``process_weights_after_loading`` leaves
     them (weights transposed and cast to NZ, quant scales converted, one tensor
-    per expert slot), which ``model.load_weights`` cannot produce. ``moe_layers``
-    comes from the EPLB-registered model (the inner language model for
-    multimodal checkpoints), while ``model`` supplies the checkpoint config and
-    ``hf_to_vllm_mapper``. Returns the number of (layer, expert) pairs reloaded.
+    per expert slot), which ``model.load_weights`` cannot produce. Both ``model``
+    and ``moe_layers`` come from the EPLB-registered model (the inner language
+    model for multimodal checkpoints), so checkpoint names and the registered
+    module paths share one namespace. Returns the number of (layer, expert)
+    pairs reloaded.
     """
     if not dead_rank_experts:
         return 0
@@ -310,11 +367,13 @@ def reload_experts_from_disk(
         return 0
 
     name_mapper = _get_ckpt_name_mapper(model)
+    module_paths = {id(module): path for path, module in model.named_modules()}
 
-    # "<layer_name>.<expert_id>" -> (layer_idx, logical_id) for O(1) matching.
+    # "<layer_key>.<expert_id>" -> (layer_idx, logical_id) for O(1) matching.
     wanted_experts: dict[str, dict[int, tuple[int, int]]] = {}
     for layer_idx, logical_id in local_slots:
-        wanted_experts.setdefault(routed_layers[layer_idx].layer_name, {})[logical_id] = (layer_idx, logical_id)
+        for layer_key in _layer_lookup_keys(moe_layers[layer_idx], module_paths):
+            wanted_experts.setdefault(layer_key, {})[logical_id] = (layer_idx, logical_id)
 
     logger.info("[FT] Reloading %d dead-rank (layer, expert) pair(s) on this rank from disk.", len(local_slots))
     files = _collect_safetensors_files(model_config, load_config, model)
@@ -323,7 +382,7 @@ def reload_experts_from_disk(
     unmatched = [layer_expert for layer_expert in local_slots if layer_expert not in expert_weights]
     if unmatched:
         raise RuntimeError(
-            f"[FT] {len(unmatched)} (layer, expert) pair(s) had no matching "
+            f"[FT] {type(model).__name__}: {len(unmatched)} (layer, expert) pair(s) had no matching "
             f"checkpoint weight, e.g. {unmatched[:5]}. The model's expert "
             "weights likely use checkpoint names that do not follow "
             "'<layer_name>.<expert_id>.' (e.g. fused experts), or the "
