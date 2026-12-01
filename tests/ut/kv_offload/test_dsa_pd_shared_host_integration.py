@@ -39,7 +39,7 @@ def test_ownership_is_applied_before_address_building(rank, size, shared_host, b
     src: list[int] = []
     dst: list[int] = []
     lengths: list[int] = []
-    thread._append_spec_transfer_addresses(
+    thread._append_sfa_spec_transfer_addresses(
         0,
         0,
         0,
