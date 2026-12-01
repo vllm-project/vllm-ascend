@@ -96,7 +96,7 @@ class XliteModelBase(ABC):
             runtime.
         device (torch.device): The device on which the model is loaded. Typically an Ascend NPU device.
         dtype (torch.dtype): The data type used for model weights and computations. Derived from `vllm_config`.
-        rottary_embed (AscendRotaryEmbedding | None): The rotary embedding module extracted from the NPU runnable model.
+        rotary_embed (AscendRotaryEmbedding | None): The rotary embedding module extracted from the NPU runnable model.
         xlite_config (XModelConfig): Native xlite configuration object populated by subclasses.
         xlite_model (XModel): Native xlite model container populated by subclasses.
         rope_cossin_cache (torch.Tensor): Precomputed RoPE frequency cache tensor for rotary positional embeddings.
@@ -142,11 +142,11 @@ class XliteModelBase(ABC):
         self.dtype = vllm_config.model_config.dtype
         # full mode: xlite handle all mixed and decode batches; otherwise, xlite only handle decode batches (roughly)
         self.full_mode: bool = get_ascend_config().xlite_graph_config.full_mode
-        self.rottary_embed: AscendRotaryEmbedding | None = self._get_rope()
-        if self.rottary_embed:
+        self.rotary_embed: AscendRotaryEmbedding | None = self._get_rope()
+        if self.rotary_embed:
             logger.info_once(
                 "xlite: found rotary embedding module `%s` in the NPU runnable.",
-                re.sub(r"\s+", " ", repr(self.rottary_embed).replace("\n", "").strip()),
+                re.sub(r"\s+", " ", repr(self.rotary_embed).replace("\n", "").strip()),
             )
         else:
             logger.warning_once("xlite: no rotary embedding module found in `%s`", self.npu_runnable)
@@ -234,10 +234,10 @@ class XliteModelBase(ABC):
             if not found.
         """
         layers, _ = self._get_layers_and_model_prefix()
-        rottary_embed: AscendRotaryEmbedding | None = get_dotted_attr(layers, f"{layer_idx}.self_attn.rotary_emb")
-        if not rottary_embed:
+        rotary_embed: AscendRotaryEmbedding | None = get_dotted_attr(layers, f"{layer_idx}.self_attn.rotary_emb")
+        if not rotary_embed:
             logger.warning_once("xlite adapter: Rotary embedding not found in the model layers. RoPE will be disabled.")
-        return rottary_embed
+        return rotary_embed
 
     def _precompute_rope_cache(self) -> torch.Tensor:
         """Precomputes frequency-based complex exponential values for rotary positional embeddings (RoPE).
@@ -252,11 +252,11 @@ class XliteModelBase(ABC):
         Notes:
             :meth:`_build_model_config` should be called prior to this method.
         """
-        if not self.rottary_embed:
+        if not self.rotary_embed:
             return torch.empty(2, dtype=torch.float32, device=self.device)
-        cossin_cache: torch.Tensor | None = getattr(self.rottary_embed, "cossin_cache", None)
+        cossin_cache: torch.Tensor | None = getattr(self.rotary_embed, "cossin_cache", None)
         if not isinstance(cossin_cache, torch.Tensor):
-            cossin_cache = self.rottary_embed._compute_cos_sin_cache()
+            cossin_cache = self.rotary_embed._compute_cos_sin_cache()
         return cossin_cache.to(dtype=torch.float32, device=self.device)
 
     @staticmethod
@@ -402,7 +402,7 @@ class StandardXliteModel(XliteModelBase):
             xlite_config.head_dim = hf_config.head_dim
         else:
             xlite_config.head_dim = hf_config.hidden_size // hf_config.num_attention_heads
-        xlite_config.rope_head_dim = self.rottary_embed.rotary_dim if self.rottary_embed else xlite_config.head_dim
+        xlite_config.rope_head_dim = self.rotary_embed.rotary_dim if self.rotary_embed else xlite_config.head_dim
         xlite_config.norm_eps = hf_config.rms_norm_eps
         if hasattr(hf_config, "rope_theta"):
             xlite_config.rope_theta = hf_config.rope_theta
@@ -787,8 +787,8 @@ class HybridXliteBase(StandardXliteModel):
         """Scan forward: hybrid models may start with a KDA layer that has no ``rotary_emb``."""
         layers, _ = self._get_layers_and_model_prefix()
         for i in range(layer_idx, len(layers)):
-            if (rottary_embed := get_dotted_attr(layers, f"{i}.self_attn.rotary_emb")) is not None:
-                return rottary_embed
+            if (rotary_embed := get_dotted_attr(layers, f"{i}.self_attn.rotary_emb")) is not None:
+                return rotary_embed
         logger.warning_once("xlite adapter: Rotary embedding not found in the model layers. RoPE will be disabled.")
         return None
 
@@ -1152,7 +1152,7 @@ class DeepseekV3XliteModel(Glm4MoeXliteModel):
     def _precompute_rope_cache(self) -> torch.Tensor:
         # TODO: remove this method once `xlite` no longer requires complex64 format
         cossin_cache = super(StandardXliteModel, self)._precompute_rope_cache()
-        if not self.rottary_embed:
+        if not self.rotary_embed:
             return cossin_cache.to(dtype=torch.complex64, device=self.device)
         # For MLA attention, we need to return the cache as a complex instead of separate cos/sin tensors
         if not (isinstance(cossin_cache, torch.Tensor) and cossin_cache.ndim == 2 and cossin_cache.shape[1] % 2 == 0):
