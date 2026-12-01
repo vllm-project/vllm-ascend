@@ -14,7 +14,13 @@ from vllm.v1.kv_cache_interface import KVQuantMode, MLAAttentionSpec, SparseCach
 from vllm_ascend.attention import mla_v1
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
-from vllm_ascend.attention.mla_v1 import AscendMLAAttention, AscendMLABackend, AscendMLAImpl
+from vllm_ascend.attention.mla_v1 import (
+    AscendFlashMLABackend,
+    AscendFlashMLAImpl,
+    AscendMLAAttention,
+    AscendMLABackend,
+    AscendMLAImpl,
+)
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAImpl
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
@@ -71,7 +77,6 @@ def test_mla_owner_preserves_upstream_spec_metadata(monkeypatch, model_type, num
     assert actual.num_query_heads == query_heads
     assert actual.kv_lora_rank == 512
     assert actual.qk_rope_head_dim == 64
-    assert actual.mla_cache_layout == "component_major"
     assert layer.num_heads == 12
     for field in (
         "kv_quant_mode",
@@ -163,7 +168,6 @@ def test_quantized_draft_spec_uses_its_own_rope_dtype(monkeypatch):
     monkeypatch.setattr(mla_v1, "enable_fa_quant", unexpected_quant_query)
     impl = AscendMLAImpl.__new__(AscendMLAImpl)
     impl.fa_quant_layer = True
-    impl.use_flashmla = False
     impl.dtype = torch.float8_e4m3fn
     impl.head_size = 576
     layer = _make_owner(impl, AscendMLABackend)
@@ -177,18 +181,19 @@ def test_quantized_draft_spec_uses_its_own_rope_dtype(monkeypatch):
 
     assert spec.dtype == torch.float8_e4m3fn
     assert spec.rope_dtype == torch.float16
+    assert spec.page_size_bytes == 128 * (512 + 2 * 64)
 
 
 def test_quant_flashmla_keeps_one_storage_dtype(monkeypatch):
-    impl = AscendMLAImpl.__new__(AscendMLAImpl)
+    impl = AscendFlashMLAImpl.__new__(AscendFlashMLAImpl)
     impl.fa_quant_layer = True
-    impl.use_flashmla = True
     impl.head_size = 576
     impl.dtype = torch.float8_e4m3fn
-    layer = _make_owner(impl, AscendMLABackend)
+    layer = _make_owner(impl, AscendFlashMLABackend)
     spec = _get_owner_spec(monkeypatch, layer)
+    assert spec.head_size == 640
     assert spec.rope_dtype is None
-    shapes, dtypes = AscendMLABackend.get_runtime_shapes_and_dtypes(spec, 2, None)
+    shapes, dtypes = AscendFlashMLABackend.get_runtime_shapes_and_dtypes(spec, 2, None)
     assert shapes == ((2, 128, 1, 576),)
     assert dtypes == (torch.float8_e4m3fn,)
 
@@ -212,13 +217,13 @@ def test_mla_runtime_uses_rope_dtype(monkeypatch, cache_dtype, fused, kernel_blo
         dtype=cache_dtype,
         kv_lora_rank=512,
         qk_rope_head_dim=64,
-        mla_cache_layout="token_interleaved" if fused else "component_major",
         rope_dtype=None if fused else dtypes[1],
         is_draft=is_draft,
     )
     merged = AscendMLAAttentionSpec.merge([spec, spec])
     assert merged.rope_dtype == spec.rope_dtype
-    shapes, actual_dtypes = AscendMLABackend.get_runtime_shapes_and_dtypes(merged, 2, None, 128)
+    backend = AscendFlashMLABackend if fused else AscendMLABackend
+    shapes, actual_dtypes = backend.get_runtime_shapes_and_dtypes(merged, 2, None, 128)
     assert actual_dtypes == dtypes
     assert shapes == tuple((2 * kernel_blocks_per_manager, 128, 1, width) for width in widths)
     slot_bytes = spec.page_size_bytes // kernel_blocks_per_manager
@@ -226,6 +231,10 @@ def test_mla_runtime_uses_rope_dtype(monkeypatch, cache_dtype, fused, kernel_blo
     views = create_cache_component_views(raw, shapes, actual_dtypes, slot_bytes)
     assert tuple(view.dtype for view in views) == dtypes
     if not fused:
+        impl = AscendMLAImpl.__new__(AscendMLAImpl)
+        impl.num_kv_heads, impl.kv_lora_rank, impl.qk_rope_head_dim = 1, 512, 64
+        assert views[0].stride(0) != views[1].stride(0)
+        impl._validate_mla_cache_layout(tuple(views))
         assert views[1].data_ptr() - views[0].data_ptr() == 128 * 512
         with pytest.raises(ValueError, match="smaller than its cache components"):
             AscendMLABackend.get_runtime_shapes_and_dtypes(replace(spec, head_size=576), 2, None, 128)
