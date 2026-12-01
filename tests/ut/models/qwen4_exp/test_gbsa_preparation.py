@@ -184,18 +184,13 @@ def test_sort_complete_groups_preserves_selected_multiset(groups, tail, pattern)
     actual = prepare(compact, positions, lengths, requests, table, 2)
     for result, reference in zip(actual[1:], expected[1:], strict=True):
         torch.testing.assert_close(result, reference, rtol=0, atol=0)
-    if groups == 32:
-        # Width 33 cannot be written as one aligned output tile.
-        torch.testing.assert_close(actual[0], expected[0], rtol=0, atol=0)
-        return
     for head in range(2):
         for row, count in enumerate(expected[1][head].tolist()):
-            has_tail = int(expected[2][row]) % 4 != 0
-            complete = count - has_tail
+            # Implicit residual mode reports complete groups only; the tail
+            # remains encoded by visible length instead of occupying a slot.
+            complete = count
             selected = expected[0][head, row, :complete]
             torch.testing.assert_close(actual[0][head, row, :complete], selected.sort().values)
-            if has_tail:
-                assert actual[0][head, row, complete] == expected[0][head, row, complete]
             assert (actual[0][head, row, count:] == -1).all()
 
 
