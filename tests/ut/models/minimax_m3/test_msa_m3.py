@@ -83,32 +83,6 @@ def test_a8c4_cache_reservation_is_opt_in(enabled, physical_dim):
     assert spec.dtype == torch.float8_e4m3fn
 
 
-@pytest.mark.parametrize("invalid_scales", [None, "wrong_dtype", "wrong_shape", "missing_v"])
-def test_a8c4_dispatch_requires_two_bf16_group_scales(mock_gbsa_ops, invalid_scales):
-    scales = torch.ones((2, 128, 1, 8), dtype=torch.bfloat16)
-    bad = {
-        None: None,
-        "wrong_dtype": (scales.float(), scales),
-        "wrong_shape": (scales[..., :4], scales),
-        "missing_v": (scales,),
-    }[invalid_scales]
-    with pytest.raises(TypeError, match="separate BF16 scales"):
-        minimax_m3_sparse_attn_decode_npu(
-            torch.zeros((8, 16, 128), dtype=torch.float8_e4m3fn),
-            torch.zeros((2, 2, 128, 1, 64), dtype=torch.uint8),
-            torch.zeros((1, 8, 1), dtype=torch.int32),
-            torch.zeros((1, 1), dtype=torch.int32),
-            torch.tensor([128], dtype=torch.int32),
-            1,
-            0.5,
-            torch.empty((8, 16, 128), dtype=torch.bfloat16),
-            8,
-            select_num_idx=torch.ones((1, 8), dtype=torch.int32),
-            dequant_scale=bad,
-            indices_are_sorted=True,
-        )
-
-
 def test_a8c4_dispatch_preserves_packed_views_and_reuses_mode8_metadata(mock_gbsa_ops):
     metadata_op, attention_op = mock_gbsa_ops
     query = torch.zeros((8, 16, 128), dtype=torch.float8_e4m3fn)

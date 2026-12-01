@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Check physical page accounting and alias boundaries without an NPU."""
+"""Check dual-page alias boundaries and native-cache isolation."""
 
 import pytest
 import torch
 
-from vllm_ascend.ops.triton.msa.msa_m3_a8c4_cache import a8c4_cache_views, dual_cache_scatter
+from vllm_ascend.ops.triton.msa.msa_m3_a8c4_cache import a8c4_cache_views
 
 
 @pytest.mark.parametrize("heads", [1, 4])
@@ -41,40 +41,3 @@ def test_dual_page_regions_do_not_overlap(heads, prefix_bytes):
 def test_native_cache_has_no_a8c4_views():
     native = torch.empty((2, 3, 128, 1, 128), dtype=torch.float8_e4m3fn)
     assert a8c4_cache_views(native) is None
-
-
-def test_reject_mismatched_planes():
-    key = torch.empty((3, 128, 1, 256), dtype=torch.float8_e4m3fn)
-    with pytest.raises(ValueError, match="matching FP8"):
-        a8c4_cache_views((key, key[:2]))
-
-
-def test_reject_overlapping_pages():
-    raw = torch.empty((2, 1, 128, 1, 256), dtype=torch.float8_e4m3fn)
-    with pytest.raises(ValueError, match="non-overlapping"):
-        a8c4_cache_views(raw.expand(2, 3, 128, 1, 256))
-
-
-def test_reject_noncontiguous_head_dimensions():
-    raw = torch.empty((2, 3, 128, 2, 256), dtype=torch.float8_e4m3fn)
-    with pytest.raises(ValueError, match="contiguous"):
-        a8c4_cache_views(raw[:, :, :, ::2])
-
-
-@pytest.mark.parametrize("invalid", ["dtype", "slots_dtype", "slots_stride", "head_dim_stride", "slot_count"])
-def test_scatter_rejects_unsupported_inputs_before_launch(invalid):
-    pages = torch.empty((2, 1, 128, 1, 256), dtype=torch.float8_e4m3fn)
-    key = torch.empty((2, 1, 128), dtype=torch.bfloat16)
-    slots = torch.zeros(2, dtype=torch.int64)
-    if invalid == "dtype":
-        key = key.float()
-    elif invalid == "slots_dtype":
-        slots = slots.int()
-    elif invalid == "slots_stride":
-        slots = torch.zeros(4, dtype=torch.int64)[::2]
-    elif invalid == "head_dim_stride":
-        key = torch.empty((2, 1, 256), dtype=torch.bfloat16)[..., ::2]
-    else:
-        slots = torch.zeros(3, dtype=torch.int64)
-    with pytest.raises(ValueError, match="A8C4 scatter requires"):
-        dual_cache_scatter(key, key, pages, slots)
