@@ -6,13 +6,44 @@ variants:
     precision: int8
     label: W8A8 (ASCEND A3)
     vram_minimum_gb: 37
-    description: ModelSlim INT8 W8A8 checkpoint for Ascend 910C, verified with TP4 + expert parallelism.
+    description: ModelSlim INT8 W8A8 checkpoint for Ascend 910C; the default preset uses TP4 with expert parallelism.
     supported_hardware:
       - ascend_910c
-    tp: 4
     min_vllm_version: 0.23.0
     extra_args:
       - '--trust-remote-code'
+      - '--quantization'
+      - ascend
+    extra_env:
+      VLLM_USE_MODELSCOPE: 'True'
+    hardware_overrides:
+      ascend_910c:
+        docker_image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend:v0.23.0-a3
+meta:
+  date_updated: 2026-12-01
+  hardware:
+    ascend_910c: verified
+hardware_opt_in_features:
+  ascend_910c:
+    - tool_calling
+    - reasoning
+presets:
+  ascend_a3_w8a8_tp4:
+    label: "W8A8 TP4 (Ascend A3)"
+    hardware: ascend_910c
+    strategy: single_node_tp
+    variants: [ascend_w8a8]
+    default: true
+    description: "Preserves the existing single-node TP4 W8A8 configuration; see the guide for tested-scope boundaries."
+    source:
+      label: "Original Qwen3-30B-A3B recipe configuration (pre-split)"
+      href: "https://github.com/vllm-project/vllm/blob/52a65d7b19e9e3ad86bf1e3b6954e4e11eeec7da/recipes/models/Qwen/Qwen3-30B-A3B.yaml"
+      key: "ascend_w8a8"
+      revision: "52a65d7b"
+    select:
+      frontend: rust
+    tp: 4
+    args:
       - '--max-num-seqs'
       - '100'
       - '--max-model-len'
@@ -20,8 +51,6 @@ variants:
       - '--max-num-batched-tokens'
       - '16384'
       - '--enable-expert-parallel'
-      - '--quantization'
-      - ascend
       - '--distributed_executor_backend'
       - mp
       - '--no-enable-prefix-caching'
@@ -32,26 +61,18 @@ variants:
       - '{"enable_flashcomm1": true, "weight_nz_mode": 2}'
       - '--gpu-memory-utilization'
       - '0.95'
-    extra_env:
-      VLLM_USE_MODELSCOPE: 'True'
+    env:
       HCCL_OP_EXPANSION_MODE: AIV
       HCCL_BUFFSIZE: '1024'
       OMP_PROC_BIND: 'false'
       OMP_NUM_THREADS: '1'
       TASK_QUEUE_ENABLE: '1'
       PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
-      VLLM_USE_RUST_FRONTEND: '1'
-    hardware_overrides:
-      ascend_910c:
-        docker_image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend:v0.23.0-a3
-meta:
-  date_updated: 2026-11-26
-  hardware:
-    ascend_910c: verified
-hardware_opt_in_features:
-  ascend_910c:
-    - tool_calling
-    - reasoning
+    runbook: |
+      This preset preserves the existing single-node TP4 W8A8 configuration from
+      the pre-split vLLM recipe. It is not a new validation claim for the current
+      head. See the Ascend guide for tested-scope boundaries and the official
+      tutorial for the published A3 deployment procedure.
 guide_sections:
   ascend: |
     ## Ascend deployment and evaluation
@@ -63,7 +84,7 @@ guide_sections:
     `ascend` quantization backend expects these quantized weights; it does not
     quantize the BF16 checkpoint when the server starts.
 
-    The existing Ascend configuration is a single-node TP4 deployment on
+    The default Ascend preset is a single-node TP4 deployment on
     Atlas 800I A3 (Ascend 910C). Four visible chips correspond to two physical
     A3 NPUs, because each A3 NPU has two dies. Reserve the chips together and
     use their allocated device IDs. A successful run on Ascend 910B does not
@@ -92,8 +113,8 @@ guide_sections:
     its `select` mapping. See the renderer's
     [Ascend PD preset contract](https://github.com/vllm-project/recipes/blob/main/SCHEMA.md#ascend-pd-presets).
     Renderer support alone does not qualify a Qwen3 topology: this recipe's
-    single-node TP4 variant has no qualified PD preset, so it does not enable
-    the PD selector or provide PD validation evidence.
+    default single-node TP4 preset has no qualified PD preset, so it does not
+    enable the PD selector or provide PD validation evidence.
 
     For a model-specific PD configuration, reserve separate Prefill and Decode
     devices, use the same hardware family and checkpoint on both roles, and
