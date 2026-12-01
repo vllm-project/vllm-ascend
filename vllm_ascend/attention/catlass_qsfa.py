@@ -74,11 +74,20 @@ def get_catlass_qsfa_query_offsets(
     # Reuse the scheduler's host metadata; never read device lengths/offsets.
     offsets = tuple(metadata.query_start_loc_cpu[: batch + 1].tolist())
     if (
-        len(offsets) == batch + 1
-        and offsets[0] == 0
-        and offsets[-1] == metadata.num_actual_tokens
-        and all(start <= end for start, end in zip(offsets, offsets[1:]))
-        and all(lengths[i] > 0 or start == end for i, (start, end) in enumerate(zip(offsets, offsets[1:])))
+        len(offsets) != batch + 1
+        or offsets[0] != 0
+        or offsets[-1] > metadata.num_input_tokens
+        or any(start > end for start, end in zip(offsets, offsets[1:]))
+        or metadata.num_actual_tokens not in offsets
+    ):
+        return None
+    if offsets[-1] > metadata.num_actual_tokens:
+        # FULL graph metadata can append nonempty dummy request boundaries.
+        # Eager MTP calls must use only the live request prefix of those buffers.
+        live_end = offsets.index(metadata.num_actual_tokens)
+        offsets = offsets[: live_end + 1]
+    if len(offsets) > 1 and all(
+        lengths[i] > 0 or start == end for i, (start, end) in enumerate(zip(offsets, offsets[1:]))
     ):
         return offsets
     return None
@@ -104,10 +113,12 @@ def try_qsfa(
     rows = q_latent.shape[0]
     if table.ndim != 2:
         return None
-    batch, width = table.shape
+    table_batch, width = table.shape
+    batch = len(catlass_query_offsets) - 1
     if (
         rows <= 0
         or batch <= 0
+        or batch > table_batch
         or width <= 0
         or q_latent.shape != (rows, CATLASS_QUERY_HEADS, CATLASS_LATENT_DIM)
         or q_latent.dtype != torch.bfloat16
@@ -120,14 +131,13 @@ def try_qsfa(
         or cache.dtype != torch.float8_e4m3fn
         or not cache.is_contiguous()
         or table.dtype != torch.int32
-        or lengths.shape != (batch,)
+        or lengths.shape != (table_batch,)
         or lengths.dtype != torch.int32
-        or len(catlass_query_offsets) != batch + 1
         or catlass_query_offsets[0] != 0
         or not 0 <= catlass_query_offsets[-1] <= rows
         or any(start > end for start, end in zip(catlass_query_offsets, catlass_query_offsets[1:]))
         or query_start_loc is None
-        or query_start_loc.shape != (batch + 1,)
+        or query_start_loc.shape != (table_batch + 1,)
         or query_start_loc.dtype != torch.int32
         or not _is_npu(q_latent)
         or any(tensor.device != q_latent.device for tensor in (q_rope, cache, indices, table, lengths, query_start_loc))
@@ -137,6 +147,10 @@ def try_qsfa(
     # Import lazily so ordinary SFA use does not depend on the CATLASS wheel.
     from vllm_ascend.ops.catlass.mixed_quant_sparse_flash_mla_quant_mode2 import run
 
+    if batch < table_batch:
+        table = table[:batch]
+        query_start_loc = query_start_loc[: batch + 1]
+        lengths = lengths[:batch]
     output, _ = run(
         torch.cat((q_latent, q_rope), dim=-1),
         2,
