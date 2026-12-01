@@ -109,6 +109,7 @@ def test_layerwise_metadata_preserves_request_tables_and_skips_bulk_checkpoints(
         finished_req_ids=set(),
         preempted_req_ids=set(),
         scheduled_new_reqs=[scheduled],
+        total_num_scheduled_tokens=32,
         scheduled_cached_reqs=SimpleNamespace(req_ids=[]),
         kv_connector_block_state=state,
     )
@@ -1424,6 +1425,7 @@ def test_connector_metadata_preserves_unscheduled_request_order(unfinished_ids, 
         finished_req_ids=set(),
         preempted_req_ids=set(),
         scheduled_new_reqs=[SimpleNamespace(req_id=req_id) for req_id in new_ids],
+        total_num_scheduled_tokens=len(new_ids) + len(cached_ids),
         scheduled_cached_reqs=SimpleNamespace(req_ids=cached_ids),
     )
 
@@ -1458,6 +1460,7 @@ def test_connector_metadata_without_pending_requests_does_not_scan_cached_ids(cl
         finished_req_ids={"retired"} if cleared_by == "finished" else set(),
         preempted_req_ids={"retired"} if cleared_by == "preempted" else set(),
         scheduled_new_reqs=[SimpleNamespace(req_id="retired")] if cleared_by == "scheduled-new" else [],
+        total_num_scheduled_tokens=512 + int(cleared_by == "scheduled-new"),
         scheduled_cached_reqs=SimpleNamespace(req_ids=UnusedCachedIds(f"cached-{index}" for index in range(512))),
     )
 
@@ -1506,6 +1509,7 @@ def test_connector_metadata_filter_has_linear_key_lookup_work():
         preempted_req_ids=set(),
         scheduled_new_reqs=[],
         scheduled_cached_reqs=SimpleNamespace(req_ids=cached_ids),
+        total_num_scheduled_tokens=len(cached_ids),
     )
     operations["eq"] = operations["hash"] = 0
 
@@ -1845,6 +1849,7 @@ def test_abort_after_deferred_load_is_released_before_worker_dispatch(_):
     core.kv_cache_manager.free.assert_not_called()
     output = SimpleNamespace(
         finished_req_ids=core.finished_req_ids,
+        total_num_scheduled_tokens=0,
         preempted_req_ids=set(),
         scheduled_new_reqs=[],
         scheduled_cached_reqs=SimpleNamespace(req_ids=[]),
@@ -2032,6 +2037,7 @@ class TestKVPoolSchedulerUpdateConnectorOutput(unittest.TestCase):
         self.assertEqual(scheduler.request_finished(request, [1]), (False, None))
         output = SimpleNamespace(
             finished_req_ids={"r1"},
+            total_num_scheduled_tokens=0,
             preempted_req_ids=set(),
             scheduled_new_reqs=[],
             scheduled_cached_reqs=SimpleNamespace(req_ids=[]),
@@ -2059,6 +2065,7 @@ class TestKVPoolSchedulerUpdateConnectorOutput(unittest.TestCase):
         output = SimpleNamespace(
             finished_req_ids=set(),
             preempted_req_ids={"r1"},
+            total_num_scheduled_tokens=0,
             scheduled_new_reqs=[],
             scheduled_cached_reqs=SimpleNamespace(req_ids=[]),
         )
