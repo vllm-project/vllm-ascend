@@ -40,8 +40,7 @@ def _quant_description_has_norm_bias(quant_description: dict) -> bool:
     if cached is not None and cached[0] is quant_description:
         return cached[1]
     has_norm_bias = any(
-        "norm.bias" in name
-        and not name.endswith((".indexer.k_norm.bias", ".indexer.q_input_norm.bias"))
+        "norm.bias" in name and not name.endswith((".indexer.k_norm.bias", ".indexer.q_input_norm.bias"))
         for name in quant_description
     )
     _NORM_BIAS_IN_QUANT_DESCRIPTION[cache_key] = (quant_description, has_norm_bias)
