@@ -793,6 +793,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             end_token,
             self.metadata[group_id].head_or_tp_rank,
             self.pp_rank,
+            self.pcp_rank,
+            self.dcp_rank,
         )
 
     def _get_layerwise_load_snapshot(
@@ -1231,8 +1233,10 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         ):
             try:
                 masks = self.token_database.store_mask(request.save_end_token, request.num_prompt_tokens)
-            except AssertionError:
-                masks = None
+            except AssertionError as exc:
+                raise RuntimeError(
+                    f"Invalid pool store mask for request {request.req_id} at {request.save_end_token} tokens"
+                ) from exc
         align_groups = getattr(self, "group_uses_align_state", [])
         windows = (
             self._get_continuation_window_pages(request, request.target_token_len)
@@ -1502,8 +1506,10 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         else:
             try:
                 masks = self.token_database.load_mask(request.block_hashes, cached_tokens)
-            except AssertionError:
-                masks = None
+            except AssertionError as exc:
+                raise RuntimeError(
+                    f"Invalid pool load mask for request {request.req_id} at {cached_tokens} tokens"
+                ) from exc
         if not self.layerwise_offload or request.load_spec is None or not request.load_spec.layerwise_previous_step:
             return masks
         windows = self._get_continuation_window_pages(request, cached_tokens)
