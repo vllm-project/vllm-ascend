@@ -956,8 +956,19 @@ class TestMooncakeBackendMethods(unittest.TestCase):
 
     def test_remove_all_force(self):
         b = self._make_backend()
-        b.remove_all()
-        b.store.remove_all.assert_called_once_with(force=True)
+        for removed_count in (0, 3):
+            with self.subTest(removed_count=removed_count):
+                b.store.remove_all.reset_mock()
+                b.store.remove_all.return_value = removed_count
+                b.remove_all()
+                b.store.remove_all.assert_called_once_with(force=True)
+
+    def test_remove_all_reports_backend_failure(self):
+        b = self._make_backend()
+        b.store.remove_all.return_value = -1
+
+        with self.assertRaisesRegex(RuntimeError, "Mooncake remove_all failed with code -1"):
+            b.remove_all()
 
     def test_remove_all_skips_uninitialized_store(self):
         b = self._make_backend()

@@ -747,10 +747,14 @@ class NPUModelRunner(GPUModelRunner):
             if encoder_manager is not None and self.update_stream is not None:
                 encoder_manager.update_stream = self.update_stream
 
+        eplb = getattr(self, "eplb", None)
+        suppress_eplb = eplb.suppress() if eplb is not None else nullcontext()
         # EncoderRunner uses vLLM's generic graph_capture(), whose communicator
         # type check expects the CUDA symbol. Temporarily bind that symbol to
         # NPUCommunicator, as is already done for decoder ACL graph capture.
-        with torch_cuda_wrapper(), communicator_switch():
+        # Suppress EPLB here as well so standalone recaptures (e.g. RL sleep/wake)
+        # never record dummy capture-warmup counts into expert_load_pass.
+        with suppress_eplb, torch_cuda_wrapper(), communicator_switch():
             if "profile_only" not in inspect.signature(GPUModelRunner.capture_model).parameters:
                 if profile_only:
                     raise NotImplementedError("Graph memory profiling is unavailable in this vLLM version.")
@@ -1535,16 +1539,7 @@ class NPUModelRunner(GPUModelRunner):
             # Restore its rows before Mamba aligns the accepted recurrent state.
             # Postprocess skips -1 (freed/unsampled) rows; gather needs valid indices.
             self.block_tables.gather_block_tables(idx_mapping.clamp_min(0), idx_mapping.shape[0])
-        if draft_tokens is None:
-            super().postprocess_sampled(
-                idx_mapping,
-                sampled_tokens,
-                num_sampled,
-                num_rejected,
-                query_start_loc,
-            )
-        else:
-            # Non-last PP ranks receive drafts from the last rank on both versions.
+        with early_num_computed_tokens_copy(self):
             super().postprocess_sampled(
                 idx_mapping,
                 sampled_tokens,
@@ -1553,10 +1548,6 @@ class NPUModelRunner(GPUModelRunner):
                 query_start_loc,
                 draft_tokens,  # type: ignore[call-arg]
             )
-
-        # Non-last PP stages receive rejections without owning a speculator.
-        if self.speculator is not None or self.sync_spec_pp_cpu_counts:
-            self._copy_num_computed_tokens_to_cpu()
 
     def postprocess_num_computed_tokens(self, input_batch: AscendInputBatch) -> None:
         super().postprocess_num_computed_tokens(input_batch)
@@ -1774,3 +1765,30 @@ def graph_manager_wrapper(model_runner):
         yield
     finally:
         vllm_model_runner.ModelCudaGraphManager = original_graph_manager
+
+
+@contextmanager
+def early_num_computed_tokens_copy(model_runner):
+    # TODO: delete this context manager and its call site once device-side
+    # tiling is integrated and all affected target/draft consumers can use
+    # device-resident sequence lengths; the CPU snapshot is then unneeded.
+    issue_copy = model_runner.speculator is not None or model_runner.sync_spec_pp_cpu_counts
+    model_state = model_runner.model_state
+    orig_postprocess_state = model_state.postprocess_state
+
+    def _postprocess_state_after_early_copy(*args, **kwargs):
+        nonlocal issue_copy
+        if issue_copy:
+            model_runner._copy_num_computed_tokens_to_cpu()
+            issue_copy = False
+        return orig_postprocess_state(*args, **kwargs)
+
+    try:
+        model_state.postprocess_state = _postprocess_state_after_early_copy
+        yield
+    finally:
+        model_state.postprocess_state = orig_postprocess_state
+
+    # Non-last PP stages receive rejections without owning a speculator.
+    if issue_copy:
+        model_runner._copy_num_computed_tokens_to_cpu()
