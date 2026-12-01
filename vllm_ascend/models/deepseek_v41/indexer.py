@@ -348,7 +348,7 @@ class DeepseekV41Indexer(nn.Module):
                 max_seqlen_k=source_metadata.max_cache_seq_len,
                 **common,
             )
-        selected, _, candidate_out, candidate_len = torch.ops._C_ascend.npu_quant_lightning_indexer_v3(
+        result = torch.ops._C_ascend.npu_quant_lightning_indexer_v3(
             quantized_query,
             key,
             weights,
@@ -364,6 +364,11 @@ class DeepseekV41Indexer(nn.Module):
             candidate_block_size=candidate_block_size,
             **common,
         )
+        # Handle both old (3 outputs) and new (4 outputs) CANN versions
+        if len(result) == 4:
+            selected, _, candidate_out, candidate_len = result
+        else:
+            selected, candidate_out, candidate_len = result
         if is_candidate_source and candidate_lengths is not None:
             candidate_lengths.copy_(candidate_len)
         selected = prepare_indexer_indices(
