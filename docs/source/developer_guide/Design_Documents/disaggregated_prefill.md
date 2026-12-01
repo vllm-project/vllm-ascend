@@ -206,6 +206,69 @@ See [Mooncake V2 with SFA KV Offload](../../user_guide/feature_guide/mooncake_sf
 for Prefill/Decode configuration, parameter defaults, staging options and constraints.
 The existing `SfaRemoteD2HConnector` retains its separate MemFabric transfer protocol.
 
+### 2.5 Heterogeneous Prefill on NPU, Decode on GPU
+
+`MooncakeHeterogeneousConnector` serves the prefill side of a deployment where
+Prefill runs on Ascend NPU and Decode runs on a GPU node with **upstream** vLLM.
+Only the prefill node needs this connector: the decode node keeps upstream
+`MooncakeConnector` with `kv_role=kv_consumer` unchanged, so it does not need
+vLLM-Ascend at all.
+
+It reuses the Mooncake V2 scheduler and worker base classes and only replaces
+what the cross-vendor protocol requires:
+
+- **Discovery.** The prefill node starts the upstream bootstrap server on rank 0
+  and registers one transfer-metadata adapter address per TP rank. Decode
+  resolves that address with its normal bootstrap `/query`, so no custom
+  discovery is needed.
+- **Handshake.** Decode pushes its layout (addresses, block sizes, block ids)
+  to the adapter over ZMQ/msgpack. This connector answers `CONTINUE` at once and
+  produces the single `FINISH` (or `ERROR`) reply only after the KV has been
+  written; replying early would let Decode read blocks that are still empty.
+- **Layout.** Ascend keeps split k/v caches in NHD order while GPU attention
+  keeps one fused `(blocks, heads, block_size, 2 * head_size)` tensor per layer.
+  The worker gathers the request's blocks, merges k and v into the fused order,
+  synchronizes the NPU stream, and pushes the whole request in one transfer.
+- **Completion.** Each finished or failed push is reported through
+  `finished_sending`, which is what releases the prefill blocks that
+  `request_finished` kept alive.
+
+Transport settings live in `kv_connector_extra_config`, the same channel
+upstream uses for these keys. No environment variable or additional-config key
+is added.
+
+| Key | Type | Default | Meaning |
+|-----|------|---------|---------|
+| `rdma_host` | str | `get_ip()` | TransferEngine RPC identity; must be locally bindable and reachable from Decode |
+| `advertise_host` | str | `rdma_host` | Address published through the bootstrap server; only needs to be reachable from Decode |
+| `bind_host` | str | `0.0.0.0` | Address the transfer-metadata adapter binds |
+| `device_name` | str | all NICs | RDMA NIC whitelist handed to the TransferEngine |
+| `port_offset` | int | `0` | Constant added to each rank's adapter port, for two prefill instances on one host |
+| `metadata_timeout_s` | float | `5.0` | How long a push waits for Decode's layout before failing |
+| `metadata_poll_interval_s` | float | `0.1` | Polling granularity of that wait |
+| `verify_mooncake_build` | bool | `true` | Fail fast when the loaded Mooncake lacks heterogeneous RDMA transport |
+
+Example prefill-side configuration:
+
+```bash
+vllm serve <model> \
+  --kv-transfer-config '{
+    "kv_connector": "MooncakeHeterogeneousConnector",
+    "kv_role": "kv_producer",
+    "kv_port": "5000",
+    "kv_connector_extra_config": {
+      "rdma_host": "10.10.0.2",
+      "advertise_host": "203.0.113.7",
+      "device_name": "mlx5_2"
+    }
+  }'
+```
+
+Limitations: PP, PCP and DCP must be `1`; Mamba/SSM state transfer is rejected at
+startup; the Mooncake build must include `USE_ASCEND_HETEROGENEOUS`; and KV is
+pushed once per request rather than layer by layer, so prefill latency includes
+the transfer.
+
 ### 3. Interface Design
 
 Taking MooncakeConnector as an example, the system is organized into three primary classes:

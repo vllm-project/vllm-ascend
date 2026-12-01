@@ -364,3 +364,20 @@ def test_alias_helper_without_override_rejects_duplicate_config_name(
 
     with pytest.raises(ValueError, match="already registered"):
         _register_with_class_name_alias("FooConnector", "ascend.module", "AscendFooConnector")
+
+
+def test_heterogeneous_connector_resolves_to_the_prefill_side(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The heterogeneous connector must resolve from its kv_connector name.
+
+    Its class name equals its config name, so it needs no alias entry, but the
+    registration itself is what makes ``--kv-transfer-config`` work.
+    """
+    from vllm_ascend.distributed.kv_transfer import register_connector
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_heterogeneous.connector import (
+        MooncakeHeterogeneousConnector,
+    )
+
+    monkeypatch.setattr(KVConnectorFactory, "_registry", {})
+    register_connector()
+
+    assert KVConnectorFactory._registry["MooncakeHeterogeneousConnector"]() is MooncakeHeterogeneousConnector

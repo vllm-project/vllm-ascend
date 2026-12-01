@@ -60,6 +60,68 @@ def batch_transfer_sync_read(
     return _batch_transfer_sync(engine, session_id, src_addrs, dst_addrs, lengths, "batch_transfer_sync_read")
 
 
+# Symbol that a Mooncake build with ``USE_ASCEND_HETEROGENEOUS=ON`` carries. A
+# build without it loads fine but crashes on NPU HBM operations, so the
+# heterogeneous connector checks for it eagerly.
+HETEROGENEOUS_TRANSPORT_SYMBOL = b"HeterogeneousRdmaTransport"
+# Size of the chunks used to scan a shared object for that symbol.
+SYMBOL_SCAN_CHUNK_BYTES = 8 * 1024 * 1024
+
+
+def _shared_object_provides_heterogeneous_transport(so_path: str) -> bool | None:
+    """Whether ``so_path`` defines a heterogeneous RDMA transport.
+
+    Scans the shared object's string/symbol tables for the transport symbol
+    instead of shelling out to ``nm``: no external tool, no shell quoting, and
+    the same answer on hosts where binutils is not installed.
+
+    Returns ``None`` when the file cannot be read, which the caller treats as
+    "cannot verify" rather than as a hard failure.
+    """
+    overlap = len(HETEROGENEOUS_TRANSPORT_SYMBOL) - 1
+    tail = b""
+    try:
+        with open(so_path, "rb") as shared_object:
+            while chunk := shared_object.read(SYMBOL_SCAN_CHUNK_BYTES):
+                if HETEROGENEOUS_TRANSPORT_SYMBOL in tail + chunk:
+                    return True
+                tail = chunk[-overlap:] if overlap else b""
+    except OSError as error:
+        logger.warning("Could not read Mooncake library %s: %s", so_path, error)
+        return None
+    return False
+
+
+def verify_heterogeneous_mooncake() -> None:
+    """Fail fast when Mooncake was built without heterogeneous transport support.
+
+    A Mooncake built with ``USE_ASCEND`` instead of ``USE_ASCEND_HETEROGENEOUS``
+    loads cleanly but segfaults on NPU HBM operations (for example
+    ``batch_register_memory`` dereferencing an uninitialized segment
+    descriptor). Catching it here turns an unexplained crash into an actionable
+    error. Only the heterogeneous connector calls this; same-vendor connectors
+    use the plain Ascend transport and must not be checked.
+    """
+    try:
+        import mooncake.engine as mooncake_engine  # type: ignore
+    except ImportError:
+        # Let the caller's ImportError handler produce the install hint.
+        return
+    so_path = getattr(mooncake_engine, "__file__", None)
+    if not so_path:
+        return
+    provided = _shared_object_provides_heterogeneous_transport(so_path)
+    if provided is None:
+        return
+    if not provided:
+        raise RuntimeError(
+            f"Mooncake at {so_path} does not provide heterogeneous RDMA transport "
+            f"(no {HETEROGENEOUS_TRANSPORT_SYMBOL.decode()} symbol). On Ascend NPU this leads to "
+            "segfaults during KV transfer. Rebuild Mooncake with -DUSE_ASCEND_HETEROGENEOUS=ON, or set "
+            "verify_mooncake_build=false in kv_connector_extra_config to skip this check."
+        )
+
+
 class GlobalTE:
     def __init__(self):
         self.transfer_engine = None
@@ -73,7 +135,25 @@ class GlobalTE:
         self.transfer_engine_lock = threading.Lock()
         self.register_buffer_lock = threading.Lock()
 
-    def get_transfer_engine(self, hostname: str, device_name: str | None):
+    def get_transfer_engine(
+        self,
+        hostname: str,
+        device_name: str | None,
+        heterogeneous: bool = False,
+        verify_heterogeneous_build: bool = True,
+    ):
+        """Return the process-wide transfer engine, creating it on first use.
+
+        Args:
+            hostname: TransferEngine RPC identity of this process.
+            device_name: RDMA NIC whitelist, or ``None`` to enumerate every NIC.
+            heterogeneous: Select the cross-vendor transport. Only the
+                heterogeneous PD connector sets it.
+            verify_heterogeneous_build: Check that the loaded Mooncake library
+                provides that transport before initializing it, so an
+                incompatible build fails with an actionable error instead of a
+                segfault.
+        """
         if self.transfer_engine is None:
             with self.transfer_engine_lock:
                 # Double-Checked Locking
@@ -91,6 +171,8 @@ class GlobalTE:
                             "https://github.com/kvcache-ai/Mooncake/blob/main/doc/en/build.md "  # noqa: E501
                             "to run vLLM with MooncakeConnector."
                         ) from e
+                    if heterogeneous and verify_heterogeneous_build:
+                        verify_heterogeneous_mooncake()
                     # Mooncake 0.3.11.post1 leaks transport resources on failed
                     # initialization (kvcache-ai/Mooncake#2332). Mark the attempt
                     # before native construction, including exceptions. Revisit
