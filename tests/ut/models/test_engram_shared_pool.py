@@ -254,7 +254,7 @@ def test_owner_cli_uses_shared_backend_and_endpoint(pool_module, monkeypatch):
     spec.loader.exec_module(cli)
     monkeypatch.setattr(cli.signal, "signal", lambda *args: None)
     monkeypatch.setattr(cli, "threading", types.SimpleNamespace(Event=lambda: types.SimpleNamespace(wait=lambda: None)))
-    monkeypatch.setattr(cli, "checkpoint_identity", lambda _: "model-a")
+    monkeypatch.setattr(pool_module, "checkpoint_identity", lambda _: "model-a")
     monkeypatch.setattr(cli, "load_tables", lambda *args: None)
     captured = []
 
@@ -271,7 +271,7 @@ def test_owner_cli_uses_shared_backend_and_endpoint(pool_module, monkeypatch):
         def close(self, timeout):
             self.closed = True
 
-    monkeypatch.setattr(cli, "SharedPoolOwner", Owner)
+    monkeypatch.setattr(pool_module, "SharedPoolOwner", Owner)
     monkeypatch.setattr(
         sys, "argv", ["shared_engram", "--backend", "a3", "--model", "model", "--endpoint", "owner:29500"]
     )

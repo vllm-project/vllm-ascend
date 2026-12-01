@@ -456,14 +456,14 @@ class NodeTableOwner:
                 raise RuntimeError(self.error)
 
 
-def main():
+def run_cli(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("operation", choices=("serve", "status", "wait", "drain"))
     parser.add_argument("--endpoint", required=True)
     parser.add_argument("--generation")
     parser.add_argument("--model")
     parser.add_argument("--timeout", type=float, default=1800)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.operation == "drain" and (args.generation == "" or args.model == ""):
         parser.error("drain requires nonempty values for --generation and --model when supplied")
     if args.operation == "serve":
@@ -505,7 +505,3 @@ def main():
         if time.monotonic() >= deadline:
             raise TimeoutError("Timed out waiting for Engram owner")
         time.sleep(0.5)
-
-
-if __name__ == "__main__":
-    main()

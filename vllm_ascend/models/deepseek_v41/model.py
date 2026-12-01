@@ -1259,17 +1259,17 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
         self.engram_root = vllm_config.model_config.model
         config = self.config
         self.engram_weight_root = self.engram_root
-        ascend_config = get_ascend_config()
+        shared_config = get_ascend_config().shared_engram
         self.engram_node_shared = None
         self.node_shared_engram_weight_names: frozenset[str] = frozenset()
-        if ascend_config.engram_node_shared_endpoint is not None:
+        if shared_config is not None and shared_config.backend == "a5-uva":
             if not self.has_engram:
                 raise ValueError("Node-shared Engram requires a model with Engram tables")
             layout = checkpoint_layout(self.engram_weight_root)
             self.engram_node_shared = {
-                "endpoint": ascend_config.engram_node_shared_endpoint,
-                "generation": ascend_config.engram_node_shared_generation,
-                "timeout": ascend_config.engram_node_shared_timeout,
+                "endpoint": shared_config.endpoint,
+                "generation": shared_config.generation,
+                "timeout": shared_config.timeout,
                 "fingerprint": layout["fingerprint"],
             }
             self.node_shared_engram_weight_names = frozenset(
@@ -1282,7 +1282,6 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             bool(vllm_config.engram_config and vllm_config.engram_config.dp_shared_memory)
         )
         self.engram_layout = EngramLayout.from_config(config) if self.has_engram else None
-        shared_config = get_ascend_config().shared_engram
         remote_engram = shared_config if shared_config is not None and shared_config.backend in ("a2", "a5") else None
         remote_reader = None
         if remote_engram is not None and self.has_engram:

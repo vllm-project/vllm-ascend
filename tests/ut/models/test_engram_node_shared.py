@@ -14,13 +14,14 @@ from unittest.mock import Mock, patch
 import pytest
 
 from vllm_ascend import engram_node_shared as shared
+from vllm_ascend import shared_engram
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Engram sharing uses Linux memfds and peer credentials")
 
 TABLE = "layers.0.engram.embed.weight"
 SCALE = "layers.0.engram.embed.scale"
 GENERATION = "test-generation"
-CLI = (sys.executable, "-m", "vllm_ascend.engram_node_shared")
+CLI = (sys.executable, "-m", "vllm_ascend.shared_engram", "--backend", "a5-uva")
 # A fresh interpreter imports the Ascend package under contention on CI.
 PROCESS_TIMEOUT = 90
 
@@ -42,8 +43,8 @@ def checkpoint(tmp_path):
 
 
 def run_cli(*args):
-    with patch.object(sys, "argv", [shared.__name__, *args]):
-        shared.main()
+    with patch.object(sys, "argv", [shared_engram.__name__, "--backend", "a5-uva", *args]):
+        shared_engram.dispatch()
 
 
 def test_owner_help(capsys):

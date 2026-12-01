@@ -380,22 +380,22 @@ Independently launched DeepSeek-V4.1-Flash instances on one A5 host can share a
 single copy of the MXFP8 Engram codes and E8M0 scales. Enable CPU offload and
 DP shared memory in Engram config. This mode requires TP1/PP1, lazy
 safetensors loading, and sleep mode disabled. Use a data-parallel size
-greater than one and disable elastic expert parallelism. Configure one
-owner per deployment: `engram_node_shared_endpoint` and `shared_engram`
-are mutually exclusive.
+greater than one and disable elastic expert parallelism. Select `a5-uva` in
+`shared_engram.backend` to register the same host pages with each worker.
+The owner can run without an NPU. The `a5` backend selects [HIXL row transfer](../feature_guide/shared_engram_rdma.md).
 
 | Additional configuration key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `engram_node_shared_endpoint` | String or null | `null` | Absolute path to the owner's Unix socket. Setting the path enables node-local sharing. |
-| `engram_node_shared_generation` | String or null | `null` | Generation identifier for the shared table. It must match the owner's generation when sharing is enabled. |
-| `engram_node_shared_timeout` | Integer | `1800` | Maximum time in seconds to wait for the owner when attaching to a table. |
+| `shared_engram.endpoint` | String | Required | Absolute path to the owner's Unix socket for `a5-uva`. |
+| `shared_engram.generation` | String | Required for `a5-uva` | Generation identifier shared by the owner and consumers. |
+| `shared_engram.timeout` | Integer | `1800` | Maximum wait in seconds for an `a5-uva` consumer to attach. |
 
 Start the owner with the local checkpoint directory and a socket inside a
 private directory owned by the serving user.
 
 ```bash
 install -d -m 700 /path/to/private-engram-dir
-python -m vllm_ascend.engram_node_shared serve \
+python -m vllm_ascend.shared_engram --backend a5-uva serve \
     --model /path/to/checkpoint \
     --endpoint /path/to/private-engram-dir/owner.sock \
     --generation run-1
@@ -407,10 +407,11 @@ Point each serving instance at the same checkpoint, socket, and generation.
 vllm serve /path/to/checkpoint \
     --data-parallel-size 2 \
     --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
-    --additional-config '{"engram_node_shared_endpoint":"/path/to/private-engram-dir/owner.sock","engram_node_shared_generation":"run-1"}'
+    --additional-config '{"shared_engram":{"backend":"a5-uva","endpoint":"/path/to/private-engram-dir/owner.sock","generation":"run-1"}}'
 ```
 
-Shut down consumers before draining the owner. Graceful worker shutdown
+Use the same owner CLI with `status` to inspect attached workers or `wait`
+to wait for readiness. Shut down consumers before draining the owner. Graceful worker shutdown
 synchronizes outstanding device reads and releases the table leases.
 Pass `--generation run-1` to `drain` when reusing the socket path across
 deployments. The owner checks the generation and, if supplied with `--model`,

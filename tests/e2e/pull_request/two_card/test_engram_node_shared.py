@@ -100,7 +100,9 @@ def test_surviving_worker_reads_same_node_backing():
             [
                 sys.executable,
                 "-m",
-                "vllm_ascend.engram_node_shared",
+                "vllm_ascend.shared_engram",
+                "--backend",
+                "a5-uva",
                 "serve",
                 "--model",
                 dirname,
