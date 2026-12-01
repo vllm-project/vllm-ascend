@@ -48,6 +48,7 @@ class TestRopeSiso(unittest.TestCase):
                 launch = self.launch(cos=cos, sin=cos, cos_sin_cache=cache, positions=self.positions, **kwargs)
                 self.assertTrue(launch.kwargs["USE_COS_SIN"])
                 self.assertIs(launch.args[6], cache)
+                self.assertIs(launch.args[8], self.positions)
                 self.assertEqual((launch.args[12], launch.args[14]), (expected_dim, expected_dim))
 
     def test_explicit_separate_dimension_with_incomplete_cache_pair(self):
@@ -62,7 +63,7 @@ class TestRopeSiso(unittest.TestCase):
     def assert_dimension_rejected(self, dimension, **kwargs):
         self.kernel.reset_mock()
         self.padding.reset_mock()
-        with self.assertRaises(AssertionError):
+        with self.assertRaises(ValueError):
             rope.rope_forward_triton_siso(self.qk, **kwargs)
         self.assertNotIn(call(dimension), self.padding.call_args_list)
         self.assertNotIn(call(-1), self.padding.call_args_list)
@@ -87,6 +88,31 @@ class TestRopeSiso(unittest.TestCase):
             for dimension in (0, -2, 63, 160):
                 with self.subTest(tables=list(tables), dimension=dimension):
                     self.assert_dimension_rejected(dimension, rope_dim=dimension, **tables)
+
+    def test_coefficient_rows_must_cover_the_rotation(self):
+        wide = torch.empty(4, 48, device="cpu")
+        narrow = torch.empty(4, 32, device="cpu")
+        cache = torch.empty(8, 64, device="cpu")
+        for case, kwargs in (
+            ("short sine, omitted dimension", {"cos": wide, "sin": narrow}),
+            ("short sine, sentinel", {"cos": wide, "sin": narrow, "rope_dim": -1}),
+            ("short sine, explicit dimension", {"cos": wide, "sin": narrow, "rope_dim": 96}),
+            ("short cosine", {"cos": narrow, "sin": wide, "rope_dim": 96}),
+            ("short packed cache", {"cos_sin_cache": cache, "positions": self.positions, "rope_dim": 96}),
+        ):
+            with self.subTest(case=case):
+                self.assert_dimension_rejected(96, **kwargs)
+
+    def test_token_counts_must_match(self):
+        cos = torch.empty(4, 32, device="cpu")
+        cache = torch.empty(8, 64, device="cpu")
+        for case, tables in (
+            ("positions", {"cos_sin_cache": cache, "positions": self.positions[:2]}),
+            ("cos", {"cos": cos[:2], "sin": cos}),
+            ("sin", {"cos": cos, "sin": cos[:2]}),
+        ):
+            with self.subTest(case=case):
+                self.assert_dimension_rejected(64, rope_dim=64, **tables)
 
     def test_incomplete_pairs_are_rejected(self):
         with self.assertRaises(ValueError):

@@ -54,8 +54,8 @@ Source: `vllm_ascend/ops/triton/rope.py` (host wrapper: `rope_forward_triton_sis
 ## Constraints
 
 - `qk` must be 3-D `[num_tokens, n_head, head_dim]`. An already-contiguous input is modified in place. For a non-contiguous input, the wrapper creates and rotates a contiguous copy instead, so the caller's original view is unchanged and the returned tensor must be used.
-- The resolved `rope_dim` must be positive, even, and at most `head_dim`. The wrapper asserts these conditions before rotary padding. For partial rotation the kernel leaves the trailing `head_dim - rope_dim` elements of each head untouched.
-- Cache mode requires one position per token. An incomplete cache pair falls back to separate tables if both are supplied. Each separate table must have `num_tokens` rows and support the `view(num_tokens, -1)` operation. Passing neither complete pair raises `ValueError`.
+- The resolved `rope_dim` must be positive, even, and at most `head_dim`. Each separate coefficient row must have at least `rope_dim // 2` columns, and a packed cache row must have at least `rope_dim` columns. A dimension or row width outside these limits raises `ValueError` before rotary padding and launch. For partial rotation the kernel leaves the trailing `head_dim - rope_dim` elements of each head untouched.
+- Cache mode requires one position per token. The wrapper makes strided position vectors contiguous before passing them to the kernel. An incomplete cache pair falls back to separate tables if both are supplied. Each separate table must have `num_tokens` rows and support the `view(num_tokens, -1)` operation. Passing neither complete pair raises `ValueError`.
 - Coefficients must have unit stride within each row. With separate tables, pass an explicit dimension to read only the first `rope_dim // 2` coefficients of each row. In cache mode the effective dimension determines the split between cosines and sines, even with an explicit dimension and a larger row stride. For example, at `rope_dim=96` the sines start at column 48. Padding the rotary dimension to 128 gives 64 lanes per half, of which the kernel masks the last 16.
 - `positions` values must be within `[0, cos_sin_cache.shape[0])`; they are loaded as `int64`.
 - All heads of a row are processed in a single `[pad_n_h, pad_rope_dim // 2]` tile, so the tile and its intermediates must fit in unified buffer (UB). The SFA indexer's K projection has a single head. Larger head counts and rotary dimensions can exceed the available UB.
@@ -71,7 +71,7 @@ Source: `vllm_ascend/ops/triton/rope.py` (host wrapper: `rope_forward_triton_sis
 
 ## Test Cases
 
-`test_rope_siso.py` exercises separate tables and packed caches with omitted, `-1`, and explicit dimensions. Small-head cases cover rotary dimensions 64, 96, and 128, both rotation styles, and fp16/bf16. Each result is compared with an independent PyTorch reference at `atol=rtol=1e-3`. The unrotated tail must match exactly, and the output must share the contiguous input's storage. CPU tests inspect launch arguments to cover reshaping, input priority, explicit dimensions, and rejection of invalid dimensions before rotary padding and launch.
+`test_rope_siso.py` exercises separate tables and packed caches with omitted, `-1`, and explicit dimensions. Small-head cases cover rotary dimensions 64, 96, and 128, both rotation styles, and fp16/bf16. Two focused cases use strided positions and separate tables wider than the explicit rotation requires. Each result is compared with an independent PyTorch reference at `atol=rtol=1e-3`. The unrotated tail must match exactly, and the output must share the contiguous input's storage. CPU tests inspect launch arguments to cover reshaping, input priority, and rejection of invalid dimensions, short rows, and mismatched token counts before rotary padding and launch.
 
 > [!NOTE]
 > Single-operator accuracy test cases are placed under `tests/e2e/nightly/single_node/ops/singlecard_ops/triton`.
