@@ -171,7 +171,7 @@ def test_read_copy_coalesces_only_contiguous_ranges_inside_one_registration(
     io.set_coalesced_read_regions({address: 4, address + 4: 4} if registration_split else {address: 8})
     source_plan = plan(source)
     target_plan = replace(
-        plan(target), ranges=(PoolRange("layer.0", address, 0, 4), PoolRange("layer.0", address + 4, 4, 4))
+        plan(target), segments=(PoolRange("layer.0", address, 0, 4), PoolRange("layer.0", address + 4, 4, 4))
     )
     submit = backend.batch_copy
     native_sizes = []

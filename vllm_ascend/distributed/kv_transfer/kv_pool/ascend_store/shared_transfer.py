@@ -638,8 +638,8 @@ class SharedPoolTransfer:
         for request, session in self.loads:
             blocks = tuple(set(group) for group in request.block_ids_by_group) if slots else ()
             for plan in session.plans:
-                # Full-block geometry is cached per physical slot. A layer's
-                # ranges all fit that slot exactly when their bounds fit.
+                # Registered segments with the same owner and block stride can
+                # be checked against the physical slot as one interval.
                 bounds = getattr(plan, "owner_bounds", ()) or (
                     (part.owner, part.address, part.size) for part in plan.ranges
                 )

@@ -79,20 +79,21 @@ class MemcacheStoreLayoutIO:
         previous_owner = None
         previous_offset_end = previous_address_end = registered_end = 0
         for index, _, part in batch:
-            end = part.address + part.size
+            address = part.address_at(session.plans[index].block_id)
+            end = address + part.size
             if (
                 index == previous_object
                 and part.owner == previous_owner
                 and part.offset == previous_offset_end
-                and part.address == previous_address_end
+                and address == previous_address_end
                 and end <= registered_end
             ):
                 sizes[-1] += part.size
             else:
-                region = bisect_right(self._read_bases, part.address) - 1
+                region = bisect_right(self._read_bases, address) - 1
                 registered_end = self._read_ends[region] if region >= 0 else 0
                 gvas.append(session.gvas[index] + part.offset)
-                addresses.append(part.address)
+                addresses.append(address)
                 sizes.append(part.size)
             previous_object, previous_owner = index, part.owner
             previous_offset_end, previous_address_end = part.offset + part.size, end
@@ -188,7 +189,7 @@ class MemcacheStoreLayoutIO:
             if len(gvas) != len(plans) or any(not 0 < int(gva) < (1 << 64) - 1 for gva in gvas):
                 raise RuntimeError("MemCache allocation/read lease failed")
             session.gvas = tuple(int(gva) for gva in gvas)
-            session.completed = tuple(bytearray(len(plan.ranges)) for plan in plans)
+            session.completed = tuple(bytearray(len(plan.segments)) for plan in plans)
             return session
         except Exception as error:
             try:
@@ -201,10 +202,11 @@ class MemcacheStoreLayoutIO:
         by_owner = {owner: bundle for bundle in bundles for owner in bundle}
         layer_ranges = {bundle: [] for bundle in bundles}
         for object_index, plan in enumerate(session.plans):
-            index = plan.range_index or PoolRangeIndex(plan.ranges)
+            segments = plan.segments
+            index = plan.range_index or PoolRangeIndex.from_owners(part.owner for part in segments)
             for owner, positions in index.by_owner.items():
                 if (bundle := by_owner.get(owner)) is not None:
-                    layer_ranges[bundle].extend((object_index, pos, plan.ranges[pos]) for pos in positions)
+                    layer_ranges[bundle].extend((object_index, pos, segments[pos]) for pos in positions)
         for bundle, ranges in layer_ranges.items():
             if len(bundle) > 1:
                 ranges.sort()
@@ -216,7 +218,7 @@ class MemcacheStoreLayoutIO:
         ranges = (
             (object_index, range_index, part)
             for object_index, plan in enumerate(session.plans)
-            for range_index, part in enumerate(plan.ranges)
+            for range_index, part in enumerate(plan.segments)
         )
         prepared = session.layer_ranges.get(frozenset(layers)) if layers is not None and session.layer_ranges else None
         if prepared is not None:
@@ -251,7 +253,11 @@ class MemcacheStoreLayoutIO:
                 np.fromiter(
                     (session.gvas[i] + part.offset for session, i, _, part in batch), dtype=np.uint64, count=len(batch)
                 ),
-                np.fromiter((part.address for _, _, _, part in batch), dtype=np.uint64, count=len(batch)),
+                np.fromiter(
+                    (part.address_at(session.plans[i].block_id) for session, i, _, part in batch),
+                    dtype=np.uint64,
+                    count=len(batch),
+                ),
                 np.fromiter((part.size for _, _, _, part in batch), dtype=np.int64, count=len(batch)),
             )
             if result != 0 or time.monotonic() >= deadline:
@@ -273,7 +279,7 @@ class MemcacheStoreLayoutIO:
             else:
                 vectors = (
                     [session.gvas[i] + part.offset for i, _, part in batch],
-                    [part.address for _, _, part in batch],
+                    [part.address_at(session.plans[i].block_id) for i, _, part in batch],
                     [part.size for _, _, part in batch],
                 )
             result = self.backend.store.batch_copy(*vectors, 0 if session.writing else 1)
@@ -290,7 +296,7 @@ class MemcacheStoreLayoutIO:
         if session.closed:
             return
         try:
-            expected = sum(len(plan.ranges) for plan in session.plans)
+            expected = sum(len(plan.segments) for plan in session.plans)
             if session.completed_ranges != expected:
                 raise RuntimeError("Cannot finish a partially copied Store object")
             if time.monotonic() >= session.deadline:
