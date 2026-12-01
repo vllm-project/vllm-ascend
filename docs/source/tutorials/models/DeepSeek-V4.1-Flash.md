@@ -2942,7 +2942,7 @@ readiness. Reuse `SERVICE_URL` for the requests in [Section 6](#6-functional-ver
 
 ## 6 Functional Verification
 
-### 6.1 Text Request
+### 6.1 Text Request {: #61-text-request }
 
 Use `SERVICE_URL` from [Section 5.6](#56-service-verification). To set
 reasoning effort to an integer from 1 to 100, pass it through
