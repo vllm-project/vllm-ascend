@@ -20,6 +20,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import moo
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
     QOS_VALUE_MAX,
     QOS_VALUE_MIN,
+    QOS_WARNING_THRESHOLD,
     Backend,
     BatchResultShapeError,
     parse_qos_from_extra_config,
@@ -256,6 +257,13 @@ def _validate_store_qos() -> None:
             f"(store.comm_resource_config.qos): QoS must be an integer in "
             f"[{QOS_VALUE_MIN}, {QOS_VALUE_MAX}]."
         )
+    if qos > QOS_WARNING_THRESHOLD:
+        logger.warning(
+            "QoS %d in ASCEND_GLOBAL_RESOURCE_CONFIG (store.comm_resource_config.qos) exceeds %d. "
+            "Verify that the transfer backend and switch are configured for this priority.",
+            qos,
+            QOS_WARNING_THRESHOLD,
+        )
 
 
 def _inject_store_qos(extra_config: dict[str, Any] | None) -> None:
@@ -338,10 +346,8 @@ class MooncakeBackend(Backend):
                 "Mooncake block-key layerwise supports PCP or DCP, not both; unsupported "
                 f"prefill_context_parallel_size={pcp_size}, decode_context_parallel_size={dcp_size}"
             )
-        if (pcp_size > 1 or dcp_size > 1) and (getattr(vllm_config, "additional_config", None) or {}).get(
-            "enable_kvpp", False
-        ):
-            raise ValueError("Mooncake layerwise context parallelism does not support enable_kvpp layer-sharded caches")
+        if dcp_size > 1 and (getattr(vllm_config, "additional_config", None) or {}).get("enable_kvpp", False):
+            raise ValueError("Mooncake layerwise DCP does not support enable_kvpp layer-sharded caches")
         if dcp_size > 1:
             mooncake_layerwise.validate_dcp_groups(kv_cache_config)
             model_config = getattr(vllm_config, "model_config", None)
@@ -555,6 +561,22 @@ class MooncakeBackend(Backend):
         setup_kwargs.update(self._prefetch_conf.knobs)
         if self.config.tenant_id != DEFAULT_TENANT_ID:
             setup_kwargs["tenant_id"] = self.config.tenant_id
+        # Scheduler clients only query the master. rpc_only skips TransferEngine
+        # init, so this process does not AdxlEngine::Initialize on the replica's
+        # first NPU. A shared or store-owned ascend engine stays alive across
+        # worker sleep and exhausts HCCL streams during training.
+        if not self._contribute_memory:
+            self.local_seg = local_hostname
+            return store.setup(
+                local_hostname=self.local_seg,
+                metadata_server=self.config.metadata_server,
+                global_segment_size=0,
+                local_buffer_size=0,
+                protocol="rpc_only",
+                rdma_devices="",
+                master_server_addr=self.config.master_server_address,
+                **setup_kwargs,
+            )
         # ASCEND_ENABLE_USE_FABRIC_MEM: Enable unified memory address direct transmission scheme
         # and only can be used for 800 I/T A3 series.
         # Required supporting hardware versions are as follows:
@@ -638,7 +660,9 @@ class MooncakeBackend(Backend):
         """Delete every object on the Mooncake master. The client stays open."""
         if not self._store_initialized or self.store is None:
             return
-        self.store.remove_all(force=True)
+        removed_count = self.store.remove_all(force=True)
+        if removed_count < 0:
+            raise RuntimeError(f"Mooncake remove_all failed with code {removed_count}")
 
     def batch_is_readable(self, keys: list[str]) -> list[bool]:
         """Map committed Mooncake objects to the common readability contract."""

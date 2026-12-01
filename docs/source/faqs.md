@@ -16,14 +16,14 @@
 
 ### 1. What devices are currently supported?
 
-Currently, **ONLY** Atlas A2 series (Ascend-cann-kernels-910b), Atlas A3 series (Atlas-A3-cann-kernels) and Atlas 300I (Ascend-cann-kernels-310p) series are supported:
+The following devices are supported. See
+[Installation > Environment requirements](getting_started/installation.md#installation-environment-requirements)
+for the validated hardware and software stack of each release:
 
-- Atlas A2 Training series (Atlas 800T A2, Atlas 900 A2 PoD, Atlas 200T A2 Box16, Atlas 300T A2)
-- Atlas 800I A2 Inference series (Atlas 800I A2)
-- Atlas A3 Training series (Atlas 800T A3, Atlas 900 A3 SuperPoD, Atlas 9000 A3 SuperPoD)
-- Atlas 800I A3 Inference series (Atlas 800I A3)
-- [Experimental] Atlas 300I Inference series (Atlas 300I Duo).
-- [Experimental] Currently for 310I Duo the stable version is vllm-ascend v0.10.0rc1.
+- Atlas A2 Products: Atlas 800T A2, Atlas 900 A2 PoD, Atlas 200T A2 Box16, Atlas 300T A2, Atlas 800I A2, and others
+- Atlas A3 Products: Atlas 800T A3, Atlas 900 A3 SuperPoD, Atlas 9000 A3 SuperPoD, Atlas 800I A3, and others
+- 950PR & 950DT Products: Atlas 850E, Atlas 650E, Atlas 850, Atlas 650, and others
+- [Experimental] Atlas Inference Series Products: Atlas 300I Duo and Atlas 200I Pro
 
 Below series are NOT supported yet:
 
@@ -148,7 +148,13 @@ For each release, we'll publish the performance test and accuracy test report in
 
 ### 11. How to fix the error "InvalidVersion" when using vllm-ascend?
 
-The problem is usually caused by the installation of a development or editable version of the vLLM package. In this case, we provide the environment variable `VLLM_VERSION` to let users specify the version of vLLM package to use. Please set the environment variable `VLLM_VERSION` to the version of the vLLM package you have installed. The format of `VLLM_VERSION` should be `X.Y.Z`.
+This problem can occur when a development or editable build reports a valid version that differs from the vLLM source it was built from. vLLM Ascend uses the detected vLLM version to select version-specific code paths. For example, suppose the installed vLLM development build reports version `0.32.1`, but was built from the vLLM `0.32.0` source. To make vLLM Ascend select the compatibility path for the vLLM `0.32.0` APIs, set:
+
+```bash
+export VLLM_VERSION=0.32.0
+```
+
+`VLLM_VERSION` overrides the vLLM version that vLLM Ascend uses for compatibility checks; it does not change the installed version of either package. This may also resolve import errors such as `No module named 'vllm.v1.core.kv_cache_planning'` when that module is not present in the vLLM source version you built. Set `VLLM_VERSION` to the release version that source is based on. See the [versioning policy](community/versioning_policy.md#backward-compatibility) for details.
 
 ### 12. How to handle the out-of-memory issue?
 

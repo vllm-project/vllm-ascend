@@ -2,24 +2,27 @@ import argparse
 import importlib
 import logging
 import os
+from copy import deepcopy
 from functools import partial
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 import torch
-from vllm.config import CompilationConfig, VllmConfig, set_current_vllm_config
+from vllm.config import CacheConfig, CompilationConfig, KVTransferConfig, VllmConfig, set_current_vllm_config
 from vllm.config.attention import AttentionConfig, HiSparseConfig
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.platforms import PlatformEnum
 from vllm.platforms.interface import Platform
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.selector import AttentionSelectorConfig  # type: ignore
+from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
 
 from tests.ut.base import TestBase
 from tests.ut.graph_dispatch_fixture import CudagraphDispatcher
 from vllm_ascend.ascend_config import EplbConfig
 from vllm_ascend.ascend_forward_context import MoECommType, override_mrv2_in_profile_run
+from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.platform import (
     NPUPlatform,
@@ -31,8 +34,8 @@ from vllm_ascend.platform import (
     _validate_deepseek_v41_adaptive_config,
     _validate_draft_decode_context_parallel_config,
     _validate_eplb_config,
+    _validate_initial_dcp_kv_interleave,
     _validate_parallel_config,
-    _validate_sfa_dcp_kv_sp,
     _validate_target_dcp_config,
 )
 from vllm_ascend.utils import (
@@ -42,36 +45,195 @@ from vllm_ascend.utils import (
 )
 
 
+def _dcp_kv_transfer_config(connector, *, block_size=None, interleave=None, legacy_interleave=1, dcp_size=8):
+    extra_config = {}
+    if connector == "MultiConnector":
+        extra_config["connectors"] = [
+            {"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_consumer"},
+            {"kv_connector": "AscendStoreConnector", "kv_role": "kv_consumer"},
+        ]
+    return SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="deepseek_v3"), enable_sleep_mode=False),
+        cache_config=CacheConfig(block_size=block_size),
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+        attention_config=SimpleNamespace(hisparse_config=None),
+        parallel_config=SimpleNamespace(
+            decode_context_parallel_size=dcp_size,
+            cp_kv_cache_interleave_size=1 if interleave is None else interleave,
+            dcp_kv_cache_interleave_size=legacy_interleave,
+            _allow_auto_resolve_cp_interleave_size=interleave is None,
+        ),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector=connector, kv_role="kv_consumer", kv_connector_extra_config=extra_config
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "connector,draft_dcp_size",
+    [
+        ("AscendStoreConnector", 8),
+        ("MooncakeConnectorV2", 8),
+        ("MooncakeConnectorStoreV1", 1),
+        ("MultiConnector", 1),
+    ],
+)
+def test_dcp_kv_transfer_resolves_default_interleave_before_cache_initialization(connector, draft_dcp_size):
+    from vllm_ascend.worker import worker as worker_module
+
+    config = _dcp_kv_transfer_config(connector)
+    _validate_initial_dcp_kv_interleave(config)
+    assert config.cache_config.block_size == 64
+    assert config.parallel_config.cp_kv_cache_interleave_size == 1
+
+    worker = worker_module.NPUWorker.__new__(worker_module.NPUWorker)
+    worker.vllm_config = deepcopy(config)
+    worker.vllm_config.speculative_config = SimpleNamespace(method="mtp")
+    worker.vllm_config.cache_config.block_size = 384
+    draft_parallel_config = deepcopy(worker.vllm_config.parallel_config)
+    draft_parallel_config.decode_context_parallel_size = draft_dcp_size
+    worker.model_runner = SimpleNamespace(
+        speculator=SimpleNamespace(
+            vllm_config=worker.vllm_config,
+            draft_vllm_config=SimpleNamespace(parallel_config=draft_parallel_config),
+        ),
+        initialize_kv_cache=Mock(),
+    )
+
+    builder = AscendKVCacheConfigBuilder()
+    groups = [
+        SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=1, prefix_cacheable=False)),
+        SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=768, prefix_cacheable=True)),
+        SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=384, prefix_cacheable=True)),
+    ]
+    local_groups = [groups[1]]
+    with (
+        patch.object(DefaultKVCacheConfigBuilder, "get_kv_cache_groups", side_effect=[groups, local_groups]),
+        patch.object(worker_module, "get_kv_cache_config_builder", return_value=builder),
+    ):
+        assert builder.get_kv_cache_groups(config, {}) is groups
+        # A single rank can see a different block size from EngineCore.
+        assert worker_module.get_kv_cache_groups(worker.vllm_config, {}) is local_groups
+        assert worker.vllm_config.parallel_config.cp_kv_cache_interleave_size == 1
+
+    VllmConfig.adjust_dcp_kv_cache_interleave_size(config, groups)
+    assert config.parallel_config.cp_kv_cache_interleave_size == 384
+
+    worker.set_kv_cache_layout("LBNHC", config.parallel_config.cp_kv_cache_interleave_size)
+    assert worker.vllm_config.parallel_config.cp_kv_cache_interleave_size == 384
+    config.cache_config.block_size = 384
+    VllmConfig.validate_block_size(config)
+
+    def check_interleave_at_cache_initialization(*args, **kwargs):
+        assert draft_parallel_config.cp_kv_cache_interleave_size == (384 if draft_dcp_size > 1 else 1)
+
+    worker.model_runner.initialize_kv_cache.side_effect = check_interleave_at_cache_initialization
+    cache_config = SimpleNamespace(needs_kv_cache_zeroing=False)
+    with patch.object(worker_module, "ensure_kv_transfer_initialized"):
+        worker.initialize_from_config(cache_config)
+    worker.model_runner.initialize_kv_cache.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "dcp_size,interleave,legacy_interleave,expected_interleave,error",
+    [
+        pytest.param(1, None, 384, 1, False, id="dcp-disabled"),
+        pytest.param(8, 384, 1, 384, False, id="explicit-match"),
+        pytest.param(8, 128, 1, 128, True, id="explicit-mismatch"),
+        pytest.param(8, 1, 1, 1, True, id="explicit-one"),
+        pytest.param(8, None, 384, 384, False, id="legacy-match"),
+        pytest.param(8, None, 128, 128, True, id="legacy-mismatch"),
+        pytest.param(8, 384, 128, 128, True, id="legacy-takes-precedence"),
+    ],
+)
+def test_dcp_kv_transfer_validates_explicit_and_legacy_interleave(
+    dcp_size, interleave, legacy_interleave, expected_interleave, error
+):
+    config = _dcp_kv_transfer_config(
+        "AscendStoreConnector",
+        block_size=384,
+        dcp_size=dcp_size,
+        interleave=interleave,
+        legacy_interleave=legacy_interleave,
+    )
+    if error:
+        with pytest.raises(ValueError, match=rf"Got interleave={expected_interleave}, block_size=384"):
+            _validate_initial_dcp_kv_interleave(config)
+    else:
+        _validate_initial_dcp_kv_interleave(config)
+    assert config.parallel_config.cp_kv_cache_interleave_size == expected_interleave
+
+
 @pytest.mark.parametrize("block_size,interleave", [(768, 128), (768, 384), (768, 768), (1536, 768), (1536, 1536)])
-def test_kimi_hybrid_pd_keeps_kernel_interleave_after_manager_block_growth(block_size, interleave):
+def test_kimi_hybrid_pd_preserves_explicit_kernel_interleave(block_size, interleave):
     config = SimpleNamespace(
         model_config=SimpleNamespace(architecture="KimiK31ForConditionalGeneration"),
-        cache_config=SimpleNamespace(block_size=block_size, cache_dtype="fp8"),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=8, cp_kv_cache_interleave_size=interleave),
-        kv_transfer_config=SimpleNamespace(kv_connector="MooncakeConnectorV2"),
+        cache_config=CacheConfig(block_size=block_size, cache_dtype="fp8"),
+        parallel_config=SimpleNamespace(
+            decode_context_parallel_size=8,
+            cp_kv_cache_interleave_size=interleave,
+            dcp_kv_cache_interleave_size=1,
+            _allow_auto_resolve_cp_interleave_size=False,
+        ),
+        kv_transfer_config=KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role="kv_consumer"),
     )
-    with (
-        patch("vllm_ascend.platform.model_uses_sfa_sparse", return_value=True),
-        patch("vllm_ascend.platform.enable_sp", return_value=False),
-    ):
-        _validate_sfa_dcp_kv_sp(config)
+    with patch("vllm_ascend.platform.model_uses_sfa_sparse", return_value=True):
+        _validate_initial_dcp_kv_interleave(config)
     assert config.parallel_config.cp_kv_cache_interleave_size == interleave
 
 
-@pytest.mark.parametrize("connector,interleave", [("MooncakeConnectorV2", 64), ("MooncakePullConnector", 192)])
+@pytest.mark.parametrize(
+    "cache_dtype,connector",
+    [("fp8", "MooncakeConnectorV2"), ("int8", "MooncakeConnectorV2"), ("fp8", "AscendStoreConnector")],
+)
+def test_kimi_resolves_interleave_after_backend_sizing(cache_dtype, connector):
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            architecture="KimiK31ForConditionalGeneration", hf_config=SimpleNamespace(model_type="kimi_k31")
+        ),
+        cache_config=CacheConfig(cache_dtype=cache_dtype),
+        parallel_config=SimpleNamespace(
+            decode_context_parallel_size=8,
+            cp_kv_cache_interleave_size=1,
+            dcp_kv_cache_interleave_size=1,
+            _allow_auto_resolve_cp_interleave_size=True,
+        ),
+        kv_transfer_config=KVTransferConfig(kv_connector=connector, kv_role="kv_consumer"),
+    )
+    assert config.cache_config.block_size == 64
+    groups = [SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=768))]
+    with (
+        patch("vllm_ascend.platform.model_uses_sfa_sparse", return_value=True),
+        patch("vllm_ascend.core.kv_cache_config_builder.paired_sfa_cache_groups", return_value=groups),
+    ):
+        _validate_initial_dcp_kv_interleave(config)
+        assert config.parallel_config.cp_kv_cache_interleave_size == 1
+
+        assert AscendKVCacheConfigBuilder().get_kv_cache_groups(config, {}) is groups
+
+    assert config.parallel_config.cp_kv_cache_interleave_size == 768
+
+
+@pytest.mark.parametrize(
+    "connector,interleave", [("MooncakeConnectorV2", 64), ("MooncakePullConnector", 192), ("MooncakePullConnector", 1)]
+)
 def test_kimi_hybrid_pd_rejects_sub_kernel_interleave(connector, interleave):
     config = SimpleNamespace(
         model_config=SimpleNamespace(architecture="KimiK31ForConditionalGeneration"),
         cache_config=SimpleNamespace(block_size=768, cache_dtype="fp8"),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=2, cp_kv_cache_interleave_size=interleave),
-        kv_transfer_config=SimpleNamespace(kv_connector=connector),
+        parallel_config=SimpleNamespace(
+            decode_context_parallel_size=2,
+            cp_kv_cache_interleave_size=interleave,
+            dcp_kv_cache_interleave_size=1,
+            _allow_auto_resolve_cp_interleave_size=False,
+        ),
+        kv_transfer_config=KVTransferConfig(kv_connector=connector, kv_role="kv_consumer"),
     )
     with (
         patch("vllm_ascend.platform.model_uses_sfa_sparse", return_value=True),
-        patch("vllm_ascend.platform.enable_sp", return_value=False),
         pytest.raises(ValueError, match="interleave.*kernel block size"),
     ):
-        _validate_sfa_dcp_kv_sp(config)
+        _validate_initial_dcp_kv_interleave(config)
 
 
 @pytest.mark.parametrize(
@@ -606,14 +768,12 @@ class TestNPUPlatform(TestBase):
             "vllm_ascend.core.kv_cache_config_builder.AscendKVCacheConfigBuilder"
         )
 
-    @patch("vllm_ascend.platform.enable_sp", return_value=False)
     @patch("vllm_ascend.platform.enable_sfa_dcp_replicated_indexer", return_value=True)
     @patch("vllm_ascend.platform.model_uses_sfa_sparse", return_value=True)
     def test_sfa_dcp_replicated_indexer_aligns_interleave_to_block_size(
         self,
         _mock_sparse,
         _mock_replicated_indexer,
-        _mock_enable_sp,
     ):
         vllm_config = self.mock_vllm_config()
         vllm_config.parallel_config.decode_context_parallel_size = 8
@@ -622,7 +782,7 @@ class TestNPUPlatform(TestBase):
         vllm_config.cache_config.block_size = 128
 
         with patch("vllm_ascend.platform.logger.warning_once") as mock_warning:
-            _validate_sfa_dcp_kv_sp(vllm_config)
+            _validate_initial_dcp_kv_interleave(vllm_config)
 
         self.assertEqual(
             vllm_config.parallel_config.cp_kv_cache_interleave_size,
@@ -633,6 +793,52 @@ class TestNPUPlatform(TestBase):
             "Override cp_kv_cache_interleave_size to 128",
             mock_warning.call_args.args[0],
         )
+
+    def test_validate_eplb_static_config(self):
+        config = self.mock_vllm_config()
+        config.parallel_config.enable_eplb = True
+        config.parallel_config.pipeline_parallel_size = 2
+        config.parallel_config.eplb_config.use_async = False
+        config.parallel_config.eplb_config._vllm_ascend_eplb_auto_selected = True
+        config.speculative_config = SimpleNamespace()
+        config.additional_config = {
+            "eplb_config": {
+                "mode": "static",
+                "load_collection_phase": "decode",
+                "expert_placement_path": "  deployment.json  ",
+            }
+        }
+        with patch("vllm_ascend.platform.logger.warning") as warning:
+            _validate_eplb_config(config)
+        warning.assert_not_called()
+        self.assertNotIn("_vllm_ascend_eplb_auto_selected", config.parallel_config.eplb_config.__dict__)
+        self.assertEqual(config.additional_config["eplb_config"]["expert_placement_path"], "deployment.json")
+
+        # Dynamic mode also accepts expert_placement_path (for placement export).
+        config.parallel_config.eplb_config.use_async = True
+        config.additional_config = {"eplb_config": {"mode": "dynamic", "expert_placement_path": "deployment.json"}}
+        _validate_eplb_config(config)
+
+    def test_validate_eplb_static_rejects_incomplete_or_unsupported_config(self):
+        for failure in ("disabled", "missing_path", "bad_mode", "bad_json", "sharded_state", "bigtensorloader"):
+            with self.subTest(failure=failure):
+                config = self.mock_vllm_config()
+                config.parallel_config.enable_eplb = True
+                config.parallel_config.pipeline_parallel_size = 1
+                fields: dict[str, str] = {"mode": "static", "expert_placement_path": "deployment.json"}
+                config.additional_config = {"eplb_config": fields}
+                if failure == "disabled":
+                    config.parallel_config.enable_eplb = False
+                elif failure == "missing_path":
+                    fields.pop("expert_placement_path")
+                elif failure == "bad_mode":
+                    fields["mode"] = "auto"
+                elif failure == "bad_json":
+                    fields["expert_placement_path"] = "/tmp/.json"
+                else:
+                    config.load_config = SimpleNamespace(load_format=failure)
+                with self.assertRaises(ValueError):
+                    _validate_eplb_config(config)
 
     def test_validate_eplb_config_rejects_weight_offload(self):
         for cpu_gb, group_size in ((1, 0), (0, 2)):
@@ -668,6 +874,24 @@ class TestNPUPlatform(TestBase):
         vllm_config.additional_config = {"eplb_config": {"stair_config": {"rank_transfer_limit": 2}}}
 
         with patch.dict("os.environ", {}, clear=True):
+            _validate_eplb_config(vllm_config)
+
+    def test_validate_eplb_config_expert_placement_path(self):
+        vllm_config = self.mock_vllm_config()
+        vllm_config.parallel_config.enable_eplb = True
+        vllm_config.parallel_config.pipeline_parallel_size = 2
+        vllm_config.additional_config = {"eplb_config": {"expert_placement_path": "/tmp/placement.json"}}
+        with patch.dict("os.environ", {}, clear=True):
+            _validate_eplb_config(vllm_config)
+        self.assertEqual(vllm_config.additional_config["eplb_config"]["expert_placement_path"], "/tmp/placement.json")
+
+        vllm_config.parallel_config.enable_eplb = False
+        with self.assertRaisesRegex(ValueError, "requires --enable-eplb"):
+            _validate_eplb_config(vllm_config)
+
+        vllm_config.parallel_config.enable_eplb = True
+        vllm_config.additional_config = {"eplb_config": {"expert_placement_path": "/tmp/.json"}}
+        with self.assertRaisesRegex(ValueError, "must point to a .json file"):
             _validate_eplb_config(vllm_config)
 
     def test_validate_eplb_config_warns_and_forces_async_mode(self):

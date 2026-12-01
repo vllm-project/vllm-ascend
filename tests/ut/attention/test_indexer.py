@@ -11,6 +11,7 @@ import torch
 import torch_npu
 from vllm.config import ParallelConfig
 from vllm.v1.attention.backend import AttentionCGSupport, MultipleOf
+from vllm.v1.attention.ops import pcp
 from vllm.v1.kv_cache_interface import FullAttentionSpec, MLAAttentionSpec, SparseCacheRole
 
 from vllm_ascend.attention import indexer as indexer_module
@@ -36,6 +37,8 @@ def _make_builder(
     sharded_dcp: bool = False,
     max_model_len: int = 512,
     interleave: int = 128,
+    hisparse_stride: int | None = None,
+    capture_size: int = 0,
 ) -> AscendSFAIndexerMetadataBuilder:
     kv_cache_spec = FullAttentionSpec(
         block_size=physical_block_size,
@@ -75,7 +78,14 @@ def _make_builder(
             return_value=SimpleNamespace(ranks=[0, 4, 1, 5, 2, 6, 3, 7] if dcp_size == 8 else list(range(dcp_size))),
         ),
     ):
-        return AscendSFAIndexerMetadataBuilder(
+        builder_cls = AscendSFAIndexerMetadataBuilder
+        if hisparse_stride is not None:
+            vllm_config.compilation_config.max_cudagraph_capture_size = capture_size
+            vllm_config.compilation_config.static_forward_context = {
+                layer_names[0]: SimpleNamespace(hisparse_block_stride=hisparse_stride)
+            }
+            builder_cls = indexer_module.AscendHiSparseIndexerMetadataBuilder
+        return builder_cls(
             kv_cache_spec,
             layer_names,
             vllm_config,
@@ -434,6 +444,71 @@ def test_sfa_indexer_metadata_builder_builds_pcp_dcp_slots(
     )
 
 
+@pytest.mark.parametrize(
+    "decode_tokens,actual_tokens,sharded_layout,shard_decode",
+    [(0, 4, True, False), (1, 4, True, False), (1, 4, True, True), (4, 3, False, False)],
+    ids=["prefill", "mixed", "sharded-decode", "replicated-draft-padding"],
+)
+def test_c4_pcp_gather_preserves_packed_bytes(monkeypatch, decode_tokens, actual_tokens, sharded_layout, shard_decode):
+    indexer = AscendSFAIndexerBackend.__new__(AscendSFAIndexerBackend)
+    indexer.use_pcp = True
+    indexer.enable_sparse_li_c4 = True
+    indexer._is_pcp_decode_sharded = shard_decode
+    # The CPU surrogate retains packed FP4's one-byte storage; the NPU test
+    # additionally checks the real dynamic MX quantization output.
+    key = torch.arange(256, dtype=torch.uint8).reshape(4, 64)
+    scale_bytes = torch.tensor([0, 1, 127, 255] * 4, dtype=torch.uint8).reshape(4, 2, 2)
+    scale = scale_bytes.view(torch.float8_e8m0fnu)
+    slots = torch.arange(8 if sharded_layout else 4)
+    metadata = SimpleNamespace(
+        slot_mapping=slots,
+        num_decode_tokens=decode_tokens,
+        num_actual_tokens=actual_tokens,
+        uses_pcp_sharded_layout=sharded_layout,
+    )
+
+    def all_gather(tensor, dim):
+        assert tensor.dtype == torch.uint8
+        assert dim == 0
+        return torch.cat((tensor, tensor.bitwise_xor(128)), dim=0)
+
+    gather = Mock(side_effect=all_gather)
+    monkeypatch.setattr(pcp, "get_pcp_group", lambda: SimpleNamespace(world_size=2, all_gather=gather))
+    actual_key, actual_scale, actual_slots = indexer._gather_cache_inputs(key, scale, metadata)
+    replicated = 0 if shard_decode else decode_tokens
+    if sharded_layout:
+        expected_key = torch.cat((key, key[replicated:].bitwise_xor(128)))
+        expected_scale = torch.cat((scale_bytes, scale_bytes[replicated:].bitwise_xor(128)))
+        expected_slots = torch.cat((slots[:4], slots[4 + replicated :]))
+        assert gather.call_count == 2
+    else:
+        expected_key, expected_scale, expected_slots = (
+            key[:actual_tokens],
+            scale_bytes[:actual_tokens],
+            slots[:actual_tokens],
+        )
+        gather.assert_not_called()
+    assert actual_key.dtype == key.dtype
+    assert actual_scale.dtype == scale.dtype
+    assert torch.equal(actual_key.view(torch.uint8), expected_key)
+    assert torch.equal(actual_scale.view(torch.uint8), expected_scale)
+    assert torch.equal(actual_slots, expected_slots)
+
+
+def test_c4_without_pcp_preserves_inputs(monkeypatch):
+    indexer = AscendSFAIndexerBackend.__new__(AscendSFAIndexerBackend)
+    indexer.use_pcp = False
+    indexer.enable_sparse_li_c4 = True
+    key = torch.zeros(2, 64, dtype=torch.uint8)
+    scale = torch.zeros(2, 2, 2, dtype=torch.uint8).view(torch.float8_e8m0fnu)
+    slots = torch.arange(2)
+    gather = Mock(side_effect=AssertionError("Non-PCP input must not enter the gather path"))
+    monkeypatch.setattr(indexer_module, "_gather_prefill_cache_inputs", gather)
+    result = indexer._gather_cache_inputs(key, scale, SimpleNamespace(slot_mapping=slots))
+    assert all(actual is original for actual, original in zip(result, (key, scale, slots)))
+    gather.assert_not_called()
+
+
 def test_c4_cache_write_preserves_packed_bytes(monkeypatch):
     indexer = AscendSFAIndexerBackend.__new__(AscendSFAIndexerBackend)
     indexer.enable_sparse_li_c4 = True
@@ -464,6 +539,49 @@ def test_c4_cache_write_preserves_packed_bytes(monkeypatch):
     assert torch.equal(key_cache.view(-1, 64), expected_key)
     assert torch.equal(scale_bytes.view(-1, 2, 2), expected_scale)
     assert scatter_op.call_count == 2
+
+
+@pytest.mark.parametrize("contiguous_cache,scale_tail_stride", [(False, 1), (False, 7), (True, 1)])
+def test_c8_fp8_cache_write_uses_strided_store(monkeypatch, contiguous_cache, scale_tail_stride):
+    block_size, width = _KERNEL_BLOCK_SIZE, 128
+    page_stride = block_size * (width + 4)
+    raw = torch.zeros(2 * page_stride, dtype=torch.uint8)
+    key_cache = raw.view(torch.float8_e4m3fn).as_strided((2, block_size, 1, width), (page_stride, width, width, 1))
+    scale_cache = raw.view(torch.float32).as_strided(
+        (2, block_size, 1, 1), (page_stride // 4, 1, 1, scale_tail_stride), block_size * width // 4
+    )
+    if contiguous_cache:
+        key_cache, scale_cache = key_cache.contiguous(), scale_cache.contiguous()
+    indexer = AscendSFAIndexerBackend.__new__(AscendSFAIndexerBackend)
+    indexer.enable_sparse_li_c8, indexer.enable_sparse_li_c4 = True, False
+    indexer.k_cache = SimpleNamespace(kv_cache=(key_cache, scale_cache))
+    key_bytes = torch.arange(3 * width).to(torch.uint8).view(3, width)
+    scales = torch.ones(3, 1, dtype=torch.float32)
+    slots = torch.tensor([0, block_size + 1, -1], dtype=torch.int32)
+    store, scatter = Mock(), Mock()
+    monkeypatch.setattr(indexer_module, "HAS_TRITON", True)
+    monkeypatch.setattr(indexer_module, "store_indexer_key_scale", store)
+    monkeypatch.setattr(indexer_module.DeviceOperator, "scatter_cache", scatter)
+
+    indexer.write_cache(key_bytes.view(torch.float8_e4m3fn), scales, slots)
+
+    if contiguous_cache:
+        store.assert_not_called()
+        assert scatter.call_count == 2
+        return
+    store.assert_called_once()
+    key_arg, scale_arg, slots_arg, cache_arg, scale_cache_arg = store.call_args.args
+    assert key_arg.dtype == cache_arg.dtype == torch.uint8
+    assert key_arg.data_ptr() == key_bytes.data_ptr()
+    assert cache_arg.data_ptr() == key_cache.data_ptr()
+    assert torch.equal(key_arg, key_bytes)
+    assert scale_arg is scales and slots_arg is slots and scale_cache_arg is scale_cache
+    assert store.call_args.kwargs == {
+        "block_size": block_size,
+        "key_block_stride": key_cache.stride(0),
+        "scale_block_stride": scale_cache.stride(0),
+    }
+    scatter.assert_not_called()
 
 
 @pytest.mark.parametrize("query_lengths,key_lengths", [([2, 3], [2, 3]), ([1, 1], [31, 65])])
@@ -700,9 +818,10 @@ def test_indexer_owner_tracks_runtime_cache_requirement(monkeypatch, mtp):
             assert owner.cache_spec == spec
 
 
-def test_builder_prepares_qli_after_lengths_and_refreshes_each_step(monkeypatch):
+@pytest.mark.parametrize("quant_mode", [1, 5])
+def test_builder_prepares_qli_after_lengths_and_refreshes_each_step(monkeypatch, quant_mode):
     builder = _make_builder()
-    config = QLIMetadataConfig(32, 128, 1)
+    config = QLIMetadataConfig(32, 128, quant_mode)
     builder._qli_metadata_buffers = QLIMetadataBuffers(config, 4)
     op = Mock(side_effect=lambda **kw: kw["seqused_k"].clone())
     monkeypatch.setattr(indexer_module.DeviceOperator, "get_indexer_metadata_op", lambda: op)
@@ -710,7 +829,7 @@ def test_builder_prepares_qli_after_lengths_and_refreshes_each_step(monkeypatch)
     common = _make_common_metadata()
     first = builder.build(0, common)
     assert first.qli_inputs is not None
-    assert first.qli_inputs.config.quant_mode == 1
+    assert first.qli_inputs.config.quant_mode == quant_mode
     torch.testing.assert_close(first.qli_inputs.query_start_loc, common.query_start_loc.to(torch.int32))
     common.seq_lens.add_(1)
     second = builder.build(0, common)
@@ -795,3 +914,9 @@ def test_sharded_pcp_prefill_uses_global_history_and_local_query_rows(
     assert metadata.qli_metadata is None and metadata.qli_metadata_group_id is None
     assert builder.take_device_metadata_tasks() == ()
     assert builder._sharded_seq_buffers == {}
+
+
+@pytest.mark.parametrize("capture_size, expected_rows", [(0, 9), (16, 17)], ids=["split-prefill", "padded-graph"])
+def test_hisparse_indexer_remap_capacity(capture_size, expected_rows):
+    builder = _make_builder(pcp_size=2, hisparse_stride=3, capture_size=capture_size)
+    assert builder._table_capacity[0] == expected_rows

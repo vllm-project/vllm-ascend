@@ -16,6 +16,13 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.distributed.kv_events import KVConnectorKVEvents
+    from vllm.distributed.kv_transfer.kv_connector.base import KVConnectorBaseType
+    from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
+        KVConnectorPromMetrics,
+        KVConnectorStats,
+        PromMetric,
+        PromMetricT,
+    )
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
@@ -23,9 +30,71 @@ if TYPE_CHECKING:
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.draft_host_mirror import (
         HiSparseDraftHostMirrorSaveHook,
     )
+    from vllm_ascend.hisparse.connector import HiSparseConnector
 
 
 class AscendMultiConnector(MultiConnector, SupportsHMA):
+    @classmethod
+    def _get_connector_classes_and_configs(
+        cls, vllm_config: "VllmConfig"
+    ) -> list[tuple[type["KVConnectorBaseType"], "VllmConfig"]]:
+        from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakeConnectorV2
+        from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.connector import MooncakeSFACompatibleConnector
+
+        transfer = vllm_config.kv_transfer_config
+        assert transfer is not None
+        # Reject unsupported SFA wrapping before expanding child configurations.
+        if any(transfer.has_connector(name) for name in ("MooncakeConnectorV2", "MooncakePullConnector")):
+            MooncakeSFACompatibleConnector._uses_sparse_offload(vllm_config)
+        has_hisparse = transfer.has_connector("HiSparseConnector")
+        children = super()._get_connector_classes_and_configs(vllm_config)
+        for index, (connector_cls, config) in enumerate(children):
+            if connector_cls in (MooncakeConnectorV2, MooncakeSFACompatibleConnector):
+                assert config.kv_transfer_config is not None
+                child_transfer = config.kv_transfer_config
+                # An explicit Pull entry must retain ordinary Pull selection.
+                if child_transfer.kv_connector == "MooncakePullConnector":
+                    continue
+                use_hisparse = (
+                    has_hisparse and child_transfer.kv_connector_extra_config.get("transfer_backend") == "memfabric"
+                )
+                children[index] = (
+                    MooncakeConnectorV2._get_connector_cls(child_transfer, use_hisparse=use_hisparse),
+                    config,
+                )
+        return children
+
+    @classmethod
+    def build_prom_metrics(
+        cls,
+        vllm_config: "VllmConfig",
+        metric_types: dict[type["PromMetric"], type["PromMetricT"]],
+        labelnames: list[str],
+        per_engine_labelvalues: dict[int, list[object]],
+    ) -> "KVConnectorPromMetrics":
+        from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiKVConnectorPromMetrics
+
+        from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import _HiSparseMooncakePullConnector
+        from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakeConnectorV2
+
+        metrics = super().build_prom_metrics(vllm_config, metric_types, labelnames, per_engine_labelvalues)
+        assert isinstance(metrics, MultiKVConnectorPromMetrics)
+        hisparse_metrics = metrics._prom_metrics.pop(_HiSparseMooncakePullConnector.__name__, None)
+        if hisparse_metrics is not None:
+            metrics._prom_metrics[MooncakeConnectorV2.__name__] = hisparse_metrics
+        return metrics
+
+    def get_kv_connector_stats(self) -> "KVConnectorStats | None":
+        stats = super().get_kv_connector_stats()
+        if stats is not None:
+            from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import _HiSparseMooncakePullConnector
+            from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakeConnectorV2
+
+            hisparse_stats = stats.data.pop(_HiSparseMooncakePullConnector.__name__, None)
+            if hisparse_stats is not None:
+                stats.data[MooncakeConnectorV2.__name__] = hisparse_stats
+        return stats
+
     def __init__(self, vllm_config: "VllmConfig", role: KVConnectorRole, kv_cache_config: "KVCacheConfig"):
         transfer = vllm_config.kv_transfer_config
         assert transfer is not None
@@ -51,8 +120,6 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
                 raise ValueError(
                     "HiSparse pooling requires exactly one HiSparseConnector and one AscendStoreConnector."
                 )
-            if vllm_config.parallel_config.prefill_context_parallel_size != 1:
-                raise ValueError("HiSparse with AscendStore requires prefill_context_parallel_size=1.")
             nnodes = vllm_config.parallel_config.nnodes
             if role == KVConnectorRole.WORKER and nnodes == 1:
                 from vllm.distributed.parallel_state import get_node_count
@@ -101,18 +168,30 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         # Handle to the (V2) mamba hybrid model state while its per-layer
         # align pre-copy is deferred behind a layerwise child connector.
         self._mamba_state: Any = None
-        self.requires_mamba_state_copy_after_layer_load = any(
-            getattr(
-                connector,
-                "requires_mamba_state_copy_after_layer_load",
-                False,
-            )
+        self._mamba_state_copy_connectors = [
+            connector
             for connector in self._connectors
-        )
+            if getattr(connector, "requires_mamba_state_copy_after_layer_load", False)
+        ]
+        self.requires_mamba_state_copy_after_layer_load = bool(self._mamba_state_copy_connectors)
 
         self.requires_mamba_state_copy_after_load = any(
             getattr(connector, "requires_mamba_state_copy_after_load", False) for connector in self._connectors
         )
+
+    def get_hisparse_child(self) -> "HiSparseConnector":
+        """Return the HiSparse child of the exact pair while the parent owns its lifecycle."""
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import (
+            AscendStoreConnector,
+        )
+        from vllm_ascend.hisparse.connector import HiSparseConnector
+
+        if self._hisparse_store_shutdown_order is not None:
+            store_index, source_index = self._hisparse_store_shutdown_order
+            source, store = self._connectors[source_index], self._connectors[store_index]
+            if type(source) is HiSparseConnector and type(store) is AscendStoreConnector:
+                return source
+        raise ValueError("HiSparse PCP requires the exact HiSparseConnector and AscendStoreConnector pair.")
 
     def _configure_draft_host_mirror_save_hook(self) -> None:
         from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import HiSparseConnector
@@ -227,13 +306,26 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         if (mamba_state := getattr(self, "_mamba_state", None)) is not None:
             mamba_state.do_mamba_copy_for_layer(layer_name)
 
+    def has_pending_layerwise_load(self) -> bool:
+        """Whether a deferring child will run per-layer loads in this step."""
+        for connector in self._mamba_state_copy_connectors:
+            has_pending_load = getattr(connector, "has_pending_layerwise_load", None)
+            if has_pending_load is None:
+                return True
+            if callable(has_pending_load):
+                if has_pending_load():
+                    return True
+            elif has_pending_load:
+                return True
+        return False
+
     def prepare_mamba_state_copy(self, mamba_state_or_copy_bufs) -> bool:
         """Take over the mamba align pre-copy for this step.
 
         Returns True when any child connector executes per-layer copies from its
         ``wait_for_layer_load``; see ``AscendStoreConnector.prepare_mamba_state_copy``.
         """
-        if not self.requires_mamba_state_copy_after_layer_load:
+        if not self.requires_mamba_state_copy_after_layer_load or not self.has_pending_layerwise_load():
             return False
         if not hasattr(mamba_state_or_copy_bufs, "do_mamba_copy_for_layer"):
             raise TypeError(

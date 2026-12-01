@@ -14,8 +14,10 @@ pytest.importorskip("vllm.v1.hisparse.backend")
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.worker import HiSparseConnectorWorker
 from vllm.v1.hisparse.runtime import HiSparseCacheHandle
 from vllm.v1.kv_cache_interface import HiSparseHotSpec, HiSparseResidentSpec
+from vllm.v1.worker.gpu import kv_connector as core_step
 from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
 
+from vllm_ascend.distributed.kv_transfer.ascend_multi_connector import AscendMultiConnector
 from vllm_ascend.hisparse.pcp import (
     PCPHiSparseConnector,
     prepare_pcp_query_metadata,
@@ -162,7 +164,11 @@ def make_connector(padded_tokens=3):
         _local_block_tables=original_tables,
     )
     connector = PCPHiSparseConnector(
-        active, manager, NS(slot_mappings=original_slots, input_block_tables=original_tables), 0
+        active,
+        manager,
+        NS(slot_mappings=original_slots, input_block_tables=original_tables),
+        0,
+        hisparse_worker=underlying.connector_worker,
     )
     return connector, cache, meta, local, global_batch, manager
 
@@ -187,7 +193,7 @@ def test_host_mirror_mapping_shared_across_groups_and_scheduling_steps(monkeypat
     draft_meta = metadata(decode=False)
     for md in (meta, draft_meta):
         md.hisparse_num_write_tokens = 6
-        md.hisparse_write_has_prefill = True
+        md.pcp_has_global_prefill = True
     # Step 1 uses global prefill; step 2 uses sharded decode with no prefill.
     for is_prefill, requests, states, starts, indices, expected in [
         (True, ["A", "B"], [7, 9], [0, 4, 7], [0, 3, 0, 1, 4, 0], [0, 0, -1, 0, 1, -1]),
@@ -200,8 +206,7 @@ def test_host_mirror_mapping_shared_across_groups_and_scheduling_steps(monkeypat
         batch.query_start_loc = torch.tensor(starts, dtype=torch.int32)
         manager._padded_gather_idx = torch.tensor(indices)
         connector.prepare_draft_decode()
-        connector._build_load_kwargs(scheduler, local, {"layer0": meta, "draft": draft_meta})
-        connector._start_load_kv()
+        connector.pre_forward(scheduler, local, {"layer0": meta, "draft": draft_meta})
         connector.prepare_host_mirror()
         assert draft.source_block_table is manager._local_block_tables[0]
         assert draft.runtime.hot_block_table is manager._local_block_tables[2]
@@ -363,6 +368,41 @@ def test_builder_padding_uses_safe_prefill_request_without_forward_ops(
         assert selected_tables.shape[0] == padded - num_decodes
 
 
+@pytest.mark.parametrize("pooled", [False, True], ids=["direct", "multi-connector"])
+def test_pcp_adapts_ascend_hisparse_connector(monkeypatch, pooled):
+    from vllm_ascend.hisparse import pcp
+    from vllm_ascend.hisparse.connector import HiSparseConnector
+
+    connector = ActiveKVConnector.__new__(ActiveKVConnector)
+    source = HiSparseConnector.__new__(HiSparseConnector)
+    worker = object()
+    monkeypatch.setattr(source, "connector_worker", worker, raising=False)
+    connector.kv_connector = source
+    if pooled:
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
+
+        parent = AscendMultiConnector.__new__(AscendMultiConnector)
+        parent._hisparse_store_shutdown_order = (1, 0)
+        parent._connectors = [source, AscendStoreConnector.__new__(AscendStoreConnector)]
+        connector.kv_connector = parent
+    runner = NS(
+        kv_connector=connector,
+        pcp_manager=object(),
+        kv_cache_config=NS(host_group_ids=[0]),
+        block_tables=object(),
+        speculator=NS(),
+    )
+    prepare_staging = Mock()
+    wrapper = Mock()
+    monkeypatch.setattr(pcp, "prepare_pcp_mirror_staging", prepare_staging)
+    monkeypatch.setattr(pcp, "PCPHiSparseConnector", wrapper)
+
+    assert pcp.adapt_pcp_hisparse_connector(runner) is wrapper.return_value
+    prepare_staging.assert_called_once_with(worker)
+    wrapper.assert_called_once_with(connector, runner.pcp_manager, runner.block_tables, 0, hisparse_worker=worker)
+    assert runner.speculator.hisparse_pcp_connector is wrapper.return_value
+
+
 def test_empty_query_rank_still_prepares_host_mirror(monkeypatch):
     from vllm_ascend.hisparse.host_mirror import HostMirrorConnector
 
@@ -370,7 +410,7 @@ def test_empty_query_rank_still_prepares_host_mirror(monkeypatch):
     cache.num_actual_tokens = 0  # Other PCP ranks still produce gathered KV.
     meta.hisparse_num_write_tokens = 6
     write_request_ids = torch.tensor([0, -1, -1, 1, -1, -1], dtype=torch.int32)
-    meta.hisparse_write_has_prefill = False
+    meta.pcp_has_global_prefill = False
     connector._pcp_group_metadata = [(cache, meta)]
     connector._pcp_write_request_ids = write_request_ids
     cache.runtime.eager_host_mirror = True
@@ -467,3 +507,19 @@ def test_pcp_prolog_gathers_local_scratch_before_resident_write(monkeypatch, cap
     assert impl.hisparse_cache.view.cache[:, 0].tolist() == expected
     impl.hisparse_cache.finish_kv_update.assert_not_called()
     assert impl.hisparse_cache.submit_layer_mirror.call_count == int(prefill and not capture)
+
+
+def test_pcp_empty_load_keeps_core_lifecycle_without_rebinding(monkeypatch):
+    connector = PCPHiSparseConnector.__new__(PCPHiSparseConnector)
+    connector.kv_connector = Mock()
+    connector._pending_load_kwargs = {}
+    rebind = Mock()
+    monkeypatch.setattr(connector, "prepare_draft_prefill", rebind)
+    context = NS(attn_metadata=None)
+    monkeypatch.setattr(core_step, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(core_step, "get_forward_context", lambda: context)
+
+    connector._start_load_kv()
+
+    connector.kv_connector.start_load_kv.assert_called_once_with(context)
+    rebind.assert_not_called()

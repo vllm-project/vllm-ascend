@@ -47,6 +47,8 @@ from vllm_ascend.worker.v2.utils import C8KVBlockZeroer
 
 def _make_runner(*args, **kwargs):
     runner = NPUModelRunner.__new__(NPUModelRunner)
+    runner.model = torch.nn.Module()
+    runner._is_diffusion_gemma = False
     runner.ascend_config = SimpleNamespace(
         scheduler_config=SimpleNamespace(),
         sparse_kv_offload_config=SimpleNamespace(enabled=False),
@@ -66,7 +68,7 @@ def _make_runner(*args, **kwargs):
     )
     runner.kv_cache_config = KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[])
     runner.kvpp = SimpleNamespace(complete_forward=lambda: None)  # type: ignore[assignment]
-    runner.model_state = SimpleNamespace(kvpp_is_dummy_run=False, finish_execution=Mock())
+    runner.model_state = SimpleNamespace(kvpp_is_dummy_run=False, finish_execution=Mock(), postprocess_state=Mock())
     runner.prompt_logprobs_worker = None
     runner.execute_model_state = None
     runner.dcp_size = 1
@@ -454,15 +456,35 @@ def test_capture_model_uses_ascend_context_and_encoder_update_stream():
         encoder_runner=SimpleNamespace(cudagraph_manager=manager),
     )
     runner.update_stream = object()
+    suppressed_in_capture: list[bool] = []
+    suppressed = False
+
+    @contextmanager
+    def suppress():
+        nonlocal suppressed
+        previous = suppressed
+        suppressed = True
+        try:
+            yield
+        finally:
+            suppressed = previous
+
+    runner.eplb = SimpleNamespace(suppress=suppress)
+
+    def fake_parent_capture(*_args, **_kwargs):
+        suppressed_in_capture.append(suppressed)
+        return 42
 
     with (
-        patch.object(GPUModelRunner, "capture_model", return_value=42) as parent_capture,
+        patch.object(GPUModelRunner, "capture_model", side_effect=fake_parent_capture) as parent_capture,
         patch("vllm_ascend.worker.v2.model_runner.torch_cuda_wrapper") as cuda_wrapper,
         patch("vllm_ascend.worker.v2.model_runner.communicator_switch") as switch,
     ):
         result = runner.capture_model()
 
     assert result == 42
+    assert suppressed_in_capture == [True]
+    assert not suppressed
     assert manager.update_stream is runner.update_stream
     parent_capture.assert_called_once_with()
     cuda_wrapper.assert_called_once_with()
@@ -1226,6 +1248,7 @@ def test_default_model_state_preserves_varlen_capture_query_bound(monkeypatch, p
     from vllm_ascend.worker.v2.model_states import default
 
     state = default.AscendModelState.__new__(default.AscendModelState)
+    state.model = torch.nn.Module()
     state.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(prefill_context_parallel_size=1))
     state.model_config = SimpleNamespace(max_model_len=2048)
     state.kvpp_runtime = None
@@ -1898,7 +1921,7 @@ def _prepare_inputs_runner(*, draft=False, full_cg=False, use_dcp=False, use_pp=
     runner.model_config = SimpleNamespace(
         rswa_window=(4 if rswa else None), hf_config=SimpleNamespace(model_type="other_model"), use_mla=False
     )
-    runner.model_state = SimpleNamespace(num_new_sampled_tokens_per_step=1)
+    runner.model_state = SimpleNamespace(num_new_sampled_tokens_per_step=1, postprocess_state=Mock())
     runner.eplb = SimpleNamespace(set_batch_phase=MagicMock())
     runner.pcp_manager = None
     runner.speculator = object() if speculator else None
@@ -2128,7 +2151,7 @@ def test_postprocess_sampled_copies_only_with_speculator():
     runner._copy_num_computed_tokens_to_cpu = MagicMock()
     with patch.object(GPUModelRunner, "postprocess_sampled") as parent:
         runner.postprocess_sampled("idx", "tok", 1, 0, query_start_loc="q")
-    parent.assert_called_once_with("idx", "tok", 1, 0, "q")
+    parent.assert_called_once_with("idx", "tok", 1, 0, "q", None)
     runner._copy_num_computed_tokens_to_cpu.assert_called_once_with()
 
     runner.speculator = None
@@ -2163,7 +2186,9 @@ def test_copy_num_computed_tokens_to_cpu_records_event():
 
 def _c8_mxfp_runner(layers: dict, num_blocks: int = 2) -> NPUModelRunner:
     runner = NPUModelRunner.__new__(NPUModelRunner)
-    runner.kv_cache_config = SimpleNamespace(num_blocks=num_blocks)
+    runner.kv_cache_config = SimpleNamespace(
+        num_blocks=num_blocks, kv_cache_groups=[SimpleNamespace(layer_names=list(layers))]
+    )
     runner.compilation_config = SimpleNamespace(static_forward_context=layers)
     runner.vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(cache_dtype="mxfp8"),
@@ -2501,7 +2526,7 @@ def test_device_only_postprocess_keeps_device_update_without_d2h():
     runner.num_computed_tokens_event = MagicMock()
     with patch.object(GPUModelRunner, "postprocess_sampled") as parent:
         runner.postprocess_sampled("idx", "tok", 3, 2, query_start_loc="q")
-    parent.assert_called_once_with("idx", "tok", 3, 2, "q")
+    parent.assert_called_once_with("idx", "tok", 3, 2, "q", None)
     runner.num_computed_tokens_event.record.assert_not_called()
 
 
@@ -2589,6 +2614,81 @@ def test_pp_exact_counts_override_device_length_exemption(model_type):
     runner, _, _ = _device_length_runner()
     runner.model_config.hf_config.model_type = model_type
     runner.sync_spec_pp_cpu_counts = True
+    assert runner._can_skip_spec_cpu_length_sync() is False
+
+
+def _kimi_dflash_device_length_runner(draft_backend=AscendMLABackend):
+    from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
+    from vllm_ascend.attention.sfa_v1 import AscendSFABackend
+    from vllm_ascend.models.kimi_k3.model_state import AscendKimiModelState
+    from vllm_ascend.ops.kimi_kda import KimiKDAHostMetadataBackend
+    from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import AscendDFlash2Speculator
+
+    runner, _, _ = _device_length_runner("kimi_linear")
+    runner.model_config.architecture = "KimiK31ForConditionalGeneration"
+    runner.parallel_config = SimpleNamespace(
+        pipeline_parallel_size=1, prefill_context_parallel_size=1, decode_context_parallel_size=1
+    )
+    runner.speculative_config.enable_adaptive_verification = False
+    runner.model_state = AscendKimiModelState.__new__(AscendKimiModelState)
+    runner.speculator = AscendDFlash2Speculator.__new__(AscendDFlash2Speculator)
+    runner.speculator.attn_backends = {"draft": draft_backend}
+    runner.speculator.attn_groups = [[SimpleNamespace(backend=draft_backend, layer_names=["draft"])]]
+    runner.attn_groups = [
+        [SimpleNamespace(backend=KimiKDAHostMetadataBackend, layer_names=["kda"])],
+        [SimpleNamespace(backend=AscendSFABackend, layer_names=["sfa"])],
+        [SimpleNamespace(backend=AscendSFAIndexerBackend, layer_names=["indexer"])],
+        *runner.speculator.attn_groups,
+    ]
+    return runner
+
+
+@pytest.mark.parametrize("draft_backend", [AscendMLABackend, AscendFlashAttentionBackend])
+def test_kimi_dflash2_device_lengths_skip_cpu_sync(draft_backend):
+    runner = _kimi_dflash_device_length_runner(draft_backend)
+    assert runner._can_skip_spec_cpu_length_sync() is False
+    runner.initialize_spec_cpu_length_sync()
+    assert runner._can_skip_spec_cpu_length_sync() is True
+    runner.speculator.attn_backends = {}
+    runner.initialize_spec_cpu_length_sync()
+    assert runner._can_skip_spec_cpu_length_sync() is False
+
+
+@pytest.mark.parametrize(
+    "unsupported",
+    [
+        "target_arch",
+        "drafter_type",
+        "target_backend",
+        "draft_backend",
+        "pipeline_parallel_size",
+        "prefill_context_parallel_size",
+        "decode_context_parallel_size",
+        "kv_transfer",
+        "sparse_offload",
+        "adaptive",
+    ],
+)
+def test_kimi_dflash2_device_length_policy_falls_back(unsupported):
+    runner = _kimi_dflash_device_length_runner()
+    if unsupported == "target_arch":
+        runner.model_config.architecture = "OtherModel"
+    elif unsupported == "drafter_type":
+        runner.speculator = SimpleNamespace(attn_groups=runner.speculator.attn_groups)
+    elif unsupported == "target_backend":
+        runner.attn_groups.append([SimpleNamespace(backend=AscendMLABackend, layer_names=["other_target"])])
+    elif unsupported == "draft_backend":
+        runner.speculator.attn_backends["draft"] = AscendAttentionBackend
+        runner.speculator.attn_groups[0][0].backend = AscendAttentionBackend
+    elif unsupported.endswith("parallel_size"):
+        setattr(runner.parallel_config, unsupported, 2)
+    elif unsupported == "kv_transfer":
+        runner.vllm_config.kv_transfer_config = object()
+    elif unsupported == "sparse_offload":
+        runner.ascend_config.sparse_kv_offload_config.enabled = True
+    elif unsupported == "adaptive":
+        runner.speculative_config.enable_adaptive_verification = True
+    runner.initialize_spec_cpu_length_sync()
     assert runner._can_skip_spec_cpu_length_sync() is False
 
 
@@ -2876,7 +2976,7 @@ def test_rejection_reorder_and_padding_keep_device_lengths_without_d2h(rejected,
     runner.req_states.num_computed_tokens.gpu[:] = torch.tensor([98, 195, 0, 0])
     expected_device = runner.req_states.num_computed_tokens.gpu.clone()
 
-    def reject(_self, idx_mapping, _tokens, _num_sampled, num_rejected, _query_start_loc):
+    def reject(_self, idx_mapping, _tokens, _num_sampled, num_rejected, _query_start_loc, _draft_tokens=None):
         runner.req_states.num_computed_tokens.gpu[idx_mapping] -= num_rejected
 
     for req_ids in (["r1", "r0"], ["r0", "r1"]):

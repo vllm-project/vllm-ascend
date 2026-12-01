@@ -233,7 +233,7 @@ def _normalize_glm_mla_dspark(self):
     config = getattr(draft, "hf_config", None)
     if draft is None or not isinstance(config, SpeculatorsConfig):
         return
-    source, _ = SpeculatorsConfig.get_config_dict(draft.model)
+    source, _ = SpeculatorsConfig.get_config_dict(draft.model, revision=getattr(draft, "revision", None))
     if "Glm5DSparkForCausalLM" not in (source.get("architectures") or ()):
         return
     mla_fields = ("q_lora_rank", "kv_lora_rank", "qk_nope_head_dim", "qk_rope_head_dim", "v_head_dim")

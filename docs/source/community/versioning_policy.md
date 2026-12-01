@@ -39,7 +39,7 @@ The table below is the release compatibility matrix for vLLM Ascend release.
 | v0.17.0rc1  | v0.17.0           | >= 3.10, < 3.12 | 8.5.1       | 2.9.0  / 2.9.0                  | 3.2.0             |    N/A       | N/A                               | N/A                        |
 | v0.16.0rc1  | v0.16.0           | >= 3.10, < 3.12 | 8.5.1       | 2.9.0  / 2.9.0                  | 3.2.0             |    N/A       | N/A                               | N/A                        |
 | v0.15.0rc1  | v0.15.0           | >= 3.10, < 3.12 | 8.5.0       | 2.9.0  / 2.9.0                  | 3.2.0             |    N/A       | N/A                               | N/A                        |
-| v0.14.0rc1  | v0.14.1           | >= 3.10, < 3.12 | 8.5.0       | 2.9.0  / 2.9.0                  | 3.2.0             |    N/A       | N/A                               | N/A                        |
+| v0.14.0rc1  | v0.14.0           | >= 3.10, < 3.12 | 8.5.0       | 2.9.0  / 2.9.0                  | 3.2.0             |    N/A       | N/A                               | N/A                        |
 | v0.13.0rc3  | v0.13.0           | >= 3.10, < 3.12 | 8.5.1       | 2.8.0  / 2.8.0.post2            | 3.2.0             |    N/A       | N/A                               | N/A                        |
 | v0.13.0     | v0.13.0           | >= 3.10, < 3.12 | 8.5.0       | 2.8.0  / 2.8.0.post2            | 3.2.0             |    N/A       | N/A                               | N/A                        |
 | v0.13.0rc2  | v0.13.0           | >= 3.10, < 3.12 | 8.5.0       | 2.8.0  / 2.8.0.post1            | 3.2.0             |    N/A       | N/A                               | N/A                        |
@@ -143,7 +143,7 @@ Using `--no-build-isolation` can bypass build-environment resolution, so run
 
 ## Branch policy
 
-vLLM Ascend includes two branches: main and dev.
+vLLM Ascend includes two branches: main and `releases/vX.Y.Z`.
 
 - **main**: corresponds to the vLLM main branch and latest 1 or 2 release version. It is continuously monitored for quality through Ascend CI.
 - **releases/vX.Y.Z**: development branch, created with part of new releases of vLLM. For example, `releases/v0.13.0` is the dev branch for vLLM `v0.13.0` version.
@@ -195,7 +195,7 @@ Usually, each minor version of vLLM (such as 0.7) corresponds to a vLLM Ascend v
 For main branch, vLLM Ascend should work with vLLM main branch and latest 1 or 2 releases. To ensure backward compatibility, do as follows:
 
 - Both main branch and target vLLM release, such as the vLLM main branch and vLLM 0.8.4, are tested by Ascend E2E CI.
-- To make sure that code changes are compatible with the latest 1 or 2 vLLM releases, vLLM Ascend introduces a version check mechanism inside the code. It checks the version of the installed vLLM package first to decide which code logic to use. If users hit the `InvalidVersion` error, it may indicate that they have installed a dev or editable version of vLLM package. In this case, we provide the env variable `VLLM_VERSION` to let users specify the version of vLLM package to use.
+- To make sure that code changes are compatible with the latest 1 or 2 vLLM releases, vLLM Ascend introduces a version check mechanism inside the code. It normally reads the installed vLLM package version to decide which code paths to use. A development or editable build may report a valid version that differs from the vLLM source it was built from. For example, a build may report version 0.32.1 while using the vLLM 0.32.0 source. If the reported version selects code paths for APIs that are not present in that source, users may see import errors such as `No module named 'vllm.v1.core.kv_cache_planning'`. Set `VLLM_VERSION` to the release version that the source is based on (for example, `export VLLM_VERSION=0.32.0`). This overrides the vLLM version used by vLLM Ascend for compatibility checks; it does not change the installed version of either package. See [FAQ #11](../faqs.md#11-how-to-fix-the-error-invalidversion-when-using-vllm-ascend) for an example.
 - Document changes should be compatible with the latest 1 or 2 vLLM releases. Notes should be added if there are any breaking changes.
 
 ## Document branch policy

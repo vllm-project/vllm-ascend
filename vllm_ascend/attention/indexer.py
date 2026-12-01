@@ -455,7 +455,8 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         self._pcp_active = self.use_pcp
         self._sharded_dcp = enable_sfa_dcp_sharded_indexer()
         self._local_topk = False
-        self._dcp_interleave = parallel_config.cp_kv_cache_interleave_size
+        # Keep the config reference so the indexer sees the interleave resolved by EngineCore.
+        self._parallel_config = parallel_config
         if self._sharded_dcp:
             from vllm_ascend.attention.context_parallel.sharded_indexer import MAX_EXACT_FLOAT32_INTEGER
 
@@ -673,6 +674,52 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         require the builder's matching ``cache_scatter_indices``.
         """
         indexer_k_cache = self.k_cache.kv_cache[INDEXER_K_CACHE_SLOT]
+        # TODO: Remove this workaround once A5 scatter_nd_update fixes its SIMD
+        # stride-buffer dtype mismatch for INT32 indices with INT64 offsets.
+        if self.enable_sparse_li_c8:
+            indexer_scale_cache = self.k_cache.kv_cache[INDEXER_SCALE_CACHE_SLOT]
+            rows = slot_mapping.numel()
+            # Keep native quantization and the existing PCP gather order. The
+            # CANN's generic scatter can misaddress views of a large shared
+            # bank, including byte views. Address each cache pointer/stride
+            # directly without its full-backing contiguous/view copy.
+            if (
+                HAS_TRITON
+                and k_li.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+                and indexer_k_cache.dtype == k_li.dtype
+                and k_li_scale is not None
+                and k_li_scale.dtype == indexer_scale_cache.dtype == torch.float32
+                and indexer_k_cache.ndim == indexer_scale_cache.ndim == 4
+                and indexer_k_cache.shape[2] == 1
+                and indexer_scale_cache.shape[:3] == indexer_k_cache.shape[:3]
+                and indexer_scale_cache.shape[-1] == 1
+                and indexer_k_cache.shape[-1] > 0
+                and indexer_k_cache.shape[-1] & (indexer_k_cache.shape[-1] - 1) == 0
+                and indexer_k_cache.stride(-1) == 1
+                and indexer_k_cache.stride(1) == indexer_k_cache.shape[-1]
+                and indexer_scale_cache.stride(1) == 1
+                and indexer_k_cache.stride(0) >= indexer_k_cache.shape[1] * indexer_k_cache.shape[-1]
+                and indexer_scale_cache.stride(0) >= indexer_scale_cache.shape[1]
+                and not indexer_k_cache.is_contiguous()
+                and k_li.is_contiguous()
+                and k_li_scale.is_contiguous()
+                and slot_mapping.is_contiguous()
+                and k_li.shape[-1] == indexer_k_cache.shape[-1]
+                and k_li.numel() == rows * indexer_k_cache.shape[-1]
+                and k_li_scale.numel() == rows
+            ):
+                if rows:
+                    store_indexer_key_scale(
+                        k_li.view(torch.uint8),
+                        k_li_scale,
+                        slot_mapping,
+                        indexer_k_cache.view(torch.uint8),
+                        indexer_scale_cache,
+                        block_size=indexer_k_cache.shape[1],
+                        key_block_stride=indexer_k_cache.stride(0),
+                        scale_block_stride=indexer_scale_cache.stride(0),
+                    )
+                return
         # float4_e2m1fn_x2 / float8_e8m0fnu are not supported by the scatter
         # kernel; view as uint8 (same 1-byte layout) for the cache write.
         if k_li.dtype == torch_npu.float4_e2m1fn_x2:
@@ -782,6 +829,11 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         slot_mapping = indexer_metadata.slot_mapping
         if self.use_pcp:
             tensors = (k_li,) if k_li_scale is None else (k_li, k_li_scale)
+            tensor_dtypes = tuple(tensor.dtype for tensor in tensors)
+            if self.enable_sparse_li_c4:
+                # HCCL and the replicated-prefix concatenation do not support
+                # packed FP4 / E8M0. Gather their one-byte storage unchanged.
+                tensors = tuple(tensor.view(torch.uint8) for tensor in tensors)
             num_replicated_tokens = get_pcp_num_replicated_tokens(
                 indexer_metadata.num_decode_tokens, self._is_pcp_decode_sharded
             )
@@ -790,6 +842,8 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 # means every rank holds the same tokens: write them locally.
                 num_replicated_tokens = indexer_metadata.num_actual_tokens
             gathered_tensors, slot_mapping = _gather_prefill_cache_inputs(tensors, slot_mapping, num_replicated_tokens)
+            if self.enable_sparse_li_c4:
+                gathered_tensors = tuple(tensor.view(dtype) for tensor, dtype in zip(gathered_tensors, tensor_dtypes))
             k_li = gathered_tensors[0]
             assert slot_mapping.numel() == k_li.shape[0], (
                 "PCP indexer cache write requires one slot per gathered token: "
@@ -847,7 +901,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                     global_seq_lens=indexer_metadata.seq_lens,
                     cp_world=group.world_size,
                     cp_rank=group.rank_in_group,
-                    cp_interleave=self._dcp_interleave,
+                    cp_interleave=self._parallel_config.cp_kv_cache_interleave_size,
                 )
             metadata = DeviceOperator.build_indexer_local_metadata(
                 cu_seqlens_q,
@@ -1106,6 +1160,18 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             if not self.enable_sparse_li_c8 or self.enable_sparse_li_c4:
                 raise NotImplementedError("Sharded Kimi indexer requires the native C8 QLI path.")
             cu_seqlens_q, seqused_k, qli_metadata = self._get_local_qli_inputs(indexer_metadata)
+            pack_visible_lengths = indexer_metadata.local_visible_lengths
+            if pack_visible_lengths is not None and (
+                pack_visible_lengths.ndim not in (1, 2)
+                or (pack_visible_lengths.ndim == 2 and pack_visible_lengths.size(1) != 1)
+                or pack_visible_lengths.size(0) < q_li_shape_ori[0]
+                or pack_visible_lengths.dtype != torch.int32
+                or pack_visible_lengths.device != q_li.device
+                or not pack_visible_lengths.is_contiguous()
+            ):
+                pack_visible_lengths = None
+            elif pack_visible_lengths is not None:
+                pack_visible_lengths = pack_visible_lengths[: q_li_shape_ori[0]]
             if indexer_metadata.qli_dcp_args is not None:
                 indices, scores = DeviceOperator.indexer_select_dcp_candidates(
                     q_li.view(*q_li_shape_ori),
@@ -1118,9 +1184,12 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                     q_li_scale,
                     qli_metadata=qli_metadata,
                     topk=self.topk_tokens,
+                    initialize_outputs=pack_visible_lengths is None,
                     **indexer_metadata.qli_dcp_args,
                 )
             elif get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE):
+                # With no usable row metadata, QLI prefills rows it may leave
+                # untouched; pack still rejects negative IDs/nonfinite scores.
                 indices, scores = DeviceOperator.indexer_select_dcp_candidates(
                     q_li.view(*q_li_shape_ori),
                     weights,
@@ -1133,7 +1202,8 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                     global_seq_lens=indexer_metadata.seq_lens,
                     cp_world=get_dcp_group().world_size,
                     cp_rank=get_dcp_group().rank_in_group,
-                    cp_interleave=self._dcp_interleave,
+                    cp_interleave=self._parallel_config.cp_kv_cache_interleave_size,
+                    initialize_outputs=pack_visible_lengths is None,
                     qli_metadata=qli_metadata,
                     topk=self.topk_tokens,
                 )
@@ -1157,8 +1227,9 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 scores,
                 get_dcp_group(),
                 self.topk_tokens,
-                self._dcp_interleave,
+                self._parallel_config.cp_kv_cache_interleave_size,
                 return_local=self._local_topk,
+                visible_lengths=pack_visible_lengths,
             )
         return DeviceOperator.indexer_select_post_process(
             q_li,
@@ -1797,12 +1868,13 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
                     cp_rank=group.rank_in_group,
                     cp_interleave=interleave,
                 )
-            elif get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE):
-                build_local_key_lengths(
-                    seq_lens, actual_seq_lengths_key, group.world_size, group.rank_in_group, interleave
-                )
             else:
-                local_visible = visible_buffer[:num_input_tokens]
+                visible_rows = num_input_tokens
+                if get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE):
+                    # Captured packs can retain a longer view across graph replays.
+                    max_capture = self.vllm_config.compilation_config.max_cudagraph_capture_size or 0
+                    visible_rows = max(visible_rows, max_capture)
+                local_visible = visible_buffer[:visible_rows]
                 build_local_lengths(
                     seq_lens,
                     cum_query_lens,
@@ -1879,10 +1951,9 @@ class AscendHiSparseIndexerMetadataBuilder(AscendSFAIndexerMetadataBuilder):
         context = vllm_config.compilation_config.static_forward_context
         self._cache_layers = [context[name] for name in layer_names]
         self._physical_metadata_buffers: dict[object, tuple[torch.Tensor, torch.Tensor]] = {}
-        scheduler = vllm_config.scheduler_config
         max_capture = vllm_config.compilation_config.max_cudagraph_capture_size or 0
         self._table_capacity = (
-            max(scheduler.max_num_seqs, max_capture) + 1,
+            max(get_cp_max_num_reqs(vllm_config), max_capture + 1),
             _round_up(vllm_config.model_config.max_model_len, self.kernel_block_size) // self.kernel_block_size,
         )
 

@@ -14,6 +14,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec, KVCacheTensor
 
 from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import get_backend_class
+from vllm_ascend.distributed.kv_transfer.utils.utils import get_ascend_store_extra_config
 
 from .layerwise_cache_layout import (
     LayerwiseCacheConfig,
@@ -29,6 +30,7 @@ SPEC_REUSE_RULES = MappingProxyType(
     {
         "glm5_next_text": "vllm_ascend.models.glm5next.cache_reuse.GLM5_NEXT_SPEC_REUSE_RULES",
         "glm_moe_dsa": "vllm_ascend.models.glm5next.cache_reuse.GLM_DSA_SPEC_REUSE_RULES",
+        "deepseek_v4": "vllm_ascend.models.deepseek_v4.cache_reuse.DEEPSEEK_V4_SPEC_REUSE_RULES",
         "qwen4_exp": "vllm_ascend.models.qwen4_exp.cache_reuse.QWEN4_EXP_SPEC_REUSE_RULES",
         "qwen4_exp_text": "vllm_ascend.models.qwen4_exp.cache_reuse.QWEN4_EXP_SPEC_REUSE_RULES",
     }
@@ -46,22 +48,14 @@ def get_spec_reuse_rules(vllm_config: VllmConfig) -> SpecReuseRules | None:
 
 def get_layerwise_ascend_store_config(kv_transfer_config: Any) -> dict[str, Any] | None:
     """Return the extra config for layerwise AscendStore."""
-    store_connectors = ("AscendStoreConnector", "MooncakeConnectorStoreV1")
-    connector_name = getattr(kv_transfer_config, "kv_connector", None)
-    extra_config = getattr(kv_transfer_config, "kv_connector_extra_config", None) or {}
-    if connector_name == "MultiConnector":
-        for child_config in extra_config.get("connectors", ()):
-            if isinstance(child_config, dict) and child_config.get("kv_connector") in store_connectors:
-                extra_config = child_config.get("kv_connector_extra_config") or {}
-                break
-        else:
-            return None
-    elif connector_name not in store_connectors:
+    extra_config = get_ascend_store_extra_config(kv_transfer_config)
+    if extra_config is None or not extra_config.get("use_layerwise", False):
         return None
-
-    if extra_config.get("use_layerwise", False):
-        return extra_config
-    return None
+    if extra_config.get("layerwise_num_shared_buffers") is not None:
+        assert getattr(kv_transfer_config, "kv_role", None) == "kv_producer", (
+            "Layerwise shared-buffer KV reuse requires kv_role=kv_producer"
+        )
+    return extra_config
 
 
 def get_layerwise_gva_config(kv_transfer_config: Any) -> dict[str, Any] | None:
@@ -77,8 +71,6 @@ def get_layerwise_gva_config(kv_transfer_config: Any) -> dict[str, Any] | None:
 
 def get_layerwise_offload_config(kv_transfer_config: Any) -> dict[str, Any] | None:
     """Find a layerwise store with an explicit shared-buffer count."""
-    # TODO(bowgneo): Mooncake support for shared-buffer offload is pending. Detect the
-    # request from config regardless of backend.
     extra_config = get_layerwise_ascend_store_config(kv_transfer_config)
     if extra_config is not None and extra_config.get("layerwise_num_shared_buffers") is not None:
         return extra_config
@@ -297,10 +289,16 @@ def plan_layerwise_cache_reuse(
     if not layout.has_layer_reuse:
         return None
     backend_name = str(extra_config.get("backend", "mooncake")).strip().lower()
-    if backend_name != "memcache":
+    text_config = getattr(vllm_config.model_config, "hf_text_config", None)
+    model_type = getattr(text_config, "model_type", None)
+    # The Mooncake block-key offload path supports the GLM-5.3 reuse layouts.
+    mooncake_offload_supported = model_type in ("glm5_next_text", "glm_moe_dsa")
+    supported_backends = ("memcache", "mooncake") if mooncake_offload_supported else ("memcache",)
+    if backend_name not in supported_backends:
+        choices = " or ".join(supported_backends)
         raise ValueError(
-            "Layerwise shared-buffer offload requires the memcache backend. "
-            "Set backend to 'memcache' or remove layerwise_num_shared_buffers."
+            f"Layerwise shared-buffer offload requires the {choices} backend. "
+            "Select a supported backend or remove layerwise_num_shared_buffers."
         )
 
     for name in layout.reused_cache_names:

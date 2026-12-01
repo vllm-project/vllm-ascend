@@ -10,14 +10,14 @@
 /codecov.yml @zhangxinyuehfad @czydyy
 /format.sh @zhangxinyuehfad @czydyy
 /mypy.ini @zhangxinyuehfad @czydyy
-/requirements* @zhangxinyuehfad @czydyy @winson-00178005
+/requirements* @zhangxinyuehfad @czydyy @winson-00178005 @LQDLove
 /typos.toml @zhangxinyuehfad @czydyy
 /packages.txt @zhangxinyuehfad @czydyy
 /.markdownlint.yaml @MrZ20 @czydyy
 /.gitleaks.toml @zhangxinyuehfad @czydyy
 /.clang-format @MrZ20 @czydyy
 /setup.py @wangxiyuan
-/pyproject.toml @wangxiyuan
+/pyproject.toml @wangxiyuan @winson-00178005 @LQDLove
 /collect_env.py @zhangxinyuehfad @czydyy
 /.gitmodules @zzzzwwjj
 
@@ -47,7 +47,7 @@
 /.github/agent-review/L2/speculative-decoding/ @drslark @slippersss
 
 # Dockerfiles
-/Dockerfile* @zhangxinyuehfad @czydyy @winson-00178005
+/Dockerfile* @zhangxinyuehfad @czydyy @winson-00178005 @LQDLove
 
 # docs
 /docs @liqian79
@@ -63,7 +63,7 @@
 /mkdocs.yml @MrZ20 @liqian79
 
 # examples
-/examples/ @MrZ20
+/examples/ @MrZ20 @wangxiaoteng888 @nwpu-zxr
 /examples/rl/ @Ronald1995 @Liccol
 /examples/rfork/ @yangsonglin13
 
@@ -127,6 +127,7 @@
 /vllm_ascend/ops/triton/pcp_kv_cache.py @weiguihua2 @zhenwenqi2024 @pisceskkk @zhaochuang001 @li1how @wzx0726
 /vllm_ascend/ops/triton/msa @CXY-Katrina
 /vllm_ascend/ops/triton/kda/recoverssm.py @drslark @chenxi-hh
+/vllm_ascend/ops/kda_recoverssm_records.py @ShyRa1n
 /vllm_ascend/ops/triton/docs/kda_recoverssm.md @drslark @chenxi-hh
 /vllm_ascend/ops/fused_moe @weijinqian0 @Tflowers-0129 @ZT-AIA @zhenwenqi2024 @linfeng-yuan @freyfwt
 /vllm_ascend/ops/fused_moe/eplb.py @freyfwt
@@ -166,7 +167,6 @@
 /vllm_ascend/envs.py @ningjingbengxiaohai @zzzzwwjj
 /vllm_ascend/logger.py @wangxiyuan
 /vllm_ascend/meta_registration.py @ZT-AIA
-/vllm_ascend/mrv2_utils.py @yzeyu71
 /vllm_ascend/platform.py @wxsIcey @Tflowers-0129 @Ronald1995 @zhenwenqi2024 @pisceskkk @zzzzwwjj @linfeng-yuan
 # /vllm_ascend/profiling_config.py
 /vllm_ascend/utils.py @wxsIcey @Ronald1995 @Tflowers-0129 @zhenwenqi2024 @pisceskkk @zzzzwwjj @linfeng-yuan
@@ -241,7 +241,7 @@
 /vllm_ascend/xlite @lulina @SijieFu
 
 # release_notes
-/release_notes/ @wangxiyuan @zhenwenqi2024 @weijinqian0
+/release_notes/ @wangxiyuan @zhenwenqi2024 @weijinqian0 @freyfwt
 
 # recipes
 /recipes/ @SOMEONEUNSEEN
@@ -272,7 +272,7 @@
 # /vllm_ascend/weight_switch
 
 # EC manager
-/vllm_ascend/ec_manager @wangxiyuan
+/vllm_ascend/ec_manager @hanxi-java
 
 # Benchmark
 /benchmarks @wangxiyuan

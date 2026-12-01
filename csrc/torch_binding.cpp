@@ -52,14 +52,13 @@
 #include "attention/indexer_region_score/indexer_region_score_torch_adpt.h"
 #include "moe/causal_conv1d_v310/causal_conv1d_310_torch_adpt.h"
 #include "attention/attn_res_fwd/attn_res_fwd_torch_adpt.h"
-#include "attention/kda_gate_cumsum_vllm/kda_gate_cumsum_vllm_torch_adpt.h"
-#include "attention/kda_layout_swap12/kda_layout_swap12_torch_adpt.h"
 #include "attention/recurrent_gated_delta_rule_v310/recurrent_gated_delta_rule_310_torch_adpt.h"
 #include "attention/k2q_csr/k2q_csr_torch_adpt.h"
 #include "attention/hisparse_resolve_residency/hisparse_resolve_residency_torch_adpt.h"
 #include "moe/dequant_situ_quant/dequant_situ_quant_torch_adpt.h"
 #include "moe/situ_mx_quant/situ_mx_quant_torch_adpt.h"
 #include "moe/grouped_matmul_situ_quant/grouped_matmul_situ_quant_torch_adpt.h"
+#include "moe/grouped_matmul_situ_quant_msd/grouped_matmul_situ_quant_msd_torch_adpt.h"
 #include <c10/core/Device.h>
 #include <c10/core/Scalar.h>
 #include <c10/util/Exception.h>
@@ -730,19 +729,6 @@ at::Tensor sgmv_expand(at::Tensor &x, at::Tensor &weight, at::Tensor &lora_indic
 }
 #endif
 
-at::Tensor npu_sign_bits_pack(const at::Tensor& input,
-                                   const int64_t size) {
-    int64_t ySize = (input.size(0) + 7) / 8;
-    int64_t outDim = 0;
-    if (size != 0) {
-        outDim = ySize / size;
-    }
-
-    at::Tensor out = torch::empty({size, outDim}, torch::TensorOptions().dtype(torch::kUInt8).device(input.device()));
-    EXEC_NPU_CMD(aclnnSignBitsPack, input, size, out);
-    return out;
-}
-
 std::tuple<at::Tensor, at::Tensor> npu_gemma_rms_norm(
     const at::Tensor& x,
     const at::Tensor& gamma,
@@ -924,41 +910,6 @@ void device_print(const at::Tensor& tensor)
     enqueue_device_print(std::move(payload), stream);
 }
 
-std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
-npu_copy_and_expand_eagle_inputs(
-    const at::Tensor &target_token_ids,
-    const at::Tensor &target_positions,
-    const at::Tensor &next_token_ids,
-    const at::Tensor &query_start_loc,
-    const at::Tensor &query_end_loc,
-    int64_t padding_token_id,
-    int64_t parallel_drafting_token_id,
-    int64_t num_padding_slots_per_request,
-    bool shift_input_ids,
-    int64_t total_draft_tokens)
-{
-    int64_t total_input_tokens = target_token_ids.size(0);
-    int64_t num_reqs = query_start_loc.size(0) - 1;
-
-    auto device = target_token_ids.device();
-    at::Tensor out_input_ids = at::zeros({total_draft_tokens}, at::dtype(at::kInt).device(device));
-    at::Tensor out_positions = at::zeros({total_draft_tokens}, at::dtype(at::kInt).device(device));
-    at::Tensor out_is_rejected_token_mask = at::zeros({total_draft_tokens}, at::dtype(at::kChar).device(device));
-    at::Tensor out_is_masked_token_mask = at::zeros({total_draft_tokens}, at::dtype(at::kChar).device(device));
-    at::Tensor out_new_token_indices = at::zeros({num_reqs * num_padding_slots_per_request}, at::dtype(at::kInt).device(device));
-    at::Tensor out_hidden_state_mapping = at::zeros({total_input_tokens}, at::dtype(at::kInt).device(device));
-
-    EXEC_NPU_CMD(aclnnCopyAndExpandEagleInputs,
-        target_token_ids, target_positions, next_token_ids, query_start_loc, query_end_loc,
-        padding_token_id, parallel_drafting_token_id, num_padding_slots_per_request,
-        shift_input_ids, total_input_tokens,
-        out_input_ids, out_positions, out_is_rejected_token_mask, out_is_masked_token_mask,
-        out_new_token_indices, out_hidden_state_mapping);
-
-    return {out_input_ids, out_positions, out_is_rejected_token_mask, out_is_masked_token_mask,
-            out_new_token_indices, out_hidden_state_mapping};
-}
-
 std::tuple<at::Tensor, at::Tensor, at::Tensor> moe_gating_top_k_hash(
     const at::Tensor& x,
     int64_t k,
@@ -990,14 +941,23 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> moe_gating_top_k_hash(
 
     TORCH_CHECK(group_select_mode == 0 || group_select_mode == 1,
                 "group_select_mode must be 0 or 1, but got ", group_select_mode);
-    TORCH_CHECK(renorm == 0,
-                "renorm can only be 0 currently, but got ", renorm);
+    TORCH_CHECK(renorm == 0 || (renorm == 1 && (norm_type == 0 || norm_type == 1)),
+                "renorm must be 0, or 1 for softmax/sigmoid, but got ", renorm);
     TORCH_CHECK(norm_type == 0 || norm_type == 1 || norm_type ==2,
                 "norm_type must be 0 (softmax) or 1 (sigmoid) or 2 (softplus), but got ", norm_type);
 
-    if (expert_replica_routing_table_opt.has_value() && expert_replica_routing_table_opt->defined()) {
+    const bool has_routing_table = expert_replica_routing_table_opt.has_value() &&
+                                   expert_replica_routing_table_opt->defined();
+    if ((norm_type == 0 || norm_type == 1) && (renorm == 1 || has_routing_table)) {
+        TORCH_CHECK((!input_ids_opt.has_value() || !input_ids_opt->defined()) &&
+                        (!tid2eid_opt.has_value() || !tid2eid_opt->defined()) &&
+                        (!bias_vl_opt.has_value() || !bias_vl_opt->defined()),
+                    "Softmax/sigmoid renorm=1 or fused mapping does not support hash/vision inputs");
+    }
+
+    if (has_routing_table) {
         const auto& table = *expert_replica_routing_table_opt;
-        TORCH_CHECK(group_count == 1 && norm_type == 2,
+        TORCH_CHECK(norm_type != 2 || group_count == 1,
                     "Fused EPLB mapping requires ungrouped sqrtsoftplus routing");
         TORCH_CHECK(table.dim() == 2 && table.size(0) > 0 && table.size(1) == x.size(1),
                     "EPLB table must have shape [period, logical_experts]");
@@ -1392,15 +1352,41 @@ std::tuple<at::Tensor, at::Tensor> npu_quant_lightning_indexer_v2_compat_npu(
     int64_t max_seqlen_q, c10::string_view layout_q, c10::string_view layout_k,
     int64_t mask_mode, int64_t cmp_ratio, int64_t return_value,
     bool enable_dcp, int64_t cp_world, int64_t cp_rank, int64_t cp_interleave,
-    const c10::optional<at::Tensor> &causal_seqlens_kv_global)
+    const c10::optional<at::Tensor> &causal_seqlens_kv_global, bool initialize_outputs)
 {
-    auto outputs = qli_v2::QuantLightningIndexerCandidate(
-        query, key, weights, query_dequant_scale, key_dequant_scale, topk, quant_mode,
-        c10::nullopt, cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k, cmp_residual_k,
-        block_table, output_idx_offset, metadata, max_seqlen_q, layout_q, layout_k,
-        mask_mode, cmp_ratio, 3, 2048, 8, enable_dcp, cp_world, cp_rank, cp_interleave,
-        causal_seqlens_kv_global, c10::nullopt, return_value);
-    return {std::get<0>(outputs), std::get<1>(outputs)};
+    TORCH_CHECK(query.numel() > 0, "Tensor query is empty.");
+    TORCH_CHECK(key.numel() > 0, "Tensor key is empty.");
+
+    std::string query_layout_str(layout_q);
+    std::string key_layout_str(layout_k);
+    auto [sparse_indices_out, sparse_values_out] = qli_v2::ConstructQuantLightningIndexerOutputTensor(
+        query, key, topk, query_layout_str, key_layout_str, return_value);
+
+    // When initialization is skipped, the consumer masks padding and rows with no local history.
+    if (enable_dcp && initialize_outputs) {
+        sparse_indices_out.fill_(-1);
+        sparse_values_out.fill_(-std::numeric_limits<float>::infinity());
+    }
+
+    constexpr int64_t candidate_mode = 3;
+    constexpr int64_t candidate_topk_blocks = 2048;
+    constexpr int64_t candidate_block_size = 8;
+    const c10::optional<at::Tensor> no_candidate_input = c10::nullopt;
+    at::Tensor candidate_topk_index_out = at::empty({0}, query.options().dtype(at::kInt));
+    at::Tensor candidate_block_length_out = at::empty({0}, query.options().dtype(at::kInt));
+    char *query_layout_ptr = query_layout_str.data();
+    char *key_layout_ptr = key_layout_str.data();
+    int64_t key_stride0 = key.stride(0);
+    int64_t key_scale_stride0 = key_dequant_scale.stride(0);
+
+    EXEC_NPU_CMD(aclnnVllmAscendQuantLightningIndexerV2, query, key, weights, query_dequant_scale, key_dequant_scale,
+        cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k, cmp_residual_k, block_table, output_idx_offset,
+        metadata, no_candidate_input, no_candidate_input, causal_seqlens_kv_global, topk, quant_mode,
+        max_seqlen_q, query_layout_ptr, key_layout_ptr, mask_mode, cmp_ratio, return_value, candidate_mode,
+        candidate_topk_blocks, candidate_block_size, key_stride0, key_scale_stride0, enable_dcp, cp_world, cp_rank,
+        cp_interleave, sparse_indices_out, sparse_values_out, candidate_topk_index_out, candidate_block_length_out);
+
+    return {sparse_indices_out, sparse_values_out};
 }
 
 std::tuple<at::Tensor, at::Tensor> construct_output_tensor(const at::Tensor &q, std::string layout,
@@ -2337,16 +2323,6 @@ bool is_minimax_sparse_attention_split_kv_available()
     return is_available;
 }
 
-std::vector<int64_t> get_npu_storage_shape(const at::Tensor& tensor)
-{
-    TORCH_CHECK(
-        tensor.is_privateuseone(),
-        "get_npu_storage_shape only supports NPU tensors, but got device ",
-        tensor.device());
-    const auto& desc = NPUBridge::GetNpuStorageImplDesc(tensor);
-    return std::vector<int64_t>(desc.storage_sizes_.begin(), desc.storage_sizes_.end());
-}
-
 #ifdef VLLM_ASCEND_ENABLE_SPARSE_KV_OFFLOAD
 #if defined(__GNUC__) || defined(__clang__)
   #define HOT_FUNCTION __attribute__((hot))
@@ -2928,15 +2904,7 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     );
     ops.impl("chunk_fwd_o_vllm", torch::kPrivateUse1, &vllm_ascend::chunk_fwd_o_vllm);
 
-    ops.def(
-        "kda_gate_cumsum_vllm(Tensor g, int chunk_size, *, Tensor? A_log=None, Tensor? dt_bias=None, int[]? cu_seqlens=None, bool? use_gate_in_kernel=False, bool? safe_gate=False, float? lower_bound=-5.0, str layout=\"BSND\") -> Tensor"
-    );
-    ops.impl("kda_gate_cumsum_vllm", torch::kPrivateUse1, &vllm_ascend::kda_gate_cumsum_vllm);
 
-    ops.def(
-        "kda_layout_swap12(Tensor x, *, Tensor? dependency=None) -> Tensor"
-    );
-    ops.impl("kda_layout_swap12", torch::kPrivateUse1, &vllm_ascend::kda_layout_swap12);
 }
 #else
 // Pybind on other platform
@@ -3027,6 +2995,35 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "int[]? tuning_config, float beta, float linear_beta) -> (Tensor output, Tensor output_scale)");
     ops.impl("grouped_matmul_situ_quant_weight_nz.list", torch::kPrivateUse1,
              &ascend_kernel::gmm_situ_quant_v2_nz_list);
+
+    ops.def(
+        "gmm1_situ_quant(Tensor x, Tensor weight, Tensor weight_scale, Tensor? weight_assist_matrix, "
+        "Tensor? bias, Tensor x_scale, Tensor? smooth_scale, Tensor group_list, int dequant_mode, "
+        "int dequant_dtype, int quant_mode, int group_list_type, int[]? tuning_config, float beta, "
+        "float linear_beta) -> (Tensor output, Tensor output_scale)");
+    ops.impl("gmm1_situ_quant", torch::kPrivateUse1,
+             &ascend_kernel::gmm1_situ::gmm_situ_quant_v2_nd);
+    ops.def(
+        "gmm1_situ_quant.list(Tensor x, Tensor[] weight, Tensor[] weight_scale, "
+        "Tensor[]? weight_assist_matrix, Tensor? bias, Tensor x_scale, Tensor? smooth_scale, "
+        "Tensor group_list, int dequant_mode, int dequant_dtype, int quant_mode, int group_list_type, "
+        "int[]? tuning_config, float beta, float linear_beta) -> (Tensor output, Tensor output_scale)");
+    ops.impl("gmm1_situ_quant.list", torch::kPrivateUse1,
+             &ascend_kernel::gmm1_situ::gmm_situ_quant_v2_nd_list);
+    ops.def(
+        "gmm1_situ_quant_weight_nz(Tensor x, Tensor weight, Tensor weight_scale, "
+        "Tensor? weight_assist_matrix, Tensor? bias, Tensor x_scale, Tensor? smooth_scale, "
+        "Tensor group_list, int dequant_mode, int dequant_dtype, int quant_mode, int group_list_type, "
+        "int[]? tuning_config, float beta, float linear_beta) -> (Tensor output, Tensor output_scale)");
+    ops.impl("gmm1_situ_quant_weight_nz", torch::kPrivateUse1,
+             &ascend_kernel::gmm1_situ::gmm_situ_quant_v2_nz);
+    ops.def(
+        "gmm1_situ_quant_weight_nz.list(Tensor x, Tensor[] weight, Tensor[] weight_scale, "
+        "Tensor[]? weight_assist_matrix, Tensor? bias, Tensor x_scale, Tensor? smooth_scale, "
+        "Tensor group_list, int dequant_mode, int dequant_dtype, int quant_mode, int group_list_type, "
+        "int[]? tuning_config, float beta, float linear_beta) -> (Tensor output, Tensor output_scale)");
+    ops.impl("gmm1_situ_quant_weight_nz.list", torch::kPrivateUse1,
+             &ascend_kernel::gmm1_situ::gmm_situ_quant_v2_nz_list);
 
 #ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
     // Direct kernel custom ops
@@ -3131,9 +3128,6 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.impl("device_print_tensor", c10::DispatchKey::CompositeExplicitAutograd,
              static_cast<void (*)(const at::Tensor&)>(&vllm_ascend::device_print));
 
-    ops.def("get_npu_storage_shape(Tensor tensor) -> int[]");
-    ops.impl("get_npu_storage_shape", c10::DispatchKey::CompositeExplicitAutograd,
-             &vllm_ascend::get_npu_storage_shape);
 
     ops.def(
         "grouped_matmul_swiglu_quant(Tensor x, Tensor weight, Tensor weight_scale, Tensor x_scale,"
@@ -3359,8 +3353,6 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.impl("qsa_union_inputs", torch::kPrivateUse1,
              &vllm_ascend::npu_qsa_union_inputs);
 
-    ops.def("npu_sign_bits_pack(Tensor input, int size) -> Tensor");
-    ops.impl("npu_sign_bits_pack", torch::kPrivateUse1, &vllm_ascend::npu_sign_bits_pack);
 
     ops.def(
         "transpose_kv_cache_by_block(Tensor[] kCache, Tensor[] vCache, Tensor blockIDs, int blockSize, int headNum, int headDim, int splitNum, int layerNum) -> ()"
@@ -3375,15 +3367,6 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.impl("npu_scatter_pa_kv_cache", torch::kPrivateUse1,
              &vllm_ascend::npu_scatter_pa_kv_cache);
 
-    ops.def(
-        "npu_copy_and_expand_eagle_inputs(Tensor target_token_ids, Tensor target_positions, "
-        "Tensor next_token_ids, Tensor query_start_loc, Tensor query_end_loc, "
-        "int padding_token_id, int parallel_drafting_token_id, int num_padding_slots_per_request, "
-        "bool shift_input_ids, int total_draft_tokens) -> "
-        "(Tensor out_input_ids, Tensor out_positions, Tensor out_is_rejected_token_mask, "
-        "Tensor out_is_masked_token_mask, Tensor out_new_token_indices, Tensor out_hidden_state_mapping)"
-    );
-    ops.impl("npu_copy_and_expand_eagle_inputs", torch::kPrivateUse1, &vllm_ascend::npu_copy_and_expand_eagle_inputs);
     ops.def(
         "moe_gating_top_k_hash("
         "Tensor x, "
@@ -3457,7 +3440,7 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
             "str layout_q=\"TND\", str layout_k=\"PA_BBND\", "
             "int mask_mode=3, int cmp_ratio=4, int return_value=0, "
             "bool enable_dcp=False, int cp_world=1, int cp_rank=0, int cp_kv_cache_interleave_size=1, "
-            "Tensor? causal_seqlens_kv_global=None"
+            "Tensor? causal_seqlens_kv_global=None, bool initialize_outputs=True"
         ") -> (Tensor sparse_indices, Tensor sparse_values)"
         );
     ops.impl("npu_quant_lightning_indexer_v2", torch::kPrivateUse1,
@@ -3698,15 +3681,7 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     );
     ops.impl("chunk_fwd_o_vllm", torch::kPrivateUse1, &vllm_ascend::chunk_fwd_o_vllm);
 
-    ops.def(
-        "kda_gate_cumsum_vllm(Tensor g, int chunk_size, *, Tensor? A_log=None, Tensor? dt_bias=None, int[]? cu_seqlens=None, bool? use_gate_in_kernel=False, bool? safe_gate=False, float? lower_bound=-5.0, str layout=\"BSND\") -> Tensor"
-    );
-    ops.impl("kda_gate_cumsum_vllm", torch::kPrivateUse1, &vllm_ascend::kda_gate_cumsum_vllm);
 
-    ops.def(
-        "kda_layout_swap12(Tensor x, *, Tensor? dependency=None) -> Tensor"
-    );
-    ops.impl("kda_layout_swap12", torch::kPrivateUse1, &vllm_ascend::kda_layout_swap12);
 
     ops.def(
         "npu_fused_lightning_indexer_manage("

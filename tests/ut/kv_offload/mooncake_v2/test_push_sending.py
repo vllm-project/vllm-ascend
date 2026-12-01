@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import msgspec
+import numpy as np
 import pytest
 import torch
 from zmq.constants import SocketOption, SocketType
@@ -30,6 +31,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeTransferMetadata,
     MooncakeTransferMetadataGroups,
 )
+from vllm_ascend.models.deepseek_v4 import cache_reuse
 
 
 class Event:
@@ -43,14 +45,14 @@ class Event:
         assert self.recorded
 
 
-def descriptor():
+def descriptor(layer_name="model.layers.0.attn"):
     return MooncakeTransferMetadata(
         engine_id="p",
         te_rpc_port=1,
         block_size=4,
         cp_kv_cache_interleave_size=4,
         num_blocks=100,
-        layer_names=["model.layers.0.attn"],
+        layer_names=[layer_name],
         layer_block_sizes=[4],
         group_indices=[0],
         kv_caches_base_addr=[[1000]],
@@ -63,7 +65,7 @@ def descriptor():
     )
 
 
-def remote_metadata(pcp_size=1, tp_size=1, heads=2):
+def remote_metadata(pcp_size=1, tp_size=1, heads=2, *, layer_name="model.layers.0.attn"):
     return MooncakeTransferMetadataGroups(
         engine_id="d",
         scheduler_host="127.0.0.1",
@@ -78,7 +80,7 @@ def remote_metadata(pcp_size=1, tp_size=1, heads=2):
                 block_size=4,
                 cp_kv_cache_interleave_size=4,
                 num_blocks=100,
-                layer_names=["model.layers.0.attn"],
+                layer_names=[layer_name],
                 layer_block_sizes=[4],
                 group_indices=[0],
                 block_strides=[[heads * 16]],
@@ -170,9 +172,11 @@ def worker(monkeypatch, request):
         self.vllm_config.kv_transfer_config = self.kv_transfer_config
         self.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
         self.kvpp_layer_owners = {}
-        self.transfer_metadata = descriptor()
         layout = getattr(request, "param", None)
-        if layout is not None:
+        self.transfer_metadata = (
+            descriptor("model.layers.0.self_attn.swa_cache") if layout == "swa_only" else descriptor()
+        )
+        if layout is not None and layout != "swa_only":
             names = ["model.layers.0.attn", "model.layers.0.indexer", "model.layers.1.attn"]
             if layout == "longcat":
                 config.model_config.hf_text_config.model_type = "longcat_flash"
@@ -209,7 +213,12 @@ def worker(monkeypatch, request):
         SimpleNamespace(parallel_config=SimpleNamespace(decode_context_parallel_size=1)), "p", None
     )
     obj.register_kv_caches({})
-    monkeypatch.setattr(obj, "_get_remote_metadata", lambda message: remote_metadata())
+    if getattr(request, "param", None) == "swa_only":
+        monkeypatch.setattr(
+            obj, "_get_remote_metadata", lambda _: remote_metadata(layer_name=obj.transfer_metadata.layer_names[0])
+        )
+    else:
+        monkeypatch.setattr(obj, "_get_remote_metadata", lambda _: remote_metadata())
     monkeypatch.setattr(obj, "_send_done", Mock(return_value=True))
     yield obj
     obj.shutdown()
@@ -260,6 +269,34 @@ def test_proxy_destinations_and_two_chunks(worker, monkeypatch, dcp):
     worker.start_load_kv(terminal)
     results = worker.get_transfer_results()
     assert results.finished_sending == {"p-request"}
+
+
+@pytest.mark.parametrize("worker", ["swa_only"], indirect=True)
+@pytest.mark.parametrize("shared", [False, True], ids=["resident", "rotating"])
+def test_save_uses_registered_cache_name_only_for_rotating_layers(worker, monkeypatch, shared):
+    owner = worker.transfer_metadata.layer_names[0]
+    layer_name = "model.layers.0.self_attn.attn"
+    layout = SimpleNamespace(reused_cache_names={owner if shared else "model.layers.1.self_attn.swa_cache"})
+    monkeypatch.setattr(cache_reuse, "is_v1_kv_transfer_group", lambda: True)
+    monkeypatch.setattr(cache_reuse, "get_kv_transfer_group", SimpleNamespace)
+    monkeypatch.setattr(cache_reuse, "get_layerwise_reuse_layout", lambda _: layout)
+    if shared:
+        worker._shared_layer_indices[owner] = 0
+    worker.start_load_kv(source_meta())
+
+    save_layer_name = cache_reuse.get_swa_save_layer_name(layer_name, owner)
+    assert save_layer_name == (owner if shared else layer_name)
+    worker.save_kv_layer(save_layer_name)
+    if shared:
+        worker.wait_for_layer_reuse(0)
+        worker.engine.batch_transfer_sync_write.assert_called_once()
+        ((batch, _),) = worker._pending_sends
+        assert batch.layer_name == owner and batch.requests[0].end_token == 4
+    else:
+        worker.engine.batch_transfer_sync_write.assert_not_called()
+    worker.wait_for_save()
+    worker.engine.batch_transfer_sync_write.assert_called_once()
+    assert worker.engine.batch_transfer_sync_write.call_args.args[1:] == ([1032], [10320], [32])
 
 
 def test_shared_layer_hook_does_not_schedule_a_transfer(worker, monkeypatch):
@@ -642,7 +679,9 @@ def test_kvpp_push_writes_every_decode_replica_and_deduplicates_mtp(monkeypatch)
         d.register_kv_caches(caches)
         d_metadata[tp] = d.transfer_metadata
     thread = MooncakeMetadataThread("127.0.0.1", 9000, "d", d_metadata, 2, 1, 1, 1, False, threading.Event())
-    remote = msgspec.msgpack.decode(thread.encoded_metadata, type=MooncakeTransferMetadataGroups)
+    remote: MooncakeTransferMetadataGroups = msgspec.msgpack.decode(
+        thread.encoded_metadata, type=MooncakeTransferMetadataGroups
+    )
 
     target = destination_message()
     target.update(block_ids=[[2]], num_external_tokens=2)
@@ -1203,3 +1242,240 @@ def test_busy_engine_does_not_block_another_engine(worker, monkeypatch):
         release.set()
     worker.wait_for_save()
     assert worker._send_done.call_count == 2
+
+
+@pytest.mark.parametrize("mode", ["heads", "whole", "empty", "mismatch"])
+def test_layer_transfer_vector_addresses(mode):
+    worker = push_worker.MooncakePushConnectorWorker.__new__(push_worker.MooncakePushConnectorWorker)
+    name = "model.layers.0.attn"
+    worker._layer_indices = {name: 0}
+    worker.layer_name_to_spec_index = {name: 0}
+    spec_type = push_worker.MLAAttentionSpec if mode == "whole" else push_worker.FullAttentionSpec
+    worker.kv_cache_specs = [Mock(spec=spec_type, is_circular=False)]
+    worker.transfer_metadata = replace(
+        descriptor(),
+        kv_caches_base_addr=[[2**63 + 1000, 2**63 + 2000]],
+        block_strides=[[128, 256]],
+        block_lens=[[64, 128]],
+        block_shapes=[[(4, 4, 2), (4, 4, 4)]],
+        block_size_scales=[[1, 1]],
+    )
+    remote = remote_metadata()
+    pp = remote.metadata_by_pp_rank[0]
+    pp.block_strides[:] = [[96, 192]]
+    pp.block_lens[:] = [[32, 64]] if mode != "whole" else [[64, 128]]
+    pp.block_shapes[:] = [[(2, 4, 2), (2, 4, 4)]]
+    pp.metadata_by_pcp_rank[0].metadata_by_tp_rank[0].kv_caches_base_addr[:] = [[2**63 + 3000, 2**63 + 4000]]
+    offsets = (0, 0, 1) if mode == "whole" else (1, 1, 1)
+    worker._get_transfer_partition = Mock(return_value=offsets)
+    event = Mock()
+    write = Mock(side_effect=lambda *args: event.synchronize.assert_called_once_with() or 0)
+    worker.engine = SimpleNamespace(batch_transfer_sync_write=write)
+    requests: tuple[push_worker.LayerTransferRequest, ...] = (
+        push_worker.LayerTransferRequest("a", (3, 1), (7, 4), 0, 8),
+        push_worker.LayerTransferRequest("b", (8,), (2,), 0, 4),
+    )
+    if mode == "empty":
+        requests = ()
+    elif mode == "mismatch":
+        # Equal total counts must not hide mismatched per-request pairs.
+        requests = (replace(requests[0], remote_block_ids=(7,)), replace(requests[1], remote_block_ids=(4, 2)))
+    batch = push_worker.LayerTransferBatch(name, (0, 0, 0), remote, requests, event)
+    error = worker._execute_layer_transfer(batch)
+    if mode == "mismatch":
+        assert error is not None
+        event.synchronize.assert_not_called()
+        write.assert_not_called()
+        return
+    assert error is None
+    event.synchronize.assert_called_once_with()
+    if mode == "empty":
+        write.assert_not_called()
+        return
+    src, dst, lengths = [], [], []
+    for cache, size in enumerate((64, 128) if mode == "whole" else (16, 32)):
+        for req in requests:
+            for local_block, remote_block in zip(req.local_block_ids, req.remote_block_ids, strict=True):
+                src.append(2**63 + 1000 * (cache + 1) + local_block * (128, 256)[cache] + offsets[0] * size)
+                dst.append(2**63 + 1000 * (cache + 3) + remote_block * (96, 192)[cache] + offsets[1] * size)
+                lengths.append(size)
+    write.assert_called_once_with("127.0.0.1:2", src, dst, lengths)
+    assert all(type(value) is int for values in write.call_args.args[1:] for value in values)
+
+
+def test_qsa_compressed_push_request_accepts_prefill_only_pcp(
+    qsa_compressed_block_scales: tuple[int, int, int],
+) -> None:
+    manager_block_size, prefill_scale, decode_scale = qsa_compressed_block_scales
+    layer_name = "model.layers.0.self_attn.indexer.compressed_key_cache"
+    worker = push_worker.MooncakePushConnectorWorker.__new__(push_worker.MooncakePushConnectorWorker)
+    worker.pcp_size = 2
+    worker.dcp_size = 1
+    worker.dcp_rank = 0
+    worker._layer_indices = {layer_name: 0}
+    worker.layer_name_to_spec_index = {layer_name: 0}
+    worker.kv_cache_specs = [
+        Mock(spec=push_worker.FullAttentionSpec, sliding_window=None, is_circular=False, dcp_sharded=False)
+    ]
+    worker.transfer_metadata = replace(
+        descriptor(layer_name),
+        block_size=manager_block_size,
+        layer_block_sizes=[manager_block_size],
+        block_size_scales=[[prefill_scale]],
+        dcp_sharded=[False],
+    )
+    remote = remote_metadata(pcp_size=1, tp_size=1, heads=1, layer_name=layer_name)
+    pp = remote.metadata_by_pp_rank[0]
+    pp = replace(
+        pp,
+        block_size=manager_block_size,
+        layer_block_sizes=[manager_block_size],
+        block_size_scales=[[decode_scale]],
+        dcp_sharded=[False],
+    )
+    remote = replace(remote, metadata_by_pp_rank={0: pp})
+
+    event = Event()
+    message = destination_message()
+    message.update(block_ids=[[5, 6]], num_computed_tokens=512, num_external_tokens=1536)
+    meta = source_meta(scheduled=2048, prompt=2048, target=message)
+    state = push_worker.SendReqInfo(
+        local_request_id="p-request",
+        metadata=meta.push_send_requests["p-request"],
+        available_layers={layer_name: (2048, event)},
+    )
+    destination = push_worker.RemoteReqInfo(
+        transfer_params=message,
+        metadata_future=SimpleNamespace(result=lambda: remote),
+    )
+
+    built = worker._build_layer_transfer_request("d-request", state, destination, layer_name)
+    assert built is not None
+    req, returned_event = built
+    assert returned_event is event
+    assert req.local_block_ids == (3, 4, 5)
+    assert req.remote_block_ids == (11, 12, 13)
+    assert req.start_token == 512
+    assert req.end_token == 2048
+
+
+@pytest.mark.parametrize("array_api", ["available", "missing", "not_callable"])
+@pytest.mark.parametrize("base_addr", [0x1000, 0xFF00000000200000])
+def test_write_arrays_api_and_legacy_fallback(worker, monkeypatch, array_api, base_addr):
+    calls = []
+
+    def record(api, session, src, dst, lengths):
+        calls.append((api, session, src, dst, lengths))
+        for col in (src, dst, lengths):
+            if array_api == "available":
+                assert (
+                    isinstance(col, np.ndarray) and col.dtype == np.uint64 and col.ndim == 1 and col.flags.c_contiguous
+                )
+            else:
+                assert isinstance(col, list) and all(type(v) is int for v in col)
+        return 0
+
+    worker.engine = SimpleNamespace(batch_transfer_sync_write=lambda *args: record("list", *args))
+    if array_api == "available":
+        worker.engine.batch_transfer_sync_write_arrays = lambda *args: record("arrays", *args)
+    elif array_api == "not_callable":
+        worker.engine.batch_transfer_sync_write_arrays = "not-callable"
+
+    local = worker.transfer_metadata
+    local.kv_caches_base_addr[:] = [[base_addr, base_addr + 0x10000]]
+    local.block_strides[:], local.block_lens[:], local.block_shapes[:] = [[64, 64]], [[32, 32]], [[(2, 4, 2)] * 2]
+    remote = remote_metadata(tp_size=1, heads=2)
+    pp = remote.metadata_by_pp_rank[0]
+    pp.block_strides[:], pp.block_lens[:], pp.block_shapes[:] = [[64, 64]], [[32, 32]], [[(2, 4, 2)] * 2]
+    pp.metadata_by_pcp_rank[0].metadata_by_tp_rank[0].kv_caches_base_addr[:] = [
+        [base_addr + 0x20000, base_addr + 0x30000]
+    ]
+    monkeypatch.setattr(worker, "_get_remote_metadata", lambda _: remote)
+
+    meta = source_meta(0, 8)
+    second = dict(destination_message(), request_id="d-request-2", block_ids=[[12, 13]])
+    meta.add_new_push_send_req("p-request-2", ([3, 4],), 8, 0, 8, target_params(second))
+    worker.start_load_kv(meta)
+    worker.wait_for_save()
+    drive(worker, lambda: worker._send_done.call_count == 2)
+
+    assert len(calls) == 1
+    api, session, got_src, got_dst, got_lengths = calls[0]
+    assert (api, session) == ("arrays" if array_api == "available" else "list", "127.0.0.1:2")
+    np.testing.assert_array_equal(
+        got_src,
+        [base_addr + b * 64 for b in (1, 2, 3, 4)] + [base_addr + 0x10000 + b * 64 for b in (1, 2, 3, 4)],
+    )
+    np.testing.assert_array_equal(
+        got_dst,
+        [base_addr + 0x20000 + b * 64 for b in (10, 11, 12, 13)]
+        + [base_addr + 0x30000 + b * 64 for b in (10, 11, 12, 13)],
+    )
+    np.testing.assert_array_equal(got_lengths, [32] * 8)
+    assert worker._send_done.call_count == 2
+    assert all(call.args[1] is None for call in worker._send_done.call_args_list)
+
+
+def test_build_attention_transfer_arrays_rejects_slice_length_mismatch(worker):
+    remote = remote_metadata()
+    pp = remote.metadata_by_pp_rank[0]
+    tp_worker = pp.metadata_by_pcp_rank[0].metadata_by_tp_rank[0]
+    pp.block_lens[0][0] = 64
+    bad_len = push_worker.LayerTransferBatch(
+        "model.layers.0.attn",
+        (0, 0, 0),
+        remote,
+        (push_worker.LayerTransferRequest("d-2", (1,), (10,), 0, 4),),
+        Event(),
+    )
+    with pytest.raises(ValueError, match="P/D cache slice lengths differ"):
+        worker._build_attention_transfer_arrays(bad_len, 0, 0, pp, tp_worker, worker.kv_cache_specs[0])
+
+
+def test_mamba_layer_transfer_uses_write_arrays(worker, monkeypatch):
+    backends = SimpleNamespace(MAMBA1="mamba1", MAMBA2="mamba2", GDN_ATTN="gdn")
+    monkeypatch.setattr(base_worker, "MambaAttentionBackendEnum", backends, raising=False)
+    monkeypatch.setattr(
+        base_worker, "torch", SimpleNamespace(tensor=lambda *args, **kwargs: SimpleNamespace(element_size=lambda: 1))
+    )
+    spec = Mock(spec=push_worker.MambaSpec)
+    spec.tp_replicated = False
+    spec.mamba_type = backends.GDN_ATTN
+    spec.dtypes = ("byte", "byte")
+    worker.kv_cache_specs = [spec]
+    local = worker.transfer_metadata
+    local.kv_caches_base_addr[:] = [[0xFF00000000001000, 0xFF00000000002000]]
+    local.block_strides[:], local.block_lens[:] = [[12, 4]], [[12, 4]]
+    local.block_shapes[:], local.block_size_scales[:] = [[(2, 6), (1, 2, 2)]], [[1, 1]]
+    remote = remote_metadata()
+    pp = remote.metadata_by_pp_rank[0]
+    pp.block_strides[:], pp.block_lens[:] = [[12, 4]], [[12, 4]]
+    pp.block_shapes[:], pp.block_size_scales[:] = [[(2, 6), (1, 2, 2)]], [[1, 1]]
+    pp.metadata_by_pcp_rank[0].metadata_by_tp_rank[0].kv_caches_base_addr[:] = [
+        [0xFF00000000010000, 0xFF00000000020000]
+    ]
+    write_list = Mock(return_value=0)
+    write_arrays = Mock(return_value=0)
+    worker.engine = SimpleNamespace(
+        batch_transfer_sync_write=write_list,
+        batch_transfer_sync_write_arrays=write_arrays,
+    )
+    event = Event()
+    event.record()
+    batch = push_worker.LayerTransferBatch(
+        "model.layers.0.attn",
+        (0, 0, 0),
+        remote,
+        (push_worker.LayerTransferRequest("d-mamba", (2,), (3,), 0, 4),),
+        event,
+    )
+    assert worker._execute_layer_transfer(batch) is None
+    write_list.assert_not_called()
+    write_arrays.assert_called_once()
+    session, src, dst, lengths = write_arrays.call_args.args
+    assert session == "127.0.0.1:2"
+    for col in (src, dst, lengths):
+        assert isinstance(col, np.ndarray) and col.dtype == np.uint64 and col.ndim == 1 and col.flags.c_contiguous
+    np.testing.assert_array_equal(src, [0xFF00000000001000 + 24, 0xFF00000000002000 + 8])
+    np.testing.assert_array_equal(dst, [0xFF00000000010000 + 36, 0xFF00000000020000 + 12])
+    np.testing.assert_array_equal(lengths, [12, 4])

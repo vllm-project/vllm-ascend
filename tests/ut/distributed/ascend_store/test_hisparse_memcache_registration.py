@@ -52,6 +52,8 @@ def _checkpoint(model, revision=None, *, model_weights=""):
 def _key_config(target, draft=None):
     return SimpleNamespace(
         model_config=target,
+        cache_config=SimpleNamespace(block_size=128),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, tensor_parallel_size=1),
         speculative_config=SimpleNamespace(draft_model_config=draft, draft_load_config=None)
         if draft is not None
         else None,
@@ -282,6 +284,7 @@ def test_hisparse_groups_register_with_independent_host_blocks(
     )
     hf_text_config = SimpleNamespace(index_topk=128)
     config = SimpleNamespace(
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, tensor_parallel_size=1),
         attention_config=SimpleNamespace(
             hisparse_config=SimpleNamespace(device_buffer_size=256, eager_host_mirror=True),
         ),
@@ -542,30 +545,39 @@ def test_memcache_splits_host_and_device_batches_without_reordering(memcache_bac
     assert "Invalid HiSparse MemCache PUT metadata" in caplog.text
 
 
-def test_memcache_bounds_each_hisparse_host_get_lease(memcache_backend) -> None:
+@pytest.mark.parametrize(
+    ("memory_location", "direction"),
+    [(MemoryLocation.HOST, MmcDirect.COPY_G2H), (MemoryLocation.DEVICE, MmcDirect.COPY_G2L)],
+)
+def test_memcache_bounds_each_hisparse_get_lease(memcache_backend, memory_location, direction) -> None:
     backend = memcache_backend
-    backend.store.batch_get_into_layers.side_effect = [[0], [-3106], [0]]
-    key_size = 130 * 1024 * 1024
+    backend.store.batch_get_into_layers.side_effect = [[0, 0], [-3106], [0]]
+    mib = 1024 * 1024
+    keys = ["one", "two", "three", "four"]
+    addresses = [[1, 2], [3], [4], [5]]
+    sizes = [[127 * mib, mib], [128 * mib], [130 * mib], [130 * mib]]
 
     assert get_bulk_by_memory_location(
-        backend, ["one", "two", "three"], [[1], [2], [3]], [[key_size]] * 3, memory_locations=[MemoryLocation.HOST] * 3
+        backend, keys, addresses, sizes, memory_locations=[memory_location] * len(keys)
     ) == [
+        0,
         0,
         -3106,
         0,
     ]
     assert backend.store.batch_get_into_layers.call_args_list == [
-        call([key], [[index]], [[key_size]], MmcDirect.COPY_G2H.value)
-        for index, key in enumerate(("one", "two", "three"), 1)
+        call(keys[:2], addresses[:2], sizes[:2], direction.value),
+        call(keys[2:3], addresses[2:3], sizes[2:3], direction.value),
+        call(keys[3:], addresses[3:], sizes[3:], direction.value),
     ]
 
 
-def test_memcache_oversized_hisparse_get_only_splits_the_host_batch(memcache_backend) -> None:
+def test_memcache_hisparse_get_sends_an_oversized_key_alone(memcache_backend) -> None:
     backend = memcache_backend
     mib = 1024 * 1024
     device_size = 130 * mib
     host_size = 257 * mib
-    backend.store.batch_get_into_layers.side_effect = [[0, 0], [0], [0], [0]]
+    backend.store.batch_get_into_layers.return_value = [0]
 
     results = get_bulk_by_memory_location(
         backend,
@@ -582,7 +594,8 @@ def test_memcache_oversized_hisparse_get_only_splits_the_host_batch(memcache_bac
     )
     assert results == [0] * 5
     assert backend.store.batch_get_into_layers.call_args_list == [
-        call(["device1", "device2"], [[1], [5]], [[device_size], [device_size]], MmcDirect.COPY_G2L.value),
+        call(["device1"], [[1]], [[device_size]], MmcDirect.COPY_G2L.value),
+        call(["device2"], [[5]], [[device_size]], MmcDirect.COPY_G2L.value),
         call(["host1"], [[2]], [[mib]], MmcDirect.COPY_G2H.value),
         call(["host-large"], [[3, 4]], [[host_size - mib, mib]], MmcDirect.COPY_G2H.value),
         call(["host2"], [[6]], [[mib]], MmcDirect.COPY_G2H.value),
@@ -878,3 +891,39 @@ def test_memcache_hisparse_rollback_keeps_earlier_registration_and_allows_retry(
         call(200, 20),
         call(100, 11),
     ]
+
+
+def test_pcp_pool_keys_preserve_legacy_and_distinguish_topologies():
+    config = _key_config(_checkpoint("org/glm", "r1"))
+    cache = KVCacheConfig(2, [], [], hisparse_host_num_blocks=3)
+    parallel = config.parallel_config
+    parallel.tensor_parallel_size = 4
+
+    def key(sharding=()):
+        return build_pool_key_namespace(config, cache, 1, 128, group_sharding=sharding)
+
+    # Frozen from the legacy namespace, before PCP added topology fields.
+    legacy = key()
+    assert legacy == "hisparse-ascendstore-v1:a0f2221f77f31e551d92afee"
+
+    parallel.prefill_context_parallel_size = 2
+    groups = ((0, 1), (1, 2))
+    original = key(groups)
+    assert original == "hisparse-ascendstore-v1:2d5e5c1271c51b04417fc585"
+    assert key(groups[::-1]) == original
+    assert key((groups[0], (1, 1))) != original
+    parallel.prefill_context_parallel_size = 4
+    assert key(groups) != original
+
+
+def test_pcp_sharding_uses_cacheable_groups():
+    worker = KVPoolWorker.__new__(KVPoolWorker)
+    worker.pcp_size, worker.tp_size = 2, 4
+    roles = (KVCacheGroupRole.HISPARSE_SOURCE, KVCacheGroupRole.HISPARSE_INDEXER, KVCacheGroupRole.DEFAULT)
+    worker.kv_cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(role=role) for role in roles])
+    worker.cacheable_group_ids = [1, 0]
+    with patch.object(worker, "get_group_tp_size", side_effect={0: 1, 1: 2}.__getitem__):
+        assert set(worker._hisparse_pcp_group_sharding()) == {(0, 1), (1, 2)}
+    worker.cacheable_group_ids = [2]
+    with pytest.raises(ValueError, match="Invalid HiSparse PCP group 2"):
+        worker._hisparse_pcp_group_sharding()
