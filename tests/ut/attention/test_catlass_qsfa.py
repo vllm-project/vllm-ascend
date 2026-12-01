@@ -152,6 +152,20 @@ def test_catlass_accepts_fully_padded_graph_batch():
     assert get_catlass_qsfa_query_offsets(metadata, 1024) == (0, 0, 0)
 
 
+@pytest.mark.parametrize("actual", [6, 12])
+def test_catlass_trims_dummy_request_slots(actual):
+    metadata = replace(
+        _metadata(),
+        num_reqs=3,
+        num_input_tokens=18,
+        num_actual_tokens=actual,
+        query_start_loc_cpu=torch.tensor([0, 6, 12, 18]),
+        seq_lens_cpu_upper_bound=torch.tensor([128] * (actual // 6) + [0] * (3 - actual // 6)),
+    )
+    assert get_catlass_qsfa_query_offsets(metadata, 1024) == tuple(range(0, actual + 1, 6))
+    assert get_catlass_qsfa_query_offsets(replace(metadata, num_actual_tokens=actual - 1), 1024) is None
+
+
 def test_catlass_page_capacity_boundaries():
     assert get_catlass_qsfa_query_offsets(_metadata(6, 135000), 1055) == (0, 6, 12)
     assert get_catlass_qsfa_query_offsets(_metadata(6, 163840), 1281) == (0, 6, 12)
@@ -219,6 +233,19 @@ def test_padded_dispatch_keeps_physical_shape_and_live_offsets(dispatch, offsets
     assert AscendSFAImpl._execute_sparse_flash_attention_process(**args) is output
     assert kernel.call_args.args[0].shape[0] == 3
     assert kernel.call_args.kwargs["query_offsets_cpu"] == offsets
+    fallback.assert_not_called()
+
+
+def test_dummy_request_dispatch_slices_existing_device_metadata(dispatch):
+    args, kernel, fallback, output = dispatch
+    args["attn_metadata"].catlass_qsfa_query_offsets = (0, 1)
+    assert AscendSFAImpl._execute_sparse_flash_attention_process(**args) is output
+    kwargs = kernel.call_args.kwargs
+    assert kernel.call_args.args[0].shape[0] == 3
+    assert kwargs["ori_block_table"].shape[0] == 1
+    assert kwargs["seqused_ori_kv"].shape == (1,)
+    assert kwargs["cu_seqlens_q"].tolist() == [0, 1]
+    assert kwargs["query_offsets_cpu"] == (0, 1)
     fallback.assert_not_called()
 
 

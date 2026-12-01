@@ -47,6 +47,11 @@ extend the last request's query length. The kernel skips trailing padded query
 and index rows and writes zero output for those rows, preserving the allocated
 shape required by PCP collectives.
 
+When decode metadata also includes trailing dummy request slots, eager MTP
+dispatch takes views of the live prefix of the existing page tables, sequence
+lengths and device query offsets. Dummy request boundaries do not become live
+queries, and this trimming introduces no device-to-host synchronization.
+
 ## Graph capture and compilation
 
 Both eager execution and decode graph capture use the same kernel. Graph
