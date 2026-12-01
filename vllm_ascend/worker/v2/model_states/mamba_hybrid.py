@@ -41,7 +41,7 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionMetadataBuilder
 from vllm_ascend.utils import model_uses_kimi_kda, model_uses_kpool_indexer
-from vllm_ascend.core.gdn_checkpoint_pages import worker_checkpoint_targets
+from vllm_ascend.core.gdn_prefill_checkpoint_blocks import worker_checkpoint_targets
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 from vllm_ascend.worker.v2.kv_connector import needs_mamba_state_copy_after_load
@@ -561,18 +561,18 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             max_query_len = input_batch.num_scheduled_tokens.max().item()
         build_groups, followers = attn_groups, []
         targets = worker_checkpoint_targets.get()
-        sidecar_by_group = {}
+        checkpoint_targets_by_group = {}
         if targets:
             if for_capture or pcp_context is not None or cudagraph_mode == CUDAGraphMode.FULL:
-                raise RuntimeError("GDN sidecar expects uncaptured standalone prefill")
+                raise RuntimeError("GDN prefill checkpoint expects uncaptured standalone prefill")
             request_rows = {request_id: row for row, request_id in enumerate(input_batch.req_ids)}
             for target in targets:
-                sidecar_by_group.setdefault(target.group_id, {})[request_rows[target.request_id]] = target
+                checkpoint_targets_by_group.setdefault(target.group_id, {})[request_rows[target.request_id]] = target
         elif pcp_context is None and len(attn_groups) > 1:
             build_groups, followers = _partition_gdn_groups(attn_groups)
         metadata = build_attn_metadata(
             attn_groups=build_groups,
-            gdn_sidecar_by_group=sidecar_by_group or None,
+            gdn_checkpoint_targets_by_group=checkpoint_targets_by_group or None,
             num_reqs=num_reqs,
             num_actual_reqs=input_batch.num_reqs,
             num_tokens=num_tokens,

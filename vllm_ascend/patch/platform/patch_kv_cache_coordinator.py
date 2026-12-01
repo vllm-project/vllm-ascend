@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import os
 import sys
 from collections.abc import Mapping
 from copy import copy
@@ -258,8 +257,7 @@ class AscendHybridKVCacheCoordinator(HybridKVCacheCoordinator):
         kv_transfer_config = getattr(kv_cache_config, "kv_transfer_config", None)
         self.skips_eagle_block_drop = _skips_eagle_block_drop(kv_transfer_config)
         if (
-            os.getenv("VLLM_ASCEND_GDN_SIDECAR") == "1"
-            and kv_transfer_config is None
+            kv_transfer_config is None
             and self.enable_partial_hash_hits
             and any(
                 isinstance(manager.kv_cache_spec, MambaSpec)
