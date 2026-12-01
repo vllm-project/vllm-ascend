@@ -256,7 +256,7 @@ class NPUPlatform(Platform):
     def get_kv_cache_config_builder_cls(cls, vllm_config: VllmConfig) -> str:
         if (
             getattr(vllm_config.attention_config, "hisparse_config", None) is not None
-            and vllm_config.model_config.hf_config.model_type == "qwen4_exp"
+            and getattr(getattr(vllm_config.model_config, "hf_config", None), "model_type", None) == "qwen4_exp"
         ):
             # Core's planner allocates the HiSparse host and resident pools.
             return super().get_kv_cache_config_builder_cls(vllm_config)

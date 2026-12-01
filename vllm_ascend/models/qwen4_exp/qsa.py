@@ -1020,7 +1020,10 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             # Restore main KV and indexer groups before either cache is updated.
             wait_for_kv_layer_from_connector(self.layer_name)
         num_tokens = main_metadata.num_actual_tokens
-        side_metadata = metadata[self.indexer.raw_key_cache.prefix]
+        side_prefix = self.indexer.raw_key_cache.prefix
+        side_metadata = metadata.get(side_prefix)
+        if side_metadata is None:
+            raise RuntimeError(f"Missing QSA indexer metadata for {side_prefix!r}")
         if side_metadata.num_actual_tokens != num_tokens:
             raise RuntimeError("QSA main and side metadata token counts disagree")
 

@@ -710,7 +710,7 @@ class NPUModelRunner(GPUModelRunner):
 
     def _register_sparse_kv_caches(self, kv_caches: dict[str, Any]) -> None:
         """Finish cache binding before the V2 KV connector registers its destinations."""
-        bind_hisparse_kv_caches = getattr(self.model_state, "bind_hisparse_kv_caches", None)
+        bind_hisparse_kv_caches = getattr(getattr(self, "model_state", None), "bind_hisparse_kv_caches", None)
         if bind_hisparse_kv_caches is not None:
             bind_hisparse_kv_caches(kv_caches)
 

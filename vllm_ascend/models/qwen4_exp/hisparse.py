@@ -61,7 +61,8 @@ class AscendQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
         prefill = None
         if num_prefills:
             lengths = common.seq_lens_cpu_upper_bound
-            assert lengths is not None
+            if lengths is None:
+                raise RuntimeError("QSA HiSparse prefill staging requires CPU sequence length bounds")
             prefill = AscendHiSparsePrefillMetadata(
                 build_hisparse_prefill_staging_plan(
                     common.block_table_tensor[num_decodes:],
@@ -105,12 +106,14 @@ def bind_qsa_hisparse_kv_caches(forward_context: dict[str, AttentionLayerBase], 
         # Connector-only allocations have no layer. Use the views that already
         # carry the kernel block remapping for the layers that do exist.
         layer = forward_context.get(layer_name)
+        kv_cache = getattr(layer, "kv_cache", None)
+        if not isinstance(kv_cache, torch.Tensor):
+            continue
         if isinstance(layer, MambaBase):
-            if isinstance(layer.kv_cache, torch.Tensor):
-                layer.bind_kv_cache(layer.kv_cache)
+            layer.bind_kv_cache(kv_cache)
         elif isinstance(layer, (qsa_indexer.QSARawKeyCache, qsa_indexer.QSACompressedKeyCache)):
-            if layer.kv_cache.ndim == 4 and layer.kv_cache.shape[1] == 1:
-                layer.bind_kv_cache(layer.kv_cache)
+            if kv_cache.ndim == 4 and kv_cache.shape[1] == 1:
+                layer.bind_kv_cache(kv_cache)
 
 
 def init_qsa_hisparse(layer: AscendQwen4ExpQSAAttention, config: VllmConfig) -> None:
@@ -146,6 +149,11 @@ def _attend_resolved_rows(
     num_queries, _, dim = query.shape
     width = physical.shape[1]
     pages = (width + GBSA_PAGE_SIZE - 1) // GBSA_PAGE_SIZE
+    # Physical IDs include inter-block gaps in the hot cache's row space.
+    blocks, block_size, _ = packed.shape
+    row_stride = packed.stride(1)
+    num_rows = (blocks - 1) * (packed.stride(0) // row_stride) + block_size
+    physical = physical.masked_fill(physical >= num_rows, -1)
     valid = physical >= 0
     lengths = valid.sum(dim=1, dtype=torch.int32)
     # The BF16 resolver preserves holes. Move invalid lanes last while keeping
@@ -153,11 +161,6 @@ def _attend_resolved_rows(
     lanes = torch.arange(width, device=physical.device, dtype=torch.float32)
     order = torch.where(valid, lanes, lanes + width).argsort(dim=1)
     indices = torch.nn.functional.pad(physical.gather(1, order), (0, pages * GBSA_PAGE_SIZE - width), value=-1)
-    # Physical IDs include inter-block gaps. Use the resolver's row address
-    # space without materializing a dense copy of the entire hot cache.
-    blocks, block_size, _ = packed.shape
-    row_stride = packed.stride(1)
-    num_rows = (blocks - 1) * (packed.stride(0) // row_stride) + block_size
     rows = packed.as_strided((num_rows, num_kv_heads, 2 * dim), (row_stride, 2 * dim, 1))
     selected = rows.index_select(0, indices.clamp_min(0).long().flatten())
     selected.masked_fill_(indices.reshape(-1, 1, 1) < 0, 0)
@@ -190,8 +193,9 @@ def run_qsa_hisparse(
     num_tokens = metadata.num_actual_tokens
     group.prepare_for_batch(0, metadata)
     resident, slots, num_written = cache.write_target(num_tokens, metadata.slot_mapping.shape[0])
-    packed = torch.cat((key[:num_written], value[:num_written]), dim=-1).flatten(1)
-    _store_qsa_cache_rows(resident.unsqueeze(2), slots, packed)
+    if num_written > 0:
+        packed = torch.cat((key[:num_written], value[:num_written]), dim=-1).flatten(1)
+        _store_qsa_cache_rows(resident.unsqueeze(2), slots, packed)
     cache.finish_kv_update()
 
     group_topk = layer.indexer.token_topk // GBSA_COMPRESS_RATIO
@@ -214,7 +218,8 @@ def run_qsa_hisparse(
         return
 
     prefill = slice(num_decode_tokens, num_tokens)
-    host = cache.runtime.host_cache.view(-1, metadata.block_size, cache.runtime.row_width)
+    # Split the registered Host tensor's row axis without copying its storage.
+    host = cache.runtime.host_cache.unflatten(0, (-1, metadata.block_size))
     staged, table, requests = group.stage_prefill_rows(0, host, metadata)
     keys, values = staged.unflatten(-1, (layer.num_kv_heads, 2 * layer.head_dim)).split(layer.head_dim, dim=-1)
     # Staging has already remapped the pages, including long prefill chunks.

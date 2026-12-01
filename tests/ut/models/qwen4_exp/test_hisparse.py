@@ -47,17 +47,20 @@ def test_bind_uses_layer_views_and_skips_connector_only_allocations(ops):
     ops["MambaBase"] = RecurrentCache
     ops["qsa_indexer"] = SimpleNamespace(QSARawKeyCache=IndexerCache, QSACompressedKeyCache=IndexerCache)
     indexer, recurrent = IndexerCache((2, 1, 32, 8)), RecurrentCache((2, 1, 1, 16))
-    context = {"indexer": indexer, "recurrent": recurrent}
+    unbound = IndexerCache((2, 1, 32, 8))
+    unbound.kv_cache = None
+    context = {"indexer": indexer, "recurrent": recurrent, "unbound": unbound}
     ops["bind_qsa_hisparse_kv_caches"](context, [*context, "attention.hisparse_resident"])
 
     indexer.bind_kv_cache.assert_called_once_with(indexer.kv_cache)
     recurrent.bind_kv_cache.assert_called_once_with(recurrent.kv_cache)
+    unbound.bind_kv_cache.assert_not_called()
 
 
 def test_decode_reads_gapped_cache_and_preserves_implicit_tail(ops):
     storage = torch.arange(2 * 5 * 16, dtype=torch.bfloat16).view(2, 5, 16)
     packed = storage[:, :4]
-    physical = torch.tensor([[5, 7, 6, 3, -1, -1, -1, -1, 8, -1, -1]], dtype=torch.int32)
+    physical = torch.tensor([[5, 7, 6, 3, 9, -1, -1, -1, 8, -1, -1]], dtype=torch.int32)
     query = torch.empty(1, 2, 8, dtype=packed.dtype)
 
     def check_gbsa(query, key, value, compact, table, requests, positions, lengths, output):
@@ -70,15 +73,17 @@ def test_decode_reads_gapped_cache_and_preserves_implicit_tail(ops):
     ops["_attend_resolved_rows"](query, packed, physical, 1, torch.empty_like(query))
 
 
-def test_mixed_batch_swaps_decode_and_stages_long_prefill(ops):
+@pytest.mark.parametrize("num_written", [0, 3])
+def test_mixed_batch_swaps_decode_and_stages_long_prefill(ops, num_written):
     start = 24 * 1024
     query = torch.zeros(3, 1, 8)
     resident = torch.zeros(1, 128, 16)
     table = torch.arange(start // 128 + 1, dtype=torch.int32)[None, :]
     prefill_requests = torch.zeros(2, dtype=torch.int32)
-    cache = Mock(runtime=SimpleNamespace(host_cache=resident, row_width=16))
+    host = torch.empty(128, 32)[:, ::2]
+    cache = Mock(runtime=SimpleNamespace(host_cache=host, row_width=16))
     slots = torch.arange(3)
-    cache.write_target.return_value = resident, slots, 3
+    cache.write_target.return_value = resident, slots[:num_written], num_written
     cache.swap_in.return_value = torch.arange(7, dtype=torch.int32)[None, :]
     group = Mock(logical_topk_indices=torch.empty(1, 7, dtype=torch.int32))
     group.stage_prefill_rows.return_value = resident.expand(table.numel(), -1, -1), table, prefill_requests
@@ -105,9 +110,14 @@ def test_mixed_batch_swaps_decode_and_stages_long_prefill(ops):
     ops["qsa_gbsa_attention"] = Mock()
     ops["run_qsa_hisparse"](layer, metadata, side, selection, query, query, query, torch.empty_like(query))
 
+    assert ops["_store_qsa_cache_rows"].called == (num_written > 0)
+    cache.finish_kv_update.assert_called_once_with()
     cache.swap_in.assert_called_once()
     torch.testing.assert_close(cache.swap_in.call_args.kwargs["logical_topk_indices"], cache.swap_in.return_value)
     group.stage_prefill_rows.assert_called_once()
+    source = group.stage_prefill_rows.call_args.args[1]
+    assert source.data_ptr() == host.data_ptr()
+    assert source.shape == (1, 128, 16)
     _, _, _, compact, staged_table, requests, positions, lengths, _ = ops["qsa_gbsa_attention"].call_args.args
     assert staged_table is table
     torch.testing.assert_close(requests, prefill_requests)
