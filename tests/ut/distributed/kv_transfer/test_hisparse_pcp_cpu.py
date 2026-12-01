@@ -236,7 +236,8 @@ def test_host_mirror_mapping_shared_across_groups_and_scheduling_steps(monkeypat
         assert all(member.req_id_per_token is None for member in worker.cache_handles)
 
 
-def test_capture_and_real_forward_keep_query_and_scatter_input_addresses():
+@pytest.mark.parametrize("prefill_as_decode", [False, True])
+def test_capture_and_real_forward_keep_query_and_scatter_input_addresses(prefill_as_decode):
     connector, cache, meta, local, batch, manager = make_connector(padded_tokens=8)
     manager._gathered_kv_slot_mappings.fill_(-1)
     manager._gathered_kv_slot_mappings[1, :3] = torch.tensor([100, 101, 102])
@@ -245,7 +246,8 @@ def test_capture_and_real_forward_keep_query_and_scatter_input_addresses():
     meta.num_input_tokens = 8
     # The decode graph has replicated queries, not gathered prefill rows.
     meta.pcp_has_global_prefill = False
-    batch.is_prefilling_np[:] = False
+    batch.is_prefilling_np[:] = prefill_as_decode
+    batch.prefill_runs_as_decode_np = batch.is_prefilling_np.copy()
     local.idx_mapping = batch.idx_mapping
     local.num_tokens_after_padding = 8
     meta.req_id_per_token = torch.tensor([0, 1, 1, 0, 0, 0, 0, 0], dtype=torch.int32)

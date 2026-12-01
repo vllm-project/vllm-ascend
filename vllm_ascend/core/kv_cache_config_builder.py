@@ -106,7 +106,7 @@ from vllm_ascend.utils import vllm_version_is
 
 if not vllm_version_is("0.34.0"):
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
-    from vllm.v1.kv_cache_interface import KVCacheGroup
+    from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheGroupRole
 
     @dataclass
     class _DSparkKVCacheGroup(KVCacheGroup):
@@ -198,7 +198,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             groups = get_hybrid_sfa_hisparse_groups(vllm_config, configs)
             if groups is None:
                 groups = super().get_kv_cache_groups(vllm_config, configs)
-            return _apply_hisparse_ascendstore_admission(vllm_config, groups)
+            return _apply_hisparse_ascendstore_admission(vllm_config, groups, configs)
         specs = {name: config.spec for name, config in configs.items()}
         if is_deepseek_v41_cache(specs):
             return group_layer_configs(configs)
@@ -238,7 +238,11 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
     def get_kv_cache_config_from_groups(self, vllm_config, kv_cache_groups, num_blocks) -> KVCacheConfig:
         if is_qsa_hisparse_enabled(vllm_config):
             # Core places the Host, device and dense MTP groups together.
-            return super().get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
+            config = super().get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
+            transfer = vllm_config.kv_transfer_config
+            if transfer is not None and transfer.has_connector("AscendStoreConnector"):
+                return _attach_transfer_and_speculation_metadata(vllm_config, config)
+            return config
         host_pool_plan: AbstractContextManager[None] = nullcontext()
         hisparse_enabled = _is_hisparse_enabled(vllm_config)
         if hisparse_enabled:
@@ -344,7 +348,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         return super()._get_pool_bytes_per_block(vllm_config, native_groups)
 
 
-def _apply_hisparse_ascendstore_admission(vllm_config, groups):
+def _apply_hisparse_ascendstore_admission(vllm_config, groups, configs=None):
     if vllm_config.attention_config.hisparse_config is None:
         return groups
     transfer_config = vllm_config.kv_transfer_config
@@ -370,7 +374,12 @@ def _apply_hisparse_ascendstore_admission(vllm_config, groups):
         from vllm.v1.core.single_type_kv_cache_manager import HiSparseResidentManager
 
         for i, group in enumerate(groups):
-            if group.manager_cls is HiSparseResidentManager:
+            if group.role is KVCacheGroupRole.HISPARSE_INDEXER and is_qsa_hisparse_enabled(vllm_config):
+                # Packed Indexer blocks can skip the recurrent checkpoint needed for a prefix hit.
+                groups[i] = KVCacheGroup.from_layers(
+                    {name: configs[name] for name in group.layer_names}, enable_kv_transfer=True, role=group.role
+                )
+            elif group.manager_cls is HiSparseResidentManager:
                 resident_specs = {
                     name: AscendStoreHiSparseResidentSpec(
                         **{field.name: getattr(spec, field.name) for field in fields(spec) if field.init}

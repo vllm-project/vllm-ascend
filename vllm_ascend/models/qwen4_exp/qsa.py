@@ -1128,7 +1128,7 @@ class AscendPCPQSACompressedKeyBackend(AscendPCPQSAIndexerBackend):
 
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int]:
-        return [QSA_INDEXER_KERNEL_BLOCK_SIZE]
+        return [QSA_INDEXER_KERNEL_BLOCK_SIZE, GBSA_PAGE_SIZE]
 
 
 class AscendPCPQSACompressedKeyCache(qsa_indexer.QSACompressedKeyCache):
@@ -1167,8 +1167,6 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         use_mxfp8 = kv_format is QSAKVCacheFormat.MXFP8_C8
         use_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
         hisparse = is_qsa_hisparse_enabled(vllm_config)
-        if hisparse and use_pcp:
-            raise NotImplementedError("QSA HiSparse requires PCP=1")
 
         construction_config = copy(vllm_config) if use_mxfp8 or use_pcp else vllm_config
         if use_pcp:

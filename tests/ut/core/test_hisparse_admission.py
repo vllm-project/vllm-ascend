@@ -380,3 +380,52 @@ def test_hisparse_slab_padding_is_idempotent():
     repeated = aligned_hisparse_allocation_config(aligned)
     assert [t.size for t in repeated.kv_cache_tensors] == [t.size for t in aligned.kv_cache_tensors]
     assert [t.size for t in cache.kv_cache_tensors] != [t.size for t in aligned.kv_cache_tensors]
+
+
+@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="requires the native HiSparse planner")
+def test_qsa_store_keeps_indexer_pages_aligned_with_recurrent_checkpoints():
+    from tests.ut.core.test_kv_cache_config_builder import builder_inputs, make_hisparse_runtime
+
+    runtime = make_hisparse_runtime("qwen4_exp")
+    indexer = MLAAttentionSpec(
+        block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16, cache_role=SparseCacheRole.INDEXER
+    )
+    layers = builder_inputs(
+        {
+            "main": MLAAttentionSpec(
+                block_size=128,
+                num_kv_heads=1,
+                head_size=512,
+                dtype=torch.bfloat16,
+                cache_role=SparseCacheRole.SPARSE,
+                is_index_group_leader=True,
+            ),
+            "indexer": indexer,
+            "state": MambaSpec(block_size=128, shapes=((9 * indexer.page_size_bytes,),), dtypes=(torch.uint8,)),
+        }
+    )
+    builder = AscendKVCacheConfigBuilder()
+    runtime.kv_transfer_config = _transfer_config(None)
+    _, packed, *_ = builder.get_kv_cache_groups(runtime, layers)
+    assert packed.block_size == 9 * indexer.block_size
+
+    runtime.kv_transfer_config = _transfer_config("AscendStoreConnector")
+    _, pooled, *_ = builder.get_kv_cache_groups(runtime, layers)
+    assert pooled.block_size == indexer.block_size
+    assert pooled.kv_cache_specs["indexer"] == indexer
+    assert pooled.enable_kv_transfer
+
+
+def test_qsa_pool_uses_core_hisparse_placement(monkeypatch):
+    config, cache = _cache_configs()
+    config.model_config.hf_config.model_type = "qwen4_exp"
+
+    def reject_dense_placement(*args):
+        pytest.fail("QSA HiSparse must place Host, Resident and Hot groups together in Core")
+
+    builder = AscendKVCacheConfigBuilder()
+    monkeypatch.setattr(builder, "_get_native_pool_bytes_per_block", reject_dense_placement)
+    planned = builder.get_kv_cache_config_from_groups(config, cache.kv_cache_groups, cache.num_blocks)
+    assert planned.hisparse_host_num_blocks == cache.hisparse_host_num_blocks
+    assert planned.kv_cache_tensors == cache.kv_cache_tensors
+    assert planned.kv_transfer_config is config.kv_transfer_config

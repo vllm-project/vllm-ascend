@@ -10,6 +10,7 @@ import torch
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
 
+from vllm_ascend.attention.utils import has_requests_to_run_as_prefill
 from vllm_ascend.utils import vllm_version_is
 
 if vllm_version_is("0.34.0"):
@@ -146,7 +147,7 @@ class PCPHiSparseConnector(ActiveKVConnector):
         manager = self._pcp_manager
         global_batch = manager.global_batch
         write_request_ids = None
-        if manager.is_decode_sharded or global_batch.is_prefilling_np.any():
+        if manager.is_decode_sharded or has_requests_to_run_as_prefill(global_batch):
             write_request_ids = get_pcp_write_request_ids(
                 global_batch, manager._padded_gather_idx, manager._gathered_kv_write_mask
             )
