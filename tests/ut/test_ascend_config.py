@@ -2664,6 +2664,30 @@ class TestKVPPConfig(TestBase):
 
 
 class TestEngramSharedMemoryDefaults(TestBase):
+    def test_node_owner_is_exclusive_with_shared_engram(self):
+        config = VllmConfig(device_config=DeviceConfig(device="cpu"))
+        ascend_config = AscendConfig(
+            shared_engram=SharedEngramConfig(backend="a5", endpoint="localhost:8900"),
+            engram_node_shared_endpoint="/tmp/owner.sock",
+            engram_node_shared_generation="gen",
+            sparse_kv_offload_config=SparseKVOffloadConfig(),
+        )
+        with self.assertRaisesRegex(ValueError, "choose one"):
+            ascend_config.derive_and_validate(config)
+
+    def test_node_owner_requires_a5(self):
+        config = VllmConfig(device_config=DeviceConfig(device="cpu"))
+        ascend_config = AscendConfig(
+            engram_node_shared_endpoint="/tmp/owner.sock",
+            engram_node_shared_generation="gen",
+            sparse_kv_offload_config=SparseKVOffloadConfig(),
+        )
+        with (
+            patch("vllm_ascend.ascend_config.is_950", return_value=False),
+            self.assertRaisesRegex(ValueError, "requires Ascend A5"),
+        ):
+            ascend_config.derive_and_validate(config)
+
     def test_shared_tables_are_derived_for_mrv2_dp_or_pcp(self):
         topologies = (
             (1, 1, False),

@@ -128,21 +128,21 @@ def test_checkpoint_loading_routes_by_backend(backend):
             ns["load_checkpoint"](embedding, "model", "layers.2.engram.embed.weight")
 
 
-@pytest.mark.parametrize("backend", [None, "a2", "a3", "a5"])
-def test_checkpoint_filter_only_enabled_for_hixl(backend):
+@pytest.mark.parametrize("backend", [None, "a2", "a3", "a5", "node"])
+def test_checkpoint_filter_respects_shared_backend(backend):
     module = ast.parse((ROOT / "model.py").read_text())
     cls = next(n for n in module.body if isinstance(n, ast.ClassDef) and n.name == "AscendDeepseekV41LLMForCausalLM")
     init = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "__init__")
     assignment = next(
         n
-        for n in init.body
+        for n in ast.walk(init)
         if isinstance(n, ast.Assign)
         and any(isinstance(t, ast.Attribute) and t.attr == "filter_unused_checkpoint_weights" for t in n.targets)
     )
     method = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "is_unused_checkpoint_weight")
     shared_assignment = next(
         n
-        for n in init.body
+        for n in ast.walk(init)
         if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "shared_config" for t in n.targets)
     )
     tree = ast.fix_missing_locations(
@@ -151,9 +151,16 @@ def test_checkpoint_filter_only_enabled_for_hixl(backend):
             type_ignores=[],
         )
     )
-    shared = None if backend is None else types.SimpleNamespace(backend=backend)
-    model = types.SimpleNamespace(config=types.SimpleNamespace(engram_layer_ids=[1]))
+    shared = None if backend in (None, "node") else types.SimpleNamespace(backend=backend)
+    keys = {"layers.1.engram.embed.weight", "layers.1.engram.embed.scale"}
+    node_shared = {"checkpoint_keys": keys} if backend == "node" else None
+    model = types.SimpleNamespace(
+        config=types.SimpleNamespace(engram_layer_ids=[1]), model=types.SimpleNamespace(engram_node_shared=node_shared)
+    )
     ns: dict[str, Any] = dict(self=model, get_ascend_config=lambda: types.SimpleNamespace(shared_engram=shared))
     exec(compile(tree, str(ROOT / "model.py"), "exec"), ns)
+    assert model.filter_unused_checkpoint_weights == (backend in ("a2", "a5", "node"))
     assert ns["is_unused_checkpoint_weight"](model, "model.layers.1.engram.embed.weight") == (backend in ("a2", "a5"))
+    for key in keys:
+        assert ns["is_unused_checkpoint_weight"](model, key) == (backend in ("a2", "a5", "node"))
     assert not ns["is_unused_checkpoint_weight"](model, "model.layers.2.engram.embed.weight")

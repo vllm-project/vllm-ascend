@@ -81,6 +81,10 @@ class AscendDeepseekV41ForCausalLM(
     def filter_unused_checkpoint_weights(self) -> bool:
         return self.language_model.filter_unused_checkpoint_weights
 
+    @property
+    def requires_lazy_checkpoint_loading(self) -> bool:
+        return self.language_model.requires_lazy_checkpoint_loading
+
     def is_unused_checkpoint_weight(self, name: str) -> bool:
         return self.language_model.is_unused_checkpoint_weight(name)
 
@@ -138,7 +142,10 @@ class AscendDeepseekV41ForCausalLM(
             language_model = getattr(self, "language_model", None)
             if language_model is not None:
                 for module in reversed(list(language_model.modules())):
-                    if getattr(module, "_shared_pool_client", None) is not None:
+                    if (
+                        getattr(module, "_shared_pool_client", None) is not None
+                        or getattr(module, "_node_lease", None) is not None
+                    ):
                         rollback_shared_engram(module.close_host_offload)
             raise
 
