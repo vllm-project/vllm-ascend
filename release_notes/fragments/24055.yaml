@@ -1,0 +1,8 @@
+pr: 24055
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a tensor size mismatch during DeepSeek V4.1 prefill with prefill
+      context parallelism, data parallelism, and `--swa-bounded-replay` when
+      expert parallelism is disabled and only some data parallel replicas trim
+      their batches to the sliding window.
