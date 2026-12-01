@@ -23,6 +23,24 @@ The following speculative decoding methods are supported:
 | `draft_model` | Generic external draft LLM |
 | `extract_hidden_states` | Extract hidden states for EAGLE training |
 
+### Model support matrix
+
+The following matrix summarizes model-specific speculative decoding paths in the current vLLM Ascend `main`. A checkmark means that the model has an integration path for the method. It does not guarantee that every checkpoint, hardware platform, or execution mode is valid: use a draft checkpoint matched to the target checkpoint and validate the selected configuration.
+
+| Family | Model | EAGLE3 | MTP | DFlash | DSpark | DFlash2 |
+| --- | --- | :---: | :---: | :---: | :---: | :---: |
+| DeepSeek | [DeepSeek-V4.1-Flash](../../tutorials/models/DeepSeek-V4.1-Flash.md#speculative-decoding) | ✅ | ❌ | ❌ | ✅ | ❌ |
+| Qwen | [Qwen3.8-27B](../../tutorials/models/Qwen3.8-27B.md#speculative-decoding) | ✅ | ✅ | ❌ | ✅ | ✅ |
+| Qwen | [Qwen3.8-2.4T-A95B](../../tutorials/models/Qwen3.8-2.4T-A95B.md#speculative-decoding) | ✅ | ✅ | ❌ | ❌ | ❌ |
+| Qwen | [Qwen3.8-Flash-Next](../../tutorials/models/Qwen3.8-Flash-Next.md#speculative-decoding) | ❌ | ✅ | ❌ | ❌ | ❌ |
+| Kimi | [Kimi-K3](../../tutorials/models/Kimi-K3.md#speculative-decoding) | ❌ | ✅ | ❌ | ✅ | ✅ |
+| Kimi | [Kimi-K3.1-Pro](../../tutorials/models/Kimi-K3.1-Pro.md#speculative-decoding) | ❌ | ❌ | ❌ | ✅ | ✅ |
+| GLM | [GLM-5.3](../../tutorials/models/GLM5.2.md#speculative-decoding) | ✅ | ✅ | ✅ | ✅ | ✅ |
+| GLM | [GLM-5.3-Flash](../../tutorials/models/GLM5.3-Flash.md#speculative-decoding) | ❌ | ✅ | ❌ | ❌ | ✅ |
+| MiniMax | [MiniMax-M3](../../tutorials/models/MiniMax-M3.md#speculative-decoding) | ✅ | ❌ | ❌ | ✅ | ❌ |
+
+DeepSeek-V4.1-Flash stores its speculative layers under `mtp.*`, but these weights are DSpark stages rather than classic MTP layers. Select DSpark for that checkpoint.
+
 ## Common Configuration
 
 All speculative decoding methods are configured through the `speculative_config` parameter when initializing the model or starting the server:

@@ -41,6 +41,8 @@ for the complete support matrix and the
 [Feature Guide](../../user_guide/feature_guide/index.md) for feature
 configuration.
 
+<a id="speculative-decoding"></a>
+
 Deployment examples include DSpark speculative decoding and
 `FULL_DECODE_ONLY` ACL Graph. The following table summarizes the
 hardware-specific configurations.

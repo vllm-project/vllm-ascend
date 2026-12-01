@@ -308,6 +308,8 @@ python -c "from cann_ops_transformer.ops.attention.generic_block_sparse_attentio
 
 ## 5 Online Service Deployment {: #5-online-service-deployment }
 
+<a id="speculative-decoding"></a>
+
 ### 5.1 Single-Node Online Deployment
 
 Prefill and decode run in the same service. Select the hardware tab below.

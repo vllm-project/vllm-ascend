@@ -139,6 +139,8 @@ If you want to deploy multi-node environment, you need to set up environment on 
 
 ## 5 Online Service Deployment {: #5-online-service-deployment }
 
+<a id="speculative-decoding"></a>
+
 For configurations shared by GLM-5.2 and GLM-5.3, use the GLM-5.3 settings
 below and select the matching checkpoint. The default model is GLM-5.3.
 Changing a checkpoint does not transfer accuracy or performance validation

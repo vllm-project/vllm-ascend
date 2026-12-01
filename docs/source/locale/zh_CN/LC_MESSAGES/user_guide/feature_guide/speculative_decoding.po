@@ -279,6 +279,45 @@ msgstr "| `extract_hidden_states` | 提取隐藏状态用于 EAGLE 训练 |"
 msgid "| `dflash` | Block diffusion-based parallel draft model |"
 msgstr "| `dflash` | 基于块扩散的并行草稿模型 |"
 
+msgid "### Model support matrix"
+msgstr "### 模型支持矩阵"
+
+msgid "The following matrix summarizes model-specific speculative decoding paths in the current vLLM Ascend `main`. A checkmark means that the model has an integration path for the method. It does not guarantee that every checkpoint, hardware platform, or execution mode is valid: use a draft checkpoint matched to the target checkpoint and validate the selected configuration."
+msgstr "下表汇总当前 vLLM Ascend `main` 中针对具体模型的推测解码路径。勾选表示该模型具备对应方法的接入路径，但并不意味着所有 checkpoint、硬件平台或执行模式均可用：请使用与目标 checkpoint 匹配的草稿 checkpoint，并验证所选配置。"
+
+msgid "| Family | Model | EAGLE3 | MTP | DFlash | DSpark | DFlash2 |"
+msgstr "| 家族 | 模型 | EAGLE3 | MTP | DFlash | DSpark | DFlash2 |"
+
+msgid "| DeepSeek | [DeepSeek-V4.1-Flash](../../tutorials/models/DeepSeek-V4.1-Flash.md#speculative-decoding) | ✅ | ❌ | ❌ | ✅ | ❌ |"
+msgstr "| DeepSeek | [DeepSeek-V4.1-Flash](../../tutorials/models/DeepSeek-V4.1-Flash.md#speculative-decoding) | ✅ | ❌ | ❌ | ✅ | ❌ |"
+
+msgid "| Qwen | [Qwen3.8-27B](../../tutorials/models/Qwen3.8-27B.md#speculative-decoding) | ✅ | ✅ | ❌ | ✅ | ✅ |"
+msgstr "| Qwen | [Qwen3.8-27B](../../tutorials/models/Qwen3.8-27B.md#speculative-decoding) | ✅ | ✅ | ❌ | ✅ | ✅ |"
+
+msgid "| Qwen | [Qwen3.8-2.4T-A95B](../../tutorials/models/Qwen3.8-2.4T-A95B.md#speculative-decoding) | ✅ | ✅ | ❌ | ❌ | ❌ |"
+msgstr "| Qwen | [Qwen3.8-2.4T-A95B](../../tutorials/models/Qwen3.8-2.4T-A95B.md#speculative-decoding) | ✅ | ✅ | ❌ | ❌ | ❌ |"
+
+msgid "| Qwen | [Qwen3.8-Flash-Next](../../tutorials/models/Qwen3.8-Flash-Next.md#speculative-decoding) | ❌ | ✅ | ❌ | ❌ | ❌ |"
+msgstr "| Qwen | [Qwen3.8-Flash-Next](../../tutorials/models/Qwen3.8-Flash-Next.md#speculative-decoding) | ❌ | ✅ | ❌ | ❌ | ❌ |"
+
+msgid "| Kimi | [Kimi-K3](../../tutorials/models/Kimi-K3.md#speculative-decoding) | ❌ | ✅ | ❌ | ✅ | ✅ |"
+msgstr "| Kimi | [Kimi-K3](../../tutorials/models/Kimi-K3.md#speculative-decoding) | ❌ | ✅ | ❌ | ✅ | ✅ |"
+
+msgid "| Kimi | [Kimi-K3.1-Pro](../../tutorials/models/Kimi-K3.1-Pro.md#speculative-decoding) | ❌ | ❌ | ❌ | ✅ | ✅ |"
+msgstr "| Kimi | [Kimi-K3.1-Pro](../../tutorials/models/Kimi-K3.1-Pro.md#speculative-decoding) | ❌ | ❌ | ❌ | ✅ | ✅ |"
+
+msgid "| GLM | [GLM-5.3](../../tutorials/models/GLM5.2.md#speculative-decoding) | ✅ | ✅ | ✅ | ✅ | ✅ |"
+msgstr "| GLM | [GLM-5.3](../../tutorials/models/GLM5.2.md#speculative-decoding) | ✅ | ✅ | ✅ | ✅ | ✅ |"
+
+msgid "| GLM | [GLM-5.3-Flash](../../tutorials/models/GLM5.3-Flash.md#speculative-decoding) | ❌ | ✅ | ❌ | ❌ | ✅ |"
+msgstr "| GLM | [GLM-5.3-Flash](../../tutorials/models/GLM5.3-Flash.md#speculative-decoding) | ❌ | ✅ | ❌ | ❌ | ✅ |"
+
+msgid "| MiniMax | [MiniMax-M3](../../tutorials/models/MiniMax-M3.md#speculative-decoding) | ✅ | ❌ | ❌ | ✅ | ❌ |"
+msgstr "| MiniMax | [MiniMax-M3](../../tutorials/models/MiniMax-M3.md#speculative-decoding) | ✅ | ❌ | ❌ | ✅ | ❌ |"
+
+msgid "DeepSeek-V4.1-Flash stores its speculative layers under `mtp.*`, but these weights are DSpark stages rather than classic MTP layers. Select DSpark for that checkpoint."
+msgstr "DeepSeek-V4.1-Flash 的推测层保存在 `mtp.*` 下，但这些权重属于 DSpark stages，而不是经典 MTP 层。该 checkpoint 应选择 DSpark。"
+
 msgid "## Synthetic Rejection Sampling"
 msgstr "## 合成拒绝采样"
 
