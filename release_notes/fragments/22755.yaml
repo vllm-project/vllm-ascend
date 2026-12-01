@@ -10,11 +10,3 @@ entries:
       This mode retains FP8 for prefill and reserves more cache memory than native FP8.
     model: minimax-m3.1
     hardware: [A5]
-  - category: config
-    text: >-
-      Set sparse_attention_quant_config.fp8_decode_layer_ids to select zero-based
-      target-model layers that decode from FP8 when A8C4 is enabled.
-      The default empty list keeps all sparse layers on A8C4; changing the list
-      requires a service restart and preserves the dual-format cache reservation.
-    model: minimax-m3.1
-    hardware: [A5]
