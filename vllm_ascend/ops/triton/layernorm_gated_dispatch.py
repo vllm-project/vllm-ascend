@@ -20,6 +20,9 @@ HOIST_BM_CAP = 32
 # The existing UB getter may supply its compatibility default, not SoC identity.
 # Larger reported capacities do not expand the calibrated budget or mode scope.
 CALIBRATED_UB_BYTES = 192 * 1024
+# Mode-family qualification ceilings, not a BASE kernel or UB-model width limit.
+# The general dtype/math/optional-input scope stops at BN512; separately validated
+# wide RMS modes below extend the candidates to BN1024 or BN8192.
 GENERAL_MAX_BLOCK_N = 512
 WIDE_FT_MAX_N_GROUP = 8192
 WIDE_FP16_BLOCK_N = 1024

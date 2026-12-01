@@ -43,7 +43,15 @@
 
 Within the single-group resource envelope, both kernels use the same candidate-selection procedure: choose the largest power-of-two BM whose estimated working set fits the 192 KiB calibrated budget. BASE and HOIST have empirical BM caps of 16 and 32. Larger reported UB capacities do not increase the budget or widen qualification.
 
-The general BASE and HOIST scope is `BLOCK_N <= 512`. These scopes preserve LayerNorm/RMSNorm, optional gate/bias, both gate orders, all activation names, existing row strides and caller-provided `out`, with a matching supported floating dtype for `x`, `z` and `out`. Both routes independently accept `weight` and optional `bias` in the activation dtype or FP32; their width and resource eligibility are checked separately. Wider scopes require bias-free RMSNorm with SiLU gating (`swish` or `silu`): BF16 normalize-then-gate extends through `BLOCK_N=8192`, and FP16 gate-then-normalize extends through `BLOCK_N=1024`. Weight may independently use activation precision or FP32. Existing unit inner strides and non-overlapping caller-provided output are supported; actual row strides remain subject to padded-offset checks.
+The qualification scopes below apply to both candidate kernels before resource and workload selection. BN512 is the general-mode validation boundary, not the BASE kernel's maximum width or a hard UB limit. The separately qualified wide RMSNorm scopes extend beyond it.
+
+| Qualified mode | BASE candidate width | HOIST candidate width |
+| --- | --- | --- |
+| FP16/BF16/FP32 LayerNorm or RMSNorm, optional gate/bias, either gate order, SiLU or sigmoid | `BN <= 512` | `BN <= 512` |
+| BF16 RMSNorm, SiLU normalize-then-gate, gate present, no bias | `BN <= 8192` | `BN <= 4096`; the model excludes BN8192 |
+| FP16 RMSNorm, SiLU gate-then-normalize, gate present, no bias | `BN = 1024` in addition to the general scope | `BN = 1024` in addition to the general scope |
+
+`BN` is `N_group` rounded up to a power of two. Within these scopes, `x`, optional `z` and `out` share a supported floating dtype; each weight/bias independently uses that dtype or FP32. Existing row strides and non-overlapping caller-provided output are supported, with unit inner strides and padded-offset checks. A model-fitting BM alone does not qualify an unvalidated wide mathematical mode.
 
 For BF16 RMSNorm with SiLU post-gating, the model produces the following tiles. This table describes formula outputs; it is not a dispatch lookup table.
 
@@ -112,8 +120,12 @@ The following finite regressions use Ascend910B3 with 40 vector cores and two se
 | `5331b39cc` | Native parameters, narrow-width cutoffs, wide small-BM routes, FP32, strided/caller output | 18/18 passed |
 | `41ab563b9` | LayerNorm column tails at N127/N384, pre/post gate, BASE/HOIST, mixed parameters and strided/caller output | 16/16 passed |
 | `f41228237` | Narrow mixed-parameter HOIST, both gate orders, column tails and strided/caller output | 24/24 passed |
+| `edc4ff3d1` | General BN256/512 and qualified wide RMS modes, FP32 parameters, optional inputs, strides and caller output | 40/40 passed |
+| `edc4ff3d1` | Four N128 mixed-parameter RMSNorm/LayerNorm comparisons, BASE64 and HOIST32, both gate orders | 16/16 passed |
 
-The column-tail source also passed eight local compile-only specializations targeting B3. Compilation and device numerics are separate checks. The two earlier regressions remain attributed to their tested source; they are not additional reruns of the corrected kernels. The numerical conclusions come from the returned device summaries; the full target tensor/log trees were not independently rechecked locally. No new performance measurements were taken in the regressions listed above.
+The column-tail source also passed eight local compile-only specializations targeting B3. Compilation and device numerics are separate checks. The two earlier regressions remain attributed to their tested source; they are not additional reruns of the corrected kernels. The numerical conclusions come from the returned device summaries; the full target tensor/log trees were not independently rechecked locally.
+
+The four N128 mixed-parameter comparisons also passed eight target-kernel canaries and produced median paired speedups of 1.1141x–1.2319x over frozen upstream BASE/BM64 (`716645a5721f8d740a7041580705011d30f1e012`). Each point uses three ABBA blocks and six pairs; all 24 pairs are retained. These are finite single-operator results, not performance guarantees for every qualified mode.
 
 Host checks cover runtime vector-core counts beyond P40, including the P48 narrow-width boundary at M352/M353 and the capped public-wrapper grid. The B3/P40 device results above remain attributed to their tested sources.
 
