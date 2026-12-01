@@ -98,7 +98,7 @@ from vllm.v1.kv_cache_interface import (
     get_kv_quant_mode,
 )
 
-from vllm_ascend.ascend_config import SparseAttentionQuantConfig
+from vllm_ascend.ascend_config import SparseAttentionQuantConfig, is_draft_config_context
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_all_gather,
@@ -171,6 +171,23 @@ def _resolve_layer_kv_cache_dtypes(
     else:
         kv_cache_torch_dtype = kv_cache_dtype_str_to_dtype(kv_cache_dtype, model_config)
     return kv_cache_dtype, kv_cache_torch_dtype
+
+
+def _gbsa_fp8_decode_layers(model_config: ModelConfig, enable_a8c4: bool) -> tuple[int, ...]:
+    """Read MiniMax-specific global layer IDs from HF overrides, excluding drafts."""
+    if is_draft_config_context():
+        return ()
+    layers = getattr(model_config.hf_config, "gbsa_fp8_decode_layer_ids", ())
+    num_layers = model_config.hf_text_config.num_hidden_layers
+    if not isinstance(layers, (list, tuple)) or any(
+        type(layer) is not int or not 0 <= layer < num_layers for layer in layers
+    ):
+        raise ValueError(f"gbsa_fp8_decode_layer_ids must be a list of integers in [0, {num_layers})")
+    if len(set(layers)) != len(layers):
+        raise ValueError("gbsa_fp8_decode_layer_ids must be unique")
+    if layers and not enable_a8c4:
+        raise ValueError("gbsa_fp8_decode_layer_ids requires sparse_attention_quant_config.enable_a8c4=true")
+    return tuple(layers)
 
 
 def _cast_for_cache(tensor: torch.Tensor, cache: torch.Tensor) -> torch.Tensor:
@@ -331,6 +348,8 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             vllm_config.model_config,
         )
         self.use_a8c4 = SparseAttentionQuantConfig.from_vllm_config(vllm_config).enable_a8c4
+        fp8_decode_layers = _gbsa_fp8_decode_layers(vllm_config.model_config, self.use_a8c4)
+        self.use_a8c4_decode = self.use_a8c4 and extract_layer_index(prefix) not in fp8_decode_layers
         if self.use_a8c4:
             if (
                 self.head_dim != 128
@@ -356,6 +375,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             topk_blocks=sparse_cfg["sparse_topk_blocks"],
             sparse_block_size=sparse_cfg["sparse_block_size"],
             use_a8c4=self.use_a8c4,
+            use_a8c4_decode=self.use_a8c4_decode,
         )
         self.topk_blocks = sparse_cfg["sparse_topk_blocks"]
         self.sparse_block_size = sparse_cfg["sparse_block_size"]

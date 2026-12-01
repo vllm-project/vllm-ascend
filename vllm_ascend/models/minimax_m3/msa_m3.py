@@ -898,10 +898,9 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
         }
         hardware_profile = get_current_hardware_profile()
         self.reuse_decode_gbsa_metadata = hardware_profile.supports(HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE)
-        self.decode_gbsa_kv_dtype = (
-            torch.uint8 if SparseAttentionQuantConfig.from_vllm_config(vllm_config).enable_a8c4 else kv_cache_spec.dtype
-        )
-        self.decode_gbsa_configs: set[tuple[int, int, int, int]] = set()
+        sparse_quant_config = SparseAttentionQuantConfig.from_vllm_config(vllm_config)
+        self.decode_gbsa_kv_dtype = torch.uint8 if sparse_quant_config.enable_a8c4 else kv_cache_spec.dtype
+        self.decode_gbsa_configs: set[tuple[int, int, int, int, torch.dtype]] = set()
         if (
             self.reuse_decode_gbsa_metadata
             and self.block_size == _MSA_INDEX_BLOCK_SIZE
@@ -917,16 +916,30 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
             context = vllm_config.compilation_config.static_forward_context
             for name in layer_names:
                 layer = context[name]
-                self.decode_gbsa_configs.add((layer.num_heads, layer.num_kv_heads, layer.head_dim, layer.topk_blocks))
+                kv_dtype = self.decode_gbsa_kv_dtype
+                if sparse_quant_config.enable_a8c4 and not layer.use_a8c4_decode:
+                    kv_dtype = kv_cache_spec.dtype
+                self.decode_gbsa_configs.add(
+                    (layer.num_heads, layer.num_kv_heads, layer.head_dim, layer.topk_blocks, kv_dtype)
+                )
         # CANN's fixed output layout is independent of batch size. Each layer
         # configuration/query length can share one persistent buffer across
         # graph sizes: build and forward use the same stream, so copy_ finishes
         # after the preceding forward and before this forward's consumers.
         self.decode_gbsa_metadata_buffers = {
-            (*config, query_len): torch.empty(_GBSA_METADATA_SIZE, dtype=torch.int32, device=device)
+            self._decode_gbsa_buffer_key(config, query_len): torch.empty(
+                _GBSA_METADATA_SIZE, dtype=torch.int32, device=device
+            )
             for config in self.decode_gbsa_configs
             for query_len in self.decode_gbsa_query_lengths
         }
+
+    def _decode_gbsa_buffer_key(
+        self, config: tuple[int, int, int, int, torch.dtype], query_len: int
+    ) -> tuple[Any, ...]:
+        key = (*config[:4], query_len)
+        # Preserve native keys; distinguish FP8 schedules from A8C4 schedules.
+        return key if config[4] == self.decode_gbsa_kv_dtype else (*key, config[4])
 
     def _get_decode_cu_seqlens_q(self, num_reqs: int, query_len: int) -> torch.Tensor:
         if (
@@ -962,7 +975,7 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
             seq_lens = common_attn_metadata.seq_lens[:num_reqs]
             cu_seqlens_q = self._get_decode_cu_seqlens_q(num_reqs, metadata.decode_query_len)
         num_tokens = seq_lens.numel() * metadata.decode_query_len
-        for num_heads, num_kv_heads, head_size, topk in self.decode_gbsa_configs:
+        for num_heads, num_kv_heads, head_size, topk, kv_dtype in self.decode_gbsa_configs:
             key = _decode_gbsa_metadata_key(
                 num_tokens,
                 num_heads,
@@ -970,7 +983,7 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
                 head_size,
                 topk,
                 metadata.decode_query_len,
-                self.decode_gbsa_kv_dtype,
+                kv_dtype,
             )
             schedule = prepare_decode_gbsa_metadata(
                 seq_lens,
@@ -981,10 +994,12 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
                 head_size,
                 topk,
                 metadata.block_table.shape[-1],
-                self.decode_gbsa_kv_dtype,
+                kv_dtype,
             )
             buffer = self.decode_gbsa_metadata_buffers[
-                (num_heads, num_kv_heads, head_size, topk, metadata.decode_query_len)
+                self._decode_gbsa_buffer_key(
+                    (num_heads, num_kv_heads, head_size, topk, kv_dtype), metadata.decode_query_len
+                )
             ]
             buffer.copy_(schedule)
             metadata.gbsa_metadata_cache[key] = buffer
@@ -1121,6 +1136,7 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
         topk_blocks: int,
         sparse_block_size: int,
         use_a8c4: bool = False,
+        use_a8c4_decode: bool | None = None,
     ) -> None:
         if kv_cache_dtype.startswith("fp8") and not get_current_hardware_profile().supports(
             HardwareCapability.FP8_ATTENTION
@@ -1135,6 +1151,7 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
         self.block_size = sparse_block_size
         self._dequant_scale: torch.Tensor | None = None
         self.use_a8c4 = use_a8c4
+        self.use_a8c4_decode = use_a8c4 if use_a8c4_decode is None else use_a8c4_decode
         # The current Union path requires dense FP8 pages.
         self.use_union_attention = not self.use_a8c4 and _can_use_union_attention(
             kv_cache_dtype, num_heads, self.num_kv_heads, head_size, sparse_block_size
@@ -1169,8 +1186,8 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
         if extra_views is not None:
             (k8, _, ks, k4), (v8, _, vs, v4) = extra_views
             prefill_cache = (k8, v8)
-            decode_cache = (k4, v4)
-            fp4_scales = (ks, vs)
+            decode_cache = (k4, v4) if self.use_a8c4_decode else prefill_cache
+            fp4_scales = (ks, vs) if self.use_a8c4_decode else None
         hd = self.head_size
         q = query[:num_tokens].view(-1, self.num_heads, hd)
         out = output[:num_tokens].view(-1, self.num_heads, hd)
