@@ -19,6 +19,8 @@ def _golden(x, w, eps):
 @pytest.mark.skipif(not dist.is_available(), reason="torch.distributed unavailable")
 def test_tp_modes_single_rank():
     """On a single rank all three modes must agree with the local FP32 chain."""
+    if not dist.is_initialized():
+        dist.init_process_group(backend="gloo", rank=0, world_size=1, init_method="tcp://127.0.0.1:29587")
     torch.manual_seed(17)
     x = torch.randn(16, 5120, dtype=torch.float32)
     w = torch.randn(5120, dtype=torch.float32)
@@ -26,6 +28,7 @@ def test_tp_modes_single_rank():
     for mode in ("all_reduce", "replicated", "gather"):
         got = rms_norm_tp(x, w, group=None, mode=mode, use_custom_op=False)
         torch.testing.assert_close(got, gold, rtol=1e-5, atol=1e-6)
+    dist.destroy_process_group()
 
 
 @pytest.mark.skipif(not torch.npu.is_available(), reason="NPU not available")
