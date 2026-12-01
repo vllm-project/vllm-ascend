@@ -334,7 +334,10 @@ def _is_missing_v_shard(shard_key: str, quant_description: dict[str, Any]) -> bo
     if not shard_key.endswith(".v_proj.weight"):
         return False
     shard_prefix = shard_key[: -len("v_proj.weight")]
-    return f"{shard_prefix}q_proj.weight" in quant_description and f"{shard_prefix}k_proj.weight" in quant_description
+    return all(
+        _find_quant_description_key(quant_description, f"{shard_prefix}{projection}") is not None
+        for projection in ("q_proj", "k_proj")
+    )
 
 
 def _find_quant_description_key(quant_description: dict[str, Any], prefix: str) -> str | None:

@@ -425,12 +425,36 @@ class TestAscendModelSlimConfig(TestBase):
     def test_missing_k_eq_v_v_proj_shard_uses_present_shards(self):
         prefix = "model.layers.5.self_attn.qkv_proj"
         fused_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
+        for q_suffix in (".weight", ""):
+            for k_suffix in (".weight", ""):
+                for quant_type in ("W8A8_DYNAMIC", "FLOAT"):
+                    with self.subTest(q_suffix=q_suffix, k_suffix=k_suffix, quant_type=quant_type):
+                        quant_description = {
+                            f"model.layers.5.self_attn.q_proj{q_suffix}": quant_type,
+                            f"model.layers.5.self_attn.k_proj{k_suffix}": quant_type,
+                        }
+                        expected = None if quant_type == "FLOAT" else quant_type
+                        self.assertEqual(get_quant_type_for_layer(quant_description, prefix, fused_mapping), expected)
+
+    def test_missing_k_eq_v_v_proj_still_rejects_mixed_quant_types(self):
+        prefix = "model.layers.5.self_attn.qkv_proj"
+        fused_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
         quant_description = {
-            "model.layers.5.self_attn.q_proj.weight": "W8A8_DYNAMIC",
-            "model.layers.5.self_attn.k_proj.weight": "W8A8_DYNAMIC",
+            "model.layers.5.self_attn.q_proj": "W8A8_DYNAMIC",
+            "model.layers.5.self_attn.k_proj.weight": "FLOAT",
         }
 
-        self.assertEqual(get_quant_type_for_layer(quant_description, prefix, fused_mapping), "W8A8_DYNAMIC")
+        with self.assertRaisesRegex(ValueError, "Not all shards"):
+            get_quant_type_for_layer(quant_description, prefix, fused_mapping)
+
+    def test_missing_required_bare_packed_shards_still_raise(self):
+        prefix = "model.layers.5.self_attn.qkv_proj"
+        fused_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
+        for projection in ("q_proj", "k_proj"):
+            with self.subTest(projection=projection):
+                quant_description = {f"model.layers.5.self_attn.{projection}": "W8A8_DYNAMIC"}
+                with self.assertRaises(KeyError):
+                    get_quant_type_for_layer(quant_description, prefix, fused_mapping)
 
     def test_missing_required_packed_shard_still_raises(self):
         prefix = "model.layers.5.self_attn.qkv_proj"
