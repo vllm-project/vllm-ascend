@@ -9,7 +9,7 @@ import subprocess
 import sys
 import threading
 import time
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -21,6 +21,8 @@ TABLE = "layers.0.engram.embed.weight"
 SCALE = "layers.0.engram.embed.scale"
 GENERATION = "test-generation"
 CLI = (sys.executable, "-m", "vllm_ascend.engram_node_shared")
+# A fresh interpreter imports the Ascend package under contention on CI.
+PROCESS_TIMEOUT = 90
 
 
 @pytest.fixture
@@ -39,56 +41,65 @@ def checkpoint(tmp_path):
     return tmp_path
 
 
-def test_owner_help():
-    result = subprocess.run([*CLI, "--help"], check=True, capture_output=True, text=True, timeout=30)
-    assert "serve,status,wait,drain" in result.stdout
+def run_cli(*args):
+    with patch.object(sys, "argv", [shared.__name__, *args]):
+        shared.main()
 
 
-def test_guarded_drain(checkpoint):
+def test_owner_help(capsys):
+    with pytest.raises(SystemExit) as exit_status:
+        run_cli("--help")
+    assert exit_status.value.code == 0
+    assert "serve,status,wait,drain" in capsys.readouterr().out
+
+
+@pytest.fixture
+def ready_owner(checkpoint, capsys):
     endpoint = str(checkpoint / "owner.sock")
-
-    def control(op, *args, check=True):
-        return subprocess.run(
-            [*CLI, op, "--endpoint", endpoint, "--timeout", "10", *args],
-            check=check,
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-
     with subprocess.Popen(
         [*CLI, "serve", "--model", str(checkpoint), "--endpoint", endpoint, "--generation", GENERATION],
         stdout=subprocess.DEVNULL,
     ) as owner:
         try:
-            control("wait")
-            for option in ("--generation", "--model"):
-                empty = control("drain", option, "", check=False)
-                assert empty.returncode == 2 and "nonempty" in empty.stderr
-                assert shared.request(endpoint, {"op": "status"})["state"] == "ready"
-
-            stale = control("drain", "--generation", "previous", check=False)
-            assert stale.returncode != 0 and "Engram generation mismatch" in stale.stderr
-            assert shared.request(endpoint, {"op": "status"})["state"] == "ready"
-
-            missing = control("drain", "--model", str(checkpoint / "missing"), check=False)
-            assert missing.returncode != 0 and "FileNotFoundError" in missing.stderr
-            assert shared.request(endpoint, {"op": "status"})["state"] == "ready"
-
-            config = checkpoint / "config.json"
-            original = config.read_bytes()
-            config.write_bytes(original + b"\n")
-            wrong_model = control("drain", "--generation", GENERATION, "--model", str(checkpoint), check=False)
-            assert wrong_model.returncode != 0 and "Engram checkpoint mismatch" in wrong_model.stderr
-            assert shared.request(endpoint, {"op": "status"})["state"] == "ready"
-
-            config.write_bytes(original)
-            drained = control("drain", "--generation", GENERATION, "--model", str(checkpoint))
-            assert json.loads(drained.stdout)["state"] == "draining"
-            assert owner.wait(timeout=5) == 0
+            run_cli("wait", "--endpoint", endpoint, "--timeout", str(PROCESS_TIMEOUT))
+            yield owner, json.loads(capsys.readouterr().out)
         finally:
             if owner.poll() is None:
                 owner.kill()
+
+
+def test_guarded_drain(checkpoint, ready_owner, capsys):
+    endpoint = str(checkpoint / "owner.sock")
+    owner, _ = ready_owner
+
+    def drain(*args):
+        run_cli("drain", "--endpoint", endpoint, "--timeout", "10", *args)
+
+    for option in ("--generation", "--model"):
+        with pytest.raises(SystemExit) as exit_status:
+            drain(option, "")
+        assert exit_status.value.code == 2 and "nonempty" in capsys.readouterr().err
+        assert shared.request(endpoint, {"op": "status"})["state"] == "ready"
+
+    with pytest.raises(RuntimeError, match="Engram generation mismatch"):
+        drain("--generation", "previous")
+    assert shared.request(endpoint, {"op": "status"})["state"] == "ready"
+
+    with pytest.raises(FileNotFoundError):
+        drain("--model", str(checkpoint / "missing"))
+    assert shared.request(endpoint, {"op": "status"})["state"] == "ready"
+
+    config = checkpoint / "config.json"
+    original = config.read_bytes()
+    config.write_bytes(original + b"\n")
+    with pytest.raises(RuntimeError, match="Engram checkpoint mismatch"):
+        drain("--generation", GENERATION, "--model", str(checkpoint))
+    assert shared.request(endpoint, {"op": "status"})["state"] == "ready"
+
+    config.write_bytes(original)
+    drain("--generation", GENERATION, "--model", str(checkpoint))
+    assert json.loads(capsys.readouterr().out)["state"] == "draining"
+    assert owner.wait(timeout=PROCESS_TIMEOUT) == 0
 
 
 @pytest.mark.parametrize("fail_load", [False, True])
@@ -189,36 +200,24 @@ def test_release_closes_descriptors_when_exchange_fails(close_peer):
         lease.release()
 
 
-def test_drain_waits_for_disconnected_worker_to_exit(checkpoint):
+def test_drain_waits_for_disconnected_worker_to_exit(checkpoint, ready_owner):
     try:
         os.close(os.pidfd_open(os.getpid()))
     except OSError as exc:
         pytest.skip(f"pidfd_open unavailable: {exc}")
     endpoint = str(checkpoint / "owner.sock")
-    with subprocess.Popen(
-        [*CLI, "serve", "--model", str(checkpoint), "--endpoint", endpoint, "--generation", GENERATION],
-        stdout=subprocess.DEVNULL,
-    ) as owner:
-        try:
-            ready = subprocess.run(
-                [*CLI, "wait", "--endpoint", endpoint, "--timeout", "10"],
-                capture_output=True,
-                text=True,
-                check=True,
-                timeout=15,
-            )
-            status = json.loads(ready.stdout)
-            fingerprint = status["fingerprint"]
-            lease = shared.NodeTableLease(endpoint, GENERATION, fingerprint, TABLE, timeout=2)
-            try:
-                assert lease.metadata["inodes"] == status["backing_inodes"][TABLE]
-                assert not any(os.get_inheritable(fd) for fd in lease.fds)
-                assert [os.pread(fd, 1, 0) for fd in lease.fds] == [b"\x00", b"\x20"]
-            finally:
-                lease.release()
-            assert shared.request(endpoint, {"op": "status"})["active_leases"] == 0
+    owner, status = ready_owner
+    fingerprint = status["fingerprint"]
+    lease = shared.NodeTableLease(endpoint, GENERATION, fingerprint, TABLE, timeout=2)
+    try:
+        assert lease.metadata["inodes"] == status["backing_inodes"][TABLE]
+        assert not any(os.get_inheritable(fd) for fd in lease.fds)
+        assert [os.pread(fd, 1, 0) for fd in lease.fds] == [b"\x00", b"\x20"]
+    finally:
+        lease.release()
+    assert shared.request(endpoint, {"op": "status"})["active_leases"] == 0
 
-            worker_code = """
+    worker_code = """
 import sys
 from vllm_ascend.engram_node_shared import NodeTableLease
 
@@ -226,26 +225,23 @@ lease = NodeTableLease(*sys.argv[1:], timeout=2)
 lease.connection.close()
 sys.stdin.read()
 """
-            with subprocess.Popen(
-                [sys.executable, "-c", worker_code, endpoint, GENERATION, fingerprint, TABLE], stdin=subprocess.PIPE
-            ) as worker:
-                try:
-                    deadline = time.monotonic() + 10
-                    while True:
-                        status = shared.request(endpoint, {"op": "status"}, timeout=2)
-                        if status["stale_leases"] == 1:
-                            break
-                        assert worker.poll() is None and time.monotonic() < deadline
-                        time.sleep(0.05)
-                    draining = shared.request(endpoint, {"op": "drain"}, timeout=2)
-                    assert draining["state"] == "draining"
-                    assert draining["stale_leases"] == 1
-                    with pytest.raises(subprocess.TimeoutExpired):
-                        owner.wait(timeout=1.2)
-                finally:
-                    worker.kill()
-                    worker.wait(timeout=5)
-            assert owner.wait(timeout=5) == 0
+    with subprocess.Popen(
+        [sys.executable, "-c", worker_code, endpoint, GENERATION, fingerprint, TABLE], stdin=subprocess.PIPE
+    ) as worker:
+        try:
+            deadline = time.monotonic() + PROCESS_TIMEOUT
+            while True:
+                status = shared.request(endpoint, {"op": "status"}, timeout=2)
+                if status["stale_leases"] == 1:
+                    break
+                assert worker.poll() is None and time.monotonic() < deadline
+                time.sleep(0.05)
+            draining = shared.request(endpoint, {"op": "drain"}, timeout=2)
+            assert draining["state"] == "draining"
+            assert draining["stale_leases"] == 1
+            with pytest.raises(subprocess.TimeoutExpired):
+                owner.wait(timeout=1.2)
         finally:
-            if owner.poll() is None:
-                owner.kill()
+            worker.kill()
+            worker.wait(timeout=PROCESS_TIMEOUT)
+    assert owner.wait(timeout=PROCESS_TIMEOUT) == 0
