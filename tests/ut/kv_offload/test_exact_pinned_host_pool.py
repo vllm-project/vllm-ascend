@@ -156,9 +156,11 @@ def test_per_tensor_partial_failure_cleans_up_and_falls_back_to_torch(
     fake = _FakeAclHostRuntime(fail_above_bytes=12288, fail_at_call=2)
     monkeypatch.setattr(cpu_npu_mod, "_get_acl_host_runtime", fake.as_runtime)
     torch_calls: list[tuple[tuple[int, int], bool]] = []
+    freed_at_fallback_entry: list[int] = []
     real_zeros = torch.zeros
 
     def _spy_zeros(shape, *, dtype=None, device=None, pin_memory=False):
+        freed_at_fallback_entry.append(len(fake.freed_addrs))
         torch_calls.append((tuple(shape), bool(pin_memory)))
         return real_zeros(shape, dtype=dtype, device=device, pin_memory=False)
 
@@ -171,7 +173,9 @@ def test_per_tensor_partial_failure_cleans_up_and_falls_back_to_torch(
     )
     gc.collect()
 
-    # The partial per-tensor allocation from call 1 must have been freed immediately.
+    # The partial per-tensor allocation from call 1 must already be freed BEFORE
+    # entering the PyTorch fallback path (not merely after the function returns).
+    assert freed_at_fallback_entry == [1, 1]
     assert len(fake.freed_addrs) == 1
     assert torch_calls == [((2, 4096), True), ((2, 4096), True)]
     assert len(tensors) == 2
