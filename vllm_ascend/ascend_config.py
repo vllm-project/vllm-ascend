@@ -943,9 +943,9 @@ class AscendConfig:
             a2_extra_ok = (
                 self.weight_nz_mode != 0
                 and not self.mix_placement
-                and not self.eplb_config.dynamic_eplb
-                and self.eplb_config.num_redundant_experts == 0
-                and self.eplb_config.expert_map_path is None
+                and self.eplb_config.mode != "dynamic"
+                and vc.parallel_config.eplb_config.num_redundant_experts == 0
+                and self.eplb_config.expert_placement_path is None
             )
             if not (self._is_megamoe_supported_by_config(vc) and (not a2_policy or a2_extra_ok)):
                 self.enable_fused_mc2 = 0
