@@ -309,6 +309,11 @@ def _flatten_recurrent_state_indices(
 _MAX_RECURRENT_GDN_DMA_GAP_BYTES = (1 << 32) - 1
 
 
+def _decode_cu_seqlens(actual_seq_lengths: torch.Tensor) -> torch.Tensor:
+    """Build ``cu_seqlens`` for the strided FLA recurrent kernel from per-seq lengths."""
+    return torch.cat((actual_seq_lengths.new_zeros(1), actual_seq_lengths.cumsum(0))).to(torch.int32)
+
+
 def _split_head_first_conv_output(
     output: torch.Tensor, num_k_heads: int, num_v_heads: int
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -667,10 +672,18 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         # fused API receives strided views; fallback inputs remain contiguous.
         use_recoverssm = has_spec_decode and getattr(self, "use_gdn_recoverssm", False)
         use_upstream_recurrent = has_spec_decode and attn_metadata.spec_decode_metadata.use_upstream_recurrent
+        # The native packed-index API rejects an fp32 mamba state (161002).
+        # Qwen3.5/3.6 checkpoints keep fp32 state, so the non-speculative decode
+        # paths (including the dummy decode captured for ACL graphs) must use the
+        # strided FLA kernel as well, not only the speculative path.
+        state_is_fp32 = ssm_state.dtype == torch.float32
         recurrent_dt_bias = getattr(self, "_recurrent_dt_bias_fp32", self.dt_bias)
         fuse_recurrent = (
             # The upstream fallback consumes preprocessed gate/beta and Q/K.
             not use_upstream_recurrent
+            # fp32 state is routed to the strided FLA kernel below; that path
+            # expects the same preprocessed inputs as the other fused fallbacks.
+            and not state_is_fp32
             and not use_recoverssm
             and mixed_qkv.dtype == torch.bfloat16
             and self.head_k_dim == 128
@@ -960,7 +973,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 if not fuse_recurrent:
                     query_spec = l2norm_fwd(query_spec)
                     key_spec = l2norm_fwd(key_spec)
-                if use_upstream_recurrent:
+                if use_upstream_recurrent or state_is_fp32:
                     # The native packed-index API bounds accepted_prev by the
                     # current query length. Reuse vLLM's strided state-table API
                     # for adaptive graphs, whose next query may be only one token.
@@ -1014,21 +1027,38 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             if not fuse_recurrent:
                 query_decode = l2norm_fwd(query_decode.contiguous())
                 key_decode = l2norm_fwd(key_decode.contiguous())
-            core_attn_out_decode = recurrent_gated_delta_rule(
-                query_decode.squeeze(0),
-                key_decode.squeeze(0),
-                value_decode.squeeze(0),
-                ssm_state,
-                g=g_non_spec[:, :num_decode_tokens].squeeze(0),
-                beta=beta_non_spec[:, :num_decode_tokens].squeeze(0),
-                scale=key_decode.shape[-1] ** -0.5,
-                actual_seq_lengths=actual_seq_lengths,
-                ssm_state_indices=_flatten_recurrent_state_indices(
-                    non_spec_state_indices_tensor,
-                    num_decode_tokens,
-                ),
-                **recurrent_fusion_kwargs,
-            ).unsqueeze(0)
+            if state_is_fp32:
+                core_attn_out_decode, _ = fused_recurrent_gated_delta_rule(
+                    q=query_decode,
+                    k=key_decode,
+                    v=value_decode,
+                    g=g_non_spec[:, :num_decode_tokens],
+                    beta=beta_non_spec[:, :num_decode_tokens],
+                    scale=key_decode.shape[-1] ** -0.5,
+                    initial_state=ssm_state,
+                    inplace_final_state=True,
+                    cu_seqlens=_decode_cu_seqlens(actual_seq_lengths),
+                    ssm_state_indices=_flatten_recurrent_state_indices(
+                        non_spec_state_indices_tensor,
+                        num_decode_tokens,
+                    ),
+                )
+            else:
+                core_attn_out_decode = recurrent_gated_delta_rule(
+                    query_decode.squeeze(0),
+                    key_decode.squeeze(0),
+                    value_decode.squeeze(0),
+                    ssm_state,
+                    g=g_non_spec[:, :num_decode_tokens].squeeze(0),
+                    beta=beta_non_spec[:, :num_decode_tokens].squeeze(0),
+                    scale=key_decode.shape[-1] ** -0.5,
+                    actual_seq_lengths=actual_seq_lengths,
+                    ssm_state_indices=_flatten_recurrent_state_indices(
+                        non_spec_state_indices_tensor,
+                        num_decode_tokens,
+                    ),
+                    **recurrent_fusion_kwargs,
+                ).unsqueeze(0)
         else:
             core_attn_out_decode = None
 
@@ -1202,21 +1232,39 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             if not fuse_recurrent:
                 query_non_spec = l2norm_fwd(query_non_spec)
                 key_non_spec = l2norm_fwd(key_non_spec)
-            core_attn_out_non_spec = recurrent_gated_delta_rule(
-                query_non_spec.squeeze(0),
-                key_non_spec.squeeze(0),
-                value_non_spec.squeeze(0),
-                ssm_state,
-                g=g_non_spec.squeeze(0) if g_non_spec is not None else g_non_spec,
-                beta=beta_non_spec.squeeze(0) if beta_non_spec is not None else beta_non_spec,
-                scale=key_non_spec.shape[-1] ** -0.5,
-                actual_seq_lengths=actual_seq_lengths,
-                ssm_state_indices=_flatten_recurrent_state_indices(
-                    non_spec_state_indices_tensor,
-                    num_decode_tokens,
-                ),
-                **recurrent_fusion_kwargs,
-            ).unsqueeze(0)
+            if state_is_fp32:
+                assert g_non_spec is not None and beta_non_spec is not None
+                core_attn_out_non_spec, _ = fused_recurrent_gated_delta_rule(
+                    q=query_non_spec,
+                    k=key_non_spec,
+                    v=value_non_spec,
+                    g=g_non_spec,
+                    beta=beta_non_spec,
+                    scale=key_non_spec.shape[-1] ** -0.5,
+                    initial_state=ssm_state,
+                    inplace_final_state=True,
+                    cu_seqlens=_decode_cu_seqlens(actual_seq_lengths),
+                    ssm_state_indices=_flatten_recurrent_state_indices(
+                        non_spec_state_indices_tensor,
+                        num_decode_tokens,
+                    ),
+                )
+            else:
+                core_attn_out_non_spec = recurrent_gated_delta_rule(
+                    query_non_spec.squeeze(0),
+                    key_non_spec.squeeze(0),
+                    value_non_spec.squeeze(0),
+                    ssm_state,
+                    g=g_non_spec.squeeze(0) if g_non_spec is not None else g_non_spec,
+                    beta=beta_non_spec.squeeze(0) if beta_non_spec is not None else beta_non_spec,
+                    scale=key_non_spec.shape[-1] ** -0.5,
+                    actual_seq_lengths=actual_seq_lengths,
+                    ssm_state_indices=_flatten_recurrent_state_indices(
+                        non_spec_state_indices_tensor,
+                        num_decode_tokens,
+                    ),
+                    **recurrent_fusion_kwargs,
+                ).unsqueeze(0)
         else:
             core_attn_out_non_spec, last_recurrent_state = None, None
 

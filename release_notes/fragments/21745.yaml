@@ -1,0 +1,4 @@
+pr: 21745
+entries:
+  - category: bugfix
+    text: Qwen3.6 W8A8 checkpoints now run on Model Runner V2 - the dense and grouped paths use the fp32 dequant scale, the fp32 mamba state is routed to the strided recurrent kernel, and the grouped-matmul output stays in the model dtype.
