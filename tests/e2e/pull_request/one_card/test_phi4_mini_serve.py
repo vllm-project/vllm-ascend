@@ -105,6 +105,16 @@ def offline_refs():
     finally:
         del llm
         gc.collect()
+        # `del` drops the reference but the caching allocator keeps the
+        # reserved blocks alive; the next fixture in this module starts a
+        # `vllm serve` subprocess on the same NPU at gpu_memory_utilization
+        # 0.8, so hand the HBM back now instead of relying on the
+        # _wait_hbm_free timeout. Same guard as cleanup_dist_env_and_memory
+        # in tests/e2e/conftest.py (never initializes NPU just to clean it).
+        import torch
+
+        if hasattr(torch, "npu") and torch.npu.is_initialized():
+            torch.npu.empty_cache()
     return refs, tok
 
 
