@@ -1,0 +1,6 @@
+pr: 24084
+entries:
+  - category: performance
+    text: >-
+      Reduced host work before layerwise MemCache transfers by preparing cache-block selections
+      while other ranks finish the previous step's writes.
