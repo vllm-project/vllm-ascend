@@ -121,6 +121,9 @@ def pinned_group_stages(kv_cache_config: Any, parallel_config: Any, vllm_config:
             if single_ple and len(sub_spec.shapes) == 1 and getattr(sub_spec, "tp_replicated", False):
                 pinned[group_id] = 0
         elif group.layer_names and all(".mtp." in name for name in group.layer_names):
+            # Legacy fallback for configs that do not tag the spec as draft.
+            # Empty groups are classified by is_draft above; do not pin an
+            # arbitrary empty group here because it may be a target group.
             pinned[group_id] = pp_size - 1
     return pinned
 

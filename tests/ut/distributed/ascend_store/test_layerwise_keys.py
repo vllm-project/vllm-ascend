@@ -158,6 +158,34 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
         self.assertEqual(keys, [builder.make_full_key(1, "hash", 0, 0)])
         self.assertIn("@pp_rank:3@", keys[0])
 
+    def test_pp_empty_non_draft_eagle_group_fails_closed(self):
+        config = self.make_config(4)
+        config.model_config.get_layers_start_end_indices = lambda p: (
+            (0, 2),
+            (2, 4),
+            (4, 6),
+            (6, 7),
+        )[p.rank // p.tensor_parallel_size]
+        cache = self.make_cache_config(1)
+        # An empty group without the draft tag could be a target group that
+        # this stage does not own. Pinning it to the last stage would hide
+        # incomplete KV, so validation must keep rejecting it.
+        cache.kv_cache_groups.append(
+            KVCacheGroupSpec(
+                [],
+                FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype="uint8"),
+                is_eagle_group=True,
+            )
+        )
+        with self.assertRaisesRegex(ValueError, "empty groups"):
+            MooncakeBackend.bind_layerwise_keys(
+                vllm_config=config,
+                kv_cache_config=cache,
+                model_name="model",
+                use_hybrid=True,
+                grouped_block_size=[16, 16],
+            )
+
     def test_dcp_keys_cover_all_workers_and_isolate_topologies(self):
         for pp_size in (1, 2):
             for num_groups in (1, 2):
