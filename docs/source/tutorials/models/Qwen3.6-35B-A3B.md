@@ -38,7 +38,7 @@ It is recommended to download the model weight to the shared directory of multip
 
 ## 4 Installation
 
-### 4.1 Docker Image Installation
+### 4.1 Docker Image Installation {: #41-docker-image-installation }
 
 {% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
 
