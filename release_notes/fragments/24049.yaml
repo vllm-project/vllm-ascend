@@ -1,0 +1,7 @@
+pr: 24049
+entries:
+  - category: feature
+    hardware: [A5]
+    text: >
+      Added the opt-in enable_hisparse_c8_paged_prefill setting on Ascend 950.
+      Eligible mixed HiSparse batches use paged FP8 attention for staged prefill rows to reduce attention overhead.
