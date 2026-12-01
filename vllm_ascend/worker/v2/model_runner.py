@@ -193,6 +193,7 @@ class NPUModelRunner(GPUModelRunner):
                     "DiffusionGemma on Ascend does not support fine-grained LM-head tensor parallelism. "
                     "Set finegrained_tp_config.lmhead_tensor_parallel_size to 1 or omit it."
                 )
+        self.sparse_kv_offload_manager = None
         # GaaD (additional_config["gaad"]): the scheduler plans structured
         # requests' draft rows, and the model drafter runs this many steps.
         self.gaad_draft_tokens: int | None = None
@@ -203,7 +204,6 @@ class NPUModelRunner(GPUModelRunner):
             and vllm_config.speculative_config.num_speculative_tokens
         ):
             self.gaad_draft_tokens = gaad_config.num_draft_tokens(vllm_config.speculative_config.num_speculative_tokens)
-        self.sparse_kv_offload_manager = None
         self.kvpp = KVPPRuntime()
         # Adaptive verification uses this flag to apply FIA-specific query
         # boundary and sequence length padding during FULL graph execution.
@@ -848,7 +848,7 @@ class NPUModelRunner(GPUModelRunner):
                 finish_execution = getattr(self.model_state, "finish_execution", None)
                 if finish_execution is not None:
                     finish_execution(failed=forward_failed)
-        if not dummy_run and not is_profile:
+        if not dummy_run and not is_profile and getattr(self, "gaad_draft_tokens", None) is not None:
             self._cap_gaad_draft_steps()
         if not dummy_run and not is_profile:
             self._maybe_send_draft_kv(scheduler_output)
