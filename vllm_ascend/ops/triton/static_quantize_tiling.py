@@ -1,109 +1,93 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Core partition and UB tile selection for static QINT8 quantization."""
+#
+# Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# This file is a part of the vllm-ascend project.
+#
+"""2D core partition and UB tile selection for static per-tensor QINT8 quantization."""
 
-# Instruction alignment in bytes on Ascend ND DMA.
+from typing import NamedTuple
+
+# Universal Ascend ND DMA alignment in bytes.
 DMA_ALIGNMENT_BYTES = 32
 
+# Conservative UB reserve matching AscendQuantV2 headroom.
+UB_RESERVE_BYTES = 2048
 
-def _cann_ub_bytes(rows: int, columns: int, element_bytes: int, parameter_bytes: int, per_tensor: bool) -> int:
-    """CANN v9.1's explicit buffers, NOT a Triton allocation measurement.
-
-    FP16/BF16 retain a batch of raw input/output and one FP32 work row.
-    FP32 modifies its input batch in place. Channel parameters remain live
-    across all row batches; only low-precision parameters need cast buffers.
-    The Triton lowering must independently demonstrate this buffer reuse.
-    """
-
-    def aligned(size):
-        return (size + DMA_ALIGNMENT_BYTES - 1) // DMA_ALIGNMENT_BYTES * DMA_ALIGNMENT_BYTES
-
-    data = aligned(rows * columns * element_bytes) + aligned(rows * columns)
-    if element_bytes < 4:
-        data += aligned(columns * 4)
-    if per_tensor:
-        # FP16/BF16 use a DMA block and GetValue. FP32 reads a GM scalar.
-        parameters = 2 * aligned(parameter_bytes) if parameter_bytes < 4 else 0
-    else:
-        parameters = 2 * aligned(columns * parameter_bytes)
-        if parameter_bytes < 4:
-            parameters += 2 * aligned(columns * 4)
-    return data + parameters
+# Upper bound on power-of-two BLOCK_ROWS to keep the JIT compile-key set small.
+MAX_BLOCK_ROWS = 64
 
 
-def _cann_ub_factors(
-    row_factor: int,
-    column_factor: int,
-    element_bytes: int,
-    per_tensor: bool,
-    double_cut: bool,
-    ub_bytes: int,
-    cache_line_bytes: int,
-) -> tuple[int, int]:
-    """Translate CalcMaxBaseLen/CalcMaxN/CalcUBFactor, including its reserve.
-
-    These factors describe the original implementation. They are separate
-    from Triton's power-of-two carriers and compiler-owned temporary storage.
-    """
-    reserve_bytes = 2048  # AscendQuantV2::reserveUb_, not a tuned tile size.
-    available = ub_bytes - reserve_bytes
-    cast_bytes = 4 if element_bytes < 4 else 0
-    input_count = 1 if per_tensor else 3  # x, reciprocal, offset.
-    bytes_per_column = input_count * (element_bytes + cast_bytes) + 1
-    line_elements = cache_line_bytes // element_bytes
-    max_columns = available // bytes_per_column // line_elements * line_elements
-    if max_columns < line_elements:
-        raise RuntimeError("UB cannot hold one CANN-aligned static quantization tile")
-    block_columns = (column_factor + line_elements - 1) // line_elements * line_elements
-    if not double_cut and block_columns <= max_columns // 2:
-        parameter_count = 0 if per_tensor else 2
-        remaining = available - block_columns * (parameter_count * (element_bytes + cast_bytes) + cast_bytes)
-        max_rows = max(1, remaining // (element_bytes + 1) // block_columns)
-        return min(row_factor, max_rows), block_columns
-    return 1, min(block_columns, max_columns)
+class QuantizeTilingPlan(NamedTuple):
+    num_cores: int
+    row_factor: int
+    column_factor: int
+    column_cores: int
+    block_rows: int
+    block_cols: int
+    full_columns: bool
 
 
-def _quantize_ub_bytes(
-    rows: int,
-    columns: int,
+def _align_up(size: int, alignment: int = DMA_ALIGNMENT_BYTES) -> int:
+    return (size + alignment - 1) // alignment * alignment
+
+
+def _quantize_ub_bytes(rows: int, columns: int, element_bytes: int, parameter_bytes: int) -> int:
+    """Conservative UB working set for a contiguous 2D [rows, columns] tile with scalar parameters."""
+    tile_elems = rows * columns
+    # Low-precision inputs need an extra FP32 cast buffer alongside two FP32 arithmetic work buffers.
+    fp32_buffers = 3 if element_bytes < 4 else 2
+    data = (
+        _align_up(tile_elems * element_bytes)
+        + fp32_buffers * _align_up(tile_elems * 4)
+        + _align_up(tile_elems * 2)  # FP16 rounded carrier before saturating INT8 cast
+        + _align_up(tile_elems)  # INT8 output
+        + _align_up(tile_elems * 4)  # INT32 tile offsets
+        + _align_up(tile_elems)  # predicate mask
+    )
+    # FP16/BF16 scalar parameters stage two 32-byte DMA blocks.
+    # FP32 reads GM scalars directly.
+    params = 2 * DMA_ALIGNMENT_BYTES if parameter_bytes < 4 else 0
+    return data + params
+
+
+def _quantize_tile_bounds(
+    width: int,
     element_bytes: int,
     parameter_bytes: int,
-    contiguous: bool,
-    parameter_contiguous: bool,
-    per_tensor: bool,
-) -> int:
-    """Conservative carrier working set; verify against each compiled kernel.
+    ub_bytes: int,
+) -> tuple[int, int]:
+    """Return ``(block_cols, max_block_rows)`` for a contiguous row width under ``ub_bytes``."""
+    available = ub_bytes - UB_RESERVE_BYTES
+    if _quantize_ub_bytes(1, DMA_ALIGNMENT_BYTES, element_bytes, parameter_bytes) > available:
+        raise RuntimeError("UB cannot hold one aligned static quantization tile")
 
-    CANN's buffer formula is only the starting point. Triton additionally
-    needs row arithmetic/select temporaries, addressing and masks. A multirow
-    result uses a FP16 carrier before the final INT8 cast: A3's INT8
-    insert_slice otherwise recasts the whole batch twice for every row.
-    Strided DMA stages one 32B block per lane in the observed A3 lowering.
-    This source bound is not a compiler-reported allocation or proof of reuse.
-    """
+    max_row_cols = DMA_ALIGNMENT_BYTES
+    while _quantize_ub_bytes(1, max_row_cols * 2, element_bytes, parameter_bytes) <= available:
+        max_row_cols *= 2
 
-    def aligned(size):
-        return (size + DMA_ALIGNMENT_BYTES - 1) // DMA_ALIGNMENT_BYTES * DMA_ALIGNMENT_BYTES
+    if width > max_row_cols:
+        block_cols = max_row_cols
+    else:
+        block_cols = max(DMA_ALIGNMENT_BYTES, 1 << (width - 1).bit_length())
 
-    data = _cann_ub_bytes(rows, columns, element_bytes, parameter_bytes, per_tensor)
-    if rows == 1 and contiguous and (parameter_contiguous or per_tensor):
-        # The affine row path lowers addresses/tail lengths to scalars. Its
-        # previous physical IR reused the FP32 work row through arithmetic
-        # and casts. Keep its extra row/predicate allowance as a conservative
-        # upper bound after removing the explicit NaN select; do not shrink
-        # the budget without checking the new compiler's buffer allocation.
-        return data + aligned(columns * 4) + aligned((columns + 7) // 8)
-    # Keep up to three FP32 row buffers; only low-precision CANN input has
-    # already contributed one. The actual reuse is checked in physical IR.
-    data += (2 if element_bytes < 4 else 3) * aligned(columns * 4)
-    data += 2 * aligned(columns * 8) + 3 * aligned(columns) + aligned(rows * 8)
-    if rows > 1:
-        data += aligned(rows * columns * 2)
-    if not contiguous:
-        data += 3 * aligned(columns * 8) + aligned(rows * columns * DMA_ALIGNMENT_BYTES)
-    if not per_tensor and not parameter_contiguous:
-        data += 2 * aligned(columns * (8 + DMA_ALIGNMENT_BYTES))
-    return data
+    max_block_rows = 1
+    while (
+        max_block_rows * 2 <= MAX_BLOCK_ROWS
+        and _quantize_ub_bytes(max_block_rows * 2, block_cols, element_bytes, parameter_bytes) <= available
+    ):
+        max_block_rows *= 2
+    return block_cols, max_block_rows
 
 
 def _quantize_tiling(
@@ -111,90 +95,39 @@ def _quantize_tiling(
     width: int,
     element_bytes: int,
     parameter_bytes: int,
-    contiguous: bool,
-    parameter_contiguous: bool,
-    per_tensor: bool,
     vector_cores: int,
     ub_bytes: int,
-    cache_line_bytes: int,
-) -> dict[str, int]:
-    """Resource-sized row tasks, then CANN partitioning and UB factors.
+) -> QuantizeTilingPlan:
+    """Partition contiguous 2D ``[rows, width]`` work across vector cores and UB tiles.
 
-    Source: CANN v9.1 AscendQuantV2 CalcTiling/GetCoreNum/CalcBlockFactor.
-    Scalar parameters use logical [1, numel]; channel parameters use
-    [prod(shape[:-1]), shape[-1]]. For contiguous channel input with fewer
-    rows than cores, avoid splitting each UB-sized row piece into many small
-    programs. This is a Triton scheduling choice, not CANN's hardware-pool
-    policy. At least one row per hardware core, strided layouts and scalar
-    parameters retain the original pool and its established batch behavior.
-    UB factors follow CalcUBFactor/CalcUBFactorDoubleCut. Power-of-two
-    carriers are accounted separately, without changing core ownership.
-    Original buffer sizes do not prove the compiler reuses Triton buffers.
+    Keep small-row inputs (``rows < vector_cores``) from splitting UB-sized rows across
+    excess cores; split columns only across whole ``block_cols`` tiles so column offsets
+    from each row start are multiples of 32 bytes and ``full_columns`` depends solely on ``(width, block_cols)``.
     """
-    core_pool = vector_cores
-    if contiguous and parameter_contiguous and not per_tensor and rows < vector_cores:
-        _, row_columns = _cann_ub_factors(1, width, element_bytes, False, False, ub_bytes, cache_line_bytes)
-        row_columns = 1 << (row_columns.bit_length() - 1)
-        while _quantize_ub_bytes(1, row_columns, element_bytes, parameter_bytes, True, True, False) > ub_bytes - 2048:
-            if row_columns == DMA_ALIGNMENT_BYTES:
-                raise RuntimeError("UB cannot hold one aligned static quantization tile")
-            row_columns //= 2
-        row_pieces = (width + row_columns - 1) // row_columns
-        core_pool = min(vector_cores, rows * row_pieces)
+    block_cols, max_block_rows = _quantize_tile_bounds(width, element_bytes, parameter_bytes, ub_bytes)
+    column_units = (width + block_cols - 1) // block_cols
 
-    def active(parts, pool):
-        work = (parts + pool - 1) // pool
-        return (parts + work - 1) // work
-
-    line_elements = cache_line_bytes // element_bytes
-    column_units = (width + line_elements - 1) // line_elements
-    # CANN GetNewShape0 binds short output rows on non-V220 architectures.
-    row_bind = (
-        (DMA_ALIGNMENT_BYTES + width - 1) // width if cache_line_bytes != 512 and width < DMA_ALIGNMENT_BYTES else 1
-    )
-    partition_rows = (rows + row_bind - 1) // row_bind
-    row_cores, column_cores = active(partition_rows, core_pool), active(column_units, core_pool)
-    if row_cores >= column_cores:
-        cores, row_factor = row_cores, (partition_rows + row_cores - 1) // row_cores * row_bind
-        column_factor, column_cores = width, 1
+    if rows >= vector_cores:
+        row_factor = (rows + vector_cores - 1) // vector_cores
+        row_cores = (rows + row_factor - 1) // row_factor
+        column_cores = 1
+        column_factor = width
     else:
-        cores, row_factor = column_cores, rows
-        column_factor = (column_units + column_cores - 1) // column_cores * line_elements
-    # The width guard is CANN's g_BlockSize (32), not a preferred tile size.
-    double_cut = False
-    if cores < core_pool and rows > 1 and width > DMA_ALIGNMENT_BYTES and core_pool // rows:
-        double_columns = active(column_units, core_pool // rows)
-        if rows * double_columns > cores:
-            cores, row_factor, column_cores = rows * double_columns, 1, double_columns
-            column_factor = (column_units + column_cores - 1) // column_cores * line_elements
-            double_cut = True
+        row_cores = rows
+        row_factor = 1
+        max_col_cores = min(column_units, vector_cores // rows)
+        tiles_per_core = (column_units + max_col_cores - 1) // max_col_cores
+        column_cores = (column_units + tiles_per_core - 1) // tiles_per_core
+        column_factor = width if column_cores == 1 else tiles_per_core * block_cols
 
-    base_rows, base_columns = _cann_ub_factors(
-        row_factor, column_factor, element_bytes, per_tensor, double_cut, ub_bytes, cache_line_bytes
+    num_cores = row_cores * column_cores
+    block_rows = 1 << (min(max_block_rows, row_factor).bit_length() - 1)
+    return QuantizeTilingPlan(
+        num_cores=num_cores,
+        row_factor=row_factor,
+        column_factor=column_factor,
+        column_cores=column_cores,
+        block_rows=block_rows,
+        block_cols=block_cols,
+        full_columns=width % block_cols == 0,
     )
-    # A smaller power-of-two column carrier never exceeds the original
-    # column buffer. Rows may have a masked tail, so account their carrier.
-    block_columns = 1 << (base_columns.bit_length() - 1)
-    block_rows = 1 << (base_rows - 1).bit_length()
-    while (
-        _quantize_ub_bytes(
-            block_rows, block_columns, element_bytes, parameter_bytes, contiguous, parameter_contiguous, per_tensor
-        )
-        > ub_bytes - 2048
-    ):
-        if block_rows > 1:
-            block_rows //= 2
-            base_rows = min(base_rows, block_rows)
-        elif block_columns > DMA_ALIGNMENT_BYTES:
-            block_columns //= 2
-        else:
-            raise RuntimeError("UB cannot hold one aligned static quantization tile")
-    return {
-        "NUM_CORES": cores,
-        "ROW_FACTOR": row_factor,
-        "COLUMN_FACTOR": column_factor,
-        "COLUMN_CORES": column_cores,
-        "BASE_N": base_rows,
-        "BLOCK_ROWS": block_rows,
-        "BLOCK_COLS": block_columns,
-    }

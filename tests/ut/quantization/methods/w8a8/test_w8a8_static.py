@@ -1,4 +1,4 @@
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 import torch
 
@@ -42,7 +42,12 @@ class TestAscendW8A8LinearMethod(TestBase):
                 layer.deq_scale = torch.ones(4)
                 layer.quant_bias = None
                 layer.params_dtype = torch.float32
-                method.process_weights_after_loading(layer)
+                with patch("vllm_ascend.ops.triton.static_quantize.register_static_quantize_warmup") as register_warmup:
+                    method.process_weights_after_loading(layer)
+                if use_triton:
+                    register_warmup.assert_called_once_with(dtype=torch.float32, width=8)
+                else:
+                    register_warmup.assert_not_called()
                 # Weight switching can replace these tensors after initialization.
                 layer.aclnn_input_scale_reciprocal = torch.full((8,), 2.0)
                 x = torch.ones(3, 8)
@@ -62,6 +67,42 @@ class TestAscendW8A8LinearMethod(TestBase):
                     self.assertIs(chosen.call_args.args[-2], layer.aclnn_input_scale_reciprocal)
                     other.assert_not_called()
                     self.assertEqual(matmul.call_count, 3)
+
+    @patch("vllm_ascend.quantization.methods.w8a8.w8a8_static.maybe_trans_nz", side_effect=identity)
+    @patch("vllm_ascend.quantization.methods.w8a8.w8a8_static.get_ascend_config")
+    @patch("vllm_ascend.quantization.methods.w8a8.w8a8_static.HAS_TRITON", True)
+    def test_pcp_weight_sharding_registers_local_and_full_warmup_widths(self, get_config, trans_nz):
+        from vllm_ascend.weight_switch.linear import WeightLoadPartition, WeightSwitchConfig
+
+        get_config.return_value = Mock(enable_oproj_triton_quant=True, enable_indexer_q_triton_quant=False)
+        with patch("vllm_ascend.quantization.methods.w8a8.w8a8_static.get_current_vllm_config"):
+            method = AscendW8A8LinearMethod()
+        layer = torch.nn.Module()
+        layer.prefix = "model.layers.0.self_attn.o_proj"
+        layer.input_size_per_partition = 16
+        weight = torch.nn.Parameter(torch.ones(4, 16, dtype=torch.int8), requires_grad=False)
+        weight.input_dim = 1
+        weight.weight_loader = Mock()
+        layer.weight = weight
+        layer.input_scale = torch.ones(1, dtype=torch.bfloat16)
+        layer.input_offset = torch.zeros(1, dtype=torch.int8)
+        layer.weight_scale = torch.ones(4, 1, dtype=torch.bfloat16)
+        layer.weight_offset = torch.zeros(4, 1, dtype=torch.bfloat16)
+        layer.deq_scale = torch.ones(4, dtype=torch.float32)
+        layer.quant_bias = None
+        layer.params_dtype = torch.bfloat16
+
+        method.prepare_layer_for_parallel_weight_load(
+            layer,
+            WeightSwitchConfig(group=Mock(), world_size=2, rank=0, shard_axis="input"),
+            WeightLoadPartition(world_size=2, rank=0),
+        )
+        with patch("vllm_ascend.ops.triton.static_quantize.register_static_quantize_warmup") as register_warmup:
+            method.process_weights_after_loading(layer)
+        self.assertEqual(
+            register_warmup.call_args_list,
+            [call(dtype=torch.bfloat16, width=8), call(dtype=torch.bfloat16, width=16)],
+        )
 
     def test_get_weight(self):
         sizes = [(64, 128), (256, 512), (1024, 2048), (1, 1)]

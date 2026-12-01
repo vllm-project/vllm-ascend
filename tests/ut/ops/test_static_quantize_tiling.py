@@ -1,179 +1,259 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+#
+# Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# This file is a part of the vllm-ascend project.
+#
+import inspect
 import itertools
 import unittest
+from collections.abc import Iterator
+from unittest.mock import Mock, patch
 
+import torch
+
+from tests.ut.model_executor.warmup.helpers import make_registry
+from vllm_ascend.ops.triton import static_quantize as sq
 from vllm_ascend.ops.triton.static_quantize_tiling import (
-    _cann_ub_bytes,
-    _cann_ub_factors,
+    DMA_ALIGNMENT_BYTES,
+    MAX_BLOCK_ROWS,
+    UB_RESERVE_BYTES,
+    QuantizeTilingPlan,
+    _quantize_tile_bounds,
     _quantize_tiling,
     _quantize_ub_bytes,
 )
 
 
-def covered_indices(plan, rows, width):
-    for core in range(plan["NUM_CORES"]):
-        row_start = core // plan["COLUMN_CORES"] * plan["ROW_FACTOR"]
-        column_start = core % plan["COLUMN_CORES"] * plan["COLUMN_FACTOR"]
-        row_end = min(row_start + plan["ROW_FACTOR"], rows)
-        column_end = min(column_start + plan["COLUMN_FACTOR"], width)
-        for column_tile in range(0, plan["COLUMN_FACTOR"], plan["BLOCK_COLS"]):
-            for row_batch in range(row_start, row_end, plan["BASE_N"]):
-                for row in range(row_batch, min(row_batch + plan["BASE_N"], row_end)):
+def _covered_indices(plan: QuantizeTilingPlan, rows: int, width: int) -> Iterator[int]:
+    for core in range(plan.num_cores):
+        row_start = core // plan.column_cores * plan.row_factor
+        column_start = core % plan.column_cores * plan.column_factor
+        row_end = min(row_start + plan.row_factor, rows)
+        column_end = min(column_start + plan.column_factor, width)
+        for column_tile in range(0, column_end - column_start, plan.block_cols):
+            for row_batch in range(row_start, row_end, plan.block_rows):
+                for row in range(row_batch, min(row_batch + plan.block_rows, row_end)):
                     for column in range(
-                        column_start + column_tile, min(column_start + column_tile + plan["BLOCK_COLS"], column_end)
+                        column_start + column_tile,
+                        min(column_start + column_tile + plan.block_cols, column_end),
                     ):
                         yield row * width + column
 
 
 class QuantizeTilingTests(unittest.TestCase):
-    def make_plan(
+    def _make_plan(
         self,
-        rows,
-        width,
-        element_bytes=2,
-        parameter_bytes=2,
-        contiguous=True,
-        parameter_contiguous=True,
-        per_tensor=False,
-        cores=48,
-        ub=196608,
-        line=512,
-    ):
-        return _quantize_tiling(
-            rows, width, element_bytes, parameter_bytes, contiguous, parameter_contiguous, per_tensor, cores, ub, line
-        )
+        rows: int,
+        width: int,
+        element_bytes: int = 2,
+        parameter_bytes: int = 2,
+        cores: int = 48,
+        ub: int = 196608,
+    ) -> QuantizeTilingPlan:
+        return _quantize_tiling(rows, width, element_bytes, parameter_bytes, cores, ub)
 
-    def test_strided_layouts_keep_original_cann_core_partition(self):
-        # CANN v9.1 source / trace: hardware pool 48 gives 6 rows x 8
-        # column cores for these shapes. This is an original-source fixture,
-        # not a model-specific policy in the production planner.
-        for width in (8192, 2048):
-            for contiguous, parameter_contiguous in itertools.product((False, True), repeat=2):
-                if contiguous and parameter_contiguous:
-                    continue
-                original = self.make_plan(6, width, contiguous=contiguous, parameter_contiguous=parameter_contiguous)
-                self.assertEqual(
-                    (
-                        original["NUM_CORES"],
-                        original["ROW_FACTOR"],
-                        original["COLUMN_CORES"],
-                        original["COLUMN_FACTOR"],
-                    ),
-                    (48, 1, 8, width // 8),
-                )
-                self.assertEqual(
-                    (original["BASE_N"], original["BLOCK_ROWS"], original["BLOCK_COLS"]), (1, 1, width // 8)
-                )
-        row = self.make_plan(67, 17)
-        self.assertEqual((row["NUM_CORES"], row["ROW_FACTOR"], row["COLUMN_CORES"]), (34, 2, 1))
-        column = self.make_plan(1, 4097, contiguous=False)
-        self.assertEqual((column["NUM_CORES"], column["ROW_FACTOR"], column["COLUMN_CORES"]), (17, 1, 17))
-        legacy = self.make_plan(10, 17, line=256)
-        self.assertEqual((legacy["NUM_CORES"], legacy["ROW_FACTOR"]), (5, 2))
-        self.assertEqual(set(covered_indices(legacy, 10, 17)), set(range(170)))
-
-    def test_small_contiguous_rows_use_resource_sized_tasks(self):
-        # Expected consequences of the measured 196608B UB / 48-core resource
-        # plan, not shape guards. A wider row requires more UB-sized pieces.
+    def test_small_rows_use_resource_sized_tasks(self) -> None:
+        # Small-row decode batches avoid splitting UB-sized rows across excess cores.
         for rows, width, cores, column_factor in (
             (6, 8192, 6, 8192),
             (6, 2048, 6, 2048),
             (7, 16384, 14, 8192),
             (1, 65536, 8, 8192),
         ):
-            plan = self.make_plan(rows, width)
-            self.assertEqual((plan["NUM_CORES"], plan["COLUMN_FACTOR"]), (cores, column_factor))
-            self.assertEqual(sorted(covered_indices(plan, rows, width)), list(range(rows * width)))
-        # Capacity, rather than an element-count constant, changes the pool.
-        normal = self.make_plan(3, 16384)
-        larger_ub = self.make_plan(3, 16384, ub=393216)
-        self.assertEqual((normal["NUM_CORES"], larger_ub["NUM_CORES"]), (6, 3))
-        self.assertGreater(larger_ub["BLOCK_COLS"], normal["BLOCK_COLS"])
+            plan = self._make_plan(rows, width)
+            self.assertEqual((plan.num_cores, plan.column_factor), (cores, column_factor))
+            self.assertEqual(sorted(_covered_indices(plan, rows, width)), list(range(rows * width)))
+
+        # Larger UB increases block_cols and reduces required column cores.
+        normal = self._make_plan(3, 16384)
+        larger_ub = self._make_plan(3, 16384, ub=393216)
+        self.assertEqual((normal.num_cores, larger_ub.num_cores), (6, 3))
+        self.assertGreater(larger_ub.block_cols, normal.block_cols)
+
         for cores in (7, 13, 48):
-            plan = self.make_plan(5, 8193, cores=cores)
-            self.assertLessEqual(plan["NUM_CORES"], cores)
-            self.assertEqual(sorted(covered_indices(plan, 5, 8193)), list(range(5 * 8193)))
+            plan = self._make_plan(5, 8193, cores=cores)
+            self.assertLessEqual(plan.num_cores, cores)
+            self.assertEqual(sorted(_covered_indices(plan, 5, 8193)), list(range(5 * 8193)))
 
-    def test_cann_dtype_specific_buffers_not_one_bytes_per_element_constant(self):
-        # Independent InitBuffer totals from the v9.1 FP16/BF16/FP32 headers.
-        # BF16/FP16: batch x/y + one FP32 work row + raw/FP32 parameters.
-        self.assertEqual(_cann_ub_bytes(3, 256, 2, 2, False), (3 * 3 + 4 + 12) * 256)
-        # FP32: batch input is reused as its work buffer, parameters need no cast.
-        self.assertEqual(_cann_ub_bytes(3, 256, 4, 4, False), (3 * 5 + 8) * 256)
-        # Scalar BF16 parameters occupy two 32B buffers; FP32 reads GM scalars.
-        self.assertEqual(_cann_ub_bytes(1, 256, 2, 2, True), 7 * 256 + 64)
-        self.assertEqual(_cann_ub_bytes(1, 256, 4, 4, True), 5 * 256)
+    def test_multi_row_prefill_and_smaller_ub(self) -> None:
+        large = self._make_plan(257, 16387, cores=7)
+        small = self._make_plan(257, 16387, cores=7, ub=8192)
+        self.assertEqual(
+            (large.num_cores, large.row_factor, large.column_factor, large.column_cores),
+            (small.num_cores, small.row_factor, small.column_factor, small.column_cores),
+        )
+        self.assertLess(small.block_cols, large.block_cols)
+        self.assertGreater(small.column_factor, small.block_cols)
 
-    def test_original_calc_ub_factor_reference(self):
-        factors = _cann_ub_factors
-        # These are evaluated from the original CANN formulas with its actual
-        # 196608-byte UB and 2048-byte reserve, before Triton carrier rounding.
-        for dtype_bytes, per_tensor, expected in (
-            (2, False, 10240),
-            (4, False, 14848),
-            (2, True, 27648),
-            (4, True, 38912),
-        ):
-            self.assertEqual(factors(1, 1 << 20, dtype_bytes, per_tensor, False, 196608, 512), (1, expected))
-        self.assertEqual(factors(11, 17, 2, False, False, 196608, 512), (11, 256))
-        self.assertEqual(factors(3, 8192, 2, False, False, 196608, 512), (1, 8192))
-        self.assertEqual(factors(1, 1024, 2, False, True, 196608, 512), (1, 1024))
+        prefill = self._make_plan(513, 2048, cores=48)
+        self.assertGreater(prefill.block_rows, 1)
+        self.assertEqual(prefill.block_cols, 2048)
+        self.assertTrue(prefill.full_columns)
+        self.assertEqual(sorted(_covered_indices(prefill, 513, 2048)), list(range(513 * 2048)))
 
-    def test_smaller_ub_adds_tiles_without_changing_core_ownership(self):
-        large = self.make_plan(257, 16387, cores=7)
-        small = self.make_plan(257, 16387, cores=7, ub=8192)
-        for field in ("NUM_CORES", "ROW_FACTOR", "COLUMN_FACTOR", "COLUMN_CORES"):
-            self.assertEqual(large[field], small[field])
-        self.assertLess(small["BLOCK_COLS"], large["BLOCK_COLS"])
-        self.assertGreater(small["COLUMN_FACTOR"], small["BLOCK_COLS"])
-        many_rows = self.make_plan(513, 17, cores=1)
-        self.assertEqual(many_rows["ROW_FACTOR"], 513)
-        self.assertEqual(set(covered_indices(many_rows, 513, 17)), set(range(513 * 17)))
-        self.assertGreater(many_rows["BASE_N"], 1)
-        self.assertGreaterEqual(many_rows["BLOCK_ROWS"], many_rows["BASE_N"])
+        many_rows = self._make_plan(513, 17, cores=1)
+        self.assertEqual(many_rows.row_factor, 513)
+        self.assertEqual(many_rows.block_rows, MAX_BLOCK_ROWS)
+        self.assertEqual(set(_covered_indices(many_rows, 513, 17)), set(range(513 * 17)))
+
+        trimmed = self._make_plan(67, 17, cores=48)
+        self.assertEqual((trimmed.num_cores, trimmed.row_factor, trimmed.column_cores), (34, 2, 1))
+        self.assertEqual(trimmed.block_rows, 2)
+
         with self.assertRaisesRegex(RuntimeError, "UB cannot hold"):
-            self.make_plan(1, 17, ub=1)
+            self._make_plan(1, 17, ub=1)
 
-    def test_core_and_ub_tails_cover_every_output_once(self):
-        cases = ((1, 31), (2, 33), (3, 257), (7, 1001), (67, 17), (5, 8193), (1, 65539))
+    def test_core_and_ub_tails_cover_every_output_once(self) -> None:
+        cases = (
+            (1, 1),
+            (1, 31),
+            (2, 33),
+            (3, 257),
+            (7, 1536),
+            (67, 17),
+            (5, 8193),
+            (129, 2048),
+            (1, 65539),
+        )
         for rows, width in cases:
-            for cores, element_bytes, contiguous, parameter_contiguous, ub in itertools.product(
-                (1, 7, 48), (2, 4), (True, False), (True, False), (8192, 196608)
-            ):
-                with self.subTest(
-                    rows=rows,
-                    width=width,
-                    cores=cores,
-                    dtype_bytes=element_bytes,
-                    contiguous=contiguous,
-                    parameter_contiguous=parameter_contiguous,
-                    ub=ub,
-                ):
-                    scalar = rows == 1
-                    plan = self.make_plan(
-                        rows, width, element_bytes, element_bytes, contiguous, parameter_contiguous, scalar, cores, ub
-                    )
-                    covered = list(covered_indices(plan, rows, width))
+            for cores, element_bytes, ub in itertools.product((1, 7, 48), (2, 4), (8192, 196608)):
+                with self.subTest(rows=rows, width=width, cores=cores, dtype_bytes=element_bytes, ub=ub):
+                    plan = self._make_plan(rows, width, element_bytes, element_bytes, cores, ub)
+                    covered = list(_covered_indices(plan, rows, width))
                     self.assertEqual(len(covered), rows * width)
                     self.assertEqual(set(covered), set(range(rows * width)))
-                    self.assertLessEqual(plan["NUM_CORES"], cores)
-                    self.assertGreater(plan["NUM_CORES"], 0)
-                    self.assertEqual(plan["BLOCK_COLS"] & (plan["BLOCK_COLS"] - 1), 0)
-                    self.assertEqual(plan["BLOCK_COLS"] % 32, 0)
+                    self.assertLessEqual(plan.num_cores, cores)
+                    self.assertGreater(plan.num_cores, 0)
+                    self.assertEqual(plan.block_cols & (plan.block_cols - 1), 0)
+                    self.assertEqual(plan.block_cols % DMA_ALIGNMENT_BYTES, 0)
+                    self.assertEqual(plan.block_rows & (plan.block_rows - 1), 0)
+                    self.assertGreaterEqual(plan.block_rows, 1)
+                    self.assertLessEqual(plan.block_rows, MAX_BLOCK_ROWS)
+                    self.assertEqual(plan.full_columns, width % plan.block_cols == 0)
                     self.assertLessEqual(
-                        _cann_ub_bytes(plan["BLOCK_ROWS"], plan["BLOCK_COLS"], element_bytes, element_bytes, scalar),
-                        ub - 2048,
+                        _quantize_ub_bytes(plan.block_rows, plan.block_cols, element_bytes, element_bytes),
+                        ub - UB_RESERVE_BYTES,
                     )
-                    self.assertLessEqual(
-                        _quantize_ub_bytes(
-                            plan["BLOCK_ROWS"],
-                            plan["BLOCK_COLS"],
-                            element_bytes,
-                            element_bytes,
-                            contiguous,
-                            parameter_contiguous,
-                            scalar,
-                        ),
-                        ub - 2048,
-                    )
+                    if plan.full_columns:
+                        for col_core in range(plan.column_cores):
+                            col_start = col_core * plan.column_factor
+                            col_end = min(col_start + plan.column_factor, width)
+                            self.assertGreater(col_end - col_start, 0)
+                            self.assertEqual((col_end - col_start) % plan.block_cols, 0)
+
+
+class StaticQuantizeKernelTests(unittest.TestCase):
+    def test_warmup_keys_registration_and_dynamic_row_launch(self) -> None:
+        registry = make_registry()
+        sq.register_static_quantize_warmup(torch.bfloat16, 2048)
+        self.assertEqual(len(registry), 0)
+        with registry.activate():
+            sq.register_static_quantize_warmup(torch.bfloat16, 2048)
+            sq.register_static_quantize_warmup(torch.bfloat16, 2048)
+        self.assertEqual(len(registry), 1)
+
+        if hasattr(sq._static_quantize_kernel, "params"):
+            params = {p.name: p for p in sq._static_quantize_kernel.params}
+            for name in ("num_rows", "num_cols", "row_factor", "column_factor", "column_cores"):
+                self.assertTrue(params[name].do_not_specialize)
+            for name in ("x_ptr", "reciprocal_ptr", "offset_ptr"):
+                self.assertTrue(params[name].do_not_specialize_on_alignment)
+
+        owner = sq.StaticQuantizeKernel()
+        kernel = Mock()
+        kernel.arg_names = list(inspect.signature(getattr(owner.kernel, "fn", owner.kernel)).parameters)
+        launch = Mock()
+        kernel.__getitem__ = Mock(return_value=launch)
+        owner.kernel = kernel
+
+        with (
+            patch.object(sq, "_STATIC_QUANTIZE_KERNEL", owner),
+            patch.object(sq, "init_device_properties_triton"),
+            patch.object(sq, "get_ub_size_bytes", return_value=196608),
+            patch.object(sq, "get_vectorcore_num", return_value=48),
+            patch.object(sq, "is_internal_npu_format", return_value=False),
+        ):
+            block_cols, max_block_rows = _quantize_tile_bounds(2048, 2, 2, 196608)
+            self.assertEqual((block_cols, max_block_rows), (2048, 4))
+            keys = owner.get_warmup_keys(dtype=torch.bfloat16, width=2048)
+            self.assertEqual([key.block_rows for key in keys], [1, 2, 4])
+            self.assertTrue(all(key.block_cols == 2048 and key.full_columns for key in keys))
+            for key in keys:
+                owner.compile(key)
+            self.assertEqual(kernel.warmup.call_count, len(keys))
+            kernel.__getitem__.assert_not_called()
+            self.assertTrue(all(call.kwargs["enable_fp_fusion"] is False for call in kernel.warmup.call_args_list))
+            self.assertTrue(all(call.kwargs["multibuffer"] is False for call in kernel.warmup.call_args_list))
+
+            reciprocal = torch.ones(2048, dtype=torch.bfloat16)
+            offset = torch.zeros(2048, dtype=torch.bfloat16)
+            warmed = set(keys)
+            for rows in (1, 3, 6, 17, 65, 129, 513):
+                launch.reset_mock()
+                x = torch.ones((rows, 2048), dtype=torch.bfloat16)
+                out = sq.quantize(x, reciprocal, offset)
+                self.assertEqual((out.shape, out.dtype), (x.shape, torch.int8))
+                kwargs = launch.call_args.kwargs
+                self.assertIs(kwargs["reciprocal_ptr"], reciprocal)
+                self.assertIs(kwargs["offset_ptr"], offset)
+                self.assertEqual((kwargs["num_rows"], kwargs["num_cols"]), (rows, 2048))
+                runtime_key = owner.CompileKey(
+                    x_dtype=x.dtype,
+                    param_dtype=reciprocal.dtype,
+                    block_rows=kwargs["BLOCK_ROWS"],
+                    block_cols=kwargs["BLOCK_COLS"],
+                    full_columns=kwargs["FULL_COLUMNS"],
+                )
+                self.assertIn(runtime_key, warmed)
+
+    def test_fast_path_fallback_and_empty_early_exit(self) -> None:
+        reciprocal = torch.ones(8, dtype=torch.bfloat16)
+        offset = torch.zeros(8, dtype=torch.bfloat16)
+        with (
+            patch.object(sq, "_STATIC_QUANTIZE_KERNEL") as kernel,
+            patch.object(sq, "is_internal_npu_format", return_value=False),
+            patch.object(sq.torch_npu, "npu_quantize", create=True) as native,
+        ):
+            for shape in ((0, 8), (5, 0)):
+                out = sq.quantize(torch.empty(shape, dtype=torch.bfloat16), reciprocal, offset)
+                self.assertEqual((out.shape, out.dtype), (shape, torch.int8))
+                self.assertTrue(out.is_contiguous())
+            kernel.assert_not_called()
+            native.assert_not_called()
+
+        fallback_inputs = (
+            torch.ones(8, dtype=torch.bfloat16),
+            torch.ones((2, 2, 8), dtype=torch.bfloat16),
+            torch.ones((4, 16), dtype=torch.bfloat16)[:, ::2],
+            torch.ones((4, 8), dtype=torch.float64),
+        )
+        for x in fallback_inputs:
+            with (
+                patch.object(sq, "_STATIC_QUANTIZE_KERNEL") as kernel,
+                patch.object(sq, "is_internal_npu_format", return_value=False),
+                patch.object(sq.torch_npu, "npu_quantize", create=True, return_value="native") as native,
+            ):
+                self.assertEqual(sq.quantize(x, reciprocal, offset), "native")
+                native.assert_called_once_with(x, reciprocal, offset, torch.qint8, -1, False)
+                kernel.assert_not_called()
+
+        x = torch.ones((4, 8), dtype=torch.bfloat16)
+        with (
+            patch.object(sq, "_STATIC_QUANTIZE_KERNEL") as kernel,
+            patch.object(sq, "is_internal_npu_format", return_value=True),
+            patch.object(sq.torch_npu, "npu_quantize", create=True, return_value="native") as native,
+        ):
+            self.assertEqual(sq.quantize(x, reciprocal, offset), "native")
+            native.assert_called_once_with(x, reciprocal, offset, torch.qint8, -1, False)
+            kernel.assert_not_called()

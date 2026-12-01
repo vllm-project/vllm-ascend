@@ -43,6 +43,12 @@ class AscendW8A8LinearMethod(AscendLinearScheme):
     def __init__(self) -> None:
         self.quant_method = get_current_vllm_config().quant_config.get_name()
         self.use_triton_quant = False
+        self._full_input_width: int | None = None
+
+    def prepare_layer_for_parallel_weight_load(self, layer: torch.nn.Module, config: Any, load_partition: Any):
+        state = super().prepare_layer_for_parallel_weight_load(layer, config, load_partition)
+        self._full_input_width = state.input_size_per_partition_before
+        return state
 
     weight_switch_gather_specs = (WeightSwitchGatherSpec("weight"),)
     weight_switch_output_gather_specs = (
@@ -151,6 +157,12 @@ class AscendW8A8LinearMethod(AscendLinearScheme):
         layer.aclnn_input_offset = torch.nn.Parameter(
             layer.input_offset.data.repeat(expanding_factor), requires_grad=False
         ).to(layer.aclnn_input_scale.dtype)
+        if self.use_triton_quant:
+            from vllm_ascend.ops.triton.static_quantize import register_static_quantize_warmup
+
+            register_static_quantize_warmup(dtype=layer.aclnn_input_scale.dtype, width=expanding_factor)
+            if self._full_input_width is not None and self._full_input_width != expanding_factor:
+                register_static_quantize_warmup(dtype=layer.aclnn_input_scale.dtype, width=self._full_input_width)
 
         layer.weight.data = layer.weight.data.transpose(0, 1).contiguous()
         layer.weight.data = maybe_trans_nz(layer.weight.data)
