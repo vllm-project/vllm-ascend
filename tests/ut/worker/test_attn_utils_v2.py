@@ -492,7 +492,8 @@ def test_padded_full_attention_allocation_preserves_backend_behavior(monkeypatch
         (KVCacheLayout.BLNHC, False),
     ],
 )
-def test_qwen35_unified_allocator_builds_dense_and_gdn_views(monkeypatch, model_type, layout, use_bnsd):
+@pytest.mark.parametrize("cache_dtype", ["auto", "mxfp8"])
+def test_qwen35_unified_allocator_builds_dense_and_gdn_views(monkeypatch, model_type, layout, use_bnsd, cache_dtype):
     num_blocks = 3
     dense_spec = FullAttentionSpec(block_size=128, num_kv_heads=2, head_size=4, head_size_v=8, dtype=torch.float16)
     gdn_spec = MambaSpec(block_size=128, shapes=((4,), (2, 3, 4)), dtypes=(torch.float16, torch.float32))
@@ -517,7 +518,8 @@ def test_qwen35_unified_allocator_builds_dense_and_gdn_views(monkeypatch, model_
         ],
     )
     vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type=model_type)),
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type=model_type), use_mla=False),
+        cache_config=SimpleNamespace(cache_dtype=cache_dtype),
         kv_transfer_config=None,
     )
     layers = {}
@@ -532,6 +534,18 @@ def test_qwen35_unified_allocator_builds_dense_and_gdn_views(monkeypatch, model_
     monkeypatch.setattr(attn_utils, "get_shared_kv_cache_layers", lambda _: {"alias": "dense.1"})
     monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", lambda *_: backing)
     monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", "NHD" if use_bnsd else "HND")
+
+    if cache_dtype == "mxfp8":
+        legacy_cache = {"dense": torch.empty(0)}
+        allocate_legacy = MagicMock(return_value={})
+        reshape_legacy = MagicMock(return_value=legacy_cache)
+        monkeypatch.setattr(attn_utils, "_allocate_kv_cache", allocate_legacy)
+        monkeypatch.setattr(attn_utils, "_reshape_kv_cache_v2", reshape_legacy)
+
+        assert attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), layout, [128, 128]) is legacy_cache
+        allocate_legacy.assert_called_once()
+        reshape_legacy.assert_called_once()
+        return
 
     caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), layout, [128, 128])
 
@@ -2399,7 +2413,7 @@ def test_unified_allocator_builds_hidden_state_cache_view(monkeypatch, padding_b
         kv_cache_groups=[KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec)],
     )
     runtime = SimpleNamespace(
-        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="qwen3_5_text")),
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="qwen3_5_text"), use_mla=False),
     )
     backing = torch.zeros(pool_size, dtype=torch.int8)
     layers = {name: SimpleNamespace(get_attn_backend=lambda: CacheOnlyAttentionBackend)}
