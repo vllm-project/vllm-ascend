@@ -1,0 +1,21 @@
+pr: 24135
+entries:
+  - category: feature
+    text: >-
+      Added BF16 language-model LoRA projection adaptation for MiniMax-M3 and
+      MiniMax-M3.1-Flash on Ascend.
+    model: MiniMax-M3/M3.1-Flash
+    hardware: [A3]
+  - category: bugfix
+    text: >-
+      Fixed incorrect LoRA deltas for strided, narrow and replicated projections,
+      and stale query/output projection references in unfused MLA and sparse attention.
+  - category: bugfix
+    text: >-
+      Fixed missing or incorrect expert LoRA results across DP and EP ranks with
+      the verified vLLM main pairing, including idle ranks and adapter slot reuse.
+      Set --max-loras to cover all adapters scheduled across the communication group.
+  - category: bugfix
+    text: >-
+      Fixed MiniMax BF16 eager decode output differences between serial and
+      mixed-adapter requests on A3 with batch-invariant execution enabled.
