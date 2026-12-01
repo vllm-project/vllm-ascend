@@ -20,6 +20,7 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     triton_scalar_specialization_rep,
 )
 from vllm.triton_utils import HAS_TRITON, tl, triton
+from vllm.utils.math_utils import round_up
 
 from vllm_ascend.ops.triton.ascend_jit_warmup import AscendTritonJitKernel
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
@@ -45,7 +46,7 @@ def _dspark_swa_indices_kernel(
     num_blocks,  # block_table.shape[1]
     num_reqs,  # active request count == block_table.shape[0]
     num_rows_padded,  # padded row count == R_alloc * num_query_per_req
-    num_rows,  # active row count == sum(query_lens)
+    num_rows,  # fixed output row count (may exceed sum(query_lens) in graphs)
     num_query_per_req,  # row-expansion factor per request slot
     num_slots,  # request-slot capacity (row bands are [r*nqp, (r+1)*nqp))
     WINDOW_SIZE: tl.constexpr,  # sliding window size (model constant)
@@ -63,6 +64,7 @@ def _dspark_swa_indices_kernel(
     pid = tl.program_id(0)
     num_progs = tl.num_programs(0)
     total_items = num_slots * NUM_CB
+    active_rows = tl.load(qsl_ptr + num_reqs).to(tl.int32)
 
     # Grid-stride: each program claims w = pid, pid + num_progs, ...
     for w in range(pid, total_items, num_progs):
@@ -70,9 +72,9 @@ def _dspark_swa_indices_kernel(
         cb = w % NUM_CB
 
         # Distributed pad-row cleanup: reset the slice of
-        # [num_rows, num_rows_padded) in this item's row band
+        # [active_rows, num_rows_padded) in this item's row band
         # [r*nqp, (r+1)*nqp). Must precede every guard below.
-        row_lo = tl.maximum(r * num_query_per_req, num_rows)
+        row_lo = tl.maximum(r * num_query_per_req, active_rows)
         row_hi = tl.minimum((r + 1) * num_query_per_req, num_rows_padded)
         if row_lo < row_hi:
             pad_offs = tl.arange(0, BLOCK_W)
@@ -222,7 +224,7 @@ class DsparkSwaIndicesKernel(AscendTritonJitKernel["DsparkSwaIndicesKernel.Compi
             window_size=int(window_size),
             block_size=int(block_size),
             index_w=W,
-            block_w=min(_DEFAULT_BLOCK_W, W),
+            block_w=min(_DEFAULT_BLOCK_W, triton.next_power_of_2(W)),
             row_pow2=triton.next_power_of_2(int(block_table_width)),
             q_pow2=triton.next_power_of_2(int(num_speculative_tokens) + 1),
             bt_stride=triton_scalar_specialization_rep(int(block_table_width)),
@@ -346,12 +348,6 @@ def build_dspark_swa_slot_indices_triton(
     """
 
     num_reqs = query_start_loc.shape[0] - 1
-    if index_width is None:
-        # Same alignment rule as dsa_v1._aligned_dspark_index_width.
-        min_width = int(window_size) + int(num_speculative_tokens)
-        index_width = ((min_width + 127) // 128) * 128
-    W = int(index_width)
-
     # num_decode_tokens avoids the only D2H sync on this path
     # (query_start_loc[num_reqs].item()).
     if num_decode_tokens is not None:
@@ -369,9 +365,15 @@ def build_dspark_swa_slot_indices_triton(
     num_query_per_req = int(num_query_per_req)
     if num_query_per_req < 1:
         raise ValueError(f"dspark_swa_indices num_query_per_req must be >= 1, got {num_query_per_req}")
+    min_width = int(window_size) + num_query_per_req
+    W = round_up(min_width, 128) if index_width is None else int(index_width)
+    if min_width > W:
+        raise ValueError(f"DSpark SWA index_width={W} must cover {min_width} visible positions")
     num_rows_padded = R_alloc * num_query_per_req
 
     if indices_output is not None:
+        if indices_output.shape[1:] != (1, W):
+            raise ValueError(f"DSpark SWA indices_output must have trailing shape (1, {W})")
         if indices_output.dtype != torch.int32:
             raise ValueError(f"dspark_swa_indices indices_output must be int32, got {indices_output.dtype}")
         out_slots = indices_output
@@ -419,7 +421,8 @@ def build_dspark_swa_slot_indices_triton(
 
     num_blocks = block_table.shape[1]
     row_pow2 = triton.next_power_of_2(num_blocks)
-    eff_block_w = min(block_w, W)  # BLOCK_W > INDEX_W would zero NUM_CB
+    # tl.arange needs a power-of-two tile even when the aligned width is 384.
+    eff_block_w = min(block_w, triton.next_power_of_2(W))
     num_cb = triton.cdiv(W, eff_block_w)
 
     # num_slots (R_alloc) stays unclamped so buffer-extent clamping of
@@ -451,5 +454,5 @@ def build_dspark_swa_slot_indices_triton(
         grid_size=grid,
     )
 
-    # Return views sized to the active extent, mirroring the eager function.
+    # Return the fixed output extent, including any graph-padding rows.
     return out_slots[:num_rows], out_lens[:num_rows]
