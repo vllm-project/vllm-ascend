@@ -1,0 +1,9 @@
+pr: 24091
+entries:
+  - category: bugfix
+    text: >-
+      Fixed the Qwen4Exp CPU sequence-length sync skip never taking effect on the
+      Ascend QSA backend: the eligibility whitelist now accepts the Ascend QSA
+      metadata subclass that the backend installs, removing a per-step
+      device-to-host count copy and its synchronized CPU mirror update during MTP
+      speculative decoding.
