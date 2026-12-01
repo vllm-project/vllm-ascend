@@ -52,6 +52,7 @@ def _checkpoint(model, revision=None, *, model_weights=""):
 def _key_config(target, draft=None):
     return SimpleNamespace(
         model_config=target,
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, tensor_parallel_size=1),
         speculative_config=SimpleNamespace(draft_model_config=draft, draft_load_config=None)
         if draft is not None
         else None,
@@ -282,6 +283,7 @@ def test_hisparse_groups_register_with_independent_host_blocks(
     )
     hf_text_config = SimpleNamespace(index_topk=128)
     config = SimpleNamespace(
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, tensor_parallel_size=1),
         attention_config=SimpleNamespace(
             hisparse_config=SimpleNamespace(device_buffer_size=256, eager_host_mirror=True),
         ),
@@ -888,3 +890,39 @@ def test_memcache_hisparse_rollback_keeps_earlier_registration_and_allows_retry(
         call(200, 20),
         call(100, 11),
     ]
+
+
+def test_pcp_pool_keys_preserve_legacy_and_distinguish_topologies():
+    config = _key_config(_checkpoint("org/glm", "r1"))
+    cache = KVCacheConfig(2, [], [], hisparse_host_num_blocks=3)
+    parallel = config.parallel_config
+    parallel.tensor_parallel_size = 4
+
+    def key(sharding=()):
+        return build_pool_key_namespace(config, cache, 1, 128, group_sharding=sharding)
+
+    # Frozen from the legacy namespace, before PCP added topology fields.
+    legacy = key()
+    assert legacy == "hisparse-ascendstore-v1:a0f2221f77f31e551d92afee"
+
+    parallel.prefill_context_parallel_size = 2
+    groups = ((0, 1), (1, 2))
+    original = key(groups)
+    assert original == "hisparse-ascendstore-v1:2d5e5c1271c51b04417fc585"
+    assert key(groups[::-1]) == original
+    assert key((groups[0], (1, 1))) != original
+    parallel.prefill_context_parallel_size = 4
+    assert key(groups) != original
+
+
+def test_pcp_sharding_uses_cacheable_groups():
+    worker = KVPoolWorker.__new__(KVPoolWorker)
+    worker.pcp_size, worker.tp_size = 2, 4
+    roles = (KVCacheGroupRole.HISPARSE_SOURCE, KVCacheGroupRole.HISPARSE_INDEXER, KVCacheGroupRole.DEFAULT)
+    worker.kv_cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(role=role) for role in roles])
+    worker.cacheable_group_ids = [1, 0]
+    with patch.object(worker, "get_group_tp_size", side_effect={0: 1, 1: 2}.__getitem__):
+        assert set(worker._hisparse_pcp_group_sharding()) == {(0, 1), (1, 2)}
+    worker.cacheable_group_ids = [2]
+    with pytest.raises(ValueError, match="Invalid HiSparse PCP group 2"):
+        worker._hisparse_pcp_group_sharding()

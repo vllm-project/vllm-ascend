@@ -346,10 +346,8 @@ class MooncakeBackend(Backend):
                 "Mooncake block-key layerwise supports PCP or DCP, not both; unsupported "
                 f"prefill_context_parallel_size={pcp_size}, decode_context_parallel_size={dcp_size}"
             )
-        if (pcp_size > 1 or dcp_size > 1) and (getattr(vllm_config, "additional_config", None) or {}).get(
-            "enable_kvpp", False
-        ):
-            raise ValueError("Mooncake layerwise context parallelism does not support enable_kvpp layer-sharded caches")
+        if dcp_size > 1 and (getattr(vllm_config, "additional_config", None) or {}).get("enable_kvpp", False):
+            raise ValueError("Mooncake layerwise DCP does not support enable_kvpp layer-sharded caches")
         if dcp_size > 1:
             mooncake_layerwise.validate_dcp_groups(kv_cache_config)
             model_config = getattr(vllm_config, "model_config", None)
@@ -662,7 +660,9 @@ class MooncakeBackend(Backend):
         """Delete every object on the Mooncake master. The client stays open."""
         if not self._store_initialized or self.store is None:
             return
-        self.store.remove_all(force=True)
+        removed_count = self.store.remove_all(force=True)
+        if removed_count < 0:
+            raise RuntimeError(f"Mooncake remove_all failed with code {removed_count}")
 
     def batch_is_readable(self, keys: list[str]) -> list[bool]:
         """Map committed Mooncake objects to the common readability contract."""

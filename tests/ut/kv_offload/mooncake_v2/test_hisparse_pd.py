@@ -192,10 +192,8 @@ def test_pull_uses_selected_prefill_pcp_rank():
     assert sizes == [4, 2]
 
 
-def test_pull_rejects_different_tp_and_component_sizes():
+def test_pull_rejects_different_component_sizes():
     thread, remote = pull_layout()
-    with pytest.raises(ValueError, match="equal P/D TP"):
-        thread._append_spec_transfer_addresses(0, 0, 0, 1, 4, 1, {}, remote, [], [], [])
     remote.block_lens = [[4, 4]]
     with pytest.raises(ValueError, match="component sizes"):
         thread._append_spec_transfer_addresses(0, 0, 0, 1, 2, 1, {(0, 0): [("r", [1], [1])]}, remote, [], [], [])

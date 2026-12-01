@@ -1300,3 +1300,59 @@ def test_layer_transfer_vector_addresses(mode):
                 lengths.append(size)
     write.assert_called_once_with("127.0.0.1:2", src, dst, lengths)
     assert all(type(value) is int for values in write.call_args.args[1:] for value in values)
+
+
+def test_qsa_compressed_push_request_accepts_prefill_only_pcp(
+    qsa_compressed_block_scales: tuple[int, int, int],
+) -> None:
+    manager_block_size, prefill_scale, decode_scale = qsa_compressed_block_scales
+    layer_name = "model.layers.0.self_attn.indexer.compressed_key_cache"
+    worker = push_worker.MooncakePushConnectorWorker.__new__(push_worker.MooncakePushConnectorWorker)
+    worker.pcp_size = 2
+    worker.dcp_size = 1
+    worker.dcp_rank = 0
+    worker._layer_indices = {layer_name: 0}
+    worker.layer_name_to_spec_index = {layer_name: 0}
+    worker.kv_cache_specs = [
+        Mock(spec=push_worker.FullAttentionSpec, sliding_window=None, is_circular=False, dcp_sharded=False)
+    ]
+    worker.transfer_metadata = replace(
+        descriptor(layer_name),
+        block_size=manager_block_size,
+        layer_block_sizes=[manager_block_size],
+        block_size_scales=[[prefill_scale]],
+        dcp_sharded=[False],
+    )
+    remote = remote_metadata(pcp_size=1, tp_size=1, heads=1, layer_name=layer_name)
+    pp = remote.metadata_by_pp_rank[0]
+    pp = replace(
+        pp,
+        block_size=manager_block_size,
+        layer_block_sizes=[manager_block_size],
+        block_size_scales=[[decode_scale]],
+        dcp_sharded=[False],
+    )
+    remote = replace(remote, metadata_by_pp_rank={0: pp})
+
+    event = Event()
+    message = destination_message()
+    message.update(block_ids=[[5, 6]], num_computed_tokens=512, num_external_tokens=1536)
+    meta = source_meta(scheduled=2048, prompt=2048, target=message)
+    state = push_worker.SendReqInfo(
+        local_request_id="p-request",
+        metadata=meta.push_send_requests["p-request"],
+        available_layers={layer_name: (2048, event)},
+    )
+    destination = push_worker.RemoteReqInfo(
+        transfer_params=message,
+        metadata_future=SimpleNamespace(result=lambda: remote),
+    )
+
+    built = worker._build_layer_transfer_request("d-request", state, destination, layer_name)
+    assert built is not None
+    req, returned_event = built
+    assert returned_event is event
+    assert req.local_block_ids == (3, 4, 5)
+    assert req.remote_block_ids == (11, 12, 13)
+    assert req.start_token == 512
+    assert req.end_token == 2048

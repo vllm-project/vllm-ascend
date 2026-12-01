@@ -10,14 +10,14 @@
 /codecov.yml @zhangxinyuehfad @czydyy
 /format.sh @zhangxinyuehfad @czydyy
 /mypy.ini @zhangxinyuehfad @czydyy
-/requirements* @zhangxinyuehfad @czydyy @winson-00178005
+/requirements* @zhangxinyuehfad @czydyy @winson-00178005 @LQDLove
 /typos.toml @zhangxinyuehfad @czydyy
 /packages.txt @zhangxinyuehfad @czydyy
 /.markdownlint.yaml @MrZ20 @czydyy
 /.gitleaks.toml @zhangxinyuehfad @czydyy
 /.clang-format @MrZ20 @czydyy
 /setup.py @wangxiyuan
-/pyproject.toml @wangxiyuan
+/pyproject.toml @wangxiyuan @winson-00178005 @LQDLove
 /collect_env.py @zhangxinyuehfad @czydyy
 /.gitmodules @zzzzwwjj
 
@@ -47,7 +47,7 @@
 /.github/agent-review/L2/speculative-decoding/ @drslark @slippersss
 
 # Dockerfiles
-/Dockerfile* @zhangxinyuehfad @czydyy @winson-00178005
+/Dockerfile* @zhangxinyuehfad @czydyy @winson-00178005 @LQDLove
 
 # docs
 /docs @liqian79

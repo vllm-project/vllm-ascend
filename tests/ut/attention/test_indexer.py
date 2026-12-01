@@ -37,6 +37,8 @@ def _make_builder(
     sharded_dcp: bool = False,
     max_model_len: int = 512,
     interleave: int = 128,
+    hisparse_stride: int | None = None,
+    capture_size: int = 0,
 ) -> AscendSFAIndexerMetadataBuilder:
     kv_cache_spec = FullAttentionSpec(
         block_size=physical_block_size,
@@ -76,7 +78,14 @@ def _make_builder(
             return_value=SimpleNamespace(ranks=[0, 4, 1, 5, 2, 6, 3, 7] if dcp_size == 8 else list(range(dcp_size))),
         ),
     ):
-        return AscendSFAIndexerMetadataBuilder(
+        builder_cls = AscendSFAIndexerMetadataBuilder
+        if hisparse_stride is not None:
+            vllm_config.compilation_config.max_cudagraph_capture_size = capture_size
+            vllm_config.compilation_config.static_forward_context = {
+                layer_names[0]: SimpleNamespace(hisparse_block_stride=hisparse_stride)
+            }
+            builder_cls = indexer_module.AscendHiSparseIndexerMetadataBuilder
+        return builder_cls(
             kv_cache_spec,
             layer_names,
             vllm_config,
@@ -862,3 +871,9 @@ def test_sharded_pcp_prefill_uses_global_history_and_local_query_rows(
     assert metadata.qli_metadata is None and metadata.qli_metadata_group_id is None
     assert builder.take_device_metadata_tasks() == ()
     assert builder._sharded_seq_buffers == {}
+
+
+@pytest.mark.parametrize("capture_size, expected_rows", [(0, 9), (16, 17)], ids=["split-prefill", "padded-graph"])
+def test_hisparse_indexer_remap_capacity(capture_size, expected_rows):
+    builder = _make_builder(pcp_size=2, hisparse_stride=3, capture_size=capture_size)
+    assert builder._table_capacity[0] == expected_rows
