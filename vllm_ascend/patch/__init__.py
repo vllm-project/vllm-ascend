@@ -1545,3 +1545,33 @@
 #       Remove the verifier override once native Kimi defaults dispatch through
 #       the platform's attention/cache configuration interface.
 #
+
+# ** File: platform/patch_gaad.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm.v1.core.sched.scheduler.Scheduler.update_draft_token_ids`
+#      `vllm.v1.core.sched.scheduler.Scheduler.get_grammar_bitmask`
+#    Why:
+#       Grammar-as-a-Drafter (`additional_config["gaad"]`) puts the tokens a
+#       structured request's grammar forces into its draft row. The row has to
+#       be planned in the engine-core process from the grammar state the
+#       previous step committed, and vLLM has no hook for that yet.
+#    How:
+#       `update_draft_token_ids` checks `_get_drafter(self)` first and
+#       delegates directly to the original upstream method when `gaad` is
+#       unset, preserving default behavior unchanged. When `gaad` is active
+#       (sync scheduling, after `update_from_output` has advanced the grammar),
+#       it skips prefill chunks like upstream, plans each eligible structured
+#       request's full-width draft row (`vllm_ascend.gaad.planner`) without
+#       trimming, falls back to `structured_output_manager.trim_spec_tokens`
+#       for ineligible structured requests, and leaves unstructured requests
+#       unchanged. `get_grammar_bitmask` delegates to the original first and,
+#       in fast mode when `gaad` is active, limits each grammar-forced slot's
+#       bitmask row to its token so verification accepts it without touching
+#       the sampler. The Ascend schedulers inherit both methods.
+#    Related PR (if no, explain why):
+#       No upstream vLLM implementation PR yet for the scheduler-side GaaD
+#       planner and per-slot flags.
+#    Future Plan:
+#       Remove once vLLM plans GaaD rows itself and passes per-slot flags in
+#       `SchedulerOutput`; vllm-ascend then only consumes those flags.
+#

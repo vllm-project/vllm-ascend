@@ -69,6 +69,7 @@ estimated_times:
   tests/e2e/pull_request/one_card/spec_decode/test_dflash.py: 350
   tests/e2e/pull_request/one_card/spec_decode/test_eagle.py: 400
   tests/e2e/pull_request/one_card/spec_decode/test_extract_hidden_states.py: 540
+  tests/e2e/pull_request/one_card/spec_decode/test_gaad_structured_output.py: 450
   tests/e2e/pull_request/one_card/spec_decode/test_mtp_eagle_correctness.py: 440
   tests/e2e/pull_request/one_card/spec_decode/test_ngram_npu.py: 1080
   tests/e2e/pull_request/one_card/rlhf/consistency/test_attention_fa3.py: 40
