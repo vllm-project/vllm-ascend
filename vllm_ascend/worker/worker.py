@@ -71,7 +71,11 @@ from vllm.v1.worker.workspace import init_workspace_manager
 import vllm_ascend.envs as envs_ascend
 from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend_config
 from vllm_ascend.batch_invariant import init_batch_invariance
-from vllm_ascend.core.kv_cache_interface import AscendGQADraftFullAttentionSpec, AscendGQADraftSlidingWindowSpec
+from vllm_ascend.core.kv_cache_interface import (
+    AscendGQADraftFullAttentionSpec,
+    AscendGQADraftSlidingWindowSpec,
+    requires_kimi_k31_sparse_fp8_pd_decode_graph,
+)
 from vllm_ascend.core.kv_cache_placement import (
     KVPPPhysicalCachePlan,
     create_kvpp_cache_allocation_plan,
@@ -932,6 +936,15 @@ class NPUWorker(WorkerBase):
         npugraph_memory_bytes = 0
         if not self.model_config.enforce_eager:
             npugraph_memory_bytes = self.model_runner.capture_model()
+        if requires_kimi_k31_sparse_fp8_pd_decode_graph(self.vllm_config):
+            graph_manager = self.model_runner.cudagraph_manager
+            if (
+                graph_manager is None
+                or graph_manager.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY
+                or not (capture_sizes := graph_manager.captured_token_counts())
+            ):
+                raise RuntimeError("Decode requires FULL_DECODE_ONLY, but no full target graph was captured.")
+            logger.info("FULL_DECODE_ONLY target graphs captured for token counts %s.", capture_sizes)
 
         # Suggest an optimal --kv-cache-memory value for future runs.
         # Only emitted when we ran full profiling (kv_cache_memory_bytes was not

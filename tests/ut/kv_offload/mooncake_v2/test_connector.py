@@ -79,7 +79,7 @@ def test_facade_delegates_scheduler_methods() -> None:
     connector.connector_scheduler.request_finished.assert_called_once_with(request, ([1, 2],))
 
 
-def test_kimi_k31_bf16_gqa_draft_uses_a_common_local_prefix() -> None:
+def test_kimi_k31_paired_handoff_gqa_draft_uses_a_common_local_prefix() -> None:
     connector = make_facade()
     connector._vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(dtype=torch.bfloat16, hf_config=SimpleNamespace(model_type="kimi_k31")),

@@ -48,7 +48,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import (
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     as_kv_cache_tensors,
     collect_configured_register_regions,
-    uses_kimi_k31_bf16_cache,
+    uses_kimi_k31_paired_handoff,
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import (
     global_te,
@@ -291,7 +291,7 @@ class MooncakeBaseConnectorWorker:
         configured_layer_names: set[str] = set()
         kimi_c8_contracts: list[tuple[str, float] | None] = []
         kimi_k31_bf16_geometry: list[tuple[CacheTensorGeometry, ...]] = []
-        kimi_k31_bf16 = uses_kimi_k31_bf16_cache(self.vllm_config)
+        kimi_k31_bf16 = uses_kimi_k31_paired_handoff(self.vllm_config)
 
         pool_ids = getattr(self.kv_cache_config, "block_pool_ids", None) or ()
         capacities = getattr(self.kv_cache_config, "num_blocks_per_group", None) or ()

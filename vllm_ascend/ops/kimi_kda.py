@@ -42,6 +42,7 @@ from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
 )
+from vllm_ascend.core.kv_cache_interface import requires_kimi_k31_sparse_fp8_pd_decode_graph
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     record_attention_compute_start,
@@ -501,8 +502,9 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
     def __init__(self, config, vllm_config, prefix: str = "") -> None:
         # Upstream asks for the backend during its constructor. Select a
         # separate metadata group so Qwen/GLM and draft layers are untouched.
+        additional_config = getattr(vllm_config, "additional_config", None) or {}
         self.use_mega_kda_replayssm = validate_additional_config_bool(
-            (getattr(vllm_config, "additional_config", None) or {}).get("enable_mega_kda_replayssm", False),
+            additional_config.get("enable_mega_kda_replayssm", False),
             "additional_config.enable_mega_kda_replayssm",
         )
         if self.use_mega_kda_replayssm and not bool(getattr(vllm_config, "use_v2_model_runner", False)):
@@ -520,6 +522,9 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         # verify/decode operator, so they skip the NZ operand build entirely.
         self._mega_pd_decode_worker = _is_pd_decode_worker(vllm_config)
         self._mega_pd_prefill_worker = _is_pd_prefill_worker(vllm_config)
+        self._require_mega_pd_decode = (
+            self.use_mega_kda_replayssm and requires_kimi_k31_sparse_fp8_pd_decode_graph(vllm_config)
+        )
         self._mega_nd_released = False
         self._kda_prolog_nd_released = False
         quant_config = getattr(vllm_config, "quant_config", None)
@@ -1400,7 +1405,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             return False
         layers = (self.in_proj_qkvgfab, self.o_proj)
         layers += (self.fused_bfg_proj,) if self.uses_mixed_projection else (self.f_b_proj,)
-        if (
+        valid_projections = not (
             self.gate_lower_bound is None
             or getattr(self.conv1d, "bias", None) is not None
             or any(
@@ -1410,16 +1415,21 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                 or getattr(layer, "bias", None) is not None
                 for layer in layers
             )
-        ):
+        )
+        valid_gate_weights = not self.uses_mixed_projection or all(
+            weight.dtype == torch.bfloat16
+            for weight in (self.fused_bfg_proj.f_a_weight, self.fused_bfg_proj.f_b_weight)
+        )
+        if not valid_projections or not valid_gate_weights:
+            if getattr(self, "_require_mega_pd_decode", False):
+                raise ValueError(
+                    f"MegaKDA on Decode requires bias-free, unquantized BF16 KDA weights and a bounded gate "
+                    f"for {self.prefix}."
+                )
             logger.warning_once(
                 "MegaKDA requires bias-free, unquantized BF16 KDA projections and a bounded gate; "
                 "using the existing KDA path."
             )
-            return False
-        if self.uses_mixed_projection and any(
-            weight.dtype != torch.bfloat16
-            for weight in (self.fused_bfg_proj.f_a_weight, self.fused_bfg_proj.f_b_weight)
-        ):
             return False
         self._mega_weights = self._build_mega_weights()
         self._mega_weight_signature = self._current_mega_weight_signature()

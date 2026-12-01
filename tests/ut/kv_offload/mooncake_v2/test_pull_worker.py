@@ -370,7 +370,7 @@ def test_build_remote_layout_matches_layers_across_pp_ranks() -> None:
     assert thread._get_layer_remote_tp_rank_groups.call_count == 1
 
 
-def test_kimi_k31_bf16_handshake_validates_dtypes_and_inner_strides() -> None:
+def test_kimi_k31_paired_handoff_handshake_validates_dtypes_and_inner_strides() -> None:
     geometry = [(("torch.bfloat16", (128, 1, 128), (128, 128, 1)),)]
     thread = make_thread()
     thread.local_metadata = replace(thread.local_metadata, kimi_k31_bf16_geometry=geometry)
@@ -601,14 +601,14 @@ def test_dcp8_sharded_indexer_pd_uses_interleave_not_kernel_multiplier(rank, com
 
 @pytest.mark.parametrize("remote_dcp", [1, 8])
 @pytest.mark.parametrize("end", [768, 769, 6144, 6145])
-def test_kimi_k31_bf16_sparse_pages_follow_the_agreed_interval(remote_dcp: int, end: int) -> None:
+def test_kimi_k31_paired_handoff_sparse_pages_follow_the_agreed_interval(remote_dcp: int, end: int) -> None:
     page_size = 768
     kernel_size = 128
     scale = page_size // kernel_size
     remote_table = list(range(100, 110))
     local_table = [10, 11]
     for rank in range(8):
-        thread = make_thread(tp_size=8, tp_rank=rank, dcp_size=8, dcp_rank=rank, _kimi_k31_bf16=True)
+        thread = make_thread(tp_size=8, tp_rank=rank, dcp_size=8, dcp_rank=rank, _kimi_k31_paired_handoff=True)
         thread.vllm_config.parallel_config.cp_kv_cache_interleave_size = page_size
         spec = make_sfa_indexer_spec(block_size=page_size, replication_size=1)
         rank_groups = thread._get_layer_remote_tp_rank_groups(0, 0, spec, make_pp_metadata(), 1, 8, remote_dcp)
@@ -640,7 +640,7 @@ def test_kimi_k31_bf16_sparse_pages_follow_the_agreed_interval(remote_dcp: int, 
         assert transfers == ([(rank if remote_dcp == 8 else 0, expected_local, expected_remote)] if tokens else [])
 
 
-def test_kimi_k31_bf16_transfers_checkpoint_from_absolute_d_table() -> None:
+def test_kimi_k31_paired_handoff_transfers_checkpoint_from_absolute_d_table() -> None:
     thread = make_thread(tp_size=8, tp_rank=3, dcp_size=8, dcp_rank=3)
     spec = replace(make_mamba_spec(768), mamba_cache_mode="align", num_speculative_blocks=2)
     assert thread._get_mamba_remote_tp_rank_groups(1, 8) == [[3]]
@@ -668,18 +668,23 @@ def test_kimi_k31_bf16_transfers_checkpoint_from_absolute_d_table() -> None:
 
 
 @pytest.mark.parametrize("remote_dcp", [1, 8])
-def test_kimi_k31_bf16_copies_sparse_and_recurrent_bytes(remote_dcp: int) -> None:
-    """Read real BF16 MLA/indexer fragments and both KDA tensors into D pages."""
-    page_size, scale, rank = 768, 6, 3
-    shapes = [[(128 * 576,)], [(128, 1, 128)], [(3, 16), (2, 4, 4)]]
-    block_lens = [[128 * 576 * 2], [128 * 128 * 2], [96, 128]]
-    local_caches = [[torch.full((12, size), 255, dtype=torch.uint8) for size in layer] for layer in block_lens]
+@pytest.mark.parametrize("fp8", [False, True])
+def test_kimi_k31_paired_handoff_copies_sparse_and_recurrent_bytes(remote_dcp: int, fp8: bool) -> None:
+    """Copy packed MLA, indexer keys and scales, and both KDA tensors into D pages."""
+    page_size, rank = (1664 if fp8 else 768), 3
+    scale = page_size // 128
+    dtype = torch.float8_e4m3fn if fp8 else torch.bfloat16
+    mla_width = 656 if fp8 else 576
+    shapes = [[(128 * mla_width,)], [(128, 1, 128)], [(3, 16), (2, 4, 4)]]
+    element_size = 1 if fp8 else 2
+    block_lens = [[128 * mla_width * element_size], [128 * 128 * element_size], [96, 128]]
+    if fp8:
+        shapes[1].append((128, 1, 1))
+        block_lens[1].append(128 * 4)
+    local_caches = [[torch.full((2 * scale, size), 255, dtype=torch.uint8) for size in layer] for layer in block_lens]
     remote_caches = [
         [
-            torch.arange(36 * size, dtype=torch.int32)
-            .reshape(36, size)
-            .div(size, rounding_mode="floor")
-            .to(torch.uint8)
+            torch.arange(6 * scale, dtype=torch.uint8).view(-1, 1).expand(-1, size)
             + 15 * layer_index
             + component
             for component, size in enumerate(layer)
@@ -688,8 +693,15 @@ def test_kimi_k31_bf16_copies_sparse_and_recurrent_bytes(remote_dcp: int) -> Non
     ]
     local_bases = [[cache.data_ptr() for cache in layer] for layer in local_caches]
     remote_bases = [[cache.data_ptr() for cache in layer] for layer in remote_caches]
-    spec_mla = MLAAttentionSpec(block_size=page_size, num_kv_heads=1, head_size=576, dtype=torch.bfloat16)
-    spec_idx = make_sfa_indexer_spec(block_size=page_size, replication_size=1)
+    spec_mla = MLAAttentionSpec(block_size=page_size, num_kv_heads=1, head_size=mla_width, dtype=dtype)
+    spec_idx = replace(
+        make_sfa_indexer_spec(block_size=page_size, replication_size=1),
+        head_size=128,
+        dtype=dtype,
+        scale_dim=int(fp8),
+        scale_dtype=torch.float32,
+        cache_sparse_li_c8=fp8,
+    )
     spec_kda = replace(make_mamba_spec(page_size), mamba_cache_mode="align", dtypes=(torch.bfloat16, torch.float32))
     geometry = dict(
         layer_names=["layer.0.mla", "layer.0.indexer", "layer.1.kda"],
@@ -697,7 +709,7 @@ def test_kimi_k31_bf16_copies_sparse_and_recurrent_bytes(remote_dcp: int) -> Non
         block_lens=block_lens,
         block_strides=block_lens,
         block_shapes=shapes,
-        block_size_scales=[[scale], [scale], [1, 1]],
+        block_size_scales=[[scale], [scale] * len(shapes[1]), [1, 1]],
     )
     thread = make_thread(
         tp_size=8,
@@ -709,7 +721,7 @@ def test_kimi_k31_bf16_copies_sparse_and_recurrent_bytes(remote_dcp: int) -> Non
         group_indices=[0, 0, 1],
         kv_caches_base_addr=local_bases,
         local_metadata=make_transfer_metadata(base_addrs=local_bases, **geometry),
-        _kimi_k31_bf16=True,
+        _kimi_k31_paired_handoff=True,
         **geometry,
     )
     thread.vllm_config.parallel_config.cp_kv_cache_interleave_size = page_size
@@ -747,12 +759,10 @@ def test_kimi_k31_bf16_copies_sparse_and_recurrent_bytes(remote_dcp: int) -> Non
         thread._execute_tp_transfer_bucket(0, pcp_rank, tp_rank, 1, 8, remote_dcp, peer, entries)
 
     remote_sparse_page = remote_table[-1] * scale
-    for layer in range(2):
-        torch.testing.assert_close(
-            local_caches[layer][0][scale : scale + 2],
-            remote_caches[layer][0][remote_sparse_page : remote_sparse_page + 2],
-        )
-        assert local_caches[layer][0][scale + 2].eq(255).all()
+    for local_layer, remote_layer in zip(local_caches[:2], remote_caches[:2]):
+        for local, remote in zip(local_layer, remote_layer):
+            torch.testing.assert_close(local[scale : scale + 2], remote[remote_sparse_page : remote_sparse_page + 2])
+            assert local[scale + 2].eq(255).all()
     for local, remote in zip(local_caches[2], remote_caches[2]):
         torch.testing.assert_close(local[4], remote[3])
         assert local[5].eq(255).all()
@@ -1047,7 +1057,7 @@ def test_gqa_draft_coarse_swa_read_fills_cacheable_pages(cached_tokens):
         block_size_scales=[[scale] * 2],
     )
     thread = make_thread(
-        _kimi_k31_bf16=True,
+        _kimi_k31_paired_handoff=True,
         kv_cache_specs=[spec],
         kv_caches_base_addr=[[plane.data_ptr() for plane in consumer]],
         **metadata,

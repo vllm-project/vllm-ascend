@@ -213,8 +213,8 @@ class ModelAclGraphManager(ModelCudaGraphManager):
                 ):
                     prepare_engram()
             if use_updatable_graph(attn_backend):
-                return self._updatable_graph_replay(desc, attn_metadata)
-            if getattr(attn_backend, "requires_graph_param_update", True):
+                ret = self._updatable_graph_replay(desc, attn_metadata)
+            elif getattr(attn_backend, "requires_graph_param_update", True):
                 # This will be removed once the refactoring is fully complete.
                 ret = self._graph_relay(attn_backend, desc, num_tokens, attn_metadata)
             else:

@@ -28,7 +28,7 @@ from vllm_ascend.ascend_config import (
     is_kimi_c8_config,
 )
 from vllm_ascend.core.kv_cache_interface import get_kv_cache_dcp_size, is_circular_kv_cache_spec
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import uses_kimi_k31_bf16_cache
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import uses_kimi_k31_paired_handoff
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -49,7 +49,7 @@ class MooncakeBaseConnectorScheduler:
 
         self.vllm_config = vllm_config
         self._kimi_c8_enabled = is_kimi_c8_config(vllm_config)
-        self._kimi_k31_bf16 = uses_kimi_k31_bf16_cache(vllm_config)
+        self._kimi_k31_paired_handoff = uses_kimi_k31_paired_handoff(vllm_config)
         self.kv_transfer_config = vllm_config.kv_transfer_config
         if self.kv_transfer_config.is_kv_consumer == self.kv_transfer_config.is_kv_producer:
             raise ValueError(
@@ -139,7 +139,7 @@ class MooncakeBaseConnectorScheduler:
                 transfer_block_ids.append(blocks)
             elif any(isinstance(spec, MambaSpec) for spec in group_specs):
                 mamba_spec = next(spec for spec in group_specs if isinstance(spec, MambaSpec))
-                if not (getattr(self, "_kimi_c8_enabled", False) or getattr(self, "_kimi_k31_bf16", False)):
+                if not (getattr(self, "_kimi_c8_enabled", False) or getattr(self, "_kimi_k31_paired_handoff", False)):
                     tail_blocks = mamba_spec.num_speculative_blocks
                     transfer_block_ids.append(blocks[:-tail_blocks] if tail_blocks else blocks)
                     continue
@@ -156,7 +156,7 @@ class MooncakeBaseConnectorScheduler:
                             f"required_block_count={state_blocks}, available_block_count={len(blocks)}"
                         )
                     state_block = blocks[state_blocks - 1]
-                    if getattr(self, "_kimi_k31_bf16", False) and state_block <= 0:
+                    if getattr(self, "_kimi_k31_paired_handoff", False) and state_block <= 0:
                         raise RuntimeError(f"Mooncake Kimi K3.1 checkpoint is missing at prompt length {prompt_len}")
                     transfer_block_ids.append([state_block])
                 elif mamba_spec.num_speculative_blocks > 0:
@@ -178,7 +178,7 @@ class MooncakeBaseConnectorScheduler:
 
     def _state_prefill_token_count(self, num_prompt_tokens: int) -> int:
         """Return the prompt token count transferred for stateful models."""
-        if self.need_truncate and (num_prompt_tokens > 1 or getattr(self, "_kimi_k31_bf16", False)):
+        if self.need_truncate and (num_prompt_tokens > 1 or getattr(self, "_kimi_k31_paired_handoff", False)):
             return max(0, num_prompt_tokens - 1)
         return num_prompt_tokens
 

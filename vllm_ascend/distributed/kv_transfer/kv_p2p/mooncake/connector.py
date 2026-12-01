@@ -57,7 +57,10 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import (
     MooncakeKVConnectorStats,
     MooncakePromMetrics,
 )
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import uses_kimi_k31_bf16_cache
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
+    uses_kimi_k31_bf16_cache,
+    uses_kimi_k31_paired_handoff,
+)
 
 if TYPE_CHECKING:
     from vllm.forward_context import ForwardContext
@@ -75,7 +78,8 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
         # The request exposes one local token count. It cannot represent a
         # shorter local hit for either of the independent GQA draft groups.
         config = self._vllm_config
-        return not ((is_kimi_c8_config(config) or uses_kimi_k31_bf16_cache(config)) and uses_kimi_k31_gqa_draft(config))
+        coordinated_handoff = is_kimi_c8_config(config) or uses_kimi_k31_paired_handoff(config)
+        return not (coordinated_handoff and uses_kimi_k31_gqa_draft(config))
 
     def __init__(
         self,

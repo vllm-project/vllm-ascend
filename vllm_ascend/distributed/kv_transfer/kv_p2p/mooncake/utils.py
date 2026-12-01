@@ -19,6 +19,7 @@ from vllm.logger import logger
 from vllm.utils.network_utils import make_zmq_socket
 
 from vllm_ascend.core.kv_cache_interface import uses_kimi_k31_bf16_cache as uses_kimi_k31_bf16_cache
+from vllm_ascend.core.kv_cache_interface import uses_kimi_k31_sparse_fp8_pd
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
     RegisterRegions,
     tensor_storage_key,
@@ -26,7 +27,13 @@ from vllm_ascend.distributed.kv_transfer.utils.utils import (
 from vllm_ascend.utils import get_kv_cache_tensor_layers
 
 if TYPE_CHECKING:
+    from vllm.config import VllmConfig
     from vllm.v1.kv_cache_interface import KVCacheConfig
+
+
+def uses_kimi_k31_paired_handoff(vllm_config: "VllmConfig") -> bool:
+    """Use the same position-aligned handoff for BF16 and sparse FP8."""
+    return uses_kimi_k31_bf16_cache(vllm_config) or uses_kimi_k31_sparse_fp8_pd(vllm_config)
 
 
 KV_CACHE_BUFFER_ALIGNMENT = 2 * 1024 * 1024

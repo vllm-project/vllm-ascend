@@ -1799,18 +1799,29 @@ class TestNPUWorker(TestBase):
             worker = NPUWorker()
             worker.model_runner = MagicMock()
             worker.vllm_config = MagicMock()
-            worker.model_config = MagicMock()
+            worker.vllm_config.additional_config = {}
+            worker.vllm_config.kv_transfer_config = SimpleNamespace(
+                kv_connector="MooncakeConnectorV2", kv_role="kv_consumer"
+            )
+            worker.vllm_config.attention_config.indexer_kv_dtype = "fp8"
+            worker.model_config = worker.vllm_config.model_config
+            worker.model_config.hf_config = SimpleNamespace(model_type="kimi_k31")
+            worker.model_config.hf_text_config = SimpleNamespace(index_topk=2048)
             worker.model_config.enforce_eager = False  # Enable graph capture
             worker.model_config.seed = 67890
-            worker.cache_config = MagicMock()
+            worker.cache_config = worker.vllm_config.cache_config
+            worker.cache_config.cache_dtype = "fp8"
             worker.cache_config.kv_cache_memory_bytes = 1024
 
             # Setup compilation config
             worker.vllm_config.compilation_config = MagicMock()
             worker.vllm_config.compilation_config.compile_sizes = [1, 4, 8, 16]
             worker.vllm_config.compilation_config.cudagraph_capture_sizes = [4, 8]
-            worker.vllm_config.compilation_config.cudagraph_mode = mock_cudagraph_mode.FULL
+            worker.vllm_config.compilation_config.cudagraph_mode = mock_cudagraph_mode.FULL_DECODE_ONLY
             worker.vllm_config.compilation_config.get_compile_ranges.return_value = []
+            manager = worker.model_runner.cudagraph_manager
+            manager.cudagraph_mode = mock_cudagraph_mode.FULL_DECODE_ONLY
+            manager.captured_token_counts.return_value = [4, 8]
 
             # Test compile_or_warm_up_model
             worker.compile_or_warm_up_model()
@@ -1825,6 +1836,10 @@ class TestNPUWorker(TestBase):
             # Verify atb warm up
             mock_warm_up_atb.assert_called_once()
             mock_kernel_warmup.assert_called_once_with(worker)
+
+            manager.captured_token_counts.return_value = []
+            with self.assertRaisesRegex(RuntimeError, "no full target graph was captured"):
+                worker.compile_or_warm_up_model()
 
     def test_compile_or_warm_up_model_saves_startup_plan_after_graph_capture(self):
         """The persisted budget must include the measured NPU graph memory."""

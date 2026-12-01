@@ -629,16 +629,16 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
 
         if params is not None and params.get("do_remote_prefill"):
             token_ids = request.prompt_token_ids or []
-            kimi_k31_bf16 = getattr(self, "_kimi_k31_bf16", False)
-            prompt_len = request.num_prompt_tokens if kimi_k31_bf16 else len(token_ids)
+            paired_handoff = getattr(self, "_kimi_k31_paired_handoff", False)
+            prompt_len = request.num_prompt_tokens if paired_handoff else len(token_ids)
             actual = self._state_prefill_token_count(prompt_len)
             remote_tokens = params.get("remote_num_prompt_tokens")
-            if (getattr(self, "_kimi_c8_enabled", False) or kimi_k31_bf16) and remote_tokens is not None:
+            if (getattr(self, "_kimi_c8_enabled", False) or paired_handoff) and remote_tokens is not None:
                 if not isinstance(remote_tokens, int) or remote_tokens < 0:
                     raise ValueError("Mooncake remote_num_prompt_tokens must be a non-negative integer")
                 # A consumer must never claim positions absent from the
                 # published producer state, including mixed-version handoffs.
-                if kimi_k31_bf16 and self.need_truncate and remote_tokens > actual:
+                if paired_handoff and self.need_truncate and remote_tokens > actual:
                     # The recurrent checkpoint contains the state after the
                     # advertised producer token. It cannot be cropped.
                     actual = 0
@@ -766,7 +766,8 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
             return False, None
 
         prompt_token_ids = request.prompt_token_ids or []
-        prompt_len = request.num_prompt_tokens if getattr(self, "_kimi_k31_bf16", False) else len(prompt_token_ids)
+        paired_handoff = getattr(self, "_kimi_k31_paired_handoff", False)
+        prompt_len = request.num_prompt_tokens if paired_handoff else len(prompt_token_ids)
         computed_block_ids = self._get_transfer_block_ids(block_ids, prompt_len)
         num_computed_blocks = sum(len(group_block_ids) for group_block_ids in computed_block_ids)
         delay_free_blocks = num_computed_blocks > 0

@@ -503,10 +503,10 @@ def test_get_num_new_matched_tokens_records_local_prefix() -> None:
 
 
 @pytest.mark.parametrize(("prompt_len", "remote_len", "expected"), [(1, 1, 0), (34, 31, 31), (34, 33, 33), (34, 34, 0)])
-def test_kimi_k31_bf16_uses_one_transfer_end(prompt_len: int, remote_len: int, expected: int) -> None:
+def test_kimi_k31_paired_handoff_uses_one_transfer_end(prompt_len: int, remote_len: int, expected: int) -> None:
     scheduler = make_pull_scheduler()
     scheduler.need_truncate = True
-    scheduler._kimi_k31_bf16 = True
+    scheduler._kimi_k31_paired_handoff = True
     request = make_request(
         prompt_token_ids=None,
         num_prompt_tokens=prompt_len,
@@ -516,9 +516,9 @@ def test_kimi_k31_bf16_uses_one_transfer_end(prompt_len: int, remote_len: int, e
     assert scheduler.get_num_new_matched_tokens(request, 0) == (expected, bool(expected))
 
 
-def test_kimi_k31_bf16_publishes_the_positioned_aligned_checkpoint() -> None:
+def test_kimi_k31_paired_handoff_publishes_the_positioned_aligned_checkpoint() -> None:
     scheduler = make_pull_scheduler()
-    scheduler._kimi_k31_bf16 = True
+    scheduler._kimi_k31_paired_handoff = True
     scheduler.dcp_size = 8
     scheduler.group_block_size = [768, 768]
     scheduler.group_unique_specs = [
@@ -608,7 +608,7 @@ def k31_prefill():
     init_none_hash(sha256)
     manager = KVCacheManager(cache, 256, 16, 16, enable_caching=True)
     pull = make_pull_scheduler()
-    pull._kimi_k31_bf16 = True
+    pull._kimi_k31_paired_handoff = True
     pull.group_unique_specs = [[spec] for spec in specs]
     pull.group_block_size = [16] * len(specs)
     pull._sending_thread = make_sending_thread()
@@ -1263,7 +1263,7 @@ def test_sending_thread_aligns_indexer_replication_sizes_by_layer(sizes) -> None
     assert decoded.metadata_by_pp_rank[0].indexer_replication_sizes == sizes
 
 
-def test_sending_thread_serializes_kimi_k31_bf16_geometry() -> None:
+def test_sending_thread_serializes_kimi_k31_paired_handoff_geometry() -> None:
     geometry = [(("torch.bfloat16", (128, 1, 128), (128, 128, 1)),)]
     metadata = replace(make_transfer_metadata(), kimi_k31_bf16_geometry=geometry)
     thread = make_sending_thread({0: metadata, 1: metadata}, tp_size=2)

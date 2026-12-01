@@ -51,7 +51,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     ensure_zmq_recv,
     ensure_zmq_send,
     group_concurrent_contiguous,
-    uses_kimi_k31_bf16_cache,
+    uses_kimi_k31_paired_handoff,
     zmq_ctx,
 )
 
@@ -90,7 +90,7 @@ class MooncakePullRecvingThread(threading.Thread):
         self.engine = engine
         self.vllm_config = vllm_config
         self._kimi_c8_enabled = is_kimi_c8_config(vllm_config)
-        self._kimi_k31_bf16 = uses_kimi_k31_bf16_cache(vllm_config)
+        self._kimi_k31_paired_handoff = uses_kimi_k31_paired_handoff(vllm_config)
         self.model_config = vllm_config.model_config
         self.kv_cache_config = kv_cache_config
         self.kv_cache_specs = kv_cache_specs
@@ -687,7 +687,7 @@ class MooncakePullRecvingThread(threading.Thread):
         request_ids_by_remote_rank: dict[tuple[int, int], set[str]] = {}
         for selection_index, (request_id, request_metadata) in enumerate(requests.items()):
             transfer_end = None
-            if getattr(self, "_kimi_k31_bf16", False):
+            if getattr(self, "_kimi_k31_paired_handoff", False):
                 transfer_end = request_metadata.num_computed_tokens + request_metadata.num_external_tokens
             if remote_metadata.num_blocks_per_group:
                 for ids_by_group, counts in (

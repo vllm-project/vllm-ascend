@@ -23,7 +23,11 @@ from vllm_ascend.ascend_forward_context import (
 )
 from vllm_ascend.attention.attention_v1 import AscendKimiK31GQADraftAttentionImpl
 from vllm_ascend.attention.context_parallel.common_cp import is_pcp_decode_sharding_enabled
-from vllm_ascend.core.kv_cache_interface import get_kv_cache_dcp_size, uses_kimi_k31_gqa_draft
+from vllm_ascend.core.kv_cache_interface import (
+    get_kv_cache_dcp_size,
+    requires_kimi_k31_sparse_fp8_pd_decode_graph,
+    uses_kimi_k31_gqa_draft,
+)
 from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
 from vllm_ascend.worker.v2.async_utils import AscendAsyncOutput
 from vllm_ascend.worker.v2.moe_utils import (
@@ -310,6 +314,12 @@ def initialize_kv_cache(
         is_profiling=is_profiling,
         piecewise_capture_available=piecewise_capture_available,
     )
+    if (
+        not is_profiling
+        and requires_kimi_k31_sparse_fp8_pd_decode_graph(self.vllm_config)
+        and cudagraph_mode != upstream.CUDAGraphMode.FULL_DECODE_ONLY
+    ):
+        raise RuntimeError(f"Decode requires FULL_DECODE_ONLY. Attention resolved the graph mode to {cudagraph_mode}.")
     self.cudagraph_manager = upstream.ModelCudaGraphManager(
         self.vllm_config,
         self.device,
