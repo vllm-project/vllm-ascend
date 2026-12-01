@@ -1,6 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
-"""Conservative, per-worker certificates for sleepable MRV2 ACL graphs."""
+"""Validate captured NPU resources across a sleep cycle.
+
+The upstream backend restores tagged allocations. A restored address alone
+cannot establish that an ACL graph still owns its captured tasks, events,
+workspaces and HCCL communicators. Keep that inventory alive until every rank
+has checked it and agreed to replay or recapture.
+"""
 
 import gc
 from collections.abc import Callable
@@ -15,7 +21,7 @@ from vllm.logger import logger
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.compilation import acl_graph
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.device_allocator.camem import ACL_GRAPH_TAG, CaMemAllocator
+from vllm_ascend.device_allocator.camem import ACL_GRAPH_TAG, CaMemAllocator, check_native_free_error
 
 
 def graph_offload_requested(config: VllmConfig) -> bool:
@@ -94,10 +100,8 @@ def release_aclgraph_pool(allocator: CaMemAllocator) -> None:
         pools.clear()
         gc.collect()
         allocators.clear()
-    allocator._check_memory_state()
-    if any(data.tag == ACL_GRAPH_TAG for data in allocator.pointer_to_data.values()) or any(
-        data.tag == ACL_GRAPH_TAG for data in allocator._pending_free.values()
-    ):
+    check_native_free_error()
+    if any(data.tag == ACL_GRAPH_TAG for data in allocator.pointer_to_data.values()):
         raise RuntimeError("ACL graph allocations still have live owners after graph teardown")
 
 

@@ -68,7 +68,6 @@ def case(monkeypatch):
     allocator = SimpleNamespace(
         allocator_and_pools={ACL_GRAPH_TAG: [(SimpleNamespace(id=(0, 7)), object())]},
         pointer_to_data={},
-        _check_memory_state=MagicMock(),
     )
     monkeypatch.setattr(module.CaMemAllocator, "get_instance", lambda: allocator)
     monkeypatch.setattr(
@@ -234,6 +233,33 @@ def test_restore_failure_recaptures_without_replaying_old_graph(case):
     assert manager.graph_reuse.recaptures == 1
 
 
+@pytest.mark.parametrize("fail_graph_restore", [False, True])
+def test_manager_restores_graph_only_after_model_pools(case, fail_graph_restore):
+    manager = SleepWakeupManager(case.config, object(), lambda: case.runner, graph_reuse_enabled=True)
+    manager.hccl.iter_alive_group_coordinators = lambda: iter((case.group,))
+    manager.acl_graph.wakeup = MagicMock()
+    manager._discard_sleep_graphs = MagicMock()
+    allocator = MagicMock()
+    backend = CaMemBackend(lambda: allocator)
+    manager.sleep(backend=backend)
+    register = MagicMock()
+    manager.restore_graph_resources(backend, ["weights"], register)
+    allocator.wake_up.assert_called_once_with(["weights"])
+    assert backend.state() == "RESUMING"
+    register.assert_not_called()
+    if fail_graph_restore:
+        allocator.wake_up.side_effect = [None, RuntimeError("ACL map failed")]
+    manager.restore_graph_resources(backend, ["kv_cache"], register)
+    assert [call.args[0] for call in allocator.wake_up.call_args_list] == [["weights"], ["kv_cache"], ["cudagraph"]]
+    register.assert_called_once_with()
+    assert backend.state() == "RUNNING"
+    if fail_graph_restore:
+        manager._discard_sleep_graphs.assert_called_once_with()
+        manager.acl_graph.wakeup.assert_called_once_with(None)
+    else:
+        manager.acl_graph.wakeup.assert_not_called()
+
+
 def test_failed_transaction_requires_restart(case):
     reuse = controller(case)
     reuse.state = "ERROR"
@@ -330,7 +356,8 @@ def test_native_free_failure_closes_inference_without_replay_or_recapture(
     monkeypatch.setattr(module.CaMemAllocator, "instance", case.allocator)
     calls = []
     failure = RuntimeError("CaMem free callback failed; restart the worker")
-    case.allocator._check_memory_state.side_effect = [None, failure] if fail_after_execution else failure
+    check = MagicMock(side_effect=[None, failure] if fail_after_execution else failure)
+    monkeypatch.setattr("vllm_ascend.device_allocator.sleep_mem_optimized.check_native_free_error", check)
 
     class Worker:
         sleep_wakeup_manager = manager
@@ -346,7 +373,7 @@ def test_native_free_failure_closes_inference_without_replay_or_recapture(
     if reuse_enabled:
         assert manager.graph_reuse.state == "ERROR"
         assert manager.graph_reuse.reuses == manager.graph_reuse.recaptures == 0
-    case.allocator._check_memory_state.side_effect = failure
+    check.side_effect = failure
     with pytest.raises(RuntimeError, match="Inference is unavailable|restart the worker"):
         worker.execute()
 

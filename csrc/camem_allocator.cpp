@@ -42,7 +42,6 @@ struct CaMemAllocation {
 // This brings the limitation that the allocator needs to be singleton.
 static PyObject* g_python_malloc_callback = nullptr;
 static PyObject* g_python_free_callback = nullptr;
-static PyObject* g_python_free_complete_callback = nullptr;
 // A void deleter cannot report failure to its caller safely. Preserve the
 // ownership record and make the next Python lifecycle/inference boundary fail
 // closed instead of unwinding through a tensor destructor or replaying a graph.
@@ -50,7 +49,7 @@ static std::atomic<bool> g_free_failed{false};
 
 void check_free_error() {
   if (g_free_failed.load()) {
-    throw std::runtime_error("CaMem free callback failed; restart the worker before inference");
+    throw std::runtime_error("CaMem native memory release failed; restart the worker before inference");
   }
 }
 
@@ -282,6 +281,7 @@ void my_free_impl(void* ptr, ssize_t size, int device, aclrtStream stream) {
       PyErr_SetString(PyExc_TypeError, "Expected a tuple of size 4");
     }
     Py_XDECREF(py_result);
+    g_free_failed.store(true);
     PyErr_Print();
     PyGILState_Release(gstate);
     throw std::runtime_error("CaMem free callback did not return a valid handle");
@@ -293,41 +293,30 @@ void my_free_impl(void* ptr, ssize_t size, int device, aclrtStream stream) {
   if (!PyArg_ParseTuple(py_result, "KKKK", &recv_device, &recv_size,
                         &recv_d_mem, &recv_p_memHandle)) {
     Py_DECREF(py_result);
+    g_free_failed.store(true);
     PyErr_Print();
     PyGILState_Release(gstate);
     throw std::runtime_error("CaMem free callback returned a malformed handle");
   }
 
   Py_DECREF(py_result);
-  PyGILState_Release(gstate);
-
-  // The callback holds the actual device and aligned reservation size.
-  void *d_mem = (void*)recv_d_mem;
-  CaMemAllocation* p_memHandle = (CaMemAllocation*)recv_p_memHandle;
-  unmap_and_release(recv_device, recv_size, d_mem, p_memHandle);
-
-  // free address and the handle
-  aclError error_code = aclrtReleaseMemAddress(d_mem);
-  if (error_code != 0) {
-    throw std::runtime_error("aclrtReleaseMemAddress failed with acl error code: " +
-                            std::to_string(error_code) + " " + __FILE__ + ":" + std::to_string(__LINE__));
-  }
-  if (g_python_free_complete_callback) {
-    // Keep Python ownership until all driver operations succeed. If this
-    // notification fails, retain the empty native record and poison the
-    // worker; a stale Python handle must never be used for restoration.
-    gstate = PyGILState_Ensure();
-    py_ptr = PyLong_FromUnsignedLongLong(reinterpret_cast<unsigned long long>(ptr));
-    py_result = PyObject_CallFunctionObjArgs(g_python_free_complete_callback, py_ptr, NULL);
-    Py_DECREF(py_ptr);
-    if (!py_result) {
-      PyErr_Print();
-      PyGILState_Release(gstate);
-      throw std::runtime_error("CaMem free completion callback failed");
+  // Python has retired the entry. Hold the GIL until the driver finishes so
+  // graph teardown observes either a completed free or the terminal ACL error.
+  void* d_mem = reinterpret_cast<void*>(recv_d_mem);
+  auto* p_memHandle = reinterpret_cast<CaMemAllocation*>(recv_p_memHandle);
+  try {
+    unmap_and_release(recv_device, recv_size, d_mem, p_memHandle);
+    aclError error_code = aclrtReleaseMemAddress(d_mem);
+    if (error_code != ACL_SUCCESS) {
+      throw std::runtime_error("aclrtReleaseMemAddress failed with acl error code: " +
+                               std::to_string(error_code));
     }
-    Py_DECREF(py_result);
+  } catch (...) {
+    g_free_failed.store(true);
     PyGILState_Release(gstate);
+    throw;
   }
+  PyGILState_Release(gstate);
   delete p_memHandle;
 }
 
@@ -350,14 +339,12 @@ __attribute__ ((visibility("default"))) void my_free(void* ptr, ssize_t size, in
 static PyObject* py_init_module(PyObject* self, PyObject* args) {
   PyObject* malloc_callback = nullptr;
   PyObject* free_callback = nullptr;
-  PyObject* free_complete_callback = Py_None;
 
-  if (!PyArg_ParseTuple(args, "OO|O", &malloc_callback, &free_callback, &free_complete_callback)) {
+  if (!PyArg_ParseTuple(args, "OO", &malloc_callback, &free_callback)) {
     return nullptr;
   }
 
-  if (!PyCallable_Check(malloc_callback) || !PyCallable_Check(free_callback) ||
-      (free_complete_callback != Py_None && !PyCallable_Check(free_complete_callback))) {
+  if (!PyCallable_Check(malloc_callback) || !PyCallable_Check(free_callback)) {
     PyErr_SetString(PyExc_TypeError, "Both arguments must be callables");
     return nullptr;
   }
@@ -367,7 +354,6 @@ static PyObject* py_init_module(PyObject* self, PyObject* args) {
   // outside of this module.
   g_python_malloc_callback = malloc_callback;
   g_python_free_callback = free_callback;
-  g_python_free_complete_callback = free_complete_callback == Py_None ? nullptr : free_complete_callback;
 
   Py_RETURN_NONE;
 }
@@ -403,6 +389,7 @@ static PyObject* python_unmap_and_release(PyObject* self, PyObject* args) {
   try {
     unmap_and_release(recv_device, recv_size, d_mem_ptr, p_memHandle);
   } catch (const std::exception& error) {
+    if (p_memHandle != nullptr) g_free_failed.store(true);
     PyErr_SetString(PyExc_RuntimeError, error.what());
     return nullptr;
   }

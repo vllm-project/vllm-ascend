@@ -565,7 +565,13 @@ class NPUWorker(GPUWorker):
         finally:
             try:
                 if reuse_enabled and CaMemAllocator.instance is not None:
-                    CaMemAllocator.instance.shutdown()
+                    allocator = CaMemAllocator.instance
+                    # Release mapped pages even when external tensor owners
+                    # outlive the runner, then drop the upstream pool references.
+                    allocator.sleep(offload_tags=())
+                    for data in allocator.pointer_to_data.values():
+                        data.cpu_backup_tensor = None
+                    allocator.release_pools()
             finally:
                 if self._static_kernel_runtime_initialized:
                     self._release_static_kernel_runtime()

@@ -18,15 +18,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection
-from typing import TYPE_CHECKING
+from collections.abc import Callable, Collection, Iterator
+from contextlib import contextmanager
 
 from vllm.device_allocator.sleep_mode_backend import CuMemBackend, SleepModeBackendFactory
 
-from vllm_ascend.device_allocator.camem import ACL_GRAPH_TAG, CaMemAllocator
-
-if TYPE_CHECKING:
-    from vllm_ascend.device_allocator.graph_reuse import SleepGraphReuse
+from vllm_ascend.device_allocator.camem import CaMemAllocator
 
 
 class CaMemBackend(CuMemBackend):
@@ -38,55 +35,39 @@ class CaMemBackend(CuMemBackend):
 
     def __init__(self, allocator: Callable[[], CaMemAllocator] | None = None) -> None:
         super().__init__()
+        self._staging_resume = False
         self._allocator = allocator or CaMemAllocator.get_instance
 
     def suspend(self, discardable: Collection[int] = ()) -> None:
         self._state = "SUSPENDED"
         self._allocator().sleep(("weights", "runtime", "cudagraph"), discardable)
 
-    def resume(self, tags: list[str] | None = None, *, graph_reuse: SleepGraphReuse | None = None) -> None:
-        if graph_reuse is not None:
-            self._resume_graph_resources(tags, graph_reuse)
-            return
+    def resume(self, tags: list[str] | None = None) -> None:
         self._state = "RESUMING"
         self._allocator().wake_up(tags)
-        self._state = "RUNNING"
+        if not self._staging_resume:
+            self._state = "RUNNING"
 
-    def _resume_graph_resources(self, tags: list[str] | None, graph_reuse: SleepGraphReuse) -> None:
+    @contextmanager
+    def staged_resume(self, *, final: bool) -> Iterator[None]:
+        """Publish readiness after all work in the final restore step succeeds."""
         self._state = "RESUMING"
-        allocator = self._allocator()
-        if not graph_reuse.reusing:
-            allocator.wake_up(tags)
-            return
-
-        # Restore graph memory only once all model and cache tags are ready.
-        allocator.wake_up(tags, defer_cudagraph=True)
-        if not graph_reuse.complete_after(tags):
-            return
+        self._staging_resume = True
         try:
-            allocator.wake_up([ACL_GRAPH_TAG])
-        except RuntimeError:
-            # Native unmap errors leave ownership indeterminate; all ranks must stop.
-            allocator._check_memory_state()
-            graph_reuse.reason = "graph_pool_restore_failed"
-            graph_reuse.signature = None
-
-    def finish_graph_recovery(self) -> None:
-        """Publish RUNNING after graph replay or recapture has been decided."""
-        allocator = self._allocator()
-        allocator._check_memory_state()
-        if any(data.is_asleep for data in allocator.pointer_to_data.values()):
-            raise RuntimeError("CaMem still has asleep allocations after graph recovery")
-        self._state = "RUNNING"
+            yield
+            if final:
+                if any(data.is_asleep for data in self._allocator().pointer_to_data.values()):
+                    raise RuntimeError("CaMem still has asleep allocations after staged resume")
+                self._state = "RUNNING"
+        finally:
+            self._staging_resume = False
 
     def discard(self, tags: tuple[str, ...]) -> None:
         self._state = "SUSPENDED"
         self._allocator().discard(tags)
 
     @classmethod
-    def preserves_communicators(cls, graph_reuse: SleepGraphReuse | None = None) -> bool:
-        if cls.preserves_graphs_with_communicators(graph_reuse):
-            return True
+    def preserves_communicators(cls) -> bool:
         # HCCL groups survive unless sleep_mode_extra_cleanup destroys them.
         try:
             from vllm_ascend.ascend_config import get_ascend_config
@@ -95,11 +76,6 @@ class CaMemBackend(CuMemBackend):
         except RuntimeError:
             return False
         return not (getattr(rl_config, "enabled", False) and getattr(rl_config, "sleep_mode_extra_cleanup", False))
-
-    @classmethod
-    def preserves_graphs_with_communicators(cls, graph_reuse: SleepGraphReuse | None = None) -> bool:
-        """Keep captured communicator identities only for a certified sleep cycle."""
-        return graph_reuse is not None and graph_reuse.reusing
 
 
 # Register at import time, mirroring the upstream built-in backend.

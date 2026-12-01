@@ -77,59 +77,22 @@ def test_factory_creates_camem_backend():
     assert isinstance(backend, CaMemBackend)
 
 
-def test_graph_resume_waits_for_model_tags(allocator):
+def test_staged_resume_uses_standard_tags_and_defers_running(allocator):
     backend = CaMemBackend()
-    reuse = MagicMock(reusing=True)
-    reuse.complete_after.side_effect = [False, True]
-    backend.resume(["weights"], graph_reuse=reuse)
-    allocator.wake_up.assert_called_once_with(["weights"], defer_cudagraph=True)
+    with backend.staged_resume(final=False):
+        backend.resume(["weights"])
     assert backend.state() == "RESUMING"
-    backend.resume(["kv_cache"], graph_reuse=reuse)
-    assert allocator.wake_up.call_args_list[-2:] == [
-        call(["kv_cache"], defer_cudagraph=True),
-        call(["cudagraph"]),
-    ]
-    assert backend.state() == "RESUMING"
-    backend.finish_graph_recovery()
+    with backend.staged_resume(final=True):
+        backend.resume(["kv_cache"])
+        backend.resume(["cudagraph"])
+        assert backend.state() == "RESUMING"
     assert backend.state() == "RUNNING"
+    assert allocator.wake_up.call_args_list == [call(["weights"]), call(["kv_cache"]), call(["cudagraph"])]
 
 
-def test_graph_resume_reports_recoverable_graph_failure(allocator):
+def test_incomplete_final_resume_stays_unavailable(allocator):
     backend = CaMemBackend()
-    allocator.wake_up.side_effect = [None, RuntimeError("restore failed")]
-    reuse = MagicMock(reusing=True)
-    backend.resume(None, graph_reuse=reuse)
-    assert reuse.reason == "graph_pool_restore_failed"
-    assert reuse.signature is None
-    assert backend.state() == "RESUMING"
     allocator.pointer_to_data = {1: SimpleNamespace(is_asleep=True)}
-    with pytest.raises(RuntimeError, match="asleep allocations"):
-        backend.finish_graph_recovery()
-    allocator.pointer_to_data = {}
-    backend.finish_graph_recovery()
-    assert backend.state() == "RUNNING"
-
-
-def test_graph_resume_rejects_indeterminate_native_state(allocator):
-    backend = CaMemBackend()
-    allocator.wake_up.side_effect = [None, RuntimeError("restore failed")]
-    allocator._check_memory_state.side_effect = RuntimeError("restart the worker")
-    with pytest.raises(RuntimeError, match="restart the worker"):
-        backend.resume(None, graph_reuse=MagicMock(reusing=True))
-
-
-def test_backend_communicator_capabilities_follow_the_graph_certificate(monkeypatch):
-    rl_config = SimpleNamespace(enabled=True, sleep_mode_extra_cleanup=True)
-    monkeypatch.setattr("vllm_ascend.ascend_config.get_ascend_config", lambda: SimpleNamespace(rl_config=rl_config))
-    graph = SimpleNamespace(reusing=True)
-
-    assert not CaMemBackend.preserves_communicators()
-    assert not CaMemBackend.preserves_graphs_with_communicators()
-    assert CaMemBackend.preserves_communicators(graph)
-    assert CaMemBackend.preserves_graphs_with_communicators(graph)
-
-    graph.reusing = False
-    assert not CaMemBackend.preserves_communicators(graph)
-    assert not CaMemBackend.preserves_graphs_with_communicators(graph)
-    rl_config.sleep_mode_extra_cleanup = False
-    assert CaMemBackend.preserves_communicators(graph)
+    with pytest.raises(RuntimeError, match="asleep allocations"), backend.staged_resume(final=True):
+        backend.resume(None)
+    assert backend.state() == "RESUMING"
