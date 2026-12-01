@@ -1,0 +1,10 @@
+pr: 24110
+entries:
+  - category: bugfix
+    text: >-
+      Speculative decoding (DSpark and DFlash2 drafts) with a QuaRot target now fails fast at startup
+      with a clear error when the target checkpoint's quant_model_description.json sets is_rot_used=true
+      but is missing the optional.quarot.rotation_map.global_rotation entry (a known msModelSlim
+      multi-rank merge export defect). Previously the draft's rotation alignment was silently skipped
+      and speculative decoding accepted ~0% of draft tokens with no diagnostic. Fix by re-exporting or
+      re-downloading the target model's quantized weights. Models relying on MTP (rot.weight) are unaffected.
