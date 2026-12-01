@@ -696,16 +696,63 @@ class TestKVCacheStoreSendingThread(unittest.TestCase):
                             thread.request_queue.put(req)
                             thread._handle_request(req)
                             keys = [key for call in store.put_calls for key in call[0]]
-                            expected = [
-                                hashes[i]
-                                for i in range(2, 8)
-                                if (i - 2) % (pcp_size * tp_replicas) == pcp_rank * tp_replicas + tp_rank
-                            ]
+                            if dcp_size > 1:
+                                # With DCP each rank writes its own context shard
+                                # for every block; PCP rotation must not skip any.
+                                expected = hashes[2:]
+                            else:
+                                expected = [
+                                    hashes[i]
+                                    for i in range(2, 8)
+                                    if (i - 2) % (pcp_size * tp_replicas) == pcp_rank * tp_replicas + tp_rank
+                                ]
                             self.assertEqual([key.rsplit("@", 1)[1] for key in keys], expected)
                             self.assertIn("r1", thread.finished_requests)
                             saved.extend(keys)
-                    self.assertEqual(len(saved), 6)
+                    # With DCP every rank publishes all blocks under its own
+                    # @dcp key space, so the writes add up per rank instead of
+                    # partitioning the six blocks across ranks.
+                    self.assertEqual(len(saved), 6 * pcp_size if dcp_size > 1 else 6)
                     self.assertEqual(len(set(saved)), 6)
+
+    def test_dcp_pcp_stacked_every_rank_writes_all_chunks(self):
+        # Regression: with PCP>1 and DCP>1 stacked (dcp == pcp), rotating
+        # writes across PCP ranks stored only one of the dcp shards per chunk.
+        # Every rank must write all chunks under its own @dcp:k key space.
+        hashes = [f"h{i}" for i in range(4)]
+        for pcp_size in (2, 4):
+            with self.subTest(pcp_size=pcp_size):
+                keys_per_rank = []
+                for pcp_rank in range(pcp_size):
+                    thread, store = self._make_thread([0] * 4)
+                    thread.pcp_rank, thread.pcp_size = pcp_rank, pcp_size
+                    thread.dcp_size = pcp_size
+                    # Keys embed the rank's own dcp shard id; mirror that here
+                    # (production metadata carries each rank's dcp_rank).
+                    thread.token_database.metadata[0].dcp_rank = pcp_rank
+                    req = ReqMeta(
+                        req_id="r1",
+                        token_len_chunk=64,
+                        block_ids=list(range(1, 5)),
+                        block_hashes=hashes,
+                    )
+                    thread.add_stored_request(req)
+                    thread.request_queue.put(req)
+                    thread._handle_request(req)
+                    keys = [key for call in store.put_calls for key in call[0]]
+                    self.assertEqual(len(keys), 4)
+                    self.assertEqual({key.rsplit("@", 1)[1] for key in keys}, set(hashes))
+                    self.assertTrue(all(f"@dcp:{pcp_rank}" in key for key in keys))
+                    keys_per_rank.append(set(keys))
+                # Each rank's shard keys are disjoint; together they cover all
+                # dcp_size shards of every chunk (lookup requires all of them).
+                union = set().union(*keys_per_rank)
+                self.assertEqual(len(union), 4 * pcp_size)
+                for hash_val in hashes:
+                    for dcp_rank in range(pcp_size):
+                        self.assertTrue(
+                            any(key.endswith(f"@{hash_val}") and f"@dcp:{dcp_rank}" in key for key in union)
+                        )
 
     def test_handle_request_save_decisions(self):
         cases = [
