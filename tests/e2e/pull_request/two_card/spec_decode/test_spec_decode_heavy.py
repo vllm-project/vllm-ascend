@@ -23,16 +23,17 @@
 from __future__ import annotations
 
 import os
+from unittest.mock import patch
 
 import pytest
 import torch_npu
 from transformers import AutoTokenizer
 from vllm import SamplingParams
-from vllm.config import CompilationConfig
+from vllm.config import CompilationConfig, CUDAGraphMode
 from vllm.v1.metrics.reader import Counter, Vector
 
 from tests.e2e.conftest import DPVllmRunner, VllmRunner, wait_until_npu_memory_free
-from tests.e2e.pull_request.one_card.model_runner_v2.utils import calculate_acceptance_per_pos
+from tests.e2e.pull_request.utils import SPEC_DECODE_PROMPTS, _run_speculative_decoding
 
 os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
 
@@ -158,103 +159,12 @@ def test_qwen3_vwn_eagle3_tp2():
     assert match, f"acceptance_per_pos {acceptance_per_pos} does not match golden {golden}"
 
 
-def test_eagle3_sliding_window():
-    # draft_window_size is on the V2 blacklist, so this case stays on V1
-    # without an explicit runner env pin.
-    method = "eagle3"
-    num_speculative_tokens = 3
-    draft_window_size = 512
-
-    main_model_name = MODELS[method]["main"]
-    spec_model_name = MODELS[method]["spec"]
-
-    tokenizer = AutoTokenizer.from_pretrained(
-        main_model_name,
-        trust_remote_code=True,
-    )
-    sampling_params = SamplingParams(
-        temperature=0,
-        ignore_eos=False,
-        max_tokens=32,
-    )
-
-    # Build a prompt that exceeds draft_window_size (512) tokens so the
-    # sliding window actually crops the draft's attention.
-    filler = "This is a padding sentence for testing sliding window draft attention. " * 80
-    long_prompt = {
-        "role": "user",
-        "content": filler + " What is 2+2?",
-    }
-    prompt_text = tokenizer.apply_chat_template(
-        [long_prompt],
-        tokenize=False,
-        add_generation_prompt=True,
-    )
-    prompt_tokens = tokenizer(prompt_text, return_tensors="pt")["input_ids"].shape[1]
-    assert prompt_tokens > draft_window_size, (
-        f"Prompt ({prompt_tokens} tokens) must exceed draft_window_size ({draft_window_size})"
-    )
-
-    speculative_config = {
-        "method": method,
-        "num_speculative_tokens": num_speculative_tokens,
-        "model": spec_model_name,
-    }
-    additional_config = {"draft_window_size": draft_window_size}
-
-    with VllmRunner(
-        main_model_name,
-        enforce_eager=True,
-        max_model_len=4096,
-        disable_log_stats=False,
-        tensor_parallel_size=2,
-        max_num_seqs=16,
-        distributed_executor_backend="mp",
-        gpu_memory_utilization=0.7,
-        speculative_config=speculative_config,
-        additional_config=additional_config,
-    ) as llm:
-        outputs = llm.model.generate([prompt_text], sampling_params)
-        metrics = llm.model.get_metrics()
-
-    # The model must not crash and must produce output.
-    assert len(outputs) == 1
-    assert len(outputs[0].outputs[0].token_ids) > 0
-    print(f"Generated: {outputs[0].outputs[0].text!r}")
-
-    # Sliding window should still give non-zero acceptance.
-    num_drafts = 0
-    num_accepted_tokens_per_pos = [0] * num_speculative_tokens
-    for metric in metrics:
-        if metric.name == "vllm:spec_decode_num_drafts":
-            assert isinstance(metric, Counter)
-            num_drafts += metric.value
-        elif metric.name == "vllm:spec_decode_num_accepted_tokens_per_pos":
-            assert isinstance(metric, Vector)
-            for pos in range(len(metric.values)):
-                num_accepted_tokens_per_pos[pos] += metric.values[pos]
-
-    acceptance_per_pos = [n / num_drafts for n in num_accepted_tokens_per_pos]
-    golden = [0.7, 0.4, 0.3]
-    match = all(abs(a - b) < 0.1 for a, b in zip(acceptance_per_pos, golden))
-    assert match, f"acceptance_per_pos {acceptance_per_pos} does not match golden {golden}"
-
-
 def test_hang(monkeypatch):
-    """Reproduce the spec-decode hang fixed by vllm-ascend#10117.
+    """Exercise DP/EP MTP at the context boundary with a hybrid target.
 
-    The server deadlocks when all of the following hold:
-      1. Data Parallelism is enabled (data_parallel_size >= 2);
-      2. The draft model is MoE (here: 72 routed experts);
-      3. prompt_len + generated_len approaches max_model_len (boundary case).
-
-    ``ignore_eos=True`` drives generation to max_model_len so the request
-    length saturates the boundary in (3). The model is a small random-weight
-    DeepseekV3 MoE+MTP so the case runs on two cards with EP on.
+    Uneven work leaves one rank running padded dummy batches. Its draft must
+    reuse the target's DP agreement without changing the logical query width.
     """
-    # The deadlock was fixed on the V1 proposer. Qwen3_5MoeForCausalLM now
-    # defaults to MRv2; keep this regression on V1.
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "0")
     # Fail-fast: cap NPU operator execution timeout at 5 min. Without this the
     # hang deadlocks for ~9 min until CANN's default vector-core timeout
     # (~556s) fires — too long for CI.
@@ -269,25 +179,9 @@ def test_hang(monkeypatch):
         trust_remote_code=True,
     )
 
-    # Prompts padded to exactly max_model_len - 1 tokens so that
-    # prompt_len + num_speculative_tokens > max_model_len at the FIRST draft
-    # proposal — this deterministically triggers input_fits_in_drafter=False
-    # (the path PR #10117 removed) instead of relying on generation to wander
-    # into the boundary. The filler counts below tokenize to exactly 1023 for
-    # this tokenizer; the assert guards against tokenizer drift.
-    #
-    # Three requests are needed:
-    #   - With 1 request, once the hang triggers the single vllm worker dies,
-    #     which tears the server down before the deadlock is observable.
-    #   - With 2 requests, the scheduler may route both to the SAME DP rank
-    #     (the other rank idle), so the cross-DP synchronization that the bug
-    #     needs never happens — the hang only reproduces probabilistically.
-    #   - With 3 requests across data_parallel_size=2, at least one request
-    #     lands on each DP rank, so both ranks hit input_fits_in_drafter=False
-    #     and deadlock on the cross-DP sync. Verified to reproduce 5/5 runs.
-    #
-    # All three prompts below tokenize to exactly 1023 tokens (max_model_len - 1)
-    # for this tokenizer; the assert after apply_chat_template enforces it.
+    # Leave one token before the context limit. Three requests across two DP
+    # ranks create uneven work, so an idle rank must still join draft DP sync.
+    # The assertion below guards the fixed fillers against tokenizer drift.
     prompts = [
         {
             "role": "user",
@@ -328,7 +222,7 @@ def test_hang(monkeypatch):
         "num_speculative_tokens": 3,
     }
 
-    compilation_config = CompilationConfig(cudagraph_capture_sizes=[12])
+    compilation_config = CompilationConfig(cudagraph_mode=CUDAGraphMode.PIECEWISE, cudagraph_capture_sizes=[12])
 
     with DPVllmRunner(
         main_model_name,
@@ -346,10 +240,12 @@ def test_hang(monkeypatch):
     ) as llm:
         outputs = llm.generate(prompts, sampling_params=sampling_params)
 
+    assert len(outputs) == len(prompts)
     for output in outputs:
         # DPVllmRunner.generate returns list[tuple[list[list[int]], list[str]]]:
         # (token_ids per seq, generated text per seq).
         output_tokens = output[0][0]
+        assert len(output_tokens) == max_model_len
         generated_text = output[1][0]
         print(f"Generated text: {generated_text!r}")
         print(f"Output tokens: {output_tokens}")
@@ -363,54 +259,46 @@ def test_hang(monkeypatch):
     "compilation_config",
     [
         pytest.param(
-            {"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [6, 12]},
+            {"cudagraph_mode": "FULL_DECODE_ONLY"},
             id="full_decode_only",
         )
     ],
 )
 @wait_until_npu_memory_free(target_free_percentage=0.8)
+@patch.dict(
+    os.environ,
+    {
+        "HCCL_BUFFSIZE": "1024",
+        "LCCL_DETERMINISTIC": "1",
+        "HCCL_DETERMINISTIC": "true",
+        "ATB_MATMUL_SHUFFLE_K_ENABLE": "0",
+        "CLOSE_MATMUL_K_SHIFT": "1",
+    },
+)
 def test_qwen36_35b_dspark_spec_decoding(
     model: str,
     draft_model: str,
     max_tokens: int,
     enforce_eager: bool,
     compilation_config: dict,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "0")
-    prompts = [
-        "Hello, my name is",
-        "The president of the United States is",
-        "The capital of France is",
-        "The future of AI is",
-    ]
-
     num_speculative_tokens = 7
-    sampling_params = SamplingParams(max_tokens=max_tokens, temperature=0.0)
-    with VllmRunner(
-        model,
-        max_model_len=4096,
-        tensor_parallel_size=2,
-        enable_expert_parallel=True,
-        enforce_eager=enforce_eager,
-        disable_log_stats=False,
-        async_scheduling=True,
+    # Baseline calibrated from repeated 40-prompt CI runs.
+    _run_speculative_decoding(
+        model_name=model,
         speculative_config={
             "method": "dspark",
             "model": draft_model,
             "num_speculative_tokens": num_speculative_tokens,
         },
-        compilation_config=compilation_config,
-    ) as runner:
-        runner.model.generate(prompts, sampling_params)
-        metrics = runner.model.get_metrics()
-
-    acceptance_per_pos = calculate_acceptance_per_pos(
-        metrics,
-        num_speculative_tokens,
-        Counter,
-        Vector,
+        example_prompts=SPEC_DECODE_PROMPTS,
+        expected_acceptance_length=3.93,
+        runner_kwargs={
+            "max_model_len": 4096,
+            "tensor_parallel_size": 2,
+            "enforce_eager": enforce_eager,
+            "async_scheduling": True,
+            "compilation_config": compilation_config,
+        },
+        max_tokens=max_tokens,
     )
-    golden = [0.78, 0.61, 0.49, 0.39, 0.33, 0.29, 0.25]
-    match = all((a >= b) or (b - a < 0.03) for a, b in zip(acceptance_per_pos, golden))
-    assert match, f"acceptance_per_pos {acceptance_per_pos} below golden {golden}"

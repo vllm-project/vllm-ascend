@@ -6,82 +6,39 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm_ascend.expert_offload import expert_offload_manager
-from vllm_ascend.ops.fused_moe import routed_experts as routed_experts_module
+import vllm_ascend.ops.fused_moe.routed_experts as routed_experts_module
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts, EplbExpertTensorList
-from vllm_ascend.quantization.quant_type import QuantType
+from vllm_ascend.quantization.nz import NzCastSpec
 
 
-@pytest.mark.parametrize("positional", [False, True])
-def test_offload_capacity_is_applied_before_parent_init(monkeypatch, positional):
-    manager = SimpleNamespace(moe_layers=[object()])
-    monkeypatch.setattr(expert_offload_manager, "_EXPERT_OFFLOAD_MANAGER", manager)
-    offload_config = SimpleNamespace(
-        expert_offload=True,
-        num_device_experts_for_layer=[32, 84].__getitem__,
-    )
-    monkeypatch.setattr(
-        routed_experts_module, "get_ascend_config", lambda: SimpleNamespace(expert_offload_config=offload_config)
-    )
+class _FakeNpuTensor:
+    """Minimal NPU tensor stub for CPU-only unit tests."""
 
-    class ParentInitReached(Exception):
-        pass
+    def __init__(
+        self,
+        shape,
+        npu_format,
+        *,
+        dtype=torch.float16,
+        storage_offset=0,
+        stride=None,
+    ):
+        self.shape = torch.Size(shape)
+        self.dtype = dtype
+        self.layout = torch.strided
+        self.device = torch.device("npu")
+        self.npu_format = npu_format
+        self._storage_offset = storage_offset
+        self._stride = stride or torch.empty(shape).stride()
 
-    def parent_init(self, layer_name, params_dtype, moe_config, quant_config, expert_map_manager):
-        assert self._offload_preallocated_capacity == 84
-        assert moe_config.num_local_experts == expert_map_manager._local_num_experts == 84
-        assert torch.equal(expert_map_manager._expert_map[:84], torch.arange(84, dtype=torch.int32))
-        assert torch.all(expert_map_manager._expert_map[84:] == -1)
-        raise ParentInitReached
+    def size(self):
+        return self.shape
 
-    monkeypatch.setattr(AscendRoutedExperts.__mro__[1], "__init__", parent_init)
-    args = {
-        "layer_name": "model.layers.3.mlp.experts",
-        "params_dtype": torch.bfloat16,
-        "moe_config": SimpleNamespace(ep_size=1, num_logical_experts=256, num_local_experts=256),
-        "quant_config": object(),
-        "expert_map_manager": SimpleNamespace(_local_num_experts=256, _expert_map=None),
-    }
-    with pytest.raises(ParentInitReached):
-        if positional:
-            AscendRoutedExperts(*args.values())
-        else:
-            AscendRoutedExperts(**args)
+    def storage_offset(self):
+        return self._storage_offset
 
-
-@pytest.mark.parametrize(
-    ("enabled", "prefix", "quant_type", "reject"),
-    [
-        (True, "model.layers.3", QuantType.W4A4MXFP, False),
-        (True, "model.layers.3", QuantType.W4A8MXFP, False),
-        (True, "model.layers.3", QuantType.W4A16MXFP, False),
-        (True, "model.layers.3", QuantType.W8A8, True),
-        (True, "model.layers.3", QuantType.W8A8MXFP, True),
-        (True, "model.layers.3", QuantType.NONE, True),
-        (False, "model.layers.3", QuantType.W8A8, False),
-        (True, "model.mtp.0", QuantType.W8A8, False),
-    ],
-)
-def test_cpu_moe_validates_resolved_expert_quantization(monkeypatch, enabled, prefix, quant_type, reject):
-    offload_config = SimpleNamespace(cpu_moe=SimpleNamespace(enabled=enabled))
-    monkeypatch.setattr(
-        routed_experts_module, "get_ascend_config", lambda: SimpleNamespace(expert_offload_config=offload_config)
-    )
-    routed_experts = AscendRoutedExperts.__new__(AscendRoutedExperts)
-    object.__setattr__(routed_experts, "tid2eid", None)
-    if quant_type is QuantType.NONE:
-        method = object()
-        quant_config = None
-        monkeypatch.setattr(AscendRoutedExperts.__mro__[1], "_get_quant_method", lambda *_: method)
-    else:
-        method = SimpleNamespace(quant_method=SimpleNamespace(quant_type=quant_type))
-        quant_config = SimpleNamespace(get_quant_method=lambda *args, **kwargs: method)
-
-    if reject:
-        with pytest.raises(ValueError, match=rf"CPU MoE requires MXFP4.*{prefix!r}.*{quant_type.name}"):
-            routed_experts._get_quant_method(prefix, quant_config, None)
-    else:
-        assert routed_experts._get_quant_method(prefix, quant_config, None) is method
+    def stride(self):
+        return self._stride
 
 
 def _routed_experts(weight_views):
@@ -118,6 +75,192 @@ def test_get_expert_weights_preserves_independent_expert_tensors():
     assert all(tensor.storage_offset() == 0 for tensor in buffer)
 
 
+def test_eplb_expert_tensor_list_supports_upstream_uint8_contract():
+    # vLLM main registers expert weights via
+    # `w.view(torch.uint8) if w.element_size() == 1 else w` (interfaces.py,
+    # #61786); the per-expert container must satisfy that contract.
+    expert_tensors = [
+        torch.ones(3, 4, dtype=torch.int8),
+        torch.ones(3, 4, dtype=torch.int8),
+    ]
+    weights = EplbExpertTensorList(expert_tensors)
+
+    assert weights.element_size() == 1
+
+    viewed = weights.view(torch.uint8)
+    assert isinstance(viewed, EplbExpertTensorList)
+    assert all(tensor.dtype == torch.uint8 for tensor in viewed)
+    assert all(
+        actual.untyped_storage().data_ptr() == expected.untyped_storage().data_ptr()
+        for actual, expected in zip(viewed, expert_tensors)
+    )
+
+    registered = [w.view(torch.uint8) if w.element_size() == 1 else w for w in [weights, torch.randn(2, 5)]]
+    assert isinstance(registered[0], EplbExpertTensorList)
+    assert all(tensor.dtype == torch.uint8 for tensor in registered[0])
+    assert registered[1].dtype == torch.float32
+
+    buffer = torch.empty_like(registered[0])
+    assert isinstance(buffer, EplbExpertTensorList)
+    assert all(tensor.dtype == torch.uint8 for tensor in buffer)
+
+
+def test_expert_weight_views_keep_the_cast_they_were_built_with():
+    """FRACTAL_NZ is not one layout, so a view carries the cast behind it.
+
+    Whatever rebuilds these weights elsewhere has to repeat that cast, and the
+    Gloo receive buffers inherit it from here.
+    """
+    spec = NzCastSpec(customize_dtype=torch.float8_e4m3fn)
+    expert_tensors = [torch.ones(3, 4, dtype=torch.int8), torch.ones(3, 4, dtype=torch.int8)]
+    declared = EplbExpertTensorList(expert_tensors, spec)
+
+    views = list(_routed_experts([declared, torch.randn(2, 5)]).get_expert_weights())
+
+    assert views[0].nz_cast_spec is spec
+    # The uint8 reinterpretation upstream registers weights through, and the
+    # buffer allocation, both have to keep it.
+    assert views[0].view(torch.uint8).nz_cast_spec is spec
+    assert torch.empty_like(views[0]).nz_cast_spec is spec
+    # A stacked view declares no cast.
+    assert not hasattr(views[1], "nz_cast_spec")
+
+
+def test_undeclared_expert_tensor_lists_still_become_eplb_containers():
+    """Most quant methods cast without parameters and declare nothing."""
+    expert_tensors = [torch.ones(3, 4, dtype=torch.int8), torch.ones(3, 4, dtype=torch.int8)]
+
+    views = list(_routed_experts([expert_tensors]).get_expert_weights())
+
+    assert isinstance(views[0], EplbExpertTensorList)
+    assert views[0].nz_cast_spec is None
+
+
+@pytest.mark.parametrize(
+    "dtype,npu_formats",
+    [
+        pytest.param(torch.float16, (29, 50), id="nz-float-weight"),
+        pytest.param(torch.float16, (2, 2), id="nd-float-weight"),
+        pytest.param(torch.int8, (29, 50), id="nz-int8-weight"),
+        pytest.param(torch.int32, (29, 50), id="nz-packed-weight"),
+        pytest.param(torch.int64, (2, 2), id="nd-integer-scale"),
+    ],
+)
+def test_eplb_expert_buffers_preserve_each_source_npu_format(monkeypatch, dtype, npu_formats):
+    sources = EplbExpertTensorList(_FakeNpuTensor((3, 4), fmt, dtype=dtype) for fmt in npu_formats)
+    format_queries = []
+    allocations = []
+
+    def fake_get_npu_format(tensor):
+        format_queries.append(tensor)
+        return tensor.npu_format
+
+    def fake_empty_with_format(**kwargs):
+        allocations.append(kwargs)
+        # The CPU tensor stands in for the allocated NPU tensor.
+        return torch.empty(kwargs["size"], dtype=kwargs["dtype"])
+
+    monkeypatch.setattr(
+        routed_experts_module.torch_npu,
+        "get_npu_format",
+        fake_get_npu_format,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        routed_experts_module.torch_npu,
+        "empty_with_format",
+        fake_empty_with_format,
+        raising=False,
+    )
+
+    buffers = torch.empty_like(sources)
+
+    assert isinstance(buffers, EplbExpertTensorList)
+    assert [buffer.shape for buffer in buffers] == [
+        torch.Size((3, 4)),
+        torch.Size((3, 4)),
+    ]
+    assert all(buffer.dtype == dtype and not buffer.requires_grad for buffer in buffers)
+    assert format_queries == list(sources)
+    assert allocations == [
+        {
+            "size": torch.Size((3, 4)),
+            "dtype": dtype,
+            "layout": torch.strided,
+            "device": torch.device("npu"),
+            "acl_format": fmt,
+        }
+        for fmt in npu_formats
+    ]
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        pytest.param({"dtype": torch.float32}, id="changed-dtype"),
+        pytest.param({"device": 0}, id="changed-device"),
+        pytest.param(
+            {"memory_format": torch.contiguous_format},
+            id="changed-memory-format",
+        ),
+        pytest.param({"requires_grad": True}, id="requires-grad"),
+    ],
+)
+def test_eplb_expert_buffer_rejects_property_overrides(kwargs):
+    sources = EplbExpertTensorList([_FakeNpuTensor((3, 4), 50)])
+
+    with pytest.raises(TypeError):
+        torch.empty_like(sources, **kwargs)
+
+
+def test_eplb_expert_buffer_rejects_nonzero_storage_offset(monkeypatch):
+    source = _FakeNpuTensor((3, 4), 50, storage_offset=1)
+
+    def fail_empty_with_format(**kwargs):
+        raise AssertionError("empty_with_format must not be called")
+
+    monkeypatch.setattr(
+        routed_experts_module.torch_npu,
+        "empty_with_format",
+        fail_empty_with_format,
+        raising=False,
+    )
+
+    with pytest.raises(AssertionError, match="storage_offset=1"):
+        routed_experts_module._empty_like_preserving_npu_format(
+            source,
+        )
+
+
+def test_eplb_expert_buffer_rejects_stride_mismatch(monkeypatch):
+    source = _FakeNpuTensor((3, 4), 50)
+
+    def fake_get_npu_format(tensor):
+        return tensor.npu_format
+
+    def fake_empty_with_format(**kwargs):
+        del kwargs
+        return torch.empty((4, 3)).t()
+
+    monkeypatch.setattr(
+        routed_experts_module.torch_npu,
+        "get_npu_format",
+        fake_get_npu_format,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        routed_experts_module.torch_npu,
+        "empty_with_format",
+        fake_empty_with_format,
+        raising=False,
+    )
+
+    with pytest.raises(AssertionError, match="source=.*buffer="):
+        routed_experts_module._empty_like_preserving_npu_format(
+            source,
+        )
+
+
 def test_get_expert_weights_rejects_unsupported_quantization():
     with pytest.raises(NotImplementedError, match="weight views are not defined"):
         list(_routed_experts([]).get_expert_weights())
@@ -147,108 +290,10 @@ def test_get_expert_weights_rejects_non_contiguous_view():
         list(_routed_experts([torch.randn(2, 3, 4).transpose(1, 2)]).get_expert_weights())
 
 
-@pytest.mark.parametrize("use_v2_model_runner", [False, True])
-def test_ascend_expert_map_follows_model_runner(use_v2_model_runner):
+def test_ascend_expert_map_uses_upstream_placement():
     routed_experts = AscendRoutedExperts.__new__(AscendRoutedExperts)
-    legacy_map = torch.tensor([1, 0], dtype=torch.int32)
     upstream_map = torch.tensor([0, 1], dtype=torch.int32)
-    object.__setattr__(routed_experts, "_use_v2_model_runner", use_v2_model_runner)
-    # Both v0.28.0 and main read quant_method in RoutedExperts.expert_map.
     routed_experts.quant_method = SimpleNamespace(moe_kernel=None)
-    routed_experts.ascend_expert_map = legacy_map
     object.__setattr__(routed_experts, "_expert_map", upstream_map)
-    object.__setattr__(routed_experts, "rocm_aiter_fmoe_enabled", False)
 
-    expected = upstream_map if use_v2_model_runner else legacy_map
-    assert routed_experts.ascend_expert_map is expected
-
-
-def test_update_expert_map_preserves_upstream_and_legacy_contracts(monkeypatch):
-    routed_experts = AscendRoutedExperts.__new__(AscendRoutedExperts)
-    parent_update_calls = []
-
-    def parent_update(instance):
-        parent_update_calls.append(instance)
-
-    monkeypatch.setattr(type(routed_experts).__mro__[1], "update_expert_map", parent_update)
-    expert_map_manager = SimpleNamespace(_expert_map=None)
-    object.__setattr__(routed_experts, "expert_map_manager", expert_map_manager)
-
-    routed_experts.update_expert_map()
-
-    assert parent_update_calls == [routed_experts]
-
-    legacy_map = torch.tensor([1, 0], dtype=torch.int32)
-    routed_experts.update_expert_map(legacy_map)
-
-    assert routed_experts.ascend_expert_map is legacy_map
-    assert expert_map_manager._expert_map is legacy_map
-
-
-@pytest.fixture
-def eplb_capacity_layer(monkeypatch):
-    eplb_config = SimpleNamespace(
-        dynamic_eplb=False, expert_map_path=None, num_redundant_experts=0,
-        eplb_policy_type=0, expert_heat_collection_interval=1,
-    )
-    monkeypatch.setattr(
-        routed_experts_module, "get_ascend_config",
-        lambda: SimpleNamespace(eplb_config=eplb_config),
-    )
-    monkeypatch.setattr(
-        routed_experts_module, "get_current_vllm_config",
-        lambda: SimpleNamespace(parallel_config=SimpleNamespace(tensor_parallel_size=1)),
-    )
-    monkeypatch.setattr(torch.Tensor, "npu", lambda tensor, *args, **kwargs: tensor)
-    monkeypatch.setattr(AscendRoutedExperts, "_promote_attr_to_buffer", lambda *args: None)
-    monkeypatch.setattr(routed_experts_module.VllmEplbAdaptor, "register_layer", lambda *args: None)
-    layer = AscendRoutedExperts.__new__(AscendRoutedExperts)
-    layer.moe_config = SimpleNamespace(
-        num_experts=256, num_logical_experts=256, num_local_experts=256, ep_size=1,
-    )
-    layer.mix_placement = False
-    return layer, eplb_config
-
-
-def test_eplb_accepts_preallocated_offload_slots(eplb_capacity_layer):
-    layer, _ = eplb_capacity_layer
-    layer._offload_preallocated_capacity = 84
-    layer.moe_config.num_local_experts = 84
-    layer.init_eplb(0)
-    assert layer.moe_config.num_logical_experts == layer.moe_config.num_experts == 256
-    assert layer.moe_config.num_local_experts == 84
-    assert layer.moe_load.shape == (84,)
-    assert layer.log2phy is None  # _init_expert_offload builds the resident map next.
-    assert not layer.dynamic_eplb
-
-
-@pytest.mark.parametrize(("allocated", "capacity"), [(84, None), (83, 84)])
-def test_eplb_still_rejects_unexpected_local_capacity(eplb_capacity_layer, allocated, capacity):
-    layer, _ = eplb_capacity_layer
-    layer._offload_preallocated_capacity = capacity
-    layer.moe_config.num_local_experts = allocated
-    with pytest.raises(ValueError, match="local expert capacity mismatch"):
-        layer.init_eplb(0)
-
-
-def test_eplb_preserves_full_resident_layer_validation(eplb_capacity_layer):
-    layer, _ = eplb_capacity_layer
-    layer.init_eplb(0)
-    assert layer.moe_load.shape == (256,)
-
-
-@pytest.mark.parametrize("unsupported", ["dynamic_eplb", "mix_placement", "redundancy", "expert_map"])
-def test_preallocated_offload_rejects_incompatible_eplb(eplb_capacity_layer, unsupported):
-    layer, config = eplb_capacity_layer
-    layer._offload_preallocated_capacity = 84
-    layer.moe_config.num_local_experts = 84
-    if unsupported == "dynamic_eplb":
-        config.dynamic_eplb = True
-    elif unsupported == "mix_placement":
-        layer.mix_placement = True
-    elif unsupported == "redundancy":
-        layer.moe_config.num_experts += 1
-    else:
-        config.expert_map_path = "placement.json"
-    with pytest.raises(ValueError, match="Preallocated expert offload requires"):
-        layer.init_eplb(0)
+    assert routed_experts.ascend_expert_map is upstream_map

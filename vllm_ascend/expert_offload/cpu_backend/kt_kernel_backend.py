@@ -19,9 +19,10 @@ which is which.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import threading
-from typing import Any, Callable
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
 
 import torch
 
@@ -62,12 +63,12 @@ class KtKernelBackendConfig:
                 raise ValueError(f"{name} must be positive; got {value}")
         if self.top_k > self.num_experts:
             raise ValueError("top_k cannot exceed num_experts")
-        if self.numa_nodes is not None and len(
-                self.numa_nodes) != self.threadpool_count:
+        if self.numa_nodes is not None and len(self.numa_nodes) != self.threadpool_count:
             raise ValueError(
                 "numa_nodes must contain one node per thread pool; "
                 f"got nodes={len(self.numa_nodes)}, "
-                f"threadpool_count={self.threadpool_count}")
+                f"threadpool_count={self.threadpool_count}"
+            )
 
 
 # Batch sizes whose pinned buffers a captured graph has already baked in.
@@ -150,9 +151,7 @@ def _current_stream(device: torch.device):
         return torch.npu.current_stream(device)
     if device.type == "cuda":
         return torch.cuda.current_stream(device)
-    raise TypeError(
-        "kt-kernel hybrid execution expects NPU or CUDA input; "
-        f"got device={device}")
+    raise TypeError(f"kt-kernel hybrid execution expects NPU or CUDA input; got device={device}")
 
 
 class _KtKernelGraphExpertTask:
@@ -160,10 +159,17 @@ class _KtKernelGraphExpertTask:
 
     host_mapped_result = True
 
-    def __init__(self, backend: "KtKernelCPUExpertBackend",
-                 hidden_states: torch.Tensor, stream, output_ready,
-                 result: torch.Tensor, inputs_ready, context,
-                 input_published_event=None) -> None:
+    def __init__(
+        self,
+        backend: KtKernelCPUExpertBackend,
+        hidden_states: torch.Tensor,
+        stream,
+        output_ready,
+        result: torch.Tensor,
+        inputs_ready,
+        context,
+        input_published_event=None,
+    ) -> None:
         self._backend = backend
         self._hidden_states = hidden_states
         self._stream = stream
@@ -208,8 +214,7 @@ class _KtKernelGraphExpertTask:
         if self._error is not None:
             raise self._error
         if self._result is None:
-            raise RuntimeError(
-                "kt-kernel graph task completed without an output tensor")
+            raise RuntimeError("kt-kernel graph task completed without an output tensor")
         return self._result
 
 
@@ -252,8 +257,7 @@ class KtKernelCPUExpertBackend:
             cpuinfer_threads=config.cpuinfer_threads,
             threadpool_count=config.threadpool_count,
             chunked_prefill_size=config.max_num_tokens,
-            numa_nodes=(list(config.numa_nodes)
-                        if config.numa_nodes is not None else None),
+            numa_nodes=(list(config.numa_nodes) if config.numa_nodes is not None else None),
             compute_cpus=config.compute_cpus,
         )
         self._host_transfer = None
@@ -276,50 +280,43 @@ class KtKernelCPUExpertBackend:
         topk_weights: torch.Tensor,
     ):
         if layer_idx != self.config.layer_idx:
-            raise ValueError(
-                f"backend belongs to layer {self.config.layer_idx}, "
-                f"got submit for layer {layer_idx}")
+            raise ValueError(f"backend belongs to layer {self.config.layer_idx}, got submit for layer {layer_idx}")
         if self._in_flight is not None:
             raise RuntimeError(
                 "kt-kernel backend received overlapping work for one layer; "
-                "wait for the previous task before reusing its pinned buffers")
+                "wait for the previous task before reusing its pinned buffers"
+            )
         if topk_ids.shape != topk_weights.shape:
             raise ValueError("topk ids and weights must have identical shapes")
         if topk_ids.ndim != 2 or topk_ids.shape[1] != self.config.top_k:
-            raise ValueError(
-                f"routing must have shape [T, {self.config.top_k}]; "
-                f"got {tuple(topk_ids.shape)}")
-        num_tokens = hidden_states.reshape(-1,
-                                           hidden_states.shape[-1]).shape[0]
+            raise ValueError(f"routing must have shape [T, {self.config.top_k}]; got {tuple(topk_ids.shape)}")
+        num_tokens = hidden_states.reshape(-1, hidden_states.shape[-1]).shape[0]
         if topk_ids.shape[0] != num_tokens:
             raise ValueError(
-                "routing token count must match hidden states; "
-                f"routes={topk_ids.shape[0]}, hidden={num_tokens}")
+                f"routing token count must match hidden states; routes={topk_ids.shape[0]}, hidden={num_tokens}"
+            )
         if num_tokens > self.config.max_num_tokens:
             raise ValueError(
-                f"token count {num_tokens} exceeds configured kt-kernel buffer "
-                f"capacity {self.config.max_num_tokens}")
+                f"token count {num_tokens} exceeds configured kt-kernel buffer capacity {self.config.max_num_tokens}"
+            )
         if hidden_states.shape[-1] != self.config.hidden_size:
             raise ValueError(
-                f"hidden size {hidden_states.shape[-1]} does not match backend "
-                f"configuration {self.config.hidden_size}")
+                f"hidden size {hidden_states.shape[-1]} does not match backend configuration {self.config.hidden_size}"
+            )
         if topk_ids.device != hidden_states.device:
             raise ValueError(
                 "topk ids and hidden states must be on the same device; "
-                f"ids={topk_ids.device}, hidden={hidden_states.device}")
+                f"ids={topk_ids.device}, hidden={hidden_states.device}"
+            )
         if topk_weights.device != hidden_states.device:
             raise ValueError(
                 "topk weights and hidden states must be on the same device; "
-                f"weights={topk_weights.device}, hidden={hidden_states.device}")
-        if topk_ids.dtype not in (torch.int8, torch.int16, torch.int32,
-                                  torch.int64):
-            raise TypeError(
-                "topk ids must use a signed integer dtype; "
-                f"got {topk_ids.dtype}")
+                f"weights={topk_weights.device}, hidden={hidden_states.device}"
+            )
+        if topk_ids.dtype not in (torch.int8, torch.int16, torch.int32, torch.int64):
+            raise TypeError(f"topk ids must use a signed integer dtype; got {topk_ids.dtype}")
         if not topk_weights.dtype.is_floating_point:
-            raise TypeError(
-                "topk weights must use a floating-point dtype; "
-                f"got {topk_weights.dtype}")
+            raise TypeError(f"topk weights must use a floating-point dtype; got {topk_weights.dtype}")
 
         if self._host_transfer is None:
             raise RuntimeError("CPU MoE requires an initialized expert transfer planner")
@@ -357,17 +354,15 @@ class KtKernelCPUExpertBackend:
             raise RuntimeError("Graph CPU MoE requires the shared NZ native dispatcher")
         self._pin_graph_batch_size(hidden_states)
 
-        import torch_npu
-
         # 主流计算 NPU 专家；通信流 D2H 后只提交 CPU 工作。
         # CPU completion signals readiness for direct mapped-host combine.
         # 此处捕获图；序号轮询在每次 replay 时通知 CPU。
         stream = _current_stream(hidden_states.device)
         cpu_stream = _shared_cpu_graph_stream(hidden_states.device)
         inputs_ready = torch.npu.Event()
-        output_ready = torch_npu.npu.ExternalEvent()
-        if not output_ready.npu_event:
-            raise RuntimeError("CPU completion requires value-based ExternalEvent support")
+        from .ready_event import NativeReadyEvent
+
+        output_ready = NativeReadyEvent()
         context = self._host_transfer.context()
         input_published_event = torch.npu.Event()
         # 输入及路由就绪后记录事件，通信流等此事件才开始拷贝。
@@ -380,21 +375,27 @@ class KtKernelCPUExpertBackend:
             output_ready.reset(cpu_stream)
             context.stage(cpu_stream)
             # D2H：把 hidden states、专家 ID 和权重拷到 CPU 缓冲区。
-            self._wrapper.copy_inputs_to_cpu_buffers(hidden_states, topk_ids,
-                                                     topk_weights)
+            self._wrapper.copy_inputs_to_cpu_buffers(hidden_states, topk_ids, topk_weights)
             from . import poll_submission
+
             # Sequence publication follows EVERY input/mapping copy. The CPU
             # planner masks pinned routes and queues DMA before compute submit;
             # neither the input producer nor submit worker waits for that DMA.
-            result = poll_submission.record_submission(
-                self, hidden_states, output_ready, context)
+            result = poll_submission.record_submission(self, hidden_states, output_ready, context)
             # Join the captured submission branch for graph validity. CPU
             # completion only signals readiness; the compute-stream combine
             # kernel reads the mapped host result directly.
             cpu_stream.record_event(input_published_event)
         task = _KtKernelGraphExpertTask(
-            self, hidden_states, stream, output_ready, result, inputs_ready, context,
-            input_published_event=input_published_event)
+            self,
+            hidden_states,
+            stream,
+            output_ready,
+            result,
+            inputs_ready,
+            context,
+            input_published_event=input_published_event,
+        )
         self._in_flight = task
         self._graph_tasks.append(task)
         return task
@@ -406,18 +407,21 @@ class KtKernelCPUExpertBackend:
         ``KExpertsCPUBuffer.get_buffer`` store the tuple it hands out -- the
         buffer the D2H writes into has to be the one that gets cached.
         """
-        batch_size = int(
-            hidden_states.view(-1, hidden_states.shape[-1]).shape[0])
-        device_index = (hidden_states.device.index
-                         if hidden_states.device.type != "cpu" else None)
-        signature = (int(hidden_states.shape[-1]), self.config.top_k,
-                     hidden_states.dtype, hidden_states.device.type,
-                     device_index)
+        batch_size = int(hidden_states.view(-1, hidden_states.shape[-1]).shape[0])
+        device_index = hidden_states.device.index if hidden_states.device.type != "cpu" else None
+        signature = (
+            int(hidden_states.shape[-1]),
+            self.config.top_k,
+            hidden_states.dtype,
+            hidden_states.device.type,
+            device_index,
+        )
         previous = _GRAPH_BATCH_SIGNATURES.get(batch_size)
         if previous is not None and previous != signature:
             raise RuntimeError(
                 "incompatible graph-captured CPU MoE buffer for token batch "
-                f"{batch_size}: existing={previous}, requested={signature}")
+                f"{batch_size}: existing={previous}, requested={signature}"
+            )
         _GRAPH_PINNED_BATCH_SIZES.add(batch_size)
         _GRAPH_BATCH_SIGNATURES[batch_size] = signature
         # Reapply on every capture in case the process-wide cache was cleared.
@@ -428,28 +432,23 @@ class KtKernelCPUExpertBackend:
         # alive across later captures and make callbacks retrieve the same tuple.
         from kt_kernel.experts_base import KExpertsCPUBuffer
 
-        if (KExpertsCPUBuffer.temp_bs == batch_size
-                and batch_size not in KExpertsCPUBuffer.capture_buffers):
+        if KExpertsCPUBuffer.temp_bs == batch_size and batch_size not in KExpertsCPUBuffer.capture_buffers:
             KExpertsCPUBuffer.capture_buffers[batch_size] = KExpertsCPUBuffer.temp_buffer
 
     def _require_graph_methods(self) -> None:
         """Fail loudly if this kt-kernel build cannot support graph capture."""
         if self._graph_methods_checked:
             return
-        missing = [
-            name for name in _GRAPH_REQUIRED_METHODS
-            if not callable(getattr(self._wrapper, name, None))
-        ]
+        missing = [name for name in _GRAPH_REQUIRED_METHODS if not callable(getattr(self._wrapper, name, None))]
         if missing:
             raise TypeError(
                 "kt-kernel wrapper cannot run the CPU MoE inside a graph; "
-                "missing methods: " + ", ".join(missing)
-                + ". Rebuild kt-kernel with pinned-buffer graph support, "
-                "or run this configuration with --enforce-eager.")
+                "missing methods: " + ", ".join(missing) + ". Rebuild kt-kernel with pinned-buffer graph support, "
+                "or run this configuration with --enforce-eager."
+            )
         self._graph_methods_checked = True
 
-    def _task_finished(
-            self, task: "_KtKernelGraphExpertTask") -> None:
+    def _task_finished(self, task: _KtKernelGraphExpertTask) -> None:
         if self._in_flight is task:
             self._in_flight = None
 

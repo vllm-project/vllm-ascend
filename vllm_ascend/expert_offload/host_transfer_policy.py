@@ -1,4 +1,5 @@
 """Integer cost units for native CPU MoE admission."""
+
 from fractions import Fraction
 from math import lcm
 

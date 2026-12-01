@@ -110,6 +110,22 @@ if not _npu_available:
     acl_mod.rt = acl_rt  # type: ignore[attr-defined]
     sys.modules["acl"] = acl_mod
     sys.modules["acl.rt"] = acl_rt
+    # The worker patches import Ascend-only FLA kernels even for unrelated
+    # CPU tests. Mock that device boundary alongside torch_npu.
+    for _fla_module_name in ("fla_npu", "fla_npu.ops", "fla_npu.ops.ascendc"):
+        _fla_module = types.ModuleType(_fla_module_name)
+        _fla_module.__spec__ = importlib.util.spec_from_loader(_fla_module_name, loader=None)
+        _fla_module.__path__ = []
+        sys.modules[_fla_module_name] = _fla_module
+    for _fla_op in (
+        "causal_conv1d_fn",
+        "causal_conv1d_update",
+        "recurrent_gated_delta_rule",
+        "chunk_gated_delta_rule_fwd_h",
+        "chunk_kda_fwd",
+        "recurrent_kda",
+    ):
+        setattr(sys.modules["fla_npu.ops.ascendc"], _fla_op, MagicMock())
     mooncake_engine = types.ModuleType("mooncake.engine")
     mooncake_engine.__spec__ = importlib.util.spec_from_loader("mooncake.engine", loader=None)
     mooncake_engine.TransferEngine = MagicMock()  # type: ignore[attr-defined]
@@ -142,6 +158,8 @@ if not _npu_available:
     _default_npu_stream = _NpuStreamStub()
 
     torch.npu = MagicMock()
+    # Use the mock class so NPUGraph subclasses retain their Python methods.
+    torch.npu.NPUGraph = MagicMock
     torch.npu.is_available = MagicMock(return_value=False)
     torch.npu.Stream = _NpuStreamStub
     torch.npu.Event = MagicMock
@@ -261,11 +279,7 @@ register_ascend_customop()
 if not _npu_available:
     import torch
 
-    from tests.ut.helpers.golden_copy_and_expand import npu_copy_and_expand_eagle_inputs_stub
-
     enable_custom_op()
-    if hasattr(torch.ops, "_C_ascend") and not hasattr(torch.ops._C_ascend, "npu_copy_and_expand_eagle_inputs"):
-        torch.ops._C_ascend.npu_copy_and_expand_eagle_inputs = npu_copy_and_expand_eagle_inputs_stub
     # Re-sync after enable_custom_op / adapt_patch so @patch("torch.npu.*") hits
     # the same object production code uses via `torch.npu`.
     torch.npu.current_device = MagicMock(return_value="cpu")
@@ -311,19 +325,19 @@ def _reset_stream_globals_before_test():
 
 @pytest.fixture(autouse=True)
 def _mock_ascend_store_deps(request):
-    # ascend_store code imports vllm_ascend helpers (AttentionComputeStartGate,
-    # get/reset_attention_compute_start_gate, ...) which _mock_deps.py no longer
+    # ascend_store code imports vllm_ascend helpers (AttentionLoadGate,
+    # get_attention_load_gate, reset_attention_gates, ...) which _mock_deps.py no longer
     # mocks globally (mutating the real modules leaked into other UTs). Mock them
     # per-test, scoped to the ascend_store tests only.
     if "distributed/ascend_store/" not in request.node.nodeid:
         yield
         return
-    from unittest.mock import patch
+    from unittest.mock import MagicMock, patch
 
     _pfx = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store"
     with (
-        patch(f"{_pfx}.pool_worker.get_attention_compute_start_gate"),
-        patch(f"{_pfx}.pool_worker.reset_attention_compute_start_gate"),
-        patch(f"{_pfx}.metadata.AttentionComputeStartGate", type("AttentionComputeStartGate", (), {})),
+        patch(f"{_pfx}.layerwise.pool_worker.get_attention_load_gate"),
+        patch(f"{_pfx}.layerwise.pool_worker.reset_attention_gates", return_value=(MagicMock(), MagicMock())),
+        patch(f"{_pfx}.layerwise.metadata.AttentionLoadGate", type("AttentionLoadGate", (), {})),
     ):
         yield

@@ -20,20 +20,27 @@ import importlib.util
 import json
 import math
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from statistics import NormalDist
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
-from pydantic import ConfigDict, TypeAdapter, field_serializer, field_validator, model_validator
+from pydantic import ConfigDict, Field, TypeAdapter, field_validator, model_validator
 from pydantic_core import ArgsKwargs
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.config_utils import config
-from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.device.device_config import is_950
+from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
+from vllm_ascend.distributed.expert_transfer.expert_offload_config import validate_expert_offload_config
+from vllm_ascend.kv_trace.kv_trace_config import KVTraceConfig
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
+_KVPP_SUPPORTED_CONNECTORS = ("MooncakeConnectorV2", "MooncakePushConnector", "AscendStoreConnector")
 _MEGA_MOE_SUPPORTED = None
 
 
@@ -42,8 +49,8 @@ def is_mega_moe_supported() -> bool:
 
     Always read _MEGA_MOE_SUPPORTED through this accessor instead of
     ``from ascend_config import _MEGA_MOE_SUPPORTED``: the global is rebound
-    during config init (AscendConfig._validate_user_input_ranges rolls back
-    megamoe), and a direct import binds a stale snapshot for the bool.
+    when the worker config is published, and a direct import binds a stale
+    snapshot for the bool.
     """
     global _MEGA_MOE_SUPPORTED
     if _MEGA_MOE_SUPPORTED is None:
@@ -83,11 +90,22 @@ class KVPPConfig:
         if parallel_config.decode_context_parallel_size != 1:
             raise ValueError("KVPP and DCP cannot be enabled at the same time.")
         kv_transfer_config = vllm_config.kv_transfer_config
-        if kv_transfer_config is not None and kv_transfer_config.kv_connector != "AscendStoreConnector":
-            if kv_transfer_config.kv_connector != "MooncakeConnectorV2":
-                raise ValueError("KVPP PD disaggregation requires MooncakeConnectorV2.")
-            if kv_transfer_config.kv_role == "kv_consumer":
-                raise ValueError("KVPP must be disabled on the decode-only node.")
+        if kv_transfer_config is not None:
+            if kv_transfer_config.kv_connector == "MultiConnector":
+                connectors = kv_transfer_config.kv_connector_extra_config.get("connectors", [])
+                if not connectors:
+                    raise ValueError("KVPP MultiConnector requires a non-empty connectors list.")
+            else:
+                connectors = [{"kv_connector": kv_transfer_config.kv_connector, "kv_role": kv_transfer_config.kv_role}]
+            for connector in connectors:
+                name = connector.get("kv_connector")
+                if name not in _KVPP_SUPPORTED_CONNECTORS:
+                    raise ValueError(f"KVPP does not support kv connector {name!r}.")
+                if (
+                    name in ("MooncakeConnectorV2", "MooncakePushConnector")
+                    and connector.get("kv_role") == "kv_consumer"
+                ):
+                    raise ValueError("KVPP must be disabled on the decode-only node.")
 
         model_config = vllm_config.model_config
         if not model_config.enforce_eager:
@@ -97,18 +115,6 @@ class KVPPConfig:
                 raise ValueError("KVPP supports eager execution or PIECEWISE only.")
         if not model_config.use_mla or model_config.is_hybrid:
             raise ValueError("KVPP currently supports only non-hybrid MLA models.")
-        speculative_config = vllm_config.speculative_config
-        if speculative_config is not None:
-            if speculative_config.method not in ("mtp", "dspark"):
-                raise ValueError("KVPP supports speculative decoding only with method='mtp' or method='dspark'.")
-            if speculative_config.num_speculative_tokens_per_batch_size:
-                raise ValueError("KVPP currently supports only a fixed number of speculative tokens.")
-            if speculative_config.method == "dspark":
-                if getattr(speculative_config, "enable_adaptive_verification", False):
-                    raise ValueError("KVPP does not support DSpark adaptive verification.")
-                dynamic_spec = (vllm_config.additional_config or {}).get("dynamic_spec_config") or {}
-                if dynamic_spec.get("method") is not None:
-                    raise ValueError("KVPP does not support dynamic speculative lengths.")
 
 
 @config
@@ -117,7 +123,7 @@ class AscendCompilationConfig:
 
     Migrated to ``@config`` (pydantic dataclass). Hardware-profile runtime
     downgrades (disable npugraph_ex / static_kernel / super_kernel) and the
-    super_kernel→static_kernel→npugraph_ex dependency checks are applied in
+    super_kernel→static_kernel dependency checks are applied in
     an ``after`` model_validator.
     """
 
@@ -148,24 +154,17 @@ class AscendCompilationConfig:
     def _apply_unsupported_hardware_downgrade_and_static_kernel_check(self):
         from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
+        # TODO: Validate static kernel compilation during graph warmup on profiles without npugraph_ex support.
         if not get_current_hardware_profile().supports(HardwareCapability.NPUGRAPH_EX):
             if self.enable_npugraph_ex:
-                logger.warning("npugraph_ex is not supported by the current hardware profile. Disabling it.")
+                logger.warning("Disabling npugraph_ex for the current hardware profile.")
             if self.enable_static_kernel:
-                logger.warning(
-                    "static kernel requires npugraph_ex, which is not supported by the current hardware profile. "
-                    "Disabling it."
-                )
+                logger.warning("Disabling static kernel compilation for the current hardware profile.")
             if self.enable_super_kernel:
-                logger.warning(
-                    "super kernel requires static kernel, which is not supported by the current hardware profile. "
-                    "Disabling it."
-                )
+                logger.warning("Disabling SuperKernel for the current hardware profile.")
             self.enable_npugraph_ex = False
             self.enable_static_kernel = False
             self.enable_super_kernel = False
-        if self.enable_static_kernel:
-            assert self.enable_npugraph_ex, "Static kernel generation requires npugraph_ex to be enabled."
         if self.enable_super_kernel:
             assert self.enable_static_kernel, "Super kernel generation requires static kernel to be enabled."
         return self
@@ -219,8 +218,8 @@ class StairConfig:
     load_risk_quantile: float = 0.75
     relative_balance_threshold: float = 0.95
     absolute_balance_threshold: float = 0.90
-    rank_transfer_limit: int = 1
-    cross_node_transfer_limit: int = 1
+    rank_transfer_limit: int = -1
+    cross_node_transfer_limit: int = -1
     replica_search_num_stages: int = 4
     replica_search_radius: int = 8
     replica_search_beam_size: int = 64
@@ -266,73 +265,47 @@ class StairConfig:
 class AscendWarmupConfig:
     """Configuration for startup warmup that overlaps weight loading.
 
-    Both threads are joined at the end of ``load_model``, before memory
-    profiling, so they never touch the KV cache budget.
+    The early warmup threads are joined at the end of ``load_model``, before
+    memory profiling, so they never touch the KV cache budget.
     """
 
+    # Deprecated no-op: Triton kernels now register into the upstream
+    # JitWarmupRegistry and compile in ``kernel_warmup`` (see
+    # vllm_ascend/model_executor/warmup/kernel_warmup.py). Kept so existing
+    # additional_config JSON keeps parsing.
     enable_early_kernel_warmup: bool = False
     enable_early_nz_warmup: bool = False
 
 
+def validate_expert_placement_path(path: Any, field_name: str = "eplb_config.expert_placement_path") -> str:
+    if not isinstance(path, str):
+        raise ValueError(f"{field_name} must point to a .json file.")
+    normalized = path.strip()
+    basename = os.path.basename(normalized)
+    if not normalized or not basename.endswith(".json") or basename == ".json" or os.path.isdir(normalized):
+        raise ValueError(f"{field_name} must point to a .json file.")
+    return normalized
+
+
 @config
 class EplbConfig:
-    """Configuration Object for ``additional_config["eplb_config"]``.
+    """Ascend extensions to the upstream EPLB configuration."""
 
-    Migrated to ``@config`` (pydantic dataclass). Unknown-key detection is now
-    handled by ``extra="forbid"`` (replaces the hand-written ``unknown`` check);
-    int/range/enum checks moved to an ``after`` model_validator. The
-    ``__getattr__`` proxy over the internal ``self.config`` dict is removed —
-    fields are accessed directly (``self.dynamic_eplb`` etc.).
-    """
-
-    dynamic_eplb: bool = False
-    expert_map_path: str | None = None
-    expert_heat_collection_interval: int = 600
-    algorithm_execution_interval: int = 50
-    expert_map_record_path: str | None = None
-    num_redundant_experts: int = 0
-    eplb_policy_type: int = 2
-    eplb_heat_collection_stage: str = "all"
-    # Model Runner V2 only. Restricts which batch phase contributes to the
-    # upstream EPLB expert-load window; any prefill request marks the batch
-    # as prefill.
+    # Restricts which batch phase contributes to the upstream EPLB expert-load
+    # window; any prefill request marks the batch as prefill.
     load_collection_phase: str = "all"
+    mode: Literal["dynamic", "static"] = "dynamic"
     stair_config: StairConfig = dataclasses.field(default_factory=StairConfig)
+    expert_placement_path: str | None = None
 
     @model_validator(mode="after")
     def _validate_config(self):
-        if self.expert_map_path is not None:
-            logger.info("The expert_map is %s", self.expert_map_path)
-            if self.expert_map_path[-5:] != ".json":
-                raise TypeError("The expert_map is not json.")
-            if not (os.path.exists(self.expert_map_path) and os.access(self.expert_map_path, os.R_OK)):
-                raise ValueError("The expert_map is not exist.")
-        if self.expert_map_record_path is not None:
-            self.dynamic_eplb = True
-            if self.expert_map_record_path[-5:] != ".json":
-                raise TypeError("The expert_map_record_path is not json.")
-            dirname = os.path.dirname(self.expert_map_record_path)
-            os.makedirs(dirname, exist_ok=True)
-        for key in ["expert_heat_collection_interval", "algorithm_execution_interval", "num_redundant_experts"]:
-            value = getattr(self, key)
-            if not isinstance(value, int):
-                raise TypeError(f"{key} must be an integer")
-            if value < 0:
-                raise ValueError(f"{key} must greater than 0; got {value} instead")
-        if self.eplb_policy_type not in [0, 1, 2, 3]:
-            raise ValueError("eplb_policy_type must in [0, 1, 2, 3]")
-        if self.dynamic_eplb:
-            assert (
-                os.getenv("DYNAMIC_EPLB", "false").lower() in ("true", "1")
-                or os.getenv("EXPERT_MAP_RECORD", "false") == "true"
-            ), "The environment variable DYNAMIC_EPLB or EXPERT_MAP_RECORD of the EPLB must be set to true."
-        if self.eplb_heat_collection_stage not in ["all", "prefill", "decode"]:
-            raise ValueError('eplb_heat_collection_stage must be one of ["all", "prefill", "decode"]')
         if self.load_collection_phase not in ["all", "prefill", "decode"]:
             raise ValueError('load_collection_phase must be one of ["all", "prefill", "decode"]')
-
-        logger.info("Dynamic EPLB is %s", self.dynamic_eplb)
-        logger.info("The number of redundant experts is %s", self.num_redundant_experts)
+        if self.expert_placement_path is not None:
+            self.expert_placement_path = validate_expert_placement_path(self.expert_placement_path)
+        elif self.mode == "static":
+            raise ValueError("Static EPLB requires eplb_config.expert_placement_path")
         return self
 
 
@@ -352,6 +325,11 @@ class RejectionSamplerConfig:
 
     @model_validator(mode="after")
     def _validate(self):
+        if self.enable_block_verify:
+            raise ValueError(
+                "rejection_sampler_config.enable_block_verify is no longer supported: Block Verify was only "
+                "implemented in Model Runner V1. Use enable_entropy_verify instead."
+            )
         if not (0 < self.posterior_threshold <= 1):
             raise ValueError(
                 f"rejection_sampler_config.posterior_threshold must be in (0, 1], got {self.posterior_threshold}"
@@ -395,6 +373,156 @@ class RlConfig:
         os.environ["VLLM_SERVER_DEV_MODE"] = "1"
 
 
+@config(config=ConfigDict(frozen=True))
+class QuantizedAllReduceConfig:
+    """Configuration Object for ``additional_config["quantized_all_reduce_config"]``.
+
+    Opt-in quantized all-reduce for large bf16 collectives. ``quant_dtype``
+    selects shared-scale int8 (default on A2) or MXFP8 AllToAll/AllGather
+    with BF16 dequantization and local SUM output (default on A5). An explicit
+    value overrides the hardware default. Both select calls by group size,
+    dtype, shape and payload rather than forward phase.
+    A collective takes the selected path only when its payload reaches
+    ``min_numel`` elements, i.e. ``min_numel * 2`` bytes of bf16 data. Left at
+    ``None`` (the default) the int8 gate is picked per tensor-parallel degree
+    from the A2 measurements: 8,388,608 (16 MiB) at TP=2, 16,777,216 (32 MiB)
+    at TP=4 and 31,457,280 (60 MiB) at TP=8. The first two are 1.5x above their
+    measured break-even; the TP=8 gate is 1.6-1.9x above its 31-38 MiB
+    collective crossing and is the lowest payload that is strictly profitable
+    end to end. These gates are A2-only: A5 has no int8 payload calibration,
+    so forcing the int8 backend there requires an explicit ``min_numel``.
+    MXFP8 has no per-TP calibration yet and keeps 16,777,216 (32 MiB);
+    benchmark it on the intended A5 workload before lowering it.
+
+    The wrapper is built for every parallel group; unsupported group sizes
+    keep bf16. MXFP8 supports groups of 2/4/8 ranks, while INT8 supports up to
+    8 ranks. The TP degree itself is validated here before group construction.
+    """
+
+    enable: bool = False
+    # None selects the per-TP int8 default measured on A2. A5 int8 has no
+    # calibration, so it requires an explicit value; MXFP8 falls back to its
+    # own 32 MiB default. See vllm_ascend.distributed.device_communicators.
+    min_numel: int | None = None
+    quant_dtype: Literal["int8", "mxfp8"] = dataclasses.field(default_factory=lambda: "mxfp8" if is_950() else "int8")
+
+    @field_validator("min_numel")
+    @classmethod
+    def _check_min_numel(cls, value: int | None) -> int | None:
+        if value is not None and value < 1:
+            raise ValueError("additional_config.quantized_all_reduce_config.min_numel must be >= 1")
+        return value
+
+    def _validate_preconditions(self, vllm_config: Any) -> None:
+        if not self.enable:
+            return
+        # Imported lazily: the wrapper module imports torch_npu, which should not
+        # be pulled in from the config factory at module import time.
+        from vllm_ascend.distributed.device_communicators.int8_all_reduce import (
+            _MAX_VALID_WORLD_SIZE,
+        )
+
+        tp_size = vllm_config.parallel_config.tensor_parallel_size
+        # TODO: the per-TP int8 payload gates and their end-to-end gain have not
+        # been measured on A5, so A5 must not inherit the A2 defaults. Remove
+        # this guard once the A5 per-TP min_numel values are measured and added
+        # to default_min_numel() in the int8 wrapper.
+        if self.quant_dtype == "int8" and self.min_numel is None and is_950():
+            raise ValueError(
+                "the per-TP min_numel defaults are measured on Atlas A2 only, and "
+                "A5 has no int8 payload calibration. Set "
+                "additional_config.quantized_all_reduce_config.min_numel explicitly, "
+                "or leave quant_dtype as mxfp8."
+            )
+        if self.quant_dtype == "int8" and tp_size > _MAX_VALID_WORLD_SIZE:
+            raise ValueError(
+                "additional_config.quantized_all_reduce_config supports "
+                f"tensor_parallel_size <= {_MAX_VALID_WORLD_SIZE} (the integer-safe "
+                f"int8 bound leaves too few quantization levels beyond that), but "
+                f"tensor_parallel_size is {tp_size}. Disable the feature or lower TP."
+            )
+        if self.quant_dtype == "mxfp8":
+            from vllm_ascend.distributed.device_communicators.mxfp8_all_reduce import (
+                _SUPPORTED_WORLD_SIZES,
+            )
+
+            if not is_950():
+                raise ValueError("quantized_all_reduce_config.quant_dtype='mxfp8' requires Atlas A5.")
+            if tp_size != 1 and tp_size not in _SUPPORTED_WORLD_SIZES:
+                raise ValueError("MXFP8 AllToAll quantized all-reduce requires TP=2/4/8 (or TP=1 to bypass).")
+
+
+@config
+class SharedEngramConfig:
+    """Shared Engram owner and per-rank receive capacity."""
+
+    model_config = ConfigDict(extra="forbid")
+    backend: Literal["a2", "a3", "a5"]
+    endpoint: str
+    capacity: int = 65536
+    library_path: str | None = None
+    listen_port: int | None = None
+    local_comm_res: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _validate_backend_options(cls, data: Any) -> Any:
+        options = data.kwargs if isinstance(data, ArgsKwargs) else data
+        if isinstance(options, dict) and options.get("backend") == "a3":
+            # Serialized dataclasses include the other backend's default fields.
+            defaults = {"capacity": 65536, "library_path": None, "listen_port": None, "local_comm_res": None}
+            if any(name in options and options[name] != default for name, default in defaults.items()):
+                raise ValueError("A3 does not accept A2/A5 shared Engram options")
+        return data
+
+    @model_validator(mode="after")
+    def _validate(self):
+        host, separator, port = self.endpoint.rpartition(":")
+        if not separator or not host or not port.isdigit() or not 0 < int(port) < 65536:
+            raise ValueError("shared Engram endpoint must be host:port")
+        if not 0 < self.capacity <= 262144:
+            raise ValueError("shared Engram capacity must be in [1, 262144]")
+        if self.listen_port is not None and not 0 < self.listen_port < 65536:
+            raise ValueError("shared Engram listen_port must be in [1, 65535]")
+        if self.listen_port is not None and self.local_comm_res:
+            raise ValueError("listen_port and local_comm_res are mutually exclusive")
+        return self
+
+
+@config(config=ConfigDict(frozen=True))
+class CpuMoeConfig:
+    """CPU routed-expert execution in the single-device MRV2 offload path."""
+
+    enabled: bool = False
+    max_num_tokens: int = Field(default=1, gt=0)
+    cpuinfer_threads: int | None = Field(default=None, gt=0)
+    threadpool_count: Literal[1] = 1
+    numa_nodes: tuple[int, ...] | None = None
+    host_weight_numa_node: int | None = Field(default=None, ge=0)
+    native_dispatch_dma_cpu: int | None = Field(default=None, ge=0)
+    balance_max_transfers: int = Field(default=32, ge=0)
+    balance_npu_fixed_us: float = Field(default=0.0, ge=0, allow_inf_nan=False)
+
+
+@config(config=ConfigDict(frozen=True))
+class ExpertOffloadConfig:
+    """Single-worker expert offload with optional lossy DSpark routing."""
+
+    enabled: bool = False
+    num_device_experts: int | None = Field(default=None, gt=0)
+    # Both parameters must be set to opt in; None preserves native routing.
+    # Protected positions include the anchor; suffix experts may be zero.
+    protected_positions: int | None = None
+    suffix_experts: int | None = None
+    cpu_moe: CpuMoeConfig = dataclasses.field(default_factory=CpuMoeConfig)
+
+    @model_validator(mode="after")
+    def _validate_capacity(self):
+        if self.enabled and self.num_device_experts is None:
+            raise ValueError("expert_offload_config.num_device_experts is required when enabled")
+        return self
+
+
 @config
 class AscendConfig:
     """Configuration Object for additional_config from vllm.configs.
@@ -420,24 +548,26 @@ class AscendConfig:
     are optional; the values below show every supported key with its default
     value (see the mutex/validation notes below before copying).
 
+    ``quantized_all_reduce_config.quant_dtype`` is omitted below because its
+    default depends on the hardware: ``mxfp8`` on A5 and ``int8`` on A2.
+
         {
             "refresh": false,
             "enable_cpu_binding": true,
             "multistream_dsv4_dsa_overlap": true,
+            "multistream_engram_overlap": true,
             "enable_prefill_mc2": false,
             "multistream_overlap_shared_expert": false,
             "enable_kv_nz": false,
-            "enable_mc2_hierarchy_comm": false,
-            "enable_reduce_sample": false,
-            "enable_dsa_cp": false,
+            "kv_trace": {"enabled": false, "action": "log"},
+            "kv_pool_range_debug": false,
             "sfa_dcp_force_tmajor_restore": false,
             "enable_force_eplb": false,
-            "enable_pcp_o_proj_weight_sharding": false,
+            "enable_pcp_o_proj_weight_sharding": true,
             "enable_pcp_embedding_lmhead_weight_sharding": true,
-            "draft_window_size": null,
             "mix_placement": false,
             "pa_shape_list": [],
-            "mega_moe_max_tokens": 65536,
+            "mega_moe_max_tokens": 0,
             "ascend_log_path": "~/ascend/log/vllm_ascend",
             "enable_fused_mc2": 0,
             "enable_mlapo": true,
@@ -445,10 +575,11 @@ class AscendConfig:
             "msmonitor_use_daemon": false,
             "enable_transpose_kv_cache_by_block": true,
             "weight_nz_mode": 1,
+            "fp8_mode": "mxfp8",
             "enable_shared_expert_dp": false,
             "enable_sparse_sfa_c8": false,
             "enable_sparse_li_c8": false,
-            "c8_enable_reshape_optim": true,
+            "enable_sparse_li_c4": false,
             "ascend_compilation_config": {
                 "enable_npugraph_ex": true,
                 "enable_static_kernel": false,
@@ -464,19 +595,10 @@ class AscendConfig:
                 "enable_early_nz_warmup": false
             },
             "eplb_config": {
-                "dynamic_eplb": false,
-                "expert_map_path": null,
-                "expert_heat_collection_interval": 600,
-                "algorithm_execution_interval": 50,
-                "expert_map_record_path": null,
-                "num_redundant_experts": 0,
-                "eplb_policy_type": 2,
-                "eplb_heat_collection_stage": "all",
                 "load_collection_phase": "all",
                 "stair_config": {}
             },
             "rejection_sampler_config": {
-                "enable_block_verify": false,
                 "enable_entropy_verify": false,
                 "posterior_threshold": 0.95,
                 "posterior_alpha": 0.4
@@ -487,15 +609,19 @@ class AscendConfig:
                 "enable_training_consistency": false,
                 "enable_batch_invariant": false
             },
+            "quantized_all_reduce_config": {
+                "enable": false,
+                "min_numel": null
+            },
             "xlite_graph_config": {
                 "enabled": false,
                 "full_mode": false
             },
             "finegrained_tp_config": {
-                "oproj_tensor_parallel_size": 0,
-                "lmhead_tensor_parallel_size": 0,
-                "embedding_tensor_parallel_size": 0,
-                "mlp_tensor_parallel_size": 0
+                "oproj_tensor_parallel_size": 1,
+                "lmhead_tensor_parallel_size": 1,
+                "embedding_tensor_parallel_size": 1,
+                "mlp_tensor_parallel_size": 1
             },
             "scheduler_config": {
                 "enable_balance_scheduling": false,
@@ -504,13 +630,6 @@ class AscendConfig:
                     "enabled": false,
                     "threshold": 256,
                     "long_max_wait_ms": 0.0
-                },
-                "profiling_chunk_config": {
-                    "enabled": false,
-                    "smooth_factor": 1.0,
-                    "min_chunk": 4096,
-                    "need_timing": null,
-                    "max_fit_chunk": 30
                 },
                 "batch_job_sched_config": {
                     "enabled": false,
@@ -531,15 +650,12 @@ class AscendConfig:
                     "dynamic_max_step": 256
                 }
             },
-            "dynamic_spec_config": {
-                "method": null,
-                "method_params": {}
-            },
             "sparse_kv_offload_config": {
                 "enabled": false,
-                "topk_buffer_size": 4096,
-                "dram_size_per_dp_GB": 128,
-                "keep_device_kv_cache": false
+                "topk_buffer_size": -1,
+                "dram_size_per_dp_GB": 110,
+                "keep_device_kv_cache": false,
+                "store_port_base": 8500
             }
         }
 
@@ -556,56 +672,34 @@ class AscendConfig:
       ``num_head_replica``.
     - Deprecated top-level scheduler keys (``enable_balance_scheduling``,
       ``recompute_scheduler_enable``, ``short_request_first_config``,
-      ``profiling_chunk_config``, ``batch_job_sched_config``) still resolve,
+      ``batch_job_sched_config``) still resolve,
       but emit deprecation warnings; prefer nesting under
       ``scheduler_config`` as shown above.
     """
 
     model_config = ConfigDict(extra="forbid")
 
-    moe_gate_override_path: str | None = None
-    decode_stats_enabled: bool = True
-    # Opt-in graph-replay-safe single-card counters; writes cumulative JSON.
-    benchmark_route_stats_enabled: bool = False
-    decode_stats_csv: bool = False
-    decode_stats_path: str | None = None
-    decode_stats_csv_path: str | None = None
-    decode_stats_flush_every: int = 500
-    decode_stats_flush_seconds: float = 60.0
-
-    @model_validator(mode="after")
-    def _validate_decode_stats(self):
-        if self.decode_stats_flush_every < 1 or self.decode_stats_flush_seconds <= 0:
-            raise ValueError("decode statistics flush intervals must be positive")
-        if self.decode_stats_path is None:
-            self.decode_stats_path = self.decode_stats_csv_path
-        return self
-
-    expert_offload_config: Any = dataclasses.field(default_factory=lambda: ExpertOffloadConfig())
-
-    @field_validator("expert_offload_config", mode="before")
-    @classmethod
-    def _parse_expert_offload_config(cls, value):
-        return value if isinstance(value, ExpertOffloadConfig) else ExpertOffloadConfig(value)
-
-    @field_serializer("expert_offload_config")
-    def _serialize_expert_offload_config(self, value):
-        return value.config
-
     # ---- user-input switches: bool/int/list/str, auto type validation ----
     enable_cpu_binding: bool = True
+    shared_engram: SharedEngramConfig | None = None
     multistream_dsv4_dsa_overlap: bool = True
+    # Prepare Engram hashes, lookups and DP/TP exchanges on an auxiliary stream;
+    # FULL graphs wait on descriptor-specific external events at consumers.
+    # Default to overlap on A5 only; explicit settings override this policy.
+    multistream_engram_overlap: bool = dataclasses.field(
+        default_factory=lambda: (
+            get_current_hardware_profile().device_adaptor_family == DeviceAdaptorFamily.FP8_OPTIMIZED
+        )
+    )
     enable_prefill_mc2: bool = False
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False
-    enable_mc2_hierarchy_comm: bool = False  # deprecated, will be replaced by mc2_comm_alg = "hierarchy"
-    enable_reduce_sample: bool = False
-    enable_dsa_cp: bool = False
+    kv_trace: KVTraceConfig = dataclasses.field(default_factory=KVTraceConfig)
+    kv_pool_range_debug: bool = False
     sfa_dcp_force_tmajor_restore: bool = False
     enable_force_eplb: bool = False
-    enable_pcp_o_proj_weight_sharding: bool = False
+    enable_pcp_o_proj_weight_sharding: bool = True
     enable_pcp_embedding_lmhead_weight_sharding: bool = True
-    draft_window_size: int | None = None
     mix_placement: bool = False
     # When non-zero, force the MC2 combine stage's comm quant_mode to this
     # value (e.g. 4 = MXFP float8_e4m3 communication quantization) regardless of the
@@ -613,21 +707,32 @@ class AscendConfig:
     combine_quant_mode: Literal[0, 2, 3, 4] = 0
     pa_shape_list: list[Any] = dataclasses.field(default_factory=list)
     # Per-rank token capacity after dispatch in the fused MC2/MegaMoe path.
-    # The same value is passed as dispatch_ffn_combine's max_output_size
-    # and CANN MegaMoe buffer's max_recv_token_num.
-    # This is a reference value: if the actual per-rank received token
-    # count exceeds it, tokens may be truncated, causing precision
-    # degradation. Do not set it too large because workspace memory scales
-    # linearly with this value. Default 65536.
-    mega_moe_max_tokens: int = 65536
+    # MegaMoe (enable_fused_mc2=2/3): passed as the symm buffer's
+    # max_recv_token_num. 0 (default) lets the operator auto-compute it as
+    # num_max_tokens_per_rank * ep_world_size * min(num_topk, expert_per_rank).
+    # A positive value is used as a reference capacity instead: if the actual
+    # per-rank received token count exceeds it, tokens may be truncated,
+    # causing precision degradation. Do not set it too large because
+    # workspace memory scales linearly with this value.
+    # Plain MC2 (enable_fused_mc2=1): the same value is passed as
+    # dispatch_ffn_combine's max_output_size; 0 falls back to 65536 there.
+    mega_moe_max_tokens: int = 0
     ascend_log_path: str = dataclasses.field(
         default_factory=lambda: os.path.join(os.path.expanduser("~"), "ascend", "log", "vllm_ascend")
     )
     dump_config_path: str | None = None
+    runtime_config_path: str | None = None
+    runtime_config_hot_reload: bool = False
+    # Runtime object constructed in init_ascend_config (not from additional_config dict).
+    runtime_config: Any = None
     mc2_comm_alg: Literal["", "fullmesh", "hierarchy", "fullmesh_v2"] = ""
 
     # ---- A-family (envs fallback): default = envs module value, before-validator injects ----
     enable_fused_mc2: int = 0
+    # Derived from enable_fused_mc2=3: MegaMoE runs the shared expert inside
+    # the operator instead of the separate shared-expert forward. enable_fused_mc2=2
+    # keeps the shared expert separate. Internal flag, not user-settable.
+    megamoe_shared_expert_fusion: bool = False
     enable_mlapo: bool = True
     # When True, keep MLAPO prefill weights on NPU instead of freeing them
     # on kv_consumer D nodes. Trades NPU memory for stability — D nodes have
@@ -638,6 +743,7 @@ class AscendConfig:
     msmonitor_use_daemon: bool = False
     enable_transpose_kv_cache_by_block: bool = True
     weight_nz_mode: int = 1
+    fp8_mode: Literal["mxfp8", "native"] = "mxfp8"
 
     # ---- sub-configs (no vllm_config dep): pydantic dict→dataclass coercion ----
     ascend_compilation_config: AscendCompilationConfig = dataclasses.field(default_factory=AscendCompilationConfig)
@@ -646,96 +752,105 @@ class AscendConfig:
     eplb_config: EplbConfig = dataclasses.field(default_factory=EplbConfig)
     rejection_sampler_config: RejectionSamplerConfig = dataclasses.field(default_factory=RejectionSamplerConfig)
     rl_config: RlConfig = dataclasses.field(default_factory=RlConfig)
+    quantized_all_reduce_config: QuantizedAllReduceConfig = dataclasses.field(default_factory=QuantizedAllReduceConfig)
 
     # ---- sub-configs declared later in this module ----
     # Lambdas defer class lookup until construction, after module initialization.
     xlite_graph_config: XliteGraphConfig = dataclasses.field(default_factory=lambda: XliteGraphConfig())
     finegrained_tp_config: FinegrainedTPConfig = dataclasses.field(default_factory=lambda: FinegrainedTPConfig())
     scheduler_config: SchedulerConfig = dataclasses.field(default_factory=lambda: SchedulerConfig())
-    dynamic_spec_config: DynamicSpecConfig = dataclasses.field(default_factory=lambda: DynamicSpecConfig())
     # Still factory-injected: construction depends on vllm_config.
     sparse_kv_offload_config: Any = dataclasses.field(kw_only=True)
     kvpp_config: KVPPConfig = dataclasses.field(default_factory=KVPPConfig, kw_only=True)
+    expert_offload_config: ExpertOffloadConfig = dataclasses.field(default_factory=ExpertOffloadConfig)
 
     # ---- derived fields: sentinel default, after-validator overwrites ----
+    # This switches the prefill recurrence; keep opt-in until cold/cache-hit
+    # numerical equivalence and performance are qualified on supported NPUs.
+    gdn_internal_prefill_checkpoints: bool = False
     enable_shared_expert_dp: bool = False
     enable_sp_by_pass: bool = False
+    enable_sparse_sfa_turboquant: bool = False
     enable_sparse_sfa_c8: bool = False
     enable_sparse_li_c8: bool = False
-    # See https://github.com/vllm-project/vllm-ascend/issues/15896
-    c8_enable_reshape_optim: bool = True
+    enable_sparse_li_c4: bool = False
     pd_tp_ratio: int = 1
     pd_head_ratio: int = 1
     num_head_replica: int = 1
 
     # ---- private derived state (init=False) ----
+    _megamoe_supported: bool = dataclasses.field(default=False, init=False, repr=False)
     _sparse_li_c8_layer_ids: set[int] = dataclasses.field(default_factory=set, init=False, repr=False)
     _sparse_li_c8_layer_names: set[str] = dataclasses.field(default_factory=set, init=False, repr=False)
-    _sparse_li_c8_layer_filter_enabled: bool = dataclasses.field(default=False, init=False, repr=False)
-    _c8_reshape_optim_enabled: bool = dataclasses.field(default=False, init=False, repr=False)
+    _sparse_li_c4_layer_ids: set[int] = dataclasses.field(default_factory=set, init=False, repr=False)
+    _sparse_li_c4_layer_names: set[str] = dataclasses.field(default_factory=set, init=False, repr=False)
+    _sparse_li_layer_filter_enabled: bool = dataclasses.field(default=False, init=False, repr=False)
 
     @model_validator(mode="after")
     def _validate_user_input_ranges(self):
         if self.weight_nz_mode not in (0, 1, 2):
             raise ValueError(f"weight_nz_mode must be one of 0, 1, or 2; got {self.weight_nz_mode}")
-        # TODO(zzzzwwjj): remove it after deprecating `enable_mc2_hierarchy_comm`.
-        if self.enable_mc2_hierarchy_comm:
-            self.mc2_comm_alg = "hierarchy"
         # TODO(zzzzwwjj): Currently, there are many problems with the megamoe op.
         # We will first roll back the megamoe internally and keep `enable_fused_mc2=2`
         # to enable the megamoe for testing capabilities.
         # These codes will be removed after megamoe is ready.
-        global _MEGA_MOE_SUPPORTED
         if self.enable_fused_mc2 in (0, 1):
             # When enable_fused_mc2=1, roll back to dispatch_ffn_combine.
-            _MEGA_MOE_SUPPORTED = False
-        elif self.enable_fused_mc2 == 2:
-            _MEGA_MOE_SUPPORTED = importlib.util.find_spec("cann_ops_transformer") is not None
+            self._megamoe_supported = False
+        elif self.enable_fused_mc2 in (2, 3):
+            # =2: MegaMoe with the shared expert kept separate; =3: MegaMoe
+            # with the shared expert fused into the operator.
+            self.megamoe_shared_expert_fusion = self.enable_fused_mc2 == 3
+            self._megamoe_supported = importlib.util.find_spec("cann_ops_transformer") is not None
+            if self.enable_fused_mc2 == 3 and not self._megamoe_supported:
+                logger.warning_once(
+                    "enable_fused_mc2=3 requires the cann_ops_transformer package; "
+                    "MegaMoe (and its shared-expert fusion) will be disabled."
+                )
             self.enable_fused_mc2 = 1
+        else:
+            raise ValueError(
+                "enable_fused_mc2 must be one of 0, 1, 2 (MegaMoE) or 3 "
+                f"(MegaMoE + shared-expert fusion); got {self.enable_fused_mc2}"
+            )
         return self
 
     # ---- derivations + cross-config downgrades/mutex ----
     # Business validation: invoked explicitly by init_ascend_config (NOT a
     # pydantic after-validator). Preserves the original __init__ ordering —
-    # multi-step downgrades are order-dependent (e.g. profiling_chunk reads
-    # the max_num_batched_tokens that sequence-parallel writeback corrected).
     def derive_and_validate(self, vllm_config: VllmConfig) -> AscendConfig:
+        from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
+
         vc = vllm_config
+        validate_expert_offload_config(self.expert_offload_config, vc, self)
+        if self.shared_engram is not None and self.shared_engram.backend in ("a2", "a5"):
+            if getattr(vc, "shutdown_timeout", 0) <= 0:
+                raise ValueError("shared_engram requires --shutdown-timeout > 0 to retire reader leases")
+            os.environ.setdefault("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", "120")
+        engram_config = getattr(vc, "engram_config", None)
+        if self.shared_engram is not None and self.shared_engram.backend == "a3":
+            if not engram_config or not engram_config.cpu_offload:
+                raise ValueError("shared_engram requires Engram cpu_offload")
+            if vc.load_config.load_format == "dummy" or vc.model_config.enable_sleep_mode:
+                raise ValueError("Shared host Engram does not support dummy loading or sleep mode")
         if (
-            self.enable_force_eplb
-            and self.eplb_config.dynamic_eplb
-            and vc.model_config is not None
-            and vc.model_config.is_moe
+            engram_config is not None
+            and getattr(engram_config, "cpu_offload", False)
+            and not engram_config.dp_shared_memory
+            and (vc.parallel_config.data_parallel_size > 1 or vc.parallel_config.prefill_context_parallel_size > 1)
         ):
-            raise ValueError("enable_force_eplb cannot be mixed with dynamic_eplb.")
+            # DP-dummy ranks have no hash work in MRV2. Share host tables
+            # across DP and PCP peers to avoid per-step lookup collectives.
+            engram_config.dp_shared_memory = True
+        if self.enable_force_eplb:
+            logger.warning(
+                "enable_force_eplb is enabled: it forces a deterministic round-robin "
+                "expert routing that replaces the real MoE router output. The model "
+                "results and accuracy are therefore invalid. This is an analysis-only "
+                "switch for measuring the EPLB performance ceiling and must not be "
+                "used in production."
+            )
         self._check_mooncake_c8_kv_cache_quant(vc)
-
-        # profiling_chunk vs min_chunk clamp
-        if self.scheduler_config.profiling_chunk_config.enabled:
-            max_batched = vc.scheduler_config.max_num_batched_tokens
-            if max_batched < self.scheduler_config.profiling_chunk_config.min_chunk:
-                logger.warning(
-                    "max_num_batched_tokens is smaller than profiling_chunk_config.min_chunk. "
-                    "max_num_batched_tokens=%d, min_chunk=%d. "
-                    "Clamping min_chunk to %d to avoid it being silently ignored.",
-                    max_batched,
-                    self.scheduler_config.profiling_chunk_config.min_chunk,
-                    max_batched,
-                )
-                self.scheduler_config.profiling_chunk_config.min_chunk = max_batched
-        if self.scheduler_config.profiling_chunk_config.enabled and vc.parallel_config.pipeline_parallel_size <= 1:
-            raise ValueError(
-                "profiling_chunk_config requires pipeline parallelism (pp > 1). "
-                "Please set --pipeline-parallel-size to a value greater than 1, "
-                "or disable profiling_chunk_config."
-            )
-
-        # profiling_chunk vs balance mutex
-        if self.scheduler_config.profiling_chunk_config.enabled and self.scheduler_config.enable_balance_scheduling:
-            raise ValueError(
-                "profiling_chunk_config and balance scheduling (enable_balance_scheduling) "
-                "cannot be enabled at the same time. Please disable one of them."
-            )
 
         # enable_shared_expert_dp = val and ep and tp>1
         from vllm_ascend.utils import enable_sp
@@ -746,66 +861,46 @@ class AscendConfig:
             and vc.parallel_config.tensor_parallel_size > 1
         )
         # FlashComm remains the SP MoE switch on Ascend.
-        flashcomm_explicitly_enabled = validate_additional_config_bool(
+        effective_flashcomm = validate_additional_config_bool(
             (vc.additional_config or {}).get("enable_flashcomm1", False),
             "additional_config.enable_flashcomm1",
         ) or os.getenv("VLLM_ASCEND_ENABLE_FLASHCOMM1", "0").strip().lower() in ("1", "true")
-        # DSA-CP depends on FlashComm: auto-enable FlashComm when DSA-CP is on
-        # so users only need `enable_dsa_cp=true` in additional_config.
-        if self.enable_dsa_cp and not flashcomm_explicitly_enabled:
-            logger.info_once("DSA-CP is enabled. Auto-enabling FlashComm .")
 
-        effective_flashcomm = flashcomm_explicitly_enabled or self.enable_dsa_cp
-
+        # Dense Qwen3.5-family sequence parallelism: the same FlashComm switch
+        # also drives SP for dense checkpoints (no MoE to shard).
+        # vllm_ascend.patch.worker.patch_qwen3_5.enable_dense_sp is the single
+        # predicate for runtime reads that only see a VllmConfig (reached
+        # through utils.enable_sp); it is not an AscendConfig field (not an
+        # external interface).
         if not effective_flashcomm:
             vllm_config.parallel_config.all2all_backend = (
                 "flashinfer_all2allv"  # TODO: a tricky way to disable SP moe. Disable this when SP is supported.
             )
             logger.info_once("FlashComm1 is disabled. Using flashinfer_all2allv as the all2all backend.")
-        elif not vc.parallel_config.use_sequence_parallel_moe:
-            logger.warning_once("FlashComm1 is enabled, but the current config does not support sp MoE. Disabling")
-        else:
+        elif vc.parallel_config.use_sequence_parallel_moe:
             logger.info_once("FlashComm1 is enabled.")
-
-        if self.enable_dsa_cp:
-            tp_size = vc.parallel_config.tensor_parallel_size
-            pcp_size = vc.parallel_config.prefill_context_parallel_size
-            if pcp_size > 1:
-                migration = (
-                    "Prefill context parallelism is already enabled; remove enable_dsa_cp from additional_config."
-                )
-            elif tp_size > 1:
-                migration = (
-                    "Consider trying prefill context parallelism with "
-                    f"--tensor-parallel-size 1 --prefill-context-parallel-size {tp_size} "
-                    "to preserve the current world size. Remove enable_dsa_cp from "
-                    "additional_config when enabling PCP."
-                )
-            else:
-                migration = (
-                    "Consider trying prefill context parallelism with "
-                    "--prefill-context-parallel-size greater than 1 (requires additional ranks). "
-                    "Remove enable_dsa_cp from additional_config when enabling PCP."
-                )
+        elif enable_sp(vllm_config=vc):
+            logger.info_once("FlashComm1 dense sequence parallelism is enabled for the Qwen3.5 dense family.")
+        else:
             logger.warning_once(
-                "enable_dsa_cp will be fully deprecated once PCP is ready. %s "
-                "Check PCP support for your model and deployment configuration.",
-                migration,
+                "FlashComm1 is enabled, but the current config does not support sequence "
+                "parallelism (requires tensor_parallel_size > 1, pipeline_parallel_size == 1, "
+                "and an SP-capable model family: MoE with expert parallelism or the dense "
+                "Qwen3.5 family). Disabling."
             )
 
-        # DSA CP is only applicable to models with an indexer (for example,
-        # DeepSeek V3.2/V4). Resolve this while vllm_config is explicitly
-        # available so runtime reads do not depend on vLLM's temporary config
-        # context.
-        has_indexer = hasattr(vc.model_config, "hf_text_config") and hasattr(
-            vc.model_config.hf_text_config, "index_topk"
-        )
-        if self.enable_dsa_cp and not vc.parallel_config.use_sequence_parallel_moe:
+        # quantized_all_reduce_config and FlashComm1/SP are mutually exclusive:
+        # SP replaces TP all-reduce with all-gather/reduce-scatter, so the
+        # quantized all-reduce wrapper would never be invoked.
+        sp_active = effective_flashcomm and vc.parallel_config.use_sequence_parallel_moe
+        if sp_active and self.quantized_all_reduce_config.enable:
             logger.warning_once(
-                "DSA-CP is enabled, but the current config does not support sequence-parallel MoE. Disabling DSA-CP."
+                "additional_config.quantized_all_reduce_config is enabled together "
+                "with FlashComm1/SP. Sequence parallelism replaces TP all-reduce "
+                "with all-gather/reduce-scatter, so the int8 quantized all-reduce "
+                "would never be used. Disabling quantized_all_reduce_config."
             )
-        self.enable_dsa_cp = self.enable_dsa_cp and has_indexer and vc.parallel_config.use_sequence_parallel_moe
-
+            self.quantized_all_reduce_config = dataclasses.replace(self.quantized_all_reduce_config, enable=False)
         # Sequence-parallel max_num_batched_tokens divisibility writeback
         if vc.parallel_config.prefill_context_parallel_size > 1 and enable_sp(vllm_config=vc):
             tp_pcp_size = vc.parallel_config.tensor_parallel_size * vc.parallel_config.prefill_context_parallel_size
@@ -820,14 +915,11 @@ class AscendConfig:
                     str(vc.scheduler_config.max_num_batched_tokens),
                 )
 
-        finegrained_tp_enabled = (
-            self.finegrained_tp_config.oproj_tensor_parallel_size > 0
-            or self.finegrained_tp_config.mlp_tensor_parallel_size > 0
-        )
-        if finegrained_tp_enabled and not self.scheduler_config.recompute_scheduler_enable:
+        finegrained_tp_requires_graph = self.finegrained_tp_config.requires_graph(vc)
+        if finegrained_tp_requires_graph and not self.scheduler_config.recompute_scheduler_enable:
             raise AssertionError(
-                "oproj_tensor_parallel_size / mlp_tensor_parallel_size require "
-                "recompute_scheduler_enable=true: it keeps decode-node steps decode-shaped.",
+                "Graph-only fine-grained TP requires recompute_scheduler_enable=true "
+                "to keep decode-node steps decode-shaped."
             )
 
         # enable_fused_mc2 enum + MiniMax mutex + multistream auto-disable
@@ -836,17 +928,23 @@ class AscendConfig:
         is_minimax_m3 = any(architecture.startswith("MiniMaxM3") for architecture in model_architectures)
         # dispatch_ffn_combine (enable_fused_mc2=1 after MegaMoe rollback) does not
         # support MiniMax M3 SwiGLU-OAI. MegaMoe (enable_fused_mc2=2) is allowed.
-        assert not (self.enable_fused_mc2 == 1 and is_minimax_m3 and not is_mega_moe_supported()), (
+        assert not (self.enable_fused_mc2 == 1 and is_minimax_m3 and not self._megamoe_supported), (
             "MiniMax M3 does not support enable_fused_mc2=1 (dispatch_ffn_combine). "
             "Set additional_config.enable_fused_mc2 to 2 to enable MegaMoe, or 0 to disable fused MC2."
         )
+        # Use regular MoE for per-layer post-SiLU limits. Fall back before the
+        # shared-expert overlap check so the requested overlap is preserved.
+        fallback_for_swiglu_limits = self.enable_fused_mc2 == 1 and self._has_per_layer_swiglu_limit(vc)
+        if fallback_for_swiglu_limits:
+            self.enable_fused_mc2 = 0
+            logger.warning_once("Disabling fused MC2 because per-layer SwiGLU limits require regular MoE.")
         if self.enable_fused_mc2 == 1 and self.multistream_overlap_shared_expert:
             self.multistream_overlap_shared_expert = False
             logger.warning_once(
                 "enable_fused_mc2 and multistream_overlap_shared_expert "
                 "cannot be enabled at the same time. Setting multistream_overlap_shared_expert to False."
             )
-        if self.enable_fused_mc2 == 1 and is_mega_moe_supported() and not self._is_megamoe_supported_by_config(vc):
+        if self.enable_fused_mc2 == 1 and self._megamoe_supported and not self._is_megamoe_supported_by_config(vc):
             self.enable_fused_mc2 = 0
             logger.warning_once(
                 "MegaMoe is not supported for this model config; additional_config.enable_fused_mc2 will be set to 0."
@@ -907,46 +1005,65 @@ class AscendConfig:
         # Sparse C8 derivation. StoreKVBlock can be disabled by users, and is
         # otherwise enabled only for SFA + Lightning Indexer C8 on PD prefill
         # nodes.
-        from vllm_ascend.utils import model_uses_sfa_sparse
+        from vllm_ascend.utils import (
+            is_hif8_c8_kv_quant,
+            model_uses_kpool_indexer,
+            model_uses_sfa_sparse,
+        )
 
         use_sparse = model_uses_sfa_sparse(vc.model_config)
+        # The SFA C8 packed KV cache path is indexer-agnostic; kpool-indexer
+        # models (e.g. GLM-5.3-Flash) can use it as well. LI C8 requires the
+        # LightningIndexer cache layout, so it stays gated by use_sparse.
+        use_sparse_sfa = use_sparse or model_uses_kpool_indexer(vc.model_config)
 
-        self.enable_sparse_sfa_c8 = vllm_config.cache_config.cache_dtype in ["fp8", "int8"] and use_sparse
+        cache_config = getattr(vc, "cache_config", None)
+        cache_dtype = getattr(cache_config, "cache_dtype", None)
+        self.enable_sparse_sfa_turboquant = cache_dtype == "turboquant_4bit_nc" and use_sparse_sfa
+        self.enable_sparse_sfa_c8 = vllm_config.cache_config.cache_dtype in ["fp8", "int8"] and use_sparse_sfa
         self.enable_sparse_li_c8 = vllm_config.attention_config.indexer_kv_dtype in ["fp8", "int8"] and use_sparse
-        kv_transfer_config = vc.kv_transfer_config
-        is_prefill_node = kv_transfer_config is not None and (
-            getattr(kv_transfer_config, "kv_role", None) == "kv_producer"
-            or (
-                bool(getattr(kv_transfer_config, "is_kv_producer", False))
-                and not bool(getattr(kv_transfer_config, "is_kv_consumer", False))
-            )
-        )
-        self._c8_reshape_optim_enabled = self.c8_enable_reshape_optim and self.enable_sparse_li_c8 and is_prefill_node
+        self.enable_sparse_li_c4 = vllm_config.attention_config.indexer_kv_dtype == "mxfp4" and use_sparse
+        if self.enable_sparse_li_c8 and self.enable_sparse_li_c4:
+            raise ValueError("enable_sparse_li_c8 and enable_sparse_li_c4 are mutually exclusive.")
         quant_config = getattr(vc, "quant_config", None)
         (
             self._sparse_li_c8_layer_ids,
             self._sparse_li_c8_layer_names,
-        ) = self._parse_sparse_li_c8_layers_from_quant_config(quant_config)
-        self._sparse_li_c8_layer_filter_enabled = self._has_sparse_li_c8_layer_config(quant_config)
-        self.enable_sp_by_pass = (
-            vc.model_config is not None
-            and not vc.model_config.enforce_eager
-            and vc.compilation_config.pass_config.enable_sp
+        ) = self._parse_sparse_li_layers_from_quant_config(
+            quant_config,
+            # Some ModelSlim checkpoints describe only the INT8 projection,
+            # not indexer.quant_type. Treat it as C8 only when explicitly
+            # requested; W8A8 projection alone does not imply a C8 cache.
+            ("INT8_DYNAMIC", "W8A8_MXFP8", "W8A8_DYNAMIC")
+            if get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
+            and vllm_config.attention_config.indexer_kv_dtype == "int8"
+            else ("INT8_DYNAMIC", "W8A8_MXFP8"),
         )
+        (
+            self._sparse_li_c4_layer_ids,
+            self._sparse_li_c4_layer_names,
+        ) = self._parse_sparse_li_layers_from_quant_config(quant_config, ("W8A8_MXFP8",))
+        self._sparse_li_layer_filter_enabled = self._has_sparse_li_layer_config(quant_config)
+        # vLLM #60517 removed the torch.compile-based sequence-parallelism pass
+        # (and `PassConfig.enable_sp`).
+
+        enable_sp_by_pass = False
+        self.enable_sp_by_pass = vc.model_config is not None and not vc.model_config.enforce_eager and enable_sp_by_pass
 
         self._validate_mc2_comm_alg(vc)
+        self._validate_megamoe_shared_expert_fusion(vc)
 
-        # mega_moe_max_tokens range
-        if self.mega_moe_max_tokens <= 0:
-            raise ValueError(f"mega_moe_max_tokens must be a positive integer, got {self.mega_moe_max_tokens}")
+        # mega_moe_max_tokens range (0 = let the MegaMoe operator auto-compute)
+        if self.mega_moe_max_tokens < 0:
+            raise ValueError(f"mega_moe_max_tokens must be a non-negative integer, got {self.mega_moe_max_tokens}")
 
-        # Enable optimized reduce sampling scheme. Preserve the safeguards
-        # added on main while consuming the already-validated typed field.
-        if self.enable_reduce_sample:
-            logger.warning_once("enable_reduce_sample is an experimental feature. Use with caution.")
-            if self.finegrained_tp_config.lmhead_tensor_parallel_size > 0:
+        # batch-sharded sampling (Model Runner V2) shards the sampler inputs
+        # per TP rank, while lmhead TP overrides NPUModelRunner.sample with a
+        # whole-group LM-head collective path; the two are mutually exclusive.
+        if vc.parallel_config.enable_batch_sharded_sampling:
+            if self.finegrained_tp_config.lmhead_tensor_parallel_size > 1:
                 raise ValueError(
-                    "enable_reduce_sample is incompatible with "
+                    "enable_batch_sharded_sampling is incompatible with "
                     "finegrained_tp_config.lmhead_tensor_parallel_size. "
                     "Please disable one of them."
                 )
@@ -955,24 +1072,32 @@ class AscendConfig:
                 and vc.parallel_config.prefill_context_parallel_size > 1
             ):
                 raise ValueError(
-                    "enable_reduce_sample is incompatible with "
+                    "batch-sharded sampling is incompatible with "
                     "enable_pcp_embedding_lmhead_weight_sharding when PCP is enabled. "
                     "Please disable one of them."
-                )
-            kv_transfer_config = getattr(vc, "kv_transfer_config", None)
-            kv_role = getattr(kv_transfer_config, "kv_role", None)
-            if kv_role == "kv_producer":
-                raise ValueError(
-                    "enable_reduce_sample is not supported on PD-disaggregated "
-                    "scenarios. Please disable enable_reduce_sample."
                 )
 
         # mix_placement mutex
         self._check_mix_placement()
 
-        # sparse KV offload vs sparse SFA C8 main cache mutex
-        self._validate_sparse_c8_kv_offload_compatibility()
+        # sparse KV offload vs packed SFA main cache mutex
+        self._validate_sparse_packed_kv_offload_compatibility(is_hif8_c8_kv_quant(vllm_config))
+        if fallback_for_swiglu_limits:
+            # Keep the derived flags until the mode-3 hardware and model checks have run.
+            self._megamoe_supported = False
+            self.megamoe_shared_expert_fusion = False
+        if is_breakable_cudagraph_enabled(vc.compilation_config):
+            # Breakable skips model compilation. The worker only compiles static kernels
+            # during graph warmup when enable_npugraph_ex is False.
+            self.ascend_compilation_config.enable_npugraph_ex = False
         return self
+
+    @property
+    def uses_packed_sfa_main_cache(self) -> bool:
+        """Whether SFA stores its main KV cache in one packed tensor."""
+        return bool(
+            getattr(self, "enable_sparse_sfa_c8", False) or getattr(self, "enable_sparse_sfa_turboquant", False)
+        )
 
     def _validate_mc2_comm_alg(self, vllm_config: VllmConfig) -> None:
         from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
@@ -989,14 +1114,10 @@ class AscendConfig:
         if not hardware_profile.supports(HardwareCapability.MC2_HIERARCHY_COMM):
             raise NotImplementedError("mc2_comm_alg == 'hierarchy' is not supported by the current hardware profile.")
 
-        num_logical_experts = vllm_config.model_config.get_num_experts()
-        num_redundant_experts = self.eplb_config.num_redundant_experts if self.eplb_config.dynamic_eplb else 0
-        num_experts = num_logical_experts + num_redundant_experts
+        num_experts = vllm_config.model_config.get_num_experts()
         if num_experts > 512:
             raise ValueError(
-                "mc2_comm_alg == 'hierarchy' supports at most 512 experts, "
-                f"but got {num_experts} experts "
-                f"({num_logical_experts} logical experts + {num_redundant_experts} EPLB redundant experts)."
+                f"mc2_comm_alg == 'hierarchy' supports at most 512 experts, but got {num_experts} experts."
             )
 
         # Fused MC2 and hierarchy communication are mutually exclusive.
@@ -1006,12 +1127,43 @@ class AscendConfig:
                 "Please set additional_config.enable_fused_mc2 to 0."
             )
 
-    def _validate_sparse_c8_kv_offload_compatibility(self) -> None:
-        if self.sparse_kv_offload_config.enabled and self.enable_sparse_sfa_c8:
+    def _validate_megamoe_shared_expert_fusion(self, vllm_config: VllmConfig) -> None:
+        """Reject ``enable_fused_mc2=3`` on unsupported hardware and latent-MoE models.
+
+        The shared expert is fused into the routed MegaMoe operator. The
+        capability ``CANN_MEGAMOE_SHARED_EXPERT_FUSION`` states that the platform
+        can run it; the payload family follows the machine's routed MegaMoe
+        contract (A5 MXFP, A3 arch22 INT8). Both assume the shared expert and the
+        routed experts share the residual width. Latent-MoE models (e.g. Kimi K3)
+        project the residual stream before the routed FFN and expose
+        ``routed_expert_hidden_size``; the shared expert cannot be fused in that
+        layout. Fail fast instead of silently downgrading, because a silent
+        downgrade would change results without failing the launch.
+        """
+        if not self.megamoe_shared_expert_fusion:
+            return
+
+        hardware_profile = get_current_hardware_profile()
+        if not hardware_profile.supports(HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION):
             raise NotImplementedError(
-                "Sparse KV offload does not support the sparse SFA C8 main "
-                "cache. Disable enable_sparse_sfa_c8; enable_sparse_li_c8 is "
-                "supported because the indexer cache remains device-resident."
+                "enable_fused_mc2=3 (MegaMoe shared-expert fusion) is only supported on "
+                "A5 (MXFP) or A3 (INT8); the current hardware profile does not support it. "
+                "Set additional_config.enable_fused_mc2 to 0, 1, or 2."
+            )
+
+        model_config = getattr(vllm_config, "model_config", None)
+        hf_text_config = getattr(model_config, "hf_text_config", None)
+        if getattr(hf_text_config, "routed_expert_hidden_size", None) is not None:
+            raise NotImplementedError(
+                "enable_fused_mc2=3 (MegaMoe shared-expert fusion) does not support latent-MoE models "
+                "such as Kimi K3. Set additional_config.enable_fused_mc2 to 0, 1, or 2."
+            )
+
+    def _validate_sparse_packed_kv_offload_compatibility(self, is_hif8_c8_kv_quant) -> None:
+        if self.sparse_kv_offload_config.enabled and (self.uses_packed_sfa_main_cache or is_hif8_c8_kv_quant):
+            raise NotImplementedError(
+                "Sparse KV offload does not support SFA main-cache quantization (C8, TQ4 or HIF8). "
+                "Sparse LI C8 is supported because the indexer cache remains device-resident."
             )
 
     @classmethod
@@ -1046,27 +1198,118 @@ class AscendConfig:
                 raise ValueError("Mix placement is not supported with shared expert DP or multistream overlap.")
 
     @staticmethod
+    def _has_per_layer_swiglu_limit(vllm_config: VllmConfig) -> bool:
+        draft_model_config = getattr(vllm_config.speculative_config, "draft_model_config", None)
+        for model_config in (vllm_config.model_config, draft_model_config):
+            if any(getattr(getattr(model_config, "hf_text_config", None), "expert_swiglu_limit_list", None) or ()):
+                return True
+        return False
+
+    @staticmethod
     def _is_megamoe_supported_by_config(vllm_config: VllmConfig) -> bool:
-        if get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_MXFP):
-            mega_moe_supported_by_config = AscendConfig._is_a5_megamoe_supported_by_config(vllm_config)
-            logger.debug("mega moe operator is supported by current a5 config: %r", mega_moe_supported_by_config)
-            return mega_moe_supported_by_config
-        hf_text_config = vllm_config.model_config.hf_text_config
-        hidden_size = getattr(hf_text_config, "hidden_size", None)
-        if hidden_size is None and hasattr(vllm_config.model_config, "get_hidden_size"):
-            hidden_size = vllm_config.model_config.get_hidden_size()
+        """Unified MegaMoe config eligibility check for A3 and A5.
+
+        The A3 and A5 MegaMoe operators are converging on the same supported
+        ranges, so this check intentionally uses one set of bounds for both
+        platforms. Where the operators currently differ, the stricter bound is
+        applied and the per-platform actuals are documented inline.
+        """
+        # Guard against early-init phases where model_config is still None
+        # (derive_and_validate may run before it is populated; other validators
+        # in it check for None as well). Dense models need no extra guard here:
+        # a non-MiniMax config without moe_intermediate_size is rejected below,
+        # and the MiniMax family has no dense variants.
+        model_config = vllm_config.model_config
+        if model_config is None:
+            return False
+        model_architectures = getattr(model_config, "architectures", None) or []
+        # MiniMax-family configs (MiniMaxM2/M3/...) have no moe_intermediate_size
+        # field; their intermediate_size IS the MoE expert FFN width (the dense
+        # layers use a separate dense_intermediate_size field). For every other
+        # family intermediate_size carries dense-FFN semantics and must NOT be
+        # used as a fallback, so this quirk is gated on the architecture.
+        is_minimax = any(architecture.startswith("MiniMaxM") for architecture in model_architectures)
+        hf_text_config = model_config.hf_text_config
+
+        # Latent-MoE models (e.g. Kimi K3) project the residual stream before the
+        # routed FFN and expose the expert width as routed_expert_hidden_size;
+        # other models simply don't have that field and fall through.
+        hidden_size = getattr(hf_text_config, "routed_expert_hidden_size", None)
+        if hidden_size is None:
+            hidden_size = getattr(hf_text_config, "hidden_size", None)
+        if hidden_size is None and hasattr(model_config, "get_hidden_size"):
+            hidden_size = model_config.get_hidden_size()
         if hidden_size is None:
             return False
+        # hidden must be in [1024, 8192] and aligned to 512.
+        # Actual operator bounds: A3 requires %512 == 0; the A5 operator only
+        # requires %64 == 0. The unified %512 check is the intersection of both
+        # and stays valid on every platform.
         hidden_size = int(hidden_size)
         if hidden_size < 1024 or hidden_size > 8192 or hidden_size % 512 != 0:
+            logger.warning(
+                "MegaMoe requires hidden_size in [1024, 8192] aligned to 512; got %s.",
+                hidden_size,
+            )
             return False
 
+        # MiniMax-family quirk (see the is_minimax comment above): fall back to
+        # intermediate_size, which for MiniMax configs is the MoE expert width.
         moe_intermediate_size = getattr(hf_text_config, "moe_intermediate_size", None)
-        if moe_intermediate_size is None:
+        if moe_intermediate_size is None and is_minimax:
             moe_intermediate_size = getattr(hf_text_config, "intermediate_size", None)
         if moe_intermediate_size is None:
             return False
-        if moe_intermediate_size < 1024 or moe_intermediate_size > 3072 or moe_intermediate_size % 512 != 0:
+        # intermediate_hidden (the post-activation intermediate width) must be in
+        # [256, 4096] and aligned to 128.
+        # Actual operator bounds: A5 supports [256, 4096] aligned to 128; the A3
+        # operator only supports [512, 3072] aligned to 256. The unified A5-style
+        # bound is kept here; tighten per-platform if A3 rejects a passing model.
+        moe_intermediate_size = int(moe_intermediate_size)
+        if not (256 <= moe_intermediate_size <= 4096) or moe_intermediate_size % 128 != 0:
+            logger.warning(
+                "MegaMoe requires moe_intermediate_size in [256, 4096] aligned to 128; got %s.",
+                moe_intermediate_size,
+            )
+            return False
+
+        # num_experts must divide evenly across the EP group (required by both
+        # the A3 and A5 operators; MegaMoe assumes an equal per-rank expert
+        # count for its symmetric-memory dispatch layout).
+        ep_world_size = (
+            vllm_config.parallel_config.world_size_across_dp // vllm_config.parallel_config.pipeline_parallel_size
+        )
+        if ep_world_size < 2:
+            return False
+        if int(vllm_config.model_config.get_num_experts()) % ep_world_size != 0:
+            logger.warning(
+                "MegaMoe requires num_experts divisible by ep_world_size (%s).",
+                ep_world_size,
+            )
+            return False
+
+        # num_top_k must be in [1, 16].
+        # Actual operator bounds: A3 supports [1, 16]; the A5 operator supports
+        # [1, 32]. The unified [1, 16] bound is the intersection of both and
+        # stays valid on every platform.
+        # Field-name chain covers model config variations: Kimi K3 uses
+        # num_experts_per_token, most models num_experts_per_tok, older
+        # configs top_k_experts.
+        num_top_k = getattr(
+            hf_text_config,
+            "num_experts_per_tok",
+            getattr(hf_text_config, "num_experts_per_token", getattr(hf_text_config, "top_k_experts", 1)),
+        )
+        # The getattr chain only falls back on *missing* attributes; a field
+        # explicitly set to null in the HF config resolves to None and would
+        # crash int(num_top_k) below.
+        if num_top_k is None:
+            num_top_k = 1
+        if not (1 <= int(num_top_k) <= 16):
+            logger.warning(
+                "MegaMoe requires num_top_k in [1, 16]; got %s.",
+                num_top_k,
+            )
             return False
 
         quant_type = getattr(hf_text_config, "moe_quantize", getattr(hf_text_config, "quantize", None))
@@ -1082,69 +1325,6 @@ class AscendConfig:
             "quanttype.w4a8",
         }
         return quant_name in supported_quant_names
-
-    @staticmethod
-    def _is_a5_megamoe_supported_by_config(vllm_config) -> bool:
-        # Ascend 950 MegaMoe supports only MXFP quantization (dispatch_quant_mode
-        # == 4) and constrains hidden / intermediate to fixed discrete sets, per
-        # cann_ops_transformer docs/zh/mega_moe.md (Ascend 950 constraints).
-        hf_text_config = vllm_config.model_config.hf_text_config
-        hidden_size = getattr(hf_text_config, "hidden_size", None)
-        if hidden_size is None and hasattr(vllm_config.model_config, "get_hidden_size"):
-            hidden_size = vllm_config.model_config.get_hidden_size()
-        if hidden_size is None:
-            return False
-        if int(hidden_size) not in {1024, 2048, 3072, 4096, 5120, 6144, 7168, 8192}:
-            logger.warning(
-                "mega moe operator is not supported by current a5 config, for hidden_size %s"
-                " is not in {1024, 2048, 3072, 4096, 5120, 6144, 7168, 8192}",
-                int(hidden_size),
-            )
-            return False
-
-        model_architectures = getattr(vllm_config.model_config, "architectures", None) or []
-        is_minimax_m3 = any(architecture.startswith("MiniMaxM3") for architecture in model_architectures)
-        moe_intermediate_size = getattr(hf_text_config, "moe_intermediate_size", None)
-        if moe_intermediate_size is None and is_minimax_m3:
-            moe_intermediate_size = getattr(hf_text_config, "intermediate_size", None)
-        if moe_intermediate_size is None:
-            return False
-        # MiniMax-M3 uses intermediate_size=3072 and a SwiGLU-OAI wrapper
-        # supporting the corresponding 6144-wide first projection.
-        supported_intermediate_sizes = {1024, 2048, 3072, 4096, 7168}
-        if is_minimax_m3:
-            supported_intermediate_sizes.add(6144)
-        # intermediate_hidden == l1_weights.dim1 == 2 * moe_intermediate_size.
-        intermediate_hidden = 2 * int(moe_intermediate_size)
-        if intermediate_hidden not in supported_intermediate_sizes:
-            logger.warning(
-                "mega moe operator is not supported by current a5 config, for intermediate_hidden size %s is not in %s",
-                intermediate_hidden,
-                sorted(supported_intermediate_sizes),
-            )
-            return False
-
-        # num_experts must divide evenly across the EP group.
-        ep_world_size = (
-            vllm_config.parallel_config.world_size_across_dp // vllm_config.parallel_config.pipeline_parallel_size
-        )
-        if ep_world_size < 2:
-            return False
-        if int(vllm_config.model_config.get_num_experts()) % ep_world_size != 0:
-            return False
-
-        num_top_k = getattr(
-            hf_text_config,
-            "num_experts_per_tok",
-            getattr(hf_text_config, "top_k_experts", 1),
-        )
-        if not (1 <= int(num_top_k) <= 32):
-            logger.warning(
-                "mega moe operator is not supported by current a5 config, for num_top_k %s is not between 1 and 32",
-                num_top_k,
-            )
-            return False
-        return True
 
     @staticmethod
     def _materialize_dump_config_to_file(dump_config: dict[str, Any]) -> str:
@@ -1175,7 +1355,7 @@ class AscendConfig:
         return dump_config_path
 
     @staticmethod
-    def _has_sparse_li_c8_layer_config(quant_config: Any) -> bool:
+    def _has_sparse_li_layer_config(quant_config: Any) -> bool:
         quant_description = getattr(quant_config, "quant_description", None)
         if not isinstance(quant_description, dict):
             return False
@@ -1183,13 +1363,15 @@ class AscendConfig:
         return any(isinstance(key, str) and key.endswith(quant_suffixes) for key in quant_description)
 
     @classmethod
-    def _parse_sparse_li_c8_layers_from_quant_config(cls, quant_config: Any) -> tuple[set[int], set[str]]:
+    def _parse_sparse_li_layers_from_quant_config(
+        cls, quant_config: Any, valid_quant_types: tuple[str, ...]
+    ) -> tuple[set[int], set[str]]:
+        """Prefer explicit indexer cache types over projection-type fallback."""
         quant_description = getattr(quant_config, "quant_description", None)
         if not isinstance(quant_description, dict):
             return set(), set()
 
         QUANT_SUFFIXES = (".indexer.quant_type", ".indexer.wq_b.weight")
-        VALID_QUANT_TYPES = ("INT8_DYNAMIC", "W8A8_MXFP8")
 
         layer_ids: set[int] = set()
         layer_names: set[str] = set()
@@ -1199,19 +1381,36 @@ class AscendConfig:
             if not isinstance(key, str):
                 continue
             matched_suffix = next((s for s in QUANT_SUFFIXES if key.endswith(s)), None)
-            if matched_suffix is None or value not in VALID_QUANT_TYPES:
+            if matched_suffix is None:
                 continue
             layer_name = key[: -len(matched_suffix)].rstrip(".")
             if not layer_name:
+                continue
+            # A projection's quantization does not override an explicit
+            # indexer cache rollback, such as quant_type="FLOAT".
+            if (
+                get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
+                and matched_suffix == ".indexer.wq_b.weight"
+                and f"{layer_name}.indexer.quant_type" in quant_description
+            ):
+                continue
+            if value not in valid_quant_types:
                 continue
             layer_names.add(layer_name)
             layer_ids.add(extract_layer_index(layer_name))
         return layer_ids, layer_names
 
-    def is_sparse_li_c8_layer(self, layer_name: str | None) -> bool:
-        if not self.enable_sparse_li_c8:
+    @staticmethod
+    def _is_sparse_li_layer(
+        layer_name: str | None,
+        enable_flag: bool,
+        filter_enabled: bool,
+        layer_names: set[str],
+        layer_ids: set[int],
+    ) -> bool:
+        if not enable_flag:
             return False
-        if not self._sparse_li_c8_layer_filter_enabled:
+        if not filter_enabled:
             return True
         if layer_name is None:
             return False
@@ -1219,18 +1418,31 @@ class AscendConfig:
         normalized_layer_name = layer_name.rstrip(".")
         if any(
             normalized_layer_name == candidate or normalized_layer_name.startswith(f"{candidate}.")
-            for candidate in self._sparse_li_c8_layer_names
+            for candidate in layer_names
         ):
             return True
         from vllm.model_executor.models.utils import extract_layer_index
 
-        layer_ids = {extract_layer_index(normalized_layer_name)}
-        return any(layer_id in self._sparse_li_c8_layer_ids for layer_id in layer_ids)
+        ids = {extract_layer_index(normalized_layer_name)}
+        return any(layer_id in layer_ids for layer_id in ids)
 
-    @property
-    def c8_reshape_optim_enabled(self) -> bool:
-        """Whether SFA should use StoreKVBlock for LI C8 cache writes."""
-        return self._c8_reshape_optim_enabled
+    def is_sparse_li_c8_layer(self, layer_name: str | None) -> bool:
+        return self._is_sparse_li_layer(
+            layer_name,
+            self.enable_sparse_li_c8,
+            self._sparse_li_layer_filter_enabled,
+            self._sparse_li_c8_layer_names,
+            self._sparse_li_c8_layer_ids,
+        )
+
+    def is_sparse_li_c4_layer(self, layer_name: str | None) -> bool:
+        return self._is_sparse_li_layer(
+            layer_name,
+            self.enable_sparse_li_c4,
+            self._sparse_li_layer_filter_enabled,
+            self._sparse_li_c4_layer_names,
+            self._sparse_li_c4_layer_ids,
+        )
 
     @staticmethod
     def _get_compile_ranges(compilation_config):
@@ -1256,38 +1468,10 @@ class AscendConfig:
 
 
 @config
-class DynamicSpecConfig:
-    """
-    Configuration Object for dynamic_spec_config from additional_config
-    """
-
-    # Dynamic speculative-length methods. "dspark" relies on the DSpark
-    # confidence head; models without such a head need another method.
-    SUPPORTED_METHODS: ClassVar[tuple[str, ...]] = ("dspark", "dflash")
-
-    # None disables the dynamic speculative-length path.
-    method: str | None = None
-    # Custom parameters of the selected dynamic method; the expected keys
-    # depend on `method` (e.g. dspark accepts
-    # initial_verify_budget_per_req, budget_update_interval and
-    # budget_threshold). Empty by default, in which case each method
-    # falls back to its own built-in defaults.
-    method_params: dict[str, Any] = dataclasses.field(default_factory=dict)
-
-    @model_validator(mode="after")
-    def _validate(self):
-        if self.method is not None and self.method not in self.SUPPORTED_METHODS:
-            raise ValueError(
-                f"dynamic_spec_config.method must be one of {self.SUPPORTED_METHODS} or None, got {self.method!r}"
-            )
-        return self
-
-
-@config
 class FinegrainedTPConfig:
     """Configuration Object for ``additional_config["finegrained_tp_config"]``.
 
-    Migrated to ``@config`` (pydantic dataclass). 4 int fields get lax coercion
+    Migrated to ``@config`` (pydantic dataclass). Integer fields get lax coercion
     ('2'→2). vllm_config-dependent preconditions (TP/eager/kv_consumer/is_moe/
     data_parallel divisibility) are validated in ``_validate_preconditions()``,
     a plain method invoked explicitly by ``init_ascend_config`` (Plan B:
@@ -1295,10 +1479,27 @@ class FinegrainedTPConfig:
     member field.
     """
 
-    oproj_tensor_parallel_size: int = 0
-    lmhead_tensor_parallel_size: int = 0
-    embedding_tensor_parallel_size: int = 0
-    mlp_tensor_parallel_size: int = 0
+    oproj_tensor_parallel_size: int = 1
+    lmhead_tensor_parallel_size: int = 1
+    embedding_tensor_parallel_size: int = 1
+    mlp_tensor_parallel_size: int = 1
+    shared_expert_tensor_parallel_size: int = 1
+    # DP-axis projection TP, adapted from upstream PR20574. 0/1 both disable.
+    qkv_iproj_tensor_parallel_size: int = 1
+    gproj_tensor_parallel_size: int = 1
+
+    def requires_graph(self, vllm_config: Any) -> bool:
+        # Kimi's projection pipeline uses graph-aligned owner capacities.
+        # GLM QKV TP pads explicitly and also supports eager execution.
+        from vllm_ascend.utils import model_uses_kimi_kda
+
+        return (
+            self.oproj_tensor_parallel_size > 1
+            or self.mlp_tensor_parallel_size > 1
+            or self.shared_expert_tensor_parallel_size > 1
+            or self.gproj_tensor_parallel_size > 1
+            or (self.qkv_iproj_tensor_parallel_size > 1 and model_uses_kimi_kda(vllm_config.model_config))
+        )
 
     @model_validator(mode="after")
     def _validate_sizes(self):
@@ -1307,6 +1508,9 @@ class FinegrainedTPConfig:
             "lmhead_tensor_parallel_size",
             "embedding_tensor_parallel_size",
             "mlp_tensor_parallel_size",
+            "shared_expert_tensor_parallel_size",
+            "qkv_iproj_tensor_parallel_size",
+            "gproj_tensor_parallel_size",
         )
         for field_name in size_fields:
             value = getattr(self, field_name)
@@ -1320,9 +1524,59 @@ class FinegrainedTPConfig:
 
         vc = vllm_config
         enabled_configs = []
-        if self.oproj_tensor_parallel_size > 1 or self.mlp_tensor_parallel_size > 1:
+        from vllm_ascend.utils import model_uses_kimi_kda
+
+        if self.gproj_tensor_parallel_size > 1 and getattr(vc.model_config.hf_config, "model_type", None) != "kimi_k31":
+            raise ValueError("gproj_tensor_parallel_size > 1 is supported only on Kimi K3.1 Pro.")
+
+        kimi_kda_qkv_iproj_tp = self.qkv_iproj_tensor_parallel_size > 1 and model_uses_kimi_kda(vc.model_config)
+        kimi_projection_tp = self.gproj_tensor_parallel_size > 1 or kimi_kda_qkv_iproj_tp
+        shared_tp = self.shared_expert_tensor_parallel_size > 1
+        if self.qkv_iproj_tensor_parallel_size > 1:
+            parallel = vc.parallel_config
+            if (
+                parallel.tensor_parallel_size != 1
+                or parallel.prefill_context_parallel_size != 1
+                or parallel.pipeline_parallel_size != 1
+            ):
+                raise ValueError("QKV input projection TP requires TP=1, PCP=1 and PP=1.")
+            if vc.kv_transfer_config is None or not vc.kv_transfer_config.is_kv_consumer:
+                raise ValueError("QKV input projection TP is supported only on a PD decode node.")
+            text_config = vc.model_config.hf_text_config
+            if getattr(text_config, "model_type", None) in ("glm5_next", "glm5_next_text"):
+                if text_config.linear_num_heads % self.qkv_iproj_tensor_parallel_size:
+                    raise ValueError("qkv_iproj_tensor_parallel_size must divide the KDA head count.")
+            elif vc.model_config.hf_config.model_type != "kimi_k31":
+                raise ValueError("QKV input projection TP currently supports GLM-5.3-Flash and Kimi-K3.1 only.")
+            enabled_configs.append(f"qkv_iproj_tensor_parallel_size={self.qkv_iproj_tensor_parallel_size}")
+        if kimi_projection_tp or shared_tp:
+            parallel = vc.parallel_config
+            if (
+                parallel.tensor_parallel_size != 1
+                or parallel.prefill_context_parallel_size != 1
+                or parallel.decode_context_parallel_size != 1
+                or parallel.pipeline_parallel_size != 1
+            ):
+                raise ValueError("Projection/shared-expert fine-grained TP requires TP=PCP=DCP=PP=1.")
+        if shared_tp:
+            text_config = getattr(vc.model_config, "hf_text_config", None)
+            if (
+                getattr(text_config, "model_type", None) == "qwen3_moe"
+                and getattr(text_config, "shared_expert_intermediate_size", 0) <= 0
+            ):
+                raise ValueError("shared_expert_tensor_parallel_size > 1 requires a model with shared experts.")
+            if (vc.additional_config or {}).get("enable_shared_expert_dp", False):
+                raise ValueError(
+                    "Shared-expert fine-grained TP cannot replicate shared weights with enable_shared_expert_dp."
+                )
+            if vc.lora_config is not None:
+                raise ValueError("Shared-expert fine-grained TP does not support LoRA.")
+            enabled_configs.append(f"shared_expert_tensor_parallel_size={self.shared_expert_tensor_parallel_size}")
+        if self.gproj_tensor_parallel_size > 1:
+            enabled_configs.append(f"gproj_tensor_parallel_size={self.gproj_tensor_parallel_size}")
+        if self.oproj_tensor_parallel_size > 1 or self.mlp_tensor_parallel_size > 1 or kimi_projection_tp or shared_tp:
             # o_proj's _forward_o_proj reshape misaligns under tp > 1; mlp is untested there.
-            if vc.parallel_config.tensor_parallel_size > 1:
+            if not (kimi_projection_tp or shared_tp) and vc.parallel_config.tensor_parallel_size > 1:
                 raise AssertionError(
                     "oproj_tensor_parallel_size / mlp_tensor_parallel_size currently "
                     "require tensor_parallel_size == 1, got "
@@ -1331,15 +1585,13 @@ class FinegrainedTPConfig:
             # Graph dispatch is the only lane that aligns DP token counts (eager keeps per-rank counts).
             if vc.compilation_config.cudagraph_mode == CUDAGraphMode.NONE:
                 raise AssertionError(
-                    "oproj_tensor_parallel_size / mlp_tensor_parallel_size are only supported in graph mode"
+                    "Fine-grained TP for Kimi KDA QKV input, Kimi output gates, attention output projections, "
+                    "dense MLP, or shared experts is only supported in graph mode."
                 )
             if vc.kv_transfer_config is None or not vc.kv_transfer_config.is_kv_consumer:
-                raise AssertionError(
-                    "oproj_tensor_parallel_size / mlp_tensor_parallel_size are only supported "
-                    "in pd scenario and can only be used in D node."
-                )
+                raise AssertionError("The selected graph-only fine-grained TP settings require a PD decode node.")
             # PCP's dispatch recomputes num_tokens per rank, breaking the group-uniform step size.
-            if vc.parallel_config.prefill_context_parallel_size > 1:
+            if not (kimi_projection_tp or shared_tp) and vc.parallel_config.prefill_context_parallel_size > 1:
                 raise AssertionError(
                     "oproj_tensor_parallel_size / mlp_tensor_parallel_size are not supported "
                     "with prefill_context_parallel_size > 1."
@@ -1359,6 +1611,8 @@ class FinegrainedTPConfig:
                 capture_bound = max(capture_sizes) if capture_sizes else None
             # A step beyond the capture bound dispatches to eager and desyncs the cross-DP collectives.
             if capture_bound is None or capture_bound < max_step:
+                if kimi_projection_tp or shared_tp:
+                    raise ValueError("Fine-grained TP requires graph capture capacity covering every decode step.")
                 logger.warning(
                     "Disabling oproj_tensor_parallel_size=%d and mlp_tensor_parallel_size=%d: "
                     "the largest cudagraph capture size (%s) does not cover the largest "
@@ -1370,22 +1624,25 @@ class FinegrainedTPConfig:
                     str(capture_bound),
                     max_step,
                 )
-                self.oproj_tensor_parallel_size = 0
-                self.mlp_tensor_parallel_size = 0
+                self.oproj_tensor_parallel_size = 1
+                self.mlp_tensor_parallel_size = 1
             else:
                 if self.oproj_tensor_parallel_size > 1:
                     enabled_configs.append(f"oproj_tensor_parallel_size={self.oproj_tensor_parallel_size}")
                 if self.mlp_tensor_parallel_size > 1:
                     enabled_configs.append(f"mlp_tensor_parallel_size={self.mlp_tensor_parallel_size}")
-        if self.lmhead_tensor_parallel_size > 0:
+        if self.lmhead_tensor_parallel_size > 1:
             enabled_configs.append(f"lmhead_tensor_parallel_size={self.lmhead_tensor_parallel_size}")
-        if self.embedding_tensor_parallel_size > 0:
+        if self.embedding_tensor_parallel_size > 1:
             enabled_configs.append(f"embedding_tensor_parallel_size={self.embedding_tensor_parallel_size}")
         module_tp_sizes = [
             self.oproj_tensor_parallel_size,
             self.lmhead_tensor_parallel_size,
             self.embedding_tensor_parallel_size,
             self.mlp_tensor_parallel_size,
+            self.shared_expert_tensor_parallel_size,
+            self.qkv_iproj_tensor_parallel_size,
+            self.gproj_tensor_parallel_size,
         ]
         for module_tp_size in module_tp_sizes:
             # If it is a dense model, then expert parallel is not needed,
@@ -1393,11 +1650,11 @@ class FinegrainedTPConfig:
             # to greater than 1 in the model launch configuration, its value will be changed to 1 later.
             # This will cause an issue when finegrained tp is enabled, as it
             # cannot be split into the data parallel communication group, leading to an error.
-            if module_tp_size > 0 and not vc.model_config.is_moe:
+            if module_tp_size > 1 and not vc.model_config.is_moe:
                 raise AssertionError("The finegrained tp sizes can be enabled only for MOE models.")
-            if module_tp_size > 0 and vc.parallel_config.data_parallel_size % module_tp_size != 0:
+            if module_tp_size > 1 and vc.parallel_config.data_parallel_size % module_tp_size != 0:
                 raise AssertionError("finegrained tp sizes must divide by data_parallel_size.")
-        if any(size > 0 for size in module_tp_sizes) and enabled_configs:
+        if any(size > 1 for size in module_tp_sizes) and enabled_configs:
             logger.info("finegrained_tp_config enabled: %s", ", ".join(enabled_configs))
 
 
@@ -1420,12 +1677,14 @@ class XliteGraphConfig:
             return
 
         if spec := vllm_config.speculative_config:
-            # only support speculative methods with a sequential causal chain, e.g., `bonus_token, mtp_1, mtp_2, ...`
-            logger.info_once("xlite graph only supports MTP speculative methods, current method: %s.", spec.method)
-            if (meth := str(spec.method)) not in ("mtp", "draft_model", "extract_hidden_states"):
-                raise RuntimeError("xlite graph only supports SpecDecode with a sequential causal chain.")
-            if meth in ("eagle3", "extract_hidden_states", "dflash", "dspark"):
-                raise RuntimeError("xlite graph does not support SpecDecode methods with intermediate hidden states.")
+            xlite_supports = ("mtp", "eagle3", "extract_hidden_states", "dflash", "dspark", "draft_model")
+            logger.info_once(
+                "xlite graph supports speculative methods: %s; current: %s.", ", ".join(xlite_supports), spec.method
+            )
+            if (meth := str(spec.method)) not in xlite_supports:
+                raise RuntimeError(
+                    f"xlite does not support speculative method {meth!r}; supported: {', '.join(xlite_supports)}."
+                )
             if meth == "draft_model":
                 logger.warning_once("xlite graph may not be compatible with SpecDecode using draft_model.")
         if vllm_config.parallel_config.pipeline_parallel_size > 1:
@@ -1437,45 +1696,6 @@ class XliteGraphConfig:
                 "Current cache block size may not be optimal for xlite graph mode: current=%d, recommended=128.",
                 vllm_config.cache_config.block_size,
             )
-
-
-@config
-class ProfilingChunkConfig:
-    """Configuration for profiling-based dynamic chunk sizing.
-
-    Migrated to ``@config`` (pydantic dataclass). Range/positivity checks
-    moved to an ``after`` model_validator. ``need_timing`` uses ``None`` as a
-    "not provided" sentinel so the after-validator can distinguish "user did
-    not set it" (→ default to ``enabled``) from "user explicitly set False"
-    (→ keep False), mirroring the original ``config.get("need_timing", self.enabled)``.
-    """
-
-    enabled: bool = False
-    smooth_factor: float = 1.0
-    min_chunk: int = 4096
-    need_timing: bool | None = None
-    max_fit_chunk: int = 30
-
-    @model_validator(mode="after")
-    def _validate_and_link_need_timing(self):
-        # need_timing defaults to enabled when not explicitly set by the user.
-        # (Original: config.get("need_timing", self.enabled).) Using None as
-        # sentinel distinguishes "not provided" from "explicitly False".
-        if self.need_timing is None:
-            self.need_timing = self.enabled
-        if not self.enabled and self.need_timing:
-            logger.warning(
-                "profiling_chunk_config.need_timing=True is ignored because "
-                "profiling_chunk_config.enabled=False. Setting need_timing to False."
-            )
-            self.need_timing = False
-        if not (0 < self.smooth_factor <= 1.0):
-            raise ValueError(f"profiling_chunk_config.smooth_factor must be in (0, 1], got {self.smooth_factor}")
-        if self.min_chunk <= 0:
-            raise ValueError(f"profiling_chunk_config.min_chunk must be positive, got {self.min_chunk}")
-        if self.max_fit_chunk <= 5:
-            raise ValueError(f"Recommend to use at least 30 data points for fitting, got {self.max_fit_chunk}")
-        return self
 
 
 @config
@@ -1587,14 +1807,13 @@ class SchedulerConfig:
     resolves the precedence (nested scheduler_config > top-level legacy >
     default), preserving the original deprecation warnings, and then constructs
     this class from final configuration values. Sub-configs
-    (ShortRequestFirstConfig / ProfilingChunkConfig / BatchJobSchedConfig) are
+    (ShortRequestFirstConfig / BatchJobSchedConfig) are
     typed fields that pydantic coerces from nested dicts.
     """
 
     enable_balance_scheduling: bool = False
     recompute_scheduler_enable: bool = False
     short_request_first_config: ShortRequestFirstConfig = dataclasses.field(default_factory=ShortRequestFirstConfig)
-    profiling_chunk_config: ProfilingChunkConfig = dataclasses.field(default_factory=ProfilingChunkConfig)
     batch_job_sched_config: BatchJobSchedConfig = dataclasses.field(default_factory=BatchJobSchedConfig)
     dyntra_lb_config: DyntraLBConfig = dataclasses.field(default_factory=DyntraLBConfig)
 
@@ -1635,7 +1854,6 @@ class SchedulerConfig:
             "recompute_scheduler_enable": _resolve("recompute_scheduler_enable", False),
             # Let pydantic coerce the resolved dicts into typed sub-configs.
             "short_request_first_config": _resolve("short_request_first_config", {}),
-            "profiling_chunk_config": _resolve("profiling_chunk_config", {}),
             "batch_job_sched_config": _resolve("batch_job_sched_config", {}),
             "dyntra_lb_config": scheduler_config.get("dyntra_lb_config", {}),
         }
@@ -1643,6 +1861,20 @@ class SchedulerConfig:
         # typos instead of the resolver silently dropping them.
         resolved.update({key: value for key, value in scheduler_config.items() if key not in resolved})
         return cls(**resolved)  # type: ignore[arg-type]
+
+    @model_validator(mode="after")
+    def _warn_balance_scheduling_deprecated(self) -> SchedulerConfig:
+        if self.enable_balance_scheduling:
+            logger.warning_once(
+                "Balance scheduling (scheduler_config.enable_balance_scheduling) is deprecated as of "
+                "vLLM Ascend v0.33.0 and will be removed in a future release. "
+                "It remains active while enabled. Set "
+                "additional_config.scheduler_config.enable_balance_scheduling=false (the default) "
+                "to use the normal scheduler path. See "
+                "https://github.com/vllm-project/vllm-ascend/issues/23229 for the sunset plan "
+                "and to share workloads that still require the global admission gate."
+            )
+        return self
 
 
 @config
@@ -1652,29 +1884,30 @@ class SparseKVOffloadConfig:
     """
 
     enabled: bool = False
-    topk_buffer_size: int = 4096
-    dram_size_per_dp_GB: int = 128
+    # -1 resolves to (1 + num_speculative_tokens) * 2048.
+    topk_buffer_size: int = -1
+    dram_size_per_dp_GB: int = 110
     keep_device_kv_cache: bool = False
+    # Base TCP port of the MemFabric shared offload store. The data parallel
+    # group ``i`` binds ``store_port_base + i``. Independent services that share
+    # a network namespace must use distinct bases.
+    store_port_base: int = 8500
     topk: int = dataclasses.field(default=0, init=False)
     use_fused_overlap: bool = False
-    # Generalized Q1/MTP LIM + copy-SFA. The C8 operator is built separately
-    # but is not selected by this serving path.
-    fused_op_type: str = "none"
 
     @property
     def use_fused_copy_sfa(self) -> bool:
-        return self.fused_op_type == "fused_copy_sfa"
+        """Use fused LIM + Copy-SFA unless the overlap operator is selected."""
+        return self.enabled and not self.use_fused_overlap
 
     @model_validator(mode="after")
     def _validate_values(self):
-        if self.fused_op_type not in ("none", "fused_copy_sfa"):
-            raise ValueError("sparse_kv_offload_config.fused_op_type must be none or fused_copy_sfa")
-        if self.use_fused_copy_sfa and self.use_fused_overlap:
-            raise ValueError("fused_copy_sfa and use_fused_overlap are mutually exclusive")
-        if self.topk_buffer_size <= 0:
-            raise ValueError("sparse_kv_offload_config.topk_buffer_size must be positive")
+        if self.topk_buffer_size != -1 and self.topk_buffer_size <= 0:
+            raise ValueError("sparse_kv_offload_config.topk_buffer_size must be -1 or positive")
         if self.dram_size_per_dp_GB <= 0:
             raise ValueError("sparse_kv_offload_config.dram_size_per_dp_GB must be positive")
+        if not 1 <= self.store_port_base <= 65535:
+            raise ValueError("sparse_kv_offload_config.store_port_base must be a valid TCP port")
         return self
 
     @classmethod
@@ -1684,12 +1917,23 @@ class SparseKVOffloadConfig:
                 f"additional_config.sparse_kv_offload_config must be a dict, got {type(user_config).__name__}."
             )
         config = cls(**user_config)  # type: ignore[call-arg]
+        if config.topk_buffer_size == -1:
+            speculative = getattr(vllm_config, "speculative_config", None)
+            num_speculative_tokens = speculative.num_speculative_tokens if speculative is not None else 0
+            config.topk_buffer_size = (1 + num_speculative_tokens) * 2048
         config._validate_preconditions(vllm_config)
         return config
 
     def _validate_preconditions(self, vllm_config: VllmConfig) -> None:
         if not self.enabled:
             return
+
+        if is_950():
+            raise ValueError("Sparse KV offload is not supported on 950PR&950DT Products")
+
+        kv_transfer_config = vllm_config.kv_transfer_config
+        if kv_transfer_config is not None and kv_transfer_config.has_connector("PreemptOffloadConnector"):
+            raise ValueError("Sparse KV offload cannot be combined with PreemptOffloadConnector")
 
         if hasattr(vllm_config.model_config.hf_text_config, "compress_ratios"):
             raise ValueError("Sparse KV offload don't support compress now.")
@@ -1714,421 +1958,12 @@ class SparseKVOffloadConfig:
                     "and can only be used in D node. For debugging in PD colocate scenario, "
                     "you can enable keep_device_kv_cache."
                 )
-        if vllm_config.use_v2_model_runner:
-            raise ValueError("Sparse KV offload doesn't support model_runner_v2 now.")
-
         self.topk = vllm_config.model_config.hf_text_config.index_topk
-        if self.use_fused_copy_sfa:
-            if vllm_config.speculative_config and vllm_config.speculative_config.method == "dspark":
-                raise ValueError("fused_copy_sfa does not support DSpark speculative decoding")
-            width = 1 + (vllm_config.speculative_config.num_speculative_tokens if vllm_config.speculative_config else 0)
-            if self.topk != 2048 or not 1 <= width <= 7:
-                raise ValueError("fused_copy_sfa serving requires TopK=2048 and 1–7 query rows per request")
-            if not width * self.topk <= self.topk_buffer_size <= 16256 or self.topk_buffer_size % 256:
-                raise ValueError(
-                    "fused_copy_sfa hot budget must be 256-aligned in [Q_max*2048, 16128]: "
-                    "the dense short-sequence layout only lines up with the circular "
-                    "tail slots when topk_buffer_size is a multiple of 256"
-                )
         if self.topk_buffer_size < self.topk:
             raise ValueError(
                 "sparse_kv_offload_config.topk_buffer_size must be >= topk, "
                 f"got topk_buffer_size={self.topk_buffer_size}, topk={self.topk}"
             )
-
-
-class CpuMoeConfig:
-    """CPU execution for every eligible MoE layer using shared NZ weights."""
-
-    _defaults = {
-        "enabled": False,
-        "cpuinfer_threads": None,  # Resolve available physical cores at worker startup.
-        # Each thread pool is bound to one NUMA node, so this must not exceed
-        # the host NUMA node count.
-        "threadpool_count": 1,
-        "max_num_tokens": 1,
-        "numa_nodes": None,
-        # Dedicated DMA logical CPU; None reserves one automatically.
-        "native_dispatch_dma_cpu": None,
-        # NUMA placement of the shared weights; None follows the compute node.
-        "host_weight_numa_node": None,
-        # Initial minimax model in microseconds; tune from per-layer measurements.
-        "balance_max_transfers": 32,
-        "balance_npu_fixed_us": 0.0,
-    }
-
-    def __init__(self, user_config: dict | None = None):
-        self.config = self._defaults.copy()
-        if user_config is not None and not isinstance(user_config, dict):
-            raise TypeError(
-                "expert_offload_config.cpu_moe must be a dict; got "
-                f"{type(user_config).__name__}")
-        if user_config is not None:
-            self.config["enabled"] = True
-            for key, value in user_config.items():
-                if key in self.config:
-                    self.config[key] = value
-                else:
-                    raise ValueError(f"Config has no attribute '{key}'")
-        self.config["numa_nodes"] = self._normalize_numa_nodes(
-            self.config["numa_nodes"])
-        self._validate_config()
-
-    def __getattr__(self, key):
-        if key in self.config:
-            return self.config[key]
-        raise AttributeError(f"Config has no attribute '{key}'")
-
-    @staticmethod
-    def _normalize_numa_nodes(value):
-        if value is None:
-            return None
-        if not isinstance(value, (list, tuple)):
-            raise TypeError(
-                "cpu_moe.numa_nodes must be null or a list of node ids; got "
-                f"{type(value).__name__}")
-        nodes: list[int] = []
-        for node in value:
-            if isinstance(node, bool) or not isinstance(node, int):
-                raise TypeError(
-                    "cpu_moe.numa_nodes entries must be integers; got "
-                    f"{node!r}")
-            if node < 0:
-                raise ValueError(
-                    f"cpu_moe.numa_nodes entries must be >= 0; got {node}")
-            nodes.append(node)
-        return tuple(nodes)
-
-    def _validate_config(self):
-        if not isinstance(self.config["enabled"], bool):
-            raise TypeError("cpu_moe.enabled must be a boolean")
-        dma_cpu = self.config["native_dispatch_dma_cpu"]
-        if dma_cpu is not None and (isinstance(dma_cpu, bool) or not isinstance(dma_cpu, int) or dma_cpu < 0):
-            raise ValueError("native_dispatch_dma_cpu must be a non-negative CPU index or None")
-        host_node = self.config["host_weight_numa_node"]
-        if host_node is not None and (isinstance(host_node, bool) or not isinstance(host_node, int) or host_node < 0):
-            raise ValueError("host_weight_numa_node must be a non-negative NUMA index or None")
-        limit = self.config["balance_max_transfers"]
-        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 32:
-            raise ValueError("cpu_moe.balance_max_transfers must be an integer in [1,32]")
-        fixed = self.config["balance_npu_fixed_us"]
-        if isinstance(fixed, bool) or not isinstance(fixed, (int, float)) or not 0 <= fixed < float("inf"):
-            raise ValueError("cpu_moe.balance_npu_fixed_us must be finite and nonnegative")
-        for key in ("cpuinfer_threads", "threadpool_count", "max_num_tokens"):
-            value = self.config[key]
-            if key == "cpuinfer_threads" and value is None:
-                continue
-            if isinstance(value, bool) or not isinstance(value, int):
-                raise TypeError(f"cpu_moe.{key} must be an integer")
-            if value <= 0:
-                raise ValueError(f"cpu_moe.{key} must be positive; got {value}")
-        if self.enabled and self.cpuinfer_threads is not None and self.cpuinfer_threads < self.threadpool_count:
-            raise ValueError("cpu_moe.cpuinfer_threads must be >= cpu_moe.threadpool_count")
-        numa_nodes = self.config["numa_nodes"]
-        if numa_nodes is not None and len(
-                numa_nodes) != self.config["threadpool_count"]:
-            raise ValueError(
-                "cpu_moe.numa_nodes must contain one node per thread pool; "
-                f"got nodes={len(numa_nodes)}, "
-                f"threadpool_count={self.config['threadpool_count']}")
-        if self.enabled and self.threadpool_count != 1:
-            raise ValueError("Shared NZ CPU requires one NUMA pool")
-
-
-class ExpertOffloadConfig:
-    """
-    Configuration Object for expert_offload_config from additional_config
-    """
-
-    _defaults = {
-        "expert_offload": False,
-        "num_device_experts": 32,
-        "num_device_layers": 2,
-        "expert_map_path": None,
-        "cache_policy_enabled": False,
-        # Explicit LRC remains accepted for existing configurations.
-        "cache_policy_type": "lrc",
-        "cache_recent_window": 32,
-        "cache_ema_beta": 0.9,
-        "cache_recent_weight": 1.0,
-        "cache_ema_weight": 0.5,
-        "cache_router_weight": 0.3,
-        "cache_age_weight": 0.01,
-        "cache_stats_log_interval": 1000,
-        "moe_offload_debug": False,
-        "expert_prefetch_enabled": False,
-        "expert_prefetch_num": 2,
-        # How many token rows of the forward the next-layer predictor runs on
-        "expert_prefetch_tokens": 1,
-        "shard_per_rank": True,
-        "enable_multi_card": False,
-        "hot_expert_preload": False,
-        "hot_experts_file": "",
-        "expert_substitution_enabled": False,
-        "expert_substitution_threshold": 0.02,
-        "experts_pruning_enabled": False,
-        "experts_pruning_debug": False,
-        # DSV4 top_k=6；thresholds[0]=0 保证最强专家永不剪
-        "experts_pruning_threshold": [0, 0, 0, 0, 0, 0],
-        # Expert weight H2D backend. MemFabric selects LOCAL for single-card
-        # and SHARED DRAM for multi-card expert offload.
-        "h2d_backend": "torch",  # Options: "torch", "memfabric"
-        "memfabric_pool_size_gib": 0,
-        "memfabric_log_level": 3,
-        # which prefetch METHOD drives the NON-HASH targets.
-        # "fate" == the existing hard-wired predictor driven from the four MoE
-        # apply() sites. Any other name selects a trained head from
-        # expert_predictor.py's registry, driven from the decoder layer
-        "expert_predictor": "fate",
-        "expert_predictor_ckpt": None,
-        # Measure the stall the prefetch path adds to the compute stream
-        "expert_prefetch_wait_timing": False,
-        # Prefill expert-paging integration (single-card replicated only):
-        # - prefill_delta_load: the prefill pool load becomes residency-aware.
-        #   Decode-pool-resident experts are D2D-copied from their decode
-        #   slots instead of PCIe H2D, and a pool slot already holding the
-        #   SAME model layer from an earlier forward is left untouched.
-        # - prefill_split_gmm: on top of the delta load, decode-resident
-        #   experts are not loaded into the pool at all; the MLP stage runs
-        #   two GMMs (decode slots in place + pool) and reassembles rows
-        #   (expert_offload/prefill_split.py).  Implies delta-load semantics.
-        "prefill_delta_load": False,
-        "prefill_split_gmm": False,
-    }
-
-    def __init__(self, user_config: dict | None = None):
-        if user_config is None:
-            user_config = {}
-        self.config = self._defaults.copy()
-        if user_config and isinstance(user_config, dict):
-            for key, value in user_config.items():
-                if key == "cpu_moe":
-                    continue
-                if key in self.config:
-                    self.config[key] = value
-                else:
-                    raise ValueError(f"Config has no attribute '{key}'")
-
-        self.cpu_moe = CpuMoeConfig(user_config.get("cpu_moe"))
-        if self.cpu_moe.enabled and not self.config["expert_offload"]:
-            raise ValueError("cpu_moe requires expert_offload=True")
-        self._validate_config()
-
-    def __getattr__(self, key):
-        config = self.__dict__.get("config")
-        if config is not None and key in config:
-            return config[key]
-        raise AttributeError(f"Config has no attribute '{key}'")
-
-    def num_device_experts_for_layer(self, layer_idx: int) -> int:
-        """Resolve the per-layer device-expert buffer size.
-
-        A scalar config broadcasts to every MoE layer; a single-element list
-        also broadcasts; a multi-element list indexes by MoE-layer registration
-        order and must cover every registered MoE layer (length validated in
-        ExpertOffloadManager._finalize_offload).
-        """
-        val = self.config["num_device_experts"]
-        if isinstance(val, list):
-            if len(val) == 1:
-                return val[0]
-            if layer_idx >= len(val):
-                raise IndexError(
-                    f"num_device_experts list (len {len(val)}) does not cover "
-                    f"MoE layer {layer_idx}; set its length to the number of "
-                    f"MoE layers"
-                )
-            return val[layer_idx]
-        return val
-
-    def num_device_experts_for_rank(self, layer_idx: int, ep_size: int = 1) -> int:
-        """Return the physical expert slots held by one EP rank.
-
-        ``num_device_experts`` is the global capacity for a layer. Single-card
-        execution passes ``ep_size=1``; multi-card execution splits that
-        capacity evenly across EP ranks.
-        """
-        if ep_size < 1:
-            raise ValueError(f"ep_size must be >= 1; got {ep_size}")
-        capacity = self.num_device_experts_for_layer(layer_idx)
-        if capacity % ep_size != 0:
-            raise ValueError(
-                "num_device_experts for each multi-card MoE layer must be "
-                "divisible by EP size; "
-                f"layer={layer_idx}, capacity={capacity}, ep_size={ep_size}"
-            )
-        return capacity // ep_size
-
-    def validate_num_moe_layers(self, num_moe_layers: int) -> None:
-        """Validate current target layers while allowing later MTP layers."""
-        nde_list = self.num_device_experts_list
-        if len(nde_list) > 1 and len(nde_list) < num_moe_layers:
-            raise ValueError(
-                f"num_device_experts list length ({len(nde_list)}) must be at "
-                f"least the number of MoE layers registered so far "
-                f"({num_moe_layers}); use a scalar or a single-element list to "
-                f"broadcast, or a list of length >= {num_moe_layers} (append "
-                f"one entry per draft MoE layer, e.g. MTP)"
-            )
-
-    @property
-    def num_device_experts_list(self) -> list[int]:
-        """num_device_experts as a list (scalar wrapped into a 1-element list)."""
-        val = self.config["num_device_experts"]
-        return val if isinstance(val, list) else [val]
-
-    def _validate_config(self):
-        if self.expert_map_path is not None:
-            logger.info("The expert_map is %s", self.expert_map_path)
-            if not self.expert_map_path.endswith(".json"):
-                raise TypeError("The expert_map is not json.")
-            if not (os.path.exists(self.expert_map_path) and os.access(self.expert_map_path, os.R_OK)):
-                raise ValueError("The expert_map is not exist.")
-        if not isinstance(self.config["hot_expert_preload"], bool):
-            raise TypeError("hot_expert_preload must be a boolean")
-        if self.hot_expert_preload:
-            if not self.hot_experts_file:
-                raise ValueError("hot_expert_preload is True but hot_experts_file is empty")
-            if not self.hot_experts_file.endswith(".json"):
-                raise TypeError("hot_experts_file must be a .json file")
-            # 相对路径相对 expert_offload 模块目录 resolve（热点 JSON 始终放该目录）
-            hot_path = self.hot_experts_file
-            if not os.path.isabs(hot_path):
-                hot_path = os.path.join(os.path.dirname(__file__), "expert_offload", hot_path)
-            if not (os.path.exists(hot_path) and os.access(hot_path, os.R_OK)):
-                raise ValueError(
-                    f"hot_experts_file not found or unreadable: {self.hot_experts_file} (resolved: {hot_path})"
-                )
-        # num_device_experts may be a scalar (broadcast to every MoE layer) or
-        # a list of per-layer device-expert buffer sizes. A list must be
-        # non-empty with non-negative integer elements. Its length must cover
-        # at least the target MoE layers and may be longer to also cover draft
-        # MoE layers that register later (e.g. MTP); the lower bound is checked
-        # in ExpertOffloadManager._finalize_offload, since num_moe_layers is
-        # only known after the model builds. A single-element list broadcasts.
-        nde = self.config["num_device_experts"]
-        if isinstance(nde, list):
-            if len(nde) == 0:
-                raise ValueError("num_device_experts list must not be empty")
-            if not all(isinstance(x, int) for x in nde):
-                raise TypeError("num_device_experts list elements must be integers")
-            if any(x < 0 for x in nde):
-                raise ValueError(f"num_device_experts list elements must >= 0; got {nde}")
-        elif not isinstance(nde, int):
-            raise TypeError("num_device_experts must be an integer or a list of integers")
-        elif nde < 0:
-            raise ValueError(f"num_device_experts must >= 0; got {nde} instead")
-        if not isinstance(self.config["num_device_layers"], int):
-            raise TypeError("num_device_layers must be an integer")
-        if self.config["num_device_layers"] < 1:
-            raise ValueError(f"num_device_layers must >= 1; got {self.config['num_device_layers']} instead")
-        if not isinstance(self.config["expert_offload"], bool):
-            raise TypeError("expert_offload must be a boolean")
-        if not isinstance(self.config["cache_policy_enabled"], bool):
-            raise TypeError("cache_policy_enabled must be a boolean")
-        if not isinstance(self.config["cache_policy_type"], str):
-            raise TypeError("cache_policy_type must be a string")
-        if self.config["cache_policy_type"] != "lrc":
-            raise ValueError("cache_policy_type must be 'lrc'")
-        if not isinstance(self.config["cache_recent_window"], int):
-            raise TypeError("cache_recent_window must be an integer")
-        if self.config["cache_recent_window"] < 1:
-            raise ValueError("cache_recent_window must >= 1")
-        for key in (
-            "cache_ema_beta",
-            "cache_recent_weight",
-            "cache_ema_weight",
-            "cache_router_weight",
-            "cache_age_weight",
-        ):
-            if not isinstance(self.config[key], (int, float)):
-                raise TypeError(f"{key} must be a number")
-        if not 0 <= self.config["cache_ema_beta"] < 1:
-            raise ValueError("cache_ema_beta must be in [0, 1)")
-        if not isinstance(self.config["cache_stats_log_interval"], int):
-            raise TypeError("cache_stats_log_interval must be an integer")
-        if self.config["cache_stats_log_interval"] < 0:
-            raise ValueError("cache_stats_log_interval must >= 0")
-        if not isinstance(self.config["moe_offload_debug"], bool):
-            raise TypeError("moe_offload_debug must be a boolean")
-        if not isinstance(self.config["expert_prefetch_enabled"], bool):
-            raise TypeError("expert_prefetch_enabled must be a boolean")
-        if not isinstance(self.config["expert_prefetch_num"], int):
-            raise TypeError("expert_prefetch_num must be an integer")
-        if self.config["expert_prefetch_num"] < 1:
-            raise ValueError(f"expert_prefetch_num must >= 1; got {self.config['expert_prefetch_num']} instead")
-        # No upper bound here: the ceiling is the forward's token count
-        if not isinstance(self.config["expert_prefetch_tokens"], int):
-            raise TypeError("expert_prefetch_tokens must be an integer")
-        if self.config["expert_prefetch_tokens"] < 1:
-            raise ValueError(f"expert_prefetch_tokens must >= 1; got {self.config['expert_prefetch_tokens']} instead")
-        if not isinstance(self.config["enable_multi_card"], bool):
-            raise TypeError("enable_multi_card must be a boolean")
-        if not isinstance(self.config["enable_multi_card"], bool):
-            raise TypeError("enable_multi_card must be a boolean")
-        if self.config["h2d_backend"] not in ("torch", "memfabric"):
-            raise ValueError("h2d_backend must be either 'torch' or 'memfabric'")
-        pool_size_gib = self.config["memfabric_pool_size_gib"]
-        if isinstance(pool_size_gib, bool) or not isinstance(pool_size_gib, int):
-            raise TypeError("memfabric_pool_size_gib must be an integer")
-        if pool_size_gib < 0:
-            raise ValueError("memfabric_pool_size_gib must be >= 0")
-        log_level = self.config["memfabric_log_level"]
-        if isinstance(log_level, bool) or not isinstance(log_level, int):
-            raise TypeError("memfabric_log_level must be an integer")
-        if self.config["h2d_backend"] == "memfabric":
-            if pool_size_gib == 0:
-                raise ValueError("memfabric_pool_size_gib must be > 0 when h2d_backend='memfabric'")
-            if self.config["enable_multi_card"] and not self.config["shard_per_rank"]:
-                raise ValueError("multi-card MemFabric requires shard_per_rank=True")
-        if not isinstance(self.config["expert_substitution_enabled"], bool):
-            raise TypeError("expert_substitution_enabled must be a boolean")
-        if not isinstance(self.config["expert_substitution_threshold"], (int, float)):
-            raise TypeError("expert_substitution_threshold must be a number")
-        if self.config["expert_substitution_threshold"] < 0:
-            raise ValueError("expert_substitution_threshold must be >= 0")
-        # Validate the prefetch method against the expert predictor's registry
-        from vllm_ascend.expert_offload.expert_predictor import valid_predictor_names
-
-        predictor = self.config["expert_predictor"]
-        if not isinstance(predictor, str):
-            raise TypeError("expert_predictor must be a string")
-        if predictor not in valid_predictor_names():
-            raise ValueError(f"unknown expert_predictor {predictor!r}; valid names: {valid_predictor_names()}")
-        if self.cpu_moe.enabled and self.expert_prefetch_enabled and predictor != "fate":
-            raise ValueError(f"CPU MoE prefetch only supports expert_predictor='fate'; got {predictor!r}")
-        ckpt = self.config["expert_predictor_ckpt"]
-        if ckpt is not None and not isinstance(ckpt, str):
-            raise TypeError("expert_predictor_ckpt must be a string or null")
-        if predictor != "fate":
-            # A trained head is useless without its weights, and useless
-            # without the prefetch pipeline it drives. Both are startup errors,
-            # not runtime degradations.
-            if not ckpt:
-                raise ValueError(f"expert_predictor={predictor!r} requires expert_predictor_ckpt")
-            if not (os.path.exists(ckpt) and os.access(ckpt, os.R_OK)):
-                raise ValueError(f"expert_predictor_ckpt not found or unreadable: {ckpt}")
-            if not self.config["expert_prefetch_enabled"]:
-                raise ValueError(f"expert_predictor={predictor!r} requires expert_prefetch_enabled=true")
-        if not isinstance(self.config["expert_prefetch_wait_timing"], bool):
-            raise TypeError("expert_prefetch_wait_timing must be a boolean")
-        if self.config["expert_prefetch_wait_timing"] and not self.config["expert_prefetch_enabled"]:
-            raise ValueError(
-                "expert_prefetch_wait_timing=true requires "
-                "expert_prefetch_enabled=true: with no prefetch there is no "
-                "join to measure"
-            )
-        if not isinstance(self.config["experts_pruning_enabled"], bool):
-            raise TypeError("experts_pruning_enabled must be a boolean")
-        thr = self.config["experts_pruning_threshold"]
-        if not isinstance(thr, (list, tuple)):
-            raise TypeError("experts_pruning_threshold must be a list")
-        if len(thr) < 1:
-            raise ValueError("experts_pruning_threshold must be non-empty")
-        if any(not isinstance(x, (int, float)) or x < 0 for x in thr):
-            raise ValueError("experts_pruning_threshold values must be >= 0")
-        if not isinstance(self.config["experts_pruning_debug"], bool):
-            raise TypeError("experts_pruning_debug must be a boolean")
 
 
 _ASCEND_CONFIG: AscendConfig | None = None
@@ -2137,6 +1972,23 @@ _ASCEND_CONFIG: AscendConfig | None = None
 # ``getattr(_ASCEND_CONFIG, "vllm_config", None) is vllm_config`` check, now
 # that vllm_config is no longer a member of AscendConfig.
 _INIT_VLLM_CONFIG: Any = None
+# Marks synchronous draft construction/loading for validation and config publication.
+# Nested scopes restore their caller's marker, including on failure.
+_DRAFT_CONFIG_CONTEXT: ContextVar[bool] = ContextVar("ascend_draft_config", default=False)
+
+
+def is_draft_config_context() -> bool:
+    return _DRAFT_CONFIG_CONTEXT.get()
+
+
+@contextmanager
+def draft_config_context() -> Iterator[None]:
+    """Identify draft reconstruction without changing configuration values."""
+    token = _DRAFT_CONFIG_CONTEXT.set(True)
+    try:
+        yield
+    finally:
+        _DRAFT_CONFIG_CONTEXT.reset(token)
 
 
 def _is_ascend_config_initialized(config: AscendConfig | None) -> bool:
@@ -2149,15 +2001,20 @@ def _is_ascend_config_initialized(config: AscendConfig | None) -> bool:
     """
     if config is None:
         return False
-    return (
-        hasattr(config, "ascend_compilation_config")
-        and hasattr(config, "eplb_config")
-        and hasattr(config, "expert_offload_config")
-    )
+    return hasattr(config, "ascend_compilation_config") and hasattr(config, "eplb_config")
 
 
 def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
     additional_config = vllm_config.additional_config if vllm_config.additional_config is not None else {}
+    offload_options = additional_config.get("expert_offload_config")
+    if "dspark_expert_pool" in additional_config or (
+        isinstance(offload_options, dict) and "dspark_expert_pool" in offload_options
+    ):
+        raise ValueError(
+            "dspark_expert_pool configuration has been replaced by "
+            "expert_offload_config.protected_positions and "
+            "expert_offload_config.suffix_experts; set both fields to enable expert-pool routing"
+        )
     # Upstream EngineArgs injects --gdn-prefill-backend / --kda-prefill-backend
     # into additional_config. The generic GDN/KDA model layers consume them
     # (qwen_gdn_linear_attn / kimi_gdn_linear_attn), but on non-CUDA platforms
@@ -2188,9 +2045,11 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         # Do not reuse a cached config: let AscendConfig's normal nested
         # pydantic validation report the invalid sub-config input below.
         refresh = True
-    global _ASCEND_CONFIG, _INIT_VLLM_CONFIG
+    global _ASCEND_CONFIG, _INIT_VLLM_CONFIG, _MEGA_MOE_SUPPORTED
+    is_draft = is_draft_config_context()
     if (
-        _ASCEND_CONFIG is not None
+        not is_draft
+        and _ASCEND_CONFIG is not None
         and not refresh
         and _is_ascend_config_initialized(_ASCEND_CONFIG)
         and _INIT_VLLM_CONFIG is vllm_config
@@ -2206,6 +2065,15 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
     # dump_config: keep the mutual-exclusion / materialize logic as a factory
     # pre-step; the resolved path is passed as the dump_config_path field.
     dump_config_path = AscendConfig._resolve_dump_config_path(additional_config)
+
+    from vllm_ascend.observability.runtime_config import (
+        ADDITIONAL_CONFIG_STRIP_KEYS as _RUNTIME_CONFIG_STRIP_KEYS,
+    )
+    from vllm_ascend.observability.runtime_config import (
+        build_runtime_config_from_additional,
+    )
+
+    runtime_boot = build_runtime_config_from_additional(additional_config)
 
     # Keys that must NOT flow from additional_config into AscendConfig.
     # These are stripped so that only user-configurable keys reach pydantic,
@@ -2233,11 +2101,12 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         # replaced with the validated dump_config_path field below.
         "dump_config",
         "dump_config_path",
+        *_RUNTIME_CONFIG_STRIP_KEYS,
         # pure-derived fields (derive_and_validate computes them; user input would residualize)
-        # NOTE: enable_shared_expert_dp/enable_sparse_sfa_c8/enable_sparse_li_c8
-        # are NOT here — they are user-input fields that derive_and_validate
-        # augments (self.x = self.x and condition), so the user must be able to
-        # pass them. Only pure-derived fields (no user input) are stripped.
+        # enable_sparse_li_c4 is selected by attention_config.indexer_kv_dtype
+        # and the model's sparse-attention support,not additional config.
+        "enable_sparse_li_c4",
+        "enable_sparse_sfa_turboquant",
         "enable_sp_by_pass",
         "pd_tp_ratio",
         "pd_head_ratio",
@@ -2245,13 +2114,14 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         # private derived state (init=False, but listed for safety)
         "_sparse_li_c8_layer_ids",
         "_sparse_li_c8_layer_names",
-        "_sparse_li_c8_layer_filter_enabled",
+        "_sparse_li_c4_layer_ids",
+        "_sparse_li_c4_layer_names",
+        "_sparse_li_layer_filter_enabled",
         # SchedulerConfig-internal top-level legacy keys (resolved internally,
         # then replaced by the typed scheduler_config passed above).
         "enable_balance_scheduling",
         "recompute_scheduler_enable",
         "short_request_first_config",
-        "profiling_chunk_config",
         "batch_job_sched_config",
     }
     kwargs = {k: v for k, v in additional_config.items() if k not in _NON_USER_INPUT_KEYS}
@@ -2272,6 +2142,9 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         sparse_kv_offload_config=sparse_kv,
         kvpp_config=kvpp_config,
         dump_config_path=dump_config_path,
+        runtime_config_path=runtime_boot.path,
+        runtime_config_hot_reload=runtime_boot.hot_reload,
+        runtime_config=runtime_boot.runtime_config,
         **kwargs,
     )
     # Business validation (Plan B): pydantic did type/range/enum checks during
@@ -2280,12 +2153,16 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
     # the single legitimate entry point — bypassing the factory leaves derived
     # fields at their sentinel defaults.
     new_config.derive_and_validate(vllm_config)
+    new_config.quantized_all_reduce_config._validate_preconditions(vllm_config)
     new_config.rl_config.apply(new_config)
     new_config.finegrained_tp_config._validate_preconditions(vllm_config)
     new_config.xlite_graph_config._validate_preconditions(vllm_config)
+    if is_draft:
+        return new_config
     if _is_ascend_config_initialized(new_config):
         _ASCEND_CONFIG = new_config
         _INIT_VLLM_CONFIG = vllm_config
+        _MEGA_MOE_SUPPORTED = new_config._megamoe_supported
         # Publish the fully validated singleton before invalidating derived
         # process caches. The next runtime read rebuilds them from new_config;
         # failed construction leaves the previous singleton/cache untouched.

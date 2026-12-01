@@ -1,15 +1,15 @@
 """Combine CPU BF16 results directly from mapped host memory on NPU."""
+
 from __future__ import annotations
 
 import ctypes
-from functools import lru_cache
 import math
 import mmap
-from pathlib import Path
 import threading
+from functools import cache
+from pathlib import Path
 
 import torch
-
 
 _ARM_RESULT_ALIGNMENT = 64 * 1024
 
@@ -21,12 +21,13 @@ class _MappedCombineRuntime:
             raise RuntimeError(f"Mapped CPU result combine is not built: {library}")
         self.library = ctypes.CDLL(str(library))
         self.launch = self.library.CpuMoeMappedCombine
-        self.launch.argtypes = ([ctypes.c_void_p] * 3
-                                + [ctypes.c_uint64, ctypes.c_uint32, ctypes.c_uint8])
+        self.launch.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_uint64, ctypes.c_uint32, ctypes.c_uint8]
         self.launch.restype = ctypes.c_int
         self.acl = ctypes.CDLL("libascendcl.so")
         self.acl.aclrtHostRegister.argtypes = [
-            ctypes.c_void_p, ctypes.c_uint64, ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.c_int,
             ctypes.POINTER(ctypes.c_void_p),
         ]
         self.acl.aclrtHostRegister.restype = ctypes.c_int
@@ -40,8 +41,7 @@ class _MappedCombineRuntime:
     def _register_host_storage(self, storage):
         key = (storage.data_ptr(), storage.nbytes())
         mapped = ctypes.c_void_p()
-        ret = self.acl.aclrtHostRegister(key[0], key[1], 0,
-                                        ctypes.byref(mapped))
+        ret = self.acl.aclrtHostRegister(key[0], key[1], 0, ctypes.byref(mapped))
         if ret or not mapped.value:
             raise RuntimeError(f"CPU result host registration failed: ACL {ret}")
         entry = (mapped.value, storage)
@@ -56,12 +56,12 @@ class _MappedCombineRuntime:
             result = self.graph_results.get(key)
             if result is None:
                 elements = math.prod(shape)
-                allocation = mmap.mmap(-1, elements * 2 + _ARM_RESULT_ALIGNMENT - 1,
-                                       flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+                allocation = mmap.mmap(
+                    -1, elements * 2 + _ARM_RESULT_ALIGNMENT - 1, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS
+                )
                 address = ctypes.addressof(ctypes.c_char.from_buffer(allocation))
                 offset = -address % _ARM_RESULT_ALIGNMENT
-                result = torch.frombuffer(allocation, dtype=torch.bfloat16,
-                                          count=elements, offset=offset).view(shape)
+                result = torch.frombuffer(allocation, dtype=torch.bfloat16, count=elements, offset=offset).view(shape)
                 self._register_host_storage(result.untyped_storage())
                 self.graph_results[key] = result
             return result
@@ -78,7 +78,7 @@ class _MappedCombineRuntime:
             return entry[0] + host.data_ptr() - key[0]
 
 
-@lru_cache(maxsize=None)
+@cache
 def _runtime(device_index: int) -> _MappedCombineRuntime:
     return _MappedCombineRuntime(device_index)
 
@@ -102,9 +102,14 @@ def mapped_combine(npu: torch.Tensor, host: torch.Tensor) -> torch.Tensor:
     device_index = npu.device.index
     runtime = _runtime(device_index)
     host_pointer = runtime.map_host(host)
-    status = runtime.launch(host_pointer, npu_input.data_ptr(), result.data_ptr(),
-                            npu.numel(), 0 if npu.dtype == torch.bfloat16 else 1,
-                            device_index)
+    status = runtime.launch(
+        host_pointer,
+        npu_input.data_ptr(),
+        result.data_ptr(),
+        npu.numel(),
+        0 if npu.dtype == torch.bfloat16 else 1,
+        device_index,
+    )
     if status:
         raise RuntimeError(f"Mapped CPU result combine launch failed: {status}")
     return result

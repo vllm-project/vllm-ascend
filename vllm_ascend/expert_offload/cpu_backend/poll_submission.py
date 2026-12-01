@@ -1,10 +1,10 @@
-
 """Submit graph CPU MoE from an ordered D2H sequence, without ACL callbacks.
 
 The int32 sequence is copied after all input copies on the same stream.
 Pinned slots remain alive for the engine lifetime. A missed sequence aborts
 rather than using stale inputs.
 """
+
 import threading
 
 import torch
@@ -23,8 +23,7 @@ def prepare(backend):
     backend._poll_sequence_device = torch.zeros(shape, device=torch.device("npu", device), dtype=torch.int32)
     backend._poll_sequence_host = torch.zeros(shape, device="cpu", dtype=torch.int32, pin_memory=True)
     backend._poll_sequence_slots = [
-        (backend._poll_sequence_device[i, :1], backend._poll_sequence_host[i, :1])
-        for i in range(_GRAPH_SLOTS)
+        (backend._poll_sequence_device[i, :1], backend._poll_sequence_host[i, :1]) for i in range(_GRAPH_SLOTS)
     ]
     backend._poll_sequence_used = 0
     with _LOCK:

@@ -60,7 +60,6 @@ def build_token_dispatch_input_fixture(
     act_quant_type: torch.dtype | None = None,
     is_per_channel_weight: bool = False,
     mc2_mask: torch.Tensor | None = None,
-    num_local_experts: int = 0,
 ) -> MoETokenDispatchInput:
     mxfp_spec = None
     if quant_type in (QuantType.W8A8MXFP, QuantType.W4A4MXFP):
@@ -75,7 +74,6 @@ def build_token_dispatch_input_fixture(
             mc2_mask=mc2_mask,
             apply_router_weight_on_input=apply_router_weight_on_input,
             pertoken_scale=pertoken_scale,
-            num_local_experts=num_local_experts,
         ),
         quant=MoEQuantParams(
             quant_type=quant_type,
@@ -140,7 +138,6 @@ class TestTokenDispatcherWithMC2(TestBase):
         mock_ascend_config = MagicMock()
         mock_ascend_config.mc2_comm_alg = ""
         mock_ascend_config.eplb_config = MagicMock()
-        mock_ascend_config.eplb_config.dynamic_eplb = False
         mock_ascend_config.combine_quant_mode = 0
         self.ascend_config_patch = patch(
             "vllm_ascend.ops.fused_moe.token_dispatcher.get_ascend_config", return_value=mock_ascend_config
@@ -174,6 +171,45 @@ class TestTokenDispatcherWithMC2(TestBase):
         self.assertEqual(self.dispatcher.ep_world_size, 8)
         self.assertTrue(self.dispatcher.need_extra_args)
         self.assertEqual(self.dispatcher.global_bs, 0)
+
+    def test_lmhead_sync_keeps_dispatch_and_combine_masks_paired(self):
+        for lmhead in (False, True):
+            for dcp in (1, 2):
+                for base_skip in (False, True):
+                    with self.subTest(lmhead=lmhead, dcp=dcp, base_skip=base_skip):
+                        config = self.mock_get_config.return_value
+                        config.parallel_config.decode_context_parallel_size = dcp
+                        self.mock_skip_allreduce.return_value = base_skip
+                        with patch("vllm_ascend.utils.lmhead_tp_enable", return_value=lmhead):
+                            dispatcher = TokenDispatcherWithMC2(with_quant=False, top_k=1, num_experts=8)
+                        uniform = not base_skip or (lmhead and dcp == 1)
+                        self.assertEqual(dispatcher.global_bs, 0 if uniform else 1024)
+                        mask = torch.tensor([True, True, False, False])
+                        dispatch_input = build_token_dispatch_input_fixture(
+                            hidden_states=torch.randn(4, 8),
+                            topk_weights=torch.ones(4, 1),
+                            topk_ids=torch.zeros(4, 1, dtype=torch.int32),
+                            expert_map=torch.arange(8),
+                            mc2_mask=mask,
+                        )
+                        with patch(
+                            "torch_npu.npu_moe_distribute_dispatch_v2",
+                            return_value=(torch.randn(4, 8),) * 5 + (None, None),
+                            create=True,
+                        ) as dispatch:
+                            output = dispatcher.token_dispatch(dispatch_input)
+                        dispatch_kwargs = dispatch.call_args.kwargs
+                        metadata = output.combine_metadata
+                        combine_kwargs = dispatcher.get_combine_mc_kwargs(output.hidden_states, metadata)
+                        if uniform:
+                            self.assertIs(dispatch_kwargs["x_active_mask"], mask)
+                            self.assertIs(metadata.mc2_mask, mask)
+                            self.assertIs(combine_kwargs["x_active_mask"], mask)
+                        else:
+                            self.assertNotIn("x_active_mask", dispatch_kwargs)
+                            self.assertIsNone(metadata.mc2_mask)
+                            self.assertNotIn("x_active_mask", combine_kwargs)
+                        self.assertEqual(dispatch_kwargs["global_bs"], combine_kwargs["global_bs"])
 
     def test_init_uses_mc2_capacity_for_non_uniform_global_bs(self):
         self.mock_get_config.return_value.parallel_config.tensor_parallel_size = 4
@@ -525,8 +561,100 @@ class TestTokenDispatcherWithMC2(TestBase):
         self.assertIsNotNone(output.dynamic_scale)
         self.assertTrue(output.combine_metadata.quant.dispatch_with_quant)
 
+    def test_mxfp8_ceil_dispatch_preserves_fp8_transport(self):
+        self.dispatcher.dynamic_mx_quant_scale_alg = 1
+        self.dispatcher.need_shared_expert_args = True
+        hidden_states = torch.full((2, 128), 1.8984375, dtype=torch.bfloat16)
+        quantized = torch.full((2, 128), 240.0).to(torch.float8_e4m3fn)
+        scales = torch.full((2, 2, 2), 120, dtype=torch.uint8)
+        for comm_mode in (None, 0):
+            with self.subTest(comm_mode=comm_mode):
+                token_input = build_token_dispatch_input_fixture(
+                    hidden_states=hidden_states,
+                    topk_weights=torch.ones(2, 1),
+                    topk_ids=torch.zeros(2, 1, dtype=torch.int32),
+                    expert_map=torch.arange(8),
+                    quant_type=QuantType.W8A8MXFP,
+                    act_quant_type=torch.float8_e4m3fn,
+                    comm_quant_mode=comm_mode,
+                )
+                with patch("torch_npu.npu_dynamic_mx_quant", return_value=(quantized, scales)) as quantize:
+                    kwargs = self.dispatcher.get_dispatch_mc2_kwargs(token_input)
+                if comm_mode is None:
+                    quantize.assert_called_once_with(hidden_states, dst_type=torch.float8_e4m3fn, scale_alg=1)
+                    self.assertIs(kwargs["x"], quantized)
+                    self.assertEqual(kwargs["scales"].dtype, torch.float8_e8m0fnu)
+                    torch.testing.assert_close(kwargs["scales"].view(torch.uint8), scales.reshape(2, -1))
+                    self.assertEqual(kwargs["y_dtype"], torch.float8_e4m3fn)
+                else:
+                    quantize.assert_not_called()
+                    self.assertIs(kwargs["x"], hidden_states)
+                self.assertEqual(kwargs["quant_mode"], 0)
 
-def test_allgather_token_dispatch_quant_mode_without_dynamic_scale():
+    def test_mxfp8_ceil_combine_preserves_bf16_and_explicit_overrides(self):
+        self.dispatcher.dynamic_mx_quant_scale_alg = 1
+        self.dispatcher.moe_expert_num = 8
+        hidden_states = torch.randn(2, 128, dtype=torch.bfloat16)
+        for scale_alg, forced_mode, comm_mode, expected in (
+            (1, 0, None, 0),
+            (0, 0, None, 4),
+            (1, 4, None, 4),
+            (1, 0, 4, 4),
+            (1, 4, 2, 4),
+        ):
+            with self.subTest(scale_alg=scale_alg, forced_mode=forced_mode, comm_mode=comm_mode):
+                self.dispatcher.dynamic_mx_quant_scale_alg = scale_alg
+                self.mock_ascend_config.combine_quant_mode = forced_mode
+                metadata = MoEMC2CombineMetadata(
+                    topk_ids=torch.zeros(2, 1, dtype=torch.int32),
+                    topk_weights=torch.ones(2, 1),
+                    expert_map=torch.arange(8),
+                    ep_recv_counts=torch.ones(8, dtype=torch.int32),
+                    tp_recv_counts=torch.ones(1, dtype=torch.int32),
+                    assist_info_for_combine=torch.arange(2),
+                    expand_scales=None,
+                    quant=MoEQuantParams(quant_type=QuantType.W8A8MXFP, comm_quant_mode=comm_mode),
+                )
+                kwargs = self.dispatcher.get_combine_mc_kwargs(hidden_states, metadata)
+                self.assertEqual(kwargs["comm_quant_mode"], expected)
+                self.assertIs(kwargs["expand_x"], hidden_states)
+
+
+@pytest.mark.parametrize("prequantized", [False, True])
+def test_allgather_mxfp8_ceil_quantization(prequantized):
+    dispatcher = TokenDispatcherWithAllGather(top_k=1, num_local_experts=2)
+    original = torch.full((2, 128), 1.8984375, dtype=torch.bfloat16)
+    quantized = torch.full((2, 128), 240.0).to(torch.float8_e4m3fn)
+    scales = torch.full((2, 2, 2), 120, dtype=torch.uint8)
+    token_input = build_token_dispatch_input_fixture(
+        hidden_states=quantized if prequantized else original,
+        topk_weights=torch.ones(2, 1),
+        topk_ids=torch.tensor([[0], [1]], dtype=torch.int32),
+        pertoken_scale=scales if prequantized else None,
+        quant_type=QuantType.W8A8MXFP,
+        act_quant_type=torch.float8_e4m3fn,
+    )
+    with (
+        patch("vllm_ascend.ops.fused_moe.token_dispatcher.get_dynamic_mx_quant_scale_alg", return_value=1, create=True),
+        patch("torch_npu.npu_dynamic_mx_quant", return_value=(quantized, scales)) as quantize,
+        patch(
+            "vllm_ascend.ops.fused_moe.token_dispatcher.DeviceOperator.npu_moe_init_routing",
+            return_value=(quantized, torch.arange(2), torch.ones(2, dtype=torch.int32), scales),
+        ) as route,
+    ):
+        output = dispatcher.token_dispatch(token_input)
+    if prequantized:
+        quantize.assert_not_called()
+    else:
+        quantize.assert_called_once_with(original, dst_type=torch.float8_e4m3fn, scale_alg=1)
+    assert route.call_args.args[0] is quantized
+    assert route.call_args.kwargs["quant_mode"] == -1
+    assert route.call_args.kwargs["scale"] is scales
+    assert output.dynamic_scale is scales
+
+
+@patch("vllm_ascend.ops.fused_moe.token_dispatcher.get_dynamic_mx_quant_scale_alg", return_value=0)
+def test_allgather_token_dispatch_quant_mode_without_dynamic_scale(_scale_alg):
     dispatcher = TokenDispatcherWithAllGather(top_k=2, num_experts=128)
     hidden_states = torch.randn(3, 128)
     topk_weights = torch.tensor([[0.7, 0.3], [0.6, 0.4], [0.5, 0.5]])
@@ -928,6 +1056,10 @@ class TestTokenDispatcherWithAll2AllV(TestBase):
         self.addCleanup(patcher12.stop)
         self.mock_repeat_interleave.return_value = torch.arange(16)
 
+        patcher13 = patch("torch.npu.Event")
+        self.mock_npu_event = patcher13.start()
+        self.addCleanup(patcher13.stop)
+
         self.dispatcher = TokenDispatcherWithAll2AllV(top_k=2, num_experts=4, num_local_experts=2, with_quant=False)
 
     @pytest.mark.skip("Skip as register_kernels has NPU SocName checking in CANN 8.5.0.")
@@ -977,11 +1109,164 @@ class TestTokenDispatcherWithAll2AllV(TestBase):
 
         # This test covers dispatch-side activation quantization, not the
         # separately tested LoRA index exchange collective.
-        with patch("vllm_ascend.ops.fused_moe.token_dispatcher.all2all_lora_indices"):
+        with (
+            self._mock_split_copy_state(self.dispatcher),
+            patch("vllm_ascend.ops.fused_moe.token_dispatcher.all2all_lora_indices"),
+        ):
             result = self.dispatcher.token_dispatch(token_dispatch_input=token_dispatch_input)
 
         self.mock_npu_dynamic_quant.assert_not_called()
         self.assertIsNone(result.dynamic_scale)
+
+    def _mock_split_copy_state(self, dispatcher):
+        input_splits_cpu = torch.empty(2, dtype=torch.int64)
+        output_splits_cpu = torch.empty(2, dtype=torch.int64)
+        return patch.object(
+            dispatcher,
+            "_get_split_copy_state",
+            return_value=(input_splits_cpu, output_splits_cpu, self.mock_npu_event.return_value),
+        )
+
+    def test_dispatch_preprocess_enqueues_permute_before_split_wait(self):
+        hidden_states = torch.randn(8, 16)
+        topk_ids = torch.randint(0, 4, (8, 2)).long()
+        call_order = MagicMock()
+        call_order.attach_mock(self.mock_npu_event.return_value.record, "record")
+        call_order.attach_mock(self.mock_npu_moe_token_permute, "permute")
+        call_order.attach_mock(self.mock_npu_event.return_value.synchronize, "split_wait")
+
+        with self._mock_split_copy_state(self.dispatcher), patch("torch.npu.synchronize") as mock_device_sync:
+            (
+                _,
+                _,
+                _,
+                input_splits,
+                output_splits,
+                global_input_tokens_local_experts_indices,
+                _,
+                _,
+            ) = self.dispatcher._dispatch_preprocess(hidden_states, topk_ids)
+
+        mock_device_sync.assert_not_called()
+        self.assertEqual(
+            [call[0] for call in call_order.mock_calls],
+            ["record", "permute", "split_wait"],
+        )
+        self.mock_npu_event.return_value.record.assert_called_once()
+        np.testing.assert_array_equal(input_splits, [4, 4])
+        np.testing.assert_array_equal(output_splits, [4, 4])
+        self.mock_repeat_interleave.assert_called_once()
+        self.assertEqual(self.mock_repeat_interleave.call_args.kwargs["output_size"], 8)
+        self.assertTrue(torch.equal(global_input_tokens_local_experts_indices, torch.arange(16)))
+
+    def test_dispatch_preprocess_single_local_expert_avoids_device_sync(self):
+        dispatcher = TokenDispatcherWithAll2AllV(top_k=2, num_experts=2, num_local_experts=1)
+        self.mock_histc.return_value = torch.tensor([2, 2], dtype=torch.int64)
+        self.mock_gather_from_sequence_parallel_region.return_value = torch.tensor([[2, 2], [2, 2]], dtype=torch.int64)
+        hidden_states = torch.randn(8, 16)
+        topk_ids = torch.randint(0, 2, (8, 2)).long()
+
+        with self._mock_split_copy_state(dispatcher), patch("torch.npu.synchronize") as mock_device_sync:
+            (
+                _,
+                _,
+                _,
+                input_splits,
+                output_splits,
+                global_input_tokens_local_experts_indices,
+                _,
+                _,
+            ) = dispatcher._dispatch_preprocess(hidden_states, topk_ids)
+
+        mock_device_sync.assert_not_called()
+        self.mock_npu_event.return_value.synchronize.assert_called_once()
+        self.assertIsNone(global_input_tokens_local_experts_indices)
+        self.mock_repeat_interleave.assert_not_called()
+        np.testing.assert_array_equal(input_splits, [2, 2])
+        np.testing.assert_array_equal(output_splits, [2, 2])
+
+    def test_dispatch_preprocess_returns_owned_split_arrays(self):
+        hidden_states = torch.randn(8, 16)
+        topk_ids = torch.randint(0, 4, (8, 2)).long()
+        input_splits_cpu = torch.empty(2, dtype=torch.int64)
+        output_splits_cpu = torch.empty(2, dtype=torch.int64)
+
+        with patch.object(
+            self.dispatcher,
+            "_get_split_copy_state",
+            return_value=(input_splits_cpu, output_splits_cpu, self.mock_npu_event.return_value),
+        ):
+            _, _, _, input_splits, output_splits, _, _, _ = self.dispatcher._dispatch_preprocess(
+                hidden_states, topk_ids
+            )
+
+        # Reusing the pinned staging buffers must not mutate metadata already
+        # returned by an earlier dispatch.
+        input_splits_cpu.fill_(99)
+        output_splits_cpu.fill_(77)
+        np.testing.assert_array_equal(input_splits, [4, 4])
+        np.testing.assert_array_equal(output_splits, [4, 4])
+
+    def test_preprocess_only_enqueues_nonblocking_split_copies(self):
+        topk_ids = torch.randint(0, 4, (8, 2)).long()
+        input_splits_cpu = MagicMock()
+        output_splits_cpu = MagicMock()
+        splits_copy_done = MagicMock()
+
+        with patch.object(
+            self.dispatcher,
+            "_get_split_copy_state",
+            return_value=(input_splits_cpu, output_splits_cpu, splits_copy_done),
+        ):
+            self.dispatcher._preprocess(topk_ids)
+
+        self.assertTrue(input_splits_cpu.copy_.call_args.kwargs["non_blocking"])
+        self.assertTrue(output_splits_cpu.copy_.call_args.kwargs["non_blocking"])
+        splits_copy_done.record.assert_called_once()
+        input_splits_cpu.numpy.assert_not_called()
+        output_splits_cpu.numpy.assert_not_called()
+
+    def test_dispatch_preprocess_zero_received_tokens_uses_zero_output_size(self):
+        hidden_states = torch.randn(8, 16)
+        topk_ids = torch.randint(0, 4, (8, 2)).long()
+        self.mock_gather_from_sequence_parallel_region.return_value = torch.zeros((2, 4), dtype=torch.int64)
+
+        with self._mock_split_copy_state(self.dispatcher):
+            _, _, _, input_splits, output_splits, _, _, _ = self.dispatcher._dispatch_preprocess(
+                hidden_states, topk_ids
+            )
+
+        np.testing.assert_array_equal(input_splits, [4, 4])
+        np.testing.assert_array_equal(output_splits, [0, 0])
+        self.assertEqual(self.mock_repeat_interleave.call_args.kwargs["output_size"], 0)
+
+    def test_dispatch_preprocess_ep1_uses_one_split(self):
+        dispatcher = TokenDispatcherWithAll2AllV(top_k=2, num_experts=1, num_local_experts=1)
+        self.mock_histc.return_value = torch.tensor([4], dtype=torch.int64)
+        self.mock_gather_from_sequence_parallel_region.return_value = torch.tensor([[4]], dtype=torch.int64)
+        hidden_states = torch.randn(8, 16)
+        topk_ids = torch.zeros(8, 2, dtype=torch.long)
+        input_splits_cpu = torch.empty(1, dtype=torch.int64)
+        output_splits_cpu = torch.empty(1, dtype=torch.int64)
+
+        with (
+            patch.object(
+                TokenDispatcherWithAll2AllV,
+                "ep_size",
+                new_callable=PropertyMock,
+                return_value=1,
+            ),
+            patch.object(
+                dispatcher,
+                "_get_split_copy_state",
+                return_value=(input_splits_cpu, output_splits_cpu, self.mock_npu_event.return_value),
+            ),
+        ):
+            _, _, _, input_splits, output_splits, _, _, _ = dispatcher._dispatch_preprocess(hidden_states, topk_ids)
+
+        np.testing.assert_array_equal(input_splits, [4])
+        np.testing.assert_array_equal(output_splits, [4])
+        self.mock_repeat_interleave.assert_not_called()
 
     @pytest.mark.skip("Skip as register_kernels has NPU SocName checking in CANN 8.5.0.")
     def test_token_combine(self):
@@ -1056,85 +1341,3 @@ class TestTokenDispatcherWithAll2AllV(TestBase):
         self.assertIsNotNone(result.group_list)
         self.assertIsNotNone(result.dynamic_scale)
         self.assertEqual(result.group_list_type, 1)
-
-    def test_w4a8_mxfp_dispatch_uses_bf16_alltoall_fallback(self):
-        hidden_states = torch.randn(8, 16, dtype=torch.bfloat16)
-        topk_weights = torch.rand(8, 2)
-        topk_ids = torch.randint(0, 4, (8, 2)).long()
-        token_dispatch_input = build_token_dispatch_input_fixture(
-            hidden_states=hidden_states,
-            topk_weights=topk_weights,
-            topk_ids=topk_ids,
-            quant_type=QuantType.W4A8MXFP,
-            act_quant_type=torch.float8_e4m3fn,
-        )
-        self.dispatcher.expert_ids_per_ep_rank = torch.tensor([0, 1], dtype=torch.int32)
-        self.dispatcher.local_expert_indices = [0, 1]
-
-        alltoall_handle = MagicMock()
-        with (
-            patch(
-                "vllm_ascend.ops.fused_moe.token_dispatcher.async_all_to_all",
-                return_value=(None, torch.randn(16, 16, dtype=torch.bfloat16), alltoall_handle),
-            ) as mock_alltoall,
-            patch("vllm_ascend.ops.fused_moe.token_dispatcher.DeviceOperator.npu_dynamic_quant") as mock_dynamic_quant,
-        ):
-            result = self.dispatcher.token_dispatch(token_dispatch_input=token_dispatch_input)
-
-        mock_dynamic_quant.assert_not_called()
-        self.mock_npu_moe_init_routing_v2.assert_not_called()
-        mock_alltoall.assert_called_once()
-        alltoall_handle.wait.assert_called_once()
-        self.assertIsNone(result.dynamic_scale)
-        self.assertIsInstance(result.combine_metadata, MoEAllToAllCombineMetadata)
-
-    def test_mxfp_routing_uses_prequantized_mode(self):
-        dispatcher = TokenDispatcherWithAll2AllV.__new__(TokenDispatcherWithAll2AllV)
-        dispatcher.num_local_experts = 2
-        dispatcher.lora_context = None
-
-        global_input_tokens = torch.zeros((4, 8), dtype=torch.uint8)
-        dynamic_scale_after_all2all = torch.zeros((4, 2), dtype=torch.uint8)
-        local_expert_indices = torch.arange(4, dtype=torch.int32)
-        routing_error = RuntimeError("MoeInitRoutingV3 dtype mismatch")
-
-        with (
-            patch("torch_npu.npu_moe_init_routing_v2", side_effect=routing_error) as mock_routing,
-            pytest.raises(RuntimeError, match="MoeInitRoutingV3 dtype mismatch"),
-        ):
-            dispatcher._dispatch_postprocess(
-                global_input_tokens,
-                dynamic_scale_after_all2all,
-                local_expert_indices,
-                True,
-                torch.float8_e4m3fn,
-                torch.float8_e8m0fnu,
-            )
-
-        assert mock_routing.call_args.kwargs["quant_mode"] == -1
-
-
-def test_allgather_token_dispatch_uses_per_layer_expert_capacity():
-    dispatcher = TokenDispatcherWithAllGather(top_k=2, num_experts=128, num_local_experts=99)
-    token_dispatch_input = build_token_dispatch_input_fixture(
-        hidden_states=torch.randn(2, 8),
-        topk_weights=torch.tensor([[0.7, 0.3], [0.6, 0.4]]),
-        topk_ids=torch.tensor([[0, 1], [1, 2]], dtype=torch.int32),
-        num_local_experts=6,
-    )
-    init_routing_output = (
-        torch.randn(4, 8),
-        torch.arange(4, dtype=torch.int32),
-        torch.ones(6, dtype=torch.int32),
-        None,
-    )
-
-    with patch(
-        "vllm_ascend.ops.fused_moe.token_dispatcher.DeviceOperator.npu_moe_init_routing",
-        return_value=init_routing_output,
-    ) as mock_init_routing:
-        dispatcher.token_dispatch(token_dispatch_input)
-
-    init_kwargs = mock_init_routing.call_args.kwargs
-    assert init_kwargs["expert_num"] == 6
-    assert init_kwargs["active_expert_range"] == [0, 6]

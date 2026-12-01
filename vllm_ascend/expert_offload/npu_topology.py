@@ -46,7 +46,7 @@ def _legacy_npu_id(physical_id: int) -> int | None:
             break
         id_field = fields.index("Chip Logic ID") if "Chip Logic ID" in fields else fields.index("NPU ID")
         matches = set()
-        for entry in rows[i + 1:]:
+        for entry in rows[i + 1 :]:
             values = entry.split()
             if (
                 len(values) > max(id_field, physical_field)

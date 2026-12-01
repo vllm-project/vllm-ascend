@@ -17,6 +17,7 @@ pytest.importorskip("vllm")
 from vllm.distributed.kv_transfer.kv_connector.factory import (  # noqa: E402
     KVConnectorFactory,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole  # noqa: E402
 
 from examples.disaggregated_prefill_v1 import (  # noqa: E402
     load_balance_proxy_layerwise_server_example as proxy_example,
@@ -64,6 +65,47 @@ from vllm_ascend.distributed.kv_transfer.utils.memfabric_transfer_engine import 
 )
 
 
+@pytest.mark.parametrize("device_id", [0, 1, 3])
+def test_send_thread_uses_worker_device(device_id):
+    state = ProducerSendState(
+        last_layer_idx=0,
+        layer_metadata={},
+        p_session="test-session",
+        main_group_idx=0,
+        indexer_group_idx=0,
+        block_sizes=(),
+        layer_storage_slots={},
+    )
+    thread = MembPullSendingThread(ready_event=threading.Event(), state=state, device_id=device_id)
+    thread._stopped = True
+    module = "vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.send_thread"
+    with patch(f"{module}.torch.npu.set_device") as set_device:
+        thread.start()
+        thread.join(timeout=5)
+
+        assert not thread.is_alive()
+        set_device.assert_called_once_with(device_id)
+        assert thread.ready_event.is_set()
+        assert thread.startup_error is None
+
+
+def test_send_thread_reports_device_binding_failure():
+    thread = MembPullSendingThread(
+        ready_event=threading.Event(),
+        state=ProducerSendState(0, {}, "test-session", 0, 0, (), {}),
+        device_id=3,
+    )
+    thread._stopped = True
+    module = "vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.send_thread"
+    error = RuntimeError("could not bind to NPU")
+    with patch(f"{module}.torch.npu.set_device", side_effect=error) as set_device:
+        thread.run()
+
+        assert thread.startup_error is error
+        assert thread.ready_event.is_set()
+        set_device.assert_called_once_with(3)
+
+
 def test_sfa_remote_d2h_connector_is_registered():
     with (
         patch.object(KVConnectorFactory, "_registry", {}),
@@ -76,6 +118,40 @@ def test_sfa_remote_d2h_connector_is_registered():
         "vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.connector",
         "SfaRemoteD2HConnector",
     )
+
+
+@pytest.mark.parametrize("pp_size", [1, 2])
+def test_prefill_pp_uses_default_store_without_extra_topology_guard(pp_size):
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(pipeline_parallel_size=pp_size),
+        kv_transfer_config=SimpleNamespace(
+            kv_role="kv_producer",
+            is_kv_producer=True,
+            is_kv_consumer=False,
+            kv_connector_extra_config={"transfer_backend": "memfabric"},
+            engine_id="prefill",
+        ),
+    )
+    cache_config = MagicMock()
+    with (
+        patch(
+            "vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.connector.KVConnectorBase_V1.__init__",
+            return_value=None,
+        ),
+        patch("vllm_ascend.ascend_config.init_ascend_config"),
+        patch(
+            "vllm_ascend.ascend_config.get_ascend_config",
+            return_value=SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(enabled=False)),
+        ),
+        patch(
+            "vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.connector.SFAPDRD2HProducerScheduler"
+        ) as scheduler,
+    ):
+        connector = SfaRemoteD2HConnector(config, KVConnectorRole.SCHEDULER, cache_config)
+
+    scheduler.assert_called_once_with(config, cache_config, "prefill")
+    assert connector.connector_scheduler is scheduler.return_value
+    assert connector.is_producer
 
 
 def test_infer_separate_main_and_indexer_groups():
@@ -463,6 +539,7 @@ def test_small_chunks_rotate_across_tp_ranks():
 
 def _make_consumer_worker_for_completion_test():
     worker = SFAPDRD2HConsumerWorker.__new__(SFAPDRD2HConsumerWorker)
+    worker._d2h_pending_release_req_ids = ()
     worker.tp_rank = 0
     worker.tp_size = 2
     worker.request_map = {"req-0": "req-0-internal"}
@@ -637,11 +714,13 @@ def test_send_thread_wires_both_cache_group_block_lists():
     thread.last_layer_idx = 0
     thread._p_save_events = {}
     thread._pending_reads_by_layer = {}
+    thread._pending_read_paths_by_layer = {}
     thread._storage_read_errors = {}
     thread.storage_send_done_events = [threading.Event(), threading.Event()]
     for event in thread.storage_send_done_events:
         event.set()
     thread._mf_meta_sent_paths = set()
+    thread._peer_engine_ids = {}
     thread._send_mf_meta = MagicMock()  # type: ignore[method-assign]
     dealer = MagicMock()
     thread._ensure_dealer = MagicMock(return_value=dealer)  # type: ignore[method-assign]
@@ -708,11 +787,13 @@ def test_send_thread_slices_each_group_at_chunk_boundaries():
     thread.last_layer_idx = 1
     thread._p_save_events = {}
     thread._pending_reads_by_layer = {}
+    thread._pending_read_paths_by_layer = {}
     thread._storage_read_errors = {}
     thread.storage_send_done_events = [threading.Event(), threading.Event()]
     for event in thread.storage_send_done_events:
         event.set()
     thread._mf_meta_sent_paths = {"tcp://127.0.0.1:1234"}
+    thread._peer_engine_ids = {}
     dealer = MagicMock()
     thread._ensure_dealer = MagicMock(return_value=dealer)  # type: ignore[method-assign]
     encoder = MagicMock()
@@ -834,6 +915,7 @@ def test_storage_slot_gate_is_shared_across_reuse_ring_boundary():
     thread.storage_send_done_events[0].set()
     thread._storage_read_errors = {}
     thread._pending_reads_by_layer = {}
+    thread._pending_read_paths_by_layer = {}
 
     thread.mark_layer_pending(5)
     storage_event = thread.get_storage_send_event(0)
@@ -1470,7 +1552,10 @@ def test_consumer_scheduler_binds_copy_sfa_tail_at_alloc():
     )
     scheduler._request_trackers = {}
     scheduler._reqs_need_recv = set()
+    scheduler._dspark_pending_recv = set()
+    scheduler._deferred_finished_req_ids = set()
     scheduler._copy_sfa_bindings = {}
+    scheduler._d2h_pending_releases = {}
     scheduler._copy_sfa_hot_tokens = 8192
     scheduler._copy_sfa_slot_allocator = CopySfaTopkSlotAllocator(4)
     scheduler._metaserver_lock = threading.Lock()
@@ -1498,8 +1583,128 @@ def test_consumer_scheduler_binds_copy_sfa_tail_at_alloc():
     assert req_meta.tail_block_index == 80
     assert req_meta.kv_tokens == 10367
 
-    scheduler.request_finished_all_groups(request, ([1, 2], [3]))
+    from unittest.mock import patch as _patch
+
+    _cfg = SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(enabled=True))
+    with _patch("vllm_ascend.ascend_config.get_ascend_config", return_value=_cfg):
+        finished, _ = scheduler.request_finished_all_groups(request, ([1, 2], [3]))
+    # Delayed D2H keeps the request-owned row reserved until every worker
+    # retires the batches referencing it (finished_sending handshake).
+    assert finished
+    assert scheduler._copy_sfa_slot_allocator.get("req-tail") == 0
+    scheduler.update_connector_output(SimpleNamespace(finished_sending=["req-tail"], finished_recving=[]))
     assert scheduler._copy_sfa_slot_allocator.get("req-tail") is None
+
+
+def test_cancelled_receive_completes_once_and_releases_row_once():
+    # Review regression: a DSpark request cancelled while its KV receive is
+    # still in flight resolves its transport DONE in the same step its
+    # delayed-D2H row becomes releasable. The worker must terminal-ack it
+    # through finished_recving alone (also reporting it in finished_sending
+    # would hit the core scheduler's membership assert on the request that
+    # the finished_recving pass already freed), and the scheduler must
+    # release the resident row exactly once for that acknowledgement.
+    receiver = MagicMock()
+    receiver.get_descriptor.return_value = None
+    receiver.ready_requests.return_value = {"ext-req-cancel"}
+    worker = SFAPDRD2HConsumerWorker.__new__(SFAPDRD2HConsumerWorker)
+    worker.tp_size = 1
+    worker.tp_rank = 0
+    worker._terminal_ext_ids = {"ext-req-cancel"}
+    worker.request_map = {"ext-req-cancel": "req-cancel"}
+    worker._pending_done = set()
+    worker._invalid_block_ids = set()
+    worker._dest_blocks_by_req = {}
+    worker._dspark_context_receiver = receiver
+    worker._dspark_pending_recv = {"req-cancel"}
+    worker._deferred_finished_req_ids = set()
+    worker.offload_manager = MagicMock()
+    worker.offload_manager.d2h_slot_releasable.return_value = True
+    worker.copy_sfa_slots_by_req = {"req-cancel": 0}
+    worker._cleanup_request_state = MagicMock()  # type: ignore[method-assign]
+
+    done_sending, done_recving = worker.get_finished({"req-cancel"})
+
+    # Single terminal acknowledgement: finished_recving only.
+    assert done_recving == {"req-cancel"}
+    assert "req-cancel" not in done_sending
+    # Worker-side cleanup kept: the resident row released exactly once.
+    worker.offload_manager.release_d2h_slots.assert_called_once_with([0])
+    assert worker._d2h_pending_release_req_ids == set()
+    assert "req-cancel" not in worker._dspark_pending_recv
+    cleanup_targets = [call_args.args[0] for call_args in worker._cleanup_request_state.call_args_list]
+    assert {"req-cancel"} in cleanup_targets
+
+    # Scheduler side: reserve the delayed release the way the finish path
+    # does, then feed the worker's actual output through the completion
+    # handler; a duplicate re-delivery must not re-release the row.
+    scheduler = SFAPDRD2HScheduler.__new__(SFAPDRD2HScheduler)
+    scheduler.main_group_idx = 0
+    scheduler.indexer_group_idx = 1
+    scheduler.engine_id = "decode-engine"
+    scheduler.side_channel_host = "decode-host"
+    scheduler.side_channel_port = 1234
+    scheduler.block_size = [128, 128]
+    scheduler.main_block_size = 128
+    scheduler.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+        )
+    )
+    scheduler._request_trackers = {}
+    scheduler._reqs_need_recv = set()
+    scheduler._dspark_pending_recv = set()
+    scheduler._deferred_finished_req_ids = set()
+    scheduler._copy_sfa_bindings = {}
+    scheduler._d2h_pending_releases = {}
+    scheduler._copy_sfa_hot_tokens = 8192
+    scheduler._copy_sfa_slot_allocator = CopySfaTopkSlotAllocator(4)
+    scheduler._metaserver_lock = threading.Lock()
+    scheduler._cancelled_metaserver_requests = set()
+    scheduler._metaserver_futures = {}
+    scheduler._metaserver_retry_timers = {}
+    scheduler._submit_metaserver_request = MagicMock()  # type: ignore[method-assign]
+    params = {"do_remote_prefill": True, "metaserver": "http://metaserver"}
+    request = SimpleNamespace(
+        request_id="req-cancel",
+        kv_transfer_params=params,
+        num_computed_tokens=0,
+        prompt_token_ids=list(range(10367)),
+    )
+    blocks = MagicMock()
+    blocks.get_block_ids.return_value = ([1, 2], [3])
+
+    scheduler.update_state_after_alloc(request, blocks, num_external_tokens=10367)
+    from unittest.mock import patch as _patch
+
+    _cfg = SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(enabled=True))
+    with _patch("vllm_ascend.ascend_config.get_ascend_config", return_value=_cfg):
+        finished, _ = scheduler.request_finished_all_groups(request, ([1, 2], [3]))
+    assert finished
+    reserved_slot = scheduler._copy_sfa_slot_allocator.get("req-cancel")
+    assert reserved_slot is not None
+    assert "req-cancel" in scheduler._d2h_pending_releases
+
+    allocator = scheduler._copy_sfa_slot_allocator
+    release_calls: list[str] = []
+    original_release = allocator.release
+
+    def _count_release(req_id: str) -> None:
+        release_calls.append(req_id)
+        original_release(req_id)
+
+    allocator.release = _count_release  # type: ignore[method-assign]
+
+    output = SimpleNamespace(finished_sending=list(done_sending), finished_recving=list(done_recving))
+    scheduler.update_connector_output(output)
+    assert scheduler._copy_sfa_slot_allocator.get("req-cancel") is None
+    assert release_calls == ["req-cancel"]
+    assert scheduler._d2h_pending_releases == {}
+    # Re-delivering the same acknowledgement stays idempotent.
+    scheduler.update_connector_output(output)
+    assert release_calls == ["req-cancel"]
 
 
 def test_consumer_scheduler_binds_copy_sfa_dense_row_at_alloc():
@@ -1521,6 +1726,7 @@ def test_consumer_scheduler_binds_copy_sfa_dense_row_at_alloc():
     scheduler._request_trackers = {}
     scheduler._reqs_need_recv = set()
     scheduler._copy_sfa_bindings = {}
+    scheduler._d2h_pending_releases = {}
     scheduler._copy_sfa_hot_tokens = 8192
     scheduler._copy_sfa_slot_allocator = CopySfaTopkSlotAllocator(4)
     scheduler._metaserver_lock = threading.Lock()
@@ -1724,3 +1930,47 @@ def test_copy_sfa_dense_d2d_skips_chunk_outside_prompt_blocks():
     assert local == []
     assert peer == []
     assert lengths == []
+
+
+def test_consumer_scheduler_reports_every_pulled_group_as_loaded():
+    scheduler = SFAPDRD2HScheduler.__new__(SFAPDRD2HScheduler)
+    scheduler.main_group_idx = 1
+    scheduler.indexer_group_idx = 0
+    scheduler._dspark_context_groups = (2,)
+    pulling = SimpleNamespace(kv_transfer_params={"do_remote_prefill": True})
+
+    assert scheduler.get_loaded_kv_cache_group_ids(pulling) == (0, 1, 2)
+    # The rendezvous clears the flag once the pull is registered, and a request
+    # without it restores no remote blocks.
+    for params in ({"do_remote_prefill": False}, {}):
+        assert scheduler.get_loaded_kv_cache_group_ids(SimpleNamespace(kv_transfer_params=params)) == ()
+
+
+def test_consumer_scheduler_without_dspark_reports_only_main_and_indexer():
+    scheduler = SFAPDRD2HScheduler.__new__(SFAPDRD2HScheduler)
+    scheduler.main_group_idx = 0
+    scheduler.indexer_group_idx = 0
+    scheduler._dspark_context_groups = ()
+
+    request = SimpleNamespace(kv_transfer_params={"do_remote_prefill": True})
+
+    assert scheduler.get_loaded_kv_cache_group_ids(request) == (0,)
+
+
+def test_producer_scheduler_reports_no_loaded_group():
+    scheduler = SFAPDRD2HProducerScheduler.__new__(SFAPDRD2HProducerScheduler)
+    request = SimpleNamespace(kv_transfer_params={"do_remote_decode": True})
+
+    assert scheduler.get_loaded_kv_cache_group_ids(request) == ()
+
+
+def test_loaded_group_ids_hook_is_version_gated():
+    assert "get_loaded_kv_cache_group_ids" in SfaRemoteD2HConnector.__dict__
+
+
+def test_connector_reports_the_groups_its_scheduler_restores():
+    connector = SfaRemoteD2HConnector.__new__(SfaRemoteD2HConnector)
+    connector.connector_scheduler = MagicMock()
+    connector.connector_scheduler.get_loaded_kv_cache_group_ids.return_value = (0, 1)
+
+    assert connector.get_loaded_kv_cache_group_ids(MagicMock()) == (0, 1)
