@@ -6,6 +6,7 @@ from unittest import mock
 from unittest.mock import MagicMock, patch
 
 import torch
+from vllm import envs as vllm_envs
 from vllm.model_executor.model_loader.utils import process_weights_after_loading
 
 from tests.ut.base import TestBase
@@ -14,6 +15,7 @@ from vllm_ascend.distributed import parallel_state
 from vllm_ascend.ops import linear
 from vllm_ascend.ops.head_parallel import HeadParallelMergedColumnLinear
 from vllm_ascend.ops.linear import (
+    AscendColumnParallelLinear,
     AscendDCPGroupColumnParallelLinear,
     AscendMergedColumnParallelLinear,
     AscendQKVParallelLinear,
@@ -192,6 +194,84 @@ class TestShouldReshapeWoATo3d(unittest.TestCase):
         self.assertFalse(
             self._reshape_decision("model.layers.0.self_attn.o_proj", torch.bfloat16, mx_quant_fusion=True)
         )
+
+    @unittest.skipUnless(hasattr(vllm_envs, "VLLM_RELOAD_MODE"), "requires vLLM direct reload")
+    def test_direct_reload_keeps_grouped_weight_visible_to_captured_graph(self):
+        for tp_size in (1, 2, 8):
+            with self.subTest(tp_size=tp_size):
+                self._check_grouped_direct_reload(tp_size)
+
+    def _check_grouped_direct_reload(self, tp_size):
+        from vllm.model_executor.model_loader.reload.direct import begin_direct_reload, finish_direct_reload
+
+        from vllm_ascend.device.hardware_profile import WeightLayoutPolicy
+
+        # V4/V4.1 use eight output groups, so TP8 leaves one group on each rank.
+        # Use small matrices with distinct values across ranks and checkpoints.
+        groups, o_lora_rank, input_size = 8, 4, 6
+        local_groups = groups // tp_size
+        output_size = groups * o_lora_rank
+        checkpoint_a = torch.arange(1, output_size * input_size + 1, dtype=torch.bfloat16)
+        checkpoint_a = checkpoint_a.reshape(output_size, input_size)
+        checkpoint_b = -checkpoint_a
+        config = SimpleNamespace(
+            hf_text_config=SimpleNamespace(o_groups=groups, o_lora_rank=o_lora_rank),
+            word_embeddings_untied_by_checkpoint=False,
+            quantization=None,
+        )
+        profile = SimpleNamespace(supports=lambda _: True, weight_layout_policy=WeightLayoutPolicy.CONFIGURABLE)
+        device = torch.device("cpu")
+
+        def cold_load(checkpoint):
+            layer = AscendColumnParallelLinear(
+                input_size=input_size,
+                output_size=output_size,
+                bias=False,
+                params_dtype=torch.bfloat16,
+                prefix="model.layers.0.self_attn.wo_a",
+            )
+            layer.weight.weight_loader(layer.weight, checkpoint)
+            process_weights_after_loading(layer, config, device)
+            return layer
+
+        with (
+            patch.object(vllm_envs, "VLLM_RELOAD_MODE", "direct"),
+            patch.object(linear.UnquantizedLinearMethod, "process_weights_after_loading"),
+            patch.object(linear, "get_current_vllm_config", return_value=SimpleNamespace(model_config=config)),
+            patch.object(linear, "get_current_hardware_profile", return_value=profile),
+            patch("vllm_ascend.utils.get_ascend_config", return_value=SimpleNamespace(weight_nz_mode=0)),
+            patch("vllm_ascend.utils.get_current_hardware_profile", return_value=profile),
+            patch("vllm.model_executor.parameter.get_tensor_model_parallel_world_size", return_value=tp_size),
+        ):
+            for rank in range(tp_size):
+                with (
+                    self.subTest(rank=rank),
+                    patch.object(linear, "get_parallel_op", return_value=(None, rank, tp_size)),
+                    patch("vllm.model_executor.parameter.get_tensor_model_parallel_rank", return_value=rank),
+                ):
+                    layer = cold_load(checkpoint_a)
+                    parameter = layer.weight
+                    # Retain the original storage as a captured graph would.
+                    captured = parameter.detach()
+                    expected_shape = (local_groups, input_size, o_lora_rank)
+                    self.assertEqual(tuple(captured.shape), expected_shape)
+                    for checkpoint in (checkpoint_b, checkpoint_a, checkpoint_b):
+                        begin_direct_reload(layer)
+                        self.assertEqual(tuple(layer.weight.shape), (local_groups * o_lora_rank, input_size))
+                        layer.weight.weight_loader(layer.weight, checkpoint)
+                        finish_direct_reload(layer, config, device)
+
+                        expected = torch.stack(
+                            [
+                                checkpoint[group * o_lora_rank : (group + 1) * o_lora_rank].T
+                                for group in range(rank * local_groups, (rank + 1) * local_groups)
+                            ]
+                        )
+                        self.assertIs(layer.weight, parameter)
+                        self.assertEqual(layer.weight.data_ptr(), captured.data_ptr())
+                        self.assertEqual(tuple(layer.weight.shape), expected_shape)
+                        self.assertEqual(layer.weight.stride(), captured.stride())
+                        torch.testing.assert_close(captured, expected, rtol=0, atol=0)
 
     def test_nz_conversion_receives_final_grouped_layout(self):
         """Both checkpoint and dummy weights reach NZ conversion after reshape."""

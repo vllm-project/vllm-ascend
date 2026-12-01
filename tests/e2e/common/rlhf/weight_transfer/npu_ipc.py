@@ -29,7 +29,7 @@ from tests.e2e.common.rlhf.weight_transfer.case import WeightUpdateModelCase
 from tests.e2e.common.rlhf.weight_transfer.reference_check import (
     UPDATE_ROUNDS,
     assert_weight_update_matches_reference,
-    generation_signature,
+    server_signature,
     weight_transfer_servers,
 )
 from tests.e2e.common.rlhf.weight_transfer.weight_source import (
@@ -124,8 +124,6 @@ def run_npu_ipc_weight_transfer_transaction(
         gpu_memory_utilization=GPU_MEMORY_UTILIZATION,
         env_dict=env_dict,
     ) as (server, reference, dummy_signature):
-        client = server.get_client()
-
         from vllm.distributed.weight_transfer.clients import HTTPVLLMWeightSyncClient
         from vllm.distributed.weight_transfer.factory import WeightTransferTrainerFactory
 
@@ -187,9 +185,7 @@ def run_npu_ipc_weight_transfer_transaction(
                 # That wake leaves nothing asleep, so the engine resumes scheduling on
                 # its own and no explicit `/resume` is needed.
                 post_control(server, "wake_up", params={"tags": ["kv_cache"]})
-                signatures.append(
-                    generation_signature(client, case.model, prompts=case.prompts, image_prompt=case.image_prompt)
-                )
+                signatures.append(server_signature(server, case, INFERENCE_WORLD_SIZE))
             if not peer.join(timeout=CONTROL_TIMEOUT):
                 raise TimeoutError("IPC trainer peer did not exit after the two updates")
         finally:

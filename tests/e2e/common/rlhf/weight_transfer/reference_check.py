@@ -8,6 +8,7 @@ import hashlib
 import json
 from collections.abc import Callable
 from contextlib import contextmanager
+from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -124,10 +125,30 @@ def reference_serve_args(
     ]
 
 
+@dataclass
+class ServerSignature:
+    generation: list
+    weights: list | None = None
+
+    def same_generation(self, other):
+        return self.generation == other.generation
+
+    def matches(self, other):
+        return self.same_generation(other) and self.weights == other.weights
+
+
+def server_signature(server, case: WeightUpdateModelCase, tp_size: int):
+    if case.observe_reload:
+        return case.observe_reload(server, case, tp_size)
+    return ServerSignature(
+        generation_signature(server.get_client(), case.model, prompts=case.prompts, image_prompt=case.image_prompt)
+    )
+
+
 # Reuse a startup reference only for the same model, memory, TP, logical device
 # and effective child-server environment. Transport and packing do not affect it.
 _REFERENCE_SIGNATURES: dict[
-    tuple[str, int, float, int, int, tuple[tuple[str, str], ...]], list[tuple[str, tuple[float, ...]]]
+    tuple[str, int, float, int, int, tuple[tuple[str, str], ...]], ServerSignature
 ] = {}
 
 
@@ -142,7 +163,7 @@ def reference_signature(
     env_dict: dict[str, str] | None = None,
     payload_seed: int = FIXED_WEIGHT_SEED,
     server_host: str = "127.0.0.1",
-) -> list[tuple[str, tuple[float, ...]]]:
+) -> ServerSignature:
     """Signature of a server that loaded the payload at normal startup.
 
     This is the correctness oracle and it never runs the live-update path, so a
@@ -180,9 +201,7 @@ def reference_signature(
             env_dict=env_dict,
         ) as server,
     ):
-        signature = generation_signature(
-            server.get_client(), case.model, prompts=case.prompts, image_prompt=case.image_prompt
-        )
+        signature = server_signature(server, case, tensor_parallel_size)
 
     _REFERENCE_SIGNATURES[cache_key] = signature
     return signature
@@ -300,9 +319,7 @@ def weight_transfer_servers(
         server_port=port,
         env_dict=env_dict,
     ) as server:
-        dummy_signature = generation_signature(
-            server.get_client(), case.model, prompts=case.prompts, image_prompt=case.image_prompt
-        )
+        dummy_signature = server_signature(server, case, tensor_parallel_size)
         yield server, reference, dummy_signature
 
 
@@ -316,7 +333,7 @@ def assert_weight_update_matches_reference(
     layerwise reload and graph-captured storage preserve the same behavior.
     Comparing updates only to each other could hide consistently wrong loads.
     """
-    assert dummy_signature != reference_signature, (
+    assert not dummy_signature.same_generation(reference_signature), (
         f"{case.id}: a dummy-loaded model already matches a normally loaded one; "
         "the reference cannot observe the payload"
     )
@@ -325,7 +342,7 @@ def assert_weight_update_matches_reference(
     )
     for update_round, signature in enumerate(updated_signatures, start=1):
         phase = "first live weight update" if update_round == 1 else "repeated live reload"
-        assert signature == reference_signature, (
+        assert signature.matches(reference_signature), (
             f"{case.id}: {phase} (round {update_round}) does not match normal startup loading of the same weights"
         )
 

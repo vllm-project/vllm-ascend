@@ -184,8 +184,8 @@ def test_reference_signature_starts_one_server_per_measurement_conditions(refere
             device_index=0,
         )
 
-    assert first == second == signature
-    assert third == signature
+    assert first == second == utils.ServerSignature(signature, None)
+    assert third == first
     assert len(_FakeServer.instances) == 2
     assert mock_generate.call_count == 2
     # One gate per startup, not per call: a cache hit must not stop the world.
