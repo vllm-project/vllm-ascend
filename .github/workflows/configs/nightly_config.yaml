@@ -11,6 +11,10 @@
 a2:
   single_node:
     test_config:
+      # pytest-driven tests
+      - name: deepseek-v4-lora-a2
+        os: linux-aarch64-a2b3-1
+        tests: tests/e2e/nightly/single_node/ops/singlecard_lora/
       # YAML-driven tests
       - name: qwen3-vl-32b-instruct-w8a8
         os: linux-aarch64-a2b3-4
@@ -130,6 +134,9 @@ a3:
 a3-560t:
   single_node:
     test_config:
+      - name: deepseek-v4-lora-a3
+        os: linux-aarch64-a3-800i-2
+        tests: tests/e2e/nightly/single_node/ops/singlecard_lora/
       - name: singlecard-ops-a3
         os: linux-aarch64-a3-800i-8
         tests: tests/e2e/nightly/single_node/ops/singlecard_ops/

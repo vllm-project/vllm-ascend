@@ -20,7 +20,8 @@ _current_file = None
 
 @pytest.fixture(autouse=True)
 def restore_singlecard_default_device(request):
-    if not request.node.path.is_relative_to(Path(__file__).with_name("singlecard_ops")):
+    suite = request.node.path.relative_to(Path(__file__).parent).parts[0]
+    if suite not in {"singlecard_ops", "singlecard_lora"}:
         yield
         return
 
