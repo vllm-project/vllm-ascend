@@ -356,22 +356,29 @@ def test_swa_is_final_chunk_only_and_pcp_replicated(worker, trimmed):
     assert worker.engine.batch_transfer_sync_write.call_args.args[1:] == ([1064], [10352], [32])
 
 
-def test_tp_head_slices_and_replicas(worker):
-    assert worker._get_transfer_partition("model.layers.0.attn", remote_metadata(tp_size=2, heads=1), (0, 0, 1)) == (
-        1,
-        0,
-        1,
-    )
+def test_tp_head_slices_and_replicas(worker, monkeypatch):
+    compute = Mock(wraps=worker._compute_transfer_partition)
+    monkeypatch.setattr(worker, "_compute_transfer_partition", compute)
+    remote = remote_metadata(tp_size=2, heads=1)
+    for _ in range(2):
+        assert worker._get_transfer_partition("model.layers.0.attn", remote, (0, 0, 1)) == (1, 0, 1)
+    assert compute.call_count == 1
+    assert worker._get_transfer_partition("model.layers.0.attn", remote, (0, 0, 0)) == (0, 0, 1)
+    assert compute.call_count == 2
     worker.tp_size = 4
     worker.transfer_metadata.block_shapes[0][0] = (1, 4, 2)
     worker.tp_rank = 2
-    assert worker._get_transfer_partition("model.layers.0.attn", remote_metadata(tp_size=2, heads=1), (0, 0, 1)) is None
+    remote = remote_metadata(tp_size=2, heads=1)
+    for _ in range(2):
+        assert worker._get_transfer_partition("model.layers.0.attn", remote, (0, 0, 1)) is None
+    assert compute.call_count == 3
     worker.tp_rank = 3
     assert worker._get_transfer_partition("model.layers.0.attn", remote_metadata(tp_size=2, heads=1), (0, 0, 1)) == (
         0,
         0,
         1,
     )
+    assert compute.call_count == 4
 
 
 def test_mamba_flattens_pcp_tp(worker):
@@ -1582,6 +1589,36 @@ def test_push_byte_ranges_preserve_padding(worker, local_stride, remote_stride, 
     assert dst == [10000 + int(request.remote_block_ids[i]) * remote_stride for i in indices]
     assert lengths == expected
 
+    cached = request.byte_range_cache[(local_stride, remote_stride, length)]
+    assert all(not array.flags.writeable for array in cached)
+    # Other layers reuse relative offsets while supplying their own base addresses.
+    worker.transfer_metadata.kv_caches_base_addr[0][0] += 100000
+    pp.metadata_by_pcp_rank[0].metadata_by_tp_rank[0].kv_caches_base_addr[0][0] += 200000
+    assert worker._execute_layer_transfer(batch) is None
+    assert worker.engine.batch_transfer_sync_write.call_args.args[1:] == (
+        [address + 100000 for address in src],
+        [address + 200000 for address in dst],
+        expected,
+    )
+    assert request.get_byte_ranges(local_stride, remote_stride, length) is cached
+    # A different component layout must not reuse this entry.
+    other = request.get_byte_ranges(local_stride + 16, remote_stride + 32, length)
+    np.testing.assert_array_equal(other[0], request.local_block_ids * (local_stride + 16))
+    np.testing.assert_array_equal(other[1], request.remote_block_ids * (remote_stride + 32))
+    np.testing.assert_array_equal(other[2], [length] * 4)
+    shorter = request.get_byte_ranges(local_stride + 16, remote_stride + 32, length // 2)
+    np.testing.assert_array_equal(shorter[2], [length // 2] * 4)
+    assert len(request.byte_range_cache) == 3
+
+    # Senders sharing a fresh mapping publish one immutable entry.
+    fresh = push_worker.LayerTransferRequest("next", request.local_block_ids, request.remote_block_ids, 0, 16)
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        results = list(executor.map(lambda _: fresh.get_byte_ranges(local_stride, remote_stride, length), range(8)))
+    assert all(result is results[0] for result in results)
+    assert len(fresh.byte_range_cache) == 1
+    for actual, expected_array in zip(results[0], cached):
+        np.testing.assert_array_equal(actual, expected_array)
+
 
 @pytest.mark.parametrize("worker", ["multi_cache"], indirect=True)
 def test_push_block_mapping_tracks_layer_progress_and_metadata(worker, monkeypatch):
@@ -1606,27 +1643,56 @@ def test_push_block_mapping_tracks_layer_progress_and_metadata(worker, monkeypat
     other_event = Event()
     state.available_layers[names[2]] = (8, other_event)
     last, last_event = worker._build_layer_transfer_request("d-request", state, dest, names[2])
-    assert first is not last
-    np.testing.assert_array_equal(first.local_block_ids, last.local_block_ids)
-    np.testing.assert_array_equal(first.remote_block_ids, last.remote_block_ids)
+    assert first is last
     assert last_event is other_event
     other_group = worker._build_layer_transfer_request("d-request", state, dest, names[1])[0]
     assert other_group.local_block_ids.tolist() == [3, 4]
     assert other_group.remote_block_ids.tolist() == [20, 21]
+    assert len(dest.block_mapping_cache) == 2
+    # Another destination must not reuse this peer's block IDs.
+    other_dest = push_worker.RemoteReqInfo(
+        dict(dest.transfer_params, block_ids=((30, 31), (40, 41))), dest.metadata_future
+    )
+    other_request = worker._build_layer_transfer_request("d-request", state, other_dest, names[0])[0]
+    assert other_request.remote_block_ids.tolist() == [40, 41]
+    assert other_request is not first
     # Token progress belongs to each layer even when its block IDs are equal.
     dest.sent_tokens[names[2]] = 1
     partial = worker._build_layer_transfer_request("d-request", state, dest, names[2])[0]
     assert partial is not first
     assert (first.start_token, partial.start_token) == (0, 1)
     assert partial.local_block_ids.tolist() == first.local_block_ids.tolist()
+    assert len(dest.block_mapping_cache) == 2
+    assert worker._build_layer_transfer_request("d-request", state, dest, names[2])[0] is partial
+    # An older range can be rebuilt; neither replacement changes old snapshots.
+    rebuilt = worker._build_layer_transfer_request("d-request", state, dest, names[0])[0]
+    assert rebuilt is not first and rebuilt is not partial
+    assert (rebuilt.start_token, rebuilt.end_token) == (0, 8)
+    assert len(dest.block_mapping_cache) == 2
     dest.sent_tokens.clear()
     changed = replace(meta.push_send_requests["p-request"], local_block_ids=((5, 6), (3, 4)))
     meta.push_send_requests["p-request"] = changed
     worker.start_load_kv(meta)
+    assert not dest.block_mapping_cache
     next_step = worker._build_layer_transfer_request("d-request", state, dest, names[0])[0]
     assert next_step is not first
     assert first.local_block_ids.tolist() == [1, 2]
     assert next_step.local_block_ids.tolist() == [5, 6]
+    # Same group/spec does not imply the same physical block expansion.
+    pp = remote.metadata_by_pp_rank[0]
+    worker.transfer_metadata.block_size_scales[2] = pp.block_size_scales[2] = [2]
+    scaled = worker._build_layer_transfer_request("d-request", state, dest, names[2])[0]
+    assert scaled.local_block_ids.tolist() == [10, 11, 12, 13]
+    assert scaled.remote_block_ids.tolist() == [20, 21, 22, 23]
+    worker.transfer_metadata.block_size_scales[2] = pp.block_size_scales[2] = [1]
+    # Effective D sharding is per layer, even within the same destination.
+    dest.metadata_future = Future()
+    dest.metadata_future.set_result(replace(remote, dcp_size=2))
+    pp.dcp_sharded[2] = False
+    sharded = worker._build_layer_transfer_request("d-request", state, dest, names[0])[0]
+    unsharded = worker._build_layer_transfer_request("d-request", state, dest, names[2])[0]
+    assert sharded.local_block_ids.tolist() == [5]
+    assert unsharded is next_step
 
 
 @pytest.mark.parametrize(
@@ -1709,6 +1775,7 @@ def test_swa_suffix_alignment_matches_full_tables(
         assert request.remote_block_ids.tolist() == expected_remote
         assert (request.start_token, request.end_token) == (computed, remote_end)
         assert not request.local_block_ids.flags.writeable
+        assert worker._build_layer_transfer_request("d-request", state, destination, layer)[0] is request
 
     # Layers sharing a group still use their own SWA window.
     state.available_layers[shorter_layer] = (prompt, event)

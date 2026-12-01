@@ -177,6 +177,36 @@ class LayerTransferRequest:
     remote_block_ids: np.ndarray
     start_token: int
     end_token: int
+    byte_range_cache: dict[tuple[int, int, int], tuple[np.ndarray, np.ndarray, np.ndarray]] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
+
+    def get_byte_ranges(
+        self, local_stride: int, remote_stride: int, length: int
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Reuse relative byte offsets and lengths across layers with matching strides."""
+        key = (local_stride, remote_stride, length)
+        cached = self.byte_range_cache.get(key)
+        if cached is not None:
+            return cached
+        local_ids, remote_ids = self.local_block_ids, self.remote_block_ids
+        counts = None
+        # Coalesce only full, unpadded blocks contiguous on both peers.
+        if local_ids.size > 1 and local_stride == remote_stride == length:
+            breaks = np.flatnonzero((np.diff(local_ids) != 1) | (np.diff(remote_ids) != 1)) + 1
+            starts = np.concatenate(([0], breaks))
+            counts = np.diff(np.concatenate((starts, [local_ids.size])))
+            local_ids, remote_ids = local_ids[starts], remote_ids[starts]
+        ranges = (
+            local_ids * np.uint64(local_stride),
+            remote_ids * np.uint64(remote_stride),
+            np.full(local_ids.size, length, dtype=np.uint64) if counts is None else counts.astype(np.uint64) * length,
+        )
+        for array in ranges:
+            array.flags.writeable = False
+        # Concurrent senders may compute the same entry; publish only complete,
+        # read-only arrays and reuse the first result without locking computation.
+        return self.byte_range_cache.setdefault(key, ranges)
 
 
 @dataclass(frozen=True)
@@ -198,6 +228,9 @@ class RemoteReqInfo:
     sent_tokens: dict[str, int] = field(default_factory=dict)
     pending_layers: set[str] = field(default_factory=set)
     completion: Future | None = None
+    # Latest mapping per (local spec, remote group, P/D scales, effective D DCP size).
+    # Local spec indices are unique across groups; this destination fixes the peer/rank.
+    block_mapping_cache: dict[tuple[int, int, int, int, int], LayerTransferRequest] = field(default_factory=dict)
 
 
 @dataclass
@@ -238,6 +271,9 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                 name: stage_indices[layout.cache_layer_indices[name]] for name in layout.reused_cache_names
             }
         self._remote_metadata: SizedDict = SizedDict(max_size=128)
+        self._transfer_partition_cache: SizedDict[
+            tuple[str, WorkerRank, str], tuple[MooncakeTransferMetadataGroups, tuple[int, int, int] | None]
+        ] = SizedDict()
         self._sender_executor: ThreadPoolExecutor | None = None
         self._zmq_context: Context | None = None
 
@@ -247,6 +283,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
 
     def register_kv_caches(self, kv_caches: dict[str, "torch.Tensor | list[torch.Tensor]"]) -> None:
         super().register_kv_caches(kv_caches)
+        self._transfer_partition_cache.clear()
         if self.kv_transfer_config.is_kv_producer:
             self._device = torch.npu.current_device()
             self._layer_indices = {name: i for i, name in enumerate(self.transfer_metadata.layer_names)}
@@ -298,6 +335,8 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             for local_request_id, request in metadata.push_send_requests.items():
                 state = self._reqs_send_state.setdefault(request.request_id, SendReqInfo(local_request_id))
                 state.metadata = request
+                for destination in state.destinations.values():
+                    destination.block_mapping_cache.clear()
                 if not state.destinations:
                     self._prepare_destinations(state, request)
                 # External hits and offloaded prefixes become ready during forward.
@@ -461,7 +500,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             return 1, 1
         spec = self.kv_cache_specs[self.layer_name_to_spec_index[layer_name]]
         pp = remote.metadata_by_pp_rank[rank[0]]
-        index = pp.layer_names.index(layer_name)
+        index = pp.layer_name_to_index[layer_name]
         local_size = self.dcp_size if spec.dcp_sharded else 1
         remote_size = remote.dcp_size if pp.dcp_sharded[index] else 1
         if is_circular_kv_cache_spec(spec):
@@ -477,12 +516,26 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
     def _get_transfer_partition(
         self, layer_name: str, remote: MooncakeTransferMetadataGroups, rank: WorkerRank
     ) -> tuple[int, int, int] | None:
+        """Reuse partitions across requests while both peers' layouts stay fixed."""
+        key = (remote.engine_id, rank, layer_name)
+        cached = self._transfer_partition_cache.get(key)
+        if cached is not None and cached[0] is remote:
+            return cached[1]
+        partition = self._compute_transfer_partition(layer_name, remote, rank)
+        # Keep the snapshot with the result, including cached non-owner results.
+        # In-flight batches may still reference an older remote snapshot.
+        self._transfer_partition_cache[key] = (remote, partition)
+        return partition
+
+    def _compute_transfer_partition(
+        self, layer_name: str, remote: MooncakeTransferMetadataGroups, rank: WorkerRank
+    ) -> tuple[int, int, int] | None:
         """Return source/destination head offsets and count, or None for a non-owner."""
         local_index = self._layer_indices[layer_name]
         pp = remote.metadata_by_pp_rank[rank[0]]
-        if layer_name not in pp.layer_names:
+        remote_index = pp.layer_name_to_index.get(layer_name)
+        if remote_index is None:
             return None
-        remote_index = pp.layer_names.index(layer_name)
         worker = pp.metadata_by_pcp_rank[rank[1]].metadata_by_tp_rank[rank[2]]
         if remote_index not in worker.layer_indices:
             return None
@@ -619,8 +672,9 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         remote = destination.metadata_future.result()
         pp = remote.metadata_by_pp_rank[params["consumer_rank"][0]]
         local_index = self._layer_indices[layer_name]
-        remote_index = pp.layer_names.index(layer_name)
-        spec = self.kv_cache_specs[self.layer_name_to_spec_index[layer_name]]
+        remote_index = pp.layer_name_to_index[layer_name]
+        spec_index = self.layer_name_to_spec_index[layer_name]
+        spec = self.kv_cache_specs[spec_index]
         final = available >= meta.num_prompt_tokens
         final_only = (
             isinstance(spec, MambaSpec)
@@ -629,8 +683,11 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         )
         if final_only and not final:
             return None
-        local_blocks = meta.local_block_ids[self.transfer_metadata.group_indices[local_index]]
-        remote_blocks = params["block_ids"][pp.group_indices[remote_index]]
+        local_group = self.transfer_metadata.group_indices[local_index]
+        remote_group = pp.group_indices[remote_index]
+        local_blocks = meta.local_block_ids[local_group]
+        remote_blocks = params["block_ids"][remote_group]
+        cache_key = None
         local_ids: list[int] | np.ndarray
         remote_ids: list[int] | np.ndarray
         if isinstance(spec, MambaSpec):
@@ -656,6 +713,10 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             remote_scale = pp.block_size_scales[remote_index][0]
             if local_scale != remote_scale:
                 raise ValueError("Push requires equal P/D kernel block sizes")
+            cache_key = (spec_index, remote_group, local_scale, remote_scale, 1)
+            cached = destination.block_mapping_cache.get(cache_key)
+            if cached is not None and cached.start_token == start and cached.end_token == end:
+                return cached, event
             # Align suffixes, skipping D's null prefix and locally computed pages.
             local_origin = max(0, cdiv(meta.num_prompt_tokens, page_size) - len(local_blocks))
             remote_end = params["num_computed_tokens"] + params["num_external_tokens"]
@@ -695,6 +756,12 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                 end = end // block_size * block_size
             if end <= start:
                 return None
+            # Spec fixes P's sharding and window; D's effective sharding can
+            # differ between layers. Page/kernel alignment was checked above.
+            cache_key = (spec_index, remote_group, local_scale, remote_scale, remote_dcp_size)
+            cached = destination.block_mapping_cache.get(cache_key)
+            if cached is not None and cached.start_token == start and cached.end_token == end:
+                return cached, event
             first, last = start // block_size, (end + block_size - 1) // block_size
             local_dcp = (local_dcp_size, local_dcp_rank, local_interleave // block_size)
             remote_dcp = (remote_dcp_size, remote_dcp_rank, remote_interleave // block_size)
@@ -714,6 +781,9 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         remote_ids = np.asarray(remote_ids, dtype=np.uint64)
         local_ids.flags.writeable = remote_ids.flags.writeable = False
         request = LayerTransferRequest(request_id, local_ids, remote_ids, start, end)
+        if cache_key is not None:
+            # Replace, never mutate: in-flight batches retain the old snapshot.
+            destination.block_mapping_cache[cache_key] = request
         return request, event
 
     def _build_attention_transfer_arrays(
@@ -774,7 +844,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             local_index = self._layer_indices[batch.layer_name]
             remote = batch.remote_metadata
             pp = remote.metadata_by_pp_rank[batch.remote_rank[0]]
-            remote_index = pp.layer_names.index(batch.layer_name)
+            remote_index = pp.layer_name_to_index[batch.layer_name]
             worker = pp.metadata_by_pcp_rank[batch.remote_rank[1]].metadata_by_tp_rank[batch.remote_rank[2]]
             spec = self.kv_cache_specs[self.layer_name_to_spec_index[batch.layer_name]]
             if isinstance(spec, MambaSpec):
@@ -827,21 +897,12 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                     length = local_len * heads
                     for req in batch.requests:
                         if req.local_block_ids.size:
-                            local_ids, remote_ids = req.local_block_ids, req.remote_block_ids
-                            counts = None
-                            # Coalesce only full, unpadded blocks contiguous on both peers.
-                            if local_ids.size > 1 and local_stride == remote_stride == length:
-                                breaks = np.flatnonzero((np.diff(local_ids) != 1) | (np.diff(remote_ids) != 1)) + 1
-                                starts = np.concatenate(([0], breaks))
-                                counts = np.diff(np.concatenate((starts, [local_ids.size])))
-                                local_ids, remote_ids = local_ids[starts], remote_ids[starts]
-                            src_parts.append(local_ids * np.uint64(local_stride) + np.uint64(src_base))
-                            dst_parts.append(remote_ids * np.uint64(remote_stride) + np.uint64(dst_base))
-                            length_parts.append(
-                                np.full(local_ids.size, length, dtype=np.uint64)
-                                if counts is None
-                                else counts.astype(np.uint64) * length
+                            local_offsets, remote_offsets, lengths = req.get_byte_ranges(
+                                local_stride, remote_stride, length
                             )
+                            src_parts.append(local_offsets + np.uint64(src_base))
+                            dst_parts.append(remote_offsets + np.uint64(dst_base))
+                            length_parts.append(lengths)
                 src, dst, lengths = (
                     parts[0] if len(parts) == 1 else np.concatenate(parts) if parts else np.empty(0, dtype=np.uint64)
                     for parts in (src_parts, dst_parts, length_parts)
