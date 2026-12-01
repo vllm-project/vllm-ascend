@@ -199,12 +199,8 @@ class BaseDeviceAdaptor:
 
     @staticmethod
     def host_register_flags() -> int:
-        """ACL host registration flags for the standard runtime ABI."""
-        # MAPPED exposes the host allocation to NPU kernels. PINNED is a
-        # redundant hint here because aclrtMallocHost already returns locked
-        # memory, and some runtimes reject the combination with rc=107000
-        # (ACL_ERROR_RT_PARAM_INVALID). Keep this aligned with A5 so private
-        # host allocations and shared mappings register with the same flags.
+        """ACL host registration flags for all Ascend device families."""
+        # PINNED is unnecessary for UVA and can fail on newer HDK versions.
         return ACL_HOST_REG_MAPPED
 
     @staticmethod
@@ -1213,12 +1209,6 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     def _load_cann_quant_lightning_indexer_ops():
         ops = import_module("cann_ops_transformer.ops")
         return ops.quant_lightning_indexer_metadata, ops.quant_lightning_indexer
-
-    @staticmethod
-    def host_register_flags() -> int:
-        # A5 runtime rejects the redundant PINNED hint with error 107000.
-        # MAPPED works for both malloc-host allocations and shared mappings.
-        return ACL_HOST_REG_MAPPED
 
     @staticmethod
     def get_dsv41_packed_cache_ops() -> type["MixedQuantPackedCacheOps"]:
