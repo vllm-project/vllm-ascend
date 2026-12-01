@@ -14,6 +14,25 @@ from vllm_ascend.models.hy_v4_flash import c8_attention as c8_attention
 from vllm_ascend.models.hy_v4_flash import config as hy4_config
 
 
+@pytest.mark.parametrize("full_graph", [False, True])
+def test_fallback_cache_write_preserves_reserved_row_for_padding(full_graph):
+    cache = torch.tensor([[10.0, 11.0], [12.0, 13.0], [14.0, 15.0]])
+    layer = SimpleNamespace(
+        fuse_c8_write=False,
+        cache_width=2,
+        indexer=None,
+        _pack_kv=lambda kv, rope: torch.cat((kv, rope), dim=-1),
+    )
+    meta = SimpleNamespace(slot_mapping=torch.tensor([-1, 2, -1]))
+    values = torch.arange(3, dtype=cache.dtype).reshape(-1, 1)
+
+    attention.AscendHYV4FlashAttention._write_cache_rows(
+        layer, cache, meta, None, values, values + 1, None, 3, full_graph=full_graph
+    )
+
+    torch.testing.assert_close(cache, torch.tensor([[10.0, 11.0], [12.0, 13.0], [1.0, 2.0]]))
+
+
 @pytest.mark.parametrize("other_layer_first", [False, True])
 def test_prefill_attention_uses_current_layer_metadata(monkeypatch, other_layer_first):
     layer_name = "layers.8.attn"

@@ -83,6 +83,7 @@ class AscendInputBatch(InputBatch):
     attn_state: AscendAttentionState | None = None
     is_dummy: bool = False
     hy4_prefill: "HY4PrefillInputs | None" = field(default=None, repr=False, compare=False)
+    hy4_text_vocab_embeddings: bool = field(default=False, repr=False, compare=False)
 
     @classmethod
     def make_dummy(

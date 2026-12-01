@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """HY4 Flash model state."""
 
+from typing import TYPE_CHECKING
+
 import torch
 from vllm.config import CUDAGraphMode
 from vllm.logger import logger as graph_logger
@@ -19,6 +21,9 @@ from vllm_ascend.worker.v2.model_states.default import AscendModelState
 from .attention_ops import uses_decode_fusions
 from .config import uses_eager_prefill_fusions, uses_prefill_ops
 from .prefill_rope import Hy4PrefillRopeState
+
+if TYPE_CHECKING:
+    from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 
 
 @triton.jit
@@ -269,8 +274,8 @@ class FlashModelState(AscendModelState):
                 for embedding in self._engram_embeddings
             )
 
-    def _prepare_prefill_inputs(self, input_batch, req_states):
-        prefill = getattr(input_batch, "hy4_prefill", None)
+    def _prepare_prefill_inputs(self, input_batch: "AscendInputBatch", req_states):
+        prefill = input_batch.hy4_prefill
         rope_positions = prefill.rope_positions if prefill is not None else None
         if rope_positions is None:
             inputs = super().prepare_inputs(input_batch, req_states)
@@ -281,7 +286,7 @@ class FlashModelState(AscendModelState):
         if indices is not None and not self.supports_mm_inputs:
             inputs["inputs_embeds"] = self._prefill_vocab_embedding.embed_hy4_local_indices(indices)
             input_batch.hy4_text_vocab_embeddings = True
-        if getattr(input_batch, "hy4_text_vocab_embeddings", False):
+        if input_batch.hy4_text_vocab_embeddings:
             inputs["first_ihc_vocab"] = True
         worker = self.prompt_logprobs_worker
         if (
@@ -323,7 +328,9 @@ class FlashModelState(AscendModelState):
         embedding = self._prefill_vocab_embedding
         return None if embedding is None else embedding.hy4_prefill_vocab_parameters()
 
-    def prepare_inputs_embeds(self, scheduled_encoder_inputs, input_batch, req_states) -> torch.Tensor:
+    def prepare_inputs_embeds(
+        self, scheduled_encoder_inputs, input_batch: "AscendInputBatch", req_states
+    ) -> torch.Tensor:
         if self._decode_optimizations:
             result = try_prepare_target_embeddings(self, scheduled_encoder_inputs, input_batch, req_states)
             if result is not None:
@@ -344,7 +351,7 @@ class FlashModelState(AscendModelState):
         input_ids = input_batch.input_ids[:num_tokens]
         self.execute_mm_encoder(scheduled_encoder_inputs)
         mm_embeds, is_mm_embed = self.gather_mm_embeddings(input_batch)
-        prefill = getattr(input_batch, "hy4_prefill", None)
+        prefill = input_batch.hy4_prefill
         indices = prefill.vocab_indices if prefill is not None else None
         needs_mm_token_mask = is_mm_embed is not None and getattr(self.model, "_has_oov_mm_tokens", False)
         if indices is not None and not mm_embeds and not needs_mm_token_mask:
@@ -404,11 +411,11 @@ class FlashModelState(AscendModelState):
         model_inputs["positions"] = self.rope_state.get_positions(input_batch.num_tokens_after_padding)
         return model_inputs
 
-    def prepare_engram_inputs(self, input_batch, req_states, *, rope_state=None):
+    def prepare_engram_inputs(self, input_batch: "AscendInputBatch", req_states, *, rope_state=None):
         depth = self.model.token_lookback_depth
         if depth == 0:
             return {}
-        prefill = getattr(input_batch, "hy4_prefill", None)
+        prefill = input_batch.hy4_prefill
         history = prefill.lookback_token_ids if prefill is not None else None
         if history is not None:
             return {"lookback_token_ids": history}

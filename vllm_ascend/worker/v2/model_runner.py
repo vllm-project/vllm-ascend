@@ -1229,7 +1229,7 @@ class NPUModelRunner(GPUModelRunner):
         return self._prepare_inputs_impl(scheduler_output, batch_req_state, batch_desc)
 
     def prepare_attn(self, input_batch: AscendInputBatch):
-        prefill = getattr(input_batch, "hy4_prefill", None)
+        prefill = input_batch.hy4_prefill
         if prefill is not None and prefill.attention_inputs is not None:
             return prefill.attention_inputs
         return super().prepare_attn(input_batch)

@@ -39,6 +39,8 @@ def _encode_prefill_indexpool_fp8(vectors, *, output_dtype=torch.float32):
 
 
 class FlashIndexPool(nn.Module):
+    metadata_layer_name: str | None = None
+
     def __init__(
         self,
         config,
@@ -49,8 +51,11 @@ class FlashIndexPool(nn.Module):
         fuse_fp8_encoding=False,
         fp8_encoder=triton_ops.encode_indexpool_fp8,
         use_eager_fp8_encoding=False,
+        metadata_layer_name: str | None = None,
     ):
         super().__init__()
+        self.metadata_layer_name = metadata_layer_name
+        self.fuse_decode_rope_layout = True
         self.fuse_fp8_encoding = fuse_fp8_encoding
         self.fp8_encoder = fp8_encoder
         self.use_eager_fp8_encoding = use_eager_fp8_encoding
@@ -150,7 +155,7 @@ class FlashIndexPool(nn.Module):
         if normalization is not None:
             weight, multiplier = normalization
             vectors = ((vectors * multiplier[:, None]) * weight).bfloat16()
-        decode = is_decode_batch(get_flash_attention_metadata())
+        decode = is_decode_batch(get_flash_attention_metadata(self.metadata_layer_name))
         inverse = self._decode_inverse_frequency if decode else None
         if inverse is None:
             inverse = self.theta ** (
@@ -184,8 +189,20 @@ class FlashIndexPool(nn.Module):
         rotary_fp32 = rotary.float()
         even, odd = rotary_fp32[..., ::2], rotary_fp32[..., 1::2]
         cos, sin = phase.cos(), phase.sin()
-        if is_decode_batch(get_flash_attention_metadata()) and vectors.device.type == "npu" and is_950():
-            return native_indexpool_rope(nope, even, odd, cos, sin, vectors.dtype)
+        if (
+            is_decode_batch(get_flash_attention_metadata(self.metadata_layer_name))
+            and vectors.device.type == "npu"
+            and is_950()
+        ):
+            return native_indexpool_rope(
+                nope,
+                even,
+                odd,
+                cos,
+                sin,
+                vectors.dtype,
+                fuse_layout=getattr(self, "fuse_decode_rope_layout", False),
+            )
         return torch.cat(
             (
                 nope,
@@ -196,7 +213,7 @@ class FlashIndexPool(nn.Module):
         )
 
     def _encode_fp8(self, vectors, *, full_graph, output_dtype=torch.float32):
-        if is_decode_batch(get_flash_attention_metadata()):
+        if is_decode_batch(get_flash_attention_metadata(self.metadata_layer_name)):
             from .indexer import encode_indexpool_fp8_fused
 
             return encode_indexpool_fp8_fused(vectors)
@@ -247,7 +264,7 @@ class FlashIndexPool(nn.Module):
         raw = raw[: groups * self.ratio].reshape(groups, self.ratio, INDEX_DIM)
         if not groups:
             return raw.new_empty((0, INDEX_DIM), dtype=torch.float32)
-        decode_pool = is_decode_batch(get_flash_attention_metadata())
+        decode_pool = is_decode_batch(get_flash_attention_metadata(self.metadata_layer_name))
         if decode_pool:
             from .indexer import pool_norm
 

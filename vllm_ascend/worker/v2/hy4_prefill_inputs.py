@@ -480,10 +480,12 @@ def try_prepare_hy4_prefill_batch(
     has_padding,
 ) -> HY4PrefillInputs | None:
     """Prepare fused HY4 prompt inputs when the batch satisfies the eager path constraints."""
+    from vllm_ascend.models.hy_v4_flash.model_state import FlashModelState
+
     prefill_progress = batch_req_state.num_computed_prefill_tokens_np
     prefill_lens = batch_req_state.prefill_len_np
     if not (
-        type(model_state).__name__ == "FlashModelState"
+        type(model_state) is FlashModelState
         and cudagraph_mode == CUDAGraphMode.NONE
         and batch_desc.cg_mode == CUDAGraphMode.NONE
         and not has_padding

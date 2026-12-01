@@ -138,6 +138,7 @@ class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Mod
         self._short_indexpool_capture = False
         self.native_decode_attention = not reuse_target and uses_decode_fusions(vllm_config)
         self.decode_data_fusions = self.native_decode_attention and HAS_TRITON
+        self.fuse_decode_c8_layout = self.decode_data_fusions
         self.bulk_c8_decode_reads = True
         self.cann_c8_decode = vllm_config.additional_config.get("hy4flash_cann_c8_decode", False)
         self.cann_c8_swa_decode = vllm_config.additional_config.get("hy4flash_cann_c8_swa_decode", False)
@@ -298,6 +299,7 @@ class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Mod
                 quant,
                 rope_parameters,
                 f"{prefix}.indexer",
+                metadata_layer_name=self.layer_name,
                 fuse_fp8_encoding=use_a5_c8,
                 fp8_encoder=self.ops.encode_indexpool_fp8,
                 use_eager_fp8_encoding=(self.use_cann_prefill and use_a5_c8 and vllm_config.model_config.enforce_eager),
@@ -336,7 +338,7 @@ class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Mod
         q_a = self.q_a_proj(hidden_states)[0]
         scheme = getattr(self.q_b_proj.quant_method, "quant_method", None)
         if (
-            is_decode_batch(get_flash_attention_metadata())
+            is_decode_batch(get_flash_attention_metadata(self.layer_name))
             and is_950()
             and q_a.device.type == "npu"
             and q_a.dtype == self.q_a_layernorm.weight.dtype == torch.bfloat16
@@ -471,7 +473,7 @@ class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Mod
         return rope(positions, q_pe, k_pe)
 
     def forward(self, positions, hidden_states):
-        if self.native_decode_attention and is_decode_batch(get_flash_attention_metadata()):
+        if self.native_decode_attention and is_decode_batch(get_flash_attention_metadata(self.layer_name)):
             return self._forward_native_decode(positions, hidden_states)
         return self._forward_existing(positions, hidden_states)
 
@@ -484,7 +486,7 @@ class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Mod
         q_pe, k_pe = self._rotate_qk(positions, q_pe.reshape(q.shape[0], -1).contiguous(), k_pe.contiguous())
         q_pe = q_pe.reshape(-1, self.local_heads, self.rope_dim)
         needs_meta = self.use_cann_prefill or self.fuse_attn_output_gate or self.overlap_attn_output_gate
-        meta = get_flash_attention_metadata() if needs_meta else None
+        meta = get_flash_attention_metadata(self.layer_name) if needs_meta else None
         full_decode = meta is not None and meta.decode_seq_lens is not None
         full_prefill = (
             self.use_cann_prefill
@@ -779,9 +781,9 @@ class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Mod
                 index_rows = torch.cat((keys, packed_pos), dim=-1)
                 kv = torch.cat((kv, index_rows.view(torch.uint8) if self.use_fp8_cache else index_rows), dim=-1)
             rows = nn.functional.pad(kv, (0, self.cache_width - kv.shape[-1]))
-            if full_graph:
-                # Capture uses PAD_SLOT_ID. Page zero is reserved by vLLM.
-                rows = torch.where(slots[:, None] >= 0, rows, cache[:1])
+            # Padding can also come from eager slot mapping (for example, DCP).
+            # Preserve the reserved page-zero row for every PAD_SLOT_ID.
+            rows = torch.where(slots[:, None] >= 0, rows, cache[:1])
             cache.index_copy_(0, slots.long().clamp_min(0), rows)
         return keys
 
@@ -1024,6 +1026,32 @@ class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Mod
             kv_selected = dequantize_c8_rows(kv_selected)
         self._attend_decoded(query, selected, kv_selected, wv, out)
 
+    def _fia_length_provider(self, selected, token_start, graph_queries=None):
+        from .fia_lengths import FIALengthProvider
+
+        return FIALengthProvider(
+            self.layer_name,
+            token_start,
+            selected.shape[0],
+            selected.shape[1],
+            min(self.window, self.max_model_len) if self.indexer is None else None,
+            self.indexer.ratio if self.indexer is not None else 4,
+            self.indexer.budget if self.indexer is not None else 511,
+            graph_queries,
+        )
+
+    def _decode_c8_reader(self):
+        from .cache import (
+            empty_compact_c8_rows,
+            empty_packed_c8_rows,
+            gather_compact_c8_packed_rows,
+            gather_compact_c8_rows,
+        )
+
+        if getattr(self, "fuse_decode_c8_layout", False):
+            return empty_packed_c8_rows, gather_compact_c8_packed_rows
+        return empty_compact_c8_rows, gather_compact_c8_rows
+
     def _attend_decoded(
         self,
         query,
@@ -1036,8 +1064,12 @@ class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Mod
         scores=None,
         query_fp32=None,
         fuse_prefill_logits=False,
+        token_start=0,
+        graph_queries=None,
     ):
-        if getattr(self, "native_decode_attention", False) and is_decode_batch(get_flash_attention_metadata()):
+        if getattr(self, "native_decode_attention", False) and is_decode_batch(
+            get_flash_attention_metadata(self.layer_name)
+        ):
             context = native_mla_context(
                 query,
                 selected,
@@ -1046,6 +1078,8 @@ class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Mod
                 self.scale,
                 scores=scores,
                 query_fp32=query_fp32,
+                length_provider=self._fia_length_provider(selected, token_start, graph_queries),
+                metadata=get_flash_attention_metadata(self.layer_name),
             )
             value = _head_bmm(context, wv)
             if out is None:
