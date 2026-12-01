@@ -12,7 +12,16 @@ import pytest
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import mooncake_staging
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import BatchResultShapeError
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend import MooncakeBackend
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import BufferDescriptor, MemoryLocation
+
+
+def make_backend(store, staging=None):
+    backend = MooncakeBackend.__new__(MooncakeBackend)
+    backend.store = store
+    backend._host_staging = staging
+    backend._store_initialized = True
+    return backend
 
 
 @pytest.fixture
@@ -197,12 +206,8 @@ def test_retired_store_rejects_new_calls_while_native_close_waits(registered, mo
 
 
 def test_backend_close_waits_for_timeout_shutdown_and_host_copy(registered, monkeypatch):
-    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend import MooncakeBackend
-
     staging, sdk, host, device = registered
-    backend = MooncakeBackend.__new__(MooncakeBackend)
-    backend.store, backend._host_staging = sdk, staging
-    backend._store_initialized = True
+    backend = make_backend(sdk, staging)
     staging._close_store = backend._close_store
     copy_started, finish_copy = threading.Event(), threading.Event()
     close_started, finish_close = threading.Event(), threading.Event()
@@ -338,15 +343,12 @@ def test_concurrent_shutdown_reports_failure_and_preserves_mappings_for_retry(mo
 
 def test_forward_after_timeout_preserves_failed_receipt_without_reinitializing_store(monkeypatch):
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
-    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend import MooncakeBackend
 
     monkeypatch.setattr(mooncake_staging, "_HOST_STAGING_BYTES", 16)
-    backend = MooncakeBackend.__new__(MooncakeBackend)
     sdk = Mock()
     sdk.close.return_value = 0
     sdk.batch_get_into_multi_buffers.return_value = [-800]
-    backend.store = sdk
-    backend._store_initialized = True
+    backend = make_backend(sdk)
     setup_store = Mock(side_effect=AssertionError("a retired Store must not be reopened"))
     monkeypatch.setattr(backend, "_setup_store", setup_store)
     staging = mooncake_staging.MooncakeHostStaging(sdk, backend._close_store)
@@ -433,50 +435,14 @@ def test_invalid_host_geometry_never_reaches_sdk(registered, offset, size, messa
     sdk.batch_get_into_multi_buffers.assert_not_called()
 
 
-def test_mooncake_partial_registration_rolls_back_device_and_staging(monkeypatch):
-    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend import MooncakeBackend
-
-    monkeypatch.setattr(mooncake_staging, "_HOST_STAGING_BYTES", 16)
-    backend = MooncakeBackend.__new__(MooncakeBackend)
-    sdk = Mock()
-    sdk.register_buffer.side_effect = [0, 0, 0, -600]
-    sdk.unregister_buffer.return_value = 0
-    sdk.close.return_value = 0
-    backend.store = sdk
-    backend._store_initialized = backend._use_store_independent_te = True
-    backend._host_staging = None
-    backend.config = SimpleNamespace(enable_ssd_offload=False, enable_ssd_prefetch=False)
-    monkeypatch.delenv("ASCEND_USE_ASYNC_TRANSFER", raising=False)
-
-    with pytest.raises(RuntimeError, match="registration failed.*-600"):
-        backend.register_buffer(
-            [
-                BufferDescriptor(address=100, size_bytes=32, memory_location=MemoryLocation.HOST),
-                BufferDescriptor(address=200, size_bytes=64),
-                BufferDescriptor(address=300, size_bytes=128),
-            ]
-        )
-
-    send_ptr = sdk.register_buffer.call_args_list[0].args[0]
-    recv_ptr = sdk.register_buffer.call_args_list[1].args[0]
-    assert sdk.register_buffer.call_args_list == [call(send_ptr, 16), call(recv_ptr, 16), call(200, 64), call(300, 128)]
-    assert sdk.unregister_buffer.call_args_list == [call(200), call(recv_ptr), call(send_ptr)]
-    sdk.close.assert_called_once_with()
-    assert backend._host_staging is None and backend.store is None
-    assert not backend._store_initialized
-
-
 @pytest.mark.parametrize(
     ("async_flag", "ssd_offload", "ssd_prefetch"),
     [("", False, False), ("0", False, False), (None, True, False), (None, False, True)],
 )
 def test_mixed_registration_rejects_unsupported_store_modes(monkeypatch, async_flag, ssd_offload, ssd_prefetch):
-    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend import MooncakeBackend
-
-    backend = MooncakeBackend.__new__(MooncakeBackend)
+    backend = make_backend(Mock())
     backend._use_store_independent_te = True
     backend.config = SimpleNamespace(enable_ssd_offload=ssd_offload, enable_ssd_prefetch=ssd_prefetch)
-    backend.store = Mock()
     initialize = Mock()
     monkeypatch.setattr(backend, "ensure_initialized", initialize)
     monkeypatch.delenv("ASCEND_USE_ASYNC_TRANSFER", raising=False)
@@ -491,14 +457,10 @@ def test_mixed_registration_rejects_unsupported_store_modes(monkeypatch, async_f
 
 
 def test_mixed_registration_requires_store_shutdown_support(monkeypatch):
-    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend import MooncakeBackend
-
-    backend = MooncakeBackend.__new__(MooncakeBackend)
-    backend._store_initialized = backend._use_store_independent_te = True
-    backend._host_staging = None
-    backend.config = SimpleNamespace(enable_ssd_offload=False, enable_ssd_prefetch=False)
     register = Mock()
-    backend.store = SimpleNamespace(register_buffer=register)
+    backend = make_backend(SimpleNamespace(register_buffer=register))
+    backend._use_store_independent_te = True
+    backend.config = SimpleNamespace(enable_ssd_offload=False, enable_ssd_prefetch=False)
     monkeypatch.delenv("ASCEND_USE_ASYNC_TRANSFER", raising=False)
 
     with pytest.raises(RuntimeError, match="Store shutdown support"):
@@ -507,55 +469,57 @@ def test_mixed_registration_requires_store_shutdown_support(monkeypatch):
     assert backend._host_staging is None
 
 
-def test_backend_routes_both_memory_kinds_through_the_same_get_and_put(registered, monkeypatch):
-    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend import MooncakeBackend
-
-    staging, sdk, host, device = registered
-    backend = MooncakeBackend.__new__(MooncakeBackend)
-    backend._host_staging = staging
+@pytest.fixture
+def routing_backend(request, monkeypatch):
+    if request.param:
+        staging, sdk, host, device = request.getfixturevalue("registered")
+    else:
+        staging, host = None, None
+        sdk, device = Mock(), ctypes.create_string_buffer(8)
+    backend = make_backend(sdk, staging)
+    backend._lazy_init = False
     monkeypatch.setattr(backend, "_build_replicate_config", Mock(return_value=object()))
     sdk.batch_put_from_multi_buffers.return_value = [0]
     sdk.batch_get_into_multi_buffers.return_value = [8]
-    for memory_location, buffer in ((MemoryLocation.HOST, host), (MemoryLocation.DEVICE, device)):
-        address = ctypes.addressof(buffer)
-        assert backend.put(["key"], [[address]], [[8]], memory_location=memory_location) == [True]
-        put_address = sdk.batch_put_from_multi_buffers.call_args.args[1][0][0]
-        assert (put_address == address) is (memory_location is MemoryLocation.DEVICE)
-        assert backend.get(["key"], [[address]], [[8]], memory_location=memory_location) == [0]
-        get_address = sdk.batch_get_into_multi_buffers.call_args.args[1][0][0]
-        assert (get_address == address) is (memory_location is MemoryLocation.DEVICE)
+    return backend, host, device
 
 
-def test_mixed_backend_requires_explicit_location_instead_of_using_the_raw_store(registered):
-    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend import MooncakeBackend
+@pytest.mark.parametrize(
+    ("routing_backend", "memory_location"),
+    [
+        pytest.param(True, MemoryLocation.HOST, id="mixed-host"),
+        pytest.param(True, MemoryLocation.DEVICE, id="mixed-indexer"),
+        pytest.param(False, MemoryLocation.DEVICE, id="device-only"),
+    ],
+    indirect=["routing_backend"],
+)
+def test_backend_routes_buffers(routing_backend, memory_location):
+    backend, host, device = routing_backend
+    uses_host_staging = memory_location is MemoryLocation.HOST
+    address = ctypes.addressof(host if uses_host_staging else device)
+    assert backend.put(["key"], [[address]], [[8]], memory_location=memory_location) == [True]
+    put_address = backend.store.batch_put_from_multi_buffers.call_args.args[1][0][0]
+    assert (put_address != address) is uses_host_staging
+    assert backend.get(["key"], [[address]], [[8]], memory_location=memory_location) == [0]
+    get_address = backend.store.batch_get_into_multi_buffers.call_args.args[1][0][0]
+    assert (get_address != address) is uses_host_staging
 
-    staging, sdk, _, device = registered
-    backend = MooncakeBackend.__new__(MooncakeBackend)
-    backend._host_staging = staging
-    backend.store = sdk
-    for transfer in (backend.put, backend.get):
-        with pytest.raises(ValueError, match="requires an explicit memory location"):
-            transfer(["key"], [[ctypes.addressof(device)]], [[8]])
-    sdk.batch_put_from_multi_buffers.assert_not_called()
-    sdk.batch_get_into_multi_buffers.assert_not_called()
 
-
-def test_explicit_device_batch_keeps_the_device_only_backend_path(monkeypatch):
-    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend import MooncakeBackend
-
-    backend = MooncakeBackend.__new__(MooncakeBackend)
-    backend._host_staging = None
-    backend._lazy_init = False
-    backend._store_initialized = True
-    backend.store = Mock()
-    monkeypatch.setattr(backend, "_build_replicate_config", Mock(return_value=object()))
-    backend.store.batch_put_from_multi_buffers.return_value = [0]
-    backend.store.batch_get_into_multi_buffers.return_value = [8]
-    assert backend.put(["key"], [[100]], [[8]], memory_location=MemoryLocation.DEVICE) == [True]
-    assert backend.get(["key"], [[100]], [[8]], memory_location=MemoryLocation.DEVICE) == [0]
+@pytest.mark.parametrize(
+    ("routing_backend", "memory_location", "error", "message"),
+    [
+        pytest.param(True, None, ValueError, "requires an explicit memory location", id="mixed-unspecified"),
+        pytest.param(False, MemoryLocation.HOST, RuntimeError, "Host buffers have not been registered", id="no-host"),
+    ],
+    indirect=["routing_backend"],
+)
+def test_backend_rejects_inconsistent_memory_location(routing_backend, memory_location, error, message):
+    backend, _, device = routing_backend
     for operation in (backend.put, backend.get):
-        with pytest.raises(RuntimeError, match="Host buffers have not been registered"):
-            operation(["key"], [[100]], [[8]], memory_location=MemoryLocation.HOST)
+        with pytest.raises(error, match=message):
+            operation(["key"], [[ctypes.addressof(device)]], [[8]], memory_location=memory_location)
+    backend.store.batch_put_from_multi_buffers.assert_not_called()
+    backend.store.batch_get_into_multi_buffers.assert_not_called()
 
 
 def test_host_get_completes_while_host_put_waits_in_sdk(registered):
@@ -641,18 +605,27 @@ def test_staging_pages_are_faulted_and_zeroed_before_registration(monkeypatch):
     sdk.close.assert_not_called()
 
 
-@pytest.mark.parametrize("close_status", [0, -1])
-def test_registration_rollback_keeps_mappings_until_store_closes(monkeypatch, close_status):
-    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend import MooncakeBackend
-
+@pytest.mark.parametrize(
+    ("device_sizes", "unregister_status", "close_status"),
+    [
+        pytest.param((64, 128), 0, 0, id="roll-back-registered-device"),
+        pytest.param((8,), -1, 0, id="close-after-deregister-failure"),
+        pytest.param((8,), -1, -1, id="retry-after-close-failure"),
+    ],
+)
+def test_registration_rollback_keeps_mappings_until_store_closes(
+    monkeypatch, device_sizes, unregister_status, close_status
+):
     monkeypatch.setattr(mooncake_staging, "_HOST_STAGING_BYTES", 16)
     monkeypatch.delenv("ASCEND_USE_ASYNC_TRANSFER", raising=False)
-    backend = MooncakeBackend.__new__(MooncakeBackend)
     sdk = Mock()
-    sdk.unregister_buffer.side_effect = [-1, 0, 0]
-    backend.store = sdk
-    backend._host_staging = None
-    backend._store_initialized = backend._use_store_independent_te = True
+    device_buffers = [
+        BufferDescriptor(address=address, size_bytes=size)
+        for address, size in zip((200, 300)[: len(device_sizes)], device_sizes, strict=True)
+    ]
+    sdk.unregister_buffer.side_effect = [0] * (len(device_buffers) - 1) + [unregister_status, 0, 0]
+    backend = make_backend(sdk)
+    backend._use_store_independent_te = True
     backend.config = SimpleNamespace(enable_ssd_offload=False, enable_ssd_prefetch=False)
     staging_at_close = []
 
@@ -660,7 +633,7 @@ def test_registration_rollback_keeps_mappings_until_store_closes(monkeypatch, cl
         assert backend.exists(["key"]) == [0]
         with pytest.raises(RuntimeError, match="Store disabled"):
             backend.get(["key"], [[200]], [[8]], memory_location=MemoryLocation.DEVICE)
-        return -600 if ptr == 200 else 0
+        return -600 if ptr == device_buffers[-1].address else 0
 
     def close_store():
         staging = backend._host_staging
@@ -674,7 +647,7 @@ def test_registration_rollback_keeps_mappings_until_store_closes(monkeypatch, cl
         backend.register_buffer(
             [
                 BufferDescriptor(address=100, size_bytes=32, memory_location=MemoryLocation.HOST),
-                BufferDescriptor(address=200, size_bytes=8),
+                *device_buffers,
             ]
         )
 
@@ -682,16 +655,27 @@ def test_registration_rollback_keeps_mappings_until_store_closes(monkeypatch, cl
     sdk.batch_is_exist.assert_not_called()
     sdk.batch_get_into_multi_buffers.assert_not_called()
     (staging,) = staging_at_close
-    assert sdk.unregister_buffer.call_args_list == [call(staging._recv.base), call(staging._send.base)]
+    assert sdk.register_buffer.call_args_list == [
+        call(staging._send.base, 16),
+        call(staging._recv.base, 16),
+        *(call(buffer.address, buffer.size_bytes) for buffer in device_buffers),
+    ]
+    unregister_calls = [
+        *(call(buffer.address) for buffer in reversed(device_buffers[:-1])),
+        call(staging._recv.base),
+        call(staging._send.base),
+    ]
+    assert sdk.unregister_buffer.call_args_list == unregister_calls
     if close_status == 0:
         assert staging._send.buffer.closed and staging._recv.buffer.closed
         assert backend.store is None and backend._host_staging is None
+        assert not backend._store_initialized
     else:
         assert not staging._send.buffer.closed and not staging._recv.buffer.closed
         assert backend.store is sdk and backend._host_staging is staging
         assert backend.transfers_disabled
         backend.close()
         assert sdk.close.call_count == 2
-        assert sdk.unregister_buffer.call_args_list[-1] == call(staging._recv.base)
+        assert sdk.unregister_buffer.call_args_list == [*unregister_calls, call(staging._recv.base)]
         assert staging._send.buffer.closed and staging._recv.buffer.closed
         assert backend.store is None

@@ -11,6 +11,8 @@ import threading
 from bisect import bisect_right
 from collections.abc import Callable, Iterator
 from enum import Enum, auto
+from itertools import accumulate
+from operator import itemgetter
 from typing import Any, TypeVar
 
 from vllm.logger import logger
@@ -60,8 +62,7 @@ class MooncakeHostStaging:
         self._active_store_calls = 0
         self._store_state = _StoreState.REGISTERING
         self._transfer_unconfirmed = False
-        self._host_ranges: dict[int, int] = {}
-        self._host_bases: list[int] = []
+        self._host_spans: list[tuple[int, int]] = []
         self._registered: list[int] = []
         self._send = _HostStaging()
         try:
@@ -73,12 +74,13 @@ class MooncakeHostStaging:
     def register(self, buffers: list[BufferDescriptor]) -> None:
         if len({buffer.address for buffer in buffers}) != len(buffers):
             raise ValueError("Mooncake bulk buffer addresses must be distinct")
-        self._host_ranges = {
-            buffer.address: buffer.size_bytes for buffer in buffers if buffer.memory_location is MemoryLocation.HOST
-        }
-        if not self._host_ranges:
+        self._host_spans = sorted(
+            (buffer.address, buffer.address + buffer.size_bytes)
+            for buffer in buffers
+            if buffer.memory_location is MemoryLocation.HOST
+        )
+        if not self._host_spans:
             raise ValueError("Mooncake bulk transfer requires explicit Host Source buffer ranges")
-        self._host_bases = sorted(self._host_ranges)
         # HIXL cannot register HiSparse's already mapped/pinned pages (Resource_Busy).
         # Use ordinary DDR for Store and keep the Indexer slab on the direct device path.
         for staging in (self._send, self._recv):
@@ -229,12 +231,10 @@ class MooncakeHostStaging:
     def _validate_host_key(self, addrs: list[int], sizes: list[int]) -> int:
         if not addrs or len(addrs) != len(sizes):
             raise ValueError("invalid Mooncake Host Source key geometry")
+        host_start = itemgetter(0)
         for addr, size in zip(addrs, sizes, strict=True):
-            index = bisect_right(self._host_bases, addr) - 1
-            if index < 0 or size <= 0:
-                raise ValueError("Mooncake Host Source address is outside its transfer buffer")
-            base = self._host_bases[index]
-            if addr + size > base + self._host_ranges[base]:
+            index = bisect_right(self._host_spans, addr, key=host_start) - 1
+            if index < 0 or size <= 0 or addr + size > self._host_spans[index][1]:
                 raise ValueError("Mooncake Host Source address is outside its transfer buffer")
         key_bytes = sum(sizes)
         if key_bytes > _HOST_STAGING_BYTES:
@@ -255,10 +255,8 @@ class MooncakeHostStaging:
             if cursor + total > staging.base + _HOST_STAGING_BYTES:
                 yield begin, index, staged
                 begin, cursor, staged = index, staging.base, []
-            spans = []
-            for size in parts:
-                spans.append(cursor)
-                cursor += size
+            spans = list(accumulate(parts, initial=cursor))
+            cursor = spans.pop()
             staged.append(spans)
         if staged:
             yield begin, len(sizes), staged
