@@ -82,8 +82,8 @@ class AscendDeepseekV41ForCausalLM(
         return self.language_model.filter_unused_checkpoint_weights
 
     @property
-    def requires_lazy_checkpoint_loading(self) -> bool:
-        return self.language_model.requires_lazy_checkpoint_loading
+    def node_shared_engram_weight_names(self) -> frozenset[str]:
+        return self.language_model.node_shared_engram_weight_names
 
     def is_unused_checkpoint_weight(self, name: str) -> bool:
         return self.language_model.is_unused_checkpoint_weight(name)

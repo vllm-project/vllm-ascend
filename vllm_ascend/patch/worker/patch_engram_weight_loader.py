@@ -28,13 +28,10 @@ def _get_all_weights_with_node_shared_engram(
     model_config: ModelConfig,
     model: nn.Module,
 ) -> Iterator[tuple[str, torch.Tensor]]:
-    if not getattr(model, "requires_lazy_checkpoint_loading", False):
+    shared_names = getattr(model, "node_shared_engram_weight_names", None)
+    if not shared_names:
         yield from _original_get_all_weights(self, model_config, model)
         return
-
-    is_unused_weight = getattr(model, "is_unused_checkpoint_weight", None)
-    if not callable(is_unused_weight):
-        raise ValueError("Node-shared Engram requires a checkpoint weight filter")
 
     load_config = self.load_config
     if (
@@ -67,7 +64,9 @@ def _get_all_weights_with_node_shared_engram(
                 f"mm-encoder-only shard filter removed all weights for {model_config.model!r}; "
                 f"check language_model prefixes {self._encoder_only_lm_prefixes}"
             )
-    shards = filter_safetensors_files_by_weight_name(shards, is_unused_weight)
+    if load_config.shuffle_safetensors_files:
+        # Preserve the rank-seeded permutation over the retained shards.
+        shards = filter_safetensors_files_by_weight_name(shards, shared_names.__contains__)
 
     if self.counter_before_loading_weights == 0.0:
         self.counter_before_loading_weights = time.perf_counter()
@@ -82,7 +81,7 @@ def _get_all_weights_with_node_shared_engram(
     ):
         with safe_open(shard, framework="pt") as tensors:
             for name in tensors.keys():  # noqa: SIM118
-                if is_unused_weight(name) or should_skip_weight(name, self.local_expert_ids):
+                if name in shared_names or should_skip_weight(name, self.local_expert_ids):
                     continue
                 yield name, tensors.get_tensor(name)
 

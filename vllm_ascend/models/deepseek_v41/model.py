@@ -1261,6 +1261,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
         self.engram_weight_root = self.engram_root
         ascend_config = get_ascend_config()
         self.engram_node_shared = None
+        self.node_shared_engram_weight_names: frozenset[str] = frozenset()
         if ascend_config.engram_node_shared_endpoint is not None:
             if not self.has_engram:
                 raise ValueError("Node-shared Engram requires a model with Engram tables")
@@ -1270,10 +1271,10 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                 "generation": ascend_config.engram_node_shared_generation,
                 "timeout": ascend_config.engram_node_shared_timeout,
                 "fingerprint": layout["fingerprint"],
-                "checkpoint_keys": frozenset(
-                    name for key in layout["tables"] for name in (key, key.removesuffix(".weight") + ".scale")
-                ),
             }
+            self.node_shared_engram_weight_names = frozenset(
+                part["name"] for table in layout["tables"].values() for part in table.values()
+            )
         # Detect each table's checkpoint dtype independently of dense weights.
         # Host placement remains controlled by vLLM's EngramConfig.
         cpu_offload = engram_cpu_offload(vllm_config)
@@ -1365,7 +1366,6 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                             dp_shared_memory=self.engram_dp_shared_memory,
                             local_vmm=local_vmm,
                             node_shared=self.engram_node_shared,
-                            checkpoint_key=f"layers.{layer_id}.engram.embed.weight",
                             remote_reader=remote_reader,
                             shared_pool_endpoint=shared_pool_endpoint,
                             shared_pool_identity=shared_pool_identity,
@@ -2094,8 +2094,6 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
             reader.close()
 
     def is_unused_checkpoint_weight(self, name: str) -> bool:
-        if self.model.engram_node_shared is not None:
-            return name in self.model.engram_node_shared["checkpoint_keys"]
         return self.filter_unused_checkpoint_weights and any(
             name.endswith(f"layers.{layer}.engram.embed.{suffix}")
             for layer in self.config.engram_layer_ids
@@ -2109,6 +2107,8 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
         quant_config = vllm_config.quant_config
         self.config = config
         self.quant_config = quant_config
+        shared_config = get_ascend_config().shared_engram
+        self.filter_unused_checkpoint_weights = shared_config is not None and shared_config.backend in ("a2", "a5")
         # A5's packaged cache operators are qualified for eager prefill and
         # full-graph decode. Runtime NONE must bypass the compiled model rather
         # than entering a piecewise torch.compile path.
@@ -2122,10 +2122,6 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
                     or getattr(module, "_node_lease", None) is not None
                 ):
                     rollback.callback(rollback_shared_engram, module.close_host_offload)
-            shared_config = get_ascend_config().shared_engram
-            self.filter_unused_checkpoint_weights = self.model.engram_node_shared is not None or (
-                shared_config is not None and shared_config.backend in ("a2", "a5")
-            )
             if get_pp_group().is_last_rank:
                 self.lm_head = ParallelLMHead(
                     config.vocab_size,
@@ -2275,8 +2271,8 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
         return loaded
 
     @property
-    def requires_lazy_checkpoint_loading(self) -> bool:
-        return self.model.engram_node_shared is not None
+    def node_shared_engram_weight_names(self) -> frozenset[str]:
+        return self.model.node_shared_engram_weight_names
 
     def set_moe_parameters(self):
         self.expert_weights = []

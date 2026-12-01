@@ -125,7 +125,6 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         shared_pool_key: str | None = None,
         checkpoint_layer_id: int | None = None,
         node_shared: dict | None = None,
-        checkpoint_key: str | None = None,
     ) -> None:
         self._node_shared = node_shared
         self._node_lease: NodeTableLease | None = None
@@ -134,9 +133,9 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
                 raise ValueError("Node-shared Engram cannot be combined with another shared Engram backend")
             if not cpu_offload or not dp_shared_memory or storage_dtype != torch.float8_e4m3fn:
                 raise ValueError("Node-shared Engram requires host-offloaded shared MXFP8/E8M0 tables")
-            if not checkpoint_key:
-                raise ValueError("Node-shared Engram requires a checkpoint table key")
-        self._checkpoint_key = checkpoint_key
+            if checkpoint_layer_id is None:
+                raise ValueError("Node-shared Engram requires a checkpoint layer ID")
+            self._checkpoint_key = f"layers.{checkpoint_layer_id}.engram.embed.weight"
         if local_vmm and (remote_reader is not None or shared_pool_endpoint):
             raise ValueError("Local Engram VMM cannot be combined with an external shared table")
         self._remote_reader = remote_reader
