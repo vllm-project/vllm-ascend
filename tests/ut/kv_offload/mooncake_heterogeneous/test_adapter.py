@@ -8,6 +8,7 @@ from unittest.mock import MagicMock
 import msgspec
 import pytest
 from zmq.constants import SocketOption, SocketType
+from zmq.error import ZMQError
 from zmq.sugar.context import Context
 from zmq.sugar.socket import Socket
 
@@ -212,6 +213,19 @@ def test_unexpected_frame_count_is_dropped(replies: list[MooncakeXferResponse]) 
     adapter._handle(MagicMock(), [DECODE_IDENTITY])
 
     assert replies == []
+
+
+def test_flush_swallows_send_errors() -> None:
+    """A single failed send must not kill the listener thread."""
+    adapter = MooncakeHeterogeneousXferAdapter("127.0.0.1", 0)
+    adapter._replies.put((b"identity", MooncakeXferResponse(status=MooncakeXferResponseStatus.FINISH)))
+    sock = MagicMock()
+    sock.send_multipart.side_effect = ZMQError(4)
+
+    adapter._flush(sock)
+
+    sock.send_multipart.assert_called_once()
+    assert adapter._replies.empty()
 
 
 class DecodePeer:

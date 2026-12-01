@@ -350,6 +350,58 @@ def test_failed_push_still_releases_the_request(worker: MooncakeHeterogeneousCon
     assert worker.get_transfer_results().finished_sending == {"p-request"}
 
 
+def test_transfer_engine_exception_still_reports_failure(worker: MooncakeHeterogeneousConnectorWorker) -> None:
+    """A raising native transfer must not skip completion reporting."""
+    caches = make_kv_caches()
+    worker.kv_caches = caches
+    worker._build_layer_metadata(caches)
+    worker.engine.batch_transfer_sync_write.side_effect = RuntimeError("driver boom")
+    worker.adapter = MagicMock()
+    worker.adapter.wait_for_metadata.return_value = make_layout(
+        destination_block_ids=[3, 4], decode_block_len=FUSED_BLOCK_BYTES
+    )
+
+    worker.start_load_kv(send_metadata())
+
+    # Reporting is what releases the blocks and unblocks Decode.
+    worker.adapter.mark_transfer_done.assert_called_once_with("transfer-0", ok=False)
+    assert worker.get_transfer_results().finished_sending == {"p-request"}
+
+
+def test_bootstrap_registration_retries_transient_errors(
+    worker: MooncakeHeterogeneousConnectorWorker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A timeout while the server starts up must be retried, not fatal."""
+    import httpx
+
+    attempts = []
+
+    class _TimingOutClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args) -> None:
+            return None
+
+        def post(self, *args, **kwargs):
+            attempts.append(1)
+            raise httpx.ConnectTimeout("bootstrap server not up yet")
+
+    monkeypatch.setattr(worker_module, "make_zmq_path", lambda scheme, host, port: f"{scheme}://{host}:{port}")
+    monkeypatch.setattr(worker_module, "get_mooncake_bootstrap_addr", lambda _config: ("127.0.0.1", 1234))
+    monkeypatch.setattr(worker_module, "should_launch_bootstrap_server", lambda _config: False)
+    monkeypatch.setattr(worker_module, "_BOOTSTRAP_RETRIES", 2)
+    monkeypatch.setattr(worker_module, "_BOOTSTRAP_INTERVAL_S", 0)
+    monkeypatch.setattr(httpx, "Client", _TimingOutClient)
+
+    worker._start_bootstrap()
+
+    assert len(attempts) == 2
+
+
 def test_transfer_without_decode_blocks_is_failed(worker: MooncakeHeterogeneousConnectorWorker) -> None:
     caches = make_kv_caches()
     worker.kv_caches = caches

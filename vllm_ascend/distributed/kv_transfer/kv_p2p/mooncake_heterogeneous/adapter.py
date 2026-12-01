@@ -170,7 +170,9 @@ class MooncakeHeterogeneousXferAdapter:
                 identity, response = self._replies.get_nowait()
             except queue.Empty:
                 return
-            sock.send_multipart((identity, self._encoder.encode(response)))
+            # Reuse the guarded send path: an escaping ZMQError would kill the
+            # listener thread and take the whole adapter down with it.
+            self._reply_now(sock, identity, response)
 
     def _handle(self, sock: Any, frames: list[bytes]) -> None:
         if len(frames) != _ROUTER_FRAME_COUNT:

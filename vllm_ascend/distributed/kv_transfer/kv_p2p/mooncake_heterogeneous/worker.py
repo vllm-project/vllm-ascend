@@ -188,7 +188,10 @@ class MooncakeHeterogeneousConnectorWorker(MooncakeBaseConnectorWorker):
                     client.post(register_url, json=payload.model_dump()).raise_for_status()
                 logger.info("Registered heterogeneous adapter address %s at %s", worker_address, register_url)
                 return
-            except httpx.ConnectError:
+            except httpx.RequestError:
+                # Covers ConnectError plus the timeout family (ConnectTimeout,
+                # ReadTimeout), all of which are worth retrying while the
+                # bootstrap server is still coming up.
                 time.sleep(_BOOTSTRAP_INTERVAL_S)
             except httpx.HTTPError as error:
                 logger.error("Heterogeneous bootstrap registration failed: %s", error)
@@ -250,10 +253,19 @@ class MooncakeHeterogeneousConnectorWorker(MooncakeBaseConnectorWorker):
         # the forward pass must be synchronized first; otherwise Decode receives
         # partially written KV.
         torch.npu.synchronize()
-        return_code = self.engine.batch_transfer_sync_write(session_id, sources, destinations, lengths)
-        succeeded = return_code >= 0
+        try:
+            return_code = self.engine.batch_transfer_sync_write(session_id, sources, destinations, lengths)
+        except Exception:  # noqa: BLE001 - the native call can raise anything
+            # Nothing below may be skipped: an unreported transfer makes Decode
+            # wait forever and leaks the Prefill blocks that request_finished
+            # kept alive.
+            logger.exception("batch_transfer_sync_write raised for request %s", request_id)
+            succeeded = False
+        else:
+            succeeded = return_code >= 0
+            if not succeeded:
+                logger.error("batch_transfer_sync_write failed for request %s, ret=%d", request_id, return_code)
         if not succeeded:
-            logger.error("batch_transfer_sync_write failed for request %s, ret=%d", request_id, return_code)
             self._failed.add(transfer_id)
         self.adapter.mark_transfer_done(transfer_id, ok=succeeded)
         if succeeded:
