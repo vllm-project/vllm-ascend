@@ -638,7 +638,9 @@ def test_kvpp_push_writes_every_decode_replica_and_deduplicates_mtp(monkeypatch)
         d.register_kv_caches(caches)
         d_metadata[tp] = d.transfer_metadata
     thread = MooncakeMetadataThread("127.0.0.1", 9000, "d", d_metadata, 2, 1, 1, 1, False, threading.Event())
-    remote = msgspec.msgpack.decode(thread.encoded_metadata, type=MooncakeTransferMetadataGroups)
+    remote: MooncakeTransferMetadataGroups = msgspec.msgpack.decode(
+        thread.encoded_metadata, type=MooncakeTransferMetadataGroups
+    )
 
     target = destination_message()
     target.update(block_ids=[[2]], num_external_tokens=2)
