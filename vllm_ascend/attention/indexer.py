@@ -675,7 +675,6 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         indexer_k_cache = self.k_cache.kv_cache[INDEXER_K_CACHE_SLOT]
         # TODO: Remove this workaround once A5 scatter_nd_update fixes its SIMD
         # stride-buffer dtype mismatch for INT32 indices with INT64 offsets.
-        # https://github.com/vllm-project/vllm-ascend/pull/23774#issuecomment-7286082258
         if self.enable_sparse_li_c8:
             indexer_scale_cache = self.k_cache.kv_cache[INDEXER_SCALE_CACHE_SLOT]
             rows = slot_mapping.numel()
