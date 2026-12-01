@@ -13,12 +13,11 @@ from vllm.logger import logger
 from vllm.model_executor.layers.attention.mla_attention import (
     MLAAttention,
     MLACommonMetadataBuilder,
-    plan_mla_context_chunks,
 )
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.offloader.base import NoopOffloader, get_offloader
 from vllm.model_executor.utils import replace_parameter
-from vllm.utils.math_utils import cdiv, round_down
+from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 from vllm.v1.attention.backend import (
     AttentionBackend,  # type: ignore
@@ -37,6 +36,7 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.context_parallel.common_cp import (
     get_pcp_num_replicated_tokens,
 )
+from vllm_ascend.attention.context_parallel.kv_chunk_utils import plan_context_chunks
 from vllm_ascend.attention.flashmla import (
     FLASHMLA_BAND_MASK_MODE,
     FLASHMLA_CAUSAL_MASK_MODE,
@@ -464,7 +464,6 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
         self.chunk_seq_lens: torch.Tensor = None
         self.cu_seq_lens_cpu: torch.Tensor = None
         self.num_chunks: torch.Tensor = None
-        self.max_context_chunk = 0
         self.num_decodes = 0
         self.num_prefills = 0
         self.num_decode_tokens = 0
@@ -803,18 +802,12 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
             return None
         workspace_size = self.chunked_prefill_workspace_size if chunk_workspace_size is None else chunk_workspace_size
         alignment = self.block_size if chunk_alignment is None else chunk_alignment
-        self.max_context_chunk = round_down(workspace_size, alignment)
-        if self.max_context_chunk <= 0:
-            raise ValueError(
-                f"MLA chunked prefill workspace ({workspace_size}) must fit one aligned chunk ({alignment})."
-            )
         # Charge each request's padded tail to the budget, including DCP padding.
-        plans = plan_mla_context_chunks(
+        plans = plan_context_chunks(
             chunk_plan_lens.tolist(),
             workspace_size,
-            self.max_context_chunk,
             alignment,
-            lambda rows: rows if chunk_alignment is None else cdiv(rows, alignment) * alignment,
+            pad=chunk_alignment is not None,
         )
         self.num_chunks = len(plans)
         self.context_plan_starts = torch.zeros((self.num_chunks, len(chunk_plan_lens)), dtype=torch.int32)

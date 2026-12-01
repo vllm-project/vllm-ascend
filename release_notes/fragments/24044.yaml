@@ -1,0 +1,7 @@
+pr: 24044
+entries:
+  - category: performance
+    text: >-
+      Long-context SFA DCP prefill and mixed batches use bounded main-KV
+      transfers to prevent full-history gather memory spikes without requiring
+      a lower gpu-memory-utilization setting.

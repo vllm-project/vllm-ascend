@@ -851,18 +851,25 @@ def merge_prefill_chunks(
     lse_anchor: torch.Tensor | None,
     *,
     return_lse: bool,
+    allow_empty: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Merge bounded FP32 pairs with a separate anchor for relative LSEs.
 
     Adding the anchor to an intermediate LSE would round away small relative
     weights at large common offsets. Fused preparation retains this split
-    representation without synchronizing the host. The first group contains
-    current causal attention, so every real query has a finite prefix LSE.
+    representation without synchronizing the host. MLA starts with finite
+    current-token attention. Sparse histories may start empty; allow_empty
+    keeps all-empty rows neutral until the first contributing chunk arrives.
     """
     assert 1 < len(out_list) == len(lse_list) <= ATTENTION_UPDATE_MAX_INPUTS
-    if lse_anchor is None and not return_lse:
+    if lse_anchor is None and not return_lse and not allow_empty:
         output, lse = torch_npu.npu_attention_update(tuple(lse_list), tuple(out_list), 0)
         return output, lse, None
     relative_lse, anchor = prepare_attention_update(lse_list, lse_anchor)
     output, lse = torch_npu.npu_attention_update(relative_lse, tuple(out_list), int(return_lse))
+    if allow_empty:
+        empty = anchor == -torch.inf
+        output.masked_fill_(empty[:, None], 0)
+        if return_lse:
+            lse.masked_fill_(empty, -torch.inf)
     return output, lse, anchor
