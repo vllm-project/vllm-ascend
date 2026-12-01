@@ -133,6 +133,10 @@ class HeadParallelRowLinear(RowParallelLinear):
         self.update_param_tp_status()
         self.head_parallel_group = get_head_parallel_group()
 
+    def can_reduce_scatter_rows(self, num_rows: int) -> bool:
+        """Whether the combined TP x PCP group can split this row extent."""
+        return num_rows % self.head_parallel_group.world_size == 0
+
     def forward(self, input_, scatter_idx=None, scatter_mask=None):
         if not self.input_is_parallel:
             input_ = input_.chunk(self.tp_size, dim=-1)[self.tp_rank].contiguous()
@@ -142,6 +146,13 @@ class HeadParallelRowLinear(RowParallelLinear):
             if scatter_mask is None:
                 raise ValueError("Head-parallel reduce-scatter requires a validity mask")
             from vllm_ascend.ops.triton.recurrent_pcp import pcp_index_mask
+
+            if not self.can_reduce_scatter_rows(scatter_idx.numel()):
+                raise ValueError(
+                    "Head-parallel reduce-scatter row count must be divisible "
+                    f"by the combined group size: {scatter_idx.numel()} vs "
+                    f"{self.head_parallel_group.world_size}"
+                )
 
             output = pcp_index_mask(output, scatter_idx, scatter_mask)
             output = self.head_parallel_group.reduce_scatter(output, dim=0)

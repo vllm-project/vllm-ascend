@@ -666,7 +666,11 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         )
         core_attn_out = rearrange(core_attn_out, "... h d -> ... (h d)")
         metadata = (get_forward_context().attn_metadata or {}).get(self.prefix)
-        use_combined_scatter = pcp_group is not None and metadata is not None
+        use_combined_scatter = (
+            pcp_group is not None
+            and metadata is not None
+            and self.out_proj.can_reduce_scatter_rows(metadata.pcp_scatter_idx.numel())
+        )
         if use_combined_scatter:
             out, _ = self.out_proj(
                 core_attn_out,

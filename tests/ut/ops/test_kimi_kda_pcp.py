@@ -172,6 +172,13 @@ def test_kda_pcp_reduction_is_required_when_tp_reduction_is_deferred(reduce_resu
     assert calls == (["pcp", "tp"] if reduce_results else ["pcp"])
 
 
+@pytest.mark.parametrize(("num_rows", "expected"), [(4096, True), (4098, False), (4100, True)])
+def test_head_parallel_reduce_scatter_requires_aligned_rows(num_rows, expected):
+    projection = object.__new__(head_parallel.HeadParallelRowLinear)
+    projection.head_parallel_group = SimpleNamespace(world_size=4)
+    assert projection.can_reduce_scatter_rows(num_rows) is expected
+
+
 def test_pcp_kda_output_projection_does_not_enter_tp_only_fusion(monkeypatch):
     tp = SimpleNamespace(world_size=4, rank_in_group=0)
     pcp = SimpleNamespace(world_size=2, rank_in_group=0)
