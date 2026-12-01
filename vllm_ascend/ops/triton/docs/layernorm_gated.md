@@ -47,10 +47,10 @@ Both routes share qualification for FP16/BF16/FP32 LayerNorm or RMSNorm, optiona
 
 | Route | Candidate width envelope | Resource requirement |
 | --- | --- | --- |
-| BASE | `BN <= 8192` | At least BM1 fits the common estimate |
-| HOIST | `BN <= 4096` | At least BM1 fits its independent estimate |
+| BASE | Determined by its model-fitting BM | At least BM1 fits the common estimate |
+| HOIST | Determined by its model-fitting BM | At least BM1 fits its independent estimate |
 
-`BN` is `N_group` rounded up to a power of two. These are candidate envelopes, not guarantees that every mathematical mode fits at the maximum width. BN8192 remains BASE-only as a conservative qualification policy; lighter modes such as FP32 RMSNorm without gate/bias can fit HOIST/BM1 in the model, but do not enter HOIST. No separate dtype/gate-order list controls wider modes. The expanded general-wide public routes are a local candidate pending finite B3 numerical validation; earlier device results below remain bound to their tested sources.
+`BN` is `N_group` rounded up to a power of two. There is no separate width or dtype/gate-order list for either route. At BN8192, no-gate/no-bias modes admit HOIST/BM1: the estimate is 184 KiB for FP16/BF16 and 168 KiB for FP32. Heavier modes can have no fitting HOIST candidate. At BN16384, even the lightest BM1 estimates are 264 KiB for BASE and 328 KiB for HOIST, so both are unavailable under the fixed budget. The expanded general-wide public routes are a local candidate pending finite B3 numerical validation; earlier device results below remain bound to their tested sources.
 
 For BF16 RMSNorm with SiLU post-gating, the model produces the following tiles. This table describes formula outputs; it is not a dispatch lookup table.
 
@@ -64,7 +64,7 @@ For BF16 RMSNorm with SiLU post-gating, the model produces the following tiles. 
 | 4096 | 2 | 1 | 10 |
 | 8192 | 1 | — | — |
 
-FP16 pre-gate RMSNorm at `BLOCK_N=1024` has BASE/BM8 and HOIST/BM4 candidates and uses the same workload cutoff. `BLOCK_N` is `N_group` rounded up to a power of two. BASE and HOIST each check their own padded row/column offsets using the actual operand strides. If even BM1 does not fit the estimate, the candidate is unavailable; there is no forced BM1 clamp. This naturally excludes HOIST at BN8192 for BF16 gated RMSNorm; the separate HOIST width cap also leaves lighter BN8192 modes BASE-only.
+FP16 pre-gate RMSNorm at `BLOCK_N=1024` has BASE/BM8 and HOIST/BM4 candidates and uses the same workload cutoff. `BLOCK_N` is `N_group` rounded up to a power of two. BASE and HOIST each check their own padded row/column offsets using the actual operand strides. If even BM1 does not fit the estimate, the candidate is unavailable; there is no forced BM1 clamp. This naturally excludes HOIST at BN8192 for BF16 gated RMSNorm while allowing lighter no-gate/no-bias modes to use the same candidate and workload procedure.
 
 The byte estimate uses `F=4*BM*BN` for one FP32 matrix, `V=4*BN` for a parameter vector, and `C=element_size*BM*BN` for FP16/BF16 conversion. Native FP32 activations use `C=0` because their loading work set is already counted in `F`. FP32 weights do not change BF16/FP16 activation conversion costs: parameter vectors compute in FP32 regardless of storage precision. With `z`, `b` and `p` denoting gate, bias and normalize-before-gate flags:
 

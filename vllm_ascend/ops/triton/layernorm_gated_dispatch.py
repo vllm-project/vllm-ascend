@@ -20,11 +20,8 @@ HOIST_BM_CAP = 32
 # The existing UB getter may supply its compatibility default, not SoC identity.
 # Larger reported capacities do not expand the calibrated budget or mode scope.
 CALIBRATED_UB_BYTES = 192 * 1024
-# Common qualification envelope; each route still needs a model-fitting BM.
-BASE_MAX_BLOCK_N = 8192
-# Keep BN8192 BASE-only as a conservative qualification policy. Lighter modes
-# can fit HOIST/BM1 in the model, so this cap is not a universal UB impossibility.
-HOIST_MAX_BLOCK_N = 4096
+# Each route's width feasibility follows its estimate; no separate BN whitelist.
+# At BN16384 even the lightest BM1 exceeds the budget: BASE 264 / HOIST 328 KiB.
 
 # Effective working-set model in bytes, not exact compiler allocation or a bound:
 # F = 4*BM*BN (FP32 matrix), V = 4*BN (parameter vector), and C = dtype_size*BM*BN
@@ -153,7 +150,7 @@ def _select_layernorm_launch(
         return fallback
 
     bn = 1 << (N_group - 1).bit_length()
-    if not base_eligible or bn > BASE_MAX_BLOCK_N:
+    if not base_eligible:
         return fallback
     strides = (N_group,) * (3 if has_gate else 2) if row_strides is None else row_strides
     if len(strides) != (3 if has_gate else 2):
@@ -161,9 +158,7 @@ def _select_layernorm_launch(
 
     base_bm = _select_block_m(bn, element_size, has_gate, has_bias, norm_before_gate, hoist=False)
     hoist_bm = (
-        _select_block_m(bn, element_size, has_gate, has_bias, norm_before_gate, hoist=True)
-        if hoist_eligible and bn <= HOIST_MAX_BLOCK_N
-        else None
+        _select_block_m(bn, element_size, has_gate, has_bias, norm_before_gate, hoist=True) if hoist_eligible else None
     )
     if not _offsets_fit(M, bn, base_bm, strides):
         return fallback

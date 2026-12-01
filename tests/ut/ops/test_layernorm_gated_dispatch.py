@@ -180,7 +180,7 @@ class SelectorTests(unittest.TestCase):
         self.assertIsNone(m._select_block_m(8192, 2, True, False, True, hoist=True))
         self.assertIsNone(m._select_block_m(65536, 2, True, False, True, hoist=False))
 
-    def test_common_wide_envelope_and_base_only_bn8192_policy(self):
+    def test_wide_candidates_follow_model_without_bn8192_exception(self):
         m = self.mod
         for width in (513, 1025, 2049):
             bm = {513: 4, 1025: 2, 2049: 1}[width]
@@ -188,10 +188,16 @@ class SelectorTests(unittest.TestCase):
         self.assertEqual(self.select(639, 8193), m.LaunchSpec("FT_BASE", 64))
         self.assertEqual(self.select(639, base_eligible=False), m.LaunchSpec("FT_BASE", 64))
         self.assertEqual(self.select(639, element_size=8), m.LaunchSpec("FT_BASE", 64))
-        # This light mode could fit HOIST1, but the qualification cap keeps
-        # every BN8192 mode BASE-only regardless of M and available P.
-        self.assertEqual(m._select_block_m(8192, 4, False, False, True, hoist=True), 1)
-        self.assertEqual(self.select(639, 8192, element_size=4, has_gate=False), m.LaunchSpec("FT_BASE", 1))
+        # Both precisions admit the light no-gate/no-bias mode. The shared
+        # quarter-wave cutoff chooses BASE at M9 and HOIST at M10 for P40.
+        for size in (2, 4):
+            self.assertEqual(m._select_block_m(8192, size, False, False, True, hoist=True), 1)
+            self.assertEqual(self.select(9, 8192, element_size=size, has_gate=False), m.LaunchSpec("FT_BASE", 1))
+            self.assertEqual(
+                self.select(10, 8192, element_size=size, has_gate=False), m.LaunchSpec("FT_PERSIST_HOIST", 1)
+            )
+            for hoist in (False, True):
+                self.assertIsNone(m._select_block_m(16384, size, False, False, True, hoist=hoist))
         # No fitting BASE candidate retains the upstream fallback, not a BM1 clamp.
         self.assertIsNone(m._select_block_m(8192, 2, True, True, False, hoist=False))
         self.assertEqual(self.select(639, 8192, has_bias=True, norm_before_gate=False), m.LaunchSpec("FT_BASE", 64))
