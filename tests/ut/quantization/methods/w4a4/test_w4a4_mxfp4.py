@@ -9,6 +9,8 @@ from vllm.model_executor.layers.linear import RowParallelLinear
 
 from tests.ut.base import TestBase
 from tests.ut.quantization.conftest_quantization import create_mock_vllm_config
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.quantization.methods.base import AscendMoEScheme
 from vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4 import (
     AscendW4A4MXFP4DynamicFusedMoEMethod,
@@ -440,18 +442,20 @@ class TestAscendW4A4MXFP4MoEMethod(TestBase):
             with self.subTest(fused=fused):
                 self._run_gmm1_keeps_dispatch_quantized_input_until_operator(fused)
 
-    def _make_swiglu_oai_layer(self, *, num_experts: int = 8, swiglu_limit: float = 7.0):
+    def _make_swiglu_oai_layer(
+        self, *, num_experts: int = 8, n: int = 256, packed_k: int = 64, swiglu_limit: float = 7.0
+    ):
         layer = nn.Module()
         layer.activation = MoEActivation.SWIGLUOAI_UNINTERLEAVE
         layer.moe_config = SimpleNamespace(swiglu_limit=swiglu_limit, swiglu_alpha=1.702, swiglu_beta=1.0)
         layer.w13_weight = nn.Parameter(
-            torch.randint(0, 255, (num_experts, 256, 64), dtype=torch.uint8), requires_grad=False
+            torch.randint(0, 255, (num_experts, n, packed_k), dtype=torch.uint8), requires_grad=False
         )
         layer.w2_weight = nn.Parameter(
             torch.randint(0, 255, (num_experts, 128, 128), dtype=torch.uint8), requires_grad=False
         )
         layer.w13_weight_scale = nn.Parameter(
-            torch.randint(0, 255, (num_experts, 256, 4), dtype=torch.uint8), requires_grad=False
+            torch.randint(0, 255, (num_experts, n, 2 * packed_k // 32), dtype=torch.uint8), requires_grad=False
         )
         layer.w2_weight_scale = nn.Parameter(
             torch.randint(0, 255, (num_experts, 128, 8), dtype=torch.uint8), requires_grad=False
@@ -472,10 +476,19 @@ class TestAscendW4A4MXFP4MoEMethod(TestBase):
             ("non_ceil", {}, {}, DynamicMXQuantScaleAlg.MAX_EXPONENT, True),
             ("no_custom_op", {}, {}, DynamicMXQuantScaleAlg.CEIL, False),
             ("too_many_experts", {"num_experts": 1025}, {}, DynamicMXQuantScaleAlg.CEIL, True),
+            ("unsupported_capability", {}, {}, DynamicMXQuantScaleAlg.CEIL, True),
+            ("unaligned_n", {"n": 192, "packed_k": 64}, {}, DynamicMXQuantScaleAlg.CEIL, True),
+            ("unaligned_k", {"n": 256, "packed_k": 96}, {}, DynamicMXQuantScaleAlg.CEIL, True),
+            ("missing_moe_config_bare_layer_limit", {}, {}, DynamicMXQuantScaleAlg.CEIL, True),
         )
         for name, layer_kwargs, config_overrides, scale_alg, custom_op_enabled in cases:
             with self.subTest(case=name):
                 layer = self._make_swiglu_oai_layer(**layer_kwargs)
+                experts, n, packed_k = layer.w13_weight.shape
+                if name == "missing_moe_config_bare_layer_limit":
+                    layer.moe_config = None
+                    layer.swiglu_limit = 7.0
+                device_type = AscendDeviceType.A3 if name == "unsupported_capability" else AscendDeviceType.A5
                 config = self._make_swiglu_oai_vllm_config()
                 if "enable_eplb" in config_overrides:
                     config.parallel_config.enable_eplb = config_overrides["enable_eplb"]
@@ -493,6 +506,10 @@ class TestAscendW4A4MXFP4MoEMethod(TestBase):
                         return_value=scale_alg,
                     ),
                     patch(
+                        "vllm_ascend.quantization.methods.gmm_swiglu_oai.get_current_hardware_profile",
+                        return_value=get_hardware_profile(device_type),
+                    ),
+                    patch(
                         "vllm_ascend.quantization.methods.gmm_swiglu_oai.enable_custom_op",
                         return_value=custom_op_enabled,
                     ),
@@ -501,12 +518,11 @@ class TestAscendW4A4MXFP4MoEMethod(TestBase):
                 ):
                     self.scheme.process_weights_after_loading(layer)
 
-                experts = layer_kwargs.get("num_experts", 8)
                 mock_cast.assert_not_called()
                 self.assertFalse(self.scheme._swiglu_oai_fusion_weight_ready)
                 self.assertFalse(self.scheme.supports_fused_activation(MoEActivation.SWIGLUOAI_UNINTERLEAVE))
-                self.assertEqual(layer.w13_weight.shape, (experts, 64, 256))
-                self.assertEqual(layer.w13_weight_scale.shape, (experts, 2, 256, 2))
+                self.assertEqual(layer.w13_weight.shape, (experts, packed_k, n))
+                self.assertEqual(layer.w13_weight_scale.shape, (experts, packed_k // 32, n, 2))
 
     def test_swiglu_oai_fusion_prepares_weight_and_dispatches_op(self):
         layer = self._make_swiglu_oai_layer()
@@ -540,6 +556,10 @@ class TestAscendW4A4MXFP4MoEMethod(TestBase):
             patch(
                 "vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.get_dynamic_mx_quant_scale_alg",
                 return_value=DynamicMXQuantScaleAlg.CEIL,
+            ),
+            patch(
+                "vllm_ascend.quantization.methods.gmm_swiglu_oai.get_current_hardware_profile",
+                return_value=get_hardware_profile(AscendDeviceType.A5),
             ),
             patch("vllm_ascend.quantization.methods.gmm_swiglu_oai.enable_custom_op", return_value=True),
             patch.object(torch.ops._C_ascend, "gmm_swiglu_oai_mx_quant", create=True, new=Mock()),

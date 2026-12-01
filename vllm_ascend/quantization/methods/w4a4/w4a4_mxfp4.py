@@ -44,11 +44,10 @@ from ..base import (
     require_mx_weight_format,
 )
 from ..gmm_swiglu_oai import (
-    MX_GROUP_SIZE,
     get_layer_swiglu_oai_attrs,
     has_gmm_swiglu_oai_mx_quant,
     supports_gmm_swiglu_oai_attrs,
-    supports_gmm_swiglu_oai_shape,
+    supports_gmm_swiglu_oai_weight_shape,
 )
 from ..registry import register_scheme
 
@@ -242,10 +241,10 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
         activation = getattr(layer, "activation", None)
         if getattr(activation, "value", activation) != MoEActivation.SWIGLUOAI_UNINTERLEAVE.value:
             return False
-        if self.group_size != MX_GROUP_SIZE or layer.w13_weight.ndim != 3:
+        if layer.w13_weight.ndim != 3:
             return False
         experts, n, packed_k = layer.w13_weight.shape
-        if not supports_gmm_swiglu_oai_shape(experts=experts, n=n, k=2 * packed_k):
+        if not supports_gmm_swiglu_oai_weight_shape(group_size=self.group_size, experts=experts, n=n, k=2 * packed_k):
             return False
         limit, alpha, beta = get_layer_swiglu_oai_attrs(layer)
         if not supports_gmm_swiglu_oai_attrs(limit=limit, alpha=alpha, beta=beta):

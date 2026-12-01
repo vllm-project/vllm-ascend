@@ -53,13 +53,13 @@ from ..base import (
     require_mx_weight_format,
 )
 from ..gmm_swiglu_oai import (
-    MIN_FP8_ROWS_PER_EXPERT,
-    MX_GROUP_SIZE,
     has_gmm_swiglu_oai_mx_quant,
     supports_gmm_swiglu_oai_attrs,
-    supports_gmm_swiglu_oai_shape,
+    supports_gmm_swiglu_oai_weight_shape,
 )
 from ..registry import register_scheme
+
+_MIN_AVG_ROWS_PER_EXPERT = 513
 
 
 @register_scheme("W8A8_MXFP8", "linear")
@@ -394,10 +394,9 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
             return False
         experts, k, n = w13.shape
         return (
-            self.group_size == MX_GROUP_SIZE
+            supports_gmm_swiglu_oai_weight_shape(group_size=self.group_size, experts=experts, n=n, k=k)
             and self._dynamic_mx_quant_scale_alg == DynamicMXQuantScaleAlg.CEIL
             and is_internal_npu_format(w13)
-            and supports_gmm_swiglu_oai_shape(experts=experts, n=n, k=k)
             and has_gmm_swiglu_oai_mx_quant()
         )
 
@@ -750,7 +749,7 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
                 beta=mlp_compute_input.swiglu_beta,
             )
             # PR 16147 selects TensorAPI only when floor(M/E) exceeds 512.
-            and mlp_compute_input.hidden_states.shape[0] >= MIN_FP8_ROWS_PER_EXPERT * layer.w13_weight.shape[0]
+            and mlp_compute_input.hidden_states.shape[0] >= _MIN_AVG_ROWS_PER_EXPERT * layer.w13_weight.shape[0]
         ):
             hidden_states, pertoken_scale = self._quant_hidden_states(
                 mlp_compute_input.hidden_states, mlp_compute_input.dynamic_scale
