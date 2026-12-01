@@ -45,6 +45,7 @@ from vllm_ascend.core.recompute_scheduler import (
     RecomputeScheduler,
 )
 from vllm_ascend.patch.platform.patch_balance_schedule import BalanceScheduler
+from vllm_ascend.patch.platform.patch_dyntra_lb_core import DyntraLBDPEngineCoreProc
 from vllm_ascend.utils import vllm_version_is
 
 _UPSTREAM_SCHEDULER = next(
@@ -66,6 +67,7 @@ def _make_scheduler(
     max_async_kv_loads_per_step: int | None = None,
     max_num_inflight_kv_loads: int | None = None,
     async_scheduling: bool = False,
+    policy: str = "fcfs",
     additional_config: dict | None = None,
 ) -> Any:
     cfg = make_dyntra_test_config(
@@ -76,6 +78,7 @@ def _make_scheduler(
     if not with_connector:
         cfg.kv_transfer_config = None
     cfg.scheduler_config.async_scheduling = async_scheduling
+    cfg.scheduler_config.policy = policy
     cfg.scheduler_config.max_num_inflight_kv_loads = max_num_inflight_kv_loads
     if not vllm_version_is("0.34.0"):
         cfg.scheduler_config.max_async_kv_loads_per_step = max_async_kv_loads_per_step
@@ -102,6 +105,7 @@ def _assert_no_kv_load_leaks(scheduler) -> None:
     assert_scheduler_empty(scheduler)
     assert len(scheduler.kv_holding_waiting) == 0
     assert len(scheduler.async_kv_waiting) == 0
+    assert not getattr(scheduler, "_lb_confirmed_sync_req_ids", set())
     assert len(scheduler._inflight_prefills) == 0
     assert len(scheduler._parked_reservations) == 0
     assert scheduler._inflight_prefill_reserved_blocks() == 0
@@ -277,14 +281,15 @@ def test_dyntra_lb_capped_async_kv_load_acceptance(monkeypatch, scheduler_cls):
     for req in (r1, r2, local):
         scheduler.add_request(req)
 
-    # Consecutive prepare_dyntra_lb_step calls must not allocate or start loads.
+    # Consecutive prepare_dyntra_lb_step calls must not allocate or start loads,
+    # and unready async_kv_waiting requests are excluded from LB candidates.
     for _ in range(2):
         candidates = scheduler.prepare_dyntra_lb_step()
         assert external_alloc_req_ids == []
         assert r1.status == RequestStatus.WAITING
         assert r2.status == RequestStatus.WAITING
         assert list(scheduler.async_kv_waiting) == [r1, r2]
-        assert candidates == [r1, r2, local]
+        assert candidates == [local]
 
     # Whitelist only the local request (1 block); remote requests have 3 blocks.
     local_blks = get_dyntra_lb_request_block_num(scheduler, local)
@@ -313,7 +318,8 @@ def test_dyntra_lb_capped_async_kv_load_acceptance(monkeypatch, scheduler_cls):
         out1,
         create_model_runner_output([local], finished_recving={r1.request_id}),
     )
-    scheduler.prepare_dyntra_lb_step()
+    candidates_step2 = scheduler.prepare_dyntra_lb_step()
+    assert candidates_step2 == [r1]
     assert external_alloc_req_ids == [r1.request_id]
     scheduler.modifications = {"out_blk": [], "in_blk": [], "freeze": False}
     out2 = scheduler.schedule()
@@ -333,7 +339,8 @@ def test_dyntra_lb_capped_async_kv_load_acceptance(monkeypatch, scheduler_cls):
         out2,
         create_model_runner_output([local], finished_recving={r2.request_id}),
     )
-    scheduler.prepare_dyntra_lb_step()
+    candidates_step3 = scheduler.prepare_dyntra_lb_step()
+    assert candidates_step3 == [r1, r2]
     scheduler.modifications = {"out_blk": [], "in_blk": [remote_blks], "freeze": False}
     out3 = scheduler.schedule()
     assert r1 in scheduler.running
@@ -379,7 +386,7 @@ def test_dyntra_lb_inflight_cap_only_full_batch_and_empty_whitelist():
     out2 = sched_inflight.schedule()
     for req in remotes:
         sched_inflight.add_request(req)
-    sched_inflight.prepare_dyntra_lb_step()
+    assert sched_inflight.prepare_dyntra_lb_step() == []
     assert all(req.status == RequestStatus.WAITING for req in remotes)
 
     sched_inflight.update_from_output(out2, create_model_runner_output([local2]))
@@ -403,12 +410,305 @@ def test_dyntra_lb_inflight_cap_only_full_batch_and_empty_whitelist():
 
     r_only = create_request(20, num_tokens=block_size * 3, block_size=block_size, do_remote_prefill=True)
     sched_empty.add_request(r_only)
-    sched_empty.prepare_dyntra_lb_step()
+    assert sched_empty.prepare_dyntra_lb_step() == []
     sched_empty.modifications = {"out_blk": [], "in_blk": [], "freeze": False}
     out_empty = sched_empty.schedule()
     assert out_empty.total_num_scheduled_tokens == 0
     assert r_only.status == RequestStatus.WAITING_FOR_REMOTE_KVS
     assert r_only in sched_empty.kv_holding_waiting
+
+
+def test_dyntra_lb_load_cap_excludes_async_kv_waiting_from_balance_swap():
+    """Unready async_kv_waiting requests must not enter LB candidates or swap out running requests."""
+    block_size = 16
+    scheduler = _make_scheduler(
+        DyntraLBScheduler,
+        max_num_seqs=1,
+        max_num_batched_tokens=512,
+        block_size=block_size,
+        max_num_inflight_kv_loads=2,
+    )
+    scheduler._lb_kv_prefetch_enabled = True
+
+    running_req = create_request(1, num_tokens=block_size * 16, block_size=block_size, do_remote_prefill=False)
+    scheduler.add_request(running_req)
+    out1 = scheduler.schedule()
+    scheduler.update_from_output(out1, create_model_runner_output([running_req]))
+    assert scheduler.running == [running_req]
+
+    unready_remote = create_request(2, num_tokens=block_size, block_size=block_size, do_remote_prefill=True)
+    scheduler.add_request(unready_remote)
+    assert list(scheduler.async_kv_waiting) == [unready_remote]
+
+    # Core guard: unready_remote is excluded from candidates. Passing the resulting
+    # empty waiting list into _balance_load() illustrates that rank 0 will not swap
+    # out running_req while unready_remote starts its async load in schedule().
+    candidates = scheduler.prepare_dyntra_lb_step()
+    assert candidates == []
+    running_blks = get_dyntra_lb_request_block_num(scheduler, running_req)
+    peer_blks = get_dyntra_lb_request_block_num(scheduler, unready_remote)
+    waiting_blks = [get_dyntra_lb_request_block_num(scheduler, req) for req in candidates]
+    safe_mods = DyntraLBDPEngineCoreProc._balance_load(
+        [([running_blks, *waiting_blks], 1), ([peer_blks], 1)],
+        dev_num=2,
+        max_num_seqs=1,
+        threshold=5,
+    )
+    assert safe_mods[0]["out_blk"] == []
+    assert safe_mods[0]["in_blk"] == []
+
+    scheduler.modifications = safe_mods[0]
+    out2 = scheduler.schedule()
+    assert scheduler.running == [running_req]
+    assert running_req.request_id in out2.num_scheduled_tokens
+    assert unready_remote.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert unready_remote in scheduler.kv_holding_waiting
+
+
+@pytest.mark.parametrize("scheduler_cls", [DyntraLBScheduler, DyntraLBRecomputeScheduler])
+@pytest.mark.parametrize("policy", ["fcfs", "priority"])
+def test_dyntra_lb_tracks_non_async_false_positive_without_queue_move(
+    scheduler_cls: type[Any],
+    policy: str,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A may_load_async false positive stays in async_kv_waiting and enters LB candidates once confirmed sync."""
+    block_size = 16
+    scheduler = _make_scheduler(
+        scheduler_cls,
+        max_num_seqs=4,
+        max_num_batched_tokens=512,
+        block_size=block_size,
+        max_num_inflight_kv_loads=2,
+        policy=policy,
+    )
+    scheduler._lb_kv_prefetch_enabled = True
+
+    w_early = create_request(1, num_tokens=block_size, block_size=block_size, do_remote_prefill=False)
+    fp_mid = create_request(2, num_tokens=block_size * 2, block_size=block_size, do_remote_prefill=True)
+    w_late = create_request(3, num_tokens=block_size, block_size=block_size, do_remote_prefill=False)
+    if policy == "priority":
+        w_early.priority, fp_mid.priority, w_late.priority = 0, 1, 2
+        w_early.arrival_time, fp_mid.arrival_time, w_late.arrival_time = 3.0, 2.0, 1.0
+    else:
+        w_early.arrival_time, fp_mid.arrival_time, w_late.arrival_time = 1.0, 2.0, 3.0
+
+    orig_match = scheduler.connector.get_num_new_matched_tokens
+
+    def match_with_false_positive(request, num_computed_tokens):
+        if request.request_id == fp_mid.request_id:
+            return 0, False
+        return orig_match(request, num_computed_tokens)
+
+    monkeypatch.setattr(scheduler.connector, "get_num_new_matched_tokens", match_with_false_positive)
+
+    for req in (w_late, fp_mid, w_early) if policy == "priority" else (w_early, fp_mid, w_late):
+        scheduler.add_request(req)
+    assert list(scheduler.async_kv_waiting) == [fp_mid]
+    assert list(scheduler.waiting) == [w_early, w_late]
+
+    # Step 1: fp_mid starts unconfirmed in async_kv_waiting (excluded from candidates).
+    # Under freeze=True, schedule() confirms load_kv_async=False via _set_kv_fetch_stage
+    # without moving queues, so fp_mid stays in async_kv_waiting and is marked sync-ready.
+    assert scheduler.prepare_dyntra_lb_step() == [w_early, w_late]
+    scheduler.modifications = {"out_blk": [], "in_blk": [], "freeze": True}
+    out1 = scheduler.schedule()
+    assert out1.total_num_scheduled_tokens == 0
+    assert list(scheduler.async_kv_waiting) == [fp_mid]
+    assert list(scheduler.waiting) == [w_early, w_late]
+    assert fp_mid.request_id in scheduler._lb_confirmed_sync_req_ids
+    assert fp_mid in scheduler.deferred_waiting
+
+    # Step 2: fp_mid now enters LB candidates in exact schedule order and admits when whitelisted.
+    assert scheduler.prepare_dyntra_lb_step() == [w_early, fp_mid, w_late]
+    fp_blks = get_dyntra_lb_request_block_num(scheduler, fp_mid)
+    scheduler.modifications = {"out_blk": [], "in_blk": [fp_blks], "freeze": False}
+    out2 = scheduler.schedule()
+    assert scheduler.running == [fp_mid]
+    assert fp_mid.request_id not in scheduler._lb_confirmed_sync_req_ids
+    assert fp_mid not in scheduler.deferred_waiting
+    assert out2.num_scheduled_tokens[fp_mid.request_id] == block_size * 2
+
+
+@pytest.mark.parametrize("scheduler_cls", [DyntraLBScheduler, DyntraLBRecomputeScheduler])
+def test_dyntra_lb_sync_to_async_flip_avoids_waiting_hol_blocking(
+    scheduler_cls: type[Any],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A sync-confirmed async_kv_waiting request reverting to load_kv_async=True must not HOL-block self.waiting."""
+    block_size = 16
+    scheduler = _make_scheduler(
+        scheduler_cls,
+        max_num_seqs=4,
+        max_num_batched_tokens=512,
+        block_size=block_size,
+        max_num_inflight_kv_loads=1,
+    )
+    scheduler._lb_kv_prefetch_enabled = True
+
+    # Occupy the single in-flight async KV load slot.
+    inflight_req = create_request(1, num_tokens=block_size * 3, block_size=block_size, do_remote_prefill=True)
+    scheduler.add_request(inflight_req)
+    scheduler.schedule()
+    assert inflight_req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert not scheduler._admits_inflight_kv_load()
+
+    flip_req = create_request(2, num_tokens=block_size * 2, block_size=block_size, do_remote_prefill=True)
+    local_req = create_request(3, num_tokens=block_size, block_size=block_size, do_remote_prefill=False)
+    flip_req.arrival_time, local_req.arrival_time = 1.0, 2.0
+
+    flip_is_async = False
+    orig_match = scheduler.connector.get_num_new_matched_tokens
+
+    def toggling_match(request, num_computed_tokens):
+        if request.request_id == flip_req.request_id:
+            if flip_is_async:
+                return block_size, True
+            return 0, False
+        return orig_match(request, num_computed_tokens)
+
+    monkeypatch.setattr(scheduler.connector, "get_num_new_matched_tokens", toggling_match)
+
+    scheduler.add_request(flip_req)
+    scheduler.add_request(local_req)
+    assert list(scheduler.async_kv_waiting) == [flip_req]
+    assert list(scheduler.waiting) == [local_req]
+
+    # Step 1: flip_req looks non-async under freeze=True -> marked sync-ready in async_kv_waiting.
+    assert scheduler.prepare_dyntra_lb_step() == [local_req]
+    scheduler.modifications = {"out_blk": [], "in_blk": [], "freeze": True}
+    scheduler.schedule()
+    assert flip_req.request_id in scheduler._lb_confirmed_sync_req_ids
+    assert scheduler.prepare_dyntra_lb_step() == [flip_req, local_req]
+
+    # Step 2: local prefix cache eviction flips flip_req back to load_kv_async=True while
+    # the in-flight cap (1) is still full. Because flip_req remained in async_kv_waiting,
+    # the cap gate yields (take_async_kv=False) instead of breaking, so local_req still admits
+    # and flip_req's sync-ready mark is revoked for subsequent LB steps.
+    flip_is_async = True
+    local_blks = get_dyntra_lb_request_block_num(scheduler, local_req)
+    flip_blks = get_dyntra_lb_request_block_num(scheduler, flip_req)
+    scheduler.modifications = {"out_blk": [], "in_blk": [flip_blks, local_blks], "freeze": False}
+    out2 = scheduler.schedule()
+
+    assert scheduler.running == [local_req]
+    assert out2.num_scheduled_tokens[local_req.request_id] == block_size
+    assert list(scheduler.async_kv_waiting) == [flip_req]
+    assert flip_req.request_id not in scheduler._lb_confirmed_sync_req_ids
+    assert scheduler.prepare_dyntra_lb_step() == []
+
+
+@pytest.mark.parametrize("policy", ["fcfs", "priority"])
+def test_dyntra_lb_excludes_confirmed_sync_behind_unready_async_head(
+    policy: str,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A confirmed-sync request behind an unready async head stays out of LB candidates until reachable."""
+    block_size = 16
+    scheduler = _make_scheduler(
+        DyntraLBScheduler,
+        max_num_seqs=4,
+        max_num_batched_tokens=512,
+        block_size=block_size,
+        max_num_inflight_kv_loads=1,
+        policy=policy,
+    )
+    scheduler._lb_kv_prefetch_enabled = True
+
+    # Occupy the single in-flight async KV load slot.
+    inflight_req = create_request(1, num_tokens=block_size * 3, block_size=block_size, do_remote_prefill=True)
+    scheduler.add_request(inflight_req)
+    out0 = scheduler.schedule()
+    assert inflight_req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert not scheduler._admits_inflight_kv_load()
+
+    fp_req = create_request(2, num_tokens=block_size * 2, block_size=block_size, do_remote_prefill=True)
+    blocker_req = create_request(3, num_tokens=block_size * 2, block_size=block_size, do_remote_prefill=True)
+    if policy == "priority":
+        blocker_req.priority, fp_req.priority = 0, 1
+        blocker_req.arrival_time, fp_req.arrival_time = 2.0, 1.0
+    else:
+        blocker_req.arrival_time, fp_req.arrival_time = 1.0, 2.0
+
+    orig_match = scheduler.connector.get_num_new_matched_tokens
+    blocker_not_ready = True
+
+    def staged_match(request, num_computed_tokens):
+        if request.request_id == fp_req.request_id:
+            return 0, False
+        if request.request_id == blocker_req.request_id and blocker_not_ready and policy == "fcfs":
+            return None, False
+        return orig_match(request, num_computed_tokens)
+
+    monkeypatch.setattr(scheduler.connector, "get_num_new_matched_tokens", staged_match)
+
+    if policy == "priority":
+        # Under priority, fp_req is confirmed sync first, then higher-priority blocker_req arrives ahead of it.
+        scheduler.add_request(fp_req)
+        scheduler.prepare_dyntra_lb_step()
+        scheduler.modifications = {"out_blk": [], "in_blk": [], "freeze": True}
+        scheduler.schedule()
+        assert fp_req.request_id in scheduler._lb_confirmed_sync_req_ids
+        assert scheduler.prepare_dyntra_lb_step() == [fp_req]
+        scheduler.add_request(blocker_req)
+    else:
+        # Under FCFS, blocker_req returns ext_tokens=None on step 1, letting fp_req confirm sync behind it.
+        scheduler.add_request(blocker_req)
+        scheduler.add_request(fp_req)
+        scheduler.prepare_dyntra_lb_step()
+        scheduler.modifications = {"out_blk": [], "in_blk": [], "freeze": True}
+        scheduler.schedule()
+        assert fp_req.request_id in scheduler._lb_confirmed_sync_req_ids
+        blocker_not_ready = False
+
+    assert list(scheduler.async_kv_waiting) == [blocker_req, fp_req]
+    # blocker_req is unready ahead of fp_req, so fp_req must not enter LB candidates yet.
+    assert scheduler.prepare_dyntra_lb_step() == []
+
+    # Free the in-flight slot by finishing inflight_req's transfer and admitting it;
+    # blocker_req starts its async load and leaves async_kv_waiting, exposing fp_req as the new head.
+    scheduler.update_from_output(out0, create_model_runner_output([], finished_recving={inflight_req.request_id}))
+    assert scheduler.prepare_dyntra_lb_step() == [inflight_req]
+    inflight_blks = get_dyntra_lb_request_block_num(scheduler, inflight_req)
+    scheduler.modifications = {"out_blk": [], "in_blk": [inflight_blks], "freeze": False}
+    scheduler.schedule()
+    assert blocker_req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert list(scheduler.async_kv_waiting) == [fp_req]
+    assert scheduler.prepare_dyntra_lb_step() == [fp_req]
+
+
+def test_dyntra_lb_prefetch_moves_requests_from_async_kv_waiting_and_tracks_retry():
+    """Unit-test uncapped _run_lb_kv_prefetch branches for kv_holding retries and defensive async_kv_waiting."""
+    block_size = 16
+    scheduler = _make_scheduler(
+        DyntraLBScheduler,
+        max_num_seqs=4,
+        max_num_batched_tokens=512,
+        block_size=block_size,
+    )
+    scheduler._lb_kv_prefetch_enabled = True
+
+    # h_req simulates a kv_holding_waiting request retrying after a failed load cleared num_computed_tokens.
+    h_req = create_request(1, num_tokens=block_size * 2, block_size=block_size, do_remote_prefill=True)
+    # a_req exercises the defensive async_kv_waiting migration branch (unreachable under caps due to early return).
+    a_req = create_request(2, num_tokens=block_size * 2, block_size=block_size, do_remote_prefill=True)
+    w_req = create_request(3, num_tokens=block_size * 2, block_size=block_size, do_remote_prefill=True)
+    h_req.arrival_time, a_req.arrival_time, w_req.arrival_time = 0.5, 1.0, 2.0
+    for req in (h_req, a_req, w_req):
+        scheduler.requests[req.request_id] = req
+    scheduler.kv_holding_waiting.add_request(h_req)
+    scheduler.async_kv_waiting.add_request(a_req)
+    scheduler.waiting.add_request(w_req)
+
+    not_ready = scheduler._run_lb_kv_prefetch()
+    assert not_ready == set()
+    assert [req.status for req in (h_req, a_req, w_req)] == [RequestStatus.WAITING_FOR_REMOTE_KVS] * 3
+    assert list(scheduler.async_kv_waiting) == []
+    assert list(scheduler.waiting) == []
+    assert list(scheduler.kv_holding_waiting) == [h_req, a_req, w_req]
+    assert h_req in scheduler.deferred_waiting
+    assert a_req in scheduler.deferred_waiting
+    assert w_req in scheduler.deferred_waiting
 
 
 @pytest.mark.skipif(vllm_version_is("0.34.0"), reason="max_async_kv_loads_per_step requires vLLM main")
