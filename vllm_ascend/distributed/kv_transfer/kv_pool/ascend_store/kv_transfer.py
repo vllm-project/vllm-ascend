@@ -945,6 +945,32 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             return 1
         return self.put_step
 
+    def block_write_sharding(self, group_id: int = 0) -> tuple[int, int]:
+        """Return (shard_rank, shard_size) selecting the blocks this rank publishes.
+
+        With DCP (dcp_size > 1) the KV of every logical block is stored as one
+        context shard per dcp rank (interleaved layout): each rank owns a shard
+        of EVERY block, and a lookup counts a block as a hit only when all dcp
+        shards exist. Each rank therefore publishes every block under its own
+        @dcp key, and chunk-level sharding does not apply. TP replicas sharing a
+        dcp rank issue identical keys, which the backend deduplicates through
+        requires_exists_before_put.
+
+        Without DCP, blocks are distributed across PCP ranks and KV-head TP
+        replicas (put_step) so that each block is written exactly once:
+            PCP=2, TP=4, KV heads=2, tp_replicas=2:
+            PCP  TP (KV 0 / KV 1)  shard_rank  filtered candidates
+             0        0 / 2            0      0, 4, ...
+             0        1 / 3            1      1, 5, ...
+             1        0 / 2            2      2, 6, ...
+             1        1 / 3            3      3, 7, ...
+        """
+        if self.dcp_size > 1:
+            return 0, 1
+        tp_replicas = self._tp_replicas(group_id)
+        shard_rank = self.pcp_rank * tp_replicas + self.tp_rank % tp_replicas
+        return shard_rank, self.pcp_size * tp_replicas
+
     def _handle_stored_request(self, req_meta: ReqMeta) -> bool:
         """Store missing KV chunks; log validation/PUT failures and return False."""
         if req_meta.can_save is False:
@@ -1009,19 +1035,11 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             ) -> bool:
                 return not should_skip(start, start + group_block_size, save_start)
 
-            tp_replicas = self._tp_replicas(group_id)
-            # PCP=2, TP=4, KV heads=2, tp_replicas=2:
-            # PCP  TP (KV 0 / KV 1)  shard_rank  filtered candidates
-            #  0        0 / 2            0      0, 4, ...
-            #  0        1 / 3            1      1, 5, ...
-            #  1        0 / 2            2      2, 6, ...
-            #  1        1 / 3            3      3, 7, ...
             if group_id in self.sharded_mamba_group_ids:
                 # Each TP/PCP rank saves its own head shard for every candidate checkpoint.
                 shard_rank, shard_size = 0, 1
             else:
-                shard_rank = self.pcp_rank * tp_replicas + self.tp_rank % tp_replicas
-                shard_size = self.pcp_size * tp_replicas
+                shard_rank, shard_size = self.block_write_sharding(group_id)
             iterator = self.token_database.process_token_key_strings_with_block_ids(
                 token_len,
                 req_meta.block_hashes,

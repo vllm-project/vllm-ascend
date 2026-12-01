@@ -146,10 +146,29 @@ class TestAscendStoreKVEvents(unittest.TestCase):
         worker.dcp_size = 2
         worker.sharded_mamba_group_ids = set()
         worker.group_uses_align_state = [False]
-        self.assertEqual(factor(worker, 0), 2)
+        # Under DCP every rank writes every block under its own @dcp key, so
+        # the quorum is all workers; a larger factor would publish BlockStored
+        # after the first shard and then again after the remaining shards.
+        self.assertEqual(factor(worker, 0), 1)
 
         worker.use_kvpp = True
         self.assertEqual(factor(worker, 0), 1)
+
+    def test_dcp_block_stored_publishes_once_after_all_shards(self):
+        # TP1/PCP2/DCP2: two workers each write the same block under their own
+        # @dcp key. The event must not publish after the first shard lands,
+        # and must not publish again after the second.
+        event = _cpu_event(b"block", group_idx=0)
+        combined = AscendStoreKVEvents(num_workers=1, group_tp_replication_factors=(1,))
+        combined.add_events([event])
+        self.assertEqual(combined.pop_common_events(), [])
+
+        second = AscendStoreKVEvents(num_workers=1, group_tp_replication_factors=(1,))
+        second.add_events([event])
+        combined.add_events(second.get_all_events())
+        combined.increment_workers(1)
+        self.assertEqual(combined.pop_common_events(), [event])
+        self.assertEqual(combined.pop_common_events(), [])
 
 
 class TestLookupKeyServer(unittest.TestCase):

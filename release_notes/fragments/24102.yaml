@@ -1,0 +1,18 @@
+pr: 24102
+entries:
+  - category: bugfix
+    text: >-
+      Fixed AscendStore KV pool prefix lookups always missing on PCP+DCP
+      co-stacked deployments (e.g. TP2/PCP8/DCP8): every block is now written
+      under each rank's own DCP shard key, so pooled prefixes are found again
+      instead of being fully recomputed.
+  - category: bugfix
+    text: >-
+      Fixed duplicate BlockStored KV-cache events under DCP with KV cache
+      events enabled; a pooled block is now published exactly once, after all
+      of its DCP shards have landed.
+  - category: bugfix
+    text: >-
+      Fixed KV pool lookups for head-sharded Mamba/KDA state (e.g. Kimi K3)
+      under stacked PCP/DCP; lookups now check only the (head, DCP) shard
+      pairs that ranks actually write.

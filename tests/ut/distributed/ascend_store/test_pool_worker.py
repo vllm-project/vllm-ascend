@@ -458,6 +458,51 @@ class TestPCPPoolWorker(unittest.TestCase):
                 self.assertEqual(worker.metadata[0].head_or_tp_rank, 0 if use_layerwise else 1)
                 self.assertEqual(worker.get_group_tp_size(0), 2)
 
+    def test_sharded_mamba_dcp_lookup_checks_only_written_head_dcp_pairs(self):
+        # Head-sharded KDA state with TP1/PCP2/DCP2: each rank writes only its
+        # own (head_or_tp_rank, dcp) diagonal pair, so a lookup requiring the
+        # full head x dcp product misses prefixes whose shards are all stored.
+        plan = SimpleNamespace(
+            kv_cache_groups=[
+                KVCacheGroupSpec(
+                    ["model.layers.0.attn"],
+                    MambaSpec(
+                        block_size=16,
+                        shapes=((8,),),
+                        dtypes=(torch.float32,),
+                        mamba_cache_mode="align",
+                    ),
+                )
+            ]
+        )
+        worker = make_worker(
+            self,
+            kv_cache_config=plan,
+            num_layers=1,
+            tp_size=1,
+            pcp_size=2,
+            pcp_rank=0,
+            dcp_size=2,
+            dcp_rank=0,
+        )
+        self.assertEqual(worker.sharded_mamba_group_ids, {0})
+
+        def head_dcp_pair(key: str) -> tuple[int, int]:
+            head = int(key.split("@head_or_tp_rank:")[1].split("@")[0])
+            dcp = int(key.split("@dcp:")[1].split("@")[0])
+            return head, dcp
+
+        key = worker.token_database._make_key_by_hash("h0").to_string()
+        expanded = worker._expand_lookup_keys_by_rank([key], 0)
+        self.assertEqual({head_dcp_pair(expanded_key) for expanded_key in expanded}, {(0, 0), (1, 1)})
+
+        # The store holds only the diagonal pairs each rank actually wrote.
+        def exists(keys: list[str]) -> list[int]:
+            return [1 if head == dcp else 0 for head, dcp in map(head_dcp_pair, keys)]
+
+        worker.m_store.exists.side_effect = exists
+        self.assertEqual(worker.lookup_scheduler(32, ["h0", "h1"]), StoreLookupResult(32))
+
     def test_dspark_draft_pool_exclusion_requires_layerwise_reuse(self):
         target_names = [f"model.layers.{index}.attn" for index in range(4)]
         draft_names = [f"draft.layers.{index}.attn" for index in range(4, 6)]
@@ -4670,6 +4715,9 @@ class TestKVPoolWorkerTpMismatch(unittest.TestCase):
                         send_thread = MagicMock(spec=KVCacheStoreSendingThread)
                         send_thread.is_live_store_job.return_value = True
                         send_thread.get_saved_offset.return_value = saved_offset
+                        # Production resolves sharding via the sending thread;
+                        # mirror the non-DCP PCP rotation (put_step == 1) here.
+                        send_thread.block_write_sharding.return_value = (pcp_rank, pcp_size)
                         send_thread.lookup.side_effect = lambda keys: [False] * len(keys)
                         send_thread.get_event_token_ids.side_effect = lambda req, start, end: req.get_event_token_ids(
                             start, end
@@ -4771,6 +4819,9 @@ class TestKVPoolWorkerTpMismatch(unittest.TestCase):
                 send_thread.is_live_store_job.return_value = True
                 send_thread.get_saved_offset.return_value = 0
                 send_thread.lookup.return_value = [False, True]
+                # Production resolves sharding via the sending thread; this
+                # worker is single-PCP so every block belongs to this rank.
+                send_thread.block_write_sharding.return_value = (0, 1)
                 worker.kv_send_thread = send_thread
                 req = ReqMeta(
                     req_id="r1",
@@ -4796,6 +4847,9 @@ class TestKVPoolWorkerTpMismatch(unittest.TestCase):
         send_thread = MagicMock(spec=KVCacheStoreSendingThread)
         send_thread.is_live_store_job.return_value = True
         send_thread.get_saved_offset.return_value = 0
+        # Production resolves sharding via the sending thread; this worker is
+        # single-PCP so every block belongs to this rank.
+        send_thread.block_write_sharding.return_value = (0, 1)
         # Two sub-keys per block: block 0 exists, block 1 is missing.
         send_thread.lookup.return_value = [True, True, False, False]
         send_thread.get_event_token_ids.side_effect = lambda req, start, end: req.get_event_token_ids(start, end)
@@ -4826,6 +4880,9 @@ class TestKVPoolWorkerTpMismatch(unittest.TestCase):
         send_thread = MagicMock(spec=KVCacheStoreSendingThread)
         send_thread.is_live_store_job.return_value = True
         send_thread.get_saved_offset.return_value = 0
+        # Production resolves sharding via the sending thread; this worker is
+        # single-PCP so every block belongs to this rank.
+        send_thread.block_write_sharding.return_value = (0, 1)
         # One missing sub-key in each block; only block 0 is repaired.
         send_thread.lookup.return_value = [False, True, False, True]
         send_thread.get_event_token_ids.side_effect = lambda req, start, end: req.get_event_token_ids(start, end)
