@@ -212,6 +212,8 @@ variants:
       - '1024'
       - '--host'
       - 0.0.0.0
+      - '--served-model-name'
+      - dsv4
       - '--tokenizer-mode'
       - deepseek_v4
       - '--reasoning-parser'
