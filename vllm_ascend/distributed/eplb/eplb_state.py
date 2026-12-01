@@ -371,6 +371,8 @@ class AscendEplbState(_eplb_state.EplbState):
         self._propagate_shared_tensors(model, unpadded)
         if self.should_record_tensor is not None:
             self.should_record_tensor.fill_(False)
+        if self.allgather_source_record_tensor is not None:
+            self.allgather_source_record_tensor.fill_(False)
         self.model_states[hash_config_cached(model_config)] = _eplb_state.EplbModelState(
             physical_to_logical_map=p2l,
             physical_to_logical_map_buffer=p2l,

@@ -11,7 +11,9 @@ import torch.nn as nn
 import vllm.distributed.eplb.eplb_state as upstream_eplb_state
 
 from vllm_ascend.ascend_config import EplbConfig
-from vllm_ascend.distributed.eplb.eplb_state import AscendEplbLayerState
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.distributed.eplb.eplb_state import AscendEplbLayerState, AscendEplbState
 from vllm_ascend.distributed.eplb.placement import (
     ACTIVE_STATIC_CONTROLLER,
     apply_static_rows_to_model,
@@ -285,3 +287,33 @@ def test_static_controller_modes_pp_and_log_balancedness(tmp_path):
         assert bool(log_ctrl.state.should_record_tensor.item()) is True
         log_ctrl.step(is_dummy=True, is_profile=True)
         assert log_ctrl.state.expert_rearrangement_step == 2
+
+
+def test_static_log_model_starts_with_allgather_source_gate_closed():
+    parallel_cfg = SimpleNamespace(
+        enable_eplb=True,
+        enable_elastic_ep=False,
+        num_ubatches=1,
+        eplb_config=SimpleNamespace(policy="stair", log_balancedness=True, log_balancedness_interval=2),
+    )
+    model = _FakeMoEModel(1, num_logical=4, num_redundant=2)
+    ep_group = SimpleNamespace(world_size=2, rank_in_group=0, cpu_group=_FakeCpuGroup(0, 2))
+    with (
+        patch("vllm_ascend.distributed.eplb.eplb_state.get_ep_group", return_value=ep_group),
+        patch(
+            "vllm_ascend.distributed.eplb.eplb_state.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType.A5),
+        ),
+    ):
+        state = AscendEplbState(parallel_cfg, torch.device("cpu"))
+        apply_static_rows_to_model(
+            model,
+            [[3, 0, 1, 0, 2, 1]],
+            2,
+            0,
+            torch.device("cpu"),
+            log_state=state,
+            model_config=SimpleNamespace(model="t", compile_factors=lambda: ["t"]),
+        )
+    assert state.should_record_tensor is not None and not bool(state.should_record_tensor.item())
+    assert state.allgather_source_record_tensor is not None and not bool(state.allgather_source_record_tensor.item())
