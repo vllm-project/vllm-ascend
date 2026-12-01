@@ -2003,6 +2003,97 @@ class TestMemcacheBackendMethods(unittest.TestCase):
         self.assertIn("k1", error_log)
         self.assertIn("-1", error_log)
 
+    def test_get_chunks_by_bytes_and_segments(self):
+        b = self._make_backend()
+        calls = []
+
+        def fake_get(keys, addrs, sizes, direction):
+            calls.append((list(keys), direction))
+            return [0] * len(keys)
+
+        b.store.batch_get_into_layers.side_effect = fake_get
+        keys = ["k0", "k1", "k2", "k3"]
+        addrs = [[1, 2], [3, 4], [5, 6], [7, 8]]
+        sizes = [[60, 60], [60, 60], [200, 10], [10, 10]]
+        with (
+            patch.object(memcache_module, "_MEMCACHE_BATCH_MAX_BYTES", 150),
+            patch.object(memcache_module, "_MEMCACHE_BATCH_MAX_SEGMENTS", 100),
+        ):
+            res = b.get(keys, addrs, sizes)
+        self.assertEqual(res, [0, 0, 0, 0])
+        self.assertEqual(
+            calls,
+            [
+                (["k0"], MmcDirect.COPY_G2L.value),
+                (["k1"], MmcDirect.COPY_G2L.value),
+                (["k2"], MmcDirect.COPY_G2L.value),
+                (["k3"], MmcDirect.COPY_G2L.value),
+            ],
+        )
+
+        # High-scatter small keys must also be split by segment cap.
+        calls.clear()
+        with (
+            patch.object(memcache_module, "_MEMCACHE_BATCH_MAX_BYTES", 10**9),
+            patch.object(memcache_module, "_MEMCACHE_BATCH_MAX_SEGMENTS", 4),
+        ):
+            res = b.get(keys, addrs, sizes)
+        self.assertEqual(res, [0, 0, 0, 0])
+        self.assertEqual(
+            calls,
+            [
+                (["k0", "k1"], MmcDirect.COPY_G2L.value),
+                (["k2", "k3"], MmcDirect.COPY_G2L.value),
+            ],
+        )
+
+    def test_put_chunks_by_bytes_and_segments(self):
+        b = self._make_backend()
+        calls = []
+
+        def fake_put(keys, addrs, sizes, direction):
+            calls.append((list(keys), direction))
+            return [0] * len(keys)
+
+        b.store.batch_put_from_layers.side_effect = fake_put
+        keys = ["k0", "k1", "k2"]
+        addrs = [[1, 2, 3], [4, 5, 6], [7, 8, 9]]
+        sizes = [[40, 40, 20], [40, 40, 20], [10, 10, 10]]
+        with (
+            patch.object(memcache_module, "_MEMCACHE_BATCH_MAX_BYTES", 150),
+            patch.object(memcache_module, "_MEMCACHE_BATCH_MAX_SEGMENTS", 5),
+        ):
+            res = b.put(keys, addrs, sizes)
+        self.assertEqual(res, [True, True, True])
+        self.assertEqual(
+            calls,
+            [
+                (["k0"], MmcDirect.COPY_L2G.value),
+                (["k1"], MmcDirect.COPY_L2G.value),
+                (["k2"], MmcDirect.COPY_L2G.value),
+            ],
+        )
+
+    def test_batch_get_into_buffers_chunks_by_bytes(self):
+        b = self._make_backend()
+        calls = []
+
+        def fake_get_into(keys, addrs, sizes, direction):
+            calls.append((list(keys), list(sizes), direction))
+            return [0] * len(keys)
+
+        b.store.batch_get_into.side_effect = fake_get_into
+        with patch.object(memcache_module, "_MEMCACHE_BATCH_MAX_BYTES", 100):
+            res = b.batch_get_into_buffers(["k0", "k1", "k2"], [10, 20, 30], [60, 60, 30])
+        self.assertEqual(res, [0, 0, 0])
+        self.assertEqual(
+            calls,
+            [
+                (["k0"], [60], MmcDirect.COPY_G2L.value),
+                (["k1", "k2"], [60, 30], MmcDirect.COPY_G2L.value),
+            ],
+        )
+
     def test_put_from_exception(self):
         b = self._make_backend()
         b.store.put_from.side_effect = RuntimeError("backend fail")

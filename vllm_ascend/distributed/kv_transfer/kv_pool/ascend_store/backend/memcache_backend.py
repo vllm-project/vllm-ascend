@@ -2,6 +2,7 @@
 import os
 import threading
 import time
+from collections.abc import Iterator
 from enum import Enum
 from typing import Any
 
@@ -63,6 +64,43 @@ def require_hisparse_host_tcp() -> None:
 MEMCACHE_THREAD_START_WAIT_S = 0.1
 MEMCACHE_SSD_MEDIA_TYPE = 2
 _HISPARSE_GET_MAX_BYTES = 256 * 1024 * 1024
+# Bound each bulk MemCache SDK call (batch_get_into_layers /
+# batch_put_from_layers / batch_get_into) by payload bytes and scatter
+# segment count so every call holds a bounded lease and avoids saturating
+# HCOM host_tcp queues (default MF_HCOM_SQ_SIZE/RQ_SIZE=512), which triggers
+# bidirectional HCOM IO timeout deadlocks on high-scatter transfers such as
+# GLM-5.3-Flash non-layerwise (209 segments/key).
+_MEMCACHE_BATCH_MAX_BYTES = 128 * 1024 * 1024
+_MEMCACHE_BATCH_MAX_SEGMENTS = 512
+
+
+def _iter_bulk_slices(
+    item_bytes: list[int],
+    item_segments: list[int],
+    max_bytes: int,
+    max_segments: int,
+) -> Iterator[tuple[int, int]]:
+    """Yield (begin, end) slices bounded by payload bytes and segment count.
+
+    An indivisible single item exceeding either limit is yielded on its own.
+    """
+    total = len(item_bytes)
+    begin = 0
+    batch_bytes = 0
+    batch_segments = 0
+    for end in range(total + 1):
+        cur_bytes = item_bytes[end] if end < total else 0
+        cur_segments = item_segments[end] if end < total else 0
+        exceeds_bytes = max_bytes > 0 and batch_bytes + cur_bytes > max_bytes
+        exceeds_segments = max_segments > 0 and batch_segments + cur_segments > max_segments
+        if end > begin and (end == total or exceeds_bytes or exceeds_segments):
+            yield begin, end
+            begin = end
+            batch_bytes = 0
+            batch_segments = 0
+        batch_bytes += cur_bytes
+        batch_segments += cur_segments
+
 
 # memfabric (hybm) validates the host Ascend driver against its internal
 # minimum-version whitelist at store init time. The Innerversion field is read
@@ -335,25 +373,30 @@ class MemcacheBackend(Backend):
         self.ensure_initialized()
         assert self.store is not None
         direction = MmcDirect.COPY_G2H if memory_location is MemoryLocation.HOST else MmcDirect.COPY_G2L
+        if not keys:
+            return []
         result = []
-        begin, batch_bytes = 0, 0
         # Both copy directions acquire read leases per SDK call. Bound each
-        # call's payload, and send an indivisible oversized key on its own.
+        # call's payload and scatter segment count, sending an indivisible
+        # oversized key on its own.
         try:
-            for end in range(len(keys) + 1):
-                key_bytes = sum(sizes[end]) if end < len(keys) else 0
-                if end > begin and (end == len(keys) or batch_bytes + key_bytes > _HISPARSE_GET_MAX_BYTES):
-                    result.extend(
-                        require_aligned_batch_results(
-                            "HiSparse Memcache GET",
-                            keys[begin:end],
-                            self.store.batch_get_into_layers(
-                                keys[begin:end], addrs[begin:end], sizes[begin:end], direction.value
-                            ),
-                        )
+            item_bytes = [sum(s) for s in sizes]
+            item_segments = [len(s) for s in sizes]
+            for begin, end in _iter_bulk_slices(
+                item_bytes,
+                item_segments,
+                _HISPARSE_GET_MAX_BYTES,
+                _MEMCACHE_BATCH_MAX_SEGMENTS,
+            ):
+                result.extend(
+                    require_aligned_batch_results(
+                        "HiSparse Memcache GET",
+                        keys[begin:end],
+                        self.store.batch_get_into_layers(
+                            keys[begin:end], addrs[begin:end], sizes[begin:end], direction.value
+                        ),
                     )
-                    begin, batch_bytes = end, 0
-                batch_bytes += key_bytes
+                )
             return result
         except Exception:
             logger.exception("MemCache bulk GET failed for %d keys", len(keys))
@@ -494,8 +537,25 @@ class MemcacheBackend(Backend):
             logger.debug("Failed to get key details. keys=%s", keys)
             return None
         assert self.store is not None
+        if not (len(keys) == len(addrs) == len(sizes)):
+            logger.error(
+                "Invalid MemCache batch_get_into metadata: keys=%d addrs=%d sizes=%d",
+                len(keys),
+                len(addrs),
+                len(sizes),
+            )
+            return None
+        if not keys:
+            return []
         try:
-            res = self.store.batch_get_into(keys, addrs, sizes, direction)
+            res: list[int] = []
+            for begin, end in _iter_bulk_slices(
+                sizes,
+                [1] * len(keys),
+                _MEMCACHE_BATCH_MAX_BYTES,
+                _MEMCACHE_BATCH_MAX_SEGMENTS,
+            ):
+                res.extend(self.store.batch_get_into(keys[begin:end], addrs[begin:end], sizes[begin:end], direction))
             failed_codes = [int(value) for value in res if value != 0]
             failed_count = len(failed_codes)
             if failed_count:
@@ -582,8 +642,31 @@ class MemcacheBackend(Backend):
             logger.debug("Failed to get key details. keys=%s", key)
             return
         assert self.store is not None
+        if not (len(key) == len(addr) == len(size)):
+            logger.error(
+                "Invalid MemCache GET metadata: keys=%d addrs=%d sizes=%d",
+                len(key),
+                len(addr),
+                len(size),
+            )
+            return None
+        if not key:
+            return []
         try:
-            res = self.store.batch_get_into_layers(key, addr, size, MmcDirect.COPY_G2L.value)
+            item_bytes = [sum(s) for s in size]
+            item_segments = [len(s) for s in size]
+            res: list[int] = []
+            for begin, end in _iter_bulk_slices(
+                item_bytes,
+                item_segments,
+                _MEMCACHE_BATCH_MAX_BYTES,
+                _MEMCACHE_BATCH_MAX_SEGMENTS,
+            ):
+                res.extend(
+                    self.store.batch_get_into_layers(
+                        key[begin:end], addr[begin:end], size[begin:end], MmcDirect.COPY_G2L.value
+                    )
+                )
             failed_codes = [int(value) for value in res if value != 0]
             failed_count = len(failed_codes)
             if failed_count:
@@ -620,11 +703,33 @@ class MemcacheBackend(Backend):
             return False
         self.ensure_initialized()
         assert self.store is not None
+        if not (len(key) == len(addr) == len(size)):
+            logger.error(
+                "Invalid MemCache PUT metadata: keys=%d addrs=%d sizes=%d",
+                len(key),
+                len(addr),
+                len(size),
+            )
+            return False
+        if not key:
+            return []
         try:
             direction = MmcDirect.COPY_H2G if memory_location is MemoryLocation.HOST else MmcDirect.COPY_L2G
-            res = self.store.batch_put_from_layers(key, addr, size, direction.value)
-            if memory_location is not None:
-                res = require_aligned_batch_results("HiSparse Memcache PUT", key, res)
+            item_bytes = [sum(s) for s in size]
+            item_segments = [len(s) for s in size]
+            res: list[int] = []
+            for begin, end in _iter_bulk_slices(
+                item_bytes,
+                item_segments,
+                _MEMCACHE_BATCH_MAX_BYTES,
+                _MEMCACHE_BATCH_MAX_SEGMENTS,
+            ):
+                chunk_res = self.store.batch_put_from_layers(
+                    key[begin:end], addr[begin:end], size[begin:end], direction.value
+                )
+                if memory_location is not None:
+                    chunk_res = require_aligned_batch_results("HiSparse Memcache PUT", key[begin:end], chunk_res)
+                res.extend(chunk_res)
             failed_codes = [int(value) for value in res if value != 0]
             failed_count = len(failed_codes)
             if failed_count:
