@@ -3,6 +3,8 @@
 """MemCache object sessions shared by bulk and layerwise Store execution."""
 
 import time
+from functools import wraps
+from threading import RLock
 from bisect import bisect_right
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -16,6 +18,15 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.g
     retry_private_read_lease,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout import PoolObject, PoolRange, PoolRangeIndex
+
+
+def _locked_session(method):
+    @wraps(method)
+    def locked(self, *args, **kwargs):
+        with self._session_lock:
+            return method(self, *args, **kwargs)
+
+    return locked
 
 
 class MemCacheAllocationError(RuntimeError):
@@ -57,6 +68,7 @@ class MemcacheStoreLayoutIO:
     def __init__(self, backend, lease_ttl_ms: int = 600000, max_segments: int = 1024):
         if lease_ttl_ms <= 0 or max_segments <= 0:
             raise ValueError("Positive lease duration and copy batch size are required")
+        self._session_lock = RLock()
         self.backend = backend
         self.lease_ttl_ms = lease_ttl_ms
         self.max_segments = max_segments
@@ -130,7 +142,9 @@ class MemcacheStoreLayoutIO:
             if failed:
                 raise MemCacheReadLeaseError(failed)
         except Exception:
-            self.release_keys(tuple(key for key, status in statuses.items() if status == 0))
+            self.release_keys(
+                tuple(key for key, status in statuses.items() if status == 0 and key not in self._references)
+            )
             raise
 
     def release_keys(self, keys: tuple[str, ...]) -> None:
@@ -148,6 +162,26 @@ class MemcacheStoreLayoutIO:
                 "Shared pool lease cleanup returned %s for %d keys; backend TTL will reclaim leases", result, len(keys)
             )
 
+    @_locked_session
+    def retain_keys(self, keys, lease_ttl_ms):
+        self.hold_keys(keys, lease_ttl_ms)
+        deadline = time.monotonic() + lease_ttl_ms / 1000
+        for key in keys:
+            self._references[key] = self._references.get(key, 0) + 1
+            self._deadlines[key] = max(deadline, self._deadlines.get(key, deadline))
+
+    @_locked_session
+    def release_retained_keys(self, keys):
+        release = []
+        for key in keys:
+            self._references[key] -= 1
+            if self._references[key] == 0:
+                del self._references[key]
+                del self._deadlines[key]
+                release.append(key)
+        self.release_keys(tuple(release))
+
+    @_locked_session
     def begin(self, plans: Sequence[PoolObject], *, writing: bool) -> StoreIOSession:
         plans = tuple(plans)
         keys = [plan.key for plan in plans]
@@ -308,6 +342,7 @@ class MemcacheStoreLayoutIO:
             raise
         self.abort(session)
 
+    @_locked_session
     def abort(self, session: StoreIOSession) -> None:
         if session.closed:
             return

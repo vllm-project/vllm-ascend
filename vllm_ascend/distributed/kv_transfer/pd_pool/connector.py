@@ -17,6 +17,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer im
     shared_pool_uses_layerwise,
     validate_shared_pool,
 )
+from vllm_ascend.distributed.kv_transfer.pd_pool.handoff import HandoffProtection
 from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import PoolPDMetadata
 from vllm_ascend.distributed.kv_transfer.pd_pool.scheduler import PoolPDScheduler
 from vllm_ascend.distributed.kv_transfer.pd_pool.worker import PoolPDWorker
@@ -63,6 +64,9 @@ class LayerwisePoolConnector(KVConnectorBase_V1, SupportsHMA):
             self.worker = PoolPDWorker(
                 pool, background_receive=pool.kv_role == "kv_consumer" and extra.get("background_pd_receive", True)
             )
+            self.worker.handoff_store_tp = extra["store_tp_size"]
+            if pool.kv_role == "kv_producer":
+                self.worker.handoff_protection = HandoffProtection(pool.shared_pool.io, extra["store_tp_size"])
             if vllm_config.parallel_config.rank == 0:
                 self.lookup_server = LookupKeyServer(pool, vllm_config)
         else:

@@ -69,6 +69,7 @@ class PoolPDRequest:
     unhashed_block_ids: list[list[int]] | None = None
     load_error: str | None = None
     draft_key_suffixes: list[int | str] = field(default_factory=list)
+    handoff_id: str | None = None
 
 
 @dataclass
