@@ -55,7 +55,7 @@ def unmap_and_release(allocation_handle: HandleType) -> None:
     python_unmap_and_release(*allocation_handle)
 
 
-# TODO: Use the upstream implementation once torch_npu provides the
+# TODO: Use the upstream implementation once torch_npu >= 2.13 provides the
 # required memory-pool snapshot support.
 def discardable_allocations(tensors: Collection[int]) -> set[int]:
     """Map parameter storages to allocation addresses, like upstream."""
@@ -286,6 +286,7 @@ class CaMemAllocator(CuMemAllocator):
 
     def get_pool_counts(self) -> dict[str, int]:
         """Return the number of retained MemPool wrappers per tag."""
+        # TODO: remove once _trim() reclaims retained pools (torch_npu >= 2.13).
         return {tag: len(entries) for tag, entries in self.allocator_and_pools.items()}
 
     @contextmanager
@@ -327,6 +328,7 @@ class CaMemAllocator(CuMemAllocator):
             self.current_tag = old_tag
 
     def _trim(self, pool) -> None:
+        # TODO: implement pool trimming once torch_npu >= 2.13 exposes per-pool snapshots.
         raise NotImplementedError("CaMemAllocator._trim is not supported on Ascend.")
 
     def cudagraph_pool(self):

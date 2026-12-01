@@ -1233,12 +1233,7 @@ class NPUWorker(GPUWorker):
         logger.debug("Updated max_model_len to %s", max_model_len)
 
     def _maybe_get_memory_pool_context(self, tag: str) -> AbstractContextManager:
-        """Return the sleep-mode pool for ``tag``, or a no-op context.
-
-        Upstream uses this for workspace scratch and runtime construction;
-        HCCL groups and ACL graph memory stay outside these pools and are
-        handled by the worker lifecycle/extra-cleanup paths.
-        """
+        """Return the sleep-mode pool for ``tag``, or a no-op context."""
         if self.vllm_config.model_config.enable_sleep_mode:
             allocator = CaMemAllocator.get_instance()
             return allocator.use_memory_pool(tag=tag)
@@ -1279,8 +1274,8 @@ class NPUWorker(GPUWorker):
                 reuse_layout.independent_layers,
             )
         ensure_kv_transfer_initialized(self.vllm_config, kv_cache_config)
-        # TODO: wrap KV init in runtime once torch_npu supports nested inner
-        # pools; keep it in kv_cache only until then.
+        # TODO: wrap KV init in runtime once torch_npu >= 2.13 supports nested
+        # inner pools; keep it in kv_cache only until then.
         self.model_runner.initialize_kv_cache(
             kv_cache_config,
             kv_cache_allocation_context=self._maybe_get_memory_pool_context(tag="kv_cache"),
