@@ -169,3 +169,4 @@ def test_packed_int32_positions_are_accepted_with_int64_rope_cache() -> None:
         "try_qsa_compress_groups_norm_rope_store",
     )
     assert "packed_payload is None and raw_positions.dtype != torch.int64" in function_source
+    assert "raw_positions.stride(1) if packed_payload is not None else raw_positions.stride(2)" in function_source

@@ -309,6 +309,7 @@ def try_qsa_compress_groups_norm_rope_store(
         rope_cache = compressor_state_cache
 
     source_row_map_arg = token_to_req if source_row_map is None else source_row_map
+    raw_position_dim_stride = raw_positions.stride(1) if packed_payload is not None else raw_positions.stride(2)
     _compress_qsa_groups_norm_mrope_store_segments_kernel[(rows,)](
         raw_keys,
         raw_positions,
@@ -323,7 +324,7 @@ def try_qsa_compress_groups_norm_rope_store(
         raw_keys.stride(0),
         raw_keys.stride(2),
         raw_positions.stride(0),
-        raw_positions.stride(2),
+        raw_position_dim_stride,
         compressor_state_cache.stride(0),
         compressor_state_cache.stride(1),
         compressor_state_cache.stride(3),
