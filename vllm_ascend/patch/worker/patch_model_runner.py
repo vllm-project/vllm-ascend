@@ -5,6 +5,7 @@ from contextlib import AbstractContextManager
 
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.worker.dp_utils import should_skip_dp_coordination
 from vllm.v1.worker.gpu import model_runner as upstream
 from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp as _dispatch_cg_and_sync_dp
 
@@ -12,6 +13,9 @@ from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.utils import pad_num_tokens, vllm_version_is
 from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
+
+# Index of `allow_skip_drafts` in `*args` (after `uniform_token_count`).
+_ALLOW_SKIP_DRAFTS_ARG_INDEX = 8
 
 
 # TODO: Remove once upstream GPUModelRunner dispatches sharded PCP decode with
@@ -33,6 +37,13 @@ def dispatch_cg_and_sync_dp(cudagraph_manager, num_reqs, num_tokens, uniform_tok
             vllm_config,
             get_ascend_config().enable_shared_expert_dp,
         )
+    if should_skip_dp_coordination():
+        # Without DP all-reduce, upstream clones rank-local allow_skip_drafts,
+        # letting DP ranks diverge on drafter steps and deadlock EP/MC2.
+        if "allow_skip_drafts" in kwargs:
+            kwargs["allow_skip_drafts"] = False
+        elif len(args) > _ALLOW_SKIP_DRAFTS_ARG_INDEX:
+            args = (*args[:_ALLOW_SKIP_DRAFTS_ARG_INDEX], False, *args[_ALLOW_SKIP_DRAFTS_ARG_INDEX + 1 :])
     return _dispatch_cg_and_sync_dp(cudagraph_manager, num_reqs, num_tokens, uniform_token_count, *args, **kwargs)
 
 

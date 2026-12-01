@@ -28,6 +28,8 @@ from vllm_ascend.core.recompute_scheduler import (
 from vllm_ascend.core.scheduler_compat import (
     get_max_async_kv_loads_per_step,
     scheduler_output_version_kwargs,
+    should_defer_local_prefills,
+    update_local_prefill_cadence,
 )
 from vllm_ascend.patch.platform.patch_balance_schedule import BalanceScheduler
 from vllm_ascend.utils import vllm_version_is
@@ -168,3 +170,29 @@ def test_per_instance_async_kv_waiting_isolation() -> None:
     sched1.async_kv_waiting.add_request(req)
     assert list(sched1.async_kv_waiting) == [req]
     assert list(sched2.async_kv_waiting) == []
+
+
+def test_local_prefill_cadence_helpers_version_compat() -> None:
+    """Apply local prefill cadence helpers on v0.34.0 and no-op on main."""
+    scheduler = SimpleNamespace(
+        local_prefill_interval=3,
+        prefill_capacity_bound=False,
+        num_executed_steps=1,
+        last_prefill_step=1,
+        running=[SimpleNamespace(is_prefill_chunk=False)],
+    )
+    deferred = should_defer_local_prefills(scheduler, defer_prefills=False)
+    update_local_prefill_cadence(
+        scheduler,
+        total_num_scheduled_tokens=4,
+        prefill_scheduled=False,
+        prefill_admitted=True,
+    )
+    if vllm_version_is("0.34.0"):
+        assert deferred is True
+        assert scheduler.num_executed_steps == 2
+        assert scheduler.last_prefill_step == 2
+    else:
+        assert deferred is False
+        assert scheduler.num_executed_steps == 1
+        assert scheduler.last_prefill_step == 1
