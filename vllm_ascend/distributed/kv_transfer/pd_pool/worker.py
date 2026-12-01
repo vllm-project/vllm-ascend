@@ -221,8 +221,26 @@ class PoolPDWorker:
             sum(plan.size for plan in plans),
         )
 
+    def build_connector_worker_meta(self) -> PoolPDWorkerMetadata | None:
+        pool_meta = self.pool.build_connector_worker_meta()
+        result = self.pending_handoff_result
+        self.pending_handoff_result = None
+        if pool_meta is not None:
+            if result is None:
+                return PoolPDWorkerMetadata(pool_meta.completed_events)
+            result.completed_events = pool_meta.completed_events
+        return result
+
+    def wait_for_layer_load(self, name) -> bool:
+        """Restore a layer and report whether deferred state copying is needed."""
+        if not self.transfer.layerwise:
+            return False
+        self.transfer.load_layer(name)
+        return True
+
     def save_layer(self, name):
-        self.transfer.save_layer(name, self.tails)
+        if self.transfer.layerwise:
+            self.transfer.save_layer(name, self.tails)
 
     def finish(self):
         try:

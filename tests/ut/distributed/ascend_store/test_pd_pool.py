@@ -34,6 +34,50 @@ from .test_shared_io import MemoryBackend
 from .test_shared_transfer import step, transfer
 
 
+@pytest.mark.parametrize("failed_resource", [None, "scheduler", "lookup", "worker"])
+def test_connector_shutdown_closes_all_resources(monkeypatch, failed_resource):
+    closed = []
+
+    def close(name):
+        closed.append(name)
+        if name == failed_resource:
+            raise RuntimeError(name)
+
+    connector = LayerwisePoolConnector.__new__(LayerwisePoolConnector)
+    connector.scheduler = SimpleNamespace(shutdown=lambda: close("scheduler"))
+    connector.lookup_server = SimpleNamespace(close=lambda: close("lookup"))
+    connector.worker = SimpleNamespace(shutdown=lambda: close("worker"))
+    monkeypatch.setattr(LayerwisePoolConnector.__mro__[1], "shutdown", lambda self: close("base"))
+
+    if failed_resource is None:
+        connector.shutdown()
+    else:
+        with pytest.raises(RuntimeError, match=failed_resource):
+            connector.shutdown()
+    expected = ["scheduler", "lookup", "worker"]
+    if failed_resource is None:
+        expected.append("base")
+    assert closed == expected
+
+
+@pytest.mark.parametrize("has_client,client_fails", [(False, False), (True, False), (True, True)])
+def test_pd_scheduler_shutdown_closes_store_after_client_failure(has_client, client_fails):
+    pool = SimpleNamespace(client=MagicMock() if has_client else None, store_scheduler=MagicMock())
+    if client_fails:
+        pool.client.close.side_effect = RuntimeError("client")
+    scheduler = PoolPDScheduler.__new__(PoolPDScheduler)
+    scheduler.pool = pool
+
+    if client_fails:
+        with pytest.raises(RuntimeError, match="client"):
+            scheduler.shutdown()
+    else:
+        scheduler.shutdown()
+    if has_client:
+        pool.client.close.assert_called_once_with()
+    pool.store_scheduler.close.assert_called_once_with()
+
+
 def test_background_pd_receive_retains_destination_through_cancel(monkeypatch):
     import ctypes
 
@@ -149,7 +193,9 @@ def test_pd_forwards_pool_checkpoint_completion_and_releases_pins():
     for rank in range(8):
         worker = object.__new__(KVPoolWorker)
         worker.shared_pool = SimpleNamespace(completed_events={meta.event_id: 1})
-        connector.worker = SimpleNamespace(pool=worker, pending_handoff_result=None)
+        connector.worker = PoolPDWorker.__new__(PoolPDWorker)
+        connector.worker.pool = worker
+        connector.worker.pending_handoff_result = None
         ack = connector.build_connector_worker_meta()
         assert connector.build_connector_worker_meta() is None
         connector.update_connector_output(
@@ -742,9 +788,8 @@ def test_pd_layerwise_restores_checkpoint_before_runner_state_copy():
     connector.requires_mamba_state_copy_after_layer_load = True
     connector._mamba_state = None
     calls = []
-    connector.worker = SimpleNamespace(
-        transfer=SimpleNamespace(layerwise=True, load_layer=lambda name: calls.append(("load", name)))
-    )
+    common = SimpleNamespace(layerwise=True, io=None, load_layer=lambda name: calls.append(("load", name)))
+    connector.worker = PoolPDWorker(SimpleNamespace(shared_pool=common))
     state = SimpleNamespace(do_mamba_copy_for_layer=lambda name: calls.append(("copy", name)))
     assert connector.prepare_mamba_state_copy(state)
     connector.wait_for_layer_load("kda")
@@ -756,6 +801,41 @@ def test_pd_layerwise_restores_checkpoint_before_runner_state_copy():
         connector.prepare_mamba_state_copy(object())
     connector.requires_mamba_state_copy_after_layer_load = False
     assert not connector.prepare_mamba_state_copy(state)
+
+
+@pytest.mark.parametrize("has_events", [False, True])
+@pytest.mark.parametrize("has_handoff", [False, True])
+def test_pd_worker_metadata_consumption_preserves_handoff_identity(has_events, has_handoff):
+    pool = SimpleNamespace(
+        shared_pool=SimpleNamespace(io=None),
+        build_connector_worker_meta=MagicMock(
+            side_effect=[SimpleNamespace(completed_events={7: 1}) if has_events else None, None]
+        ),
+    )
+    worker = PoolPDWorker(pool)
+    handoff = PoolPDWorkerMetadata() if has_handoff else None
+    worker.pending_handoff_result = handoff
+    result = worker.build_connector_worker_meta()
+    if has_handoff:
+        assert result is handoff  # Deferred publication updates the same object.
+    if has_events:
+        assert result.completed_events == {7: 1}
+    if not has_events and not has_handoff:
+        assert result is None
+    assert worker.pending_handoff_result is None
+    assert worker.build_connector_worker_meta() is None
+
+
+def test_pd_bulk_layer_callbacks_do_not_copy_or_save():
+    common = SimpleNamespace(io=None, layerwise=False, load_layer=MagicMock(), save_layer=MagicMock())
+    connector = LayerwisePoolConnector.__new__(LayerwisePoolConnector)
+    connector.worker = PoolPDWorker(SimpleNamespace(shared_pool=common))
+    connector._mamba_state = SimpleNamespace(do_mamba_copy_for_layer=MagicMock())
+    connector.wait_for_layer_load("layer")
+    connector.save_kv_layer("layer", None, None)
+    common.load_layer.assert_not_called()
+    common.save_layer.assert_not_called()
+    connector._mamba_state.do_mamba_copy_for_layer.assert_not_called()
 
 
 @pytest.mark.parametrize("producer_tokens,decoder_tokens", [(0, 0), (1, 1), (3, 3), (0, 1), (1, 0), (1, 3)])
