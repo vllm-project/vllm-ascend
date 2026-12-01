@@ -172,6 +172,7 @@ estimated_times:
   tests/e2e/pull_request/four_card/spec_decode/test_dspark_deepseekv4.py: 310
   tests/e2e/pull_request/four_card/spec_decode/test_mtp_step3p5.py: 30
   tests/e2e/pull_request/four_card/test_data_parallel_tp2.py: 30
+  tests/e2e/pull_request/four_card/test_mrv2_stair_step_load.py: 60
   tests/e2e/pull_request/four_card/test_engram_registration_performance.py: 32
   tests/e2e/pull_request/four_card/test_ec_mooncake_cross_encoder_store.py: 320
   tests/e2e/pull_request/four_card/test_sequence_parallel_linear.py: 1100
