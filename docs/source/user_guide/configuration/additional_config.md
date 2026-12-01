@@ -2,6 +2,21 @@
 
 Additional configuration is a mechanism provided by vLLM to allow plugins to control internal behavior by themselves. VLLM Ascend uses this mechanism to make the project more flexible.
 
+## DeepGEMM MegaMoE
+
+On Ascend 950 (A5), select the DeepGEMM backend for DeepSeek V4 family
+checkpoints with routed MXFP4 experts. Use TP1, linear expert placement,
+and at least two expert-parallel ranks.
+
+```bash
+--enable-expert-parallel --kernel-config '{"moe_backend":"deep_gemm_mega_moe"}'
+```
+
+This selects fused MC2 mode 3 automatically. If you specify
+`enable_fused_mc2`, set it to `3`. Hierarchical MC2 communication is
+incompatible with this backend. If an EP rank reports a positive Cube-core
+count other than 32, the worker uses the standard mode-3 backend.
+
 ## Migration Guide
 
 Starting from [PR #9064](https://github.com/vllm-project/vllm-ascend/pull/9064), vLLM Ascend is migrating supported environment variables to `--additional-config`.

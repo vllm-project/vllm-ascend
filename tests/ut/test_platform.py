@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
-from vllm.config import CompilationConfig, VllmConfig, set_current_vllm_config
+from vllm.config import CompilationConfig, KernelConfig, VllmConfig, set_current_vllm_config
 from vllm.config.attention import AttentionConfig, HiSparseConfig
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.platforms import PlatformEnum
@@ -27,6 +27,7 @@ from vllm_ascend.platform import (
     _narrow_visible_devices_to_device_ids,
     _normalize_sleep_backend,
     _setup_compile_backend,
+    _validate_deepgemm_mega_moe,
     _validate_deepseek_v4_tp_config,
     _validate_deepseek_v41_adaptive_config,
     _validate_draft_decode_context_parallel_config,
@@ -40,6 +41,32 @@ from vllm_ascend.utils import (
     AscendDeviceType,
     dsv4_skips_indexer_topk,
 )
+
+
+@pytest.mark.parametrize("device", [AscendDeviceType.A3, AscendDeviceType.A5])
+def test_deepgemm_backend_hardware_guard(device):
+    config = SimpleNamespace(
+        kernel_config=KernelConfig(moe_backend="deep_gemm_mega_moe"),
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="deepseek_v4", n_routed_experts=256)),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=1,
+            enable_expert_parallel=True,
+            world_size_across_dp=4,
+            pipeline_parallel_size=1,
+        ),
+    )
+    with patch("vllm_ascend.platform.get_current_hardware_profile", return_value=get_hardware_profile(device)):
+        if device == AscendDeviceType.A3:
+            with pytest.raises(ValueError, match="Ascend 950"):
+                _validate_deepgemm_mega_moe(config)
+        else:
+            _validate_deepgemm_mega_moe(config)
+            config.parallel_config.world_size_across_dp = 1
+            with pytest.raises(ValueError, match="at least two expert-parallel ranks"):
+                _validate_deepgemm_mega_moe(config)
+
+        config.kernel_config = KernelConfig()
+        _validate_deepgemm_mega_moe(config)
 
 
 @pytest.mark.parametrize("block_size,interleave", [(768, 128), (768, 384), (768, 768), (1536, 768), (1536, 1536)])

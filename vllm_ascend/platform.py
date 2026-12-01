@@ -37,6 +37,7 @@ from vllm_ascend.ascend_config import (
     StairConfig,
     get_ascend_config,
     init_ascend_config,
+    is_deepgemm_mega_moe_requested,
     is_draft_config_context,
     validate_expert_placement_path,
 )
@@ -769,6 +770,8 @@ class NPUPlatform(Platform):
         if device_config is not None and getattr(device_config, "device_type", cls.device_type) != cls.device_type:
             logger.debug("Skipping Ascend-specific config updates for device type %s.", device_config.device_type)
             return
+
+        _validate_deepgemm_mega_moe(vllm_config)
 
         if vllm_config.model_config is None:
             logger.warning("Model config is missing. Skipping Ascend-specific config updates.")
@@ -2416,6 +2419,26 @@ def _get_deepseek_v4_variant(model_config: ModelConfig) -> str | None:
     if num_experts == 384:
         return "V4 Pro"
     return None
+
+
+def _validate_deepgemm_mega_moe(vllm_config: VllmConfig) -> None:
+    if not is_deepgemm_mega_moe_requested(vllm_config):
+        return
+
+    if not get_current_hardware_profile().supports(HardwareCapability.DEEPGEMM_MEGA_MOE):
+        raise ValueError("moe_backend='deep_gemm_mega_moe' is only supported on Ascend 950 (A5).")
+
+    model_config = vllm_config.model_config
+    if model_config is None or is_draft_config_context():
+        return
+    if _get_deepseek_v4_variant(model_config) is None:
+        raise ValueError("moe_backend='deep_gemm_mega_moe' requires a DeepSeek V4 family model.")
+    parallel_config = vllm_config.parallel_config
+    if parallel_config.tensor_parallel_size != 1 or not parallel_config.enable_expert_parallel:
+        raise ValueError("moe_backend='deep_gemm_mega_moe' requires TP1 and --enable-expert-parallel.")
+    ep_world_size = parallel_config.world_size_across_dp // parallel_config.pipeline_parallel_size
+    if ep_world_size < 2:
+        raise ValueError("moe_backend='deep_gemm_mega_moe' requires at least two expert-parallel ranks.")
 
 
 def _validate_deepseek_v41_adaptive_config(vllm_config: VllmConfig) -> None:
