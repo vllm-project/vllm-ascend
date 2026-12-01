@@ -353,3 +353,29 @@ def test_sparse_ascend_store_materializes_bulk_replay_checkpoint(start, prompt, 
     scheduler.block_size = 2944
     request = _request(num_computed_tokens=start, num_prompt_tokens=prompt, num_tokens=prompt)
     assert _mamba_block_aligned_split(scheduler, request, num_new_tokens=width) == expected
+
+
+@pytest.mark.parametrize(
+    ("connector", "nested", "store_role", "expected"),
+    [
+        ("MooncakeConnectorStoreV1", False, "kv_both", 2944),
+        ("AscendStoreConnector", True, "kv_both", 2944),
+        ("MooncakeConnectorStoreV1", True, "kv_both", 2944),
+        ("AscendStoreConnector", True, "kv_producer", 2981),
+        ("OtherConnector", True, "kv_both", 2981),
+    ],
+)
+def test_sparse_replay_boundary_matches_store_connector_and_role(connector, nested, store_role, expected):
+    scheduler = _scheduler(is_kv_consumer=True, is_kv_producer=True, uses_sparse_index_kpool=True)
+    transfer = scheduler.vllm_config.kv_transfer_config
+    transfer.kv_connector = "MultiConnector" if nested else connector
+    transfer.kv_role = "kv_both"
+    store_config = {"backend": "Mooncake"}
+    transfer.kv_connector_extra_config = (
+        {"connectors": [{"kv_connector": connector, "kv_role": store_role, "kv_connector_extra_config": store_config}]}
+        if nested
+        else store_config
+    )
+    scheduler.block_size = 2944
+    request = _request(num_computed_tokens=11776, num_prompt_tokens=14757, num_tokens=14757)
+    assert _mamba_block_aligned_split(scheduler, request, num_new_tokens=2981) == expected

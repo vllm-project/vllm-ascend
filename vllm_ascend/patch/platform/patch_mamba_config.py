@@ -39,22 +39,20 @@ def _using_sparse_sfa_c8(vllm_config, model_config) -> bool:
     return model_uses_sfa_sparse(model_config) or model_uses_kpool_indexer(model_config)
 
 
-def _using_kv_store(vllm_config) -> bool:
-    """
-    Check whether AscendStoreConnector is used.
-    In the scenario where only PD separation is used, mamba_cache_mode is not automatically set to align.
-    """
-    if not vllm_config.kv_transfer_config:
+def _using_kv_store(vllm_config, *, kv_role: str | None = None) -> bool:
+    """Match a direct or nested AscendStore, optionally requiring the role on both the parent and store."""
+    transfer = vllm_config.kv_transfer_config
+    if transfer is None or (kv_role is not None and getattr(transfer, "kv_role", None) != kv_role):
         return False
-    if vllm_config.kv_transfer_config.kv_connector == "AscendStoreConnector":
-        return True
-    if vllm_config.kv_transfer_config.kv_connector == "MultiConnector":
-        kv_connector_extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
-        if not kv_connector_extra_config:
-            return False
-        if connectors := kv_connector_extra_config.get("connectors"):
-            return any(connector.get("kv_connector") == "AscendStoreConnector" for connector in connectors)
-    return False
+    store_names = ("AscendStoreConnector", "MooncakeConnectorStoreV1")
+    name = getattr(transfer, "kv_connector", None)
+    if name != "MultiConnector":
+        return name in store_names
+    extra_config = transfer.kv_connector_extra_config or {}
+    return any(
+        child.get("kv_connector") in store_names and (kv_role is None or child.get("kv_role") == kv_role)
+        for child in (extra_config.get("connectors") or ())
+    )
 
 
 @classmethod
