@@ -549,10 +549,23 @@ def _require_req_metadata(metadata: AscendDSAMetadata) -> AscendDSAReqMetadata:
     return metadata.req_metadata
 
 
+def get_dspark_num_query_per_req(speculative_config: Any) -> int:
+    if getattr(speculative_config, "method", None) != "dspark":
+        return speculative_config.num_speculative_tokens
+    layout = getattr(speculative_config, "speculator_config", None)
+    num_queries = getattr(layout, "num_query_tokens", None)
+    if num_queries is not None:
+        return num_queries
+    # Older vLLM DSpark producers read this flag directly from the draft.
+    draft = getattr(speculative_config, "draft_model_config", None)
+    hf_config = getattr(draft, "hf_config", None)
+    return speculative_config.num_speculative_tokens + (0 if getattr(hf_config, "sample_from_anchor", True) else 1)
+
+
 def get_dspark_sparse_sas_window(vllm_config: Any) -> tuple[int, int]:
     hf_config = vllm_config.model_config.hf_config
     window_size = int(hf_config.sliding_window)
-    block_size = vllm_config.speculative_config.num_speculative_tokens
+    block_size = get_dspark_num_query_per_req(vllm_config.speculative_config)
     return window_size + block_size - 1, 0
 
 
@@ -574,6 +587,7 @@ def build_dspark_swa_indices(
     buffer: torch.Tensor | None = None,
     *,
     use_logical_indices: bool = False,
+    num_query_per_req: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Build DSpark non-causal visible slot ids for a paged SWA cache.
 
@@ -588,16 +602,17 @@ def build_dspark_swa_indices(
     address stable across async ACL-graph replays, where the DSA operator
     captures ``ori_sparse_indices``'s data pointer at capture time.
     """
-    if index_width is None:
-        index_width = _aligned_dspark_index_width(window_size, num_speculative_tokens)
-    min_width = int(window_size) + int(num_speculative_tokens)
-    if index_width < min_width:
-        raise ValueError(
-            "DSpark SWA index_width must cover window_size + block_size: "
-            f"index_width={index_width}, required={min_width}"
-        )
     if query_start_loc is None or seq_lens is None:
         raise ValueError("DSpark SWA query_start_loc and seq_lens must both be provided")
+    query_width = num_speculative_tokens + 1 if num_query_per_req is None else num_query_per_req
+    if index_width is None:
+        index_width = _aligned_dspark_index_width(window_size, query_width)
+    if index_width < window_size + query_width:
+        if num_query_per_req is not None or index_width < window_size + num_speculative_tokens:
+            raise ValueError(f"DSpark SWA index_width={index_width} must cover {window_size + query_width} positions")
+        # A legacy caller supplied an anchor-sized buffer without specifying its layout.
+        visible = torch.minimum(seq_lens, query_start_loc.diff() + window_size)
+        torch._assert_async((visible <= index_width).all(), "DSpark SWA indices exceed the supplied width")
 
     if (
         use_logical_indices
@@ -823,6 +838,7 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
         self.decode_threshold = 1
         self.spec_slot_mapping = None
         self.dspark_swa_indices_buffer: torch.Tensor | None = None
+        self._dspark_num_query_per_req = 0
         kv_plan = get_dsa_attn_kv_plan(vllm_config)
         max_num_batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         self.slot_mapping_shape = (
@@ -844,8 +860,9 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
             ]
             # Shared static buffer for dspark_swa_indices, so its address
             # stays stable across async ACL-graph replays.
+            self._dspark_num_query_per_req = get_dspark_num_query_per_req(self.speculative_config)
             _dspark_index_width = _aligned_dspark_index_width(
-                self.model_config.hf_config.sliding_window, spec_token_num
+                self.model_config.hf_config.sliding_window, self._dspark_num_query_per_req
             )
             max_dspark_rows = max(
                 scheduler_config.max_num_batched_tokens,
@@ -903,21 +920,11 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
         self.qli_cmp_residual_k: torch.Tensor = torch.zeros(max_qli_reqs + 1, dtype=torch.int32, device=self.device)
         self._device_metadata_enabled = False
         self._device_metadata_tasks: tuple[DeviceMetadataTask, ...] = ()
-        # DSpark triton fast-path state: exact per-request query count (set by
-        # the proposer; None -> spec+1 fallback) and the aligned index width.
         # dspark_lens_scratch pairs with dspark_swa_indices_buffer (allocated
         # in enable_dspark_device_metadata) so the executor-stream task never
         # allocates. JIT warmup runs from kernel_warmup (see
         # warmup/dspark_swa_indices_warmup.py), before ACL graph capture.
         self.dspark_lens_scratch: torch.Tensor | None = None
-        self._dspark_num_query_per_req: int | None = None
-        self._dspark_index_width = (
-            _aligned_dspark_index_width(
-                self.model_config.hf_config.sliding_window, self.speculative_config.num_speculative_tokens
-            )
-            if self.speculative_config
-            else None
-        )
         self.cu_seqlens_ori_kv = torch.tensor([], device=self.device)
         self.cu_seqlens_cmp_kv = torch.tensor([], device=self.device)
         self.seqused_q = torch.tensor([], device=self.device)
@@ -1124,10 +1131,6 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
     def enable_dspark_device_metadata(self, max_num_tokens: int) -> None:
         self.enable_device_metadata()
         assert self.speculative_config is not None
-        index_width = _aligned_dspark_index_width(
-            self.model_config.hf_config.sliding_window,
-            self.speculative_config.num_speculative_tokens,
-        )
         # The buffer keeps the __init__ allocation (sized for the token-count
         # cap) unless the caller's query-token quota needs more rows; either
         # way the row count must cover the triton capacity grid, which is
@@ -1136,6 +1139,9 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
         if self.dspark_swa_indices_buffer is None or self.dspark_swa_indices_buffer.shape[0] < max(
             max_num_tokens, min_rows
         ):
+            index_width = _aligned_dspark_index_width(
+                self.model_config.hf_config.sliding_window, self.dspark_num_query_per_req()
+            )
             self.dspark_swa_indices_buffer = torch.empty(
                 (max(max_num_tokens, min_rows), 1, index_width),
                 dtype=torch.int32,
@@ -1173,20 +1179,21 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
         return max_num_reqs
 
     def dspark_num_query_per_req(self) -> int:
-        """Row-expansion factor per request, as configured by the proposer.
+        """Number of draft query rows per request for the configured layout."""
+        return self._dspark_num_query_per_req
 
-        DSpark anchor sampling drafts ``num_speculative_tokens`` queries per
-        request; the non-anchor path drafts one more. Falls back to the
-        DFlash-style ``spec + 1`` when device metadata is disabled and the
-        proposer never registered the exact factor.
-        """
-        if self._dspark_num_query_per_req is not None:
-            return self._dspark_num_query_per_req
-        return self.speculative_config.num_speculative_tokens + 1
+    @property
+    def _dspark_index_width(self) -> int | None:
+        buffer = self.dspark_swa_indices_buffer
+        return buffer.shape[-1] if buffer is not None else None
 
     def set_dspark_num_query_per_req(self, num_query_per_req: int) -> None:
-        """Register the proposer's exact per-request query count."""
+        """Register the proposer's layout before warmup and graph capture."""
         self._dspark_num_query_per_req = int(num_query_per_req)
+        width = _aligned_dspark_index_width(self.model_config.hf_config.sliding_window, num_query_per_req)
+        buffer = self.dspark_swa_indices_buffer
+        if buffer is not None and width != buffer.shape[-1]:
+            self.dspark_swa_indices_buffer = buffer.new_zeros((buffer.shape[0], 1, width))
 
     def _dspark_swa_indices_fast_path_eligible(self, num_decode_reqs: int) -> bool:
         """Whether the fused triton build can replace the eager torch chain."""
@@ -1232,6 +1239,7 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
             seq_lens,
             num_decode_tokens=num_decode_tokens,
             buffer=buffer,
+            num_query_per_req=self.dspark_num_query_per_req(),
         )
 
     def take_device_metadata_tasks(self) -> tuple[DeviceMetadataTask, ...]:
@@ -1482,6 +1490,7 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
         ori_win_right = 0
         if not common_attn_metadata.causal:
             assert self.speculative_config is not None
+            num_query_per_req = self.dspark_num_query_per_req()
             dspark_swa_args = (
                 self.block_table[:num_reqs],
                 self.speculative_config.num_speculative_tokens,
@@ -1510,7 +1519,6 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
                 # emits physical slot ids, so the sparse (logical-index) draft
                 # path must take the buffer + lambda route below.
                 if self._dspark_swa_indices_fast_path_eligible(num_reqs):
-                    num_query_per_req = self.dspark_num_query_per_req()
                     num_actual_tokens = self.num_actual_tokens
                     max_num_reqs = self.max_num_reqs_for_dspark()
                     buffer = self.dspark_swa_indices_buffer
@@ -1541,13 +1549,14 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
                     build_dspark_swa = lambda: build_dspark_swa_indices(
                         *dspark_swa_args,
                         indices_output=dspark_swa_indices,
+                        num_query_per_req=num_query_per_req,
                     )
             else:
                 dspark_swa_indices, _ = self._build_dspark_swa_indices_eager(
                     dspark_swa_args, buffer=self.dspark_swa_indices_buffer
                 )
                 dspark_swa_indices = dspark_swa_indices[: self.num_actual_tokens]
-            ori_win_left, ori_win_right = get_dspark_sparse_sas_window(self.vllm_config)
+            ori_win_left += num_query_per_req
 
         cu_seqlens_ori_kv = (
             query_start_loc
@@ -1843,7 +1852,7 @@ class AscendDSAAttentionMetadataBuilder(AscendDSAMetadataBuilder):
                 ),
                 buffer=self.dspark_swa_indices_buffer,
             )
-            ori_win_left, ori_win_right = get_dspark_sparse_sas_window(self.vllm_config)
+            ori_win_left += self.dspark_num_query_per_req()
         # Text-only requests and lightweight metadata fixtures do not carry
         # multimodal document ranges. Treat those as having no vision spans.
         mm_ranges = getattr(common_attn_metadata, "mm_req_doc_ranges", None)
