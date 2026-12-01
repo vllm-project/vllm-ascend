@@ -10,7 +10,6 @@ import torch
 
 from vllm_ascend.ops.rms_norm import (
     ENV_NAME,
-    LEGACY_ENV_NAME,
     native_rms_norm,
     rms_norm,
     rms_norm_cast_pair,
@@ -33,19 +32,14 @@ from vllm_ascend.ops.rms_norm import (
 )
 def test_policy_follows_dtype_and_environment(mode, dtype, expected):
     x = torch.randn(2, 8, dtype=dtype)
-    with mock.patch.dict(os.environ, {ENV_NAME: mode, LEGACY_ENV_NAME: ""}):
+    with mock.patch.dict(os.environ, {ENV_NAME: mode}, clear=False):
         assert rms_norm_path() == {"fp32": "custom", "fp16": "native"}.get(mode, mode)
         assert use_custom_rms_norm(x) is expected
 
 
-def test_legacy_env_name_is_an_alias():
-    with mock.patch.dict(os.environ, {ENV_NAME: "", LEGACY_ENV_NAME: "native"}):
-        assert rms_norm_path() == "native"
-
-
-def test_primary_env_wins_over_alias():
-    with mock.patch.dict(os.environ, {ENV_NAME: "custom", LEGACY_ENV_NAME: "native"}):
-        assert rms_norm_path() == "custom"
+def test_empty_value_is_treated_as_unset():
+    with mock.patch.dict(os.environ, {ENV_NAME: ""}):
+        assert rms_norm_path() == "auto"
 
 
 def test_invalid_policy_is_rejected():
@@ -59,7 +53,7 @@ def test_auto_dispatch_custom_op_arguments(dtype):
     weight = torch.ones(8, dtype=dtype)
     outputs = (x, x.float())
     with (
-        mock.patch.dict(os.environ, {ENV_NAME: "auto", LEGACY_ENV_NAME: ""}),
+        mock.patch.dict(os.environ, {ENV_NAME: "auto"}),
         mock.patch.object(torch.ops._C_ascend, "npu_rms_norm_cast", create=True, return_value=outputs) as op,
     ):
         pair = rms_norm_cast_pair(x, weight, 1e-6)

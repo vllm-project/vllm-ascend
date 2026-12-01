@@ -97,7 +97,6 @@ def test_low_precision_rms_norm_stays_on_fused_operator(dtype: torch.dtype, path
     expected, _ = torch_npu.npu_rms_norm(x, gamma, 1e-6)
     with pytest.MonkeyPatch.context() as patch_env:
         patch_env.setenv("VLLM_ASCEND_RMSNORM_PATH", path)
-        patch_env.setenv("COSMOS3_RMSNORM_PATH", "")
         actual = rms_norm(x, gamma, 1e-6)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
@@ -113,7 +112,6 @@ def test_fp32_rms_norm_dispatch_and_kill_switch():
     fast, _ = torch.ops._C_ascend.npu_rms_norm_cast(x, gamma, 1e-6, 1, 0, 0)
     with pytest.MonkeyPatch.context() as patch_env:
         patch_env.setenv("VLLM_ASCEND_RMSNORM_PATH", "auto")
-        patch_env.setenv("COSMOS3_RMSNORM_PATH", "")
         torch.testing.assert_close(rms_norm(x, gamma, 1e-6), fast, rtol=0, atol=0)
         patch_env.setenv("VLLM_ASCEND_RMSNORM_PATH", "native")
         expected, _ = torch_npu.npu_rms_norm(x, gamma, 1e-6)

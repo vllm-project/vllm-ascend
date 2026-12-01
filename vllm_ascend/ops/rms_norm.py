@@ -4,12 +4,13 @@
 
 The default ``auto`` policy keeps the upstream FP16/BF16 fused operator
 (``torch_npu.npu_rms_norm``) untouched and routes FP32 activations to the
-custom ``npu_rms_norm_cast`` fast path.  ``VLLM_ASCEND_RMSNORM_PATH`` (alias
-``COSMOS3_RMSNORM_PATH``, used by the controlled A/B harness) can override it:
+custom ``npu_rms_norm_cast`` fast path.  ``VLLM_ASCEND_RMSNORM_PATH`` can
+override it:
 
 * ``auto``   -- FP32 uses the custom op; FP16/BF16 use the fused NPU operator.
 * ``native`` -- every dtype uses the fused NPU operator (rollback/kill switch).
-* ``custom`` -- every dtype uses the custom op (experimental A/B only).
+* ``custom`` -- every dtype uses the custom operator (for validation; the FP32
+  fast path is the supported configuration).
 
 ``fp32`` and ``fp16`` are accepted as aliases of ``custom`` and ``native``
 respectively.  Invalid values fail loudly instead of silently changing the
@@ -27,7 +28,6 @@ PATH_NATIVE = "native"
 PATH_CUSTOM = "custom"
 VALID_PATHS = (PATH_AUTO, PATH_NATIVE, PATH_CUSTOM)
 ENV_NAME = "VLLM_ASCEND_RMSNORM_PATH"
-LEGACY_ENV_NAME = "COSMOS3_RMSNORM_PATH"
 
 _ALIASES = {"fp32": PATH_CUSTOM, "fp16": PATH_NATIVE}
 
@@ -35,11 +35,10 @@ _ALIASES = {"fp32": PATH_CUSTOM, "fp16": PATH_NATIVE}
 def rms_norm_path() -> str:
     """Return the effective RMSNorm path policy.
 
-    The primary variable wins when both names are set; an empty value is
-    treated as unset so ``export VAR=`` cannot break inference.  Reading the
-    registered ``VLLM_ASCEND_RMSNORM_PATH`` through ``vllm_ascend.envs`` keeps
-    a single source of truth; the envs-side ``or`` chain preserves the
-    empty-means-unset contract for both variable names.
+    An empty value is treated as unset so ``export VAR=`` cannot break
+    inference.  Reading the registered ``VLLM_ASCEND_RMSNORM_PATH`` through
+    ``vllm_ascend.envs`` keeps a single source of truth; the envs-side
+    ``or`` chain preserves the empty-means-unset contract.
     """
     raw = getattr(envs_ascend, ENV_NAME, PATH_AUTO)
     mode = _ALIASES.get(raw.strip().lower(), raw.strip().lower())

@@ -88,9 +88,4 @@ namespace vllm_ascend {
         uint32_t slice_offset,
         uint32_t output_full_dim);
 
-
-    extern void bitexact_rmsnorm_impl(
-        void *x, void *weight, void *y, void *mean_in, void *te, void *to,
-        int32_t rows, int32_t hidden, float eps, int32_t num_blocks, void *stream);
-
 }

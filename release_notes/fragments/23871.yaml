@@ -15,6 +15,3 @@ entries:
   - category: config
     text: RMSNorm now selects the FP32 fast path by input dtype by default; set VLLM_ASCEND_RMSNORM_PATH=native to keep FP16/BF16 on the fused NPU operator for every dtype, or custom to force the custom operator.
     hardware: [A2, A3]
-  - category: feature
-    text: Added an opt-in bit-exact bfloat16 RMSNorm helper for Hidden=5120 on Ascend A3, matching the native fp32 chain byte for byte.
-    hardware: [A3]

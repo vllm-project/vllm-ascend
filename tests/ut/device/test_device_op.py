@@ -50,7 +50,7 @@ def test_rms_norm_cast_only_uses_supported_fused_operator(device, custom_ops, dt
     # FP16/BF16 stay on the fused NPU operator unless explicitly forced.
     custom_path = path == "custom" or (path == "auto" and dtype == torch.float32)
     with (
-        mock.patch.dict(os.environ, {"VLLM_ASCEND_RMSNORM_PATH": path, "COSMOS3_RMSNORM_PATH": ""}),
+        mock.patch.dict(os.environ, {"VLLM_ASCEND_RMSNORM_PATH": path}),
         mock.patch(
             "vllm_ascend.device.device_op.get_current_hardware_profile", return_value=get_hardware_profile(device)
         ),
