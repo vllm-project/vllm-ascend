@@ -1,0 +1,13 @@
+pr: 24148
+entries:
+  - category: feature
+    text: >-
+      On Ascend 950, DeepSeek V4 family models can run routed MXFP4 experts and
+      shared FP8 experts in one November DeepGEMM MegaMoE operation. To enable it, set
+      `--kernel-config '{"moe_backend":"deep_gemm_mega_moe"}'` with expert parallelism.
+  - category: feature
+    text: >-
+      The November DeepGEMM MegaMoE backend supports explicit low-latency
+      scheduling and optional BF16 MegaGate direct routing on eligible DeepSeek V4.1 layers.
+      When combined with DeepGEMM MegaMHC, eligible layers support an optional
+      direct MXFP8 and packed-scale handoff through the expert buffer.
