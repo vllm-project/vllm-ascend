@@ -66,10 +66,10 @@ class MooncakeKVConnectorStats(KVConnectorStats):
     def clone_and_reset(self) -> "MooncakeKVConnectorStats":
         """Hand the collected samples to the caller and start a fresh interval."""
         with self._lock:
-            previous = MooncakeKVConnectorStats(data={})
-            # Take over the sample lists as they are: ``reset`` rebinds, it
-            # never clears, so the snapshot keeps its own samples and lock.
-            previous.data = self.data
+            # Pass the sample lists straight to the snapshot, then rebind the
+            # producer: the snapshot keeps its own samples and lock, and no
+            # caller has to care that ``reset`` rebinds instead of clearing.
+            previous = MooncakeKVConnectorStats(data=self.data)
             self.reset()
             return previous
 
