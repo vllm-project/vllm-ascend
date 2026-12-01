@@ -12,7 +12,7 @@ Qwen3.5-397B-A17B is a large-scale Qwen3.5 MoE model that combines multimodal ca
 
 This document describes the main validation steps for the model, including supported features, prerequisites, installation, single-node online deployment, multi-node deployment, Prefill-Decode (PD) disaggregation, functional verification, accuracy and performance evaluation, performance tuning, and FAQs.
 
-`Qwen3.5-397B-A17B` is supported starting from **vLLM-Ascend v0.17.0rc1**. For 950DT Products, model support starts from **vLLM-Ascend v0.23.0rc1**. This document is written based on **vLLM-Ascend v0.30.0**. To use the latest features, it is recommended to use the latest release candidate or official version.
+`Qwen3.5-397B-A17B` is supported starting from **vLLM-Ascend v0.17.0rc1**. For 950DT Products, model support starts from **vLLM-Ascend v0.23.0rc1**. This document is written based on **vLLM-Ascend v0.34.0**. To use the latest features, it is recommended to use the latest release candidate or official version.
 
 ## 2 Supported Features
 
@@ -196,7 +196,6 @@ Single-node deployment runs both Prefill and Decode on the same node. It is suit
     export HCCL_INTRA_ROCE_ENABLE=0
     export HCCL_OP_EXPANSION_MODE="AIV"
     export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
-    export VLLM_USE_V2_MODEL_RUNNER=0
 
     # Ensure the model path matches the directory recorded during download
     MODEL_PATH="Eco-Tech/Qwen3.5-397B-A17B-w4a4-mxfp4"
@@ -233,7 +232,6 @@ Single-node deployment runs both Prefill and Decode on the same node. It is suit
     export VLLM_USE_MODELSCOPE=True
     export HCCL_BUFFSIZE=1024
     export HCCL_OP_EXPANSION_MODE="AIV"
-    export VLLM_USE_V2_MODEL_RUNNER=0
 
     # Ensure the model path matches the directory recorded during download
     MODEL_PATH="Eco-Tech/Qwen3.5-397B-A17B-w8a8-mtp"
@@ -275,7 +273,6 @@ Common Issues Tip: If the service fails to start, HBM is insufficient, or reques
 - `--quantization ascend` enables Ascend quantization for the quantized weights used above. Remove this option when deploying the BF16 model.
 - `--speculative-config` enables Qwen3.5 MTP speculative decoding. Reduce `num_speculative_tokens` or remove this option if the workload is sensitive to first-token latency or if MTP is unstable in your environment.
 - `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'` enables full decode ACLGraph replay to reduce dispatch overhead.
-- `VLLM_USE_V2_MODEL_RUNNER=0` selects Model Runner V1 for the single-node examples above.
 - `--additional-config` configures Ascend-specific optimizations: `enable_cpu_binding=true` enables Ascend-native CPU binding; `enable_fused_mc2=1` selects dispatch-FFN-combine and is used by the single-node 950DT and A3 examples for compatibility with the documented MTP and batching configurations; `2` selects CANN MegaMoe and should only be enabled with a matching CANN/operator stack and supported token-shape limits; `0` disables the fused path. `enable_flashcomm1=true` enables MoE sequence parallelism across TP ranks and requires `--enable-expert-parallel` with a TP size greater than 1.
 
 ### 5.2 Multi-Node Deployment with MP (Recommended)
@@ -451,7 +448,6 @@ export HCCL_SOCKET_IFNAME="${nic_name}"
 
 export HCCL_BUFFSIZE=1024
 export HCCL_OP_EXPANSION_MODE=AIV
-export VLLM_USE_V2_MODEL_RUNNER=0
 export VLLM_USE_FASTOKENS=1
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
@@ -558,7 +554,6 @@ export HCCL_SOCKET_IFNAME="${nic_name}"
 
 export HCCL_BUFFSIZE=1024
 export HCCL_OP_EXPANSION_MODE=AIV
-export VLLM_USE_V2_MODEL_RUNNER=0
 export VLLM_USE_FASTOKENS=1
 export VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0
 export ASCEND_RT_VISIBLE_DEVICES=8,9,10,11,12,13,14,15
@@ -670,7 +665,6 @@ Send client requests to `http://<LOCAL_SERVICE_IP>:8000`.
 - Prefill uses TP8/DP1 on devices 0-7. Decode uses TP4/DP2 on devices 8-15. With expert parallelism enabled, both service groups have an EP world size of 8.
 - The P and D device lists must not overlap. P and D can share the same service IP on a single host, but their HTTP and Mooncake ports must be different.
 - The Decode command starts both local DP ranks. Do not launch one Decode command per DP rank.
-- `VLLM_USE_V2_MODEL_RUNNER=0` selects Model Runner V1 on both service groups.
 - Use the same MTP method and `num_speculative_tokens` on P and D. To disable MTP for a comparison, remove `--speculative-config` from both commands.
 - `kv_connector_extra_config.prefill` must remain DP1/TP8, and `decode` must remain DP2/TP4 for this topology.
 - `enable_flashcomm1=true`, `enable_fused_mc2=2`, and `enable_shared_expert_dp=true` reproduce the performance-case MoE configuration. They require the matching CANN operators and software stack.
@@ -685,7 +679,7 @@ This performance-oriented example deploys 1P1D on two 8-NPU 950DT hosts with the
 | Node role | NPUs | TP | DP | EP world size |
 |-----------|------|----|----|---------------|
 | Prefill | 8 | 8 | 1 | 8 |
-| Decode | 8 | 2 | 4 | 8 |
+| Decode | 8 | 4 | 2 | 8 |
 
 Both nodes must use the same checkpoint revision, tokenizer, quantization metadata, and `--kv-cache-dtype mxfp8`. This example uses `MooncakeConnectorV2`: the proxy calls Prefill first, and Decode pulls the KV cache. The connector topology must remain DP1/TP8 for Prefill and DP4/TP2 for Decode.
 
@@ -800,7 +794,7 @@ Common Issues Tip: If Prefill does not become ready, verify the checkpoint metad
 
 #### 5.5.2 Decode Node
 
-Create `run_d.sh` on the Decode host. A single launcher starts all four local DP engines, each using TP2. Replace the NIC, IP, and model-path placeholders. The HTTP port is 30050, the DP RPC port is 6884, and the Mooncake port is 56010.
+Create `run_d.sh` on the Decode host. A single launcher starts four local DP engines, each using TP2. Do not start multiple copies of this command. Replace the NIC, IP, and model-path placeholders. The HTTP port is 30050, the DP RPC port is 6884, and the Mooncake port is 56010.
 
 ```shell
 #!/usr/bin/env bash
@@ -940,8 +934,8 @@ C8 KV cache is part of this performance recipe, not just a model-name convention
 
 - Use the same compatible W4A8C8 checkpoint revision, tokenizer, chat template, quantization metadata, and `--kv-cache-dtype mxfp8` on P and D.
 - Use `MooncakeConnectorV2` and the standard Pull proxy in [Section 5.7](#57-request-forwarding).
-- Use a v0.30.0 MRv1 build containing the MXFP8 KV-scale fix in [#19017](https://github.com/vllm-project/vllm-ascend/pull/19017), merged into `releases/v0.30.0` as `14c6c3f43`, or a build with an equivalent verified fix.
-- Keep the P DP1/TP8 and D DP4/TP2 settings aligned with the Mooncake connector topology.
+- Use a Model Runner V2 build verified to preserve MXFP8 KV scales during Mooncake V2 transfers.
+- Keep the connector topology consistent with P DP1/TP8 and D DP4/TP2.
 - Keep MTP settings identical on P and D. To run an MTP-off comparison, remove `--speculative-config` from both commands.
 - Prefix caching and asynchronous scheduling are enabled on both nodes for this performance case.
 - Prefill uses eager execution. Decode uses `FULL_DECODE_ONLY` and enables NPU graph extensions.
@@ -991,7 +985,6 @@ export HCCL_SOCKET_IFNAME="${nic_name}"
 
 export HCCL_BUFFSIZE=1024
 export HCCL_OP_EXPANSION_MODE=AIV
-export VLLM_USE_V2_MODEL_RUNNER=0
 export VLLM_USE_FASTOKENS=1
 export ASCEND_RT_VISIBLE_DEVICES="$1"
 
@@ -1050,7 +1043,6 @@ export HCCL_SOCKET_IFNAME="${nic_name}"
 export HCCL_BUFFSIZE=1024
 export HCCL_OP_EXPANSION_MODE=AIV
 
-export VLLM_USE_V2_MODEL_RUNNER=0
 export VLLM_USE_FASTOKENS=1
 export VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0
 export ASCEND_RT_VISIBLE_DEVICES="$1"
@@ -1090,7 +1082,6 @@ Common Issues Tip: If the decode node fails to initialize, check that `--tensor-
 
 **Key parameters for PD disaggregation:**
 
-- `VLLM_USE_V2_MODEL_RUNNER=0` selects Model Runner V1 on both nodes.
 - `--distributed-executor-backend mp` uses multiprocessing on each node for the local workers.
 - Prefill uses `--data-parallel-size 1` and `--tensor-parallel-size 8`. This creates 1 DP group with TP8.
 - Decode uses `--data-parallel-size 1` and `--tensor-parallel-size 8`. This creates 1 DP group with TP8.
@@ -1146,7 +1137,7 @@ Use the proxy paired with the actual connector, rather than choosing it by hardw
 | `MooncakeConnectorV1` | Proxy calls P, then D; D pulls KV. | `load_balance_proxy_server_example.py` | A3 and A2 PD recipes in [Section 5.4](#54-prefill-decode-disaggregation-a3) and [Section 5.6](#56-prefill-decode-disaggregation-a2) |
 | `MooncakeConnectorV2` | Proxy calls P, then D; D pulls KV. | `load_balance_proxy_server_example.py` | 950DT W4A8C8 unequal-TP recipe in [Section 5.5](#55-prefill-decode-disaggregation-950dt-products) |
 
-Equal TP sizes do not make these connectors interchangeable. For unequal TP, verify the direction, divisibility, replicated KV heads, hybrid state layout, and quantization support of the selected implementation. Validate any additional TP ratios and transfer directions separately. Use scripts from the same vLLM-Ascend revision as the serving stack.
+Equal TP sizes do not make these connectors interchangeable. For unequal TP, verify the direction, divisibility, replicated KV heads, hybrid state layout, and quantization support of the selected implementation. The A3 example uses TP8-to-TP4, while both 950DT examples use TP8-to-TP2. These examples document only the listed ratios and directions. Use scripts from the same vLLM-Ascend revision as the serving stack.
 
 Use the complete proxy command for the selected deployment:
 
@@ -1160,14 +1151,14 @@ Do not use a DP RPC port or Mooncake KV-transfer port as a proxy backend. If req
 
 This example deploys Qwen3.5-397B-A17B W4A8C8 on two 8-NPU 950DT hosts connected over UB. It adds a shared MemCache DRAM pool to the PD workflow in [Section 5.5](#55-prefill-decode-disaggregation-950dt-products). Prefill loads reusable prefixes from the pool through AscendStore. Decode receives the current request's KV from Prefill through Mooncake.
 
-| Role | DP / TP | HTTP port | Mooncake KV port | AscendStore behavior |
-| --- | --- | --- | --- | --- |
-| Prefill | 1 / 8 | 30060 | 55220 | Look up, load, and save prefixes layer by layer |
-| Decode | 4 / 2 | 30050 | 56010 | Pool lookup disabled; receive KV from Prefill |
+| Role | DP / TP | HTTP port | Mooncake KV port | Pool backend / layerwise | AscendStore behavior |
+| --- | --- | --- | --- | --- | --- |
+| Prefill | 1 / 8 | 30060 | 55220 | `memcache / true` | Look up, load, and save prefixes layer by layer |
+| Decode | 4 / 2 | 30050 | 56010 | `memcache / false` | Pool lookup disabled; receive KV from Prefill |
 
 #### 5.8.1 Prepare MemCache
 
-Use the same W4A8C8 checkpoint revision and tokenizer on both nodes. Use an MRv1 build that supports Qwen3.5 hybrid attention with MemCache layerwise loading and includes the MXFP8 KV-scale fix from [Section 5.5.4](#554-c8-accuracy-and-compatibility-requirements) in the MultiConnector configuration. Keep the hybrid KV cache manager enabled.
+Use the same W4A8C8 checkpoint revision and tokenizer on both nodes. Use a Model Runner V2 build that supports Qwen3.5 hybrid attention and MemCache layerwise loading with MultiConnector. Verify MXFP8 KV-scale preservation with this connector configuration as described in [Section 5.5.4](#554-c8-accuracy-and-compatibility-requirements). Keep the hybrid KV cache manager enabled.
 
 In each serving container, check the installed packages with `python3 -m pip show memcache-hybrid memfabric-hybrid`. Both packages must be at least version 1.3.0 and compatible with the image's vLLM Ascend, HDK, and CANN versions. Follow the UB prerequisites in the [MemCache deployment guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend) and retain the host-specific communication resources from [Section 3.2](#32-verify-multi-node-communication).
 
@@ -1192,12 +1183,12 @@ ock.mmc.local_service.config_store_url = tcp://<META_SERVICE_IP>:6000
 ock.mmc.log_level = info
 ock.mmc.local_service.world_size = 256
 ock.mmc.local_service.protocol = device_urma
-ock.mmc.local_service.dram.size = 80GB
-ock.mmc.local_service.max.dram.size = 80GB
+ock.mmc.local_service.dram.size = 1GB
+ock.mmc.local_service.max.dram.size = 1024GB
 ock.mmc.local_service.storage.enabled = false
 ```
 
-The DRAM allocation is `80GB` per die (`640GB` per eight-die host). Size the pool according to the host memory available after reserving memory for vLLM and the operating system.
+Each MemCache LocalService instance contributes `1GB` of host DRAM to the pool. Size the pool according to the host memory available after reserving memory for vLLM and the operating system.
 
 Start MetaService and keep it running. Wait for it to initialize and verify that both serving containers can reach its TCP ports `5000` and `6000`.
 
@@ -1234,7 +1225,6 @@ Create `run_p_pool.sh` on Prefill and `run_d_pool.sh` on Decode. Set the NIC, se
 
     export HCCL_BUFFSIZE=1024
     export HCCL_OP_EXPANSION_MODE=AIV
-    export VLLM_USE_V2_MODEL_RUNNER=0
     export VLLM_USE_FASTOKENS=1
     export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
     export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
@@ -1258,11 +1248,11 @@ Create `run_p_pool.sh` on Prefill and `run_d_pool.sh` on Decode. Set the NIC, se
       --enforce-eager \
       --trust-remote-code \
       --allowed-local-media-path / \
-      --gpu-memory-utilization 0.90 \
+      --gpu-memory-utilization 0.95 \
       --quantization ascend \
       --kv-cache-dtype mxfp8 \
       --mamba-ssm-cache-dtype bfloat16 \
-      --no-enable-prefix-caching \
+      --enable-prefix-caching \
       --async-scheduling \
       --mm-processor-cache-gb 0 \
       --mm-encoder-tp-mode data \
@@ -1309,7 +1299,7 @@ Create `run_p_pool.sh` on Prefill and `run_d_pool.sh` on Decode. Set the NIC, se
                 "backend": "memcache",
                 "lookup_rpc_port": "0",
                 "use_layerwise": true,
-                "layerwise_prefetch_layers": 4
+                "layerwise_prefetch_layers": 3
               }
             }
           ]
@@ -1341,7 +1331,6 @@ Create `run_p_pool.sh` on Prefill and `run_d_pool.sh` on Decode. Set the NIC, se
 
     export HCCL_BUFFSIZE=1024
     export HCCL_OP_EXPANSION_MODE=AIV
-    export VLLM_USE_V2_MODEL_RUNNER=0
     export VLLM_USE_FASTOKENS=1
     export VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0
     export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
@@ -1368,17 +1357,17 @@ Create `run_p_pool.sh` on Prefill and `run_d_pool.sh` on Decode. Set the NIC, se
       --max-num-seqs 100 \
       --trust-remote-code \
       --allowed-local-media-path / \
-      --gpu-memory-utilization 0.90 \
+      --gpu-memory-utilization 0.95 \
       --quantization ascend \
       --kv-cache-dtype mxfp8 \
       --mamba-ssm-cache-dtype bfloat16 \
-      --no-enable-prefix-caching \
+      --enable-prefix-caching \
       --async-scheduling \
       --mm-processor-cache-gb 0 \
       --mm-encoder-tp-mode data \
       --distributed-executor-backend mp \
       --no-disable-hybrid-kv-cache-manager \
-      --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"enforce_eager":true}' \
+      --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3}' \
       --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
       --additional-config '{
         "enable_flashcomm1": true,
@@ -1430,9 +1419,9 @@ Create `run_p_pool.sh` on Prefill and `run_d_pool.sh` on Decode. Set the NIC, se
 
 #### 5.8.3 Start and verify the pooled service
 
-1. Start the P and D launchers after MetaService is ready. Check the MemCache logs for LocalService registration and the configured DRAM capacity.
+1. Start the P and D launchers after MetaService is ready. Check the MemCache logs or the MetaService metrics endpoint at `http://<META_SERVICE_IP>:8001/metrics` for LocalService registration and the configured DRAM capacity.
 2. When the P and D HTTP endpoints are ready, start the standard Pull proxy from [Section 5.5.3](#553-proxy). Send the requests in [Section 6](#6-functional-verification) through the proxy.
-3. Warm the pool with a long prompt. Send a second request with the same token prefix and a different suffix. Compare the Prefill `/metrics` counters before and after the second request. Verify that `vllm:external_prefix_cache_hits_total` increases and that the MemCache counters or logs record a successful layerwise load from DRAM. Inspect the layerwise query counters for DRAM attribution, then confirm that Decode completes the request through Mooncake.
+3. Warm the pool with a long prompt. Send a second request with the same token prefix and a different suffix. Correlate the repeated request with the Prefill engine's external-cache lookup and layerwise load logs or metrics. Confirm that the request completes through the proxy with a valid response. Local prefix caching is also enabled, so a faster repeated request alone does not establish MemCache reuse.
 
 ## 6 Functional Verification
 
@@ -1641,7 +1630,7 @@ Start with `num_speculative_tokens=3`, then compare TTFT, TPOT, and throughput w
 
 ### Q6: Why do C8 PD outputs contain repeated exclamation marks or lose accuracy?
 
-Check that both nodes use the same C8 checkpoint revision and `--kv-cache-dtype mxfp8`, with the topology and connector settings in [Section 5.5](#55-prefill-decode-disaggregation-950dt-products) and the requirements in [Section 5.5.4](#554-c8-accuracy-and-compatibility-requirements). Inspect checkpoint-loading and KV-transfer logs. After correcting the environment or configuration, restart both services and verify short requests before running the full accuracy evaluation. Earlier prerelease K/V-scale issues were fixed by [#19017](https://github.com/vllm-project/vllm-ascend/pull/19017), included in v0.30.0.
+Check that both nodes use the same C8 checkpoint revision and `--kv-cache-dtype mxfp8`, with the topology and connector settings in [Section 5.5](#55-prefill-decode-disaggregation-950dt-products) and the requirements in [Section 5.5.4](#554-c8-accuracy-and-compatibility-requirements). Inspect checkpoint-loading and KV-transfer logs. After correcting the environment or configuration, restart both services and verify short requests before running the full accuracy evaluation.
 
 ### Q7: Why is the benchmark score low despite apparently normal model answers?
 
