@@ -2552,6 +2552,41 @@ def _glm_mla_device_length_runner():
     return runner, output, batch
 
 
+def _mistral_mla_device_length_runner():
+    runner, output, batch = _glm_mla_device_length_runner()
+    runner.model_config.architecture = "MistralLarge4ForCausalLM"
+    runner.model_config.hf_config.model_type = "mistral_large4"
+    runner.model_config.hf_text_config.model_type = "mistral_large4"
+    runner.speculative_config.draft_model_config.architectures = ["MistralLarge4DSparkModel"]
+    return runner, output, batch
+
+
+@pytest.mark.parametrize("eager", [False, True])
+@pytest.mark.parametrize("kv_role", [None, "kv_producer", "kv_consumer"])
+def test_mistral_mla_dspark_flashmla_can_skip_cpu_length_sync(eager, kv_role):
+    runner, _, _ = _mistral_mla_device_length_runner()
+    runner.speculative_config.enforce_eager = eager
+    runner.vllm_config.kv_transfer_config = None if kv_role is None else SimpleNamespace(kv_role=kv_role)
+    assert runner._can_skip_spec_cpu_length_sync() is True
+
+
+@pytest.mark.parametrize(
+    "target_arch,draft_arch",
+    [
+        ("MistralLarge4ForCausalLM", "Qwen3DSparkModel"),
+        ("MistralLarge4ForCausalLM", "Glm5DSparkForCausalLM"),
+        ("MistralLarge4ForCausalLM", "MistralLarge4DSparkForCausalLM"),
+        ("GlmMoeDsaForCausalLM", "MistralLarge4DSparkModel"),
+        ("MiniMaxM3SparseForCausalLM", "MistralLarge4DSparkModel"),
+    ],
+)
+def test_mistral_cpu_length_policy_rejects_unmatched_models(target_arch, draft_arch):
+    runner, _, _ = _mistral_mla_device_length_runner()
+    runner.model_config.architecture = target_arch
+    runner.speculative_config.draft_model_config.architectures = [draft_arch]
+    assert runner._can_skip_spec_cpu_length_sync() is False
+
+
 @pytest.mark.parametrize(
     "architecture", ["MiniMaxM3SparseForCausalLM", "MiniMaxM3SparseForConditionalGeneration", "GlmMoeDsaForCausalLM"]
 )
@@ -2565,9 +2600,11 @@ def test_glm_mla_dspark_flashmla_can_skip_cpu_length_sync(architecture, eager, k
     assert runner._can_skip_spec_cpu_length_sync() is True
 
 
+@pytest.mark.parametrize("target", ["glm", "mistral"])
 @pytest.mark.parametrize(
     "unsupported",
     [
+        "no_spec_config",
         "no_speculator",
         "method",
         "target_arch",
@@ -2583,10 +2620,12 @@ def test_glm_mla_dspark_flashmla_can_skip_cpu_length_sync(architecture, eager, k
         "pp_exact_counts",
     ],
 )
-def test_glm_mla_dspark_requires_cpu_length_sync(unsupported):
-    runner, _, _ = _glm_mla_device_length_runner()
+def test_mla_dspark_requires_cpu_length_sync(target, unsupported):
+    runner, _, _ = _glm_mla_device_length_runner() if target == "glm" else _mistral_mla_device_length_runner()
     runner.vllm_config.kv_transfer_config = SimpleNamespace(kv_role="kv_consumer")
-    if unsupported == "no_speculator":
+    if unsupported == "no_spec_config":
+        runner.speculative_config = None
+    elif unsupported == "no_speculator":
         runner.speculator = None
     elif unsupported == "method":
         runner.speculative_config.method = "eagle3"
@@ -2665,9 +2704,14 @@ def test_kimi_k31_dspark_keeps_exact_cpu_lengths_for_unsupported_consumers(unsup
     assert runner._can_skip_spec_cpu_length_sync() is False
 
 
-@pytest.mark.parametrize("target", ["glm", "kimi_k31"])
+@pytest.mark.parametrize("target", ["glm", "kimi_k31", "mistral"])
 def test_mla_dspark_fallback_copies_and_waits(target):
-    runner, output, batch = _glm_mla_device_length_runner() if target == "glm" else _kimi_k31_device_length_runner()
+    make_runner = {
+        "glm": _glm_mla_device_length_runner,
+        "kimi_k31": _kimi_k31_device_length_runner,
+        "mistral": _mistral_mla_device_length_runner,
+    }[target]
+    runner, output, batch = make_runner()
     runner.vllm_config.kv_transfer_config = SimpleNamespace(kv_role="kv_consumer")
     runner.speculator.use_flashmla = False
     runner.req_states.num_computed_tokens.gpu[:] = torch.tensor([98, 195, 0, 0])
@@ -2686,7 +2730,9 @@ def test_mla_dspark_fallback_copies_and_waits(target):
 
 
 @pytest.mark.parametrize("rejected", [0, 1, 5])
-@pytest.mark.parametrize("draft", ["dflash", "m3_dspark", "glm_dspark", "glm_mla_dspark", "kimi_k31_dspark"])
+@pytest.mark.parametrize(
+    "draft", ["dflash", "m3_dspark", "glm_dspark", "glm_mla_dspark", "kimi_k31_dspark", "mistral_dspark"]
+)
 @pytest.mark.parametrize("kv_role", [None, "kv_producer", "kv_consumer"])
 def test_rejection_reorder_and_padding_keep_device_lengths_without_d2h(rejected, draft, kv_role):
     runner, output, _ = _device_length_runner() if draft == "dflash" else _m3_device_length_runner()
@@ -2696,6 +2742,8 @@ def test_rejection_reorder_and_padding_keep_device_lengths_without_d2h(rejected,
         runner, output, _ = _glm_mla_device_length_runner()
     elif draft == "kimi_k31_dspark":
         runner, output, _ = _kimi_k31_device_length_runner()
+    elif draft == "mistral_dspark":
+        runner, output, _ = _mistral_mla_device_length_runner()
     runner.vllm_config.kv_transfer_config = None if kv_role is None else SimpleNamespace(kv_role=kv_role)
     runner.num_computed_tokens_cpu.fill_(-99)  # An old staging snapshot must never be read.
     runner.input_buffers.seq_lens_cpu.fill_(777)
