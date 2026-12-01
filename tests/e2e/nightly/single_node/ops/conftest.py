@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 import torch
 
+import tests
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.utils import enable_custom_op
 
@@ -14,14 +15,21 @@ DURATION_THRESHOLD = 120
 SLOW_COUNT_LIMIT = 5
 
 
+# Pytest honors explicit file arguments even when they are in collect_ignore.
+# The dedicated A2/A3 jobs select these files. The shared A3/A5 job recurses.
+collect_ignore = [
+    Path(tests.__file__).resolve().parent.parent / path
+    for path in Path(__file__).with_name("deepseek_v4_lora.txt").read_text(encoding="utf-8").splitlines()
+]
+
+
 _per_file_slow_cases = {}
 _current_file = None
 
 
 @pytest.fixture(autouse=True)
 def restore_singlecard_default_device(request):
-    suite = request.node.path.relative_to(Path(__file__).parent).parts[0]
-    if suite not in {"singlecard_ops", "singlecard_lora"}:
+    if not request.node.path.is_relative_to(Path(__file__).with_name("singlecard_ops")):
         yield
         return
 
