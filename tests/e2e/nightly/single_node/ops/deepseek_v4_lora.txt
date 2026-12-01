@@ -1,3 +1,0 @@
-tests/e2e/nightly/single_node/ops/singlecard_ops/test_deepseek_v4_grouped_wo_a_lora.py
-tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_deepseek_v4_compressor_from_projected.py
-tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_deepseek_v4_compressor_lora.py
