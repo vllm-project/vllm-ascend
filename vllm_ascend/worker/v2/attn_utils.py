@@ -1636,7 +1636,6 @@ def unified_allocate_kv_cache(
     use_bnsd = layout.layer_view_order == KVCacheLayout.LBHNC.layer_view_order
     for name, layer in attn_layers.items():
         if name in caches and isinstance(impl := getattr(layer, "impl", None), AscendAttentionBackendImpl):
-            impl.kv_cache_layout = layout.name
             impl.use_bnsd_kv_cache = use_bnsd
     return caches
 

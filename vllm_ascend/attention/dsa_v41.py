@@ -28,6 +28,7 @@ from vllm.v1.attention.backend import (
     max_decode_query_len,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.dsa_v1 import (
@@ -1880,7 +1881,9 @@ def _get_v41_role_builder(role: str):
 class DeepseekV41CacheBackend(AttentionBackend):
     """Cache-only backend: supplies layout and metadata, not an AttentionImpl."""
 
-    runtime_kv_cache_layout = AscendDSABackend.runtime_kv_cache_layout
+    @classmethod
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+        return AscendDSABackend.supported_kv_cache_layouts()
 
     @staticmethod
     def get_name():
