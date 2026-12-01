@@ -181,6 +181,11 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
     """
 
     _logged = False
+    # Operator-contract mode decided once at the first eager warmup call:
+    # "metadata" (V6 paged metadata from quant_flash_attn_metadata, the new
+    # contract) or "none" (the retired metadata=None contract). Shared by
+    # every layer in the process; warmup always precedes graph capture.
+    _paged_metadata_mode: str | None = None
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -232,6 +237,66 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
             cache["lengths"] = lengths
         return lengths
 
+    def _step_paged_metadata(
+        self,
+        attn_metadata: AscendMetadata,
+        cu_seqlens_q: torch.Tensor,
+        seqused_kv: torch.Tensor,
+        max_seqlen_q: int,
+        mask_mode: int,
+    ) -> torch.Tensor | None:
+        """Per-step V6 paged metadata (new operator contract), shared across layers.
+
+        Builds the metadata tensor via ``quant_flash_attn_metadata`` with the
+        same geometry as the upcoming main call (lengths, heads, mask and
+        layouts must match). The op runs inside the captured graph through
+        the step cache, so replayed graphs re-derive the plan from the actual
+        per-step lengths.
+
+        Contract transition: the first eager warmup call decides the mode
+        once per process. When the installed operator package still speaks
+        the old contract (its metadata op rejects the INT8 paged mode), stay
+        on ``metadata=None`` and log once.
+        """
+        if type(self)._paged_metadata_mode == "none":
+            return None
+        cache = self._step_cache(attn_metadata)
+        meta = cache.get("paged_metadata")
+        if meta is not None:
+            return meta
+        try:
+            from cann_ops_transformer.ops import quant_flash_attn_metadata
+
+            meta = quant_flash_attn_metadata(
+                num_heads_q=self.num_heads,
+                num_heads_kv=self.num_kv_heads,
+                head_dim=self.head_size,
+                quant_mode=QFA_INT8_GQA_QUANT_MODE,
+                cu_seqlens_q=cu_seqlens_q,
+                seqused_kv=seqused_kv,
+                max_seqlen_q=max_seqlen_q,
+                max_seqlen_kv=int(self.vllm_config.model_config.max_model_len),
+                mask_mode=mask_mode,
+                win_left=-1,
+                win_right=-1,
+                layout_q="TND",
+                layout_q_descale="NT",
+                layout_kv="PA_NZ",
+                layout_out="TND",
+            )
+            if type(self)._paged_metadata_mode is None:
+                logger.info("A3 QFA INT8: V6 paged metadata contract active (per-step quant_flash_attn_metadata)")
+            cache["paged_metadata"] = meta
+            type(self)._paged_metadata_mode = "metadata"
+        except Exception as exc:  # noqa: BLE001
+            type(self)._paged_metadata_mode = "none"
+            logger.info(
+                "A3 QFA INT8: quant_flash_attn_metadata does not support the INT8 paged mode (%s); "
+                "staying on the metadata=None operator contract",
+                exc,
+            )
+        return meta
+
     def _step_slot_index(self, attn_metadata: AscendMetadata, slot_mapping: torch.Tensor):
         """slot -> (page, pos) index tensors for the packet writes, once."""
         cache = self._step_cache(attn_metadata)
@@ -271,7 +336,9 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
             return query, key, value, output
 
         if len(kv_cache) != 3:
-            raise RuntimeError(f"A3 QFA INT8 requires a (k, k_descale, v) packet cache tuple, got length {len(kv_cache)}.")
+            raise RuntimeError(
+                f"A3 QFA INT8 requires a (k, k_descale, v) packet cache tuple, got length {len(kv_cache)}."
+            )
         k_nz, k_descale, v_nz = kv_cache
 
         # Per-token-head dynamic K quantization: payload + FP32 descale [T, N].
@@ -347,7 +414,9 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         if self.attn_type in (AttentionType.ENCODER_ONLY, AttentionType.ENCODER_DECODER):
             raise NotImplementedError(f"A3 QFA INT8 does not support attn_type={self.attn_type}.")
         if len(kv_cache) != 3:
-            raise RuntimeError(f"A3 QFA INT8 requires a (k, k_descale, v) packet cache tuple, got length {len(kv_cache)}.")
+            raise RuntimeError(
+                f"A3 QFA INT8 requires a (k, k_descale, v) packet cache tuple, got length {len(kv_cache)}."
+            )
 
         # Expose the layer for the write path's V scale resolution.
         attn_metadata.qfa_int8_current_layer = layer
@@ -381,6 +450,13 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         max_seqlen_q = attn_metadata.max_query_len or num_tokens
         mask_mode = QFA_MASK_NO_MASK if max_seqlen_q == 1 else QFA_MASK_CAUSAL
         batch_size = cu_seqlens_q.shape[0] - 1
+        cu_seqlens_q = cu_seqlens_q[: batch_size + 1]
+        seqused_kv = seqused_kv[:batch_size]
+        # The metadata op and the main call must see the same geometry
+        # (lengths, heads, mask, layouts); both consume these slices.
+        paged_metadata = self._step_paged_metadata(
+            attn_metadata, cu_seqlens_q, seqused_kv, max_seqlen_q, mask_mode
+        )
 
         attn_out, _ = quant_flash_attn(
             q_int8,
@@ -391,10 +467,10 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
             v_scale,
             QFA_INT8_GQA_QUANT_MODE,
             block_table=self._qfa_block_table(attn_metadata, batch_size),
-            cu_seqlens_q=cu_seqlens_q[: batch_size + 1],
-            seqused_kv=seqused_kv[:batch_size],
+            cu_seqlens_q=cu_seqlens_q,
+            seqused_kv=seqused_kv,
             p_scale=p_scale,
-            metadata=None,
+            metadata=paged_metadata,
             softmax_scale=self.scale,
             mask_mode=mask_mode,
             win_left=-1,
