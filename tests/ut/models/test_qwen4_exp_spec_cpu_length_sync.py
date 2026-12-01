@@ -146,3 +146,43 @@ def test_failed_snapshot_drain_keeps_policy_disabled(runner):
     with pytest.raises(RuntimeError, match="D2H failed"):
         runner.model_state.initialize_spec_cpu_length_sync(runner)
     assert runner.model_state.can_skip_spec_cpu_length_sync() is False
+
+
+def _group_with_builder(builder_cls):
+    from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend
+
+    return NS(backend=AscendQSABackend, get_metadata_builder=lambda _: object.__new__(builder_cls))
+
+
+def test_backend_installed_builders_enable_policy(runner):
+    # Regression: AscendQSABackend.get_builder_cls() installs AscendQSAMetadataBuilder,
+    # a subclass of the upstream builder. Exact-type membership must accept the class
+    # the backend actually installs, not only the upstream parent.
+    from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend
+
+    builder_cls = AscendQSABackend.get_builder_cls()
+    runner.attn_groups = [[_group_with_builder(builder_cls)]]
+    runner.speculator.attn_groups = [[_group_with_builder(builder_cls)]]
+    assert policy.can_skip_qwen_cpu_length_sync(runner) is True
+    runner.model_state.initialize_spec_cpu_length_sync(runner)
+    assert runner.model_state.can_skip_spec_cpu_length_sync() is True
+
+
+def test_mixed_upstream_and_ascend_builders_enable_policy(runner):
+    from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend
+
+    # Target keeps the upstream builder from the fixture; draft uses the installed subclass.
+    runner.speculator.attn_groups = [[_group_with_builder(AscendQSABackend.get_builder_cls())]]
+    assert policy.can_skip_qwen_cpu_length_sync(runner) is True
+
+
+@pytest.mark.parametrize("side", ["target", "draft"])
+def test_unaudited_subclass_keeps_exact_lengths(runner, side):
+    from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend
+
+    class UnauditedBuilder(AscendQSABackend.get_builder_cls()):  # type: ignore[misc]
+        pass
+
+    owner = runner if side == "target" else runner.speculator
+    owner.attn_groups = [[_group_with_builder(UnauditedBuilder)]]
+    assert policy.can_skip_qwen_cpu_length_sync(runner) is False

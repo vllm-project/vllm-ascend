@@ -22,6 +22,7 @@ import torch
 import torch.nn as nn
 from vllm.config import VllmConfig
 from vllm.distributed import get_pp_group
+from vllm.logger import logger
 from vllm.models.qwen4_exp.amd.model_state import Qwen4ExpModelState
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 
@@ -56,6 +57,7 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         # both its producer and consumer. This runs once, never per token.
         stream.synchronize()
         self._skip_spec_cpu_length_sync = True
+        logger.info("Qwen CPU sequence-length sync disabled: exact-count D2H copy and CPU mirror update skipped")
 
     def can_skip_spec_cpu_length_sync(self) -> bool:
         """Keep the D2H producer and consumer on the same stable decision."""
