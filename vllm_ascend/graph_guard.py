@@ -58,12 +58,13 @@ def register_python_only_custom_op(
     """Register a Python-only custom op and mark it for the graph-safety check.
 
     Thin wrapper around ``vllm.utils.torch_utils.direct_register_custom_op``
-    (the op is registered under the ``vllm`` namespace by default). Use this
-    helper for ops implemented purely in Python that cannot be replayed from
-    a captured graph (e.g. host-side control flow, stream/event plumbing), so
-    that PIECEWISE compilation fails loud at startup instead of silently
-    dropping the op's contribution. Ops registered with a native (C++/
-    AscendC) implementation do not need this guard.
+    (the op is registered under the ``vllm`` namespace unless ``target_lib``
+    selects a different library). Use this helper for ops implemented purely
+    in Python that cannot be replayed from a captured graph (e.g. host-side
+    control flow, stream/event plumbing), so that PIECEWISE compilation fails
+    loud at startup instead of silently dropping the op's contribution. Ops
+    registered with a native (C++/AscendC) implementation do not need this
+    guard.
     """
     direct_register_custom_op(
         op_name,
@@ -73,8 +74,13 @@ def register_python_only_custom_op(
         dispatch_key=dispatch_key,
         target_lib=target_lib,
     )
-    PythonOnlyOpsRegistry.add(f"vllm::{op_name}")
-    logger.debug("Registered Python-only custom op vllm::%s for graph guard.", op_name)
+    # Track the effective namespace: a custom target_lib registers the op under
+    # its own namespace, so splitting_ops must be matched against that name.
+    namespace = target_lib.ns if target_lib is not None else "vllm"
+    qualified_name = f"{namespace}::{op_name}"
+    PythonOnlyOpsRegistry.add(qualified_name)
+    logger.debug("Registered Python-only custom op %s for graph guard.", qualified_name)
+    return qualified_name
 
 
 def verify_python_only_ops_graph_safe(compilation_config) -> None:
