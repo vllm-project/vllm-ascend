@@ -2,9 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Worker-side handler for Ascend PreemptOffloadConnector."""
 
+import math
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import torch
 from vllm.config import VllmConfig
 from vllm.logger import logger
@@ -26,6 +30,272 @@ from vllm_ascend.utils import get_kv_cache_tensor_layers
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
+
+# Direction codes shared with csrc/torch_binding.cpp::swap_blocks_batch.
+_DIRECTION_H2D = 0
+_DIRECTION_D2H = 1
+
+
+def _get_swap_blocks_batch_op() -> Callable[[torch.Tensor, torch.Tensor, torch.Tensor, int], Any] | None:
+    """Resolve torch.ops._C_ascend.swap_blocks_batch if available."""
+    c_ascend = getattr(torch.ops, "_C_ascend", None)
+    if c_ascend is None:
+        return None
+    return getattr(c_ascend, "swap_blocks_batch", None)
+
+
+def _has_contiguous_row_payload(tensor: torch.Tensor) -> bool:
+    """Check whether each physical row tensor[i] occupies contiguous storage."""
+    if tensor.ndim < 1:
+        return False
+    expected_stride = 1
+    for size, stride in zip(reversed(tensor.shape[1:]), reversed(tensor.stride()[1:])):
+        if size > 1 and stride != expected_stride:
+            return False
+        expected_stride *= size
+    return True
+
+
+def _coalesce_block_pairs(
+    src_block_ids: list[int],
+    dst_block_ids: list[int],
+) -> list[tuple[int, int, int]]:
+    """Merge consecutive (src, dst) logical block pairs in original order into runs."""
+    if not src_block_ids:
+        return []
+    runs: list[tuple[int, int, int]] = []
+    run_src = src_block_ids[0]
+    run_dst = dst_block_ids[0]
+    run_len = 1
+    for src_id, dst_id in zip(src_block_ids[1:], dst_block_ids[1:]):
+        if src_id == run_src + run_len and dst_id == run_dst + run_len:
+            run_len += 1
+        else:
+            runs.append((run_src, run_dst, run_len))
+            run_src = src_id
+            run_dst = dst_id
+            run_len = 1
+    runs.append((run_src, run_dst, run_len))
+    return runs
+
+
+@dataclass(frozen=True)
+class _BatchCopyTensorSpec:
+    """Validated byte geometry for batched NPU<->CPU DMA on one cache tensor."""
+
+    gpu_base_ptr: int
+    cpu_base_ptr: int
+    gpu_row_stride_bytes: int
+    cpu_row_stride_bytes: int
+    row_bytes: int
+    block_size_scale: int
+    can_coalesce: bool
+
+
+def _resolve_batch_copy_spec(
+    gpu_tensor: torch.Tensor,
+    cpu_tensor: torch.Tensor,
+    block_size_scale: int,
+) -> _BatchCopyTensorSpec | None:
+    """Return batch DMA byte geometry or None if the tensor must use torch copy_."""
+    if (
+        gpu_tensor.device.type != "npu"
+        or cpu_tensor.device.type != "cpu"
+        or gpu_tensor.dtype != cpu_tensor.dtype
+        or gpu_tensor.ndim < 1
+        or gpu_tensor.shape[1:] != cpu_tensor.shape[1:]
+        or block_size_scale <= 0
+    ):
+        return None
+    element_size = gpu_tensor.element_size()
+    row_bytes = math.prod(gpu_tensor.shape[1:]) * element_size
+    if row_bytes <= 0:
+        return None
+    if not (_has_contiguous_row_payload(gpu_tensor) and _has_contiguous_row_payload(cpu_tensor)):
+        return None
+    gpu_row_stride_bytes = gpu_tensor.stride(0) * element_size
+    cpu_row_stride_bytes = cpu_tensor.stride(0) * element_size
+    if gpu_row_stride_bytes < row_bytes or cpu_row_stride_bytes < row_bytes:
+        return None
+    can_coalesce = gpu_row_stride_bytes == row_bytes and cpu_row_stride_bytes == row_bytes
+    return _BatchCopyTensorSpec(
+        gpu_base_ptr=gpu_tensor.data_ptr(),
+        cpu_base_ptr=cpu_tensor.data_ptr(),
+        gpu_row_stride_bytes=gpu_row_stride_bytes,
+        cpu_row_stride_bytes=cpu_row_stride_bytes,
+        row_bytes=row_bytes,
+        block_size_scale=block_size_scale,
+        can_coalesce=can_coalesce,
+    )
+
+
+def _new_batch_descriptor_buffers(
+    num_copy_ops: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    # swap_blocks_batch reads descriptor arrays strictly on host CPU;
+    # avoid per-transfer pinned-host allocation/free driver overhead.
+    return (
+        torch.empty(num_copy_ops, dtype=torch.int64),
+        torch.empty(num_copy_ops, dtype=torch.int64),
+        torch.empty(num_copy_ops, dtype=torch.int64),
+    )
+
+
+def _merge_adjacent_batch_specs(
+    specs: list[_BatchCopyTensorSpec],
+) -> list[_BatchCopyTensorSpec]:
+    """Merge interleaved views that tile contiguous byte spans on both GPU and CPU.
+
+    For example, interleaved Full-Attention K/V views ``(row=R, stride=2R)`` whose
+    GPU and CPU backings are both adjacent merge into one ``(row=2R, stride=2R)``
+    spec with ``can_coalesce=True``, collapsing ``2 * blocks * scale`` tiny DMA
+    entries into ``num_runs`` large contiguous transfers.
+    """
+    if len(specs) <= 1:
+        return specs
+    ordered = sorted(
+        specs,
+        key=lambda s: (
+            s.block_size_scale,
+            s.gpu_row_stride_bytes,
+            s.cpu_row_stride_bytes,
+            s.gpu_base_ptr,
+        ),
+    )
+    merged: list[_BatchCopyTensorSpec] = []
+    cur = ordered[0]
+    for nxt in ordered[1:]:
+        combined_row = cur.row_bytes + nxt.row_bytes
+        if (
+            nxt.block_size_scale == cur.block_size_scale
+            and nxt.gpu_row_stride_bytes == cur.gpu_row_stride_bytes
+            and nxt.cpu_row_stride_bytes == cur.cpu_row_stride_bytes
+            and nxt.gpu_base_ptr == cur.gpu_base_ptr + cur.row_bytes
+            and nxt.cpu_base_ptr == cur.cpu_base_ptr + cur.row_bytes
+            and combined_row <= cur.gpu_row_stride_bytes
+            and combined_row <= cur.cpu_row_stride_bytes
+        ):
+            cur = _BatchCopyTensorSpec(
+                gpu_base_ptr=cur.gpu_base_ptr,
+                cpu_base_ptr=cur.cpu_base_ptr,
+                gpu_row_stride_bytes=cur.gpu_row_stride_bytes,
+                cpu_row_stride_bytes=cur.cpu_row_stride_bytes,
+                row_bytes=combined_row,
+                block_size_scale=cur.block_size_scale,
+                can_coalesce=(combined_row == cur.gpu_row_stride_bytes and combined_row == cur.cpu_row_stride_bytes),
+            )
+        else:
+            merged.append(cur)
+            cur = nxt
+    merged.append(cur)
+    return merged
+
+
+def _find_interleaved_gpu_pairs(
+    unique_gpu_caches: dict[str, torch.Tensor],
+    block_size_scale: dict[str, int],
+    excluded_names: set[str],
+) -> list[tuple[str, str]]:
+    """Find disjoint (first, second) pairs of interleaved views tiling a 2*row stride."""
+    grouped: dict[tuple[int, int, int, torch.Size, torch.dtype], list[tuple[int, str, int]]] = {}
+    for name, tensor in unique_gpu_caches.items():
+        if name in excluded_names or tensor.ndim < 1 or not _has_contiguous_row_payload(tensor):
+            continue
+        elem_size = tensor.element_size()
+        row_bytes = math.prod(tensor.shape[1:]) * elem_size
+        stride_bytes = tensor.stride(0) * elem_size
+        if row_bytes <= 0 or stride_bytes != 2 * row_bytes:
+            continue
+        key = (
+            tensor.untyped_storage().data_ptr(),
+            block_size_scale[name],
+            stride_bytes,
+            tensor.shape,
+            tensor.dtype,
+        )
+        grouped.setdefault(key, []).append((tensor.data_ptr(), name, row_bytes))
+
+    pairs: list[tuple[str, str]] = []
+    for entries in grouped.values():
+        if len(entries) < 2:
+            continue
+        entries.sort(key=lambda item: item[0])
+        i = 0
+        while i + 1 < len(entries):
+            ptr_a, name_a, row_a = entries[i]
+            ptr_b, name_b, _row_b = entries[i + 1]
+            if ptr_b == ptr_a + row_a:
+                pairs.append((name_a, name_b))
+                i += 2
+            else:
+                i += 1
+    return pairs
+
+
+def _build_batch_descriptors(
+    specs: list[_BatchCopyTensorSpec],
+    src_block_ids: list[int],
+    dst_block_ids: list[int],
+    runs: list[tuple[int, int, int]],
+    is_store: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
+    """Pack all eligible tensor transfers into one swap_blocks_batch descriptor set."""
+    num_blocks = len(src_block_ids)
+    num_runs = len(runs)
+    total_ops = sum(num_runs if spec.can_coalesce else num_blocks * spec.block_size_scale for spec in specs)
+    batch_src, batch_dst, batch_sizes = _new_batch_descriptor_buffers(total_ops)
+    src_arr = batch_src.numpy()
+    dst_arr = batch_dst.numpy()
+    size_arr = batch_sizes.numpy()
+
+    run_src_arr = np.fromiter((r[0] for r in runs), dtype=np.int64, count=num_runs)
+    run_dst_arr = np.fromiter((r[1] for r in runs), dtype=np.int64, count=num_runs)
+    run_len_arr = np.fromiter((r[2] for r in runs), dtype=np.int64, count=num_runs)
+    pair_src_arr: np.ndarray | None = None
+    pair_dst_arr: np.ndarray | None = None
+
+    offset = 0
+    total_bytes = 0
+    for spec in specs:
+        src_base = spec.gpu_base_ptr if is_store else spec.cpu_base_ptr
+        dst_base = spec.cpu_base_ptr if is_store else spec.gpu_base_ptr
+        src_row_stride = spec.gpu_row_stride_bytes if is_store else spec.cpu_row_stride_bytes
+        dst_row_stride = spec.cpu_row_stride_bytes if is_store else spec.gpu_row_stride_bytes
+        scale = spec.block_size_scale
+        if spec.can_coalesce:
+            end = offset + num_runs
+            logical_bytes = scale * spec.row_bytes
+            src_arr[offset:end] = src_base + run_src_arr * logical_bytes
+            dst_arr[offset:end] = dst_base + run_dst_arr * logical_bytes
+            sizes = run_len_arr * logical_bytes
+            size_arr[offset:end] = sizes
+            total_bytes += int(sizes.sum())
+            offset = end
+        else:
+            if pair_src_arr is None or pair_dst_arr is None:
+                pair_src_arr = np.asarray(src_block_ids, dtype=np.int64)
+                pair_dst_arr = np.asarray(dst_block_ids, dtype=np.int64)
+            if scale == 1:
+                end = offset + num_blocks
+                src_arr[offset:end] = src_base + pair_src_arr * src_row_stride
+                dst_arr[offset:end] = dst_base + pair_dst_arr * dst_row_stride
+                size_arr[offset:end] = spec.row_bytes
+                total_bytes += num_blocks * spec.row_bytes
+                offset = end
+            else:
+                sub = np.arange(scale, dtype=np.int64)
+                src_rows = (pair_src_arr[:, None] * scale + sub[None, :]).reshape(-1)
+                dst_rows = (pair_dst_arr[:, None] * scale + sub[None, :]).reshape(-1)
+                count = src_rows.size
+                end = offset + count
+                src_arr[offset:end] = src_base + src_rows * src_row_stride
+                dst_arr[offset:end] = dst_base + dst_rows * dst_row_stride
+                size_arr[offset:end] = spec.row_bytes
+                total_bytes += count * spec.row_bytes
+                offset = end
+
+    assert offset == total_ops
+    return batch_src, batch_dst, batch_sizes, total_bytes
 
 
 @dataclass(frozen=True)
@@ -67,6 +337,7 @@ class PreemptOffloadWorker:
         self.store_stream: torch.npu.Stream | None = None
 
         self._load_events: list[tuple[int, torch.npu.Event]] = []
+        self._load_event_buffers: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
         self._load_hwm: int = -1
 
         self._connector_metadata: PreemptOffloadMetadata | None = None
@@ -207,7 +478,30 @@ class PreemptOffloadWorker:
 
         self.gpu_kv_caches = unique_gpu_caches
         self.cpu_kv_caches = {}
+        interleaved_pairs = _find_interleaved_gpu_pairs(
+            unique_gpu_caches,
+            self.block_size_scale,
+            set(self.mamba_conv_cache_bindings),
+        )
+        paired_names: set[str] = set()
+        for first_name, second_name in interleaved_pairs:
+            gpu_tensor = unique_gpu_caches[first_name]
+            tensor_block_size_scale = self.block_size_scale[first_name]
+            pair_cpu_shape = (self.num_cpu_blocks * tensor_block_size_scale, 2) + gpu_tensor.shape[1:]
+            pair_cpu = torch.zeros(
+                pair_cpu_shape,
+                dtype=gpu_tensor.dtype,
+                pin_memory=True,
+                device="cpu",
+            )
+            self.cpu_kv_caches[first_name] = pair_cpu[:, 0]
+            self.cpu_kv_caches[second_name] = pair_cpu[:, 1]
+            paired_names.add(first_name)
+            paired_names.add(second_name)
+
         for name, gpu_tensor in unique_gpu_caches.items():
+            if name in paired_names:
+                continue
             tensor_block_size_scale = self.block_size_scale[name]
             cpu_shape = (self.num_cpu_blocks * tensor_block_size_scale,) + gpu_tensor.shape[1:]
             self.cpu_kv_caches[name] = torch.zeros(
@@ -311,12 +605,15 @@ class PreemptOffloadWorker:
             event.synchronize()
             self._load_hwm = event_idx
         self._load_events.clear()
+        if hasattr(self, "_load_event_buffers"):
+            self._load_event_buffers.clear()
         self._submitted_load_event_indices.clear()
 
     def _poll_load_events(self) -> int:
         """Return the highest completed H2D event index."""
         events = self._load_events
         hwm = self._load_hwm
+        buffers = getattr(self, "_load_event_buffers", None)
 
         while events:
             event_idx, event = events[0]
@@ -324,9 +621,47 @@ class PreemptOffloadWorker:
                 break
             hwm = event_idx
             events.pop(0)
+            if buffers is not None:
+                buffers.pop(event_idx, None)
 
         self._load_hwm = hwm
         return hwm
+
+    def _copy_single_tensor_fallback(
+        self,
+        gpu_tensor: torch.Tensor,
+        cpu_tensor: torch.Tensor,
+        tensor_block_size_scale: int,
+        src_block_ids: list[int],
+        dst_block_ids: list[int],
+        is_store: bool,
+    ) -> None:
+        """Fallback elementwise torch copy for non-batched or non-NPU tensors."""
+        for src_block_id, dst_block_id in zip(src_block_ids, dst_block_ids):
+            if is_store:
+                if tensor_block_size_scale > 1:
+                    cpu_tensor[
+                        dst_block_id * tensor_block_size_scale : (dst_block_id + 1) * tensor_block_size_scale
+                    ].copy_(
+                        gpu_tensor[
+                            src_block_id * tensor_block_size_scale : (src_block_id + 1) * tensor_block_size_scale
+                        ],
+                        non_blocking=True,
+                    )
+                else:
+                    cpu_tensor[dst_block_id].copy_(gpu_tensor[src_block_id], non_blocking=True)
+            else:
+                if tensor_block_size_scale > 1:
+                    gpu_tensor[
+                        dst_block_id * tensor_block_size_scale : (dst_block_id + 1) * tensor_block_size_scale
+                    ].copy_(
+                        cpu_tensor[
+                            src_block_id * tensor_block_size_scale : (src_block_id + 1) * tensor_block_size_scale
+                        ],
+                        non_blocking=True,
+                    )
+                else:
+                    gpu_tensor[dst_block_id].copy_(cpu_tensor[src_block_id], non_blocking=True)
 
     def _submit_transfer(
         self,
@@ -360,47 +695,51 @@ class PreemptOffloadWorker:
         assert stream is not None
         torch.npu.synchronize()
 
+        t_start = time.perf_counter()
+        batch_op = _get_swap_blocks_batch_op() if src_block_ids else None
+        batch_specs: list[_BatchCopyTensorSpec] = []
+        fallback_tensors: list[tuple[torch.Tensor, torch.Tensor, int]] = []
+        if src_block_ids:
+            for name, gpu_tensor in self.gpu_kv_caches.items():
+                cpu_tensor = self.cpu_kv_caches[name]
+                scale = self.block_size_scale[name]
+                spec = _resolve_batch_copy_spec(gpu_tensor, cpu_tensor, scale) if batch_op is not None else None
+                if spec is not None:
+                    batch_specs.append(spec)
+                else:
+                    fallback_tensors.append((gpu_tensor, cpu_tensor, scale))
+
+        batch_buffers: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        batch_total_bytes = 0
+        if batch_specs and batch_op is not None:
+            batch_specs = _merge_adjacent_batch_specs(batch_specs)
+            runs = _coalesce_block_pairs(src_block_ids, dst_block_ids)
+            batch_src, batch_dst, batch_sizes, batch_total_bytes = _build_batch_descriptors(
+                batch_specs,
+                src_block_ids,
+                dst_block_ids,
+                runs,
+                is_store=is_store,
+            )
+            batch_buffers = (batch_src, batch_dst, batch_sizes)
+
         with torch.npu.stream(stream):
-            for src_block_id, dst_block_id in zip(src_block_ids, dst_block_ids):
-                for name, gpu_tensor in self.gpu_kv_caches.items():
-                    cpu_tensor = self.cpu_kv_caches[name]
-                    tensor_block_size_scale = self.block_size_scale[name]
-                    if is_store:
-                        # TODO: Replace this D2H torch copy with the NPU copy
-                        # backend dedicated kernel.
-                        if tensor_block_size_scale > 1:
-                            cpu_tensor[
-                                dst_block_id * tensor_block_size_scale : (dst_block_id + 1) * tensor_block_size_scale
-                            ].copy_(
-                                gpu_tensor[
-                                    src_block_id * tensor_block_size_scale : (src_block_id + 1)
-                                    * tensor_block_size_scale
-                                ],
-                                non_blocking=True,
-                            )
-                        else:
-                            cpu_tensor[dst_block_id].copy_(
-                                gpu_tensor[src_block_id],
-                                non_blocking=True,
-                            )
-                    else:
-                        # TODO: Replace this H2D torch copy with the NPU copy
-                        # backend dedicated kernel.
-                        if tensor_block_size_scale > 1:
-                            gpu_tensor[
-                                dst_block_id * tensor_block_size_scale : (dst_block_id + 1) * tensor_block_size_scale
-                            ].copy_(
-                                cpu_tensor[
-                                    src_block_id * tensor_block_size_scale : (src_block_id + 1)
-                                    * tensor_block_size_scale
-                                ],
-                                non_blocking=True,
-                            )
-                        else:
-                            gpu_tensor[dst_block_id].copy_(
-                                cpu_tensor[src_block_id],
-                                non_blocking=True,
-                            )
+            if batch_buffers is not None and batch_op is not None:
+                batch_op(
+                    batch_buffers[0],
+                    batch_buffers[1],
+                    batch_buffers[2],
+                    _DIRECTION_D2H if is_store else _DIRECTION_H2D,
+                )
+            for gpu_tensor, cpu_tensor, scale in fallback_tensors:
+                self._copy_single_tensor_fallback(
+                    gpu_tensor,
+                    cpu_tensor,
+                    scale,
+                    src_block_ids,
+                    dst_block_ids,
+                    is_store=is_store,
+                )
             if not is_store:
                 self._copy_mamba_conv_loads(mamba_conv_loads or [])
             event = torch.npu.Event()
@@ -408,6 +747,17 @@ class PreemptOffloadWorker:
 
         if sync:
             event.synchronize()
+            if batch_buffers is not None:
+                elapsed_ms = (time.perf_counter() - t_start) * 1e3
+                logger.debug(
+                    "PreemptOffload batch %s event=%d blocks=%d ops=%d bytes=%d elapsed=%.3f ms",
+                    "D2H" if is_store else "H2D",
+                    event_idx,
+                    len(src_block_ids),
+                    batch_buffers[0].numel(),
+                    batch_total_bytes,
+                    elapsed_ms,
+                )
             if is_store:
                 self._completed_store_events[event_idx] = 1
             else:
@@ -415,6 +765,12 @@ class PreemptOffloadWorker:
             return
 
         assert not is_store
+        if batch_buffers is not None:
+            buffers = getattr(self, "_load_event_buffers", None)
+            if buffers is None:
+                buffers = {}
+                self._load_event_buffers = buffers
+            buffers[event_idx] = batch_buffers
         self._load_events.append((event_idx, event))
 
     def _copy_mamba_conv_loads(
