@@ -272,7 +272,7 @@
 # /vllm_ascend/weight_switch
 
 # EC manager
-/vllm_ascend/ec_manager @wangxiyuan
+/vllm_ascend/ec_manager @hanxi-java
 
 # Benchmark
 /benchmarks @wangxiyuan
