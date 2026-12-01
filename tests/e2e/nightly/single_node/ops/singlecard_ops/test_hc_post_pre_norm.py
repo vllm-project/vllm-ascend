@@ -162,5 +162,6 @@ def test_operator_latency(rows, mode, seed):
             samples[arm].append(elapsed_us(calls[arm], 24 // ops_per_call) / ops_per_call)
     baseline, optimized = map(statistics.median, samples)
     print(
-        f"T={rows} seed={seed} {mode} native={baseline:.2f} us fused={optimized:.2f} us speedup={baseline / optimized:.3f}x"
+        f"T={rows} seed={seed} {mode} native={baseline:.2f} us fused={optimized:.2f} us "
+        f"speedup={baseline / optimized:.3f}x"
     )
