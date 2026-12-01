@@ -347,7 +347,6 @@ class HardwareProfile:
     # First row count where the integrated Qwen4Exp HC gate-mix wrapper is
     # faster than the one-row kernel on this hardware family.
     qwen4exp_hc_gate_mix_row_block_min_rows: int = 2048
-    # Native CPU binding is scheduled for removal on these profiles in 2027 RP1.
     native_cpu_binding_deprecated: bool = False
 
     def supports(self, capability: HardwareCapability) -> bool:

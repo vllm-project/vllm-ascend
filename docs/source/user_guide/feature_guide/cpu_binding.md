@@ -7,7 +7,7 @@ ARM-based Ascend servers.**
 only when you want to disable it or make the default explicit.
 
 !!! warning "Native CPU binding on A3/A5 is deprecated"
-    On Ascend A3 and A5, native CPU binding is scheduled for removal in **2027 RP1**.
+    On Ascend A3 and A5, native CPU binding will be removed in a future release.
     It still runs in this release and emits a one-time startup warning when enabled.
     A2 and 310P retain native CPU binding. Track migration progress or share feedback
     in [RFC #23266](https://github.com/vllm-project/vllm-ascend/issues/23266).

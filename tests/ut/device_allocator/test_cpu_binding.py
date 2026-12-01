@@ -1329,7 +1329,13 @@ class TestBindingSwitch(unittest.TestCase):
                     warning.assert_called_once()
                     self.assertEqual(warning.call_args.kwargs, {"scope": "global"})
                     message = warning.call_args.args[0]
-                    for term in ("deprecated", "2027 RP1", "msboost", "mindstudio_boost_user_guide.md", "issues/23266"):
+                    for term in (
+                        "deprecated",
+                        "future release",
+                        "msboost",
+                        "mindstudio_boost_user_guide.md",
+                        "issues/23266",
+                    ):
                         self.assertIn(term, message)
                 else:
                     warning.assert_not_called()

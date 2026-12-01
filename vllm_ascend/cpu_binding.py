@@ -801,7 +801,7 @@ def bind_cpus(rank_id: int, npu_id: int, *, migrate_memory: bool = True) -> None
         return
     if get_current_hardware_profile().native_cpu_binding_deprecated:
         logger.warning_once(
-            "Native CPU binding on Ascend A3/A5 is deprecated and scheduled for removal in 2027 RP1. "
+            "Native CPU binding on Ascend A3/A5 is deprecated and will be removed in a future release. "
             "This release continues to use native binding. To migrate, see the MindStudio Boost (msboost) guide "
             "https://gitcode.com/Ascend/msboost/blob/master/docs/zh/user_guide/mindstudio_boost_user_guide.md "
             "and follow https://github.com/vllm-project/vllm-ascend/issues/23266 for progress and feedback.",
