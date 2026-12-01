@@ -125,7 +125,9 @@ class MooncakePullRecvingThread(threading.Thread):
         )
         self.can_report_invalid_block_ids = len(kv_cache_config.kv_cache_groups) == 1
         self.encoder = msgspec.msgpack.Encoder()
-        self.decoder = msgspec.msgpack.Decoder(MooncakeTransferMetadataGroups)
+        self.decoder: msgspec.msgpack.Decoder[MooncakeTransferMetadataGroups] = msgspec.msgpack.Decoder(
+            MooncakeTransferMetadataGroups
+        )
         self.remote_metadata: SizedDict[str, MooncakeTransferMetadataGroups] = SizedDict()
         # Candidate producer TP ranks cached independently for each engine:
         # engine_id -> remote_pp_rank -> (local_layer_index, remote_layer_index)
