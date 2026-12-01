@@ -338,6 +338,15 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
 
 
 @dataclass(frozen=True, kw_only=True)
+class AscendMiniMaxM3Int8CacheSpec(FullAttentionSpec):
+    """INT8 K/V with one FP32 GBSA K scale per token and head."""
+
+    @property
+    def state_content_size_bytes(self) -> int:
+        return super().state_content_size_bytes + get_dtype_size(torch.float32)
+
+
+@dataclass(frozen=True, kw_only=True)
 class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
     """KV cache spec for SFA indexer K/scale cache.
 
@@ -542,6 +551,11 @@ def register_ascend_kv_cache_specs() -> None:
 
     KVCacheSpecRegistry.register(
         kvcache_spec_cls=AscendMLAAttentionSpec,
+        manager_class=FullAttentionManager,
+        uniform_type_base_spec=FullAttentionSpec,
+    )
+    KVCacheSpecRegistry.register(
+        kvcache_spec_cls=AscendMiniMaxM3Int8CacheSpec,
         manager_class=FullAttentionManager,
         uniform_type_base_spec=FullAttentionSpec,
     )

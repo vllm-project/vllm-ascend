@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 import torch
 from torch import nn
 from transformers import PretrainedConfig
-from vllm.config import CompilationMode
+from vllm.config import CompilationConfig, CompilationMode
 
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.minimax_m3 import (
@@ -130,6 +130,37 @@ def _make_decoder_layer(*, use_sequence_parallel: bool, is_moe: bool = True) -> 
 
 
 class TestMiniMaxM3Modeling(unittest.TestCase):
+    def test_dspark_last_stage_loads_target_embedding(self):
+        pp = SimpleNamespace(world_size=4, is_first_rank=False, is_last_rank=True)
+        config = SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_text_config=PretrainedConfig(
+                    vocab_size=4, hidden_size=2, num_hidden_layers=4, rms_norm_eps=1e-6, num_local_experts=0
+                )
+            ),
+            cache_config=None,
+            compilation_config=CompilationConfig(mode=CompilationMode.NONE),
+            quant_config=None,
+            speculative_config=SimpleNamespace(
+                method="dspark",
+                uses_target_hidden_states=True,
+                draft_model_config=SimpleNamespace(may_use_target_embed=True),
+            ),
+        )
+        module = "vllm_ascend.models.minimax_m3.minimax_m3"
+        with (
+            patch(f"{module}.get_pp_group", return_value=pp),
+            patch("vllm.distributed.parallel_state.get_pp_group", return_value=pp),
+            patch(f"{module}.make_layers", return_value=(3, 4, nn.ModuleList())),
+            patch(f"{module}.VocabParallelEmbedding", return_value=nn.Embedding(4, 2)),
+            patch(f"{module}.GemmaRMSNorm", return_value=nn.Identity()),
+            patch.object(MiniMaxM3Model, "get_expert_mapping", return_value=[]),
+        ):
+            model = MiniMaxM3Model(vllm_config=config)
+            weight = torch.arange(8, dtype=torch.float32).reshape(4, 2)
+            assert model.load_weights([("embed_tokens.weight", weight)]) == {"embed_tokens.weight"}
+            torch.testing.assert_close(model.embed_tokens.weight, weight)
+
     def test_mmrs_token_limits(self):
         self.assertEqual(_MMRS_MIN_TOKENS, 256)
         self.assertEqual(_MMRS_MAX_TOKENS, 16384)
