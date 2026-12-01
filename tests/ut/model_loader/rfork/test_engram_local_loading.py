@@ -61,11 +61,10 @@ def embedding_runtime(monkeypatch):
         get_engram_dp_group=lambda: None,
         get_engram_dp_size=lambda: 1,
     )
-    module = _load_module(
-        monkeypatch,
-        f"{prefix}.embedding",
-        str(RFORK_ROOT.parents[1] / "models/deepseek_v41/engram/embedding.py"),
-    )
+    engram_dir = RFORK_ROOT.parents[1] / "models/deepseek_v41/engram"
+    for dependency in ("local_shared_vmm", "shared_host", "shared_pool"):
+        _load_module(monkeypatch, f"{prefix}.{dependency}", str(engram_dir / f"{dependency}.py"))
+    module = _load_module(monkeypatch, f"{prefix}.embedding", str(engram_dir / "embedding.py"))
 
     def allocate(table):
         weight = torch.zeros(table.part_num_embeddings, table.dim, dtype=table.storage_dtype)
