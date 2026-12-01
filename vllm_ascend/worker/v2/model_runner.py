@@ -279,14 +279,10 @@ class NPUModelRunner(GPUModelRunner):
         from vllm_ascend.models.hy_v4_flash.config import uses_eager_prefill_fusions
 
         self._use_hy4_prefill_fusions = uses_eager_prefill_fusions(vllm_config)
-        self._hy4_prefill_writes = None
         self._hy4_prefill_logit_offsets: torch.Tensor | None = None
         self._hy4_prefill_local_positions: torch.Tensor | None = None
         self._hy4_prefill_no_padding: torch.Tensor | None = None
         if self._use_hy4_prefill_fusions:
-            from .hy4_prefill_writes import PrefillWrites
-
-            self._hy4_prefill_writes = PrefillWrites(self.device)
             # These views are read-only. Keep the no-padding mask separate
             # from the input buffer that padded batches overwrite.
             self._hy4_prefill_logit_offsets = torch.arange(self.max_num_reqs + 1, device=self.device, dtype=torch.int32)
@@ -749,13 +745,7 @@ class NPUModelRunner(GPUModelRunner):
         dp_coordination_context = skip_dp_coordination() if skip_dp_metadata_sync else nullcontext()
         profile_kwargs = {"randomize_inputs": randomize_inputs}
         forward_failed = True
-        prefill_writes = self._hy4_prefill_writes
-        write_context = (
-            prefill_writes.for_step(self, scheduler_output)
-            if prefill_writes is not None and not dummy_run and not is_profile
-            else nullcontext()
-        )
-        with dp_coordination_context, write_context:
+        with dp_coordination_context:
             try:
                 output = super().execute_model(
                     scheduler_output,
@@ -1224,8 +1214,6 @@ class NPUModelRunner(GPUModelRunner):
     ) -> AscendInputBatch:
         # vLLM #56456 added num_active_loras to prepare_inputs on main; it
         # only feeds FastPrefillHelper, which this Ascend path does not use.
-        if self._hy4_prefill_writes is not None:
-            self._hy4_prefill_writes.flush()
         return self._prepare_inputs_impl(scheduler_output, batch_req_state, batch_desc)
 
     def prepare_attn(self, input_batch: AscendInputBatch):
