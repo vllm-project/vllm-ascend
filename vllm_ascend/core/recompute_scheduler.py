@@ -51,6 +51,8 @@ from vllm_ascend.core.dyntra_lb_scheduler import (
 from vllm_ascend.core.scheduler_compat import (
     get_max_async_kv_loads_per_step,
     scheduler_output_version_kwargs,
+    should_defer_local_prefills,
+    update_local_prefill_cadence,
 )
 from vllm_ascend.core.scheduler_output import make_cached_request_data
 from vllm_ascend.utils import get_ascend_config, vllm_version_is
@@ -95,23 +97,11 @@ class RecomputeSchedulerOutput(SchedulerOutput):
 class RecomputeScheduler(Scheduler):
     """Use vLLM scheduling with best-effort decode-side preemption offload.
 
-    This keeps a local copy of vLLM's schedule() only to pad the first decode
-    request for stable Ascend speculative-decode graph shapes. Preempted KV is
-    offloaded when possible; otherwise the request returns to P to redo
-    prefill, or is aborted under o_proj TP.
+    Preempted KV is offloaded when possible; otherwise the request returns to P
+    to redo prefill, or is aborted under fine-grained TP.
     """
 
     prefill_capacity_bound: bool
-
-    def __init__(self, *args, **kwargs) -> None:
-        super().__init__(*args, **kwargs)
-        # Under DP > 1, skip_dp_coordination() clones this rank's skip_drafts
-        # into DPSyncState without cross-rank agreement, which deadlocks EP/MC2
-        # collectives when peer ranks execute different numbers of drafter
-        # steps. Keep skip_drafts disabled on DP > 1 until skip_dp_coordination()
-        # clears it centrally (matching pre-sync behavior).
-        if self.vllm_config.parallel_config.data_parallel_size > 1:
-            self.can_skip_drafts = False
 
     def _allocate_encoder_inputs(self, request: Request, input_ids: list[int], duplicate_input_ids: list[int]) -> None:
         allocate = getattr(super(), "_allocate_encoder_inputs", None)
@@ -261,6 +251,8 @@ class RecomputeScheduler(Scheduler):
         drafts_needed = not self.can_skip_drafts
         # Whether the running batch contains any prefill requests.
         prefill_scheduled = False
+        # Whether a waiting request was admitted with prompt left to compute (vLLM v0.34.0).
+        prefill_admitted = False
         # Whether any scheduled request has a synchronous connector KV load.
         has_sync_kv_loads = False
 
@@ -289,6 +281,10 @@ class RecomputeScheduler(Scheduler):
             # Floor the cap at a fair share of the input budget so it never
             # cuts a request below max_num_batched_tokens / num requests.
             long_prefill_token_threshold = max(long_prefill_token_threshold, input_budget // num_eligible_reqs)
+
+        # Local prefill cadence on vLLM v0.34.0 (moved to EngineCore on main).
+        if vllm_version_is("0.34.0"):
+            defer_prefills = should_defer_local_prefills(self, defer_prefills)
 
         # First, schedule the RUNNING requests.
         req_index = 0
@@ -817,12 +813,12 @@ class RecomputeScheduler(Scheduler):
                     # Pad new decode requests to uniform spec decoding size to
                     # preserve full cudagraph for this step.
                     # Not for diffusion where draft tokens can't be padded.
-                    # Disaggregated D nodes do not mix long prefills, so uniform spec-decode padding always pays off.
                     if (
                         (self.num_spec_tokens > 0 and self.dynamic_sd_lookup is None)
                         and self.num_sampled_tokens_per_step > 0
                         and num_new_tokens == 1
                         and not prefill_scheduled
+                        and (scheduled_running_reqs or num_computed_tokens > 0)
                     ):
                         padded_num_tokens = 1 + self.num_spec_tokens
                         # Pad only when there is room for the sampled token(s).
@@ -1078,6 +1074,8 @@ class RecomputeScheduler(Scheduler):
                 if pad_spec_decode:
                     assert num_new_tokens == 1 + self.num_spec_tokens
                     scheduled_spec_decode_tokens[request_id] = [-1] * self.num_spec_tokens
+                if vllm_version_is("0.34.0"):
+                    prefill_admitted |= num_computed_tokens < request.num_tokens - 1
                 # Track requests still prefilling after this chunk. A promoted load
                 # also stays tracked until _update_after_schedule drops it.
                 if num_computed_tokens + num_new_tokens < request.num_tokens or request in self._parked_reservations:
@@ -1115,6 +1113,8 @@ class RecomputeScheduler(Scheduler):
         # Check if the scheduling constraints are satisfied.
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
         assert total_num_scheduled_tokens <= self.max_num_scheduled_tokens
+        if vllm_version_is("0.34.0"):
+            update_local_prefill_cadence(self, total_num_scheduled_tokens, prefill_scheduled, prefill_admitted)
 
         assert token_budget >= 0
         assert input_budget >= 0

@@ -29,3 +29,35 @@ def scheduler_output_version_kwargs(
             "scheduled_encoder_input_stats": scheduled_encoder_input_stats,
         }
     return {"iteration_details": iteration_details}
+
+
+def should_defer_local_prefills(scheduler: Any, defer_prefills: bool) -> bool:
+    """Apply vLLM v0.34.0 local prefill cadence throttling (moved to EngineCore on main)."""
+    if (
+        not defer_prefills
+        and vllm_version_is("0.34.0")
+        and scheduler.local_prefill_interval > 1
+        and not scheduler.prefill_capacity_bound
+        # Treat this call as executed step `num_executed_steps + 1`,
+        # matching `update_local_prefill_cadence`.
+        and (scheduler.num_executed_steps + 1) - scheduler.last_prefill_step < scheduler.local_prefill_interval
+        and any(not r.is_prefill_chunk for r in scheduler.running)
+    ):
+        return True
+    return defer_prefills
+
+
+def update_local_prefill_cadence(
+    scheduler: Any,
+    total_num_scheduled_tokens: int,
+    prefill_scheduled: bool,
+    prefill_admitted: bool,
+) -> None:
+    """Update vLLM v0.34.0 local prefill cadence counters after scheduling."""
+    if not vllm_version_is("0.34.0"):
+        return
+    # Increment before stamping so `last_prefill_step` includes this step.
+    if total_num_scheduled_tokens > 0:
+        scheduler.num_executed_steps += 1
+    if scheduler.local_prefill_interval > 1 and (prefill_scheduled or prefill_admitted):
+        scheduler.last_prefill_step = scheduler.num_executed_steps
