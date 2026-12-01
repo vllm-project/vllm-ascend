@@ -1236,7 +1236,7 @@ class AscendConfig:
         if vllm_config.kv_transfer_config is None or vllm_config.kv_transfer_config.kv_role != "kv_producer":
             return False
         model_config = vllm_config.model_config
-        if not model_config.enforce_eager or not vllm_config.use_v2_model_runner:
+        if not model_config.enforce_eager:
             return False
         if str(model_config.dtype) != "torch.bfloat16":
             return False
