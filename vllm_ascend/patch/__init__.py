@@ -28,6 +28,15 @@
 
 # What's Patched and how it works:
 # --------------------------------
+# * worker/patch_engram_weight_loader.py:
+#   Target: vllm.model_executor.model_loader.default_loader.DefaultModelLoader.get_all_weights.
+#   Why: The paired upstream loader filters entire shards, so Engram owner
+#        tensors in mixed shards would still be materialized by consumers.
+#   How: Use a lazy per-tensor filter for the opted-in primary checkpoint.
+#   Related PR: https://github.com/vllm-project/vllm/pull/64395
+#   Future plan: Remove when upstream applies the model's weight predicate
+#                before tensor materialization in the lazy loader.
+# --------------------------------
 # * platform/patch_dp_supervisor.py:
 #   Target: vllm.entrypoints.launchers.dp_supervisor._build_device_ids.
 #   Why: Multi-port external load balancing assigns too few devices to each
