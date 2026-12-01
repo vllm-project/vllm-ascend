@@ -139,7 +139,7 @@ a3-560t:
         tests: '@tests/e2e/nightly/single_node/ops/deepseek_v4_lora.txt'
       - name: singlecard-ops-a3
         os: linux-aarch64-a3-800i-8
-        tests: tests/e2e/nightly/single_node/ops/singlecard_ops/
+        tests: '@.github/workflows/configs/shared_singlecard_ops.txt'
       - name: mr-v2-mtp-logprobs-a3
         os: linux-aarch64-a3-800i-2
         tests: tests/e2e/nightly/single_node/model_runner_v2/test_mtp_logprobs.py
@@ -275,7 +275,7 @@ a5:
         config_base_path: tests/SIT/cases/models/configs/Qwen
       - name: singlecard-ops-a5
         os: linux-aarch64-a5-8
-        tests: tests/e2e/nightly/single_node/ops/singlecard_ops/
+        tests: '@.github/workflows/configs/shared_singlecard_ops.txt'
       - name: mr-v2-mtp-logprobs-a5
         os: linux-aarch64-a5-2
         tests: tests/e2e/nightly/single_node/model_runner_v2/test_mtp_logprobs.py
