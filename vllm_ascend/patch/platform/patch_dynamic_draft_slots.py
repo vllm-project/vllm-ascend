@@ -47,10 +47,16 @@ def _patch_scheduler(scheduler_cls: type, speculative_cls: type) -> None:
         if spec is not None and lookup is not None:
             dflash = spec.use_dflash()
             if dflash or (spec.parallel_drafting and not spec.uses_draft_model()):
+                # Some vLLM bases reserve no extra slots for DSpark/DFlash.
+                # The native scheduler already applies dynamic_sd_lookup to
+                # the output K, so there is no budget or K to correct here.
+                reserved_slots = original_slots(spec)
+                if reserved_slots == 0:
+                    return original_schedule(self, *args, **kwargs)
                 batch = min(len(self.running) + len(self.waiting), len(lookup) - 1)
                 k = lookup[batch]
                 slots = k if dflash else max(0, k - 1)
-                plan = _DraftPlan(self, spec, k, min(original_slots(spec), slots))
+                plan = _DraftPlan(self, spec, k, min(reserved_slots, slots))
         # Also mask an outer scheduler's plan for nested calls sharing a config.
         token = current_plan.set(plan)
         try:

@@ -14,7 +14,7 @@ def scheduler_types():
     class Spec:
         def __init__(self, mode="dspark"):
             self.mode = mode
-            self.parallel_drafting = mode in ("dspark", "dflash", "PARD")
+            self.parallel_drafting = mode in ("dspark", "zero_dspark", "dflash", "PARD")
             self.num_speculative_tokens = 7
 
         def use_dflash(self):
@@ -25,7 +25,7 @@ def scheduler_types():
 
         @property
         def max_num_new_slots_for_drafting(self):
-            return {"dspark": 6, "dflash": 7, "PARD": 7, "draft": 1, "eagle": 0}[self.mode]
+            return {"dspark": 6, "zero_dspark": 0, "dflash": 7, "PARD": 7, "draft": 1, "eagle": 0}[self.mode]
 
     class Scheduler:
         def __init__(self, spec, lookup=None, batch=256):
@@ -68,13 +68,16 @@ def test_dynamic_slots_restore_batch_without_changing_startup_config(scheduler_t
     assert spec.num_speculative_tokens == 7
 
 
-def test_final_k_is_capped_before_async_bookkeeping(scheduler_types):
+@pytest.mark.parametrize("mode,expected_k", [("dspark", 1), ("zero_dspark", 7)])
+def test_final_k_before_async_bookkeeping(scheduler_types, mode, expected_k):
     Spec, _, AsyncScheduler = scheduler_types
-    scheduler = AsyncScheduler(Spec(), [0, 7] + [1] * 255, batch=2)
+    scheduler = AsyncScheduler(Spec(mode), [0, 7, 1], batch=2)
     scheduler.admission_limit = 1
-    assert scheduler.schedule().num_spec_tokens_to_schedule == 1
-    assert scheduler.recorded_k == 1
-    assert scheduler.placeholders == [-1]
+    output = scheduler.schedule()
+    assert scheduler.slots == 0
+    assert len(output.num_scheduled_tokens) == 1
+    assert output.num_spec_tokens_to_schedule == scheduler.recorded_k == expected_k
+    assert scheduler.placeholders == [-1] * expected_k
 
 
 @pytest.mark.parametrize("mode,slots", [("dflash", 4), ("PARD", 7), ("draft", 1), ("eagle", 0)])
