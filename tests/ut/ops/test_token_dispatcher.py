@@ -136,7 +136,7 @@ class TestTokenDispatcherWithMC2(TestBase):
 
         # Mock get_ascend_config()
         mock_ascend_config = MagicMock()
-        mock_ascend_config.mc2_comm_alg = ""
+        mock_ascend_config.get_mc2_comm_alg.return_value = ""
         mock_ascend_config.eplb_config = MagicMock()
         mock_ascend_config.eplb_config.dynamic_eplb = False
         mock_ascend_config.combine_quant_mode = 0
@@ -264,6 +264,38 @@ class TestTokenDispatcherWithMC2(TestBase):
             mock_dispatch.assert_called_once()
             self.assertEqual(output.group_list_type, 0)  # group_list_type == 0
             self.assertIsInstance(output.combine_metadata, MoEMC2CombineMetadata)
+
+    def test_a5_dispatch_and_combine_use_configured_mc2_algorithm(self):
+        hidden_states = torch.randn(2, 128)
+        token_dispatch_input = build_token_dispatch_input_fixture(
+            hidden_states=hidden_states,
+            topk_weights=torch.full((2, 16), 1 / 16),
+            topk_ids=torch.arange(16).repeat(2, 1),
+            expert_map=torch.arange(128),
+        )
+
+        for comm_alg in ("", "hierarchy"):
+            with self.subTest(comm_alg=comm_alg):
+                self.mock_ascend_config.get_mc2_comm_alg.return_value = comm_alg
+                with patch(
+                    "vllm_ascend.ops.fused_moe.token_dispatcher.get_current_hardware_profile",
+                    return_value=get_hardware_profile(AscendDeviceType.A5),
+                ):
+                    dispatcher = TokenDispatcherWithMC2(with_quant=False, top_k=16, num_experts=128)
+
+                with (
+                    patch(
+                        "torch_npu.npu_moe_distribute_dispatch_v2",
+                        return_value=(hidden_states,) * 5 + (None, None),
+                        create=True,
+                    ) as mock_dispatch,
+                    patch("torch_npu.npu_moe_distribute_combine_v2", create=True) as mock_combine,
+                ):
+                    output = dispatcher.token_dispatch(token_dispatch_input)
+                    dispatcher.token_combine(output.hidden_states, output.combine_metadata)
+
+                self.assertEqual(mock_dispatch.call_args.kwargs["comm_alg"], comm_alg)
+                self.assertEqual(mock_combine.call_args.kwargs["comm_alg"], comm_alg)
 
     def test_w4a8_per_channel_dispatch_uses_count_group_list(self):
         hidden_states = torch.randn(10, 128)
