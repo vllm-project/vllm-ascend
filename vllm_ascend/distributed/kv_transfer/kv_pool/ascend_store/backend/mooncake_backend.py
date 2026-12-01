@@ -15,6 +15,7 @@ from vllm.config import ParallelConfig
 from vllm.logger import logger
 from vllm.utils.network_utils import get_ip
 
+from vllm_ascend import envs
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import mooncake_layerwise
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
@@ -631,8 +632,7 @@ class MooncakeBackend(Backend):
     def _register_buffers_with_host_staging(self, buffers: list[BufferDescriptor]) -> None:
         if not self._use_store_independent_te:
             raise RuntimeError("Mooncake mixed bulk registration requires a Store-owned transfer engine")
-        # The SDK enables async Ascend Direct when this variable is present.
-        if "ASCEND_USE_ASYNC_TRANSFER" in os.environ:
+        if envs.ASCEND_USE_ASYNC_TRANSFER:
             raise ValueError("Mooncake Host staging requires synchronous Ascend Direct transfers")
         if self.config.enable_ssd_offload or self.config.enable_ssd_prefetch:
             raise ValueError("Mooncake Host staging requires a DDR Store without SSD offload or prefetch")
@@ -648,9 +648,12 @@ class MooncakeBackend(Backend):
             staging.register(buffers)
         except Exception:
             try:
-                self.close()
+                staging.shutdown(registration_failed=True)
             except Exception:
                 logger.exception("Mooncake mixed bulk registration rollback raised")
+            finally:
+                if self.store is None:
+                    self._host_staging = None
             raise
 
     def _close_store(self) -> None:
@@ -663,16 +666,8 @@ class MooncakeBackend(Backend):
 
     def close(self) -> None:
         staging = self._host_staging
-        if staging is None:
-            return
-        try:
-            staging.unregister()
-        finally:
-            # Shut down the staging-owned Store before releasing its buffers,
-            # even if deregistration failed.
-            self._close_store()
-            staging.close()
-            self._host_staging = None
+        if staging is not None:
+            staging.shutdown()
 
     def register_buffer(self, buffers: list[BufferDescriptor]) -> None:
         if any(buffer.memory_location is MemoryLocation.HOST for buffer in buffers):

@@ -27,9 +27,11 @@ _Result = TypeVar("_Result")
 
 
 class _StoreState(Enum):
+    REGISTERING = auto()
     OPEN = auto()
     DRAINING = auto()
     CLOSED = auto()
+    CLOSE_FAILED = auto()
 
 
 class _StoreUnavailableError(RuntimeError):
@@ -56,7 +58,7 @@ class MooncakeHostStaging:
         self._close_store = close_store
         self._store_state_changed = threading.Condition()
         self._active_store_calls = 0
-        self._store_state = _StoreState.OPEN
+        self._store_state = _StoreState.REGISTERING
         self._host_ranges: dict[int, int] = {}
         self._host_bases: list[int] = []
         self._registered: list[int] = []
@@ -84,6 +86,8 @@ class MooncakeHostStaging:
         for buffer in buffers:
             if buffer.memory_location is MemoryLocation.DEVICE:
                 self._register(buffer.address, buffer.size_bytes)
+        with self._store_state_changed:
+            self._store_state = _StoreState.OPEN
 
     def _register(self, ptr: int, size: int) -> None:
         rc = self.store.register_buffer(ptr, size)
@@ -111,13 +115,38 @@ class MooncakeHostStaging:
 
     def close(self) -> None:
         """Release memory after successful deregistration or backend Store shutdown."""
-        self._registered.clear()
-        self._recv.buffer.close()
-        self._send.buffer.close()
+        with self._recv.lock, self._send.lock:
+            self._registered.clear()
+            self._recv.buffer.close()
+            self._send.buffer.close()
+
+    def shutdown(self, *, registration_failed: bool = False) -> None:
+        """Stop new transfers, shut down the SDK, and release staging memory."""
+        with self._store_state_changed:
+            self._store_state_changed.wait_for(lambda: self._store_state is not _StoreState.DRAINING)
+            if self._store_state is _StoreState.REGISTERING and not registration_failed:
+                raise RuntimeError("Mooncake Store registration has not completed")
+            owns_shutdown = self._store_state is not _StoreState.CLOSED and self._active_store_calls == 0
+            if self._store_state is not _StoreState.CLOSED:
+                self._store_state = _StoreState.DRAINING
+            if not owns_shutdown:
+                # If there are active calls, the last caller closes the SDK.
+                self._store_state_changed.wait_for(lambda: self._store_state is _StoreState.CLOSED)
+
+        # Host copies may outlive their SDK calls. Acquire the copy locks only
+        # after shutdown so a transfer holding either lock can finish draining.
+        if owns_shutdown:
+            try:
+                self.unregister()
+            finally:
+                self._shutdown_store(retiring=False)
+                self.close()
+        else:
+            self.close()
 
     def _require_open(self) -> None:
         if self.transfers_disabled:
-            raise _StoreUnavailableError("Mooncake Store disabled after an unconfirmed KV transfer")
+            raise _StoreUnavailableError("Mooncake Store disabled")
 
     def _call_store(self, call: Callable[[], _Result], *, transfer: bool = False) -> _Result:
         with self._store_state_changed:
@@ -145,11 +174,19 @@ class MooncakeHostStaging:
 
         # The last in-flight caller owns shutdown. Keep its buffers live while
         # closing the engine, but let new callers observe DRAINING immediately.
+        self._shutdown_store(retiring=True)
+
+    def _shutdown_store(self, *, retiring: bool) -> None:
         try:
             self._close_store()
         except Exception:
-            logger.exception("Mooncake Store could not drain transfers; terminating worker")
-            os._exit(1)
+            if retiring:
+                logger.exception("Mooncake Store could not drain transfers; terminating worker")
+                os._exit(1)
+            with self._store_state_changed:
+                self._store_state = _StoreState.CLOSE_FAILED
+                self._store_state_changed.notify_all()
+            raise
         with self._store_state_changed:
             self._store_state = _StoreState.CLOSED
             self._store_state_changed.notify_all()

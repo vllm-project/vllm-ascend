@@ -77,6 +77,9 @@ env_variables: dict[str, Callable[[], Any]] = {
     # The home path for CANN toolkit. If not set, the default value is
     # /usr/local/Ascend/ascend-toolkit/latest
     "ASCEND_HOME_PATH": lambda: os.getenv("ASCEND_HOME_PATH", None),
+    # Mooncake SDK flag for async Ascend Direct. Unset by default. Any value,
+    # including an empty string, enables it. This flag is not sensitive.
+    "ASCEND_USE_ASYNC_TRANSFER": lambda: "ASCEND_USE_ASYNC_TRANSFER" in os.environ,
     # The path for HCCL library, it's used by pyhccl communicator backend. If
     # not set, the default value is libhccl.so.
     "HCCL_SO_PATH": lambda: os.getenv("HCCL_SO_PATH", None),
