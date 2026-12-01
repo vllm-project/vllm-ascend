@@ -197,6 +197,28 @@ def test_mode_reads_object_style_additional_config():
         kvcap._startup_check(vllm_config, kv_cache_config)
 
 
+def test_raw_config_wins_over_the_initialised_ascend_config(monkeypatch):
+    # AscendConfig is a process-wide singleton; when another test initialised it
+    # first, its default mode must not mask what this engine configured.
+    import vllm_ascend.ascend_config as ascend_config
+
+    monkeypatch.setattr(
+        ascend_config,
+        "get_ascend_config",
+        lambda: SimpleNamespace(kv_capacity_check=SimpleNamespace(mode="warn")),
+    )
+    vllm_config, kv_cache_config = _build(
+        40000,
+        pool=1000,
+        fixed_pages=700,
+        tokens_per_block=100,
+        additional_config={"kv_capacity_check": {"mode": "off"}},
+    )
+    assert kvcap._mode(vllm_config) == "off"
+    kvcap._startup_check(vllm_config, kv_cache_config)
+    assert vllm_config.cache_config.kv_cache_size_tokens == -1
+
+
 def test_off_mode_keeps_reported_capacity(monkeypatch, logs):
     vllm_config, kv_cache_config = _build(
         40000,

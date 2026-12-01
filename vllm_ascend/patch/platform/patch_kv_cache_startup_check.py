@@ -43,26 +43,29 @@ def _cdiv(a: int, b: int) -> int:
 
 
 def _configured_check(vllm_config):
-    """The ``kv_capacity_check`` value, typed config first.
+    """The ``kv_capacity_check`` value the user configured.
 
-    ``init_ascend_config`` turns the raw dict into ``AscendConfig``, and
-    ``additional_config`` may also be a ``SupportsHash`` object upstream, so the
-    value is read from the typed config when it is available and from either a
-    mapping or an attribute accessor otherwise.
+    Reads the user-supplied ``additional_config`` first, because
+    ``AscendConfig`` is a process-wide singleton and its ``kv_capacity_check``
+    default (``warn``) would otherwise mask what this engine passed. Both a
+    mapping and an attribute accessor are accepted, and the typed singleton is
+    the fallback when the raw value is absent.
     """
+    additional_config = getattr(vllm_config, "additional_config", None)
+    if isinstance(additional_config, dict):
+        if "kv_capacity_check" in additional_config:
+            return additional_config["kv_capacity_check"]
+    else:
+        configured = getattr(additional_config, "kv_capacity_check", None)
+        if configured is not None:
+            return configured
     try:
         from vllm_ascend.ascend_config import get_ascend_config
 
-        configured = getattr(get_ascend_config(), "kv_capacity_check", None)
-        if configured is not None:
-            return configured
+        return getattr(get_ascend_config(), "kv_capacity_check", None)
     except Exception:
         # AscendConfig is not initialised (unit tests, non-Ascend path).
-        pass
-    additional_config = getattr(vllm_config, "additional_config", None)
-    if isinstance(additional_config, dict):
-        return additional_config.get("kv_capacity_check")
-    return getattr(additional_config, "kv_capacity_check", None)
+        return None
 
 
 def _mode(vllm_config) -> str:
