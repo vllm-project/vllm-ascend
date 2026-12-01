@@ -385,9 +385,12 @@ class WrapperRouteTests(unittest.TestCase):
             (127, 639, "bfloat16", "float32", "float32", 32, True),
             (192, 639, "bfloat16", "float32", None, 16, False),
             (512, 65, "bfloat16", "float32", "float32", 16, False),
-            (127, 639, "bfloat16", "bfloat16", "float32", 16, False),
-            (127, 639, "bfloat16", "float32", "bfloat16", 16, False),
-            (127, 639, "float16", "float32", None, 16, False),
+            (127, 639, "bfloat16", "bfloat16", "float32", 32, True),
+            (127, 639, "bfloat16", "float32", "bfloat16", 32, True),
+            (127, 639, "float16", "float32", None, 32, True),
+            (127, 639, "float16", "float32", "float32", 32, True),
+            (127, 639, "float16", "float16", "float32", 32, True),
+            (127, 639, "float16", "float32", "float16", 32, True),
             (512, 65, "float16", "float32", "float32", 16, False),
         ):
             with self.subTest(width=width, rows=rows, dtype=dtype, w=w_dtype, b=b_dtype):
@@ -434,7 +437,7 @@ class WrapperRouteTests(unittest.TestCase):
             options = {"bias": None}
             options.update(kwargs)
             layer.layer_norm_fwd_npu(x, w, eps=1e-6, **options)
-            self.assertEqual(launches[-1][3]["BLOCK_M"], 16 if "bias" in kwargs else 64)
+            self.assertEqual(launches[-1][3]["BLOCK_M"], 32 if "bias" in kwargs else 64)
         layer.layer_norm_fwd_npu(_FakeTensor(x.shape, "float64"), _FakeTensor((127,), "float64"), None, 1e-6)
         self.assertEqual(launches[-1][3]["BLOCK_M"], 64)
         state["vector_cores"] = None

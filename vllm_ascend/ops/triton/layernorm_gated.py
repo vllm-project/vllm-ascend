@@ -254,18 +254,16 @@ def layer_norm_fwd_npu(
             and (out is None or out.dtype == x.dtype)
         )
         native_parameters = weight.dtype == x.dtype and (bias is None or bias.dtype == x.dtype)
-        fp32_parameters = weight.dtype == torch.float32 and (bias is None or bias.dtype == torch.float32)
-        # BASE accepts native or FP32 scale/bias independently of activation
+        # Both routes accept native or FP32 scale/bias independently of activation
         # precision. Keep X/Z/out native; do not cast caller tensors.
         base_eligible = (
             activations_eligible
             and weight.dtype in (x.dtype, torch.float32)
             and (bias is None or bias.dtype in (x.dtype, torch.float32))
         )
-        # HOIST separately qualifies BF16 activations with FP32 parameters
-        # through BN128, supported by compile and B3 numerical checks. FP16
-        # mixed parameters and split W/B precisions remain BASE-only.
-        hoist_eligible = activations_eligible and (native_parameters or (x.dtype == torch.bfloat16 and fp32_parameters))
+        # Width and resource eligibility remain separate in the selector;
+        # wider RMS routes below still require matching native parameters.
+        hoist_eligible = base_eligible
         if (
             activations_eligible
             and native_parameters

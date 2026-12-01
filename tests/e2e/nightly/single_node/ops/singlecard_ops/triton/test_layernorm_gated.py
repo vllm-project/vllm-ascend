@@ -394,6 +394,18 @@ def test_layer_norm_fwd_npu_strided_hoist_caller_out(monkeypatch):
         (65, 512, torch.bfloat16, torch.float32, torch.bfloat16, False, False, None, False, (0, 0, 0)),
         (65, 512, torch.float16, torch.float32, None, False, True, None, False, (0, 0, 0)),
         (65, 512, torch.float16, torch.float32, torch.float32, True, False, None, False, (0, 0, 0)),
+        (2561, 127, torch.float16, torch.float32, None, False, True, 32, False, (0, 0, 0)),
+        (2561, 128, torch.float16, torch.float32, None, True, True, 32, False, (0, 0, 0)),
+        (2561, 127, torch.float16, torch.float32, torch.float32, False, False, 32, False, (0, 0, 0)),
+        (2561, 128, torch.float16, torch.float32, torch.float32, True, False, 32, True, (16, 32, 48)),
+        (2561, 127, torch.bfloat16, torch.bfloat16, torch.float32, False, False, 32, False, (0, 0, 0)),
+        (2561, 128, torch.bfloat16, torch.bfloat16, torch.float32, True, False, 32, False, (0, 0, 0)),
+        (2561, 127, torch.bfloat16, torch.float32, torch.bfloat16, False, False, 32, False, (0, 0, 0)),
+        (2561, 128, torch.bfloat16, torch.float32, torch.bfloat16, True, False, 32, False, (0, 0, 0)),
+        (2561, 127, torch.float16, torch.float16, torch.float32, False, False, 32, False, (0, 0, 0)),
+        (2561, 128, torch.float16, torch.float16, torch.float32, True, False, 32, False, (0, 0, 0)),
+        (2561, 127, torch.float16, torch.float32, torch.float16, False, False, 32, False, (0, 0, 0)),
+        (2561, 128, torch.float16, torch.float32, torch.float16, True, False, 32, False, (0, 0, 0)),
     ],
 )
 @pytest.mark.parametrize("seed", [32744904, 32744905])
