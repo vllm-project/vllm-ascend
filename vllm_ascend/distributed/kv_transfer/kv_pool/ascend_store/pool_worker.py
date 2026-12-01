@@ -6,6 +6,7 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from typing import cast
 
 import torch
 import vllm.envs as envs
@@ -89,6 +90,7 @@ from vllm_ascend.distributed.utils import (
     get_decode_context_model_parallel_rank,
     get_decode_context_model_parallel_world_size,
 )
+from vllm_ascend.models.qwen4_exp.cache_config import is_qsa_hisparse_enabled
 from vllm_ascend.utils import vllm_version_is
 
 SAVE_BATCH_FAILURE_POLL_INTERVAL_S = 1.0
@@ -358,14 +360,20 @@ class BaseKVPoolWorker(ABC):
     def _hisparse_pcp_group_sharding(self) -> tuple[tuple[int, int], ...]:
         if self.pcp_size == 1 or not has_hisparse_cache_layout(self.kv_cache_config):
             return ()
-        assert self.kv_cache_config is not None
-        groups = []
+        config = cast(KVCacheConfig, self.kv_cache_config)
+        qsa = is_qsa_hisparse_enabled(self.vllm_config)
+        sharding = []
         for group_id in self.cacheable_group_ids:
-            group = self.kv_cache_config.kv_cache_groups[group_id]
-            if not group.host_resident and group.role != KVCacheGroupRole.HISPARSE_INDEXER:
+            group = config.kv_cache_groups[group_id]
+            # QSA also transfers the aligned recurrent state of each TP rank.
+            if not (
+                group.host_resident
+                or group.role == KVCacheGroupRole.HISPARSE_INDEXER
+                or (qsa and self.group_uses_align_state[group_id])
+            ):
                 raise ValueError(f"Invalid HiSparse PCP group {group_id}: role={group.role}")
-            groups.append((group_id, self.get_group_tp_size(group_id)))
-        return tuple(groups)
+            sharding.append((group_id, self.get_group_tp_size(group_id)))
+        return tuple(sharding)
 
     def _init_metadata(self, model_config, vllm_config, extra_config) -> None:
         partitions = None
