@@ -639,6 +639,12 @@
       "source_path": "gmm/common/op_api/gmm_tensor_storage_check.h",
       "git_blob": "49df75fbe7069a4da16c5aa1e28b9c31b10b12aa",
       "sha256": "1fabf3bef8edc702732159a0cbd155ea5c5e5617293efbbb21744e89cd0bef6d"
+    },
+    {
+      "path": "csrc/common/include/op_host/tiling_base.h",
+      "source_path": "common/include/op_host/tiling_base.h",
+      "git_blob": "a60127354b6b6aa9cfa5240297a4dfc33da4cb5c",
+      "sha256": "40d5b017e83c2f53aa3feebe2a28914e0f26c3787267d54966cef4918fcea828"
     }
   ]
 }

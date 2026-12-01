@@ -968,7 +968,7 @@ def test_preflight_executes_shared_native_validation_before_any_weight_stage(
         assert saved["artifacts"] == artifact_identity(assets)
         assert saved["operator"] == operator_identity()
         assert saved["upstream_sources"]["operator_files"] == 104
-        assert saved["upstream_sources"]["total_files"] == 105
+        assert saved["upstream_sources"]["total_files"] == 106
         assert not saved["upstream_sources"]["errors"]
         assert saved["upstream_sources"]["scope"] == "source provenance only; not compilation or NPU execution proof"
         assert "no weights loaded" in saved["scope"]

@@ -3,8 +3,9 @@
 The GS32 operator is imported in full from [CANN ops-transformer PR 15071](https://gitcode.com/cann/ops-transformer/pull/15071/),
 commit `a984d12b1751af0dcba4c1ab783d90f86b925b54`.
 The operator subtree is `b29eeb72bd3d1a7d2d0bce80a58ecab1f5993a8b`.
-All 104 upstream operator files replace the former implementation; the required
-`gmm_tensor_storage_check.h` dependency comes from the same commit.
+All 104 upstream operator files replace the former implementation. The required
+shared headers `gmm/common/op_api/gmm_tensor_storage_check.h` and
+`common/include/op_host/tiling_base.h` come from the same commit.
 The manifest at `csrc/upstream/vq2a8_gs32.json` records every file's Git blob and SHA256.
 Framework integration and tests live outside the imported directory. Do not apply
 local patches or automatic formatting inside that directory.
@@ -45,6 +46,13 @@ This rebuilds and installs both ACLNN and the Torch extension. An ACLNN-only
 operator changes that preserve the ABI. `SOC_VERSION` is normally detected by
 `npu-smi`; an explicit override must match the actual Ascend950 variant. The
 vendored path remains `csrc/gmm`, so no experimental build switch is needed.
+
+If compilation reports `op_host/tiling_base.h: No such file or directory`, update
+this branch before rebuilding. This header belongs to the upstream repository's
+shared Host utilities, outside the operator subtree. It is included in the pinned
+source manifest and resolves through the existing `csrc/common/include` search
+path. It also requires the SDK header `op_host/util/op_const_def.h` under a CANN
+`include/op_common` root; a missing SDK header is a separate dependency problem.
 
 In a new process, check registration before using the existing serving command
 with its original model and TP/EP/DP options:
@@ -142,7 +150,7 @@ On the Windows development host, Python 3.12 and CPU PyTorch 2.10 ran the comple
 VQ2A8 contract suite: **2,272 passed, 4 skipped**. The modified CPU-runner, NPU-CI,
 topology and source-provenance tool tests reported **195 passed, 3 skipped**.
 All 28 changed framework/test/tool Python files passed Ruff lint, Ruff formatting
-and AST parsing. The imported 104 operator files and one shared dependency passed
+and AST parsing. The initial 104 operator files and one shared dependency passed
 the byte-for-byte source check; symbolic Meta and integration whitespace checks
 also passed. These results do not certify the upstream examples' numerical reports.
 
@@ -152,6 +160,12 @@ official Zig 0.17.1 toolchain (`c++ -target x86_64-windows-gnu -std=c++17
 against test Tensor/ACL types; they do not compile the CANN device kernel or the
 complete Torch extension. The initial MSVC attempt could not compile because its
 Windows SDK/UCRT development headers were missing.
+
+The missing-Host-header follow-up imports the second shared dependency unchanged
+and checks all 106 pinned files. Two preprocessing regressions cover the actual
+Host source's repository include tree, test-mode linkage and rejection of a missing
+shared header. They use empty placeholders for eight external SDK headers, so they
+do not validate CANN header availability, C++ types or device compilation.
 
 The broader tool suite could not pass on this host: it assumes Linux `resource`,
 symlink privileges, Bash and installed vLLM. After installing `pre-commit`,

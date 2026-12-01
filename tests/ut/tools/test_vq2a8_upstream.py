@@ -24,7 +24,7 @@ def test_import_matches_all_pinned_upstream_blobs(checker):
     report = checker.verify_sources(REPO_ROOT)
     assert report["errors"] == []
     assert report["operator_files"] == 104
-    assert report["total_files"] == 105
+    assert report["total_files"] == 106
     assert report["commit"] == "a984d12b1751af0dcba4c1ab783d90f86b925b54"
 
 

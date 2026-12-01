@@ -6,7 +6,7 @@ default_stages:
   - pre-commit # Run locally
   - manual # Run in CI
 # Imported CANN sources are checked by their pinned blob hashes, not reformatted.
-exclude: '^(\.agents|\.claude|\.gemini)/.*|^csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/|^csrc/gmm/common/op_api/gmm_tensor_storage_check\.h$'
+exclude: '^(\.agents|\.claude|\.gemini)/.*|^csrc/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/|^csrc/gmm/common/op_api/gmm_tensor_storage_check\.h$|^csrc/common/include/op_host/tiling_base\.h$'
 
 repos:
 - repo: https://github.com/astral-sh/ruff-pre-commit

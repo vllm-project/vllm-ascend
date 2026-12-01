@@ -46,6 +46,7 @@ def test_suites_include_core_tools_and_independent_kernel_host_tests(driver):
     kernel = driver.select_tests(REPO_ROOT, "kernel-host")
     assert {path.name for path in kernel} >= {
         "test_framework_contract.py",
+        "test_host_tiling_includes.py",
     }
     assert not set(contracts) & set(tools)
     assert not set(kernel) & set(contracts + tools)
