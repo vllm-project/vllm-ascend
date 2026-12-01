@@ -69,7 +69,7 @@ vLLM 昇腾插件 (`vllm-ascend`) 是一个由社区维护的让vLLM在 Huawei A
 
 ## 博客
 
-[**vLLM Ascend 博客**](https://vllm-ascend.github.io/blog/)收录了社区成员在昇腾 NPU 上部署模型和分析推理性能的实践文章。例如，你可以了解请求排队和预填充各占多少时间，以及它们如何影响首 token 延迟。
+[**vLLM Ascend 博客**](https://vllm-ascend.github.io/blog/)收录昇腾推理的工程实践、性能分析与社区文章。
 
 ## 准备
 
