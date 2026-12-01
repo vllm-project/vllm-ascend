@@ -90,3 +90,8 @@ msgid ""
 msgstr ""
 "借助 vLLM Ascend 插件，包括 Transformer 类、混合专家（MoE）、Embedding "
 "和多模态大语言模型在内的热门开源模型，均可在昇腾 NPU 上无缝运行。"
+
+msgid ""
+"Read the [**vLLM Ascend Blog**](https://vllm-ascend.github.io/blog/) for "
+"community articles on deploying models and diagnosing inference latency on Ascend NPUs."
+msgstr "阅读 [**vLLM Ascend 博客**](https://vllm-ascend.github.io/blog/)，了解社区成员如何在昇腾 NPU 上部署模型、排查推理延迟问题。"

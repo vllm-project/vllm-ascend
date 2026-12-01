@@ -17,3 +17,7 @@ Welcome to the vLLM Ascend community! This section covers governance, contributi
 ## User Stories
 
 - **[User Stories](user_stories/index.md)** — Case studies from the community
+
+## Blog
+
+- **[vLLM Ascend Blog](https://vllm-ascend.github.io/blog/)** — Community articles on model deployment and inference performance on Ascend NPUs

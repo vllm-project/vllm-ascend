@@ -57,3 +57,11 @@ msgstr ""
 "- **[Issue 工作流指南](issue-workflow-guidelines.md)** — Issue 如何分类和管理\n"
 "- **[斜杠命令](slash-commands.md)** — 用于拉取请求的 CI/CD 斜杠命令\n"
 "- **[AI 代码审查](ai-review.md)** — AI 审查智能体：触发方式、审查轮次与知识库维护"
+
+msgid "## Blog"
+msgstr "## 博客"
+
+msgid ""
+"- **[vLLM Ascend Blog](https://vllm-ascend.github.io/blog/)** — "
+"Community articles on model deployment and inference performance on Ascend NPUs"
+msgstr "- **[vLLM Ascend 博客](https://vllm-ascend.github.io/blog/)** — 社区成员分享的昇腾 NPU 模型部署经验与推理性能分析"

@@ -395,6 +395,7 @@ nav:
     - User Stories:
         - community/user_stories/index.md
         - community/user_stories/llamafactory.md
+    - Blog: https://vllm-ascend.github.io/blog/
 
 # ---- Watch ----
 watch:
