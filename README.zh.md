@@ -74,7 +74,10 @@ vLLM 昇腾插件 (`vllm-ascend`) 是一个由社区维护的让vLLM在 Huawei A
 - 操作系统：Linux
 - 软件：
     - Python == 3.12
-    - CANN == 9.2.1 (Ascend HDK 版本详见 [版本说明](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/latest/softwareinst/releasenote/9.2.1/release-notes.md))
+    - CANN == 9.3.0_20261128161700
+        - A2: `swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261128161700-910b-ubuntu22.04-py3.12`
+        - A3: `swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261128161700-a3-ubuntu22.04-py3.12`
+        - 950PR & 950DT: `swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261128161700-950-ubuntu22.04-py3.12`
     - PyTorch == 2.10.0, TorchNPU == 2.10.0.post7
     - vLLM （与vllm-ascend版本一致）
 

@@ -2,13 +2,13 @@
 
 ## v0.34.0rc1 - 2026.11.30
 
-This is the first release candidate of vLLM Ascend v0.34.0, aligned with upstream vLLM v0.34.0. This model-focused release brings performance and serving improvements for **DS-V4.1-Flash-552B**, **MiniMax-M3.1-Flash**, and **Qwen3.8-Flash-Next-180B**, and adds support for **Step-5-preview** on 950DT products and **Kimi-K3.1-Pro** on A3 and 950DT products. It also improves context parallelism, speculative decoding, quantized communication, and KV Cache Pool reliability. Please follow the [official documentation](https://docs.vllm.ai/projects/ascend/en/latest/) to get started.
+This is the first release candidate of vLLM Ascend v0.34.0, aligned with upstream vLLM v0.34.0. This model-focused release brings performance and serving improvements for **DeepSeek-V4.1-Flash**, **MiniMax-M3.1-Flash**, and **Qwen3.8-Flash-Next-180B**, and adds support for **Step-5-preview** on 950DT products and **Kimi-K3.1-Pro** on A3 and 950DT products. It also improves context parallelism, speculative decoding, quantized communication, and KV Cache Pool reliability. Please follow the [official documentation](https://docs.vllm.ai/projects/ascend/en/latest/) to get started.
 
 The table below describes the model and hardware scope of this release. Features are hardware- and deployment-specific; follow the linked model guide for checkpoint selection and supported combinations.
 
 | Model | Hardware | Release Scope |
 | --- | --- | --- |
-| [DS-V4.1-Flash-552B](../tutorials/models/DeepSeek-V4.1-Flash.md) | A2 Products, A3 Products, 950DT Products | W4A8 on A2/A3 and MXFP on 950DT; DSpark speculative decoding, up to 1M-token context, SWA bounded replay, colocated serving, P/D disaggregation, and KV Cache Pool. |
+| [DeepSeek-V4.1-Flash](../tutorials/models/DeepSeek-V4.1-Flash.md) | A2 Products, A3 Products, 950DT Products | W4A8 on A2/A3 and MXFP on 950DT; DSpark speculative decoding, up to 1M-token context, SWA bounded replay, colocated serving, P/D disaggregation, and KV Cache Pool. |
 | [MiniMax-M3.1-Flash](../tutorials/models/MiniMax-M3.1-Flash.md) | A2 Products, A3 Products, 950DT Products | W8A8 on A2/A3 and W8A8-MXFP8 on 950DT; DSpark speculative decoding, colocated serving, P/D disaggregation, KV Cache Pool, and up to 1M-token context in text-only P/D deployments. |
 | [Step-5-preview](../tutorials/models/Step-5-Preview.md) | 950DT Products | W8A8-MXFP8; vision input, up to 1M-token context, native MTP speculative decoding, decode graphs, colocated serving, P/D disaggregation, and KV Cache Pool. |
 | [Qwen3.8-Flash-Next-180B](../tutorials/models/Qwen3.8-Flash-Next.md) | A2 Products, A3 Products, 950DT Products | W4A8 on A2/A3 and W4A8-MXFP on 950DT; MTP speculative decoding, YaRN-extended context up to 1,010,000 tokens, pipeline and sequence parallelism, PLE embedding quantization/offload, colocated serving, P/D disaggregation, and KV Cache Pool. |
@@ -16,7 +16,7 @@ The table below describes the model and hardware scope of this release. Features
 
 ### Highlights
 
-- **DS-V4.1-Flash-552B:** Added DSpark adaptive verification and experimental pipeline parallelism with custom layer partitions. Improved PCP prefill efficiency and fixed generation errors after prefix-cache reuse. [#21137](https://github.com/vllm-project/vllm-ascend/pull/21137) [#19284](https://github.com/vllm-project/vllm-ascend/pull/19284) [#20374](https://github.com/vllm-project/vllm-ascend/pull/20374) [#21952](https://github.com/vllm-project/vllm-ascend/pull/21952) [#22453](https://github.com/vllm-project/vllm-ascend/pull/22453)
+- **DeepSeek-V4.1-Flash:** Added DSpark adaptive verification and experimental pipeline parallelism with custom layer partitions. Improved PCP prefill efficiency and fixed generation errors after prefix-cache reuse. [#21137](https://github.com/vllm-project/vllm-ascend/pull/21137) [#19284](https://github.com/vllm-project/vllm-ascend/pull/19284) [#20374](https://github.com/vllm-project/vllm-ascend/pull/20374) [#21952](https://github.com/vllm-project/vllm-ascend/pull/21952) [#22453](https://github.com/vllm-project/vllm-ascend/pull/22453)
 - **MiniMax-M3.1-Flash:** Improved native DSpark draft checkpoint loading on A2, A3, and 950DT. Optimized prefill attention and MXFP8 MoE computation on 950DT. Reduced weight duplication and unnecessary communication-buffer allocation in supported parallel deployments. [#20167](https://github.com/vllm-project/vllm-ascend/pull/20167) [#21860](https://github.com/vllm-project/vllm-ascend/pull/21860) [#22235](https://github.com/vllm-project/vllm-ascend/pull/22235) [#21550](https://github.com/vllm-project/vllm-ascend/pull/21550) [#19841](https://github.com/vllm-project/vllm-ascend/pull/19841) [#20821](https://github.com/vllm-project/vllm-ascend/pull/20821)
 - **Step-5-preview:** Added Step-5-preview support on 950DT with W8A8-MXFP8 weights, text and image inputs, and up to 1M-token context. Enabled native MTP speculative decoding, P/D disaggregation, and KV Cache Pool. [#20946](https://github.com/vllm-project/vllm-ascend/pull/20946) [#22164](https://github.com/vllm-project/vllm-ascend/pull/22164) [#22975](https://github.com/vllm-project/vllm-ascend/pull/22975) [#22342](https://github.com/vllm-project/vllm-ascend/pull/22342)
 - **Qwen3.8-Flash-Next-180B:** Added experimental PCP support. Expanded PLE embedding support with ModelSlim INT8/MXFP8 quantization and shared CPU offloading to reduce weight memory use. Improved prefill performance and long-context inference stability. [#22077](https://github.com/vllm-project/vllm-ascend/pull/22077) [#21751](https://github.com/vllm-project/vllm-ascend/pull/21751) [#23373](https://github.com/vllm-project/vllm-ascend/pull/23373) [#22517](https://github.com/vllm-project/vllm-ascend/pull/22517) [#21362](https://github.com/vllm-project/vllm-ascend/pull/21362) [#22201](https://github.com/vllm-project/vllm-ascend/pull/22201) [#21693](https://github.com/vllm-project/vllm-ascend/pull/21693)
@@ -53,18 +53,16 @@ The table below describes the model and hardware scope of this release. Features
 
 ### Dependencies
 
-Use the official v0.34.0rc1 release image for your hardware platform to install the matching operator packages and dependencies.
-
-- **Upstream vLLM:** v0.34.0.
-- **CANN:** 9.3.0_20261113161300.
-- **PyTorch / torch-npu:** 2.10.0 / 2.10.0.post7.
-- **Triton Ascend:** 3.6.0.post2.
-- **mooncake-transfer-engine-npu:** 0.3.14.post1.
-- **flash-linear-attention-npu:** 26.11.0.dev20261126.
-- **flash-attn-npu:** 0.5.0 on A2/A3; 0.5.1.post1 on 950DT.
-- **memfabric-hybrid / memcache-hybrid:** 1.3.0 / 1.3.0.
-- **ray:** >= 2.47.1, <= 2.48.0.
-- **Python:** 3.12 (release image base).
+- **Upstream vLLM**: v0.34.0.
+- **CANN**: 9.3.0_20261128161700.
+- **PyTorch / TorchNPU**: 2.10.0 / 2.10.0.post7.
+- **Triton Ascend**: 3.6.0.post2.
+- **mooncake-transfer-engine-npu**: 0.3.14.post1.
+- **flash-linear-attention-npu**: 26.11.0.dev20261126.
+- **flash-attn-npu**: 0.5.0 on A2/A3; 0.5.1.post1 on 950DT.
+- **memfabric-hybrid / memcache-hybrid**: 1.3.0 / 1.3.0.
+- **ray**: >= 2.47.1, <= 2.48.0.
+- **Python**: 3.12 (release image base).
 
 ### Deprecation and Configuration Changes
 
@@ -172,11 +170,9 @@ This is the first release candidate of vLLM Ascend v0.32.0, aligned with upstrea
 
 ### Dependencies
 
-Use the official v0.32.0rc1 release images to ensure that the required operator packages and matching dependency versions are installed.
-
-- **Upstream vLLM**: v0.32.0
-- **CANN**: 9.2.1
-- **PyTorch / torch-npu**: 2.10.0 / 2.10.0.post7
+- **Upstream vLLM**: v0.32.0.
+- **CANN**: 9.2.1.
+- **PyTorch / TorchNPU**: 2.10.0 / 2.10.0.post7.
 - **Triton Ascend**: 3.6.0.post2 for A2, A3, and Ascend 950; Triton Ascend is not supported on Atlas 300I DUO.
 - **mooncake-transfer-engine-npu**: 0.3.14.rc1.
 - **flash-linear-attention-npu**: v26.9.1-release.
