@@ -40,23 +40,22 @@ public:
         AscendC::LocalTensor<int32_t> planUb)
     {
         const int64_t planOffset = query * stride_;
-        bool hasHostRows = true;
         if (stride_ != topK) {
             const int32_t firstGroup = start / GROUP_ROWS;
             const int32_t lastGroup = (start + count - 1) / GROUP_ROWS;
             // A 128-position tile never crosses a 1024-position bitmap word.
             const uint32_t word = plan_.GetValue(planOffset + topK + firstGroup / BITMAP_WORD_BITS);
             const uint32_t mask = ((1U << (lastGroup - firstGroup + 1)) - 1) << (firstGroup % BITMAP_WORD_BITS);
-            hasHostRows = (word & mask) != 0;
+            if ((word & mask) == 0) {
+                return false;
+            }
         }
         const AscendC::DataCopyExtParams params{1, count * static_cast<uint32_t>(sizeof(int32_t)), 0, 0, 0};
         const AscendC::DataCopyPadExtParams<int32_t> padding{};
         AscendC::DataCopyPad(indicesUb, indices[query * topK + start], params, padding);
-        if (hasHostRows) {
-            AscendC::DataCopyPad(planUb, plan_[planOffset + start], params, padding);
-        }
+        AscendC::DataCopyPad(planUb, plan_[planOffset + start], params, padding);
         Sync<AscendC::HardEvent::MTE2_S>();
-        return hasHostRows;
+        return true;
     }
 
     __aicore__ inline void CheckDeviceRow(int64_t &row, int32_t &source) const

@@ -652,13 +652,17 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::ProcessSparseKv(
             int32_t first = -1;
             int32_t second = -1;
             if (hasHisparsePlan) {
-                const int64_t localPosition = s2 - sparseS2Start;
                 const bool next = s2 + 1 < sparseS2End;
-                token0Idx = indicesUb.GetValue(localPosition);
-                token1Idx = next ? indicesUb.GetValue(localPosition + 1) : -1;
                 if (tileReadsHost) {
+                    const int64_t localPosition = s2 - sparseS2Start;
+                    token0Idx = indicesUb.GetValue(localPosition);
+                    token1Idx = next ? indicesUb.GetValue(localPosition + 1) : -1;
                     first = planUb.GetValue(localPosition);
                     second = next ? planUb.GetValue(localPosition + 1) : -1;
+                } else {
+                    const int64_t position = topkBS1Idx + s2LoopOffset + s2;
+                    token0Idx = SparseIndicesGm.GetValue(position);
+                    token1Idx = next ? SparseIndicesGm.GetValue(position + 1) : -1;
                 }
                 hisparsePlan.CheckDeviceRow(token0Idx, first);
                 hisparsePlan.CheckDeviceRow(token1Idx, second);
