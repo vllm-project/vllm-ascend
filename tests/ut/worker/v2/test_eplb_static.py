@@ -297,9 +297,15 @@ def test_static_log_model_starts_with_allgather_source_gate_closed():
         eplb_config=SimpleNamespace(policy="stair", log_balancedness=True, log_balancedness_interval=2),
     )
     model = _FakeMoEModel(1, num_logical=4, num_redundant=2)
-    ep_group = SimpleNamespace(world_size=2, rank_in_group=0, cpu_group=_FakeCpuGroup(0, 2))
+    dev_group = SimpleNamespace(rank=lambda: 0, size=lambda: 2)
+    ep_group = SimpleNamespace(world_size=2, rank_in_group=0, cpu_group=_FakeCpuGroup(0, 2), device_group=dev_group)
     with (
         patch("vllm_ascend.distributed.eplb.eplb_state.get_ep_group", return_value=ep_group),
+        patch.object(upstream_eplb_state, "get_ep_group", return_value=ep_group),
+        patch.object(upstream_eplb_state, "CpuGpuEvent", MagicMock),
+        patch("torch.Event", side_effect=lambda *_, **__: SimpleNamespace(record=lambda *_: None, query=lambda: True)),
+        patch("torch.distributed.get_global_rank", return_value=0),
+        patch("torch.distributed.broadcast_object_list"),
         patch(
             "vllm_ascend.distributed.eplb.eplb_state.get_current_hardware_profile",
             return_value=get_hardware_profile(AscendDeviceType.A5),

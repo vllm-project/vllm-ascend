@@ -96,6 +96,10 @@ def test_compile_or_warm_up_model_suppresses_eplb_across_warmup_and_capture():
         finally:
             suppressed = previous
 
+    def capture_model() -> int:
+        observed.append(("capture", suppressed))
+        return 0
+
     worker = SimpleNamespace(
         vllm_config=SimpleNamespace(
             compilation_config=SimpleNamespace(
@@ -110,7 +114,7 @@ def test_compile_or_warm_up_model_suppresses_eplb_across_warmup_and_capture():
         model_runner=SimpleNamespace(
             eplb=SimpleNamespace(suppress=suppress),
             _dummy_run=lambda size: observed.append((f"dummy:{size}", suppressed)),
-            capture_model=lambda: observed.append(("capture", suppressed)) or 0,
+            capture_model=capture_model,
         ),
     )
     with (
