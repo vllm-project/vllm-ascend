@@ -11,7 +11,6 @@ import torch_npu  # noqa: F401
 from vllm_ascend.hisparse.cache_ops import HiSparseNPUOps
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
-
 pytestmark = pytest.mark.skipif(
     not torch.npu.is_available() or get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3),
     reason="requires the arch22 kernel on an Ascend NPU",
