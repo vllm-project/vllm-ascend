@@ -16,9 +16,7 @@
 # This file is a part of the vllm-ascend project.
 #
 from collections.abc import Mapping, Sequence
-from contextlib import nullcontext
 from typing import Any, cast
-from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -171,15 +169,11 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         if (
             pcp is not None
             and pcp.shard_decode_requests
-            and pcp.dcp_world_size == 1
             and self.dp_size == 1
             and manager.needs_capture()
             and all(backend is DeepseekV41CacheBackend for backend in self.attn_backends.values())
             and self.draft_logits is None
             and not self.enable_adaptive_verification
-            and self.draft_watermarker is None
-            and self.model.model.embed_tokens.parallel_mode is not VocabParallelMode.FINE_GRAINED
-            and self.model.lm_head.parallel_mode is not VocabParallelMode.FINE_GRAINED
         ):
             self._owner_pcp_size = pcp.pcp_world_size
             max_owner_reqs = cdiv(self.max_num_reqs, self._owner_pcp_size)
@@ -205,25 +199,34 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
 
     def capture(self) -> None:
         super().capture()
-        if self._owner_graph_manager is not None:
-            model = self.model
-            owner_logits = (
-                patch.object(model, "compute_draft_logits", model.compute_pcp_owner_draft_logits)
-                if model.lm_head.parallel_mode is VocabParallelMode.PCP_X_TP
-                else nullcontext()
+        owner_graph_manager = self._owner_graph_manager
+        if owner_graph_manager is None:
+            return
+
+        model = self.model
+        use_owner_logits = model.lm_head.parallel_mode is VocabParallelMode.PCP_X_TP
+        # Preserve an instance-level wrapper when one is installed.
+        original_logits = vars(model).get("compute_draft_logits")
+        if use_owner_logits:
+            model.compute_draft_logits = model.compute_pcp_owner_draft_logits
+        try:
+            owner_graph_manager.capture(
+                self._generate_draft,
+                self.input_buffers,
+                self.block_tables,
+                self.attn_groups,
+                self.kv_cache_config,
+                self.max_model_len,
+                causal=self._group_causal,
+                prepare_forward=self._prepare_owner_graph_forward,
+                progress_bar_desc="Capturing DSpark PCP owner ACL graphs",
             )
-            with owner_logits:
-                self._owner_graph_manager.capture(
-                    self._generate_draft,
-                    self.input_buffers,
-                    self.block_tables,
-                    self.attn_groups,
-                    self.kv_cache_config,
-                    self.max_model_len,
-                    causal=self._group_causal,
-                    prepare_forward=self._prepare_owner_graph_forward,
-                    progress_bar_desc="Capturing DSpark PCP owner ACL graphs",
-                )
+        finally:
+            if use_owner_logits:
+                if original_logits is None:
+                    del model.compute_draft_logits
+                else:
+                    model.compute_draft_logits = original_logits
 
     def _owner_context_reqs(self, num_query_reqs: int) -> int:
         return min(self.max_num_reqs, num_query_reqs * self._owner_pcp_size)
@@ -232,8 +235,9 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         # The captured query shape is local, while every group refreshes the
         # committed context of all requests so the next step can change owners.
         super()._prepare_graph_forward(self._owner_context_reqs(num_reqs), None)
-        if attn_metadata is not None and self.supports_decode_metadata_update:
-            self._update_draft_decode_metadata(attn_metadata, num_reqs)
+        if self.supports_decode_metadata_update:
+            # The owner manager captures FULL graphs with attention enabled.
+            self._update_draft_decode_metadata(cast(dict[str, Any], attn_metadata), num_reqs)
 
     @torch.inference_mode()
     def get_draft_context_group_layout(self) -> tuple[tuple[int, ...], tuple[int, ...], dict[int, int]]:
@@ -610,7 +614,6 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         if (
             self._owner_graph_manager is not None
             and not dummy_run
-            and not is_profile
             and num_speculative_tokens != 0
             and input_batch.num_reqs >= self._owner_pcp_size
             and not input_batch.is_prefilling_np[: input_batch.num_reqs].any()
@@ -657,7 +660,6 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             elif num_speculative_tokens == 0:
                 num_speculative_tokens = None
         self.input_batch = input_batch
-        assert self.input_batch is not None
         if aux_hidden_states is None and self.pcp_manager is not None:
             aux_hidden_states = self.pcp_manager.finish_draft_aux_restore()
         # Upstream trims DP dummy draft requests before selecting its graph,
@@ -666,7 +668,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         num_draft_reqs = input_batch.num_reqs
         if dummy_run and sync_state is not None:
             num_draft_reqs = min(num_draft_reqs, sync_state.num_reqs)
-        is_prefilling = torch.from_numpy(self.input_batch.is_prefilling_np)
+        is_prefilling = torch.from_numpy(input_batch.is_prefilling_np)
         with (
             draft_metadata_request_count(self, num_draft_reqs),
             build_attn_metadata_wrapper(),

@@ -552,15 +552,14 @@ class NPUModelRunner(GPUModelRunner):
                     self.pcp_manager.set_speculator(self.speculator)
                 if (
                     getattr(self.speculator, "_owner_graph_manager", None) is not None
-                    and self.is_last_pp_rank
                     and self.batch_sharder is None
+                    and self._pcp_draft_aux_logits_hook is None
                 ):
                     self.pcp_manager.enable_draft_aux_overlap()
-                    if self._pcp_draft_aux_logits_hook is None:
-                        target = getattr(self.model, "language_model", self.model)
-                        self._pcp_draft_aux_logits_hook = target.logits_processor.register_forward_hook(
-                            self._start_pcp_draft_aux_restore
-                        )
+                    target = getattr(self.model, "language_model", self.model)
+                    self._pcp_draft_aux_logits_hook = target.logits_processor.register_forward_hook(
+                        self._start_pcp_draft_aux_restore
+                    )
                 self.model_state.pcp_manager = self.pcp_manager
         bind_dspark_context_receiver(
             self.vllm_config,
@@ -1285,8 +1284,7 @@ class NPUModelRunner(GPUModelRunner):
 
     def _start_pcp_draft_aux_restore(self, _module, _inputs, _logits) -> None:
         # The logits processor has already submitted any target PCP vocab gather.
-        if self.pcp_manager is not None:
-            self.pcp_manager.start_draft_aux_restore()
+        self.pcp_manager.start_draft_aux_restore()
 
     def sample(self, hidden_states, input_batch, grammar_output):
         """Override GPUModelRunner.sample for lmhead TP: every rank must feed
