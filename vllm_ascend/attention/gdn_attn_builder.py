@@ -81,6 +81,8 @@ def _bind_prefill_checkpoint_blocks(
         offset = target.position - target.query_start
         if not 0 < offset < query_lens[index]:
             raise RuntimeError("GDN prefill checkpoint offset outside the query")
+        if target.block_id == NULL_BLOCK_ID:
+            raise RuntimeError("GDN prefill checkpoint target has no reserved block")
         offsets[index] = offset
         page_ids[index] = target.block_id
 
@@ -1254,10 +1256,13 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                     prefill_query_start_loc = prefill_query_start_loc_cpu.to(query_start_loc.device, non_blocking=True)
                 if not gdn_checkpoint_targets or len(gdn_checkpoint_targets) != len(prefill_rows):
                     checkpoint = self.checkpoint_builder.build(m, prefill_rows)
+                has_native_checkpoint = checkpoint is not None
                 if gdn_checkpoint_targets:
                     checkpoint = _bind_prefill_checkpoint_blocks(m, prefill_rows, checkpoint, gdn_checkpoint_targets)
-                if checkpoint is not None:
-                    # Do not round at a boundary without a reserved cache page.
+                if has_native_checkpoint and checkpoint is not None:
+                    # Native rows can point to null pages. Dedicated destinations
+                    # are validated before transfer and already have zero offsets
+                    # for any row without a checkpoint.
                     checkpoint.checkpoint_offsets.masked_fill_(checkpoint.state_indices == NULL_BLOCK_ID, 0)
             if self._USE_COMMON_KERNEL_METADATA:
                 non_spec_chunked_prefill_metadata = _build_non_spec_chunked_prefill_metadata(

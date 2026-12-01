@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import pickle
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -126,4 +127,10 @@ def test_group_addresses_preserve_native_rows_and_do_not_gather_from_the_block_t
         assert meta.checkpoint_offsets.tolist() == [640, 128]
         assert meta.block_cols is None
     assert native.state_indices.tolist() == [0, 11]
+    target = targets[0]
+    dedicated = gdn_attn_builder._bind_prefill_checkpoint_blocks(common, [0, 1], None, {0: target})
+    assert dedicated.state_indices.tolist() == [target.block_id, 0]
+    assert dedicated.checkpoint_offsets.tolist() == [640, 0]
+    with pytest.raises(RuntimeError, match="no reserved block"):
+        gdn_attn_builder._bind_prefill_checkpoint_blocks(common, [0], None, {0: replace(target, block_id=0)})
     pages.finish("req")
