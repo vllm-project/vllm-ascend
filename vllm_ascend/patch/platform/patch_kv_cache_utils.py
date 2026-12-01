@@ -611,6 +611,65 @@ def _is_deepseek_v4_groups(kv_cache_groups: list[KVCacheGroupSpec]) -> bool:
     return False
 
 
+def _kimi_c8_gqa_draft_groups(groups: list[KVCacheGroupSpec]) -> list[KVCacheGroupSpec]:
+    draft_groups = [
+        group
+        for group in groups
+        if isinstance(group.kv_cache_spec, (AscendGQADraftFullAttentionSpec, AscendGQADraftSlidingWindowSpec))
+    ]
+    if draft_groups and any(
+        getattr(spec, "static_fp8_pa_nz", False)
+        for group in groups
+        for spec in (
+            group.kv_cache_spec.kv_cache_specs.values()
+            if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs)
+            else (group.kv_cache_spec,)
+        )
+    ):
+        return draft_groups
+    return []
+
+
+def _kimi_c8_gqa_pool_geometry(
+    groups: list[KVCacheGroupSpec], draft_groups: list[KVCacheGroupSpec]
+) -> tuple[list[KVCacheGroupSpec], int, int]:
+    target_groups = [group for group in groups if group not in draft_groups]
+    target_bytes = _orig_pool_bytes_per_block(target_groups)
+    draft_bytes = sum(len(group.layer_names) * group.kv_cache_spec.page_size_bytes for group in draft_groups)
+    return target_groups, target_bytes, target_bytes + draft_bytes
+
+
+def _get_kimi_c8_gqa_cache_config(
+    vllm_config: VllmConfig,
+    groups: list[KVCacheGroupSpec],
+    draft_groups: list[KVCacheGroupSpec],
+    available_memory: int,
+) -> KVCacheConfig:
+    target_groups, target_bytes, pool_bytes = _kimi_c8_gqa_pool_geometry(groups, draft_groups)
+    config = _orig_get_kv_cache_config_from_groups(
+        vllm_config, target_groups, available_memory // pool_bytes * target_bytes
+    )
+    size = config.num_blocks * pool_bytes
+    offset = config.num_blocks * target_bytes
+    tensors = [replace(tensor, size=size) for tensor in config.kv_cache_tensors]
+    # The groups share block IDs, but a native GQA page and a C8 MLA page
+    # map the same ID to different byte offsets. Give GQA its own region.
+    for group in draft_groups:
+        page_bytes = group.kv_cache_spec.page_size_bytes
+        layer_stride = config.num_blocks * page_bytes
+        tensors.append(
+            KVCacheTensor(
+                size=size,
+                layers=group.layer_names,
+                layer_stride=layer_stride,
+                block_stride=page_bytes,
+                offset=offset,
+            )
+        )
+        offset += len(group.layer_names) * layer_stride
+    return replace(config, kv_cache_groups=groups, kv_cache_tensors=tensors)
+
+
 def _ascend_pool_bytes_per_block(kv_cache_groups: list[KVCacheGroupSpec]) -> int:
     """Use the same DSV4 divisor as Ascend's shared-tuple planner.
 
@@ -622,6 +681,8 @@ def _ascend_pool_bytes_per_block(kv_cache_groups: list[KVCacheGroupSpec]) -> int
     """
     if _uses_paired_sfa_groups(kv_cache_groups):
         return paired_sfa_pool_bytes(kv_cache_groups)
+    if draft_groups := _kimi_c8_gqa_draft_groups(kv_cache_groups):
+        return _kimi_c8_gqa_pool_geometry(kv_cache_groups, draft_groups)[2]
     if tq_cache.uses_turboquant_groups(kv_cache_groups):
         return tq_cache.pool_bytes_per_block(kv_cache_groups)
     if is_deepseek_v41_cache(kv_cache_groups):
@@ -718,6 +779,8 @@ def _ascend_get_kv_cache_config_from_groups(
         kv_cache_config = paired_sfa_cache_config(
             vllm_config, kv_cache_groups, available_memory, num_blocks_per_group=num_blocks_per_group
         )
+    elif draft_groups := _kimi_c8_gqa_draft_groups(kv_cache_groups):
+        kv_cache_config = _get_kimi_c8_gqa_cache_config(vllm_config, kv_cache_groups, draft_groups, available_memory)
     elif is_deepseek_v41_cache(kv_cache_groups):
         kv_cache_config = get_deepseek_v41_kv_cache_config(vllm_config, kv_cache_groups, available_memory)
     elif _get_glm5_next_cache_layout(kv_cache_groups) is not None:

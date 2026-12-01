@@ -794,6 +794,76 @@ def test_kimi_static_c8_gqa_draft_keeps_its_own_page_size_and_dcp():
     assert isinstance(groups[-1].kv_cache_spec, AscendGQADraftSlidingWindowSpec)
 
 
+def test_kimi_static_c8_gqa_draft_uses_disjoint_backing_and_can_zero_pages(monkeypatch):
+    from vllm.v1.worker.utils import AttentionGroup
+
+    from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
+    from vllm_ascend.attention.kimi_c8_static import pa_nz_cache_view
+    from vllm_ascend.worker.v2.utils import AscendV2KVBlockZeroer
+
+    target_page, draft_page = 1664 * 576, 128 * 2 * 64 * 2 * 2
+    specs = _make_kimi_k3_dspark_kv_cache_specs(
+        block_size=1664, page_size=target_page, target_layer_count=1, draft_layer_count=1, mamba_layer_count=1
+    )
+    target_name, draft_name, state_name = specs
+    target = replace(specs[target_name], dtype=torch.float8_e4m3fn, static_fp8_pa_nz=True)
+    draft = AscendGQADraftSlidingWindowSpec(
+        block_size=128, num_kv_heads=2, head_size=64, dtype=torch.bfloat16, sliding_window=2048
+    )
+    groups = kv_cache_utils_patch._kimi_c8_mixed_page_groups(
+        {target_name: target, draft_name: draft, state_name: specs[state_name]}
+    )
+    assert groups is not None
+    config = _make_vllm_config(enable_prefix_caching=True, dcp=8, block_size=1664)
+    config.cache_config.num_gpu_blocks_override = None
+    config.cache_config.prefix_cache_retention_interval = None
+    config.cache_config.get_resolved_kv_cache_layout = lambda: KVCacheLayout.LBHNC
+    config.attention_config = SimpleNamespace(hisparse_config=None)
+
+    pool_bytes = vllm_kv_cache_utils._pool_bytes_per_block(groups)
+    plan = vllm_kv_cache_utils.get_kv_cache_config_from_groups(config, groups, 3 * pool_bytes)
+    assert pool_bytes == target_page + draft_page
+    assert plan.num_blocks == 3
+    target_tensor, state_tensor, draft_tensor = plan.kv_cache_tensors
+    assert target_tensor.offset == state_tensor.offset == 0
+    assert target_tensor.block_stride == state_tensor.block_stride == target_page
+    assert draft_tensor.offset == 3 * target_page
+    assert draft_tensor.block_stride == draft_page
+    assert all(tensor.size == 3 * pool_bytes for tensor in plan.kv_cache_tensors)
+
+    backing = torch.full((target_tensor.size,), 37, dtype=torch.uint8)
+    target_view = pa_nz_cache_view(backing[: draft_tensor.offset], 3, 1664)
+    draft_views = backing[draft_tensor.offset :].view(torch.bfloat16).reshape(3, 2, 2, 128, 64)
+    zeroer = AscendV2KVBlockZeroer(
+        torch.device("cpu"),
+        [
+            AttentionGroup(AscendAttentionBackend, [target_name], target, 0),
+            AttentionGroup(AscendAttentionBackend, [draft_name], draft, 2),
+        ],
+        [128, 128, 128],
+        {
+            target_name: SimpleNamespace(kv_cache=(target_view,)),
+            draft_name: SimpleNamespace(kv_cache=(draft_views[:, 0], draft_views[:, 1])),
+        },
+        3,
+    )
+
+    def cpu_zero(addresses, strides, sizes, block_ids, **_kwargs):
+        for address, stride, size in zip(addresses.tolist(), strides.tolist(), sizes.tolist(), strict=True):
+            for block_id in block_ids.tolist():
+                start = address - backing.data_ptr() + 4 * block_id * stride
+                backing[start : start + 4 * size].zero_()
+
+    kernel = MagicMock()
+    kernel.__getitem__.return_value = cpu_zero
+    monkeypatch.setattr("vllm.v1.worker.utils._zero_kv_blocks_kernel", kernel)
+    zeroer.zero_block_ids([1])
+    for tensor, page in ((target_tensor, target_page), (draft_tensor, draft_page)):
+        pages = backing[tensor.offset : tensor.offset + 3 * page].view(3, page)
+        assert pages[1].eq(0).all()
+        assert pages[[0, 2]].eq(37).all()
+
+
 @pytest.mark.parametrize(
     ("block_size", "page_size", "draft_uses_mla"),
     [
