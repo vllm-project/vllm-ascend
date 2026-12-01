@@ -559,7 +559,7 @@ The following values match the configurations in the Prefill and Decode scripts 
 | DP RPC port | 6884 | 6885, D1 is the DP master |
 | KV port | 30000 | 26900 |
 | max-num-seqs | 128 | 128 per DP engine |
-| max-num-batched-tokens | 8000 | 8000 |
+| max-num-batched-tokens | 8192 | 8192 |
 | long-prefill-token-threshold | 2048 | vLLM default |
 | gpu-memory-utilization | 0.85 | 0.92 |
 | HCCL_BUFFSIZE (MB) | 512 | 1024 |
@@ -572,7 +572,7 @@ All three scripts use `MAX_MODEL_LEN=133000`, which covers a 128k prompt plus 1K
 | --- | --- | --- |
 | Decode `MAX_NUM_SEQS` | 128 | 64 |
 | Decode `--compilation-config` | `{"cudagraph_mode":"FULL_DECODE_ONLY"}` | `{"cudagraph_mode":"FULL_DECODE_ONLY"}` |
-| All other parameters | Unchanged | Unchanged; keep `MAX_MODEL_LEN=133000` and `MAX_BATCHED_TOKENS=8000` |
+| All other parameters | Unchanged | Unchanged; keep `MAX_MODEL_LEN=133000` and `MAX_BATCHED_TOKENS=8192` |
 
 The examples set only `cudagraph_mode` in the Decode compilation configuration; the runtime selects the graph capture size.
 
@@ -926,7 +926,7 @@ The examples set only `cudagraph_mode` in the Decode compilation configuration; 
     KV_PORT=30000
     MAX_NUM_SEQS=128
     MAX_MODEL_LEN=133000
-    MAX_BATCHED_TOKENS=8000
+    MAX_BATCHED_TOKENS=8192
     LONG_PREFILL_TOKEN_THRESHOLD=2048
     GPU_MEMORY_UTILIZATION=0.85
 
@@ -1029,7 +1029,7 @@ The examples set only `cudagraph_mode` in the Decode compilation configuration; 
     KV_PORT=26900
     MAX_NUM_SEQS=128
     MAX_MODEL_LEN=133000
-    MAX_BATCHED_TOKENS=8000
+    MAX_BATCHED_TOKENS=8192
     GPU_MEMORY_UTILIZATION=0.92
 
     # Fixed runtime configuration.
@@ -1132,7 +1132,7 @@ The examples set only `cudagraph_mode` in the Decode compilation configuration; 
     KV_PORT=26900
     MAX_NUM_SEQS=128
     MAX_MODEL_LEN=133000
-    MAX_BATCHED_TOKENS=8000
+    MAX_BATCHED_TOKENS=8192
     GPU_MEMORY_UTILIZATION=0.92
 
     # Fixed runtime configuration.
@@ -1833,7 +1833,7 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
     KV_PORT=30000
     MAX_NUM_SEQS=128
     MAX_MODEL_LEN=133000
-    MAX_BATCHED_TOKENS=8000
+    MAX_BATCHED_TOKENS=8192
     LONG_PREFILL_TOKEN_THRESHOLD=2048
     GPU_MEMORY_UTILIZATION=0.85
 
@@ -1959,7 +1959,7 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
     KV_PORT=26900
     MAX_NUM_SEQS=128
     MAX_MODEL_LEN=133000
-    MAX_BATCHED_TOKENS=8000
+    MAX_BATCHED_TOKENS=8192
     GPU_MEMORY_UTILIZATION=0.92
 
     # Fixed runtime configuration.
@@ -2086,7 +2086,7 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
     KV_PORT=26900
     MAX_NUM_SEQS=128
     MAX_MODEL_LEN=133000
-    MAX_BATCHED_TOKENS=8000
+    MAX_BATCHED_TOKENS=8192
     GPU_MEMORY_UTILIZATION=0.92
 
     # Fixed runtime configuration.
@@ -2338,9 +2338,9 @@ Both platforms use a text-only 1P1D topology: one Prefill service on one host an
 
     | Host | Global DP / TP / PP | Local DP ranks | API port | Batched-token budget |
     | --- | --- | --- | --- | --- |
-    | Prefill host | 1 / 4 / 2 | 0 | 31050 | 8000 |
-    | Decode host 1 | 4 / 4 / 1 | 0–1 | 31060 | 8000 |
-    | Decode host 2 | 4 / 4 / 1 | 2–3 | 31060 | 8000 |
+    | Prefill host | 1 / 4 / 2 | 0 | 31050 | 8192 |
+    | Decode host 1 | 4 / 4 / 1 | 0–1 | 31060 | 8192 |
+    | Decode host 2 | 4 / 4 / 1 | 2–3 | 31060 | 8192 |
 
     All roles use Model Runner V2, FP8 main-model KV cache, `MAX_MODEL_LEN=1050624`, `MAX_NUM_SEQS=1`, and disabled local prefix caching. DSpark uses seven draft tokens with BF16 draft KV cache and `enforce_eager=true` on all three hosts. Prefill is eager; Decode keeps target graph mode `FULL_DECODE_ONLY` and `fuse_qknorm_rope=true`, with graph capture size left to the runtime default. The draft graph settings in Section 5.3 were validated separately on shorter contexts.
 
@@ -2628,7 +2628,7 @@ Complete the communication checks in [Section 3.2](#32-verify-multi-node-communi
     KV_PORT=30000
     MAX_NUM_SEQS=1
     MAX_MODEL_LEN=1050624
-    MAX_BATCHED_TOKENS=8000
+    MAX_BATCHED_TOKENS=8192
     GPU_MEMORY_UTILIZATION=0.85
 
     # Fixed runtime configuration.
@@ -2730,7 +2730,7 @@ Complete the communication checks in [Section 3.2](#32-verify-multi-node-communi
     KV_PORT=26900
     MAX_NUM_SEQS=1
     MAX_MODEL_LEN=1050624
-    MAX_BATCHED_TOKENS=8000
+    MAX_BATCHED_TOKENS=8192
     GPU_MEMORY_UTILIZATION=0.92
 
     # Fixed runtime configuration.
@@ -2834,7 +2834,7 @@ Complete the communication checks in [Section 3.2](#32-verify-multi-node-communi
     KV_PORT=26900
     MAX_NUM_SEQS=1
     MAX_MODEL_LEN=1050624
-    MAX_BATCHED_TOKENS=8000
+    MAX_BATCHED_TOKENS=8192
     GPU_MEMORY_UTILIZATION=0.92
 
     # Fixed runtime configuration.
