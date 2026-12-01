@@ -224,6 +224,7 @@ class Qwen4ExpPreparedInputAdapter:
             self._prepare_lightning(
                 layer,
                 compressed,
+                full_graph=full_graph,
                 prepared_this_step=prepared_this_step,
             )
             # Mixed Prefill/Decode dispatch slices GBSA rows dynamically.  Keep
@@ -259,6 +260,7 @@ class Qwen4ExpPreparedInputAdapter:
         layer: Any,
         metadata: Any,
         *,
+        full_graph: bool,
         prepared_this_step: dict[tuple[object, ...], torch.Tensor],
     ) -> None:
         # QSA forward slices query rows to this existing metadata field.
@@ -291,13 +293,18 @@ class Qwen4ExpPreparedInputAdapter:
         block_topk = int(layer.indexer.token_topk // layer.indexer.compress_ratio)
         if int(layer.indexer.compress_ratio) != GBSA_COMPRESS_RATIO:
             raise ValueError("QSA prepared metadata requires compression ratio 4")
+        # A replayed full graph must keep the metadata address captured for
+        # its physical token capacity.  qsa_num_live_tokens changes between
+        # decode steps and only controls the generated values; it must not
+        # select a different persistent buffer.
+        graph_rows = int(metadata.num_actual_tokens) if full_graph else rows
         signature = (
             "lightning_v2",
             int(layer.indexer.index_n_heads),
             head_dim,
             block_topk,
             requests,
-            rows,
+            graph_rows,
             _tensor_storage_signature(lengths),
             _tensor_storage_signature(query_start_loc),
         )

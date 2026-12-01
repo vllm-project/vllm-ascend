@@ -128,7 +128,12 @@ def test_padded_bounds_preserve_output_and_metadata(selector, monkeypatch, rows,
         layer = AscendQwen4ExpQSAAttention()
         adapter = adapter_cls(_Model(layer))
         inputs["attn_metadata"].num_actual_tokens = rows
-        adapter._prepare_lightning(layer, inputs["attn_metadata"], prepared_this_step={})
+        adapter._prepare_lightning(
+            layer,
+            inputs["attn_metadata"],
+            full_graph=False,
+            prepared_this_step={},
+        )
     result = module.qsa_select_paged_tokens_lightning_v2(**inputs)
     assert result is inputs["out"]
     assert torch.all(result[: min(rows, 4)] == 7)

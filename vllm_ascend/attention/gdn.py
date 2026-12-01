@@ -588,17 +588,23 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             a = a.contiguous()
         else:
             if not self.gqa_interleaved_layout:
-                main_stream = torch.npu.current_stream()
-                ba_stream = _gdn_ba_stream()
-                hidden_ready = main_stream.record_event()
-                hidden_states.record_stream(ba_stream)
-                with npu_stream_switch(ba_stream):
-                    ba_stream.wait_event(hidden_ready)
+                if torch.compiler.is_compiling():
+                    # Stream/event lifetime operations are eager-only and cannot
+                    # be represented in the FX graph used for ACLGraph capture.
+                    packed_qkvz, _ = self.in_proj_qkvz(hidden_states)
                     packed_ba, _ = self.in_proj_ba(hidden_states)
-                    ba_ready = ba_stream.record_event()
-                packed_qkvz, _ = self.in_proj_qkvz(hidden_states)
-                packed_ba.record_stream(main_stream)
-                main_stream.wait_event(ba_ready)
+                else:
+                    main_stream = torch.npu.current_stream()
+                    ba_stream = _gdn_ba_stream()
+                    hidden_ready = main_stream.record_event()
+                    hidden_states.record_stream(ba_stream)
+                    with npu_stream_switch(ba_stream):
+                        ba_stream.wait_event(hidden_ready)
+                        packed_ba, _ = self.in_proj_ba(hidden_states)
+                        ba_ready = ba_stream.record_event()
+                    packed_qkvz, _ = self.in_proj_qkvz(hidden_states)
+                    packed_ba.record_stream(main_stream)
+                    main_stream.wait_event(ba_ready)
                 num_tokens = packed_qkvz.size(0)
             else:
                 projected_states_qkvz, _ = self.in_proj_qkvz(hidden_states)
