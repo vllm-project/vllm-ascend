@@ -1,0 +1,8 @@
+pr: 23939
+entries:
+  - category: bugfix
+    text: >-
+      Fixed stale KV-cache reuse with nested MultiConnector offload pools: when the
+      scheduler reassigned KV blocks during allocation, non-chosen connectors were
+      notified with empty block lists, so reuse-tracking connectors could keep serving
+      previously cached blocks after their allocation had changed.
