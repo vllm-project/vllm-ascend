@@ -35,3 +35,27 @@ entries:
       for small decode batches.
     model: mistral-large-4
     hardware: [Ascend 950]
+  - category: performance
+    text: >-
+      Added opt-in FlashMLA metadata and KV writer optimizations for Mistral Large 4 DSpARK
+      and opt-in FP8 indexer query preparation fusion.
+    model: mistral-large-4
+  - category: performance
+    text: >-
+      Added opt-in FlashComm1 with attention output reduce-scatter and sequence-parallel
+      residual, normalization, router, and MoE execution. Shared expert data parallelism
+      remains independently configurable.
+    model: mistral-large-4
+  - category: bugfix
+    text: >-
+      Fixed BF16 attention discrepancies when rotary embeddings and SSMax are enabled.
+      Windowed DSpARK drafts now fail early when effective draft DCP exceeds 1.
+      Set draft_decode_context_parallel_size=1 for windowed drafts.
+    model: mistral-large-4
+  - category: bugfix
+    text: >-
+      Fixed P/D KV-cache mismatches on Ascend 950 when TP4/PCP2 or TP2/PCP4 prefill
+      feeds TP8 decode. Eligible MLA layers with 16 or 32 local query heads now
+      select FlashMLA automatically when compatible CANN operators are installed.
+    model: mistral-large-4
+    hardware: [Ascend 950]
