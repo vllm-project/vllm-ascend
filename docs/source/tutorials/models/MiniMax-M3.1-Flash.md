@@ -563,18 +563,18 @@ The following values match the configurations in the Prefill and Decode scripts 
 | long-prefill-token-threshold | 2048 | vLLM default |
 | gpu-memory-utilization | 0.85 | 0.92 |
 | HCCL_BUFFSIZE (MB) | 512 | 1024 |
-| Main-model execution | Eager | FULL_DECODE_ONLY with 1024-token graph capture |
+| Main-model execution | Eager | FULL_DECODE_ONLY |
 | KV cache dtype | fp8 | fp8 (DSpark draft uses bfloat16) |
 
-All three scripts use `MAX_MODEL_LEN=133000`, which covers a 128k prompt plus 1K generated tokens. For 16K input workloads, only the Decode side changes: lower the sequence limit and fall back to the default graph capture size, which is enough for 64 sequences × (1 + 7 draft tokens) = 512 tokens per step.
+All three scripts use `MAX_MODEL_LEN=133000`, which covers a 128k prompt plus 1K generated tokens. For 16K input workloads, lower the Decode sequence limit to 64 and keep the compilation configuration unchanged.
 
 | Parameter | 128k input / 1K output | 16K input / 1K output |
 | --- | --- | --- |
 | Decode `MAX_NUM_SEQS` | 128 | 64 |
-| Decode `--compilation-config` | `{"cudagraph_mode":"FULL_DECODE_ONLY","max_cudagraph_capture_size":1024}` | `{"cudagraph_mode":"FULL_DECODE_ONLY"}` |
+| Decode `--compilation-config` | `{"cudagraph_mode":"FULL_DECODE_ONLY"}` | `{"cudagraph_mode":"FULL_DECODE_ONLY"}` |
 | All other parameters | Unchanged | Unchanged; keep `MAX_MODEL_LEN=133000` and `MAX_BATCHED_TOKENS=8000` |
 
-The capture size is not cosmetic: with 128 sequences and seven draft tokens, one decode step holds 1024 tokens, and the default capture limit of 512 makes the scheduler fall back to eager execution for the oversized batch, which raises TPOT by an order of magnitude. With 64 sequences the default limit is sufficient.
+The examples set only `cudagraph_mode` in the Decode compilation configuration; the runtime selects the graph capture size.
 
 **Deployment scripts**
 
@@ -746,7 +746,7 @@ The capture size is not cosmetic: with 128 sequences and seven draft tokens, one
         --data-parallel-rank "$DP_RANK" \
         --data-parallel-address "$LOCAL_IP" \
         --data-parallel-rpc-port "$DP_RPC_PORT" \
-        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","max_cudagraph_capture_size":1024}' \
+        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --additional-config '{
             "enable_cpu_binding":true,
             "multistream_overlap_shared_expert":false,
@@ -841,7 +841,7 @@ The capture size is not cosmetic: with 128 sequences and seven draft tokens, one
         --data-parallel-rank "$DP_RANK" \
         --data-parallel-address "$DECODE_HEAD_IP" \
         --data-parallel-rpc-port "$DP_RPC_PORT" \
-        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","max_cudagraph_capture_size":1024}' \
+        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --additional-config '{
             "enable_cpu_binding":true,
             "multistream_overlap_shared_expert":false,
@@ -1071,7 +1071,7 @@ The capture size is not cosmetic: with 128 sequences and seven draft tokens, one
         --safetensors-load-strategy prefetch \
         --enable-prefix-caching \
         --seed 1024 \
-        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","max_cudagraph_capture_size":1024}' \
+        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --additional-config '{
             "enable_cpu_binding": true,
             "ascend_compilation_config": {
@@ -1174,7 +1174,7 @@ The capture size is not cosmetic: with 128 sequences and seven draft tokens, one
         --safetensors-load-strategy prefetch \
         --enable-prefix-caching \
         --seed 1024 \
-        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","max_cudagraph_capture_size":1024}' \
+        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --additional-config '{
             "enable_cpu_binding": true,
             "ascend_compilation_config": {
@@ -1656,7 +1656,7 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
         --data-parallel-rank "$DP_RANK" \
         --data-parallel-address "$LOCAL_IP" \
         --data-parallel-rpc-port "$DP_RPC_PORT" \
-        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","max_cudagraph_capture_size":1024}' \
+        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --additional-config '{
             "enable_cpu_binding":true,
             "multistream_overlap_shared_expert":false,
@@ -1776,7 +1776,7 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
         --data-parallel-rank "$DP_RANK" \
         --data-parallel-address "$DECODE_HEAD_IP" \
         --data-parallel-rpc-port "$DP_RPC_PORT" \
-        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","max_cudagraph_capture_size":1024}' \
+        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --additional-config '{
             "enable_cpu_binding":true,
             "multistream_overlap_shared_expert":false,
@@ -2021,7 +2021,7 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
         --safetensors-load-strategy prefetch \
         --enable-prefix-caching \
         --seed 1024 \
-        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","max_cudagraph_capture_size":1024}' \
+        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --additional-config '{
             "enable_cpu_binding": true,
             "ascend_compilation_config": {
@@ -2148,7 +2148,7 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
         --safetensors-load-strategy prefetch \
         --enable-prefix-caching \
         --seed 1024 \
-        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","max_cudagraph_capture_size":1024}' \
+        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --additional-config '{
             "enable_cpu_binding": true,
             "ascend_compilation_config": {
@@ -2342,7 +2342,7 @@ Both platforms use a text-only 1P1D topology: one Prefill service on one host an
     | Decode host 1 | 4 / 4 / 1 | 0–1 | 31060 | 8000 |
     | Decode host 2 | 4 / 4 / 1 | 2–3 | 31060 | 8000 |
 
-    All roles use Model Runner V2, FP8 main-model KV cache, `MAX_MODEL_LEN=1050624`, `MAX_NUM_SEQS=1`, and disabled local prefix caching. DSpark uses seven draft tokens with BF16 draft KV cache and `enforce_eager=true` on all three hosts. Prefill is eager; Decode keeps target graph mode `FULL_DECODE_ONLY` with capture size 1024 and `fuse_qknorm_rope=true`. These are the settings used in the recorded 1M run; the draft graph settings in Section 5.3 were validated separately on shorter contexts.
+    All roles use Model Runner V2, FP8 main-model KV cache, `MAX_MODEL_LEN=1050624`, `MAX_NUM_SEQS=1`, and disabled local prefix caching. DSpark uses seven draft tokens with BF16 draft KV cache and `enforce_eager=true` on all three hosts. Prefill is eager; Decode keeps target graph mode `FULL_DECODE_ONLY` and `fuse_qknorm_rope=true`, with graph capture size left to the runtime default. The draft graph settings in Section 5.3 were validated separately on shorter contexts.
 
     Prefill uses `gpu-memory-utilization=0.85` and `HCCL_BUFFSIZE=512`; both Decode hosts use `0.92` and `1024`, respectively. KV memory is allocated from that budget, without an explicit `--kv-cache-memory-bytes` or CPU weight offload. The recorded run reported at least 1,306,880 KV tokens on Prefill and 1,957,760 on each Decode replica, enough for one `1050624`-token context per replica. Recheck capacity and operator workspace on a different build before sending a 1M request.
 
@@ -2773,7 +2773,7 @@ Complete the communication checks in [Section 3.2](#32-verify-multi-node-communi
         --safetensors-load-strategy prefetch \
         --no-enable-prefix-caching \
         --seed 1024 \
-        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","max_cudagraph_capture_size":1024}' \
+        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --additional-config '{
             "enable_cpu_binding": true,
             "ascend_compilation_config": {
@@ -2877,7 +2877,7 @@ Complete the communication checks in [Section 3.2](#32-verify-multi-node-communi
         --safetensors-load-strategy prefetch \
         --no-enable-prefix-caching \
         --seed 1024 \
-        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","max_cudagraph_capture_size":1024}' \
+        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --additional-config '{
             "enable_cpu_binding": true,
             "ascend_compilation_config": {
