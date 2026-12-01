@@ -2411,7 +2411,11 @@ class AscendDSAImpl(AttentionImplBase[Any]):
         else:
             o_proj_input = self._wo_a_bmm(o_proj_input)
             o_proj_input = o_proj_input.reshape(num_tokens, -1)
-            output[...] = self.wo_b(o_proj_input)
+            custom_op = getattr(self.wo_b, "custom_op", None)
+            if hasattr(custom_op, "apply_into"):
+                custom_op.apply_into(o_proj_input, output)
+            else:
+                output[...] = self.wo_b(o_proj_input)
         return output
 
     def _prepare_caches_and_query(self, layer_name, hidden_states, kv_cache, attn_metadata, layer_metadata):

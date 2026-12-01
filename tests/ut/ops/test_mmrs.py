@@ -319,8 +319,8 @@ def test_config_and_hardware_gates_only_disable_fusion(harness, gate):
     elif gate == "dcp":
         config.parallel_config.decode_context_parallel_size = 2
     elif gate == "hardware":
-        profile.supports.side_effect = (
-            lambda capability: capability is not mmrs.HardwareCapability.MM_REDUCE_SCATTER_BF16
+        profile.supports.side_effect = lambda capability: (
+            capability is not mmrs.HardwareCapability.MM_REDUCE_SCATTER_BF16
         )
     with (
         patch.object(mmrs, "get_current_vllm_config", return_value=config),
@@ -385,3 +385,91 @@ def test_weight_changes_are_picked_up_without_cache(harness):
     h.layer.weight.fill_(3)
     torch.testing.assert_close(h.op.run(x), h.scatter(h.projection(h.layer, x, None)))
     assert h.weight_format.call_count == 3  # validated on every fused forward
+
+
+def test_enabled_property_reflects_static_gate(harness):
+    h = harness
+    assert h.op.enabled is True
+    h.layer.bias = torch.zeros(32, dtype=torch.bfloat16)
+    disabled_op = make_op(h.layer)
+    assert disabled_op.enabled is False
+
+
+def test_apply_into_uses_fused_path_on_pure_prefill(harness):
+    h = harness
+    x = torch.arange(3 * 256).remainder(4).reshape(3, 256).to(torch.bfloat16)
+    out = torch.empty(2, 32, dtype=torch.bfloat16)
+    expected = h.scatter(h.projection(h.layer, x, None))
+
+    returned = h.op.apply_into(x, out)
+
+    assert returned is out
+    torch.testing.assert_close(out, expected)
+    h.fused.assert_called_once()
+    h.reduce_scatter.assert_not_called()
+    h.layer.quant_method.apply.assert_not_called()
+
+
+def test_apply_into_uses_direct_reduce_scatter_for_aligned_decode(harness):
+    h = harness
+    h.metadata.num_prefills = 0
+    h.metadata.num_decodes = 2
+    h.group.device_communicator = SimpleNamespace()
+    x = torch.arange(4 * 256).remainder(4).reshape(4, 256).to(torch.bfloat16)
+    out = torch.empty(2, 32, dtype=torch.bfloat16)
+    expected = h.scatter(h.projection(h.layer, x, None))
+
+    def fake_rs(output, input_, group=None):
+        assert group is h.group.device_group
+        output.copy_(h.scatter(input_))
+
+    with patch.object(mmrs.dist, "reduce_scatter_tensor", side_effect=fake_rs) as direct_rs:
+        returned = h.op.apply_into(x, out)
+
+    assert returned is out
+    torch.testing.assert_close(out, expected)
+    direct_rs.assert_called_once()
+    h.fused.assert_not_called()
+    h.reduce_scatter.assert_not_called()
+
+
+def test_apply_into_falls_back_to_sp_reduce_scatter_when_unaligned_or_custom_rs(harness):
+    h = harness
+    h.metadata.num_prefills = 0
+    h.metadata.num_decodes = 2
+    h.group.device_communicator = SimpleNamespace()
+    # Unaligned token count (3 % 2 != 0) cannot use direct reduce_scatter_tensor.
+    x_unaligned = torch.ones(3, 256, dtype=torch.bfloat16)
+    out_unaligned = torch.empty(2, 32, dtype=torch.bfloat16)
+    with patch.object(mmrs.dist, "reduce_scatter_tensor") as direct_rs:
+        h.op.apply_into(x_unaligned, out_unaligned)
+    direct_rs.assert_not_called()
+    h.reduce_scatter.assert_called_once()
+
+    # Aligned count with a custom_reduce_scatter communicator must also delegate to sp_reduce_scatter.
+    h.reduce_scatter.reset_mock()
+    h.group.device_communicator = SimpleNamespace(custom_reduce_scatter=object())
+    x_aligned = torch.ones(4, 256, dtype=torch.bfloat16)
+    out_aligned = torch.empty(2, 32, dtype=torch.bfloat16)
+    with patch.object(mmrs.dist, "reduce_scatter_tensor") as direct_rs:
+        h.op.apply_into(x_aligned, out_aligned)
+    direct_rs.assert_not_called()
+    h.reduce_scatter.assert_called_once()
+
+
+def test_apply_into_delegates_to_previous_custom_op(harness):
+    h = harness
+    expected = torch.full((2, 32), 7, dtype=torch.bfloat16)
+    previous = Mock()
+    previous.apply_impl.return_value = (expected, None)
+    h.layer.custom_op = previous
+    op = make_op(h.layer)
+    out = torch.empty_like(expected)
+
+    returned = op.apply_into(torch.ones(4, 256, dtype=torch.bfloat16), out)
+
+    assert returned is out
+    torch.testing.assert_close(out, expected)
+    previous.apply_impl.assert_called_once()
+    h.fused.assert_not_called()
+    h.reduce_scatter.assert_not_called()
