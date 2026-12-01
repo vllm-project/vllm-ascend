@@ -947,7 +947,7 @@ class AscendPCPQSACompressedKeyBackend(AscendPCPQSAIndexerBackend):
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int]:
         # A 512-token kernel block contains 128 keys at 4:1 compression.
-        return [QSA_INDEXER_KERNEL_BLOCK_SIZE]
+        return [QSA_INDEXER_KERNEL_BLOCK_SIZE, GBSA_PAGE_SIZE]
 
 
 class AscendPCPQSACompressedKeyCache(qsa_indexer.QSACompressedKeyCache):
@@ -969,25 +969,23 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
 
     def __init__(self, *, vllm_config: VllmConfig, **kwargs) -> None:
         hisparse = is_qsa_hisparse_enabled(vllm_config)
-        if hisparse and vllm_config.parallel_config.prefill_context_parallel_size != 1:
-            raise NotImplementedError("QSA HiSparse requires PCP=1")
-        if vllm_config.parallel_config.prefill_context_parallel_size == 1:
-            super().__init__(vllm_config=vllm_config, **kwargs)
+        use_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
+        local_config = vllm_config
+        if use_pcp:
+            # Upstream builds token-local projections and cache owners.
+            local_config = copy(vllm_config)
+            local_config.parallel_config = copy(vllm_config.parallel_config)
+            local_config.parallel_config.prefill_context_parallel_size = 1
+        super().__init__(vllm_config=local_config, **kwargs)
+        if use_pcp:
+            self.indexer.configure_pcp_cache_backends(vllm_config)
+        else:
             # Rebind as each layer is constructed to limit live allocations.
             share_topk_buffer(self)
-            if hisparse:
-                from .hisparse import init_qsa_hisparse
+        if hisparse:
+            from .hisparse import init_qsa_hisparse
 
-                init_qsa_hisparse(self, vllm_config)
-            return
-        # Upstream constructs token-local projections and cache owners. The
-        # Ascend forward and metadata builders handle the PCP layout.
-        local_config = copy(vllm_config)
-        local_config.parallel_config = copy(vllm_config.parallel_config)
-        local_config.parallel_config.prefill_context_parallel_size = 1
-        super().__init__(vllm_config=local_config, **kwargs)
-        # The raw/compressed cache owners were built by the same local constructor.
-        self.indexer.configure_pcp_cache_backends(vllm_config)
+            init_qsa_hisparse(self, vllm_config)
 
     def _main_fused_norm_rope_eligible(
         self,
