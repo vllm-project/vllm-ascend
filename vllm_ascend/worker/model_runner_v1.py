@@ -680,6 +680,14 @@ class NPUModelRunner(GPUModelRunner):
         self._pending_spec_decode_metadata_copies: deque[
             tuple[tuple[torch.Tensor, ...], torch.npu.Event]
         ] = deque()
+        # Recycled events for the spec-decode metadata H2D copies. Dropping a
+        # finished torch.npu.Event lets the NpuEvent destructor enqueue
+        # aclrtDestroyEvent on torch_npu's background release thread; under
+        # mass request-completion churn that destroy stream races with
+        # libruntime_v100 event bookkeeping and segfaults the worker
+        # (use-after-free inside rtEventDestroy). Recycling avoids calling
+        # rtEventDestroy at runtime entirely; record() re-arms a pooled event.
+        self._spec_copy_event_pool: deque[torch.npu.Event] = deque()
 
         self.sparse_kv_offload_config = self.ascend_config.sparse_kv_offload_config
         self.sparse_kv_offload_enabled = self.sparse_kv_offload_config.enabled
@@ -1762,8 +1770,13 @@ class NPUModelRunner(GPUModelRunner):
 
         pending_copies = self._pending_spec_decode_metadata_copies
         while pending_copies and pending_copies[0][1].query():
-            pending_copies.popleft()
-        copy_done = torch.npu.Event()
+            _, copy_done = pending_copies.popleft()
+            self._spec_copy_event_pool.append(copy_done)
+        copy_done = (
+            self._spec_copy_event_pool.pop()
+            if self._spec_copy_event_pool
+            else torch.npu.Event()
+        )
         copy_done.record(torch.npu.current_stream())
         pending_copies.append((cpu_metadata, copy_done))
         return device_metadata
