@@ -80,7 +80,6 @@ def _make_runner(*args, **kwargs):
     runner._debugger_started = False
     runner.attn_groups = []
     runner._target_uses_flashmla = False
-    runner._requires_eager_fresh_prefill = False
     runner.adaptive_verification = None
     runner.input_buffers = SimpleNamespace(dummy_num_tokens=None)  # type: ignore[assignment]
     runner.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE)
@@ -97,20 +96,6 @@ def _make_runner(*args, **kwargs):
     # these tests focus on buffer refresh / upstream passthrough only.
     runner.kv_cache_config = SimpleNamespace(kv_cache_groups=[])
     return runner
-
-
-@pytest.mark.parametrize("target_requires_full", [False, True])
-@pytest.mark.parametrize("draft_requires_full", [False, True])
-def test_fresh_projection_graph_guard_tracks_target_only(target_requires_full, draft_requires_full):
-    runner = _make_runner()
-    runner.speculator = SimpleNamespace(draft_attn_layer_names={"draft.attn"})
-
-    def group(layer_name, requires_full):
-        builder = SimpleNamespace(requires_eager_fresh_prefill=requires_full)
-        return SimpleNamespace(layer_names=[layer_name], get_metadata_builder=lambda _: builder)
-
-    runner.attn_groups = [[group("draft.attn", draft_requires_full)], [group("target.attn", target_requires_full)]]
-    assert runner._has_target_sfa_fresh_projection() is target_requires_full
 
 
 @pytest.mark.parametrize(
@@ -402,17 +387,14 @@ def test_gather_standalone_dcp_orders_effective_decodes_before_prefill(dcp_size,
 )
 @pytest.mark.parametrize("dcp_size", [1, 2])
 @pytest.mark.parametrize("backend", ["mla", "flashmla", "other"])
-@pytest.mark.parametrize("fresh_full_projection", [False, True])
 def test_gather_pcp_classifies_eligible_one_token_prefills_as_decode(
     computed_prefill,
     draft_tokens,
     expected_dispatch_tokens,
     dcp_size,
     backend,
-    fresh_full_projection,
 ):
     runner = _make_runner()
-    runner._requires_eager_fresh_prefill = fresh_full_projection
     runner.model_config.use_mla = backend != "other"
     runner._target_uses_flashmla = backend == "flashmla"
     runner.vllm_config = SimpleNamespace(
@@ -446,9 +428,8 @@ def test_gather_pcp_classifies_eligible_one_token_prefills_as_decode(
     np.testing.assert_array_equal(gathered.is_prefilling_np, [True, False])
     np.testing.assert_array_equal(gathered.prefill_runs_as_decode_np, [True, False])
     assert gathered.has_prefill
-    expect_graph = not (fresh_full_projection and computed_prefill == 0)
-    assert gathered.decode_graph_eligible is expect_graph
-    assert uniform == (1 + draft_tokens if expect_graph else None)
+    assert gathered.decode_graph_eligible
+    assert uniform == 1 + draft_tokens
     assert (
         runner.pcp_manager.get_num_tokens_for_dispatch(
             gathered.num_scheduled_tokens,
@@ -3204,14 +3185,10 @@ def test_load_failure_closes_unpublished_host_owners(published_model, cleanup_fa
 
 
 @pytest.mark.parametrize("dcp_size", [1, 16])
-@pytest.mark.parametrize("requires_eager_fresh_prefill", [False, True])
 @pytest.mark.parametrize("draft_tokens", [0, 3, 5])
 @pytest.mark.parametrize("batch_kind", ["isolated", "decode", "prefill"])
-def test_gather_standalone_dcp_routes_fresh_one_token_prompt(
-    dcp_size, draft_tokens, batch_kind, requires_eager_fresh_prefill
-):
+def test_gather_standalone_dcp_routes_fresh_one_token_prompt(dcp_size, draft_tokens, batch_kind):
     runner = _make_runner()
-    runner._requires_eager_fresh_prefill = requires_eager_fresh_prefill
     runner.dcp_size = dcp_size
     runner.vllm_config.parallel_config.decode_context_parallel_size = dcp_size
     query_len = runner.decode_query_len = 1 + draft_tokens
@@ -3240,7 +3217,7 @@ def test_gather_standalone_dcp_routes_fresh_one_token_prompt(
         assert bool(gathered.is_prefilling_np[row]) is (rid != "decode")
         assert bool(gathered.prefill_runs_as_decode_np[row]) is (rid == "fresh" and dcp_size > 1)
     assert gathered.has_prefill
-    eligible = dcp_size > 1 and batch_kind != "prefill" and not requires_eager_fresh_prefill
+    eligible = dcp_size > 1 and batch_kind != "prefill"
     assert gathered.decode_graph_eligible is eligible
     assert uniform == (query_len if eligible else None)
     if dcp_size > 1:

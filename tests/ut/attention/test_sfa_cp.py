@@ -1977,9 +1977,7 @@ def test_sfa_pcp_metadata_keeps_global_prefill_when_local_rank_is_empty(global_h
     common = _make_sfa_split_common([1], [False], 1, 1, padded_tokens=2)
     common.slot_mapping = torch.tensor([0, -1, -1, -1])
     context = SimpleNamespace(
-        global_batch=SimpleNamespace(
-            is_prefilling_np=torch.tensor([global_has_prefill]), prefill_len_np=torch.tensor([128])
-        ),
+        global_batch=SimpleNamespace(is_prefilling_np=torch.tensor([global_has_prefill])),
     )
     group = SimpleNamespace(world_size=2, rank_in_group=1)
     with (
@@ -2005,46 +2003,11 @@ def test_sfa_pcp_metadata_keeps_global_prefill_when_local_rank_is_empty(global_h
         assert metadata.pcp_prolog_global_slots is None
 
 
-@pytest.mark.parametrize("draft_tokens", [0, 3, 5])
-@pytest.mark.parametrize("mixed_decode", [False, True])
-@pytest.mark.parametrize("prompt_len,is_prefilling", [(1, True), (4097, True), (1, False)])
-def test_sfa_metadata_tracks_fresh_prompt_projection_independently_of_attention(
-    draft_tokens, mixed_decode, prompt_len, is_prefilling
-):
-    query_len = 1 + draft_tokens
-    num_reqs = 1 + int(mixed_decode)
-    builder = _make_sfa_split_builder(use_pcp=True, threshold=query_len)
-    common = _make_sfa_split_common([query_len] * num_reqs, [False] * num_reqs, query_len * num_reqs, query_len)
-    common.attn_state = AscendAttentionState.DecodeOnly
-    common.pcp_context = SimpleNamespace(
-        global_batch=SimpleNamespace(
-            is_prefilling_np=torch.tensor([is_prefilling] + [False] * int(mixed_decode)),
-            prefill_runs_as_decode_np=torch.tensor([is_prefilling] + [False] * int(mixed_decode)),
-            prefill_len_np=torch.tensor([prompt_len] + [128] * int(mixed_decode)),
-        )
-    )
-    with patch(
-        "vllm_ascend.attention.sfa_v1.get_cos_and_sin_mla",
-        return_value=(torch.ones(common.num_input_tokens, 64), torch.zeros(common.num_input_tokens, 64)),
-    ):
-        metadata = builder._build(common, pcp_context=common.pcp_context)
-        draft_metadata = builder.build_for_drafting(common, draft_index=0)
-    assert metadata.pcp_has_fresh_one_token_prompt is (is_prefilling and prompt_len == 1)
-    assert not metadata.pcp_has_global_prefill
-    assert metadata.num_prefills == 0
-    assert metadata.num_decode_tokens == num_reqs * query_len
-    assert not draft_metadata.pcp_has_fresh_one_token_prompt
-
-
 def test_sfa_pcp_builder_prepares_local_prolog_slots():
     builder = _make_sfa_split_builder(use_pcp=True)
     common = _make_sfa_split_common([1, 2], [False, True], 3, 1, padded_tokens=4)
     common.slot_mapping = torch.tensor([0, 1, 2, -1, -1, -1, 3, -1])
-    context = SimpleNamespace(
-        global_batch=SimpleNamespace(
-            is_prefilling_np=torch.tensor([False, True]), prefill_len_np=torch.tensor([128, 128])
-        )
-    )
+    context = SimpleNamespace(global_batch=SimpleNamespace(is_prefilling_np=torch.tensor([False, True])))
     group = SimpleNamespace(world_size=2, rank_in_group=1)
     with (
         patch(
