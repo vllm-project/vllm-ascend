@@ -282,16 +282,8 @@ inline at::Tensor npu_fused_sparse_attention_overlap_split_query(
     c10::string_view layout_kv,
     int64_t sparse_mode)
 {
-    const int64_t rank = query.dim();
-    TORCH_CHECK(rank > 0 && query_rope.dim() == rank,
-                "query_rope must have the same positive rank as query");
-    TORCH_CHECK(query_rope.sizes().slice(0, rank - 1) == query.sizes().slice(0, rank - 1),
-                "query_rope leading dimensions must match query");
-    TORCH_CHECK(query_rope.scalar_type() == query.scalar_type() && query_rope.device() == query.device(),
-                "query_rope dtype and device must match query");
-    TORCH_CHECK(full_k_rope.defined() && full_k_rope.numel() > 0 && full_k_rope.dim() > 0 &&
-                    query_rope.size(-1) == full_k_rope.size(-1),
-                "query_rope last dim must match full_k_rope last dim");
+    TORCH_CHECK(query.is_privateuseone() && query_rope.device() == query.device(),
+                "query and query_rope must reside on the same NPU device");
 
     return RunFusedSparseAttentionOverlapSideEffectImpl(
         query,
