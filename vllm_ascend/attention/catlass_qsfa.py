@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 
     from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 
-CATLASS_VERSION = "2.2.1"
+CATLASS_VERSION = "2.3.0"
 CATLASS_PAGE_SIZE = 128
 CATLASS_QSFA_TABLE_WIDTH = 1280
 CATLASS_TOPK = 2048
@@ -28,13 +28,19 @@ CATLASS_RECORD_BYTES = 656
 def check_catlass_version() -> None:
     """Validate the optional DSL dependency once, when the builder enables it."""
     try:
-        installed = version("ascend-catlass-dsl")
+        installed = version("ascend-catlass")
     except PackageNotFoundError:
-        installed = None
+        try:
+            # Existing QSFA-only installations may retain the original DSL.
+            installed = version("ascend-catlass-dsl")
+            if installed == "2.2.1":
+                return
+        except PackageNotFoundError:
+            installed = None
     if installed != CATLASS_VERSION:
         raise RuntimeError(
-            f"CATLASS QSFA requires ascend-catlass-dsl=={CATLASS_VERSION}; found {installed!r}. "
-            f"Install it with: pip install ascend-catlass-dsl=={CATLASS_VERSION}"
+            f"CATLASS QSFA requires ascend-catlass=={CATLASS_VERSION}; found {installed!r}. "
+            f"Install it with: pip install ascend-catlass=={CATLASS_VERSION}"
         )
 
 

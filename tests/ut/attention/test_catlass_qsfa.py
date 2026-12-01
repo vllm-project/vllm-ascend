@@ -52,18 +52,28 @@ def test_catlass_config_is_typed_and_opt_in():
         AscendFusionConfig(fusion_ops_catlass_qsfa="invalid")
 
 
-@pytest.mark.parametrize("installed", [None, "2.2.0", "2.2.1", "2.3.0"])
-def test_catlass_dependency_version(monkeypatch, installed):
-    def version(_):
+@pytest.mark.parametrize(
+    "package,installed",
+    [
+        ("ascend-catlass-dsl", "2.2.1"),
+        ("ascend-catlass", "2.3.0"),
+        ("ascend-catlass", "2.2.0"),
+        ("ascend-catlass", None),
+    ],
+)
+def test_catlass_dependency_version(monkeypatch, package, installed):
+    def version(name):
+        if name != package:
+            raise catlass_qsfa.PackageNotFoundError
         if installed is None:
             raise catlass_qsfa.PackageNotFoundError
         return installed
 
     monkeypatch.setattr(catlass_qsfa, "version", version)
-    if installed == "2.2.1":
+    if installed in ("2.2.1", "2.3.0"):
         check_catlass_version()
     else:
-        with pytest.raises(RuntimeError, match=r"pip install ascend-catlass-dsl==2.2.1"):
+        with pytest.raises(RuntimeError, match=r"pip install ascend-catlass==2.3.0"):
             check_catlass_version()
 
 

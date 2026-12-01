@@ -341,6 +341,7 @@ nav:
   - Developer Guide:
     - developer_guide/index.md
     - developer_guide/catlass_qsfa.md
+    - developer_guide/catlass_qli.md
     - Contribution:
         - developer_guide/contribution/index.md
         - developer_guide/contribution/testing.md

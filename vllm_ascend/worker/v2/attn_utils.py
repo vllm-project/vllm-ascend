@@ -1795,7 +1795,7 @@ def _reshape_kv_cache_v2(
                         group_spec.num_kv_heads,
                         group_spec.scale_dim,
                     )
-                    if group_spec.cache_sparse_li_c4:
+                    if group_spec.scale_dtype == torch.float8_e8m0fnu:
                         indexer_scale_cache_shape = (*indexer_scale_cache_shape[:-1], group_spec.scale_dim // 2, 2)
 
                 if isinstance(raw_cache, torch.Tensor):

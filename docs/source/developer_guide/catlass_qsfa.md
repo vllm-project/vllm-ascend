@@ -5,7 +5,7 @@ The optional CATLASS QSFA backend implements paged FP8 sparse attention on Ascen
 environment:
 
 ```bash
-pip install ascend-catlass-dsl==2.2.1
+pip install ascend-catlass==2.3.0
 ```
 
 The same dependency is available through the `vllm-ascend[catlass]` extra.
