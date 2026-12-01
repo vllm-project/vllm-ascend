@@ -1,0 +1,4 @@
+pr: 24050
+entries:
+  - category: feature
+    text: Enabled full decode graphs for colocated Qwen3.8-Flash-Next serving with HiSparse.
