@@ -186,7 +186,7 @@ msgstr ""
 msgid ""
 "| W4A8 MXFP | Enabled | 950PR&950DT Products; moves per-expert MXFP4 weight "
 "lists in NZ layout (scales stay ND). |"
-msgstr "| W4A8 MXFP | 已启用 | Ascend 950PR&950DT系列产品；按专家列表搬运 MXFP4 权重（NZ 布局，缩放保持 ND）。 |"
+msgstr "| W4A8 MXFP | 已启用 | Ascend 950PR&950DT系列产品；搬运每专家 MXFP4 权重列表（NZ 布局，缩放保持 ND）。 |"
 
 msgid ""
 "| FP8 (block-wise) | Rejected | The expert-weight layout does not support "
