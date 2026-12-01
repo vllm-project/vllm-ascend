@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
-"""HCCL transactions with a TP1 rollout server and a separate trainer NPU.
+"""HCCL transactions with a separate trainer NPU (TP1 inference by default).
 
 Direct reload alternates two checkpoints and checks each round against cold loading.
 Draft coverage sends draft, target, then different draft weights.
@@ -50,7 +50,7 @@ from tests.e2e.common.rlhf.weight_transfer.weight_source import (
 UPDATE_TIMEOUT = 300
 
 INFERENCE_WORLD_SIZE = 1
-# Parent logical devices: inference on the first, trainer on the next.
+# Default topology for draft lanes: inference on the first, trainer on the next.
 # Child-server physical visibility is resolved from the parent environment.
 INFERENCE_DEVICE_INDEX = int(os.environ.get("VLLM_RL_TEST_DEVICE_INDEX", "0"))
 TRAINER_DEVICE_INDEX = INFERENCE_DEVICE_INDEX + 1
@@ -58,16 +58,20 @@ GPU_MEMORY_UTILIZATION = 0.75
 
 
 def run_hccl_weight_transfer_transaction(case: WeightUpdateModelCase, packed: bool, *, reload_mode: str):
-    if INFERENCE_DEVICE_INDEX < 0 or torch.npu.device_count() <= TRAINER_DEVICE_INDEX:
-        pytest.skip("HCCL weight transfer e2e test requires at least 2 NPUs.")
+    world_size = case.tensor_parallel_size if case.tensor_parallel_size is not None else INFERENCE_WORLD_SIZE
+    if world_size < 1:
+        raise ValueError("HCCL inference TP must be positive")
+    trainer_device_index = INFERENCE_DEVICE_INDEX + world_size
+    if INFERENCE_DEVICE_INDEX < 0 or torch.npu.device_count() <= trainer_device_index:
+        pytest.skip("HCCL weight transfer e2e test requires TP inference NPUs plus one trainer NPU.")
 
-    torch.npu.set_device(TRAINER_DEVICE_INDEX)
-    source = make_weight_source(case, torch.device("npu", TRAINER_DEVICE_INDEX))
+    torch.npu.set_device(trainer_device_index)
+    source = make_weight_source(case, torch.device("npu", trainer_device_index))
     env_dict = {
         "VLLM_SERVER_DEV_MODE": "1",
         "VLLM_RELOAD_MODE": reload_mode,
         "VLLM_USE_V2_MODEL_RUNNER": "1",
-        "ASCEND_RT_VISIBLE_DEVICES": server_visible_devices(INFERENCE_DEVICE_INDEX, INFERENCE_WORLD_SIZE),
+        "ASCEND_RT_VISIBLE_DEVICES": server_visible_devices(INFERENCE_DEVICE_INDEX, world_size),
     }
 
     seed_a = source.seed
@@ -82,7 +86,7 @@ def run_hccl_weight_transfer_transaction(case: WeightUpdateModelCase, packed: bo
             case,
             payload_seed=seed_b,
             port=get_open_port(),
-            tensor_parallel_size=INFERENCE_WORLD_SIZE,
+            tensor_parallel_size=world_size,
             device_index=INFERENCE_DEVICE_INDEX,
             gpu_memory_utilization=GPU_MEMORY_UTILIZATION,
             env_dict=env_dict,
@@ -93,7 +97,7 @@ def run_hccl_weight_transfer_transaction(case: WeightUpdateModelCase, packed: bo
         source,
         case,
         backend="hccl",
-        tensor_parallel_size=INFERENCE_WORLD_SIZE,
+        tensor_parallel_size=world_size,
         device_index=INFERENCE_DEVICE_INDEX,
         gpu_memory_utilization=GPU_MEMORY_UTILIZATION,
         env_dict=env_dict,
@@ -105,7 +109,10 @@ def run_hccl_weight_transfer_transaction(case: WeightUpdateModelCase, packed: bo
         client = server.get_client()
 
         engine = create_hccl_trainer(
-            HTTPVLLMWeightSyncClient(base_url=server.url_root, timeout=UPDATE_TIMEOUT), source, packed
+            HTTPVLLMWeightSyncClient(base_url=server.url_root, timeout=UPDATE_TIMEOUT),
+            source,
+            packed,
+            inference_world_size=world_size,
         )
         try:
             for update_round, seed in enumerate(seeds, start=1):
@@ -135,7 +142,9 @@ class WeightUpdateClient(HTTPVLLMWeightSyncClient):
         self._post("start_draft_weight_update" if self.is_draft else "start_weight_update")
 
 
-def create_hccl_trainer(client, source, packed: bool, buffer_source=None):
+def create_hccl_trainer(
+    client, source, packed: bool, buffer_source=None, *, inference_world_size: int = INFERENCE_WORLD_SIZE
+):
     """Initialize HCCL for either a target or draft synchronization client."""
     from vllm_ascend.distributed.weight_transfer.hccl_engine import HCCLTrainerInitInfo
 
@@ -145,7 +154,7 @@ def create_hccl_trainer(client, source, packed: bool, buffer_source=None):
             rank=0,
             master_address=get_ip(),
             master_port=get_open_port(),
-            world_size=INFERENCE_WORLD_SIZE + 1,
+            world_size=inference_world_size + 1,
             packed=packed,
             packed_buffer_size_bytes=packed_buffer_size_for(source if buffer_source is None else buffer_source),
         ),
