@@ -484,7 +484,7 @@ def test_update_state_after_alloc_forwards_observer_without_chosen_connector():
     assert blocks.new_empty_calls == 0
 
 
-def test_offloading_scheduler_tracks_blocks_allocated_by_a_sibling_connector():
+def test_update_state_after_alloc_tracks_offloading_blocks_when_sibling_chosen():
     """A sibling connector's allocation must reach the offloading scheduler.
 
     The upstream offloading scheduler records the allocated block IDs before
@@ -492,6 +492,11 @@ def test_offloading_scheduler_tracks_blocks_allocated_by_a_sibling_connector():
     can drop the store jobs that still reference those blocks
     (vllm-project/vllm#47046). It can only see them when the fan-out hands
     over the request's real blocks.
+
+    The regression wires the real upstream ``OffloadingConnectorScheduler``
+    as the non-chosen child, which is what ``AscendOffloadingConnector``
+    delegates to, so it fails on the pre-fix fan-out (``set()``) and passes
+    after it (``{7, 8, 12}``).
     """
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
         OffloadingConnectorScheduler,
@@ -508,11 +513,18 @@ def test_offloading_scheduler_tracks_blocks_allocated_by_a_sibling_connector():
     connector._connectors = [chosen, sibling]
     connector._requests_to_connector = {"req-0": 0}
     request = SimpleNamespace(request_id="req-0")
-    blocks = KVCacheBlocks(blocks=([KVCacheBlock(block_id=7), KVCacheBlock(block_id=8)],))
+    blocks = KVCacheBlocks(
+        blocks=(
+            [KVCacheBlock(block_id=0), KVCacheBlock(block_id=7), KVCacheBlock(block_id=8)],
+            [KVCacheBlock(block_id=12)],
+        )
+    )
 
     connector.update_state_after_alloc(request, blocks, num_external_tokens=16)
 
-    assert offloading_scheduler._current_batch_allocated_block_ids == {7, 8}
+    chosen.update_state_after_alloc.assert_called_once_with(request, blocks, 16)
+    # The null block (block_id == 0) is filtered out by the upstream scheduler.
+    assert offloading_scheduler._current_batch_allocated_block_ids == {7, 8, 12}
 
 
 @pytest.mark.parametrize(("has_layout", "has_fence"), [(True, False), (True, True), (False, False)])
