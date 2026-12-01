@@ -515,7 +515,7 @@ Both platforms use a 1P1D topology: one Prefill service on one host and one dist
 
 The scripts keep Prefill and its DSpark draft eager, and enable target graph execution on Decode. A3 Decode also enables draft graphs; 950DT Decode keeps the draft eager on both Decode nodes. See [DSpark and KV Cache Configuration](#921-dspark-and-kv-cache-configuration).
 
-The high-throughput scripts set `max_cudagraph_capture_size` to 1024 to cover a full decode batch of 128 requests per replica with seven draft tokens (`128 × (1 + 7) = 1024` tokens). For latency-oriented workloads whose decode batches stay at or below 64 requests per replica with the same draft length, keep the default cap of 512. Increase the cap if actual decode batches exceed 512 tokens per replica and need graph coverage.
+The A3 Decode scripts use the default capture cap of 512 tokens. With seven draft tokens, that covers up to 64 uniform decode requests per replica per step (`64 × (1 + 7) = 512`). If your actual decode batches exceed 512 tokens per replica and need graph coverage, set `max_cudagraph_capture_size` on both A3 Decode hosts to cover the observed batch size. For example, a full batch of 128 requests requires a cap of 1024 tokens (`128 × (1 + 7) = 1024`).
 
 Capturing larger decode shapes can increase HBM usage and reduce the memory available for KV cache. CPU dispatch tests verified graph selection at the two caps. The additional HBM cost and performance impact were not measured on A3 hardware.
 
@@ -542,7 +542,7 @@ The following values match the configurations in the Prefill and Decode scripts 
 | max-num-scheduled-tokens | 32768 | vLLM default |
 | long-prefill-token-threshold | 32768 | vLLM default |
 | gpu-memory-utilization | 0.86 | 0.92 |
-| Execution mode | Eager | FULL_DECODE_ONLY with 1024-token graph capture |
+| Execution mode | Eager | FULL_DECODE_ONLY with the default 512-token capture cap |
 | HCCL_BUFFSIZE (MB) | 2048 | 1024 |
 
 **950DT products deployment configuration**
@@ -741,7 +741,7 @@ The capture size is not cosmetic: with 128 sequences and seven draft tokens, one
         --data-parallel-rank "$DP_RANK" \
         --data-parallel-address "$LOCAL_IP" \
         --data-parallel-rpc-port "$DP_RPC_PORT" \
-        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","max_cudagraph_capture_size":1024}' \
+        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --additional-config '{
             "enable_cpu_binding":true,
             "multistream_overlap_shared_expert":true,
@@ -835,7 +835,7 @@ The capture size is not cosmetic: with 128 sequences and seven draft tokens, one
         --data-parallel-rank "$DP_RANK" \
         --data-parallel-address "$DECODE_HEAD_IP" \
         --data-parallel-rpc-port "$DP_RPC_PORT" \
-        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","max_cudagraph_capture_size":1024}' \
+        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --additional-config '{
             "enable_cpu_binding":true,
             "multistream_overlap_shared_expert":true,
