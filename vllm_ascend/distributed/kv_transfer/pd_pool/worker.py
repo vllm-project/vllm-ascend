@@ -100,6 +100,8 @@ class PoolPDWorker:
                             # Ordinary prefix publication owns reusable draft blocks.
                             continue
                     else:
+                        if not 0 <= hash_index < len(request.block_hashes):
+                            raise ValueError("PD cannot restore a block with missing prefix hash")
                         digest = block_hash_to_str(request.block_hashes[hash_index])
                     block_id = blocks[index]
                     if block_id <= 0:
@@ -171,9 +173,9 @@ class PoolPDWorker:
         self.pending_handoff_result = self.handoff_result
         if self.tails:
             raise RuntimeError("Previous PD tail saves have not drained")
-        self.transfer.prepare_step(metadata.pool, skip_unallocated=True)
         seen = set()
         try:
+            self.transfer.prepare_step(metadata.pool, skip_unallocated=True)
             for request in metadata.tails:
                 plans = tuple(
                     plan for plan in self._plans(request, tail_only=True, writing=True) if plan.key not in seen

@@ -3,12 +3,12 @@
 """MemCache object sessions shared by bulk and layerwise Store execution."""
 
 import time
-from functools import wraps
-from threading import RLock
 from bisect import bisect_right
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import wraps
 from heapq import merge
+from threading import RLock
 
 import numpy as np
 from vllm.logger import logger
@@ -217,9 +217,18 @@ class MemcacheStoreLayoutIO:
                 ):
                     raise RuntimeError("MemCache object size differs from the local StoreLayout")
                 gvas = [info.gva_list()[0] for info in infos]
-            if writing and len(gvas) == len(plans) and any(int(gva) == 0 for gva in gvas):
+            if (
+                writing
+                and gvas is not None
+                and len(gvas) == len(plans)
+                and any(gva is None or int(gva) == 0 for gva in gvas)
+            ):
                 raise MemCacheAllocationError("MemCache could not allocate all requested objects")
-            if len(gvas) != len(plans) or any(not 0 < int(gva) < (1 << 64) - 1 for gva in gvas):
+            if (
+                gvas is None
+                or len(gvas) != len(plans)
+                or any(gva is None or not 0 < int(gva) < (1 << 64) - 1 for gva in gvas)
+            ):
                 raise RuntimeError("MemCache allocation/read lease failed")
             session.gvas = tuple(int(gva) for gva in gvas)
             session.completed = tuple(bytearray(len(plan.ranges)) for plan in plans)
@@ -332,7 +341,7 @@ class MemcacheStoreLayoutIO:
             keys = [plan.key for plan in session.plans]
             if session.writing and keys:
                 results = self.backend.batch_write_finish(keys, [0] * len(keys))
-                if len(results) != len(keys) or any(result != 0 for result in results):
+                if results is None or len(results) != len(keys) or any(result != 0 for result in results):
                     raise RuntimeError("MemCache publication failed")
         except Exception as error:
             try:
