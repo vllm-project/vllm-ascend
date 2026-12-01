@@ -960,6 +960,8 @@ class AscendMistralLarge4ForCausalLM(MistralLarge4ForCausalLM, MistralLarge4Mixt
         return AscendModelState
 
     def load_weights(self, weights):
+        vision_prefixes = ("vision_encoder.", "patch_merger.", "pre_mm_projector_norm.", "vision_language_adapter.")
+        weights = ((name, tensor) for name, tensor in weights if not name.startswith(vision_prefixes))
         quant_config = get_current_vllm_config().quant_config
         if quant_config is not None and quant_config.get_name() == "ascend":
             weights = _restore_mxfp8_kv_projections(weights)
