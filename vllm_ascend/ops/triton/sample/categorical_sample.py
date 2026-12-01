@@ -23,7 +23,7 @@ _NUM_FINE_BLOCKS = _COARSE_BLOCK_SIZE // _FINE_BLOCK_SIZE
 # instead of global workspaces, so NUM_BLOCKS is compile-time specialized
 # (bounded, see _FUSED_MAX_NUM_BLOCKS).
 _FUSED_MAX_NUM_BLOCKS = 64
-_fused_sample_enabled = envs_ascend.VLLM_ASCEND_FUSED_SAMPLE
+_FUSED_SAMPLE_ENABLED = envs_ascend.VLLM_ASCEND_FUSED_SAMPLE
 
 
 def _get_vectorcore_num() -> int:
@@ -413,13 +413,14 @@ def _fused_sample_kernel(
                     mask=mask & is_valid_req,
                 )
 
-            if APPLY_TEMPERATURE and (temp != 0.0):
-                logits = logits / temp
+            if APPLY_TEMPERATURE:
+                safe_temp = tl.where(is_random, temp, 1.0)
+                logits = logits / safe_temp
 
             block_max, block_argmax = tl.max(logits, axis=0, return_indices=True)
             has_mass = block_max > float("-inf")
             safe_block_max = tl.where(has_mass, block_max, 0.0)
-            weights = tl.where(mask & (temp != 0.0) & has_mass, tl.exp(logits - safe_block_max), 0.0)
+            weights = tl.where(mask & is_random & has_mass, tl.exp(logits - safe_block_max), 0.0)
             weights_2d = tl.reshape(weights, (NUM_FINE_BLOCKS, FINE_BLOCK_SIZE))
             fine_mass_values = tl.sum(weights_2d, axis=1)
             sel = block_ids == b
@@ -449,6 +450,9 @@ def _fused_sample_kernel(
         if IS_DRAFTING:
             DRAFT_NOISE_SALT: tl.constexpr = 1 << 30
             position += DRAFT_NOISE_SALT
+            if logits_cache_col_ptr is not None:
+                step = tl.load(logits_cache_col_ptr + token_idx) if PER_TOKEN_COL else tl.load(logits_cache_col_ptr)
+                seed = spec_step_seed(seed, step)
         uniform = tl.max(
             tl.rand(tl.randint(seed, position), tl.arange(0, 1)).to(tl.float32),
             axis=0,
@@ -567,7 +571,7 @@ def _categorical_sample(
     if num_tokens == 0:
         return torch.empty(0, dtype=torch.int64, device=logits.device)
 
-    if _fused_sample_enabled:
+    if _FUSED_SAMPLE_ENABLED:
         num_blocks_f = triton.cdiv(vocab_size, _COARSE_BLOCK_SIZE)
         padded_f = triton.next_power_of_2(num_blocks_f)
         # The fused kernel is host-launch-bound, which only pays off while the
