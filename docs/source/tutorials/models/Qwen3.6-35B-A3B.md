@@ -412,7 +412,7 @@ Run the script in the first terminal:
 bash run_p.sh
 ```
 
-When the Prefill service starts, its terminal output (or `P.log`, if output is redirected) includes lines similar to these. The process ID varies between runs:
+When the Prefill service starts, its terminal output includes lines similar to these. The process ID varies between runs:
 
 ```text
 INFO:     Started server process [1817626]
@@ -502,7 +502,7 @@ Run the script in the second terminal:
 bash run_d.sh
 ```
 
-When the Decode service starts, its terminal output (or `D.log`, if output is redirected) includes lines similar to these. The process ID varies between runs:
+When the Decode service starts, its terminal output includes lines similar to these. The process ID varies between runs:
 
 ```text
 INFO:     Started server process [1817724]
