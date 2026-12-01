@@ -440,7 +440,7 @@ class TestW4A8PreGatherQuant(unittest.TestCase):
                     logits = hidden[:, :2].float()
                     quantized = hidden.to(torch.int8)
                     scales = torch.arange(local_tokens, dtype=torch.float32) + 1
-                    calls = []
+                    calls: list[torch.Tensor] = []
 
                     def gather(x, calls=calls, valid_tokens=valid_tokens, ep_size=ep_size):
                         calls.append(x)
