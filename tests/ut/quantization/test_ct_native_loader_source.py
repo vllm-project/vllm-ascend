@@ -15,6 +15,7 @@ import sys
 import types
 import typing
 import unittest
+from contextlib import nullcontext
 from enum import Enum
 from pathlib import Path
 from unittest.mock import patch
@@ -78,7 +79,6 @@ class TestNativeCTLoaderSource(unittest.TestCase):
         cls.cases = load_source(
             "native_loader_cases", Path(__file__).with_name("test_compressed_tensors_packed_loader.py")
         )
-        cls.packed = packed
         cls.fixture = fixture
 
     def test_expanded_codes_padding_and_expert_partition(self):
@@ -100,8 +100,8 @@ class TestNativeCTLoaderSource(unittest.TestCase):
         from compressed_tensors.compressors.pack_quantized.helpers import pack_to_int32
 
         for mtp in (False, True):
-            for fast in (False, True):
-                with self.subTest(mtp=mtp, fast=fast):
+            for indexed in (False, True):
+                with self.subTest(mtp=mtp, indexed=indexed):
                     layer = self.cases._make_experts(2, 1, (1, 3), False)
                     reference = self.cases._make_experts(2, 1, (1, 3), False)
                     # Expanded output also exercises the generic INT8-code
@@ -202,7 +202,16 @@ class TestNativeCTLoaderSource(unittest.TestCase):
                         for key in (fn_name, gate_name):
                             params[key] = torch.nn.Parameter(torch.zeros(4, 19), False)
                         weights.extend([(fn_name, torch.ones(4, 19)), (gate_name + ".weight", torch.ones(4, 19))])
-                    with patch.object(self.packed.envs, "VLLM_ASCEND_CT_FAST_LOAD", fast):
+                    # Compare default indexed lookup with the original scan.
+                    scan = (
+                        nullcontext()
+                        if indexed
+                        else patch(
+                            "vllm_ascend.quantization.compressed_tensors_fast_load.index_expert_mapping",
+                            return_value=None,
+                        )
+                    )
+                    with scan:
                         loaded = model.load_weights(iter(weights))
                     for key, value in reference.named_parameters():
                         torch.testing.assert_close(getattr(layer, key), value, rtol=0, atol=0)

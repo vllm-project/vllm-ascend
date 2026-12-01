@@ -25,6 +25,7 @@ with patch.dict(sys.modules, {_package.__name__: _package, "vllm_ascend": _ascen
     _module = module_from_spec(_spec)
     _spec.loader.exec_module(_module)
     _fast_module = import_module(f"{_package.__name__}.compressed_tensors_fast_load")
+    _w4a8_module = import_module(f"{_package.__name__}.compressed_tensors_w4a8")
 unpack_packed_moe_weights = _module.unpack_packed_moe_weights
 install_packed_moe_loader = _module.install_packed_moe_loader
 prepare_glm_mlp_weights = _module.prepare_glm_mlp_weights

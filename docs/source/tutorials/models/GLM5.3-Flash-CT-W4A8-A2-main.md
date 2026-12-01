@@ -97,7 +97,6 @@ Basic eager startup, TP4 with EP enabled:
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
 export MODEL=/path/to/GLM-5.3-Flash-MLP-W4A8-CT
 export VLLM_USE_V2_MODEL_RUNNER=1
-export VLLM_ASCEND_CT_FAST_LOAD=0
 
 vllm serve "$MODEL" \
   --served-model-name glm53-ct \
@@ -138,15 +137,15 @@ checkpoint that contains its MTP layer weights and, when required, `rot.weight`:
 Do not enable MTP solely for this migration's accuracy comparison if the old
 baseline disabled it. Missing MTP weights still fail the native checks.
 
-## Optional CPU loading acceleration
+## Automatic CPU loading acceleration
 
-`VLLM_ASCEND_CT_FAST_LOAD` accepts `0` (default) or `1` and contains no secrets.
-With `1`, CPU code directly repacks bytes without materializing the expanded
-INT8 matrix, and GLM indexes the expert mapping instead of scanning every
-expert. Native TP/EP slicing, scale values, correction bias and execution
-kernels remain the same. It does not accelerate checkpoint reads or graph
-capture. First validate correctness with the default, then compare startup time
-and outputs with `1` using the same inputs.
+Compact CT INT4 weights are directly repacked on CPU without materializing the
+expanded INT8 matrix. GLM indexes compatible expert mappings instead of scanning
+every expert. Both optimizations apply automatically; no environment variable is
+required. Expanded-code output retains ordinary unpacking, and unsupported
+mapping layouts or non-expert names retain the original full scan. Native TP/EP
+slicing, scale values, correction bias and execution kernels remain the same.
+These optimizations do not accelerate checkpoint reads or graph capture.
 
 ## Local regression evidence and manual accuracy comparison
 
@@ -161,8 +160,8 @@ CPU validation completed during migration:
   (expanded + compact storage, TP1/2/4/8 where supported by the fixture).
   Four additional subcases execute this branch's real GLM main/MTP loader
   methods against native expert loaders, with shared weight/scale fusion and
-  optional mapping acceleration. Distributed placement and initialization are
-  isolated; these do not substitute for NPU kernels.
+  indexed lookup and full-scan fallback. Distributed placement and initialization
+  are isolated; these do not substitute for NPU kernels.
 - Ten configuration type tests passed with the source methods and runtime
   registry isolated on CPU. They cover standalone and mixed packed detection,
   activation retention, compact MoE scheme selection and rejection of packed
@@ -207,4 +206,5 @@ No local Git history was rewritten and no changes were made to the source
 repository. Before opening a PR, assign its number and add the required release
 fragment using `release_notes/TEMPLATE.yaml`. Suggested entries: support GLM
 CT packed W4A8 on A2/A3; retain bounded FLA decode lengths; support managed
-INT8 KPool cache on this main lane; document the optional CT fast-load switch.
+INT8 KPool cache on this main lane; enable CT CPU loading acceleration
+automatically and remove its environment-variable switch.
