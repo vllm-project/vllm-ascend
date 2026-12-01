@@ -412,6 +412,14 @@ Run the script in the first terminal:
 bash run_p.sh
 ```
 
+When the Prefill service starts, its terminal output (or `P.log`, if output is redirected) includes lines similar to these. The process ID varies between runs:
+
+```text
+INFO:     Started server process [1817626]
+INFO:     Waiting for application startup.
+INFO:     Application startup complete.
+```
+
 If P does not become ready, check the visible NPU, the NIC and `local_ip` mapping, HTTP port `30060`, Mooncake port `55440`, and the `/etc/hixlep` resources.
 
 #### 5.2.2 Decode Service
@@ -492,6 +500,14 @@ Run the script in the second terminal:
 
 ```bash
 bash run_d.sh
+```
+
+When the Decode service starts, its terminal output (or `D.log`, if output is redirected) includes lines similar to these. The process ID varies between runs:
+
+```text
+INFO:     Started server process [1817724]
+INFO:     Waiting for application startup.
+INFO:     Application startup complete.
 ```
 
 If D does not become ready, check the visible NPU, the NIC and `local_ip` mapping, HTTP port `30050`, Mooncake port `56460`, and the `/etc/hixlep` resources.
