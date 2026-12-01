@@ -373,16 +373,18 @@ presets:
 
       ## Launch order and flags
 
-      1. Node 0: no `--headless`, no `--data-parallel-start-rank`;
-         `--api-server-count 1` travels with the preset args.
-      2. Nodes 1-3: append `--headless` and set
+      1. Node 0: no `--headless`, no `--data-parallel-start-rank`; add
+         `--api-server-count 1` by hand. This flag belongs to the API master
+         only — the worker commands must not carry it.
+      2. Nodes 1-3: no `--api-server-count`; append `--headless` and set
          `--data-parallel-start-rank 1|2|3` manually — the builder emits the
          same command skeleton for every node and cannot carry these
-         per-node follower flags yet.
+         per-node flags yet.
 
       Omitting `--api-server-count 1` on node 0 is the most damaging mistake:
-      health checks pass while inference hangs. Always verify with a real
-      completion request, not just `/health`.
+      without it vLLM defaults the API server count to the DP size and node 0
+      answers `/health` while every completion hangs. Always verify with a
+      real completion request, not just `/health`.
     # No roles: schema roles only carry prefill / decode (pd_cluster
     # semantics), while these four nodes form one group with no P/D split.
     # Per-node differences are described in hardware_notes. The args and env
@@ -401,12 +403,9 @@ presets:
       - '1'
       - '--tensor-parallel-size'
       - '8'
-      # --api-server-count 1 keeps a single API server on the DP master;
-      # without it vLLM defaults the count to the DP size (4) and node 0
-      # answers /health while every completion hangs (see the 910B hardware
-      # note).
-      - '--api-server-count'
-      - '1'
+      # --api-server-count belongs to the API master (node 0) only and is
+      # added there by hand; worker commands must not carry it (see the
+      # 910B hardware note).
       - '--max-num-batched-tokens'
       - '4096'
       - '--max-num-seqs'
@@ -638,11 +637,13 @@ notes:
     body: |
       The **Ascend A2 W4A8 multi-node DP4/TP8 (4 nodes)** preset is the
       verified configuration on this hardware and is selected by default; it
-      renders the DP4 x local1 x TP8 (EP32) pool with `--api-server-count 1`
-      on the DP master. The baseline without it carries the base recipe's
-      NVIDIA FP8 checkpoint with strategy defaults (local DP 8, fp8 KV cache,
-      hybrid LB) that are not the validated topology — and the three follower
-      nodes still need `--headless` appended by hand (see the hardware note).
+      renders the DP4 x local1 x TP8 (EP32) pool. The rendered commands carry
+      no `--api-server-count`: add `--api-server-count 1` on node 0 by hand
+      (it belongs to the API master only) and the three follower nodes still
+      need `--headless` plus their `--data-parallel-start-rank` appended by
+      hand (see the hardware note). The baseline without the preset carries
+      the base recipe's NVIDIA FP8 checkpoint with strategy defaults (local
+      DP 8, fp8 KV cache, hybrid LB) that are not the validated topology.
   - title: "Prefill/decode separation on Ascend"
     when: { hardware: [ascend_910b, ascend_910c] }
     body: |
