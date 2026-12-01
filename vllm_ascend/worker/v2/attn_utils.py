@@ -58,6 +58,7 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
     compute_layer_kv_cache_shape_bytes,
 )
+from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.gpu.attn_utils import get_shared_kv_cache_layers
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.utils import AttentionGroup, customize_attention_spec, select_common_block_size
@@ -977,6 +978,114 @@ def allocate_shared_attention_kv_cache(
     }
 
 
+def _allocate_block_outermost_sfa_cache(
+    config: KVCacheConfig,
+    specs: dict[str, KVCacheSpec],
+    device: torch.device,
+) -> dict[str, torch.Tensor] | None:
+    """Materialize normal SFA's upstream BL descriptors, including group aliases.
+
+    A raw per-layer view has shape [manager blocks, page bytes]. Its leading
+    stride retains the other layers in the same physical block. Model-owned
+    compressed/hybrid planners and host/offload pools use their own paths.
+    """
+    runtime = get_current_vllm_config()
+    if not enable_sfa(runtime):
+        return None
+    resolve_layout = getattr(runtime.cache_config, "get_resolved_kv_cache_layout", None)
+    if resolve_layout is None:
+        return None
+    layout = resolve_layout()
+    if layout not in (KVCacheLayout.BLHNC, KVCacheLayout.BLNHC):
+        return None
+    if not specs or any(
+        not isinstance(spec, (AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec))
+        or is_hidden_state_cache_spec(spec)
+        or getattr(spec, "store_on_host", False)
+        or getattr(spec, "model_version", None) is not None
+        or spec.tokens_per_state != 1
+        or spec.num_kv_heads != 1
+        for spec in specs.values()
+    ):
+        return None
+    if any(tensor.host_resident for tensor in config.kv_cache_tensors):
+        return None
+    sizes = {tensor.size for tensor in config.kv_cache_tensors}
+    if len(sizes) != 1:
+        raise ValueError("Block-outermost SFA descriptors must share one backing capacity.")
+    size = sizes.pop()
+    # Validate all descriptors before allocating device memory.
+    placements = {}
+    for tensor in config.kv_cache_tensors:
+        for index, name in enumerate(get_kv_cache_tensor_layers(tensor)):
+            page_bytes = specs[name].page_size_bytes
+            start = tensor.offset + index * tensor.layer_stride
+            end = start + (config.num_blocks - 1) * tensor.block_stride + page_bytes
+            if name in placements or start < 0 or tensor.block_stride < page_bytes or end > size:
+                raise ValueError(f"Invalid block-outermost SFA cache descriptor for {name}.")
+            placements[name] = (start, page_bytes, tensor.block_stride)
+    backing = _allocate_int8_cache_tensor(size, KV_CACHE_BUFFER_ALIGNMENT, device)
+    logger.info(
+        "SFA main/Indexer caches use %s: one %d-byte backing, %d blocks, %d layer views.",
+        layout.name,
+        size,
+        config.num_blocks,
+        len(placements),
+    )
+    return {
+        name: torch.as_strided(
+            backing,
+            size=(config.num_blocks, page_bytes),
+            stride=(block_stride, 1),
+            storage_offset=backing.storage_offset() + start,
+        )
+        for name, (start, page_bytes, block_stride) in placements.items()
+    }
+
+
+def _reshape_block_outermost_sfa_cache(
+    raw: torch.Tensor, spec: KVCacheSpec, kernel_block_size: int, layer_name: str
+) -> tuple[torch.Tensor, ...]:
+    """Bind layer-local kernel views without losing the physical BL stride."""
+    if spec.block_size % kernel_block_size:
+        raise ValueError("SFA manager blocks must contain whole kernel blocks.")
+    replicas = spec.sfa_dcp_replicated_indexer_size if isinstance(spec, AscendSFAIndexerCacheSpec) else 1
+    ratio = spec.block_size // kernel_block_size * replicas
+    page_bytes = raw.shape[1] // ratio
+    if ratio > 1 and raw.stride(0) != raw.shape[1]:
+        # Like Core's create_kv_cache_views: flattening split manager blocks
+        # cannot represent intervening layers with one constant kernel stride.
+        raise ValueError(
+            "Block-outermost SFA cannot split interleaved manager pages into kernel blocks; "
+            "use the kernel block size and avoid replicated subpages."
+        )
+    block_stride = raw.stride(0) if ratio == 1 else page_bytes
+    blocks = raw.shape[0] * ratio
+    prefix = (blocks, kernel_block_size, spec.num_kv_heads)
+
+    def view(width, dtype, offset=0):
+        if block_stride % get_dtype_size(dtype):
+            raise ValueError("SFA block stride must be aligned to its component dtype.")
+        return make_page_strided_cache_view(raw, (*prefix, width), dtype, block_stride, offset)
+
+    if isinstance(spec, AscendSFAIndexerCacheSpec):
+        key = view(spec.head_size, spec.dtype)
+        if not spec.scale_dim:
+            return (key,)
+        key_bytes = kernel_block_size * spec.num_kv_heads * spec.head_size * get_dtype_size(spec.dtype)
+        scale = view(spec.scale_dim, spec.scale_dtype, key_bytes)
+        if spec.cache_sparse_li_c4:
+            scale = scale.unflatten(-1, (spec.scale_dim // 2, 2))
+        return key, scale
+    if kv_cache_spec_uses_packed_sfa_main_cache(spec):
+        return (view(spec.head_size, spec.dtype),)
+    nope_dim, rope_dim = _get_attention_kv_cache_dims(layer_name, spec)
+    # Match HiSparse's source/Resident/Hot payload: keep each token's latent
+    # and RoPE adjacent, while retaining the two kernel-facing component views.
+    packed = view(nope_dim + rope_dim, spec.dtype)
+    return packed[..., :nope_dim], packed[..., nope_dim:]
+
+
 def _allocate_kv_cache(
     kv_cache_config: KVCacheConfig,
     shared_layers: dict[str, str],
@@ -1019,6 +1128,10 @@ def _allocate_kv_cache(
             lambda size: _allocate_int8_cache_tensor(size, alignment, device),
             reuse_layout.cache_view_sizes,
         )
+
+    block_outermost_caches = _allocate_block_outermost_sfa_cache(kv_cache_config, layer_kv_cache_spec, device)
+    if block_outermost_caches is not None:
+        return block_outermost_caches
 
     attn_layers: dict[str, AttentionLayerBase] | None = None
     # Gemma 4 full/sliding groups share one pool while retaining contiguous
@@ -1207,6 +1320,18 @@ def _allocate_kv_cache(
         assert isinstance(example_spec, AttentionSpec)
 
         if isinstance(example_spec, AscendSFAIndexerCacheSpec):
+            layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+            if layout.is_block_outermost and layout.is_block_compact and example_spec.scale_dim:
+                # BLHNC/BLNHC keep K followed by scale inside each kernel page,
+                # matching HiSparse's shared-page views. Returning one raw
+                # buffer selects the existing page-strided reshape below;
+                # layer-major layouts retain their separate dense planes.
+                for layer_name_inner in shared_names:
+                    layer_spec = layer_kv_cache_spec[layer_name_inner]
+                    kv_cache_raw_tensors[layer_name_inner] = _allocate_int8_cache_tensor(
+                        kv_cache_config.num_blocks * layer_spec.page_size_bytes, alignment, device
+                    )
+                continue
             num_blocks = kv_cache_tensor.size // example_spec.page_size_bytes
             # vLLM #51718 packs all group layers into one tensor;
             # kv_cache_config.num_blocks is the per-layer block count.
@@ -1612,6 +1737,11 @@ def _reshape_kv_cache_v2(
     vllm_config = get_current_vllm_config()
     layer_kv_cache_spec = _get_layer_kv_cache_specs(kv_cache_config)
     kv_caches: dict[str, Any] = {}
+    row_packed_reuse = (
+        get_layerwise_reuse_layout(kv_cache_config) is not None
+        and enable_sfa(vllm_config)
+        and vllm_config.cache_config.get_resolved_kv_cache_layout() in (KVCacheLayout.BLHNC, KVCacheLayout.BLNHC)
+    )
     # Qwen4 QSA hybrids (Qwen3.8 Flash Next) reconstruct every owner's
     # view from the same deterministic layout that _allocate_kv_cache used:
     # Shared slabs hold QSA/GDN slots and indexer regions; PLE/hidden banks are private.
@@ -1642,6 +1772,31 @@ def _reshape_kv_cache_v2(
                 continue
 
             kv_cache_spec = layer_kv_cache_spec[layer_name]
+
+            raw_cache = kv_cache_raw_tensors[layer_name]
+            if (
+                row_packed_reuse
+                and isinstance(raw_cache, torch.Tensor)
+                and raw_cache.ndim == 1
+                and isinstance(kv_cache_spec, AscendMLAAttentionSpec)
+                and not isinstance(kv_cache_spec, AscendSFAIndexerCacheSpec)
+                and kv_cache_spec.model_version is None
+                and kv_cache_spec.tokens_per_state == 1
+                and kv_cache_spec.num_kv_heads == 1
+            ):
+                # The offload planner already returns this rotating slot's
+                # compact byte window. Keep its aliases and use the same row
+                # payload as ordinary BL pages and HiSparse's Host Source.
+                raw_cache = raw_cache.view(-1, kv_cache_spec.page_size_bytes)
+                kv_caches[layer_name] = _reshape_block_outermost_sfa_cache(
+                    raw_cache, kv_cache_spec, kernel_block_size, layer_name
+                )
+                continue
+            if isinstance(raw_cache, torch.Tensor) and raw_cache.ndim == 2:
+                kv_caches[layer_name] = _reshape_block_outermost_sfa_cache(
+                    raw_cache, kv_cache_spec, kernel_block_size, layer_name
+                )
+                continue
 
             if type(kv_cache_spec) is FullAttentionSpec and is_c8_mxfp_kv_quant(vllm_config):
                 raw_cache = kv_cache_raw_tensors[layer_name]

@@ -23,7 +23,8 @@ def _require_arch22():
     import vllm_ascend.vllm_ascend_C  # type: ignore[import-not-found, import-untyped]  # noqa: F401
 
 
-def test_int8_indexer_strided_store_and_selection():
+@pytest.mark.parametrize("page_padding", [0, 256], ids=["packed_page", "shared_page"])
+def test_int8_indexer_strided_store_and_selection(page_padding):
     torch.manual_seed(29)
     pages, block, width, offset = 32, 128, 128, 256
     spec = AscendSFAIndexerCacheSpec(
@@ -35,7 +36,7 @@ def test_int8_indexer_strided_store_and_selection():
         scale_dtype=torch.float16,
         cache_sparse_li_c8=True,
     )
-    stride = spec.page_size_bytes + 256
+    stride = spec.page_size_bytes + page_padding
     raw = torch.full((offset + pages * stride + 256,), 37, dtype=torch.int8, device="npu")
     cache = raw.as_strided((pages, 1, block, 130), (stride, block * 130, 130, 1), storage_offset=offset)
     key, scale = _quantized_indexer_views(cache, spec)
@@ -67,7 +68,9 @@ def test_int8_indexer_strided_store_and_selection():
     )
     actual = torch_npu.npu_quant_lightning_indexer(key=key, key_dequant_scale=scale.squeeze(2), **kwargs)
     expected = torch_npu.npu_quant_lightning_indexer(
-        key=key.contiguous(), key_dequant_scale=scale.squeeze(2).contiguous(), **kwargs
+        key=values.reshape(pages, block, 1, width),
+        key_dequant_scale=scales.half().reshape(pages, block, 1),
+        **kwargs,
     )
     torch.testing.assert_close(actual.cpu(), expected.cpu(), atol=0, rtol=0)
 

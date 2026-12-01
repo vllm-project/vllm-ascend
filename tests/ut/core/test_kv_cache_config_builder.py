@@ -8,6 +8,7 @@ layouts, Kimi-K3 DSpark, then vLLM's generic grouping) and the TurboQuant pool
 accounting, all of which now live in the builder rather than in a monkey patch.
 """
 
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -132,13 +133,15 @@ def test_generic_uniform_spec_falls_back_to_default_grouping():
 
 
 @pytest.mark.parametrize("backend", ["memcache", "mooncake"])
-def test_layerwise_offload_budget_uses_one_block_backing(monkeypatch, backend):
+@pytest.mark.parametrize("layout", [KVCacheLayout.LBHNC, KVCacheLayout.LBNHC, KVCacheLayout.BLHNC, KVCacheLayout.BLNHC])
+@pytest.mark.parametrize("mixed_page_sizes", [False, True])
+def test_layerwise_offload_budget_uses_one_block_backing(monkeypatch, backend, layout, mixed_page_sizes):
     runtime = make_runtime()
     runtime.model_config.hf_text_config = SimpleNamespace(model_type="glm5_next_text")
     runtime.cache_config = SimpleNamespace(
         num_gpu_blocks_override=None,
         prefix_cache_retention_interval=0,
-        get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBHNC,
+        get_resolved_kv_cache_layout=lambda: layout,
     )
     runtime.model_config.get_total_num_hidden_layers = lambda: 4
     runtime.kv_transfer_config = KVTransferConfig(
@@ -148,17 +151,48 @@ def test_layerwise_offload_budget_uses_one_block_backing(monkeypatch, backend):
     )
     builder = AscendKVCacheConfigBuilder()
     spec = generic_specs()["layer.a"]
-    groups = [KVCacheGroupSpec([f"model.layers.{layer}.attn" for layer in range(4)], spec)]
+    specs = {
+        f"model.layers.{layer}.attn": replace(spec, head_size=32, head_size_v=32)
+        if mixed_page_sizes and layer % 2
+        else spec
+        for layer in range(4)
+    }
+    group_spec = UniformTypeKVCacheSpecs.from_specs(specs) if mixed_page_sizes else spec
+    groups = [KVCacheGroupSpec(list(specs), group_spec)]
     rules = {FullAttentionSpec: True}
     monkeypatch.setattr(builder_module, "get_spec_reuse_rules", lambda _: rules)
     monkeypatch.setattr(cache_planner, "get_spec_reuse_rules", lambda _: rules)
 
     backing_bytes_per_block = builder._get_pool_bytes_per_block(runtime, groups)
-    assert backing_bytes_per_block is not None and backing_bytes_per_block == 2 * spec.page_size_bytes
+    expected_pages = 4 if mixed_page_sizes else 2
+    assert backing_bytes_per_block is not None and backing_bytes_per_block == expected_pages * spec.page_size_bytes
     native_config = builder.get_kv_cache_config_from_groups(runtime, groups, num_blocks=3)
     assert native_config.num_blocks == 3
     assert get_layerwise_reuse_backing_bytes(native_config) == 3 * backing_bytes_per_block
     assert LAYERWISE_REUSE_BACKING_BYTES not in runtime.kv_transfer_config.kv_connector_extra_config
+
+    # The worker allocates these compact views before any native BL backing
+    # exists. A reused layer aliases its slot, while the independent layer
+    # and other block IDs retain their own bytes.
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
+        allocate_cache_backing,
+        apply_layerwise_kv_cache_plan,
+    )
+
+    reuse = cache_planner.LayerwiseCachePlanner(
+        native_config, runtime, runtime.kv_transfer_config.kv_connector_extra_config, spec_reuse_rules=rules
+    ).build()
+    worker_config = apply_layerwise_kv_cache_plan(native_config, runtime.kv_transfer_config, reuse)
+    views = allocate_cache_backing(
+        worker_config, specs, lambda size: torch.zeros(size, dtype=torch.uint8), reuse.cache_view_sizes
+    )
+    assert all(view.numel() == 3 * specs[name].page_size_bytes for name, view in views.items())
+    first, second, alias = (views[f"model.layers.{i}.attn"] for i in (0, 1, 3))
+    page_bytes = specs["model.layers.1.attn"].page_size_bytes
+    second.view(3, page_bytes)[2].fill_(73)
+    assert torch.all(first == 0)
+    assert torch.all(second.view(3, page_bytes)[:2] == 0)
+    assert torch.equal(second, alias)
 
 
 def test_glm_next_layout_takes_precedence_over_ascend_grouping(monkeypatch):

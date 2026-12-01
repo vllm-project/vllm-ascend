@@ -58,6 +58,8 @@ def state(monkeypatch):
     }
     page_view = _load("vllm_ascend/attention/sfa_v1.py", "_view_cache_as_operator_pages", {"torch": torch})
     scope["_view_cache_as_operator_pages"] = page_view
+    for helper in ("_prepare_fused_sfa_cache", "_commit_fused_sfa_cache"):
+        _load("vllm_ascend/attention/sfa_v1.py", helper, scope)
     _load("vllm_ascend/attention/sfa_v1.py", "_int64_kv_slots", scope)
     impl = SimpleNamespace(
         qk_rope_head_dim=0,

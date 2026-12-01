@@ -170,6 +170,44 @@ def build_smla_metadata(metadata, buffer, num_heads, head_dim, topk, cu_seqlens_
     return plan
 
 
+def _prepare_fused_sfa_cache(
+    caches: tuple[torch.Tensor, ...], slots: torch.Tensor, num_tokens: int
+) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
+    """Use step-sized scratch when a fused writer cannot consume token-packed KV.
+
+    Prolog/MLAPO permit a strided block dimension but require compact token
+    and head dimensions. Keep the persistent BL layout; stage only this
+    step's newly computed KV and scatter it to the original physical slots.
+    """
+    needs_staging = any(
+        cache.ndim == 4
+        and cache.numel() > 0
+        and cache.stride()[1:] != (cache.shape[2] * cache.shape[3], cache.shape[3], 1)
+        for cache in caches
+    )
+    if not needs_staging:
+        return caches, slots
+    block_size = caches[0].shape[1]
+    num_blocks = (num_tokens + block_size - 1) // block_size
+    staged = tuple(
+        torch.empty((num_blocks, *cache.shape[1:]), dtype=cache.dtype, device=cache.device) for cache in caches
+    )
+    return staged, torch.arange(num_tokens, dtype=slots.dtype, device=slots.device)
+
+
+def _commit_fused_sfa_cache(
+    caches: tuple[torch.Tensor, ...],
+    staged: tuple[torch.Tensor, ...],
+    slots: torch.Tensor,
+    num_tokens: int,
+) -> None:
+    if staged is caches:
+        return
+    for cache, values in zip(caches, staged):
+        if cache.numel():
+            write_dsa_cache(cache, values.view(-1, values.shape[-1])[:num_tokens], slots[:num_tokens])
+
+
 def _view_cache_as_operator_pages(cache: torch.Tensor, block_size: int) -> torch.Tensor:
     """Expose oversized contiguous storage pages at operator block granularity."""
     storage_block_size = cache.shape[1]
@@ -1537,19 +1575,15 @@ class AscendSFAImpl(MLAAttentionImpl):
             cache = kv_cache[0]
             write_slots = slots[: values.shape[0]]
             values = values.to(cache.dtype)
-            if cache.is_contiguous() or not self.enable_sparse_sfa_hif8:
-                # Upstream keeps NoPE main KV pages packed; anything that is
-                # not the HIF8 layout must merge into one flat view, and
-                # view() rejects unmergeable pages.
+            if cache.is_contiguous():
                 torch_npu.npu_scatter_nd_update_(
                     cache.view(-1, self.kv_lora_rank),
                     write_slots.view(-1, 1),
                     values,
                 )
             else:
-                # HIF8 stores half the bytes of the bf16 latent inside the
-                # same shared physical page, so the MLA block stride is
-                # larger than the HIF8 payload.
+                # BL pages and padded HIF8 slots have a physical block stride
+                # larger than this layer's payload. Preserve that stride.
                 write_dsa_cache(cache, values, write_slots)
             return None, None
         B = kv_no_split.shape[0]
@@ -1722,6 +1756,11 @@ class AscendSFAImpl(MLAAttentionImpl):
             _int64_kv_slots(slot_mapping, attn_metadata) if attn_metadata is not None else slot_mapping.to(torch.int64)
         ).view(-1)
 
+        if not use_c8:
+            main_kv_cache = kv_cache[:2]
+            operator_caches, cache_index = _prepare_fused_sfa_cache(main_kv_cache, cache_index, hidden_states.shape[0])
+            kv_cache_nope, kr_cache = operator_caches
+
         if qt is not None:
             if qt is AscendW8A8MXFP8DynamicLinearMethod:
                 token_x, ds = torch_npu.npu_dynamic_mx_quant(hidden_states, dst_type=torch.float8_e4m3fn)
@@ -1767,6 +1806,8 @@ class AscendSFAImpl(MLAAttentionImpl):
             **branch,
             **extra_kwargs,
         )
+        if not use_c8:
+            _commit_fused_sfa_cache(main_kv_cache, operator_caches, slot_mapping, hidden_states.shape[0])
         num_h = self.local_num_heads
         ql_nope = ql_nope.view(-1, num_h, self.kv_lora_rank)
         q_pe = q_pe.view(hidden_states.shape[0], num_h, self.qk_rope_head_dim)
@@ -1808,7 +1849,9 @@ class AscendSFAImpl(MLAAttentionImpl):
         torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None,
     ]:
         """A3 MLAPO via ``torch.ops._C_ascend.mla_preprocess`` (W8A8, ≤ 1024 tokens)."""
-        k_nope, k_pe = kv_cache[0], kv_cache[1]
+        main_kv_cache = kv_cache[:2]
+        operator_caches, operator_slots = _prepare_fused_sfa_cache(main_kv_cache, slot_mapping, num_input_tokens)
+        k_nope, k_pe = operator_caches
         ql_nope = torch.empty(
             (num_input_tokens, self.W_UK_T.shape[0], k_nope.shape[-1]),
             dtype=hidden_states.dtype,
@@ -1838,7 +1881,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             self.W_UK_T,
             k_nope,
             k_pe,
-            slot_mapping,
+            operator_slots,
             quant_scale0=self.quant_scale0,
             quant_offset0=self.quant_offset0,
             bias0=self.quant_bias_qkv,
@@ -1856,6 +1899,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             kv_cache_out1=k_pe,
             inner_out=q_c,
         )
+        _commit_fused_sfa_cache(main_kv_cache, operator_caches, slot_mapping, num_input_tokens)
         return hidden_states, ql_nope, q_pe, q_c
 
     def _prepare_indexer_metadata(self, indexer_metadata, attn_metadata) -> None:
@@ -2011,11 +2055,12 @@ class AscendSFAImpl(MLAAttentionImpl):
         packed_head_dim = self.sfa_qsfa_packed_kv_head_dim
         assert packed_kv.shape[-1] == packed_head_dim
         packed_kv = packed_kv.view(-1, packed_head_dim)
-        DeviceOperator.scatter_cache(
-            kv_cache[0].view(-1, packed_head_dim),
-            slot_mapping_sfa[: packed_kv.shape[0]].view(-1, 1),
-            packed_kv,
-        )
+        cache = kv_cache[0]
+        slots = slot_mapping_sfa[: packed_kv.shape[0]]
+        if cache.is_contiguous():
+            DeviceOperator.scatter_cache(cache.view(-1, packed_head_dim), slots.view(-1, 1), packed_kv)
+        else:
+            write_dsa_cache(cache, packed_kv, slots)
 
     def _sync_pcp_kv_cache(self, kv_cache: tuple[torch.Tensor, ...], attn_metadata: M) -> None:
         local_slots = attn_metadata.pcp_prolog_local_slots
