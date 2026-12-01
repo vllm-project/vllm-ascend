@@ -637,6 +637,9 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::ProcessSparseKv(
         keyBytes = keyGm.template ReinterpretCast<int8_t>();
     }
 
+    LocalTensor<KV_T> pendingWriteInput;
+    bool writePending = false;
+
     // 处理一个s2的base块
     while ((s2 < sparseS2End) && !meetEnd) { // 拷贝到s2End或者遇到-1
         int64_t dealRow = 0;
@@ -696,6 +699,10 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::ProcessSparseKv(
             }
         }
         if (dealRow == 0) {
+            if (writePending) {
+                HiSparseC8Plan::Sync<HardEvent::MTE3_MTE2>();
+                stage0InQue.FreeTensor(pendingWriteInput);
+            }
             stage0InQue.FreeTensor(kvInUb);
             return;
         }
@@ -708,12 +715,20 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::ProcessSparseKv(
         // 2、dequant by vf
         LocalTensor<Q_T> kvDequantOutUb = stage0OutQue.AllocTensor<Q_T>();
         DequantKv(kvDequantOutUb, kvInUb, dealRow, qsfaConstInfo);
-        if (writeCount != 0) {
-            // MTE3 and dequant can read the same packed UB tile concurrently.
-            // Fence MTE2 before the queue recycles the original packed storage.
-            HiSparseC8Plan::Sync<HardEvent::MTE3_MTE2>();
+        if (!writePending && writeCount != 0 && !meetEnd && s2 < sparseS2End) {
+            // Keep the packed source live while MTE2 loads the other queue slot.
+            pendingWriteInput = kvInUb;
+            writePending = true;
+        } else {
+            if (writePending || writeCount != 0) {
+                HiSparseC8Plan::Sync<HardEvent::MTE3_MTE2>();
+            }
+            if (writePending) {
+                stage0InQue.FreeTensor(pendingWriteInput);
+                writePending = false;
+            }
+            stage0InQue.FreeTensor(kvInUb);
         }
-        stage0InQue.FreeTensor(kvInUb);
         stage0OutQue.EnQue(kvDequantOutUb);
         kvDequantOutUb = stage0OutQue.DeQue<Q_T>();
 
