@@ -1741,7 +1741,7 @@ def test_sfa_history_batches_keep_whole_requests_and_receiver_rows(local_request
         ),
     ):
         impl._kv_gather_workspace()
-        manager.get_simultaneous((tuple(q.shape), q.dtype))
+        manager.get_simultaneous(((4, *q.shape[1:]), q.dtype))
         manager.lock()
         for _ in range(2):
             impl._on_kv_cache_written(cache, metadata)
