@@ -23,10 +23,12 @@ from typing import Any
 
 import torch
 import torch.nn as nn
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import logger
 from vllm.v1.kv_cache_interface import KVCacheConfig
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.utils import is_hidden_state_cache_spec
 from vllm_ascend.worker.v2.attn_utils import _get_layer_kv_cache_specs
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner as NPUModelRunnerV2
@@ -77,8 +79,26 @@ class XliteModelRunnerMixin:
 
     @property
     def model(self) -> nn.Module:
-        """The current model forward backend, either :data:`runner_model` or :data:`fallback_model`."""
-        return self._model
+        """The current model forward backend, either :data:`runner_model` or :data:`fallback_model`.
+
+        While the xlite runner is active the backend is picked per batch, so that vLLM's
+        own execution path only ever sees the native model for prefill batches: their
+        compilation then matches the ACL path (npugraph_ex graph mode). Batches within the
+        xlite token budget are decode batches and go to xlite. Reads outside a forward
+        context (e.g. model config lookups at startup) see the wrapper as before.
+        """
+        if not self._runner_enabled or not is_forward_context_available():
+            return self._model
+        num_tokens = _EXTRA_CTX.max_tokens_across_dp
+        if num_tokens is None:
+            dp_metadata = get_forward_context().dp_metadata
+            if dp_metadata is not None:
+                num_tokens = dp_metadata.num_tokens_across_dp_cpu.max().item()
+            else:
+                num_tokens = self.runner_model._common_attn_metadata().num_actual_tokens
+        if self.runner_model._is_dummy_batch or num_tokens <= self.runner_model.max_tokens:
+            return self._model
+        return self.fallback_model
 
     @model.setter
     def model(self, value: nn.Module) -> None:

@@ -1,0 +1,12 @@
+pr: 24125
+entries:
+  - category: bugfix
+    text: >-
+      With XLite decode-only mode, the prefill that vLLM still runs was executed
+      differently from the ACL path: with cudagraphs set to FULL_DECODE_ONLY or
+      NONE (--compilation-config '{"cudagraph_mode": ...}' or -O0) it ran without
+      torch.compile, and with the default cudagraph mode it used operator fusion
+      instead of the graph mode. The prefill now runs on the same compiled model
+      as the ACL path, so its compilation follows the same settings. Decode
+      batches are still handled by xlite and an explicit --enforce-eager still
+      disables prefill compilation.
