@@ -418,7 +418,7 @@ The 16 NPUs are divided into two non-overlapping device sets:
 
 Prefill and Decode use the same service NIC and IP because they run on the same host, but they use different HTTP and Mooncake ports. The Decode launcher creates two local DP engines, each with TP4. Do not start a second copy of the Decode command.
 
-We recommend using Mooncake for deployment. Refer to [Prefill-Decode Disaggregation](../features/pd_disaggregation_mooncake_multi_node.md) for the general PD disaggregation workflow. This example uses `MooncakeConnectorV1` with the standard Pull proxy in [Section 5.7](#57-request-forwarding).
+We recommend using Mooncake for deployment. Refer to [Prefill-Decode Disaggregation](../features/pd_disaggregation_mooncake_multi_node.md) for the general PD disaggregation workflow. This example uses `MooncakeConnectorV2` with the standard Pull proxy in [Section 5.7](#57-request-forwarding).
 
 #### 5.4.1 Prefill Service Group
 
@@ -492,7 +492,7 @@ vllm serve "${MODEL_PATH}" \
     }
   }' \
   --kv-transfer-config '{
-    "kv_connector": "MooncakeConnectorV1",
+    "kv_connector": "MooncakeConnectorV2",
     "kv_buffer_device": "npu",
     "kv_role": "kv_producer",
     "kv_port": "55220",
@@ -602,7 +602,7 @@ vllm serve "${MODEL_PATH}" \
     }
   }' \
   --kv-transfer-config '{
-    "kv_connector": "MooncakeConnectorV1",
+    "kv_connector": "MooncakeConnectorV2",
     "kv_buffer_device": "npu",
     "kv_role": "kv_consumer",
     "kv_port": "56010",
@@ -1134,8 +1134,8 @@ Use the proxy paired with the actual connector, rather than choosing it by hardw
 
 | Connector | Request Order | Proxy | Scope |
 |-----------|---------------|-------|-------|
-| `MooncakeConnectorV1` | Proxy calls P, then D; D pulls KV. | `load_balance_proxy_server_example.py` | A3 and A2 PD recipes in [Section 5.4](#54-prefill-decode-disaggregation-a3) and [Section 5.6](#56-prefill-decode-disaggregation-a2) |
-| `MooncakeConnectorV2` | Proxy calls P, then D; D pulls KV. | `load_balance_proxy_server_example.py` | 950DT W4A8C8 unequal-TP recipe in [Section 5.5](#55-prefill-decode-disaggregation-950dt-products) |
+| `MooncakeConnectorV1` | Proxy calls P, then D; D pulls KV. | `load_balance_proxy_server_example.py` | A2 PD recipe in [Section 5.6](#56-prefill-decode-disaggregation-a2) |
+| `MooncakeConnectorV2` | Proxy calls P, then D; D pulls KV. | `load_balance_proxy_server_example.py` | A3 PD recipe in [Section 5.4](#54-prefill-decode-disaggregation-a3) and 950DT W4A8C8 unequal-TP recipe in [Section 5.5](#55-prefill-decode-disaggregation-950dt-products) |
 
 Equal TP sizes do not make these connectors interchangeable. For unequal TP, verify the direction, divisibility, replicated KV heads, hybrid state layout, and quantization support of the selected implementation. The A3 example uses TP8-to-TP4, while both 950DT examples use TP8-to-TP2. These examples document only the listed ratios and directions. Use scripts from the same vLLM-Ascend revision as the serving stack.
 
@@ -1472,7 +1472,7 @@ Replace each script's `--kv-transfer-config` JSON with the corresponding block b
       "kv_connector_extra_config": {
         "connectors": [
           {
-            "kv_connector": "MooncakeConnectorV1",
+            "kv_connector": "MooncakeConnectorV2",
             "kv_buffer_device": "npu",
             "kv_role": "kv_producer",
             "kv_port": "55220",
@@ -1514,7 +1514,7 @@ Replace each script's `--kv-transfer-config` JSON with the corresponding block b
       "kv_connector_extra_config": {
         "connectors": [
           {
-            "kv_connector": "MooncakeConnectorV1",
+            "kv_connector": "MooncakeConnectorV2",
             "kv_buffer_device": "npu",
             "kv_role": "kv_consumer",
             "kv_port": "56010",
