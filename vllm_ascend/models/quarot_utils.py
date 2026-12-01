@@ -20,6 +20,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, 
 from vllm_ascend.utils import (
     get_rotation_matrix,
     get_rotation_path,
+    is_rot_weight_used,
     lmhead_tp_enable,
 )
 
@@ -131,10 +132,45 @@ def process_weight(linear_weight: torch.Tensor, rotation_weight: torch.Tensor):
     return processed_weight.to(ori_dtype)
 
 
+def resolve_rotation_path(vllm_config) -> Path | None:
+    """Resolve the QuaRot global-rotation path for draft alignment.
+
+    Behaves like :func:`vllm_ascend.utils.get_rotation_path` for non-QuaRot
+    targets and for QuaRot targets that declare
+    ``optional.quarot.rotation_map.global_rotation``.
+
+    Raises:
+        ValueError: The target model's quantized weights are defective: its
+            quant_model_description.json sets ``is_rot_used=true`` but does not
+            declare ``optional.quarot.rotation_map.global_rotation``. Such a
+            checkpoint is known to be produced by an msModelSlim multi-rank
+            merge defect and cannot be used for speculative decoding, so fail
+            fast instead of silently skipping draft alignment (which would
+            make the draft accept ~0 tokens) or guessing a rotation matrix.
+    """
+    model_config = getattr(vllm_config, "model_config", None)
+    # get_rotation_path() assumes a fully built config; keep partial configs
+    # (e.g. unit tests) on the defective-checkpoint path below instead of
+    # letting them fail with an unrelated AttributeError.
+    rotation_path = get_rotation_path(vllm_config) if getattr(model_config, "model", None) is not None else None
+    if rotation_path is not None:
+        return rotation_path
+    if getattr(vllm_config, "quant_config", None) is None or not is_rot_weight_used(vllm_config):
+        return None
+    model_name = getattr(model_config, "model", None) or "<unknown>"
+    raise ValueError(
+        "The target model's quantized weights are defective: "
+        f"{model_name} sets is_rot_used=true but its quant_model_description.json is missing "
+        "optional.quarot.rotation_map.global_rotation, which is required to align the "
+        "speculative draft with the QuaRot-rotated target (known msModelSlim multi-rank "
+        "merge export defect). Re-export or re-download the target model's quantized weights."
+    )
+
+
 @torch.no_grad()
 def align_draft_weights(model, projection, vllm_config):
     """Align draft inputs with the rotated target without modifying shared weights."""
-    rotation_path = get_rotation_path(vllm_config)
+    rotation_path = resolve_rotation_path(vllm_config)
     if rotation_path is not None:
         rotation = get_rotation_matrix(rotation_path).cpu()
         weight = projection.weight
