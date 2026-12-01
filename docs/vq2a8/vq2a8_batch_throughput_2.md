@@ -64,8 +64,10 @@ COMPILE_CUSTOM_KERNELS=1 python -m pip install -e . --no-build-isolation --no-de
 
 先用 `CACHE_MODE=off` 测前三项，完成后停止服务，改为 `CACHE_MODE=on` 测 P90。
 默认物理卡 `0,1,2,3`，与 baseline 使用同一组设备，顺序测试。
+下面整个括号块在子 Shell 中运行，`set -euo pipefail` 只对该块生效，不改变当前交互终端的 Shell 选项。
 
 ```bash
+(
 set -euo pipefail
 cd /home/g00872988/vllm-ascend-vq2a8
 CACHE_MODE=off
@@ -103,6 +105,7 @@ python -u tools/serve_vq2a8.py \
   --runtime-record "$SERVE_DIR/service-runtime.json" \
   --host 127.0.0.1 --port 8003 \
   2>&1 | tee "$SERVE_DIR/serve.log"
+)
 ```
 
 `--memory-fraction 0.8` 按每卡总内存规划模型执行预算，扣除非 KV 开销后分配 KV。它不保证同时容纳 64 条长请求，先跑 C1 再提高并发。
@@ -112,42 +115,179 @@ DSA 多流默认关闭。单独验证时可添加 `--dsa-overlap`，仅用于 MR
 
 ## 2. 终端 B：选择并发测试
 
-仓库根目录已提供 [run_official_vq2a8_throughput.sh](../../run_official_vq2a8_throughput.sh)，在同一环境的另一个终端直接运行：
+服务启动并显示 `Application startup complete` 后，在同一 Python/CANN 环境的另一个 Bash 终端执行客户端命令。
+以下命令使用 TP4 服务 `http://127.0.0.1:8003`，服务名为 `vq2a8`。
+客户端脚本会读取第 1 节生成的服务启动记录，校验模型、并行配置和缓存开关；只启动服务但没有对应记录时不能直接运行该脚本。
+
+### 2.1 逐项测试：并发 2、8 个正式请求、重复 1 次
+
+以下四条命令每次只选择一个用例，按需复制其中一条。`NUM_PROMPTS=8` 不包含脚本额外发送的 1 条预热请求。
+前三项要求服务端 `CACHE_MODE=off`。
+
+**4K 输入 / 2K 输出 / 无公共前缀：**
 
 ```bash
 cd /home/g00872988/vllm-ascend-vq2a8
-# 只测并发 1、2、4；按需修改引号里的数字，用空格分隔。
-GROUP=pc0 CONCURRENCIES="1 2 4" \
-  bash /home/g00872988/vllm-ascend-vq2a8/run_official_vq2a8_throughput.sh
-# 服务重启为 CACHE_MODE=on 后，改为 GROUP=pc90。
+GROUP=pc0 CONCURRENCIES=2 NUM_PROMPTS=8 REPEATS=1 \
+BASE_URL=http://127.0.0.1:8003 MODEL_NAME=vq2a8 \
+bash ./run_official_vq2a8_throughput.sh --cases 4k-2k-p0
 ```
 
-只测一档时，例如并发 2：
+**16K 输入 / 1K 输出 / 无公共前缀：**
 
 ```bash
-GROUP=pc0 CONCURRENCIES=2 \
-  bash /home/g00872988/vllm-ascend-vq2a8/run_official_vq2a8_throughput.sh
+cd /home/g00872988/vllm-ascend-vq2a8
+GROUP=pc0 CONCURRENCIES=2 NUM_PROMPTS=8 REPEATS=1 \
+BASE_URL=http://127.0.0.1:8003 MODEL_NAME=vq2a8 \
+bash ./run_official_vq2a8_throughput.sh --cases 16k-1k-p0
 ```
 
-`CONCURRENCIES` 按填写顺序执行，可以跳档，例如 `"2 8 16"`；省略时默认测 `1 2 4 8 16 32 64`。
-省略 `--cases` 时，PC0 的 4K、16K、64K 都使用所选并发，PC90 测 128K/P90。
-只跑 16K/1K、并发 2、8 个正式请求：
+**64K 输入 / 1K 输出 / 无公共前缀：**
 
 ```bash
-GROUP=pc0 CONCURRENCIES=2 \
-  bash /home/g00872988/vllm-ascend-vq2a8/run_official_vq2a8_throughput.sh --cases 16k-1k-p0
+cd /home/g00872988/vllm-ascend-vq2a8
+GROUP=pc0 CONCURRENCIES=2 NUM_PROMPTS=8 REPEATS=1 \
+BASE_URL=http://127.0.0.1:8003 MODEL_NAME=vq2a8 \
+bash ./run_official_vq2a8_throughput.sh --cases 64k-1k-p0
 ```
 
-`--cases` 后可按顺序填写多个用例，例如 `16k-1k-p0 64k-1k-p0`；用例必须属于所选 `GROUP`，不能重复。
-恢复测试的完整启动、执行和单文件结果提取见 [1.md](1.md)。
-每档默认正式请求数为 `4×并发`，重复 1 次；例如并发 2 发 8 个正式请求。`summary.json` 按所选档位计算总测试点数，并在每点完成后更新。
+**128K 输入 / 1K 输出 / 约 90% 公共前缀：**
 
-首次可用 `CONCURRENCIES=1 NUM_PROMPTS=1` 试跑，正式测试去掉 `NUM_PROMPTS=1`，保留需要的并发选择。
-客户端并发是请求上限，不等于每步实际 decode batch。
+先停止 PC0 服务，按第 1 节重新执行启动命令，将 `CACHE_MODE=off` 改为 `CACHE_MODE=on`。
+确认新服务启动完成后，再执行：
 
-脚本每轮先清缓存，再逐 rank 预热，最后发正式请求。P90 只预热公共前缀；P0 预热完整输入，但 APC 已关闭。
+```bash
+cd /home/g00872988/vllm-ascend-vq2a8
+GROUP=pc90 CONCURRENCIES=2 NUM_PROMPTS=8 REPEATS=1 \
+BASE_URL=http://127.0.0.1:8003 MODEL_NAME=vq2a8 \
+bash ./run_official_vq2a8_throughput.sh --cases 128k-1k-p90
+```
+
+P90 正式请求由 `117964` 个公共前缀 tokens 和 `13108` 个后缀 tokens 组成。
+脚本清缓存后只预热公共前缀，再发 8 个完整请求；实际缓存命中率从 metrics 差值统计。
+
+单项测试之间若保持同一个服务进程，图和内存池仍会复用；单独调用客户端脚本不等于重启服务。
+排查挂起时记录服务是否重启，并先确认前一轮已经结束。服务已无生成进展时，先保留现场和日志，不再追加下一轮请求。
+
+### 2.2 连续测试多个用例或并发
+
+服务端保持 `CACHE_MODE=off`。依次测试 4K、16K、64K，每项并发 2、8 个正式请求、重复 1 次，共 3 个测试点：
+
+```bash
+cd /home/g00872988/vllm-ascend-vq2a8
+GROUP=pc0 CONCURRENCIES=2 NUM_PROMPTS=8 REPEATS=1 \
+BASE_URL=http://127.0.0.1:8003 MODEL_NAME=vq2a8 \
+bash ./run_official_vq2a8_throughput.sh \
+  --cases 4k-2k-p0 16k-1k-p0 64k-1k-p0
+```
+
+扫描并发 1、2、4，三个 PC0 用例各测 3 档，共 9 个测试点。
+每档请求数分别为 4、8、16；使用 `env -u NUM_PROMPTS` 清除可能继承的固定请求数，让脚本按 `4×并发` 计算：
+
+```bash
+cd /home/g00872988/vllm-ascend-vq2a8
+env -u NUM_PROMPTS GROUP=pc0 CONCURRENCIES="1 2 4" REPEATS=1 \
+  BASE_URL=http://127.0.0.1:8003 MODEL_NAME=vq2a8 \
+  bash ./run_official_vq2a8_throughput.sh \
+    --cases 4k-2k-p0 16k-1k-p0 64k-1k-p0
+```
+
+`--cases` 按填写顺序执行，每个用例内再依次执行所选并发和重复轮次。
+`CONCURRENCIES` 可以跳档，例如 `"2 8 16"`；省略时默认测 `1 2 4 8 16 32 64`。
+省略 `--cases` 时，PC0 测 4K、16K、64K，PC90 测 128K/P90；用例必须属于所选 `GROUP`，不能重复。
+显式设置 `NUM_PROMPTS` 会让所有并发档位使用同一个请求数。客户端并发是请求上限，不等于每步实际 decode batch。
+每次脚本调用创建独立的时间戳结果目录；`summary.json` 按所选用例、并发和轮次计算总测试点数，并在每点完成后更新。
+
+首次只验证一条短请求时，可以执行下面的 4K 用例。它只做连通性和执行检查，不用于报告吞吐：
+
+```bash
+cd /home/g00872988/vllm-ascend-vq2a8
+GROUP=pc0 CONCURRENCIES=1 NUM_PROMPTS=1 REPEATS=1 \
+BASE_URL=http://127.0.0.1:8003 MODEL_NAME=vq2a8 \
+bash ./run_official_vq2a8_throughput.sh --cases 4k-2k-p0
+```
+
+脚本每轮先清缓存，再逐 rank 预热，最后发正式请求。P0 预热完整输入，但 APC 已关闭。
 服务设置 `VLLM_SERVER_DEV_MODE=1` 以开放 `/reset_prefix_cache`，并绑定本机地址。压测期间暂停其他流量，等上一轮结束后再清缓存。
 DP reset 会广播到各引擎，但 API 返回值不能证明每个 rank 都已清空；脚本检查 `success=true`，并按用例、并发和轮次更换种子。
+恢复测试的完整启动、执行和单文件结果提取见 [1.md](1.md)。
+
+### 2.3 直接运行官方客户端：64K/1K、并发 2
+
+需要逐项核对客户端参数时，可在 `CACHE_MODE=off` 的 TP4 服务上直接执行下面的完整命令块。
+它与脚本的 `64k-1k-p0`、C2、N8、R1 使用相同的长度和 seed：先清缓存，再发送 1 条 64K 输入、1 token 输出的预热请求，最后发送 8 条正式请求。
+预热和正式测试分别保存日志；本块使用独立的 `manual` 目录，不覆盖脚本结果。
+
+```bash
+(
+set -euo pipefail
+cd /home/g00872988/vllm-ascend-vq2a8
+MODEL=/mnt/share/g00872988/DeepSeek-V4-Flash-0731-32x32-noperm-hot5050125-identity-v3-20261113-scale13zero
+BENCH_DIR="$PWD/benchmark-results/batch-throughput/manual/64k-1k-p0_c2_r1-$(date +%Y%m%d_%H%M%S)"
+mkdir -p "$BENCH_DIR"
+printf 'Results: %s\n' "$BENCH_DIR"
+
+curl --fail --silent --show-error http://127.0.0.1:8003/health
+curl --fail --silent --show-error -X POST \
+  http://127.0.0.1:8003/reset_prefix_cache > "$BENCH_DIR/reset.json"
+python -c 'import json,sys; assert json.load(open(sys.argv[1])).get("success") is True, "Cache reset failed"' \
+  "$BENCH_DIR/reset.json"
+
+# 预热：完整 64K 输入，只生成 1 token；不计入正式吞吐。
+vllm bench serve \
+  --backend openai --base-url http://127.0.0.1:8003 \
+  --endpoint /v1/completions \
+  --model "$MODEL" --served-model-name vq2a8 \
+  --tokenizer "$MODEL" --tokenizer-mode deepseek_v4 \
+  --dataset-name prefix_repetition --prefix-repetition-num-prefixes 1 \
+  --prefix-repetition-prefix-len 0 \
+  --prefix-repetition-suffix-len 65536 \
+  --prefix-repetition-output-len 1 \
+  --num-prompts 1 --max-concurrency 1 --request-rate inf \
+  --seed 20291142 --disable-shuffle --temperature 0 --ignore-eos \
+  --extra-body '{"add_special_tokens":false}' \
+  --header 'X-data-parallel-rank=0' \
+  --num-warmups 0 --ready-check-timeout-sec 0 \
+  --percentile-metrics ttft,tpot,itl,e2el --metric-percentiles 50,90,95,99 \
+  --save-result --save-detailed \
+  --result-dir "$BENCH_DIR" --result-filename warm-rank0.json \
+  2>&1 | tee "$BENCH_DIR/warm-rank0.log"
+python -c 'import json,sys; x=json.load(open(sys.argv[1])); assert x["completed"] == 1 and x["failed"] == 0, "Warmup failed"' \
+  "$BENCH_DIR/warm-rank0.json"
+
+curl --fail --silent --show-error http://127.0.0.1:8003/metrics > "$BENCH_DIR/metrics-before.prom"
+
+# 正式测试：8 条请求，每条输入 65536、输出 1024 tokens，客户端并发上限为 2。
+vllm bench serve \
+  --backend openai --base-url http://127.0.0.1:8003 \
+  --endpoint /v1/completions \
+  --model "$MODEL" --served-model-name vq2a8 \
+  --tokenizer "$MODEL" --tokenizer-mode deepseek_v4 \
+  --dataset-name prefix_repetition --prefix-repetition-num-prefixes 1 \
+  --prefix-repetition-prefix-len 0 \
+  --prefix-repetition-suffix-len 65536 \
+  --prefix-repetition-output-len 1024 \
+  --num-prompts 8 --max-concurrency 2 --request-rate inf \
+  --seed 20291142 --disable-shuffle --temperature 0 --ignore-eos \
+  --extra-body '{"add_special_tokens":false}' \
+  --num-warmups 0 --ready-check-timeout-sec 0 \
+  --percentile-metrics ttft,tpot,itl,e2el --metric-percentiles 50,90,95,99 \
+  --save-result --save-detailed \
+  --result-dir "$BENCH_DIR" --result-filename result.json \
+  --metadata mode=tp4 ep=4 case=64k-1k-p0 concurrency=2 repeat=1 seed=20291142 \
+  2>&1 | tee "$BENCH_DIR/bench.log"
+
+if ! curl --fail --silent --show-error http://127.0.0.1:8003/metrics > "$BENCH_DIR/metrics-after.prom"; then
+  printf 'Final metrics unavailable; inspect %s/bench.log\n' "$BENCH_DIR" >&2
+fi
+python -c 'import json,sys; x=json.load(open(sys.argv[1])); assert x["completed"] == 8 and x["failed"] == 0, "Benchmark requests failed"' \
+  "$BENCH_DIR/result.json"
+)
+```
+
+直接调用官方 CLI 不自动生成仓库 `summary.json`，也不执行客户端脚本的服务身份和逐条 token 长度校验。
+上面的检查只确认预热、正式请求的成功和失败数量；正式性能汇总使用第 2.1、2.2 节的脚本命令。
+客户端退出码为 0 或进度条达到 100% 都不能单独证明请求全部成功，仍须检查 `completed`、`failed` 和错误详情。
 
 ## 3. 结果
 
