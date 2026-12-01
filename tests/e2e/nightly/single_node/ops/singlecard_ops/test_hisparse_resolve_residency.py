@@ -486,8 +486,9 @@ def test_hisparse_resolve_residency_random_request_unions(compact):
 
 @_arch22_only
 @pytest.mark.parametrize("compact", [False, True])
-def test_hisparse_resolve_residency_arch22_matches_reference(compact):
-    """Production geometry: the vector union and its emit match the torch oracle."""
+@pytest.mark.parametrize("resident_null_block", [1, 2**32 + 1])
+def test_hisparse_resolve_residency_arch22_matches_reference(compact, resident_null_block):
+    """Check the vector union and wide-sentinel fallback against the torch oracle."""
     block, topk, hot, cols = 128, 64, 10240, 480
     rows, requests_count = 2, 2
     generator = torch.Generator().manual_seed(37)
@@ -496,11 +497,12 @@ def test_hisparse_resolve_residency_arch22_matches_reference(compact):
     requests = torch.arange(requests_count, dtype=torch.int32)
     states = torch.arange(requests_count, dtype=torch.int32)
     logical = torch.randint(-1, cols * block, (rows, topk), generator=generator, dtype=torch.int32)
-    logical[:, :4] = torch.tensor([-1, -(2**31), cols * block, 0])
-    resident_null_block = 1  # Page 0 carries the null block, so only pages 1 and 2 stay resident.
-    resident = torch.full((requests_count, cols), resident_null_block, dtype=torch.int32)
+    # Reference block 1, a Hot hit, and a cold miss in each request.
+    logical[:, :6] = torch.tensor([-1, -(2**31), cols * block, 0, 3 * block, 4 * block])
+    resident = torch.full((requests_count, cols), -1, dtype=torch.int32)
     resident[:, :3] = 1 + torch.arange(3, dtype=torch.int32)
     dgi = torch.full((requests_count, hot), -1, dtype=torch.int32)
+    dgi[:, 0] = source[:, 3] * block
     lru = torch.stack([torch.randperm(hot, generator=generator) for _ in range(requests_count)]).to(torch.int16)
     expected = reference(logical, requests, states, source, resident, hot_table, dgi, lru, block, resident_null_block)
     actual, attention = run_resolver(

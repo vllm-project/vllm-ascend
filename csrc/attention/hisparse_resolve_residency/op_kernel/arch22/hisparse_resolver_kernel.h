@@ -25,6 +25,7 @@ constexpr int32_t kMiss = 0x40000000;
 constexpr int32_t kSlotMask = 0xFFFF;
 constexpr int32_t kTile = 256;
 constexpr int32_t kMaxResidentColumns = 1024;
+constexpr uint64_t kResidentNullBlockFp32Limit = 1ULL << 24;
 
 
 template <typename T>
@@ -406,23 +407,19 @@ public:
 
     // windowColumns is the UB pitch: the second page row starts after a whole
     // aligned window so both rows keep the 32-byte alignment DataCopyPad wants.
-    // The GM rows can end earlier, so the copy length is clipped to the columns
-    // that still exist; the untouched UB tail is never selected by the window
-    // mask, and reading past the row would read past the table on its last row.
-    __aicore__ inline void LoadUnionPages(int32_t windowOffset, int32_t windowColumns)
+    // validColumns is the number of entries available in each GM row.
+    __aicore__ inline void LoadUnionPages(int32_t windowOffset, int32_t windowColumns, int32_t validColumns)
     {
-        const int32_t cols = d.geometry[8];
-        const int32_t copyColumns = cols - windowOffset < windowColumns ? cols - windowOffset : windowColumns;
         GlobalTensor<int32_t> source, resident;
         source.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[3]));
         resident.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[4]));
         auto srcPages = order[kPageBase];
         auto resPages = order[kPageBase + windowColumns];
         DataCopyPad(srcPages, source[int64_t(request) * d.geometry[9] + windowOffset],
-                    DataCopyExtParams{1, uint32_t(copyColumns * 4), 0, 0, 0},
+                    DataCopyExtParams{1, uint32_t(validColumns * sizeof(int32_t)), 0, 0, 0},
                     DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
         DataCopyPad(resPages, resident[int64_t(state) * d.geometry[13] + windowOffset],
-                    DataCopyExtParams{1, uint32_t(copyColumns * 4), 0, 0, 0},
+                    DataCopyExtParams{1, uint32_t(validColumns * sizeof(int32_t)), 0, 0, 0},
                     DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
         Sync<HardEvent::MTE2_V>();
     }
@@ -484,12 +481,12 @@ public:
     }
 
     // Vectorized page translation of one tile inside one page window: token ->
-    // host/device. The window owns the columns [windowOffset, +windowColumns), so
+    // host/device. The window owns the columns [windowOffset, windowOffset + validColumns), so
     // a table wider than the scratch above the union tiles just takes another
     // pass with the same tiles. With `accumulate` the result is merged into
     // hostV/devV, which the caller initialised to -1; without it, it is the
     // whole answer and the tiles are handed back directly.
-    __aicore__ inline void TranslateTileWindow(int32_t n, int32_t windowOffset, int32_t windowColumns,
+    __aicore__ inline void TranslateTileWindow(int32_t n, int32_t windowOffset, int32_t validColumns,
                                                bool accumulate, LocalTensor<int32_t> srcPages,
                                                LocalTensor<int32_t> resPages,
                                                LocalTensor<int32_t> &hostV, LocalTensor<int32_t> &devV)
@@ -519,7 +516,7 @@ public:
             PipeBarrier<PIPE_V>();
             CompareScalar(vWin, floats, float(windowOffset), CMPMODE::GE, n);
             PipeBarrier<PIPE_V>();
-            CompareScalar(vMask, floats, float(windowOffset + windowColumns), CMPMODE::LT, n);
+            CompareScalar(vMask, floats, float(windowOffset + validColumns), CMPMODE::LT, n);
             PipeBarrier<PIPE_V>();
             And(vWin.ReinterpretCast<uint16_t>(), vWin.ReinterpretCast<uint16_t>(),
                 vMask.ReinterpretCast<uint16_t>(), n / 16);
@@ -529,7 +526,7 @@ public:
             // already rejected them, and column stays absolute for the next pass.
             Duplicate(safe, windowOffset, n);
             PipeBarrier<PIPE_V>();
-            Duplicate(upper, windowColumns - 1, n);
+            Duplicate(upper, validColumns - 1, n);
             PipeBarrier<PIPE_V>();
             Sub(colByte, column, safe, n);
             PipeBarrier<PIPE_V>();
@@ -623,13 +620,16 @@ public:
             PipeBarrier<PIPE_V>();
         }
         for (int32_t window = 0; window < windows; ++window) {
+            const int32_t windowOffset = window * windowColumns;
+            const int32_t remaining = int32_t(d.geometry[8]) - windowOffset;
+            const int32_t validColumns = remaining < windowColumns ? remaining : windowColumns;
             if (!pagesLoaded) {
                 // The previous window's gathers read these rows, so the reload
                 // has to wait for the vector pipe.
                 Sync<HardEvent::V_MTE2>();
-                LoadUnionPages(window * windowColumns, windowColumns);
+                LoadUnionPages(windowOffset, windowColumns, validColumns);
             }
-            TranslateTileWindow(n, window * windowColumns, windowColumns, windows > 1,
+            TranslateTileWindow(n, windowOffset, validColumns, windows > 1,
                                 order[kPageBase], order[kPageBase + windowColumns], host, device);
         }
         if (handoff) {
@@ -951,7 +951,9 @@ public:
             topk >= 64 && topk % 64 == 0 &&
             request >= 0 && request < d.geometry[7] &&
             state >= 0 && state < d.geometry[11] && d.geometry[3] <= (1 << 24) &&
-            d.geometry[8] <= int64_t(INT32_MAX) / 128;
+            d.geometry[8] <= int64_t(INT32_MAX) / 128 &&
+            // At 2^24 an adjacent int32 block ID can round to the sentinel.
+            d.geometry[15] < kResidentNullBlockFp32Limit;
         // The union pass already computes host and device per reference, so it
         // hands them to GM: staging keeps its meaning in pointers[8], the device
         // id goes to pointers[9] (Attention, overwritten by the emit) and the
@@ -966,7 +968,7 @@ public:
             d.geometry[23] == 0 && d.geometry[16] == 128 &&
             d.geometry[18] >= topk && d.geometry[19] <= int64_t(INT32_MAX) &&
             hot >= 2 * kTile;
-        if (vecUnion && windows == 1) LoadUnionPages(0, windowColumns);
+        if (vecUnion && windows == 1) LoadUnionPages(0, windowColumns, int32_t(d.geometry[8]));
         int32_t position = 0;
         for (int32_t row = first; row < end; ++row) {
             for (int32_t base = 0; base < topk; base += kTile) {
@@ -1044,7 +1046,9 @@ public:
         // 48 * kTile would have the scan overwrite the permutation.
         const bool vecScan = hot >= 27 * kTile && (hot + 1) / 2 <= 24 * kTile;
         const int32_t scanned = vecScan ? hashSize / kTile * kTile : 0;
-        if (vecScan) {
+        if (scanned > 0) {
+            // Lookup and the LRU walk write the hash entries on the scalar pipe.
+            Sync<HardEvent::S_V>();
             auto scanFloats = order[24 * kTile].ReinterpretCast<float>();
             auto scanKeys = order[25 * kTile];
             auto scanMask = order[26 * kTile].ReinterpretCast<uint8_t>();
