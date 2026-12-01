@@ -62,14 +62,7 @@ def test_target_hc_buffer_allocation(method, last_pp_rank):
         assert buffer.numel() * buffer.element_size() == 1024
 
 
-@pytest.mark.parametrize("tp_size", [1, 2, 4, 8])
-@pytest.mark.parametrize("num_tokens", [0, 1, 3, 8, 17, 128])
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-@pytest.mark.parametrize("use_sp", [False, True])
-@pytest.mark.parametrize("has_mtp_buffer", [False, True])
-def test_target_final_norm_before_gather(tp_size, num_tokens, dtype, use_sp, has_mtp_buffer):
-    # Execute the production forward epilogue, including HC-buffer writes and
-    # auxiliary returns, without importing unrelated NPU operators.
+def _load_target_final_norm_namespace(tp_size):
     root = Path(__file__).resolve().parents[3]
     source = root / "vllm_ascend/models/deepseek_v41/model.py"
     module = ast.parse(source.read_text(encoding="utf-8"))
@@ -117,7 +110,16 @@ def test_target_final_norm_before_gather(tp_size, num_tokens, dtype, use_sp, has
     namespace = {"torch": torch, "F": F, "get_tensor_model_parallel_world_size": lambda: tp_size}
     code = ast.fix_missing_locations(ast.Module(body=[collapse, shard, epilogue], type_ignores=[]))
     exec(compile(code, str(source), "exec"), namespace)
+    return namespace
 
+
+@pytest.mark.parametrize("tp_size", [1, 2, 4, 8])
+@pytest.mark.parametrize("num_tokens", [0, 1, 3, 8, 17, 128])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("use_sp", [False, True])
+@pytest.mark.parametrize("has_mtp_buffer", [False, True])
+def test_target_final_norm_before_gather(tp_size, num_tokens, dtype, use_sp, has_mtp_buffer):
+    namespace = _load_target_final_norm_namespace(tp_size)
     hidden_size, hc_mult = 16, 4
     generator = torch.Generator().manual_seed(42)
     hidden = torch.randn(num_tokens, hc_mult, hidden_size, generator=generator).to(dtype)
@@ -135,8 +137,6 @@ def test_target_final_norm_before_gather(tp_size, num_tokens, dtype, use_sp, has
     padded_rows = local_rows * tp_size
     gathered_hidden = F.pad(hidden, (0, 0, 0, 0, 0, padded_rows - num_tokens))
     gathered_mix = F.pad(mix, (0, 0, 0, padded_rows - num_tokens))
-    # Poison padding to verify row-local normalization cannot contaminate
-    # valid tokens, even when a rank owns no valid rows.
     gathered_hidden[num_tokens:] = float("nan")
     gathered_mix[num_tokens:] = float("nan")
     gathered_output = norm(namespace["hc_collapse"](gathered_hidden, gathered_mix))
