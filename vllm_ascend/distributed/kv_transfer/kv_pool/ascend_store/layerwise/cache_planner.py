@@ -98,6 +98,8 @@ class LayerwiseCachePlanner:
         self.config = config
         self.extra_config = extra_config
         self.spec_reuse_rules = spec_reuse_rules
+        resolve_layout = getattr(vllm_config.cache_config, "get_resolved_kv_cache_layout", None)
+        self.cache_layout = resolve_layout() if resolve_layout is not None else None
         self.spec_by_entry = get_layerwise_kv_cache_specs(config)
         self.group_id_by_entry = {
             entry_name: group_id
@@ -147,10 +149,26 @@ class LayerwiseCachePlanner:
                 entry_name: view_end - view_start
                 for entry_name, (_, view_start, view_end) in native_cache_views.items()
             }
+            compact_block_layers = (
+                self.cache_layout is not None
+                and self.cache_layout.is_block_outermost
+                and self.cache_layout.is_block_compact
+            )
             # Block stride in bytes -> resident slots, each a list of cache entry names.
             resident_slots_by_stride: dict[int, list[list[str]]] = defaultdict(list)
             for entry_name, (tensor_index, _, _) in native_cache_views.items():
-                block_stride = native_cache_tensors[tensor_index].block_stride
+                tensor = native_cache_tensors[tensor_index]
+                block_stride = tensor.block_stride
+                if (
+                    compact_block_layers
+                    and 0 < tensor.layer_stride <= block_stride
+                    and tensor.layer_stride >= self.spec_by_entry[entry_name].page_size_bytes
+                ):
+                    # Native BL pages interleave all layer/page-size buckets.
+                    # Reuse allocates a new backing, so each rotating layer
+                    # needs only its own compact pages. Keep any page padding.
+                    block_stride = tensor.layer_stride
+                    cache_view_sizes[entry_name] = num_blocks * block_stride
                 if entry_name in reusable_entry_names:
                     reusable_entries_by_stride[block_stride].append(entry_name)
                     continue

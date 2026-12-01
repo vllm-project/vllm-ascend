@@ -32,9 +32,14 @@ from vllm.v1.kv_cache_interface import (
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec, is_circular_kv_cache_spec
+from vllm_ascend.core.kv_cache_interface import (
+    AscendMLAAttentionSpec,
+    AscendSFAIndexerCacheSpec,
+    is_circular_kv_cache_spec,
+)
 from vllm_ascend.core.kv_cache_placement import map_kvpp_layers_to_owners
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
@@ -103,6 +108,33 @@ def _is_component_major_mla_binding(spec: KVCacheSpec, caches: tuple[torch.Tenso
 
     nope_block_elems = nope.shape[1] * nope.shape[2] * nope.shape[3]
     return rope.storage_offset() - nope.storage_offset() == nope_block_elems
+
+
+def _get_row_packed_mla_view(spec: KVCacheSpec, caches: tuple[torch.Tensor, ...]) -> torch.Tensor | None:
+    """Recover one [NoPE | RoPE] row view without copying or including other layers."""
+    if not isinstance(spec, AscendMLAAttentionSpec) or len(caches) != 2:
+        return None
+    nope, rope = caches
+    if (
+        nope.ndim != 4
+        or rope.ndim != 4
+        or nope.shape[:3] != rope.shape[:3]
+        or nope.shape[2] != 1
+        or nope.dtype != rope.dtype
+        or tensor_storage_key(nope) != tensor_storage_key(rope)
+        or nope.stride() != rope.stride()
+        or nope.stride(-1) != 1
+    ):
+        return None
+    width = nope.shape[-1] + rope.shape[-1]
+    if (
+        width != spec.head_size
+        or nope.stride(1) != width
+        or nope.stride(2) != width
+        or rope.storage_offset() - nope.storage_offset() != nope.shape[-1]
+    ):
+        return None
+    return torch.as_strided(nope, (*nope.shape[:3], width), nope.stride(), nope.storage_offset())
 
 
 class MooncakeTransferAddressMixin:
@@ -630,9 +662,26 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                 spec_index = self.layer_name_to_spec_index[layer_name]
                 spec = self.kv_cache_specs[spec_index]
                 caches = as_kv_cache_tensors(cache_or_caches)
+                if isinstance(spec, AscendMLAAttentionSpec) and len(caches) == 2:
+                    if self.vllm_config.cache_config.get_resolved_kv_cache_layout() in (
+                        KVCacheLayout.BLHNC,
+                        KVCacheLayout.BLNHC,
+                    ):
+                        packed_main = _get_row_packed_mla_view(spec, caches)
+                        if packed_main is not None:
+                            # One transfer segment per layer page. Its byte length
+                            # excludes the other layers in the physical BL stride.
+                            caches = (packed_main,)
+                # BLHNC/BLNHC indexer peers may have dense P pages and padded
+                # HiSparse D pages. Keep their K/scale transfer components
+                # separate; other layouts retain the existing merge policy.
+                keep_indexer_components = isinstance(spec, AscendSFAIndexerCacheSpec) and (
+                    self.vllm_config.cache_config.get_resolved_kv_cache_layout()
+                    in (KVCacheLayout.BLHNC, KVCacheLayout.BLNHC)
+                )
                 shared_page_metadata = (
                     self._get_shared_page_metadata(caches)
-                    if isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec))
+                    if isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec)) and not keep_indexer_components
                     else None
                 )
                 if shared_page_metadata is not None and _is_component_major_mla_binding(spec, caches):

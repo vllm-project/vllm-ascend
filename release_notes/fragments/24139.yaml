@@ -1,0 +1,8 @@
+pr: 24139
+entries:
+  - category: bugfix
+    text: >-
+      Fixed ordinary SFA main KV and Indexer caches not consistently honoring
+      VLLM_KV_CACHE_LAYOUT=BLHNC or BLNHC. Non-C8 main KV now packs NoPE and RoPE
+      per token to match HiSparse page payloads; layer-major layouts retain
+      their existing representation.

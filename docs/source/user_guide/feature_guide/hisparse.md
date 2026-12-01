@@ -153,6 +153,33 @@ Check the server's `/metrics` endpoint for
 `vllm:ascend_store_load_get_keys_total` to track keys read by AscendStore.
 A request served from the local prefix cache may leave both counters unchanged.
 
+## Indexer page layout
+
+Normal SFA device caches use Core's physical placements for both the main MLA
+cache and Indexer with `VLLM_KV_CACHE_LAYOUT=BLHNC` or `BLNHC`. One backing
+preserves the configured layer offsets, block strides, and cache-group aliases;
+the worker does not allocate a separate dense cache for every layer. Inside a
+physical block, each layer's Indexer region holds its K page followed by its
+scale page, then the next layer's region. Unquantized main KV stores each token
+as `[NoPE | RoPE]`, matching HiSparse's row payload. Its two attention views share
+that storage; Mooncake publishes one contiguous payload per layer page, with
+the physical cross-layer block stride. Quantized main KV retains its native
+payload format. Layerwise buffer reuse keeps the same row packing and its
+dedicated pool planner. HiSparse also retains its dedicated pool planner;
+HiSparse's full Host Source remains layer-major (`LBNHC`).
+
+With `VLLM_KV_CACHE_LAYOUT=BLHNC` or `BLNHC`, the non-HiSparse SFA
+Indexer stores a page's K values followed by that page's quantization scales,
+matching the HiSparse page format. K and scale are separate tensor views with
+their own byte strides; they need not be contiguous across pages. Layer-major
+layouts retain the existing whole-layer K and scale regions. Non-quantized
+Indexer pages contain K only.
+
+HiSparse retains its original shared Indexer/Resident/Hot pool and global block
+IDs. This page format does not reserve a second Indexer pool. P/D transfer must
+use each component's base address, page length, and local/remote page strides;
+it does not require an intermediate layout conversion.
+
 ## Configuration Parameters
 
 | Parameter | Description |
