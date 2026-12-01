@@ -14,7 +14,7 @@ Install Git and the GitHub CLI (gh). For GitHub lookups, run 'gh auth login'
 or set GH_TOKEN or GITHUB_TOKEN.
 
 Commit history comes from the official vllm-project/vllm-ascend
-main and releases/* branches via a separate Git cache.
+main, releases/* and v*-dev branches via a separate Git cache.
 
 You can run the script on any local branch with uncommitted changes.
 """
@@ -92,13 +92,20 @@ def fetch_heads():
         "origin",
         "+refs/heads/main:refs/heads/main",
         "+refs/heads/releases/*:refs/heads/releases/*",
+        "+refs/heads/v*-dev:refs/heads/v*-dev",
     )
-    refs = git("for-each-ref", "--format=%(refname:lstrip=2) %(objectname)", "refs/heads/main", "refs/heads/releases/")
+    refs = git(
+        "for-each-ref",
+        "--format=%(refname:lstrip=2) %(objectname)",
+        "refs/heads/main",
+        "refs/heads/releases/",
+        "refs/heads/v*-dev",
+    )
     return dict(line.split() for line in refs.splitlines())
 
 
 def scan_range(heads, previous):
-    # A new release branch shares history already covered by the saved branch tips.
+    # Exclude commits already covered by any saved branch tip.
     args = ["--not", *previous.values()] if previous else []
     lines = git("log", "--format=%H %cI", *heads.values(), *args)
     return {sha: datetime.fromisoformat(when) for sha, when in (line.split() for line in lines.splitlines())}
@@ -146,7 +153,7 @@ def merged_pr_author(sha):
         for pr in page
         if pr["merged_at"]
         and pr["merge_commit_sha"] == sha
-        and (pr["base"]["ref"] == "main" or pr["base"]["ref"].startswith("releases/"))
+        and re.fullmatch(r"main|releases/.+|v[^/]*-dev", pr["base"]["ref"])
     ]
     if len(matches) == 1:
         return matches[0]["user"]
