@@ -264,7 +264,7 @@ for the identity and failure contracts.
 
 The PR CI workflow ([pr_test.yaml](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/pr_test.yaml)) does not run the full suite on every PR. It selects tests with a coverage/AST based precision-testing pipeline and routes them to NPU runners. Tests run when the PR has the `ready-precise` label (recommended subset) or the `main2main` label (full suite executed against both the verified vLLM main commit and the matched vLLM release tag). PRs targeting a release branch (`releases/v*`) are tested against the matched vLLM release tag only.
 
-`ready-precise` also runs the GLM-5.3 Flash P/D functional test on the A5 four-card runner, independently of coverage recommendations; it does not require `ready-a5`. For source changes, adding `ready-a5` expands this A5 selection to the full `curated_tests.a5` suite, including the P/D test once. Selected A5 tests must pass the CI gate, and wait for pre-commit and any selected CPU unit tests to succeed.
+For source or CI pipeline changes, `ready-precise` also runs the GLM-5.3 Flash P/D functional test on the A5 four-card runner, independently of coverage recommendations; it does not require `ready-a5`. Documentation-only changes do not allocate an A5 runner. The decision uses the changed paths, not a `misc` label. For source changes, adding `ready-a5` expands this A5 selection to the full `curated_tests.a5` suite, including the P/D test once. Selected A5 tests must pass the CI gate, and wait for pre-commit and any selected CPU unit tests to succeed.
 
 How tests are selected:
 
