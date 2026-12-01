@@ -27,13 +27,14 @@ from typing import Any
 
 import torch
 from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.device_allocator import DEFERRABLE_TAGS
 from vllm.device_allocator.sleep_mode_backend import SleepModeBackend
 from vllm.distributed.parallel_state import _groups, get_world_group, init_model_parallel_group
 from vllm.logger import logger
 from vllm.utils.mem_constants import GiB_bytes
 
 from vllm_ascend.compilation import acl_graph
-from vllm_ascend.device_allocator.camem import CaMemAllocator
+from vllm_ascend.device_allocator.camem import ACL_GRAPH_TAG, CaMemAllocator, check_native_free_error
 from vllm_ascend.device_allocator.graph_reuse import SleepGraphReuse, release_aclgraph_pool
 from vllm_ascend.device_allocator.sleep_mode_backend import CaMemBackend
 from vllm_ascend.utils import SLEEP_LIFECYCLE_ANCHOR_GROUP_NAME
@@ -69,10 +70,10 @@ def serialized_model_execution(method):
             # after an existing pool's void deleter reported a terminal error.
             allocator = CaMemAllocator.instance
             if allocator is not None:
-                allocator._check_memory_state()
+                check_native_free_error()
             result = method(worker, *args, **kwargs)
             if allocator is not None:
-                allocator._check_memory_state()
+                check_native_free_error()
             return result
         with manager.transition_lock:
             if manager.graph_reuse.state != "READY":
@@ -81,10 +82,9 @@ def serialized_model_execution(method):
                 # A native void free callback reports terminal failures via a
                 # sticky query instead of unwinding through tensor destruction.
                 # No rank collective is added to the per-step hot path.
-                allocator = CaMemAllocator.get_instance()
-                allocator._check_memory_state()
+                check_native_free_error()
                 result = method(worker, *args, **kwargs)
-                allocator._check_memory_state()
+                check_native_free_error()
                 return result
             except Exception:
                 manager.graph_reuse.state = "ERROR"
@@ -148,7 +148,7 @@ class SleepWakeupManager:
             groups = tuple(self.hccl.iter_alive_group_coordinators())
             if not self.graph_reuse.prepare_sleep(level, groups):
                 self._discard_sleep_graphs()
-            if cleanup_communicators and not backend.preserves_communicators(self.graph_reuse):
+            if cleanup_communicators and not (self.graph_reuse.reusing or backend.preserves_communicators()):
                 self.hccl.sleep()
                 self._communicators_need_wake = True
             return
@@ -170,21 +170,35 @@ class SleepWakeupManager:
         assert reuse is not None
         if not isinstance(backend, CaMemBackend):
             raise RuntimeError("ACL graph offload requires the CaMem sleep backend")
-        restore_error = None
-        try:
-            backend.resume(tags, graph_reuse=reuse)
-            if tags is None or "kv_cache" in tags:
-                reregister_buffer()
-        except Exception as error:
-            restore_error = error
-            logger.exception("Sleep allocation restore failed on this rank")
-        if not reuse.unanimous(restore_error is None):
-            raise RuntimeError(
-                "Sleep allocation restore failed on at least one rank; restart all workers"
-            ) from restore_error
-        self.wakeup(tags)
-        if not reuse.pending_tags:
-            backend.finish_graph_recovery()
+        final = reuse.complete_after(tags)
+        with backend.staged_resume(final=final):
+            restore_error = None
+            try:
+                if reuse.reusing:
+                    # Restore ordinary memory first. An untagged wake requests
+                    # all deferrable pools; runtime pools restore implicitly.
+                    ordinary = DEFERRABLE_TAGS if tags is None else tags
+                    backend.resume([tag for tag in ordinary if tag != ACL_GRAPH_TAG])
+                    if final:
+                        try:
+                            backend.resume([ACL_GRAPH_TAG])
+                        except RuntimeError:
+                            check_native_free_error()
+                            reuse.reason = "graph_pool_restore_failed"
+                            reuse.signature = None
+                else:
+                    backend.resume(tags)
+                if tags is None or "kv_cache" in tags:
+                    reregister_buffer()
+            except Exception as error:
+                restore_error = error
+                logger.exception("Sleep allocation restore failed on this rank")
+            if not reuse.unanimous(restore_error is None):
+                raise RuntimeError(
+                    "Sleep allocation restore failed on at least one rank; restart all workers"
+                ) from restore_error
+            self.wakeup(tags)
+            check_native_free_error()
 
     def wakeup(self, tags: list[str] | None = None) -> None:
         reuse = self.graph_reuse

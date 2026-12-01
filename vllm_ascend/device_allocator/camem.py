@@ -51,6 +51,12 @@ except ImportError as e:
     lib_name = None
 
 
+def check_native_free_error() -> None:
+    """Surface ACL errors which a void allocator callback cannot propagate."""
+    if python_check_free_error is not None:
+        python_check_free_error()
+
+
 def create_and_map(allocation_handle: HandleType) -> None:
     python_create_and_map(*allocation_handle)
 
@@ -75,12 +81,8 @@ def discardable_allocations(tensors: Collection[int]) -> set[int]:
 def get_pluggable_allocator(
     python_malloc_fn: Callable[[HandleType], None],
     python_free_func: Callable[[int], HandleType],
-    python_free_complete_func: Callable[[int], None] | None = None,
 ) -> torch.npu.memory.NPUPluggableAllocator:
-    if python_free_complete_func is None:
-        init_module(python_malloc_fn, python_free_func)
-    else:
-        init_module(python_malloc_fn, python_free_func, python_free_complete_func)
+    init_module(python_malloc_fn, python_free_func)
     new_alloc = torch.npu.memory.NPUPluggableAllocator(lib_name, "my_malloc", "my_free")
     return new_alloc
 
@@ -89,9 +91,8 @@ def get_pluggable_allocator(
 def use_memory_pool_with_allocator(
     python_malloc_fn: Callable[[HandleType], None],
     python_free_func: Callable[[int], HandleType],
-    python_free_complete_func: Callable[[int], None] | None = None,
 ):
-    new_alloc = get_pluggable_allocator(python_malloc_fn, python_free_func, python_free_complete_func)
+    new_alloc = get_pluggable_allocator(python_malloc_fn, python_free_func)
     mem_pool = torch.npu.memory.MemPool(new_alloc._allocator)
     with torch.npu.memory.use_mem_pool(mem_pool):
         yield mem_pool, new_alloc
@@ -158,44 +159,6 @@ class CaMemAllocator(CuMemAllocator):
         )
         super().__init__()
         self.current_tag: str = CaMemAllocator.default_tag
-        self._unmap_failed = False
-        self._pending_free: dict[int, AllocationData] = {}
-        # The extension borrows callback references; keep this bound method
-        # alive as long as the inherited malloc/free callback attributes.
-        self.python_free_complete_callback = self._python_free_complete_callback
-
-    def _check_memory_state(self) -> None:
-        if python_check_free_error is not None:
-            python_check_free_error()
-        if self._unmap_failed:
-            raise RuntimeError("CaMem mapping state is unknown after an unmap failure; restart the worker")
-
-    def _unmap_or_fail(self, handle: HandleType) -> None:
-        try:
-            unmap_and_release(handle)
-        except Exception:
-            # The driver can fail between unmapping and releasing physical
-            # memory. Do not let a later sleep copy from an unmapped address.
-            self._unmap_failed = True
-            raise
-
-    def shutdown(self) -> None:
-        """Release physical handles before Python/device finalization.
-
-        Graphs or configuration caches can retain tensors after runner
-        teardown. Their virtual allocations stay valid for late free
-        callbacks, but no physical memory may remain pinned by those owners.
-        The caller must stop inference and drain device work first.
-        """
-        self._check_memory_state()
-        torch.npu.synchronize()
-        for data in list(self.pointer_to_data.values()):
-            if not data.is_asleep:
-                self._unmap_or_fail(data.handle)
-                data.is_asleep = True
-            data.cpu_backup_tensor = None
-        self.release_pools()
-        logger.info("CaMem shutdown: mapped bytes=0; remaining virtual allocations=%d", len(self.pointer_to_data))
 
     @staticmethod
     def _create_cpu_backup(size_in_bytes: int) -> torch.Tensor:
@@ -211,32 +174,13 @@ class CaMemAllocator(CuMemAllocator):
         """Internal method to look up the allocation data
         when memory is freed in the memory pool.
         """
-        # Keep ownership until native cleanup succeeds, but remove a retiring
-        # allocation from the active offload/resource inventory before unmap.
-        # The separate pending record survives a void deleter failure until
-        # worker restart; it must never be restored or read as live storage.
         data = self.pointer_to_data[ptr]
-        # Drain pending kernels before the C extension's aclrtUnmapMem.
-        # The pluggable allocator path doesn't defer reclaim like the
-        # regular caching allocator, so without this, in-flight work
-        # (e.g. quant helpers' transient tensors during weight loading)
-        # races the unmap and surfaces as ACL error.
+        # Drain in-flight NPU kernels before handing ownership to the driver.
         if not data.is_asleep:
             torch.npu.synchronize(data.handle[0])
-        self._pending_free[ptr] = self.pointer_to_data.pop(ptr)
-        logger.debug(
-            "Freeing %s bytes for %s with address %s from camem allocator",
-            data.handle[1],
-            data.tag,
-            ptr,
-        )
+        self.pointer_to_data.pop(ptr)
+        data.cpu_backup_tensor = None
         return data.handle
-
-    def _python_free_complete_callback(self, ptr: int) -> None:
-        data = self._pending_free.pop(ptr)
-        if data.cpu_backup_tensor is not None:
-            self._release_cpu_backup(data.cpu_backup_tensor)
-            data.cpu_backup_tensor = None
 
     def sleep(
         self,
@@ -250,7 +194,7 @@ class CaMemAllocator(CuMemAllocator):
         :param offload_tags: The tags of the memory allocation that will be
             offloaded. The rest of the memory allocation will be discarded.
         """
-        self._check_memory_state()
+        check_native_free_error()
         if offload_tags is None:
             # by default, allocated tensors are offloaded
             # when the allocator sleeps
@@ -317,12 +261,12 @@ class CaMemAllocator(CuMemAllocator):
         elif data.cpu_backup_tensor is not None:
             self._release_cpu_backup(data.cpu_backup_tensor)
             data.cpu_backup_tensor = None
-        self._unmap_or_fail(data.handle)
+        unmap_and_release(data.handle)
         data.is_asleep = True
 
     def discard(self, tags: tuple[str, ...] | str) -> None:
         """Discard mapped allocations with the given tags without CPU backup."""
-        self._check_memory_state()
+        check_native_free_error()
         if isinstance(tags, str):
             tags = (tags,)
 
@@ -351,19 +295,19 @@ class CaMemAllocator(CuMemAllocator):
                 "already-asleep allocations; the existing policy was kept."
             )
 
-    def wake_up(self, tags: list[str] | None = None, *, defer_cudagraph: bool = False) -> None:
+    def wake_up(self, tags: list[str] | None = None) -> None:
         """
         Wake up the allocator from sleep mode.
         All data that is previously offloaded will be loaded back to GPU
         memory, and the rest of the data will have empty memory."""
-        self._check_memory_state()
+        check_native_free_error()
         gc.collect()
         torch.npu.empty_cache()
 
         for ptr, data in self.pointer_to_data.items():
-            if not data.is_asleep or (defer_cudagraph and data.tag == ACL_GRAPH_TAG):
+            if not data.is_asleep:
                 continue
-            if tags is None or data.tag in tags or data.tag not in DEFERRABLE_TAGS:
+            if tags is None or data.tag in tags or (data.tag != ACL_GRAPH_TAG and data.tag not in DEFERRABLE_TAGS):
                 handle = data.handle
                 create_and_map(handle)
                 if data.cpu_backup_tensor is not None:
@@ -371,14 +315,12 @@ class CaMemAllocator(CuMemAllocator):
                     result = memcpy(ptr, size, data.cpu_backup_tensor.data_ptr(), size, 1)
                     if result != 0:
                         # An unmapped allocation can be retried using its host backup.
-                        self._unmap_or_fail(handle)
+                        unmap_and_release(handle)
                         raise RuntimeError(f"CaMem host-to-device restore failed: ACL error {result}")
                 data.is_asleep = False
 
     def _get_pluggable_allocator(self) -> torch.npu.memory.NPUPluggableAllocator:
-        return get_pluggable_allocator(
-            self.python_malloc_callback, self.python_free_callback, self.python_free_complete_callback
-        )
+        return get_pluggable_allocator(self.python_malloc_callback, self.python_free_callback)
 
     @contextmanager
     def cudagraph_pool(self) -> Iterator[tuple[int, int]]:
@@ -409,9 +351,7 @@ class CaMemAllocator(CuMemAllocator):
         old_tag = self.current_tag
         self.current_tag = tag
         try:
-            with use_memory_pool_with_allocator(
-                self.python_malloc_callback, self.python_free_callback, self.python_free_complete_callback
-            ) as data:
+            with use_memory_pool_with_allocator(self.python_malloc_callback, self.python_free_callback) as data:
                 # start to hit another PyTorch bug in PyTorch 2.6,
                 # possibly because of gc-related issue w.r.t. the allocator and
                 # the memory pool.

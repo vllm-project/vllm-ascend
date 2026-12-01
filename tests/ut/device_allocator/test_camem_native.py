@@ -127,12 +127,8 @@ def lookup(ptr):
         raise RuntimeError("injected synchronize failure")
     if case == "malformed":
         return (0,)
-    return allocations[ptr]
-def complete(ptr):
-    if case == "completion":
-        raise RuntimeError("injected completion failure")
-    allocations.pop(ptr)
-module.init_module(remember, lookup, complete)
+    return allocations.pop(ptr)
+module.init_module(remember, lookup)
 if case.startswith("null-"):
     method = getattr(module, "python_" + case.removeprefix("null-"))
     try:
@@ -190,6 +186,12 @@ elif case.startswith(("restore-", "release-")):
             assert "aclrtUnmapMem" in str(error) or "aclrtFreePhysical" in str(error)
         else:
             raise AssertionError("release fault was not observed")
+        try:
+            module.python_check_free_error()
+        except RuntimeError as error:
+            assert "restart the worker" in str(error)
+        else:
+            raise AssertionError("partial native release allowed inference")
         assert lib.fake_balance(1) == 1
         assert lib.fake_balance(2) == (1 if operation == 3 else 0)
         module.python_unmap_and_release(*handle)
@@ -203,12 +205,10 @@ else:
     if operation:
         lib.fake_fail(operation)
     lib.my_free(ptr, 100, 0, None)  # must return, never unwind/abort the process
-    assert allocations[ptr] == handle  # lookup never retired the ownership
+    assert (ptr in allocations) == (case in ("callback", "malformed"))
     expected = {3: [1, 1, 1], 4: [1, 0, 1], 5: [0, 0, 1]}.get(operation)
     if case in ("callback", "malformed"):
         expected = [1, 1, 1]
-    if case == "completion":
-        expected = [0, 0, 0]
     assert [lib.fake_balance(i) for i in (1, 2, 3)] == expected
     for check in (module.python_check_free_error, lambda: module.python_create_and_map(*handle)):
         try:
@@ -217,7 +217,7 @@ else:
             assert "restart the worker" in str(error)
         else:
             raise AssertionError("poisoned allocator allowed continued use")
-    module.init_module(remember, lookup, complete)
+    module.init_module(remember, lookup)
     try:
         module.python_check_free_error()
     except RuntimeError:
@@ -230,7 +230,7 @@ print("native isolated case passed: " + case, flush=True)
 
 @pytest.mark.parametrize(
     "case",
-    ["null-create_and_map", "null-unmap_and_release", "legacy", "3", "4", "5", "callback", "malformed", "completion"],
+    ["null-create_and_map", "null-unmap_and_release", "legacy", "3", "4", "5", "callback", "malformed"],
 )
 def test_native_callback_faults_do_not_abort_or_resume(native_extension, case):
     _run_native_child(native_extension, case)
