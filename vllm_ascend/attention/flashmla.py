@@ -77,9 +77,10 @@ def prepare_flashmla_batch_req_state(
     """Order effective decodes first for FlashMLA and standalone DCP builders.
 
     Reorder the release request-state fields together so positions, KV slots
-    and sampling indices inherit the same order. Cached one-token prompt tails
-    use the runner's decode classification. Fresh one-token prompts use
-    prefill. Apply the order before preparing inputs and dispatching graphs.
+    and sampling indices inherit the same order. One-token prompt work uses
+    the runner's explicit decode classification, including fresh one-token
+    prompts with CP. Apply the order before preparing inputs and dispatching
+    graphs.
     """
     effective_is_prefilling = apply_prefill_as_decode_mask(
         batch_state.is_prefilling_np, getattr(batch_state, "prefill_runs_as_decode_np", None)
@@ -113,8 +114,8 @@ def split_flashmla_requests(common) -> tuple[int, int, int, int]:
     """Split real generation stages after the runner's stable phase ordering.
 
     Read only CPU scheduler metadata. Query length alone must never opt a
-    fresh prompt into FlashMLA; PCP supplies an explicit override for cached
-    one-token prompt tails.
+    fresh prompt into FlashMLA; the runner supplies an explicit override for
+    eligible one-token prompt work before building attention metadata.
     """
     flags = common.is_prefilling
     offsets = common.query_start_loc_cpu[: common.num_reqs + 1]

@@ -40,7 +40,7 @@ from vllm_ascend.attention.utils import apply_prefill_as_decode_mask, has_reques
 from vllm_ascend.ops.rotary_embedding import update_cos_sin
 from vllm_ascend.utils import get_max_replicated_pcp_prefill
 from vllm_ascend.worker.v2.attn_utils import build_attn_state
-from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
+from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers, prepare_cp_batch_req_state
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
@@ -239,31 +239,15 @@ class AscendPCPManager(PCPManager):
     # classification, dispatch sizing, and PCP partitioning overrides
     # once all supported vLLM versions provide equivalent behavior.
     def prepare_pcp_batch_req_state(self, batch_state):
-        """Classify one new prompt token over cached context as decode work.
+        """Use the global execution phase for PCP ownership and dispatch.
 
-        Request lifecycle state remains in ``is_prefilling_np``. The separate
-        mask controls graph dispatch and PCP partitioning for every attention
-        backend, without making a fresh one-token prompt use decode. With DCP,
-        the resulting decode queries are replicated across PCP ranks.
+        Fresh one-token prompts and cached one-token extensions keep their
+        prefill lifecycle. With DCP, their queries are replicated across PCP
+        ranks, including any speculative lookahead slots.
         """
-        if batch_state is None or not batch_state.has_prefill:
-            return batch_state
         if self.dcp_world_size == 1 and not self.is_decode_sharded:
             return batch_state
-
-        num_new_tokens = batch_state.num_scheduled_tokens
-        num_draft_tokens = getattr(batch_state, "num_draft_tokens_np", None)
-        if num_draft_tokens is not None:
-            num_new_tokens = num_new_tokens - num_draft_tokens
-        one_token_ext = (num_new_tokens == 1) & (batch_state.num_computed_prefill_tokens_np > 0)
-        prefill_runs_as_decode = batch_state.is_prefilling_np & one_token_ext
-        if not prefill_runs_as_decode.any():
-            return batch_state
-        decode_graph_eligible = bool((prefill_runs_as_decode | ~batch_state.is_prefilling_np).all())
-        return batch_state._replace(
-            prefill_runs_as_decode_np=prefill_runs_as_decode,
-            decode_graph_eligible=decode_graph_eligible,
-        )
+        return prepare_cp_batch_req_state(batch_state)
 
     # Keep the old name for out-of-tree callers while the behavior is shared
     # by every PCP attention backend.

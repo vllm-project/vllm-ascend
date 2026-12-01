@@ -87,7 +87,7 @@ PCP rank 2:         [2]      [5]
 PCP rank 3:            [3][4]
 ```
 
-Each fragment keeps its original positions and computed-prefix length, so tail queries can attend to earlier chunks. Local buffers are padded for collectives. A cached one-token prompt extension can use decode attention while retaining its prefill lifecycle state. Speculative draft tokens are excluded from the one-token check. With PCP-only decode request sharding, one PCP rank owns the query. With PCP+DCP, every participating rank receives the query and attends to its DCP KV shard. Fresh prompts and extensions with multiple new prompt tokens still use prefill attention. PCP+DCP replicates those prefill queries when splitting would leave an empty chunk.
+Each fragment keeps its original positions and computed-prefix length, so tail queries can attend to earlier chunks. Local buffers are padded for collectives. A cached one-token prompt extension or a fresh prompt whose full length is one token can use decode attention while retaining its prefill lifecycle state. Speculative draft tokens are excluded from the one-token check. With PCP-only decode request sharding, one PCP rank owns the query. With PCP+DCP, every participating rank receives the query and attends to its DCP KV shard. Longer fresh prompts, including a first chunk containing only one token, and extensions with multiple new prompt tokens still use prefill attention. PCP+DCP replicates those prefill queries when splitting would leave an empty chunk.
 
 #### Decode: request ownership and cache shards
 

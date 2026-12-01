@@ -17,6 +17,7 @@
 # This file is a part of the vllm-ascend project.
 #
 from dataclasses import dataclass, fields
+from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
@@ -24,6 +25,35 @@ from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.ops.rotary_embedding import update_cos_sin
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.model_runner import BatchReqState
+
+
+def prepare_cp_batch_req_state(batch_state: "BatchReqState | None") -> "BatchReqState | None":
+    """Classify one-token prompt work before CP dispatch and partitioning.
+
+    Keep the request's prefill lifecycle intact. An uncached request qualifies
+    only when its entire prompt is one token, not for the first one-token chunk
+    of a longer prompt. Speculative lookahead slots are not prompt tokens.
+    """
+    if batch_state is None or not batch_state.has_prefill:
+        return batch_state
+
+    num_new_tokens = batch_state.num_scheduled_tokens
+    num_draft_tokens = getattr(batch_state, "num_draft_tokens_np", None)
+    if num_draft_tokens is not None:
+        num_new_tokens = num_new_tokens - num_draft_tokens
+    eligible_prompt = (batch_state.num_computed_prefill_tokens_np > 0) | (batch_state.prefill_len_np == 1)
+    prefill_runs_as_decode = batch_state.is_prefilling_np & (num_new_tokens == 1) & eligible_prompt
+    if not prefill_runs_as_decode.any():
+        return batch_state
+    if batch_state.prefill_runs_as_decode_np is not None:
+        prefill_runs_as_decode |= batch_state.prefill_runs_as_decode_np
+    return batch_state._replace(
+        prefill_runs_as_decode_np=prefill_runs_as_decode,
+        decode_graph_eligible=bool((prefill_runs_as_decode | ~batch_state.is_prefilling_np).all()),
+    )
 
 
 class AscendInputBuffers(InputBuffers):
