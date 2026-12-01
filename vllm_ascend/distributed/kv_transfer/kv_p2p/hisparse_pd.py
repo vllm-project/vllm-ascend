@@ -13,6 +13,7 @@ import numpy as np
 import numpy.typing as npt
 import torch
 from vllm.config import ModelConfig, VllmConfig
+from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
@@ -38,12 +39,17 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     as_kv_cache_tensors,
 )
 from vllm_ascend.distributed.kv_transfer.utils.utils import as_uint64_transfer_array
+from vllm_ascend.models.qwen4_exp.cache_config import is_qsa_hisparse_enabled
 from vllm_ascend.utils import get_kv_cache_tensor_layers
 
 WriteAddresses = tuple[list[int], list[int], list[int]]
 
 
 class _HiSparsePullThread(MooncakePullRecvingThread):
+    def __init__(self, *, qsa: bool, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self._qsa = qsa
+
     def _append_spec_transfer_addresses(
         self,
         spec_index,
@@ -60,6 +66,8 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
     ) -> Callable[[], None] | None:
         if self.pcp_size != 1 or remote_dcp_size != 1:
             raise ValueError("HiSparse Pull requires D PCP=1 and P DCP=1")
+        if self._qsa and (remote_pcp_size != 1 or remote_tp_size != self.tp_size):
+            raise ValueError("QSA HiSparse Pull requires matching P/D TP and P PCP=1")
         host_layers = {
             pair: entries
             for pair, entries in transfer_entries_by_layer.items()
@@ -176,16 +184,37 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
             )
 
     def _host_pull_components(self, spec, local_index, remote_index, bases, remote_metadata):
-        """Describe P's MLA components and their offsets within a D Host row."""
+        """Describe the producer components and their offsets within a D Host row."""
         if len(self.kv_caches_base_addr[local_index]) != 1 or len(bases) not in (1, 2):
             raise ValueError("HiSparse Pull requires one Host Source and one or two P components")
+
+        page_bytes = self.block_lens[local_index][0]
+        if self._qsa:
+            # Interleave the producer's single-head K and V into token-major Host rows.
+            tokens = spec.block_size
+            shape = (1, tokens, spec.head_size)
+            row_bytes = spec.head_size * get_dtype_size(spec.dtype)
+            sizes = remote_metadata.block_lens[remote_index]
+            strides = remote_metadata.block_strides[remote_index]
+            if (
+                spec.num_kv_heads != 1
+                or len(bases) != 2
+                or list(remote_metadata.block_shapes[remote_index]) != [shape, shape]
+                or list(sizes) != [tokens * row_bytes] * 2
+                or page_bytes != 2 * tokens * row_bytes
+            ):
+                raise ValueError("QSA HiSparse Pull requires matching single-head K and V pages")
+            return 2 * row_bytes, [
+                (base, stride, row_bytes, i * row_bytes)
+                for i, (base, stride) in enumerate(zip(bases, strides, strict=True))
+            ]
 
         return _mla_components(
             spec.block_size,
             bases,
             remote_metadata,
             remote_index,
-            self.block_lens[local_index][0],
+            page_bytes,
             spec,
             getattr(self, "model_config", None),
         )
@@ -234,6 +263,8 @@ def _mla_components(
 
 
 class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
+    _qsa = False
+
     def _register_transfer_buffers(self, ptrs: list[int], lengths: list[int]) -> None:
         # URMA is communication-based: both P sources and D Host/Indexer destinations need MRs.
         regions: dict[int, int] = {}
@@ -304,9 +335,18 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
         self._host_pool_regions = {
             cache.untyped_storage().data_ptr(): cache.untyped_storage().nbytes() for cache in source_parts
         }
-        for group_id in transfer_group_ids:
+        for group_id in transfer_group_ids - host_group_ids:
             group = config.kv_cache_groups[group_id]
-            if group.role == "hisparse_indexer":
+            if self._qsa:
+                # The bound views carry recurrent components and the compressed
+                # indexer's kernel block remapping. Host keeps its allocator view.
+                for name in group.layer_names:
+                    kv_cache = getattr(context.get(name), "kv_cache", None)
+                    parts = as_kv_cache_tensors(kv_cache) if kv_cache is not None else ()
+                    if not parts or any(part.numel() == 0 for part in parts):
+                        raise RuntimeError(f"QSA HiSparse P/D requires bound KV views for layer {name!r}")
+                    caches[name] = parts
+            elif group.role == "hisparse_indexer":
                 for name in group.layer_names:
                     stride = getattr(context[name], "hisparse_block_stride", 1)
                     if stride > 1:
@@ -334,11 +374,13 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
 
 
 class _HiSparsePDWorker(_HiSparseDestinationCaches, _MemFabricPullWorker):
-    receiving_thread_cls = _HiSparsePullThread
+    def __init__(self, vllm_config: VllmConfig, engine_id: str, kv_cache_config: KVCacheConfig, *, qsa: bool) -> None:
+        self._qsa = qsa
+        super().__init__(vllm_config, engine_id, kv_cache_config)
 
     def _create_recving_thread(self, ready_event: threading.Event) -> MooncakePullRecvingThread:
         self._set_host_handshake_layout()
-        return super()._create_recving_thread(ready_event)
+        return self._build_recving_thread(_HiSparsePullThread, ready_event, qsa=self._qsa)
 
 
 class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
@@ -572,14 +614,19 @@ class _HiSparsePushWorker(_HiSparseDestinationCaches, _MemFabricPushWorker):
         self._set_host_handshake_layout()
 
 
-def validate_hisparse_pd_config(transfer, kv_cache_config: KVCacheConfig) -> None:
+def validate_hisparse_pd_config(transfer, kv_cache_config: KVCacheConfig, *, qsa: bool = False) -> None:
     """Validate the ordinary P -> HiSparse D layout before creating the Worker."""
     if transfer.is_kv_consumer:
         if kv_cache_config.hisparse_host_num_blocks is None:
             raise ValueError("Mooncake memfabric consumer requires HiSparse Host Source")
         transferable = [group for group in kv_cache_config.kv_cache_groups if group.enable_kv_transfer]
-        if len(transferable) != 2 or not transferable[0].host_resident or transferable[1].role != "hisparse_indexer":
-            raise ValueError("Mooncake memfabric requires Host Source and NPU Indexer transfer groups")
+        if qsa:
+            valid_groups = len(transferable) >= 4 and not kv_cache_config.hisparse_shared_host_pool
+        else:
+            valid_groups = len(transferable) == 2
+        if not valid_groups or not transferable[0].host_resident or transferable[1].role != "hisparse_indexer":
+            details = " with rank-local Host and QSA state" if qsa else ""
+            raise ValueError(f"Mooncake memfabric requires Host Source and NPU Indexer transfer groups{details}")
     elif kv_cache_config.hisparse_host_num_blocks is not None:
         raise ValueError("Mooncake memfabric producer must use ordinary Prefill KV")
 
@@ -587,8 +634,16 @@ def validate_hisparse_pd_config(transfer, kv_cache_config: KVCacheConfig) -> Non
 class _HiSparseMooncakePullConnector(MooncakePullConnector):
     """Use the HiSparse Worker for MemFabric Pull."""
 
+    @classmethod
+    def get_required_kvcache_layout(cls, vllm_config: VllmConfig) -> str | None:
+        if is_qsa_hisparse_enabled(vllm_config):
+            # Decode receives both components into token-major Host rows.
+            return None
+        return super().get_required_kvcache_layout(vllm_config)
+
     def _create_worker(self, vllm_config: VllmConfig, kv_cache_config: KVCacheConfig) -> _HiSparsePDWorker:
-        transfer = vllm_config.kv_transfer_config
-        assert transfer is not None
-        validate_hisparse_pd_config(transfer, kv_cache_config)
-        return _HiSparsePDWorker(vllm_config, str(self.engine_id), kv_cache_config)
+        qsa = is_qsa_hisparse_enabled(vllm_config)
+        if qsa and vllm_config.parallel_config.tensor_parallel_size != 4:
+            raise ValueError("QSA HiSparse Pull requires TP=4")
+        validate_hisparse_pd_config(self.kv_transfer_config, kv_cache_config, qsa=qsa)
+        return _HiSparsePDWorker(vllm_config, str(self.engine_id), kv_cache_config, qsa=qsa)
