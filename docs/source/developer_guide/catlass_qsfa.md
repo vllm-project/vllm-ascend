@@ -1,0 +1,69 @@
+# CATLASS FP8 sparse attention
+
+The optional CATLASS QSFA backend implements paged FP8 sparse decode on Ascend
+950DT (architecture 3510). Install the pinned DSL version in the serving
+environment:
+
+```bash
+pip install ascend-catlass-dsl==2.2.1
+```
+
+The same dependency is available through the `vllm-ascend[catlass]` extra.
+Enable it with `--kv-cache-dtype fp8` and
+`--additional-config '{"ascend_fusion_config":{"fusion_ops_catlass_qsfa":true}}'`.
+The option defaults to `false`. Enabling it on eligible hardware with a missing
+or different DSL version raises an installation error during metadata-builder
+initialization.
+
+## Supported inputs and fallback
+
+The backend accepts causal decode and speculative decode with TP1 and DCP1.
+PCP is supported after the existing KV exchange. Eligibility follows the tensor
+and cache contract, rather than a model-name allowlist:
+
+- BF16 latent queries `[T, 64, 512]` and rotary queries `[T, 64, 64]`.
+- A contiguous FP8 E4M3FN cache `[pages, 128, 1, 656]`. Each record contains
+  512 FP8 latent bytes, 64 BF16 rotary values and four FP32 dequantization scales.
+- INT32 sparse indices `[T, 1, 2048]`, INT32 page tables, sequence lengths and
+  cumulative query offsets on the same NPU.
+- Unpadded query batches with positive per-request query lengths, including
+  variable query lengths. At most 1,280 pages (163,840 tokens) per request.
+
+The result is BF16 `[T, 64, 512]`. Prefill, unsupported geometry or dtypes,
+padded eager batches, oversized sequences and explicit block-table overrides
+use the existing DeviceOperator path. No TileLang dependency or dispatch is
+introduced.
+
+## Graph capture and compilation
+
+Both eager execution and decode graph capture use the same kernel. Graph
+capture requires the full configured page-table width to fit within 1,280
+columns. Larger tables use the existing backend because a captured kernel
+cannot fall back when sequence lengths grow during replay. The kernel reads
+live device query boundaries during replay, including empty padded requests.
+
+The metadata builder supplies existing CPU query offsets so dispatch avoids a
+device-to-host readback. Compiled executors are cached per process and device
+for the finite launch variants. A file lock serializes cold compilation across
+PCP processes sharing a CATLASS cache directory; CATLASS 2.2.1 does not provide
+that locking itself. Compilation and launch occur on the current NPU stream.
+
+## Validation
+
+CPU dispatch and fallback tests:
+
+```bash
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -q tests/ut/attention/test_catlass_qsfa.py
+```
+
+On an idle Ascend 950 device, run the numerical, graph-replay and concurrent
+cold-compilation tests:
+
+```bash
+pytest -q tests/e2e/pull_request/one_card/test_catlass_qsfa.py
+```
+
+These tests compare the output with a PyTorch reference, exercise ragged
+requests and page tables wider than 1,024 columns, and replay changed request
+boundaries. Model accuracy and paired latency/throughput measurements remain
+necessary before claiming a performance improvement for a deployment.

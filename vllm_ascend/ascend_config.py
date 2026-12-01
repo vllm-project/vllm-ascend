@@ -180,6 +180,7 @@ class AscendFusionConfig:
     """
 
     fusion_ops_gmmswigluquant: bool = True
+    fusion_ops_catlass_qsfa: bool = False
 
 
 @config(config=ConfigDict(frozen=True))
