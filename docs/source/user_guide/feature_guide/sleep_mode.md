@@ -13,7 +13,7 @@ With `enable_sleep_mode=True`, the way we manage memory (malloc, free) in vLLM i
 | Tag | Contents | Sleep | Wake |
 | --- | --- | --- | --- |
 | `weights` | Model parameters | Level 1 backs up all weights; level 2 discards parameter-only allocations and backs up mixed/non-parameter ones | Restored from CPU, or reloaded after level 2 |
-| `runtime` | Persistent model-runner and KV-init state | Backed up at both levels | Restored in place |
+| `runtime` | Persistent model-runner construction state | Backed up at both levels | Restored in place |
 | `kv_cache` | KV cache blocks | Discarded | Remapped empty; contents are undefined |
 | `workspace` | Per-step scratch | Discarded | Remapped empty and reallocated lazily |
 

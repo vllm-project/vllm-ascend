@@ -1279,13 +1279,12 @@ class NPUWorker(GPUWorker):
                 reuse_layout.independent_layers,
             )
         ensure_kv_transfer_initialized(self.vllm_config, kv_cache_config)
-        # KV cache itself is tagged kv_cache; metadata and initialization state
-        # created outside that inner context are tagged runtime and survive sleep.
-        with self._maybe_get_memory_pool_context(tag="runtime"):
-            self.model_runner.initialize_kv_cache(
-                kv_cache_config,
-                kv_cache_allocation_context=self._maybe_get_memory_pool_context(tag="kv_cache"),
-            )
+        # TODO: wrap KV init in runtime once torch_npu supports nested inner
+        # pools; keep it in kv_cache only until then.
+        self.model_runner.initialize_kv_cache(
+            kv_cache_config,
+            kv_cache_allocation_context=self._maybe_get_memory_pool_context(tag="kv_cache"),
+        )
 
         from vllm_ascend.worker.v2.kv_connector import maybe_wrap_c8_v_scale_connector
 

@@ -2025,9 +2025,8 @@ class TestNPUWorker(TestBase):
 
             # Setup allocator mock
             mock_allocator = MagicMock()
-            runtime_context = MagicMock()
             kv_context = MagicMock()
-            mock_allocator.use_memory_pool.side_effect = [runtime_context, kv_context]
+            mock_allocator.use_memory_pool.return_value = kv_context
             mock_allocator_class.get_instance.return_value = mock_allocator
 
             # Create mock kv_cache_config
@@ -2037,15 +2036,9 @@ class TestNPUWorker(TestBase):
             # Test initialize_from_config
             worker.initialize_from_config(mock_kv_cache_config)
 
-            # Runtime is entered by the worker; the KV pool is only created
-            # and passed through to the model runner for cache allocation.
-            assert mock_allocator_class.get_instance.call_count == 2
-            assert mock_allocator.use_memory_pool.call_args_list == [
-                unittest.mock.call(tag="runtime"),
-                unittest.mock.call(tag="kv_cache"),
-            ]
-            runtime_context.__enter__.assert_called_once()
-            runtime_context.__exit__.assert_called_once()
+            # KV initialization only creates/passes the kv_cache context.
+            mock_allocator_class.get_instance.assert_called_once()
+            mock_allocator.use_memory_pool.assert_called_once_with(tag="kv_cache")
             kv_context.__enter__.assert_not_called()
             kv_context.__exit__.assert_not_called()
             worker.model_runner.initialize_kv_cache.assert_called_once_with(
