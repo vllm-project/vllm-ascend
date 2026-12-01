@@ -1434,7 +1434,7 @@ def test_a5_plans_share_visibility_across_groups_without_sharing_slots(builders,
 
     common = _batch(2, 0, "prefill").local.replace(pcp_context=None)
     floor = torch.zeros_like(common.seq_lens)
-    batch_cache = {}
+    batch_cache: dict[str, Any] = {}
     results = []
     for index, owner in enumerate(owners):
         owner._supports_device_ops = True
