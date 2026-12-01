@@ -254,6 +254,88 @@ def test_backend_close_waits_for_timeout_shutdown_and_host_copy(registered, monk
     sdk.close.assert_called_once_with()
 
 
+def test_explicit_shutdown_waits_for_in_flight_timeout_without_deregistering(registered, monkeypatch):
+    staging, sdk, _, device = registered
+    get_started, finish_get, shutdown_waiting = threading.Event(), threading.Event(), threading.Event()
+    wait_for = staging._store_state_changed.wait_for
+
+    def get(*_):
+        get_started.set()
+        assert finish_get.wait(timeout=5)
+        return [-800]
+
+    def wait_for_active_calls(predicate):
+        shutdown_waiting.set()
+        return wait_for(predicate)
+
+    sdk.batch_get_into_multi_buffers.side_effect = get
+    monkeypatch.setattr(staging._store_state_changed, "wait_for", wait_for_active_calls)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        transfer = executor.submit(
+            staging.get, ["key"], [[ctypes.addressof(device)]], [[8]], memory_location=MemoryLocation.DEVICE
+        )
+        try:
+            assert get_started.wait(timeout=5)
+            shutdown = executor.submit(staging.shutdown)
+            assert shutdown_waiting.wait(timeout=5)
+            assert staging.exists(["next"]) == [0]
+            sdk.close.assert_not_called()
+            sdk.unregister_buffer.assert_not_called()
+        finally:
+            finish_get.set()
+        with pytest.raises(RuntimeError, match="completion unconfirmed"):
+            transfer.result(timeout=5)
+        shutdown.result(timeout=5)
+
+    sdk.close.assert_called_once_with()
+    sdk.unregister_buffer.assert_not_called()
+    assert staging._recv.buffer.closed and staging._send.buffer.closed
+
+
+def test_concurrent_shutdown_reports_failure_and_preserves_mappings_for_retry(monkeypatch):
+    monkeypatch.setattr(mooncake_staging, "_HOST_STAGING_BYTES", 16)
+    sdk = Mock()
+    sdk.register_buffer.return_value = sdk.unregister_buffer.return_value = 0
+    staging = mooncake_staging.MooncakeHostStaging(sdk, sdk.close)
+    staging.register([BufferDescriptor(address=100, size_bytes=16, memory_location=MemoryLocation.HOST)])
+    close_started, finish_close, shutdown_waiting = threading.Event(), threading.Event(), threading.Event()
+    wait_for = staging._store_state_changed.wait_for
+
+    def fail_close():
+        close_started.set()
+        assert finish_close.wait(timeout=5)
+        raise RuntimeError("SDK close failed")
+
+    def wait_for_shutdown(predicate):
+        shutdown_waiting.set()
+        return wait_for(predicate)
+
+    sdk.close.side_effect = fail_close
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        owner = executor.submit(staging.shutdown)
+        try:
+            assert close_started.wait(timeout=5)
+            monkeypatch.setattr(staging._store_state_changed, "wait_for", wait_for_shutdown)
+            waiter = executor.submit(staging.shutdown)
+            assert shutdown_waiting.wait(timeout=5)
+        finally:
+            finish_close.set()
+        with pytest.raises(RuntimeError, match="SDK close failed"):
+            owner.result(timeout=5)
+        with pytest.raises(RuntimeError):
+            waiter.result(timeout=5)
+
+    sdk.close.assert_called_once_with()
+    assert sdk.unregister_buffer.call_count == 2
+    assert not staging._recv.buffer.closed and not staging._send.buffer.closed
+    assert staging.exists(["next"]) == [0]
+    sdk.close.side_effect = None
+    staging.shutdown()
+    assert sdk.close.call_count == 2
+    assert sdk.unregister_buffer.call_count == 2
+    assert staging._recv.buffer.closed and staging._send.buffer.closed
+
+
 def test_forward_after_timeout_preserves_failed_receipt_without_reinitializing_store(monkeypatch):
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend import MooncakeBackend

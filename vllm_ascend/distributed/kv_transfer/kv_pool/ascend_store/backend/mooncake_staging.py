@@ -59,6 +59,7 @@ class MooncakeHostStaging:
         self._store_state_changed = threading.Condition()
         self._active_store_calls = 0
         self._store_state = _StoreState.REGISTERING
+        self._transfer_unconfirmed = False
         self._host_ranges: dict[int, int] = {}
         self._host_bases: list[int] = []
         self._registered: list[int] = []
@@ -123,26 +124,34 @@ class MooncakeHostStaging:
     def shutdown(self, *, registration_failed: bool = False) -> None:
         """Stop new transfers, shut down the SDK, and release staging memory."""
         with self._store_state_changed:
-            self._store_state_changed.wait_for(lambda: self._store_state is not _StoreState.DRAINING)
             if self._store_state is _StoreState.REGISTERING and not registration_failed:
                 raise RuntimeError("Mooncake Store registration has not completed")
-            owns_shutdown = self._store_state is not _StoreState.CLOSED and self._active_store_calls == 0
-            if self._store_state is not _StoreState.CLOSED:
+            owns_shutdown = self._store_state not in (_StoreState.DRAINING, _StoreState.CLOSED)
+            if owns_shutdown:
                 self._store_state = _StoreState.DRAINING
-            if not owns_shutdown:
-                # If there are active calls, the last caller closes the SDK.
-                self._store_state_changed.wait_for(lambda: self._store_state is _StoreState.CLOSED)
+                self._store_state_changed.wait_for(lambda: self._active_store_calls == 0)
+            else:
+                self._wait_for_shutdown()
 
-        # Host copies may outlive their SDK calls. Acquire the copy locks only
-        # after shutdown so a transfer holding either lock can finish draining.
-        if owns_shutdown:
-            try:
-                self.unregister()
-            finally:
-                self._shutdown_store(retiring=False)
+        try:
+            if owns_shutdown:
+                if self._transfer_unconfirmed:
+                    self._shutdown_store(retiring=True)
+                else:
+                    try:
+                        self.unregister()
+                    finally:
+                        self._shutdown_store(retiring=False)
+        finally:
+            # A Host copy may still be finishing after its SDK call. Wait for
+            # its lock only once SDK waiters have been released.
+            if self._store_state is _StoreState.CLOSED:
                 self.close()
-        else:
-            self.close()
+
+    def _wait_for_shutdown(self) -> None:
+        self._store_state_changed.wait_for(lambda: self._store_state is not _StoreState.DRAINING)
+        if self._store_state is _StoreState.CLOSE_FAILED:
+            raise RuntimeError("Mooncake Store shutdown failed")
 
     def _require_open(self) -> None:
         if self.transfers_disabled:
@@ -164,16 +173,19 @@ class MooncakeHostStaging:
     def _finish_store_call(self, transfer_unconfirmed: bool) -> None:
         with self._store_state_changed:
             self._active_store_calls -= 1
-            if transfer_unconfirmed:
-                self._store_state = _StoreState.DRAINING
-            if self._store_state is not _StoreState.DRAINING:
+            self._transfer_unconfirmed |= transfer_unconfirmed
+            owns_shutdown = transfer_unconfirmed and self._store_state is _StoreState.OPEN
+            if not owns_shutdown:
+                if self._store_state is _StoreState.DRAINING:
+                    if self._active_store_calls == 0:
+                        self._store_state_changed.notify_all()
+                    self._wait_for_shutdown()
                 return
-            if self._active_store_calls:
-                self._store_state_changed.wait_for(lambda: self._store_state is _StoreState.CLOSED)
-                return
+            self._store_state = _StoreState.DRAINING
+            self._store_state_changed.wait_for(lambda: self._active_store_calls == 0)
 
-        # The last in-flight caller owns shutdown. Keep its buffers live while
-        # closing the engine, but let new callers observe DRAINING immediately.
+        # The caller that starts retirement closes the SDK while other callers
+        # retain their buffers and new callers observe DRAINING.
         self._shutdown_store(retiring=True)
 
     def _shutdown_store(self, *, retiring: bool) -> None:
