@@ -1,0 +1,8 @@
+pr: 24154
+entries:
+  - category: bugfix
+    text: >-
+      Fixed an expert-dispatch failure on early Decode requests when some ranks
+      take a long time to allocate their Memcache KV pool. Multi-DP expert-parallel
+      Decode workers now finish allocating the pool before reporting ready,
+      so cold startup includes the slowest rank's allocation time.
