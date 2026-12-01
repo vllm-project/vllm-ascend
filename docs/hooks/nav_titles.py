@@ -1,8 +1,14 @@
-"""Set navigation titles for the language selected by ``DOCS_LANG`` (default ``en``).
+"""MkDocs hook for bilingual page, section, and link titles.
 
-``TITLES`` maps page paths to titles. Other pages use their Markdown H1,
-which ``tools/generate_zh_docs.py`` translates for the Chinese site.
-``NAV_TITLES`` maps section and link labels from ``mkdocs.yml`` to titles.
+The English and Chinese sites share the mappings below. ``DOCS_LANG``
+selects the active language and defaults to ``en``.
+
+``TITLES`` maps page source paths to titles. Other pages use MkDocs' usual
+title lookup, which can use the first Markdown H1. For the Chinese site,
+``tools/generate_zh_docs.py`` translates those headings using ``.po`` files.
+
+``NAV_TITLES`` translates section and link labels from ``mkdocs.yml``.
+Sections and links without a translation keep their configured labels.
 """
 
 import os
@@ -258,6 +264,9 @@ TITLES = {
     "user_guide/support_matrix/supported_models.md": {"en": "Supported Models", "zh": "支持的模型"},
 }
 
+# Use the original English label in mkdocs.yml as the key for sections and
+# links. This keeps a section's key stable when its first child is missing
+# from a translated build.
 NAV_TITLES = {
     "Getting Started": {"en": "Getting Started", "zh": "快速开始"},
     "Model Tutorials": {"en": "Model Tutorials", "zh": "模型教程"},
