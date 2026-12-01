@@ -17,12 +17,15 @@
 """Check the PR diff and the authorization for its CI waiver."""
 
 import argparse
+import base64
 import json
 import os
 from collections.abc import Iterator
 from pathlib import Path
 from urllib.parse import quote
 from urllib.request import Request, urlopen
+
+from codeowner_gate import check_approvals, get_pr_reviews, parse_codeowners
 
 PAGE_SIZE = 100
 FILE_LIST_LIMIT = 3000
@@ -71,22 +74,25 @@ def touches_github(path: str) -> bool:
     return path == ".github" or path.startswith(".github/")
 
 
-def inspect_pr_paths(pr_url: str, token: str, pr: dict) -> tuple[dict, bool]:
-    """Return the current PR and whether its verified diff touches .github."""
+def inspect_pr_paths(pr_url: str, token: str, pr: dict) -> tuple[dict, set[str]]:
+    """Return the current PR and the .github paths in its verified diff."""
     changed_files = pr["changed_files"]
     if not 0 < changed_files < FILE_LIST_LIMIT:
         raise ValueError("The complete PR file list is unavailable.")
 
     seen = set()
-    protected_paths = False
+    protected_paths = set()
     for page in range(1, (changed_files - 1) // PAGE_SIZE + 2):
         for change in read_api(f"{pr_url}/files?per_page={PAGE_SIZE}&page={page}", token):
             filename = change["filename"]
-            previous = change.get("previous_filename")
-            if change["status"] == "renamed" and not previous:
-                raise ValueError("A renamed file is missing its previous path.")
-            if touches_github(filename) or (previous and touches_github(previous)):
-                protected_paths = True
+            if touches_github(filename):
+                protected_paths.add(filename)
+            if change["status"] == "renamed":
+                previous = change.get("previous_filename")
+                if not previous:
+                    raise ValueError("A renamed file is missing its previous path.")
+                if touches_github(previous):
+                    protected_paths.add(previous)
             seen.add(filename)
 
     current = read_api(pr_url, token)
@@ -99,6 +105,19 @@ def inspect_pr_paths(pr_url: str, token: str, pr: dict) -> tuple[dict, bool]:
     ):
         raise ValueError("The PR changed or its complete file list is unavailable.")
     return current, protected_paths
+
+
+def require_github_owner_approval(repo_url: str, token: str, pr: dict, paths: set[str]) -> None:
+    base_sha = pr["base"]["sha"]
+    codeowners = read_api(f"{repo_url}/contents/.github/CODEOWNERS?ref={base_sha}", token)
+    rules = parse_codeowners(base64.b64decode(codeowners["content"]).decode("utf-8"))
+    pr_number = pr["number"]
+    reviews = get_pr_reviews(pr_number, approved_head_sha=pr["head"]["sha"])
+    failures, unclaimed, self_owned, _ = check_approvals(
+        pr_number, pr["user"]["login"], rules, sorted(paths), reviews, require_owner=True
+    )
+    if failures or unclaimed or self_owned:
+        raise ValueError("Every changed .github path requires CODEOWNER approval on this commit.")
 
 
 def check_waiver(*, confirm: bool = False) -> int:
@@ -131,11 +150,11 @@ def check_waiver(*, confirm: bool = False) -> int:
                 or str(label_event["id"]) != os.environ["REVERT_VERIFIED_LABEL_EVENT"]
             ):
                 raise ValueError("The PR base or the verified skip_ci label has changed.")
-            return 0
-
         current, protected_paths = inspect_pr_paths(pr_url, token, pr)
         if protected_paths:
-            raise ValueError("PRs touching .github must run regular CI.")
+            require_github_owner_approval(repo_url, token, current, protected_paths)
+        if confirm:
+            return 0
     except (OSError, ValueError, KeyError, TypeError) as error:
         if confirm:
             print(f"::error::Could not confirm the CI waiver ({error}).")

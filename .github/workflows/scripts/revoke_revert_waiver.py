@@ -27,7 +27,6 @@ from urllib.parse import quote
 from refresh_ci_gate import API_ROOT, _get_json, latest_pull_request_run, rerun_job
 from revert_waiver import (
     active_label_event,
-    inspect_pr_paths,
     label_actor_has_write_access,
     skip_ci_events,
     skip_ci_label,
@@ -140,23 +139,18 @@ def reject_invalid_label(repo: str, token: str, signal: dict) -> None:
     actor_id = (signal.get("actor") or {}).get("id")
     label_event = active_label_event(repo_url, token, pr_number) if actor_id else None
     if (
-        label_event
-        and (label_event.get("actor") or {}).get("id") == actor_id
-        and not label_actor_has_write_access(repo_url, token, label_event)
+        not label_event
+        or (label_event.get("actor") or {}).get("id") != actor_id
+        or label_actor_has_write_access(repo_url, token, label_event)
     ):
-        current = current_pull(repo_url, token, pr_number, signal, has_skip_ci=True)
-        latest = active_label_event(repo_url, token, pr_number)
-        if not current or not latest or latest["id"] != label_event["id"]:
-            return
-        reason = "this label requires Write, Maintain, or Admin access"
-    else:
-        current, protected_paths = inspect_pr_paths(f"{repo_url}/pulls/{pr_number}", token, pull)
-        if not protected_paths:
-            return
-        reason = "this PR changes `.github/`"
+        return
 
+    current = current_pull(repo_url, token, pr_number, signal, has_skip_ci=True)
+    latest = active_label_event(repo_url, token, pr_number)
+    if not current or not latest or latest["id"] != label_event["id"]:
+        return
     label = skip_ci_label(current)
-    if not label or current["state"] != "open":
+    if not label:
         return
 
     issue_url = f"{repo_url}/issues/{pr_number}"
@@ -170,7 +164,7 @@ def reject_invalid_label(repo: str, token: str, signal: dict) -> None:
         f"{issue_url}/comments",
         token,
         "POST",
-        {"body": f"Removed `skip_ci` because {reason}. Regular CI and CODEOWNERS approval apply."},
+        {"body": "Removed `skip_ci` because this label requires repository write access or higher."},
     )
 
 

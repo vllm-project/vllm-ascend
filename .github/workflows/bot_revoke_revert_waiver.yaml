@@ -43,7 +43,7 @@ jobs:
           sparse-checkout: .github/workflows/scripts
           fetch-depth: 1
 
-      - name: Remove skip_ci if the label is unauthorized or the PR changes .github
+      - name: Remove unauthorized skip_ci labels
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python3 .github/workflows/scripts/revoke_revert_waiver.py --reject-invalid-label

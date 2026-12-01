@@ -174,7 +174,9 @@ def reviewer_in_owner_pool(pr_number: int, pr_author: str, reviewer: str, base_r
     data = owners_gate.gh_api("repos/{owner}/{repo}/contents/.github/CODEOWNERS", ref=base_ref)
     rules = owners_gate.parse_codeowners(base64.b64decode(data["content"]).decode())
     pool: set[str] = set()
-    for path in owners_gate.get_pr_files(pr_number):
+    # Moving a path out of .github still requires approval from its old owner
+    # for the revert waiver. Their reviews must also refresh that gate.
+    for path in owners_gate.get_pr_files(pr_number, include_previous_paths=True):
         file_owners, skipped = owners_gate.resolve_owners(rules, path)
         if not skipped:
             pool.update(o.lstrip("@") for o in file_owners)

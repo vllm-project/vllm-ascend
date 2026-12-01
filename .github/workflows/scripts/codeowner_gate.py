@@ -52,6 +52,7 @@ import os
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Any
@@ -198,7 +199,7 @@ def _token() -> str:
     raise SystemExit("GH_TOKEN or GITHUB_TOKEN must be set for GitHub API access")
 
 
-def gh_api(endpoint: str, **params: object) -> Any:
+def gh_api(endpoint: str, *, ref: str | None = None, **params: object) -> Any:
     """Paginated GitHub REST call using urllib (no gh CLI dependency).
 
     Self-hosted runners do not ship the gh CLI, so requests go through the
@@ -210,7 +211,10 @@ def gh_api(endpoint: str, **params: object) -> Any:
     path = endpoint.format(owner=repo.split("/")[0], repo=repo.split("/")[1], **params)
     items: list[object] = []
     is_array = False
-    url: str | None = f"https://api.github.com/{path}?per_page=100"
+    query = {"per_page": "100"}
+    if ref is not None:
+        query["ref"] = ref
+    url: str | None = f"https://api.github.com/{path}?{urllib.parse.urlencode(query)}"
     while url:
         request = urllib.request.Request(
             url,
@@ -237,12 +241,15 @@ def _next_link(link_header: str) -> str | None:
     return None
 
 
-def get_pr_files(pr_number: int) -> list[str]:
+def get_pr_files(pr_number: int, *, include_previous_paths: bool = False) -> list[str]:
     data = gh_api("repos/{owner}/{repo}/pulls/{pr}/files", pr=pr_number)
-    return sorted({item["filename"] for item in data})
+    paths = {item["filename"] for item in data}
+    if include_previous_paths:
+        paths.update(item["previous_filename"] for item in data if item.get("status") == "renamed")
+    return sorted(paths)
 
 
-def get_pr_reviews(pr_number: int) -> dict[str, str]:
+def get_pr_reviews(pr_number: int, *, approved_head_sha: str | None = None) -> dict[str, str]:
     """Latest review state per user, treating dismissals as approvals.
 
     The repo ruleset auto-dismisses reviews on every push, and GitHub
@@ -252,6 +259,8 @@ def get_pr_reviews(pr_number: int) -> dict[str, str]:
     once and stay approved while they leave the review in place. To withdraw
     an approval, an owner submits a new review that requests changes (which
     blocks the gate) instead of dismissing.
+
+    A CI waiver can require an explicit approval on the given head instead.
     """
     data = gh_api("repos/{owner}/{repo}/pulls/{pr}/reviews", pr=pr_number)
     latest: dict[str, str] = {}
@@ -261,6 +270,11 @@ def get_pr_reviews(pr_number: int) -> dict[str, str]:
         if not user:
             continue
         state = review["state"]
+        if approved_head_sha is not None and (
+            state == "DISMISSED" or (state == "APPROVED" and review.get("commit_id") != approved_head_sha)
+        ):
+            latest.pop(user, None)
+            continue
         if state == "DISMISSED":
             state = "APPROVED"
         if state in ("APPROVED", "CHANGES_REQUESTED"):
@@ -375,6 +389,8 @@ def check_approvals(
     files: list[str],
     reviews: dict[str, str],
     ignore_spec: tuple[str, list[str], str] = ("none", [], ""),
+    *,
+    require_owner: bool = False,
 ) -> tuple[list[str], list[str], list[str], list[str]]:
     """Gate on owner approvals.
 
@@ -391,6 +407,8 @@ def check_approvals(
       ``get_ignore_spec``) - a maintainer with write+ accepted the change
       without owner review. Reported for transparency; this never affects
       ``check_coverage``, which keeps enforcing CODEOWNERS health.
+
+    A caller that requires an owner can also report SKIP(owner) paths as unclaimed.
     """
     failures = []
     unclaimed = []
@@ -403,7 +421,8 @@ def check_approvals(
             continue
         owners, skipped = resolve_owners(rules, path)
         if skipped:
-            # Deliberately unowned path (SKIP(owner)): no approval required.
+            if require_owner:
+                unclaimed.append(path)
             continue
         if not owners:
             unclaimed.append(path)

@@ -341,6 +341,16 @@ class TestGhApi:
 
 
 class TestSkipInApprovals:
+    def test_waiver_requires_an_owner_even_for_skip_rules(self):
+        rules = gate.parse_codeowners("/.github @alice\n# SKIP(owner): /.github/generated/\n")
+        files = [".github/generated/workflow.yaml"]
+        assert gate.check_approvals(1, "author", rules, files, {"alice": "APPROVED"}, require_owner=True) == (
+            [],
+            files,
+            [],
+            [],
+        )
+
     def test_skip_overrides_active_rule(self):
         # /tests is actively owned, but the later SKIP(owner) /tests/ut/
         # carves out a deliberately-unowned subtree.
@@ -460,6 +470,20 @@ class TestNoRulePollution:
 
 
 class TestGetPrReviews:
+    def test_waiver_requires_a_current_undismissed_approval(self, monkeypatch):
+        reviews = [
+            {"user": {"login": "alice"}, "state": "APPROVED", "commit_id": "head"},
+            {"user": {"login": "bob"}, "state": "APPROVED", "commit_id": "old"},
+            {"user": {"login": "carol"}, "state": "APPROVED", "commit_id": "head"},
+            {"user": {"login": "carol"}, "state": "DISMISSED", "commit_id": "head"},
+            {"user": {"login": "dave"}, "state": "CHANGES_REQUESTED", "commit_id": "old"},
+        ]
+        monkeypatch.setattr(gate, "gh_api", lambda endpoint, **kw: reviews)
+        assert gate.get_pr_reviews(1, approved_head_sha="head") == {
+            "alice": "APPROVED",
+            "dave": "CHANGES_REQUESTED",
+        }
+
     def test_ghost_user_review_skipped(self, monkeypatch):
         data = [
             {"user": None, "state": "APPROVED"},

@@ -80,7 +80,7 @@ jobs:
           sparse-checkout: .github/workflows/scripts
           fetch-depth: 1
 
-      - name: Check authorization and changed paths
+      - name: Check waiver authorization and required CODEOWNER approvals
         id: files
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
