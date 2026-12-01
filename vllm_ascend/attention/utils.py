@@ -378,16 +378,28 @@ def requires_contiguous_pa_kv_cache(layer, vllm_config: VllmConfig, spec: FullAt
 
     Both PA and FIA decode read dense K/V, so ``pa_shape_list`` must not decide
     the physical layout: it only selects the decode operator at runtime.
+    Breakable FULL-graph decode replay still addresses the combined-layout
+    page geometry, so runs with breakable cudagraphs keep the block-major
+    allocation.
     """
     # Import lazily to avoid a circular dependency with attention_v1.
     from vllm_ascend.attention.attention_v1 import AscendAttentionBackendImpl
 
     impl = getattr(layer, "impl", None)
+    # Read the resolved flag off VllmConfig instead of calling upstream
+    # is_breakable_cudagraph_enabled: VllmConfig.__post_init__ always writes
+    # the resolved value back, while the upstream helper additionally falls
+    # back to the env var, which would make unit tests env-sensitive.
+    compilation_config = getattr(vllm_config, "compilation_config", None)
+    use_breakable_cudagraph = bool(
+        compilation_config is not None and getattr(compilation_config, "use_breakable_cudagraph", None)
+    )
     return (
         type(impl) is AscendAttentionBackendImpl
         and impl.sliding_window is None
         and getattr(vllm_config.model_config, "runner_type", None) != "pooling"
         and spec.page_size_bytes == spec.real_page_size_bytes
+        and not use_breakable_cudagraph
     )
 
 

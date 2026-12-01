@@ -65,6 +65,34 @@ class TestAttentionGraphHelpers(TestBase):
         with patch("vllm_ascend.attention.utils.get_ascend_config", return_value=SimpleNamespace(pa_shape_list=[])):
             self.assertTrue(requires_contiguous_pa_kv_cache(SimpleNamespace(impl=impl), config, spec))
 
+    def test_pa_contiguous_cache_requirement_keeps_combined_under_breakable(self):
+        config = SimpleNamespace(
+            model_config=SimpleNamespace(runner_type="generate"),
+            compilation_config=SimpleNamespace(use_breakable_cudagraph=True),
+        )
+        spec = FullAttentionSpec(block_size=8, num_kv_heads=2, head_size=128, dtype=torch.float16)
+        impl = AscendAttentionBackendImpl.__new__(AscendAttentionBackendImpl)
+        impl.sliding_window = None
+        # Breakable FULL-graph replay addresses the combined-layout page
+        # geometry, so runs with breakable cudagraphs keep the block-major
+        # allocation.
+        self.assertFalse(requires_contiguous_pa_kv_cache(SimpleNamespace(impl=impl), config, spec))
+
+    def test_using_paged_attention_tolerates_unset_pa_shape_list(self):
+        config = SimpleNamespace(
+            speculative_config=None,
+            model_config=SimpleNamespace(is_hybrid=False),
+            compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY),
+        )
+        with (
+            patch(
+                "vllm_ascend.attention.utils.get_current_hardware_profile",
+                return_value=get_hardware_profile(AscendDeviceType.A2),
+            ),
+            patch("vllm_ascend.attention.utils.get_ascend_config", return_value=SimpleNamespace(pa_shape_list=None)),
+        ):
+            self.assertFalse(using_paged_attention(32, config, head_size=128))
+
     def test_paged_attention_allocation_checks_any_configured_shape(self):
         config = SimpleNamespace(
             speculative_config=None,
