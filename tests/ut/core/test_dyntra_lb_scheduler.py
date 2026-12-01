@@ -1115,6 +1115,7 @@ def test_print_scheduler_summary_includes_waiting_queues(monkeypatch):
                 5,
             )
         ],
+        async_kv_waiting=[],
         block_size=8,
         cache_config=SimpleNamespace(block_size=8),
     )
@@ -1133,6 +1134,31 @@ def test_print_scheduler_summary_includes_waiting_queues(monkeypatch):
     assert "block size [scheduler=8, dyntra_lb=8]" in output
     assert "running request |" not in output
     assert "waiting request |" not in output
+
+
+def test_print_scheduler_summary_includes_async_kv_waiting(monkeypatch):
+    messages = []
+    monkeypatch.setattr(
+        dyntra_lb_scheduler_module.logger,
+        "info",
+        lambda message, *args: messages.append(message % args if args else message),
+    )
+    scheduler = SimpleNamespace(
+        running=[_diagnostic_request("running", RequestStatus.RUNNING, 17)],
+        waiting=[_diagnostic_request("waiting", RequestStatus.WAITING, 9)],
+        kv_holding_waiting=[_diagnostic_request("remote", RequestStatus.WAITING_FOR_REMOTE_KVS, 5)],
+        async_kv_waiting=[_diagnostic_request("async_wait", RequestStatus.WAITING, 16)],
+        block_size=8,
+        cache_config=SimpleNamespace(block_size=8),
+    )
+    scheduler_output = SimpleNamespace(num_scheduled_tokens={"request-1": 1})
+
+    print_scheduler_summary(scheduler, scheduler_output)
+
+    output = "\n".join(messages)
+    assert "schedule() | scheduler req num: [1, 3, 2, 1, 0, 0]" in output
+    assert "blk num [3, 5, 4]" in output
+    assert "block size [scheduler=8, dyntra_lb=8]" in output
 
 
 def test_print_scheduler_summary_distinguishes_lb_pause_from_preemption(monkeypatch):
@@ -1162,6 +1188,7 @@ def test_print_scheduler_summary_distinguishes_lb_pause_from_preemption(monkeypa
             ),
         ],
         kv_holding_waiting=[],
+        async_kv_waiting=[],
         block_size=8,
         cache_config=SimpleNamespace(block_size=8),
         _lb_paused_req_ids={"lb-paused"},
@@ -1192,6 +1219,7 @@ def test_print_scheduler_summary_uses_effective_attention_block_size(monkeypatch
         ],
         waiting=[],
         kv_holding_waiting=[],
+        async_kv_waiting=[],
         block_size=14080000,
         cache_config=SimpleNamespace(block_size=2048),
     )
@@ -1270,6 +1298,7 @@ def test_print_scheduler_summary_counts_structured_output_waiting(monkeypatch):
             running=[],
             waiting=[],
             kv_holding_waiting=[_diagnostic_request("fsm", grammar_status, 9)],
+            async_kv_waiting=[],
             block_size=8,
             cache_config=SimpleNamespace(block_size=8),
         ),

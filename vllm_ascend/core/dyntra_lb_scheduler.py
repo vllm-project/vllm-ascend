@@ -82,7 +82,7 @@ def diagnostics_enabled(vllm_config: Any) -> bool:
 
 
 def print_scheduler_summary(scheduler: Any, scheduler_output: Any) -> None:
-    waiting_reqs = list(itertools.chain(scheduler.waiting, scheduler.kv_holding_waiting))
+    waiting_reqs = list(itertools.chain(scheduler.waiting, scheduler.kv_holding_waiting, scheduler.async_kv_waiting))
     lb_paused_req_ids: set[str] = getattr(
         scheduler,
         "_lb_paused_req_ids",
@@ -160,6 +160,7 @@ class DyntraLBPolicyMixin(_SchedulerBase):
         self._lb_kv_prefetch_enabled: bool = False
         self._lb_admission_candidates: list[Request] = []
         self._lb_admit_req_ids: set[str] | None = None
+        self._lb_confirmed_sync_req_ids: set[str] = set()
 
     def _waiting_requests_in_schedule_order(self) -> list[Request]:
         # Merge waiting and async_kv_waiting using the same head comparison as
@@ -198,22 +199,35 @@ class DyntraLBPolicyMixin(_SchedulerBase):
                 self._handle_blocked_waiting_request(request)
 
     def _run_lb_kv_prefetch(self) -> set[str]:
-        if self.connector is None or not self._lb_kv_prefetch_enabled:
+        if self.connector is None:
             return set()
         if get_max_async_kv_loads_per_step(self.scheduler_config) or self.scheduler_config.max_num_inflight_kv_loads:
             # When an async KV load cap is configured, defer all async load
             # starts to schedule() so per-step and in-flight limits are
-            # enforced in one place. Trade-off: WAITING requests in
-            # async_kv_waiting still enter LB candidates and consume one
-            # admission slot while starting their load with 0 forward tokens;
-            # excluding them would starve may_load_async false positives when
-            # they fall through to non-async admission.
+            # enforced in one place, and exclude unready async_kv_waiting
+            # requests from LB candidates so _balance_load() will not swap
+            # out running requests for them. Only a contiguous confirmed-sync
+            # prefix at the head of async_kv_waiting is eligible: once an
+            # unready head hits a load cap (take_async_kv=False), schedule()
+            # cannot reach trailing confirmed-sync requests in that queue.
+            not_ready_req_ids: set[str] = set()
+            blocked_behind_unready = False
+            for request in self.async_kv_waiting:
+                if blocked_behind_unready or request.request_id not in self._lb_confirmed_sync_req_ids:
+                    blocked_behind_unready = True
+                    not_ready_req_ids.add(request.request_id)
+            return not_ready_req_ids
+        if not self._lb_kv_prefetch_enabled:
             return set()
 
         kv_prefetch_limit = 2 * self.max_num_running_reqs - len(self.running)
         kv_prefetch_count = 0
         kv_not_ready_req_ids: set[str] = set()
-        requests_to_move: list[Request] = []
+        waiting_req_ids = {request.request_id for request in self.waiting}
+        async_kv_req_ids = {request.request_id for request in self.async_kv_waiting}
+        waiting_to_move: list[Request] = []
+        async_kv_to_move: list[Request] = []
+        requests_to_requeue: list[Request] = []
         for request in self._waiting_requests_in_schedule_order():
             if request.status not in (
                 RequestStatus.WAITING,
@@ -380,13 +394,25 @@ class DyntraLBPolicyMixin(_SchedulerBase):
                 self.aux_output_connector.request_loading(request, num_computed_tokens)
             self._reserve_parked(request)
             self._set_kv_fetch_stage(request, KV_FETCH_IN_PROGRESS)
-            if request in self.waiting:
-                requests_to_move.append(request)
+            if request.request_id in waiting_req_ids:
+                waiting_to_move.append(request)
+                requests_to_requeue.append(request)
+            elif request.request_id in async_kv_req_ids:
+                # Defensive: uncapped prefetch normally sees an empty async_kv_waiting,
+                # but handle it consistently with _waiting_requests_in_schedule_order().
+                async_kv_to_move.append(request)
+                requests_to_requeue.append(request)
+            else:
+                # Already in kv_holding_waiting (e.g. retrying after a failed load
+                # cleared num_computed_tokens); keep deferred_waiting in sync.
+                self.deferred_waiting.add(request)
 
-        if requests_to_move:
-            self.waiting.remove_requests(requests_to_move)
-            for request in requests_to_move:
-                self._enqueue_waiting_request(request)
+        if waiting_to_move:
+            self.waiting.remove_requests(waiting_to_move)
+        if async_kv_to_move:
+            self.async_kv_waiting.remove_requests(async_kv_to_move)
+        for request in requests_to_requeue:
+            self._enqueue_waiting_request(request)
         return kv_not_ready_req_ids
 
     def prepare_dyntra_lb_step(self) -> list[Request]:
@@ -445,6 +471,19 @@ class DyntraLBPolicyMixin(_SchedulerBase):
     def _can_admit_waiting_request(self, request: Request) -> bool:
         return self._lb_admit_req_ids is None or request.request_id in self._lb_admit_req_ids
 
+    def _set_kv_fetch_stage(self, request: Request, stage: str | None) -> None:
+        super()._set_kv_fetch_stage(request, stage)
+        # Upstream passes stage=None after confirming load_kv_async=False (before
+        # popping async_kv_waiting), and a non-None stage when async loading applies.
+        if stage is not None:
+            self._lb_confirmed_sync_req_ids.discard(request.request_id)
+        elif (
+            request.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
+            and self.async_kv_waiting
+            and self.async_kv_waiting.peek_request() is request
+        ):
+            self._lb_confirmed_sync_req_ids.add(request.request_id)
+
     def _preempt_request(
         self,
         request: Request,
@@ -453,6 +492,7 @@ class DyntraLBPolicyMixin(_SchedulerBase):
     ) -> None:
         self._lb_paused_req_ids.discard(request.request_id)
         self._pending_lb_paused_req_ids.discard(request.request_id)
+        self._lb_confirmed_sync_req_ids.discard(request.request_id)
         if hasattr(request, "num_stale_output_tokens"):
             super()._preempt_request(
                 request,
@@ -487,6 +527,7 @@ class DyntraLBPolicyMixin(_SchedulerBase):
         super()._update_after_schedule(scheduler_output)
         for req_id in scheduler_output.num_scheduled_tokens:
             self._lb_paused_req_ids.discard(req_id)
+            self._lb_confirmed_sync_req_ids.discard(req_id)
         if self._pending_lb_paused_req_ids:
             # Evict worker-side RequestState slots for LB-paused requests after
             # KV/EC connector metadata has been built so physical KV blocks stay
@@ -505,6 +546,7 @@ class DyntraLBPolicyMixin(_SchedulerBase):
     ) -> dict[str, Any] | None | tuple[dict[str, Any] | None, dict[str, Any] | None]:
         self._lb_paused_req_ids.discard(request.request_id)
         self._pending_lb_paused_req_ids.discard(request.request_id)
+        self._lb_confirmed_sync_req_ids.discard(request.request_id)
         return super()._free_request(request, delay_free_blocks)
 
 
