@@ -647,7 +647,7 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         # Keep the profiled capacity if automatic KV sizing reduces max_model_len.
         self._kv_gather_capacity = get_sfa_dcp_kv_gather_capacity(self.vllm_config)
 
-    def _kv_gather_workspace(self):
+    def _kv_gather_workspace(self) -> tuple[torch.Tensor, ...]:
         if self.uses_packed_sfa_main_cache:
             row_bytes = self.num_kv_heads * self.sfa_qsfa_packed_kv_head_dim
         else:
@@ -668,6 +668,14 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
     def _forward_dummy(self, hidden_states, output, project_gate, o_capacity):
         if self.pcp_enabled or not self._sharded_indexer:
             self._kv_gather_workspace()
+            # Group outputs remain live until V-up projection, after the indexer
+            # has finished using scratch. Reserve the full query-row capacity.
+            current_workspace_manager().get_simultaneous(
+                (
+                    (self.vllm_config.scheduler_config.max_num_batched_tokens, self.local_num_heads, self.kv_lora_rank),
+                    self.vllm_config.model_config.dtype,
+                )
+            )
         return super()._forward_dummy(hidden_states, output, project_gate, o_capacity)
 
     def _fused_preprocess_type(self) -> PreprocessType | None:
@@ -793,9 +801,9 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
             # An empty receiver still supplies history, but has no attention
             # consumer to join the operation or retain its receive buffers.
             context = attn_metadata.dcp_context.gather_context
+            attn_metadata.dcp_context.gather_context = None
             if context.handle is not None:
                 context.handle.wait()
-            attn_metadata.dcp_context.gather_context = None
 
     def _on_attention_skipped(self, kv_cache, attn_metadata):
         if attn_metadata.dcp_context.kv_gather_batches:
@@ -809,7 +817,10 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         # once, including on an idle receiver, before reusing its workspace.
         batches[0][1].dcp_context.gather_context = context.gather_context
         context.gather_context = None
-        output = torch.zeros_like(ql_nope) if ql_nope is not None else None
+        output = None
+        if ql_nope is not None:
+            output = current_workspace_manager().get_simultaneous((tuple(ql_nope.shape), ql_nope.dtype))[0]
+            output.zero_()
         for rows, batch in batches:
             if batch.num_actual_tokens == 0:
                 pending = batch.dcp_context.gather_context
@@ -1071,8 +1082,7 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
                 actual_seq_lengths_key,
             )
         if dcp_context.kv_gather_block_ids is not None:
-            # Splitting the packed KV buffer leaves non-contiguous inner strides.
-            gathered_kv_cache = tuple(t.contiguous() for t in self._finish_dcp_kv_gather(kv_cache, attn_metadata))
+            gathered_kv_cache = self._finish_dcp_kv_gather(kv_cache, attn_metadata)
             block_table = dcp_context.kv_gather_block_table
             assert block_table is not None
             # The gathered KV cache is complete, so each rank can attend with

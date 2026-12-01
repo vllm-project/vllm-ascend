@@ -141,6 +141,7 @@ def test_whole_request_history_batches_match_full_attention(context, latent, rop
     )
     with patch("vllm_ascend.attention.context_parallel.sfa_cp.current_workspace_manager", return_value=manager):
         impl._kv_gather_workspace()
+        manager.get_simultaneous((tuple(q.shape), q.dtype))
         manager.lock()
         for _ in range(2):
             impl._on_kv_cache_written(kv, metadata)

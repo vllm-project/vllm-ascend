@@ -33,9 +33,9 @@ def _index_select_kv_blocks(
     cache: torch.Tensor, indices: torch.Tensor, *, out: torch.Tensor | None = None
 ) -> torch.Tensor:
     # FP8 block movement must preserve bytes, including NaN bit patterns.
-    return torch.index_select(as_byte_view(cache), 0, indices, out=None if out is None else as_byte_view(out)).view(
-        cache.dtype
-    )
+    if out is None:
+        return torch.index_select(as_byte_view(cache), 0, indices).view(cache.dtype)
+    return torch.index_select(as_byte_view(cache), 0, indices, out=as_byte_view(out)).view(cache.dtype)
 
 
 def build_sfa_dcp_compact_kv_metadata(

@@ -1741,6 +1741,7 @@ def test_sfa_history_batches_keep_whole_requests_and_receiver_rows(local_request
         ),
     ):
         impl._kv_gather_workspace()
+        manager.get_simultaneous((tuple(q.shape), q.dtype))
         manager.lock()
         for _ in range(2):
             impl._on_kv_cache_written(cache, metadata)
@@ -1791,6 +1792,32 @@ def test_sfa_single_history_batch_excludes_stale_pages(async_lengths):
     common = SimpleNamespace(pcp_context=None, num_reqs=2, seq_lens_cpu_upper_bound=lengths)
     assert builder._build_kv_gather_batches(common, metadata, table) is None
     assert metadata.dcp_context.kv_gather_block_ids.tolist() == [2, 7]
+
+
+@pytest.mark.parametrize("pcp,sharded", [(False, False), (True, True), (False, True)])
+def test_sfa_history_workspace_is_profiled_and_reused_after_max_length_fit(pcp, sharded):
+    impl = AscendSFADCPImpl.__new__(AscendSFADCPImpl)
+    impl.pcp_enabled, impl._sharded_indexer = pcp, sharded
+    impl.dcp_size = 2
+    impl._kv_gather_capacity = 16
+    impl.local_num_heads = impl.num_kv_heads = 1
+    impl.kv_lora_rank, impl.qk_rope_head_dim = 4, 2
+    impl.kv_cache_dtype = "auto"
+    impl.enable_sparse_sfa_c8 = impl.enable_sparse_sfa_turboquant = False
+    impl.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=16, dtype=torch.float32),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
+    )
+    hidden, output = torch.empty(8, 4), torch.ones(8, 4)
+    manager = WorkspaceManager(torch.device("cpu"))
+    with patch("vllm_ascend.attention.context_parallel.sfa_cp.current_workspace_manager", return_value=manager):
+        if pcp or not sharded:
+            impl._forward_dummy(hidden, output, None, None)
+        manager.lock()
+        impl.vllm_config.model_config.max_model_len = 8
+        # A missing reservation or a changed persistent key fails after lock.
+        impl._forward_dummy(hidden, output, None, None)
+        assert torch.count_nonzero(output) == 0
 
 
 def test_sfa_dcp_local_sequence_lengths_follow_interleave_layout() -> None:
