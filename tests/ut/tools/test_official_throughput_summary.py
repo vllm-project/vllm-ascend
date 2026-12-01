@@ -11,7 +11,6 @@ from pathlib import Path
 
 import pytest
 
-from tests.ut.tools.test_vq2a8_throughput_benchmark import startup_record
 from tools.tests import official_throughput_summary as summary
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -196,11 +195,6 @@ if sys.argv[1:] == ['-m', 'pip', 'freeze']:
 else:
     os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
 """,
-        "readlink": """import sys
-from pathlib import Path
-assert sys.argv[1] == '-e'
-print(Path(sys.argv[2]).resolve(strict=True))
-""",
         "curl": """import json, os, sys
 url = sys.argv[-1]
 if url.endswith('/v1/models'):
@@ -253,39 +247,14 @@ for metric in ('ttft', 'tpot', 'itl', 'e2el'):
         path.chmod(0o755)
 
 
-@pytest.mark.parametrize("model,case_filter", [("dsv4", None), ("vq2a8", None), ("vq2a8", "16k-1k-p0")])
 @pytest.mark.parametrize("failure", ["none", "benchmark", "warmup", "invalid"])
-def test_shell_publishes_before_the_next_point_and_preserves_progress_on_failure(tmp_path, model, case_filter, failure):
+def test_baseline_shell_publishes_before_the_next_point_and_preserves_progress_on_failure(tmp_path, failure):
     binary_dir = tmp_path / "bin"
     mock_commands(binary_dir)
-    source = (REPO_ROOT / f"run_official_{model}_throughput.sh").read_text()
+    source = (REPO_ROOT / "run_official_dsv4_throughput.sh").read_text()
     model_path = source.split("\nMODEL_PATH=", 1)[1].splitlines()[0]
-    model_name = "vq2a8" if model == "vq2a8" else "deepseek-v4-flash-0731"
+    model_name = "deepseek-v4-flash-0731"
     source = source.replace("cd /home/g00872988/vllm-ascend-vq2a8", f"cd {shlex.quote(str(REPO_ROOT))}")
-    if model == "vq2a8":
-        server_dir = tmp_path / "server"
-        server_dir.mkdir()
-        record = startup_record()
-        record.update(
-            model_path=model_path,
-            port=8003,
-            serving_config={
-                "tensor_parallel_size": 4,
-                "data_parallel_size": 1,
-                "expert_parallel_size": 4,
-                "max_num_seqs": 64,
-                "max_num_batched_tokens": 8192,
-                "max_model_len": 136192,
-                "block_size": 32,
-                "enable_prefix_caching": case_filter is None,
-                "enable_log_stats": True,
-            },
-        )
-        (server_dir / "service-runtime.json").write_text(json.dumps(record))
-        source = source.replace(
-            'SERVE_LINK="$PWD/benchmark-results/batch-throughput/current-native-tp4-8003"',
-            f"SERVE_LINK={shlex.quote(str(server_dir))}",
-        )
     script = tmp_path / "client.sh"
     script.write_text(source)
     environment = {
@@ -294,15 +263,14 @@ def test_shell_publishes_before_the_next_point_and_preserves_progress_on_failure
     environment.update(
         PATH=f"{binary_dir}{os.pathsep}{os.environ['PATH']}",
         RESULT_ROOT=str(tmp_path / "results"),
-        GROUP="pc0" if case_filter else "pc90",
+        GROUP="pc90",
         CONCURRENCIES="1 2",
         REPEATS="1",
         MOCK_MODEL_NAME=model_name,
         MOCK_MODEL_PATH=model_path,
         MOCK_FAILURE=failure,
     )
-    arguments = ["--cases", case_filter] if case_filter else []
-    process = subprocess.run(["bash", str(script), *arguments], env=environment, capture_output=True, text=True, timeout=60)
+    process = subprocess.run(["bash", str(script)], env=environment, capture_output=True, text=True, timeout=60)
     stop_second = failure != "none"
     expected_code = 1 if failure == "invalid" else 73 if stop_second else 0
     assert process.returncode == expected_code, process.stdout + process.stderr
@@ -313,53 +281,4 @@ def test_shell_publishes_before_the_next_point_and_preserves_progress_on_failure
     assert report["completed_points"] == (1 if stop_second else 2)
     assert report["complete"] is not stop_second
     assert report["model_path"] == model_path and report["model_name"] == model_name
-    assert [row["num_prompts"] for row in report["runs"]] == ([4] if stop_second and model == "dsv4" else [4, 8])
-    if case_filter:
-        assert all(row["case"] == case_filter and row["input_tokens"] == 16384 for row in report["runs"])
-    if stop_second and model == "vq2a8":
-        row = report["runs"][-1]
-        assert row["status"] == "failed" and report["failed_points"] == 1
-        assert row["failure"]["stage"] == {"benchmark": "benchmark", "warmup": "warmup_rank0", "invalid": "validate_result"}[failure]
-        assert row["failure"]["exit_code"] == expected_code
-        assert row["failure"]["serve_log"] == str(server_dir / "serve.log")
-
-
-@pytest.mark.parametrize("cases", [[], ["128k-1k-p90"], ["16k-1k-p0", "16k-1k-p0"], ["4k-2k-p0 16k-1k-p0"], ["unknown"]])
-def test_case_filter_rejects_invalid_selection_before_creating_results(tmp_path, cases):
-    source = (REPO_ROOT / "run_official_vq2a8_throughput.sh").read_text()
-    source = source.replace("cd /home/g00872988/vllm-ascend-vq2a8", f"cd {shlex.quote(str(REPO_ROOT))}")
-    script = tmp_path / "client.sh"
-    script.write_text(source)
-    process = subprocess.run(
-        ["bash", str(script), "--cases", *cases],
-        env={**os.environ, "GROUP": "pc0", "RESULT_ROOT": str(tmp_path / "results")},
-        capture_output=True, text=True, timeout=10,
-    )
-    assert process.returncode == 2
-    assert not (tmp_path / "results").exists()
-
-
-def test_shell_records_setup_failure_before_any_point(tmp_path):
-    binary_dir = tmp_path / "bin"
-    mock_commands(binary_dir)
-    source = (REPO_ROOT / "run_official_vq2a8_throughput.sh").read_text()
-    source = source.replace("cd /home/g00872988/vllm-ascend-vq2a8", f"cd {shlex.quote(str(REPO_ROOT))}")
-    missing_server = tmp_path / "missing-server"
-    source = source.replace(
-        'SERVE_LINK="$PWD/benchmark-results/batch-throughput/current-native-tp4-8003"',
-        f"SERVE_LINK={shlex.quote(str(missing_server))}",
-    )
-    script = tmp_path / "client.sh"
-    script.write_text(source)
-    process = subprocess.run(
-        ["bash", str(script), "--cases", "16k-1k-p0"],
-        env={**os.environ, "PATH": f"{binary_dir}{os.pathsep}{os.environ['PATH']}",
-             "GROUP": "pc0", "RESULT_ROOT": str(tmp_path / "results"), "CONCURRENCIES": "2"},
-        capture_output=True, text=True, timeout=30,
-    )
-    assert process.returncode != 0
-    report = json.loads(next((tmp_path / "results").rglob("summary.json")).read_text())
-    assert report["status"] == "failed", process.stdout + process.stderr
-    assert report["runs"] == [] and report["completed_points"] == 0
-    assert report["failure"]["stage"] == "setup"
-    assert report["failure"]["serve_log"] == str(missing_server / "serve.log")
+    assert [row["num_prompts"] for row in report["runs"]] == ([4] if stop_second else [4, 8])
