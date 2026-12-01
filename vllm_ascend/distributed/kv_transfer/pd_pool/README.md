@@ -197,8 +197,10 @@ into an older upstream installation does not establish compatibility.
 
 Target objects retain their original layout. MTP layers and their auxiliary
 indexer layers use separate draft objects. A reusable draft block is keyed by
-the following prefix hash because MTP shifts its input by one token. If the
-handoff boundary lacks that hash, the final draft block uses the prompt
-digest and block end. Allocator group numbers are excluded from object
+the current full-block hash and the subsequent input actually consumed by the
+drafter (one token for GLM-5.3-Flash). Changes later in the next block permit
+reuse. At the end of the published prompt, a block without enough lookahead
+uses the prompt digest and block end for the handoff. Deploy the MTP v2
+protocol on both endpoints together. Allocator group numbers are excluded from object
 identity. The scheduler manifest includes groups restored by the active
 connector.

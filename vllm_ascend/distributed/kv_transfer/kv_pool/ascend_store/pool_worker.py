@@ -1311,6 +1311,7 @@ class BaseKVPoolWorker(ABC):
         kv_cache_group_ids: list[int] | None = None,
         use_layerwise: bool = False,
         hbm_hit_tokens: int = 0,
+        draft_suffixes: list[int | str] | None = None,
     ) -> StoreLookupResult:
         """
         Checks the existence of KV cache of the tokens from the cache engine.
@@ -1318,7 +1319,7 @@ class BaseKVPoolWorker(ABC):
         :return: Recoverable prefix length and per-group tail-key boundaries.
         """
         if self.shared_pool is not None:
-            return StoreLookupResult(self.shared_pool.lookup(token_len, block_hashes))
+            return StoreLookupResult(self.shared_pool.lookup(token_len, block_hashes, draft_suffixes or ()))
         try:
             hits: list[list[int]] = []
             max_hit_position = self.max_model_len

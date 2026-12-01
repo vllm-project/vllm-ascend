@@ -17,7 +17,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
 )
 
 POOL_PD_PROTOCOL = "ascend_shared_v2"
-POOL_PD_MTP_PROTOCOL = "ascend_shared_mtp_v1"
+POOL_PD_MTP_PROTOCOL = "ascend_shared_mtp_v2"
 
 
 def _encode_prompt_tokens(tokens: list[int]) -> bytes:
@@ -68,6 +68,7 @@ class PoolPDRequest:
     handoff_ttl_s: float = 0
     unhashed_block_ids: list[list[int]] | None = None
     load_error: str | None = None
+    draft_key_suffixes: list[int | str] = field(default_factory=list)
 
 
 @dataclass

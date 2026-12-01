@@ -42,6 +42,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import (
     MemcacheStoreLayoutIO,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout import RequestStateLayout, SharedPoolLayout
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_mtp import draft_block_digest, transfers_mtp_cache
 
 
 def group_specs(group):
@@ -59,24 +60,6 @@ def target_group_specs(group, draft_names=()):
         for name, item in group_specs(group).items()
         if not getattr(item, "is_draft", False) and name not in draft_names
     }
-
-
-def transfers_mtp_cache(config):
-    transfer = config.kv_transfer_config
-    speculative = getattr(config, "speculative_config", None)
-    return (
-        getattr(transfer, "kv_connector", None) == "LayerwisePoolConnector"
-        and getattr(speculative, "method", None) == "mtp"
-    )
-
-
-def draft_block_digest(hashes, block_hash_index):
-    # The MTP input at the last slot is shifted by one token. The following
-    # prefix hash commits to that token as well as the complete current block.
-    next_index = block_hash_index + 1
-    if next_index < len(hashes):
-        return "mtp_" + block_hash_to_str(hashes[next_index])
-    return None
 
 
 def shared_draft_names(cache_config):
@@ -507,10 +490,9 @@ class SharedPoolTransfer:
             # immutable source block. Local APC blocks preceding it are skipped.
             first = math.ceil(start / layout.chunk_size) if writing else start // layout.chunk_size
             if writing and request.published_prompt_end:
-                # MTP's next-token hash can become available only after D
-                # starts computing. Only skip keys P could have published.
-                published = request.published_prompt_end - (layout.hash_block_size if draft else 0)
-                first = max(first, published // layout.chunk_size)
+                # D may publish newly completed pages. A private terminal
+                # draft page already received from P has no verified suffix.
+                first = max(first, request.published_prompt_end // layout.chunk_size)
             last = length // layout.chunk_size if writing else math.ceil(length / layout.chunk_size)
             # Core can move an aligned checkpoint off the request's live page
             # during CoW and report it in a later, boundary-only save.
@@ -550,11 +532,11 @@ class SharedPoolTransfer:
                         continue
                     raise ValueError("Shared full-attention object cannot reference a null block")
                 if draft:
-                    digest = draft_block_digest(request.block_hashes, hash_index)
+                    digest = draft_block_digest(request.block_hashes, hash_index, request.draft_key_suffixes)
                     if digest is None:
                         if writing:
                             continue  # The terminal block can only be published by PD.
-                        raise ValueError("Shared MTP prefix is missing its next-token hash")
+                        raise ValueError("Shared MTP prefix is missing its prefill lookahead")
                 else:
                     digest = block_hash_to_str(request.block_hashes[hash_index])
                 yield layout, index * layout.chunk_size, block, digest
@@ -860,7 +842,7 @@ class SharedPoolTransfer:
         finally:
             self._abort_all()
 
-    def lookup(self, token_len, hashes):
+    def lookup(self, token_len, hashes, draft_suffixes=()):
         if not self.layouts:
             return 0
         layouts = [(layout, draft) for _, layout, draft in self.prefix_layouts()]
@@ -871,7 +853,11 @@ class SharedPoolTransfer:
             hash_index = end // layout.hash_block_size - 1
             if hash_index >= len(hashes):
                 return False
-            digest = draft_block_digest(hashes, hash_index) if draft else block_hash_to_str(hashes[hash_index])
+            digest = (
+                draft_block_digest(hashes, hash_index, draft_suffixes)
+                if draft
+                else block_hash_to_str(hashes[hash_index])
+            )
             if digest is None:
                 return False
             keys = [layout.key(shard, digest) for shard in range(layout.store_tp)]

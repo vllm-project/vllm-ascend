@@ -14,7 +14,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import (
     MemCacheAllocationError,
     MemcacheStoreLayoutIO,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer import draft_block_digest
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_mtp import draft_block_digest
 from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import PoolPDWorkerMetadata
 
 _HANDOFF_LEASE_GRACE_S = 30.0
@@ -90,11 +90,7 @@ class PoolPDWorker:
                     end = (index + 1) * layout.chunk_size
                     hash_index = end // layout.hash_block_size - 1
                     if draft:
-                        digest = (
-                            draft_block_digest(request.block_hashes, hash_index)
-                            if end + layout.hash_block_size <= cache_end
-                            else None
-                        )
+                        digest = draft_block_digest(request.block_hashes, hash_index, request.draft_key_suffixes)
                         if digest is None:
                             digest = f"pd_mtp_{end}_{request.prompt_digest}"
                         elif tail_only:

@@ -1026,6 +1026,8 @@ class ReqMeta:
 
     block_hashes: list[BlockHash]
 
+    draft_key_suffixes: list[int | str]
+
     # First token that has not been saved before this metadata was built.
     save_start_token: int = 0
     # Exact producer-computed boundary for an admitted shared PD handoff.
@@ -1107,6 +1109,7 @@ class ReqMeta:
         publish_partial_tail: bool = False,
         computed_prefix_tokens: int = 0,
         *,
+        draft_key_suffixes: list[int | str] | None = None,
         published_prompt_end: int = 0,
         shared_pool_prefix_end: int = 0,
     ) -> None:
@@ -1118,6 +1121,7 @@ class ReqMeta:
         self.target_token_len = token_len_chunk if target_token_len is None else target_token_len
         self.save_start_token = save_start_token
         self.published_prompt_end = published_prompt_end
+        self.draft_key_suffixes = draft_key_suffixes or []
         self.shared_pool_prefix_end = shared_pool_prefix_end
         self.computed_prefix_tokens = computed_prefix_tokens
         if block_ids_by_group is None:

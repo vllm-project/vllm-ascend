@@ -8,6 +8,7 @@ from vllm.logger import logger
 from vllm.v1.request import RequestStatus
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import truncate_request_for_prefill
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_mtp import draft_key_suffixes
 from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import (
     POOL_PD_MTP_PROTOCOL,
     POOL_PD_PROTOCOL,
@@ -126,6 +127,7 @@ class PoolPDScheduler:
         if identity is None:
             identity = (len(request.prompt_token_ids), prompt_digest(request))
         length, digest = identity
+        cache_end = self._cache_tokens(length)
         return PoolPDRequest(
             request.request_id,
             length,
@@ -133,8 +135,13 @@ class PoolPDScheduler:
             [list(group) for group in blocks],
             list(request.block_hashes),
             local,
-            self._cache_tokens(length),
+            cache_end,
             self.handoff_ttl_s if (request.kv_transfer_params or {}).get("do_remote_decode") else 0,
+            draft_key_suffixes=(
+                draft_key_suffixes(request, self.pool.hash_block_size, self.pool.shared_mtp_lookahead, cache_end)
+                if self.transfer_mtp
+                else []
+            ),
         )
 
     def build_connector_meta(self, output):
@@ -145,20 +152,20 @@ class PoolPDScheduler:
         for rid in output.finished_req_ids:
             self.pd_load_requests.discard(rid)
             self.original_prompts.pop(rid, None)
-            self.requests.pop(rid, None)
             self.matches.pop(rid, None)
             self.published_prompt_ends.pop(rid, None)
             self.receives.pop(rid, None)
         for rid in output.preempted_req_ids or ():
             self.receives.pop(rid, None)
-        # A draft block is reusable only if P knew its following prefix
-        # hash. Leave that boundary eligible to publish under its regular key.
-        writeback_starts = self.published_prompt_ends
-        if writeback_starts and self.transfer_mtp:
-            writeback_starts = {rid: max(0, end - self.pool.hash_block_size) for rid, end in writeback_starts.items()}
-        pool_meta = self.pool.build_connector_meta(output, writeback_starts=writeback_starts)
+        pool_meta = self.pool.build_connector_meta(output, writeback_starts=self.published_prompt_ends)
         for req in pool_meta.requests:
             req.published_prompt_end = self.published_prompt_ends.get(req.req_id, 0)
+            if self.transfer_mtp:
+                req.draft_key_suffixes = draft_key_suffixes(
+                    self.requests[req.req_id], self.pool.hash_block_size, self.pool.shared_mtp_lookahead
+                )
+        for rid in output.finished_req_ids:
+            self.requests.pop(rid, None)
         metadata = PoolPDMetadata(pool_meta, list(self.receives.values()))
         self.receives.clear()
         for rid, scheduled in output.num_scheduled_tokens.items():

@@ -268,7 +268,7 @@ def saved_request():
     )
 
 
-def test_pd_decode_only_prepares_new_mtp_keys(monkeypatch):
+def test_pd_decode_skips_published_pages_including_private_terminal_draft(monkeypatch):
     writer, _ = transfer(MemoryBackend(), 2, 0, False, True, mtp=True)
     request = ReqMeta(
         "d",
@@ -287,9 +287,15 @@ def test_pd_decode_only_prepares_new_mtp_keys(monkeypatch):
     writer.finish_step()
 
     request.block_hashes.append(b"hash6")
+    request.draft_key_suffixes = [2, 4]
+    assert not writer._plans(request, writing=True)
+    request.block_ids_by_group = [[1, 2]]
+    request.block_hashes.append(b"hash8")
+    request.draft_key_suffixes.extend([6, 8])
+    request.save_end_token = 8
     plans = writer._plans(request, writing=True)
-    assert plans
-    assert {segment.owner for plan in plans for segment in plan.ranges} == {"draft.attn"}
+    assert plans and all(b"hash4".hex() not in plan.key for plan in plans)
+    assert "draft.attn" in {segment.owner for plan in plans for segment in plan.ranges}
     writer.close()
 
 
