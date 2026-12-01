@@ -786,6 +786,64 @@ def test_prefill_mask_is_reused_without_mutating_layer_topk(
     torch.testing.assert_close(mask, expected_mask)
 
 
+def test_c8_overlap_routes_mixed_decode_prefix_then_pure_decode(prefill_mask_builder, monkeypatch):
+    metadata = prefill_mask_builder([0, 1, 5], 8, num_decodes=1)
+    metadata.hisparse_for_capture = False
+    metadata.req_id_per_token[:] = torch.tensor([0, 1, 1, 1, 1, 1, 1, 1])
+    monkeypatch.setattr(
+        sfa_hisparse, "get_forward_context", lambda: NS(cudagraph_runtime_mode=sfa_hisparse.CUDAGraphMode.NONE)
+    )
+    physical = torch.tensor([[11]], dtype=torch.int32)
+    plan, host = object(), object()
+    key_length = torch.tensor([2048], dtype=torch.int32)
+    readiness_records = []
+    impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
+    impl.index_group_index = 0
+    impl.index_group = NS(set_logical_topk_ready=readiness_records.append, physical_kv_cache=lambda index: None)
+    impl.enable_sparse_sfa_c8 = True
+    impl.hisparse_cache = NS(
+        source_block_table=metadata.block_table,
+        swap_in=lambda *args, **kwargs: pytest.fail("Eligible mixed decode used the separate gather"),
+        runtime=NS(cache_ops=NS(attention_lengths=(torch.arange(9, dtype=torch.int32), key_length))),
+        dummy_batch=False,
+        draft_layer=False,
+    )
+
+    def swap_in(request_ids, selected_topk, block_size, valid_rows):
+        assert request_ids.tolist() == [0]
+        assert selected_topk.tolist() == [[0]]
+        assert block_size == 128
+        assert valid_rows.tolist() == [1]
+        return physical, plan, host
+
+    def decode(query, rope, cache, indices, *, indices_are_mapped, lengths, overlap_inputs):
+        assert indices is physical
+        assert indices_are_mapped
+        assert lengths[0].tolist() == [1] and lengths[1] is key_length
+        assert overlap_inputs == (plan, host)
+        return query + 100
+
+    def prefill(query, rope, selected_topk, *args):
+        assert selected_topk.flatten().tolist() == [1, 2, 3, 4, -1, -1, -1]
+        return query + 200
+
+    impl.ascend_hisparse_cache_handle = NS(swap_in=swap_in)
+    impl._c8_physical_attention = decode
+    impl._try_c8_resident_prefill = prefill
+    query = torch.arange(8).view(8, 1, 1)
+    topk = torch.arange(8, dtype=torch.int32).view(8, 1)
+    result = impl._execute_sparse_flash_attention_process(query, None, None, topk, metadata, None, None)
+    assert result.flatten().tolist() == [100, 201, 202, 203, 204, 205, 206, 207]
+    assert readiness_records == [0]
+
+    pure = prefill_mask_builder([0, 1], 1, num_decodes=1)
+    pure.hisparse_for_capture = True
+    pure.req_id_per_token.zero_()
+    result = impl._execute_sparse_flash_attention_process(query[:1], None, None, topk[:1], pure, None, None)
+    assert result.flatten().tolist() == [100]
+    assert readiness_records == [0]
+
+
 def test_prefill_mask_refreshes_for_new_batches_and_draft_owners(prefill_mask_builder):
     first = prefill_mask_builder([0, 7], 8)
     second = prefill_mask_builder([0, 2], 8)

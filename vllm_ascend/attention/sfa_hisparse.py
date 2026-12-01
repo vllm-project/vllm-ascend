@@ -736,12 +736,30 @@ class AscendHiSparseImpl(AscendSFAImpl):
         if metadata.num_prefills:
             assert metadata.prefill_valid_token_mask is not None
             logical = torch.where(metadata.prefill_valid_token_mask[: logical.shape[0]], logical, -1)
-        # Decode's resolver already masks graph padding from this same device
-        # scalar. Keep that validation at the producer of physical indices.
-        self.index_group.set_logical_topk_ready(self.index_group_index)
-        outputs = []
         num_decode = metadata.num_decode_tokens
         cache = self.hisparse_cache
+        overlap = self.ascend_hisparse_cache_handle
+        # Mixed eager batches can fuse the single-token decode prefix. The
+        # prefill suffix still uses its own Resident or Host staging path.
+        use_overlap = (
+            overlap is not None
+            and num_decode > 0
+            and 0 < ql_nope.shape[1] <= 64
+            and (
+                not metadata.num_prefills
+                or (
+                    num_decode == metadata.num_decodes
+                    and not metadata.hisparse_for_capture
+                    and not cache.dummy_batch
+                    and not cache.draft_layer
+                    and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.NONE
+                )
+            )
+        )
+        # Fused pure decode resolves and consumes the plan on the same stream.
+        if not use_overlap or metadata.num_prefills:
+            self.index_group.set_logical_topk_ready(self.index_group_index)
+        outputs = []
         if num_decode:
             assert cache.source_block_table is not None
             request_ids = metadata.req_id_per_token[:num_decode]
@@ -749,12 +767,14 @@ class AscendHiSparseImpl(AscendSFAImpl):
             decode_query = ql_nope[:num_decode]
             decode_rope = q_pe[:num_decode] if q_pe is not None else None
             physical_cache = self.index_group.physical_kv_cache(self.index_group_index)
-            overlap = self.ascend_hisparse_cache_handle
             lengths = None
             if self.enable_sparse_sfa_c8:
                 query_lengths, key_length = cache.runtime.cache_ops.attention_lengths
                 lengths = query_lengths[num_decode : num_decode + 1], key_length
-            if overlap is not None and not metadata.num_prefills and 0 < decode_query.shape[1] <= 64:
+            if use_overlap:
+                assert overlap is not None
+                if metadata.num_prefills:
+                    valid_rows = metadata.query_start_loc[metadata.num_decodes : metadata.num_decodes + 1]
                 physical, plan, host = overlap.swap_in(
                     request_ids, logical[:num_decode], metadata.block_size, valid_rows
                 )
@@ -770,7 +790,6 @@ class AscendHiSparseImpl(AscendSFAImpl):
                     )
                 )
             else:
-                # Keep mixed batches on the existing NPU resolver and gather.
                 physical = cache.swap_in(
                     request_ids,
                     block_table=cache.source_block_table,
