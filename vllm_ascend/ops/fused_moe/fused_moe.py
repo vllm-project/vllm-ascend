@@ -149,7 +149,10 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             )
             if getattr(self, "_deepgemm_mega_moe", False):
                 routed_experts._deepgemm_mega_moe_shared_experts = weakref.ref(self.ascend_shared_experts)
-            if self._can_overlap_sp_shared_with(self.routed_input_transform):
+                # DeepGEMM includes shared experts in its sole tensor output.
+                # The shared-op fake promises a second tensor during tracing.
+                self._forward_entry = torch.ops.vllm.moe_forward
+            elif self._can_overlap_sp_shared_with(self.routed_input_transform):
                 self._forward_entry = torch.ops.vllm.ascend_moe_forward_shared_sp
 
         # Communication objects are shared across MoE layers. Keep the bound
@@ -530,7 +533,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                 )
                 if self.ascend_shared_experts is not None:
                     routed_out, _ = result
-                    return None, routed_out
+                    return routed_out
                 return result
             if self.ascend_shared_experts is None:
                 if self.is_internal_router:
