@@ -72,15 +72,14 @@ def _run(model: str, revision: str, prompt: str, *, expert_parallel: bool) -> di
         "speculative_config": {"method": "qwen3_5_mtp", "num_speculative_tokens": 1},
         "revision": revision,
     }
-    params = SamplingParams(max_tokens=MAX_TOKENS, temperature=0.0, top_p=1.0, top_k=0,
-                            logprobs=20, seed=1234)
-    with patch.dict(os.environ, _ENVS):
-        with VllmRunner(model, **kwargs) as runner:
-            output = runner.model.generate([prompt], params)[0].outputs[0]
+    params = SamplingParams(max_tokens=MAX_TOKENS, temperature=0.0, top_p=1.0, top_k=0, logprobs=20, seed=1234)
+    with patch.dict(os.environ, _ENVS), VllmRunner(model, **kwargs) as runner:
+        output = runner.model.generate([prompt], params)[0].outputs[0]
     return {
         "token_ids": list(output.token_ids),
-        "logprobs": [{str(token_id): value.logprob for token_id, value in step.items()}
-                     for step in (output.logprobs or [])],
+        "logprobs": [
+            {str(token_id): value.logprob for token_id, value in step.items()} for step in (output.logprobs or [])
+        ],
     }
 
 

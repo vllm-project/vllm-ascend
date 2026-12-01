@@ -113,14 +113,13 @@ def _sampling_params(greedy: bool = True) -> SamplingParams:
 
 
 def _collect(prompts: list[str], tp: int, graph_mode: str, batched: bool) -> list[dict]:
-    with patch.dict(os.environ, _COMMON_ENVS):
-        with VllmRunner(MODEL, **_runner_kwargs(tp, graph_mode)) as runner:
-            if batched:
-                outputs = runner.model.generate(prompts, _sampling_params())
-            else:
-                outputs = []
-                for prompt in prompts:
-                    outputs.extend(runner.model.generate([prompt], _sampling_params()))
+    with patch.dict(os.environ, _COMMON_ENVS), VllmRunner(MODEL, **_runner_kwargs(tp, graph_mode)) as runner:
+        if batched:
+            outputs = runner.model.generate(prompts, _sampling_params())
+        else:
+            outputs = []
+            for prompt in prompts:
+                outputs.extend(runner.model.generate([prompt], _sampling_params()))
     return [
         {
             "text": output.outputs[0].text,
@@ -225,7 +224,6 @@ def test_qwen3_6_moe_batch1_matches_golden(graph_mode: str) -> None:
     )
 
 
-
 @pytest.mark.e2e_model(MODEL)
 @pytest.mark.e2e_coverage(
     arch="moe",
@@ -277,22 +275,19 @@ def test_qwen3_6_moe_non_greedy_is_reproducible_within_runner() -> None:
     pins the part that can be asserted. Cross-runner sampled agreement stays
     tracked in #21742 rather than being silently skipped.
     """
-    params = SamplingParams(
-        max_tokens=MAX_TOKENS, temperature=0.8, top_p=0.95, top_k=20, seed=1234, logprobs=20
-    )
-    with patch.dict(os.environ, _COMMON_ENVS):
-        with VllmRunner(MODEL, **_runner_kwargs(tp=1, graph_mode="eager")) as runner:
-            first = runner.model.generate([PROMPT_MAIN], params)[0].outputs[0]
-            second = runner.model.generate([PROMPT_MAIN], params)[0].outputs[0]
+    params = SamplingParams(max_tokens=MAX_TOKENS, temperature=0.8, top_p=0.95, top_k=20, seed=1234, logprobs=20)
+    with (
+        patch.dict(os.environ, _COMMON_ENVS),
+        VllmRunner(MODEL, **_runner_kwargs(tp=1, graph_mode="eager")) as runner,
+    ):
+        first = runner.model.generate([PROMPT_MAIN], params)[0].outputs[0]
+        second = runner.model.generate([PROMPT_MAIN], params)[0].outputs[0]
 
     assert first.token_ids, "seeded sampling returned no tokens"
     assert first.logprobs is not None and len(first.logprobs) == len(first.token_ids)
     assert list(first.token_ids) == list(second.token_ids), (
-        "seeded sampling is not reproducible within one runner: "
-        f"{list(first.token_ids)} vs {list(second.token_ids)}"
+        f"seeded sampling is not reproducible within one runner: {list(first.token_ids)} vs {list(second.token_ids)}"
     )
-
-
 
 
 @pytest.mark.e2e_model(MODEL_DENSE)
@@ -315,13 +310,13 @@ def test_qwen3_6_dense_batch1_matches_golden() -> None:
     # greater than 0"), so it must be off for this representative.
     kwargs["enable_expert_parallel"] = False
     kwargs["revision"] = MODEL_DENSE_REVISION
-    with patch.dict(os.environ, _COMMON_ENVS):
-        with VllmRunner(MODEL_DENSE, **kwargs) as runner:
-            output = runner.model.generate([golden["prompt"]], _sampling_params())[0].outputs[0]
+    with patch.dict(os.environ, _COMMON_ENVS), VllmRunner(MODEL_DENSE, **kwargs) as runner:
+        output = runner.model.generate([golden["prompt"]], _sampling_params())[0].outputs[0]
     observed = {
         "token_ids": list(output.token_ids),
-        "logprobs": [{str(token_id): value.logprob for token_id, value in step.items()}
-                     for step in (output.logprobs or [])],
+        "logprobs": [
+            {str(token_id): value.logprob for token_id, value in step.items()} for step in (output.logprobs or [])
+        ],
     }
     _assert_logprobs_populated(observed, key)
     stats = _deltas_vs_golden(golden, observed)
@@ -383,10 +378,12 @@ def test_qwen3_6_moe_prompt_exceeds_max_model_len() -> None:
     kwargs = _runner_kwargs(tp=1, graph_mode="eager")
     kwargs["max_model_len"] = 1024
     runner = VllmRunner(MODEL, **kwargs)
-    with patch.dict(os.environ, _COMMON_ENVS):
-        with runner as model_runner:
-            with pytest.raises(Exception, match="maximum context length"):
-                model_runner.model.generate(["token " * 4000], _sampling_params())
+    with (
+        patch.dict(os.environ, _COMMON_ENVS),
+        runner as model_runner,
+        pytest.raises(Exception, match="maximum context length"),
+    ):
+        model_runner.model.generate(["token " * 4000], _sampling_params())
 
 
 @pytest.mark.e2e_model(MODEL)
@@ -426,9 +423,11 @@ def test_qwen3_6_moe_multimodal_identifies_red_image() -> None:
     # The model emits a reasoning preamble before the answer, so 8 tokens is not
     # enough to reach the colour; 64 tokens lands inside the first sentence pair.
     params = SamplingParams(max_tokens=64, temperature=0.0)
-    with patch.dict(os.environ, _COMMON_ENVS):
-        with VllmRunner(MODEL, **_runner_kwargs(tp=1, graph_mode="eager")) as model_runner:
-            output = model_runner.model.chat(messages, params)[0]
+    with (
+        patch.dict(os.environ, _COMMON_ENVS),
+        VllmRunner(MODEL, **_runner_kwargs(tp=1, graph_mode="eager")) as model_runner,
+    ):
+        output = model_runner.model.chat(messages, params)[0]
     text = output.outputs[0].text.strip().lower()
     assert text, "multimodal request returned an empty response"
     assert "red" in text, f"image content was not recognised, response={text!r}"

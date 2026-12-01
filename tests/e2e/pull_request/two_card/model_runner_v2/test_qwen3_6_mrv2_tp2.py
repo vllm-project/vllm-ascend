@@ -74,15 +74,13 @@ def _load_golden(key: str) -> dict:
 
 def _collect(prompt: str) -> dict:
     params = SamplingParams(max_tokens=MAX_TOKENS, temperature=0.0, top_p=1.0, top_k=0, logprobs=20, seed=1234)
-    with patch.dict(os.environ, _COMMON_ENVS):
-        with VllmRunner(MODEL, **_runner_kwargs()) as runner:
-            output = runner.model.generate([prompt], params)[0]
+    with patch.dict(os.environ, _COMMON_ENVS), VllmRunner(MODEL, **_runner_kwargs()) as runner:
+        output = runner.model.generate([prompt], params)[0]
     completion = output.outputs[0]
     return {
         "token_ids": list(completion.token_ids),
         "logprobs": [
-            {str(token_id): value.logprob for token_id, value in step.items()}
-            for step in (completion.logprobs or [])
+            {str(token_id): value.logprob for token_id, value in step.items()} for step in (completion.logprobs or [])
         ],
     }
 
@@ -153,7 +151,9 @@ def test_qwen3_6_moe_tp_exceeds_devices_reports_clear_error() -> None:
     without depending on how many cards the host happens to have.
     """
     kwargs = _runner_kwargs() | {"tensor_parallel_size": 4, "enable_expert_parallel": False}
-    with patch.dict(os.environ, _COMMON_ENVS):
-        with pytest.raises(Exception, match=r"(?i)(device|world.?size|tensor.?parallel|card)"):
-            with VllmRunner(MODEL, **kwargs):
-                pass
+    with (
+        patch.dict(os.environ, _COMMON_ENVS),
+        pytest.raises(Exception, match=r"(?i)(device|world.?size|tensor.?parallel|card)"),
+        VllmRunner(MODEL, **kwargs),
+    ):
+        pass
