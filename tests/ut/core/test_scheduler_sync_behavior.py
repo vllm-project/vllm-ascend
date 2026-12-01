@@ -598,6 +598,68 @@ def test_dyntra_lb_sync_to_async_flip_avoids_waiting_hol_blocking(
     assert scheduler.prepare_dyntra_lb_step() == []
 
 
+@pytest.mark.parametrize("scheduler_cls", [DyntraLBScheduler, DyntraLBRecomputeScheduler])
+def test_dyntra_lb_clears_confirmed_sync_on_ext_tokens_none(
+    scheduler_cls: type[Any],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A sync-confirmed request turning ext_tokens=None must be cleared from LB candidates and recover cleanly."""
+    block_size = 16
+    scheduler = _make_scheduler(
+        scheduler_cls,
+        max_num_seqs=4,
+        max_num_batched_tokens=512,
+        block_size=block_size,
+        max_num_inflight_kv_loads=1,
+    )
+    scheduler._lb_kv_prefetch_enabled = True
+
+    req = create_request(1, num_tokens=block_size * 2, block_size=block_size, do_remote_prefill=True)
+    match_result: tuple[int | None, bool] = (0, False)
+    monkeypatch.setattr(
+        scheduler.connector,
+        "get_num_new_matched_tokens",
+        lambda _request, _computed: match_result,
+    )
+
+    scheduler.add_request(req)
+    assert list(scheduler.async_kv_waiting) == [req]
+    assert scheduler.prepare_dyntra_lb_step() == []
+
+    # Step 1: connector confirms (0, False) under freeze=True -> marked sync-ready.
+    scheduler.modifications = {"out_blk": [], "in_blk": [], "freeze": True}
+    scheduler.schedule()
+    assert req.request_id in scheduler._lb_confirmed_sync_req_ids
+    assert scheduler.prepare_dyntra_lb_step() == [req]
+
+    # Step 2: connector flips to (None, False) -> schedule() exits early before
+    # _set_kv_fetch_stage(), yet stale confirmation must be cleared so subsequent
+    # LB steps exclude req.
+    match_result = (None, False)
+    req_blks = get_dyntra_lb_request_block_num(scheduler, req)
+    scheduler.modifications = {"out_blk": [], "in_blk": [req_blks], "freeze": False}
+    out2 = scheduler.schedule()
+    assert out2.total_num_scheduled_tokens == 0
+    assert list(scheduler.async_kv_waiting) == [req]
+    assert req.request_id not in scheduler._lb_confirmed_sync_req_ids
+    assert scheduler.prepare_dyntra_lb_step() == []
+
+    # Step 3: once connector returns (0, False) again, req re-confirms and admits.
+    match_result = (0, False)
+    scheduler.modifications = {"out_blk": [], "in_blk": [], "freeze": True}
+    scheduler.schedule()
+    assert req.request_id in scheduler._lb_confirmed_sync_req_ids
+    assert scheduler.prepare_dyntra_lb_step() == [req]
+
+    scheduler.modifications = {"out_blk": [], "in_blk": [req_blks], "freeze": False}
+    out4 = scheduler.schedule()
+    assert out4.num_scheduled_tokens[req.request_id] == block_size * 2
+    assert req.request_id not in scheduler._lb_confirmed_sync_req_ids
+    scheduler.update_from_output(out4, create_model_runner_output([req], use_eos=True))
+    scheduler.schedule()
+    _assert_no_kv_load_leaks(scheduler)
+
+
 @pytest.mark.parametrize("policy", ["fcfs", "priority"])
 def test_dyntra_lb_excludes_confirmed_sync_behind_unready_async_head(
     policy: str,

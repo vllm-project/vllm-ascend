@@ -469,6 +469,16 @@ class DyntraLBPolicyMixin(_SchedulerBase):
     def _can_admit_waiting_request(self, request: Request) -> bool:
         return self._lb_admit_req_ids is None or request.request_id in self._lb_admit_req_ids
 
+    def _get_local_prefix_cache_hit(
+        self,
+        request: Request,
+        max_cache_hit_length: int | None = None,
+    ) -> tuple[KVCacheBlocks, int, int, bool]:
+        # Invalidate any prior sync confirmation before re-evaluating external KV
+        # or EC readiness; _set_kv_fetch_stage(..., None) re-confirms on completion.
+        self._lb_confirmed_sync_req_ids.discard(request.request_id)
+        return super()._get_local_prefix_cache_hit(request, max_cache_hit_length)
+
     def _set_kv_fetch_stage(self, request: Request, stage: str | None) -> None:
         super()._set_kv_fetch_stage(request, stage)
         # Upstream passes stage=None after confirming load_kv_async=False (before
