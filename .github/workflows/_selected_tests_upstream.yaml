@@ -146,7 +146,15 @@ jobs:
                 BASE_SHA=$(git rev-parse FETCH_HEAD)
               fi
               git cat-file -e "${BASE_SHA}^{commit}"
-              git rebase "$BASE_SHA"
+              # Match the cache coordinator. Skip replay when this checkout already
+              # contains the base, and merge it when replaying old commits conflicts.
+              if git merge-base --is-ancestor "$BASE_SHA" HEAD; then
+                echo "HEAD already contains $BASE_SHA; skip rebase."
+              elif ! git rebase "$BASE_SHA"; then
+                echo "Rebase onto $BASE_SHA hit conflicts; merging the base snapshot instead."
+                git rebase --abort
+                git merge --no-edit "$BASE_SHA"
+              fi
               git submodule sync --recursive
               git submodule update --init --recursive
 

@@ -170,7 +170,15 @@ jobs:
             BASE_SHA=$(git rev-parse FETCH_HEAD)
           fi
           git cat-file -e "${BASE_SHA}^{commit}"
-          git rebase "$BASE_SHA"
+          # Match the cache coordinator. Skip replay when this checkout already
+          # contains the base, and merge it when replaying old commits conflicts.
+          if git merge-base --is-ancestor "$BASE_SHA" HEAD; then
+            echo "HEAD already contains $BASE_SHA; skip rebase."
+          elif ! git rebase "$BASE_SHA"; then
+            echo "Rebase onto $BASE_SHA hit conflicts; merging the base snapshot instead."
+            git rebase --abort
+            git merge --no-edit "$BASE_SHA"
+          fi
           git submodule sync --recursive
           git submodule update --init --recursive
 
@@ -307,8 +315,11 @@ jobs:
           uv pip install --no-deps "flash-linear-attention-npu-${NPU_TYPE}==26.11.0.dev20261126"
           python3 -c "import fla_npu.ops.ascendc"
 
-      - name: Build MemFabric AccOffload for sparse KV lifecycle test
-        if: ${{ matrix.group.npu_type == 'a3' && contains(matrix.group.tests, 'test_sparse_kv_offload_lifecycle.py') }}
+      - name: Build MemFabric AccOffload for selected offload tests
+        if: >-
+          ${{ matrix.group.npu_type == 'a3' &&
+              (contains(matrix.group.tests, 'test_sparse_kv_offload_lifecycle.py') ||
+               contains(matrix.group.tests, 'test_hisparse_arch22_ops.py')) }}
         timeout-minutes: 15
         env:
           TORCH_DEVICE_BACKEND_AUTOLOAD: '0'
@@ -668,6 +679,18 @@ jobs:
               echo "TASK_DATE=${TASK_DATE}"
               echo "TASK_NAME=${TASK_NAME}"
             } >> "${GITHUB_ENV}"
+
+        - name: Upload coverage package artifact
+          if: ${{ !cancelled() }}
+          uses: actions/upload-artifact@v7
+          with:
+            name: coverage-package${{ inputs.coverage-file-suffix && format('-{0}', inputs.coverage-file-suffix) || '' }}
+            path: |
+              coverage.tar
+              coverage_version.txt
+              test_case_map.json
+            if-no-files-found: error
+            retention-days: 14
 
         - name: Record current release coverage branch
           run: |

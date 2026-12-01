@@ -660,7 +660,15 @@ jobs:
             exit 1
           fi
 
-          git rebase "$BASE_SHA"
+          # Keep test selection on the same snapshot as cache build. Replaying
+          # the branch drops merge resolutions and fails on the same conflicts.
+          if git merge-base --is-ancestor "$BASE_SHA" HEAD; then
+            echo "HEAD already contains $BASE_SHA; skip rebase."
+          elif ! git rebase "$BASE_SHA"; then
+            echo "Rebase onto $BASE_SHA hit conflicts; merging the base snapshot instead."
+            git rebase --abort
+            git merge --no-edit "$BASE_SHA"
+          fi
           echo "base_sha=$BASE_SHA" >> "$GITHUB_OUTPUT"
 
       - name: Validate test coverage config
