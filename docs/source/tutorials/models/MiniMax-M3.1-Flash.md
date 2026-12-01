@@ -563,7 +563,7 @@ The following values match the configurations in the Prefill and Decode scripts 
 | long-prefill-token-threshold | 2048 | vLLM default |
 | gpu-memory-utilization | 0.85 | 0.92 |
 | HCCL_BUFFSIZE (MB) | 512 | 1024 |
-| Main-model execution | Eager | FULL_DECODE_ONLY |
+| Main-model execution | Eager | FULL_DECODE_ONLY with the default 512-token capture cap |
 | KV cache dtype | fp8 | fp8 (DSpark draft uses bfloat16) |
 
 All three scripts use `MAX_MODEL_LEN=133000`, which covers a 128k prompt plus 1K generated tokens. For 16K input workloads, lower the Decode sequence limit to 64 and keep the compilation configuration unchanged.
@@ -574,7 +574,11 @@ All three scripts use `MAX_MODEL_LEN=133000`, which covers a 128k prompt plus 1K
 | Decode `--compilation-config` | `{"cudagraph_mode":"FULL_DECODE_ONLY"}` | `{"cudagraph_mode":"FULL_DECODE_ONLY"}` |
 | All other parameters | Unchanged | Unchanged; keep `MAX_MODEL_LEN=133000` and `MAX_BATCHED_TOKENS=8192` |
 
-The examples set only `cudagraph_mode` in the Decode compilation configuration; the runtime selects the graph capture size.
+**950DT Decode graph capture sizing**
+
+The 950DT Decode scripts also leave `max_cudagraph_capture_size` unset. With `MAX_NUM_SEQS=128` and seven draft tokens, the default cap is 512 tokens, covering up to 64 uniform decode requests per DP engine per step (`64 × (1 + 7) = 512`). Each Decode host runs two local DP engines; size the graphs for one engine's actual batch, rather than the combined DP group. Keeping the DSpark draft eager (`"enforce_eager":true`) does not disable the target model's `FULL_DECODE_ONLY` graphs.
+
+If observed decode batches exceed 512 tokens per DP engine and need graph coverage, increase `max_cudagraph_capture_size` on both 950DT Decode hosts to cover the actual batch. A full batch of 128 requests per engine requires a cap of 1024 tokens (`128 × (1 + 7) = 1024`). Larger captures can increase HBM usage and leave less memory for KV cache. The additional HBM cost and performance impact have not been measured on 950DT hardware.
 
 **Deployment scripts**
 
@@ -1441,6 +1445,8 @@ Adjust both values to the workload and usable SSD space, allowing for all worker
 The shared `KVTransferConfig` schema provides a default `kv_port`, so omitting it is not equivalent to omitting `kv_role`. In particular, `AscendStoreConnector` still requires its own `kv_role`; do not remove that field from either child.
 
 Reuse the Section 5.3 role scripts and launch commands. Replace each role script with the pooled version below. Keep the Section 5.3 `vllm serve` flag style; only `--kv-transfer-config` switches to `MultiConnector`. Derive the Decode `lookup_rpc_port` from `DP_RANK` so each rank uses a distinct IPC endpoint; Prefill has one DP rank and uses `37000`. On 950DT products, one `vllm serve` process per host serves two local DP ranks and the lookup endpoint is namespaced per local DP rank from the base port, so each host uses one distinct base port (D1 `37100`, D2 `37102`).
+
+The Decode graph capture sizing guidance in [Section 5.3](#53-pd-disaggregation-1p1d) also applies to the pooled launchers below. Keep `max_cudagraph_capture_size` unset unless observed decode batches need a larger capture cap.
 
 **A3 series (W8A8) deployment configuration**
 
