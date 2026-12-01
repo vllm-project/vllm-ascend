@@ -33,7 +33,7 @@ The common Mooncake dependency and deployment requirements are listed in the
 | Parallelism | Use matching TP, PP, PCP, and DCP sizes and the same PP layer partitions on sharing instances. PCP and DCP cannot be enabled together. TP mismatch is not supported. |
 | PP | Uneven partitions and stage-local groups are supported only when every stage owns layers in every required group. Empty stage-local groups are not supported. |
 | PCP | Replicated cache groups share Store objects and only one PCP rank saves them. PCP-sharded Mamba groups retain a distinct state shard per PCP rank. |
-| KVPP | Hybrid layerwise pooling does not support KVPP. Mooncake layerwise PCP or DCP also cannot be combined with `enable_kvpp`. |
+| KVPP | Hybrid layerwise pooling does not support KVPP. Mooncake layerwise DCP also cannot be combined with `enable_kvpp`. |
 | Cache storage | Partial-block offloading and cross-layer cache-buffer reuse are not supported. |
 | Load failures | Hybrid models do not support `kv_load_failure_policy=recompute`. A load failure must not continue with incomplete state. |
 
@@ -84,7 +84,7 @@ can restore committed data using their current local block allocations.
 
 ### Transfer and Cache Updates
 
-Future-layer loads can overlap the current attention computation. Device events
+Future-layer loads can overlap the current attention computation. Host events
 ensure that transfers access cache data after the relevant updates and that
 attention waits for its required loads.
 
@@ -140,7 +140,7 @@ Hybrid models require `fail`; `recompute` is not supported. When using
 `MultiConnector`, set this policy on the top-level `kv-transfer-config` and
 update its `AscendStoreConnector` entry with the role and extra configuration
 shown above. Decode pool access is disabled by default; enable
-`consumer_is_to_load` explicitly if Decode needs to load from the pool. See
+`enable_lookup: true` explicitly if Decode needs to load from the pool. See
 [Configure Prefill and Decode Nodes](mooncake_layerwise_adaptation_and_optimization.md#configure-prefill-and-decode-nodes)
 for role behavior and IPC identifier requirements.
 

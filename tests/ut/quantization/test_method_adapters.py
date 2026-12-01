@@ -17,6 +17,14 @@ from vllm_ascend.quantization.methods.base import AscendAttentionScheme, AscendL
 MODULE = "vllm_ascend.quantization.method_adapters"
 
 
+def _make_layer(tp_rank=0, tp_size=1):
+    """Bare layer stand-in that carries the TP fields the loaders read."""
+    layer = torch.nn.Module()
+    layer.tp_rank = tp_rank
+    layer.tp_size = tp_size
+    return layer
+
+
 def test_mx_scale_weight_loader_preserves_group_phase():
     weight_loader = MagicMock()
     param = torch.nn.Parameter(torch.empty(2, 17), requires_grad=False)
@@ -125,7 +133,7 @@ class TestAscendLinearMethod(TestBase):
             "weight_scale_inv": torch.empty(21, 48, dtype=torch.float32),
             "_block_quant_scale": (128, 128),
         }
-        layer = torch.nn.Module()
+        layer = _make_layer()
         weight_loader = MagicMock()
 
         # vLLM's typed parameters read the TP rank while constructing, which is
@@ -149,6 +157,36 @@ class TestAscendLinearMethod(TestBase):
         self.assertEqual(layer.weight_scale_inv.output_dim, 0)
         self.assertEqual(layer.weight_scale_inv.input_dim, 1)
         self.assertNotIn("_block_quant_scale", dict(layer.named_parameters()))
+
+    def test_block_quant_scale_prefers_the_v2_weight_loader(self):
+        # The plain loaders narrow a scale by the weight shard size and would
+        # read past its end for a shard smaller than one tile; the v2 loaders
+        # round the bound up to whole tiles.
+        self.mock_scheme.get_pergroup_param.return_value = {
+            "weight_scale_inv": torch.empty(1, 1, dtype=torch.float32),
+            "_block_quant_scale": (128, 128),
+        }
+        layer = _make_layer()
+        v2_loader = MagicMock()
+        layer.weight_loader_v2 = v2_loader
+        plain_loader = MagicMock()
+
+        with (
+            patch("vllm.model_executor.parameter.get_tensor_model_parallel_rank", return_value=0),
+            patch("vllm.model_executor.parameter.get_tensor_model_parallel_world_size", return_value=1),
+        ):
+            self.method.create_weights(
+                layer,
+                input_size_per_partition=64,
+                output_partition_sizes=[64],
+                input_size=512,
+                output_size=512,
+                params_dtype=torch.bfloat16,
+                weight_loader=plain_loader,
+            )
+
+        self.assertEqual(layer.weight_scale_inv.weight_loader, v2_loader)
+        self.assertEqual(layer.weight.weight_loader, plain_loader)
 
     def test_process_weights_after_loading_delegates(self):
         layer = torch.nn.Module()
