@@ -67,6 +67,7 @@ def context(backend_module):
     with (
         patch.object(backend, "load_deepgemm", return_value=dependency),
         patch.object(torch, "npu", SimpleNamespace(synchronize=MagicMock()), create=True),
+        patch.object(torch.distributed, "all_reduce"),
         patch.object(torch.distributed, "barrier"),
         patch.object(
             torch.ops._C_ascend, "deepgemm_borrow_npu_view", side_effect=lambda view, owner: view, create=True
@@ -138,6 +139,17 @@ def shared_module(count=1, block=32, fp32_scale=False):
 
 def test_target_draft_share_one_allocation_and_keep_layouts(context):
     backend, _, group, dependency = context
+    allocate = dependency.SymmBuffer.side_effect
+
+    def allocate_after_collective(*args, **kwargs):
+        torch.distributed.all_reduce.assert_called_once()
+        probe, = torch.distributed.all_reduce.call_args.args
+        assert torch.distributed.all_reduce.call_args.kwargs == {"group": group.device_group}
+        torch.testing.assert_close(probe, torch.ones(1, dtype=torch.float32))
+        assert torch.npu.synchronize.called
+        return allocate(*args, **kwargs)
+
+    dependency.SymmBuffer.side_effect = allocate_after_collective
     main = backend.DeepGemmExperts(layer())
     second_layer = backend.DeepGemmExperts(layer())
     draft = backend.DeepGemmExperts(layer(128, 3))
