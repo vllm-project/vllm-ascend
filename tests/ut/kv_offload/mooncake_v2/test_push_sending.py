@@ -791,12 +791,20 @@ def test_mamba_final_chunk_merges_pcp_conv_projections_and_state(worker, monkeyp
 
 
 @pytest.mark.parametrize("invalid_second", [False, True])
-def test_layer_batch_groups_valid_requests_and_isolates_invalid_blocks(worker, invalid_second):
+@pytest.mark.parametrize("prefix_hit", [False, True])
+def test_layer_batch_groups_valid_requests_and_isolates_invalid_blocks(worker, invalid_second, prefix_hit):
     second = dict(destination_message(), request_id="d-request-2", block_ids=[[12, 13]])
-    meta = source_meta(0, 8)
+    computed, scheduled = (8, 0) if prefix_hit else (0, 8)
+    meta = source_meta(computed, scheduled)
     local_blocks = ([0, 4],) if invalid_second else ([3, 4],)
-    meta.add_new_push_send_req("p-request-2", local_blocks, 8, 0, 8, target_params(second))
+    meta.add_new_push_send_req("p-request-2", local_blocks, 8, computed, scheduled, target_params(second))
     worker.start_load_kv(meta)
+    if prefix_hit:
+        layer = "model.layers.0.attn"
+        assert (
+            worker._reqs_send_state["d-request"].available_layers[layer][1]
+            is worker._reqs_send_state["d-request-2"].available_layers[layer][1]
+        )
     worker.wait_for_save()
     assert worker.engine.batch_transfer_sync_write.call_count == 1
     expected_src = [1032] if invalid_second else [1032, 1096]

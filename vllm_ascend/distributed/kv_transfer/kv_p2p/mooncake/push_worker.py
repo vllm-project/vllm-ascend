@@ -335,6 +335,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
 
     def start_load_kv(self, metadata: MooncakeConnectorMetadata) -> None:
         if self.kv_transfer_config.is_kv_producer:
+            prefix_event = None
             for local_request_id, request in metadata.push_send_requests.items():
                 state = self._reqs_send_state.setdefault(request.request_id, SendReqInfo(local_request_id))
                 state.metadata = request
@@ -349,10 +350,13 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                     and not state.available_layers
                     and request.num_computed_tokens
                 ):
-                    event = torch.npu.Event()
-                    event.record()
+                    # Local prefixes are already ready before this step; share
+                    # their fence so requests can join the same layer batch.
+                    if prefix_event is None:
+                        prefix_event = torch.npu.Event()
+                        prefix_event.record()
                     state.available_layers = {
-                        name: (request.num_computed_tokens, event) for name in self._layer_indices
+                        name: (request.num_computed_tokens, prefix_event) for name in self._layer_indices
                     }
             for state in self._reqs_send_state.values():
                 if state.local_request_id in metadata.requests_to_send:
