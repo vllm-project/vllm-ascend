@@ -265,30 +265,31 @@ def _attend_c8_banded(query, cache, block_table, block_size, seq_len, sink, scal
     stream = torch.npu.current_stream(query.device)
     mask = _band_mask(query.device, stream.npu_stream)
     outputs = []
-    split_heads = query.size(1) > BANDED_HEADS
-    fused_sink = split_heads and HAS_TRITON and query.device.type == "npu"
+    needs_sink_correction = query.size(1) > BANDED_HEADS
+    fused_sink = needs_sink_correction and HAS_TRITON and query.device.type == "npu"
     if fused_sink:
         output = query.new_empty((query.size(0), query.size(1), 512))
-    for head_start in range(0, query.size(1), BANDED_HEADS):
-        heads = slice(head_start, head_start + BANDED_HEADS)
+    group_heads = query.size(1) if fused_sink else BANDED_HEADS
+    for head_start in range(0, query.size(1), group_heads):
+        heads = slice(head_start, head_start + group_heads)
         result, row_max, row_sum, *_ = torch_npu.npu_fusion_attention(
             query[:, heads].contiguous().unsqueeze(0),
             kv,
             value,
-            BANDED_HEADS,
+            group_heads,
             "BSND",
             atten_mask=mask,
             scale=scale,
             sparse_mode=4,
             pre_tockens=window - 1,
             next_tockens=0,
-            sink=None if split_heads else sink.contiguous(),
+            sink=None if needs_sink_correction else sink.contiguous(),
         )
         context = result.squeeze(0)
         if fused_sink:
             _write_window_output(context, row_max, row_sum, sink, output, head_start)
             continue
-        if split_heads:
+        if needs_sink_correction:
             # The BSND kernel on 950DT returns window-only probabilities for
             # this shape. Add the learned zero-value sink to the denominator.
             log_partition = row_max[0, :, :, 0] + row_sum[0, :, :, 0].log()

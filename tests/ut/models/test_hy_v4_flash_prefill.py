@@ -236,6 +236,35 @@ def test_banded_head_groups_preserve_sink_and_head_order(monkeypatch, heads):
 
 
 @pytest.mark.skipif(not torch.npu.is_available(), reason="requires an Ascend NPU")
+def test_banded_32_heads_use_one_call_with_sink_correction(monkeypatch):
+    if not c8_attention.HAS_TRITON or not torch.npu.get_device_name().startswith("Ascend950"):
+        pytest.skip("requires the 950 Triton sink path")
+    generator = torch.Generator().manual_seed(41)
+    query = torch.randn(512, 32, 576, generator=generator, dtype=torch.bfloat16).npu()
+    key = torch.randn(1024, 576, generator=generator, dtype=torch.bfloat16).npu()
+    value = key[:, :512].contiguous()
+    sink = torch.linspace(-4, 8, 32).npu()
+    monkeypatch.setattr(c8_attention, "_prepare_banded_c8", lambda *args: (key, value))
+    fusion = c8_attention.torch_npu.npu_fusion_attention
+    calls = []
+
+    def record_call(q, k, v, num_heads, layout, **options):
+        calls.append(num_heads)
+        assert options["sink"] is None
+        return fusion(q, k, v, num_heads, layout, **options)
+
+    monkeypatch.setattr(c8_attention.torch_npu, "npu_fusion_attention", record_call)
+    args = (query, None, None, 64, len(key), sink, 576**-0.5, 512)
+    actual = c8_attention._attend_c8_banded(*args)
+    assert calls == [32]
+    calls.clear()
+    monkeypatch.setattr(c8_attention, "HAS_TRITON", False)
+    expected = c8_attention._attend_c8_banded(*args)
+    assert calls == [16, 16]
+    torch.testing.assert_close(actual, expected, atol=0.001, rtol=0.01)
+
+
+@pytest.mark.skipif(not torch.npu.is_available(), reason="requires an Ascend NPU")
 def test_split_window_sink_kernel_writes_each_head_slice():
     if not c8_attention.HAS_TRITON or not c8_attention.is_950():
         pytest.skip("requires the 950 Triton sink path")
