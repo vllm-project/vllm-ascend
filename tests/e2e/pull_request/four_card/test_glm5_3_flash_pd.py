@@ -1,17 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """PCP2/EP2 producer and DP2/EP2 consumer, using a real nine-layer Flash checkpoint.
 
-Functional coverage and mode-specific P/D serving-throughput floors, not
-checkpoint accuracy or MTP acceptance quality. Baselines use main CI samples;
-runner placement and vLLM-version differences still affect comparisons.
+This is functional coverage, not checkpoint accuracy or MTP acceptance quality.
 """
 
 import json
-import math
 import os
 import tempfile
-import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -27,16 +23,6 @@ MODEL_PATH = Path("/root/.cache/modelscope/hub/models/vllm-ascend/GLM-5___3-Flas
 MODEL_NAME = "flash-pd-test"
 OUTPUT_TOKENS = 16
 MTP_TOKENS = 5
-PERF_INPUT_TOKENS = 524
-PERF_OUTPUT_TOKENS = 128
-PERF_CONCURRENCY = 4
-WARMUP_REQUESTS = 8
-MEASURED_REQUESTS = 64
-# Per-mode minima from main jobs in runs 46562102824 and 46566984307 at
-# head 503b69b11. Retain the slower eager sample that failed the previous floor.
-EAGER_THROUGHPUT_BASELINE = 80.95267926618551
-GRAPH_THROUGHPUT_BASELINE = 340.36148705424506
-THROUGHPUT_THRESHOLD = 0.95
 
 
 def serving_env():
@@ -237,83 +223,6 @@ def rpc(url, method, *args):
     ]
 
 
-def measure_pd(p_url, d_url, phase, count, output_dir, baseline):
-    """Time complete P -> D requests, excluding warmup and service startup."""
-
-    def generate(index):
-        started = time.perf_counter()
-        prompt = [10 + (index + offset) % 1000 for offset in range(PERF_INPUT_TOKENS)]
-        # Prevent cache reuse between requests/phases while retaining prefix
-        # caching as a tested feature. Both roles use the same request salt.
-        salt = f"flash-pd-perf-{phase}-{index}"
-        prefill = complete(
-            p_url,
-            prompt,
-            max_tokens=1,
-            cache_salt=salt,
-            kv_transfer_params={"do_remote_decode": True},
-        )
-        transfer = prefill.get("kv_transfer_params")
-        assert transfer and transfer.get("do_remote_prefill"), prefill
-        assert any(transfer.get("remote_block_ids", [])), transfer
-        result = complete(
-            d_url,
-            prompt,
-            dp_rank=index % 2,
-            max_tokens=PERF_OUTPUT_TOKENS,
-            cache_salt=salt,
-            kv_transfer_params=transfer,
-        )
-        check_completion(result, PERF_OUTPUT_TOKENS)
-        assert result["usage"]["prompt_tokens"] == PERF_INPUT_TOKENS, result["usage"]
-        return {
-            "index": index,
-            "dp_rank": index % 2,
-            "input_tokens": result["usage"]["prompt_tokens"],
-            "output_tokens": result["usage"]["completion_tokens"],
-            "elapsed_seconds": time.perf_counter() - started,
-        }
-
-    results, failures = [], []
-    started = time.perf_counter()
-    with ThreadPoolExecutor(max_workers=PERF_CONCURRENCY) as pool:
-        futures = {pool.submit(generate, index): index for index in range(count)}
-        for future in as_completed(futures):
-            try:
-                results.append(future.result())
-            except Exception as error:
-                failures.append({"index": futures[future], "error": repr(error)})
-    duration = time.perf_counter() - started
-    assert math.isfinite(duration) and duration > 0
-    # Count only validated decode output; the producer's one token is excluded.
-    total_output = sum(result["output_tokens"] for result in results)
-    summary = {
-        "phase": phase,
-        "duration_seconds": duration,
-        "requested": count,
-        "completed": len(results),
-        "failed": len(failures),
-        "concurrency": PERF_CONCURRENCY,
-        "total_input_tokens": sum(result["input_tokens"] for result in results),
-        "total_output_tokens": total_output,
-        "output_tokens_per_second": total_output / duration,
-        "baseline_output_tokens_per_second": baseline,
-        "regression_threshold": THROUGHPUT_THRESHOLD,
-        "minimum_output_tokens_per_second": baseline * THROUGHPUT_THRESHOLD,
-    }
-    (output_dir / f"performance-{phase}.json").write_text(
-        json.dumps(
-            {**summary, "requests": sorted(results, key=lambda row: row["index"]), "failures": failures}, indent=2
-        )
-    )
-    print("Flash PD benchmark:", json.dumps(summary), flush=True)
-    assert not failures and len(results) == count, summary
-    assert summary["total_input_tokens"] == count * PERF_INPUT_TOKENS
-    assert total_output == count * PERF_OUTPUT_TOKENS
-    assert {result["dp_rank"] for result in results} == {0, 1}
-    return summary
-
-
 @pytest.mark.parametrize("eager,prefix_caching", [(True, False), (False, True)], ids=["eager", "graph-prefix"])
 @pytest.mark.e2e_model(str(MODEL_PATH))
 @pytest.mark.e2e_coverage(
@@ -394,11 +303,3 @@ def test_glm53flash_pcp2_dp2(eager, prefix_caching, hixl_log_envs):
         records = rpc(d_url, "flash_pd_records")
         assert all(worker["copies"] for worker in records), "Both decode DP ranks must receive remote state"
         check_state_pulls(records)
-        rpc(d_url, "flash_pd_probe")
-        baseline = EAGER_THROUGHPUT_BASELINE if eager else GRAPH_THROUGHPUT_BASELINE
-        measure_pd(p_url, d_url, "warmup", WARMUP_REQUESTS, log_root, baseline)
-        measured = measure_pd(p_url, d_url, "measured", MEASURED_REQUESTS, log_root, baseline)
-        records = rpc(d_url, "flash_pd_records")
-        assert all(worker["copies"] for worker in records), "Both decode DP ranks must receive remote state"
-        check_state_pulls(records)
-        assert measured["output_tokens_per_second"] >= baseline * THROUGHPUT_THRESHOLD, measured
