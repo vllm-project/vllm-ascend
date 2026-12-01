@@ -76,6 +76,16 @@ def layerwise_topology_namespace(vllm_config: Any, kv_cache_config: Any = None) 
         cache.block_size = min(
             size for group in kv_cache_config.kv_cache_groups for size in group_block_size_signature(group)
         )
+    # With KV transfer and no local APC, the worker platform rewrites
+    # mamba_block_size to the resolved block size after EngineCore has already
+    # hashed max_model_len. Normalize it like block_size, or the PP lookup and
+    # PUT namespaces split.
+    if (
+        hasattr(cache, "mamba_block_size")
+        and not getattr(cache, "enable_prefix_caching", True)
+        and getattr(cache, "mamba_cache_mode", None) == "align"
+    ):
+        cache.mamba_block_size = cache.block_size
     speculative = vllm_config.speculative_config
     # Normalized config copies must not use the object-identity hash cache.
     model_hash = hash_config(model)
@@ -93,7 +103,7 @@ def layerwise_topology_namespace(vllm_config: Any, kv_cache_config: Any = None) 
     if kvpp_namespace:
         identity += (kvpp_namespace,)
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
-    return f"mooncake_pp_v3:{digest}"
+    return f"mooncake_pp_v4:{digest}"
 
 
 def validate_pp_groups(kv_cache_config: Any, parallel_config: Any) -> None:
