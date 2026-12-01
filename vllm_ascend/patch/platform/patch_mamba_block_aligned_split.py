@@ -44,7 +44,6 @@ from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
 )
 from vllm_ascend.patch.platform.patch_mamba_config import (
     _get_sparse_index_kpool,
-    _using_kv_store,
 )
 
 _EXPECTED_PARAMETERS = (
@@ -139,7 +138,11 @@ def _mamba_block_aligned_split(
             # page earlier, then skip over the pool's replay boundary. End
             # an ordinary prefill chunk there to materialize the actual
             # recurrent checkpoint before its scratch slot is relocated.
-            if _using_kv_store(self.vllm_config, kv_role="kv_both"):
+            if (
+                kv_transfer_config is not None
+                and getattr(kv_transfer_config, "kv_connector", None) == "AscendStoreConnector"
+                and getattr(kv_transfer_config, "kv_role", None) == "kv_both"
+            ):
                 replay_boundary = max(request.num_prompt_tokens - 1, 0) // block_size * block_size
                 if num_computed_tokens < replay_boundary < num_computed_tokens + num_new_tokens:
                     num_new_tokens = replay_boundary - num_computed_tokens
