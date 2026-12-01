@@ -4,4 +4,6 @@ entries:
     text: >-
       Ascend 950 builds include November DeepGEMM-Ascend. Enable
       BF16 MegaMHC for supported DeepSeek V4.1 layers with
-      enable_deepgemm_mega_mhc in additional config.
+      enable_deepgemm_mega_mhc in additional config. This also combines
+      hyper-connection and normalization across supported consecutive layers
+      of the target model and DSpark draft.

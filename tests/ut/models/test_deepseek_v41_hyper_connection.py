@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # ruff: noqa: E402
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -24,7 +25,149 @@ def _layer() -> DeepseekV41DecoderLayer:
     layer.hc_sinkhorn_iters = 3
     layer.norm_eps = 1e-6
     layer.hc_eps = 1e-6
+    layer.enable_deepgemm_mega_mhc = False
     return layer
+
+
+def _rms_norm(value, gamma, eps):
+    fp32 = value.float()
+    return (fp32 * torch.rsqrt(fp32.square().mean(dim=-1, keepdim=True) + eps) * gamma.float()).to(value.dtype)
+
+
+def _cross_layer_fixture(layer_type, idx):
+    class RMSNorm(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.randn(1024, dtype=torch.bfloat16))
+
+        def forward(self, value):
+            return _rms_norm(value, self.weight, 1e-6)
+
+    layer = layer_type.__new__(layer_type)
+    torch.nn.Module.__init__(layer)
+    layer.layer_idx = idx
+    layer.enable_deepgemm_mega_mhc = True
+    layer.engram = None
+    layer.hc_mult = 4
+    layer.hidden_size = 1024
+    layer.hc_sinkhorn_iters = 3
+    layer.norm_eps = 1e-6
+    layer.hc_eps = 1e-6
+    layer.prefill_context_parallel_size = 1
+    layer.use_sequence_parallel = False
+    layer.input_layernorm = RMSNorm()
+    layer.post_attention_layernorm = RMSNorm()
+    layer.self_attn = MagicMock(side_effect=lambda _positions, value, _scaling: value)
+    layer.mlp = MagicMock(side_effect=lambda value, **_kwargs: (value.float() * 0.1).bfloat16(), tp_size=1)
+    for kind in ("attn", "ffn"):
+        setattr(layer, f"hc_{kind}_fn", torch.nn.Parameter(torch.randn(24, 4096) / 64))
+        setattr(layer, f"hc_{kind}_scale", torch.nn.Parameter(torch.rand(3)))
+        setattr(layer, f"hc_{kind}_base", torch.nn.Parameter(torch.randn(24)))
+
+    def reference_pre(residual, projection, scale, base, incoming_pre):
+        pre, post, comb = hc_mixes_reference(layer, residual, projection, scale, base)
+        return layer.hc_collapse(residual, incoming_pre), post, comb, pre
+
+    layer.hc_pre = MagicMock(side_effect=reference_pre)
+    layer.hc_post = MagicMock(side_effect=hc_post_reference)
+    return layer
+
+
+@pytest.mark.parametrize("draft", [False, True])
+def test_cross_layer_mega_mhc_preserves_residual_and_delayed_mix(monkeypatch, draft):
+    from vllm_ascend.models.deepseek_v41.dspark import DeepseekV41DSparkDecoderLayer
+    from vllm_ascend.ops import dsv41_deepgemm_mhc
+
+    torch.manual_seed(42)
+    layer_type = DeepseekV41DSparkDecoderLayer if draft else DeepseekV41DecoderLayer
+    first, second = (_cross_layer_fixture(layer_type, idx) for idx in range(2))
+    states = torch.randn(3, 4, 1024, dtype=torch.bfloat16)
+    positions = torch.arange(3)
+    pre = torch.rand(3, 4)
+
+    def fuse(x, residual, pre, post, comb, projection, scale, base, gamma, norm_eps, hc_eps, iterations):
+        new_residual = hc_post_reference(x, residual, post, comb)
+        args = SimpleNamespace(hc_mult=4, norm_eps=norm_eps, hc_eps=hc_eps, hc_sinkhorn_iters=iterations)
+        new_pre, new_post, new_comb = hc_mixes_reference(args, new_residual, projection, scale, base)
+        attn_input = DeepseekV41DecoderLayer.hc_collapse(new_residual, pre)
+        return new_residual, _rms_norm(attn_input, gamma, norm_eps), new_post, new_comb, new_pre
+
+    native = MagicMock(side_effect=fuse)
+    monkeypatch.setattr(dsv41_deepgemm_mhc, "mega_mhc", native)
+    residual_ref, pre_ref = first(positions, states, pre)
+    output_ref, final_pre_ref = second(positions, residual_ref, pre_ref)
+    first.hc_post.reset_mock()
+    second.hc_pre.reset_mock()
+    native.reset_mock()
+
+    forward = deepseek_v41_module._forward_decoder_layer_with_mhc
+    residual, next_pre, attention_inputs = forward(first, second, positions, states, pre, None, None)
+    output, final_pre, final_inputs = forward(second, None, positions, residual, next_pre, None, attention_inputs)
+
+    for actual, expected in (
+        (residual, residual_ref),
+        (next_pre, pre_ref),
+        (output, output_ref),
+        (final_pre, final_pre_ref),
+    ):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert final_inputs is None
+    assert native.call_count == 3
+    cross_args = native.call_args_list[1].args
+    assert cross_args[2] is next_pre
+    assert cross_args[5] is second.hc_attn_fn
+    assert cross_args[8] is second.input_layernorm.weight
+    first.hc_post.assert_not_called()
+    second.hc_pre.assert_not_called()
+    assert list(first._modules) == ["input_layernorm", "post_attention_layernorm"]
+
+    if not draft:
+        model = SimpleNamespace(
+            layers=[first, second],
+            decoder_replay_start=0,
+            end_layer=2,
+            aux_hidden_state_layers=(1,),
+            use_sequence_parallel=False,
+        )
+        native.reset_mock()
+        replay_outputs = deepseek_v41_module.DeepseekV41Model._run_replay_layers(model, states, pre, positions, None)
+        expected = (output_ref, final_pre_ref, residual_ref.mean(dim=1))
+        for actual, reference in zip(replay_outputs, expected, strict=True):
+            torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+        assert native.call_count == 3
+
+
+@pytest.mark.parametrize("boundary", ["engram", "disabled", "tp", "sp", "pcp", "dtype", "none"])
+def test_cross_layer_mega_mhc_falls_back_at_unsupported_boundary(monkeypatch, boundary):
+    from vllm_ascend.ops import dsv41_deepgemm_mhc
+
+    first, second = (_cross_layer_fixture(DeepseekV41DecoderLayer, idx) for idx in range(2))
+    match boundary:
+        case "engram":
+            second.engram = torch.nn.Identity()
+        case "disabled":
+            second.enable_deepgemm_mega_mhc = False
+        case "tp":
+            second.mlp.tp_size = 2
+        case "sp":
+            second.use_sequence_parallel = True
+        case "pcp":
+            second.prefill_context_parallel_size = 2
+        case "dtype":
+            second.input_layernorm.float()
+        case "none":
+            second = None
+    states = torch.rand(2, 4, 1024, dtype=torch.bfloat16)
+    pre = torch.rand(2, 4)
+    collapsed = states[:, 0, :]
+    native = MagicMock(return_value=(states, collapsed, pre, torch.eye(4).repeat(2, 1, 1), pre))
+    monkeypatch.setattr(dsv41_deepgemm_mhc, "mega_mhc", native)
+    _, _, attention_inputs = deepseek_v41_module._forward_decoder_layer_with_mhc(
+        first, second, torch.arange(2), states, pre, None, None
+    )
+    assert attention_inputs is None
+    native.assert_called_once()
+    first.hc_post.assert_called_once()
 
 
 def test_v41_hc_pre_dispatches_fused_operator_with_pre_mix():

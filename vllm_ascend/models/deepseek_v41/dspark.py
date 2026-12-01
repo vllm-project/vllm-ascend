@@ -51,6 +51,7 @@ from vllm_ascend.models.deepseek_v41.model import (
     DeepseekV41DecoderLayer,
     DeepseekV41LayerRole,
     DeepseekV41SWAAttention,
+    _forward_decoder_layer_with_mhc,
 )
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa
 from vllm_ascend.utils import normalize_deepseek_v41_config
@@ -299,14 +300,13 @@ class DeepseekV41DSparkModel(torch.nn.Module):
         pre_mix = hidden_states.new_zeros(hidden_states.shape[0], self.hc_mult, dtype=torch.float32)
         pre_mix[:, 0] = 1.0
         last_layer = None
-        for layer in self.layers.values():
+        attention_inputs = None
+        layers = tuple(self.layers.values())
+        for idx, layer in enumerate(layers):
             last_layer = layer
-            hidden_states, pre_mix = layer(
-                positions,
-                hidden_states,
-                pre_mix,
-                llama_4_scaling=None,
-                input_ids=input_ids,
+            next_layer = layers[idx + 1] if idx + 1 < len(layers) else None
+            hidden_states, pre_mix, attention_inputs = _forward_decoder_layer_with_mhc(
+                layer, next_layer, positions, hidden_states, pre_mix, input_ids, attention_inputs
             )
         assert last_layer is not None, "Hyper-connection collapse requires at least one decoder layer"
         hidden_states = last_layer.hc_collapse(hidden_states, pre_mix)
