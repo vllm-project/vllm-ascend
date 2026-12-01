@@ -8,7 +8,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 from vllm.v1.kv_cache_interface import CircularBufferSpec
-
+a
 from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSlidingWindowMLASpec,
