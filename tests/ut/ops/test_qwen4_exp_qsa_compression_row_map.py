@@ -6,12 +6,9 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
-
 _ROOT = Path(__file__).parents[3]
 _QSA_SOURCE = (_ROOT / "vllm_ascend/ops/triton/qwen4_exp/qsa.py").read_text()
-_SEGMENT_SOURCE = (
-    _ROOT / "vllm_ascend/ops/triton/qwen4_exp/qsa_compressed_cache.py"
-).read_text()
+_SEGMENT_SOURCE = (_ROOT / "vllm_ascend/ops/triton/qwen4_exp/qsa_compressed_cache.py").read_text()
 
 
 def _function(source: str, name: str) -> tuple[ast.FunctionDef, str]:
@@ -164,3 +161,11 @@ def test_position_rows_are_remapped_only_for_raw_rope_positions() -> None:
             "position_rows = source_rows if source_row_map is not None and rope_cache is not None else rows"
             in function_source
         )
+
+
+def test_packed_int32_positions_are_accepted_with_int64_rope_cache() -> None:
+    _, function_source = _function(
+        _SEGMENT_SOURCE,
+        "try_qsa_compress_groups_norm_rope_store",
+    )
+    assert "packed_payload is None and raw_positions.dtype != torch.int64" in function_source

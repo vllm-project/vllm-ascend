@@ -298,7 +298,7 @@ def try_qsa_compress_groups_norm_rope_store(
     load_rope_positions = rope_cache is not None
     if rope_cache is not None:
         if (
-            raw_positions.dtype != torch.int64
+            (packed_payload is None and raw_positions.dtype != torch.int64)
             or raw_positions.device != raw_keys.device
             or rope_cache.shape != (*compressor_state_cache.shape[:3], 3)
             or rope_cache.dtype != torch.int64
