@@ -492,10 +492,14 @@ def test_padded_full_attention_allocation_preserves_backend_behavior(monkeypatch
         (KVCacheLayout.BLNHC, False),
     ],
 )
-@pytest.mark.parametrize("cache_dtype", ["auto", "mxfp8"])
-def test_qwen35_unified_allocator_builds_dense_and_gdn_views(monkeypatch, model_type, layout, use_bnsd, cache_dtype):
+@pytest.mark.parametrize(("cache_dtype", "split_padded_page"), [("auto", False), ("mxfp8", False), ("auto", True)])
+def test_qwen35_unified_allocator_builds_dense_and_gdn_views(
+    monkeypatch, model_type, layout, use_bnsd, cache_dtype, split_padded_page
+):
     num_blocks = 3
     dense_spec = FullAttentionSpec(block_size=128, num_kv_heads=2, head_size=4, head_size_v=8, dtype=torch.float16)
+    if split_padded_page:
+        dense_spec = replace(dense_spec, block_size=256, page_size_padded=2 * dense_spec.page_size_bytes + 64)
     gdn_spec = MambaSpec(block_size=128, shapes=((4,), (2, 3, 4)), dtypes=(torch.float16, torch.float32))
     dense_page = dense_spec.page_size_bytes
     gdn_page = gdn_spec.page_size_bytes
@@ -535,7 +539,7 @@ def test_qwen35_unified_allocator_builds_dense_and_gdn_views(monkeypatch, model_
     monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", lambda *_: backing)
     monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", "NHD" if use_bnsd else "HND")
 
-    if cache_dtype == "mxfp8":
+    if cache_dtype == "mxfp8" or split_padded_page:
         legacy_cache = {"dense": torch.empty(0)}
         allocate_legacy = MagicMock(return_value={})
         reshape_legacy = MagicMock(return_value=legacy_cache)
@@ -2395,7 +2399,8 @@ def test_mrv2_allocates_and_reshapes_hidden_state_cache(monkeypatch):
 
 
 @pytest.mark.parametrize("padding_bytes", [0, 64])
-def test_unified_allocator_builds_hidden_state_cache_view(monkeypatch, padding_bytes):
+@pytest.mark.parametrize("shared_slot", [False, True])
+def test_unified_allocator_builds_hidden_state_cache_view(monkeypatch, padding_bytes, shared_slot):
     from vllm.model_executor.models.extract_hidden_states import CacheOnlyAttentionBackend
 
     name = "draft.cache_only_layers.36"
@@ -2407,6 +2412,8 @@ def test_unified_allocator_builds_hidden_state_cache_view(monkeypatch, padding_b
     pitch = spec.page_size_bytes
     pool_size = offset + num_blocks * pitch
     descriptor = replace(_make_kv_cache_tensor(pool_size, [name], pitch), offset=offset)
+    if shared_slot:
+        descriptor = replace(descriptor, layer_stride=0)
     config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[descriptor],
