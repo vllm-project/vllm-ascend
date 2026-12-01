@@ -2488,7 +2488,10 @@ class TestNPUWorkerWeightUpdate(TestBase):
             cleanup.attach_mock(reader_close, "retire_reader")
             cleanup.attach_mock(manager.shutdown, "retire_graphs")
             cleanup.attach_mock(worker.model_runner.shutdown, "shutdown_runner")
-            cleanup.attach_mock(allocator.instance.shutdown, "release_physical")
+            allocation = SimpleNamespace(cpu_backup_tensor=object())
+            allocator.instance.pointer_to_data = {1: allocation}
+            cleanup.attach_mock(allocator.instance.sleep, "release_physical")
+            cleanup.attach_mock(allocator.instance.release_pools, "release_pools")
             if fail:
                 worker.model_runner.shutdown.side_effect = RuntimeError("runner cleanup failed")
             if reader_fails:
@@ -2503,8 +2506,10 @@ class TestNPUWorkerWeightUpdate(TestBase):
                 worker.shutdown()
             self.assertEqual(
                 [call[0] for call in cleanup.mock_calls],
-                ["retire_reader", "retire_graphs", "shutdown_runner", "release_physical"],
+                ["retire_reader", "retire_graphs", "shutdown_runner", "release_physical", "release_pools"],
             )
+            self.assertEqual(cleanup.release_physical.call_args.kwargs, {"offload_tags": ()})
+            self.assertIsNone(allocation.cpu_backup_tensor)
 
     @patch("vllm_ascend.worker.worker.ensure_kv_transfer_shutdown")
     def test_failed_eplb_close_blocks_resource_release(self, mock_kv_shutdown):
