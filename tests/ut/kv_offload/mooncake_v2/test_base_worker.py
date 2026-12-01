@@ -386,24 +386,38 @@ def test_shared_storage_is_not_enough_to_identify_a_packed_page() -> None:
 
 
 @pytest.mark.parametrize("replication_size", [1, 2])
-@pytest.mark.parametrize("kpool", [False, True], ids=["sfa", "kpool"])
+@pytest.mark.parametrize(
+    ("kpool", "quantized_page_bytes"),
+    [(False, 0), (True, 0), (True, 48), (True, 64)],
+    ids=["sfa", "kpool", "quantized-kpool-tight", "quantized-kpool-padded"],
+)
 def test_register_kv_caches_publishes_sfa_indexer_virtual_block_size(
     monkeypatch,
     replication_size: int,
     kpool: bool,
+    quantized_page_bytes: int,
 ) -> None:
     if kpool:
         spec = AscendIndexerKPoolSpec(
             block_size=16,
             num_kv_heads=1,
             head_size=8,
-            dtype=torch.float16,
+            dtype=torch.float8_e4m3fn if quantized_page_bytes else torch.float16,
             tokens_per_state=4,
             dcp_replication_size=replication_size,
+            scale_dim=int(bool(quantized_page_bytes)),
+            scale_dtype=torch.float32,
         )
     else:
         spec = make_sfa_indexer_spec(block_size=16, replication_size=replication_size)
-    cache = torch.empty((2 * replication_size, 4 if kpool else 16, 1, 8), dtype=torch.float16)
+    if quantized_page_bytes:
+        cache = torch.empty((2 * replication_size, quantized_page_bytes), dtype=torch.uint8)
+        keys = cache[:, :32].view(torch.float8_e4m3fn).unflatten(1, (4, 1, 8))
+        scales = cache[:, 32:48].view(torch.float32).unflatten(1, (4, 1, 1))
+        views = (keys, scales)
+    else:
+        cache = torch.empty((2 * replication_size, 4 if kpool else 16, 1, 8), dtype=torch.float16)
+        views = (cache,)
     config = KVCacheConfig(
         num_blocks=2,
         kv_cache_tensors=[
@@ -438,14 +452,18 @@ def test_register_kv_caches_publishes_sfa_indexer_virtual_block_size(
         MagicMock(),
     )
 
-    worker.register_kv_caches({"layer.0.indexer": cache})
+    worker.register_kv_caches({"layer.0.indexer": views})
 
     metadata = worker.xfer_handshake_metadata
     assert metadata is not None
     assert metadata.indexer_replication_sizes == [replication_size]
     assert metadata.layer_block_sizes == [16 * replication_size]
-    assert metadata.block_size_scales == [[replication_size]]
+    assert metadata.block_size_scales == [[replication_size] * len(views)]
     assert metadata.layer_block_sizes[0] // metadata.block_size_scales[0][0] == spec.block_size
+    if quantized_page_bytes:
+        assert metadata.kv_caches_base_addr == [[keys.data_ptr(), scales.data_ptr()]]
+        assert metadata.block_lens == [[32, 16]]
+        assert metadata.block_strides == [[quantized_page_bytes, quantized_page_bytes]]
 
 
 @pytest.fixture(params=[False, True], ids=["single-tensor", "kv-pair"])
