@@ -207,7 +207,7 @@ def _prepare_sfa_receive(thread, pp_ranks=(0,)):
         lengths.append(1)
 
     thread._build_transfer_block_buckets = buckets
-    thread._append_spec_transfer_addresses = lambda **_kwargs: None
+    thread._append_sfa_spec_transfer_addresses = lambda **_kwargs: None
     thread._append_additional_reads = additional
     return remote, seen
 
