@@ -180,7 +180,7 @@ def test_mixed_upstream_and_ascend_builders_enable_policy(runner):
 def test_unaudited_subclass_keeps_exact_lengths(runner, side):
     from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend
 
-    class UnauditedBuilder(AscendQSABackend.get_builder_cls()):
+    class UnauditedBuilder(AscendQSABackend.get_builder_cls()):  # type: ignore[misc]
         pass
 
     owner = runner if side == "target" else runner.speculator
