@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any
@@ -20,7 +20,7 @@ from tests.e2e.common.rlhf.weight_transfer.checkpoint_adapters import (
     deepseek_v4_vision_params,
     expand_fused_expert_params,
     expand_minimax_m3_params,
-    kimi_k3_meta_model,
+    kimi_k3_parameter_shapes,
     minimax_m3_checkpoint_name,
     qwen3_draft_parameters,
 )
@@ -68,7 +68,7 @@ class WeightUpdateModelCase:
     the case so the report says which prerequisite is missing.
     """
     # Shape-only adapters avoid importing a model's training kernels on trainers.
-    meta_model_factory: Callable[[Any], Any] | None = None
+    checkpoint_shape_builder: Callable[[Any], Iterable[tuple[str, tuple[int, ...]]]] | None = None
 
     def server_args(self) -> list[str]:
         # Run the worker out-of-process. With a single-process executor the
@@ -282,7 +282,7 @@ KIMI_K3_CASE = WeightUpdateModelCase(
         },
     },
     meta_config_attribute="text_config",
-    meta_model_factory=kimi_k3_meta_model,
+    checkpoint_shape_builder=kimi_k3_parameter_shapes,
     extra_server_args=("--enable-prefix-caching",),
 )
 
