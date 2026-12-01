@@ -1,4 +1,0 @@
-pr: 24100
-entries:
-  - category: bugfix
-    text: Fixed incorrect Kimi-K3.1 MXFP8 decode outputs when reusing an ACL graph after direct weight reload.
