@@ -59,7 +59,7 @@ def _qwen3_attn_init_with_qkv_rope_cache(self, *args, **kwargs):
         and kv_size % head_dim == 0
         and rotary_emb is not None
         and getattr(rotary_emb, "rotary_dim", None) == head_dim
-        and not getattr(rotary_emb, "is_neox_style", True)
+        and getattr(rotary_emb, "is_neox_style", False)
         and hasattr(rotary_emb, "cos_sin_cache")
         and q_norm is not None
         and k_norm is not None
