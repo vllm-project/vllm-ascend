@@ -18,6 +18,7 @@ from unittest.mock import MagicMock, call, patch
 
 import torch
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import UnquantizedFusedMoEMethod
 
 from tests.ut.base import TestBase
 from vllm_ascend._310p.fused_moe.fused_moe import AscendUnquantizedFusedMoEMethod310
@@ -229,6 +230,50 @@ class TestUnquantHooks310(TestBase):
         self.assertTrue(method.supports_fused_activation("swiglu"))
         self.assertTrue(method.supports_fused_activation(MoEActivation.SILU))
         self.assertFalse(method.supports_fused_activation(MoEActivation.GELU))
+
+    def test_process_weights_after_loading_preserves_param_objects_and_nz_base_shape(self):
+        loader = object()
+        for should_nz in (True, False):
+            with self.subTest(should_nz=should_nz):
+                method = AscendUnquantizedFusedMoEMethod310.__new__(AscendUnquantizedFusedMoEMethod310)
+                method._maybe_pad_weight = lambda weight: weight
+                layer = torch.nn.Module()
+                layer.w13_weight = torch.nn.Parameter(torch.randn(2, 16, 8, dtype=torch.float16), requires_grad=False)
+                layer.w2_weight = torch.nn.Parameter(torch.randn(2, 8, 16, dtype=torch.float16), requires_grad=False)
+                layer.w13_weight.weight_loader = loader
+                layer.w2_weight.weight_loader = loader
+
+                orig_w13, orig_w2 = layer.w13_weight, layer.w2_weight
+                orig_w13_data, orig_w2_data = orig_w13.data.clone(), orig_w2.data.clone()
+                orig_w13_ptr, orig_w2_ptr = orig_w13.data_ptr(), orig_w2.data_ptr()
+                nz_inputs: list[torch.Tensor] = []
+
+                def record_nz(weight: torch.Tensor, captured: list[torch.Tensor] = nz_inputs) -> torch.Tensor:
+                    captured.append(weight)
+                    return weight
+
+                with (
+                    patch.object(UnquantizedFusedMoEMethod, "process_weights_after_loading", lambda *_: None),
+                    patch("vllm_ascend._310p.fused_moe.fused_moe._should_trans_nz", return_value=should_nz),
+                    patch("vllm_ascend._310p.fused_moe.fused_moe.maybe_trans_nz", side_effect=record_nz),
+                ):
+                    method.process_weights_after_loading(layer)
+
+                self.assertIs(layer.w13_weight, orig_w13)
+                self.assertIs(layer.w2_weight, orig_w2)
+                self.assertIs(layer.w13_weight.weight_loader, loader)
+                self.assertIs(layer.w2_weight.weight_loader, loader)
+                self.assertFalse(layer.w13_weight.requires_grad)
+                self.assertFalse(layer.w2_weight.requires_grad)
+                torch.testing.assert_close(layer.w13_weight.data, orig_w13_data.transpose(1, 2))
+                torch.testing.assert_close(layer.w2_weight.data, orig_w2_data.transpose(1, 2))
+                self.assertEqual(len(nz_inputs), 2)
+                if should_nz:
+                    self.assertNotEqual(nz_inputs[0].data_ptr(), orig_w13_ptr)
+                    self.assertNotEqual(nz_inputs[1].data_ptr(), orig_w2_ptr)
+                else:
+                    self.assertEqual(layer.w13_weight.data_ptr(), orig_w13_ptr)
+                    self.assertEqual(layer.w2_weight.data_ptr(), orig_w2_ptr)
 
 
 class TestW8A8Hooks310(TestBase):

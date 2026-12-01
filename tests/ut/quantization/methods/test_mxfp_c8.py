@@ -347,6 +347,33 @@ class TestAscendC8MXFPKVCacheAttentionMethod(TestBase):
         # E8M0 128 represents 2.0, whose reciprocal is 0.5.
         self.assertTrue(torch.equal(layer.v_cache_scale_float_reciprocal, torch.full((8,), 0.5, dtype=torch.bfloat16)))
 
+    def test_process_weights_reuses_reciprocal_parameter_on_reload(self):
+        method = AscendC8MXFPKVCacheAttentionMethod.__new__(AscendC8MXFPKVCacheAttentionMethod)
+        layer = torch.nn.Module()
+        layer.num_kv_heads = 2
+        layer.head_size_v = 4
+        method.create_weights(layer)
+        layer.v_cache_scale.weight_loader(layer.v_cache_scale, torch.full((8,), 128, dtype=torch.uint8))
+
+        vllm_config = SimpleNamespace(model_config=SimpleNamespace(dtype=torch.bfloat16))
+        with patch(
+            "vllm_ascend.quantization.methods.kv_cache.mxfp_c8.get_current_vllm_config",
+            return_value=vllm_config,
+        ):
+            method.process_weights_after_loading(layer)
+            orig_param = layer.v_cache_scale_float_reciprocal
+            orig_ptr = orig_param.data_ptr()
+
+            layer.v_cache_scale.weight_loader(layer.v_cache_scale, torch.full((8,), 129, dtype=torch.uint8))
+            method.process_weights_after_loading(layer)
+
+        self.assertIs(layer.v_cache_scale_float_reciprocal, orig_param)
+        self.assertEqual(layer.v_cache_scale_float_reciprocal.data_ptr(), orig_ptr)
+        # E8M0 129 represents 4.0, whose reciprocal is 0.25.
+        self.assertTrue(
+            torch.equal(layer.v_cache_scale_float_reciprocal.data, torch.full((8,), 0.25, dtype=torch.bfloat16))
+        )
+
     def test_installs_c8_backend_with_512_token_blocks(self):
         from vllm_ascend.attention.attention_c8_mxfp import (
             AscendC8MXFPAttentionBackend,

@@ -2,6 +2,7 @@ import torch
 from vllm.config import get_current_vllm_config
 from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
 from vllm.logger import logger
+from vllm.model_executor.utils import refill_derived, replace_parameter
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
@@ -58,18 +59,17 @@ class AscendFAQuantAttentionMethod:
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         fa_k_scale = torch.squeeze(layer.fa_k.scale).unsqueeze(0)
-        layer.fak_descale_float = torch.nn.Parameter(fa_k_scale.to(torch.float), requires_grad=False)
-        layer.fak_descale = torch.nn.Parameter(fa_k_scale, requires_grad=False)
+        replace_parameter(layer, "fak_descale_float", fa_k_scale.to(torch.float).clone())
+        replace_parameter(layer, "fak_descale", fa_k_scale.clone())
         if get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION):
-            layer.fak_descale_reciprocal = 1.0 / torch.nn.Parameter(fa_k_scale.to(torch.float), requires_grad=False)
+            refill_derived(layer, "fak_descale_reciprocal", 1.0 / fa_k_scale.to(torch.float))
         else:
-            layer.fak_descale_reciprocal = 1.0 / torch.nn.Parameter(fa_k_scale, requires_grad=False)
+            refill_derived(layer, "fak_descale_reciprocal", 1.0 / fa_k_scale)
         fa_k_offset = torch.squeeze(layer.fa_k.offset).unsqueeze(0)
-        layer.fak_offset = torch.nn.Parameter(fa_k_offset.to(layer.fak_descale.dtype), requires_grad=False)
+        replace_parameter(layer, "fak_offset", fa_k_offset.to(layer.fak_descale.dtype).clone())
 
-        repeated_quant_kscale = fa_k_scale.repeat(self.kv_lora_rank)
-        layer.quant_kscale = repeated_quant_kscale.view(1, self.kv_lora_rank)
-        layer.quant_kscale = 1.0 / torch.nn.Parameter(layer.quant_kscale.to(torch.float), requires_grad=False)
+        repeated_quant_kscale = fa_k_scale.repeat(self.kv_lora_rank).view(1, self.kv_lora_rank)
+        refill_derived(layer, "quant_kscale", 1.0 / repeated_quant_kscale.to(torch.float))
 
 
 @register_scheme("INT8_DYNAMIC", "attention")

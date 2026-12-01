@@ -19,6 +19,7 @@ import torch_npu
 from vllm.model_executor.layers.fused_moe import SharedExperts
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import UnquantizedFusedMoEMethod
+from vllm.model_executor.utils import replace_parameter
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import build_fused_experts_input
@@ -27,7 +28,7 @@ from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
 from vllm_ascend.ops.fused_moe.moe_comm_method import _moe_config_key, _MoECommMethods
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
 from vllm_ascend.quantization.quant_type import QuantType
-from vllm_ascend.utils import maybe_trans_nz
+from vllm_ascend.utils import _should_trans_nz, maybe_trans_nz
 
 from .moe_comm_method import AllGatherCommImpl310
 from .shared_experts import configure_shared_experts_310
@@ -59,13 +60,17 @@ class AscendUnquantizedFusedMoEMethod310(UnquantizedFusedMoEMethod):
     def process_weights_after_loading(self, layer):
         super().process_weights_after_loading(layer)
 
-        w13_data = self._maybe_pad_weight(layer.w13_weight.data).transpose(1, 2).contiguous()
-        w13_data = maybe_trans_nz(w13_data)
-        layer.w13_weight = torch.nn.Parameter(w13_data, requires_grad=False)
-
-        w2_data = self._maybe_pad_weight(layer.w2_weight.data).transpose(1, 2).contiguous()
-        w2_data = maybe_trans_nz(w2_data)
-        layer.w2_weight = torch.nn.Parameter(w2_data, requires_grad=False)
+        for name in ("w13_weight", "w2_weight"):
+            weight = getattr(layer, name)
+            transposed = self._maybe_pad_weight(weight.data).transpose(1, 2).contiguous()
+            if weight.shape != transposed.shape and _should_trans_nz(transposed):
+                # NZ packing reads the NPU storage's base shape. Reusing the
+                # pre-transpose storage here would pack a rectangular matrix
+                # with its old dimensions.
+                weight.data = transposed
+            else:
+                replace_parameter(layer, name, transposed)
+            getattr(layer, name).data = maybe_trans_nz(getattr(layer, name).data)
 
     def supports_fused_activation(self, activation) -> bool:
         """310P MoE only supports the swiglu (silu) activation."""

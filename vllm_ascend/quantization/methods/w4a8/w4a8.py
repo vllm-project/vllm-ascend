@@ -23,6 +23,7 @@ import torch_npu
 from vllm.config import get_current_vllm_config
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.utils import replace_parameter
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
@@ -362,10 +363,8 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
 
         w13_bias = update_bias_compressed_tensors(layer.w13_weight.data, layer.w13_weight_scale.data)
         w2_bias = update_bias_compressed_tensors(layer.w2_weight.data, layer.w2_weight_scale.data)
-        w13_scale_bias = torch.nn.Parameter(w13_bias, requires_grad=False)
-        layer.register_parameter("w13_scale_bias", w13_scale_bias)
-        w2_scale_bias = torch.nn.Parameter(w2_bias, requires_grad=False)
-        layer.register_parameter("w2_scale_bias", w2_scale_bias)
+        replace_parameter(layer, "w13_scale_bias", w13_bias)
+        replace_parameter(layer, "w2_scale_bias", w2_bias)
 
         layer.w13_weight_scale.data = self._process_scale(layer.w13_weight_scale.data.to(torch.float32))
         layer.w2_weight_scale.data = self._process_scale(layer.w2_weight_scale.data.to(torch.float32))
