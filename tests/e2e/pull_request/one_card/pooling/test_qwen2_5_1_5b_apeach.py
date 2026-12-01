@@ -282,7 +282,11 @@ def apeach_vllm_runner(
     so that determinism / single-vs-batch comparisons run against one
     engine)."""
     cleanup_dist_env_and_memory()
-    runner = VllmRunner(
+    # `with` routes teardown through VllmRunner.__exit__, which shuts down
+    # the EngineCore process, drops the model and clears the ascend config /
+    # distributed state — the same shape as the test_classification.py
+    # precedent, and it fires even when a test body raises.
+    with VllmRunner(
         model_path,
         runner="pooling",
         dtype="bfloat16",
@@ -297,15 +301,8 @@ def apeach_vllm_runner(
         # getattr); pin it explicitly so the HF reference comparison does
         # not rely on that fallback.
         pooler_config={"pooling_type": "LAST"},
-    )
-    try:
+    ) as runner:
         yield runner
-    finally:
-        # VllmRunner.__exit__ shuts down the EngineCore process, drops the
-        # model and clears the ascend config / distributed state; going
-        # through it (rather than a bare `del`) keeps the engine child from
-        # outliving the test session.
-        runner.__exit__(None, None, None)
 
 
 @pytest.fixture(scope="session")
@@ -313,11 +310,8 @@ def apeach_hf_runner(model_path: str) -> Generator[HfRunner, None, None]:
     """HF fp32 reference (same tolerance convention as the existing
     `test_classification.py` precedent)."""
     cleanup_dist_env_and_memory()
-    runner = HfRunner(model_path, dtype="float32", auto_cls=AutoModelForSequenceClassification)
-    try:
+    with HfRunner(model_path, dtype="float32", auto_cls=AutoModelForSequenceClassification) as runner:
         yield runner
-    finally:
-        runner.__exit__(None, None, None)
 
 
 def _check_probs(probs: list[float]) -> None:
