@@ -91,7 +91,11 @@ def _ascend_free_blocks(
             _swa_block_diag("ref_cnt_underflow_free_blocks", block, "BlockPool.free_blocks")
             continue
         filtered_blocks.append(block)
-    _orig_block_pool_free_blocks(self, filtered_blocks, prepend)
+    if prepend:
+        _orig_block_pool_free_blocks(self, filtered_blocks, prepend)
+    else:
+        # Verified main has no prepend argument; keep its default free API.
+        _orig_block_pool_free_blocks(self, filtered_blocks)
 
 
 _orig_free_queue_prepend_n = FreeKVCacheBlockQueue.prepend_n

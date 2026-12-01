@@ -16,13 +16,17 @@
 #
 
 import unittest
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.config_data import (
+    AscendStoreKVConnectorWorkerMetadata,
     LoadSpec,
+    ReqMeta,
+    RequestTracker,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import (
     KVPoolScheduler,
@@ -46,6 +50,112 @@ def _patch_pool_scheduler_importlib():
     with patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.importlib") as mock_importlib:
         mock_importlib.import_module.return_value = MagicMock()
         yield
+
+
+def _make_mamba_ref_scheduler(pool, worker_count=2):
+    scheduler = KVPoolScheduler.__new__(KVPoolScheduler)
+    scheduler.use_hybrid = True
+    scheduler.mamba_group_ids = [0]
+    scheduler._block_pool = pool
+    scheduler._expected_worker_count = worker_count
+    scheduler.sending_event_id = 0
+    scheduler.sending_events = {}
+    scheduler.sending_blocks = {}
+    return scheduler
+
+
+@pytest.mark.parametrize("copies", [1, 2, 4])
+@pytest.mark.parametrize("worker_count", [1, 2, 4])
+def test_mamba_save_references_are_reclaimed(copies, worker_count):
+    from vllm.v1.core.block_pool import BlockPool
+
+    # Exercise the real Ascend free path, which deduplicates a free batch.
+    import vllm_ascend.patch.platform.patch_kv_cache_utils  # noqa: F401
+
+    pool = BlockPool(4, False, 16, False, MagicMock())
+    initial_free = pool.get_num_free_blocks()
+    block = pool.get_new_blocks(1)[0]
+    scheduler = _make_mamba_ref_scheduler(pool, worker_count)
+    jobs = [ReqMeta("r1", can_save=True, block_ids_by_group=[[0, *([block.block_id] * copies)]]) for _ in range(2)]
+    for job in jobs:
+        scheduler.touch_sending_mamba_blocks(job)
+
+    # The request and two saves each own one reference, regardless of aliases.
+    assert block.ref_cnt == 3
+    pool.free_blocks([block])
+    for job in reversed(jobs):
+        for worker in range(worker_count):
+            scheduler.update_connector_output(
+                SimpleNamespace(kv_connector_worker_meta=AscendStoreKVConnectorWorkerMetadata({job.event_id: 1}))
+            )
+            if worker < worker_count - 1:
+                assert job.event_id in scheduler.sending_events
+        assert job.event_id not in scheduler.sending_events
+
+    assert block.ref_cnt == 0
+    assert pool.get_num_free_blocks() == initial_free
+    assert not scheduler.sending_blocks
+    assert not scheduler.sending_events
+
+
+@pytest.mark.parametrize("num_speculative_blocks", [0, 3])
+def test_running_mamba_recycled_block_does_not_leak_save_reference(num_speculative_blocks):
+    from vllm.v1.core.block_pool import BlockPool
+
+    import vllm_ascend.patch.platform.patch_kv_cache_utils  # noqa: F401
+
+    # Exhaust the physical pool so the retired state is immediately recycled.
+    pool = BlockPool(3 + num_speculative_blocks, False, 16, False, MagicMock())
+    initial_free = pool.get_num_free_blocks()
+    retired, live, *scratch = pool.get_new_blocks(2 + num_speculative_blocks)
+    tracker = RequestTracker(
+        "r1",
+        token_len=32,
+        allocated_block_ids_by_group=[[retired.block_id, live.block_id, *[block.block_id for block in scratch]]],
+        mamba_group_ids=[0],
+        num_speculative_blocks=num_speculative_blocks,
+        block_sizes=[16],
+    )
+    pool.free_blocks([retired])
+    recycled = pool.get_new_blocks(1)[0]
+    assert recycled is retired
+
+    scheduler = _make_mamba_ref_scheduler(pool)
+    scheduler.save_decode_cache = False
+    scheduler.hash_block_size = scheduler._block_size = 16
+    scheduler.use_gva_layerwise = False
+    request = SimpleNamespace(
+        num_computed_tokens=48,
+        num_prompt_tokens=128,
+        all_token_ids=list(range(128)),
+        prompt_token_ids=list(range(128)),
+        block_hashes=[b"h"] * 8,
+    )
+    scheduler._unfinished_requests = {"r1": (request, [])}
+    scheduler._request_trackers = {"r1": tracker}
+    scheduler._build_req_meta = lambda tracker, *args: ReqMeta(
+        tracker.req_id, can_save=True, block_ids_by_group=tracker.allocated_block_ids_by_group
+    )
+    meta = scheduler._process_running_cached_request(
+        ([recycled.block_id],),
+        "r1",
+        0,
+        SimpleNamespace(num_computed_tokens=[32]),
+        SimpleNamespace(num_scheduled_tokens={"r1": 16}),
+        False,
+    )
+
+    assert meta.block_ids_by_group == [[0, live.block_id, *[block.block_id for block in scratch], recycled.block_id]]
+    scheduler.touch_sending_mamba_blocks(meta)
+    pool.free_blocks([live, *scratch, recycled])
+    assert live.ref_cnt == recycled.ref_cnt == 1
+    for _ in range(scheduler._expected_worker_count):
+        scheduler.update_connector_output(
+            SimpleNamespace(kv_connector_worker_meta=AscendStoreKVConnectorWorkerMetadata({meta.event_id: 1}))
+        )
+
+    assert live.ref_cnt == recycled.ref_cnt == 0
+    assert pool.get_num_free_blocks() == initial_free
 
 
 class TestGetZmqRpcPathLookup(unittest.TestCase):
