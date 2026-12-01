@@ -103,6 +103,36 @@ SAS_METADATA_BUFFER_SIZE = 1024
 QLI_METADATA_BUFFER_SIZE = 1024
 
 
+def _validate_sas_metadata_size(sas_metadata: torch.Tensor, max_buffer_size: int) -> int:
+    plan_size = sas_metadata.numel()
+    if sas_metadata.ndim != 1 or plan_size not in (SAS_METADATA_BUFFER_SIZE, max_buffer_size):
+        expected = (
+            str(SAS_METADATA_BUFFER_SIZE)
+            if max_buffer_size == SAS_METADATA_BUFFER_SIZE
+            else f"{SAS_METADATA_BUFFER_SIZE} or {max_buffer_size}"
+        )
+        raise ValueError(
+            f"DSA SAS metadata plan must be a 1D tensor of {expected} int32 values, "
+            f"got shape {tuple(sas_metadata.shape)}."
+        )
+    return plan_size
+
+
+def _copy_sas_metadata_into_buffer(
+    buffer: torch.Tensor,
+    sas_metadata: torch.Tensor,
+    max_buffer_size: int,
+) -> torch.Tensor:
+    plan_size = _validate_sas_metadata_size(sas_metadata, max_buffer_size)
+    if buffer.numel() != plan_size:
+        # CANN 9.2.x SparseFlashMla metadata ops return 1024 entries even when
+        # the device-core formula allocates a larger buffer. Resize in place so
+        # deferred DeviceMetadataTask ids and ACLGraph pointers stay unchanged.
+        buffer.resize_((plan_size,))
+    buffer.copy_(sas_metadata)
+    return buffer
+
+
 class OProjBufferPool:
     """Model-owned, address-stable OTP scratch storage shared by sequential layers."""
 
@@ -1611,10 +1641,12 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
             )
             if not has_prefill:
                 assert self.spec_sas_metadata is not None
-                self.spec_sas_metadata[draft_index - 1][: self.sas_metadata_buffer_size].copy_(
-                    result[: self.sas_metadata_buffer_size]
+                return _copy_sas_metadata_into_buffer(
+                    self.spec_sas_metadata[draft_index - 1],
+                    result,
+                    self.sas_metadata_buffer_size,
                 )
-                return self.spec_sas_metadata[draft_index - 1]
+            _validate_sas_metadata_size(result, self.sas_metadata_buffer_size)
             return result
 
         if build_dspark_swa is not None:
@@ -1773,14 +1805,15 @@ class AscendDSAAttentionMetadataBuilder(AscendDSAMetadataBuilder):
             )
             metadata_cache[key] = sas_metadata
 
+        _validate_sas_metadata_size(sas_metadata, self.sas_metadata_buffer_size)
         output = self.sas_metadata_buffer
         if use_specialized_metadata:
             # A single builder can encounter both causal and DSpark groups.
             # Each variant needs its own capture-stable output address.
             if key not in self._sas_variant_buffers:
-                self._sas_variant_buffers[key] = torch.empty_like(output)
+                self._sas_variant_buffers[key] = torch.empty_like(sas_metadata)
             output = self._sas_variant_buffers[key]
-        output[: self.sas_metadata_buffer_size] = sas_metadata
+        output = _copy_sas_metadata_into_buffer(output, sas_metadata, self.sas_metadata_buffer_size)
         if use_specialized_metadata:
             metadata_cache[output_key] = output
         return output

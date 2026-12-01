@@ -33,6 +33,7 @@ from vllm_ascend.attention.dsa_v1 import (
     _WO_A_SMALL_M_LIMIT,
     QLI_METADATA_BUFFER_SIZE,
     SAS_METADATA_BUFFER_SIZE,
+    AscendDSAAttentionMetadataBuilder,
     AscendDSABackend,
     AscendDSAImpl,
     AscendDSALayerMetadata,
@@ -3206,3 +3207,208 @@ def test_adaptive_query_bound_reaches_metadata(adaptive, prefill_tokens, expecte
         )
     assert builder._build_sas_metadata.call_args.kwargs["max_seqlen_q"] == expected
     assert builder._build_qli_metadata.call_args.kwargs["max_seqlen_q"] == expected
+
+
+@pytest.mark.parametrize("plan_size", [1024, 2048])
+@pytest.mark.parametrize(("specialized", "deferred"), [(False, False), (False, True), (True, False)])
+def test_build_sas_metadata_adapts_buffer_to_cann92_and_cann93_plans(
+    plan_size: int,
+    specialized: bool,
+    deferred: bool,
+):
+    initial_plan = _mock_dsa_kv_plan(get_dsa_sparse_attn_metadata_op=sparse_flash_mla_metadata)
+    initial_plan.requires_block_offset_slots = False
+    initial_plan.uses_sparse_flash_mla = True
+    vllm_config = _make_vllm_config()
+    properties = SimpleNamespace(cube_core_num=48, vector_core_num=96)
+    builder_cls = AscendDSAAttentionMetadataBuilder if specialized else AscendDSAMetadataBuilder
+    with (
+        patch("vllm_ascend.attention.dsa_v1.get_dsa_attn_kv_plan", return_value=initial_plan),
+        patch.object(torch.npu, "get_device_properties", return_value=properties),
+    ):
+        builder = builder_cls(
+            kv_cache_spec=_make_kv_cache_spec(compressor_ratio=4),
+            layer_names=["model.layers.0.self_attn.attn"],
+            vllm_config=vllm_config,
+            device=torch.device("cpu"),
+        )
+    assert builder.sas_metadata_buffer_size == 2048
+    assert builder.sas_metadata_buffer.numel() == 2048
+    orig_buffer_id = id(builder.sas_metadata_buffer)
+    orig_buffer_ptr = builder.sas_metadata_buffer.data_ptr()
+
+    if deferred:
+        builder.enable_device_metadata()
+    builder.num_actual_tokens = 2
+    builder.num_decodes = 2
+    builder.num_prefills = 0
+    builder.seq_lens = torch.tensor([8, 6], dtype=torch.int32)
+    builder.block_table = torch.tensor([[1, 2], [3, 4]], dtype=torch.int32)
+    query_start_loc = torch.tensor([0, 1, 2], dtype=torch.int32)
+    common = SimpleNamespace(
+        num_reqs=2,
+        num_input_tokens=2,
+        positions=torch.tensor([7, 5], dtype=torch.int64),
+        query_start_loc=query_start_loc,
+        query_start_loc_cpu=query_start_loc,
+        causal=True,
+    )
+
+    first_ptr = None
+    for step_offset in (10, 20):
+        builder.common_ratio_to_sas_metadata = {}
+        expected_plan = torch.arange(plan_size, dtype=torch.int32) + step_offset
+        metadata_op = MagicMock(return_value=expected_plan)
+        runtime_plan = _mock_dsa_kv_plan(
+            get_dsa_sparse_attn_metadata_op=metadata_op,
+            get_dsa_sparse_attn_metadata_kwargs={},
+        )
+        runtime_plan.format_dsa_slot_mapping.side_effect = lambda slots, _bs: slots
+        with (
+            patch("vllm_ascend.attention.dsa_v1.get_tensor_model_parallel_world_size", return_value=2),
+            patch("vllm_ascend.attention.dsa_v1.get_dsa_attn_kv_plan", return_value=runtime_plan),
+            patch("vllm_ascend.attention.dsa_v1.get_full_cos_and_sin_dsa", return_value=(None, None)),
+            patch("vllm_ascend.attention.dsa_v1.get_cos_and_sin_dsa", return_value=(None, None)),
+            patch("vllm_ascend.attention.dsa_v1.build_compressor_metadata_out"),
+            patch.object(
+                torch.ops._C_ascend,
+                "npu_quant_lightning_indexer_v2_metadata",
+                create=True,
+                return_value=torch.ones(QLI_METADATA_BUFFER_SIZE, dtype=torch.int32),
+            ),
+        ):
+            req = builder.build_req_metadata(
+                common_attn_metadata=common,
+                seq_lens_cpu=builder.seq_lens,
+                num_actual_reqs=None,
+                cos=torch.ones(2),
+                sin=torch.zeros(2),
+                formatted_slot_mapping=builder.slot_mapping[:2],
+            )
+            if deferred:
+                tasks = builder.take_device_metadata_tasks()
+                attn_tasks = [t for t in tasks if t.stage.name == "ATTENTION"]
+                assert len(attn_tasks) == 1
+                assert attn_tasks[0].group_id == id(req.sas_metadata) == orig_buffer_id
+                for task in tasks:
+                    task.run()
+
+        assert req.sas_metadata is not None
+        assert req.sas_metadata.shape == (plan_size,)
+        torch.testing.assert_close(req.sas_metadata, expected_plan)
+        if specialized:
+            if first_ptr is None:
+                first_ptr = req.sas_metadata.data_ptr()
+            else:
+                assert req.sas_metadata.data_ptr() == first_ptr
+        else:
+            assert req.sas_metadata is builder.sas_metadata_buffer
+            assert req.sas_metadata.data_ptr() == orig_buffer_ptr
+
+
+@pytest.mark.parametrize("plan_size", [1024, 2048])
+@pytest.mark.parametrize("deferred", [False, True])
+def test_build_req_metadata_for_drafting_adapts_spec_buffer_for_cann92_plan(
+    plan_size: int,
+    deferred: bool,
+):
+    initial_plan = _mock_dsa_kv_plan(get_dsa_sparse_attn_metadata_op=sparse_flash_mla_metadata)
+    initial_plan.requires_block_offset_slots = False
+    initial_plan.uses_sparse_flash_mla = True
+    with patch("vllm_ascend.attention.dsa_v1.get_dsa_attn_kv_plan", return_value=initial_plan):
+        builder = _make_builder(compressor_ratio=1, num_speculative_tokens=1)
+    assert builder.sas_metadata_buffer_size == 2048
+    assert builder.spec_sas_metadata is not None
+    orig_spec_buf = builder.spec_sas_metadata[0]
+    orig_spec_id = id(orig_spec_buf)
+    orig_spec_ptr = orig_spec_buf.data_ptr()
+
+    if deferred:
+        builder.enable_dspark_device_metadata(max_num_tokens=16)
+
+    builder.num_actual_tokens = 3
+    builder.num_prefills = 0
+    builder.seq_lens = torch.tensor([8, 6], dtype=torch.int32)
+    builder.block_table = torch.tensor([[1, 2], [3, 4]], dtype=torch.int32)
+    query_start_loc = torch.tensor([0, 2, 3], dtype=torch.int32)
+    common = SimpleNamespace(
+        num_reqs=2,
+        query_start_loc=query_start_loc,
+        query_start_loc_cpu=query_start_loc,
+        _seq_lens_cpu=torch.tensor([9, 7], dtype=torch.int32),
+        seq_lens_cpu=torch.tensor([9, 7], dtype=torch.int32),
+        seq_lens=torch.tensor([8, 6], dtype=torch.int32),
+        causal=not deferred,
+    )
+
+    for step_offset in (5, 15):
+        expected_plan = torch.arange(plan_size, dtype=torch.int32) + step_offset
+        metadata_op = MagicMock(return_value=expected_plan)
+        plan = _mock_dsa_kv_plan(
+            get_dsa_sparse_attn_metadata_op=metadata_op,
+            get_dsa_sparse_attn_metadata_kwargs={},
+        )
+        with (
+            patch.object(
+                DeviceOperator,
+                "get_dsa_decode_cu_seqlens_ori_kv",
+                return_value=torch.tensor([0, 9, 16], dtype=torch.int32),
+            ),
+            patch.object(
+                DeviceOperator,
+                "get_dsa_decode_cu_seqlens_cmp_kv",
+                return_value=torch.tensor([0, 2, 4], dtype=torch.int32),
+            ),
+            patch("vllm_ascend.attention.dsa_v1.get_dsa_attn_kv_plan", return_value=plan),
+        ):
+            req = builder.build_req_metadata_for_drafting(
+                draft_index=1,
+                common_attn_metadata=common,
+                cos=torch.ones((3, 1, 1, 2)),
+                sin=torch.zeros((3, 1, 1, 2)),
+            )
+            if deferred:
+                tasks = builder.take_device_metadata_tasks()
+                assert len(tasks) == 1
+                assert tasks[0].group_id == id(req.sas_metadata) == orig_spec_id
+                tasks[0].run()
+
+        assert req.sas_metadata is orig_spec_buf
+        assert req.sas_metadata.data_ptr() == orig_spec_ptr
+        assert req.sas_metadata.shape == (plan_size,)
+        torch.testing.assert_close(req.sas_metadata, expected_plan)
+
+
+@pytest.mark.parametrize("bad_shape", [(0,), (512,), (1536,), (4096,), (2, 1024)])
+def test_sas_metadata_rejects_invalid_plan_shapes(bad_shape: tuple[int, ...]):
+    initial_plan = _mock_dsa_kv_plan(get_dsa_sparse_attn_metadata_op=sparse_flash_mla_metadata)
+    initial_plan.requires_block_offset_slots = False
+    initial_plan.uses_sparse_flash_mla = True
+    with patch("vllm_ascend.attention.dsa_v1.get_dsa_attn_kv_plan", return_value=initial_plan):
+        builder = _make_builder(compressor_ratio=1, num_speculative_tokens=1)
+
+    bad_plan = torch.zeros(bad_shape, dtype=torch.int32)
+    metadata_op = MagicMock(return_value=bad_plan)
+    plan = _mock_dsa_kv_plan(
+        get_dsa_sparse_attn_metadata_op=metadata_op,
+        get_dsa_sparse_attn_metadata_kwargs={},
+    )
+    query_start_loc = torch.tensor([0, 1, 2], dtype=torch.int32)
+    with (
+        patch("vllm_ascend.attention.dsa_v1.get_tensor_model_parallel_world_size", return_value=2),
+        patch("vllm_ascend.attention.dsa_v1.get_dsa_attn_kv_plan", return_value=plan),
+        pytest.raises(ValueError, match="DSA SAS metadata plan"),
+    ):
+        builder._build_sas_metadata(
+            metadata_cache={},
+            layer_name="model.layers.0.self_attn.attn",
+            query_start_loc=query_start_loc,
+            seq_lens=torch.tensor([8, 6], dtype=torch.int32),
+            max_seqlen_q=1,
+            max_seqlen_kv=8,
+            cu_seqlens_ori_kv=None,
+            cu_seqlens_cmp_kv=None,
+            ori_win_left=128,
+            ori_win_right=0,
+            dspark_swa=False,
+        )
