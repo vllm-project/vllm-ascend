@@ -1524,3 +1524,32 @@
 #       Remove the verifier override once native Kimi defaults dispatch through
 #       the platform's attention/cache configuration interface.
 #
+# ** File: worker/patch_dummy_weight.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm.model_executor.model_loader.weight_utils.initialize_single_dummy_weight`
+#      `vllm.model_executor.model_loader.dummy_loader.initialize_single_dummy_weight`
+#      `vllm.model_executor.model_loader.dummy_loader.DummyModelLoader.{load_weights,_process_online_quant_layer}`
+#      (when paired with vLLM builds prior to vllm#61134)
+#    Why:
+#       1) Pinned vLLM (v0.34.0 / main prior to vllm#67693) copies an FP16
+#          staging tensor into FP8/E8M0/FP4 parameters via `param.copy_()`, which
+#          fails on Ascend NPU with `aclnnInplaceCopy` error 561103/161002.
+#       2) Even with vllm#67693, `aclnnInplaceMaskedFillScalar` rejects
+#          `DT_UINT8`, and `aclnnInplaceFillScalar` rejects `float8_*` /
+#          `float8_e8m0fnu` / `float4_e2m1fn_x2` when filling `dummy_weight_value`.
+#       3) Pre-initialized and DP-shared Engram host tables should not be
+#          redundantly/concurrently overwritten by every rank during dummy load.
+#    How:
+#       Rebind `initialize_single_dummy_weight` on both `weight_utils` and
+#       `dummy_loader` to skip tensors marked with `_ascend_skip_dummy_init`,
+#       fill sub-16-bit scalar dummy values via `uint8` views on NPU, fill E8M0
+#       scales and packed 8-bit/FP4 tensors in place, and fill 8-bit float
+#       tensors with finite random codes via `int8` views.
+#    Related PR:
+#       https://github.com/vllm-project/vllm/pull/61134
+#       https://github.com/vllm-project/vllm/pull/67693
+#    Future Plan:
+#       Shrink or remove once all supported vLLM pins include #67693 and
+#       torch_npu/upstream support NPU-safe FP8 dummy fills and shared-table
+#       skip semantics natively.
+#

@@ -190,7 +190,17 @@ class LocalSharedVmmBuffer:
     consumers before closing the creator.
     """
 
-    def __init__(self, shape, dtype, device, group, *, scales_shape=None, scale_dtype=None):
+    def __init__(
+        self,
+        shape,
+        dtype,
+        device,
+        group,
+        *,
+        scales_shape=None,
+        scale_dtype=None,
+        dummy_scale_value: float | None = None,
+    ):
         self.group = group
         self.mapping = None
         self.tensor = None
@@ -260,6 +270,20 @@ class LocalSharedVmmBuffer:
                 self.tensor, self.ptrs = _codes_view(self.mapping, shape, dtype, device)
                 if scales_shape is not None:
                     self.scales = LocalSharedVmmScaleView(self, scales_shape, scale_dtype, scale_offset, device)
+                if self.owner and dummy_scale_value is not None:
+                    ctypes.memset(self.mapping.allocation.host_ptr, 0, scale_offset)
+                    if self.scales is not None:
+                        scale_rows, scale_width = self.scales.shape
+                        chunk_rows = 65536
+                        chunk = torch.full(
+                            (min(scale_rows, chunk_rows), scale_width),
+                            dummy_scale_value,
+                            dtype=self.scales.dtype,
+                            device="cpu",
+                        )
+                        for start in range(0, scale_rows, chunk_rows):
+                            stop = min(start + chunk_rows, scale_rows)
+                            self.scales.publish(start, chunk[: stop - start])
             except Exception as exc:  # noqa: BLE001 - propagate to all ranks
                 error = f"{type(exc).__name__}: {exc}"
         errors = [None] * group.world_size

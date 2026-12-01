@@ -12,6 +12,8 @@ copy nor a host-side gather.
 import ctypes
 import logging
 import mmap
+import os
+import shutil
 from functools import cache
 from multiprocessing import shared_memory
 from time import monotonic
@@ -319,6 +321,14 @@ class SharedUvaBuffer:
         payload: list[str | None] = [None]
         if group.rank_in_group == 0:
             try:
+                if os.path.isdir("/dev/shm"):
+                    free_bytes = shutil.disk_usage("/dev/shm").free
+                    if free_bytes < size:
+                        raise OSError(
+                            f"Not enough space in /dev/shm for shared Engram table: "
+                            f"need {size / 1024**3:.2f} GiB, available {free_bytes / 1024**3:.2f} GiB. "
+                            "Increase /dev/shm capacity (e.g. docker --shm-size)."
+                        )
                 self.shm = shared_memory.SharedMemory(create=True, size=size)
                 payload = [self.shm.name]
             except Exception as exc:  # noqa: BLE001 - reported to the group
