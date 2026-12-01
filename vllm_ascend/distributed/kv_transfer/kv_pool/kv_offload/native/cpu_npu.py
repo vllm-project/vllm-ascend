@@ -173,6 +173,30 @@ def _allocate_torch_cpu_tensors(
     return cpu_tensors
 
 
+def _allocate_per_tensor_exact_pinned(
+    num_cpu_blocks: int,
+    cpu_page_sizes: list[int],
+    runtime: _AclHostRuntime,
+) -> list[torch.Tensor]:
+    """Allocate one exact-size ACL pinned tensor per KV cache entry.
+
+    Isolated in its own frame so any partial allocations are released when the
+    helper unwinds before a caller enters a PyTorch fallback path.
+    """
+    per_tensor_views: list[torch.Tensor] = []
+    try:
+        for page_size in cpu_page_sizes:
+            nbytes = num_cpu_blocks * page_size
+            if nbytes == 0:
+                per_tensor_views.append(torch.empty((num_cpu_blocks, page_size), dtype=torch.int8, device="cpu"))
+            else:
+                per_tensor_views.append(_allocate_exact_pinned_buffer(nbytes, runtime).view(num_cpu_blocks, page_size))
+        return per_tensor_views
+    except Exception:
+        per_tensor_views.clear()
+        raise
+
+
 def _allocate_private_cpu_tensors(
     num_cpu_blocks: int,
     cpu_page_sizes: list[int],
@@ -219,15 +243,8 @@ def _allocate_private_cpu_tensors(
         )
 
     per_tensor_start = time.monotonic()
-    per_tensor_views: list[torch.Tensor] = []
     try:
-        for page_size in cpu_page_sizes:
-            nbytes = num_cpu_blocks * page_size
-            if nbytes == 0:
-                per_tensor_views.append(torch.empty((num_cpu_blocks, page_size), dtype=torch.int8, device="cpu"))
-            else:
-                buf = _allocate_exact_pinned_buffer(nbytes, runtime)
-                per_tensor_views.append(buf.view(num_cpu_blocks, page_size))
+        per_tensor_views = _allocate_per_tensor_exact_pinned(num_cpu_blocks, cpu_page_sizes, runtime)
         logger.info(
             "Allocated %d exact-size pinned CPU KV tensors (%.2f GiB total) in %.3f s",
             len(per_tensor_views),
@@ -236,7 +253,6 @@ def _allocate_private_cpu_tensors(
         )
         return per_tensor_views
     except Exception:
-        per_tensor_views.clear()
         logger.warning(
             "Exact-size aclrtMallocHost allocation failed; falling back to PyTorch pinned allocator",
             exc_info=True,
