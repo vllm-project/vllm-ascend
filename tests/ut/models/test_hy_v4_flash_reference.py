@@ -190,8 +190,6 @@ def test_full_swa_shared_read_preserves_windows_and_ignores_padding_pages():
     attention.use_fp8_cache = True
     attention.use_pd_decode = False
     attention.use_cann_prefill = False
-    attention.cann_c8_swa_decode = False
-    attention.cann_c8_decode = False
     attention.kv_storage_width = C8_ROW_BYTES
     attention.batch_verify_attention = True
     attention.learnable_sink_param = torch.zeros(heads)

@@ -6,27 +6,26 @@ intermediates needed by those two paths on Ascend 950DT with CANN 9.3.
 
 ## Configuration and supported paths
 
-The following `additional-config` booleans default to false. The external-DP
-Decode launch examples enable all three, alongside the existing Draft graph
-option. Prefill retains its current implementation.
+Paged IndexPool selection and compact C8 sparse/sliding-window attention are
+selected automatically for supported PD Decode batches. No per-operator
+`additional-config` flags are needed. Prefill retains its current implementation.
+The external-DP Decode launch examples retain the separate Draft graph option:
 
 ```json
 {
-  "hy4flash_dfly_dp_graph": true,
-  "hy4flash_cann_indexer_decode": true,
-  "hy4flash_cann_c8_decode": true,
-  "hy4flash_cann_c8_swa_decode": true
+  "hy4flash_dfly_dp_graph": true
 }
 ```
 
-Merge these fields into the deployment's existing configuration. The validated
+Merge this field into the deployment's existing configuration. Remove the former
+`hy4flash_cann_indexer_decode`, `hy4flash_cann_c8_decode` and
+`hy4flash_cann_c8_swa_decode` keys; they are no longer accepted. The validated
 layout is P TP4 and D TP1/DP4/EP4, FP8 KV, FULL_DECODE_ONLY, DFly 5, and
 PCP1. Each target verification step has six query slots. The C8 sparse path
 requires 32 local heads and 2,048 candidates. The sliding path requires 64
 local heads and a 512-token window. Paged IndexPool uses 64-token cache blocks,
 16 indexer heads, ratio 4, budget 511 and supported rank batches 2, 4 and 8.
-Other shapes retain their existing implementation; enabling a flag does not
-make every batch use that path.
+Other shapes retain their existing implementation.
 
 ## Paged IndexPool selection
 
@@ -35,7 +34,7 @@ path wrote a full FP32 score tensor for every query and history group before
 selecting TopK. With eight requests, six verification slots and a 262,144-token
 capacity, that explicit score tensor is `8 * 6 * 65536 * 4 = 12 MiB` per layer.
 
-The optional path maintains a derived NPU BF16 layout:
+The paged path maintains a derived NPU BF16 layout:
 `[physical_blocks, 16, 1, 128]`. Each physical KV block covers 64 tokens, hence
 16 pooled keys at ratio four. This costs 4 KiB per physical block per layer.
 The CANN LightningIndexerV2 operator consumes this layout with the scheduler's

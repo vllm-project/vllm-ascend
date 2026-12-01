@@ -2248,6 +2248,9 @@ class TestTopLevelSwitchTypeValidation(TestBase):
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_removed_hy4_controls_are_rejected(self, mock_fix):
         keys = (
+            "cann_indexer_decode",
+            "cann_c8_decode",
+            "cann_c8_swa_decode",
             "decode_native_fusions",
             "decode_rms",
             "decode_rope_cache",
@@ -2274,14 +2277,15 @@ class TestTopLevelSwitchTypeValidation(TestBase):
             "swa_cache",
         )
         for suffix in keys:
-            with self.subTest(control=suffix):
-                vc = VllmConfig()
-                vc.additional_config = {"hy4flash_" + suffix: False}
-                with (
-                    patch("vllm_ascend.ascend_config.importlib.util.find_spec", return_value=None),
-                    self.assertRaises(ValueError),
-                ):
-                    init_ascend_config(vc)
+            for enabled in (False, True):
+                with self.subTest(control=suffix, enabled=enabled):
+                    vc = VllmConfig()
+                    vc.additional_config = {"hy4flash_" + suffix: enabled}
+                    with (
+                        patch("vllm_ascend.ascend_config.importlib.util.find_spec", return_value=None),
+                        self.assertRaises(ValueError),
+                    ):
+                        init_ascend_config(vc)
 
     @_clean_up
     @patch("vllm_ascend.ascend_config.logger.warning")

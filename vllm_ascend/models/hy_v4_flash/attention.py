@@ -479,14 +479,6 @@ class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Mod
         self.decode_data_fusions = self.native_decode_attention and HAS_TRITON
         self.fuse_decode_c8_layout = self.decode_data_fusions
         self.bulk_c8_decode_reads = True
-        self.cann_c8_decode = vllm_config.additional_config.get("hy4flash_cann_c8_decode", False)
-        self.cann_c8_swa_decode = vllm_config.additional_config.get("hy4flash_cann_c8_swa_decode", False)
-        self.cann_indexer_decode = vllm_config.additional_config.get("hy4flash_cann_indexer_decode", False)
-        if not all(
-            isinstance(value, bool)
-            for value in (self.cann_c8_decode, self.cann_c8_swa_decode, self.cann_indexer_decode)
-        ):
-            raise ValueError("HY4 experimental CANN Decode options must be boolean")
         self.decode_index_pages = None
         self.ops = triton_ops
         if self.use_cann_prefill:
@@ -1022,8 +1014,7 @@ class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Mod
         )
         query, wv = self._absorb_query(q_nope[:num_tokens], q_pe[:num_tokens])
         if (
-            self.cann_indexer_decode
-            and self.use_pd_decode
+            self.use_pd_decode
             and self.use_fp8_cache
             and self.indexer is not None
             and self.incremental_index_pool

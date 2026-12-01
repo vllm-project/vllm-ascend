@@ -9,7 +9,7 @@ from vllm.models.hy_v4_flash.reference import (
     window_candidates,
 )
 
-from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, dequantize_c8_rows
+from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.logger import init_logger_ascend
 
 from . import ops as triton_ops
@@ -132,8 +132,8 @@ class DecodeAttentionMixin:
 
         batch_size = seq_lens.shape[0]
         if (
-            self.cann_c8_swa_decode
-            and self.use_pd_decode
+            self.use_pd_decode
+            and self.native_decode_attention
             and self.use_fp8_cache
             and self.indexer is None
             and num_queries == BATCH_VERIFY_MAX_QUERIES
@@ -387,8 +387,8 @@ class DecodeAttentionMixin:
                 sparse_selected.append(selected)
                 continue
             if (
-                self.cann_c8_decode
-                and self.use_pd_decode
+                self.use_pd_decode
+                and self.native_decode_attention
                 and self.use_fp8_cache
                 and self.indexer is not None
                 and query.dtype == torch.bfloat16
@@ -433,46 +433,20 @@ class DecodeAttentionMixin:
             logger.info_once("HYV4 Flash gathers sparse Decode C8 cache rows for the whole rank with CANN.")
             selected = torch.stack(sparse_selected)
             selected = selected.flatten(0, 1)
-            if self.cann_c8_decode:
-                from .c8_attention import attend_compact_c8
+            from .c8_attention import attend_compact_c8
 
-                packed = self._gather(
-                    cache,
-                    meta.block_table[:batch_size],
-                    block_size,
-                    selected.view(batch_size, -1).clamp_min(0),
-                    slice(C8_ROW_BYTES),
-                ).view(num_tokens, selected.shape[-1], C8_ROW_BYTES)
-                context = attend_compact_c8(query, packed, selected, self.learnable_sink_param, self.scale)
-                value = _head_bmm(context, wv)
-                out[:num_tokens].copy_(value.reshape_as(out[:num_tokens]))
-                logger.info_once("HYV4 Flash uses batched compact CANN C8 attention for sparse Decode verification.")
-                return
-            if self._can_gather_decode_rows(cache, query.dtype):
-                allocate_rows, gather_rows = self._decode_c8_reader()
-                rows = allocate_rows(num_tokens, selected.shape[-1], query.device)
-                for request in range(batch_size):
-                    start = request * num_queries
-                    stop = start + num_queries
-                    gather_rows(
-                        cache,
-                        meta.block_table[request],
-                        block_size,
-                        selected[start:stop],
-                        output=tuple(tensor[start:stop] for tensor in rows),
-                    )
-            else:
-                logical = selected.view(batch_size, -1).clamp_min(0)
-                packed = self._gather(
-                    cache,
-                    meta.block_table[:batch_size],
-                    block_size,
-                    logical,
-                    slice(self.kv_storage_width),
-                )
-                rows = dequantize_c8_rows(packed).view(num_tokens, selected.shape[-1], query.shape[-1])
-                rows = rows.masked_fill(selected[..., None] < 0, 0)
-            self._attend_decoded(query, selected, rows, wv, out[:num_tokens], graph_queries=num_queries)
+            packed = self._gather(
+                cache,
+                meta.block_table[:batch_size],
+                block_size,
+                selected.view(batch_size, -1).clamp_min(0),
+                slice(C8_ROW_BYTES),
+            ).view(num_tokens, selected.shape[-1], C8_ROW_BYTES)
+            context = attend_compact_c8(query, packed, selected, self.learnable_sink_param, self.scale)
+            value = _head_bmm(context, wv)
+            out[:num_tokens].copy_(value.reshape_as(out[:num_tokens]))
+            logger.info_once("HYV4 Flash uses batched compact CANN C8 attention for sparse Decode verification.")
+            return
         if shared_positions is not None:
             # Inactive queries may overlap live KV rows in the unfolded view.
             out[:num_tokens].masked_fill_(~live.reshape(-1, 1), 0)

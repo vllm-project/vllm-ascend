@@ -2,10 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Contracts for packed C8 and layout-only fusion fallbacks."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
-from vllm_ascend.models.hy_v4_flash import attention
+from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
+from vllm_ascend.models.hy_v4_flash import attention, attention_decode, c8_attention
 from vllm_ascend.models.hy_v4_flash import cache as cache_ops
 from vllm_ascend.models.hy_v4_flash.attention_ops import native_mla_context
 from vllm_ascend.models.hy_v4_flash.fia_lengths import CompactFIAKV, PackedC8KV
@@ -35,8 +38,6 @@ def test_native_fia_adapter_accepts_shared_compaction_layout(layout):
 
 
 def test_restored_native_attention_dispatches_to_cann_with_host_lengths(monkeypatch):
-    from types import SimpleNamespace
-
     from vllm_ascend.models.hy_v4_flash import attention_ops
     from vllm_ascend.models.hy_v4_flash.fia_lengths import FIALengthProvider
 
@@ -71,6 +72,63 @@ def test_restored_native_attention_dispatches_to_cann_with_host_lengths(monkeypa
     assert calls[0]["actual_seq_kvlen"] == [3]
     assert calls[0]["key"].dtype == torch.bfloat16
     assert calls[0]["return_softmax_lse"] is True
+
+
+def test_pd_sliding_decode_defaults_to_cann_and_masks_inactive_queries(monkeypatch):
+    queries, heads, window = 6, 64, 512
+    seq_lens = torch.tensor([0, 3, 2000])
+    live = torch.tensor([[False] * queries, [True] * queries, [True] * 4 + [False] * 2])
+    meta = SimpleNamespace(
+        decode_seq_lens=seq_lens,
+        slot_mapping=torch.where(live.flatten(), 0, -1),
+        block_table=torch.zeros(3, 1, dtype=torch.int32),
+    )
+
+    class NativeQuery:
+        device = torch.device("npu")
+        dtype = torch.bfloat16
+        shape = (3 * queries, heads, 576)
+
+    arange = torch.arange
+    monkeypatch.setattr(torch, "arange", lambda *args, device=None, **kwargs: arange(*args, device="cpu", **kwargs))
+    monkeypatch.setattr(torch.npu, "current_stream", lambda *args: SimpleNamespace(npu_stream=0))
+    monkeypatch.setattr(attention_decode, "get_forward_context", lambda: SimpleNamespace(additional_kwargs={}))
+    calls = []
+
+    def compact(query, packed, selected, sink, scale):
+        calls.append(selected.clone())
+        assert packed.shape == (3 * queries, window, C8_ROW_BYTES)
+        return torch.ones(3 * queries, heads, 512, dtype=torch.bfloat16)
+
+    monkeypatch.setattr(c8_attention, "attend_compact_c8", compact)
+    layer = attention.AscendHYV4FlashAttention.__new__(attention.AscendHYV4FlashAttention)
+    torch.nn.Module.__init__(layer)
+    layer.use_pd_decode = True
+    layer.native_decode_attention = True
+    layer.use_fp8_cache = True
+    layer.share_swa_c8_reads = False
+    layer.indexer = None
+    layer.window = window
+    layer.max_model_len = 4096
+    layer.local_heads = heads
+    layer.learnable_sink_param = torch.zeros(heads)
+    layer.scale = 576**-0.5
+    layer.topk_snapshot = torch.empty(3 * queries, window, dtype=torch.long)
+    layer._gather = lambda cache, table, block_size, positions, columns: torch.zeros(
+        *positions.shape, C8_ROW_BYTES, dtype=torch.uint8
+    )
+    cache = torch.zeros(1, 1000, dtype=torch.uint8)
+    wv = torch.ones(heads, 512, 2, dtype=torch.bfloat16)
+    out = torch.empty(3 * queries, heads * 2, dtype=torch.bfloat16)
+    layer._forward_decode_graph(meta, cache, 64, None, None, None, NativeQuery(), wv, out)
+
+    assert len(calls) == 1
+    torch.testing.assert_close(layer.topk_snapshot, calls[0])
+    assert torch.count_nonzero(out[~live.flatten()]) == 0
+    assert torch.all(out[live.flatten()] == 512)
+    assert torch.all(calls[0][:queries] == -1)
+    torch.testing.assert_close(calls[0][2 * queries - 1, :3], torch.tensor([0, 1, 2]))
+    assert torch.all(calls[0][2 * queries - 1, 3:] == -1)
 
 
 @pytest.mark.parametrize("with_scores", [False, True])

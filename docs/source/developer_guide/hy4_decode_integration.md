@@ -49,11 +49,13 @@ its layer names, so a model-wide W4 recipe does not quantize `FLOAT` draft layer
 | Additional-config key | Default | Supported path |
 | --- | --- | --- |
 | `hy4flash_dfly_dp_graph` | `false` | Local TP1/DP Draft graph with DFly and `FULL_DECODE_ONLY`; input preparation stays outside the graph. |
-| `hy4flash_cann_indexer_decode` | `false` | Paged IndexPool selection for supported Decode batches. |
-| `hy4flash_cann_c8_decode` | `false` | Compact C8 sparse Decode attention. |
-| `hy4flash_cann_c8_swa_decode` | `false` | Compact C8 sliding-window Decode attention. |
 
-See the [C8 Decode guide](hy4_decode_c8.md) for shape guards and cache lifetime.
+Paged IndexPool selection and compact C8 sparse/sliding-window attention are
+selected automatically for supported PD Decode batches. Remove the retired
+`hy4flash_cann_indexer_decode`, `hy4flash_cann_c8_decode` and
+`hy4flash_cann_c8_swa_decode` keys from existing launch configurations; they
+are no longer accepted. See the [C8 Decode guide](hy4_decode_c8.md) for shape
+guards and cache lifetime.
 Unsupported shapes and layouts retain their fallbacks. Explicit eager mode
 wins over Draft graph capture. Other former HY4 per-operator booleans and
 experiment environment aliases are removed; use the supported keys above
@@ -94,4 +96,4 @@ Use the official chat prompt/template for AIME and GPQA. For pure Prefill,
 set output length to one and retain raw TTFT. For pure Decode, warm the prefix
 through P, retain the P-to-D route, then measure steady-state ITL at the
 requested concurrency. Pin P and D to the same revision and record graph
-replay and enabled optimization keys.
+replay and the optimized operator paths actually executed.
