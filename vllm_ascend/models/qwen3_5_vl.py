@@ -66,6 +66,7 @@ from vllm.model_executor.models.qwen3_vl import (
 from vllm.model_executor.models.vision import run_dp_sharded_mrope_vision_model
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFieldConfig
+from vllm.transformers_utils.processor import get_processor_config
 
 from vllm_ascend.models.qwen_gdn_recoverssm import (
     gdn_mamba_state_dtype_from_config,
@@ -208,6 +209,18 @@ class AscendQwen3_5VLProcessor(Qwen3VLMultiModalProcessor):
         return config
 
 
+def _processor_normalizes_images(model_config) -> bool:
+    # Use the same config precedence as vLLM's _load_norm_params, which
+    # folds the flag into mean and std and cannot distinguish the two modes.
+    config = get_processor_config(model_config.model, revision=model_config.revision)
+    config = config.get("image_processor", config)
+    if not config.keys() & {"do_normalize", "do_rescale", "image_mean", "image_std"}:
+        config = model_config.hf_image_processor_config
+    config = config.get("media_proc_cfg", config)
+    has_norm_params = "image_mean" in config and "image_std" in config
+    return bool(config.get("do_normalize", has_norm_params))
+
+
 class _QwenImageInputNorm(torch.nn.Module):
     """Match the Qwen Torchvision processor's subtraction and division."""
 
@@ -235,10 +248,9 @@ class _AscendVLPreprocessMixin:
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         self.input_norm = build_mm_input_norm(self.model_config)
         self.image_input_norm = self.input_norm
-        if isinstance(self.input_norm, FusedMMInputNorm):
+        if isinstance(self.input_norm, FusedMMInputNorm) and _processor_normalizes_images(self.model_config):
             params = _load_norm_params(self.model_config)
-            if any(mean != 0 or std != 1 for mean, std in zip(params.image_mean, params.image_std)):
-                self.image_input_norm = _QwenImageInputNorm(params, self.input_norm.weight.device)
+            self.image_input_norm = _QwenImageInputNorm(params, self.input_norm.weight.device)
         # Ascend normalizes before the ViT, including encoder graph selection.
         # Upstream also installs a normalizer inside the ViT as of v0.32;
         # retain its dtype conversion but do not normalize our patches again.

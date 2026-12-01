@@ -525,8 +525,22 @@ def test_normalization_through_upstream_vision(monkeypatch, path, enabled):
 
 
 @pytest.mark.parametrize("select_for_graph", [False, True])
-def test_image_normalization_matches_hf_at_patch_embed(monkeypatch, tmp_path, select_for_graph):
-    proc = _make_image_processor(image_mean=[0.5] * C, image_std=[0.5] * C)
+@pytest.mark.parametrize(
+    ("mean", "std", "do_normalize", "rescale_factor", "dtype"),
+    [
+        pytest.param(0.5, 0.5, True, 1 / 255, torch.bfloat16, id="qwen-default"),
+        pytest.param(0.0, 1.0, True, 1 / 255, torch.float32, id="neutral-normalize-fp32"),
+        pytest.param(0.0, 1.0, False, 1 / 255, torch.float32, id="rescale-only-fp32"),
+        pytest.param(0.0, 1.0, True, 0.9, torch.bfloat16, id="neutral-normalize-bf16"),
+        pytest.param(0.0, 1.0, False, 0.9, torch.bfloat16, id="rescale-only-bf16"),
+    ],
+)
+def test_image_normalization_matches_hf_at_patch_embed(
+    monkeypatch, tmp_path, select_for_graph, mean, std, do_normalize, rescale_factor, dtype
+):
+    proc = _make_image_processor(
+        image_mean=[mean] * C, image_std=[std] * C, do_normalize=do_normalize, rescale_factor=rescale_factor
+    )
     proc.save_pretrained(tmp_path)
     with patch("vllm_ascend.platform.NPUPlatform.check_and_update_config"):
         config = VllmConfig()
@@ -534,10 +548,10 @@ def test_image_normalization_matches_hf_at_patch_embed(monkeypatch, tmp_path, se
         model = _initialized_norm_probe(
             monkeypatch, True, model=str(tmp_path), revision=None, hf_image_processor_config=proc.to_dict()
         )
-    model.visual.dtype = torch.bfloat16
+    model.visual.dtype = dtype
     pixels = (torch.arange(C * 56 * 56) % 256).to(torch.uint8).reshape(C, 56, 56)
     raw = proc(images=pixels, return_tensors="pt", **RAW_KWARGS)
-    expected = proc(images=pixels, return_tensors="pt")["pixel_values"].bfloat16()
+    expected = proc(images=pixels, return_tensors="pt")["pixel_values"].to(dtype)
 
     with pytest.raises(_ReachedPatchEmbed):
         if select_for_graph:
