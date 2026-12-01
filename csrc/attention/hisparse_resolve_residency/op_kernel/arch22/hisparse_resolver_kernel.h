@@ -298,8 +298,9 @@ public:
                 PipeBarrier<PIPE_V>();
                 ShiftLeft(column.ReinterpretCast<uint32_t>(), column.ReinterpretCast<uint32_t>(), uint32_t(2), n);
                 PipeBarrier<PIPE_V>();
-                // Casting the original token can round large int32 values,
-                // but preserves both comparisons against [0, cols*128).
+                // Casting the original token can round large int32 values, but
+                // cols is capped at kMaxResidentColumns in this fast path, so
+                // both comparisons against [0, cols * 128) stay exact.
                 Cast(floats, token, RoundMode::CAST_NONE, n);
                 PipeBarrier<PIPE_V>();
                 CompareScalar(mask, floats, 0.0f, CMPMODE::GE, n);
@@ -403,18 +404,25 @@ public:
     static constexpr int32_t kMaskBase = 14 * kTile;             // 4 bit masks
     static constexpr int32_t kPageBase = 16 * kTile;             // two page rows
 
+    // windowColumns is the UB pitch: the second page row starts after a whole
+    // aligned window so both rows keep the 32-byte alignment DataCopyPad wants.
+    // The GM rows can end earlier, so the copy length is clipped to the columns
+    // that still exist; the untouched UB tail is never selected by the window
+    // mask, and reading past the row would read past the table on its last row.
     __aicore__ inline void LoadUnionPages(int32_t windowOffset, int32_t windowColumns)
     {
+        const int32_t cols = d.geometry[8];
+        const int32_t copyColumns = cols - windowOffset < windowColumns ? cols - windowOffset : windowColumns;
         GlobalTensor<int32_t> source, resident;
         source.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[3]));
         resident.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[4]));
         auto srcPages = order[kPageBase];
         auto resPages = order[kPageBase + windowColumns];
         DataCopyPad(srcPages, source[int64_t(request) * d.geometry[9] + windowOffset],
-                    DataCopyExtParams{1, uint32_t(windowColumns * 4), 0, 0, 0},
+                    DataCopyExtParams{1, uint32_t(copyColumns * 4), 0, 0, 0},
                     DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
         DataCopyPad(resPages, resident[int64_t(state) * d.geometry[13] + windowOffset],
-                    DataCopyExtParams{1, uint32_t(windowColumns * 4), 0, 0, 0},
+                    DataCopyExtParams{1, uint32_t(copyColumns * 4), 0, 0, 0},
                     DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
         Sync<HardEvent::MTE2_V>();
     }
@@ -456,12 +464,19 @@ public:
         PipeBarrier<PIPE_V>();
         Sub(offset, safe, offset, n);
         PipeBarrier<PIPE_V>();
-        // token validity: 0 <= token < cols * 128.
+        // token validity: 0 <= token < cols * 128. The exclusive bound is tested
+        // on the int32 difference and only its sign reaches fp32: casting the
+        // token itself rounds values above 2^24 onto the bound, so the last valid
+        // token of a wide table would be dropped.
         Cast(floats, token, RoundMode::CAST_NONE, n);
         PipeBarrier<PIPE_V>();
         CompareScalar(vMask, floats, 0.0f, CMPMODE::GE, n);
         PipeBarrier<PIPE_V>();
-        CompareScalar(vHostMask, floats, float(cols * 128), CMPMODE::LT, n);
+        Adds(safe, token, -(cols * 128), n);
+        PipeBarrier<PIPE_V>();
+        Cast(floats, safe, RoundMode::CAST_NONE, n);
+        PipeBarrier<PIPE_V>();
+        CompareScalar(vHostMask, floats, 0.0f, CMPMODE::LT, n);
         PipeBarrier<PIPE_V>();
         And(vHostMask.ReinterpretCast<uint16_t>(), vHostMask.ReinterpretCast<uint16_t>(),
             vMask.ReinterpretCast<uint16_t>(), n / 16);
@@ -620,8 +635,10 @@ public:
         if (handoff) {
             // host/device come from the vector pipe, so order them before MTE3.
             Sync<HardEvent::V_S>();
+            // resolved is dense, but Attention keeps its own row pitch, so the
+            // device staging uses the stride the emit stores with.
             Store(d.pointers[10], int64_t(row) * topk + base, host, n);
-            Store(d.pointers[9], int64_t(row) * topk + base, device, n);
+            Store(d.pointers[9], int64_t(row) * int64_t(d.geometry[18]) + base, device, n);
         }
         // cold = device < 0 && host >= 0.
         Cast(floats, device, RoundMode::CAST_NONE, n);
@@ -756,11 +773,14 @@ public:
             int32_t count = 0;
             for (int32_t base = 0; base < topk; base += kTile) {
                 const int32_t extent = topk - base < kTile ? topk - base : kTile;
-                const int64_t at = int64_t(row) * topk + base;
-                DataCopyPad(stageV, stageG[at],
+                // staging (physical) is dense; the staged device ids live in the
+                // Attention row itself, so they follow its padded pitch.
+                const int64_t stageAt = int64_t(row) * topk + base;
+                const int64_t deviceAt = int64_t(row) * attentionStride + base;
+                DataCopyPad(stageV, stageG[stageAt],
                             DataCopyExtParams{1, uint32_t(extent * sizeof(int32_t)), 0, 0, 0},
                             DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
-                DataCopyPad(devV, devG[at],
+                DataCopyPad(devV, devG[deviceAt],
                             DataCopyExtParams{1, uint32_t(extent * sizeof(int32_t)), 0, 0, 0},
                             DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
                 // Both tiles are read by vector ops next, so this must be MTE2_V.
@@ -834,7 +854,7 @@ public:
                 PipeBarrier<PIPE_V>();
                 count += int32_t(validCount);
                 Sync<HardEvent::V_S>();
-                Store(deviceOut, at, devV, extent);
+                Store(deviceOut, stageAt, devV, extent);
                 Store(attentionOut, int64_t(row) * attentionStride + base, result, extent);
             }
             rowOut.SetValue(0, count);
@@ -930,17 +950,22 @@ public:
             windowColumns > 0 && hot >= kPageBase + 2 * windowColumns &&
             topk >= 64 && topk % 64 == 0 &&
             request >= 0 && request < d.geometry[7] &&
-            state >= 0 && state < d.geometry[11] && d.geometry[3] <= (1 << 24);
+            state >= 0 && state < d.geometry[11] && d.geometry[3] <= (1 << 24) &&
+            d.geometry[8] <= int64_t(INT32_MAX) / 128;
         // The union pass already computes host and device per reference, so it
         // hands them to GM: staging keeps its meaning in pointers[8], the device
         // id goes to pointers[9] (Attention, overwritten by the emit) and the
         // host id to pointers[10]. The emit pass then needs no page tables, which
         // is what lets it stay vectorized when the table is too wide for UB.
-        // The device ids are staged at row * topk, so the Attention row stride has
-        // to be at least top-k or the rows would overlap.
+        // The device ids are staged at the Attention row pitch, so a padded row
+        // keeps them inside its own row, while the host ids stay dense because
+        // resolved is allocated rows x top-k.
+        // The scalar union stages in order[0 .. kTile] and order[kTile .. 2 * kTile],
+        // so handoff also needs Hot to hold both tiles.
         const bool handoff = !d.pointers[15] && d.pointers[9] && d.pointers[10] &&
             d.geometry[23] == 0 && d.geometry[16] == 128 &&
-            d.geometry[18] >= topk && d.geometry[19] <= int64_t(INT32_MAX);
+            d.geometry[18] >= topk && d.geometry[19] <= int64_t(INT32_MAX) &&
+            hot >= 2 * kTile;
         if (vecUnion && windows == 1) LoadUnionPages(0, windowColumns);
         int32_t position = 0;
         for (int32_t row = first; row < end; ++row) {
@@ -971,7 +996,7 @@ public:
                 Store(stagingBase, int64_t(row) * topk + base, io, n);
                 if (handoff) {
                     Store(d.pointers[10], int64_t(row) * topk + base, hostS, n);
-                    Store(d.pointers[9], int64_t(row) * topk + base, devS, n);
+                    Store(d.pointers[9], int64_t(row) * int64_t(d.geometry[18]) + base, devS, n);
                 }
             }
         }
