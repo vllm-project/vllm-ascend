@@ -1,0 +1,574 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CPU-only execution of transfer control flow with tensor/engine mocks.
+
+Extract actual source definitions to avoid importing the NPU plugin on developer
+machines without torch/vLLM. These tests exercise routing, addresses, failures
+and synchronization ordering, not numerical correctness of conversion kernels.
+Can also run directly with Python's standard-library unittest runner.
+"""
+
+from __future__ import annotations
+
+import ast
+import math
+import queue
+import struct
+import threading
+from contextlib import nullcontext
+import unittest
+from dataclasses import dataclass
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+ROOT = Path(__file__).resolve().parents[3]
+CONNECTOR = ROOT / "vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_hybrid_connector.py"
+CONVERTER = CONNECTOR.with_name("mooncake_heterogeneous.py")
+
+
+def load_transfer_definitions():
+    namespace = {
+        "__name__": __name__,
+        "dataclass": dataclass,
+        "math": math,
+        "queue": queue,
+        "threading": threading,
+        "nullcontext": nullcontext,
+        "logger": MagicMock(),
+        "torch": MagicMock(),
+        "MambaSpec": type("MambaSpec", (), {}),
+        "get_ip": lambda: "127.0.0.1",
+        "group_concurrent_contiguous": MagicMock(),
+        "KVCacheTensorLayout": SimpleNamespace,
+    }
+    tree = ast.parse(CONVERTER.read_text(encoding="utf-8"))
+    tree.body = [node for node in tree.body if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.Assign))]
+    exec(compile(tree, str(CONVERTER), "exec"), namespace)
+
+    tree = ast.parse(CONNECTOR.read_text(encoding="utf-8"))
+    receiver = next(
+        node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "KVCacheRecvingThread"
+    )
+    receiver.bases = []
+    receiver.body = [
+        node
+        for node in receiver.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name
+        in {
+            "_transfer_kv_cache_all_groups",
+            "_transfer_homogeneous_groups",
+            "_needs_heterogeneous_conversion",
+            "_transfer_heterogeneous_groups",
+        }
+    ]
+    worker = next(
+        node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "MooncakeConnectorWorker"
+    )
+    worker.body = [
+        node for node in worker.body if isinstance(node, ast.FunctionDef) and node.name == "_get_group_tensor_layouts"
+    ]
+    tree.body = [receiver, worker]
+    exec(compile(tree, str(CONNECTOR), "exec"), namespace)
+    return namespace
+
+
+class TestHybridTransferIsolation(unittest.TestCase):
+    def setUp(self):
+        self.ns = load_transfer_definitions()
+        self.receiver = self.ns["KVCacheRecvingThread"]()
+        self.receiver.heterogeneous_staging_buffer = object()
+        self.receiver.remote_metadata_lock = threading.Lock()
+        self.receiver.kv_caches_base_addr = {"remote": {6000: [100000]}, "local": {7000: [200000]}}
+        self.receiver.remote_te_port = {"remote": {6000: 6001}}
+        self.receiver.remote_tensor_layouts = {"remote": {6000: []}}
+        self.receiver.remote_group_tensor_layouts = {"remote": {6000: []}}
+        self.receiver._get_remote_metadata = MagicMock()
+        self.receiver.heterogeneous_transfer = MagicMock()
+        self.req = {
+            "remote_request_id": "request-1",
+            "remote_engine_id": "remote",
+            "remote_host": "host",
+            "remote_handshake_port": 6000,
+            "remote_block_ids": [[71]],
+            "local_block_ids": [[7]],
+        }
+
+    def test_homogeneous_and_legacy_peers_never_enter_conversion(self):
+        for staging, dtypes in (
+            (None, ["torch.int8", "torch.bfloat16"]),  # A2/A2
+            (object(), ["torch.float8_e4m3fn"]),  # A5/A5
+            (object(), []),  # Legacy handshake
+            (None, []),
+        ):
+            with self.subTest(staging=staging is not None, dtypes=dtypes):
+                self.receiver.heterogeneous_staging_buffer = staging
+                self.receiver.remote_tensor_layouts["remote"][6000] = [SimpleNamespace(dtype=d) for d in dtypes]
+                self.receiver._transfer_homogeneous_groups = MagicMock()
+                self.receiver._transfer_heterogeneous_groups = MagicMock()
+                self.receiver._transfer_kv_cache_all_groups(self.req)
+                self.receiver._transfer_homogeneous_groups.assert_called_once_with(self.req)
+                self.receiver._transfer_heterogeneous_groups.assert_not_called()
+
+    def test_heterogeneous_peer_is_delegated_with_its_metadata(self):
+        self.receiver.remote_tensor_layouts["remote"][6000] = [SimpleNamespace(dtype="torch.int8")]
+        self.receiver.remote_group_tensor_layouts["remote"][6000] = [SimpleNamespace(dtype="torch.int8", group_ids=[0])]
+        self.receiver.remote_block_strides = {"remote": {6000: [131072]}}
+        self.receiver.remote_group_block_sizes = {"remote": {6000: [32]}}
+        self.receiver._transfer_homogeneous_groups = MagicMock()
+        self.receiver._transfer_kv_cache_all_groups(self.req)
+        self.receiver._transfer_homogeneous_groups.assert_not_called()
+        self.receiver.heterogeneous_transfer.transfer.assert_called_once()
+        request, peer = self.receiver.heterogeneous_transfer.transfer.call_args.args
+        self.assertIs(request, self.req)
+        self.assertEqual(peer.base_addrs, [100000])
+        self.assertEqual(peer.block_strides, [131072])
+        self.assertEqual(peer.group_block_sizes, [32])
+        self.assertEqual(peer.transfer_port, 6001)
+        self.assertIs(peer.tensor_layouts, self.receiver.remote_group_tensor_layouts["remote"][6000])
+
+    def test_legacy_heterogeneous_metadata_fails_before_any_dma(self):
+        self.receiver.remote_tensor_layouts["remote"][6000] = [SimpleNamespace(dtype="torch.int8")]
+        self.receiver._transfer_homogeneous_groups = MagicMock()
+        with self.assertRaisesRegex(RuntimeError, "per-group tensor metadata"):
+            self.receiver._transfer_kv_cache_all_groups(self.req)
+        self.receiver.heterogeneous_transfer.transfer.assert_not_called()
+        self.receiver._transfer_homogeneous_groups.assert_not_called()
+
+    def test_metadata_is_loaded_before_selecting_transfer_path(self):
+        self.receiver.kv_caches_base_addr.pop("remote")
+
+        def load(host, port):
+            self.assertEqual((host, port), ("host", 6000))
+            self.receiver.remote_tensor_layouts["remote"][port] = [SimpleNamespace(dtype="torch.int8")]
+
+        self.receiver._get_remote_metadata.side_effect = load
+        self.receiver._transfer_heterogeneous_groups = MagicMock()
+        self.receiver._transfer_homogeneous_groups = MagicMock()
+        self.receiver._transfer_kv_cache_all_groups(self.req)
+        self.receiver._get_remote_metadata.assert_called_once_with("host", 6000)
+        self.receiver._transfer_heterogeneous_groups.assert_called_once_with(self.req)
+        self.receiver._transfer_homogeneous_groups.assert_not_called()
+
+    def test_peer_selection_does_not_leak_between_ports_or_requests(self):
+        self.receiver.kv_caches_base_addr["remote"][6002] = [300000]
+        self.receiver.remote_tensor_layouts["remote"] = {
+            6000: [SimpleNamespace(dtype="torch.int8")],
+            6002: [SimpleNamespace(dtype="torch.float8_e4m3fn")],
+        }
+        self.receiver._transfer_heterogeneous_groups = MagicMock()
+        self.receiver._transfer_homogeneous_groups = MagicMock()
+        self.receiver._transfer_kv_cache_all_groups(self.req)
+        homogeneous_req = dict(self.req, remote_handshake_port=6002)
+        self.receiver._transfer_kv_cache_all_groups(homogeneous_req)
+        self.receiver._transfer_heterogeneous_groups.assert_called_once_with(self.req)
+        self.receiver._transfer_homogeneous_groups.assert_called_once_with(homogeneous_req)
+
+    def test_full_prefix_hit_skips_both_paths_and_handshake(self):
+        self.req["local_block_ids"] = [[]]
+        self.receiver._transfer_homogeneous_groups = MagicMock()
+        self.receiver._transfer_heterogeneous_groups = MagicMock()
+        self.receiver._transfer_kv_cache_all_groups(self.req)
+        self.receiver._transfer_homogeneous_groups.assert_not_called()
+        self.receiver._transfer_heterogeneous_groups.assert_not_called()
+        self.receiver._get_remote_metadata.assert_not_called()
+
+    def test_conversion_failure_does_not_fall_back_to_homogeneous_dma(self):
+        self.receiver.remote_tensor_layouts["remote"][6000] = [SimpleNamespace(dtype="torch.int8")]
+        self.receiver._transfer_heterogeneous_groups = MagicMock(side_effect=RuntimeError("conversion failed"))
+        self.receiver._transfer_homogeneous_groups = MagicMock()
+        with self.assertRaisesRegex(RuntimeError, "conversion failed"):
+            self.receiver._transfer_kv_cache_all_groups(self.req)
+        self.receiver._transfer_homogeneous_groups.assert_not_called()
+
+    def test_homogeneous_dma_preserves_tail_alignment_and_physical_stride(self):
+        receiver = self.receiver
+        receiver.local_engine_id = "local"
+        receiver.local_handshake_port = 7000
+        receiver.hma_group_size = 1
+        receiver.kv_cache_specs = [object()]
+        receiver.addr_group_idx = [[0]]
+        receiver.block_len_per_addr = [1024]
+        receiver.block_stride_per_addr = [2048]
+        receiver.tp_rank = 0
+        receiver._prefill_pp_size = 1
+        receiver.engine = MagicMock()
+        receiver.engine.batch_transfer_sync_read.return_value = 0
+        self.req["remote_block_ids"] = [[70, 71]]
+        self.ns["group_concurrent_contiguous"].return_value = ([[71]], [[7]])
+        with patch("os.path.exists", return_value=False):
+            receiver._transfer_kv_cache_all_groups(self.req)
+        self.ns["group_concurrent_contiguous"].assert_called_once_with([71], [7])
+        receiver.engine.batch_transfer_sync_read.assert_called_once_with(
+            "host:6001", [200000 + 7 * 2048], [100000 + 71 * 2048], [1024]
+        )
+        receiver.heterogeneous_transfer.transfer.assert_not_called()
+        receiver.engine.batch_transfer_sync_read.return_value = -22
+        with patch("os.path.exists", return_value=False), self.assertRaisesRegex(RuntimeError, "ret: -22"):
+            receiver._transfer_kv_cache_all_groups(self.req)
+
+
+class TestHeterogeneousTransfer(unittest.TestCase):
+    def setUp(self):
+        self.ns = load_transfer_definitions()
+        self.torch = self.ns["torch"]
+        self.torch.bfloat16.itemsize = 2
+        self.torch.float16.itemsize = 2
+        self.engine = MagicMock()
+        self.engine.batch_transfer_sync_read.return_value = 0
+        self.staging = MagicMock()
+        self.staging.__getitem__.side_effect = lambda span: MagicMock(
+            **{"data_ptr.return_value": 1000 + (span.start or 0)}
+        )
+        self.cache = MagicMock(shape=(100, 16, 1, 608), dtype="torch.float8_e4m3fn")
+        self.converter = self.ns["HeterogeneousKVCacheTransfer"](
+            self.engine, {"layer.k_cache": self.cache}, [16], self.staging
+        )
+        self.peer = self.ns["HeterogeneousPeerMetadata"](
+            base_addrs=[100000],
+            block_strides=[131072],
+            tensor_layouts=[
+                SimpleNamespace(
+                    name="layer.k_cache",
+                    region_index=0,
+                    group_ids=[0],
+                    dtype="torch.bfloat16",
+                    offset=64,
+                    shape=[100, 128, 512],
+                )
+            ],
+            group_block_sizes=[32],
+            transfer_port=6001,
+        )
+        self.req = {
+            "remote_request_id": "request-1",
+            "remote_engine_id": "remote",
+            "remote_host": "host",
+            "remote_handshake_port": 6000,
+            "remote_block_ids": [[71]],
+            "local_block_ids": [[7, 8]],
+        }
+
+    def test_mapping_is_head_aligned_and_keeps_physical_ids(self):
+        spans = self.ns["iter_block_token_spans"]
+        self.assertEqual(list(spans([71], [7, 8], 32, 16)), [(71, 0, 7, 0, 16), (71, 16, 8, 0, 16)])
+        self.assertEqual(list(spans([70, 71], [7], 32, 16)), [(70, 0, 7, 0, 16)])
+        self.assertEqual(list(spans([], [7], 32, 16)), [])
+        with self.assertRaises(ValueError):
+            list(spans([71], [7], 0, 16))
+
+    def test_span_batches_keep_contiguous_slots_together(self):
+        spans = [
+            (71, 0, 7, 0, 8),
+            (72, 0, 7, 8, 8),
+            (73, 0, 8, 0, 8),
+        ]
+        batches = list(self.converter._span_batches(spans, 16))
+        self.assertEqual(batches, [spans[:2], spans[2:]])
+
+    def test_span_batches_allow_noncontiguous_slots(self):
+        spans = [
+            (71, 0, 7, 0, 8),
+            (72, 0, 11, 0, 8),
+        ]
+        self.assertEqual(list(self.converter._span_batches(spans, 16)), [spans])
+
+    def test_staging_pool_skips_busy_head_for_ready_buffer(self):
+        class Event:
+            def __init__(self, ready):
+                self.ready = ready
+                self.synchronize_calls = 0
+
+            def query(self):
+                return self.ready
+
+            def synchronize(self):
+                self.synchronize_calls += 1
+
+        ready_buffer = MagicMock()
+        busy_buffer = MagicMock()
+        converter = self.ns["HeterogeneousKVCacheTransfer"](
+            self.engine, {"layer.k_cache": self.cache}, [16], [busy_buffer, ready_buffer]
+        )
+        busy_event = Event(False)
+        first_state = converter._staging_pool.get_nowait()
+        second_state = converter._staging_pool.get_nowait()
+        first_state.ready_event = busy_event
+        converter._staging_pool.put(first_state)
+        converter._staging_pool.put(second_state)
+
+        acquired = converter._acquire_staging_buffer()
+
+        self.assertIs(acquired.storage, ready_buffer)
+        self.assertEqual(busy_event.synchronize_calls, 0)
+        self.assertEqual(converter._staging_pool.qsize(), 1)
+
+    def test_multi_buffer_pool_owns_independent_npu_streams(self):
+        streams = [MagicMock(name="stream-0"), MagicMock(name="stream-1")]
+        self.torch.npu.Stream.side_effect = streams
+        converter = self.ns["HeterogeneousKVCacheTransfer"](
+            self.engine, {"layer.k_cache": self.cache}, [16], [MagicMock(), MagicMock()]
+        )
+
+        first = converter._staging_pool.get_nowait()
+        second = converter._staging_pool.get_nowait()
+
+        self.assertIs(first.stream, streams[0])
+        self.assertIs(second.stream, streams[1])
+        self.assertEqual(converter._batch_blocks, self.ns["HETEROGENEOUS_STAGING_BATCH_BLOCKS"])
+
+        converter._release_staging_buffer(first, writeback_submitted=True)
+        self.torch.npu.Event.return_value.record.assert_called_once_with(streams[0])
+
+    def test_multi_buffer_writeback_streams_wait_for_shared_slots(self):
+        streams = [MagicMock(name="stream-0"), MagicMock(name="stream-1")]
+        self.torch.npu.Stream.side_effect = streams
+        second_cache = MagicMock(shape=(100, 16, 1, 608), dtype="torch.float8_e4m3fn")
+        converter = self.ns["HeterogeneousKVCacheTransfer"](
+            self.engine,
+            {"layer.k_cache": self.cache, "layer2.k_cache": second_cache},
+            [16],
+            [MagicMock(), MagicMock()],
+        )
+        peer = self.ns["HeterogeneousPeerMetadata"](
+            base_addrs=[100000, 300000],
+            block_strides=[131072, 131072],
+            tensor_layouts=[
+                SimpleNamespace(
+                    name=name,
+                    region_index=region,
+                    group_ids=[0],
+                    dtype="torch.bfloat16",
+                    offset=64,
+                    shape=[100, 128, 512],
+                )
+                for region, name in enumerate(("layer.k_cache", "layer2.k_cache"))
+            ],
+            group_block_sizes=[32],
+            transfer_port=6001,
+        )
+
+        converter._transfer_heterogeneous_groups_locked(self.req, peer, batch_blocks=1)
+
+        self.assertEqual(self.torch.ops.cann_ops_transformer.kv_compress_epilog.call_count, 4)
+        self.assertEqual(streams[1].wait_event.call_count, 2)
+        self.assertEqual(self.torch.arange.return_value.record_stream.call_count, 2)
+
+    def test_staging_pool_waits_once_when_all_buffers_are_busy(self):
+        class Event:
+            def __init__(self):
+                self.synchronize_calls = 0
+
+            def query(self):
+                return False
+
+            def synchronize(self):
+                self.synchronize_calls += 1
+
+        converter = self.ns["HeterogeneousKVCacheTransfer"](
+            self.engine, {"layer.k_cache": self.cache}, [16], [MagicMock(), MagicMock()]
+        )
+        first_event = Event()
+        second_event = Event()
+        first_state = converter._staging_pool.get_nowait()
+        second_state = converter._staging_pool.get_nowait()
+        first_state.ready_event = first_event
+        second_state.ready_event = second_event
+        converter._staging_pool.put(first_state)
+        converter._staging_pool.put(second_state)
+
+        acquired = converter._acquire_staging_buffer()
+
+        self.assertIs(acquired.storage, second_state.storage)
+        self.assertEqual(second_event.synchronize_calls, 1)
+        self.assertEqual(first_event.synchronize_calls, 0)
+        self.assertEqual(converter._staging_pool.qsize(), 1)
+
+    def test_group_metadata_keeps_fp32_state_alias_at_same_base_pointer(self):
+        worker = self.ns["MooncakeConnectorWorker"]()
+        attention = MagicMock(shape=(100, 128, 1, 512), dtype="torch.bfloat16")
+        attention.data_ptr.return_value = 100000
+        attention.stride.return_value = (65536, 512, 512, 1)
+        state = MagicMock(shape=(100, 32, 1, 1024), dtype="torch.float32")
+        state.data_ptr.return_value = 100000
+        state.stride.return_value = (32768, 1024, 1024, 1)
+        worker.kv_caches = {"layer.attn": (attention,), "layer.compressor.state_cache": (state,)}
+        layouts = worker._get_group_tensor_layouts(
+            list(worker.kv_caches), {"layer.attn": 0, "layer.compressor.state_cache": 5}, 1, 100000
+        )
+        self.assertEqual([layout.group_ids for layout in layouts], [[0], [5]])
+        self.assertEqual([layout.dtype for layout in layouts], ["torch.bfloat16", "torch.float32"])
+        self.assertEqual([layout.offset for layout in layouts], [0, 0])
+        self.assertEqual(layouts[1].stride, [32768, 1024, 1024, 1])
+
+    def _use_state_cache(self):
+        state = MagicMock(shape=(100, 16, 1, 1024), dtype="torch.float32")
+        state.data_ptr.return_value = 200000
+        # A5 page is padded to 81920 bytes, not 16 * 640 bytes.
+        state.stride.return_value = (20480, 1024, 1024, 1)
+        self.converter.kv_caches = {"layer.compressor.state_cache": (state,)}
+        self.peer.tensor_layouts[:] = [
+            SimpleNamespace(
+                name="layer.compressor.state_cache",
+                region_index=0,
+                group_ids=[0],
+                dtype="torch.float32",
+                offset=0,
+                shape=[100, 32, 1, 1024],
+                stride=[32768, 1024, 1024, 1],
+                tensor_index=0,
+            )
+        ]
+        return state
+
+    def test_fp32_state_is_copied_without_quantization_to_its_padded_page(self):
+        self._use_state_cache()
+        with patch("os.path.exists", return_value=False):
+            self.converter.transfer(self.req, self.peer)
+        first, second = self.engine.batch_transfer_sync_read.call_args_list
+        self.assertEqual(first.args, ("host:6001", [200000 + 7 * 81920], [100000 + 71 * 131072], [16 * 1024 * 4]))
+        self.assertEqual(
+            second.args, ("host:6001", [200000 + 8 * 81920], [100000 + 71 * 131072 + 16 * 1024 * 4], [16 * 1024 * 4])
+        )
+        # Old code scattered FP8 through an attention alias at 7*16*640,
+        # not the state page at 7*81920, and overwrote unrelated physical pages.
+        self.assertNotEqual(first.args[1][0], 200000 + 7 * 16 * 640)
+        self.torch.ops._C_ascend.kv_compress_epilog.assert_not_called()
+        self.torch.ops._C_ascend.indexer_compress_epilog_v2.assert_not_called()
+
+    def test_state_shape_mismatch_fails_before_dma(self):
+        state = self._use_state_cache()
+        state.shape = (100, 16, 1, 512)
+        with patch("os.path.exists", return_value=False), self.assertRaisesRegex(RuntimeError, "state shape"):
+            self.converter.transfer(self.req, self.peer)
+        self.engine.batch_transfer_sync_read.assert_not_called()
+
+    def test_state_dma_preserves_bytes_and_does_not_touch_neighbor_pages(self):
+        self._use_state_cache()
+        self.req["remote_block_ids"] = [[3]]
+        self.req["local_block_ids"] = [[1, 2]]
+        remote_page_bytes = 131072
+        local_page_bytes = 81920
+        row_bytes = 1024 * 4
+        # Preserve special FP32 bit patterns too: score state can contain -inf.
+        payload = b"".join(
+            struct.pack("<4f", float(row), -float(row), float("-inf"), 0.125) * (row_bytes // 16) for row in range(32)
+        )
+        remote_memory = bytearray(4 * remote_page_bytes)
+        remote_memory[3 * remote_page_bytes : 4 * remote_page_bytes] = payload
+        local_memory = bytearray(b"\xa5" * (4 * local_page_bytes))
+        expected = local_memory.copy()
+        expected[local_page_bytes : local_page_bytes + 16 * row_bytes] = payload[: 16 * row_bytes]
+        expected[2 * local_page_bytes : 2 * local_page_bytes + 16 * row_bytes] = payload[16 * row_bytes :]
+
+        def dma(session, destinations, sources, lengths):
+            for destination, source, length in zip(destinations, sources, lengths):
+                local_offset = destination - 200000
+                remote_offset = source - 100000
+                local_memory[local_offset : local_offset + length] = remote_memory[
+                    remote_offset : remote_offset + length
+                ]
+            return 0
+
+        self.engine.batch_transfer_sync_read.side_effect = dma
+        with patch("os.path.exists", return_value=False):
+            self.converter.transfer(self.req, self.peer)
+        self.assertEqual(local_memory, expected)
+
+    def test_state_dma_failure_is_propagated(self):
+        self._use_state_cache()
+        self.engine.batch_transfer_sync_read.return_value = -22
+        with patch("os.path.exists", return_value=False), self.assertRaisesRegex(RuntimeError, "state transfer failed"):
+            self.converter.transfer(self.req, self.peer)
+        self.assertFalse(self.converter._staging_lock.locked())
+
+    def test_ambiguous_legacy_group_layout_is_rejected(self):
+        self.peer.tensor_layouts[0].group_ids = [0, 4, 5]
+        with self.assertRaisesRegex(RuntimeError, "unambiguous"):
+            self.converter.transfer(self.req, self.peer)
+        self.engine.batch_transfer_sync_read.assert_not_called()
+
+    def test_conversion_holds_lock_and_releases_it_on_failure(self):
+        def fail(request, peer):
+            self.assertTrue(self.converter._staging_lock.locked())
+            raise RuntimeError("kernel failed")
+
+        self.converter._transfer_heterogeneous_groups_locked = MagicMock(side_effect=fail)
+        with self.assertRaisesRegex(RuntimeError, "kernel failed"):
+            self.converter.transfer(self.req, self.peer)
+        self.assertFalse(self.converter._staging_lock.locked())
+
+    def test_bf16_conversion_preserves_addresses_and_waits_before_reusing_staging(self):
+        events = []
+        self.engine.batch_transfer_sync_read.side_effect = lambda *args: events.append("dma") or 0
+        self.torch.ops.cann_ops_transformer.kv_compress_epilog.side_effect = lambda **kwargs: events.append("convert")
+        self.torch.npu.current_stream.return_value.synchronize.side_effect = lambda: events.append("sync")
+        with patch("os.path.exists", return_value=False):
+            self.converter.transfer(self.req, self.peer)
+        self.assertEqual(events, ["dma", "convert", "sync", "dma", "convert", "sync"])
+        calls = self.engine.batch_transfer_sync_read.call_args_list
+        self.assertEqual(calls[0].args, ("host:6001", [1000], [100000 + 71 * 131072 + 64], [16 * 1024]))
+        self.assertEqual(calls[1].args, ("host:6001", [1000], [100000 + 71 * 131072 + 64 + 16 * 1024], [16 * 1024]))
+        self.assertEqual(self.torch.arange.call_args_list[0].args, (7 * 16, 8 * 16))
+        self.assertEqual(self.torch.arange.call_args_list[1].args, (8 * 16, 9 * 16))
+
+    def test_missing_target_cache_fails_before_conversion(self):
+        self.converter.kv_caches = {}
+        for indexer in (False, True):
+            with self.subTest(indexer=indexer):
+                name = "layer.indexer.k_cache" if indexer else "layer.k_cache"
+                if indexer:
+                    self.peer.tensor_layouts[:] = [
+                        SimpleNamespace(name=name, region_index=0, group_ids=[0], dtype=dtype, offset=offset)
+                        for dtype, offset in (("torch.int8", 64), ("torch.float16", 16384))
+                    ]
+                with self.assertRaisesRegex(RuntimeError, "no matching local cache"):
+                    self.converter.transfer(self.req, self.peer)
+                self.torch.ops.cann_ops_transformer.kv_compress_epilog.assert_not_called()
+                self.torch.ops._C_ascend.indexer_compress_epilog_v2.assert_not_called()
+                self.assertFalse(self.converter._staging_lock.locked())
+
+    def test_bf16_conversion_has_no_file_gate_or_pre_quantization_clamp(self):
+        with patch("os.path.exists", return_value=True) as exists:
+            self.converter.transfer(self.req, self.peer)
+        exists.assert_not_called()
+        calls = self.torch.ops.cann_ops_transformer.kv_compress_epilog.call_args_list
+        self.assertEqual(len(calls), 2)
+        for call in calls:
+            canonical = call.kwargs["x"]
+            canonical.clamp_.assert_not_called()
+        self.assertEqual(self.torch.npu.current_stream.return_value.synchronize.call_count, 2)
+
+    def test_failed_dma_never_runs_conversion_kernel(self):
+        self.engine.batch_transfer_sync_read.return_value = -22
+        with patch("os.path.exists", return_value=False), self.assertRaisesRegex(RuntimeError, "ret=-22"):
+            self.converter.transfer(self.req, self.peer)
+        self.torch.ops.cann_ops_transformer.kv_compress_epilog.assert_not_called()
+        self.assertFalse(self.converter._staging_lock.locked())
+
+    def test_indexer_dma_and_conversion_keep_separate_quant_and_scale_spans(self):
+        self.converter.kv_caches = {"layer.indexer.k_cache": (MagicMock(), MagicMock())}
+        self.peer.tensor_layouts[:] = [
+            SimpleNamespace(name="layer.indexer.k_cache", region_index=0, group_ids=[0], dtype=dtype, offset=offset)
+            for dtype, offset in (("torch.int8", 64), ("torch.float16", 16384))
+        ]
+        events = []
+        self.engine.batch_transfer_sync_read.side_effect = lambda *args: events.append("dma") or 0
+        self.torch.ops._C_ascend.indexer_compress_epilog_v2.side_effect = lambda *args, **kwargs: events.append("convert")
+        self.torch.npu.current_stream.return_value.synchronize.side_effect = lambda: events.append("sync")
+        with patch("os.path.exists", return_value=False):
+            self.converter.transfer(self.req, self.peer)
+        self.assertEqual(events, ["dma", "convert", "sync", "dma", "convert", "sync"])
+        first, second = self.engine.batch_transfer_sync_read.call_args_list
+        block_addr = 100000 + 71 * 131072
+        raw_addr = 1000 + 16 * 512 * 2
+        self.assertEqual(
+            first.args,
+            ("host:6001", [raw_addr, raw_addr + 16 * 128], [block_addr + 64, block_addr + 16384], [16 * 128, 16 * 2]),
+        )
+        self.assertEqual(second.args[2], [block_addr + 64 + 16 * 128, block_addr + 16384 + 16 * 2])
+        self.torch.ops._C_ascend.kv_compress_epilog.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -53,7 +53,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.request import RequestStatus
 
 from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
-from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
+from vllm_ascend.core.kv_cache_interface import get_storage_block_size, is_circular_kv_cache_spec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     as_kv_cache_tensors,
     collect_configured_register_regions,
@@ -61,10 +61,19 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
+    PD_QOS_DEFAULT,
+    RegisterRegions,
     get_transfer_timeout_value,
     inject_qos,
     truncate_block_hashes_fallback,
     validate_register_region_count,
+)
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_heterogeneous import (
+    DSA_CANONICAL_KV_DIM,
+    HETEROGENEOUS_STAGING_BATCH_BLOCKS,
+    HETEROGENEOUS_STAGING_BUFFER_COUNT,
+    HeterogeneousKVCacheTransfer,
+    HeterogeneousPeerMetadata,
 )
 from vllm_ascend.utils import enable_custom_op, get_kv_cache_tensor_layers, is_vl_model
 
@@ -91,6 +100,19 @@ class RemotePortInfo(TypedDict):
     host: str
 
 
+class KVCacheTensorLayout(msgspec.Struct, omit_defaults=True, dict=True):
+    """Typed alias for a tensor view within a registered Mooncake page."""
+
+    name: str
+    region_index: int
+    offset: int
+    shape: list[int]
+    stride: list[int]
+    dtype: str
+    group_ids: list[int]
+    tensor_index: int = -1
+
+
 class MooncakeAgentMetadata(msgspec.Struct, omit_defaults=True, dict=True):
     engine_id: str
     te_rpc_port: int
@@ -101,6 +123,12 @@ class MooncakeAgentMetadata(msgspec.Struct, omit_defaults=True, dict=True):
     ssm_sizes: tuple[int, int]
     block_strides: list[int]
     local_ip: str = ""
+    # Optional fields preserve legacy homogeneous handshakes.
+    metadata_version: int = 1
+    layout_kind: str = ""
+    group_block_sizes: list[int] = msgspec.field(default_factory=list)
+    tensor_layouts: list[KVCacheTensorLayout] = msgspec.field(default_factory=list)
+    group_tensor_layouts: list[KVCacheTensorLayout] = msgspec.field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -486,6 +514,7 @@ class KVCacheRecvingThread(threading.Thread):
         kv_cache_config: KVCacheConfig,
         kv_caches: dict[str, Any],
         prefill_pp_layer_partition: str | None = None,
+        heterogeneous_staging_buffer: torch.Tensor | list[torch.Tensor] | None = None,
     ):
         super().__init__(daemon=True, name="KVCacheRecvingThread")
         self.tp_rank = tp_rank
@@ -498,6 +527,7 @@ class KVCacheRecvingThread(threading.Thread):
         self.ready_event = ready_event
 
         self.kv_caches = kv_caches
+        self.heterogeneous_staging_buffer = heterogeneous_staging_buffer
         self.kv_caches_base_addr: dict[str, dict[int, list[int]]] = SizedDict()
         self.kv_caches_base_addr[local_engine_id][local_handshake_port] = local_kv_caches_base_addr
         self.block_len_per_addr = block_len_per_addr
@@ -507,15 +537,19 @@ class KVCacheRecvingThread(threading.Thread):
         self.mamba_ssm_size = mamba_ssm_size
         self.remote_te_port: dict[str, dict[int, int]] = SizedDict()
         self.remote_block_lens: dict[str, dict[int, list[int]]] = SizedDict()
+        self.remote_tensor_layouts: dict[str, dict[int, list[KVCacheTensorLayout]]] = SizedDict()
+        self.remote_group_tensor_layouts: dict[str, dict[int, list[KVCacheTensorLayout]]] = SizedDict()
+        self.remote_group_block_sizes: dict[str, dict[int, list[int]]] = SizedDict()
         self.remote_block_strides: dict[str, dict[int, list[int]]] = SizedDict()
         self.remote_metadata_lock = threading.Lock()
 
         self.request_queue: queue.Queue[Any] = queue.Queue()
         first_kv_cache = next(iter(self.kv_caches.values()))
+        first_tensor = first_kv_cache[0] if isinstance(first_kv_cache, (tuple, list)) else first_kv_cache
         # NPU device selection is thread-local. Executor workers do not inherit
         # the device selected by the model worker thread and would otherwise
         # use device 0 on their first NPU operation.
-        kv_cache_device = first_kv_cache[0].device
+        kv_cache_device = first_tensor.device
         self.executor = ThreadPoolExecutor(
             max_workers=32,
             initializer=torch.npu.set_device,
@@ -548,6 +582,12 @@ class KVCacheRecvingThread(threading.Thread):
         self.use_hybrid = use_hybrid
         self.has_mamba = has_mamba
         self.kv_cache_specs = [g.kv_cache_spec for g in kv_cache_config.kv_cache_groups]
+        self.group_block_sizes = [get_storage_block_size(g.kv_cache_spec) for g in kv_cache_config.kv_cache_groups]
+        self.heterogeneous_transfer = (
+            HeterogeneousKVCacheTransfer(engine, kv_caches, self.group_block_sizes, heterogeneous_staging_buffer)
+            if heterogeneous_staging_buffer is not None
+            else None
+        )
         self.block_size = self.vllm_config.cache_config.block_size
         self.num_layers = self.model_config.hf_text_config.num_hidden_layers
         self.pp_layer_indices = {
@@ -739,7 +779,29 @@ class KVCacheRecvingThread(threading.Thread):
                     self._send_done_recv_signal(request_id, remote_host_, remote_port, remote_port_send_num)
 
     def _transfer_kv_cache_all_groups(self, req_meta: dict[str, Any]):
-        """Handle a KV cache transfer request."""
+        """Dispatch to conversion only when the registered layouts require it."""
+        local_block_ids = req_meta["local_block_ids"]
+        remote_engine_id = req_meta["remote_engine_id"]
+        remote_host = req_meta["remote_host"]
+        remote_handshake_port = req_meta["remote_handshake_port"]
+        if sum(len(group_block_ids) for group_block_ids in local_block_ids) == 0:
+            return
+
+        with self.remote_metadata_lock:
+            has_remote_metadata = (
+                remote_engine_id in self.kv_caches_base_addr
+                and remote_handshake_port in self.kv_caches_base_addr[remote_engine_id]
+            )
+        if not has_remote_metadata:
+            self._get_remote_metadata(remote_host, remote_handshake_port)
+
+        if self._needs_heterogeneous_conversion(remote_engine_id, remote_handshake_port):
+            self._transfer_heterogeneous_groups(req_meta)
+        else:
+            self._transfer_homogeneous_groups(req_meta)
+
+    def _transfer_homogeneous_groups(self, req_meta: dict[str, Any]):
+        """Keep the established direct-DMA path for equal or legacy layouts."""
         remote_request_id = req_meta["remote_request_id"]
         remote_block_ids = req_meta["remote_block_ids"]
         local_block_ids = req_meta["local_block_ids"]
@@ -853,6 +915,34 @@ class KVCacheRecvingThread(threading.Thread):
             self.tp_rank,
             session_id,
         )
+
+    def _needs_heterogeneous_conversion(self, engine_id: str, remote_port: int) -> bool:
+        if self.heterogeneous_staging_buffer is None:
+            return False
+        layouts = self.remote_tensor_layouts.get(engine_id, {}).get(remote_port, [])
+        return any(layout.dtype == "torch.int8" for layout in layouts)
+
+    def _transfer_heterogeneous_groups(self, req_meta: dict[str, Any]) -> None:
+        converter = self.heterogeneous_transfer
+        if converter is None:
+            raise RuntimeError("Heterogeneous KV layout detected without a registered staging buffer.")
+        engine_id = req_meta["remote_engine_id"]
+        remote_port = req_meta["remote_handshake_port"]
+        with self.remote_metadata_lock:
+            group_layouts = self.remote_group_tensor_layouts.get(engine_id, {}).get(remote_port, [])
+            if not group_layouts:
+                raise RuntimeError(
+                    "Heterogeneous KV transfer requires per-group tensor metadata; "
+                    "the producer must advertise metadata_version >= 2."
+                )
+            peer = HeterogeneousPeerMetadata(
+                base_addrs=self.kv_caches_base_addr[engine_id][remote_port],
+                block_strides=self.remote_block_strides[engine_id][remote_port],
+                tensor_layouts=group_layouts,
+                group_block_sizes=self.remote_group_block_sizes[engine_id][remote_port],
+                transfer_port=self.remote_te_port[engine_id][remote_port],
+            )
+        converter.transfer(req_meta, peer)
 
     def _transfer_kv_cache(self, req_meta: dict[str, Any]):
         """Handle a KV cache transfer request."""
@@ -1137,11 +1227,38 @@ class KVCacheRecvingThread(threading.Thread):
             assert engine_id != self.local_engine_id, (
                 f"Conflict engine id {engine_id} with local engine id {self.local_engine_id}."
             )
+            supported_conversion = (
+                self.heterogeneous_staging_buffer is not None and agent_meta.layout_kind == "DSA_INT8_BF16"
+            )
+            if agent_meta.block_lens and self.block_len_per_addr:
+                if len(agent_meta.block_lens) != len(self.block_len_per_addr) and not supported_conversion:
+                    raise RuntimeError(
+                        "Incompatible Mooncake KV physical layouts: "
+                        f"remote block_lens={agent_meta.block_lens}, local block_lens={self.block_len_per_addr}."
+                    )
+                if (
+                    agent_meta.block_lens != self.block_len_per_addr
+                    and not supported_conversion
+                ):
+                    raise RuntimeError(
+                        "Incompatible Mooncake KV physical layouts require an explicit staging conversion. "
+                        f"remote={agent_meta.block_lens}, local={self.block_len_per_addr}."
+                    )
             with self.remote_metadata_lock:
                 self.kv_caches_base_addr[engine_id][remote_handshake_port] = agent_meta.kv_caches_base_addr
                 self.remote_te_port[engine_id][remote_handshake_port] = agent_meta.te_rpc_port
                 self.remote_block_lens[engine_id][remote_handshake_port] = agent_meta.block_lens
-                self.remote_block_strides[engine_id][remote_handshake_port] = agent_meta.block_strides
+                self.remote_tensor_layouts.setdefault(engine_id, {})[remote_handshake_port] = agent_meta.tensor_layouts
+                self.remote_group_tensor_layouts.setdefault(engine_id, {})[remote_handshake_port] = (
+                    agent_meta.group_tensor_layouts
+                )
+                self.remote_block_strides[engine_id][remote_handshake_port] = (
+                    agent_meta.block_strides or agent_meta.block_lens
+                )
+                self.remote_group_block_sizes[engine_id][remote_handshake_port] = (
+                    agent_meta.group_block_sizes
+                    or [agent_meta.block_size] * len(self.group_block_sizes)
+                )
         except Exception:
             if isinstance(sock, zmq.Socket):  # type: ignore
                 sock.close()
@@ -1746,6 +1863,7 @@ class MooncakeConnectorWorker:
 
         # kv cache config
         self.kv_cache_config = kv_cache_config
+        self.group_block_sizes = [get_storage_block_size(group.kv_cache_spec) for group in kv_cache_config.kv_cache_groups]
         self.use_hybrid = (
             not vllm_config.scheduler_config.disable_hybrid_kv_cache_manager
             and any(not isinstance(g.kv_cache_spec, FullAttentionSpec) for g in kv_cache_config.kv_cache_groups)
@@ -1837,6 +1955,34 @@ class MooncakeConnectorWorker:
         assert self._decode_pp_size == 1, "decode pp size must be 1"
         self._prefill_pp_layer_partition = prefill_parallel_config.get("pp_layer_partition")
 
+    def _get_group_tensor_layouts(
+        self,
+        layer_names: list[str],
+        layer_group_idx: dict[str, int],
+        region_index: int,
+        region_base_addr: int,
+    ) -> list[KVCacheTensorLayout]:
+        """Describe typed component views without changing registered pages."""
+        layouts = []
+        for layer_name in layer_names:
+            cache_views = self.kv_caches[layer_name]
+            if not isinstance(cache_views, (tuple, list)):
+                cache_views = (cache_views,)
+            for tensor_index, tensor in enumerate(cache_views):
+                layouts.append(
+                    KVCacheTensorLayout(
+                        name=layer_name,
+                        region_index=region_index,
+                        offset=tensor.data_ptr() - region_base_addr,
+                        shape=list(tensor.shape),
+                        stride=list(tensor.stride()),
+                        dtype=str(tensor.dtype),
+                        group_ids=[layer_group_idx[layer_name]],
+                        tensor_index=tensor_index,
+                    )
+                )
+        return layouts
+
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         """Register the KV Cache data."""
         self.use_mla = self.vllm_config.model_config.is_deepseek_mla
@@ -1849,6 +1995,10 @@ class MooncakeConnectorWorker:
         self.block_len_per_addr: list[int] = []
         self.block_stride_per_addr: list[int] = []
         self.addr_group_idx: list[list[int]] = []
+        self.tensor_layouts: list[KVCacheTensorLayout] = []
+        self.group_tensor_layouts: list[KVCacheTensorLayout] = []
+        ptrs = []
+        lengths = []
         if not self.use_hybrid:
             for layer_name, kv_cache_tuple in kv_caches.items():
                 if isinstance(kv_cache_tuple, (list, tuple)) is False:
@@ -1895,7 +2045,7 @@ class MooncakeConnectorWorker:
             # runtime views. One entry is one complete padded page, so inner
             # views such as indexer K and scale must not become independent
             # full-page transfers.
-            for shared_page in _reconstruct_shared_pages(self.kv_cache_config, kv_caches):
+            for region_index, shared_page in enumerate(_reconstruct_shared_pages(self.kv_cache_config, kv_caches)):
                 page_base_addr: int | None = None
                 page_groups: set[int] = set()
                 shared_by = [layer_name for layer_name, _ in shared_page.placements]
@@ -1919,15 +2069,68 @@ class MooncakeConnectorWorker:
                 self.addr_group_idx.append(sorted(page_groups))
                 self.block_stride_per_addr.append(shared_page.block_stride)
                 self.block_len_per_addr.append(shared_page.block_stride)
+                page_layouts = self._get_group_tensor_layouts(
+                    shared_by,
+                    layer_group_idx,
+                    region_index,
+                    page_base_addr,
+                )
+                self.group_tensor_layouts.extend(page_layouts)
+                self.tensor_layouts.extend(page_layouts)
         else:
             raise TypeError("Mooncake connector does not support this type kv_cache now.")
 
-        # Dense K/V views can share an interleaved backing allocation too.
-        # Keep logical addresses above for transfer metadata, but register each
-        # configured storage once, including the full physical stride span.
-        register_regions = collect_configured_register_regions(self.kv_cache_config, kv_caches)
+        register_regions = (
+            collect_configured_register_regions(self.kv_cache_config, kv_caches)
+            if self.use_hybrid
+            else RegisterRegions(ptrs=ptrs, lengths=lengths)
+        )
+
+        self.heterogeneous_staging_buffer = None
+        has_fp8_layout = any(layout.dtype == "torch.float8_e4m3fn" for layout in self.tensor_layouts)
+        if self.kv_role == "kv_consumer" and has_fp8_layout and self.use_compress:
+            first_cache = next(iter(kv_caches.values()))
+            first_tensor = first_cache[0] if isinstance(first_cache, (tuple, list)) else first_cache
+            max_group_block_size = max(self.group_block_sizes)
+            canonical_bytes = (
+                max_group_block_size
+                * HETEROGENEOUS_STAGING_BATCH_BLOCKS
+                * DSA_CANONICAL_KV_DIM
+                * torch.bfloat16.itemsize
+            )
+            indexer_raw_bytes = (
+                max_group_block_size
+                * HETEROGENEOUS_STAGING_BATCH_BLOCKS
+                * (128 + torch.float16.itemsize)
+            )
+            staging_size = canonical_bytes + indexer_raw_bytes
+            staging_alignment = 2 * 1024 * 1024
+            total_staging_size = staging_size * HETEROGENEOUS_STAGING_BUFFER_COUNT
+            staging_storage = torch.empty(
+                total_staging_size + staging_alignment,
+                dtype=torch.uint8,
+                device=first_tensor.device,
+            )
+            staging_offset = (-staging_storage.data_ptr()) % staging_alignment
+            aligned_staging = staging_storage[staging_offset : staging_offset + total_staging_size]
+            if aligned_staging.data_ptr() % staging_alignment != 0:
+                raise RuntimeError(
+                    f"Heterogeneous KV staging region is not aligned: "
+                    f"addr=0x{aligned_staging.data_ptr():x}, alignment={staging_alignment}"
+                )
+            self._heterogeneous_staging_storage = staging_storage
+            self.heterogeneous_staging_buffer = [
+                aligned_staging[index * staging_size : (index + 1) * staging_size]
+                for index in range(HETEROGENEOUS_STAGING_BUFFER_COUNT)
+            ]
+            register_regions.ptrs.append(aligned_staging.data_ptr())
+            register_regions.lengths.append(aligned_staging.numel())
+
         validate_register_region_count(register_regions)
-        global_te.register_buffer(register_regions.ptrs, register_regions.lengths)
+        ptrs = register_regions.ptrs
+        lengths = register_regions.lengths
+
+        global_te.register_buffer(ptrs, lengths)
         # After KV Caches registered, start the sending or receiving thread.
         metadata = MooncakeAgentMetadata(
             engine_id=self.engine_id,
@@ -1938,6 +2141,18 @@ class MooncakeConnectorWorker:
             block_lens=self.block_len_per_addr,
             block_strides=self.block_stride_per_addr,
             ssm_sizes=self._mamba_ssm_size,
+            group_block_sizes=self.group_block_sizes,
+            tensor_layouts=self.tensor_layouts,
+            group_tensor_layouts=self.group_tensor_layouts,
+            metadata_version=2 if self.group_tensor_layouts else 1,
+            layout_kind=(
+                "DSA_INT8_BF16"
+                if any(layout.dtype == "torch.int8" for layout in self.tensor_layouts)
+                and any(layout.dtype == "torch.bfloat16" for layout in self.tensor_layouts)
+                else "DSA_FP8_PACKED"
+                if any(layout.dtype == "torch.float8_e4m3fn" for layout in self.tensor_layouts)
+                else ""
+            ),
             local_ip=get_ip(),
         )
         self.xfer_handshake_metadata = metadata
@@ -1979,6 +2194,7 @@ class MooncakeConnectorWorker:
                 self.kv_cache_config,
                 self.kv_caches,
                 self._prefill_pp_layer_partition,
+                self.heterogeneous_staging_buffer,
             )
             self.kv_recv_thread.start()
 
