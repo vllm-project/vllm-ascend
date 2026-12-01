@@ -19,8 +19,42 @@ from vllm_ascend.ops.triton.compute_slot_mapping import (
     _compute_slot_mapping_kernel,
     _next_power_of_2,
     compute_slot_mapping_fused_groups,
+    compute_slot_mapping_torch_fallback,
     pad_replayed_slot_mapping,
 )
+
+
+def _slot_mapping_needs_torch_fallback() -> bool:
+    """Return True when the Triton slot-mapping kernel cannot run.
+
+    Triton-Ascend targets Atlas A2/A3 and 950 devices (RFC #15577); on other
+    profiles (e.g. Ascend 310P) the kernel either fails to compile or the
+    triton package is absent entirely. ``vllm.triton_utils.HAS_TRITON`` is
+    False in the latter case, and the 310P hardware profile does not list a
+    Triton capability in the former, so both signals are checked.
+    """
+    try:
+        from vllm.triton_utils import HAS_TRITON
+
+        if not HAS_TRITON:
+            return True
+    except (ImportError, AttributeError):
+        return True
+    try:
+        from vllm_ascend.device.hardware_profile import (
+            HardwareCapability,
+            get_current_hardware_profile,
+        )
+
+        profile = get_current_hardware_profile()
+        if not profile.supports(HardwareCapability.TRITON_BATCH_MEMCPY):
+            # Conservative: profiles without any Triton-derived capability
+            # (e.g. 310P) get the native fallback even when a Triton package
+            # is installed.
+            return True
+    except (ImportError, AttributeError):
+        pass
+    return False
 
 
 class BlockTable:
@@ -190,17 +224,36 @@ class BlockTable:
                 "IS_CIRCULAR": self.is_circular,
             }
 
-            _compute_slot_mapping_kernel[(num_reqs + 1,)](
-                num_tokens,
-                self.max_num_batched_tokens,
-                query_start_loc,
-                positions,
-                self.block_table.gpu,
-                self.block_table.gpu.stride(0),
-                self.block_size,
-                self.slot_mapping.gpu,
-                **kernel_kwargs,
-            )
+            if _slot_mapping_needs_torch_fallback():
+                # Hardware without Triton support (e.g. Ascend 310P, see
+                # RFC #15577): the Triton kernel cannot compile/run, so the
+                # mapping is computed with a vectorized torch gather.
+                # Covers TOTAL_CP_WORLD_SIZE == 1 and circular groups; the
+                # DCP interleave path still requires the Triton kernel.
+                compute_slot_mapping_torch_fallback(
+                    num_tokens,
+                    self.max_num_batched_tokens,
+                    query_start_loc,
+                    positions,
+                    self.block_table.gpu,
+                    self.block_table.gpu.stride(0),
+                    self.block_size,
+                    self.slot_mapping.gpu,
+                    PAD_SLOT_ID,
+                    is_circular=self.is_circular,
+                )
+            else:
+                _compute_slot_mapping_kernel[(num_reqs + 1,)](
+                    num_tokens,
+                    self.max_num_batched_tokens,
+                    query_start_loc,
+                    positions,
+                    self.block_table.gpu,
+                    self.block_table.gpu.stride(0),
+                    self.block_size,
+                    self.slot_mapping.gpu,
+                    **kernel_kwargs,
+                )
 
     def compute_slot_mapping_draft(
         self,

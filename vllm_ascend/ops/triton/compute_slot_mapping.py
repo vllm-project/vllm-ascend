@@ -1,11 +1,60 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import torch
 from vllm.triton_utils import tl, triton
 
 
 def _next_power_of_2(value: int) -> int:
     return 1 << (value - 1).bit_length()
+
+
+# ---------------------------------------------------------------------------
+# Pure-torch fallback for the slot-mapping kernel, used on hardware without
+# Triton support (e.g. Ascend 310P, see RFC #15577). Covers the
+# TOTAL_CP_WORLD_SIZE == 1 path (single-CP serving) and the circular-group
+# branch; the DCP (cp_size > 1) interleave path keeps requiring the Triton
+# kernel. Math mirrors _compute_slot_mapping_kernel directly:
+#   slot = block_table[req, pos // block_size] * block_size + pos % block_size
+# written as a single vectorized gather so no per-request python loop is
+# needed.
+def compute_slot_mapping_torch_fallback(
+    num_tokens: int,
+    max_num_tokens: int,
+    query_start_loc: torch.Tensor,
+    positions: torch.Tensor,
+    block_table: torch.Tensor,
+    block_table_stride: int,
+    block_size: int,
+    slot_mapping: torch.Tensor,
+    pad_id: int,
+    is_circular: bool = False,
+) -> None:
+    device = positions.device
+    slot_mapping.fill_(pad_id)
+    if num_tokens == 0:
+        return
+    if is_circular:
+        # Circular groups always address block 0: slot = pos % block_size
+        # (negative positions keep PAD_ID).
+        pos = positions.to(torch.int32)
+        slot_ids = (pos % block_size).to(torch.int32)
+        slots = torch.where(pos >= 0, slot_ids, torch.full_like(slot_ids, pad_id))
+        slot_mapping[:num_tokens] = slots
+        return
+    req_idx = torch.repeat_interleave(
+        torch.arange(query_start_loc.shape[0] - 1, device=device),
+        (query_start_loc[1:] - query_start_loc[:-1]).long(),
+    )
+    pos = positions.to(torch.int64)
+    block_idx = pos // block_size
+    # Guard: tokens beyond the block-table row width cannot be mapped.
+    valid = block_idx < block_table_stride
+    block_idx = block_idx.clamp_max(block_table_stride - 1)
+    block_numbers = block_table[req_idx, block_idx].to(torch.int32)
+    slot_ids = block_numbers * block_size + (pos % block_size).to(torch.int32)
+    slot_ids = torch.where(valid, slot_ids, torch.full_like(slot_ids, pad_id))
+    slot_mapping[:num_tokens] = slot_ids
 
 
 @triton.jit(do_not_specialize=["num_tokens", "max_num_tokens"])
