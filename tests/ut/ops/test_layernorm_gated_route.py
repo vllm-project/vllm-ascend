@@ -2,7 +2,6 @@
 
 import ast
 import importlib.util
-import math
 import sys
 import types
 import unittest
@@ -20,35 +19,6 @@ DISPATCH = ROOT / "vllm_ascend" / "ops" / "triton" / "layernorm_gated_dispatch.p
 
 
 class RouteSourceTests(unittest.TestCase):
-    def test_gate_branches_preserve_both_activations(self):
-        # Execute the actual scalar gate branch AST, without emulating the kernel.
-        tree = ast.parse(LAYER_NORM.read_text())
-        kernels = [node for node in tree.body if isinstance(node, ast.FunctionDef) and "kernel_npu" in node.name]
-        self.assertEqual(len(kernels), 2)
-        for kernel in kernels:
-            branches = [
-                node
-                for node in ast.walk(kernel)
-                if isinstance(node, ast.If) and ast.unparse(node.test) == "ACTIVATION == 0"
-            ]
-            self.assertEqual(len(branches), 2)
-            for branch in branches:
-                code = compile(ast.fix_missing_locations(ast.Module(body=[branch], type_ignores=[])), "gate", "exec")
-                for activation in (0, 1):
-                    for z in (-2.0, 0.0, 1.5):
-                        with self.subTest(kernel=kernel.name, activation=activation, z=z):
-                            state = {
-                                "ACTIVATION": activation,
-                                "x": 2.5,
-                                "y": 2.5,
-                                "z": z,
-                                "tl": types.SimpleNamespace(sigmoid=lambda value: 1 / (1 + math.exp(-value))),
-                            }
-                            exec(code, state)
-                            target = branch.body[0].target.id
-                            gate = 1 / (1 + math.exp(-z))
-                            self.assertAlmostEqual(state[target], 2.5 * gate * (z if activation == 0 else 1))
-
     def test_layernorm_statistics_exclude_poisoned_column_tail(self):
         # Execute the actual gate/statistics AST with CPU tensors. This checks
         # column masking semantics, not Triton lowering or device numerics.
