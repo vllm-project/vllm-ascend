@@ -262,10 +262,6 @@ def test_hc_combine_norm_per_branch_weights_matches_reference() -> None:
     assert_dcp_close(actual_normalized, expected_normalized)
 
 
-@pytest.mark.skipif(
-    not get_current_hardware_profile().supports(HardwareCapability.QWEN4EXP_HC_COMBINE_NORM_ROW_WISE),
-    reason="Qwen4Exp HC row-wise combine-norm is not enabled for this hardware profile",
-)
 @pytest.mark.parametrize(
     ("rows", "row_strided", "has_injection", "force_wide_offsets"),
     (
@@ -304,10 +300,6 @@ def test_hc_combine_norm_row_wise_matches_legacy_kernel(
         assert_dcp_close(actual_output, expected_output)
 
 
-@pytest.mark.skipif(
-    not get_current_hardware_profile().supports(HardwareCapability.QWEN4EXP_HC_COMBINE_NORM_ROW_WISE),
-    reason="Qwen4Exp HC row-wise combine-norm is not enabled for this hardware profile",
-)
 @torch.inference_mode()
 def test_hc_combine_norm_row_wise_npugraph_replay() -> None:
     rows = 2049
@@ -335,10 +327,6 @@ def test_hc_combine_norm_row_wise_npugraph_replay() -> None:
             torch.testing.assert_close(captured_output, expected_output, atol=0, rtol=0)
 
 
-@pytest.mark.skipif(
-    not get_current_hardware_profile().supports(HardwareCapability.QWEN4EXP_HC_COMBINE_NORM_ROW_WISE),
-    reason="Qwen4Exp HC row-wise combine-norm is not enabled for this hardware profile",
-)
 @torch.inference_mode()
 def test_hc_combine_norm_row_counts_reuse_compilation(monkeypatch: pytest.MonkeyPatch) -> None:
     max_rows = 521

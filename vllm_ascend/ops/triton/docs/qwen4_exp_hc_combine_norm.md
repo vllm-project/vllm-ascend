@@ -25,21 +25,20 @@ Source: `vllm_ascend/ops/triton/qwen4_exp/hc.py` (public wrapper:
     1. The wrapper validates shapes, inner strides, the norm-weight layout, and
        allocates both outputs.
     2. The wrapper launches `_hc_combine_norm_kernel` with
-       `STREAMS_PER_PROGRAM=1` for the legacy schedule. On A3, with per-stream
-       norm weights and at least 512 rows, it uses
+       `STREAMS_PER_PROGRAM=1` for the legacy schedule. With per-stream norm
+       weights and at least 512 rows, it uses
        `STREAMS_PER_PROGRAM=HC_COUNT`.
     3. Each program loads its `block_output` row once, converts it to FP32, and
        reuses it across `STREAMS_PER_PROGRAM` streams in `tl.static_range`
        order.
     4. Each stream preserves the original residual load, injection, FP32 add,
        BF16 materialization, FP32 reduction, affine transform, and stores.
-    5. Shared norm weights, smaller batches, other hardware profiles, and empty
-       inputs retain `STREAMS_PER_PROGRAM=1` or skip the launch.
-- **Supported modes**: The row-wise specialization is enabled on Atlas A3 for
-  the production per-branch norm layout. Other profiles retain
-  `STREAMS_PER_PROGRAM=1`. NPU eager execution and NPUGraph capture/replay are
-  supported. The public wrapper retains its PyTorch fallback for non-NPU
-  tensors.
+    5. Shared norm weights, smaller batches, and empty inputs retain
+       `STREAMS_PER_PROGRAM=1` or skip the launch.
+- **Supported modes**: The row-wise specialization is enabled on Atlas A2 and
+  A3 for the production per-branch norm layout. NPU eager execution and
+  NPUGraph capture/replay are supported. The public wrapper retains its
+  PyTorch fallback for non-NPU tensors.
 
 ## Parameters
 
@@ -59,7 +58,7 @@ Source: `vllm_ascend/ops/triton/qwen4_exp/hc.py` (public wrapper:
 | `WEIGHT_SHARED` | Internal compile-time attribute | Whether all streams share one norm weight | Boolean | Scalar |
 | `BLOCK_SIZE` | Internal compile-time attribute | `next_power_of_2(group_dim)`; production value is `4096` | Integer | Scalar |
 | `EPS` | Internal compile-time attribute | Normalization epsilon | Float | Scalar |
-| `STREAMS_PER_PROGRAM` | Internal compile-time attribute | Number of HC streams handled by one program; `1` for legacy and `hc_count` for A3 row-wise | Integer | Scalar |
+| `STREAMS_PER_PROGRAM` | Internal compile-time attribute | Number of HC streams handled by one program; `1` for legacy and `hc_count` for row-wise | Integer | Scalar |
 | `WIDE_OFFSETS` | Internal compile-time attribute | Uses INT64 row addressing when any tensor's maximum offset exceeds INT32 | Boolean | Scalar |
 
 ## Constraints
@@ -70,13 +69,12 @@ Source: `vllm_ascend/ops/triton/qwen4_exp/hc.py` (public wrapper:
 - The row-wise optimization requires per-stream norm weights. Shared-weight
   inputs retain `STREAMS_PER_PROGRAM=1` because the row-wise specialization
   showed no benefit for that layout.
-- The operator owns the 512-row threshold; A3 eligibility is exposed through
-  `QWEN4EXP_HC_COMBINE_NORM_ROW_WISE`, without an operator-specific threshold in
-  `HardwareProfile`. At most 256 rows, both variants are launch-overhead
-  dominated and their timings were within normal measurement jitter; retaining
-  the legacy schedule avoids extending the row-wise variant to decode.
-- No tensor value is read on the host. Dispatch uses only shape and hardware
-  profile metadata.
+- The operator owns the 512-row threshold. At most 256 rows, both variants are
+  launch-overhead dominated and their timings were within normal measurement
+  jitter; retaining the legacy schedule avoids extending the row-wise variant
+  to decode.
+- No tensor value is read on the host. Dispatch uses only shape and norm-weight
+  layout.
 - NPUGraph replay requires fixed tensor addresses, shapes, strides, and launch
   arguments. Refreshing input values before replay is supported and tested.
 - Row count is not a kernel scalar argument and only changes the launch grid.
@@ -97,8 +95,8 @@ Source: `vllm_ascend/ops/triton/qwen4_exp/hc.py` (public wrapper:
   was already present in this module.
 - **Differences**: One `_hc_combine_norm_kernel` definition serves both
   schedules. `STREAMS_PER_PROGRAM=1` preserves the historical per-stream grid;
-  the A3 row-wise specialization sets it to `hc_count`, reducing program count
-  and reusing one block-output load across all streams. Both specializations
+  the row-wise specialization sets it to `hc_count`, reducing program count and
+  reusing one block-output load across all streams. Both specializations
   call the same single-stream JIT helper, so injection, combine, BF16
   materialization, RMSNorm reduction, affine transform, and stores have a
   single implementation. This does not change the arithmetic order.
@@ -127,7 +125,7 @@ not end-to-end model claims.
 | 8192 | Shared | 1.341490 | 1.309124 | 1.025x |
 
 The shared-weight layout retains `STREAMS_PER_PROGRAM=1` to avoid expanding the
-A3-specific dispatch for a marginal operator-only gain.
+row-wise dispatch for a marginal operator-only gain.
 
 ### End-to-end validation
 
@@ -135,7 +133,7 @@ Official `vllm bench serve` measurements used Qwen3.8-Flash-Next W4A8 on A3
 with TP2 and expert parallelism, prefix caching disabled, 4,096 input tokens,
 16 output tokens, concurrency 8, and 100 measured requests per arm after 16
 warmup requests. Baseline and candidate source trees differed only in the HC
-operator and its hardware-capability registration. Each round used ABBA order.
+operator implementation. Each round used ABBA order.
 
 | Round | Baseline (req/s) | Candidate (req/s) | Throughput delta | Baseline TTFT (ms) | Candidate TTFT (ms) | TTFT delta |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -164,9 +162,8 @@ Coverage includes the 512-row dispatch boundary, row tails, padded row strides,
 per-stream weights with present and absent injection, forced INT64 addressing,
 NPUGraph replay with refreshed inputs, and compile reuse across row counts. A
 hardware-independent public-wrapper test exercises per-branch weights and checks
-both returned tensors against the PyTorch reference; on A2 and other profiles
-without row-wise capability it covers the legacy schedule, while A3 covers the
-row-wise schedule. CPU dispatch tests cover both `STREAMS_PER_PROGRAM`
+both returned tensors against the PyTorch reference. CPU dispatch tests cover
+both `STREAMS_PER_PROGRAM`
 selections, the shared-weight fallback, and wide-offset detection for every
 row-addressed tensor.
 

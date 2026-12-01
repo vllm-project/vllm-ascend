@@ -711,14 +711,10 @@ def _hc_combine_norm(
     if rows:
         injection_ptr = residual if injection_logits is None else injection_logits
         injection_stride = 0 if injection_logits is None else injection_logits.stride(0)
-        # One program handles the historical single stream, or all streams on
-        # the A3 row-wise path while loading the block-output row only once.
+        # One program handles the historical single stream or all streams on
+        # the row-wise path while loading the block-output row only once.
         streams_per_program = 1
-        if (
-            rows >= _HC_COMBINE_NORM_ROW_WISE_MIN_ROWS
-            and norm_weight_numel != group_dim
-            and get_current_hardware_profile().supports(HardwareCapability.QWEN4EXP_HC_COMBINE_NORM_ROW_WISE)
-        ):
+        if rows >= _HC_COMBINE_NORM_ROW_WISE_MIN_ROWS and norm_weight_numel != group_dim:
             streams_per_program = hc_count
         stream_groups = hc_count // streams_per_program
         wide_offsets = _hc_combine_norm_needs_wide_offsets(

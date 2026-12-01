@@ -133,28 +133,21 @@ def test_hc_gate_mix_passes_wide_offset_flag(monkeypatch: pytest.MonkeyPatch) ->
 
 
 @pytest.mark.parametrize(
-    ("rows", "row_wise_supported", "weight_shared", "expected_streams_per_program"),
+    ("rows", "weight_shared", "expected_streams_per_program"),
     (
-        (511, True, False, 1),
-        (512, True, False, 4),
-        (512, False, False, 1),
-        (4096, True, True, 1),
+        (511, False, 1),
+        (512, False, 4),
+        (4096, True, 1),
     ),
 )
 def test_hc_combine_norm_streams_per_program_dispatch(
     rows: int,
-    row_wise_supported: bool,
     weight_shared: bool,
     expected_streams_per_program: int,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     kernel = _KernelRecorder()
-    profile = SimpleNamespace(
-        supports=lambda capability: row_wise_supported
-        and capability is HardwareCapability.QWEN4EXP_HC_COMBINE_NORM_ROW_WISE
-    )
     monkeypatch.setattr(hc, "_hc_combine_norm_kernel", kernel)
-    monkeypatch.setattr(hc, "get_current_hardware_profile", lambda: profile)
 
     residual = torch.empty((rows, 40), dtype=torch.bfloat16)
     block_output = torch.empty((rows, 10), dtype=torch.bfloat16)
@@ -202,12 +195,8 @@ def test_hc_combine_norm_detects_wide_offsets_for_all_tensors(wide_tensor: str) 
 
 def test_hc_combine_norm_passes_wide_offset_flag(monkeypatch: pytest.MonkeyPatch) -> None:
     kernel = _KernelRecorder()
-    profile = SimpleNamespace(
-        supports=lambda capability: capability is HardwareCapability.QWEN4EXP_HC_COMBINE_NORM_ROW_WISE
-    )
     monkeypatch.setattr(hc, "_hc_combine_norm_kernel", kernel)
     monkeypatch.setattr(hc, "_hc_combine_norm_needs_wide_offsets", lambda *_: True)
-    monkeypatch.setattr(hc, "get_current_hardware_profile", lambda: profile)
 
     residual = torch.empty((512, 40), dtype=torch.bfloat16)
     block_output = torch.empty((512, 10), dtype=torch.bfloat16)
