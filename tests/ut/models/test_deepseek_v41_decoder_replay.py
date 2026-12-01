@@ -16,7 +16,9 @@ from vllm_ascend.models.deepseek_v41.model import DeepseekV41Model
 @pytest.mark.parametrize("dp_size", [1, 2])
 def test_decoder_replay_enabled_with_or_without_prefix_caching(pcp_size, prefix_caching, dp_size):
     model = SimpleNamespace(
-        config=SimpleNamespace(kv_source_layer_ids=[0], sliding_window=2, engram_layer_ids=[]),
+        config=SimpleNamespace(
+            kv_source_layer_ids=[0], sliding_window=2, engram_layer_ids=[], compress_ratios=[2, 1, 1]
+        ),
         end_layer=3,
         decoder_replay_start=3,
         use_sequence_parallel=False,
@@ -42,6 +44,7 @@ def test_decoder_replay_enabled_with_or_without_prefix_caching(pcp_size, prefix_
     replay = replay_mod.make_decoder_replay(model, config)
     assert replay is not None
     assert model.decoder_replay_start == 1
+    assert replay.smla_plan_ratios == ((1,) if pcp_size == 1 else None)
 
 
 def test_packed_replay_compacts_sparse_lengths_with_indices(monkeypatch):

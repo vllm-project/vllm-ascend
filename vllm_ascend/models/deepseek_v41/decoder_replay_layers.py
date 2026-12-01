@@ -1,6 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+"""[Role] Execute the compact V4.1 decoder suffix.
+[Invariants] RC keeps its cut+1 boundary and plans only ratios consumed by that suffix.
+[Timeouts & Locks] Reuse the replay context lifecycle.
+[Side-Effect Policy] Compacts model-owned row buffers for the active batch.
+"""
+
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from typing import TYPE_CHECKING
@@ -31,6 +37,7 @@ class AscendDecoderReplayLayers:
         self.num_actual_rows = 0
         self.num_padded_rows: int | None = None
         self.sequence_parallel = False
+        self.smla_plan_ratios: tuple[int, ...] | None = None
 
     def __call__(self, *states: torch.Tensor | None) -> tuple[torch.Tensor, ...]:
         if self.rows is None:
@@ -135,6 +142,9 @@ def make_decoder_replay(model: "DeepseekV41Model", config: VllmConfig) -> Ascend
                 model.topk_lengths_buffer,
             ],
         )
+        ratios = getattr(model.config, "compress_ratios", None)
+        if ratios is not None and parallel.prefill_context_parallel_size == 1:
+            replay.smla_plan_ratios = tuple(dict.fromkeys(ratios[cut + 1 : model.end_layer]))
         replay.sequence_parallel = model.use_sequence_parallel
         return replay
     logger.warning_once("Ascend decoder bounded replay is disabled: %s.", reason)

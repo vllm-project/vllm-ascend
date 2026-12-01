@@ -434,6 +434,7 @@ class DecoderReplayState:
                 num_actual_reqs=num_reqs,
                 common_v41_batch_metadata=batch_shared,
                 common_v41_metadata=group_shared.setdefault(group_id, {}),
+                smla_plan_ratios=getattr(self.layers, "smla_plan_ratios", None),
                 rope_views=rope,
             )
             build_tasks = builder.take_device_metadata_tasks()

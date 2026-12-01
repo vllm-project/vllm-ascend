@@ -1,0 +1,9 @@
+pr: 24022
+entries:
+  - category: bugfix
+    text: >-
+      A5 DeepSeek V4.1 packed-cache attention prepares separate MLA plans from
+      actual per-ratio KV visibility, including graph padding and noncausal
+      drafts. Bounded replay prepares only ratios consumed after the RC decoder cut.
+  - category: performance
+    text: Reuse A5 MLA plans across cache groups with matching replay visibility.
