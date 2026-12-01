@@ -63,5 +63,5 @@ msgstr "## 博客"
 
 msgid ""
 "- **[vLLM Ascend Blog](https://vllm-ascend.github.io/blog/)** — "
-"Community articles on model deployment and inference performance on Ascend NPUs"
-msgstr "- **[vLLM Ascend 博客](https://vllm-ascend.github.io/blog/)** — 社区成员分享的昇腾 NPU 模型部署经验与推理性能分析"
+"Engineering practices, performance analysis, and community articles on inference with Ascend NPUs"
+msgstr "- **[vLLM Ascend 博客](https://vllm-ascend.github.io/blog/)** — 昇腾推理的工程实践、性能分析与社区文章"

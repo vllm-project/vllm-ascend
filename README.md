@@ -67,7 +67,7 @@ Whether you are a performance tuner looking to deploy vllm-ascend in production 
 
 ## Blog
 
-The [**vLLM Ascend Blog**](https://vllm-ascend.github.io/blog/) covers model deployment and inference performance on Ascend NPUs. Contributors share practical examples, such as tracing how queuing and prefill affect time to first token.
+The [**vLLM Ascend Blog**](https://vllm-ascend.github.io/blog/) features engineering practices, performance analysis, and community articles on inference with Ascend NPUs.
 
 ## Prerequisites
 
