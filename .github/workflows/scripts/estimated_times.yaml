@@ -162,18 +162,19 @@ estimated_times:
   tests/e2e/pull_request/four_card/context_parallel/test_prefix_caching_cp.py: 210
   tests/e2e/pull_request/four_card/model_runner_v2/test_deepseek_v4.py: 1630
   tests/e2e/pull_request/four_card/model_runner_v2/test_qwen35_pp_mtp.py: 340
-  tests/e2e/pull_request/four_card/model_runner_v2/test_qwen38_pp_mtp_prefix_cache.py: 900
-  tests/e2e/pull_request/four_card/model_runner_v2/test_spec_pp_accuracy.py: 400
-  tests/e2e/pull_request/four_card/model_runner_v2/test_spec_decode_data_parallel.py: 1200
+  tests/e2e/pull_request/four_card/model_runner_v2/test_qwen38_pp_mtp_prefix_cache.py: 990
+  tests/e2e/pull_request/four_card/model_runner_v2/test_spec_pp_accuracy.py: 550
+  tests/e2e/pull_request/four_card/model_runner_v2/test_spec_decode_data_parallel.py: 1320
   tests/e2e/pull_request/four_card/rlhf/consistency/batch_invariant/test_qwen.py: 440
   tests/e2e/pull_request/four_card/spec_decode/test_mtp_qwen3_next.py: 840
   tests/e2e/pull_request/four_card/spec_decode/test_dspark_deepseekv4.py: 310
   tests/e2e/pull_request/four_card/spec_decode/test_mtp_step3p5.py: 30
   tests/e2e/pull_request/four_card/test_data_parallel_tp2.py: 30
+  tests/e2e/pull_request/four_card/test_engram_registration_performance.py: 32
   tests/e2e/pull_request/four_card/test_ec_mooncake_cross_encoder_store.py: 320
   tests/e2e/pull_request/four_card/test_sequence_parallel_linear.py: 1100
   tests/e2e/pull_request/four_card/test_deepseek_v3_2_w8a8_pruning.py: 490
-  tests/e2e/pull_request/four_card/test_deepseek_v4.py: 840
+  tests/e2e/pull_request/four_card/test_deepseek_v4.py: 930
   tests/e2e/pull_request/four_card/test_pipeline_parallel.py: 320
   tests/e2e/pull_request/four_card/test_qwen3_5.py: 450
   tests/e2e/pull_request/four_card/lora/test_qwen35_27b_multi_lora_mtp_eager.py: 1200
@@ -183,12 +184,12 @@ estimated_times:
   tests/e2e/pull_request/four_card/test_qwen3_mrv2_eplb.py: 290
   tests/e2e/pull_request/four_card/test_qwen_gdn_recoverssm.py: 890
   tests/e2e/pull_request/four_card/test_sparse_hccl_checkpoint.py: 220
-  tests/e2e/pull_request/four_card/context_parallel/pool/test_deepseek_v4_pool.py: 880
+  tests/e2e/pull_request/four_card/context_parallel/pool/test_deepseek_v4_pool.py: 970
   tests/e2e/pull_request/two_card/test_gemma4.py: 310
   tests/e2e/pull_request/four_card/test_minimax_m3.py: 380
   tests/e2e/pull_request/four_card/test_kimi_k3.py: 620
   tests/e2e/pull_request/four_card/model_runner_v2/test_kimi_k3.py: 820
-  tests/e2e/pull_request/four_card/test_glm5_3_flash.py: 900
+  tests/e2e/pull_request/four_card/test_glm5_3_flash.py: 990
   tests/e2e/pull_request/four_card/test_glm5_3_flash_hif8.py: 430
   tests/e2e/pull_request/one_card/test_attention_v1_precision.py: 200
   tests/e2e/pull_request/one_card/test_mla_precision.py: 130

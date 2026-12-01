@@ -113,7 +113,9 @@ class _DraftModelConfig(SimpleNamespace):
 
 @pytest.fixture
 def initialize_dspark(monkeypatch):
-    def initialize(hf_config, *, dcp_size=8, pcp_size=1, tp_size=8, model="/test/local-draft", num_heads=8):
+    def initialize(
+        hf_config, *, dcp_size=8, pcp_size=1, tp_size=8, model="/test/local-draft", num_heads=8, revision=None
+    ):
         arch = ModelArchitectureConfig(
             architectures=hf_config.architectures,
             model_type=hf_config.model_type,
@@ -134,6 +136,7 @@ def initialize_dspark(monkeypatch):
         )
         draft = _DraftModelConfig(
             model=model,
+            revision=revision,
             hf_config=hf_config,
             hf_text_config=hf_config,
             model_arch_config=arch,
@@ -182,6 +185,7 @@ def initialize_dspark(monkeypatch):
             config = SpeculativeConfig(
                 method="dspark",
                 model=model,
+                revision=revision,
                 num_speculative_tokens=3,
                 target_model_config=target,
                 target_parallel_config=target_pc,
@@ -252,6 +256,26 @@ def test_glm_speculators_restores_mla_before_real_after_validator(initialize_dsp
     assert draft._architecture == "Glm5DSparkForCausalLM"
     assert draft.hf_config.ptd_token_id == 1023
     draft.registry.inspect_model_cls.assert_called_once_with(["Glm5DSparkForCausalLM"], draft)
+
+
+def test_glm_speculators_rereads_the_draft_model_revision(monkeypatch, initialize_dspark, glm_dspark_checkpoint):
+    hf_config = SpeculatorsConfig.from_pretrained(glm_dspark_checkpoint, local_files_only=True)
+    model_id = "example/glm-dspark"
+    pinned_revision = "pinned-weights"
+    source = json.loads((glm_dspark_checkpoint / "config.json").read_text())
+
+    def get_config_dict(model, revision=None):
+        assert model == model_id
+        if revision == pinned_revision:
+            return source, {}
+        return {"architectures": ["Qwen3DSparkModel"]}, {}
+
+    monkeypatch.setattr(SpeculatorsConfig, "get_config_dict", get_config_dict)
+
+    config = initialize_dspark(hf_config, model=model_id, revision=pinned_revision)
+
+    assert config.draft_model_config.architectures == ["Glm5DSparkForCausalLM"]
+    assert config.draft_model_config.use_mla
 
 
 @pytest.mark.parametrize("q_lora_rank", [None, 0, "16"])
