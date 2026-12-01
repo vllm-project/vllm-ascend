@@ -48,8 +48,8 @@ class NPUOffloadingSpec(_NPUWorkerMixin, _CPUOffloadingSpec):
         self,
         kv_caches: CanonicalKVCaches,
     ) -> NPUOffloadingWorker:
-        # Keep the single-tier path on PyTorch's pinned allocator. This spec
-        # does not use a shared mmap, so upstream's _uses_shared_region() gate
+        # The single-tier path allocates a private exact-size pinned host slab
+        # instead of a shared mmap, so upstream's _uses_shared_region() gate
         # keeps replicated_layout disabled.
         return NPUOffloadingWorker(
             kv_caches=kv_caches,
