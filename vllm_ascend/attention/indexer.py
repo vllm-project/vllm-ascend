@@ -455,7 +455,8 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         self._pcp_active = self.use_pcp
         self._sharded_dcp = enable_sfa_dcp_sharded_indexer()
         self._local_topk = False
-        self._dcp_interleave = parallel_config.cp_kv_cache_interleave_size
+        # Keep the config reference so the indexer sees the interleave resolved by EngineCore.
+        self._parallel_config = parallel_config
         if self._sharded_dcp:
             from vllm_ascend.attention.context_parallel.sharded_indexer import MAX_EXACT_FLOAT32_INTEGER
 
@@ -854,7 +855,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                     global_seq_lens=indexer_metadata.seq_lens,
                     cp_world=group.world_size,
                     cp_rank=group.rank_in_group,
-                    cp_interleave=self._dcp_interleave,
+                    cp_interleave=self._parallel_config.cp_kv_cache_interleave_size,
                 )
             metadata = DeviceOperator.build_indexer_local_metadata(
                 cu_seqlens_q,
@@ -1155,7 +1156,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                     global_seq_lens=indexer_metadata.seq_lens,
                     cp_world=get_dcp_group().world_size,
                     cp_rank=get_dcp_group().rank_in_group,
-                    cp_interleave=self._dcp_interleave,
+                    cp_interleave=self._parallel_config.cp_kv_cache_interleave_size,
                     initialize_outputs=pack_visible_lengths is None,
                     qli_metadata=qli_metadata,
                     topk=self.topk_tokens,
@@ -1180,7 +1181,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 scores,
                 get_dcp_group(),
                 self.topk_tokens,
-                self._dcp_interleave,
+                self._parallel_config.cp_kv_cache_interleave_size,
                 return_local=self._local_topk,
                 visible_lengths=pack_visible_lengths,
             )
