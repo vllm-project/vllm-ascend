@@ -1007,10 +1007,10 @@ class AscendConfig:
         cache_dtype = getattr(cache_config, "cache_dtype", None)
         self.enable_sparse_sfa_turboquant = cache_dtype == "turboquant_4bit_nc" and use_sparse_sfa
         self.enable_sparse_sfa_c8 = vllm_config.cache_config.cache_dtype in ["fp8", "int8"] and use_sparse_sfa
-        self.enable_sparse_sfa_fp4 = cache_dtype == "mxfp4" and use_sparse_sfa
-        if cache_dtype == "mxfp4" and not use_sparse_sfa:
+        self.enable_sparse_sfa_fp4 = cache_dtype == "fp4" and use_sparse_sfa
+        if cache_dtype == "fp4" and not use_sparse_sfa:
             raise ValueError(
-                "--kv-cache-dtype mxfp4 stores the packed MXFP4 SFA main cache and requires an SFA/kpool-indexer model."
+                "--kv-cache-dtype fp4 stores the packed FP4 SFA main cache and requires an SFA/kpool-indexer model."
             )
         if self.enable_sparse_sfa_fp4 and (self.enable_sparse_sfa_c8 or self.enable_sparse_sfa_turboquant):
             raise ValueError("enable_sparse_sfa_fp4 is mutually exclusive with the C8 and TurboQuant SFA caches.")

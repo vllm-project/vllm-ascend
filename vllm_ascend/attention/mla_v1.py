@@ -294,9 +294,9 @@ class AscendMLAAttention(MLAAttention):
         elif use_sfa_hif8:
             dtype = torch.uint8
         elif use_sfa_fp4:
-            # Packed MXFP4 latent rows: nope[448] + rope[64] as E2M1 pairs
-            # (256 B) followed by one BF16 group scale per 16 values (64 B).
-            head_size = self.impl.fp4_row_bytes
+            # Packed MXFP4 latent rows: kv_lora_rank/2 FLOAT4_E2M1 bytes plus
+            # one BF16 group scale per 16 values. NoPE has no rope lanes.
+            head_size = self.impl.sfa_fp4_kv_row_bytes
             dtype = torch.uint8
             cache_dtype_str = self.impl.kv_cache_dtype
         elif cache_dtype_str == HIF8_C8_KV_CACHE_DTYPE:
