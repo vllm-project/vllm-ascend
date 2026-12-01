@@ -27,13 +27,13 @@ gather 是原始崩溃的线索，尚未被证明是根因，不再作为默认�
 
 - 服务使用 `tools/serve_vq2a8.py` 启动，客户端直接执行官方 `vllm bench serve`。gather A/B 和 PyTorch 替代实现保留为可选诊断工具。
 - 主流程使用普通 NPU Worker、原 block-table gather 和原 MoE `auto` 策略。AllGather 绕过不能作为已经完成修复的正式配置。
-- 每次运行一个测试点，通过 `CASE`、`C`、`N` 和 `REPEAT` 指定负载；客户端命令块完成清缓存、预热、正式请求及完成数和失败数检查。
+- 每次选择一个独立用例脚本，通过 `CONCURRENCY` 和 `NUM_PROMPTS` 指定并发与请求数。P0 直接运行官方客户端；P90 清缓存并预热公共前缀。正式结果的完成数和长度检查在主文档第 3 节单独执行。
 - 先固定 TP4+EP4、8192 token 预算、64 个活动序列、136192 上下文、block size 32、DSpark 关闭、同步调度和 FULL_DECODE_ONLY。
 - 本轮复现固定内存比例 0.8，并消除文档仍写 0.9 的歧义。0.8 是复现条件，不是内存问题的最终修复结论。
-- 每点直接保存官方 `result.json`、客户端日志和指标快照；执行前打印目录，已完成点的文件独立保留，不再依赖包装脚本汇总或客户端软链接。
+- 每点直接保存官方 `result.json` 和 `bench.log`；仅 P90 保存前后 metrics 快照。已完成点的文件独立保留，不依赖包装脚本汇总或客户端软链接。
 
-客户端结果目录为 `benchmark-results/batch-throughput/manual/tp4/${CASE}_c${C}_r${REPEAT}-${timestamp}`。
-记录打印出的实际路径，并保存对应服务的 `serve.log`、`service-runtime.json`；不要混用另一轮服务或客户端结果。
+客户端结果目录为 `benchmark-results/batch-throughput/<用例>-c<并发>-<时间戳>`，由各脚本中的 `RESULT_DIR` 指定。
+保存对应服务的 `serve-tp4.log`、`serve-tp4-runtime.json`，重启服务前另存；不要混用另一轮服务或客户端结果。
 
 完成标准：同一套服务与官方客户端可以明确选择“16K/1K、并发 2、8 个正式请求”，不要求遇到某个固定内部形状才算测试有效。
 
