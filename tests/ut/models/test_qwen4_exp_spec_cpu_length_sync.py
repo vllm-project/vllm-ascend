@@ -146,6 +146,8 @@ def test_failed_snapshot_drain_keeps_policy_disabled(runner):
     with pytest.raises(RuntimeError, match="D2H failed"):
         runner.model_state.initialize_spec_cpu_length_sync(runner)
     assert runner.model_state.can_skip_spec_cpu_length_sync() is False
+
+
 def _group_with_builder(builder_cls):
     from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend
 
