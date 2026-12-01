@@ -4,8 +4,11 @@ entries:
     text: >-
       Accelerated Qwen3.8-Next HyperConnection residual mixing on Atlas A3 by
       replacing graph-enabled BF16 weights in-place with a single FRACTAL_NZ
-      copy (zero extra HBM), dispatching through TorchDynamo-safe custom ops
-      with 16-row matmul alignment and 256-row chunking for prefill, and using
-      row-pair final combines on even-row batches.
+      copy (zero extra HBM), fusing residual combine, grouped Gemma RMSNorm, and
+      FRACTAL_NZ projections into the native HcGatedResidualNz custom operator
+      for batches of 36 or more rows (configurable via
+      VLLM_ASCEND_HC_SINGLE_OP_NZ and VLLM_ASCEND_HC_SINGLE_OP_MIN_ROWS),
+      retaining 16-row aligned FRACTAL_NZ decomposition for smaller speculative
+      draft batches, and using row-pair final combines on even-row batches.
     model: Qwen3.8-Next
     hardware: [A3]

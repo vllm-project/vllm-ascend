@@ -1794,6 +1794,41 @@ void npu_indexer_region_score_ids_out_meta(
     }
 }
 
+std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_hc_gated_residual_nz_meta(
+    const at::Tensor& x,
+    const at::Tensor& w_down_nz,
+    const at::Tensor& w_up_nz,
+    const at::Tensor& gamma,
+    const c10::optional<at::Tensor>& prev_out,
+    const c10::optional<at::Tensor>& prev_inject,
+    double eps,
+    int64_t channels,
+    int64_t lowrank,
+    bool use_combine)
+{
+    (void)w_down_nz;
+    (void)w_up_nz;
+    (void)gamma;
+    (void)prev_inject;
+    (void)eps;
+    (void)lowrank;
+    auto m = x.sym_size(0);
+    auto d = x.sym_size(1);
+    auto h = d / c10::SymInt(channels);
+    c10::SymDimVector mixed_shape = {m, h};
+    c10::SymDimVector inject_shape = {m, c10::SymInt(channels)};
+    c10::SymDimVector empty_shape = {c10::SymInt(0)};
+    c10::SymDimVector comb_shape = {m, d};
+    at::Tensor mixed = at::empty_symint(mixed_shape, x.options());
+    at::Tensor inject = use_combine
+        ? at::empty_symint(inject_shape, x.options())
+        : at::empty_symint(empty_shape, x.options());
+    at::Tensor combined_out = prev_out.has_value()
+        ? at::empty_symint(comb_shape, x.options())
+        : x;
+    return {combined_out, mixed, inject};
+}
+
 } // namespace meta
 } // namespace vllm_ascend
 
@@ -1920,6 +1955,7 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("hisparse_resolve_residency", &vllm_ascend::meta::hisparse_resolve_residency_meta);
     // indexer_region_score
     ops.impl("npu_indexer_region_score.ids_out", &vllm_ascend::meta::npu_indexer_region_score_ids_out_meta);
+    ops.impl("npu_hc_gated_residual_nz", &vllm_ascend::meta::npu_hc_gated_residual_nz_meta);
 }
 }
 #endif

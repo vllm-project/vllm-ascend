@@ -24,7 +24,7 @@ def make_hc(use_combine, hc_per_branch_norm=True):
     module.hidden_size = 2560
     module.use_combine = use_combine
     module._textgr_enabled = hc_per_branch_norm
-    for name in ("_textgr_gamma", "_textgr_down", "_textgr_up", "_textgr_gate"):
+    for name in ("_textgr_gamma", "_textgr_down", "_textgr_up", "_textgr_gate", "_textgr_nz_down", "_textgr_nz_up"):
         module.register_buffer(name, None, persistent=False)
     module.hc_norm = nn.Linear(10240, 1, bias=False, dtype=torch.bfloat16, device="npu")
     module.hc_norm.weight.data = torch.randn(10240, device="npu", dtype=torch.bfloat16) * 0.1
@@ -117,3 +117,51 @@ def test_reject_incompatible_inputs():
     cpu_block = torch.ones(1, 2560)
     expected = cpu_residual.reshape(1, 4, 2560) + cpu_block[:, None]
     torch.testing.assert_close(combine_final(cpu_residual, cpu_block, None, 4), expected.flatten(1))
+
+
+@pytest.mark.parametrize("tokens", [0, 1, 4, 40, 64, 80, 128, 160, 512, 1024])
+@pytest.mark.parametrize("use_combine", [False, True])
+@torch.inference_mode()
+def test_single_op_nz_matches_stock_and_captures_npu_graph(tokens, use_combine):
+    try:
+        import vllm_ascend.vllm_ascend_C  # noqa: F401
+    except Exception:
+        pytest.skip("vllm_ascend_C extension is unavailable")
+    c_ascend = getattr(torch.ops, "_C_ascend", None)
+    if c_ascend is None or not hasattr(c_ascend, "npu_hc_gated_residual_nz"):
+        pytest.skip("npu_hc_gated_residual_nz custom op is not built")
+    if not torch._C._dispatch_has_kernel_for_dispatch_key("_C_ascend::npu_hc_gated_residual_nz", "PrivateUse1"):
+        pytest.skip("npu_hc_gated_residual_nz custom op has no PrivateUse1 kernel")
+    torch.npu.config.allow_internal_format = True
+    torch.manual_seed(20261201 + tokens * 2 + int(use_combine))
+    stock_mod = make_hc(use_combine)
+    nz_mod = make_hc(use_combine)
+    nz_mod._SINGLE_OP_NZ_MIN_ROWS = 1
+    nz_mod._down_linear().weight.data.copy_(stock_mod._down_linear().weight.data)
+    nz_mod.input_mix_weight_up.weight.data.copy_(stock_mod.input_mix_weight_up.weight.data)
+    nz_mod.hc_norm.weight.data = stock_mod.hc_norm.weight.data.clone()
+    nz_mod.prepare_textgr_weights()
+    assert nz_mod.prepare_textgr_nz_weights(release_nd=True)
+
+    x = torch.randn(tokens, 10240, device="npu", dtype=torch.bfloat16) * 0.2
+    block = torch.randn(tokens, 2560, device="npu", dtype=torch.bfloat16) * 0.2
+    prev_inj = torch.rand(tokens, 4, device="npu", dtype=torch.bfloat16) * 2.0
+
+    _, nz_mixed, nz_inj = nz_mod.mix(x)
+    if tokens > 0:
+        _, ref_mixed, ref_inj = stock_mod.mix(x)
+        torch.testing.assert_close(nz_mixed, ref_mixed, atol=8e-3, rtol=8e-3)
+        if use_combine:
+            torch.testing.assert_close(nz_inj, ref_inj, atol=0, rtol=0)
+        else:
+            assert nz_inj is None
+
+    nz_comb, nz_cmixed, nz_cinj = nz_mod.combine_and_mix(x, block, prev_inj)
+    if tokens > 0:
+        ref_comb, ref_cmixed, ref_cinj = stock_mod.combine_and_mix(x, block, prev_inj)
+        torch.testing.assert_close(nz_comb, ref_comb, atol=0, rtol=0)
+        torch.testing.assert_close(nz_cmixed, ref_cmixed, atol=8e-3, rtol=8e-3)
+        if use_combine:
+            torch.testing.assert_close(nz_cinj, ref_cinj, atol=0, rtol=0)
+        else:
+            assert nz_cinj is None

@@ -393,3 +393,53 @@ def test_padded_nz_matmul_rows_eliminates_unaligned_tail_without_changing_output
     assert inj_pad.shape == (valid_rows, channels)
     torch.testing.assert_close(mixed_pad, mixed_ref, atol=0, rtol=0)
     torch.testing.assert_close(inj_pad, inj_ref, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("use_combine", [False, True])
+def test_single_op_nz_dispatch_routes_mix_and_combine_and_mix(use_combine):
+    scope = _load_hc_fused_symbols("AscendTextGatedResidual")
+    cls = scope["AscendTextGatedResidual"]
+    rows, dim, group_dim, channels = 40, 10240, 2560, 4
+    h = torch.ones((rows, dim), dtype=torch.bfloat16)
+    b = torch.ones((rows, group_dim), dtype=torch.bfloat16)
+    prev_inj = torch.ones((rows, channels), dtype=torch.bfloat16)
+    comb_expected = torch.full((rows, dim), 2.0, dtype=torch.bfloat16)
+    mixed_expected = torch.full((rows, group_dim), 0.5, dtype=torch.bfloat16)
+    inj_expected = (
+        torch.full((rows, channels), 1.0, dtype=torch.bfloat16)
+        if use_combine
+        else torch.empty((0,), dtype=torch.bfloat16)
+    )
+
+    op_mock = Mock(return_value=(comb_expected, mixed_expected, inj_expected))
+    fake_ops = SimpleNamespace(_C_ascend=SimpleNamespace(npu_hc_gated_residual_nz=op_mock))
+    module = SimpleNamespace(
+        _SINGLE_OP_NZ_ENABLED=True,
+        _can_mix_textgr_nz=Mock(return_value=True),
+        _textgr_nz_down="nz_down",
+        _textgr_nz_up="nz_up",
+        _textgr_gamma="gamma",
+        config=SimpleNamespace(rms_norm_eps=1e-6, hc_lowrank=320),
+        hc_count=channels,
+        use_combine=use_combine,
+        mix_textgr_decomposed=Mock(),
+    )
+    orig_ops = torch.ops
+    try:
+        torch.ops = fake_ops
+        cls._can_mix_single_op_nz = Mock(return_value=True)
+        res_h, res_m, res_i = cls._mix_impl(module, h)
+        assert res_h is h
+        assert res_m is mixed_expected
+        assert (res_i is inj_expected) if use_combine else (res_i is None)
+        op_mock.assert_called_once_with(h, "nz_down", "nz_up", "gamma", None, None, 1e-6, 4, 320, use_combine)
+
+        op_mock.reset_mock()
+        res_c, res_m2, res_i2 = cls._combine_and_mix_impl(module, h, b, prev_inj)
+        assert res_c is comb_expected
+        assert res_m2 is mixed_expected
+        assert (res_i2 is inj_expected) if use_combine else (res_i2 is None)
+        op_mock.assert_called_once_with(h, "nz_down", "nz_up", "gamma", b, prev_inj, 1e-6, 4, 320, use_combine)
+        module.mix_textgr_decomposed.assert_not_called()
+    finally:
+        torch.ops = orig_ops

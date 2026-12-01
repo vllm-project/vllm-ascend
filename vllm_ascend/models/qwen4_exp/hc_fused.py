@@ -12,6 +12,7 @@ to bound scratch memory.
 
 import gc
 import itertools
+import os
 import weakref
 from typing import Any
 
@@ -145,6 +146,9 @@ def _textgr_decomposed_mix(
 class AscendTextGatedResidual(GatedResidual):
     """Preserve upstream checkpoint loading and execute HC via NZ or stock ABI."""
 
+    _SINGLE_OP_NZ_ENABLED: bool = True
+    _SINGLE_OP_NZ_MIN_ROWS: int = 36
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._hc_module_id = _register_hc_module(self)
@@ -232,8 +236,14 @@ class AscendTextGatedResidual(GatedResidual):
         import torch_npu
 
         try:
-            nz_down = torch_npu.npu_format_cast(down.contiguous(), ACL_FORMAT_FRACTAL_NZ)
-            nz_up = torch_npu.npu_format_cast(up, ACL_FORMAT_FRACTAL_NZ)
+            down_src = down.contiguous()
+            if self.use_combine:
+                valid_cols = int(self.config.hc_lowrank) + int(self.hc_count)
+                if down_src.shape[0] > valid_cols:
+                    down_src = down_src.clone()
+                    down_src[valid_cols:].zero_()
+            nz_down = torch_npu.npu_format_cast(down_src, ACL_FORMAT_FRACTAL_NZ)
+            nz_up = torch_npu.npu_format_cast(up.contiguous(), ACL_FORMAT_FRACTAL_NZ)
         except RuntimeError as exc:
             logger.warning_once("TextGR NZ weight preparation failed, retaining the stock path: %s", exc)
             return False
@@ -438,13 +448,110 @@ class AscendTextGatedResidual(GatedResidual):
         injection = outputs[1].squeeze(0) if self.use_combine else None
         return hidden_states, mixed.squeeze(0), injection
 
+    def _can_mix_single_op_nz(
+        self,
+        hidden_states: torch.Tensor,
+        prev_block_output: torch.Tensor | None = None,
+        prev_injection: torch.Tensor | None = None,
+    ) -> bool:
+        if not getattr(self, "_SINGLE_OP_NZ_ENABLED", AscendTextGatedResidual._SINGLE_OP_NZ_ENABLED):
+            return False
+        min_rows = int(getattr(self, "_SINGLE_OP_NZ_MIN_ROWS", AscendTextGatedResidual._SINGLE_OP_NZ_MIN_ROWS))
+        if (
+            hidden_states.device.type != "npu"
+            or hidden_states.dtype != torch.bfloat16
+            or hidden_states.ndim != 2
+            or hidden_states.shape[0] < min_rows
+            or hidden_states.shape[1] != 10240
+            or not hidden_states.is_contiguous()
+            or int(self.hc_count) != 4
+            or int(self.config.hc_lowrank) != 320
+        ):
+            return False
+        if prev_block_output is not None:
+            rows = hidden_states.shape[0]
+            group_dim = hidden_states.shape[1] // 4
+            if (
+                prev_block_output.device != hidden_states.device
+                or prev_block_output.dtype != torch.bfloat16
+                or prev_block_output.ndim != 2
+                or prev_block_output.shape != (rows, group_dim)
+                or not prev_block_output.is_contiguous()
+            ):
+                return False
+            if prev_injection is not None and (
+                prev_injection.device != hidden_states.device
+                or prev_injection.dtype != torch.bfloat16
+                or prev_injection.ndim != 2
+                or prev_injection.shape != (rows, 4)
+                or not prev_injection.is_contiguous()
+            ):
+                return False
+        if getattr(self, "_hc_single_op_kernel_ready", None) is None:
+            ready = False
+            try:  # noqa: SIM105
+                import vllm_ascend.vllm_ascend_C  # noqa: F401
+            except Exception:
+                pass
+            c_ascend = getattr(torch.ops, "_C_ascend", None)
+            if c_ascend is not None and hasattr(c_ascend, "npu_hc_gated_residual_nz"):
+                ready = bool(
+                    torch._C._dispatch_has_kernel_for_dispatch_key("_C_ascend::npu_hc_gated_residual_nz", "PrivateUse1")
+                )
+            self._hc_single_op_kernel_ready = ready
+        return bool(self._hc_single_op_kernel_ready)
+
     def _mix_impl(self, hidden_states: torch.Tensor):
+        if (
+            getattr(self, "_textgr_down", "present") is None
+            and self._has_valid_nz_inputs(hidden_states)
+            and hidden_states.shape[0] == 0
+        ):
+            group_dim = hidden_states.shape[1] // self.hc_count
+            empty_inj = hidden_states.new_empty((0, self.hc_count)) if self.use_combine else None
+            return hidden_states, hidden_states.new_empty((0, group_dim)), empty_inj
         if self._can_mix_textgr_nz(hidden_states):
+            if AscendTextGatedResidual._can_mix_single_op_nz(self, hidden_states):
+                _, mixed, injection = torch.ops._C_ascend.npu_hc_gated_residual_nz(
+                    hidden_states,
+                    self._textgr_nz_down,
+                    self._textgr_nz_up,
+                    self._textgr_gamma,
+                    None,
+                    None,
+                    float(self.config.rms_norm_eps),
+                    int(self.hc_count),
+                    int(self.config.hc_lowrank),
+                    bool(self.use_combine),
+                )
+                return hidden_states, mixed, injection if self.use_combine else None
             return self.mix_textgr_decomposed(hidden_states, use_nz=True, fuse_down_activation=True)
         return self._mix_stock(hidden_states)
 
     def _combine_and_mix_impl(self, hidden_states, prev_block_output, prev_injection):
+        if (
+            getattr(self, "_textgr_down", "present") is None
+            and self._has_valid_nz_inputs(hidden_states)
+            and hidden_states.shape[0] == 0
+        ):
+            group_dim = hidden_states.shape[1] // self.hc_count
+            empty_inj = hidden_states.new_empty((0, self.hc_count)) if self.use_combine else None
+            return hidden_states.new_empty(hidden_states.shape), hidden_states.new_empty((0, group_dim)), empty_inj
         if self._can_mix_textgr_nz(hidden_states):
+            if AscendTextGatedResidual._can_mix_single_op_nz(self, hidden_states, prev_block_output, prev_injection):
+                combined, mixed, injection = torch.ops._C_ascend.npu_hc_gated_residual_nz(
+                    hidden_states,
+                    self._textgr_nz_down,
+                    self._textgr_nz_up,
+                    self._textgr_gamma,
+                    prev_block_output,
+                    prev_injection,
+                    float(self.config.rms_norm_eps),
+                    int(self.hc_count),
+                    int(self.config.hc_lowrank),
+                    bool(self.use_combine),
+                )
+                return combined, mixed, injection if self.use_combine else None
             rows = hidden_states.shape[0]
             if rows > _HC_DECOMPOSED_MAX_ROWS:
                 return self._combine_and_mix_nz_chunked(hidden_states, prev_block_output, prev_injection)
@@ -579,8 +686,12 @@ direct_register_custom_op(
 )
 
 
+AscendTextGatedResidual._SINGLE_OP_NZ_ENABLED = os.environ.get("VLLM_ASCEND_HC_SINGLE_OP_NZ", "1") != "0"
+AscendTextGatedResidual._SINGLE_OP_NZ_MIN_ROWS = int(os.environ.get("VLLM_ASCEND_HC_SINGLE_OP_MIN_ROWS", "36"))
+
+
 def _prewarm_hc_nz_kernels(modules: list[AscendTextGatedResidual]) -> None:
-    """Pre-compile both <80 / >=80 and unpadded / M%16-padded Triton kernels before stream capture."""
+    """Pre-warm single-op NZ and small-batch Triton kernels before stream capture."""
     seen_modes: set[bool] = set()
     with torch.no_grad():
         for module in modules:
@@ -591,7 +702,9 @@ def _prewarm_hc_nz_kernels(modules: list[AscendTextGatedResidual]) -> None:
             device = module._textgr_gamma.device
             dim = int(module.hyper_hidden_size)
             group_dim = dim // int(module.hc_count)
-            for warm_rows in (4, 40, 80, 88):
+            probe = torch.empty((160, dim), dtype=torch.bfloat16, device=device)
+            warm_buckets = (4, 20, 40, 80, 160) if module._can_mix_single_op_nz(probe) else (4, 40, 80, 88)
+            for warm_rows in warm_buckets:
                 h = torch.zeros((warm_rows, dim), dtype=torch.bfloat16, device=device)
                 b = torch.zeros((warm_rows, group_dim), dtype=torch.bfloat16, device=device)
                 inj = torch.zeros((warm_rows, module.hc_count), dtype=torch.bfloat16, device=device)
