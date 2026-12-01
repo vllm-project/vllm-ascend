@@ -12,7 +12,7 @@ from vllm.models.hy_v4_flash.moe import HYV4FlashMoE
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 
-from .attention import get_flash_attention_metadata
+from .attention_metadata import get_flash_attention_metadata
 from .attention_ops import is_decode_batch
 from .config import uses_prefill_ops
 

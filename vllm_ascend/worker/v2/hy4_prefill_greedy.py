@@ -160,7 +160,7 @@ class PrefillSampler:
 
     def _can_sample_hy4_prefill(self, logits, batch, logprobs_dims):
         if (
-            not getattr(batch, "hy4_pure_prefill", False)
+            getattr(batch, "hy4_prefill", None) is None
             or self.compute_nans
             or self.trace_replay_state is not None
             or self.return_sampling_mask

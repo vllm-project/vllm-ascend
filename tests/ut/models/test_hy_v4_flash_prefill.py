@@ -9,9 +9,28 @@ import pytest
 import torch
 
 from vllm_ascend.hisparse.c8 import pack_c8_components
-from vllm_ascend.models.hy_v4_flash import attention
+from vllm_ascend.models.hy_v4_flash import attention, attention_metadata
 from vllm_ascend.models.hy_v4_flash import c8_attention as c8_attention
 from vllm_ascend.models.hy_v4_flash import config as hy4_config
+
+
+@pytest.mark.parametrize("full_graph", [False, True])
+def test_fallback_cache_write_preserves_reserved_row_for_padding(full_graph):
+    cache = torch.tensor([[10.0, 11.0], [12.0, 13.0], [14.0, 15.0]])
+    layer = SimpleNamespace(
+        fuse_c8_write=False,
+        cache_width=2,
+        indexer=None,
+        _pack_kv=lambda kv, rope: torch.cat((kv, rope), dim=-1),
+    )
+    meta = SimpleNamespace(slot_mapping=torch.tensor([-1, 2, -1]))
+    values = torch.arange(3, dtype=cache.dtype).reshape(-1, 1)
+
+    attention.AscendHYV4FlashAttention._write_cache_rows(
+        layer, cache, meta, None, values, values + 1, None, 3, full_graph=full_graph
+    )
+
+    torch.testing.assert_close(cache, torch.tensor([[10.0, 11.0], [12.0, 13.0], [1.0, 2.0]]))
 
 
 @pytest.mark.parametrize("other_layer_first", [False, True])
@@ -22,8 +41,8 @@ def test_prefill_attention_uses_current_layer_metadata(monkeypatch, other_layer_
     if other_layer_first:
         entries.reverse()
     context = SimpleNamespace(attn_metadata=dict(entries))
-    monkeypatch.setattr(attention, "get_forward_context", lambda: context)
-    monkeypatch.setattr(attention, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(attention_metadata, "get_forward_context", lambda: context)
+    monkeypatch.setattr(attention_metadata, "is_forward_context_available", lambda: True)
     layer = attention.AscendHYV4FlashAttention.__new__(attention.AscendHYV4FlashAttention)
     torch.nn.Module.__init__(layer)
     layer.layer_name = layer_name
@@ -90,8 +109,6 @@ def test_prefill_history_reuse_preserves_candidates_and_outputs(
     model.scale = 576**-0.5
     model.learnable_sink_param = torch.randn(heads, generator=generator)
     model.indexer = None
-    model.use_pd_decode = False
-    model.bulk_c8_decode_reads = False
     if sparse:
         keys = torch.randn(20, 128, generator=generator)
         index_query = torch.randn(starts[-1], heads, 128, generator=generator)

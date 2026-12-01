@@ -279,14 +279,10 @@ class NPUModelRunner(GPUModelRunner):
         from vllm_ascend.models.hy_v4_flash.config import uses_eager_prefill_fusions
 
         self._use_hy4_prefill_fusions = uses_eager_prefill_fusions(vllm_config)
-        self._hy4_prefill_writes = None
         self._hy4_prefill_logit_offsets: torch.Tensor | None = None
         self._hy4_prefill_local_positions: torch.Tensor | None = None
         self._hy4_prefill_no_padding: torch.Tensor | None = None
         if self._use_hy4_prefill_fusions:
-            from .hy4_prefill_writes import PrefillWrites
-
-            self._hy4_prefill_writes = PrefillWrites(self.device)
             # These views are read-only. Keep the no-padding mask separate
             # from the input buffer that padded batches overwrite.
             self._hy4_prefill_logit_offsets = torch.arange(self.max_num_reqs + 1, device=self.device, dtype=torch.int32)
@@ -749,13 +745,7 @@ class NPUModelRunner(GPUModelRunner):
         dp_coordination_context = skip_dp_coordination() if skip_dp_metadata_sync else nullcontext()
         profile_kwargs = {"randomize_inputs": randomize_inputs}
         forward_failed = True
-        prefill_writes = self._hy4_prefill_writes
-        write_context = (
-            prefill_writes.for_step(self, scheduler_output)
-            if prefill_writes is not None and not dummy_run and not is_profile
-            else nullcontext()
-        )
-        with dp_coordination_context, write_context:
+        with dp_coordination_context:
             try:
                 output = super().execute_model(
                     scheduler_output,
@@ -1059,52 +1049,28 @@ class NPUModelRunner(GPUModelRunner):
         query_start_loc = query_start_loc[: num_reqs_padded + 1]
         self.eplb.set_batch_phase(batch_req_state.has_prefill)
 
-        prefill_progress = batch_req_state.num_computed_prefill_tokens_np
-        prefill_lens = batch_req_state.prefill_len_np
-        hy4_pure_prefill = (
-            self._use_hy4_prefill_fusions
-            and type(self.model_state).__name__ == "FlashModelState"
-            and self.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
-            and batch_desc.cg_mode == CUDAGraphMode.NONE
-            and num_reqs == num_reqs_padded
-            and num_tokens == num_tokens_after_padding
-            and not self.model_state.kvpp_is_dummy_run
-            and not draft_tokens
-            and self.model_state.num_new_sampled_tokens_per_step == 1
-            and np.all(prefill_progress < prefill_lens)
-            and np.all(prefill_progress + num_scheduled_tokens_np <= prefill_lens)
-        )
-        hy4_lookback = None
-        hy4_attention_inputs = None
-        hy4_rope_positions = None
-        hy4_vocab_indices = None
-        padding_mask_prepared = False
-        if hy4_pure_prefill:
-            from vllm_ascend.worker.v2.hy4_prefill_inputs import prepare_hy4_prefill_inputs
+        hy4_inputs = None
+        if self._use_hy4_prefill_fusions:
+            from .hy4_prefill_inputs import try_prepare_hy4_prefill_batch
 
-            lookback_depth = getattr(self.model_state.model, "token_lookback_depth", 0)
-            fuse_cache_mapping = (
-                self.pcp_manager is None
-                and self.dcp_size == 1
-                and self.block_tables.num_kv_cache_groups > 0
-                and self.block_tables.cp_size == 1
-                and hasattr(self.block_tables, "kernel_block_sizes_tensor")
-            )
-            rope = self.model_state.rope_state if fuse_cache_mapping else None
-            vocab = self.model_state.prefill_vocab_parameters() if fuse_cache_mapping else None
-            logits_indices, hy4_lookback, hy4_attention_inputs, hy4_vocab_indices = prepare_hy4_prefill_inputs(
+            hy4_inputs = try_prepare_hy4_prefill_batch(
                 self.input_buffers,
                 self.req_states,
+                self.model_state,
+                self.block_tables,
+                batch_req_state,
+                batch_desc,
                 idx_mapping,
                 query_start_loc,
-                lookback_depth=lookback_depth if self.pcp_manager is None else 0,
-                tables=self.block_tables if fuse_cache_mapping else None,
-                num_tokens=num_tokens,
-                rope=rope,
-                vocab=vocab or (),
+                cudagraph_mode=self.compilation_config.cudagraph_mode,
+                pcp_manager=self.pcp_manager,
+                dcp_size=self.dcp_size,
+                draft_tokens=draft_tokens,
+                has_padding=num_reqs != num_reqs_padded or num_tokens != num_tokens_after_padding,
             )
-            if rope is not None:
-                hy4_rope_positions = rope.get_positions(num_tokens)
+        padding_mask_prepared = False
+        if hy4_inputs is not None:
+            logits_indices = hy4_inputs.logits_indices
         else:
             # Graph dispatch may classify a PD prompt-tail step as decode, but
             # its input still comes from all_token_ids rather than sampled tokens.
@@ -1151,7 +1117,7 @@ class NPUModelRunner(GPUModelRunner):
         # Main computes DCP lengths in the inherited execute_model after PCP
         # partitioning (vLLM #55212).
 
-        if not hy4_pure_prefill:
+        if hy4_inputs is None:
             # Some input token ids are directly read from the last sampled tokens
             # and draft tokens. Also, get the logits indices to sample tokens from.
             logits_indices = combine_sampled_and_draft_tokens(
@@ -1236,11 +1202,7 @@ class NPUModelRunner(GPUModelRunner):
         # For mla/sfa, update cos/sin. Here is for execute_model.
         update_cos_sin(input_batch.positions)
 
-        input_batch.hy4_pure_prefill = hy4_pure_prefill
-        input_batch.hy4_lookback_token_ids = hy4_lookback
-        input_batch.hy4_attention_inputs = hy4_attention_inputs
-        input_batch.hy4_rope_positions = hy4_rope_positions
-        input_batch.hy4_vocab_indices = hy4_vocab_indices
+        input_batch.hy4_prefill = hy4_inputs
         return input_batch
 
     def prepare_inputs(
@@ -1252,14 +1214,12 @@ class NPUModelRunner(GPUModelRunner):
     ) -> AscendInputBatch:
         # vLLM #56456 added num_active_loras to prepare_inputs on main; it
         # only feeds FastPrefillHelper, which this Ascend path does not use.
-        if self._hy4_prefill_writes is not None:
-            self._hy4_prefill_writes.flush()
         return self._prepare_inputs_impl(scheduler_output, batch_req_state, batch_desc)
 
     def prepare_attn(self, input_batch: AscendInputBatch):
-        fused = getattr(input_batch, "hy4_attention_inputs", None)
-        if fused is not None:
-            return fused
+        prefill = input_batch.hy4_prefill
+        if prefill is not None and prefill.attention_inputs is not None:
+            return prefill.attention_inputs
         return super().prepare_attn(input_batch)
 
     def prepare_dummy_attn(

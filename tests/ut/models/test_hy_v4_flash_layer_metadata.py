@@ -8,7 +8,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from vllm_ascend.models.hy_v4_flash import attention, engram, ihc, model, moe
+from vllm_ascend.models.hy_v4_flash import attention, attention_metadata, engram, ihc, model, moe
 
 
 def metadata(prefill=False, starts=(0, 2)):
@@ -27,8 +27,8 @@ def layer_context(monkeypatch):
     own = metadata()
     other = metadata(prefill=True, starts=(0, 7))
     context = SimpleNamespace(attn_metadata={"other.attn": other, "layers.8.attn": own})
-    monkeypatch.setattr(attention, "get_forward_context", lambda: context)
-    monkeypatch.setattr(attention, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(attention_metadata, "get_forward_context", lambda: context)
+    monkeypatch.setattr(attention_metadata, "is_forward_context_available", lambda: True)
     return context, own, other
 
 
