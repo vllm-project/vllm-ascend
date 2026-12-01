@@ -153,7 +153,7 @@ templates:
   - --max-model-len
   - '1048576'
   - --max-num-batched-tokens
-  - '240'
+  - '160'
   - --trust-remote-code
   - --quantization
   - ascend
