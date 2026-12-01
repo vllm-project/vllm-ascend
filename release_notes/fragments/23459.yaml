@@ -2,10 +2,11 @@ pr: 23459
 entries:
   - category: bugfix
     text: >-
-      Fixed GLM-5.3-Flash speculative decoding losing most accepted draft tokens
-      when EPLB is enabled with redundant expert slots (`--enable-eplb` plus a
-      non-zero `--eplb-config.num_redundant_experts`, set explicitly or computed
+      Fixed corrupted outputs in GLM-5.3-Flash inference and low draft-token
+      acceptance in MTP speculative decoding when EPLB is enabled with
+      redundant expert slots (`--enable-eplb` plus a non-zero
+      `--eplb-config.num_redundant_experts`, set explicitly or computed
       automatically when the expert count is not divisible by the EP size).
       Redundant expert slots are now loaded from the checkpoint for both the
-      target model and the MTP draft model.
+      target and MTP draft models.
     model: glm-5.3-flash
