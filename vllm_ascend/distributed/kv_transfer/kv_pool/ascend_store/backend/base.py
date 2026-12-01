@@ -131,6 +131,14 @@ class Backend(ABC):
         """Register typed ranges; Host buffers require checked registration."""
         pass
 
+    def unregister_kv_caches(self) -> None:
+        """Release backend-owned KV registrations before the device memory is unmapped."""
+        return None
+
+    def restore_kv_caches(self) -> None:
+        """Restore backend-owned KV registrations after the device memory is remapped."""
+        return None
+
     @abstractmethod
     def exists(self, keys: list[str]) -> list[int]:
         pass
