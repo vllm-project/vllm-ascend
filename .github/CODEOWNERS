@@ -131,7 +131,7 @@
 /vllm_ascend/ops/triton/msa @CXY-Katrina
 /vllm_ascend/ops/triton/kda/recoverssm.py @drslark @chenxi-hh @Biuapha
 /vllm_ascend/ops/kda_recoverssm_records.py @ShyRa1n @Biuapha @drslark @chenxi-hh
-/vllm_ascend/ops/triton/docs/kda_recoverssm.md @drslark @chenxi-hh @ShyRa1n @Biuapha
+/vllm_ascend/ops/triton/docs/kda_recoverssm.md @drslark @chenxi-hh @Biuapha
 /vllm_ascend/ops/triton/docs/compact_conv_state.md @Biuapha @drslark @chenxi-hh
 /vllm_ascend/ops/triton/docs/gdn_recoverssm_commit.md @Biuapha @drslark @chenxi-hh
 /vllm_ascend/ops/triton/docs/gdn_recoverssm_verify.md @Biuapha @drslark @chenxi-hh
