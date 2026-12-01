@@ -198,10 +198,14 @@ def make_builder(pcp_rank, capacity=16, builder_cls=KimiKDAHostMetadataBuilder):
     builder = object.__new__(builder_cls)
     builder.pcp_size = 2
     builder.pcp_rank = pcp_rank
+    builder.head_parallel_size = 4
     builder._pcp_restore_idx = torch.zeros(capacity * 2, dtype=torch.long)
     builder._pcp_restore_mask = torch.zeros(capacity * 2, dtype=torch.bool)
     builder._pcp_local_idx = torch.zeros(capacity, dtype=torch.long)
     builder._pcp_local_mask = torch.zeros(capacity, dtype=torch.bool)
+    builder._pcp_scatter_idx = torch.zeros(capacity * 2, dtype=torch.long)
+    builder._pcp_scatter_mask = torch.zeros(capacity * 2, dtype=torch.bool)
+    builder._pcp_logical_idx = torch.arange(capacity * 2, dtype=torch.long)
     return builder
 
 
@@ -265,6 +269,21 @@ def test_pcp_metadata_refresh_preserves_captured_addresses():
     assert first.pcp_restore_mask.tolist() == [True, True, False, False]
     assert first.pcp_local_idx.tolist() == [1, 0]
     assert first.pcp_local_mask.tolist() == [True, False]
+
+
+def test_pcp_scatter_extent_pads_to_combined_group_without_valid_rows():
+    builder = make_builder(0)
+    context = SimpleNamespace(
+        local_num_tokens=3,
+        global_batch=SimpleNamespace(num_tokens=5),
+        hidden_restore_idx=torch.tensor([0, 1, 3, 4, 5]),
+        local_token_indices=torch.tensor([0, 1, 3]),
+    )
+
+    metadata = builder._attach_pcp(SimpleNamespace(), context)
+
+    assert metadata.pcp_scatter_idx.numel() == 8
+    assert metadata.pcp_scatter_mask.tolist() == [True, True, False, True, True, True, False, False]
 
 
 @pytest.mark.parametrize("for_capture", [False, True])
