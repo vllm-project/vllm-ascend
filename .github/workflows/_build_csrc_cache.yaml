@@ -152,7 +152,15 @@ jobs:
           fi
           git fetch "$BASE_REMOTE" "$BASE_REF"
           git cat-file -e "${BASE_SHA}^{commit}"
-          git rebase "$BASE_SHA"
+          # Keep the same snapshot as cache lookup. Replaying old commits drops
+          # conflict resolutions that are already present in a merge commit.
+          if git merge-base --is-ancestor "$BASE_SHA" HEAD; then
+            echo "HEAD already contains $BASE_SHA; skip rebase."
+          elif ! git rebase "$BASE_SHA"; then
+            echo "Rebase onto $BASE_SHA hit conflicts; merging the base snapshot instead."
+            git rebase --abort
+            git merge --no-edit "$BASE_SHA"
+          fi
 
       - name: Update submodules
         run: |
