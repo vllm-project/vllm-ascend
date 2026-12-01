@@ -25,7 +25,6 @@ def state(monkeypatch):
         scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=32),
         cache_config=SimpleNamespace(block_size=2),
         parallel_config=SimpleNamespace(data_parallel_size=1, tensor_parallel_size=1),
-        aux_output_config=SimpleNamespace(enable_return_routed_experts=False),
     )
     layers = AscendDecoderReplayLayers(2, lambda *states: states, [])
     state = replay_mod.DecoderReplayState(config, layers, torch.device("cpu"))
@@ -33,16 +32,6 @@ def state(monkeypatch):
     monkeypatch.setattr(state, "_gather", Mock())
     monkeypatch.setattr(state, "_build_metadata", Mock(return_value={}))
     return state
-
-
-@pytest.fixture
-def engram_model_state(state, monkeypatch):
-    monkeypatch.setattr(AscendModelState, "add_request", lambda *args: None)
-    model_state = EngramModelState.__new__(EngramModelState)
-    model_state.vllm_config = state.config
-    model_state.decoder_replay_state = state
-    model_state._replay_start_np = np.zeros_like(state.keeps_rows, dtype=np.int32)
-    return model_state
 
 
 def inputs(*, dummy=False):
@@ -648,24 +637,35 @@ def test_replay_context_preserves_moe_cursor_and_restores_mc2(state, monkeypatch
         ),
     ],
 )
-def test_request_reuse_refreshes_prompt_scoring_retention(state, engram_model_state, sampling_params, keeps_rows):
+def test_request_reuse_refreshes_prompt_scoring_retention(state, monkeypatch, sampling_params, keeps_rows):
+    monkeypatch.setattr(AscendModelState, "add_request", lambda *args: None)
+    model_state = EngramModelState.__new__(EngramModelState)
+    model_state.vllm_config = SimpleNamespace(aux_output_config=SimpleNamespace(enable_return_routed_experts=False))
+    model_state.decoder_replay_state = state
+    model_state._replay_start_np = np.zeros(4, dtype=np.int32)
     state.keeps_rows[1] = True
     request = SimpleNamespace(replay_start=7, sampling_params=sampling_params)
-    engram_model_state.add_request(1, request)
+    model_state.add_request(1, request)
     assert state.keeps_rows[1] == keeps_rows
-    assert engram_model_state._replay_start_np[1] == 7
+    assert model_state._replay_start_np[1] == 7
 
 
 @pytest.mark.parametrize(
     ("return_routed_experts", "expected_rows"),
     [pytest.param(False, 5, id="r3-off"), pytest.param(True, 13, id="r3-on")],
 )
-def test_routed_experts_keep_all_prefill_rows(state, engram_model_state, return_routed_experts, expected_rows):
-    state.config.aux_output_config.enable_return_routed_experts = return_routed_experts
+def test_routed_experts_keep_all_prefill_rows(state, monkeypatch, return_routed_experts, expected_rows):
+    monkeypatch.setattr(AscendModelState, "add_request", lambda *args: None)
+    model_state = EngramModelState.__new__(EngramModelState)
+    model_state.vllm_config = SimpleNamespace(
+        aux_output_config=SimpleNamespace(enable_return_routed_experts=return_routed_experts),
+    )
+    model_state.decoder_replay_state = state
+    model_state._replay_start_np = np.zeros_like(state.keeps_rows, dtype=np.int32)
     replay_inputs = inputs()
     sampling_params = SimpleNamespace(prompt_logprobs=None, prompt_logprob_token_ids=None)
     for req_index in replay_inputs.batch.idx_mapping_np:
-        engram_model_state.add_request(req_index, SimpleNamespace(sampling_params=sampling_params))
+        model_state.add_request(req_index, SimpleNamespace(sampling_params=sampling_params))
 
     state.prepare(replay_inputs, CUDAGraphMode.NONE)
 
