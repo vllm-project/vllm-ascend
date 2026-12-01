@@ -7,7 +7,6 @@ Core retains residency scheduling, DMA and the Host write completion fence.
 """
 
 import torch
-from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import HiSparseConnector
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.v1.kv_cache_interface import HiSparseHotSpec, HiSparseResidentSpec
 from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
@@ -23,7 +22,6 @@ def prepare_pcp_query_metadata(metadata, states, local_states, world_size):
     metadata.hisparse_num_write_tokens = count
     # Gathered slots already mark padding with -1; scatter needs no row counter.
     metadata.hisparse_num_valid_write_rows = None
-    metadata.hisparse_write_has_prefill = metadata.pcp_has_global_prefill
 
 
 def get_pcp_write_request_ids(global_batch, gather_indices, write_mask):
@@ -40,7 +38,7 @@ def prepare_pcp_query_states(cache, metadata):
     if states is not None:
         for member in cache.index_group_caches:
             member.runtime.request_state_indices = states
-            member.host_mirror_required = metadata.hisparse_write_has_prefill or member.runtime.eager_host_mirror
+            member.host_mirror_required = metadata.pcp_has_global_prefill or member.runtime.eager_host_mirror
 
 
 def hisparse_write_target(cache, metadata, num_input_rows, num_slot_rows):
@@ -68,14 +66,14 @@ def prepare_pcp_mirror_staging(worker):
 class PCPHiSparseConnector(ActiveKVConnector):
     """Use canonical requests for Core and gathered slots for Resident/Host DMA."""
 
-    def __init__(self, connector, manager, block_tables, host_group_id):
+    def __init__(self, connector, manager, block_tables, host_group_id, *, hisparse_worker):
         self.__dict__.update(connector.__dict__)
+        self._hisparse_worker = hisparse_worker
         self._pcp_manager = manager
         self._pcp_group_metadata = []
         self._pcp_write_request_ids = None
         self._global_block_tables = block_tables
-        worker = self.kv_connector.connector_worker
-        groups = worker.kv_cache_config.kv_cache_groups
+        groups = hisparse_worker.kv_cache_config.kv_cache_groups
         resident_groups = [i for i, group in enumerate(groups) if isinstance(group.kv_cache_spec, HiSparseResidentSpec)]
         hot_groups = [
             i
@@ -84,7 +82,7 @@ class PCPHiSparseConnector(ActiveKVConnector):
             for _ in group.layer_names
         ]
         self._pcp_bindings = []
-        for cache, hot_group in zip(worker.cache_handles, hot_groups, strict=True):
+        for cache, hot_group in zip(hisparse_worker.cache_handles, hot_groups, strict=True):
             self._pcp_bindings.append((cache, resident_groups[cache.runtime.resident_source_index], hot_group))
         self._pcp_host_group_id = host_group_id
         # Bind before graph capture, which bypasses connector.pre_forward.
@@ -110,7 +108,7 @@ class PCPHiSparseConnector(ActiveKVConnector):
 
     def prepare_draft_decode(self):
         """Later draft steps are replicated; use global rows without KV gather."""
-        states = self.kv_connector.connector_worker.request_state_indices
+        states = self._hisparse_worker.request_state_indices
         block_tables = self._global_block_tables
         for cache, group_id, hot_group_id in self._pcp_bindings:
             if cache.draft_layer:
@@ -138,7 +136,7 @@ class PCPHiSparseConnector(ActiveKVConnector):
         metadata_by_layer = attn_metadata or {}
         self._pcp_group_metadata = [
             (cache, metadata)
-            for name, cache in self.kv_connector.connector_worker._group_leaders
+            for name, cache in self._hisparse_worker._group_leaders
             if (metadata := metadata_by_layer.get(name)) is not None
         ]
         # Keep Core's lifecycle canonical and snapshot all gathered slots.
@@ -147,7 +145,11 @@ class PCPHiSparseConnector(ActiveKVConnector):
         return load_kwargs
 
     def _start_load_kv(self):
+        # Empty kwargs mark a no_forward step without a batch. Run Core's lifecycle and skip PCP query binding.
+        runs_forward = bool(self._pending_load_kwargs)
         super()._start_load_kv()
+        if not runs_forward:
+            return
         self.prepare_draft_prefill()
         # FULL replay also needs the resolver bound to local query states.
         for cache, metadata in self._pcp_group_metadata:
@@ -160,7 +162,7 @@ class PCPHiSparseConnector(ActiveKVConnector):
                 cache.req_id_per_token = (
                     metadata.req_id_per_token if self._pcp_write_request_ids is None else self._pcp_write_request_ids
                 )
-                cache.host_mirror_required = metadata.hisparse_write_has_prefill or cache.runtime.eager_host_mirror
+                cache.host_mirror_required = metadata.pcp_has_global_prefill or cache.runtime.eager_host_mirror
 
     def finish_forward(self):
         if not self._disabled:
@@ -173,12 +175,28 @@ def adapt_pcp_hisparse_connector(runner):
     if runner.pcp_manager is None:
         return connector
 
+    from vllm_ascend.hisparse.connector import HiSparseConnector
+
     # Taking over ActiveKVConnector state must not discard a subclass's lifecycle.
-    if type(connector) is not ActiveKVConnector or type(connector.kv_connector) is not HiSparseConnector:
-        raise ValueError("HiSparse PCP requires the direct HiSparseConnector")
-    prepare_pcp_mirror_staging(connector.kv_connector.connector_worker)
+    if type(connector) is not ActiveKVConnector:
+        raise ValueError(f"HiSparse PCP requires ActiveKVConnector, got {type(connector).__name__}.")
+    inner = connector.kv_connector
+    if type(inner) is HiSparseConnector:
+        source = inner
+    else:
+        from vllm_ascend.distributed.kv_transfer.ascend_multi_connector import AscendMultiConnector
+
+        if type(inner) is not AscendMultiConnector:
+            raise ValueError(f"Unsupported HiSparse PCP connector: {type(inner).__name__}.")
+        source = inner.get_hisparse_child()
+    worker = source.connector_worker
+    prepare_pcp_mirror_staging(worker)
+    # Core disables shared Host pools under PCP (vllm/v1/hisparse/runtime.py:300)
+    # and selects exactly one host-resident group (vllm/v1/hisparse/layout.py:317).
     (host_group_id,) = runner.kv_cache_config.host_group_ids
-    adapted = PCPHiSparseConnector(connector, runner.pcp_manager, runner.block_tables, host_group_id)
+    adapted = PCPHiSparseConnector(
+        connector, runner.pcp_manager, runner.block_tables, host_group_id, hisparse_worker=worker
+    )
     if runner.speculator is not None:
         runner.speculator.hisparse_pcp_connector = adapted
     return adapted

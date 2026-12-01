@@ -2,10 +2,12 @@ import json
 import math
 import os
 from collections import OrderedDict, defaultdict
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
+import numpy.typing as npt
 import torch
 import torch.distributed as dist
 from vllm.logger import logger
@@ -20,8 +22,31 @@ MAX_HCCL_REGISTER_REGIONS = 256
 REGISTER_MERGE_GAP_BYTES = 4096
 
 QOS_KEY = "comm_resource_config.qos"
-PD_QOS_DEFAULT = 1
-QOS_MAX = 4
+QOS_MAX = 7
+QOS_WARNING_THRESHOLD = 4
+
+ASCEND_STORE_CONNECTORS = ("AscendStoreConnector", "MooncakeConnectorStoreV1")
+
+
+def get_ascend_store_extra_config(kv_transfer_config: Any) -> dict[str, Any] | None:
+    """Return direct or nested AscendStore extra config, or None when absent."""
+    if kv_transfer_config is None:
+        return None
+    connector_name = getattr(kv_transfer_config, "kv_connector", None)
+    extra_config = getattr(kv_transfer_config, "kv_connector_extra_config", None)
+    if connector_name in ASCEND_STORE_CONNECTORS:
+        return extra_config or {}
+    if connector_name != "MultiConnector" or not isinstance(extra_config, dict):
+        return None
+    for child_config in extra_config.get("connectors") or ():
+        if isinstance(child_config, dict) and child_config.get("kv_connector") in ASCEND_STORE_CONNECTORS:
+            return child_config.get("kv_connector_extra_config") or {}
+    return None
+
+
+def uses_ascend_store(kv_transfer_config: Any) -> bool:
+    """Return whether the direct or MultiConnector configuration includes AscendStore."""
+    return get_ascend_store_extra_config(kv_transfer_config) is not None
 
 
 def truncate_block_hashes_fallback(request: "Request", hash_block_size: int, num_hash_lookahead_tokens: int) -> None:
@@ -31,10 +56,13 @@ def truncate_block_hashes_fallback(request: "Request", hash_block_size: int, num
     request._prompt_embeds_per_block_hashes.clear()
 
 
-def inject_qos(qos: int) -> None:
+def inject_qos(extra_config: dict[str, Any]) -> None:
     """Merge P/D QoS before engine initialization, preserving all other fields."""
+    if "qos_priority" not in extra_config:
+        return
+    qos = extra_config["qos_priority"]
     if type(qos) is not int or not 0 <= qos <= QOS_MAX:
-        raise ValueError("kv_connector_extra_config.qos_priority must be an integer in [0, 4]")
+        raise ValueError(f"kv_connector_extra_config.qos_priority must be an integer in [0, {QOS_MAX}]")
     raw = os.getenv("ASCEND_GLOBAL_RESOURCE_CONFIG", "")
     try:
         config = json.loads(raw) if raw else {}
@@ -45,15 +73,21 @@ def inject_qos(qos: int) -> None:
     if QOS_KEY in config:
         logger.warning(
             "Overriding comm_resource_config.qos=%s from ASCEND_GLOBAL_RESOURCE_CONFIG "
-            "with qos=%s from kv_connector_extra_config (or the P/D default).",
+            "with qos=%s from kv_connector_extra_config.",
             config[QOS_KEY],
             qos,
+        )
+    if qos > QOS_WARNING_THRESHOLD:
+        logger.warning(
+            "QoS %d in kv_connector_extra_config.qos_priority exceeds %d. "
+            "Verify that the transfer backend and switch are configured for this priority.",
+            qos,
+            QOS_WARNING_THRESHOLD,
         )
     config[QOS_KEY] = qos
     os.environ["ASCEND_GLOBAL_RESOURCE_CONFIG"] = json.dumps(config)
     logger.info(
-        "Injected comm_resource_config.qos=%d from kv_connector_extra_config "
-        "(or the P/D default) into ASCEND_GLOBAL_RESOURCE_CONFIG.",
+        "Injected comm_resource_config.qos=%d from kv_connector_extra_config into ASCEND_GLOBAL_RESOURCE_CONFIG.",
         qos,
     )
 
@@ -481,3 +515,55 @@ def validate_register_region_count(regions: RegisterRegions) -> None:
         "Please reduce KV cache allocation fragmentation or merge "
         "k/v/dsa/scale allocations further."
     )
+
+
+def as_uint64_transfer_array(values: Any) -> npt.NDArray[np.uint64]:
+    """Coerce an integer sequence or 1D array into contiguous native uint64."""
+    if isinstance(values, np.ndarray):
+        if values.ndim != 1:
+            raise ValueError("Transfer column must be 1D.")
+        if values.dtype == np.dtype(np.uint64) and values.flags.c_contiguous:
+            return values
+        if not np.issubdtype(values.dtype, np.integer):
+            raise ValueError("Transfer column must contain integer values.")
+        if np.issubdtype(values.dtype, np.signedinteger) and values.size and int(values.min()) < 0:
+            raise ValueError("Transfer column must not contain negative values.")
+        return np.ascontiguousarray(values, dtype=np.uint64)
+
+    if isinstance(values, (str, bytes, bytearray)) or not isinstance(values, Iterable):
+        raise ValueError("Transfer column must contain integer values.")
+    items = list(values)
+    for v in items:
+        if isinstance(v, bool) or not isinstance(v, (int, np.integer)) or int(v) < 0 or int(v) >= (1 << 64):
+            raise ValueError("Transfer column values must be integers in [0, 2**64).")
+    return np.array(items, dtype=np.uint64)
+
+
+def concat_uint64_chunks(chunks: Sequence[Any]) -> npt.NDArray[np.uint64]:
+    """Concatenate 1D uint64 descriptor chunks while avoiding extra copies when possible."""
+    if not chunks:
+        return np.empty(0, dtype=np.uint64)
+    if len(chunks) == 1:
+        return as_uint64_transfer_array(chunks[0])
+    normalized = [as_uint64_transfer_array(chunk) for chunk in chunks]
+    return np.ascontiguousarray(np.concatenate(normalized), dtype=np.uint64)
+
+
+def validate_uint64_transfer_columns(
+    src_addrs: npt.NDArray[np.uint64],
+    dst_addrs: npt.NDArray[np.uint64],
+    lengths: npt.NDArray[np.uint64],
+) -> int:
+    """Verify transfer columns are contiguous 1D native uint64 arrays of equal length."""
+    for col in (src_addrs, dst_addrs, lengths):
+        if (
+            not isinstance(col, np.ndarray)
+            or col.ndim != 1
+            or col.dtype != np.dtype(np.uint64)
+            or not col.flags.c_contiguous
+        ):
+            raise ValueError("Transfer columns must be contiguous 1D native uint64.")
+    num_ranges = len(src_addrs)
+    if len(dst_addrs) != num_ranges or len(lengths) != num_ranges:
+        raise ValueError("Transfer columns must have equal lengths.")
+    return num_ranges
