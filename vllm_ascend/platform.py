@@ -665,7 +665,32 @@ class NPUPlatform(Platform):
         return 24  # safe default (24 Cube Cores)
 
     @classmethod
+    def _resolve_mxfp_primary_backend(cls, vllm_config: VllmConfig, backend_cls):
+        from vllm_ascend.utils import is_c8_mxfp_kv_quant
+
+        if not is_c8_mxfp_kv_quant(vllm_config):
+            return backend_cls
+        from vllm_ascend.attention.attention_c8_mxfp import AscendC8MXFPAttentionBackend
+
+        if backend_cls is AscendC8MXFPAttentionBackend:
+            return backend_cls
+        # When layer 0 is in --kv-cache-dtype-skip-layers, core passes the
+        # skipped BF16 layer's backend as backend_classes[0]. Use the MXFP
+        # backend for the primary sizing probe whenever any layer uses it,
+        # while keeping the original backend (and its error guard) if no layer
+        # was converted to MXFP.
+        if AscendC8MXFPAttentionBackend in cls._find_non_ssm_backends(vllm_config):
+            return AscendC8MXFPAttentionBackend
+        return backend_cls
+
+    @classmethod
+    def _align_heterogeneous_kv_block_size(cls, vllm_config: VllmConfig, backend_cls) -> None:
+        backend_cls = cls._resolve_mxfp_primary_backend(vllm_config, backend_cls)
+        super()._align_heterogeneous_kv_block_size(vllm_config, backend_cls)
+
+    @classmethod
     def _align_hybrid_block_size(cls, vllm_config: VllmConfig, backend_cls) -> None:
+        backend_cls = cls._resolve_mxfp_primary_backend(vllm_config, backend_cls)
         if (
             vllm_config.model_config.use_mla
             and vllm_config.cache_config.cache_dtype in ("int8", "fp8")

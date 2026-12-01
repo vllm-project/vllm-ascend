@@ -208,17 +208,36 @@ def test_modelslim_skips_mxfp_quant_for_kv_cache_dtype_skip_layers(monkeypatch):
     assert mxfp_layer.impl.__class__.__name__ == "AscendC8MXFPAttentionBackendImpl"
 
 
-def test_platform_heterogeneous_alignment_preserves_bf16_skip_page_size(monkeypatch):
+@pytest.mark.parametrize("skip_layer", ["0", "1"])
+def test_platform_heterogeneous_alignment_preserves_bf16_skip_page_size(skip_layer):
     from types import SimpleNamespace
 
     from vllm.config import CacheConfig
+    from vllm.model_executor.layers.attention import Attention
 
     import vllm_ascend.core.kv_cache_dtype_handlers  # noqa: F401
+    from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
     from vllm_ascend.platform import NPUPlatform
 
-    cache_config = CacheConfig(block_size=512, cache_dtype="mxfp8", kv_cache_dtype_skip_layers=["3"])
+    def _make_discovered_layer(backend_cls):
+        layer = Attention.__new__(Attention)
+        torch.nn.Module.__init__(layer)
+        layer.attn_backend = backend_cls
+        return layer
+
+    # Exercise real _find_non_ssm_backends discovery in both layer orders:
+    # skipping layer 0 places AscendAttentionBackend first in backend_classes.
+    static_forward_context = {
+        f"model.layers.{idx}.self_attn.attn": _make_discovered_layer(
+            AscendAttentionBackend if str(idx) == skip_layer else AscendC8MXFPAttentionBackend
+        )
+        for idx in range(2)
+    }
+
+    cache_config = CacheConfig(block_size=512, cache_dtype="mxfp8", kv_cache_dtype_skip_layers=[skip_layer])
     vllm_config = SimpleNamespace(
         cache_config=cache_config,
+        compilation_config=SimpleNamespace(static_forward_context=static_forward_context),
         model_config=SimpleNamespace(
             dtype=torch.bfloat16,
             use_mla=False,
@@ -234,9 +253,6 @@ def test_platform_heterogeneous_alignment_preserves_bf16_skip_page_size(monkeypa
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
         kv_transfer_config=None,
     )
-    monkeypatch.setattr(
-        NPUPlatform, "_find_non_ssm_backends", classmethod(lambda cls, _cfg: [AscendC8MXFPAttentionBackend])
-    )
 
     NPUPlatform.update_block_size_for_backend(vllm_config)
 
@@ -245,6 +261,142 @@ def test_platform_heterogeneous_alignment_preserves_bf16_skip_page_size(monkeypa
     # is 1024 * 1056 = 1081344 B.
     assert cache_config.block_size == 1024
     assert cache_config.skip_page_size_padded == mxfp_packet_size_bytes(2, 1024, 256, 256)
+
+
+def test_platform_heterogeneous_alignment_still_rejects_unconverted_mxfp_layers():
+    from types import SimpleNamespace
+
+    from vllm.config import CacheConfig
+    from vllm.model_executor.layers.attention import Attention
+
+    import vllm_ascend.core.kv_cache_dtype_handlers  # noqa: F401
+    from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
+    from vllm_ascend.platform import NPUPlatform
+
+    def _make_plain_layer():
+        layer = Attention.__new__(Attention)
+        torch.nn.Module.__init__(layer)
+        layer.attn_backend = AscendAttentionBackend
+        return layer
+
+    cache_config = CacheConfig(block_size=512, cache_dtype="mxfp8", kv_cache_dtype_skip_layers=["0"])
+    vllm_config = SimpleNamespace(
+        cache_config=cache_config,
+        compilation_config=SimpleNamespace(
+            static_forward_context={
+                "model.layers.0.self_attn.attn": _make_plain_layer(),
+                "model.layers.1.self_attn.attn": _make_plain_layer(),
+            }
+        ),
+        model_config=SimpleNamespace(
+            dtype=torch.bfloat16,
+            use_mla=False,
+            is_hybrid=False,
+            architecture="Qwen3ForCausalLM",
+            hf_config=SimpleNamespace(model_type="qwen3"),
+            hf_text_config=SimpleNamespace(model_type="qwen3"),
+            max_model_len=32768,
+            get_num_kv_heads=lambda _pc: 2,
+            get_head_size=lambda: 256,
+        ),
+        parallel_config=SimpleNamespace(tensor_parallel_size=1),
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+        kv_transfer_config=None,
+    )
+
+    with pytest.raises(ValueError, match="requires AscendC8MXFPAttentionBackend"):
+        NPUPlatform.update_block_size_for_backend(vllm_config)
+
+
+def test_modelslim_cache_scale_loader_discards_skipped_layer_and_loads_mxfp_layer(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm.model_executor.layers.attention import Attention
+    from vllm.model_executor.models.utils import AutoWeightsLoader
+
+    from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionBackendImpl
+    from vllm_ascend.quantization.configs import modelslim_config as modelslim_config_mod
+    from vllm_ascend.quantization.configs.modelslim_config import AscendModelSlimConfig
+    from vllm_ascend.quantization.methods.kv_cache import mxfp_c8 as mxfp_c8_mod
+
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen3")),
+        cache_config=SimpleNamespace(cache_dtype="mxfp8", kv_cache_dtype_skip_layers=["0"]),
+    )
+    monkeypatch.setattr(modelslim_config_mod, "get_current_vllm_config", lambda: vllm_config)
+    monkeypatch.setattr(modelslim_config_mod, "get_current_vllm_config_or_none", lambda: vllm_config)
+    monkeypatch.setattr(mxfp_c8_mod, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(mxfp_c8_mod, "get_tensor_model_parallel_world_size", lambda: 1)
+
+    config = AscendModelSlimConfig({"kv_cache_type": modelslim_config_mod._MXFP_C8_KV_CACHE_TYPE})
+    config.is_fa_quant_layer = lambda _p: False
+    config.is_indexer_quant_layer = lambda _p: False
+    config.is_c8_quant_layer = lambda _p: False
+    config.is_hif8_quant_layer = lambda _p: False
+
+    def _make_attention(kv_cache_dtype: str, torch_dtype: torch.dtype) -> Attention:
+        layer = Attention.__new__(Attention)
+        torch.nn.Module.__init__(layer)
+        layer.kv_cache_dtype = kv_cache_dtype
+        layer.kv_cache_torch_dtype = torch_dtype
+        layer.attn_backend = AscendAttentionBackend
+        layer.impl = AscendAttentionBackendImpl.__new__(AscendAttentionBackendImpl)
+        layer.num_kv_heads = 2
+        layer.head_size = 4
+        layer.head_size_v = 4
+        return layer
+
+    class _SelfAttn(torch.nn.Module):
+        def __init__(self, attn: Attention):
+            super().__init__()
+            self.attn = attn
+
+    class _DecoderLayer(torch.nn.Module):
+        def __init__(self, attn: Attention):
+            super().__init__()
+            self.self_attn = _SelfAttn(attn)
+
+    class _InnerModel(torch.nn.Module):
+        def __init__(self, layers: list[_DecoderLayer]):
+            super().__init__()
+            self.layers = torch.nn.ModuleList(layers)
+
+    class _TwoLayerModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            layer0_attn = _make_attention("auto", torch.bfloat16)
+            layer1_attn = _make_attention("mxfp8", torch.float8_e4m3fn)
+            assert config.get_quant_method(layer0_attn, prefix="model.layers.0.self_attn.attn") is None
+            method1 = config.get_quant_method(layer1_attn, prefix="model.layers.1.self_attn.attn")
+            assert method1 is not None
+            method1.create_weights(layer1_attn)
+            self.model = _InnerModel([_DecoderLayer(layer0_attn), _DecoderLayer(layer1_attn)])
+
+        def load_weights(self, weights):
+            params_dict = dict(self.named_parameters())
+            loaded = set()
+            for name, loaded_weight in weights:
+                if name not in params_dict:
+                    raise ValueError(f"Unexpected parameter {name}")
+                param = params_dict[name]
+                param.weight_loader(param, loaded_weight)
+                loaded.add(name)
+            return loaded
+
+    model = _TwoLayerModel()
+    skipped_scale = torch.full((8, 1), 120, dtype=torch.uint8)
+    mxfp_scale = torch.arange(121, 129, dtype=torch.uint8).unsqueeze(-1)
+    weights = [
+        ("model.layers.0.self_attn.fa_v.scale", skipped_scale),
+        ("model.layers.1.self_attn.fa_v.scale", mxfp_scale),
+    ]
+
+    loader = AutoWeightsLoader(model)
+    loaded = loader.load_weights(weights, mapper=config.get_cache_scale_mapper())
+
+    assert "model.layers.1.self_attn.attn.v_cache_scale" in loaded
+    assert not hasattr(model.model.layers[0].self_attn.attn, "v_cache_scale")
+    assert torch.equal(model.model.layers[1].self_attn.attn.v_cache_scale, mxfp_scale.squeeze(-1))
 
 
 @pytest.mark.parametrize("mamba_bytes", [262144, 532480])
