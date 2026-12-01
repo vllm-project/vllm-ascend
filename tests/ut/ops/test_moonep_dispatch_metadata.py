@@ -103,7 +103,13 @@ def test_moonep_dispatch_metadata(monkeypatch, use_mxfp8, capabilities, weight_o
 @pytest.mark.parametrize(
     ("local_counts", "has_dp_metadata", "shared_max", "expected"),
     [
-        ([64, 1] * 4, True, 64, 128),
+        ([0] * 8, True, 0, 16),
+        ([16, 1] * 4, True, 16, 16),
+        ([1, 17] * 4, True, 17, 32),
+        ([32, 1] * 4, True, 32, 32),
+        ([1, 33] * 4, True, 33, 64),
+        ([64, 1] * 4, True, 64, 64),
+        ([1, 65] * 4, True, 65, 128),
         ([128, 1] * 4, True, 128, 128),
         ([1, 129] * 4, True, 129, 256),
         ([4096, 1] * 4, True, 4096, 4608),
@@ -118,13 +124,11 @@ def test_moonep_selects_same_capacity_across_ranks(
     monkeypatch.setattr(ascend_forward_context, "_USE_V2_EXTRA_KWARGS", runner_v2)
     monkeypatch.setattr(moonep_comm, "get_dp_group", lambda: SimpleNamespace(world_size=len(local_counts)))
     key = (256, 6, 4096)
-    if expected not in tiers:
-        expected = 16384
+    expected = next(tier for tier in tiers if tier >= expected)
     pool = {tier: object() for tier in tiers}
     runtime = SimpleNamespace(_ensure_initialized=lambda: None, _buffers={key: pool}, _pads={key: {}})
     monkeypatch.setattr(moonep_comm, "_MOONEP_RUNTIME", runtime)
     monkeypatch.setattr(moonep_comm, "_GEO_CACHE", {})
-    monkeypatch.setattr(moonep_comm, "MOONEP_MIN_DISPATCH_TOKENS", 128)
     for tokens in local_counts:
         ctx = SimpleNamespace(dp_metadata=object() if has_dp_metadata else None, additional_kwargs={})
         # Without DP metadata the producer can only supply the local count.

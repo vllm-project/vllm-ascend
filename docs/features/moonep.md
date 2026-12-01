@@ -108,7 +108,8 @@ Enable the integration with:
 MoonEP allocates one set of symmetric communication buffers for the largest
 capacity in each expert geometry. Smaller capacities use prefix views of these
 buffers and retain their own planning grid, route indices and cached outputs.
-Ranks select the same logical capacity for each step. This requires an
+Ranks select the smallest configured capacity that fits the shared step token
+count. When that count is unavailable, all ranks use the largest capacity. This requires an
 `ascend-moonep` SDK with `Buffer.create_capacity_pool` support.
 
 The engine switch defaults to false. MoonEP also reads these environment
@@ -125,7 +126,6 @@ parameters:
 | MOONEP_POOL_TOKEN_CAPACITY_TIERS | unset; automatic capacity ladder |
 | MOONEP_POOL_MAX_TIER_COUNT | 32 |
 | MOONEP_POOL_MEMORY_BUDGET_MB | 2048 MiB per-shape estimate, not a global VRAM limit |
-| MOONEP_MIN_DISPATCH_TOKENS | 128; token-count floor for capacity selection |
 
 SDK-owned planning/deduplication and barrier settings remain documented in
 the companion SDK. Collective settings must agree across EP ranks.

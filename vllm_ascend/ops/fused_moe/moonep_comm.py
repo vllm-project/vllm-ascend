@@ -32,7 +32,6 @@ unsupported. The SDK is loaded lazily when the backend is used.
 from __future__ import annotations
 
 import ipaddress
-import os
 import threading
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -94,19 +93,6 @@ def iter_prefetch_layers(model) -> Iterator[torch.nn.Module]:
 # Each Buffer fixes its receive capacity at S*K rows. Real token bounds and
 # group_list exclude unused rows from expert load and GEMM work; smaller
 # rungs still reduce capacity-sized copies and tail-processing overhead.
-# MOONEP_MIN_DISPATCH_TOKENS is the per-step selection floor (default 128),
-# not the first allocated rung.
-def _min_dispatch_tokens() -> int:
-    value = int(os.environ.get("MOONEP_MIN_DISPATCH_TOKENS", "128"))
-    if value < 1:
-        # The capacity selection floor must be positive.
-        raise ValueError(f"MOONEP_MIN_DISPATCH_TOKENS must be >= 1, got {value}")
-    return value
-
-
-MOONEP_MIN_DISPATCH_TOKENS = _min_dispatch_tokens()
-
-
 def _moonep_pool_capacities(s_max: int, cost_per_token: int = 32_768) -> list[int]:
     """Capacity ladder for the buffer pool (MOONEP_POOL_TOKEN_CAPACITY_TIERS overrides).
 
@@ -538,7 +524,6 @@ def ensure_runtime_initialized() -> None:
             for k in (
                 "MOONEP_PLANNING_SOURCE_DEDUPLICATION_ENABLED",
                 "MOONEP_PLANNING_LOAD_STATS_BARRIER_MODE",
-                "MOONEP_MIN_DISPATCH_TOKENS",
             )
         ),
     )
@@ -601,10 +586,7 @@ def _select_buffer_for_step(E: int, K: int, H: int, tokens: int):
     if step_tokens is None or step_tokens > s_max:
         capacity = s_max
     else:
-        # smallest rung that still fits the step: with the dense ladder this is
-        # the "S as close to T as the pool allows" choice
-        need = max(int(step_tokens), MOONEP_MIN_DISPATCH_TOKENS)
-        capacity = next((c for c in geo["caps"] if c >= need), s_max)
+        capacity = next(c for c in geo["caps"] if c >= step_tokens)
     if capacity < tokens:
         raise RuntimeError(f"MoonEP: step has {tokens} tokens but the selected capacity is {capacity} (s_max={s_max}).")
     return pool[capacity], capacity, _MOONEP_RUNTIME._pads[pool_key]
