@@ -1055,6 +1055,19 @@ class RequestTracker:
                 )
 
 
+@dataclass(frozen=True)
+class LayerwiseLoadBounds:
+    """Block-index bounds derived from a step's scheduler metadata."""
+
+    block_size: int
+    hash_block_size: int
+    cached_tokens: int
+    local_start_block: int
+    full_blocks: int
+    hashed_full_blocks: int
+    partial_block_index: int | None
+
+
 @dataclass(init=False)
 class ReqMeta:
     # Request id
@@ -1076,6 +1089,7 @@ class ReqMeta:
     can_save: bool | None = None
     # load_spec
     load_spec: LoadSpec | None = None
+    layerwise_load_bounds: dict[int, LayerwiseLoadBounds] | None = None
 
     is_last_chunk: bool | None = None
 
@@ -1189,6 +1203,21 @@ class ReqMeta:
         self.load_key_block_offset = load_key_block_offset
         self.load_last_block_key = load_last_block_key
         self.load_keys = [] if load_keys is None else list(load_keys)
+
+    def get_layerwise_load_bounds(
+        self, group_id: int, block_size: int, hash_block_size: int, cached_tokens: int
+    ) -> LayerwiseLoadBounds | None:
+        if self.layerwise_load_bounds is None:
+            return None
+        bounds = self.layerwise_load_bounds.get(group_id)
+        if (
+            bounds is None
+            or bounds.block_size != block_size
+            or bounds.hash_block_size != hash_block_size
+            or bounds.cached_tokens != cached_tokens
+        ):
+            return None
+        return bounds
 
     @property
     def block_ids(self) -> list[int]:

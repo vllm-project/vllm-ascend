@@ -3123,7 +3123,7 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         worker.use_block_key_layerwise = False
         worker.block_key_hybrid = False
 
-        def prepare(requests):
+        def prepare(requests, *, store_masks):
             for layer_id in range(worker.num_layers):
                 worker.layer_save_tasks[layer_id] = [SimpleNamespace(block_ranges=[], layer_id=layer_id)]
                 if has_load:
@@ -3330,6 +3330,41 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         self.assertEqual((independent_range.start_block, independent_range.end_block), (1, 2))
         self.assertEqual((reused_range.start_block, reused_range.end_block), (0, 2))
 
+    def test_gva_step_reuses_ranges_without_mixing_resident_and_reused_layers(self):
+        worker = self._make_gva_worker()
+        worker.num_layers = 4
+        worker.group_num_layers = {0: 4}
+        worker._reused_layers_by_group = {0: {2, 3}}
+        worker._groups_for_layerwise_transfer = lambda layer_id: [(0, layer_id)]
+        worker._data_plane.prepare_sessions = MagicMock(return_value={})
+        worker._compute_reachable_store_masks = MagicMock(return_value=None)
+        worker._build_shared_save_data = MagicMock()
+        worker._build_shared_load_data = MagicMock()
+        worker._check_hybrid_load_errors = MagicMock()
+        request = ReqMeta(
+            req_id="r1",
+            token_len_chunk=32,
+            block_ids=[[7, 8]],
+            block_hashes=["h0", "h1"],
+            can_save=True,
+            load_spec=LoadSpec(16, 32, True),
+        )
+        with (
+            patch.object(worker, "_build_layerwise_save_ranges", wraps=worker._build_layerwise_save_ranges) as save,
+            patch.object(worker, "_build_layerwise_load_ranges", wraps=worker._build_layerwise_load_ranges) as load,
+        ):
+            worker.process_layer_data([request])
+        save.assert_called_once_with([request], 0)
+        self.assertEqual([call.args[2] for call in load.call_args_list], [False, True])
+        tasks = [layer_tasks[0] for layer_tasks in worker.layer_load_tasks]
+        self.assertEqual(
+            [(t.block_ranges[0].start_block, t.block_ranges[0].end_block) for t in tasks],
+            [(1, 2), (1, 2), (0, 2), (0, 2)],
+        )
+        self.assertEqual([t.layer_idx_in_group for t in tasks], [0, 1, 2, 3])
+        self.assertEqual([t.final_group_layer for t in tasks], [False, False, False, True])
+        self.assertIsNot(tasks[0].block_ranges, tasks[1].block_ranges)
+
     def test_shared_load_data_preserves_layer_specific_blocks(self):
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (
             KVCacheStoreLayerRecvingThread,
@@ -3415,6 +3450,38 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
                     np.testing.assert_array_equal(
                         first.shared_block_data.block_gvas_arr, [100] if case == "partial" else [100, 200]
                     )
+
+    def test_shared_gva_load_binds_distinct_layer_lists_once_per_reuse_policy(self):
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (
+            KVCacheStoreLayerRecvingThread,
+        )
+
+        worker = self._make_worker()
+        worker.layerwise_offload = True
+        worker.num_layers = 4
+        worker.num_kv_cache_groups = 1
+        worker._reused_layers_by_group = {0: {2, 3}}
+        request = ReqMeta(req_id="r1", token_len_chunk=32)
+        tasks = [LayerTransferTask(layer, [LayerBlockRange(request, 1 if layer < 2 else 0, 2)]) for layer in range(4)]
+        worker.layer_load_tasks = [[task] for task in tasks]
+        receiver = object.__new__(KVCacheStoreLayerRecvingThread)
+
+        def build_shared(task):
+            blocks = np.arange(task.block_ranges[0].start_block, 2)
+            return SharedBlockData(blocks, blocks + 100, ["r1"], [True])
+
+        receiver.build_shared_data = MagicMock(side_effect=build_shared)
+        worker.kv_recv_thread = receiver
+
+        worker._build_shared_load_data(reuse_gva_ranges=True)
+
+        self.assertEqual(receiver.build_shared_data.call_count, 2)
+        self.assertIsNot(tasks[0].block_ranges, tasks[1].block_ranges)
+        self.assertIs(tasks[0].shared_block_data, tasks[1].shared_block_data)
+        self.assertIs(tasks[2].shared_block_data, tasks[3].shared_block_data)
+        self.assertIsNot(tasks[0].shared_block_data, tasks[2].shared_block_data)
+        np.testing.assert_array_equal(tasks[0].shared_block_data.block_gvas_arr, [101])
+        np.testing.assert_array_equal(tasks[2].shared_block_data.block_gvas_arr, [100, 101])
 
     def test_shared_load_data_without_reuse_keeps_single_build_per_group(self):
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (
@@ -4978,6 +5045,25 @@ class TestKVPoolWorkerReachableMasks(unittest.TestCase):
             request.load_masks = load_masks
         return request
 
+    def test_store_mask_preparation_preserves_publication_barrier_on_error(self):
+        worker = self._make_worker()
+        worker.tp_size = 2
+        worker.pcp_size = 1
+        request = self._make_request()
+        metadata = AscendConnectorMetadata(set(), set())
+        metadata.requests.append(request)
+        worker._compute_reachable_store_masks = MagicMock(side_effect=ValueError("invalid store mask"))
+        worker.process_layer_data = MagicMock()
+
+        with patch(
+            "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker.get_tp_group"
+        ) as get_tp_group:
+            with self.assertRaisesRegex(ValueError, "invalid store mask"):
+                worker.prepare_layerwise_step(metadata)
+            get_tp_group.return_value.barrier.assert_called_once_with()
+
+        worker.process_layer_data.assert_not_called()
+
     def test_compute_reachable_store_masks_fallbacks(self):
         worker = self._make_worker()
         request = self._make_request()
@@ -5018,6 +5104,8 @@ class TestKVPoolWorkerReachableMasks(unittest.TestCase):
                     save_end_token=end,
                     num_prompt_tokens=prompt,
                 )
+                np.testing.assert_array_equal(worker._compute_reachable_store_masks(request)[0], expected)
+                request.block_ids_by_group_np = None
                 self.assertEqual(worker._compute_reachable_store_masks(request), (expected,))
 
     def test_alloc_gvas_for_save_respects_store_mask(self):

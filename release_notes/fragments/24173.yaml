@@ -1,0 +1,7 @@
+pr: 24173
+entries:
+  - category: performance
+    text: >-
+      Reduced host preparation work during AscendStore MemCache layerwise KV offload.
+      Compatible layers reuse cache-block metadata and workers prepare store masks
+      while peer ranks finish the previous step's writes.
