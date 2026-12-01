@@ -41,7 +41,11 @@ from vllm_ascend.models.glm5next.cache_config import (
     get_glm5_next_pool_bytes_per_block,
 )
 from vllm_ascend.models.glm5next.kv_cache import is_glm5_next_cache_spec
-from vllm_ascend.models.hy_v4_flash.cache_config import group_hy4_packed_cache, is_hy4_packed_cache
+from vllm_ascend.models.hy_v4_flash.cache_config import (
+    group_hy4_packed_cache,
+    hy4_transfer_layout,
+    is_hy4_packed_cache,
+)
 from vllm_ascend.models.kimi_k3.cache_config import _get_kimi_k3_dspark_mixed_kv_cache_groups
 from vllm_ascend.models.kimi_k3.paired_sfa_cache import paired_sfa_cache_groups, paired_sfa_pool_bytes
 from vllm_ascend.models.qwen4_exp.cache_config import (
@@ -78,7 +82,18 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             return make_cache_groups(group_cache_specs(kv_cache_spec))
 
         if kv_cache_spec and all(is_hy4_packed_cache(spec) for spec in kv_cache_spec.values()):
-            return group_hy4_packed_cache(kv_cache_spec)
+            groups = group_hy4_packed_cache(kv_cache_spec)
+            transfer = vllm_config.kv_transfer_config
+            if (
+                transfer is not None
+                and transfer.kv_role == "kv_producer"
+                and vllm_config.parallel_config.pipeline_parallel_size > 1
+                and len(kv_cache_spec) == vllm_config.model_config.hf_text_config.num_hidden_layers
+            ):
+                # Keep the full layout from engine planning. Per-worker profiling
+                # only sees its stage, and the scheduler gets those projected groups.
+                vllm_config.cache_config.hy4_kv_transfer_layout = hy4_transfer_layout(groups)
+            return groups
 
         grouped_specs = group_and_unify_kv_cache_specs(kv_cache_spec)
         if grouped_specs is not None and len(grouped_specs) >= 2:

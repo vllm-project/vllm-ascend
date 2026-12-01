@@ -360,7 +360,9 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
         kv_cache_config: "KVCacheConfig",
     ) -> None:
         super().__init__(vllm_config, engine_id, kv_cache_config)
-        self._hy4_cache_layout = hy4_transfer_layout(kv_cache_config.kv_cache_groups)
+        self._hy4_cache_layout = getattr(vllm_config.cache_config, "hy4_kv_transfer_layout", None)
+        if self._hy4_cache_layout is None:
+            self._hy4_cache_layout = hy4_transfer_layout(kv_cache_config.kv_cache_groups)
 
         # Requests waiting for the worker to start a READ transfer.
         self._reqs_need_recv: dict[str, tuple[Request, BlockIds, BlockIds, int]] = {}
