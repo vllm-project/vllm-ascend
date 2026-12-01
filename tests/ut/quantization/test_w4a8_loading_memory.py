@@ -49,7 +49,13 @@ def extract_scheme(*extra_methods, **bindings):
         for n in ast.parse(path.read_text(encoding="utf-8")).body
         if isinstance(n, ast.ClassDef) and n.name == "AscendW4A8DynamicFusedMoEMethod"
     )
-    selected = {"get_weight", "process_weights_after_loading_compressed_tensors", *extra_methods}
+    selected = {
+        "get_weight",
+        "process_weights_after_loading_compressed_tensors",
+        "supports_fused_activation",
+        "_pack_int4_to_int8",
+        *extra_methods,
+    }
     cls.body = [
         n
         for n in cls.body
@@ -59,7 +65,11 @@ def extract_scheme(*extra_methods, **bindings):
             and any(isinstance(t, ast.Name) and t.id == "fused_activations" for t in n.targets)
         )
     ]
-    cls.bases = []
+    base_source = ast.parse((ROOT / "vllm_ascend/quantization/methods/base.py").read_text(encoding="utf-8"))
+    base = next(n for n in base_source.body if isinstance(n, ast.ClassDef) and n.name == "AscendMoEScheme")
+    base.bases, base.decorator_list = [], []
+    base.body = [n for n in base.body if isinstance(n, ast.FunctionDef) and n.name == "supports_fused_activation"]
+    cls.bases = [ast.Name(id=base.name, ctx=ast.Load())]
     cls.decorator_list = []
     scope = dict(
         torch=torch,
@@ -69,13 +79,20 @@ def extract_scheme(*extra_methods, **bindings):
         _INT4_VALUES_PER_BYTE=2,
     )
     scope.update(bindings)
-    exec(compile(ast.Module(body=[cls], type_ignores=[]), str(path), "exec"), scope)
+    tree = ast.fix_missing_locations(ast.Module(body=[base, cls], type_ignores=[]))
+    exec(compile(tree, str(path), "exec"), scope)
     return scope[cls.name]()
 
 
 class TestW4A8LoadingMemory(unittest.TestCase):
-    def test_ct_disables_fused_silu_without_changing_ascend_instances(self):
-        for name, fused in (("compressed-tensors", False), ("ascend", True), ("compressed-tensors", False)):
+    def test_only_packed_ct_changes_silu_dispatch_after_construction(self):
+        for name, packed in (
+            ("compressed-tensors", True),
+            ("compressed-tensors", False),
+            ("ascend", False),
+            ("ascend", True),
+            ("compressed-tensors", None),
+        ):
             config = SimpleNamespace(
                 quant_config=SimpleNamespace(quant_description={}, get_name=lambda name=name: name),
                 parallel_config=SimpleNamespace(enable_expert_parallel=False, enable_eplb=False),
@@ -89,8 +106,16 @@ class TestW4A8LoadingMemory(unittest.TestCase):
                 ASCEND_QUANTIZATION_METHOD="ascend",
                 _MODELSLIM_SCALE_BIAS_PARTITIONS=16,
             )
-            self.assertEqual("silu" in method.fused_activations, fused)
-            self.assertIn("situ", method.fused_activations)
+            self.assertTrue(method.supports_fused_activation("silu"))
+            # The real config attaches the format flag after scheme_cls().
+            if packed is not None:
+                method.is_ct_packed = packed
+            fused = not (name == "compressed-tensors" and packed)
+            for activation in ("silu", SimpleNamespace(value="silu")):
+                self.assertEqual(method.supports_fused_activation(activation), fused)
+            self.assertTrue(method.supports_fused_activation("situ"))
+            self.assertFalse(method.supports_fused_activation("gelu"))
+            self.assertEqual(method.fused_activations, frozenset({"silu", "situ"}))
 
     def test_signed_nibble_known_bytes(self):
         codes = torch.tensor([[-8, -1, 0, 7], [7, 0, -1, -8]], dtype=torch.int8)
@@ -169,6 +194,7 @@ class TestW4A8LoadingMemory(unittest.TestCase):
         )
         method.quant_method = "compressed-tensors"
         method.use_expert_weight_list = False
+        method.is_ct_packed = True
         method.ct_packed_output = True
         method._process_scale = lambda t: t.transpose(1, 2).contiguous().view(torch.int32).to(torch.int64)
         method.maybe_squeeze_per_channel_weight_scale = lambda t: t.squeeze(1)
@@ -191,7 +217,9 @@ class TestW4A8LoadingMemory(unittest.TestCase):
     def test_actual_postload_method_both_layouts(self):
         torch.manual_seed(47)
         for packed_output in (False, True):
-            method = extract_scheme()
+            bounded_process = Mock(wraps=helper.process_expert_matrix)
+            method = extract_scheme(process_expert_matrix=bounded_process)
+            method.is_ct_packed = packed_output
             method.ct_packed_output = packed_output
             method._process_scale = lambda t: t.transpose(1, 2).contiguous().view(torch.int32).to(torch.int64)
             method.maybe_squeeze_per_channel_weight_scale = lambda t: t.squeeze(1)
@@ -205,6 +233,7 @@ class TestW4A8LoadingMemory(unittest.TestCase):
                 layer.register_parameter(name + "_weight", torch.nn.Parameter(source, False))
                 layer.register_parameter(name + "_weight_scale", torch.nn.Parameter(scale, False))
             method.process_weights_after_loading_compressed_tensors(layer)
+            self.assertEqual(bounded_process.call_count, 2 if packed_output else 0)
             for name, (codes, scale) in originals.items():
                 weight = getattr(layer, name + "_weight")
                 restored = torch.stack([helper.unpack_output_int4(w.t()) for w in weight])

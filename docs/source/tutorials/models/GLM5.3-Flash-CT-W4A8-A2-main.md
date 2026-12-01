@@ -36,8 +36,8 @@ an older `v0.32.0rc1` container's installed vLLM APIs match main.
 | Native TP/EP loader | Reuse current upstream `RoutedExperts` slicing and scale loader. Do not transplant the old MoE adapter or its removed arguments. |
 | GLM-owned loader | Connect the stream adapter at main model and MTP loading entries because these bypass `RoutedExperts.load_weights`. Preserve current PP, FP8 pending buffers, MTP embedding/head checks and rotation handling. |
 | Dense/shared fusion | Add the model's `gate_up_proj` mapping, preserving inherited vision mappings. Native W8A8 methods create and load weight/scale parameters. |
-| Loading memory | Keep resident expert weights compact; compute correction bias one expert at a time. Retain the native bias expression, scale bit encoding, forced NZ conversion and GMM calls. |
-| CT SiLU dispatch | Disable only CT's fused SiLU capability: its correction assist is incompatible with the per-token fused SwiGLU contract. Reuse native GMM1, activation/clamp, dynamic A8 and GMM2. Other quantization formats retain their activation capabilities. |
+| Loading memory | For packed CT, keep resident expert weights compact and compute correction bias one expert at a time. Retain the native bias expression, scale bit encoding, forced NZ conversion and GMM calls. Legacy expanded CT retains its original post-loading implementation. |
+| CT SiLU dispatch | Disable fused SiLU only for packed CT: its correction assist is incompatible with the per-token fused SwiGLU contract. Reuse native GMM1, activation/clamp, dynamic A8 and GMM2. Legacy expanded CT and other quantization formats retain their activation capabilities. |
 | FLA interface | Supply `max_query_len=1` for decode and `num_spec+1` for verification when supported. Resolve the optional keyword once; no device tensor reads are added to decode. |
 | Main SFA INT8 cache | Already present; reuse it without changing quantization or attention kernels. |
 | KPool indexer INT8 cache | Missing from this pinned main despite existing in the release source. Port the source's INT8 support (`3e5155a13`, official release feature #20601): INT8 keys/queries, FP16 descales, managed cache pages and CANN `quant_mode=2`. Preserve main's TP row-sharding/exchange and BF16/FP8 dispatch. |
@@ -50,6 +50,13 @@ cache writer. Keys and their FP16 scales share managed physical pages, including
 padding and invalid-slot handling. The incomplete pool and KDA/SSM states retain
 their native floating types; C8 does not mean every model state becomes INT8.
 The INT8 operator must be present in the deployed CANN operator stack.
+
+The existing W4A8 scheme handles both formats. The compressed-tensors config
+marks packed W4A8 MoE instances after construction; activation dispatch reads
+that mark when queried. No model-name check, additional scheme subclass or
+global activation override is required. Existing expanded CT checkpoints keep
+their original loading allocation, post-loading and fused-activation selection;
+their legacy memory requirements and operator compatibility remain unchanged.
 
 Old broad-scope checkpoints containing integer attention/router/mHC/vision
 weights or their quantization parameters are rejected explicitly. This avoids
