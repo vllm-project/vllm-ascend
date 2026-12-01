@@ -88,6 +88,8 @@ on the same instances that previously exported the environment variable.
 
 #### Environment Preparation
 
+You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-ascend/tree/main/examples/kvpool_envcheck) to validate the environment before deployment.
+
 1. Verify that `hccn.conf` exists in the environment. When using Docker, mount it into the container:
 
     ```bash
@@ -648,6 +650,8 @@ For MooncakeStore with `ASCEND_BUFFER_POOL` enabled, perform a warm-up phase bef
 
 #### Environment Preparation
 
+You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-ascend/tree/main/examples/kvpool_envcheck) to validate the environment before deployment.
+
 1. Verify that `hccn.conf` exists in the environment. When using Docker, mount it into the container:
 
     ```bash
@@ -696,13 +700,11 @@ For MooncakeStore with `ASCEND_BUFFER_POOL` enabled, perform a warm-up phase bef
     for i in {0..7}; do npu-smi set -t custom-op-secverify-mode -i $i -d 0; done;
     ```
 
-    Docker containers need to mount key paths. Example command:
+    Docker containers need to mount key paths. Example command (the command needs [Ascend Docker Runtime](../../getting_started/installation.md#installation-ascend-docker-runtime) on the host and selects the NPUs with `ASCEND_VISIBLE_DEVICES`):
 
     ```shell
-    docker run -u root -it -d --name ${NAME} --net=host --privileged=true \
-        --device=/dev/davinci_manager --device=/dev/hisi_hdc --device=/dev/ummu --device=/dev/uburma \
-        --device=/dev/davinci0 --device=/dev/davinci1 --device=/dev/davinci2 --device=/dev/davinci3 \
-        --device=/dev/davinci4 --device=/dev/davinci5 --device=/dev/davinci6 --device=/dev/davinci7 \
+    docker run -u root -it -d --name ${NAME} --net=host \
+        -e ASCEND_VISIBLE_DEVICES=0-7 \
         -v /usr/bin/urma_admin:/usr/bin/urma_admin \
         -v /lib/route.conf:/lib/route.conf \
         -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json \
@@ -790,7 +792,7 @@ ock.mmc.log_level = info
 ock.mmc.local_service.world_size = 256
 ock.mmc.local_service.protocol = device_sdma
 ock.mmc.local_service.dram.size = 1GB
-ock.mmc.local_service.max.dram.size = 1024GB
+ock.mmc.local_service.max.dram.size = 1TB
 # SSD feature related parameters below
 ock.mmc.local_service.storage.enabled = false
 ubsio.disk.path = /dev/nvmexn1:/dev/nvmexn2p1:/dev/loopX
@@ -1060,7 +1062,7 @@ Steps:
 
     ```ini
     ock.mmc.local_service.dram.size = 600GB
-    ock.mmc.local_service.max.dram.size = 1024GB
+    ock.mmc.local_service.max.dram.size = 1TB
     ```
 
 3. Wait for all nodes to report successful initialization.
@@ -1068,7 +1070,7 @@ Steps:
 
     ```ini
     ock.mmc.local_service.dram.size = 0GB
-    ock.mmc.local_service.max.dram.size = 1024GB
+    ock.mmc.local_service.max.dram.size = 1TB
     ```
 
 Startup script reference: [Memcache + vLLM + A3 Separated Deployment Case](https://gitcode.com/Ascend/memcache/wiki/MemCache+vLLM+A3%E5%88%86%E7%A6%BB%E9%83%A8%E7%BD%B2%E6%A1%88%E4%BE%8B.md)
@@ -1086,7 +1088,7 @@ ock.mmc.log_level = info
 ock.mmc.local_service.world_size = 256
 ock.mmc.local_service.protocol = device_sdma
 ock.mmc.local_service.dram.size = 0GB
-ock.mmc.local_service.max.dram.size = 1024GB
+ock.mmc.local_service.max.dram.size = 1TB
 ```
 
 ##### mmc-local-standalone.conf (used by the standalone Memcache process)
@@ -1098,7 +1100,7 @@ ock.mmc.log_level = info
 ock.mmc.local_service.world_size = 256
 ock.mmc.local_service.protocol = device_sdma
 ock.mmc.local_service.dram.size = 600GB
-ock.mmc.local_service.max.dram.size = 1024GB
+ock.mmc.local_service.max.dram.size = 1TB
 # SSD feature related parameters below
 ock.mmc.local_service.storage.enabled = true
 ubsio.disk.path = /dev/nvmexn1:/dev/nvmexn2p1:/dev/loopX
@@ -1203,6 +1205,8 @@ done
 ### Configuration Examples
 
 #### Environment Preparation
+
+You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-ascend/tree/main/examples/kvpool_envcheck) to validate the environment before deployment.
 
 1. Verify that `hccn.conf` exists in the environment. When using Docker, mount it into the container:
 
@@ -1398,6 +1402,7 @@ dscli stop --coordinator_address "${COORDINATOR_ADDRESS}"
 export PYTHONHASHSEED=0
 export DS_WORKER_ADDR="${WORKER_IP}:31501"
 export DATASYSTEM_CLIENT_LOG_DIR="/var/log/yuanrong/client"
+export YR_CONFIG_PATH="<config_dir>/yuanrong.json"
 export DS_ENABLE_EXCLUSIVE_CONNECTION=0
 export DS_ENABLE_REMOTE_H2D=0
 
@@ -1420,7 +1425,7 @@ sudo chown "$(id -u):$(id -g)" "${DATASYSTEM_CLIENT_LOG_DIR}"
 
 Set `DATASYSTEM_CLIENT_LOG_DIR` before starting vLLM because the Yuanrong client reads it during logging initialization. Client SDK logs, whose base name is normally `ds_client`, are written to this directory. Use a directory separate from the worker logs.
 
-Configure `yuanrong.json` (pointed to by `YR_CONFIG_PATH`):
+Configure `yuanrong.json` and point `YR_CONFIG_PATH` to its full path:
 
 ```json
 {
@@ -1599,7 +1604,7 @@ Refer to the verification operations in Steps 1-5 of Configuration Examples.
 | `use_layerwise` | bool | false | No | true / false | Layer-by-layer KV save/load, supported by both Mooncake and Memcache backends. Decode saving requires `save_decode_cache=true`. |
 | `prefill_pp_size` | int | 1 | Required when Prefill PP + consumer writes | Positive integer | Prefill PP size. |
 | `prefill_pp_layer_partition` | str | No default | No | Comma-separated layer numbers, e.g., "30,31" | Prefill PP layer partition. If not configured, layers are evenly divided by `prefill_pp_size`. |
-| `qos_priority` | int | 0 | No | [0, 4] (integer, larger = higher priority) | KV Pool transfer QoS priority. |
+| `qos_priority` | int | Unset | No | [0, 7] (integer, larger = higher priority) | KV Pool transfer QoS priority. |
 
 Existing configurations must replace `consumer_is_to_load` with `enable_lookup` and `consumer_is_to_put` with `save_decode_cache`. The latter saves complete Decode KV blocks and fills missing Prefill ancestors when Decode saving starts; it does not save transferred Prefill KV during Prefill. The old options raise an error at startup.
 
@@ -1626,7 +1631,7 @@ Existing configurations must replace `consumer_is_to_load` with `enable_lookup` 
 
 ### QoS Configuration
 
-Both the Mooncake and Memcache backends support configuring the transfer QoS. The valid range is **0-4 (integers only)**, and the default value is 0 when not configured. A larger value means a higher transfer priority. Invalid values (non-integer, out of range) cause startup to fail fast with a validation error.
+Both the Mooncake and Memcache backends support configuring the transfer QoS. The valid range is **0-7 (integers only)**. If `qos_priority` is omitted, the connector leaves the backend environment as configured. Values **5-7** emit a warning to verify that the transfer backend and switch are configured for that priority. Invalid values (non-integer or out of range) cause startup to fail with a validation error.
 
 QoS can be configured through `kv_connector_extra_config`, which is injected into the backend-specific configuration automatically:
 
@@ -1645,9 +1650,9 @@ QoS can be configured through `kv_connector_extra_config`, which is injected int
 
 | Parameter | Type | Default | Required | Value Range | Description |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `qos_priority` | int | 0 | No | [0, 4] (integer, larger = higher priority) | Supported by both Mooncake and Memcache backends. Invalid values (non-integer, out of range) cause fast startup failure. |
+| `qos_priority` | int | Unset | No | [0, 7] (integer, larger = higher priority) | Supported by both Mooncake and Memcache backends. Invalid values (non-integer, out of range) cause fast startup failure. |
 
-Values in `kv_connector_extra_config` take precedence over environment variables; a WARN log is emitted on override. For the Mooncake backend, `qos_priority` is merged into existing `ASCEND_GLOBAL_RESOURCE_CONFIG` (other fields preserved). When `ASCEND_GLOBAL_RESOURCE_CONFIG` was not set, configuring `qos_priority` also creates it.
+Values in `kv_connector_extra_config` take precedence over environment variables; a WARN log is emitted on override. For the Mooncake backend, `qos_priority` is merged into existing `ASCEND_GLOBAL_RESOURCE_CONFIG` (other fields preserved). Configuring `qos_priority` creates `ASCEND_GLOBAL_RESOURCE_CONFIG` if it is absent. For Memcache, an explicit `qos_priority` sets `MF_DEVICE_UB_QOS`.
 
 ## FAQ
 
