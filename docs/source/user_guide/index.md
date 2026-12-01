@@ -25,6 +25,7 @@ This section provides comprehensive documentation for using vLLM Ascend in produ
 ## Feature Guide
 
 - **[Runtime Guard](feature_guide/runtime_guard.md)** — Online anomaly detect / report / optional KV dump
+- **[Grammar-as-a-Drafter (GaaD)](feature_guide/gaad.md)** — Speculative decoding that drafts the tokens a structured output's grammar forces
 
 Explore other guides for graph mode, CPU binding, quantization, sleep mode, structured output, LoRA, expert parallelism load balancing, and more.
 
