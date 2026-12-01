@@ -50,7 +50,7 @@ Both routes share qualification for FP16/BF16/FP32 LayerNorm or RMSNorm, optiona
 | BASE | Determined by its model-fitting BM | At least BM1 fits the common estimate |
 | HOIST | Determined by its model-fitting BM | At least BM1 fits its independent estimate |
 
-`BN` is `N_group` rounded up to a power of two. There is no separate width or dtype/gate-order list for either route. At BN8192, no-gate/no-bias modes admit HOIST/BM1: the estimate is 184 KiB for FP16/BF16 and 168 KiB for FP32. Heavier modes can have no fitting HOIST candidate. At BN16384, even the lightest BM1 estimates are 264 KiB for BASE and 328 KiB for HOIST, so both are unavailable under the fixed budget. The expanded general-wide public routes are a local candidate pending finite B3 numerical validation; earlier device results below remain bound to their tested sources.
+`BN` is `N_group` rounded up to a power of two. There is no separate width or dtype/gate-order list for either route. At BN8192, no-gate/no-bias modes admit HOIST/BM1: the estimate is 184 KiB for FP16/BF16 and 168 KiB for FP32. Heavier modes can have no fitting HOIST candidate. At BN16384, even the lightest BM1 estimates are 264 KiB for BASE and 328 KiB for HOIST, so both are unavailable under the fixed budget. Finite B3 public-wrapper checks cover model-selected BASE and HOIST through BN8192, including no-gate/no-bias HOIST/BM1 in FP16/BF16/FP32. These checks validate the recorded cases; the estimate does not guarantee every possible input or compiler allocation.
 
 For BF16 RMSNorm with SiLU post-gating, the model produces the following tiles. This table describes formula outputs; it is not a dispatch lookup table.
 
@@ -121,6 +121,9 @@ The following finite regressions use Ascend910B3 with 40 vector cores and two se
 | `f41228237` | Narrow mixed-parameter HOIST, both gate orders, column tails and strided/caller output | 24/24 passed |
 | `edc4ff3d1` | General BN256/512 and qualified wide RMS modes, FP32 parameters, optional inputs, strides and caller output | 40/40 passed |
 | `edc4ff3d1` | Four N128 mixed-parameter RMSNorm/LayerNorm comparisons, BASE64 and HOIST32, both gate orders | 16/16 passed |
+| `09862f7e0` | Model-selected BASE/HOIST at BN1024–8192, LayerNorm/RMSNorm, optional gate/bias, native/FP32 parameters, column tails and strided/caller output | 88/88 passed |
+
+The model-selected regression includes 32 BN8192 checks: 20 BASE/BM1 and 12 HOIST/BM1, with logical widths 4097 and 8192. The HOIST cases have no gate or bias and cover FP16/BF16/FP32; heavier modes can still have no fitting candidate. Both kernels passed the 18 supplementary BN8192 compile-only specializations, alongside two existing FP32 RMSNorm signatures. Compilation and device correctness remain separate evidence.
 
 The column-tail source also passed eight local compile-only specializations targeting B3. Compilation and device numerics are separate checks. The two earlier regressions remain attributed to their tested source; they are not additional reruns of the corrected kernels. The numerical conclusions come from the returned device summaries; the full target tensor/log trees were not independently rechecked locally.
 

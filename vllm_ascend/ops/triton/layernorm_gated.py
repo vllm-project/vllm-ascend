@@ -257,7 +257,7 @@ def layer_norm_fwd_npu(
             and (bias is None or bias.dtype in (x.dtype, torch.float32))
         )
         # Both routes share dtype qualification; the selector independently
-        # checks each width envelope, resource estimate and padded offsets.
+        # checks each resource estimate and padded offsets, without width lists.
         hoist_eligible = base_eligible
 
     if out is not None:

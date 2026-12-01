@@ -100,7 +100,7 @@ def _select_block_m(bn, element_size, has_gate, has_bias, norm_before_gate, *, h
         ):
             return bm
         bm //= 2
-    # Gated 16-bit HOIST at BN8192 is excluded rather than clamped to BM1.
+    # If even BM1 does not fit, the route is unavailable; never force a BM1 clamp.
     return None
 
 
