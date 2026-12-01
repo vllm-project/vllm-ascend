@@ -733,9 +733,6 @@ class AscendHiSparseImpl(AscendSFAImpl):
         logical = topk_indices.squeeze(1) if topk_indices.ndim == 3 else topk_indices
         assert metadata.req_id_per_token is not None
         assert metadata.query_start_loc is not None
-        if metadata.num_prefills:
-            assert metadata.prefill_valid_token_mask is not None
-            logical = torch.where(metadata.prefill_valid_token_mask[: logical.shape[0]], logical, -1)
         num_decode = metadata.num_decode_tokens
         cache = self.hisparse_cache
         overlap = self.ascend_hisparse_cache_handle
@@ -756,6 +753,10 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 )
             )
         )
+        # Eager mixed batches with a complete TopK matrix have no padding rows.
+        if metadata.num_prefills and (not use_overlap or logical.shape[0] != metadata.num_actual_tokens):
+            assert metadata.prefill_valid_token_mask is not None
+            logical = torch.where(metadata.prefill_valid_token_mask[: logical.shape[0]], logical, -1)
         # Fused pure decode resolves and consumes the plan on the same stream.
         if not use_overlap or metadata.num_prefills:
             self.index_group.set_logical_topk_ready(self.index_group_index)
@@ -820,13 +821,35 @@ class AscendHiSparseImpl(AscendSFAImpl):
                     self.index_group_index, host, metadata
                 )
                 selected = logical[num_decode:]
-                nonnegative = selected.clamp_min(0)
-                block_ids = nonnegative.to(torch.int64) // metadata.block_size
-                request_tables = staged_table[req_ids.to(torch.int64)]
-                physical = torch.gather(request_tables, 1, block_ids) * metadata.block_size
-                physical = physical + nonnegative % metadata.block_size
-                physical = physical.masked_fill(selected < 0, -1).to(torch.int32)
-                prefill_output = self._attention_physical(query, query_rope, staged, physical)
+                # The staged page table already maps each request's logical TopK.
+                # Keep it paged for the same causal FP8 path as Resident prefill.
+                if (
+                    use_overlap
+                    and staged.dtype == torch.float8_e4m3fn
+                    and query_rope is not None
+                    and query.shape[0] == metadata.num_actual_tokens - num_decode
+                    and metadata.num_reqs == metadata.num_decodes + metadata.num_prefills
+                    and actual_seq_lengths_query.shape == (metadata.num_reqs,)
+                    and actual_seq_lengths_key.shape == (metadata.num_reqs,)
+                ):
+                    prefill_output = super()._execute_sparse_flash_attention_process(
+                        query,
+                        query_rope,
+                        (staged.unsqueeze(2),),
+                        selected.unsqueeze(1),
+                        metadata,
+                        actual_seq_lengths_query[metadata.num_decodes :] - num_decode,
+                        actual_seq_lengths_key[metadata.num_decodes :],
+                        block_table=staged_table,
+                    )
+                else:
+                    nonnegative = selected.clamp_min(0)
+                    block_ids = nonnegative.to(torch.int64) // metadata.block_size
+                    request_tables = staged_table[req_ids.to(torch.int64)]
+                    physical = torch.gather(request_tables, 1, block_ids) * metadata.block_size
+                    physical = physical + nonnegative % metadata.block_size
+                    physical = physical.masked_fill(selected < 0, -1).to(torch.int32)
+                    prefill_output = self._attention_physical(query, query_rope, staged, physical)
             outputs.append(prefill_output)
         if not outputs:
             return torch.zeros_like(ql_nope)

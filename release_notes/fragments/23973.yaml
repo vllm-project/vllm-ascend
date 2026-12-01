@@ -2,4 +2,7 @@ pr: 23973
 entries:
   - category: feature
     hardware: [A5]
-    text: Added the opt-in enable_hisparse_c8_overlap setting to combine HiSparse Host KV refill and packed C8 attention during decode on Ascend 950, including eligible single-token decode rows in eager mixed batches.
+    text: >
+      Added the opt-in enable_hisparse_c8_overlap setting on Ascend 950.
+      Eligible single-token decode rows fuse Host KV refill with packed C8 attention.
+      Eligible eager mixed batches also use paged attention for staged FP8 prefill rows.
