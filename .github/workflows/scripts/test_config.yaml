@@ -39,7 +39,7 @@
 # === Curated Test Suites ===
 # Named test lists selected via ``select_tests.py --curated <name>``.
 curated_tests:
-  # Always included by ready-precise, independently of coverage recommendations.
+  # Included by ready-precise for source or CI pipeline changes.
   a5_pd:
     - tests/e2e/pull_request/four_card/test_glm5_3_flash_pd.py
   kvpp:

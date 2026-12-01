@@ -805,9 +805,9 @@ jobs:
 
       - name: Select A5 tests
         id: scope-a5
-        # ready-precise always includes Flash PD; ready-a5 opts into the full
-        # A5 suite for source changes. Select one suite to avoid duplicate PD runs.
-        if: contains(github.event.pull_request.labels.*.name, 'ready-precise') || (contains(github.event.pull_request.labels.*.name, 'ready-a5') && needs.pre-commit.outputs.src == 'true')
+        # ready-precise includes Flash PD for source or CI pipeline changes.
+        # ready-a5 opts into the full suite for source changes; select once.
+        if: (contains(github.event.pull_request.labels.*.name, 'ready-precise') && (needs.pre-commit.outputs.src == 'true' || needs.pre-commit.outputs.ci_pipeline == 'true')) || (contains(github.event.pull_request.labels.*.name, 'ready-a5') && needs.pre-commit.outputs.src == 'true')
         env:
           FULL_A5_SUITE: ${{ contains(github.event.pull_request.labels.*.name, 'ready-a5') && needs.pre-commit.outputs.src == 'true' }}
         run: |
@@ -823,7 +823,7 @@ jobs:
 
       - name: Set no-tests output when neither A5 selection is requested
         id: noop-a5
-        if: ${{ !contains(github.event.pull_request.labels.*.name, 'ready-precise') && (!contains(github.event.pull_request.labels.*.name, 'ready-a5') || needs.pre-commit.outputs.src != 'true') }}
+        if: ${{ (!contains(github.event.pull_request.labels.*.name, 'ready-precise') || (needs.pre-commit.outputs.src != 'true' && needs.pre-commit.outputs.ci_pipeline != 'true')) && (!contains(github.event.pull_request.labels.*.name, 'ready-a5') || needs.pre-commit.outputs.src != 'true') }}
         run: |
           {
             echo "has_tests=false"
