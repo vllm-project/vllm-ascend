@@ -515,7 +515,9 @@ Both platforms use a 1P1D topology: one Prefill service on one host and one dist
 
 The scripts keep Prefill and its DSpark draft eager, and enable target graph execution on Decode. A3 Decode also enables draft graphs; 950DT Decode keeps the draft eager on both Decode nodes. See [DSpark and KV Cache Configuration](#921-dspark-and-kv-cache-configuration).
 
-Both platforms run Decode with 128 sequences and seven draft tokens, so one decode step holds 1024 tokens and both set `max_cudagraph_capture_size` to 1024. The default capture limit is 512, which would send the oversized batch through eager execution; the note after the 950DT configuration tables covers the effect.
+The high-throughput scripts set `max_cudagraph_capture_size` to 1024 to cover a full decode batch of 128 requests per replica with seven draft tokens (`128 × (1 + 7) = 1024` tokens). For latency-oriented workloads whose decode batches stay at or below 64 requests per replica with the same draft length, keep the default cap of 512. Increase the cap if actual decode batches exceed 512 tokens per replica and need graph coverage.
+
+Capturing larger decode shapes can increase HBM usage and reduce the memory available for KV cache. CPU dispatch tests verified graph selection at the two caps. The additional HBM cost and performance impact were not measured on A3 hardware.
 
 Start Prefill, D1, and D2 within a few seconds of each other, and start the proxy only after every engine prints `Application startup complete`. Do not wait for one role to become ready before starting the next: a role that is still missing blocks the distributed rendezvous, and the roles started earlier fail when `VLLM_ENGINE_READY_TIMEOUT_S` expires before the group is complete.
 
