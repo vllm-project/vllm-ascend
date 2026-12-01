@@ -3,6 +3,7 @@
 """CPD handoff composed with ordinary full-block pool scheduling."""
 
 import time
+import uuid
 
 from vllm.logger import logger
 from vllm.v1.request import RequestStatus
@@ -48,6 +49,7 @@ class PoolPDScheduler:
         self.store_tp = local_tp if store_tp is None else store_tp
         self.producer_rank_mask = (1 << local_tp) - 1
         self.handoff_deadlines = {}
+        self.handoff_ids = {}
         self.pool = pool
         self.mtp_tokens = mtp_tokens
         self.handoff_protocol = POOL_PD_MTP_PROTOCOL if transfer_mtp else POOL_PD_PROTOCOL
@@ -144,6 +146,11 @@ class PoolPDScheduler:
             local,
             cache_end,
             self.handoff_ttl_s if (request.kv_transfer_params or {}).get("do_remote_decode") else 0,
+            handoff_id=(
+                self.handoff_ids.setdefault(request.request_id, uuid.uuid4().hex)
+                if (request.kv_transfer_params or {}).get("do_remote_decode")
+                else (request.kv_transfer_params or {}).get("pool_pd_handoff_id")
+            ),
             draft_key_suffixes=(
                 draft_key_suffixes(request, self.pool.hash_block_size, self.pool.shared_mtp_lookahead, cache_end)
                 if self.transfer_mtp
@@ -156,6 +163,7 @@ class PoolPDScheduler:
         self.tail_scheduled.difference_update(released)
         for rid in released:
             self.handoff_deadlines.pop(rid, None)
+            self.handoff_ids.pop(rid, None)
         for rid in output.finished_req_ids:
             self.pd_load_requests.discard(rid)
             self.original_prompts.pop(rid, None)
@@ -218,6 +226,8 @@ class PoolPDScheduler:
                     request.request_id, (len(request.prompt_token_ids), None)
                 )[0],
             }
+            if request.request_id in self.handoff_ids:
+                handoff["pool_pd_handoff_id"] = self.handoff_ids[request.request_id]
             if self.handoff_schema is not None:
                 handoff["pool_pd_schema"] = self.handoff_schema
             if self.need_truncate or self.mtp_tokens:

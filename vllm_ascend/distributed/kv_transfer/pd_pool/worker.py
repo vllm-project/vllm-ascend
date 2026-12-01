@@ -15,6 +15,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import (
     MemcacheStoreLayoutIO,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_mtp import draft_block_digest
+from vllm_ascend.distributed.kv_transfer.pd_pool.handoff import acknowledge_handoff
 from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import PoolPDWorkerMetadata
 
 _HANDOFF_LEASE_GRACE_S = 30.0
@@ -29,6 +30,8 @@ class PoolPDWorker:
         self.tails = []
         self.handoff_requests = []
         self.handoff_holds = []
+        self.handoff_protection = None
+        self.handoff_store_tp = 0
         self.handoff_result = None
         self.pending_handoff_result = None
         self.results = KVConnectorTransferResults()
@@ -141,13 +144,17 @@ class PoolPDWorker:
             ttl_ms = int((request.handoff_ttl_s + _HANDOFF_LEASE_GRACE_S) * 1000)
             keys = self._plans(request, tail_only=False, writing=True, keys_only=True)
             try:
-                self.transfer.io.hold_keys(keys, ttl_ms)
+                if self.handoff_protection is not None and request.handoff_id:
+                    self.handoff_protection.protect(request.handoff_id, keys, deadline, ttl_ms)
+                else:
+                    self.transfer.io.hold_keys(keys, ttl_ms)
             except Exception:
                 # An SDK error on one handoff must not suppress its healthy siblings.
                 self.handoff_result.failed_handoffs.add(request.request_id)
                 logger.exception("Pool PD handoff lease acquisition failed req=%s", request.request_id)
                 continue
-            self.handoff_holds.append((deadline, keys))
+            if self.handoff_protection is None or not request.handoff_id:
+                self.handoff_holds.append((deadline, keys))
             if time.monotonic() >= deadline:
                 self.handoff_result.failed_handoffs.add(request.request_id)
                 logger.warning("Pool PD handoff expired during acquisition req=%s", request.request_id)
@@ -213,6 +220,14 @@ class PoolPDWorker:
             self.read_io.finish(session)
         finally:
             self.read_io.abort(session)
+        if request.handoff_id:
+            acknowledge_handoff(
+                self.read_io.backend,
+                request.handoff_id,
+                self.pool.tp_rank,
+                self.pool.tp_size,
+                self.handoff_store_tp,
+            )
         logger.info(
             "Pool PD GET req=%s cache_tokens=%s objects=%d bytes=%d",
             request.request_id,
@@ -301,6 +316,8 @@ class PoolPDWorker:
                 self.receiver.shutdown(wait=True, cancel_futures=True)
                 self.receives.clear()
             self.abort()
+            if self.handoff_protection is not None:
+                self.handoff_protection.close()
             self._reap_handoffs(all_holds=True)
         finally:
             self.pool.shutdown()

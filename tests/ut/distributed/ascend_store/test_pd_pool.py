@@ -536,6 +536,7 @@ def test_scheduler_cpd_contract_and_last_token_recompute():
         do_remote_decode=False,
         pool_pd_protocol=POOL_PD_PROTOCOL,
         pool_pd_store_tp=1,
+        pool_pd_handoff_id=scheduler.handoff_ids[req.request_id],
         remote_num_prompt_tokens=3,
     )
     decoder = PoolPDScheduler(MagicMock())
@@ -544,6 +545,7 @@ def test_scheduler_cpd_contract_and_last_token_recompute():
     decoder.update_state_after_alloc(
         req, SimpleNamespace(get_block_ids=lambda: ([2],), get_unhashed_block_ids_all_groups=lambda: [[2]]), 2
     )
+    assert decoder.receives["r"].handoff_id == params["pool_pd_handoff_id"]
     assert decoder.receives["r"].prompt_digest == prompt_digest(req)
     assert not req.kv_transfer_params["do_remote_prefill"]
     decoder.pool.update_state_after_alloc.assert_called_once()
