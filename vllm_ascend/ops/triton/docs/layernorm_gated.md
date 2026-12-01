@@ -113,7 +113,7 @@ The following finite regressions use Ascend910B3 with 40 vector cores and two se
 | `41ab563b9` | LayerNorm column tails at N127/N384, pre/post gate, BASE/HOIST, mixed parameters and strided/caller output | 16/16 passed |
 | `f41228237` | Narrow mixed-parameter HOIST, both gate orders, column tails and strided/caller output | 24/24 passed |
 
-The column-tail source also passed eight local compile-only specializations targeting B3. Compilation and device numerics are separate checks. The two earlier regressions remain attributed to their tested source; they are not additional reruns of the corrected kernels. The numerical conclusions come from the returned device summaries; the full target tensor/log trees were not independently rechecked locally. No new performance measurements were taken in these three regressions.
+The column-tail source also passed eight local compile-only specializations targeting B3. Compilation and device numerics are separate checks. The two earlier regressions remain attributed to their tested source; they are not additional reruns of the corrected kernels. The numerical conclusions come from the returned device summaries; the full target tensor/log trees were not independently rechecked locally. No new performance measurements were taken in the regressions listed above.
 
 Host checks cover runtime vector-core counts beyond P40, including the P48 narrow-width boundary at M352/M353 and the capped public-wrapper grid. The B3/P40 device results above remain attributed to their tested sources.
 
