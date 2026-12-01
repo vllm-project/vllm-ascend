@@ -371,3 +371,47 @@ def test_a5_packed_c8_host_write_duplicate_read_and_padding(cache_dtype: torch.d
     finally:
         torch.npu.synchronize()
         registration.close()
+
+
+@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend 950 packed C8.")
+@torch.inference_mode()
+def test_a5_packed_c8_row_zero_write_before_fallback_read() -> None:
+    bootstrap_custom_op_env()
+    import_module("vllm_ascend.vllm_ascend_C")
+    topk = 128
+    row_bytes = KV_HEAD_DIM + 2 * ROPE_HEAD_DIM + 16
+    pristine = torch.zeros((topk, 1, row_bytes), dtype=torch.uint8)
+    pristine[..., -16:] = torch.ones(topk, 1, 4, dtype=torch.float32).view(torch.uint8)
+    replacement = pristine[:1].clone()
+    replacement[..., :KV_HEAD_DIM] = torch.full((1, 1, KV_HEAD_DIM), 16, dtype=torch.int8).view(torch.uint8)
+    key = pristine.npu().view(torch.int8)
+    host = allocate_mapped_host(tuple(replacement.shape), torch.int8)
+    registration = host._hisparse_registration
+    graph = torch.npu.NPUGraph()
+    try:
+        host.view(torch.uint8).copy_(replacement)
+        host_npu = torch.ops._C_ascend.hisparse_mapped_host_view(host, registration.address_of(host))
+        query = torch.zeros((1, 8, KV_HEAD_DIM + ROPE_HEAD_DIM), dtype=torch.bfloat16, device="npu")
+        indices = torch.full((1, 1, topk), -1, dtype=torch.int32)
+        indices[..., :64] = torch.arange(64, dtype=torch.int32)
+        indices[..., 16] = topk
+        plan = torch.full_like(indices, -1)
+        plan[..., 0] = 0
+        plan[..., 16] = -2
+        indices, plan = indices.npu(), plan.npu()
+        q_end = torch.tensor([1], dtype=torch.int32, device="npu")
+        kv_end = torch.tensor([topk], dtype=torch.int32, device="npu")
+
+        with torch.npu.graph(graph, capture_error_mode="thread_local", auto_dispatch_capture=True):
+            output = torch.ops._C_ascend.npu_fused_sparse_attention_overlap.c8(
+                query, key, indices, host_npu, plan, q_end, kv_end, 0.125,
+            )[0]
+        key.view(torch.uint8).copy_(pristine.npu())
+        graph.replay()
+        torch.testing.assert_close(output.cpu(), torch.full_like(output.cpu(), 0.5), rtol=0, atol=0)
+        pristine[0] = replacement[0]
+        torch.testing.assert_close(key.view(torch.uint8).cpu(), pristine, rtol=0, atol=0)
+    finally:
+        torch.npu.synchronize()
+        graph.reset()
+        registration.close()

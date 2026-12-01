@@ -637,24 +637,32 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::ProcessSparseKv(
         keyBytes = keyGm.template ReinterpretCast<int8_t>();
     }
 
+    LocalTensor<KV_T> pendingWriteInput;
+    bool writePending = false;
+
     // 处理一个s2的base块
     while ((s2 < sparseS2End) && !meetEnd) { // 拷贝到s2End或者遇到-1
         int64_t dealRow = 0;
-        int64_t writeRows[16];
-        bool hasWrites = false;
+        HiSparseC8Plan::HotWrite writes[16];
+        uint32_t writeCount = 0;
+        bool writesDeviceZero = false;
         // 1、copy kv in, gm ->ub
         LocalTensor<KV_T> kvInUb = stage0InQue.AllocTensor<KV_T>();
         while (dealRow < maxDealRow && s2 < sparseS2End) { // 拷贝满16行或者遇到-1
             int32_t first = -1;
             int32_t second = -1;
             if (hasHisparsePlan) {
-                const int64_t localPosition = s2 - sparseS2Start;
                 const bool next = s2 + 1 < sparseS2End;
-                token0Idx = indicesUb.GetValue(localPosition);
-                token1Idx = next ? indicesUb.GetValue(localPosition + 1) : -1;
                 if (tileReadsHost) {
+                    const int64_t localPosition = s2 - sparseS2Start;
+                    token0Idx = indicesUb.GetValue(localPosition);
+                    token1Idx = next ? indicesUb.GetValue(localPosition + 1) : -1;
                     first = planUb.GetValue(localPosition);
                     second = next ? planUb.GetValue(localPosition + 1) : -1;
+                } else {
+                    const int64_t position = topkBS1Idx + s2LoopOffset + s2;
+                    token0Idx = SparseIndicesGm.GetValue(position);
+                    token1Idx = next ? SparseIndicesGm.GetValue(position + 1) : -1;
                 }
                 hisparsePlan.CheckDeviceRow(token0Idx, first);
                 hisparsePlan.CheckDeviceRow(token1Idx, second);
@@ -668,27 +676,19 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::ProcessSparseKv(
                 meetEnd = true;
                 break;
             }
-            if (tileReadsHost) {
-                if (first != -1 || second != -1) {
-                    auto packed = kvInUb.template ReinterpretCast<int8_t>();
-                    if (token0Idx >= 0) {
-                        const auto row = hisparsePlan.CopyRow(packed, dealRow, keyBytes, token0Idx, first);
-                        writeRows[dealRow++] = row;
-                        hasWrites |= row >= 0;
-                    }
-                    if (token1Idx >= 0) {
-                        const auto row = hisparsePlan.CopyRow(packed, dealRow, keyBytes, token1Idx, second);
-                        writeRows[dealRow++] = row;
-                        hasWrites |= row >= 0;
-                        continue;
-                    }
-                    meetEnd = true;
-                    break;
+            if (tileReadsHost && (first != -1 || second != -1)) {
+                auto packed = kvInUb.template ReinterpretCast<int8_t>();
+                if (token0Idx >= 0) {
+                    hisparsePlan.CopyRow(packed, dealRow++, keyBytes, token0Idx, first,
+                        writes, writeCount, writesDeviceZero);
                 }
-                writeRows[dealRow] = -1;
-                if (token0Idx >= 0 && token1Idx >= 0) {
-                    writeRows[dealRow + 1] = -1;
+                if (token1Idx >= 0) {
+                    hisparsePlan.CopyRow(packed, dealRow++, keyBytes, token1Idx, second,
+                        writes, writeCount, writesDeviceZero);
+                    continue;
                 }
+                meetEnd = true;
+                break;
             }
             if constexpr (IsSameType<KV_T, int8_t>::value && !IS_VEC_S2PHYADDR) {
                 if (qsfaConstInfo.sparseBlockSize == 1) {
@@ -706,11 +706,15 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::ProcessSparseKv(
             }
         }
         if (dealRow == 0) {
+            if (writePending) {
+                HiSparseC8Plan::Sync<HardEvent::MTE3_MTE2>();
+                stage0InQue.FreeTensor(pendingWriteInput);
+            }
             stage0InQue.FreeTensor(kvInUb);
             return;
         }
-        if (hasWrites) {
-            hisparsePlan.WriteBack(keyBytes, kvInUb.template ReinterpretCast<int8_t>(), writeRows, dealRow);
+        if (writeCount != 0) {
+            hisparsePlan.WriteBack(keyBytes, kvInUb.template ReinterpretCast<int8_t>(), writes, writeCount);
         }
         stage0InQue.EnQue(kvInUb);
         kvInUb = stage0InQue.DeQue<KV_T>();
@@ -718,12 +722,21 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::ProcessSparseKv(
         // 2、dequant by vf
         LocalTensor<Q_T> kvDequantOutUb = stage0OutQue.AllocTensor<Q_T>();
         DequantKv(kvDequantOutUb, kvInUb, dealRow, qsfaConstInfo);
-        if (hasWrites) {
-            // MTE3 and dequant can read the same packed UB tile concurrently.
-            // Fence MTE2 before the queue recycles the original packed storage.
-            HiSparseC8Plan::Sync<HardEvent::MTE3_MTE2>();
+        // An out-of-range row in the next chunk can read device row zero.
+        if (!writePending && writeCount != 0 && !writesDeviceZero && !meetEnd && s2 < sparseS2End) {
+            // Keep the packed source live while MTE2 loads the other queue slot.
+            pendingWriteInput = kvInUb;
+            writePending = true;
+        } else {
+            if (writePending || writeCount != 0) {
+                HiSparseC8Plan::Sync<HardEvent::MTE3_MTE2>();
+            }
+            if (writePending) {
+                stage0InQue.FreeTensor(pendingWriteInput);
+                writePending = false;
+            }
+            stage0InQue.FreeTensor(kvInUb);
         }
-        stage0InQue.FreeTensor(kvInUb);
         stage0OutQue.EnQue(kvDequantOutUb);
         kvDequantOutUb = stage0OutQue.DeQue<Q_T>();
 
