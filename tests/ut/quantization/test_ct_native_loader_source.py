@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Run native RoutedExperts source loaders on CPU without plugin startup.
 
-Only distributed placement and online-quantizer imports are isolated. Actual
+Distributed placement, online-quantizer imports and the refit-aware copy
+dispatcher are isolated (CPU ND tensors use copy_). Actual
 checkpoint mapping, TP slicing, scale loading and compact CT packing execute.
 Run directly with --vllm-root pointing to the paired upstream checkout.
 """
@@ -46,6 +47,8 @@ class TestNativeCTLoaderSource(unittest.TestCase):
         scope = dict(
             Module=torch.nn.Module,
             torch=torch,
+            # Isolate the refit-aware copy dispatcher; tensors here are CPU ND.
+            copy_weight_=lambda dst, src: dst.copy_(src),
             Enum=Enum,
             overload=typing.overload,
             cast=typing.cast,
@@ -73,9 +76,10 @@ class TestNativeCTLoaderSource(unittest.TestCase):
         sys.modules[package.__name__] = package
         packed = importlib.import_module(f"{package.__name__}.compressed_tensors_packed")
         sys.modules["vllm_ascend.quantization.compressed_tensors_packed"] = packed
-        sys.modules["vllm_ascend.quantization.compressed_tensors_fast_load"] = importlib.import_module(
-            f"{package.__name__}.compressed_tensors_fast_load"
-        )
+        fixture.module("vllm_ascend.models", __path__=[str(ROOT / "vllm_ascend/models")])
+        fixture.module("vllm_ascend.models.glm5next", __path__=[str(ROOT / "vllm_ascend/models/glm5next")])
+        loader_name = "vllm_ascend.models.glm5next.ct_loader"
+        sys.modules[loader_name] = load_source(loader_name, ROOT / "vllm_ascend/models/glm5next/ct_loader.py")
         cls.cases = load_source(
             "native_loader_cases", Path(__file__).with_name("test_compressed_tensors_packed_loader.py")
         )
@@ -190,6 +194,7 @@ class TestNativeCTLoaderSource(unittest.TestCase):
                     model = scope[name].__new__(scope[name])
                     torch.nn.Module.__init__(model)
                     model.config = types.SimpleNamespace(hidden_size=19, moe_intermediate_size=12, n_routed_experts=4)
+                    model.layers = torch.nn.ModuleList()
                     model.quant_config = None
                     model.modules = lambda layer=layer: iter((layer,))
                     model.named_parameters = lambda params=params: iter(params.items())
@@ -207,7 +212,7 @@ class TestNativeCTLoaderSource(unittest.TestCase):
                         nullcontext()
                         if indexed
                         else patch(
-                            "vllm_ascend.quantization.compressed_tensors_fast_load.index_expert_mapping",
+                            "vllm_ascend.models.glm5next.ct_loader.index_expert_mapping",
                             return_value=None,
                         )
                     )

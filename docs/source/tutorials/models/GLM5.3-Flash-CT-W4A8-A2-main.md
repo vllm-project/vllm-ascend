@@ -15,11 +15,11 @@ below are the hardware acceptance steps, not recorded passing results.
 
 | Component | Revision |
 | --- | --- |
-| This repository base | `28e9e97ba254b076a88275e8a275556cb9a11664`, branch `a2-main-28e9e97ba` |
+| This repository base | `524f36dcc81901da84c5b395006a1e02c9dfd064` (`origin/main`, rebased 2026-12-02) |
 | Migration source | `A2-vllm-ascend-0.32.0`, `releases/v0.32.0rc`, `069566eb7` |
-| Paired upstream vLLM main | `24420b7a341af37a9bc3186e6fc6062512e0aa58`, from `.github/vllm-main-verified.commit` |
-| Supported release lane recorded at this base | `v0.32.0`, from `.github/vllm-release-tag.commit` |
-| FLA A2 dependency recorded in the Dockerfile | `flash-linear-attention-npu-a2==26.9.1` |
+| Paired upstream vLLM main | `c410543d9ffff03f5f6c4a8c0ae1d3ad082c4a15`, from `.github/vllm-main-verified.commit` |
+| Supported release lane recorded at this base | `v0.34.0`, from `.github/vllm-release-tag.commit` |
+| FLA A2 dependency recorded in the Dockerfile | `flash-linear-attention-npu-a2==26.11.0.dev20261126` |
 
 Use the dependencies/build instructions of this pinned main revision, including
 the matching CANN, torch_npu, Triton and `cann_ops_transformer` operators. An
@@ -40,13 +40,13 @@ an older `v0.32.0rc1` container's installed vLLM APIs match main.
 | CT SiLU dispatch | Disable fused SiLU only for packed CT: its correction assist is incompatible with the per-token fused SwiGLU contract. Reuse native GMM1, activation/clamp, dynamic A8 and GMM2. Legacy expanded CT and other quantization formats retain their activation capabilities. |
 | FLA interface | Supply `max_query_len=1` for decode and `num_spec+1` for verification when supported. Resolve the optional keyword once; no device tensor reads are added to decode. |
 | Main SFA INT8 cache | Already present; reuse it without changing quantization or attention kernels. |
-| KPool indexer INT8 cache | Missing from this pinned main despite existing in the release source. Port the source's INT8 support (`3e5155a13`, official release feature #20601): INT8 keys/queries, FP16 descales, managed cache pages and CANN `quant_mode=2`. Preserve main's TP row-sharding/exchange and BF16/FP8 dispatch. |
+| KPool indexer INT8 cache | Already native in this base (`536f084cc`, #22191): reuse managed INT8 keys/queries, FP16 descales and CANN `quant_mode=2`, including native TP/PCP handling. No custom hardware capability or duplicated indexer implementation. |
 | MoE routing entry | Already calls `torch_npu.npu_moe_gating_top_k(..., bias=...)` in the new router; no `device_op.py` change. |
 | Existing GLM support | Keep native floating attention/KDA, mHC, vision, MTP rotation and cache planning. Do not reintroduce the historical broad-range CT projection or KV-b recovery adaptations. |
 | A5 and diagnostic patches | Do not migrate A5 K-CG, generic Triton Mamba patches, old worker/profile patches or startup tracing. |
 
-The KPool INT8 addition also updates the A2/A3 hardware capability and the fused
-cache writer. Keys and their FP16 scales share managed physical pages, including
+The native KPool implementation manages the fused cache writer. Keys and their
+FP16 scales share managed physical pages, including
 padding and invalid-slot handling. The incomplete pool and KDA/SSM states retain
 their native floating types; C8 does not mean every model state becomes INT8.
 The INT8 operator must be present in the deployed CANN operator stack.
@@ -71,7 +71,7 @@ actual source and existing checkpoint; no re-quantization is part of migration.
 ```bash
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
 export MODEL=/path/to/GLM-5.3-Flash-MLP-W4A8-CT
-cd /path/to/A2-vllm-ascend-latest
+cd /path/to/vllm-ascend
 python -m pip install -e . --no-build-isolation --no-deps
 
 # Real GMM1 -> native clamp/SiLU -> dynamic A8 -> GMM2 vs CPU integer reference.
@@ -96,7 +96,6 @@ Basic eager startup, TP4 with EP enabled:
 ```bash
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
 export MODEL=/path/to/GLM-5.3-Flash-MLP-W4A8-CT
-export VLLM_USE_V2_MODEL_RUNNER=1
 
 vllm serve "$MODEL" \
   --served-model-name glm53-ct \
@@ -139,6 +138,12 @@ baseline disabled it. Missing MTP weights still fail the native checks.
 
 ## Automatic CPU loading acceleration
 
+`quantization/compressed_tensors_packed.py` owns common CT loading, INT4 layout
+conversion and bounded-memory expert post-processing. Model-specific mappings,
+checkpoint validation and indexed lookup live in `models/glm5next/ct_loader.py`;
+the common quantization module does not import GLM model code. The
+compressed-tensors unpacker is imported only when expanded output is requested.
+
 Compact CT INT4 weights are directly repacked on CPU without materializing the
 expanded INT8 matrix. GLM indexes compatible expert mappings instead of scanning
 every expert. Both optimizations apply automatically; no environment variable is
@@ -149,23 +154,29 @@ These optimizations do not accelerate checkpoint reads or graph capture.
 
 ## Local regression evidence and manual accuracy comparison
 
-CPU validation completed during migration:
+CPU validation after the 2026-12-02 rebase:
 
-- 128 pytest cases passed: CT pack/unpack/direct repack, metadata ordering,
+- 130 pytest cases passed: CT pack/unpack/direct repack, metadata ordering,
   bounds on temporary allocations, unchanged bias/scale bits and forced NZ
   dispatch, FLA old/new signatures, KPool BF16/FP8/INT8 with and without TP row
   slicing and cache-only updates. NPU/distributed launches are isolated in
-  these CPU tests.
+  these CPU tests. The upstream SiTU hardware gate remains in force; only
+  packed INT CT disables fused SiLU.
 - The actual paired vLLM `RoutedExperts` source passed 34 TP/EP subcases
   (expanded + compact storage, TP1/2/4/8 where supported by the fixture).
   Four additional subcases execute this branch's real GLM main/MTP loader
   methods against native expert loaders, with shared weight/scale fusion and
   indexed lookup and full-scan fallback. Distributed placement and initialization
-  are isolated; these do not substitute for NPU kernels.
-- Ten configuration type tests passed with the source methods and runtime
-  registry isolated on CPU. They cover standalone and mixed packed detection,
-  activation retention, compact MoE scheme selection and rejection of packed
-  W4A8 dense linears/static activations.
+  and the refit-aware copy dispatcher are isolated; these do not substitute
+  for NPU kernels.
+- Twenty configuration type tests passed by executing the real source methods
+  with runtime imports and scheme registration isolated on CPU. They cover
+  standalone/mixed packed metadata, compact MoE selection, rejection of packed
+  W4A8 dense linears/static activations, and native MXFP detection. Full runtime
+  configuration UTs still require the paired development stack.
+- Ruff check/format, Python AST parsing and `git diff --check` passed for the
+  changed sources. Full `format.sh ci` could not run locally because pre-commit
+  is not installed.
 
 Portable CPU subset:
 
@@ -202,9 +213,11 @@ comparison. Compare multiple rounds and per-question details against the old
 repository with the same weights. Successful health checks, CPU bit equality
 and a single text response do not establish MMMU-Pro accuracy parity.
 
-No local Git history was rewritten and no changes were made to the source
-repository. Before opening a PR, assign its number and add the required release
-fragment using `release_notes/TEMPLATE.yaml`. Suggested entries: support GLM
-CT packed W4A8 on A2/A3; retain bounded FLA decode lengths; support managed
-INT8 KPool cache on this main lane; enable CT CPU loading acceleration
-automatically and remove its environment-variable switch.
+The five local feature commits were rebased onto this upstream main. Their
+original head is retained as `backup/glm53-origin-rebase-20261202-fafd8fd0e`;
+no rewritten branch was pushed. The merge preserves upstream redundant-expert
+loading, MTP cache-scale mapping and native MXFP detection. Before opening a PR,
+assign its number and add the required release fragment using
+`release_notes/TEMPLATE.yaml`. Suggested entries: support GLM CT packed W4A8
+on A2/A3; retain bounded FLA decode lengths; enable automatic CT CPU loading
+acceleration. KPool INT8 is already an upstream feature at this base.

@@ -89,6 +89,7 @@ def test_cache_quantization_and_query_scales_follow_tp_row_slice(dtype, sharded,
                     "_symmetric_int8",
                     "_pool_key_indexer_fp8",
                     "num_cache_tensors",
+                    "enable_sparse_li_c8",
                 },
             )
         },
@@ -98,10 +99,13 @@ def test_cache_quantization_and_query_scales_follow_tp_row_slice(dtype, sharded,
     torch.nn.Module.__init__(op)
     op.topk_tokens, op.index_kpool, op.head_dim = 4, 4, 4
     op.k_cache = SimpleNamespace(dtype=dtype)
+    op.kpool_int8 = dtype == torch.int8
     assert op.num_cache_tensors == (1 if dtype == torch.bfloat16 else 2)
     op.topk_indices_buffer = torch.empty(2, 7, dtype=torch.int32)
     op.index_kpool_compress_ape = torch.zeros(4, 4)
-    op.k_norm = SimpleNamespace(eps=1e-6)
+    op.k_norm = SimpleNamespace(eps=1e-6, weight=None, bias=None)
+    op.wk_weights_proj = SimpleNamespace(weight=torch.eye(4, dtype=torch.bfloat16))
+    op.index_kpool_compress_gate = torch.eye(4, dtype=torch.bfloat16)
     op._norm_weight_f32 = op._norm_bias_f32 = None
     op._key_weight = op._gate_weight = torch.eye(4, dtype=torch.bfloat16)
     pooled = torch.tensor([[0, 0, 0, 0], [0.5, -1, 2, -3]], dtype=torch.bfloat16)

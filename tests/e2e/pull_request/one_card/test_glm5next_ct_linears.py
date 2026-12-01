@@ -8,8 +8,8 @@ import torch
 import torch_npu
 from vllm.model_executor.layers.linear import MergedColumnParallelLinear, RowParallelLinear
 
+from vllm_ascend.models.glm5next.ct_loader import glm5next_packed_mapping
 from vllm_ascend.quantization.configs.compressed_tensors_config import AscendCompressedTensorsConfig
-from vllm_ascend.quantization.glm5next import glm5next_packed_mapping
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
 
 

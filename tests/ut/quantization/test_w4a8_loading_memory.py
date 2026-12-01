@@ -7,6 +7,7 @@ Run directly to avoid the repository's global NPU mock fixtures.
 import ast
 import importlib.util
 import unittest
+from enum import Enum
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -18,6 +19,11 @@ from torch.utils._python_dispatch import TorchDispatchMode
 ROOT = Path(__file__).resolve().parents[3]
 
 
+class MoEActivation(str, Enum):
+    SILU = "silu"
+    SITU = "situ"
+
+
 def load_file(name, path):
     spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
@@ -25,7 +31,7 @@ def load_file(name, path):
     return module
 
 
-helper = load_file("ct_w4a8_numeric", ROOT / "vllm_ascend/quantization/compressed_tensors_w4a8.py")
+helper = load_file("ct_w4a8_numeric", ROOT / "vllm_ascend/quantization/compressed_tensors_packed.py")
 
 
 class FloatAllocations(TorchDispatchMode):
@@ -74,6 +80,9 @@ def extract_scheme(*extra_methods, **bindings):
     scope = dict(
         torch=torch,
         Any=object,
+        MoEActivation=MoEActivation,
+        get_current_hardware_profile=lambda: SimpleNamespace(supports=lambda capability: True),
+        HardwareCapability=SimpleNamespace(GMM1_SITU_QUANT_MSD="situ"),
         COMPRESSED_TENSORS_METHOD="compressed-tensors",
         process_expert_matrix=helper.process_expert_matrix,
         _INT4_VALUES_PER_BYTE=2,
@@ -111,11 +120,21 @@ class TestW4A8LoadingMemory(unittest.TestCase):
             if packed is not None:
                 method.is_ct_packed = packed
             fused = not (name == "compressed-tensors" and packed)
-            for activation in ("silu", SimpleNamespace(value="silu")):
+            for activation in ("silu", MoEActivation.SILU):
                 self.assertEqual(method.supports_fused_activation(activation), fused)
             self.assertTrue(method.supports_fused_activation("situ"))
             self.assertFalse(method.supports_fused_activation("gelu"))
             self.assertEqual(method.fused_activations, frozenset({"silu", "situ"}))
+
+    def test_upstream_situ_hardware_gate_is_preserved(self):
+        method = extract_scheme(get_current_hardware_profile=lambda: SimpleNamespace(supports=lambda capability: False))
+        method.quant_method = "compressed-tensors"
+        method.is_ct_packed = True
+        self.assertFalse(method.supports_fused_activation("situ"))
+        self.assertFalse(method.supports_fused_activation("silu"))
+        method.is_ct_packed = False
+        self.assertFalse(method.supports_fused_activation("situ"))
+        self.assertTrue(method.supports_fused_activation("silu"))
 
     def test_signed_nibble_known_bytes(self):
         codes = torch.tensor([[-8, -1, 0, 7], [7, 0, -1, -8]], dtype=torch.int8)
