@@ -180,7 +180,8 @@ class NPUModelRunner(GPUModelRunner):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         # Ascend-specific configurations
         self.ascend_config = get_ascend_config()
-        self._is_diffusion_gemma = vllm_config.model_config.architecture == "DiffusionGemmaForBlockDiffusion"
+        model_config = getattr(vllm_config, "model_config", None)
+        self._is_diffusion_gemma = getattr(model_config, "architecture", None) == "DiffusionGemmaForBlockDiffusion"
         if self._is_diffusion_gemma:
             if vllm_config.parallel_config.prefill_context_parallel_size > 1:
                 raise ValueError(

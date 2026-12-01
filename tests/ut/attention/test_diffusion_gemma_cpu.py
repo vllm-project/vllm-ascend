@@ -179,6 +179,7 @@ def test_diffusion_causal_fia_window_matches_upstream_boundary():
         ("DiffusionGemmaForBlockDiffusion", 2, 1, "Set --prefill-context-parallel-size to 1"),
         ("DiffusionGemmaForBlockDiffusion", 1, 2, "Set finegrained_tp_config.lmhead_tensor_parallel_size to 1"),
         ("Gemma4ForCausalLM", 2, 2, None),
+        (None, 2, 2, None),
     ],
 )
 def test_diffusion_parallel_config_is_validated_at_startup(architecture, pcp_size, lmhead_tp_size, error):
@@ -199,9 +200,8 @@ def test_diffusion_parallel_config_is_validated_at_startup(architecture, pcp_siz
         if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "self.sparse_kv_offload_manager"
     )
     code = compile(ast.Module(body=constructor.body[:end], type_ignores=[]), str(path), "exec")
-    config = SimpleNamespace(
-        model_config=SimpleNamespace(architecture=architecture),
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp_size),
-    )
+    config = SimpleNamespace(parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp_size))
+    if architecture is not None:
+        config.model_config = SimpleNamespace(architecture=architecture)
     with pytest.raises(ValueError, match=regex.escape(error)) if error else nullcontext():
         exec(code, {"self": SimpleNamespace(), "vllm_config": config, "get_ascend_config": get_ascend_config})
