@@ -54,7 +54,8 @@ def _speculator(**attributes):
     return speculator
 
 
-def test_set_attn_preserves_cache_group_order(monkeypatch):
+@pytest.mark.parametrize("builder_flags", [(False,), (True, True), (True, False)])
+def test_set_attn_preserves_cache_group_order(monkeypatch, builder_flags):
     draft_config = object()
     active_context = []
 
@@ -70,7 +71,14 @@ def test_set_attn_preserves_cache_group_order(monkeypatch):
     def parent_set_attn(self, *_args):
         assert active_context == [draft_config]
         self._context_slot_mappings = torch.zeros(2, dtype=torch.int64)
-        self.attn_groups = [[SimpleNamespace(backend=_BackendA)]]
+
+        def group(flag):
+            return SimpleNamespace(
+                backend=_BackendA,
+                get_metadata_builder=lambda _: SimpleNamespace(build_draft_full_metadata_on_replay=flag),
+            )
+
+        self.attn_groups = [[group(flag) for flag in builder_flags]]
 
     def get_layers(config, layer_type, names):
         assert active_context == [draft_config]
@@ -87,6 +95,7 @@ def test_set_attn_preserves_cache_group_order(monkeypatch):
     speculator.set_attn(None, cache, None, None, None)
 
     assert list(speculator.attn_backends) == ["draft.2", "draft.0"]
+    assert speculator._build_full_metadata_in_graph_manager is (bool(builder_flags) and all(builder_flags))
     assert speculator._context_slot_mappings.dtype == torch.int32
     assert active_context == []
 

@@ -851,6 +851,10 @@ class AscendDSAV41Impl:
 
 
 class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]):
+    # The draft graph manager builds metadata before replay. This builder
+    # updates the persistent buffers consumed by the captured graph.
+    build_draft_full_metadata_on_replay = True
+
     @classmethod
     def get_varlen_cudagraph_max_query_len(cls, vllm_config: VllmConfig, kv_cache_spec) -> int | None:
         # Every proposed row is written to the C2 ring before rejection. Keep
