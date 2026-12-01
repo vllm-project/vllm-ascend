@@ -4,10 +4,11 @@
 """Ascend-owned extensions for the upstream EPLB state."""
 
 import inspect
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import fields
 from datetime import timedelta
@@ -15,23 +16,29 @@ from typing import Any
 
 import numpy as np
 import torch
-from torch.distributed import all_reduce
+from torch.distributed import ReduceOp, all_gather_object, all_reduce
 from vllm.config.utils import hash_config_cached
 from vllm.distributed import get_ep_group, get_eplb_group
+from vllm.distributed import parallel_state as _parallel_state
 from vllm.distributed.eplb import eplb_state as _eplb_state
 from vllm.distributed.eplb.policy import AbstractEplbPolicy
 from vllm.distributed.parallel_state import (
+    get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
     in_the_same_node_as,
 )
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
+from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+from vllm.utils.network_utils import get_ip
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 from vllm_ascend.device.hardware_profile import MoECommPolicy, get_current_hardware_profile
 from vllm_ascend.distributed.eplb.eplb_communicator import AscendHixlEplbCommunicator, _HixlSession
+from vllm_ascend.distributed.eplb.placement import PlacementExporter
 from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
+from vllm_ascend.distributed.eplb.policy.factory import AscendDefaultEplbPolicy
 from vllm_ascend.distributed.eplb.tensor_ops import (
     build_expert_replica_routing_table,
     count_allgather_tokens,
@@ -67,6 +74,16 @@ def _upstream_from_mapping_accepts_valid_expert_count() -> bool:
     return "num_valid_physical_experts" in inspect.signature(_eplb_state.EplbState.from_mapping).parameters
 
 
+def _get_pp_topology() -> tuple[int, int, Any | None]:
+    if getattr(_parallel_state, "_PP", None) is None and get_pp_group is _parallel_state.get_pp_group:
+        return 0, 1, None
+    try:
+        pp_group = get_pp_group()
+    except AssertionError:
+        return 0, 1, None
+    return pp_group.rank_in_group, pp_group.world_size, getattr(pp_group, "cpu_group", None)
+
+
 class AscendEplbLayerState(_eplb_state.EplbLayerState):
     """EPLB layer state with a graph-stable replica routing table."""
 
@@ -75,9 +92,11 @@ class AscendEplbLayerState(_eplb_state.EplbLayerState):
         self.expert_replica_routing_table: torch.Tensor | None = None
         self.allgather_expert_replica_routing_table: torch.Tensor | None = None
         self.allgather_record_tensor: torch.Tensor | None = None
+        self.allgather_source_record_tensor: torch.Tensor | None = None
         self.allgather_source_is_padding: torch.Tensor | None = None
         self.local_expert_start = 0
         self.local_expert_count = 0
+        self.load_recording_enabled = True
 
     @classmethod
     def from_upstream(
@@ -126,7 +145,23 @@ class AscendEplbLayerState(_eplb_state.EplbLayerState):
         all_gather_mask: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> None:
         """Record MRV2 load, constructing and gathering source eligibility when needed."""
+        if not self.load_recording_enabled:
+            return
         local_load = None
+        if (
+            all_gather_mask is None
+            and self.allgather_record_tensor is not None
+            and self.should_record_tensor is not None
+        ):
+            # Operator counts bypass the per-source phase filter. Poison the
+            # gathered slot decision so this mixed AllGather/MC2 step cannot
+            # commit the MC2 counts behind a gathered decision at rearrange
+            # time; the host flags decide instead. Gating by the recording
+            # flag keeps suppressed or bypass forwards from poisoning the
+            # decision of the real step that shares this slot.
+            decision = self.allgather_record_tensor
+            poison = torch.where(self.should_record_tensor, torch.full_like(decision, -2), decision)
+            decision.copy_(poison)
         if all_gather_mask is not None:
             assert self.num_unpadded_tokens_tensors is not None and self.should_record_tensor is not None
             num_unpadded_tokens = self.num_unpadded_tokens_tensors[dbo_current_ubatch_id()]
@@ -150,10 +185,14 @@ class AscendEplbLayerState(_eplb_state.EplbLayerState):
                 is_padding = self.allgather_source_is_padding
                 if is_padding is None:
                     is_padding = getattr(forward_context, "is_padding", None)
+                source_record = self.allgather_source_record_tensor
+                if source_record is None:
+                    source_record = self.should_record_tensor
                 token_mask = make_allgather_mask(
                     num_source_tokens,
                     num_unpadded_tokens,
-                    self.should_record_tensor,
+                    # Each source keeps its own phase match in the gathered mask.
+                    source_record,
                     is_padding=is_padding,
                     tp_size=get_tensor_model_parallel_world_size() if is_sequence_parallel else 1,
                     tp_rank=get_tensor_model_parallel_rank() if is_sequence_parallel else 0,
@@ -162,10 +201,24 @@ class AscendEplbLayerState(_eplb_state.EplbLayerState):
                 slots[ubatch] = token_mask
             local_load = count_allgather_tokens(topk_ids, token_mask, self.local_expert_start, self.local_expert_count)
             assert self.allgather_record_tensor is not None
-            torch.maximum(
-                self.allgather_record_tensor,
-                token_mask.any().to(torch.int32),
-                out=self.allgather_record_tensor,
+            # Raise the gathered decision only while the step is still purely
+            # AllGather (>= -1): an MC2 layer of the same step has already
+            # dropped it to -2, and its unfiltered counts must not ride a
+            # gathered 1. A forward with a matching source always updates the
+            # decision; a step evaluated without one writes 0 only when the
+            # controller actually selected it for recording (should_record),
+            # so suppressed warmup/capture forwards never move the decision
+            # away from its -1 unset value. Device side only; the value is
+            # read once per rearrangement.
+            decision = self.allgather_record_tensor
+            has_source = token_mask.any()
+            update = torch.maximum(decision, has_source.to(torch.int32))
+            decision.copy_(
+                torch.where(
+                    (has_source | self.should_record_tensor) & (decision >= -1),
+                    update,
+                    decision,
+                )
             )
         if expert_tokens is None:
             raise RuntimeError("MRV2 EPLB requires operator-provided expert counts")
@@ -173,8 +226,12 @@ class AscendEplbLayerState(_eplb_state.EplbLayerState):
         record_enabled = self.should_record_tensor
         if local_load is not None:
             expert_tokens = local_load
-            assert self.allgather_record_tensor is not None
-            record_enabled = self.allgather_record_tensor > 0
+            # Source-filtered counts are recorded whenever this forward has a
+            # matching source, even if an MC2 layer of the same step has
+            # poisoned the gathered decision to -2: the slot is decided from
+            # the host flags at rearrangement time. has_source already covers
+            # suppressed forwards, whose source mask is all False.
+            record_enabled = has_source
             group_list_type = 1
         if expert_load_view is None or record_enabled is None:
             raise RuntimeError("MRV2 EPLB load-recording state is not initialized")
@@ -273,23 +330,67 @@ class AscendEplbState(_eplb_state.EplbState):
         policy: AbstractEplbPolicy | None = None,
     ) -> None:
         super().__init__(parallel_config, device)
+        if policy is None and parallel_config.eplb_config.policy == "default":
+            policy = AscendDefaultEplbPolicy()
         self._configured_policy = policy
         if policy is not None:
             self.policy = policy
-        self._has_fresh_recorded_load = False
+        self.static_mode = False
         self._is_load_sampling_step = False
-        self._should_collect_local_load = False
         self.allgather_record_tensor: torch.Tensor | None = None
-        self._uses_phase_filter = False
+        self.allgather_source_record_tensor: torch.Tensor | None = None
+        self._slot_gathered: torch.Tensor | None = None
+        self._load_collection_phase_matched = True
         self._stop_async = threading.Event()
         self._suspended = False
         self._close_error: Exception | None = None
         self._hixl_session: _HixlSession | None = None
+        self._exporter: PlacementExporter | None = None
+        self._placement_model_roles: dict[str, str] = {}
         # vLLM main renamed ``EplbState.cuda_device_index`` to ``device_index``
         # (and passes it to EplbModelState on add_model), so keep both lanes
         # pointing at the attribute upstream actually reads.
         if self.device_index is None:
-            self.device_index = torch.accelerator.current_device_index()
+            with suppress(RuntimeError):
+                self.device_index = torch.accelerator.current_device_index()
+
+    def register_static_log_model(
+        self,
+        model: Any,
+        model_config: Any,
+        load_buf: torch.Tensor,
+        p2l: torch.Tensor,
+        l2p: torch.Tensor,
+        rep: torch.Tensor,
+        model_name: str | None = None,
+    ) -> None:
+        self.static_mode, self.is_async = True, False
+        self.expert_rearrangement_step_interval = sys.maxsize
+        ubatches = max(1, int(getattr(self.parallel_config, "num_ubatches", 1) or 1))
+        unpadded = [torch.zeros((), dtype=torch.int32, device=self.device) for _ in range(ubatches)]
+        self._propagate_shared_tensors(model, unpadded)
+        if self.should_record_tensor is not None:
+            self.should_record_tensor.fill_(False)
+        if self.allgather_source_record_tensor is not None:
+            self.allgather_source_record_tensor.fill_(False)
+        self.model_states[hash_config_cached(model_config)] = _eplb_state.EplbModelState(
+            physical_to_logical_map=p2l,
+            physical_to_logical_map_buffer=p2l,
+            logical_to_physical_map=l2p,
+            logical_replica_count=rep,
+            expert_load_pass=load_buf,
+            expert_load_pass_buffer=load_buf,
+            expert_load_window=load_buf.unsqueeze(0).clone(),
+            last_expert_load=torch.empty((0, 0), dtype=torch.int64, device=self.device),
+            model_name=model_name or model_config.model,
+            model=model,
+            expert_buffer=None,
+            rebalanced=False,
+            eplb_stats=None,
+            device_index=self.device_index,
+            communicator=None,  # type: ignore[arg-type]
+            num_unpadded_tokens_tensors=unpadded,
+        )
 
     @property
     def uses_custom_load_stats(self) -> bool:
@@ -318,8 +419,144 @@ class AscendEplbState(_eplb_state.EplbState):
         key = hash_config_cached(model_config)
         model_state = self.model_states[key]
         model_state._allgather_physical_map = model_state.physical_to_logical_map.clone()
-        if self.uses_custom_load_stats:
-            self._initialize_load_stats_state(model_state)
+        self._initialize_load_stats_state(model_state)
+        role = "draft" if model_name is not None else "target"
+        roles = getattr(self, "_placement_model_roles", None)
+        if roles is None:
+            roles = {}
+            self._placement_model_roles = roles
+        roles[key] = role
+        exporter = getattr(self, "_exporter", None)
+        if exporter is not None and exporter.is_stage_leader:
+            with gpu_sync_allowed():
+                model_state._placement_export_map = model_state.physical_to_logical_map.to("cpu", copy=True)
+            model_state._on_placement_layer_committed = lambda r=role: exporter.mark_committed(r)
+
+    def enable_placement_export(self, path: str) -> None:
+        if getattr(self, "model_states", None):
+            raise RuntimeError("EPLB placement export must be configured before registering models.")
+        if not torch.distributed.is_initialized():
+            raise RuntimeError("EPLB placement export requires initialized distributed worker groups.")
+        ep_group = get_ep_group()
+        pp_rank, pp_size, _ = _get_pp_topology()
+        if ep_group.world_size * pp_size != torch.distributed.get_world_size():
+            raise ValueError("EPLB placement export requires one EP group per PP stage covering all worker ranks.")
+        self._placement_model_roles = {}
+        self._exporter = PlacementExporter(
+            ep_size=ep_group.world_size,
+            pp_rank=pp_rank,
+            pp_size=pp_size,
+            is_stage_leader=ep_group.rank_in_group == 0,
+            path=path,
+        )
+
+    def _get_role_model_state(self, role: str) -> Any | None:
+        roles = getattr(self, "_placement_model_roles", {})
+        return next((ms for key, ms in self.model_states.items() if roles.get(key) == role), None)
+
+    def _build_local_role_entry(self, role: str) -> dict[str, Any] | None:
+        ms = self._get_role_model_state(role)
+        export_map = None if ms is None else getattr(ms, "_placement_export_map", None)
+        if ms is None or export_map is None:
+            return None
+        num_logical = int(ms.model.num_logical_experts)
+        return {
+            "num_logical_experts": num_logical,
+            "num_redundant_experts": int(ms.model.num_physical_experts) - num_logical,
+            "physical_to_logical_map": export_map.tolist(),
+        }
+
+    def setup_pp_placement_export(self) -> None:
+        exporter = getattr(self, "_exporter", None)
+        if exporter is None or not exporter.is_stage_leader:
+            return
+        pp_rank, pp_size, pp_cpu_group = _get_pp_topology()
+        if pp_size <= 1 or exporter._listener is not None or exporter._endpoint is not None:
+            return
+        if pp_cpu_group is None:
+            raise RuntimeError("PP CPU group is required for multi-stage EPLB placement export.")
+        endpoint = exporter.start_pp_listener(get_ip()) if pp_rank == 0 else None
+        local_stage = {
+            "pp_rank": pp_rank,
+            "target": self._build_local_role_entry("target"),
+            "draft": self._build_local_role_entry("draft"),
+            "endpoint": endpoint,
+        }
+        gathered: list[Any] = [None] * pp_size
+        all_gather_object(gathered, local_stage, group=pp_cpu_group)
+        same_node = False
+        with suppress(Exception):
+            same_node_flags = in_the_same_node_as(pp_cpu_group, 0)
+            same_node = pp_rank != 0 and bool(same_node_flags[pp_rank])
+        exporter.configure_pp_stages(gathered, same_node)
+
+    def _compute_model_window_ratio_stats(
+        self,
+        model_state: Any | None,
+        included_steps: torch.Tensor | None = None,
+    ) -> tuple[float, int] | None:
+        window = None if model_state is None else getattr(model_state, "expert_load_window", None)
+        if window is None:
+            return None
+        ep_group = get_ep_group()
+        ep_size = ep_group.world_size
+        if ep_size < 1 or window.shape[-1] % ep_size != 0:
+            return None
+        slots = window.shape[-1] // ep_size
+        local_slice = slice(ep_group.rank_in_group * slots, (ep_group.rank_in_group + 1) * slots)
+        if included_steps is not None:
+            if included_steps.numel() == 0:
+                return None
+            phys_slots = self._physical_load_sample_slots[included_steps]
+            local_load = torch.zeros(
+                (included_steps.numel(), window.shape[1]), dtype=torch.float32, device=window.device
+            )
+            mask = phys_slots >= 0
+            if mask.any():
+                selected = window.index_select(0, phys_slots[mask].to(window.device))[:, :, local_slice]
+                local_load[mask.to(window.device)] = selected.sum(dim=-1, dtype=torch.float32)
+        else:
+            local_load = window[:, :, local_slice].sum(dim=-1, dtype=torch.float32)
+        if ep_size == 1:
+            with gpu_sync_allowed():
+                count = int((local_load > 0).sum().item())
+            return (float(count), count) if count > 0 else None
+        # Reuse the foreground EP communicator; the ``eplb`` HCCL group is
+        # lazily allocated and would cost hundreds of MB on NPU.
+        max_load, sum_load = local_load.clone(), local_load.clone()
+        all_reduce(max_load, op=ReduceOp.MAX, group=ep_group.device_group)
+        all_reduce(sum_load, op=ReduceOp.SUM, group=ep_group.device_group)
+        mean_load = sum_load / float(ep_size)
+        valid = mean_load > 0
+        ratios = torch.where(valid, max_load.double() / mean_load.double().clamp_min(1e-12), 0.0)
+        with gpu_sync_allowed():
+            ratio_sum, valid_count = torch.stack((ratios.sum(), valid.sum().double())).tolist()
+        count = int(valid_count)
+        return (float(ratio_sum), count) if count > 0 else None
+
+    def _maybe_evaluate_and_export_placement(self, included_steps: torch.Tensor | None = None) -> None:
+        exporter = getattr(self, "_exporter", None)
+        if exporter is None:
+            return
+        target_stats = self._compute_model_window_ratio_stats(self._get_role_model_state("target"), included_steps)
+        draft_stats = self._compute_model_window_ratio_stats(self._get_role_model_state("draft"), included_steps)
+        if target_stats is None and draft_stats is None:
+            return
+        if not exporter.is_stage_leader:
+            if exporter.pp_size == 1 and target_stats is not None:
+                ratio = target_stats[0] / target_stats[1]
+                if exporter.min_peak_to_mean_ratio is None or ratio < exporter.min_peak_to_mean_ratio:
+                    exporter.min_peak_to_mean_ratio = ratio
+            return
+        try:
+            exporter.publish_evaluation(
+                target_stats=target_stats,
+                target_entry=self._build_local_role_entry("target"),
+                draft_stats=draft_stats,
+                draft_entry=self._build_local_role_entry("draft"),
+            )
+        except (OSError, EOFError, ValueError):
+            logger.exception("Could not export committed EPLB placement")
 
     def _propagate_shared_tensors(self, model, num_unpadded_tokens_tensors) -> None:
         super()._propagate_shared_tensors(model, num_unpadded_tokens_tensors)
@@ -329,9 +566,18 @@ class AscendEplbState(_eplb_state.EplbState):
             return
         if self.allgather_record_tensor is None:
             self.allgather_record_tensor = torch.full((), -1, dtype=torch.int32, device=self.device)
+            self._slot_gathered = torch.full(
+                (self.expert_load_window_size,),
+                -1,
+                dtype=torch.int32,
+                device=self.device,
+            )
+        if self.allgather_source_record_tensor is None:
+            self.allgather_source_record_tensor = torch.ones((), dtype=torch.bool, device=self.device)
         for layer in model.moe_layers:
             if isinstance(layer.eplb_state, AscendEplbLayerState):
                 layer.eplb_state.allgather_record_tensor = self.allgather_record_tensor
+                layer.eplb_state.allgather_source_record_tensor = self.allgather_source_record_tensor
 
     def wait_for_rearrangement(self, stream) -> bool:
         """Allow an idle worker to stop without recording a fake device event."""
@@ -357,6 +603,9 @@ class AscendEplbState(_eplb_state.EplbState):
                 if worker.is_alive():
                     raise TimeoutError("EPLB background worker could not be stopped; worker must terminate")
                 self.async_worker = None
+            exporter = getattr(self, "_exporter", None)
+            if exporter is not None:
+                exporter.close()
             if self._hixl_session is not None:
                 self._hixl_session.close()
         except Exception as error:
@@ -389,17 +638,30 @@ class AscendEplbState(_eplb_state.EplbState):
             super().start_async_loop(*args, **kwargs)
 
     def _initialize_load_stats_state(self, model_state: Any) -> None:
-        model_state._last_committed_mean_ratios = np.full(
-            model_state.model.num_moe_layers,
-            np.nan,
-        )
+        if self.uses_custom_load_stats:
+            model_state._last_committed_mean_ratios = np.full(
+                model_state.model.num_moe_layers,
+                np.nan,
+            )
         model_state._load_mapping_generation = 0
         model_state._observed_load_mapping_generation = 0
-        if hasattr(self, "_local_load_collection_mask"):
+        if hasattr(self, "_slot_active"):
             return
-        self._local_load_collection_mask = torch.zeros(
+        self._slot_active = torch.zeros(
             self.expert_load_window_size,
             dtype=torch.int32,
+            device="cpu",
+        )
+        self._slot_out_of_phase = torch.zeros(
+            self.expert_load_window_size,
+            dtype=torch.int32,
+            device="cpu",
+        )
+        # Slots booked since the last rearrange(); decides whether the window
+        # still holds a sample this interval has not already rearranged on.
+        self._slot_booked = torch.zeros(
+            self.expert_load_window_size,
+            dtype=torch.bool,
             device="cpu",
         )
         self._physical_load_sample_slots = torch.full(
@@ -443,8 +705,13 @@ class AscendEplbState(_eplb_state.EplbState):
         )
         if not mapping_changed:
             return
-        self._local_load_collection_mask.zero_()
+        self._slot_active.zero_()
+        self._slot_out_of_phase.zero_()
+        self._slot_booked.zero_()
         self._physical_load_sample_slots.fill_(-1)
+        slot_gathered = getattr(self, "_slot_gathered", None)
+        if slot_gathered is not None:
+            slot_gathered.fill_(-1)
         self._num_recorded_load_steps = 0
         self._load_stats_window_start_index = 0
         self._load_stats_window_write_index = 0
@@ -478,6 +745,27 @@ class AscendEplbState(_eplb_state.EplbState):
         )
         return PreparedLoadStats(logical_values[..., :-1], physical_stats.sample_counts)
 
+    def _record_load_slot(self, is_dummy: bool) -> None:
+        """Book the window slot that the upstream step writes next."""
+        self._discard_samples_from_old_mapping()
+        index = self._load_stats_window_write_index
+        active = not is_dummy
+        self._slot_active[index] = int(active)
+        self._slot_out_of_phase[index] = int(active and not self._load_collection_phase_matched)
+        self._slot_booked[index] = True
+        self._physical_load_sample_slots[index] = self.expert_load_window_step
+        slot_gathered = getattr(self, "_slot_gathered", None)
+        if slot_gathered is not None:
+            # Device to device only: the value is read once per rearrangement.
+            slot_gathered[index].copy_(self.allgather_record_tensor)
+        if self._num_recorded_load_steps < self.expert_load_window_size:
+            self._num_recorded_load_steps += 1
+        else:
+            self._load_stats_window_start_index = (
+                self._load_stats_window_start_index + 1
+            ) % self.expert_load_window_size
+        self._load_stats_window_write_index = (index + 1) % self.expert_load_window_size
+
     def step(
         self,
         is_dummy: bool = False,
@@ -488,45 +776,126 @@ class AscendEplbState(_eplb_state.EplbState):
         self.raise_if_close_failed()
         if self._hixl_session is not None:
             _raise_if_async_worker_stopped(self)
-        is_sampling = getattr(self, "_is_load_sampling_step", False) and not is_profile
-        should_collect = getattr(self, "_should_collect_local_load", False)
-        allgather_record = getattr(self, "allgather_record_tensor", None)
-        if is_sampling and allgather_record is not None:
-            if is_dummy or getattr(self, "_uses_phase_filter", False):
-                # A source-idle owner can still execute remote tokens. The
-                # device decision also preserves phase filtering under replay.
-                gathered = int(allgather_record.item())
-                if gathered >= 0:
-                    should_collect = gathered != 0
-                    if should_collect:
-                        is_dummy = False
-            if not is_dummy and should_collect:
-                self._has_fresh_recorded_load = True
-        is_sampling = is_sampling and not is_dummy
+        is_sampling = self._is_load_sampling_step and not is_profile
         self._is_load_sampling_step = False
-        self._should_collect_local_load = False
-        if self.uses_custom_load_stats:
-            self._discard_samples_from_old_mapping()
-            if not is_profile:
-                index = self._load_stats_window_write_index
-                has_sample = is_sampling and should_collect
-                self._local_load_collection_mask[index] = has_sample
-                self._physical_load_sample_slots[index] = self.expert_load_window_step if has_sample else -1
-                if self._num_recorded_load_steps < self.expert_load_window_size:
-                    self._num_recorded_load_steps += 1
-                else:
-                    self._load_stats_window_start_index = (
-                        self._load_stats_window_start_index + 1
-                    ) % self.expert_load_window_size
-                self._load_stats_window_write_index = (index + 1) % self.expert_load_window_size
+        if is_sampling:
+            # Expert counts come from the rank that executes the tokens, so an
+            # idle DP rank holds load sent by the other ranks. Every rank writes
+            # its window slot, which keeps the window position equal across
+            # ranks. Which slots hold complete load is decided when rearranging.
+            self._record_load_slot(is_dummy)
         super().step(
-            is_dummy=is_dummy,
+            is_dummy=False if is_sampling else is_dummy,
             is_profile=is_profile,
             log_stats=log_stats,
         )
 
+    def _sync_load_pass(self, *args: Any, **kwargs: Any) -> list[torch.Tensor]:
+        """Observability hook point; upstream owns the behaviour.
+
+        Upstream ``EplbState.step`` calls this only on balancedness logging
+        steps and uses the returned, already reduced load pass. The metric
+        provider can only hook ``vllm_ascend`` symbols, so this pass-through
+        override exists solely to expose that call point to it.
+        """
+        widths = {ms.expert_load_pass.shape[1] for ms in self.model_states.values()}
+        if len(widths) > 1:
+            return [self._allreduce_list([ms.expert_load_pass.clone()])[0] for ms in self.model_states.values()]
+        return super()._sync_load_pass(*args, **kwargs)
+
+    def _all_reduce_sum(self, value: torch.Tensor) -> None:
+        """Sum ``value`` over the EP group in place."""
+        ep_group = get_ep_group()
+        cpu_group = getattr(ep_group, "cpu_group", None)
+        if cpu_group is not None:
+            if cpu_group.size() > 1:
+                all_reduce(value, group=cpu_group)
+            return
+        device_group = ep_group.device_group
+        if device_group.size() <= 1:
+            return
+        reduced = value.to(self.device)
+        all_reduce(reduced, group=device_group)
+        with gpu_sync_allowed():
+            value.copy_(reduced.cpu())
+
+    def _reduce_load_slots(self) -> torch.Tensor:
+        """Return per-slot ``[active ranks, active ranks outside the phase]``.
+
+        Every rank calls this at the same rearrangement, so all of them read the
+        same reduced flags and take the same branch without reading or reducing
+        the device load window.
+        """
+        step_indices = self._ordered_load_step_indices()
+        flags = torch.stack(
+            (
+                self._slot_active[step_indices],
+                self._slot_out_of_phase[step_indices],
+            )
+        )
+        self._all_reduce_sum(flags)
+        return flags
+
+    def _included_load_slots(self, flags: torch.Tensor) -> torch.Tensor:
+        """Return the slots whose load is complete.
+
+        A slot is complete when some rank scheduled tokens on it and no active
+        rank was outside the collection phase. Owner counts cannot tell which DP
+        rank sent a token, so a slot that mixes phases across ranks is dropped.
+        On the AllGather path the gathered source eligibility of the slot
+        decides instead: it is equal on every rank and filters by the phase of
+        each source. A gathered value of -2 marks a step that mixed AllGather
+        and MC2 layers; the MC2 counts bypass the source filter, so the host
+        flags decide and the gathered value never overrides them. All-zero load
+        windows are handled on the host by each policy.
+        """
+        active, out_of_phase = flags
+        included = (active > 0) & (out_of_phase == 0)
+        slot_gathered = getattr(self, "_slot_gathered", None)
+        if slot_gathered is not None:
+            # Read once per rearrangement; the gathered values are equal on
+            # every rank, so this needs no reduction.
+            with gpu_sync_allowed():
+                gathered = slot_gathered[self._ordered_load_step_indices()].cpu()
+            included = torch.where(gathered >= 0, gathered > 0, included)
+        return included
+
+    def _log_window_selection(self, flags: torch.Tensor, included: torch.Tensor) -> None:
+        active = flags[0] > 0
+        if get_ep_group().device_group.rank() != 0:
+            return
+        if included.any():
+            logger.info(
+                "EPLB load window: %d slots collected, %d slots with active ranks dropped",
+                int(included.sum()),
+                int((active & ~included).sum()),
+            )
+        else:
+            logger.info(
+                "EPLB skips rearrangement: the load window holds no complete sample (%d slots dropped)",
+                int(active.sum()),
+            )
+
+    def _zero_excluded_slots(self, included: torch.Tensor) -> None:
+        # Keep by physical row instead of filtering recorded slots: a committed
+        # draft-only rearrangement resets the slot table without zeroing the
+        # target window, and those stale rows must not survive into the full
+        # window sum the default policy reads.
+        keep = torch.zeros(self.expert_load_window_size, dtype=torch.bool)
+        rows = self._physical_load_sample_slots[self._ordered_load_step_indices()][included]
+        rows = rows[rows >= 0]
+        keep[rows] = True
+        excluded = torch.arange(self.expert_load_window_size)[~keep]
+        if excluded.numel() == 0:
+            return
+        with gpu_sync_allowed():
+            device_rows = excluded.to(self.device, non_blocking=True)
+        for model_state in self.model_states.values():
+            model_state.expert_load_window.index_fill_(0, device_rows, 0)
+
     def collect_global_load_stats(
         self,
+        included_slots: torch.Tensor | None = None,
     ) -> dict[str, PreparedLoadStats] | None:
         """Prepare and reduce policy statistics on a shared time axis."""
         prepare_load_stats = getattr(self.policy, "prepare_local_load_stats", None)
@@ -535,36 +904,49 @@ class AscendEplbState(_eplb_state.EplbState):
         self._discard_samples_from_old_mapping()
         if self._num_recorded_load_steps == 0:
             return None
-
-        group = get_eplb_group()
-        step_indices = self._ordered_load_step_indices()
-        rank_counts = self._local_load_collection_mask[step_indices].clone()
-        all_reduce(rank_counts, group=group.cpu_group)
-        included_steps = step_indices[rank_counts > 0]
-        if included_steps.numel() == 0:
+        if included_slots is None:
+            included_slots = self._included_load_slots(self._reduce_load_slots())
+        if not included_slots.any():
             return None
+
+        accepts_slot_indices = "slot_indices" in inspect.signature(prepare_load_stats).parameters
+        step_indices = self._ordered_load_step_indices()
+        included_steps = step_indices[included_slots]
+        physical_slots = self._physical_load_sample_slots[included_steps]
+        all_slots_written = bool((physical_slots >= 0).all())
+        # Reuse the foreground EP HCCL communicator (same group ranks as EPLB)
+        # instead of lazily initializing a separate ``eplb`` HCCL communicator
+        # at rearrangement time.
+        ep_group = get_ep_group()
 
         local_stats: dict[str, PreparedLoadStats] = {}
         for model_key, model_state in self.model_states.items():
-            physical_slots = self._physical_load_sample_slots[included_steps]
-            physical_samples = model_state.expert_load_window.new_zeros(
-                (
-                    included_steps.numel(),
-                    *model_state.expert_load_window.shape[1:],
+            window = model_state.expert_load_window
+            if all_slots_written:
+                device_slots = physical_slots.to(window.device, non_blocking=True)
+                if accepts_slot_indices:
+                    physical_stats = prepare_load_stats(window, slot_indices=device_slots)
+                else:
+                    physical_stats = prepare_load_stats(window.index_select(0, device_slots))
+            else:
+                physical_samples = window.new_zeros(
+                    (
+                        included_steps.numel(),
+                        *window.shape[1:],
+                    )
                 )
-            )
-            local_mask = physical_slots >= 0
-            if local_mask.any():
-                device_mask = local_mask.to(physical_samples.device)
-                device_slots = physical_slots[local_mask].to(physical_samples.device)
-                physical_samples[device_mask] = model_state.expert_load_window.index_select(0, device_slots)
-            physical_stats = prepare_load_stats(physical_samples)
+                local_mask = physical_slots >= 0
+                if local_mask.any():
+                    device_mask = local_mask.to(window.device, non_blocking=True)
+                    device_slots = physical_slots[local_mask].to(window.device, non_blocking=True)
+                    physical_samples[device_mask] = window.index_select(0, device_slots)
+                physical_stats = prepare_load_stats(physical_samples)
             local_stats[model_key] = self._map_physical_stats_to_logical(model_state, physical_stats)
 
         flat_values = [stats.values.reshape(-1, stats.values.shape[-1]) for stats in local_stats.values()]
         row_counts = [values.shape[0] for values in flat_values]
         reduced = torch.cat(flat_values)
-        all_reduce(reduced, group=group.device_group)
+        all_reduce(reduced, group=ep_group.device_group)
         split_values = reduced.split(row_counts)
         return {
             model_key: PreparedLoadStats(
@@ -595,57 +977,57 @@ class AscendEplbState(_eplb_state.EplbState):
             model_state.rebalanced = True
         self.rearrange_event.record()
 
-    def _has_global_fresh_recorded_load(self) -> bool:
-        """Synchronize whether any EP rank recorded load since rearranging."""
-        ep_group = get_ep_group()
-        cpu_group = getattr(ep_group, "cpu_group", None)
-        if cpu_group is not None:
-            if cpu_group.size() <= 1:
-                return self._has_fresh_recorded_load
-            flag = torch.tensor(
-                (self._has_fresh_recorded_load,),
-                dtype=torch.int32,
-                device="cpu",
-            )
-            all_reduce(flag, group=cpu_group)
-            return bool(flag.item())
-
-        device_group = ep_group.device_group
-        if device_group.size() <= 1:
-            return self._has_fresh_recorded_load
-        flag = torch.tensor(
-            (self._has_fresh_recorded_load,),
-            dtype=torch.int32,
-            device=self.device,
-        )
-        all_reduce(flag, group=device_group)
-        return bool(flag.item())
-
     def rearrange(
         self,
         is_profile: bool = False,
         rank_mapping: dict[int, int] | None = None,
     ) -> torch.Tensor | None:
-        if self._suspended:
+        if self._suspended or getattr(self, "static_mode", False):
             return None
+        included = None
+        if not is_profile and rank_mapping is None and not self.parallel_config.enable_elastic_ep:
+            # Load recorded under a placement that has since been committed says
+            # nothing about the current one.
+            self._discard_samples_from_old_mapping()
+            # One reduction per rearrangement decides the window on every rank
+            # alike, so a mixed-phase or empty window never reaches a policy.
+            flags = self._reduce_load_slots()
+            included = self._included_load_slots(flags)
+            booked = self._slot_booked[self._ordered_load_step_indices()]
+            self._slot_booked.zero_()
+            if not included.any():
+                self._log_window_selection(flags, included)
+                return None
+            # Slots written by earlier intervals stay included while the window
+            # is larger than the step interval; rearranging on those stale slots
+            # would repeat the same placement with no fresh load.
+            if not bool((booked & included).any()):
+                if get_ep_group().device_group.rank() == 0:
+                    logger.info("EPLB skips rearrangement: no new slots were booked since the last one")
+                return None
+            self._log_window_selection(flags, included)
         use_custom_async_stats = (
             self.is_async and not is_profile and rank_mapping is None and self.uses_custom_load_stats
         )
-        should_gate = (
-            hasattr(self, "_has_fresh_recorded_load")
-            and not is_profile
-            and rank_mapping is None
-            and not self.parallel_config.enable_elastic_ep
-        )
-        if should_gate and not self._has_global_fresh_recorded_load():
-            return None
-
         if use_custom_async_stats:
-            global_load_stats = self.collect_global_load_stats()
+            global_load_stats = self.collect_global_load_stats(included)
             if global_load_stats is not None:
+                if getattr(self, "_exporter", None) is not None:
+                    self._maybe_evaluate_and_export_placement(
+                        included_steps=None if included is None else self._ordered_load_step_indices()[included]
+                    )
                 self.publish_async_load_stats(global_load_stats)
             result = None
         else:
+            if getattr(self, "_exporter", None) is not None and not is_profile and rank_mapping is None:
+                # Elastic EP bypasses the gate above and holds no slot flags,
+                # so its export evaluates the full window; its commits clear
+                # the windows through refresh_model_routing_tables anyway.
+                self._maybe_evaluate_and_export_placement(
+                    included_steps=None if included is None else self._ordered_load_step_indices()[included]
+                )
+            if included is not None:
+                self._zero_excluded_slots(included)
             result = super().rearrange(
                 is_profile=is_profile,
                 rank_mapping=rank_mapping,
@@ -653,8 +1035,6 @@ class AscendEplbState(_eplb_state.EplbState):
         if not is_profile and not self.is_async:
             for model_state in self.model_states.values():
                 refresh_model_routing_tables(model_state)
-        if not is_profile:
-            self._has_fresh_recorded_load = False
         return result
 
     def drain_async(self) -> None:
@@ -753,14 +1133,17 @@ class AscendEplbState(_eplb_state.EplbState):
             if num_valid_physical_experts is None:
                 raise TypeError("num_valid_physical_experts is required by the selected vLLM release mapping contract")
             from_mapping_kwargs["num_valid_physical_experts"] = num_valid_physical_experts
+        if policy is None and parallel_config.eplb_config.policy == "default":
+            # Resolve like ``__init__`` does, or the upstream state would
+            # configure its own default policy and get reset to None below.
+            policy = AscendDefaultEplbPolicy()
         with _configured_upstream_policy(parallel_config.eplb_config.policy, policy):
             state = super().from_mapping(**from_mapping_kwargs)
         state._configured_policy = policy
         if policy is not None:
             state.policy = policy
-        if state.uses_custom_load_stats:
-            for model_state in state.model_states.values():
-                state._initialize_load_stats_state(model_state)
+        for model_state in state.model_states.values():
+            state._initialize_load_stats_state(model_state)
         for model_state in state.model_states.values():
             refresh_model_routing_tables(model_state)
             # Elastic EP builds the state here instead of through add_model, so
