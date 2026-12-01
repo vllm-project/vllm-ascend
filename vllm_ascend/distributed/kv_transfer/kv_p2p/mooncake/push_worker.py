@@ -8,6 +8,7 @@ import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import wait as wait_futures
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import Any
 
 import msgspec
@@ -51,11 +52,12 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     get_layerwise_reuse_layout,
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import (
+    _resolve_batch_arrays_fn,
     batch_transfer_sync_write,
 )
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
     as_uint64_transfer_array,
-    concat_uint64_chunks,
+    validate_uint64_transfer_columns,
 )
 
 # Rank tuples are (PP, PCP, TP), matching scheduler handshake keys.
@@ -284,6 +286,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
     def register_kv_caches(self, kv_caches: dict[str, "torch.Tensor | list[torch.Tensor]"]) -> None:
         super().register_kv_caches(kv_caches)
         self._transfer_partition_cache.clear()
+        self.__dict__.pop("_supports_write_arrays", None)
         if self.kv_transfer_config.is_kv_producer:
             self._device = torch.npu.current_device()
             self._layer_indices = {name: i for i, name in enumerate(self.transfer_metadata.layer_names)}
@@ -786,6 +789,11 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             destination.block_mapping_cache[cache_key] = request
         return request, event
 
+    @cached_property
+    def _supports_write_arrays(self) -> bool:
+        """The registered engine is fixed; probe its optional array API once."""
+        return _resolve_batch_arrays_fn(self.engine, "batch_transfer_sync_write_arrays") is not None
+
     def _build_attention_transfer_arrays(
         self,
         batch: LayerTransferBatch,
@@ -795,24 +803,15 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         worker: Any,
         spec: Any,
     ) -> tuple[npt.NDArray[np.uint64], npt.NDArray[np.uint64], npt.NDArray[np.uint64]]:
+        src_parts, dst_parts, length_parts = [], [], []
         partition = self._get_transfer_partition(batch.layer_name, batch.remote_metadata, batch.remote_rank)
         assert partition is not None
         local_offset, remote_offset, heads = partition
         whole = isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec)) or is_circular_kv_cache_spec(spec)
         local = self.transfer_metadata
-
         for req in batch.requests:
             if len(req.local_block_ids) != len(req.remote_block_ids):
                 raise ValueError("P/D block counts differ")
-        # Reuse the request-ordered uint64 block arrays across cache components.
-        local_blocks = np.fromiter((block for req in batch.requests for block in req.local_block_ids), dtype=np.uint64)
-        remote_blocks = np.fromiter(
-            (block for req in batch.requests for block in req.remote_block_ids), dtype=np.uint64
-        )
-
-        src_chunks: list[npt.NDArray[np.uint64]] = []
-        dst_chunks: list[npt.NDArray[np.uint64]] = []
-        length_chunks: list[npt.NDArray[np.uint64]] = []
         for cache_index, (local_addr, remote_addr) in enumerate(
             zip(local.kv_caches_base_addr[local_index], worker.kv_caches_base_addr[remote_index], strict=True)
         ):
@@ -823,18 +822,23 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                 remote_len //= pp.block_shapes[remote_index][cache_index][0]
             if local_len != remote_len:
                 raise ValueError("P/D cache slice lengths differ")
-            if not local_blocks.size:
-                continue
-            src_chunks.append(
-                local_blocks * np.uint64(local.block_strides[local_index][cache_index])
-                + np.uint64(local_addr + local_offset * local_len)
-            )
-            dst_chunks.append(
-                remote_blocks * np.uint64(pp.block_strides[remote_index][cache_index])
-                + np.uint64(remote_addr + remote_offset * remote_len)
-            )
-            length_chunks.append(np.full(local_blocks.size, local_len * heads, dtype=np.uint64))
-        return concat_uint64_chunks(src_chunks), concat_uint64_chunks(dst_chunks), concat_uint64_chunks(length_chunks)
+            src_base = local_addr + local_offset * local_len
+            dst_base = remote_addr + remote_offset * remote_len
+            local_stride = local.block_strides[local_index][cache_index]
+            remote_stride = pp.block_strides[remote_index][cache_index]
+            length = local_len * heads
+            for req in batch.requests:
+                if req.local_block_ids.size:
+                    local_offsets, remote_offsets, lengths = req.get_byte_ranges(local_stride, remote_stride, length)
+                    src_parts.append(local_offsets + np.uint64(src_base))
+                    dst_parts.append(remote_offsets + np.uint64(dst_base))
+                    length_parts.append(lengths)
+        # These chunks already have native uint64 dtype and contiguous storage.
+        src, dst, lengths = (
+            parts[0] if len(parts) == 1 else np.concatenate(parts) if parts else np.empty(0, dtype=np.uint64)
+            for parts in (src_parts, dst_parts, length_parts)
+        )
+        return src, dst, lengths
 
     def _execute_layer_transfer(self, batch: LayerTransferBatch) -> str | None:
         # Backend contract: synchronous WRITE returns only after host/device
@@ -867,50 +871,21 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                     dst_list,
                     length_list,
                 )
-                src = np.asarray(src_list, dtype=np.uint64)
-                dst = np.asarray(dst_list, dtype=np.uint64)
-                lengths = np.asarray(length_list, dtype=np.uint64)
+                src = as_uint64_transfer_array(src_list)
+                dst = as_uint64_transfer_array(dst_list)
+                lengths = as_uint64_transfer_array(length_list)
             else:
-                src_parts, dst_parts, length_parts = [], [], []
-                partition = self._get_transfer_partition(batch.layer_name, remote, batch.remote_rank)
-                assert partition is not None
-                local_offset, remote_offset, heads = partition
-                whole = isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec)) or is_circular_kv_cache_spec(spec)
-                local = self.transfer_metadata
-                for req in batch.requests:
-                    if len(req.local_block_ids) != len(req.remote_block_ids):
-                        raise ValueError("P/D block counts differ")
-                for cache_index, (local_addr, remote_addr) in enumerate(
-                    zip(local.kv_caches_base_addr[local_index], worker.kv_caches_base_addr[remote_index], strict=True)
-                ):
-                    local_len = local.block_lens[local_index][cache_index]
-                    remote_len = pp.block_lens[remote_index][cache_index]
-                    if not whole:
-                        local_len //= local.block_shapes[local_index][cache_index][0]
-                        remote_len //= pp.block_shapes[remote_index][cache_index][0]
-                    if local_len != remote_len:
-                        raise ValueError("P/D cache slice lengths differ")
-                    src_base = local_addr + local_offset * local_len
-                    dst_base = remote_addr + remote_offset * remote_len
-                    local_stride = local.block_strides[local_index][cache_index]
-                    remote_stride = pp.block_strides[remote_index][cache_index]
-                    length = local_len * heads
-                    for req in batch.requests:
-                        if req.local_block_ids.size:
-                            local_offsets, remote_offsets, lengths = req.get_byte_ranges(
-                                local_stride, remote_stride, length
-                            )
-                            src_parts.append(local_offsets + np.uint64(src_base))
-                            dst_parts.append(remote_offsets + np.uint64(dst_base))
-                            length_parts.append(lengths)
-                src, dst, lengths = (
-                    parts[0] if len(parts) == 1 else np.concatenate(parts) if parts else np.empty(0, dtype=np.uint64)
-                    for parts in (src_parts, dst_parts, length_parts)
+                src, dst, lengths = self._build_attention_transfer_arrays(
+                    batch, local_index, remote_index, pp, worker, spec
                 )
             batch.event.synchronize()
             if src.size:
                 session = f"{worker.local_ip}:{worker.te_rpc_port}"
-                ret = batch_transfer_sync_write(self.engine, session, src, dst, lengths)
+                if self._supports_write_arrays:
+                    validate_uint64_transfer_columns(src, dst, lengths)
+                    ret = self.engine.batch_transfer_sync_write_arrays(session, src, dst, lengths)
+                else:
+                    ret = batch_transfer_sync_write(self.engine, session, src, dst, lengths)
                 if ret < 0:
                     return f"Mooncake WRITE failed: session={session}, ret={ret}"
         except Exception as exc:

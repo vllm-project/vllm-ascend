@@ -1380,8 +1380,8 @@ def test_qsa_compressed_push_request_accepts_prefill_only_pcp(
     assert built is not None
     req, returned_event = built
     assert returned_event is event
-    assert req.local_block_ids == (3, 4, 5)
-    assert req.remote_block_ids == (11, 12, 13)
+    np.testing.assert_array_equal(req.local_block_ids, [3, 4, 5])
+    np.testing.assert_array_equal(req.remote_block_ids, [11, 12, 13])
     assert req.start_token == 512
     assert req.end_token == 2048
 
@@ -1493,7 +1493,11 @@ def test_mamba_layer_transfer_uses_write_arrays(worker, monkeypatch):
         "model.layers.0.attn",
         (0, 0, 0),
         remote,
-        (push_worker.LayerTransferRequest("d-mamba", (2,), (3,), 0, 4),),
+        (
+            push_worker.LayerTransferRequest(
+                "d-mamba", np.array([2], dtype=np.uint64), np.array([3], dtype=np.uint64), 0, 4
+            ),
+        ),
         event,
     )
     assert worker._execute_layer_transfer(batch) is None
@@ -1506,6 +1510,8 @@ def test_mamba_layer_transfer_uses_write_arrays(worker, monkeypatch):
     np.testing.assert_array_equal(src, [0xFF00000000001000 + 24, 0xFF00000000002000 + 8])
     np.testing.assert_array_equal(dst, [0xFF00000000010000 + 36, 0xFF00000000020000 + 12])
     np.testing.assert_array_equal(lengths, [12, 4])
+
+
 @pytest.mark.parametrize(
     "p_scale,d_scale,p_dcp,d_dcp,p_interleave,d_interleave",
     [
@@ -1570,7 +1576,15 @@ def test_push_block_mapping_rejects_missing_blocks(worker):
         (64, 64, 32, [32] * 4),
     ],
 )
-def test_push_byte_ranges_preserve_padding(worker, local_stride, remote_stride, length, expected):
+@pytest.mark.parametrize("array_api", [False, True])
+def test_push_byte_ranges_preserve_padding(
+    worker, monkeypatch, local_stride, remote_stride, length, expected, array_api
+):
+    probe = Mock(wraps=push_worker._resolve_batch_arrays_fn)
+    monkeypatch.setattr(push_worker, "_resolve_batch_arrays_fn", probe)
+    write = worker.engine.batch_transfer_sync_write
+    if array_api:
+        write = worker.engine.batch_transfer_sync_write_arrays = Mock(return_value=0)
     remote = remote_metadata(heads=2)
     pp = remote.metadata_by_pp_rank[0]
     worker.transfer_metadata.block_strides[:] = [[local_stride]]
@@ -1583,24 +1597,32 @@ def test_push_byte_ranges_preserve_padding(worker, local_stride, remote_stride, 
     event.record()
     batch = push_worker.LayerTransferBatch("model.layers.0.attn", (0, 0, 0), remote, (request,), event)
     assert worker._execute_layer_transfer(batch) is None
-    src, dst, lengths = worker.engine.batch_transfer_sync_write.call_args.args[1:]
+    src, dst, lengths = write.call_args.args[1:]
     indices = [0, 3] if len(expected) == 2 else [0, 1, 2, 3]
-    assert src == [1000 + int(request.local_block_ids[i]) * local_stride for i in indices]
-    assert dst == [10000 + int(request.remote_block_ids[i]) * remote_stride for i in indices]
-    assert lengths == expected
+    np.testing.assert_array_equal(src, [1000 + int(request.local_block_ids[i]) * local_stride for i in indices])
+    np.testing.assert_array_equal(dst, [10000 + int(request.remote_block_ids[i]) * remote_stride for i in indices])
+    np.testing.assert_array_equal(lengths, expected)
 
     cached = request.byte_range_cache[(local_stride, remote_stride, length)]
     assert all(not array.flags.writeable for array in cached)
+    if array_api:
+        worker.engine.batch_transfer_sync_write.assert_not_called()
+        assert lengths is cached[2]
     # Other layers reuse relative offsets while supplying their own base addresses.
     worker.transfer_metadata.kv_caches_base_addr[0][0] += 100000
     pp.metadata_by_pcp_rank[0].metadata_by_tp_rank[0].kv_caches_base_addr[0][0] += 200000
     assert worker._execute_layer_transfer(batch) is None
-    assert worker.engine.batch_transfer_sync_write.call_args.args[1:] == (
-        [address + 100000 for address in src],
-        [address + 200000 for address in dst],
-        expected,
-    )
+    for actual, expected_column in zip(
+        write.call_args.args[1:],
+        (
+            [address + 100000 for address in src],
+            [address + 200000 for address in dst],
+            expected,
+        ),
+    ):
+        np.testing.assert_array_equal(actual, expected_column)
     assert request.get_byte_ranges(local_stride, remote_stride, length) is cached
+    assert probe.call_count == 1
     # A different component layout must not reuse this entry.
     other = request.get_byte_ranges(local_stride + 16, remote_stride + 32, length)
     np.testing.assert_array_equal(other[0], request.local_block_ids * (local_stride + 16))
