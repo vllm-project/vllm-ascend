@@ -2,6 +2,22 @@
 
 Additional configuration is a mechanism provided by vLLM to allow plugins to control internal behavior by themselves. VLLM Ascend uses this mechanism to make the project more flexible.
 
+## BF16 MegaMHC for DeepSeek V4.1
+
+On Ascend 950, MegaMHC fuses the attention HC post, FFN HC pre and FFN
+RMSNorm at the attention-to-FFN boundary. It uses the bundled November
+DeepGEMM-Ascend extension. Install the runtime dependency with
+`pip install 'vllm-ascend[deepgemm]'`.
+
+```bash
+--additional-config '{"enable_deepgemm_mega_mhc":true}'
+```
+
+The fusion is off by default. It applies to supported BF16 layers with
+TP1, PCP1, four HC routes and a hidden dimension divisible by 1024.
+The setting works with the selected MoE backend and applies to eligible
+target and draft layers.
+
 ## Migration Guide
 
 Starting from [PR #9064](https://github.com/vllm-project/vllm-ascend/pull/9064), vLLM Ascend is migrating supported environment variables to `--additional-config`.

@@ -1031,6 +1031,10 @@ class DeepseekV41DecoderLayer(nn.Module):
             prefix=f"{prefix}.mlp",
             is_draft_layer=is_draft_layer,
         )
+        self.enable_deepgemm_mega_mhc = (
+            get_ascend_config().enable_deepgemm_mega_mhc
+            and get_current_hardware_profile().supports(HardwareCapability.DEEPGEMM_MEGA_MHC)
+        )
         self.input_layernorm = RMSNorm(config.hidden_size, eps=self.norm_eps)
         self.post_attention_layernorm = RMSNorm(config.hidden_size, eps=self.norm_eps)
         self.routed_scaling_factor = getattr(config, "routed_scaling_factor", 1.0)
@@ -1082,6 +1086,24 @@ class DeepseekV41DecoderLayer(nn.Module):
             comb.unsqueeze(0),
         ).squeeze(0)
 
+    def _mega_mhc_for_ffn(self, x, residual, attn_pre, attn_post, attn_comb):
+        from vllm_ascend.ops.dsv41_deepgemm_mhc import mega_mhc
+
+        return mega_mhc(
+            x,
+            residual,
+            attn_pre,
+            attn_post,
+            attn_comb,
+            self.hc_ffn_fn,
+            self.hc_ffn_scale,
+            self.hc_ffn_base,
+            self.post_attention_layernorm.weight,
+            self.norm_eps,
+            self.hc_eps,
+            self.hc_sinkhorn_iters,
+        )
+
     def write_kv(self, hidden_states, pre_mix, positions, input_ids=None):
         """Project the attention input and write this layer's cache only."""
         assert not self.use_sequence_parallel and self.prefill_context_parallel_size == 1
@@ -1119,17 +1141,34 @@ class DeepseekV41DecoderLayer(nn.Module):
         x = self.self_attn(positions, x, llama_4_scaling)
         if use_sequence_parallel:
             x = sp_reduce_scatter(x)
-        hidden_states = self.hc_post(x, residual, attn_post, attn_comb)
-
-        residual = hidden_states
-        x, ffn_post, ffn_comb, ffn_pre = self.hc_pre(
-            hidden_states,
-            self.hc_ffn_fn,
-            self.hc_ffn_scale,
-            self.hc_ffn_base,
-            attn_pre,
-        )
-        x = self.post_attention_layernorm(x)
+        if (
+            self.enable_deepgemm_mega_mhc
+            and not use_sequence_parallel
+            and self.prefill_context_parallel_size == 1
+            and self.mlp.tp_size == 1
+            and self.hc_mult == 4
+            and self.hidden_size % 1024 == 0
+            and x.shape[0] > 0
+            and x.dtype == torch.bfloat16
+            and self.post_attention_layernorm.weight.dtype == torch.bfloat16
+        ):
+            residual, x, ffn_post, ffn_comb, ffn_pre = self._mega_mhc_for_ffn(
+                x,
+                residual,
+                attn_pre,
+                attn_post,
+                attn_comb,
+            )
+        else:
+            residual = self.hc_post(x, residual, attn_post, attn_comb)
+            x, ffn_post, ffn_comb, ffn_pre = self.hc_pre(
+                residual,
+                self.hc_ffn_fn,
+                self.hc_ffn_scale,
+                self.hc_ffn_base,
+                attn_pre,
+            )
+            x = self.post_attention_layernorm(x)
         x = self.mlp(
             x,
             input_ids=input_ids,

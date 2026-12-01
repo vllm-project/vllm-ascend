@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
+
+from unittest.mock import MagicMock, patch
+
+import torch
+
+from vllm_ascend.ops import dsv41_deepgemm_mhc as adapter
+
+
+def inputs(device):
+    tokens, routes, hidden = 2, 4, 1024
+    return (
+        torch.empty((tokens, hidden), dtype=torch.bfloat16, device=device),
+        torch.empty((tokens, routes, hidden), dtype=torch.bfloat16, device=device),
+        torch.empty((tokens, routes), device=device),
+        torch.empty((tokens, routes), device=device),
+        torch.empty((tokens, routes, routes), device=device),
+        torch.empty((24, routes * hidden), device=device),
+        torch.empty((3,), device=device),
+        torch.empty((24,), device=device),
+        torch.empty((hidden,), dtype=torch.bfloat16, device=device),
+        1e-6,
+        1e-6,
+        20,
+    )
+
+
+def test_meta_outputs_do_not_load_the_extension():
+    args = inputs("meta")
+    with patch.object(adapter, "load_deepgemm") as load:
+        outputs = adapter.mega_mhc(*args)
+    assert len(outputs) == 5
+    for result, reference in zip(outputs, (args[1], args[0], args[3], args[4], args[2]), strict=True):
+        assert result.shape == reference.shape
+        assert result.dtype == reference.dtype
+        assert result.device == reference.device
+    load.assert_not_called()
+
+
+def test_bf16_outputs_share_the_native_destination_buffers():
+    args = inputs("cpu")
+    dependency = MagicMock()
+    with patch.object(adapter, "load_deepgemm", return_value=dependency):
+        residual, y, post, comb, pre = adapter.mega_mhc(*args)
+    dependency.mega_mhc.assert_called_once()
+    call = dependency.mega_mhc.call_args
+    new_residual, new_pre, new_post, new_comb = call.args[-4:]
+    assert new_residual is residual
+    assert new_pre.data_ptr() == pre.data_ptr()
+    assert new_post.data_ptr() == post.data_ptr()
+    assert new_comb is comb
+    assert call.kwargs["y_bf16"] is y
