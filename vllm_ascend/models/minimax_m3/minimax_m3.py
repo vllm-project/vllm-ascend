@@ -536,10 +536,6 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         return (
             HAS_TRITON
             and hidden_states.shape[0] <= _MAX_FUSED_QKNORM_ROPE_CACHE_INSERT_TOKENS
-            # The fused Triton kernel writes the index cache in BF16/FP8 only;
-            # the A8C8 layout (int8 + per-token scale) must take the separate
-            # prepare/insert path.
-            and not _msa_index_a8c8_enabled()
             and hidden_states.device.type == "npu"
             and hidden_states.dtype == torch.bfloat16
             and positions.ndim == 1
@@ -572,6 +568,14 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         index_cache = self.indexer.index_cache.kv_cache
         if isinstance(index_cache, (tuple, list)):
             index_cache = index_cache[0]
+        # A8C8: the fused kernel quantizes index K in-register and writes the
+        # int8 cache plus the FP32 per-token scale ledger (allocated during the
+        # eager warmup run, stable across graph capture).
+        index_scale = (
+            self.indexer.index_cache.ensure_key_scale()
+            if getattr(self.indexer.index_cache, "a8c8", False)
+            else None
+        )
         query, index_query = minimax_qknorm_rope_cache(
             qkv,
             self.rotary_emb.cos_sin_cache,
@@ -591,6 +595,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             self.num_idx_heads,
             self.q_norm.variance_epsilon,
             index_packed=index_qk,
+            index_scale=index_scale,
         )
         topk_idx = self.indexer(index_query)
         self.impl.forward(self, query, self.kv_cache, topk_idx, attn_output)

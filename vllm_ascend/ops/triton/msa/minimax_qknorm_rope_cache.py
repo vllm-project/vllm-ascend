@@ -63,6 +63,7 @@ def _minimax_qknorm_rope_cache_kernel(
     key_cache,
     value_cache,
     index_cache,
+    index_scale,
     slots,
     index_slots,
     NUM_SLOTS,
@@ -90,6 +91,7 @@ def _minimax_qknorm_rope_cache_kernel(
     INDEX_BLOCK_SIZE: tl.constexpr,
     CACHE_FP8: tl.constexpr,
     INDEX_FP8: tl.constexpr,
+    INDEX_INT8: tl.constexpr,
     FP8_E4M3_MAX: tl.constexpr,
 ):
     program = tl.program_id(0).to(tl.int64)
@@ -144,8 +146,29 @@ def _minimax_qknorm_rope_cache_kernel(
         slot = tl.load(index_slots + token, token < NUM_SLOTS, other=-1).to(tl.int64)
         if slot >= 0:
             ik = extract_slice(iqk, (IQ_HEADS, 0), (1, HEAD_DIM), (1, 1))
+            if INDEX_INT8:
+                # Match the separate A8C8 path, which quantizes the post-rope
+                # BF16 tensor: round the FP32 rope output through BF16 first.
+                ik = ik.to(packed.dtype.element_ty).to(tl.float32)
             offset = slot // INDEX_BLOCK_SIZE * I_BLOCK + slot % INDEX_BLOCK_SIZE * I_TOKEN
-            tl.store(index_cache + offset + dim, ik.reshape(HEAD_DIM))
+            if INDEX_INT8:
+                # Symmetric per-token INT8 quantization, ST-golden contract:
+                # scale = max|x| * (1/127) (zero row -> 1), round-to-nearest-even,
+                # clip [-127, 127]. RNE ties are hand-written because Triton's
+                # float->int cast truncates (C semantics).
+                amax = tl.max(tl.abs(ik))
+                scale = tl.where(amax > 0.0, amax * (1.0 / 127.0), 1.0)
+                r = ik / scale
+                fl = tl.floor(r)
+                frac = r - fl
+                adj = tl.where(frac > 0.5, 1.0,
+                       tl.where(frac < 0.5, 0.0,
+                       tl.where(fl % 2.0 != 0.0, 1.0, 0.0)))
+                ik_q = tl.minimum(tl.maximum(fl + adj, -127.0), 127.0).to(tl.int8)
+                tl.store(index_cache + offset + dim, ik_q.reshape(HEAD_DIM))
+                tl.store(index_scale + slot, scale)
+            else:
+                tl.store(index_cache + offset + dim, ik.reshape(HEAD_DIM))
 
 
 def minimax_qknorm_rope_cache(
@@ -167,6 +190,7 @@ def minimax_qknorm_rope_cache(
     num_index_heads: int,
     eps: float,
     index_packed: torch.Tensor | None = None,
+    index_scale: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return Q/index Q and insert K/V/index K, with no intermediate KV tensors.
 
@@ -200,13 +224,18 @@ def minimax_qknorm_rope_cache(
     assert cos_sin_cache.ndim == 2 and cos_sin_cache.stride(1) == 1
     assert packed.dtype == torch.bfloat16
     assert key_cache.dtype == value_cache.dtype and key_cache.dtype in (packed.dtype, torch.float8_e4m3fn)
-    assert index_cache.dtype in (packed.dtype, torch.float8_e4m3fn)
+    assert index_cache.dtype in (packed.dtype, torch.float8_e4m3fn, torch.int8)
+    assert (index_cache.dtype == torch.int8) == (index_scale is not None)
+    assert index_scale is None or (index_scale.dtype == torch.float32 and index_scale.stride(-1) == 1)
     assert all(w.ndim == 1 and w.is_contiguous() for w in (q_weight, k_weight, index_q_weight, index_k_weight))
     assert slot_mapping.ndim == index_slot_mapping.ndim == 1
     assert slot_mapping.is_contiguous() and index_slot_mapping.is_contiguous()
     num_tokens = packed.shape[0]
     query = torch.empty((num_tokens, num_q_heads * head_dim), device=packed.device, dtype=packed.dtype)
-    index_query = torch.empty((num_tokens, num_index_heads * head_dim), device=packed.device, dtype=index_cache.dtype)
+    # FP8 caches carry FP8 index queries into the scoring op; INT8 A8C8 caches
+    # keep the query in BF16 (it is quantized per token/head at score entry).
+    iq_dtype = index_cache.dtype if index_cache.dtype == torch.float8_e4m3fn else packed.dtype
+    index_query = torch.empty((num_tokens, num_index_heads * head_dim), device=packed.device, dtype=iq_dtype)
     if num_tokens == 0:
         return query, index_query
     init_device_properties_triton()
@@ -226,6 +255,7 @@ def minimax_qknorm_rope_cache(
         key_cache,
         value_cache,
         index_cache,
+        index_scale if index_scale is not None else index_cache,
         slot_mapping,
         index_slot_mapping,
         num_actual_tokens,
@@ -249,6 +279,7 @@ def minimax_qknorm_rope_cache(
         key_cache.dtype == torch.float8_e4m3fn,
         index_cache.dtype == torch.float8_e4m3fn,
         FP8_E4M3_MAX=FP8_E4M3_MAX,
+        INDEX_INT8=index_scale is not None,
         enable_fp_fusion=False,
     )
     return query, index_query
