@@ -98,20 +98,22 @@ def test_mamba_save_references_are_reclaimed(copies, worker_count):
     assert not scheduler.sending_events
 
 
-def test_running_mamba_recycled_block_does_not_leak_save_reference():
+@pytest.mark.parametrize("num_speculative_blocks", [0, 3])
+def test_running_mamba_recycled_block_does_not_leak_save_reference(num_speculative_blocks):
     from vllm.v1.core.block_pool import BlockPool
 
     import vllm_ascend.patch.platform.patch_kv_cache_utils  # noqa: F401
 
-    # With only two physical blocks, the retired state is immediately recycled.
-    pool = BlockPool(3, False, 16, False, MagicMock())
+    # Exhaust the physical pool so the retired state is immediately recycled.
+    pool = BlockPool(3 + num_speculative_blocks, False, 16, False, MagicMock())
     initial_free = pool.get_num_free_blocks()
-    retired, live = pool.get_new_blocks(2)
+    retired, live, *scratch = pool.get_new_blocks(2 + num_speculative_blocks)
     tracker = RequestTracker(
         "r1",
         token_len=32,
-        allocated_block_ids_by_group=[[retired.block_id, live.block_id]],
+        allocated_block_ids_by_group=[[retired.block_id, live.block_id, *[block.block_id for block in scratch]]],
         mamba_group_ids=[0],
+        num_speculative_blocks=num_speculative_blocks,
         block_sizes=[16],
     )
     pool.free_blocks([retired])
@@ -143,9 +145,9 @@ def test_running_mamba_recycled_block_does_not_leak_save_reference():
         False,
     )
 
-    assert meta.block_ids_by_group == [[0, live.block_id, recycled.block_id]]
+    assert meta.block_ids_by_group == [[0, live.block_id, *[block.block_id for block in scratch], recycled.block_id]]
     scheduler.touch_sending_mamba_blocks(meta)
-    pool.free_blocks([live, recycled])
+    pool.free_blocks([live, *scratch, recycled])
     assert live.ref_cnt == recycled.ref_cnt == 1
     for _ in range(scheduler._expected_worker_count):
         scheduler.update_connector_output(
