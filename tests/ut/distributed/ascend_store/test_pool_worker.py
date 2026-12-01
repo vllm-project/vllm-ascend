@@ -2722,10 +2722,9 @@ class TestKVPoolWorkerGetFinishedAsync(unittest.TestCase):
         worker = self._make_worker(kv_role="kv_consumer")
         worker.kv_send_thread = None
         worker.load_async = True
-        recv = KVCacheStoreRecvingThread.__new__(KVCacheStoreRecvingThread)
-        recv.done_task_lock = threading.Lock()
-        recv.finished_requests = {"r1", "other"}
-        recv.failed_requests = {"r1"}
+        recv = KVCacheStoreRecvingThread(MagicMock(), SimpleNamespace(group_block_len={0: [16]}), 16, tp_rank=0)
+        recv._finish_failed_receives([ReqMeta(req_id="r1", block_ids_by_group=[[2], [3]])])
+        recv.set_finished_request("other")
         worker.kv_recv_thread = recv
         connector = AscendStoreConnector.__new__(AscendStoreConnector)
         connector.connector_worker = worker
@@ -2735,9 +2734,11 @@ class TestKVPoolWorkerGetFinishedAsync(unittest.TestCase):
         self.assertEqual(recv.finished_requests, {"other"})
         self.assertEqual(recv.failed_requests, set())
         # The replacement allocation completes before the end-of-step poll.
-        recv.finished_requests.add("r1")
+        recv.set_finished_request("r1")
         self.assertEqual(worker.get_finished(set(), metadata), (set(), {"r1"}))
         self.assertEqual(worker.get_failed_requests(), set())
+        self.assertEqual(worker.get_finished(set(), metadata), (set(), set()))
+        self.assertEqual(recv.finished_requests, {"other"})
 
     def test_reset_preserves_replacement_layerwise_snapshot_and_session(self):
         worker = make_worker(self, use_layerwise=True, extra_config={"backend": "memcache"})

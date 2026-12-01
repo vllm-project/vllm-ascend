@@ -982,11 +982,12 @@ class BaseKVPoolWorker(ABC):
                     send_thread.reset_saved_request(req_id)
                     self._retired_store_req_ids.discard(req_id)
             send_thread.discard_finished_requests(req_ids)
-        recv_thread = self.kv_recv_thread
-        if isinstance(recv_thread, KVCacheStoreRecvingThread):
-            recv_thread.get_and_clear_receive_results(set(), req_ids)
-        elif recv_thread is not None:
-            recv_thread.discard_finished_requests(req_ids)
+        if self.kv_recv_thread is not None:
+            if self.load_async and not self.use_layerwise:
+                assert isinstance(self.kv_recv_thread, KVCacheStoreRecvingThread)
+                self.kv_recv_thread.get_and_clear_receive_results(set(), req_ids)
+            else:
+                self.kv_recv_thread.discard_finished_requests(req_ids)
 
     def get_finished(self, finished_req_ids: set[str], meta: AscendConnectorMetadata) -> tuple[set[str], set[str]]:
         if self.kv_send_thread is not None:

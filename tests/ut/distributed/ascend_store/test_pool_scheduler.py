@@ -1374,8 +1374,9 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
         for mode in ("cached", "new", "async"):
             with self.subTest(mode=mode):
                 config = self._make_config()
-                config.use_v2_model_runner = mode == "new"
-                scheduler = KVPoolScheduler(config, use_layerwise=False)
+                scheduler = KVPoolScheduler(
+                    config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False
+                )
                 scheduler.load_async = mode == "async"
                 request = MagicMock(
                     request_id="r1",
@@ -1408,13 +1409,28 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
                     ),
                     num_scheduled_tokens={} if mode == "async" else {"r1": 32},
                 )
-                metadata = scheduler.build_connector_meta(output)
+                metadata = self._build_connector_meta(scheduler, output)
                 self.assertEqual(metadata.preempted_req_ids, {"r1"})
                 self.assertEqual(metadata.loading_req_ids, {"r1"} if mode == "async" else set())
                 self.assertEqual(scheduler._unfinished_requests["r1"], (request, [[7, 8]]))
                 self.assertIsNot(scheduler._request_trackers["r1"], old)
                 self.assertEqual(scheduler._request_trackers["r1"].allocated_block_ids_by_group, [[7, 8]])
                 self.assertEqual([entry.req_id for entry in metadata.requests], ["r1"])
+
+                preempt_only = SimpleNamespace(
+                    finished_req_ids=set(),
+                    preempted_req_ids={"r1"},
+                    scheduled_new_reqs=[],
+                    scheduled_cached_reqs=SimpleNamespace(req_ids=[], new_block_ids=[]),
+                    num_scheduled_tokens={},
+                )
+                preempt_meta = self._build_connector_meta(scheduler, preempt_only)
+                self.assertEqual(preempt_meta.preempted_req_ids, {"r1"})
+                self.assertEqual(preempt_meta.loading_req_ids, set())
+                self.assertEqual(preempt_meta.requests, [])
+                self.assertNotIn("r1", scheduler._unfinished_requests)
+                self.assertNotIn("r1", scheduler._request_trackers)
+                self.assertNotIn("r1", scheduler._async_loading_req_ids)
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_build_connector_meta_preempted(self, mock_client_cls):
