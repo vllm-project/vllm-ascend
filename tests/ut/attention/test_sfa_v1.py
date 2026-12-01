@@ -1390,6 +1390,56 @@ class TestAscendSFAImpl(TestBase):
     def test_process_weights_for_fused_prolog_v3_mxfp(self):
         self._run_prolog_v3_weight_test(AscendW8A8MXFP8DynamicLinearMethod, True)
 
+    @patch("torch_npu.get_npu_format", return_value=2, create=True)
+    @patch("torch_npu.npu_format_cast", side_effect=lambda weight, _: weight.clone())
+    def test_prolog_v3_mxfp_reload_preserves_graph_input_storage(self, mock_format_cast, mock_get_format):
+        self.impl._quant_type = AscendW8A8MXFP8DynamicLinearMethod
+        self.impl.rl_weight_update_enabled = True
+        self.impl.use_rope = True
+        self.impl.is_kv_consumer = False
+        self.impl.q_lora_rank = 2
+
+        def load_projections(offset):
+            fused_weight = (torch.arange(48).reshape(8, 6) + offset).to(torch.float8_e4m3fn)
+            q_weight = (torch.arange(24).reshape(4, 6) + offset).to(torch.float8_e4m3fn)
+            self.impl.fused_qkv_a_proj = SimpleNamespace(
+                weight=fused_weight,
+                weight_scale=torch.full((2, 6, 2), offset + 7, dtype=torch.uint8),
+            )
+            self.impl.q_proj = SimpleNamespace(
+                weight=q_weight,
+                weight_scale=torch.full((2, 6, 2), offset + 11, dtype=torch.uint8),
+            )
+            self.impl._process_weights_for_fused_prolog_v3()
+            return fused_weight.float(), q_weight.float()
+
+        fields = (
+            "weight_dq",
+            "weight_dkv_kr",
+            "weight_uq_qr",
+            "weight_dq_scale",
+            "weight_dkv_kr_scale",
+            "weight_uq_qr_scale",
+        )
+        load_projections(0)
+        captured = {name: getattr(self.impl, name) for name in fields}
+        addresses = {name: tensor.data_ptr() for name, tensor in captured.items()}
+        for offset in (8, 0):
+            fused, query = load_projections(offset)
+            expected = (
+                fused[:, :2],
+                fused[:, 2:],
+                query,
+                torch.full((2, 4), offset + 7),
+                torch.full((4, 4), offset + 7),
+                torch.full((6, 4), offset + 11),
+            )
+            for name, value in zip(fields, expected, strict=True):
+                actual = getattr(self.impl, name)
+                self.assertIs(actual, captured[name])
+                self.assertEqual(actual.data_ptr(), addresses[name])
+                torch.testing.assert_close(actual.float(), value.float())
+
     def test_prolog_v3_binding_follows_rope_mode(self):
         cann = MagicMock()
         self.impl.is_kimi_k31 = True

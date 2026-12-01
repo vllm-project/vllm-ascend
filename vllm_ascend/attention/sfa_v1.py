@@ -1266,6 +1266,27 @@ class AscendSFAImpl(MLAAttentionImpl):
             reasons.append("NoPE PROLOG_V3 does not support PCP/DCP.")
         return reasons
 
+    @torch.no_grad()
+    def _store_prolog_v3_weight(self, name: str, value: torch.Tensor) -> None:
+        """Refresh graph-bound MXFP8 SFA inputs in place after an RL reload."""
+        previous = getattr(self, name, None)
+        if (
+            previous is None
+            or not self.rl_weight_update_enabled
+            or self._quant_type is not AscendW8A8MXFP8DynamicLinearMethod
+        ):
+            setattr(self, name, value)
+            return
+        if (
+            previous.shape != value.shape
+            or previous.stride() != value.stride()
+            or previous.dtype != value.dtype
+            or previous.device != value.device
+            or torch_npu.get_npu_format(previous) != torch_npu.get_npu_format(value)
+        ):
+            raise RuntimeError(f"SFA PROLOG_V3: graph-bound tensor {name} changed layout")
+        previous.copy_(value)
+
     def _process_weights_for_fused_prolog_v3(self) -> None:
         assert self.fused_qkv_a_proj is not None
         assert self.q_proj is not None
@@ -1294,9 +1315,9 @@ class AscendSFAImpl(MLAAttentionImpl):
         else:
             weight_uq_qr = self.q_proj.weight.data.T.contiguous()
 
-        self.weight_dq = torch_npu.npu_format_cast(weight_dq, ACL_FORMAT_FRACTAL_NZ)
-        self.weight_dkv_kr = torch_npu.npu_format_cast(weight_dkv_kr, ACL_FORMAT_FRACTAL_NZ)
-        self.weight_uq_qr = torch_npu.npu_format_cast(weight_uq_qr, ACL_FORMAT_FRACTAL_NZ)
+        self._store_prolog_v3_weight("weight_dq", torch_npu.npu_format_cast(weight_dq, ACL_FORMAT_FRACTAL_NZ))
+        self._store_prolog_v3_weight("weight_dkv_kr", torch_npu.npu_format_cast(weight_dkv_kr, ACL_FORMAT_FRACTAL_NZ))
+        self._store_prolog_v3_weight("weight_uq_qr", torch_npu.npu_format_cast(weight_uq_qr, ACL_FORMAT_FRACTAL_NZ))
 
         if qt is AscendW8A8DynamicLinearMethod:
             q_scl = self.fused_qkv_a_proj.weight_scale[: self.q_lora_rank].contiguous()
@@ -1314,11 +1335,13 @@ class AscendSFAImpl(MLAAttentionImpl):
             w_scale = self.fused_qkv_a_proj.weight_scale
             w_scale = w_scale.transpose(0, 1)
             w_scale = w_scale.reshape(-1, w_scale.shape[1] * w_scale.shape[2])
-            self.weight_dq_scale = w_scale[: self.q_lora_rank, ...]
-            self.weight_dkv_kr_scale = w_scale[self.q_lora_rank :, ...]
+            self._store_prolog_v3_weight("weight_dq_scale", w_scale[: self.q_lora_rank, ...])
+            self._store_prolog_v3_weight("weight_dkv_kr_scale", w_scale[self.q_lora_rank :, ...])
 
             uq_scale = self.q_proj.weight_scale.data.transpose(0, 1)
-            self.weight_uq_qr_scale = uq_scale.reshape(-1, uq_scale.shape[1] * uq_scale.shape[2])
+            self._store_prolog_v3_weight(
+                "weight_uq_qr_scale", uq_scale.reshape(-1, uq_scale.shape[1] * uq_scale.shape[2])
+            )
 
         # Same reasoning as kv_b_proj: once the fused projections are consumed by
         # PROLOG_V3 they are pure load sources, but discarding their storage
