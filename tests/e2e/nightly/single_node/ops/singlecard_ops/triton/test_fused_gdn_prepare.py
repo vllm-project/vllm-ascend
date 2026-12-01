@@ -5,7 +5,7 @@ import pytest
 import torch
 import torch_npu  # noqa: F401
 
-from vllm_ascend.ops.triton.fla.fused_gdn_prepare import fused_gdn_prepare, fused_gdn_prepare_prefill_kernel
+from vllm_ascend.ops.triton.fla.fused_gdn_prepare import fused_gdn_prepare, fused_gdn_prepare_kernel
 
 
 def check_outputs(outputs, x, ba, width, heads):
@@ -86,7 +86,7 @@ def test_prefill_token_counts_reuse_compiled_kernel():
     compiled = []
     for tokens in (1024, 1025, 1031, 1040):
         compiled.append(
-            fused_gdn_prepare_prefill_kernel.warmup(
+            fused_gdn_prepare_kernel.warmup(
                 qkv,
                 b,
                 a,
@@ -99,10 +99,11 @@ def test_prefill_token_counts_reuse_compiled_kernel():
                 8192,
                 32,
                 4096,
-                BLOCK_ROWS=4,
-                BLOCK_WIDTH=8192,
+                BLOCK_ROWS=2,
+                BLOCK_COLS=8192,
+                BLOCK_CORE=4096,
                 BLOCK_HEADS=32,
-                grid=((tokens + 3) // 4,),
+                grid=((tokens + 1) // 2, 1),
             )
         )
         check_outputs(fused_gdn_prepare(x[:tokens], ba[:tokens], 8192, 32, 128), x[:tokens], ba[:tokens], 8192, 32)

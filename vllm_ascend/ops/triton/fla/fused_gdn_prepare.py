@@ -6,48 +6,15 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 
 _BLOCK_SIZE = 1024
-_PREFILL_MIN_TOKENS = 1024
-_PREFILL_TILE_ROWS = 4
-_PREFILL_MAX_WIDTH = 8192
-
-
-@triton.jit
-def fused_gdn_prepare_kernel(
-    mixed_qkv,
-    b,
-    a,
-    core_attn_out,
-    mixed_qkvz,
-    mixed_ba,
-    QKVZ_ROW_STRIDE: tl.constexpr,
-    BA_ROW_STRIDE: tl.constexpr,
-    QKV_WIDTH: tl.constexpr,
-    BA_WIDTH: tl.constexpr,
-    CORE_WIDTH: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
-):
-    """Materialize packed GDN projections and initialize the result buffer."""
-    row = tl.program_id(0).to(tl.int64)
-    block = tl.program_id(1)
-    offsets = block.to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-
-    qkv_mask = offsets < QKV_WIDTH
-    qkv = tl.load(mixed_qkvz + row * QKVZ_ROW_STRIDE + offsets, mask=qkv_mask)
-    tl.store(mixed_qkv + row * QKV_WIDTH + offsets, qkv, mask=qkv_mask)
-
-    core_mask = offsets < CORE_WIDTH
-    tl.store(core_attn_out + row * CORE_WIDTH + offsets, 0.0, mask=core_mask)
-
-    ba_offsets = tl.arange(0, BLOCK_SIZE)
-    ba_mask = (block == 0) & (ba_offsets < BA_WIDTH)
-    b_data = tl.load(mixed_ba + row * BA_ROW_STRIDE + ba_offsets, mask=ba_mask)
-    a_data = tl.load(mixed_ba + row * BA_ROW_STRIDE + BA_WIDTH + ba_offsets, mask=ba_mask)
-    tl.store(b + row * BA_WIDTH + ba_offsets, b_data, mask=ba_mask)
-    tl.store(a + row * BA_WIDTH + ba_offsets, a_data, mask=ba_mask)
+_MAX_FULL_ROW_WIDTH = 8192
+_MIN_MULTI_ROW_TOKENS = 16
+_NARROW_MULTI_ROW_TOKENS = 1024
+_LONG_PREFILL_TOKENS = 8192
+_LONG_PREFILL_WIDTH = 2048
 
 
 @triton.jit(do_not_specialize=["num_tokens"])
-def fused_gdn_prepare_prefill_kernel(
+def fused_gdn_prepare_kernel(
     mixed_qkv,
     b,
     a,
@@ -61,26 +28,75 @@ def fused_gdn_prepare_prefill_kernel(
     BA_WIDTH: tl.constexpr,
     CORE_WIDTH: tl.constexpr,
     BLOCK_ROWS: tl.constexpr,
-    BLOCK_WIDTH: tl.constexpr,
+    BLOCK_COLS: tl.constexpr,
+    BLOCK_CORE: tl.constexpr,
     BLOCK_HEADS: tl.constexpr,
 ):
-    # Group full rows so large prefill batches do not schedule eight programs
-    # per token or repeat the small BA operation for each QKV column tile.
-    rows = tl.program_id(0).to(tl.int64) * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
-    columns = tl.arange(0, BLOCK_WIDTH)
-    valid_rows = rows[:, None] < num_tokens
-    qkv_mask = valid_rows & (columns[None, :] < QKV_WIDTH)
-    qkv = tl.load(mixed_qkvz + rows[:, None] * QKVZ_ROW_STRIDE + columns[None, :], qkv_mask, other=0)
-    tl.store(mixed_qkv + rows[:, None] * QKV_WIDTH + columns[None, :], qkv, qkv_mask)
-    core_mask = valid_rows & (columns[None, :] < CORE_WIDTH)
-    tl.store(core_attn_out + rows[:, None] * CORE_WIDTH + columns[None, :], 0.0, core_mask)
+    if BLOCK_ROWS == 1:
+        row = tl.program_id(0).to(tl.int64)
+        block = tl.program_id(1)
+        offsets = block.to(tl.int64) * BLOCK_COLS + tl.arange(0, BLOCK_COLS)
+        qkv_mask = offsets < QKV_WIDTH
+        qkv = tl.load(mixed_qkvz + row * QKVZ_ROW_STRIDE + offsets, mask=qkv_mask)
+        tl.store(mixed_qkv + row * QKV_WIDTH + offsets, qkv, mask=qkv_mask)
+        core_offsets = block.to(tl.int64) * BLOCK_COLS + tl.arange(0, BLOCK_CORE)
+        core_mask = core_offsets < CORE_WIDTH
+        tl.store(core_attn_out + row * CORE_WIDTH + core_offsets, 0.0, mask=core_mask)
+        ba_offsets = tl.arange(0, BLOCK_HEADS)
+        ba_mask = (block == 0) & (ba_offsets < BA_WIDTH)
+        b_data = tl.load(mixed_ba + row * BA_ROW_STRIDE + ba_offsets, mask=ba_mask)
+        a_data = tl.load(mixed_ba + row * BA_ROW_STRIDE + BA_WIDTH + ba_offsets, mask=ba_mask)
+        tl.store(b + row * BA_WIDTH + ba_offsets, b_data, mask=ba_mask)
+        tl.store(a + row * BA_WIDTH + ba_offsets, a_data, mask=ba_mask)
+    else:
+        row_start = tl.program_id(0).to(tl.int64) * BLOCK_ROWS
+        local_rows = tl.arange(0, BLOCK_ROWS)
+        if BLOCK_ROWS * max(QKVZ_ROW_STRIDE, BA_ROW_STRIDE, QKV_WIDTH, CORE_WIDTH, 2 * BA_WIDTH) > 2147483647:
+            local_rows = local_rows.to(tl.int64)
+        block = tl.program_id(1)
+        cols = block * BLOCK_COLS + tl.arange(0, BLOCK_COLS)
+        valid_rows = local_rows[:, None] < num_tokens - tl.program_id(0) * BLOCK_ROWS
+        qkv_mask = valid_rows & (cols[None, :] < QKV_WIDTH)
+        qkv = tl.load(
+            mixed_qkvz + row_start * QKVZ_ROW_STRIDE + local_rows[:, None] * QKVZ_ROW_STRIDE + cols[None, :], qkv_mask
+        )
+        tl.store(mixed_qkv + row_start * QKV_WIDTH + local_rows[:, None] * QKV_WIDTH + cols[None, :], qkv, qkv_mask)
+        core_cols = block * BLOCK_COLS + tl.arange(0, BLOCK_CORE)
+        core_mask = valid_rows & (core_cols[None, :] < CORE_WIDTH)
+        tl.store(
+            core_attn_out + row_start * CORE_WIDTH + local_rows[:, None] * CORE_WIDTH + core_cols[None, :],
+            0.0,
+            core_mask,
+        )
+        heads = tl.arange(0, BLOCK_HEADS)
+        ba_mask = valid_rows & (heads[None, :] < BA_WIDTH) & (block == 0)
+        b_data = tl.load(
+            mixed_ba + row_start * BA_ROW_STRIDE + local_rows[:, None] * BA_ROW_STRIDE + heads[None, :], ba_mask
+        )
+        tl.store(b + row_start * BA_WIDTH + local_rows[:, None] * BA_WIDTH + heads[None, :], b_data, ba_mask)
+        a_data = tl.load(
+            mixed_ba + row_start * BA_ROW_STRIDE + local_rows[:, None] * BA_ROW_STRIDE + BA_WIDTH + heads[None, :],
+            ba_mask,
+        )
+        tl.store(a + row_start * BA_WIDTH + local_rows[:, None] * BA_WIDTH + heads[None, :], a_data, ba_mask)
 
-    heads = tl.arange(0, BLOCK_HEADS)
-    ba_mask = valid_rows & (heads[None, :] < BA_WIDTH)
-    b_data = tl.load(mixed_ba + rows[:, None] * BA_ROW_STRIDE + heads[None, :], ba_mask, other=0)
-    a_data = tl.load(mixed_ba + rows[:, None] * BA_ROW_STRIDE + BA_WIDTH + heads[None, :], ba_mask, other=0)
-    tl.store(b + rows[:, None] * BA_WIDTH + heads[None, :], b_data, ba_mask)
-    tl.store(a + rows[:, None] * BA_WIDTH + heads[None, :], a_data, ba_mask)
+
+def _prepare_config(tokens, width, core_width, dtype):
+    # Full rows avoid redundant BA work and improve intermediate-batch packing.
+    # Keep wide / FP32 inputs on the bounded original column tiling.
+    tile_width = max(width, core_width)
+    if tile_width <= _MAX_FULL_ROW_WIDTH and dtype in (torch.float16, torch.bfloat16):
+        rows = (
+            1
+            if tokens < _MIN_MULTI_ROW_TOKENS or (tile_width <= _BLOCK_SIZE and tokens < _NARROW_MULTI_ROW_TOKENS)
+            else 2
+        )
+        # Measured long, narrow prefills regress with two-row tiles;
+        # retain four-row packing in this regime.
+        if tokens >= _LONG_PREFILL_TOKENS and tile_width <= _LONG_PREFILL_WIDTH:
+            rows = 4
+        return rows, 1 << (tile_width - 1).bit_length()
+    return 1, _BLOCK_SIZE
 
 
 def supports_gdn_prepare(mixed_qkvz, mixed_ba, qkv_width, num_v_heads, head_v_dim):
@@ -125,46 +141,26 @@ def _prepare(
     mixed_qkv, b, a, core_attn_out = _prepare_fake(mixed_qkvz, mixed_ba, qkv_width, num_v_heads, head_v_dim)
     tokens = mixed_qkvz.shape[0]
     core_width = num_v_heads * head_v_dim
+    rows, cols = _prepare_config(tokens, qkv_width, core_width, mixed_qkvz.dtype)
     if tokens > 0:
-        if (
-            tokens >= _PREFILL_MIN_TOKENS
-            and max(qkv_width, core_width) <= _PREFILL_MAX_WIDTH
-            and mixed_qkvz.dtype in (torch.float16, torch.bfloat16)
-        ):
-            # Four full rows fit the A3 UB budget for this copy/zero kernel.
-            fused_gdn_prepare_prefill_kernel[(triton.cdiv(tokens, _PREFILL_TILE_ROWS),)](
-                mixed_qkv,
-                b,
-                a,
-                core_attn_out,
-                mixed_qkvz,
-                mixed_ba,
-                tokens,
-                mixed_qkvz.stride(0),
-                mixed_ba.stride(0),
-                qkv_width,
-                num_v_heads,
-                core_width,
-                BLOCK_ROWS=_PREFILL_TILE_ROWS,
-                BLOCK_WIDTH=triton.next_power_of_2(max(qkv_width, core_width)),
-                BLOCK_HEADS=triton.next_power_of_2(num_v_heads),
-            )
-        else:
-            grid = (tokens, triton.cdiv(max(qkv_width, core_width), _BLOCK_SIZE))
-            fused_gdn_prepare_kernel[grid](
-                mixed_qkv,
-                b,
-                a,
-                core_attn_out,
-                mixed_qkvz,
-                mixed_ba,
-                mixed_qkvz.stride(0),
-                mixed_ba.stride(0),
-                qkv_width,
-                num_v_heads,
-                core_width,
-                BLOCK_SIZE=_BLOCK_SIZE,
-            )
+        fused_gdn_prepare_kernel[((tokens + rows - 1) // rows, (max(qkv_width, core_width) + cols - 1) // cols)](
+            mixed_qkv,
+            b,
+            a,
+            core_attn_out,
+            mixed_qkvz,
+            mixed_ba,
+            tokens,
+            mixed_qkvz.stride(0),
+            mixed_ba.stride(0),
+            qkv_width,
+            num_v_heads,
+            core_width,
+            BLOCK_ROWS=rows,
+            BLOCK_COLS=cols,
+            BLOCK_CORE=min(cols, 1 << (core_width - 1).bit_length()),
+            BLOCK_HEADS=1 << (num_v_heads - 1).bit_length(),
+        )
     return mixed_qkv, b, a, core_attn_out
 
 
