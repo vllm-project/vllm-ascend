@@ -2154,13 +2154,14 @@ def test_sp_multistream_custom_op_fake_returns_local_token_shape(hidden_dim_unpa
 
 
 @pytest.mark.parametrize(
-    ("mode", "multistream_overlap", "has_routed_input_transform", "uses_sp_custom_op"),
+    ("mode", "multistream_overlap", "has_routed_input_transform", "uses_sp_custom_op", "deepgemm"),
     [
-        (SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY, True, True, True),
-        (SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY, True, False, False),
-        (SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY, False, True, False),
-        (SharedExpertParallelMode.SEQUENCE_PARALLEL_SEDP, True, True, False),
-        (SharedExpertParallelMode.TENSOR_PARALLEL, True, True, False),
+        (SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY, True, True, True, False),
+        (SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY, True, False, False, False),
+        (SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY, False, True, False, False),
+        (SharedExpertParallelMode.SEQUENCE_PARALLEL_SEDP, True, True, False, False),
+        (SharedExpertParallelMode.TENSOR_PARALLEL, True, True, False, False),
+        (SharedExpertParallelMode.TENSOR_PARALLEL, False, False, False, True),
     ],
 )
 def test_runner_selects_sp_multistream_custom_op(
@@ -2169,15 +2170,16 @@ def test_runner_selects_sp_multistream_custom_op(
     multistream_overlap,
     has_routed_input_transform,
     uses_sp_custom_op,
+    deepgemm,
 ):
     upstream_forward_entry = object()
-    moe_config = SimpleNamespace(hidden_dim=4, ep_size=1)
+    moe_config = SimpleNamespace(hidden_dim=4, ep_size=1, deepgemm_mega_moe=deepgemm)
     routed_experts = SimpleNamespace(
         quant_type=QuantType.NONE,
         quant_method=object(),
         return_with_event=False,
     )
-    shared_executor = SimpleNamespace(
+    shared_executor = MagicMock(
         multistream_overlap=multistream_overlap,
         parallel_mode=MagicMock(return_value=mode),
     )
@@ -2206,6 +2208,7 @@ def test_runner_selects_sp_multistream_custom_op(
         runner.routed_output_transform = routed_output_transform
         runner.routed_scaling_factor = routed_scaling_factor
         runner._forward_entry = upstream_forward_entry
+        runner.gate = gate
 
     monkeypatch.setattr(fused_moe_module.MoERunner, "__init__", init_base_runner)
     monkeypatch.setattr(fused_moe_module, "AscendSharedExperts", MagicMock(return_value=shared_executor))
@@ -2223,7 +2226,30 @@ def test_runner_selects_sp_multistream_custom_op(
         routed_input_transform=object() if has_routed_input_transform else None,
     )
 
-    if uses_sp_custom_op:
+    if deepgemm:
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        assert runner._forward_entry is torch.ops.vllm.moe_forward
+        runner._sequence_parallel_context = nullcontext
+        routed_experts.forward_impl = lambda hidden_states, **kwargs: (hidden_states * 3, None)
+        library = torch.library.Library("vllm", "IMPL", "CPU")
+        library.impl(
+            "moe_forward", lambda x, logits, shared, ids, name, dim: runner._forward_impl(x, logits, shared, ids)
+        )
+
+        def forward(x):
+            result = runner._forward_entry(x, x, None, None, runner.layer_name, 0)
+            shared, fused = fused_moe_module._unpack(result)
+            shared = runner._maybe_reduce_shared_expert_output(shared)
+            return fused if shared is None else fused + shared
+
+        try:
+            states = torch.ones(2, 4)
+            graph = make_fx(forward, tracing_mode="fake")(states)
+            torch.testing.assert_close(graph(states), states * 3)
+        finally:
+            library._destroy()
+    elif uses_sp_custom_op:
         assert runner._forward_entry is torch.ops.vllm.ascend_moe_forward_shared_sp
     else:
         assert runner._forward_entry is upstream_forward_entry

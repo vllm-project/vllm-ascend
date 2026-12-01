@@ -14,6 +14,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
+"""[Role] Execute and prepare shared experts.
+[Invariants] DeepGEMM preserves FP8 checkpoints; ordinary shared execution keeps its existing layout.
+[Timeouts & Locks] Stream milestones order routed and shared work.
+[Side-Effect Policy] Weight hooks are layer-local; no external writes.
+"""
+
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import wraps
@@ -24,7 +30,7 @@ import torch.nn.functional as F
 import torch_npu
 from vllm.distributed import tensor_model_parallel_all_gather, tensor_model_parallel_reduce_scatter
 from vllm.logger import logger
-from vllm.model_executor.layers.activation import SituAndMul
+from vllm.model_executor.layers.activation import SiluAndMul, SiluAndMulWithClamp, SituAndMul
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig, FusedMoEMethodBase
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -145,6 +151,43 @@ class AscendSharedExperts:
                 return result
 
             quant_method.process_weights_after_loading = wrapped_process_weights  # type: ignore
+
+        self.megamoe_shared_weights_ready = False
+        self._setup_megamoe_shared_fusion()
+
+    def _setup_megamoe_shared_fusion(self) -> None:
+        if not getattr(self.moe_config, "deepgemm_mega_moe", False):
+            return
+        layer = self.layer
+        if getattr(layer, "expert_gate", None) is not None:
+            raise ValueError("DeepGEMM shared experts do not support an output gate")
+        if any(getattr(linear, "bias", None) is not None for linear in (layer.gate_up_proj, layer.down_proj)):
+            raise ValueError("DeepGEMM shared experts do not support bias")
+        activation = layer.act_fn
+        if not isinstance(activation, (SiluAndMul, SiluAndMulWithClamp)):
+            raise ValueError("DeepGEMM shared experts require SwiGLU")
+        limit = getattr(activation, "swiglu_limit", None) or None
+        if limit != (self.moe_config.swiglu_limit or None):
+            raise ValueError("Shared and routed DeepGEMM activation clamps must match")
+        if getattr(activation, "alpha", 1.0) != 1.0 or getattr(activation, "beta", 0.0) != 0.0:
+            raise ValueError("DeepGEMM shared experts require standard SwiGLU alpha/beta")
+        self._wrap_linear_for_megamoe_fusion(layer.gate_up_proj, "w1", preserve_checkpoint=True)
+        self._wrap_linear_for_megamoe_fusion(layer.down_proj, "w2", preserve_checkpoint=True)
+
+    def _wrap_linear_for_megamoe_fusion(self, linear, slot, *, preserve_checkpoint=True) -> None:
+        quant_method = getattr(linear, "quant_method", None)
+        original = getattr(quant_method, "process_weights_after_loading", None)
+        if quant_method is None or original is None:
+            return
+
+        @wraps(original)
+        def preserve(layer, *args, **kwargs):
+            # The routed post-load hook packs the unmodified FP8 checkpoint.
+            if layer is linear:
+                return None
+            return original(layer, *args, **kwargs)
+
+        quant_method.process_weights_after_loading = preserve
 
     def set_lora_context(self, lora_context) -> None:
         self.lora_context = lora_context

@@ -1,3 +1,9 @@
+"""[Role] Select execution context and MoE communication.
+[Invariants] All EP peers use the same resolved DeepGEMM selection.
+[Timeouts & Locks] Reuse forward-context and collective ordering.
+[Side-Effect Policy] Updates only the active execution context.
+"""
+
 import math
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -355,6 +361,9 @@ def _select_capacity_and_world_size_moe_comm_method(
     is_draft_model: bool = False,
     draft_moe_quant_type: QuantType = QuantType.NONE,
 ) -> MoECommType:
+    if get_ascend_config().deepgemm_mega_moe and getattr(get_ep_group(), "_deepgemm_supported", False) is True:
+        if not is_draft_model or draft_moe_quant_type == QuantType.W4A8MXFP:
+            return MoECommType.FUSED_MC2
     skip_draft_mc2 = False
     if get_ascend_config().enable_fused_mc2 == 1:
         if is_mega_moe_supported():

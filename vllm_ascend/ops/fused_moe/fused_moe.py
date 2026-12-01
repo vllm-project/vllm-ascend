@@ -14,7 +14,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
+"""[Role] Route and combine Ascend MoE execution.
+[Invariants] A fused DeepGEMM result includes shared experts and the routed scale exactly once.
+[Timeouts & Locks] Reuse existing stream and collective ordering.
+[Side-Effect Policy] Forward calls mutate model-owned execution buffers.
+"""
+
 from __future__ import annotations
+
+import weakref
 
 import torch
 import torch.nn.functional as F
@@ -122,6 +130,14 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             self.moe_config.ep_group = get_ep_group()
             self.moe_config.mc2_group = get_mc2_group()
 
+        setup_moe_comm_method(self.moe_config, self.quant_type)
+        self._deepgemm_mega_moe = getattr(self.moe_config, "deepgemm_mega_moe", False)
+        if getattr(self, "_deepgemm_mega_moe", False) and (
+            shared_expert_gate is not None or routed_input_transform is not None or routed_output_transform is not None
+        ):
+            raise ValueError("DeepGEMM shared and routed experts must use the same input without a gate")
+        if getattr(self, "_deepgemm_mega_moe", False):
+            routed_experts.ascend_megamoe_fold_scale = routed_scaling_factor
         self.ascend_shared_experts = None
         if shared_experts is not None:
             routed_experts.return_with_event = True
@@ -131,10 +147,14 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                 self.quant_type,
                 self._quant_method,
             )
-            if self._can_overlap_sp_shared_with(self.routed_input_transform):
+            if getattr(self, "_deepgemm_mega_moe", False):
+                routed_experts._deepgemm_mega_moe_shared_experts = weakref.ref(self.ascend_shared_experts)
+                # DeepGEMM includes shared experts in its sole tensor output.
+                # The shared-op fake promises a second tensor during tracing.
+                self._forward_entry = torch.ops.vllm.moe_forward
+            elif self._can_overlap_sp_shared_with(self.routed_input_transform):
                 self._forward_entry = torch.ops.vllm.ascend_moe_forward_shared_sp
 
-        setup_moe_comm_method(self.moe_config)
         # Communication objects are shared across MoE layers. Keep the bound
         # activation with its owning layer when a later layer replaces them.
         self.routed_experts.mega_moe_activation_kwargs = getattr(
@@ -490,6 +510,12 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         )
         return router_logits, shared_input_ready, router_output_ready, submitted_gate_up
 
+    def _maybe_apply_routed_scale_to_output(self, shared_output, fused_output):
+        if getattr(self, "_deepgemm_mega_moe", False):
+            # The kernel folds the routed factor before activation quantization.
+            return shared_output, fused_output
+        return super()._maybe_apply_routed_scale_to_output(shared_output, fused_output)
+
     def _forward_impl(
         self,
         hidden_states: torch.Tensor,
@@ -499,6 +525,16 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         with self._sequence_parallel_context():
             shared_hidden_states = shared_experts_input if shared_experts_input is not None else hidden_states
+            if getattr(self, "_deepgemm_mega_moe", False):
+                if self.is_internal_router:
+                    router_logits = self._compute_router_logits(hidden_states, router_logits)
+                result = self.routed_experts.forward_impl(
+                    hidden_states=hidden_states, router_logits=router_logits, input_ids=input_ids
+                )
+                if self.ascend_shared_experts is not None:
+                    routed_out, _ = result
+                    return routed_out
+                return result
             if self.ascend_shared_experts is None:
                 if self.is_internal_router:
                     router_logits = self._compute_router_logits(hidden_states, router_logits)
