@@ -387,9 +387,9 @@ def pack_qsa_group_indices_npu(
         )
     elif out.shape != (block_indices.shape[0], output_width):
         raise ValueError("QSA compact selection output has an invalid shape")
-    if not block_indices.shape[0]:
-        return out
     fused_kv = all(t is not None for t in (key, value, key_cache, value_cache, slot_mapping))
+    if not block_indices.shape[0] and not fused_kv:
+        return out
     if fused_kv:
         assert key is not None and value is not None
         assert key_cache is not None and value_cache is not None and slot_mapping is not None
@@ -405,20 +405,18 @@ def pack_qsa_group_indices_npu(
         if key.shape[1] != key_cache.shape[3] or key.dtype != key_cache.dtype or value.dtype != value_cache.dtype:
             raise ValueError("QSA fused K/V rows do not match their cache layout")
         slots = slot_mapping.reshape(-1)
-        if min(key.shape[0], value.shape[0], slots.shape[0]) < block_indices.shape[0]:
-            if source_row_map is None:
-                raise ValueError("QSA fused K/V inputs do not cover all selected rows")
         source_row_map, num_updates = _prepare_qsa_store_source_row_map(
             source_row_map,
-            logical_rows=block_indices.shape[0],
+            logical_rows=slots.shape[0],
             source_rows=min(key.shape[0], value.shape[0]),
             device=key.device,
         )
-        if num_updates != block_indices.shape[0] or slots.shape[0] < num_updates:
-            raise ValueError("QSA fused K/V row map does not cover all selected rows")
+        if slots.shape[0] < num_updates:
+            raise ValueError("QSA fused K/V row map does not cover all cache rows")
         source_row_map_arg = slots if source_row_map is None else source_row_map
         block_size = triton.next_power_of_2(max(output_width, key.shape[1]))
-        _pack_qsa_group_indices_and_store_kv_kernel[(block_indices.shape[0],)](
+        launch_rows = max(block_indices.shape[0], num_updates)
+        _pack_qsa_group_indices_and_store_kv_kernel[(launch_rows,)](
             block_indices,
             query_positions,
             sequence_lengths,
@@ -446,6 +444,7 @@ def pack_qsa_group_indices_npu(
             value_cache.stride(1),
             value_cache.stride(3),
             block_indices.shape[0],
+            num_updates,
             sequence_lengths.shape[0],
             key_cache.shape[0],
             min(key.shape[0], value.shape[0]),
@@ -800,6 +799,7 @@ def _pack_qsa_group_indices_and_store_kv_kernel(
     stride_value_cache_token,
     stride_value_cache_dim,
     rows,
+    num_store_rows,
     num_requests,
     num_blocks,
     source_rows,
@@ -813,12 +813,13 @@ def _pack_qsa_group_indices_and_store_kv_kernel(
 ) -> None:
     row = tl.program_id(0)
     columns = tl.arange(0, BLOCK_SIZE)
-    query_position = tl.load(query_positions_ptr + row)
-    request = tl.load(token_to_req_ptr + row)
+    selection_row = row < rows
+    query_position = tl.load(query_positions_ptr + row, mask=selection_row, other=0)
+    request = tl.load(token_to_req_ptr + row, mask=selection_row, other=-1)
     safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
     sequence_length = tl.load(
         sequence_lengths_ptr + safe_request * stride_sequence_lengths,
-        mask=(request >= 0) & (request < num_requests),
+        mask=selection_row & (request >= 0) & (request < num_requests),
         other=0,
     )
     complete_groups = tl.minimum(
@@ -833,7 +834,7 @@ def _pack_qsa_group_indices_and_store_kv_kernel(
     safe_group_column = tl.minimum(columns, BLOCK_TOPK - 1)
     group = tl.load(
         block_indices_ptr + row * stride_blocks_row + safe_group_column * stride_blocks_column,
-        mask=(columns < OUTPUT_WIDTH) & is_group & (columns < complete_groups),
+        mask=selection_row & (columns < OUTPUT_WIDTH) & is_group & (columns < complete_groups),
         other=-1,
     )
     tail_offset = columns - BLOCK_TOPK
@@ -846,17 +847,18 @@ def _pack_qsa_group_indices_and_store_kv_kernel(
     tl.store(
         output_ptr + row * stride_output_row + columns * stride_output_column,
         packed,
-        mask=columns < OUTPUT_WIDTH,
+        mask=selection_row & (columns < OUTPUT_WIDTH),
     )
 
-    slot = tl.load(slots_ptr + row)
+    store_row = row < num_store_rows
+    slot = tl.load(slots_ptr + row, mask=store_row, other=-1)
     source_row = row
     if USE_SOURCE_ROW_MAP:
-        source_row = tl.load(source_row_map_ptr + row)
-    source_valid = (source_row >= 0) & (source_row < source_rows)
+        source_row = tl.load(source_row_map_ptr + row, mask=store_row, other=-1)
+    source_valid = store_row & (source_row >= 0) & (source_row < source_rows)
     safe_source_row = tl.minimum(tl.maximum(source_row, 0), source_rows - 1).to(tl.int64)
     cache_capacity = num_blocks * PAGE_SIZE
-    valid_slot = (slot >= 0) & (slot < cache_capacity)
+    valid_slot = store_row & (slot >= 0) & (slot < cache_capacity)
     safe_slot = tl.minimum(tl.maximum(slot, 0), cache_capacity - 1).to(tl.int64)
     block = safe_slot // PAGE_SIZE
     token = safe_slot % PAGE_SIZE
@@ -1210,6 +1212,7 @@ def _store_qsa_key_position_rows_kernel(
     POSITION_WIDTH: tl.constexpr,
     BLOCK_D: tl.constexpr,
     USE_SOURCE_ROW_MAP: tl.constexpr,
+    POSITION_OFFSET: tl.constexpr,
 ) -> None:
     row = tl.program_id(0)
     dims = tl.arange(0, BLOCK_D)
@@ -1230,7 +1233,9 @@ def _store_qsa_key_position_rows_kernel(
         other=0,
     )
     position_values = tl.load(
-        position_rows_ptr + safe_source_row * stride_position_rows_row + dims * stride_position_rows_dim,
+        position_rows_ptr
+        + safe_source_row * stride_position_rows_row
+        + (POSITION_OFFSET + dims) * stride_position_rows_dim,
         mask=valid & (dims < POSITION_WIDTH),
         other=0,
     )
@@ -1323,6 +1328,69 @@ def qsa_store_key_position_rows(
         POSITION_WIDTH=position_cache.shape[3],
         BLOCK_D=triton.next_power_of_2(max(key_cache.shape[3], position_cache.shape[3])),
         USE_SOURCE_ROW_MAP=source_row_map is not None,
+        POSITION_OFFSET=0,
+        num_warps=4,
+    )
+
+
+def qsa_store_packed_key_position_rows(
+    key_cache: torch.Tensor,
+    position_cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    payload: torch.Tensor,
+    source_row_map: torch.Tensor | None = None,
+) -> None:
+    """Store rank-major packed indexer K/positions without materializing views."""
+    if payload.device.type != "npu" or not HAS_TRITON:
+        raise RuntimeError("QSA packed cache stores require Triton")
+    if payload.ndim != 2 or payload.shape[1] != 67 or payload.dtype != torch.int32 or payload.stride(1) != 1:
+        raise ValueError("QSA packed rows must be contiguous [rows, 67] int32")
+    if key_cache.ndim != 4 or key_cache.shape[2:] != (1, 128):
+        raise ValueError("QSA packed key cache must use [pages, page_size, 1, 128]")
+    if position_cache.ndim != 4 or position_cache.shape[2:] != (1, 3):
+        raise ValueError("QSA packed position cache must use [pages, page_size, 1, 3]")
+    if key_cache.dtype != torch.bfloat16 or position_cache.dtype != torch.int64:
+        raise ValueError("QSA packed cache dtypes must be BF16 and int64")
+    if not (payload.device == key_cache.device == position_cache.device == slot_mapping.device):
+        raise ValueError("QSA packed cache-store tensors must share one device")
+
+    key_rows = payload.view(torch.bfloat16).reshape(payload.shape[0], -1)
+    slots = slot_mapping.reshape(-1)
+    source_row_map, num_updates = _prepare_qsa_store_source_row_map(
+        source_row_map,
+        logical_rows=slots.shape[0],
+        source_rows=payload.shape[0],
+        device=payload.device,
+    )
+    if not num_updates:
+        return
+    source_row_map_arg = slots if source_row_map is None else source_row_map
+    _store_qsa_key_position_rows_kernel[(num_updates,)](
+        key_cache,
+        position_cache,
+        slots[:num_updates],
+        key_rows,
+        payload,
+        source_row_map_arg,
+        key_cache.stride(0),
+        key_cache.stride(1),
+        key_cache.stride(3),
+        position_cache.stride(0),
+        position_cache.stride(1),
+        position_cache.stride(3),
+        key_rows.stride(0),
+        key_rows.stride(1),
+        payload.stride(0),
+        payload.stride(1),
+        num_updates,
+        payload.shape[0],
+        key_cache.shape[0],
+        PAGE_SIZE=key_cache.shape[1],
+        KEY_WIDTH=key_cache.shape[3],
+        POSITION_WIDTH=position_cache.shape[3],
+        BLOCK_D=triton.next_power_of_2(key_cache.shape[3]),
+        USE_SOURCE_ROW_MAP=source_row_map is not None,
+        POSITION_OFFSET=64,
         num_warps=4,
     )
 
@@ -1377,6 +1445,7 @@ def qsa_store_kv_rows(
         POSITION_WIDTH=value_cache.shape[3],
         BLOCK_D=triton.next_power_of_2(key_cache.shape[3]),
         USE_SOURCE_ROW_MAP=False,
+        POSITION_OFFSET=0,
         num_warps=4,
     )
 
@@ -1579,5 +1648,6 @@ __all__ = [
     "qsa_compress_norm_mrope_store",
     "qsa_store_cache_rows",
     "qsa_store_key_position_rows",
+    "qsa_store_packed_key_position_rows",
     "qsa_store_kv_rows",
 ]

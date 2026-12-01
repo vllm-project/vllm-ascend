@@ -46,6 +46,7 @@ def test_main_kv_store_falls_back_without_hotpath(monkeypatch) -> None:
     assert not check(key, key, cache, cache, slots, 2, None, False)
     monkeypatch.setattr(ascend_qsa, "use_qsa_hotpath", lambda: True)
     assert check(key, key, cache, cache, slots, 2, None, False)
+    assert check(key[:, 0], key[:, 0], cache, cache, slots, 2, None, False)
 
 
 def test_select_always_uses_cann_lightning_v2(monkeypatch) -> None:

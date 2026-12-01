@@ -5,6 +5,10 @@
 import torch
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
+_PACKED_KEY_WORDS = 64
+_PACKED_POSITION_WIDTH = 3
+_PACKED_PAYLOAD_WIDTH = _PACKED_KEY_WORDS + _PACKED_POSITION_WIDTH
+
 
 @triton.jit
 def _load_segments(row, stride):
@@ -55,6 +59,7 @@ def _compress_qsa_groups_norm_mrope_store_segments_kernel(
     COMPRESSOR_STATE_SIZE: tl.constexpr,
     LOAD_ROPE_POSITIONS: tl.constexpr,
     USE_SOURCE_ROW_MAP: tl.constexpr,
+    RAW_POSITION_OFFSET: tl.constexpr,
     norm_weight_ptr,
     rotary_cache_ptr,
     compressed_cache_ptr,
@@ -145,6 +150,7 @@ def _compress_qsa_groups_norm_mrope_store_segments_kernel(
                             pos_base = (
                                 raw_positions_ptr
                                 + source_row.to(tl.int64) * stride_raw_positions_row
+                                + RAW_POSITION_OFFSET * stride_raw_positions_dim
                             )
                             pos_0 = tl.load(pos_base).to(tl.int64)
                             pos_1 = tl.load(pos_base + stride_raw_positions_dim).to(tl.int64)
@@ -206,11 +212,26 @@ def try_qsa_compress_groups_norm_rope_store(
     compressed_cache: torch.Tensor,
     norm_eps: float,
     source_row_map: torch.Tensor | None = None,
+    packed_payload: torch.Tensor | None = None,
 ) -> bool:
     """Launch the fused BF16 ratio-four layout, returning False for fallback."""
     rows = token_to_req.numel()
     if not HAS_TRITON or raw_keys.device.type != "npu" or compress_ratio != 4 or not rows:
         return False
+
+    position_offset = 0
+    if packed_payload is not None:
+        if (
+            packed_payload.ndim != 2
+            or packed_payload.shape[1] != _PACKED_PAYLOAD_WIDTH
+            or packed_payload.dtype != torch.int32
+            or packed_payload.device != raw_keys.device
+            or packed_payload.stride(1) != 1
+        ):
+            return False
+        raw_keys = packed_payload.view(torch.bfloat16).reshape(packed_payload.shape[0], 1, -1)
+        raw_positions = packed_payload
+        position_offset = _PACKED_KEY_WORDS
 
     for tensor in (raw_keys, compressor_state_cache, compressed_cache, norm_weight, rotary_cache):
         if (
@@ -220,7 +241,8 @@ def try_qsa_compress_groups_norm_rope_store(
             or tensor.stride(-1) != 1
         ):
             return False
-    if raw_keys.ndim != 3 or raw_keys.shape[1:] != (1, 128):
+    key_storage_width = 2 * _PACKED_PAYLOAD_WIDTH if packed_payload is not None else 128
+    if raw_keys.ndim != 3 or raw_keys.shape[1:] != (1, key_storage_width):
         return False
     source_rows = raw_keys.shape[0]
     if source_row_map is None:
@@ -235,7 +257,11 @@ def try_qsa_compress_groups_norm_rope_store(
     ):
         return False
     position_rows = source_rows if source_row_map is not None and rope_cache is not None else rows
-    if raw_positions.shape != (position_rows, 1, 3) or norm_weight.shape != (128,):
+    if packed_payload is None:
+        positions_valid = raw_positions.shape == (position_rows, 1, 3)
+    else:
+        positions_valid = raw_positions.shape == (position_rows, _PACKED_PAYLOAD_WIDTH)
+    if not positions_valid or norm_weight.shape != (128,):
         return False
     if rotary_cache.ndim != 2 or rotary_cache.shape[1] != 64 or not rotary_cache.shape[0]:
         return False
@@ -312,6 +338,7 @@ def try_qsa_compress_groups_norm_rope_store(
         COMPRESSOR_STATE_SIZE=compressor_state_cache.shape[1],
         LOAD_ROPE_POSITIONS=load_rope_positions,
         USE_SOURCE_ROW_MAP=source_row_map is not None,
+        RAW_POSITION_OFFSET=position_offset,
         norm_weight_ptr=norm_weight,
         rotary_cache_ptr=rotary_cache,
         compressed_cache_ptr=compressed_cache,

@@ -64,6 +64,9 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa import (
 from vllm_ascend.ops.triton.qwen4_exp.qsa import (
     qsa_store_key_position_rows as qsa_store_key_position_rows_fused,
 )
+from vllm_ascend.ops.triton.qwen4_exp.qsa import (
+    qsa_store_packed_key_position_rows as qsa_store_packed_key_position_rows_fused,
+)
 from vllm_ascend.ops.triton.qwen4_exp.qsa_compressed_cache import (
     try_qsa_compress_groups_norm_rope_store,
 )
@@ -574,6 +577,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
     ) -> None:
         pcp_context = getattr(raw_metadata, "pcp_context", None)
         source_row_map = None
+        packed_rows = None
         if pcp_context is not None:
             if TYPE_CHECKING:
                 raw_metadata = cast(_PCPQSAIndexerMetadata, raw_metadata)
@@ -589,9 +593,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
                     num_write_tokens,
                     allow_source_row_map=allow_source_row_map,
                 )
-                key_words = gathered_payload[:, : self.index_head_dim // 2]
-                token_k = key_words.view(torch.bfloat16).reshape(-1, 1, self.index_head_dim)
-                positions = gathered_payload[:, self.index_head_dim // 2 :].movedim(0, 1)
+                packed_rows = gathered_payload
             else:
                 token_k, source_row_map = _gather_pcp_cache_rows_for_store(
                     token_k,
@@ -614,14 +616,18 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         num_tokens = raw_metadata.num_actual_tokens
         raw_key_cache = self.raw_key_cache.key_cache
         rope_position_cache = self.raw_key_cache.rope_position_cache
-        if rope_position_cache is None:
+        if packed_rows is not None:
+            raw_rows = packed_rows.view(torch.bfloat16).reshape(packed_rows.shape[0], 1, -1)
+            position_rows = packed_rows
+        elif rope_position_cache is None:
             position_rows = raw_metadata.logical_positions.view(-1, 1, 1).expand(-1, 1, 3)
         else:
             position_rows = qsa_indexer.canonical_qsa_rope_positions(positions)
             if source_row_map is None:
                 position_rows = position_rows[:num_tokens]
             position_rows = position_rows.to(device=raw_key_cache.device)
-        raw_rows = token_k if source_row_map is not None else token_k[:num_tokens]
+        if packed_rows is None:
+            raw_rows = token_k if source_row_map is not None else token_k[:num_tokens]
         compressed_cache = self.compressed_key_cache.kv_cache
         compressed_slots = compressed_metadata.slot_mapping
         compression_args = (
@@ -640,7 +646,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         compression_kwargs = {} if source_row_map is None else {"source_row_map": source_row_map}
         if (
             self.compress_ratio == 4
-            and self._fused_norm_rope_eligible(raw_rows, positions)
+            and (packed_rows is not None or self._fused_norm_rope_eligible(raw_rows, positions))
             and (rope_position_cache is None or positions.ndim == 2)
         ):
             norm = self.k_layernorm
@@ -651,24 +657,56 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
                 rotary_cache,
                 compressed_cache,
                 norm.variance_epsilon,
+                **({"packed_payload": packed_rows} if packed_rows is not None else {}),
                 **compression_kwargs,
             )
         if not fused:
+            if packed_rows is not None:
+                key_words = packed_rows[:, : self.index_head_dim // 2]
+                token_k = key_words.view(torch.bfloat16).reshape(-1, 1, self.index_head_dim)
+                positions = packed_rows[:, self.index_head_dim // 2 :].movedim(0, 1)
+                position_rows = qsa_indexer.canonical_qsa_rope_positions(positions).to(device=raw_key_cache.device)
+                raw_rows = token_k if source_row_map is not None else token_k[:num_tokens]
+                compression_args = (
+                    raw_rows,
+                    position_rows,
+                    raw_key_cache,
+                    raw_metadata.block_table,
+                    raw_metadata.token_to_req,
+                    raw_metadata.query_start_loc,
+                    raw_metadata.logical_positions,
+                    compressed_slots,
+                    self.compress_ratio,
+                    rope_position_cache,
+                )
+                packed_rows = None
             pooled, first_positions = _compress_qsa_groups(*compression_args, **compression_kwargs)
             normalized = self.normalize_compressed_keys(pooled, first_positions)
             _store_qsa_cache_rows(compressed_cache, compressed_slots, normalized)
         if use_qsa_hotpath() and rope_position_cache is not None:
-            raw_store_args = (
-                raw_key_cache,
-                rope_position_cache,
-                raw_metadata.slot_mapping,
-                raw_rows,
-                position_rows,
-            )
-            if source_row_map is None:
-                qsa_store_key_position_rows_fused(*raw_store_args)
+            if packed_rows is not None:
+                packed_store_args = (
+                    raw_key_cache,
+                    rope_position_cache,
+                    raw_metadata.slot_mapping,
+                    packed_rows,
+                )
+                if source_row_map is None:
+                    qsa_store_packed_key_position_rows_fused(*packed_store_args)
+                else:
+                    qsa_store_packed_key_position_rows_fused(*packed_store_args, source_row_map)
             else:
-                qsa_store_key_position_rows_fused(*raw_store_args, source_row_map)
+                raw_store_args = (
+                    raw_key_cache,
+                    rope_position_cache,
+                    raw_metadata.slot_mapping,
+                    raw_rows,
+                    position_rows,
+                )
+                if source_row_map is None:
+                    qsa_store_key_position_rows_fused(*raw_store_args)
+                else:
+                    qsa_store_key_position_rows_fused(*raw_store_args, source_row_map)
         else:
             raw_store_args = (raw_key_cache, raw_metadata.slot_mapping, raw_rows)
             if source_row_map is None:
@@ -1336,13 +1374,13 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         """Check the LIv2 pack-and-store contract without reading device data."""
         if not use_qsa_hotpath() or skip_topk:
             return False
-        if key.ndim != 3 or value.shape != key.shape or key.shape[1] != 1:
+        if key.ndim not in (2, 3) or value.shape != key.shape or (key.ndim == 3 and key.shape[1] != 1):
             return False
         if min(key.shape[0], value.shape[0], slot_mapping.numel()) < num_tokens:
             return False
         if key_cache.ndim != 4 or value_cache.shape != key_cache.shape:
             return False
-        if not all(key_cache.shape) or key_cache.shape[2] != 1 or key_cache.shape[3] != key.shape[2]:
+        if not all(key_cache.shape) or key_cache.shape[2] != 1 or key_cache.shape[3] != key.shape[-1]:
             return False
         if not (key.dtype == value.dtype == key_cache.dtype == value_cache.dtype):
             return False
