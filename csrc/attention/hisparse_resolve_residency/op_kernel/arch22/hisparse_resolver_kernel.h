@@ -55,9 +55,21 @@ __aicore__ inline void Store(uint64_t address, int64_t offset, LocalTensor<T> da
     Sync<HardEvent::MTE3_S>();
 }
 
-class Resolver {
+// Stream-only state must not change the full-row object's field offsets.
+template <bool StreamTags>
+struct ResolverStreamState {};
+
+template <>
+struct ResolverStreamState<true> {
+    int32_t tagCapacity = 0, updateTagCapacity = 0;
+    LocalTensor<uint32_t> hitBits;
+};
+
+template <bool StreamTags>
+class Resolver : private ResolverStreamState<StreamTags> {
 public:
-    __aicore__ inline Resolver(const HiSparseArch22Descriptor &descriptor, TPipe &pipe) : d(descriptor)
+    __aicore__ inline Resolver(const HiSparseArch22Descriptor &descriptor, TPipe &pipe,
+                              uint32_t tagTileRows, uint32_t updateTagTileRows) : d(descriptor)
     {
         rows = d.geometry[0];
         topk = d.geometry[1];
@@ -65,7 +77,15 @@ public:
         hashSize = d.geometry[22];
         pipe.InitBuffer(keysBuffer, hashSize * sizeof(int32_t));
         pipe.InitBuffer(valuesBuffer, hashSize * sizeof(int32_t));
-        pipe.InitBuffer(tagsBuffer, hot * sizeof(int32_t));
+        if constexpr (StreamTags) {
+            this->tagCapacity = tagTileRows;
+            this->updateTagCapacity = updateTagTileRows;
+            const uint64_t tagBytes = (uint64_t(this->tagCapacity) * sizeof(int32_t) + 63) / 64 * 64;
+            const uint64_t bitmapBytes = (uint64_t((hot + 31) / 32) * sizeof(uint32_t) + 63) / 64 * 64;
+            pipe.InitBuffer(tagsBuffer, tagBytes + bitmapBytes);
+        } else {
+            pipe.InitBuffer(tagsBuffer, hot * sizeof(int32_t));
+        }
         pipe.InitBuffer(orderBuffer, hot * sizeof(int32_t));
         pipe.InitBuffer(ioBuffer, 2 * kTile * sizeof(int32_t));
         keys = keysBuffer.Get<int32_t>();
@@ -73,6 +93,10 @@ public:
         tags = tagsBuffer.Get<int32_t>();
         order = orderBuffer.Get<int32_t>();
         io = ioBuffer.Get<int32_t>();
+        if constexpr (StreamTags) {
+            const uint64_t tagWords = (uint64_t(this->tagCapacity) * sizeof(int32_t) + 63) / 64 * 16;
+            this->hitBits = tags[tagWords].ReinterpretCast<uint32_t>();
+        }
     }
 
     __aicore__ inline int32_t Request(int32_t row) const
@@ -164,6 +188,179 @@ public:
             blkPage = block;
         }
         return block * blockSpan + slot % blockSpan;
+    }
+
+    __aicore__ inline void LoadTags(int32_t base, int32_t count)
+    {
+        Sync<HardEvent::S_MTE2>();
+        GlobalTensor<int32_t> globalTags;
+        globalTags.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[6]));
+        DataCopyPad(tags, globalTags[int64_t(state) * hot + base],
+                    DataCopyExtParams{1, uint32_t(count * sizeof(int32_t)), 0, 0, 0},
+                    DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+        Sync<HardEvent::MTE2_S>();
+    }
+
+    __aicore__ inline void MarkHit(int32_t slot, int32_t h)
+    {
+        this->hitBits.SetValue(slot / 32, this->hitBits.GetValue(slot / 32) | (uint32_t(1) << (slot % 32)));
+        const int32_t value = kHit | slot;
+        if (values.GetValue(h) > value) values.SetValue(h, value);
+    }
+
+    // Probe several hash buckets for a whole tag tile. Empty buckets prove
+    // absence; matching buckets retain exact int32 equality. Only unresolved
+    // collisions fall back to the scalar open-addressing lookup.
+    __aicore__ inline void ProbeTagTile(int32_t offset, int32_t firstSlot, int32_t n, int32_t hashShift)
+    {
+        auto hashes = order;
+        auto floats = order[kTile].ReinterpretCast<float>();
+        auto bucketKeys = order[2 * kTile];
+        auto addresses = order[3 * kTile];
+        auto keptSlots = order[4 * kTile];
+        auto keptHashes = order[5 * kTile];
+        auto slots = order[6 * kTile];
+        auto temporary = order[7 * kTile];
+        auto active = io.ReinterpretCast<uint8_t>();
+        auto matched = io[16].ReinterpretCast<uint8_t>();
+        auto live = io[32].ReinterpretCast<uint8_t>();
+        auto different = io[48].ReinterpretCast<uint8_t>();
+        auto host = tags[offset];
+        Sync<HardEvent::S_V>();
+        Cast(floats, host, RoundMode::CAST_NONE, n);
+        PipeBarrier<PIPE_V>();
+        CompareScalar(active, floats, 0.0f, CMPMODE::GE, n);
+        PipeBarrier<PIPE_V>();
+        Muls(hashes, host, int32_t(2654435761U), n);
+        PipeBarrier<PIPE_V>();
+        ShiftRight(hashes.ReinterpretCast<uint32_t>(), hashes.ReinterpretCast<uint32_t>(), uint32_t(hashShift), n);
+        PipeBarrier<PIPE_V>();
+        CreateVecIndex(slots, firstSlot, uint32_t(n));
+        PipeBarrier<PIPE_V>();
+        GatherMaskParams params;
+        params.repeatTimes = 1;
+        params.src0BlockStride = 1;
+        params.src0RepeatStride = 8;
+        params.src1RepeatStride = 8;
+        for (int32_t probe = 0; probe < 3; ++probe) {
+            ShiftLeft(addresses.ReinterpretCast<uint32_t>(), hashes.ReinterpretCast<uint32_t>(), uint32_t(2), n);
+            PipeBarrier<PIPE_V>();
+            Gather(bucketKeys, keys, addresses.ReinterpretCast<uint32_t>(), 0, uint32_t(n));
+            PipeBarrier<PIPE_V>();
+            // Integer subtraction is zero iff both complete int32 keys match;
+            // casting the difference avoids rounding large neighboring IDs.
+            Sub(temporary, bucketKeys, host, n);
+            PipeBarrier<PIPE_V>();
+            Cast(floats, temporary, RoundMode::CAST_NONE, n);
+            PipeBarrier<PIPE_V>();
+            CompareScalar(matched, floats, 0.0f, CMPMODE::EQ, n);
+            PipeBarrier<PIPE_V>();
+            CompareScalar(different, floats, 0.0f, CMPMODE::NE, n);
+            PipeBarrier<PIPE_V>();
+            And(matched.ReinterpretCast<uint16_t>(), matched.ReinterpretCast<uint16_t>(),
+                active.ReinterpretCast<uint16_t>(), n / 16);
+            PipeBarrier<PIPE_V>();
+            Cast(floats, bucketKeys, RoundMode::CAST_NONE, n);
+            PipeBarrier<PIPE_V>();
+            CompareScalar(live, floats, 0.0f, CMPMODE::GE, n);
+            PipeBarrier<PIPE_V>();
+            And(active.ReinterpretCast<uint16_t>(), active.ReinterpretCast<uint16_t>(),
+                live.ReinterpretCast<uint16_t>(), n / 16);
+            PipeBarrier<PIPE_V>();
+            And(active.ReinterpretCast<uint16_t>(), active.ReinterpretCast<uint16_t>(),
+                different.ReinterpretCast<uint16_t>(), n / 16);
+            PipeBarrier<PIPE_V>();
+            Sync<HardEvent::V_S>();
+            uint64_t count = 0, hashCount = 0;
+            GatherMask(keptSlots, slots, matched.ReinterpretCast<uint32_t>(), true, uint32_t(n), params, count);
+            PipeBarrier<PIPE_V>();
+            GatherMask(keptHashes, hashes, matched.ReinterpretCast<uint32_t>(), true, uint32_t(n), params, hashCount);
+            PipeBarrier<PIPE_V>();
+            Sync<HardEvent::V_S>();
+            for (int32_t i = 0; i < int32_t(count); ++i) MarkHit(keptSlots.GetValue(i), keptHashes.GetValue(i));
+            Sync<HardEvent::S_V>();
+            Adds(hashes, hashes, int32_t(1), n);
+            PipeBarrier<PIPE_V>();
+            Duplicate(temporary, hashSize - 1, n);
+            PipeBarrier<PIPE_V>();
+            And(hashes.ReinterpretCast<uint16_t>(), hashes.ReinterpretCast<uint16_t>(),
+                temporary.ReinterpretCast<uint16_t>(), 2 * n);
+            PipeBarrier<PIPE_V>();
+        }
+        Sync<HardEvent::V_S>();
+        uint64_t count = 0, hostCount = 0;
+        GatherMask(keptSlots, slots, active.ReinterpretCast<uint32_t>(), true, uint32_t(n), params, count);
+        PipeBarrier<PIPE_V>();
+        GatherMask(keptHashes, host, active.ReinterpretCast<uint32_t>(), true, uint32_t(n), params, hostCount);
+        PipeBarrier<PIPE_V>();
+        Sync<HardEvent::V_S>();
+        for (int32_t i = 0; i < int32_t(count); ++i) {
+            const int32_t h = Lookup(keptHashes.GetValue(i));
+            if (h >= 0) MarkHit(keptSlots.GetValue(i), h);
+        }
+    }
+
+    // Keep the maximum-UB DMA tiles; vector hash probes only subdivide their
+    // computation. The hit bitmap and minimum-slot tie break are unchanged.
+    __aicore__ inline void ScanHotTags()
+    {
+        for (int32_t w = 0; w < (hot + 31) / 32; ++w) this->hitBits.SetValue(w, 0);
+        const bool vectorProbe = hot >= 8 * kTile && hashSize > 1 && (hashSize & (hashSize - 1)) == 0;
+        int32_t shift = 32;
+        for (int32_t size = hashSize; size > 1; size >>= 1) --shift;
+        for (int32_t base = 0; base < hot; base += this->tagCapacity) {
+            const int32_t count = hot - base < this->tagCapacity ? hot - base : this->tagCapacity;
+            LoadTags(base, count);
+            const int32_t scanned = vectorProbe ? count / kTile * kTile : 0;
+            for (int32_t offset = 0; offset < scanned; offset += kTile) ProbeTagTile(offset, base + offset, kTile, shift);
+            for (int32_t i = scanned; i < count; ++i) {
+                const int32_t host = tags.GetValue(i);
+                const int32_t h = host >= 0 ? Lookup(host) : -1;
+                if (h >= 0) MarkHit(base + i, h);
+            }
+        }
+    }
+
+    // LRU has already been written back, so its UB order array is dead.
+    // Reuse it as slot -> replacement tag; no extra full-hot allocation and
+    // no sorting/HBM staging are needed. Unmodified tag tiles are not read.
+    __aicore__ inline void CommitTagUpdates()
+    {
+        if (!misses) return;
+        Duplicate(order, int32_t(-1), hot);
+        Sync<HardEvent::V_S>();
+        for (int32_t h = 0; h < hashSize; ++h) {
+            if (keys.GetValue(h) < 0) continue;
+            const int32_t value = values.GetValue(h);
+            if (value >= 0 && (value & kMiss)) {
+                order.SetValue(value & kSlotMask, keys.GetValue(h));
+            }
+        }
+        for (int32_t base = 0; base < hot; base += this->updateTagCapacity) {
+            const int32_t count = hot - base < this->updateTagCapacity ? hot - base : this->updateTagCapacity;
+            bool dirty = false;
+            for (int32_t at = 0; at < count && !dirty; at += kTile) {
+                const int32_t n = count - at < kTile ? count - at : kTile;
+                if (n % 64) {
+                    for (int32_t i = 0; i < n; ++i) dirty |= order.GetValue(base + at + i) >= 0;
+                    continue;
+                }
+                Sync<HardEvent::S_V>();
+                Cast(tags.ReinterpretCast<float>(), order[base + at], RoundMode::CAST_NONE, n);
+                PipeBarrier<PIPE_V>();
+                CompareScalar(io.ReinterpretCast<uint8_t>(), tags.ReinterpretCast<float>(), 0.0f, CMPMODE::GE, n);
+                PipeBarrier<PIPE_V>();
+                Sync<HardEvent::V_S>();
+                for (int32_t word = 0; word < n / 32; ++word) dirty |= io.ReinterpretCast<uint32_t>().GetValue(word) != 0;
+            }
+            if (!dirty) continue;
+            LoadTags(base, count);
+            for (int32_t i = 0; i < count; ++i) {
+                const int32_t host = order.GetValue(base + i);
+                if (host >= 0) tags.SetValue(i, host);
+            }
+            Store(d.pointers[6], int64_t(state) * hot + base, tags, count);
+        }
     }
 
     __aicore__ inline void Scalar(uint64_t address, int64_t index, int32_t value)
@@ -803,7 +1000,7 @@ public:
                     const int32_t slot = perm.GetValue(hot - 1 - rank);
                     const int32_t physical = Physical(slot);
                     values.SetValue(h, kMiss | slot);
-                    tags.SetValue(slot, host);
+                    if constexpr (!StreamTags) tags.SetValue(slot, host);
                     io.SetValue(buffered, host);
                     io.SetValue(kTile + buffered, physical);
                     ++rank;
@@ -851,6 +1048,154 @@ public:
             }
             Store(d.pointers[17], int64_t(row) * 8, rowOut, 8);
         }
+    }
+
+    // Stage the old int16 permutation once. Vector compaction writes the
+    // same reversed non-hit / forward-hit partition to GM, then it is reloaded
+    // after all error checks. The upper half of order[] is otherwise dead here.
+    __aicore__ inline bool VectorPartitionLru(int32_t &hits, int32_t &evictable)
+    {
+        auto perm = order.ReinterpretCast<int16_t>();
+        GlobalTensor<int16_t> globalLru;
+        globalLru.SetGlobalBuffer(reinterpret_cast<__gm__ int16_t *>(d.pointers[7]));
+        Sync<HardEvent::S_MTE2>();
+        DataCopyPad(perm, globalLru[int64_t(state) * hot],
+                    DataCopyExtParams{1, uint32_t(hot * sizeof(int16_t)), 0, 0, 0},
+                    DataCopyPadExtParams<int16_t>{false, 0, 0, 0});
+        Sync<HardEvent::MTE2_V>();
+        const int32_t b = ((hot + 1) / 2 + 7) / 8 * 8;
+        auto floats = order[b].ReinterpretCast<float>();
+        auto slots = order[b + kTile];
+        auto offsets = order[b + 2 * kTile];
+        auto words = order[b + 3 * kTile];
+        auto masks = order[b + 4 * kTile];
+        auto packed = order[b + 5 * kTile];
+        auto packed16 = order[b + 6 * kTile].ReinterpretCast<int16_t>();
+        auto predicate = order[b + 7 * kTile].ReinterpretCast<uint8_t>();
+        auto predicate2 = order[b + 7 * kTile + kTile / 4].ReinterpretCast<uint8_t>();
+        // Check the complete old LRU before mutating its GM buffer.
+        for (int32_t base = 0; base < hot; base += kTile) {
+            Cast(floats, perm[base], RoundMode::CAST_NONE, kTile);
+            PipeBarrier<PIPE_V>();
+            CompareScalar(predicate, floats, 0.0f, CMPMODE::GE, kTile);
+            PipeBarrier<PIPE_V>();
+            CompareScalar(predicate2, floats, float(hot), CMPMODE::LT, kTile);
+            PipeBarrier<PIPE_V>();
+            And(predicate.ReinterpretCast<uint16_t>(), predicate.ReinterpretCast<uint16_t>(),
+                predicate2.ReinterpretCast<uint16_t>(), kTile / 16);
+            PipeBarrier<PIPE_V>();
+            Sync<HardEvent::V_S>();
+            for (int32_t w = 0; w < kTile / 32; ++w) {
+                if (predicate.ReinterpretCast<uint32_t>().GetValue(w) != UINT32_MAX) return false;
+            }
+            Sync<HardEvent::S_V>();
+        }
+        auto powers = io.ReinterpretCast<int32_t>();
+        auto reverse16 = io[64].ReinterpretCast<int16_t>();
+        for (int32_t bit = 0; bit < 32; ++bit) powers.SetValue(bit, int32_t(uint32_t(1) << bit));
+        Sync<HardEvent::S_V>();
+        GatherMaskParams params;
+        params.repeatTimes = 1;
+        params.src0BlockStride = 1;
+        params.src0RepeatStride = 8;
+        params.src1RepeatStride = 8;
+        for (int32_t base = 0; base < hot; base += kTile) {
+            Cast(floats, perm[base], RoundMode::CAST_NONE, kTile);
+            PipeBarrier<PIPE_V>();
+            Cast(slots, floats, RoundMode::CAST_RINT, kTile);
+            PipeBarrier<PIPE_V>();
+            ShiftRight(offsets.ReinterpretCast<uint32_t>(), slots.ReinterpretCast<uint32_t>(), uint32_t(5), kTile);
+            PipeBarrier<PIPE_V>();
+            ShiftLeft(offsets.ReinterpretCast<uint32_t>(), offsets.ReinterpretCast<uint32_t>(), uint32_t(2), kTile);
+            PipeBarrier<PIPE_V>();
+            Gather(words, this->hitBits.template ReinterpretCast<int32_t>(), offsets.ReinterpretCast<uint32_t>(), 0, uint32_t(kTile));
+            PipeBarrier<PIPE_V>();
+            Duplicate(masks, int32_t(31), kTile);
+            PipeBarrier<PIPE_V>();
+            And(offsets.ReinterpretCast<uint16_t>(), slots.ReinterpretCast<uint16_t>(), masks.ReinterpretCast<uint16_t>(), 2 * kTile);
+            PipeBarrier<PIPE_V>();
+            ShiftLeft(offsets.ReinterpretCast<uint32_t>(), offsets.ReinterpretCast<uint32_t>(), uint32_t(2), kTile);
+            PipeBarrier<PIPE_V>();
+            Gather(masks, powers, offsets.ReinterpretCast<uint32_t>(), 0, uint32_t(kTile));
+            PipeBarrier<PIPE_V>();
+            And(words.ReinterpretCast<uint16_t>(), words.ReinterpretCast<uint16_t>(), masks.ReinterpretCast<uint16_t>(), 2 * kTile);
+            PipeBarrier<PIPE_V>();
+            for (int32_t kind = 0; kind < 2; ++kind) {
+                Cast(floats, words, RoundMode::CAST_NONE, kTile);
+                PipeBarrier<PIPE_V>();
+                if (kind == 0) CompareScalar(predicate, floats, 0.0f, CMPMODE::NE, kTile);
+                else CompareScalar(predicate, floats, 0.0f, CMPMODE::EQ, kTile);
+                PipeBarrier<PIPE_V>();
+                Sync<HardEvent::V_S>();
+                uint64_t kept = 0;
+                GatherMask(packed, slots, predicate.ReinterpretCast<uint32_t>(), true,
+                           uint32_t(kTile), params, kept);
+                PipeBarrier<PIPE_V>();
+                Sync<HardEvent::V_S>();
+                if (!kept) { Sync<HardEvent::S_V>(); continue; }
+                Sync<HardEvent::S_V>();
+                Cast(floats, packed, RoundMode::CAST_NONE, uint32_t(kept));
+                PipeBarrier<PIPE_V>();
+                Cast(packed16, floats, RoundMode::CAST_RINT, uint32_t(kept));
+                PipeBarrier<PIPE_V>();
+                if (kind == 0) {
+                    Sync<HardEvent::V_S>();
+                    Store(d.pointers[7], int64_t(state) * hot + hits, packed16, uint32_t(kept));
+                    hits += int32_t(kept);
+                } else {
+                    CreateVecIndex(offsets, int32_t(0), uint32_t(kept));
+                    PipeBarrier<PIPE_V>();
+                    Muls(offsets, offsets, int32_t(-1), uint32_t(kept));
+                    PipeBarrier<PIPE_V>();
+                    Adds(offsets, offsets, int32_t(kept) - 1, uint32_t(kept));
+                    PipeBarrier<PIPE_V>();
+                    ShiftLeft(offsets.ReinterpretCast<uint32_t>(), offsets.ReinterpretCast<uint32_t>(), uint32_t(1), uint32_t(kept));
+                    PipeBarrier<PIPE_V>();
+                    Gather(reverse16, packed16, offsets.ReinterpretCast<uint32_t>(), 0, uint32_t(kept));
+                    PipeBarrier<PIPE_V>();
+                    Sync<HardEvent::V_S>();
+                    Store(d.pointers[7], int64_t(state) * hot + hot - evictable - int32_t(kept), reverse16, uint32_t(kept));
+                    evictable += int32_t(kept);
+                }
+                Sync<HardEvent::S_V>();
+            }
+        }
+        Sync<HardEvent::V_S>();
+        return true;
+    }
+
+    __aicore__ inline void VectorWriteLru(int32_t hits)
+    {
+        auto perm = order.ReinterpretCast<int16_t>();
+        const int32_t remaining = hot - hits - misses;
+        const int32_t b = ((hot + 1) / 2 + 7) / 8 * 8;
+        auto offsets = order[b];
+        auto output = io.ReinterpretCast<int16_t>();
+        // Three contiguous runs in the reversed-nonhit / forward-hit partition.
+        for (int32_t segment = 0; segment < 3; ++segment) {
+            const int32_t length = segment == 0 ? remaining : (segment == 1 ? misses : hits);
+            const int32_t destination = segment == 0 ? 0 : (segment == 1 ? remaining : remaining + misses);
+            const int32_t origin = segment == 0 ? hot - 1 - misses : (segment == 1 ? hot - 1 : 0);
+            for (int32_t base = 0; base < length; base += kTile) {
+                const int32_t n = length - base < kTile ? length - base : kTile;
+                CreateVecIndex(offsets, int32_t(base), uint32_t(n));
+                PipeBarrier<PIPE_V>();
+                if (segment != 2) {
+                    Muls(offsets, offsets, int32_t(-1), uint32_t(n));
+                    PipeBarrier<PIPE_V>();
+                }
+                Adds(offsets, offsets, origin, uint32_t(n));
+                PipeBarrier<PIPE_V>();
+                ShiftLeft(offsets.ReinterpretCast<uint32_t>(), offsets.ReinterpretCast<uint32_t>(), uint32_t(1), uint32_t(n));
+                PipeBarrier<PIPE_V>();
+                Gather(output, perm, offsets.ReinterpretCast<uint32_t>(), 0, uint32_t(n));
+                PipeBarrier<PIPE_V>();
+                Sync<HardEvent::V_S>();
+                Store(d.pointers[7], int64_t(state) * hot + destination + base, output, uint32_t(n));
+                Sync<HardEvent::S_V>();
+            }
+        }
+        Sync<HardEvent::V_S>();
     }
 
     __aicore__ inline void Process()
@@ -979,12 +1324,16 @@ public:
             Publish(true);
             return;
         }
-        GlobalTensor<int32_t> globalTags;
-        globalTags.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[6]));
-        DataCopyPad(tags, globalTags[int64_t(state) * hot],
-                    DataCopyExtParams{1, uint32_t(hot * sizeof(int32_t)), 0, 0, 0},
-                    DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
-        Sync<HardEvent::MTE2_S>();
+        if constexpr (StreamTags) {
+            ScanHotTags();
+        } else {
+            GlobalTensor<int32_t> globalTags;
+            globalTags.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[6]));
+            DataCopyPad(tags, globalTags[int64_t(state) * hot],
+                        DataCopyExtParams{1, uint32_t(hot * sizeof(int32_t)), 0, 0, 0},
+                        DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+            Sync<HardEvent::MTE2_S>();
+        }
         // LRU is oldest-first and always a permutation of the hot slots (the
         // resolver itself rebuilds it every launch, and Core keeps the same
         // invariant). One pass over the LRU list therefore both marks the
@@ -995,21 +1344,37 @@ public:
         // miss scan below.
         auto perm = order.ReinterpretCast<int16_t>();
         int32_t hits = 0, evictable = 0;
+        bool vectorLru = false;
+        if constexpr (StreamTags) {
+            const int32_t scratchBase = ((hot + 1) / 2 + 7) / 8 * 8;
+            vectorLru = hot % kTile == 0 && scratchBase + 8 * kTile <= hot;
+            if (vectorLru && !VectorPartitionLru(hits, evictable)) {
+                error = -1;
+                Publish(true);
+                return;
+            }
+        }
+        if (!vectorLru) {
         const uint64_t lruBase = d.pointers[7];
         for (int32_t p = 0; p < hot; ++p) {
             int32_t slot = Read<int16_t>(lruBase, int64_t(state) * hot + p);
             if (slot < 0 || slot >= hot) { error = -1; break; }
-            int32_t host = tags.GetValue(slot);
             bool hit = false;
-            if (host >= 0) {
-                int32_t h = Lookup(host);
-                if (h >= 0) {
-                    hit = true;
-                    int32_t value = kHit | slot;
-                    if (values.GetValue(h) > value) values.SetValue(h, value);
+            if constexpr (StreamTags) {
+                hit = (this->hitBits.GetValue(slot / 32) & (uint32_t(1) << (slot % 32))) != 0;
+            } else {
+                int32_t host = tags.GetValue(slot);
+                if (host >= 0) {
+                    int32_t h = Lookup(host);
+                    if (h >= 0) {
+                        hit = true;
+                        int32_t value = kHit | slot;
+                        if (values.GetValue(h) > value) values.SetValue(h, value);
+                    }
                 }
             }
             perm.SetValue(hit ? hits++ : hot - 1 - evictable++, int16_t(slot));
+        }
         }
         // Count distinct misses with vector compares; only the tail below a
         // full kTile repeat stays scalar. The scratch sits above the int16
@@ -1054,6 +1419,22 @@ public:
             if (keys.GetValue(h) >= 0 && values.GetValue(h) >= 0) ++misses;
         }
         if (hits + misses > d.geometry[21] || hits + misses > hot) error = hits + misses;
+        if (vectorLru) {
+            auto oldLru = order.ReinterpretCast<int16_t>();
+            if (error) {
+                // The intermediate partition is not a committed LRU update.
+                Store(d.pointers[7], int64_t(state) * hot, oldLru, hot);
+                Publish(true);
+                return;
+            }
+            GlobalTensor<int16_t> partition;
+            partition.SetGlobalBuffer(reinterpret_cast<__gm__ int16_t *>(d.pointers[7]));
+            Sync<HardEvent::S_MTE2>();
+            DataCopyPad(oldLru, partition[int64_t(state) * hot],
+                        DataCopyExtParams{1, uint32_t(hot * sizeof(int16_t)), 0, 0, 0},
+                        DataCopyPadExtParams<int16_t>{false, 0, 0, 0});
+            Sync<HardEvent::MTE2_S>();
+        }
         if (error) { Publish(true); return; }
 
         // The union pass already resolved every cold token, and a slot is
@@ -1108,7 +1489,7 @@ public:
                                     int32_t slot = perm.GetValue(hot - 1 - rank);
                                     const int32_t physical = Physical(slot);
                                     values.SetValue(h, kMiss | slot);
-                                    tags.SetValue(slot, host);
+                                    if constexpr (!StreamTags) tags.SetValue(slot, host);
                                     io.SetValue(buffered, host);
                                     io.SetValue(kTile + buffered, physical);
                                     ++rank;
@@ -1180,7 +1561,9 @@ public:
                 Store(d.pointers[17], int64_t(row) * 8, rowOut, 8);
             }
             }
-        Store(d.pointers[6], int64_t(state) * hot, tags, hot);
+        if constexpr (!StreamTags) Store(d.pointers[6], int64_t(state) * hot, tags, hot);
+        if (vectorLru) VectorWriteLru(hits);
+        else {
         int32_t remaining = hot - hits - misses;
         auto lruOut = io.ReinterpretCast<int16_t>();
         for (int32_t base = 0; base < hot; base += kTile) {
@@ -1193,6 +1576,10 @@ public:
             }
             Store(d.pointers[7], int64_t(state) * hot + base, lruOut, count);
         }
+        }
+        // The permutation is dead after its writeback; reuse all of order[]
+        // for slot-to-tag updates and batch only dirty physical tag tiles.
+        if constexpr (StreamTags) CommitTagUpdates();
         if (!emitInline && !vecEmitGM) Publish(true);
     }
 

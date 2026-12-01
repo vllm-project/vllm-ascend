@@ -413,7 +413,14 @@ class HiSparseNPUOps:
         direct_tiles = num_tokens * table_tiles
         search_probes = num_state_rows * table_tiles * search_steps
         sort_buffer_bytes = 3 * num_tokens * torch.int64.itemsize
-        if direct_tiles >= 2 * search_probes + _SORT_MIN_DIRECT_TILES and sort_buffer_bytes <= _SORT_BUFFER_LIMIT_BYTES:
+        # Empty Hot tiles exit before binary search. Charging every possible
+        # state for every search probe greatly overestimates the sorted path
+        # during prefill, where only a few request states are normally live.
+        # Bound the direct path's launch work as well as its search estimate.
+        large_prefill = num_tokens > _BATCH_INVALIDATE_MAX_WRITES and direct_tiles >= _SORT_MIN_DIRECT_TILES
+        if (
+            large_prefill or direct_tiles >= 2 * search_probes + _SORT_MIN_DIRECT_TILES
+        ) and sort_buffer_bytes <= _SORT_BUFFER_LIMIT_BYTES:
             keys = torch.empty((num_tokens,), dtype=torch.int64, device=device)
             sorted_keys = torch.empty_like(keys)
             order = torch.empty_like(keys)

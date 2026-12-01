@@ -81,8 +81,15 @@ extern "C" __global__ __aicore__ void hisparse_resolve_residency(
     descriptor.geometry[23] = tilingData.attentionCapacity;
     descriptor.geometry[24] = tilingData.byteMissMask;
     AscendC::TPipe pipe;
-    Resolver resolver(descriptor, pipe);
-    resolver.Process();
+    // Keep the PR kernel unchanged when its full tag row fits. The template
+    // removes streamed-tag bookkeeping from that performance-critical path.
+    if (tilingData.tagTileRows < tilingData.hotSlots) {
+        Resolver<true> resolver(descriptor, pipe, tilingData.tagTileRows, tilingData.updateTagTileRows);
+        resolver.Process();
+    } else {
+        Resolver<false> resolver(descriptor, pipe, tilingData.tagTileRows, tilingData.updateTagTileRows);
+        resolver.Process();
+    }
 }
 
 #else

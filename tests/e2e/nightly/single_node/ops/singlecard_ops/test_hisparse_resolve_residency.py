@@ -10,7 +10,7 @@ reference of the resolution semantics. Transfer and gather behaviour is
 covered by the Triton operator tests instead.
 """
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 
 import pytest
 import torch
@@ -548,6 +548,8 @@ def test_hisparse_resolve_residency_arch22_matches_reference(compact):
     "query_rows,hot_size,cross_stream,compact",
     [
         (4, 10240, False, False),
+        (6, 12288, False, False),
+        (6, 12288, False, True),
         (3, 4096, True, False),
         (2, 4096, False, True),
     ],
@@ -1124,3 +1126,140 @@ def test_hisparse_resolve_residency_union_overflow_preserves_state(capture, comp
         torch.npu.synchronize()
         if graph is not None:
             graph.reset()
+
+
+@_arch22_only
+@pytest.mark.parametrize("pattern", ["cold", "mixed", "duplicates"])
+def test_streamed_tags_mtp5_random_lru(pattern):
+    """Cross tag tiles in shuffled order and compare the raw op to the CPU oracle."""
+    rows, topk, hot_size, block = 6, 2048, 12288, 128
+    generator = torch.Generator().manual_seed(123)
+    logical = torch.arange(rows * topk, dtype=torch.int32).view(rows, topk)
+    if pattern == "duplicates":
+        logical %= hot_size // 2
+    requests = torch.zeros(rows, dtype=torch.int32)
+    states = torch.zeros(1, dtype=torch.int32)
+    source = torch.arange(1, 2 * hot_size // block + 1, dtype=torch.int32)[None, :]
+    table = torch.arange(1, hot_size // block + 1, dtype=torch.int32)[None, :]
+    resident = torch.zeros_like(source)
+    tags = torch.full((1, hot_size), -1, dtype=torch.int32)
+    order = torch.randperm(hot_size, generator=generator).to(torch.int16)[None, :]
+    if pattern != "cold":
+        slots = torch.randperm(hot_size, generator=generator)[: hot_size // 2]
+        tags[0, slots] = torch.arange(hot_size // 2, dtype=torch.int32) + block
+    expected = reference(logical, requests, states, source, resident, table, tags, order, block)
+    actual, _ = run_resolver(
+        logical,
+        table,
+        requests,
+        states,
+        source,
+        resident,
+        tags,
+        order,
+        block=block,
+        union_rows=hot_size,
+        host_rows=2 * hot_size + block,
+    )
+    assert_matches_reference(actual, expected, msg=f"{pattern}: ")
+
+
+@_arch22_only
+@pytest.mark.parametrize("hot_size", [12288, 12317])
+@pytest.mark.parametrize("pattern", ["cold", "mixed", "all_hit"])
+@pytest.mark.parametrize("capture", [False, True])
+def test_sequential_tags_shuffled_lru(hot_size, pattern, capture):
+    """Preserve exact LRU/refill semantics across dynamic tile tails and replays."""
+    if capture and not _NPU_GRAPH:
+        pytest.skip("requires Ascend NPU graph capture")
+    rows, topk, block = 6, 2048, 128
+    generator = torch.Generator().manual_seed(9047)
+    source_columns = (4 * hot_size + block - 1) // block
+    source = torch.arange(1, source_columns + 1, dtype=torch.int32)[None]
+    resident = torch.zeros((3, source_columns), dtype=torch.int32)
+    table = torch.arange(1, (hot_size + block - 1) // block + 1, dtype=torch.int32)[None]
+    requests = torch.zeros(rows, dtype=torch.int32)
+    states = torch.tensor([1], dtype=torch.int32)
+    logical = torch.arange(rows * topk, dtype=torch.int32).view(rows, topk)
+    tags = torch.full((3, hot_size), -73, dtype=torch.int32)
+    # Non-selected old tags must survive partial update tiles unchanged.
+    tags[1] = torch.arange(hot_size, dtype=torch.int32) + 2 * hot_size + block
+    order = torch.stack([torch.randperm(hot_size, generator=generator) for _ in range(3)]).to(torch.int16)
+    selected = 0 if pattern == "cold" else rows * topk if pattern == "all_hit" else hot_size // 2
+    slots = torch.randperm(hot_size, generator=generator)[:selected]
+    tags[1, slots] = torch.arange(selected, dtype=torch.int32) + block
+    logical_n, requests_n, states_n = logical.npu(), requests.npu(), states.npu()
+    source_n, resident_n, table_n = source.npu(), resident.npu(), table.npu()
+    tags_n, order_n = tags.npu(), order.npu()
+    out, resolved, sh, sd = [torch.empty_like(logical_n) for _ in range(4)]
+    counts, sc = [torch.empty(rows, dtype=torch.int32, device="npu") for _ in range(2)]
+    errors = torch.empty((rows, 8), dtype=torch.int32, device="npu")
+
+    def forward():
+        torch.ops._C_ascend.hisparse_resolve_residency(
+            logical_n,
+            table_n,
+            requests_n,
+            states_n,
+            source_n,
+            resident_n,
+            None,
+            tags_n,
+            order_n,
+            out,
+            resolved,
+            errors,
+            None,
+            counts,
+            sh,
+            sd,
+            sc,
+            None,
+            None,
+            (source_columns + 1) * block,
+            block,
+            block,
+            block,
+            0,
+            block,
+            rows * topk,
+            0,
+        )
+
+    graph = None
+    graph_context = ExitStack()
+    try:
+        if capture:
+            graph, stream = graph_context.enter_context(_replay_graph(forward))
+            with torch.npu.graph(graph, stream=stream):
+                forward()
+        for iteration in range(3):
+            # Round two mixes hits/misses; round three repeats them (all hit).
+            if iteration == 1:
+                logical = (logical + hot_size // 3) % (2 * hot_size)
+            logical_n.copy_(logical)
+            tags_n.copy_(tags)
+            order_n.copy_(order)
+            sh.fill_(-9)
+            sd.fill_(-9)
+            expected = reference(logical, requests, states, source, resident, table, tags, order, block)
+            graph.replay() if capture else forward()
+            torch.npu.synchronize()
+            expected_out, expected_counts, expected_sh, expected_sd, expected_sc, tags, order, _ = expected
+            for actual, wanted in [
+                (out, expected_out),
+                (counts, expected_counts),
+                (sc, expected_sc),
+                (tags_n, tags),
+                (order_n, order),
+            ]:
+                torch.testing.assert_close(actual.cpu(), wanted, rtol=0, atol=0)
+            torch.testing.assert_close(resolved.cpu(), logical + block, rtol=0, atol=0)
+            for row in range(rows):
+                count = int(expected_sc[row])
+                torch.testing.assert_close(sh[row, :count].cpu(), expected_sh[row, :count])
+                torch.testing.assert_close(sd[row, :count].cpu(), expected_sd[row, :count])
+            assert not errors[:, 0].cpu().any()
+    finally:
+        torch.npu.synchronize()
+        graph_context.close()

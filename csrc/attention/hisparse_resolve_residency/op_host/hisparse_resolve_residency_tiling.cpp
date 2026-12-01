@@ -192,7 +192,7 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
 
     const uint64_t hashSize = arch22 ? resolver_arch22_hash_capacity(hot, *unionRows, ubBudget)
                                      : resolver_hash_capacity(hot, *unionRows, ubBudget);
-    const uint32_t ubBytes = static_cast<uint32_t>(arch22 ? resolver_arch22_scratch_bytes(hot, hashSize)
+    const uint32_t ubBytes = static_cast<uint32_t>(arch22 ? ubBudget
                                                           : resolver_scratch_bytes(hot, hashSize));
     if (!arch22) {
         // Only the SIMT kernel declares dynamic local memory; the arch22
@@ -213,6 +213,8 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
     tiling.set_residentColumns(resident ? resident->GetOriginShape().GetDim(1) : 0);
     tiling.set_hashSize(hashSize);
     tiling.set_ubBytes(ubBytes);
+    tiling.set_tagTileRows(arch22 ? resolver_arch22_tag_capacity(hot, hashSize, ubBudget) : 0);
+    tiling.set_updateTagTileRows(arch22 ? resolver_arch22_update_tag_capacity(hot, hashSize, ubBudget) : 0);
 
     tiling.set_hostRows(*hostRows);
     tiling.set_hotBlockSize(*hotBlockSize);
