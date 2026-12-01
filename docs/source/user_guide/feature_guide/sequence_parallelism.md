@@ -145,6 +145,28 @@ The current eligibility matrix is:
 | **Forward context** | Must exist with nonempty `attn_metadata` | Must exist with nonempty SWA `attn_metadata` | Must satisfy the pure-prefill check |
 | **Underlying interface** | `npu_mm_reduce_scatter_base` | `npu_mm_reduce_scatter_base` | `npu_quant_mm_reduce_scatter` |
 
+#### Qwen3.8 W8A8 projection fusion
+
+On Atlas A2/A3, Qwen3.8-27B and other dense `qwen3_5_text` models can fuse
+dynamic W8A8 output projections with their sequence-parallel reduce-scatter.
+Enable both `additional_config.enable_flashcomm1` and
+`additional_config.ascend_compilation_config.fuse_quantized_mm_reduce_scatter`.
+The latter defaults to `false` and also applies to eager prefill. This covers GDN `out_proj`,
+full-attention `o_proj`, and dense FFN `down_proj` when their quantization
+scheme is `W8A8_DYNAMIC` with INT8 activations and weights.
+
+Pure-prefill batches use INT8 MMRS with per-token activation scales,
+per-channel weight scales, and explicit AIV communication. Decode and mixed
+batches retain quantized matmul followed by reduce-scatter. The layer returns
+the same SP token shard on both paths; the decoder does not reduce it again.
+TP sizes 2, 4, and 8 are supported. LoRA, context parallelism, layer scaling,
+static W8A8, and other quantization schemes retain the existing path. A
+torch_npu build exposing the INT8 MMRS scale arguments is required.
+
+See the [Qwen3.8 W8A8 MMRS runbook](qwen38_w8a8_mmrs.md) for configuration,
+correctness tests, and the hardware validation status. Throughput gains must
+be measured on the target workload.
+
 ### FlashComm switch (Ascend only)
 
 vLLM Ascend enables SP MoE through the FlashComm switch. The switch is still

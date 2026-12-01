@@ -177,6 +177,7 @@ Design / ops (analysis branch): `docs/source/developer_guide/Design_Documents/ru
 | `fuse_norm_quant`  | bool | `True` | Whether to enable fuse_norm_quant pass. |
 | `fuse_qknorm_rope` | bool | `True` | Whether to enable fuse_qknorm_rope pass. If Triton is not in the environment, set it to False. |
 | `fuse_muls_add` | bool | `True` | Whether to enable fuse_muls_add pass.|
+| `fuse_quantized_mm_reduce_scatter` | bool | `False` | Fuse dynamic INT8 projections with ReduceScatter for dense Qwen3.5-family pure prefill on A2/A3 with TP=2/4/8 and FlashComm SP. Decode and unsupported inputs use the unfused path. Independent of upstream `PassConfig` and valid in eager mode. |
 
 **ascend_warmup_config**
 

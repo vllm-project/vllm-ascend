@@ -118,7 +118,7 @@ class KVPPConfig:
 
 @config
 class AscendCompilationConfig:
-    """Configuration for controlling the behavior of Ascend graph optimization.
+    """Configuration for controlling Ascend operator and graph optimization.
 
     Migrated to ``@config`` (pydantic dataclass). Hardware-profile runtime
     downgrades (disable npugraph_ex / static_kernel / super_kernel) and the
@@ -132,6 +132,9 @@ class AscendCompilationConfig:
     fuse_norm_quant: bool = True
     fuse_qknorm_rope: bool = True
     fuse_muls_add: bool = True
+    # Independent of upstream PassConfig: newer vLLM versions removed its
+    # fuse_gemm_comms field. Also controls eligible eager prefill projections.
+    fuse_quantized_mm_reduce_scatter: bool = False
 
     @model_validator(mode="before")
     @classmethod
@@ -567,7 +570,8 @@ class AscendConfig:
                 "enable_static_kernel": false,
                 "fuse_norm_quant": true,
                 "fuse_qknorm_rope": true,
-                "fuse_muls_add": true
+                "fuse_muls_add": true,
+                "fuse_quantized_mm_reduce_scatter": false
             },
             "ascend_fusion_config": {
                 "fusion_ops_gmmswigluquant": true
