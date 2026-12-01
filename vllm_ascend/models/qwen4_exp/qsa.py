@@ -688,6 +688,11 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
         metadata.qsa_request_plan = None
         if for_capture or full_pcp_graph:
             return metadata
+        # HiSparse target layers use a separate builder. Keep their dense MTP
+        # layer on the standard GBSA path used by decode graph capture.
+        attention_config = getattr(self.vllm_config, "attention_config", None)
+        if getattr(attention_config, "hisparse_config", None) is not None:
+            return metadata
         phases = common_attn_metadata.is_prefilling
         if phases is None or phases.device.type != "cpu":
             raise ValueError("QSA phase dispatch requires scheduler CPU is_prefilling metadata")
@@ -890,11 +895,8 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         if hisparse:
             if not hasattr(upstream_qsa.Qwen4ExpQSAAttention, "get_kv_cache_config"):
                 raise NotImplementedError("QSA HiSparse requires vLLM Core with QSA HiSparse cache planning")
-            if (
-                vllm_config.speculative_config is not None
-                or vllm_config.parallel_config.prefill_context_parallel_size != 1
-            ):
-                raise NotImplementedError("QSA HiSparse requires PCP=1 and speculative decoding disabled")
+            if vllm_config.parallel_config.prefill_context_parallel_size != 1:
+                raise NotImplementedError("QSA HiSparse requires PCP=1")
         if vllm_config.parallel_config.prefill_context_parallel_size == 1:
             super().__init__(vllm_config=vllm_config, **kwargs)
             # Rebind as each layer is constructed to limit live allocations.
@@ -974,7 +976,17 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             has_gate=True,
         )
 
-    def bind_kv_cache(self, kv_cache: QSAKVCache) -> None:
+    def bind_kv_cache(self, kv_cache: QSAKVCache | torch.Tensor) -> None:
+        if isinstance(kv_cache, torch.Tensor) and getattr(self, "hisparse_cache", None) is None:
+            # Core reserves both slots in every dense MTP cache block. GBSA
+            # needs contiguous rows in each K and V page, even under BLNHC.
+            num_blocks, _, block_size, head_width = kv_cache.shape
+            pages = kv_cache.as_strided(
+                (2, num_blocks, block_size, self.num_kv_heads, self.head_dim),
+                (block_size * head_width, kv_cache.stride(0), head_width, self.head_dim, 1),
+            )
+            key, value = pages.unbind()
+            kv_cache = key, value
         self.kv_cache = kv_cache
 
     def get_kv_cache_config(self, vllm_config: VllmConfig):

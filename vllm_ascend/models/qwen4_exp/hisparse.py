@@ -50,7 +50,7 @@ class AscendQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
         self, kv_cache_spec: AttentionSpec, layer_names: list[str], vllm_config: VllmConfig, device: torch.device
     ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        self._init_reorder_batch_threshold(1, supports_spec_as_decode=False)
+        self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
         self.token_to_req_buffer = torch.empty(
             max(
                 vllm_config.scheduler_config.max_num_batched_tokens,
@@ -70,7 +70,9 @@ class AscendQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
     ) -> AscendQSAHiSparseMetadata:
         common = common_attn_metadata
         metadata = super().build(common_prefix_len, common, fast_build)
-        num_decodes, num_prefills, num_decode_tokens, _ = split_decodes_and_prefills(common, decode_threshold=1)
+        num_decodes, num_prefills, num_decode_tokens, _ = split_decodes_and_prefills(
+            common, decode_threshold=self.reorder_batch_threshold or 1
+        )
         block_size = self.kv_cache_spec.block_size
         prefill = None
         if num_prefills:
@@ -125,7 +127,9 @@ def bind_qsa_hisparse_kv_caches(forward_context: dict[str, AttentionLayerBase], 
         kv_cache = getattr(layer, "kv_cache", None)
         if not isinstance(kv_cache, torch.Tensor):
             continue
-        if isinstance(layer, MambaBase):
+        if isinstance(layer, MambaBase) or (
+            isinstance(layer, AscendQwen4ExpQSAAttention) and getattr(layer, "hisparse_cache", None) is None
+        ):
             layer.bind_kv_cache(kv_cache)
         elif isinstance(layer, (qsa_indexer.QSARawKeyCache, qsa_indexer.QSACompressedKeyCache)):
             if kv_cache.ndim == 4 and kv_cache.shape[1] == 1:

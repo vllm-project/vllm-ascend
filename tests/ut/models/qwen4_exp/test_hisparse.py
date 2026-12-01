@@ -8,10 +8,54 @@ import torch
 
 from vllm_ascend.models.qwen4_exp import hisparse
 from vllm_ascend.models.qwen4_exp.gbsa import GBSA_COMPRESS_RATIO, GBSA_RESIDUAL_TOKENS
+from vllm_ascend.models.qwen4_exp.qsa import AscendQSAMetadataBuilder, AscendQwen4ExpQSAAttention
 
 
-def test_decode_graph_capture_does_not_submit_host_mirror():
+def test_dense_draft_binds_native_hisparse_allocation(monkeypatch):
+    class DraftAttention:
+        num_kv_heads = 2
+        head_dim = 4
+        bind_kv_cache = AscendQwen4ExpQSAAttention.bind_kv_cache
+
+    monkeypatch.setattr(hisparse, "AscendQwen4ExpQSAAttention", DraftAttention)
+    owner = DraftAttention()
+    backing = torch.arange(3 * 2 * 5 * 8).reshape(3, 5, 2, 8)
+    owner.kv_cache = backing[::2].transpose(1, 2)
+
+    hisparse.bind_qsa_hisparse_kv_caches({"draft": owner}, ["draft"])
+
+    key, value = owner.kv_cache
+    expected = backing.view(3, 2, 5, 2, 4)[::2]
+    torch.testing.assert_close(key, expected[:, 0])
+    torch.testing.assert_close(value, expected[:, 1])
+    backing_ptr = backing.untyped_storage().data_ptr()
+    assert key.untyped_storage().data_ptr() == value.untyped_storage().data_ptr() == backing_ptr
+
+
+@pytest.mark.parametrize("hisparse_config", [None, {}])
+def test_dense_draft_prefill_uses_standard_gbsa_with_hisparse(hisparse_config):
+    config = SimpleNamespace(attention_config=SimpleNamespace(hisparse_config=hisparse_config))
+    builder = AscendQSAMetadataBuilder(SimpleNamespace(block_size=128), ["draft"], config, torch.device("cpu"))
+    common = SimpleNamespace(
+        num_actual_tokens=8,
+        max_query_len=8,
+        block_table_tensor=torch.zeros(1, 1, dtype=torch.int32),
+        slot_mapping=torch.arange(8),
+        query_start_loc_cpu=torch.tensor([0, 8], dtype=torch.int32),
+        is_prefilling=torch.tensor([True]),
+    )
+
+    metadata = builder.build(0, common)
+
+    assert (metadata.qsa_request_plan is None) == (hisparse_config is not None)
+
+
+@pytest.mark.parametrize("query_len", [1, 4])
+def test_decode_graph_capture_does_not_submit_host_mirror(query_len):
     config = SimpleNamespace(
+        speculative_config=SimpleNamespace(num_speculative_tokens=3, max_num_new_slots_for_drafting=0)
+        if query_len > 1
+        else None,
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
         compilation_config=SimpleNamespace(max_cudagraph_capture_size=4),
@@ -19,23 +63,23 @@ def test_decode_graph_capture_does_not_submit_host_mirror():
     builder = hisparse.AscendQSAHiSparseMetadataBuilder(
         SimpleNamespace(block_size=128), ["attention"], config, torch.device("cpu")
     )
-    query_starts = torch.tensor([0, 1], dtype=torch.int32)
+    query_starts = torch.tensor([0, query_len], dtype=torch.int32)
     common = SimpleNamespace(
         num_reqs=1,
-        num_actual_tokens=1,
-        max_query_len=1,
+        num_actual_tokens=query_len,
+        max_query_len=query_len,
         block_table_tensor=torch.zeros(1, 1, dtype=torch.int32),
-        slot_mapping=torch.arange(1),
+        slot_mapping=torch.arange(query_len),
         query_start_loc=query_starts,
         query_start_loc_cpu=query_starts,
-        token_to_req_indices=lambda buffer: buffer[:1].zero_(),
+        token_to_req_indices=lambda buffer: buffer[:query_len].zero_(),
     )
 
     metadata = builder.build_for_cudagraph_capture(common)
     cache = Mock()
     hisparse.finish_hisparse_kv_update(cache, metadata)
 
-    assert metadata.num_decode_tokens == 1
+    assert metadata.num_decode_tokens == query_len
     cache.finish_kv_update.assert_not_called()
 
 

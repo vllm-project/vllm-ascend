@@ -461,7 +461,7 @@ The response should list the configured model name. After startup, use [Section 
 
 #### HiSparse
 
-For single-node serving with HiSparse on A3 or 950DT (A5), use a matching vLLM build with QSA HiSparse cache planning and the HiSparse custom operators for your device. Use BF16 KV cache and prefill context parallel size 1. Speculative decoding is unavailable in this configuration.
+For single-node serving with HiSparse on A3 or 950DT (A5), use a matching vLLM build with QSA HiSparse cache planning and the HiSparse custom operators for your device. Use BF16 KV cache and prefill context parallel size 1.
 
 The example uses the 950DT deployment. On A3, use the A3 W4A8 checkpoint and device list from the single-node example above, set `--tensor-parallel-size 8`, and use port `8088`. Qwen HiSparse end-to-end validation on A3 is pending.
 
@@ -482,6 +482,8 @@ vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp \
     --attention-config '{"hisparse_config":{}}' \
     --kv-transfer-config '{"kv_connector":"HiSparseConnector","kv_role":"kv_both","kv_connector_extra_config":{"host_pool_gib":8}}'
 ```
+
+To enable MTP with decode graphs, add `--speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":false}'`.
 
 See the [HiSparse guide](../../user_guide/feature_guide/hisparse.md) to size the host KV pool.
 
