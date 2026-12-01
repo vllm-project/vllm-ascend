@@ -3,10 +3,9 @@ test_cases:
   - name: Qwen3.8-Flash-Next-w4a8-mxfp-A5
     model: &model Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp
     service_mode: pd
-    special_dependencies:
-      fastokens: "0.3.5"
     envs:
       VLLM_USE_MODELSCOPE: "true"
+      VLLM_USE_FASTOKENS: "0"
       VLLM_USE_V2_MODEL_RUNNER: "1"
       VLLM_SERVER_DEV_MODE: "1"
       VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: "3000"
@@ -25,11 +24,9 @@ test_cases:
       HCCL_BUFFSIZE: "8192"
     pd_server_envs:
       - HCCL_NPU_SOCKET_PORT_RANGE: "61400-61499"
-        VLLM_USE_FASTOKENS: "1"
         VLLM_ENGINE_READY_TIMEOUT_S: "2400"
         HCCL_IF_BASE_PORT: "62000"
       - HCCL_NPU_SOCKET_PORT_RANGE: "61500-61599"
-        VLLM_USE_FASTOKENS: "0"
         VLLM_ENGINE_READY_TIMEOUT_S: "2400"
         HCCL_IF_BASE_PORT: "63000"
     pd_server_cmds:
