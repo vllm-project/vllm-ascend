@@ -759,7 +759,7 @@ def test_embedding_constructor_failure_after_mapping_releases_lease(pool_module,
         client.close()
 
     embedding = types.SimpleNamespace(
-        _shared_pool_client=types.SimpleNamespace(close=close), _weight_loader=None, vocab_start_idx=0
+        _shared_pool_client=types.SimpleNamespace(close=close), _node_lease=None, _weight_loader=None, vocab_start_idx=0
     )
 
     def fail_attributes(*args):

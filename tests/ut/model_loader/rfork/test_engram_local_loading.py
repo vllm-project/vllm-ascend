@@ -40,11 +40,13 @@ def embedding_runtime(monkeypatch):
     _stub(monkeypatch, "vllm.models.deepseek_v41.common.engram", ParallelEngramEmbedding=torch.nn.Module)
     for name in ("vllm_ascend", "vllm_ascend.models", "vllm_ascend.models.deepseek_v41", prefix):
         _stub(monkeypatch, name, __path__=[])
+    _stub(monkeypatch, "vllm_ascend.engram_node_shared", NodeTableLease=Mock)
     _stub(
         monkeypatch,
         f"{prefix}.npu",
         HostUvaBuffer=Mock,
         HostUvaBufferCleanupError=RuntimeError,
+        NodeUvaBuffer=Mock,
         SharedUvaBuffer=Mock,
         gather_dequantize_engram_int8=Mock(),
         gather_dequantize_host_uva=Mock(),
