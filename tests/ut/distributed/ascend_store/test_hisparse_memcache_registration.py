@@ -52,6 +52,7 @@ def _checkpoint(model, revision=None, *, model_weights=""):
 def _key_config(target, draft=None):
     return SimpleNamespace(
         model_config=target,
+        cache_config=SimpleNamespace(block_size=128),
         parallel_config=SimpleNamespace(prefill_context_parallel_size=1, tensor_parallel_size=1),
         speculative_config=SimpleNamespace(draft_model_config=draft, draft_load_config=None)
         if draft is not None
