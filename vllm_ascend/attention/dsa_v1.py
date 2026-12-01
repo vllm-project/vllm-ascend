@@ -2412,7 +2412,7 @@ class AscendDSAImpl(AttentionImplBase[Any]):
             o_proj_input = self._wo_a_bmm(o_proj_input)
             o_proj_input = o_proj_input.reshape(num_tokens, -1)
             custom_op = getattr(self.wo_b, "custom_op", None)
-            if hasattr(custom_op, "apply_into"):
+            if custom_op is not None and hasattr(custom_op, "apply_into"):
                 custom_op.apply_into(o_proj_input, output)
             else:
                 output[...] = self.wo_b(o_proj_input)
