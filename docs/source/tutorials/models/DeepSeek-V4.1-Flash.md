@@ -2504,9 +2504,12 @@ Check `GET /health` on every backend API endpoint (`7100-7107` on each
 
     Install `memfabric-hybrid` and `memcache-hybrid` on both nodes using the
     [Memcache backend guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend).
-    A2 uses `device_rdma`. If `libbio_sdk.so` cannot load
-    `libboundscheck.so`, add the `memfabric_hybrid/lib` directory from
-    `pip show memfabric_hybrid` to `LD_LIBRARY_PATH`.
+    A2 uses `device_rdma`. On the A2 validation image, `libbio_sdk.so` loads
+    `libboundscheck.so` from the `memfabric_hybrid/lib` directory; add that
+    directory from `pip show memfabric_hybrid` to `LD_LIBRARY_PATH` for both
+    roles. If it is missing, initialization fails with
+    `Failed to open library [libbio_sdk.so], error: libboundscheck.so: cannot
+    open shared object file`.
 
     Create `meta.conf` on the MetaService node:
 
@@ -2522,8 +2525,10 @@ Check `GET /health` on every backend API endpoint (`7100-7107` on each
     Create `mmc-local.conf` on both Prefill and Decode nodes, using the same
     MetaService IP. This configuration uses the A3 pool capacities: 200 GB
     of L2 DRAM per node and a 200 GB dedicated SSD device for the L3 tier.
-    A2 validation at these capacities is pending; the A2 run reported below
-    used a conservative 64 GiB L2 and 64 GiB L3.
+    A2 validation at these capacities completed on two 8×910B3 nodes: the
+    16 embedded LocalServices registered 25 GB each (400 GiB of DRAM and
+    about 400 GiB of SSD pool capacity across the two nodes), and the
+    pooled row 11/12 workloads passed.
 
     ```ini
     ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:5000
@@ -2555,7 +2560,8 @@ Check `GET /health` on every backend API endpoint (`7100-7107` on each
     For a DRAM-only pool, set `storage.enabled = false` and remove the
     `ubsio.*` entries. For the three-tier configuration, use a 200 GB
     dedicated device per node to match the A3 L3 capacity; the A2 validation
-    used a 64 GiB loop-backed device.
+    used a 200 GiB loop-backed device per node (a sparse file on the node
+    with limited free space).
 
     On each host, run `lsblk -o NAME,PATH,TYPE,SIZE,FSTYPE,MOUNTPOINTS` to
     find an unassigned SSD device with no partitions or mount points. Run
@@ -2730,7 +2736,6 @@ Check `GET /health` on every backend API endpoint (`7100-7107` on each
         --max-model-len 1048576 \
         --max-num-batched-tokens 512 \
         --max-num-seqs 72 \
-        --async-scheduling \
         --block-size 128 \
         --no-enable-prefix-caching \
         --no-swa-bounded-replay \
@@ -2784,6 +2789,14 @@ Check `GET /health` on every backend API endpoint (`7100-7107` on each
 
     Start the eight DP8/TP1 Decode engines with the launcher command from
     [Section 5.2.2.3](#5223-start-the-decode-node).
+
+    >On the A2 validation, Decode ran without `--async-scheduling`. With the
+    >Memcache `MultiConnector`, the r207 build with the full 200 GB pool can
+    >finish the KV transfer but stall before decoding when async scheduling is
+    >enabled (the same build with 64 GiB pools, and r198 with 200 GB pools,
+    >both passed with async enabled). If the first decode does not start, omit
+    >`--async-scheduling`. The non-pooled A2 Decode recipe in
+    >[Section 5.2](#52-1p1d-pd-disaggregated-deployment) keeps its setting.
 
     ##### 5.3.3.4 Startup and Verification
 
