@@ -1,0 +1,10 @@
+pr: 24059
+entries:
+  - category: bugfix
+    text: >-
+      Mooncake V2 P/D disaggregation now publishes the Prometheus series
+      vllm:mooncake_xfer_time_seconds, vllm:mooncake_bytes_transferred and
+      vllm:mooncake_num_failed_transfers for decoder-side KV transfers. Those
+      series previously stayed empty, so transfer duration, payload size and
+      failed transfer counts could not be monitored.
+    hardware: [A2, A3]
