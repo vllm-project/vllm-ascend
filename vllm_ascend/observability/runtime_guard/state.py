@@ -82,19 +82,26 @@ MANUAL_TRIGGER_REQ_ID = "__manual_trigger__"
 MANUAL_TRIGGER_TYPE = "manual_trigger"
 
 
-def request_row_index(owner: Any, req_id: str, hint: int | None = None) -> int | None:
-    """Locate a request in this batch or state table, even when a prior batch was reordered."""
-    ids = getattr(owner, "req_ids", None)
+def request_state_index(owner: Any, req_id: str) -> int | None:
+    """Read the live mapping. A released state slot can already belong to another request."""
     mapping = getattr(owner, "req_id_to_index", None)
-    if isinstance(mapping, dict):
-        try:
-            hint = int(mapping[req_id])
-        except (KeyError, TypeError, ValueError):
-            return None
-        if ids is None:
-            return hint if hint >= 0 else None
-    if ids is None:
+    if not isinstance(mapping, dict):
         return None
+    try:
+        row = int(mapping[req_id])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return row if row >= 0 else None
+
+
+def request_row_index(owner: Any, req_id: str, hint: int | None = None) -> int | None:
+    """Locate a batch row using the IDs in that batch even when the index is incomplete."""
+    mapped = request_state_index(owner, req_id)
+    ids = getattr(owner, "req_ids", None)
+    if ids is None:
+        return mapped
+    if mapped is not None:
+        hint = mapped
     if hint is not None and 0 <= hint < len(ids) and ids[hint] == req_id:
         return hint
     try:

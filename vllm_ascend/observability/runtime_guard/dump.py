@@ -36,7 +36,7 @@ from vllm_ascend.observability.runtime_guard.rank_gate import (
     runner_pp_rank,
     runner_tp_rank,
 )
-from vllm_ascend.observability.runtime_guard.state import request_row_index
+from vllm_ascend.observability.runtime_guard.state import request_row_index, request_state_index
 
 logger = init_logger_ascend(__name__)
 
@@ -279,7 +279,7 @@ def block_ids_for_request(
     # batch can still name a finished request after its slot has been reused.
     req_states = getattr(runner, "req_states", None)
     if isinstance(getattr(req_states, "req_id_to_index", None), dict):
-        state_idx = request_row_index(req_states, req_id)
+        state_idx = request_state_index(req_states, req_id)
     else:
         if input_batch is None:
             input_batch = _runner_input_batch(runner)

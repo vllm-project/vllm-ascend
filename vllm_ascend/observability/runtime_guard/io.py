@@ -23,7 +23,7 @@ from typing import Any
 
 import torch
 
-from vllm_ascend.observability.runtime_guard.state import RequestGuardStore, request_row_index
+from vllm_ascend.observability.runtime_guard.state import RequestGuardStore, request_row_index, request_state_index
 
 # ---- token helpers ----
 
@@ -335,7 +335,7 @@ class RequestIoSnapshotManager:
 
 
 def _read_staged_row(staged: Any, idx: int, n: int) -> list[int] | None:
-    """Read live token data. An emulated UVA host mirror can lag device writes."""
+    """Read the live buffer within the caller's recorded length. Zero is a valid token ID."""
     if n <= 0:
         return []
 
@@ -364,7 +364,7 @@ def _prompt_ids_from_req_states(
     req_id: str,
 ) -> list[int] | None:
     """Read prompt ids from MRV2 ``RequestState`` (host mirror, device fallback)."""
-    idx = request_row_index(req_states, req_id)
+    idx = request_state_index(req_states, req_id)
     if idx is None:
         return None
 
@@ -398,7 +398,7 @@ def _output_from_req_states(
     current source; the host mirror lags forever.
     """
     req_states = getattr(runner, "req_states", None)
-    idx = request_row_index(req_states, req_id)
+    idx = request_state_index(req_states, req_id)
     if idx is None:
         return None
     prompt_len = getattr(req_states, "prompt_len", None)
