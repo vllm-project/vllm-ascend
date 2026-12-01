@@ -13,18 +13,19 @@ ROOT = Path(__file__).resolve().parents[3]
 SOURCE = ROOT / "vllm_ascend/ops/triton/fla/fused_gdn_prepare.py"
 # Load Python dispatch without importing NPU-only registrations. Hardware tests
 # exercise the real registered operator and Triton kernel separately.
-ns = {
-    "torch": torch,
-    "_BLOCK_SIZE": 1024,
-    "_PREFILL_MIN_TOKENS": 1024,
-    "_PREFILL_TILE_ROWS": 4,
-    "_PREFILL_MAX_WIDTH": 8192,
-}
+ns = {"torch": torch}
 for node in ast.parse(SOURCE.read_text()).body:
-    if isinstance(node, ast.FunctionDef) and node.name in (
-        "supports_gdn_prepare",
-        "_prepare_fake",
-        "_prepare",
+    if (
+        isinstance(node, ast.Assign)
+        and all(isinstance(t, ast.Name) and t.id.isupper() for t in node.targets)
+        or isinstance(node, ast.FunctionDef)
+        and node.name
+        in (
+            "supports_gdn_prepare",
+            "_prepare_fake",
+            "_prepare_config",
+            "_prepare",
+        )
     ):
         exec(compile(ast.Module(body=[node], type_ignores=[]), str(SOURCE), "exec"), ns)
 supports = ns["supports_gdn_prepare"]
@@ -83,16 +84,10 @@ def launch(monkeypatch):
     calls = []
 
     class Kernel:
-        def __init__(self, prefill=False):
-            self.prefill = prefill
-
         def __getitem__(self, grid):
             def run(qkv, b, a, core, x, ba, *args, **tiles):
-                if self.prefill:
-                    tokens, xs, bs, width, heads, core_width = args
-                    assert tokens == x.shape[0]
-                else:
-                    xs, bs, width, heads, core_width = args
+                tokens, xs, bs, width, heads, core_width = args
+                assert tokens == x.shape[0]
                 calls.append((grid, x.shape[0], xs, bs, tiles))
                 qkv.copy_(x[:, :width])
                 b.copy_(ba[:, :heads])
@@ -102,7 +97,6 @@ def launch(monkeypatch):
             return run
 
     monkeypatch.setitem(ns, "fused_gdn_prepare_kernel", Kernel())
-    monkeypatch.setitem(ns, "fused_gdn_prepare_prefill_kernel", Kernel(prefill=True))
     monkeypatch.setitem(
         ns,
         "triton",
@@ -111,7 +105,7 @@ def launch(monkeypatch):
     return calls
 
 
-@pytest.mark.parametrize("tokens", [0, 1, 17, 1023, 1024, 1025])
+@pytest.mark.parametrize("tokens", [0, 1, 15, 16, 17, 1023, 1024, 1025])
 def test_launcher_grid_strides_and_outputs(launch, tokens):
     x, ba = inputs(tokens=tokens, padding=13)
     qkv, b, a, core = ns["_prepare"](x, ba, 8192, 32, 128)
@@ -120,11 +114,10 @@ def test_launcher_grid_strides_and_outputs(launch, tokens):
         assert qkv.shape == (0, 8192) and core.shape == (0, 32, 128)
         return
     grid, count, xs, bs, tiles = launch[0]
-    assert grid == (((tokens + 3) // 4,) if tokens >= 1024 else (tokens, 8))
+    rows = 1 if tokens < 16 else 2
+    assert grid == ((tokens + rows - 1) // rows, 1)
     assert (count, xs, bs) == (tokens, x.stride(0), ba.stride(0))
-    assert tiles == (
-        {"BLOCK_ROWS": 4, "BLOCK_WIDTH": 8192, "BLOCK_HEADS": 32} if tokens >= 1024 else {"BLOCK_SIZE": 1024}
-    )
+    assert tiles == {"BLOCK_ROWS": rows, "BLOCK_COLS": 8192, "BLOCK_CORE": 4096, "BLOCK_HEADS": 32}
     assert torch.equal(qkv, x[:, :8192])
     assert torch.equal(b, ba[:, :32]) and torch.equal(a, ba[:, 32:])
     assert torch.count_nonzero(core) == 0
@@ -186,7 +179,7 @@ def test_actual_gdn_forward_dispatch(monkeypatch, launch, tokens, replicated):
 def test_column_tail_and_wide_projection(launch, width):
     x, ba = inputs(tokens=2, width=width)
     qkv, b, a, core = ns["_prepare"](x, ba, width, 32, 128)
-    assert launch[0][0] == (2, (max(width, 4096) + 1023) // 1024)
+    assert launch[0][0] == (2, 17 if width > 8192 else 1)
     assert torch.equal(qkv, x[:, :width])
     assert torch.count_nonzero(core) == 0
 
@@ -199,6 +192,6 @@ def test_large_batch_dispatch_limits(launch, dtype, width, prefill):
     x = x.to(dtype)
     qkv, b, a, core = ns["_prepare"](x, ba, width, 32, 128)
     assert len(launch) == 1
-    assert (len(launch[0][0]) == 1) == prefill
+    assert launch[0][4]["BLOCK_ROWS"] == (2 if prefill else 1)
     assert torch.equal(qkv, x[:, :width])
     assert torch.count_nonzero(core) == 0
