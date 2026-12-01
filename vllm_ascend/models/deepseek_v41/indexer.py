@@ -359,7 +359,6 @@ class DeepseekV41Indexer(nn.Module):
             block_table=source_metadata.block_table,
             metadata=op_metadata,
             candidate_topk_index=candidates if uses_candidate_filter else None,
-            candidate_block_length=candidate_block_length,
             candidate_mode=mode,
             candidate_topk_blocks=candidate_topk_blocks,
             candidate_block_size=candidate_block_size,
