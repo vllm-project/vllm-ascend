@@ -19,6 +19,7 @@ from vllm_ascend.device.hardware_profile import HardwareCapability
 
 def _selector_impl(**attrs):
     impl = AscendMLAImpl.__new__(AscendMLAImpl)
+    impl.sliding_window = None
     vars(impl).update(attrs)
     return impl
 
@@ -69,7 +70,8 @@ def test_flashmla_module_precheck_skips_absent_cann_import(monkeypatch):
         flashmla._has_flashmla_module.cache_clear()
 
 
-def test_flashmla_selection_requires_operator_and_supported_mla_config(monkeypatch):
+@pytest.mark.parametrize("num_heads", (16, 32))
+def test_flashmla_selection_requires_operator_and_supported_mla_config(monkeypatch, num_heads):
     config = SimpleNamespace(
         use_v2_model_runner=True,
         speculative_config=None,
@@ -119,12 +121,17 @@ def test_flashmla_selection_requires_operator_and_supported_mla_config(monkeypat
     assert not AscendMLAImpl._can_use_flashmla(impl)
 
     config.use_v2_model_runner = True
+    impl.num_heads = num_heads
+    assert AscendMLAImpl._can_use_flashmla(impl)
+    impl.use_pcp = True
+    assert not AscendMLAImpl._can_use_flashmla(impl)
+    impl.use_pcp = False
     impl.num_heads = 48
     assert not AscendMLAImpl._can_use_flashmla(impl)
 
     impl.num_heads = 8
     config.parallel_config.decode_context_parallel_size = 2
-    assert not AscendMLAImpl._can_use_flashmla(impl)
+    assert AscendMLAImpl._can_use_flashmla(impl)
 
     config.parallel_config.decode_context_parallel_size = 8
     assert AscendMLAImpl._can_use_flashmla(impl)

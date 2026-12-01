@@ -1,0 +1,10 @@
+pr: 23
+entries:
+  - category: bugfix
+    text: >-
+      Fixed Mistral Large 4 P/D KV-cache mismatches on Ascend 950 when TP4/PCP2
+      or TP2/PCP4 prefill feeds TP8 decode. MLA layers with 16 or 32 local query
+      heads now select FlashMLA automatically when compatible CANN operators
+      are installed.
+    model: Mistral Large 4
+    hardware: [A5]
