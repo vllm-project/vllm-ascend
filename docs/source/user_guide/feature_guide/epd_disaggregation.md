@@ -977,10 +977,11 @@ outbound sessions during lifespan shutdown after draining or cancellation.
   must be provisioned before starting EPD.
 - **ECExampleConnector** requires the same `shared_storage_path` on the
   encoder and consumer instances; a mismatch shows up as missing cache entries.
-- **Encoder-cache keys are content hashes**: the key of an image is
-  `mm_hash` (the multimodal feature identifier). The same image with different
-  preprocessing or resolution can produce a different key, so cross-preprocessing
-  reuse is not guaranteed. Duplicate images inside one request are deduplicated.
+- **Encoder-cache identity**. E and the prefill instance must agree on the
+  multimodal item identifier. With content hashing enabled, changing the
+  media or preprocessing options can change the key. If supplying UUIDs, use
+  the same UUID for the same media on both stages and a new UUID for different
+  content. Fanout sends one child request per media occurrence.
 - **Processor cache**: setting `--mm-processor-cache-gb 0` disables the
   multimodal processor cache, so processed multimodal inputs are not reused.
   This cache is independent of the encoder-cache transfer described here.

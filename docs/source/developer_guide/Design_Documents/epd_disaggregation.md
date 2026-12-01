@@ -32,16 +32,16 @@ The reference examples are
 
 ### 1. Design approach
 
-A load-balancing proxy owns the client-facing OpenAI-compatible API. For every
-request it:
+A load-balancing proxy owns the client-facing OpenAI-compatible API. For a
+multimodal request, it waits for E to finish writing the encoder cache. The
+instance running prefill consumes those embeddings:
 
-1. sends the request to an encoder instance when the request contains
-   multimodal items, so that the encoder cache is written before prefill;
-2. optionally sends a prefill-only request (`max_tokens: 1`) to a P instance,
-   which loads the encoder cache, computes the prompt KV cache, and transfers it
-   to D through a prefill-decode connector;
-3. forwards the request to a decode instance, which loads the encoder cache (and
-   the remote KV cache in E+P+D) and generates the response.
+- In E+PD, PD loads the embeddings, runs prefill and generates the response.
+- In E+P+D, P loads the embeddings and computes the prompt KV. D uses that
+  KV to generate the response. The reference proxy uses a pull-based KV
+  connector. The layerwise example uses a decoder-initiated callback.
+
+Text-only requests skip E and follow the same prefill and decode route.
 
 The proxy is a reference implementation, not part of the vLLM Ascend runtime.
 The runtime contract that makes EPD work is the encoder-cache connector
@@ -65,15 +65,12 @@ PD or P reads the cached embeddings during prefill.
 
 ### 3. Data plane
 
-**Cache key.** The encoder cache is keyed by `mm_hash`, the content-derived
-identifier of a multimodal feature (`request.mm_features[i].identifier`). It is
-not derived from `request_id`, so:
-
-- the same image produces the same key across requests and instances;
-- different images are isolated even when they share a request;
-- the same image with different preprocessing or resolution may produce a
-  different key, so reuse across preprocessing configurations is not guaranteed;
-- repeated items inside one request are deduplicated before encoding.
+**Cache key.** The connector looks up each item's multimodal feature
+identifier (`request.mm_features[i].identifier`). With content hashing
+enabled, matching media and preprocessing options allow reuse across requests
+and instances. A caller-supplied UUID can identify the item. Use a distinct
+UUID for different content and forward the same UUID and processing options
+to E and the prefill instance.
 
 **E side.** The E (producer) instance runs the multimodal encoder. The model
 runner saves each encoded result with
@@ -82,7 +79,7 @@ to its backend (a safetensors file for `ECExampleConnector`, a Mooncake buffer
 for `ECMooncakeConnector`, a pinned `/dev/shm` mmap for `ECCPUConnector`, a
 MemCache cluster for `ECMemcacheConnector`).
 
-**P/D side.** On the consumer the schedule proceeds as follows:
+**Prefill side (P or PD).** On the encoder-cache consumer the schedule proceeds as follows:
 
 1. the scheduler's `update_state_after_alloc` records the `mm_hash` values that
    must be loaded for newly allocated requests;
@@ -92,12 +89,15 @@ MemCache cluster for `ECMemcacheConnector`).
 4. on the worker, `start_load_caches(encoder_cache)` loads the entries into the
    encoder cache used by the model forward pass (on Model Runner V2 this is the
    upstream `EncoderCache`);
-5. the model reads the embeddings during prefill/decode.
+5. the model reads the embeddings during prefill.
 
 The Ascend integration supplies the connector implementations and the model
 runner lifecycle; it does not change the upstream scheduler/worker contract.
 
 ### 4. Control plane
+
+The reference proxy routes an image request as follows. The three-stage
+branch shows the Mooncake pull protocol.
 
 ```mermaid
 sequenceDiagram
@@ -107,16 +107,19 @@ sequenceDiagram
     participant P as Prefill (optional)
     participant D as Decode/PD
     C->>PX: POST /v1/chat/completions (with image)
-    PX->>E: POST /v1/chat/completions (child req id, max_tokens=1)
+    PX->>E: POST /v1/chat/completions (max_tokens=1)
     E->>E: vision encode, save_caches(mm_hash)
     E-->>PX: 200
-    opt E+P+D only
+    alt E+P+D
         PX->>P: POST (max_tokens=1, kv_transfer_params)
-        P->>P: load_caches(mm_hash), prefill, push KV to D
-        P-->>PX: 200
+        P->>P: load encoder cache and compute prompt KV
+        P-->>PX: 200 with kv_transfer_params
+        PX->>D: POST with returned kv_transfer_params
+        D->>P: Fetch prompt KV through the KV connector
+    else E+PD
+        PX->>D: POST to the combined PD instance
+        D->>D: load encoder cache and run prefill
     end
-    PX->>D: POST (original request)
-    D->>D: load_caches(mm_hash); on hit skip vision, otherwise encode locally
     D-->>PX: generated response (stream or non-stream)
     PX-->>C: forwarded response
 ```
@@ -202,13 +205,12 @@ accepts these opt-in options; the defaults keep the previous behavior:
 
 ### Idempotency
 
-- Cache writes are expected to be idempotent: writing the same `mm_hash`
-  again overwrites the same per-key entry (for `ECExampleConnector`, the same
-  safetensors file under `shared_storage_path`). A retried encode therefore
-  does not corrupt the cache.
-- The key is the content hash, so two requests for the same image share one
-  entry regardless of which E instance served them.
-- Duplicate multimodal items inside one request are deduplicated per request.
+- A retried encode with the same identifier addresses the same cache entry.
+  For `ECExampleConnector` this is one safetensors file under
+  `shared_storage_path`.
+- Fanout dispatch sends one child request per media occurrence. Repeated
+  items can resolve to the same cache entry, including when different E
+  instances receive the requests.
 
 ### Retry semantics
 
@@ -362,7 +364,7 @@ report. Install `regex` to parse a saved run or use `--help` on a CPU-only machi
   connector.
 - **ECMooncakeConnector** needs a Mooncake deployment and shared storage.
 - **ECExampleConnector** needs a shared filesystem with identical absolute paths
-  on E and P/D.
+  on E and the prefill instance (P or PD).
 - The two-card E+PD suite covers standalone encoding, concurrent requests,
   disconnect/restart and shutdown. The four-card suite exercises E+P+D with
   MooncakeLayerwise KV. Both use `ECExampleConnector`. The other EC
