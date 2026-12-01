@@ -1,12 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Opt-in host-side CT loading shortcuts; no quantization or kernel changes."""
+"""Host-side loading shortcuts; no quantization or kernel changes."""
 
 import re
 import sys
 
 import torch
-
-from vllm_ascend import envs
 
 _EXPERT_NAME = re.compile(r"^((?:.*\.)?experts)\.(\d+)\.")
 _INT4_VALUES_PER_INT32 = 8
@@ -36,8 +34,6 @@ def repack_ct_int4(packed: torch.Tensor, shape: tuple[int, int]) -> torch.Tensor
 
 def index_expert_mapping(mapping):
     """Index logical checkpoint IDs, preserving physical-replica entry order."""
-    if not envs.VLLM_ASCEND_CT_FAST_LOAD:
-        return None
     indexed = {}
     for entry in mapping:
         match = _EXPERT_NAME.match(entry[1])
