@@ -35,6 +35,7 @@ from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 # Registers torch.ops.vllm.ascend_sp_padding_mask_impl.
 import vllm_ascend.models.common.ops.sequence_parallel  # noqa: F401
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.lora.fused_moe import prepare_lora_indices
 from vllm_ascend.ops.fused_moe.dataclass.prepare_finalize import MoEPrepareOutput
 from vllm_ascend.ops.fused_moe.moe_utils import _pad_and_split_tokens, _pad_tokens_with_cat
@@ -462,7 +463,14 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         self, hidden_states: torch.Tensor, router_logits: torch.Tensor, quant_type=QuantType.NONE
     ) -> MoEPrepareOutput:
         pertoken_scale = None
-        if quant_type == QuantType.W8A8:
+        prequantize_w4a8 = quant_type == QuantType.W4A8 and get_current_hardware_profile().supports(
+            HardwareCapability.W4A8_PRE_GATHER_QUANT
+        )
+        if prequantize_w4a8 and hidden_states.shape[0] == 0:
+            # Empty ranks must still participate in the same three collectives.
+            hidden_states = hidden_states.to(torch.int8)
+            pertoken_scale = torch.empty(0, device=hidden_states.device, dtype=torch.float32)
+        elif quant_type == QuantType.W8A8 or prequantize_w4a8:
             hidden_states, pertoken_scale = torch_npu.npu_dynamic_quant(hidden_states)
         elif quant_type in (QuantType.W8A8MXFP, QuantType.W4A8MXFP):
             hidden_states, pertoken_scale = torch_npu.npu_dynamic_mx_quant(
