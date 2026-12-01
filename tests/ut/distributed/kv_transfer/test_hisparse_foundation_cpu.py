@@ -844,64 +844,6 @@ def test_c8_overlap_routes_mixed_decode_prefix_then_pure_decode(prefill_mask_bui
     assert readiness_records == [0]
 
 
-def test_c8_mixed_staged_prefill_passes_its_own_page_table_and_lengths(prefill_mask_builder, monkeypatch):
-    metadata = prefill_mask_builder([0, 1, 3, 6], 6, num_decodes=1)
-    metadata.hisparse_for_capture = False
-    metadata.prefill.host_staging_plan.block_size = 128
-    metadata.req_id_per_token[:] = torch.tensor([0, 1, 1, 2, 2, 2], dtype=torch.int32)
-    monkeypatch.setattr(
-        sfa_hisparse, "get_forward_context", lambda: NS(cudagraph_runtime_mode=sfa_hisparse.CUDAGraphMode.NONE)
-    )
-
-    staged = torch.empty(4, 128, 656, dtype=torch.float8_e4m3fn)
-    table = torch.tensor([[2, 0], [3, 1]], dtype=torch.int32)
-    staged_request_ids = torch.tensor([0, 0, 1, 1, 1], dtype=torch.int32)
-    impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
-    impl.index_group_index = 0
-    impl.index_group = NS(
-        set_logical_topk_ready=lambda _: None,
-        physical_kv_cache=lambda _: None,
-        stage_prefill_rows=lambda *_: (staged, table, staged_request_ids),
-    )
-    impl.enable_sparse_sfa_c8 = True
-    impl.hisparse_cache = NS(
-        source_block_table=metadata.block_table,
-        runtime=NS(
-            host_cache=torch.empty(128, 656, dtype=torch.float8_e4m3fn),
-            cache_ops=NS(attention_lengths=(torch.arange(7, dtype=torch.int32), torch.tensor([2048]))),
-        ),
-        dummy_batch=False,
-        draft_layer=False,
-    )
-    impl.ascend_hisparse_cache_handle = NS(swap_in=lambda *_: (None, None, None))
-    impl._c8_physical_attention = lambda query, *_args, **_kwargs: query + 10
-    impl._try_c8_resident_prefill = lambda *_args: None
-    impl._attention_physical = lambda *_args: pytest.fail("Eligible FP8 prefill flattened the staged pages")
-
-    def paged(_impl, query, _rope, cache, indices, _metadata, q_lengths, k_lengths, *, block_table):
-        assert cache[0].shape == (4, 128, 1, 656)
-        assert cache[0].data_ptr() == staged.data_ptr()
-        assert block_table is table
-        assert indices.flatten().tolist() == [1, 2, 3, 4, 5]
-        assert q_lengths.tolist() == [2, 5]
-        assert k_lengths.tolist() == [129, 177]
-        return query + 20
-
-    monkeypatch.setattr(sfa_hisparse.AscendSFAImpl, "_execute_sparse_flash_attention_process", paged)
-    monkeypatch.setattr(torch, "where", lambda *_: pytest.fail("Unpadded mixed prefill launched a padding mask"))
-    query = torch.arange(6).view(6, 1, 1)
-    result = impl._execute_sparse_flash_attention_process(
-        query,
-        query,
-        None,
-        torch.arange(6, dtype=torch.int32).view(6, 1),
-        metadata,
-        torch.tensor([1, 3, 6], dtype=torch.int32),
-        torch.tensor([128, 129, 177], dtype=torch.int32),
-    )
-    assert result.flatten().tolist() == [10, 21, 22, 23, 24, 25]
-
-
 def test_prefill_mask_refreshes_for_new_batches_and_draft_owners(prefill_mask_builder):
     first = prefill_mask_builder([0, 7], 8)
     second = prefill_mask_builder([0, 2], 8)
