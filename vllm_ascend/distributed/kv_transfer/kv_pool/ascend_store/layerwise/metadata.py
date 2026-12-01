@@ -216,3 +216,4 @@ class LayerLoadTask:
     layer_id: int
     load_gate: AttentionLoadGate | None = None
     compute_boundary: torch.npu.Event | None = None
+    early_load_failed: threading.Event | None = None
