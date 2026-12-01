@@ -41,10 +41,7 @@ from vllm.v1.structured_output import StructuredOutputManager
 from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
 from tests.ut.kv_offload.utils import create_model_runner_output, create_vllm_config
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import pool_worker
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
-    attention_transfer_window,
-    record_attention_compute_start,
-)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import AscendStoreCoordinator
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (
     KVCacheStoreLayerRecvingThread,
@@ -321,19 +318,15 @@ def test_raw_tokens_hybrid_roundtrip(memory_store, recurrent_type, wrapped):
                                     )
 
                     if isinstance(spec, MambaSpec):
-                        record_attention_compute_start()
-                        # Let an incorrectly early PUT finish before the state
-                        # update, so the warm request deterministically sees it.
-                        if layer in pool._attention_saved_layers:
-                            wait_until(pool.layer_save_finished_events[layer].is_set, pool)
                         # Conv/SSM updates happen inside recurrent attention.
                         compute(layer, blocks[group_id], start, end)
                     else:
                         # Full attention's cache scatter precedes the kernel.
                         compute(layer, blocks[group_id], start, end)
                         with attention_transfer_window():
-                            assert layer in pool._attention_saved_layers
+                            assert layer not in pool._attention_saved_layers
                     worker.save_kv_layer(name, caches[name], None)
+                    assert layer in pool._attention_saved_layers
                 assert pool.kv_send_thread.request_queue.unfinished_tasks == 0
             sending, recving = worker.get_finished(output.finished_req_ids)
             result = create_model_runner_output([request] if scheduled else [])

@@ -988,7 +988,9 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
                 return False
             if self.save_failure_checker is not None:
                 self.save_failure_checker()
-            # CPU completion on a non-writing rank only records the NPU event.
+            # Saves record this event at the layer end, after compute has read
+            # the cache. Even a source with no PUT tasks must finish that work
+            # before a future layer can overwrite its shared buffer.
             self.sync_save_events[source].synchronize()
             if self.external_slot_release_waiter is not None:
                 self.external_slot_release_waiter(source)

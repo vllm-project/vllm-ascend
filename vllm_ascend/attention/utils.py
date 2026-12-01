@@ -33,7 +33,7 @@ from vllm_ascend.core.kv_cache_interface import get_kv_cache_compression_ratio, 
 from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.device.utils import FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import record_attention_prefetch_start
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import record_attention_load_kv
 from vllm_ascend.ops.triton.attention_update import prepare_attention_update
 from vllm_ascend.utils import (
     _is_glm_model,
@@ -705,7 +705,7 @@ def wait_for_kv_layer_from_connector(layer_name: str):
         layer_connector.wait_for_layer_load(layer_name)
         prefetch_gate_ready |= _supports_attention_prefetch_gate(layer_connector)
     if prefetch_gate_ready:
-        record_attention_prefetch_start()
+        record_attention_load_kv()
 
 
 def maybe_save_kv_layer_to_connector(
@@ -732,12 +732,13 @@ def notify_kv_cache_written(layer_name: str = ""):
     """Notify the connector that the paged KV cache for ``layer_name`` has been
     written for the current step.
 
-    The attention layer calls this unconditionally; each connector decides whether
+    Attention backends may call this after writing KV; each connector decides whether
     it needs to record a synchronization primitive (e.g. a compute-stream event
     later waited on by the resharding stream to overlap the outgoing KV copy).
-    The AscendStore pool and SFA-PD connectors implement
-    ``on_kv_cache_written`` to dispatch a layerwise save or PD-pull
-    notification at scatter time. Other connectors can omit the hook.
+    PD connectors can implement ``on_kv_cache_written`` for their transfer
+    notifications. AscendStore does not implement this hook; it submits PUTs
+    through ``save_kv_layer`` at the layer-end boundary.
+    Other connectors can omit the hook.
     """
     if not has_kv_transfer_group() or not is_v1_kv_transfer_group():
         return

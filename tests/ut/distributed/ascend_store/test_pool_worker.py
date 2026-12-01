@@ -57,12 +57,14 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import
     KVCacheStoreSendingThread,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (
+    KVCacheStoreLayerRecvingThread,
     KVCacheStoreLayerSendingThread,
     LayerBatchBuilder,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
     LayerBatchReqMeta,
     LayerBlockRange,
+    LayerLoadTask,
     LayerTransferTask,
     SharedBlockData,
     get_partial_block_index,
@@ -929,6 +931,113 @@ class TestLayerwiseAttentionSave(unittest.TestCase):
         worker.kv_recv_thread = MagicMock(request_queue=queue.Queue())
         return worker
 
+    def test_block_key_put_starts_only_at_layer_save(self):
+        worker = self.make_worker()
+        worker.use_block_key_layerwise = True
+        worker.block_key_hybrid = True
+        worker.next_layer_to_submit = 1
+        worker.layer_save_tasks[0] = [SimpleNamespace(block_ranges=[], layer_id=0)]
+        worker.layer_load_finished_events = [threading.Event(), threading.Event()]
+        worker.layer_save_finished_events = [threading.Event(), threading.Event()]
+        worker.sync_save_events = [MagicMock(), MagicMock()]
+        events = []
+        worker.sync_save_events[0].record.side_effect = lambda: events.append("record")
+        worker.kv_send_thread.add_request.side_effect = lambda _tasks: events.append("submit")
+        with (
+            patch.object(worker, "_submit_ready_layer_loads"),
+            patch.object(worker, "_check_hybrid_load_errors"),
+            patch.object(worker, "_finish_attention_window", side_effect=lambda: events.append("finish")),
+        ):
+            worker.wait_for_layer_load()
+            self.assertEqual(events, [])
+            self.assertEqual(worker.current_layer, 0)
+            worker.save_kv_layer(AscendConnectorMetadata(set()))
+
+        self.assertEqual(events, ["record", "submit", "finish"])
+        self.assertIn(0, worker._attention_saved_layers)
+        self.assertEqual(worker.current_layer, 1)
+
+    def test_recurrent_layer_does_not_submit_before_layer_save(self):
+        worker = self.make_worker()
+        worker.block_key_hybrid = True
+        worker._recurrent_layers = {0}
+        worker.next_layer_to_submit = 1
+        worker.layer_load_finished_events = [threading.Event(), threading.Event()]
+        worker.layer_save_finished_events = [threading.Event(), threading.Event()]
+        worker.sync_save_events = [MagicMock(), MagicMock()]
+        with (
+            patch.object(worker, "_submit_ready_layer_loads"),
+            patch.object(worker, "_check_hybrid_load_errors"),
+            patch.object(worker, "_finish_attention_window"),
+        ):
+            worker.wait_for_layer_load()
+            self.assertNotIn(0, worker._attention_saved_layers)
+            worker.save_kv_layer(AscendConnectorMetadata(set()))
+
+        worker.sync_save_events[0].record.assert_called_once_with()
+        self.assertIn(0, worker._attention_saved_layers)
+
+    def test_gva_submits_at_layer_save_and_records_readiness(self):
+        worker = self.make_worker()
+        worker.use_layerwise_transfer = True
+        worker.use_block_key_layerwise = False
+        worker.block_key_hybrid = False
+        worker.layer_save_tasks[0] = [SimpleNamespace(block_ranges=[], layer_id=0)]
+        worker.layer_save_finished_events = [threading.Event(), threading.Event()]
+        worker.sync_save_events = [MagicMock(), MagicMock()]
+        worker.sync_save_events[0].record.assert_not_called()
+        worker.kv_send_thread.add_request.assert_not_called()
+        self.assertEqual(worker.current_layer, 0)
+        worker.save_kv_layer(AscendConnectorMetadata(set()))
+        worker.sync_save_events[0].record.assert_called_once_with()
+        worker.kv_send_thread.add_request.assert_called_once_with(worker.layer_save_tasks[0])
+        self.assertEqual(worker.current_layer, 1)
+
+    def test_layer_save_without_put_records_readiness_before_completion(self):
+        worker = self.make_worker()
+        worker.block_key_hybrid = False
+        worker.layer_save_tasks[0] = []
+        worker.layer_save_finished_events = [threading.Event(), threading.Event()]
+        worker.sync_save_events = [MagicMock(), MagicMock()]
+        worker.sync_save_events[0].record.side_effect = lambda: self.assertFalse(
+            worker.layer_save_finished_events[0].is_set()
+        )
+
+        worker.save_kv_layer(AscendConnectorMetadata(set()))
+
+        worker.sync_save_events[0].record.assert_called_once_with()
+        self.assertTrue(worker.layer_save_finished_events[0].is_set())
+        worker.kv_send_thread.add_request.assert_not_called()
+        self.assertEqual(worker.current_layer, 1)
+
+    def test_gva_reuse_waits_for_put_completion_and_layer_end_event(self):
+        receiver = object.__new__(KVCacheStoreLayerRecvingThread)
+        receiver.layer_save_finished_events = [threading.Event()]
+        calls = []
+        receiver.sync_save_events = [MagicMock()]
+        receiver.sync_save_events[0].synchronize.side_effect = lambda: calls.append("layer_end")
+        receiver.external_slot_release_waiter = lambda _source: calls.append("release")
+        receiver.save_failure_checker = None
+        receiver._wait_for_event = MagicMock(side_effect=lambda event, *_: event.wait(0))
+        load = LayerLoadTask((0,), [], 1)
+
+        self.assertFalse(receiver._wait_for_reuse_saves(load))
+        self.assertEqual(calls, [])
+        receiver.layer_save_finished_events[0].set()
+        self.assertTrue(receiver._wait_for_reuse_saves(load))
+        self.assertEqual(calls, ["layer_end", "release"])
+
+    def test_layer_save_submits_without_cache_written_notification(self):
+        worker = self.make_worker()
+        worker.block_key_hybrid = True
+        worker.layer_save_finished_events = [threading.Event(), threading.Event()]
+        worker.sync_save_events = [MagicMock(), MagicMock()]
+        with patch.object(worker, "_finish_attention_window"):
+            worker.save_kv_layer(AscendConnectorMetadata(set()))
+        worker.sync_save_events[0].record.assert_called_once_with()
+        self.assertIn(0, worker._attention_saved_layers)
+        self.assertEqual(worker.current_layer, 1)
+
     def test_single_group_recurrent_layer_keeps_post_compute_save(self):
         plan = SimpleNamespace(
             kv_cache_groups=[
@@ -947,15 +1056,9 @@ class TestLayerwiseAttentionSave(unittest.TestCase):
         worker = make_worker(self, num_layers=1, use_layerwise=True, kv_cache_config=plan)
         worker.kv_recv_thread = MagicMock()
         worker.layer_load_finished_events = [threading.Event()]
-        save_gate = SimpleNamespace(event=None, on_start=None, on_finish=None, cancel=MagicMock())
-        with patch(
-            "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker.reset_attention_gates",
-            return_value=(MagicMock(), save_gate),
-        ):
-            worker.wait_for_layer_load()
+        worker.wait_for_layer_load()
         self.assertFalse(worker.use_hybrid)
         self.assertEqual(worker._recurrent_layers, {0})
-        self.assertIsNone(save_gate.on_start)
 
     def test_pp_maps_global_mamba_layer_to_local_post_compute_save(self):
         from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
@@ -995,25 +1098,10 @@ class TestLayerwiseAttentionSave(unittest.TestCase):
                 self.assertEqual(worker._global_to_local_layer, {2: 0, 3: 1})
                 self.assertEqual(worker._recurrent_layers, {1})
 
-                full_attention_gate = SimpleNamespace(event=None, on_start=None, on_finish=None, cancel=MagicMock())
-                with patch(
-                    "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker."
-                    "reset_attention_gates",
-                    return_value=(MagicMock(), full_attention_gate),
-                ):
-                    worker.wait_for_layer_load()
-                self.assertIsNotNone(full_attention_gate.on_start)
+                worker.wait_for_layer_load()
 
                 worker.current_layer = 1
-                mamba_gate = SimpleNamespace(event=None, on_start=None, on_finish=None, cancel=MagicMock())
-                with patch(
-                    "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker."
-                    "reset_attention_gates",
-                    return_value=(MagicMock(), mamba_gate),
-                ):
-                    worker.wait_for_layer_load()
-                self.assertIsNone(mamba_gate.on_start)
-                self.assertIsNotNone(mamba_gate.on_finish)
+                worker.wait_for_layer_load()
                 self.doCleanups()
 
     def test_backpressure_bounds_send_without_draining_prefetch(self):

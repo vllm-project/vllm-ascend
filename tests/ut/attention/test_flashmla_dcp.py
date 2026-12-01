@@ -262,7 +262,6 @@ def runtime(monkeypatch):
     scope = {
         "torch": torch,
         "torch_npu": SimpleNamespace(npu_scatter_pa_kv_cache=scatter),
-        "record_attention_compute_start": Mock(),
         "fused_dcp_lse_combine": combine_outputs,
         "AscendMLAMetadata": object,
         "AscendMLADCPDecodeMetadata": SimpleNamespace,

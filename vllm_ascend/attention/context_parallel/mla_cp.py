@@ -37,7 +37,6 @@ from vllm_ascend.attention.utils import (
     has_requests_to_run_as_prefill,
 )
 from vllm_ascend.compilation.updatable_graph import get_capture_resource, register_task
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import record_attention_compute_start
 from vllm_ascend.ops.triton.dcp.dcp_a2a import fused_dcp_lse_combine
 from vllm_ascend.utils import cp_decode_comm_stream
 
@@ -487,7 +486,6 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
         assert metadata.external_flashmla is not None
         if not isinstance(fused_cache, torch.Tensor) and not getattr(self, "use_a3_mla_sink", False):
             raise RuntimeError("DCP FlashMLA requires the original fused BBND cache")
-        record_attention_compute_start()
         # The framework owns stream ordering, exchange, reduction and V-up.
         return self._forward_decode_split_attention(
             preprocessed.ql_nope,

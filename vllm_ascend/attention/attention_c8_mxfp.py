@@ -47,9 +47,7 @@ from vllm_ascend.attention.utils import (
     is_dcp_enabled,
     is_pcp_enabled,
     notify_kv_cache_written,
-)
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
-    record_attention_compute_start,
+    wait_for_kv_layer_from_connector,
 )
 from vllm_ascend.utils import uses_ascend_store_memcache, uses_mooncake_connector
 
@@ -888,7 +886,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
                 f"{len(kv_cache) if kv_cache is not None else 0}."
             )
 
-        record_attention_compute_start()
+        wait_for_kv_layer_from_connector(layer.layer_name)
 
         query_mxfp8, query_scale = torch_npu.npu_dynamic_mx_quant(
             query[: attn_metadata.num_actual_tokens],

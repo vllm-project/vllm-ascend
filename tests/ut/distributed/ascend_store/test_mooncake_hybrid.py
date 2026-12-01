@@ -28,7 +28,7 @@ from tests.ut.distributed.ascend_store.test_pool_worker import make_worker
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import create_kv_pool_scheduler
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     attention_transfer_window,
-    reset_attention_gates,
+    reset_attention_load_gate,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import mooncake_backend, mooncake_layerwise
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_layerwise import (
@@ -437,23 +437,6 @@ class TestMooncakeHybrid(unittest.TestCase):
         )
         self.assertEqual(hybrid_layout_id(scheduler_config), hybrid_layout_id(worker_config))
 
-    def test_attention_window_drains_before_communication_and_on_exception(self):
-        for fail in (False, True):
-            events: list[str] = []
-            _, save_gate = reset_attention_gates()
-            save_gate.event = MagicMock()
-            save_gate.on_start = lambda events=events: events.append("put/get submit")
-            save_gate.on_finish = lambda events=events: events.append("put/get complete")
-            try:
-                with attention_transfer_window():
-                    events.append("attention submitted")
-                    if fail:
-                        raise RuntimeError("kernel launch failed")
-            except RuntimeError:
-                pass
-            events.append("communication")
-            self.assertEqual(events, ["put/get submit", "attention submitted", "put/get complete", "communication"])
-
     def test_coordinator_queries_all_heads_using_mooncake_existence(self):
         scheduler = object.__new__(LayerwiseKVPoolScheduler)
         scheduler.sharded_mamba_group_ids = set()
@@ -702,7 +685,7 @@ class TestMooncakeHybrid(unittest.TestCase):
                 raise TimeoutError("test device fence")
 
         device_event.synchronize.side_effect = synchronize
-        gate, _ = reset_attention_gates()
+        gate = reset_attention_load_gate()
         job = threading.Thread(target=lambda: transfer_started.set() if gate.wait(timeout=2) else None, daemon=True)
         with patch(
             "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence.torch.npu.Event",

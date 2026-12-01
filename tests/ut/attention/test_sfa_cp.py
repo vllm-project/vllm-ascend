@@ -1229,7 +1229,6 @@ def test_native_pcp_dcp_packed_kv_preserves_gathered_payload_addresses(
             sparse_mla, "get_forward_context", return_value=SimpleNamespace(cudagraph_runtime_mode=CUDAGraphMode.NONE)
         ),
         patch.object(sparse_mla, "wait_for_kv_layer_from_connector"),
-        patch.object(sparse_mla, "notify_kv_cache_written"),
         patch.object(sparse_mla, "attention_transfer_window", side_effect=nullcontext),
         patch.object(sparse_mla, "maybe_save_kv_layer_to_connector"),
     ):
@@ -2231,7 +2230,6 @@ def _run_fused_forward(impl, hidden, cache, slots, metadata, preprocess_type=Pre
     metadata.cum_query_lens = metadata.seq_lens = torch.tensor([hidden.shape[0]])
     with (
         patch("vllm_ascend.attention.sfa_v1.wait_for_kv_layer_from_connector"),
-        patch("vllm_ascend.attention.sfa_v1.notify_kv_cache_written"),
         patch("vllm_ascend.attention.sfa_v1.attention_transfer_window"),
         patch("vllm_ascend.attention.sfa_v1.maybe_save_kv_layer_to_connector"),
     ):
@@ -2540,7 +2538,6 @@ def test_sfa_forward_orders_cache_writes_and_collectives(
         patch("vllm_ascend.attention.context_parallel.sfa_cp.enable_sfa_dcp_force_tmajor_restore", return_value=False),
         patch("torch.ops.vllm.dcp_a2a_fused", side_effect=merge),
         patch("vllm_ascend.attention.sfa_v1.wait_for_kv_layer_from_connector"),
-        patch("vllm_ascend.attention.sfa_v1.notify_kv_cache_written"),
         patch("vllm_ascend.attention.sfa_v1.attention_transfer_window"),
         patch("vllm_ascend.attention.sfa_v1.maybe_save_kv_layer_to_connector"),
     ):

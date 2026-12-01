@@ -2845,7 +2845,6 @@ def test_forward_core_uses_checkpoint_recurrence_for_cold_and_cache_hit_prefills
     for name in (
         "ensure_gdn_checkpoint_workspace",
         "wait_for_kv_layer_from_connector",
-        "record_attention_compute_start",
         "maybe_save_kv_layer_to_connector",
     ):
         monkeypatch.setattr(ascend_gdn, name, Mock())
