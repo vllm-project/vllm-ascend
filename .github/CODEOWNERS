@@ -224,27 +224,37 @@
 # /vllm_ascend/models/common/
 # /vllm_ascend/models/layer/
 # /vllm_ascend/models/qwen4_exp/
+/vllm_ascend/models/qwen4_exp/mtp.py @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
 /vllm_ascend/models/minimax_m3 @realliujiaxu @CXY-Katrina
+/vllm_ascend/models/minimax_m3/minimax_m3_dspark.py @realliujiaxu @CXY-Katrina @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
 /vllm_ascend/models/deepseek_v4 @lcfenglinwan @GDzhu01 @linfeng-yuan
+/vllm_ascend/models/deepseek_v4/dspark.py @lcfenglinwan @GDzhu01 @linfeng-yuan @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
+/vllm_ascend/models/deepseek_v4/mtp.py @lcfenglinwan @GDzhu01 @linfeng-yuan @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
 /vllm_ascend/models/deepseek_v41 @lcfenglinwan @GDzhu01 @linfeng-yuan
-/vllm_ascend/models/deepseek_mtp.py @lcfenglinwan @GDzhu01 @linfeng-yuan
+/vllm_ascend/models/deepseek_v41/dspark.py @lcfenglinwan @GDzhu01 @linfeng-yuan @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
+/vllm_ascend/models/deepseek_mtp.py @lcfenglinwan @GDzhu01 @linfeng-yuan @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
 /vllm_ascend/models/glm5next @lijiahang226
+/vllm_ascend/models/glm5next/mtp.py @lijiahang226 @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
 /vllm_ascend/models/glm5next/kda.py @drslark @chenxi-hh @ShyRa1n @Biuapha
 /vllm_ascend/models/glm5next/recoverssm_config.py @drslark @chenxi-hh @ShyRa1n @Biuapha
 /vllm_ascend/models/glm5next/recoverssm_metadata.py @drslark @chenxi-hh @ShyRa1n @Biuapha
-/vllm_ascend/models/glm5_dspark.py @lijiahang226
+/vllm_ascend/models/glm5_dspark.py @lijiahang226 @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
 /vllm_ascend/models/kimi_k3 @Dawn952 @hust17yixuan
+/vllm_ascend/models/kimi_k3/kimi_k3_dspark.py @Dawn952 @hust17yixuan @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
+/vllm_ascend/models/kimi_k3/kimi_k3_mtp.py @Dawn952 @hust17yixuan @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
 /vllm_ascend/models/kimi_k3/recoverssm_config.py @drslark @chenxi-hh @ShyRa1n @Biuapha
 /vllm_ascend/models/kimi_k3/recoverssm_metadata.py @drslark @chenxi-hh @ShyRa1n @Biuapha
 /vllm_ascend/models/qwen_gdn_recoverssm.py @ShyRa1n @Biuapha @drslark @chenxi-hh
 /vllm_ascend/models/step5/ @realliujiaxu @earthmanylf
+/vllm_ascend/models/step5/mtp.py @realliujiaxu @earthmanylf @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
 # /vllm_ascend/models/d3.py
 # /vllm_ascend/models/gemma4_mm.py
-# /vllm_ascend/models/llama_eagle3.py
-# /vllm_ascend/models/llama_eagle3_vwn.py
+/vllm_ascend/models/llama_eagle3.py @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
+/vllm_ascend/models/llama_eagle3_vwn.py @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
 # /vllm_ascend/models/qwen3_5_vl.py
-# /vllm_ascend/models/qwen3_dflash2.py
-# /vllm_ascend/models/qwen3_dspark.py
+/vllm_ascend/models/quarot_utils.py @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
+/vllm_ascend/models/qwen3_dflash2.py @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
+/vllm_ascend/models/qwen3_dspark.py @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
 
 # 310P
 /vllm_ascend/_310p @Tflowers-0129 @YangShuai52
