@@ -62,33 +62,6 @@ For non-layerwise complete-block transfers, adjacent MLA components sharing one 
 
 This bulk fast path uses physical-page-major object contents instead of the previous component-major segmented contents. A fresh namespace is required even when upgrading from the earlier segmented version of this fix. Writers and readers must agree on transfer mode and cache layout; do not share these objects with layerwise readers or workers using a different component layout.
 
-### Memcache with Matching PCP and DCP Sizes
-
-For Memcache with `use_layerwise=true`, `--tensor-parallel-size 1`, and equal
-`--prefill-context-parallel-size` and `--decode-context-parallel-size` values
-greater than one, token-sharded KV uses a separate pool object for each DCP rank.
-Recurrent states retain their PCP head partitions. A prefix is reusable only
-when every required shard on every PP stage is readable.
-
-Upgrade all participating writers and readers together. This layout automatically
-uses a new cache namespace to avoid reusing previously overwritten entries, so
-existing prefixes are initially cold after the upgrade. No additional setting or
-pool-wide cache deletion is required.
-
-With DCP, only token-sharded cache groups multiply their token block size by the
-DCP size. Mamba checkpoints and other unsharded groups retain Core's original
-token span. An invalid reachability mask now stops the step before any unchecked
-state pages are transferred.
-
-The corrected Memcache CP layout uses a versioned identity covering the model,
-cache and speculative configuration, PP layer partition, CP interleave, parallel
-sizes and resolved group spans. Scheduler and workers derive it without using
-stage-local layer membership. It excludes objects written with the earlier
-`memcache-pcp-dcp-v1` layout, including incorrectly positioned recurrent states.
-DCP layouts containing unsharded groups also change their bulk-object namespace;
-attention-only TP-backed DCP retains its existing keys. Upgrade every reader and
-writer together, including workers that share the pool across runs.
-
 ### Prefix Cache Retention
 
 Configure retention with the upstream vLLM argument `--prefix-cache-retention-interval`.
