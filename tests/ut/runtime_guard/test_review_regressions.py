@@ -766,8 +766,22 @@ def test_v14_quota_try_consume_atomic_and_refund():
     assert q.try_consume() is True
     assert q.try_consume() is True
     assert q.try_consume() is False  # cap reached, atomically
+    assert q.reject_reason() == "quota_exceeded"
     q.refund()
     assert q.try_consume() is True  # refund restored one unit
+
+
+def test_v14_quota_auto_max_times_allows_exactly_n():
+    """P1 validation: auto_max_times=3 must allow 3 successful consumes (not N-1)."""
+    from vllm_ascend.observability.runtime_guard.state import DumpQuota
+
+    q = DumpQuota(_quota_rc(max_times=3, cooldown=0.0))
+    assert q.try_consume() is True
+    assert q.try_consume() is True
+    assert q.try_consume() is True
+    assert q.total_count == 3
+    assert q.try_consume() is False
+    assert q.reject_reason() == "quota_exceeded"
 
 
 def test_v14b_quota_cooldown_block_must_not_burn():
@@ -776,6 +790,7 @@ def test_v14b_quota_cooldown_block_must_not_burn():
     q = DumpQuota(_quota_rc(max_times=5, cooldown=3600.0))
     assert q.try_consume() is True
     assert q.try_consume() is False  # inside cooldown
+    assert q.reject_reason() == "cooldown_active"
     assert q.total_count == 1  # blocked consume must not count
     q.refund()  # captured-nothing scenario
     assert q.total_count == 0
@@ -1850,11 +1865,10 @@ def test_v19e_queue_fail_refunds_quota():
 
 
 @pytest.mark.parametrize("marker_writable", [True, False])
-def test_v19f_multi_job_arm_keeps_quota_when_directory_exists(tmp_path: Path, monkeypatch, marker_writable):
-    """Same arm_id + empty block_ids: dump_skipped tree counts as dumped → no refund.
+def test_v19f_multi_job_arm_refunds_when_no_kv_snapshots(tmp_path: Path, monkeypatch, marker_writable):
+    """Same arm_id + empty block_ids: skip marker may exist, but quota is refunded.
 
-    Quota semantics: once drain creates a dump directory / skip marker, the arm
-    keeps its auto_max_times unit even when D2H cannot run (empty_block_ids).
+    Empty outcomes (no .pt) must not burn ``auto_max_times``.
     """
     from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
     from vllm_ascend.observability.runtime_guard.state import RequestGuardStore
@@ -1888,7 +1902,7 @@ def test_v19f_multi_job_arm_keeps_quota_when_directory_exists(tmp_path: Path, mo
         if not marker_writable:
             monkeypatch.setattr(Path, "write_text", MagicMock(side_effect=OSError("disk full")))
         RuntimeGuardProcessor._run_kv_dumps(proc, jobs)
-        quota.refund.assert_not_called()
+        quota.refund.assert_called_once_with(consume_quota=True)
         assert (tmp_path / "token_repeat" / "r1").is_dir()
         assert (tmp_path / "token_repeat" / "r2").is_dir()
         assert len(list(tmp_path.rglob("dump_skipped.json"))) == (2 if marker_writable else 0)

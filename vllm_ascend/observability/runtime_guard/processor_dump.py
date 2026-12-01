@@ -17,7 +17,6 @@
 
 from __future__ import annotations
 
-import os
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
@@ -188,10 +187,11 @@ class RuntimeGuardDumpMixin:
         except Exception:
             is_tp0 = True
         # One prepare may queue N jobs after a single try_consume (arm_id).
-        # Refund only when the arm never created a dump tree (dropped before
-        # drain). Once the dump directory / skip marker exists, auto_max_times
-        # stays consumed even if D2H fails mid-way (partial .pt + dump_skipped).
-        # Later async torch.save failure also does not refund (see ops docs).
+        # ``ok`` means at least one KV snapshot was produced (keep quota). Empty
+        # outcomes (no_tensors / empty_block_ids / unverified pages) refund so
+        # auto_max_times is not burned without a usable dump. Partial D2H
+        # (produced>0 then failure) keeps the unit. Later async torch.save
+        # failure also does not refund (see ops docs).
         arms: dict[str, dict[str, bool]] = defaultdict(lambda: {"debited": False, "ok": False})
         seen: set[tuple[str, int | None]] = set()
         drained_ids: list[str] = []
@@ -221,10 +221,9 @@ class RuntimeGuardDumpMixin:
                     _req_id: str = req_id,
                     _incident_type: str = incident_type,
                     _wave_i: int | None = wave_i,
-                    _arm_id: str = arm_id,
-                    _out_dir: Path = out_dir,
                 ) -> None:
-                    path = write_kv_dump_skipped(
+                    # Evidence marker only — does not keep auto dump quota.
+                    write_kv_dump_skipped(
                         dump_root,
                         req_id=_req_id,
                         incident_type=_incident_type,
@@ -234,9 +233,6 @@ class RuntimeGuardDumpMixin:
                         wave=_wave_i,
                         detail=detail,
                     )
-                    # mkdir may succeed even when writing the marker fails.
-                    if path is not None or os.path.isdir(_out_dir):
-                        arms[_arm_id]["ok"] = True
 
                 # Copy the armed pages only while this rank can still associate
                 # them with the same logical blocks of the same request.
@@ -259,17 +255,17 @@ class RuntimeGuardDumpMixin:
                     )
                     _skip("empty_block_ids")
                     continue
+                # Copy-time verification (#23802): saved rows must still be a
+                # prefix of the request's live rows, else the pages belong to
+                # another request. Empty outcome -> refund (arms policy above).
                 if any(
                     saved and (gid >= len(live_rows) or live_rows[gid][: len(saved)] != saved)
                     for gid, saved in enumerate(rows)
                 ):
                     _skip("request_blocks_unverified")
                     continue
-                # Creating the dump directory consumes the arm's auto_max_times
-                # unit even if subsequent D2H / save fails.
                 try:
                     out_dir.mkdir(parents=True, exist_ok=True)
-                    arms[arm_id]["ok"] = True
                 except OSError as exc:
                     logger.warning(
                         "[runtime_guard dump_kv] mkdir failed req_id=%s dir=%s: %s",
@@ -317,6 +313,9 @@ class RuntimeGuardDumpMixin:
                         req_id,
                         rank_tag,
                     )
+                    if produced > 0:
+                        # Partial capture — keep the auto_max_times unit.
+                        arms[arm_id]["ok"] = True
                     _skip("d2h_failed", detail={"error": f"{type(exc).__name__}: {exc}"})
                     continue
                 if produced == 0:
@@ -327,6 +326,7 @@ class RuntimeGuardDumpMixin:
                     )
                     _skip("no_tensors")
                     continue
+                arms[arm_id]["ok"] = True
                 logger.info(
                     "[runtime_guard dump_kv] dumped req_id=%s wave=%s rank=%s tensors=%d "
                     "dir=%s request_finished_at_dump=%s",
@@ -338,9 +338,16 @@ class RuntimeGuardDumpMixin:
                     finished_at,
                 )
             if is_tp0:
+                refunded = 0
                 for meta in arms.values():
                     if meta["debited"] and not meta["ok"]:
                         quota.refund(consume_quota=True)
+                        refunded += 1
+                if refunded:
+                    logger.info(
+                        "[runtime_guard dump_kv] refunded %d dump arm(s) with no KV snapshots",
+                        refunded,
+                    )
         finally:
             # Unpin even when D2H skipped/failed (pins were taken on TP0 queue;
             # non-TP0 ranks that never queued are no-ops — dump_jobs stays 0).

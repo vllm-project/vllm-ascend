@@ -268,17 +268,33 @@ class DumpQuota:
     def max_times(self) -> int:
         return self._max_times
 
+    def reject_reason(self, *, consume_quota: bool = True) -> str | None:
+        """Why ``try_consume`` would fail, or ``None`` if allowed.
+
+        Distinguishes ``quota_exceeded`` from ``cooldown_active`` so arm skips
+        and reports are attributable (avoid a merged ``quota_or_cooldown_blocked``).
+        """
+        if not consume_quota:
+            return None
+        with self._lock:
+            return self._reject_reason_unlocked()
+
+    def _reject_reason_unlocked(self) -> str | None:
+        if self._max_times <= 0:
+            return "quota_exceeded"
+        # Allow exactly ``auto_max_times`` successful consumes (count 0..N-1).
+        if self._total_count >= self._max_times:
+            return "quota_exceeded"
+        if self._last_ts is not None and self._cooldown > 0:
+            if time.time() - self._last_ts < self._cooldown:
+                return "cooldown_active"
+        return None
+
     def can_consume(self, *, consume_quota: bool = True) -> bool:
         if not consume_quota:
             return True
-        if self._max_times <= 0:
-            return False
-        if self._total_count >= self._max_times:
-            return False
-        if self._last_ts is not None and self._cooldown > 0:
-            if time.time() - self._last_ts < self._cooldown:
-                return False
-        return True
+        with self._lock:
+            return self._reject_reason_unlocked() is None
 
     def try_consume(self, *, consume_quota: bool = True) -> bool:
         """Atomic check + consume (B'4).
@@ -286,13 +302,17 @@ class DumpQuota:
         ``can_consume()`` followed by a separate ``consume()`` leaves a window
         where a hot-reloaded quota/cooldown boundary flips between the two —
         snapshots already captured then get dropped without being counted.
+
+        Allows exactly ``auto_max_times`` units (``total_count`` ends at N after
+        N successful consumes; the N+1-st is ``quota_exceeded``).
         """
         with self._lock:
-            if not self.can_consume(consume_quota=consume_quota):
+            if not consume_quota:
+                return True
+            if self._reject_reason_unlocked() is not None:
                 return False
-            if consume_quota:
-                self._total_count += 1
-                self._last_ts = time.time()
+            self._total_count += 1
+            self._last_ts = time.time()
             return True
 
     def refund(self, *, consume_quota: bool = True) -> None:

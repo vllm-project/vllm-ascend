@@ -255,13 +255,16 @@ class DumpKvAction(Action):
                     )
                 )
 
-        if not ctx.quota.try_consume(consume_quota=ctx.incident.consume_quota):
+        consume = bool(ctx.incident.consume_quota)
+        if not ctx.quota.try_consume(consume_quota=consume):
+            reason = ctx.quota.reject_reason(consume_quota=consume) or "quota_exceeded"
             logger.warning(
-                "[runtime_guard dump_kv] quota/cooldown blocked req_id=%s type=%s",
+                "[runtime_guard dump_kv] %s req_id=%s type=%s",
+                reason,
                 ctx.incident.req_id,
                 ctx.incident.incident_type,
             )
-            return DumpKvPrepared(skip=_dump_skip_kwargs(ctx, reason="quota_or_cooldown_blocked"))
+            return DumpKvPrepared(skip=_dump_skip_kwargs(ctx, reason=reason))
 
         # Refund on any exception after a successful consume so soft-fail in
         # ActionExecutor does not leave auto quota / cooldown stuck.

@@ -669,6 +669,44 @@ def test_dump_skips_layer_missing_from_group_map(tmp_path: Path):
     assert torch.equal(snaps[0].payload["tensor"][0], g0[1])
 
 
+def test_group_for_layer_matches_attn_suffix_and_multimodal_prefix():
+    """forward_context ``…self_attn.attn`` must resolve config ``…self_attn``."""
+    from vllm_ascend.observability.runtime_guard.dump import _group_for_layer
+
+    layer_to_group = {
+        "language_model.model.layers.0.self_attn": 0,
+        "mtp.0.self_attn": 1,
+    }
+    assert (
+        _group_for_layer(
+            "language_model.model.layers.0.self_attn.attn",
+            layer_to_group,
+        )
+        == 0
+    )
+    assert _group_for_layer("mtp.0.self_attn.attn", layer_to_group) == 1
+    assert _group_for_layer("vision.blocks.0.attn", layer_to_group) is None
+
+
+def test_derive_ratio_uses_get_num_kernel_states_when_logical_kernel_too_large():
+    """storage=64 with logical kernel=128: physical kernel rows unlock R."""
+    from vllm_ascend.observability.runtime_guard.dump import _blocks_per_kv_block_for_group
+
+    spec = SimpleNamespace(
+        block_size=128,
+        num_states=64,
+        indexes_kv_by_block_stride=False,
+        get_num_kernel_states=lambda kbs: 64 if int(kbs) == 128 else int(kbs),
+    )
+    runner = SimpleNamespace(
+        block_tables=SimpleNamespace(),
+        kernel_block_sizes=[128],
+        kv_cache_config=SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)]),
+        attn_groups=None,
+    )
+    assert _blocks_per_kv_block_for_group(runner, 0) == (1, False)
+
+
 def test_explicit_group0_layer_still_dumps(tmp_path: Path):
     """True group-0 membership (name in map → 0) must still produce a dump."""
     from vllm_ascend.observability.runtime_guard.dump import KvCacheReader
