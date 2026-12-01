@@ -190,7 +190,9 @@ class TestPackPCPC2RowsWarmup(TestCase):
     def test_public_alias_rejected_before_wrapper_launch(self):
         inputs = self._public_inputs(17, 23, 129, (129, 1), (129, 1))
         inputs["packed_output"].untyped_storage.return_value.data_ptr.return_value = 1
-        with patch.object(self.module, "_PACK_PCP_C2_ROWS_KERNEL") as owner:
-            with self.assertRaisesRegex(ValueError, "share storage"):
-                self.module.pack_pcp_c2_rows(**inputs)
+        with (
+            patch.object(self.module, "_PACK_PCP_C2_ROWS_KERNEL") as owner,
+            self.assertRaisesRegex(ValueError, "share storage"),
+        ):
+            self.module.pack_pcp_c2_rows(**inputs)
         owner.assert_not_called()

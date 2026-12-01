@@ -142,10 +142,6 @@ VLLM_PCP_C2_CASES_JSON=/path/to/observed_cases.json python -m pytest -sv tests/e
 ```
 
 The observed-model-case test skips unless a nonempty case file is supplied.
-Target-device accuracy, warmup/capture behavior, actual compilation counts
-and serving performance must be measured for this packing-only revision.
-Results from the combined packing/workspace revision do not establish the
-performance or memory usage of this revision.
 
 ## PCP ring writes
 
