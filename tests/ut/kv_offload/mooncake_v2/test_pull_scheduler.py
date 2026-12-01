@@ -11,10 +11,13 @@ import pytest
 import torch
 import zmq
 from cachetools import TTLCache
+from vllm.config import CacheConfig, KVTransferConfig
 from vllm.sampling_params import SamplingParams
-from vllm.v1.kv_cache_interface import KVCacheGroupSpec, MLAAttentionSpec, SlidingWindowMLASpec
+from vllm.v1.core.kv_cache_planning import _project_kv_cache_groups_to_worker
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec, MLAAttentionSpec, SlidingWindowMLASpec
 from vllm.v1.request import Request, RequestStatus
 
+from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import heartbeat as heartbeat_module
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import pull_scheduler
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import (
@@ -474,6 +477,39 @@ def test_hy4_handoff_requires_all_groups(missing_group: int | None) -> None:
     assert scheduler.can_restore_sliding_window(request) == (missing_group is None)
     expected = (321, True) if missing_group is None else (0, False)
     assert scheduler.get_num_new_matched_tokens(request, 256) == expected
+
+
+def test_hy4_pp_producer_uses_full_cache_layout(monkeypatch) -> None:
+    transfer = KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role="kv_producer")
+    config = SimpleNamespace(
+        cache_config=CacheConfig(),
+        kv_transfer_config=transfer,
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(model_type="hy_v4_flash"),
+            hf_text_config=SimpleNamespace(num_hidden_layers=4),
+        ),
+        parallel_config=SimpleNamespace(pipeline_parallel_size=2),
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+    )
+    spec_args = dict(
+        block_size=64, num_kv_heads=1, head_size=1000, dtype=torch.uint8, cache_dtype_str=PACKED_CACHE_FORMAT
+    )
+    dsa = MLAAttentionSpec(**spec_args)
+    swa = SlidingWindowMLASpec(**spec_args, sliding_window=512)
+    stage_zero_specs = {"attn.0": dsa, "attn.1": swa}
+    full_groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(
+        config, {**stage_zero_specs, "attn.2": dsa, "attn.3": swa}
+    )
+    stage_zero_groups = _project_kv_cache_groups_to_worker(full_groups, stage_zero_specs)
+    AscendKVCacheConfigBuilder().get_kv_cache_groups(config, stage_zero_specs)
+    assert hy4_transfer_layout(stage_zero_groups) != hy4_transfer_layout(full_groups)
+
+    def init_base(scheduler, vllm_config, engine_id, kv_cache_config):
+        scheduler.kv_transfer_config = vllm_config.kv_transfer_config
+
+    monkeypatch.setattr(MooncakeBaseConnectorScheduler, "__init__", init_base)
+    scheduler = MooncakePullConnectorScheduler(config, "producer", KVCacheConfig(32, [], stage_zero_groups))
+    assert scheduler._hy4_cache_layout == hy4_transfer_layout(full_groups)
 
 
 def test_get_num_new_matched_tokens_records_local_prefix() -> None:
