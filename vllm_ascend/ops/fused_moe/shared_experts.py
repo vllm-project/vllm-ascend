@@ -177,7 +177,7 @@ class AscendSharedExperts:
     def _wrap_linear_for_megamoe_fusion(self, linear, slot, *, preserve_checkpoint=True) -> None:
         quant_method = getattr(linear, "quant_method", None)
         original = getattr(quant_method, "process_weights_after_loading", None)
-        if original is None:
+        if quant_method is None or original is None:
             return
 
         @wraps(original)
