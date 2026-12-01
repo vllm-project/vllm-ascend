@@ -559,8 +559,8 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         return (
             not _EXTRA_CTX.in_profile_run
             and not get_ascend_config().enable_force_eplb
-            and self.log2phy is None
             and not self.mix_placement
+            and isinstance(self.router, AscendFusedTopKRouter)
             and backend.supports_mega_gate(self, gate, hidden_states)
         )
 

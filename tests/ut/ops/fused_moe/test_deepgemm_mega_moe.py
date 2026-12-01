@@ -417,21 +417,18 @@ def test_explicit_low_latency_requires_a_supported_token_budget(context):
 
 
 @pytest.mark.parametrize(("experts", "topk"), [(384, 6), (128, 3)])
-def test_mega_gate_writes_routing_directly_before_mega_moe(context, experts, topk):
+def test_mega_gate_writes_routing_directly_before_mega_moe(context, experts, topk, monkeypatch):
+    from vllm_ascend.ops.fused_moe import routed_experts
+
     backend, config, _, dependency = context
     config.enable_deepgemm_mega_gate = True
     item = layer(experts, topk)
     adapter = backend.DeepGemmExperts(item)
-    item.router = SimpleNamespace(
+    item.router = routed_experts.AscendFusedTopKRouter(
+        top_k=topk,
+        global_num_experts=experts,
         scoring_func="sqrtsoftplus",
-        renormalize=True,
-        use_grouped_topk=False,
-        custom_routing_function=None,
-        tid2eid=None,
-        bias_vl=None,
-        eplb_state=None,
         routed_scaling_factor=1.25,
-        capture_fn=None,
     )
     item.ascend_megamoe_fold_scale = 1.5
     gate = SimpleNamespace(
@@ -439,7 +436,17 @@ def test_mega_gate_writes_routing_directly_before_mega_moe(context, experts, top
         e_score_correction_bias=torch.zeros(experts),
     )
     x = torch.ones((2, 256), dtype=torch.bfloat16)
-    assert adapter.supports_mega_gate(item, gate, x)
+    item.mix_placement = False
+    config.enable_force_eplb = False
+    monkeypatch.setattr(routed_experts, "_EXTRA_CTX", SimpleNamespace(in_profile_run=False))
+    monkeypatch.setattr(routed_experts, "get_ascend_config", lambda: config)
+    can_use = routed_experts.AscendRoutedExperts.can_use_mega_gate
+    assert can_use(item, adapter, gate, x)
+    other_router = SimpleNamespace(router=object(), mix_placement=False)
+    assert not can_use(other_router, adapter, gate, x)
+    item.router.eplb_state = object()
+    assert not can_use(item, adapter, gate, x)
+    item.router.eplb_state = None
     item.router.tid2eid = torch.zeros((1, topk), dtype=torch.int32)
     assert not adapter.supports_mega_gate(item, gate, x)
     item.router.tid2eid = None
