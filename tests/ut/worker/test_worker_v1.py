@@ -2153,18 +2153,56 @@ class TestNPUWorker(TestBase):
             worker.model_runner.update_config.assert_called_once_with(overrides)
 
     def test_reload_weights(self):
-        """Test reload_weights delegates to model_runner.reload_weights"""
+        """Test reload_weights delegates to model_runner.reload_weights under vllm_config context."""
+        from vllm.config import get_current_vllm_config
+
         from vllm_ascend.worker.worker import NPUWorker
 
         with patch.object(NPUWorker, "__init__", lambda x, **kwargs: None):
             worker = NPUWorker()
+            worker.vllm_config = MagicMock()
             worker.model_runner = MagicMock()
+            seen_configs = []
+
+            def record_config(*args, **kwargs):
+                seen_configs.append(get_current_vllm_config())
+
+            worker.model_runner.reload_weights.side_effect = record_config
 
             worker.reload_weights(weights_path="/tmp/weights", is_checkpoint_format=True)
 
             worker.model_runner.reload_weights.assert_called_once_with(
                 weights_path="/tmp/weights", is_checkpoint_format=True
             )
+            self.assertEqual(seen_configs, [worker.vllm_config])
+            with self.assertRaises(AssertionError):
+                get_current_vllm_config()
+
+    def test_reload_weights_restores_vllm_config_on_error(self):
+        """Test reload_weights restores vllm_config context when model_runner raises."""
+        from vllm.config import get_current_vllm_config, set_current_vllm_config
+
+        from vllm_ascend.worker.worker import NPUWorker
+
+        with patch.object(NPUWorker, "__init__", lambda x, **kwargs: None):
+            worker = NPUWorker()
+            worker.vllm_config = MagicMock()
+            worker.model_runner = MagicMock()
+            worker._refresh_recurrent_gate_biases = MagicMock()
+            outer_config = MagicMock()
+
+            def fail_inside_reload(*args, **kwargs):
+                self.assertIs(get_current_vllm_config(), worker.vllm_config)
+                raise RuntimeError("reload failed")
+
+            worker.model_runner.reload_weights.side_effect = fail_inside_reload
+
+            with set_current_vllm_config(outer_config):
+                with self.assertRaisesRegex(RuntimeError, "reload failed"):
+                    worker.reload_weights(weights_path="/tmp/weights")
+                self.assertIs(get_current_vllm_config(), outer_config)
+
+            worker._refresh_recurrent_gate_biases.assert_not_called()
 
 
 class TestNPUWorkerWeightUpdate(TestBase):
