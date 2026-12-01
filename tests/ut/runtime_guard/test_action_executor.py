@@ -28,14 +28,14 @@ from vllm_ascend.observability.runtime_guard.io import has_nonempty_sampled_row
 from vllm_ascend.observability.runtime_guard.state import MANUAL_TRIGGER_TYPE, Incident
 
 
-def test_order_incident_actions_report_before_dump():
-    assert order_incident_actions(["dump_kv", "report"]) == ["report", "dump_kv"]
+def test_order_incident_actions_dump_before_report():
+    assert order_incident_actions(["dump_kv", "report"]) == ["dump_kv", "report"]
     assert order_incident_actions(["report"]) == ["report"]
     assert order_incident_actions(["dump_kv"]) == ["dump_kv"]
-    # Dedupe; report before dump_kv.
+    # Dedupe; dump_kv before report so dump_count is post-arm.
     assert order_incident_actions(["dump_kv", "report", "report"]) == [
-        "report",
         "dump_kv",
+        "report",
     ]
 
 

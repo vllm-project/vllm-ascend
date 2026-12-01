@@ -39,7 +39,7 @@ Edit the live `runtime_config.json` (JSONC comments/trailing commas OK) and set:
 
 - `detector.<name>.enabled`: `true`
 - `detector.<name>.on_trigger`: `["report", "dump_kv"]`
-- `dump.auto_max_times`: e.g. `3` (required for auto dump quota)
+- `dump.auto_max_times`: e.g. `3` (required for auto dump quota; **per DP process**, allows exactly 3 kept dumps)
 - To include the request’s prompt and generated token IDs in `request_info.json`, set `report.save_sensitive_info` to `true`. Each rank’s layer files carry the same `req_id` and record the wave when KV was copied.
 - With `dump_kv.scope=all_requests`, each request’s JSON contains its own token counts and optional token IDs. For a peer request, `detail.trigger_req_id` identifies the request that raised the alert. A `token_repeat` report’s output ends at the sample that triggered it, even if later samples arrived while detection was queued.
 
@@ -87,7 +87,9 @@ runtime/
     kv_cache/<incident_type>/<req_id>/wave_*/request_info.json
 ```
 
-Report JSON top-level includes `dump_attempted` (whether `dump_kv` was in `on_trigger`, not whether D2H finished), `dump_arm_wave`, `dump_dir`, and optionally `request_finished_at_dump` (finish-wave arm — KV may be freed/reused). Same `(type, req_id)` is capped by `report.max_per_req` (default 1); reaching the cap stops detection for that request. Wave backoff (64, then doubles) spaces further writes when the cap is higher. Default `on_trigger` includes `report`.
+Report JSON top-level includes `dump_attempted` (whether `dump_kv` was in `on_trigger`, not whether D2H finished), `dump_count` / `dump_quota_after_arm` (process-local units **after** `dump_kv` prepare), `dump_max_times`, optional `dump_skip_reason` (`quota_exceeded` / `cooldown_active` / other pre-arm skips — these do **not** create dump directories), `dump_arm_wave`, `dump_dir`, and optionally `request_finished_at_dump` (finish-wave arm — KV may be freed/reused). Same `(type, req_id)` is capped by `report.max_per_req` (default 1); reaching the cap stops detection for that request. Wave backoff (64, then doubles) spaces further writes when the cap is higher. Default `on_trigger` includes `report`.
+
+**Counting dumps on disk:** prefer directories that contain `request_info.json` or `*.pt`. Pre-arm rejects no longer mkdir under `{dump_root}/{type}/{req_id}/`. TP shard dirs (`dp*_tp*`) are coverage shards for one arm, not extra quota units. Process restart resets in-memory quota; a shared `/data` tree can accumulate across restarts.
 
 ## Detectors
 
