@@ -5,7 +5,7 @@
 
 """EPD benchmark report harness.
 
-The module only imports the standard library at import time, so
+Install the lightweight regex dependency to use the parser on its own.
 ```python tools/epd_bench.py --help``` works on a CPU-only machine without
 vllm installed. Actual benchmarking is delegated to the repository-standard
 ```vllm bench serve``` command; this tool parses its text output, optionally
@@ -34,16 +34,21 @@ and regresses, 2 takes precedence over 1.
 
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+
+if __name__ == "__main__" and sys.path and Path(sys.path[0]).resolve() == Path(__file__).resolve().parent:
+    # Direct script execution puts tools/bisect ahead of the standard library.
+    sys.path.pop(0)
+
 import argparse
 import http.client
 import json
 import math
 import os
 import subprocess
-import sys
 import urllib.parse
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any
 
 import regex as re
@@ -103,7 +108,7 @@ VLLM_RESULT_ALIASES = {
 
 
 def _field_pattern(label: str) -> re.Pattern[str]:
-    return re.compile(rf"^{re.escape(label)}:\s*([-+]?[\d,]+(?:\.\d+)?)", re.MULTILINE)
+    return re.compile(rf"^{re.escape(label)}:\s*([-+]?[\d,]+(?:\.\d+)?)", re.MULTILINE | re.IGNORECASE)
 
 
 _TEXT_FIELD_PATTERNS: dict[str, re.Pattern[str]] = {
@@ -309,7 +314,7 @@ def compare_with_tolerance(
             "delta_ratio": None,
             "status": "missing",
         }
-        if current_value is not None and baseline_value not in (None, 0.0):
+        if current_value is not None and baseline_value is not None and baseline_value != 0.0:
             delta = (current_value - baseline_value) / baseline_value
             entry["delta_ratio"] = delta
             if name in HIGHER_IS_BETTER:
@@ -372,7 +377,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"- Generated at: {report.get('generated_at') or UNMEASURED}",
     ]
     command = report.get("command")
-    outcome = report.get("benchmark_outcome")
+    outcome = str(report.get("benchmark_outcome") or "")
     if command:
         suffix = {
             BENCHMARK_OUTCOME_DRY_RUN: " (not executed: dry run)",
@@ -519,12 +524,10 @@ def _build_bench_command(args: argparse.Namespace) -> list[str]:
         command += ["--base-url", args.base_url]
     else:
         command += ["--host", args.host, "--port", str(args.port)]
-    if args.dataset:
-        command += ["--dataset-name", args.dataset]
-    else:
+    dataset = args.dataset or "random"
+    command += ["--dataset-name", dataset]
+    if dataset in ("random", "random-mm"):
         command += [
-            "--dataset-name",
-            "random",
             "--input-len",
             str(args.input_len),
             "--output-len",
@@ -695,7 +698,13 @@ def main(argv: list[str] | None = None) -> int:
             benchmark_outcome = BENCHMARK_OUTCOME_TIMEOUT
             text = ""
             notes.append(f"benchmark command timed out after {args.bench_timeout_seconds:g}s and was killed")
-            tail = _tail("\n".join(part for part in (exc.stdout, exc.stderr) if isinstance(part, str)))
+            tail = _tail(
+                "\n".join(
+                    part.decode(errors="replace") if isinstance(part, bytes) else str(part)
+                    for part in (exc.stdout, exc.stderr)
+                    if part
+                )
+            )
             if tail:
                 notes.append(f"benchmark output before the timeout: {tail}")
             exit_code = ERROR_EXIT_CODE
@@ -716,6 +725,14 @@ def main(argv: list[str] | None = None) -> int:
 
     parsed_outcomes = (BENCHMARK_OUTCOME_COMPLETED, BENCHMARK_OUTCOME_PARSED_OUTPUT)
     benchmark = parse_bench_output(text) if benchmark_outcome in parsed_outcomes else parse_bench_output("")
+    if benchmark["successful_requests"] == 0 or (benchmark["failed_requests"] or 0) > 0:
+        notes.append(
+            f"benchmark reported {benchmark['successful_requests']} successful and "
+            f"{benchmark['failed_requests']} failed requests; performance metrics omitted"
+        )
+        benchmark_outcome = BENCHMARK_OUTCOME_FAILED
+        exit_code = ERROR_EXIT_CODE
+        benchmark = parse_bench_output("")
     stages: dict[str, Any] = {}
     stage_percentile_source: str | None = None
     stages_collected = True

@@ -103,7 +103,6 @@ import io
 import ipaddress
 import math
 import os
-import sys
 import uuid
 from contextlib import asynccontextmanager
 
@@ -151,7 +150,7 @@ class ProxyState:
         self.prefillers: list[ServerState] = [ServerState(h, p) for h, p in prefiller_instances]
         self.decoders: list[ServerState] = [ServerState(h, p) for h, p in decoder_instances]
         self.encoders: list[ServerState] = [ServerState(h, p) for h, p in (encoder_instances or [])]
-        self.pds: list[ServerState] = [ServerState(h, p) for h, p in pd_instances]
+        self.pds: list[ServerState] = [ServerState(h, p) for h, p in (pd_instances or [])]
 
         self.req_to_prefiller = {}
         self.req_id_lock = asyncio.Lock()
@@ -224,6 +223,7 @@ class ProxyState:
 
     def release_pd(self, idx, token_count):
         self.pds[idx].active_tokens -= token_count
+        self.pds[idx].active_kv_cache -= token_count
         self._update_pd_priority(idx)
 
     def select_prefiller(self, token_count):
@@ -321,19 +321,19 @@ async def lifespan(app: FastAPI):
         global_args.encoder_instances,
         global_args.pd_instances,
     )
-    print(
-        f"Initialized {len(proxy_state.encoders)} encode clients, {len(proxy_state.prefillers)} prefill clients \
-            and \{len(proxy_state.decoders)} decode clients, {len(proxy_state.pds)} pd clients."
+    logger.info(
+        "Initialized %d encoders, %d prefillers, %d decoders and %d PD clients",
+        len(proxy_state.encoders),
+        len(proxy_state.prefillers),
+        len(proxy_state.decoders),
+        len(proxy_state.pds),
     )
-    yield
-    for e in proxy_state.encoders:
-        await e.client.aclose()
-    for p in proxy_state.prefillers:
-        await p.client.aclose()
-    for d in proxy_state.decoders:
-        await d.client.aclose()
-    for pd in proxy_state.pds:
-        await pd.client.aclose()
+    try:
+        yield
+    finally:
+        for servers in (proxy_state.encoders, proxy_state.prefillers, proxy_state.decoders, proxy_state.pds):
+            for server in servers:
+                await server.client.aclose()
 
 
 async def listen_for_disconnect(request: Request) -> None:
@@ -347,14 +347,21 @@ def with_cancellation(handler_func):
     @functools.wraps(handler_func)
     async def wrapper(*args, **kwargs):
         request = kwargs["request"]
+        # Cache the complete body before the disconnect listener reads ASGI events.
+        await request.body()
         handler_task = asyncio.create_task(handler_func(*args, **kwargs))
         cancellation_task = asyncio.create_task(listen_for_disconnect(request))
-        done, pending = await asyncio.wait([handler_task, cancellation_task], return_when=asyncio.FIRST_COMPLETED)
-        for task in pending:
-            task.cancel()
-        if handler_task in done:
-            return handler_task.result()
-        return None
+        tasks = (handler_task, cancellation_task)
+        try:
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            if handler_task in done:
+                return handler_task.result()
+            return None
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     return wrapper
 
@@ -375,6 +382,8 @@ async def send_request_to_encode_service(
     encoder_req["stream"] = False
     encoder_req["max_tokens"] = 1
     encoder_req["min_tokens"] = 1
+    if "max_completion_tokens" in encoder_req:
+        encoder_req["max_completion_tokens"] = 1
     if "stream_options" in encoder_req:
         del encoder_req["stream_options"]
     headers = {"Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}", "X-Request-Id": request_id}
@@ -403,32 +412,23 @@ async def stream_service_response_with_retry(
 ):
     headers = {"Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}", "X-Request-Id": request_id}
     for attempt in range(1, max_retries + 1):
+        sent = False
         try:
             async with client.stream("POST", endpoint, json=req_data, headers=headers) as response:
                 response.raise_for_status()
-                first_chunk_sent = False
                 async for chunk in response.aiter_bytes():
-                    first_chunk_sent = True
+                    sent = True
                     yield chunk
                 return
-        except (httpx.RequestError, httpx.HTTPStatusError) as e:
-            if attempt < max_retries:
-                logger.warning("Attempt %s failed for streaming %s: %s", attempt, endpoint, e)
-                await asyncio.sleep(base_delay * (2 ** (attempt - 1)))
-            else:
-                logger.error("All %s attempts failed for streaming %s.", max_retries, endpoint)
-                raise e
-        except Exception as e:
-            if "first_chunk_sent" in locals() and first_chunk_sent:
-                logger.error("Streaming to client interrupted after response started: %s", e)
-                return
-            else:
-                if attempt < max_retries:
-                    logger.warning("Attempt %s failed for streaming %s: %s", attempt, endpoint, e)
-                    await asyncio.sleep(base_delay * (2 ** (attempt - 1)))
-                else:
-                    logger.error("All %s attempts failed for streaming %s.", max_retries, endpoint)
-                    raise e
+        except (httpx.RequestError, httpx.HTTPStatusError) as exc:
+            if (
+                sent
+                or attempt == max_retries
+                or (isinstance(exc, httpx.HTTPStatusError) and exc.response.is_client_error)
+            ):
+                raise
+            logger.warning("Attempt %s failed for streaming %s: %s", attempt, endpoint, exc)
+            await asyncio.sleep(base_delay * (2 ** (attempt - 1)))
 
 
 def fast_get_hw(b64_str):
@@ -513,9 +513,9 @@ def get_hw_from_local(path: str):
 
 
 def calculate_messages_size(ori_req_data, ori_req_body):
-    messages = ori_req_data.get("messages")
+    messages = ori_req_data.get("messages") or []
     stats = {
-        "text_char_count": 0,
+        "text_char_count": len(ori_req_data.get("prompt") or ""),
         "mul_token": 0,
     }
     for msg in messages:
@@ -577,25 +577,18 @@ async def non_stream_retry_wrap(forward_func, max_retries: int = 3, delay: float
 
 
 async def _handle_completions(api: str, request: Request):
-    try:
-        req_data = await request.json()
-        req_body = await request.body()
-        request_id = await proxy_state.next_req_id()
-        request_id_api = get_api_request_id(api, request_id)
-        mul_flag = False
+    req_data = await request.json()
+    req_body = await request.body()
+    request_id = await proxy_state.next_req_id()
+    stats = calculate_messages_size(req_data, req_body)
+    encoder_score = stats["mul_token"]
+    token_score = encoder_score + stats["text_char_count"]
 
-        stats_info = calculate_messages_size(req_data, req_body)
-        text_length = stats_info["text_char_count"]
-        encoder_score = stats_info["mul_token"]
-        if stats_info["mul_token"] != 0:
-            mul_flag = True
-
-        if mul_flag and proxy_state.encoders:
-            encoder_idx = proxy_state.select_encoder(encoder_score)
-            encoder = proxy_state.encoders[encoder_idx]
-            logger.debug("Sending to encoder: %s", encoder.url)
-            _ = await send_request_to_encode_service(
-                encoder.client,
+    if encoder_score and proxy_state.encoders:
+        encoder_idx = proxy_state.select_encoder(encoder_score)
+        try:
+            await send_request_to_encode_service(
+                proxy_state.encoders[encoder_idx].client,
                 encoder_idx,
                 api,
                 req_data,
@@ -603,85 +596,43 @@ async def _handle_completions(api: str, request: Request):
                 max_retries=global_args.max_retries,
                 base_delay=global_args.retry_delay,
             )
+        finally:
             proxy_state.release_encoder(encoder_idx, encoder_score)
 
-        token_score = encoder_score + text_length
-
+    async def generate_stream():
         if proxy_state.pds:
-            pd_idx = proxy_state.select_pd(token_score)
-            pd = proxy_state.pds[pd_idx]
-
-            async def generate_stream():
-                try:
-                    async for chunk in stream_service_response_with_retry(
-                        pd.client,
-                        api,
-                        req_data,
-                        request_id=request_id,
-                        max_retries=global_args.max_retries,
-                        base_delay=global_args.retry_delay,
-                    ):
-                        yield chunk
-                except Exception as e:
-                    logger.error("Error during streaming from pd %s: %s", pd.url, e)
-                    proxy_state.abort_pd_request(pd_idx, request_id)
-                finally:
-                    proxy_state.release_pd(pd_idx, token_score)
-
-            return StreamingResponse(generate_stream(), media_type="application/json")
+            idx = proxy_state.select_pd(token_score)
+            client = proxy_state.pds[idx].client
+            payload = req_data
         else:
-            proxy_state.req_data_dict[request_id_api] = (req_data, token_score, api)
-            req_data["kv_transfer_params"] = {
-                "do_remote_decode": False,
-                "do_remote_prefill": True,
-                "metaserver": f"http://{global_args.host}:{global_args.port}/v1/metaserver",
-            }
-
-            # Select decoder
             decoder_score = proxy_state.calculate_decode_scores(token_score)
-            logger.debug("Decoder score: %f", decoder_score)
-            # Use the prefiller's kv_transfer_params to select decoder
-            decoder_idx = proxy_state.select_decoder(decoder_score)
-            print("d", decoder_idx, decoder_score)
-            decoder = proxy_state.decoders[decoder_idx]
-            # logger.debug("Using %s %s", prefiller.url, decoder.url)
-            # Stream response from decoder
-            released_kv = False
+            idx = proxy_state.select_decoder(decoder_score)
+            client = proxy_state.decoders[idx].client
+            request_id_api = get_api_request_id(api, request_id)
+            proxy_state.req_data_dict[request_id_api] = (req_data, token_score, api)
+            payload = {
+                **req_data,
+                "kv_transfer_params": {
+                    "do_remote_decode": False,
+                    "do_remote_prefill": True,
+                    "metaserver": f"http://{global_args.host}:{global_args.port}/v1/metaserver",
+                },
+            }
+        try:
+            async for chunk in stream_service_response_with_retry(
+                client, api, payload, request_id, global_args.max_retries, global_args.retry_delay
+            ):
+                yield chunk
+        finally:
+            if proxy_state.pds:
+                proxy_state.release_pd(idx, token_score)
+            else:
+                proxy_state.req_data_dict.pop(request_id_api, None)
+                proxy_state.release_decoder(idx, decoder_score)
 
-            async def generate_stream():
-                nonlocal released_kv
-                try:
-                    async for chunk in stream_service_response_with_retry(
-                        decoder.client,
-                        api,
-                        req_data,
-                        request_id=request_id,
-                        max_retries=global_args.max_retries,
-                        base_delay=global_args.retry_delay,
-                    ):
-                        yield chunk
-                except Exception as e:
-                    logger.error(
-                        "Error during streaming from decoder %s: %s the aborted request %s "
-                        "will be routing to the target prefiller when new request is ready to dispatch to it",
-                        decoder.url,
-                        e,
-                        request_id,
-                    )
-
-                # After streaming done, release tokens
-                proxy_state.release_decoder(decoder_idx, decoder_score)
-
-            return StreamingResponse(generate_stream(), media_type="application/json")
-
-    except Exception as e:
-        import traceback
-
-        exc_info = sys.exc_info()
-        print(f"Error occurred in disagg prefill proxy server - {api} endpoint")
-        print(e)
-        print("".join(traceback.format_exception(*exc_info)))
-        raise
+    return StreamingResponse(
+        generate_stream(), media_type="text/event-stream" if req_data.get("stream") else "application/json"
+    )
 
 
 @app.post("/v1/completions")
@@ -746,36 +697,25 @@ async def send_request_to_service(
 
 @app.post("/v1/metaserver")
 async def metaserver(request: Request):
+    params = await request.json()
+    api_request_id = params.get("request_id")
+    pending = proxy_state.req_data_dict.get(api_request_id)
+    if pending is None:
+        raise HTTPException(status_code=404, detail="No active decode request for this callback")
+
+    req_data, token_score, api = pending
+    prefiller_idx = proxy_state.select_prefiller(token_score)
     try:
-        kv_transfer_params = await request.json()
-
-        request_id = kv_transfer_params["request_id"]
-        assert request_id in proxy_state.req_data_dict
-
-        req_data, token_score, api = proxy_state.req_data_dict[request_id]
-        request_id = get_origin_request_id(api, request_id)
-        req_data["kv_transfer_params"] = kv_transfer_params
-        logger.debug("Prefiller score: %s", token_score)
-
-        # Select prefiller
-        prefiller_idx = proxy_state.select_prefiller(token_score)
-        prefiller = proxy_state.prefillers[prefiller_idx]
-        logger.debug("Using prefill prefiller.url=%r req_data=%r", prefiller.url, req_data)
-        # Send request to prefiller
-        _ = await send_request_to_service(
-            prefiller.client,
+        await send_request_to_service(
+            proxy_state.prefillers[prefiller_idx].client,
             prefiller_idx,
             api,
-            req_data,
-            request_id,
+            {**req_data, "kv_transfer_params": params},
+            get_origin_request_id(api, api_request_id),
             max_retries=global_args.max_retries,
             base_delay=global_args.retry_delay,
         )
-        proxy_state.release_prefiller(prefiller_idx, token_score)
-        proxy_state.release_prefiller_kv(prefiller_idx, token_score)
-
-    except Exception as e:
-        logger.error("Post metaserver failed with: %s", e)
+    finally:
         proxy_state.release_prefiller(prefiller_idx, token_score)
         proxy_state.release_prefiller_kv(prefiller_idx, token_score)
 

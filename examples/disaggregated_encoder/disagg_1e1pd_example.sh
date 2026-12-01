@@ -1,209 +1,108 @@
-#!/bin/bash
+#!/usr/bin/env bash
 set -euo pipefail
 
-declare -a PIDS=()
-
-###############################################################################
-# Configuration -- override via env before running
-###############################################################################
 MODEL="${MODEL:-Qwen/Qwen2.5-VL-7B-Instruct}"
 LOG_PATH="${LOG_PATH:-./logs}"
-mkdir -p $LOG_PATH
-
 ENCODE_PORT="${ENCODE_PORT:-19534}"
 PREFILL_DECODE_PORT="${PREFILL_DECODE_PORT:-19535}"
 PROXY_PORT="${PROXY_PORT:-10001}"
-
 CARD_E="${CARD_E:-0}"
 CARD_PD="${CARD_PD:-1}"
+TIMEOUT_SECONDS="${TIMEOUT_SECONDS:-1200}"
+NUM_PROMPTS="${NUM_PROMPTS:-100}"
 
-EC_SHARED_STORAGE_PATH="${EC_SHARED_STORAGE_PATH:-/tmp/ec_cache}"
-TIMEOUT_SECONDS="${TIMEOUT_SECONDS:-12000}"   # wait_for_server timeout
+if [[ ! -f "${MM_IMAGE_PATH:-}" || ! -r "${MM_IMAGE_PATH:-}" ]]; then
+    echo "Set MM_IMAGE_PATH to a readable local image." >&2
+    exit 2
+fi
 
-NUM_PROMPTS="${NUM_PROMPTS:-100}"    # number of prompts to send in benchmark
-MM_IMAGE_PATH="${MM_IMAGE_PATH:-}"  # local image for the smoke request; see tools/send_mm_request.py (dataset vllm-ascend/mm_request)
+script_dir=$(cd -- "$(dirname -- "$0")" && pwd)
+mkdir -p -- "$LOG_PATH"
+run_dir=$(mktemp -d)
+cache_dir=${EC_SHARED_STORAGE_PATH:-$run_dir/ec}
+pids=()
 
-# EPD runs on Model Runner V2, the only model runner: Model Runner V1 has been
-# removed, so do not set VLLM_USE_V2_MODEL_RUNNER=0 (it fails at startup).
-# The VL encoder graph is supported on Model Runner V2; there is no V1 fallback.
-
-###############################################################################
-# Helpers
-###############################################################################
-START_TIME=$(date +"%Y%m%d_%H%M%S")
-ENC_LOG=$LOG_PATH/encoder_${START_TIME}.log
-PD_LOG=$LOG_PATH/pd_${START_TIME}.log
-PROXY_LOG=$LOG_PATH/proxy_${START_TIME}.log
+cleanup() {
+    local pid
+    trap - EXIT
+    for pid in "${pids[@]}"; do kill -TERM "$pid" 2>/dev/null || true; done
+    local deadline=$((SECONDS + 15))
+    for pid in "${pids[@]}"; do
+        while kill -0 -- "-$pid" 2>/dev/null && (( SECONDS < deadline )); do sleep 0.2; done
+        kill -KILL -- "-$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+    done
+    rm -rf -- "$run_dir"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 138' USR1
+mkdir -p -- "$cache_dir"
 
 wait_for_server() {
-    local port=$1
-    timeout "$TIMEOUT_SECONDS" bash -c "
-        until curl -sf localhost:$port/health > /dev/null; do
-            sleep 1
-        done" && return 0 || return 1
-}
-
-# Cleanup function
-cleanup() {
-    echo "Stopping everything…"
-    trap - INT TERM USR1   # prevent re-entrancy
-
-    # Kill all tracked PIDs
-    for pid in "${PIDS[@]}"; do
-        if kill -0 "$pid" 2>/dev/null; then
-            echo "Killing process $pid"
-            kill "$pid" 2>/dev/null
-        fi
+    local port=$1 pid=$2 deadline=$((SECONDS + TIMEOUT_SECONDS))
+    while kill -0 "$pid" 2>/dev/null && (( SECONDS < deadline )); do
+        if curl -fsS --max-time 2 "http://127.0.0.1:$port/health" >/dev/null 2>&1; then return 0; fi
+        sleep 1
     done
-
-    # Wait a moment for graceful shutdown
-    sleep 2
-
-    # Force kill any remaining processes
-    for pid in "${PIDS[@]}"; do
-        if kill -0 "$pid" 2>/dev/null; then
-            echo "Force killing process $pid"
-            kill -9 "$pid" 2>/dev/null
-        fi
-    done
-
-    # Kill the entire process group as backup
-    kill -- -$$ 2>/dev/null
-
-    echo "All processes stopped."
-    exit 0
+    echo "Service on port $port failed readiness. See $LOG_PATH." >&2
+    return 1
 }
 
-trap cleanup INT
-trap cleanup USR1
-trap cleanup TERM
-
-# clear previous cache
-echo "remove previous ec cache folder"
-rm -rf $EC_SHARED_STORAGE_PATH
-
-echo "make ec cache folder"
-mkdir -p $EC_SHARED_STORAGE_PATH
-
-###############################################################################
-# Encoder worker
-###############################################################################
-ASCEND_RT_VISIBLE_DEVICES="$CARD_E" vllm serve "$MODEL" \
-    --gpu-memory-utilization 0.01 \
-    --port "$ENCODE_PORT" \
-    --enforce-eager \
-    --enable-request-id-headers \
-    --no-enable-prefix-caching \
-    --max-num-batched-tokens 114688 \
-    --max-num-seqs 128 \
-    --ec-transfer-config '{
-        "ec_connector": "ECExampleConnector",
-        "ec_role": "ec_producer",
-        "ec_connector_extra_config": {
-            "shared_storage_path": "'"$EC_SHARED_STORAGE_PATH"'"
-        }
-    }' \
-    >"${ENC_LOG}" 2>&1 &
-
-PIDS+=($!)
-
-###############################################################################
-# Prefill+Decode worker
-###############################################################################
-ASCEND_RT_VISIBLE_DEVICES="$CARD_PD" vllm serve "$MODEL" \
-    --gpu-memory-utilization 0.9 \
-    --port "$PREFILL_DECODE_PORT" \
-    --enforce-eager \
-    --enable-request-id-headers \
-    --max-num-seqs 128 \
-    --ec-transfer-config '{
-        "ec_connector": "ECExampleConnector",
-        "ec_role": "ec_consumer",
-        "ec_connector_extra_config": {
-            "shared_storage_path": "'"$EC_SHARED_STORAGE_PATH"'"
-        }
-    }' \
-    >"${PD_LOG}" 2>&1 &
-
-PIDS+=($!)
-
-# Wait for workers
-wait_for_server $ENCODE_PORT
-wait_for_server $PREFILL_DECODE_PORT
-
-###############################################################################
-# Proxy
-###############################################################################
-python ./disagg_epd_proxy.py \
-    --host "0.0.0.0" \
-    --port "$PROXY_PORT" \
-    --encode-servers-urls "http://localhost:$ENCODE_PORT" \
-    --prefill-servers-urls "disable" \
-    --decode-servers-urls "http://localhost:$PREFILL_DECODE_PORT" \
-    >"${PROXY_LOG}" 2>&1 &
-
-PIDS+=($!)
-
-wait_for_server $PROXY_PORT
-echo "All services are up!"
-
-###############################################################################
-# Single request with local image
-###############################################################################
-echo "Running single request with local image (non-stream)..."
-
-if [[ -z "$MM_IMAGE_PATH" ]]; then
-    echo "MM_IMAGE_PATH is required: path to a local image (see tools/send_mm_request.py)" >&2
-    exit 1
-fi
-base64_image=$(base64 -w 0 "$MM_IMAGE_PATH")
-
-cat > /tmp/request.json << EOF
-{
-    "model": "${MODEL}",
-    "messages": [
-        {
-            "role": "system",
-            "content": "You are a helpful assistant."
-        },
-        {
-            "role": "user",
-            "content": [
-                {
-                    "type": "image_url",
-                    "image_url": {
-                        "url": "data:image/jpg;base64,${base64_image}"
-                    }
-                },
-                {
-                    "type": "text",
-                    "text": "What is in this image?"
-                }
-            ]
-        }
-    ]
+ec_config() {
+    python -c 'import json, sys; print(json.dumps({"ec_connector":"ECExampleConnector", "ec_role":sys.argv[1],
+        "ec_connector_extra_config":{"shared_storage_path":sys.argv[2]}}))' "$1" "$cache_dir"
 }
-EOF
 
-curl http://127.0.0.1:${PROXY_PORT}/v1/chat/completions \
-    -H "Content-Type: application/json" \
-    -d @/tmp/request.json
+# A prior service on one of these ports could otherwise satisfy readiness.
+python - "$ENCODE_PORT" "$PREFILL_DECODE_PORT" "$PROXY_PORT" <<'PY'
+import socket
+import sys
+from contextlib import ExitStack
 
-rm -f /tmp/request.json
+with ExitStack() as stack:
+    for port in sys.argv[1:]:
+        sock = stack.enter_context(socket.socket())
+        sock.bind(("127.0.0.1", int(port)))
+PY
 
-###############################################################################
-# Benchmark
-###############################################################################
-echo "Running benchmark (stream)..."
-vllm bench serve \
-  --model               $MODEL \
-  --backend             openai-chat \
-  --endpoint            /v1/chat/completions \
-  --dataset-name        random-mm \
-  --seed                0 \
-  --num-prompts         $NUM_PROMPTS \
-  --port                $PROXY_PORT
+stamp=$(date +%Y%m%d_%H%M%S)
+common=(--host 127.0.0.1 --enforce-eager --enable-request-id-headers --max-model-len 8192
+        --max-num-batched-tokens 8192 --max-num-seqs 4 --limit-mm-per-prompt '{"image":2,"video":0}')
+ASCEND_RT_VISIBLE_DEVICES="$CARD_E" setsid vllm serve "$MODEL" "${common[@]}" \
+    --port "$ENCODE_PORT" --mm-encoder-only --gpu-memory-utilization 0.35 --no-enable-prefix-caching \
+    --ec-transfer-config "$(ec_config ec_producer)" >"$LOG_PATH/encoder_$stamp.log" 2>&1 &
+pids+=($!)
+ASCEND_RT_VISIBLE_DEVICES="$CARD_PD" setsid vllm serve "$MODEL" "${common[@]}" \
+    --port "$PREFILL_DECODE_PORT" --gpu-memory-utilization 0.75 \
+    --ec-transfer-config "$(ec_config ec_consumer)" >"$LOG_PATH/pd_$stamp.log" 2>&1 &
+pids+=($!)
+wait_for_server "$ENCODE_PORT" "${pids[0]}"
+wait_for_server "$PREFILL_DECODE_PORT" "${pids[1]}"
 
-# cleanup
-echo "cleanup..."
-cleanup
+setsid python "$script_dir/disagg_epd_proxy.py" --host 127.0.0.1 --port "$PROXY_PORT" \
+    --encode-servers-urls "http://127.0.0.1:$ENCODE_PORT" --prefill-servers-urls disable \
+    --decode-servers-urls "http://127.0.0.1:$PREFILL_DECODE_PORT" >"$LOG_PATH/proxy_$stamp.log" 2>&1 &
+pids+=($!)
+wait_for_server "$PROXY_PORT" "${pids[2]}"
+
+python - "$MODEL" "$MM_IMAGE_PATH" >"$run_dir/request.json" <<'PY'
+import base64
+import json
+import mimetypes
+import sys
+from pathlib import Path
+
+model, path = sys.argv[1:]
+mime = mimetypes.guess_type(path)[0] or "application/octet-stream"
+url = f"data:{mime};base64," + base64.b64encode(Path(path).read_bytes()).decode()
+content = [{"type": "image_url", "image_url": {"url": url}}, {"type": "text", "text": "What is in this image?"}]
+json.dump({"model": model, "messages": [{"role": "user", "content": content}], "max_tokens": 32}, sys.stdout)
+PY
+curl -fsS --max-time "$TIMEOUT_SECONDS" "http://127.0.0.1:$PROXY_PORT/v1/chat/completions" \
+    -H "Content-Type: application/json" --data-binary "@$run_dir/request.json"
+
+vllm bench serve --model "$MODEL" --backend openai-chat --endpoint /v1/chat/completions \
+    --dataset-name random-mm --random-mm-base-items-per-request 1 --random-mm-limit-mm-per-prompt '{"image":1,"video":0}' \
+    --seed 0 --num-prompts "$NUM_PROMPTS" --port "$PROXY_PORT"

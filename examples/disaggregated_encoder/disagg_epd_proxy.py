@@ -21,14 +21,15 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import copy
 import json
 import logging
+import math
 import os
 import random
 import time
 import uuid
 from collections.abc import AsyncIterator
+from contextlib import aclosing
 from enum import Enum
 
 import aiohttp
@@ -46,6 +47,7 @@ logger = logging.getLogger("proxy")
 # Default overall client timeout kept for backwards compatibility; per-stage
 # timeouts override it only when the corresponding CLI value is greater than 0.
 _LEGACY_TOTAL_TIMEOUT_SECONDS = 100_000.0
+_HEALTH_TIMEOUT_SECONDS = 3.0
 
 app = FastAPI()
 encode_session: aiohttp.ClientSession | None = None
@@ -57,7 +59,7 @@ decode_session: aiohttp.ClientSession | None = None
 ###############################################################################
 
 
-MM_TYPES = {"image_url", "audio_url", "input_audio"}
+MM_TYPES = {"image_url", "audio_url", "input_audio", "video_url"}
 
 
 class EncoderDispatchMode(str, Enum):
@@ -236,7 +238,7 @@ def _clear_encode_failure(url: str) -> None:
 def _encoder_urls_by_health() -> list[str]:
     """Return encoder URLs ordered healthy-first, falling back to all URLs."""
     e_urls = list(getattr(app.state, "e_urls", []))
-    cooldown = getattr(app.state, "encoder_failure_cooldown_seconds", 30.0)
+    cooldown = getattr(app.state, "encoder_failure_cooldown_seconds", 0.0)
     failures = getattr(app.state, "encode_failures", {}) or {}
     if not failures or cooldown <= 0:
         return e_urls
@@ -387,7 +389,7 @@ async def _encode_fanout(
         headers = {"x-request-id": child_req_id}
 
         encoder_req = {
-            # You *may* need to keep additional fields
+            **{k: orig_request[k] for k in ("mm_processor_kwargs", "media_io_kwargs") if k in orig_request},
             "model": orig_request.get("model"),
             "messages": [
                 {"role": "user", "content": [item]},
@@ -452,6 +454,17 @@ async def _encode_fanout(
     logger.info("[%s] All %d encoder requests completed successfully", req_id, len(mm_items))
 
 
+def _one_token_request(request: dict) -> dict:
+    # The proxy consumes E/P responses internally. Decode keeps the caller's sampling options.
+    payload = {**request, "max_tokens": 1, "stream": False}
+    payload.pop("stream_options", None)
+    if "max_completion_tokens" in payload:
+        payload["max_completion_tokens"] = 1
+    if "min_tokens" in payload:
+        payload["min_tokens"] = 0
+    return payload
+
+
 async def _encode_single_request(
     orig_request: dict,
     e_url: str,
@@ -460,13 +473,8 @@ async def _encode_single_request(
     """Send the full multimodal request to one encoder instance."""
     logger.info("[%s] Processing multimodal items...", req_id)
 
-    request_data = copy.deepcopy(orig_request)
+    request_data = _one_token_request(orig_request)
     headers = {"x-request-id": req_id}
-    request_data["max_tokens"] = 1
-    request_data["stream"] = False
-    request_data.pop("stream_options", None)
-    if "max_completion_tokens" in request_data:
-        request_data["max_completion_tokens"] = 1
 
     if encode_session is None:
         raise HTTPException(status_code=500, detail="Encode session not initialized")
@@ -520,13 +528,11 @@ async def maybe_prefill(
         logger.info("[%s] Processing through prefill: %s", req_id, p_url)
 
         prefill_response_json = await process_prefill_stage(req_data, p_url, req_id)
-        # for nixl connector to facilitate kv transfer...
-        kv_transfer_params = prefill_response_json.get("kv_transfer_params", {})
-        if kv_transfer_params:
-            req_data["kv_transfer_params"] = kv_transfer_params
-        return req_data
-    else:
-        return req_data
+        kv_params = prefill_response_json.get("kv_transfer_params")
+        if not isinstance(kv_params, dict) or not kv_params:
+            raise HTTPException(status_code=502, detail={"stage": "prefill", "error": "missing_kv_transfer_params"})
+        return {**req_data, "kv_transfer_params": kv_params}
+    return req_data
 
 
 async def process_prefill_stage(
@@ -537,7 +543,7 @@ async def process_prefill_stage(
     """Process request through Prefill stage and return its JSON response."""
     logger.info("[%s] Sending prefill request to: %s", req_id, p_url)
 
-    prefill_request = req_data.copy()
+    prefill_request = _one_token_request(req_data)
     prefill_request["kv_transfer_params"] = {
         "do_remote_decode": True,
         "do_remote_prefill": False,
@@ -546,13 +552,6 @@ async def process_prefill_stage(
         "remote_host": None,
         "remote_port": None,
     }
-    prefill_request["stream"] = False
-    prefill_request["max_tokens"] = 1
-    if "max_completion_tokens" in prefill_request:
-        prefill_request["max_completion_tokens"] = 1
-    if "stream_options" in prefill_request:
-        del prefill_request["stream_options"]
-
     if prefill_session is None:
         raise HTTPException(status_code=500, detail="Prefill session not initialized")
 
@@ -573,16 +572,8 @@ async def process_prefill_stage(
     return prefill_response_json
 
 
-def has_mm_input(request_data: dict):
-    if "messages" not in request_data:
-        return False
-    for message in request_data["messages"]:
-        if not isinstance(message.get("content"), list):
-            continue
-        for content_item in message["content"]:
-            if content_item.get("type") in ["image_url", "audio_url", "input_audio"]:
-                return True
-    return False
+def has_mm_input(request_data: dict) -> bool:
+    return bool(extract_mm_items(request_data))
 
 
 ###############################################################################
@@ -646,20 +637,22 @@ async def _close_sessions() -> None:
         await decode_session.close()
 
 
+async def _peer_healthy(url: str, session: aiohttp.ClientSession | None) -> bool:
+    if session is None:
+        return False
+    try:
+        async with session.get(
+            f"{url}/health", timeout=aiohttp.ClientTimeout(total=_HEALTH_TIMEOUT_SECONDS), allow_redirects=False
+        ) as response:
+            return 200 <= response.status < 300
+    except (aiohttp.ClientError, TimeoutError):
+        return False
+
+
 async def _probe_encoder_instances() -> None:
-    """Probe every encoder /health once and fail fast on unreachable instances."""
-    probe_timeout = aiohttp.ClientTimeout(total=5.0)
-    unreachable: list[str] = []
-    for e_url in app.state.e_urls:
-        try:
-            if encode_session is None:
-                unreachable.append(e_url)
-                continue
-            async with encode_session.get(f"{e_url}/health", timeout=probe_timeout) as resp:
-                if not (200 <= resp.status < 300):
-                    unreachable.append(e_url)
-        except Exception:
-            unreachable.append(e_url)
+    urls = app.state.e_urls
+    results = await asyncio.gather(*(_peer_healthy(url, encode_session) for url in urls))
+    unreachable = [url for url, healthy in zip(urls, results) if not healthy]
     if unreachable:
         logger.error("Unreachable encoder instances: %s", unreachable)
         await _close_sessions()
@@ -683,14 +676,6 @@ async def on_startup() -> None:
 
 @app.on_event("shutdown")
 async def on_shutdown() -> None:
-    stats = _get_stats()
-    drain_seconds = getattr(app.state, "shutdown_drain_seconds", 0.0) or 0.0
-    if drain_seconds > 0:
-        deadline = time.monotonic() + drain_seconds
-        while stats.inflight > 0 and time.monotonic() < deadline:
-            await asyncio.sleep(0.1)
-        if stats.inflight > 0:
-            logger.warning("Shutdown drain timed out with %d request(s) in flight", stats.inflight)
     await _close_sessions()
 
 
@@ -745,54 +730,35 @@ async def forward_non_stream(req_data: dict, req_id: str, p_url: str, d_url: str
 
 
 async def stream_retry_wrap(forward_func, max_retries: int = 3, delay: float = 0.001, *, stage: str = "unknown"):
-    last_exc = None
-    first_chunk_sent = False
-    for attempt in range(max_retries):
+    for attempt in range(1, max_retries + 1):
+        sent = False
         try:
-            async for chunk in forward_func():
-                first_chunk_sent = True
-                yield chunk
+            async with aclosing(forward_func()) as chunks:
+                async for chunk in chunks:
+                    sent = True
+                    yield chunk
             return
-        except Exception as e:
-            if first_chunk_sent:
+        except Exception as exc:
+            if sent or attempt == max_retries or (isinstance(exc, HTTPException) and exc.status_code < 500):
                 raise
-            if isinstance(e, HTTPException) and e.status_code < 500:
-                raise
-            last_exc = e
-            if attempt + 1 < max_retries:
-                _get_stats().record_retry(stage)
-            logger.warning(
-                "attempt %s / %s failed retrying... ",
-                attempt + 1,
-                max_retries,
-            )
-            await asyncio.sleep(delay * (attempt + 1))
-
-    raise RuntimeError(f"all {max_retries} retries failed.") from last_exc
+            _get_stats().record_retry(stage)
+            logger.warning("Retrying %s after attempt %d: %s", stage, attempt, exc)
+            await asyncio.sleep(delay * attempt)
 
 
 async def non_stream_retry_wrap(forward_func, max_retries: int = 3, delay: float = 0.001, *, stage: str = "unknown"):
-    last_exc = None
-    for attempt in range(max_retries):
+    for attempt in range(1, max_retries + 1):
         try:
-            result = await forward_func()
-            return result
-        except Exception as e:
-            if isinstance(e, HTTPException) and e.status_code < 500:
+            return await forward_func()
+        except Exception as exc:
+            if attempt == max_retries or (isinstance(exc, HTTPException) and exc.status_code < 500):
                 raise
-            last_exc = e
-            if attempt + 1 < max_retries:
-                _get_stats().record_retry(stage)
-            logger.warning(
-                "attempt %s / %s failed retrying... ",
-                attempt + 1,
-                max_retries,
-            )
-            await asyncio.sleep(delay * (attempt + 1))
-    raise RuntimeError(f"all {max_retries} retries failed.") from last_exc
+            _get_stats().record_retry(stage)
+            logger.warning("Retrying %s after attempt %d: %s", stage, attempt, exc)
+            await asyncio.sleep(delay * attempt)
 
 
-async def forward_stream(req_data: dict, req_id: str, p_url: str, d_url: str) -> AsyncIterator[str]:
+async def forward_stream(req_data: dict, req_id: str, p_url: str, d_url: str) -> AsyncIterator[bytes]:
     try:
         # Step 1: Process through Encoder instance (if has MM input)
         async def run_encoder():
@@ -817,28 +783,34 @@ async def forward_stream(req_data: dict, req_id: str, p_url: str, d_url: str) ->
             if decode_session is None:
                 raise HTTPException(status_code=500, detail="Decode session not initialized")
 
+            started = time.perf_counter()
+            status = "cancelled"
             try:
                 async with decode_session.post(
-                    url,
-                    json=req_data,
-                    headers=headers,
-                    **_stage_timeout_kwargs("decode"),
+                    url, json=req_data, headers=headers, **_stage_timeout_kwargs("decode")
                 ) as resp:
-                    if not (200 <= resp.status < 300):
+                    if not 200 <= resp.status < 300:
                         body = await resp.read()
+                        status = _stage_status_label(resp.status)
                         raise _downstream_status_error("decode", url, resp.status, body)
                     async for chunk in resp.content.iter_chunked(1024):
                         if chunk:
-                            yield chunk.decode("utf-8", errors="ignore")
+                            yield chunk
+                    status = "ok"
             except HTTPException:
                 raise
             except (asyncio.TimeoutError, aiohttp.ClientError) as exc:
+                status = _outbound_error_label(exc)
                 raise _classify_outbound_error("decode", url, exc) from exc
+            except Exception:
+                status = "error"
+                raise
+            finally:
+                _get_stats().record_stage("decode", status, time.perf_counter() - started)
 
-            logger.info("[%s] Streaming completed", req_id)
-
-        async for chunk in stream_retry_wrap(run_decode_stream, stage="decode"):
-            yield chunk
+        async with aclosing(stream_retry_wrap(run_decode_stream, stage="decode")) as chunks:
+            async for chunk in chunks:
+                yield chunk
 
     except HTTPException:
         logger.exception("[%s] HTTPException in forward_stream", req_id)
@@ -860,6 +832,22 @@ class _TrackedStreamingResponse(StreamingResponse):
     def __init__(self, *args, stats: ProxyStats, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._stats = stats
+
+    async def stream_response(self, send) -> None:
+        # Fetch the first upstream bytes while the HTTP status can still change.
+        try:
+            first = await anext(self.body_iterator, b"")
+        except HTTPException as exc:
+            error = JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers)
+            await send({"type": "http.response.start", "status": error.status_code, "headers": error.raw_headers})
+            await send({"type": "http.response.body", "body": error.body})
+            return
+        await send({"type": "http.response.start", "status": self.status_code, "headers": self.raw_headers})
+        if first:
+            await send({"type": "http.response.body", "body": first, "more_body": True})
+        async for chunk in self.body_iterator:
+            await send({"type": "http.response.body", "body": chunk, "more_body": True})
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
 
     async def __call__(self, scope, receive, send) -> None:
         try:
@@ -928,27 +916,26 @@ async def list_models():
 
 @app.get("/health")
 async def health_check():
-    async def healthy(urls, session):
+    async def cluster(urls, session, *, encoder=False):
         if not urls:
             return "empty"
-        for u in urls:
-            try:
-                if session is None:
-                    return "unhealthy"
-                async with session.get(f"{u}/health") as resp:
-                    resp.raise_for_status()
-            except Exception:
-                return "unhealthy"
-        return "healthy"
+        results = await asyncio.gather(*(_peer_healthy(url, session) for url in urls))
+        if encoder and app.state.encoder_failure_cooldown_seconds > 0:
+            for url, healthy in zip(urls, results):
+                if healthy:
+                    _clear_encode_failure(url)
+                else:
+                    _record_encode_failure(url, error="connection")
+            if any(results):
+                return "healthy" if all(results) else "degraded"
+        return "healthy" if all(results) else "unhealthy"
 
     e_status, p_status, d_status = await asyncio.gather(
-        healthy(app.state.e_urls, encode_session),
-        healthy(app.state.p_urls, prefill_session),
-        healthy(app.state.d_urls, decode_session),
+        cluster(app.state.e_urls, encode_session, encoder=True),
+        cluster(app.state.p_urls, prefill_session),
+        cluster(app.state.d_urls, decode_session),
     )
-
-    overall_healthy = all(status != "unhealthy" for status in (e_status, p_status, d_status))
-
+    overall_healthy = e_status in ("healthy", "degraded") and p_status != "unhealthy" and d_status == "healthy"
     status_code = 200 if overall_healthy else 503
 
     return JSONResponse(
@@ -1107,8 +1094,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--encoder-failure-cooldown-seconds",
         type=float,
-        default=30.0,
-        help="Seconds a failed encoder is deprioritized; <=0 disables health-aware ordering (default: 30)",
+        default=0.0,
+        help="Seconds a failed encoder is deprioritized; <=0 disables health-aware routing (default)",
     )
     parser.add_argument(
         "--probe-encoders-on-startup",
@@ -1120,7 +1107,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--shutdown-drain-seconds",
         type=float,
         default=0.0,
-        help="On shutdown wait up to this many seconds for in-flight requests; 0 closes immediately (legacy behavior)",
+        help="Bound Uvicorn request draining in seconds (rounded up); 0 keeps its default graceful shutdown",
     )
     return parser
 
@@ -1129,6 +1116,8 @@ def configure_app_state(args: argparse.Namespace) -> None:
     """Populate app.state from parsed CLI arguments."""
     app.state.e_urls = [u.strip() for u in args.encode_servers_urls.split(",") if u.strip()]
     app.state.d_urls = [u.strip() for u in args.decode_servers_urls.split(",") if u.strip()]
+    if not app.state.e_urls or not app.state.d_urls:
+        raise ValueError("At least one encoder and one decode URL are required")
     # handle prefill instances
     if args.prefill_servers_urls.lower() in ("disable", "none", ""):
         app.state.p_urls = []
@@ -1145,7 +1134,6 @@ def configure_app_state(args: argparse.Namespace) -> None:
     }
     app.state.encoder_failure_cooldown_seconds = args.encoder_failure_cooldown_seconds
     app.state.probe_encoders_on_startup = args.probe_encoders_on_startup
-    app.state.shutdown_drain_seconds = args.shutdown_drain_seconds
     app.state.encode_failures = {}
     app.state.stats = ProxyStats()
 
@@ -1167,6 +1155,7 @@ def main() -> None:
         log_level="info",
         loop="uvloop",
         access_log=True,
+        timeout_graceful_shutdown=math.ceil(args.shutdown_drain_seconds) if args.shutdown_drain_seconds > 0 else None,
     )
 
 

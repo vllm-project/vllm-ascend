@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -584,3 +585,66 @@ def test_stage_rows_report_unmeasured_percentiles() -> None:
     row = next(line for line in markdown.splitlines() if line.startswith("| encode |"))
 
     assert "| 4 | 24.0000 | 未采集 | 未采集 | 未采集 |" in row
+
+
+def test_random_mm_benchmark_honors_length_options(tmp_path):
+    target = tmp_path / "report.json"
+    assert (
+        epd_bench.main(
+            [
+                "--model",
+                "local-vl",
+                "--dry-run",
+                "--dataset",
+                "random-mm",
+                "--input-len",
+                "64",
+                "--output-len",
+                "8",
+                "--report-json",
+                str(target),
+                "--report-md",
+                str(tmp_path / "report.md"),
+            ]
+        )
+        == 0
+    )
+    command = json.loads(target.read_text())["command"]
+    assert command[command.index("--input-len") + 1] == "64"
+    assert command[command.index("--output-len") + 1] == "8"
+
+
+def test_script_entrypoint_runs_outside_checkout(tmp_path):
+    script = Path(epd_bench.__file__).resolve()
+    run = subprocess.run([sys.executable, str(script), "--help"], cwd=tmp_path, capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr
+    assert "--proxy-metrics-url" in run.stdout
+
+
+def test_partial_request_failures_in_saved_run_invalidate_performance(tmp_path):
+    output = tmp_path / "partial.txt"
+    output.write_text("Successful requests: 2\nFailed requests: 1\nRequest throughput (req/s): 99\n")
+    report_json = tmp_path / "report.json"
+    assert (
+        main(
+            [
+                "--model",
+                "local-vl",
+                "--bench-output",
+                str(output),
+                "--report-json",
+                str(report_json),
+                "--report-md",
+                str(tmp_path / "report.md"),
+            ]
+        )
+        == 2
+    )
+    report = json.loads(report_json.read_text())
+    assert report["benchmark_outcome"] == "failed"
+    assert report["command"] is None
+    assert report["benchmark"]["request_throughput_rps"] is None
+
+
+def test_total_token_throughput_from_current_cli():
+    assert parse_bench_output("Total token throughput (tok/s): 458.08")["total_token_throughput"] == 458.08

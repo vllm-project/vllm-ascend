@@ -277,7 +277,7 @@ def test_non_stream_retry_retries_5xx_and_timeout(exc_factory):
         calls.append(1)
         raise exc_factory()
 
-    with pytest.raises(RuntimeError):
+    with pytest.raises(type(exc_factory())):
         asyncio.run(proxy.non_stream_retry_wrap(forward))
     assert len(calls) == 3
 
@@ -355,7 +355,7 @@ def test_stream_decode_omits_timeout_kwarg_by_default(monkeypatch):
     async def collect():
         return [chunk async for chunk in proxy.forward_stream(req_data, "req-1", None, DECODE_URL)]
 
-    assert asyncio.run(collect()) == ["chunk-1"]
+    assert asyncio.run(collect()) == [b"chunk-1"]
     assert "timeout" not in session.calls[0]["kwargs"]
 
 
@@ -368,7 +368,7 @@ def test_stream_decode_passes_timeout_when_configured(monkeypatch):
     async def collect():
         return [chunk async for chunk in proxy.forward_stream(req_data, "req-1", None, DECODE_URL)]
 
-    assert asyncio.run(collect()) == ["chunk-1"]
+    assert asyncio.run(collect()) == [b"chunk-1"]
     timeout = session.calls[0]["kwargs"]["timeout"]
     assert isinstance(timeout, aiohttp.ClientTimeout)
     assert timeout.total == 5.0
@@ -641,7 +641,9 @@ def test_fanout_requests_go_only_to_healthy_encoder(monkeypatch):
 # Startup probing
 # --------------------------------------------------------------------------- #
 def test_probe_encoders_on_startup_fails_fast(monkeypatch):
-    fake = _install_fake_aiohttp(monkeypatch, [FakeSession([FakeResponse(500, b"down")]), FakeSession([])])
+    fake = _install_fake_aiohttp(
+        monkeypatch, [FakeSession([FakeResponse(500, b"down"), FakeResponse(503)]), FakeSession([])]
+    )
     monkeypatch.setattr(proxy.app.state, "e_urls", ["http://e1:1", "http://e2:2"], raising=False)
     monkeypatch.setattr(proxy.app.state, "probe_encoders_on_startup", True, raising=False)
 
@@ -713,8 +715,9 @@ def test_metrics_histogram_and_retries(monkeypatch):
     async def always_fails():
         raise proxy.HTTPException(status_code=502, detail="bad gateway")
 
-    with pytest.raises(RuntimeError):
+    with pytest.raises(proxy.HTTPException) as failure:
         asyncio.run(proxy.non_stream_retry_wrap(always_fails, stage="encode"))
+    assert failure.value.status_code == 502
     text = asyncio.run(proxy.metrics()).body.decode()
     assert 'epd_retries_total{stage="encode"} 2' in text
 
@@ -731,47 +734,25 @@ def test_encoder_and_mm_item_counters(monkeypatch):
 # --------------------------------------------------------------------------- #
 # Shutdown draining
 # --------------------------------------------------------------------------- #
-def test_drain_waits_for_inflight(monkeypatch):
-    session = FakeSession([])
-    monkeypatch.setattr(proxy, "encode_session", session, raising=False)
-    monkeypatch.setattr(proxy, "prefill_session", None, raising=False)
-    monkeypatch.setattr(proxy, "decode_session", None, raising=False)
-    monkeypatch.setattr(proxy.app.state, "shutdown_drain_seconds", 0.5, raising=False)
-    stats = proxy.app.state.stats
-    stats.inflight = 1
-
-    async def release_later():
-        await asyncio.sleep(0.05)
-        stats.inflight = 0
-
-    async def run_shutdown():
-        started = time.monotonic()
-        task = asyncio.ensure_future(release_later())
-        await proxy.on_shutdown()
-        await task
-        return time.monotonic() - started
-
-    elapsed = asyncio.run(run_shutdown())
-    assert stats.inflight == 0
-    assert session.closed
-    assert 0.05 <= elapsed < 0.4
-
-
-def test_drain_times_out_and_closes_with_remaining_inflight(monkeypatch):
-    session = FakeSession([])
-    monkeypatch.setattr(proxy, "encode_session", session, raising=False)
-    monkeypatch.setattr(proxy, "prefill_session", None, raising=False)
-    monkeypatch.setattr(proxy, "decode_session", None, raising=False)
-    monkeypatch.setattr(proxy.app.state, "shutdown_drain_seconds", 0.2, raising=False)
-    stats = proxy.app.state.stats
-    stats.inflight = 1
-
-    started = time.monotonic()
-    asyncio.run(proxy.on_shutdown())
-    elapsed = time.monotonic() - started
-    assert 0.15 <= elapsed < 0.5
-    assert stats.inflight == 1
-    assert session.closed
+@pytest.mark.parametrize(("drain", "expected"), [("0", None), ("1.5", 2)])
+def test_server_drains_before_lifespan_shutdown(monkeypatch, drain, expected):
+    args = proxy.build_arg_parser().parse_args(
+        [
+            "--encode-servers-urls",
+            ENCODE_URL,
+            "--decode-servers-urls",
+            DECODE_URL,
+            "--prefill-servers-urls",
+            "disable",
+            "--shutdown-drain-seconds",
+            drain,
+        ]
+    )
+    monkeypatch.setattr(proxy.argparse.ArgumentParser, "parse_args", lambda self: args)
+    calls = []
+    monkeypatch.setattr(proxy.uvicorn, "run", lambda app, **kwargs: calls.append(kwargs))
+    proxy.main()
+    assert calls[0]["timeout_graceful_shutdown"] == expected
 
 
 def test_drain_zero_closes_immediately(monkeypatch):
@@ -805,7 +786,7 @@ def test_new_cli_defaults_and_flags():
         DECODE_URL,
     ]
     args = parser.parse_args(required)
-    assert args.encoder_failure_cooldown_seconds == 30.0
+    assert args.encoder_failure_cooldown_seconds == 0.0
     assert args.probe_encoders_on_startup is False
     assert args.shutdown_drain_seconds == 0.0
 
@@ -826,7 +807,6 @@ def test_new_cli_defaults_and_flags():
     proxy.configure_app_state(flagged)
     assert proxy.app.state.encoder_failure_cooldown_seconds == 5.0
     assert proxy.app.state.probe_encoders_on_startup is True
-    assert proxy.app.state.shutdown_drain_seconds == 12.5
     assert isinstance(proxy.app.state.stats, proxy.ProxyStats)
 
 
@@ -853,6 +833,7 @@ def test_health_contract_unchanged(monkeypatch):
     }
 
     encode.responses.append(FakeResponse(503, b""))
+    decode.responses.append(FakeResponse(200))
     response = asyncio.run(proxy.health_check())
     assert response.status_code == 503
     assert json.loads(response.body)["encode_cluster"] == "unhealthy"
@@ -1039,3 +1020,77 @@ def test_chat_handler_streaming_tracks_inflight_until_response(monkeypatch):
 
     asyncio.run(response(_asgi_scope(), receive, send))
     assert stats.inflight == 0
+
+
+@pytest.mark.parametrize(
+    ("failure", "status", "label"),
+    [
+        (lambda: FakeResponse(503), 502, "http_5xx"),
+        (lambda: FakeResponse(enter_exc=TimeoutError()), 504, "timeout"),
+        (lambda: FakeResponse(422), 422, "http_4xx"),
+    ],
+)
+def test_failed_stream_returns_http_error_before_first_byte(monkeypatch, failure, status, label):
+    from fastapi.testclient import TestClient
+
+    attempts = 1 if status == 422 else 3
+    session = FakeSession([failure() for _ in range(attempts)])
+    monkeypatch.setattr(proxy, "decode_session", session)
+    response = TestClient(proxy.app).post("/v1/chat/completions", json={"messages": [], "stream": True})
+    assert response.status_code == status
+    assert response.json()["detail"]["stage"] == "decode"
+    stats = proxy.app.state.stats
+    assert stats.stage_requests[("decode", label)] == attempts
+    assert stats.stage_histograms["decode"]["count"] == attempts
+    assert stats.retries.get("decode", 0) == attempts - 1
+    assert stats.inflight == 0
+
+
+def test_stream_preserves_split_utf8_and_counts_once(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    content = "data: 蓝色\n\n".encode()
+    response = FakeResponse(chunks=[content[:7], content[7:]])
+    monkeypatch.setattr(proxy, "decode_session", FakeSession([response]))
+    result = TestClient(proxy.app).post("/v1/chat/completions", json={"messages": [], "stream": True})
+    assert result.content == content
+    assert proxy.app.state.stats.stage_requests == {("decode", "ok"): 1}
+    assert response.released
+
+
+def test_fanout_preserves_input_processing_options(monkeypatch):
+    session = FakeSession([FakeResponse(), FakeResponse()])
+    monkeypatch.setattr(proxy, "encode_session", session)
+    req = {**_image_request(2), "mm_processor_kwargs": {"max_pixels": 65536}, "media_io_kwargs": {"image": {}}}
+    req["messages"][0]["content"][1]["uuid"] = "second-image"
+    asyncio.run(proxy._encode_fanout(req, [ENCODE_URL], "parent"))
+    for call in session.calls:
+        for key in ("mm_processor_kwargs", "media_io_kwargs"):
+            assert call["json"][key] == req[key]
+    assert session.calls[1]["json"]["messages"][0]["content"][0]["uuid"] == "second-image"
+
+
+def test_partial_encoder_health_matches_routing(monkeypatch):
+    urls = [ENCODE_URL, "http://encoder-b"]
+    monkeypatch.setattr(proxy.app.state, "e_urls", urls)
+    encode = FakeSession([FakeResponse(enter_exc=TimeoutError()), FakeResponse(200)])
+    monkeypatch.setattr(proxy, "encode_session", encode)
+    monkeypatch.setattr(proxy, "decode_session", FakeSession([FakeResponse()]))
+    response = asyncio.run(proxy.health_check())
+    assert response.status_code == 200
+    assert json.loads(response.body)["encode_cluster"] == "degraded"
+    assert proxy._encoder_urls_by_health() == urls[1:]
+    assert all(call["kwargs"]["timeout"].total == proxy._HEALTH_TIMEOUT_SECONDS for call in encode.calls)
+
+
+def test_prefill_requires_handoff_and_does_not_mutate_request(monkeypatch):
+    session = FakeSession([FakeResponse(200, b"{}")])
+    monkeypatch.setattr(proxy, "prefill_session", session)
+    payload = {"min_tokens": 4, "max_completion_tokens": 8, "stream": True, "stream_options": {"include_usage": True}}
+    with pytest.raises(proxy.HTTPException) as error:
+        asyncio.run(proxy.maybe_prefill(payload, PREFILL_URL, "req"))
+    assert error.value.status_code == 502
+    assert error.value.detail["error"] == "missing_kv_transfer_params"
+    primer = session.calls[0]["json"]
+    assert primer["min_tokens"] == 0 and primer["max_completion_tokens"] == 1 and "stream_options" not in primer
+    assert payload["min_tokens"] == 4 and payload["stream"] is True
