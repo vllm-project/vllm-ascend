@@ -111,17 +111,14 @@ routing keep their usual MRV2 behavior. Prefill and decode batches larger than
 | `native_dispatch_dma_cpu` | int or null | `null` | Optional logical CPU for the native DMA thread. |
 | `balance_max_transfers` | int | `32` | Maximum expert loads admitted per layer per step. |
 | `balance_npu_fixed_us` | float | `0.0` | Fixed NPU cost added to the measured CPU and copy cost model, in microseconds. |
+| `lrc_enabled` | bool | `false` | Use actual per-layer routing history when choosing an eviction victim. |
+| `prefetch_enabled` | bool | `false` | Use the next gate and router to predict transfers during the preceding layer. |
+| `prefetch_max_transfers` | int | `1` | Maximum speculative uploads per target layer per step. |
+| `diagnostics_enabled` | bool | `false` | Record native CPU and DMA timings. |
+| `diagnostics_dir` | string | `"cpu_moe_diagnostics"` | Directory for worker-local trace files. |
 
-Install the [CPU compute package](https://github.com/yxk-fdu/cpu_moe_compute/tree/cfa4d50036a49ca2fab957f64572481ccfceba65/cpu_moe/backend)
-in the worker environment. From the Ascend checkout, build the optional dispatcher,
-stream-wait extension, and mapped-result combine operator with the matching CANN environment:
-
-```bash
-python -m pip install ./csrc/lrc_policy
-(cd csrc/lrc_policy && python setup_npu_wait.py build_ext --inplace)
-export PYTHONPATH="$PWD/csrc/lrc_policy${PYTHONPATH:+:$PYTHONPATH}"
-bash csrc/cpu_moe_mapped_combine/build.sh "$PWD/build/cpu-moe-combine" "$SOC_VERSION"
-```
+Install the [Ascend-enabled CPU backend wheel](https://github.com/yxk-fdu/cpu_moe_compute/tree/c942679c1db3de1230f4572002a46a0efc64e48b/cpu_moe/backend)
+in the worker environment. It supplies the dispatcher, policy and native operators.
 
 For one request with seven draft tokens, an example serving configuration is
 `{"expert_offload_config":{"enabled":true,"num_device_experts":84,"cpu_moe":{"enabled":true,"max_num_tokens":8}}}`.

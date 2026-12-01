@@ -500,6 +500,11 @@ class CpuMoeConfig:
     numa_nodes: tuple[int, ...] | None = None
     host_weight_numa_node: int | None = Field(default=None, ge=0)
     native_dispatch_dma_cpu: int | None = Field(default=None, ge=0)
+    lrc_enabled: bool = False
+    prefetch_enabled: bool = False
+    prefetch_max_transfers: int = Field(default=1, gt=0)
+    diagnostics_enabled: bool = False
+    diagnostics_dir: str = Field(default="cpu_moe_diagnostics", min_length=1)
     balance_max_transfers: int = Field(default=32, ge=0)
     balance_npu_fixed_us: float = Field(default=0.0, ge=0, allow_inf_nan=False)
 

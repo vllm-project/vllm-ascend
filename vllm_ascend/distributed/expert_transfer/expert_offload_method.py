@@ -71,9 +71,7 @@ class ExpertOffloadMoEMethod(AscendFusedMoEMethod):
             finally:
                 cpu_output = task.wait() if task is not None else None
             if cpu_output is not None:
-                from vllm_ascend.expert_offload.cpu_backend.mapped_combine import mapped_combine
-
-                result.routed_out = mapped_combine(result.routed_out, cpu_output)
+                result.routed_out = task.combine(result.routed_out, cpu_output)
             return result
         finally:
             _EXTRA_CTX.moe_comm_method = original_comm

@@ -195,14 +195,14 @@ class LayerOffloadBinding:
         if self.device.type == "npu":
             torch.npu.current_stream(self.device).synchronize()
             if self.cpu_config.enabled:
-                from vllm_ascend.expert_offload.host_weight_allocator import HostWeightAllocator
-                from vllm_ascend.expert_offload.v2 import affinity_for_device
+                from kt_kernel.ascend import host_weight_allocator
 
-                node = affinity_for_device(self.cpu_config, self.device).host_weight_numa_node
-                allocator = HostWeightAllocator(node, allow_policy_fallback=True)
-                self.host_store.convert_to_native_layout(
-                    self.adapter, self.device, partial(allocator.allocate, self.host_store.allocate_pinned)
+                from .cpu_moe import physical_device
+
+                allocate = host_weight_allocator(
+                    self.cpu_config, physical_device(self.device), self.host_store.allocate_pinned
                 )
+                self.host_store.convert_to_native_layout(self.adapter, self.device, allocate)
             else:
                 self.host_store.convert_to_native_layout(self.adapter, self.device)
         self.mapping = ExpertMapBuffer(self.num_experts, self.device)
@@ -449,7 +449,8 @@ class ExpertOffloadManager:
         self.verify_graph_eligible = True
         self.graph_load_stream = None
         self.graph_streams = set()
-        self.cpu_layers = []
+        self.cpu_runtime = None
+        self.cpu_hooks = []
 
     @property
     def has_prefill(self):
@@ -527,11 +528,12 @@ class ExpertOffloadManager:
             self.dspark_expert_pool.prepare_capture(input_batch)
 
     def shutdown(self) -> None:
-        if self.cpu_layers:
-            from vllm_ascend.expert_offload.v2 import close_cpu_experts
-
-            close_cpu_experts()
-            self.cpu_layers.clear()
+        if self.cpu_runtime is not None:
+            for hook in self.cpu_hooks:
+                hook.remove()
+            self.cpu_hooks.clear()
+            self.cpu_runtime.close()
+            self.cpu_runtime = None
             for binding in self.bindings.values():
                 binding.cpu_execution = None
         self.unsubscribe_graph_streams()
@@ -560,7 +562,7 @@ class ExpertOffloadManager:
             and desc.num_tokens % desc.uniform_token_count == 0
             and all(
                 0 < desc.num_tokens <= binding.cpu_config.max_num_tokens
-                if self.cpu_layers
+                if self.cpu_runtime is not None
                 else 0 < desc.num_tokens * binding.top_k <= binding.num_slots
                 for binding in self.bindings.values()
             )
@@ -591,10 +593,8 @@ class ExpertOffloadManager:
             }
         if needs_capture():
             self.device = graph_manager.device
-            if self.cpu_layers:
-                from vllm_ascend.expert_offload.v2 import validate_graph_capacity
-
-                validate_graph_capacity(self.cpu_layers, sum(map(len, graph_manager._capture_descs.values())))
+            if self.cpu_runtime is not None:
+                self.cpu_runtime.validate_graph_capacity(sum(map(len, graph_manager._capture_descs.values())))
             else:
                 self.graph_load_stream = torch.npu.Stream(device=graph_manager.device)
                 graph_manager._capture_stream = self.capture_stream
@@ -682,9 +682,9 @@ def initialize_expert_offload(runner: NPUModelRunner) -> None:
     expert_offload_manager.initialize_dspark_expert_pool(runner)
     cpu = runner.ascend_config.expert_offload_config.cpu_moe
     if cpu.enabled:
-        from vllm_ascend.expert_offload.v2 import initialize_cpu_experts
+        from .cpu_moe import initialize_cpu_experts
 
-        initialize_cpu_experts(runner, expert_offload_manager, cpu)
+        initialize_cpu_experts(runner.model, expert_offload_manager, cpu, runner.device)
     runner.model._expert_offload_manager = expert_offload_manager
     # The shared pool is allocated after the parent's loading profiler.
     runner.model_memory_usage += torch.npu.memory_allocated(runner.device) - memory_allocated_before

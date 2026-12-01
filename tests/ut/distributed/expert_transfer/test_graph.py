@@ -250,7 +250,7 @@ def test_graph_callback_failure_exits_even_if_callback_exceptions_are_swallowed(
 
 def test_cpu_graph_capacity_counts_padded_tokens_not_route_entries():
     manager = ExpertOffloadManager()
-    manager.cpu_layers = [object()]
+    manager.cpu_runtime = object()
     manager.bindings = {"layer": SimpleNamespace(top_k=6, num_slots=8, cpu_config=SimpleNamespace(max_num_tokens=8))}
     assert manager._supports_graph_descriptor(SimpleNamespace(num_tokens=8, uniform_token_count=8))
     assert not manager._supports_graph_descriptor(SimpleNamespace(num_tokens=16, uniform_token_count=8))
