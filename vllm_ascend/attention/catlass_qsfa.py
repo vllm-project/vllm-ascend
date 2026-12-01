@@ -60,12 +60,12 @@ def get_catlass_qsfa_query_offsets(
         batch <= 0
         or table_width <= 0
         or metadata.causal is not True
-        or metadata.num_input_tokens != metadata.num_actual_tokens
+        or not 0 <= metadata.num_actual_tokens <= metadata.num_input_tokens
         or lengths is None
         or lengths.numel() < batch
         or not bool(
             (
-                (lengths[:batch] > 0)
+                (lengths[:batch] >= 0)
                 & (lengths[:batch] <= min(table_width, CATLASS_QSFA_TABLE_WIDTH) * CATLASS_PAGE_SIZE)
             ).all()
         )
@@ -77,7 +77,8 @@ def get_catlass_qsfa_query_offsets(
         len(offsets) == batch + 1
         and offsets[0] == 0
         and offsets[-1] == metadata.num_actual_tokens
-        and all(start < end for start, end in zip(offsets, offsets[1:]))
+        and all(start <= end for start, end in zip(offsets, offsets[1:]))
+        and all(lengths[i] > 0 or start == end for i, (start, end) in enumerate(zip(offsets, offsets[1:])))
     ):
         return offsets
     return None
@@ -123,8 +124,8 @@ def try_qsfa(
         or lengths.dtype != torch.int32
         or len(catlass_query_offsets) != batch + 1
         or catlass_query_offsets[0] != 0
-        or catlass_query_offsets[-1] != rows
-        or any(start >= end for start, end in zip(catlass_query_offsets, catlass_query_offsets[1:]))
+        or not 0 <= catlass_query_offsets[-1] <= rows
+        or any(start > end for start, end in zip(catlass_query_offsets, catlass_query_offsets[1:]))
         or query_start_loc is None
         or query_start_loc.shape != (batch + 1,)
         or query_start_loc.dtype != torch.int32
