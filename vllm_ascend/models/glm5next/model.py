@@ -604,7 +604,6 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
         config = vllm_config.model_config.hf_text_config
         _validate_supported_config(config)
         self.config = config
-        self.num_redundant_experts = vllm_config.parallel_config.eplb_config.num_redundant_experts
 
         self.vocab_size = config.vocab_size
         self.device = current_platform.device_type
@@ -830,13 +829,21 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
         if _is_moe(self.config):
             # Params for weights, fp8 weight scales, fp8 activation scales
             # (param_name, weight_name, expert_id, shard_id)
+            num_redundant_experts = next(
+                (
+                    layer.mlp.n_redundant_experts
+                    for layer in self.layers
+                    if isinstance(layer, Glm5NextDecoderLayer) and isinstance(layer.mlp, Glm5NextMoE)
+                ),
+                0,
+            )
             expert_params_mapping = fused_moe_make_expert_params_mapping(
                 self,
                 ckpt_gate_proj_name="gate_proj",
                 ckpt_down_proj_name="down_proj",
                 ckpt_up_proj_name="up_proj",
                 num_experts=self.config.n_routed_experts,
-                num_redundant_experts=self.num_redundant_experts,
+                num_redundant_experts=num_redundant_experts,
             )
         else:
             expert_params_mapping = []
