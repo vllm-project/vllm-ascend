@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
 import torch
@@ -6,6 +7,7 @@ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
 from tests.ut.base import TestBase
 from tests.ut.quantization.conftest_quantization import create_mock_ascend_config, create_mock_vllm_config
+from vllm_ascend.quantization.methods.w4a8 import w4a8_mxfp4
 from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import (
     AscendW4A8MXFPDynamicFusedMoEMethod,
     AscendW4A8MXFPDynamicLinearMethod,
@@ -166,6 +168,81 @@ class TestAscendW4A8MXFP4MoEMethod(TestBase):
         self.mock_nz_npu = nz_npu_patcher.start()
         self.mock_nz_npu.float4_e2m1fn_x2 = 296
         self.mock_nz_npu.npu_format_cast.side_effect = lambda tensor, *args, **kwargs: tensor
+
+    def test_clamped_silu_fusion_is_limited_to_hy4_prefill(self):
+        cases = (
+            ("hy_v4_flash", "kv_producer", 32, True),
+            ("hy_v4_flash", "kv_consumer", 32, False),
+            ("hy_v4_flash", "kv_both", 32, False),
+            ("hy_v4_flash", None, 32, False),
+            ("hy_v4_flash", "kv_producer", 64, False),
+            ("other", "kv_producer", 32, False),
+        )
+        for model_type, kv_role, group_size, expected in cases:
+            with self.subTest(model_type=model_type, kv_role=kv_role, group_size=group_size):
+                config = create_mock_vllm_config()
+                config.model_config.hf_text_config = SimpleNamespace(model_type=model_type)
+                config.quant_config.quant_description = {"group_size": group_size}
+                config.kv_transfer_config = SimpleNamespace(kv_role=kv_role) if kv_role else None
+                with (
+                    patch.object(w4a8_mxfp4, "get_current_vllm_config", return_value=config),
+                    patch.object(w4a8_mxfp4, "get_ascend_config", return_value=create_mock_ascend_config()),
+                ):
+                    self.assertEqual(AscendW4A8MXFPDynamicFusedMoEMethod().fused_clamped_silu, expected)
+
+    def test_hy4_clamped_silu_fusion_passes_token_counts_and_quantization_options(self):
+        self.scheme.fused_clamped_silu = True
+        hidden = torch.empty(4, 128, dtype=torch.bfloat16)
+        quantized = torch.empty(4, 64, dtype=torch.float8_e4m3fn)
+        scale = torch.empty(4, 1, 2, dtype=torch.uint8)
+        for list_type, group_list in ((0, [1, 4]), (1, [1, 3])):
+            with self.subTest(list_type=list_type):
+                inputs = SimpleNamespace(
+                    activation=MoEActivation.SILU,
+                    swiglu_limit=10.0,
+                    group_list=torch.tensor(group_list),
+                    group_list_type=list_type,
+                )
+                with (
+                    patch.object(self.scheme, "apply_gmm1", return_value=hidden) as gmm1,
+                    patch.object(w4a8_mxfp4.torch_npu, "npu_swiglu_mx_quant", return_value=(quantized, scale)) as fused,
+                ):
+                    output, output_scale = self.scheme.apply_gmm1_act_quant(inputs)
+                gmm1.assert_called_once_with(inputs)
+                fused.assert_called_once()
+                self.assertIs(fused.call_args.args[0], hidden)
+                options = fused.call_args.kwargs.copy()
+                torch.testing.assert_close(options.pop("group_index"), torch.tensor([1, 3]))
+                self.assertEqual(
+                    options,
+                    dict(
+                        group_mode=0,
+                        activate_left=True,
+                        dst_type=torch.float8_e4m3fn,
+                        scale_alg=0,
+                        swiglu_mode=2,
+                        clamp_limit=10.0,
+                        glu_alpha=1.0,
+                        glu_bias=0.0,
+                    ),
+                )
+                self.assertIs(output, quantized)
+                self.assertIs(output_scale, scale)
+
+    def test_hy4_clamped_silu_unhandled_group_list_preserves_unfused_activation(self):
+        self.scheme.fused_clamped_silu = True
+        inputs = SimpleNamespace(activation=MoEActivation.SILU, swiglu_limit=10.0, group_list_type=2)
+        hidden, activated, result = object(), object(), object()
+        with (
+            patch.object(self.scheme, "apply_gmm1", return_value=hidden),
+            patch("vllm_ascend.ops.fused_moe.moe_mlp._unified_apply_activation", return_value=activated) as activate,
+            patch.object(self.scheme, "apply_act_quant", return_value=result) as quantize,
+            patch.object(w4a8_mxfp4.torch_npu, "npu_swiglu_mx_quant") as fused,
+        ):
+            self.assertIs(self.scheme.apply_gmm1_act_quant(inputs), result)
+        activate.assert_called_once_with(inputs, hidden, self.scheme)
+        quantize.assert_called_once_with(inputs, activated)
+        fused.assert_not_called()
 
     def test_v2_eplb_uses_expert_weight_list(self):
         vllm_config = create_mock_vllm_config()
