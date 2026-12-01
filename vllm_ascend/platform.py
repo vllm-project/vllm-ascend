@@ -1251,6 +1251,24 @@ def _update_compilation_modes(vllm_config: VllmConfig, ascend_config: AscendConf
             enforce_eager,
         )
 
+    kv_transfer = vllm_config.kv_transfer_config
+    if (
+        is_kimi_c8_config(vllm_config)
+        and ascend_config.enable_mega_kda_replayssm
+        and vllm_config.speculative_config is None
+        and kv_transfer is not None
+        and kv_transfer.is_kv_consumer
+        and not enforce_eager
+    ):
+        # The single-token external MegaKDA path synchronously copies its
+        # prefix lengths to the device. Keep it outside both graph runtimes.
+        model_config.enforce_eager = enforce_eager = True
+        compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+        logger.warning_once(
+            "Kimi static C8 Decode runs MegaKDA ReplaySSM in eager mode because "
+            "the single-token operator performs a synchronous host-to-device copy."
+        )
+
     if enforce_eager:
         logger.info("Compilation disabled, using eager mode by default")
         compilation_config.mode = CompilationMode.NONE
