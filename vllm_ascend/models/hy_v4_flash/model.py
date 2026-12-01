@@ -63,8 +63,16 @@ def validate_runtime(vllm_config: VllmConfig) -> None:
         block = getattr(vllm_config.quant_config, "weight_block_size", None)
         if tuple(block or ()) != (128, 128):
             raise ValueError("HYV4 Flash Ascend requires FP8 weights with 128x128 block scales")
+    elif model.quantization == "ascend":
+        description = getattr(vllm_config.quant_config, "quant_description", {})
+        if (
+            not is_950()
+            or description.get("model_quant_type") != "W4A8_MXFP"
+            or description.get("group_size", 32) != 32
+        ):
+            raise ValueError("HYV4 Flash ModelSlim requires W4A8_MXFP with group size 32 on Ascend 950")
     elif model.quantization is not None:
-        raise ValueError("HYV4 Flash Ascend accepts BF16 or native block-wise FP8 checkpoints")
+        raise ValueError("HYV4 Flash Ascend accepts BF16, block-wise FP8, or ModelSlim W4A8_MXFP checkpoints")
     if get_ascend_config().enable_fused_mc2:
         raise ValueError("HYV4 Flash Ascend requires fused MC2 disabled")
     spec = vllm_config.speculative_config

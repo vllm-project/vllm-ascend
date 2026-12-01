@@ -17,6 +17,11 @@ class TestAscendW4A8MXFP4LinearMethod(TestBase):
     def setUp(self, mock_vllm):
         mock_vllm.return_value = create_mock_vllm_config()
         self.scheme = AscendW4A8MXFPDynamicLinearMethod()
+        nz_npu_patcher = patch("vllm_ascend.quantization.nz.torch_npu")
+        self.addCleanup(nz_npu_patcher.stop)
+        mock_nz_npu = nz_npu_patcher.start()
+        mock_nz_npu.float4_e2m1fn_x2 = 296
+        mock_nz_npu.npu_format_cast.side_effect = lambda tensor, *args, **kwargs: tensor
 
     def test_get_weight_various_input_sizes(self):
         for input_size in [64, 128, 256, 512]:
@@ -189,6 +194,32 @@ class TestAscendW4A8MXFP4MoEMethod(TestBase):
             result["w13_weight"].shape, (self.num_experts, 2 * self.intermediate_size, self.hidden_size // 2)
         )
         self.assertEqual(result["w2_weight"].shape, (self.num_experts, self.hidden_size, self.intermediate_size // 2))
+
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.torch_npu")
+    def test_unfused_gmm1_uses_mixed_fp8_fp4_contract(self, mock_npu):
+        # Clamped SwiGLU uses the unfused GMM1 path. Packed FP4 bytes need
+        # explicit logical dtypes to select the CANN mixed-precision operator.
+        mock_npu.float4_e2m1fn_x2 = 296
+        x = torch.empty(4, self.hidden_size, dtype=torch.bfloat16)
+        q = torch.empty_like(x, dtype=torch.float8_e4m3fn)
+        scale = torch.empty(4, self.hidden_size // 32, dtype=torch.uint8)
+        weight, weight_scale = Mock(), Mock()
+        inputs = Mock(hidden_states=x, dynamic_scale=None, layer=Mock(), group_list_type=1)
+        expected = torch.empty(4, 2 * self.intermediate_size, dtype=torch.bfloat16)
+        mock_npu.npu_grouped_matmul.return_value = [expected]
+        with (
+            patch.object(self.scheme, "_quant_hidden_states", return_value=(q, scale)),
+            patch.object(self.scheme, "_get_mlp_weights", return_value=([weight], [weight_scale], [], [])),
+            patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.dispose_tensor"),
+        ):
+            self.assertIs(self.scheme.apply_gmm1(inputs), expected)
+        kwargs = mock_npu.npu_grouped_matmul.call_args.kwargs
+        self.assertEqual(kwargs["x_dtype"], torch.float8_e4m3fn)
+        self.assertEqual(kwargs["weight_dtype"], 296)
+        self.assertIsNone(kwargs["scale"])
+        self.assertEqual(kwargs["antiquant_scale"], [weight_scale])
+        self.assertEqual(kwargs["per_token_scale"], [scale])
+        self.assertIs(kwargs["group_list"], inputs.group_list)
 
     def test_get_dynamic_quant_param_based_on_group_size(self):
         group_sizes = [16, 32, 64]

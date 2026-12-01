@@ -5,11 +5,10 @@ from copy import copy
 from typing import NamedTuple
 
 import torch
-from vllm.config import CUDAGraphMode, set_current_vllm_config
+from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.model_executor.model_loader.utils import get_draft_load_config, process_weights_after_loading
-from vllm.model_executor.model_loader.weight_utils import get_quant_config
 from vllm.model_executor.models.utils import WeightsMapper
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import set_default_torch_dtype
@@ -22,6 +21,20 @@ from vllm_ascend.worker.v2.utils import communicator_switch
 from .dfly import CHECKPOINT_PREFIX, MODEL_PREFIX, FlashDFlyDraft
 
 logger = init_logger_ascend(__name__)
+
+
+def draft_quant_config(config):
+    """Load checkpoint quantization metadata before mapping the draft namespace."""
+    quant = VllmConfig.get_quantization_config(config.model_config, config.load_config)
+    if quant is not None:
+        overrides = {
+            f"{CHECKPOINT_PREFIX}{i}.": f"{MODEL_PREFIX}.layers.{i}."
+            for i in range(config.model_config.hf_text_config.num_hidden_layers)
+        }
+        overrides[CHECKPOINT_PREFIX] = f"{MODEL_PREFIX}."
+        quant.apply_vllm_mapper(WeightsMapper(orig_to_new_prefix=overrides))
+        quant.packed_modules_mapping = FlashDFlyDraft.packed_modules_mapping.copy()
+    return quant
 
 
 class DFlyProposeInputs(NamedTuple):
@@ -98,19 +111,7 @@ class FlashDFlySpeculator(DraftModelSpeculator):
         config.load_config = get_draft_load_config(config)
         # The target loader has already mapped checkpoint prefixes into the
         # language-model wrapper. Resolve the draft's exclusions from HF again.
-        config.quant_config = (
-            get_quant_config(config.model_config, config.load_config)
-            if config.model_config.quantization is not None
-            else None
-        )
-        if config.quant_config is not None:
-            overrides = {
-                f"{CHECKPOINT_PREFIX}{i}.": f"{MODEL_PREFIX}.layers.{i}."
-                for i in range(config.model_config.hf_text_config.num_hidden_layers)
-            }
-            overrides[CHECKPOINT_PREFIX] = f"{MODEL_PREFIX}."
-            config.quant_config.apply_vllm_mapper(WeightsMapper(orig_to_new_prefix=overrides))
-            config.quant_config.packed_modules_mapping = FlashDFlyDraft.packed_modules_mapping.copy()
+        config.quant_config = draft_quant_config(config)
 
         if config.load_config.load_format not in ("auto", "safetensors", "fastsafetensors"):
             raise ValueError("DFly draft loading requires safetensors")
