@@ -1,0 +1,6 @@
+pr: 24149
+entries:
+  - category: bugfix
+    text: >-
+      Fixed incorrect or repetitive outputs for hybrid models such as Kimi-K3.1
+      when reusing layerwise MemCache KV caches with Model Runner V2.
