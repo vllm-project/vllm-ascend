@@ -49,7 +49,12 @@ from vllm_ascend.compilation.updatable_graph import (
     UpdatableGraph,
 )
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
-from vllm_ascend.utils import use_updatable_graph
+from vllm_ascend.utils import (
+    requires_lmhead_dp_sync,
+    should_skip_allreduce_across_dp_group,
+    use_updatable_graph,
+)
+from vllm_ascend.worker.v2.kv_connector import kv_connector_tree
 from vllm_ascend.worker.v2.utils import communicator_switch
 
 
@@ -137,7 +142,9 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         resident_desc = self._hisparse_resident_graphs.get(desc)
         if resident_desc is not None and resident_desc in self.graphs and self._hisparse_resident_context is not None:
             worker, target = self._hisparse_resident_context
-            # Core runs the synchronous HiSparse connector before target replay.
+            # TP ranks share the scheduler's page tables. On supported DP
+            # consumers the graph descriptor is already rank-local; only
+            # attention changes between these two graphs.
             if worker._in_step and target.view is not None and target.all_context_pages_resident:
                 desc = resident_desc
                 logger.info_once("HiSparse Target ACLGraph selected the resident device resolver.")
@@ -227,10 +234,16 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         if (
             config is None
             or not config.enable_hisparse_cpu_lru
-            or parallel.data_parallel_size != 1
             or parallel.prefill_context_parallel_size != 1
             or self.cudagraph_mode.mixed_mode() == CUDAGraphMode.FULL
         ):
+            return
+        if parallel.data_parallel_size > 1 and (
+            not should_skip_allreduce_across_dp_group(self.vllm_config)
+            or requires_lmhead_dp_sync(self.vllm_config)
+        ):
+            # Limit rank-local graph selection to the existing DP execution
+            # mode that supports rank-local graph descriptors.
             return
         from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
 
@@ -243,8 +256,11 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         with set_current_vllm_config(self.vllm_config):
             if _get_graph_update_backend(attn_groups) is not AscendSFABackend:
                 return
-        connector = get_kv_transfer_group()
-        if type(connector) is not HiSparseConnector:
+        connector = next(
+            (child for child in kv_connector_tree(get_kv_transfer_group()) if isinstance(child, HiSparseConnector)),
+            None,
+        )
+        if connector is None:
             return
         worker = connector.connector_worker
         if worker is None or not worker._initialized:
