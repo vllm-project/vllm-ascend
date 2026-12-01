@@ -7,6 +7,7 @@ from copy import copy
 from vllm.distributed import divide, get_pcp_group, get_tp_group
 from vllm.model_executor.layers.linear import ColumnParallelLinear, MergedColumnParallelLinear, RowParallelLinear
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+from vllm.model_executor.parameter import BlockQuantScaleParameter
 from vllm.model_executor.utils import set_weight_attrs
 
 from vllm_ascend.utils import vllm_version_is
@@ -120,9 +121,17 @@ class ReplicatedMergedColumnLinear(MergedColumnParallelLinear):
     """A merged projection with selected checkpoint shards replicated on every rank."""
 
     def __init__(
-        self, input_size: int, output_sizes: list[int], *, replicated_shard_ids: tuple[int, ...], tp_size: int, **kwargs
+        self,
+        input_size: int,
+        output_sizes: list[int],
+        *,
+        replicated_shard_ids: tuple[int, ...],
+        tp_size: int,
+        replicate_small_block_scales: bool = False,
+        **kwargs,
     ) -> None:
         self.replicated_shard_ids = frozenset(replicated_shard_ids)
+        self.replicate_small_block_scales = replicate_small_block_scales
         output_sizes = output_sizes.copy()
         for shard_id in self.replicated_shard_ids:
             output_sizes[shard_id] *= tp_size
@@ -135,10 +144,16 @@ class ReplicatedMergedColumnLinear(MergedColumnParallelLinear):
         self._load_replicated_shard(super().weight_loader_v2, param, loaded_weight, loaded_shard_id)
 
     def _load_replicated_shard(self, loader, param, loaded_weight, shard_id) -> None:
-        if shard_id not in self.replicated_shard_ids:
+        # A quantization block may span several rank-local weight shards.
+        replicate_block_scale = (
+            self.replicate_small_block_scales
+            and isinstance(param, BlockQuantScaleParameter)
+            and loaded_weight.shape[param.output_dim] < self.tp_size
+        )
+        if shard_id not in self.replicated_shard_ids and not replicate_block_scale:
             loader(param, loaded_weight, shard_id)
             return
-        # The allocated local slice is the full replicated checkpoint shard.
+        # Read the shared checkpoint slice into the current rank's parameter.
         rank = self.tp_rank
         param_rank = getattr(param, "tp_rank", None)
         self.tp_rank = 0

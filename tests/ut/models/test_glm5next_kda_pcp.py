@@ -85,6 +85,27 @@ def test_pcp_merged_projection_loads_heads_and_replicates_low_rank_shards(
 
 
 @pytest.mark.parametrize("loader_name", ["weight_loader", "weight_loader_v2"])
+def test_glm_default_loader_keeps_rank_for_small_block_scale(parallel_groups, loader_name, monkeypatch):
+    layer = head_parallel.HeadParallelReplicatedMergedColumnLinear(
+        3, [8, 8, 8, 4, 2, 2], replicated_shard_ids=(4, 5), tp_size=4, bias=False
+    )
+    expected_rank = parallel_groups.rank_in_group
+
+    def check_rank(param, loaded_weight, shard_id):
+        assert layer.tp_rank == param.tp_rank == expected_rank
+        assert shard_id == 3
+
+    base_loader = Mock(side_effect=check_rank)
+    monkeypatch.setattr(linear.MergedColumnParallelLinear, loader_name, base_loader)
+    loader = getattr(layer, loader_name)
+    scale = parameter.BlockQuantScaleParameter(data=torch.zeros(1, 1), input_dim=1, output_dim=0, weight_loader=loader)
+    layer.weight_scale = scale
+    layer.update_param_tp_status()
+    loader(scale, torch.ones_like(scale), 3)
+    base_loader.assert_called_once()
+
+
+@pytest.mark.parametrize("loader_name", ["weight_loader", "weight_loader_v2"])
 @pytest.mark.parametrize("gather_output", [False, True])
 def test_pcp_column_projection_gathers_with_pcp_group(parallel_groups, loader_name, gather_output):
     layer = head_parallel.HeadParallelColumnLinear(

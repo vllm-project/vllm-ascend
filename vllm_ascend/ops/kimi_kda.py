@@ -75,7 +75,14 @@ def _kda_bfg_stream() -> torch.npu.Stream:
 
 class KimiKDAInputParallelLinear(HeadParallelReplicatedMergedColumnLinear):
     def __init__(self, input_size: int, output_sizes: list[int], tp_size: int, **kwargs) -> None:
-        super().__init__(input_size, output_sizes, replicated_shard_ids=(4,), tp_size=tp_size, **kwargs)
+        super().__init__(
+            input_size,
+            output_sizes,
+            replicated_shard_ids=(4,),
+            tp_size=tp_size,
+            replicate_small_block_scales=True,
+            **kwargs,
+        )
 
 
 class _KDAFusedBFGLinear(MergedColumnParallelLinear):
