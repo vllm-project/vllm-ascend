@@ -1999,6 +1999,7 @@ class AscendSFAImpl(MLAAttentionImpl):
                 catlass_query_offsets=catlass_query_offsets,
             )
             if output is not None:
+                logger.info_once("Executing CATLASS FP8 sparse attention.")
                 return output
         output = DeviceOperator.execute_sparse_flash_attention_process(
             self,

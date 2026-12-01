@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.device.device_config import is_950
 
 if TYPE_CHECKING:
@@ -49,15 +48,19 @@ def supports_catlass_qsfa(vllm_config: "VllmConfig") -> bool:
 def get_catlass_qsfa_query_offsets(
     metadata: "AscendCommonAttentionMetadata", table_width: int
 ) -> tuple[int, ...] | None:
+    """Accept causal prefill, decode and mixed batches using their live offsets.
+
+    The kernel supports variable query lengths. Attention state is not an
+    eligibility constraint: V2 also labels MTP verification as ChunkedPrefill.
+    PCP retains the indexer's global causal sparse indices after KV exchange.
+    """
     batch = metadata.num_reqs
     lengths = metadata.seq_lens_cpu_upper_bound
     if (
         batch <= 0
         or table_width <= 0
-        or metadata.attn_state not in (AscendAttentionState.DecodeOnly, AscendAttentionState.SpecDecoding)
         or metadata.causal is not True
         or metadata.num_input_tokens != metadata.num_actual_tokens
-        or (metadata.is_prefilling is not None and metadata.is_prefilling[:batch].any())
         or lengths is None
         or lengths.numel() < batch
         or not bool(
@@ -96,7 +99,7 @@ def try_qsfa(
     query_start_loc: torch.Tensor | None,
     catlass_query_offsets: tuple[int, ...],
 ) -> torch.Tensor | None:
-    """Run supported decode inputs, or return None for DeviceOperator fallback."""
+    """Run supported sparse attention, or return None for DeviceOperator fallback."""
     rows = q_latent.shape[0]
     if table.ndim != 2:
         return None

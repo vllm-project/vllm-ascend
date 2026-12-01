@@ -1,6 +1,6 @@
 # CATLASS FP8 sparse attention
 
-The optional CATLASS QSFA backend implements paged FP8 sparse decode on Ascend
+The optional CATLASS QSFA backend implements paged FP8 sparse attention on Ascend
 950DT (architecture 3510). Install the pinned DSL version in the serving
 environment:
 
@@ -15,9 +15,13 @@ The option defaults to `false`. Enabling it on eligible hardware with a missing
 or different DSL version raises an installation error during metadata-builder
 initialization.
 
+Each worker logs `Executing CATLASS FP8 sparse attention.` after its first
+successful CATLASS dispatch. This confirms execution, rather than just configuration.
+
 ## Supported inputs and fallback
 
-The backend accepts causal decode and speculative decode with TP1 and DCP1.
+The backend accepts causal prefill, chunked prefill, decode and mixed batches
+with TP1 and DCP1, including speculative verification labeled as chunked prefill.
 PCP is supported after the existing KV exchange. Eligibility follows the tensor
 and cache contract, rather than a model-name allowlist:
 
@@ -29,10 +33,16 @@ and cache contract, rather than a model-name allowlist:
 - Unpadded query batches with positive per-request query lengths, including
   variable query lengths. At most 1,280 pages (163,840 tokens) per request.
 
-The result is BF16 `[T, 64, 512]`. Prefill, unsupported geometry or dtypes,
+The result is BF16 `[T, 64, 512]`. Unsupported geometry or dtypes,
 padded eager batches, oversized sequences and explicit block-table overrides
 use the existing DeviceOperator path. No TileLang dependency or dispatch is
 introduced.
+
+PCP prefill reuses the indexer's global causal sparse indices and the complete
+KV cache after exchange. The query offsets describe rank-local rows; selected
+indices already exclude keys after each query's actual position. The kernel
+retains the same right-aligned causal mask as DeviceOperator. Empty PCP ranks
+and padded batches keep the existing fallback.
 
 ## Graph capture and compilation
 
@@ -61,9 +71,12 @@ cold-compilation tests:
 
 ```bash
 pytest -q tests/e2e/pull_request/one_card/test_catlass_qsfa.py
+pytest -q tests/e2e/pull_request/one_card/test_catlass_qsfa_prefill.py
 ```
 
-These tests compare the output with a PyTorch reference, exercise ragged
+These tests compare prefill and decode output with a PyTorch reference and
+prefill output with the native NPU operator, exercise ragged
 requests and page tables wider than 1,024 columns, and replay changed request
-boundaries. Model accuracy and paired latency/throughput measurements remain
+boundaries. Prefill cases include 40k KV context and 2,048 local query rows with
+PCP head/tail query partitions. Model accuracy and paired latency/throughput measurements remain
 necessary before claiming a performance improvement for a deployment.

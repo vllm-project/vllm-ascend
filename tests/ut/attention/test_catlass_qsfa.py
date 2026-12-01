@@ -89,14 +89,24 @@ def test_catlass_uses_host_offsets_for_ragged_decode():
     assert get_catlass_qsfa_query_offsets(ragged, 0) is None
 
 
+@pytest.mark.parametrize("state", list(AscendAttentionState))
+@pytest.mark.parametrize("prefilling", [None, [True, True], [False, True], [False, False]])
+def test_catlass_accepts_prefill_and_mixed_batch_offsets(state, prefilling):
+    metadata = replace(
+        _metadata(1024, 40960),
+        attn_state=state,
+        is_prefilling=None if prefilling is None else torch.tensor(prefilling),
+        query_start_loc_cpu=torch.tensor([0, 1, 2048], dtype=torch.int32),
+    )
+    assert get_catlass_qsfa_query_offsets(metadata, 1055) == (0, 1, 2048)
+
+
 @pytest.mark.parametrize(
     "changes",
     [
         {"num_reqs": 0},
         {"causal": False},
         {"num_input_tokens": 16},
-        {"is_prefilling": torch.tensor([False, True])},
-        {"attn_state": AscendAttentionState.ChunkedPrefill},
         {"seq_lens_cpu_upper_bound": None},
         {"seq_lens_cpu_upper_bound": torch.tensor([0, 128])},
         {"seq_lens_cpu_upper_bound": torch.tensor([128])},
@@ -166,6 +176,23 @@ def test_pass1_routes_catlass_and_supplies_existing_host_offsets(dispatch):
     assert kwargs["query_offsets_cpu"] is args["attn_metadata"].catlass_qsfa_query_offsets
     assert kwargs["seqused_ori_kv"] is args["actual_seq_lengths_key"]
     assert kwargs["ori_mask_mode"] == 3
+    fallback.assert_not_called()
+
+
+@pytest.mark.parametrize("state", [AscendAttentionState.PrefillNoCache, AscendAttentionState.ChunkedPrefill])
+def test_prefill_metadata_reaches_catlass_without_device_operator(dispatch, state):
+    args, kernel, fallback, output = dispatch
+    common = replace(
+        _metadata(1, 256),
+        num_input_tokens=3,
+        num_actual_tokens=3,
+        query_start_loc_cpu=torch.tensor([0, 1, 3], dtype=torch.int32),
+        attn_state=state,
+        is_prefilling=torch.tensor([False, True]),
+    )
+    args["attn_metadata"].catlass_qsfa_query_offsets = get_catlass_qsfa_query_offsets(common, 2)
+    assert AscendSFAImpl._execute_sparse_flash_attention_process(**args) is output
+    kernel.assert_called_once()
     fallback.assert_not_called()
 
 
