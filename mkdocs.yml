@@ -292,9 +292,11 @@ nav:
     - Configuration:
         - user_guide/configuration/index.md
         - user_guide/configuration/device_selection.md
+        - user_guide/configuration/unified_output_directory.md
         - user_guide/configuration/env_vars.md
         - user_guide/configuration/additional_config.md
         - user_guide/configuration/runtime_config.md
+        - user_guide/ms_service_metric.md
         - user_guide/configuration/encoder_cache_manager.md
     - Feature Guide:
         - user_guide/feature_guide/index.md
@@ -315,6 +317,7 @@ nav:
         - user_guide/feature_guide/kv_cache_pool_ascend_store.md
         - user_guide/feature_guide/mooncake_layerwise_adaptation_and_optimization.md
         - user_guide/feature_guide/mooncake_hybrid_attention.md
+        - user_guide/feature_guide/mooncake_sfa_v2.md
         - user_guide/feature_guide/layerwise_and_sparse_kv_cache_offloading.md
         - user_guide/feature_guide/kvpp.md
         - user_guide/feature_guide/kv_cache_cpu_offload.md
@@ -332,6 +335,7 @@ nav:
         - user_guide/feature_guide/flash_attention.md
         - user_guide/feature_guide/short_request_first.md
         - user_guide/feature_guide/batch_job_aware_scheduler.md
+        - user_guide/feature_guide/dyntra_lb.md
         - user_guide/feature_guide/rl.md
     - user_guide/release_notes.md
   - Developer Guide:
