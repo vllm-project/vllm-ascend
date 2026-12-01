@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -13,6 +14,13 @@ from examples.epd_disaggregated import epd_load_balance_proxy_layerwise_server_e
 
 def make_request(payload):
     return SimpleNamespace(json=AsyncMock(return_value=payload), body=AsyncMock(return_value=b"{}"))
+
+
+def test_zero_attempts_rejected(monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["proxy", "--max-retries", "0"])
+    with pytest.raises(SystemExit) as error:
+        proxy.parse_args()
+    assert error.value.code == 2
 
 
 @pytest.fixture
@@ -35,7 +43,7 @@ def test_client_disconnect_releases_routing_state(monkeypatch, state, combined):
     async def check():
         routing = state(combined)
 
-        async def stream(*args):
+        async def stream(*args, **kwargs):
             yield b"first"
             yield b"next"
 
@@ -58,15 +66,112 @@ def test_failed_prefill_releases_scores_and_keeps_original_body(monkeypatch, sta
     async def check():
         routing = state()
         original: dict = {"messages": []}
-        routing.req_data_dict["chatcmpl-valid"] = (original, 10, "/chat/completions")
-        monkeypatch.setattr(proxy, "send_request_to_service", AsyncMock(side_effect=httpx.ReadError("prefill offline")))
-        with pytest.raises(httpx.ReadError):
-            await proxy.metaserver(make_request({"request_id": "chatcmpl-valid"}))
+        routing.req_data_dict["chatcmpl-valid"] = proxy.PendingPrefill(original, 10, "/chat/completions")
+        dispatch = AsyncMock(side_effect=httpx.ReadError("prefill reply lost"))
+        monkeypatch.setattr(proxy, "send_request_to_service", dispatch)
+        for _ in range(2):
+            with pytest.raises(HTTPException) as failed:
+                await proxy.metaserver(make_request({"request_id": "chatcmpl-valid"}))
+            assert failed.value.status_code == 502
+        dispatch.assert_awaited_once()
         assert routing.prefillers[0].active_tokens == routing.prefillers[0].active_kv_cache == 0
         assert "kv_transfer_params" not in original
         with pytest.raises(HTTPException) as error:
             await proxy.metaserver(make_request({"request_id": "expired"}))
         assert error.value.status_code == 404
+
+    asyncio.run(check())
+
+
+def test_duplicate_callbacks_share_dispatch_after_waiter_cancellation(monkeypatch, state):
+    async def check():
+        routing = state()
+        request_id = "chatcmpl-active"
+        routing.req_data_dict[request_id] = proxy.PendingPrefill({"messages": []}, 5, "/chat/completions")
+        params = {"request_id": request_id, "remote_block_ids": [21]}
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def send(*args, **kwargs):
+            started.set()
+            await release.wait()
+
+        dispatch = AsyncMock(side_effect=send)
+        monkeypatch.setattr(proxy, "send_request_to_service", dispatch)
+        first = asyncio.create_task(proxy.metaserver(make_request(params)))
+        await asyncio.wait_for(started.wait(), 2)
+        duplicate = asyncio.create_task(proxy.metaserver(make_request(dict(params))))
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        with pytest.raises(HTTPException) as error:
+            await proxy.metaserver(make_request({**params, "remote_block_ids": [22]}))
+        assert error.value.status_code == 409
+        release.set()
+        await duplicate
+        await proxy.metaserver(make_request(params))
+        dispatch.assert_awaited_once()
+        assert routing.prefillers[0].active_tokens == routing.prefillers[0].active_kv_cache == 0
+
+    asyncio.run(check())
+
+
+def test_decode_disconnect_cancels_outstanding_prefill(monkeypatch, state):
+    async def check():
+        routing = state()
+        started = asyncio.Event()
+
+        async def stream(*args, **kwargs):
+            yield b"first"
+
+        async def send(*args, **kwargs):
+            started.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(proxy, "stream_service_response_with_retry", stream)
+        monkeypatch.setattr(proxy, "send_request_to_service", send)
+        response = await proxy._handle_completions("/completions", make_request({"prompt": "hello", "stream": True}))
+        body = response.body_iterator
+        assert await anext(body) == b"first"
+        request_id = next(iter(routing.req_data_dict))
+        callback = asyncio.create_task(proxy.metaserver(make_request({"request_id": request_id})))
+        await asyncio.wait_for(started.wait(), 2)
+        await body.aclose()
+        with pytest.raises(asyncio.CancelledError):
+            await callback
+        assert routing.req_data_dict == {}
+        assert routing.prefillers[0].active_tokens == routing.prefillers[0].active_kv_cache == 0
+        with pytest.raises(HTTPException) as error:
+            await proxy.metaserver(make_request({"request_id": request_id}))
+        assert error.value.status_code == 404
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("stage", ["prefill", "decode"])
+@pytest.mark.parametrize("first_error", [httpx.ConnectError, httpx.PoolTimeout, httpx.ReadTimeout, httpx.WriteError])
+def test_layerwise_handoff_retries_only_before_dispatch(monkeypatch, stage, first_error):
+    async def check():
+        handler = Mock(side_effect=[first_error("first attempt"), httpx.Response(200, content=b"ok")])
+        monkeypatch.setattr(proxy, "proxy_state", SimpleNamespace(req_id_future={}))
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="http://stage") as client:
+
+            async def forward():
+                if stage == "prefill":
+                    await proxy.send_request_to_service(client, 0, "/completions", {}, "req", base_delay=0)
+                else:
+                    payload = {"kv_transfer_params": {"do_remote_prefill": True}}
+                    stream = proxy.stream_service_response_with_retry(
+                        client, "/completions", payload, "req", base_delay=0, consumes_cache=True
+                    )
+                    assert [chunk async for chunk in stream] == [b"ok"]
+
+            if first_error in (httpx.ConnectError, httpx.PoolTimeout):
+                await forward()
+                assert handler.call_count == 2
+            else:
+                with pytest.raises(first_error):
+                    await forward()
+                assert handler.call_count == 1
 
     asyncio.run(check())
 

@@ -925,10 +925,12 @@ outbound sessions during lifespan shutdown after draining or cancellation.
 
 - **Stage attempts**: each stage request gets up to three attempts in total
   (the initial attempt plus up to two retries).
-- **Retryable failures**: connection errors, stage timeouts and downstream
-  5xx responses are retried up to the stage limit; internally they are
-  classified as 502 (connection error, downstream 5xx) and 504 (timeout).
-  Every 2xx response is treated as success.
+- **Retryable failures**. Encoder requests and text-only requests to a
+  combined PD can retry connection errors, timeouts and upstream 5xx
+  responses. For a P request or a D/PD request consuming EC or KV, the
+  proxy retries only when it could not establish a connection. A read timeout
+  after dispatch returns 504 because the model server may already have
+  consumed the handoff.
 - **Downstream 4xx**: the 4xx status is preserved and the request is **not**
   retried.
 - **Multi-encoder routing**: when several encoder URLs are configured, an

@@ -216,9 +216,11 @@ accepts these opt-in options; the defaults keep the previous behavior:
 
 - The reference proxy makes up to three attempts per stage request: the
   initial attempt plus up to two retries.
-- Connection errors, stage timeouts and downstream 5xx responses are retried;
-  they are classified internally as 502 (connection error, downstream 5xx) and
-  504 (timeout). Every 2xx response is success.
+- Encoder requests and text-only requests to a combined PD can retry a timeout,
+  connection error or upstream 5xx. For P and for D/PD consuming a cache
+  handoff, only failures while acquiring or establishing the connection are
+  safe to retry. A lost response or upstream 5xx can follow a successful
+  handoff, so the proxy reports the error and preserves the original attempt.
 - Downstream 4xx responses keep their status and are not retried.
 - When several encoder URLs are configured, connection/timeout/5xx failures
   remove the encoder URL from selection for
@@ -226,9 +228,7 @@ accepts these opt-in options; the defaults keep the previous behavior:
   then use only the healthy subset, and the proxy falls back to the full list
   only when every encoder is inside the cooldown window. 4xx responses are
   request-side errors and never mark an encoder unhealthy.
-- Streaming requests are not retried after the first chunk is forwarded;
-  non-streaming requests are retried normally. Encoder and prefill stages are
-  never streamed, so they are always retried as non-streaming requests.
+- Sending the first streamed chunk also ends the retry window.
 - Before the first streamed byte, clients receive the final stage error:
   HTTP 502 for connection and upstream server failures, 504 for timeouts,
   or the downstream 4xx. After bytes have been sent, a failure closes the
@@ -247,6 +247,11 @@ the session timeout with `ClientTimeout(total=None)` and disable it.
 
 ### Concurrency and crosstalk
 
+- In the layerwise proxy, concurrent or repeated callbacks for the same
+  active decode request and KV allocation share the outcome of one prefill
+  dispatch. Conflicting allocation parameters receive HTTP 409. After the
+  decode request ends, the proxy releases the dispatch and returns HTTP 404
+  for late callbacks. This state lives in the proxy process.
 - In `fanout` mode each encoder request gets a child request ID and retains
   the item's UUID, media options and processor options. P and D share the
   parent request ID. Equal content with the same processing options may
@@ -378,14 +383,26 @@ shard, returned zero completion tokens and produced a BF16 encoder cache.
 In E+P+D, the prefill worker opened the two files identified by the encoder
 response. The decode worker recorded remote KV hits.
 
-The same 16 prompts at concurrency four were replayed against a single instance,
-E+PD, and E+P+D with single and fanout encoder dispatch. Greedy text,
-completion token IDs, finish reasons and token counts matched across topologies.
-E+P+D used `ECExampleConnector` and `MooncakeConnectorV1` with one card per
-stage. With short, warmed inputs and eager BF16 execution, the single instance
-served 8.68 requests/s, E+PD served 8.00, and E+P+D served 5.10 with single
-dispatch. The three-stage path includes a separate prefill request and KV
-handoff. These measurements apply to this workload.
+Sixteen short prompts ran at concurrency four in each of four topologies,
+once streaming and once non-streaming. All 128 results matched on text,
+finish reason and token counts. The non-streaming checks also matched
+completion token IDs. E+P+D used `ECExampleConnector` for embeddings and
+`MooncakeConnectorV1` for KV pull, with one card per stage.
+
+| Warm eager BF16 topology | Requests/s | P50 TTFT (ms) | Mean E / P / D (ms) | HTTP TCP payload (bytes) |
+| --- | ---: | ---: | --- | ---: |
+| Single instance | 8.68 | 225.2 | — | 50,272 |
+| E+PD | 8.00 | 246.4 | 21.3 / — / 410.9 (PD) | 136,497 |
+| E+P+D | 5.10 | 546.9 | 19.3 / 128.7 / 578.3 | 190,831 |
+| E+P+D fanout | 5.24 | 529.7 | 22.1 / 137.5 / 531.4 | 194,307 |
+
+These streaming measurements include stage queuing and HTTP round trips.
+Payload is the sum on the service and proxy loopback ports, counted once per
+packet. Sampled process HBM was 26,182 MB for the single instance, 4,594 MB
+for E, 26,202 MB for PD, 25,865 MB for P and 26,339 MB for D. Both three-stage
+runs recorded 1,562 remote KV token hits. A separate Qwen3-0.6B plain P+D
+regression matched single-instance tokens on all five inputs and logged
+143,360 KiB of layerwise KV transfers.
 
 The Qwen3-VL-8B layerwise E2E checks both an exact caption against a standalone
 instance and an increase in the decode worker's external KV hits. Interleaved
@@ -404,4 +421,20 @@ and vLLM test images available:
 ```bash
 ASCEND_RT_VISIBLE_DEVICES=0,1 python -m pytest -sv tests/e2e/pull_request/two_card/epd
 ASCEND_RT_VISIBLE_DEVICES=0,1,2 python -m pytest -sv tests/e2e/pull_request/four_card/epd
+```
+
+For a separate CLI throughput check, start the single-instance and E+P+D
+endpoints with the same model and served name. Repeat this command for each
+port. With the settings below each run completed all 12 requests. Single-instance
+throughput was 5.18 requests/s and E+P+D throughput was 3.17 requests/s.
+
+```bash
+MODEL=Qwen/Qwen2.5-VL-3B-Instruct
+PORT=8000
+vllm bench serve --backend openai-chat --endpoint /v1/chat/completions \
+  --model "$MODEL" --served-model-name "$MODEL" --port "$PORT" \
+  --dataset-name random-mm --input-len 64 --output-len 8 \
+  --num-prompts 12 --max-concurrency 4 --seed 42 --random-mm-base-items-per-request 1 \
+  --random-mm-limit-mm-per-prompt '{"image":1,"video":0}' \
+  --random-mm-bucket-config '{"224,224,1":1.0}'
 ```

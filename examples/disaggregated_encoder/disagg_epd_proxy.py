@@ -516,7 +516,7 @@ async def fanout_encoder_primer(
 
 async def maybe_prefill(
     req_data: dict,
-    p_url: str,
+    p_url: str | None,
     req_id: str,
 ) -> dict:
     """
@@ -684,20 +684,21 @@ async def on_shutdown() -> None:
 ###############################################################################
 
 
-async def forward_non_stream(req_data: dict, req_id: str, p_url: str, d_url: str) -> dict:
+async def forward_non_stream(req_data: dict, req_id: str, p_url: str | None, d_url: str) -> dict:
     try:
         # Step 1: Process through Encoder instance (if has MM input)
         async def run_encoder():
             await fanout_encoder_primer(req_data, req_id)
 
-        if has_mm_input(req_data):
+        multimodal = has_mm_input(req_data)
+        if multimodal:
             await non_stream_retry_wrap(run_encoder, stage="encode")
 
         # Step 2: Process through Prefill instance
         async def run_prefill():
             return await maybe_prefill(req_data, p_url, req_id)
 
-        req_data = await non_stream_retry_wrap(run_prefill, stage="prefill")
+        req_data = await non_stream_retry_wrap(run_prefill, stage="prefill", consumes_cache=True)
 
         async def run_decode_non_stream():
             # Step 3: Process through Decode instance
@@ -720,7 +721,9 @@ async def forward_non_stream(req_data: dict, req_id: str, p_url: str, d_url: str
                     detail={"stage": "decode", "url": url, "error": "invalid_json", "reason": str(exc)},
                 ) from exc
 
-        return await non_stream_retry_wrap(run_decode_non_stream, stage="decode")
+        return await non_stream_retry_wrap(
+            run_decode_non_stream, stage="decode", consumes_cache=multimodal or bool(req_data.get("kv_transfer_params"))
+        )
 
     except HTTPException:
         raise
@@ -729,7 +732,16 @@ async def forward_non_stream(req_data: dict, req_id: str, p_url: str, d_url: str
         raise HTTPException(status_code=500, detail=f"Proxy error: {str(e)}") from e
 
 
-async def stream_retry_wrap(forward_func, max_retries: int = 3, delay: float = 0.001, *, stage: str = "unknown"):
+def _can_retry_stage(exc: Exception, consumes_cache: bool) -> bool:
+    if consumes_cache:
+        # Once the POST may have reached P/D, retrying can consume the same EC or KV handoff twice.
+        return isinstance(exc.__cause__, (aiohttp.ClientConnectorError, aiohttp.ConnectionTimeoutError))
+    return not isinstance(exc, HTTPException) or exc.status_code >= 500
+
+
+async def stream_retry_wrap(
+    forward_func, max_retries: int = 3, delay: float = 0.001, *, stage: str = "unknown", consumes_cache: bool = False
+):
     for attempt in range(1, max_retries + 1):
         sent = False
         try:
@@ -739,39 +751,42 @@ async def stream_retry_wrap(forward_func, max_retries: int = 3, delay: float = 0
                     yield chunk
             return
         except Exception as exc:
-            if sent or attempt == max_retries or (isinstance(exc, HTTPException) and exc.status_code < 500):
+            if sent or attempt == max_retries or not _can_retry_stage(exc, consumes_cache):
                 raise
             _get_stats().record_retry(stage)
             logger.warning("Retrying %s after attempt %d: %s", stage, attempt, exc)
             await asyncio.sleep(delay * attempt)
 
 
-async def non_stream_retry_wrap(forward_func, max_retries: int = 3, delay: float = 0.001, *, stage: str = "unknown"):
+async def non_stream_retry_wrap(
+    forward_func, max_retries: int = 3, delay: float = 0.001, *, stage: str = "unknown", consumes_cache: bool = False
+):
     for attempt in range(1, max_retries + 1):
         try:
             return await forward_func()
         except Exception as exc:
-            if attempt == max_retries or (isinstance(exc, HTTPException) and exc.status_code < 500):
+            if attempt == max_retries or not _can_retry_stage(exc, consumes_cache):
                 raise
             _get_stats().record_retry(stage)
             logger.warning("Retrying %s after attempt %d: %s", stage, attempt, exc)
             await asyncio.sleep(delay * attempt)
 
 
-async def forward_stream(req_data: dict, req_id: str, p_url: str, d_url: str) -> AsyncIterator[bytes]:
+async def forward_stream(req_data: dict, req_id: str, p_url: str | None, d_url: str) -> AsyncIterator[bytes]:
     try:
         # Step 1: Process through Encoder instance (if has MM input)
         async def run_encoder():
             await fanout_encoder_primer(req_data, req_id)
 
-        if has_mm_input(req_data):
+        multimodal = has_mm_input(req_data)
+        if multimodal:
             await non_stream_retry_wrap(run_encoder, stage="encode")
 
         # Step 2: Process through Prefill instance
         async def run_prefill():
             return await maybe_prefill(req_data, p_url, req_id)
 
-        req_data = await non_stream_retry_wrap(run_prefill, stage="prefill")
+        req_data = await non_stream_retry_wrap(run_prefill, stage="prefill", consumes_cache=True)
 
         async def run_decode_stream():
             # Step 3: Process through Decode instance
@@ -808,7 +823,10 @@ async def forward_stream(req_data: dict, req_id: str, p_url: str, d_url: str) ->
             finally:
                 _get_stats().record_stage("decode", status, time.perf_counter() - started)
 
-        async with aclosing(stream_retry_wrap(run_decode_stream, stage="decode")) as chunks:
+        consumes_cache = multimodal or bool(req_data.get("kv_transfer_params"))
+        async with aclosing(
+            stream_retry_wrap(run_decode_stream, stage="decode", consumes_cache=consumes_cache)
+        ) as chunks:
             async for chunk in chunks:
                 yield chunk
 

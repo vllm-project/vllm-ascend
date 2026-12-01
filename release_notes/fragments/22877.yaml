@@ -8,3 +8,5 @@ entries:
     text: Fixed empty or incorrect completions with Mooncake layerwise prefill/decode on interleaved K/V layouts, including Qwen3-VL-8B on Ascend 910B3.
   - category: bugfix
     text: Fixed incorrect first-request image captions on Atlas A2 when BF16 batch-invariant serving loads an external encoder cache, including Qwen2.5-VL-7B.
+  - category: bugfix
+    text: The EPD proxies now avoid replaying cache handoffs after ambiguous transport failures. Repeated layerwise callbacks for the same active decode allocation share one prefill dispatch.

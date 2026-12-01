@@ -393,6 +393,48 @@ def test_maybe_prefill_forwards_kv_transfer_params(monkeypatch):
     assert call["json"]["kv_transfer_params"]["do_remote_decode"] is True
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("stage", ["prefill", "decode", "combined"])
+@pytest.mark.parametrize(
+    ("first_response", "expected_status"),
+    [
+        (lambda: FakeResponse(enter_exc=aiohttp.ConnectionTimeoutError("connect")), 200),
+        (lambda: FakeResponse(read_exc=TimeoutError(), chunks=[TimeoutError()]), 504),
+        (
+            lambda: FakeResponse(
+                read_exc=aiohttp.ServerDisconnectedError(), chunks=[aiohttp.ServerDisconnectedError()]
+            ),
+            502,
+        ),
+        (lambda: FakeResponse(status=503), 502),
+    ],
+)
+def test_cache_consuming_requests_retry_only_before_dispatch(
+    monkeypatch, stream, stage, first_response, expected_status
+):
+    from fastapi.testclient import TestClient
+
+    prefill_responses = [FakeResponse(body=b'{"kv_transfer_params":{"do_remote_prefill":true}}')]
+    decode_responses = [FakeResponse(body=b'{"ok":true}', chunks=[b"data: ok\n\n"])]
+    if stage == "prefill":
+        prefill_responses.insert(0, first_response())
+    else:
+        decode_responses.insert(0, first_response())
+    prefill, decode = FakeSession(prefill_responses), FakeSession(decode_responses)
+    monkeypatch.setattr(proxy, "encode_session", FakeSession([FakeResponse()]))
+    monkeypatch.setattr(proxy, "prefill_session", prefill)
+    monkeypatch.setattr(proxy, "decode_session", decode)
+    if stage != "combined":
+        monkeypatch.setattr(proxy.app.state, "p_urls", [PREFILL_URL])
+
+    response = TestClient(proxy.app).post("/v1/chat/completions", json={**_image_request(), "stream": stream})
+    assert response.status_code == expected_status
+    target = prefill if stage == "prefill" else decode
+    assert len(target.calls) == (2 if expected_status == 200 else 1)
+    if stage == "prefill" and expected_status != 200:
+        assert not decode.calls
+
+
 def test_maybe_prefill_downstream_5xx_maps_to_502(monkeypatch):
     session = FakeSession([FakeResponse(500, b"prefill exploded")])
     monkeypatch.setattr(proxy, "prefill_session", session, raising=False)

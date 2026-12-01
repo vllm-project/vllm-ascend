@@ -105,6 +105,7 @@ import math
 import os
 import uuid
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
@@ -121,6 +122,19 @@ try:
     asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
 except ImportError:
     pass
+
+
+# These failures occur before HTTPX can send the POST to the model server.
+_BEFORE_DISPATCH_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+
+
+@dataclass
+class PendingPrefill:
+    payload: dict
+    token_score: int
+    api: str
+    transfer_params: dict | None = None
+    dispatch: asyncio.Task[None] | None = None
 
 
 class ServerState:
@@ -166,7 +180,7 @@ class ProxyState:
         heapq.heapify(self.pd_heap)
 
         self.req_id_future = {}
-        self.req_data_dict = {}
+        self.req_data_dict: dict[str, PendingPrefill] = {}
 
     def _update_pd_priority(self, server_idx: int):
         server = self.pds[server_idx]
@@ -297,6 +311,8 @@ def parse_args():
         "--retry-delay", type=float, default=0.001, help="Base delay (seconds) for exponential backoff retries"
     )
     args = parser.parse_args()
+    if args.max_retries < 1:
+        parser.error("--max-retries must be at least 1")
     if len(args.pd_hosts) != len(args.pd_ports):
         raise ValueError("Number of pd hosts must match number of pd ports")
     if len(args.prefiller_hosts) != len(args.prefiller_ports):
@@ -409,6 +425,8 @@ async def stream_service_response_with_retry(
     request_id: str,
     max_retries: int = 3,
     base_delay: float = 0.2,
+    *,
+    consumes_cache: bool = False,
 ):
     headers = {"Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}", "X-Request-Id": request_id}
     for attempt in range(1, max_retries + 1):
@@ -425,6 +443,7 @@ async def stream_service_response_with_retry(
                 sent
                 or attempt == max_retries
                 or (isinstance(exc, httpx.HTTPStatusError) and exc.response.is_client_error)
+                or (consumes_cache and not isinstance(exc, _BEFORE_DISPATCH_ERRORS))
             ):
                 raise
             logger.warning("Attempt %s failed for streaming %s: %s", attempt, endpoint, exc)
@@ -609,7 +628,7 @@ async def _handle_completions(api: str, request: Request):
             idx = proxy_state.select_decoder(decoder_score)
             client = proxy_state.decoders[idx].client
             request_id_api = get_api_request_id(api, request_id)
-            proxy_state.req_data_dict[request_id_api] = (req_data, token_score, api)
+            proxy_state.req_data_dict[request_id_api] = PendingPrefill(req_data, token_score, api)
             payload = {
                 **req_data,
                 "kv_transfer_params": {
@@ -620,15 +639,24 @@ async def _handle_completions(api: str, request: Request):
             }
         try:
             async for chunk in stream_service_response_with_retry(
-                client, api, payload, request_id, global_args.max_retries, global_args.retry_delay
+                client,
+                api,
+                payload,
+                request_id,
+                global_args.max_retries,
+                global_args.retry_delay,
+                consumes_cache=not proxy_state.pds or bool(encoder_score and proxy_state.encoders),
             ):
                 yield chunk
         finally:
             if proxy_state.pds:
                 proxy_state.release_pd(idx, token_score)
             else:
-                proxy_state.req_data_dict.pop(request_id_api, None)
+                pending = proxy_state.req_data_dict.pop(request_id_api)
                 proxy_state.release_decoder(idx, decoder_score)
+                if pending.dispatch is not None:
+                    pending.dispatch.cancel()
+                    await asyncio.gather(pending.dispatch, return_exceptions=True)
 
     return StreamingResponse(
         generate_stream(), media_type="text/event-stream" if req_data.get("stream") else "application/json"
@@ -676,7 +704,6 @@ async def send_request_to_service(
     if "stream_options" in req_data:
         del req_data["stream_options"]
     headers = {"Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}", "X-Request-Id": request_id}
-    last_exc = None
     for attempt in range(1, max_retries + 1):
         try:
             response = await client.post(endpoint, json=req_data, headers=headers)
@@ -685,39 +712,50 @@ async def send_request_to_service(
                 result_future = proxy_state.req_id_future[request_id]
                 result_future.set_result(response.json()["kv_transfer_params"])
             return
-        except (httpx.RequestError, httpx.HTTPStatusError) as e:
-            logger.warning("Attempt %s failed for %s: %s", attempt, endpoint, e)
-            last_exc = e
-            if attempt < max_retries:
-                await asyncio.sleep(base_delay * (2 ** (attempt - 1)))
-            else:
-                logger.error("All %s attempts failed for %s.", max_retries, endpoint)
-                raise last_exc
+        except _BEFORE_DISPATCH_ERRORS as exc:
+            if attempt == max_retries:
+                raise
+            logger.warning("Attempt %s could not connect to %s: %s", attempt, endpoint, exc)
+            await asyncio.sleep(base_delay * (2 ** (attempt - 1)))
+
+
+async def _dispatch_prefill(pending: PendingPrefill, params: dict) -> None:
+    prefiller_idx = proxy_state.select_prefiller(pending.token_score)
+    try:
+        await send_request_to_service(
+            proxy_state.prefillers[prefiller_idx].client,
+            prefiller_idx,
+            pending.api,
+            {**pending.payload, "kv_transfer_params": params},
+            get_origin_request_id(pending.api, params["request_id"]),
+            max_retries=global_args.max_retries,
+            base_delay=global_args.retry_delay,
+        )
+    except httpx.TimeoutException as exc:
+        raise HTTPException(status_code=504, detail="Timed out waiting for the prefill stage") from exc
+    except httpx.HTTPStatusError as exc:
+        status = exc.response.status_code if exc.response.is_client_error else 502
+        raise HTTPException(status_code=status, detail="Prefill stage rejected the handoff") from exc
+    except httpx.RequestError as exc:
+        raise HTTPException(status_code=502, detail="Could not complete the prefill handoff") from exc
+    finally:
+        proxy_state.release_prefiller(prefiller_idx, pending.token_score)
+        proxy_state.release_prefiller_kv(prefiller_idx, pending.token_score)
 
 
 @app.post("/v1/metaserver")
 async def metaserver(request: Request):
     params = await request.json()
-    api_request_id = params.get("request_id")
-    pending = proxy_state.req_data_dict.get(api_request_id)
+    pending = proxy_state.req_data_dict.get(params.get("request_id"))
     if pending is None:
         raise HTTPException(status_code=404, detail="No active decode request for this callback")
-
-    req_data, token_score, api = pending
-    prefiller_idx = proxy_state.select_prefiller(token_score)
-    try:
-        await send_request_to_service(
-            proxy_state.prefillers[prefiller_idx].client,
-            prefiller_idx,
-            api,
-            {**req_data, "kv_transfer_params": params},
-            get_origin_request_id(api, api_request_id),
-            max_retries=global_args.max_retries,
-            base_delay=global_args.retry_delay,
-        )
-    finally:
-        proxy_state.release_prefiller(prefiller_idx, token_score)
-        proxy_state.release_prefiller_kv(prefiller_idx, token_score)
+    # Bind the allocation before the first await so concurrent callbacks share one P request.
+    if pending.dispatch is None:
+        pending.transfer_params = params
+        pending.dispatch = asyncio.create_task(_dispatch_prefill(pending, params))
+    elif pending.transfer_params != params:
+        raise HTTPException(status_code=409, detail="Conflicting KV transfer parameters for the active decode request")
+    await asyncio.shield(pending.dispatch)
 
 
 ######################################     profile     ######################################

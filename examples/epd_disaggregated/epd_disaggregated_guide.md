@@ -338,6 +338,13 @@ and the number of connected encoder, prefill, decode, and PD instances. It
 always returns HTTP 200 and does not aggregate instance health; check each
 instance's own `/health` endpoint (above) for readiness.
 
+During an active decode, repeated callbacks with the same request ID and KV
+allocation share a single prefill dispatch. A changed allocation returns
+HTTP 409. Once decode ends, the proxy releases its request state and late
+callbacks receive HTTP 404. For cache handoffs, the proxy retries connections
+that fail before sending the POST. A lost reply after dispatch leaves the
+operation's outcome uncertain.
+
 To stop the deployment, stop the proxy first so that no new request is
 admitted, then stop the D and P instances, and stop the E instance last. Send
 SIGTERM to each process (Ctrl+C in its terminal, or `kill <pid>`) and wait for
