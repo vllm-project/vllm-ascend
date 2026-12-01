@@ -224,11 +224,21 @@ TRITON_KERNEL_OVERRIDES: dict[str, Callable[..., Any]] = {
     # TypeError. Both branches checked numerically against upstream's
     # formulas on NPU (with and without bias); no bailing e2e exists
     # yet, so the coverage is unit-level, not model-level. The
-    # unbounded softplus branch keeps a pre-existing limit: at
-    # D=384 (BD=512) it exceeds NPU UB and fails to compile on A3,
-    # before and after this change. No caller takes that branch at
-    # that width -- bailing always passes ``lower_bound``, and the
-    # bounded branch compiles at every autotune config measured. The
+    # unbounded softplus branch keeps a pre-existing compile
+    # limit: for D>256 (BD>=512) it exceeds NPU UB and fails MLIR
+    # compilation on A3, before and after this change. D=257 is
+    # the smallest failing width and the base commit fails the
+    # same way. Nothing in code forbids that combination:
+    # bailing_moe_v3 passes ``lower_bound=None`` whenever
+    # ``kda_safe_gate`` is false, and the config default is
+    # false. Released checkpoints keep it away in practice --
+    # Ling-3.0-flash, -flash-base, -tiny-base-30T, and 3.1-flash
+    # all set head_dim=128 with kda_safe_gate=true. Supporting
+    # the unbounded branch above D=256 needs a kernel fix, not
+    # a wrapper or config change; it stays a separate follow-up
+    # because this change keeps kernel bodies byte-identical
+    # to base. The bounded branch compiles through D=512;
+    # D=1024 (BD=1024) is its own limit. The
     # other
     # two bailing calls are safe: ``safe_gate``/``lower_bound`` vanish
     # into upstream's own ``**kwargs`` on GPU (upstream never reads
