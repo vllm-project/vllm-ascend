@@ -21,7 +21,9 @@ def test_pack_rejects_unsupported_score_dtype(dtype, rows):
 @pytest.mark.parametrize("rows", [48, 127, 144, 152, 161])
 @pytest.mark.parametrize("column_stride", [1, 2])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-@pytest.mark.parametrize("id_case", ["zero", "digit_max", "digit_boundary", "id_max_minus_one", "id_max"])
+@pytest.mark.parametrize(
+    "id_case", ["zero", "digit_max", "digit_boundary", "encoded_sign_boundary", "id_max_minus_one", "id_max"]
+)
 def test_sorted_pack_exact_order_and_payload(rows, column_stride, dtype, id_case):
     torch.npu.set_device(0)
     world, rank, interleave, k = 8, 7, 768, 2048
@@ -32,6 +34,7 @@ def test_sorted_pack_exact_order_and_payload(rows, column_stride, dtype, id_case
         "zero": 0,
         "digit_max": (1 << 13) - 1,
         "digit_boundary": 1 << 13,
+        "encoded_sign_boundary": 1 << 19,
         "id_max_minus_one": (1 << 20) - 2,
         "id_max": (1 << 20) - 1,
     }[id_case]
