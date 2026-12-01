@@ -79,7 +79,6 @@
 
     | Model                | Support | Supported Hardware              | Doc |
     |----------------------|---------|----------------------------------|-----|
-    | Clef-Omni             | ✅      | Ascend 950DT (BF16, eager)       | [Structured Decisions Models](https://docs.vllm.ai/en/latest/models/structured_decisions_models/#clef-omni) |
     | Qwen3-Embedding       | 🔴      | Ascend 950DT&950PR Products      | [Qwen3-Embedding](../../tutorials/models/Qwen3-Embedding.md) |
     | Qwen3-VL-Embedding    | 🔴      | Ascend 950DT&950PR Products      | [Qwen3-VL-Embedding](../../tutorials/models/Qwen3-VL-Embedding.md) |
     | Qwen3-Reranker        | 🔴      | Ascend 950DT&950PR Products      | [Qwen3-Reranker](../../tutorials/models/Qwen3-Reranker.md) |
@@ -104,6 +103,30 @@
     | SigLIP2 | ✅ | FP16; text/image embedding | Atlas 300I Duo |🔵| [SigLIP2](../../tutorials/models/SigLIP2.md) |
     | Qwen3-Reranker  | 🔴 | FP16 | Atlas 300I Duo |🟡| [Qwen3-Reranker](../../tutorials/models/Qwen3-Reranker.md) |
     | Qwen3-VL-Reranker | 🔴 | FP16 | Atlas 300I Duo |🔵| [Qwen3-VL-Reranker](../../tutorials/models/Qwen3-VL-Reranker.md) |
+
+## Structured Decisions Models
+
+Structured decisions return a probability distribution over the options for each typed question. The table uses the architecture, read strategy, and task names from the [upstream Structured Decisions Models guide](https://docs.vllm.ai/en/latest/models/structured_decisions_models/). The Ascend references describe the hardware and features tested for each model.
+
+### Supported Models
+
+| Model | Architecture | Read strategy | Task | Head | Ascend validation |
+|-------|--------------|---------------|------|------|-------------------|
+| `Cloudflare/clef` | `ClefFlashForJointSchema` | `ClefFlashStrategy` | `token_classify` | `JointSchemaHead` | [CLEF and CLEF Flash validation](https://github.com/vllm-project/vllm-ascend/pull/21445) |
+| `Cloudflare/clef-flash` | `ClefFlashForJointSchema` | `ClefFlashStrategy` | `token_classify` | `JointSchemaHead` | [CLEF and CLEF Flash validation](https://github.com/vllm-project/vllm-ascend/pull/21445) |
+| `Cloudflare/clef-omni` | `ClefOmniForJointSchema` | `JointSchemaStrategy` | `token_classify` | `JointSchemaHead` | Ascend 950DT, BF16 eager, TP1. Text, PNG image, WAV audio, and MP4 video. |
+| `vllm-sr/d3` family | `D3ForSequenceClassification` | `D3Strategy` | `classify` | Linear (`score`) | [Decision 3.0 validation](https://github.com/vllm-project/vllm-ascend/pull/19804) |
+| `LiquidAI/d1-3B` | `Lfm2VlForConditionalGeneration` | `LiquidStrategy` | `generate` | LM token scores | [Liquid d1 validation](https://github.com/vllm-project/vllm-ascend/pull/22324) |
+
+### Online Serving
+
+Serve a checkpoint with a compatible vLLM and vLLM Ascend version. The [upstream System One endpoint guide](https://docs.vllm.ai/en/latest/models/structured_decisions_models/#typesafe-system-one-endpoint) describes the request format, question types, limits, and examples. The accepted media fields depend on the checkpoint.
+
+The following command uses the configuration validated for [Clef-Omni](https://docs.vllm.ai/en/latest/models/structured_decisions_models/#clef-omni). Send requests to `POST /v1/systemone`.
+
+```bash
+vllm serve Cloudflare/clef-omni --dtype bfloat16 --enforce-eager --max-model-len 4096
+```
 
 ## Multimodal Language Models
 
