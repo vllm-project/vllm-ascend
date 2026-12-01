@@ -161,7 +161,10 @@ def select_recurrent_pcp_tokens(
 ) -> torch.Tensor:
     selected = torch.index_select(tokens, 0, indices, out=out)
     if valid_mask is not None:
-        selected = selected.masked_fill(~valid_mask[:, None], 0)
+        invalid_rows = ~valid_mask[:, None]
+        if out is None:
+            return selected.masked_fill(invalid_rows, 0)
+        selected.masked_fill_(invalid_rows, 0)
     return selected
 
 

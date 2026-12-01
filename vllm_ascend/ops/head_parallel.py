@@ -120,6 +120,8 @@ class HeadParallelMergedColumnLinear(MergedColumnParallelLinear, HeadParallelCol
 class ReplicatedMergedColumnLinear(MergedColumnParallelLinear):
     """A merged projection with selected checkpoint shards replicated on every rank."""
 
+    tp_rank: int
+
     def __init__(
         self,
         input_size: int,

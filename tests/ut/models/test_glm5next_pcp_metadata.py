@@ -194,3 +194,17 @@ def test_shared_reorder_preserves_packed_and_masked_padding(monkeypatch):
     assert selected is out
     torch.testing.assert_close(selected, torch.tensor([[20.0], [10.0]]))
     torch.testing.assert_close(recurrent_pcp.pcp_scatter_tokens(masked_tokens, 2, "kda"), torch.tensor([[20.0], [0.0]]))
+
+
+def test_select_recurrent_pcp_tokens_masks_output_buffer_in_place():
+    tokens = torch.tensor([[10.0], [20.0]])
+    indices = torch.tensor([1, 0])
+    valid_mask = torch.tensor([True, False])
+    out = torch.empty_like(tokens)
+    out_address = out.data_ptr()
+
+    selected = recurrent_pcp.select_recurrent_pcp_tokens(tokens, indices, valid_mask, out=out)
+
+    torch.testing.assert_close(out, torch.tensor([[20.0], [0.0]]))
+    assert selected is out
+    assert selected.data_ptr() == out_address
