@@ -21,7 +21,6 @@ HOIST_BM_CAP = 32
 # Larger reported capacities do not expand the calibrated budget or mode scope.
 CALIBRATED_UB_BYTES = 192 * 1024
 GENERAL_MAX_BLOCK_N = 512
-GENERAL_HOIST_MAX_BLOCK_N = 128
 WIDE_FT_MAX_N_GROUP = 8192
 WIDE_FP16_BLOCK_N = 1024
 
@@ -155,7 +154,7 @@ def _select_layernorm_launch(
 
     bn = 1 << (N_group - 1).bit_length()
     general = base_eligible and bn <= GENERAL_MAX_BLOCK_N
-    general_hoist = hoist_eligible and bn <= GENERAL_HOIST_MAX_BLOCK_N
+    general_hoist = hoist_eligible and bn <= GENERAL_MAX_BLOCK_N
     post_rms = (
         wide_rms_mode == "bf16_post_gate"
         and bn <= WIDE_FT_MAX_N_GROUP
@@ -181,7 +180,7 @@ def _select_layernorm_launch(
     base_bm = _select_block_m(bn, element_size, has_gate, has_bias, norm_before_gate, hoist=False)
     hoist_bm = (
         _select_block_m(bn, element_size, has_gate, has_bias, norm_before_gate, hoist=True)
-        if general_hoist or post_rms
+        if general_hoist or post_rms or pre_rms
         else None
     )
     if not _offsets_fit(M, bn, base_bm, strides):

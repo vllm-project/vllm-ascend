@@ -164,7 +164,7 @@ class SelectorTests(unittest.TestCase):
             self.assertEqual(m._estimate_ub_bytes(16, 512, 4, True, bias, False, hoist=False), kib * 1024)
             self.assertEqual(
                 self.select(639, 512, element_size=4, has_bias=bias, norm_before_gate=False),
-                m.LaunchSpec("FT_BASE", 16),
+                m.LaunchSpec("FT_PERSIST_HOIST", 8),
             )
 
     def test_known_resource_negatives_and_no_bm1_clamp(self):
@@ -185,7 +185,8 @@ class SelectorTests(unittest.TestCase):
         for width in (513, 1025, 8193):
             self.assertEqual(self.select(20449, width), m.LaunchSpec("FT_BASE", 64))
         self.assertEqual(
-            self.select(65, 1024, wide_rms_mode="fp16_pre_gate", norm_before_gate=False), m.LaunchSpec("FT_BASE", 8)
+            self.select(65, 1024, wide_rms_mode="fp16_pre_gate", norm_before_gate=False),
+            m.LaunchSpec("FT_PERSIST_HOIST", 4),
         )
         self.assertEqual(
             self.select(639, 1025, wide_rms_mode="fp16_pre_gate", norm_before_gate=False), m.LaunchSpec("FT_BASE", 64)
@@ -196,6 +197,21 @@ class SelectorTests(unittest.TestCase):
             )
         self.assertEqual(self.select(639, base_eligible=False, hoist_eligible=False), m.LaunchSpec("FT_BASE", 64))
         self.assertEqual(self.select(639, element_size=8), m.LaunchSpec("FT_BASE", 64))
+
+    def test_expanded_modes_share_resource_and_workload_selection(self):
+        m = self.mod
+        for width, before, at, base, hoist in ((192, 144, 145, 16, 16), (384, 72, 73, 16, 8)):
+            for rows, impl, bm in ((before, "FT_BASE", base), (at, "FT_PERSIST_HOIST", hoist)):
+                self.assertEqual(
+                    self.select(rows, width, has_bias=True, norm_before_gate=False), m.LaunchSpec(impl, bm)
+                )
+        for rows, impl, bm in ((36, "FT_BASE", 8), (37, "FT_PERSIST_HOIST", 4)):
+            self.assertEqual(
+                self.select(rows, 1024, wide_rms_mode="fp16_pre_gate", norm_before_gate=False),
+                m.LaunchSpec(impl, bm),
+            )
+        self.assertEqual(self.select(639, 512, has_gate=False, has_bias=True), m.LaunchSpec("FT_PERSIST_HOIST", 8))
+        self.assertEqual(self.select(639, 512, hoist_eligible=False), m.LaunchSpec("FT_BASE", 16))
 
     def test_base_and_hoist_qualification_are_independent(self):
         m = self.mod

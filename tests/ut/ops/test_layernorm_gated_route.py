@@ -383,7 +383,7 @@ class WrapperRouteTests(unittest.TestCase):
             (128, 65, "bfloat16", "float32", None, 16, False),
             (128, 639, "bfloat16", "float32", None, 32, True),
             (127, 639, "bfloat16", "float32", "float32", 32, True),
-            (192, 639, "bfloat16", "float32", None, 16, False),
+            (192, 639, "bfloat16", "float32", None, 16, True),
             (512, 65, "bfloat16", "float32", "float32", 16, False),
             (127, 639, "bfloat16", "bfloat16", "float32", 32, True),
             (127, 639, "bfloat16", "float32", "bfloat16", 32, True),
@@ -452,7 +452,7 @@ class WrapperRouteTests(unittest.TestCase):
         for rows, width, dtype, norm_before_gate, kernel, block_m, block_n in (
             (36, 513, "bfloat16", True, "_layer_norm_fwd_1pass_kernel_npu", 8, 1024),
             (37, 513, "bfloat16", True, "_layer_norm_fwd_persistent_hoist_kernel_npu", 4, 1024),
-            (65, 1024, "float16", False, "_layer_norm_fwd_1pass_kernel_npu", 8, 1024),
+            (65, 1024, "float16", False, "_layer_norm_fwd_persistent_hoist_kernel_npu", 4, 1024),
             (144, 192, "bfloat16", True, "_layer_norm_fwd_1pass_kernel_npu", 16, 256),
             (145, 192, "bfloat16", True, "_layer_norm_fwd_persistent_hoist_kernel_npu", 16, 256),
             (145, 256, "bfloat16", True, "_layer_norm_fwd_persistent_hoist_kernel_npu", 16, 256),
@@ -488,17 +488,12 @@ class WrapperRouteTests(unittest.TestCase):
         x = _FakeTensor((65, 513), "bfloat16")
         weight = _FakeTensor((513,), "bfloat16")
         z = _FakeTensor(x.shape, x.dtype)
-        padded_z = _FakeTensor(x.shape, x.dtype)
-        padded_z.stride = lambda dim: 1 if dim == -1 else 520
         for case, overrides in (
             ("sigmoid", {"activation": "sigmoid"}),
             ("LayerNorm", {"is_rms_norm": False}),
             ("bias", {"bias": weight}),
             ("no gate", {"z": None}),
             ("opposite gate order", {"norm_before_gate": False}),
-            ("caller output", {"out": _FakeTensor(x.shape, x.dtype)}),
-            ("padded gate", {"z": padded_z}),
-            ("mixed dtype", {"weight": _FakeTensor(weight.shape, "float32")}),
         ):
             with self.subTest(case=case):
                 options = {"z": z, "weight": weight, "bias": None, "is_rms_norm": True}
@@ -515,9 +510,9 @@ class WrapperRouteTests(unittest.TestCase):
         name, _, _, kwargs = launches[-1]
         self.assertEqual(name, "_layer_norm_fwd_1pass_kernel_npu")
         self.assertEqual((kwargs["BLOCK_M"], kwargs["BLOCK_N"]), (64, 2048))
-        self.assertEqual(state["ub_getter_calls"], 9)
+        self.assertEqual(state["ub_getter_calls"], 6)
 
-    def test_bn256_hoist_preserves_semantic_and_resource_guards(self):
+    def test_general_bn256_hoist_and_resource_guards(self):
         layer, state, launches, saved = _load_layernorm_with_fakes()
         self.addCleanup(_unload_layernorm_fakes, saved)
         x = _FakeTensor((625, 192), "bfloat16")
@@ -539,14 +534,42 @@ class WrapperRouteTests(unittest.TestCase):
                 options = {"weight": weight, "bias": None, "z": z, "is_rms_norm": True}
                 options.update(overrides)
                 layer.layer_norm_fwd_npu(x, eps=1e-5, **options)
-                self.assertEqual(launches[-1][0], "_layer_norm_fwd_1pass_kernel_npu")
-                self.assertEqual(launches[-1][3]["BLOCK_M"], 16)
+                self.assertEqual(launches[-1][0], "_layer_norm_fwd_persistent_hoist_kernel_npu")
+                self.assertEqual(launches[-1][3]["BLOCK_M"], 32 if overrides.get("z", z) is None else 16)
         for cores, ub_bytes, expected_bm in ((48, 196607, 64), (40, 196607, 64)):
             with self.subTest(cores=cores, ub_bytes=ub_bytes):
                 state.update(vector_cores=cores, ub_size=ub_bytes)
                 layer.layer_norm_fwd_npu(x, weight, None, 1e-5, z=z, is_rms_norm=True)
                 self.assertEqual(launches[-1][0], "_layer_norm_fwd_1pass_kernel_npu")
                 self.assertEqual(launches[-1][3]["BLOCK_M"], expected_bm)
+
+    def test_wide_parameter_precision_strides_and_caller_output(self):
+        layer, _, launches, saved = _load_layernorm_with_fakes()
+        self.addCleanup(_unload_layernorm_fakes, saved)
+        for rows, width, dtype, post, bm, hoist in (
+            (36, 513, "bfloat16", True, 8, False),
+            (37, 513, "bfloat16", True, 4, True),
+            (19, 1025, "bfloat16", True, 2, True),
+            (10, 2049, "bfloat16", True, 1, True),
+            (65, 4097, "bfloat16", True, 1, False),
+            (36, 1024, "float16", False, 8, False),
+            (37, 1024, "float16", False, 4, True),
+        ):
+            with self.subTest(rows=rows, width=width, dtype=dtype):
+                x = _FakeTensor((rows, width), dtype, row_stride=width + 16)
+                z = _FakeTensor(x.shape, dtype, row_stride=width + 32)
+                out = _FakeTensor(x.shape, dtype, row_stride=width + 48)
+                w = _FakeTensor((width,), "float32")
+                result = layer.layer_norm_fwd_npu(
+                    x, w, None, 1e-6, z=z, out=out, norm_before_gate=post, is_rms_norm=True
+                )
+                name, grid, args, kw = launches[-1]
+                self.assertEqual("persistent_hoist" in name, hoist)
+                self.assertEqual(kw["BLOCK_M"], bm)
+                self.assertEqual(args[7:10], (width + 16, width + 48, width + 32))
+                self.assertIs(args[2], w)
+                self.assertIs(result[0], out)
+                self.assertEqual(grid, (min(40, (rows + bm - 1) // bm),) if hoist else ((rows + bm - 1) // bm, 1))
 
     def test_public_grid_uses_runtime_cores_and_available_tiles(self):
         layer, state, launches, saved = _load_layernorm_with_fakes()

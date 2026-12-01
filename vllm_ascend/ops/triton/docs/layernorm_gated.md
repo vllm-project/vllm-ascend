@@ -43,7 +43,7 @@
 
 Within the single-group resource envelope, both kernels use the same candidate-selection procedure: choose the largest power-of-two BM whose estimated working set fits the 192 KiB calibrated budget. BASE and HOIST have empirical BM caps of 16 and 32. Larger reported UB capacities do not increase the budget or widen qualification.
 
-The general BASE scope is `BLOCK_N <= 512`; general HOIST scope is `BLOCK_N <= 128`. These scopes preserve LayerNorm/RMSNorm, optional gate/bias, both gate orders, all activation names, existing row strides and caller-provided `out`, with a matching supported floating dtype for `x`, `z` and `out`. Both routes independently accept `weight` and optional `bias` in the activation dtype or FP32; their width and resource eligibility are checked separately. Wider scopes require bias-free RMSNorm with SiLU gating (`swish` or `silu`), matching native dtypes for `x`, `weight` and `z`, contiguous rows for `x` and `z`, and an output allocated by the wrapper. BF16 normalize-then-gate extends through `BLOCK_N=8192`; FP16 gate-then-normalize extends BASE through `BLOCK_N=1024` without HOIST at that width.
+The general BASE and HOIST scope is `BLOCK_N <= 512`. These scopes preserve LayerNorm/RMSNorm, optional gate/bias, both gate orders, all activation names, existing row strides and caller-provided `out`, with a matching supported floating dtype for `x`, `z` and `out`. Both routes independently accept `weight` and optional `bias` in the activation dtype or FP32; their width and resource eligibility are checked separately. Wider scopes require bias-free RMSNorm with SiLU gating (`swish` or `silu`): BF16 normalize-then-gate extends through `BLOCK_N=8192`, and FP16 gate-then-normalize extends through `BLOCK_N=1024`. Weight may independently use activation precision or FP32. Existing unit inner strides and non-overlapping caller-provided output are supported; actual row strides remain subject to padded-offset checks.
 
 For BF16 RMSNorm with SiLU post-gating, the model produces the following tiles. This table describes formula outputs; it is not a dispatch lookup table.
 
@@ -57,7 +57,7 @@ For BF16 RMSNorm with SiLU post-gating, the model produces the following tiles. 
 | 4096 | 2 | 1 | 10 |
 | 8192 | 1 | — | — |
 
-FP16 pre-gate RMSNorm at `BLOCK_N=1024` uses BASE/BM8. `BLOCK_N` is `N_group` rounded up to a power of two. BASE and HOIST each check their own padded row/column offsets using the actual operand strides. If even BM1 does not fit the estimate, the candidate is unavailable; there is no forced BM1 clamp. This naturally excludes HOIST at BN8192 in the qualified BF16 mode.
+FP16 pre-gate RMSNorm at `BLOCK_N=1024` has BASE/BM8 and HOIST/BM4 candidates and uses the same workload cutoff. `BLOCK_N` is `N_group` rounded up to a power of two. BASE and HOIST each check their own padded row/column offsets using the actual operand strides. If even BM1 does not fit the estimate, the candidate is unavailable; there is no forced BM1 clamp. This naturally excludes HOIST at BN8192 in the qualified BF16 mode.
 
 The byte estimate uses `F=4*BM*BN` for one FP32 matrix, `V=4*BN` for a parameter vector, and `C=element_size*BM*BN` for FP16/BF16 conversion. Native FP32 activations use `C=0` because their loading work set is already counted in `F`. FP32 weights do not change BF16/FP16 activation conversion costs: parameter vectors compute in FP32 regardless of storage precision. With `z`, `b` and `p` denoting gate, bias and normalize-before-gate flags:
 
@@ -111,6 +111,7 @@ The following finite regressions use Ascend910B3 with 40 vector cores and two se
 | `5331b39cc` | Independent activation/parameter precision, both gate orders, BASE-only and qualified mixed-parameter HOIST | 22/22 passed |
 | `5331b39cc` | Native parameters, narrow-width cutoffs, wide small-BM routes, FP32, strided/caller output | 18/18 passed |
 | `41ab563b9` | LayerNorm column tails at N127/N384, pre/post gate, BASE/HOIST, mixed parameters and strided/caller output | 16/16 passed |
+| `f41228237` | Narrow mixed-parameter HOIST, both gate orders, column tails and strided/caller output | 24/24 passed |
 
 The column-tail source also passed eight local compile-only specializations targeting B3. Compilation and device numerics are separate checks. The two earlier regressions remain attributed to their tested source; they are not additional reruns of the corrected kernels. The numerical conclusions come from the returned device summaries; the full target tensor/log trees were not independently rechecked locally. No new performance measurements were taken in these three regressions.
 

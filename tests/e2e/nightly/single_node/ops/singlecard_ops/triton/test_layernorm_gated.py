@@ -305,7 +305,7 @@ def test_layer_norm_fwd_npu_hoist_routes(
         (73, 512, torch.bfloat16, True, 16, 8),
         (36, 513, torch.bfloat16, True, 8, 4),
         (37, 513, torch.bfloat16, True, 8, 4),
-        (65, 1024, torch.float16, False, 8, None),
+        (65, 1024, torch.float16, False, 8, 4),
         (18, 1025, torch.bfloat16, True, 4, 2),
         (19, 1025, torch.bfloat16, True, 4, 2),
         (9, 2049, torch.bfloat16, True, 2, 1),
@@ -381,53 +381,88 @@ def test_layer_norm_fwd_npu_strided_hoist_caller_out(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("rows", "width", "dtype", "w_dtype", "b_dtype", "post", "rms", "hoist_bm", "caller_out", "padding"),
+    (
+        "rows",
+        "width",
+        "dtype",
+        "w_dtype",
+        "b_dtype",
+        "post",
+        "rms",
+        "hoist_bm",
+        "caller_out",
+        "padding",
+        "base_bm",
+        "has_gate",
+    ),
     [
-        (128, 128, torch.bfloat16, torch.float32, None, True, True, 32, True, (0, 0, 0)),
-        (639, 128, torch.bfloat16, torch.float32, None, True, True, 32, False, (0, 0, 0)),
-        (639, 127, torch.bfloat16, torch.float32, None, False, True, 32, False, (0, 0, 0)),
-        (639, 127, torch.bfloat16, torch.float32, torch.float32, False, False, 32, False, (0, 0, 0)),
-        (65, 192, torch.bfloat16, torch.float32, None, True, True, None, True, (0, 0, 0)),
-        (65, 512, torch.bfloat16, torch.float32, None, False, True, None, False, (0, 0, 0)),
-        (65, 384, torch.bfloat16, torch.float32, torch.float32, True, False, None, True, (16, 32, 48)),
-        (65, 512, torch.bfloat16, torch.bfloat16, torch.float32, False, False, None, False, (0, 0, 0)),
-        (65, 512, torch.bfloat16, torch.float32, torch.bfloat16, False, False, None, False, (0, 0, 0)),
-        (65, 512, torch.float16, torch.float32, None, False, True, None, False, (0, 0, 0)),
-        (65, 512, torch.float16, torch.float32, torch.float32, True, False, None, False, (0, 0, 0)),
-        (2561, 127, torch.float16, torch.float32, None, False, True, 32, False, (0, 0, 0)),
-        (2561, 128, torch.float16, torch.float32, None, True, True, 32, False, (0, 0, 0)),
-        (2561, 127, torch.float16, torch.float32, torch.float32, False, False, 32, False, (0, 0, 0)),
-        (2561, 128, torch.float16, torch.float32, torch.float32, True, False, 32, True, (16, 32, 48)),
-        (2561, 127, torch.bfloat16, torch.bfloat16, torch.float32, False, False, 32, False, (0, 0, 0)),
-        (2561, 128, torch.bfloat16, torch.bfloat16, torch.float32, True, False, 32, False, (0, 0, 0)),
-        (2561, 127, torch.bfloat16, torch.float32, torch.bfloat16, False, False, 32, False, (0, 0, 0)),
-        (2561, 128, torch.bfloat16, torch.float32, torch.bfloat16, True, False, 32, False, (0, 0, 0)),
-        (2561, 127, torch.float16, torch.float16, torch.float32, False, False, 32, False, (0, 0, 0)),
-        (2561, 128, torch.float16, torch.float16, torch.float32, True, False, 32, False, (0, 0, 0)),
-        (2561, 127, torch.float16, torch.float32, torch.float16, False, False, 32, False, (0, 0, 0)),
-        (2561, 128, torch.float16, torch.float32, torch.float16, True, False, 32, False, (0, 0, 0)),
+        (128, 128, torch.bfloat16, torch.float32, None, True, True, 32, True, (0, 0, 0), 16, True),
+        (639, 128, torch.bfloat16, torch.float32, None, True, True, 32, False, (0, 0, 0), 16, True),
+        (639, 127, torch.bfloat16, torch.float32, None, False, True, 32, False, (0, 0, 0), 16, True),
+        (639, 127, torch.bfloat16, torch.float32, torch.float32, False, False, 32, False, (0, 0, 0), 16, True),
+        (65, 192, torch.bfloat16, torch.float32, None, True, True, 16, True, (0, 0, 0), 16, True),
+        (65, 512, torch.bfloat16, torch.float32, None, False, True, 8, False, (0, 0, 0), 16, True),
+        (65, 384, torch.bfloat16, torch.float32, torch.float32, True, False, 8, True, (16, 32, 48), 16, True),
+        (65, 512, torch.bfloat16, torch.bfloat16, torch.float32, False, False, 8, False, (0, 0, 0), 16, True),
+        (65, 512, torch.bfloat16, torch.float32, torch.bfloat16, False, False, 8, False, (0, 0, 0), 16, True),
+        (65, 512, torch.float16, torch.float32, None, False, True, 8, False, (0, 0, 0), 16, True),
+        (65, 512, torch.float16, torch.float32, torch.float32, True, False, 8, False, (0, 0, 0), 16, True),
+        (2561, 127, torch.float16, torch.float32, None, False, True, 32, False, (0, 0, 0), 16, True),
+        (2561, 128, torch.float16, torch.float32, None, True, True, 32, False, (0, 0, 0), 16, True),
+        (2561, 127, torch.float16, torch.float32, torch.float32, False, False, 32, False, (0, 0, 0), 16, True),
+        (2561, 128, torch.float16, torch.float32, torch.float32, True, False, 32, True, (16, 32, 48), 16, True),
+        (2561, 127, torch.bfloat16, torch.bfloat16, torch.float32, False, False, 32, False, (0, 0, 0), 16, True),
+        (2561, 128, torch.bfloat16, torch.bfloat16, torch.float32, True, False, 32, False, (0, 0, 0), 16, True),
+        (2561, 127, torch.bfloat16, torch.float32, torch.bfloat16, False, False, 32, False, (0, 0, 0), 16, True),
+        (2561, 128, torch.bfloat16, torch.float32, torch.bfloat16, True, False, 32, False, (0, 0, 0), 16, True),
+        (2561, 127, torch.float16, torch.float16, torch.float32, False, False, 32, False, (0, 0, 0), 16, True),
+        (2561, 128, torch.float16, torch.float16, torch.float32, True, False, 32, False, (0, 0, 0), 16, True),
+        (2561, 127, torch.float16, torch.float32, torch.float16, False, False, 32, False, (0, 0, 0), 16, True),
+        (2561, 128, torch.float16, torch.float32, torch.float16, True, False, 32, False, (0, 0, 0), 16, True),
+        (2561, 192, torch.float16, torch.float32, None, False, True, 16, False, (0, 0, 0), 16, True),
+        (2561, 384, torch.float16, torch.float32, torch.float32, True, False, 8, False, (0, 0, 0), 16, True),
+        (73, 384, torch.bfloat16, torch.bfloat16, torch.float32, False, False, 8, False, (0, 0, 0), 16, True),
+        (2561, 192, torch.bfloat16, torch.float32, torch.bfloat16, True, False, 16, False, (0, 0, 0), 16, True),
+        (2561, 384, torch.float16, torch.float16, torch.float32, True, False, 8, False, (0, 0, 0), 16, True),
+        (145, 192, torch.float16, torch.float32, torch.float16, False, False, 16, False, (0, 0, 0), 16, True),
+        (2561, 192, torch.float32, torch.float32, torch.float32, False, False, 16, False, (0, 0, 0), 16, True),
+        (2561, 384, torch.float32, torch.float32, torch.float32, False, False, 8, False, (0, 0, 0), 16, True),
+        (2561, 384, torch.bfloat16, torch.bfloat16, torch.bfloat16, True, False, 8, False, (0, 0, 0), 16, False),
+        (2561, 384, torch.float16, torch.float16, None, True, True, 8, False, (0, 0, 0), 16, True),
+        (2561, 513, torch.float16, torch.float16, None, False, True, 4, False, (0, 0, 0), 8, True),
+        (2561, 1024, torch.float16, torch.float32, None, False, True, 4, False, (0, 0, 0), 8, True),
+        (36, 513, torch.bfloat16, torch.float32, None, True, True, 4, True, (0, 0, 0), 8, True),
+        (19, 1025, torch.bfloat16, torch.float32, None, True, True, 2, True, (16, 32, 48), 4, True),
+        (10, 2049, torch.bfloat16, torch.float32, None, True, True, 1, True, (16, 32, 48), 2, True),
+        (65, 4097, torch.bfloat16, torch.float32, None, True, True, None, True, (0, 0, 0), 1, True),
+        (37, 513, torch.bfloat16, torch.float32, None, True, True, 4, False, (16, 32, 0), 8, True),
+        (36, 1024, torch.float16, torch.float32, None, False, True, 4, True, (16, 32, 48), 8, True),
+        (144, 192, torch.float16, torch.float32, torch.float16, False, False, 16, False, (0, 0, 0), 16, True),
+        (72, 384, torch.bfloat16, torch.bfloat16, torch.float32, False, False, 8, False, (0, 0, 0), 16, True),
     ],
 )
 @pytest.mark.parametrize("seed", [32744904, 32744905])
 @torch.inference_mode()
 def test_layer_norm_fwd_npu_mixed_parameter_precision(
-    rows, width, dtype, w_dtype, b_dtype, post, rms, hoist_bm, caller_out, padding, seed, monkeypatch
+    rows, width, dtype, w_dtype, b_dtype, post, rms, hoist_bm, caller_out, padding, base_bm, has_gate, seed, monkeypatch
 ):
     vector_cores = get_vectorcore_num()
     if get_ub_size_bytes() < 192 * 1024:
         pytest.skip("Adaptive routes require at least 192 KiB UB")
     hoist = hoist_bm is not None and 4 * ((rows + hoist_bm - 1) // hoist_bm) >= vector_cores
-    bm = hoist_bm if hoist else 16
+    bm = hoist_bm if hoist else base_bm
     generator = torch.Generator(device="cpu").manual_seed(seed)
     x_storage = torch.randn((rows, width + padding[0]), generator=generator, dtype=dtype).to(DEVICE)
-    z_storage = torch.randn((rows, width + padding[1]), generator=generator, dtype=dtype).to(DEVICE)
-    x, z = x_storage[:, :width], z_storage[:, :width]
+    z_storage = (
+        torch.randn((rows, width + padding[1]), generator=generator, dtype=dtype).to(DEVICE) if has_gate else None
+    )
+    x, z = x_storage[:, :width], z_storage[:, :width] if has_gate else None
     # Parameter dtype is deliberately independent; never round FP32 W/B to X.
     weight = torch.randn(width, generator=generator, dtype=w_dtype).to(DEVICE)
     bias = torch.randn(width, generator=generator, dtype=b_dtype).to(DEVICE) if b_dtype is not None else None
     out_storage = torch.full((rows, width + padding[2]), 123.0, dtype=dtype, device=DEVICE) if caller_out else None
     out = out_storage[:, :width] if caller_out else None
-    x_before, z_before = x_storage.clone(), z_storage.clone()
+    x_before, z_before = x_storage.clone(), z_storage.clone() if has_gate else None
     w_before, b_before = weight.clone(), bias.clone() if bias is not None else None
     base = _KernelLaunchRecorder(layernorm_gated._layer_norm_fwd_1pass_kernel_npu)
     persistent = _KernelLaunchRecorder(layernorm_gated._layer_norm_fwd_persistent_hoist_kernel_npu)
@@ -443,7 +478,9 @@ def test_layer_norm_fwd_npu_mixed_parameter_precision(
     assert selected.launch_kwargs[0]["BLOCK_N"] == 1 << (width - 1).bit_length()
     args = selected.launch_args[0]
     assert args[0] is x and args[2] is weight and args[3] is bias and args[4] is z
-    assert (x.dtype, z.dtype, actual.dtype) == (dtype, dtype, dtype)
+    assert (x.dtype, actual.dtype) == (dtype, dtype)
+    if has_gate:
+        assert z.dtype == dtype
     assert weight.dtype == w_dtype
     assert_reference_accuracy(actual, expected)
     assert_reference_accuracy(rstd, expected_rstd)
@@ -451,7 +488,9 @@ def test_layer_norm_fwd_npu_mixed_parameter_precision(
         assert mean is expected_mean is None
     else:
         assert_reference_accuracy(mean, expected_mean)
-    assert torch.equal(x_storage, x_before) and torch.equal(z_storage, z_before)
+    assert torch.equal(x_storage, x_before)
+    if has_gate:
+        assert torch.equal(z_storage, z_before)
     assert torch.equal(weight, w_before)
     if bias is not None:
         assert bias.dtype == b_dtype and torch.equal(bias, b_before)

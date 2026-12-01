@@ -243,7 +243,6 @@ def layer_norm_fwd_npu(
     wide_rms_mode: WideRmsMode | None = None
     base_eligible = False
     hoist_eligible = False
-    caller_out = out is not None
     if ngroups == 1 and getattr(getattr(x, "device", None), "type", None) == "npu":
         # Reuse the worker's existing property initialization contract.
         runtime_p = get_vectorcore_num()
@@ -253,7 +252,6 @@ def layer_norm_fwd_npu(
             and (z is None or z.dtype == x.dtype)
             and (out is None or out.dtype == x.dtype)
         )
-        native_parameters = weight.dtype == x.dtype and (bias is None or bias.dtype == x.dtype)
         # Both routes accept native or FP32 scale/bias independently of activation
         # precision. Keep X/Z/out native; do not cast caller tensors.
         base_eligible = (
@@ -262,18 +260,15 @@ def layer_norm_fwd_npu(
             and (bias is None or bias.dtype in (x.dtype, torch.float32))
         )
         # Width and resource eligibility remain separate in the selector;
-        # wider RMS routes below still require matching native parameters.
+        # wider RMS routes retain their dtype, gate-order and activation scope.
         hoist_eligible = base_eligible
         if (
-            activations_eligible
-            and native_parameters
+            base_eligible
             and group_size <= WIDE_FT_MAX_N_GROUP
             and is_rms_norm
             and activation_id == _ACTIVATION_SWISH
             and bias is None
-            and not caller_out
             and z is not None
-            and x.stride(0) == z.stride(0) == N
         ):
             if x.dtype == torch.bfloat16 and norm_before_gate:
                 wide_rms_mode = "bf16_post_gate"
