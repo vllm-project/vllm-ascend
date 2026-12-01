@@ -680,7 +680,9 @@ def rope_forward_triton_siso(
 
     if cos_sin_cache is not None and positions is not None:
         assert positions.shape[0] == num_tokens
-        assert rope_dim <= head_dim
+        if rope_dim == -1:
+            rope_dim = cos_sin_cache.shape[-1]
+        assert 0 < rope_dim <= head_dim and rope_dim % 2 == 0
         pad_rope_dim = triton.next_power_of_2(rope_dim)
         _triton_rope_siso[(n_row,)](
             qk,
@@ -710,7 +712,7 @@ def rope_forward_triton_siso(
             # If rope_dim is not specified, we assume that input cos/sin is not
             # duplicated to rope_dim, which means rope_dim == cos.shape[-1] * 2
             rope_dim = cos.shape[-1] * 2
-        assert rope_dim <= head_dim
+        assert 0 < rope_dim <= head_dim and rope_dim % 2 == 0
         pad_rope_dim = triton.next_power_of_2(rope_dim)
         _triton_rope_siso[(n_row,)](
             qk,

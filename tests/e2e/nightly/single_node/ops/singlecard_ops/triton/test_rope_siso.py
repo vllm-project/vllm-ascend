@@ -26,9 +26,10 @@ def _siso_reference(query, cos, sin, rotary_dim, is_neox_style):
 @pytest.mark.parametrize("is_neox_style", [True, False])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("rotary_dim", [64, 96, 128])
-@pytest.mark.parametrize("mode", ["default", "sentinel", "explicit", "cache"])
+@pytest.mark.parametrize("dimension_arg", ["omitted", "sentinel", "explicit"])
+@pytest.mark.parametrize("input_mode", ["separate", "cache"])
 @torch.inference_mode()
-def test_rope_siso_dimension_modes(is_neox_style, dtype, rotary_dim, mode):
+def test_rope_siso_dimension_modes(is_neox_style, dtype, rotary_dim, input_mode, dimension_arg):
     # Keep the head count small to avoid the separate large-head UB limit.
     generator = torch.Generator(device="cpu").manual_seed(0)
     query = torch.randn(4, 2, 128, generator=generator, dtype=dtype, device="cpu")
@@ -38,12 +39,14 @@ def test_rope_siso_dimension_modes(is_neox_style, dtype, rotary_dim, mode):
     expected = _siso_reference(query, cos, sin, rotary_dim, is_neox_style)
     actual_input = query.to("npu:0")
     kwargs = {"is_neox_style": is_neox_style}
-    if mode == "cache":
-        kwargs.update(cos_sin_cache=cache.to("npu:0"), positions=positions.to("npu:0"), rope_dim=rotary_dim)
+    if input_mode == "cache":
+        kwargs.update(cos_sin_cache=cache.to("npu:0"), positions=positions.to("npu:0"))
     else:
         kwargs.update(cos=cos.to("npu:0"), sin=sin.to("npu:0"))
-        if mode != "default":
-            kwargs["rope_dim"] = -1 if mode == "sentinel" else rotary_dim
+    if dimension_arg == "sentinel":
+        kwargs["rope_dim"] = -1
+    elif dimension_arg == "explicit":
+        kwargs["rope_dim"] = rotary_dim
     actual = rope_forward_triton_siso(actual_input, **kwargs)
     assert actual.data_ptr() == actual_input.data_ptr()
     actual_cpu = actual.cpu()

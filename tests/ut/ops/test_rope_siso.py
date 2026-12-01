@@ -4,7 +4,7 @@
 
 import unittest
 from contextlib import ExitStack
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import torch
 
@@ -23,43 +23,72 @@ class TestRopeSiso(unittest.TestCase):
             )
         )
         self.qk = torch.empty(4, 2, 128, device="cpu")
+        self.positions = torch.arange(4, device="cpu")
 
-    def test_default_dimension_is_resolved_before_padding(self):
-        for rotary_dim in (64, 96, 128):
-            for shape in ((4, rotary_dim // 2), (4, 2, rotary_dim // 4)):
-                with self.subTest(rotary_dim=rotary_dim, shape=shape):
-                    cos = torch.empty(shape, device="cpu")
-                    out = rope.rope_forward_triton_siso(self.qk, cos, torch.empty_like(cos))
-                    args = self.kernel.__getitem__.return_value.call_args.args
-                    self.assertIs(out, self.qk)
-                    self.assertEqual(args[12], rotary_dim)
-                    self.assertEqual(args[14], 1 << (rotary_dim - 1).bit_length())
-        self.assertNotIn(-1, [call.args[0] for call in self.padding.call_args_list])
+    def launch(self, **kwargs):
+        self.padding.reset_mock()
+        self.kernel.reset_mock()
+        rope.rope_forward_triton_siso(self.qk, **kwargs)
+        self.kernel.__getitem__.return_value.assert_called_once()
+        self.assertNotIn(call(-1), self.padding.call_args_list)
+        return self.kernel.__getitem__.return_value.call_args
 
-    def test_inferred_dimension_cannot_exceed_head_dimension(self):
+    def test_default_dimension_uses_reshaped_row_width(self):
+        cos = torch.empty(4, 2, 24, device="cpu")
+        for kwargs in ({}, {"rope_dim": -1}):
+            with self.subTest(**kwargs):
+                launch = self.launch(cos=cos, sin=cos, **kwargs)
+                self.assertEqual((launch.args[12], launch.args[14]), (96, 128))
+
+    def test_complete_cache_pair_takes_precedence(self):
+        cache = torch.empty(8, 64, device="cpu")
         cos = torch.empty(4, 80, device="cpu")
+        for kwargs, expected_dim in (({}, 64), ({"rope_dim": -1}, 64), ({"rope_dim": 32}, 32)):
+            with self.subTest(**kwargs):
+                launch = self.launch(cos=cos, sin=cos, cos_sin_cache=cache, positions=self.positions, **kwargs)
+                self.assertTrue(launch.kwargs["USE_COS_SIN"])
+                self.assertIs(launch.args[6], cache)
+                self.assertEqual((launch.args[12], launch.args[14]), (expected_dim, expected_dim))
+
+    def test_explicit_separate_dimension_with_incomplete_cache_pair(self):
+        cos = torch.empty(4, 64, device="cpu")
+        cache = torch.empty(8, 96, device="cpu")
+        for partial_cache in ({"cos_sin_cache": cache}, {"positions": self.positions}):
+            with self.subTest(supplied=list(partial_cache)):
+                launch = self.launch(cos=cos, sin=cos, rope_dim=64, **partial_cache)
+                self.assertFalse(launch.kwargs["USE_COS_SIN"])
+                self.assertEqual((launch.args[12], launch.args[14]), (64, 64))
+
+    def assert_dimension_rejected(self, dimension, **kwargs):
+        self.kernel.reset_mock()
+        self.padding.reset_mock()
         with self.assertRaises(AssertionError):
-            rope.rope_forward_triton_siso(self.qk, cos, torch.empty_like(cos))
+            rope.rope_forward_triton_siso(self.qk, **kwargs)
+        self.assertNotIn(call(dimension), self.padding.call_args_list)
+        self.assertNotIn(call(-1), self.padding.call_args_list)
         self.kernel.__getitem__.assert_not_called()
 
-    def test_explicit_dimension_is_preserved(self):
-        cos = torch.empty(4, 64, device="cpu")
-        rope.rope_forward_triton_siso(self.qk, cos, torch.empty_like(cos), rope_dim=64)
-        args = self.kernel.__getitem__.return_value.call_args.args
-        self.assertEqual((args[12], args[14]), (64, 64))
+    def test_invalid_inferred_dimensions(self):
+        for dimension in (0, 63, 160):
+            cache = torch.empty(8, dimension, device="cpu")
+            inputs = [{"cos_sin_cache": cache, "positions": self.positions}]
+            if dimension % 2 == 0:
+                cos = torch.empty(4, dimension // 2, device="cpu")
+                inputs.append({"cos": cos, "sin": cos})
+            for tables in inputs:
+                for kwargs in ({}, {"rope_dim": -1}):
+                    with self.subTest(tables=list(tables), dimension=dimension, **kwargs):
+                        self.assert_dimension_rejected(dimension, **tables, **kwargs)
 
-    def test_cache_path_keeps_precedence_and_explicit_dimension(self):
-        cache = torch.empty(8, 64, device="cpu")
-        positions = torch.arange(4, device="cpu")
+    def test_invalid_explicit_dimensions(self):
         cos = torch.empty(4, 80, device="cpu")
-        rope.rope_forward_triton_siso(self.qk, cos, cos, cos_sin_cache=cache, positions=positions, rope_dim=64)
-        call = self.kernel.__getitem__.return_value.call_args
-        self.assertEqual((call.args[12], call.args[14]), (64, 64))
-        self.assertIs(call.args[6], cache)
-        self.assertTrue(call.kwargs["USE_COS_SIN"])
+        cache = torch.empty(8, 160, device="cpu")
+        for tables in ({"cos": cos, "sin": cos}, {"cos_sin_cache": cache, "positions": self.positions}):
+            for dimension in (0, -2, 63, 160):
+                with self.subTest(tables=list(tables), dimension=dimension):
+                    self.assert_dimension_rejected(dimension, rope_dim=dimension, **tables)
 
-    def test_explicit_oversized_dimension_is_rejected(self):
-        cos = torch.empty(4, 80, device="cpu")
-        with self.assertRaises(AssertionError):
-            rope.rope_forward_triton_siso(self.qk, cos, cos, rope_dim=160)
+    def test_incomplete_pairs_are_rejected(self):
+        with self.assertRaises(ValueError):
+            rope.rope_forward_triton_siso(self.qk, cos=self.qk, positions=self.positions)
         self.kernel.__getitem__.assert_not_called()
