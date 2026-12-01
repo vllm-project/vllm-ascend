@@ -17,16 +17,15 @@
 """UTs for the Python-only custom op graph guard (issue #23792)."""
 
 import pytest
+import torch
 from vllm.config.compilation import CompilationConfig, CompilationMode, CUDAGraphMode
 
 from vllm_ascend.graph_guard import (
-    _python_only_custom_ops,
+    PythonOnlyOpsRegistry,
     register_python_only_custom_op,
     verify_python_only_ops_graph_safe,
 )
 
-
-import torch
 
 def _dummy_op(x: torch.Tensor, out: torch.Tensor) -> None:
     out.copy_(x)
@@ -51,7 +50,7 @@ def registered_op():
 
 
 def test_register_tracks_op_name(registered_op):
-    assert registered_op in _python_only_custom_ops
+    assert registered_op in PythonOnlyOpsRegistry.get_ops()
 
 
 def test_guard_raises_when_python_only_op_captured(registered_op):

@@ -32,8 +32,19 @@ would be captured into a piecewise graph instead of being an FX split point.
 from vllm.logger import logger
 from vllm.utils.torch_utils import direct_register_custom_op
 
-# Ops registered as Python-only through the guarded helper below.
-_python_only_custom_ops: set[str] = set()
+
+class PythonOnlyOpsRegistry:
+    """Registry of ops registered as Python-only through the guarded helper below."""
+
+    _ops: set[str] = set()
+
+    @classmethod
+    def add(cls, op_name: str) -> None:
+        cls._ops.add(op_name)
+
+    @classmethod
+    def get_ops(cls) -> set[str]:
+        return cls._ops
 
 
 def register_python_only_custom_op(
@@ -62,7 +73,7 @@ def register_python_only_custom_op(
         dispatch_key=dispatch_key,
         target_lib=target_lib,
     )
-    _python_only_custom_ops.add(f"vllm::{op_name}")
+    PythonOnlyOpsRegistry.add(f"vllm::{op_name}")
     logger.debug("Registered Python-only custom op vllm::%s for graph guard.", op_name)
 
 
@@ -79,7 +90,8 @@ def verify_python_only_ops_graph_safe(compilation_config) -> None:
     # creates a circular import while the vllm platform is being resolved.
     from vllm.config.compilation import CompilationMode
 
-    if not _python_only_custom_ops:
+    ops = PythonOnlyOpsRegistry.get_ops()
+    if not ops:
         return
     if compilation_config.mode != CompilationMode.VLLM_COMPILE:
         return
@@ -87,7 +99,7 @@ def verify_python_only_ops_graph_safe(compilation_config) -> None:
     if graph_mode is None or not graph_mode.requires_piecewise_compilation():
         return
     splitting_ops = set(compilation_config.splitting_ops or [])
-    unsafe = sorted(_python_only_custom_ops - splitting_ops)
+    unsafe = sorted(ops - splitting_ops)
     if unsafe:
         raise RuntimeError(
             f"Python-only custom ops {unsafe} are not registered as FX split "
