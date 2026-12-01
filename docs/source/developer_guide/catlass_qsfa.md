@@ -15,7 +15,7 @@ The option defaults to `false`. Enabling it on eligible hardware with a missing
 or different DSL version raises an installation error during metadata-builder
 initialization.
 
-Each worker logs `Executing CATLASS FP8 sparse attention.` after its first
+Each node logs `Executing CATLASS FP8 sparse attention.` after its first
 successful CATLASS dispatch. This confirms execution, rather than just configuration.
 
 ## Supported inputs and fallback

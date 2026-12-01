@@ -43,8 +43,8 @@ pages; the integration does not copy the whole KV pool.
 
 ## Runtime and verification
 
-Each worker logs `Executing CATLASS MXFP8 lightning indexer.` after its first
-successful call. Device traces contain `qli_v2_metadata_plan` followed by
+Each node logs `Executing CATLASS MXFP8 lightning indexer.` after its first
+successful call (vLLM logs this on the local leader). Device traces contain `qli_v2_metadata_plan` followed by
 `qli_v2_single_main`. Configuration alone is not execution evidence.
 
 The metadata planner reads live device sequence lengths on every invocation,
