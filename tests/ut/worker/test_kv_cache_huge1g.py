@@ -185,10 +185,10 @@ def test_allocate_int8_cache_tensor_uses_active_slab_pool_and_falls_back_on_over
     pool = huge1g_kv_allocator.Huge1GKVCacheSlabPool(slab, torch.device("cpu"), min_slice_alignment=256)
 
     with huge1g_kv_allocator.active_huge1g_slab_pool(pool):
-        t1 = attn_utils._allocate_int8_cache_tensor(256, 256, torch.device("cpu"))
+        t1 = attn_utils._allocate_int8_cache_tensor(256, 256, "cpu")
         t2 = attn_utils._allocate_int8_cache_tensor(256, 512, torch.device("cpu"))
         # Force overflow beyond remaining slab capacity -> falls back to torch.zeros.
-        t3 = attn_utils._allocate_int8_cache_tensor(4096, 64, torch.device("cpu"))
+        t3 = attn_utils._allocate_int8_cache_tensor(4096, 64, "cpu")
 
     assert t1.untyped_storage().data_ptr() == slab.untyped_storage().data_ptr()
     assert t2.untyped_storage().data_ptr() == slab.untyped_storage().data_ptr()

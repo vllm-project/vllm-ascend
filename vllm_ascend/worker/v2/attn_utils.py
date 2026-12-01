@@ -862,15 +862,16 @@ def _allocate_int8_cache_tensor(
     needs_transfer_alignment = vllm_config.kv_transfer_config is not None
     slice_alignment = alignment if needs_transfer_alignment else DEFAULT_SLAB_SLICE_ALIGNMENT
 
+    resolved_device = torch.device(device)
     pool = get_active_huge1g_slab_pool()
-    if pool is not None and pool.device == device:
+    if pool is not None and pool.device == resolved_device:
         view = pool.allocate(numel, slice_alignment)
         if view is not None:
             return view
     elif numel >= HUGE1G_PAGE_BYTES and (not needs_transfer_alignment or alignment <= HUGE1G_PAGE_BYTES):
         huge_tensor = try_allocate_huge1g_int8_tensor(
             numel,
-            device,
+            resolved_device,
             vllm_config=vllm_config,
             zero_init=True,
         )
@@ -1276,8 +1277,9 @@ def _allocate_kv_cache(
     alignment = KV_CACHE_BUFFER_ALIGNMENT
     layer_kv_cache_spec = _get_layer_kv_cache_specs(kv_cache_config)
 
+    resolved_device = torch.device(device)
     slab_pool: Huge1GKVCacheSlabPool | None = None
-    if device.type == "npu" and is_huge1g_kv_cache_enabled(vllm_config) and supports_huge1g_malloc():
+    if resolved_device.type == "npu" and is_huge1g_kv_cache_enabled(vllm_config) and supports_huge1g_malloc():
         slice_alignment = alignment if vllm_config.kv_transfer_config is not None else DEFAULT_SLAB_SLICE_ALIGNMENT
         total_bytes = _estimate_kv_cache_pool_bytes(
             kv_cache_config=kv_cache_config,
@@ -1288,7 +1290,7 @@ def _allocate_kv_cache(
         if total_bytes >= HUGE1G_PAGE_BYTES:
             slab_pool = Huge1GKVCacheSlabPool.try_create(
                 total_bytes,
-                device,
+                resolved_device,
                 min_slice_alignment=slice_alignment,
                 vllm_config=vllm_config,
                 allow_partial=True,

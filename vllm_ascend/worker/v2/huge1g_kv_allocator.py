@@ -108,9 +108,10 @@ def _release_cached_npu_memory() -> None:
         empty_cache()
 
 
-def _resolve_npu_device_index(device: torch.device) -> int:
-    if device.index is not None:
-        return int(device.index)
+def _resolve_npu_device_index(device: torch.device | str) -> int:
+    resolved = torch.device(device)
+    if resolved.index is not None:
+        return int(resolved.index)
     npu = getattr(torch, "npu", None)
     current_device = getattr(npu, "current_device", None)
     if callable(current_device):
@@ -120,7 +121,7 @@ def _resolve_npu_device_index(device: torch.device) -> int:
 
 def try_allocate_huge1g_int8_tensor(
     num_bytes: int,
-    device: torch.device,
+    device: torch.device | str,
     *,
     vllm_config: VllmConfig | None = None,
     zero_init: bool = True,
@@ -132,7 +133,8 @@ def try_allocate_huge1g_int8_tensor(
     satisfy the 1 GiB-rounded request so the caller can fall back cleanly to
     standard ``torch.zeros``.
     """
-    if num_bytes < HUGE1G_PAGE_BYTES or device.type != "npu":
+    resolved_device = torch.device(device)
+    if num_bytes < HUGE1G_PAGE_BYTES or resolved_device.type != "npu":
         return None
     if not is_huge1g_kv_cache_enabled(vllm_config):
         return None
@@ -145,7 +147,7 @@ def try_allocate_huge1g_int8_tensor(
         return None
 
     _release_cached_npu_memory()
-    device_index = _resolve_npu_device_index(device)
+    device_index = _resolve_npu_device_index(resolved_device)
     try:
         slab = alloc_fn(int(num_bytes), device_index)
     except Exception as exc:
@@ -154,7 +156,7 @@ def try_allocate_huge1g_int8_tensor(
             "falling back to default NPU allocator.",
             exc,
             num_bytes / GiB_bytes,
-            device,
+            resolved_device,
         )
         return None
 
@@ -165,7 +167,7 @@ def try_allocate_huge1g_int8_tensor(
             "(aligned=%d GiB) on %s; falling back to default NPU allocator.",
             num_bytes / GiB_bytes,
             aligned_gib,
-            device,
+            resolved_device,
         )
         return None
 
@@ -178,7 +180,7 @@ def try_allocate_huge1g_int8_tensor(
         num_bytes / GiB_bytes,
         aligned_gib,
         slab.data_ptr(),
-        device,
+        resolved_device,
     )
     return slab
 
@@ -192,9 +194,14 @@ class Huge1GKVCacheSlabPool:
     once on device, and carve aligned contiguous views for each layer.
     """
 
-    def __init__(self, slab: torch.Tensor, device: torch.device, min_slice_alignment: int = DEFAULT_SLAB_SLICE_ALIGNMENT):
+    def __init__(
+        self,
+        slab: torch.Tensor,
+        device: torch.device | str,
+        min_slice_alignment: int = DEFAULT_SLAB_SLICE_ALIGNMENT,
+    ):
         self._slab = slab
-        self._device = device
+        self._device = torch.device(device)
         self._min_slice_alignment = max(1, int(min_slice_alignment))
         self._offset = 0
         self._alloc_count = 0
@@ -224,17 +231,18 @@ class Huge1GKVCacheSlabPool:
     def try_create(
         cls,
         total_bytes: int,
-        device: torch.device,
+        device: torch.device | str,
         *,
         min_slice_alignment: int = DEFAULT_SLAB_SLICE_ALIGNMENT,
         vllm_config: VllmConfig | None = None,
         allow_partial: bool = True,
     ) -> Huge1GKVCacheSlabPool | None:
-        if total_bytes < HUGE1G_PAGE_BYTES or device.type != "npu":
+        resolved_device = torch.device(device)
+        if total_bytes < HUGE1G_PAGE_BYTES or resolved_device.type != "npu":
             return None
         slab = try_allocate_huge1g_int8_tensor(
             total_bytes,
-            device,
+            resolved_device,
             vllm_config=vllm_config,
             zero_init=True,
         )
@@ -243,7 +251,7 @@ class Huge1GKVCacheSlabPool:
             if floored_bytes >= HUGE1G_PAGE_BYTES and floored_bytes < total_bytes:
                 slab = try_allocate_huge1g_int8_tensor(
                     floored_bytes,
-                    device,
+                    resolved_device,
                     vllm_config=vllm_config,
                     zero_init=True,
                 )
@@ -256,7 +264,7 @@ class Huge1GKVCacheSlabPool:
                     )
         if slab is None:
             return None
-        return cls(slab=slab, device=device, min_slice_alignment=min_slice_alignment)
+        return cls(slab=slab, device=resolved_device, min_slice_alignment=min_slice_alignment)
 
     def allocate(self, numel: int, alignment: int = DEFAULT_SLAB_SLICE_ALIGNMENT) -> torch.Tensor | None:
         """Carve a contiguous aligned ``numel``-byte int8 view from the slab.
