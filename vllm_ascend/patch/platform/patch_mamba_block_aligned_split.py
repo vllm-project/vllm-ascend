@@ -44,6 +44,7 @@ from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
 )
 from vllm_ascend.patch.platform.patch_mamba_config import (
     _get_sparse_index_kpool,
+    _using_kv_store,
 )
 
 _EXPECTED_PARAMETERS = (
@@ -132,6 +133,16 @@ def _mamba_block_aligned_split(
                     num_new_tokens = chunked_tokens
             elif num_computed_tokens < last_cache_position < scheduled_end:
                 num_new_tokens = last_cache_position - num_computed_tokens
+
+            # AscendStore looks up complete, verified prompt pages for a
+            # sparse-index hybrid. The speculative scheduler can stop one
+            # page earlier, then skip over the pool's replay boundary. End
+            # an ordinary prefill chunk there to materialize the actual
+            # recurrent checkpoint before its scratch slot is relocated.
+            if getattr(kv_transfer_config, "kv_role", None) == "kv_both" and _using_kv_store(self.vllm_config):
+                replay_boundary = max(request.num_prompt_tokens - 1, 0) // block_size * block_size
+                if num_computed_tokens < replay_boundary < num_computed_tokens + num_new_tokens:
+                    num_new_tokens = replay_boundary - num_computed_tokens
         return num_new_tokens
 
     if not _skips_eagle_block_drop(kv_transfer_config):
