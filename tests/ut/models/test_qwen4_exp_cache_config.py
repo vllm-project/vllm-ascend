@@ -967,6 +967,17 @@ def test_qsa_raw_cache_binds_keys_and_rope_positions(monkeypatch):
     torch.testing.assert_close(raw_layer.rope_position_cache[2, 7, 0], positions)
 
 
+@pytest.mark.parametrize("manager_block_size", [512, 1024])
+def test_qsa_hisparse_can_negotiate_source_pages_with_large_indexer_pages(manager_block_size):
+    from vllm.v1.worker.utils import select_common_block_size
+
+    from vllm_ascend.models.qwen4_exp import qsa
+
+    backends = [qsa.AscendQSABackend, qsa.AscendQSACompressedKeyBackend]
+    assert select_common_block_size(manager_block_size, backends) == qsa.GBSA_PAGE_SIZE
+    assert select_common_block_size(manager_block_size, backends[1:]) == qsa.QSA_INDEXER_KERNEL_BLOCK_SIZE
+
+
 @pytest.mark.parametrize(
     ("manager_block_size", "kernel_block_size"),
     [(256, 128), (384, 128), (768, 128), (512, 512)],

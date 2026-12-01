@@ -764,8 +764,9 @@ class AscendQSACompressedKeyBackend(QSAIndexerBackend):
 
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int]:
-        # A 512-token kernel block contains 128 keys at 4:1 compression.
-        return [QSA_INDEXER_KERNEL_BLOCK_SIZE]
+        # HiSparse first negotiates a shared 128-token source page and then
+        # selects the largest compatible page for the compressed indexer.
+        return [QSA_INDEXER_KERNEL_BLOCK_SIZE, GBSA_PAGE_SIZE]
 
 
 class AscendQSACompressedKeyCache(qsa_indexer.QSACompressedKeyCache):
@@ -886,7 +887,8 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
     """Qwen4Exp QSA owner bound to the Ascend implementation."""
 
     def __init__(self, *, vllm_config: VllmConfig, **kwargs) -> None:
-        if is_qsa_hisparse(vllm_config):
+        hisparse = is_qsa_hisparse(vllm_config)
+        if hisparse:
             if not hasattr(upstream_qsa.Qwen4ExpQSAAttention, "get_kv_cache_config"):
                 raise NotImplementedError("QSA HiSparse requires vLLM Core with QSA HiSparse cache planning")
             if not is_950() or not vllm_config.model_config.enforce_eager:
@@ -896,15 +898,14 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 or vllm_config.parallel_config.prefill_context_parallel_size != 1
             ):
                 raise NotImplementedError("QSA HiSparse requires PCP=1 and speculative decoding disabled")
-            from .hisparse import init_qsa_hisparse
-
-            super().__init__(vllm_config=vllm_config, **kwargs)
-            init_qsa_hisparse(self, vllm_config)
-            return
         if vllm_config.parallel_config.prefill_context_parallel_size == 1:
             super().__init__(vllm_config=vllm_config, **kwargs)
             # Rebind as each layer is constructed to limit live allocations.
             share_topk_buffer(self)
+            if hisparse:
+                from .hisparse import init_qsa_hisparse
+
+                init_qsa_hisparse(self, vllm_config)
             return
         # Upstream constructs token-local projections and cache owners. The
         # Ascend forward and metadata builders handle the PCP layout.

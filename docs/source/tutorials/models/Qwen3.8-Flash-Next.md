@@ -468,6 +468,7 @@ export VLLM_USE_MODELSCOPE=True
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
 
 vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp \
+    --port 8087 \
     --trust-remote-code \
     --quantization ascend \
     --tensor-parallel-size 4 \
