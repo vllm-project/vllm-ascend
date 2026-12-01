@@ -26,6 +26,7 @@ from vllm.distributed import (
     get_tp_group,
     tensor_model_parallel_all_reduce,
 )
+from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig, FusedMoERouter
 from vllm.model_executor.layers.fused_moe.layer import MoERunner
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import _moe_forward_shared, _unpack
@@ -214,12 +215,31 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                     persistent=False,
                 )
 
+    def mega_mhc_mx_output(self, x: torch.Tensor):
+        """Resolve the routed scratch only when MoE will consume the same rows."""
+        backend = getattr(self.routed_experts, "_deepgemm_mega_moe", None)
+        if (
+            backend is None
+            or _EXTRA_CTX.moe_comm_type is not MoECommType.FUSED_MC2
+            or (_EXTRA_CTX.padded_num_tokens or 0) > x.shape[0]
+            # The ordinary MoE op consumes a forward-context layer ordinal in
+            # this mode. Keep it on the usual path.
+            or get_forward_context().all_moe_layers is not None
+            or not self._megamoe_shared_expert_fused
+            or not self.is_internal_router
+            or not self.routed_experts.can_use_mega_gate(backend, self.gate, x)
+        ):
+            return None
+        return backend.mx_activation_output(x)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
         router_logits: torch.Tensor,
         input_ids: torch.Tensor | None = None,
         shared_experts_input: torch.Tensor | None = None,
+        *,
+        prequantized_mx: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Mirror of upstream ``MoERunner.forward`` (this class is instantiated
         through the OOT PluggableLayer dispatch of ``MoERunner``).
@@ -263,14 +283,21 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             hidden_states,
         )
 
-        result = self._forward_entry(
-            hidden_states,
-            router_logits,
-            shared_experts_input,
-            input_ids,
-            self._encode_layer_name(),
-            self.moe_config.hidden_dim_unpadded if self._quant_method.has_unpadded_output else 0,
-        )
+        if prequantized_mx is None:
+            result = self._forward_entry(
+                hidden_states,
+                router_logits,
+                shared_experts_input,
+                input_ids,
+                self._encode_layer_name(),
+                self.moe_config.hidden_dim_unpadded if self._quant_method.has_unpadded_output else 0,
+            )
+        else:
+            # The enclosing mHC+MoE custom op already owns these scratch
+            # views. Keep them within that op instead of exposing them in FX.
+            result = self._forward_impl(
+                hidden_states, router_logits, shared_experts_input, input_ids, prequantized_mx=prequantized_mx
+            )
 
         #
         # Note: there are two all-reduce points below. They are mutually
@@ -618,6 +645,8 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         router_logits: torch.Tensor,
         shared_experts_input: torch.Tensor | None,
         input_ids: torch.Tensor | None = None,
+        *,
+        prequantized_mx: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         with self._sequence_parallel_context():
             backend = getattr(self.routed_experts, "_deepgemm_mega_moe", None)
@@ -632,6 +661,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                     router_logits=hidden_states,
                     input_ids=input_ids,
                     mega_gate=self.gate,
+                    prequantized_mx=prequantized_mx,
                 )
                 return None, routed_out
             shared_hidden_states = shared_experts_input if shared_experts_input is not None else hidden_states

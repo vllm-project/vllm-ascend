@@ -20,6 +20,16 @@ from vllm_ascend.utils import is_deepseek_v41
 _DEEPGEMM_CUBE_CORES = 32
 
 
+def _is_same_view(candidate: torch.Tensor, target: torch.Tensor) -> bool:
+    return (
+        candidate.device == target.device
+        and candidate.dtype == target.dtype
+        and candidate.shape == target.shape
+        and candidate.stride() == target.stride()
+        and candidate.data_ptr() == target.data_ptr()
+    )
+
+
 def load_deepgemm():
     """Load the shared November package only when the MegaMoE backend is selected."""
     try:
@@ -262,14 +272,46 @@ class DeepGemmExperts:
             and router.eplb_state is None
         )
 
-    def apply(self, layer, x, topk_weights, topk_ids, *, gate=None):
+    def mx_activation_output(self, x):
+        """Borrow the native activation region for this dispatch only."""
+        if (
+            x.ndim != 2
+            or x.dtype != torch.bfloat16
+            or not 0 < x.shape[0] <= self.max_tokens
+            or x.shape[1] != self.hidden
+        ):
+            return None
+        count = x.shape[0]
+        activation = self.input_fp8[:count]
+        scale = self.input_scale[:count]
+        if (
+            activation.dtype != torch.float8_e4m3fn
+            or scale.dtype != torch.int16
+            or activation.device != x.device
+            or scale.device != x.device
+            or activation.shape != x.shape
+            or scale.shape != (count, self.hidden // 64)
+            or not activation.is_contiguous()
+            or not scale.is_contiguous()
+        ):
+            return None
+        return activation, scale
+
+    def apply(self, layer, x, topk_weights, topk_ids, *, gate=None, prequantized_mx=None):
         from vllm_ascend.ops.fused_moe.moe_comm_method import FusedExpertsResult
 
         count = x.shape[0]
-        # Pass raw scale bytes through the graph; the native binding reinterprets
-        # them as E8M0. No device cast or staging copy is needed.
-        scale = self.input_scale[:count].view(torch.uint8).view(count, self.hidden // 64, 2)
-        torch.ops._C_ascend.dynamic_mx_quant_out(x, self.input_fp8[:count], scale)
+        activation = self.input_fp8[:count]
+        scale = self.input_scale[:count]
+        if (
+            gate is None
+            or prequantized_mx is None
+            or not _is_same_view(prequantized_mx[0], activation)
+            or not _is_same_view(prequantized_mx[1], scale)
+        ):
+            # The CANN binding reinterprets the scale bytes as E8M0.
+            scale_bytes = scale.view(torch.uint8).view(count, self.hidden // 64, 2)
+            torch.ops._C_ascend.dynamic_mx_quant_out(x, activation, scale_bytes)
         routed_ids = self.topk_ids[:count]
         routed_weights = self.topk_weights[:count]
         # Shared experts have their own kernel path and do not use this factor.

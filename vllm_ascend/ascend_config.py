@@ -559,6 +559,7 @@ class AscendConfig:
             "mega_moe_max_tokens": 0,
             "deepgemm_mega_moe_low_latency": null,
             "enable_deepgemm_mega_gate": false,
+            "enable_deepgemm_mhc_fp8_handoff": false,
             "ascend_log_path": "~/ascend/log/vllm_ascend",
             "enable_fused_mc2": 0,
             "enable_mlapo": true,
@@ -710,6 +711,7 @@ class AscendConfig:
     mega_moe_max_tokens: int = 0
     deepgemm_mega_moe_low_latency: bool | None = None
     enable_deepgemm_mega_gate: bool = False
+    enable_deepgemm_mhc_fp8_handoff: bool = False
     ascend_log_path: str = dataclasses.field(
         default_factory=lambda: os.path.join(os.path.expanduser("~"), "ascend", "log", "vllm_ascend")
     )
@@ -796,6 +798,8 @@ class AscendConfig:
             raise ValueError("deepgemm_mega_moe_low_latency requires moe_backend='deep_gemm_mega_moe'.")
         if self.enable_deepgemm_mega_gate and not self.deepgemm_mega_moe:
             raise ValueError("enable_deepgemm_mega_gate requires moe_backend='deep_gemm_mega_moe'.")
+        if self.enable_deepgemm_mhc_fp8_handoff and not self.enable_deepgemm_mega_gate:
+            raise ValueError("enable_deepgemm_mhc_fp8_handoff requires enable_deepgemm_mega_gate.")
         if self.deepgemm_mega_moe:
             if self.enable_fused_mc2 != 3:
                 raise ValueError("moe_backend='deep_gemm_mega_moe' requires enable_fused_mc2=3 when set explicitly.")

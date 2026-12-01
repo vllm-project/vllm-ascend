@@ -571,6 +571,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         router_logits: torch.Tensor,
         input_ids: torch.Tensor | None = None,
         mega_gate: torch.nn.Module | None = None,
+        prequantized_mx: tuple[torch.Tensor, torch.Tensor] | None = None,
     ):
         forward_context = get_forward_context()
         # When static kernels are enabled, the forward pass runs twice
@@ -610,6 +611,9 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             replace_allreduce=self.moe_config.is_sequence_parallel,
             quant_type=prepare_quant_type,
         )
+        if prequantized_mx is not None and prepare_output.hidden_states is not hidden_states:
+            # A changed token order or padded shape needs its own quantization.
+            prequantized_mx = None
         hidden_states = prepare_output.hidden_states
         router_logits = prepare_output.router_logits
         mc2_mask = prepare_output.mc2_mask
@@ -646,6 +650,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
                     None,
                     None,
                     gate=mega_gate,
+                    prequantized_mx=prequantized_mx,
                 )
         finally:
             self.ascend_pertoken_scale = None

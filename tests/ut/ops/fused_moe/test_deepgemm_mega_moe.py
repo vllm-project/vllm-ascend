@@ -417,7 +417,8 @@ def test_explicit_low_latency_requires_a_supported_token_budget(context):
 
 
 @pytest.mark.parametrize(("experts", "topk"), [(384, 6), (128, 3)])
-def test_mega_gate_writes_routing_directly_before_mega_moe(context, experts, topk, monkeypatch):
+@pytest.mark.parametrize("mx_source", ["dynamic", "native", "wrong_scale", "wrong_rows"])
+def test_mega_gate_writes_routing_directly_before_mega_moe(context, experts, topk, mx_source, monkeypatch):
     from vllm_ascend.ops.fused_moe import routed_experts
 
     backend, config, _, dependency = context
@@ -457,6 +458,19 @@ def test_mega_gate_writes_routing_directly_before_mega_moe(context, experts, top
     assert not adapter.supports_mega_gate(item, gate, x)
     item.router.capture_fn = None
     assert not adapter.supports_mega_gate(item, gate, x[:0])
+    assert adapter.mx_activation_output(x[:0]) is None
+    assert adapter.mx_activation_output(x[:, :128]) is None
+    assert adapter.mx_activation_output(x[:1].expand(adapter.max_tokens + 1, -1)) is None
+    mx = adapter.mx_activation_output(x)
+    assert mx is not None
+    assert mx[0].dtype == torch.float8_e4m3fn and mx[0].data_ptr() == adapter.buffer.x.data_ptr()
+    assert mx[1].dtype == torch.int16 and mx[1].data_ptr() == adapter.buffer.x_sf.data_ptr()
+    if mx_source == "dynamic":
+        mx = None
+    elif mx_source == "wrong_scale":
+        mx = mx[0], mx[1].clone()
+    elif mx_source == "wrong_rows":
+        mx = mx[0][1:], mx[1][1:]
     calls = []
     dependency.bf16_mega_gate.side_effect = lambda *a, **kw: calls.append("gate")
     dependency.fp8_fp4_mega_moe.side_effect = lambda *a, **kw: calls.append("moe")
@@ -466,16 +480,142 @@ def test_mega_gate_writes_routing_directly_before_mega_moe(context, experts, top
         ),
         patch.dict(
             sys.modules,
-            {"vllm_ascend.ops.fused_moe.moe_comm_method": SimpleNamespace(FusedExpertsResult=SimpleNamespace)},
+            {
+                "vllm_ascend.ops.dsv41_deepgemm_mhc": None,
+                "vllm_ascend.ops.fused_moe.moe_comm_method": SimpleNamespace(FusedExpertsResult=SimpleNamespace),
+            },
         ),
     ):
-        adapter.apply(item, x, None, None, gate=gate)
-    assert calls == ["quant", "gate", "moe"]
+        adapter.apply(item, x, None, None, gate=gate, prequantized_mx=mx)
+    assert calls == (["gate", "moe"] if mx_source == "native" else ["quant", "gate", "moe"])
     gate_call = dependency.bf16_mega_gate.call_args
+    assert gate_call.args[0] is x
     assert gate_call.args[5] == 1.25 * 1.5
     ids, weights = gate_call.kwargs["out"]
     assert ids.dtype == torch.int64 and ids.data_ptr() == adapter.buffer.topk_idx.data_ptr()
     assert weights.dtype == torch.float32 and weights.data_ptr() == adapter.buffer.topk_weights.data_ptr()
+
+
+@pytest.mark.parametrize("enabled", [None, False, True])
+def test_mega_mhc_fp8_handoff_is_opt_in(enabled, monkeypatch):
+    from vllm_ascend.ascend_config import AscendConfig
+    from vllm_ascend.models.deepseek_v41 import model
+
+    options = {} if enabled is None else {"enable_deepgemm_mhc_fp8_handoff": enabled}
+    config = AscendConfig(
+        sparse_kv_offload_config=SimpleNamespace(enabled=False),
+        _deepgemm_mega_moe=True,
+        enable_fused_mc2=3,
+        enable_deepgemm_mega_gate=True,
+        **options,
+    )
+    backend = SimpleNamespace(mega_gate=object())
+    routed = SimpleNamespace(_deepgemm_mega_moe=backend, enable_npugraph_ex_static_kernel=False)
+    runner = SimpleNamespace(layer_name="dsv41", routed_experts=routed)
+    layer = SimpleNamespace(tp_size=1, is_sequence_parallel=False, experts=runner)
+    combined = MagicMock()
+    monkeypatch.setattr(model, "get_ascend_config", lambda: config)
+    monkeypatch.setattr(model, "mega_mhc_moe", combined)
+
+    x = torch.empty((2, 64), dtype=torch.bfloat16)
+    args = (x,) * 9 + (1e-6, 1e-6, 20)
+    result = model.DeepseekV41MoE.forward_after_mega_mhc(layer, *args, input_ids=None)
+    assert config.enable_deepgemm_mhc_fp8_handoff is bool(enabled)
+    if enabled:
+        combined.assert_called_once_with(*args, "dsv41", None)
+        assert result is combined.return_value
+    else:
+        combined.assert_not_called()
+        assert result is None
+
+
+def test_mega_mhc_fp8_handoff_requires_mega_gate():
+    from vllm_ascend.ascend_config import AscendConfig
+
+    with pytest.raises(ValueError, match="requires enable_deepgemm_mega_gate"):
+        AscendConfig(
+            sparse_kv_offload_config=SimpleNamespace(enabled=False),
+            _deepgemm_mega_moe=True,
+            enable_fused_mc2=3,
+            enable_deepgemm_mhc_fp8_handoff=True,
+        )
+
+
+@pytest.mark.parametrize("blocked_by", [None, "padding", "router", "indexed_layers"])
+def test_mega_mhc_only_writes_unchanged_expert_rows(blocked_by, monkeypatch):
+    from vllm_ascend.ops.fused_moe import fused_moe
+
+    x = torch.empty((3, 64), dtype=torch.bfloat16)
+    backend = SimpleNamespace(mx_activation_output=MagicMock())
+    routed = SimpleNamespace(_deepgemm_mega_moe=backend, can_use_mega_gate=lambda *_: blocked_by != "router")
+    runner = SimpleNamespace(
+        routed_experts=routed, _megamoe_shared_expert_fused=True, is_internal_router=True, gate=object()
+    )
+    monkeypatch.setattr(
+        fused_moe,
+        "_EXTRA_CTX",
+        SimpleNamespace(
+            moe_comm_type=fused_moe.MoECommType.FUSED_MC2,
+            padded_num_tokens=x.shape[0] + (blocked_by == "padding"),
+        ),
+    )
+    monkeypatch.setattr(
+        fused_moe,
+        "get_forward_context",
+        lambda: SimpleNamespace(all_moe_layers=[] if blocked_by == "indexed_layers" else None),
+    )
+    result = fused_moe.AscendMoERunner.mega_mhc_mx_output(runner, x)
+    if blocked_by is None:
+        assert result is backend.mx_activation_output.return_value
+        backend.mx_activation_output.assert_called_once_with(x)
+    else:
+        assert result is None
+        backend.mx_activation_output.assert_not_called()
+
+
+@pytest.mark.parametrize("use_direct_write", [False, True])
+def test_mega_mhc_and_moe_share_one_graph_op(use_direct_write, monkeypatch):
+    from vllm.model_executor.layers.fused_moe.runner import moe_runner
+
+    from vllm_ascend.ops.fused_moe.mega_mhc_moe import mega_mhc_moe
+
+    x = torch.empty((2, 64), dtype=torch.bfloat16)
+    residual = torch.empty((2, 4, 64), dtype=torch.bfloat16)
+    pre = torch.empty((2, 4), dtype=torch.float32)
+    post = torch.empty_like(pre)
+    comb = torch.empty((2, 4, 4), dtype=torch.float32)
+    mx = (torch.empty_like(x, dtype=torch.float8_e4m3fn), torch.empty((2, 1), dtype=torch.int16))
+    input_ids = torch.tensor([10, 20], dtype=torch.int64)
+    hidden = torch.full_like(x, 1)
+    calls = []
+
+    def producer(*args, out_fp8, out_scale):
+        calls.append("mhc")
+        if use_direct_write:
+            assert out_fp8 is mx[0] and out_scale is mx[1]
+        else:
+            assert out_fp8 is out_scale is None
+        return residual.clone(), hidden, post.clone(), comb.clone(), pre.clone()
+
+    def run_moe(a, b, *, input_ids, prequantized_mx):
+        calls.append("moe")
+        assert a is b is hidden
+        assert prequantized_mx is (mx if use_direct_write else None)
+        assert input_ids.dtype == torch.int64
+        return hidden + 1
+
+    runner = MagicMock(side_effect=run_moe)
+    runner.mega_mhc_mx_output.return_value = mx if use_direct_write else None
+    monkeypatch.setattr(moe_runner, "get_layer_from_name", lambda _: runner)
+    monkeypatch.setitem(sys.modules, "vllm_ascend.ops.dsv41_deepgemm_mhc", SimpleNamespace(mega_mhc_into=producer))
+
+    def forward(x, residual, pre, post, comb, input_ids):
+        return mega_mhc_moe(x, residual, pre, post, comb, pre, post, comb, pre, 1e-6, 1e-6, 20, "dsv41", input_ids)
+
+    outputs = torch.compile(forward, backend="eager", fullgraph=True)(x, residual, pre, post, comb, input_ids)
+    assert calls == ["mhc", "moe"]
+    assert [t.shape for t in outputs] == [t.shape for t in (residual, x, post, comb, pre)]
+    assert torch.equal(outputs[1], torch.full_like(x, 2))
 
 
 @pytest.mark.parametrize("tokens", [0, 1024])

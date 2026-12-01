@@ -44,10 +44,20 @@ buffer for 384 experts with top-6 and 128 experts with top-3 sqrtsoftplus
 routing. Quantization runs before MegaGate. Hash routing, active multimodal
 routing, route capture and remapped expert placement use the existing router.
 
+When the MegaMHC integration is also enabled, set
+`enable_deepgemm_mhc_fp8_handoff` to use MegaMHC's native MXFP8 activations
+and packed E8M0 scales on eligible layers. The native scale rounding can
+produce different values from CANN dynamic MX quantization. The default
+continues to use CANN quantization. The handoff requires TP 1, no MoE sequence
+parallelism, and unchanged input rows after DP alignment. It uses the original
+quantization path when the installed MegaMHC or the active routing does not
+support the handoff.
+
 | Additional config | Type | Default | Behavior |
 | --- | --- | --- | --- |
 | `deepgemm_mega_moe_low_latency` | bool or null | `null` | Select regular (`false`), low latency (`true`) or auto (`null`). |
 | `enable_deepgemm_mega_gate` | bool | `false` | Use BF16 MegaGate with MegaMoE for eligible routing layers. Compatible with each MegaMoE mode. |
+| `enable_deepgemm_mhc_fp8_handoff` | bool | `false` | Use native MegaMHC activation quantization with an enabled BF16 MegaGate and DeepGEMM MegaMoE. |
 
 ## How to use
 
