@@ -362,7 +362,11 @@ class HeterogeneousKVCacheTransfer:
                 slots_ready_event = None
                 slots_stream = None
 
-                def ensure_slots(buffer_state: _StagingBufferState) -> torch.Tensor:
+                def ensure_slots(
+                    buffer_state: _StagingBufferState,
+                    group_id: int = group_id,
+                    batch_spans: list[tuple[int, int, int, int, int]] = batch_spans,
+                ) -> torch.Tensor:
                     nonlocal slots, slots_ready_event, slots_stream
                     if slots is None:
                         slot_ranges = [
@@ -401,13 +405,18 @@ class HeterogeneousKVCacheTransfer:
                     # consumer did not instantiate. Skip only those MTP aliases;
                     # missing target-model caches would leave incomplete KV.
                     missing_layouts = [layout for layout in layouts if layout.name not in self.kv_caches]
-                    missing_target_layouts = [layout for layout in missing_layouts if not layout.name.startswith("mtp.")]
+                    missing_target_layouts = [
+                        layout for layout in missing_layouts if not layout.name.startswith("mtp.")
+                    ]
                     if missing_target_layouts:
                         names = sorted({layout.name for layout in missing_target_layouts})
                         raise RuntimeError(f"Remote target KV layouts have no matching local cache: {names}")
                     for layout in missing_layouts:
                         if layout.name not in skipped_mtp_layouts:
-                            logger.info("Skipping remote MTP KV layout %s because consumer has no matching cache", layout.name)
+                            logger.info(
+                                "Skipping remote MTP KV layout %s because consumer has no matching cache",
+                                layout.name,
+                            )
                             skipped_mtp_layouts.add(layout.name)
                     layouts = [layout for layout in layouts if layout.name in self.kv_caches]
                     if not layouts:
@@ -497,7 +506,10 @@ class HeterogeneousKVCacheTransfer:
                                 )
                                 with self._stream_context(buffer_state.stream):
                                     slots = ensure_slots(buffer_state)
-                                    canonical.copy_(quant.to(torch.float32).view(batch_tokens, 128) * scale.to(torch.float32))
+                                    canonical.copy_(
+                                        quant.to(torch.float32).view(batch_tokens, 128)
+                                        * scale.to(torch.float32).view(batch_tokens, 1)
+                                    )
                                     torch.ops._C_ascend.indexer_compress_epilog_v2(
                                         indexer_compress_cache=packed_indexer_cache.view(torch.uint8),
                                         x=canonical,

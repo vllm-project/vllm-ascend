@@ -53,20 +53,11 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.request import RequestStatus
 
 from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
-from vllm_ascend.core.kv_cache_interface import get_storage_block_size, is_circular_kv_cache_spec
+from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     as_kv_cache_tensors,
     collect_configured_register_regions,
     split_if_not_byte_contiguous,
-)
-from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
-from vllm_ascend.distributed.kv_transfer.utils.utils import (
-    PD_QOS_DEFAULT,
-    RegisterRegions,
-    get_transfer_timeout_value,
-    inject_qos,
-    truncate_block_hashes_fallback,
-    validate_register_region_count,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_heterogeneous import (
     DSA_CANONICAL_KV_DIM,
@@ -74,6 +65,14 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_heterogeneous import (
     HETEROGENEOUS_STAGING_BUFFER_COUNT,
     HeterogeneousKVCacheTransfer,
     HeterogeneousPeerMetadata,
+)
+from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
+from vllm_ascend.distributed.kv_transfer.utils.utils import (
+    RegisterRegions,
+    get_transfer_timeout_value,
+    inject_qos,
+    truncate_block_hashes_fallback,
+    validate_register_region_count,
 )
 from vllm_ascend.utils import enable_custom_op, get_kv_cache_tensor_layers, is_vl_model
 
@@ -87,6 +86,21 @@ if TYPE_CHECKING:
 
 GET_META_MSG = b"get_meta_msg"
 DONE_RECVING_MSG = b"done_recving_msg"
+
+
+def _get_group_storage_block_size(kv_cache_spec: Any) -> int:
+    """Return physical cache rows represented by one scheduler block."""
+    component_specs = getattr(kv_cache_spec, "kv_cache_specs", None)
+    if component_specs is not None:
+        sizes = {_get_group_storage_block_size(spec) for spec in component_specs.values()}
+        if len(sizes) != 1:
+            raise ValueError("All specs in one KV cache group must use the same storage block size.")
+        return sizes.pop()
+
+    storage_size = getattr(kv_cache_spec, "num_states", None)
+    if storage_size is None:
+        storage_size = getattr(kv_cache_spec, "storage_block_size", kv_cache_spec.block_size)
+    return int(storage_size)
 
 
 # A busy peer can otherwise keep a global executor worker forever when the
@@ -561,6 +575,9 @@ class KVCacheRecvingThread(threading.Thread):
         self.request_task_counts: defaultdict[str, int] = defaultdict(int)
         self.finished_request_markers: set[str] = set()
         self.request_task_counts_lock = threading.Lock()
+        self.failed_request_block_ids: defaultdict[str, set[int]] = defaultdict(set)
+        self.invalid_block_ids: set[int] = set()
+        self.invalid_block_ids_lock = threading.Lock()
 
         self.task_tracker = KVCacheTaskTracker()
 
@@ -582,7 +599,9 @@ class KVCacheRecvingThread(threading.Thread):
         self.use_hybrid = use_hybrid
         self.has_mamba = has_mamba
         self.kv_cache_specs = [g.kv_cache_spec for g in kv_cache_config.kv_cache_groups]
-        self.group_block_sizes = [get_storage_block_size(g.kv_cache_spec) for g in kv_cache_config.kv_cache_groups]
+        self.group_block_sizes = [
+            _get_group_storage_block_size(group.kv_cache_spec) for group in kv_cache_config.kv_cache_groups
+        ]
         self.heterogeneous_transfer = (
             HeterogeneousKVCacheTransfer(engine, kv_caches, self.group_block_sizes, heterogeneous_staging_buffer)
             if heterogeneous_staging_buffer is not None
@@ -747,11 +766,21 @@ class KVCacheRecvingThread(threading.Thread):
                 self._transfer_kv_cache_all_groups(req_meta)
             logger.debug("Finished transferring KV cache for request %s.", remote_request_id)
         except Exception:
+            with self.request_task_counts_lock:
+                self.failed_request_block_ids[request_id].update(
+                    block_id for group_blocks in req_meta["local_block_ids"] for block_id in group_blocks
+                )
             logger.exception("Failed to transfer KV cache for request %s.", remote_request_id)
         finally:
             self._send_done_signal_to_free_remote_port(remote_request_id, remote_host, remote_port_send_num)
-            if self._mark_request_task_done(request_id, all_task_done):
-                if len(req_meta["local_block_ids"]) > 0:
+            all_tasks_done = self._mark_request_task_done(request_id, all_task_done)
+            if all_tasks_done:
+                with self.request_task_counts_lock:
+                    failed_blocks = self.failed_request_block_ids.pop(request_id, set())
+                if failed_blocks:
+                    with self.invalid_block_ids_lock:
+                        self.invalid_block_ids.update(failed_blocks)
+                if any(req_meta["local_block_ids"]):
                     self.task_tracker.update_done_task_count(request_id)
                 with self.proc_not_transfer_request_lock:
                     self.proc_not_transfer_request.pop(remote_request_id, None)
@@ -760,6 +789,13 @@ class KVCacheRecvingThread(threading.Thread):
             # resource cleanup. Failing to do so may cause a memory leak on the
             # remote host.
             self._send_done_recv_signal(remote_request_id, remote_host, remote_handshake_port, remote_port_send_num)
+
+    def get_block_ids_with_load_errors(self) -> set[int]:
+        """Return and clear the local blocks whose remote KV transfer failed."""
+        with self.invalid_block_ids_lock:
+            invalid_block_ids = self.invalid_block_ids
+            self.invalid_block_ids = set()
+        return invalid_block_ids
 
     def _send_done_signal_to_free_remote_port(
         self, request_id: str, remote_host: str, remote_port_send_num: dict[int, RemotePortInfo]
@@ -1434,6 +1470,12 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_worker is not None
         return self.connector_worker.get_finished()
 
+    def get_block_ids_with_load_errors(self) -> set[int]:
+        assert self.connector_worker is not None
+        if self.connector_worker.kv_recv_thread is None:
+            return set()
+        return self.connector_worker.kv_recv_thread.get_block_ids_with_load_errors()
+
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         assert self.connector_worker is not None
         assert isinstance(self._connector_metadata, MooncakeConnectorMetadata)
@@ -1863,7 +1905,9 @@ class MooncakeConnectorWorker:
 
         # kv cache config
         self.kv_cache_config = kv_cache_config
-        self.group_block_sizes = [get_storage_block_size(group.kv_cache_spec) for group in kv_cache_config.kv_cache_groups]
+        self.group_block_sizes = [
+            _get_group_storage_block_size(group.kv_cache_spec) for group in kv_cache_config.kv_cache_groups
+        ]
         self.use_hybrid = (
             not vllm_config.scheduler_config.disable_hybrid_kv_cache_manager
             and any(not isinstance(g.kv_cache_spec, FullAttentionSpec) for g in kv_cache_config.kv_cache_groups)

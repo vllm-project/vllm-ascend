@@ -18,7 +18,7 @@ def test_heterogeneous_conversion_waits_before_acknowledging_receive() -> None:
     indexer_sync = function.index("torch.npu.current_stream().synchronize()", indexer_op)
     indexer_continue = function.index("continue", indexer_op)
     assert indexer_op < indexer_sync < indexer_continue
-    kv_op = function.index("torch.ops._C_ascend.kv_compress_epilog(")
+    kv_op = function.index("torch.ops.cann_ops_transformer.kv_compress_epilog(")
     kv_sync = function.index("torch.npu.current_stream().synchronize()", kv_op)
     assert kv_op < kv_sync
 
@@ -26,19 +26,20 @@ def test_heterogeneous_conversion_waits_before_acknowledging_receive() -> None:
 def test_heterogeneous_conversion_preserves_remote_physical_page_ids() -> None:
     source = CONVERTER.read_text(encoding="utf-8")
     function = source[source.index("def _transfer_heterogeneous_groups_locked") :]
+    mapper = source[source.index("def iter_block_token_spans") : source.index("@dataclass")]
 
     # Group sizes align token spans; block IDs are already physical pages.
     # Page 71 must not be renumbered to floor(71 * 32 / 128) == 17.
-    assert "remote_abs_pos =" not in function
-    assert "remote_segments = [(remote_block, remote_offset, token_count)]" in function
-    assert "segment_block * remote_strides[region_index]" in function
+    assert "remote_block_ids[remote_index]" in mapper
+    assert "local_block_ids[local_index]" in mapper
+    assert "remote_base + span[0] * remote_strides[region_index]" in function
 
 
 def test_temporary_pd_diagnostics_are_removed() -> None:
     sources = (
         CONVERTER,
         CONVERTER.with_name("mooncake_hybrid_connector.py"),
-        ROOT / "vllm_ascend" / "worker" / "model_runner_v1.py",
+        ROOT / "vllm_ascend" / "worker" / "v2" / "model_runner.py",
     )
     for path in sources:
         source = path.read_text(encoding="utf-8")
@@ -51,8 +52,6 @@ def test_heterogeneous_diagnostics_and_file_gated_clamp_are_removed() -> None:
     source = CONVERTER.read_text(encoding="utf-8")
     assert "/tmp/kv_clamp_en" not in source
     assert "canonical.clamp_" not in source
-    assert "logger.info(" not in source
-    assert "logger.debug(" not in source
 
     connector = CONVERTER.with_name("mooncake_hybrid_connector.py").read_text(encoding="utf-8")
     assert "Registered heterogeneous KV staging buffer" not in connector

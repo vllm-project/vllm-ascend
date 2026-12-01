@@ -14,11 +14,14 @@ import math
 import queue
 import struct
 import threading
-from contextlib import nullcontext
+import time
 import unittest
+from collections import defaultdict
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -30,9 +33,12 @@ def load_transfer_definitions():
     namespace = {
         "__name__": __name__,
         "dataclass": dataclass,
+        "Any": Any,
         "math": math,
         "queue": queue,
         "threading": threading,
+        "time": time,
+        "defaultdict": defaultdict,
         "nullcontext": nullcontext,
         "logger": MagicMock(),
         "torch": MagicMock(),
@@ -46,6 +52,10 @@ def load_transfer_definitions():
     exec(compile(tree, str(CONVERTER), "exec"), namespace)
 
     tree = ast.parse(CONNECTOR.read_text(encoding="utf-8"))
+    storage_size_helper = next(
+        node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_get_group_storage_block_size"
+    )
+    exec(compile(ast.Module(body=[storage_size_helper], type_ignores=[]), str(CONNECTOR), "exec"), namespace)
     receiver = next(
         node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "KVCacheRecvingThread"
     )
@@ -60,6 +70,9 @@ def load_transfer_definitions():
             "_transfer_homogeneous_groups",
             "_needs_heterogeneous_conversion",
             "_transfer_heterogeneous_groups",
+            "_mark_request_task_done",
+            "_handle_request",
+            "get_block_ids_with_load_errors",
         }
     ]
     worker = next(
@@ -83,6 +96,12 @@ class TestHybridTransferIsolation(unittest.TestCase):
         self.receiver.remote_te_port = {"remote": {6000: 6001}}
         self.receiver.remote_tensor_layouts = {"remote": {6000: []}}
         self.receiver.remote_group_tensor_layouts = {"remote": {6000: []}}
+        self.receiver.request_task_counts = defaultdict(int)
+        self.receiver.finished_request_markers = set()
+        self.receiver.request_task_counts_lock = threading.Lock()
+        self.receiver.failed_request_block_ids = defaultdict(set)
+        self.receiver.invalid_block_ids = set()
+        self.receiver.invalid_block_ids_lock = threading.Lock()
         self.receiver._get_remote_metadata = MagicMock()
         self.receiver.heterogeneous_transfer = MagicMock()
         self.req = {
@@ -181,6 +200,36 @@ class TestHybridTransferIsolation(unittest.TestCase):
             self.receiver._transfer_kv_cache_all_groups(self.req)
         self.receiver._transfer_homogeneous_groups.assert_not_called()
 
+    def test_failed_pull_marks_destination_blocks_after_all_pulls_finish(self):
+        receiver = self.receiver
+        receiver.use_hybrid = True
+        receiver.request_task_counts["local-request"] = 2
+        receiver.finished_request_markers.add("local-request")
+        receiver.failed_request_block_ids = defaultdict(set)
+        receiver.invalid_block_ids = set()
+        receiver.invalid_block_ids_lock = threading.Lock()
+        receiver.task_tracker = MagicMock()
+        receiver.request_queue = MagicMock()
+        receiver.proc_not_transfer_request = {}
+        receiver.proc_not_transfer_request_lock = threading.Lock()
+        receiver._send_done_signal_to_free_remote_port = MagicMock()
+        receiver._send_done_recv_signal = MagicMock()
+        receiver._transfer_kv_cache_all_groups = MagicMock(side_effect=[RuntimeError("convert failed"), None])
+        req = dict(
+            self.req,
+            request_id="local-request",
+            remote_port_send_num={},
+            all_task_done=True,
+        )
+
+        receiver._handle_request(req)
+        self.assertEqual(receiver.get_block_ids_with_load_errors(), set())
+
+        receiver._handle_request(req)
+        self.assertEqual(receiver.get_block_ids_with_load_errors(), {7})
+        receiver.task_tracker.update_done_task_count.assert_called_once_with("local-request")
+        self.assertEqual(receiver.task_tracker.update_done_task_count.call_count, 1)
+
     def test_homogeneous_dma_preserves_tail_alignment_and_physical_stride(self):
         receiver = self.receiver
         receiver.local_engine_id = "local"
@@ -248,6 +297,20 @@ class TestHeterogeneousTransfer(unittest.TestCase):
             "remote_block_ids": [[71]],
             "local_block_ids": [[7, 8]],
         }
+
+    def test_group_storage_block_size_uses_num_states_and_uniform_components(self):
+        get_size = self.ns["_get_group_storage_block_size"]
+        group = SimpleNamespace(
+            kv_cache_specs={
+                "attention": SimpleNamespace(num_states=32, block_size=128),
+                "indexer": SimpleNamespace(num_states=32, block_size=128),
+            }
+        )
+        self.assertEqual(get_size(group), 32)
+        self.assertEqual(get_size(SimpleNamespace(block_size=16)), 16)
+        group.kv_cache_specs["indexer"] = SimpleNamespace(num_states=16, block_size=128)
+        with self.assertRaisesRegex(ValueError, "same storage block size"):
+            get_size(group)
 
     def test_mapping_is_head_aligned_and_keeps_physical_ids(self):
         spans = self.ns["iter_block_token_spans"]
@@ -554,7 +617,9 @@ class TestHeterogeneousTransfer(unittest.TestCase):
         ]
         events = []
         self.engine.batch_transfer_sync_read.side_effect = lambda *args: events.append("dma") or 0
-        self.torch.ops._C_ascend.indexer_compress_epilog_v2.side_effect = lambda *args, **kwargs: events.append("convert")
+        self.torch.ops._C_ascend.indexer_compress_epilog_v2.side_effect = (
+            lambda *args, **kwargs: events.append("convert")
+        )
         self.torch.npu.current_stream.return_value.synchronize.side_effect = lambda: events.append("sync")
         with patch("os.path.exists", return_value=False):
             self.converter.transfer(self.req, self.peer)
