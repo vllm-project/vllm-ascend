@@ -2,11 +2,7 @@
 # This file is a part of the vllm-ascend project.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Two-card E2E: the EPD encoder (E) node serves independently.
-
-The E node is a regular vLLM instance with a tiny KV cache; ec_role only selects
-the connector. The upstream --mm-encoder-only model-runner mode is not
-exercised here."""
+"""Serve a standalone multimodal encoder and verify its published cache handles."""
 
 from __future__ import annotations
 
@@ -54,7 +50,7 @@ def _post(port: int, payload: dict) -> requests.Response:
     graph_mode="eager",
 )
 @wait_until_npu_memory_free()
-def test_encoder_role_node_serves_independently() -> None:
+def test_mm_encoder_only_serves_independently() -> None:
     shared_storage_path = unique_ec_path("encoder_only")
     clean_shared_storage(shared_storage_path)
     encode_port = get_open_port()
@@ -77,7 +73,13 @@ def test_encoder_role_node_serves_independently() -> None:
             f"image encoder request returned {image_response.status_code}: {image_response.text}"
         )
         after = wait_for_ec_files(shared_storage_path, before, expected_new=1)
-        assert_ec_files(shared_storage_path, before, after, expected_new=1)
+        new_files = assert_ec_files(shared_storage_path, before, after, expected_new=1)
+        body = image_response.json()
+        assert body["usage"]["completion_tokens"] == 0
+        assert body["choices"][0]["message"]["content"] == ""
+        handles = body["ec_transfer_params"]
+        assert set(handles) == {path.parent.name for path in new_files}
+        assert next(iter(handles.values()))["modality"] == "image"
 
     # The context manager asserts the instance exit codes on teardown.
     assert not Path(shared_storage_path).exists(), (

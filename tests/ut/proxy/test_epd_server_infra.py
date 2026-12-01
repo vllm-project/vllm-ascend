@@ -142,6 +142,7 @@ def test_rejects_missing_port(monkeypatch):
 
 
 def test_per_instance_env_overrides(monkeypatch):
+    monkeypatch.delenv("ASCEND_RT_VISIBLE_DEVICES", raising=False)
     server, factory = _make_server(
         monkeypatch,
         vllm_serve_args=[["--port", ENCODE_PORT], ["--port", PREFILL_DECODE_PORT]],
@@ -300,7 +301,7 @@ def test_poll_reports_a_crashed_instance(monkeypatch):
     clean, _ = _make_server(monkeypatch, exit_codes=[0, 0])
     for proc in clean._proc_list:
         proc.alive = False
-    assert clean._poll() is None, "a clean exit is not a startup failure"
+    assert clean._poll() == 0, "a process exiting before readiness cannot serve requests"
 
 
 def test_instance_helpers_expose_pids_and_teardown(monkeypatch):
@@ -410,3 +411,11 @@ def test_late_invalid_instance_terminates_started_instances(monkeypatch):
 
     assert len(factory.calls) == 1, "only the valid first instance may start"
     assert terminated == [True], "the already-started instance must be terminated on failure"
+
+
+def test_epd_instances_respect_allocated_devices(monkeypatch):
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "4,5,6")
+    _, factory = _make_server(monkeypatch)
+    assert [env["ASCEND_RT_VISIBLE_DEVICES"] for _, env in factory.calls] == ["4", "5"]
+    _, factory = _make_server(monkeypatch, per_instance_env=[{}, {"ASCEND_RT_VISIBLE_DEVICES": "5,6"}])
+    assert factory.calls[1][1]["ASCEND_RT_VISIBLE_DEVICES"] == "5,6"

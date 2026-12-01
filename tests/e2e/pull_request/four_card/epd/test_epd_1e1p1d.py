@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 import requests
+from prometheus_client.parser import text_string_to_metric_families
 from vllm.utils.network_utils import get_open_port
 
 from tests.e2e.common.kv_pool.config import MooncakeKVPoolConfig
@@ -32,6 +33,7 @@ from tests.e2e.pull_request.two_card.epd.epd_utils import (
     image_payload,
     image_urls,
     post_chat,
+    snapshot_ec_files,
     unique_ec_path,
     wait_until,
 )
@@ -190,6 +192,17 @@ def _mooncake_manager():
     return create_single_node_kv_pool_manager(config, "n6b_epd_1e1p1d")
 
 
+def _remote_kv_hits(port: int) -> float:
+    response = requests.get(f"http://127.0.0.1:{port}/metrics", timeout=5)
+    response.raise_for_status()
+    return sum(
+        sample.value
+        for family in text_string_to_metric_families(response.text)
+        for sample in family.samples
+        if sample.name == "vllm:external_prefix_cache_hits_total"
+    )
+
+
 @pytest.mark.e2e_model("Qwen/Qwen3-VL-8B-Instruct")
 @pytest.mark.e2e_coverage(
     arch="multimodal",
@@ -228,6 +241,13 @@ def test_1e1p1d_matches_baseline() -> None:
             RemoteEPDServer(vllm_serve_args=server_args, env_dict=env),
             _layerwise_proxy(encode_port, prefill_port, decode_port, env) as proxy_port,
         ):
+            before = _remote_kv_hits(decode_port)
             output = post_chat(chat_completions_url(proxy_port), payload)
+            assert snapshot_ec_files(shared_storage_path), "E did not publish an encoder cache file"
+            wait_until(
+                lambda: _remote_kv_hits(decode_port) > before,
+                timeout=30,
+                description="decode consuming remote prefill KV tokens",
+            )
 
     assert_outputs_equal(output, baseline, context="E+P+D 1E1P1D")

@@ -172,7 +172,7 @@ class RemoteOpenAIServer:
         targets: List[(node_ip, url)]
         log_interval
         """
-        start = time.time()
+        start = time.monotonic()
         client = requests
 
         # Key by (node_ip, url): several servers may share one IP (e.g. the
@@ -184,7 +184,11 @@ class RemoteOpenAIServer:
         last_log_time = 0.0
 
         while True:
-            now = time.time()
+            now = time.monotonic()
+            result = self._poll()
+            if result is not None:
+                self._terminate_server()
+                raise RuntimeError(f"Server exited unexpectedly during startup (exit code {result}).")
             all_ready = True
             should_log = (now - last_log_time) >= log_interval
 
@@ -193,24 +197,20 @@ class RemoteOpenAIServer:
                     continue
 
                 try:
-                    resp = client.get(url)
+                    resp = client.get(url, timeout=min(5.0, max(timeout - (time.monotonic() - start), 0.01)))
                     if resp.status_code == 200:
                         ready[(node_ip, url)] = True
                         logger.info("[READY] Node %s: %s is ready.", node_ip, url)
                     else:
+                        ready[(node_ip, url)] = False
                         all_ready = False
                         if should_log:
                             logger.debug("[WAIT] %s: HTTP %s", url, resp.status_code)
                 except RequestException:
+                    ready[(node_ip, url)] = False
                     all_ready = False
                     if should_log:
                         logger.debug("[WAIT] %s: connection failed", url)
-
-                    # check unexpected exit
-                    result = self._poll()
-                    if result is not None and result != 0:
-                        self._terminate_server()
-                        raise RuntimeError(f"Server at {node_ip} exited unexpectedly.") from None
 
             if should_log:
                 last_log_time = now
@@ -218,14 +218,14 @@ class RemoteOpenAIServer:
             if all_ready:
                 break
 
-            if now - start > timeout:
+            if time.monotonic() - start >= timeout:
                 not_ready_nodes = [url for (_, url), ok in ready.items() if not ok]
                 self._terminate_server()
                 raise RuntimeError(
                     f"Timeout: these nodes did not become ready: {not_ready_nodes} in time: {timeout}s"
                 ) from None
 
-            time.sleep(5)
+            time.sleep(min(5.0, max(0.0, timeout - (time.monotonic() - start))))
 
     @property
     def url_root(self) -> str:

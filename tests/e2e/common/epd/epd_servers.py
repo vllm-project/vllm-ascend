@@ -85,14 +85,18 @@ class RemoteEPDServer(RemoteOpenAIServer):
                 f"got {len(per_instance_env)}, expected {len(self.vllm_serve_args_list)}"
             )
 
+        visible = self.env_dict.get("ASCEND_RT_VISIBLE_DEVICES", os.environ.get("ASCEND_RT_VISIBLE_DEVICES", ""))
+        devices = [device.strip() for device in visible.split(",") if device.strip()]
         serve_arg_cmd = ["vllm", "serve"]
 
         try:
             for i, vllm_serve_arg in enumerate(self.vllm_serve_args_list):
                 instance_env = dict(self.env_dict)
-                instance_env["ASCEND_RT_VISIBLE_DEVICES"] = str(i)
-                if per_instance_env is not None:
-                    instance_env.update({key: str(value) for key, value in per_instance_env[i].items()})
+                overrides = per_instance_env[i] if per_instance_env is not None else {}
+                if devices and i >= len(devices) and "ASCEND_RT_VISIBLE_DEVICES" not in overrides:
+                    raise ValueError(f"No allocated NPU for EPD instance {i}")
+                instance_env["ASCEND_RT_VISIBLE_DEVICES"] = devices[i] if i < len(devices) else str(i)
+                instance_env.update({key: str(value) for key, value in overrides.items()})
                 if "--port" not in vllm_serve_arg:
                     raise ValueError(f"instance {i} must specify --port: {vllm_serve_arg}")
                 port_index = vllm_serve_arg.index("--port") + 1
@@ -125,7 +129,7 @@ class RemoteEPDServer(RemoteOpenAIServer):
             raise
 
     def _poll(self) -> int | None:
-        """Return the non-zero exit code of an instance that died during startup.
+        """Return the exit code of any instance that stopped during startup.
 
         _wait_for_multiple_servers() calls this while it polls /health. Returning
         None unconditionally would hide a crashed "vllm serve" until the startup
@@ -133,7 +137,7 @@ class RemoteEPDServer(RemoteOpenAIServer):
         """
         for proc in self._proc_list:
             result = proc.poll()
-            if result is not None and result != 0:
+            if result is not None:
                 return result
         return None
 

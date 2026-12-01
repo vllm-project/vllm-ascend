@@ -12,6 +12,7 @@ processes, and no product code is mocked or patched here.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import time
 import uuid
@@ -174,7 +175,7 @@ def baseline_server_args(port: int, mm_limit: int = 2) -> list[str]:
         "--port",
         str(port),
         "--gpu-memory-utilization",
-        "0.9",
+        "0.75",
         "--enforce-eager",
         "--no-enable-prefix-caching",
         "--max-model-len",
@@ -205,14 +206,15 @@ def encoder_server_args(
     shared_storage_path: str,
     mm_limit: int = 2,
 ) -> list[str]:
-    """Return the CLI args of the E (EC producer, tiny KV cache) instance."""
+    """Return the CLI args of the dedicated multimodal encoder instance."""
     return [
         "--port",
         str(port),
         "--model",
         model,
         "--gpu-memory-utilization",
-        "0.01",
+        "0.35",
+        "--mm-encoder-only",
         "--enforce-eager",
         "--no-enable-prefix-caching",
         "--max-model-len",
@@ -241,7 +243,7 @@ def pd_server_args(
         "--model",
         model,
         "--gpu-memory-utilization",
-        "0.95",
+        "0.75",
         "--enforce-eager",
         "--max-model-len",
         str(MAX_MODEL_LEN),
@@ -325,7 +327,7 @@ def collect_baseline(
         baseline_server_args(port),
         server_port=port,
         auto_port=False,
-        env_dict={"ASCEND_RT_VISIBLE_DEVICES": "0"},
+        env_dict={"ASCEND_RT_VISIBLE_DEVICES": os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "0").split(",")[0]},
     ):
         url = chat_completions_url(port)
         return [post_chat(url, payload) for payload in payloads]
