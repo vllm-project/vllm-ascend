@@ -55,13 +55,14 @@ jobs:
       - name: Checkout vllm-project/vllm-ascend repo
         uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.vllm_ascend_ref || 'main' }}
+          # Verification: collect coverage for the branch that started this run.
+          ref: ${{ github.sha }}
           fetch-depth: 0
 
-      - name: Checkout coverage helper from main
+      - name: Checkout coverage helper from the workflow ref
         uses: actions/checkout@v7
         with:
-          ref: main
+          ref: ${{ github.sha }}
           path: workflow-src
           fetch-depth: 1
           sparse-checkout: .github/workflows/scripts/resolve_latest_release_branch.py
@@ -70,7 +71,7 @@ jobs:
       - name: Resolve refs and select tests
         id: plan
         env:
-          VLLM_ASCEND_REF: ${{ inputs.vllm_ascend_ref || 'main' }}
+          VLLM_ASCEND_REF: ${{ github.ref_name }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           HELPER_SCRIPT: ${{ github.workspace }}/workflow-src/.github/workflows/scripts/resolve_latest_release_branch.py
         run: |

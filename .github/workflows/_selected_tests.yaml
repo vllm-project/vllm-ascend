@@ -694,40 +694,18 @@ jobs:
             print(f"Recorded current release coverage branch: {base_ref}")
             PY
 
-        - name: Upload coverage to OBS
-          run: |
-            set -euo pipefail
-            if ! python3 -c "from obs import ObsClient" >/dev/null 2>&1; then
-              python3 -m pip install esdk-obs-python --quiet
-            fi
-            python3 - <<'EOF'
-            import os
-            from obs import ObsClient
-
-            OBS_BUCKET = 'vllm-ascend'
-            client = ObsClient(
-                access_key_id=os.environ['OBS_ACCESS_KEY'],
-                secret_access_key=os.environ['OBS_SECRET_KEY'],
-                server='https://obs.cn-north-4.myhuaweicloud.com'
-            )
-
-            uploads = [
-                ('coverage.tar', os.environ['COVERAGE_OBJECT_TAR']),
-                ('coverage_version.txt', os.environ['COVERAGE_OBJECT_VERSION']),
-                ('test_case_map.json', os.environ['COVERAGE_OBJECT_MAP']),
-            ]
-            if os.path.isfile('coverage_release_branch.txt'):
-                uploads.append((
-                    'coverage_release_branch.txt',
-                    'ci/precision-test/coverage_release_branch.txt',
-                ))
-            for local_path, obs_path in uploads:
-                resp = client.putFile(OBS_BUCKET, obs_path, local_path)
-                if resp.status < 300:
-                    print(f'Uploaded: {local_path} -> {obs_path}')
-                else:
-                    raise Exception(f'Failed to upload {local_path}: {resp.errorMessage}')
-            EOF
+        # Temporary: keep the assembled package on the workflow run instead of OBS.
+        - name: Upload coverage artifact
+          uses: actions/upload-artifact@v7
+          with:
+            name: coverage-package-${{ inputs.coverage-file-suffix || 'main' }}
+            path: |
+              coverage.tar
+              coverage_version.txt
+              test_case_map.json
+              coverage_release_branch.txt
+            if-no-files-found: ignore
+            retention-days: 14
 
         - name: Prune extra tests already present in coverage
           id: prune-extra
@@ -766,35 +744,12 @@ jobs:
             fi
             exit 0
 
-        - name: Upload pruned extra_recommended_tests.yaml to OBS
+        - name: Upload pruned extra_recommended_tests.yaml artifact
           if: ${{ success() && steps.prune-extra.outputs.pruned == 'true' }}
           continue-on-error: true
-          run: |
-            set -euo pipefail
-            if [ -z "${OBS_ACCESS_KEY}" ] || [ -z "${OBS_SECRET_KEY}" ]; then
-              echo "::warning::OBS credentials are missing; skip extra yaml upload"
-              exit 0
-            fi
-            if [ ! -s extra_recommended_tests.yaml ]; then
-              echo "No pruned extra_recommended_tests.yaml to upload"
-              exit 0
-            fi
-            if ! python3 -c "from obs import ObsClient" >/dev/null 2>&1; then
-              python3 -m pip install esdk-obs-python --quiet
-            fi
-            python3 - <<'EOF'
-            import os
-            from obs import ObsClient
-
-            obs_path = os.environ['COVERAGE_OBJECT_EXTRA']
-            client = ObsClient(
-                access_key_id=os.environ['OBS_ACCESS_KEY'],
-                secret_access_key=os.environ['OBS_SECRET_KEY'],
-                server='https://obs.cn-north-4.myhuaweicloud.com',
-            )
-            resp = client.putFile('vllm-ascend', obs_path, 'extra_recommended_tests.yaml')
-            if resp.status >= 300:
-                raise Exception(f'Failed to upload {obs_path}: {resp.errorMessage}')
-            print(f'Uploaded extra_recommended_tests.yaml -> {obs_path}')
-            print('https://vllm-ascend.obs.cn-north-4.myhuaweicloud.com/' + obs_path)
-            EOF
+          uses: actions/upload-artifact@v7
+          with:
+            name: extra-recommended-tests-${{ inputs.coverage-file-suffix || 'main' }}
+            path: extra_recommended_tests.yaml
+            if-no-files-found: ignore
+            retention-days: 14
