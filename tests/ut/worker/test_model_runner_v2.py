@@ -2476,6 +2476,7 @@ def test_shutdown_retries_failed_engram_and_closes_other_clients():
 @pytest.mark.parametrize("parent_fails", [False, True])
 def test_shutdown_retries_fsa_ipc_after_parent_drops_graphs(parent_fails):
     runner = NPUModelRunner.__new__(NPUModelRunner)
+    runner.ascend_config = SimpleNamespace(ascend_compilation_config=SimpleNamespace(enable_static_kernel=False))
     runner._c8_mxfp_v_scale_caches = [object()]
     runner.cudagraph_manager = target = object()
     draft = object()
