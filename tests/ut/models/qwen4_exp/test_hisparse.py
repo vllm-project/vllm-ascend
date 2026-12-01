@@ -10,6 +10,35 @@ from vllm_ascend.models.qwen4_exp import hisparse
 from vllm_ascend.models.qwen4_exp.gbsa import GBSA_COMPRESS_RATIO, GBSA_RESIDUAL_TOKENS
 
 
+def test_decode_graph_capture_does_not_submit_host_mirror():
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
+        compilation_config=SimpleNamespace(max_cudagraph_capture_size=4),
+    )
+    builder = hisparse.AscendQSAHiSparseMetadataBuilder(
+        SimpleNamespace(block_size=128), ["attention"], config, torch.device("cpu")
+    )
+    query_starts = torch.tensor([0, 1], dtype=torch.int32)
+    common = SimpleNamespace(
+        num_reqs=1,
+        num_actual_tokens=1,
+        max_query_len=1,
+        block_table_tensor=torch.zeros(1, 1, dtype=torch.int32),
+        slot_mapping=torch.arange(1),
+        query_start_loc=query_starts,
+        query_start_loc_cpu=query_starts,
+        token_to_req_indices=lambda buffer: buffer[:1].zero_(),
+    )
+
+    metadata = builder.build_for_cudagraph_capture(common)
+    cache = Mock()
+    hisparse.finish_hisparse_kv_update(cache, metadata)
+
+    assert metadata.num_decode_tokens == 1
+    cache.finish_kv_update.assert_not_called()
+
+
 def test_expand_indices_keeps_full_topk_and_residual_tokens():
     token_topk = 2048  # Qwen3.8-Flash-Next indexer budget in tokens.
     group_ids = torch.arange(token_topk // GBSA_COMPRESS_RATIO, dtype=torch.int32)

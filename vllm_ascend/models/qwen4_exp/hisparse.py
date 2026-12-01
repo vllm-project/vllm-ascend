@@ -18,7 +18,11 @@ from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from vllm_ascend.attention.sfa_hisparse import AscendHiSparsePrefillMetadata, build_hisparse_prefill_staging_plan
+from vllm_ascend.attention.sfa_hisparse import (
+    AscendHiSparsePrefillMetadata,
+    build_hisparse_prefill_staging_plan,
+    finish_hisparse_kv_update,
+)
 
 from .gbsa import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE, GBSA_RESIDUAL_TOKENS, qsa_gbsa_attention
 from .lightning_indexer import QSAIndexerMetadataProtocol
@@ -34,10 +38,11 @@ class AscendQSAHiSparseMetadata(Qwen4ExpQSAMetadata):
     req_id_per_token: torch.Tensor
     query_start_loc: torch.Tensor
     prefill: AscendHiSparsePrefillMetadata | None
+    hisparse_for_capture: bool = False
 
 
 class AscendQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
-    _cudagraph_support = AttentionCGSupport.NEVER
+    _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
     supports_update_block_table = False
     supports_draft_decode_metadata_update = False
 
@@ -47,8 +52,18 @@ class AscendQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self._init_reorder_batch_threshold(1, supports_spec_as_decode=False)
         self.token_to_req_buffer = torch.empty(
-            vllm_config.scheduler_config.max_num_batched_tokens, dtype=torch.int32, device=device
+            max(
+                vllm_config.scheduler_config.max_num_batched_tokens,
+                vllm_config.compilation_config.max_cudagraph_capture_size or 0,
+            ),
+            dtype=torch.int32,
+            device=device,
         )
+
+    def build_for_cudagraph_capture(self, common_attn_metadata: CommonAttentionMetadata) -> AscendQSAHiSparseMetadata:
+        metadata = super().build_for_cudagraph_capture(common_attn_metadata)
+        metadata.hisparse_for_capture = True
+        return metadata
 
     def build(
         self, common_prefix_len: int, common_attn_metadata: CommonAttentionMetadata, fast_build: bool = False
@@ -197,7 +212,7 @@ def run_qsa_hisparse(
     if num_written > 0:
         packed = torch.cat((key[:num_written], value[:num_written]), dim=-1).flatten(1)
         _store_qsa_cache_rows(resident.unsqueeze(2), slots, packed)
-    cache.finish_kv_update()
+    finish_hisparse_kv_update(cache, metadata)
 
     group_topk = layer.indexer.token_topk // GBSA_COMPRESS_RATIO
     compact = selected[:num_tokens, : group_topk + GBSA_RESIDUAL_TOKENS]

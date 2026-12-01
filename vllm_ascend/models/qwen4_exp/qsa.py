@@ -890,8 +890,6 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         if hisparse:
             if not hasattr(upstream_qsa.Qwen4ExpQSAAttention, "get_kv_cache_config"):
                 raise NotImplementedError("QSA HiSparse requires vLLM Core with QSA HiSparse cache planning")
-            if not vllm_config.model_config.enforce_eager:
-                raise NotImplementedError("QSA HiSparse requires eager execution")
             if (
                 vllm_config.speculative_config is not None
                 or vllm_config.parallel_config.prefill_context_parallel_size != 1
