@@ -34,8 +34,8 @@ from tests.e2e.common.rlhf.weight_transfer.draft import WeightUpdateClient, run_
 from tests.e2e.common.rlhf.weight_transfer.reference_check import (
     UPDATE_ROUNDS,
     assert_weight_update_matches_reference,
-    generation_signature,
     reference_signature,
+    server_signature,
     weight_transfer_servers,
 )
 from tests.e2e.common.rlhf.weight_transfer.weight_source import (
@@ -121,7 +121,13 @@ def _ipc_trainer_peer(
 
 
 def run_npu_ipc_weight_transfer_transaction(
-    case: WeightUpdateModelCase, packed: bool, *, reload_mode: str | None = None, distinct_updates: bool = False
+    case: WeightUpdateModelCase,
+    packed: bool,
+    *,
+    reload_mode: str | None = None,
+    alternate_checkpoints: bool = False,
+    check_packed: bool = False,
+    distinct_updates: bool = False,
 ):
     if INFERENCE_DEVICE_INDEX < 0 or torch.npu.device_count() < INFERENCE_DEVICE_INDEX + INFERENCE_WORLD_SIZE:
         pytest.skip("NPU IPC weight transfer e2e test requires 2 consecutive NPUs for TP=2.")
@@ -145,7 +151,7 @@ def run_npu_ipc_weight_transfer_transaction(
     )
     seeds = (source.seed,) * UPDATE_ROUNDS
     second_reference = None
-    if distinct_updates:
+    if distinct_updates or alternate_checkpoints:
         # Load B first. The shared context loads A and then starts the live server.
         source_b = copy(source)
         source_b.seed += 1
@@ -155,13 +161,19 @@ def run_npu_ipc_weight_transfer_transaction(
         )
 
     with weight_transfer_servers(source, case, backend="npu_ipc", **settings) as (server, reference, dummy_signature):
-        client = server.get_client()
+        cold_b = second_reference if alternate_checkpoints else None
 
         from vllm.distributed.weight_transfer.clients import HTTPVLLMWeightSyncClient
         from vllm.distributed.weight_transfer.factory import WeightTransferTrainerFactory
 
         from vllm_ascend.distributed.weight_transfer.npu_ipc_engine import NPUIPCTrainerInitInfo
 
+        if cold_b is not None:
+            assert not reference.same_generation(cold_b), f"{case.id}: cold A and B produced identical signatures"
+            assert not dummy_signature.same_generation(reference), f"{case.id}: dummy and cold A match"
+        if check_packed:
+            post_control(server, "collective_rpc", json={"method": "start_packed_ipc_capture"})
+            previous_chunks = [0] * INFERENCE_WORLD_SIZE
         rendezvous = f"tcp://127.0.0.1:{get_open_port()}"
         peer = mp.spawn(
             _ipc_trainer_peer,
@@ -219,9 +231,13 @@ def run_npu_ipc_weight_transfer_transaction(
                 # That wake leaves nothing asleep, so the engine resumes scheduling on
                 # its own and no explicit `/resume` is needed.
                 post_control(server, "wake_up", params={"tags": ["kv_cache"]})
-                signatures.append(
-                    generation_signature(client, case.model, prompts=case.prompts, image_prompt=case.image_prompt)
-                )
+                if check_packed:
+                    progress = post_control(server, "collective_rpc", json={"method": "packed_ipc_chunks"})
+                    chunks = progress.json()["results"]
+                    assert len(chunks) == INFERENCE_WORLD_SIZE
+                    assert all(new > old for new, old in zip(chunks, previous_chunks)), (chunks, previous_chunks)
+                    previous_chunks = chunks
+                signatures.append(server_signature(server, case, INFERENCE_WORLD_SIZE))
             if not peer.join(timeout=CONTROL_TIMEOUT):
                 raise TimeoutError("IPC trainer peer did not exit after the two updates")
         finally:
@@ -234,9 +250,13 @@ def run_npu_ipc_weight_transfer_transaction(
             if dist.is_initialized():
                 dist.destroy_process_group()
 
-    assert_weight_update_matches_reference(
-        dummy_signature, reference, signatures, case, second_reference=second_reference
-    )
+    if cold_b is None:
+        assert_weight_update_matches_reference(
+            dummy_signature, reference, signatures, case, second_reference=second_reference
+        )
+    else:
+        for index, (actual, expected) in enumerate(zip(signatures, (reference, cold_b), strict=True), start=1):
+            assert actual.matches(expected), f"{case.id}: IPC update {index} differs from cold loading"
 
 
 def _create_draft_ipc_trainer(client, source, *, rank: int):
