@@ -297,11 +297,17 @@ class Qwen4ExpPreparedInputAdapter:
         block_topk = int(layer.indexer.token_topk // layer.indexer.compress_ratio)
         if int(layer.indexer.compress_ratio) != GBSA_COMPRESS_RATIO or (quantized and head_dim != 128):
             raise ValueError("QSA prepared metadata requires compression ratio 4")
-        rows = int(getattr(metadata, "num_actual_tokens", 0) or 0)
+        live_rows = int(getattr(metadata, "num_actual_tokens", 0) or 0)
+        token_to_req = getattr(metadata, "token_to_req", None)
+        graph_rows = (
+            int(token_to_req.shape[0])
+            if full_graph and isinstance(token_to_req, torch.Tensor) and token_to_req.ndim >= 1
+            else live_rows
+        )
         if quantized:
             from vllm_ascend.models.qwen4_exp.lightning_indexer import request_batched_decode_width
 
-            width = request_batched_decode_width(metadata, rows)
+            width = request_batched_decode_width(metadata, live_rows)
             block_table = getattr(metadata, "block_table", None)
             if (
                 width < 1
@@ -334,7 +340,8 @@ class Qwen4ExpPreparedInputAdapter:
             head_dim,
             block_topk,
             requests,
-            rows,
+            live_rows,
+            graph_rows,
             *extra_sig,
             _tensor_storage_signature(lengths),
             _tensor_storage_signature(query_start_loc),
@@ -344,7 +351,7 @@ class Qwen4ExpPreparedInputAdapter:
             setattr(metadata, attr, prepared)
             return
         common = dict(
-            cu_seqlens_q=query_start_loc.clamp_max(rows),
+            cu_seqlens_q=query_start_loc.clamp_max(live_rows),
             seqused_k=lengths.floor_divide(GBSA_COMPRESS_RATIO),
             cmp_residual_k=lengths.remainder(GBSA_COMPRESS_RATIO),
             layout_q="TND",
@@ -377,8 +384,9 @@ class Qwen4ExpPreparedInputAdapter:
             )
         if full_graph:
             # Capture and padded replay share a fixed graph geometry even when
-            # live `requests` or input tensor storage pointers differ.
-            buffer_key = (attr, num_heads_q, head_dim, block_topk, rows, *extra_sig)
+            # live `requests`, `num_actual_tokens`, or input tensor storage
+            # pointers differ.
+            buffer_key = (attr, num_heads_q, head_dim, block_topk, graph_rows, *extra_sig)
             result = self._persistent_metadata(buffer_key, generated)
         else:
             result = generated

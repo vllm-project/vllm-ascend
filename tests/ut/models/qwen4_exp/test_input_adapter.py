@@ -760,13 +760,13 @@ def test_full_graph_lightning_reuses_persistent_buffer_when_live_requests_or_ten
     captured_ptr = captured_buf.data_ptr()
     captured_snapshot = captured_buf.clone()
 
-    # Live padded replay with 3 active requests and fresh tensor allocations
-    # sharing the same 8-token capture geometry.
+    # Live padded replay with 3 active requests (6 live tokens padded to the
+    # 8-token capture geometry) and fresh tensor allocations.
     replay_compressed = SimpleNamespace(
         token_to_req=torch.tensor([0, 0, 1, 1, 2, 2, -1, -1], dtype=torch.int32),
         seq_lens=torch.tensor([24, 28, 32], dtype=torch.int32),
         query_start_loc=torch.tensor([0, 2, 4, 6], dtype=torch.int32),
-        num_actual_tokens=8,
+        num_actual_tokens=6,
         decode_query_len=2,
         num_prefills=0,
         block_table=torch.zeros((3, 8), dtype=torch.int32),
