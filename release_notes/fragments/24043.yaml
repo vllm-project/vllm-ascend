@@ -1,0 +1,7 @@
+pr: 24043
+entries:
+  - category: performance
+    text: >-
+      Kimi PCP+DCP decoding can use fused TopK selection without a separate
+      global-to-local index conversion. Distributed candidate selection also
+      uses the shared fused implementation for Top512 and other candidate widths.
