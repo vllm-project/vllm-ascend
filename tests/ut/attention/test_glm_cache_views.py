@@ -72,7 +72,13 @@ def _make_glm_runtime(
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
         attention_config=SimpleNamespace(hisparse_config=None),
         kv_transfer_config=(
-            SimpleNamespace(kv_connector=connector, kv_connector_extra_config={}) if connector else None
+            SimpleNamespace(
+                kv_connector=connector,
+                kv_connector_extra_config={},
+                is_kv_transfer_instance=True,
+            )
+            if connector
+            else None
         ),
         compilation_config=SimpleNamespace(static_forward_context={}),
     )
