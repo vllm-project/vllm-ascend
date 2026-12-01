@@ -174,6 +174,12 @@ def test_case_uses_picklable_native_source_without_model_overrides(tmp_path, mul
     assert case.tensor_parallel_size == 4
     assert case.image_prompt is multimodal
     assert case.skip_reason is None
+    # Native Step5 selects 512 history regions of 8 tokens each. The prompt
+    # must exceed that history budget to exercise score-based selection.
+    assert isinstance(case.prompts[0], tuple)
+    assert (len(case.prompts[0]) - 1) // 8 > 512
+    context_limit = int(case.extra_server_args[case.extra_server_args.index("--max-model-len") + 1])
+    assert len(case.prompts[0]) + 8 <= context_limit
     assert "--no-enable-prefix-caching" in case.server_args()
     assert ("--mm-processor-cache-gb" in case.server_args()) is multimodal
     # IPC spawn serializes the case and its source factory for the peer trainer.

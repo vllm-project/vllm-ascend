@@ -14,6 +14,10 @@ from vllm.distributed.weight_transfer.base import ParamMeta, WeightSource
 
 from tests.e2e.common.rlhf.weight_transfer.case import WeightUpdateModelCase
 
+SPARSE_PROMPT_TOKENS = 4608
+PROMPT_TOKEN_START = 1000
+MAX_MODEL_LEN = 8192
+
 
 class Step5CheckpointSource(WeightSource):
     """Re-iterate native checkpoint tensors without renaming, reshaping or casting.
@@ -137,7 +141,7 @@ def step5_checkpoint_case(directory: str | Path, *, multimodal: bool = False) ->
         if meta.dtype not in allowed_dtypes:
             raise ValueError(f"{meta.name}: expected a BF16 fixture with FP32/integer state, got {meta.dtype}")
 
-    extra_args = ("--no-enable-prefix-caching", "--max-model-len", "4096", "--max-num-seqs", "1")
+    extra_args = ("--no-enable-prefix-caching", "--max-model-len", str(MAX_MODEL_LEN), "--max-num-seqs", "1")
     if multimodal:
         # Run the tower on every image request, including after both updates.
         extra_args += ("--mm-processor-cache-gb", "0")
@@ -149,6 +153,13 @@ def step5_checkpoint_case(directory: str | Path, *, multimodal: bool = False) ->
         hf_overrides={},
         # Four native KV heads require one local KV head per Ascend DSA rank.
         tensor_parallel_size=4,
+        # Native topk=512 with 8-token regions needs >4096 tokens before
+        # scoring chooses among history regions instead of retaining them all.
+        # Token IDs make that coverage independent of tokenizer segmentation.
+        prompts=(
+            tuple(range(PROMPT_TOKEN_START, PROMPT_TOKEN_START + SPARSE_PROMPT_TOKENS)),
+            "Explain why the sky is blue in one sentence:",
+        ),
         weight_source_factory=step5_weight_source,
         image_prompt=multimodal,
         extra_server_args=extra_args,

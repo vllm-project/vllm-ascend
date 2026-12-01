@@ -17,7 +17,11 @@ the same tokenizer and config, and no layer overrides. The live server starts
 with dummy weights. Every update must exactly match an independent normal
 startup load's output and token logprobs; dummy output must differ.
 Prefix caching is disabled, and the VL case also disables processor caching.
-The fixture uses a 4096-token context limit and one concurrent sequence.
+The fixture uses an 8192-token context limit and one concurrent sequence.
+One text prompt contains 4608 explicit token IDs. With the native 8-token
+regions and top-k of 512, its later queries have more history regions than
+the selection budget, so the scorer must choose a subset. The other text
+prompt remains short; VL additionally performs an image request.
 
 The native checkpoint has four full-attention KV heads. Ascend Step5 DSA
 requires exactly one local KV head, so these lanes use TP4. IPC needs four
@@ -70,8 +74,20 @@ TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -q \
 
 The shared runners map parent logical devices to server physical visibility;
 there is no Step5-specific device-numbering or transport implementation.
-CI must provision the fixtures and supply the two options. Collection or a skip
-is not NPU acceptance. Validate on a platform with working Step5 graph operators;
+The CI selector routes this file to the existing A5 four-card runner because
+the native IndexerRegionScore implementation targets Ascend 950. CI must also
+provision both fixtures and supply the two options, for example through pytest's
+standard `PYTEST_ADDOPTS` setting in that runner's test environment:
+
+```bash
+export PYTEST_ADDOPTS="--step5-text-checkpoint /fixtures/step5-text-bf16 --step5-vl-checkpoint /fixtures/step5-vl-bf16"
+```
+
+Those paths must exist inside the CI container; a path on a separate validation
+host is not sufficient. Runner routing alone does not provision model files.
+Until fixtures are provisioned, the file remains opt-in rather than joining the
+curated A5 suite. Collection or a skip is not NPU acceptance.
+Validate on a platform with working Step5 graph operators;
 this test change does not supply the experimental A3 operator/runtime fixes.
 
 ## Scope and validation
