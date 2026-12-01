@@ -32,38 +32,12 @@ from typing import Any
 
 import regex as re
 import torch
-from transformers import AutoConfig, AutoModelForCausalLM
+from transformers import AutoModelForCausalLM
+from vllm import envs
 from vllm.distributed.weight_transfer.base import ParamMeta, WeightSource
+from vllm.transformers_utils.config import AutoConfig
 
 from tests.e2e.common.rlhf.weight_transfer.case import WeightUpdateModelCase
-
-
-def expand_fused_expert_params(name: str, shape: tuple[int, ...]) -> list[tuple[str, tuple[int, ...]]]:
-    """Map HF fused routed-expert tensors onto checkpoint-facing per-expert names.
-
-    ``GlmMoeDsaForCausalLM`` keeps routed experts fused as
-    ``mlp.experts.gate_up_proj`` ``[E, 2I, H]`` and ``mlp.experts.down_proj``
-    ``[E, H, I]``, while the published checkpoint - and therefore vLLM's
-    ``expert_params_mapping`` - stores one tensor per expert
-    (``mlp.experts.{e}.gate_proj.weight`` etc.).  Without this expansion the
-    fused names reach ``load_weights`` unmatched and raise
-    ``KeyError: 'layers.N.mlp.experts.gate_up_proj'``.
-    """
-    for suffix, kind in ((".mlp.experts.gate_up_proj", "gate_up"), (".mlp.experts.down_proj", "down")):
-        if not name.endswith(suffix):
-            continue
-        prefix = name[: -len(suffix.rsplit(".", 1)[-1])]  # keeps the trailing dot
-        if kind == "gate_up":
-            num_experts, fused_inter, hidden = shape
-            inter = fused_inter // 2
-            out: list[tuple[str, tuple[int, ...]]] = []
-            for expert in range(num_experts):
-                out.append((f"{prefix}{expert}.gate_proj.weight", (inter, hidden)))
-                out.append((f"{prefix}{expert}.up_proj.weight", (inter, hidden)))
-            return out
-        num_experts, hidden, inter = shape
-        return [(f"{prefix}{expert}.down_proj.weight", (hidden, inter)) for expert in range(num_experts)]
-    return [(name, shape)]
 
 
 def resize_expert_shape(name: str, shape: tuple[int, ...], intermediate_size: int | None) -> tuple[int, ...]:
@@ -96,14 +70,13 @@ def _apply_hf_overrides(config, overrides: dict[str, Any]) -> None:
             setattr(config, name, value)
 
 
-# One seed for both sources: the payload has to be reproducible across lanes and
-# runs, and the two sources never share a lane, so a single constant is enough.
+# Default payload shared by the transfer tests.
 FIXED_WEIGHT_SEED = 20260915
 
 
-def _parameter_seed(name: str) -> int:
+def _parameter_seed(name: str, payload_seed: int) -> int:
     """Stable per-name seed, so a payload does not depend on iteration order."""
-    digest = hashlib.sha256(f"{FIXED_WEIGHT_SEED}:{name}".encode()).digest()
+    digest = hashlib.sha256(f"{payload_seed}:{name}".encode()).digest()
     return int.from_bytes(digest[:8], "little") % (2**63 - 1)
 
 
@@ -113,6 +86,7 @@ def _sampled_tensor(
     dtype: torch.dtype,
     device: torch.device,
     *,
+    payload_seed: int,
     num_experts: int,
     sample_on_cpu: bool,
     norm_suffixes: tuple[str, ...],
@@ -131,11 +105,8 @@ def _sampled_tensor(
     router table"; otherwise only tensors with one of those name suffixes are,
     and the rest get a plain bit table.
     """
-    seed = _parameter_seed(name)
-    torch.manual_seed(seed)
-    if not sample_on_cpu:
-        torch.npu.manual_seed(seed)
     sample_device = torch.device("cpu") if sample_on_cpu else device
+    generator = torch.Generator(device=sample_device).manual_seed(_parameter_seed(name, payload_seed))
 
     if not dtype.is_floating_point:
         assert num_experts > 0, f"{name}: integer table needs n_routed_experts"
@@ -152,17 +123,17 @@ def _sampled_tensor(
             # table duplicate-free (#16485).  Sampling top-k over per-expert
             # scores guarantees both invariants while still differing from the
             # model's own table.
-            scores = torch.rand(shape[0], max(num_experts, shape[1]), device=sample_device)
+            scores = torch.rand(shape[0], max(num_experts, shape[1]), device=sample_device, generator=generator)
             return scores.topk(shape[1], dim=1).indices.to(dtype).to(device)
-        return torch.randint(0, 2, shape, dtype=dtype, device=sample_device).to(device)
+        return torch.randint(0, 2, shape, dtype=dtype, device=sample_device, generator=generator).to(device)
 
     # Sample in fp32 on the CPU (one code path for every float storage dtype)
     # or directly in the storage dtype on the device.
     tensor = torch.empty(shape, dtype=torch.float32 if sample_on_cpu else dtype, device=sample_device)
     if name.endswith(norm_suffixes):
-        tensor = tensor.uniform_(0.9, 1.1)
+        tensor = tensor.uniform_(0.9, 1.1, generator=generator)
     else:
-        tensor = tensor.uniform_(-0.02, 0.02)
+        tensor = tensor.uniform_(-0.02, 0.02, generator=generator)
     return tensor.to(device=device, dtype=dtype)
 
 
@@ -178,21 +149,34 @@ class FixedRandomWeightSource(WeightSource):
     checkpoint, which is how the startup-load reference is built: the reference
     and the transfer must see identical names, shapes, dtypes, values and
     integer tables, so they cannot be generated by two code paths.
+
+    draft_case creates an independent draft_source and writes its checkpoint
+    under draft/. Iterating this source still yields only target parameters.
     """
 
-    def __init__(self, case: WeightUpdateModelCase, device: torch.device) -> None:
-        config = AutoConfig.from_pretrained(case.model, trust_remote_code=True)
+    def __init__(
+        self,
+        case: WeightUpdateModelCase,
+        device: torch.device,
+        *,
+        seed: int = FIXED_WEIGHT_SEED,
+        draft_case: WeightUpdateModelCase | None = None,
+        draft_seed: int | None = None,
+    ) -> None:
+        config = AutoConfig.from_pretrained(case.model, trust_remote_code=case.trust_remote_code)
         _apply_hf_overrides(config, case.hf_overrides)
         self._case = case
         meta_config = getattr(config, case.meta_config_attribute) if case.meta_config_attribute else config
         with torch.device("meta"):
-            meta_model = AutoModelForCausalLM.from_config(meta_config, trust_remote_code=True)
+            meta_model = AutoModelForCausalLM.from_config(meta_config, trust_remote_code=case.trust_remote_code)
+
+        persistent_state_names = set(meta_model.state_dict())
 
         # Two distinct steps: ``_checkpoint_name`` applies the namespace prefix
         # to the raw meta-model name (once), then the checkpoint rename map runs
         # on the *expanded* names, because the meta model exposes routed experts
         # fused and the per-expert names (gate/up/down -> w1/w3/w2) only exist
-        # after ``expand_fused_expert_params`` has split them.
+        # after the case's checkpoint parameter expander has split them.
         parameters = [
             (
                 self._apply_name_map(expanded_name, case),
@@ -200,34 +184,43 @@ class FixedRandomWeightSource(WeightSource):
                 torch.bfloat16,
             )
             for name, parameter in meta_model.named_parameters()
-            for expanded_name, expanded_shape in expand_fused_expert_params(
+            for expanded_name, expanded_shape in case.checkpoint_param_expander(
                 self._checkpoint_name(name, case), tuple(parameter.shape)
             )
         ]
-        # Learned integer tables must travel with the payload too. Some
-        # architectures expose them as HF *buffers* while the served model keeps
-        # them as parameters: DeepSeek-V4's hash router keeps ``tid2eid`` as a
-        # (vocab, topk) token -> expert table, and the real checkpoint ships it
-        # (``model.layers.{0,1,2}.mlp.gate.tid2eid`` in the safetensors index).
-        # Omitting it leaves the table to be re-materialised with ``torch.empty``
-        # during a live update, and the router then indexes experts out of range.
+        # Include persistent checkpoint state in BF16, while integer tables
+        # retain their dtype even when HF marks them non-persistent.
         parameters += [
             (
                 self._apply_name_map(self._checkpoint_name(name, case), case),
                 tuple(buffer.shape),
-                buffer.dtype,
+                torch.bfloat16 if buffer.dtype.is_floating_point else buffer.dtype,
             )
             for name, buffer in meta_model.named_buffers()
-            if not buffer.dtype.is_floating_point and not buffer.dtype.is_complex
+            if name in persistent_state_names or (not buffer.dtype.is_floating_point and not buffer.dtype.is_complex)
         ]
+        if case.extra_param_builder is not None:
+            assert case.checkpoint_model_prefix is None, "Extra parameter names must already use checkpoint namespaces"
+            parameters += case.extra_param_builder(meta_config)
         self._num_experts = int(getattr(meta_config, "n_routed_experts", 0) or 0)
         del meta_model
+
+        if case.checkpoint_parameter_adapter is not None:
+            parameters = case.checkpoint_parameter_adapter(meta_config, parameters)
 
         assert parameters, f"{case.id}: reduced meta model contains no parameters"
         names = [name for name, _, _ in parameters]
         assert len(set(names)) == len(names), f"{case.id}: generated checkpoint parameter names are not unique"
         self._parameters = parameters
         self._device = device
+        self.seed = seed
+        # Keep the two checkpoint namespaces separate. A draft session sends
+        # draft_source, never a target payload with a synthetic "draft." prefix.
+        self.draft_source: FixedRandomWeightSource | None = (
+            FixedRandomWeightSource(draft_case, device, seed=seed + 1 if draft_seed is None else draft_seed)
+            if draft_case is not None
+            else None
+        )
 
     @staticmethod
     def _checkpoint_name(name: str, case: WeightUpdateModelCase) -> str:
@@ -249,6 +242,7 @@ class FixedRandomWeightSource(WeightSource):
             shape,
             dtype,
             self._device,
+            payload_seed=self.seed,
             num_experts=self._num_experts,
             sample_on_cpu=False,
             norm_suffixes=("norm.weight",),
@@ -291,15 +285,32 @@ class FixedRandomWeightSource(WeightSource):
         for the *original* layer count, for example), which neither matches the
         published file nor survives vLLM's config validation once
         ``num_hidden_layers`` is reduced.
+
+        The target keeps the original config and receives its case overrides
+        through server arguments. The independently loaded draft config includes
+        its own case overrides in the draft checkpoint directory.
         """
-        from huggingface_hub import hf_hub_download
         from safetensors.torch import save_file
+
+        if envs.VLLM_USE_MODELSCOPE:
+            from modelscope import model_file_download as download_config  # type: ignore[import-untyped]
+        else:
+            from huggingface_hub import hf_hub_download as download_config
 
         target = Path(directory)
         target.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(hf_hub_download(self._case.model, "config.json"), target / "config.json")
+        shutil.copyfile(download_config(self._case.model, "config.json"), target / "config.json")
         state = {name: tensor.detach().to("cpu").contiguous() for name, tensor in self}
         save_file(state, str(target / "model.safetensors"), metadata={"format": "pt"})
+        if self.draft_source is not None:
+            draft_directory = target / "draft"
+            self.draft_source.write_checkpoint(draft_directory)
+            overrides = self.draft_source._case.hf_overrides
+            if overrides:
+                config_path = draft_directory / "config.json"
+                config = json.loads(config_path.read_text())
+                config.update(overrides)
+                config_path.write_text(json.dumps(config))
 
 
 # ---------------------------------------------------------------------------
@@ -482,6 +493,8 @@ class DeepseekV41WeightSource(WeightSource):
     because nothing is synthesised through an HF model first.
     """
 
+    seed = FIXED_WEIGHT_SEED
+
     def __init__(self, case: Any, device: torch.device) -> None:
         text = _dsv41_text_config(case)
         self._case = case
@@ -597,6 +610,7 @@ class DeepseekV41WeightSource(WeightSource):
             spec.shape,
             spec.dtype,
             self._device,
+            payload_seed=self.seed,
             num_experts=self._num_experts,
             sample_on_cpu=True,
             norm_suffixes=("norm.weight", "attn_sink"),
