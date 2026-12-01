@@ -1,0 +1,8 @@
+pr: 24143
+entries:
+  - category: bugfix
+    text: >-
+      SFA prefill and mixed batches with DCP, including PCP+DCP, now reserve temporary
+      KV buffers at startup and process long histories in bounded groups of complete
+      requests, reducing out-of-memory errors from batch-wide KV gathers. Capacity
+      follows the existing sparse_mla_prefill_workspace_factor attention setting.
