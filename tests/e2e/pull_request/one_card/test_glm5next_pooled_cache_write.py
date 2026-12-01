@@ -216,11 +216,11 @@ def test_business_shape_index_packing_in_place():
 
 
 @pytest.mark.parametrize("fp8", [False, True])
-@pytest.mark.parametrize("speculative", [False, True])
+@pytest.mark.parametrize("batch,query_width", [(4, 1), (4, 8), (80, 16)])
 @torch.inference_mode()
-def test_fused_projection_cache_write_replays_changed_ring_metadata(fp8, speculative):
-    batch, ratio, dim = 4, 4, 128
-    query_width = 8 if speculative else 1
+def test_fused_projection_cache_write_replays_changed_ring_metadata(fp8, batch, query_width):
+    ratio, dim = 4, 128
+    speculative = query_width > 1
     capacity = ratio + query_width - 1
     cache_rows = 16
     device = "npu"
@@ -277,9 +277,11 @@ def test_fused_projection_cache_write_replays_changed_ring_metadata(fp8, specula
         )
 
     captured = None
-    for iteration, (lengths, starts) in enumerate(
-        [((query_width,) * batch, (0, 1, 2, 3)), ((query_width, 1, 0, query_width - 1), (10, 15, 22, 25))]
-    ):
+    cases = [
+        ((query_width,) * batch, (0, 1, 2, 3) * (batch // 4)),
+        ((query_width, 1, 0, query_width - 1) * (batch // 4), (10, 15, 22, 25) * (batch // 4)),
+    ]
+    for iteration, (lengths, starts) in enumerate(cases):
         ends, positions, slots, compressed = [0], [], [], []
         expected_tail = seed.clone()
         expected_pools = torch.zeros(batch, cache_rows, 1, dim)

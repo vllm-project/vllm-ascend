@@ -339,17 +339,23 @@ def test_bound_cache_resolves_complete_tuple_for_virtual_engine(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "tokens,cache_dtype,safe_ring,expect_fused",
+    "batch,query,padding,cache_dtype,safe_ring,expect_fused",
     [
-        pytest.param(backend_module.PURE_TRITON_KEYPOOL_MAX_TOKENS, torch.bfloat16, True, True, id="bf16-at-cap"),
-        pytest.param(8, torch.float8_e4m3fn, True, True, id="fp8"),
-        pytest.param(backend_module.PURE_TRITON_KEYPOOL_MAX_TOKENS + 1, torch.bfloat16, True, False, id="above-cap"),
-        pytest.param(8, torch.bfloat16, False, False, id="overlapping-ring"),
-        pytest.param(8, torch.int8, True, False, id="int8"),
+        pytest.param(80, 16, 0, torch.bfloat16, True, True, id="bf16-at-cap"),
+        pytest.param(80, 16, 0, torch.float8_e4m3fn, True, True, id="fp8-at-cap"),
+        pytest.param(1, 8, 0, torch.float8_e4m3fn, True, True, id="fp8-short"),
+        pytest.param(80, 16, 1, torch.bfloat16, True, False, id="above-padded-token-cap"),
+        pytest.param(81, 8, 0, torch.bfloat16, True, False, id="above-request-cap"),
+        pytest.param(1, 17, 0, torch.bfloat16, True, False, id="above-query-cap"),
+        pytest.param(1, 8, 0, torch.bfloat16, False, False, id="overlapping-ring"),
+        pytest.param(1, 8, 0, torch.int8, True, False, id="int8"),
     ],
 )
-def test_keypool_dispatch_writes_packed_or_reprojected_rows(tokens, cache_dtype, safe_ring, expect_fused):
+def test_keypool_dispatch_writes_packed_or_reprojected_rows(
+    batch, query, padding, cache_dtype, safe_ring, expect_fused
+):
     pool_size, head_dim = 4, 2
+    tokens = batch * query + padding
     key_weight = torch.tensor([[1, 0, -1], [0, 2, 1]], dtype=torch.bfloat16)
     gate_weight = torch.tensor([[0, 1, 2], [-1, 1, 0]], dtype=torch.bfloat16)
     hidden = (torch.arange(tokens * key_weight.shape[1]) % 8).view(tokens, -1).to(torch.bfloat16)
@@ -371,17 +377,18 @@ def test_keypool_dispatch_writes_packed_or_reprojected_rows(tokens, cache_dtype,
     op._write_keypool_caches = MagicMock()
 
     metadata = _indexer_metadata()
-    metadata.query_start_loc = torch.tensor([0, tokens], dtype=torch.int32)
+    metadata.query_start_loc = torch.arange(batch + 1, dtype=torch.int32) * query
     metadata.cum_query_lens = metadata.query_start_loc[1:]
-    metadata.start_pos = torch.zeros(1, dtype=torch.int32)
-    metadata.pool_tail = torch.tensor([tokens % pool_size], dtype=torch.int32)
+    metadata.start_pos = torch.zeros(batch, dtype=torch.int32)
+    metadata.pool_tail = torch.full((batch,), query % pool_size, dtype=torch.int32)
     metadata.pooled_slot_mapping = torch.tensor([0], dtype=torch.int64)
-    capacity = pool_size + tokens - 1 if safe_ring else pool_size
+    capacity = pool_size + query - 1 if safe_ring else pool_size
     tail_metadata = _tail_metadata()
     tail_metadata.block_size = capacity
-    tail_metadata.decode_query_bound = tokens if safe_ring else 0
-    retained = torch.tensor([[tokens - 1, 0]])
-    tail_metadata.cann_inputs = SimpleNamespace(page_rows=capacity, retained_indices=retained)
+    tail_metadata.decode_query_bound = query if safe_ring else 0
+    retained = torch.tensor([[batch * query - 1, 0]])
+    writes = torch.empty(batch, query, dtype=torch.int64)
+    tail_metadata.cann_inputs = SimpleNamespace(page_rows=capacity, write_indices=writes, retained_indices=retained)
     cache = torch.empty(1, 1, 1, head_dim, dtype=cache_dtype)
     tail = torch.empty(1, capacity, 2 * head_dim)
     scale_cache = None
@@ -419,7 +426,7 @@ def test_keypool_dispatch_writes_packed_or_reprojected_rows(tokens, cache_dtype,
             op.k_norm.bias,
             op.index_kpool_compress_ape,
             op.k_norm.eps,
-            tokens,
+            query,
         ]
         op._prepare_keypool_state.assert_not_called()
         op._key_pool.assert_not_called()
