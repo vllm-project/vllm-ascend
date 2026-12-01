@@ -75,6 +75,9 @@ def has_requests_to_run_as_prefill(batch: "InputBatch") -> bool:
 # Native npu_attention_update accepts at most 16 output/LSE pairs.
 ATTENTION_UPDATE_MAX_INPUTS = 16
 SFA_QSFA_TILE_SIZE = 128
+
+# Packed MXFP4 NoPE latent cache: one bf16 scale per 16 FP4 values.
+FP4_KV_QUANT_GROUP_SIZE = 16
 MLAPO_MAX_SUPPORTED_TOKENS = 1024
 # FlashMLA's A5 kernel accepts these per-rank query-head counts (N1). Other
 # MLA models keep the FIA-compatible component-major cache layout on A5.
@@ -358,6 +361,42 @@ class PagedAttentionGraphParam:
     def __iter__(self):
         return iter(self.params)
 
+
+def get_sfa_fp4_packed_head_dim(kv_lora_rank: int, group_size: int = FP4_KV_QUANT_GROUP_SIZE) -> int:
+    """Bytes of one packed MXFP4 NoPE latent row.
+
+    ``kv_compress_epilog(quant_mode="nope_rope_fp4_bf16")`` stores each token
+    as ``kv_lora_rank / 2`` FLOAT4_E2M1 bytes followed by one bf16 scale per
+    FP4 group. NoPE models have no RoPE lanes in the row.
+    """
+    if kv_lora_rank % group_size:
+        raise ValueError(
+            f"kv_lora_rank must be divisible by the FP4 group size for the packed MXFP4 cache, "
+            f"got {kv_lora_rank=} and {group_size=}."
+        )
+    return kv_lora_rank // 2 + (kv_lora_rank // group_size) * get_dtype_size(torch.bfloat16)
+
+
+def cache_graph_workspace(
+    graph_params,
+    num_tokens: int,
+    candidate_workspace: torch.Tensor,
+    *,
+    use_max_workspace: bool,
+) -> torch.Tensor:
+    # Most models keep the original first-workspace cache behavior. Models with
+    # mixed attention layer shapes may need the largest workspace for a graph
+    # size because layers can require different FIA workspace sizes.
+    current_workspace = graph_params.workspaces.get(num_tokens)
+    if use_max_workspace:
+        if current_workspace is None or (
+            candidate_workspace.numel() * candidate_workspace.element_size()
+            > current_workspace.numel() * current_workspace.element_size()
+        ):
+            graph_params.workspaces[num_tokens] = candidate_workspace
+    elif current_workspace is None:
+        graph_params.workspaces[num_tokens] = candidate_workspace
+    return graph_params.workspaces[num_tokens]
 
 @lru_cache(maxsize=1)
 def needs_layer_aware_fia_graph_replay() -> bool:

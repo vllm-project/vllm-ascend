@@ -1,5 +1,7 @@
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import lru_cache
+from importlib import import_module
 from typing import Any, ClassVar, TypeVar
 
 import torch
@@ -34,7 +36,6 @@ from vllm_ascend.attention.context_parallel.common_cp import (
     get_pcp_num_replicated_tokens,
 )
 from vllm_ascend.attention.indexer import AscendSFAIndexerCache
-from vllm_ascend.attention.mxfp4_sparse_mla import fp4_sparse_mla, write_fp4_kv_cache
 from vllm_ascend.attention.sparse_flash_mla import (
     HIF8_QUANT_MODE,
     SMLA_QUANT_METADATA_SIZE,
@@ -44,11 +45,13 @@ from vllm_ascend.attention.sparse_flash_mla import (
     sparse_flash_mla_metadata,
 )
 from vllm_ascend.attention.utils import (
+    FP4_KV_QUANT_GROUP_SIZE,
     SFA_QSFA_TILE_SIZE,
     AscendCommonAttentionMetadata,
     KVCacheRuntimeShapes,
     PreprocessType,
     ascend_chunked_prefill_workspace_size,
+    get_sfa_fp4_packed_head_dim,
     get_sfa_qsfa_packed_head_dim,
     get_tq_fused_slot_bytes,
     get_tq_packed_bytes,
@@ -109,6 +112,23 @@ SMLA_DEFAULT_SINK_VALUE = 1.0
 # (key_quant_mode=value_quant_mode=3, 386-byte KV slot), not a separate operator.
 TQ_QUANT_MODE = 3
 TQ_TILE_SIZE = 128
+# FP4 (packed FP4) CMP-only KV cache for NoPE MLA: kv_compress_epilog
+# writes one uint8 row per token (kv_lora_rank/2 packed FLOAT4_E2M1 bytes
+# plus one bf16 scale per group); MixedQuantSparseFlashMla quant_mode=4
+# reads it back as the CMP-only cache.
+FP4_MQSMLA_QUANT_MODE = 4
+# The operator's fixed RoPE slot width; the metadata builder defaults to the
+# same value, so the plan and the dispatch must not disagree here.
+FP4_MQSMLA_ROPE_HEAD_DIM = 64
+
+
+@lru_cache(maxsize=1)
+def _cann_ops_transformer():
+    """Return the CANN transformer op namespace, importing it on first use."""
+    import_module("cann_ops_transformer")
+    return torch.ops.cann_ops_transformer
+
+
 SFA_NOPE_PROLOG_SUPPORTED_DIMS = ((256, 512, 1536), (256, 512, 2048))
 
 
@@ -161,8 +181,39 @@ def generate_smla_plan(metadata, num_heads, head_dim, topk, cu_seqlens_q, topk_l
     return sparse_flash_mla_metadata(device=str(metadata.seq_lens.device), **kwargs)
 
 
-def build_smla_metadata(metadata, buffer, num_heads, head_dim, topk, cu_seqlens_q, topk_length, *, hif8=False):
-    generated = generate_smla_plan(metadata, num_heads, head_dim, topk, cu_seqlens_q, topk_length, hif8=hif8)
+def generate_fp4_cmp_plan(metadata, num_heads, head_dim, topk, cu_seqlens_q, topk_length):
+    """CMP-only plan for the packed FP4 NoPE operator (no ori_kv)."""
+    return _cann_ops_transformer().mixed_quant_sparse_flash_mla_metadata(
+        num_heads,
+        1,
+        head_dim,
+        1,
+        cu_seqlens_q=cu_seqlens_q,
+        seqused_cmp_kv=metadata.seq_lens,
+        cmp_topk_length=topk_length,
+        batch_size=int(metadata.seq_lens.numel()),
+        max_seqlen_q=int(metadata.max_query_len),
+        max_seqlen_cmp_kv=int(metadata.max_seq_len),
+        cmp_topk=int(topk),
+        cmp_ratio=1,
+        ori_mask_mode=0,
+        cmp_mask_mode=0,
+        ori_win_left=-1,
+        ori_win_right=-1,
+        layout_q="TND",
+        layout_kv="PA_BBND",
+        has_ori_kv=False,
+        has_cmp_kv=True,
+    )
+
+
+def build_smla_metadata(
+    metadata, buffer, num_heads, head_dim, topk, cu_seqlens_q, topk_length, *, hif8=False, fp4=False
+):
+    if fp4:
+        generated = generate_fp4_cmp_plan(metadata, num_heads, head_dim, topk, cu_seqlens_q, topk_length)
+    else:
+        generated = generate_smla_plan(metadata, num_heads, head_dim, topk, cu_seqlens_q, topk_length, hif8=hif8)
     size = generated.numel()
     if size not in (SMLA_LEGACY_METADATA_SIZE, SMLA_METADATA_SIZE):
         raise ValueError(f"Sparse MLA plan has an unsupported size of {size} int32 values.")
@@ -203,7 +254,17 @@ def _write_paged_cache(cache: torch.Tensor, updates: torch.Tensor, slots: torch.
 
 
 def sparse_mla(
-    query, cache, indices, metadata, scale, *, hif8_scales=None, return_lse=False, sparse_mode=3, sinks=None
+    query,
+    cache,
+    indices,
+    metadata,
+    scale,
+    *,
+    hif8_scales=None,
+    return_lse=False,
+    sparse_mode=3,
+    sinks=None,
+    fp4=False,
 ):
     """Attend to original latent KV using the platform's NoPE operator.
 
@@ -211,6 +272,12 @@ def sparse_mla(
     metadata is present, its plan and operator use ``ori_mask_mode=0`` because
     the selected sparse indices already encode causal visibility.
     """
+    if fp4:
+        if cache.dtype is torch.int8:
+            cache = cache.view(torch.uint8)
+        if cache.dim() == 1:
+            row_bytes = get_sfa_fp4_packed_head_dim(query.shape[2])
+            cache = cache.view(-1, metadata.block_size, 1, row_bytes)
     cache = _view_cache_as_operator_pages(cache, metadata.block_size)
     dcp = getattr(metadata, "dcp_context", None) is not None
     hif8 = hif8_scales is not None
@@ -235,7 +302,7 @@ def sparse_mla(
         # draft/target build), which bounds the cache to exactly one forward.
         # Layers whose shapes or quantization differ fall back to per-layer
         # builds through the signature check below.
-        signature = (hif8, query.shape[0], query.shape[1], query.shape[2], sorted_indices.shape[-1])
+        signature = (hif8, fp4, query.shape[0], query.shape[1], query.shape[2], sorted_indices.shape[-1])
         # DCP remaps each layer's selected keys to its owner ranks. Identical
         # tensor shapes can therefore have different local Top-K lengths.
         cache_plan = not return_lse and not dcp
@@ -265,6 +332,7 @@ def sparse_mla(
                 cu_seqlens_q,
                 topk_length,
                 hif8=hif8,
+                fp4=fp4,
             )
             if cache_plan:
                 metadata.smla_plan_cache = (signature, plan, cu_seqlens_q)  # type: ignore[attr-defined]
@@ -1095,15 +1163,10 @@ class AscendSFAImpl(MLAAttentionImpl):
             self.c8_cache_dtype = kv_cache_dtype_str_to_dtype(self.kv_cache_dtype, self.vllm_config.model_config)
 
         self.enable_sparse_sfa_fp4 = bool(getattr(ascend_config, "enable_sparse_sfa_fp4", False))
-        self.fp4_row_bytes = 320
         if self.enable_sparse_sfa_fp4:
-            if self.enable_sparse_sfa_c8 or self.enable_sparse_sfa_turboquant:
-                raise ValueError("enable_sparse_sfa_fp4 is mutually exclusive with the C8 and TurboQuant SFA caches.")
             if self.qk_rope_head_dim != 0 or self.kv_lora_rank != 512:
-                raise ValueError(
-                    "The FP4 SFA cache requires a no-rope MLA latent with kv_lora_rank=512, "
-                    f"got qk_rope_head_dim={self.qk_rope_head_dim}, kv_lora_rank={self.kv_lora_rank}."
-                )
+                raise ValueError("FP4 sparse MLA requires NoPE and a 512-wide latent cache.")
+            self.sfa_fp4_kv_row_bytes = get_sfa_fp4_packed_head_dim(self.kv_lora_rank, FP4_KV_QUANT_GROUP_SIZE)
 
         if self.enable_sparse_sfa_turboquant:
             self.sfa_qsfa_packed_kv_head_dim = get_tq_fused_slot_bytes(self.kv_lora_rank, self.qk_rope_head_dim)
@@ -1543,19 +1606,25 @@ class AscendSFAImpl(MLAAttentionImpl):
         attn_metadata: M,
     ):
         """Process and write KV whose PCP exchange has already completed."""
-        if self.qk_rope_head_dim == 0 and getattr(self, "enable_sparse_sfa_fp4", False):
-            assert self.kv_a_layernorm is not None
-            values = self.kv_a_layernorm(kv_no_split.reshape(-1, self.kv_lora_rank))
-            write_fp4_kv_cache(kv_cache[0], values, slots[: values.shape[0]])
-            return None, None
         if self.qk_rope_head_dim == 0 and not self.enable_sparse_sfa_c8:
             assert self.kv_a_layernorm is not None
             values = self.kv_a_layernorm(kv_no_split.reshape(-1, self.kv_lora_rank))
+            cache = kv_cache[0]
+            if self.enable_sparse_sfa_fp4:
+                if values.shape[0]:
+                    cache_bytes = cache.view(torch.uint8) if cache.dtype is torch.int8 else cache
+                    _cann_ops_transformer().kv_compress_epilog(
+                        cache_bytes.view(-1, self.sfa_fp4_kv_row_bytes),
+                        values.to(torch.bfloat16).contiguous(),
+                        slots[: values.shape[0]].contiguous(),
+                        quant_group_size=FP4_KV_QUANT_GROUP_SIZE,
+                        quant_mode="nope_rope_fp4_bf16",
+                    )
+                return None, None
             if self.enable_sparse_sfa_hif8:
                 # Per-tensor-quantize the latent KV to HIF8 with the layer's
                 # static scale; the cache holds the raw HIFLOAT8 bytes.
                 values = _hif8_quantize(values, self.hif8_kv_scale_reciprocal)
-            cache = kv_cache[0]
             write_slots = slots[: values.shape[0]]
             values = values.to(cache.dtype)
             _write_paged_cache(cache, values, write_slots)
@@ -1891,14 +1960,6 @@ class AscendSFAImpl(MLAAttentionImpl):
         actual_seq_lengths_key,
         block_table=None,
     ):
-        if getattr(self, "enable_sparse_sfa_fp4", False):
-            return fp4_sparse_mla(
-                ql_nope.contiguous(),
-                kv_cache[0],
-                topk_indices,
-                attn_metadata,
-                self.scale,
-            )
         if self.enable_sparse_sfa_turboquant:
             attn_out, _, _ = self._turboquant_sfa(
                 self._tq_rotate_query(ql_nope, q_pe),
@@ -1915,7 +1976,15 @@ class AscendSFAImpl(MLAAttentionImpl):
             hif8_scales = None
             if self.enable_sparse_sfa_hif8:
                 hif8_scales = (self.hif8_q_scale_reciprocal, self.hif8_q_descale, self.hif8_kv_descale)
-            return sparse_mla(ql_nope, kv_cache[0], topk_indices, attn_metadata, self.scale, hif8_scales=hif8_scales)
+            return sparse_mla(
+                ql_nope,
+                kv_cache[0],
+                topk_indices,
+                attn_metadata,
+                self.scale,
+                hif8_scales=hif8_scales,
+                fp4=self.enable_sparse_sfa_fp4,
+            )
         if self.qk_rope_head_dim == 0:
             # Present packed NoPE cache with the logical page size used by its metadata.
             kv_cache = (_view_cache_as_operator_pages(kv_cache[0], attn_metadata.block_size), *kv_cache[1:])
@@ -2102,7 +2171,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         - neither cache uses C8:
           main ``(k_cache, v_cache)`` + indexer ``(indexer_k_cache,)``
           -> ``(k_cache, v_cache, indexer_k_cache)``
-        - packed main cache only (C8 or TQ4):
+        - packed main cache only (C8, TQ4 or FP4):
           main ``(packed_kv_cache,)`` + indexer ``(indexer_k_cache,)``
           -> ``(packed_kv_cache, indexer_k_cache)``
         - LI C8 only:
