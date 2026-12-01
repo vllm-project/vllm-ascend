@@ -674,6 +674,52 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         require the builder's matching ``cache_scatter_indices``.
         """
         indexer_k_cache = self.k_cache.kv_cache[INDEXER_K_CACHE_SLOT]
+        # TODO: Remove this workaround once A5 scatter_nd_update fixes its SIMD
+        # stride-buffer dtype mismatch for INT32 indices with INT64 offsets.
+        if self.enable_sparse_li_c8:
+            indexer_scale_cache = self.k_cache.kv_cache[INDEXER_SCALE_CACHE_SLOT]
+            rows = slot_mapping.numel()
+            # Keep native quantization and the existing PCP gather order. The
+            # CANN's generic scatter can misaddress views of a large shared
+            # bank, including byte views. Address each cache pointer/stride
+            # directly without its full-backing contiguous/view copy.
+            if (
+                HAS_TRITON
+                and k_li.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+                and indexer_k_cache.dtype == k_li.dtype
+                and k_li_scale is not None
+                and k_li_scale.dtype == indexer_scale_cache.dtype == torch.float32
+                and indexer_k_cache.ndim == indexer_scale_cache.ndim == 4
+                and indexer_k_cache.shape[2] == 1
+                and indexer_scale_cache.shape[:3] == indexer_k_cache.shape[:3]
+                and indexer_scale_cache.shape[-1] == 1
+                and indexer_k_cache.shape[-1] > 0
+                and indexer_k_cache.shape[-1] & (indexer_k_cache.shape[-1] - 1) == 0
+                and indexer_k_cache.stride(-1) == 1
+                and indexer_k_cache.stride(1) == indexer_k_cache.shape[-1]
+                and indexer_scale_cache.stride(1) == 1
+                and indexer_k_cache.stride(0) >= indexer_k_cache.shape[1] * indexer_k_cache.shape[-1]
+                and indexer_scale_cache.stride(0) >= indexer_scale_cache.shape[1]
+                and not indexer_k_cache.is_contiguous()
+                and k_li.is_contiguous()
+                and k_li_scale.is_contiguous()
+                and slot_mapping.is_contiguous()
+                and k_li.shape[-1] == indexer_k_cache.shape[-1]
+                and k_li.numel() == rows * indexer_k_cache.shape[-1]
+                and k_li_scale.numel() == rows
+            ):
+                if rows:
+                    store_indexer_key_scale(
+                        k_li.view(torch.uint8),
+                        k_li_scale,
+                        slot_mapping,
+                        indexer_k_cache.view(torch.uint8),
+                        indexer_scale_cache,
+                        block_size=indexer_k_cache.shape[1],
+                        key_block_stride=indexer_k_cache.stride(0),
+                        scale_block_stride=indexer_scale_cache.stride(0),
+                    )
+                return
         # float4_e2m1fn_x2 / float8_e8m0fnu are not supported by the scatter
         # kernel; view as uint8 (same 1-byte layout) for the cache write.
         if k_li.dtype == torch_npu.float4_e2m1fn_x2:
