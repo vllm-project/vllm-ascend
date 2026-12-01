@@ -54,6 +54,10 @@ def make_plan(rng, batch, topk, host_rows, case):
     dst = rng.permutation(batch * topk).reshape(batch, topk).astype(np.int32)
     if case == "empty":
         counts = np.zeros(batch, np.int32)
+    elif case == "mtp-union":
+        # Alternating two-token requests whose union fills one plan row
+        # and spills into the second, or fits entirely in the first.
+        counts = np.resize(np.array([topk, 37, topk - 7, 0], np.int32), batch)
     elif case == "mixed":
         counts = np.resize(np.array([-1, 0, 1, 7, 8, 9, 63, 64, 65, topk + 1], np.int32), batch)
         src[-1, :3] = [-1, host_rows, host_rows - 1]
@@ -64,12 +68,14 @@ def make_plan(rng, batch, topk, host_rows, case):
     return src, dst, counts
 
 
-def replay_cases(batch, topk):
+def replay_cases(batch, topk, mtp):
     cases = [(batch, "empty"), (batch, "mixed"), (batch, str(topk))]
     if batch > 1:
         cases.append((1, str(topk)))
     if batch > 2:
         cases.append((batch - 1, str(topk)))
+    if mtp:
+        cases.extend(((batch, "mtp-union"), (batch - 2, "mtp-union")))
     return [*cases, (batch, "mixed")]
 
 
@@ -120,7 +126,7 @@ def attention_bytes(value, batch, active, heads, label):
     return raw[:active].copy()
 
 
-def check_graph(host, device, batch, record_property):
+def check_graph(host, device, batch, record_property, *, mtp):
     heads, topk = 8, 2048
     gather = HiSparseNPUOps(host._hisparse_registration).hisparse_gather_compact
     rng = np.random.default_rng(42 + batch)
@@ -227,7 +233,7 @@ def check_graph(host, device, batch, record_property):
             graphs.append(graph)
             check_bytes(f"B{batch} {op.__name__} dummy capture, zero counts", slab, initial)
 
-        for step, (active, case) in enumerate(replay_cases(batch, topk)):
+        for step, (active, case) in enumerate(replay_cases(batch, topk, mtp)):
             label = f"B{batch} active={active} {case}"
             plan = replay_plan(rng, batch, active, topk, len(pool), case)
             upload(plan)
@@ -284,8 +290,8 @@ def check_graph(host, device, batch, record_property):
             graph.reset()
 
 
-@pytest.mark.parametrize("batch", [2, 32])
-def test_fused_prefetch_sfa_graph(batch, record_property):
+@pytest.mark.parametrize("rows,mtp", [(2, False), (32, False), (64, True)], ids=["b2", "b32", "b32-mtp1"])
+def test_fused_prefetch_sfa_graph(rows, mtp, record_property):
     from vllm_ascend.utils import bootstrap_custom_op_env
 
     bootstrap_custom_op_env()
@@ -299,7 +305,7 @@ def test_fused_prefetch_sfa_graph(batch, record_property):
     try:
         stream.wait_stream(torch.npu.current_stream())
         with torch.inference_mode(), torch.npu.stream(stream):
-            check_graph(host, device, batch, record_property)
+            check_graph(host, device, rows, record_property, mtp=mtp)
     finally:
         torch.npu.synchronize()
         host._hisparse_registration.close()

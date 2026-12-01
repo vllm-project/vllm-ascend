@@ -30,11 +30,15 @@ missing Host rows into that follower's local Hot cache. A four-layer group
 uses this operation on its first three layers. The last follower runs ordinary
 attention. Each TP rank uses its own KV mapping.
 
-This path targets pure one-token-per-request decode on Ascend 950, with BF16
-queries, FP8 E4M3FN packed KV including RoPE, TopK 2048 and up to 32 query
-rows. Prefill, mixed batches and unsupported group or cache layouts follow
-the existing HiSparse path. To measure performance, compare the two flag
-values on the same software build with the same requests and graph settings.
+This path targets pure decode on Ascend 950, with BF16 queries, FP8 E4M3FN
+packed KV including RoPE, TopK 2048 and up to 32 requests. With MTP, it also
+supports target-model verification and consumes HiSparse's existing
+deduplicated refill plan for the selected KV rows of all query tokens in
+each request. It preserves the separate sparse indices for each query token.
+Draft layers, other speculative methods, prefill, mixed batches and
+unsupported group or cache layouts follow the existing HiSparse path.
+To measure performance, compare the two flag values on the same software
+build with identical requests, MTP settings and graph settings.
 
 ### Usage Scenarios
 

@@ -32,7 +32,7 @@ def test_model_scope(kind, architecture, supported):
 
 
 @pytest.mark.parametrize(
-    "case", ["eligible", "off", "other-hardware", "mtp", "pcp", "int8", "other-model", "no-kernel"]
+    "case", ["eligible", "off", "other-hardware", "mtp", "other-spec", "pcp", "int8", "other-model", "no-kernel"]
 )
 def test_constructor_selects_registered_operator_only_on_supported_configuration(case, monkeypatch):
     cfg = SimpleNamespace(model_type="glm_moe_dsa", architectures=["GlmMoeDsaForCausalLM"])
@@ -42,7 +42,11 @@ def test_constructor_selects_registered_operator_only_on_supported_configuration
     parallel = SimpleNamespace(decode_context_parallel_size=1)
     config = SimpleNamespace(
         model_config=SimpleNamespace(hf_config=root_model, hf_text_config=cfg),
-        speculative_config=object() if case == "mtp" else None,
+        speculative_config=(
+            SimpleNamespace(method="mtp" if case == "mtp" else "dspark", num_speculative_tokens=1)
+            if case in ("mtp", "other-spec")
+            else None
+        ),
         cache_config=SimpleNamespace(cache_dtype="int8" if case == "int8" else "fp8"),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=16),
         compilation_config=SimpleNamespace(max_cudagraph_capture_size=32),
@@ -77,25 +81,34 @@ def test_constructor_selects_registered_operator_only_on_supported_configuration
     impl = AscendHiSparseImpl(index_group_builder=builder)
     if case != "no-kernel":
         namespace.FusedPrefetchSFA = object()
-    assert impl._fused_prefetch_op is (namespace.FusedPrefetchSFA if case == "eligible" else None)
+    assert impl._fused_prefetch_op is (namespace.FusedPrefetchSFA if case in ("eligible", "mtp") else None)
+    assert impl._fused_decode_query_len == (1 if config.speculative_config is None else 2)
 
 
 @pytest.mark.parametrize(
-    "rows,padded_rows,prefills,query_len,supported",
+    "requests,rows,padded_rows,prefills,query_len,max_query_len,supported",
     [
-        (2, 2, 0, 1, True),
-        (31, 32, 0, 1, True),
-        (33, 33, 0, 1, False),
-        (0, 4, 1, 4, False),
-        (2, 4, 1, 1, False),
-        (2, 2, 0, 2, False),
+        (2, 2, 2, 0, 1, 1, True),
+        (31, 31, 32, 0, 1, 1, True),
+        (33, 33, 33, 0, 1, 1, False),
+        (0, 0, 4, 1, 4, 4, False),
+        (2, 4, 8, 1, 2, 2, False),
+        (1, 2, 2, 0, 2, 1, False),
+        (32, 64, 64, 0, 2, 2, True),
+        (32, 160, 160, 0, 5, 5, True),
+        (32, 49, 64, 0, 2, 2, True),
+        (32, 32, 32, 0, 1, 2, True),
+        (32, 65, 72, 0, 2, 2, False),
+        (1, 1, 1, 0, 1, 2, True),
     ],
 )
-def test_decode_scope(rows, padded_rows, prefills, query_len, supported):
-    metadata = SimpleNamespace(num_decode_tokens=rows, num_decodes=rows, num_prefills=prefills, max_query_len=query_len)
+def test_decode_scope(requests, rows, padded_rows, prefills, query_len, max_query_len, supported):
+    metadata = SimpleNamespace(
+        num_decode_tokens=rows, num_decodes=requests, num_prefills=prefills, max_query_len=query_len
+    )
     query = torch.empty((padded_rows, 8, 512), dtype=torch.bfloat16)
     logical = torch.empty((padded_rows, 2048), dtype=torch.int32)
-    assert fused_prefetch.decode_supported(metadata, query, logical) is supported
+    assert fused_prefetch.decode_supported(metadata, query, logical, max_query_len=max_query_len) is supported
 
 
 def test_plan_must_be_the_actual_resolver_slice():
@@ -123,8 +136,9 @@ def test_shared_slab_pages():
 
 
 @pytest.fixture
-def schedule(monkeypatch):
-    rows, topk = 2, 2048
+def schedule(monkeypatch, request):
+    requests, query_len = getattr(request, "param", (2, 1))
+    rows, topk = requests * query_len, 2048
     plan_buffer = torch.zeros((rows, topk), dtype=torch.int32)
     shared = SimpleNamespace(
         physical_topk_indices=plan_buffer,
@@ -184,6 +198,7 @@ def schedule(monkeypatch):
         impl = object.__new__(AscendHiSparseImpl)
         impl.index_group, impl.index_group_index = index, i
         impl.hisparse_cache, impl._fused_prefetch_op = handle, Mock()
+        impl._fused_decode_query_len = query_len
         impl.enable_sparse_sfa_c8 = True
         impl._attention_physical = attention
         layers.append(impl)
@@ -193,11 +208,11 @@ def schedule(monkeypatch):
     logical = torch.empty((rows + 1, topk), dtype=torch.int32)
     metadata = SimpleNamespace(
         num_prefills=0,
-        num_decodes=rows,
+        num_decodes=requests,
         num_decode_tokens=rows,
-        max_query_len=1,
-        req_id_per_token=torch.arange(rows, dtype=torch.int32),
-        query_start_loc=torch.arange(rows + 1),
+        max_query_len=query_len,
+        req_id_per_token=torch.arange(requests, dtype=torch.int32).repeat_interleave(query_len),
+        query_start_loc=torch.arange(0, rows + 1, query_len, dtype=torch.int32),
         block_size=128,
         hisparse_for_capture=False,
     )
@@ -240,6 +255,24 @@ def test_leader_and_three_followers(schedule, fallback):
     assert s.launches.call_args_list[0].args[0] == s.handles[0].runtime.host_cache.data_ptr()
     assert s.launches.call_count == (len(s.index.caches) if fallback else 1)
     assert s.edges == ([] if fallback else [1, 2, 3])
+    assert all(h.runtime.cache_ops.completed_prefetch is None for h in s.handles)
+
+
+@pytest.mark.parametrize("schedule", [(32, 2), (32, 5)], indirect=True)
+def test_mtp_verification_passes_full_plan_to_three_followers(schedule):
+    s = schedule
+    rows = s.metadata.num_decode_tokens
+    for i in range(len(s.index.caches)):
+        output = s.run(i)
+        assert output.shape[0] == rows + 1
+        assert torch.all(output[:rows] == 1)
+        assert torch.all(output[rows:] == 0)
+    assert s.edges == [1, 2, 3]
+    assert s.launches.call_count == 1
+    resolver = s.group.leader._resolve_residency
+    resolver.assert_called_once()
+    assert resolver.call_args.kwargs["shared_rows"] == slice(0, rows)
+    assert torch.equal(resolver.call_args.kwargs["req_id_per_token"], s.metadata.req_id_per_token)
     assert all(h.runtime.cache_ops.completed_prefetch is None for h in s.handles)
 
 
