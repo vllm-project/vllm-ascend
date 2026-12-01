@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 """Transfer statistics and Prometheus metrics for Mooncake."""
 
-import copy
+import threading
 from dataclasses import dataclass
 from typing import Any
 
@@ -19,11 +19,27 @@ from vllm.v1.metrics.utils import create_metric_per_engine
 
 @dataclass
 class MooncakeKVConnectorStats(KVConnectorStats):
-    """D2D transfer statistics collected by a Mooncake worker."""
+    """D2D transfer statistics collected by a Mooncake worker.
+
+    The receiver thread appends samples while the engine thread drains them, and
+    the snapshot crosses the worker-to-engine pickle channel. The sample buffers
+    are therefore guarded by a lock, and the lock is rebuilt whenever the object
+    is copied or unpickled instead of being carried across that boundary.
+    """
 
     def __post_init__(self) -> None:
+        self._lock = threading.RLock()
         if not self.data:
             self.reset()
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = dict(self.__dict__)
+        state.pop("_lock", None)
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self._lock = threading.RLock()
 
     def reset(self) -> None:
         # Values must remain serializable because worker stats are aggregated
@@ -39,56 +55,67 @@ class MooncakeKVConnectorStats(KVConnectorStats):
 
         ``transfer_duration`` is expressed in seconds.
         """
-        self.data["transfer_duration"].append(transfer_duration)
-        self.data["bytes_transferred"].append(bytes_transferred)
+        with self._lock:
+            self.data["transfer_duration"].append(transfer_duration)
+            self.data["bytes_transferred"].append(bytes_transferred)
 
     def record_failed_transfer(self) -> None:
-        self.data["num_failed_transfers"].append(1)
+        with self._lock:
+            self.data["num_failed_transfers"].append(1)
 
     def clone_and_reset(self) -> "MooncakeKVConnectorStats":
-        previous = copy.copy(self)
-        self.reset()
-        return previous
+        """Hand the collected samples to the caller and start a fresh interval."""
+        with self._lock:
+            previous = MooncakeKVConnectorStats(data={})
+            # Take over the sample lists as they are: ``reset`` rebinds, it
+            # never clears, so the snapshot keeps its own samples and lock.
+            previous.data = self.data
+            self.reset()
+            return previous
 
     def is_empty(self) -> bool:
-        return self.num_successful_transfers == 0 and not self.data["num_failed_transfers"]
+        with self._lock:
+            return self.num_successful_transfers == 0 and not self.data["num_failed_transfers"]
 
     def aggregate(self, other: KVConnectorStats) -> KVConnectorStats:
         if not other.is_empty():
-            for key, values in other.data.items():
-                accumulator = self.data[key]
-                assert isinstance(accumulator, list)
-                accumulator.extend(values)
+            with self._lock:
+                for key, values in other.data.items():
+                    accumulator = self.data[key]
+                    assert isinstance(accumulator, list)
+                    accumulator.extend(values)
         return self
 
     def reduce(self) -> dict[str, int | float]:
-        if self.num_successful_transfers == 0:
+        with self._lock:
+            if self.num_successful_transfers == 0:
+                return {
+                    "Num successful transfers": 0,
+                    "Num failed transfers": len(self.data["num_failed_transfers"]),
+                    "Avg xfer time (ms)": 0,
+                    "P90 xfer time (ms)": 0,
+                    "Avg MB per transfer": 0,
+                    "Throughput (MB/s)": 0,
+                }
+
+            durations = np.asarray(self.data["transfer_duration"])
+            megabytes = np.asarray(self.data["bytes_transferred"]) / 2**20
+            total_duration = durations.sum()
+            throughput = megabytes.sum() / total_duration if total_duration > 0 else 0
+
             return {
-                "Num successful transfers": 0,
+                "Num successful transfers": self.num_successful_transfers,
                 "Num failed transfers": len(self.data["num_failed_transfers"]),
-                "Avg xfer time (ms)": 0,
-                "P90 xfer time (ms)": 0,
-                "Avg MB per transfer": 0,
-                "Throughput (MB/s)": 0,
+                "Avg xfer time (ms)": round(durations.mean() * 1e3, 3),
+                "P90 xfer time (ms)": round(np.percentile(durations, 90).item() * 1e3, 3),
+                "Avg MB per transfer": round(megabytes.mean(), 3),
+                "Throughput (MB/s)": round(float(throughput), 3),
             }
-
-        durations = np.asarray(self.data["transfer_duration"])
-        megabytes = np.asarray(self.data["bytes_transferred"]) / 2**20
-        total_duration = durations.sum()
-        throughput = megabytes.sum() / total_duration if total_duration > 0 else 0
-
-        return {
-            "Num successful transfers": self.num_successful_transfers,
-            "Num failed transfers": len(self.data["num_failed_transfers"]),
-            "Avg xfer time (ms)": round(durations.mean() * 1e3, 3),
-            "P90 xfer time (ms)": round(np.percentile(durations, 90).item() * 1e3, 3),
-            "Avg MB per transfer": round(megabytes.mean(), 3),
-            "Throughput (MB/s)": round(float(throughput), 3),
-        }
 
     @property
     def num_successful_transfers(self) -> int:
-        return len(self.data["transfer_duration"])
+        with self._lock:
+            return len(self.data["transfer_duration"])
 
 
 class MooncakePromMetrics(KVConnectorPromMetrics):
