@@ -624,12 +624,18 @@ def test_mooncake_asymmetric_kvpp_prefill_to_unified_decode(monkeypatch, li_c4, 
         block_lens=prefill.block_lens,
         block_strides=prefill.block_strides,
     )
-    local_addrs: list[int] = []
-    remote_addrs: list[int] = []
-    lengths: list[int] = []
+    import numpy as np
+    import numpy.typing as npt
+
+    local_chunks: list[npt.NDArray[np.uint64]] = []
+    remote_chunks: list[npt.NDArray[np.uint64]] = []
+    length_chunks: list[npt.NDArray[np.uint64]] = []
     thread._append_spec_transfer_addresses(
-        0, 0, 0, 1, 1, 1, {(0, 0): [("request", [dst_block], [1])]}, remote, local_addrs, remote_addrs, lengths
+        0, 0, 0, 1, 1, 1, {(0, 0): [("request", [dst_block], [1])]}, remote, local_chunks, remote_chunks, length_chunks
     )
+    local_addrs = [int(v) for chunk in local_chunks for v in chunk]
+    remote_addrs = [int(v) for chunk in remote_chunks for v in chunk]
+    lengths = [int(v) for chunk in length_chunks for v in chunk]
     assert local_addrs == [key[dst_block].data_ptr(), scale[dst_block].data_ptr()]
     assert remote_addrs == [prefill_key[1].data_ptr(), prefill_scale[1].data_ptr()]
     assert lengths == [key[dst_block].nbytes, scale[dst_block].nbytes]
