@@ -17,6 +17,8 @@ stack.
 | flash_attn_npu | 0.6.0 | Image build —<br>`Dockerfile`<br>`Dockerfile.openEuler`<br>`Dockerfile.a3`<br>`Dockerfile.a3.openEuler`<br>`Dockerfile.a5`<br>`Dockerfile.a5.openEuler` | PyPI <https://pypi.org/simple/> (sdist only) |
 | mooncake-transfer-engine-npu | 0.3.14.post1 | Image build —<br>`Dockerfile`<br>`Dockerfile.openEuler`<br>`Dockerfile.a3`<br>`Dockerfile.a3.openEuler`<br>`Dockerfile.a5`<br>`Dockerfile.a5.openEuler`<br>PR / main2main —<br>`.github/workflows/_selected_tests.yaml`<br>`.github/workflows/schedule_main2main.yaml` | Ascend mirror (nightly) <https://repo.huaweicloud.com/ascend/repos/pypi/nightly> only; `manylinux_2_35` wheels, never in `requirements.txt` |
 | cannbotdsl / cannbot-arena-net-ops | 0.6.0+g91e7c8f / 0.1.0 | Image build —<br>`Dockerfile.a5`<br>`Dockerfile.a5.openEuler` | Ascend mirror (stable) <https://repo.huaweicloud.com/ascend/repos/pypi>, aarch64 only |
+| tilelang | 0.1.15 | Image build —<br>`Dockerfile.a5`<br>`Dockerfile.a5.openEuler`<br>PR —<br>`.github/workflows/_selected_tests.yaml` | PyPI <https://pypi.org/simple/> (wheels only, aarch64 and x86_64, with bundled TVM); installed in 950PR&950DT Products images and selected-test jobs |
+| apache-tvm-ffi | 0.1.12 | Image build —<br>`Dockerfile.a5`<br>`Dockerfile.a5.openEuler`<br>PR —<br>`.github/workflows/_selected_tests.yaml` | PyPI <https://pypi.org/simple/> (wheels only, aarch64 and x86_64); installed alongside `tilelang` on 950PR&950DT Products |
 | CANN | 9.2.1 | Image build — `FROM` tag of:<br>`Dockerfile`<br>`Dockerfile.openEuler`<br>`Dockerfile.310p`<br>`Dockerfile.310p.openEuler`<br>`Dockerfile.a3`<br>`Dockerfile.a3.openEuler`<br>`Dockerfile.a5`<br>`Dockerfile.a5.openEuler`<br>PR —<br>`mkdocs.yml` | `quay.io/ascend/cann` |
 
 By default, update all files listed for a component.
@@ -96,6 +98,9 @@ file. The `-` lines use the example versions from the table; replace
 ...
 -python3 -m pip install "cannbotdsl===0.6.0+g91e7c8f" "cannbot-arena-net-ops===0.1.0" && \
 +python3 -m pip install "cannbotdsl===<new-version>" "cannbot-arena-net-ops===<new-version>" && \
+...
+-tilelang_packages=('tilelang==0.1.15' 'apache-tvm-ffi==0.1.12') && \
++tilelang_packages=('tilelang==<new-version>' 'apache-tvm-ffi==<new-version>') && \
 ```
 
 ### `Dockerfile.310p`, `Dockerfile.310p.openEuler`
@@ -118,6 +123,11 @@ file. The `-` lines use the example versions from the table; replace
 +uv pip install --force-reinstall --no-deps 'triton-ascend===<new-version>'
 +uv pip install --no-deps "flash-linear-attention-npu-${NPU_TYPE}===<new-version>"
 +uv pip install --no-deps flash-linear-attention-npu-a3===<new-version>
+...
+-  'tilelang==0.1.15'
+-  'apache-tvm-ffi==0.1.12'
++  'tilelang==<new-version>'
++  'apache-tvm-ffi==<new-version>'
 ```
 
 ### `.github/workflows/schedule_main2main.yaml`
