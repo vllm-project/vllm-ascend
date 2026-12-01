@@ -4,6 +4,7 @@
 """L routing for DeepSeek: form the batch pool, then emit logical IDs and weights."""
 
 import math
+from collections.abc import Callable
 
 import torch
 from vllm.triton_utils import tl, triton
@@ -110,6 +111,8 @@ def route_experts(
     votes: torch.Tensor,
     suffix_experts: int,
     scaling: float,
+    *,
+    reduce_votes: Callable[[torch.Tensor], torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Route FP32 logits through a shared pool, overwriting only ``raw`` and ``votes``.
 
@@ -117,6 +120,8 @@ def route_experts(
     scratch are contiguous. The caller supplies nonaliasing scratch and roles
     whose votes give every restricted row at least TOP_K candidate experts.
     Metadata is checked without reading device contents or synchronizing.
+    An optional reduce_votes callback combines TP-local votes before selection;
+    all ranks must invoke it in the same order with aligned INT32 vectors.
     """
     if logits.layout != torch.strided or logits.ndim != 2 or logits.dtype != torch.float32:
         raise ValueError("logits must be a strided 2D FP32 tensor")
@@ -163,6 +168,8 @@ def route_experts(
         TOP_K,
         multibuffer=False,
     )
+    if reduce_votes is not None:
+        votes = reduce_votes(votes)
     _finish_route[(rows,)](
         raw,
         roles,
