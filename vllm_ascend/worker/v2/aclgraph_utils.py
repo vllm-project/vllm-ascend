@@ -36,7 +36,7 @@ from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.ubatch_utils import UBatchRunner
 from vllm.v1.worker.utils import AttentionGroup
 
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX, aclgraph_capture_scope
 from vllm_ascend.compilation.acl_graph import (
     set_graph_params,
     update_full_graph_params,
@@ -222,7 +222,7 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         metadata = getattr(model_state, "device_metadata", None)
         model = ModelWithContext(model, device_metadata=metadata)
         try:
-            with communicator_switch():
+            with communicator_switch(), aclgraph_capture_scope():
                 return super().capture(
                     model,
                     model_state,
@@ -268,9 +268,10 @@ class ModelWithContext(nn.Module):
             _EXTRA_CTX.is_draft_model_prefill = True
 
         try:
-            if self.device_metadata is not None:
-                self.device_metadata.begin_forward()
-            return self.original_model(*args, **kwargs)
+            with aclgraph_capture_scope():
+                if self.device_metadata is not None:
+                    self.device_metadata.begin_forward()
+                return self.original_model(*args, **kwargs)
         finally:
             # Warmup and actual capture receive separate prepare_attn calls.
             # Retire each submission, including unused producers, after its
@@ -298,6 +299,7 @@ def model_capture_wrapper(speculator, is_draft_model_prefill):
     """Context manager to override speculator's model for speculator capturing."""
     try:
         speculator.model = ModelWithContext(speculator.model, True, is_draft_model_prefill)
-        yield
+        with aclgraph_capture_scope():
+            yield
     finally:
         speculator.model = speculator.model.get_original_model()

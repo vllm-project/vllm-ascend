@@ -274,3 +274,75 @@ def test_preprocess_equivalence_and_stream_dependencies(
     store = trace.index(("main" if cache_on_main else "aux", "cache", "scatter"))
     assert (join < store) == cache_on_main
     assert join < trace.index(("main", "rope", "apply"))
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+def test_indexer_prepare_and_quantize_respect_overlap(monkeypatch, overlap):
+    events: list[str] = []
+
+    class Stream:
+        def __init__(self, name: str):
+            self.name = name
+
+        def record_event(self) -> str:
+            events.append(f"{self.name}:record")
+            return f"{self.name}_event"
+
+        def wait_event(self, event: str) -> None:
+            events.append(f"{self.name}:wait:{event}")
+
+    main, aux = Stream("main"), Stream("aux")
+
+    @contextmanager
+    def switch(stream, enabled: bool = True):
+        events.append(f"switch:{stream.name}:{enabled}")
+        yield
+
+    def get_aux_stream() -> Stream:
+        events.append("get_aux")
+        return aux
+
+    monkeypatch.setattr(torch.npu, "current_stream", lambda: main)
+    monkeypatch.setattr(dsa_v41, "dsv4_dsa_overlap_stream", get_aux_stream)
+    monkeypatch.setattr(dsa_v41, "npu_stream_switch", switch)
+
+    query = torch.ones(2, 4)
+    weights = torch.full((2, 1), 2.0)
+    indexer = SimpleNamespace(
+        fused_prologue_qw=None,
+        project_query=Mock(return_value=query),
+        apply_query_rope=Mock(),
+        project_weights=Mock(return_value=weights),
+        quantize_query=Mock(return_value=(query, weights)),
+    )
+    attn = SimpleNamespace(indexer=indexer)
+    metadata = SimpleNamespace(indexer=SimpleNamespace(cache=SimpleNamespace(max_cache_seq_len=8)))
+
+    impl = dsa_v41.AscendDSAV41Impl.__new__(dsa_v41.AscendDSAV41Impl)
+    impl.multistream_dsv4_dsa_overlap = overlap
+    impl.role = SimpleNamespace(has_long_context=True, is_index_source=True)
+
+    prepared = impl._prepare_indexer_inputs(attn, torch.zeros(2, 8), torch.zeros(2, 4), None, None)
+    assert prepared is not None and prepared.query is query and prepared.weights is weights
+    indexer.apply_query_rope.assert_called_once_with(query, None, None)
+
+    impl._quantize_indexer_query(attn, prepared, metadata)
+    assert prepared.quantized_query is query and prepared.query_scale is weights
+    if overlap:
+        assert prepared.quantize_done == "aux_event"
+        assert "switch:aux:True" in events
+    else:
+        assert prepared.quantize_done is None
+        assert events == []
+
+    fused_indexer = SimpleNamespace(
+        fused_prologue_qw=Mock(),
+        project_fused=Mock(return_value=(query, weights, weights)),
+    )
+    events.clear()
+    fused_prepared = impl._prepare_indexer_inputs(
+        SimpleNamespace(indexer=fused_indexer), torch.zeros(2, 8), (query, weights), None, None
+    )
+    assert fused_prepared is not None and fused_prepared.quantized_query is query
+    fused_indexer.project_fused.assert_called_once()
+    assert events == []
