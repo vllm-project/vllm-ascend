@@ -228,6 +228,7 @@ class Sync:
     m_l0b0: object
     m_l0b1: object
     m_o16: object
+    decode_guard_stored: object
     m_p: object
     m_sink: object
     m_l0c_o0: object
@@ -357,6 +358,7 @@ def declare_sync(
         m_l0b0=tla.mutex("smla_l0b0", id=2),
         m_l0b1=tla.mutex("smla_l0b1", id=3),
         m_o16=tla.mutex("smla_o16", id=4),
+        decode_guard_stored=tla.flag("decode_guard_stored", tla.pipes.VECTOR, tla.pipes.MTE3, id=7),
         m_p=tla.mutex("smla_p", id=5),
         m_sink=tla.mutex("smla_sink", id=6),
         m_l0c_o0=tla.mutex("smla_l0c_o0", id=7),
@@ -946,13 +948,12 @@ def _bc_rows8(rows):
 
 
 @tla.jit
-def _store_decode_guard(guard, shared, from_vector):
+def _store_decode_guard(sync, guard, shared, from_vector):
     with tla.vector():
         sub = tla.arch.sub_block_idx()
         view = _vector_layout(8, 1)
         out = tla.recast_ptr(shared + 8 * sub, dtype=tla.Int32)
-        ready = tla.flag("decode_guard_stored", tla.pipes.VECTOR, tla.pipes.MTE3, id=7)
-        _signal_pipe(ready)
+        _signal_pipe(sync.decode_guard_stored)
         tla.copy(tla.make_tensor(out, view), tla.make_tensor(guard, view))
         _set_both_aiv(from_vector, tla.pipes.MTE3)
 
@@ -2365,7 +2366,7 @@ def _mode2_fixed_tiles(
             if early_guard:
                 if step == tiles:
                     # With one query per core, the guard is final before the last PV.
-                    _store_decode_guard(guard, guard_data, guard_written)
+                    _store_decode_guard(sync, guard, guard_data, guard_written)
         if stream_tiles:
             if carry_next and step == tiles:
                 # The last V tile leaves its RoPE panel free once QK has read it.
@@ -2697,6 +2698,37 @@ def _mode2_query_range(
                 tla.set_flag(sync.q_l0a_free)
 
 
+@tla.jit
+def _mode2_zero_padded_rows(sync, bufs, out, lse, live_rows, physical_rows, want_lse: tla.Constexpr[bool]):
+    """Overwrite PCP/graph padding without reading its query or sparse indices."""
+    half_heads = Q_ROWS // 2
+    with tla.vector():
+        for task in tla.range(live_rows + tla.arch.block_idx(), physical_rows, tla.arch.block_num()):
+            row = task * Q_ROWS + tla.arch.sub_block_idx() * half_heads
+            lock = sync.m_o16
+            lock.lock(pipe=tla.pipes.VECTOR)
+            zeros = _vector_tensor(bufs.ub_o16, half_heads * HEAD_DIM, 1)
+            # FP32 bit-zero stores fill two BF16 elements per lane.
+            zero_words = _vector_tensor(tla.recast_ptr(bufs.ub_o16, dtype=tla.Float32), half_heads * HEAD_DIM // 2, 1)
+            with tla.vec.func(mode="simd"):
+                zero = tla.full(0.0, dtype=tla.Float32)
+                for chunk in tla.range(half_heads * HEAD_DIM // (2 * VL)):
+                    _vector_view(zero_words, chunk, VL).store(zero)
+            lock.unlock(pipe=tla.pipes.VECTOR)
+            lock.lock(pipe=tla.pipes.MTE3)
+            tla.copy(_vector_tensor(out.ptr + row * HEAD_DIM, half_heads * HEAD_DIM, 1), zeros)
+            lock.unlock(pipe=tla.pipes.MTE3)
+            if tla.const_expr(want_lse):
+                lock.lock(pipe=tla.pipes.VECTOR)
+                empty_lse = _vector_tensor(tla.recast_ptr(bufs.ub_o16, dtype=tla.Float32), half_heads, 1)
+                with tla.vec.func(mode="simd"):
+                    _vector_view(zero_words, 0, VL).store(tla.full(float("-inf"), dtype=tla.Float32))
+                lock.unlock(pipe=tla.pipes.VECTOR)
+                lock.lock(pipe=tla.pipes.MTE3)
+                tla.copy(_vector_tensor(lse.ptr + row, half_heads, 1), empty_lse)
+                lock.unlock(pipe=tla.pipes.MTE3)
+
+
 @tla.kernel
 def sparse_flash_mla_quant_mode2_kernel(
     q: tla.Tensor,
@@ -2779,6 +2811,10 @@ def sparse_flash_mla_quant_mode2_kernel(
             guard_view.store(tla.full(0, dtype=tla.Int32))
             tla.local_mem_bar(tla.params.MemType.VEC_STORE, tla.params.MemType.VEC_LOAD)
     guard_data = guard_ws.ptr + tla.arch.block_idx() * 16
+    # The allocation keeps its padded shape across graph replays, while the
+    # device offsets delimit the current live query prefix. Never interpret
+    # trailing PCP rows as extra queries of the last request.
+    live_query_rows = _clamp_row_count(cu_q[batch], query_rows)
     _mode2_query_range(
         sync,
         bufs,
@@ -2805,7 +2841,7 @@ def sparse_flash_mla_quant_mode2_kernel(
         out,
         lse,
         softmax_scale,
-        query_rows,
+        live_query_rows,
         batch,
         q_span,
         pages,
@@ -2826,8 +2862,8 @@ def sparse_flash_mla_quant_mode2_kernel(
         depth_ready,
         descriptor_mask,
     )
-    if not early_guard:
-        _store_decode_guard(guard, guard_data, guard_written)
+    if not early_guard or tla.arch.block_idx() >= live_query_rows:
+        _store_decode_guard(sync, guard, guard_data, guard_written)
     _wait_decode_guard(guard_written, guard_visible)
     flags = _vector_tensor(tla.recast_ptr(guard_data, dtype=tla.Int32), 16, 1)
     if flags[0] | flags[8] != 0:
@@ -2859,7 +2895,7 @@ def sparse_flash_mla_quant_mode2_kernel(
             out,
             lse,
             softmax_scale,
-            query_rows,
+            live_query_rows,
             batch,
             q_span,
             pages,
@@ -2878,6 +2914,7 @@ def sparse_flash_mla_quant_mode2_kernel(
             False,
             False,
         )
+    _mode2_zero_padded_rows(sync, bufs, out, lse, live_query_rows, query_rows, want_lse)
 
 
 def _run_quant_mode2(
@@ -2936,8 +2973,8 @@ def _run_quant_mode2(
         cu_q, offsets = _build_cu_impl(None, q_lengths, batch, None, device)
     else:
         cu_q, offsets = _build_cu(cu_q, None, batch, None, device)
-    if offsets[0] != 0 or offsets[-1] != rows or any(a > b for a, b in zip(offsets, offsets[1:])):
-        raise ValueError("query offsets must be nondecreasing and span all T rows")
+    if offsets[0] != 0 or not 0 <= offsets[-1] <= rows or any(a > b for a, b in zip(offsets, offsets[1:])):
+        raise ValueError("query offsets must be nondecreasing and delimit a valid prefix of T rows")
     q_span = offsets[1] if batch and all(offset == i * offsets[1] for i, offset in enumerate(offsets)) else 0
     if torch.npu.is_current_stream_capturing():
         # MTP and PCP can change request boundaries between graph replays.

@@ -116,11 +116,12 @@ def test_catlass_accepts_prefill_and_mixed_batch_offsets(state, prefilling):
     [
         {"num_reqs": 0},
         {"causal": False},
-        {"num_input_tokens": 16},
+        {"num_input_tokens": 11},
+        {"num_actual_tokens": -1},
         {"seq_lens_cpu_upper_bound": None},
         {"seq_lens_cpu_upper_bound": torch.tensor([0, 128])},
         {"seq_lens_cpu_upper_bound": torch.tensor([128])},
-        {"query_start_loc_cpu": torch.tensor([0, 12, 12])},
+        {"query_start_loc_cpu": torch.tensor([0, 13, 12])},
         {"query_start_loc_cpu": torch.tensor([0, 5, 11])},
         {"query_start_loc_cpu": torch.tensor([1, 5, 12])},
         {"query_start_loc_cpu": torch.tensor([0, 12])},
@@ -128,6 +129,27 @@ def test_catlass_accepts_prefill_and_mixed_batch_offsets(state, prefilling):
 )
 def test_catlass_rejects_unsupported_metadata(changes):
     assert get_catlass_qsfa_query_offsets(replace(_metadata(), **changes), 1024) is None
+
+
+@pytest.mark.parametrize("physical_rows", [12, 16, 2050])
+def test_catlass_accepts_pcp_padding_and_empty_requests(physical_rows):
+    metadata = replace(
+        _metadata(),
+        num_input_tokens=physical_rows,
+        query_start_loc_cpu=torch.tensor([0, 12, 12]),
+        seq_lens_cpu_upper_bound=torch.tensor([131072, 0]),
+    )
+    assert get_catlass_qsfa_query_offsets(metadata, 1024) == (0, 12, 12)
+
+
+def test_catlass_accepts_fully_padded_graph_batch():
+    metadata = replace(
+        _metadata(),
+        num_actual_tokens=0,
+        query_start_loc_cpu=torch.tensor([0, 0, 0]),
+        seq_lens_cpu_upper_bound=torch.tensor([0, 0]),
+    )
+    assert get_catlass_qsfa_query_offsets(metadata, 1024) == (0, 0, 0)
 
 
 def test_catlass_page_capacity_boundaries():
@@ -189,6 +211,17 @@ def test_pass1_routes_catlass_and_supplies_existing_host_offsets(dispatch):
     fallback.assert_not_called()
 
 
+@pytest.mark.parametrize("offsets", [(0, 1, 2), (0, 0, 2), (0, 0, 0)])
+def test_padded_dispatch_keeps_physical_shape_and_live_offsets(dispatch, offsets):
+    args, kernel, fallback, output = dispatch
+    args["attn_metadata"].catlass_qsfa_query_offsets = offsets
+    args["attn_metadata"].query_start_loc = torch.tensor(offsets, dtype=torch.int32)
+    assert AscendSFAImpl._execute_sparse_flash_attention_process(**args) is output
+    assert kernel.call_args.args[0].shape[0] == 3
+    assert kernel.call_args.kwargs["query_offsets_cpu"] == offsets
+    fallback.assert_not_called()
+
+
 @pytest.mark.parametrize("state", [AscendAttentionState.PrefillNoCache, AscendAttentionState.ChunkedPrefill])
 def test_prefill_metadata_reaches_catlass_without_device_operator(dispatch, state):
     args, kernel, fallback, output = dispatch
@@ -227,7 +260,7 @@ def test_unsupported_dispatch_preserves_device_operator_fallback(dispatch, monke
     elif case == "indices":
         args["topk_indices"] = args["topk_indices"].long()
     elif case == "offsets":
-        args["attn_metadata"].catlass_qsfa_query_offsets = (0, 0, 3)
+        args["attn_metadata"].catlass_qsfa_query_offsets = (0, 4, 3)
     elif case == "table_dtype":
         args["attn_metadata"].block_table = args["attn_metadata"].block_table.long()
     elif case == "cpu":

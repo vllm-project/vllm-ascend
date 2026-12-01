@@ -30,19 +30,22 @@ and cache contract, rather than a model-name allowlist:
   512 FP8 latent bytes, 64 BF16 rotary values and four FP32 dequantization scales.
 - INT32 sparse indices `[T, 1, 2048]`, INT32 page tables, sequence lengths and
   cumulative query offsets on the same NPU.
-- Unpadded query batches with positive per-request query lengths, including
-  variable query lengths. At most 1,280 pages (163,840 tokens) per request.
+- Variable query lengths, empty requests and trailing PCP/graph padding.
+  Live requests require positive KV lengths. At most 1,280 pages (163,840
+  tokens) per request.
 
 The result is BF16 `[T, 64, 512]`. Unsupported geometry or dtypes,
-padded eager batches, oversized sequences and explicit block-table overrides
+oversized sequences and explicit block-table overrides
 use the existing DeviceOperator path. No TileLang dependency or dispatch is
 introduced.
 
 PCP prefill reuses the indexer's global causal sparse indices and the complete
 KV cache after exchange. The query offsets describe rank-local rows; selected
 indices already exclude keys after each query's actual position. The kernel
-retains the same right-aligned causal mask as DeviceOperator. Empty PCP ranks
-and padded batches keep the existing fallback.
+retains the same right-aligned causal mask as DeviceOperator. Padding does not
+extend the last request's query length. The kernel skips trailing padded query
+and index rows and writes zero output for those rows, preserving the allocated
+shape required by PCP collectives.
 
 ## Graph capture and compilation
 
@@ -50,7 +53,9 @@ Both eager execution and decode graph capture use the same kernel. Graph
 capture requires the full configured page-table width to fit within 1,280
 columns. Larger tables use the existing backend because a captured kernel
 cannot fall back when sequence lengths grow during replay. The kernel reads
-live device query boundaries during replay, including empty padded requests.
+live device query boundaries during replay, including empty padded requests and
+changes to the total live prefix. An entirely padded allocation produces zero
+output; padded log-sum-exp values are negative infinity when requested.
 
 The metadata builder supplies existing CPU query offsets so dispatch avoids a
 device-to-host readback. Compiled executors are cached per process and device
@@ -72,11 +77,15 @@ cold-compilation tests:
 ```bash
 pytest -q tests/e2e/pull_request/one_card/test_catlass_qsfa.py
 pytest -q tests/e2e/pull_request/one_card/test_catlass_qsfa_prefill.py
+pytest -q tests/e2e/pull_request/one_card/test_catlass_qsfa_padding.py
 ```
 
 These tests compare prefill and decode output with a PyTorch reference and
 prefill output with the native NPU operator, exercise ragged
 requests and page tables wider than 1,024 columns, and replay changed request
 boundaries. Prefill cases include 40k KV context and 2,048 local query rows with
-PCP head/tail query partitions. Model accuracy and paired latency/throughput measurements remain
-necessary before claiming a performance improvement for a deployment.
+PCP head/tail query partitions. Padding tests poison unused queries and sparse
+indices, compare valid rows with unpadded execution, and replay graphs with
+changing live prefixes and entirely empty batches. Model accuracy and paired
+latency/throughput measurements remain necessary before claiming a performance
+improvement for a deployment.
