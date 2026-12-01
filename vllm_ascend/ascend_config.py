@@ -682,14 +682,7 @@ class AscendConfig:
     def _validate_mla_cache_mode(self, vllm_config: VllmConfig) -> None:
         if self.mla_cache_mode != "C8":
             return
-        model = getattr(vllm_config, "model_config", None)
-        hf = getattr(model, "hf_text_config", None) or getattr(model, "hf_config", None)
-        architectures = getattr(hf, "architectures", None) or getattr(model, "architectures", ())
-        is_kimi = getattr(hf, "model_type", "") in ("kimi_linear", "kimi_k3") or any(
-            name in ("KimiK3ForCausalLM", "KimiLinearForCausalLM", "KimiK3ForConditionalGeneration")
-            for name in architectures
-        )
-        if not is_kimi or (getattr(hf, "kv_lora_rank", None), getattr(hf, "qk_rope_head_dim", None)) != (512, 64):
+        if not supports_kimi_static_c8_model(vllm_config.model_config):
             raise ValueError("mla_cache_mode=C8 requires Kimi K3 MLA with kv_lora_rank=512 and qk_rope_head_dim=64")
         if not getattr(vllm_config, "use_v2_model_runner", False):
             raise ValueError("mla_cache_mode=C8 requires RunnerV2; enable use_v2_model_runner")
@@ -2056,6 +2049,16 @@ def clear_ascend_config():
     from vllm_ascend.utils import clear_enable_sp
 
     clear_enable_sp()
+
+
+def supports_kimi_static_c8_model(model_config) -> bool:
+    hf = getattr(model_config, "hf_text_config", None) or getattr(model_config, "hf_config", None)
+    architectures = getattr(hf, "architectures", None) or getattr(model_config, "architectures", None) or ()
+    is_kimi = getattr(hf, "model_type", "") in ("kimi_linear", "kimi_k3") or any(
+        name in ("KimiK3ForCausalLM", "KimiLinearForCausalLM", "KimiK3ForConditionalGeneration")
+        for name in architectures
+    )
+    return is_kimi and (getattr(hf, "kv_lora_rank", None), getattr(hf, "qk_rope_head_dim", None)) == (512, 64)
 
 
 def is_kimi_c8_config(vllm_config) -> bool:

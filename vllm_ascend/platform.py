@@ -31,7 +31,13 @@ from vllm.platforms import Platform, PlatformEnum
 # todo: please remove it when solve cuda hard code in vllm
 os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
 
-from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend_config
+from vllm_ascend.ascend_config import (
+    KVPPConfig,
+    get_ascend_config,
+    init_ascend_config,
+    is_kimi_c8_config,
+    supports_kimi_static_c8_model,
+)
 from vllm_ascend.device.hardware_profile import (
     AttentionBackendFamily,
     HardwareCapability,
@@ -531,6 +537,7 @@ class NPUPlatform(Platform):
         validate_turboquant(vllm_config)
         if vllm_config.cache_config.cache_dtype == "fp8" or vllm_config.attention_config.indexer_kv_dtype == "fp8":
             assert get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION)
+        _resolve_kimi_mla_fp8_cache(vllm_config)
 
         # 4.Make sure the config is compatible with Ascend
         _fix_incompatible_config(vllm_config)
@@ -1813,6 +1820,31 @@ def _validate_deepseek_v4_tp_config(vllm_config: VllmConfig, ascend_config: Any)
     max_tp_size = 16 if variant == "V4 Pro" else 8
     if tp_size > max_tp_size:
         raise ValueError(f"DeepSeek {variant} supports at most TP{max_tp_size}. Got tp_size={tp_size}.")
+
+
+def _resolve_kimi_mla_fp8_cache(vllm_config: VllmConfig) -> None:
+    cache = vllm_config.cache_config
+    model = vllm_config.model_config
+    if cache.cache_dtype != "fp8" or not model.use_mla or model_uses_sfa_sparse(model):
+        return
+    if not supports_kimi_static_c8_model(model):
+        return
+
+    additional = vllm_config.additional_config or {}
+    if not is_kimi_c8_config(vllm_config):
+        if getattr(vllm_config.quant_config, "enable_fa_quant", False):
+            return
+        if "mla_cache_mode" in additional:
+            raise ValueError(
+                "Kimi dense MLA with --kv-cache-dtype fp8 and no FAKQuant weights requires mla_cache_mode=C8. "
+                "Remove the explicit mla_cache_mode or set it to C8."
+            )
+
+    # C8 owns its FP8 target cache spec and keeps the generic MLA cache dtype
+    # at auto for the ordinary MLA paths, including the BF16 draft.
+    vllm_config.additional_config = {**additional, "mla_cache_mode": "C8"}
+    cache.cache_dtype = "auto"
+    logger.info_once("Kimi dense MLA resolved --kv-cache-dtype fp8 to mla_cache_mode=C8 (target KV: FP8 E4M3 PA_NZ).")
 
 
 def _validate_kimi_k31_bf16_dcp(vllm_config: VllmConfig) -> bool:
