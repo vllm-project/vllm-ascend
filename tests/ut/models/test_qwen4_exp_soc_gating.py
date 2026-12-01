@@ -49,6 +49,7 @@ def test_select_always_uses_cann_lightning_v2(monkeypatch) -> None:
 
 def _make_impl() -> ascend_qsa.AscendQSAImpl:
     impl = object.__new__(ascend_qsa.AscendQSAImpl)
+    impl.kv_cache_dtype = "auto"
     impl.head_size = 2
     return impl
 

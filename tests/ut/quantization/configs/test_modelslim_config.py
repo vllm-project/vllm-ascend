@@ -16,6 +16,8 @@ from vllm.model_executor.model_loader.reload import layerwise
 from vllm.model_executor.models.utils import WeightsMapper
 
 from tests.ut.base import TestBase
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 from vllm_ascend.quantization.configs.modelslim_config import (
     MODELSLIM_CONFIG_FILENAME,
@@ -1142,17 +1144,18 @@ class TestGetKvQuantDtype(TestBase):
         )
         mock_model_config = MagicMock()
         mock_model_config.dtype = torch.float16
-        # test mla
-        mock_model_config.use_mla = True
-        k_dtype, v_dtype = config.get_kv_quant_dtype("layers.1.attn", torch.float16, mock_model_config)
-        self.assertEqual(k_dtype, torch.int8)
-        self.assertEqual(v_dtype, torch.float16)
-
-        # test gqa
-        mock_model_config.use_mla = False
-        k_dtype, v_dtype = config.get_kv_quant_dtype("layers.1.attn", torch.float16, mock_model_config)
-        self.assertEqual(k_dtype, torch.int8)
-        self.assertEqual(v_dtype, torch.int8)
+        for device, expected in ((AscendDeviceType.A3, torch.int8), (AscendDeviceType.A5, torch.float8_e4m3fn)):
+            with (
+                self.subTest(device=device),
+                patch(
+                    "vllm_ascend.quantization.configs.modelslim_config.get_current_hardware_profile",
+                    return_value=get_hardware_profile(device),
+                ),
+            ):
+                for use_mla in (True, False):
+                    mock_model_config.use_mla = use_mla
+                    dtypes = config.get_kv_quant_dtype("layers.1.attn", torch.float16, mock_model_config)
+                    self.assertEqual(dtypes, (expected, torch.float16 if use_mla else expected))
 
     def test_enable_fa_quant_false(self):
         config = AscendModelSlimConfig({})

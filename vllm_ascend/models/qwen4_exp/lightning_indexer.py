@@ -12,14 +12,36 @@ from typing import Any, Protocol
 import torch
 from vllm.utils.torch_utils import canonicalize_singleton_dim_strides
 
+from vllm_ascend.models.qwen4_exp.qsa_quantization import INDEXER_HEAD_DIM as _HEAD_DIM
+from vllm_ascend.models.qwen4_exp.qsa_quantization import (
+    INDEXER_MXFP4_PACKET_BYTES,
+    indexer_metadata_field,
+    indexer_quant_mode,
+)
 from vllm_ascend.ops.triton.qwen4_exp.lightning_v2_prepare import prepare_qsa_lightning_v2_inputs
 from vllm_ascend.ops.triton.qwen4_exp.qsa import pack_qsa_group_indices_npu, quantize_qsa_indexer_rows
 
-_HEAD_DIM = 128
+_MXFP4_KEY_BYTES = _HEAD_DIM // 2
+_MXFP4_SCALE_BYTES = _HEAD_DIM // 32
 
 
-def quantize_indexer_rows(rows: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """One FP32 dequantization scale per token and index head."""
+def quantize_indexer_rows(rows: torch.Tensor, quant_mode: int = 1) -> tuple[torch.Tensor, torch.Tensor]:
+    if quant_mode == 5:
+        if rows.shape[-1] != _HEAD_DIM:
+            raise ValueError("QSA MXFP4 LightningIndexer requires D128")
+        import torch_npu
+
+        keys, scales = torch_npu.npu_dynamic_mx_quant(
+            rows.reshape(-1, _HEAD_DIM).contiguous(),
+            dst_type=torch_npu.float4_e2m1fn_x2,
+            scale_alg=0,
+            round_mode="rint",
+        )
+        return (
+            keys.view(torch.uint8).view(*rows.shape[:-1], _MXFP4_KEY_BYTES),
+            scales.view(torch.float8_e8m0fnu).view(*rows.shape[:-1], _MXFP4_SCALE_BYTES // 2, 2),
+        )
+    # E4M3 uses one FP32 dequantization scale per token and index head.
     if rows.device.type == "npu" and rows.dtype == torch.bfloat16 and rows.ndim == 3 and rows.shape[-1] == _HEAD_DIM:
         return quantize_qsa_indexer_rows(rows)
     values = rows.float()
@@ -29,8 +51,16 @@ def quantize_indexer_rows(rows: torch.Tensor) -> tuple[torch.Tensor, torch.Tenso
 
 
 def indexer_cache_views(packet: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Each kernel page stores all E4M3 keys followed by their FP32 scales."""
+    """Split each page into keys and scales without losing its physical stride."""
     pages, states, heads, width = packet.shape
+    if heads == 1 and width == INDEXER_MXFP4_PACKET_BYTES and packet.dtype == torch.uint8:
+        if packet.storage_offset() % 2 or (pages > 1 and packet.stride(0) % 2):
+            raise ValueError("MXFP4 indexer cache packet must be 2-byte aligned")
+        page = packet.view(pages, states * width)
+        keys, scales = page.split((states * _MXFP4_KEY_BYTES, states * _MXFP4_SCALE_BYTES), dim=-1)
+        return keys.view(pages, states, 1, _MXFP4_KEY_BYTES), scales.view(torch.float8_e8m0fnu).view(
+            pages, states, 1, _MXFP4_SCALE_BYTES // 2, 2
+        )
     if heads != 1 or width != _HEAD_DIM + 4 or packet.dtype != torch.uint8:
         raise ValueError("Invalid FP8 indexer cache packet")
     if packet.storage_offset() % 4 or (pages > 1 and packet.stride(0) % 4):
@@ -40,6 +70,21 @@ def indexer_cache_views(packet: torch.Tensor) -> tuple[torch.Tensor, torch.Tenso
     return keys.view(torch.float8_e4m3fn).view(pages, states, 1, _HEAD_DIM), scales.view(torch.float32).view(
         pages, states, 1
     )
+
+
+def store_quantized_indexer_rows(packet: torch.Tensor, slots: torch.Tensor, rows: torch.Tensor) -> None:
+    from vllm_ascend.ops.triton.qwen4_exp.qsa import qsa_store_cache_rows
+
+    mode = indexer_quant_mode(packet.dtype, packet.shape[-1])
+    keys, scales = indexer_cache_views(packet)
+    key_rows, scale_rows = quantize_indexer_rows(rows, mode)
+    # The Triton store takes one fixed-width row per token. Copy encoded bytes
+    # for sub-byte keys and for E8M0 scales, preserving gaps between pages.
+    qsa_store_cache_rows(keys.view(torch.uint8), slots, key_rows.view(torch.uint8))
+    if mode == 5:
+        qsa_store_cache_rows(scales.view(torch.uint8).flatten(-2), slots, scale_rows.view(torch.uint8).flatten(-2))
+    else:
+        qsa_store_cache_rows(scales.unsqueeze(-1), slots, scale_rows)
 
 
 class QSAIndexerMetadataProtocol(Protocol):
@@ -117,21 +162,21 @@ def qsa_select_paged_tokens_lightning_v2(
         cmp_ratio=compress_ratio,
     )
     block_topk = token_topk // compress_ratio
-    quantized = compressed_key_cache.dtype == torch.uint8
+    quant_mode = indexer_quant_mode(compressed_key_cache.dtype, compressed_key_cache.shape[-1])
     quant_args: tuple[torch.Tensor, ...] = ()
     quant_kwargs: dict[str, Any] = {}
     ops = torch.ops.cann_ops_transformer
-    if quantized:
+    if quant_mode:
         compressed_key_cache, key_scale = indexer_cache_views(compressed_key_cache)
-        query, query_scale = quantize_indexer_rows(query)
-        quant_args = (query_scale.squeeze(-1), key_scale)
-        quant_kwargs = {"quant_mode": 1}
+        query, query_scale = quantize_indexer_rows(query, quant_mode)
+        quant_args = (query_scale.squeeze(-1) if quant_mode == 1 else query_scale, key_scale)
+        quant_kwargs = {"quant_mode": quant_mode}
         metadata_op = ops.quant_lightning_indexer_metadata
         indexer_op = ops.quant_lightning_indexer
     else:
         metadata_op = ops.lightning_indexer_metadata
         indexer_op = ops.lightning_indexer
-    field = "qsa_quant_lightning_v2_metadata" if quantized else "qsa_lightning_v2_metadata"
+    field = indexer_metadata_field(quant_mode)
     metadata = getattr(attn_metadata, field, None)
     if metadata is None or rows != attn_metadata.num_actual_tokens:
         metadata = metadata_op(query.shape[1], 1, _HEAD_DIM, block_topk, batch_size=requests, **quant_kwargs, **common)

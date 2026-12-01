@@ -11,6 +11,8 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import torch
 
+from vllm_ascend.models.qwen4_exp.qsa_quantization import gbsa_metadata_mode, indexer_metadata_field, indexer_quant_mode
+
 
 def _load_adapter(monkeypatch, *, load_wrapper: bool = False):
     source = Path(__file__).resolve().parents[4] / "vllm_ascend/models/qwen4_exp/input_adapter.py"
@@ -35,12 +37,18 @@ def _load_adapter(monkeypatch, *, load_wrapper: bool = False):
 
     monkeypatch.setitem(sys.modules, "cann_ops_transformer", ModuleType("cann_ops_transformer"))
     monkeypatch.setattr(torch.ops.cann_ops_transformer, "lightning_indexer_metadata", lightning_metadata, raising=False)
+    monkeypatch.setattr(
+        torch.ops.cann_ops_transformer, "quant_lightning_indexer_metadata", lightning_metadata, raising=False
+    )
     namespace = {
         "torch": torch,
         "os": os,
         "Any": object,
         "GBSA_COMPRESS_RATIO": 4,
         "GBSA_PAGE_SIZE": 128,
+        "gbsa_metadata_mode": gbsa_metadata_mode,
+        "indexer_quant_mode": indexer_quant_mode,
+        "indexer_metadata_field": indexer_metadata_field,
         "generic_block_sparse_attention_metadata": gbsa_metadata,
     }
     exec(compile(module, str(source), "exec"), namespace)
@@ -245,6 +253,53 @@ def test_full_graph_negative_padding_request_uses_last_sequence(monkeypatch):
         main.qsa_gbsa_metadata,
         torch.tensor([2, 10, 20], dtype=torch.int32),
     )
+
+
+def test_mixed_indexer_modes_reuse_only_matching_prepared_schedules(monkeypatch):
+    adapter_cls, _ = _load_adapter(monkeypatch)
+    layers = [AscendQwen4ExpQSAAttention() for _ in range(3)]
+    cases = (
+        (torch.bfloat16, 128, 0, "qsa_lightning_v2_metadata"),
+        (torch.uint8, 132, 1, "qsa_quant_lightning_v2_metadata"),
+        (torch.uint8, 68, 5, "qsa_mxfp4_lightning_v2_metadata"),
+    )
+    for layer, (dtype, width, _, _) in zip(layers, cases):
+        layer.indexer.compressed_key_cache.dtype = dtype
+        layer.indexer.compressed_key_cache.head_size = width
+    adapter = adapter_cls(_Model(layers[0]))
+    metadata = SimpleNamespace(
+        seq_lens=torch.tensor([12], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
+        num_actual_tokens=1,
+    )
+    calls = []
+
+    def generate(mode, lengths):
+        calls.append(mode)
+        return torch.stack((torch.full_like(lengths, mode), lengths))
+
+    ops = torch.ops.cann_ops_transformer
+    monkeypatch.setattr(ops, "lightning_indexer_metadata", lambda *a, **kw: generate(0, kw["seqused_k"]))
+    monkeypatch.setattr(
+        ops, "quant_lightning_indexer_metadata", lambda *a, **kw: generate(kw["quant_mode"], kw["seqused_k"])
+    )
+    pointers = {}
+    for step in (0, 1):
+        metadata.seq_lens.add_(step * 4)
+        prepared = {}
+        for layer, (_, _, mode, field) in zip(layers, cases):
+            adapter._prepare_lightning(layer, metadata, prepared_this_step=prepared)
+            # A second layer with identical geometry and dtype shares this
+            # schedule during the current step without another CANN call.
+            adapter._prepare_lightning(layer, metadata, prepared_this_step=prepared)
+            schedule = getattr(metadata, field)
+            torch.testing.assert_close(schedule, torch.tensor([[mode], [3 + step]], dtype=torch.int32))
+            if step:
+                assert schedule.data_ptr() == pointers[mode]
+            else:
+                pointers[mode] = schedule.data_ptr()
+    assert len(set(pointers.values())) == 3
+    assert calls == [0, 1, 5, 0, 1, 5]
 
 
 def test_compatible_layers_share_one_schedule_per_step(monkeypatch):

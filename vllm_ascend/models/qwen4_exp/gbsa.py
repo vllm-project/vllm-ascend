@@ -9,10 +9,21 @@ from vllm_ascend.ops.gbsa import (
     generic_block_sparse_attention_metadata,
 )
 from vllm_ascend.ops.triton.qwen4_exp.gbsa import prepare_qsa_gbsa_inputs
+from vllm_ascend.ops.triton.qwen4_exp.mxfp4 import quantize_qsa_mxfp4_value
 
 GBSA_COMPRESS_RATIO = 4
 GBSA_RESIDUAL_TOKENS = GBSA_COMPRESS_RATIO - 1
 GBSA_PAGE_SIZE = 128
+
+
+def quantize_qsa_mxfp4(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Match ModelSlim's dynamic OCP scale for Q/K. GBSA quantizes P internally."""
+    import torch_npu
+
+    packed, scales = torch_npu.npu_dynamic_mx_quant(
+        x.contiguous(), dst_type=torch_npu.float4_e2m1fn_x2, scale_alg=0, round_mode="rint"
+    )
+    return packed.view(torch.uint8), scales.view(torch.float8_e8m0fnu)
 
 
 def qsa_gbsa_attention(
@@ -41,26 +52,35 @@ def qsa_gbsa_attention(
     # packed gaps and therefore do not describe the sequence-length bound.
     logical_max_seqlen_kv = block_table.shape[1] * GBSA_PAGE_SIZE
     num_kv_heads = key_cache.shape[2]
-    is_mxfp8 = q_scale is not None
+    quant_mode = GBSAQuantMode.NO_QUANT
+    head_dim = query.shape[-1]
     if q_scale is not None:
-        if query.dtype != torch.float8_e4m3fn or query.shape[-1] not in (192, 256):
-            raise ValueError("QSA MXFP8 GBSA requires FP8 E4M3 Q/K/V and D192 or D256")
+        if query.dtype == torch.uint8:
+            # GBSA takes packed E2M1 bytes but its metadata and output use logical D.
+            quant_mode = GBSAQuantMode.FP4_E2M1_DYNAMIC_CX
+            head_dim *= 2
+        elif query.dtype == torch.float8_e4m3fn:
+            quant_mode = GBSAQuantMode.MXFP8
+        else:
+            raise ValueError("QSA MX GBSA requires packed FP4 E2M1 or FP8 E4M3")
+        if head_dim not in (192, 256) or output.shape != (*query.shape[:-1], head_dim):
+            raise ValueError("QSA MX GBSA requires matching output and logical head dimension 192 or 256")
         if k_scale is None or v_scale is None:
-            raise ValueError("QSA MXFP8 GBSA requires Q/K/V scales")
+            raise ValueError("QSA MX GBSA requires Q/K/V scales")
         expected_shapes = (
-            (*query.shape[:-1], query.shape[-1] // 64, 2),
-            (*key_cache.shape[:-1], query.shape[-1] // 64, 2),
-            (key_cache.shape[0], 2, num_kv_heads, query.shape[-1], 2),
+            (*query.shape[:-1], head_dim // 64, 2),
+            (*key_cache.shape[:-1], head_dim // 64, 2),
+            (key_cache.shape[0], 2, num_kv_heads, head_dim, 2),
         )
         if output.dtype not in (torch.float16, torch.bfloat16):
-            raise ValueError("QSA MXFP8 output must be FP16/BF16")
+            raise ValueError("QSA MX output must be FP16/BF16")
         if any(scale.shape != shape for scale, shape in zip((q_scale, k_scale, v_scale), expected_shapes)):
-            raise ValueError("QSA MXFP8 scale shapes do not match the GBSA contract")
+            raise ValueError("QSA MX scale shapes do not match the GBSA contract")
         for scale in (q_scale, k_scale, v_scale):
             if scale.dtype != torch.float8_e8m0fnu or not scale.is_contiguous():
-                raise ValueError("QSA MXFP8 scales must be contiguous E8M0 tensors")
+                raise ValueError("QSA MX scales must be contiguous E8M0 tensors")
     elif k_scale is not None or v_scale is not None:
-        raise ValueError("QSA MXFP8 GBSA requires all three scales")
+        raise ValueError("QSA MX GBSA requires all three scales")
     elif query.dtype not in (torch.float16, torch.bfloat16):
         raise ValueError("QSA GBSA requires FP16/BF16 query")
     if key_cache.dtype != query.dtype or value_cache.dtype != query.dtype:
@@ -75,6 +95,8 @@ def qsa_gbsa_attention(
         raise ValueError("QSA GBSA requires 128-token paged KV cache")
     if query.shape[1] % num_kv_heads:
         raise ValueError("QSA GBSA requires query heads divisible by KV heads")
+    if quant_mode == GBSAQuantMode.FP4_E2M1_DYNAMIC_CX and query.shape[1] // num_kv_heads > 16:
+        raise ValueError("QSA MXFP4 GBSA supports up to 16 query heads per KV head")
     if seq_lens.shape != (block_table.shape[0],):
         raise ValueError("QSA GBSA sequence lengths must match block table rows")
     if token_to_req.shape != (query.shape[0],):
@@ -117,7 +139,7 @@ def qsa_gbsa_attention(
         layout_kv="PA_BBND",
         layout_sparse_pattern=4,
         mask_mode=1,
-        quant_mode=GBSAQuantMode.MXFP8 if is_mxfp8 else GBSAQuantMode.NO_QUANT,
+        quant_mode=quant_mode,
         softmax_precision=0,
         residual_block_mode=0,
         is_consistent_topk=False,
@@ -129,7 +151,7 @@ def qsa_gbsa_attention(
             sparse_count,
             query.shape[1],
             num_kv_heads,
-            query.shape[-1],
+            head_dim,
             [1, GBSA_COMPRESS_RATIO],
             max_seqlen_q=effective_max_query_len,
             max_seqlen_kv=int(logical_max_seqlen_kv),
@@ -146,13 +168,13 @@ def qsa_gbsa_attention(
         q_dequant_scale=q_scale,
         k_dequant_scale=k_scale,
         v_dequant_scale=v_scale,
-        attention_out_dtype=output.dtype if is_mxfp8 else None,
+        attention_out_dtype=output.dtype if q_scale is not None else None,
         block_table=page_table,
-        softmax_scale=query.shape[-1] ** -0.5,
+        softmax_scale=head_dim**-0.5,
         **common,
     )
     output.copy_(result)
     return output
 
 
-__all__ = ["qsa_gbsa_attention"]
+__all__ = ["qsa_gbsa_attention", "quantize_qsa_mxfp4", "quantize_qsa_mxfp4_value"]

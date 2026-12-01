@@ -68,35 +68,84 @@ def _scale(byte):
 
 
 @triton.jit
-def _restore_pages(pages, k, v, ks, vs, out_k, out_v, DIM: tl.constexpr, WIDTH: tl.constexpr, ROWS: tl.constexpr):
+def _decode_e2m1(byte, odd):
+    nibble = tl.where(odd, byte >> 4, byte & 15)
+    mag = (nibble & 7).to(tl.float32)
+    # Positive E2M1 values are [0, .5, 1, 1.5, 2, 3, 4, 6].
+    value = tl.where(mag < 4, mag * 0.5, tl.where(mag < 6, mag - 2, (mag - 4) * 2))
+    return tl.where((nibble & 8) != 0, -value, value)
+
+
+@triton.jit
+def _restore_pages(
+    pages,
+    k,
+    v,
+    ks,
+    vs,
+    out_k,
+    out_v,
+    HEADS: tl.constexpr,
+    DIM: tl.constexpr,
+    WIDTH: tl.constexpr,
+    ROWS: tl.constexpr,
+    FP4: tl.constexpr,
+):
     tile = tl.program_id(0)
+    head = tl.program_id(1)
     dst_page = tile // (128 // ROWS)
     src_page = tl.load(pages + dst_page).to(tl.int64)
     row = tile % (128 // ROWS) * ROWS + tl.arange(0, ROWS)
     col = tl.arange(0, WIDTH)
-    src_row = src_page * 128 + row
-    src = src_row[:, None] * DIM + col[None, :]
+    src_row = (src_page * 128 + row) * HEADS + head
     mask = col[None, :] < DIM
-    key = tl.load(k + src, mask, other=0).to(tl.float8e4nv, bitcast=True).to(tl.float32)
-    value = tl.load(v + src, mask, other=0).to(tl.float8e4nv, bitcast=True).to(tl.float32)
+    if FP4:
+        src = src_row[:, None] * (DIM // 2) + col[None, :] // 2
+        odd = (col[None, :] & 1) != 0
+        key = _decode_e2m1(tl.load(k + src, mask, other=0), odd)
+        value = _decode_e2m1(tl.load(v + src, mask, other=0), odd)
+    else:
+        src = src_row[:, None] * DIM + col[None, :]
+        key = tl.load(k + src, mask, other=0).to(tl.float8e4nv, bitcast=True).to(tl.float32)
+        value = tl.load(v + src, mask, other=0).to(tl.float8e4nv, bitcast=True).to(tl.float32)
     group = tl.arange(0, WIDTH // 32)
-    key_scale = _scale(tl.load(ks + src_row[:, None] * (DIM // 32) + group[None, :],
-                               group[None, :] < DIM // 32, other=127))
+    key_scale = _scale(
+        tl.load(ks + src_row[:, None] * (DIM // 32) + group[None, :], group[None, :] < DIM // 32, other=127)
+    )
     key = (key.reshape(ROWS, WIDTH // 32, 32) * key_scale[:, :, None]).reshape(ROWS, WIDTH)
-    value_scale = _scale(tl.load(vs + src_page * 4 * DIM + col * 2, col < DIM, other=127))
-    dst = (dst_page.to(tl.int64) * 128 + row[:, None]) * DIM + col[None, :]
+    # [page, 2, H, D, 2]; both 64-token tiles and both 32-token halves
+    # carry the same per-channel scale for the entire sequence.
+    value_scale = _scale(tl.load(vs + (src_page * 2 * HEADS + head) * DIM * 2 + col * 2, col < DIM, other=127))
+    dst = ((dst_page.to(tl.int64) * 128 + row[:, None]) * HEADS + head) * DIM + col[None, :]
     tl.store(out_k + dst, key, mask)
     tl.store(out_v + dst, value * value_scale[None, :], mask)
 
 
 @triton.jit
-def _scatter_current(destinations, k, v, out_k, out_v, kr, vr, kc, vc, DIM: tl.constexpr, WIDTH: tl.constexpr):
+def _scatter_current(
+    destinations,
+    k,
+    v,
+    out_k,
+    out_v,
+    kr,
+    kh,
+    kc,
+    vr,
+    vh,
+    vc,
+    HEADS: tl.constexpr,
+    DIM: tl.constexpr,
+    WIDTH: tl.constexpr,
+):
     row = tl.program_id(0).to(tl.int64)
-    dest = tl.load(destinations + row)
+    head = tl.program_id(1)
+    dest = tl.load(destinations + row).to(tl.int64)
     col = tl.arange(0, WIDTH)
     mask = (dest >= 0) & (col < DIM)
-    tl.store(out_k + dest * DIM + col, tl.load(k + row * kr + col * kc, mask, other=0), mask)
-    tl.store(out_v + dest * DIM + col, tl.load(v + row * vr + col * vc, mask, other=0), mask)
+    dst = (dest * HEADS + head) * DIM + col
+    tl.store(out_k + dst, tl.load(k + row * kr + head * kh + col * kc, mask, other=0), mask)
+    tl.store(out_v + dst, tl.load(v + row * vr + head * vh + col * vc, mask, other=0), mask)
 
 
 def prepare_union_pages(num_pages, slots, indices, positions, lengths, requests, table, request_page_limit):
@@ -147,20 +196,42 @@ def materialize_prepared_pages(cache, current_kv, pages, destinations):
     k, v, ks, vs = cache
     current_k, current_v = current_kv
     n = pages.numel()
-    shape = (max(n, 1), 128, 1, k.shape[-1])
+    heads, dim = current_k.shape[-2:]
+    fp4 = k.dtype == torch.uint8
+    if k.shape[2] != heads or current_v.shape[-2:] != (heads, dim) or k.shape[-1] * (2 if fp4 else 1) != dim:
+        raise ValueError("QSA Union cache shape does not match the current KV heads and dimension")
+    shape = (max(n, 1), 128, heads, dim)
     if n:
         out_k = current_k.new_empty(shape)
         out_v = current_v.new_empty(shape)
-        dim = k.shape[-1]
         width = triton.next_power_of_2(dim)
-        _restore_pages[(n * 4,)](
-            pages, k.view(torch.uint8), v.view(torch.uint8), ks, vs, out_k, out_v, DIM=dim, WIDTH=width, ROWS=32
+        _restore_pages[(n * 4, heads)](
+            pages,
+            k.view(torch.uint8),
+            v.view(torch.uint8),
+            ks,
+            vs,
+            out_k,
+            out_v,
+            HEADS=heads,
+            DIM=dim,
+            WIDTH=width,
+            ROWS=32,
+            FP4=fp4,
         )
         rows = min(destinations.numel(), current_k.shape[0], current_v.shape[0])
         if rows:
-            _scatter_current[(rows,)](
-                destinations, current_k, current_v, out_k, out_v, current_k.stride(0), current_v.stride(0),
-                current_k.stride(-1), current_v.stride(-1), DIM=dim, WIDTH=width
+            _scatter_current[(rows, heads)](
+                destinations,
+                current_k,
+                current_v,
+                out_k,
+                out_v,
+                *current_k.stride(),
+                *current_v.stride(),
+                HEADS=heads,
+                DIM=dim,
+                WIDTH=width,
             )
     else:
         out_k = current_k.new_zeros(shape)

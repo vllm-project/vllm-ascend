@@ -382,6 +382,7 @@ def test_qsa_gbsa_validates_packed_query_boundaries_and_max_len():
     module.body = [node for node in module.body if not isinstance(node, (ast.Import, ast.ImportFrom))]
     namespace = {
         "torch": torch,
+        "GBSAQuantMode": GBSAQuantMode,
         "prepare_qsa_gbsa_inputs": load_cpu_preparation(),
         "generic_block_sparse_attention_metadata": lambda *args, **kwargs: torch.empty(0),
         "generic_block_sparse_attention": lambda query, *args, **kwargs: (torch.zeros_like(query), torch.empty(0)),
@@ -421,9 +422,6 @@ def test_qsa_gbsa_validates_packed_query_boundaries_and_max_len():
         seen.append(True)
         return torch.empty(0)
 
-    from vllm_ascend.ops.gbsa import GBSAQuantMode
-
-    namespace["GBSAQuantMode"] = GBSAQuantMode
     namespace["generic_block_sparse_attention_metadata"] = check_geometry
     query = torch.zeros(8, 4, 128, dtype=torch.bfloat16)
     fn(

@@ -11,25 +11,28 @@ from tests.ut.models.test_qwen4_exp_cache_config import _allocate_mrv2_kv_cache,
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullRecvingThread
 from vllm_ascend.models.qwen4_exp import gbsa, qsa
-from vllm_ascend.models.qwen4_exp.cache_config import QSAMXFP8Spec, get_qwen4_exp_kv_cache_config
+from vllm_ascend.models.qwen4_exp.cache_config import QSAMXFP4Spec, QSAMXFP8Spec, get_qwen4_exp_kv_cache_config
 from vllm_ascend.worker.v2 import attn_utils as attn_utils_v2
 
 
 @pytest.mark.parametrize("head_dim", [192, 256])
-def test_mxfp8_scale_regions_and_views(monkeypatch, head_dim):
+@pytest.mark.parametrize(
+    "spec_type,payload_dtype,packing", [(QSAMXFP8Spec, torch.float8_e4m3fn, 1), (QSAMXFP4Spec, torch.uint8, 2)]
+)
+def test_mxfp_scale_regions_and_views(monkeypatch, head_dim, spec_type, payload_dtype, packing):
     groups = _groups()
     source = groups[0].kv_cache_spec
     args = {f.name: getattr(source, f.name) for f in fields(source)}
     args.update(
-        dtype=torch.float8_e4m3fn,
+        dtype=payload_dtype,
         head_size=head_dim,
         head_size_v=head_dim,
         num_head_slots=2,
-        state_content_bytes=head_dim + head_dim // 32,
+        state_content_bytes=head_dim // packing + head_dim // 32,
     )
-    groups[0].kv_cache_spec = QSAMXFP8Spec(**args)
+    groups[0].kv_cache_spec = spec_type(**args)
     if head_dim == 256:
-        # SSM fits a whole K/V pair but not one dense V manager page.
+        # SSM is larger than one dense V manager page.
         groups[3].kv_cache_spec = replace(groups[3].kv_cache_spec, shapes=((64, 4), (384, 128)))
     config = get_qwen4_exp_kv_cache_config(
         SimpleNamespace(cache_config=SimpleNamespace(num_gpu_blocks_override=3, prefix_cache_retention_interval=None)),
@@ -39,7 +42,8 @@ def test_mxfp8_scale_regions_and_views(monkeypatch, head_dim):
     raw, caches, layout = _allocate_mrv2_kv_cache(config, monkeypatch)
     for name in groups[0].layer_names:
         k, v, ks, vs = caches[name]
-        assert k.dtype == v.dtype == torch.float8_e4m3fn
+        assert k.dtype == v.dtype == payload_dtype
+        assert k.shape == v.shape == (6, 128, 1, head_dim // packing)
         assert ks.shape == (6, 128, 1, head_dim // 32)
         assert vs.shape == (6, 2, 1, head_dim * 2)
         assert ks.is_contiguous() and vs.is_contiguous()
@@ -80,6 +84,8 @@ def test_mxfp8_scale_regions_and_views(monkeypatch, head_dim):
         dst[4:6].view(torch.uint8).copy_(src[:2].view(torch.uint8))
         assert torch.all(dst[4:6].view(torch.uint8) == tag)
     assert torch.all(conv[0] == 7) and torch.all(ssm[0] == 9)
+    for region_name in ("qsa_key", "qsa_value"):
+        assert layout.region(region_name).page_size_bytes == 256 * head_dim // packing
     assert layout.region("qsa_k_scale").page_size_bytes == 256 * head_dim // 32
 
 
@@ -283,7 +289,13 @@ def test_dense_union_page_budget(requests, tokens, history, fits):
     assert fits_dense_page_budget(requests, tokens, history) is fits
 
 
-def test_mixed_mxfp8_skip_layer_descriptors_zeroer_and_reuse_guard(monkeypatch):
+@pytest.mark.parametrize(
+    "spec_type,cache_dtype,payload_dtype,payload_bytes",
+    [(QSAMXFP8Spec, "mxfp8", torch.float8_e4m3fn, 256), (QSAMXFP4Spec, "mxfp4", torch.uint8, 128)],
+)
+def test_mixed_mxfp_skip_layer_descriptors_zeroer_and_reuse_guard(
+    monkeypatch, spec_type, cache_dtype, payload_dtype, payload_bytes
+):
     from unittest.mock import patch
 
     import vllm_ascend.worker.v2.model_runner as model_runner_mod
@@ -295,13 +307,13 @@ def test_mixed_mxfp8_skip_layer_descriptors_zeroer_and_reuse_guard(monkeypatch):
     bf16_spec = groups[0].kv_cache_spec
     mx_args = {f.name: getattr(bf16_spec, f.name) for f in fields(bf16_spec)}
     mx_args.update(
-        dtype=torch.float8_e4m3fn,
+        dtype=payload_dtype,
         head_size=256,
         head_size_v=256,
         num_head_slots=2,
-        state_content_bytes=264,
+        state_content_bytes=payload_bytes + 8,
     )
-    mx_spec = QSAMXFP8Spec(**mx_args)
+    mx_spec = spec_type(**mx_args)
     main_layers = groups[0].layer_names
     mixed_groups = [
         KVCacheGroupSpec([main_layers[0], main_layers[2]], mx_spec),
@@ -339,7 +351,7 @@ def test_mixed_mxfp8_skip_layer_descriptors_zeroer_and_reuse_guard(monkeypatch):
         side_effect=lambda *_, **kw: recorded_contexts.append(kw["static_forward_context"]),
     ):
         group_stub = _GroupStub(layer_names=[main_layers[0]], kv_cache_spec=mx_spec)
-        layer_stub = SimpleNamespace(kv_cache=caches[main_layers[0]], kv_cache_dtype="mxfp8")
+        layer_stub = SimpleNamespace(kv_cache=caches[main_layers[0]], kv_cache_dtype=cache_dtype)
         AscendV2KVBlockZeroer(
             torch.device("cpu"),
             attn_groups_iter=cast(Any, [group_stub]),

@@ -6,7 +6,7 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from itertools import groupby
-from typing import Final
+from typing import ClassVar, Final
 
 import regex as re
 import torch
@@ -45,10 +45,23 @@ HIDDEN: Final = "hidden"
 
 
 @dataclass(frozen=True)
-class QSAMXFP8Spec(FullAttentionSpec):
-    """QSA FP8 payload with separately budgeted contiguous E8M0 scales."""
+class QSAMXSpec(FullAttentionSpec):
+    """QSA payload with logical head dimensions and separate E8M0 scale pages."""
 
     use_prefill_union: bool = False
+    values_per_byte: ClassVar[int] = 1
+
+
+@dataclass(frozen=True)
+class QSAMXFP8Spec(QSAMXSpec):
+    """One E4M3 value per payload byte."""
+
+
+@dataclass(frozen=True)
+class QSAMXFP4Spec(QSAMXSpec):
+    """Two packed E2M1 values per payload byte."""
+
+    values_per_byte: ClassVar[int] = 2
 
 
 @dataclass(frozen=True)
@@ -105,7 +118,7 @@ class Qwen4KVCacheLayout:
 
     def region_name_for_owner(self, layer_name: str) -> str:
         owner = self.owner(layer_name)
-        if isinstance(owner.spec, QSAMXFP8Spec):
+        if isinstance(owner.spec, QSAMXSpec):
             return "qsa_key"
         return {
             QSA_MAIN: "r0",
@@ -169,12 +182,13 @@ def _state_bytes(spec: MambaSpec, index: int) -> int:
     return math.prod(spec.shapes[index]) * get_dtype_size(spec.dtypes[index])
 
 
-def _qsa_main_page_bytes(spec: FullAttentionSpec) -> tuple[int, int]:
+def _qsa_main_page_bytes(spec: FullAttentionSpec, tokens: int | None = None) -> tuple[int, int]:
     dtype_size = get_dtype_size(spec.dtype)
-    tokens_heads = spec.block_size * spec.num_kv_heads
+    tokens_heads = (spec.block_size if tokens is None else tokens) * spec.num_kv_heads
+    packing = spec.values_per_byte if isinstance(spec, QSAMXSpec) else 1
     return (
-        tokens_heads * spec.head_size * dtype_size,
-        tokens_heads * spec.head_size_v * dtype_size,
+        tokens_heads * (spec.head_size // packing) * dtype_size,
+        tokens_heads * (spec.head_size_v // packing) * dtype_size,
     )
 
 
@@ -253,8 +267,12 @@ def build_qwen4_kv_cache_layout(
     conv_bytes = max(_state_bytes(spec, 0) for spec in gdn_specs)
     for layer_name, spec in role_members[QSA_MAIN]:
         assert isinstance(spec, FullAttentionSpec)
-        kv_token_bytes = spec.num_kv_heads * (spec.head_size + spec.head_size_v) * get_dtype_size(spec.dtype)
-        minimum_block_size = round_up((max_ssm_bytes + kv_token_bytes - 1) // kv_token_bytes, 128)
+        # Packed C4 pages can be smaller than a GDN state. The planner below
+        # allocates that state separately when its bytes do not fit a payload page.
+        kv_token_bytes = sum(_qsa_main_page_bytes(spec, 1))
+        minimum_block_size = (
+            128 if isinstance(spec, QSAMXFP4Spec) else round_up(cdiv(max_ssm_bytes, kv_token_bytes), 128)
+        )
         if spec.block_size < minimum_block_size or spec.block_size % 128:
             raise ValueError(
                 f"{layer_name} block_size={spec.block_size} violates packed K/V-SSM alignment: "
@@ -289,11 +307,7 @@ def build_qwen4_kv_cache_layout(
     # Independent scheduler groups own disjoint block IDs. QSA uses the
     # whole page; GDN interprets the same bytes as adjacent conv and SSM.
     subpage_alignment = math.lcm(
-        *(
-            2 * 128 * spec.num_kv_heads * size * get_dtype_size(spec.dtype)
-            for _, spec in role_members[QSA_MAIN]
-            for size in (spec.head_size, spec.head_size_v)
-        )
+        *(2 * page_bytes for _, spec in role_members[QSA_MAIN] for page_bytes in _qsa_main_page_bytes(spec, 128))
     )
     state_stride = round_up(max(conv_bytes + max_ssm_bytes, *(k + v for k, v in main_pages)), subpage_alignment)
     regions = [
@@ -302,7 +316,7 @@ def build_qwen4_kv_cache_layout(
         SlabRegion("r2", conv_bytes, max_ssm_bytes, num_blocks, state_stride),
     ]
     cursor = state_stride * num_blocks
-    mx_specs = [spec for _, spec in role_members[QSA_MAIN] if isinstance(spec, QSAMXFP8Spec)]
+    mx_specs = [spec for _, spec in role_members[QSA_MAIN] if isinstance(spec, QSAMXSpec)]
     mx_pages = [_qsa_main_page_bytes(spec) for spec in mx_specs]
     shared_dense = len(mx_pages) == len(main_pages) and len(set(mx_pages)) == 1
     if mx_specs:
@@ -390,7 +404,7 @@ def build_qwen4_kv_cache_layout(
         dtypes = owner.spec.dtypes if isinstance(owner.spec, MambaSpec) else (owner.spec.dtype,)
         assert all(region.offset % get_dtype_size(dtype) == 0 for dtype in dtypes)
     for _, spec in role_members[QSA_MAIN]:
-        if isinstance(spec, QSAMXFP8Spec):
+        if isinstance(spec, QSAMXSpec):
             continue
         assert isinstance(spec, FullAttentionSpec)
         assert sum(_qsa_main_page_bytes(spec)) <= layout.region("r0").page_size_bytes

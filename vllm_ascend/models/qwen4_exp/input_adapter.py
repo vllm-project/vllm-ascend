@@ -15,9 +15,10 @@ from typing import Any
 
 import torch
 
-from vllm_ascend.ops.gbsa import GBSAQuantMode, generic_block_sparse_attention_metadata
+from vllm_ascend.ops.gbsa import generic_block_sparse_attention_metadata
 
 from .gbsa import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE
+from .qsa_quantization import gbsa_metadata_mode, indexer_metadata_field, indexer_quant_mode
 
 
 def _tensor_storage_signature(tensor: torch.Tensor) -> tuple[object, ...]:
@@ -284,8 +285,10 @@ class Qwen4ExpPreparedInputAdapter:
         if int(layer.indexer.compress_ratio) != GBSA_COMPRESS_RATIO:
             raise ValueError("QSA prepared metadata requires compression ratio 4")
         compressed_cache = layer.indexer.compressed_key_cache
-        quantized = getattr(compressed_cache, "dtype", None) == torch.uint8
-        field = "qsa_quant_lightning_v2_metadata" if quantized else "qsa_lightning_v2_metadata"
+        mode = indexer_quant_mode(
+            getattr(compressed_cache, "dtype", None), getattr(compressed_cache, "head_size", head_dim + 4)
+        )
+        field = indexer_metadata_field(mode)
         signature = (
             field,
             int(layer.indexer.index_n_heads),
@@ -314,9 +317,9 @@ class Qwen4ExpPreparedInputAdapter:
             cmp_ratio=GBSA_COMPRESS_RATIO,
         )
         ops = torch.ops.cann_ops_transformer
-        metadata_op = ops.quant_lightning_indexer_metadata if quantized else ops.lightning_indexer_metadata
-        if quantized:
-            common["quant_mode"] = 1
+        metadata_op = ops.quant_lightning_indexer_metadata if mode else ops.lightning_indexer_metadata
+        if mode:
+            common["quant_mode"] = mode
         generated = metadata_op(
             layer.indexer.index_n_heads,
             1,
@@ -348,8 +351,7 @@ class Qwen4ExpPreparedInputAdapter:
         positions = raw.logical_positions[:rows]
         max_groups = int(layer.indexer.token_topk // layer.indexer.compress_ratio)
         num_kv_heads = int(layer.num_kv_heads)
-        mx = getattr(layer, "kv_cache_dtype", None) == "mxfp8"
-        field = "qsa_mxfp8_gbsa_metadata" if mx else "qsa_gbsa_metadata"
+        field, mode = gbsa_metadata_mode(getattr(layer, "kv_cache_dtype", None))
         graph_offsets = getattr(main, "qsa_graph_query_offsets", None)
         graph_cu_q: torch.Tensor | None = None
         if graph_offsets is not None:
@@ -427,7 +429,7 @@ class Qwen4ExpPreparedInputAdapter:
             layout_kv="PA_BBND",
             layout_sparse_pattern=4,
             mask_mode=1,
-            quant_mode=GBSAQuantMode.MXFP8 if mx else 0,
+            quant_mode=mode,
             softmax_precision=0,
             residual_block_mode=0,
             is_consistent_topk=False,

@@ -34,6 +34,12 @@ See [supported features](../../user_guide/support_matrix/supported_features.md) 
 
 The examples use ModelScope model IDs with `VLLM_USE_MODELSCOPE=True`. Both PD roles must load the same checkpoint.
 
+### QSA MXFP4 cache on Ascend 950
+
+For a ModelSlim checkpoint with the QSA recipe `QK_MXFP4_DYNAMIC_V_MXFP4_PER_CHANNEL`, add `--kv-cache-dtype mxfp4` to the serving command on each role. Each enabled target or MTP layer must include its calibrated `fa_v.scale`. A checkpoint that declares `QK_MXFP4_DYNAMIC` on the indexer also uses a packed MXFP4 index cache.
+
+Decode reads packed K/V with GBSA mode 4. Union prefill uses the original floating-point K/V for the current chunk and restores historical pages from the packed cache. For an OSCAR checkpoint, the model loads the exported per-layer rotations and restores attention outputs before applying the output gate.
+
 ## 4 Installation
 
 ### 4.1 Docker Image Installation

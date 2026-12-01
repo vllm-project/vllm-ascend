@@ -56,6 +56,9 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
     ) -> None:
         super().__init__(vllm_config, model, encoder_cache, device)
         self.qsa_prepared_input_adapter = Qwen4ExpPreparedInputAdapter(model)
+        # A one-token prompt extension still needs BF16 Union attention over
+        # the prompt and the original floating-point K/V for its current token.
+        self.requires_separate_prefill = vllm_config.cache_config.cache_dtype == "mxfp4"
         if self.uses_ngram_embedding and vllm_config.parallel_config.prefill_context_parallel_size > 1:
             # DualChunkSwap can put two segments of each request on one rank.
             capacity = 2 * self.max_num_reqs

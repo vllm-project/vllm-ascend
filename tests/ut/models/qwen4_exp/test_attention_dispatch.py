@@ -220,7 +220,8 @@ def load_builder():
         upstream_qsa=SimpleNamespace(Qwen4ExpQSAMetadataBuilder=Base),
         AttentionCGSupport=SimpleNamespace(UNIFORM_BATCH="uniform"),
         CommonAttentionMetadata=object,
-        QSAMXFP8Spec=SimpleNamespace,
+        QSAMXSpec=SimpleNamespace,
+        QSAMXFP4Spec=SimpleNamespace,
         torch=torch,
         build_qsa_request_plan=plan,
     )

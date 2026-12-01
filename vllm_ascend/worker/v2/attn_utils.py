@@ -102,7 +102,7 @@ from vllm_ascend.models.qwen4_exp.cache_config import (
     QSA_COMPRESSED,
     QSA_MAIN,
     QSA_RAW,
-    QSAMXFP8Spec,
+    QSAMXSpec,
     build_qwen4_kv_cache_layout,
     make_qsa_kernel_page_cache,
     make_slab_view,
@@ -1018,8 +1018,8 @@ def _allocate_kv_cache(
     layer_kv_cache_spec = _get_layer_kv_cache_specs(kv_cache_config)
     reuse_layout = get_layerwise_reuse_layout(kv_cache_config)
     if reuse_layout is not None:
-        if any(isinstance(spec, QSAMXFP8Spec) for spec in layer_kv_cache_spec.values()):
-            raise ValueError("Qwen4 QSA MXFP8 split K/V/scale pools do not support layerwise cache reuse.")
+        if any(isinstance(spec, QSAMXSpec) for spec in layer_kv_cache_spec.values()):
+            raise ValueError("Qwen4 QSA split K/V/scale pools do not support layerwise cache reuse.")
         return allocate_cache_backing(
             kv_cache_config,
             layer_kv_cache_spec,
@@ -1672,22 +1672,26 @@ def _reshape_kv_cache_v2(
                     raise ValueError(f"Qwen4 hybrid cache for {layer_name} must use one raw tensor.")
                 slot_offset = owner.slot * qwen4_cache_layout.slot_backing_size
                 if get_layerwise_reuse_layout(kv_cache_config) is not None and owner.role not in (PLE, HIDDEN):
-                    if isinstance(kv_cache_spec, QSAMXFP8Spec):
-                        raise ValueError("Qwen4 QSA MXFP8 split K/V/scale pools do not support layerwise cache reuse.")
+                    if isinstance(kv_cache_spec, QSAMXSpec):
+                        raise ValueError("Qwen4 QSA split K/V/scale pools do not support layerwise cache reuse.")
                     # Reuse allocation already returns this owner's byte window.
                     # Keep component offsets relative to that window.
                     region_name = qwen4_cache_layout.region_name_for_owner(layer_name)
                     slot_offset = -qwen4_cache_layout.region(region_name).offset
                 if owner.role == QSA_MAIN:
                     assert isinstance(kv_cache_spec, FullAttentionSpec)
-                    if isinstance(kv_cache_spec, QSAMXFP8Spec):
+                    if isinstance(kv_cache_spec, QSAMXSpec):
                         pages = kv_cache_config.num_blocks * kv_cache_spec.block_size // kernel_block_size
                         kv_caches[layer_name] = tuple(
                             make_slab_view(
                                 raw_slab,
                                 dtype=kv_cache_spec.dtype,
                                 num_blocks=pages,
-                                item_shape=(kernel_block_size, kv_cache_spec.num_kv_heads, width),
+                                item_shape=(
+                                    kernel_block_size,
+                                    kv_cache_spec.num_kv_heads,
+                                    width // kv_cache_spec.values_per_byte,
+                                ),
                                 storage_offset=slot_offset + qwen4_cache_layout.region(name).offset,
                             )
                             for name, width in (
