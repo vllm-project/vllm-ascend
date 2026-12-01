@@ -461,7 +461,7 @@ The response should list the configured model name. After startup, use [Section 
 
 #### HiSparse on 950DT
 
-For single-node serving with HiSparse, use a matching vLLM build with QSA HiSparse cache planning. This setup requires BF16 KV cache, eager execution, prefill context parallel size 1, and speculative decoding disabled.
+For single-node serving with HiSparse on Ascend 950DT (A5), use a matching vLLM build with QSA HiSparse cache planning. This setup requires BF16 KV cache, eager execution, prefill context parallel size 1, and speculative decoding disabled.
 
 ```bash
 export VLLM_USE_MODELSCOPE=True
