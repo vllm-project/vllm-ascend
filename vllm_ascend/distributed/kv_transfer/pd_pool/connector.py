@@ -17,7 +17,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer im
     shared_pool_uses_layerwise,
     validate_shared_pool,
 )
-from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import PoolPDMetadata, PoolPDWorkerMetadata
+from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import PoolPDMetadata
 from vllm_ascend.distributed.kv_transfer.pd_pool.scheduler import PoolPDScheduler
 from vllm_ascend.distributed.kv_transfer.pd_pool.worker import PoolPDWorker
 
@@ -57,7 +57,7 @@ class LayerwisePoolConnector(KVConnectorBase_V1, SupportsHMA):
                 transfer_mtp=transfers_mtp_cache(vllm_config),
                 mtp_tokens=getattr(vllm_config.speculative_config, "num_speculative_tokens", 0),
             )
-        else:
+        elif role == KVConnectorRole.WORKER:
             pool = KVPoolWorker(vllm_config, False, kv_cache_config)
             extra = vllm_config.kv_transfer_config.kv_connector_extra_config
             self.worker = PoolPDWorker(
@@ -65,6 +65,8 @@ class LayerwisePoolConnector(KVConnectorBase_V1, SupportsHMA):
             )
             if vllm_config.parallel_config.rank == 0:
                 self.lookup_server = LookupKeyServer(pool, vllm_config)
+        else:
+            raise ValueError(f"Unsupported KVConnectorRole: {role}")
 
     @property
     def supports_divergent_local_hybrid_hits(self) -> bool:
@@ -120,14 +122,7 @@ class LayerwisePoolConnector(KVConnectorBase_V1, SupportsHMA):
         # Pool saves pin committed Mamba checkpoints until every worker has
         # acknowledged publication. Forward the existing event protocol so
         # those references are released even after a request is cancelled.
-        pool_meta = self.worker.pool.build_connector_worker_meta()
-        result = self.worker.pending_handoff_result
-        self.worker.pending_handoff_result = None
-        if pool_meta is not None:
-            if result is None:
-                return PoolPDWorkerMetadata(pool_meta.completed_events)
-            result.completed_events = pool_meta.completed_events
-        return result
+        return self.worker.build_connector_worker_meta()
 
     def has_pending_push_work(self):
         return bool(self.scheduler and self.scheduler.pool.has_pending_push_work())
@@ -147,10 +142,8 @@ class LayerwisePoolConnector(KVConnectorBase_V1, SupportsHMA):
     def wait_for_layer_load(self, layer_name):
         # PD receives gate admission of the new request. Only ordinary P
         # prefix loads have per-layer work on the current forward.
-        if self.worker.transfer.layerwise:
-            self.worker.transfer.load_layer(layer_name)
-            if self._mamba_state is not None:
-                self._mamba_state.do_mamba_copy_for_layer(layer_name)
+        if self.worker.wait_for_layer_load(layer_name) and self._mamba_state is not None:
+            self._mamba_state.do_mamba_copy_for_layer(layer_name)
 
     def prepare_mamba_state_copy(self, model_state):
         if not self.requires_mamba_state_copy_after_layer_load:
@@ -164,8 +157,7 @@ class LayerwisePoolConnector(KVConnectorBase_V1, SupportsHMA):
         self._mamba_state = None
 
     def save_kv_layer(self, layer_name, kv_layer, attn_metadata, **kwargs):
-        if self.worker.transfer.layerwise:
-            self.worker.save_layer(layer_name)
+        self.worker.save_layer(layer_name)
 
     def wait_for_save(self):
         self.worker.finish()
@@ -183,15 +175,10 @@ class LayerwisePoolConnector(KVConnectorBase_V1, SupportsHMA):
         # applies its configured fail/recompute policy across all groups.
         return set()
 
-    def shutdown(self):
+    def shutdown(self) -> None:
         try:
             if self.scheduler is not None:
-                pool = self.scheduler.pool
-                try:
-                    if pool.client is not None:
-                        pool.client.close()
-                finally:
-                    pool.store_scheduler.close()
+                self.scheduler.shutdown()
         finally:
             try:
                 if self.lookup_server is not None:

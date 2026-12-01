@@ -19,6 +19,13 @@ from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import (
 
 
 class PoolPDScheduler:
+    def shutdown(self) -> None:
+        try:
+            if self.pool.client is not None:
+                self.pool.client.close()
+        finally:
+            self.pool.store_scheduler.close()
+
     def __init__(
         self,
         pool,
