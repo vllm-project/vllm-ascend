@@ -151,7 +151,7 @@ test_cases:
     # Follow GLM: explicit warmup, reset before P measurement; preserve warmed KV for D.
     # AISBench's default one-request internal warmup remains enabled for every task.
     # Thus prefix0 inputs do not imply strictly zero cache hits in formal P requests.
-    # Recalibrate total input/output throughput and PD GPQA on this shared service.
+    # Recalibrate total input/output throughput on this shared service.
     # Historical references below are provenance only, not active regression gates.
     # A3: https://github.com/zsponly/vllm-ascend/pull/4
     # A5: https://github.com/zsponly/vllm-ascend/pull/3
@@ -323,9 +323,7 @@ test_cases:
         top_k: 20
         presence_penalty: 1.5
         repetition_penalty: 1.0
-        # Pooled-PD reference: 178/198, 178/198, 181/198; median 89.90% (PR #3).
-        # Recalibrate accuracy with this shared PD service before enabling a regression gate.
-        # Calibration-only floor; this does not check accuracy regression.
-        # After CI: use the PD baseline, verify_mode: range, threshold: 5.
-        verify_mode: ge
-        baseline: 0
+        # Supplied GPQA reference; threshold is an absolute percentage-point tolerance.
+        verify_mode: range
+        baseline: 90.23
+        threshold: 5
