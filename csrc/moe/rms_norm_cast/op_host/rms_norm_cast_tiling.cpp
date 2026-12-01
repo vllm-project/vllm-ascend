@@ -80,11 +80,11 @@ ge::graphStatus Tiling4RmsNormCast(gert::TilingContext* context)
     OP_CHECK_NULL_WITH_CONTEXT(context, writeFp32);
     OP_CHECK_IF(*writeFp32 != 0 && *writeFp32 != 1,
                 OP_LOGE(context, "write_y_fp32 must be 0 or 1"), return ge::GRAPH_FAILED);
-    // Independent evaluation found the whole-row FP32 path unreliable on
-    // dav-2201 (F1/F5). Route every FP32 call to the verified two-pass tiled
-    // kernel; the tiled attribute is kept for API compatibility only.
     // FP32 whole-row fast path is valid when ReduceSumCustom has no tail block
-    // and the row fits in UB. Other FP32 shapes keep the verified two-pass path.
+    // and the row fits in UB. (An earlier evaluation routed every FP32 call
+    // to the two-pass tiled kernel; the whole-row path was later restored for
+    // the tail-block-free shapes above.) Other FP32 shapes keep the verified
+    // two-pass path.
     const bool useFast = dtype == ge::DT_FLOAT && num_col % 64 == 0 &&
         num_col <= 8192 &&
         static_cast<uint64_t>(num_col_aligned) * BYTES_PER_COLUMN_FP32 <=
@@ -111,6 +111,8 @@ ge::graphStatus Tiling4RmsNormCast(gert::TilingContext* context)
               std::min<uint64_t>(num_col_aligned, maxTile), 4096))
         : num_col_aligned;
     tiling.set_tile_length(tileLength);
+    // use_tiled mirrors the tiling-key decision for host-side introspection;
+    // the kernel dispatches on the tiling key and never reads this field.
     tiling.set_use_tiled(useTiled ? 1 : 0);
     tiling.set_write_fp32(static_cast<int32_t>(*writeFp32));
     tiling.SaveToBuffer(context->GetRawTilingData()->GetData(), context->GetRawTilingData()->GetCapacity());

@@ -92,10 +92,11 @@ env_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
     # RMSNorm path policy: auto (dtype-based), native (fused NPU op), or
     # custom (RMSNormCast op). COSMOS3_RMSNORM_PATH is accepted as an alias
-    # for the controlled A/B harness. See vllm_ascend/ops/rms_norm.py.
-    "VLLM_ASCEND_RMSNORM_PATH": lambda: os.getenv(
-        "VLLM_ASCEND_RMSNORM_PATH", os.getenv("COSMOS3_RMSNORM_PATH", "auto")
-    ),
+    # for the controlled A/B harness. The ``or`` chain treats an exported
+    # empty value as unset (see vllm_ascend/ops/rms_norm.py).
+    "VLLM_ASCEND_RMSNORM_PATH": lambda: os.getenv("VLLM_ASCEND_RMSNORM_PATH")
+    or os.getenv("COSMOS3_RMSNORM_PATH")
+    or "auto",
 }
 
 # end-env-vars-definition

@@ -17,6 +17,9 @@ std::tuple<at::Tensor, at::Tensor> npu_rms_norm_cast(
                 "rsqrt_mode must be 0 (legacy) or 1 (correctly rounded)");
     TORCH_CHECK(tiled == 0 || tiled == 1,
                 "tiled must be 0 (legacy) or 1 (explicit tiled)");
+    TORCH_CHECK(!(x.scalar_type() == at::kFloat && tiled == 1 && rsqrt_mode == 0),
+                "the tiled FP32 path always uses the correctly-rounded rsqrt; "
+                "pass rsqrt_mode=1 (or tiled=0) to keep the contract explicit");
     TORCH_CHECK(write_y_fp32 == 0 || write_y_fp32 == 1,
                 "write_y_fp32 must be 0 (one output) or 1 (two outputs)");
     TORCH_CHECK(x.scalar_type() == gamma.scalar_type(),

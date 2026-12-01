@@ -1,4 +1,4 @@
-pr: 0  # replace with the real PR number before submission
+pr: 23871
 entries:
   - category: feature
     text: npu_rms_norm_cast now accepts float32 x/gamma and returns float32 outputs.

@@ -18,17 +18,20 @@
 The public helper computes the fp32 variance with the same PyTorch operations
 as the native chain, then delegates rsqrt/scale/cast to the Ascend C kernel.
 Unsupported inputs (shape, dtype, empty activations, out-of-range or
-non-finite ``eps``) fall back to that native chain unchanged. Bit-exactness
-is guaranteed for finite input values; non-finite inputs (or inputs whose
-fp32 variance is not finite) are outside the bit-exact contract.
+non-finite ``eps``, non-A3 devices) fall back to that native chain unchanged.
+Bit-exactness is guaranteed for finite input values; non-finite inputs (or
+inputs whose fp32 variance is not finite) are outside the bit-exact contract.
 """
 
 from __future__ import annotations
 
 import math
-from functools import lru_cache
+from functools import cache
 
 import torch
+
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
 
 SUPPORTED_HIDDEN = 5120
 LUT_ENTRIES = 1 << 23
@@ -39,7 +42,7 @@ ODD_EXPONENT = 128
 EPS_MIN = 1.1754943508222875e-38
 
 
-@lru_cache(maxsize=None)
+@cache
 def _rsqrt_lut(device_index: int) -> tuple[torch.Tensor, torch.Tensor]:
     """Capture NPU rsqrt for the two mantissa parity classes.
 
@@ -63,14 +66,14 @@ def _native_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch
     return (weight.to(torch.float32) * (x_f32 * inv)).to(x.dtype)
 
 
-def bit_exact_rms_norm(
-    x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6
-) -> torch.Tensor:
+def bit_exact_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
     """Return RMSNorm(x, weight, eps) bit-identically on supported inputs.
 
     Supported: 2-D bfloat16 ``[rows, 5120]`` with rows > 0, bfloat16
-    ``weight``, and a finite ``eps`` at or above the smallest normal fp32
-    (2**-126). Every other input uses the native fp32 chain.
+    ``weight``, a finite ``eps`` at or above the smallest normal fp32
+    (2**-126), and an Ascend A3 device (the LUT capture and kernel are only
+    validated there). Every other input, including any non-A3 device, uses
+    the native fp32 chain.
     """
     supported = (
         x.dim() == 2
@@ -80,6 +83,7 @@ def bit_exact_rms_norm(
         and weight.dtype == torch.bfloat16
         and weight.shape == (SUPPORTED_HIDDEN,)
         and x.device.type == "npu"
+        and get_ascend_device_type() == AscendDeviceType.A3
         and isinstance(eps, float)
         and math.isfinite(eps)
         and eps >= EPS_MIN
@@ -92,6 +96,4 @@ def bit_exact_rms_norm(
     x_f32 = x_contig.to(torch.float32)
     variance = (x_f32 * x_f32).mean(-1, keepdim=True).contiguous()
     te, to = _rsqrt_lut(x_contig.device.index or 0)
-    return torch.ops._C_ascend.npu_bitexact_rmsnorm(
-        x_contig, weight_contig, variance, te, to, eps
-    )
+    return torch.ops._C_ascend.npu_bitexact_rmsnorm(x_contig, weight_contig, variance, te, to, eps)

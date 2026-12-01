@@ -4,9 +4,9 @@
 import pytest
 import torch
 import torch_npu
+
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
-
 from vllm_ascend.ops.rms_norm import rms_norm
 
 
@@ -67,6 +67,10 @@ def test_rms_norm_cast_npu_graph(dtype: torch.dtype):
     torch.testing.assert_close(actual_fp32, actual.float(), rtol=0, atol=0)
 
 
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3),
+    reason="RmsNormCast is configured for Ascend A2/A3",
+)
 @pytest.mark.parametrize("num_tokens", [1, 16, 128])
 def test_rms_norm_cast_cr_rsqrt(num_tokens: int):
     # Correctly-rounded rsqrt is a contract of the FP32 patch path only.

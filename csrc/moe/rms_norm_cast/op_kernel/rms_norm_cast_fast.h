@@ -1,23 +1,23 @@
 /**
- * Fast one-pass FP32 RMSNormCast epilogue (stage A PoC).
+ * Fast one-pass FP32 RMSNormCast epilogue.
  * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * Licensed under CANN Open Software License Agreement Version 2.0.
  */
-#ifndef VLLM_ASCEND_RMS_NORM_CAST_FAST_V2_H
-#define VLLM_ASCEND_RMS_NORM_CAST_FAST_V2_H
+#ifndef VLLM_ASCEND_RMS_NORM_CAST_FAST_H
+#define VLLM_ASCEND_RMS_NORM_CAST_FAST_H
 
 #include "rms_norm_cast_base.h"
 
 namespace RmsNormCast {
 
-// Restrictions for this PoC: hidden % 64 == 0 and hidden fits UB. Under these
+// Restrictions: hidden % 64 == 0 and hidden fits UB. Under these
 // conditions ReduceSumCustom has no tail block and the whole-row path is
 // numerically equivalent to the verified key-2 kernel, with one fewer GM read
 // pass and no redundant float->float Cast.
 template <typename T>
-class KernelRmsNormCastFastV2 {
+class KernelRmsNormCastFast {
 public:
-    __aicore__ inline explicit KernelRmsNormCastFastV2(TPipe* pipe) : pipe_(pipe) {}
+    __aicore__ inline explicit KernelRmsNormCastFast(TPipe* pipe) : pipe_(pipe) {}
 
     __aicore__ inline void Init(GM_ADDR x, GM_ADDR gamma, GM_ADDR y,
                                 GM_ADDR y_fp32, const RmsNormCastTilingData* tiling)
@@ -96,24 +96,23 @@ private:
         PipeBarrier<PIPE_V>();
 
         float rstd;
-        if (rsqrt_mode_ == 1) {
-            event_t v_to_s = static_cast<event_t>(pipe_->FetchEventID(HardEvent::V_S));
-            SetFlag<HardEvent::V_S>(v_to_s);
-            WaitFlag<HardEvent::V_S>(v_to_s);
-            rstd = CorrectRsqrt(work.GetValue(0));
-        } else {
+        const bool use_correct_rsqrt = rsqrt_mode_ == 1;
+        if (!use_correct_rsqrt) {
             Sqrt(work, work, 1);
             Duplicate(reduce, 1.0f, 1);
             PipeBarrier<PIPE_V>();
             Div(work, reduce, work, 1);
             PipeBarrier<PIPE_V>();
-            rstd = work.GetValue(0);
         }
+        // The V_S event (not just a pipe barrier) must precede the scalar
+        // read of the single-lane update on dav-2201. The CR branch reads the
+        // raw variance and rounds afterwards, so one V_S site serves both.
+        event_t v_to_s = static_cast<event_t>(pipe_->FetchEventID(HardEvent::V_S));
+        SetFlag<HardEvent::V_S>(v_to_s);
+        WaitFlag<HardEvent::V_S>(v_to_s);
+        rstd = use_correct_rsqrt ? CorrectRsqrt(work.GetValue(0))
+                                 : work.GetValue(0);
 
-        event_t vector_to_scalar = static_cast<event_t>(
-            pipe_->FetchEventID(HardEvent::V_S));
-        SetFlag<HardEvent::V_S>(vector_to_scalar);
-        WaitFlag<HardEvent::V_S>(vector_to_scalar);
         event_t scalar_to_vector = static_cast<event_t>(
             pipe_->FetchEventID(HardEvent::S_V));
         SetFlag<HardEvent::S_V>(scalar_to_vector);

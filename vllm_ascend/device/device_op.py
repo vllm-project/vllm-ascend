@@ -24,6 +24,8 @@ import torch
 import torch.nn.functional as F
 import torch_npu
 from vllm.triton_utils import HAS_TRITON
+
+from vllm_ascend.device import utils as device_utils
 from vllm_ascend.device.hardware_profile import (
     DeviceAdaptorFamily,
     HardwareCapability,
@@ -35,8 +37,6 @@ from vllm_ascend.ops.triton.fla.solve_tril import solve_tril_16x16_kernel
 from vllm_ascend.ops.triton.fused_gdn_gating import fused_gdn_gating_patch
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.quantization.utils import QUANT_DTYPES, get_dynamic_mx_quant_scale_alg
-
-from vllm_ascend.device import utils as device_utils
 
 if TYPE_CHECKING:
     from vllm_ascend.attention.indexer import QLIMetadataConfig
@@ -213,9 +213,8 @@ class BaseDeviceAdaptor:
         on the upstream fused operator unless the caller explicitly opts into
         the custom path with ``VLLM_ASCEND_RMSNORM_PATH=custom``.
         """
-        from vllm_ascend.utils import enable_custom_op
-
         from vllm_ascend.ops.rms_norm import rms_norm_cast_pair
+        from vllm_ascend.utils import enable_custom_op
 
         if get_current_hardware_profile().supports(HardwareCapability.RMS_NORM_CAST) and enable_custom_op():
             return rms_norm_cast_pair(x, weight, epsilon)

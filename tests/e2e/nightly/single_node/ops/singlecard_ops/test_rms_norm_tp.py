@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """TP smoke tests for the vllm-ascend FP32 RMSNorm helper."""
-from __future__ import annotations
 
-import os
+from __future__ import annotations
 
 import pytest
 import torch

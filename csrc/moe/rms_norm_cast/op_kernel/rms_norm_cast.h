@@ -179,25 +179,27 @@ private:
         // through CorrectRsqrt changes their RMSNorm output materially.
         const bool use_correct_rsqrt =
             IsSame<T, float>::value && rsqrt_mode_ == 1;
-        if (use_correct_rsqrt) {
-            event_t v_to_s = static_cast<event_t>(
-                GetTPipePtr()->FetchEventID(HardEvent::V_S));
-            SetFlag<HardEvent::V_S>(v_to_s);
-            WaitFlag<HardEvent::V_S>(v_to_s);
-            rstd = CorrectRsqrt(work.GetValue(0));
-        } else {
+        if (!use_correct_rsqrt) {
             Sqrt(work, work, 1);
             Duplicate(reduce, 1.0f, 1);
             PipeBarrier<PIPE_V>();
             Div(work, reduce, work, 1);
             PipeBarrier<PIPE_V>();
-            rstd = work.GetValue(0);
         }
 
+        // Both branches read the reduced lane from the vector pipe. The
+        // V_S event (not just a pipe barrier) must precede GetValue on
+        // dav-2201, where a scalar read of a single-lane update without the
+        // event can observe a stale value. The CR branch deliberately reads
+        // the raw variance here and rounds afterwards, so a single GetValue
+        // site serves both paths.
         event_t vector_to_scalar = static_cast<event_t>(
             GetTPipePtr()->FetchEventID(HardEvent::V_S));
         SetFlag<HardEvent::V_S>(vector_to_scalar);
         WaitFlag<HardEvent::V_S>(vector_to_scalar);
+        rstd = use_correct_rsqrt ? CorrectRsqrt(work.GetValue(0))
+                                 : work.GetValue(0);
+
         event_t scalar_to_vector = static_cast<event_t>(
             GetTPipePtr()->FetchEventID(HardEvent::S_V));
         SetFlag<HardEvent::S_V>(scalar_to_vector);
@@ -214,6 +216,13 @@ private:
             // the 32B-aligned GM write.
             DataCopy(x_local, x_fp32, num_col_);
             PipeBarrier<PIPE_V>();
+            // V pipe wrote the staging buffer; the V_MTE3 event (not just a
+            // pipe barrier) must gate the MTE3 stores, as in the low-precision
+            // path below and in the fast kernel.
+            event_t output_ready = static_cast<event_t>(
+                GetTPipePtr()->FetchEventID(HardEvent::V_MTE3));
+            SetFlag<HardEvent::V_MTE3>(output_ready);
+            WaitFlag<HardEvent::V_MTE3>(output_ready);
             DataCopyCustom<float>(y_gm_[offset], x_local, num_col_);
             DataCopyCustom<float>(y_fp32_gm_[offset], x_local, num_col_);
             event_t fp32_out_done = static_cast<event_t>(

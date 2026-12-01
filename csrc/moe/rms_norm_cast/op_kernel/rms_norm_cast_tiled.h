@@ -83,9 +83,9 @@ public:
                 x_que_.FreeTensor(xl);
             }
             const float variance = (global_sum + global_comp) * inv_num_col_;
-            const float rstd = rsqrt_mode_ == 1
-                ? CorrectRsqrt(variance + epsilon_)
-                : CorrectRsqrt(variance + epsilon_);  // tiled path uses CR rstd
+            // The tiled FP32 path always uses the correctly-rounded rsqrt;
+            // rsqrt_mode only distinguishes the whole-row FP32 path.
+            const float rstd = CorrectRsqrt(variance + epsilon_);
 
             // Pass 2: reload tile, normalize, scale and write outputs.
             for (uint32_t off = 0; off < num_col_; off += tile_len_) {
@@ -167,7 +167,13 @@ private:
             AscendC::SetVectorMask<float, AscendC::MaskMode::COUNTER>(n);
             AscendC::WholeReduceSum<float, false>(reduce, sq[off],
                 AscendC::MASK_PLACEHOLDER, 1, 1, 1, 8);
-            AscendC::PipeBarrier<PIPE_V>();
+            // Same discipline as the whole-row kernels: the V_S event (not
+            // just a pipe barrier) must precede the scalar read of the
+            // single-lane update on dav-2201.
+            event_t v_to_s = static_cast<event_t>(
+                pipe_->FetchEventID(HardEvent::V_S));
+            AscendC::SetFlag<HardEvent::V_S>(v_to_s);
+            AscendC::WaitFlag<HardEvent::V_S>(v_to_s);
             const float v = reduce.GetValue(0);
             const float y = v - comp;
             const float t = sum + y;

@@ -34,7 +34,7 @@ extern "C" __global__ __aicore__ void rms_norm_cast(
         op.Init(x, gamma, y, y_fp32, &tiling_data);
         op.Process();
     } else if (TILING_KEY_IS(5)) {
-        RmsNormCast::KernelRmsNormCastFastV2<float> op(&pipe);
+        RmsNormCast::KernelRmsNormCastFast<float> op(&pipe);
         op.Init(x, gamma, y, y_fp32, &tiling_data);
         op.Process();
     }

@@ -18,9 +18,9 @@ numerical path.
 
 from __future__ import annotations
 
-import os
-
 import torch
+
+import vllm_ascend.envs as envs_ascend
 
 PATH_AUTO = "auto"
 PATH_NATIVE = "native"
@@ -36,9 +36,12 @@ def rms_norm_path() -> str:
     """Return the effective RMSNorm path policy.
 
     The primary variable wins when both names are set; an empty value is
-    treated as unset so ``export VAR=`` cannot break inference.
+    treated as unset so ``export VAR=`` cannot break inference.  Reading the
+    registered ``VLLM_ASCEND_RMSNORM_PATH`` through ``vllm_ascend.envs`` keeps
+    a single source of truth; the envs-side ``or`` chain preserves the
+    empty-means-unset contract for both variable names.
     """
-    raw = os.environ.get(ENV_NAME) or os.environ.get(LEGACY_ENV_NAME) or PATH_AUTO
+    raw = getattr(envs_ascend, ENV_NAME, PATH_AUTO)
     mode = _ALIASES.get(raw.strip().lower(), raw.strip().lower())
     if mode not in VALID_PATHS:
         raise ValueError(f"Invalid {ENV_NAME}={raw!r}; expected one of {', '.join(VALID_PATHS)} (aliases: fp32, fp16)")
@@ -65,8 +68,12 @@ def _custom_op():
 
 
 def native_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
-    """Upstream fused RMSNorm, used for FP16/BF16 and as a fallback."""
-    import torch_npu
+    """Upstream fused RMSNorm, used for FP16/BF16 and as a fallback.
+
+    ``torch_npu`` is imported lazily so CPU-only unit tests can import this
+    module and patch ``sys.modules["torch_npu"]`` without an NPU runtime.
+    """
+    import torch_npu  # lazy: see docstring
 
     return torch_npu.npu_rms_norm(x, weight, eps)[0]
 
