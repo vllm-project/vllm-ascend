@@ -331,6 +331,8 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
 
         scheme = scheme_cls()
         if is_ct_packed:
+            # Format flags are instance-local and attached after construction;
+            # W4A8 reads them when allocating, loading and selecting activation.
             scheme.is_ct_packed = True
             scheme.ct_packed_output = True
         return scheme

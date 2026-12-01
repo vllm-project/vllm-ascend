@@ -138,8 +138,8 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         group_size = vllm_config.quant_config.quant_description.get("group_size", 0)
         if group_size > 0:
             raise ValueError(
-                "The current weights use Per‑Group quantization, which is no longer supported. Please "
-                "switch to Per‑Channel quantized weights."
+                "The current weights use Per鈥慓roup quantization, which is no longer supported. Please "
+                "switch to Per鈥慍hannel quantized weights."
             )
 
         # Only per-channel W4A8 is supported, this parameter will be removed soon.
@@ -149,10 +149,6 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
             1 if vllm_config.parallel_config.enable_expert_parallel else get_tensor_model_parallel_world_size()
         )
         self.use_expert_weight_list = vllm_config.parallel_config.enable_eplb is True
-        # The per-token SwiGLU fused operator rejects CT's correction assist.
-        # Use the native GMM1 -> activation/clamp -> dynamic A8 -> GMM2 path.
-        if self.quant_method == COMPRESSED_TENSORS_METHOD:
-            self.fused_activations = frozenset({"situ"})
         if self.quant_method == ASCEND_QUANTIZATION_METHOD and self.tp_size > _MODELSLIM_SCALE_BIAS_PARTITIONS:
             raise ValueError(f"The current weight does not support moe part tp>{_MODELSLIM_SCALE_BIAS_PARTITIONS}.")
 
@@ -164,6 +160,17 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
             self.moe_all_to_all_group_name = backend.get_hccl_comm_name(local_rank)
         except AttributeError:
             self.moe_all_to_all_group_name = ""
+
+    def supports_fused_activation(self, activation) -> bool:
+        # The config marks packed CT after construction. Limit its correction-
+        # assist workaround to that format, retaining legacy activation dispatch.
+        if (
+            self.quant_method == COMPRESSED_TENSORS_METHOD
+            and getattr(self, "is_ct_packed", False)
+            and getattr(activation, "value", activation) == "silu"
+        ):
+            return False
+        return super().supports_fused_activation(activation)
 
     def get_weight(
         self, num_experts: int, intermediate_size_per_partition: int, hidden_sizes: int, params_dtype: torch.dtype
@@ -314,6 +321,17 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         return weight.view(torch.int32).contiguous()
 
 
+    def _pack_int4_to_int8(self, weight: torch.Tensor) -> torch.Tensor:
+        shape = weight.shape
+        weight = weight.reshape(-1, _INT4_VALUES_PER_BYTE)
+        weight0 = weight[:, :1]
+        weight1 = weight[:, 1:]
+        weight1_4 = torch.bitwise_left_shift(weight1, 4)
+        weight2_4 = weight0 & 0b00001111
+        weight_add = torch.bitwise_or(weight1_4, weight2_4)
+        # The clone() call is used to break the view chain.
+        return weight_add.reshape(shape[:-1] + (shape[-1] // _INT4_VALUES_PER_BYTE,)).clone()
+
     def process_weights_after_loading(self, layer):
         if self.quant_method == COMPRESSED_TENSORS_METHOD:
             self.process_weights_after_loading_compressed_tensors(layer)
@@ -361,21 +379,48 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
             layer.w2_weight.data = self._pack_to_int32(layer.w2_weight.data)
 
     def process_weights_after_loading_compressed_tensors(self, layer):
-        # Keep the source resident in INT4 and bound FP32 temporaries to one
-        # expert. Native NZ conversion and final INT32 packing follow unchanged.
-        for projection in ("w13", "w2"):
-            parameter = getattr(layer, f"{projection}_weight")
-            scale = getattr(layer, f"{projection}_weight_scale")
-            packed, bias = process_expert_matrix(
-                parameter.data,
-                scale.data,
-                packed_output=getattr(self, "ct_packed_output", False),
-            )
-            parameter.data = packed
-            layer.register_parameter(f"{projection}_scale_bias", torch.nn.Parameter(bias, requires_grad=False))
-            del packed, bias, parameter, scale
+        if getattr(self, "is_ct_packed", False):
+            # Packed CT keeps compact storage and bounds FP32 temporaries to
+            # one expert. The legacy expanded format retains its original path.
+            for projection in ("w13", "w2"):
+                parameter = getattr(layer, f"{projection}_weight")
+                scale = getattr(layer, f"{projection}_weight_scale")
+                packed, bias = process_expert_matrix(
+                    parameter.data,
+                    scale.data,
+                    packed_output=getattr(self, "ct_packed_output", False),
+                )
+                parameter.data = packed
+                layer.register_parameter(f"{projection}_scale_bias", torch.nn.Parameter(bias, requires_grad=False))
+                del packed, bias, parameter, scale
+            layer.w13_weight_scale.data = self.w13_scale_to_runtime(layer.w13_weight_scale.data).npu()
+            layer.w2_weight_scale.data = self._process_scale(layer.w2_weight_scale.data).npu()
+            return
+
+        layer.w13_weight.data = transpose_expert_weight_last_two_dims(layer.w13_weight.data)
+        layer.w2_weight.data = transpose_expert_weight_last_two_dims(layer.w2_weight.data)
+
+        def update_bias_compressed_tensors(weight: torch.Tensor, scale: torch.Tensor):
+            group_num, k, n = weight.shape
+            scale = scale.transpose(1, 2).contiguous()
+            scale = scale.reshape(group_num, -1, n)
+            bias = 8 * (weight.to(torch.float32) * scale).sum(axis=1)
+            return bias
+
+        w13_bias = update_bias_compressed_tensors(layer.w13_weight.data, layer.w13_weight_scale.data)
+        w2_bias = update_bias_compressed_tensors(layer.w2_weight.data, layer.w2_weight_scale.data)
+        w13_scale_bias = torch.nn.Parameter(w13_bias, requires_grad=False)
+        layer.register_parameter("w13_scale_bias", w13_scale_bias)
+        w2_scale_bias = torch.nn.Parameter(w2_bias, requires_grad=False)
+        layer.register_parameter("w2_scale_bias", w2_scale_bias)
+
+        # Keep w2's scale unsqueezed for npu_grouped_matmul.
         layer.w13_weight_scale.data = self.w13_scale_to_runtime(layer.w13_weight_scale.data).npu()
         layer.w2_weight_scale.data = self._process_scale(layer.w2_weight_scale.data).npu()
+
+        # Packs 2 int4 into 1 int8 on-the-fly to mirror the modelslim path
+        layer.w13_weight.data = self._pack_int4_to_int8(layer.w13_weight.data)
+        layer.w2_weight.data = self._pack_int4_to_int8(layer.w2_weight.data)
 
     def _get_mlp_weights(self, layer):
         """Return (w1, w1_scale, w2, w2_scale) in the standard MLP layout."""

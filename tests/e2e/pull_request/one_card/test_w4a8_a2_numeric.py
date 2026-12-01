@@ -38,10 +38,10 @@ def test_a2_ct_gmm1_activation_gmm2(packed, group_type, hidden, intermediate):
         pytest.skip("Ascend A2 required")
     method = AscendW4A8DynamicFusedMoEMethod.__new__(AscendW4A8DynamicFusedMoEMethod)
     method.quant_method = COMPRESSED_TENSORS_METHOD
+    method.is_ct_packed = packed
     method.ct_packed_output = packed
     method.use_expert_weight_list = False
-    method.fused_activations = frozenset({"situ"})
-    assert not method.supports_fused_activation(MoEActivation.SILU)
+    assert method.supports_fused_activation(MoEActivation.SILU) == (not packed)
     layer, original = torch.nn.Module(), {}
     generator = torch.Generator(device="cpu").manual_seed(20261117)
     experts = 4
