@@ -32,6 +32,7 @@ with pd.ExcelWriter(dst, engine="openpyxl") as writer:
         result["total_tokens"] = df["total_tokens"]
         result["engine step总耗时(ms)"] = df["execute time(ms)"]
         result["模型执行耗时(ms)"] = df["execute_model_cost_time(ms)"]
+        result["主模型执行耗时(ms)"] = df["execute_main_model_cost_time"]
         result["前处理耗时(ms)"] = (df["execute_model_start_time"] - df["engine_step start"]) * 1000
         result["后处理耗时(ms)"] = (df["engine_step end"] - df["execute_model_end_time"]) * 1000
 
@@ -77,7 +78,7 @@ with pd.ExcelWriter(dst, engine="openpyxl") as writer:
         df_ta["Finish process request in prefill engine"] - df_ta["Get prefill engine request and start pickle"]
     ) * 1000
     result_ta["waiting队列耗时(ms)"] = (
-        df_ta["Prefill add waiting queue"] - df_ta["Start process request in prefill engine"]
+        df_ta["Prefill add waiting queue"] - df_ta["Finish process request in prefill engine"]
     ) * 1000
     result_ta["schedule耗时(ms)"] = (
         df_ta["success add to seq groups"] - df_ta["try to schedule in waiting queue"]

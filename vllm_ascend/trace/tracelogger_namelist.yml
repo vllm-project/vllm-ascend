@@ -1,6 +1,6 @@
 type: "marker"
 targets:
-  - module: "vllm.entrypoints.serve.render.serving:OpenAIServingRender"
+  - module: "vllm.renderers.online_renderer:OnlineRenderer"
     trace_scope: platform
     function_name: preprocess_chat
     entry_operation: |
@@ -35,48 +35,137 @@ targets:
   - module: "vllm.v1.core.sched.scheduler:Scheduler"
     trace_scope: platform
     function_name: add_request
-    entry_operation: |
+    entry_operation: &add_request_entry |
       import os
       from vllm_ascend.trace.utils import log_action
       if os.getenv("ROLE") == "prefill" and args:
           log_action("Prefill add waiting queue", args[0].request_id)
+
+  - module: "vllm.v1.core.sched.async_scheduler:AsyncScheduler"
+    trace_scope: platform
+    function_name: add_request
+    entry_operation: *add_request_entry
+
+  - module: "vllm_ascend.patch.platform.patch_balance_schedule:BalanceScheduler"
+    trace_scope: platform
+    function_name: add_request
+    entry_operation: *add_request_entry
+
+  - module: "vllm_ascend.core.batch_job_aware_scheduler:BatchJobAwareScheduler"
+    trace_scope: platform
+    function_name: add_request
+    entry_operation: *add_request_entry
+
+  - module: "vllm_ascend.core.batch_job_aware_scheduler:BatchJobAwareAsyncScheduler"
+    trace_scope: platform
+    function_name: add_request
+    entry_operation: *add_request_entry
+
+  - module: "vllm_ascend.core.dyntra_lb_scheduler:DyntraLBScheduler"
+    trace_scope: platform
+    function_name: add_request
+    entry_operation: *add_request_entry
+
+  - module: "vllm_ascend.core.dyntra_lb_scheduler:AsyncDyntraLBScheduler"
+    trace_scope: platform
+    function_name: add_request
+    entry_operation: *add_request_entry
+
+  - module: "vllm_ascend.core.scheduler_profiling_chunk:ProfilingChunkScheduler"
+    trace_scope: platform
+    function_name: add_request
+    entry_operation: *add_request_entry
+
+  - module: "vllm_ascend.core.scheduler_profiling_chunk:ProfilingChunkAsyncScheduler"
+    trace_scope: platform
+    function_name: add_request
+    entry_operation: *add_request_entry
 
   - module: "vllm_ascend.core.recompute_scheduler:RecomputeScheduler"
     trace_scope: platform
     function_name: add_request
-    entry_operation: |
-      import os
-      from vllm_ascend.trace.utils import log_action
-      if os.getenv("ROLE") == "prefill" and args:
-          log_action("Prefill add waiting queue", args[0].request_id)
+    entry_operation: *add_request_entry
+
+  - module: "vllm_ascend.core.recompute_scheduler:AsyncRecomputeScheduler"
+    trace_scope: platform
+    function_name: add_request
+    entry_operation: *add_request_entry
+
+  - module: "vllm_ascend.core.recompute_scheduler:DyntraLBRecomputeScheduler"
+    trace_scope: platform
+    function_name: add_request
+    entry_operation: *add_request_entry
+
+  - module: "vllm_ascend.core.recompute_scheduler:AsyncDyntraLBRecomputeScheduler"
+    trace_scope: platform
+    function_name: add_request
+    entry_operation: *add_request_entry
+
+  - module: "vllm_ascend.core.short_request_first_scheduler:ShortRequestFirstAsyncScheduler"
+    trace_scope: platform
+    function_name: add_request
+    entry_operation: *add_request_entry
 
   - module: "vllm.v1.core.sched.scheduler:Scheduler"
     trace_scope: platform
     function_name: _update_from_kv_xfer_finished
-    entry_operation: |
+    exit_operation: &free_kv_blocks_exit |
       import os
       from vllm_ascend.trace.utils import log_action
       kv_connector_output = args[0]
       for req_id in (getattr(kv_connector_output, "finished_sending", None) or ()):
-          if req_id in self.requests:
-              log_action("Prefill free kv blocks", req_id)
+          log_action("Prefill free kv blocks", req_id)
+
+  - module: "vllm.v1.core.sched.async_scheduler:AsyncScheduler"
+    trace_scope: platform
+    function_name: _update_from_kv_xfer_finished
+    exit_operation: *free_kv_blocks_exit
 
   - module: "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector:MooncakeConnectorWorker"
     trace_scope: worker
     function_name: start_load_kv
     entry_operation: |
+      import os
       from vllm_ascend.trace.utils import log_action
-      metadata = args[0] if args else kwargs.get("metadata")
-      for request_id in getattr(metadata, "requests", {}) or {}:
-          log_action("Start pull kv", request_id)
+      if os.getenv("ROLE") == "decode":
+          metadata = args[0] if args else kwargs.get("metadata")
+          for request_id in getattr(metadata, "requests", {}) or {}:
+              log_action("Start pull kv", request_id)
 
-  - module: "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector:MooncakeConnectorWorker"
+  - module: "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector:KVCacheTaskTracker"
     trace_scope: worker
-    function_name: get_finished
-    exit_operation: |
+    function_name: update_done_task_count
+    entry_operation: |
+      import os
       from vllm_ascend.trace.utils import log_action
-      done_recving = result[1] if result and len(result) > 1 else set()
-      for request_id in done_recving or ():
+      request_id = args[0] if args else kwargs.get("request_id")
+      if os.getenv("ROLE") == "decode" and request_id:
+          log_action("Finish pull kv", request_id)
+
+  - module: "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector:MooncakeConnectorWorker"
+    trace_scope: worker
+    function_name: start_load_kv
+    entry_operation: |
+      import os
+      from vllm_ascend.trace.utils import log_action
+      if os.getenv("ROLE") == "decode":
+          metadata = args[0] if args else kwargs.get("metadata")
+          requests = getattr(metadata, "requests", None) or ()
+          request_ids = requests.keys() if isinstance(requests, dict) else [
+              getattr(request, "req_id", None) for request in requests
+          ]
+          for request_id in request_ids:
+              if request_id:
+                  log_action("Start pull kv", request_id)
+
+  - module: "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector:KVCacheTaskTracker"
+    trace_scope: worker
+    function_name: update_done_task_count
+    entry_operation: |
+      import os
+      from vllm_ascend.trace.utils import log_action
+      request_id = args[0] if args else kwargs.get("request_id")
+      if os.getenv("ROLE") == "decode" and request_id and kwargs.get("report_completion", True):
           log_action("Finish pull kv", request_id)
 
   - module: "vllm.v1.serial_utils:MsgpackDecoder"
@@ -114,8 +203,11 @@ targets:
           delay_cache_blocks = args[6]
       if result and delay_cache_blocks is False and os.getenv("ROLE") == "prefill":
           log_action("Prefill get new_blocks", request.request_id)
-      elif result and delay_cache_blocks:
-          log_action("Add need pulling sequence", request.request_id)
+      if result and delay_cache_blocks:
+          if os.getenv("ROLE") == "prefill": 
+              log_action("prefill_Add need pulling sequence", request.request_id)
+          else:
+              log_action("Add need pulling sequence", request.request_id)
       if result is None and os.getenv("ROLE") == "prefill":
           log_action("fail to add result of kv insufficient", request.request_id)
 
@@ -171,7 +263,31 @@ targets:
           else:
               log_action("Start to send output", request_id)
 
-  - module: "vllm_ascend.core.scheduler_dynamic_batch:SchedulerDynamicBatch"
+  - module: "vllm_ascend.patch.platform.patch_balance_schedule:BalanceScheduler"
+    trace_scope: platform
+    function_name: schedule
+    entry_operation: *scheduler_schedule_entry
+    exit_operation: *scheduler_schedule_exit
+
+  - module: "vllm_ascend.core.batch_job_aware_scheduler:BatchJobAwareScheduler"
+    trace_scope: platform
+    function_name: schedule
+    entry_operation: *scheduler_schedule_entry
+    exit_operation: *scheduler_schedule_exit
+
+  - module: "vllm_ascend.core.batch_job_aware_scheduler:BatchJobAwareAsyncScheduler"
+    trace_scope: platform
+    function_name: schedule
+    entry_operation: *scheduler_schedule_entry
+    exit_operation: *scheduler_schedule_exit
+
+  - module: "vllm_ascend.core.dyntra_lb_scheduler:DyntraLBScheduler"
+    trace_scope: platform
+    function_name: schedule
+    entry_operation: *scheduler_schedule_entry
+    exit_operation: *scheduler_schedule_exit
+
+  - module: "vllm_ascend.core.dyntra_lb_scheduler:AsyncDyntraLBScheduler"
     trace_scope: platform
     function_name: schedule
     entry_operation: *scheduler_schedule_entry
@@ -183,7 +299,43 @@ targets:
     entry_operation: *scheduler_schedule_entry
     exit_operation: *scheduler_schedule_exit
 
+  - module: "vllm_ascend.core.scheduler_profiling_chunk:ProfilingChunkAsyncScheduler"
+    trace_scope: platform
+    function_name: schedule
+    entry_operation: *scheduler_schedule_entry
+    exit_operation: *scheduler_schedule_exit
+
   - module: "vllm_ascend.core.recompute_scheduler:RecomputeScheduler"
+    trace_scope: platform
+    function_name: schedule
+    entry_operation: *scheduler_schedule_entry
+    exit_operation: *scheduler_schedule_exit
+
+  - module: "vllm_ascend.core.recompute_scheduler:AsyncRecomputeScheduler"
+    trace_scope: platform
+    function_name: schedule
+    entry_operation: *scheduler_schedule_entry
+    exit_operation: *scheduler_schedule_exit
+
+  - module: "vllm_ascend.core.recompute_scheduler:DyntraLBRecomputeScheduler"
+    trace_scope: platform
+    function_name: schedule
+    entry_operation: *scheduler_schedule_entry
+    exit_operation: *scheduler_schedule_exit
+
+  - module: "vllm_ascend.core.recompute_scheduler:AsyncDyntraLBRecomputeScheduler"
+    trace_scope: platform
+    function_name: schedule
+    entry_operation: *scheduler_schedule_entry
+    exit_operation: *scheduler_schedule_exit
+
+  - module: "vllm_ascend.core.short_request_first_scheduler:ShortRequestFirstAsyncScheduler"
+    trace_scope: platform
+    function_name: schedule
+    entry_operation: *scheduler_schedule_entry
+    exit_operation: *scheduler_schedule_exit
+
+  - module: "vllm.v1.core.sched.async_scheduler:AsyncScheduler"
     trace_scope: platform
     function_name: schedule
     entry_operation: *scheduler_schedule_entry
@@ -257,7 +409,79 @@ targets:
               f"{start_free_block_num}|{end_free_block_num}|{cost_blocks_num}|{engine_core_str}"
           )
 
+  - module: "vllm_ascend.patch.platform.patch_balance_schedule:BalanceScheduler"
+    trace_scope: platform
+    function_name: update_from_output
+    entry_operation: *scheduler_update_entry
+    exit_operation: *scheduler_update_exit
+
+  - module: "vllm_ascend.core.batch_job_aware_scheduler:BatchJobAwareScheduler"
+    trace_scope: platform
+    function_name: update_from_output
+    entry_operation: *scheduler_update_entry
+    exit_operation: *scheduler_update_exit
+
+  - module: "vllm_ascend.core.batch_job_aware_scheduler:BatchJobAwareAsyncScheduler"
+    trace_scope: platform
+    function_name: update_from_output
+    entry_operation: *scheduler_update_entry
+    exit_operation: *scheduler_update_exit
+
+  - module: "vllm_ascend.core.dyntra_lb_scheduler:DyntraLBScheduler"
+    trace_scope: platform
+    function_name: update_from_output
+    entry_operation: *scheduler_update_entry
+    exit_operation: *scheduler_update_exit
+
+  - module: "vllm_ascend.core.dyntra_lb_scheduler:AsyncDyntraLBScheduler"
+    trace_scope: platform
+    function_name: update_from_output
+    entry_operation: *scheduler_update_entry
+    exit_operation: *scheduler_update_exit
+
+  - module: "vllm_ascend.core.scheduler_profiling_chunk:ProfilingChunkScheduler"
+    trace_scope: platform
+    function_name: update_from_output
+    entry_operation: *scheduler_update_entry
+    exit_operation: *scheduler_update_exit
+
+  - module: "vllm_ascend.core.scheduler_profiling_chunk:ProfilingChunkAsyncScheduler"
+    trace_scope: platform
+    function_name: update_from_output
+    entry_operation: *scheduler_update_entry
+    exit_operation: *scheduler_update_exit
+
   - module: "vllm_ascend.core.recompute_scheduler:RecomputeScheduler"
+    trace_scope: platform
+    function_name: update_from_output
+    entry_operation: *scheduler_update_entry
+    exit_operation: *scheduler_update_exit
+
+  - module: "vllm_ascend.core.recompute_scheduler:AsyncRecomputeScheduler"
+    trace_scope: platform
+    function_name: update_from_output
+    entry_operation: *scheduler_update_entry
+    exit_operation: *scheduler_update_exit
+
+  - module: "vllm_ascend.core.recompute_scheduler:DyntraLBRecomputeScheduler"
+    trace_scope: platform
+    function_name: update_from_output
+    entry_operation: *scheduler_update_entry
+    exit_operation: *scheduler_update_exit
+
+  - module: "vllm_ascend.core.recompute_scheduler:AsyncDyntraLBRecomputeScheduler"
+    trace_scope: platform
+    function_name: update_from_output
+    entry_operation: *scheduler_update_entry
+    exit_operation: *scheduler_update_exit
+
+  - module: "vllm_ascend.core.short_request_first_scheduler:ShortRequestFirstAsyncScheduler"
+    trace_scope: platform
+    function_name: update_from_output
+    entry_operation: *scheduler_update_entry
+    exit_operation: *scheduler_update_exit
+
+  - module: "vllm.v1.core.sched.async_scheduler:AsyncScheduler"
     trace_scope: platform
     function_name: update_from_output
     entry_operation: *scheduler_update_entry
@@ -266,17 +490,18 @@ targets:
   - module: "vllm_ascend.worker.v1.model_runner:NPUModelRunner"
     trace_scope: worker
     function_name: execute_model
-    entry_operation: |
+    entry_operation: &execute_model_entry |
       import os
       import time
       from vllm_ascend.trace.utils import log_action, request_id_from_obj
       scheduler_output = args[0] if args else kwargs.get("scheduler_output")
+      self._trace_scheduler_output = scheduler_output
       self._trace_main_model_start_time = time.time()
       for req in getattr(scheduler_output, "scheduled_new_reqs", []):
           request_id = getattr(req, "req_id", request_id_from_obj(req))
           if os.getenv("ROLE") == "prefill":
               log_action("Prefill start execute main model", request_id)
-    exit_operation: |
+    exit_operation: &execute_model_exit |
       import os
       import time
       from vllm_ascend.trace.utils import ip_str, log_action, log_raw, request_id_from_obj
@@ -285,7 +510,7 @@ targets:
           request_id = getattr(req, "req_id", request_id_from_obj(req))
           if os.getenv("ROLE") == "prefill":
               log_action("Prefill done execute main model", request_id)
-      if getattr(scheduler_output, "total_num_scheduled_tokens", 0) != 0 and os.getenv("ROLE") != "prefill":
+      if getattr(scheduler_output, "total_num_scheduled_tokens", 0) != 0:
           main_model_start_time = getattr(self, "_trace_main_model_start_time", None)
           if main_model_start_time is not None:
               main_model_end_time = time.time()
@@ -295,6 +520,12 @@ targets:
                   f"profile_mainmodel: {os.getenv('ROLE')}_{ip_str}|{main_model_start_time}|"
                   f"{main_model_end_time}|{execute_model_cost_time}|{engine_core_str}"
               )
+
+  - module: "vllm_ascend.worker.v2.model_runner:NPUModelRunner"
+    trace_scope: worker
+    function_name: execute_model
+    entry_operation: *execute_model_entry
+    exit_operation: *execute_model_exit
 
   - module: "vllm_ascend.worker.v1.model_runner:NPUModelRunner"
     trace_scope: worker
@@ -320,7 +551,7 @@ targets:
               request_id = getattr(req, "req_id", request_id_from_obj(req))
               if os.getenv("ROLE") == "prefill":
                   log_action("Prefill done execute mtp model", request_id)
-          if getattr(scheduler_output, "total_num_scheduled_tokens", 0) != 0 and os.getenv("ROLE") != "prefill":
+          if getattr(scheduler_output, "total_num_scheduled_tokens", 0) != 0:
               mtp_model_start_time = getattr(self, "_trace_mtp_model_start_time", None)
               if mtp_model_start_time is not None:
                   mtp_model_end_time = time.time()
@@ -330,6 +561,43 @@ targets:
                       f"profile_mtpmodel: {os.getenv('ROLE')}_{ip_str}|{mtp_model_start_time}|"
                       f"{mtp_model_end_time}|{execute_model_cost_time}|{engine_core_str}"
                   )
+      self._trace_scheduler_output = None
+
+  - module: "vllm_ascend.worker.v2.model_runner:NPUModelRunner"
+    trace_scope: worker
+    function_name: sample_tokens
+    entry_operation: |
+      import os
+      import time
+      from vllm_ascend.trace.utils import log_action, request_id_from_obj
+      scheduler_output = getattr(self, "_trace_scheduler_output", None)
+      if getattr(self, "speculator", None) is not None and scheduler_output is not None:
+          self._trace_mtp_model_start_time = time.time()
+          for req in getattr(scheduler_output, "scheduled_new_reqs", []):
+              request_id = getattr(req, "req_id", request_id_from_obj(req))
+              if os.getenv("ROLE") == "prefill":
+                  log_action("Prefill start execute mtp model", request_id)
+    exit_operation: |
+      import os
+      import time
+      from vllm_ascend.trace.utils import ip_str, log_action, log_raw, request_id_from_obj
+      scheduler_output = getattr(self, "_trace_scheduler_output", None)
+      if getattr(self, "speculator", None) is not None and scheduler_output is not None:
+          for req in getattr(scheduler_output, "scheduled_new_reqs", []):
+              request_id = getattr(req, "req_id", request_id_from_obj(req))
+              if os.getenv("ROLE") == "prefill":
+                  log_action("Prefill done execute mtp model", request_id)
+          if getattr(scheduler_output, "total_num_scheduled_tokens", 0) != 0:
+              mtp_model_start_time = getattr(self, "_trace_mtp_model_start_time", None)
+              if mtp_model_start_time is not None:
+                  mtp_model_end_time = time.time()
+                  execute_model_cost_time = (mtp_model_end_time - mtp_model_start_time) * 1000
+                  engine_core_str = getattr(scheduler_output, "engine_core_str", "")
+                  log_raw(
+                      f"profile_mtpmodel: {os.getenv('ROLE')}_{ip_str}|{mtp_model_start_time}|"
+                      f"{mtp_model_end_time}|{execute_model_cost_time}|{engine_core_str}"
+                  )
+      self._trace_scheduler_output = None
 
   - module: "vllm.v1.engine.core:EngineCoreProc"
     trace_scope: platform
