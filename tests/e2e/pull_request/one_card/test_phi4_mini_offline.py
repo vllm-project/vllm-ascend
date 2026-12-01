@@ -194,6 +194,15 @@ def llm_and_tok():
     finally:
         del llm
         gc.collect()
+        # `del` + gc.collect() drop the engine, but the caching allocator
+        # keeps the reserved HBM blocks in its pool; release them so later
+        # modules in the same pytest session see the card as free. Guarded
+        # like cleanup_dist_env_and_memory in tests/e2e/conftest.py so the
+        # cache is only emptied when NPU is already initialized in-process.
+        import torch
+
+        if hasattr(torch, "npu") and torch.npu.is_initialized():
+            torch.npu.empty_cache()
 
 
 @pytest.fixture(scope="module")
