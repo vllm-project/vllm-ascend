@@ -1324,13 +1324,16 @@ class KVPoolWorker:
         token_len = req_meta.token_len_chunk
         block_ids = req_meta.block_ids_by_group[0]
         save_start_token = send_thread.get_saved_offset(req_id)
+        # Under DCP every PCP rank holds a distinct context shard instead of
+        # a full replica, so shard rotation must not suppress writes.
+        shard_rank, shard_size = send_thread.block_write_sharding(0)
         keys, addrs, sizes, _ = self._build_tp_mismatch_keys_and_addrs(
             req_meta.block_hashes,
             block_ids,
             token_len,
             mask_num=0,
-            shard_rank=self.pcp_rank,
-            shard_size=self.pcp_size,
+            shard_rank=shard_rank,
+            shard_size=shard_size,
             save_start_token=save_start_token,
         )
         if not keys:
@@ -1415,14 +1418,16 @@ class KVPoolWorker:
                 self.token_database.hash_block_size,
             )
             # Match the block selection and ordering used to build PUT keys.
-            # PCP ranks own disjoint blocks, including when retrying a suffix.
+            # Without DCP, PCP ranks own disjoint blocks; with DCP each rank
+            # stores its own context shard for every block, matching PUT.
+            shard_rank, shard_size = send_thread.block_write_sharding(0)
             store_chunks = self.token_database.process_token_key_strings_with_block_ids(
                 token_len,
                 req_meta.block_hashes,
                 block_ids,
                 mask_num=0,
-                shard_rank=self.pcp_rank,
-                shard_size=self.pcp_size,
+                shard_rank=shard_rank,
+                shard_size=shard_size,
             )
             for relative_idx, (start, end, _base_key, _hash, _block_id) in enumerate(
                 chunk for chunk in store_chunks if chunk[1] > save_start_token
