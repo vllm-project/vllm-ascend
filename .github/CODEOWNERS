@@ -129,17 +129,17 @@
 /vllm_ascend/ops/triton/dcp/ @weiguihua2 @zhenwenqi2024 @pisceskkk @zhaochuang001 @li1how @wzx0726
 /vllm_ascend/ops/triton/pcp_kv_cache.py @weiguihua2 @zhenwenqi2024 @pisceskkk @zhaochuang001 @li1how @wzx0726
 /vllm_ascend/ops/triton/msa @CXY-Katrina
-/vllm_ascend/ops/triton/kda/recoverssm.py @drslark @chenxi-hh @ShyRa1n @Biuapha
+/vllm_ascend/ops/triton/kda/recoverssm.py @drslark @chenxi-hh @Biuapha
 /vllm_ascend/ops/kda_recoverssm_records.py @ShyRa1n @Biuapha @drslark @chenxi-hh
 /vllm_ascend/ops/triton/docs/kda_recoverssm.md @drslark @chenxi-hh @ShyRa1n @Biuapha
-/vllm_ascend/ops/triton/docs/compact_conv_state.md @ShyRa1n @ZT-AIA @yiz-liu @Biuapha @drslark @chenxi-hh
-/vllm_ascend/ops/triton/docs/gdn_recoverssm_commit.md @ShyRa1n @ZT-AIA @yiz-liu @Biuapha @drslark @chenxi-hh
-/vllm_ascend/ops/triton/docs/gdn_recoverssm_verify.md @ShyRa1n @ZT-AIA @yiz-liu @Biuapha @drslark @chenxi-hh
-/vllm_ascend/ops/triton/docs/prepare_commit_plan.md @ShyRa1n @ZT-AIA @yiz-liu @Biuapha @drslark @chenxi-hh
-/vllm_ascend/ops/triton/gdn/gdn_recoverssm_commit.py @ShyRa1n @ZT-AIA @yiz-liu @Biuapha @drslark @chenxi-hh
-/vllm_ascend/ops/triton/gdn/gdn_recoverssm_verify.py @ShyRa1n @ZT-AIA @yiz-liu @Biuapha @drslark @chenxi-hh
-/vllm_ascend/ops/triton/mamba/compact_conv_state.py @ShyRa1n @ZT-AIA @yiz-liu @Biuapha @drslark @chenxi-hh
-/vllm_ascend/ops/triton/mamba/prepare_commit_plan.py @ShyRa1n @ZT-AIA @yiz-liu @Biuapha @drslark @chenxi-hh
+/vllm_ascend/ops/triton/docs/compact_conv_state.md @Biuapha @drslark @chenxi-hh
+/vllm_ascend/ops/triton/docs/gdn_recoverssm_commit.md @Biuapha @drslark @chenxi-hh
+/vllm_ascend/ops/triton/docs/gdn_recoverssm_verify.md @Biuapha @drslark @chenxi-hh
+/vllm_ascend/ops/triton/docs/prepare_commit_plan.md @Biuapha @drslark @chenxi-hh
+/vllm_ascend/ops/triton/gdn/gdn_recoverssm_commit.py @Biuapha @drslark @chenxi-hh
+/vllm_ascend/ops/triton/gdn/gdn_recoverssm_verify.py @Biuapha @drslark @chenxi-hh
+/vllm_ascend/ops/triton/mamba/compact_conv_state.py @Biuapha @drslark @chenxi-hh
+/vllm_ascend/ops/triton/mamba/prepare_commit_plan.py @Biuapha @drslark @chenxi-hh
 /vllm_ascend/ops/fused_moe @weijinqian0 @Tflowers-0129 @ZT-AIA @zhenwenqi2024 @linfeng-yuan @freyfwt
 /vllm_ascend/ops/fused_moe/eplb.py @freyfwt
 /vllm_ascend/ops/fused_moe/force_eplb.py @freyfwt
