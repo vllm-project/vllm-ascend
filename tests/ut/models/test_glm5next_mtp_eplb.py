@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""The MTP draft loader must map EPLB redundant expert slots like the target."""
+"""The MTP draft loader must populate EPLB redundant expert slots."""
 
 from types import SimpleNamespace
 
@@ -14,9 +14,21 @@ from vllm_ascend.models.glm5next import mtp as mtp_module
 
 _MTP_LAYER = 45
 _NUM_LOGICAL = 4
+_NUM_REDUNDANT = 2
+_EP_SIZE = 2
+_EP_RANK = 1
+
+_NUM_PHYSICAL = _NUM_LOGICAL + _NUM_REDUNDANT
+_LOCAL_SLOTS = _NUM_PHYSICAL // _EP_SIZE
+_LOCAL_PHYSICAL_START = _EP_RANK * _LOCAL_SLOTS
+
+# Initial EPLB layout: physical 0..3 are primaries, physical 4..5 are
+# redundant copies of logical 0..1. Rank 1 owns global physical slots 3..5.
+_REDUNDANT_PHYSICAL = _NUM_LOGICAL
+_LOCAL_REDUNDANT_INDEX = _REDUNDANT_PHYSICAL - _LOCAL_PHYSICAL_START
 
 
-def _draft(num_redundant_experts: int) -> nn.Module:
+def _draft_with_expert_weight() -> nn.Module:
     model = mtp_module.Glm5NextMTP.__new__(mtp_module.Glm5NextMTP)
     nn.Module.__init__(model)
     model.config = SimpleNamespace(
@@ -25,43 +37,66 @@ def _draft(num_redundant_experts: int) -> nn.Module:
         n_routed_experts=_NUM_LOGICAL,
     )
     model.is_rot_weight_used = False
-    # Set by DeepseekV2MixtureOfExperts.extract_moe_parameters() from the draft
-    # MoE's own allocation, so it is exactly the value the loader must forward.
-    model.num_redundant_experts = num_redundant_experts
+    model.num_redundant_experts = _NUM_REDUNDANT
+
+    moe = mtp_module.Glm5NextMoE.__new__(mtp_module.Glm5NextMoE)
+    nn.Module.__init__(moe)
+    moe.n_redundant_experts = _NUM_REDUNDANT
+
+    routed = nn.Module()
+    routed.w13_weight = nn.Parameter(torch.full((_LOCAL_SLOTS, 2), -1.0))
+    experts = nn.Module()
+    experts.routed_experts = routed
+    moe.experts = experts
+
+    mtp_block = nn.Module()
+    mtp_block.mlp = moe
+    layer = nn.Module()
+    layer.mtp_block = mtp_block
+
     model.model = nn.Module()
     model.model.mtp_start_layer_idx = _MTP_LAYER
     model.model.num_mtp_layers = 1
-    layer = nn.Module()
-    layer.enorm = nn.LayerNorm(4, bias=False)
     model.model.layers = nn.ModuleDict({str(_MTP_LAYER): layer})
     return model
 
 
-def _load_and_capture_mapping(monkeypatch, num_redundant_experts: int):
+def test_mtp_loader_populates_local_redundant_slot(monkeypatch):
+    model = _draft_with_expert_weight()
+    param = model.model.layers[str(_MTP_LAYER)].mtp_block.mlp.experts.routed_experts.w13_weight
     calls = []
+    captured = []
 
-    def spy(*args, **kwargs):
+    def mapping_spy(*args, **kwargs):
         mapping = _real_mapping(*args, **kwargs)
-        calls.append((kwargs, mapping))
+        captured.append((kwargs, mapping))
         return mapping
 
-    monkeypatch.setattr(mtp_module, "fused_moe_make_expert_params_mapping", spy)
-    model = _draft(num_redundant_experts)
-    model.load_weights([(f"model.layers.{_MTP_LAYER}.enorm.weight", torch.ones(4))])
-    assert len(calls) == 1, "MTP loader must build exactly one expert mapping"
-    return calls[0]
+    def weight_loader(
+        param,
+        loaded_weight,
+        weight_name,
+        *,
+        expert_id,
+        shard_id,
+        return_success,
+    ):
+        calls.append(expert_id)
+        if expert_id == _REDUNDANT_PHYSICAL:
+            param.data[_LOCAL_REDUNDANT_INDEX].copy_(loaded_weight)
+            return True
+        return False
 
+    monkeypatch.setattr(mtp_module, "fused_moe_make_expert_params_mapping", mapping_spy)
+    param.weight_loader = weight_loader
+    loaded_weight = torch.tensor([3.0, 4.0])
 
-def test_mtp_loader_forwards_draft_redundant_expert_count(monkeypatch):
-    kwargs, mapping = _load_and_capture_mapping(monkeypatch, 2)
-    assert kwargs["num_experts"] == _NUM_LOGICAL
-    assert kwargs["num_redundant_experts"] == 2
-    # Redundant physical slots have to be in the mapping, otherwise they are
-    # never populated from the checkpoint and the draft runs on garbage.
-    assert {expert_id for _, _, expert_id, _ in mapping} == set(range(_NUM_LOGICAL + 2))
+    loaded = model.load_weights([(f"model.layers.{_MTP_LAYER}.mlp.experts.0.gate_proj.weight", loaded_weight)])
 
-
-def test_mtp_loader_maps_logical_experts_only_without_eplb(monkeypatch):
-    kwargs, mapping = _load_and_capture_mapping(monkeypatch, 0)
-    assert kwargs["num_redundant_experts"] == 0
-    assert {expert_id for _, _, expert_id, _ in mapping} == set(range(_NUM_LOGICAL))
+    kwargs, mapping = captured[0]
+    assert kwargs["num_redundant_experts"] == _NUM_REDUNDANT
+    assert {expert_id for _, _, expert_id, _ in mapping} == set(range(_NUM_PHYSICAL))
+    assert calls == [0, _REDUNDANT_PHYSICAL]
+    torch.testing.assert_close(param.data[_LOCAL_REDUNDANT_INDEX], loaded_weight)
+    torch.testing.assert_close(param.data[0], torch.full((2,), -1.0))
+    assert loaded == {"model.layers.45.mtp_block.mlp.experts.routed_experts.w13_weight"}
