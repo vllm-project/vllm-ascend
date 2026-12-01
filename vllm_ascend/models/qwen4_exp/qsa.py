@@ -50,6 +50,7 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa import (
     qsa_compress_groups_with_ratio,
     qsa_store_cache_rows,
 )
+from vllm_ascend.utils import is_qsa_hisparse
 
 from .attention_dispatch import build_qsa_request_plan, dispatch_qsa_attention
 from .gbsa import GBSA_PAGE_SIZE, qsa_gbsa_attention
@@ -885,7 +886,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
     """Qwen4Exp QSA owner bound to the Ascend implementation."""
 
     def __init__(self, *, vllm_config: VllmConfig, **kwargs) -> None:
-        if getattr(vllm_config.attention_config, "hisparse_config", None) is not None:
+        if is_qsa_hisparse(vllm_config):
             if not hasattr(upstream_qsa.Qwen4ExpQSAAttention, "get_kv_cache_config"):
                 raise NotImplementedError("QSA HiSparse requires vLLM Core with QSA HiSparse cache planning")
             if not is_950() or not vllm_config.model_config.enforce_eager:
@@ -1020,10 +1021,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             # Restore main KV and indexer groups before either cache is updated.
             wait_for_kv_layer_from_connector(self.layer_name)
         num_tokens = main_metadata.num_actual_tokens
-        side_prefix = self.indexer.raw_key_cache.prefix
-        side_metadata = metadata.get(side_prefix)
-        if side_metadata is None:
-            raise RuntimeError(f"Missing QSA indexer metadata for {side_prefix!r}")
+        side_metadata = metadata[self.indexer.raw_key_cache.prefix]
         if side_metadata.num_actual_tokens != num_tokens:
             raise RuntimeError("QSA main and side metadata token counts disagree")
 

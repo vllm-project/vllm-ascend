@@ -61,6 +61,7 @@ from vllm_ascend.utils import (
     check_kv_extra_config,
     enable_sfa_dcp_replicated_indexer,
     is_moe_model,
+    is_qsa_hisparse,
     model_supports_dcp,
     model_uses_kpool_indexer,
     model_uses_sfa_sparse,
@@ -254,10 +255,7 @@ class NPUPlatform(Platform):
 
     @classmethod
     def get_kv_cache_config_builder_cls(cls, vllm_config: VllmConfig) -> str:
-        if (
-            getattr(vllm_config.attention_config, "hisparse_config", None) is not None
-            and getattr(getattr(vllm_config.model_config, "hf_config", None), "model_type", None) == "qwen4_exp"
-        ):
+        if is_qsa_hisparse(vllm_config):
             # Core's planner allocates the HiSparse host and resident pools.
             return super().get_kv_cache_config_builder_cls(vllm_config)
         return "vllm_ascend.core.kv_cache_config_builder.AscendKVCacheConfigBuilder"

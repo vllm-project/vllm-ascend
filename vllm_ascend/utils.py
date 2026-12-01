@@ -273,6 +273,15 @@ def model_uses_sfa_sparse(model_config: Any | None) -> bool:
     )
 
 
+def is_qsa_hisparse(vllm_config: VllmConfig) -> bool:
+    attention_config = getattr(vllm_config, "attention_config", None)
+    hf_config = getattr(getattr(vllm_config, "model_config", None), "hf_config", None)
+    return (
+        getattr(attention_config, "hisparse_config", None) is not None
+        and getattr(hf_config, "model_type", None) == "qwen4_exp"
+    )
+
+
 def should_reuse_topk(config: Any, layer_id: int) -> bool:
     """Return whether a layer reuses Top-K indices computed earlier."""
     index_topk_pattern = getattr(config, "index_topk_pattern", None)

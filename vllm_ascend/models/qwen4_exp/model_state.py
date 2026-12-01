@@ -29,6 +29,7 @@ from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm_ascend.models.qwen4_exp.input_adapter import (
     Qwen4ExpPreparedInputAdapter,
 )
+from vllm_ascend.utils import is_qsa_hisparse
 from vllm_ascend.worker.v2.model_states.mamba_hybrid import (
     AscendMambaHybridModelState,
 )
@@ -83,7 +84,7 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         return model_inputs
 
     def bind_hisparse_kv_caches(self, layer_names: Iterable[str]) -> None:
-        if getattr(self.vllm_config.attention_config, "hisparse_config", None) is not None:
+        if is_qsa_hisparse(self.vllm_config):
             from .hisparse import bind_qsa_hisparse_kv_caches
 
             bind_qsa_hisparse_kv_caches(self.vllm_config.compilation_config.static_forward_context, layer_names)
