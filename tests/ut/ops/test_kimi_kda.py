@@ -124,7 +124,6 @@ def kda_attention():
     def fake_upstream_init(attention, _config, _vllm_config, _prefix):
         nn.Module.__init__(attention)
         attention.recoverssm_records = None
-        attention.recoverssm_records = None
         attention.o_norm = SimpleNamespace(eps=1e-5)
         attention.conv_size = 4
         attention.local_projection_size = 2
