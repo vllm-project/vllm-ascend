@@ -130,6 +130,8 @@ and vLLM-Ascend on each node.
 
 ## 5 Online Service Deployment {: #5-online-service-deployment }
 
+<a id="speculative-decoding"></a>
+
 ### 5.1 Multi-Node Deployment
 
 The validated mixed deployment runs one DP rank per node, uses tensor

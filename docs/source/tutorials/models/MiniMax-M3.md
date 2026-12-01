@@ -150,6 +150,8 @@ If you prefer not to use the Docker image, build both packages from source. Mini
 
 ## 5 Online Service Deployment {: #5-online-service-deployment }
 
+<a id="speculative-decoding"></a>
+
 Start the online serving service with the deployment commands in the following sections. Select the tab for your hardware platform and weight format.
 
 For descriptions of the standard `vllm serve` arguments used in the deployment examples, refer to the [vLLM Serving Arguments documentation](https://docs.vllm.ai/en/latest/cli/serve/#arguments). For Ascend-specific options passed through `--additional-config`, refer to [Additional Configuration](../../user_guide/configuration/additional_config.md). For Ascend-specific environment variables, refer to [Environment Variables](../../user_guide/configuration/env_vars.md).

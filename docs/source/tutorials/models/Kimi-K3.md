@@ -167,6 +167,8 @@ Kimi K3 configuration, multimodal processing, reasoning parsing, and tool parsin
 
 ## 5 Online Service Deployment {: #5-online-service-deployment }
 
+<a id="speculative-decoding"></a>
+
 The A2 capabilities have not changed in this release and remain consistent with **vLLM Ascend 0.23.0**; no iterative updates have been made.
 
 ### 5.1 Mixed Prefill/Decode Deployment

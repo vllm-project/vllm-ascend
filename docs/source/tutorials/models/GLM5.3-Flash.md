@@ -30,6 +30,8 @@ Refer to [Supported Features List](../../user_guide/support_matrix/supported_mod
 
 Refer to [Feature Guide](../../user_guide/feature_guide/index.md) to get the feature's configuration.
 
+<a id="speculative-decoding"></a>
+
 The deployment commands on this page use MTP for speculative decoding. On
 A3, GLM-5.3-Flash also supports DFlash2 speculative decoding with
 Model Runner V2: configure `"method": "dflash"` and use a matching
