@@ -1141,7 +1141,7 @@ Equal TP sizes do not make these connectors interchangeable. For unequal TP, ver
 
 Use the complete proxy command for the selected deployment:
 
-- A3 single-host 1P1D in [Section 5.4.3](#543-proxy): P and D use the same service IP and different HTTP ports.
+- A3 single-host 1P1D in [Section 5.4.3](#543-proxy): P and D use the same service IP and different HTTP ports. Use the same proxy for the [A3 pooled deployment](#59-pooled-prefill-decode-disaggregation-a3).
 - 950DT two-host 1P1D in [Section 5.5.3](#553-proxy): P and D use their respective high-speed service IPs; the D backend is HTTP port `30050`. Use the same proxy for [pooled 950DT deployment](#58-pooled-prefill-decode-disaggregation-950dt-products).
 - A2 two-host 1P1D in [Section 5.6.3](#563-proxy): P and D use their respective service IPs and the HTTP ports passed to the launcher scripts.
 
@@ -1422,6 +1422,134 @@ Create `run_p_pool.sh` on Prefill and `run_d_pool.sh` on Decode. Set the NIC, se
 1. Start the P and D launchers after MetaService is ready. Check the MemCache logs or the MetaService metrics endpoint at `http://<META_SERVICE_IP>:8001/metrics` for LocalService registration and the configured DRAM capacity.
 2. When the P and D HTTP endpoints are ready, start the standard Pull proxy from [Section 5.5.3](#553-proxy). Send the requests in [Section 6](#6-functional-verification) through the proxy.
 3. Warm the pool with a long prompt. Send a second request with the same token prefix and a different suffix. Correlate the repeated request with the Prefill engine's external-cache lookup and layerwise load logs or metrics. Confirm that the request completes through the proxy with a valid response. Local prefix caching is also enabled, so a faster repeated request alone does not establish MemCache reuse.
+
+### 5.9 Pooled Prefill-Decode Disaggregation (A3)
+
+This example adds a shared MemCache DRAM pool to the single-host A3 deployment in [Section 5.4](#54-prefill-decode-disaggregation-a3). Both service groups run on one 16-NPU host. Use the same W4A8 checkpoint revision and tokenizer for both groups.
+
+| Role | Physical devices | DP / TP | HTTP port | Mooncake KV port | Pool backend / layerwise |
+| --- | --- | --- | --- | --- | --- |
+| Prefill | 0–7 | 1 / 8 | 30060 | 55220 | `memcache / false` |
+| Decode | 8–15 | 2 / 4 | 30050 | 56010 | `memcache / false` |
+
+#### 5.9.1 Prepare MemCache
+
+Use matching `memcache-hybrid` and `memfabric-hybrid` packages, each at least version 1.3.0. The A3 HCCS example uses `device_sdma`, which requires LingQu Computing Network 1.5 or later. See the [MemCache deployment guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend).
+
+Start one MetaService using the `mmc-meta.conf` and startup command in [Section 5.8.1](#581-prepare-memcache). Set `<META_SERVICE_IP>` to an address reachable from both service groups. Use the following `mmc-local.conf` in both serving environments. The AscendStore workers initialize LocalService inside vLLM.
+
+```ini
+ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:5000
+ock.mmc.local_service.config_store_url = tcp://<META_SERVICE_IP>:6000
+ock.mmc.log_level = info
+ock.mmc.local_service.world_size = 256
+ock.mmc.local_service.protocol = device_sdma
+ock.mmc.local_service.dram.size = 1GB
+ock.mmc.local_service.max.dram.size = 1024GB
+ock.mmc.local_service.storage.enabled = false
+```
+
+The example contributes `1GB` of host DRAM per LocalService instance. Size this allocation for the available host memory and the desired cache capacity.
+
+#### 5.9.2 Configure Prefill and Decode
+
+Reuse the P and D launchers from [Section 5.4](#54-prefill-decode-disaggregation-a3), including their local prefix cache settings. Before running `vllm serve`, export the absolute path to the LocalService configuration in each environment:
+
+```bash
+export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
+```
+
+Replace each script's `--kv-transfer-config` JSON with the corresponding block below. Mooncake V1 transfers the current request's KV to Decode. Prefill queries and populates the shared MemCache pool through AscendStore. The lookup identifiers distinguish the two AscendStore instances on the same host.
+
+=== "Prefill"
+
+    ```json
+    {
+      "kv_connector": "MultiConnector",
+      "kv_role": "kv_producer",
+      "kv_port": "55220",
+      "engine_id": "0",
+      "kv_connector_extra_config": {
+        "connectors": [
+          {
+            "kv_connector": "MooncakeConnectorV1",
+            "kv_buffer_device": "npu",
+            "kv_role": "kv_producer",
+            "kv_port": "55220",
+            "engine_id": "0",
+            "kv_connector_extra_config": {
+              "prefill": {
+                "dp_size": 1,
+                "tp_size": 8
+              },
+              "decode": {
+                "dp_size": 2,
+                "tp_size": 4
+              }
+            }
+          },
+          {
+            "kv_connector": "AscendStoreConnector",
+            "kv_role": "kv_producer",
+            "kv_connector_extra_config": {
+              "backend": "memcache",
+              "lookup_rpc_port": "0",
+              "use_layerwise": false,
+              "enable_lookup": true
+            }
+          }
+        ]
+      }
+    }
+    ```
+
+=== "Decode"
+
+    ```json
+    {
+      "kv_connector": "MultiConnector",
+      "kv_role": "kv_consumer",
+      "kv_port": "56010",
+      "engine_id": "2",
+      "kv_connector_extra_config": {
+        "connectors": [
+          {
+            "kv_connector": "MooncakeConnectorV1",
+            "kv_buffer_device": "npu",
+            "kv_role": "kv_consumer",
+            "kv_port": "56010",
+            "engine_id": "2",
+            "kv_connector_extra_config": {
+              "prefill": {
+                "dp_size": 1,
+                "tp_size": 8
+              },
+              "decode": {
+                "dp_size": 2,
+                "tp_size": 4
+              }
+            }
+          },
+          {
+            "kv_connector": "AscendStoreConnector",
+            "kv_role": "kv_consumer",
+            "kv_connector_extra_config": {
+              "backend": "memcache",
+              "lookup_rpc_port": "1",
+              "use_layerwise": false,
+              "enable_lookup": false
+            }
+          }
+        ]
+      }
+    }
+    ```
+
+#### 5.9.3 Start and verify the pooled service
+
+After MetaService is ready, start the Prefill and Decode launchers. Check MemCache logs or the MetaService metrics endpoint for LocalService registration and DRAM capacity. Start the Pull proxy using [Section 5.4.3](#543-proxy).
+
+Send a long prompt through the proxy. After Prefill saves its prefix to the pool, send another request with the same token prefix and a different suffix. Correlate the repeated request with Prefill's external-cache lookup and load logs or metrics, and confirm the proxy returns a valid response. A faster repeat can also result from local prefix caching, so use the external-cache logs or metrics to establish MemCache reuse.
 
 ## 6 Functional Verification
 
