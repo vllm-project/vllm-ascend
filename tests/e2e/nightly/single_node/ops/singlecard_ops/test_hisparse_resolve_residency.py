@@ -467,9 +467,7 @@ def test_hisparse_resolve_residency_random_request_unions(compact):
             attention_block_stride=2 * block,
         )
         if compact:
-            mapped = torch.where(
-                expected[0] >= 0, expected[0] // block * (2 * block) + expected[0] % block, -1
-            )
+            mapped = torch.where(expected[0] >= 0, expected[0] // block * (2 * block) + expected[0] % block, -1)
             compacted = torch.full_like(mapped, -1)
             for row in range(rows):
                 kept = mapped[row][mapped[row] >= 0]
@@ -504,9 +502,7 @@ def test_hisparse_resolve_residency_arch22_matches_reference(compact):
     resident[:, :3] = 1 + torch.arange(3, dtype=torch.int32)
     dgi = torch.full((requests_count, hot), -1, dtype=torch.int32)
     lru = torch.stack([torch.randperm(hot, generator=generator) for _ in range(requests_count)]).to(torch.int16)
-    expected = reference(
-        logical, requests, states, source, resident, hot_table, dgi, lru, block, resident_null_block
-    )
+    expected = reference(logical, requests, states, source, resident, hot_table, dgi, lru, block, resident_null_block)
     actual, attention = run_resolver(
         logical,
         hot_table,
