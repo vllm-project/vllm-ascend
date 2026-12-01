@@ -19,7 +19,6 @@ from typing import TYPE_CHECKING, Any
 import httpx
 import msgspec
 import numpy as np
-import numpy.typing as npt
 import torch
 import torch_npu
 import zmq
@@ -101,6 +100,8 @@ class LayerMetadata:
     kv_caches_base_addr: list[int]
     block_len: list[int]
     block_size_scale: list[int]
+    # Physical byte distance between blocks, including padding or interleaved K/V.
+    block_stride: list[int] = field(default_factory=list)
 
 
 class MooncakeAgentMetadata(msgspec.Struct, omit_defaults=True, dict=True):
@@ -342,6 +343,8 @@ class KVCacheSendingLayerThread(threading.Thread):
         remote_layer_metadata = req_meta.remote_layer_metadata[layer_name]
         local_layer_metadata = self.layer_metadata[layer_name]
         local_block_ids = req_meta.local_block_ids[layer_group_idx]
+        local_strides = local_layer_metadata.block_stride or local_layer_metadata.block_len
+        remote_strides = remote_layer_metadata.block_stride or remote_layer_metadata.block_len
 
         if isinstance(layer_kv_cache_spec, MambaSpec):
             # only support one block transfer for mamba
@@ -420,9 +423,6 @@ class KVCacheSendingLayerThread(threading.Thread):
                 layer_local_kv_base_addr = local_layer_metadata.kv_caches_base_addr
                 layer_remote_kv_base_addr = remote_layer_metadata.kv_caches_base_addr
                 block_lens = local_layer_metadata.block_len
-                grouped_remote_block_ids, grouped_local_block_ids = group_concurrent_contiguous(
-                    remote_block_ids, local_block_ids
-                )
                 # kv cache quantization scenario
                 if (
                     use_staging_buffer
@@ -441,14 +441,22 @@ class KVCacheSendingLayerThread(threading.Thread):
                         value: index
                         for index, value in enumerate(rearrange_block_ids)  # type:ignore
                     }
-                    for block_len, src_layer_base_addr, dst_layer_base_addr in zip(
-                        quant_block_lens, layer_local_quant_kv_addr, layer_remote_kv_base_addr
+                    for k, (block_len, src_layer_base_addr, dst_layer_base_addr) in enumerate(
+                        zip(quant_block_lens, layer_local_quant_kv_addr, layer_remote_kv_base_addr)
                     ):
+                        staging_blocks = [rearrange_block_dict[block] for block in local_block_ids]
+                        grouped_local_block_ids, grouped_remote_block_ids = group_concurrent_contiguous(
+                            staging_blocks,
+                            remote_block_ids,
+                            src_block_stride=block_len,
+                            dst_block_stride=remote_strides[k],
+                            block_len=block_len,
+                        )
                         for group_remote_block_id, group_local_block_id in zip(
                             grouped_remote_block_ids, grouped_local_block_ids
                         ):
-                            src = src_layer_base_addr + rearrange_block_dict[group_local_block_id[0]] * block_len
-                            dst = dst_layer_base_addr + group_remote_block_id[0] * block_len
+                            src = src_layer_base_addr + group_local_block_id[0] * block_len
+                            dst = dst_layer_base_addr + group_remote_block_id[0] * remote_strides[k]
                             length = len(group_local_block_id) * block_len
                             src_list.append(src)
                             dst_list.append(dst)
@@ -458,11 +466,18 @@ class KVCacheSendingLayerThread(threading.Thread):
                         zip(layer_local_kv_base_addr, layer_remote_kv_base_addr)
                     ):
                         block_len = block_lens[k]
+                        grouped_local_block_ids, grouped_remote_block_ids = group_concurrent_contiguous(
+                            local_block_ids,
+                            remote_block_ids,
+                            src_block_stride=local_strides[k],
+                            dst_block_stride=remote_strides[k],
+                            block_len=block_len,
+                        )
                         for group_remote_block_id, group_local_block_id in zip(
                             grouped_remote_block_ids, grouped_local_block_ids
                         ):
-                            src = src_layer_base_addr + group_local_block_id[0] * block_len
-                            dst = dst_layer_base_addr + group_remote_block_id[0] * block_len
+                            src = src_layer_base_addr + group_local_block_id[0] * local_strides[k]
+                            dst = dst_layer_base_addr + group_remote_block_id[0] * remote_strides[k]
                             length = len(group_local_block_id) * block_len
                             src_list.append(src)
                             dst_list.append(dst)
@@ -476,7 +491,6 @@ class KVCacheSendingLayerThread(threading.Thread):
                 layer_local_kv_base_addr = [self.k_buffer.data_ptr(), self.v_buffer.data_ptr()]
                 layer_remote_kv_base_addr = remote_layer_metadata.kv_caches_base_addr
                 block_lens = local_layer_metadata.block_len
-                remote_block_lens = remote_layer_metadata.block_len
                 assert len(layer_remote_kv_base_addr) == 2, (
                     "Layer kv_cache resharding only supports two kv cache tensors."
                 )
@@ -487,12 +501,12 @@ class KVCacheSendingLayerThread(threading.Thread):
                     block_len = block_lens[k]
                     if self.enable_c8_quant:
                         block_len = block_len // 2
-                    remote_block_len = remote_block_lens[k]
+                    remote_block_stride = remote_strides[k]
                     for remote_block_id, local_block_id in zip(remote_block_ids, local_block_ids):
                         src = src_layer_base_addr + rearrange_block_dict[local_block_id] * block_len
                         dst = (
                             dst_layer_base_addr
-                            + remote_block_id * remote_block_len
+                            + remote_block_id * remote_block_stride
                             + block_len * ((self.tp_rank // self.num_head_replica) % self.pd_head_ratio)
                         )
                         src_list.append(src)
@@ -1474,6 +1488,7 @@ class MooncakeLayerwiseConnectorWorker:
                 single_layer_meta.tensor_group_idx.append(layer_kv_group_id)
                 single_layer_meta.kv_caches_base_addr.append(single_kv_cache.data_ptr())
                 single_layer_meta.block_len.append(single_kv_cache.element_size() * math.prod(block_shape))
+                single_layer_meta.block_stride.append(single_kv_cache.stride(0) * single_kv_cache.element_size())
                 single_layer_meta.block_size_scale.append(block_size_scale)
                 self.kernel_block_size_scale[layer2group_ids[layer_name]] = block_size_scale
                 if single_kv_cache.data_ptr() not in ptrs and not self.use_attn_mamba_hybrid:
@@ -2208,38 +2223,25 @@ def zmq_ctx(socket_type: Any, addr: str) -> Iterator[zmq.Socket]:  # type: ignor
 
 
 def group_concurrent_contiguous(
-    src: list[int], dst: list[int] | None = None
-) -> tuple[list[npt.NDArray[np.int64]], list[npt.NDArray[np.int64]]]:
-    """Vectorised NumPy implementation."""
-    if dst is None:
-        dst = []
-    if not dst:
-        src_only_indices: npt.NDArray[np.int64] = np.array(src, dtype=np.int64)
-
-        if src_only_indices.size == 0:
-            return [], []
-
-        brk = np.where(np.diff(src_only_indices) != 1)[0] + 1
-        src_groups = np.split(src_only_indices, brk)
-        src_groups = [g.tolist() for g in src_groups]
-
-        return src_groups, []
-
-    else:
-        src_indices: npt.NDArray[np.int64] = np.array(src, dtype=np.int64)
-        dst_indices: npt.NDArray[np.int64] = np.array(dst, dtype=np.int64)
-
-        if src_indices.size == 0:
-            return [], []
-
-        brk = np.where((np.diff(src_indices) != 1) | (np.diff(dst_indices) != 1))[0] + 1
-        src_groups = np.split(src_indices, brk)
-        dst_groups = np.split(dst_indices, brk)
-
-        src_groups = [g.tolist() for g in src_groups]
-        dst_groups = [g.tolist() for g in dst_groups]
-
-        return src_groups, dst_groups
+    src: list[int],
+    dst: list[int] | None = None,
+    *,
+    src_block_stride: int = 1,
+    dst_block_stride: int = 1,
+    block_len: int = 1,
+) -> tuple[list[list[int]], list[list[int]]]:
+    """Group transfers only when the byte ranges touch at both ends."""
+    if not src:
+        return [], []
+    src_indices = np.asarray(src, dtype=np.int64)
+    breaks = np.diff(src_indices) * src_block_stride != block_len
+    dst_indices = np.asarray(dst, dtype=np.int64) if dst else None
+    if dst_indices is not None:
+        breaks |= np.diff(dst_indices) * dst_block_stride != block_len
+    boundaries = np.flatnonzero(breaks) + 1
+    src_groups = [group.tolist() for group in np.split(src_indices, boundaries)]
+    dst_groups = [] if dst_indices is None else [group.tolist() for group in np.split(dst_indices, boundaries)]
+    return src_groups, dst_groups
 
 
 def string_to_int64_hash(input_str):

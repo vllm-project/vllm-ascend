@@ -201,6 +201,105 @@ class TestKVCacheSendingLayerThread(unittest.TestCase):
             chunk_finish=False,
         )
 
+    def test_transfer_preserves_interleaved_kv_blocks_and_unselected_memory(self):
+        for source_interleaved, destination_interleaved in ((False, False), (True, False), (False, True), (True, True)):
+            with self.subTest(source=source_interleaved, destination=destination_interleaved):
+                source = torch.arange(2 * 8 * 4 * 2, dtype=torch.float32)
+                destination = torch.full_like(source, -1)
+                source = (
+                    source.view(8, 2, 4, 1, 2).permute(1, 0, 2, 3, 4)
+                    if source_interleaved
+                    else source.view(2, 8, 4, 1, 2)
+                )
+                destination = (
+                    destination.view(8, 2, 4, 1, 2).permute(1, 0, 2, 3, 4)
+                    if destination_interleaved
+                    else destination.view(2, 8, 4, 1, 2)
+                )
+
+                def metadata(tensor):
+                    return LayerMetadata(
+                        tensor_group_idx=[0, 0],
+                        kv_caches_base_addr=[part.data_ptr() for part in tensor],
+                        block_len=[32, 32],
+                        block_size_scale=[1, 1],
+                        block_stride=[part.stride(0) * part.element_size() for part in tensor],
+                    )
+
+                self.thread.pd_head_ratio = 1
+                self.thread.layer_metadata = {"layer0": metadata(source)}
+                req_meta = self.req_meta_base
+                req_meta.local_block_ids = [[1, 2, 4]]
+                req_meta.remote_block_ids = [[2, 3, 5]]
+                req_meta.remote_layer_metadata = {"layer0": metadata(destination)}
+                # Older peers omit stride and are supported for contiguous layouts.
+                if not destination_interleaved:
+                    req_meta.remote_layer_metadata["layer0"].block_stride = []
+                task = SendTask(send_request={"req": req_meta}, layer_idx=0, layer_name="layer0")
+                sources, destinations, lengths = self.thread.get_transfer_meta(task, "req", req_meta, "layer0", 0)
+                for src, dst, length in zip(sources, destinations, lengths):
+                    ctypes.memmove(dst, src, length)
+
+                torch.testing.assert_close(destination[:, [2, 3, 5]], source[:, [1, 2, 4]])
+                assert torch.all(destination[:, [0, 1, 4, 6, 7]] == -1)
+
+    def test_quantized_staging_respects_destination_block_stride(self):
+        destination = torch.full((8, 2, 64), -1, dtype=torch.int8)
+        self.thread.k_buffer = torch.arange(64, dtype=torch.int8)
+        self.thread.v_buffer = torch.arange(128, dtype=torch.int8)
+        self.thread.pd_head_ratio = 1
+        self.thread.enable_kv_quant = True
+        self.thread.layer_metadata = {"layer0": _make_layer_metadata(block_len=[64, 64])}
+        req_meta = self.req_meta_base
+        req_meta.local_block_ids = [[5, 6]]
+        req_meta.remote_block_ids = [[1, 2]]
+        req_meta.remote_layer_metadata = {
+            "layer0": _make_layer_metadata(
+                kv_caches_base_addr=[destination[:, i].data_ptr() for i in range(2)],
+                block_len=[32, 64],
+                block_stride=[128, 128],
+            )
+        }
+        task = SendTask(send_request={"req": req_meta}, layer_idx=0, layer_name="layer0")
+        task.k_quant_cache = self.thread.k_buffer
+        task.group_rearrange_block_ids = [[5, 6]]
+        sources, destinations, lengths = self.thread.get_transfer_meta(task, "req", req_meta, "layer0", 0)
+        for src, dst, length in zip(sources, destinations, lengths):
+            ctypes.memmove(dst, src, length)
+        torch.testing.assert_close(destination[[1, 2], 0, :32], self.thread.k_buffer.view(2, 32))
+        torch.testing.assert_close(destination[[1, 2], 1], self.thread.v_buffer.view(2, 64))
+        assert torch.all(destination[[1, 2], 0, 32:] == -1)
+        assert torch.all(destination[[0, 3, 4, 5, 6, 7]] == -1)
+
+    def test_resharded_staging_preserves_other_heads_in_strided_destination(self):
+        destination = torch.full((8, 2, 64), -1, dtype=torch.int8)
+        self.thread.k_buffer = torch.arange(64, dtype=torch.int8)
+        self.thread.v_buffer = torch.arange(64, dtype=torch.int8) + 1
+        self.thread.pd_head_ratio = 2
+        self.thread.tp_rank = 1
+        self.thread.num_head_replica = 1
+        self.thread.layer_metadata = {"layer0": _make_layer_metadata(block_len=[32, 32])}
+        req_meta = self.req_meta_base
+        req_meta.local_block_ids = [[5, 6]]
+        req_meta.remote_block_ids = [[1, 2]]
+        req_meta.remote_layer_metadata = {
+            "layer0": _make_layer_metadata(
+                kv_caches_base_addr=[destination[:, i].data_ptr() for i in range(2)],
+                block_len=[64, 64],
+                block_stride=[128, 128],
+            )
+        }
+        task = SendTask(send_request={"req": req_meta}, layer_idx=0, layer_name="layer0")
+        task.k_cache = self.thread.k_buffer
+        task.group_rearrange_block_ids = [[5, 6]]
+        sources, destinations, lengths = self.thread.get_transfer_meta(task, "req", req_meta, "layer0", 0)
+        for src, dst, length in zip(sources, destinations, lengths):
+            ctypes.memmove(dst, src, length)
+        torch.testing.assert_close(destination[[1, 2], 0, 32:], self.thread.k_buffer.view(2, 32))
+        torch.testing.assert_close(destination[[1, 2], 1, 32:], self.thread.v_buffer.view(2, 32))
+        assert torch.all(destination[[1, 2], :, :32] == -1)
+        assert torch.all(destination[[0, 3, 4, 5, 6, 7]] == -1)
+
     def test_final_layer_transfer_error_completes_reuse_gate_and_request(self):
         req_meta = self.req_meta_base
         req_meta.chunk_finish = True
@@ -1634,6 +1733,17 @@ class TestMooncakeLayerwiseConnectorWorker(unittest.TestCase):
     def tearDown(self):
         for p in self.patches:
             p.stop()  # type: ignore
+
+    def test_register_records_physical_stride_for_interleaved_kv_cache(self):
+        # Use real tensor sizes, pointers, and shape products for this layout.
+        for patcher in self.patches[:4]:
+            patcher.stop()
+        cache = torch.empty((10, 2, 16, 1, 16), dtype=torch.float32).permute(1, 0, 2, 3, 4)
+        worker = MooncakeLayerwiseConnectorWorker(self.vllm_config, self.kv_cache_config, self.engine_id)
+        worker.register_kv_caches({"encoder.layer.0": (cache[0], cache[1])})
+        metadata = worker.layer_metadata["encoder.layer.0"]
+        assert metadata.block_len == [1024, 1024]
+        assert metadata.block_stride == [2048, 2048]
 
     def test_register_kv_caches_producer(self):
         self.vllm_config.kv_transfer_config.is_kv_producer = True
