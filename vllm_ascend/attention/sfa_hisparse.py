@@ -18,6 +18,7 @@ from vllm.v1.hisparse.runtime import HiSparsePrefillStagingPlan
 from vllm.v1.hisparse.runtime import build_hisparse_prefill_staging_plan as build_core_prefill_plan
 from vllm.v1.worker.workspace import current_workspace_manager
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.context_parallel.common_cp import get_cp_max_num_reqs
 from vllm_ascend.attention.sfa_v1 import (
     AscendSFAImpl,
@@ -25,6 +26,8 @@ from vllm_ascend.attention.sfa_v1 import (
     AscendSFAMetadataBuilder,
     needs_pcp_kv_gather,
 )
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.hisparse import cache_ops
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
@@ -242,6 +245,21 @@ class AscendHiSparseImpl(AscendSFAImpl):
         )
         if not isinstance(self.index_group, HiSparseMLAIndexGroup):
             raise RuntimeError("Ascend HiSparse was initialized without a HiSparse index group")
+        enable_paged_prefill = get_ascend_config().enable_hisparse_c8_paged_prefill
+        if enable_paged_prefill and self.index_group_index == 0:
+            # IndexShare followers consume this group's producer's logical TopK.
+            self.index_group._ascend_enable_fp8_indexer = bool(
+                self.index_group.has_indexer and self.indexer is not None and self.indexer.enable_sparse_li_c8
+            )
+        self.enable_staged_paged_prefill = (
+            enable_paged_prefill
+            and self.enable_sparse_sfa_c8
+            and self.c8_cache_dtype == torch.float8_e4m3fn
+            and self.vllm_config.attention_config.indexer_kv_dtype == "fp8"
+            and self.index_group._ascend_enable_fp8_indexer
+            and parallel.prefill_context_parallel_size == 1
+            and get_ascend_device_type() == AscendDeviceType.A5
+        )
         self.hisparse_cache = self.index_group.cache(self.index_group_index)
         self.topk = self.index_group.logical_topk_indices.shape[-1]
         if self.topk % 128:
@@ -712,15 +730,32 @@ class AscendHiSparseImpl(AscendSFAImpl):
         logical = topk_indices.squeeze(1) if topk_indices.ndim == 3 else topk_indices
         assert metadata.req_id_per_token is not None
         assert metadata.query_start_loc is not None
-        if metadata.num_prefills:
+        num_decode = metadata.num_decode_tokens
+        cache = self.hisparse_cache
+        use_staged_paged_prefill = (
+            self.enable_sparse_sfa_c8
+            and self.enable_staged_paged_prefill
+            and metadata.num_prefills > 0
+            and 0 < num_decode == metadata.num_decodes
+            and metadata.num_reqs == metadata.num_decodes + metadata.num_prefills
+            and logical.shape[0] == ql_nope.shape[0] == metadata.num_actual_tokens
+            and 0 < ql_nope.shape[1] <= 64
+            and q_pe is not None
+            and not metadata.hisparse_for_capture
+            and not cache.dummy_batch
+            and not cache.draft_layer
+            and actual_seq_lengths_query.shape == (metadata.num_reqs,)
+            and actual_seq_lengths_key.shape == (metadata.num_reqs,)
+            and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.NONE
+            and not torch.npu.is_current_stream_capturing()
+        )
+        if metadata.num_prefills and not use_staged_paged_prefill:
             assert metadata.prefill_valid_token_mask is not None
             logical = torch.where(metadata.prefill_valid_token_mask[: logical.shape[0]], logical, -1)
         # Decode's resolver already masks graph padding from this same device
         # scalar. Keep that validation at the producer of physical indices.
         self.index_group.set_logical_topk_ready(self.index_group_index)
         outputs = []
-        num_decode = metadata.num_decode_tokens
-        cache = self.hisparse_cache
         if num_decode:
             assert cache.source_block_table is not None
             # Keep mixed prefill/decode batches on the NPU residency resolver.
@@ -760,13 +795,26 @@ class AscendHiSparseImpl(AscendSFAImpl):
                     self.index_group_index, host, metadata
                 )
                 selected = logical[num_decode:]
-                nonnegative = selected.clamp_min(0)
-                block_ids = nonnegative.to(torch.int64) // metadata.block_size
-                request_tables = staged_table[req_ids.to(torch.int64)]
-                physical = torch.gather(request_tables, 1, block_ids) * metadata.block_size
-                physical = physical + nonnegative % metadata.block_size
-                physical = physical.masked_fill(selected < 0, -1).to(torch.int32)
-                prefill_output = self._attention_physical(query, query_rope, staged, physical)
+                if use_staged_paged_prefill and staged.dtype == torch.float8_e4m3fn:
+                    # Causal FP8 LI supplies a valid prefix with -1 tail padding.
+                    prefill_output = super()._execute_sparse_flash_attention_process(
+                        query,
+                        query_rope,
+                        (staged.unsqueeze(2),),
+                        selected.unsqueeze(1),
+                        metadata,
+                        actual_seq_lengths_query[metadata.num_decodes :] - num_decode,
+                        actual_seq_lengths_key[metadata.num_decodes :],
+                        block_table=staged_table,
+                    )
+                else:
+                    nonnegative = selected.clamp_min(0)
+                    block_ids = nonnegative.to(torch.int64) // metadata.block_size
+                    request_tables = staged_table[req_ids.to(torch.int64)]
+                    physical = torch.gather(request_tables, 1, block_ids) * metadata.block_size
+                    physical = physical + nonnegative % metadata.block_size
+                    physical = physical.masked_fill(selected < 0, -1).to(torch.int32)
+                    prefill_output = self._attention_physical(query, query_rope, staged, physical)
             outputs.append(prefill_output)
         if not outputs:
             return torch.zeros_like(ql_nope)
