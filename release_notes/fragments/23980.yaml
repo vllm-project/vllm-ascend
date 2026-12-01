@@ -1,4 +1,4 @@
 pr: 23980
 entries:
   - category: feature
-    text: Added opt-in HiSparse KV offloading for single-node Qwen3.8-Flash-Next W4A8-MXFP serving on Ascend 950DT (A5) with BF16 KV and eager execution.
+    text: Added opt-in HiSparse KV offloading for single-node Qwen3.8-Flash-Next serving with BF16 KV and eager execution.

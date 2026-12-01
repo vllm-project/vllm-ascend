@@ -459,9 +459,11 @@ curl --fail "http://127.0.0.1:8088/v1/models"
 
 The response should list the configured model name. After startup, use [Section 6](#6-functional-verification) to verify generation.
 
-#### HiSparse on 950DT
+#### HiSparse
 
-For single-node serving with HiSparse on Ascend 950DT (A5), use a matching vLLM build with QSA HiSparse cache planning. This setup requires BF16 KV cache, eager execution, prefill context parallel size 1, and speculative decoding disabled.
+For single-node serving with HiSparse on A3 or 950DT (A5), use a matching vLLM build with QSA HiSparse cache planning and the HiSparse custom operators for your device. Use BF16 KV cache, eager execution, prefill context parallel size 1, and disable speculative decoding.
+
+The example uses the 950DT deployment. On A3, use the A3 W4A8 checkpoint and device list from the single-node example above, set `--tensor-parallel-size 8`, and use port `8088`. Qwen HiSparse end-to-end validation on A3 is pending.
 
 ```bash
 export VLLM_USE_MODELSCOPE=True

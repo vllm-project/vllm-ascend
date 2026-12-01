@@ -1,38 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
 
-import ast
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
 
-from tests.ut.models.qwen4_exp.test_gbsa_preparation import load_cpu_preparation
+from vllm_ascend.models.qwen4_exp import hisparse
+from vllm_ascend.models.qwen4_exp.gbsa import GBSA_COMPRESS_RATIO, GBSA_RESIDUAL_TOKENS
 
 
-@pytest.fixture
-def ops():
-    source = Path(__file__).resolve().parents[4] / "vllm_ascend/models/qwen4_exp/hisparse.py"
-    module = ast.parse(source.read_text())
-    module.body = [
-        node
-        for node in module.body
-        if isinstance(node, ast.FunctionDef) or (isinstance(node, ast.ImportFrom) and node.module == "__future__")
-    ]
-    scope = {"torch": torch, "GBSA_COMPRESS_RATIO": 4, "GBSA_PAGE_SIZE": 128, "GBSA_RESIDUAL_TOKENS": 3}
-    exec(compile(module, str(source), "exec"), scope)
-    return scope
+def test_expand_indices_keeps_full_topk_and_residual_tokens():
+    token_topk = 2048  # Qwen3.8-Flash-Next indexer budget in tokens.
+    group_ids = torch.arange(token_topk // GBSA_COMPRESS_RATIO, dtype=torch.int32)
+    tail = torch.arange(token_topk, token_topk + GBSA_RESIDUAL_TOKENS, dtype=torch.int32)
+    compact = torch.cat((group_ids, tail))[None, :]
+
+    expanded = hisparse._expand_decode_indices(compact)
+
+    torch.testing.assert_close(expanded, torch.arange(token_topk + tail.numel(), dtype=torch.int32)[None, :])
 
 
-def test_expand_indices_keeps_all_groups_and_li_tail(ops):
-    compact = torch.cat((torch.arange(512, dtype=torch.int32), torch.tensor([2048, 2049, 2050], dtype=torch.int32)))
-    expanded = ops["_expand_decode_indices"](compact[None, :])
-
-    torch.testing.assert_close(expanded, torch.arange(2051, dtype=torch.int32)[None, :])
-
-
-def test_bind_uses_layer_views_and_skips_connector_only_allocations(ops):
+def test_bind_uses_layer_views_and_skips_connector_only_allocations(monkeypatch):
     class Layer:
         def __init__(self, shape):
             self.kv_cache = torch.empty(shape)
@@ -44,37 +33,42 @@ def test_bind_uses_layer_views_and_skips_connector_only_allocations(ops):
     class RecurrentCache(Layer):
         pass
 
-    ops["MambaBase"] = RecurrentCache
-    ops["qsa_indexer"] = SimpleNamespace(QSARawKeyCache=IndexerCache, QSACompressedKeyCache=IndexerCache)
+    monkeypatch.setattr(hisparse, "MambaBase", RecurrentCache)
+    monkeypatch.setattr(
+        hisparse, "qsa_indexer", SimpleNamespace(QSARawKeyCache=IndexerCache, QSACompressedKeyCache=IndexerCache)
+    )
     indexer, recurrent = IndexerCache((2, 1, 32, 8)), RecurrentCache((2, 1, 1, 16))
     unbound = IndexerCache((2, 1, 32, 8))
     unbound.kv_cache = None
     context = {"indexer": indexer, "recurrent": recurrent, "unbound": unbound}
-    ops["bind_qsa_hisparse_kv_caches"](context, [*context, "attention.hisparse_resident"])
+    hisparse.bind_qsa_hisparse_kv_caches(context, [*context, "attention.hisparse_resident"])
 
     indexer.bind_kv_cache.assert_called_once_with(indexer.kv_cache)
     recurrent.bind_kv_cache.assert_called_once_with(recurrent.kv_cache)
     unbound.bind_kv_cache.assert_not_called()
 
 
-def test_decode_reads_gapped_cache_and_preserves_implicit_tail(ops):
+def test_decode_packs_rows_across_cache_gaps_and_preserves_tail(monkeypatch):
     storage = torch.arange(2 * 5 * 16, dtype=torch.bfloat16).view(2, 5, 16)
     packed = storage[:, :4]
     physical = torch.tensor([[5, 7, 6, 3, 9, -1, -1, -1, 8, -1, -1]], dtype=torch.int32)
     query = torch.empty(1, 2, 8, dtype=packed.dtype)
 
-    def check_gbsa(query, key, value, compact, table, requests, positions, lengths, output):
-        indices, counts, visible, *_ = load_cpu_preparation()(compact, positions, lengths, requests, table, 1)
-        assert counts.item() == 1 and indices[0, 0, 0] == 0 and visible.item() == 5
-        actual = torch.cat((key, value), dim=-1)[0, :5, 0]
-        torch.testing.assert_close(actual, packed[[1, 1, 1, 0, 1], [0, 2, 1, 3, 3]])
+    attend = Mock()
+    monkeypatch.setattr(hisparse, "qsa_gbsa_attention", attend)
+    hisparse._attend_resolved_rows(query, packed, physical, 1, torch.empty_like(query))
 
-    ops["qsa_gbsa_attention"] = check_gbsa
-    ops["_attend_resolved_rows"](query, packed, physical, 1, torch.empty_like(query))
+    attend.assert_called_once()
+    _, key, value, compact, _, _, positions, lengths, _ = attend.call_args.args
+    assert lengths.tolist() == [5]
+    assert positions.tolist() == [4]
+    assert compact.tolist() == [[0, 1, 4, -1, -1]]
+    actual = torch.cat((key, value), dim=-1)[0, :5, 0]
+    torch.testing.assert_close(actual, packed[[1, 1, 1, 0, 1], [0, 2, 1, 3, 3]])
 
 
 @pytest.mark.parametrize("num_written", [0, 3])
-def test_mixed_batch_swaps_decode_and_stages_long_prefill(ops, num_written):
+def test_mixed_batch_swaps_decode_and_stages_long_prefill(monkeypatch, num_written):
     start = 24 * 1024
     query = torch.zeros(3, 1, 8)
     resident = torch.zeros(1, 128, 16)
@@ -105,12 +99,13 @@ def test_mixed_batch_swaps_decode_and_stages_long_prefill(ops, num_written):
         seq_lens=torch.tensor([7, start + 2]),
     )
     selection = torch.tensor([[0, 4, 5, 6], [3, start, -1, -1], [5, start, start + 1, -1]], dtype=torch.int32)
-    ops["_store_qsa_cache_rows"] = Mock()
-    ops["_attend_resolved_rows"] = Mock()
-    ops["qsa_gbsa_attention"] = Mock()
-    ops["run_qsa_hisparse"](layer, metadata, side, selection, query, query, query, torch.empty_like(query))
+    store, attend = Mock(), Mock()
+    monkeypatch.setattr(hisparse, "_store_qsa_cache_rows", store)
+    monkeypatch.setattr(hisparse, "_attend_resolved_rows", Mock())
+    monkeypatch.setattr(hisparse, "qsa_gbsa_attention", attend)
+    hisparse.run_qsa_hisparse(layer, metadata, side, selection, query, query, query, torch.empty_like(query))
 
-    assert ops["_store_qsa_cache_rows"].called == (num_written > 0)
+    assert store.called == (num_written > 0)
     cache.finish_kv_update.assert_called_once_with()
     cache.swap_in.assert_called_once()
     torch.testing.assert_close(cache.swap_in.call_args.kwargs["logical_topk_indices"], cache.swap_in.return_value)
@@ -118,7 +113,7 @@ def test_mixed_batch_swaps_decode_and_stages_long_prefill(ops, num_written):
     source = group.stage_prefill_rows.call_args.args[1]
     assert source.data_ptr() == host.data_ptr()
     assert source.shape == (1, 128, 16)
-    _, _, _, compact, staged_table, requests, positions, lengths, _ = ops["qsa_gbsa_attention"].call_args.args
+    _, _, _, compact, staged_table, requests, positions, lengths, _ = attend.call_args.args
     assert staged_table is table
     torch.testing.assert_close(requests, prefill_requests)
     torch.testing.assert_close(compact, selection[1:])

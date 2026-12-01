@@ -41,7 +41,6 @@ from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
 )
-from vllm_ascend.device.device_config import is_950
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.triton.linearnorm import qsa_rmsnorm_mrope as _qsa_rmsnorm_mrope  # noqa: F401
@@ -891,8 +890,8 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         if hisparse:
             if not hasattr(upstream_qsa.Qwen4ExpQSAAttention, "get_kv_cache_config"):
                 raise NotImplementedError("QSA HiSparse requires vLLM Core with QSA HiSparse cache planning")
-            if not is_950() or not vllm_config.model_config.enforce_eager:
-                raise NotImplementedError("QSA HiSparse requires 950 series products and eager execution")
+            if not vllm_config.model_config.enforce_eager:
+                raise NotImplementedError("QSA HiSparse requires eager execution")
             if (
                 vllm_config.speculative_config is not None
                 or vllm_config.parallel_config.prefill_context_parallel_size != 1

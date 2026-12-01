@@ -274,6 +274,7 @@ def model_uses_sfa_sparse(model_config: Any | None) -> bool:
 
 
 def is_qsa_hisparse(vllm_config: VllmConfig) -> bool:
+    """Check HiSparse for the Qwen4Exp architecture used by Qwen3.8-Flash-Next."""
     attention_config = getattr(vllm_config, "attention_config", None)
     hf_config = getattr(getattr(vllm_config, "model_config", None), "hf_config", None)
     return (

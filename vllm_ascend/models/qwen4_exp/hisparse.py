@@ -15,7 +15,6 @@ from vllm.models.qwen4_exp.common.qsa import Qwen4ExpQSAMetadata, Qwen4ExpQSAMet
 from vllm.v1.attention.backend import AttentionCGSupport, CommonAttentionMetadata
 from vllm.v1.attention.backends.mla.index_group import SparseMLAIndexGroupBuilder, get_sparse_mla_index_group_max_rows
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
-from vllm.v1.hisparse.runtime import hisparse_staging_block_capacity
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
@@ -60,6 +59,8 @@ class AscendQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
         block_size = self.kv_cache_spec.block_size
         prefill = None
         if num_prefills:
+            from vllm.v1.hisparse.runtime import hisparse_staging_block_capacity
+
             lengths = common.seq_lens_cpu_upper_bound
             if lengths is None:
                 raise RuntimeError("QSA HiSparse prefill staging requires CPU sequence length bounds")

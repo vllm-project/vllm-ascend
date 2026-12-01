@@ -971,9 +971,9 @@ def test_qsa_raw_cache_binds_keys_and_rope_positions(monkeypatch):
 def test_qsa_hisparse_can_negotiate_source_pages_with_large_indexer_pages(manager_block_size):
     from vllm.v1.worker.utils import select_common_block_size
 
-    from vllm_ascend.models.qwen4_exp import qsa
+    from vllm_ascend.models.qwen4_exp import hisparse, qsa
 
-    backends = [qsa.AscendQSABackend, qsa.AscendQSACompressedKeyBackend]
+    backends = [hisparse.AscendQSAHiSparseBackend, qsa.AscendQSACompressedKeyBackend]
     assert select_common_block_size(manager_block_size, backends) == qsa.GBSA_PAGE_SIZE
     assert select_common_block_size(manager_block_size, backends[1:]) == qsa.QSA_INDEXER_KERNEL_BLOCK_SIZE
 
