@@ -59,6 +59,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `pa_shape_list`                     | list | `[]`    | The custom shape list of page attention ops.                                                              |
 | `enable_kv_nz`                      | bool | `False` | Whether to enable KV cache NZ layout. This option only takes effect on models using MLA (e.g., DeepSeek).                                      |
 | `kv_pool_range_debug`               | bool | `False` | Emit JSON audit logs for KV pool whole-key operations, per-layer ranges, and commits. Use instead of the legacy `VLLM_ASCEND_KVPOOL_RANGE_DEBUG` environment variable; keep disabled during normal operation to avoid per-layer logging overhead. |
+| `kv_pool_pcp_h2d_allgather` | bool | `false` | Enable PCP-sharded H2D restore with one status-carrying AllGather per layer restore and LI/SFA compute overlap on A3/A5. Requires memcache layerwise MLA offload, eager execution, PCP > 1, DCP=1 and PP=1; excludes Mamba, shared-source KV and KVPP. PCP=1 uses direct reads. See [PCP sharded restore](#pcp-sharded-restore). |
 | `mc2_comm_alg`                      | str  | `""`    | set dispatch/combine op's `comm_alg` param, only supports `""/"fullmesh"/"hierarchy"/"fullmesh_v2"`. `"hierarchy"` is supported by A2/A3/A5, and `"fullmesh_v2"` is only supported by A3 now. For `"hierarchy"`, keep fused MC2 disabled (the default). |
 | `enable_prefill_mc2`                | bool | `False` | Whether to reserve mc2_token_capacity for prefill batches. When enabled, `max_num_batched_tokens` is used to calculate the mc2_token_capacity instead of the decode-only capacity. In this scenario, the recommended maximum value of `max_num_batched_tokens` is `tp_size * 512`. This is a temporary switch; once MC2 operators are complete for all scenarios, this switch will be removed and MC2 will be enabled by default. |
 | `mega_moe_max_tokens`               | int  | `65536` | Reference per-rank token capacity after dispatch in the fused MC2/MegaMoe path. It is passed as `dispatch_ffn_combine`'s `max_output_size` and CANN MegaMoe buffer's `max_recv_token_num`. If a rank's actual MoE load exceeds this value, precision degradation may occur. The absolute safe upper bound is `num_max_tokens_per_rank * int(self.token_dispatcher.ep_world_size) * min(num_topk, expert_per_rank)`, but using it directly can consume very large device memory. Tune this value based on actual expert load distribution. |
@@ -430,6 +431,30 @@ Omitting `quant_dtype` selects MXFP8 on 950DT Products:
     }
 }
 ```
+
+## PCP sharded restore
+
+Use `--additional-config '{"kv_pool_pcp_h2d_allgather": true}'` together with
+`--enforce-eager` to enable the complete A3/A5 restore path. The default is
+`false`, which retains direct pool reads. PCP=1 also retains direct reads.
+Other existing service settings can remain in the same additional-config object.
+
+The single switch includes local H2D lookahead, one dynamically sized AllGather
+per nonempty layer restore, in-band read status, and event-ordered scatter.
+Token, source-address and size checks prevent stale prefetch reuse. Scatter
+checks every rank's status before writing any KV bytes; no standalone read-status
+AllReduce is issued. CPU control agreement for step plans and staging growth is
+still required to keep ranks consistent.
+
+Eligible next-layer restores overlap local Lightning Indexer and SFA computation.
+The LI window starts after cache writes and model collectives; paths without LI
+start at SFA. On TP=1, non-SP paths with local O-proj, joining is deferred through
+local projection and routing submission, and completes before MoE communication
+or the next KV consumer. TP/SP, communicating O-proj and legacy save callbacks
+retain the earlier safe join. Slot conflicts, draft boundaries and unsupported
+attention paths use demand loading. These correctness checks are automatic, not
+additional switches. Graph replay and arbitrary model collectives are not
+included in the overlap window.
 
 ## GDN internal prefill checkpoints
 

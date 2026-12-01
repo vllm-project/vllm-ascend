@@ -347,6 +347,9 @@ class HardwareProfile:
     # First row count where the integrated Qwen4Exp HC gate-mix wrapper is
     # faster than the one-row kernel on this hardware family.
     qwen4exp_hc_gate_mix_row_block_min_rows: int = 2048
+    # Byte-copy loop tile for PCP KV restoration. A5 measurements favor 64 KiB;
+    # retain the validated 4 KiB path on the other hardware families.
+    pcp_kv_scatter_block_bytes: int = 4096
 
     def supports(self, capability: HardwareCapability) -> bool:
         """Return whether the exact documented ``capability`` contract is available."""
@@ -507,6 +510,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             flash_attn_npu_3_models=frozenset({FlashAttentionNpu3Model.STEP5}),
             qwen4exp_hc_gate_mix_row_block_min_rows=1024,
             dcp_head_scatter_mode=DCP_HEAD_SCATTER_MULTI_ROW,
+            pcp_kv_scatter_block_bytes=65536,
             requires_2d_nz_linear_input=True,
             minimax_m3_gbsa_bf16_softmax_precision=1,
             attention_backend_family=AttentionBackendFamily.STANDARD,

@@ -1,0 +1,10 @@
+pr: 23908
+entries:
+  - category: feature
+    text: >-
+      Added opt-in PCP-sharded KV restore for memcache layerwise MLA offload on
+      A3 and A5, reducing repeated host reads and overlapping eligible restore
+      work with attention. Set `kv_pool_pcp_h2d_allgather=true` in additional
+      config with eager execution, PCP greater than one, DCP=1 and PP=1 to
+      enable it; it is disabled by default.
+    hardware: [A3, A5]
