@@ -344,9 +344,9 @@ def test_cpu_runtime_registers_the_initial_resident_slots(monkeypatch):
     from vllm_ascend.distributed.expert_transfer import cpu_moe
 
     runtime = Mock()
-    backend = ModuleType("kt_kernel.ascend")
+    backend = ModuleType("cpu_moe_compute.runtime")
     backend.CpuMoeRuntime = Mock(return_value=runtime)
-    monkeypatch.setitem(sys.modules, "kt_kernel.ascend", backend)
+    monkeypatch.setitem(sys.modules, "cpu_moe_compute.runtime", backend)
     monkeypatch.setattr(cpu_moe, "physical_device", lambda device: 3)
     layer = torch.nn.Module()
     layer.moe_config = SimpleNamespace(hidden_dim=64, intermediate_size_per_partition=128)

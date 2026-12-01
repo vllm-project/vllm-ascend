@@ -195,7 +195,7 @@ class LayerOffloadBinding:
         if self.device.type == "npu":
             torch.npu.current_stream(self.device).synchronize()
             if self.cpu_config.enabled:
-                from kt_kernel.ascend import host_weight_allocator
+                from cpu_moe_compute.runtime import host_weight_allocator
 
                 from .cpu_moe import physical_device
 

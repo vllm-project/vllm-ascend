@@ -11,7 +11,7 @@ def physical_device(device):
 
 
 def initialize_cpu_experts(model, manager, config, device):
-    from kt_kernel.ascend import CpuMoeRuntime
+    from cpu_moe_compute.runtime import CpuMoeRuntime
 
     runtime = CpuMoeRuntime(config, device, physical_device(device))
     manager.cpu_runtime = runtime

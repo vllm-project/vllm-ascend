@@ -117,8 +117,9 @@ routing keep their usual MRV2 behavior. Prefill and decode batches larger than
 | `diagnostics_enabled` | bool | `false` | Record native CPU and DMA timings. |
 | `diagnostics_dir` | string | `"cpu_moe_diagnostics"` | Directory for worker-local trace files. |
 
-Install the [Ascend-enabled CPU backend wheel](https://github.com/yxk-fdu/cpu_moe_compute/tree/c942679c1db3de1230f4572002a46a0efc64e48b/cpu_moe/backend)
-in the worker environment. It supplies the dispatcher, policy and native operators.
+Install the [Ascend-enabled CPU backend wheel](https://github.com/yxk-fdu/cpu_moe_compute/tree/5c360ed7af22f067149527f530db63dc56f81d6d/cpu_moe/backend)
+in the worker environment. V2 registers expert layers through `cpu_moe_compute.runtime.CpuMoeRuntime`.
+The backend supplies the dispatcher, policy and native operators.
 
 For one request with seven draft tokens, an example serving configuration is
 `{"expert_offload_config":{"enabled":true,"num_device_experts":84,"cpu_moe":{"enabled":true,"max_num_tokens":8}}}`.
