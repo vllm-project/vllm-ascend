@@ -421,7 +421,7 @@ class AscendC8MXFPAttentionBackend(AscendAttentionBackend):
 
     @classmethod
     def customize_spec(cls, spec):
-        if type(spec) in (AttentionSpec, FullAttentionSpec):
+        if type(spec) in (AttentionSpec, FullAttentionSpec) and spec.dtype == torch.float8_e4m3fn:
             return mxfp_cache_spec(spec)
         return super().customize_spec(spec)
 

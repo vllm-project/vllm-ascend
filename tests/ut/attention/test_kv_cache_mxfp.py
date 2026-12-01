@@ -141,7 +141,7 @@ def test_invalid_scheduler_geometry_is_rejected():
 @pytest.mark.parametrize("block_size", [1, 512])
 def test_mxfp_backend_customize_spec_supports_real_and_per_token_probe(block_size):
     original = FullAttentionSpec(
-        block_size=block_size, num_kv_heads=2, head_size=64, head_size_v=128, dtype=torch.bfloat16
+        block_size=block_size, num_kv_heads=2, head_size=64, head_size_v=128, dtype=torch.float8_e4m3fn
     )
     customized = AscendC8MXFPAttentionBackend.customize_spec(original)
     expected_state_bytes = 64 + 128 + (64 + 128) // 32
@@ -150,13 +150,101 @@ def test_mxfp_backend_customize_spec_supports_real_and_per_token_probe(block_siz
     assert customized.state_content_bytes == expected_state_bytes
     assert customized.page_size_bytes == 2 * block_size * expected_state_bytes
 
-    plain_fp8 = replace(original, dtype=torch.float8_e4m3fn)
+    bf16_skip = replace(original, dtype=torch.bfloat16)
+    assert AscendC8MXFPAttentionBackend.customize_spec(bf16_skip) is bf16_skip
+    assert not is_mxfp_cache_spec(bf16_skip)
     assert not is_mxfp_cache_spec(original)
-    assert not is_mxfp_cache_spec(plain_fp8)
 
     swa = SlidingWindowSpec(block_size=512, num_kv_heads=2, head_size=64, dtype=torch.bfloat16, sliding_window=128)
     assert AscendC8MXFPAttentionBackend.customize_spec(swa) is swa
     assert not is_mxfp_cache_spec(swa)
+
+
+def test_modelslim_skips_mxfp_quant_for_kv_cache_dtype_skip_layers(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm.model_executor.layers.attention import Attention
+
+    from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionBackendImpl
+    from vllm_ascend.quantization.configs import modelslim_config as modelslim_config_mod
+    from vllm_ascend.quantization.configs.modelslim_config import AscendModelSlimConfig
+
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen3")),
+        cache_config=SimpleNamespace(cache_dtype="mxfp8"),
+    )
+    monkeypatch.setattr(modelslim_config_mod, "get_current_vllm_config", lambda: vllm_config)
+    monkeypatch.setattr(modelslim_config_mod, "get_current_vllm_config_or_none", lambda: vllm_config)
+
+    config = AscendModelSlimConfig({"kv_cache_type": modelslim_config_mod._MXFP_C8_KV_CACHE_TYPE})
+    config.is_fa_quant_layer = lambda _p: False
+    config.is_indexer_quant_layer = lambda _p: False
+    config.is_c8_quant_layer = lambda _p: False
+    config.is_hif8_quant_layer = lambda _p: False
+
+    def _make_attention(kv_cache_dtype: str, torch_dtype: torch.dtype) -> Attention:
+        layer = Attention.__new__(Attention)
+        torch.nn.Module.__init__(layer)
+        layer.kv_cache_dtype = kv_cache_dtype
+        layer.kv_cache_torch_dtype = torch_dtype
+        layer.attn_backend = AscendAttentionBackend
+        layer.impl = AscendAttentionBackendImpl.__new__(AscendAttentionBackendImpl)
+        layer.num_kv_heads = 2
+        layer.head_size = 64
+        layer.head_size_v = 64
+        return layer
+
+    skip_layer = _make_attention("auto", torch.bfloat16)
+    assert config.get_quant_method(skip_layer, prefix="model.layers.3.self_attn.attn") is None
+    assert skip_layer.kv_cache_torch_dtype == torch.bfloat16
+    assert skip_layer.attn_backend is AscendAttentionBackend
+
+    mxfp_layer = _make_attention("mxfp8", torch.float8_e4m3fn)
+    method = config.get_quant_method(mxfp_layer, prefix="model.layers.0.self_attn.attn")
+    assert method is not None
+    method.create_weights(mxfp_layer)
+    assert mxfp_layer.kv_cache_torch_dtype == torch.float8_e4m3fn
+    assert mxfp_layer.attn_backend is AscendC8MXFPAttentionBackend
+    assert mxfp_layer.impl.__class__.__name__ == "AscendC8MXFPAttentionBackendImpl"
+
+
+def test_platform_heterogeneous_alignment_preserves_bf16_skip_page_size(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm.config import CacheConfig
+
+    import vllm_ascend.core.kv_cache_dtype_handlers  # noqa: F401
+    from vllm_ascend.platform import NPUPlatform
+
+    cache_config = CacheConfig(block_size=512, cache_dtype="mxfp8", kv_cache_dtype_skip_layers=["3"])
+    vllm_config = SimpleNamespace(
+        cache_config=cache_config,
+        model_config=SimpleNamespace(
+            dtype=torch.bfloat16,
+            use_mla=False,
+            is_hybrid=False,
+            architecture="Qwen3ForCausalLM",
+            hf_config=SimpleNamespace(model_type="qwen3"),
+            hf_text_config=SimpleNamespace(model_type="qwen3"),
+            max_model_len=32768,
+            get_num_kv_heads=lambda _pc: 2,
+            get_head_size=lambda: 256,
+        ),
+        parallel_config=SimpleNamespace(tensor_parallel_size=1),
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+        kv_transfer_config=None,
+    )
+    monkeypatch.setattr(
+        NPUPlatform, "_find_non_ssm_backends", classmethod(lambda cls, _cfg: [AscendC8MXFPAttentionBackend])
+    )
+
+    NPUPlatform.update_block_size_for_backend(vllm_config)
+
+    # Primary MXFP8 page is 1056 B/token (540672 B at block 512), while BF16 skip is
+    # 2048 B/token (1048576 B at block 512); primary block bumps to 1024 and shared page
+    # is 1024 * 1056 = 1081344 B.
+    assert cache_config.block_size == 1024
+    assert cache_config.skip_page_size_padded == mxfp_packet_size_bytes(2, 1024, 256, 256)
 
 
 @pytest.mark.parametrize("mamba_bytes", [262144, 532480])

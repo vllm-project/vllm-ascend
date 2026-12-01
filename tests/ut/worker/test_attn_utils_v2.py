@@ -3011,7 +3011,7 @@ def test_get_kv_cache_spec_rewrites_c8_mxfp_spec(monkeypatch, head_size_v):
     spec = _run_get_kv_cache_spec(
         monkeypatch,
         _c8_mxfp_vllm_config(),
-        _plain_full_attention_spec(head_size_v),
+        replace(_plain_full_attention_spec(head_size_v), dtype=torch.float8_e4m3fn),
         backend=AscendC8MXFPAttentionBackend,
     )["attn"]
 
@@ -3071,7 +3071,7 @@ def test_mixed_mxfp_and_plain_skip_layers_in_one_config_stay_isolated(monkeypatc
     vllm_config.parallel_config = SimpleNamespace(decode_context_parallel_size=1)
     mxfp_layer = SimpleNamespace(
         is_draft_layer=False,
-        get_kv_cache_spec=lambda _cfg: _plain_full_attention_spec(64),
+        get_kv_cache_spec=lambda _cfg: replace(_plain_full_attention_spec(64), dtype=torch.float8_e4m3fn),
         get_attn_backend=lambda: AscendC8MXFPAttentionBackend,
     )
     skip_layer = SimpleNamespace(
@@ -3196,13 +3196,103 @@ def test_reshape_kv_cache_v2_builds_c8_mxfp_views(monkeypatch, head_size_v):
     assert k.dtype == v.dtype == torch.float8_e4m3fn
 
 
+def test_mixed_mxfp_bf16_and_mamba_hybrid_specs_alloc_and_reshape(monkeypatch):
+    """MXFP + BF16 skip dense layers coexist with Mamba via physical page padding."""
+    vllm_config = _c8_mxfp_vllm_config(cache_dtype="mxfp8")
+    vllm_config.additional_config = {}
+    vllm_config.parallel_config = SimpleNamespace(decode_context_parallel_size=1)
+    mxfp_input = FullAttentionSpec(
+        block_size=512, num_kv_heads=2, head_size=256, head_size_v=256, dtype=torch.float8_e4m3fn
+    )
+    bf16_input = FullAttentionSpec(block_size=512, num_kv_heads=2, head_size=256, head_size_v=256, dtype=torch.bfloat16)
+    mamba_input = MambaSpec(block_size=512, shapes=((128, 1024),), dtypes=(torch.bfloat16,))
+    mxfp_layer = SimpleNamespace(
+        is_draft_layer=False,
+        get_kv_cache_spec=lambda _cfg: mxfp_input,
+        get_attn_backend=lambda: AscendC8MXFPAttentionBackend,
+    )
+    skip_layer = SimpleNamespace(
+        is_draft_layer=False,
+        get_kv_cache_spec=lambda _cfg: bf16_input,
+        get_attn_backend=lambda: AscendAttentionBackend,
+    )
+    mamba_layer = SimpleNamespace(
+        is_draft_layer=False,
+        get_kv_cache_spec=lambda _cfg: mamba_input,
+        get_attn_backend=lambda: AscendAttentionBackend,
+    )
+    layers = {"mxfp_attn": mxfp_layer, "skip_attn": skip_layer, "linear_attn": mamba_layer}
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda _cfg, _type: layers)
+
+    specs = attn_utils.get_kv_cache_spec(vllm_config)
+    mxfp_spec = specs["mxfp_attn"]
+    skip_spec = specs["skip_attn"]
+    mamba_spec = specs["linear_attn"]
+    assert mxfp_spec.block_size == 512
+    assert mxfp_spec.unpadded_page_size_bytes == 540672
+    assert mxfp_spec.page_size_padded == skip_spec.page_size_bytes == 1048576
+    assert mamba_spec.page_size_padded == 1048576
+
+    num_blocks = 2
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[
+            _make_kv_cache_tensor(num_blocks * mxfp_spec.page_size_bytes, ["mxfp_attn"], mxfp_spec.page_size_bytes),
+            _make_kv_cache_tensor(num_blocks * skip_spec.page_size_bytes, ["skip_attn"], skip_spec.page_size_bytes),
+            _make_kv_cache_tensor(num_blocks * mamba_spec.page_size_bytes, ["linear_attn"], mamba_spec.page_size_bytes),
+        ],
+        kv_cache_groups=[
+            KVCacheGroupSpec(layer_names=["mxfp_attn"], kv_cache_spec=mxfp_spec),
+            KVCacheGroupSpec(layer_names=["skip_attn"], kv_cache_spec=skip_spec),
+            KVCacheGroupSpec(layer_names=["linear_attn"], kv_cache_spec=mamba_spec),
+        ],
+    )
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: vllm_config)
+    monkeypatch.setattr(attn_utils, "enable_sfa", lambda _cfg: False)
+    monkeypatch.setattr(attn_utils, "enable_fa_quant", lambda _cfg: False)
+    monkeypatch.setattr(attn_utils, "requires_contiguous_pa_kv_cache", lambda _l, _cfg, _s: False)
+
+    raw_tensors = attn_utils._allocate_kv_cache(kv_cache_config, {}, torch.device("cpu"))
+    reshaped = attn_utils._reshape_kv_cache_v2(
+        attn_groups=[
+            AttentionGroup(
+                backend=AscendC8MXFPAttentionBackend,
+                layer_names=["mxfp_attn"],
+                kv_cache_spec=mxfp_spec,
+                kv_cache_group_id=0,
+            ),
+            AttentionGroup(
+                backend=AscendAttentionBackend,
+                layer_names=["skip_attn"],
+                kv_cache_spec=skip_spec,
+                kv_cache_group_id=1,
+            ),
+            AttentionGroup(
+                backend=AscendAttentionBackend,
+                layer_names=["linear_attn"],
+                kv_cache_spec=mamba_spec,
+                kv_cache_group_id=2,
+            ),
+        ],
+        kv_cache_raw_tensors=raw_tensors,
+        cache_dtype="mxfp8",
+        kernel_block_sizes=[512, 512, 512],
+        shared_kv_cache_layers={},
+        kv_cache_config=kv_cache_config,
+    )
+    assert len(reshaped["mxfp_attn"]) == 4
+    assert reshaped["mxfp_attn"][0].stride(0) == 1048576
+    assert len(reshaped["skip_attn"]) == 2
+    assert reshaped["skip_attn"][0].dtype == torch.bfloat16
+
+
 @pytest.mark.parametrize("head_size_v", [64, 128])
 def test_c8_mxfp_dense_end_to_end_spec_and_views_characterization(monkeypatch, head_size_v):
     """Pin pure C8-MXFP dense spec, page size, and reshaped view geometry."""
     vllm_config = _c8_mxfp_vllm_config()
     attn_module = SimpleNamespace(
         is_draft_layer=False,
-        get_kv_cache_spec=lambda _cfg: _plain_full_attention_spec(head_size_v),
+        get_kv_cache_spec=lambda _cfg: replace(_plain_full_attention_spec(head_size_v), dtype=torch.float8_e4m3fn),
         get_attn_backend=lambda: AscendC8MXFPAttentionBackend,
     )
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda _cfg, _type: {"attn": attn_module})

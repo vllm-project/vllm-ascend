@@ -916,7 +916,11 @@ class AscendModelSlimConfig(QuantizationConfig):
                 from ..methods.kv_cache.kv_c8 import AscendC8KVCacheAttentionMethod
 
                 scheme = AscendC8KVCacheAttentionMethod(self.quant_description, prefix)
-            elif self.enable_mxfp_c8_quant and self._is_full_attention_layer(layer):
+            elif (
+                self.enable_mxfp_c8_quant
+                and self._is_full_attention_layer(layer)
+                and getattr(layer, "kv_cache_dtype", None) != "auto"
+            ):
                 if self._has_mxfp_c8_recipe is False:
                     logger.warning_once(
                         "[quantization] --kv-cache-dtype mxfp8 is set but the checkpoint "
