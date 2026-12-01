@@ -247,6 +247,7 @@ TITLES = {
     "user_guide/feature_guide/netloader.md": {"en": "NetLoader", "zh": "NetLoader"},
     "user_guide/feature_guide/pipeline_parallel.md": {"en": "Pipeline Parallelism", "zh": "流水线并行"},
     "user_guide/feature_guide/quantization.md": {"en": "Quantization", "zh": "量化"},
+    "user_guide/feature_guide/qwen_shared_ple.md": {"en": "Shared Qwen PLE Table", "zh": "共享 Qwen PLE 表"},
     "user_guide/feature_guide/rfork.md": {"en": "RFork", "zh": "RFork"},
     "user_guide/feature_guide/sequence_parallelism.md": {"en": "Sequence Parallelism", "zh": "序列并行"},
     "user_guide/feature_guide/short_request_first.md": {
