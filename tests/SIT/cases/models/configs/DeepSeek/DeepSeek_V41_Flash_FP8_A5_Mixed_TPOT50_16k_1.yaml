@@ -67,6 +67,6 @@ test_cases:
         num_prompts: 256
         max_out_len: 1024
         batch_size: 64
-        baseline: 0
-        threshold: 0.95
+        baseline: 2000
+        threshold: 0.90
         tpot_threshold: 50
