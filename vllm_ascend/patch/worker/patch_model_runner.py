@@ -18,8 +18,8 @@ from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
 _ALLOW_SKIP_DRAFTS_ARG_INDEX = 8
 
 
-# TODO: Remove once upstream GPUModelRunner dispatches sharded PCP decode with
-# rank-local request counts.
+# TODO: Remove once upstream dispatches sharded PCP decode with rank-local request
+# counts and clears allow_skip_drafts when DP coordination is skipped.
 def dispatch_cg_and_sync_dp(cudagraph_manager, num_reqs, num_tokens, uniform_token_count, *args, **kwargs):
     vllm_config = getattr(cudagraph_manager, "vllm_config", None)
     parallel_config = vllm_config.parallel_config if vllm_config is not None else None
