@@ -9,6 +9,7 @@ from pathlib import Path
 _ROOT = Path(__file__).parents[3]
 _QSA_SOURCE = (_ROOT / "vllm_ascend/ops/triton/qwen4_exp/qsa.py").read_text()
 _SEGMENT_SOURCE = (_ROOT / "vllm_ascend/ops/triton/qwen4_exp/qsa_compressed_cache.py").read_text()
+_MODEL_QSA_SOURCE = (_ROOT / "vllm_ascend/models/qwen4_exp/qsa.py").read_text()
 
 
 def _function(source: str, name: str) -> tuple[ast.FunctionDef, str]:
@@ -170,3 +171,7 @@ def test_packed_int32_positions_are_accepted_with_int64_rope_cache() -> None:
     )
     assert "packed_payload is None and raw_positions.dtype != torch.int64" in function_source
     assert "raw_positions.stride(1) if packed_payload is not None else raw_positions.stride(2)" in function_source
+
+
+def test_packed_pcp_rows_bypass_the_legacy_position_rank_guard() -> None:
+    assert "packed_rows is not None or rope_position_cache is None or positions.ndim == 2" in _MODEL_QSA_SOURCE
