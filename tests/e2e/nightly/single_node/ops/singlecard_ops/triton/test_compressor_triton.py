@@ -477,6 +477,7 @@ def test_pack_pcp_c2_rows_observed_model_cases():
     path = os.environ.get("VLLM_PCP_C2_CASES_JSON")
     if path is None:
         pytest.skip("Set VLLM_PCP_C2_CASES_JSON to observed model cases before merge")
+        return
     with open(path) as handle:
         cases = json.load(handle)
     assert cases, "Observed model case list must not be empty"

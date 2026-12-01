@@ -7,6 +7,7 @@ import inspect
 import math
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from typing import Any, ClassVar
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
 
@@ -25,16 +26,21 @@ def _load_packing_module():
         return decorate(fn) if fn is not None else decorate
 
     utils = ModuleType("vllm.triton_utils")
-    utils.HAS_TRITON = False
-    utils.tl = SimpleNamespace(constexpr=object())
-    utils.triton = SimpleNamespace(
-        jit=jit,
-        autotune=lambda **kwargs: lambda fn: fn,
-        Config=MagicMock(),
-        cdiv=lambda value, divisor: (value + divisor - 1) // divisor,
+    utils.__dict__.update(
+        HAS_TRITON=False,
+        tl=SimpleNamespace(constexpr=object()),
+        triton=SimpleNamespace(
+            jit=jit,
+            autotune=lambda **kwargs: lambda fn: fn,
+            Config=MagicMock(),
+            cdiv=lambda value, divisor: (value + divisor - 1) // divisor,
+        ),
     )
     source = Path(__file__).resolve().parents[4] / "vllm_ascend/ops/triton/compressor/compressor_triton.py"
     spec = importlib.util.spec_from_file_location("_pack_pcp_c2_warmup_under_test", source)
+    assert spec is not None
+    assert spec.loader is not None
+
     module = importlib.util.module_from_spec(spec)
     with patch.dict("sys.modules", {"vllm.triton_utils": utils, spec.name: module}):
         spec.loader.exec_module(module)
@@ -42,6 +48,8 @@ def _load_packing_module():
 
 
 class TestPackPCPC2RowsWarmup(TestCase):
+    module: ClassVar[Any]
+
     @classmethod
     def setUpClass(cls):
         cls.module = _load_packing_module()
