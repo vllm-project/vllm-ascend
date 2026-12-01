@@ -84,6 +84,7 @@ from vllm_ascend.core.kv_cache_compat import (
 )
 from vllm_ascend.core.kv_cache_interface import (
     AscendIndexerKPoolTailSpec,
+    AscendMiniMaxM3Int8CacheSpec,
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
     get_kv_cache_compression_ratio,
@@ -1326,7 +1327,7 @@ def _allocate_kv_cache(
             k_size = kv_cache_tensor_size
             for layer_name in shared_names:
                 kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(k_size, alignment, device)
-        elif type(example_spec) is FullAttentionSpec and not enable_sfa(vllm_config):
+        elif type(example_spec) in (FullAttentionSpec, AscendMiniMaxM3Int8CacheSpec) and not enable_sfa(vllm_config):
             for layer_name in shared_names:
                 layer_spec = layer_kv_cache_spec[layer_name]
                 layer_size = kv_cache_config.num_blocks * layer_spec.page_size_bytes
@@ -1759,6 +1760,22 @@ def _reshape_mamba_kv_cache(
     )
 
 
+def _reshape_minimax_m3_int8_cache(
+    raw_cache: torch.Tensor, spec: AscendMiniMaxM3Int8CacheSpec, kernel_block_size: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    # Keep contiguous K, V and scale planes in the same registered allocation.
+    num_blocks = raw_cache.numel() // spec.page_size_bytes * (spec.block_size // kernel_block_size)
+    shape = (num_blocks, kernel_block_size, spec.num_kv_heads, spec.head_size)
+    kv_bytes = math.prod(shape)
+    key, value, scale = raw_cache.split((kv_bytes, kv_bytes, raw_cache.numel() - 2 * kv_bytes))
+    # The singleton scale lane gives Mooncake the usual HND block axes.
+    return (
+        key.view(shape),
+        value.view(shape),
+        scale.view(torch.float32).view(num_blocks, spec.num_kv_heads, kernel_block_size, 1),
+    )
+
+
 def _reshape_kv_cache_v2(
     attn_groups: Sequence[AttentionGroup],
     kv_cache_raw_tensors: dict[str, Any],
@@ -1795,6 +1812,12 @@ def _reshape_kv_cache_v2(
                 continue
 
             kv_cache_spec = layer_kv_cache_spec[layer_name]
+
+            if isinstance(kv_cache_spec, AscendMiniMaxM3Int8CacheSpec):
+                kv_caches[layer_name] = _reshape_minimax_m3_int8_cache(
+                    kv_cache_raw_tensors[layer_name], kv_cache_spec, kernel_block_size
+                )
+                continue
 
             if type(kv_cache_spec) is FullAttentionSpec and is_c8_mxfp_kv_quant(vllm_config):
                 raw_cache = kv_cache_raw_tensors[layer_name]

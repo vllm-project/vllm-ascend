@@ -3433,6 +3433,8 @@ For the PD deployments in Sections 5.3 and 5.4, keep Prefill's `--enforce-eager`
 
 The examples explicitly enable FlashComm1 and seven-token DSpark. On 950DT products, the PD main model uses FP8 KV cache while the DSpark draft uses BF16 KV cache. Preserve that distinction when tuning; the draft cache dtype is configured inside `--speculative-config`.
 
+On A3, the MiniMax-M3.1-Flash C8 checkpoint supports INT8 sparse KV cache and indexer cache with `MooncakeConnectorV2`. For direct Prefill-to-Decode transfer, select `MooncakeConnectorV2` on both roles using the [Mooncake V2 configuration](../features/pd_disaggregation_mooncake_multi_node.md#mooncake-v2-transfer-configuration). Set `--kv-cache-dtype int8` on both roles to use the checkpoint's V calibration, or `--kv-cache-dtype bfloat16` on both roles to use BF16. Keep the DSpark draft's `kv_cache_dtype` set to `bfloat16` in both modes. C8 requires CANN's INT8 sparse attention (`quantType=7`) and `MsaIndexScoreV2` operators.
+
 #### 9.2.2 Workload-Specific Tuning
 
 Change one parameter at a time and retain the command and benchmark result for each run. For general methods, refer to [Optimization and Tuning](../../developer_guide/performance_and_debug/optimization_and_tuning.md). For feature descriptions and configuration constraints, refer to the [Feature Matrix](../../user_guide/support_matrix/feature_matrix.md) and [Speculative Decoding Guide](../../user_guide/feature_guide/speculative_decoding.md#dspark).

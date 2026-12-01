@@ -1043,15 +1043,20 @@ class NPUPlatform(Platform):
         }
 
 
-def _configure_minimax_m3_a5_mixed_kv_cache(vllm_config: VllmConfig) -> None:
-    """Keep MiniMax-M3 GQA KV cache in BF16 on the A5 FP8 path."""
+def _configure_minimax_m3_mixed_kv_cache(vllm_config: VllmConfig) -> None:
+    """Keep MiniMax-M3 dense GQA caches in BF16 with quantized sparse KV."""
     model_config = vllm_config.model_config
     cache_config = vllm_config.cache_config
     if (
         model_config is None
         or cache_config is None
-        or cache_config.cache_dtype not in ("fp8", "fp8_e4m3")
-        or not get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION)
+        or (
+            cache_config.cache_dtype != "int8"
+            and (
+                cache_config.cache_dtype not in ("fp8", "fp8_e4m3")
+                or not get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION)
+            )
+        )
     ):
         return
 
@@ -1085,7 +1090,7 @@ def _configure_minimax_m3_a5_mixed_kv_cache(vllm_config: VllmConfig) -> None:
     skip_layers.extend(layer for layer in gqa_layer_ids if layer not in known_skip_layers)
     cache_config.kv_cache_dtype_skip_layers = skip_layers
     logger.info_once(
-        "Using BF16 KV cache for MiniMax-M3 GQA layers %s on Ascend A5; other layers retain the configured %s policy.",
+        "Using BF16 KV cache for MiniMax-M3 GQA layers %s; other layers retain the configured %s policy.",
         ", ".join(gqa_layer_ids),
         cache_config.cache_dtype,
     )
@@ -1138,7 +1143,7 @@ def _fix_incompatible_config(vllm_config: VllmConfig) -> None:
             )
             vllm_config.cache_config.calculate_kv_scales = False
 
-        _configure_minimax_m3_a5_mixed_kv_cache(vllm_config)
+        _configure_minimax_m3_mixed_kv_cache(vllm_config)
 
     # ==================== 3. MultiModal Config ====================
     multimodal_config = getattr(model_config, "multimodal_config", None) if model_config else None
