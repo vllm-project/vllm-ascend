@@ -317,11 +317,11 @@ class FixedRandomWeightSource(WeightSource):
 # DeepSeek-V4.1: geometry from the published checkpoint's safetensors headers
 # ---------------------------------------------------------------------------
 
-# Header cache and the checkpoint it is read from.  ``HF_ENDPOINT`` is honoured
-# so a mirror needs no bespoke plumbing.
+# Header cache and the checkpoint it is read from.  The readers below never
+# hardcode one host: ``HF_ENDPOINT`` (a mirror or an offline proxy) comes first,
+# then the public mirror, then huggingface.co.
 _DSV41_HEADER_CACHE = Path(os.environ.get("DSV41_HEADER_CACHE", "/tmp/dsv41_safetensors_headers"))
 _DSV41_HF_REPO = os.environ.get("DSV41_HF_REPO", "deepseek-ai/DeepSeek-V4.1-Flash")
-_DSV41_HF_ENDPOINT = os.environ.get("HF_ENDPOINT", "https://huggingface.co").rstrip("/")
 
 # Target size of one checkpoint shard written by the V4.1 ``write_checkpoint``.
 _DSV41_SHARD_BYTES = 4 << 30
@@ -412,33 +412,62 @@ def _dsv41_engram_table_shapes(text_config: dict[str, Any]) -> dict[str, tuple[i
     return shapes
 
 
+def _dsv41_endpoints() -> list[str]:
+    """Base URLs to read the checkpoint from, in the order they are tried.
+
+    ``HF_ENDPOINT`` wins when it is set, because that is where the caller wants
+    the bytes to come from.  ``hf-mirror.com`` comes before ``huggingface.co``:
+    CI runners reach the mirror but not the primary, and a 5xx from the primary
+    there is what turned this lane red.
+    """
+    configured = os.environ.get("HF_ENDPOINT", "").rstrip("/")
+    candidates = [configured] if configured else []
+    candidates += ["https://hf-mirror.com", "https://huggingface.co"]
+    endpoints: list[str] = []
+    for candidate in candidates:
+        if candidate and candidate not in endpoints:
+            endpoints.append(candidate)
+    return endpoints
+
+
 def _dsv41_http_get(
-    url: str,
+    path: str,
     *,
     headers: dict[str, str] | None = None,
     timeout: int = 180,
     limit: int | None = None,
 ) -> bytes:
-    """GET ``url``, reading at most ``limit`` bytes when one is given.
+    """GET ``path`` from the first endpoint that answers.
 
     ``stream=True`` matters even though a range request is what we send: a mirror
     that ignores ``Range`` answers 200 with the whole shard, and a non-streaming
     ``response.content`` would then pull a multi-gigabyte file into memory.
+
+    Each endpoint gets one attempt. The failures are collected so a lane that
+    cannot reach any of them reports which hosts were tried and why each failed,
+    instead of only the last error.
     """
     import requests
 
-    with requests.get(url, headers=headers, timeout=timeout, stream=True) as response:
-        response.raise_for_status()
-        if limit is None:
-            return response.content
-        chunks: list[bytes] = []
-        read = 0
-        for chunk in response.iter_content(chunk_size=1 << 16):
-            chunks.append(chunk)
-            read += len(chunk)
-            if read >= limit:
-                break
-        return b"".join(chunks)
+    failures: list[str] = []
+    for endpoint in _dsv41_endpoints():
+        url = f"{endpoint}/{path}"
+        try:
+            with requests.get(url, headers=headers, timeout=timeout, stream=True) as response:
+                response.raise_for_status()
+                if limit is None:
+                    return response.content
+                chunks: list[bytes] = []
+                read = 0
+                for chunk in response.iter_content(chunk_size=1 << 16):
+                    chunks.append(chunk)
+                    read += len(chunk)
+                    if read >= limit:
+                        break
+                return b"".join(chunks)
+        except Exception as exc:  # noqa: BLE001 - reported after every endpoint failed
+            failures.append(f"{endpoint}: {type(exc).__name__}: {exc}")
+    raise RuntimeError(f"could not read {path!r} from any checkpoint host: " + "; ".join(failures))
 
 
 def _dsv41_fetch_weight_map() -> dict[str, str]:
@@ -448,8 +477,8 @@ def _dsv41_fetch_weight_map() -> dict[str, str]:
     if cached.exists():
         return json.loads(cached.read_text())
 
-    url = f"{_DSV41_HF_ENDPOINT}/{_DSV41_HF_REPO}/resolve/main/model.safetensors.index.json"
-    weight_map = json.loads(_dsv41_http_get(url))["weight_map"]
+    path = f"{_DSV41_HF_REPO}/resolve/main/model.safetensors.index.json"
+    weight_map = json.loads(_dsv41_http_get(path))["weight_map"]
     cached.write_text(json.dumps(weight_map))
     return weight_map
 
@@ -470,10 +499,10 @@ def _dsv41_fetch_header(shard: str) -> dict:
     if cached.exists():
         return json.loads(cached.read_text())
 
-    url = f"{_DSV41_HF_ENDPOINT}/{_DSV41_HF_REPO}/resolve/main/{shard}"
+    path = f"{_DSV41_HF_REPO}/resolve/main/{shard}"
     header_len = 0
     for limit in (1 << 20, 8 << 20, 64 << 20):
-        raw = _dsv41_http_get(url, headers={"Range": f"bytes=0-{limit - 1}"}, limit=limit)
+        raw = _dsv41_http_get(path, headers={"Range": f"bytes=0-{limit - 1}"}, limit=limit)
         if len(raw) < 8:
             raise RuntimeError(f"{shard}: short range response ({len(raw)} bytes)")
         header_len = struct.unpack("<Q", raw[:8])[0]
