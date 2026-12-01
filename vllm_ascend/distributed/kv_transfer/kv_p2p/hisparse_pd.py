@@ -53,7 +53,7 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
         remote_tp_size,
         remote_dcp_size,
         transfer_entries_by_layer,
-        remote_metadata,
+        remote_metadata: "MooncakePPTransferMetadata",
         src_list,
         dst_list,
         length_list,
@@ -125,7 +125,7 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
         local_index,
         remote_index,
         remote_bases,
-        remote_metadata,
+        remote_metadata: "MooncakePPTransferMetadata",
         entries,
         *,
         local_dsts,
@@ -186,7 +186,9 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
                 tokens, row_bytes - first_component_bytes
             )
 
-    def _host_pull_components(self, spec, local_index, remote_index, bases, remote_metadata):
+    def _host_pull_components(
+        self, spec, local_index, remote_index, bases, remote_metadata: "MooncakePPTransferMetadata"
+    ):
         """Describe P's MLA components and their offsets within a D Host row."""
         if len(self.kv_caches_base_addr[local_index]) != 1 or len(bases) not in (1, 2):
             raise ValueError("HiSparse Pull requires one Host Source and one or two P components")
