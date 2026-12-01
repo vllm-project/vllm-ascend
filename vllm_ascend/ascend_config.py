@@ -340,6 +340,37 @@ class RejectionSamplerConfig:
 
 
 @config
+class TreeSpecDecodeConfig:
+    """Configuration for draft-tree speculative decoding on Ascend."""
+
+    mode: Literal["off", "chain", "comb"] = "off"
+    hybrid_attn: bool | None = None
+    graph_capture: bool = True
+    use_gdn: bool = True
+    use_attn: bool = True
+    tile_budget_override: int | None = None
+    static_comb_c1: bool = True
+
+    @property
+    def enabled(self) -> bool:
+        return self.mode != "off"
+
+    @property
+    def effective_hybrid_attn(self) -> bool:
+        if self.hybrid_attn is not None:
+            return self.hybrid_attn
+        return self.mode == "comb"
+
+    @model_validator(mode="after")
+    def _validate(self):
+        if self.tile_budget_override is not None and self.tile_budget_override < 1:
+            raise ValueError(
+                f"tree_spec_decode_config.tile_budget_override must be >= 1, got {self.tile_budget_override}"
+            )
+        return self
+
+
+@config
 class RlConfig:
     """Unified defaults for reinforcement-learning workloads.
 
@@ -586,6 +617,15 @@ class AscendConfig:
                 "posterior_threshold": 0.95,
                 "posterior_alpha": 0.4
             },
+            "tree_spec_decode_config": {
+                "mode": "off",
+                "hybrid_attn": null,
+                "graph_capture": true,
+                "use_gdn": true,
+                "use_attn": true,
+                "tile_budget_override": null,
+                "static_comb_c1": true
+            },
             "rl_config": {
                 "enabled": false,
                 "sleep_mode_extra_cleanup": false,
@@ -733,6 +773,7 @@ class AscendConfig:
     ascend_warmup_config: AscendWarmupConfig = dataclasses.field(default_factory=AscendWarmupConfig)
     eplb_config: EplbConfig = dataclasses.field(default_factory=EplbConfig)
     rejection_sampler_config: RejectionSamplerConfig = dataclasses.field(default_factory=RejectionSamplerConfig)
+    tree_spec_decode_config: TreeSpecDecodeConfig = dataclasses.field(default_factory=TreeSpecDecodeConfig)
     rl_config: RlConfig = dataclasses.field(default_factory=RlConfig)
     quantized_all_reduce_config: QuantizedAllReduceConfig = dataclasses.field(default_factory=QuantizedAllReduceConfig)
 
@@ -906,6 +947,14 @@ class AscendConfig:
 
         # enable_fused_mc2 enum + MiniMax mutex + multistream auto-disable
         assert self.enable_fused_mc2 in (0, 1), f"enable_fused_mc2 must be 0 or 1, got {self.enable_fused_mc2}"
+        if self.tree_spec_decode_config.enabled:
+            spec_cfg = getattr(vc, "speculative_config", None)
+            if spec_cfg is None:
+                raise ValueError("tree_spec_decode_config requires speculative_config to be enabled.")
+            if self.tree_spec_decode_config.mode == "comb" and getattr(spec_cfg, "enable_adaptive_verification", False):
+                raise ValueError(
+                    "tree_spec_decode_config.mode='comb' is mutually exclusive with enable_adaptive_verification."
+                )
         model_architectures = getattr(vc.model_config, "architectures", None) or []
         is_minimax_m3 = any(architecture.startswith("MiniMaxM3") for architecture in model_architectures)
         # dispatch_ffn_combine (enable_fused_mc2=1 after MegaMoe rollback) does not

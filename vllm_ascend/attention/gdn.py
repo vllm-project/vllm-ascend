@@ -708,28 +708,64 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             conv_head_num = (2 * self.num_k_heads + self.num_v_heads) // self.tp_size
 
         # 1.1: Process the multi-query part
+        _tree_rt = None
+        _tree_capturing = False
         if has_spec_decode:
+            from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+            from vllm_ascend.worker.v2.spec_decode.tree.runtime import get_active_tree_runtime
+
+            _rt = get_active_tree_runtime()
+            _tree_capturing = bool(_EXTRA_CTX.capturing)
+            if (
+                _rt is not None
+                and _rt.use_gdn
+                and attn_metadata.num_prefills == 0
+                and attn_metadata.num_decodes == 0
+                and (_rt.active or (_tree_capturing and _rt.enabled and _rt.graph_capture_enabled))
+            ):
+                _tree_rt = _rt
             spec_causal_conv1d_meta = attn_metadata.spec_decode_metadata.spec_causal_conv1d
             spec_query_start_loc_device = spec_causal_conv1d_meta.query_start_loc
             output_spec = torch.empty_like(mixed_qkv_spec)
-            conv_update = (
-                causal_conv1d_update_varlen
-                if attn_metadata.spec_decode_metadata.use_upstream_conv
-                else causal_conv1d_update
-            )
-            output_spec = conv_update(
-                mixed_qkv_spec,
-                self_kv_cache[0],
-                conv_weights_T,
-                bias=self.conv1d.bias,
-                activation="silu" if self.activation else None,
-                conv_state_indices=_normalize_causal_cache_indices(spec_causal_conv1d_meta.cache_indices),
-                num_accepted_tokens=spec_causal_conv1d_meta.num_accepted_tokens,
-                query_start_loc=spec_query_start_loc_device,
-                max_query_len=self.num_spec + 1,
-                null_block_id=0,
-                out=output_spec,
-            )
+            if _tree_rt is not None:
+                output_spec = _tree_rt.run_gdn_conv(
+                    self.prefix,
+                    mixed_qkv_spec,
+                    self_kv_cache[0],
+                    ssm_state,
+                    conv_weights_T,
+                    self.conv1d.bias,
+                    _normalize_causal_cache_indices(spec_causal_conv1d_meta.cache_indices),
+                    "silu" if self.activation else None,
+                    output_spec,
+                    prev_num_accepted=spec_causal_conv1d_meta.num_accepted_tokens,
+                    capturing=_tree_capturing,
+                )
+            else:
+                conv_update = (
+                    causal_conv1d_update_varlen
+                    if attn_metadata.spec_decode_metadata.use_upstream_conv
+                    else causal_conv1d_update
+                )
+                _c_idx = _normalize_causal_cache_indices(spec_causal_conv1d_meta.cache_indices)
+                _eff_n_acc = (
+                    _rt.get_stock_conv_num_accepted(_c_idx, spec_causal_conv1d_meta.num_accepted_tokens)
+                    if _rt is not None and _rt.enabled
+                    else spec_causal_conv1d_meta.num_accepted_tokens
+                )
+                output_spec = conv_update(
+                    mixed_qkv_spec,
+                    self_kv_cache[0],
+                    conv_weights_T,
+                    bias=self.conv1d.bias,
+                    activation="silu" if self.activation else None,
+                    conv_state_indices=_c_idx,
+                    num_accepted_tokens=_eff_n_acc,
+                    query_start_loc=spec_query_start_loc_device,
+                    max_query_len=self.num_spec + 1,
+                    null_block_id=0,
+                    out=output_spec,
+                )
             mixed_qkv_spec = output_spec
 
         # A head-sharded layer already sees every request in causal order.
@@ -865,7 +901,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 self.value_dim // self.tp_size,
                 self.head_k_dim,
                 self.head_v_dim,
-                allow_strided=fuse_recurrent,
+                allow_strided=fuse_recurrent and _tree_rt is None,
             )
         else:
             query_spec, key_spec, value_spec = None, None, None
@@ -905,7 +941,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         g_spec = beta_spec = None
         g_non_spec = beta_non_spec = None
 
-        if use_recoverssm:
+        if use_recoverssm or _tree_rt is not None:
             # Verify computes its own gates from the raw projections.
             a_spec, b_spec = a, b
             if is_mixed_batch:
@@ -937,7 +973,24 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
 
         # 2.1: Process the multi-query part
         if has_spec_decode:
-            if use_recoverssm:
+            if _tree_rt is not None:
+                assert a_spec is not None
+                assert b_spec is not None
+                core_attn_out_spec = _tree_rt.run_gdn_verify(
+                    self.prefix,
+                    self.A_log,
+                    a_spec,
+                    b_spec,
+                    self.dt_bias,
+                    query_spec,
+                    key_spec,
+                    value_spec,
+                    ssm_state,
+                    spec_state_indices_tensor,
+                    prev_num_accepted=spec_causal_conv1d_meta.num_accepted_tokens.to(torch.int32),
+                    capturing=_tree_capturing,
+                )
+            elif use_recoverssm:
                 assert a_spec is not None
                 assert b_spec is not None
                 core_attn_out_spec = gdn_recoverssm_verify(

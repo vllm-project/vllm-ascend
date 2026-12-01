@@ -1,0 +1,154 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# This file is a part of the vllm-ascend project.
+"""Greedy acceptance on ragged speculative draft trees.
+
+The root (position ``0``) is always accepted. Any subsequent position ``i > 0``
+is accepted iff its parent is accepted and ``draft_tokens[bos + i]`` equals
+``target_argmax[bos + parent[bos + i]]``. The accepted path is the root-to-node
+path of the deepest accepted position, breaking depth ties in favor of the
+earliest DFS position. On plain chains this reduces identically to standard
+sequential greedy verification.
+"""
+
+import torch
+
+from vllm_ascend.worker.v2.spec_decode.tree.shapes import (
+    D_MAX,
+    T_MAX,
+    ancestor_table,
+)
+
+
+def greedy_accept_tree(
+    draft_tokens: torch.Tensor,
+    parent: torch.Tensor,
+    target_argmax: torch.Tensor,
+    query_start_loc: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Reference CPU implementation of greedy draft-tree acceptance.
+
+    Returns:
+        ``(accepted_pos [B, D_MAX] int32 padded with -1, num_accepted [B] int32
+        including root, bonus [B] matching target_argmax.dtype)``.
+    """
+    qsl = query_start_loc.tolist()
+    rows = len(qsl) - 1
+    d, p, tgt = draft_tokens.tolist(), parent.tolist(), target_argmax.tolist()
+    accepted_pos = torch.full((rows, D_MAX), -1, dtype=torch.int32)
+    num_accepted = torch.zeros(rows, dtype=torch.int32)
+    bonus = torch.zeros(rows, dtype=target_argmax.dtype)
+    for r in range(rows):
+        bos, eos = qsl[r], qsl[r + 1]
+        if eos == bos:
+            continue
+        paths = {0: [0]}
+        best = [0]
+        for i in range(1, eos - bos):
+            pi = p[bos + i]
+            if pi in paths and d[bos + i] == tgt[bos + pi]:
+                paths[i] = paths[pi] + [i]
+                if len(paths[i]) > len(best):
+                    best = paths[i]
+        accepted_pos[r, : len(best)] = torch.tensor(best, dtype=torch.int32)
+        num_accepted[r] = len(best)
+        bonus[r] = tgt[bos + best[-1]]
+    return accepted_pos, num_accepted, bonus
+
+
+def greedy_accept_tree_device(
+    draft_tokens: torch.Tensor,
+    parent: torch.Tensor,
+    target_argmax: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    *,
+    anc: torch.Tensor | None = None,
+    depth: torch.Tensor | None = None,
+    t_max: int = T_MAX,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Zero-host-sync vectorized greedy tree acceptance (CPU or NPU).
+
+    Matches ``greedy_accept_tree`` bit-for-bit on chains, arbitrary DFS trees,
+    ragged batches, and empty requests. Passing precomputed device tensors
+    ``anc`` (``[T, D_MAX]``) and ``depth`` (``[T]``) avoids all host syncs.
+    """
+    device = draft_tokens.device
+    rows = query_start_loc.numel() - 1
+    if rows == 0:
+        return (
+            torch.empty((0, D_MAX), dtype=torch.int32, device=device),
+            torch.empty((0,), dtype=torch.int32, device=device),
+            torch.empty((0,), dtype=target_argmax.dtype, device=device),
+        )
+    if anc is None or depth is None:
+        if device.type != "cpu":
+            raise ValueError(
+                "anc and depth must be provided for non-CPU devices to avoid "
+                "host-device synchronization in the hot path."
+            )
+        anc, depth = ancestor_table(parent.cpu(), query_start_loc.cpu(), max_depth=D_MAX)
+        anc, depth = anc.to(device=device), depth.to(device=device)
+
+    bos = query_start_loc[:-1].to(torch.long)  # [B]
+    q_len = (query_start_loc[1:] - query_start_loc[:-1]).to(torch.long)  # [B]
+    slots = torch.arange(t_max, device=device, dtype=torch.long)  # [T_MAX]
+    valid = slots[None, :] < q_len[:, None]  # [B, T_MAX]
+
+    total = draft_tokens.numel()
+    if total == 0:
+        return (
+            torch.full((rows, D_MAX), -1, dtype=torch.int32, device=device),
+            torch.zeros((rows,), dtype=torch.int32, device=device),
+            torch.zeros((rows,), dtype=target_argmax.dtype, device=device),
+        )
+
+    flat_idx = (bos[:, None] + slots[None, :]).clamp(max=total - 1)  # [B, T_MAX]
+    draft_pad = draft_tokens[flat_idx]  # [B, T_MAX]
+    tgt_pad = target_argmax[flat_idx]  # [B, T_MAX]
+    parent_pad = parent[flat_idx].to(torch.long).clamp(min=0, max=t_max - 1)  # [B, T_MAX]
+    anc_pad = anc[flat_idx]  # [B, T_MAX, D_MAX]
+    depth_pad = depth[flat_idx].to(torch.long)  # [B, T_MAX]
+
+    tgt_at_parent = tgt_pad.gather(1, parent_pad)  # [B, T_MAX]
+    is_root = slots[None, :] == 0
+    edge_ok = valid & (is_root | (draft_pad == tgt_at_parent))  # [B, T_MAX]
+
+    # A node is accepted iff every ancestor along its root-to-node path is valid.
+    anc_clamped = anc_pad.clamp(min=0, max=t_max - 1).to(torch.long)
+    path_ok = edge_ok.gather(1, anc_clamped.view(rows, t_max * D_MAX)).view(rows, t_max, D_MAX)
+    node_accepted = valid & (path_ok | (anc_pad < 0)).all(dim=-1)  # [B, T_MAX]
+
+    # Maximize depth, breaking ties by earliest DFS index.
+    score = torch.where(
+        node_accepted,
+        (depth_pad + 1) * t_max + (t_max - 1 - slots[None, :]),
+        torch.full_like(depth_pad, -1),
+    )
+    best_node = score.argmax(dim=-1)  # [B]
+    has_any = node_accepted.any(dim=-1)  # [B]
+
+    best_depth = depth_pad.gather(1, best_node[:, None]).squeeze(1)
+    num_accepted = torch.where(
+        has_any,
+        (best_depth + 1).to(torch.int32),
+        torch.zeros(rows, dtype=torch.int32, device=device),
+    )
+
+    best_anc = anc_pad.gather(1, best_node[:, None, None].expand(rows, 1, D_MAX)).squeeze(1)
+    accepted_pos = torch.where(has_any[:, None], best_anc, torch.full_like(best_anc, -1))
+
+    best_bonus = tgt_pad.gather(1, best_node[:, None]).squeeze(1)
+    bonus = torch.where(has_any, best_bonus, torch.zeros_like(best_bonus))
+    return accepted_pos, num_accepted, bonus

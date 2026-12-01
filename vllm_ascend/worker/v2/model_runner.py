@@ -282,6 +282,34 @@ class NPUModelRunner(GPUModelRunner):
         # binds n-gram to the new state and selects Ascend implementations for
         # model-based methods through the Ascend factory.
         self.speculator: Any = None
+        tree_cfg = self.ascend_config.tree_spec_decode_config
+        self.tree_runtime: Any = None
+        if tree_cfg.enabled:
+            from vllm_ascend.worker.v2.spec_decode.tree.runtime import (
+                TreeVerifyRuntime,
+                set_active_tree_runtime,
+            )
+
+            self.tree_runtime = TreeVerifyRuntime(
+                self.device,
+                config=tree_cfg,
+                max_reqs=self.max_num_reqs,
+                max_tokens=self.max_num_tokens,
+            )
+            set_active_tree_runtime(self.tree_runtime)
+            if hasattr(self, "model_state") and hasattr(self.model_state, "prepare_inputs"):
+                _orig_ms_prepare = self.model_state.prepare_inputs
+                _rt_ms = self.tree_runtime
+
+                def _tree_ms_prepare_inputs(input_batch, req_states):
+                    out_dict = _orig_ms_prepare(input_batch, req_states)
+                    if out_dict and "positions" in out_dict and out_dict["positions"] is not None:
+                        if _rt_ms.active and _rt_ms.any_branched:
+                            _rt_ms.apply_tree_positions_mrope(out_dict["positions"])
+                    return out_dict
+
+                self.model_state.prepare_inputs = _tree_ms_prepare_inputs
+
         if self.speculative_config is not None and self.is_last_pp_rank:
             self.speculator = init_speculator(self.vllm_config, self.device, self.req_states)
             # Share the update stream between the target and draft graph managers.
@@ -1024,6 +1052,41 @@ class NPUModelRunner(GPUModelRunner):
             np.cumsum(num_logits, out=cu_num_logits_np[1:])
             cu_num_logits = async_copy_to_gpu(cu_num_logits_np, device=self.device)
 
+        _tree_comb_meta = None
+        if (
+            self.tree_runtime is not None
+            and self.tree_runtime.mode == "comb"
+            and num_draft_tokens_per_req is not None
+            and not batch_req_state.has_prefill
+            and num_reqs > 0
+        ):
+            (
+                num_draft_tokens_per_req,
+                num_scheduled_tokens_np,
+                total_num_draft_tokens,
+                _parents_per_req,
+                _is_branched,
+            ) = self.tree_runtime.apply_pending_plans(
+                req_ids,
+                num_draft_tokens_per_req,
+                num_scheduled_tokens_np,
+                self.req_states.draft_tokens,
+                idx_mapping,
+                num_bonus_tokens=num_bonus_tokens,
+            )
+            num_tokens = int(num_scheduled_tokens_np.sum())
+            num_tokens_after_padding = max(
+                num_tokens,
+                num_tokens_after_padding if batch_desc.cg_mode != CUDAGraphMode.NONE else num_tokens,
+            )
+            total_num_logits = num_reqs * num_bonus_tokens + total_num_draft_tokens
+            num_logits = num_draft_tokens_per_req + num_bonus_tokens
+            cu_num_logits_np = np.empty(num_reqs + 1, dtype=np.int32)
+            cu_num_logits_np[0] = 0
+            np.cumsum(num_logits, out=cu_num_logits_np[1:])
+            cu_num_logits = async_copy_to_gpu(cu_num_logits_np, device=self.device)
+            _tree_comb_meta = (_parents_per_req, _is_branched)
+
         adaptive_verification_manager = self.adaptive_verification
         adaptive_verification_active = (
             adaptive_verification_manager is not None and num_draft_tokens_per_req is not None
@@ -1164,6 +1227,8 @@ class NPUModelRunner(GPUModelRunner):
         # CPU upper bound on seq_lens (num_computed_tokens + num_scheduled_tokens).
         # Added by vLLM PR #40654 to avoid GPU->CPU sync for seq_lens.
         num_computed_tokens_np = self.req_states.num_computed_tokens_np[idx_mapping_np]
+        if _tree_comb_meta is not None:
+            self.input_buffers.seq_lens_np[:num_reqs] = num_computed_tokens_np + num_scheduled_tokens_np
         seq_lens_cpu_upper_bound_np = np.zeros(num_reqs_padded, dtype=np.int32)
         np.add(
             num_computed_tokens_np,
@@ -1225,6 +1290,14 @@ class NPUModelRunner(GPUModelRunner):
         if self.pcp_manager is not None:
             input_batch = self.pcp_manager.partition_batch(input_batch, batch_desc)
 
+        if _tree_comb_meta is not None and self.tree_runtime is not None:
+            _qsl_cpu = torch.from_numpy(input_batch.query_start_loc_np[: input_batch.num_reqs + 1]).to(torch.int32)
+            _pref_list = input_batch.num_computed_tokens_np[: input_batch.num_reqs].tolist()
+            if self.tree_runtime.prepare_comb_step(
+                _tree_comb_meta[0], _qsl_cpu, _pref_list, _tree_comb_meta[1], req_ids=list(input_batch.req_ids)
+            ):
+                self.tree_runtime.apply_tree_positions_1d(input_batch.positions)
+
         # For mla/sfa, update cos/sin. Here is for execute_model.
         update_cos_sin(input_batch.positions)
 
@@ -1239,7 +1312,22 @@ class NPUModelRunner(GPUModelRunner):
     ) -> AscendInputBatch:
         # vLLM #56456 added num_active_loras to prepare_inputs on main; it
         # only feeds FastPrefillHelper, which this Ascend path does not use.
-        return self._prepare_inputs_impl(scheduler_output, batch_req_state, batch_desc)
+        rt = self.tree_runtime
+        if rt is not None:
+            rt.active = False
+            rt.last_step_was_tree = False
+        input_batch = self._prepare_inputs_impl(scheduler_output, batch_req_state, batch_desc)
+        if rt is not None and rt.mode == "chain":
+            if input_batch.num_draft_tokens > 0 and not input_batch.has_prefill and input_batch.num_reqs > 0:
+                qsl_cpu = torch.from_numpy(input_batch.query_start_loc_np[: input_batch.num_reqs + 1]).to(torch.int32)
+                pref_list = input_batch.num_computed_tokens_np[: input_batch.num_reqs].tolist()
+                rt.prepare_chain_step(qsl_cpu, pref_list)
+            else:
+                rt.active = False
+        elif rt is not None and rt.mode == "comb":
+            if input_batch.has_prefill or input_batch.num_draft_tokens == 0:
+                rt.active = False
+        return input_batch
 
     def prepare_dummy_attn(
         self, input_batch: AscendInputBatch, valid_state_slots: bool = False
@@ -1272,9 +1360,34 @@ class NPUModelRunner(GPUModelRunner):
         return pad_size
 
     def sample(self, hidden_states, input_batch, grammar_output):
-        """Override GPUModelRunner.sample for lmhead TP: every rank must feed
-        compute_logits the same row count — pad up to ``_lmhead_tp_max_num_logits()``
-        and trim back; prompt_logprobs stays unsupported (same as V1)."""
+        """Override GPUModelRunner.sample for lmhead TP and greedy draft-tree acceptance."""
+        rt = self.tree_runtime
+        if (
+            rt is not None
+            and rt.active
+            and rt.mode == "comb"
+            and input_batch.num_draft_tokens > 0
+            and grammar_output is None
+            and not lmhead_tp_enable()
+        ):
+            from vllm.v1.worker.gpu.sample.output import SamplerOutput
+
+            sample_hidden_states = hidden_states[input_batch.logits_indices]
+            logits = self.model.compute_logits(sample_hidden_states)
+            max_cols = self.num_speculative_steps + 1
+            sampled_ids, num_sampled, num_rejected = rt.accept_tree_logits(
+                input_batch.input_ids, logits, max_sampled_cols=max_cols
+            )
+            sampler_output = SamplerOutput(
+                sampled_token_ids=sampled_ids,
+                logprobs_tensors=None,
+                num_nans=None,
+                num_sampled=num_sampled,
+                num_rejected=num_rejected,
+                sampling_mask_tensors=None,
+            )
+            return sampler_output, num_sampled, num_rejected
+
         if not lmhead_tp_enable():
             return super().sample(hidden_states, input_batch, grammar_output)
 
@@ -1525,6 +1638,19 @@ class NPUModelRunner(GPUModelRunner):
         draft_tokens=None,
     ):
         """Update device state and refresh exact CPU counts when required."""
+        rt = self.tree_runtime
+        if rt is not None:
+            if rt.active and not isinstance(num_sampled, int):
+                from vllm_ascend.worker.v2.spec_decode.tree.shapes import D_MAX
+
+                batch = rt.num_spec_reqs
+                if rt.mode == "comb" and rt.last_accepted_pos is not None and rt.last_num_accepted is not None:
+                    rt.commit_all(rt.last_accepted_pos, rt.last_num_accepted)
+                elif rt.mode == "chain":
+                    acc = torch.arange(D_MAX, device=self.device, dtype=torch.int32)[None, :].expand(batch, -1)
+                    rt.commit_all(acc.contiguous(), num_sampled[:batch])
+            else:
+                rt.finish_non_tree_step()
         if (
             self.use_pp
             and not self.is_last_pp_rank

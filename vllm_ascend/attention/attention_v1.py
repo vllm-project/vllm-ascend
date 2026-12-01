@@ -475,6 +475,29 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
 
 
 @dataclass(frozen=True, slots=True)
+class TreeFIAParamProvider:
+    layer_name: str | None
+
+    def resolve(self, attn_metadata) -> dict[str, Any]:
+        metadata = attn_metadata[self.layer_name]
+        from vllm_ascend.worker.v2.spec_decode.tree.runtime import (
+            TreeVerifyRuntime,
+            get_active_tree_runtime,
+        )
+
+        _rt = get_active_tree_runtime()
+        if _rt is not None and _rt.active and _rt.num_spec_reqs > 0:
+            _rt.attn_block_table = metadata.block_tables[: _rt.num_spec_reqs]
+        return {
+            "actual_seq_lengths": metadata.actual_seq_lengths_q,
+            "actual_seq_lengths_kv": TreeVerifyRuntime.compute_graph_prefix_lens(
+                metadata.actual_seq_lengths_q, metadata.seq_lens_list
+            ),
+            "block_table": metadata.block_tables,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class FIAParamProvider:
     layer_name: str | None
     sliding_window: int | None
@@ -1386,6 +1409,24 @@ class AscendAttentionBackendImpl(AttentionImpl):
 
         assert layer._k_scale_float == 1.0 and layer._v_scale_float == 1.0
         num_tokens = query.shape[0]
+        if key is not None and value is not None:
+            from vllm_ascend.worker.v2.spec_decode.tree.runtime import get_active_tree_runtime
+
+            _draft_rt = get_active_tree_runtime()
+            if _draft_rt is not None and _draft_rt.draft_split_kv.active:
+                if self.key_cache is None and kv_cache is not None and len(kv_cache) >= 2:
+                    self.key_cache, self.value_cache = kv_cache[0], kv_cache[1]
+                if self.key_cache is not None:
+                    return _draft_rt.run_draft_split_kv_attn(
+                        query,
+                        key,
+                        value,
+                        self.key_cache,
+                        self.value_cache,
+                        self.key_cache.shape[1],
+                        self.scale,
+                        output,
+                    )
         if attn_metadata is None:
             return output.fill_(0)
 
@@ -1401,6 +1442,120 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 and len(kv_cache) >= 2
             ):
                 self.key_cache, self.value_cache = kv_cache[0], kv_cache[1]
+
+        if (
+            not _EXTRA_CTX.is_draft_model
+            and key is not None
+            and value is not None
+            and self.key_cache is not None
+            and attn_metadata.num_prefills == 0
+            and attn_metadata.block_tables is not None
+        ):
+            from vllm_ascend.worker.v2.spec_decode.tree.runtime import get_active_tree_runtime
+
+            _rt = get_active_tree_runtime()
+            if _rt is not None and _EXTRA_CTX.capturing and _rt.enabled and _rt.graph_capture_enabled:
+                from vllm_ascend.ops.triton.spec_decode.tree_attn_merge import fused_tree_attn_merge
+
+                _lidx = _rt.register_attn_layer(layer.layer_name, self.key_cache, self.value_cache)
+                _ntok = int(attn_metadata.actual_seq_lengths_q[-1])
+                _nreq = len(attn_metadata.actual_seq_lengths_q)
+                _rt._attn_k_bufs[_lidx][:_ntok].copy_(key[:_ntok])
+                _rt._attn_v_bufs[_lidx][:_ntok].copy_(value[:_ntok])
+                _op_buf, _lse_buf = _rt.get_graph_scratch(_lidx, _ntok, self.num_heads, self.head_size, query.dtype)
+                _k_c3d = self.key_cache.view(self.key_cache.shape[0], self.key_cache.shape[1], -1)
+                _v_c3d = self.value_cache.view(self.value_cache.shape[0], self.value_cache.shape[1], -1)
+                _pref_kv = _rt.compute_graph_prefix_lens(
+                    attn_metadata.actual_seq_lengths_q, attn_metadata.seq_lens_list
+                )
+                _blk_sz = self.key_cache.shape[1]
+                _ws = get_capture_resource(
+                    _FIA_WORKSPACE_KEY,
+                    lambda: torch_npu._npu_fused_infer_attention_score_get_max_workspace(
+                        query=query[:_ntok],
+                        key=_k_c3d,
+                        value=_v_c3d,
+                        atten_mask=None,
+                        block_table=attn_metadata.block_tables,
+                        input_layout="TND",
+                        block_size=_blk_sz,
+                        actual_seq_lengths=attn_metadata.actual_seq_lengths_q,
+                        actual_seq_lengths_kv=_pref_kv,
+                        num_key_value_heads=self.num_kv_heads,
+                        num_heads=self.num_heads,
+                        scale=self.scale,
+                        sparse_mode=0,
+                        softmax_lse_flag=True,
+                    ),
+                    self._use_max_workspace_for_fia_graph,
+                )
+                register_task(
+                    torch_npu.npu_fused_infer_attention_score.out,
+                    {
+                        "query": query[:_ntok],
+                        "key": _k_c3d,
+                        "value": _v_c3d,
+                        "atten_mask": None,
+                        "block_table": attn_metadata.block_tables,
+                        "input_layout": "TND",
+                        "block_size": _blk_sz,
+                        "actual_seq_lengths": attn_metadata.actual_seq_lengths_q,
+                        "actual_seq_lengths_kv": _pref_kv,
+                        "num_key_value_heads": self.num_kv_heads,
+                        "num_heads": self.num_heads,
+                        "scale": self.scale,
+                        "sparse_mode": 0,
+                        "softmax_lse_flag": True,
+                        "workspace": _ws,
+                        "out": [_op_buf, _lse_buf],
+                    },
+                    TreeFIAParamProvider(self._layer_name),
+                )
+                fused_tree_attn_merge(
+                    q=query[:_ntok],
+                    k_new=key[:_ntok],
+                    v_new=value[:_ntok],
+                    out_prefix=_op_buf,
+                    lse_prefix=_lse_buf,
+                    tree_mask=_rt.tree_mask_i8[:_ntok],
+                    query_start_loc=_rt.qsl[: _nreq + 1],
+                    scale=self.scale,
+                    out=output[:_ntok],
+                )
+                return output
+            elif _rt is not None and not _EXTRA_CTX.capturing and _rt.active and _rt.use_attn:
+                if _rt.should_use_stock_fia_for_step():
+                    _rt._attn_committed_by_stock_fia = True
+                elif _rt.hybrid_attn and attn_metadata.slot_mapping is not None:
+                    _rt.run_attn_verify_hybrid(
+                        layer.layer_name,
+                        query,
+                        key,
+                        value,
+                        self.key_cache,
+                        self.value_cache,
+                        attn_metadata.block_tables,
+                        attn_metadata.slot_mapping,
+                        self.key_cache.shape[1],
+                        self.scale,
+                        attn_metadata.attn_mask,
+                        output,
+                    )
+                    return output
+                else:
+                    _rt.run_attn_verify(
+                        layer.layer_name,
+                        query,
+                        key,
+                        value,
+                        self.key_cache,
+                        self.value_cache,
+                        attn_metadata.block_tables,
+                        self.key_cache.shape[1],
+                        self.scale,
+                        output,
+                    )
+                    return output
 
         output_padded = None
         if key is not None and value is not None:
