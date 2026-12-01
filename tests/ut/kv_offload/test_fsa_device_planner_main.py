@@ -18,8 +18,10 @@ GRAPH = "vllm_ascend/worker/v2/aclgraph_utils.py"
 def load_methods(file, class_name, names, namespace):
     # Execute the production methods without importing the platform and CANN.
     tree = ast.parse((ROOT / file).read_text(encoding="utf-8"))
-    scope = tree if class_name is None else next(
-        node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == class_name
+    scope = (
+        tree
+        if class_name is None
+        else next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == class_name)
     )
     methods = [node for node in scope.body if isinstance(node, ast.FunctionDef) and node.name in names]
     assert len(methods) == len(names)
