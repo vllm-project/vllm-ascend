@@ -76,7 +76,7 @@ def _generate(model_path: str, speculative: bool, gaad: dict | None = None) -> l
         speculative_config=(
             {"method": "mtp", "num_speculative_tokens": NUM_SPECULATIVE_TOKENS} if speculative else None
         ),
-        **({} if gaad is None else {"additional_config": {"gaad": gaad}}),
+        additional_config={"gaad": gaad} if gaad is not None else {},
         compilation_config={
             "cudagraph_mode": "FULL_DECODE_ONLY",
             "cudagraph_capture_sizes": [1, NUM_SPECULATIVE_TOKENS + 1],
