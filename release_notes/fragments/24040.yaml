@@ -1,0 +1,8 @@
+pr: 24040
+entries:
+  - category: config
+    text: >-
+      HiSparse with AscendStore now requires host_rdma on A3 and device_urma
+      on Ascend 950. Replace host_tcp in the MemCache local configuration
+      before starting the combined service.
+    hardware: [A3, A5]

@@ -621,7 +621,7 @@ class MooncakeBackend(Backend):
         # pool allocation that the master has already made available for reuse.
         raise ValueError(
             "HiSparse with Mooncake is disabled because a timed-out PUT can overwrite another pool object "
-            "(kvcache-ai/Mooncake#4491). Set backend=memcache and configure the host_tcp protocol."
+            "(kvcache-ai/Mooncake#4491). Set backend=memcache and configure the transport for this device."
         )
 
     def register_buffer(self, buffers: list[BufferDescriptor]) -> None:

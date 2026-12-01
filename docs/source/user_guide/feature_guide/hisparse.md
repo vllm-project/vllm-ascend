@@ -170,7 +170,7 @@ A request served from the local prefix cache may leave both counters unchanged.
 | `kv_connector` / `kv_role` | In `--kv-transfer-config`, use `MultiConnector` with one `HiSparseConnector` and one `AscendStoreConnector`. Set `kv_role=kv_both` on the parent and both children. |
 | `backend` / `load_async` | In the AscendStore child's `kv_connector_extra_config`, set `backend=memcache` and `load_async=true`. |
 | `use_layerwise` / `discard_partial_chunks` | In the AscendStore child's `kv_connector_extra_config`, keep `use_layerwise=false` and `discard_partial_chunks=true` for whole-block transfers. |
-| `protocol` | Set to `host_tcp` in the MemCache local configuration. |
+| `ock.mmc.local_service.protocol` | In the MemCache local configuration, set `host_rdma` for A3 or `device_urma` for Ascend 950. |
 | `hisparse_config.eager_host_mirror` | Set to `true` in `--attention-config`, including for Prefill-only saves. |
 | `prefill_context_parallel_size` | Use `1`, or a larger size with the request-sharded decode configuration above. |
 

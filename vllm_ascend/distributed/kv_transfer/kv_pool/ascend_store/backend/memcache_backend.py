@@ -14,6 +14,7 @@ from vllm.config.utils import hash_config
 from vllm.distributed.utils import get_pp_indices
 from vllm.logger import logger
 
+from vllm_ascend.device import get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
     QOS_VALUE_MAX,
     QOS_VALUE_MIN,
@@ -92,15 +93,6 @@ def _get_memcache_protocol(*, reject_duplicates: bool = False) -> str | None:
                     # Keep first-match semantics for regular device_sdma lazy initialization.
                     return protocol
     return protocol
-
-
-def require_hisparse_host_tcp() -> None:
-    protocol = _get_memcache_protocol(reject_duplicates=True)
-    if protocol != "host_tcp":
-        raise ValueError(
-            f"HiSparse with AscendStore requires {_MEMCACHE_PROTOCOL_KEY}=host_tcp "
-            f"in MMC_LOCAL_CONFIG_PATH, got {protocol!r}."
-        )
 
 
 MEMCACHE_THREAD_START_WAIT_S = 0.1
@@ -394,7 +386,15 @@ class MemcacheBackend(Backend):
 
     @classmethod
     def validate_hisparse_colocated_config(cls) -> None:
-        require_hisparse_host_tcp()
+        expected_protocol = get_current_hardware_profile().hisparse_memcache_protocol
+        if expected_protocol is None:
+            raise ValueError("HiSparse with AscendStore is not supported on this device.")
+        protocol = _get_memcache_protocol(reject_duplicates=True)
+        if protocol != expected_protocol:
+            raise ValueError(
+                f"HiSparse with AscendStore requires {_MEMCACHE_PROTOCOL_KEY}={expected_protocol} "
+                f"in MMC_LOCAL_CONFIG_PATH, got {protocol!r}."
+            )
 
     def _get_registered(
         self, keys: list[str], addrs: list[list[int]], sizes: list[list[int]], *, memory_location: MemoryLocation
