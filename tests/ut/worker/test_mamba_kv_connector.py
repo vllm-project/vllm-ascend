@@ -190,3 +190,192 @@ def test_finish_execution_cleans_failed_copy_and_finishes_metadata(failed):
         # A failed load must not leave stale state to copy on a later hook.
         state.copy_state_after_kv_load()
         ctx.run_fused_precopy.assert_not_called()
+
+
+def _make_layerwise_metadata_lifecycle(monkeypatch, non_aggregating_parent=False):
+    """Use the real pre_forward binder and Store hooks with observable state."""
+    from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
+
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
+    from vllm_ascend.worker.v2.model_states import mamba_hybrid
+    from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState
+
+    memory = {"source": 7, "running": 0}
+    events = []
+    current = {"load": False}
+
+    class DecisionKernel:
+        def __getitem__(self, grid):
+            return lambda *args, **kwargs: events.append("decision")
+
+    def bulk_copy(*args):
+        events.append("bulk_copy")
+        memory["running"] = memory["source"]
+
+    def prepare_step(metadata):
+        events.append("bind")
+        current["load"] = any(r.load_spec is not None and r.load_spec.can_load for r in metadata.requests)
+
+    def layer_load():
+        if current["load"]:
+            events.append("layer_load")
+            memory["source"] = 42
+
+    worker = SimpleNamespace(
+        prepare_layerwise_step=prepare_step,
+        _extract_physical_layer_index=lambda name: 0,
+        wait_for_layer_load=layer_load,
+        dflash_draft_layer_names=(),
+    )
+    store = AscendStoreConnector.__new__(AscendStoreConnector)
+    store.__dict__.update(
+        use_layerwise=True,
+        backend_name="memcache",
+        requires_mamba_state_copy_after_layer_load=True,
+        requires_mamba_state_copy_after_load=False,
+        _connector_metadata=None,
+        _mamba_state=None,
+        _loaded_layer=None,
+        connector_worker=worker,
+        handle_preemptions=lambda metadata: None,
+    )
+    group = store
+    if non_aggregating_parent:
+        group = SimpleNamespace(
+            sub_connectors=[store],
+            prepare_mamba_state_copy=store.prepare_mamba_state_copy,
+            finish_mamba_state_copy=store.finish_mamba_state_copy,
+        )
+    state = AscendMambaHybridModelState.__new__(AscendMambaHybridModelState)
+    state.__dict__.update(
+        _align_mode=True,
+        _pending_bulk_copy=None,
+        _layerwise_mamba_copy=None,
+        _mamba_state_idx_gpu=None,
+        _mamba_src_col_gpu=None,
+        _mamba_src_off_gpu=None,
+        num_accepted_tokens_gpu=None,
+        device_metadata=Mock(),
+        _get_mamba_group_info=lambda cfg: (None, SimpleNamespace(block_size=384)),
+        _ensure_align_ctx=lambda *args: SimpleNamespace(run_fused_precopy=bulk_copy),
+        _get_layer_state_ranges=lambda cfg: {"linear_attn": (0, 1)},
+    )
+
+    def layer_copy(name):
+        events.append("layer_copy")
+        memory["running"] = memory["source"]
+        state._layerwise_mamba_copy.pending_layers.remove(name)
+
+    state.do_mamba_copy_for_layer = layer_copy
+    monkeypatch.setattr(mamba_hybrid, "preprocess_mamba_align_fused_kernel", DecisionKernel())
+    monkeypatch.setattr(mamba_hybrid, "has_kv_transfer_group", lambda: True)
+    monkeypatch.setattr(mamba_hybrid, "get_kv_transfer_group", lambda: group)
+    active = ActiveKVConnector.__new__(ActiveKVConnector)
+    active.__dict__.update(
+        kv_connector=store,
+        _disabled=False,
+        _build_load_kwargs=lambda *args: {},
+        # Layerwise start_load_kv prepares no payload; the layer hook loads it.
+        _start_load_kv=lambda: None,
+    )
+    wrapped = MambaCopyKVConnector(active, state.copy_state_after_kv_load)
+    batch = SimpleNamespace(num_reqs=1, idx_mapping=None, query_start_loc=None)
+
+    def step(has_load, full_replay=False, stale_load=None):
+        metadata = SimpleNamespace(
+            requests=[SimpleNamespace(load_spec=SimpleNamespace(can_load=True) if has_load else None)]
+        )
+        scheduler = SimpleNamespace(kv_connector_metadata=metadata, has_sync_kv_loads=has_load)
+        if stale_load is None:
+            assert not store.has_connector_metadata()
+        else:
+            # Async/deferred finalization can leave the preceding step bound.
+            store._connector_metadata = SimpleNamespace(
+                requests=[SimpleNamespace(load_spec=SimpleNamespace(can_load=stale_load))]
+            )
+        state.preprocess_state(batch, (), object(), None)
+        # Do not stop before the load: the regression must demonstrate that
+        # the checkpoint becomes 42 while a premature running copy stays 7.
+        running_before_bind = memory["running"]
+        wrapped.pre_forward(scheduler, batch, attn_metadata={} if full_replay else None)
+        if has_load:
+            deferred = state._layerwise_mamba_copy is not None
+            running_before_layer_load = memory["running"]
+            store.wait_for_layer_load("linear_attn")
+            assert memory == {"source": 42, "running": 42}
+            assert deferred
+            assert running_before_layer_load == 0
+        else:
+            # FULL no-load replay never calls Python attention layer hooks.
+            assert state._layerwise_mamba_copy is None
+            assert memory["running"] == memory["source"]
+        assert running_before_bind == 0
+        assert state._pending_bulk_copy is None
+        store.clear_connector_metadata()
+
+    return SimpleNamespace(
+        state=state, store=store, group=group, wrapped=wrapped, memory=memory, events=events, step=step
+    )
+
+
+@pytest.mark.parametrize("non_aggregating_parent", [False, True])
+def test_layerwise_copy_waits_for_current_step_metadata(monkeypatch, non_aggregating_parent):
+    # Both eager and piecewise execute the same real Python load/copy hooks.
+    case = _make_layerwise_metadata_lifecycle(monkeypatch, non_aggregating_parent)
+    case.step(True)
+    assert case.events == ["decision", "bind", "layer_load", "layer_copy"]
+    assert case.memory == {"source": 42, "running": 42}
+
+
+def test_full_no_load_copies_without_python_layer_hooks(monkeypatch):
+    case = _make_layerwise_metadata_lifecycle(monkeypatch)
+    case.step(False, full_replay=True)
+    assert case.events == ["decision", "bind", "bulk_copy"]
+    assert case.memory == {"source": 7, "running": 7}
+
+
+def test_layerwise_metadata_load_no_load_transitions(monkeypatch):
+    case = _make_layerwise_metadata_lifecycle(monkeypatch)
+    for index, has_load in enumerate((True, False, False, True)):
+        case.memory.update(source=7 + index, running=0)
+        start = len(case.events)
+        case.step(has_load, full_replay=not has_load)
+        assert case.events[start:] == (
+            ["decision", "bind", "layer_load", "layer_copy"] if has_load else ["decision", "bind", "bulk_copy"]
+        )
+
+
+def test_failed_layerwise_bind_drops_pending_copy(monkeypatch):
+    case = _make_layerwise_metadata_lifecycle(monkeypatch)
+    batch = SimpleNamespace(num_reqs=1, idx_mapping=None, query_start_loc=None)
+    case.state.preprocess_state(batch, (), object(), None)
+    assert case.state._pending_bulk_copy is not None
+    case.wrapped._connector.pre_forward = Mock(side_effect=RuntimeError("bind failed"))
+    with pytest.raises(RuntimeError, match="bind failed"):
+        case.wrapped.pre_forward(object())
+    case.state.finish_execution(failed=True)
+    case.state.copy_state_after_kv_load()
+    assert case.state._pending_bulk_copy is None
+    assert case.memory["running"] == 0
+
+
+def test_no_connector_keeps_immediate_mamba_copy(monkeypatch):
+    from vllm_ascend.worker.v2.model_states import mamba_hybrid
+
+    case = _make_layerwise_metadata_lifecycle(monkeypatch)
+    monkeypatch.setattr(mamba_hybrid, "has_kv_transfer_group", lambda: False)
+    batch = SimpleNamespace(num_reqs=1, idx_mapping=None, query_start_loc=None)
+    case.state.preprocess_state(batch, (), object(), None)
+    assert case.events == ["decision", "bulk_copy"]
+    assert case.memory["running"] == 7
+    assert case.state._pending_bulk_copy is None
+
+
+@pytest.mark.parametrize("previous_load,current_load", [(False, True), (True, False)])
+def test_stale_metadata_does_not_choose_current_copy_path(monkeypatch, previous_load, current_load):
+    case = _make_layerwise_metadata_lifecycle(monkeypatch)
+    case.step(current_load, full_replay=not current_load, stale_load=previous_load)
+    assert case.events == (
+        ["decision", "bind", "layer_load", "layer_copy"] if current_load else ["decision", "bind", "bulk_copy"]
+    )
+    assert case.memory["running"] == (42 if current_load else 7)

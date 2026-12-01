@@ -120,7 +120,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         super().__init__(*args, **kwargs)
         self._layerwise_mamba_copy: _LayerwiseMambaCopyState | None = None
         self._layer_state_ranges: dict[str, tuple[int, int]] | None = None
-        self._pending_bulk_copy: tuple[MambaSpecDecodeGPUContext, int, torch.Tensor] | None = None
+        self._pending_bulk_copy: tuple[MambaSpecDecodeGPUContext, int, torch.Tensor, KVCacheConfig] | None = None
 
     def _get_aligned_state_index_views(self, indices: torch.Tensor) -> tuple[torch.Tensor, ...]:
         # The gather refreshes values in fixed storage. Reuse only row views;
@@ -325,17 +325,15 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             BLOCK_SIZE=_PREPROCESS_BLOCK_SIZE,
             MAMBA_BLOCK_SIZE=mamba_spec.block_size,
         )
-        if self._prepare_layerwise_mamba_copy(ctx, num_reqs, input_batch.idx_mapping, kv_cache_config):
-            # Per-layer copies are executed by the connector right after each
-            # layer's KV load finishes (do_mamba_copy_for_layer).
-            return
         if has_kv_transfer_group() and needs_mamba_state_copy_after_load(get_kv_transfer_group()):
-            # Sync KV loads run later in KVConnector.pre_forward. Keep the
-            # decision kernel above before attention metadata construction,
-            # but copy the loaded state only after pre_forward has completed.
+            # pre_forward binds this step's metadata after attention metadata
+            # construction. Decide layerwise versus bulk only after that bind;
+            # missing metadata here does not mean this step has no remote load.
             if self._pending_bulk_copy is not None:
                 raise RuntimeError("Previous Mamba bulk copy was not consumed")
-            self._pending_bulk_copy = (ctx, num_reqs, input_batch.idx_mapping)
+            self._pending_bulk_copy = (ctx, num_reqs, input_batch.idx_mapping, kv_cache_config)
+            return
+        if self._prepare_layerwise_mamba_copy(ctx, num_reqs, input_batch.idx_mapping, kv_cache_config):
             return
         ctx.run_fused_precopy(
             num_reqs,
@@ -351,7 +349,12 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         if pending is None:
             return
         self._pending_bulk_copy = None
-        ctx, num_reqs, idx_mapping = pending
+        ctx, num_reqs, idx_mapping, kv_cache_config = pending
+        # The connector has now bound the current step and prepared its loads.
+        # A loadable layer copies after its wait hook; no-load FULL replay has
+        # no Python layer hooks and must perform the bulk copy here instead.
+        if self._prepare_layerwise_mamba_copy(ctx, num_reqs, idx_mapping, kv_cache_config):
+            return
         ctx.run_fused_precopy(
             num_reqs,
             self._mamba_state_idx_gpu,
