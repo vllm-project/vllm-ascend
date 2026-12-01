@@ -145,18 +145,10 @@ trigger the full suite; changes to `test_config.yaml` still do.
 
 ### UT Routing
 
-No decorator is needed. UT runner routing is determined by path:
-
-| Directory pattern | Runner |
-|-------------------|--------|
-| `tests/ut/<module>/` | CPU |
-| `tests/ut/<module>/a2/` | A2 NPU x1 |
-| `tests/ut/<module>/a2_2/` | A2 NPU x2 |
-| `tests/ut/<module>/a3_2/` | A3 NPU x2 |
-| `tests/ut/<module>/a3_4/` | A3 NPU x4 |
-| `tests/ut/<module>/310p/` | 310P NPU x1 |
-
-`tests/ut/_310p/` is intentionally not treated as `310p/`; it runs on CPU in mock mode.
+All unit tests run on CPU with device functions mocked. No decorator or
+routing configuration is needed: `select_tests.py` picks up every test file
+under `tests/ut/` into the CPU batch. `tests/ut/_310p/` holds 310P-specific
+unit tests, which also run on CPU in mock mode.
 
 ### E2E Routing
 
@@ -176,18 +168,12 @@ declared in `.github/workflows/scripts/e2e_runners.yaml`:
 
 ## Adding a New UT Test
 
-1. Put the test in the right directory:
+1. Put the test in the directory that mirrors the source module it covers:
+   `tests/ut/<module>/test_foo.py` (e.g. `vllm_ascend/worker/worker.py` -->
+   `tests/ut/worker/test_worker.py`).
 
-   - CPU: `tests/ut/<module>/test_foo.py`
-   - A2 x1: `tests/ut/<module>/a2/test_foo.py`
-   - A2 x2: `tests/ut/<module>/a2_2/test_foo.py`
-   - A3 x2: `tests/ut/<module>/a3_2/test_foo.py`
-   - A3 x4: `tests/ut/<module>/a3_4/test_foo.py`
-   - 310P x1: `tests/ut/<module>/310p/test_foo.py`
-
-The directory determines the runner. No configuration change is needed: the
-precision-testing recommendation and `--all-tests` mode pick the file up
-automatically from the test tree.
+No configuration change is needed: the precision-testing recommendation and
+`--all-tests` mode pick the file up automatically from the test tree.
 
 ## Adding a New E2E Test
 
@@ -219,7 +205,7 @@ Then run it with `select_tests.py --curated a5` (optionally combined with
 
 ```bash
 # Route based on a recommended test list (mirrors the PR precision flow)
-printf 'tests/ut/test_envs.py\ntests/e2e/pull_request/attention/test_mla_precision.py\n' > /tmp/recommended.txt
+printf 'tests/ut/config/test_envs.py\ntests/e2e/pull_request/attention/test_mla_precision.py\n' > /tmp/recommended.txt
 python3 .github/workflows/scripts/select_tests.py --test-list-file /tmp/recommended.txt
 
 # Run a specific subset of e2e tests (mirrors the /e2e slash command)
