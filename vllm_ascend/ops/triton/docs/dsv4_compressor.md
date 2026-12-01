@@ -91,20 +91,3 @@ ACLGraph. FP32 projected state uses `rtol=2^-10, atol=2^-16`.
 pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_deepseek_v4_compressor_from_projected.py
 pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_deepseek_v4_compressor_lora.py
 ```
-
-## Performance measurement
-
-Run the module benchmark on one NPU from the repository root:
-
-```bash
-python benchmarks/benchmark_dsv4_compressor.py
-```
-
-The benchmark uses BF16 TP1, hidden size 4096, three requests of 128 tokens,
-and all three production compressor shapes. It checks unchanged fused outputs
-without LoRA, compares zero-adapter outputs with the fused operator, and confirms
-that nonzero adapters affect only their requests. It reports synchronized module
-wall-clock latency after ten warmup calls and thirty measured calls. The
-adapter-aware path includes unfused FP32 projections, Punica, and pooling;
-it costs more than the original fused path. These measurements do not represent
-full-model throughput or latency.
