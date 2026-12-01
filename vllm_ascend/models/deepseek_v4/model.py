@@ -92,13 +92,15 @@ from vllm.v1.kv_cache_interface import KVCacheSpec
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.dsa_v1 import AscendDSAImpl, OProjBufferPool
 from vllm_ascend.core.kv_cache_interface import AscendSlidingWindowMLASpec
+from vllm_ascend.lora.utils import register_lora_wrappers
 from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_padding_mask,
     sp_reduce_scatter,
     sp_shard,
 )
-from vllm_ascend.models.deepseek_v4.compressor import Compressor
+from vllm_ascend.models.deepseek_v4.compressor import AscendCompressorLinearWithLoRA, Compressor
+from vllm_ascend.models.deepseek_v4.grouped_wo_a import AscendDeepseekV4GroupedWoA, AscendDeepseekV4GroupedWoAWithLoRA
 from vllm_ascend.models.deepseek_v4.indexer import DeepseekV4Indexer
 from vllm_ascend.ops.dsa import AscendDeepseekSparseAttention, DSAModules
 from vllm_ascend.ops.rope_dsv4 import ComplexExpRotaryEmbedding
@@ -546,7 +548,7 @@ class DeepseekV4Attention(nn.Module):
             return_bias=False,
         )
         self.kv_norm = RMSNorm(self.head_dim, self.norm_eps)
-        self.wo_a = ColumnParallelLinear(
+        self.wo_a = AscendDeepseekV4GroupedWoA(
             self.n_heads * self.head_dim // self.n_groups,
             self.n_groups * config.o_lora_rank,
             bias=False,
@@ -678,6 +680,7 @@ class DeepseekV4Attention(nn.Module):
             quant_config=quant_config,
             # prefix=f'{prefix}.attn',
             prefix=f"{prefix}",
+            output_projection_owner=self,
         )
 
     def forward(
@@ -1124,6 +1127,8 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
         # Set MoE hyperparameters
         self.num_moe_layers = self.config.num_hidden_layers
         self.set_moe_parameters()
+        if vllm_config.lora_config is not None:
+            register_lora_wrappers(AscendCompressorLinearWithLoRA, AscendDeepseekV4GroupedWoAWithLoRA)
 
     def set_moe_parameters(self):
         self.expert_weights = []
