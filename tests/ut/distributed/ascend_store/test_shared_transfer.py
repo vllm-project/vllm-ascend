@@ -19,6 +19,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     RequestTracker,
     block_hash_to_str,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout import PoolObject, PoolRange
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer import (
     SharedPoolTransfer,
     _certified_shared_slots,
@@ -34,7 +35,6 @@ from .test_shared_layout import attention
 
 @pytest.mark.parametrize("cancel", [False, True])
 def test_pd_live_state_waits_for_copy_before_finish_or_cancel(monkeypatch, cancel):
-    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout import PoolObject, PoolRange
     from vllm_ascend.distributed.kv_transfer.pd_pool.worker import PoolPDWorker
 
     copying, proceed, returned = threading.Event(), threading.Event(), threading.Event()
@@ -666,10 +666,7 @@ def test_prefetch_window_tracks_execution_and_counts_layers_without_loads(monkey
     owners = ("first", "no-read", "third", "fourth", "fifth", "sixth")
     reader._prefetch_order = reader._prefetch_groups = tuple(frozenset({owner}) for owner in owners)
     request = SimpleNamespace(block_ids_by_group=[])
-    plan = SimpleNamespace(
-        range_index=None,
-        ranges=tuple(SimpleNamespace(owner=owner, address=1000, size=16) for owner in owners if owner != "no-read"),
-    )
+    plan = PoolObject("test", 80, 0, tuple(PoolRange(owner, 1000, 0, 16) for owner in owners if owner != "no-read"))
     reader.loads.append((request, SimpleNamespace(plans=(plan,))))
     started, resume = threading.Event(), threading.Event()
     calls = []
@@ -711,9 +708,7 @@ def test_prefetch_window_stops_at_a_synchronous_demand_load(monkeypatch):
     reader._prefetch_order = tuple(frozenset({owner}) for owner in owners)
     reader._prefetch_groups = tuple(bundle for bundle in reader._prefetch_order if "sync" not in bundle)
     request = SimpleNamespace(block_ids_by_group=[])
-    plan = SimpleNamespace(
-        range_index=None, ranges=tuple(SimpleNamespace(owner=owner, address=1000, size=16) for owner in owners)
-    )
+    plan = PoolObject("test", 64, 0, tuple(PoolRange(owner, 1000, 0, 16) for owner in owners))
     reader.loads.append((request, SimpleNamespace(plans=(plan,))))
     calls = []
     reader.io.copy = lambda _session, bundle: calls.append(next(iter(bundle)))

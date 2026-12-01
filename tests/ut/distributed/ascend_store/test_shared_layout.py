@@ -15,7 +15,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout impo
 from .test_shared_io import MemoryBackend
 
 
-def attention(tp, rank, *, source, block=4, chunk=2):
+def attention(tp, rank, *, source, block=4, chunk=2, num_blocks=3):
     heads = 8 // tp
     spec = FullAttentionSpec(block_size=block, num_kv_heads=heads, head_size=3, head_size_v=5, dtype=torch.float32)
     caches = {}
@@ -23,9 +23,11 @@ def attention(tp, rank, *, source, block=4, chunk=2):
         tensors = []
         for component, width in enumerate((3, 5)):
             # Two kernel pages per scheduler block, including page gaps.
-            physical = torch.full((6, heads, 2, width + 2), -99.0)
+            physical = torch.full((2 * num_blocks, heads, 2, width + 2), -99.0)
             # Padding is only between physical pages, not inside content.
-            cache = physical.as_strided((6, heads, 2, width), (heads * 2 * (width + 2), 2 * width, width, 1))
+            cache = physical.as_strided(
+                (2 * num_blocks, heads, 2, width), (heads * 2 * (width + 2), 2 * width, width, 1)
+            )
             if source:
                 for kernel in range(2):
                     for h in range(heads):
@@ -50,7 +52,7 @@ def attention(tp, rank, *, source, block=4, chunk=2):
         hash_block_size=2,
         cache_prefix="weights-v1",
     )
-    layout.register(caches, 3)
+    layout.register(caches, num_blocks)
     return layout, caches
 
 
@@ -150,22 +152,36 @@ def test_gdn_uses_upstream_component_split_with_page_padding(monkeypatch, orient
         get_conv_state_layout.cache_clear()
 
 
-def test_reused_physical_pages_share_geometry_without_reusing_keys():
-    layout, _ = attention(2, 0, source=True)
-    first = layout.objects(0, 1, "first")
-    reused = layout.objects(4, 1, "second")
-    next_chunk = layout.objects(2, 1, "first")
-    next_page = layout.objects(0, 2, "first")
-    for a, b, c, d in zip(first, reused, next_chunk, next_page, strict=True):
-        assert a.key != b.key and a.size == b.size
-        assert a.ranges is b.ranges
-        assert a.owner_bounds is b.owner_bounds
-        for owner, start, size in a.owner_bounds:
-            parts = [part for part in a.ranges if part.owner == owner]
-            assert start == min(part.address for part in parts)
-            assert start + size == max(part.address + part.size for part in parts)
-        assert a.ranges != c.ranges and a.ranges != d.ranges
-    assert layout._cached_ranges.cache_info().hits == 1
+@pytest.mark.parametrize("num_blocks", [1, 5])
+def test_full_block_template_matches_registered_ranges(num_blocks):
+    layout, caches = attention(2, 0, source=False, num_blocks=num_blocks)
+    for offset in range(0, layout.block_size, layout.chunk_size):
+        chunks = [(offset, offset + layout.chunk_size)] * len(layout.local_shards)
+        for block_id in range(num_blocks):
+            addresses, sizes, _ = layout.layout.prepare_values(chunks, [block_id], layout.local_shards)
+            plans = layout.objects(offset, block_id, "first")
+            reused = layout.objects(offset + layout.block_size, block_id, "second")
+            for plan, other, bases, lengths in zip(plans, reused, addresses, sizes, strict=True):
+                assert plan.key != other.key and plan.ranges == other.ranges
+                assert plan.range_index is other.range_index
+                cursor = 0
+                for part, base, length in zip(plan.ranges, bases, lengths, strict=True):
+                    assert (part.address, part.offset, part.size) == (base, cursor, length)
+                    assert any(
+                        cache.data_ptr() <= base < cache.data_ptr() + cache.untyped_storage().nbytes()
+                        for cache in caches[part.owner]
+                    )
+                    cursor += length
+                assert cursor == plan.size
+                for part in plan.ranges:
+                    assert any(
+                        owner == part.owner and start <= part.address and part.address + part.size <= start + size
+                        for owner, start, size in plan.owner_bounds
+                    )
+                for owner, start, size in plan.owner_bounds:
+                    parts = [p for p in plan.ranges if p.owner == owner]
+                    assert any(p.address == start for p in parts)
+                    assert any(p.address + p.size == start + size for p in parts)
 
 
 def test_schema_and_invalid_layout_do_not_silently_alias():

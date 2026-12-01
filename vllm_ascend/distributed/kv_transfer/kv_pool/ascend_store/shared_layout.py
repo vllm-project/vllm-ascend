@@ -12,7 +12,6 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from functools import cached_property, lru_cache
 
 import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.layout import (
@@ -27,12 +26,16 @@ from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec, MLAAttentio
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import KeyMetadata, PoolKey
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class PoolRange:
     owner: str
     address: int
     offset: int
     size: int
+    block_stride: int = 0
+
+    def address_at(self, block_id: int) -> int:
+        return self.address + block_id * self.block_stride
 
 
 @dataclass(frozen=True)
@@ -40,21 +43,59 @@ class PoolObject:
     key: str
     size: int
     block_id: int
-    ranges: tuple[PoolRange, ...]
-    owner_bounds: tuple[tuple[str, int, int], ...] = field(default=(), compare=False, repr=False)
+    segments: tuple[PoolRange, ...]
     range_index: PoolRangeIndex | None = field(default=None, compare=False, repr=False)
+    bound_segments: tuple[PoolRange, ...] = field(default=(), compare=False, repr=False)
+
+    @property
+    def ranges(self) -> tuple[PoolRange, ...]:
+        """Concrete addresses for inspection and the ungrouped prefetch fallback."""
+        if self.range_index is None:
+            return self.segments
+        return tuple(PoolRange(p.owner, p.address_at(self.block_id), p.offset, p.size) for p in self.segments)
+
+    @property
+    def owner_bounds(self) -> tuple[tuple[str, int, int], ...]:
+        return tuple((p.owner, p.address_at(self.block_id), p.size) for p in self.bound_segments)
 
 
 @dataclass(frozen=True)
 class PoolRangeIndex:
-    ranges: tuple[PoolRange, ...]
+    by_owner: Mapping[str, tuple[int, ...]]
 
-    @cached_property
-    def by_owner(self) -> Mapping[str, tuple[int, ...]]:
+    @classmethod
+    def from_owners(cls, owners):
         indices: dict[str, list[int]] = {}
-        for index, part in enumerate(self.ranges):
-            indices.setdefault(part.owner, []).append(index)
-        return {owner: tuple(values) for owner, values in indices.items()}
+        for index, owner in enumerate(owners):
+            indices.setdefault(owner, []).append(index)
+        return cls({owner: tuple(values) for owner, values in indices.items()})
+
+
+@dataclass(frozen=True)
+class _ShardTemplate:
+    segments: tuple[PoolRange, ...]
+    size: int
+    index: PoolRangeIndex
+    bounds: tuple[PoolRange, ...]
+
+    @classmethod
+    def from_pages(cls, first, last, last_block):
+        segments = []
+        bounds = {}
+        offset = 0
+        for (owner, base, size), (last_owner, address, last_size) in zip(first, last, strict=True):
+            stride, remainder = divmod(address - base, last_block or 1)
+            if (owner, size) != (last_owner, last_size) or remainder:
+                raise ValueError("Store range geometry must be affine in the physical block index")
+            segments.append(PoolRange(owner, base, offset, size, stride))
+            # Components with equal stride move together in every physical slot.
+            lo, hi = bounds.get((owner, stride), (base, base + size))
+            bounds[owner, stride] = min(lo, base), max(hi, base + size)
+            offset += size
+        owner_bounds = tuple(PoolRange(owner, lo, 0, hi - lo, stride) for (owner, stride), (lo, hi) in bounds.items())
+        if any(part.size <= 0 for part in segments):
+            owner_bounds = ()
+        return cls(tuple(segments), offset, PoolRangeIndex.from_owners(part.owner for part in segments), owner_bounds)
 
 
 class RequestStateLayout:
@@ -226,9 +267,6 @@ def _mla_components(spec, caches, num_blocks):
     if not components:
         raise ValueError("MLA cache has no persistent components")
     return components
-
-
-_MAX_CACHED_RANGES_PER_LAYOUT = 262_144
 
 
 class SharedPoolLayout:
@@ -415,72 +453,41 @@ class SharedPoolLayout:
         if self.mla:
             self._initialize_layout(tuple(spec for parts in self.component_views.values() for spec, _ in parts))
         self.layout.register_kv_caches(views, num_blocks)
-        self._owners_by_offset = self._validate_layer_ranges(layer_layouts, num_blocks)
-        # Cache immutable addresses and sizes for this registered allocator.
-        # Bound the number of retained ranges even for a wide layer group.
-        max_ranges = max(sum(map(len, owners)) for owners in self._owners_by_offset.values())
-        cache_entries = min(
-            num_blocks * (self.block_size // self.chunk_size), _MAX_CACHED_RANGES_PER_LAYOUT // max(1, max_ranges)
-        )
-        self._cached_ranges = lru_cache(maxsize=cache_entries)(self._ranges_for_chunk)
-        self.num_blocks = num_blocks
-
-    def _validate_layer_ranges(self, layer_layouts, num_blocks):
-        result = {}
+        self._templates = {}
+        last_block = num_blocks - 1
         for offset in range(0, self.block_size, self.chunk_size):
             chunks = [(offset, offset + self.chunk_size)] * len(self.local_shards)
-            # Address templates are affine in the local block index. Check
-            # both ends of the registered range for each chunk and shard.
-            for block_id in {0, num_blocks - 1}:
-                addresses, sizes, _ = self.layout.prepare_values(chunks, [block_id], self.local_shards)
-                actual = [[] for _ in self.local_shards]
-                owners = [[] for _ in self.local_shards]
-                for name, layout in layer_layouts.items():
-                    layer_addrs, layer_sizes, _ = layout.prepare_values(chunks, [block_id], self.local_shards)
-                    for index, (addrs, lens) in enumerate(zip(layer_addrs, layer_sizes, strict=True)):
-                        actual[index].extend(zip(addrs, lens, strict=True))
-                        owners[index].extend([name] * len(addrs))
-                expected = [list(zip(addrs, lens, strict=True)) for addrs, lens in zip(addresses, sizes, strict=True)]
-                if actual != expected or (offset in result and owners != result[offset]):
-                    raise ValueError("Layer ranges disagree with the group's object byte order")
-                result[offset] = owners
-        return result
+            first = self._layer_ranges(layer_layouts, chunks, 0)
+            last = self._layer_ranges(layer_layouts, chunks, last_block) if last_block else first
+            self._templates[offset] = tuple(
+                _ShardTemplate.from_pages(first_shard, last_shard, last_block)
+                for first_shard, last_shard in zip(first, last, strict=True)
+            )
+        self.num_blocks = num_blocks
+
+    def _layer_ranges(self, layer_layouts, chunks, block_id):
+        # The public StoreLayout API supplies the physical addresses. Check that
+        # concatenating its per-layer descriptors preserves the full object order.
+        grouped = [[] for _ in self.local_shards]
+        for owner, layout in layer_layouts.items():
+            addresses, sizes, _ = layout.prepare_values(chunks, [block_id], self.local_shards)
+            for shard, bases, lengths in zip(grouped, addresses, sizes, strict=True):
+                shard.extend((owner, int(base), int(size)) for base, size in zip(bases, lengths, strict=True))
+        addresses, sizes, _ = self.layout.prepare_values(chunks, [block_id], self.local_shards)
+        for shard, bases, lengths in zip(grouped, addresses, sizes, strict=True):
+            if [(base, size) for _, base, size in shard] != list(zip(bases, lengths, strict=True)):
+                raise ValueError("Layer ranges disagree with the group's object byte order")
+        return grouped
 
     def objects(self, start: int, block_id: int, digest: str) -> tuple[PoolObject, ...]:
         if not 0 <= block_id < self.num_blocks or start < 0 or start % self.chunk_size:
             raise ValueError("Invalid local block or Store chunk boundary")
         return tuple(
-            PoolObject(self.key(shard, digest), size, block_id, index.ranges, owner_bounds, index)
-            for shard, (size, index, owner_bounds) in zip(
-                self.local_shards, self._cached_ranges(start % self.block_size, block_id), strict=True
+            PoolObject(
+                self.key(shard, digest), template.size, block_id, template.segments, template.index, template.bounds
             )
+            for shard, template in zip(self.local_shards, self._templates[start % self.block_size], strict=True)
         )
-
-    def _ranges_for_chunk(
-        self,
-        offset: int,
-        block_id: int,
-    ) -> tuple[tuple[int, PoolRangeIndex, tuple[tuple[str, int, int], ...]], ...]:
-        chunks = [(offset, offset + self.chunk_size)] * len(self.local_shards)
-        addresses, sizes, _ = self.layout.prepare_values(chunks, [block_id], self.local_shards)
-        result = []
-        for index, owners in enumerate(self._owners_by_offset[offset]):
-            ranges = []
-            bounds: dict[str, tuple[int, int]] = {}
-            cursor = 0
-            for name, address, size in zip(owners, addresses[index], sizes[index], strict=True):
-                address, size = int(address), int(size)
-                ranges.append(PoolRange(name, address, cursor, size))
-                cursor += size
-                end = address + size
-                first, last = bounds.get(name, (address, end))
-                bounds[name] = min(first, address), max(last, end)
-            owner_bounds = tuple((name, start, end - start) for name, (start, end) in bounds.items())
-            # Leave unusual zero-size ranges on the existing validation path.
-            if any(part.size <= 0 for part in ranges):
-                owner_bounds = ()
-            result.append((cursor, PoolRangeIndex(tuple(ranges)), owner_bounds))
-        return tuple(result)
 
     def object_keys(self, digest: str) -> tuple[str, ...]:
         return tuple(self.key(shard, digest) for shard in self.local_shards)
