@@ -1134,3 +1134,45 @@ def test_pd_incompatible_group_schema_reaches_request_load_failure():
     blocks = SimpleNamespace(get_block_ids=lambda: [[2]], get_unhashed_block_ids_all_groups=lambda: [[2]])
     scheduler.update_state_after_alloc(req, blocks, 2)
     assert "cache schema" in scheduler.receives["r"].load_error
+
+
+@pytest.mark.parametrize("background", [False, True])
+def test_missing_attention_hash_reports_receive_failure(background):
+    from concurrent.futures import ThreadPoolExecutor
+
+    layout = SimpleNamespace(chunk_size=4, hash_block_size=2)
+    common = SimpleNamespace(
+        request_state_layouts=lambda: [],
+        prefix_layouts=lambda: [(0, layout, False)],
+        start_load=lambda metadata: None,
+        io=MagicMock(),
+    )
+    worker = PoolPDWorker(SimpleNamespace(shared_pool=common))
+    request = PoolPDRequest("missing-hash", 5, "prompt", [[1]], [], cache_tokens=4)
+    if background:
+        worker.receiver = ThreadPoolExecutor(max_workers=1)
+    try:
+        worker.start_load(PoolPDMetadata(None, receives=[request]))
+        if background:
+            worker.receiver.shutdown(wait=True)
+        result = worker.take_results()
+        assert result.failed_recving == {"missing-hash"}
+        assert result.finished_recving == {"missing-hash"}
+        common.io.begin.assert_not_called()
+    finally:
+        if worker.receiver is not None:
+            worker.receiver.shutdown(wait=True)
+
+
+def test_prepare_step_failure_cleans_pd_state():
+    common = MagicMock()
+    common.prepare_step.side_effect = RuntimeError("prepare failed")
+    worker = PoolPDWorker(SimpleNamespace(shared_pool=common))
+    request = PoolPDRequest("p", 3, "prompt", [[1]], [], handoff_ttl_s=60)
+    with pytest.raises(RuntimeError, match="prepare failed"):
+        worker.prepare(PoolPDMetadata(None, tails=[request]))
+    common.drain_saves.assert_called_once()
+    common.abort_step.assert_called_once()
+    assert worker.handoff_requests == []
+    assert worker.handoff_result is None
+    assert worker.tails == []
