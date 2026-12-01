@@ -264,12 +264,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             if not keys_by_block:
                 continue
             block_hits = self._query_layerwise_block_hits(keys_by_block)
-            num_hit_blocks = 0
-            for hit in block_hits:
-                if hit:
-                    num_hit_blocks += 1
-                else:
-                    break
+            num_hit_blocks = next((i for i, hit in enumerate(block_hits) if not hit), len(block_hits))
 
             results.append(
                 (

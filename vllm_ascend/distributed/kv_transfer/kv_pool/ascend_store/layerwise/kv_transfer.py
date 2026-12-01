@@ -640,13 +640,20 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
         if self._active_put_keys is None or layer_id == 0:
             self._active_put_keys = set(req_meta.keys)
         assert self._active_put_keys is not None
-        active_indices = [index for index, key in enumerate(req_meta.keys) if key in self._active_put_keys]
-        active_keys = [req_meta.keys[index] for index in active_indices]
+        active_indices: list[int] = []
+        active_keys: list[str] = []
+        active_buffers: list[list[int]] = []
+        active_sizes: list[list[int]] = []
+        active_offsets: list[list[int]] = []
+        for index, key in enumerate(req_meta.keys):
+            if key in self._active_put_keys:
+                active_indices.append(index)
+                active_keys.append(key)
+                active_buffers.append(req_meta.all_buffers[index])
+                active_sizes.append(req_meta.all_sizes[index])
+                active_offsets.append(req_meta.all_offsets[index])
         if active_keys:
             self.sync_save_events[layer_id].synchronize()
-            active_buffers = [req_meta.all_buffers[index] for index in active_indices]
-            active_sizes = [req_meta.all_sizes[index] for index in active_indices]
-            active_offsets = [req_meta.all_offsets[index] for index in active_indices]
             results: list[int] = []
             for keys, buffers, sizes, offsets in self._range_transfer_batches(
                 active_keys,
@@ -947,11 +954,18 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
             active_sizes = req_meta.all_sizes
             active_offsets = req_meta.all_offsets
         else:
-            active_indices = [index for index in range(len(req_meta.keys)) if index in self._active_load_indices]
-            active_keys = [req_meta.keys[index] for index in active_indices]
-            active_buffers = [req_meta.all_buffers[index] for index in active_indices]
-            active_sizes = [req_meta.all_sizes[index] for index in active_indices]
-            active_offsets = [req_meta.all_offsets[index] for index in active_indices]
+            active_indices = []
+            active_keys = []
+            active_buffers = []
+            active_sizes = []
+            active_offsets = []
+            for index in range(len(req_meta.keys)):
+                if index in self._active_load_indices:
+                    active_indices.append(index)
+                    active_keys.append(req_meta.keys[index])
+                    active_buffers.append(req_meta.all_buffers[index])
+                    active_sizes.append(req_meta.all_sizes[index])
+                    active_offsets.append(req_meta.all_offsets[index])
         if active_keys:
             self._stagger_h2d_submit(layer_id)
             results: list[int] = []
