@@ -30,6 +30,7 @@ from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.attention.gdn_attn_builder import AscendGDNHostMetadataBackend, AscendGDNHostMetadataBuilder
 from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
@@ -40,18 +41,16 @@ from vllm_ascend.models.glm5next.kda_input_projection_tp import KDAInputProjecti
 from vllm_ascend.models.glm5next.ops.causal_conv1d import causal_conv1d
 from vllm_ascend.models.glm5next.ops.kda import KDA_MAX_RECURRENT_TOKENS, chunk_kda, recurrent_kda
 from vllm_ascend.models.glm5next.recoverssm_config import use_glm_recoverssm
-from vllm_ascend.ops.gdn_attn_builder import AscendGDNHostMetadataBackend, AscendGDNHostMetadataBuilder
 from vllm_ascend.ops.recurrent_pcp import prepare_recurrent_pcp_config
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
 
 if TYPE_CHECKING:
-    from vllm.models.kimi_k3.nvidia.ops.recoverssm import KDARecoverSSMRecords
+    from vllm_ascend.ops.kda_recoverssm_records import AscendKDARecords
 
 
 def prepare_glm_pcp_config(vllm_config):
     if (
-        vllm_config.use_v2_model_runner
-        and vllm_config.parallel_config.pcp_shard_decode_requests
+        vllm_config.parallel_config.pcp_shard_decode_requests
         and vllm_config.compilation_config.cudagraph_mode.has_full_cudagraphs()
     ):
         return prepare_recurrent_pcp_config(vllm_config)
@@ -486,11 +485,11 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
 
         self.A_log = nn.Parameter(torch.empty(1, 1, self.local_num_heads, 1, dtype=torch.float32))
         set_weight_attrs(self.A_log, {"weight_loader": self._a_log_weight_loader})
-        self.recoverssm_records: KDARecoverSSMRecords | None = None
+        self.recoverssm_records: AscendKDARecords | None = None
         if self.use_recoverssm:
             # Importing Kimi's package can load FLA and initialize an NPU.
             # Defer it until the worker has selected its device.
-            from vllm.models.kimi_k3.nvidia.ops.recoverssm import KDARecoverSSMRecords as KDARecords
+            from vllm_ascend.ops.kda_recoverssm_records import AscendKDARecords as KDARecords
 
             self.recoverssm_records = KDARecords.allocate(
                 vllm_config.scheduler_config.max_num_seqs,
@@ -551,7 +550,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         Updating the derived tensor in place preserves decode graph arguments across
         every reload.
         """
-        # Current vLLM calls without arguments; v0.33.0 passes the dtype.
+        # Some upstream pins invoke this hook without the dtype argument.
         if act_dtype is None:
             act_dtype = self.model_config.dtype
         # AscendC consumes [kernel width, Q|K|V] in the activation dtype,
@@ -850,6 +849,9 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                     spec_query_start_loc,
                     spec_state_indices_tensor[:, 0],
                     self.num_spec + 1,
+                    decay_cache=records.decay_cache,
+                    normalized_key_cache=records.normalized_key_cache,
+                    store_raw_gate=records.decay_cache is None,
                 )
             else:
                 spec_output = recurrent_kda(
@@ -872,7 +874,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 core_attn_out[0].index_copy_(0, spec_token_indx, spec_output[0])
 
         if q_ns is None:
-            maybe_save_kv_layer_to_connector("", [])
+            maybe_save_kv_layer_to_connector(self.prefix, [])
             return
         q_ns, k_ns, v_ns = rearrange(q_ns), rearrange(k_ns), rearrange(v_ns)
         metadata = attn_metadata_narrowed
@@ -911,13 +913,13 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             output = prefill_output if output is None else torch.cat((output, prefill_output), dim=1)
         assert output is not None
         if direct_output:
-            maybe_save_kv_layer_to_connector("", [])
+            maybe_save_kv_layer_to_connector(self.prefix, [])
             return
         if use_spec:
             core_attn_out[0].index_copy_(0, non_spec_token_indx, output[0])
         else:
             core_attn_out[0, : output.shape[1]].copy_(output[0])
-        maybe_save_kv_layer_to_connector("", [])
+        maybe_save_kv_layer_to_connector(self.prefix, [])
 
 
 @eager_break_during_capture

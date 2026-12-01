@@ -279,11 +279,7 @@ register_ascend_customop()
 if not _npu_available:
     import torch
 
-    from tests.ut.helpers.golden_copy_and_expand import npu_copy_and_expand_eagle_inputs_stub
-
     enable_custom_op()
-    if hasattr(torch.ops, "_C_ascend") and not hasattr(torch.ops._C_ascend, "npu_copy_and_expand_eagle_inputs"):
-        torch.ops._C_ascend.npu_copy_and_expand_eagle_inputs = npu_copy_and_expand_eagle_inputs_stub
     # Re-sync after enable_custom_op / adapt_patch so @patch("torch.npu.*") hits
     # the same object production code uses via `torch.npu`.
     torch.npu.current_device = MagicMock(return_value="cpu")
@@ -329,19 +325,19 @@ def _reset_stream_globals_before_test():
 
 @pytest.fixture(autouse=True)
 def _mock_ascend_store_deps(request):
-    # ascend_store code imports vllm_ascend helpers (AttentionComputeStartGate,
-    # get/reset_attention_compute_start_gate, ...) which _mock_deps.py no longer
+    # ascend_store code imports vllm_ascend helpers (AttentionLoadGate,
+    # get_attention_load_gate, reset_attention_gates, ...) which _mock_deps.py no longer
     # mocks globally (mutating the real modules leaked into other UTs). Mock them
     # per-test, scoped to the ascend_store tests only.
     if "distributed/ascend_store/" not in request.node.nodeid:
         yield
         return
-    from unittest.mock import patch
+    from unittest.mock import MagicMock, patch
 
     _pfx = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store"
     with (
-        patch(f"{_pfx}.layerwise.pool_worker.get_attention_compute_start_gate"),
-        patch(f"{_pfx}.layerwise.pool_worker.reset_attention_compute_start_gate"),
-        patch(f"{_pfx}.layerwise.metadata.AttentionComputeStartGate", type("AttentionComputeStartGate", (), {})),
+        patch(f"{_pfx}.layerwise.pool_worker.get_attention_load_gate"),
+        patch(f"{_pfx}.layerwise.pool_worker.reset_attention_gates", return_value=(MagicMock(), MagicMock())),
+        patch(f"{_pfx}.layerwise.metadata.AttentionLoadGate", type("AttentionLoadGate", (), {})),
     ):
         yield

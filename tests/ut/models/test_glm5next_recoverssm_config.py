@@ -3,6 +3,7 @@
 from types import SimpleNamespace
 
 import pytest
+import torch
 from vllm.config import CacheConfig
 
 from vllm_ascend.models.glm5next.recoverssm_config import use_glm_recoverssm, validate_glm_recoverssm
@@ -47,13 +48,28 @@ def test_default_does_not_change_native_cache_contract():
 def test_configuration_validation_derives_recoverssm_before_worker_initialization(connector, prefix_caching):
     config = make_config()
     config.cache_config.enable_prefix_caching = prefix_caching
-    config.cache_config.mamba_cache_mode = "align" if prefix_caching else "none"
+    config.cache_config.mamba_cache_mode = "align" if prefix_caching or connector == "AscendStoreConnector" else "none"
     if connector is not None:
         config.kv_transfer_config = SimpleNamespace(kv_connector=connector)
     assert use_glm_recoverssm(config)
     assert not config.cache_config.use_kda_recoverssm
     assert patch_replayssm_config.validate_mamba_cached_kernel(config) is config
     assert config.cache_config.use_kda_recoverssm
+
+
+def test_multi_connector_store_allows_aligned_mamba_without_prefix_caching():
+    config = make_config()
+    config.cache_config.mamba_cache_mode = "align"
+    config.kv_transfer_config = SimpleNamespace(
+        kv_connector="MultiConnector",
+        kv_connector_extra_config={
+            "connectors": [
+                {"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_consumer"},
+                {"kv_connector": "AscendStoreConnector", "kv_role": "kv_consumer"},
+            ]
+        },
+    )
+    validate_glm_recoverssm(config)
 
 
 def test_initialization_requires_speculative_decoding():
@@ -144,3 +160,28 @@ def test_other_models_and_disabled_switch_keep_upstream_validation(monkeypatch):
     config.cache_config.use_replayssm = False
     assert patch_replayssm_config.validate_mamba_cached_kernel(config) is config
     assert called == [config, config]
+
+
+@pytest.mark.parametrize("connector", [None, "MooncakeConnectorV2", "MooncakePullConnector"])
+@pytest.mark.parametrize("method", ["mtp", "dspark"])
+@pytest.mark.parametrize("ssm_dtype", ["auto", "bfloat16", "float32"])
+def test_qwen_selector_enables_shared_lifecycle_only_after_validation(connector, method, ssm_dtype):
+    config = make_config()
+    config.model_config.dtype = torch.bfloat16
+    config.model_config.hf_text_config = SimpleNamespace(
+        model_type="qwen3_5_moe_text",
+        linear_num_key_heads=16,
+        linear_num_value_heads=32,
+        linear_key_head_dim=128,
+        linear_value_head_dim=128,
+        linear_conv_kernel_dim=4,
+    )
+    config.speculative_config = SimpleNamespace(method=method, num_speculative_tokens=4)
+    if connector is not None:
+        config.kv_transfer_config = SimpleNamespace(kv_connector=connector, kv_role="kv_consumer")
+    config.cache_config.mamba_ssm_cache_dtype = ssm_dtype
+    config.cache_config.mamba_cache_dtype = "auto"
+    config.parallel_config.tensor_parallel_size = 4
+    assert not config.cache_config.use_kda_recoverssm
+    assert patch_replayssm_config.validate_mamba_cached_kernel(config) is config
+    assert config.cache_config.use_kda_recoverssm
