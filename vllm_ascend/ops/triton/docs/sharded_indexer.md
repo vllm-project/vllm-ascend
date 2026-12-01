@@ -66,4 +66,5 @@ pytest -q tests/ut/attention/test_sharded_indexer.py
 pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_dcp_candidates.py
 pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_candidate_radix.py
 pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_dcp_pre_post.py -k local_lengths
+torchrun --nproc_per_node=4 -m pytest --noconftest -q tests/e2e/nightly/single_node/ops/multicard_ops_a3/test_sfa_dcp.py -k distributed_topk
 ```
