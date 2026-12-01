@@ -61,6 +61,7 @@ def test_rc_runner_consumes_fused_output_without_second_shared_call_or_scale(sha
     result = runner._forward_impl(torch.ones_like(output), torch.ones(2, 8), None)
     if shared:
         assert result == (None, output)
+        assert runner.ascend_shared_experts is not None
         runner.ascend_shared_experts.assert_not_called()
         runner.ascend_shared_experts.forward.assert_not_called()
     else:
