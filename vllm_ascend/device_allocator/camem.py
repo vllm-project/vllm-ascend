@@ -293,6 +293,7 @@ class CaMemAllocator(CuMemAllocator):
 
     def get_pool_counts(self) -> dict[str, int]:
         """Return the number of retained MemPool wrappers per tag."""
+        # TODO: remove once _trim() reclaims retained pools (torch_npu >= 2.13).
         return {tag: len(entries) for tag, entries in self.allocator_and_pools.items()}
 
     @contextmanager

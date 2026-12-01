@@ -1342,12 +1342,7 @@ class NPUWorker(GPUWorker):
         logger.debug("Updated max_model_len to %s", max_model_len)
 
     def _maybe_get_memory_pool_context(self, tag: str) -> AbstractContextManager:
-        """Return the sleep-mode pool for ``tag``, or a no-op context.
-
-        Upstream uses this for workspace scratch and runtime construction;
-        HCCL groups and ACL graph memory stay outside these pools and are
-        handled by the worker lifecycle/extra-cleanup paths.
-        """
+        """Return the sleep-mode pool for ``tag``, or a no-op context."""
         if self.vllm_config.model_config.enable_sleep_mode:
             allocator = CaMemAllocator.get_instance()
             return allocator.use_memory_pool(tag=tag)
