@@ -2031,8 +2031,8 @@ def test_platform_builder_uses_upstream_main128_placement(runtime, swa_block_siz
             assert cache[1].data_ptr() - cache[0].data_ptr() == cache[0][0].numel() * cache[0].element_size()
 
 
-def test_packed_512_main_pages_and_draft_group(runtime, monkeypatch):
-    """Verify reader and writer addresses across page boundaries and draft layer isolation."""
+def test_packed_512_main_pages_with_upstream_grouping(runtime, monkeypatch):
+    """Verify page boundary addresses and draft cache isolation with upstream grouping."""
     from vllm.v1.worker.utils import AttentionGroup
 
     from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
@@ -2058,8 +2058,8 @@ def test_packed_512_main_pages_and_draft_group(runtime, monkeypatch):
     draft = {f"mtp.{i}.swa": replace(swa, is_draft=True) for i in range(3)}
     specs = {**main, **{f"model.layers.{i}.swa": swa for i in range(8)}, **draft}
     builder = AscendKVCacheConfigBuilder()
-    groups = builder.get_kv_cache_groups(runtime, specs)
-    assert [group.layer_names for group in groups if draft.keys() & set(group.layer_names)] == [list(draft)]
+    groups = builder.get_kv_cache_groups(runtime, dict(specs))
+    assert groups == kv_cache_planning.get_kv_cache_groups(runtime, dict(specs))
     plan = builder.get_kv_cache_config_from_groups(runtime, groups, 8)
     backend = dsa_v41.DeepseekV41CacheBackend
     attn_groups = [
@@ -2146,7 +2146,18 @@ def test_packed_512_main_pages_and_draft_group(runtime, monkeypatch):
                     page * stripe + layer_offset + row * plane.stride(1) * plane.element_size()
                 )
             layer_offset += plane[0].numel() * plane.element_size()
-    for sentinel, name in enumerate(draft, 1):
-        views[name][7, 127].fill_(sentinel)
-    for sentinel, name in enumerate(draft, 1):
-        assert torch.all(views[name][7, 127] == sentinel)
+    draft_groups = [
+        [name for name in group.layer_names if name in draft]
+        for group in groups
+        if draft.keys() & set(group.layer_names)
+    ]
+    # Layers within a group share a block ID. Different groups can alias the
+    # same physical slot, so the scheduler gives them distinct block IDs.
+    draft_allocations = [
+        (name, block_id) for block_id, layer_names in enumerate(draft_groups, 1) for name in layer_names
+    ]
+    assert {name for name, _ in draft_allocations} == set(draft)
+    for sentinel, (name, block_id) in enumerate(draft_allocations, 1):
+        views[name][block_id, 127].fill_(sentinel)
+    for sentinel, (name, block_id) in enumerate(draft_allocations, 1):
+        assert torch.all(views[name][block_id, 127] == sentinel)

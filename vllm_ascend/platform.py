@@ -859,7 +859,6 @@ class NPUPlatform(Platform):
             if (
                 vllm_version_is("0.34.0")
                 or not uses_a5_packed_cache()
-                or not vllm_config.use_v2_model_runner
                 or parallel.decode_context_parallel_size != 1
                 or parallel.prefill_context_parallel_size != 1
                 or parallel.pipeline_parallel_size != 1

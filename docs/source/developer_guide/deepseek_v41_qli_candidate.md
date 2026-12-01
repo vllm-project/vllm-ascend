@@ -14,12 +14,12 @@ indexer manager blocks are 128 tokens; SWA pages are capped at 32 tokens,
 matching upstream V4.1. Each 128-token manager block is one kernel page.
 
 A5 MRV2 on vLLM main also supports 512-token main KV and index manager
-blocks with four 128-token kernel stripes, SWA128, and one DSpark draft
-cache group. This configuration requires one pipeline stage and disables
-context parallelism and KV transfer.
+blocks with four 128-token kernel stripes and SWA128. This configuration
+requires one pipeline stage and disables context parallelism and KV transfer.
 
-With one pipeline stage, V4.1 delegates grouping, placement, and capacity
-accounting to the upstream planner through the Ascend platform builder.
+With one pipeline stage, V4.1 delegates target and DSpark draft grouping,
+placement, and capacity accounting to the upstream planner through the
+Ascend platform builder.
 Pipeline parallelism keeps Ascend's stage-local placement and uses the
 configured block size for SWA.
 The upstream scheduler owns block IDs, prefix caching, and recycling.
