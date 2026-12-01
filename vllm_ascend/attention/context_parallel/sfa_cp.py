@@ -16,9 +16,17 @@ from vllm_ascend.attention.context_parallel.common_cp import (
     build_pcp_ordered_slot_mapping,
     get_cp_max_num_reqs,
 )
+from vllm_ascend.attention.context_parallel.kv_chunk_utils import (
+    AttentionChunkAccumulator,
+    DCPKVPlan,
+    KVContextChunk,
+    gather_kv_chunk,
+    gather_kv_rows,
+    kv_cache_row_bytes,
+    kv_chunk_workspace,
+    needs_kv_chunks,
+)
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
-    _index_select_kv_blocks,
-    as_byte_view,
     build_sfa_dcp_compact_kv_metadata,
     build_sfa_dcp_replicated_block_table,
     build_sfa_dcp_replicated_slot_mapping,
@@ -42,6 +50,7 @@ from vllm_ascend.attention.utils import (
 )
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.distributed.utils import all_gather_async
+from vllm_ascend.ops.triton.sparse_index_remap import slice_sparse_indices
 from vllm_ascend.utils import (
     enable_sfa_dcp_force_tmajor_restore,
     enable_sfa_dcp_sharded_indexer,
@@ -52,7 +61,7 @@ from vllm_ascend.utils import (
 class DCPGatherContext(NamedTuple):
     """State needed to finish an async DCP query or KV all-gather."""
 
-    gathered: torch.Tensor
+    gathered: torch.Tensor | tuple[torch.Tensor, ...]
     handle: torch.distributed.Work | None
     restore_perm: tuple[int, ...] | None
     split_sizes: tuple[int, ...]
@@ -68,6 +77,8 @@ class DCPContext:
     kv_gather_block_ids: torch.Tensor | None = None
     kv_gather_block_table: torch.Tensor | None = None
     gather_context: DCPGatherContext | None = None
+    kv_chunk_plan: DCPKVPlan | None = None
+    kv_chunks: list[KVContextChunk] | None = None
 
 
 @dataclass
@@ -372,6 +383,35 @@ class AscendSFADCPMetadataBuilder(
             kv_gather_block_ids=kv_gather_block_ids,
             kv_gather_block_table=kv_gather_block_table,
         )
+        if kv_gather_block_ids is not None:
+            context = common_attn_metadata.pcp_context
+            if context is not None:
+                context_lens = context.global_batch.seq_lens_np[: context.global_batch.num_reqs].tolist()
+                local_requests = list(context.local_to_global_req_indices)
+                gather_table = global_dcp_block_table
+                counts = global_dcp_num_blocks
+            else:
+                context_lens = common_attn_metadata.seq_lens_cpu[:num_reqs].tolist()
+                local_requests = list(range(num_reqs))
+                gather_table = dcp_block_table
+                local_lengths = get_dcp_local_seq_lens(
+                    metadata.seq_lens,
+                    self.dcp_size,
+                    cp_kv_cache_interleave_size=self.cp_kv_cache_interleave_size,
+                ).amax(dim=-1)
+                counts = (local_lengths + self.kernel_block_size - 1) // self.kernel_block_size
+            metadata.dcp_context.kv_chunk_plan = DCPKVPlan(
+                gather_table,
+                context_lens,
+                local_requests,
+                metadata.seq_lens[: len(local_requests)],
+                self.dcp_size,
+                self.cp_kv_cache_interleave_size,
+                self.kernel_block_size,
+                self.dcp_collective_rank_order,
+                counts,
+                common_attn_metadata.query_start_loc_cpu.tolist(),
+            )
         metadata.num_decodes = num_decodes
         metadata.num_decode_tokens = num_decode_tokens
         metadata.num_prefills = num_prefills
@@ -559,6 +599,10 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
             return super()._fused_preprocess_type()
         return None
 
+    def _forward_dummy(self, hidden_states, output, project_gate, o_capacity):
+        kv_chunk_workspace()
+        return super()._forward_dummy(hidden_states, output, project_gate, o_capacity)
+
     def exec_kv(
         self,
         kv_no_split: torch.Tensor,
@@ -635,55 +679,48 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         cache = kv_cache[0]
         if self.qk_rope_head_dim == 0:
             cache = _view_cache_as_operator_pages(cache, attn_metadata.block_size)
-        kv = _index_select_kv_blocks(cache, valid_block_ids)
-        split_sizes: tuple[int, ...]
         if self.uses_packed_sfa_main_cache or self.qk_rope_head_dim == 0:
             # Packed SFA formats store nope, rope, and quantization data in one
             # SFA KV cache. The remaining cache entries belong to the indexer
             # and must not participate in the DCP SFA KV all-gather.
-            gather_input = kv.contiguous()
-            split_sizes = (kv.shape[-1],)
+            caches = (cache,)
         else:
             if len(kv_cache) < 2:
                 raise RuntimeError("DCP SFA KV all-gather requires nope and rope KV caches.")
-            key_rope = _index_select_kv_blocks(kv_cache[1], valid_block_ids)
-            if kv.shape[:-1] != key_rope.shape[:-1] or kv.dtype != key_rope.dtype:
+            key_rope = kv_cache[1]
+            if cache.shape[:-1] != key_rope.shape[:-1] or cache.dtype != key_rope.dtype:
                 raise RuntimeError(
                     "Cannot fuse DCP KV gather for KV/nope and KV/rope caches with "
-                    f"shapes {tuple(kv.shape)} / {tuple(key_rope.shape)} and dtypes {kv.dtype} / {key_rope.dtype}."
+                    f"shapes {tuple(cache.shape)} / {tuple(key_rope.shape)} "
+                    f"and dtypes {cache.dtype} / {key_rope.dtype}."
                 )
-            gather_input = torch.cat([kv, key_rope], dim=-1).contiguous()
-            split_sizes = (kv.shape[-1], key_rope.shape[-1])
-        attn_metadata.dcp_context.gather_context = self._start_dcp_gather(
-            gather_input,
-            dim=0,
-            split_sizes=split_sizes,
-        )
+            caches = (cache, key_rope)
+        context = attn_metadata.dcp_context
+        context.kv_chunks = None
+        if needs_kv_chunks(caches, valid_block_ids, self.dcp_size):
+            context.kv_chunks = context.kv_chunk_plan.chunks(kv_cache_row_bytes(caches))
+            valid_block_ids = context.kv_chunks[0].block_ids
+        gathered, handle = gather_kv_rows(caches, valid_block_ids, self.dcp_group, async_op=True)
+        context.gather_context = DCPGatherContext(gathered, handle, None, ())
         if attn_metadata.num_actual_tokens == 0:
             # An empty receiver still supplies history, but has no attention
             # consumer to join the operation or retain its receive buffers.
-            context = attn_metadata.dcp_context.gather_context
-            if context.handle is not None:
-                context.handle.wait()
-            attn_metadata.dcp_context.gather_context = None
+            if handle is not None:
+                handle.wait()
+            context.gather_context = None
 
-    def _start_dcp_gather(
-        self,
-        x: torch.Tensor,
-        dim: int,
-        split_sizes: tuple[int, ...],
-    ) -> DCPGatherContext:
-        # HCCL does not transport FP8 directly; gather the packed cache as bytes.
-        transport = as_byte_view(x)
-        gathered, handle, restore_perm = self._all_gather_dim_async(transport, dim)
-        if transport.dtype != x.dtype:
-            gathered = gathered.view(x.dtype)
-        return DCPGatherContext(
-            gathered=gathered,
-            handle=handle,
-            restore_perm=restore_perm,
-            split_sizes=split_sizes,
-        )
+    def _on_attention_skipped(self, kv_cache: tuple[torch.Tensor, ...], attn_metadata: M) -> None:
+        context = attn_metadata.dcp_context
+        if context.kv_chunks is None:
+            return
+        # Keep the same collective order as receivers: the indexer precedes
+        # every history chunk after the first asynchronous gather.
+        cache = kv_cache[0]
+        if self.qk_rope_head_dim == 0:
+            cache = _view_cache_as_operator_pages(cache, attn_metadata.block_size)
+        caches = (cache,) if self.uses_packed_sfa_main_cache or self.qk_rope_head_dim == 0 else (cache, kv_cache[1])
+        for chunk in context.kv_chunks[1:]:
+            gather_kv_chunk(caches, chunk, self.dcp_group)
 
     @staticmethod
     def _finish_dcp_packed_gather(
@@ -705,37 +742,20 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         context: DCPGatherContext,
         keep_view: bool = False,
     ) -> tuple[torch.Tensor, ...]:
+        if isinstance(context.gathered, tuple):
+            if context.handle is not None:
+                context.handle.wait()
+            return context.gathered
         gathered = cls._finish_dcp_packed_gather(context, keep_view=keep_view)
         return torch.split(gathered, context.split_sizes, dim=-1)
 
-    def _finish_dcp_kv_gather(self, kv_cache, attn_metadata: AscendSFADCPMetadata) -> tuple[torch.Tensor, ...]:
+    def _finish_dcp_kv_gather(self, attn_metadata: AscendSFADCPMetadata) -> tuple[torch.Tensor, ...]:
         dcp_context = attn_metadata.dcp_context
         assert dcp_context is not None
         gather_context = dcp_context.gather_context
         dcp_context.gather_context = None
-        if gather_context is None:
-            # Normal forward starts this after cache writes to overlap indexer
-            # work. Direct attention callers still need to start it here.
-            self._record_dcp_kv_gather_context(kv_cache, attn_metadata)
-            gather_context = dcp_context.gather_context
-            dcp_context.gather_context = None
         assert gather_context is not None
         return self._finish_dcp_gather(gather_context)
-
-    def _all_gather_dim_async(
-        self,
-        x: torch.Tensor,
-        dim: int,
-    ) -> tuple[torch.Tensor, torch.distributed.Work | None, tuple[int, ...] | None]:
-        assert self.dcp_group is not None
-        if dim == 0:
-            gathered, handle = all_gather_async(x.contiguous(), self.dcp_group)
-            return gathered, handle, None
-
-        perm = (dim, *[i for i in range(x.dim()) if i != dim])
-        restore_perm = tuple(perm.index(i) for i in range(x.dim()))
-        gathered, handle = all_gather_async(x.permute(perm).contiguous(), self.dcp_group)
-        return gathered, handle, restore_perm
 
     def _remap_sparse_indices(self, topk_indices: torch.Tensor) -> torch.Tensor:
         if self.dcp_size <= 1:
@@ -844,7 +864,7 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
 
         if self._has_prefill(attn_metadata):
             # Prefill keeps Q local and attends over the gathered KV, so no LSE.
-            gathered_kv_cache = self._finish_dcp_kv_gather(kv_cache, attn_metadata)
+            gathered_kv_cache = self._finish_dcp_kv_gather(attn_metadata)
             block_table = dcp_context.kv_gather_block_table
             assert block_table is not None
             attn_out, _, _ = self._turboquant_sfa(
@@ -910,6 +930,20 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
             kv_cache = (_view_cache_as_operator_pages(kv_cache[0], attn_metadata.block_size), *kv_cache[1:])
             if q_pe is None and self.enable_sparse_sfa_turboquant:
                 q_pe = ql_nope[..., :0]
+        if dcp_context.kv_gather_block_ids is not None:
+            if dcp_context.gather_context is None:
+                # Normal forward prefetches after cache writes. Direct callers
+                # must also select the chunk plan before attention dispatch.
+                self._record_dcp_kv_gather_context(kv_cache, attn_metadata)
+            if dcp_context.kv_chunks is not None:
+                return self._execute_chunked_prefill(
+                    ql_nope,
+                    q_pe,
+                    kv_cache,
+                    topk_indices,
+                    attn_metadata,
+                    actual_seq_lengths_query,
+                )
         if self.enable_sparse_sfa_turboquant:
             return self._execute_tq_dcp_sfa(
                 ql_nope,
@@ -922,7 +956,7 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
             )
         if dcp_context.kv_gather_block_ids is not None:
             # Splitting the packed KV buffer leaves non-contiguous inner strides.
-            gathered_kv_cache = tuple(t.contiguous() for t in self._finish_dcp_kv_gather(kv_cache, attn_metadata))
+            gathered_kv_cache = tuple(t.contiguous() for t in self._finish_dcp_kv_gather(attn_metadata))
             block_table = dcp_context.kv_gather_block_table
             assert block_table is not None
             # The gathered KV cache is complete, so each rank can attend with
@@ -1002,3 +1036,63 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
             softmax_sum=sum_for_pack,
         )
         return output.to(output_dtype)
+
+    def _execute_chunked_prefill(self, query, query_rope, kv_cache, topk, metadata, cu_query):
+        context = metadata.dcp_context
+        caches = kv_cache[:1] if self.uses_packed_sfa_main_cache or self.qk_rope_head_dim == 0 else kv_cache[:2]
+        rows = torch.arange(query.shape[0], device=query.device)
+        requests = torch.searchsorted(cu_query, rows, right=True).clamp_max(metadata.seq_lens.numel() - 1)
+        ends = cu_query[requests]
+        # Queries are packed suffixes of each local PCP fragment.
+        visible = metadata.seq_lens[requests] - ends + rows + 1
+        visible.masked_fill_(rows >= cu_query[-1], 0)
+        accumulator = AttentionChunkAccumulator(query)
+        rotated_query = self._tq_rotate_query(query, query_rope) if self.enable_sparse_sfa_turboquant else None
+        for index, chunk in enumerate(context.kv_chunks):
+            gathered = (
+                self._finish_dcp_kv_gather(metadata) if index == 0 else gather_kv_chunk(caches, chunk, self.dcp_group)
+            )
+            if chunk.query_end == chunk.query_start:
+                del gathered
+                continue
+            span = slice(chunk.query_start, chunk.query_end)
+            start = chunk.starts[requests[span]]
+            end = torch.minimum(start + chunk.lengths[requests[span]], visible[span])
+            indices, counts = slice_sparse_indices(topk[span], start, end)
+            chunk_cu_query = (cu_query - chunk.query_start).clamp(0, chunk.query_end - chunk.query_start)
+            if self.enable_sparse_sfa_turboquant:
+                partial, maximum, total = self._turboquant_sfa(
+                    rotated_query[span],
+                    gathered[0],
+                    indices,
+                    chunk.block_table,
+                    chunk_cu_query,
+                    chunk.lengths,
+                    sparse_mode=0,
+                    return_softmax_lse=True,
+                )
+            else:
+                partial, maximum, total = DeviceOperator.execute_sparse_flash_attention_process(
+                    self,
+                    query[span],
+                    query_rope[span] if query_rope is not None else None,
+                    tuple(t.contiguous() for t in gathered),
+                    indices,
+                    metadata,
+                    chunk_cu_query,
+                    chunk.lengths,
+                    block_table=chunk.block_table,
+                    sparse_mode=0,
+                    return_lse=True,
+                )
+            lse = maximum.float() + total.float().log()
+            lse = lse.permute(1, 0, 2).reshape(partial.shape[0], -1, 1)
+            empty = counts == 0
+            partial.masked_fill_(empty[:, None, None], 0)
+            lse.masked_fill_(empty[:, None, None], -torch.inf)
+            accumulator.add(partial, lse, chunk.query_start)
+            del gathered, partial, lse
+        result = accumulator.output.to(query.dtype)
+        if self.enable_sparse_sfa_turboquant:
+            result = self.turboquant.inverse(result)
+        return result

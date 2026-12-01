@@ -26,6 +26,51 @@ _sort = _resolve_triton_ascend_op("sort") if HAS_TRITON else None
 
 
 @triton.jit
+def _slice_sparse_indices_kernel(
+    indices_ptr,
+    starts_ptr,
+    ends_ptr,
+    output_ptr,
+    counts_ptr,
+    STRIDE: tl.constexpr,
+    K: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    columns = tl.arange(0, BLOCK)
+    value = tl.load(indices_ptr + row * STRIDE + columns, columns < K, other=-1)
+    start = tl.load(starts_ptr + row)
+    end = tl.load(ends_ptr + row)
+    valid = (columns < K) & (value >= start) & (value < end) & (value >= 0)
+    prefix = tl.cumsum(valid.to(tl.int32), 0)
+    count = tl.sum(valid.to(tl.int32), 0)
+    destination = tl.where(valid, prefix - 1, count + columns - prefix)
+    tl.store(output_ptr + row * K + destination, tl.where(valid, value - start, -1), columns < K)
+    tl.store(counts_ptr + row, count)
+
+
+def slice_sparse_indices(indices: torch.Tensor, starts: torch.Tensor, ends: torch.Tensor):
+    """Filter global selections to each query's chunk, preserving selection order."""
+    if indices.stride(-1) != 1 or indices.numel() != indices.shape[0] * indices.shape[-1]:
+        raise ValueError("Sparse chunk indices require one contiguous TopK vector per query")
+    output = torch.empty_like(indices, memory_format=torch.contiguous_format)
+    counts = torch.empty((indices.shape[0],), dtype=torch.int32, device=indices.device)
+    if indices.shape[0]:
+        _slice_sparse_indices_kernel[(indices.shape[0],)](
+            indices,
+            starts,
+            ends,
+            output,
+            counts,
+            indices.stride(0),
+            indices.shape[-1],
+            next_power_of_2(indices.shape[-1]),
+            num_warps=1,
+        )
+    return output, counts
+
+
+@triton.jit
 def _exact_div_nonnegative(value, DIVISOR: tl.constexpr, SHIFT: tl.constexpr):
     WIDTH: tl.constexpr = value.dtype.primitive_bitwidth
     if DIVISOR >= 1 << (WIDTH - 1):
