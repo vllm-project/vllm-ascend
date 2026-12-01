@@ -115,6 +115,10 @@ def test_d_serves_all_ranks_and_snapshot_is_stable(scheduler):
     groups: MooncakeTransferMetadataGroups = msgspec.msgpack.decode(response, type=MooncakeTransferMetadataGroups)
     assert groups.engine_id == "d"
     assert (groups.pp_size, groups.pcp_size, groups.tp_size, groups.dcp_size) == (2, 2, 2, 4)
+    encoded = msgspec.msgpack.encode(groups)
+    for pp_metadata in groups.metadata_by_pp_rank.values():
+        assert pp_metadata.layer_name_to_index == {name: i for i, name in enumerate(pp_metadata.layer_names)}
+    assert msgspec.msgpack.encode(groups) == encoded
     for (pp, pcp, tp), worker in metadata.items():
         actual = groups.metadata_by_pp_rank[pp].metadata_by_pcp_rank[pcp].metadata_by_tp_rank[tp]
         assert actual.kv_caches_base_addr == worker.kv_caches_base_addr

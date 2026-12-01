@@ -137,6 +137,8 @@ def test_one_producer_replica_per_destination(worker, monkeypatch, p_tp, d_tp, d
         owners = []
         for p_rank in range(p_tp):
             worker.tp_rank = p_rank
+            # This fixture switches between otherwise distinct producer workers.
+            worker._transfer_partition_cache.clear()
             if worker._get_transfer_partition("model.layers.0.attn", remote, (0, 0, d_rank)) is not None:
                 owners.append(p_rank)
         assert owners == [d_rank % p_tp]
@@ -218,12 +220,17 @@ def test_dcp_flags_follow_layer_names_across_peers(worker):
     worker.layer_name_to_spec_index[unsharded] = 1
     remote = replace(multi_cache_remote(worker), dcp_size=4)
     pp = remote.metadata_by_pp_rank[0]
+    indices = pp.layer_name_to_index
+    assert indices[sharded] == 0
+    assert pp.layer_name_to_index is indices
     # Remote layer order and layout need not match the local spec order.
     remote.metadata_by_pp_rank[0] = replace(
         pp, layer_names=[unsharded, pp.layer_names[1], sharded], dcp_sharded=[True, True, False]
     )
     assert worker._get_layer_dcp_sizes(sharded, remote, (0, 0, 0)) == (2, 1)
     assert worker._get_layer_dcp_sizes(unsharded, remote, (0, 0, 0)) == (1, 4)
+    assert remote.metadata_by_pp_rank[0].layer_name_to_index[sharded] == 2
+    assert pp.layer_name_to_index is indices
 
 
 @pytest.mark.parametrize("p_sharded,d_sharded", [(False, False), (False, True), (True, False), (True, True)])
@@ -244,6 +251,7 @@ def test_full_attention_with_dcp_requires_unsharded_layout(worker, monkeypatch, 
     else:
         for p_rank in range(4):
             worker.tp_rank = p_rank
+            worker._transfer_partition_cache.clear()
             for d_rank in range(4):
                 assert worker._get_transfer_partition("model.layers.0.attn", remote, (0, 0, d_rank)) == (
                     (0, 0, 2) if p_rank == d_rank else None
