@@ -116,7 +116,7 @@ Structured decisions return a probability distribution over the options for each
 | `Cloudflare/clef-flash` | `ClefFlashForJointSchema` | `ClefFlashStrategy` | `token_classify` | `JointSchemaHead` | [CLEF and CLEF Flash validation](https://github.com/vllm-project/vllm-ascend/pull/21445) |
 | `Cloudflare/clef-omni` | `ClefOmniForJointSchema` | `JointSchemaStrategy` | `token_classify` | `JointSchemaHead` | Ascend 950DT, BF16 eager, TP1. Text, PNG image, WAV audio, and MP4 video. |
 | `vllm-sr/d3` family | `D3ForSequenceClassification` | `D3Strategy` | `classify` | Linear (`score`) | [Decision 3.0 validation](https://github.com/vllm-project/vllm-ascend/pull/19804) |
-| `LiquidAI/d1-3B` | `Lfm2VlForConditionalGeneration` | `LiquidStrategy` | `generate` | LM token scores | [Liquid d1 validation](https://github.com/vllm-project/vllm-ascend/pull/22324) |
+| `LiquidAI/d1-3B` | `Lfm2VlForConditionalGeneration` | `LiquidStrategy` | `generate` | N/A | [Liquid d1 validation](https://github.com/vllm-project/vllm-ascend/pull/22324) |
 
 ### Online Serving
 
