@@ -327,6 +327,38 @@ def test_mtp_draft_config_keeps_target_pcp_topology(eplb_worker_config):
     assert draft_config.parallel_config.enable_eplb
 
 
+@pytest.mark.parametrize("tp,pcp,dcp", [(1, 8, 1), (1, 4, 4), (1, 8, 8), (2, 4, 4)])
+@pytest.mark.parametrize("architecture", ["Qwen4ExpMTP", "UnsupportedDraft"])
+def test_mtp_draft_config_inherits_qsa_dcp(monkeypatch, tp, pcp, dcp, architecture):
+    speculator = object.__new__(AscendMTPSpeculator)
+    speculator.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=tp,
+            prefill_context_parallel_size=pcp,
+            decode_context_parallel_size=dcp,
+            pipeline_parallel_size=1,
+        ),
+        cache_config=SimpleNamespace(),
+    )
+    speculator.draft_model_config = SimpleNamespace(
+        architecture=architecture,
+        use_mla=False,
+        is_moe=False,
+        hf_text_config=SimpleNamespace(indexer_n_heads=4, layer_types=["indexed_attention"]),
+    )
+    # Keep the actual capability check and draft builder; only replace the
+    # config dataclasses with CPU fixtures, without loading model weights.
+    monkeypatch.setattr(speculator_module, "replace", _fake_config_replace)
+
+    draft = speculator._create_draft_vllm_config()
+
+    assert draft.parallel_config.decode_context_parallel_size == (dcp if architecture == "Qwen4ExpMTP" else 1)
+    assert draft.parallel_config.tensor_parallel_size == tp
+    assert draft.parallel_config.prefill_context_parallel_size == pcp
+    assert draft.model_config is speculator.draft_model_config
+    assert speculator.vllm_config.parallel_config.decode_context_parallel_size == dcp
+
+
 @pytest.mark.parametrize("phase", ["prefill", "decode"])
 def test_mtp_eplb_draft_reaches_inherited_loader(eplb_worker_config, validate_eplb_on_cpu, phase):
     eplb_worker_config = replace(

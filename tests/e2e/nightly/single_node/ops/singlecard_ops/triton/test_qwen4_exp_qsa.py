@@ -9,10 +9,48 @@ from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.models.qwen4_exp.gbsa import qsa_gbsa_attention
 from vllm_ascend.ops.triton.qwen4_exp.gbsa_input_preparation import prepare_qsa_gbsa_inputs
-from vllm_ascend.ops.triton.qwen4_exp.qsa import pack_qsa_group_indices_npu
+from vllm_ascend.ops.triton.qwen4_exp.qsa import pack_qsa_group_indices_npu, qsa_store_cache_rows
 
 pytestmark = pytest.mark.skipif(not HAS_TRITON, reason="Triton is not available")
 requires_a3 = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A3, reason="Requires Ascend A3")
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("num_caches", [1, 2])
+@pytest.mark.parametrize("heads,strided", [(1, False), (2, True)])
+@torch.inference_mode()
+def test_qsa_cache_store_single_and_paired_graph(dtype, num_caches, heads, strided):
+    caches, rows, backings = [], [], []
+    for i in range(num_caches):
+        backing = torch.full((4, 8, heads, 512), -7, dtype=dtype, device="npu")
+        cache = backing[::2, :, :, ::2] if strided else backing[:2, :, :, :256]
+        row = torch.randn((7, heads, 512), dtype=dtype, device="npu")[:, :, ::2]
+        backings.append(backing)
+        caches.append(cache)
+        rows.append(row)
+    slots = torch.tensor([0, -1, 15, 16, 2, 7], dtype=torch.int64, device="npu")
+    cache_views = tuple(c.view(2, 8, 1, -1) for c in caches)
+    row_views = tuple(r.flatten(1) for r in rows)
+    cache_input = cache_views[0] if num_caches == 1 else cache_views
+    row_input = row_views[0] if num_caches == 1 else row_views
+
+    def call():
+        qsa_store_cache_rows(cache_input, slots, row_input)
+
+    call()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        call()
+    for row in rows:
+        row.add_(1)
+    graph.replay()
+    for backing, source in zip(backings, rows):
+        expected = torch.full(backing.shape, -7, dtype=dtype)
+        view = expected[::2, :, :, ::2] if strided else expected[:2, :, :, :256]
+        for row, slot in enumerate(slots.cpu().tolist()):
+            if 0 <= slot < 16:
+                view[slot // 8, slot % 8] = source[row].cpu()
+        torch.testing.assert_close(backing.cpu(), expected, rtol=0, atol=0)
 
 
 @requires_a3

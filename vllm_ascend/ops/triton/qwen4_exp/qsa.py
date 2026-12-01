@@ -80,11 +80,19 @@ def _store_qsa_rows_kernel(
     stride_cache_dim,
     stride_rows_row,
     stride_rows_dim,
+    second_cache_ptr,
+    second_rows_ptr,
+    second_stride_cache_block,
+    second_stride_cache_token,
+    second_stride_cache_dim,
+    second_stride_rows_row,
+    second_stride_rows_dim,
     num_rows,
     num_blocks,
     PAGE_SIZE: tl.constexpr,
     WIDTH: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    STORE_PAIR: tl.constexpr,
 ) -> None:
     row = tl.program_id(0)
     dims = tl.arange(0, BLOCK_D)
@@ -98,16 +106,29 @@ def _store_qsa_rows_kernel(
     safe_slot = tl.minimum(tl.maximum(slot, 0), cache_capacity - 1).to(tl.int64)
     block = safe_slot // PAGE_SIZE
     token = safe_slot % PAGE_SIZE
-    values = tl.load(
-        rows_ptr + row * stride_rows_row + dims * stride_rows_dim,
-        mask=valid & (dims < WIDTH),
-        other=0,
-    )
-    tl.store(
-        cache_ptr + block * stride_cache_block + token * stride_cache_token + dims * stride_cache_dim,
-        values,
-        mask=valid & (dims < WIDTH),
-    )
+    for i in tl.static_range(2 if STORE_PAIR else 1):
+        if i == 0:
+            target, source = cache_ptr, rows_ptr
+            block_stride, token_stride, cache_dim_stride = stride_cache_block, stride_cache_token, stride_cache_dim
+            row_stride, dim_stride = stride_rows_row, stride_rows_dim
+        else:
+            target, source = second_cache_ptr, second_rows_ptr
+            block_stride, token_stride, cache_dim_stride = (
+                second_stride_cache_block,
+                second_stride_cache_token,
+                second_stride_cache_dim,
+            )
+            row_stride, dim_stride = second_stride_rows_row, second_stride_rows_dim
+        values = tl.load(
+            source + row * row_stride + dims * dim_stride,
+            mask=valid & (dims < WIDTH),
+            other=0,
+        )
+        tl.store(
+            target + block * block_stride + token * token_stride + dims * cache_dim_stride,
+            values,
+            mask=valid & (dims < WIDTH),
+        )
 
 
 @triton.jit
@@ -363,44 +384,59 @@ def pack_qsa_group_indices_npu(
 
 
 def qsa_store_cache_rows(
-    cache: torch.Tensor,
+    cache: torch.Tensor | tuple[torch.Tensor, ...],
     slot_mapping: torch.Tensor,
-    rows: torch.Tensor,
+    rows: torch.Tensor | tuple[torch.Tensor, ...],
 ) -> None:
-    """Store fixed-width rows in a strided QSA cache."""
+    """Store fixed-width rows in one cache or matching K/V caches in one launch."""
+    caches = cache if isinstance(cache, tuple) else (cache,)
+    row_tensors = rows if isinstance(rows, tuple) else (rows,)
+    if len(caches) not in (1, 2) or len(caches) != len(row_tensors):
+        raise ValueError("QSA stores require one or two matching cache/row tensors")
+    cache = caches[0]
     if cache.device.type != "npu" or not HAS_TRITON:
         raise RuntimeError("QSA NPU cache stores require Triton")
     if cache.ndim != 4 or cache.shape[2] != 1:
         raise ValueError("QSA cache must be [pages, page_size, 1, width]")
     if not all(cache.shape):
         raise ValueError("QSA cache dimensions must be nonzero")
-    if rows.ndim == 3:
-        if rows.shape[1] != 1:
-            raise ValueError("QSA cache rows must have one head")
-        rows = rows[:, 0]
-    if rows.ndim != 2 or rows.shape[1] != cache.shape[3]:
-        raise ValueError("QSA cache rows have an incompatible width")
+    row_tensors = tuple(row[:, 0] if row.ndim == 3 and row.shape[1] == 1 else row for row in row_tensors)
+    for target, source in zip(caches, row_tensors):
+        if target.shape != cache.shape or target.dtype != cache.dtype or target.device != cache.device:
+            raise ValueError("QSA paired caches must have the same shape, dtype and device")
+        if source.ndim != 2 or source.shape[1] != cache.shape[3]:
+            raise ValueError("QSA cache rows have an incompatible width")
+        if source.shape[0] != row_tensors[0].shape[0]:
+            raise ValueError("QSA paired inputs must have the same number of rows")
 
     slot_mapping = slot_mapping.reshape(-1)
-    num_updates = min(slot_mapping.shape[0], rows.shape[0])
-    slot_mapping = slot_mapping[:num_updates]
-    rows = rows[:num_updates]
+    num_updates = min(slot_mapping.shape[0], row_tensors[0].shape[0])
     if not num_updates:
         return
+    first_rows, second_rows = row_tensors[0], row_tensors[-1]
+    second_cache = caches[-1]
     _store_qsa_rows_kernel[(num_updates,)](
         cache,
         slot_mapping,
-        rows,
+        first_rows,
         cache.stride(0),
         cache.stride(1),
         cache.stride(3),
-        rows.stride(0),
-        rows.stride(1),
+        first_rows.stride(0),
+        first_rows.stride(1),
+        second_cache,
+        second_rows,
+        second_cache.stride(0),
+        second_cache.stride(1),
+        second_cache.stride(3),
+        second_rows.stride(0),
+        second_rows.stride(1),
         num_updates,
         cache.shape[0],
         PAGE_SIZE=cache.shape[1],
         WIDTH=cache.shape[3],
         BLOCK_D=triton.next_power_of_2(cache.shape[3]),
+        STORE_PAIR=len(caches) == 2,
         num_warps=4,
     )
 

@@ -416,15 +416,24 @@
 #       partitioned across all PP ranks. Upstream `ModelConfig.verify_with_parallel_config`
 #       validates against `pipeline_parallel_size`, which fails for these drafters
 #       since they run locally with effective PP=1.
+#       Non-MLA DCP validation also assumes TP-head sharding even when DCP
+#       spans only PCP, where each rank has the same query and KV heads.
 #    How：
 #       Monkey-patch `verify_with_parallel_config` to detect Eagle/MTP drafter
 #       models (by `model_type` and `architectures`) when `runner="draft"` and
 #       `pipeline_parallel_size > 1`. For such configs, call the original verify
 #       with a patched `pipeline_parallel_size=1` copy, preserving normal target-model
 #       validation for non-drafter models.
+#       For non-MLA DCP=PCP>1, use a DCP=1 validation-only copy to skip those
+#       TP-head checks while preserving all other upstream checks and the
+#       original runtime configuration. This composes with local PP validation.
 #    Related PR (if no, explain why):
 #       Backport of local vLLM PP+MTP branch changes.
+#       PCP-axis DCP: https://github.com/vllm-project/vllm/pull/49564
 #    Future Plan:
+#       TODO: Remove only the PCP-axis branch once supported upstream versions
+#       apply the GQA/DCP checks only when DCP > PCP. Re-audit the validation
+#       copy if upgrading to a version that adds other DCP checks here.
 #       Remove this patch once upstream vLLM's `ModelConfig.verify_with_parallel_config`
 #       supports local drafter models with PP > 1, or moves the PP validation to a
 #       separate hook that can be overridden per-model-type.

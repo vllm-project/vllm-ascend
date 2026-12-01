@@ -4,7 +4,7 @@
 
 - **Function**: Pack local QLI candidates, select exact global Top-K or owner-local winners, and build local causal key lengths.
 - **Formula**: For local ID x, global ID is `(x // I * P + r) * I + x % I`. Owner-local output keeps global winners satisfying `(id // I) % P == r`. Local prefix length is `L // (P*I)*I + clamp(L % (P*I) - r*I, 0, I)`.
-- **Algorithm flow**: Fuse score-descending/ID-ascending sorting, invalid masking and packing; AllGather one query tile; search the owner's exact winning prefix and directly write local indices. Sharded decode uses this shared path for every K. The global-output API merges sorted candidates instead. Both modes write every output slot including -1 padding. Local lengths derive from global causal prefixes on device.
+- **Algorithm flow**: Fuse score-descending/ID-ascending sorting, invalid masking and packing; AllGather one query tile; search the owner's exact winning prefix and directly write local indices. Qwen and Kimi use this shared path for every K. The global-output API merges sorted candidates instead. Both modes write every output slot including -1 padding. Local lengths derive from global causal prefixes on device.
 - **Supported modes**: NPU eager and NPUGraph. A3/A5 share the implementation. Native FP32 and BF16 comparator inputs retain their original precision.
 
 Kimi's sharded decode indexer and shared-index consumers use owner-local output
@@ -12,6 +12,13 @@ with PCP enabled as well. Prefill and mixed batches select from a complete KV
 view and retain global indices; they bypass the decode output policy. The
 producer, IndexCache and consuming layers must agree on coordinates for each
 step, including MTP reuse.
+
+QSA's bounded compressed-history loop also uses `pack_local_candidates` with
+identity geometry (`world=1, rank=0, interleave=1`). It sorts at most 2K global
+ID/score pairs and keeps K for the next chunk, without communication or AICPU
+integer sorting. Identity geometry retains all nonnegative INT32 IDs through
+bit-preserving payload gathers and a 31-bit radix key. Normal distributed
+geometry retains its existing local-ID bound and specialization.
 
 ## Parameters
 
