@@ -115,10 +115,13 @@ class MooncakeHostStaging:
         self._recv.buffer.close()
         self._send.buffer.close()
 
+    def _require_open(self) -> None:
+        if self.transfers_disabled:
+            raise _StoreUnavailableError("Mooncake Store disabled after an unconfirmed KV transfer")
+
     def _call_store(self, call: Callable[[], _Result], *, transfer: bool = False) -> _Result:
         with self._store_state_changed:
-            if self._store_state is not _StoreState.OPEN:
-                raise _StoreUnavailableError("Mooncake Store disabled after an unconfirmed KV transfer")
+            self._require_open()
             self._active_store_calls += 1
         transfer_unconfirmed = False
         try:
@@ -127,30 +130,33 @@ class MooncakeHostStaging:
             transfer_unconfirmed = transfer
             raise
         finally:
-            with self._store_state_changed:
-                self._active_store_calls -= 1
-                if transfer_unconfirmed:
-                    self._store_state = _StoreState.DRAINING
-                if self._store_state is _StoreState.DRAINING:
-                    if self._active_store_calls == 0:
-                        # The owner closes the Store's Ascend Direct engine.
-                        # Keep all staging and Indexer buffers live until that
-                        # call returns, including buffers used by concurrent
-                        # GET and PUT calls on this worker.
-                        try:
-                            self._close_store()
-                        except Exception:
-                            logger.exception("Mooncake Store could not drain transfers; terminating worker")
-                            os._exit(1)
-                        self._store_state = _StoreState.CLOSED
-                        self._store_state_changed.notify_all()
-                    else:
-                        self._store_state_changed.wait_for(lambda: self._store_state is _StoreState.CLOSED)
+            self._finish_store_call(transfer_unconfirmed)
+
+    def _finish_store_call(self, transfer_unconfirmed: bool) -> None:
+        with self._store_state_changed:
+            self._active_store_calls -= 1
+            if transfer_unconfirmed:
+                self._store_state = _StoreState.DRAINING
+            if self._store_state is not _StoreState.DRAINING:
+                return
+            if self._active_store_calls:
+                self._store_state_changed.wait_for(lambda: self._store_state is _StoreState.CLOSED)
+                return
+
+        # The last in-flight caller owns shutdown. Keep its buffers live while
+        # closing the engine, but let new callers observe DRAINING immediately.
+        try:
+            self._close_store()
+        except Exception:
+            logger.exception("Mooncake Store could not drain transfers; terminating worker")
+            os._exit(1)
+        with self._store_state_changed:
+            self._store_state = _StoreState.CLOSED
+            self._store_state_changed.notify_all()
 
     @property
     def transfers_disabled(self) -> bool:
-        # This state changes in one direction. Polling worker metadata must
-        # not take the condition lock held while the SDK drains transfers.
+        # Worker metadata can report retirement while the SDK drains transfers.
         return self._store_state is not _StoreState.OPEN
 
     def exists(self, keys: list[str]) -> list[int]:
@@ -226,6 +232,7 @@ class MooncakeHostStaging:
         result = []
         with self._send.lock:
             for begin, end, staged in self._iter_host_staging_batches(addrs, sizes, self._send):
+                self._require_open()
                 for host_ptrs, staging_ptrs, lengths in zip(addrs[begin:end], staged, sizes[begin:end], strict=True):
                     for host_ptr, staging_ptr, length in zip(host_ptrs, staging_ptrs, lengths, strict=True):
                         ctypes.memmove(staging_ptr, host_ptr, length)

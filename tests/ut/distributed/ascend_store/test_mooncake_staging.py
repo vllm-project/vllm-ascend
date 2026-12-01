@@ -4,6 +4,7 @@
 import ctypes
 import threading
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from types import SimpleNamespace
 from unittest.mock import Mock, call
 
 import pytest
@@ -157,6 +158,44 @@ def test_unconfirmed_batch_drains_store_before_returning_and_blocks_reuse(regist
     assert sdk.batch_get_into_multi_buffers.call_count == sdk.batch_put_from_multi_buffers.call_count == 1
 
 
+def test_retired_store_rejects_new_calls_while_native_close_waits(registered, monkeypatch):
+    staging, sdk, host, device = registered
+    close_started = threading.Event()
+    finish_close = threading.Event()
+
+    def close_store():
+        close_started.set()
+        assert finish_close.wait(timeout=5)
+
+    sdk.close.side_effect = close_store
+    sdk.batch_get_into_multi_buffers.return_value = [-800]
+    memmove = Mock()
+    monkeypatch.setattr(ctypes, "memmove", memmove)
+
+    def try_host_put():
+        with pytest.raises(RuntimeError, match="Store disabled"):
+            staging.put(["save"], [[ctypes.addressof(host)]], [[8]], None, memory_location=MemoryLocation.HOST)
+
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        failed_get = executor.submit(
+            staging.get, ["load"], [[ctypes.addressof(device)]], [[8]], memory_location=MemoryLocation.DEVICE
+        )
+        try:
+            assert close_started.wait(timeout=5)
+            assert executor.submit(staging.exists, ["probe"]).result(timeout=2) == [0]
+            executor.submit(try_host_put).result(timeout=2)
+            assert not failed_get.done()
+        finally:
+            finish_close.set()
+        with pytest.raises(RuntimeError, match="completion unconfirmed"):
+            failed_get.result(timeout=5)
+
+    sdk.batch_is_exist.assert_not_called()
+    sdk.batch_put_from_multi_buffers.assert_not_called()
+    sdk.close.assert_called_once_with()
+    memmove.assert_not_called()
+
+
 def test_forward_after_timeout_preserves_failed_receipt_without_reinitializing_store(monkeypatch):
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend import MooncakeBackend
@@ -262,6 +301,8 @@ def test_mooncake_partial_registration_rolls_back_device_and_staging(monkeypatch
     backend.store = sdk
     backend._store_initialized = backend._use_store_independent_te = True
     backend._host_staging = None
+    backend.config = SimpleNamespace(enable_ssd_offload=False, enable_ssd_prefetch=False)
+    monkeypatch.delenv("ASCEND_USE_ASYNC_TRANSFER", raising=False)
 
     with pytest.raises(RuntimeError, match="registration failed.*-600"):
         backend.register_buffer(
@@ -281,6 +322,46 @@ def test_mooncake_partial_registration_rolls_back_device_and_staging(monkeypatch
     assert not backend._store_initialized
 
 
+@pytest.mark.parametrize(
+    ("async_enabled", "ssd_offload", "ssd_prefetch"), [(True, False, False), (False, True, False), (False, False, True)]
+)
+def test_mixed_registration_rejects_unsupported_store_modes(monkeypatch, async_enabled, ssd_offload, ssd_prefetch):
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend import MooncakeBackend
+
+    backend = MooncakeBackend.__new__(MooncakeBackend)
+    backend._use_store_independent_te = True
+    backend.config = SimpleNamespace(enable_ssd_offload=ssd_offload, enable_ssd_prefetch=ssd_prefetch)
+    backend.store = Mock()
+    initialize = Mock()
+    monkeypatch.setattr(backend, "ensure_initialized", initialize)
+    monkeypatch.delenv("ASCEND_USE_ASYNC_TRANSFER", raising=False)
+    if async_enabled:
+        monkeypatch.setenv("ASCEND_USE_ASYNC_TRANSFER", "0")
+    message = "synchronous Ascend Direct" if async_enabled else "DDR Store"
+
+    with pytest.raises(ValueError, match=message):
+        backend.register_buffer([BufferDescriptor(address=100, size_bytes=32, memory_location=MemoryLocation.HOST)])
+    initialize.assert_not_called()
+    backend.store.register_buffer.assert_not_called()
+
+
+def test_mixed_registration_requires_store_shutdown_support(monkeypatch):
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend import MooncakeBackend
+
+    backend = MooncakeBackend.__new__(MooncakeBackend)
+    backend._store_initialized = backend._use_store_independent_te = True
+    backend._host_staging = None
+    backend.config = SimpleNamespace(enable_ssd_offload=False, enable_ssd_prefetch=False)
+    register = Mock()
+    backend.store = SimpleNamespace(register_buffer=register)
+    monkeypatch.delenv("ASCEND_USE_ASYNC_TRANSFER", raising=False)
+
+    with pytest.raises(RuntimeError, match="Store shutdown support"):
+        backend.register_buffer([BufferDescriptor(address=100, size_bytes=32, memory_location=MemoryLocation.HOST)])
+    register.assert_not_called()
+    assert backend._host_staging is None
+
+
 def test_backend_routes_both_memory_kinds_through_the_same_get_and_put(registered, monkeypatch):
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend import MooncakeBackend
 
@@ -298,6 +379,20 @@ def test_backend_routes_both_memory_kinds_through_the_same_get_and_put(registere
         assert backend.get(["key"], [[address]], [[8]], memory_location=memory_location) == [0]
         get_address = sdk.batch_get_into_multi_buffers.call_args.args[1][0][0]
         assert (get_address == address) is (memory_location is MemoryLocation.DEVICE)
+
+
+def test_mixed_backend_requires_explicit_location_instead_of_using_the_raw_store(registered):
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend import MooncakeBackend
+
+    staging, sdk, _, device = registered
+    backend = MooncakeBackend.__new__(MooncakeBackend)
+    backend._host_staging = staging
+    backend.store = sdk
+    for transfer in (backend.put, backend.get):
+        with pytest.raises(ValueError, match="requires an explicit memory location"):
+            transfer(["key"], [[ctypes.addressof(device)]], [[8]])
+    sdk.batch_put_from_multi_buffers.assert_not_called()
+    sdk.batch_get_into_multi_buffers.assert_not_called()
 
 
 def test_explicit_device_batch_keeps_the_device_only_backend_path(monkeypatch):

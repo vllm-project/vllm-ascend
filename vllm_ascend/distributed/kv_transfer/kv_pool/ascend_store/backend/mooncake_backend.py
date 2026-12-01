@@ -631,10 +631,17 @@ class MooncakeBackend(Backend):
     def _register_buffers_with_host_staging(self, buffers: list[BufferDescriptor]) -> None:
         if not self._use_store_independent_te:
             raise RuntimeError("Mooncake mixed bulk registration requires a Store-owned transfer engine")
+        # The SDK enables async Ascend Direct when this variable is present.
+        if "ASCEND_USE_ASYNC_TRANSFER" in os.environ:
+            raise ValueError("Mooncake Host staging requires synchronous Ascend Direct transfers")
+        if self.config.enable_ssd_offload or self.config.enable_ssd_prefetch:
+            raise ValueError("Mooncake Host staging requires a DDR Store without SSD offload or prefetch")
         if self._host_staging is not None:
             raise RuntimeError("Mooncake mixed bulk buffers are already registered")
         self.ensure_initialized()
         assert self.store is not None
+        if not callable(getattr(self.store, "close", None)):
+            raise RuntimeError("Mooncake Host staging requires an SDK with Store shutdown support")
         staging = MooncakeHostStaging(self.store, self._close_store)
         self._host_staging = staging
         try:
@@ -822,13 +829,13 @@ class MooncakeBackend(Backend):
         *,
         memory_location: MemoryLocation | None = None,
     ) -> list[bool] | bool:
-        if memory_location is not None:
-            if self._host_staging is not None:
-                return self._host_staging.put(
-                    keys, addrs, sizes, self._build_replicate_config(), memory_location=memory_location
-                )
-            if memory_location is MemoryLocation.HOST:
-                raise RuntimeError("Mooncake Host buffers have not been registered")
+        staging = self._host_staging
+        if staging is not None:
+            if memory_location is None:
+                raise ValueError("Mooncake mixed bulk PUT requires an explicit memory location")
+            return staging.put(keys, addrs, sizes, self._build_replicate_config(), memory_location=memory_location)
+        if memory_location is MemoryLocation.HOST:
+            raise RuntimeError("Mooncake Host buffers have not been registered")
         self.ensure_initialized()
         assert self.store is not None
         try:
@@ -870,11 +877,13 @@ class MooncakeBackend(Backend):
         *,
         memory_location: MemoryLocation | None = None,
     ):
-        if memory_location is not None:
-            if self._host_staging is not None:
-                return self._host_staging.get(keys, addrs, sizes, memory_location=memory_location)
-            if memory_location is MemoryLocation.HOST:
-                raise RuntimeError("Mooncake Host buffers have not been registered")
+        staging = self._host_staging
+        if staging is not None:
+            if memory_location is None:
+                raise ValueError("Mooncake mixed bulk GET requires an explicit memory location")
+            return staging.get(keys, addrs, sizes, memory_location=memory_location)
+        if memory_location is MemoryLocation.HOST:
+            raise RuntimeError("Mooncake Host buffers have not been registered")
         if self._lazy_init and not self._store_initialized:
             logger.error(
                 "Failed to get %d keys out of %d. Store is not initialized; "
