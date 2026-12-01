@@ -437,7 +437,13 @@ class Ascend310PMambaHybridModelState(_Ascend310PModelStateMixin, AscendMambaHyb
             )
             new_state_idx = (computed_after + mamba_spec.block_size - 1) // mamba_spec.block_size - 1
             self._mamba_state_idx_cpu[req_idx] = new_state_idx
-            if old_state_idx >= 0 and old_state_idx != new_state_idx:
+            # Non-speculative decode reads the base state slot directly.
+            # Commit the last accepted state when the previous verify selected
+            # a later slot, even if the aligned KV block did not change.
+            draft_counts = input_batch.num_draft_tokens_per_req
+            has_drafts = draft_counts is not None and draft_counts[batch_idx] > 0
+            commit_accepted_state = token_bias > 0 and not has_drafts
+            if old_state_idx >= 0 and (old_state_idx != new_state_idx or commit_accepted_state):
                 self._copy_mamba_state_from_cpu_plan(
                     kv_cache_config,
                     block_tables_np,

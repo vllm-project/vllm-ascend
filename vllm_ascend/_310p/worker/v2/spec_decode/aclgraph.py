@@ -291,3 +291,9 @@ class AutoRegressiveAclGraphManager310(AutoRegressiveAclGraphManager):
             ms.attn_metadata = pending_attn
         CudaGraphManager.run_fullgraph(self, desc)
         return self._decode_step_draft_tokens, self._decode_step_hidden_states
+
+
+class DraftPrefillAclGraphManager310(AutoRegressiveAclGraphManager310):
+    """Manage 310P draft prefill graphs, including one-token dynamic batches."""
+
+    draft_prefill_role = True

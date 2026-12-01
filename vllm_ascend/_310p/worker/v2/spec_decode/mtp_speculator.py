@@ -283,8 +283,26 @@ class AscendMTPSpeculator310(AscendTargetDependentARSpeculator, MTPSpeculator):
             # are never embedded.
             self.input_buffers.input_ids[num_reqs:num_tokens_padded].zero_()
 
+    def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
+        self._all_runtime_drafts_disabled = (
+            self.speculative_config.uses_dynamic_speculative_decoding()
+            and self.vllm_config.get_decode_cudagraph_query_lens(self.num_speculative_steps + 1).keys() == {1}
+        )
+        super().init_cudagraph_manager(cudagraph_mode)
+
     @torch.inference_mode()
     def propose(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+        if (
+            getattr(self, "_all_runtime_drafts_disabled", False)
+            and kwargs.get("num_speculative_tokens") == 0
+            and not kwargs.get("dummy_run")
+            and not kwargs.get("is_profile")
+        ):
+            # This fixed schedule never re-enables drafting, so there is no
+            # later draft step that can consume this request's drafter KV.
+            input_batch = args[0] if args else kwargs["input_batch"]
+            logger.info_once("Skipping 310P draft forward for an all-zero runtime schedule.")
+            return self.draft_tokens[: input_batch.num_reqs].fill_(-1)
         if get_async_mtp_commit() is not None:
             # Async MTP step 0 prepares inputs on device; skip pre-step0 host D2H.
             return super().propose(*args, **kwargs)

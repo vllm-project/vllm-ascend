@@ -72,9 +72,10 @@ if not get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKE
 
     from vllm_ascend._310p.worker.v2.spec_decode.aclgraph import (
         AutoRegressiveAclGraphManager310,
+        DraftPrefillAclGraphManager310,
     )
 
-    _ar_spec.SpeculatorCudaGraphManager = AutoRegressiveAclGraphManager310
+    _ar_spec.SpeculatorCudaGraphManager = DraftPrefillAclGraphManager310
     _shared_ar_spec.SpeculatorCudaGraphManager = AutoRegressiveAclGraphManager310
 
 import vllm_ascend.patch.worker.patch_v2_static_kernel  # noqa
