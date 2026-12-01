@@ -78,9 +78,30 @@ def context(backend_module):
 
 def test_selecting_mega_moe_requires_shared_build(backend_module):
     with (
-        patch.dict(sys.modules, {"vllm_ascend.ops.deepgemm": None}),
+        patch.dict(sys.modules, {"vllm_ascend.third_party.deepgemm": None}),
         pytest.raises(RuntimeError, match="Install the November DeepGEMM-Ascend build"),
     ):
+        backend_module.load_deepgemm()
+
+
+@pytest.mark.parametrize(
+    ("missing_module", "error", "message"),
+    [
+        ("vllm_ascend.third_party", RuntimeError, "Install the November DeepGEMM-Ascend build"),
+        ("tilelang", ModuleNotFoundError, "missing tilelang"),
+    ],
+)
+def test_mega_moe_distinguishes_missing_loader_parent_from_internal_failure(
+    backend_module, missing_module, error, message
+):
+    original_import = __import__
+
+    def import_with_missing_dependency(name, *args, **kwargs):
+        if name == "vllm_ascend.third_party.deepgemm":
+            raise ModuleNotFoundError(f"missing {missing_module}", name=missing_module)
+        return original_import(name, *args, **kwargs)
+
+    with patch("builtins.__import__", side_effect=import_with_missing_dependency), pytest.raises(error, match=message):
         backend_module.load_deepgemm()
 
 
@@ -88,7 +109,7 @@ def test_selecting_mega_moe_requires_upgraded_native_extension(backend_module):
     loader = MagicMock()
     shared_package = SimpleNamespace(load_deepgemm=loader)
     with (
-        patch.dict(sys.modules, {"vllm_ascend.ops.deepgemm": shared_package}),
+        patch.dict(sys.modules, {"vllm_ascend.third_party.deepgemm": shared_package}),
         patch.object(torch.ops, "_C_ascend", SimpleNamespace()),
         pytest.raises(RuntimeError, match="rebuilding the vLLM Ascend native extension"),
     ):
@@ -143,7 +164,7 @@ def test_target_draft_share_one_allocation_and_keep_layouts(context):
 
     def allocate_after_collective(*args, **kwargs):
         torch.distributed.all_reduce.assert_called_once()
-        probe, = torch.distributed.all_reduce.call_args.args
+        (probe,) = torch.distributed.all_reduce.call_args.args
         assert torch.distributed.all_reduce.call_args.kwargs == {"group": group.device_group}
         torch.testing.assert_close(probe, torch.ones(1, dtype=torch.float32))
         assert torch.npu.synchronize.called
@@ -493,7 +514,7 @@ def test_mega_gate_writes_routing_directly_before_mega_moe(context, experts, top
         patch.dict(
             sys.modules,
             {
-                "vllm_ascend.ops.dsv41_deepgemm_mhc": None,
+                "vllm_ascend.models.deepseek_v41.mega_mhc": None,
                 "vllm_ascend.ops.fused_moe.moe_comm_method": SimpleNamespace(FusedExpertsResult=SimpleNamespace),
             },
         ),
@@ -619,7 +640,9 @@ def test_mega_mhc_and_moe_share_one_graph_op(use_direct_write, monkeypatch):
     runner = MagicMock(side_effect=run_moe)
     runner.mega_mhc_mx_output.return_value = mx if use_direct_write else None
     monkeypatch.setattr(moe_runner, "get_layer_from_name", lambda _: runner)
-    monkeypatch.setitem(sys.modules, "vllm_ascend.ops.dsv41_deepgemm_mhc", SimpleNamespace(mega_mhc_into=producer))
+    monkeypatch.setitem(
+        sys.modules, "vllm_ascend.models.deepseek_v41.mega_mhc", SimpleNamespace(mega_mhc_into=producer)
+    )
 
     def forward(x, residual, pre, post, comb, input_ids):
         return mega_mhc_moe(x, residual, pre, post, comb, pre, post, comb, pre, 1e-6, 1e-6, 20, "dsv41", input_ids)

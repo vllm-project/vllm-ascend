@@ -23,7 +23,7 @@ def mega_mhc_moe(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     from vllm.model_executor.layers.fused_moe.runner.moe_runner import get_layer_from_name
 
-    from vllm_ascend.ops.dsv41_deepgemm_mhc import mega_mhc_into
+    from vllm_ascend.models.deepseek_v41.mega_mhc import mega_mhc_into
 
     runner = get_layer_from_name(layer_name)
     mx = runner.mega_mhc_mx_output(x)

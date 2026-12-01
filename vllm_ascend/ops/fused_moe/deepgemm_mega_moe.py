@@ -33,9 +33,9 @@ def _is_same_view(candidate: torch.Tensor, target: torch.Tensor) -> bool:
 def load_deepgemm():
     """Load the shared November package only when the MegaMoE backend is selected."""
     try:
-        from vllm_ascend.ops.deepgemm import load_deepgemm as load_bundled_deepgemm
+        from vllm_ascend.third_party.deepgemm import load_deepgemm as load_bundled_deepgemm
     except ModuleNotFoundError as exc:
-        if exc.name != "vllm_ascend.ops.deepgemm":
+        if exc.name not in ("vllm_ascend.third_party", "vllm_ascend.third_party.deepgemm"):
             raise
         raise RuntimeError("Install the November DeepGEMM-Ascend build for Ascend 950 to use MegaMoE.") from exc
     if not hasattr(torch.ops._C_ascend, "deepgemm_borrow_npu_view"):
