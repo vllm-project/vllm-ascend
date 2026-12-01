@@ -54,6 +54,17 @@ def test_owner_help(capsys):
     assert "serve,status,wait,drain" in capsys.readouterr().out
 
 
+def test_retired_owner_cli_rejects_drain():
+    result = subprocess.run(
+        [sys.executable, "-m", "vllm_ascend.engram_node_shared", "drain", "--endpoint", "/unused"],
+        capture_output=True,
+        text=True,
+        timeout=PROCESS_TIMEOUT,
+    )
+    assert result.returncode != 0
+    assert "python -m vllm_ascend.shared_engram --backend a5-uva" in result.stderr
+
+
 @pytest.fixture
 def ready_owner(checkpoint, capsys):
     endpoint = str(checkpoint / "owner.sock")

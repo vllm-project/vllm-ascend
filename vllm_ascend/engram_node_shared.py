@@ -505,3 +505,7 @@ def run_cli(argv):
         if time.monotonic() >= deadline:
             raise TimeoutError("Timed out waiting for Engram owner")
         time.sleep(0.5)
+
+
+if __name__ == "__main__":
+    raise SystemExit("Use python -m vllm_ascend.shared_engram --backend a5-uva followed by the owner operation.")
