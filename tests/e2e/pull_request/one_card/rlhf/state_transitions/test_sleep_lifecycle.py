@@ -170,6 +170,12 @@ def test_runtime_state_survives_level1_sleep():
     assert before["runtime_allocations"] > 0
 
 
+def _workspace_pool_count(worker):
+    """Return the number of retained workspace MemPool wrappers."""
+    allocator = _allocator()
+    return len(allocator.allocator_and_pools.get("workspace", []))
+
+
 def _create_workspace_probe(worker):
     """Allocate scratch through the real WorkspaceManager and inspect its tag."""
     from vllm.v1.worker.workspace import current_workspace_manager
@@ -286,3 +292,31 @@ def test_workspace_scratch_is_discarded_and_remapped():
 
     # Scratch contents are undefined, but the remapped workspace must still be usable.
     assert llm.generate([prompt], sampling)[0].outputs[0].text == golden
+
+
+def test_workspace_pool_count_is_bounded_after_warmup():
+    """Repeated inference and sleep/wake must not create new workspace pools."""
+    llm = LLM(
+        model=MODEL_NAME,
+        dtype="bfloat16",
+        max_model_len=128,
+        max_num_seqs=1,
+        gpu_memory_utilization=0.3,
+        enable_sleep_mode=True,
+        enforce_eager=True,
+        additional_config={"weight_nz_mode": 0},
+    )
+    sampling = SamplingParams(temperature=0, max_tokens=8)
+    prompt = "The capital of France is"
+
+    llm.generate([prompt], sampling)
+    llm.collective_rpc(_create_workspace_probe)
+    baseline = llm.collective_rpc(_workspace_pool_count)[0]
+    assert baseline > 0
+
+    for _ in range(2):
+        llm.sleep(level=1)
+        llm.wake_up()
+        llm.generate([prompt], sampling)
+
+    assert llm.collective_rpc(_workspace_pool_count)[0] == baseline

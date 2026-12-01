@@ -226,6 +226,7 @@ class CaMemAllocator(CuMemAllocator):
                 backup_bytes += data.handle[1]
             self._put_to_sleep(ptr, data, offload)
 
+        logger.debug("CaMemAllocator: retained pools by tag: %s", self.get_pool_counts())
         logger.info(
             "CaMemAllocator: sleep freed %.2f GiB memory in total, of which "
             "%.2f GiB is backed up in CPU and the rest %.2f GiB is discarded "
@@ -282,6 +283,10 @@ class CaMemAllocator(CuMemAllocator):
                     ACL_MEMCPY_HOST_TO_DEVICE = 1
                     dest_max = ptr + size_in_bytes * 2
                     memcpy(ptr, dest_max, cpu_ptr, size_in_bytes, ACL_MEMCPY_HOST_TO_DEVICE)
+
+    def get_pool_counts(self) -> dict[str, int]:
+        """Return the number of retained MemPool wrappers per tag."""
+        return {tag: len(entries) for tag, entries in self.allocator_and_pools.items()}
 
     @contextmanager
     def use_memory_pool(self, tag: str | None = None):
