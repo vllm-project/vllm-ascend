@@ -129,6 +129,7 @@ def test_pcp_indexer_waits_for_history_before_cache_collectives(history_gather, 
     handle = Mock()
     metadata = AscendSFADCPMetadata.__new__(AscendSFADCPMetadata)
     metadata.dcp_context = SimpleNamespace(
+        kv_gather_batches=None,
         kv_gather_block_ids=torch.arange(2) if history_gather else None,
         gather_context=SimpleNamespace(handle=handle) if pending else None,
     )

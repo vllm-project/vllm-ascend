@@ -24,6 +24,7 @@ def _make_impl(rank: int, interleave_size: int = 2) -> AscendSFADCPImpl:
     impl.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=interleave_size))
     impl._dcp_index_topk = 8
     impl.qk_rope_head_dim = 1
+    impl._kv_gather_workspace = Mock(return_value=tuple(torch.empty(16384, dtype=torch.uint8) for _ in range(3)))
     return impl
 
 
@@ -41,7 +42,9 @@ def test_quantized_dcp_passes_packed_query_without_split(restore_perm, force_tma
     storage = query.transpose(0, 1).contiguous() if restore_perm else query
     handle = Mock()
     gather = sfa_cp.DCPGatherContext(storage, handle, restore_perm, (4, 2))
-    context = SimpleNamespace(gather_context=gather, kv_gather_block_ids=None, seq_lens=object(), block_table=object())
+    context = SimpleNamespace(
+        kv_gather_batches=None, gather_context=gather, kv_gather_block_ids=None, seq_lens=object(), block_table=object()
+    )
     metadata = SimpleNamespace(dcp_context=context)
     output = torch.ones(3, 96, 4)
     with (
@@ -141,7 +144,9 @@ def test_sfa_consumes_shared_local_topk_without_second_remap(local_output):
     impl._update_indexcache_topk_indices(expected if local_output else global_ids)
     shared = impl._get_indexcache_topk_indices(1)
     metadata = SimpleNamespace(
-        dcp_context=SimpleNamespace(gather_context=object(), seq_lens=None, block_table=None, kv_gather_block_ids=None)
+        dcp_context=SimpleNamespace(
+            kv_gather_batches=None, gather_context=object(), seq_lens=None, block_table=None, kv_gather_block_ids=None
+        )
     )
     output = torch.ones(1, 2, 4)
     with (
@@ -312,14 +317,20 @@ def test_nope_dcp_prefill_gathers_one_latent_cache_at_logical_page_size(dtype):
     metadata.pcp_has_global_prefill = False
     metadata.block_size = 128
     metadata.dcp_context = SimpleNamespace(
-        kv_gather_block_ids=blocks, kv_gather_block_table=torch.tensor([[0, 1]]), gather_context=None
+        kv_gather_batches=None,
+        kv_gather_block_ids=blocks,
+        kv_gather_block_table=torch.tensor([[0, 1]]),
+        gather_context=None,
     )
-    context = object()
-    with patch.object(impl, "_start_dcp_gather", return_value=context) as gather:
+    received = torch.empty(4, 128, 1, 8, dtype=dtype)
+    with patch(
+        "vllm_ascend.attention.context_parallel.sfa_cp.all_gather_async", return_value=(received, None)
+    ) as gather:
         impl._record_dcp_kv_gather_context((cache,), metadata)
     torch.testing.assert_close(gather.call_args.args[0], cache.view(4, 128, 1, 8)[blocks])
-    assert gather.call_args.kwargs == {"dim": 0, "split_sizes": (8,)}
-    assert metadata.dcp_context.gather_context is context
+    assert metadata.dcp_context.gather_context.split_sizes == (8,)
+    assert gather.call_args.kwargs["output"].shape == (4, 128, 1, 8)
+    assert metadata.dcp_context.gather_context.gathered.data_ptr() == received.data_ptr()
 
 
 @pytest.mark.parametrize("pcp_size", [1, 4])
@@ -376,6 +387,7 @@ def test_nope_dcp_executes_single_cache_attention_with_existing_device_helper(pc
     metadata.block_size = 128
     metadata.cum_query_lens = lengths
     metadata.dcp_context = SimpleNamespace(
+        kv_gather_batches=None,
         gather_context=DCPGatherContext(
             gathered=gathered,
             handle=handle,
@@ -470,13 +482,17 @@ def test_dcp_prefill_consumes_gather_once_for_prefetched_and_direct_attention(tu
     impl.enable_sparse_sfa_turboquant = turboquant
     impl._start_dcp_query_gather = Mock()
     impl._merge_dcp_outputs = Mock()
+    impl._kv_gather_workspace = Mock(return_value=(None, None, torch.empty(32, dtype=torch.uint8)))
     query = torch.ones(2, 1, 1)
     lengths = torch.tensor([2])
     metadata = AscendSFADCPMetadata.__new__(AscendSFADCPMetadata)
     metadata.num_prefills = 1
     metadata.pcp_has_global_prefill = False
     metadata.dcp_context = SimpleNamespace(
-        gather_context=None, kv_gather_block_table=torch.tensor([[0, 1]]), kv_gather_block_ids=torch.arange(2)
+        kv_gather_batches=None,
+        gather_context=None,
+        kv_gather_block_table=torch.tensor([[0, 1]]),
+        kv_gather_block_ids=torch.arange(2),
     )
     failure = RuntimeError("injected gather wait failure")
 
