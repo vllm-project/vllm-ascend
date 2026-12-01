@@ -11,6 +11,7 @@ Run with --confcutdir=tests/ut/attention to bypass global NPU fixtures.
 import ast
 import importlib.util
 import sys
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -66,6 +67,27 @@ def _extract_class(path, class_name, names, namespace):
     return namespace[class_name]
 
 
+@pytest.fixture(scope="module")
+def sfa_helpers():
+    # Keep cache-page views, slot conversion and the standard dimension gate in sync with production.
+    functions = {"_int64_kv_slots", "_view_cache_as_operator_pages"}
+    tree = ast.parse(SFA_PATH.read_text(encoding="utf-8"))
+    helpers = [
+        node
+        for node in tree.body
+        if (isinstance(node, ast.FunctionDef) and node.name in functions)
+        or (
+            isinstance(node, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == "SFA_NOPE_PROLOG_SUPPORTED_DIMS" for t in node.targets)
+        )
+    ]
+    future = ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0)
+    namespace = {"torch": torch}
+    module = ast.fix_missing_locations(ast.Module(body=[future, *helpers], type_ignores=[]))
+    exec(compile(module, str(SFA_PATH), "exec"), namespace)
+    return {name: namespace[name] for name in functions | {"SFA_NOPE_PROLOG_SUPPORTED_DIMS"}}
+
+
 def _quant_globals():
     return dict(
         MX_GROUP_SIZE=32,
@@ -80,7 +102,10 @@ def _quant_globals():
 @pytest.mark.parametrize("cache_quant", [False, True])
 @pytest.mark.parametrize("with_scale", [False, True])
 @pytest.mark.parametrize("indexer_mode", ["mx", "bf16", "skip_topk", "no_runtime", "zero_local"])
-def test_shared_forward_nope_shapes_and_indexer_scales(tokens, cache_quant, with_scale, indexer_mode):
+@pytest.mark.parametrize("storage_page", [16, 32])
+def test_shared_forward_nope_shapes_and_indexer_scales(
+    sfa_helpers, tokens, cache_quant, with_scale, indexer_mode, storage_page
+):
     x_quant = torch.zeros((tokens, HIDDEN_SIZE), dtype=torch.uint8).view(torch.float8_e4m3fn)
     x_scale = torch.zeros((tokens, HIDDEN_SIZE // 32), dtype=torch.uint8)
     q_norm = torch.zeros((tokens, Q_LORA_RANK), dtype=torch.uint8).view(torch.float8_e4m3fn)
@@ -101,20 +126,21 @@ def test_shared_forward_nope_shapes_and_indexer_scales(tokens, cache_quant, with
         SFA_PATH,
         "AscendSFAImpl",
         ["_sfa_preprocess_prolog_v3", "_uses_cannbot_prolog"],
-        dict(_quant_globals(), mla_prolog=adapter, torch_npu=npu),
+        dict(_quant_globals(), **sfa_helpers, torch_npu=npu),
     )
     impl = cls()
     impl._quant_type = Mxfp8Method
     impl._mla_prolog_backend = "cannbot"
     impl._mla_prolog_prepared = object()
+    impl._prolog_v3_op = partial(adapter, backend="cannbot", prepared=impl._mla_prolog_prepared)
     impl.enable_sparse_sfa_c8 = cache_quant
     impl.has_indexer = True
     native_query = indexer_mode != "mx"
-    impl._uses_native_indexer_query = Mock(return_value=native_query)
+    impl._nope_native_indexer_query = native_query
     impl.runtime_has_indexer = indexer_mode != "no_runtime"
     impl.skip_topk = indexer_mode == "skip_topk"
     actual_tokens = 0 if indexer_mode == "zero_local" else max(tokens - 1, 1)
-    metadata = SimpleNamespace(num_actual_tokens=actual_tokens)
+    metadata = SimpleNamespace(num_actual_tokens=actual_tokens, block_size=16)
     impl.local_num_heads = NUM_HEADS
     impl.qk_rope_head_dim = 0
     impl.kv_lora_rank = KV_LORA_RANK
@@ -137,8 +163,18 @@ def test_shared_forward_nope_shapes_and_indexer_scales(tokens, cache_quant, with
     for name in ("weight_dq_scale", "weight_dkv_kr_scale", "weight_uq_qr_scale"):
         setattr(impl, name, torch.zeros(1, dtype=torch.uint8))
     hidden = torch.zeros((tokens, HIDDEN_SIZE), dtype=torch.bfloat16)
-    cache = torch.empty((2, 16, 528 if cache_quant else 512), dtype=torch.uint8 if cache_quant else torch.bfloat16)
+    cache = torch.empty(
+        (4, storage_page, 528 if cache_quant else 512), dtype=torch.uint8 if cache_quant else torch.bfloat16
+    )[1:3]
     slots = torch.arange(tokens, dtype=torch.int64)
+    if storage_page != metadata.block_size:
+        # Include graph padding (-1) and extra mapping rows. The cast cached by a prior layer must be reused.
+        slots = torch.arange(tokens + 2, dtype=torch.int32)
+        if tokens:
+            slots[tokens - 1] = -1
+        expected_slots = sfa_helpers["_int64_kv_slots"](slots[:tokens], metadata)
+    else:
+        expected_slots = slots
     # A NoPE layer has no second (KR) cache; this catches accidental tuple indexing.
     if native_query:
         # Disabled query_norm has no payload, even for a nonempty decode batch.
@@ -190,7 +226,14 @@ def test_shared_forward_nope_shapes_and_indexer_scales(tokens, cache_quant, with
     else:
         assert call["token_x"].shape == (0, HIDDEN_SIZE)
         assert call["token_x"].dtype == torch.float8_e4m3fn
-    assert call["kv_cache"] is cache
+    if storage_page == metadata.block_size:
+        assert call["kv_cache"] is cache
+    else:
+        op_cache = call["kv_cache"]
+        assert op_cache.shape == (2 * storage_page // metadata.block_size, metadata.block_size, cache.shape[-1])
+        assert op_cache.data_ptr() == cache.data_ptr()
+    torch.testing.assert_close(call["cache_index"], slots[:tokens].to(torch.int64))
+    assert call["cache_index"].data_ptr() == expected_slots.data_ptr()
     assert call["rope_sin"] is None and call["rope_cos"] is None
     assert call["kr_cache"] is None or call["kr_cache"].numel() == 0
     assert call["dequant_scale_x"].shape == (tokens, HIDDEN_SIZE // 32)
@@ -207,10 +250,11 @@ def _projection(method=None):
 
 
 @pytest.fixture
-def routing():
+def routing(sfa_helpers):
     pp = SimpleNamespace(NATIVE=object(), PROLOG_V3=object(), MLAPO=object())
     family = SimpleNamespace(FP8_OPTIMIZED=object())
-    profile = SimpleNamespace(device_adaptor_family=family.FP8_OPTIMIZED)
+    capability = SimpleNamespace(SFA_NOPE_PROLOG_V3=object())
+    profile = SimpleNamespace(device_adaptor_family=family.FP8_OPTIMIZED, supports=lambda cap: False)
     ascend = SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(enabled=False))
     device_operator = _extract_class(DEVICE_PATH, "A5DeviceAdaptor", ["get_mla_prolog_backend"], {})
     kpool_cls = _extract_class(
@@ -224,6 +268,7 @@ def routing():
         "_resolve_preprocess_type",
         "_fused_preprocess_type",
         "_get_fused_type_unsupported_reasons",
+        "_get_nope_prolog_unsupported_reasons",
         "_uses_native_indexer_query",
         "_try_enable_type",
     ]
@@ -233,7 +278,9 @@ def routing():
         names,
         dict(
             _quant_globals(),
+            **sfa_helpers,
             PreprocessType=pp,
+            HardwareCapability=capability,
             Glm5NextKPoolIndexerBackend=kpool_cls,
             DeviceAdaptorFamily=family,
             DeviceOperator=device_operator,
@@ -245,6 +292,10 @@ def routing():
     impl = cls()
     impl._mla_prolog_backend = "cannbot"
     impl.qk_rope_head_dim = 0
+    impl.qk_nope_head_dim = 256
+    impl.kv_lora_rank = KV_LORA_RANK
+    impl.q_lora_rank = 1536
+    impl.kv_cache_dtype = "auto"
     impl.vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(enforce_eager=True),
         kv_transfer_config=None,
@@ -267,7 +318,9 @@ def routing():
     impl._process_weights_for_fused_prolog_v3 = Mock()
     impl._process_weights_for_fused_mlapo = Mock()
     impl._mla_prolog_backend = impl._select_mla_prolog_backend()
-    return SimpleNamespace(impl=impl, pp=pp, profile=profile, ascend=ascend, device_operator=device_operator)
+    return SimpleNamespace(
+        impl=impl, pp=pp, profile=profile, capability=capability, ascend=ascend, device_operator=device_operator
+    )
 
 
 @pytest.mark.parametrize("tokens", [1, 128, 8192])
@@ -366,12 +419,22 @@ def test_non_a5_nope_mxfp8_remains_native(routing, monkeypatch):
     impl._process_weights_for_fused_prolog_v3.assert_not_called()
 
 
+def test_a5_nope_mxfp8_hif8_cache_keeps_standard_native(routing):
+    impl = routing.impl
+    impl.kv_cache_dtype = "hif8"
+    impl._mla_prolog_backend = impl._select_mla_prolog_backend()
+    assert impl._mla_prolog_backend == "torch_npu"
+    assert impl._resolve_preprocess_type(torch.bfloat16) is routing.pp.NATIVE
+    impl._process_weights_for_fused_prolog_v3.assert_not_called()
+
+
 @pytest.mark.parametrize("enforce_eager", [False, True])
 def test_default_nope_a5_mxfp8_selects_prolog(routing, enforce_eager):
     impl = routing.impl
     impl.vllm_config.model_config.enforce_eager = enforce_eager
     assert impl._cannbot_config_unsupported_reasons() == []
     assert impl._resolve_preprocess_type(torch.bfloat16) is routing.pp.PROLOG_V3
+    assert not impl._nope_native_indexer_query
     impl._process_weights_for_fused_prolog_v3.assert_called_once_with()
     impl._process_weights_for_fused_mlapo.assert_not_called()
 
@@ -746,6 +809,7 @@ def test_cannbot_admits_bf16_kpool_without_requantizing_weights(routing, skip_to
     impl._process_weights_for_fused_prolog_v3.assert_called_once()
     assert impl.indexer.wq_b.weight is weight
     assert not hasattr(impl.indexer.wq_b, "weight_scale")
+    assert impl._nope_native_indexer_query
 
 
 @pytest.mark.parametrize("case", ["backend", "unknown", "missing", "fp16", "fp32", "bias", "padding"])
@@ -807,13 +871,22 @@ def test_cannbot_rejects_incompatible_mx_scale_parameters(routing, field, value)
 
 
 def test_prepare_hook_splits_loaded_weights_without_mutating_source():
+    adapter = Mock()
     prepare = Mock(return_value=object())
     npu = SimpleNamespace(npu_format_cast=Mock(side_effect=lambda tensor, fmt: tensor.clone()))
     cls = _extract_class(
         SFA_PATH,
         "AscendSFAImpl",
         ["_uses_cannbot_prolog", "_process_weights_for_fused_prolog_v3", "_prepare_cannbot_prolog_weights"],
-        dict(_quant_globals(), torch_npu=npu, prepare_mla_prolog=prepare, ACL_FORMAT_FRACTAL_ND=2, logger=Mock()),
+        dict(
+            _quant_globals(),
+            torch_npu=npu,
+            mla_prolog=adapter,
+            partial=partial,
+            prepare_mla_prolog=prepare,
+            ACL_FORMAT_FRACTAL_ND=2,
+            logger=Mock(),
+        ),
     )
     impl = cls()
     impl._mla_prolog_backend = "cannbot"
@@ -834,6 +907,8 @@ def test_prepare_hook_splits_loaded_weights_without_mutating_source():
     impl._process_weights_for_fused_prolog_v3()
     prepare.assert_called_once()
     assert impl._mla_prolog_prepared is prepare.return_value
+    impl._prolog_v3_op(token_x=fused)
+    adapter.assert_called_once_with(backend="cannbot", prepared=prepare.return_value, token_x=fused)
     call = prepare.call_args.kwargs
     assert torch.equal(call["weight_dq"].view(torch.uint8), fused[:, :Q_LORA_RANK])
     assert torch.equal(call["weight_dkv_kr"].view(torch.uint8), fused[:, Q_LORA_RANK:])
@@ -863,7 +938,7 @@ def test_indexer_forward_preserves_query_shards_and_full_cache_inputs(
     cls = _extract_class(
         INDEXER_PATH,
         "Glm5NextKPoolIndexerBackend",
-        ["_get_query_input", "supports_bf16_query_input", "forward"],
+        ["_get_query_input", "supports_bf16_query_input", "prepare_pcp_hidden", "forward"],
         dict(
             _quant_globals(),
             AscendIndexerKPoolMetadata=metadata_type,
@@ -933,16 +1008,17 @@ def test_indexer_forward_preserves_query_shards_and_full_cache_inputs(
 @pytest.mark.parametrize("method_type", [None, DynamicMethod, StaticMethod, Mxfp8Method])
 @pytest.mark.parametrize("rope_dim", [0, 64])
 @pytest.mark.parametrize("enable_mlapo", [False, True])
-@pytest.mark.parametrize("cache_quant", [False, True])
+@pytest.mark.parametrize("cache_dtype", [None, torch.int8, torch.float8_e4m3fn])
 @pytest.mark.parametrize("kv_consumer", [False, True])
 def test_a2_a3_standard_provider_keeps_upstream_routing(
-    routing, monkeypatch, method_type, rope_dim, enable_mlapo, cache_quant, kv_consumer
+    routing, monkeypatch, method_type, rope_dim, enable_mlapo, cache_dtype, kv_consumer
 ):
     # A2/A3 use BaseDeviceAdaptor, not the A5-only packaged backend override.
     base = _extract_class(DEVICE_PATH, "BaseDeviceAdaptor", ["get_mla_prolog_backend"], {})
     monkeypatch.setattr(routing.device_operator, "get_mla_prolog_backend", base.get_mla_prolog_backend)
     impl = routing.impl
     routing.profile.device_adaptor_family = object()
+    routing.profile.supports = lambda cap: cap is routing.capability.SFA_NOPE_PROLOG_V3
     method = UnquantizedMethod() if method_type is None else method_type()
     impl.vllm_config.kv_transfer_config = SimpleNamespace(is_kv_consumer=True) if kv_consumer else None
     impl.is_kv_consumer = kv_consumer
@@ -956,12 +1032,16 @@ def test_a2_a3_standard_provider_keeps_upstream_routing(
         assert impl._get_layer_quant_method(impl.fused_qkv_a_proj) is None
     impl._quant_type = method_type
     impl.enable_mlapo = enable_mlapo
+    cache_quant = cache_dtype is not None
     impl.enable_sparse_sfa_c8 = cache_quant
+    impl.c8_cache_dtype = cache_dtype
     impl._mla_prolog_backend = impl._select_mla_prolog_backend()
     assert impl._mla_prolog_backend == "torch_npu"
     assert not impl._uses_cannbot_prolog()
     assert not impl._uses_native_indexer_query()
     expected = routing.pp.NATIVE
+    if not rope_dim and method_type is DynamicMethod and cache_dtype == torch.int8:
+        expected = routing.pp.PROLOG_V3
     if rope_dim:
         if method_type in (DynamicMethod, Mxfp8Method) or (method_type is None and kv_consumer and not cache_quant):
             expected = routing.pp.PROLOG_V3
@@ -979,10 +1059,11 @@ def test_a2_a3_standard_provider_keeps_upstream_routing(
         impl._process_weights_for_fused_mlapo.assert_not_called()
 
 
+@pytest.mark.parametrize("rope_dim", [0, 64])
 @pytest.mark.parametrize("tokens", [1, 1024, 1025, 8192])
 @pytest.mark.parametrize("state", ["DecodeOnly", "PrefillNoCache", "PrefillCacheHit", "ChunkedPrefill", "SpecDecoding"])
 @pytest.mark.parametrize("prefills", [0, 2])
-def test_torch_npu_prolog_has_no_cannbot_decode_only_restriction(tokens, state, prefills):
+def test_torch_npu_prolog_has_no_cannbot_decode_only_restriction(tokens, state, prefills, rope_dim):
     pp = SimpleNamespace(NATIVE=object(), PROLOG_V3=object(), MLAPO=object())
     states = SimpleNamespace(DecodeOnly="DecodeOnly")
     cls = _extract_class(
@@ -994,7 +1075,7 @@ def test_torch_npu_prolog_has_no_cannbot_decode_only_restriction(tokens, state, 
     impl = cls()
     impl.preprocess_type = pp.PROLOG_V3
     impl._mla_prolog_backend = "torch_npu"
-    impl.qk_rope_head_dim = 64
+    impl.qk_rope_head_dim = rope_dim
     assert (
         impl._runtime_preprocess_type(
             SimpleNamespace(attn_state=getattr(states, state, state), num_prefills=prefills), tokens

@@ -60,8 +60,9 @@ capture-aware behavior. A matching package version alone is insufficient.
 
 The base device adaptor returns torch_npu; the A5 adaptor selects Cannbot for
 NoPE layers with MXFP8 fused QKV projection. There is no environment-variable
-opt-in. RoPE layers, non-A5 devices and BF16/INT8 NoPE projections retain their
-previous route. Once selected, incompatible shapes, projection methods and
+opt-in. HIF8 cache configurations keep the native HIF8 writer. RoPE layers,
+non-A5 devices and BF16/INT8 NoPE projections keep their upstream routing,
+including fused NoPE on eligible A2/A3 dynamic W8A8 layers with INT8 cache. Once selected, incompatible shapes, projection methods and
 cache/parallel settings fail before execution. A missing wheel fails at first
 real invocation; it never silently retries native preprocessing. Preparation and
 fake tracing do not load the vendor compiler.

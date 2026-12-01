@@ -49,17 +49,10 @@ class NPUWorker310(NPUWorker):
         return super()._scale_kv_cache_memory_for_multi_group(available_memory)
 
     def _create_model_runner(self):
-        if self.use_v2_model_runner:
-            from vllm_ascend._310p.worker.v2.model_runner import NPUModelRunner310V2
+        from vllm_ascend._310p.worker.v2.model_runner import NPUModelRunner310V2
 
-            model_runner = NPUModelRunner310V2(self.vllm_config, self.device)
-            logger.info_once("Using NPUWorker310 and NPUModelRunner310V2.")
-            return model_runner
-
-        from vllm_ascend.worker.v1._310p.model_runner_310p import NPUModelRunner310
-
-        model_runner = NPUModelRunner310(self.vllm_config, self.device)
-        logger.info_once("Using NPUWorker310 and NPUModelRunner310.")
+        model_runner = NPUModelRunner310V2(self.vllm_config, self.device)
+        logger.info_once("Using NPUWorker310 and NPUModelRunner310V2.")
         return model_runner
 
     def init_device(self):
@@ -163,7 +156,7 @@ class NPUWorker310(NPUWorker):
 
         # take current memory snapshot
         self.init_snapshot = MemorySnapshot(device=device)
-        self.requested_memory = self.init_snapshot.total_memory * self.cache_config.gpu_memory_utilization
+        self.requested_memory = self.init_snapshot.total_memory * self._get_gpu_memory_utilization()
         if is_rc_device():
             self.init_snapshot.free_memory = psutil.virtual_memory().available
             logger.info_once("Root Complex (RC) mode: host and device memory are shared.")
@@ -174,7 +167,7 @@ class NPUWorker310(NPUWorker):
                 f"({GiB(self.init_snapshot.free_memory)}/"
                 f"{GiB(self.init_snapshot.total_memory)} GiB) on startup "
                 f"is less than desired GPU memory utilization "
-                f"({self.cache_config.gpu_memory_utilization}, "
+                f"({self._get_gpu_memory_utilization()}, "
                 f"{GiB(self.requested_memory)} GiB). Decrease GPU memory "
                 f"utilization or reduce GPU memory used by other processes."
             )

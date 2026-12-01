@@ -49,6 +49,23 @@ def test_wrap_fires_once_for_two_compute_logits_calls():
     assert "scheduler_output" not in dfx.calls[0]
 
 
+def test_wrap_retries_when_pcp_batch_missing_then_available():
+    """Do not set fired until a usable batch exists (restore may land mid-context)."""
+    dfx = _FakeDfx()
+    runner, model = _make_runner("logits-tensor", dfx)
+    global_batch = SimpleNamespace(req_ids=["g0"], logits_indices=[0])
+    pcp = SimpleNamespace(_sampling_global_batch=None, global_batch=None)
+    runner.pcp_manager = pcp
+    with wrap_compute_logits_for_pre_sample(runner, SimpleNamespace(req_ids=["local"])):
+        assert model.compute_logits("h") == "logits-tensor"
+        assert len(dfx.calls) == 0
+        pcp._sampling_global_batch = global_batch
+        assert model.compute_logits("h") == "logits-tensor"
+    assert len(dfx.calls) == 1
+    assert dfx.calls[0]["logits"] == "logits-tensor"
+    assert dfx.calls[0]["input_batch"] is global_batch
+
+
 def test_wrap_restores_compute_logits():
     dfx = _FakeDfx()
     runner, model = _make_runner("L", dfx)
@@ -128,12 +145,8 @@ def test_runners_call_run_sample_phase():
     from pathlib import Path
 
     root = Path(__file__).resolve().parents[3] / "vllm_ascend"
-    v1 = (root / "worker" / "v1" / "model_runner.py").read_text(encoding="utf-8")
     v2 = (root / "worker" / "v2" / "model_runner.py").read_text(encoding="utf-8")
     hooks = (root / "observability" / "runtime_guard" / "hooks.py").read_text(encoding="utf-8")
-    # v1 stays unwired.
-    assert "runtime_guard" not in v1
-    assert "run_sample_phase(" not in v1
     # v2 routes it through the shared decorator; the method body is the
     # original functional logic (no _rg_* / guard hook split / runner-side
     # stash — the postprocess stash lives in the decorator's wrap).

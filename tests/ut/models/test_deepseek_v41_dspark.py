@@ -16,10 +16,11 @@ pytest.importorskip(
 import torch
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
-from vllm.v1.worker.gpu_model_runner import GPUModelRunner
 
 from vllm_ascend.core.kv_cache_interface import AscendSlidingWindowMLASpec, register_ascend_kv_cache_specs
+from vllm_ascend.models.common.ops import sequence_parallel as sp
 from vllm_ascend.models.deepseek_v41 import dspark as deepseek_v41_dspark_module
+from vllm_ascend.models.deepseek_v41 import model as deepseek_v41_module
 from vllm_ascend.models.deepseek_v41.dspark import (
     DeepseekV41DSparkAttention,
     DeepseekV41DSparkDecoderLayer,
@@ -27,8 +28,12 @@ from vllm_ascend.models.deepseek_v41.dspark import (
     DeepseekV41DSparkSWACache,
     DSparkDeepseekV41ForCausalLM,
 )
-from vllm_ascend.models.deepseek_v41.model import AscendDeepseekV41SWACache, DeepseekV41Model
-from vllm_ascend.worker.v1.model_runner import NPUModelRunner
+from vllm_ascend.models.deepseek_v41.model import (
+    AscendDeepseekV41LLMForCausalLM,
+    AscendDeepseekV41SWACache,
+    DeepseekV41Model,
+)
+from vllm_ascend.models.deepseek_v41.vl_model import AscendDeepseekV41ForCausalLM
 
 
 def test_draft_cache_uses_v41_backend_and_explicit_deepseek_v41_spec(monkeypatch):
@@ -61,22 +66,23 @@ def test_draft_cache_uses_v41_backend_and_explicit_deepseek_v41_spec(monkeypatch
     assert registrations[type(draft)] is SlidingWindowManager
 
 
-def test_composite_config_selects_checkpoint_aux_layers():
-    runner = NPUModelRunner.__new__(NPUModelRunner)
-    text = SimpleNamespace(dspark_target_layer_ids=[37, 38, 39])
-    runner.speculative_config = SimpleNamespace(
-        use_dspark=lambda: True,
-        draft_model_config=SimpleNamespace(hf_config=SimpleNamespace(text_config=text)),
-    )
-    with patch.object(GPUModelRunner, "_get_eagle3_aux_layers_from_config", return_value=None):
-        assert runner._get_eagle3_aux_layers_from_config() == (38, 39, 40)
+@pytest.mark.parametrize(
+    "num_layers,selected",
+    [(3, ()), (3, (0,)), (3, (1,)), (3, (2,)), (3, (0, 2)), (40, (37, 38, 39))],
+)
+@pytest.mark.parametrize("sequence_parallel", [False, True])
+def test_target_exports_residual_entering_selected_layers(monkeypatch, num_layers, selected, sequence_parallel):
+    from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import get_eagle3_aux_layers_from_config
 
-
-def test_target_exports_residual_entering_selected_layers(monkeypatch):
+    monkeypatch.setattr("vllm.distributed.parallel_state.model_parallel_is_initialized", lambda: False)
     monkeypatch.setattr(
-        "vllm_ascend.models.deepseek_v41.model.get_pp_group",
-        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+        deepseek_v41_module, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True)
     )
+    monkeypatch.setattr(deepseek_v41_module.envs, "VLLM_MOE_SKIP_PADDING", False)
+    # Simulate two ranks with identical local input rows; only collectives are
+    # replaced. Exercise the real SP capture and output-gather branches.
+    monkeypatch.setattr(deepseek_v41_module, "sp_shard", lambda tensor: tensor[: tensor.shape[0] // 2])
+    monkeypatch.setattr(deepseek_v41_module, "sp_all_gather", lambda tensor: torch.cat([tensor, tensor], dim=0))
 
     class Layer:
         def __init__(self, index):
@@ -90,30 +96,42 @@ def test_target_exports_residual_entering_selected_layers(monkeypatch):
         def hc_collapse(hidden, pre_mix):
             return hidden.mean(dim=1)
 
-    model = SimpleNamespace(
-        hc_mult=4,
-        decoder_replay_layers=None,
-        needs_moe_input_ids=False,
-        _mtp_hidden_buffer=None,
-        prepare_engram=lambda input_ids, positions: ({}, torch.empty(0, dtype=torch.bool)),
-        aux_hidden_state_layers=(1, 3),
-        shared_attention_state=SimpleNamespace(reset=lambda: None),
-        layers=[Layer(i) for i in range(3)],
-        norm=lambda hidden: hidden,
-    )
-    hidden = torch.arange(12, dtype=torch.float32).reshape(3, 4)
-    output, aux = DeepseekV41Model.forward(
-        model,
-        torch.arange(3),
-        torch.arange(3),
+    model = DeepseekV41Model.__new__(DeepseekV41Model)
+    torch.nn.Module.__init__(model)
+    model.hc_mult = 4
+    model.use_sequence_parallel = sequence_parallel
+    model.decoder_replay_layers = None
+    model.needs_moe_input_ids = False
+    model._mtp_hidden_buffer = None
+    model.shared_attention_state = SimpleNamespace(reset=lambda: None)
+    model.layers = [Layer(i) for i in range(num_layers)]
+    model.start_layer, model.end_layer = 0, num_layers
+    model.norm = lambda hidden: hidden
+    target = AscendDeepseekV41LLMForCausalLM.__new__(AscendDeepseekV41LLMForCausalLM)
+    torch.nn.Module.__init__(target)
+    target.model = model
+    hf_config = SimpleNamespace(model_type="deepseek_v41", dspark_target_layer_ids=list(selected))
+    spec = SimpleNamespace(draft_model_config=SimpleNamespace(hf_config=hf_config))
+    resolved = get_eagle3_aux_layers_from_config(spec) or ()
+    assert resolved == selected
+    target.set_aux_hidden_state_layers(resolved)
+    assert model.aux_hidden_state_layers == selected
+    assert hf_config.dspark_target_layer_ids == list(selected)
+    hidden = torch.arange(8, dtype=torch.float32).reshape(2, 4).repeat(2, 1)
+    result = model.forward(
+        torch.arange(4),
+        torch.arange(4),
         None,
         inputs_embeds=hidden,
         engram_lookups={},
         engram_mask=torch.empty(0, dtype=torch.bool),
     )
-    torch.testing.assert_close(aux[0], hidden)
-    torch.testing.assert_close(aux[1], hidden + 3)
-    torch.testing.assert_close(output, hidden + 6)
+    output, aux = result if selected else (result, [])
+    assert len(aux) == len(selected)
+    for actual, index in zip(aux, selected):
+        # Capture before layer index; preceding layers add 1 through index.
+        torch.testing.assert_close(actual, hidden + index * (index + 1) // 2)
+    torch.testing.assert_close(output, hidden + num_layers * (num_layers + 1) // 2)
 
 
 def test_v41_draft_routes_to_v41():
@@ -132,6 +150,15 @@ def test_v41_draft_routes_to_v41():
     config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={}))
     with (
         patch.object(DeepseekV41SWAAttention, "__init__", initialize_base),
+        # The draft is built under a PCP=1 config; is_pcp_enabled() reads the
+        # global vLLM config, which is not set on fresh xdist workers.
+        patch("vllm_ascend.attention.context_parallel.dsa_v41_cp.is_pcp_enabled", return_value=False),
+        # AscendDSAV41Impl.__init__ reads the global AscendConfig, which is not
+        # initialized on fresh xdist workers.
+        patch(
+            "vllm_ascend.attention.dsa_v41.get_ascend_config",
+            return_value=SimpleNamespace(multistream_dsv4_dsa_overlap=False),
+        ),
         patch.object(
             deepseek_v41_dspark_module.DeviceOperator,
             "get_dsv41_packed_cache_ops",
@@ -145,7 +172,34 @@ def test_v41_draft_routes_to_v41():
     assert draft.softmax_scale == 512**-0.5
 
 
-def test_v41_draft_sequence_parallel_shards_inputs_and_restores_output(monkeypatch):
+@pytest.mark.parametrize("multimodal", [False, True])
+@pytest.mark.parametrize("adaptive", [False, True])
+def test_v41_public_setter_preserves_checkpoint_aux_layer_ids(multimodal, adaptive):
+    from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import get_eagle3_aux_layers_from_config
+
+    setter = MagicMock()
+    text_target = AscendDeepseekV41LLMForCausalLM.__new__(AscendDeepseekV41LLMForCausalLM)
+    torch.nn.Module.__init__(text_target)
+    text_target.model = SimpleNamespace(_set_aux_hidden_state_layers=setter)
+    if multimodal:
+        target = AscendDeepseekV41ForCausalLM.__new__(AscendDeepseekV41ForCausalLM)
+        torch.nn.Module.__init__(target)
+        target.language_model = text_target
+    else:
+        target = text_target
+    hf_config = SimpleNamespace(model_type="deepseek_v41", dspark_target_layer_ids=[0, 37, 38, 39])
+    spec = SimpleNamespace(
+        draft_model_config=SimpleNamespace(hf_config=hf_config), enable_adaptive_verification=adaptive
+    )
+    resolved = get_eagle3_aux_layers_from_config(spec)
+    assert resolved == (0, 37, 38, 39)
+    target.set_aux_hidden_state_layers(resolved)
+    setter.assert_called_once_with((0, 37, 38, 39))
+    assert hf_config.dspark_target_layer_ids == [0, 37, 38, 39]
+
+
+@pytest.mark.parametrize("skip_padding,context_available", [(True, True), (False, True), (True, False)])
+def test_v41_draft_sequence_parallel_shards_inputs_and_restores_output(monkeypatch, skip_padding, context_available):
     class Layer:
         @staticmethod
         def hc_collapse(hidden, pre_mix):
@@ -158,7 +212,7 @@ def test_v41_draft_sequence_parallel_shards_inputs_and_restores_output(monkeypat
     input_ids = torch.tensor([11, 12, 13, 14])
     padding = torch.tensor([False, True, False, False])
     forward_context = SimpleNamespace(is_padding=padding)
-    sharded_hidden = hidden[:2].unsqueeze(1).repeat(1, 4, 1)
+    sharded_hidden = hidden[:2]
     sharded_ids = input_ids[:2]
     gathered = torch.arange(20, dtype=torch.float32).reshape(5, 4)
     sp_shard = MagicMock(side_effect=[sharded_hidden, sharded_ids])
@@ -167,9 +221,9 @@ def test_v41_draft_sequence_parallel_shards_inputs_and_restores_output(monkeypat
     monkeypatch.setattr(deepseek_v41_dspark_module, "sp_shard", sp_shard)
     monkeypatch.setattr(deepseek_v41_dspark_module, "sp_all_gather", sp_all_gather)
     monkeypatch.setattr(deepseek_v41_dspark_module, "sp_padding_mask", padding_mask)
-    monkeypatch.setattr(deepseek_v41_dspark_module, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(deepseek_v41_dspark_module, "is_forward_context_available", lambda: context_available)
     monkeypatch.setattr(deepseek_v41_dspark_module, "get_forward_context", lambda: forward_context)
-    monkeypatch.setattr(deepseek_v41_dspark_module.envs, "VLLM_MOE_SKIP_PADDING", True)
+    monkeypatch.setattr(deepseek_v41_dspark_module.envs, "VLLM_MOE_SKIP_PADDING", skip_padding)
 
     model = SimpleNamespace(
         embed_tokens=MagicMock(return_value=hidden),
@@ -181,12 +235,123 @@ def test_v41_draft_sequence_parallel_shards_inputs_and_restores_output(monkeypat
 
     output = DeepseekV41DSparkModel.forward(model, input_ids, torch.arange(4))
 
-    padding_mask.assert_called_once()
-    assert forward_context.is_padding.tolist() == [False, True]
-    assert sp_shard.call_args_list[0].args[0].shape == (4, 4, 4)
+    if skip_padding and context_available:
+        padding_mask.assert_called_once()
+        assert forward_context.is_padding.tolist() == [False, True]
+    else:
+        padding_mask.assert_not_called()
+        assert forward_context.is_padding is padding
+    assert sp_shard.call_args_list[0].args[0] is hidden
     assert sp_shard.call_args_list[1].args[0] is input_ids
     sp_all_gather.assert_called_once()
     torch.testing.assert_close(output, gathered[:4])
+
+
+@pytest.mark.parametrize("sequence_parallel", [False, True])
+@pytest.mark.parametrize(
+    "num_tokens,tp_size,rank",
+    [
+        (tokens, size, rank)
+        for tokens, size in [(0, 4), (1, 8), (3, 4), (8, 1), (8, 2), (8, 8), (10, 4)]
+        for rank in range(size)
+    ],
+)
+@pytest.mark.parametrize("hc_mult", [1, 4])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("padding_kind", ["none", "mixed", "all"])
+def test_v41_draft_shard_before_hc_expansion(
+    monkeypatch, sequence_parallel, num_tokens, tp_size, rank, hc_mult, dtype, padding_kind
+):
+    hidden_size = 8
+    hidden = torch.arange(num_tokens * hidden_size, dtype=dtype).reshape(num_tokens, hidden_size)
+    input_ids = torch.arange(num_tokens, dtype=torch.int64) + 11
+    positions = torch.arange(num_tokens, dtype=torch.int64) + 7
+    padding = None
+    if padding_kind != "none":
+        padding = torch.ones(num_tokens, dtype=torch.bool)
+        if padding_kind == "mixed":
+            padding[::2] = False
+    module = deepseek_v41_dspark_module
+    monkeypatch.setattr(sp, "get_tensor_model_parallel_world_size", lambda: tp_size)
+    monkeypatch.setattr(module.envs, "VLLM_MOE_SKIP_PADDING", True)
+    monkeypatch.setattr(module, "is_forward_context_available", lambda: True)
+
+    monkeypatch.setattr(sp, "get_tensor_model_parallel_rank", lambda: rank)
+    context = SimpleNamespace(is_padding=padding)
+    monkeypatch.setattr(module, "get_forward_context", lambda: context)
+    expanded = hidden.unsqueeze(-2).repeat(1, hc_mult, 1)
+    expected_hidden = sp._ascend_sp_shard_impl(expanded) if sequence_parallel else expanded
+    expected_ids = sp._ascend_sp_shard_impl(input_ids) if sequence_parallel else input_ids
+    expected_padding = padding
+    if sequence_parallel:
+        expected_padding = sp._ascend_sp_padding_mask_impl(
+            torch.zeros(num_tokens, dtype=torch.bool) if padding is None else padding
+        )
+    expected_mix = torch.zeros(expected_hidden.shape[0], hc_mult, dtype=torch.float32)
+    expected_mix[:, 0] = 1.0
+
+    def assert_bits(actual, expected):
+        assert actual.shape == expected.shape
+        assert actual.dtype == expected.dtype
+        assert torch.equal(actual.contiguous().view(torch.uint8), expected.contiguous().view(torch.uint8))
+
+    class Layer:
+        def __call__(self, actual_positions, actual_hidden, pre_mix, llama_4_scaling, input_ids):
+            assert actual_positions is positions
+            assert llama_4_scaling is None
+            assert_bits(actual_hidden, expected_hidden)
+            assert actual_hidden.is_contiguous()
+            assert_bits(input_ids, expected_ids)
+            assert_bits(pre_mix, expected_mix)
+            if expected_padding is None:
+                assert context.is_padding is None
+            else:
+                assert_bits(context.is_padding, expected_padding)
+            return actual_hidden, pre_mix
+
+        @staticmethod
+        def hc_collapse(actual_hidden, pre_mix):
+            assert_bits(pre_mix, expected_mix)
+            return actual_hidden[:, 0]
+
+    def shard(value):
+        # Guard the optimization itself, beyond numerical equivalence.
+        assert value.ndim <= 2
+        return sp._ascend_sp_shard_impl(value)
+
+    def padding_mask(is_padding, embeddings):
+        assert embeddings is hidden
+        return sp._ascend_sp_padding_mask_impl(
+            embeddings.new_zeros(num_tokens, dtype=torch.bool) if is_padding is None else is_padding
+        )
+
+    def gather(value):
+        assert_bits(value, expected_hidden[:, 0])
+        # Reconstruct rank-order output using the original full-HC path.
+        shards = []
+        for gather_rank in range(tp_size):
+            with patch.object(sp, "get_tensor_model_parallel_rank", return_value=gather_rank):
+                shards.append(sp._ascend_sp_shard_impl(expanded)[:, 0])
+        return torch.cat(shards, dim=0)
+
+    shard_mock = MagicMock(side_effect=shard)
+    gather_mock = MagicMock(side_effect=gather)
+    mask_mock = MagicMock(side_effect=padding_mask)
+    monkeypatch.setattr(module, "sp_shard", shard_mock)
+    monkeypatch.setattr(module, "sp_all_gather", gather_mock)
+    monkeypatch.setattr(module, "sp_padding_mask", mask_mock)
+    model = SimpleNamespace(
+        embed_tokens=MagicMock(return_value=hidden),
+        hc_mult=hc_mult,
+        use_sequence_parallel_moe=sequence_parallel,
+        layers={"40": Layer(), "41": Layer()},
+    )
+    output = DeepseekV41DSparkModel.forward(model, input_ids, positions)
+    assert_bits(output, hidden)
+    model.embed_tokens.assert_called_once_with(input_ids)
+    assert shard_mock.call_count == (2 if sequence_parallel else 0)
+    assert gather_mock.call_count == int(sequence_parallel)
+    assert mask_mock.call_count == int(sequence_parallel)
 
 
 def test_v41_draft_context_store_uses_physical_pairs_and_preserves_padding():
@@ -195,7 +360,7 @@ def test_v41_draft_context_store_uses_physical_pairs_and_preserves_padding():
     cache = torch.empty(3, 128, 1, 8)
     attn = SimpleNamespace(
         packed_cache_ops=None,
-        dsa_attn=SimpleNamespace(swa_cache_layer=SimpleNamespace(block_size=128, kv_cache=[cache])),
+        dsa_attn=SimpleNamespace(swa_cache_layer=SimpleNamespace(block_size=128, kv_cache=cache)),
     )
     values = torch.randn(3, 1, 8)
     with patch("vllm_ascend.models.deepseek_v41.dspark.scatter_cache_sk") as store:
@@ -213,7 +378,7 @@ def test_v41_draft_context_store_routes_packed_a5_cache_to_device_writer():
     writer = MagicMock()
     attn = SimpleNamespace(
         packed_cache_ops=SimpleNamespace(write_attention_cache=writer),
-        dsa_attn=SimpleNamespace(swa_cache_layer=SimpleNamespace(block_size=128, kv_cache=[cache])),
+        dsa_attn=SimpleNamespace(swa_cache_layer=SimpleNamespace(block_size=128, kv_cache=cache)),
     )
     slots = torch.tensor([129, -1, 258])
     values = torch.randn(3, 1, 8)
@@ -287,6 +452,7 @@ def test_draft_constructor_uses_upstream_head_contracts(monkeypatch, draft_vocab
     markov.assert_called_once_with(32, draft_vocab_size or 32, 4, prefix="model.layers.42.markov_head")
     confidence.assert_called_once_with(input_dim=12, prefix="model.confidence_head", bias=False, with_markov=True)
     assert linear.call_args.kwargs["quant_config"] is quant_config
+    assert linear.call_args.kwargs["prefix"] == "mtp.0.main_proj"
     assert model.layers["42"].markov_head is model.markov_head
     assert len(draft_impls) == 3
     for impl in draft_impls:
@@ -294,6 +460,62 @@ def test_draft_constructor_uses_upstream_head_contracts(monkeypatch, draft_vocab
         impl.reserve_oproj_buffers.assert_called_once_with(
             torch.device(module.current_platform.device_type), torch.float16
         )
+
+
+@pytest.mark.parametrize(
+    "checkpoint_quant_method,runtime_quant_method",
+    [("ascend", None), (None, "ascend")],
+)
+def test_draft_main_proj_keeps_modelslim_quant_contract(monkeypatch, checkpoint_quant_method, runtime_quant_method):
+    config = SimpleNamespace(
+        hc_mult=4,
+        hidden_size=8,
+        head_dim=4,
+        vocab_size=32,
+        draft_vocab_size=None,
+        dspark_block_size=6,
+        dspark_target_layer_ids=[37, 38, 39],
+        dspark_markov_rank=4,
+        num_hidden_layers=40,
+        rms_norm_eps=1e-6,
+    )
+    quantization_config = None if checkpoint_quant_method is None else {"quant_method": checkpoint_quant_method}
+    quant_config = SimpleNamespace(get_name=lambda: runtime_quant_method)
+    vllm_config = SimpleNamespace(
+        speculative_config=SimpleNamespace(
+            draft_model_config=SimpleNamespace(
+                hf_text_config=config,
+                hf_config=SimpleNamespace(quantization_config=quantization_config),
+            )
+        ),
+        parallel_config=SimpleNamespace(use_sequence_parallel_moe=False),
+        model_config=SimpleNamespace(dtype=torch.float16),
+        quant_config=quant_config,
+    )
+    module = deepseek_v41_dspark_module
+
+    def layer(*args, **kwargs):
+        result = torch.nn.Module()
+        result.mlp = SimpleNamespace(gate=SimpleNamespace(tid2eid=None, bias_vl=None))
+        impl = MagicMock(spec=module.AscendDSAImpl)
+        result.self_attn = SimpleNamespace(dsa_attn=SimpleNamespace(dsa_attn=SimpleNamespace(impl=impl)))
+        return result
+
+    monkeypatch.setattr(module, "DeepseekV41DSparkDecoderLayer", layer)
+    monkeypatch.setattr(module, "VocabParallelEmbedding", lambda *a, **kw: torch.nn.Identity())
+    linear = MagicMock(return_value=torch.nn.Identity())
+    monkeypatch.setattr(module, "ColumnParallelLinear", linear)
+    monkeypatch.setattr(module, "MergedColumnParallelLinear", MagicMock(return_value=torch.nn.Identity()))
+    monkeypatch.setattr(module, "RMSNorm", lambda *a, **kw: torch.nn.Identity())
+    with (
+        patch.object(module.DeviceOperator, "get_dsv41_packed_cache_ops", return_value=object()),
+        patch.object(module, "DSparkMarkovHead", autospec=True, return_value=torch.nn.Identity()),
+        patch.object(module, "DSparkConfidenceHead", autospec=True, return_value=torch.nn.Identity()),
+    ):
+        DeepseekV41DSparkModel(vllm_config=vllm_config, prefix="model")
+
+    assert linear.call_args.kwargs["quant_config"] is quant_config
+    assert linear.call_args.kwargs["prefix"] == "mtp.0.main_proj"
 
 
 def test_context_wkv_weights_load_into_the_matching_merged_shard(monkeypatch):
