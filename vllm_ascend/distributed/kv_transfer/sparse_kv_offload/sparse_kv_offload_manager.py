@@ -1,5 +1,6 @@
 import contextlib
 import ctypes
+import gc
 import typing
 from dataclasses import dataclass
 from pathlib import Path
@@ -289,6 +290,10 @@ def fsa_device_planner_hbm_bytes(
         # scratch is reused across layers, so reserve one copy for initialization.
         slot_bytes = config.topk_buffer_size * torch.int32.itemsize
         sizes.extend((slot_bytes, rows * 2 * slot_bytes))
+    # Release cached blocks from prior profile_run() calls (especially on the
+    # --kv-cache-memory fast path) so the isolated probe pool can reuse HBM.
+    gc.collect()
+    torch.npu.empty_cache()
     # The active allocator determines segment sizes (including device-specific
     # padding). Probe an isolated pool without touching tensor contents or
     # resetting the worker's memory statistics. All blocks expire on return.
@@ -1073,26 +1078,24 @@ class SparseKVOffloadManager:
         return library
 
     def _load_fused_device_planner(self) -> ctypes.CDLL:
-        if get_ascend_device_type() != AscendDeviceType.A3:
-            raise ValueError("The FSA device planner requires Ascend A3")
         # Match the FSA consumer and the planner ABI rather than a deployment size.
         if (
             not 0 < self.topk <= 2048
-            or not self.topk <= self.topk_buffer_size <= torch.iinfo(torch.int16).max
+            or self.topk_buffer_size > torch.iinfo(torch.int16).max
             or not 0 < self.max_num_topk_rows <= torch.iinfo(torch.int16).max + 1
             or not 0 < self.max_model_len <= torch.iinfo(torch.int32).max
         ):
             raise ValueError("FSA device planner geometry exceeds the external-plan ABI")
 
-        from vllm_ascend.ops.triton.triton_utils import (
-            get_ub_size_bytes,
-            get_vectorcore_num,
-            init_device_properties_triton,
-        )
-
-        init_device_properties_triton()
-        self.fused_device_planner_vector_cores = get_vectorcore_num()
-        self.fused_device_planner_ub_bytes = get_ub_size_bytes()
+        props = torch.npu.get_device_properties(torch.npu.current_device())
+        vector_cores = int(getattr(props, "vector_core_num", 0))
+        ub_bytes = int(_sparse_kv_ops().sparse_kv_ub_size_bytes())
+        if vector_cores <= 0 or ub_bytes <= 0:
+            raise RuntimeError(
+                f"FSA device planner got invalid device properties: vector_cores={vector_cores}, ub_bytes={ub_bytes}"
+            )
+        self.fused_device_planner_vector_cores = vector_cores
+        self.fused_device_planner_ub_bytes = ub_bytes
         # Two int64 and five int32 tables use 36 bytes per page row.
         # Eight rows align each table's DMA base to 32 bytes.
         self.fused_device_planner_page_rows = min(
@@ -1740,7 +1743,7 @@ class SparseKVOffloadManager:
                     self._launch_fused_device_plan(
                         inputs, state, num_tokens, payload_ptr, stream, record_inputs=use_side_stream and not capturing
                     )
-                    if capturing and self.tp_size > 1:
+                    if capturing and (self.tp_size > 1 or self.fused_plan_multitoken_capture):
                         stream.wait_stream(self.current_kv_save_stream)
                 if ipc is None:
                     if self.tp_size > 1:
@@ -1773,8 +1776,6 @@ class SparseKVOffloadManager:
         assert library is not None
         device_inputs = []
         for index, (tensor, staging) in enumerate(zip(inputs, self.fused_device_planner_input_staging)):
-            if tensor.device != staging.device or tensor.dtype != staging.dtype:
-                raise ValueError("FSA device planner requires int64 IDs and int32 TopK and lengths on the local NPU")
             if record_inputs:
                 tensor.record_stream(stream)
             if not tensor.is_contiguous() or (index == 1 and tensor.data_ptr() % 32):
@@ -1911,50 +1912,30 @@ class SparseKVOffloadManager:
         from vllm_ascend.device_allocator.sleep_mem_optimized import AclGraphSleepWakeupManager
 
         try:
-            torch_npu.npu.synchronize(self.fused_overlap_membership_device)
+            if self.fused_overlap_membership_device.type != "cpu":
+                torch_npu.npu.synchronize(self.fused_overlap_membership_device)
             AclGraphSleepWakeupManager.clear_all_attention_workspaces()
             AclGraphSleepWakeupManager.reset_all_graph_params()
-            self._release_fsa_planner_graphs(model_runner)
+            AclGraphSleepWakeupManager.release_model_runner_graphs(model_runner)
         except BaseException:
             if self.fsa_plan_ipc is not None:
                 self.fsa_plan_ipc.mark_failed()
             raise
 
-    @staticmethod
-    def _release_fsa_planner_graphs(model_runner: typing.Any) -> None:
-        speculator = getattr(model_runner, "speculator", None)
-        managers = (
-            getattr(model_runner, "cudagraph_manager", None),
-            getattr(speculator, "cudagraph_manager", None),
-            getattr(speculator, "prefill_cudagraph_manager", None),
-            getattr(speculator, "decode_cudagraph_manager", None),
-            getattr(speculator, "query_cudagraph_manager", None),
-        )
-        released = set()
-        for manager in managers:
-            if manager is None or id(manager) in released:
-                continue
-            released.add(id(manager))
-            release = getattr(manager, "release_graphs", None)
-            if callable(release):
-                release()
-            else:
-                manager.graphs.clear()
-                manager._graphs_captured = False
-                if runner := getattr(manager, "breakable_cg_runner", None):
-                    runner.clear_graphs()
-
     def close_fsa_plan_ipc(self, model_runner: typing.Any) -> None:
         global _SPARSE_KV_OFFLOAD_MANAGER
         ipc = self.fsa_plan_ipc
-        if ipc is None:
+        if ipc is None and getattr(self, "_fused_device_plan_library", None) is None:
             return
         # Fail closed before draining. A failed drain must retain the resources
         # that an outstanding task may still access.
-        ipc.mark_failed()
+        if ipc is not None:
+            ipc.mark_failed()
         self._retire_fused_device_plan_graphs(model_runner)
-        ipc.close()
-        self.fsa_plan_ipc = None
+        if ipc is not None:
+            ipc.close()
+            self.fsa_plan_ipc = None
+        self._fused_device_plan_library = None
         if _SPARSE_KV_OFFLOAD_MANAGER is self:
             _SPARSE_KV_OFFLOAD_MANAGER = None
 

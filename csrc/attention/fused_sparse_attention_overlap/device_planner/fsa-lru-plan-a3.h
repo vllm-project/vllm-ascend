@@ -1,5 +1,22 @@
-// SPDX-License-Identifier: Apache-2.0
-#pragma once
+/*
+ * Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#ifndef FSA_LRU_PLAN_A3_H
+#define FSA_LRU_PLAN_A3_H
+
 #include "fsa-lru-vector-a3.h"
 
 namespace {
@@ -255,28 +272,49 @@ __aicore__ inline void PlanRow(
     PipeBarrier<PIPE_V>();
     Select(current,assignedMask,current,winner,SELMODE::VSEL_TENSOR_TENSOR_MODE,k);
     PipeBarrier<PIPE_V>();
-    Compact(misses,topk,miss,k);
-    Adds(plan,current,1.0f,k);
-    Muls(work,plan,-1.0f,k);
-    CompareScalar(aux,temp,-1.0f,CMPMODE::NE,k);
-    Intersect(aux,assignedMask,k);
+    Adds(plan, current, 1.0f, k);
+    Muls(work, plan, -1.0f, k);
+    CompareScalar(aux, temp, -1.0f, CMPMODE::NE, k);
+    Intersect(aux, assignedMask, k);
     PipeBarrier<PIPE_V>();
-    Select(plan,aux,work,plan,SELMODE::VSEL_TENSOR_TENSOR_MODE,k);
+    Select(plan, aux, work, plan, SELMODE::VSEL_TENSOR_TENSOR_MODE, k);
     PipeBarrier<PIPE_V>();
-    CompareScalar(aux,current,0.0f,CMPMODE::GE,k);
-    Intersect(aux,valid,k);
-    Select(plan,aux,plan,0.0f,SELMODE::VSEL_TENSOR_SCALAR_MODE,k);
-    CompareScalar(valid,temp,-1.0f,CMPMODE::EQ,k);
-    Intersect(valid,aux,k);
-    ArithProgression<float>(work,0.0f,1.0f,k);
+    CompareScalar(aux, current, 0.0f, CMPMODE::GE, k);
+    Intersect(aux, valid, k);
+    Select(plan, aux, plan, 0.0f, SELMODE::VSEL_TENSOR_SCALAR_MODE, k);
+    CompareScalar(assignedMask, temp, -1.0f, CMPMODE::EQ, k);
     PipeBarrier<PIPE_V>();
-    Select(work,valid,work,-1.0f,SELMODE::VSEL_TENSOR_SCALAR_MODE,k);
+    Intersect(assignedMask, valid, k);
+    Intersect(aux, assignedMask, k);
+    ArithProgression<float>(work, 0.0f, 1.0f, k);
     PipeBarrier<PIPE_V>();
-    ReduceMax(work[k],work,work[k+8],k);
-    SetFlag<HardEvent::V_S>(0); WaitFlag<HardEvent::V_S>(0);
-    const int currentPosition=static_cast<int>(work.GetValue(k));
-    const uint32_t currentSlot=currentPosition<0?resident:CountFromFloat(current.GetValue(currentPosition));
-    SetFlag<HardEvent::S_V>(0); WaitFlag<HardEvent::S_V>(0);
+    Select(work, aux, work, -1.0f, SELMODE::VSEL_TENSOR_SCALAR_MODE, k);
+    PipeBarrier<PIPE_V>();
+    ReduceMax(work[k], work, work[k + 8], k);
+    SetFlag<HardEvent::V_S>(0);
+    WaitFlag<HardEvent::V_S>(0);
+    const int currentPosition = static_cast<int>(work.GetValue(k));
+    const uint32_t currentSlot = currentPosition < 0 ? resident : CountFromFloat(current.GetValue(currentPosition));
+    SetFlag<HardEvent::S_V>(0);
+    WaitFlag<HardEvent::S_V>(0);
+    // Route every valid current-token occurrence (including duplicates,
+    // unassigned misses, and resident == 0) to the single injected currentSlot.
+    Duplicate(work, CountAsFloat(currentSlot + 1), k);
+    PipeBarrier<PIPE_V>();
+    Select(plan, assignedMask, work, plan, SELMODE::VSEL_TENSOR_TENSOR_MODE, k);
+    PipeBarrier<PIPE_V>();
+    // Only currentPosition receives currentSlot KV injection; clear any
+    // earlier duplicate current-token miss so its slot stays empty (-1) in LRU.
+    ArithProgression<float>(work, 0.0f, 1.0f, k);
+    PipeBarrier<PIPE_V>();
+    CompareScalar(aux, work, static_cast<float>(currentPosition), CMPMODE::NE, k);
+    PipeBarrier<PIPE_V>();
+    Intersect(aux, assignedMask, k);
+    Duplicate(scanA.ReinterpretCast<int32_t>(), int32_t{-1}, k);
+    PipeBarrier<PIPE_V>();
+    Select(work, aux, scanA, topk.ReinterpretCast<float>(), SELMODE::VSEL_TENSOR_TENSOR_MODE, k);
+    PipeBarrier<PIPE_V>();
+    Compact(misses, work.ReinterpretCast<int32_t>(), miss, k);
 
     // Stable LRU partition: unused evictions, assigned evictions, then hits.
     // Two contiguous state passes bound UB use for any consumer-legal capacity.
@@ -347,10 +385,6 @@ __aicore__ inline void PlanRow(
     auto packed=work.ReinterpretCast<int16_t>();
     Gather(packed,plan.ReinterpretCast<int16_t>(),offsets.ReinterpretCast<uint32_t>(),0,k);
     SetFlag<HardEvent::V_S>(0); WaitFlag<HardEvent::V_S>(0);
-    if (resident == 0) {
-        // K = C = 1. Only the current token is injected into the reserved slot.
-        packed.SetValue(0, visible > 0 && topk.GetValue(0) == visible - 1 ? 1 : 0);
-    }
     auto control=packed[topkWidth];
     control.SetValue(0,-1); control.SetValue(1,0x5A45); control.SetValue(2,static_cast<int16_t>(topkWidth));
     control.SetValue(3,static_cast<int16_t>(16384-topkWidth)); control.SetValue(4,static_cast<int16_t>(physical));
@@ -369,3 +403,5 @@ __aicore__ inline void PlanRow(
     }
 }
 } // namespace
+
+#endif

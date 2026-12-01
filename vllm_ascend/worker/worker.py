@@ -702,7 +702,20 @@ class NPUWorker(GPUWorker):
         config = get_ascend_config().sparse_kv_offload_config
         if config.enabled and config.fsa_planner_mode in ("hccl", "notify"):
             specs = getattr(self, "kv_cache_spec", None) or self.get_kv_cache_spec()
-            num_layers = sum(bool(getattr(spec, "store_on_host", False)) for spec in specs.values())
+            forward_ctx = getattr(self.vllm_config.compilation_config, "static_forward_context", None)
+            num_layers = 0
+            for layer_name, spec in specs.items():
+                if not getattr(spec, "store_on_host", False):
+                    continue
+                layer = forward_ctx.get(layer_name) if isinstance(forward_ctx, dict) else None
+                impl = getattr(layer, "impl", None)
+                if (
+                    num_layers > 0
+                    and getattr(impl, "skip_topk", False) is True
+                    and getattr(impl, "_is_mtp_layer", False) is not True
+                ):
+                    continue
+                num_layers += 1
             tp = get_tp_group()
             reserve = fsa_device_planner_hbm_bytes(
                 self.vllm_config, config, num_layers, tp.rank_in_group, tp.world_size

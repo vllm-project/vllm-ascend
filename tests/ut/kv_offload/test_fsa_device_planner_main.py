@@ -1,4 +1,19 @@
-# SPDX-License-Identifier: Apache-2.0
+#
+# Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# This file is a part of the vllm-ascend project.
+#
 """Exercise the main planner integration on CPU with mocked NPU tasks."""
 
 import __future__
@@ -13,6 +28,7 @@ from unittest.mock import MagicMock, Mock, patch
 ROOT = Path(__file__).resolve().parents[3]
 MANAGER = "vllm_ascend/distributed/kv_transfer/sparse_kv_offload/sparse_kv_offload_manager.py"
 GRAPH = "vllm_ascend/worker/v2/aclgraph_utils.py"
+SLEEP = "vllm_ascend/device_allocator/sleep_mem_optimized.py"
 
 
 def load_methods(file, class_name, names, namespace):
@@ -47,7 +63,7 @@ class Stream:
 
 
 class TestFsaPlannerMain(unittest.TestCase):
-    def make_submitter(self, rank=0, publish_status=0, notify=True):
+    def make_submitter(self, rank=0, publish_status=0, notify=True, tp_size=2, multitoken_capture=False):
         trace = []
         compute = Stream(trace)
         plan = Stream(trace)
@@ -75,7 +91,8 @@ class TestFsaPlannerMain(unittest.TestCase):
             fused_plan_stream=plan,
             current_kv_save_stream=object(),
             tp_rank=rank,
-            tp_size=2,
+            tp_size=tp_size,
+            fused_plan_multitoken_capture=multitoken_capture,
             tp_group=SimpleNamespace(broadcast=lambda *_, **__: trace.append("broadcast")),
             _launch_fused_device_plan=lambda *_, **__: trace.append("plan"),
             _get_fused_device_planner_layer_state=lambda *_: object(),
@@ -114,6 +131,26 @@ class TestFsaPlannerMain(unittest.TestCase):
         submit(mgr, 0, 1, (), SimpleNamespace(data_ptr=lambda: 64), False)
         self.assertEqual(trace, ["plan", "broadcast", "publish"])
         self.assertIsNone(ctx._fsa_plan_ipc_join)
+
+    def test_tp1_multitoken_capture_waits_for_kv_writeback(self):
+        class Payload:
+            def data_ptr(self):
+                return 32
+
+            def __getitem__(self, _):
+                return self
+
+        for multitoken, expected in (
+            (True, ["record", "wait input", "plan", "wait KV", "publish"]),
+            (False, ["record", "wait input", "plan", "publish"]),
+        ):
+            with self.subTest(multitoken=multitoken):
+                mgr, _, _, trace, submit = self.make_submitter(
+                    rank=0, notify=False, tp_size=1, multitoken_capture=multitoken
+                )
+                mgr.fused_device_planner_payload = Payload()
+                submit(mgr, 0, 1, (), SimpleNamespace(data_ptr=lambda: 64), True)
+                self.assertEqual(trace, expected)
 
     def test_failed_publish_does_not_acknowledge_payload(self):
         mgr, ipc, _, trace, submit = self.make_submitter(publish_status=17)
@@ -320,8 +357,58 @@ class TestFsaPlannerMain(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "host-local"):
             preflight(mgr, "notify")
 
+    def test_load_device_planner_queries_platform_without_triton(self):
+        import ctypes
+
+        fake_lib = SimpleNamespace(
+            fsa_lru_plan_async_v5=SimpleNamespace(),
+            fsa_lru_publish_async_v4=SimpleNamespace(),
+        )
+        fake_torch = SimpleNamespace(
+            int16="int16",
+            int32="int32",
+            iinfo=lambda dt: SimpleNamespace(max=32767 if dt == "int16" else 2147483647),
+            npu=SimpleNamespace(
+                current_device=lambda: 0,
+                get_device_properties=lambda dev: SimpleNamespace(vector_core_num=48),
+            ),
+        )
+        fake_ops = SimpleNamespace(sparse_kv_ub_size_bytes=lambda: 192 * 1024)
+        fake_ctypes = SimpleNamespace(
+            CDLL=Mock(return_value=fake_lib),
+            c_void_p=ctypes.c_void_p,
+            c_uint32=ctypes.c_uint32,
+            c_int32=ctypes.c_int32,
+            c_int=ctypes.c_int,
+        )
+        namespace = load_methods(
+            MANAGER,
+            "SparseKVOffloadManager",
+            {"_load_fused_device_planner"},
+            {
+                "__file__": str(ROOT / MANAGER),
+                "Path": Path,
+                "cdiv": lambda a, b: (a + b - 1) // b,
+                "ctypes": fake_ctypes,
+                "torch": fake_torch,
+                "_sparse_kv_ops": lambda: fake_ops,
+                "_FSA_DEVICE_PLANNER_LIBRARY": "libfsa_mapped_recurrent_planner.so",
+            },
+        )
+        mgr = SimpleNamespace(topk=2048, topk_buffer_size=8192, max_num_topk_rows=512, max_model_len=16384)
+        self.assertIs(namespace["_load_fused_device_planner"](mgr), fake_lib)
+        self.assertEqual(mgr.fused_device_planner_vector_cores, 48)
+        self.assertEqual(mgr.fused_device_planner_ub_bytes, 192 * 1024)
+        self.assertEqual(mgr.fused_device_planner_page_rows, 512)
+
     def test_retirement_clears_target_and_all_draft_graph_managers(self):
-        namespace = load_methods(MANAGER, "SparseKVOffloadManager", {"_release_fsa_planner_graphs"}, {})
+        namespace = load_methods(
+            SLEEP,
+            "AclGraphSleepWakeupManager",
+            {"clear_graph_manager", "release_model_runner_graphs"},
+            {"Any": object},
+        )
+        helper = type("AclGraphSleepWakeupManager", (), namespace)
         target = SimpleNamespace(release_graphs=Mock())
         draft = SimpleNamespace(release_graphs=Mock())
         old_draft = SimpleNamespace(graphs={1: object()}, _graphs_captured=True, breakable_cg_runner=Mock())
@@ -333,12 +420,38 @@ class TestFsaPlannerMain(unittest.TestCase):
                 decode_cudagraph_manager=draft,
             ),
         )
-        namespace["_release_fsa_planner_graphs"](runner)
+        helper.release_model_runner_graphs(runner)
         target.release_graphs.assert_called_once()
         draft.release_graphs.assert_called_once()
         old_draft.breakable_cg_runner.clear_graphs.assert_called_once()
         self.assertEqual(old_draft.graphs, {})
         self.assertFalse(old_draft._graphs_captured)
+
+    def test_shutdown_retires_graphs_and_unbinds_non_ipc_device_planner(self):
+        hccl_mgr = SimpleNamespace(
+            fsa_plan_ipc=None,
+            _fused_device_plan_library=object(),
+            _retire_fused_device_plan_graphs=Mock(),
+        )
+        cpu_mgr = SimpleNamespace(
+            fsa_plan_ipc=None,
+            _fused_device_plan_library=None,
+            _retire_fused_device_plan_graphs=Mock(),
+        )
+        ns = {"_SPARSE_KV_OFFLOAD_MANAGER": hccl_mgr}
+        close = load_methods(MANAGER, "SparseKVOffloadManager", {"close_fsa_plan_ipc"}, ns)["close_fsa_plan_ipc"]
+        close(hccl_mgr, object())
+        hccl_mgr._retire_fused_device_plan_graphs.assert_called_once()
+        self.assertIsNone(hccl_mgr._fused_device_plan_library)
+        self.assertIsNone(ns["_SPARSE_KV_OFFLOAD_MANAGER"])
+        # Second call is a no-op once retired.
+        close(hccl_mgr, object())
+        hccl_mgr._retire_fused_device_plan_graphs.assert_called_once()
+
+        ns["_SPARSE_KV_OFFLOAD_MANAGER"] = cpu_mgr
+        close(cpu_mgr, object())
+        cpu_mgr._retire_fused_device_plan_graphs.assert_not_called()
+        self.assertIs(ns["_SPARSE_KV_OFFLOAD_MANAGER"], cpu_mgr)
 
     def test_shutdown_allows_a_new_engine_in_the_same_process(self):
         ipc = Mock(owned={0: object()}, imported={}, owner_payload=None)

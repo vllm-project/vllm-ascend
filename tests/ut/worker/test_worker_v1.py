@@ -1248,12 +1248,14 @@ class TestNPUWorker(TestBase):
                 {"segment_pool_id": pool.id, "total_size": physical},
             ]
             with (
+                patch.object(torch.npu, "empty_cache") as empty_cache,
                 patch.object(torch.npu, "MemPool", return_value=pool),
                 patch.object(torch.npu, "use_mem_pool") as use_pool,
                 patch.object(torch.npu, "memory_snapshot", return_value=segments),
                 patch.object(torch, "empty") as empty,
             ):
                 self.assertEqual(mm.fsa_device_planner_hbm_bytes(vc, cfg, 2, rank, 2), physical)
+                empty_cache.assert_called_once_with()
                 use_pool.assert_called_once_with(pool)
                 self.assertEqual([call.args[0] for call in empty.call_args_list], sizes)
 
@@ -1300,6 +1302,37 @@ class TestNPUWorker(TestBase):
         worker._scale_kv_cache_memory_for_multi_group.assert_called_once_with(8192 - 512)
         worker._apply_kv_offload_decode_memory_constraints.assert_called_once_with(6144)
         self.assertEqual(profile_run_configs, [worker.vllm_config])
+
+    @patch("vllm_ascend.worker.worker.fsa_device_planner_hbm_bytes", return_value=256)
+    @patch("vllm_ascend.worker.worker.get_tp_group")
+    @patch("vllm_ascend.worker.worker.get_ascend_config")
+    def test_device_planner_budget_skips_non_owner_skip_topk_layers(self, get_config, get_tp, planner_hbm):
+        from vllm_ascend.worker.worker import NPUWorker
+
+        worker = NPUWorker.__new__(NPUWorker)
+        worker.vllm_config = SimpleNamespace(
+            compilation_config=SimpleNamespace(
+                static_forward_context={
+                    "host0": SimpleNamespace(impl=SimpleNamespace(skip_topk=True, _is_mtp_layer=False)),
+                    "host1": SimpleNamespace(impl=SimpleNamespace(skip_topk=True, _is_mtp_layer=False)),
+                    "host_mtp": SimpleNamespace(impl=SimpleNamespace(skip_topk=True, _is_mtp_layer=True)),
+                }
+            )
+        )
+        worker._scale_kv_cache_memory_for_multi_group = MagicMock(side_effect=lambda b: b)
+        worker._apply_kv_offload_decode_memory_constraints = MagicMock(side_effect=lambda b: b)
+        sparse = SimpleNamespace(enabled=True, fsa_planner_mode="notify")
+        get_config.return_value.sparse_kv_offload_config = sparse
+        get_tp.return_value = SimpleNamespace(rank_in_group=0, world_size=2)
+        worker.kv_cache_spec = {
+            "host0": SimpleNamespace(store_on_host=True),
+            "host1": SimpleNamespace(store_on_host=True),
+            "host_mtp": SimpleNamespace(store_on_host=True),
+            "resident": SimpleNamespace(store_on_host=False),
+        }
+
+        self.assertEqual(worker._adjust_kv_cache_memory_budget(4096), 4096 - 256)
+        planner_hbm.assert_called_once_with(worker.vllm_config, sparse, 2, 0, 2)
 
     @patch("vllm_ascend.worker.worker.fsa_device_planner_hbm_bytes")
     @patch("vllm_ascend.worker.worker.get_ascend_config")
