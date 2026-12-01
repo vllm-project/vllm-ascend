@@ -116,3 +116,73 @@ runtime_guard loggers stay on the stdlib tree.
 
 UT command: `pytest tests/ut/runtime_guard/ tests/ut/runtime_config/ -q`.
 Live-NPU log-level smoke (`ascend_log` → DEBUG / SamplingMeta) is manual when needed.
+
+## Verification status matrix (白盒 / 验证 / 验证者 / 证据链接)
+
+> **This section is additive.** It records the current state of the Runtime Guard
+> compatibility matrix; it does not change any conclusion above. The 白盒 column
+> follows the tracking epic
+> [vllm-ascend#21976](https://github.com/vllm-project/vllm-ascend/issues/21976)
+> (@djh95) and is refreshed here when a fix lands; the 验证 column is the live
+> state (UT / live NPU) that this file tracks.
+>
+> | Column | Values |
+> |--------|--------|
+> | 白盒 | `未做` / `已做无问题` / `已做需改代码` / `已做有残留风险` (epic wording) |
+> | 验证 | `未测` / `部分通过` / `通过` / `不支持` (epic wording) |
+> | 验证者 | who actually ran this row (`@handle`); `—` when nobody has |
+> | 证据链接 | PR / issue comment or e2e log link; `—` when there is none |
+>
+> **How to fill a row**
+>
+> 1. One row is one (topology × feature) pair, and it is only filled after the
+>    run. "It ran" is not "it passed": the expected outcome has to be checked —
+>    isolation rows against the baseline tokens, attribution rows against the
+>    `req_id`, dump rows against the page numbers and the tensor content.
+> 2. When the 白盒 column changes, update the epic or explain it in a comment.
+>    This file is not the single source of truth for the conclusions.
+> 3. After a fix merges, 白盒 becomes `已修 (PR #xxxx)` but 验证 stays `未测`
+>    until the row is re-checked on the new code.
+> 4. 验证者 lists everyone who ran the row; 证据链接 points at the run.
+
+| Topology | Feature | 白盒 | 验证 | 验证者 | 证据链接 |
+|----------|---------|------|------|--------|----------|
+| TP1 | 默认关闭部署 (detectors off) | 已做无问题 | 通过 | @djh95 | epic #21976 |
+| TP1 | Model Runner v2 接线 | 已做无问题 | 通过 | @djh95 | epic #21976 |
+| TP1 | Model Runner v1 | 已做无问题 (明确未接线) | 不支持 | — | epic #21976 |
+| TP1 | 在线 KV / position 检测器 | 已做无问题 (本版无) | 不支持 | — | epic #21976 |
+| TP2 / TP8 | dump 全 TP 分片 | 已做无问题 | 通过 | @djh95 | epic #21976 (`p0_04` PASS) |
+| PP2 | 只 dump last PP | 已做无问题 | 通过 | @djh95 | epic #21976 (PP=2 live) |
+| DP2 | report / dump 分副本, quota | 已做有残留风险 | 部分通过 | @djh95 | epic #21976 |
+| DP2 | `manual_dump` quota 竞态 | 已做有残留风险 | 未测 | — | — |
+| TP1 | MTP 真端到端 (detect → report) | 部分 | 通过 | @djh95 | epic #21976 (2026-11-17 轮) |
+| TP1 | Spec (eagle3) `spec_acceptance` | 已做无问题 (主路径) | 部分通过 | @djh95 | epic #21976 (S22 PASS) |
+| TP1 | adaptive / padded `draft_len` | 已做需改代码 (#22033 未合) | 未测 | — | #22027 / #22033 |
+| TP1 | hybrid / 多 KV cache group 归组 | 已修 (#22031 已合) | 未测 | — | #22025 / #22031 |
+| TP1 | spec draft 常驻 KV | 已修 (#22031 已合) | 未测 | — | #22025 / #22031 |
+| TP1 | C8 / TQ4 (tuple parts, manager→kernel id) | 已修 (#22031 已合) | 未测 | — | #22025 / #22031 |
+| TP1 | kernel_block R>1 / 压缩页语义 | 已做需改代码 | 未测 | — | #22025 |
+| TP1 | PCP 归因 (post-`restore_for_sampling` batch) | 已修 (#22032 已合) | 未测 | — | #22026 / #22032 |
+| TP1 | dump 请求归属 / draft KV 缺失 | 已做需改代码 (#23802 待合) | 未测 | — | #23802 |
+| TP8×PCP2 | dump 路径 tag (`pcp*` / `dcp*` 分离) | 已修 (#22034 已合) | 通过 | @djh95 | epic #21976 (2026-11-17 轮) |
+| DCP2 | dump 分片 (无 stitch) / path tag | 已做有残留风险 | 未测 | — | — |
+| SP (MoE) | Guard + SP 行序 | 已做无问题 | 未测 | — | — |
+| TP1 | Prefix cache / APC 复用 | 已做有残留风险 | 部分通过 | @djh95 | epic #21976 |
+| TP1 | KV Pool / Offload 作 dump 源 | 已做有残留风险 | 未测 | — | — |
+| TP1 | Grammar + `item_sync` | 已做无问题 | 通过 | @djh95 | epic #21976 |
+| TP1 | `logits_finite` | 已做无问题 | 通过 | @djh95 | epic #21976 |
+| TP1 | dump 多 group 错页 (原 P0 #1) | 已修 (#22031 已合) | 通过 | @djh95 | epic #21976 (2026-11-17 轮: 303/303 finite, 0 zero pages) |
+
+### 第一批待跑 (A2 单机)
+
+Order taken from the epic (@djh95): C8/TQ4/scale → DCP/CP interleave →
+KV pool/offload → SP. The commands below are the **run plan**, not results:
+each row stays `未测` until the run is checked and the evidence link is filled
+in the table above.
+
+| # | Row (topology × feature) | Command outline | Expected | State |
+|---|--------------------------|------------------|----------|-------|
+| V1 | TP1 × C8/TQ4/scale | `--kv-cache-dtype fp8`, `runtime_config` with `dump_kv` armed, one `manual_dump` | per-layer `kv_cache_group` and block ids match the engine block tables; no all-zero and no NaN page in the dumped tensors | 未跑 |
+| V2 | TP2 × PCP=2 dump path tags | `--tensor-parallel-size 2 --prefill-context-parallel-size 2` + `manual_dump` | one directory per PCP rank (`..._cp0`, `..._cp1`), no collision | 未跑 |
+| V3 | TP2 × DCP dump shards | `--tensor-parallel-size 2 --decode-context-parallel-size 2` + `manual_dump` | one shard directory per rank; the payload states the shard semantics | 未跑 |
+| V4 | TP2 × SP row order | `--additional-config '{"enable_flashcomm1": true}'` + `logits_finite` enabled | the `req_id` in the report is the request that produced the row (no misattribution) | 未跑 |
