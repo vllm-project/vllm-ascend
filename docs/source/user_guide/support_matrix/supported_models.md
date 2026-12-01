@@ -79,7 +79,7 @@
 
     | Model                | Support | Supported Hardware              | Doc |
     |----------------------|---------|----------------------------------|-----|
-    | Clef-Omni             | ✅      | Ascend 950DT (BF16, eager)       | [Structured Decisions Models](https://docs.vllm.ai/en/latest/models/structured_decisions_models.html#clef-omni) |
+    | Clef-Omni             | ✅      | Ascend 950DT (BF16, eager)       | [Structured Decisions Models](https://docs.vllm.ai/en/latest/models/structured_decisions_models/#clef-omni) |
     | Qwen3-Embedding       | 🔴      | Ascend 950DT&950PR Products      | [Qwen3-Embedding](../../tutorials/models/Qwen3-Embedding.md) |
     | Qwen3-VL-Embedding    | 🔴      | Ascend 950DT&950PR Products      | [Qwen3-VL-Embedding](../../tutorials/models/Qwen3-VL-Embedding.md) |
     | Qwen3-Reranker        | 🔴      | Ascend 950DT&950PR Products      | [Qwen3-Reranker](../../tutorials/models/Qwen3-Reranker.md) |
