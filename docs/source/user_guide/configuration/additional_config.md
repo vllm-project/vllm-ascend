@@ -78,6 +78,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `rl_config`                        | dict | `{}`    | One-click RL mode configuration. See <a href="#rl_config">rl_config</a> for all fields, the two deployment modes, usage examples, and the migration guide. |
 | `combine_quant_mode`                | int  | `0`     | Controls communication quantization for the MC2 combine operation. The default (`0`) lets the runtime select the mode. Set `2`, `3`, or `4` to override the `comm_quant_mode` argument to `torch_npu.npu_moe_distribute_combine_v2`. |
 | `expert_offload_config` | dict | `{}` | Single-device MoE expert offload and optional lossy DSpark expert-pool routing. See <a href="#expert_offload_config">expert_offload_config</a>. |
+| `expert_pool_config` | dict | `{}` | Opt-in global expert pooling for resident TP8/EP DeepSeek-V4.1 DSpark verification. See [resident expert pooling](#resident-expert-pooling). |
 | `npu_op_timeout_seconds`            | int  | `60`    | NPU operator execution timeout in seconds. Must be at least `1`. Derives `HCCL_EXEC_TIMEOUT=T` and `HCCL_EVENT_TIMEOUT=T+1`; only applies with `--enable-fault-tolerance`. See the [HCCL_EVENT_TIMEOUT reference](https://www.hiascend.com/document/detail/zh/Pytorch/latest/apiref/ENV/docs/zh/api/environment_variable/collective_communication/HCCL_EVENT_TIMEOUT.md). |
 
 The details of each configuration option are as follows:
@@ -582,3 +583,25 @@ convolution allocates its output separately.
 Small prefix match units can increase checkpoint traffic.
 
 Validate correctness, quality and performance on the deployment hardware before deploying in production.
+
+## Resident expert pooling
+
+Enable the lossy global pool with:
+
+```bash
+--additional-config '{"enable_fused_mc2":1,"expert_pool_config":{"enabled":true,"protected_positions":1,"suffix_experts":1}}'
+```
+
+`enabled` defaults to `false`. `protected_positions` (P, default 1) includes the
+anchor and must not exceed `num_speculative_tokens + 1`. `suffix_experts` (E,
+default 1) is in `[0, 6]` and applies uniformly to all compatible target layers.
+P1E1 has no per-layer E0 exceptions. All eight TP ranks contribute to the same
+pool; suffix positions still select six experts. This changes generated output
+and accuracy.
+
+The initial integration requires MRV2, TP8/EP, DP1/PP1, fixed-width DSpark,
+dispatch-FFN-combine, and eager or `FULL_DECODE_ONLY` execution. It rejects
+expert offload, MegaMoE, adaptive verification, PCP/DCP, EPLB, DBO, mixed expert
+placement and LoRA. Hash, vision, grouped/custom routers and draft execution use
+native routing. See the [operator contract](../../../../vllm_ascend/ops/triton/docs/center_expert_pool.md)
+for buffer lifetime, Graph handling and validation requirements.

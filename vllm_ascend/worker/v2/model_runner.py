@@ -143,6 +143,7 @@ from vllm_ascend.worker.v2.attn_utils import (
     get_kv_cache_layer_configs,
     initialize_kernel_block_table_buffers,
 )
+from vllm_ascend.worker.v2.center_expert_pool import CenterExpertPool
 from vllm_ascend.worker.v2.eplb import AscendEPLBController
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers, mamba_prefill_checkpoint_fields
 from vllm_ascend.worker.v2.kv_connector import MambaCopyKVConnector, needs_mamba_state_copy_after_load
@@ -194,6 +195,7 @@ class NPUModelRunner(GPUModelRunner):
         self.ascend_config = get_ascend_config()
         state_cls = get_runner_model_state_cls(vllm_config)
         self.sparse_kv_offload_manager = None
+        self.center_expert_pool: CenterExpertPool | None = None
         self.kvpp = KVPPRuntime()
         self._cow_page_views: dict[int, tuple[tuple[int, ...], list[torch.Tensor]]] = {}
         # Adaptive verification uses this flag to apply FIA-specific query
@@ -400,6 +402,27 @@ class NPUModelRunner(GPUModelRunner):
         if self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
             self._start_dump_data()
         self.model_state.prompt_logprobs_worker = self.prompt_logprobs_worker
+        pool_config = self.ascend_config.expert_pool_config
+        if pool_config.enabled:
+            from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
+            from vllm_ascend.ops.fused_moe.router.fused_topk_router import AscendFusedTopKRouter
+
+            self.center_expert_pool = CenterExpertPool(
+                pool_config,
+                self.device,
+                self.max_num_tokens,
+                self.decode_query_len,
+                self.vllm_config.parallel_config.tensor_parallel_size,
+            )
+            self.model_state.center_expert_pool = self.center_expert_pool
+            for layer in self.model.modules():
+                if (
+                    isinstance(layer, AscendRoutedExperts)
+                    and isinstance(layer.router, AscendFusedTopKRouter)
+                    and layer.log2phy is None
+                    and not layer.mix_placement
+                ):
+                    layer.router.center_expert_pool = self.center_expert_pool
         if HAS_TILELANG:
             layers = [
                 layer
@@ -1368,7 +1391,10 @@ class NPUModelRunner(GPUModelRunner):
         # only feeds FastPrefillHelper, which this Ascend path does not use.
         if self.input_buffers.use_upstream_inputs:
             return super().prepare_inputs(scheduler_output, batch_req_state, batch_desc, num_active_loras)
-        return self._prepare_inputs_impl(scheduler_output, batch_req_state, batch_desc)
+        batch = self._prepare_inputs_impl(scheduler_output, batch_req_state, batch_desc)
+        if self.center_expert_pool is not None:
+            self.center_expert_pool.prepare(batch)
+        return batch
 
     def _lmhead_tp_max_num_logits(self) -> int:
         """Logits row capacity every rank agrees on (config-derived:
