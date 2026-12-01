@@ -44,7 +44,8 @@ mkdir -p "${EC_SHARED_STORAGE_PATH}"
 export ASCEND_RT_VISIBLE_DEVICES=0
 
 vllm serve "${MODEL_PATH}" \
-    --gpu-memory-utilization 0.01 \
+    --mm-encoder-only \
+    --gpu-memory-utilization 0.35 \
     --port "23001" \
     --enforce-eager \
     --enable-request-id-headers \
@@ -62,7 +63,7 @@ vllm serve "${MODEL_PATH}" \
     }'
 ```
 
-`--gpu-memory-utilization`:For LLM Model, It is usually used to control the kv cache allocation.For model architectures like vision encoder that do not require KV Cache, it is usually set to 0.01 to minimize HBM usage.<br>
+The encoder-only worker loads the vision tower and has no decoder KV cache. Allow enough HBM for the weights and activations.
 `--ec-transfer-config`:Specify ec-transfer connector settings.For ECExampleConnector, you need to specify the role played by the current node(For e node, set it to 'ec_producer') and the local memory address for data transfer between nodes.<br>
 
 ##### 1.2 run pd node
@@ -166,7 +167,8 @@ mkdir -p "${EC_SHARED_STORAGE_PATH}"
 export ASCEND_RT_VISIBLE_DEVICES=0
 
 vllm serve "${MODEL_PATH}" \
-    --gpu-memory-utilization 0.01 \
+    --mm-encoder-only \
+    --gpu-memory-utilization 0.35 \
     --port "23001" \
     --enforce-eager \
     --enable-request-id-headers \

@@ -16,14 +16,11 @@ commands use the `ascend` Mooncake protocol in both setups.
 Disaggregated Encoder (EPD) splits the multimodal path of a vision-language
 model into up to three stages, each running in its own vLLM instance group:
 
-- **E (encoder)** is a regular vLLM instance configured as the EC producer
-  (`ec_role: ec_producer`). It runs the vision encoder, writes the encoder
-  cache (EC) to the shared backend, and answers the proxy's one-token encoding
-  request; the examples start it with `--gpu-memory-utilization 0.01` (a tiny
-  KV cache), `--enforce-eager` and `--no-enable-prefix-caching`. Genuine
-  encoder-only serving is the upstream `--mm-encoder-only` mode
-  (`MultiModalConfig.mm_encoder_only`); `ec_role` does not enable it and the
-  EPD examples do not pass it.
+- **E (encoder)** runs the vision tower and writes its embeddings to the
+  shared encoder cache. In vLLM 0.34, `ec_role: ec_producer` selects
+  encoder-only mode. The example passes `--mm-encoder-only` explicitly.
+  A successful image request returns `ec_transfer_params` and zero
+  completion tokens. No decoder KV cache is allocated for this worker.
 - **P (prefill)** is optional. It consumes the encoder cache, computes the
   prompt KV cache, and transfers that KV cache to D through a prefill-decode
   connection such as `MooncakeLayerwiseConnector`.
@@ -156,16 +153,11 @@ creation inside a running worker.
 
 ## Model Runner support
 
-EPD runs on **Model Runner V2 (MRV2)**, the only model runner. Model Runner V1
-has been removed from vllm-ascend, so no extra flag is needed on the Ascend
-side and there is no V1 fallback to select. Do **not** set
-`VLLM_USE_V2_MODEL_RUNNER=0`: the setting cannot be honored and the vLLM
-process fails at startup with a `ValueError` (`vllm_ascend/mrv2_utils.py`).
-
-Runner selection lives in `vllm_ascend/mrv2_utils.py`; an instance started with
-the upstream `--mm-encoder-only` flag uses the upstream
-`MMEncoderModelRunner`, while the other instances use the Ascend V2 model
-runner and the upstream encoder-cache contract.
+EPD uses Model Runner V2. The upstream platform's `validate_environ`
+rejects `VLLM_USE_V2_MODEL_RUNNER=0` at startup. Leave this variable unset.
+The Ascend worker selects the upstream `MMEncoderModelRunner` for a dedicated
+multimodal encoder. P, D and combined PD use `NPUModelRunner` in
+`vllm_ascend/worker/v2/model_runner.py`.
 
 **The VL encoder graph is supported on MRV2**: setting
 `--compilation-config '{"cudagraph_mm_encoder": true}'` enables the encoder ACL
@@ -349,6 +341,7 @@ setup from step 1:
 ```bash
 ASCEND_RT_VISIBLE_DEVICES=0 vllm serve "$MODEL" \
   --host 0.0.0.0 --port 19534 \
+  --mm-encoder-only \
   --gpu-memory-utilization 0.35 \
   --max-model-len 4096 \
   --max-num-batched-tokens 4096 \
@@ -859,9 +852,9 @@ behavior by default:
 | `--encode-timeout-seconds` | `0` | Per-request timeout for the encode stage; `0` keeps the shared overall client timeout of 100000 seconds |
 | `--prefill-timeout-seconds` | `0` | Same for the prefill stage |
 | `--decode-timeout-seconds` | `0` | Same for the decode stage, including streaming decode |
-| `--encoder-failure-cooldown-seconds` | `30` | Seconds a failed encoder URL is deprioritized when several encoders are configured; `0` or negative disables health-aware ordering |
-| `--probe-encoders-on-startup` | off | Probe every encoder `GET /health` on startup (5 s per probe) and fail fast when an instance is unreachable |
-| `--shutdown-drain-seconds` | `0` | On shutdown, wait up to this many seconds for in-flight requests before closing the client sessions; `0` closes immediately |
+| `--encoder-failure-cooldown-seconds` | `0` | Seconds a failed encoder URL is deprioritized when several encoders are configured; `0` or negative disables health-aware ordering |
+| `--probe-encoders-on-startup` | off | Probe every encoder `GET /health` on startup (3 s per probe) and fail fast when an instance is unreachable |
+| `--shutdown-drain-seconds` | `0` | Positive values bound Uvicorn request draining on SIGTERM (rounded up to whole seconds) |
 
 ### Health checks and startup order
 
@@ -873,9 +866,10 @@ curl -s http://localhost:10001/health
 ```
 
 The response is a JSON object with `proxy`, `encode_cluster`,
-`prefill_cluster`, and `decode_cluster` fields. Each cluster field is
-`healthy`, `unhealthy`, or `empty` (no instance configured); the endpoint
-returns 200 when no cluster is unhealthy and 503 otherwise.
+`prefill_cluster`, and `decode_cluster` fields. Peers are probed concurrently with a three-second timeout.
+A disabled P cluster reports `empty`. With encoder cooldown enabled, a partly
+available E cluster reports `degraded` and routes to its healthy peers.
+Missing required peers or an unavailable routable stage gives HTTP 503.
 
 This aggregated `/health` endpoint belongs to the reference proxy
 `examples/disaggregated_encoder/disagg_epd_proxy.py`. The layerwise proxy used
@@ -886,7 +880,7 @@ connected encoder, prefill, decode, and PD instances without aggregating
 instance health.
 
 With `--probe-encoders-on-startup`, the reference proxy checks every encoder
-`/health` once while starting (5 s timeout) and refuses to start when an
+`/health` once while starting (3 s timeout) and refuses to start when an
 encoder is unreachable. The reference proxy also exposes Prometheus metrics at
 `GET /metrics`: `epd_requests_total{stage,status}`,
 `epd_stage_seconds_bucket/sum/count{stage}`, `epd_retries_total{stage}`,
@@ -909,15 +903,12 @@ check device health while the service is starting.
 
 ### Graceful shutdown and cleanup
 
-The reference proxy supports an optional drain window via
-`--shutdown-drain-seconds` (default `0`, which closes immediately as before).
-When it is greater than zero, shutdown waits until no request is in flight or
-the window expires, then closes the client sessions. The in-flight counter is
-released at the ASGI response boundary, including requests whose client
-disconnects before the first streamed chunk. Stop in this order:
+Set `--shutdown-drain-seconds` to bound how long Uvicorn waits for active
+requests after SIGTERM. A positive value rounds up to whole seconds.
+The default `0` keeps Uvicorn's normal graceful shutdown. The proxy closes
+outbound sessions during lifespan shutdown after draining or cancellation.
 
-1. Stop the proxy; it drains and closes its client sessions in its shutdown
-   hook.
+1. Send SIGTERM to the proxy and wait for it to exit.
 2. Stop the P and D instances with SIGTERM, then the E instance(s). On SIGTERM
    the worker calls `ensure_kv_transfer_shutdown()` and then
    `ensure_ec_transfer_shutdown()`, which calls the connector `shutdown()`
@@ -943,32 +934,28 @@ disconnects before the first streamed chunk. Stop in this order:
 - **Multi-encoder routing**: when several encoder URLs are configured, an
   encoder that failed with a connection error, a stage timeout or a downstream
   5xx is removed from selection for `--encoder-failure-cooldown-seconds`
-  (default 30). While at least one healthy encoder remains, `single` dispatch
+  (default 0, disabled). While at least one healthy encoder remains, `single` dispatch
   draws only from the healthy subset and `fanout` round-robins only the healthy
   subset, so retries avoid recently failed encoders. When every encoder is
   failing the proxy falls back to the full list (best effort). 4xx responses
   and other client-side errors do not mark an encoder unhealthy. With a single
   encoder the selection is unchanged.
-- **Exhaustion**: a non-streaming request whose attempts all fail receives
-  HTTP 500: the retry wrapper maps exhaustion to 500, so the per-attempt
-  502/504 classification is not preserved. A downstream 4xx is returned
-  unchanged instead. A streaming request is handed back as a 200 response
-  before the encoder and prefill stages run, so an exhausted stage cannot
-  change the status code: the stream is aborted and the failure is logged
-  instead.
-- **P stage failure**: a prefill 4xx is returned unchanged and D is not
-  started. Retryable prefill failures are retried like any other stage, and an
-  exhausted prefill returns HTTP 500 without starting D.
+- **Exhaustion**: before the first response bytes, both request modes return
+  the last stage error (502 for connection or upstream server failures, 504
+  for timeouts). Once streaming starts, a failed stream closes.
+- **P stage failure**: a failed prefill or missing KV handoff stops the request
+  before D. The reference three-stage proxy expects a pull-based connector
+  that returns `kv_transfer_params`. Use the dedicated proxy for layerwise KV.
 - **D stage**: non-streaming requests use the same attempt rule. Streaming
   requests are retried only before the first chunk is forwarded; once
   streaming has started, an error is surfaced to the client instead of being
   retried.
 - **Encoder-cache miss on the consumer**: behavior depends on the connector.
   `ECMemcacheConnector` falls back to local encoding and logs an
-  `EC LOAD miss` warning. The shared-filesystem (`ECExampleConnector`) load
-  path requires the EC entry to exist; if it is missing, the request fails with
-  an error, so make sure the E instance and the P/D instances use the same
-  `shared_storage_path`.
+  `EC LOAD miss` warning. With `ECExampleConnector`, a cache miss during
+  scheduling allows local encoding of the original image. A file removed
+  after a hit can fail the worker's load. Use the same cache directory on E
+  and its consumers, and clean it after shutdown.
 - **Timeouts**: the three `--*-timeout-seconds` options configure per-stage
   timeouts. With the default `0` the proxy omits the per-request timeout, so
   the shared 100000-second overall client timeout applies; a value greater
@@ -998,13 +985,11 @@ disconnects before the first streamed chunk. Stop in this order:
   multimodal processor cache, so processed multimodal inputs are not reused.
   This cache is independent of the encoder-cache transfer described here.
 - **310P**: multi-process EPD is not committed on 310P.
-- **End-to-end coverage**: cases exist for E+PD (the E node serving
-  independently, proxy semantics against a non-EPD baseline, encoder
-  disconnect/restart and graceful shutdown) and for E+P+D (MooncakeLayerwise KV
-  transfer through the proxy); a single-node E+PD case is registered for weekly
-  CI. These cases have not been validated on hardware yet, and they use only
-  `ECExampleConnector`: `ECMooncakeConnector`, `ECCPUConnector`,
-  `ECMemcacheConnector` and EC + Pipeline Parallel have no end-to-end coverage.
+- Single-host 910B3 coverage includes E+PD and E+P+D with `ECExampleConnector`.
+  The three-stage path was tested with both Mooncake KV pull and layerwise KV.
+  See the [hardware validation results](../../developer_guide/Design_Documents/epd_disaggregation.md#hardware-validation)
+  for workloads and model sizes. Other EC transports and EC + Pipeline Parallel
+  require separate validation.
 
 ## Related guides
 

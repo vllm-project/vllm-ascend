@@ -2,3 +2,9 @@ pr: 22877
 entries:
   - category: documentation
     text: Added an expanded Ascend Disaggregated Encoder (EPD) guide covering the E/P/D role and topology matrix, the encoder-cache connector matrix, and the reference proxy health, metrics, shutdown and retry semantics. EPD runs on Model Runner V2 only because Model Runner V1 has been removed, so setting VLLM_USE_V2_MODEL_RUNNER=0 is rejected at startup.
+  - category: bugfix
+    text: The EPD reference proxy now returns the originating stage error before streaming starts, records streaming decode metrics, and bounds readiness probes and configured shutdown draining.
+  - category: bugfix
+    text: Fixed empty or incorrect completions with Mooncake layerwise prefill/decode on interleaved K/V layouts, including Qwen3-VL-8B on Ascend 910B3.
+  - category: bugfix
+    text: Fixed incorrect first-request image captions on Atlas A2 when BF16 batch-invariant serving loads an external encoder cache, including Qwen2.5-VL-7B.
