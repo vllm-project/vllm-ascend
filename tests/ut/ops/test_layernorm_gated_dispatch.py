@@ -61,14 +61,13 @@ class SelectorTests(unittest.TestCase):
                             ub_bytes=ub,
                             base_eligible=True,
                             hoist_eligible=True,
-                            wide_rms_mode="bf16_post_gate",
                         ),
                         m.LaunchSpec("FT_BASE", 64),
                     )
         for width in (127, 512, 8192):
             self.assertEqual(
-                self.select(639, width, wide_rms_mode="bf16_post_gate"),
-                self.select(639, width, ub_bytes=393216, wide_rms_mode="bf16_post_gate"),
+                self.select(639, width),
+                self.select(639, width, ub_bytes=393216),
             )
 
     def test_grouped_inputs_never_enter_the_optimization(self):
@@ -86,7 +85,6 @@ class SelectorTests(unittest.TestCase):
                                 ub_bytes=196608,
                                 base_eligible=True,
                                 hoist_eligible=True,
-                                wide_rms_mode="bf16_post_gate",
                             ),
                             m.LaunchSpec("FT_BASE", 64),
                         )
@@ -109,7 +107,9 @@ class SelectorTests(unittest.TestCase):
         for width, before, at, base, hoist in ((512, 88, 89, 16, 8), (1024, 44, 45, 8, 4)):
             for rows, impl, bm in ((before, "FT_BASE", base), (at, "FT_PERSIST_HOIST", hoist)):
                 self.assertEqual(
-                    m._select_layernorm_launch(rows, width, 1, 48, ub_bytes=196608, wide_rms_mode="bf16_post_gate"),
+                    m._select_layernorm_launch(
+                        rows, width, 1, 48, ub_bytes=196608, base_eligible=True, hoist_eligible=True
+                    ),
                     m.LaunchSpec(impl, bm),
                 )
 
@@ -137,7 +137,7 @@ class SelectorTests(unittest.TestCase):
                     else m.LaunchSpec("FT_BASE", base)
                 )
                 with self.subTest(width=width, rows=rows):
-                    self.assertEqual(self.select(rows, width, wide_rms_mode="bf16_post_gate"), expected)
+                    self.assertEqual(self.select(rows, width), expected)
 
     def test_all_qualified_flags_match_frozen_element_budget_oracle(self):
         m = self.mod
@@ -180,23 +180,21 @@ class SelectorTests(unittest.TestCase):
         self.assertIsNone(m._select_block_m(8192, 2, True, False, True, hoist=True))
         self.assertIsNone(m._select_block_m(65536, 2, True, False, True, hoist=False))
 
-    def test_qualification_does_not_enable_untested_wide_modes(self):
+    def test_common_wide_envelope_and_base_only_bn8192_policy(self):
         m = self.mod
-        for width in (513, 1025, 8193):
-            self.assertEqual(self.select(20449, width), m.LaunchSpec("FT_BASE", 64))
-        self.assertEqual(
-            self.select(65, 1024, wide_rms_mode="fp16_pre_gate", norm_before_gate=False),
-            m.LaunchSpec("FT_PERSIST_HOIST", 4),
-        )
-        self.assertEqual(
-            self.select(639, 1025, wide_rms_mode="fp16_pre_gate", norm_before_gate=False), m.LaunchSpec("FT_BASE", 64)
-        )
-        for overrides in ({"has_bias": True}, {"has_gate": False}, {"element_size": 4}, {"norm_before_gate": False}):
-            self.assertEqual(
-                self.select(639, 1024, wide_rms_mode="bf16_post_gate", **overrides), m.LaunchSpec("FT_BASE", 64)
-            )
-        self.assertEqual(self.select(639, base_eligible=False, hoist_eligible=False), m.LaunchSpec("FT_BASE", 64))
+        for width in (513, 1025, 2049):
+            bm = {513: 4, 1025: 2, 2049: 1}[width]
+            self.assertEqual(self.select(639, width), m.LaunchSpec("FT_PERSIST_HOIST", bm))
+        self.assertEqual(self.select(639, 8193), m.LaunchSpec("FT_BASE", 64))
+        self.assertEqual(self.select(639, base_eligible=False), m.LaunchSpec("FT_BASE", 64))
         self.assertEqual(self.select(639, element_size=8), m.LaunchSpec("FT_BASE", 64))
+        # This light mode could fit HOIST1, but the qualification cap keeps
+        # every BN8192 mode BASE-only regardless of M and available P.
+        self.assertEqual(m._select_block_m(8192, 4, False, False, True, hoist=True), 1)
+        self.assertEqual(self.select(639, 8192, element_size=4, has_gate=False), m.LaunchSpec("FT_BASE", 1))
+        # No fitting BASE candidate retains the upstream fallback, not a BM1 clamp.
+        self.assertIsNone(m._select_block_m(8192, 2, True, True, False, hoist=False))
+        self.assertEqual(self.select(639, 8192, has_bias=True, norm_before_gate=False), m.LaunchSpec("FT_BASE", 64))
 
     def test_expanded_modes_share_resource_and_workload_selection(self):
         m = self.mod
@@ -207,7 +205,7 @@ class SelectorTests(unittest.TestCase):
                 )
         for rows, impl, bm in ((36, "FT_BASE", 8), (37, "FT_PERSIST_HOIST", 4)):
             self.assertEqual(
-                self.select(rows, 1024, wide_rms_mode="fp16_pre_gate", norm_before_gate=False),
+                self.select(rows, 1024, norm_before_gate=False),
                 m.LaunchSpec(impl, bm),
             )
         self.assertEqual(self.select(639, 512, has_gate=False, has_bias=True), m.LaunchSpec("FT_PERSIST_HOIST", 8))
@@ -236,7 +234,7 @@ class SelectorTests(unittest.TestCase):
     def test_i32_statistics_weights_and_wide_limit(self):
         m = self.mod
         for rows, expected in ((262144, 1), (262145, 64)):
-            self.assertEqual(self.select(rows, 8192, wide_rms_mode="bf16_post_gate"), m.LaunchSpec("FT_BASE", expected))
+            self.assertEqual(self.select(rows, 8192), m.LaunchSpec("FT_BASE", expected))
         self.assertFalse(m._offsets_fit((1 << 31) + 1, 128, 16, (0, 0)))
         self.assertFalse(m._offsets_fit(1, 1 << 32, 1, (0, 0)))
 

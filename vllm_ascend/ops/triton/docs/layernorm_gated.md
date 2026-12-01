@@ -43,15 +43,14 @@
 
 Within the single-group resource envelope, both kernels use the same candidate-selection procedure: choose the largest power-of-two BM whose estimated working set fits the 192 KiB calibrated budget. BASE and HOIST have empirical BM caps of 16 and 32. Larger reported UB capacities do not increase the budget or widen qualification.
 
-The qualification scopes below apply to both candidate kernels before resource and workload selection. BN512 is the general-mode validation boundary, not the BASE kernel's maximum width or a hard UB limit. The separately qualified wide RMSNorm scopes extend beyond it.
+Both routes share qualification for FP16/BF16/FP32 LayerNorm or RMSNorm, optional gate/bias, either gate order, and SiLU or sigmoid. Each weight/bias independently uses the activation dtype or FP32; `x`, optional `z` and `out` share a supported floating dtype. Unit inner strides and non-overlapping caller-provided output remain required, and actual row strides use each candidate's padded-offset check.
 
-| Qualified mode | BASE candidate width | HOIST candidate width |
+| Route | Candidate width envelope | Resource requirement |
 | --- | --- | --- |
-| FP16/BF16/FP32 LayerNorm or RMSNorm, optional gate/bias, either gate order, SiLU or sigmoid | `BN <= 512` | `BN <= 512` |
-| BF16 RMSNorm, SiLU normalize-then-gate, gate present, no bias | `BN <= 8192` | `BN <= 4096`; the model excludes BN8192 |
-| FP16 RMSNorm, SiLU gate-then-normalize, gate present, no bias | `BN = 1024` in addition to the general scope | `BN = 1024` in addition to the general scope |
+| BASE | `BN <= 8192` | At least BM1 fits the common estimate |
+| HOIST | `BN <= 4096` | At least BM1 fits its independent estimate |
 
-`BN` is `N_group` rounded up to a power of two. Within these scopes, `x`, optional `z` and `out` share a supported floating dtype; each weight/bias independently uses that dtype or FP32. Existing row strides and non-overlapping caller-provided output are supported, with unit inner strides and padded-offset checks. A model-fitting BM alone does not qualify an unvalidated wide mathematical mode.
+`BN` is `N_group` rounded up to a power of two. These are candidate envelopes, not guarantees that every mathematical mode fits at the maximum width. BN8192 remains BASE-only as a conservative qualification policy; lighter modes such as FP32 RMSNorm without gate/bias can fit HOIST/BM1 in the model, but do not enter HOIST. No separate dtype/gate-order list controls wider modes. The expanded general-wide public routes are a local candidate pending finite B3 numerical validation; earlier device results below remain bound to their tested sources.
 
 For BF16 RMSNorm with SiLU post-gating, the model produces the following tiles. This table describes formula outputs; it is not a dispatch lookup table.
 
@@ -65,7 +64,7 @@ For BF16 RMSNorm with SiLU post-gating, the model produces the following tiles. 
 | 4096 | 2 | 1 | 10 |
 | 8192 | 1 | — | — |
 
-FP16 pre-gate RMSNorm at `BLOCK_N=1024` has BASE/BM8 and HOIST/BM4 candidates and uses the same workload cutoff. `BLOCK_N` is `N_group` rounded up to a power of two. BASE and HOIST each check their own padded row/column offsets using the actual operand strides. If even BM1 does not fit the estimate, the candidate is unavailable; there is no forced BM1 clamp. This naturally excludes HOIST at BN8192 in the qualified BF16 mode.
+FP16 pre-gate RMSNorm at `BLOCK_N=1024` has BASE/BM8 and HOIST/BM4 candidates and uses the same workload cutoff. `BLOCK_N` is `N_group` rounded up to a power of two. BASE and HOIST each check their own padded row/column offsets using the actual operand strides. If even BM1 does not fit the estimate, the candidate is unavailable; there is no forced BM1 clamp. This naturally excludes HOIST at BN8192 for BF16 gated RMSNorm; the separate HOIST width cap also leaves lighter BN8192 modes BASE-only.
 
 The byte estimate uses `F=4*BM*BN` for one FP32 matrix, `V=4*BN` for a parameter vector, and `C=element_size*BM*BN` for FP16/BF16 conversion. Native FP32 activations use `C=0` because their loading work set is already counted in `F`. FP32 weights do not change BF16/FP16 activation conversion costs: parameter vectors compute in FP32 regardless of storage precision. With `z`, `b` and `p` denoting gate, bias and normalize-before-gate flags:
 

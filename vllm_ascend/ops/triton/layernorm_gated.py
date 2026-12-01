@@ -8,9 +8,7 @@ import torch
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.ops.triton.layernorm_gated_dispatch import (
-    WIDE_FT_MAX_N_GROUP,
     DispatchConfigError,
-    WideRmsMode,
     _select_layernorm_launch,
 )
 from vllm_ascend.ops.triton.triton_utils import get_ub_size_bytes, get_vectorcore_num
@@ -240,7 +238,6 @@ def layer_norm_fwd_npu(
     activation_id = _activation_id(activation)
     runtime_p = None
     ub_bytes = None
-    wide_rms_mode: WideRmsMode | None = None
     base_eligible = False
     hoist_eligible = False
     if ngroups == 1 and getattr(getattr(x, "device", None), "type", None) == "npu":
@@ -259,21 +256,9 @@ def layer_norm_fwd_npu(
             and weight.dtype in (x.dtype, torch.float32)
             and (bias is None or bias.dtype in (x.dtype, torch.float32))
         )
-        # Width and resource eligibility remain separate in the selector;
-        # wider RMS routes retain their dtype, gate-order and activation scope.
+        # Both routes share dtype qualification; the selector independently
+        # checks each width envelope, resource estimate and padded offsets.
         hoist_eligible = base_eligible
-        if (
-            base_eligible
-            and group_size <= WIDE_FT_MAX_N_GROUP
-            and is_rms_norm
-            and activation_id == _ACTIVATION_SWISH
-            and bias is None
-            and z is not None
-        ):
-            if x.dtype == torch.bfloat16 and norm_before_gate:
-                wide_rms_mode = "bf16_post_gate"
-            elif x.dtype == torch.float16 and not norm_before_gate:
-                wide_rms_mode = "fp16_pre_gate"
 
     if out is not None:
         assert out.shape == x.shape
@@ -290,7 +275,6 @@ def layer_norm_fwd_npu(
         ngroups,
         runtime_p,
         ub_bytes=ub_bytes,
-        wide_rms_mode=wide_rms_mode,
         base_eligible=base_eligible,
         hoist_eligible=hoist_eligible,
         element_size=x.element_size(),

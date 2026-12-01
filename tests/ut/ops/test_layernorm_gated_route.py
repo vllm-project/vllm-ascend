@@ -482,34 +482,39 @@ class WrapperRouteTests(unittest.TestCase):
         self.assertEqual(state["ub_getter_calls"], 13)
         self.assertEqual(state["name_calls"], 0)
 
-    def test_adaptive_wide_public_route_preserves_other_modes(self):
+    def test_adaptive_wide_public_route_admits_common_modes(self):
         layer, state, launches, saved = _load_layernorm_with_fakes()
         self.addCleanup(_unload_layernorm_fakes, saved)
         x = _FakeTensor((65, 513), "bfloat16")
         weight = _FakeTensor((513,), "bfloat16")
         z = _FakeTensor(x.shape, x.dtype)
-        for case, overrides in (
-            ("sigmoid", {"activation": "sigmoid"}),
-            ("LayerNorm", {"is_rms_norm": False}),
-            ("bias", {"bias": weight}),
-            ("no gate", {"z": None}),
-            ("opposite gate order", {"norm_before_gate": False}),
+        for case, overrides, bm in (
+            ("sigmoid", {"activation": "sigmoid"}, 4),
+            ("LayerNorm", {"is_rms_norm": False}, 4),
+            ("bias", {"bias": weight}, 4),
+            ("no gate", {"z": None}, 8),
+            ("opposite gate order", {"norm_before_gate": False}, 4),
         ):
             with self.subTest(case=case):
                 options = {"z": z, "weight": weight, "bias": None, "is_rms_norm": True}
                 options.update(overrides)
                 layer.layer_norm_fwd_npu(x, eps=1e-5, **options)
                 name, _, _, kwargs = launches[-1]
-                self.assertEqual(name, "_layer_norm_fwd_1pass_kernel_npu")
-                self.assertEqual((kwargs["BLOCK_M"], kwargs["BLOCK_N"]), (64, 1024))
+                expected_kernel = (
+                    "_layer_norm_fwd_1pass_kernel_npu"
+                    if case == "no gate"
+                    else "_layer_norm_fwd_persistent_hoist_kernel_npu"
+                )
+                self.assertEqual(name, expected_kernel)
+                self.assertEqual((kwargs["BLOCK_M"], kwargs["BLOCK_N"]), (bm, 1024))
 
         x = _FakeTensor((65, 1025), "float16")
         weight = _FakeTensor((1025,), "float16")
         z = _FakeTensor(x.shape, x.dtype)
         layer.layer_norm_fwd_npu(x, weight, None, 1e-5, z=z, norm_before_gate=False, is_rms_norm=True)
         name, _, _, kwargs = launches[-1]
-        self.assertEqual(name, "_layer_norm_fwd_1pass_kernel_npu")
-        self.assertEqual((kwargs["BLOCK_M"], kwargs["BLOCK_N"]), (64, 2048))
+        self.assertEqual(name, "_layer_norm_fwd_persistent_hoist_kernel_npu")
+        self.assertEqual((kwargs["BLOCK_M"], kwargs["BLOCK_N"]), (2, 2048))
         self.assertEqual(state["ub_getter_calls"], 6)
 
     def test_general_bn256_hoist_and_resource_guards(self):
@@ -872,8 +877,9 @@ class WrapperRouteTests(unittest.TestCase):
             state["ub_size"] = 196608
             before_ub_calls = state["ub_getter_calls"]
             call(65, columns=513)
-            self.assertEqual(launches[-1][1], (2, 1))
-            self.assertEqual(launches[-1][3]["BLOCK_M"], 64)
+            self.assertEqual(launches[-1][0], "_layer_norm_fwd_persistent_hoist_kernel_npu")
+            self.assertEqual(launches[-1][1], (17,))
+            self.assertEqual(launches[-1][3]["BLOCK_M"], 4)
             self.assertEqual(launches[-1][3]["BLOCK_N"], 1024)
             before_ub_calls += 1
             self.assertEqual(state["ub_getter_calls"], before_ub_calls)

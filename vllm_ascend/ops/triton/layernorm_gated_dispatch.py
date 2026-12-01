@@ -20,12 +20,11 @@ HOIST_BM_CAP = 32
 # The existing UB getter may supply its compatibility default, not SoC identity.
 # Larger reported capacities do not expand the calibrated budget or mode scope.
 CALIBRATED_UB_BYTES = 192 * 1024
-# Mode-family qualification ceilings, not a BASE kernel or UB-model width limit.
-# The general dtype/math/optional-input scope stops at BN512; separately validated
-# wide RMS modes below extend the candidates to BN1024 or BN8192.
-GENERAL_MAX_BLOCK_N = 512
-WIDE_FT_MAX_N_GROUP = 8192
-WIDE_FP16_BLOCK_N = 1024
+# Common qualification envelope; each route still needs a model-fitting BM.
+BASE_MAX_BLOCK_N = 8192
+# Keep BN8192 BASE-only as a conservative qualification policy. Lighter modes
+# can fit HOIST/BM1 in the model, so this cap is not a universal UB impossibility.
+HOIST_MAX_BLOCK_N = 4096
 
 # Effective working-set model in bytes, not exact compiler allocation or a bound:
 # F = 4*BM*BN (FP32 matrix), V = 4*BN (parameter vector), and C = dtype_size*BM*BN
@@ -47,7 +46,6 @@ UB_RESERVE_BYTES = 8 * 1024
 # Below one wave, S is a wave fraction, not iterations per active program.
 HOIST_QUARTER_WAVE_DIVISOR = 4
 _MAX_I32_OFFSET = (1 << 31) - 1
-WideRmsMode = Literal["bf16_post_gate", "fp16_pre_gate"]
 
 
 class DispatchConfigError(ValueError):
@@ -105,7 +103,7 @@ def _select_block_m(bn, element_size, has_gate, has_bias, norm_before_gate, *, h
         ):
             return bm
         bm //= 2
-    # In particular, HOIST BM1/BN8192 is excluded rather than clamped to BM1.
+    # Gated 16-bit HOIST at BN8192 is excluded rather than clamped to BM1.
     return None
 
 
@@ -138,7 +136,6 @@ def _select_layernorm_launch(
     runtime_p,
     *,
     ub_bytes: int | None = None,
-    wide_rms_mode: WideRmsMode | None = None,
     base_eligible: bool = False,
     hoist_eligible: bool = False,
     element_size: int = 2,
@@ -156,25 +153,7 @@ def _select_layernorm_launch(
         return fallback
 
     bn = 1 << (N_group - 1).bit_length()
-    general = base_eligible and bn <= GENERAL_MAX_BLOCK_N
-    general_hoist = hoist_eligible and bn <= GENERAL_MAX_BLOCK_N
-    post_rms = (
-        wide_rms_mode == "bf16_post_gate"
-        and bn <= WIDE_FT_MAX_N_GROUP
-        and element_size == 2
-        and has_gate
-        and not has_bias
-        and norm_before_gate
-    )
-    pre_rms = (
-        wide_rms_mode == "fp16_pre_gate"
-        and bn == WIDE_FP16_BLOCK_N
-        and element_size == 2
-        and has_gate
-        and not has_bias
-        and not norm_before_gate
-    )
-    if not (general or post_rms or pre_rms):
+    if not base_eligible or bn > BASE_MAX_BLOCK_N:
         return fallback
     strides = (N_group,) * (3 if has_gate else 2) if row_strides is None else row_strides
     if len(strides) != (3 if has_gate else 2):
@@ -183,7 +162,7 @@ def _select_layernorm_launch(
     base_bm = _select_block_m(bn, element_size, has_gate, has_bias, norm_before_gate, hoist=False)
     hoist_bm = (
         _select_block_m(bn, element_size, has_gate, has_bias, norm_before_gate, hoist=True)
-        if general_hoist or post_rms or pre_rms
+        if hoist_eligible and bn <= HOIST_MAX_BLOCK_N
         else None
     )
     if not _offsets_fit(M, bn, base_bm, strides):
