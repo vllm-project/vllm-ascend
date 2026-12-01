@@ -731,6 +731,28 @@ class DeepseekV4DecoderLayer(nn.Module):
         self.hc_attn_scale = nn.Parameter(torch.empty(3, dtype=torch.float32))
         self.hc_ffn_scale = nn.Parameter(torch.empty(3, dtype=torch.float32))
 
+        # Resolve this layer's AI-predictor capture site here. Must come
+        # after self.mlp is built — DeepseekV4MoE -> FusedMoE ->
+        # AscendMoERunner.__init__ registers the MoE layer with the offload
+        # manager, so its gate is only findable afterwards.
+        # depends on the method's layer_delta.
+        # delta=0 (mode2_har) captures the PRE-attention residual and targets this layer;
+        # delta=1 (mode2_prevhfr) captures the POST-attention residual
+        # and targets the next one.
+        self._predict_target_idx = None
+        self._predict_at_ffn = False
+        self._predict_driver = None
+        if not is_draft_layer and not getattr(self.mlp, "is_sequence_parallel", False):
+            from vllm_ascend.expert_offload.expert_predictor import get_driver
+
+            driver = get_driver()
+            if driver is not None:
+                moe_idx = driver.register_site(self.mlp.gate)
+                if moe_idx is not None:
+                    self._predict_target_idx = moe_idx + driver.layer_delta
+                    self._predict_at_ffn = driver.layer_delta > 0
+                    self._predict_driver = driver
+
     def rms_norm_cast(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Normalize once and provide the exact FP32 routing input."""
         if enable_custom_op():
@@ -762,7 +784,11 @@ class DeepseekV4DecoderLayer(nn.Module):
         llama_4_scaling: torch.Tensor | None = None,
         input_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        residual = hidden_states.clone()
+        # AI predictor — the `har` atom: the raw block input
+        if self._predict_driver is not None and not self._predict_at_ffn:
+            residual = torch.ops.vllm_ascend.expert_predictor_launch(self._predict_target_idx, hidden_states)
+        else:
+            residual = hidden_states.clone()
         full_num_tokens = positions.shape[0]
         hidden_states, post, comb = self.hc_pre(hidden_states, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base)
         hidden_states = self.input_layernorm(hidden_states)
@@ -777,8 +803,11 @@ class DeepseekV4DecoderLayer(nn.Module):
             hidden_states = sp_reduce_scatter(hidden_states)
 
         hidden_states = self.hc_post(hidden_states, residual, post, comb)
-
-        residual = hidden_states.clone()
+        # AI predictor — the `hfr` atom: the post-attention block input
+        if self._predict_driver is not None and self._predict_at_ffn:
+            residual = torch.ops.vllm_ascend.expert_predictor_launch(self._predict_target_idx, hidden_states)
+        else:
+            residual = hidden_states.clone()
         hidden_states, post, comb = self.hc_pre(hidden_states, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base)
         hidden_states, hidden_states_fp32 = self.rms_norm_cast(hidden_states)
         hidden_states = self.mlp(
@@ -880,16 +909,23 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         # permanently cost max_num_batched_tokens * hc_dim per rank.
         # Aligned with upstream DeepSeekV4 (see vllm PR #50312).
         spec_config = vllm_config.speculative_config
+        # Only the V1 runner's "mtp" path reads this buffer; DSpark consumes
+        # the three target-layer aux hidden states instead. Stashing for other
+        # methods is dead work that torch.compile turns into a full 4.9 GB
+        # TensorMove on every decode replay.
         self._needs_mtp_hidden_states = bool(
             get_pp_group().is_last_rank
             and spec_config is not None
-            and (spec_config.use_eagle() or spec_config.uses_draft_model())
+            and spec_config.method == "mtp"
         )
         self._mtp_buffer_shape = (
             vllm_config.scheduler_config.max_num_batched_tokens,
             hc_dim,
         )
         self._mtp_buffer_dtype = vllm_config.model_config.dtype
+        # Allocated lazily in forward (MTP only). Allocating it in __init__
+        # makes it a graph input and AOTAutograd then adds a full-buffer
+        # copy-back on every replay.
         self._mtp_hidden_buffer: torch.Tensor | None = None
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
@@ -1365,5 +1401,18 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
                         weight_loader(param, loaded_weight)
             if not is_fusion_moe_shared_experts_layer:
                 loaded_params.add(name)
+
+        # ReMoE router-gate override, at the tail of load_weights and
+        # nowhere else. Everything that derives a copy of the gate runs strictly
+        # later — vLLM's process_weights_after_loading (which creates
+        # gate.weight_fp32, the tensor shared_forward_impl actually routes with, and
+        # may re-lay-out gate.weight as FRACTAL_NZ) and then
+        # ExpertOffloadManager.register_gate_weights during _finalize_offload — so
+        # both pick up the new weights with no extra work.
+        gate_override_path = getattr(get_ascend_config(), "moe_gate_override_path", None)
+        if gate_override_path:
+            from vllm_ascend.models.moe_gate_override import apply_moe_gate_override
+
+            apply_moe_gate_override(self, params_dict, loaded_params, gate_override_path)
 
         return loaded_params

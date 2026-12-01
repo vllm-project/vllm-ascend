@@ -20,6 +20,7 @@
 import copy
 import gc
 import inspect
+import os
 import logging
 from contextlib import AbstractContextManager, nullcontext
 from types import NoneType
@@ -94,6 +95,8 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     plan_sparse_kv_offload_memory,
 )
 from vllm_ascend.distributed.parallel_state import init_ascend_model_parallel
+from vllm_ascend.expert_offload.cpu_affinity import plan_cpu_moe_affinity
+from vllm_ascend.expert_offload.graph_capacity import validate_requested_decode_capacity
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
 from vllm_ascend.utils import (
@@ -369,6 +372,15 @@ class NPUWorker(WorkerBase):
         self._weight_update_active = False
 
     def shutdown(self) -> None:
+        # model_runner.shutdown() moved to the top. It emits the
+        # decode-statistics summary, and vLLM's process manager SIGKILLs this
+        # process in the same second it sends SIGTERM — so only the first thing
+        # here is guaranteed to run.
+        if model_runner := getattr(self, "model_runner", None):
+            shutdown_fn = getattr(model_runner, "shutdown", None)
+            if callable(shutdown_fn):
+                shutdown_fn()
+
         if ensure_kv_transfer_shutdown is not None:
             ensure_kv_transfer_shutdown()
 
@@ -379,9 +391,9 @@ class NPUWorker(WorkerBase):
             weight_transfer_engine.shutdown()
 
         if model_runner := getattr(self, "model_runner", None):
-            shutdown_fn = getattr(model_runner, "shutdown", None)
-            if callable(shutdown_fn):
-                shutdown_fn()
+            offload_manager = getattr(model_runner, "offload_manager", None)
+            if offload_manager is not None:
+                offload_manager.close()
 
     def initialize_cache(self, num_gpu_blocks: int, num_cpu_blocks: int) -> None:
         self.cache_config.num_gpu_blocks = num_gpu_blocks
@@ -756,6 +768,59 @@ class NPUWorker(WorkerBase):
             self.torch_allocated / GiB_bytes,
         )
 
+    def read_memory_stats(self) -> dict:
+        """Return current/peak torch NPU memory stats plus KV pool size.
+
+        Callable from outside via: POST /collective_rpc
+        {"method": "read_memory_stats"}  (requires VLLM_SERVER_DEV_MODE=1).
+        Note: torch "allocated" includes the fully preallocated KV cache
+        pool; combine with the vllm:kv_cache_usage_perc metric to get the
+        actually-used KV bytes.
+        """
+        kv_pool_bytes = None
+        try:
+            seen = set()
+            uniq = []
+
+            def _collect(obj):
+                if isinstance(obj, torch.Tensor):
+                    if obj.untyped_storage().data_ptr() not in seen:
+                        seen.add(obj.untyped_storage().data_ptr())
+                        uniq.append(obj)
+                elif isinstance(obj, (list, tuple)):
+                    for o in obj:
+                        _collect(o)
+
+            _collect(list(self.model_runner.kv_caches))
+            kv_pool_bytes = sum(t.nbytes for t in uniq)
+        except Exception:
+            pass
+        num_gpu_blocks = getattr(self.vllm_config.cache_config,
+                                 "num_gpu_blocks", None)
+        kv_pool_tokens = (num_gpu_blocks * self.cache_config.block_size
+                          if num_gpu_blocks else None)
+        # Authoritative KV budget from the engine's own memory accounting
+        # (matches the startup log line "Available KV cache memory").
+        kv_budget_bytes = getattr(self, "available_kv_cache_memory_bytes", None)
+        return {
+            "allocated_gib": torch.npu.memory_allocated() / GiB_bytes,
+            "max_allocated_gib": torch.npu.max_memory_allocated() / GiB_bytes,
+            "reserved_gib": torch.npu.memory_reserved() / GiB_bytes,
+            "max_reserved_gib": torch.npu.max_memory_reserved() / GiB_bytes,
+            "kv_pool_gib": (kv_pool_bytes / GiB_bytes
+                            if kv_pool_bytes is not None else None),
+            "kv_pool_tokens": kv_pool_tokens,
+            "kv_pool_budget_gib": (kv_budget_bytes / GiB_bytes
+                                   if kv_budget_bytes is not None else None),
+        }
+
+    def reset_memory_stats(self) -> None:
+        """Reset torch peak memory counters; call between benchmark rounds.
+
+        Callable via: POST /collective_rpc {"method": "reset_memory_stats"}.
+        """
+        torch.npu.reset_peak_memory_stats()
+
     def execute_model(
         self,
         scheduler_output: "SchedulerOutput",
@@ -837,6 +902,17 @@ class NPUWorker(WorkerBase):
         return output
 
     def load_model(self) -> None:
+        cpu_moe = get_ascend_config().expert_offload_config.cpu_moe
+        if cpu_moe.enabled:
+            if not self.use_v2_model_runner and self.parallel_config.tensor_parallel_size == 1:
+                validate_requested_decode_capacity(
+                    cpu_moe.max_num_tokens, self.vllm_config, self.model_runner.uniform_decode_query_len
+                )
+            cpu_moe.startup_affinity = plan_cpu_moe_affinity(
+                cpu_moe,
+                resolve_physical_npu=lambda: current_platform.visible_device_id_to_physical_device_id(self.device.index),
+            )
+            logger.info("CPU MoE rank %s affinity plan: %s", self.local_rank, cpu_moe.startup_affinity)
         if self.vllm_config.model_config.enable_sleep_mode:
             allocator = CaMemAllocator.get_instance()
             assert allocator.get_current_usage() == 0, "Sleep mode can only be used for one instance per process."
@@ -954,6 +1030,28 @@ class NPUWorker(WorkerBase):
                 )
             except Exception as e:
                 logger.warning("Bind cpus failed in rank%s: %s Skip binding cpu.", self.local_rank, e)
+
+        # Add decode statistics. This is the last hook before real traffic
+        # in BOTH regimes (eager & graph), so everything above it — profile_run, the _dummy_run
+        # warmups, graph capture and profile_cudagraph_memory — contributes no samples.
+        from vllm_ascend.expert_offload.decode_stats import get_decode_stats
+
+        _decode_stats = get_decode_stats()
+        if _decode_stats is not None:
+            # hand over the run header before arming, so the periodic
+            # artifacts written during the run carry the run/offload
+            # configuration and not just the metric table. Guarded because
+            # nothing about the statistics should be able to fail a warmup.
+            try:
+                _decode_stats.set_header(self.model_runner._build_decode_stats_header())
+            except Exception:
+                logger.warning("[DECODE-STATS] could not build the run header; interim artifacts will omit it")
+            _decode_stats.activate()
+            from vllm_ascend.expert_offload.benchmark_counters import get_route_counters
+            route_counters = get_route_counters()
+            if route_counters is not None:
+                route_counters.set_forward(0, False)
+                route_counters.publish()
 
         # Reset the seed to ensure that the random state is not affected by
         # the model initialization and profiling.

@@ -19,6 +19,7 @@
 
 import logging
 import math
+import os
 import sys
 import time
 from collections import defaultdict, deque
@@ -161,6 +162,18 @@ from vllm_ascend.eplb.adaptor.vllm_adaptor import VllmEplbAdaptor
 from vllm_ascend.eplb.core.eplb_device_transfer_loader import D2DExpertWeightLoader
 from vllm_ascend.eplb.core.eplb_worker import EplbProcess
 from vllm_ascend.eplb.eplb_updator import EplbUpdator
+from vllm_ascend.expert_offload.decode_stats import get_decode_stats
+from vllm_ascend.expert_offload.graph_capacity import (
+    needs_eager_expert_loading,
+    validate_graph_channel_capacity,
+    validate_graph_token_capacity,
+)
+from vllm_ascend.expert_offload.benchmark_counters import get_route_counters
+from vllm_ascend.expert_offload.expert_offload_manager import (
+    get_expert_offload_manager,
+    has_expert_offload_manager,
+    maybe_init_expert_offload_manager,
+)
 from vllm_ascend.model_executor.offloader import create_offloader
 from vllm_ascend.models.deepseek_v41.cache_config import (
     is_deepseek_v41_cache,
@@ -380,10 +393,10 @@ class NPUModelRunner(GPUModelRunner):
         )
         self.group_len = self._make_buffer(
             vllm_config.scheduler_config.max_num_batched_tokens , dtype=torch.int32
-        )        
+        )
         self.group_key_idx = self._make_buffer(
            vllm_config.scheduler_config.max_num_batched_tokens , dtype=torch.int32
-        )        
+        )
         self.group_key_cache_idx = self._make_buffer(
             vllm_config.scheduler_config.max_num_batched_tokens, dtype=torch.int32
         )
@@ -413,6 +426,11 @@ class NPUModelRunner(GPUModelRunner):
         self.use_score_encoder_cache = is_score_encoder_cache_manager(self.vllm_config)
 
         self.kvpp = KVPPRuntime()
+
+        if self.ascend_config.expert_offload_config.expert_offload:
+            maybe_init_expert_offload_manager(self.vllm_config)
+            if has_expert_offload_manager():
+                self.offload_manager = get_expert_offload_manager()
 
         # Dump / PrecisionDebugger configuration now comes from AscendConfig
         dump_cfg = self.ascend_config.dump_config_path
@@ -453,7 +471,7 @@ class NPUModelRunner(GPUModelRunner):
         self.enable_sparse_li_c8 = vllm_config.attention_config.indexer_kv_dtype in ["fp8", "int8"]
         if self.enable_sparse_li_c8:
             self.c8_k_cache_dtype = kv_cache_dtype_str_to_dtype(
-                vllm_config.attention_config.indexer_kv_dtype, 
+                vllm_config.attention_config.indexer_kv_dtype,
                 vllm_config.model_config
             )
             if self.c8_k_cache_dtype == torch.float8_e4m3fn:
@@ -462,7 +480,7 @@ class NPUModelRunner(GPUModelRunner):
                 self.c8_k_scale_cache_dtype = torch.float16
         if self.enable_sparse_sfa_c8:
             self.c8_cache_dtype = kv_cache_dtype_str_to_dtype(
-                vllm_config.cache_config.cache_dtype, 
+                vllm_config.cache_config.cache_dtype,
                 vllm_config.model_config
             )
 
@@ -484,6 +502,23 @@ class NPUModelRunner(GPUModelRunner):
                 device="cpu",
                 pin_memory=self.pin_memory,
             )
+
+            # Side-stream host mirror of num_rejected_tokens_gpu (int32 to match
+            # the device tensor produced by prepare_inputs_padded). The draft
+            # FIA forward entry synchronizes this copy before subtracting the
+            # per-request reject count from seq_lens_list, overlapping the D2H
+            # with metadata build and the early draft forward.
+            self.num_rejected_tokens_cpu = torch.empty(
+                self.max_num_reqs,
+                dtype=torch.int32,
+                device="cpu",
+                pin_memory=self.pin_memory,
+            )
+            self.num_rejected_tokens_event = torch.npu.Event()
+            self.num_rejected_tokens_copy_stream = torch.npu.Stream()
+
+        # pending record for deferred speculative-decoding statistics
+        self._spec_stats_pending: tuple[list[int], int] | None = None
 
         try:
             self.dcp_size = get_dcp_group().world_size
@@ -2249,7 +2284,7 @@ class NPUModelRunner(GPUModelRunner):
         # _copy_draft_token_ids_to_cpu()/take_draft_token_ids(), and the
         # scheduler output is updated by EngineCore in its own process
         # (Scheduler.update_draft_token_ids_in_output). Nothing below mutates
-        # scheduler_output in the worker, so no copy is needed. 
+        # scheduler_output in the worker, so no copy is needed.
         pp_group = get_pp_group()
         if pp_group.world_size > 1 and not pp_group.is_last_rank:
             cached_reqs = scheduler_output.scheduled_cached_reqs
@@ -2536,6 +2571,17 @@ class NPUModelRunner(GPUModelRunner):
             get_pp_group().is_last_rank or self.broadcast_pp_output
         )
         active_device_metadata_executor = self._prepare_device_metadata_for_forward(cudagraph_mode)
+        _route_counters = get_route_counters()
+        if _route_counters is not None:
+            _route_counters.set_forward(
+                scheduler_output.total_num_scheduled_tokens,
+                self.attn_state in (AscendAttentionState.DecodeOnly, AscendAttentionState.SpecDecoding))
+        # tell the statistics collector whether this forward is a decode step.
+        _stats = get_decode_stats()
+        if _stats is not None:
+            _stats.set_step_kind(
+                self.attn_state in (AscendAttentionState.DecodeOnly,
+                                    AscendAttentionState.SpecDecoding))
         with (
             record_function_or_nullcontext("forward"),
             set_ascend_forward_context(
@@ -2874,6 +2920,12 @@ class NPUModelRunner(GPUModelRunner):
             spec_decode_metadata,
         )
 
+        # Capture speculative-decoding acceptance for the end-of-run summary
+        self._record_spec_decode_stats(spec_decode_metadata, valid_sampled_token_ids, invalid_req_indices)
+        route_counters = get_route_counters()
+        if route_counters is not None:
+            route_counters.publish()
+
         with record_function_or_nullcontext("draft_token"):
             if self.speculative_config:
                 if not early_pp_padded_drafter:
@@ -3184,6 +3236,234 @@ class NPUModelRunner(GPUModelRunner):
             invalid_req_indices,
         )
 
+    def _spec_stats_eligible(self, spec_decode_metadata, invalid_req_indices):
+        """Rows that count toward this step's speculative-decoding sample.
+
+        Eligible = the request actually drafted (proposed > 0) and its sampled
+        tokens were not discarded. A step where nothing drafted — the first decode
+        step after a prefill, for instance — yields None and contributes no sample,
+        matching vLLM's convention of counting only real drafting events
+        (https://docs.vllm.ai/en/stable/api/vllm/v1/spec_decode/metrics/).
+
+        Returns (row_indices, proposed_total) or None.
+        """
+        if spec_decode_metadata is None:
+            return None
+        num_draft_tokens = spec_decode_metadata.num_draft_tokens
+        discarded = {int(i) for i in invalid_req_indices}
+        indices = [
+            i for i in range(len(num_draft_tokens))
+            if int(num_draft_tokens[i]) > 0 and i not in discarded
+        ]
+        if not indices:
+            return None
+        return indices, sum(int(num_draft_tokens[i]) for i in indices)
+
+    def _harvest_async_spec_stats(self, stats, blocking: bool = True) -> None:
+        """Record the PREVIOUS step's acceptance from the engine's pinned buffer.
+
+        `valid_sampled_token_count_cpu[i]` is the number of valid sampled tokens
+        for request i, i.e. 1 + accepted drafts. The copy that fills it was
+        launched a full step ago on a side stream, so waiting on its event is a
+        no-op in steady state — this is the same reasoning, and the same event,
+        that `_correct_optimistic_seq_lens_cpu` relies on (see its docstring).
+        That is why the statistics need no device accumulator and add no sync.
+
+        """
+        pending = self._spec_stats_pending
+        self._spec_stats_pending = None
+        if pending is None:
+            return
+        counts_cpu = self.valid_sampled_token_count_cpu
+        event = self.valid_sampled_token_count_event
+        if counts_cpu is None or event is None:
+            return
+        if blocking:
+            event.synchronize()
+        else:
+            query = getattr(event, "query", None)
+            if not callable(query) or not query():
+                # Not signalled, or no query() on this torch_npu: drop one sample.
+                return
+        counts = counts_cpu.numpy()
+        indices, proposed_total = pending
+        accepted_total = 0
+        for i in indices:
+            if i >= counts.shape[0]:
+                # The batch shrank between the two steps. Drop the whole sample
+                # rather than attribute a count to the wrong request.
+                return
+            accepted_total += max(0, int(counts[i]) - 1)
+        stats.record_spec_step_totals(
+            accepted=accepted_total,
+            proposed=proposed_total,
+            n_drafts=len(indices),
+        )
+        route_counters = get_route_counters()
+        if route_counters is not None:
+            route_counters.record_spec(accepted_total, proposed_total, len(indices))
+
+    def _record_spec_decode_stats(self, spec_decode_metadata,
+                                  valid_sampled_token_ids,
+                                  invalid_req_indices) -> None:
+        """Record one step's speculative-decoding acceptance.
+
+        Two paths, neither of which adds synchronisation:
+
+        * async scheduling — `_bookkeeping_sync` sets `valid_sampled_token_ids = []`
+          and the per-request accepted counts never reach the host through it, so
+          the sample is taken from the engine's own pinned count buffer, deferred
+          by one step (harvest N-1 here, stash N for the next call).
+        * sync scheduling — `valid_sampled_token_ids` is already a host list whose
+          D2H has happened, so the sample is taken immediately.
+        """
+        stats = get_decode_stats()
+        if stats is None or not stats.collecting:
+            self._spec_stats_pending = None
+            return
+
+        if self.use_async_scheduling:
+            self._harvest_async_spec_stats(stats)
+            self._spec_stats_pending = self._spec_stats_eligible(
+                spec_decode_metadata, invalid_req_indices)
+            return
+
+        # Sync path. Discarded requests already have their entry cleared here, so
+        # an empty list is the discard test and `invalid_req_indices` is empty.
+        eligible = self._spec_stats_eligible(spec_decode_metadata,
+                                             invalid_req_indices)
+        if eligible is None or not valid_sampled_token_ids:
+            return
+        indices, _proposed_total = eligible
+        num_draft_tokens = spec_decode_metadata.num_draft_tokens
+        accepted_total = 0
+        proposed_total = 0
+        n_drafts = 0
+        for i in indices:
+            if i >= len(valid_sampled_token_ids):
+                break
+            sampled = valid_sampled_token_ids[i]
+            if not sampled:
+                continue
+            accepted_total += max(0, len(sampled) - 1)  # minus the bonus token
+            proposed_total += int(num_draft_tokens[i])
+            n_drafts += 1
+        stats.record_spec_step_totals(
+            accepted=accepted_total,
+            proposed=proposed_total,
+            n_drafts=n_drafts,
+        )
+        route_counters = get_route_counters()
+        if route_counters is not None:
+            route_counters.record_spec(accepted_total, proposed_total, n_drafts)
+
+    def _build_decode_stats_header(self) -> dict:
+        """Run-configuration header for the statistics summary.
+
+        Every lookup is defensive: this runs at shutdown, possibly during a
+        partially torn-down process, and a missing attribute must not cost the
+        whole summary. The header is what makes an archived summary
+        self-describing, so it is worth carrying.
+        """
+        lines = []
+        try:
+            regime = "eager" if self.model_config.enforce_eager else (
+                "graph" if getattr(self, "use_aclgraph", False) else "eager")
+            spec = self.speculative_config
+            lines.append(
+                f"run      : model={os.path.basename(str(self.model_config.model))} "
+                f"quant={self.model_config.quantization} regime={regime} "
+                f"tp={self.parallel_config.tensor_parallel_size} "
+                f"max_num_seqs={self.max_num_reqs} "
+                f"max_model_len={self.max_model_len} "
+                f"mtp={f'on(k={self.num_spec_tokens})' if spec else 'off'}")
+        except Exception:
+            pass
+        manager = getattr(self, "offload_manager", None)
+        if manager is not None:
+            try:
+                config = manager.offload_config
+                prefetch_label = f"on(num={config.expert_prefetch_num})" if config.expert_prefetch_enabled else "off"
+                subst_label = (
+                    f"on({config.expert_substitution_threshold:.3f})"
+                    if config.expert_substitution_enabled else "off"
+                )
+                lines.append(
+                    f"offload  : device_experts={manager.num_device_experts}"
+                    f"/{manager.num_total_experts} topk={manager.topk} "
+                    f"threshold={manager.offload_threshold} "
+                    f"policy={'lrc' if config.cache_policy_enabled else 'off'} "
+                    f"prefetch={prefetch_label} "
+                    f"subst={subst_label} "
+                    f"multi_card={config.enable_multi_card} "
+                    f"debug={config.moe_offload_debug}")
+                # the decode/prefill split is decided on MoE token ROWS, and
+                # AllGatherCommImpl concatenates every DP rank's rows before the
+                # MoE — so the count compared against offload_threshold is
+                # seqs x (1 + spec) x dp, not the batch size.
+                dp_size = self.parallel_config.data_parallel_size
+                per_req = 1 + (self.num_spec_tokens if self.speculative_config
+                               else 0)
+                moe_tokens = self.max_num_reqs * per_req * dp_size
+                paging = moe_tokens <= manager.offload_threshold
+                lines.append(
+                    f"decode   : moe_rows/step={moe_tokens} "
+                    f"(seqs={self.max_num_reqs} x {per_req} x dp={dp_size}) "
+                    f"threshold={manager.offload_threshold} -> "
+                    f"{'paging' if paging else 'PREFILL-POOL (no statistics)'}")
+                if not paging:
+                    logger.warning_once(
+                        "[DECODE-STATS] moe token rows/step=%d exceeds "
+                        "offload_threshold=%d: every decode step takes the "
+                        "prefill-pool path, so there is no paging, no prefetch "
+                        "and no cache statistics. Raise num_device_experts to "
+                        ">= %d, or lower max_num_seqs / num_speculative_tokens / "
+                        "data_parallel_size.",
+                        moe_tokens, manager.offload_threshold,
+                        moe_tokens * manager.topk)
+            except Exception:
+                pass
+        else:
+            lines.append("offload  : disabled (spec-decode statistics only)")
+        return {"lines": lines}
+
+    def shutdown(self) -> None:
+        """Emit the decode-statistics summary, then hand off to the parent.
+
+        ORDER IS THE WHOLE POINT HERE. vLLM's APIServer process manager SIGKILLs
+        the EngineCore in the same second it sends SIGTERM (`timeout=0s`,
+        `utils.py:626 force killing remaining processes`), so this method gets a
+        sub-second budget and only the first thing in it is guaranteed to run.
+        The statistics are the only work here that cannot be redone, so they go
+        first; the parent's teardown — KV connector, graph pools, threads, any of
+        which can take longer than the budget — goes last. The previous version
+        had `parent_shutdown()` ahead of `summarize()` and lost the summary of
+        every run because of it.
+
+        Still best effort: the collector also flushes periodically during the run,
+        which is what actually guarantees an artifact exists.
+        """
+        logger.info("[DECODE-STATS] model runner shutdown: flushing statistics")
+        stats = get_decode_stats()
+        if stats is not None:
+            try:
+                if self.use_async_scheduling:
+                    # CHANGE: non-blocking. Losing the final step's acceptance
+                    # sample costs one sample out of hundreds; blocking here could
+                    # cost the entire summary.
+                    self._harvest_async_spec_stats(stats, blocking=False)
+            except Exception:
+                logger.exception("[DECODE-STATS] final spec-decode harvest failed")
+            try:
+                stats.summarize(self._build_decode_stats_header())
+            except Exception:
+                logger.exception(
+                    "[EXPERT-OFFLOAD-FINAL] failed to emit decode statistics")
+
+        parent_shutdown = getattr(super(), "shutdown", None)
+        if callable(parent_shutdown):
+            parent_shutdown()
+
     def _update_full_graph_params_if_needed(
         self,
         forward_context: ForwardContext,
@@ -3450,6 +3730,18 @@ class NPUModelRunner(GPUModelRunner):
             )
 
         cudagraph_mode, batch_descriptor = dispatch_cudagraph(num_tokens_padded, use_cascade_attn or has_encoder_output)
+        manager = getattr(self, "offload_manager", None)
+        if (
+            force_uniform_decode is None
+            and cudagraph_mode != CUDAGraphMode.NONE
+            and self.parallel_config.data_parallel_size == 1
+            and needs_eager_expert_loading(manager, batch_descriptor.num_tokens)
+        ):
+            # Oversized single-card batches use the eager full-layer pool.
+            # Capture still builds dummy graphs, but live dispatch must never
+            # replay one that skipped the Python full-layer load.
+            force_eager = True
+            cudagraph_mode, batch_descriptor = dispatch_cudagraph(num_tokens_padded)
         num_tokens_padded = batch_descriptor.num_tokens
         if enable_sp(self.vllm_config):
             assert batch_descriptor.num_tokens % self.vllm_config.parallel_config.tensor_parallel_size == 0, (
@@ -4327,6 +4619,9 @@ class NPUModelRunner(GPUModelRunner):
             active_device_metadata_executor = self._prepare_device_metadata_for_forward(cudagraph_runtime_mode)
             self.kvpp.prepare_forward(False)
 
+            _stats = get_decode_stats()
+            if _stats is not None:
+                _stats.set_step_kind(False)
             with set_ascend_forward_context(
                 attn_metadata,
                 self.vllm_config,
@@ -4415,10 +4710,23 @@ class NPUModelRunner(GPUModelRunner):
         if self.max_num_tokens > mc2_tokens_capacity and select_moe_comm_method(
             mc2_tokens_capacity, self.vllm_config
         ) in {MoECommType.MC2, MoECommType.FUSED_MC2}:
-            # Use a call-scoped bypass because skip_compiled would require runner-specific ForwardContext plumbing.
+            # Disable prefill pool during profile run — the kernel is
+            # configured for decode expert counts and cannot handle
+            # full-expert-count prefill tensors.
+            if hasattr(self, 'offload_manager'):
+                self.offload_manager._skip_prefill = True
             with disable_compilation(self.get_model()):
                 self._dummy_run(mc2_tokens_capacity, with_prefill=True, is_profile=True)
+            if hasattr(self, 'offload_manager'):
+                self.offload_manager._skip_prefill = False
+        # Offload: disable prefill pool during the framework profile_run (the
+        # kernel is configured for decode expert counts). pcp max_num_tokens
+        # splitting is handled by the framework's profile_run itself.
+        if hasattr(self, 'offload_manager'):
+            self.offload_manager._skip_prefill = True
         super().profile_run()
+        if hasattr(self, 'offload_manager'):
+            self.offload_manager._skip_prefill = False
 
     def eplb_warmup(self):
         if self.dynamic_eplb and not self.is_eplb_warmuped:
@@ -4487,6 +4795,16 @@ class NPUModelRunner(GPUModelRunner):
                 if "sink" in name:
                     self._has_sinks = True
                     break
+
+            # ReMoE Check: get_model() has now run load_weights (which applied the
+            # gate override) AND process_weights_after_loading (which derived
+            # gate.weight_fp32 from it). Assert the two agree here — a no-op unless
+            # moe_gate_override_path is set
+            from vllm_ascend.models.moe_gate_override import verify_moe_gate_override
+            verify_moe_gate_override(self.model)
+
+            if hasattr(self, 'offload_manager'):
+                self._finalize_offload_setup()
             if self.drafter:
                 logger.info("Loading drafter model...")
                 with get_tp_context(self.drafter):
@@ -4656,6 +4974,13 @@ class NPUModelRunner(GPUModelRunner):
             self._debugger_started = False
 
         self.debugger.step(**kwargs)
+
+    def _finalize_offload_setup(self):
+        """Post-weight-loading finalization for expert offload."""
+        t_a = time.perf_counter()
+        self.offload_manager._finalize_offload(self.model)
+        t_b = time.perf_counter()
+        logger.info("offload finalize: %.1fs", t_b - t_a)
 
     def initialize_kv_cache(
         self,
@@ -6288,6 +6613,15 @@ class NPUModelRunner(GPUModelRunner):
             for _, descs in capture_descs
             for desc in descs
         })
+        cpu_moe = get_ascend_config().expert_offload_config.cpu_moe
+        if cpu_moe.enabled:
+            validate_graph_token_capacity(
+                cpu_moe.max_num_tokens,
+                capture_sizes,
+                stage="resolved",
+                query_len=self.uniform_decode_query_len,
+                max_num_seqs=self.max_num_reqs,
+            )
 
         # NOTE: Since aclgraph_batch_sizes cannot be determined until here,
         # we set the graph params right before initializing the keys.
@@ -6296,8 +6630,33 @@ class NPUModelRunner(GPUModelRunner):
             if self.speculative_config:
                 set_draft_graph_params(capture_sizes)
 
+    def profile_cudagraph_memory(self) -> int:
+        parent_module_name = _get_gpu_model_runner_module_name(self)
+        # This runs a throwaway eager forward (npugraph_ex fx_run_eagerly) on
+        # dummy inputs to estimate graph memory. Expert weights aren't
+        # reactively loaded yet → GMM yields NaN hidden_states → prefetch
+        # prediction degenerates to [0..topk] and would fire wasteful H2D
+        # copies + pollute the expert cache. Skip prefetch side-effects for
+        # the whole estimate, same as profile_run. The real graph used at
+        # decode is captured/replayed elsewhere with _skip_prefill=False.
+        if hasattr(self, 'offload_manager'):
+            self.offload_manager._skip_prefill = True
+        try:
+            with _torch_cuda_wrapper(), _replace_gpu_model_runner_function_wrapper(parent_module_name):
+                result = GPUModelRunner.profile_cudagraph_memory(self)
+        finally:
+            if hasattr(self, 'offload_manager'):
+                self.offload_manager._skip_prefill = False
+
+        return result
+
     def capture_model(self) -> int:
         """Capture NPU graphs and return actual graph pool memory bytes consumed."""
+        if get_ascend_config().expert_offload_config.cpu_moe.enabled:
+            capture_descs = self.cudagraph_dispatcher.get_capture_descs()
+            validate_graph_channel_capacity(
+                sum(len(descs) for _, descs in capture_descs), self.offload_manager
+            )
         parent_module_name = _get_gpu_model_runner_module_name(self)
         self._engram_capture_active = True
         try:

@@ -25,6 +25,7 @@ from vllm.distributed.utils import is_weak_contiguous
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import FusedMoERouter, RoutedExperts
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import UnquantizedFusedMoEMethod
 from vllm.model_executor.utils import replace_parameter
@@ -43,6 +44,43 @@ from vllm_ascend.ops.fused_moe.moe_comm_method import AllGatherCommImpl, FusedEx
 from vllm_ascend.ops.fused_moe.moe_utils import get_moe_num_logical_experts
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, maybe_trans_nz
+
+
+def _prepare_expert_offload_before_super(layer_name, moe_config, quant_config, expert_map_manager) -> int | None:
+    """Apply pre-super offload capacity and return the allocated slot count."""
+    cfg = get_ascend_config().expert_offload_config
+    if (moe_config is None or expert_map_manager is None
+            or not cfg.expert_offload or quant_config is None
+            or "mtp" in layer_name.split(".")):
+        return
+    if moe_config.ep_size != 1:
+        return
+    try:
+        from vllm_ascend.expert_offload.expert_offload_manager import (
+            get_expert_offload_manager,
+            has_expert_offload_manager,
+        )
+
+        if not has_expert_offload_manager():
+            return
+        manager = get_expert_offload_manager()
+    except (ImportError, AssertionError):
+        return
+    layer_idx = len(manager.moe_layers)
+    total = int(moe_config.num_logical_experts)
+    slots = int(cfg.num_device_experts_for_layer(layer_idx))
+    if not 0 < slots < total or int(moe_config.num_local_experts) != total:
+        return
+    expert_map = torch.full((total,), -1, dtype=torch.int32)
+    expert_map[:slots] = torch.arange(slots, dtype=torch.int32)
+    expert_map_manager._local_num_experts = slots
+    expert_map_manager._expert_map = expert_map
+    moe_config.num_local_experts = slots
+    logger.info_once(
+        "[EXPERT-OFFLOAD] pre-super allocation: layer=%s logical_experts=%d device_slots=%d",
+        layer_name, total, slots,
+    )
+    return slots
 
 
 class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
@@ -384,6 +422,17 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         **kwargs,
     ):
         object.__setattr__(self, "tid2eid", tid2eid)
+        if len(args) >= 3:
+            offload_capacity = _prepare_expert_offload_before_super(
+                args[0], args[2], args[3] if len(args) > 3 else kwargs.get("quant_config"),
+                args[4] if len(args) > 4 else kwargs.get("expert_map_manager"),
+            )
+        else:
+            offload_capacity = _prepare_expert_offload_before_super(
+                kwargs.get("layer_name", ""), kwargs.get("moe_config"),
+                kwargs.get("quant_config"), kwargs.get("expert_map_manager"),
+            )
+        object.__setattr__(self, "_offload_preallocated_capacity", offload_capacity)
         super().__init__(*args, **kwargs)
         if self.quant_config is None:
             # Preserve the pre-refactor BF16 lifecycle: let upstream create
@@ -414,6 +463,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         if not self._use_v2_model_runner:
             self.init_eplb(n_shared_experts)
         self.return_with_event = False
+        self._init_expert_offload()
 
         runner_type = getattr(vllm_config.model_config, "runner_type", None)
         if runner_type is None:
@@ -422,6 +472,154 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             if vllm_config.model_config.runner_type == "draft":
                 draft_model_config = vllm_config.speculative_config.draft_model_config
                 draft_model_config.draft_moe_quant_type = self.quant_type
+
+    def _init_expert_offload(self):
+        self.enable_expert_offload = False
+        self.enable_multi_card = False
+        cfg = get_ascend_config().expert_offload_config
+        if not cfg.expert_offload:
+            return
+        from vllm_ascend.expert_offload import ExpertOffloadManager
+        from vllm_ascend.expert_offload.utils import (
+            init_expert_offload_config,
+            init_log2phy_for_offload,
+            init_log2phy_for_offload_multi_card,
+        )
+
+        cfg = get_ascend_config().expert_offload_config
+        self.enable_expert_offload = False
+        self.enable_multi_card = False
+        if "mtp" in self.layer_name.split(".") or self.quant_type == QuantType.NONE:
+            return
+        if cfg.cpu_moe.enabled and (
+            self.activation != MoEActivation.SILU
+            or self.moe_config.swiglu_limit != 10.0
+            or self.apply_router_weight_on_input
+        ):
+            raise ValueError(
+                f"CPU MoE layer {self.layer_name!r} requires SwiGLU with clamp=10 "
+                "and route weighting on the expert output"
+            )
+        mgr = ExpertOffloadManager.get_instance() if cfg.expert_offload else None
+        layer_idx = len(mgr.moe_layers) if mgr is not None else 0
+        self.enable_expert_offload, _, capacity = init_expert_offload_config(
+            cfg, self.moe_config.num_logical_experts, layer_idx
+        )
+        self.enable_expert_offload = self.enable_expert_offload and self.quant_type != QuantType.NONE
+        self.enable_multi_card = False
+        if not self.enable_expert_offload:
+            return
+        if self._use_v2_model_runner or self.dynamic_eplb:
+            raise ValueError("Expert offload requires the v1 model runner with dynamic EPLB disabled")
+        mgr = ExpertOffloadManager.get_instance()
+        self.offload_layer_idx = len(mgr.moe_layers)
+        self.global_num_experts = self.moe_config.num_logical_experts
+        self.enable_multi_card = cfg.enable_multi_card and self.moe_config.ep_size > 1
+        slots = capacity
+        if self.enable_multi_card:
+            if slots % self.moe_config.ep_size:
+                raise ValueError("num_device_experts must be divisible by the expert parallel size")
+            slots //= self.moe_config.ep_size
+            self.log2phy = init_log2phy_for_offload_multi_card(
+                self.global_num_experts, slots, self.moe_config.ep_size, self.ep_rank
+            )
+            self.ascend_expert_map = torch.arange(capacity, dtype=torch.int32)
+        else:
+            self.log2phy = init_log2phy_for_offload(self.global_num_experts, slots)
+            # IDs are physical slots by the time AllGather dispatch runs.
+            # The no-map path uses this layer's resident capacity.
+            self.ascend_expert_map = None
+        self.moe_config.num_local_experts = slots
+        self._wrap_weight_loader_for_offload()
+        self.quant_method.create_weights(
+            layer=self,
+            num_experts=slots,
+            hidden_size=self.moe_config.hidden_dim,
+            intermediate_size_per_partition=self.moe_config.intermediate_size_per_partition,
+            params_dtype=self.params_dtype,
+            weight_loader=self.weight_loader,
+            unpadded_hidden_size=self.moe_config.hidden_dim_unpadded,
+            global_num_experts=self.moe_config.num_experts,
+        )
+        mgr.init_layer_cpu_buffers(self, self.offload_layer_idx)
+        from vllm_ascend.expert_offload.cpu_backend.wiring import attach_or_defer_cpu_expert_backend
+
+        attach_or_defer_cpu_expert_backend(
+            mgr,
+            routed_experts=self,
+            layer_name=self.layer_name,
+            moe_config=self.moe_config,
+            cpu_moe_config=cfg.cpu_moe,
+            enable_multi_card=self.enable_multi_card,
+            tp_size=get_current_vllm_config().parallel_config.tensor_parallel_size,
+        )
+
+    def _wrap_weight_loader_for_offload(self):
+        """Wrap weight_loader to intercept w13/w2 weights and store them on CPU.
+
+        Also intercepts scale/offset parameters for quantized models (W8A8).
+        Uses weight_name substring matching to distinguish param types:
+        - "weight_scale" → scale params
+        - "weight_offset" → offset params
+        - otherwise → weight params
+        """
+        from vllm_ascend.expert_offload import ExpertOffloadManager
+
+        mgr = ExpertOffloadManager.get_instance()
+        layer_moe_idx = self.offload_layer_idx
+        # v0.25.1: weight_loader lives on routed_experts (RoutedExperts), not the
+        # runner. Wrap it there so checkpoint loading of expert params (which hold
+        # a reference to routed_experts.weight_loader set at create_weights time)
+        # goes through the offload interceptor. Re-create weights after this so
+        # the new params capture the wrapped loader.
+        orig_wl = self.weight_loader
+        # ndev = per-rank device slot count (== device weight dim0). The loader
+        # fills the device weight with experts [0, ndev); num_device_experts is
+        # the TOTAL slot count, so divide by ep_size. ep_size=1 (single-card) is
+        # a no-op. CPU buffer still gets ALL experts (loaded above this guard).
+        ndev = mgr.offload_config.num_device_experts_for_rank(
+            layer_moe_idx, mgr.ep_size if self.enable_multi_card else 1
+        )
+
+        def _offload_weight_loader(param, loaded_weight, weight_name, shard_id, expert_id, **kwargs):
+            # --- Handle scale/offset/scale_bias params (quantized models) ---
+            if "weight_scale" in weight_name:
+                mgr._load_scale_shard(
+                    layer_moe_idx,
+                    expert_id,
+                    "w13_weight_scale" if shard_id in ("w1", "w3") else "w2_weight_scale",
+                    shard_id,
+                    loaded_weight,
+                )
+            elif "weight_offset" in weight_name:
+                mgr._load_scale_shard(
+                    layer_moe_idx,
+                    expert_id,
+                    "w13_weight_offset" if shard_id in ("w1", "w3") else "w2_weight_offset",
+                    shard_id,
+                    loaded_weight,
+                )
+            elif "scale_bias" in weight_name:
+                mgr._load_scale_shard(
+                    layer_moe_idx,
+                    expert_id,
+                    "w13_scale_bias" if shard_id in ("w1", "w3") else "w2_scale_bias",
+                    shard_id,
+                    loaded_weight,
+                )
+            else:
+                # --- Handle weight params (existing logic) ---
+                if shard_id in ("w1", "w3"):
+                    mgr.load_w13(layer_moe_idx, expert_id, loaded_weight, shard_id)
+                elif shard_id == "w2":
+                    mgr.load_w2(layer_moe_idx, expert_id, loaded_weight)
+                # Only load to device if expert_id < num_device_experts
+            local_id = self._map_global_expert_id_to_local_expert_id(expert_id)
+            if 0 <= local_id < ndev:
+                orig_wl(param, loaded_weight, weight_name, shard_id, expert_id, **kwargs)
+            return True if kwargs.get("return_success", False) else None
+
+        self.weight_loader = _offload_weight_loader
 
     def get_expert_weights(self) -> Iterable[torch.Tensor]:
         try:
@@ -464,6 +662,19 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         self.moe_instance_id = AscendRoutedExperts.moe_counter
 
         eplb_config = get_ascend_config().eplb_config
+        offload_capacity = getattr(self, "_offload_preallocated_capacity", None)
+        if offload_capacity is not None and (
+            self.moe_config.ep_size != 1
+            or eplb_config.dynamic_eplb
+            or eplb_config.expert_map_path
+            or self.mix_placement
+            or eplb_config.num_redundant_experts
+            or self.moe_config.num_experts != self.moe_config.num_logical_experts
+        ):
+            raise ValueError(
+                "Preallocated expert offload requires single-card static placement "
+                "without redundant experts, an EPLB expert map, or mixed shared experts."
+            )
 
         # The upstream FusedMoEFactory factory has already included redundant expert
         # slots in moe_config and allocated RoutedExperts weights accordingly.
@@ -500,6 +711,10 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         expected_local_num_experts = (
             placement_moe_config.num_experts + self.global_redundant_expert_num
         ) // self.moe_config.ep_size
+        if offload_capacity is not None:
+            # Offload retains every logical expert on the host but allocates
+            # only resident NPU slots. _init_expert_offload builds log2phy next.
+            expected_local_num_experts = offload_capacity
         if local_num_experts != expected_local_num_experts:
             raise ValueError(
                 "EPLB local expert capacity mismatch: "
@@ -555,8 +770,21 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
 
     def _get_quant_method(self, prefix, quant_config, moe_config):
         if quant_config is None:
-            return super()._get_quant_method(prefix, quant_config, moe_config)
-        return quant_config.get_quant_method(self, prefix, tid2eid=self.tid2eid)
+            method = super()._get_quant_method(prefix, quant_config, moe_config)
+        else:
+            method = quant_config.get_quant_method(self, prefix, tid2eid=self.tid2eid)
+
+        if "mtp" not in prefix.split(".") and get_ascend_config().expert_offload_config.cpu_moe.enabled:
+            scheme = getattr(method, "quant_method", None)
+            quant_type = getattr(scheme, "quant_type", QuantType.NONE)
+            model_type = get_current_vllm_config().model_config.hf_text_config.model_type
+            if model_type != "deepseek_v4" or quant_type != QuantType.W4A8MXFP:
+                quant_name = getattr(quant_type, "name", quant_type)
+                raise ValueError(
+                    "CPU MoE requires DeepSeek V4 with W4A8 MXFP4 routed experts, "
+                    f"but layer {prefix!r} uses model_type={model_type!r}, quant_type={quant_name}"
+                )
+        return method
 
     def get_eplb_parameter(self, name: str):
         """Return an expert parameter from the refactored weight owner."""
@@ -617,7 +845,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             router_logits=router_logits,
             input_ids=input_ids,
         )
-        if self.log2phy is not None:
+        if self.log2phy is not None and not self.enable_expert_offload:
             topk_ids = self.log2phy[topk_ids]
 
         num_shared_experts = self.n_shared_experts
@@ -702,14 +930,21 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         self.ascend_pertoken_scale = pertoken_scale
         self.ascend_mc2_mask = mc2_mask
         try:
-            fused_experts_results: FusedExpertsResult = self.quant_method.apply(
-                layer=self,
-                x=hidden_states,
-                topk_weights=topk_weights,
-                topk_ids=topk_ids,
-                shared_experts=None,
-                shared_experts_input=None,
-            )
+            if self.enable_expert_offload:
+                from vllm_ascend.expert_offload.routed_experts import apply_offloaded_experts
+
+                fused_experts_results = apply_offloaded_experts(
+                    self, hidden_states, topk_weights, topk_ids, router_logits
+                )
+            else:
+                fused_experts_results: FusedExpertsResult = self.quant_method.apply(
+                    layer=self,
+                    x=hidden_states,
+                    topk_weights=topk_weights,
+                    topk_ids=topk_ids,
+                    shared_experts=None,
+                    shared_experts_input=None,
+                )
         finally:
             self.ascend_pertoken_scale = None
             self.ascend_mc2_mask = None
@@ -739,8 +974,15 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             else:
                 self.moe_load.add_(local_load)
 
+        routed_hidden_states = fused_experts_results.routed_out
+        if fused_experts_results.cpu_expert_task is not None:
+            from vllm_ascend.expert_offload.hybrid_executor import HybridExpertExecutor
+
+            routed_hidden_states = HybridExpertExecutor.finish(
+                routed_hidden_states, fused_experts_results.cpu_expert_task
+            )
         routed_out = _EXTRA_CTX.moe_comm_method.finalize(
-            hidden_states=fused_experts_results.routed_out,
+            hidden_states=routed_hidden_states,
             reduce_results=isinstance(_EXTRA_CTX.moe_comm_method, AllGatherCommImpl),
             padded_hidden_states_shape=padded_hidden_states_shape,
         )

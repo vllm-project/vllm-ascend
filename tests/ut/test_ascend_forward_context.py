@@ -1,7 +1,7 @@
 import sys
 from contextlib import contextmanager
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
@@ -20,7 +20,14 @@ def reset_mc2_tokens_capacity(monkeypatch):
     monkeypatch.setattr(
         afc,
         "get_ascend_config",
-        lambda: SimpleNamespace(enable_prefill_mc2=False, enable_fused_mc2=0),
+        lambda: SimpleNamespace(
+            enable_prefill_mc2=False,
+            enable_fused_mc2=0,
+            expert_offload_config=SimpleNamespace(
+                expert_offload=False,
+                enable_multi_card=False,
+            ),
+        ),
     )
 
 
@@ -96,8 +103,96 @@ def _patch_select_moe_comm_method_deps(
     monkeypatch.setattr(
         afc,
         "get_ascend_config",
-        lambda: SimpleNamespace(enable_fused_mc2=enable_fused_mc2),
+        lambda: SimpleNamespace(
+            enable_fused_mc2=enable_fused_mc2,
+            enable_prefill_mc2=False,
+            expert_offload_config=SimpleNamespace(
+                expert_offload=False,
+                enable_multi_card=False,
+            ),
+        ),
     )
+
+
+@pytest.mark.parametrize(
+    (
+        "expert_offload",
+        "enable_multi_card",
+        "moe_comm_type",
+        "expected",
+    ),
+    [
+        (True, True, MoECommType.ALLTOALL, True),
+        (True, True, MoECommType.MC2, False),
+        (True, False, MoECommType.ALLTOALL, False),
+        (False, True, MoECommType.ALLTOALL, False),
+    ],
+)
+def test_should_skip_compiled_for_multi_card_offload(
+    monkeypatch,
+    expert_offload,
+    enable_multi_card,
+    moe_comm_type,
+    expected,
+):
+    monkeypatch.setattr(
+        afc,
+        "get_ascend_config",
+        lambda: SimpleNamespace(
+            expert_offload_config=SimpleNamespace(
+                expert_offload=expert_offload,
+                enable_multi_card=enable_multi_card,
+            )
+        ),
+    )
+
+    assert afc._should_skip_compiled_for_multi_card_offload(moe_comm_type) is expected
+
+
+def test_set_forward_context_skips_compiled_alltoall_for_multi_card_offload(
+    monkeypatch,
+):
+    forward_context = SimpleNamespace(skip_compiled=False, dp_metadata=None)
+
+    @contextmanager
+    def fake_set_forward_context(**kwargs):
+        forward_context.skip_compiled = kwargs["skip_compiled"]
+        yield
+
+    monkeypatch.setattr(afc, "set_forward_context", fake_set_forward_context)
+    monkeypatch.setattr(afc, "get_forward_context", lambda: forward_context)
+    monkeypatch.setattr(
+        afc,
+        "get_ascend_config",
+        lambda: SimpleNamespace(
+            expert_offload_config=SimpleNamespace(
+                expert_offload=True,
+                enable_multi_card=True,
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        afc,
+        "select_moe_comm_method",
+        lambda *_: MoECommType.ALLTOALL,
+    )
+    monkeypatch.setattr(afc, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(afc, "is_moe_model", lambda _: False)
+    monkeypatch.setattr(afc, "enable_sp", lambda *_: False)
+    monkeypatch.setattr(afc, "has_layer_idx", lambda _: False)
+    monkeypatch.setattr(afc, "get_dp_group", lambda: SimpleNamespace(world_size=1))
+    monkeypatch.setattr(afc, "get_mc2_mask", lambda: None)
+
+    from vllm_ascend.ops.fused_moe import moe_comm_method
+
+    monkeypatch.setattr(moe_comm_method, "get_moe_comm_method", lambda _: None)
+
+    with afc.set_ascend_forward_context(
+        attn_metadata=None,
+        vllm_config=SimpleNamespace(),
+        num_tokens=8192,
+    ):
+        assert forward_context.skip_compiled is True
 
 
 def test_deepseek_v4_forward_passes_input_ids_to_layers(monkeypatch):
@@ -276,6 +371,156 @@ def test_select_moe_comm_method_uses_allgather_without_effective_expert_parallel
     vllm_config = _make_vllm_config(enable_expert_parallel=enable_expert_parallel)
 
     assert afc.select_moe_comm_method(16, vllm_config) == MoECommType.ALLGATHER
+
+
+@pytest.mark.parametrize(
+    ("hf_config", "num_tokens", "expected"),
+    [
+        (SimpleNamespace(num_experts_per_tok=2), 2, MoECommType.MC2),
+        (SimpleNamespace(num_experts_per_tok=2), 3, MoECommType.ALLTOALL),
+        (
+            SimpleNamespace(text_config=SimpleNamespace(num_experts_per_token=4)),
+            1,
+            MoECommType.MC2,
+        ),
+        (
+            SimpleNamespace(text_config=SimpleNamespace(num_experts_per_token=4)),
+            2,
+            MoECommType.ALLTOALL,
+        ),
+    ],
+)
+def test_multi_card_offload_capacity_supports_deepseek_and_kimi_k3(
+    monkeypatch,
+    hf_config,
+    num_tokens,
+    expected,
+):
+    _patch_select_moe_comm_method_deps(
+        monkeypatch,
+        device_type=afc.AscendDeviceType.A3,
+        capacity=128,
+        ep_world_size=2,
+    )
+    monkeypatch.setattr(
+        afc,
+        "get_ascend_config",
+        lambda: SimpleNamespace(
+            expert_offload_config=SimpleNamespace(
+                expert_offload=True,
+                enable_multi_card=True,
+                moe_offload_debug=True,
+                shard_per_rank=False,
+                num_device_experts_list=[8, 16],
+                num_device_experts_for_rank=lambda _layer, ep_size: 8 // ep_size,
+            ),
+        ),
+    )
+    vllm_config = _make_vllm_config()
+    vllm_config.model_config.hf_config = hf_config
+
+    assert afc.select_moe_comm_method(num_tokens, vllm_config) == expected
+
+
+@pytest.mark.parametrize(
+    ("shard_per_rank", "num_tokens", "expected"),
+    [
+        (True, 1, MoECommType.MC2),
+        (True, 2, MoECommType.MC2),
+        (True, 3, MoECommType.ALLTOALL),
+        (False, 2, MoECommType.MC2),
+        (False, 3, MoECommType.MC2),
+        (False, 5, MoECommType.ALLTOALL),
+    ],
+)
+def test_multi_card_torch_offload_admission_uses_owner_capacity_when_sharded(
+    monkeypatch,
+    shard_per_rank,
+    num_tokens,
+    expected,
+):
+    _patch_select_moe_comm_method_deps(
+        monkeypatch,
+        device_type=afc.AscendDeviceType.A3,
+        capacity=128,
+        ep_world_size=2,
+    )
+    offload_config = SimpleNamespace(
+        expert_offload=True,
+        enable_multi_card=True,
+        moe_offload_debug=True,
+        shard_per_rank=shard_per_rank,
+        h2d_backend="torch",
+        num_device_experts_list=[8],
+        num_device_experts_for_rank=lambda _layer, ep_size: 8 // ep_size,
+    )
+    monkeypatch.setattr(
+        afc,
+        "get_ascend_config",
+        lambda: SimpleNamespace(expert_offload_config=offload_config),
+    )
+    vllm_config = _make_vllm_config()
+    vllm_config.model_config.hf_config = SimpleNamespace(num_experts_per_tok=2)
+
+    with patch.object(afc.logger, "info") as log_info:
+        selected = afc.select_moe_comm_method(num_tokens, vllm_config)
+
+    assert selected == expected
+    admission = next(call for call in log_info.call_args_list if call.args[0].startswith("[MC_ADMISSION]"))
+    assert admission.args[1] == ("sharded" if shard_per_rank else "replicated")
+    assert admission.args[2:5] == ("torch", "owner" if shard_per_rank else "global", num_tokens)
+    assert admission.args[5:11] == (2, 2, 8, 4 if shard_per_rank else 8, num_tokens * 2, 128)
+    assert admission.args[12] == expected.name
+    assert admission.args[13] == ("fits" if expected == MoECommType.MC2 else "expert_slots")
+
+
+@pytest.mark.parametrize(
+    ("h2d_backend", "is_draft_model", "expected", "admission_slots", "placement_scope"),
+    [
+        ("torch", False, MoECommType.ALLTOALL, 6, "owner"),
+        ("memfabric", False, MoECommType.MC2, 48, "global"),
+        ("memfabric", True, MoECommType.ALLTOALL, 6, "owner"),
+    ],
+)
+def test_multi_card_memfabric_admission_uses_global_target_capacity(
+    monkeypatch,
+    h2d_backend,
+    is_draft_model,
+    expected,
+    admission_slots,
+    placement_scope,
+):
+    _patch_select_moe_comm_method_deps(
+        monkeypatch,
+        device_type=afc.AscendDeviceType.A3,
+        capacity=128,
+        ep_world_size=8,
+    )
+    offload_config = SimpleNamespace(
+        expert_offload=True,
+        enable_multi_card=True,
+        moe_offload_debug=True,
+        shard_per_rank=True,
+        h2d_backend=h2d_backend,
+        num_device_experts_list=[48],
+        num_device_experts_for_rank=lambda _layer, ep_size: 48 // ep_size,
+    )
+    monkeypatch.setattr(
+        afc,
+        "get_ascend_config",
+        lambda: SimpleNamespace(expert_offload_config=offload_config),
+    )
+    vllm_config = _make_vllm_config()
+    vllm_config.model_config.hf_config = SimpleNamespace(num_experts_per_tok=6)
+
+    with patch.object(afc.logger, "info") as log_info:
+        selected = afc.select_moe_comm_method(3, vllm_config, is_draft_model=is_draft_model)
+
+    assert selected == expected
+    admission = next(call for call in log_info.call_args_list if call.args[0].startswith("[MC_ADMISSION]"))
+    assert admission.args[1:11] == ("sharded", h2d_backend, placement_scope, 3, 6, 8, 48, admission_slots, 18, 128)
+    assert admission.args[12] == expected.name
+    assert admission.args[13] == ("fits" if expected == MoECommType.MC2 else "expert_slots")
 
 
 @pytest.mark.parametrize(

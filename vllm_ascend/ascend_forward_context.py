@@ -111,6 +111,17 @@ def use_cann_megamoe(vllm_config: VllmConfig) -> bool:
     )
 
 
+def _should_skip_compiled_for_multi_card_offload(
+    moe_comm_type: MoECommType | None,
+) -> bool:
+    expert_offload_config = get_ascend_config().expert_offload_config
+    return (
+        expert_offload_config.expert_offload
+        and expert_offload_config.enable_multi_card
+        and moe_comm_type == MoECommType.ALLTOALL
+    )
+
+
 @contextmanager
 def set_ascend_forward_context(
     attn_metadata: Any,
@@ -182,6 +193,13 @@ def set_ascend_forward_context(
         forward_context.is_decode_only_node = _is_decode_only_node(vllm_config)
         forward_context.use_mega_moe = use_cann_megamoe(vllm_config)
         forward_context.draft_moe_quant_type = draft_moe_quant_type
+        if _should_skip_compiled_for_multi_card_offload(moe_comm_type):
+            # Multi-card offload uses an MC2 device buffer for decode and an
+            # ALLTOALL expert pool for prefill. These paths have different
+            # weight placement and dispatcher state, so they must not share a
+            # compiled graph. FULL_DECODE_ONLY still compiles and captures the
+            # graphable MC2 decode path while ALLTOALL prefill runs eagerly.
+            forward_context.skip_compiled = True
 
         tp_world_size = get_tensor_model_parallel_world_size()
 
@@ -417,6 +435,101 @@ def select_moe_comm_method(
         # is a single fused C++ op. This covers both normal model
         # forward and _dummy_run during profile_run.
         moe_comm_type = MoECommType.ALLTOALL
+    elif (
+        get_ascend_config().expert_offload_config.expert_offload
+        and get_ascend_config().expert_offload_config.enable_multi_card
+    ):
+        # Multi-card offload routes by batch size AND device-buffer fit:
+        #  - DECODE (small batch): MC2 with dynamic per-layer placement
+        #    (log2phy) + the device buffer (num_device_experts slots). Used
+        #    only when (a) tokens fit the MC2 kernel hard limit (512) and
+        #    (b) the buffer can hold the local route upper bound
+        #    (num_tokens * topk). Replicated mode uses global slots; sharded
+        #    mode uses one owner's per-rank slots as the worst-case bound. MC2
+        #    routes by physical id, so MC2<->buffer are paired.
+        #  - PREFILL / buffer-overflow (large batch, or union > buffer):
+        #    ALLTOALL with a per-rank EP shard in the prefill pool (full
+        #    experts). AllGather EP needs sequence parallel (enable_sp) to
+        #    cross-card gather; without SP it deadlocks, so ALLTOALL (own token
+        #    all-to-all) is correct.
+        # Pad-token garbage is filtered by mc2_mask (51a6d644).
+        # num_device_experts remains a free knob: smaller => more batches use
+        # the full-expert pool.
+        _offload_config = get_ascend_config().expert_offload_config
+        # Communication selection is process-wide rather than layer-specific,
+        # so use the smallest configured layer capacity as the safe bound.
+        # Replicated CPU weights allow arbitrary cross-rank placement. SHARED
+        # MemFabric keeps Host weights sharded, but publishes every shard's
+        # source pointers to every EP rank, so target-model experts can also be
+        # placed across the whole logical NPU cache. Torch-backed shards remain
+        # owner constrained. Draft/MTP layers register after the target model's
+        # SHARED pointer publication and therefore remain owner constrained.
+        _global_slots = min(_offload_config.num_device_experts_list)
+        _ep_size = get_ep_group().world_size
+        _h2d_backend = getattr(_offload_config, "h2d_backend", "torch")
+        _supports_global_placement = not _offload_config.shard_per_rank or (
+            _h2d_backend == "memfabric" and not is_draft_model
+        )
+        _admission_slots = (
+            _global_slots
+            if _supports_global_placement
+            else min(
+                _offload_config.num_device_experts_for_rank(i, _ep_size)
+                for i in range(len(_offload_config.num_device_experts_list))
+            )
+        )
+        _placement_scope = "global" if _supports_global_placement else "owner"
+        _hf = getattr(vllm_config.model_config, "hf_config", None)
+        if _hf is None:
+            _hf = vllm_config.model_config.hf_text_config
+        _text_config = getattr(_hf, "text_config", None)
+        _topk = (
+            getattr(_hf, "num_experts_per_tok", None)
+            or getattr(_hf, "num_experts_per_token", None)
+            or getattr(_text_config, "num_experts_per_tok", None)
+            or getattr(_text_config, "num_experts_per_token", None)
+            or 1
+        )
+        # ``num_tokens`` is the per-rank execution shape. TP ranks can hold
+        # replicated token rows and idle DP ranks can execute dummy rows to
+        # stay in collective lockstep, so multiplying this bound by EP size
+        # can double-count routes. Use the local route bound for admission.
+        _route_upper_bound = num_tokens * _topk
+        _buffer_fits = _route_upper_bound <= _admission_slots
+        if num_tokens <= mc2_tokens_capacity and num_tokens <= 512 and _buffer_fits:
+            moe_comm_type = MoECommType.MC2
+        else:
+            moe_comm_type = MoECommType.ALLTOALL
+        if _offload_config.moe_offload_debug:
+            if num_tokens > mc2_tokens_capacity:
+                _reason = "mc2_capacity"
+            elif num_tokens > 512:
+                _reason = "mc2_hard_limit"
+            elif not _buffer_fits:
+                _reason = "expert_slots"
+            else:
+                _reason = "fits"
+            logger.info(
+                "[MC_ADMISSION] cpu_mode=%s h2d_backend=%s "
+                "placement_scope=%s num_tokens=%s topk=%s "
+                "ep_size=%s global_slots=%s admission_slots=%s "
+                "route_upper_bound=%s "
+                "mc2_tokens_capacity=%s mc2_hard_limit=512 "
+                "buffer_fits=%s selected=%s reason=%s",
+                ("sharded" if _offload_config.shard_per_rank else "replicated"),
+                _h2d_backend,
+                _placement_scope,
+                num_tokens,
+                _topk,
+                _ep_size,
+                _global_slots,
+                _admission_slots,
+                _route_upper_bound,
+                mc2_tokens_capacity,
+                _buffer_fits,
+                moe_comm_type.name,
+                _reason,
+            )
     elif moe_comm_policy is MoECommPolicy.ALLGATHER:
         moe_comm_type = MoECommType.ALLGATHER
     else:
@@ -468,6 +581,11 @@ class _ExtraForwardContextProxy:
         "padded_num_tokens",
         "sinks",
         "eplb_heat_collection_status",
+        # expert_offload prefill split-GMM (PrefillSplitCtx or None).  Set by
+        # the quant method's apply() when the offload prefill path wants the
+        # MLP stage split into decode-slot GMM + pool GMM; consumed and
+        # cleared inside MoECommMethod.fused_experts.
+        "expert_offload_prefill_split",
     )
 
     def check_extra_attr(self, name: str):

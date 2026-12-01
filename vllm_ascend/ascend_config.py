@@ -23,7 +23,7 @@ import os
 from statistics import NormalDist
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
-from pydantic import ConfigDict, TypeAdapter, field_validator, model_validator
+from pydantic import ConfigDict, TypeAdapter, field_serializer, field_validator, model_validator
 from pydantic_core import ArgsKwargs
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
@@ -562,6 +562,35 @@ class AscendConfig:
     """
 
     model_config = ConfigDict(extra="forbid")
+
+    moe_gate_override_path: str | None = None
+    decode_stats_enabled: bool = True
+    # Opt-in graph-replay-safe single-card counters; writes cumulative JSON.
+    benchmark_route_stats_enabled: bool = False
+    decode_stats_csv: bool = False
+    decode_stats_path: str | None = None
+    decode_stats_csv_path: str | None = None
+    decode_stats_flush_every: int = 500
+    decode_stats_flush_seconds: float = 60.0
+
+    @model_validator(mode="after")
+    def _validate_decode_stats(self):
+        if self.decode_stats_flush_every < 1 or self.decode_stats_flush_seconds <= 0:
+            raise ValueError("decode statistics flush intervals must be positive")
+        if self.decode_stats_path is None:
+            self.decode_stats_path = self.decode_stats_csv_path
+        return self
+
+    expert_offload_config: Any = dataclasses.field(default_factory=lambda: ExpertOffloadConfig())
+
+    @field_validator("expert_offload_config", mode="before")
+    @classmethod
+    def _parse_expert_offload_config(cls, value):
+        return value if isinstance(value, ExpertOffloadConfig) else ExpertOffloadConfig(value)
+
+    @field_serializer("expert_offload_config")
+    def _serialize_expert_offload_config(self, value):
+        return value.config
 
     # ---- user-input switches: bool/int/list/str, auto type validation ----
     enable_cpu_binding: bool = True
@@ -1708,6 +1737,400 @@ class SparseKVOffloadConfig:
             )
 
 
+class CpuMoeConfig:
+    """CPU execution for every eligible MoE layer using shared NZ weights."""
+
+    _defaults = {
+        "enabled": False,
+        "cpuinfer_threads": None,  # Resolve available physical cores at worker startup.
+        # Each thread pool is bound to one NUMA node, so this must not exceed
+        # the host NUMA node count.
+        "threadpool_count": 1,
+        "max_num_tokens": 1,
+        "numa_nodes": None,
+        # Dedicated DMA logical CPU; None reserves one automatically.
+        "native_dispatch_dma_cpu": None,
+        # NUMA placement of the shared weights; None follows the compute node.
+        "host_weight_numa_node": None,
+        # Initial minimax model in microseconds; tune from per-layer measurements.
+        "balance_max_transfers": 32,
+        "balance_npu_fixed_us": 0.0,
+    }
+
+    def __init__(self, user_config: dict | None = None):
+        self.config = self._defaults.copy()
+        if user_config is not None and not isinstance(user_config, dict):
+            raise TypeError(
+                "expert_offload_config.cpu_moe must be a dict; got "
+                f"{type(user_config).__name__}")
+        if user_config is not None:
+            self.config["enabled"] = True
+            for key, value in user_config.items():
+                if key in self.config:
+                    self.config[key] = value
+                else:
+                    raise ValueError(f"Config has no attribute '{key}'")
+        self.config["numa_nodes"] = self._normalize_numa_nodes(
+            self.config["numa_nodes"])
+        self._validate_config()
+
+    def __getattr__(self, key):
+        if key in self.config:
+            return self.config[key]
+        raise AttributeError(f"Config has no attribute '{key}'")
+
+    @staticmethod
+    def _normalize_numa_nodes(value):
+        if value is None:
+            return None
+        if not isinstance(value, (list, tuple)):
+            raise TypeError(
+                "cpu_moe.numa_nodes must be null or a list of node ids; got "
+                f"{type(value).__name__}")
+        nodes: list[int] = []
+        for node in value:
+            if isinstance(node, bool) or not isinstance(node, int):
+                raise TypeError(
+                    "cpu_moe.numa_nodes entries must be integers; got "
+                    f"{node!r}")
+            if node < 0:
+                raise ValueError(
+                    f"cpu_moe.numa_nodes entries must be >= 0; got {node}")
+            nodes.append(node)
+        return tuple(nodes)
+
+    def _validate_config(self):
+        if not isinstance(self.config["enabled"], bool):
+            raise TypeError("cpu_moe.enabled must be a boolean")
+        dma_cpu = self.config["native_dispatch_dma_cpu"]
+        if dma_cpu is not None and (isinstance(dma_cpu, bool) or not isinstance(dma_cpu, int) or dma_cpu < 0):
+            raise ValueError("native_dispatch_dma_cpu must be a non-negative CPU index or None")
+        host_node = self.config["host_weight_numa_node"]
+        if host_node is not None and (isinstance(host_node, bool) or not isinstance(host_node, int) or host_node < 0):
+            raise ValueError("host_weight_numa_node must be a non-negative NUMA index or None")
+        limit = self.config["balance_max_transfers"]
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 32:
+            raise ValueError("cpu_moe.balance_max_transfers must be an integer in [1,32]")
+        fixed = self.config["balance_npu_fixed_us"]
+        if isinstance(fixed, bool) or not isinstance(fixed, (int, float)) or not 0 <= fixed < float("inf"):
+            raise ValueError("cpu_moe.balance_npu_fixed_us must be finite and nonnegative")
+        for key in ("cpuinfer_threads", "threadpool_count", "max_num_tokens"):
+            value = self.config[key]
+            if key == "cpuinfer_threads" and value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise TypeError(f"cpu_moe.{key} must be an integer")
+            if value <= 0:
+                raise ValueError(f"cpu_moe.{key} must be positive; got {value}")
+        if self.enabled and self.cpuinfer_threads is not None and self.cpuinfer_threads < self.threadpool_count:
+            raise ValueError("cpu_moe.cpuinfer_threads must be >= cpu_moe.threadpool_count")
+        numa_nodes = self.config["numa_nodes"]
+        if numa_nodes is not None and len(
+                numa_nodes) != self.config["threadpool_count"]:
+            raise ValueError(
+                "cpu_moe.numa_nodes must contain one node per thread pool; "
+                f"got nodes={len(numa_nodes)}, "
+                f"threadpool_count={self.config['threadpool_count']}")
+        if self.enabled and self.threadpool_count != 1:
+            raise ValueError("Shared NZ CPU requires one NUMA pool")
+
+
+class ExpertOffloadConfig:
+    """
+    Configuration Object for expert_offload_config from additional_config
+    """
+
+    _defaults = {
+        "expert_offload": False,
+        "num_device_experts": 32,
+        "num_device_layers": 2,
+        "expert_map_path": None,
+        "cache_policy_enabled": False,
+        # Explicit LRC remains accepted for existing configurations.
+        "cache_policy_type": "lrc",
+        "cache_recent_window": 32,
+        "cache_ema_beta": 0.9,
+        "cache_recent_weight": 1.0,
+        "cache_ema_weight": 0.5,
+        "cache_router_weight": 0.3,
+        "cache_age_weight": 0.01,
+        "cache_stats_log_interval": 1000,
+        "moe_offload_debug": False,
+        "expert_prefetch_enabled": False,
+        "expert_prefetch_num": 2,
+        # How many token rows of the forward the next-layer predictor runs on
+        "expert_prefetch_tokens": 1,
+        "shard_per_rank": True,
+        "enable_multi_card": False,
+        "hot_expert_preload": False,
+        "hot_experts_file": "",
+        "expert_substitution_enabled": False,
+        "expert_substitution_threshold": 0.02,
+        "experts_pruning_enabled": False,
+        "experts_pruning_debug": False,
+        # DSV4 top_k=6；thresholds[0]=0 保证最强专家永不剪
+        "experts_pruning_threshold": [0, 0, 0, 0, 0, 0],
+        # Expert weight H2D backend. MemFabric selects LOCAL for single-card
+        # and SHARED DRAM for multi-card expert offload.
+        "h2d_backend": "torch",  # Options: "torch", "memfabric"
+        "memfabric_pool_size_gib": 0,
+        "memfabric_log_level": 3,
+        # which prefetch METHOD drives the NON-HASH targets.
+        # "fate" == the existing hard-wired predictor driven from the four MoE
+        # apply() sites. Any other name selects a trained head from
+        # expert_predictor.py's registry, driven from the decoder layer
+        "expert_predictor": "fate",
+        "expert_predictor_ckpt": None,
+        # Measure the stall the prefetch path adds to the compute stream
+        "expert_prefetch_wait_timing": False,
+        # Prefill expert-paging integration (single-card replicated only):
+        # - prefill_delta_load: the prefill pool load becomes residency-aware.
+        #   Decode-pool-resident experts are D2D-copied from their decode
+        #   slots instead of PCIe H2D, and a pool slot already holding the
+        #   SAME model layer from an earlier forward is left untouched.
+        # - prefill_split_gmm: on top of the delta load, decode-resident
+        #   experts are not loaded into the pool at all; the MLP stage runs
+        #   two GMMs (decode slots in place + pool) and reassembles rows
+        #   (expert_offload/prefill_split.py).  Implies delta-load semantics.
+        "prefill_delta_load": False,
+        "prefill_split_gmm": False,
+    }
+
+    def __init__(self, user_config: dict | None = None):
+        if user_config is None:
+            user_config = {}
+        self.config = self._defaults.copy()
+        if user_config and isinstance(user_config, dict):
+            for key, value in user_config.items():
+                if key == "cpu_moe":
+                    continue
+                if key in self.config:
+                    self.config[key] = value
+                else:
+                    raise ValueError(f"Config has no attribute '{key}'")
+
+        self.cpu_moe = CpuMoeConfig(user_config.get("cpu_moe"))
+        if self.cpu_moe.enabled and not self.config["expert_offload"]:
+            raise ValueError("cpu_moe requires expert_offload=True")
+        self._validate_config()
+
+    def __getattr__(self, key):
+        config = self.__dict__.get("config")
+        if config is not None and key in config:
+            return config[key]
+        raise AttributeError(f"Config has no attribute '{key}'")
+
+    def num_device_experts_for_layer(self, layer_idx: int) -> int:
+        """Resolve the per-layer device-expert buffer size.
+
+        A scalar config broadcasts to every MoE layer; a single-element list
+        also broadcasts; a multi-element list indexes by MoE-layer registration
+        order and must cover every registered MoE layer (length validated in
+        ExpertOffloadManager._finalize_offload).
+        """
+        val = self.config["num_device_experts"]
+        if isinstance(val, list):
+            if len(val) == 1:
+                return val[0]
+            if layer_idx >= len(val):
+                raise IndexError(
+                    f"num_device_experts list (len {len(val)}) does not cover "
+                    f"MoE layer {layer_idx}; set its length to the number of "
+                    f"MoE layers"
+                )
+            return val[layer_idx]
+        return val
+
+    def num_device_experts_for_rank(self, layer_idx: int, ep_size: int = 1) -> int:
+        """Return the physical expert slots held by one EP rank.
+
+        ``num_device_experts`` is the global capacity for a layer. Single-card
+        execution passes ``ep_size=1``; multi-card execution splits that
+        capacity evenly across EP ranks.
+        """
+        if ep_size < 1:
+            raise ValueError(f"ep_size must be >= 1; got {ep_size}")
+        capacity = self.num_device_experts_for_layer(layer_idx)
+        if capacity % ep_size != 0:
+            raise ValueError(
+                "num_device_experts for each multi-card MoE layer must be "
+                "divisible by EP size; "
+                f"layer={layer_idx}, capacity={capacity}, ep_size={ep_size}"
+            )
+        return capacity // ep_size
+
+    def validate_num_moe_layers(self, num_moe_layers: int) -> None:
+        """Validate current target layers while allowing later MTP layers."""
+        nde_list = self.num_device_experts_list
+        if len(nde_list) > 1 and len(nde_list) < num_moe_layers:
+            raise ValueError(
+                f"num_device_experts list length ({len(nde_list)}) must be at "
+                f"least the number of MoE layers registered so far "
+                f"({num_moe_layers}); use a scalar or a single-element list to "
+                f"broadcast, or a list of length >= {num_moe_layers} (append "
+                f"one entry per draft MoE layer, e.g. MTP)"
+            )
+
+    @property
+    def num_device_experts_list(self) -> list[int]:
+        """num_device_experts as a list (scalar wrapped into a 1-element list)."""
+        val = self.config["num_device_experts"]
+        return val if isinstance(val, list) else [val]
+
+    def _validate_config(self):
+        if self.expert_map_path is not None:
+            logger.info("The expert_map is %s", self.expert_map_path)
+            if not self.expert_map_path.endswith(".json"):
+                raise TypeError("The expert_map is not json.")
+            if not (os.path.exists(self.expert_map_path) and os.access(self.expert_map_path, os.R_OK)):
+                raise ValueError("The expert_map is not exist.")
+        if not isinstance(self.config["hot_expert_preload"], bool):
+            raise TypeError("hot_expert_preload must be a boolean")
+        if self.hot_expert_preload:
+            if not self.hot_experts_file:
+                raise ValueError("hot_expert_preload is True but hot_experts_file is empty")
+            if not self.hot_experts_file.endswith(".json"):
+                raise TypeError("hot_experts_file must be a .json file")
+            # 相对路径相对 expert_offload 模块目录 resolve（热点 JSON 始终放该目录）
+            hot_path = self.hot_experts_file
+            if not os.path.isabs(hot_path):
+                hot_path = os.path.join(os.path.dirname(__file__), "expert_offload", hot_path)
+            if not (os.path.exists(hot_path) and os.access(hot_path, os.R_OK)):
+                raise ValueError(
+                    f"hot_experts_file not found or unreadable: {self.hot_experts_file} (resolved: {hot_path})"
+                )
+        # num_device_experts may be a scalar (broadcast to every MoE layer) or
+        # a list of per-layer device-expert buffer sizes. A list must be
+        # non-empty with non-negative integer elements. Its length must cover
+        # at least the target MoE layers and may be longer to also cover draft
+        # MoE layers that register later (e.g. MTP); the lower bound is checked
+        # in ExpertOffloadManager._finalize_offload, since num_moe_layers is
+        # only known after the model builds. A single-element list broadcasts.
+        nde = self.config["num_device_experts"]
+        if isinstance(nde, list):
+            if len(nde) == 0:
+                raise ValueError("num_device_experts list must not be empty")
+            if not all(isinstance(x, int) for x in nde):
+                raise TypeError("num_device_experts list elements must be integers")
+            if any(x < 0 for x in nde):
+                raise ValueError(f"num_device_experts list elements must >= 0; got {nde}")
+        elif not isinstance(nde, int):
+            raise TypeError("num_device_experts must be an integer or a list of integers")
+        elif nde < 0:
+            raise ValueError(f"num_device_experts must >= 0; got {nde} instead")
+        if not isinstance(self.config["num_device_layers"], int):
+            raise TypeError("num_device_layers must be an integer")
+        if self.config["num_device_layers"] < 1:
+            raise ValueError(f"num_device_layers must >= 1; got {self.config['num_device_layers']} instead")
+        if not isinstance(self.config["expert_offload"], bool):
+            raise TypeError("expert_offload must be a boolean")
+        if not isinstance(self.config["cache_policy_enabled"], bool):
+            raise TypeError("cache_policy_enabled must be a boolean")
+        if not isinstance(self.config["cache_policy_type"], str):
+            raise TypeError("cache_policy_type must be a string")
+        if self.config["cache_policy_type"] != "lrc":
+            raise ValueError("cache_policy_type must be 'lrc'")
+        if not isinstance(self.config["cache_recent_window"], int):
+            raise TypeError("cache_recent_window must be an integer")
+        if self.config["cache_recent_window"] < 1:
+            raise ValueError("cache_recent_window must >= 1")
+        for key in (
+            "cache_ema_beta",
+            "cache_recent_weight",
+            "cache_ema_weight",
+            "cache_router_weight",
+            "cache_age_weight",
+        ):
+            if not isinstance(self.config[key], (int, float)):
+                raise TypeError(f"{key} must be a number")
+        if not 0 <= self.config["cache_ema_beta"] < 1:
+            raise ValueError("cache_ema_beta must be in [0, 1)")
+        if not isinstance(self.config["cache_stats_log_interval"], int):
+            raise TypeError("cache_stats_log_interval must be an integer")
+        if self.config["cache_stats_log_interval"] < 0:
+            raise ValueError("cache_stats_log_interval must >= 0")
+        if not isinstance(self.config["moe_offload_debug"], bool):
+            raise TypeError("moe_offload_debug must be a boolean")
+        if not isinstance(self.config["expert_prefetch_enabled"], bool):
+            raise TypeError("expert_prefetch_enabled must be a boolean")
+        if not isinstance(self.config["expert_prefetch_num"], int):
+            raise TypeError("expert_prefetch_num must be an integer")
+        if self.config["expert_prefetch_num"] < 1:
+            raise ValueError(f"expert_prefetch_num must >= 1; got {self.config['expert_prefetch_num']} instead")
+        # No upper bound here: the ceiling is the forward's token count
+        if not isinstance(self.config["expert_prefetch_tokens"], int):
+            raise TypeError("expert_prefetch_tokens must be an integer")
+        if self.config["expert_prefetch_tokens"] < 1:
+            raise ValueError(f"expert_prefetch_tokens must >= 1; got {self.config['expert_prefetch_tokens']} instead")
+        if not isinstance(self.config["enable_multi_card"], bool):
+            raise TypeError("enable_multi_card must be a boolean")
+        if not isinstance(self.config["enable_multi_card"], bool):
+            raise TypeError("enable_multi_card must be a boolean")
+        if self.config["h2d_backend"] not in ("torch", "memfabric"):
+            raise ValueError("h2d_backend must be either 'torch' or 'memfabric'")
+        pool_size_gib = self.config["memfabric_pool_size_gib"]
+        if isinstance(pool_size_gib, bool) or not isinstance(pool_size_gib, int):
+            raise TypeError("memfabric_pool_size_gib must be an integer")
+        if pool_size_gib < 0:
+            raise ValueError("memfabric_pool_size_gib must be >= 0")
+        log_level = self.config["memfabric_log_level"]
+        if isinstance(log_level, bool) or not isinstance(log_level, int):
+            raise TypeError("memfabric_log_level must be an integer")
+        if self.config["h2d_backend"] == "memfabric":
+            if pool_size_gib == 0:
+                raise ValueError("memfabric_pool_size_gib must be > 0 when h2d_backend='memfabric'")
+            if self.config["enable_multi_card"] and not self.config["shard_per_rank"]:
+                raise ValueError("multi-card MemFabric requires shard_per_rank=True")
+        if not isinstance(self.config["expert_substitution_enabled"], bool):
+            raise TypeError("expert_substitution_enabled must be a boolean")
+        if not isinstance(self.config["expert_substitution_threshold"], (int, float)):
+            raise TypeError("expert_substitution_threshold must be a number")
+        if self.config["expert_substitution_threshold"] < 0:
+            raise ValueError("expert_substitution_threshold must be >= 0")
+        # Validate the prefetch method against the expert predictor's registry
+        from vllm_ascend.expert_offload.expert_predictor import valid_predictor_names
+
+        predictor = self.config["expert_predictor"]
+        if not isinstance(predictor, str):
+            raise TypeError("expert_predictor must be a string")
+        if predictor not in valid_predictor_names():
+            raise ValueError(f"unknown expert_predictor {predictor!r}; valid names: {valid_predictor_names()}")
+        if self.cpu_moe.enabled and self.expert_prefetch_enabled and predictor != "fate":
+            raise ValueError(f"CPU MoE prefetch only supports expert_predictor='fate'; got {predictor!r}")
+        ckpt = self.config["expert_predictor_ckpt"]
+        if ckpt is not None and not isinstance(ckpt, str):
+            raise TypeError("expert_predictor_ckpt must be a string or null")
+        if predictor != "fate":
+            # A trained head is useless without its weights, and useless
+            # without the prefetch pipeline it drives. Both are startup errors,
+            # not runtime degradations.
+            if not ckpt:
+                raise ValueError(f"expert_predictor={predictor!r} requires expert_predictor_ckpt")
+            if not (os.path.exists(ckpt) and os.access(ckpt, os.R_OK)):
+                raise ValueError(f"expert_predictor_ckpt not found or unreadable: {ckpt}")
+            if not self.config["expert_prefetch_enabled"]:
+                raise ValueError(f"expert_predictor={predictor!r} requires expert_prefetch_enabled=true")
+        if not isinstance(self.config["expert_prefetch_wait_timing"], bool):
+            raise TypeError("expert_prefetch_wait_timing must be a boolean")
+        if self.config["expert_prefetch_wait_timing"] and not self.config["expert_prefetch_enabled"]:
+            raise ValueError(
+                "expert_prefetch_wait_timing=true requires "
+                "expert_prefetch_enabled=true: with no prefetch there is no "
+                "join to measure"
+            )
+        if not isinstance(self.config["experts_pruning_enabled"], bool):
+            raise TypeError("experts_pruning_enabled must be a boolean")
+        thr = self.config["experts_pruning_threshold"]
+        if not isinstance(thr, (list, tuple)):
+            raise TypeError("experts_pruning_threshold must be a list")
+        if len(thr) < 1:
+            raise ValueError("experts_pruning_threshold must be non-empty")
+        if any(not isinstance(x, (int, float)) or x < 0 for x in thr):
+            raise ValueError("experts_pruning_threshold values must be >= 0")
+        if not isinstance(self.config["experts_pruning_debug"], bool):
+            raise TypeError("experts_pruning_debug must be a boolean")
+
+
 _ASCEND_CONFIG: AscendConfig | None = None
 # Identity key for the singleton cache: the vllm_config that initialized it.
 # Private module state (not a field on AscendConfig) — replaces the former
@@ -1726,7 +2149,11 @@ def _is_ascend_config_initialized(config: AscendConfig | None) -> bool:
     """
     if config is None:
         return False
-    return hasattr(config, "ascend_compilation_config") and hasattr(config, "eplb_config")
+    return (
+        hasattr(config, "ascend_compilation_config")
+        and hasattr(config, "eplb_config")
+        and hasattr(config, "expert_offload_config")
+    )
 
 
 def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:

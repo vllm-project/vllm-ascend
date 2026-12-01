@@ -66,6 +66,10 @@ def setup_moe_comm_method(moe_config):
 @dataclass
 class FusedExpertsResult:
     routed_out: torch.Tensor
+    # Optional CPU routed-expert work submitted by a hybrid expert executor.
+    # The runner merges it after token_combine and before finalize so CPU and
+    # NPU outputs share the same padding and communication finalization.
+    cpu_expert_task: object | None = None
     # This field is for shared experts and should be set by the MoE
     # communication method that supports shared experts in parallel with routed
     # experts.
@@ -145,7 +149,19 @@ class MoECommMethod(ABC):
             token_dispatch_output=token_dispatch_output,
             moe_config=self.moe_config,
         )
-        if quant_method is None:
+        # expert_offload prefill split-GMM: when the quant method staged a
+        # PrefillSplitCtx, resident experts are computed in place from their
+        # decode slots and the rest from the prefill pool (two GMMs).
+        _split_ctx = _EXTRA_CTX.expert_offload_prefill_split
+        if _split_ctx is not None:
+            from vllm_ascend.expert_offload.prefill_split import prefill_split_apply
+
+            if quant_method is None:
+                mlp_fn = self._apply_mlp
+            else:
+                mlp_fn = lambda inp: apply_moe_mlp(inp, quant_method)
+            mlp_output, before_gmm2_evt = prefill_split_apply(mlp_compute_input, _split_ctx, mlp_fn)
+        elif quant_method is None:
             # Legacy path (310P): the comm method overrides ``_apply_mlp`` with
             # its own MLP implementation.
             mlp_output, before_gmm2_evt = self._apply_mlp(mlp_compute_input)
@@ -574,3 +590,22 @@ class FusedMC2CommImpl(MoECommMethod):
             routed_out=out,
             expert_tokens=expert_tokens,
         )
+
+
+def _map_logical_ids_to_phy(topk_ids, log2phy, num_local_experts):
+    invalid_phy = int(num_local_experts)
+
+    if log2phy is None:
+        valid = topk_ids >= 0
+        return torch.where(valid, topk_ids, topk_ids.new_full(topk_ids.shape, invalid_phy))
+    logical_valid = (topk_ids >= 0) & (topk_ids < log2phy.numel())
+
+    safe_ids = topk_ids.clamp(
+        min=0,
+        max=log2phy.numel() - 1,
+    ).long()
+
+    phy = log2phy[safe_ids]
+    mapped_valid = logical_valid & (phy >= 0)
+
+    return torch.where(mapped_valid, phy, phy.new_full(phy.shape, invalid_phy))

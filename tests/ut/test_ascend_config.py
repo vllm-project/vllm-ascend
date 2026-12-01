@@ -39,6 +39,7 @@ from vllm_ascend.ascend_config import (
     DynamicSpecConfig,
     DyntraLBConfig,
     EplbConfig,
+    ExpertOffloadConfig,
     FinegrainedTPConfig,
     KVPPConfig,
     ProfilingChunkConfig,
@@ -842,6 +843,143 @@ class TestAscendConfig(TestBase):
         second_ascend_config = init_ascend_config(second_vllm_config)
         self.assertIsNot(first_ascend_config, second_ascend_config)
         self.assertTrue(second_ascend_config.ascend_compilation_config.enable_npugraph_ex)
+
+
+class TestExpertOffloadConfig(TestBase):
+    def test_h2d_backend_defaults_to_torch(self):
+        config = ExpertOffloadConfig({})
+
+        self.assertEqual(config.h2d_backend, "torch")
+        self.assertEqual(config.memfabric_pool_size_gib, 0)
+        self.assertEqual(config.memfabric_log_level, 3)
+
+    def test_memfabric_h2d_accepts_local_and_shared_configs(self):
+        local = ExpertOffloadConfig(
+            {
+                "h2d_backend": "memfabric",
+                "memfabric_pool_size_gib": 16,
+            }
+        )
+        shared = ExpertOffloadConfig(
+            {
+                "h2d_backend": "memfabric",
+                "memfabric_pool_size_gib": 16,
+                "enable_multi_card": True,
+                "shard_per_rank": True,
+            }
+        )
+
+        self.assertFalse(local.enable_multi_card)
+        self.assertTrue(shared.enable_multi_card)
+
+    def test_memfabric_h2d_config_validation(self):
+        with self.assertRaisesRegex(ValueError, "h2d_backend must be"):
+            ExpertOffloadConfig({"h2d_backend": "unknown"})
+        with self.assertRaisesRegex(TypeError, "pool_size_gib.*integer"):
+            ExpertOffloadConfig({"memfabric_pool_size_gib": 1.5})
+        with self.assertRaisesRegex(ValueError, "pool_size_gib must be > 0"):
+            ExpertOffloadConfig({"h2d_backend": "memfabric"})
+        with self.assertRaisesRegex(ValueError, "shard_per_rank=True"):
+            ExpertOffloadConfig(
+                {
+                    "h2d_backend": "memfabric",
+                    "memfabric_pool_size_gib": 16,
+                    "enable_multi_card": True,
+                    "shard_per_rank": False,
+                }
+            )
+
+    def test_expert_pruning_defaults_and_override(self):
+        default = ExpertOffloadConfig({})
+        enabled = ExpertOffloadConfig(
+            {
+                "experts_pruning_enabled": True,
+                "experts_pruning_debug": True,
+                "experts_pruning_threshold": [0.0, 0.1, 0.02, 0.05, 0.09, 0.14],
+            }
+        )
+
+        self.assertFalse(default.experts_pruning_enabled)
+        self.assertFalse(default.experts_pruning_debug)
+        self.assertTrue(enabled.experts_pruning_enabled)
+        self.assertTrue(enabled.experts_pruning_debug)
+        self.assertEqual(
+            enabled.experts_pruning_threshold,
+            [0.0, 0.1, 0.02, 0.05, 0.09, 0.14],
+        )
+
+    def test_expert_pruning_config_validation(self):
+        with self.assertRaisesRegex(TypeError, "must be a boolean"):
+            ExpertOffloadConfig({"experts_pruning_enabled": 1})
+
+        with self.assertRaisesRegex(TypeError, "must be a boolean"):
+            ExpertOffloadConfig({"experts_pruning_debug": 1})
+
+        with self.assertRaisesRegex(TypeError, "must be a list"):
+            ExpertOffloadConfig({"experts_pruning_threshold": 0.1})
+
+        with self.assertRaisesRegex(ValueError, "must be non-empty"):
+            ExpertOffloadConfig({"experts_pruning_threshold": []})
+
+        with self.assertRaisesRegex(ValueError, "values must be >= 0"):
+            ExpertOffloadConfig(
+                {
+                    "experts_pruning_threshold": [0.0, -0.1],
+                }
+            )
+
+    def test_expert_substitution_defaults_and_override(self):
+        default = ExpertOffloadConfig({})
+        enabled = ExpertOffloadConfig(
+            {
+                "expert_substitution_enabled": True,
+                "expert_substitution_threshold": 0.1,
+            }
+        )
+
+        self.assertFalse(default.expert_substitution_enabled)
+        self.assertEqual(default.expert_substitution_threshold, 0.25)
+        self.assertTrue(enabled.expert_substitution_enabled)
+        self.assertEqual(enabled.expert_substitution_threshold, 0.1)
+
+    def test_expert_substitution_config_validation(self):
+        with self.assertRaisesRegex(TypeError, "must be a boolean"):
+            ExpertOffloadConfig({"expert_substitution_enabled": 1})
+        with self.assertRaisesRegex(ValueError, "must be >= 0"):
+            ExpertOffloadConfig({"expert_substitution_threshold": -0.1})
+
+    def test_scalar_and_single_element_capacity_broadcast(self):
+        scalar = ExpertOffloadConfig({"num_device_experts": 32})
+        single = ExpertOffloadConfig({"num_device_experts": [48]})
+
+        self.assertEqual(scalar.num_device_experts_for_layer(9), 32)
+        self.assertEqual(single.num_device_experts_for_layer(9), 48)
+        self.assertEqual(single.num_device_experts_for_rank(9, ep_size=4), 12)
+
+    def test_per_layer_capacity_supports_single_and_multi_card(self):
+        config = ExpertOffloadConfig({"num_device_experts": [32, 48, 64]})
+
+        self.assertEqual(config.num_device_experts_for_rank(0), 32)
+        self.assertEqual(config.num_device_experts_for_rank(1, ep_size=2), 24)
+        self.assertEqual(config.num_device_experts_for_rank(2, ep_size=8), 8)
+
+    def test_multi_card_capacity_must_divide_ep_size(self):
+        config = ExpertOffloadConfig({"num_device_experts": [32, 34]})
+
+        with self.assertRaisesRegex(ValueError, "divisible by EP size"):
+            config.num_device_experts_for_rank(1, ep_size=4)
+
+    def test_mtp_capacity_may_extend_beyond_registered_target_layers(self):
+        config = ExpertOffloadConfig({"num_device_experts": [32, 32, 32, 16]})
+
+        config.validate_num_moe_layers(3)
+        self.assertEqual(config.num_device_experts_for_layer(3), 16)
+
+    def test_capacity_list_must_cover_registered_target_layers(self):
+        config = ExpertOffloadConfig({"num_device_experts": [32, 32]})
+
+        with self.assertRaisesRegex(ValueError, "at least.*3"):
+            config.validate_num_moe_layers(3)
 
 
 class TestShortRequestFirstConfig(TestBase):
@@ -2007,3 +2145,19 @@ class TestKVPPConfig(TestBase):
         config.additional_config = {"enable_kvpp": True}
         actual = init_ascend_config(config)
         self.assertEqual(actual.kvpp_config.size, 4)
+
+
+def test_offload_config_supports_main_serialization_and_copy():
+    from copy import deepcopy
+
+    from pydantic import TypeAdapter
+
+    cfg = AscendConfig(sparse_kv_offload_config=None)
+    assert not cfg.expert_offload_config.expert_offload
+    assert deepcopy(cfg).expert_offload_config.config == cfg.expert_offload_config.config
+    payload = json.loads(TypeAdapter(AscendConfig).dump_json(cfg))
+    assert payload["expert_offload_config"] == cfg.expert_offload_config.config
+    # Derived init=False fields are output-only in the main dataclass.
+    payload = {key: value for key, value in payload.items() if not key.startswith("_")}
+    restored = TypeAdapter(AscendConfig).validate_python(payload)
+    assert restored.expert_offload_config.config == cfg.expert_offload_config.config
