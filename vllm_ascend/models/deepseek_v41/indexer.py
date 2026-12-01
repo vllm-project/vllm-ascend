@@ -367,10 +367,11 @@ class DeepseekV41Indexer(nn.Module):
         # Handle both old (3 outputs) and new (4 outputs) CANN versions
         if len(result) == 4:
             selected, _, candidate_out, candidate_len = result
+            if is_candidate_source and candidate_lengths is not None:
+                candidate_lengths.copy_(candidate_len)
         else:
-            selected, candidate_out, candidate_len = result
-        if is_candidate_source and candidate_lengths is not None:
-            candidate_lengths.copy_(candidate_len)
+            # Old CANN version returns 3 outputs without candidate_len
+            selected, candidate_out, _ = result
         selected = prepare_indexer_indices(
             selected.squeeze(1),
             positions,
