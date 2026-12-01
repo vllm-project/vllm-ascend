@@ -7,6 +7,8 @@
 # Prefix caching is enabled for compatibility, not cache-hit-benefit coverage.
 # No MTP acceptance-rate, full-vocabulary logits or explicit worker probes.
 # The shared public corpus is nominally 16K; Flash token counts can differ.
+# Use the provisioned A5 dataset directory, like the other A5 model cases.
+# The offline runner may have dataset files without ModelScope snapshot metadata.
 # Output throughput baseline is the minimum of three runs; allow 5% regression.
 # GPQA floor 86.2 = tutorial reference 91.2 minus 5 percentage points.
 test_cases:
@@ -75,7 +77,7 @@ test_cases:
     benchmarks:
       warmup_16k_1k:
         case_type: performance
-        dataset_path: vllm-ascend/GSM8K_prefix0_in16384_bs500_GLM5_3_w8a8c8
+        dataset_path: /root/.cache/modelscope/hub/datasets/vllm-ascend/GSM8K_prefix0_in16384_bs500_GLM5_3_w8a8c8
         request_conf: vllm_api_stream_chat
         dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
         num_prompts: 32
@@ -100,7 +102,7 @@ test_cases:
       reset_before_performance: *reset_cache
       perf_16k_1k:
         case_type: performance
-        dataset_path: vllm-ascend/GSM8K_prefix0_in16384_bs500_GLM5_3_w8a8c8
+        dataset_path: /root/.cache/modelscope/hub/datasets/vllm-ascend/GSM8K_prefix0_in16384_bs500_GLM5_3_w8a8c8
         request_conf: vllm_api_stream_chat
         dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
         num_prompts: 64
@@ -112,4 +114,5 @@ test_cases:
     api_keyword_args:
       max_tokens: 32
       temperature: 0
-      ignore_eos: true
+      extra_body:
+        ignore_eos: true
