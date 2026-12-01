@@ -77,6 +77,7 @@ def test_grouped_operator_dense_nd_descriptors(request, rows, experts, offset_vi
         buffer((1,), torch.int32, 1),
         torch.tensor([rows, 1], dtype=torch.int64, device=device),
         validity,
+        enable_quantization_checks=True,
     )
     assert bool(validity.cpu())
     torch.testing.assert_close(output.cpu(), torch.zeros(output.shape, dtype=torch.bfloat16), rtol=0, atol=0)

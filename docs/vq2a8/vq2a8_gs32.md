@@ -36,7 +36,8 @@ AllGather 保持 BF16 分发，随后按 K32 准备 MXFP8 激活。MC2 在分发
 完整 FFN 的本地专家按逻辑编号递增存储，设备端校验缺席专家的计数必须为零，
 因此有效 token 行可按原顺序送入 FFN，无需构造 gather/inverse 或执行归位拷贝。
 专用 metadata 只输出计数、有效性和 live-row summary，量化阶段不读取尾部 padding。
-原生输出直接作为返回张量，合并检查仍清零非有限输出和 padding，并校验输入、路由及中间量化状态。
+原生输出直接作为返回张量，默认仅处理 padding；额外数值及 validity 诊断通过
+`tools/serve_vq2a8.py --enable-quantization-checks` 开启，见[运行时说明](vq2a8_gs32_runtime.md#可选量化诊断)。
 这也适用于含空缺专家的 EP 本地分片；乱序、重复或越界的专家编号会被拒绝。
 详细执行与存储边界见[完整 FFN 框架开销优化](vq2a8_gs32_runtime.md#完整-ffn-框架开销优化)。
 

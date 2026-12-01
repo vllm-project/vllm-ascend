@@ -510,6 +510,9 @@ class AscendVQ2A8Config(QuantizationConfig):
         scheme = scheme_cls(
             self.layer_spec(int(match.group(1))),
             graph_enabled=options["graph_enabled"],
+            enable_quantization_checks=(config.additional_config or {})
+            .get("vq2a8", {})
+            .get("enable_quantization_checks", False),
             startup_state=self._startup_state,
             moe_config=layer.moe_config,
             swiglu_limit=getattr(config.model_config.hf_config, "swiglu_limit", None),

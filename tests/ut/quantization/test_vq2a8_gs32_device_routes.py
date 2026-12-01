@@ -105,7 +105,7 @@ def test_identity_wrapper_forwards_only_compact_metadata(identity_routes, monkey
 
     def launch(*received, **options):
         assert all(actual is expected for actual, expected in zip(received, (hidden, groups, group_type), strict=True))
-        assert options == {"allow_padding": True}
+        assert options == {"allow_padding": True, "enable_quantization_checks": False}
         return result
 
     monkeypatch.setitem(
@@ -113,7 +113,12 @@ def test_identity_wrapper_forwards_only_compact_metadata(identity_routes, monkey
         "vllm_ascend.ops.triton.activation.vq2a8_gs32_routes",
         SimpleNamespace(prepare_identity_metadata=launch),
     )
-    assert identity_routes.prepare_identity_metadata(hidden, groups, group_type, allow_padding=True) is result
+    assert (
+        identity_routes.prepare_identity_metadata(
+            hidden, groups, group_type, allow_padding=True, enable_quantization_checks=False
+        )
+        is result
+    )
 
 
 @pytest.fixture
@@ -203,6 +208,7 @@ def prefill_register_expressions(
         "ROW_BLOCK": 256,
         "GROUP_TYPE": group_type,
         "ALLOW_PADDING": allow_padding,
+        "CHECK_OVERFLOW": True,
         "SUBSET": subset,
         "previous_expert": torch.tensor([-1, *experts[:-1]] + [-1] * (expert_block - len(experts)), dtype=torch.int64),
         "raw": torch.tensor(group + [0] * (logical_block - len(group)), dtype=torch.int64),
@@ -526,6 +532,7 @@ def test_complete_metadata_writes_counts_summary_and_recovers(group_type):
                 "GROUP_TYPE": group_type,
                 "LOGICAL_BLOCK": 1 << (experts - 1).bit_length(),
                 "ALLOW_PADDING": True,
+                "CHECK_OVERFLOW": True,
             },
             (0,),
             source_path=source,

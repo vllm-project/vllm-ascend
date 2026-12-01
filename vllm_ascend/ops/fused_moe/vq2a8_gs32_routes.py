@@ -10,7 +10,9 @@ MAX_ROUTE_EXPERTS = 256
 NATIVE_ALIGNMENT = 32
 
 
-def prepare_identity_metadata(hidden, group_list, group_type, *, allow_padding=False, allow_quantized=False):
+def prepare_identity_metadata(
+    hidden, group_list, group_type, *, allow_padding=False, allow_quantized=False, enable_quantization_checks
+):
     """Validate dynamic counts after the FFN owner checks the complete bank once.
 
     Return safe logical counts, independent launch counts, int32 validity and
@@ -45,4 +47,10 @@ def prepare_identity_metadata(hidden, group_list, group_type, *, allow_padding=F
     from vllm_ascend.ops.triton.activation.vq2a8_gs32_routes import prepare_identity_metadata as launch
 
     with torch.npu.device(hidden.device):
-        return launch(hidden, group_list, group_type, allow_padding=allow_padding)
+        return launch(
+            hidden,
+            group_list,
+            group_type,
+            allow_padding=allow_padding,
+            enable_quantization_checks=enable_quantization_checks,
+        )

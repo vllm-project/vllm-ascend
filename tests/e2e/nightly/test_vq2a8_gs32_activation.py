@@ -10,6 +10,7 @@ NumPy/ml_dtypes reference, never the new fused implementation.
 import importlib.util
 import json
 import statistics
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -46,7 +47,7 @@ def activation_runtime(request):
         torch=torch,
         device=device,
         prepare=prepare_unchecked,
-        finish=finish_full_ffn,
+        finish=partial(finish_full_ffn, enable_quantization_checks=True),
         strict_quantize=quantize_mxfp8_k32,
         strict_swiglu=staged_swiglu,
         reference=reference,

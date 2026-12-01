@@ -116,6 +116,7 @@ def load_runtime(paths, layer_index, positions, *, execution="fused", placement=
         raw,
         spec,
         graph_enabled=execution == "full_graph",
+        enable_quantization_checks=True,
         graph_row_capacity=max(GRAPH_CAPACITIES),
     )
     launch = FullFFNLaunchCapture(bank.ops)

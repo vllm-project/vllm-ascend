@@ -33,6 +33,7 @@ def _prefill_metadata_kernel(
     GROUP_TYPE: tl.constexpr,
     LOGICAL_BLOCK: tl.constexpr,
     ALLOW_PADDING: tl.constexpr,
+    CHECK_OVERFLOW: tl.constexpr,
 ):
     logical = tl.arange(0, LOGICAL_BLOCK)
     logical_active = logical < LOGICAL
@@ -48,7 +49,13 @@ def _prefill_metadata_kernel(
     value_valid = value_valid & (logical_counts >= 0)
     logical_counts = tl.where(logical_active, tl.maximum(logical_counts, 0), 0).to(tl.int64)
     valid = tl.min(tl.where(logical_active, value_valid, True).to(tl.int32), axis=0) == 1
-    total, total_valid = _sum_int64_counts(logical_counts)
+    if CHECK_OVERFLOW:
+        total, total_valid = _sum_int64_counts(logical_counts)
+    else:
+        # Values are bounded by ROWS; the launcher proves ROWS * LOGICAL
+        # fits int64, so split-word overflow diagnostics are unnecessary.
+        total = tl.sum(logical_counts, axis=0)
+        total_valid = True
     valid = valid & total_valid & ((total <= ROWS) if ALLOW_PADDING else (total == ROWS))
     safe_counts = tl.where(valid, logical_counts, 0)
     tl.store(counts_ptr + logical, safe_counts, mask=logical_active)
@@ -65,7 +72,7 @@ def _prefill_metadata_kernel(
     tl.store(flags_ptr, valid.to(tl.int32))
 
 
-def prepare_identity_metadata(hidden, group_list, group_type, *, allow_padding=False):
+def prepare_identity_metadata(hidden, group_list, group_type, *, allow_padding=False, enable_quantization_checks):
     counts = torch.empty_like(group_list, dtype=torch.int64)
     launch_counts = torch.empty_like(group_list, dtype=torch.int64)
     metadata = torch.empty((2,), device=hidden.device, dtype=torch.int64)
@@ -81,6 +88,7 @@ def prepare_identity_metadata(hidden, group_list, group_type, *, allow_padding=F
         GROUP_TYPE=group_type,
         LOGICAL_BLOCK=triton.next_power_of_2(group_list.numel()),
         ALLOW_PADDING=allow_padding,
+        CHECK_OVERFLOW=enable_quantization_checks or hidden.shape[0] > ((1 << 63) - 1) // group_list.numel(),
         enable_auto_vectorize_v2=False,
     )
     return counts, launch_counts, flags, metadata

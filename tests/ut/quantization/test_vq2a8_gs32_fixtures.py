@@ -130,7 +130,9 @@ def source_field(spec, quant_type, field, expert=0):
 
 
 def source_parameters(modules, spec, moe_config=None):
-    scheme = modules.method.AscendGS32FusedMoEScheme(spec, graph_enabled=False, moe_config=moe_config)
+    scheme = modules.method.AscendGS32FusedMoEScheme(
+        spec, graph_enabled=False, moe_config=moe_config, enable_quantization_checks=False
+    )
     count = len(spec.expert_ids) if moe_config is None else moe_config.num_local_experts
     tensors = scheme.get_weight(count, spec.specs["down"].columns, spec.specs["down"].rows, torch.bfloat16)
     layer = torch.nn.Module()

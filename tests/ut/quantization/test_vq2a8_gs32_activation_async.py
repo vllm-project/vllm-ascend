@@ -126,8 +126,9 @@ def test_finish_forwards_original_storage_and_status_without_host_reads(activati
     inputs = finish_inputs()
     sentinel = object()
 
-    def launch(*received):
+    def launch(*received, **options):
         assert all(actual is expected for actual, expected in zip(received, inputs, strict=True))
+        assert options == {"enable_quantization_checks": True}
         return sentinel
 
     monkeypatch.setitem(
@@ -135,7 +136,7 @@ def test_finish_forwards_original_storage_and_status_without_host_reads(activati
     )
     monkeypatch.setattr(type(inputs[0]), "item", lambda *args: pytest.fail("device scalar read"))
     monkeypatch.setattr(type(inputs[0]), "cpu", lambda *args: pytest.fail("device host transfer"))
-    assert activation.finish_full_ffn(*inputs) is sentinel
+    assert activation.finish_full_ffn(*inputs, enable_quantization_checks=True) is sentinel
 
 
 @pytest.mark.parametrize(
@@ -185,11 +186,82 @@ def test_finish_rejects_bad_buffers_before_launch(activation, monkeypatch, fault
         SimpleNamespace(finish_full_ffn=lambda *a: pytest.fail("invalid launch")),
     )
     with pytest.raises(ValueError):
-        activation.finish_full_ffn(*inputs)
+        activation.finish_full_ffn(*inputs, enable_quantization_checks=True)
 
 
 def activation_kernel_path():
     return Path(__file__).resolve().parents[3] / "vllm_ascend/ops/triton/activation/vq2a8_gs32.py"
+
+
+@pytest.mark.parametrize("checks", [False, True])
+def test_optional_preparation_preserves_routes_and_padding(activation, monkeypatch, checks):
+    # Both sum implementations must preserve safe counts, including bad routes.
+    source = activation_kernel_path().with_name("vq2a8_gs32_routes.py")
+    for counts in ([1, 0, 1], [-1, 0, 1], [3, 0, 1]):
+        tensors = {
+            "group_ptr": torch.tensor(counts, dtype=torch.int64),
+            "counts_ptr": torch.empty(3, dtype=torch.int64),
+            "launch_counts_ptr": torch.empty(3, dtype=torch.int64),
+            "restore_metadata_ptr": torch.empty(2, dtype=torch.int64),
+            "flags_ptr": torch.empty(1, dtype=torch.int32),
+        }
+        evaluate_row_kernel(
+            "_prefill_metadata_kernel",
+            tensors,
+            {
+                "ROWS": 3,
+                "LOGICAL": 3,
+                "GROUP_TYPE": 1,
+                "LOGICAL_BLOCK": 4,
+                "ALLOW_PADDING": True,
+                "CHECK_OVERFLOW": checks,
+            },
+            (0,),
+            source_path=source,
+        )
+        expected = counts == [1, 0, 1]
+        assert tensors["counts_ptr"].tolist() == (counts if expected else [0, 0, 0])
+        assert tensors["launch_counts_ptr"].tolist() == ([1, 0, 2] if expected else [0, 0, 3])
+        assert tensors["restore_metadata_ptr"].tolist() == ([2, 1] if expected else [0, 0])
+    # Both modes must sanitize MC2 padding consumed by the single-output FFN.
+    data = tagged(torch.ones(3, 64).to(torch.float8_e4m3fn))
+    scales = tagged(torch.full((3, 2), 127, dtype=torch.uint8))
+    route = tagged(torch.ones(1, dtype=torch.int32))
+    metadata = tagged(torch.tensor([2, 1], dtype=torch.int64))
+    sentinel = object()
+    launch = lambda *args: sentinel
+    monkeypatch.setitem(
+        sys.modules, "vllm_ascend.ops.triton.activation.vq2a8_gs32", SimpleNamespace(prepare_routed_quantized=launch)
+    )
+    result = activation.prepare_quantized(
+        data, scales, route_flags=route, route_metadata=metadata, enable_quantization_checks=checks
+    )
+    assert result is sentinel
+    # Padding-only finish must not scan or alter live NaNs.
+    output = torch.full((3, 64), float("nan"), dtype=torch.bfloat16)
+    for row in range(3):
+        accesses, _ = evaluate_row_kernel(
+            "_finish_full_ffn_kernel",
+            {
+                "output_ptr": output,
+                "route_flags_ptr": route,
+                "route_metadata_ptr": metadata,
+                "input_flags_ptr": route,
+                "block_flags_ptr": route,
+            },
+            {
+                "ROWS": 3,
+                "WIDTH": 64,
+                "COLUMN_BLOCK": 64,
+                "COLUMN_BLOCKS": 1,
+                "ENABLE_CHECKS": False,
+            },
+            (row, 0),
+            source_path=activation_kernel_path(),
+        )
+        assert not any(op == "load" and name in ("output_ptr", "input_flags_ptr") for op, name, _ in accesses)
+        assert not any(op == "store" and name == "block_flags_ptr" for op, name, _ in accesses)
+    assert torch.isnan(output[:2]).all() and not output[2:].count_nonzero()
 
 
 # Exercise all faults at a masked width, then retain minimum/real-width tails.
@@ -321,6 +393,7 @@ def test_finish_kernel_register_semantics_ignore_padding_and_keep_all_validity_s
                     "WIDTH": width,
                     "COLUMN_BLOCK": min(4096, 1 << (width - 1).bit_length()),
                     "COLUMN_BLOCKS": blocks,
+                    "ENABLE_CHECKS": True,
                 },
                 (row, block),
                 source_path=activation_kernel_path(),

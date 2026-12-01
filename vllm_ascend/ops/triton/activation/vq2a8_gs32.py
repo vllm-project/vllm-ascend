@@ -188,6 +188,7 @@ def _finish_full_ffn_kernel(
     WIDTH: tl.constexpr,
     COLUMN_BLOCK: tl.constexpr,
     COLUMN_BLOCKS: tl.constexpr,
+    ENABLE_CHECKS: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     column_block = tl.program_id(1)
@@ -195,6 +196,13 @@ def _finish_full_ffn_kernel(
     route_valid = (tl.load(route_metadata_ptr + 1) == 1) & (live_rows >= 0) & (live_rows <= ROWS)
     route_valid = route_valid & (tl.load(route_flags_ptr) == 1)
     selected = route_valid & (row < live_rows)
+    if not ENABLE_CHECKS:
+        # Compile away numerical diagnostics. Live rows require no output
+        # reads or stores; only excluded rows need their padding defined.
+        if ~selected:
+            columns = column_block.to(tl.int64) * COLUMN_BLOCK + tl.arange(0, COLUMN_BLOCK).to(tl.int64)
+            tl.store(output_ptr + row * WIDTH + columns, 0, mask=columns < WIDTH)
+        return
     columns = column_block.to(tl.int64) * COLUMN_BLOCK + tl.arange(0, COLUMN_BLOCK).to(tl.int64)
     active = columns < WIDTH
     # Do not load padding or invalid routes. Successful output needs no restore
@@ -220,21 +228,31 @@ def _reduce_full_ffn_validity_kernel(block_flags_ptr, validity_ptr, FLAGS, BLOCK
     tl.store(validity_ptr, tl.min(valid, axis=0) == 1)
 
 
-def finish_full_ffn(output, input_flags, route_flags, route_metadata, validity):
+def finish_full_ffn(output, input_flags, route_flags, route_metadata, validity, *, enable_quantization_checks):
     rows, width = output.shape
     column_block = min(FULL_FFN_CHECK_COLUMNS, triton.next_power_of_2(width))
     column_blocks = triton.cdiv(width, column_block)
-    block_flags = torch.empty((rows * column_blocks,), dtype=torch.int32, device=output.device)
+    block_flags = (
+        torch.empty((rows * column_blocks,), dtype=torch.int32, device=output.device)
+        if enable_quantization_checks
+        else None
+    )
     _finish_full_ffn_kernel[(rows, column_blocks)](
         output,
-        input_flags,
+        input_flags if input_flags is not None else validity,
         route_flags,
         route_metadata,
-        block_flags,
+        block_flags if block_flags is not None else validity,
         ROWS=rows,
         WIDTH=width,
         COLUMN_BLOCK=column_block,
         COLUMN_BLOCKS=column_blocks,
+        ENABLE_CHECKS=enable_quantization_checks,
     )
-    _reduce_full_ffn_validity_kernel[(1,)](block_flags, validity, FLAGS=block_flags.numel(), BLOCK=FULL_FFN_CHECK_FLAGS)
+    if not enable_quantization_checks:
+        return None
+    # Decode can have only a handful of flags. Avoid reducing 1024 lanes for
+    # those batches, while retaining bounded tiles for large eager prefill.
+    flag_block = min(FULL_FFN_CHECK_FLAGS, triton.next_power_of_2(block_flags.numel()))
+    _reduce_full_ffn_validity_kernel[(1,)](block_flags, validity, FLAGS=block_flags.numel(), BLOCK=flag_block)
     return block_flags
