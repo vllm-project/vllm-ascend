@@ -156,12 +156,12 @@ class GrammarDrafter:
         # xgrammar only: the planner needs the matcher's jump-forward string.
         # A grammar still compiling is a Future and has no matcher.
         matcher = getattr(grammar, "matcher", None)
-        if matcher is None or not hasattr(matcher, "find_jump_forward_string"):
+        if matcher is None or not hasattr(matcher, "find_jump_forward_string") or not hasattr(matcher, "fork"):
             return None
         if grammar.is_terminated():
             return None
-        som = self.structured_output_manager
-        if som._get_constraint_bounds(request, ()).constraint_start != 0:
+        manager = self.structured_output_manager
+        if manager._get_constraint_bounds(request, ()).constraint_start != 0:
             return None  # still reasoning: the grammar does not constrain yet
         params = request.sampling_params
         # Fast mode would report the logprob of a token the target never
@@ -171,7 +171,7 @@ class GrammarDrafter:
         width = min(self.num_speculative_tokens, request.max_tokens - request.num_output_tokens - 1)
         if width <= 0:
             return None
-        return GrammarCursor(matcher, som.tokenizer), width
+        return GrammarCursor(matcher, manager.tokenizer), width
 
     def plan(self, request: Any) -> bool:
         """Replaces ``request.spec_token_ids`` with its planned row.
