@@ -74,17 +74,28 @@ def test_dtype_and_prefill_column_tail(tokens, dtype, ba_dtype):
     check_outputs(fused_gdn_prepare(x, ba, width, heads, 128), x, ba, width, heads)
 
 
-def test_prefill_token_counts_reuse_compiled_kernel():
-    """Changing only the row mask must reuse the compiled prefill artifact."""
-    # Reuse storage to hold pointer alignment, dtype and strides constant.
-    x = torch.randn(1040, 12288, dtype=torch.bfloat16, device="npu")
-    ba = torch.randn(1040, 64, dtype=torch.float32, device="npu")
-    qkv = torch.empty(1040, 8192, dtype=x.dtype, device=x.device)
-    b = torch.empty(1040, 32, dtype=ba.dtype, device=ba.device)
+@pytest.mark.parametrize(
+    "width,heads,dtype,counts,rows,cols",
+    [
+        (8192, 32, torch.bfloat16, (1, 4, 15), 1, 8192),
+        (8192, 32, torch.bfloat16, (1024, 1025, 1031, 1040), 2, 8192),
+        (1024, 4, torch.bfloat16, (8192, 8193, 8208), 4, 1024),
+        (8192, 32, torch.float32, (1, 4, 16, 17), 1, 1024),
+    ],
+)
+def test_token_counts_reuse_compiled_kernel(width, heads, dtype, counts, rows, cols):
+    # Hold storage and metadata fixed while crossing runtime integer value and
+    # divisibility classes. Each case remains within one row-tile configuration.
+    maximum = max(counts)
+    core_width = heads * 128
+    x = torch.randn(maximum, width + core_width, dtype=dtype, device="npu")
+    ba = torch.randn(maximum, heads * 2, dtype=torch.float32, device="npu")
+    qkv = torch.empty(maximum, width, dtype=x.dtype, device=x.device)
+    b = torch.empty(maximum, heads, dtype=ba.dtype, device=ba.device)
     a = torch.empty_like(b)
-    core = torch.empty(1040, 32, 128, dtype=x.dtype, device=x.device)
+    core = torch.empty(maximum, heads, 128, dtype=x.dtype, device=x.device)
     compiled = []
-    for tokens in (1024, 1025, 1031, 1040):
+    for tokens in counts:
         compiled.append(
             fused_gdn_prepare_kernel.warmup(
                 qkv,
@@ -96,16 +107,18 @@ def test_prefill_token_counts_reuse_compiled_kernel():
                 tokens,
                 x.stride(0),
                 ba.stride(0),
-                8192,
-                32,
-                4096,
-                BLOCK_ROWS=2,
-                BLOCK_COLS=8192,
-                BLOCK_CORE=4096,
-                BLOCK_HEADS=32,
-                grid=((tokens + 1) // 2, 1),
+                width,
+                heads,
+                core_width,
+                BLOCK_ROWS=rows,
+                BLOCK_COLS=cols,
+                BLOCK_CORE=min(cols, 1 << (core_width - 1).bit_length()),
+                BLOCK_HEADS=1 << (heads - 1).bit_length(),
+                grid=((tokens + rows - 1) // rows, (max(width, core_width) + cols - 1) // cols),
             )
         )
-        check_outputs(fused_gdn_prepare(x[:tokens], ba[:tokens], 8192, 32, 128), x[:tokens], ba[:tokens], 8192, 32)
+        check_outputs(
+            fused_gdn_prepare(x[:tokens], ba[:tokens], width, heads, 128), x[:tokens], ba[:tokens], width, heads
+        )
     assert compiled[0] is not None
     assert all(kernel is compiled[0] for kernel in compiled[1:])

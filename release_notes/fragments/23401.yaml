@@ -1,4 +1,4 @@
 pr: 23401
 entries:
   - category: performance
-    text: Added fused preparation for eligible packed GDN projections, combining QKV and B/A copies with attention-output zero initialization. Adaptive row tiling covers decode and prefill batches in one kernel; unsupported layouts retain the existing path.
+    text: Added fused preparation for eligible packed GDN projections, combining QKV and B/A copies with attention-output zero initialization. Adaptive row tiling covers decode and prefill batches in one kernel; unsupported layouts retain the existing path. Eligible model variants are registered for JIT warmup when enabled.

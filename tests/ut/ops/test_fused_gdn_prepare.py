@@ -27,6 +27,8 @@ for node in ast.parse(SOURCE.read_text()).body:
             "_prepare",
         )
     ):
+        if isinstance(node, ast.Assign) and any(t.id == "_GDN_PREPARE_KERNEL" for t in node.targets):
+            continue
         exec(compile(ast.Module(body=[node], type_ignores=[]), str(SOURCE), "exec"), ns)
 supports = ns["supports_gdn_prepare"]
 
@@ -53,7 +55,22 @@ def test_tp_local_strides_and_fake_metadata(tp, padding):
 
 
 @pytest.mark.parametrize(
-    "case", ["zero_width", "zero_heads", "bad_shape", "integer", "column_stride", "replicated_ba", "rank", "tokens"]
+    "case",
+    [
+        "zero_width",
+        "zero_heads",
+        "bad_shape",
+        "integer",
+        "column_stride",
+        "replicated_ba",
+        "rank",
+        "tokens",
+        "ba_integer",
+        "ba_column_stride",
+        "heads_limit",
+        "zero_dim",
+        "device",
+    ],
 )
 def test_unsupported_inputs_fall_back(case):
     x, ba = inputs()
@@ -72,6 +89,24 @@ def test_unsupported_inputs_fall_back(case):
         ba = ba.repeat(1, 2)
     elif case == "rank":
         x = x.unsqueeze(0)
+    elif case == "ba_integer":
+        ba = ba.int()
+    elif case == "ba_column_stride":
+        ba = torch.empty(1024, 128)[:, ::2]
+    elif case == "heads_limit":
+        # Keep all shapes valid so only the head-count bound rejects the call.
+        x, ba = torch.empty(1, 1026), torch.empty(1, 2050)
+        assert not supports(x, ba, 1, 1025, 1)
+        with pytest.raises(ValueError, match="Unsupported"):
+            ns["_prepare"](x, ba, 1, 1025, 1)
+        return
+    elif case == "zero_dim":
+        assert not supports(x, ba, width, heads, 0)
+        with pytest.raises(ValueError, match="Unsupported"):
+            ns["_prepare"](x, ba, width, heads, 0)
+        return
+    elif case == "device":
+        ba = torch.empty(ba.shape, device="meta")
     else:
         ba = ba[:1023]
     assert not supports(x, ba, width, heads, 128)
@@ -96,7 +131,20 @@ def launch(monkeypatch):
 
             return run
 
-    monkeypatch.setitem(ns, "fused_gdn_prepare_kernel", Kernel())
+    cls = next(
+        n for n in ast.parse(SOURCE.read_text()).body if isinstance(n, ast.ClassDef) and n.name == "GdnPrepareKernel"
+    )
+    node = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "__call__")
+    node.decorator_list = []
+    node.returns = None
+    exec(compile(ast.Module(body=[node], type_ignores=[]), str(SOURCE), "exec"), ns)
+
+    def launch_wrapper(qkv, b, a, core, x, ba, tokens, width, heads, core_width):
+        ns["__call__"](
+            SimpleNamespace(kernel=Kernel(), _warming=False), qkv, b, a, core, x, ba, tokens, width, heads, core_width
+        )
+
+    monkeypatch.setitem(ns, "_GDN_PREPARE_KERNEL", launch_wrapper)
     monkeypatch.setitem(
         ns,
         "triton",
