@@ -52,6 +52,8 @@ from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import (
     ACL_FORMAT_FRACTAL_ND,
     ACL_FORMAT_FRACTAL_NZ,
+    dispose_tensor,
+    is_rl_weight_update_enabled,
     npu_stream_switch,
     shared_expert_tp_enable,
     shared_experts_calculation_stream,
@@ -121,6 +123,8 @@ class AscendSharedExperts:
     out of the runner.
     """
 
+    _megamoe_shared_weights_disposed: bool = False
+
     def __init__(
         self,
         layer: torch.nn.Module,
@@ -170,6 +174,7 @@ class AscendSharedExperts:
         self._megamoe_shared_fusion_disabled = False
         self._megamoe_shared_parts: dict[str, torch.Tensor] = {}
         self._megamoe_shared_quant_type = QuantType.NONE
+        self._megamoe_shared_weights_disposed = False
         # Handed out by megamoe_shared_fusion() and filled in place once the
         # shared linears are rebuilt; see MegamoeSharedExpertFusion.
         self._megamoe_shared_fusion = MegamoeSharedExpertFusion()
@@ -679,6 +684,48 @@ class AscendSharedExperts:
                 self._megamoe_shared_quant_type,
                 getattr(self, "_megamoe_shared_weight_dtype", "unknown"),
             )
+        self._release_megamoe_redundant_shared_linear_weights()
+
+    def _release_megamoe_redundant_shared_linear_weights(self) -> None:
+        """Release standalone A5 shared linear weights once fused into MegaMoe."""
+        if self._megamoe_shared_weights_disposed or self.multistream_overlap:
+            return
+        vllm_config = get_current_vllm_config()
+        if (
+            not use_cann_megamoe(vllm_config)
+            or not get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_MXFP)
+            or getattr(vllm_config.model_config, "runner_type", None) != "generate"
+            or is_rl_weight_update_enabled(vllm_config)
+        ):
+            return
+
+        protected_storages = {
+            t.untyped_storage().data_ptr()
+            for t in self._megamoe_shared_parts.values()
+            if isinstance(t, torch.Tensor) and t.numel() > 0
+        }
+        released_any = False
+        for linear in (self.layer.gate_up_proj, self.layer.down_proj):
+            for attr_name, remove_attr in (
+                ("weight", False),
+                ("weight_scale", False),
+                ("_mxfp8_weight_buf", True),
+                ("_mxfp8_scale_buf", True),
+            ):
+                tensor = getattr(linear, attr_name, None)
+                if not isinstance(tensor, torch.Tensor):
+                    continue
+                if tensor.numel() > 0 and tensor.untyped_storage().data_ptr() in protected_storages:
+                    continue
+                if tensor.numel() > 0:
+                    dispose_tensor(tensor)
+                    released_any = True
+                if remove_attr:
+                    delattr(linear, attr_name)
+        if released_any:
+            self._megamoe_shared_weights_disposed = True
+            torch.npu.empty_cache()
+            logger.info_once("Released redundant shared-expert linear weights after MegaMoe fusion.")
 
     def _disable_megamoe_shared_fusion(self, reason: str) -> None:
         if not self._megamoe_shared_fusion_disabled:
@@ -1310,6 +1357,12 @@ class AscendSharedExperts:
         defer_output_wait: bool = False,
         submitted_gate_up: SubmittedSharedExpertGateUp | None = None,
     ) -> torch.Tensor:
+        if self._megamoe_shared_weights_disposed:
+            raise RuntimeError(
+                "AscendSharedExperts.forward() called after shared-expert linear weights "
+                "were released for MegaMoe shared-expert fusion. Reload the weights and "
+                "re-run process_weights_after_loading() before calling standalone forward."
+            )
         mode = self.parallel_mode()
         if submitted_gate_up is None:
             with npu_stream_switch(shared_experts_calculation_stream(), enabled=self.multistream_overlap):
