@@ -39,12 +39,6 @@ fi
 
 targets=("$@")
 
-if [ "${enable_coverage}" = "true" ]; then
-  # Python 3.12+ sys.monitoring tracer. coverage.py ignores this and keeps the
-  # default core when branch coverage is enabled on Python 3.12 or 3.13.
-  export COVERAGE_CORE=sysmon
-fi
-
 if [ "${mode}" != "with-device" ] && [ "${mode}" != "without-device" ]; then
   echo "Invalid mode: ${mode}"
   exit 1
@@ -180,9 +174,6 @@ print_test_info() {
     echo -e "  \033[33mNPU count:\033[0m ${num_npus}"
   fi
   echo -e "  \033[33mCoverage:\033[0m ${enable_coverage}"
-  if [ "${enable_coverage}" = "true" ]; then
-    echo -e "  \033[33mCOVERAGE_CORE:\033[0m ${COVERAGE_CORE:-<unset>}"
-  fi
   echo -e "  \033[33mContinue after failure:\033[0m ${continue_on_error}"
   echo -e "  \033[33mTargets:\033[0m"
   for target in "${targets[@]}"; do
