@@ -90,6 +90,8 @@ def test_level2_discard_reload_restores_output():
 def test_level2_discard_and_weight_refresh_restore_c8_v_scale():
     """Level-2 discard restores C8_MXFP kv_cache[3] before reload, and refresh updates subsequent wakes."""
     run_in_spawned_process(run_level2_discard_and_refresh)
+
+
 # Runtime probe state is kept on the worker because each collective_rpc call
 # runs in the engine-core process.
 _PROBE_ATTR = "_sleep_runtime_probe"
