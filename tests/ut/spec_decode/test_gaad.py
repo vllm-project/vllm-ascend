@@ -205,6 +205,14 @@ def test_drafter_row_width_leaves_room_for_the_bonus_token():
     [
         ({"is_prefill_chunk": True}, FakeManager()),
         ({"grammar": object()}, FakeManager()),  # compiling (Future) or not xgrammar
+        (
+            {
+                "grammar": FakeGrammar(
+                    SimpleNamespace(find_jump_forward_string=lambda: "{", is_terminated=lambda: False)
+                )
+            },
+            FakeManager(),
+        ),  # matcher missing fork
         ({"pos": 7}, FakeManager()),  # terminated
         ({"sampling_params": make_params(logprobs=1)}, FakeManager()),
         ({"sampling_params": make_params(repetition_penalty=1.1)}, FakeManager()),
@@ -403,16 +411,29 @@ def test_validate_gaad_config_rejects_atlas_300i_duo(monkeypatch):
 # ------------------------------------------------------------------ runner
 
 
-def test_runner_writes_scheduled_rows_into_the_draft_buffer():
+@pytest.mark.parametrize("dtype", [torch.int64, torch.int32])
+def test_runner_writes_scheduled_rows_into_the_draft_buffer(dtype, monkeypatch):
     from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
-    runner = SimpleNamespace(req_states=SimpleNamespace(draft_tokens=torch.full((4, 3), 7, dtype=torch.int32)))
+    real_from_numpy = torch.from_numpy
+    seen_row_dtypes: list[torch.dtype] = []
+
+    def record_from_numpy(arr):
+        tensor = real_from_numpy(arr)
+        if tensor.ndim == 2:
+            seen_row_dtypes.append(tensor.dtype)
+        return tensor
+
+    monkeypatch.setattr(torch, "from_numpy", record_from_numpy)
+    runner = SimpleNamespace(req_states=SimpleNamespace(draft_tokens=torch.full((4, 3), 7, dtype=dtype)))
     NPUModelRunner._write_scheduled_draft_tokens(
         runner,
         ["a", "b", "c", "u"],
         np.array([2, 0, 3, 1]),
         {"a": [1, 2, 3], "b": [], "c": [5], "u": [-1, -1, -1]},
     )
+    assert seen_row_dtypes == [dtype]
+    assert runner.req_states.draft_tokens.dtype == dtype
     assert runner.req_states.draft_tokens.tolist() == [[7, 7, 7], [7, 7, 7], [1, 2, 3], [5, -1, -1]]
     NPUModelRunner._write_scheduled_draft_tokens(runner, ["b", "u"], np.array([0, 1]), {"b": [], "u": [-1, -1, -1]})
     assert runner.req_states.draft_tokens.tolist() == [[7, 7, 7], [7, 7, 7], [1, 2, 3], [5, -1, -1]]

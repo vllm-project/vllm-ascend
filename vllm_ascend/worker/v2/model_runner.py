@@ -1367,7 +1367,8 @@ class NPUModelRunner(GPUModelRunner):
         never overwritten.
         """
         draft_buffer = self.req_states.draft_tokens
-        rows = np.full((len(req_ids), draft_buffer.shape[1]), -1, dtype=np.int64)
+        rows_dtype = np.int32 if draft_buffer.dtype == torch.int32 else np.int64
+        rows = np.full((len(req_ids), draft_buffer.shape[1]), -1, dtype=rows_dtype)
         has_row = np.zeros(len(req_ids), dtype=bool)
         for i, req_id in enumerate(req_ids):
             tokens = scheduled_spec_decode_tokens.get(req_id)
