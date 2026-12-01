@@ -47,12 +47,11 @@ def finish_hisparse_kv_update(cache, metadata) -> None:
     # Core finish_kv_update uses local query metadata; PCP mirror submission
     # must use gathered writes, which can include prefill from another rank.
     # Core exposes no backend hook to override this submission policy.
-    has_prefill = getattr(metadata, "hisparse_write_has_prefill", None)
-    if has_prefill is None:
+    if getattr(metadata, "hisparse_num_write_tokens", None) is None:
         cache.finish_kv_update()
     elif (
         not cache.dummy_batch
-        and has_prefill
+        and metadata.pcp_has_global_prefill
         and cache.submit_layer_mirror is not None
         and get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.FULL
     ):

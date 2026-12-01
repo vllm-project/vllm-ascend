@@ -27,7 +27,7 @@ and native C8 (E4M3FN values with FP32 scales), with independent Main and
 Indexer KV dtype selection. The A2/A3 extension does not add a BF16 HiSparse
 serving path or change the existing non-HiSparse BF16 path.
 
-On a single Ascend 950 node with colocated Prefill and Decode, you can
+On a single A3 or Ascend 950 node with colocated Prefill and Decode, you can
 [combine HiSparse with AscendStore](#combining-hisparse-with-ascendstore)
 to offload historical KV to local DDR and reuse full KV blocks from MemCache
 across requests.
@@ -39,7 +39,7 @@ across requests.
 | Hardware and software | A2/A3 with the arch22 custom operators, or 950PR&950DT Products with a SIMT-capable CANN 9.2 toolchain. |
 | Cache formats | A2/A3: INT8 C8. 950PR&950DT Products: BF16 or native E4M3FN C8. C4 and TurboQuant are outside the current support scope. |
 | Parallelism and transport | Supports PCP (prefill and decode request sharding). DCP and external P/D transport are outside the current support scope. |
-| Host storage | Use private Host pools per tensor-parallel rank and Core eager Host mirroring. |
+| Host storage | Use eager Host mirroring. With PCP > 1, each worker has a private Host pool. |
 | TopK | The existing SFA requirement of divisibility by 128 applies. |
 | Feature mutual exclusion | HiSparse and `additional_config.sparse_kv_offload_config.enabled` cannot be enabled together. |
 
@@ -126,14 +126,16 @@ for the metrics to check after startup.
 Mooncake support is deferred pending a fix for
 [PUT timeout data corruption](https://github.com/kvcache-ai/Mooncake/issues/4491).
 
-AscendStore keys for HiSparse use the `hisparse-ascendstore-v1` namespace.
-This version identifies the external pool key format. The keys include the
-target and draft checkpoint identities, resolved revisions, dummy-weight mode,
-filename patterns for `sharded_state` and `runai_streamer_sharded`, effective
-model configurations (including RoPE settings), and page layout. If the Hub revision
-resolver is unavailable, pin the checkpoint commit when sharing a persistent
-pool. Use a versioned directory when replacing local weights in a persistent
-pool. Files overwritten in place keep the same model path.
+If the Hub revision resolver is unavailable, pin the checkpoint commit when sharing
+a persistent pool. Use a versioned directory when replacing local weights.
+
+#### Request-sharded decode with AscendStore
+
+Use the AscendStore configuration above and set `--prefill-context-parallel-size`
+greater than 1.
+Run Prefill and Decode on the same node with DCP=1, PP=1, and KVPP disabled.
+The `FULL` graph mode is unsupported.
+Reuse existing external cache entries with PCP=1, and warm the cache after enabling PCP or changing TP or PCP size.
 
 ### Verifying the Feature
 
@@ -157,7 +159,7 @@ A request served from the local prefix cache may leave both counters unchanged.
 | --- | --- |
 | `hisparse_config` | Enables Core HiSparse for the supported sparse Attention backend. |
 | `eager_host_mirror` | Keep `true` for this foundation; Core maintains the Host KV mirror. |
-| `host_pool_gib` | Host pool size in GiB per tensor-parallel rank. Size it for the planned context lengths and concurrency; the example reserves 4 GiB per rank. |
+| `host_pool_gib` | Host pool size in GiB. With PCP > 1, budget this amount per worker for the planned context lengths and concurrency. |
 | `device_buffer_size` | Per-request Hot capacity in KV rows. It must hold the deduplicated union of rows selected during speculative verification and fit the resolver's on-chip UB budget. |
 | `kv_cache_dtype` / `indexer_kv_dtype` | Select main and Indexer KV formats independently from model-weight quantization. |
 
@@ -170,7 +172,7 @@ A request served from the local prefix cache may leave both counters unchanged.
 | `use_layerwise` / `discard_partial_chunks` | In the AscendStore child's `kv_connector_extra_config`, keep `use_layerwise=false` and `discard_partial_chunks=true` for whole-block transfers. |
 | `protocol` | Set to `host_tcp` in the MemCache local configuration. |
 | `hisparse_config.eager_host_mirror` | Set to `true` in `--attention-config`, including for Prefill-only saves. |
-| `prefill_context_parallel_size` | Keep at `1`. |
+| `prefill_context_parallel_size` | Use `1`, or a larger size with the request-sharded decode configuration above. |
 
 To fall back to local computation after an external load fails, set
 `kv_load_failure_policy=recompute` in `--kv-transfer-config`.
