@@ -20,6 +20,7 @@ from vllm_ascend.models.deepseek_v41.model import DeepseekV41DecoderLayer
 def _layer() -> DeepseekV41DecoderLayer:
     layer = DeepseekV41DecoderLayer.__new__(DeepseekV41DecoderLayer)
     torch.nn.Module.__init__(layer)
+    layer.use_fused_hc = False
     layer.hc_mult = 4
     layer.hc_sinkhorn_iters = 3
     layer.norm_eps = 1e-6
@@ -63,15 +64,27 @@ def test_v41_hc_pre_dispatches_fused_operator_with_pre_mix():
     )
 
 
-def test_v41_forward_threads_pre_mix_through_fused_hc_pre():
+@pytest.mark.parametrize(
+    ("rows", "enabled", "bias_loaded", "expect_fused"),
+    [
+        (2, False, False, False),
+        (32, True, False, True),
+        (256, True, False, True),
+        (31, True, False, False),
+        (257, True, False, False),
+        (128, True, True, False),
+    ],
+)
+def test_v41_forward_threads_pre_mix_through_fused_hc_pre(rows, enabled, bias_loaded, expect_fused):
     layer = _layer()
-    hidden_states = torch.randn(2, 4, 8, dtype=torch.bfloat16)
-    incoming_pre = torch.randn(2, 4, dtype=torch.float32)
-    attn_pre = torch.randn(2, 4, dtype=torch.float32)
-    ffn_pre = torch.randn(2, 4, dtype=torch.float32)
-    post = torch.randn(2, 4, dtype=torch.float32)
-    comb = torch.randn(2, 4, 4, dtype=torch.float32)
-    collapsed = torch.randn(2, 8, dtype=torch.bfloat16)
+    layer.use_fused_hc = enabled
+    hidden_states = torch.randn(rows, 4, 8, dtype=torch.bfloat16)
+    incoming_pre = torch.randn(rows, 4, dtype=torch.float32)
+    attn_pre = torch.randn(rows, 4, dtype=torch.float32)
+    ffn_pre = torch.randn(rows, 4, dtype=torch.float32)
+    post = torch.randn(rows, 4, dtype=torch.float32)
+    comb = torch.randn(rows, 4, 4, dtype=torch.float32)
+    collapsed = torch.randn(rows, 8, dtype=torch.bfloat16)
     layer.hc_attn_fn = torch.nn.Parameter(torch.empty(24, 32))
     layer.hc_attn_scale = torch.nn.Parameter(torch.empty(3))
     layer.hc_attn_base = torch.nn.Parameter(torch.empty(24))
@@ -87,18 +100,44 @@ def test_v41_forward_threads_pre_mix_through_fused_hc_pre():
     layer.input_layernorm = MagicMock(side_effect=lambda value: value)
     normalized = torch.randn_like(collapsed)
     layer.post_attention_layernorm = MagicMock(return_value=normalized)
+    layer.post_attention_layernorm.weight = torch.ones(8, dtype=torch.bfloat16)
+    layer.post_attention_layernorm.bias_loaded = bias_loaded
     layer.self_attn = MagicMock(side_effect=lambda _positions, value, _scaling: value)
     layer.mlp = MagicMock(side_effect=lambda value, **_kwargs: value)
     layer.hc_post = MagicMock(side_effect=lambda _x, residual, _post, _comb: residual)
 
-    input_ids = torch.tensor([11, 22])
-    output, next_pre = layer.forward(torch.arange(2), hidden_states, incoming_pre, input_ids=input_ids)
+    input_ids = torch.arange(rows)
+    with patch.object(
+        torch.ops._C_ascend,
+        "npu_hc_post_pre_norm",
+        create=True,
+        return_value=(hidden_states, normalized, post, comb, ffn_pre),
+    ) as op:
+        output, next_pre = layer.forward(torch.arange(rows), hidden_states, incoming_pre, input_ids=input_ids)
 
     assert output is hidden_states
     assert next_pre is ffn_pre
     assert layer.hc_pre.call_args_list[0].args[-1] is incoming_pre
-    assert layer.hc_pre.call_args_list[1].args[-1] is attn_pre
-    layer.post_attention_layernorm.assert_called_once_with(collapsed)
+    if expect_fused:
+        op.assert_called_once_with(
+            collapsed,
+            hidden_states,
+            post,
+            comb,
+            attn_pre,
+            layer.hc_ffn_fn,
+            layer.hc_ffn_scale,
+            layer.hc_ffn_base,
+            layer.post_attention_layernorm.weight,
+            layer.norm_eps,
+            layer.hc_eps,
+        )
+        layer.post_attention_layernorm.assert_not_called()
+        assert layer.hc_post.call_count == 1
+    else:
+        op.assert_not_called()
+        assert layer.hc_pre.call_args_list[1].args[-1] is attn_pre
+        layer.post_attention_layernorm.assert_called_once_with(collapsed)
     layer.mlp.assert_called_once_with(
         normalized,
         input_ids=input_ids,

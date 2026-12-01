@@ -61,9 +61,23 @@ set(VLLM_ASCEND_CUSTOM_OP
 if(SOC_VERSION MATCHES "ascend310p.*|ascend950")
     message(STATUS "Hardware ${SOC_VERSION} detected: skip vllm_ascend_kernels compile")
 else()
+    if(SOC_VERSION MATCHES "[Aa]scend910_93")
+        find_path(PTO_INCLUDE_DIR pto/pto-inst.hpp PATHS
+            "${ASCEND_HOME_PATH}/include" "${ASCEND_HOME_PATH}/aarch64-linux/include" NO_DEFAULT_PATH)
+        if(PTO_INCLUDE_DIR)
+            set(HC_FUSION_DIR "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/hc_post_pre_norm")
+            set(HC_PRE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/csrc/moe/hc_pre")
+            include("${HC_FUSION_DIR}/tiling.cmake")
+            list(APPEND VLLM_ASCEND_CUSTOM_OP "${HC_FUSION_DIR}/kernel.cpp")
+        endif()
+    endif()
     ascendc_library(vllm_ascend_kernels SHARED
         ${VLLM_ASCEND_CUSTOM_OP}
     )
+    if(HC_FUSION_DIR)
+        ascendc_include_directories(vllm_ascend_kernels PRIVATE
+            "${HC_FUSION_DIR}" "${HC_PRE_DIR}/op_kernel" "${CMAKE_CURRENT_BINARY_DIR}" "${PTO_INCLUDE_DIR}")
+    endif()
 endif()
 
 message("TORCH_NPU_PATH is ${TORCH_NPU_PATH}")
@@ -101,6 +115,11 @@ set(
 )
 
 pybind11_add_module(vllm_ascend_C ${VLLM_ASCEND_SRC})
+if(HC_FUSION_DIR)
+  target_sources(vllm_ascend_C PRIVATE "${HC_FUSION_DIR}/binding.cpp")
+  target_include_directories(vllm_ascend_C PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/include/vllm_ascend_kernels")
+  add_dependencies(vllm_ascend_C vllm_ascend_kernels)
+endif()
 if(SOC_VERSION MATCHES "ascend910_93.*")
   target_compile_definitions(vllm_ascend_C PRIVATE VLLM_ASCEND_ENABLE_SPARSE_KV_OFFLOAD)
   target_link_libraries(vllm_ascend_C PRIVATE OpenMP::OpenMP_CXX)
