@@ -1650,18 +1650,24 @@ def test_merged_mla_spans_copy_internal_padding_and_coalesce_only_full_pages(
         block_shapes=[[remote_shape]],
         tp_base_addrs={0: [[remote_base]]},
     )
-    src, dst, lengths = list[int](), list[int](), list[int]()
+    src: list[npt.NDArray[np.uint64]] = []
+    dst: list[npt.NDArray[np.uint64]] = []
+    lengths: list[npt.NDArray[np.uint64]] = []
     thread._append_spec_transfer_addresses(
         0, 0, 0, 1, 1, 1, {(0, 0): [("request", [2, 3], [0, 1])]}, remote, src, dst, lengths
     )
     if local_stride == remote_stride == block_len:
-        assert src == [local_base + 2 * local_stride]
-        assert dst == [remote_base]
-        assert lengths == [2 * block_len]
+        assert _flatten_chunks(src, dst, lengths) == (
+            [local_base + 2 * local_stride],
+            [remote_base],
+            [2 * block_len],
+        )
     else:
-        assert src == [local_base + block * local_stride for block in (2, 3)]
-        assert dst == [remote_base + block * remote_stride for block in (0, 1)]
-        assert lengths == [block_len, block_len]
+        assert _flatten_chunks(src, dst, lengths) == (
+            [local_base + block * local_stride for block in (2, 3)],
+            [remote_base + block * remote_stride for block in (0, 1)],
+            [block_len, block_len],
+        )
 
     # Mooncake READ takes local addresses first. Apply the generated ranges
     # to CPU buffers. Internal padding is copied; leading/trailing regions
@@ -1673,7 +1679,8 @@ def test_merged_mla_spans_copy_internal_padding_and_coalesce_only_full_pages(
             expected[start : start + local_cache.shape[1]].copy_(remote_cache[remote_block])
         gap_start = offset + local_block * local_stride + 32
         expected[gap_start : gap_start + gap].fill_(127)
-    for local_addr, remote_addr, length in zip(src, dst, lengths):
+    flat_src, flat_dst, flat_lengths = _flatten_chunks(src, dst, lengths)
+    for local_addr, remote_addr, length in zip(flat_src, flat_dst, flat_lengths):
         local_start = local_addr - local_raw.data_ptr()
         remote_start = remote_addr - remote_raw.data_ptr()
         assert local_start >= 0 and local_start + length <= local_raw.numel()
