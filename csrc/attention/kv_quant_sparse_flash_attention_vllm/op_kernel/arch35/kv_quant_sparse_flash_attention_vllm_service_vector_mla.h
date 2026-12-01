@@ -645,6 +645,7 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::ProcessSparseKv(
         int64_t dealRow = 0;
         HiSparseC8Plan::HotWrite writes[16];
         uint32_t writeCount = 0;
+        bool writesDeviceZero = false;
         // 1、copy kv in, gm ->ub
         LocalTensor<KV_T> kvInUb = stage0InQue.AllocTensor<KV_T>();
         while (dealRow < maxDealRow && s2 < sparseS2End) { // 拷贝满16行或者遇到-1
@@ -674,10 +675,12 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::ProcessSparseKv(
             if (tileReadsHost && (first != -1 || second != -1)) {
                 auto packed = kvInUb.template ReinterpretCast<int8_t>();
                 if (token0Idx >= 0) {
-                    hisparsePlan.CopyRow(packed, dealRow++, keyBytes, token0Idx, first, writes, writeCount);
+                    hisparsePlan.CopyRow(packed, dealRow++, keyBytes, token0Idx, first,
+                        writes, writeCount, writesDeviceZero);
                 }
                 if (token1Idx >= 0) {
-                    hisparsePlan.CopyRow(packed, dealRow++, keyBytes, token1Idx, second, writes, writeCount);
+                    hisparsePlan.CopyRow(packed, dealRow++, keyBytes, token1Idx, second,
+                        writes, writeCount, writesDeviceZero);
                     continue;
                 }
                 meetEnd = true;
@@ -715,7 +718,8 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::ProcessSparseKv(
         // 2、dequant by vf
         LocalTensor<Q_T> kvDequantOutUb = stage0OutQue.AllocTensor<Q_T>();
         DequantKv(kvDequantOutUb, kvInUb, dealRow, qsfaConstInfo);
-        if (!writePending && writeCount != 0 && !meetEnd && s2 < sparseS2End) {
+        // An out-of-range row in the next chunk can read device row zero.
+        if (!writePending && writeCount != 0 && !writesDeviceZero && !meetEnd && s2 < sparseS2End) {
             // Keep the packed source live while MTE2 loads the other queue slot.
             pendingWriteInput = kvInUb;
             writePending = true;

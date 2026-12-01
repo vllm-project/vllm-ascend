@@ -76,7 +76,7 @@ public:
     // The packed row also contains BF16 and FP32 fields, so move it as bytes.
     __aicore__ inline void CopyRow(AscendC::LocalTensor<int8_t> packed, uint32_t localRow,
         AscendC::GlobalTensor<int8_t> key, int64_t deviceRow, int32_t source,
-        HotWrite *writes, uint32_t &writeCount)
+        HotWrite *writes, uint32_t &writeCount, bool &writesDeviceZero)
     {
         const int64_t hostRow = source >= 0 ? source : -2 - static_cast<int64_t>(source);
         const bool readHost = source != DEVICE_HIT && hostRow >= 0 && hostRow < hostRows_;
@@ -86,6 +86,7 @@ public:
         AscendC::DataCopyPad(packed[localRow * LOCAL_ROW_BYTES], input, params, padding);
         if (readHost && source >= 0) {
             writes[writeCount++] = {localRow, static_cast<uint32_t>(deviceRow)};
+            writesDeviceZero |= deviceRow == 0;
         }
     }
 
