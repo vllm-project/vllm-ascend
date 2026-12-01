@@ -1,0 +1,8 @@
+pr: 24019
+entries:
+  - category: feature
+    text: >-
+      DeepSeek-V4.1-Flash instances on the same Ascend A5 host can share one
+      copy of their native MXFP8 Engram tables. Start a node-local owner and
+      set engram_node_shared_endpoint and engram_node_shared_generation on
+      each instance. Pass --generation when draining a reused owner socket.
