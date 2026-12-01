@@ -2439,11 +2439,6 @@ def _validate_engram_config(vllm_config: VllmConfig) -> None:
         or parallel_config.decode_context_parallel_size != 1
     ):
         raise ValueError("Ascend Engram requires TP=1/2/4/8 with DCP=1.")
-    if parallel_config.prefill_context_parallel_size > 1 and not engram_config.dp_shared_memory:
-        raise ValueError(
-            "DeepSeek V4.1 Engram with PCP > 1 requires dp_shared_memory=True on Ascend. "
-            "Set prefill_context_parallel_size=1 to use non-shared Engram."
-        )
     load_format = vllm_config.load_config.load_format
     if load_format not in ("auto", "safetensors", "rfork", "dummy"):
         raise ValueError("Ascend Engram requires indexed safetensors (auto/safetensors/rfork), or dummy weights.")

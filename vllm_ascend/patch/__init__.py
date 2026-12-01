@@ -196,7 +196,7 @@
 #       Override verify_parallel_config to accept DP > 1 or PCP > 1 and keep
 #       the elastic-EP restrictions. Skip this patch when vLLM does not provide
 #       EngramConfig.
-#       PCP 下仅为未设置的 dp_shared_memory 补默认值，保留显式开关。
+#       Resolve the PCP default while dp_shared_memory is unset.
 #    Related PR (if no, explain why):
 #       No, Ascend-specific PCP topology support.
 #    Future Plan:

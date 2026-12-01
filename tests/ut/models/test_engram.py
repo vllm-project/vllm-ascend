@@ -207,14 +207,30 @@ def test_host_uva_aligns_registration_and_frees_original_allocation(monkeypatch,
         assert lib.unregister_count == int(failure != "register")
 
 
-def test_shared_memory_needs_a_local_dp_peer(monkeypatch):
+@pytest.mark.parametrize(
+    "requested,edp_size,pcp_size,expected",
+    [
+        (True, 1, 1, False),
+        (True, 2, 1, True),
+        (False, 2, 1, False),
+        (False, 1, 2, False),
+        (True, 1, 2, False),
+        (True, 2, 2, True),
+    ],
+)
+def test_shared_memory_resolution(monkeypatch, requested, edp_size, pcp_size, expected):
     from vllm_ascend.models.deepseek_v41.engram import parallel
 
-    monkeypatch.setattr(parallel, "get_engram_dp_size", lambda: 1)
-    assert not resolve_dp_shared_memory(True)
+    monkeypatch.setattr(parallel, "get_engram_dp_size", lambda: edp_size)
+    assert resolve_dp_shared_memory(requested, pcp_size=pcp_size) is expected
+
+
+def test_non_shared_pcp_requires_a_single_rank_engram_group(monkeypatch):
+    from vllm_ascend.models.deepseek_v41.engram import parallel
+
     monkeypatch.setattr(parallel, "get_engram_dp_size", lambda: 2)
-    assert resolve_dp_shared_memory(True)
-    assert not resolve_dp_shared_memory(False)
+    with pytest.raises(ValueError, match="requires dp_shared_memory=True"):
+        resolve_dp_shared_memory(False, pcp_size=2)
 
 
 @pytest.mark.parametrize("dtype,scale_dtype", [(torch.int8, torch.float32), (torch.float8_e4m3fn, torch.uint8)])

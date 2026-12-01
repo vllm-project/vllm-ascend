@@ -22,7 +22,26 @@ def test_engram_patch_is_noop_without_upstream_config(monkeypatch):
     monkeypatch.setattr(importlib.util, "find_spec", lambda name: None)
     root = Path(__file__).resolve().parents[4]
     namespace = runpy.run_path(str(root / "vllm_ascend/patch/platform/patch_engram_config.py"))
-    assert "verify_model_config" not in namespace
+    assert "verify_parallel_config" not in namespace
+    assert "resolve_dp_shared_memory" not in namespace
+
+
+def test_engram_patch_accepts_config_without_shared_memory_resolver(monkeypatch):
+    config_module = pytest.importorskip("vllm.config.engram")
+
+    class LegacyEngramConfig:
+        embedding_across_dp = False
+        dp_shared_memory = True
+
+    monkeypatch.setattr(config_module, "EngramConfig", LegacyEngramConfig)
+    root = Path(__file__).resolve().parents[4]
+    runpy.run_path(str(root / "vllm_ascend/patch/platform/patch_engram_config.py"))
+
+    config = LegacyEngramConfig()
+    assert not hasattr(config, "resolve_dp_shared_memory")
+    config.verify_parallel_config(
+        SimpleNamespace(data_parallel_size=1, prefill_context_parallel_size=2, enable_elastic_ep=False)
+    )
 
 
 @pytest.fixture
@@ -56,6 +75,7 @@ def engram_config():
         (True, None, 4, 1, True),
         (False, False, 4, 1, False),
         (True, False, 8, 1, False),
+        (False, False, 2, 2, False),
         (True, True, 4, 1, True),
         (False, None, 1, 2, True),
         (True, None, 2, 2, True),
@@ -86,21 +106,6 @@ def test_native_engram_resolution_on_npu(engram_config, draft, shared, dp, pcp, 
     if original is not None:
         assert config.engram_config is original
     assert config.engram_config.dp_shared_memory is expected
-
-
-@pytest.mark.parametrize("dp", [1, 2])
-def test_engram_pcp_rejects_explicitly_disabled_sharing(engram_config, dp):
-    from vllm.config import EngramConfig, VllmConfig
-
-    from vllm_ascend.platform import _validate_engram_config
-
-    engram_config.parallel_config.data_parallel_size = dp
-    engram_config.parallel_config.prefill_context_parallel_size = 2
-    engram_config.engram_config = EngramConfig(cpu_offload=True, dp_shared_memory=False)
-    VllmConfig._resolve_and_verify_engram_config(engram_config)
-    with pytest.raises(ValueError, match="PCP > 1 requires dp_shared_memory=True"):
-        _validate_engram_config(engram_config)
-    assert engram_config.engram_config.dp_shared_memory is False
 
 
 @pytest.mark.parametrize(
