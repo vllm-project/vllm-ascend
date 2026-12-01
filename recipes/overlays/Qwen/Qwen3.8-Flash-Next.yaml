@@ -1321,7 +1321,7 @@ guide_sections:
       --max-model-len 8192 \
       --gpu-memory-utilization 0.90 \
       --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
-      --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"method_extra":{"enforce_eager":false}}' \
+      --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"enforce_eager":false}' \
       --host 0.0.0.0 \
       --port 8088
     ```
