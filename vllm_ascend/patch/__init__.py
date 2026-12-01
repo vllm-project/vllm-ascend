@@ -187,6 +187,7 @@
 # ** 6. File: platform/patch_engram_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.config.engram.EngramConfig.verify_parallel_config`
+#   2. `vllm.config.engram.EngramConfig.resolve_dp_shared_memory`
 #    Why:
 #       Upstream requires dp_shared_memory to run with DP > 1; Ascend Engram
 #       also supports host table sharing across PCP replicas (DP x PCP groups),
@@ -195,6 +196,7 @@
 #       Override verify_parallel_config to accept DP > 1 or PCP > 1 and keep
 #       the elastic-EP restrictions. Skip this patch when vLLM does not provide
 #       EngramConfig.
+#       PCP 下仅为未设置的 dp_shared_memory 补默认值，保留显式开关。
 #    Related PR (if no, explain why):
 #       No, Ascend-specific PCP topology support.
 #    Future Plan:

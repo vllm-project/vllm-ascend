@@ -50,17 +50,21 @@ def engram_config():
 
 
 @pytest.mark.parametrize(
-    "draft,shared,dp,pcp",
+    "draft,shared,dp,pcp,expected",
     [
-        (False, None, 4, 1),
-        (True, None, 4, 1),
-        (False, False, 2, 2),
-        (True, True, 4, 1),
-        (False, True, 1, 2),
-        (False, True, 2, 2),
+        (False, None, 4, 1, True),
+        (True, None, 4, 1, True),
+        (False, False, 4, 1, False),
+        (True, False, 8, 1, False),
+        (True, True, 4, 1, True),
+        (False, None, 1, 2, True),
+        (True, None, 2, 2, True),
+        (False, True, 1, 2, True),
+        (False, True, 2, 2, True),
+        (False, None, 1, 1, False),
     ],
 )
-def test_native_engram_resolution_on_npu(engram_config, draft, shared, dp, pcp):
+def test_native_engram_resolution_on_npu(engram_config, draft, shared, dp, pcp, expected):
     from vllm.config import EngramConfig, VllmConfig
     from vllm.platforms import current_platform
 
@@ -81,9 +85,22 @@ def test_native_engram_resolution_on_npu(engram_config, draft, shared, dp, pcp):
     assert type(config.engram_config) is EngramConfig
     if original is not None:
         assert config.engram_config is original
-    # This CPU-offload, multi-DP fixture resolves shared memory to True by default.
-    expected_dp_shared_memory = True if shared is None else bool(shared)
-    assert config.engram_config.dp_shared_memory == expected_dp_shared_memory
+    assert config.engram_config.dp_shared_memory is expected
+
+
+@pytest.mark.parametrize("dp", [1, 2])
+def test_engram_pcp_rejects_explicitly_disabled_sharing(engram_config, dp):
+    from vllm.config import EngramConfig, VllmConfig
+
+    from vllm_ascend.platform import _validate_engram_config
+
+    engram_config.parallel_config.data_parallel_size = dp
+    engram_config.parallel_config.prefill_context_parallel_size = 2
+    engram_config.engram_config = EngramConfig(cpu_offload=True, dp_shared_memory=False)
+    VllmConfig._resolve_and_verify_engram_config(engram_config)
+    with pytest.raises(ValueError, match="PCP > 1 requires dp_shared_memory=True"):
+        _validate_engram_config(engram_config)
+    assert engram_config.engram_config.dp_shared_memory is False
 
 
 @pytest.mark.parametrize(
