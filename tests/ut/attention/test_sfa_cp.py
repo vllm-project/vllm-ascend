@@ -7,6 +7,7 @@ from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, Mock, patch
 
+import numpy as np
 import pytest
 import torch
 import vllm.distributed as vllm_distributed
@@ -44,6 +45,7 @@ from vllm_ascend.weight_switch import (
     WeightSwitchMixin,
 )
 from vllm_ascend.weight_switch.o_proj import OProjectionMode, ParallelOProjection
+from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 
 
 @pytest.fixture(autouse=True)
@@ -1642,9 +1644,10 @@ def _make_builder(rank: int = 0) -> AscendSFADCPMetadataBuilder:
     return builder
 
 
-@pytest.mark.parametrize("local_requests", [[0, 2, 0, 1], []])
+@pytest.mark.parametrize("rank", [None, 0, 1, 2, 3])
 @pytest.mark.parametrize("rope_dim", [0, 2])
-def test_sfa_history_batches_keep_whole_requests_and_receiver_rows(local_requests, rope_dim):
+@pytest.mark.parametrize("physical_block_size,valid_pages", [(2, [4, 3, 4]), (4, [4, 4, 4])])
+def test_sfa_history_batches_keep_whole_requests_and_receiver_rows(rank, rope_dim, physical_block_size, valid_pages):
     builder = _make_builder()
     builder.kernel_block_size = builder.cp_kv_cache_interleave_size = 2
     builder.arange_buffer = torch.arange(8, dtype=torch.int32)
@@ -1653,14 +1656,42 @@ def test_sfa_history_batches_keep_whole_requests_and_receiver_rows(local_request
         model_config=SimpleNamespace(max_model_len=16, dtype=torch.float32),
         attention_config=SimpleNamespace(sparse_mla_prefill_workspace_factor=2),
         parallel_config=SimpleNamespace(decode_context_parallel_size=2, cp_kv_cache_interleave_size=2),
-        cache_config=SimpleNamespace(block_size=2),
+        cache_config=SimpleNamespace(block_size=physical_block_size),
     )
     global_table = torch.arange(1, 13, dtype=torch.int32).view(3, 4)
-    lengths = torch.full((len(local_requests),), 16, dtype=torch.int32)
-    starts = torch.arange(len(local_requests) + 1, dtype=torch.int32)
+    global_lengths = torch.tensor([16, 9, 16], dtype=torch.int32)
+    pcp = None
+    if rank is None:
+        local_requests, query_lens = [0, 1, 2], [1, 1, 15]
+        group_requests = [[0, 1], [2]]
+    else:
+        manager = AscendPCPManager.__new__(AscendPCPManager)
+        manager.pcp_world_size, manager.dcp_world_size, manager.shard_decode_requests = 4, 2, True
+        # The final one-token prompt tail runs as decode. Rank 2 owns neither
+        # decode and rank 3 is entirely idle when all queries are short.
+        scheduled = np.array([1 if rank == 3 else 15, 1, 1])
+        phases = np.array([True, False, True])
+        run_as_decode = np.array([False, False, True])
+        segments = manager._get_rank_segments(rank, scheduled, phases & ~run_as_decode, np.r_[0, scheduled.cumsum()])
+        local_requests = [s.global_batch_req_idx for s in segments] or [0]
+        query_lens = [s.num_tokens for s in segments] or [0]
+        pcp = SimpleNamespace(
+            global_batch=SimpleNamespace(
+                num_reqs=3,
+                seq_lens_np=global_lengths.numpy(),
+                is_prefilling_np=phases,
+                prefill_runs_as_decode_np=run_as_decode,
+            ),
+            local_to_global_req_indices=local_requests,
+        )
+        group_requests = [[1, 2], [0]]
+    starts = torch.tensor([0, *np.cumsum(query_lens)], dtype=torch.int32)
+    num_tokens = sum(query_lens)
+    token_requests = np.repeat(local_requests, query_lens).tolist()
+    lengths = global_lengths[local_requests]
     table = global_table[local_requests]
     metadata = AscendSFADCPMetadata(
-        len(local_requests),
+        num_tokens,
         starts[:-1],
         lengths,
         lengths,
@@ -1673,27 +1704,20 @@ def test_sfa_history_batches_keep_whole_requests_and_receiver_rows(local_request
         pcp_has_global_prefill=True,
         dcp_context=DCPContext(starts[:-1], table, lengths),
     )
-    common = SimpleNamespace(
-        query_start_loc_cpu=starts,
-        pcp_context=SimpleNamespace(
-            global_batch=SimpleNamespace(num_reqs=3, seq_lens_np=torch.tensor([16, 16, 16])),
-            local_to_global_req_indices=local_requests,
-        ),
-    )
+    common = SimpleNamespace(query_start_loc_cpu=starts, pcp_context=pcp, num_reqs=len(local_requests))
     batches = builder._build_kv_gather_batches(common, metadata, table, global_table, torch.tensor([4, 4, 4]))
     assert len(batches) == 2
     seen = []
-    for index, (rows, batch) in enumerate(batches):
-        selected_rows = torch.arange(len(local_requests))[rows].tolist()
-        seen.extend(selected_rows)
-        expected_requests = {0, 1} if index == 0 else {2}
-        assert {local_requests[row] for row in selected_rows} <= expected_requests
-        assert batch.seq_lens.tolist() == [16] * len(selected_rows)
-        assert batch.cum_query_lens.tolist() == list(range(1, len(selected_rows) + 1))
-        expected_ids = torch.arange(1, 9) if index == 0 else torch.arange(9, 13)
-        torch.testing.assert_close(batch.dcp_context.kv_gather_block_ids.long(), expected_ids)
-        assert batch.dcp_context.kv_gather_batches is None
-    assert sorted(seen) == list(range(len(local_requests)))
+    for batch, requests in zip(batches, group_requests):
+        selected = list(range(num_tokens))[batch.tokens]
+        assert [token_requests[row] for row in selected] == [req for req in token_requests if req in requests]
+        seen.extend(selected)
+        local_rows = [i for i, req in enumerate(local_requests) if req in requests and query_lens[i]]
+        assert batch.query_ends.tolist() == np.cumsum([query_lens[i] for i in local_rows]).tolist()
+        torch.testing.assert_close(batch.seq_lens, lengths[local_rows])
+        expected_pages = torch.cat([global_table[req, : valid_pages[req]] for req in requests])
+        torch.testing.assert_close(batch.block_ids, expected_pages.unique())
+    assert sorted(seen) == list(range(num_tokens))
 
     impl = AscendSFADCPImpl.__new__(AscendSFADCPImpl)
     impl.vllm_config = builder.vllm_config
@@ -1709,26 +1733,33 @@ def test_sfa_history_batches_keep_whole_requests_and_receiver_rows(local_request
     generator = torch.Generator().manual_seed(28)
     caches = torch.randn(2, 13, 2, 1, 4 + rope_dim, generator=generator)
     cache = tuple(t.contiguous() for t in caches[0].split((4, rope_dim), -1))
-    q = torch.randn(len(local_requests), 1, 4, generator=generator)
-    qr = torch.randn(len(local_requests), 1, rope_dim, generator=generator) if rope_dim else None
-    topk = torch.tensor([0, 3, 7, 15]).repeat(len(local_requests), 1)
+    q = torch.randn(num_tokens + 1, 1, 4, generator=generator)
+    qr = torch.randn(num_tokens + 1, 1, rope_dim, generator=generator) if rope_dim else None
+    topk = torch.tensor([0, 3, 7, 15]).repeat(num_tokens + 1, 1)
+    topk[:num_tokens, -1] = global_lengths[token_requests] - 1
     manager = WorkspaceManager(torch.device("cpu"))
     calls = []
+    handles = []
 
     def gather(value, group, output):
-        ids = batches[len(calls) % len(batches)][1].dcp_context.kv_gather_block_ids
+        if handles:
+            handles[-1].wait.assert_called_once()
+        ids = batches[len(calls) % len(batches)].block_ids
         torch.testing.assert_close(value, caches[0, ids])
         assert value.shape[0] * 2 <= impl._kv_gather_capacity
         output.copy_(torch.cat((caches[0, ids], caches[1, ids])))
         calls.append(output.data_ptr())
-        return output, Mock()
+        handles.append(Mock())
+        return output, handles[-1]
 
     def attention(owner, query, query_rope, kv, indices, md, query_lengths, key_lengths, **kwargs):
-        table = kwargs["block_table"]
-        keys = kv[0][table[:, indices[0] // 2], indices[0] % 2, 0]
+        repeats = torch.diff(query_lengths, prepend=query_lengths.new_zeros(1))
+        table = kwargs["block_table"].repeat_interleave(repeats, dim=0)
+        pages = table.gather(1, indices // 2)
+        keys = kv[0][pages, indices % 2, 0]
         logits = (query * keys).sum(-1)
         if rope_dim:
-            rope = kv[1][table[:, indices[0] // 2], indices[0] % 2, 0]
+            rope = kv[1][pages, indices % 2, 0]
             logits += (query_rope * rope).sum(-1)
         return (logits.softmax(-1)[..., None] * keys).sum(1, keepdim=True)
 
@@ -1741,16 +1772,17 @@ def test_sfa_history_batches_keep_whole_requests_and_receiver_rows(local_request
         ),
     ):
         impl._kv_gather_workspace()
-        manager.get_simultaneous(((4, *q.shape[1:]), q.dtype))
+        manager.get_simultaneous((tuple(q.shape), q.dtype))
         manager.lock()
-        for _ in range(2):
-            impl._on_kv_cache_written(cache, metadata)
-            if not local_requests:
+        for prefetch in (True, False):
+            if prefetch:
+                impl._on_kv_cache_written(cache, metadata)
+            if num_tokens == 0:
                 impl._on_attention_skipped(cache, metadata)
                 continue
             actual = impl._execute_sparse_flash_attention_process(q, qr, cache, topk, metadata, starts[1:], lengths)
             expected = []
-            for row, req in enumerate(local_requests):
+            for row, req in enumerate(token_requests):
                 positions = topk[row]
                 owners = 1 - positions // 2 % 2  # Logical -> collective order.
                 local_positions = positions // 4 * 2 + positions % 2
@@ -1759,7 +1791,9 @@ def test_sfa_history_batches_keep_whole_requests_and_receiver_rows(local_request
                 if rope_dim:
                     logits += (qr[row] * values[:, 4:]).sum(-1)
                 expected.append((logits.softmax(0)[:, None] * values[:, :4]).sum(0))
-            torch.testing.assert_close(actual[:, 0], torch.stack(expected))
+            torch.testing.assert_close(actual[:num_tokens, 0], torch.stack(expected))
+            assert actual[num_tokens:].count_nonzero() == 0
+        handles[-1].wait.assert_called_once()
         assert len(calls) == 4
         assert len(set(calls)) == 1
         assert metadata.dcp_context.gather_context is None
@@ -1808,15 +1842,16 @@ def test_sfa_history_workspace_is_profiled_and_reused_after_max_length_fit(pcp, 
         model_config=SimpleNamespace(max_model_len=16, dtype=torch.float32),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
     )
+    impl._parallel_o_proj = impl.o_proj = None
     hidden, output = torch.empty(8, 4), torch.ones(8, 4)
     manager = WorkspaceManager(torch.device("cpu"))
     with patch("vllm_ascend.attention.context_parallel.sfa_cp.current_workspace_manager", return_value=manager):
         if pcp or not sharded:
-            impl._forward_dummy(hidden, output, None, None)
+            impl.forward("sfa", hidden, (), None, output)
         manager.lock()
         impl.vllm_config.model_config.max_model_len = 8
         # A missing reservation or a changed persistent key fails after lock.
-        impl._forward_dummy(hidden, output, None, None)
+        impl.forward("sfa", hidden, (), None, output)
         assert torch.count_nonzero(output) == 0
 
 

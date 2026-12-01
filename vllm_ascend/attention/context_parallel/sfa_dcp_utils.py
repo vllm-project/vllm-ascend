@@ -7,19 +7,7 @@ layout without depending on the attention implementation or metadata builders.
 from typing import Any
 
 import torch
-from vllm.config import VllmConfig
 from vllm.utils.math_utils import cdiv
-
-
-def get_sfa_dcp_kv_gather_capacity(config: VllmConfig) -> int:
-    """Rank-local history rows, rounded to whole physical/interleave pages."""
-    parallel = config.parallel_config
-    alignment = max(config.cache_config.block_size, parallel.cp_kv_cache_interleave_size)
-    factor = config.attention_config.sparse_mla_prefill_workspace_factor
-    assert factor is not None  # Resolved once by VllmConfig.
-    return (
-        cdiv(config.model_config.max_model_len * factor, parallel.decode_context_parallel_size * alignment) * alignment
-    )
 
 
 def as_byte_view(x: torch.Tensor) -> torch.Tensor:

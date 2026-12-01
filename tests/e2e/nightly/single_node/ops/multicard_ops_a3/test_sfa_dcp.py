@@ -7,6 +7,7 @@ import os
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import numpy as np
 import pytest
 import torch
 import torch.distributed as dist
@@ -25,8 +26,8 @@ from vllm_ascend.attention.context_parallel.sfa_cp import (  # noqa: E402
     AscendSFADCPMetadata,
     AscendSFADCPMetadataBuilder,
     DCPContext,
+    get_sfa_dcp_kv_gather_capacity,
 )
-from vllm_ascend.attention.context_parallel.sfa_dcp_utils import get_sfa_dcp_kv_gather_capacity  # noqa: E402
 from vllm_ascend.device.device_op import DeviceOperator  # noqa: E402
 
 # Importing the module registers torch.ops.vllm.dcp_a2a_fused.
@@ -34,6 +35,7 @@ from vllm_ascend.ops.triton.dcp import dcp_a2a  # noqa: E402,F401
 from vllm_ascend.ops.triton.dcp.sfa_dcp_exchange import can_exchange, exchange  # noqa: E402
 from vllm_ascend.ops.triton.query_gather_prep import prep_query_head_major  # noqa: E402
 from vllm_ascend.utils import enable_custom_op  # noqa: E402
+from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager  # noqa: E402
 
 RANKS = int(os.environ.get("WORLD_SIZE", "1"))
 pytestmark = pytest.mark.skipif(RANKS not in (2, 4, 8), reason="requires isolated DCP2/4/8")
@@ -86,7 +88,14 @@ def test_whole_request_history_batches_match_full_attention(context, latent, rop
     builder.kernel_block_size = builder.cp_kv_cache_interleave_size = page
     builder.arange_buffer = torch.arange(2 * RANKS, dtype=torch.int32, device="npu")
     builder.dcp_collective_rank_order = torch.arange(RANKS, dtype=torch.int32, device="npu")
-    requests = ([0, 2, 0, 1], [2], [], [1, 0])[rank % 4]
+    # A 2P-token prefill has two one-token rows per rank. Short queries
+    # exercise replicated-request sharding and leave some groups idle.
+    pcp = AscendPCPManager.__new__(AscendPCPManager)
+    pcp.pcp_world_size, pcp.dcp_world_size, pcp.shard_decode_requests = RANKS, RANKS, True
+    scheduled = np.array([2 * RANKS if rope else 1, 1, 1])
+    phases = np.array([True, False, False])
+    segments = pcp._get_rank_segments(rank, scheduled, phases, np.r_[0, scheduled.cumsum()])
+    requests = [segment.global_batch_req_idx for segment in segments]
     table = torch.arange(1, 7, dtype=torch.int32, device="npu").view(3, 2)
     local_table = table[requests]
     starts = torch.arange(len(requests) + 1, dtype=torch.int32)
@@ -108,7 +117,9 @@ def test_whole_request_history_batches_match_full_attention(context, latent, rop
     common = SimpleNamespace(
         query_start_loc_cpu=starts,
         pcp_context=SimpleNamespace(
-            global_batch=SimpleNamespace(num_reqs=3, seq_lens_np=[length] * 3),
+            global_batch=SimpleNamespace(
+                num_reqs=3, seq_lens_np=[length] * 3, is_prefilling_np=phases, prefill_runs_as_decode_np=None
+            ),
             local_to_global_req_indices=requests,
         ),
     )
