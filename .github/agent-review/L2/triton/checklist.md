@@ -4,7 +4,17 @@ Use the [Triton operator contribution guide](../../../../docs/source/developer_g
 when reviewing kernels, their public wrappers, callers and tests. Trace each
 finding to a changed line and a concrete input or execution path.
 
-- `L2-triton#dispatch-contract`: Follow each changed dispatch branch into its
+- `L2-triton#dispatch-contract`: When a PR optimizes an existing kernel, prefer
+  a direct replacement across its supported inputs. If the PR adds a branch
+  to retain the old kernel for some inputs, ask what prevents one implementation
+  from serving both paths. If benchmarks show a regression on part of the
+  workload, ask the author to explain its cause and generalize the optimization.
+  To justify keeping both kernels, look for a concrete constraint or experiments
+  showing why a single implementation cannot reasonably cover both cases. Then
+  check that the routing predicate matches that constraint and that the evidence
+  covers representative inputs on both sides of the boundary.
+
+  Follow each changed dispatch branch into its
   wrapper. For a valid input outside the fast path's supported dtype, shape or
   layout, verify the documented fallback can consume the same input. Check
   optional arguments, output allocation and mutations against the caller.
