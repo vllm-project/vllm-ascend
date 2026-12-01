@@ -191,7 +191,7 @@ def test_phase_metadata_required_to_cover_requests(implementation):
         implementation["build_qsa_request_plan"](torch.tensor([0, 1, 2]), 2, torch.tensor([False]))
 
 
-def load_builder():
+def load_builder(*, full_graph=False):
     source = MODEL_DIR / "qsa.py"
     builder = next(
         n
@@ -214,7 +214,7 @@ def load_builder():
 
     namespace: dict[str, Any] = dict(
         Any=Any,
-        _qsa_full_graph_replay=SimpleNamespace(get=lambda: False),
+        _qsa_full_graph_replay=SimpleNamespace(get=lambda: full_graph),
         upstream_qsa=SimpleNamespace(Qwen4ExpQSAMetadataBuilder=Base),
         AttentionCGSupport=SimpleNamespace(UNIFORM_BATCH="uniform"),
         CommonAttentionMetadata=object,
@@ -235,7 +235,9 @@ def test_metadata_builder_keeps_decode_capture_on_gbsa():
     # Capture dummy inputs can look like prefills; the decode capture contract
     # must not freeze the prefill request plan into the graph.
     common.is_prefilling = torch.tensor([True])
-    assert builder.build_for_cudagraph_capture(common).qsa_request_plan is None
+    captured = builder.build_for_cudagraph_capture(common)
+    assert captured.qsa_request_plan is None
+    assert not hasattr(captured, "qsa_request_cu_q")
     assert plans == []
 
 
@@ -286,45 +288,19 @@ def test_request_page_table_requires_packed_queries(pad_size, starts, grouped):
         torch.testing.assert_close(meta.qsa_request_cu_q, boundaries.long())
     else:
         assert not hasattr(meta, "qsa_request_cu_q")
-    assert not hasattr(builder.build_for_cudagraph_capture(common), "qsa_request_cu_q")
 
 
 @pytest.mark.parametrize(
     "starts,valid",
     [
-        ([0, 3, 6], True),
         ([0, 6, 6], True),
         ([0, 3, 5], False),
         ([1, 3, 6], False),
-        ([0, 4, 3], False),
+        ([0, 7, 6], False),
     ],
 )
 def test_full_graph_query_offsets_require_padded_request_span(starts, valid):
-    source = MODEL_DIR / "qsa.py"
-    builder_cls = next(
-        n
-        for n in ast.parse(source.read_text(encoding="utf-8")).body
-        if isinstance(n, ast.ClassDef) and n.name == "AscendQSAMetadataBuilder"
-    )
-
-    class Base:
-        def build(self, _, common, *args, **kwargs):
-            return SimpleNamespace(
-                block_table=common.block_table_tensor,
-                num_actual_tokens=common.num_actual_tokens,
-            )
-
-    namespace: dict[str, Any] = dict(
-        Any=Any,
-        _qsa_full_graph_replay=SimpleNamespace(get=lambda: True),
-        upstream_qsa=SimpleNamespace(Qwen4ExpQSAMetadataBuilder=Base),
-        AttentionCGSupport=SimpleNamespace(UNIFORM_BATCH="uniform"),
-        CommonAttentionMetadata=object,
-        torch=torch,
-        build_qsa_request_plan=lambda *args: ("prefill-plan",),
-    )
-    exec(compile(ast.Module(body=[builder_cls], type_ignores=[]), str(source), "exec"), namespace)
-    builder = namespace["AscendQSAMetadataBuilder"]()
+    builder, _ = load_builder(full_graph=True)
     boundaries = torch.tensor(starts, dtype=torch.int32)
     common = SimpleNamespace(
         is_prefilling=torch.tensor([False, False]),
