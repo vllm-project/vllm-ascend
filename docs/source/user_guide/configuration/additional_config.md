@@ -38,9 +38,16 @@ setting on all ranks in each expert-parallel group. Set the decode group
 to low latency only when the per-rank scheduler token budget is at most
 4096 and routing selects distinct experts per token.
 
+On supported DeepSeek V4.1 main and draft layers, BF16 MegaGate writes
+INT64 expert IDs and FP32 routing weights directly into the MegaMoE symmetric
+buffer for 384 experts with top-6 and 128 experts with top-3 sqrtsoftplus
+routing. Quantization runs before MegaGate. Hash routing, active multimodal
+routing, route capture and remapped expert placement use the existing router.
+
 | Additional config | Type | Default | Behavior |
 | --- | --- | --- | --- |
 | `deepgemm_mega_moe_low_latency` | bool or null | `null` | Select regular (`false`), low latency (`true`) or auto (`null`). |
+| `enable_deepgemm_mega_gate` | bool | `false` | Use BF16 MegaGate with MegaMoE for eligible routing layers. Compatible with each MegaMoE mode. |
 
 ## How to use
 

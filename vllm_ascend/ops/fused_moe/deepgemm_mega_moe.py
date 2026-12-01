@@ -99,6 +99,9 @@ class DeepGemmExperts:
             raise ValueError("Explicit DeepGEMM low latency requires max_num_batched_tokens <= 4096")
         deep_gemm = load_deepgemm()
         self.kernel = deep_gemm.fp8_fp4_mega_moe
+        self.mega_gate = deep_gemm.bf16_mega_gate if get_ascend_config().enable_deepgemm_mega_gate else None
+        mm_config = config.model_config.multimodal_config
+        self.text_only = mm_config is not None and mm_config.language_model_only
         self.num_shared_experts = text.n_shared_experts or 0
         shared, shared_l1, shared_l2 = self._prepare_shared_weights(layer, deep_gemm.transform_weights_for_mega_moe)
         # Byte-paired UE8M0 is packed along K, not the NZ-transposed layout
@@ -222,7 +225,44 @@ class DeepGemmExperts:
         packed_l1, packed_l2 = transform(self._shared_weight_pair(gate_up), self._shared_weight_pair(down))
         return shared, packed_l1, packed_l2
 
-    def apply(self, layer, x, topk_weights, topk_ids):
+    def supports_mega_gate(self, layer, gate, hidden_states):
+        if self.mega_gate is None or gate is None or layer.router is None:
+            return False
+        router = layer.router
+        weight = gate.weight
+        bias = gate.e_score_correction_bias
+        return (
+            (self.num_experts, self.topk) in ((384, 6), (128, 3))
+            and self.hidden % 128 == 0
+            and weight.dtype == torch.bfloat16
+            and weight.shape == (self.num_experts, self.hidden)
+            and weight.device == hidden_states.device
+            and weight.is_contiguous()
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.is_contiguous()
+            and hidden_states.ndim == 2
+            and hidden_states.shape[1] == self.hidden
+            and 0 < hidden_states.shape[0] <= min(self.max_tokens, 1 << 20)
+            and (
+                bias is None
+                or (
+                    bias.dtype == torch.float32
+                    and bias.is_contiguous()
+                    and bias.device == hidden_states.device
+                    and bias.shape == (self.num_experts,)
+                )
+            )
+            and router.scoring_func == "sqrtsoftplus"
+            and router.renormalize
+            and not router.use_grouped_topk
+            and router.custom_routing_function is None
+            and router.tid2eid is None
+            and (router.bias_vl is None or self.text_only)
+            and router.capture_fn is None
+            and router.eplb_state is None
+        )
+
+    def apply(self, layer, x, topk_weights, topk_ids, *, gate=None):
         from vllm_ascend.ops.fused_moe.moe_comm_method import FusedExpertsResult
 
         count = x.shape[0]
@@ -230,16 +270,31 @@ class DeepGemmExperts:
         # them as E8M0. No device cast or staging copy is needed.
         scale = self.input_scale[:count].view(torch.uint8).view(count, self.hidden // 64, 2)
         torch.ops._C_ascend.dynamic_mx_quant_out(x, self.input_fp8[:count], scale)
-        self.topk_ids[:count].copy_(topk_ids)
-        # DeepInfer scales routed weights before SwiGLU/requantization. Shared
-        # experts have their own kernel path and must not receive this factor.
+        routed_ids = self.topk_ids[:count]
         routed_weights = self.topk_weights[:count]
+        # Shared experts have their own kernel path and do not use this factor.
         routed_scale = getattr(layer, "ascend_megamoe_fold_scale", 1.0)
-        if routed_scale == 1.0:
-            routed_weights.copy_(topk_weights)
-        else:
-            torch.mul(topk_weights, routed_scale, out=routed_weights)
         out = torch.empty((count, self.hidden), dtype=torch.bfloat16, device=x.device)
+        if gate is not None:
+            assert self.mega_gate is not None
+            # Quantize before routing so the gate and experts run back-to-back.
+            self.mega_gate(
+                x,
+                gate.weight,
+                self.topk,
+                False,
+                0,
+                layer.router.routed_scaling_factor * routed_scale,
+                0,
+                bias=gate.e_score_correction_bias,
+                out=(routed_ids, routed_weights),
+            )
+        else:
+            routed_ids.copy_(topk_ids)
+            if routed_scale == 1.0:
+                routed_weights.copy_(topk_weights)
+            else:
+                torch.mul(topk_weights, routed_scale, out=routed_weights)
         self.kernel(
             out,
             (layer.w13_weight, layer.w13_weight_scale),

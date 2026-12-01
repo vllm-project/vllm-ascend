@@ -620,6 +620,20 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         input_ids: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         with self._sequence_parallel_context():
+            backend = getattr(self.routed_experts, "_deepgemm_mega_moe", None)
+            if (
+                backend is not None
+                and self._megamoe_shared_expert_fused
+                and self.is_internal_router
+                and self.routed_experts.can_use_mega_gate(backend, self.gate, hidden_states)
+            ):
+                routed_out, _ = self.routed_experts.forward_impl(
+                    hidden_states=hidden_states,
+                    router_logits=hidden_states,
+                    input_ids=input_ids,
+                    mega_gate=self.gate,
+                )
+                return None, routed_out
             shared_hidden_states = shared_experts_input if shared_experts_input is not None else hidden_states
             if self.ascend_shared_experts is None:
                 if self.is_internal_router:

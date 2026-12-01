@@ -18,7 +18,7 @@ from vllm_ascend.ops.fused_moe.shared_experts import AscendSharedExperts
 
 
 @pytest.fixture
-def context():
+def backend_module():
     spec = importlib.util.spec_from_file_location(
         "deepgemm_mega_moe_backend",
         Path(__file__).resolve().parents[4] / "vllm_ascend/ops/fused_moe/deepgemm_mega_moe.py",
@@ -26,14 +26,22 @@ def context():
     assert spec is not None and spec.loader is not None
     backend: Any = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(backend)
+    return backend
+
+
+@pytest.fixture
+def context(backend_module):
+    backend = backend_module
     config = SimpleNamespace(
         model_config=SimpleNamespace(
-            hf_text_config=SimpleNamespace(model_type="deepseek_v41", n_routed_experts=384, n_shared_experts=0)
+            hf_text_config=SimpleNamespace(model_type="deepseek_v41", n_routed_experts=384, n_shared_experts=0),
+            multimodal_config=None,
         ),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=128),
         parallel_config=SimpleNamespace(use_ubatching=False),
         lora_config=None,
         deepgemm_mega_moe_low_latency=None,
+        enable_deepgemm_mega_gate=False,
     )
     group = SimpleNamespace(world_size=8, device_group=object(), cpu_group=object())
     backend.get_current_vllm_config = lambda: config
@@ -51,7 +59,7 @@ def context():
             num_shared_experts=num_shared_experts,
             x=torch.empty((capacity, hidden), dtype=torch.float8_e4m3fn),
             x_sf=torch.empty((capacity, hidden // 64), dtype=torch.int16),
-            topk_idx=torch.empty((capacity, topk), dtype=torch.int32),
+            topk_idx=torch.empty((capacity, topk), dtype=torch.int64),
             topk_weights=torch.empty((capacity, topk), dtype=torch.float32),
         )
 
@@ -65,6 +73,26 @@ def context():
         ),
     ):
         yield backend, config, group, dependency
+
+
+def test_selecting_mega_moe_requires_shared_build(backend_module):
+    with (
+        patch.dict(sys.modules, {"vllm_ascend.ops.deepgemm": None}),
+        pytest.raises(RuntimeError, match="Install the November DeepGEMM-Ascend build"),
+    ):
+        backend_module.load_deepgemm()
+
+
+def test_selecting_mega_moe_requires_upgraded_native_extension(backend_module):
+    loader = MagicMock()
+    shared_package = SimpleNamespace(load_deepgemm=loader)
+    with (
+        patch.dict(sys.modules, {"vllm_ascend.ops.deepgemm": shared_package}),
+        patch.object(torch.ops, "_C_ascend", SimpleNamespace()),
+        pytest.raises(RuntimeError, match="rebuilding the vLLM Ascend native extension"),
+    ):
+        backend_module.load_deepgemm()
+    loader.assert_not_called()
 
 
 def layer(experts=384, topk=6, ep_size=8):
@@ -386,6 +414,61 @@ def test_explicit_low_latency_requires_a_supported_token_budget(context):
     with pytest.raises(ValueError, match="max_num_batched_tokens <= 4096"):
         backend.DeepGemmExperts(layer())
     dependency.SymmBuffer.assert_not_called()
+
+
+@pytest.mark.parametrize(("experts", "topk"), [(384, 6), (128, 3)])
+def test_mega_gate_writes_routing_directly_before_mega_moe(context, experts, topk):
+    backend, config, _, dependency = context
+    config.enable_deepgemm_mega_gate = True
+    item = layer(experts, topk)
+    adapter = backend.DeepGemmExperts(item)
+    item.router = SimpleNamespace(
+        scoring_func="sqrtsoftplus",
+        renormalize=True,
+        use_grouped_topk=False,
+        custom_routing_function=None,
+        tid2eid=None,
+        bias_vl=None,
+        eplb_state=None,
+        routed_scaling_factor=1.25,
+        capture_fn=None,
+    )
+    item.ascend_megamoe_fold_scale = 1.5
+    gate = SimpleNamespace(
+        weight=torch.ones((experts, 256), dtype=torch.bfloat16),
+        e_score_correction_bias=torch.zeros(experts),
+    )
+    x = torch.ones((2, 256), dtype=torch.bfloat16)
+    assert adapter.supports_mega_gate(item, gate, x)
+    item.router.tid2eid = torch.zeros((1, topk), dtype=torch.int32)
+    assert not adapter.supports_mega_gate(item, gate, x)
+    item.router.tid2eid = None
+    item.router.bias_vl = torch.zeros(experts)
+    assert not adapter.supports_mega_gate(item, gate, x)
+    item.router.bias_vl = None
+    item.router.capture_fn = MagicMock()
+    assert not adapter.supports_mega_gate(item, gate, x)
+    item.router.capture_fn = None
+    assert not adapter.supports_mega_gate(item, gate, x[:0])
+    calls = []
+    dependency.bf16_mega_gate.side_effect = lambda *a, **kw: calls.append("gate")
+    dependency.fp8_fp4_mega_moe.side_effect = lambda *a, **kw: calls.append("moe")
+    with (
+        patch.object(
+            torch.ops._C_ascend, "dynamic_mx_quant_out", side_effect=lambda *a: calls.append("quant"), create=True
+        ),
+        patch.dict(
+            sys.modules,
+            {"vllm_ascend.ops.fused_moe.moe_comm_method": SimpleNamespace(FusedExpertsResult=SimpleNamespace)},
+        ),
+    ):
+        adapter.apply(item, x, None, None, gate=gate)
+    assert calls == ["quant", "gate", "moe"]
+    gate_call = dependency.bf16_mega_gate.call_args
+    assert gate_call.args[5] == 1.25 * 1.5
+    ids, weights = gate_call.kwargs["out"]
+    assert ids.dtype == torch.int64 and ids.data_ptr() == adapter.buffer.topk_idx.data_ptr()
+    assert weights.dtype == torch.float32 and weights.data_ptr() == adapter.buffer.topk_weights.data_ptr()
 
 
 @pytest.mark.parametrize("tokens", [0, 1024])
