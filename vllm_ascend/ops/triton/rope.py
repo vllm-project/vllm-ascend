@@ -689,6 +689,8 @@ def rope_forward_triton_siso(
     if cos_sin_cache is not None and positions is not None:
         if positions.shape[0] != num_tokens:
             raise ValueError("positions and qk must contain the same number of tokens")
+        if cos_sin_cache.stride(-1) != 1:
+            raise ValueError("cos_sin_cache must have unit column stride")
         cache_width = cos_sin_cache.shape[-1]
         if rope_dim == -1:
             rope_dim = cache_width
@@ -718,6 +720,8 @@ def rope_forward_triton_siso(
             raise ValueError("cos, sin, and qk must contain the same number of tokens")
         cos = cos.view(num_tokens, -1)
         sin = sin.view(num_tokens, -1)
+        if cos.stride(-1) != 1 or sin.stride(-1) != 1:
+            raise ValueError("cos and sin must have unit column stride")
         cos_width = cos.shape[1]
         if rope_dim == -1:
             rope_dim = cos_width * 2

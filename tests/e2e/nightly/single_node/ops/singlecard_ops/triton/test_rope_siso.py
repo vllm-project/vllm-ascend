@@ -43,13 +43,16 @@ def test_rope_siso_dimension_modes(is_neox_style, dtype, rotary_dim, input_mode,
     # Keep the head count small to avoid the separate large-head UB limit.
     generator = torch.Generator(device="cpu").manual_seed(0)
     query = torch.randn(4, 2, 128, generator=generator, dtype=dtype, device="cpu")
-    cache = torch.randn(8, rotary_dim, generator=generator, dtype=dtype, device="cpu")
+    cache = torch.randn(8, 128, generator=generator, dtype=dtype, device="cpu")
     positions = torch.tensor([7, 1, 4, 0], dtype=torch.int64, device="cpu")
-    cos, sin = cache.index_select(0, positions).chunk(2, dim=-1)
+    selected = cache.index_select(0, positions)[:, :rotary_dim]
+    cos, sin = selected.chunk(2, dim=-1)
     if input_mode == "cache":
-        kwargs = {"cos_sin_cache": cache.to("npu:0"), "positions": positions.to("npu:0")}
+        # Slice after transfer so partial rotations exercise the padded row stride.
+        kwargs = {"cos_sin_cache": cache.to("npu:0")[:, :rotary_dim], "positions": positions.to("npu:0")}
     else:
-        kwargs = {"cos": cos.to("npu:0"), "sin": sin.to("npu:0")}
+        device_cos, device_sin = selected.to("npu:0").chunk(2, dim=-1)
+        kwargs = {"cos": device_cos, "sin": device_sin}
     if dimension_arg == "sentinel":
         kwargs["rope_dim"] = -1
     elif dimension_arg == "explicit":

@@ -103,6 +103,19 @@ class TestRopeSiso(unittest.TestCase):
             with self.subTest(case=case):
                 self.assert_dimension_rejected(96, **kwargs)
 
+    def test_coefficient_columns_require_unit_stride(self):
+        storage = torch.empty(4, 128, device="cpu")
+        padded = storage[:, :64]
+        strided = storage[:, ::2]
+        for name, tables in (
+            ("cos", {"cos": strided, "sin": padded}),
+            ("sin", {"cos": padded, "sin": strided}),
+            ("cache", {"cos_sin_cache": strided, "positions": self.positions}),
+        ):
+            with self.subTest(table=name), self.assertRaisesRegex(ValueError, "stride"):
+                rope.rope_forward_triton_siso(self.qk, **tables)
+        self.kernel.__getitem__.assert_not_called()
+
     def test_token_counts_must_match(self):
         cos = torch.empty(4, 32, device="cpu")
         cache = torch.empty(8, 64, device="cpu")
