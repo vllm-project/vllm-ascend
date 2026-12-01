@@ -928,6 +928,9 @@ class AscendW8A8MXFP8DSDynamicLinearMethod(AscendW8A8MXFP8DynamicLinearMethod):
         return params_dict
 
     def process_weights_after_loading(self, layer):
+        modelslim_wo_a = self.quant_method == ASCEND_QUANTIZATION_METHOD and layer.prefix.endswith("wo_a")
+        if modelslim_wo_a and getattr(layer, "_already_called_process_weights_after_loading", False):
+            return
         if self.block_size % self.group_size != 0:
             raise ValueError(
                 "MXFP8 weight block size must be divisible by the "
@@ -946,6 +949,9 @@ class AscendW8A8MXFP8DSDynamicLinearMethod(AscendW8A8MXFP8DynamicLinearMethod):
             layer.weight_scale.data = layer.weight_scale.data.repeat_interleave(self.block_size, dim=0)
 
         n_dim, k_dim = layer.weight_scale.data.shape
+        if modelslim_wo_a and k_dim % 2:
+            layer.weight_scale.data = F.pad(layer.weight_scale.data, (0, 1))
+            k_dim += 1
         layer.weight_scale.data = layer.weight_scale.data.reshape(n_dim, k_dim // 2, 2)
         layer.weight.data = layer.weight.data.transpose(0, 1)
         layer.weight_scale.data = layer.weight_scale.data.transpose(0, 1)
@@ -963,6 +969,17 @@ class AscendW8A8MXFP8DSDynamicLinearMethod(AscendW8A8MXFP8DynamicLinearMethod):
                 .transpose(1, 2)
                 .contiguous()
             )
+            if modelslim_wo_a:
+                # Keep the grouped buffers referenced by the captured decode graph.
+                if hasattr(layer, "_mxfp8_weight_buf"):
+                    layer._mxfp8_weight_buf.copy_(layer.weight.data)
+                    layer._mxfp8_scale_buf.copy_(layer.weight_scale.data)
+                    layer.weight.data = layer._mxfp8_weight_buf
+                    layer.weight_scale.data = layer._mxfp8_scale_buf
+                else:
+                    layer._mxfp8_weight_buf = layer.weight.data
+                    layer._mxfp8_scale_buf = layer.weight_scale.data
+                layer._already_called_process_weights_after_loading = True
         elif layer.prefix.endswith("wo_b"):
             # DSA PCP gathers these tensors directly along the leading
             # dimension, which requires contiguous HCCL inputs.
