@@ -62,7 +62,7 @@ from vllm_ascend.attention.attention_c8_mxfp import (
     mxfp_cache_spec,
     mxfp_cache_views_for_spec,
 )
-from vllm_ascend.attention.attention_v1 import AscendAttentionState
+from vllm_ascend.attention.attention_v1 import AscendAttentionState, AscendKimiK31GQADraftAttentionImpl
 from vllm_ascend.attention.context_parallel.dsa_cp import AscendDSACPMetadataBuilder
 from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
@@ -419,7 +419,10 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
             common_page_size = _align_up(common_page_size, alignment)
         for layer_name in attention_layer_names:
             spec = kv_cache_spec[layer_name]
-            if c8_attention_specs and getattr(attn_layers[layer_name].impl, "is_draft_cache", False):
+            impl = attn_layers[layer_name].impl
+            if c8_attention_specs and (
+                getattr(impl, "is_draft_cache", False) or isinstance(impl, AscendKimiK31GQADraftAttentionImpl)
+            ):
                 continue
             page_size_padded = common_page_size if spec.page_size_bytes < common_page_size else spec.page_size_padded
             kv_cache_spec[layer_name] = replace(spec, page_size_padded=page_size_padded)

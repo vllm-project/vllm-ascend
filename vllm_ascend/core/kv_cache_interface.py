@@ -23,6 +23,8 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
 
+from vllm_ascend.ascend_config import is_kimi_c8_config, supports_kimi_static_c8_model
+
 
 @dataclass(frozen=True, kw_only=True)
 class AscendGQADraftFullAttentionSpec(FullAttentionSpec):
@@ -83,11 +85,12 @@ def uses_kimi_k31_bf16_cache(vllm_config: VllmConfig) -> bool:
 
 
 def uses_kimi_k31_gqa_draft(vllm_config: VllmConfig) -> bool:
-    """Select the K3.1 draft that keeps its TP-sharded heads on every token."""
+    """Select a Kimi GQA draft that keeps its TP-sharded heads on every token."""
+    model = getattr(vllm_config, "model_config", None)
     speculative_config = getattr(vllm_config, "speculative_config", None)
     draft = getattr(speculative_config, "draft_model_config", None)
     return (
-        is_kimi_k31_model_config(getattr(vllm_config, "model_config", None))
+        (is_kimi_k31_model_config(model) or (is_kimi_c8_config(vllm_config) and supports_kimi_static_c8_model(model)))
         and getattr(speculative_config, "method", None) == "dspark"
         and "Qwen3DSparkModel" in (getattr(draft, "architectures", None) or ())
     )

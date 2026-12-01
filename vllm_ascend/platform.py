@@ -526,7 +526,6 @@ class NPUPlatform(Platform):
 
         _validate_routing_replay_config(vllm_config)
         _validate_pcp_dcp_config(vllm_config)
-        _validate_draft_decode_context_parallel_config(vllm_config)
         _validate_parallel_config(vllm_config)
         _validate_engram_config(vllm_config)
 
@@ -538,6 +537,7 @@ class NPUPlatform(Platform):
         if vllm_config.cache_config.cache_dtype == "fp8" or vllm_config.attention_config.indexer_kv_dtype == "fp8":
             assert get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION)
         _resolve_kimi_mla_fp8_cache(vllm_config)
+        _validate_draft_decode_context_parallel_config(vllm_config)
 
         # 4.Make sure the config is compatible with Ascend
         _fix_incompatible_config(vllm_config)
@@ -1213,6 +1213,8 @@ def _update_compilation_modes(vllm_config: VllmConfig, ascend_config: AscendConf
     from vllm.config import CompilationMode
     from vllm.config.compilation import CUDAGraphMode
 
+    from vllm_ascend.core.kv_cache_interface import uses_kimi_k31_gqa_draft
+
     compilation_config = vllm_config.compilation_config
     model_config = vllm_config.model_config
     additional_config = vllm_config.additional_config
@@ -1255,18 +1257,20 @@ def _update_compilation_modes(vllm_config: VllmConfig, ascend_config: AscendConf
     if (
         is_kimi_c8_config(vllm_config)
         and ascend_config.enable_mega_kda_replayssm
-        and vllm_config.speculative_config is None
+        and (vllm_config.speculative_config is None or uses_kimi_k31_gqa_draft(vllm_config))
         and kv_transfer is not None
         and kv_transfer.is_kv_consumer
         and not enforce_eager
     ):
-        # The single-token external MegaKDA path synchronously copies its
-        # prefix lengths to the device. Keep it outside both graph runtimes.
+        # MegaKDA's external variable-length ABI performs a synchronous copy.
+        # Keep this operator outside both graph runtimes.
         model_config.enforce_eager = enforce_eager = True
         compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+        if vllm_config.speculative_config is not None:
+            vllm_config.speculative_config.enforce_eager = True
         logger.warning_once(
             "Kimi static C8 Decode runs MegaKDA ReplaySSM in eager mode because "
-            "the single-token operator performs a synchronous host-to-device copy."
+            "the external operator performs a synchronous host-to-device copy."
         )
 
     if enforce_eager:
@@ -1935,12 +1939,21 @@ def _configure_kimi_k31_bf16_dcp_graph(vllm_config: VllmConfig) -> None:
 
 
 def _validate_draft_decode_context_parallel_config(vllm_config: VllmConfig) -> None:
+    from vllm_ascend.core.kv_cache_interface import uses_kimi_k31_gqa_draft
+
     speculative_config = vllm_config.speculative_config
     if speculative_config is None:
         return
 
     parallel_config = vllm_config.parallel_config
     decode_context_parallel_size = parallel_config.decode_context_parallel_size
+    if is_kimi_c8_config(vllm_config) and uses_kimi_k31_gqa_draft(vllm_config):
+        if (
+            vllm_config.model_config.dtype != torch.bfloat16
+            or vllm_config.cache_config.cache_dtype not in ("auto", "bfloat16")
+            or speculative_config.kv_cache_dtype not in (None, "auto", "bfloat16")
+        ):
+            raise ValueError("Kimi static C8 with GQA DSpark requires BF16 activations and BF16 draft KV.")
     if decode_context_parallel_size <= 1:
         return
 
@@ -1970,9 +1983,18 @@ def _validate_draft_decode_context_parallel_config(vllm_config: VllmConfig) -> N
     else:
         draft_tensor_parallel_size = parallel_config.tensor_parallel_size
 
-    from vllm_ascend.core.kv_cache_interface import uses_kimi_k31_gqa_draft
-
     if uses_kimi_k31_gqa_draft(vllm_config):
+        if is_kimi_c8_config(vllm_config):
+            supported = (
+                vllm_config.use_v2_model_runner
+                and parallel_config.pipeline_parallel_size == 1
+                and pcp_size == 1
+                and parallel_config.tensor_parallel_size == draft_tensor_parallel_size == 8
+                and decode_context_parallel_size == 8
+            )
+            if not supported:
+                raise ValueError("Kimi static C8 GQA DSpark requires RunnerV2, target TP8/DCP8/PCP1/PP1 and draft TP8.")
+            return
         if not _validate_kimi_k31_bf16_dcp(vllm_config) or draft_tensor_parallel_size != 8:
             raise ValueError(
                 "Kimi K3.1 GQA DSpark with target DCP requires the RunnerV2 BF16 TP8/DCP8/PCP1/PP1 path "

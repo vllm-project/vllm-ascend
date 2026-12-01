@@ -34,9 +34,11 @@ from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
 import vllm_ascend.patch.platform.patch_kv_cache_utils as kv_cache_utils_patch
 from vllm_ascend.core.kv_cache_interface import (
     AscendCircularBufferSpec,
+    AscendGQADraftSlidingWindowSpec,
     AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
     AscendSlidingWindowMLASpec,
+    get_kv_cache_dcp_size,
     register_ascend_kv_cache_specs,
 )
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
@@ -770,6 +772,26 @@ def test_deepseek_v4_groups_use_logical_sizes_and_full_attention_manager() -> No
     for group in grouped_specs[:2]:
         spec = next(iter(group.kv_cache_specs.values()))
         assert KVCacheSpecRegistry.get_manager_class(spec) is FullAttentionManager
+
+
+def test_kimi_static_c8_gqa_draft_keeps_its_own_page_size_and_dcp():
+    specs = _make_kimi_k3_dspark_kv_cache_specs(block_size=1664, page_size=1664 * 576)
+    for name, spec in specs.items():
+        if isinstance(spec, AscendMLAAttentionSpec):
+            specs[name] = replace(spec, dtype=torch.float8_e4m3fn, static_fp8_pa_nz=True)
+        elif isinstance(spec, FullAttentionSpec):
+            specs[name] = AscendGQADraftSlidingWindowSpec(
+                block_size=128, num_kv_heads=2, head_size=64, dtype=torch.bfloat16, sliding_window=2048
+            )
+
+    groups = kv_cache_utils_patch._kimi_c8_mixed_page_groups(specs)
+
+    assert groups is not None
+    assert [len(group.layer_names) for group in groups] == [24, 23, 23, 23, 5]
+    assert [group.kv_cache_spec.block_size for group in groups] == [1664] * 4 + [128]
+    assert get_kv_cache_dcp_size(groups[0].kv_cache_spec, 8) == 8
+    assert get_kv_cache_dcp_size(groups[-1].kv_cache_spec, 8) == 1
+    assert isinstance(groups[-1].kv_cache_spec, AscendGQADraftSlidingWindowSpec)
 
 
 @pytest.mark.parametrize(

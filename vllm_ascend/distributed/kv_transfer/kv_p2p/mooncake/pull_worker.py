@@ -28,6 +28,7 @@ from vllm.v1.kv_cache_interface import (
 
 from vllm_ascend.ascend_config import is_kimi_c8_config
 from vllm_ascend.core.kv_cache_interface import (
+    AscendGQADraftFullAttentionSpec,
     AscendGQADraftSlidingWindowSpec,
     AscendSFAIndexerCacheSpec,
     get_kv_cache_dcp_size,
@@ -701,6 +702,11 @@ class MooncakePullRecvingThread(threading.Thread):
             for local_layer_index, remote_layer_index in layer_pairs:
                 spec_index = self.spec_indices[local_layer_index]
                 spec = self.kv_cache_specs[spec_index]
+                layer_transfer_end = transfer_end
+                if getattr(self, "_kimi_c8_enabled", False) and isinstance(
+                    spec, (AscendGQADraftFullAttentionSpec, AscendGQADraftSlidingWindowSpec)
+                ):
+                    layer_transfer_end = request_metadata.num_computed_tokens + request_metadata.num_external_tokens
                 layer_pair = (local_layer_index, remote_layer_index)
                 remote_tp_rank_groups = tp_rank_groups_by_layer[layer_pair]
                 if isinstance(spec, FullAttentionSpec):
@@ -763,7 +769,7 @@ class MooncakePullRecvingThread(threading.Thread):
                         remote_metadata.cp_kv_cache_interleave_size,
                         local_dcp_size,
                         remote_metadata.indexer_replication_sizes[remote_layer_index],
-                        transfer_end=transfer_end,
+                        transfer_end=layer_transfer_end,
                     )
                     request_block_ids_by_spec[cache_key] = transfer_block_ids
 

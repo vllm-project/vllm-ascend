@@ -219,7 +219,14 @@ def _get_kimi_k3_dspark_mixed_kv_cache_groups(
     draft_attention_specs = {
         name: spec
         for name, spec in kv_cache_spec.items()
-        if name.startswith(_KIMI_K3_DRAFT_LAYER_PREFIX) and isinstance(spec, FullAttentionSpec)
+        if name.startswith(_KIMI_K3_DRAFT_LAYER_PREFIX)
+        and isinstance(spec, FullAttentionSpec)
+        and not isinstance(spec, AscendGQADraftFullAttentionSpec)
+    }
+    local_draft_specs = {
+        name: spec
+        for name, spec in kv_cache_spec.items()
+        if isinstance(spec, (AscendGQADraftFullAttentionSpec, AscendGQADraftSlidingWindowSpec))
     }
     mamba_specs = {
         name: spec
@@ -227,10 +234,12 @@ def _get_kimi_k3_dspark_mixed_kv_cache_groups(
         if name.startswith(_KIMI_K3_TARGET_LAYER_PREFIX) and isinstance(spec, MambaSpec)
     }
 
-    matched_layer_count = len(target_attention_specs) + len(draft_attention_specs) + len(mamba_specs)
+    matched_layer_count = (
+        len(target_attention_specs) + len(draft_attention_specs) + len(local_draft_specs) + len(mamba_specs)
+    )
     if (
         not target_attention_specs
-        or not draft_attention_specs
+        or not (draft_attention_specs or local_draft_specs)
         or not mamba_specs
         or matched_layer_count != len(kv_cache_spec)
     ):
@@ -242,6 +251,8 @@ def _get_kimi_k3_dspark_mixed_kv_cache_groups(
     # Mixed native page sizes are an opt-in C8 layout. Preserve the base
     # uniform-page signature for every C16/other model.
     has_c8 = any(getattr(spec, "static_fp8_pa_nz", False) for spec in attention_specs)
+    if local_draft_specs and not has_c8:
+        return None
     if len({spec.block_size for spec in attention_specs}) != 1 or (
         not has_c8 and len({spec.page_size_bytes for spec in (*attention_specs, *mamba_specs.values())}) != 1
     ):
@@ -284,6 +295,14 @@ def _get_kimi_k3_dspark_mixed_kv_cache_groups(
         len(target_attention_specs),
         len(draft_attention_specs),
         [len(group.layer_names) for group in groups[1:]],
+    )
+    # GQA draft groups have full token ownership even when target MLA is
+    # DCP-sharded. Preserve the concrete draft spec in the scheduler.
+    draft_layers_by_spec: dict[KVCacheSpec, list[str]] = defaultdict(list)
+    for name, spec in local_draft_specs.items():
+        draft_layers_by_spec[spec].append(name)
+    groups.extend(
+        KVCacheGroupSpec(layer_names=names, kv_cache_spec=spec) for spec, names in draft_layers_by_spec.items()
     )
     return groups
 
@@ -780,7 +799,8 @@ def _update_engine_kv_cache_capacity(vllm_config: VllmConfig, kv_cache_config: K
         vllm_config.cache_config.block_size = min(
             group.kv_cache_spec.block_size
             for group in groups
-            if isinstance(group.kv_cache_spec, FullAttentionSpec)
+            if get_kv_cache_spec_kind(group.kv_cache_spec)
+            in (KVCacheSpecKind.FULL_ATTENTION, KVCacheSpecKind.MLA_ATTENTION)
             and get_kv_cache_dcp_size(group.kv_cache_spec, dcp) == dcp
         )
     _orig_update_engine_kv_cache_capacity(vllm_config, kv_cache_config)
