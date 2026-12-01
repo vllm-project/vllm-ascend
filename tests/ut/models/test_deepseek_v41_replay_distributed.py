@@ -3,9 +3,9 @@
 
 """Exercise replay coordination with real DP/PCP collectives on four CPUs."""
 
-import sys
 from dataclasses import dataclass
 from datetime import timedelta
+from importlib import import_module
 from types import SimpleNamespace
 
 import numpy as np
@@ -13,11 +13,6 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from vllm.config import CUDAGraphMode
-
-from vllm_ascend.models.deepseek_v41 import decoder_replay_state as replay_mod
-from vllm_ascend.models.deepseek_v41.decoder_replay_layers import AscendDecoderReplayLayers
-from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
 PCP_SIZE = 2
 DP_SIZE = 2
@@ -57,6 +52,15 @@ class PCPGroup:
 
 
 def _distributed_replay_worker(rank, init_method):
+    # Spawned ranks start outside pytest and need the same CPU dependency setup.
+    import_module("tests.ut.conftest")
+
+    from vllm.config import CUDAGraphMode
+
+    from vllm_ascend.models.deepseek_v41 import decoder_replay_state as replay_mod
+    from vllm_ascend.models.deepseek_v41.decoder_replay_layers import AscendDecoderReplayLayers
+    from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
+
     dist.init_process_group(
         "gloo",
         init_method=init_method,
@@ -203,11 +207,10 @@ def _distributed_replay_worker(rank, init_method):
         dist.destroy_process_group()
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="fork inherits the CPU test dependency mocks")
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="The replay test requires Gloo collectives")
 def test_pcp_dp_replay_collectives(tmp_path):
-    mp.start_processes(
+    mp.spawn(
         _distributed_replay_worker,
-        args=(f"file://{tmp_path / 'rendezvous'}",),
+        args=((tmp_path / "rendezvous").as_uri(),),
         nprocs=DP_SIZE * PCP_SIZE,
-        start_method="fork",
     )
