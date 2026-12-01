@@ -321,7 +321,7 @@ def allocate_cache_views(config, device="cpu"):
         _get_cache_attention_groups(config, layers, {}),
         [group.kv_cache_spec.block_size for group in config.kv_cache_groups],
         {},
-        KVCacheLayout.LBHNC,
+        KVCacheLayout.LBNHC,
     )
     for name, cache in caches.items():
         layers[name].bind_kv_cache(cache)

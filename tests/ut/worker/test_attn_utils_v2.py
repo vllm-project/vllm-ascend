@@ -1199,7 +1199,7 @@ def test_main_dsv4_materializes_real_planner_geometry_once(monkeypatch):
     caches = attn_utils.allocate_kv_cache_main(
         kv_cache_config,
         device=torch.device("cpu"),
-        layout=KVCacheLayout.LBHNC,
+        layout=KVCacheLayout.LBNHC,
         kernel_block_sizes=[8, 8],
     )
 
@@ -1565,7 +1565,7 @@ def test_mrv2_initializes_dsv4_cache_only_layer(
         cache_dtype="auto",
         # vLLM #51718: main's init_kv_cache reads the resolved KV cache layout
         # from the cache config; the Ascend DSV4 path ignores it.
-        get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBHNC,
+        get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC,
     )
     hf_config = SimpleNamespace(compress_ratios=[4], model_type="deepseek_v4")
     vllm_config = SimpleNamespace(
