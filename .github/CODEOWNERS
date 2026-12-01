@@ -63,7 +63,7 @@
 /mkdocs.yml @MrZ20 @liqian79
 
 # examples
-/examples/ @MrZ20
+/examples/ @MrZ20 @wangxiaoteng888 @nwpu-zxr
 /examples/rl/ @Ronald1995 @Liccol
 /examples/rfork/ @yangsonglin13
 
@@ -272,7 +272,7 @@
 # /vllm_ascend/weight_switch
 
 # EC manager
-/vllm_ascend/ec_manager @wangxiyuan
+/vllm_ascend/ec_manager @hanxi-java
 
 # Benchmark
 /benchmarks @wangxiyuan
