@@ -20,7 +20,7 @@ import threading
 import unittest
 from itertools import product
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, call, patch
 
 import numpy as np
 
@@ -1394,11 +1394,6 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
         worker.m_store.register_buffer.assert_called_once()
 
     def test_start_load_kv_sync(self):
-        worker = self._make_worker(extra_config={"load_async": False})
-        worker.m_store.get = MagicMock(return_value=[0])
-        # Setup token database
-        worker.token_database.set_group_buffers({0: [1000, 2000]}, {0: [160]})
-
         load_spec = LoadSpec(vllm_cached_tokens=0, kvpool_cached_tokens=16, can_load=True, token_len=16)
         req = ReqMeta(
             req_id="r1",
@@ -1409,11 +1404,20 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
         )
         meta = AscendConnectorMetadata(set(), set())
         meta.add_request(req)
-        worker.start_load_kv(meta)
-        worker.m_store.get.assert_called_once()
-        stats = worker.get_stats()
-        self.assertEqual(stats.data["load_get_keys"], 1)
-        self.assertEqual(len(stats.data["load_get_duration_seconds"]), 1)
+        for role in ("kv_producer", "kv_both"):
+            with self.subTest(role=role):
+                worker = self._make_worker(kv_role=role, extra_config={"backend": "mooncake", "load_async": False})
+                operations = MagicMock()
+                operations.get.return_value = [0]
+                worker.m_store.get = operations.get
+                # Setup token database
+                worker.token_database.set_group_buffers({0: [1000, 2000]}, {0: [160]})
+                with patch.object(torch.npu, "current_stream", return_value=operations):
+                    worker.start_load_kv(meta)
+                self.assertEqual(operations.method_calls, [call.synchronize(), call.get(ANY, ANY, ANY)])
+                stats = worker.get_stats()
+                self.assertEqual(stats.data["load_get_keys"], 1)
+                self.assertEqual(len(stats.data["load_get_duration_seconds"]), 1)
 
     def test_start_load_kv_sync_skips_pp_local_empty_group(self):
         worker = self._make_worker(extra_config={"load_async": False})
@@ -1525,7 +1529,7 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
         kwargs["invalid_block_ids"].add(7)
         self.assertEqual(worker.get_block_ids_with_load_errors(), {7})
 
-    def test_wait_for_save_submits_batch_without_joining_queue(self):
+    def test_wait_for_save_submits_batch_then_drains_queue(self):
         worker = self._make_worker()
         worker.kv_send_thread = MagicMock(spec=KVCacheStoreSendingThread)
         worker.kv_send_thread.request_queue = MagicMock()
@@ -1544,12 +1548,15 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
         module = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker"
         with patch(f"{module}.torch.npu", create=True):
             worker.wait_for_save(meta)
-        worker.kv_send_thread.raise_if_failed.assert_not_called()
+        worker.kv_send_thread.raise_if_failed.assert_called_once_with()
         worker.kv_send_thread.add_save_batch.assert_called_once_with([req])
-        worker.kv_send_thread.request_queue.join.assert_not_called()
+        worker.kv_send_thread.request_queue.join.assert_called_once_with()
         self.assertIs(worker._previous_save_batch, save_batch)
+        worker.kv_send_thread.assert_has_calls(
+            [call.add_save_batch([req]), call.request_queue.join(), call.raise_if_failed()]
+        )
 
-    def test_wait_for_save_skip_non_save(self):
+    def test_wait_for_save_drains_queue_without_new_saves(self):
         worker = self._make_worker()
         worker.kv_send_thread = MagicMock(spec=KVCacheStoreSendingThread)
         worker.kv_send_thread.request_queue = MagicMock()
@@ -1564,9 +1571,25 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
         meta = AscendConnectorMetadata(set(), set())
         meta.add_request(req)
         worker.wait_for_save(meta)
-        worker.kv_send_thread.raise_if_failed.assert_not_called()
+        worker.kv_send_thread.raise_if_failed.assert_called_once_with()
         worker.kv_send_thread.add_save_batch.assert_not_called()
-        worker.kv_send_thread.request_queue.join.assert_not_called()
+        worker.kv_send_thread.request_queue.join.assert_called_once_with()
+        worker.kv_send_thread.assert_has_calls([call.request_queue.join(), call.raise_if_failed()])
+
+    def test_wait_for_save_propagates_sender_failure_after_drain(self):
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import KVCacheStoreSendingThread
+
+        worker = self._make_worker()
+        worker.kv_send_thread = MagicMock(spec=KVCacheStoreSendingThread)
+        worker.kv_send_thread.request_queue = MagicMock()
+        worker.kv_send_thread.raise_if_failed.side_effect = RuntimeError("save failed")
+        meta = AscendConnectorMetadata(set(), set())
+
+        with self.assertRaisesRegex(RuntimeError, "save failed"):
+            worker.wait_for_save(meta)
+
+        worker.kv_send_thread.add_save_batch.assert_not_called()
+        worker.kv_send_thread.assert_has_calls([call.request_queue.join(), call.raise_if_failed()])
 
     def test_get_finished_producer_clears_synchronous_completions(self):
         worker = self._make_worker(kv_role="kv_producer")
@@ -3283,6 +3306,27 @@ class TestKVPoolWorkerTpMismatch(unittest.TestCase):
         self.assertEqual(stats.data["load_get_keys"], len(worker.m_store.get.call_args.args[0]))
         self.assertEqual(len(stats.data["load_get_duration_seconds"]), 1)
 
+    def test_tp_mismatch_get_orders_only_synchronous_prefill_reads(self):
+        for role, load_async, expected_sync in (
+            ("kv_producer", False, True),
+            ("kv_both", False, True),
+            ("kv_consumer", False, False),
+            ("kv_producer", True, False),
+        ):
+            with self.subTest(role=role, load_async=load_async):
+                worker = self._make_strided_worker()
+                worker.kv_role = role
+                worker.load_async = load_async
+                operations = MagicMock()
+                operations.get.return_value = [0]
+                worker.m_store.get = operations.get
+
+                with patch.object(torch.npu, "current_stream", return_value=operations):
+                    worker._load_kv_tp_mismatch(block_hashes=[b"h0"], block_ids=[5], token_len=4, mask_num=0)
+
+                expected = [call.synchronize()] if expected_sync else []
+                self.assertEqual(operations.method_calls, [*expected, call.get(ANY, ANY, ANY)])
+
     def test_store_kv_tp_mismatch_skips_when_not_stored(self):
         worker = self._make_worker(extra_config={"backend": "mooncake", "prefill_tp_size": 4}, num_kv_heads=8)
         worker.m_store = MagicMock()
@@ -3600,6 +3644,57 @@ class TestKVPoolWorkerResetStore(unittest.TestCase):
         worker.reset_store()
 
         worker.m_store.remove_all.assert_called_once_with()
+
+
+class TestLazyInitGate(unittest.TestCase):
+    PW = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker"
+
+    def _run_init_backend(self, use_compress=False, architectures=None):
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
+
+        worker = KVPoolWorker.__new__(KVPoolWorker)
+        worker.backend = "mooncake"
+        worker.use_compress = use_compress
+        worker.vllm_config = SimpleNamespace(
+            model_config=SimpleNamespace(hf_config=SimpleNamespace(architectures=architectures))
+        )
+        backend_cls = MagicMock()
+        fake_module = SimpleNamespace(Backend=backend_cls)
+        parallel_config = object()
+        extra_config = {"backend": "mooncake"}
+        with (
+            patch(self.PW + ".backend_map", {"mooncake": {"path": "fake_backend", "name": "Backend"}}),
+            patch(self.PW + ".importlib", SimpleNamespace(import_module=lambda _path: fake_module)),
+        ):
+            worker._init_backend(parallel_config, extra_config)
+        self.assertIs(worker.m_store, backend_cls.return_value)
+        self.assertEqual(backend_cls.call_args.args, (parallel_config,))
+        self.assertEqual(backend_cls.call_args.kwargs["extra_config"], extra_config)
+        return backend_cls
+
+    def test_qwen_flash_next_requests_lazy_init_without_compression(self):
+        backend_cls = self._run_init_backend(architectures=["Qwen4ExpForConditionalGeneration"])
+        self.assertTrue(backend_cls.call_args.kwargs["lazy_init"])
+
+    def test_compressed_model_keeps_lazy_init(self):
+        backend_cls = self._run_init_backend(use_compress=True)
+        self.assertTrue(backend_cls.call_args.kwargs["lazy_init"])
+
+    def test_architecture_match_is_exact(self):
+        for architectures in (
+            None,
+            [],
+            ["Qwen4ExpForCausalLM"],
+            ["Qwen4ExpForConditionalGenerationExtra"],
+            ["LlamaForCausalLM"],
+        ):
+            with self.subTest(architectures=architectures):
+                backend_cls = self._run_init_backend(architectures=architectures)
+                self.assertFalse(backend_cls.call_args.kwargs["lazy_init"])
+
+    def test_matching_architecture_in_list_requests_lazy_init(self):
+        backend_cls = self._run_init_backend(architectures=["OtherArchitecture", "Qwen4ExpForConditionalGeneration"])
+        self.assertTrue(backend_cls.call_args.kwargs["lazy_init"])
 
 
 if __name__ == "__main__":

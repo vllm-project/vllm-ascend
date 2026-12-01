@@ -52,6 +52,39 @@ KV Cache supports the following three external storage backends, choose the stor
     | Software Dependencies | Requires `openyuanrong-datasystem` |
     | Feature Mutex | • Worker cannot configure both Coordinator and etcd discovery backends simultaneously.<br>• Under `P2P_TRANSFER` or FabricMem mode, client-side device memory pre-registration is always skipped regardless of `enable_dev_mem_pregister` value. |
 
+### Native Store and CANN Replay Configuration
+
+On the CANN branch, ordinary `AscendStoreConnector` configurations use the native
+0.32 Store implementation. PCP does not select the legacy CANN Store protocol.
+For the DeepSeek-V4.1 PCP4 pooling and SWA replay configuration, keep
+`--swa-bounded-replay` and use these Store extra options:
+
+```json
+{
+  "backend": "mooncake",
+  "use_layerwise": false,
+  "load_async": true
+}
+```
+
+The same protocol selection applies to the Memcache backend. Follow the model's
+[deployment guide](../../tutorials/models/DeepSeek-V4.1-Flash.md) for the supported
+hardware profile and all model, graph-mode and parallel-layout constraints;
+this does not enable DCP replay or layerwise pooling for DeepSeek-V4.1.
+
+Do not enable `use_layerwise_range`, `hybrid_cache_c128_chunk`, or
+`layerwise_host_kv_offload` in this configuration. Those options explicitly
+select the retained CANN range/workspace protocol, whose replay path still
+requires request-level transfer with PCP=1 and DCP=1. Its cache objects and
+buffer lifecycle are not interchangeable with native Store.
+
+This branch retains the RFC's asynchronous loading for request-level SWA
+replay: the scheduler and worker enable asynchronous loading even if
+`load_async` is false. Set `load_async` to true explicitly for this configuration.
+Failed-load reporting and recomputation handling remain in place. Native
+layerwise Store keeps its own lifecycle and model restrictions. The legacy
+CANN backends retain their existing QoS limits and initialization behavior.
+
 ### Upgrading Pools with Strided MLA Caches
 
 Bulk and layerwise pooling transfer MLA components in separate physical-block segments when a scheduler block contains multiple kernel blocks with gaps between their payloads. The components must be contiguous inside each physical block. Partial layerwise transfers copy only the token interval covered by each segment. Dense cache layouts retain their existing packed representation.
@@ -1594,7 +1627,7 @@ Refer to the verification operations in Steps 1–5 of Configuration Examples.
 | `use_layerwise` | bool | false | No | true / false | Layer-by-layer KV save/load, supported by both Mooncake and Memcache backends. Only supported on the Prefill node. |
 | `prefill_pp_size` | int | 1 | Required when Prefill PP + consumer writes | Positive integer | Prefill PP size. |
 | `prefill_pp_layer_partition` | str | No default | No | Comma-separated layer numbers, e.g., "30,31" | Prefill PP layer partition. If not configured, layers are evenly divided by `prefill_pp_size`. |
-| `qos_priority` | int | 0 | No | [0, 4] (integer, larger = higher priority) | KV Pool transfer QoS priority. |
+| `qos_priority` | int | Unset | No | [0, 7] (integer, larger = higher priority) | KV Pool transfer QoS priority. |
 
 **NOTE:** When using `AscendStoreConnector` together with `MooncakeConnector` (V1) or `MooncakeConnectorV2`, the current TCP port allocations may still overlap ports reserved by other workers or components. This includes V1 worker handshake ports and V2 scheduler control ports. Distinct DP indices do not guarantee disjoint TCP port ranges; check these allocations against worker and component port reservations before deployment. `lookup_rpc_port` only identifies the local IPC endpoint and does not resolve these TCP port conflicts.
 
@@ -1619,7 +1652,7 @@ Refer to the verification operations in Steps 1–5 of Configuration Examples.
 
 ### QoS Configuration
 
-Both the Mooncake and Memcache backends support configuring the transfer QoS. The valid range is **0-4 (integers only)**, and the default value is 0 when not configured. A larger value means a higher transfer priority. Invalid values (non-integer, out of range) cause startup to fail fast with a validation error.
+Both the Mooncake and Memcache backends support configuring the transfer QoS. The valid range is **0-7 (integers only)**. If `qos_priority` is omitted, the connector leaves the backend environment as configured. Values **5-7** emit a warning to verify that the transfer backend and switch are configured for that priority. Invalid values (non-integer or out of range) cause startup to fail with a validation error.
 
 QoS can be configured through `kv_connector_extra_config`, which is injected into the backend-specific configuration automatically:
 
@@ -1638,9 +1671,9 @@ QoS can be configured through `kv_connector_extra_config`, which is injected int
 
 | Parameter | Type | Default | Required | Value Range | Description |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `qos_priority` | int | 0 | No | [0, 4] (integer, larger = higher priority) | Supported by both Mooncake and Memcache backends. Invalid values (non-integer, out of range) cause fast startup failure. |
+| `qos_priority` | int | Unset | No | [0, 7] (integer, larger = higher priority) | Supported by both Mooncake and Memcache backends. Invalid values (non-integer, out of range) cause fast startup failure. |
 
-Values in `kv_connector_extra_config` take precedence over environment variables; a WARN log is emitted on override. For the Mooncake backend, `qos_priority` is merged into existing `ASCEND_GLOBAL_RESOURCE_CONFIG` (other fields preserved). When `ASCEND_GLOBAL_RESOURCE_CONFIG` was not set, configuring `qos_priority` also creates it.
+Values in `kv_connector_extra_config` take precedence over environment variables; a WARN log is emitted on override. For the Mooncake backend, `qos_priority` is merged into existing `ASCEND_GLOBAL_RESOURCE_CONFIG` (other fields preserved). Configuring `qos_priority` creates `ASCEND_GLOBAL_RESOURCE_CONFIG` if it is absent. For Memcache, an explicit `qos_priority` sets `MF_DEVICE_UB_QOS`.
 
 ## FAQ
 
