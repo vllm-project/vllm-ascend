@@ -11,17 +11,23 @@
 #pragma once
 
 #include "kernel_operator.h"
+#include "../resolver_scratch.h"
 #include <cstdint>
 
 struct HiSparseArch22Descriptor {
     uint64_t pointers[19];
-    uint64_t geometry[25];
+    uint64_t geometry[26];
 };
 
 namespace {
 using namespace AscendC;
 constexpr int32_t kHit = int32_t(0x80000000U);
 constexpr int32_t kMiss = 0x40000000;
+constexpr int32_t kOverlapWriterAssigned = 0x20000000;
+constexpr int32_t kOverlapRepeated = 0x10000000;
+using vllm_ascend::hisparse::kOverlapBitmapMode;
+using vllm_ascend::hisparse::kOverlapBitmapRowsPerBit;
+using vllm_ascend::hisparse::kOverlapBitmapSuffix;
 constexpr int32_t kSlotMask = 0xFFFF;
 constexpr int32_t kTile = 256;
 constexpr int32_t kMaxResidentColumns = 1024;
@@ -55,10 +61,15 @@ __aicore__ inline void Store(uint64_t address, int64_t offset, LocalTensor<T> da
     Sync<HardEvent::MTE3_S>();
 }
 
+template <bool OverlapPlan>
 class Resolver {
 public:
     __aicore__ inline Resolver(const HiSparseArch22Descriptor &descriptor, TPipe &pipe) : d(descriptor)
     {
+        if constexpr (OverlapPlan) {
+            bitmapPlan = d.geometry[25] == kOverlapBitmapMode;
+            gatherRepeated = d.pointers[12] && d.pointers[13] && d.pointers[14];
+        }
         rows = d.geometry[0];
         topk = d.geometry[1];
         hot = d.geometry[2];
@@ -73,6 +84,20 @@ public:
         tags = tagsBuffer.Get<int32_t>();
         order = orderBuffer.Get<int32_t>();
         io = ioBuffer.Get<int32_t>();
+    }
+
+    __aicore__ inline int64_t PlanBase(int32_t row) const
+    {
+        return int64_t(row) * (topk + (bitmapPlan ? kOverlapBitmapSuffix : 0));
+    }
+
+    __aicore__ inline void StoreBitmap(int32_t row, uint64_t bitmap, LocalTensor<int32_t> scratch)
+    {
+        if (!bitmapPlan) return;
+        scratch.SetValue(0, int32_t(bitmap));
+        scratch.SetValue(1, int32_t(bitmap >> 32));
+        for (int32_t i = 2; i < kOverlapBitmapSuffix; ++i) scratch.SetValue(i, 0);
+        Store(d.pointers[10], PlanBase(row) + topk, scratch, kOverlapBitmapSuffix);
     }
 
     __aicore__ inline int32_t Request(int32_t row) const
@@ -352,7 +377,9 @@ public:
                     }
                     Sync<HardEvent::V_S>();
                     if (kind == 0) {
-                        Store(d.pointers[10], int64_t(row) * topk + base, result, n);
+                        if constexpr (!OverlapPlan) {
+                            Store(d.pointers[10], int64_t(row) * topk + base, result, n);
+                        }
                     } else if (kind == 1) {
                         if (!compact) count += kept;
                         Store(d.pointers[8], int64_t(row) * topk + base, result, n);
@@ -379,6 +406,13 @@ public:
                           topk - base < kTile ? topk - base : kTile);
                 }
                 count = compactCount;
+            }
+            if constexpr (OverlapPlan) {
+                for (int32_t base = 0; base < topk; base += kTile) {
+                    Store(d.pointers[10], PlanBase(row) + base, lower,
+                          topk - base < kTile ? topk - base : kTile);
+                }
+                StoreBitmap(row, 0, io);
             }
             Scalar(d.pointers[11], int64_t(row) * d.geometry[20], count);
             Scalar(d.pointers[14], row, 0);
@@ -427,7 +461,14 @@ public:
                 Translate(Read<int32_t>(logicalBase, int64_t(row) * logicalStride + col), host, device);
                 if (device < 0 && host >= 0) {
                     ++references;
-                    if (Lookup(host, true, position) < 0) error = -1;
+                    const int32_t entry = Lookup(host, true, position);
+                    if (entry < 0) {
+                        error = -1;
+                    } else if constexpr (OverlapPlan) {
+                        if (gatherRepeated && values.GetValue(entry) != position) {
+                            values.SetValue(entry, values.GetValue(entry) | kOverlapRepeated);
+                        }
+                    }
                 }
                 ++position;
             }
@@ -478,20 +519,46 @@ public:
                 int32_t host, device;
                 Translate(Read<int32_t>(logicalBase, int64_t(row) * logicalStride + col), host, device);
                 int32_t h = device < 0 && host >= 0 ? Lookup(host) : -1;
-                if (h >= 0 && values.GetValue(h) == position) {
-                    int32_t slot = order.GetValue(hot - 1 - rank);
-                    values.SetValue(h, kMiss | slot);
-                    tags.SetValue(slot, host);
-                    io.SetValue(buffered, host);
-                    io.SetValue(kTile + buffered, Physical(slot));
-                    ++rank;
-                    if (++buffered == kTile || rank == misses) {
-                        Store(d.pointers[12], swapBase + rank - buffered, io, buffered);
-                        Store(d.pointers[13], swapBase + rank - buffered, io[kTile], buffered);
-                        buffered = 0;
+                if constexpr (OverlapPlan) {
+                    const int32_t entry = h >= 0 ? values.GetValue(h) : kHit;
+                    const int32_t repeated = gatherRepeated ? entry & kOverlapRepeated : 0;
+                    if ((entry & ~repeated) == position) {
+                        const int32_t slot = order.GetValue(hot - 1 - rank++);
+                        values.SetValue(h, kMiss | repeated | slot);
+                        tags.SetValue(slot, host);
+                        if (repeated) {
+                            io.SetValue(buffered, host);
+                            io.SetValue(kTile + buffered, Physical(slot));
+                            ++refills;
+                            if (++buffered == kTile) {
+                                Store(d.pointers[12], swapBase + refills - buffered, io, buffered);
+                                Store(d.pointers[13], swapBase + refills - buffered, io[kTile], buffered);
+                                buffered = 0;
+                            }
+                        }
+                    }
+                } else {
+                    if (h >= 0 && values.GetValue(h) == position) {
+                        int32_t slot = order.GetValue(hot - 1 - rank);
+                        values.SetValue(h, kMiss | slot);
+                        tags.SetValue(slot, host);
+                        io.SetValue(buffered, host);
+                        io.SetValue(kTile + buffered, Physical(slot));
+                        ++rank;
+                        if (++buffered == kTile || rank == misses) {
+                            Store(d.pointers[12], swapBase + rank - buffered, io, buffered);
+                            Store(d.pointers[13], swapBase + rank - buffered, io[kTile], buffered);
+                            buffered = 0;
+                        }
                     }
                 }
                 ++position;
+            }
+        }
+        if constexpr (OverlapPlan) {
+            if (buffered) {
+                Store(d.pointers[12], swapBase + refills - buffered, io, buffered);
+                Store(d.pointers[13], swapBase + refills - buffered, io[kTile], buffered);
             }
         }
         Store(d.pointers[6], int64_t(state) * hot, tags, hot);
@@ -530,23 +597,40 @@ public:
         const uint64_t maskOut = d.pointers[15];
         const bool byteMask = d.geometry[24] != 0;
         for (int32_t row = first; row < end; ++row) {
+            uint64_t bitmap = 0;
             int32_t count = 0, compactCount = 0;
             for (int32_t base = 0; base < topk; base += kTile) {
                 int32_t extent = topk - base < kTile ? topk - base : kTile;
                 for (int32_t i = 0; i < extent; ++i) {
                     int32_t host = -1, device = -1;
                     if (valid) Translate(Read<int32_t>(logicalBase, int64_t(row) * logicalStride + base + i), host, device);
-                    io.SetValue(kTile + i, host);
-                    if (valid && !error && device < 0 && host >= 0) {
-                        int32_t h = Lookup(host);
-                        device = h >= 0 ? Physical(values.GetValue(h) & kSlotMask) : -1;
+                    if constexpr (OverlapPlan) {
+                        int32_t plan = -1;
+                        if (valid && !error && device < 0 && host >= 0) {
+                            const int32_t h = Lookup(host);
+                            const int32_t entry = h >= 0 ? values.GetValue(h) : kHit;
+                            device = h >= 0 ? Physical(entry & kSlotMask) : -1;
+                            if (entry >= 0 && (entry & kMiss) && !(entry & kOverlapRepeated) && device >= 0 &&
+                                int64_t(device / blockSpan) * attentionGap + device % blockSpan < attentionCapacity) {
+                                // A single reference writes Hot; others read the immutable Host row.
+                                plan = entry & kOverlapWriterAssigned ? -host - 2 : host;
+                                values.SetValue(h, entry | kOverlapWriterAssigned);
+                            }
+                        }
+                        io.SetValue(kTile + i, plan);
+                    } else {
+                        io.SetValue(kTile + i, host);
+                        if (valid && !error && device < 0 && host >= 0) {
+                            int32_t h = Lookup(host);
+                            device = h >= 0 ? Physical(values.GetValue(h) & kSlotMask) : -1;
+                        }
                     }
                     if (error) device = -1;
                     io.SetValue(i, device);
                     count += device >= 0;
                 }
                 Store(deviceOut, int64_t(row) * topk + base, io, extent);
-                Store(hostOut, int64_t(row) * topk + base, io[kTile], extent);
+                if constexpr (!OverlapPlan) Store(hostOut, int64_t(row) * topk + base, io[kTile], extent);
                 if (attentionOut) {
                     int32_t kept = 0;
                     for (int32_t i = 0; i < extent; ++i) {
@@ -554,12 +638,22 @@ public:
                         int64_t mapped = device < 0 ? -1 :
                             int64_t(device / blockSpan) * attentionGap + device % blockSpan;
                         if (!compact) io.SetValue(i, mapped);
-                        else if (mapped >= 0 && mapped < attentionCapacity) io.SetValue(kept++, mapped);
+                        else if (mapped >= 0 && mapped < attentionCapacity) {
+                            if constexpr (OverlapPlan) {
+                                const int32_t plan = io.GetValue(kTile + i);
+                                io.SetValue(kTile + kept, plan);
+                                if (bitmapPlan && plan != -1) {
+                                    bitmap |= uint64_t{1} << ((compactCount + kept) / kOverlapBitmapRowsPerBit);
+                                }
+                            }
+                            io.SetValue(kept++, mapped);
+                        }
                     }
                     if (compact) {
                         // Keep order and duplicates; only Attention is compacted.
                         // Virtual indices and the refill plan retain their ABI.
                         Store(attentionOut, int64_t(row) * attentionStride + compactCount, io, kept);
+                        if constexpr (OverlapPlan) Store(hostOut, PlanBase(row) + compactCount, io[kTile], kept);
                         compactCount += kept;
                     } else {
                         Store(attentionOut, int64_t(row) * attentionStride + base, io, extent);
@@ -595,11 +689,13 @@ public:
                 for (int32_t base = compactCount; base < topk; base += kTile) {
                     int32_t extent = topk - base < kTile ? topk - base : kTile;
                     Store(attentionOut, int64_t(row) * attentionStride + base, io, extent);
+                    if constexpr (OverlapPlan) Store(hostOut, PlanBase(row) + base, io, extent);
                 }
                 count = compactCount;
             }
             Scalar(d.pointers[11], int64_t(row) * d.geometry[20], count);
-            int32_t swaps = misses - (row - first) * topk;
+            if constexpr (OverlapPlan) StoreBitmap(row, bitmap, io);
+            int32_t swaps = (OverlapPlan ? refills : misses) - (row - first) * topk;
             swaps = swaps < 0 ? 0 : (swaps > topk ? topk : swaps);
             Scalar(d.pointers[14], row, error ? 0 : swaps);
             for (int32_t i = 0; i < 8; ++i) io.SetValue(i, 0);
@@ -617,6 +713,8 @@ private:
     int32_t rows, topk, hot, hashSize;
     int32_t first = 0, end = 0, request = -1, state = -1;
     int32_t references = 0, misses = 0, error = 0;
+    int32_t refills = 0;
+    bool bitmapPlan = false, gatherRepeated = false;
     // Last valid page/block-table entries cached by Translate/Physical.
     int32_t reqCol = -1, reqPage = 0, stCol = -1, stPage = 0, blkCol = -1, blkPage = 0;
     TBuf<TPosition::VECCALC> keysBuffer, valuesBuffer, tagsBuffer, orderBuffer, ioBuffer;

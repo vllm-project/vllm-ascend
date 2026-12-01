@@ -66,7 +66,7 @@ inline void resolve_residency(
     const std::optional<at::Tensor> &miss_mask, const std::optional<at::Tensor> &stats,
     int64_t host_rows, int64_t hot_block_size, int64_t source_block_size,
     int64_t resident_block_size, int64_t resident_null_block,
-    int64_t attention_block_stride, int64_t union_rows, int64_t attention_capacity)
+    int64_t attention_block_stride, int64_t union_rows, int64_t attention_capacity, bool emit_overlap_plan)
 {
     const int64_t topk = logical.size(1);
     // EXEC_NPU_CMD binds arguments to non-const lvalue references, so every
@@ -90,6 +90,14 @@ inline void resolve_residency(
     const int64_t attention_stride = attention ? attention->stride(0) : topk;
     const int64_t counts_stride = counts ? counts->stride(0) : 1;
     const int64_t miss_mask_bytes = static_cast<int64_t>(miss_mask.has_value() && miss_mask->element_size() == 1);
+    const int64_t overlap_plan = static_cast<int64_t>(emit_overlap_plan);
+    if (emit_overlap_plan) {
+        TORCH_CHECK(is_arch22_soc() && attention_capacity > 0 && attention && !miss_mask &&
+                    resolved.is_contiguous() && resolved.scalar_type() == at::kInt && resolved.dim() == 2 &&
+                    resolved.size(0) == logical.size(0) &&
+                    (resolved.size(1) == topk || is_overlap_bitmap_width(topk, resolved.size(1))),
+                    "HiSparse overlap requires arch22, compact attention and a contiguous TopK or bitmap plan");
+    }
     EXEC_NPU_CMD(
         aclnnHisparseResolveResidency,
         logical, hot_table,
@@ -101,7 +109,7 @@ inline void resolve_residency(
         logical_stride, source_stride,
         resident_stride, hot_table_stride,
         attention_stride, counts_stride,
-        miss_mask_bytes,
+        miss_mask_bytes, overlap_plan,
         dgi, lru, output, resolved, errors,
         attention_t, counts_t,
         swap_host_t, swap_device_t,

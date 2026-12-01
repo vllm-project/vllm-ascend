@@ -11,9 +11,10 @@ from typing import Any
 import torch
 from vllm.model_executor.warmup.jit_warmup import kernel_launcher
 from vllm.model_executor.warmup.jit_warmup_triton_helper import LaunchSpec, TritonWarmupTensor
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import HAS_TRITON, tl, triton
 
 from vllm_ascend.ops.triton.ascend_jit_warmup import AscendTritonJitKernel
+from vllm_ascend.ops.triton.triton_utils import _resolve_triton_ascend_op
 
 _INVALID_INDEX = tl.constexpr(-1)
 # Hot table entries hold nonnegative signed int32 Host slots.
@@ -104,6 +105,229 @@ def scatter_min_representatives(
             raise ValueError("HiSparse representative output must be nonempty for nonempty input")
         _TRITON_SCATTER_MIN_REPRESENTATIVES(index, source, representatives, num_rows, _PREFILL_REPRESENTATIVE_TILE)
     return representatives
+
+
+_STAGED_C8_BLOCK_ROWS = 128
+# Bound UB working sets. Larger block tables or K use the existing Torch path.
+_STAGED_C8_MAX_TABLE_COLUMNS = 4096
+_STAGED_C8_MAX_TOPK = 2048
+# Match a 1M context with 128-token logical pages. Read only the selected window.
+RESIDENT_C8_MAX_TABLE_COLUMNS = 8192
+_RESIDENT_C8_TABLE_WINDOW = 512
+_sort = _resolve_triton_ascend_op("sort") if HAS_TRITON else None
+
+
+@triton.jit(do_not_specialize=["table_rows", "table_columns", "staged_pages"])
+def _map_staged_c8_indices_kernel(
+    logical_ptr,
+    table_ptr,
+    request_ptr,
+    physical_ptr,
+    table_rows,
+    table_columns,
+    staged_pages,
+    TOPK: tl.constexpr,
+    TOPK_TILE: tl.constexpr,
+    TABLE_TILE: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr,
+):
+    row = tl.program_id(0)
+    req = tl.load(request_ptr + row)
+    req = tl.where(req < 0, req + table_rows, req)
+    valid_req = (req >= 0) & (req < table_rows)
+    table_col = tl.arange(0, TABLE_TILE)
+    # Load the small lookup table contiguously once. Ascend's vector gather
+    # accepts FP32 payloads, so preserve the integer IDs via bitcast.
+    page_ids = tl.load(
+        table_ptr + req * table_columns + table_col, mask=valid_req & (table_col < table_columns), other=-1
+    )
+    col = tl.arange(0, TOPK_TILE)
+    logical = tl.load(logical_ptr + row * TOPK + col, mask=col < TOPK, other=-1)
+    page = logical // BLOCK_ROWS
+    lookup = tl.minimum(tl.maximum(page, 0), table_columns - 1)
+    staged = tl.gather(page_ids.to(tl.float32, bitcast=True), lookup, 0).to(tl.int32, bitcast=True)
+    valid = valid_req & (logical >= 0) & (page < table_columns) & (staged >= 0) & (staged < staged_pages)
+    physical = staged * BLOCK_ROWS + (logical & (BLOCK_ROWS - 1))
+    tl.store(physical_ptr + row * TOPK + col, tl.where(valid, physical, -1), mask=col < TOPK)
+
+
+def map_staged_c8_indices(
+    logical: torch.Tensor, table: torch.Tensor, requests: torch.Tensor, staged_pages: int
+) -> torch.Tensor | None:
+    """Translate logical Top-K using compact 128-row staging pages in one pass.
+
+    Keep duplicate and invalid positions unchanged. The attention caller still
+    compacts valid indices stably. Return None for unsupported tensor layouts.
+    """
+    if logical.ndim != 2 or table.ndim != 2 or requests.shape != (logical.shape[0],):
+        return None
+    rows, topk = logical.shape
+    table_rows, table_columns = table.shape
+    if (
+        logical.device.type != "npu"
+        or not (0 < topk <= _STAGED_C8_MAX_TOPK and 0 < table_columns <= _STAGED_C8_MAX_TABLE_COLUMNS)
+        or not (0 < staged_pages <= torch.iinfo(torch.int32).max // _STAGED_C8_BLOCK_ROWS)
+        or table_rows == 0
+        or any(
+            t.dtype != torch.int32 or t.device != logical.device or not t.is_contiguous()
+            for t in (logical, table, requests)
+        )
+    ):
+        return None
+    if rows == 0:
+        return logical
+    physical = torch.empty_like(logical)
+    _map_staged_c8_indices_kernel[(rows,)](
+        logical,
+        table,
+        requests,
+        physical,
+        table_rows,
+        table_columns,
+        staged_pages,
+        TOPK=topk,
+        TOPK_TILE=triton.next_power_of_2(topk),
+        TABLE_TILE=triton.next_power_of_2(table_columns),
+        BLOCK_ROWS=_STAGED_C8_BLOCK_ROWS,
+        multibuffer=False,
+    )
+    return physical
+
+
+@triton.jit(do_not_specialize=["request_count", "table_rows", "table_columns"])
+def _map_resident_c8_indices_kernel(
+    logical_ptr,
+    request_ptr,
+    state_ptr,
+    table_ptr,
+    num_valid_rows_ptr,
+    output_ptr,
+    request_count,
+    table_rows,
+    table_columns,
+    LOGICAL_ROW_STRIDE: tl.constexpr,
+    LOGICAL_COL_STRIDE: tl.constexpr,
+    REQUEST_STRIDE: tl.constexpr,
+    STATE_STRIDE: tl.constexpr,
+    TABLE_ROW_STRIDE: tl.constexpr,
+    TABLE_COL_STRIDE: tl.constexpr,
+    OUTPUT_ROW_STRIDE: tl.constexpr,
+    OUTPUT_COL_STRIDE: tl.constexpr,
+    TOPK: tl.constexpr,
+    TOPK_TILE: tl.constexpr,
+    TABLE_TILE: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr,
+    STRIDE_ROWS: tl.constexpr,
+    MAX_PAGE_ID: tl.constexpr,
+    HAS_STATE: tl.constexpr,
+):
+    row = tl.program_id(0)
+    columns = tl.arange(0, TOPK_TILE)
+    live = row < tl.load(num_valid_rows_ptr)
+    request = tl.load(request_ptr + row * REQUEST_STRIDE, mask=live, other=-1)
+    if HAS_STATE:
+        state = tl.load(state_ptr + request * STATE_STRIDE, mask=(request >= 0) & (request < request_count), other=-1)
+    else:
+        state = request
+    physical = tl.full((TOPK_TILE,), -1, tl.int32)
+    if (state >= 0) & (state < table_rows):
+        logical = tl.load(
+            logical_ptr + row * LOGICAL_ROW_STRIDE + columns * LOGICAL_COL_STRIDE, mask=columns < TOPK, other=-1
+        )
+        page = tl.maximum(logical, 0) // BLOCK_ROWS
+        valid_page = (logical >= 0) & (page < table_columns)
+        first = tl.min(tl.where(valid_page, page, table_columns), 0)
+        last_page = tl.max(tl.where(valid_page, page, -1), 0)
+        table = table_ptr + state * TABLE_ROW_STRIDE
+        if last_page - first < TABLE_TILE:
+            page_columns = first + tl.arange(0, TABLE_TILE)
+            page_ids = tl.load(
+                table + page_columns * TABLE_COL_STRIDE, mask=page_columns < table_columns, other=0
+            )
+            lookup = tl.minimum(tl.maximum(page - first, 0), TABLE_TILE - 1)
+            resident = tl.gather(page_ids.to(tl.float32, bitcast=True), lookup, 0).to(tl.int32, bitcast=True)
+        else:
+            # A wide selection can touch any page in the 1M-context block table.
+            resident = tl.load(table + page * TABLE_COL_STRIDE, mask=valid_page, other=0)
+        valid = valid_page & (resident > 0) & (resident <= MAX_PAGE_ID)
+        physical = tl.where(valid, resident * STRIDE_ROWS + logical % BLOCK_ROWS, -1)
+        count = tl.sum(valid.to(tl.int32), 0)
+        last = tl.max(tl.where(valid, columns, -1), 0)
+        if count != last + 1:
+            # Unique position keys preserve duplicate IDs and their order.
+            # A cumsum-based scatter can trap the A3 vector core on replay.
+            order = _sort(tl.where(valid, columns.to(tl.float32), float("inf")), descending=False)
+            lookup = tl.minimum(order, TOPK_TILE - 1).to(tl.int32)
+            gathered = tl.gather(physical.to(tl.float32, bitcast=True), lookup, 0).to(tl.int32, bitcast=True)
+            physical = tl.where(order < float("inf"), gathered, -1)
+    tl.store(output_ptr + row * OUTPUT_ROW_STRIDE + columns * OUTPUT_COL_STRIDE, physical, mask=columns < TOPK)
+
+
+def map_resident_c8_indices(
+    logical: torch.Tensor,
+    request_ids: torch.Tensor,
+    request_state_indices: torch.Tensor | None,
+    resident_block_table: torch.Tensor,
+    num_valid_rows: torch.Tensor,
+    output: torch.Tensor,
+    *,
+    block_size: int,
+    stride_rows: int,
+    num_blocks: int,
+) -> torch.Tensor:
+    """Map live, fully resident C8 selections into an existing output buffer.
+
+    The caller owns the live residency guard. State IDs index the resident
+    table; pass None to use request IDs directly. Page zero and negative
+    entries are invalid. Compact invalid selections without reordering hits.
+    """
+    if logical.ndim != 2 or output.shape != logical.shape or resident_block_table.ndim != 2:
+        raise ValueError("HiSparse resident mapping expects 2-D indices and page tables")
+    rows, topk = logical.shape
+    table_rows, table_columns = resident_block_table.shape
+    tensors = (logical, request_ids, resident_block_table, num_valid_rows, output)
+    if request_state_indices is not None:
+        tensors += (request_state_indices,)
+    if (
+        logical.device.type != "npu"
+        or any(t.dtype != torch.int32 or t.device != logical.device for t in tensors)
+        or request_ids.shape != (rows,)
+        or num_valid_rows.numel() != 1
+        or (request_state_indices is not None and request_state_indices.ndim != 1)
+        or not 0 < topk <= _STAGED_C8_MAX_TOPK
+        or not 0 < table_columns <= RESIDENT_C8_MAX_TABLE_COLUMNS
+        or not 0 < block_size <= stride_rows <= torch.iinfo(torch.int32).max
+        or num_blocks < 1
+    ):
+        raise ValueError("Unsupported HiSparse resident C8 mapping inputs")
+    if rows == 0:
+        return output
+    state = request_ids if request_state_indices is None else request_state_indices
+    _map_resident_c8_indices_kernel[(rows,)](
+        logical,
+        request_ids,
+        state,
+        resident_block_table,
+        num_valid_rows,
+        output,
+        state.numel(),
+        table_rows,
+        table_columns,
+        *logical.stride(),
+        request_ids.stride(0),
+        state.stride(0),
+        *resident_block_table.stride(),
+        *output.stride(),
+        TOPK=topk,
+        TOPK_TILE=triton.next_power_of_2(topk),
+        TABLE_TILE=min(_RESIDENT_C8_TABLE_WINDOW, triton.next_power_of_2(table_columns)),
+        BLOCK_ROWS=block_size,
+        STRIDE_ROWS=stride_rows,
+        MAX_PAGE_ID=min(num_blocks - 1, (torch.iinfo(torch.int32).max - block_size + 1) // stride_rows),
+        HAS_STATE=request_state_indices is not None,
+        multibuffer=False,
+    )
+    return output
 
 
 @triton.jit

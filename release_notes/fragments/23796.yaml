@@ -1,0 +1,5 @@
+pr: 23796
+entries:
+  - category: performance
+    text: On Ascend A3, the optional enable_hisparse_cpu_lru setting uses a CPU hot-cache planner for supported packed INT8 HiSparse decode batches with fused C8 attention. Fully resident Target batches can skip CPU planning on consumers that support rank-local data-parallel graphs, including HiSparse with a composed PD connector.
+    hardware: [A3]

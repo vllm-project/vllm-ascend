@@ -178,12 +178,21 @@ class AscendHiSparseBackend(HiSparseBackend):
             attention_lengths = prepared[1] if prepared is not None else _allocate_attention_lengths(runtime)
             assert attention_lengths is not None
             attention_lengths[1].fill_(attention_view.shape[0])
+        cpu_lru = False
+        if runtime is group.leader and runtime.device.type == "npu":
+            from vllm_ascend.ascend_config import get_ascend_config
+            from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
+
+            cpu_lru = get_ascend_config().enable_hisparse_cpu_lru
+            if cpu_lru and (get_ascend_device_type() != AscendDeviceType.A3 or runtime.kv_dtype != torch.int8):
+                raise ValueError("HiSparse CPU LRU requires Ascend A3 INT8 KV")
         ops = HiSparseNPUOps(
             mapping,
             workspace,
             attention_capacity=attention_capacity,
             attention_block_stride=attention_block_stride,
             attention_lengths=attention_lengths,
+            cpu_lru=cpu_lru,
         )
         if prepared is not None:
             del runtime._ascend_profiled_cache_ops
