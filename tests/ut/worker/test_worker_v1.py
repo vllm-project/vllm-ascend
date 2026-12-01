@@ -1940,7 +1940,7 @@ class TestNPUWorker(TestBase):
             mock_kernel_warmup.assert_called_once_with(worker)
 
     def test_compile_or_warm_up_model_saves_startup_plan_after_graph_capture(self):
-        """The persisted budget must include Core's total and the measured graph memory."""
+        """The startup log and persisted budget use Core's total and the measured graph memory."""
         from vllm_ascend.worker.worker import NPUWorker
 
         requested_memory = 10 << 30
@@ -1956,6 +1956,7 @@ class TestNPUWorker(TestBase):
             patch.object(NPUWorker, "__init__", lambda x, **kwargs: None),
             patch.object(kw_module, "kernel_warmup") as mock_kernel_warmup,
             patch("vllm_ascend.worker.worker.maybe_save_startup_plan") as mock_save_startup_plan,
+            patch("vllm_ascend.worker.worker.logger") as mock_logger,
             patch("vllm_ascend.worker.worker.get_ascend_config") as mock_get_ascend_config,
             patch("vllm_ascend.worker.worker.get_current_hardware_profile") as mock_get_hardware_profile,
             patch("vllm_ascend.worker.worker.NPUWorker._warm_up_atb"),
@@ -1988,6 +1989,14 @@ class TestNPUWorker(TestBase):
             mock_kernel_warmup.assert_called_once_with(worker)
             worker.model_runner.capture_model.assert_called_once()
             mock_save_startup_plan.assert_called_once_with(worker, expected_kv_cache_memory)
+            startup_log = mock_logger.info.call_args.args[0]
+            self.assertIn(
+                f"Non-KV memory used for recommendation (excluding NPU graph memory): {profiled_non_kv_memory} bytes",
+                startup_log,
+            )
+            self.assertIn(f"({npugraph_memory} bytes) for NPU graph memory", startup_log)
+            self.assertIn(f"Safety margin: {redundancy_buffer >> 20} MiB.", startup_log)
+            self.assertIn(f"`--kv-cache-memory={expected_kv_cache_memory}`", startup_log)
 
     @patch("vllm_ascend.worker.worker.ensure_kv_transfer_initialized")
     @patch("vllm_ascend.worker.worker.CaMemAllocator")
