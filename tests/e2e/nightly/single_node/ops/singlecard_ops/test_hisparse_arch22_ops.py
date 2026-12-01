@@ -12,6 +12,7 @@ import torch_npu  # noqa: F401
 
 from vllm_ascend.hisparse.cache_ops import HiSparseNPUOps, ResolverWorkspace
 from vllm_ascend.hisparse.host_pool import _ACL_HAC_AIV, allocate_mapped_host
+from vllm_ascend.ops.triton.hisparse import map_resident_c8_indices
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
 _ACL_ERROR_RT_FEATURE_NOT_SUPPORT = 207000
@@ -1035,6 +1036,63 @@ def test_native_resolver_empty_state_tables():
     assert torch.all(out.cpu() == -1) and torch.all(resolved.cpu() == -1)
     assert torch.all(counts.cpu() == 0) and torch.all(stats.cpu() == 0)
     assert torch.all(errors.cpu() == 0)
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+def test_resident_c8_mapping_graph(indexed):
+    if get_ascend_device_type() != AscendDeviceType.A3:
+        pytest.skip("requires the A3 resident mapping path")
+    rows, topk, cols, block_size, stride_rows = 4, 2048, 8192, 128, 560
+    tokens = torch.arange(topk, dtype=torch.int32).repeat(rows, 1)
+    tokens[1, :7] = torch.tensor([128, -1, 256, 128, cols * block_size - 1, cols * block_size, -(2**31)])
+    requests = torch.tensor([0, 1, 2, 3], dtype=torch.int32)
+    states = torch.tensor([1, 0, -1, 7], dtype=torch.int32) if indexed else None
+    pages = torch.arange(1, 2 * cols + 1, dtype=torch.int32).view(2, cols)
+    num_blocks = 2 * cols + 1
+    pages[:, 2] = 0
+    pages[:, -1] = -1
+    logical = torch.empty((rows, topk * 2), dtype=torch.int32, device="npu")[:, ::2]
+    table = torch.empty((2, cols * 2), dtype=torch.int32, device="npu")[:, 1::2]
+    padded_output = torch.full((rows, topk * 2), 99, dtype=torch.int32, device="npu")
+    output = padded_output[:, ::2]
+    request_device = requests.npu()
+    state_device = states.npu() if indexed else None
+    valid_rows = torch.tensor([rows], dtype=torch.int32, device="npu")
+    logical.copy_(tokens)
+    table.copy_(pages)
+
+    def forward():
+        map_resident_c8_indices(
+            logical,
+            request_device,
+            state_device,
+            table,
+            valid_rows,
+            output,
+            block_size=block_size,
+            stride_rows=stride_rows,
+            num_blocks=num_blocks,
+        )
+
+    with _invalidation_graph(forward) as (graph, stream):
+        with torch.npu.graph(graph, stream=stream):
+            forward()
+        for live, page_id in ((4, 0), (4, 127), (1, 8192), (4, num_blocks), (0, 0), (4, 0)):
+            pages[:, 2] = page_id
+            table.copy_(pages)
+            valid_rows.fill_(live)
+            graph.replay()
+            expected = torch.full_like(tokens, -1)
+            for row in range(live):
+                state = int((states if indexed else requests)[row])
+                if 0 <= state < len(pages):
+                    logical_rows = tokens[row][(tokens[row] >= 0) & (tokens[row] < cols * block_size)]
+                    resident_pages = pages[state, logical_rows // block_size]
+                    present = (resident_pages > 0) & (resident_pages < num_blocks)
+                    mapped = resident_pages[present] * stride_rows + logical_rows[present] % block_size
+                    expected[row, : len(mapped)] = mapped
+            torch.testing.assert_close(output.cpu(), expected)
+            assert torch.all(padded_output[:, 1::2].cpu() == 99)
 
 
 @pytest.mark.parametrize("state_count", [1, 4])

@@ -790,7 +790,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
             physical_cache = self.index_group.physical_kv_cache(self.index_group_index)
             ops = cache.runtime.cache_ops
             resident_capture = cache_ops.in_hisparse_resident_target_capture()
-            overlap = None if resident_capture else self.ascend_hisparse_cache_handle
+            overlap = self.ascend_hisparse_cache_handle
             lengths = None
             if self.enable_sparse_sfa_c8:
                 query_lengths, key_length = ops.attention_lengths
@@ -803,25 +803,31 @@ class AscendHiSparseImpl(AscendSFAImpl):
             )
             planner_scope = ops.cpu_lru_decode if use_cpu_lru else nullcontext
             if overlap is not None and not metadata.num_prefills and 0 < decode_query.shape[1] <= 64:
-                with planner_scope():
-                    physical, plan, host = overlap.swap_in(
-                        request_ids,
-                        logical[:num_decode],
-                        metadata.block_size,
-                        valid_rows,
+                overlap_inputs = None
+                if resident_capture:
+                    physical = overlap.resident_indices(request_ids, logical[:num_decode], valid_rows)
+                else:
+                    with planner_scope():
+                        physical, plan, host = overlap.swap_in(
+                            request_ids,
+                            logical[:num_decode],
+                            metadata.block_size,
+                            valid_rows,
+                        )
+                    overlap_inputs = (plan, host)
+                if physical is not None:
+                    outputs.append(
+                        self._c8_physical_attention(
+                            decode_query,
+                            decode_rope,
+                            physical_cache,
+                            physical,
+                            indices_are_mapped=True,
+                            lengths=lengths,
+                            overlap_inputs=overlap_inputs,
+                        )
                     )
-                outputs.append(
-                    self._c8_physical_attention(
-                        decode_query,
-                        decode_rope,
-                        physical_cache,
-                        physical,
-                        indices_are_mapped=True,
-                        lengths=lengths,
-                        overlap_inputs=(plan, host),
-                    )
-                )
-            else:
+            if not outputs:
                 with planner_scope():
                     physical = cache.swap_in(
                         request_ids,

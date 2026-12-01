@@ -16,6 +16,39 @@ class AscendHiSparseCacheHandle:
     def __init__(self, cache: "HiSparseCacheHandle") -> None:
         self.cache = cache
 
+    def resident_indices(
+        self,
+        request_ids: torch.Tensor,
+        logical_topk: torch.Tensor,
+        num_valid_rows: torch.Tensor,
+    ) -> torch.Tensor | None:
+        """Map a fully resident Target batch without touching Hot state."""
+        from vllm_ascend.ops.triton.hisparse import RESIDENT_C8_MAX_TABLE_COLUMNS, map_resident_c8_indices
+
+        cache = self.cache
+        if (
+            cache.block_table is None
+            or cache.view is None
+            or not 0 < cache.block_table.size(1) <= RESIDENT_C8_MAX_TABLE_COLUMNS
+        ):
+            return None
+        runtime = cache.runtime
+        shared = runtime.index_group.shared_topk
+        physical = shared.physical_topk_indices[runtime._step_rows(logical_topk.size(0))]
+        if runtime.is_group_leader:
+            map_resident_c8_indices(
+                logical_topk,
+                request_ids,
+                runtime.request_state_indices,
+                cache.block_table,
+                num_valid_rows,
+                physical,
+                block_size=cache.view.block_size,
+                stride_rows=cache.view.attention_block_stride,
+                num_blocks=cache.view.cache.size(0),
+            )
+        return physical
+
     def swap_in(
         self,
         request_ids: torch.Tensor,
