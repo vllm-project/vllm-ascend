@@ -20,6 +20,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import moo
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
     QOS_VALUE_MAX,
     QOS_VALUE_MIN,
+    QOS_WARNING_THRESHOLD,
     Backend,
     BatchResultShapeError,
     parse_qos_from_extra_config,
@@ -256,6 +257,13 @@ def _validate_store_qos() -> None:
             f"(store.comm_resource_config.qos): QoS must be an integer in "
             f"[{QOS_VALUE_MIN}, {QOS_VALUE_MAX}]."
         )
+    if qos > QOS_WARNING_THRESHOLD:
+        logger.warning(
+            "QoS %d in ASCEND_GLOBAL_RESOURCE_CONFIG (store.comm_resource_config.qos) exceeds %d. "
+            "Verify that the transfer backend and switch are configured for this priority.",
+            qos,
+            QOS_WARNING_THRESHOLD,
+        )
 
 
 def _inject_store_qos(extra_config: dict[str, Any] | None) -> None:
@@ -338,10 +346,8 @@ class MooncakeBackend(Backend):
                 "Mooncake block-key layerwise supports PCP or DCP, not both; unsupported "
                 f"prefill_context_parallel_size={pcp_size}, decode_context_parallel_size={dcp_size}"
             )
-        if (pcp_size > 1 or dcp_size > 1) and (getattr(vllm_config, "additional_config", None) or {}).get(
-            "enable_kvpp", False
-        ):
-            raise ValueError("Mooncake layerwise context parallelism does not support enable_kvpp layer-sharded caches")
+        if dcp_size > 1 and (getattr(vllm_config, "additional_config", None) or {}).get("enable_kvpp", False):
+            raise ValueError("Mooncake layerwise DCP does not support enable_kvpp layer-sharded caches")
         if dcp_size > 1:
             mooncake_layerwise.validate_dcp_groups(kv_cache_config)
             model_config = getattr(vllm_config, "model_config", None)
@@ -654,7 +660,9 @@ class MooncakeBackend(Backend):
         """Delete every object on the Mooncake master. The client stays open."""
         if not self._store_initialized or self.store is None:
             return
-        self.store.remove_all(force=True)
+        removed_count = self.store.remove_all(force=True)
+        if removed_count < 0:
+            raise RuntimeError(f"Mooncake remove_all failed with code {removed_count}")
 
     def batch_is_readable(self, keys: list[str]) -> list[bool]:
         """Map committed Mooncake objects to the common readability contract."""

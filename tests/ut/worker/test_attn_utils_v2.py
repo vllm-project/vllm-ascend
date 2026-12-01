@@ -1024,21 +1024,6 @@ def test_main_dsv4_materializes_real_planner_geometry_once(monkeypatch):
     num_blocks = 3
     tuple_stride = (small_spec.page_size_bytes + large_spec.page_size_bytes) * num_blocks
     backing_size = tuple_stride * 2
-    monkeypatch.setattr(
-        "vllm_ascend.core.kv_cache_config_builder.may_override_num_blocks",
-        lambda _config, value: value,
-    )
-    planned_num_blocks, descriptors = _get_kv_cache_config_deepseek_v4_main(
-        SimpleNamespace(),
-        groups,
-        backing_size,
-    )
-    assert planned_num_blocks == num_blocks
-    kv_cache_config = KVCacheConfig(
-        num_blocks=planned_num_blocks,
-        kv_cache_tensors=descriptors,
-        kv_cache_groups=groups,
-    )
     layers = {
         name: SimpleNamespace(get_attn_backend=lambda: AscendDSAC4Backend)
         for name in (small_name, large_name, aliased_large_name, mtp_name)
@@ -1047,11 +1032,15 @@ def test_main_dsv4_materializes_real_planner_geometry_once(monkeypatch):
         additional_config={},
         kv_transfer_config=None,
         compilation_config=SimpleNamespace(static_forward_context=layers),
+        cache_config=SimpleNamespace(prefix_cache_retention_interval=None),
         model_config=SimpleNamespace(
             hf_config=SimpleNamespace(model_type="deepseek_v4"),
             hf_text_config=SimpleNamespace(model_type="deepseek_v4"),
         ),
     )
+    kv_cache_config = _get_kv_cache_config_deepseek_v4_main(vllm_config, groups, num_blocks=num_blocks)
+    assert kv_cache_config.num_blocks == num_blocks
+    descriptors = kv_cache_config.kv_cache_tensors
     monkeypatch.setattr(
         attn_utils,
         "get_current_vllm_config",
@@ -2091,6 +2080,7 @@ def test_mrv2_builds_shared_dsa_metadata_for_each_execution_mode(
         )
     else:
         model_state = AscendModelState.__new__(AscendModelState)
+        model_state.model = torch.nn.Module()
         model_state.decoder_replay = None
         # Since vLLM 0.31 (#58149), max_model_len is exposed as a read-only property backed by
         # model_config.
@@ -3354,10 +3344,10 @@ def test_step5_align_hybrid_attention_page_sizes_excludes_sparse_summary_layers(
     specs = {
         STEP5_L0: _step5_main_spec(),
         "model.layers.1.self_attn": _step5_sw_spec(),
-        # 3840-byte fp8 page: indivisible against the 96 KiB main page and a
-        # different K/V size ratio, so alignment would refuse this layer.
+        # This auxiliary page divides the main page evenly, but its K/V
+        # widths differ from the main page's ratio.
         STEP5_SUMMARY: FullAttentionSpec(
-            block_size=STEP5_BLOCK, num_kv_heads=1, head_size=15, dtype=torch.float8_e4m3fn
+            block_size=STEP5_BLOCK, num_kv_heads=1, head_size=15, head_size_v=17, dtype=torch.float8_e4m3fn
         ),
     }
     summary_before = specs[STEP5_SUMMARY]
@@ -3372,19 +3362,18 @@ def test_step5_align_hybrid_attention_page_sizes_excludes_sparse_summary_layers(
     # The auxiliary summary page is left exactly as the planner wrote it.
     assert specs[STEP5_SUMMARY] is summary_before
     assert specs[STEP5_SUMMARY].block_size == STEP5_BLOCK
-    assert specs[STEP5_SUMMARY].real_page_size_bytes == 3840
+    assert specs[STEP5_SUMMARY].real_page_size_bytes == 4096
 
 
-def test_step5_align_hybrid_attention_page_sizes_refuses_indivisible_dense_page() -> None:
-    """Without the aux-name exclusion the same geometry must fail, pinning
-    that the suffix filter (not the geometry) spares the summary layers."""
+def test_step5_align_hybrid_attention_page_sizes_rejects_incompatible_dense_kv_ratio() -> None:
+    """The same K/V ratio mismatch is rejected for a regular attention layer."""
     specs = {
         STEP5_L0: _step5_main_spec(),
         "model.layers.3.self_attn": FullAttentionSpec(
-            block_size=STEP5_BLOCK, num_kv_heads=1, head_size=15, dtype=torch.float8_e4m3fn
+            block_size=STEP5_BLOCK, num_kv_heads=1, head_size=15, head_size_v=17, dtype=torch.float8_e4m3fn
         ),
     }
-    with pytest.raises(ValueError, match="Cannot align"):
+    with pytest.raises(ValueError, match="matching K/V size ratios"):
         attn_utils._align_hybrid_attention_page_sizes(specs)
 
 
