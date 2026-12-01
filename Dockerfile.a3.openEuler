@@ -99,4 +99,7 @@ RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
 # Append `libascend_hal.so` path (devlib) to LD_LIBRARY_PATH
 RUN echo 'export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/lib' >> ~/.bashrc
 
+RUN --mount=type=bind,source=.github/workflows/build-info,target=/run/vllm-build-info \
+    python3 -B /run/vllm-build-info/image_build_info.py collect Dockerfile.a3.openEuler
+
 CMD ["/bin/bash"]

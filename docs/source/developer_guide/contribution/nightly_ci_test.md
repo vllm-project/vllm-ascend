@@ -121,6 +121,31 @@ same workflow so they do not stay ahead of the scheduled run in the
 Actions UI (where `request_id` is also empty) does not cancel PR runs. Without
 `drain_pr_runs=true`, scheduled runs skip the cleanup.
 
+## Inspecting image build versions
+
+The Base and Nightly Dockerfiles record the installed versions in their final
+build step. Read the snapshot without starting vLLM or attaching an NPU:
+
+```bash
+docker run --rm --entrypoint cat <image> /usr/share/vllm-ascend/build-info.json
+```
+
+The snapshot includes CANN, TorchNPU (FrameworkPTAdapter), Triton Ascend,
+Mooncake, memfabric, memcache, and FLA NPU. Nightly images also report the
+AISBench package version and source commit. Each architecture reports its own
+installed versions. A component can report `not_installed` or `unknown` when
+its version is unavailable.
+
+Maintain the probes in `.github/workflows/build-info/commands.json`. Each probe
+has a `key` and an `argv` array. The collector loads `general` first and then
+merges every regex key that matches the original Dockerfile basename, in file
+order. A later matching rule replaces an earlier probe with the same `key`
+before commands run. A Dockerfile with no matching rule uses `general` alone.
+Each `argv` is a standalone command that runs with `build-info` as its working
+directory. Define custom scripts under `build-info/probes/` and reference them
+with a path such as `probes/cann_version.py`. Probes print the value on standard
+output, or exit with status `3` for an uninstalled component.
+
 ## Test Matrix Data Source
 
 The set of nightly test cases (their names, runners, test paths, model configs) is

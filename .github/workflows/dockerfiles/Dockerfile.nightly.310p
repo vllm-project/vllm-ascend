@@ -44,4 +44,7 @@ RUN git clone -b ${AIS_BENCH_TAG} --depth 1 "${AIS_BENCH_URL}" /vllm-workspace/v
     pip install -e . -r requirements/api.txt -r requirements/extra.txt -r requirements/response_anomaly.txt && \
     python3 -m pip cache purge
 
+RUN --mount=type=bind,source=.github/workflows/build-info,target=/run/vllm-build-info \
+    python3 -B /run/vllm-build-info/image_build_info.py collect Dockerfile.nightly.310p
+
 CMD ["/bin/bash"]
