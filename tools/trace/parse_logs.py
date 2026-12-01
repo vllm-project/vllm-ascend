@@ -145,6 +145,12 @@ def _get_engine_step_headers():
         "end_free_block_num",
         "cost_blocks_num",
         "engine_core_str",
+        "main_model_start_time",
+        "main_model_end_time",
+        "execute_main_model_cost_time",
+        "mtp_model_start_time",
+        "mtp_model_end_time",
+        "execute_mtp_model_cost_time",
     ]
 
 
@@ -202,11 +208,12 @@ def _get_step_line(
                     if "profile: " in line:
                         st_idx = line.find("profile:") + len("profile: ")
                         line = line[st_idx:]
+                        line = _set_model_runner_info(engine_core_info, line)
                         # if "prefill" in line:
                         if "[]" not in line:
                             engine_step_lines.append(line)
                         else:
-                            line = _set_decode_info(decode_engine_step_lines, engine_core_info, line)
+                            decode_engine_step_lines.append(line)
                         continue
                     # for time analysis
                     if "<<<Action" in line:
@@ -241,16 +248,14 @@ def _get_step_line(
 
 def _decode_engine_step_sheet(decode_engine_step_lines, engine_step_path, writer, engine_step_headers):
     if len(decode_engine_step_lines) != 0:
-        mtp_model_main_model_headers = _get_mtp_model_main_model_headers()
         decode_data = []
-        decode_engine_step_headers = engine_step_headers + mtp_model_main_model_headers
         for line in decode_engine_step_lines:
             values = line.split("|")
             values[-1] = values[-1].split("=")[-1]
-            row = dict(zip(decode_engine_step_headers, values))
+            row = dict(zip(engine_step_headers, values))
             decode_data.append(row)
 
-        df_decode = pd.DataFrame(decode_data, columns=decode_engine_step_headers)
+        df_decode = pd.DataFrame(decode_data, columns=engine_step_headers)
         df_decode["prefix"] = df_decode["node"] + "_" + df_decode["engine_core_str"].str.extract(r"(\d+)", expand=False)
         df_decode.to_excel(writer, sheet_name="decode_engine_step", index=False)
 
@@ -261,17 +266,6 @@ def _decode_engine_step_sheet(decode_engine_step_lines, engine_step_path, writer
 
     else:
         print("No valid decode engine step record found in log files.")
-
-
-def _get_mtp_model_main_model_headers():
-    return [
-        "main_model_start_time",
-        "main_model_end_time",
-        "execute_main_model_cost_time",
-        "mtp_model_start_time",
-        "mtp_model_end_time",
-        "execute_mtp_model_cost_time",
-    ]
 
 
 def _engine_step_sheet(engine_step_lines, engine_step_path, writer, engine_step_headers):
@@ -359,7 +353,7 @@ def _get_action_map() -> dict:
     }
 
 
-def _set_decode_info(decode_engine_step_lines, engine_core_info, line):
+def _set_model_runner_info(engine_core_info, line):
     # Key must match _get_main_model_info / _get_mtp_model_info: last "|" field is
     # engine_core_str (f'{pid}-{execute_model_start_time}'). Regex search is unsafe
     # because reqs_ids / lists may contain digit-dash patterns.
@@ -381,7 +375,7 @@ def _set_decode_info(decode_engine_step_lines, engine_core_info, line):
             line.strip()
             + "|"
             + "|".join(
-                str(info.get(key))
+                str(info.get(key, 0.0))
                 for key in (
                     "main_model_start_time",
                     "main_model_end_time",
@@ -393,7 +387,6 @@ def _set_decode_info(decode_engine_step_lines, engine_core_info, line):
             )
             + "\n"
         )
-    decode_engine_step_lines.append(line)
     return line
 
 
