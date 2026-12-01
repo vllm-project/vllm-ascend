@@ -128,6 +128,19 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.UNRESTRICTED_MLAPO,
         }
     ),
+    AscendDeviceType.A6: frozenset(
+        {
+            HardwareCapability.RUNTIME_CUSTOM_OPS,
+            HardwareCapability.STANDARD_WORKER_PATCHES,
+            HardwareCapability.STANDARD_MAMBA_PATCH,
+            HardwareCapability.LORA_CUSTOM_OPS,
+            HardwareCapability.NPUGRAPH_EX,
+            HardwareCapability.NPU_TOP_K_TOP_P,
+            HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
+            HardwareCapability.TRITON_BATCH_MEMCPY,
+            HardwareCapability.CLUSTER_CPU_TOPOLOGY,
+        }
+    ),
 }
 
 
@@ -144,6 +157,7 @@ _EXPECTED_WEIGHT_FORMATS = {
     AscendDeviceType.A3: _INT4_WEIGHT_FORMATS,
     AscendDeviceType._310P: _STANDARD_WEIGHT_FORMATS,
     AscendDeviceType.A5: _FP8_WEIGHT_FORMATS,
+    AscendDeviceType.A6: _FP8_WEIGHT_FORMATS,
 }
 
 
@@ -209,6 +223,18 @@ _EXPECTED_WEIGHT_FORMATS = {
             QuantizationBackendFamily.STANDARD,
             _FP8_WEIGHT_FORMATS,
         ),
+        (
+            AscendDeviceType.A6,
+            AttentionBackendFamily.STANDARD,
+            CPUBindingMode.TOPO_AFFINITY,
+            "vllm_ascend.worker.worker.NPUWorker",
+            DeviceAdaptorFamily.FP8_OPTIMIZED,
+            DeviceAddressingMode.DIRECT,
+            WeightLayoutPolicy.CONFIGURABLE,
+            MoECommPolicy.CAPACITY_AND_WORLD_SIZE,
+            QuantizationBackendFamily.STANDARD,
+            _FP8_WEIGHT_FORMATS,
+        ),
     ],
 )
 def test_hardware_profile_implementation_matrix(
@@ -259,6 +285,7 @@ def test_hardware_profile_capability_matrix(device_type: AscendDeviceType) -> No
         (AscendDeviceType.A3, None),
         (AscendDeviceType.A5, None),
         (AscendDeviceType._310P, None),
+        (AscendDeviceType.A6, None),
     ],
 )
 def test_gdn_fixed_spec_recurrent_fallback_policy(device_type, expected_min_query_len):
@@ -273,6 +300,7 @@ def test_gdn_fixed_spec_recurrent_fallback_policy(device_type, expected_min_quer
         (AscendDeviceType.A3, 0),
         (AscendDeviceType.A5, 1),
         (AscendDeviceType._310P, 0),
+        (AscendDeviceType.A6, 1),
     ],
 )
 def test_minimax_m3_gbsa_bf16_softmax_precision_policy(device_type, expected_precision):
