@@ -108,6 +108,7 @@ class AscendHiSparseBackend(HiSparseBackend):
         from vllm.config import get_current_vllm_config_or_none
 
         from vllm_ascend import ascend_config
+        from vllm_ascend.ascend_config import get_ascend_config
         from vllm_ascend.hisparse.cache_ops import _load_resolver
         from vllm_ascend.hisparse.host_pool import install, validate_hisparse_pd_order
         from vllm_ascend.utils import bootstrap_custom_op_env
@@ -128,6 +129,11 @@ class AscendHiSparseBackend(HiSparseBackend):
             if not hasattr(torch.ops._C_ascend, "swap_blocks_batch"):
                 raise RuntimeError("Ascend HiSparse requires the Ascend swap_blocks_batch operator.")
         _load_resolver()
+        from vllm_ascend.hisparse import lim_ops
+
+        if config is not None and get_ascend_config().hisparse_fused_lim:
+            # INT8 (C8) index caches use the quantized LIM variant.
+            lim_ops.lim_operator(quantized=get_ascend_config().enable_sparse_li_c8)
 
     def pin_tensor(self, tensor: torch.Tensor) -> None:
         from vllm_ascend.hisparse.host_pool import MappedHostTensor

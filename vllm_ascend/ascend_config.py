@@ -681,6 +681,11 @@ class AscendConfig:
     kv_trace: KVTraceConfig = dataclasses.field(default_factory=KVTraceConfig)
     kv_pool_range_debug: bool = False
     sfa_dcp_force_tmajor_restore: bool = False
+    # Run the group leader's decode indexer Top-K and hot-slot residency through
+    # the fused npu_fused_lightning_indexer_manage operator instead of the
+    # regular indexer Top-K + HiSparse resolver. Short rows still use the
+    # resolver; followers reuse the leader's selection.
+    hisparse_fused_lim: bool = False
     enable_force_eplb: bool = False
     enable_pcp_o_proj_weight_sharding: bool = True
     enable_pcp_embedding_lmhead_weight_sharding: bool = True

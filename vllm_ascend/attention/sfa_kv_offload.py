@@ -58,13 +58,15 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     FSA_SELECTION_MEMBERSHIP_CONTROL_OFFSET_INT16_CNT,
     get_sparse_kv_offload_manager,
 )
+from vllm_ascend.hisparse.lim_ops import (
+    LIM_CACHE_BLOCK_SIZE,
+    LIM_MAX_HOT_TOKENS,
+    LIM_MAX_QUERY_ROWS,
+    LIM_TOPK,
+)
 
-# LIM bounds mirror both BF16 and quantized kernel constants headers;
-# source-checkout tests enforce parity, independently of the draft checkpoint.
-LIM_TOPK = 2048
-LIM_MAX_QUERY_ROWS = 14
-LIM_MAX_HOT_TOKENS = 32640
-LIM_CACHE_BLOCK_SIZE = 128
+# LIM bounds are shared with the HiSparse fused-LIM adapter (vllm_ascend.hisparse.lim_ops);
+# the Copy-SFA contract test enforces parity with both kernel constants headers.
 
 # Copy-SFA's two-block circular tail requires stronger alignment than LIM.
 COPY_SFA_TAIL_BLOCKS = 2
