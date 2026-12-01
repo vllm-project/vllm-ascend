@@ -186,9 +186,7 @@ def _pack_sorted_candidates(
             sorted_digit_keys = _sort(stable_digit_key, descending=False)
             permutation = (sorted_digit_keys - tl.floor(sorted_digit_keys * (1.0 / BLOCK)) * BLOCK).to(tl.int32)
             candidate_scores = tl.gather(candidate_scores, permutation, 0)
-            local_id_keys = tl.gather(local_id_keys.to(tl.float32, bitcast=True), permutation, 0).to(
-                tl.int32, bitcast=True
-            )
+            local_id_keys = tl.gather(local_id_keys, permutation, 0)
         sorted_local_ids = tl.where(tl.abs(candidate_scores) < float("inf"), local_id_keys, 0).to(tl.int32)
         if PACKED:
             global_ids = sorted_local_ids
