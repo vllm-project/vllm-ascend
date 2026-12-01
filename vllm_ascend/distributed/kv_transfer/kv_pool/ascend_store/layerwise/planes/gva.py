@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 from vllm.logger import logger
 from vllm.v1.core.kv_cache_utils import BlockHash
+from vllm.v1.utils import record_function_or_nullcontext
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
     get_partial_block_index,
@@ -78,8 +79,11 @@ class GvaDataPlane(LayerwiseDataPlane):
         step's snapshot, so it must complete before save allocation
         repoints the partial key at a fresh one.
         """
-        self._prepare_load_gvas(requests)
-        self._alloc_gvas_for_save(requests)
+        with record_function_or_nullcontext("ascend_store::prepare_load_gvas"):
+            self._prepare_load_gvas(requests)
+        self._worker._submit_first_layer_load(requests)
+        with record_function_or_nullcontext("ascend_store::alloc_save_gvas"):
+            self._alloc_gvas_for_save(requests)
         return {}
 
     def finish_sessions(self) -> None:

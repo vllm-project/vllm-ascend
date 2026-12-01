@@ -1,6 +1,7 @@
 from typing import TYPE_CHECKING, Any, cast
 
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+    KVConnectorMetadata,
     KVConnectorRole,
     SupportsHMA,
     supports_hma,
@@ -27,6 +28,7 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
 
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.draft_host_mirror import (
         HiSparseDraftHostMirrorSaveHook,
     )
@@ -153,6 +155,9 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
             "HMA should not be enabled unless all sub-connectors support it"
         )
         self._configure_layerwise_reuse_completion()
+        self._deferred_layerwise_stores: list[AscendStoreConnector] = []
+        if role == KVConnectorRole.WORKER:
+            self._configure_layerwise_early_load(children)
         uses_shared_buffers = role == KVConnectorRole.WORKER and get_layerwise_reuse_layout(kv_cache_config) is not None
         if uses_shared_buffers and len(self._connectors) > 1:
             all_pd_fenced = len(self._non_slot_release_connectors) == 1
@@ -225,6 +230,25 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         if providers:
             self._requires_full_dspark_prompt = False
         return bool(providers)
+
+    def _configure_layerwise_early_load(self, children: list[dict[str, Any]]) -> None:
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
+
+        # A producer Push sibling only reads KV. Other siblings can write
+        # into the same slots or rely on their original bind ordering.
+        slots_are_safe = sum(isinstance(child, AscendStoreConnector) for child in self._connectors) == 1 and all(
+            child["kv_connector"] == "AscendStoreConnector"
+            or (child["kv_connector"] == "MooncakePushConnector" and child.get("kv_role") == "kv_producer")
+            for child in children
+        )
+        for connector in self._connectors:
+            if isinstance(connector, AscendStoreConnector) and connector.configure_composite_early_load(slots_are_safe):
+                self._deferred_layerwise_stores.append(connector)
+
+    def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
+        super().bind_connector_metadata(connector_metadata)
+        for connector in self._deferred_layerwise_stores:
+            connector.prepare_deferred_layerwise_step()
 
     def _configure_layerwise_reuse_completion(self) -> None:
         # Producers that report when a shared physical KV slot is safe to reuse.

@@ -5,12 +5,14 @@ import threading
 import time
 from collections import defaultdict
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 import torch
 from vllm.logger import logger
+from vllm.v1.utils import record_function_or_nullcontext
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
@@ -1056,15 +1058,34 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         if data.transfer_tasks and data.transfer_tasks[0].use_key_major_ranges:
             self._handle_range_layer_task(data)
             return
+        had_error = True
         try:
-            if not self._copy_gva_layers(data):
+            trace = (
+                record_function_or_nullcontext("ascend_store::first_layer_load_copy")
+                if data.trace_first_layer
+                else nullcontext()
+            )
+            with trace:
+                had_error = not self._copy_gva_layers(data)
+            if had_error:
                 self.load_disabled.set()
-                self._mark_failed_requests([br.request for task in data.transfer_tasks for br in task.block_ranges])
+                if data.early_load_failed is None:
+                    self._mark_failed_requests([br.request for task in data.transfer_tasks for br in task.block_ranges])
         except Exception as exc:
             self._fatal_error = exc
             raise
         finally:
-            self.layer_load_finished_events[data.layer_id].set()
+            if had_error and data.early_load_failed is not None:
+                # Publish failure on the worker thread after save preparation
+                # stops mutating this step's request metadata.
+                data.early_load_failed.set()
+            trace = (
+                record_function_or_nullcontext("ascend_store::first_layer_load_complete")
+                if data.trace_first_layer
+                else nullcontext()
+            )
+            with trace:
+                self.layer_load_finished_events[data.layer_id].set()
             self.request_queue.task_done()
 
     def _copy_gva_layers(self, data: LayerLoadTask) -> bool:
@@ -1135,6 +1156,9 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         gvas_array = np.concatenate(all_gvas) if len(all_gvas) > 1 else all_gvas[0]
         addr_array = np.concatenate(all_addrs) if len(all_addrs) > 1 else all_addrs[0]
         size_array = np.concatenate(all_sizes) if len(all_sizes) > 1 else all_sizes[0]
+        if data.early_load_failed is not None and data.compute_boundary is not None:
+            # The active stream may still be zeroing newly assigned KV pages.
+            data.compute_boundary.synchronize()
         if self.external_slot_release_waiter is not None:
             self.external_slot_release_waiter(layer_id)
         res = self._batch_copy_with_limits(
