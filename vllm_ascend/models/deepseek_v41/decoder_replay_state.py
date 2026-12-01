@@ -83,6 +83,7 @@ class DecoderReplayState:
         self.num_actual_tokens = 0
         self.dp_tokens: torch.Tensor | None = None
         self.replay_pcp_context: AscendPCPAttentionContext | None = None
+        self._pcp_moe_padding: torch.Tensor | None = None
 
     def _pcp_kept_lengths(self, inputs: DecoderReplayInputs) -> tuple[np.ndarray, int, torch.Tensor] | None:
         context = inputs.pcp_context
@@ -158,6 +159,9 @@ class DecoderReplayState:
         )
         padded_rows[: self.num_actual_tokens].copy_(local_rows)
         gathered_rows = get_pcp_group().all_gather(padded_rows.contiguous(), dim=0)
+        if not self.config.parallel_config.enable_expert_parallel:
+            # MoE routes the gathered replay rows in PCP rank order.
+            self._pcp_moe_padding = gathered_rows == global_batch.num_tokens
         order = torch.argsort(gathered_rows)
         restore_idx = order[torch.searchsorted(gathered_rows[order], global_rows)]
         # replace keeps the runtime subclass, while mypy needs the base dataclass
@@ -243,6 +247,7 @@ class DecoderReplayState:
         self.layers.context_factory = None
         self.layers.num_padded_rows = None
         self.replay_pcp_context = None
+        self._pcp_moe_padding = None
         self.dp_tokens = None
         self.metadata = {}
 
@@ -498,9 +503,9 @@ class DecoderReplayState:
         self.wait_for_metadata()
         outer = get_forward_context()
         compact = self.layers.rows is not None
-        padding = outer.is_padding
-        full_padding = padding
-        if compact or padding is None:
+        padding = outer.is_padding if self._pcp_moe_padding is None else self._pcp_moe_padding
+        mc2_padding = padding
+        if self._pcp_moe_padding is None and (compact or padding is None):
             if padding is not None and self.layers.sequence_parallel:
                 padding = tensor_model_parallel_all_gather(padding, dim=0)
             replay_padding = self.padding[: self.num_tokens]
@@ -512,7 +517,7 @@ class DecoderReplayState:
                     padding.index_select(0, self.rows[: self.num_actual_tokens])
                 )
             padding = replay_padding
-            full_padding = replay_padding
+            mc2_padding = replay_padding
             if self.layers.sequence_parallel:
                 tp = get_tp_group()
                 padding = padding.chunk(tp.world_size)[tp.rank_in_group]
@@ -537,9 +542,13 @@ class DecoderReplayState:
                     # Preserve masked rows in untrimmed batches as well as the
                     # new suffix padding. MC2 masks use the pre-SP layout.
                     if self.layers.sequence_parallel and not compact and outer.is_padding is not None:
-                        full_padding = tensor_model_parallel_all_gather(padding, dim=0)
-                    assert full_padding is not None
-                    replay_mask[: self.num_tokens].logical_and_(~full_padding)
+                        mc2_padding = tensor_model_parallel_all_gather(padding, dim=0)
+                    assert mc2_padding is not None
+                    if mc2_padding.numel() > self.num_tokens:
+                        # The EP-off router sees every PCP shard. MC2 tracks this rank's rows.
+                        pcp = get_pcp_group()
+                        mc2_padding = mc2_padding.view(pcp.world_size, self.num_tokens)[pcp.rank_in_group]
+                    replay_mask[: self.num_tokens].logical_and_(~mc2_padding)
                 yield
         finally:
             if saved_mask is not None:

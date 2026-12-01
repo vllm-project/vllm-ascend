@@ -4,6 +4,7 @@
 """Exercise replay coordination with real DP/PCP collectives on four CPUs."""
 
 import sys
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
 from types import SimpleNamespace
@@ -91,6 +92,7 @@ def _distributed_replay_worker(rank, init_method):
                     tensor_parallel_size=1,
                     prefill_context_parallel_size=PCP_SIZE,
                     data_parallel_size=DP_SIZE,
+                    enable_expert_parallel=False,
                 ),
             )
             layers = AscendDecoderReplayLayers(WINDOW, lambda *states: states, [])
@@ -105,6 +107,26 @@ def _distributed_replay_worker(rank, init_method):
 
             patch.setattr(state, "_gather", gather)
             patch.setattr(state, "_build_metadata", lambda *args: {})
+            outer = SimpleNamespace(attn_metadata={}, slot_mapping={}, moe_layer_index=0)
+            current = outer
+            reserved_mask = torch.zeros(LOCAL_WIDTH, dtype=torch.bool)
+
+            @contextmanager
+            def forward(metadata, config, *, num_tokens, num_tokens_across_dp, is_padding, **kwargs):
+                nonlocal current
+                # The platform reserves a shared MC2 mask and exposes the DP-padded slice.
+                mask = reserved_mask[: int(num_tokens_across_dp.max())]
+                mask[:num_tokens] = True
+                mask[num_tokens:] = False
+                current = SimpleNamespace(is_padding=is_padding, additional_kwargs={"mc2_mask": mask})
+                try:
+                    yield
+                finally:
+                    current = outer
+
+            patch.setattr(replay_mod, "set_forward_context", forward)
+            patch.setattr(replay_mod, "get_forward_context", lambda: current)
+            patch.setattr(replay_mod, "get_mc2_mask", lambda: reserved_mask)
             for scenario in ("both-trim", "decode-peer", "idle-peer", "no-trim"):
                 compact = scenario != "no-trim" and (dp_rank == 0 or scenario == "both-trim")
                 idle = dp_rank == 1 and scenario == "idle-peer"
@@ -167,6 +189,17 @@ def _distributed_replay_worker(rank, init_method):
                 else:
                     assert layers.rows is None
                     assert state.replay_pcp_context is None
+                # EP-off MoE receives all PCP shards in rank order; MC2 uses only this shard.
+                outer.is_padding = pcp.all_gather(torch.arange(LOCAL_WIDTH) >= actual)
+                expected_padding = (
+                    torch.tensor([True] * WINDOW + [False] * WINDOW) if compact else outer.is_padding.clone()
+                )
+                local_padding = expected_padding.view(PCP_SIZE, -1)[pcp_rank]
+                with layers.context_factory():
+                    assert torch.equal(current.is_padding, expected_padding)
+                    expected_mask = torch.zeros(max(expected_counts), dtype=torch.bool)
+                    expected_mask[: local_padding.numel()] = ~local_padding
+                    assert torch.equal(current.additional_kwargs["mc2_mask"], expected_mask)
                 # Exercise the DP-then-PCP gather order used by AllGather MoE.
                 width = max(expected_counts)
                 padded = torch.nn.functional.pad(values, (0, width - values.numel()))
