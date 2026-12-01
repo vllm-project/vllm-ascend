@@ -570,10 +570,39 @@ def _minimax_m3_index_score_topk(
 
     Returns ``[num_index_heads, total_q, topk]`` int32 logical block IDs, already
     ordered by the operator, plus the valid count per row when available.
+
+    An INT8 index cache (with its per-token ``key_scale``) takes the native
+    ``msa_index_score_v2`` entry, mirroring :func:`_minimax_m3_index_score`.
     """
+    index_kv_cache, key_scale = _split_index_cache(index_kv_cache)
+    if index_kv_cache.dtype == torch.int8:
+        if key_scale is None:
+            raise ValueError("INT8 index cache must carry key_scale [NP, 1, P] fp32")
+        from cann_ops_transformer.ops import msa_index_score_v2
+
+        idx_q_int8, query_scale = _quantize_per_token_int8(idx_q)
+        output = msa_index_score_v2(
+            idx_q_int8,
+            index_kv_cache,
+            start_loc,
+            return_choice=1,  # 1: only ``sparse_indices``; 0: the plain score
+            topk=topk,
+            block_table=block_table,
+            query_scale=query_scale,
+            key_scale=key_scale,
+            atten_mask=causal_mask,
+            actual_seq_qlen=cu_seqlens_q,
+            actual_seq_klen=seq_lens,
+            layout_key="BBND",  # paged key: [num_blocks, block_size, heads, dim]
+            # 3 requires ``atten_mask`` and 0 forbids it, so both follow the same call.
+            sparse_mode=3 if causal_mask is not None else 0,
+            init_blocks=init_blocks,
+            local_blocks=local_blocks,
+        )
+        return _split_fused_index_score_output(output, need_counts=need_counts)
+
     from cann_ops_transformer.ops import msa_index_score
 
-    index_kv_cache = _as_ascendc_index_kv_cache(index_kv_cache)
     if index_kv_cache.dtype == torch.float8_e4m3fn and idx_q.dtype != index_kv_cache.dtype:
         idx_q = _to_fp8_e4m3(idx_q)
     output = msa_index_score(
@@ -628,6 +657,23 @@ def _index_score_has_return_choice() -> bool:
         return False
 
 
+@lru_cache(maxsize=1)
+def _msa_index_v2_topk_available() -> bool:
+    """Whether the installed ``msa_index_score_v2`` exposes the fused TopK output.
+
+    ``return_choice``/``topk`` arrived with the fused output; packages that ship
+    V2 as a plain score entry must keep the score + helper route. Signature
+    probing mirrors :func:`_msa_index_a8c8_enabled`.
+    """
+    try:
+        from cann_ops_transformer.ops import msa_index_score_v2
+
+        params = signature(msa_index_score_v2).parameters
+        return "return_choice" in params and "topk" in params
+    except Exception:  # noqa: BLE001 -- vendor package without the fused entry
+        return False
+
+
 def _can_use_index_score_topk_fusion(topk: int) -> bool:
     """Whether the fused TopK can serve this ``topk`` on this device.
 
@@ -638,13 +684,12 @@ def _can_use_index_score_topk_fusion(topk: int) -> bool:
     {2, 4, 8} produced values like ``1050427392`` and ``-8388609``; ``topk`` in
     {8, 16, 24, 32} was exact for every shape measured.
     """
-    # A8C8 stores the index cache as INT8 + per-token scale; only the plain
-    # score entry carries the msa_index_score_v2 call. Keep the fused-TopK
-    # variant out of the way while A8C8 is enabled.
-    if _msa_index_a8c8_enabled():
-        return False
     if not 0 < topk <= _INDEX_SCORE_TOPK_MAX or topk % _INDEX_SCORE_TOPK_WRITE_ALIGNMENT != 0:
         return False
+    if _msa_index_a8c8_enabled():
+        # The A8C8 cache scores through msa_index_score_v2, so the fused TopK
+        # rides on that operator's return_choice/topk output rather than V1's.
+        return _msa_index_v2_topk_available()
     return _index_score_has_return_choice()
 
 
