@@ -33,6 +33,18 @@ from vllm_ascend.distributed.device_communicators.pyhccl_wrapper import (
 )
 from vllm_ascend.utils import current_stream
 
+_FP8_BYTE_BROADCAST_DTYPES = frozenset(
+    dtype
+    for name in (
+        "float8_e4m3fn",
+        "float8_e5m2",
+        "float8_e4m3fnuz",
+        "float8_e5m2fnuz",
+        "float8_e8m0fnu",
+    )
+    if (dtype := getattr(torch, name, None)) is not None
+)
+
 
 class PyHcclCommunicator:
     def __init__(
@@ -175,10 +187,17 @@ class PyHcclCommunicator:
         if stream is None:
             stream = current_stream()
         buffer = buffer_type(tensor.data_ptr())
+        # Broadcast transfers raw bytes without arithmetic reduction, so 1-byte FP8
+        # tensors can use hcclUint8 even when HCCL lacks a native FP8 dtype enum.
+        hccl_dtype = (
+            hcclDataTypeEnum.hcclUint8
+            if tensor.dtype in _FP8_BYTE_BROADCAST_DTYPES
+            else hcclDataTypeEnum.from_torch(tensor.dtype)
+        )
         self.hccl.hcclBroadcast(
             buffer,
             tensor.numel(),
-            hcclDataTypeEnum.from_torch(tensor.dtype),
+            hccl_dtype,
             src,
             self.comm,
             aclrtStream_t(stream.npu_stream),
