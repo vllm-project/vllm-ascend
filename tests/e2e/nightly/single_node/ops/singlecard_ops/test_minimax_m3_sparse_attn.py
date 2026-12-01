@@ -231,7 +231,7 @@ def test_decode_gbsa_prepared_metadata_replay(query_len, kv_dtype, capture, monk
     counts = torch.empty((kv_heads, tokens), dtype=torch.int32, device=DEVICE)
     prefix = torch.arange(batch + 1, dtype=torch.int64, device=DEVICE) * query_len
     builder = _make_prepared_gbsa_builder(kv_dtype)
-    schedule = builder.decode_gbsa_metadata_buffers[(heads, kv_heads, dim, topk, query_len)]
+    schedule = builder.decode_gbsa_metadata_buffers[(heads, kv_heads, dim, topk, kv_dtype, query_len)]
     cache = None
     outputs = [torch.empty_like(query) for _ in range(3)]
     calls = []

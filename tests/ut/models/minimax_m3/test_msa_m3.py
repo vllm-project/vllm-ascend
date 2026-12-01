@@ -18,6 +18,7 @@ import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.kv_cache_interface import FullAttentionSpec
 
+from vllm_ascend.ascend_config import SparseAttentionQuantConfig
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.device.hardware_profile import get_hardware_profile
@@ -64,8 +65,93 @@ from vllm_ascend.models.minimax_m3.ops.msa_m3_npu import (
     minimax_m3_sparse_attn_decode as minimax_m3_sparse_attn_decode_npu,
 )
 from vllm_ascend.ops.triton.msa import msa_m3_index_postprocess
+from vllm_ascend.ops.triton.msa.msa_m3_a8c4_cache import a8c4_cache_views
 from vllm_ascend.ops.triton.msa.msa_m3_index_postprocess import FP32_INDEX_SENTINEL
 from vllm_ascend.utils import AscendDeviceType
+
+
+@pytest.mark.parametrize("enabled,physical_dim", [(False, 128), (True, 256)])
+def test_a8c4_cache_reservation_is_opt_in(enabled, physical_dim):
+    layer = SimpleNamespace(
+        use_a8c4=enabled,
+        num_kv_heads=1,
+        head_dim=128,
+        kv_cache_dtype="fp8",
+        kv_cache_torch_dtype=torch.float8_e4m3fn,
+    )
+    config = SimpleNamespace(cache_config=SimpleNamespace(block_size=128))
+    spec = MiniMaxM3SparseAttention.get_kv_cache_spec(layer, config)
+    assert spec.head_size == spec.head_size_v == physical_dim
+    assert spec.dtype == torch.float8_e4m3fn
+
+
+@pytest.mark.parametrize("invalid_scales", [None, "wrong_dtype", "wrong_shape", "missing_v"])
+def test_a8c4_dispatch_requires_two_bf16_group_scales(mock_gbsa_ops, invalid_scales):
+    scales = torch.ones((2, 128, 1, 8), dtype=torch.bfloat16)
+    bad = {
+        None: None,
+        "wrong_dtype": (scales.float(), scales),
+        "wrong_shape": (scales[..., :4], scales),
+        "missing_v": (scales,),
+    }[invalid_scales]
+    with pytest.raises(TypeError, match="separate BF16 scales"):
+        minimax_m3_sparse_attn_decode_npu(
+            torch.zeros((8, 16, 128), dtype=torch.float8_e4m3fn),
+            torch.zeros((2, 2, 128, 1, 64), dtype=torch.uint8),
+            torch.zeros((1, 8, 1), dtype=torch.int32),
+            torch.zeros((1, 1), dtype=torch.int32),
+            torch.tensor([128], dtype=torch.int32),
+            1,
+            0.5,
+            torch.empty((8, 16, 128), dtype=torch.bfloat16),
+            8,
+            select_num_idx=torch.ones((1, 8), dtype=torch.int32),
+            dequant_scale=bad,
+            indices_are_sorted=True,
+        )
+
+
+@pytest.mark.parametrize("fp8_fallback", [False, True])
+def test_a8c4_dispatch_preserves_packed_views_and_reuses_mode8_metadata(mock_gbsa_ops, fp8_fallback, monkeypatch):
+    monkeypatch.setattr(
+        msa_m3_npu_module, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5)
+    )
+    metadata_op, attention_op = mock_gbsa_ops
+    query = torch.zeros((8, 16, 128), dtype=torch.float8_e4m3fn)
+    cache = torch.zeros(
+        (2, 2, 128, 1, 128 if fp8_fallback else 64), dtype=torch.float8_e4m3fn if fp8_fallback else torch.uint8
+    )
+    scales = tuple(torch.ones((2, 128, 1, 8), dtype=torch.bfloat16) for _ in range(2))
+    output = torch.empty((8, 16, 128), dtype=torch.bfloat16)
+    attention_op.return_value = (torch.ones_like(output), torch.empty(0))
+    metadata_cache = {}
+    for _ in range(2):
+        minimax_m3_sparse_attn_decode_npu(
+            query,
+            cache,
+            torch.zeros((1, 8, 1), dtype=torch.int32),
+            torch.zeros((1, 1), dtype=torch.int32),
+            torch.tensor([128], dtype=torch.int32),
+            1,
+            0.5,
+            output,
+            8,
+            select_num_idx=torch.ones((1, 8), dtype=torch.int32),
+            dequant_scale=None if fp8_fallback else scales,
+            gbsa_metadata_cache=metadata_cache,
+            indices_are_sorted=True,
+        )
+    assert metadata_op.call_count == 1
+    assert metadata_op.call_args.kwargs["quant_mode"] == (5 if fp8_fallback else 8)
+    assert metadata_op.call_args.kwargs["softmax_precision"] == (1 if fp8_fallback else 0)
+    call = attention_op.call_args
+    assert call.args[0].data_ptr() == query.data_ptr()
+    assert call.args[1].data_ptr() == cache[0].data_ptr()
+    assert call.kwargs.get("k_dequant_scale") is (None if fp8_fallback else scales[0])
+    assert call.kwargs.get("v_dequant_scale") is (None if fp8_fallback else scales[1])
+    assert call.kwargs["quant_mode"] == (5 if fp8_fallback else 8)
+    assert call.kwargs["attention_out_dtype"] == torch.bfloat16
+    assert torch.all(output == 1)
 
 
 @pytest.mark.parametrize(
@@ -292,6 +378,68 @@ def _make_sparse_builder(
         vllm_config,
         device,
     )
+
+
+@pytest.mark.parametrize("fp8_layers", [[], [58], [58, 59]])
+@pytest.mark.parametrize("query_lens", [[8], [8, 9]], ids=["decode", "mixed"])
+def test_a8c4_layer_fallback_keeps_separate_persistent_schedules(fp8_layers, query_lens, mock_gbsa_ops, monkeypatch):
+    profile = get_hardware_profile(AscendDeviceType.A5)
+    monkeypatch.setattr(msa_m3_module, "get_current_hardware_profile", lambda: profile)
+    monkeypatch.setattr(msa_m3_npu_module, "get_current_hardware_profile", lambda: profile)
+    config = _make_vllm_config()
+    config.additional_config = {
+        "sparse_attention_quant_config": {"enable_a8c4": True, "fp8_decode_layer_ids": fp8_layers}
+    }
+    config.speculative_config = SimpleNamespace(num_speculative_tokens=7, parallel_drafting=False)
+    # Global IDs stay 58/59 when a PP stage owns only the final two layers.
+    names = [f"model.layers.{index}.self_attn.attn" for index in (58, 59)]
+    template = next(iter(config.compilation_config.static_forward_context.values()))
+    config.compilation_config.static_forward_context = dict.fromkeys(names, template)
+    spec = FullAttentionSpec(block_size=128, num_kv_heads=2, head_size=256, dtype=torch.float8_e4m3fn)
+    builder = AscendMiniMaxM3SparseMetadataBuilder(spec, names, config, torch.device("cpu"))
+    addresses = {key: buffer.data_ptr() for key, buffer in builder.decode_gbsa_metadata_buffers.items()}
+    common = _create_common_attn_metadata(BatchSpec([257] * len(query_lens), query_lens), 128, torch.device("cpu"))
+    metadata = builder.build(0, common)
+    monkeypatch.setattr(
+        msa_m3_module, "get_forward_context", lambda: SimpleNamespace(attn_metadata=dict.fromkeys(names, metadata))
+    )
+    prefill = MagicMock()
+    monkeypatch.setattr(msa_m3_module, "minimax_m3_sparse_attn", prefill)
+    metadata_op, attention_op = mock_gbsa_ops
+    attention_op.side_effect = lambda q, *a, **kw: (torch.zeros(q.shape, dtype=torch.bfloat16), None)
+    pages = torch.zeros((2, 6, 128, 2, 256), dtype=torch.float8_e4m3fn)
+    views = a8c4_cache_views(pages)
+    query = torch.zeros((sum(query_lens), 4, 128), dtype=torch.bfloat16 if len(query_lens) > 1 else torch.float8_e4m3fn)
+    selections = (
+        torch.zeros((2, 8, 16), dtype=torch.int32),
+        torch.zeros((2, sum(query_lens) - 8, 16), dtype=torch.int32),
+        torch.ones((2, 8), dtype=torch.int32),
+    )
+    quant = SparseAttentionQuantConfig.from_vllm_config(config)
+    for index, name in zip((58, 59), names):
+        fp4 = quant.use_a8c4_for_decode(index)
+        impl = AscendMiniMaxM3SparseImpl(
+            4, 128, 0.5, 2, "fp8", topk_blocks=16, sparse_block_size=128, use_a8c4=True, use_a8c4_decode=fp4
+        )
+        for _ in range(2):
+            impl.forward(
+                SimpleNamespace(layer_name=name),
+                query,
+                pages,
+                selections,
+                torch.empty(query.shape, dtype=torch.bfloat16),
+            )
+            call = attention_op.call_args
+            assert call.args[1].data_ptr() == views[0][3 if fp4 else 0].data_ptr()
+            assert call.kwargs["quant_mode"] == (8 if fp4 else 5)
+            dtype = torch.uint8 if fp4 else torch.float8_e4m3fn
+            assert call.kwargs["metadata"] is builder.decode_gbsa_metadata_buffers[(4, 2, 128, 16, dtype, 8)]
+            if len(query_lens) > 1:
+                assert prefill.call_args.args[1][0].data_ptr() == views[0][0].data_ptr()
+    assert metadata_op.call_count == (2 if fp8_layers == [58] else 1)
+    common.seq_lens.add_(1)
+    builder.build(0, common)
+    assert addresses == {key: buffer.data_ptr() for key, buffer in builder.decode_gbsa_metadata_buffers.items()}
 
 
 def _make_indexer_builder(
@@ -2970,9 +3118,9 @@ def test_sparse_builder_prepares_gbsa_before_layers_and_refreshes_in_place(
     monkeypatch.setattr(msa_m3_npu_module, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
     builder = _make_sparse_builder(torch.device("cpu"), kv_cache_dtype)
     buffers = builder.decode_gbsa_metadata_buffers
-    assert set(buffers) == {(4, 2, 128, 16, width) for width in builder.decode_gbsa_query_lengths}
+    assert set(buffers) == {(4, 2, 128, 16, kv_cache_dtype, width) for width in builder.decode_gbsa_query_lengths}
     assert all(buffer.shape == (1024,) and buffer.dtype == torch.int32 for buffer in buffers.values())
-    preallocated = buffers[(4, 2, 128, 16, query_len)]
+    preallocated = buffers[(4, 2, 128, 16, kv_cache_dtype, query_len)]
     mock_gbsa_ops[0].assert_not_called()
     monkeypatch.setattr(msa_m3_module, "split_decodes_and_prefills", lambda *args, **kwargs: (2, 0, 2 * query_len, 0))
     common = _create_common_attn_metadata(BatchSpec([128, 257], [query_len] * 2), 128, torch.device("cpu"))
