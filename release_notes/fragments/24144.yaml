@@ -1,0 +1,7 @@
+pr: 24144
+entries:
+  - category: bugfix
+    text: >-
+      Fixed resolver workspace-capacity errors with large HiSparse Hot buffers
+      on Ascend A2/A3, including GLM-5.3 MTP5 with device_buffer_size=12288.
+      Existing configuration options remain unchanged.
