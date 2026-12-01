@@ -33,6 +33,7 @@ from vllm.v1.worker.gpu.spec_decode.dspark.speculator import (
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import get_eagle3_aux_layers_from_config
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
+from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheBackend
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     DSparkContextChunk,
     initialize_draft_context_chunk,
@@ -258,6 +259,26 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
                     attn_backends[layer_name] = attn_layers[layer_name].get_attn_backend()
 
             self.attn_backends = attn_backends
+            has_v41_group = False
+            causal = getattr(self, "_group_causal", True)
+            parallel_config = getattr(self.attn_vllm_config, "parallel_config", None)
+            pcp_size = getattr(parallel_config, "prefill_context_parallel_size", 1)
+            use_dcp = getattr(self, "use_dcp", False)
+            pcp_manager = getattr(self, "pcp_manager", None)
+            for group_id, groups in enumerate(self.attn_groups):
+                for group in groups:
+                    if group.backend is DeepseekV41CacheBackend:
+                        has_v41_group = True
+                        builder = group.get_metadata_builder()
+                        if not use_dcp and pcp_size == 1 and pcp_manager is None:
+                            builder.bind_draft_swa(
+                                causal=causal if isinstance(causal, bool) else causal.get(group_id, True),
+                                query_width=getattr(self, "num_query_per_req", None),
+                            )
+                        else:
+                            builder.supports_draft_decode_metadata_update = False
+            if has_v41_group:
+                super()._configure_decode_metadata_update()
             self.attn_architecture, self.use_flashmla, self.use_a3_mla_sink = detect_draft_attn_architecture(
                 self.attn_groups
             )
