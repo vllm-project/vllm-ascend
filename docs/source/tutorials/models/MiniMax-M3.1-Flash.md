@@ -1075,8 +1075,7 @@ The capture size is not cosmetic: with 128 sequences and seven draft tokens, one
         --additional-config '{
             "enable_cpu_binding": true,
             "ascend_compilation_config": {
-                "fuse_norm_quant": false,
-                "fuse_qknorm_rope": true
+                "fuse_qknorm_rope": false
             },
             "multistream_overlap_shared_expert": false,
             "enable_shared_expert_dp": true,
@@ -1179,8 +1178,7 @@ The capture size is not cosmetic: with 128 sequences and seven draft tokens, one
         --additional-config '{
             "enable_cpu_binding": true,
             "ascend_compilation_config": {
-                "fuse_norm_quant": false,
-                "fuse_qknorm_rope": true
+                "fuse_qknorm_rope": false
             },
             "multistream_overlap_shared_expert": false,
             "enable_shared_expert_dp": true,
@@ -2027,8 +2025,7 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
         --additional-config '{
             "enable_cpu_binding": true,
             "ascend_compilation_config": {
-                "fuse_norm_quant": false,
-                "fuse_qknorm_rope": true
+                "fuse_qknorm_rope": false
             },
             "multistream_overlap_shared_expert": false,
             "enable_shared_expert_dp": true,
@@ -2155,8 +2152,7 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
         --additional-config '{
             "enable_cpu_binding": true,
             "ascend_compilation_config": {
-                "fuse_norm_quant": false,
-                "fuse_qknorm_rope": true
+                "fuse_qknorm_rope": false
             },
             "multistream_overlap_shared_expert": false,
             "enable_shared_expert_dp": true,
