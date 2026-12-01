@@ -3136,6 +3136,42 @@ hardware limit.
 For the complete, step-by-step usage guide please refer to
 **[Optix-for-PD-disaggregation](https://gitcode.com/Ascend/msmodeling/blob/master/docs/en/quick_start/optix_agent_pd_disaggregation.md)**.
 
+### 9.2 Prefill EPLB for Peak-Performance Benchmarking
+
+Expert parallel load balancing (EPLB) is an optional Prefill configuration for
+short peak-performance benchmarks on A3 and 950DT. Start with the Prefill script
+for your hardware and deployment mode.
+
+- Standard 1P1D on [A3](#5212-start-the-prefill-node) or [950DT](#start-the-950dt-prefill-node).
+- Memcache 1P1D on [A3](#5322-start-the-prefill-node-with-pooling) or [950DT](#5313-start-the-prefill-node-with-pooling).
+
+In the `vllm serve` command, insert these options immediately after
+`--enable-expert-parallel`.
+
+```shell
+--enable-eplb \
+--eplb-config '{
+    "window_size": 64,
+    "step_interval": 128,
+    "policy": "stair",
+    "num_redundant_experts": 16
+}' \
+```
+
+- `window_size: 64` records expert load over the last 64 steps.
+- `step_interval: 128` attempts expert rearrangement every 128 steps using
+  the metrics from that window.
+- `policy: "stair"` selects Ascend's STAIR expert load-balancing policy.
+- `num_redundant_experts: 16` adds 16 physical experts across the entire EP
+  group. Redundant experts use additional device memory, and
+  `(num_experts + num_redundant_experts)` must be divisible by the EP size.
+
+The short window and interval provide faster load feedback and more
+frequent rearrangement during benchmarks. When using EPLB in production, start
+with `window_size: 1000` and `step_interval: 3000` for more stable behavior.
+See [Expert Parallel Load Balancing](../../user_guide/feature_guide/expert_parallelism_load_balancer.md)
+for further tuning guidance.
+
 ## 10 FAQ
 
 ### 10.1 How do I enable tool calling and reasoning parsing?
