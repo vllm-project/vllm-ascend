@@ -3,6 +3,7 @@
 
 from unittest.mock import MagicMock, patch
 
+import pytest
 import torch
 
 from vllm_ascend.ops import dsv41_deepgemm_mhc as adapter
@@ -51,3 +52,29 @@ def test_bf16_outputs_share_the_native_destination_buffers():
     assert new_post.data_ptr() == post.data_ptr()
     assert new_comb is comb
     assert call.kwargs["y_bf16"] is y
+    assert call.kwargs["y_fp8"] is None
+    assert call.kwargs["y_routed_sf"] is None
+
+
+def test_direct_fp8_outputs_use_caller_destinations():
+    args = inputs("cpu")
+    activation = torch.empty(args[0].shape, dtype=torch.float8_e4m3fn)
+    scale = torch.empty((args[0].shape[0], args[0].shape[1] // 64), dtype=torch.int16)
+    dependency = MagicMock()
+    with patch.object(adapter, "load_deepgemm", return_value=dependency):
+        _, y, _, _, _ = adapter.mega_mhc_into(*args, out_fp8=activation, out_scale=scale)
+    call = dependency.mega_mhc.call_args
+    assert call.kwargs["y_bf16"] is y
+    assert call.kwargs["y_fp8"] is activation
+    assert call.kwargs["y_routed_sf"] is scale
+
+
+def test_direct_fp8_outputs_require_both_destinations():
+    args = inputs("cpu")
+    activation = torch.empty(args[0].shape, dtype=torch.float8_e4m3fn)
+    with (
+        patch.object(adapter, "load_deepgemm") as load,
+        pytest.raises(ValueError, match="both activation and scale"),
+    ):
+        adapter.mega_mhc_into(*args, out_fp8=activation)
+    load.assert_not_called()

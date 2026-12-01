@@ -1173,14 +1173,31 @@ class DeepseekV41DecoderLayer(nn.Module):
         x = self.self_attn(positions, x, llama_4_scaling)
         if use_sequence_parallel:
             x = sp_reduce_scatter(x)
+        fused_ffn = None
         if self._supports_mega_mhc(x, residual, self.post_attention_layernorm):
-            residual, x, ffn_post, ffn_comb, ffn_pre = self._mega_mhc(
-                x,
-                residual,
-                attn_pre,
-                attn_post,
-                attn_comb,
-            )
+            forward_fused_ffn = getattr(type(self.mlp), "forward_after_mega_mhc", None)
+            if forward_fused_ffn is not None:
+                fused_ffn = forward_fused_ffn(
+                    self.mlp,
+                    x,
+                    residual,
+                    attn_pre,
+                    attn_post,
+                    attn_comb,
+                    self.hc_ffn_fn,
+                    self.hc_ffn_scale,
+                    self.hc_ffn_base,
+                    self.post_attention_layernorm.weight,
+                    self.norm_eps,
+                    self.hc_eps,
+                    self.hc_sinkhorn_iters,
+                    input_ids=input_ids,
+                )
+            if fused_ffn is None:
+                fused_ffn_input = self._mega_mhc(x, residual, attn_pre, attn_post, attn_comb)
+            else:
+                fused_ffn_input = fused_ffn
+            residual, x, ffn_post, ffn_comb, ffn_pre = fused_ffn_input
         else:
             residual = self.hc_post(x, residual, attn_post, attn_comb)
             x, ffn_post, ffn_comb, ffn_pre = self.hc_pre(
@@ -1191,11 +1208,12 @@ class DeepseekV41DecoderLayer(nn.Module):
                 attn_pre,
             )
             x = self.post_attention_layernorm(x)
-        x = self.mlp(
-            x,
-            input_ids=input_ids,
-            already_sequence_parallel=use_sequence_parallel,
-        )
+        if fused_ffn is None:
+            x = self.mlp(
+                x,
+                input_ids=input_ids,
+                already_sequence_parallel=use_sequence_parallel,
+            )
         if (
             next_layer is not None
             and next_layer.engram is None

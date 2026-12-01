@@ -22,6 +22,34 @@ def mega_mhc(
     hc_eps: float,
     iterations: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    return mega_mhc_into(x, residual, pre, post, comb, projection, scale, base, gamma, norm_eps, hc_eps, iterations)
+
+
+def mega_mhc_into(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    pre: torch.Tensor,
+    post: torch.Tensor,
+    comb: torch.Tensor,
+    projection: torch.Tensor,
+    scale: torch.Tensor,
+    base: torch.Tensor,
+    gamma: torch.Tensor,
+    norm_eps: float,
+    hc_eps: float,
+    iterations: int,
+    *,
+    out_fp8: torch.Tensor | None = None,
+    out_scale: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Write optional E4M3FN output and packed E8M0 scales into the caller's buffers.
+
+    The scale buffer is contiguous int16, with one pair of E8M0 bytes per
+    64 input channels. A caller using graph capture must declare both writes
+    in its outer custom op.
+    """
+    if (out_fp8 is None) != (out_scale is None):
+        raise ValueError("MegaMHC FP8 output requires both activation and scale destinations")
     new_residual, y, new_post, new_comb, new_pre = _new_outputs(x, residual, pre, post, comb)
     load_deepgemm().mega_mhc(
         x.contiguous(),
@@ -46,6 +74,8 @@ def mega_mhc(
         new_post.unsqueeze(-1),
         new_comb,
         y_bf16=y,
+        y_fp8=out_fp8,
+        y_routed_sf=out_scale,
     )
     return new_residual, y, new_post, new_comb, new_pre
 

@@ -170,6 +170,46 @@ def test_cross_layer_mega_mhc_falls_back_at_unsupported_boundary(monkeypatch, bo
     first.hc_post.assert_called_once()
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_cross_layer_mega_mhc_accepts_optional_fused_ffn_without_repeating_mlp(monkeypatch, enabled):
+    from vllm_ascend.ops import dsv41_deepgemm_mhc
+
+    first, second = (_cross_layer_fixture(DeepseekV41DecoderLayer, idx) for idx in range(2))
+    states = torch.rand(2, 4, 1024, dtype=torch.bfloat16)
+    pre = torch.rand(2, 4)
+    bf16_input = states[:, 0, :]
+    moe_output = states[:, 1, :]
+    comb = torch.eye(4).repeat(2, 1, 1)
+    native = MagicMock(return_value=(states, bf16_input, pre, comb, pre))
+    monkeypatch.setattr(dsv41_deepgemm_mhc, "mega_mhc", native)
+
+    class FusedMLP(torch.nn.Module):
+        tp_size = 1
+
+        def forward_after_mega_mhc(self, *args, **kwargs):
+            return invoke_fused(*args, **kwargs)
+
+        def forward(self, *args, **kwargs):
+            return invoke_mlp(*args, **kwargs)
+
+    invoke_fused = MagicMock(return_value=(states, moe_output, pre, comb, pre) if enabled else None)
+    invoke_mlp = MagicMock(return_value=moe_output)
+    first.mlp = FusedMLP()
+    ids = torch.tensor([1, 8])
+    _, _, attention_inputs = deepseek_v41_module._forward_decoder_layer_with_mhc(
+        first, second, torch.arange(2), states, pre, ids, None
+    )
+
+    invoke_fused.assert_called_once()
+    assert invoke_fused.call_args.kwargs["input_ids"] is ids
+    assert invoke_fused.call_args.args[5] is first.hc_ffn_fn
+    assert invoke_mlp.call_count == (0 if enabled else 1)
+    assert native.call_count == (1 if enabled else 2)
+    assert native.call_args.args[0] is moe_output
+    assert native.call_args.args[5] is second.hc_attn_fn
+    assert attention_inputs is not None
+
+
 def test_v41_hc_pre_dispatches_fused_operator_with_pre_mix():
     layer = _layer()
     x = torch.randn(2, 4, 8, dtype=torch.bfloat16)
