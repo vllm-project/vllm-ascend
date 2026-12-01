@@ -1,0 +1,7 @@
+pr: 23650
+entries:
+  - category: feature
+    text: >-
+      DeepSeek-V4-Flash can reload unquantized BF16 weights in place on Ascend
+      950DT and replay its existing decode graphs after the update. Enable
+      direct reload with VLLM_RELOAD_MODE=direct and use ND weights.

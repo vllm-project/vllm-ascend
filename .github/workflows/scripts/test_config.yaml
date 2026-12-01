@@ -43,6 +43,9 @@ curated_tests:
     - tests/e2e/pull_request/two_card/test_kvpp.py
   # A5 (Ascend 950) curated test suite
   a5:
+    - tests/e2e/pull_request/one_card/rlhf/weight_transfer/checkpoint/test_deepseek_v4_direct_reload.py
+    - tests/e2e/pull_request/two_card/rlhf/weight_transfer/hccl/test_deepseek_v4_hccl.py
+    - tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/test_deepseek_v4_ipc.py
     - tests/e2e/pull_request/one_card/aclgraph/test_qli_metadata_a5.py
     - tests/e2e/pull_request/one_card/test_expert_offload_a5.py
     - tests/e2e/pull_request/four_card/test_data_parallel_tp2.py
@@ -118,6 +121,13 @@ accuracy_tests:
 # for files whose name contains ``_310p``.
 # Patterns are evaluated longest first (most specific wins).
 runner_mapping:
+  # BF16 DeepSeek-V4 Direct Reload is validated on the Ascend 950.
+  tests/e2e/pull_request/one_card/rlhf/weight_transfer/checkpoint/test_deepseek_v4_direct_reload\.py$:
+    default: a5-4
+  tests/e2e/pull_request/two_card/rlhf/weight_transfer/hccl/test_deepseek_v4_hccl\.py$:
+    default: a5-4
+  tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/test_deepseek_v4_ipc\.py$:
+    default: a5-4
   # CANN V2 QLI selection and graph replay require A5.
   tests/e2e/pull_request/one_card/aclgraph/test_qli_metadata_a5\.py$:
     default: a5-4

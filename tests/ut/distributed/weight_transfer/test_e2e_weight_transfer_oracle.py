@@ -33,6 +33,7 @@ import torch
 from tests.e2e.common.rlhf.weight_transfer import reference_check as utils
 from tests.e2e.common.rlhf.weight_transfer import weight_source
 from tests.e2e.common.rlhf.weight_transfer.case import DEEPSEEK_V4_VISION_CASE, MODEL_CASES
+from tests.e2e.common.rlhf.weight_transfer.deepseek_v4 import DeepSeekSignature
 from tests.e2e.common.rlhf.weight_transfer.reference_check import (
     live_update_serve_args,
     reference_serve_args,
@@ -153,7 +154,7 @@ def test_reference_signature_starts_one_server_per_measurement_conditions(refere
     signature = [("text", (0.5,))]
 
     with (
-        patch("tests.e2e.conftest.RemoteOpenAIServer", _FakeServer),
+        patch.object(utils, "rlhf_server", _FakeServer),
         patch.object(utils, "fixed_startup_checkpoint", MagicMock()),
         patch.object(utils, "wait_for_free_device_memory") as mock_wait,
         patch.object(utils, "generation_signature", return_value=signature) as mock_generate,
@@ -184,8 +185,8 @@ def test_reference_signature_starts_one_server_per_measurement_conditions(refere
             device_index=0,
         )
 
-    assert first == second == signature
-    assert third == signature
+    assert first == second == utils.ServerSignature(signature, None)
+    assert third == first
     assert len(_FakeServer.instances) == 2
     assert mock_generate.call_count == 2
     # One gate per startup, not per call: a cache hit must not stop the world.
@@ -246,3 +247,15 @@ def test_vision_weight_source_keeps_text_router_buffer_without_duplicate(monkeyp
     source = weight_source.FixedRandomWeightSource(DEEPSEEK_V4_VISION_CASE, torch.device("cpu"))
 
     assert "model.layers.3.mlp.gate.e_score_correction_bias" in [meta.name for meta in source.metadata]
+
+
+def test_direct_reload_signature_checks_token_ids_scores_and_rank_weights():
+    def signature(token, scores, digest):
+        return DeepSeekSignature([([token], [scores])], [{"rank": 0, "wo_a": digest}])
+
+    reference = signature(7, {"7": -0.1, "8": -0.2}, "A")
+    assert signature(7, {"8": -0.2, "7": -0.10001}, "A").matches(reference)
+    assert not signature(8, {"7": -0.1, "8": -0.2}, "A").matches(reference)
+    assert not signature(7, {"7": -0.1, "9": -0.2}, "A").matches(reference)
+    assert not signature(7, {"7": -0.1, "8": -0.21}, "A").matches(reference)
+    assert not signature(7, {"7": -0.1, "8": -0.2}, "B").matches(reference)

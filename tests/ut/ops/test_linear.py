@@ -6,6 +6,7 @@ from unittest import mock
 from unittest.mock import MagicMock, patch
 
 import torch
+from vllm import envs as vllm_envs
 from vllm.model_executor.model_loader.utils import process_weights_after_loading
 
 from tests.ut.base import TestBase
@@ -194,22 +195,27 @@ class TestShouldReshapeWoATo3d(unittest.TestCase):
             self._reshape_decision("model.layers.0.self_attn.o_proj", torch.bfloat16, mx_quant_fusion=True)
         )
 
-    @unittest.skipUnless(hasattr(linear.vllm_envs, "VLLM_RELOAD_MODE"), "requires vLLM direct reload")
+    @unittest.skipUnless(hasattr(vllm_envs, "VLLM_RELOAD_MODE"), "requires vLLM direct reload")
     def test_direct_reload_keeps_grouped_weight_visible_to_captured_graph(self):
+        for tp_size in (1, 2, 8):
+            with self.subTest(tp_size=tp_size):
+                self._check_grouped_direct_reload(tp_size)
+
+    def _check_grouped_direct_reload(self, tp_size):
         from vllm.model_executor.model_loader.reload.direct import begin_direct_reload, finish_direct_reload
-        from vllm.model_executor.model_loader.weight_checksum import compute_tensor_digests
 
         from vllm_ascend.device.hardware_profile import WeightLayoutPolicy
 
         # Flash uses eight output groups, so TP8 leaves one group on each rank.
         # Use small matrices with distinct values across ranks and checkpoints.
-        tp_size, o_lora_rank, input_size = 8, 4, 6
-        output_size = tp_size * o_lora_rank
+        groups, o_lora_rank, input_size = 8, 4, 6
+        local_groups = groups // tp_size
+        output_size = groups * o_lora_rank
         checkpoint_a = torch.arange(1, output_size * input_size + 1, dtype=torch.bfloat16)
         checkpoint_a = checkpoint_a.reshape(output_size, input_size)
         checkpoint_b = -checkpoint_a
         config = SimpleNamespace(
-            hf_text_config=SimpleNamespace(o_groups=tp_size, o_lora_rank=o_lora_rank),
+            hf_text_config=SimpleNamespace(o_groups=groups, o_lora_rank=o_lora_rank),
             word_embeddings_untied_by_checkpoint=False,
             quantization=None,
         )
@@ -229,7 +235,7 @@ class TestShouldReshapeWoATo3d(unittest.TestCase):
             return layer
 
         with (
-            patch.object(linear.vllm_envs, "VLLM_RELOAD_MODE", "direct"),
+            patch.object(vllm_envs, "VLLM_RELOAD_MODE", "direct"),
             patch.object(linear.UnquantizedLinearMethod, "process_weights_after_loading"),
             patch.object(linear, "get_current_vllm_config", return_value=SimpleNamespace(model_config=config)),
             patch.object(linear, "get_current_hardware_profile", return_value=profile),
@@ -247,28 +253,24 @@ class TestShouldReshapeWoATo3d(unittest.TestCase):
                     parameter = layer.weight
                     # Retain the original storage as a captured graph would.
                     captured = parameter.detach()
-                    cold_b = cold_load(checkpoint_b)
-                    digest_a = compute_tensor_digests(layer)
-                    digest_b = compute_tensor_digests(cold_b)
-                    self.assertNotEqual(digest_a, digest_b)
-                    expected_shape = (1, input_size, o_lora_rank)
+                    expected_shape = (local_groups, input_size, o_lora_rank)
                     self.assertEqual(tuple(captured.shape), expected_shape)
-                    for checkpoint, expected_digest in (
-                        (checkpoint_b, digest_b),
-                        (checkpoint_a, digest_a),
-                        (checkpoint_b, digest_b),
-                    ):
+                    for checkpoint in (checkpoint_b, checkpoint_a, checkpoint_b):
                         begin_direct_reload(layer)
-                        self.assertEqual(tuple(layer.weight.shape), (o_lora_rank, input_size))
+                        self.assertEqual(tuple(layer.weight.shape), (local_groups * o_lora_rank, input_size))
                         layer.weight.weight_loader(layer.weight, checkpoint)
                         finish_direct_reload(layer, config, device)
 
-                        expected = checkpoint.narrow(0, rank * o_lora_rank, o_lora_rank).T.unsqueeze(0)
+                        expected = torch.stack(
+                            [
+                                checkpoint[group * o_lora_rank : (group + 1) * o_lora_rank].T
+                                for group in range(rank * local_groups, (rank + 1) * local_groups)
+                            ]
+                        )
                         self.assertIs(layer.weight, parameter)
                         self.assertEqual(layer.weight.data_ptr(), captured.data_ptr())
                         self.assertEqual(tuple(layer.weight.shape), expected_shape)
                         self.assertEqual(layer.weight.stride(), captured.stride())
-                        self.assertEqual(compute_tensor_digests(layer), expected_digest)
                         torch.testing.assert_close(captured, expected, rtol=0, atol=0)
 
     def test_nz_conversion_receives_final_grouped_layout(self):

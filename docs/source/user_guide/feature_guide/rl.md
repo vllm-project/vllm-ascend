@@ -173,8 +173,8 @@ Use layerwise reload with fused MC2 or MegaMoE.
 
 Use the vLLM main revision in `.github/vllm-main-verified.commit` and set
 `VLLM_RELOAD_MODE=direct` before starting the rollout server to reload
-unquantized BF16 Qwen weights in place. The default is `layerwise`. Direct
-reload preserves the weight addresses used by captured decode graphs, so
+unquantized BF16 Qwen or DeepSeek-V4-Flash weights in place. The default is
+`layerwise`. Direct reload preserves the weight addresses used by captured decode graphs, so
 the server can replay those graphs after a successful update.
 
 ```bash
@@ -217,6 +217,18 @@ For packed IPC on shared NPUs, size the trainer's `packed_buffer_size_bytes`
 to fit the largest checkpoint tensor. Leave additional NPU memory for the
 trainer to stage an input tensor. If memory is tight, use unpacked IPC or move
 the trainer to a separate NPU and use HCCL.
+
+**DeepSeek-V4-Flash BF16 on Ascend 950DT.** Use an unquantized BF16
+checkpoint and tokenizer, and keep the rollout weights in ND format
+(`weight_nz_mode=0`, `enable_fused_mc2=0`). The checkpoint configuration
+must describe the BF16 weights. Direct reload preserves the grouped attention
+output projection (`wo_a.weight`) used by the captured decode graph.
+
+For the full model, disk reload and unpacked or packed NPU IPC were validated
+with TP8 and expert parallelism. Disk reload covered eager execution and
+ACL Graph with ordinary MC2. Single-node HCCL was validated with a four-layer
+model, TP1 inference, and a separate sender NPU. Full-model and multi-node
+HCCL remain unverified.
 
 #### Sparse HCCL
 
@@ -871,7 +883,7 @@ The output tokens will always be `[15, 284, 1026, 374]`. The logprobs reflect th
 | `rl_config.sleep_mode_extra_cleanup=true` | Optional for sleep mode | Release HCCL and ACL graph resources at the cost of slower wake-up |
 | `rl_config.enable_training_consistency=true` | Training-inference consistency | Select FA3; requires the `flash_attn_npu_v3` package |
 | `rl_config.enable_batch_invariant=true` | Reproducible rollouts | Enable batch-invariant kernels and deterministic communication settings |
-| `VLLM_RELOAD_MODE=direct` | Full-checkpoint reload of unquantized BF16 Qwen weights | Refill weights in place and preserve captured decode graphs |
+| `VLLM_RELOAD_MODE=direct` | Full-checkpoint reload of unquantized BF16 Qwen or DeepSeek-V4-Flash weights | Refill weights in place and preserve captured decode graphs |
 | `--weight-transfer-config '{"backend": "hccl"}'` | Cross-NPU weight transfer | Register the Ascend HCCL transfer engine |
 | `--weight-transfer-config '{"backend": "ipc"}'` | Same-NPU weight transfer | Select the Ascend NPU IPC transfer engine |
 | `--enable-return-routed-experts` | MoE router replay | Return encoded expert routing decisions |

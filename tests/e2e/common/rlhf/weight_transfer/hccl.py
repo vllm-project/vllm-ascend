@@ -19,8 +19,8 @@ from tests.e2e.common.rlhf.common import post_control, register_engines_once, se
 from tests.e2e.common.rlhf.weight_transfer.case import WeightUpdateModelCase
 from tests.e2e.common.rlhf.weight_transfer.reference_check import (
     UPDATE_ROUNDS,
-    generation_signature,
     reference_signature,
+    server_signature,
     weight_transfer_servers,
 )
 from tests.e2e.common.rlhf.weight_transfer.weight_source import (
@@ -80,10 +80,13 @@ def run_hccl_weight_transfer_transaction(case: WeightUpdateModelCase, packed: bo
         env_dict=env_dict,
     ) as (server, reference, dummy_signature):
         references[seed_a] = reference
-        assert dummy_signature != reference, f"{case.id}: dummy and cold A produced identical signatures"
+        assert not dummy_signature.same_generation(reference), (
+            f"{case.id}: dummy and cold A produced identical signatures"
+        )
         if reload_mode == "direct":
-            assert reference != references[seed_b], f"{case.id}: cold A and B produced identical signatures"
-        client = server.get_client()
+            assert not reference.same_generation(references[seed_b]), (
+                f"{case.id}: cold A and B produced identical signatures"
+            )
 
         from vllm_ascend.distributed.weight_transfer.hccl_engine import HCCLTrainerInitInfo
 
@@ -107,10 +110,8 @@ def run_hccl_weight_transfer_transaction(case: WeightUpdateModelCase, packed: bo
                 post_control(server, "pause")
                 engine.send_weights()
                 post_control(server, "resume")
-                signature = generation_signature(
-                    client, case.model, prompts=case.prompts, image_prompt=case.image_prompt
-                )
-                assert signature == references[seed], (
+                signature = server_signature(server, case, INFERENCE_WORLD_SIZE)
+                assert signature.matches(references[seed]), (
                     f"{case.id}: {reload_mode} round {update_round} differs from cold loading seed {seed}"
                 )
         finally:
