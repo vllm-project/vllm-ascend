@@ -6,14 +6,18 @@
 import base64
 import hashlib
 import json
+import os
 from collections.abc import Callable
 from contextlib import contextmanager
+from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import pytest
 import torch
 from PIL import Image
+from vllm.distributed import get_tensor_model_parallel_rank
 from vllm.utils.network_utils import get_open_port
 
 from tests.e2e.common.rlhf.common import post_control, rlhf_server, wait_for_free_device_memory
@@ -124,11 +128,68 @@ def reference_serve_args(
     ]
 
 
+@dataclass
+class ServerSignature:
+    generation: list
+    weights: list | None = None
+
+    def same_generation(self, other):
+        return self.generation == other.generation
+
+    def matches(self, other):
+        return self.same_generation(other) and self.weights == other.weights
+
+
+class TokenLogprobsSignature(ServerSignature):
+    def same_generation(self, other):
+        for (tokens, scores), (expected_tokens, expected_scores) in zip(self.generation, other.generation, strict=True):
+            if tokens != expected_tokens or any(
+                step != pytest.approx(expected, abs=1e-4, rel=0)
+                for step, expected in zip(scores, expected_scores, strict=True)
+            ):
+                return False
+        return True
+
+
+def observe_deepseek_v4_reload(server, case: WeightUpdateModelCase, tp_size: int) -> ServerSignature:
+    result = []
+    for prompt in case.prompts:
+        choice = post_control(
+            server,
+            "v1/completions",
+            json={
+                "model": case.model,
+                "prompt": prompt,
+                "temperature": 0,
+                "max_tokens": 8,
+                "ignore_eos": True,
+                "logprobs": 5,
+                "return_token_ids": True,
+                "return_tokens_as_token_ids": True,
+            },
+        ).json()["choices"][0]
+        tokens, scores = choice["token_ids"], choice["logprobs"]["top_logprobs"]
+        assert len(tokens) == len(scores) == 8 and all(len(step) >= 5 for step in scores)
+        result.append((tokens, scores))
+    ranks = post_control(server, "collective_rpc", json={"method": "dsv4_weight_signature"}).json()["results"]
+    assert [entry["rank"] for entry in ranks] == list(range(tp_size))
+    layer_count = case.hf_overrides["num_hidden_layers"]
+    for entry in ranks:
+        assert all(len(entry[key]) == layer_count for key in ("wo_a", "sinks", "experts")), entry
+    return TokenLogprobsSignature(result, ranks)
+
+
+def server_signature(server, case, tp_size):
+    if case.observe_reload:
+        return case.observe_reload(server, case, tp_size)
+    return ServerSignature(
+        generation_signature(server.get_client(), case.model, prompts=case.prompts, image_prompt=case.image_prompt)
+    )
+
+
 # Reuse a startup reference only for the same model, memory, TP, logical device
 # and effective child-server environment. Transport and packing do not affect it.
-_REFERENCE_SIGNATURES: dict[
-    tuple[str, int, float, int, int, tuple[tuple[str, str], ...]], list[tuple[str, tuple[float, ...]]]
-] = {}
+_REFERENCE_SIGNATURES: dict[tuple[str, int, float, int, int, tuple[tuple[str, str], ...]], ServerSignature] = {}
 
 
 def reference_signature(
@@ -142,7 +203,7 @@ def reference_signature(
     env_dict: dict[str, str] | None = None,
     payload_seed: int = FIXED_WEIGHT_SEED,
     server_host: str = "127.0.0.1",
-) -> list[tuple[str, tuple[float, ...]]]:
+) -> ServerSignature:
     """Signature of a server that loaded the payload at normal startup.
 
     This is the correctness oracle and it never runs the live-update path, so a
@@ -180,9 +241,7 @@ def reference_signature(
             env_dict=env_dict,
         ) as server,
     ):
-        signature = generation_signature(
-            server.get_client(), case.model, prompts=case.prompts, image_prompt=case.image_prompt
-        )
+        signature = server_signature(server, case, tensor_parallel_size)
 
     _REFERENCE_SIGNATURES[cache_key] = signature
     return signature
@@ -300,14 +359,17 @@ def weight_transfer_servers(
         server_port=port,
         env_dict=env_dict,
     ) as server:
-        dummy_signature = generation_signature(
-            server.get_client(), case.model, prompts=case.prompts, image_prompt=case.image_prompt
-        )
+        dummy_signature = server_signature(server, case, tensor_parallel_size)
         yield server, reference, dummy_signature
 
 
 def assert_weight_update_matches_reference(
-    dummy_signature, reference_signature, updated_signatures, case: WeightUpdateModelCase
+    dummy_signature,
+    reference_signature,
+    updated_signatures,
+    case: WeightUpdateModelCase,
+    *,
+    round_references: tuple[ServerSignature, ...] | None = None,
 ) -> None:
     """Compare every live update against independent startup loading.
 
@@ -316,16 +378,17 @@ def assert_weight_update_matches_reference(
     layerwise reload and graph-captured storage preserve the same behavior.
     Comparing updates only to each other could hide consistently wrong loads.
     """
-    assert dummy_signature != reference_signature, (
+    assert not dummy_signature.same_generation(reference_signature), (
         f"{case.id}: a dummy-loaded model already matches a normally loaded one; "
         "the reference cannot observe the payload"
     )
     assert len(updated_signatures) == UPDATE_ROUNDS, (
         f"{case.id}: expected {UPDATE_ROUNDS} updates, got {len(updated_signatures)}"
     )
-    for update_round, signature in enumerate(updated_signatures, start=1):
+    expected = (reference_signature,) * UPDATE_ROUNDS if round_references is None else round_references
+    for update_round, (signature, reference) in enumerate(zip(updated_signatures, expected, strict=True), start=1):
         phase = "first live weight update" if update_round == 1 else "repeated live reload"
-        assert signature == reference_signature, (
+        assert signature.matches(reference), (
             f"{case.id}: {phase} (round {update_round}) does not match normal startup loading of the same weights"
         )
 
@@ -345,7 +408,10 @@ class WeightUpdateTestWorkerExtension:
     def _weight_update_graph_managers(self):
         managers = {}
         seen = set()
-        for role, owner in (("target", self.model_runner), ("draft", self.model_runner.speculator)):
+        speculator = getattr(self.model_runner, "speculator", None)
+        for role, owner in (("target", self.model_runner), ("draft", speculator)):
+            if owner is None:
+                continue
             for name, manager in vars(owner).items():
                 if name.endswith("cudagraph_manager") and manager is not None and id(manager) not in seen:
                     managers[f"{role}.{name}"] = manager
@@ -475,6 +541,95 @@ class WeightUpdateTestWorkerExtension:
                         f"Draft {label} no longer shares storage with the target"
                     )
         return result
+
+
+def _digest(tensor):
+    raw = tensor.detach().cpu().contiguous().view(torch.uint8).numpy()
+    return hashlib.sha256(raw).hexdigest()
+
+
+class DeepSeekV4ReloadProbe(WeightUpdateTestWorkerExtension):
+    def dsv4_weight_signature(self):
+        weights = {}
+        sinks = {}
+        experts = {}
+        for name, param in self.model_runner.model.named_parameters():
+            if name.endswith(".self_attn.wo_a.weight"):
+                weights[name] = (_digest(param), list(param.shape), list(param.stride()))
+            elif name.endswith(".attn_sink"):
+                sinks[name] = _digest(param)
+            elif name.endswith(".w2_weight"):
+                # Probe one routed expert per layer without copying all expert weights to the host.
+                experts[name] = _digest(param[0])
+        return {"rank": get_tensor_model_parallel_rank(), "wo_a": weights, "sinks": sinks, "experts": experts}
+
+    def start_packed_transfer_capture(self, backend: str):
+        self._packed_chunks = 0
+        self._packed_slots = 0
+        if backend == "npu_ipc":
+            from vllm_ascend.distributed.weight_transfer import npu_ipc_engine
+
+            consume = npu_ipc_engine.packed_npu_ipc_consumer
+
+            def record_ipc_chunk(*args, **kwargs):
+                weights = consume(*args, **kwargs)
+                self._packed_chunks += 1
+                return weights
+
+            npu_ipc_engine.packed_npu_ipc_consumer = record_ipc_chunk
+        elif backend == "hccl":
+            from vllm_ascend.distributed.weight_transfer import hccl_engine
+
+            consume = hccl_engine.packed_broadcast_consumer
+
+            def record_hccl_chunks(**kwargs):
+                self._packed_slots = kwargs["num_buffers"]
+                load = kwargs["post_unpack_func"]
+
+                def record_chunk(weights):
+                    load(weights)
+                    self._packed_chunks += 1
+
+                consume(**{**kwargs, "post_unpack_func": record_chunk})
+
+            hccl_engine.packed_broadcast_consumer = record_hccl_chunks
+        else:
+            raise ValueError(f"Unsupported packed transfer backend: {backend}")
+
+    def packed_transfer_progress(self):
+        return {"chunks": self._packed_chunks, "slots": self._packed_slots}
+
+    def dsv4_graph_state(self):
+        return {
+            **self.snapshot_graph_execution(),
+            "pid": os.getpid(),
+            "pointers": {
+                name: param.data_ptr()
+                for name, param in self.model_runner.model.named_parameters()
+                if name.endswith(".self_attn.wo_a.weight")
+            },
+        }
+
+
+def observe_packed_transfers(server, backend: str, tp_size: int):
+    """Check each round reaches the packed consumer on every inference worker."""
+    post_control(
+        server,
+        "collective_rpc",
+        json={"method": "start_packed_transfer_capture", "kwargs": {"backend": backend}},
+    )
+    previous = [0] * tp_size
+
+    def check_round():
+        results = post_control(server, "collective_rpc", json={"method": "packed_transfer_progress"}).json()["results"]
+        assert len(results) == tp_size, results
+        for rank, result in enumerate(results):
+            chunks = result["chunks"] - previous[rank]
+            # IPC must consume a packed chunk. HCCL must also reuse a buffer slot.
+            assert chunks > result["slots"], (backend, rank, chunks, result["slots"])
+            previous[rank] = result["chunks"]
+
+    return check_round
 
 
 def snapshot_weight_update_models(server):

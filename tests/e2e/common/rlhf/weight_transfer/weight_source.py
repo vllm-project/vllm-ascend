@@ -959,6 +959,20 @@ def packed_buffer_size_for(source: WeightSource) -> int:
     return max(max_tensor_bytes + 128 * 2**20, 2**30)
 
 
+def make_deepseek_v4_direct_weight_source(case: WeightUpdateModelCase, device: torch.device) -> FixedRandomWeightSource:
+    """Check the reduced checkpoint covers every projection, sink and routed expert."""
+    source = FixedRandomWeightSource(case, device)
+    names = {param.name for param in source.metadata}
+    required = set()
+    for layer in range(case.hf_overrides["num_hidden_layers"]):
+        required.add(f"model.layers.{layer}.self_attn.wo_a.weight")
+        required.add(f"layers.{layer}.attn.attn_sink")
+        for expert in range(case.hf_overrides["n_routed_experts"]):
+            required.update(f"model.layers.{layer}.mlp.experts.{expert}.{shard}.weight" for shard in ("w1", "w2", "w3"))
+    assert required <= names, f"Reduced DSV4 payload is missing {sorted(required - names)}"
+    return source
+
+
 def make_weight_source(case: WeightUpdateModelCase, device: torch.device) -> WeightSource:
     """Build the payload source a case declares, or the default random one.
 

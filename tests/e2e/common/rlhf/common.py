@@ -12,6 +12,7 @@ import sys
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import requests
@@ -114,6 +115,16 @@ def rlhf_server(
 ) -> Iterator[RemoteOpenAIServer]:
     """Start a server on an explicit port and release it when the caller exits."""
     from tests.e2e.conftest import RemoteOpenAIServer
+
+    if "--worker-extension-cls" in vllm_serve_args:
+        extension = vllm_serve_args[vllm_serve_args.index("--worker-extension-cls") + 1]
+        if extension.startswith("tests.e2e."):
+            # The spawned vLLM workers must import the probe from this checkout.
+            repo_root = str(Path(__file__).resolve().parents[4])
+            pythonpath = (env_dict or {}).get("PYTHONPATH", os.environ.get("PYTHONPATH", ""))
+            if pythonpath.split(os.pathsep, 1)[0] != repo_root:
+                pythonpath = os.pathsep.join(path for path in (repo_root, pythonpath) if path)
+            env_dict = {**(env_dict or {}), "PYTHONPATH": pythonpath}
 
     with RemoteOpenAIServer(
         model,
