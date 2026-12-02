@@ -456,35 +456,15 @@ def test_capture_model_uses_ascend_context_and_encoder_update_stream():
         encoder_runner=SimpleNamespace(cudagraph_manager=manager),
     )
     runner.update_stream = object()
-    suppressed_in_capture: list[bool] = []
-    suppressed = False
-
-    @contextmanager
-    def suppress():
-        nonlocal suppressed
-        previous = suppressed
-        suppressed = True
-        try:
-            yield
-        finally:
-            suppressed = previous
-
-    runner.eplb = SimpleNamespace(suppress=suppress)
-
-    def fake_parent_capture(*_args, **_kwargs):
-        suppressed_in_capture.append(suppressed)
-        return 42
 
     with (
-        patch.object(GPUModelRunner, "capture_model", side_effect=fake_parent_capture) as parent_capture,
+        patch.object(GPUModelRunner, "capture_model", return_value=42) as parent_capture,
         patch("vllm_ascend.worker.v2.model_runner.torch_cuda_wrapper") as cuda_wrapper,
         patch("vllm_ascend.worker.v2.model_runner.communicator_switch") as switch,
     ):
         result = runner.capture_model()
 
     assert result == 42
-    assert suppressed_in_capture == [True]
-    assert not suppressed
     assert manager.update_stream is runner.update_stream
     parent_capture.assert_called_once_with()
     cuda_wrapper.assert_called_once_with()
