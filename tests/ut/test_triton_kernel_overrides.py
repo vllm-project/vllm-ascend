@@ -95,11 +95,14 @@ def test_register_triton_kernels_hands_over_the_whole_table(monkeypatch):
 
     seen = {}
     monkeypatch.setattr(dispatcher, "register_kernels", lambda table: seen.update(table))
-    # Reset the idempotency latch: import_kernels may already have run in
-    # this session (vllm calls it at module level from _custom_ops.py etc.).
-    monkeypatch.setattr(overrides, "_kernels_registered", False)
-    register_triton_kernels()
-    assert seen == TRITON_KERNEL_OVERRIDES
+    # Reset the cached registration: the helper may already have run in
+    # this session, and the test must observe the handover itself.
+    overrides.register_triton_kernels.cache_clear()
+    try:
+        register_triton_kernels()
+        assert seen == TRITON_KERNEL_OVERRIDES
+    finally:
+        overrides.register_triton_kernels.cache_clear()
 
 
 def _original_from_logits(dummy):
@@ -289,7 +292,7 @@ def test_topk_topp_custom_mask_value_no_topk_no_topp_returns_logits(monkeypatch)
     impl = TRITON_KERNEL_OVERRIDES[_TOPK_TOPP_KEY]
     out = impl(logits.clone(), None, None, mask_value=-100.0)
     # No top-k/top-p means no masked positions; legitimate -inf entries
-    # must survive the sentinel rewrite.
+    # must survive the fill-value rewrite.
     assert out.tolist() == [[4.0, 1.0, float("-inf"), 2.0]]
 
 
@@ -305,6 +308,43 @@ def test_topk_topp_custom_mask_value_fills_masked_positions(style, monkeypatch):
         out = impl(logits.clone(), k, None, mask_value=-100.0)
     # Top-2 keeps 4.0 and 3.0; the masked positions carry the fill value.
     assert out.tolist() == [[4.0, -100.0, 3.0, -100.0]]
+
+
+def test_topk_topp_custom_mask_value_kept_vs_masked_input_neginf(monkeypatch):
+    _disable_npu_top_k_top_p(monkeypatch)
+    # Row 0: k covers the whole row, so the input -inf survives top-k
+    # and must stay -inf -- the fill value is only for positions the
+    # filter masks. Row 1: no input -inf; the masked positions take the
+    # fill value. Row 2: k=3 keeps 4.0, 3.0, and 1.0, so the filter
+    # masks the input -inf -- it takes the fill value like upstream's
+    # Triton kernel, which never checks what a masked position held.
+    logits = torch.tensor(
+        [
+            [4.0, 1.0, float("-inf"), 3.0],
+            [4.0, 1.0, 3.0, 2.0],
+            [4.0, 1.0, float("-inf"), 3.0],
+        ]
+    )
+    k = torch.tensor([4, 2, 3], dtype=torch.int32)
+    impl = TRITON_KERNEL_OVERRIDES[_TOPK_TOPP_KEY]
+    out = impl(logits.clone(), k, None, mask_value=-100.0)
+    assert out.tolist() == [
+        [4.0, 1.0, float("-inf"), 3.0],
+        [4.0, -100.0, 3.0, -100.0],
+        [4.0, 1.0, -100.0, 3.0],
+    ]
+
+
+def test_topk_topp_custom_mask_value_top_p_masks_input_neginf(monkeypatch):
+    _disable_npu_top_k_top_p(monkeypatch)
+    # Top-p alone: the sentinel standing in for the input -inf carries
+    # zero probability, so the filter masks it like any other tail
+    # token and it takes the fill value; only the top logit survives.
+    logits = torch.tensor([[4.0, 1.0, float("-inf"), 3.0]])
+    p = torch.tensor([0.5], dtype=torch.float32)
+    impl = TRITON_KERNEL_OVERRIDES[_TOPK_TOPP_KEY]
+    out = impl(logits.clone(), None, p, mask_value=-100.0)
+    assert out.tolist() == [[4.0, -100.0, -100.0, -100.0]]
 
 
 def test_topk_topp_default_mask_value_forwards_to_npu_operator(monkeypatch):

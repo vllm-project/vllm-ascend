@@ -72,6 +72,7 @@ to lose.
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Callable
 from typing import Any
 
@@ -252,27 +253,23 @@ TRITON_KERNEL_OVERRIDES: dict[str, Callable[..., Any]] = {
 }
 
 
-# One-way latch: vLLM invokes the platform hook from every
-# WorkerWrapperBase.init_worker, one process may create several workers
-# (in-process TP), and the e2e conftest registers directly before the
-# in-process engine starts -- so both entry points must stay idempotent.
-# Re-registering would double-wrap kernels, re-run the identity sweep on
-# a possibly polluted module set, and corrupt the serve smoke signals.
-_kernels_registered = False
-
-
+# functools.cache keeps the registration one-shot: vLLM invokes the
+# platform hook from every WorkerWrapperBase.init_worker, one process
+# may create several workers (in-process TP), and the e2e conftest
+# registers directly before the in-process engine starts -- so both
+# entry points must stay idempotent. Re-registering would double-wrap
+# kernels, re-run the identity sweep on a possibly polluted module set,
+# and corrupt the serve smoke signals. Forked workers inherit the
+# populated cache and stay no-ops, matching the previous latch.
+@functools.cache
 def register_triton_kernels() -> None:
     """Register all NPU Triton kernel overrides with the vLLM dispatcher."""
-    global _kernels_registered
-    if _kernels_registered:
-        return
     # Fail fast: an ImportError here means the installed vLLM predates the
     # kernel dispatcher (vllm-project/vllm#43048) and this plugin cannot
     # install its kernel overrides.
     from vllm.triton_utils.dispatcher import register_kernels
 
     register_kernels(TRITON_KERNEL_OVERRIDES)
-    _kernels_registered = True
     logger.info(
         "Registered %d NPU Triton kernel overrides",
         len(TRITON_KERNEL_OVERRIDES),
@@ -282,11 +279,12 @@ def register_triton_kernels() -> None:
 def kernels_registered() -> bool:
     """Whether the override table has been registered in this process.
 
-    Distinguishes "not registered yet" from the latched no-op state for
+    Distinguishes "not registered yet" from the cached no-op state for
     callers that must not trigger a registration themselves: spawned
     engine workers import the e2e conftest only after the platform hook
     in WorkerWrapperBase.init_worker already registered the table, so
     the conftest skips its pre-registration snapshot instead of
     rebuilding it from the post-swap sites.
     """
-    return _kernels_registered
+    # currsize is 1 once the cached helper has completed a call, 0 before.
+    return register_triton_kernels.cache_info().currsize > 0
