@@ -166,7 +166,7 @@ def test_launcher_grid_strides_and_empty_batch(launch, tokens):
     assert tiles == {"BLOCK_ROWS": rows, "BLOCK_COLS": 8192, "BLOCK_CORE": 4096, "BLOCK_HEADS": 32}
 
 
-@pytest.mark.parametrize("tokens,replicated", [(1024, False), (1025, False), (4, False), (1024, True)])
+@pytest.mark.parametrize("tokens,replicated", [(1, False), (4, False), (1024, False), (1025, False), (1024, True)])
 def test_actual_gdn_forward_dispatch(monkeypatch, launch, tokens, replicated):
     source = (ROOT / "vllm_ascend/attention/gdn.py").read_text()
     cls = next(
@@ -187,6 +187,8 @@ def test_actual_gdn_forward_dispatch(monkeypatch, launch, tokens, replicated):
         assert qkv.shape == (tokens, 8192)
         assert b.shape == a.shape == (tokens, 32)
         assert out.shape == (tokens, 32, 128)
+        if not replicated:
+            assert qkv.is_contiguous() and b.is_contiguous() and a.is_contiguous()
         assert (prefix, flag) == ("test", False)
         out.fill_(2)
 
@@ -214,7 +216,7 @@ def test_actual_gdn_forward_dispatch(monkeypatch, launch, tokens, replicated):
     )
     output = scope["forward"](layer, torch.zeros(tokens, 1, dtype=torch.bfloat16))
     assert torch.equal(output, 2 * original_x[:, 8192:])
-    assert len(launch) == int(not replicated)
+    assert len(launch) == int(not replicated and tokens > 1)
     assert torch.equal(x, original_x) and torch.equal(ba, original_ba)
 
 
