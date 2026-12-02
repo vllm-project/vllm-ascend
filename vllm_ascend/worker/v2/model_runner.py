@@ -824,7 +824,9 @@ class NPUModelRunner(GPUModelRunner):
         dp_coordination_context = skip_dp_coordination() if skip_dp_metadata_sync else nullcontext()
         profile_kwargs = {"randomize_inputs": randomize_inputs}
         forward_failed = True
-        with dp_coordination_context:
+        trace = getattr(self, "_kv_trace", None) if not is_profile else None
+        trace_step = trace.step(scheduler_output, dummy=dummy_run) if trace is not None else nullcontext()
+        with dp_coordination_context, trace_step:
             d2h_retire(self, getattr(scheduler_output, "preempted_req_ids", None))
             try:
                 output = super().execute_model(
@@ -867,6 +869,8 @@ class NPUModelRunner(GPUModelRunner):
                 # finalize after sample_tokens(), including non-last PP ranks.
                 self._finalize_dump_data()
 
+        if trace is not None:
+            trace.check_failure()
         return output
 
     def _maybe_send_draft_kv(self, scheduler_output: SchedulerOutput) -> None:

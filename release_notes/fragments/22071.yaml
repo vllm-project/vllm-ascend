@@ -2,14 +2,6 @@ pr: 22071
 entries:
   - category: feature
     text: >-
-      Added opt-in MRV2 KV Trace through `additional_config.kv_trace.enabled`
-      for target-model address checks in eager and graph execution, including
-      per-cache-group views, DCP/PCP and target verification during speculative
-      decoding. Supported asynchronous generation retains step-local snapshots.
-      Trace reports observation-only status for unsupported cache layouts and
-      reports draft addresses as unavailable.
-  - category: feature
-    text: >-
-      When KV Trace is enabled, write-slot checks run by default. Set
-      `additional_config.kv_trace.slot` to `false` to disable write-slot checks
-      while retaining trace logs and request, block-table and sequence-length checks.
+      Added opt-in MRV2 KV Trace to detect stale dummy KV addresses and
+      conflicting reads or writes in supported paged request layouts.
+      Enable it with `additional_config.kv_trace.enabled`.

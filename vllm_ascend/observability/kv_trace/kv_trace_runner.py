@@ -1,130 +1,172 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Runner-specific KV Trace installation, batch ordering and graph boundaries."""
+"""Observe target attention metadata for dummy and request execution."""
 
 from __future__ import annotations
 
-import functools
+from collections.abc import Callable
+from contextlib import contextmanager
+from functools import partial, wraps
 from typing import Any, cast
 
-from vllm_ascend.observability.kv_trace.kv_trace_runtime import KVTraceRuntime, get_trace
+from vllm_ascend.observability.kv_trace.kv_trace_config import KVTraceConfig
+from vllm_ascend.observability.kv_trace.kv_trace_plan import (
+    CacheLayout,
+    RequestAccess,
+    as_list,
+    check_dummy_reads,
+    check_dummy_slots,
+    check_request_reads,
+    check_request_writes,
+    request_access,
+)
+from vllm_ascend.observability.kv_trace.kv_trace_state import BlockTable, bind_requests
 
 
-def batch_values(batch: Any) -> dict[str, Any]:
-    """Keep native coordinates; request state indices are not request row order."""
-    if any(getattr(batch, name, None) is None for name in ("positions", "query_start_loc", "seq_lens")):
-        return {}
-    rows, tokens = batch.num_reqs, batch.num_tokens
-    return dict(
-        request_ids=list(batch.req_ids[:rows]),
-        num_tokens=tokens,
-        query_start_loc=batch.query_start_loc[: rows + 1],
-        positions=batch.positions[:tokens],
-        seq_lens=batch.seq_lens[:rows],
-    )
+class KVTraceError(RuntimeError):
+    """A forward used conflicting KV address metadata."""
 
 
-class _V2RunnerAdapter:
-    """Only V2 batch ordering, metadata timing and capture need adaptation."""
+class KVTrace:
+    def __init__(self, options: KVTraceConfig, runner: Any):
+        from vllm.logger import logger
 
-    def __init__(self, runner: Any, runtime: KVTraceRuntime):
+        self.logger = logger
+        self.options = options
         self.runner = runner
-        self.runtime = runtime
-        self.request_ids: list[str] = []
+        self.requests: dict[str, BlockTable] = {}
+        self.layouts: dict[str, CacheLayout] = {}
+        self.dummy: bool | None = None
+        self.step_id = 0
+        self.failure: str | None = None
 
-    def configure(self) -> None:
-        prepare = self.runner.model_state.prepare_attn
+    def configure(self, runner: Any) -> None:
+        sizes = runner.block_tables.block_sizes
+        self.layouts = {
+            layer: CacheLayout.from_group(group_id, group, sizes[group_id])
+            for group_id, groups in enumerate(runner.attn_groups)
+            for group in groups
+            for layer in group.layer_names
+        }
+        prepare = runner.model_state.prepare_attn
         if getattr(prepare, "_ascend_kv_trace", False):
             return
 
-        @functools.wraps(prepare)
-        def observed(input_batch, cudagraph_mode, *args, **kwargs):
-            metadata = prepare(input_batch, cudagraph_mode, *args, **kwargs)
-            if self.runtime._phase is not None:
-                self.runtime._finish_pending()
-                self.request_ids = list(input_batch.req_ids[: input_batch.num_reqs])
-                self.runtime._batch = batch_values(input_batch)
-                context = getattr(self.runner.model_state, "pcp_context", None)
-                self.runtime._parallel = (
-                    {}
-                    if context is None
-                    else dict(
-                        batch=batch_values(context.global_batch),
-                        block_tables=context.global_block_tables,
-                        slot_mappings=context.global_slot_mappings,
-                    )
-                )
-                self.runtime._full_graph = "FULL" in str(cudagraph_mode)
-                self.runtime.observe_metadata(metadata)
+        @wraps(prepare)
+        def observed(input_batch, cudagraph_mode, block_tables, slot_mappings, *args, **kwargs):
+            metadata = prepare(input_batch, cudagraph_mode, block_tables, slot_mappings, *args, **kwargs)
+            if self.dummy is not None:
+                self.check(input_batch, slot_mappings, metadata)
             return metadata
 
         cast(Any, observed)._ascend_kv_trace = True
-        self.runner.model_state.prepare_attn = observed
+        runner.model_state.prepare_attn = observed
 
-    def wrap_execute(self, execute: Any):
-        @functools.wraps(execute)
-        def observed(scheduler_output, *args, **kwargs):
-            # Forward positional and keyword arguments unchanged across vLLM lanes.
-            flags = dict(zip(("intermediate_tensors", "dummy_run", "skip_attn_for_dummy_run", "is_profile"), args))
-            flags.update(kwargs)
-            dummy = bool(flags.get("dummy_run", False))
-            profile = bool(flags.get("is_profile", False))
-            phase = "warmup" if profile else "dummy" if dummy else "forward"
-            required = bool(scheduler_output.total_num_scheduled_tokens) and not (
-                profile and flags.get("skip_attn_for_dummy_run")
-            )
-            if dummy or profile:
-                self.runtime._finish_pending()
-            self.request_ids = []
+    @contextmanager
+    def step(self, output: Any, *, dummy: bool):
+        self.check_failure()
+        self.step_id += 1
+        if not dummy:
+            bind_requests(self.requests, output)
+        self.dummy = dummy
+        try:
+            yield
+        finally:
+            self.dummy = None
 
-            # Synthetic dummy/profile outputs have no scheduler binding, but
-            # their write plans still obey capacity, PAD and native null-block rules.
-            with (
-                self.runtime.execute_scope(scheduler_output, bind=not (dummy or profile)),
-                self.runtime.forward_scope(self, phase=phase, required=required),
-            ):
-                result = execute(scheduler_output, *args, **kwargs)
-            return self.runtime._guard_output(result) if result is not None else result
+    def check_failure(self) -> None:
+        if self.failure is not None and self.options.action == "raise":
+            raise KVTraceError(f"KV Trace stopped model output: {self.failure}")
 
-        return observed
+    def report(self, operation: str, field: str, *, group: int, layer: str, **details: Any) -> None:
+        self.failure = f"{operation}/{field}"
+        self.logger.error(
+            "[KV_TRACE] kv_trace.violation phase=%s step_id=%d dp_rank=%s group_id=%d layer=%s "
+            "operation=%s field=%s %s",
+            "dummy" if self.dummy else "request",
+            self.step_id,
+            getattr(self.runner, "dp_rank", None),
+            group,
+            layer,
+            operation,
+            field,
+            " ".join(f"{key}={value}" for key, value in details.items()),
+        )
 
-    def wrap_update(self, update: Any):
-        @functools.wraps(update)
-        def observed(scheduler_output, *args, **kwargs):
-            result = update(scheduler_output, *args, **kwargs)
-            # Record the native update return, without asserting KV content readiness.
-            zeroed = getattr(scheduler_output, "new_block_ids_to_zero", None)
-            if zeroed:
-                self.runtime.zero_blocks(zeroed)
-            copies = getattr(scheduler_output, "kv_cache_block_copies", None)
-            if copies:
-                self.runtime.copy_blocks(copies)
-            return result
+    def check(self, batch: Any, native_slots: Any, metadata: Any) -> None:
+        tables = self.runner.block_tables
+        scratch = getattr(tables, "redirect_writes_to_null_block", False)
+        if self.dummy and self.options.slot:
+            for group, size in enumerate(tables.block_sizes):
+                report = partial(self.report, group=group, layer="native")
+                check_dummy_slots(native_slots[group], size if scratch else 0, report)
+        if not isinstance(metadata, dict):
+            return
+        # Partitioned positions may differ from scheduler coordinates. Dummy
+        # padding remains checkable, since it does not depend on token positions.
+        comparable = not self.dummy and tables.cp_size == 1 and getattr(self.runner, "pcp_manager", None) is None
+        lengths = as_list(batch.seq_lens[: batch.num_reqs]) if comparable else []
+        positions = as_list(batch.positions[: batch.num_tokens]) if comparable and self.options.slot else []
+        seen = set()
+        native_checked: set[int] = set()
+        accesses = {}
+        for layer, item in metadata.items():
+            layout = self.layouts.get(layer)
+            if layout is None:
+                continue
+            report = partial(self.report, group=layout.group, layer=layer)
+            for view in (item, getattr(item, "req_metadata", None)):
+                key = layout, id(view)
+                if view is None or key in seen:
+                    continue
+                seen.add(key)
+                if self.dummy:
+                    self.check_dummy(view, layout, batch.num_reqs, scratch, report)
+                elif comparable and layout.full_history:
+                    if layout.group not in accesses:
+                        accesses[layout.group] = request_access(batch, lengths, self.requests, layout)
+                    access = accesses[layout.group]
+                    check_request_reads(view, layout, access, report)
+                    if self.options.slot and positions:
+                        self.check_writes(view, layout, positions, access, report)
+                        if layout.group not in native_checked:
+                            native_checked.add(layout.group)
+                            check_request_writes(
+                                native_slots[layout.group],
+                                layout.block_size,
+                                positions,
+                                access,
+                                partial(self.report, group=layout.group, layer="native"),
+                            )
 
-        return observed
+    def check_dummy(
+        self, view: Any, layout: CacheLayout, rows: int, scratch: bool, report: Callable[..., None]
+    ) -> None:
+        check_dummy_reads(view, layout, rows, report)
+        if not self.options.slot or not layout.token_slots:
+            return
+        size = getattr(view, "storage_block_size", None) or layout.block_size
+        for name in ("slot_mapping", "flat_slot_mapping"):
+            slots = getattr(view, name, None)
+            if slots is not None:
+                check_dummy_slots(slots, size if scratch else 0, report)
 
-    def wrap_capture(self, capture: Any):
-        @functools.wraps(capture)
-        def observed(*args, **kwargs):
-            self.runtime._check_failure()
-            self.runtime._finish_pending()
-            # Do not copy metadata inside graph capture. Real steps are audited
-            # by wrap_execute using their current metadata.
-            return capture(*args, **kwargs)
+    @staticmethod
+    def check_writes(
+        view: Any,
+        layout: CacheLayout,
+        positions: list[int],
+        access: list[tuple[int, RequestAccess]],
+        report: Callable[..., None],
+    ) -> None:
+        size = getattr(view, "storage_block_size", None) or layout.block_size
+        if size == layout.block_size:
+            for name in ("slot_mapping", "flat_slot_mapping"):
+                slots = getattr(view, name, None)
+                if slots is not None:
+                    check_request_writes(slots, size, positions, access, report)
 
-        return observed
 
-
-def install_trace(runner: Any) -> KVTraceRuntime | None:
-    """Install the Model Runner V2 observer."""
-    runtime = get_trace(runner.vllm_config)
-    if runtime is None:
-        return None
-    adapter = _V2RunnerAdapter(runner, runtime)
-    runtime._configure_runner = adapter.configure
-    cast(Any, runner).execute_model = adapter.wrap_execute(runner.execute_model)
-    cast(Any, runner).update_requests = adapter.wrap_update(runner.update_requests)
-    cast(Any, runner).capture_model = adapter.wrap_capture(runner.capture_model)
-    if hasattr(runner, "sample_tokens"):
-        cast(Any, runner).sample_tokens = runtime.wrap_sample(runner.sample_tokens)
-    return runtime
+def install_trace(runner: Any) -> KVTrace | None:
+    options = KVTraceConfig.from_vllm_config(runner.vllm_config)
+    return KVTrace(options, runner) if options.enabled else None
