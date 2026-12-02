@@ -692,6 +692,8 @@ that includes that change to get the optimization with the same serving flags.
         --vllm-start-port 7100
     ```
 
+    <a id="deepseek-v41-950dt-prefill"></a>
+
     ##### Start the 950DT Prefill Node
 
     On Prefill, save the following as `~/dsv41-pd/run_dp_template.sh`, beside
@@ -1082,6 +1084,8 @@ that includes that change to get the optimization with the same serving flags.
     | `$8` | `args.pcp_size` | `--prefill-context-parallel-size` |
     | `$9` | `args.pp_size` | Unused; PP remains `1`. |
 
+    <a id="deepseek-v41-a3-prefill"></a>
+
     #### 5.2.1.2 Start the Prefill Node {: #5212-start-the-prefill-node }
 
     On the Prefill node, save the following script as `run_dp_template.sh`. Set
@@ -1264,6 +1268,8 @@ that includes that change to get the optimization with the same serving flags.
         --dp-rpc-port 12321 \
         --vllm-start-port 7100
     ```
+
+    <a id="deepseek-v41-a3-proxy"></a>
 
     #### 5.2.1.4 Deploy the PD Proxy {: #5214-deploy-the-pd-proxy }
 
@@ -1928,6 +1934,8 @@ Select the tab for the target hardware.
     Run from `~/dsv41-memcache` instead of `~/dsv41-pd` so that the default
     template is this node's pooled role script.
 
+    <a id="deepseek-v41-950dt-memcache-prefill"></a>
+
     ##### 5.3.1.3 Start the Prefill Node with Pooling
 
     On Prefill, save the following as `~/dsv41-memcache/run_dp_template.sh`,
@@ -2228,6 +2236,8 @@ Check `GET /health` on every backend API endpoint (`7100-7107` on each
     reported by `pip show memcache_hybrid`, and `MEMCACHE_CONFIG_DIR` to the
     absolute directory containing the configuration files above.
 
+    <a id="deepseek-v41-a3-memcache-prefill"></a>
+
     ##### 5.3.2.2 Start the Prefill Node with Pooling
 
     On the Prefill node, save the following script as `run_dp_template.sh`.
@@ -2459,6 +2469,8 @@ Check `GET /health` on every backend API endpoint (`7100-7107` on each
 
     Start the sixteen DP16/TP1 Decode engines with the launcher command from
     [Section 5.2.1.3](#5213-start-the-decode-node).
+
+    <a id="deepseek-v41-a3-memcache-proxy"></a>
 
     ##### 5.3.2.4 Startup and Verification
 
@@ -3146,8 +3158,8 @@ Expert parallel load balancing (EPLB) is an optional Prefill configuration for
 short peak-performance benchmarks on A3 and 950DT. Start with the Prefill script
 for your hardware and deployment mode.
 
-- Standard 1P1D on [A3](#5212-start-the-prefill-node) or [950DT](#start-the-950dt-prefill-node).
-- Memcache 1P1D on [A3](#5322-start-the-prefill-node-with-pooling) or [950DT](#5313-start-the-prefill-node-with-pooling).
+- Standard 1P1D on [A3](#deepseek-v41-a3-prefill) or [950DT](#deepseek-v41-950dt-prefill).
+- Memcache 1P1D on [A3](#deepseek-v41-a3-memcache-prefill) or [950DT](#deepseek-v41-950dt-memcache-prefill).
 
 In the `vllm serve` command, insert these options immediately after
 `--enable-expert-parallel`.
@@ -3183,8 +3195,8 @@ benchmarks. DP16 can deliver larger gains on long-sequence workloads.
 In our benchmark with 128K-token inputs, Prefill performance improved
 compared with the default DP4/PCP4/TP1 configuration.
 
-Use the A3 Prefill script from [standard 1P1D](#5212-start-the-prefill-node)
-or [Memcache 1P1D](#5322-start-the-prefill-node-with-pooling). Replace its
+Use the A3 Prefill script from [standard 1P1D](#deepseek-v41-a3-prefill)
+or [Memcache 1P1D](#deepseek-v41-a3-memcache-prefill). Replace its
 Prefill launcher command with the following to start sixteen engines:
 
 ```shell
@@ -3201,8 +3213,8 @@ python launch_online_dp.py \
     --vllm-start-port 7100
 ```
 
-In the proxy command for [standard 1P1D](#5214-deploy-the-pd-proxy) or
-[Memcache 1P1D](#5324-startup-and-verification), replace the Prefill host and
+In the proxy command for [standard 1P1D](#deepseek-v41-a3-proxy) or
+[Memcache 1P1D](#deepseek-v41-a3-memcache-proxy), replace the Prefill host and
 port options with the following. Decode uses its existing DP16/TP1 topology
 and endpoints.
 
