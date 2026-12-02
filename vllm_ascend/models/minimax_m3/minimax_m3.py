@@ -603,7 +603,8 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             == self.k_norm.variance_epsilon
             == self.index_q_norm.variance_epsilon
             == self.index_k_norm.variance_epsilon
-            and getattr(self, "kv_cache_torch_dtype", torch.bfloat16) in (torch.bfloat16, torch.float8_e4m3fn)
+            and getattr(self, "kv_cache_torch_dtype", torch.bfloat16)
+            in (torch.bfloat16, torch.float8_e4m3fn, torch.int8)
         )
 
     def _run_fused_sparse_attention(
@@ -624,6 +625,13 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         index_cache = self.indexer.index_cache.kv_cache
         if isinstance(index_cache, (tuple, list)):
             index_cache = index_cache[0]
+        # GBSA INT8: the fused kernel quantizes main K per (token, head) and
+        # divides V by the static per-channel table in-register, writing the
+        # int8 caches plus the FP32 K-scale ledger in the same launch. The
+        # ledger is allocated during the eager warmup run, before capture.
+        main_int8 = key_cache.dtype == torch.int8
+        main_k_scale = self._ensure_int8_k_scale_cache(key_cache) if main_int8 else None
+        main_v_scale = self.int8_v_scale if main_int8 else None
         query, index_query = minimax_qknorm_rope_cache(
             qkv,
             self.rotary_emb.cos_sin_cache,
@@ -643,6 +651,8 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             self.num_idx_heads,
             self.q_norm.variance_epsilon,
             index_packed=index_qk,
+            k_scale=main_k_scale,
+            v_scale=main_v_scale,
         )
         topk_idx = self.indexer(index_query)
         self.impl.forward(self, query, self.kv_cache, topk_idx, attn_output)

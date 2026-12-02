@@ -63,6 +63,8 @@ def _minimax_qknorm_rope_cache_kernel(
     key_cache,
     value_cache,
     index_cache,
+    k_scale,
+    v_scale,
     slots,
     index_slots,
     NUM_SLOTS,
@@ -90,6 +92,7 @@ def _minimax_qknorm_rope_cache_kernel(
     INDEX_BLOCK_SIZE: tl.constexpr,
     CACHE_FP8: tl.constexpr,
     INDEX_FP8: tl.constexpr,
+    KV_INT8: tl.constexpr,
     FP8_E4M3_MAX: tl.constexpr,
 ):
     program = tl.program_id(0).to(tl.int64)
@@ -130,10 +133,40 @@ def _minimax_qknorm_rope_cache_kernel(
             if CACHE_FP8:
                 k = tl.minimum(tl.maximum(k, -FP8_E4M3_MAX), FP8_E4M3_MAX)
                 v = tl.minimum(tl.maximum(v.to(tl.float32), -FP8_E4M3_MAX), FP8_E4M3_MAX)
+            if KV_INT8:
+                # Main-cache GBSA quantType=7 writes. K: symmetric
+                # per-(token, head) dynamic quantization (max|x|/127, zero row
+                # -> 1, round-to-nearest-even, clip [-127, 127]; RNE ties are
+                # hand-written because Triton's float->int cast truncates);
+                # V: division by the static per-channel table. The eager
+                # fallback's npu_dynamic_quant truncates ties where this RNE
+                # rounds them; each side stays self-consistent with the scale
+                # it writes, which is all the GBSA kernel requires.
+                k_amax = tl.max(tl.abs(k), axis=1)
+                k_s = tl.where(k_amax > 0.0, k_amax * (1.0 / 127.0), 1.0)
+                kr = k / k_s[:, None]
+                kfl = tl.floor(kr)
+                kfrac = kr - kfl
+                kadj = tl.where(kfrac > 0.5, 1.0,
+                       tl.where(kfrac < 0.5, 0.0,
+                       tl.where(kfl % 2.0 != 0.0, 1.0, 0.0)))
+                k = tl.minimum(tl.maximum(kfl + kadj, -127.0), 127.0).to(tl.int8)
+                v_s = tl.load(v_scale + tl.arange(0, KV_HEADS)[:, None] * HEAD_DIM + dim[None, :])
+                vr = v.to(tl.float32) / v_s
+                vfl = tl.floor(vr)
+                vfrac = vr - vfl
+                vadj = tl.where(vfrac > 0.5, 1.0,
+                       tl.where(vfrac < 0.5, 0.0,
+                       tl.where(vfl % 2.0 != 0.0, 1.0, 0.0)))
+                v = tl.minimum(tl.maximum(vfl + vadj, -127.0), 127.0).to(tl.int8)
             k_offset = slot // BLOCK_SIZE * K_BLOCK + slot % BLOCK_SIZE * K_TOKEN
             v_offset = slot // BLOCK_SIZE * V_BLOCK + slot % BLOCK_SIZE * V_TOKEN
             tl.store(key_cache + k_offset + tl.arange(0, KV_HEADS)[:, None] * K_HEAD + dim[None, :], k)
             tl.store(value_cache + v_offset + tl.arange(0, KV_HEADS)[:, None] * V_HEAD + dim[None, :], v)
+            if KV_INT8:
+                # Flat slot-major ledger row [slot, head]; bit-identical
+                # placement to the eager npu_scatter_nd_update_sk fallback.
+                tl.store(k_scale + slot * KV_HEADS + tl.arange(0, KV_HEADS), k_s)
         row = index_packed + token * INDEX_INPUT_STRIDE + INDEX_OFFSET
         iqk = _norm_rope_with_scale(row, iqk_scale, cs, IQ_HEADS + 1, HEAD_DIM, ROTARY_DIM, EPS)
         if INDEX_FP8:
@@ -167,6 +200,8 @@ def minimax_qknorm_rope_cache(
     num_index_heads: int,
     eps: float,
     index_packed: torch.Tensor | None = None,
+    k_scale: torch.Tensor | None = None,
+    v_scale: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return Q/index Q and insert K/V/index K, with no intermediate KV tensors.
 
@@ -199,8 +234,15 @@ def minimax_qknorm_rope_cache(
     assert positions.ndim == 1 and positions.numel() == packed.shape[0]
     assert cos_sin_cache.ndim == 2 and cos_sin_cache.stride(1) == 1
     assert packed.dtype == torch.bfloat16
-    assert key_cache.dtype == value_cache.dtype and key_cache.dtype in (packed.dtype, torch.float8_e4m3fn)
+    assert key_cache.dtype == value_cache.dtype and key_cache.dtype in (packed.dtype, torch.float8_e4m3fn, torch.int8)
     assert index_cache.dtype in (packed.dtype, torch.float8_e4m3fn)
+    assert (key_cache.dtype == torch.int8) == (k_scale is not None and v_scale is not None)
+    assert k_scale is None or (k_scale.dtype == torch.float32 and k_scale.stride(-1) == 1)
+    assert v_scale is None or (
+        v_scale.dtype == torch.float32
+        and v_scale.shape == (num_kv_heads, head_dim)
+        and v_scale.stride(-1) == 1
+    )
     assert all(w.ndim == 1 and w.is_contiguous() for w in (q_weight, k_weight, index_q_weight, index_k_weight))
     assert slot_mapping.ndim == index_slot_mapping.ndim == 1
     assert slot_mapping.is_contiguous() and index_slot_mapping.is_contiguous()
@@ -226,6 +268,8 @@ def minimax_qknorm_rope_cache(
         key_cache,
         value_cache,
         index_cache,
+        k_scale if k_scale is not None else key_cache,
+        v_scale if v_scale is not None else key_cache,
         slot_mapping,
         index_slot_mapping,
         num_actual_tokens,
@@ -249,6 +293,7 @@ def minimax_qknorm_rope_cache(
         key_cache.dtype == torch.float8_e4m3fn,
         index_cache.dtype == torch.float8_e4m3fn,
         FP8_E4M3_MAX=FP8_E4M3_MAX,
+        KV_INT8=k_scale is not None and v_scale is not None,
         enable_fp_fusion=False,
     )
     return query, index_query

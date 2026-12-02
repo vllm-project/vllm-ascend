@@ -3856,3 +3856,63 @@ def test_int8_decode_forward_passes_layer_scales(monkeypatch, mock_gbsa_ops, moc
     assert kwargs["int8_p_scale"] is p_scale
     assert metadata_op.call_count == 1
     assert metadata_op.call_args.kwargs["quant_mode"] == 7
+
+
+def test_fused_sparse_prepare_accepts_int8_kv_cache(monkeypatch):
+    """The GBSA INT8 KV cache keeps the fused qknorm+rope+insert fast path."""
+    from vllm_ascend.models.minimax_m3 import minimax_m3 as minimax_m3_module
+
+    monkeypatch.setattr(minimax_m3_module, "HAS_TRITON", True)
+    layer = SimpleNamespace(
+        head_dim=128,
+        idx_head_dim=128,
+        rotary_emb=SimpleNamespace(is_neox_style=True, rotary_dim=64),
+        q_norm=SimpleNamespace(variance_epsilon=1e-6),
+        k_norm=SimpleNamespace(variance_epsilon=1e-6),
+        index_q_norm=SimpleNamespace(variance_epsilon=1e-6),
+        index_k_norm=SimpleNamespace(variance_epsilon=1e-6),
+        kv_cache_torch_dtype=torch.int8,
+    )
+    hidden = SimpleNamespace(shape=(8,), device=SimpleNamespace(type="npu"), dtype=torch.bfloat16)
+    positions = SimpleNamespace(ndim=1)
+    assert minimax_m3_module.MiniMaxM3SparseAttention._can_fuse_sparse_prepare(layer, positions, hidden)
+    # The BF16 default stays fused and unknown dtypes stay out.
+    layer.kv_cache_torch_dtype = torch.bfloat16
+    assert minimax_m3_module.MiniMaxM3SparseAttention._can_fuse_sparse_prepare(layer, positions, hidden)
+    layer.kv_cache_torch_dtype = torch.float16
+    assert not minimax_m3_module.MiniMaxM3SparseAttention._can_fuse_sparse_prepare(layer, positions, hidden)
+
+
+def test_fused_qknorm_rope_cache_int8_requires_scales():
+    """INT8 main caches must arrive with both the K-scale ledger and the V table."""
+    from vllm_ascend.ops.triton.msa.minimax_qknorm_rope_cache import minimax_qknorm_rope_cache
+
+    num_tokens, q_heads, kv_heads, idx_heads, head_dim = 0, 16, 4, 4, 128
+    packed = torch.zeros((num_tokens, (q_heads + 2 * kv_heads) * head_dim), dtype=torch.bfloat16)
+    weights = [torch.ones(head_dim, dtype=torch.bfloat16) for _ in range(4)]
+    key_cache = torch.zeros((4, 128, kv_heads, head_dim), dtype=torch.int8)
+    value_cache = torch.zeros_like(key_cache)
+    index_cache = torch.zeros((4, 128, head_dim), dtype=torch.bfloat16)
+    slots = torch.zeros(num_tokens, dtype=torch.int64)
+    common = (
+        packed,
+        torch.zeros((16, 64)),
+        torch.zeros(num_tokens, dtype=torch.int64),
+        *weights,
+        key_cache,
+        value_cache,
+        index_cache,
+        slots,
+        slots,
+        num_tokens,
+        q_heads,
+        kv_heads,
+        idx_heads,
+        1e-6,
+    )
+    k_scale = torch.ones((4, kv_heads, 128), dtype=torch.float32)
+    v_scale = torch.ones((kv_heads, head_dim), dtype=torch.float32)
+    # Empty batch exercises only the contract asserts; the kernel is not launched.
+    minimax_qknorm_rope_cache(*common, k_scale=k_scale, v_scale=v_scale)
+    with pytest.raises(AssertionError):
+        minimax_qknorm_rope_cache(*common)

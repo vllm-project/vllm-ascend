@@ -8,7 +8,7 @@
   1. The grid uses `min(num_tokens, vector_core_count)` programs. Each program handles tokens cyclically and vectorizes Q/K and index Q/K along contiguous head rows. The four normalization weights and Gemma scales are prepared before the token loop and reused across its iterations.
   2. Cos/sin is loaded from the RoPE cache by `positions`. No external gather, slice-contiguous, or cache-scatter kernel is launched.
   3. The model calls this through the opaque op `minimax_m3_fused_sparse_forward`, then runs the indexer and sparse attention. The original cache-insertion path is not called again.
-- **Supported modes**: BF16 NPU input, main and index head dimension 128, at most 262144 tokens including graph padding. Packed `[Q | K | V | index Q | index K]` projections and separate QKV/index projections are both supported. Other shapes keep the existing prepare path.
+- **Supported modes**: BF16 NPU input, main and index head dimension 128, at most 262144 tokens including graph padding. The main K/V caches may additionally be INT8 (GBSA quantType=7 KV cache with the `k_scale` ledger and static `v_scale` table). Packed `[Q | K | V | index Q | index K]` projections and separate QKV/index projections are both supported. Other shapes keep the existing prepare path.
 
 ## Parameters
 
@@ -19,8 +19,9 @@
 | `cos_sin_cache` | Input | NeoX RoPE table, indexed by `positions` | floating |
 | `positions` | Input | Token positions, rank 1 | integer |
 | `q_weight`, `k_weight`, `index_q_weight`, `index_k_weight` | Input | Gemma RMSNorm weights. All four epsilons must match | floating |
-| `key_cache`, `value_cache` | Output | Main cache `[num_blocks, block_size, heads, head_dim]` | bfloat16 or float8_e4m3fn |
+| `key_cache`, `value_cache` | Output | Main cache `[num_blocks, block_size, heads, head_dim]` | bfloat16, float8_e4m3fn, or int8 (with `k_scale`/`v_scale`) |
 | `index_cache` | Output | Index cache `[num_blocks, block_size, head_dim]` | bfloat16 or float8_e4m3fn |
+| `k_scale`, `v_scale` | Output | INT8 main-cache companions: the per-(token, head) FP32 K-scale ledger (flat `[slot, head]` rows, `num_blocks * block_size` of them) and the static per-channel `[kv_heads, head_dim]` V table. Required if and only if the main caches are int8; unused launches receive `key_cache` as a dummy pointer so the kernel signature stays stable | float32 |
 | `slot_mapping`, `index_slot_mapping` | Input | Independent main and index slots. Negative slots are not written | integer |
 | query, index query | Output | Materialized queries only | bfloat16 / index cache dtype |
 
@@ -31,6 +32,7 @@
 - Cache writes use the actual tensor strides, including block padding.
 - Slots outside `num_actual_tokens`, and negative slots, do not update a cache. The caller must keep valid slots in range and must not write the same destination twice in one call.
 - Normalization accumulates in FP32 and rounds back to BF16 before RoPE. Main K is rounded to the model dtype before the cache store. FP8 E4M3 caches are clamped to ±448 before the store.
+- INT8 main caches (`KV_INT8`) follow the GBSA quantType=7 write contract: K is symmetrically quantized per (token, head) with `max|x|/127` scales (zero rows get 1.0), round-to-nearest-even, clipped to `[-127, 127]`; V is divided by the per-channel `v_scale` table with the same rounding. The K-scale ledger row lands at the flat slot position, matching the eager `npu_scatter_nd_update_sk` fallback bit for bit; the eager `npu_dynamic_quant` truncates ties where the kernel rounds them, and each side stays self-consistent with the scale it writes. `KV_INT8` is a `tl.constexpr`, so BF16/FP8-only launches compile to the exact pre-INT8 product.
 - A forward without attention metadata only zeroes the attention output and does not touch the cache.
 - No new environment variable. MoE, FlashComm, and speculative-decoding policy are unchanged.
 
