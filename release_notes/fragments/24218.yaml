@@ -1,0 +1,4 @@
+pr: 24218
+entries:
+  - category: performance
+    text: Qwen Gated DeltaNet inference on Ascend A5 avoids copying the gate tensor for eligible packed BF16 projections.
