@@ -19,6 +19,7 @@ variants:
     hardware_overrides:
       ascend_910c:
         docker_image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend:v0.23.0-a3
+        docker_serve_command: vllm serve
 meta:
   date_updated: 2026-12-01
   hardware:
