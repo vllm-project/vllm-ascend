@@ -190,6 +190,9 @@ class RuntimeGuardRareMixin:
             )
         except Exception:
             logger.exception("[runtime_guard: rare_chars] collect failed")
+            # A collect failure after a successful align also skips this step's
+            # feed: reset decoder state for the same stream-hole reason.
+            self._note_rare_stream_gap()
 
     def _rare_cu_num_logits(self, *, num_logit_rows: int | None = None) -> Any | None:
         """Best-effort ``cu_num_logits`` from the current sample-phase batch.

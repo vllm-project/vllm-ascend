@@ -191,6 +191,54 @@ def test_zombie_revival_keeps_ring_and_set_in_sync():
         RequestGuardStore.reset_for_tests()
 
 
+def test_dropped_step_batch_notes_stream_gap(monkeypatch):
+    """G1: dropping a leaked step batch must reset the decoder (stream hole)."""
+    import torch
+
+    monkeypatch.setattr(
+        torch.cuda,
+        "Event",
+        lambda *a, **k: SimpleNamespace(record=lambda *a, **k: None, synchronize=lambda: None),
+    )
+    p = object.__new__(RuntimeGuardProcessor)
+    p.runner = SimpleNamespace(main_stream=None)
+    p._step_rare_batch = SimpleNamespace(
+        ready_event=SimpleNamespace(synchronize=lambda: None),
+        device_logprobs=None,
+        device_token_ids=None,
+        slots_per_req=1,
+        cu_num_logits=None,
+    )
+    noted: list = []
+    p._note_rare_stream_gap = lambda ids=None: noted.append(ids)
+
+    p._stash_rare_batch(object())
+
+    assert noted == [None]  # leak branch fired a stream-gap note
+
+
+def test_collect_failure_notes_stream_gap(monkeypatch):
+    """G1: an exception after align must reset the decoder too."""
+    import torch
+
+    import vllm_ascend.observability.runtime_guard.hooks as hooks_mod
+
+    monkeypatch.setattr(hooks_mod, "is_async_output_rank", lambda: True)
+    noted: list = []
+    p = object.__new__(RuntimeGuardProcessor)
+    p.runner = SimpleNamespace()
+    p._note_rare_stream_gap = lambda ids=None: noted.append(ids)
+
+    def _boom(*a, **k):
+        raise RuntimeError("mask boom")
+
+    monkeypatch.setattr(RuntimeGuardProcessor, "_mask_chunked_prefill_tokens", staticmethod(_boom))
+
+    p._schedule_rare_collect(torch.zeros(2, 4), torch.zeros(2, dtype=torch.int64))
+
+    assert noted == [None]
+
+
 def test_note_stream_gap_clears_decoder_hold():
     """#3: skipped feed resets UTF-8 decoder + look-ahead hold."""
     _require_native()
