@@ -943,9 +943,11 @@ def test_recompute_failure_releases_load(exchange, stage, error):
         with pytest.raises(asyncio.CancelledError):
             exchange(*args, **kwargs)
     else:
-        response, _ = exchange(*args, **kwargs)
+        response, calls = exchange(*args, **kwargs)
         assert response.status_code == 200
         assert response.content == b""
+        if stage == "decode":
+            assert len(calls["prefill"]) == 1
     assert stream.closed
 
 

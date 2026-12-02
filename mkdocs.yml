@@ -296,6 +296,7 @@ nav:
         - user_guide/configuration/env_vars.md
         - user_guide/configuration/additional_config.md
         - user_guide/configuration/runtime_config.md
+        - user_guide/ms_service_metric.md
         - user_guide/configuration/encoder_cache_manager.md
     - Feature Guide:
         - user_guide/feature_guide/index.md
@@ -316,6 +317,7 @@ nav:
         - user_guide/feature_guide/kv_cache_pool_ascend_store.md
         - user_guide/feature_guide/mooncake_layerwise_adaptation_and_optimization.md
         - user_guide/feature_guide/mooncake_hybrid_attention.md
+        - user_guide/feature_guide/mooncake_sfa_v2.md
         - user_guide/feature_guide/layerwise_and_sparse_kv_cache_offloading.md
         - user_guide/feature_guide/kvpp.md
         - user_guide/feature_guide/kv_cache_cpu_offload.md
@@ -333,6 +335,7 @@ nav:
         - user_guide/feature_guide/flash_attention.md
         - user_guide/feature_guide/short_request_first.md
         - user_guide/feature_guide/batch_job_aware_scheduler.md
+        - user_guide/feature_guide/dyntra_lb.md
         - user_guide/feature_guide/rl.md
     - user_guide/release_notes.md
   - Developer Guide:
@@ -346,6 +349,7 @@ nav:
         - developer_guide/contribution/e2e_ci_test.md
         - developer_guide/contribution/dependency_version_management.md
         - developer_guide/contribution/triton_operators.md
+        - developer_guide/contribution/contributing_tilelang_operators.md
     - Design Documents:
         - developer_guide/Design_Documents/index.md
         - developer_guide/Design_Documents/triton_jit_warmup.md

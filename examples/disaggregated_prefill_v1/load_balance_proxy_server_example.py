@@ -124,32 +124,122 @@ import ipaddress
 import json
 import logging
 import os
-import re
 import sys
 import tempfile
 import threading
 import time
 import uuid
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 from multiprocessing.managers import BaseManager
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
 import httpx
+import regex as re
 from anyio import CancelScope
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.types import Receive, Scope, Send
 
-try:
-    # Imported as a package module (tests).
-    from examples.disaggregated_prefill_v1.sse_frame_parser import SSEFrame, SSEFrameParser
-except ImportError:
-    # Run as a standalone script: the script's own directory is on sys.path.
-    from sse_frame_parser import SSEFrame, SSEFrameParser
+SSE_FRAME_SEPARATOR = re.compile(rb"\r?\n\r?\n|\r\r")
+
+
+class SSEFrame(NamedTuple):
+    payload: dict | None
+    is_sse: bool
+    raw: bytes
+
+
+class SSEFrameParser:
+    def __init__(self) -> None:
+        self._buffer = bytearray()
+        self._is_sse: bool | None = None
+        self._done = False
+
+    @property
+    def pending(self) -> bytes:
+        return bytes(self._buffer)
+
+    def feed(self, chunk: bytes) -> list[SSEFrame]:
+        if self._done:
+            return []
+        self._buffer.extend(chunk)
+        if self._is_sse is None:
+            prefix = self._buffer.lstrip()
+            if not prefix:
+                return []
+            # JSON responses start with an object/array. All other prefixes
+            # may be partial SSE field names (data, event, id, or a comment).
+            self._is_sse = prefix[:1] not in (b"{", b"[")
+        if not self._is_sse:
+            return []
+
+        frames = []
+        start = 0
+        while match := SSE_FRAME_SEPARATOR.search(self._buffer, start):
+            raw = bytes(self._buffer[start : match.end()])
+            start = match.end()
+            frame = self._decode_frame(raw)
+            if frame is not None:
+                frames.append(frame)
+            if self._done:
+                self._buffer.clear()
+                return frames
+        # Compact once per network chunk, rather than copying the remaining
+        # buffer for every frame in a coalesced read.
+        if start:
+            del self._buffer[:start]
+        return frames
+
+    def flush(self) -> SSEFrame | None:
+        raw = bytes(self._buffer)
+        self._buffer.clear()
+        if not raw.strip():
+            return None
+        if not self._is_sse:
+            payload = json.loads(raw)
+            if not isinstance(payload, dict):
+                raise ValueError("Decoder response must be a JSON object")
+            return SSEFrame(payload, False, raw)
+        # Preserve the existing tolerance for a valid final event without a
+        # blank line, but never expose a partial JSON event to the client.
+        return self._decode_frame(raw.rstrip(b"\r\n") + b"\n\n")
+
+    def _decode_frame(self, raw: bytes) -> SSEFrame | None:
+        data = []
+        for line in raw.splitlines():
+            if line.startswith(b"data:"):
+                value = line[5:]
+                data.append(value[1:] if value.startswith(b" ") else value)
+        if not data:
+            return SSEFrame(None, True, raw)
+        value = b"\n".join(data).strip()
+        if value == b"[DONE]":
+            self._done = True
+            return SSEFrame(None, True, raw)
+        try:
+            payload = json.loads(value)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return None
+        if not isinstance(payload, dict):
+            return None
+        return SSEFrame(payload, True, raw)
+
+
+async def iter_response_frames(source: AsyncGenerator[bytes, None]) -> AsyncGenerator[SSEFrame, None]:
+    """Yield complete events, and flush non-streaming JSON at clean EOF only."""
+    parser = SSEFrameParser()
+    async with aclosing(source):
+        async for chunk in source:
+            for frame in parser.feed(chunk):
+                yield frame
+        final_frame = parser.flush()
+        if final_frame is not None:
+            yield final_frame
+
 
 logger = logging.getLogger(__name__)
 
@@ -981,7 +1071,6 @@ async def stream_service_response(
         req_data.pop("stream_options", None)
     for attempt in range(1, max_attempts + 1):
         first_chunk_sent = False
-        pending = b""
         try:
             async with client.stream("POST", endpoint, json=req_data, headers=headers) as response:
                 if response.status_code >= 400:
@@ -993,33 +1082,19 @@ async def stream_service_response(
                     response.raise_for_status()
                 async for chunk in response.aiter_bytes():
                     first_chunk_sent = True
-                    pending += chunk
-                    # Frame boundaries, not network reads, define output chunks.
-                    # JSON needs its full body; SSE only needs one complete event.
-                    if pending.lstrip().startswith((b"{", b"[")):
-                        continue
-                    while match := re.search(rb"\r\n\r\n|\n\n|\r\r", pending):
-                        frame, pending = pending[: match.end()], pending[match.end() :]
-                        yield frame
-                if pending:
-                    yield pending
+                    yield chunk
                 return
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code == 400 or attempt == max_attempts:
                 raise
             logger.warning("Attempt %s failed for streaming %s: %s", attempt, endpoint, exc)
         except httpx.RequestError as exc:
-            if first_chunk_sent:
-                logger.error("Streaming to client interrupted after response started: %s", exc)
-                return
-            if attempt == max_attempts:
+            if first_chunk_sent or attempt == max_attempts:
                 raise
             logger.warning("Attempt %s failed for streaming %s: %s", attempt, endpoint, exc)
         except Exception as exc:
-            if first_chunk_sent:
-                logger.error("Streaming to client interrupted after response started: %s", exc)
-                return
-            if attempt == max_attempts:
+            # Propagate an interrupted read so the frame parser flushes only on clean EOF.
+            if first_chunk_sent or attempt == max_attempts:
                 raise
             logger.warning("Attempt %s failed for streaming %s: %s", attempt, endpoint, exc)
         await asyncio.sleep(base_delay * (2 ** (attempt - 1)))
@@ -1140,10 +1215,11 @@ async def _replay_first_chunk(first_chunk: bytes, gen: Any):
     returned with the real HTTP status; this replays that chunk so the client
     still receives the full stream.
     """
-    if first_chunk:
-        yield first_chunk
-    async for chunk in gen:
-        yield chunk
+    async with aclosing(gen):
+        if first_chunk:
+            yield first_chunk
+        async for chunk in gen:
+            yield chunk
 
 
 class DecodeStreamingResponse(StreamingResponse):
@@ -1187,6 +1263,8 @@ async def handle_completions_impl(api: str, request: Request):
         stream_flag = bool(req_data.get("stream", False))
         native = api in ("/messages", "/responses")
         chat_flag = api in ("/chat/completions", "/messages")
+        # Legacy streaming choices count frames, while native APIs report generated tokens.
+        completion_count = "completion_frames" if stream_flag and not native else "completion_tokens"
 
         if "prompt" in req_data and not native:
             origin_prompt = req_data["prompt"]
@@ -1303,201 +1381,219 @@ async def handle_completions_impl(api: str, request: Request):
                             base_delay=args.retry_delay,
                         )
                         gen = backend_gen
-                    async for chunk in gen:
-                        if not released_kv and chunk:
-                            await release_prefill_kv_once()
-                        # The transport yields complete frames. Keep their original bytes
-                        # unless a protocol field must change; reuse the shared JSON/SSE parser.
-                        is_sse = not chunk.lstrip().startswith((b"{", b"["))
-                        if is_sse:
-                            data = b"\n".join(
-                                line[5:].lstrip() for line in chunk.splitlines() if line.startswith(b"data:")
-                            )
-                            frames = SSEFrameParser().feed(b"data: " + data + b"\n\n")
-                        else:
-                            frames = [SSEFrame(json.loads(chunk), False)]
-                        if not frames:
-                            yield chunk
-                            continue
-                        chunk_json = frames[0].payload
-                        event_type = chunk_json.get("type")
-                        content = ""
-                        stop_reason = None
-                        used_tokens: int | None = None
-                        token_credit = 0
-                        rewrite = False
-
-                        if native and is_sse and index_key in chunk_json:
-                            index = chunk_json[index_key] + index_offset
-                            next_index = max(next_index, index + 1)
-                            if index_offset:
-                                chunk_json[index_key] = index
-                                rewrite = True
-
-                        if api == "/messages":
-                            result = chunk_json.get("delta", {}) if event_type == "message_delta" else chunk_json
-                            if event_type == "message_start" and retry_count:
+                    async with aclosing(iter_response_frames(gen)) as frames:
+                        async for frame in frames:
+                            chunk = frame.raw
+                            if not released_kv and chunk:
+                                await release_prefill_kv_once()
+                            if frame.payload is None:
+                                if stream_flag:
+                                    yield chunk
                                 continue
-                            if event_type == "content_block_start":
-                                block = chunk_json.get("content_block", {})
-                                attempt_items.append(block)
-                                structured_output |= block.get("type") != "text"
-                                attempt_text += block.get("text", "")
-                            elif event_type == "content_block_delta":
-                                delta = chunk_json.get("delta", {})
-                                structured_output |= delta.get("type") != "text_delta"
-                                attempt_text += delta.get("text", "")
-                            if not is_sse:
-                                attempt_items = chunk_json.get("content", [])
-                                structured_output = any(item.get("type") != "text" for item in attempt_items)
-                                attempt_text = "".join(item.get("text", "") for item in attempt_items)
-                                if retry_count and "content" in chunk_json:
-                                    chunk_json["content"] = previous_items + attempt_items
-                                    rewrite = True
-                            if not is_sse or event_type == "message_delta":
-                                content = attempt_text
-                                stop_reason = result.get("stop_reason")
-                                if (
-                                    stop_reason == "stop_sequence"
-                                    and result.get("stop_sequence") == "recomputed"
-                                    and "recomputed" not in (req_data.get("stop_sequences") or [])
-                                ):
-                                    stop_reason = "recomputed"
-                                usage = chunk_json.get("usage") or result.get("usage") or {}
-                                used_tokens = usage.get("output_tokens")
+                            chunk_json = frame.payload
+                            is_sse = frame.is_sse
+                            event_type = chunk_json.get("type")
+                            content = ""
+                            stop_reason = None
+                            used_tokens: int | None = None
+                            token_credit = 0
+                            rewrite = False
 
-                        elif api == "/responses":
-                            result = chunk_json.get("response", chunk_json)
-                            if event_type in ("response.created", "response.in_progress"):
-                                response_id = response_id or result.get("id")
-                                if retry_count:
+                            if native and is_sse and index_key in chunk_json:
+                                index = chunk_json[index_key] + index_offset
+                                next_index = max(next_index, index + 1)
+                                if index_offset:
+                                    chunk_json[index_key] = index
+                                    rewrite = True
+
+                            if api == "/messages":
+                                result = chunk_json.get("delta", {}) if event_type == "message_delta" else chunk_json
+                                if event_type == "message_start" and retry_count:
                                     continue
-                            if event_type == "response.output_text.delta":
-                                attempt_text += chunk_json.get("delta", "")
-                            elif event_type in ("response.output_item.added", "response.output_item.done"):
-                                item = chunk_json["item"]
-                                structured_output |= item.get("type") != "message"
-                                if event_type == "response.output_item.done":
-                                    completed_items[chunk_json["output_index"]] = item
-                            elif event_type in ("response.content_part.added", "response.content_part.done"):
-                                structured_output |= chunk_json["part"].get("type") != "output_text"
-                            if not is_sse or event_type in ("response.completed", "response.incomplete"):
-                                attempt_items = result.get("output") or [
-                                    completed_items[i] for i in sorted(completed_items)
-                                ]
-                                structured_output |= any(
-                                    item.get("type") != "message"
-                                    or any(part.get("type") != "output_text" for part in item.get("content", []))
-                                    for item in attempt_items
-                                )
-                                content = (
-                                    "".join(
-                                        part.get("text", "")
+                                if event_type == "content_block_start":
+                                    block = chunk_json.get("content_block", {})
+                                    attempt_items.append(block)
+                                    structured_output |= block.get("type") != "text"
+                                    attempt_text += block.get("text", "")
+                                elif event_type == "content_block_delta":
+                                    delta = chunk_json.get("delta", {})
+                                    structured_output |= delta.get("type") != "text_delta"
+                                    attempt_text += delta.get("text", "")
+                                if not is_sse:
+                                    attempt_items = chunk_json.get("content", [])
+                                    structured_output = any(item.get("type") != "text" for item in attempt_items)
+                                    attempt_text = "".join(item.get("text", "") for item in attempt_items)
+                                    if retry_count and "content" in chunk_json:
+                                        chunk_json["content"] = previous_items + attempt_items
+                                        rewrite = True
+                                if not is_sse or event_type == "message_delta":
+                                    content = attempt_text
+                                    stop_reason = result.get("stop_reason")
+                                    if (
+                                        stop_reason == "stop_sequence"
+                                        and result.get("stop_sequence") == "recomputed"
+                                        and "recomputed" not in (req_data.get("stop_sequences") or [])
+                                    ):
+                                        stop_reason = "recomputed"
+                                    usage = chunk_json.get("usage") or result.get("usage") or {}
+                                    used_tokens = usage.get("output_tokens")
+
+                            elif api == "/responses":
+                                result = chunk_json.get("response", chunk_json)
+                                if event_type in ("response.created", "response.in_progress"):
+                                    response_id = response_id or result.get("id")
+                                    if retry_count:
+                                        continue
+                                if event_type == "response.output_text.delta":
+                                    attempt_text += chunk_json.get("delta", "")
+                                elif event_type in ("response.output_item.added", "response.output_item.done"):
+                                    item = chunk_json["item"]
+                                    structured_output |= item.get("type") != "message"
+                                    if event_type == "response.output_item.done":
+                                        completed_items[chunk_json["output_index"]] = item
+                                elif event_type in ("response.content_part.added", "response.content_part.done"):
+                                    structured_output |= chunk_json["part"].get("type") != "output_text"
+                                if not is_sse or event_type in ("response.completed", "response.incomplete"):
+                                    attempt_items = result.get("output") or [
+                                        completed_items[i] for i in sorted(completed_items)
+                                    ]
+                                    structured_output |= any(
+                                        item.get("type") != "message"
+                                        or any(part.get("type") != "output_text" for part in item.get("content", []))
                                         for item in attempt_items
-                                        for part in item.get("content", [])
                                     )
-                                    or attempt_text
-                                )
-                                stop_reason = result.get("stop_reason")
-                                usage = result.get("usage") or {}
-                                used_tokens = usage.get("output_tokens")
-                                if retry_count and (is_sse or "output" in result):
-                                    result["output"] = previous_items + attempt_items
-                                    if response_id:
-                                        result["id"] = response_id
+                                    content = (
+                                        "".join(
+                                            part.get("text", "")
+                                            for item in attempt_items
+                                            for part in item.get("content", [])
+                                        )
+                                        or attempt_text
+                                    )
+                                    stop_reason = result.get("stop_reason")
+                                    usage = result.get("usage") or {}
+                                    used_tokens = usage.get("output_tokens")
+                                    if retry_count and (is_sse or "output" in result):
+                                        result["output"] = previous_items + attempt_items
+                                        if response_id:
+                                            result["id"] = response_id
+                                        rewrite = True
+
+                            else:
+                                # Preserve Chat/Completions text continuation and token accounting.
+                                choices = chunk_json.get("choices", [])
+                                if choices:
+                                    choice = choices[0]
+                                    delta, message = choice.get("delta") or {}, choice.get("message") or {}
+                                    content = delta.get("content") or message.get("content") or choice.get("text") or ""
+                                    stop_reason = choice.get("stop_reason")
+                                    completion_tokens += (
+                                        1
+                                        if stream_flag
+                                        else (chunk_json.get("usage") or {}).get("completion_tokens", 0)
+                                    )
+                                    token_credit = retry_count + 1
+                                else:
+                                    rewrite = update_cached_tokens_in_chunk(
+                                        chunk_json, reported_prefiller_cached_tokens
+                                    )
+                                if not stream_flag:
                                     rewrite = True
 
-                        else:
-                            # Preserve Chat/Completions text continuation and token accounting.
-                            choices = chunk_json.get("choices", [])
-                            if choices:
-                                choice = choices[0]
-                                delta, message = choice.get("delta") or {}, choice.get("message") or {}
-                                content = delta.get("content") or message.get("content") or choice.get("text") or ""
-                                stop_reason = choice.get("stop_reason")
-                                completion_tokens += (
-                                    1 if stream_flag else (chunk_json.get("usage") or {}).get("completion_tokens", 0)
-                                )
-                                token_credit = retry_count + 1
-                            else:
-                                rewrite = update_cached_tokens_in_chunk(chunk_json, reported_prefiller_cached_tokens)
-                            if not stream_flag:
-                                rewrite = True
-
-                        generated_token += content
-                        if stop_reason == "recomputed":
-                            if structured_output:
-                                raise ValueError("Recompute continuation requires text-only output.")
-                            if native and origin_max_tokens is not None:
-                                if type(used_tokens) is not int or used_tokens < 0:
-                                    raise ValueError(
-                                        "Recompute requires a valid output_tokens count to update the token budget."
-                                    )
-                                completion_tokens += used_tokens
-                            retry = True
-                            retry_count += 1
-                            if api == "/responses":
-                                if isinstance(response_input, str) or not response_input:
-                                    req_data["input"] = (response_input or "") + generated_token
-                                else:
-                                    if (
-                                        response_input[0].get("type", "message") != "message"
-                                        or "content" not in response_input[0]
-                                    ):
-                                        raise ValueError("Recompute requires a first input message with content.")
-                                    response_input[0]["content"] = (
+                            generated_token += content
+                            if stop_reason == "recomputed":
+                                if structured_output:
+                                    raise ValueError("Recompute continuation requires text-only output.")
+                                if native and origin_max_tokens is not None:
+                                    if type(used_tokens) is not int or used_tokens < 0:
+                                        raise ValueError(
+                                            "Recompute requires a valid output_tokens count to update the token budget."
+                                        )
+                                    completion_tokens += used_tokens
+                                retry = True
+                                retry_count += 1
+                                previous_request_id = instance_info.request_id
+                                previous_token_limit = req_data.get(token_limit, origin_max_tokens)
+                                if api == "/responses":
+                                    if isinstance(response_input, str) or not response_input:
+                                        req_data["input"] = (response_input or "") + generated_token
+                                    else:
+                                        if (
+                                            response_input[0].get("type", "message") != "message"
+                                            or "content" not in response_input[0]
+                                        ):
+                                            raise ValueError("Recompute requires a first input message with content.")
+                                        response_input[0]["content"] = (
+                                            origin_prompt
+                                            + (
+                                                [{"type": "input_text", "text": generated_token}]
+                                                if generated_token
+                                                else []
+                                            )
+                                            if isinstance(origin_prompt, list)
+                                            else origin_prompt + generated_token
+                                        )
+                                elif chat_flag:
+                                    messages[0]["content"] = (
                                         origin_prompt
-                                        + ([{"type": "input_text", "text": generated_token}] if generated_token else [])
+                                        + ([{"type": "text", "text": generated_token}] if generated_token else [])
                                         if isinstance(origin_prompt, list)
-                                        else origin_prompt + generated_token
+                                        else (origin_prompt or "") + generated_token
                                     )
-                            elif chat_flag:
-                                messages[0]["content"] = (
-                                    origin_prompt
-                                    + ([{"type": "text", "text": generated_token}] if generated_token else [])
-                                    if isinstance(origin_prompt, list)
-                                    else (origin_prompt or "") + generated_token
+                                else:
+                                    req_data["prompt"] = origin_prompt + generated_token
+                                if origin_max_tokens is not None:
+                                    req_data[token_limit] = origin_max_tokens - completion_tokens + token_credit
+                                req_data.pop("kv_transfer_params", None)
+                                previous_items.extend(attempt_items)
+                                # Close the abandoned decode before selecting the next P/D.
+                                await frames.aclose()
+                                tmp_request_length = len(json.dumps(req_data).encode("utf-8"))
+                                instance_info = await reassign_instances(
+                                    api,
+                                    req_data,
+                                    tmp_request_length,
+                                    instance_info,
+                                    previous_prefiller_kv_released=released_kv,
                                 )
-                            else:
-                                req_data["prompt"] = origin_prompt + generated_token
-                            if origin_max_tokens is not None:
-                                req_data[token_limit] = origin_max_tokens - completion_tokens + token_credit
-                            req_data.pop("kv_transfer_params", None)
-                            previous_items.extend(attempt_items)
-                            # Close the abandoned decode before selecting the next P/D.
-                            await backend_gen.aclose()
-                            tmp_request_length = len(json.dumps(req_data).encode("utf-8"))
-                            instance_info = await reassign_instances(
-                                api,
-                                req_data,
-                                tmp_request_length,
-                                instance_info,
-                                previous_prefiller_kv_released=released_kv,
-                            )
-                            released_kv = False
-                            break
-                        if retry_count and not stream_flag and api == "/chat/completions" and choices:
-                            choice["message"]["content"] = generated_token
-                            rewrite = True
-                        elif retry_count and not stream_flag and api == "/completions" and choices:
-                            choice["text"] = generated_token
-                            rewrite = True
-                        if "sequence_number" in chunk_json:
-                            if retry_count:
-                                chunk_json["sequence_number"] = sequence_number
+                                released_kv = False
+                                logger.info(
+                                    "[PD-RECOMPUTE] request goes back to P: request_id=%s->%s, prefiller=%s, "
+                                    "retry_count=%d, generated_chars=%d, %s=%d, %s=%s->%s",
+                                    previous_request_id,
+                                    instance_info.request_id,
+                                    instance_info.prefiller_key,
+                                    retry_count,
+                                    len(generated_token),
+                                    completion_count,
+                                    completion_tokens,
+                                    token_limit,
+                                    previous_token_limit,
+                                    req_data.get(token_limit),
+                                )
+                                break
+                            if retry_count and not stream_flag and api == "/chat/completions" and choices:
+                                choice["message"]["content"] = generated_token
                                 rewrite = True
-                            sequence_number = chunk_json["sequence_number"] + 1
-                        if native:
-                            rewrite |= write_cached_tokens_for_api(
-                                api, chunk_json, instance_info.prefiller_cached_tokens
-                            )
-                        if rewrite:
-                            chunk = (
-                                _replace_sse_data(chunk, chunk_json)
-                                if is_sse
-                                else encode_response_chunk(chunk_json, False)
-                            )
-                        yield chunk
+                            elif retry_count and not stream_flag and api == "/completions" and choices:
+                                choice["text"] = generated_token
+                                rewrite = True
+                            if "sequence_number" in chunk_json:
+                                if retry_count:
+                                    chunk_json["sequence_number"] = sequence_number
+                                    rewrite = True
+                                sequence_number = chunk_json["sequence_number"] + 1
+                            if native:
+                                rewrite |= write_cached_tokens_for_api(
+                                    api, chunk_json, instance_info.prefiller_cached_tokens
+                                )
+                            if rewrite:
+                                chunk = (
+                                    _replace_sse_data(chunk, chunk_json)
+                                    if is_sse
+                                    else encode_response_chunk(chunk_json, False)
+                                )
+                            yield chunk
             except asyncio.CancelledError:
                 logger.warning(
                     "Streaming from decoder %s:%s was cancelled; releasing request %s resources",

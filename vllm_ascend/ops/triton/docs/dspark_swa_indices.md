@@ -28,7 +28,7 @@
 | `num_speculative_tokens` | Input (attribute) | Number of draft tokens per request; output row-tile height is `next_pow2(num_speculative_tokens + 1)` | int32 | scalar |
 | `window_size` | Input (attribute) | Sliding-window size of the SWA cache (model constant) | int32 | scalar |
 | `block_size` | Input (attribute) | DSA KV-cache block size; must be a power of two | int32 | scalar |
-| `index_width` | Input (attribute) | Aligned index width of the output (`ceil((window_size + num_speculative_tokens) / 128) * 128`) | int32 | scalar |
+| `index_width` | Input (attribute) | Aligned output width (`ceil((window_size + num_query_per_req) / 128) * 128`). Fill-in includes the anchor in the query count. | int32 | scalar |
 | `num_decode_tokens` | Input (attribute) | Fixed output row count, supplied by the caller to avoid a D2H sync; graph replay may have fewer active rows, read from `query_start_loc[num_reqs]` on device | int32 | scalar |
 | `max_num_reqs` | Input (attribute) | Capture-time request-slot capacity sizing the fixed grid; optional (defaults to `num_reqs`) | int32 | scalar |
 | `num_query_per_req` | Input (attribute) | Row-expansion factor per request slot; defaults to `num_speculative_tokens + 1`, anchor-sampling mode passes `num_speculative_tokens` | int32 | scalar |
@@ -57,7 +57,7 @@
 
 ## Test Cases
 
-Accuracy tests use the real inference shapes of DeepSeek V4.1 DSpark drafting (`window_size=944`, `block_size=128`, `index_width=1088`, the DFlash uniform-query contract `num_query_per_req = num_speculative_tokens + 1`, graph-capture pad-row cleanup, the wide-window and narrow-block-table boundary cases) plus a broader generic parameter space (varying request counts, block sizes 4-128, long contexts, 8192-wide block tables). As this is an integer index-building operator, the unified precision tolerance is bit-exact (`rtol=0, atol=0`) on the slot values; the lens output is compared as values (the eager result cast to the kernel's fixed int64) per the intentional dtype difference noted under Parameters.
+Accuracy tests use the real inference shapes of DeepSeek V4.1 DSpark drafting (`window_size=944`, `block_size=128`, `num_speculative_tokens=4`, `index_width=1024`, the DFlash uniform-query contract `num_query_per_req = num_speculative_tokens + 1`, graph-capture pad-row cleanup, the wide-window and narrow-block-table boundary cases) plus a broader generic parameter space (varying request counts, block sizes 4-128, long contexts, 8192-wide block tables). As this is an integer index-building operator, the unified precision tolerance is bit-exact (`rtol=0, atol=0`) on the slot values; the lens output is compared as values (the eager result cast to the kernel's fixed int64) per the intentional dtype difference noted under Parameters.
 
 The fixed-row regression reuses the same 90-row buffers with six request slots for 90, 30, and zero active rows. It checks exact active values, cleared padding, and stable output addresses for both direct launches and ACL graph replay.
 
