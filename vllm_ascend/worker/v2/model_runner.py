@@ -19,7 +19,7 @@
 
 import inspect
 import logging
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import replace
@@ -117,6 +117,7 @@ from vllm_ascend.observability.runtime_guard.hooks import (
 )
 from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
 from vllm_ascend.ops.rotary_embedding import set_cos_and_sin, update_cos_sin
+from vllm_ascend.patch.worker.patch_uva import get_active_h2d_stager
 from vllm_ascend.platform import QWEN_FA3_TARGETS
 from vllm_ascend.utils import (
     create_hccl_pg_options,
@@ -155,6 +156,7 @@ from vllm_ascend.worker.v2.spec_decode import init_speculator
 from vllm_ascend.worker.v2.states import AscendRequestState
 from vllm_ascend.worker.v2.utils import (
     AscendV2KVBlockZeroer,
+    AsyncH2DBatchStager,
     C8KVBlockZeroer,
     communicator_switch,
     prepare_v41_dummy_ring_state,
@@ -329,6 +331,18 @@ class NPUModelRunner(GPUModelRunner):
             device="cpu",
             pin_memory=True,
         )
+        self._prefill_zos: AsyncH2DBatchStager | None = (
+            AsyncH2DBatchStager(
+                device=self.device,
+                max_concurrency=max(2, getattr(vllm_config, "max_concurrent_batches", 2)),
+            )
+            if getattr(self.ascend_config, "enable_prefill_zos", False)
+            and not self.use_pp
+            and not self._is_diffusion_gemma
+            else None
+        )
+        self._pending_spec_cpu_sync_reqs: set[str] = set()
+        self._current_step_draft_req_ids: set[str] | None = None
 
         # Ascend initializes MC2 before the upstream load_model sets decode_query_len.
         bonus_tokens = 1
@@ -445,25 +459,38 @@ class NPUModelRunner(GPUModelRunner):
 
         state = self.execute_model_state
         self._lmhead_pad_size = self._get_lmhead_pad_size(state) if state is not None and lmhead_tp_enable() else None
-        output = super().sample_tokens(grammar_output)
-        d2h_record_source_ready(self)
-        self._lmhead_pad_size = None
-        # Close the per-step msprobe dump cycle on the normal last-PP-rank
-        # path (v1 parity: v1 finalizes at the end of sample_tokens).
-        self._finalize_dump_data()
-        if isinstance(mirror := getattr(self, "kv_connector", None), HostMirrorConnector):
-            mirror.join_pending()
-        return output
+        prefill_zos = getattr(self, "_prefill_zos", None)
+        if self._can_elide_zero_draft_spec_cpu_sync() and state is not None:
+            self._current_step_draft_req_ids = self._collect_step_draft_req_ids(state)
+        try:
+            output = super().sample_tokens(grammar_output)
+            d2h_record_source_ready(self)
+            self._lmhead_pad_size = None
+            # Close the per-step msprobe dump cycle on the normal last-PP-rank
+            # path (v1 parity: v1 finalizes at the end of sample_tokens).
+            self._finalize_dump_data()
+            if isinstance(mirror := getattr(self, "kv_connector", None), HostMirrorConnector):
+                mirror.join_pending()
+            return output
+        finally:
+            self._current_step_draft_req_ids = None
+            if prefill_zos is not None:
+                prefill_zos.retire_active_step()
 
     def pool(self):
-        output = super().pool()
-        # Pooling models never go through sample_tokens() in the v2
-        # architecture: the worker calls pool() directly, and the engine skips
-        # sampling whenever execute_model()/pool() returns a non-None output.
-        # Close the dump cycle here, mirroring v1 which finalizes after
-        # _pool() on the pooling path.
-        self._finalize_dump_data()
-        return output
+        prefill_zos = getattr(self, "_prefill_zos", None)
+        try:
+            output = super().pool()
+            # Pooling models never go through sample_tokens() in the v2
+            # architecture: the worker calls pool() directly, and the engine skips
+            # sampling whenever execute_model()/pool() returns a non-None output.
+            # Close the dump cycle here, mirroring v1 which finalizes after
+            # _pool() on the pooling path.
+            self._finalize_dump_data()
+            return output
+        finally:
+            if prefill_zos is not None:
+                prefill_zos.retire_active_step()
 
     if not vllm_version_is("0.34.0"):
 
@@ -740,6 +767,8 @@ class NPUModelRunner(GPUModelRunner):
         if not getattr(self, "_shared_engram_parent_stopped", False):
             super().shutdown()
             self._shared_engram_parent_stopped = True
+        if (prefill_zos := getattr(self, "_prefill_zos", None)) is not None:
+            prefill_zos.close()
         first_error = None
         for embedding in shared_embeddings:
             if getattr(embedding, "local_vmm", False) is True:
@@ -858,9 +887,19 @@ class NPUModelRunner(GPUModelRunner):
             self.vllm_config
         )
         dp_coordination_context = skip_dp_coordination() if skip_dp_metadata_sync else nullcontext()
+        prefill_zos = getattr(self, "_prefill_zos", None)
+        use_prefill_zos = (
+            prefill_zos is not None
+            and not self.use_pp
+            and not dummy_run
+            and not is_profile
+            and not torch.npu.is_current_stream_capturing()
+        )
+        prefill_zos_context = prefill_zos.step_scope() if use_prefill_zos and prefill_zos is not None else nullcontext()
         profile_kwargs = {"randomize_inputs": randomize_inputs}
         forward_failed = True
-        with dp_coordination_context:
+        output: Any = None
+        with dp_coordination_context, prefill_zos_context:
             d2h_retire(self, getattr(scheduler_output, "preempted_req_ids", None))
             try:
                 output = super().execute_model(
@@ -878,6 +917,14 @@ class NPUModelRunner(GPUModelRunner):
                 finish_execution = getattr(self.model_state, "finish_execution", None)
                 if finish_execution is not None:
                     finish_execution(failed=forward_failed)
+                if use_prefill_zos and prefill_zos is not None:
+                    expects_follow_up = not forward_failed and (
+                        output is None or (isinstance(output, IntermediateTensors) and not self.is_pooling_model)
+                    )
+                    if not expects_follow_up:
+                        prefill_zos.retire_active_step()
+                elif prefill_zos is not None:
+                    prefill_zos.mark_external_compute_step(capturing=torch.npu.is_current_stream_capturing())
         if not dummy_run and not is_profile:
             self._maybe_send_draft_kv(scheduler_output)
         self.model_state.kvpp_is_dummy_run = False
@@ -1007,6 +1054,98 @@ class NPUModelRunner(GPUModelRunner):
         mask[num_tokens:].fill_(True)
         return mask
 
+    def finish_requests(self, scheduler_output: SchedulerOutput) -> None:
+        pending = getattr(self, "_pending_spec_cpu_sync_reqs", None)
+        if pending:
+            pending.difference_update(scheduler_output.finished_req_ids)
+            if scheduler_output.preempted_req_ids:
+                pending.difference_update(scheduler_output.preempted_req_ids)
+        super().finish_requests(scheduler_output)
+
+    def add_requests(self, scheduler_output: SchedulerOutput) -> None:
+        pending = getattr(self, "_pending_spec_cpu_sync_reqs", None)
+        if pending and scheduler_output.scheduled_new_reqs:
+            for new_req_data in scheduler_output.scheduled_new_reqs:
+                pending.discard(new_req_data.req_id)
+        super().add_requests(scheduler_output)
+
+    def _can_use_prefill_zos_h2d(
+        self,
+        batch_desc: BatchExecutionDescriptor,
+        adaptive_verification_manager: Any,
+    ) -> bool:
+        """Return True when step metadata can be packed onto the async H2D copy stream.
+
+        PP > 1 retains ``idx_mapping`` across pipeline stages in ``PPHandler``,
+        while FULL ACLGraph capture/replay and adaptive verification stay on
+        the persistent compute-stream path.
+        """
+        prefill_zos = getattr(self, "_prefill_zos", None)
+        return (
+            prefill_zos is not None
+            and not self.use_pp
+            and get_active_h2d_stager() is prefill_zos
+            and batch_desc.cg_mode != CUDAGraphMode.FULL
+            and adaptive_verification_manager is None
+        )
+
+    def _stage_prefill_zos_step_metadata(
+        self,
+        idx_mapping_np: np.ndarray,
+        cu_num_logits_np: np.ndarray,
+        query_start_loc_np: np.ndarray,
+        *,
+        include_zero_local_pos: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """Coalesce step metadata into one aligned async H2D DMA on ``h2d_stream``."""
+        prefill_zos = self._prefill_zos
+        assert prefill_zos is not None
+        arrays: list[np.ndarray] = [idx_mapping_np, cu_num_logits_np, query_start_loc_np]
+        dtypes: list[torch.dtype] = [torch.int64, torch.int32, torch.int32]
+        if include_zero_local_pos:
+            arrays.append(np.zeros(idx_mapping_np.shape[0], dtype=np.int32))
+            dtypes.append(torch.int32)
+        staged = prefill_zos.stage_arrays(arrays, dtypes)
+        local_pos = staged[3] if include_zero_local_pos else None
+        return staged[0], staged[1], staged[2], local_pos
+
+    def _collect_step_draft_req_ids(self, state: ExecuteModelState) -> set[str]:
+        """Return request IDs that scheduled at least one draft token in this step."""
+        global_batch = getattr(self.pcp_manager, "global_batch", None) if self.pcp_manager is not None else None
+        batch = global_batch if global_batch is not None else state.input_batch
+        if batch.num_draft_tokens <= 0:
+            return set()
+        if batch.num_draft_tokens_per_req is None:
+            return set(batch.req_ids)
+        return {
+            req_id for req_id, num_drafts in zip(batch.req_ids, batch.num_draft_tokens_per_req) if int(num_drafts) > 0
+        }
+
+    def _record_pending_spec_cpu_sync(self, draft_req_ids: set[str]) -> None:
+        pending = getattr(self, "_pending_spec_cpu_sync_reqs", None)
+        if pending is not None:
+            pending.update(draft_req_ids)
+
+    def _can_elide_zero_draft_spec_cpu_sync(self) -> bool:
+        """Return True when opt-in Prefill ZOS may skip zero-draft spec CPU sync."""
+        return (
+            getattr(self, "_prefill_zos", None) is not None
+            and not self.use_pp
+            and not getattr(self, "sync_spec_pp_cpu_counts", False)
+            and not getattr(self, "_is_diffusion_gemma", False)
+            and getattr(self, "adaptive_verification", None) is None
+            and getattr(self.model_state, "num_new_sampled_tokens_per_step", 1) == 1
+        )
+
+    def _get_pending_spec_cpu_sync_reqs(self, cached_req_ids: Sequence[str]) -> list[str]:
+        """Return cached requests that still have pending draft rejections to sync."""
+        pending = getattr(self, "_pending_spec_cpu_sync_reqs", None)
+        if pending is None:
+            return list(cached_req_ids)
+        if not pending:
+            return []
+        return [req_id for req_id in cached_req_ids if req_id in pending]
+
     def _prepare_inputs_impl(
         self,
         scheduler_output: SchedulerOutput,
@@ -1036,7 +1175,8 @@ class NPUModelRunner(GPUModelRunner):
 
         num_scheduled_tokens_np = batch_req_state.num_scheduled_tokens
         idx_mapping_np = batch_req_state.idx_mapping_np
-        idx_mapping = async_copy_to_gpu(idx_mapping_np, device=self.device)
+        adaptive_verification_manager = self.adaptive_verification
+        use_prefill_zos_h2d = self._can_use_prefill_zos_h2d(batch_desc, adaptive_verification_manager)
         num_reqs = len(req_ids)
 
         num_valid_tokens = num_scheduled_tokens_np
@@ -1065,9 +1205,6 @@ class NPUModelRunner(GPUModelRunner):
             total_num_draft_tokens = 0
             total_num_logits = num_reqs
             cu_num_logits_np = np.arange(num_reqs + 1, dtype=np.int32)
-            cu_num_logits = torch.arange(num_reqs + 1, device=self.device, dtype=torch.int32)
-            expanded_idx_mapping = idx_mapping
-            expanded_local_pos = torch.zeros(num_reqs, dtype=torch.int32, device=self.device)
         else:
             num_draft_tokens_per_req = np.fromiter(
                 (len(draft_tokens.get(req_id, ())) for req_id in req_ids),
@@ -1081,9 +1218,7 @@ class NPUModelRunner(GPUModelRunner):
             cu_num_logits_np = np.empty(num_reqs + 1, dtype=np.int32)
             cu_num_logits_np[0] = 0
             np.cumsum(num_logits, out=cu_num_logits_np[1:])
-            cu_num_logits = async_copy_to_gpu(cu_num_logits_np, device=self.device)
 
-        adaptive_verification_manager = self.adaptive_verification
         adaptive_verification_active = (
             adaptive_verification_manager is not None and num_draft_tokens_per_req is not None
         )
@@ -1118,7 +1253,32 @@ class NPUModelRunner(GPUModelRunner):
             )
 
         query_start_loc = self.input_buffers.query_start_loc
-        async_copy_to_gpu(query_start_loc_np, out=query_start_loc)
+        if use_prefill_zos_h2d:
+            idx_mapping, cu_num_logits, staged_query_start_loc, staged_local_pos = (
+                self._stage_prefill_zos_step_metadata(
+                    idx_mapping_np,
+                    cu_num_logits_np,
+                    query_start_loc_np,
+                    include_zero_local_pos=not draft_tokens,
+                )
+            )
+            # Materialize into the persistent input buffer on compute_stream so
+            # downstream draft graphs and FA3 scheduler_buffers always see fresh
+            # values at the stable query_start_loc address without WAR races.
+            query_start_loc.copy_(staged_query_start_loc)
+            if not draft_tokens:
+                expanded_idx_mapping = idx_mapping
+                assert staged_local_pos is not None
+                expanded_local_pos = staged_local_pos
+        else:
+            idx_mapping = async_copy_to_gpu(idx_mapping_np, device=self.device)
+            if not draft_tokens:
+                cu_num_logits = torch.arange(num_reqs + 1, device=self.device, dtype=torch.int32)
+                expanded_idx_mapping = idx_mapping
+                expanded_local_pos = torch.zeros(num_reqs, dtype=torch.int32, device=self.device)
+            else:
+                cu_num_logits = async_copy_to_gpu(cu_num_logits_np, device=self.device)
+            async_copy_to_gpu(query_start_loc_np, out=query_start_loc)
 
         if adaptive_verification_active:
             num_scheduled_draft_tokens = total_num_draft_tokens
@@ -1641,11 +1801,23 @@ class NPUModelRunner(GPUModelRunner):
         # Wait for and consume the snapshot only when its producer runs.
         # req_states.num_computed_tokens_cpu also backs the NumPy view used by PCP.
         if (self.speculator is not None or self.sync_spec_pp_cpu_counts) and not self._can_skip_spec_cpu_length_sync():
-            # Blocks CPU submission until D2H completes; may stall the async pipeline.
-            self.num_computed_tokens_event.synchronize()
-            for req_id in scheduler_output.scheduled_cached_reqs.req_ids:
-                req_index = self.req_states.req_id_to_index[req_id]
-                self.req_states.num_computed_tokens_cpu[req_index] = self.num_computed_tokens_cpu[req_index]
+            cached_req_ids = scheduler_output.scheduled_cached_reqs.req_ids
+            can_elide = getattr(self, "_can_elide_zero_draft_spec_cpu_sync", None)
+            if can_elide is not None and can_elide():
+                sync_req_ids: Sequence[str] = self._get_pending_spec_cpu_sync_reqs(cached_req_ids)
+                should_sync = bool(sync_req_ids)
+            else:
+                sync_req_ids = cached_req_ids
+                should_sync = True
+            if should_sync:
+                # Blocks CPU submission until D2H completes; may stall the async pipeline.
+                self.num_computed_tokens_event.synchronize()
+                for req_id in sync_req_ids:
+                    req_index = self.req_states.req_id_to_index[req_id]
+                    self.req_states.num_computed_tokens_cpu[req_index] = self.num_computed_tokens_cpu[req_index]
+                pending = getattr(self, "_pending_spec_cpu_sync_reqs", None)
+                if pending:
+                    pending.difference_update(sync_req_ids)
 
         # Without a CPU consumer, retain the upstream optimistic upper bound.
         # prepare_pos_seq_lens still reads exact rejection-corrected NPU state.
@@ -1832,14 +2004,26 @@ def early_num_computed_tokens_copy(model_runner):
     # TODO: delete this context manager and its call site once device-side
     # tiling is integrated and all affected target/draft consumers can use
     # device-resident sequence lengths; the CPU snapshot is then unneeded.
-    issue_copy = model_runner.speculator is not None or model_runner.sync_spec_pp_cpu_counts
+    draft_req_ids = getattr(model_runner, "_current_step_draft_req_ids", None)
+    can_elide = getattr(model_runner, "_can_elide_zero_draft_spec_cpu_sync", None)
+    skip_zero_draft_copy = (
+        can_elide is not None and can_elide() and draft_req_ids is not None and len(draft_req_ids) == 0
+    )
+    issue_copy = (
+        model_runner.speculator is not None or model_runner.sync_spec_pp_cpu_counts
+    ) and not skip_zero_draft_copy
     model_state = model_runner.model_state
     orig_postprocess_state = model_state.postprocess_state
+
+    def _run_copy_and_record() -> None:
+        model_runner._copy_num_computed_tokens_to_cpu()
+        if draft_req_ids and not model_runner._can_skip_spec_cpu_length_sync():
+            model_runner._record_pending_spec_cpu_sync(draft_req_ids)
 
     def _postprocess_state_after_early_copy(*args, **kwargs):
         nonlocal issue_copy
         if issue_copy:
-            model_runner._copy_num_computed_tokens_to_cpu()
+            _run_copy_and_record()
             issue_copy = False
         return orig_postprocess_state(*args, **kwargs)
 
@@ -1851,4 +2035,4 @@ def early_num_computed_tokens_copy(model_runner):
 
     # Non-last PP stages receive rejections without owning a speculator.
     if issue_copy:
-        model_runner._copy_num_computed_tokens_to_cpu()
+        _run_copy_and_record()

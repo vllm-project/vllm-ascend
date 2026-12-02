@@ -674,6 +674,11 @@ class AscendConfig:
         )
     )
     enable_prefill_mc2: bool = False
+    # Opt-in MRV2 prefill zero-overhead scheduling overlap (PP=1 only): packs
+    # eager/piecewise step H2D metadata onto a dedicated multi-buffered copy
+    # stream, offloads non-UVA staged-write H2D copies onto that copy stream,
+    # and skips spec-decode host length sync on zero-draft prefill steps.
+    enable_prefill_zos: bool = False
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False
     kv_pool_range_debug: bool = False

@@ -18,13 +18,31 @@
 #
 import os
 from collections.abc import Callable, Sequence
+from contextvars import ContextVar, Token
 from importlib.metadata import version
-from typing import cast
+from typing import Any, cast
 
 import numpy as np
 import torch
 import vllm.v1.worker.gpu.buffer_utils
 from vllm.logger import logger
+
+_ACTIVE_H2D_STAGER: ContextVar[Any | None] = ContextVar("ascend_active_h2d_stager", default=None)
+
+
+def get_active_h2d_stager() -> Any | None:
+    """Return the active opt-in MRV2 async H2D stager for the current step, if any."""
+    return _ACTIVE_H2D_STAGER.get()
+
+
+def set_active_h2d_stager(stager: Any | None) -> Token[Any | None]:
+    """Bind an async H2D stager for the current step execution context."""
+    return _ACTIVE_H2D_STAGER.set(stager)
+
+
+def reset_active_h2d_stager(token: Token[Any | None]) -> None:
+    """Restore the previous async H2D stager binding."""
+    _ACTIVE_H2D_STAGER.reset(token)
 
 
 def check_triton_ascend_version_valid() -> bool:
@@ -82,12 +100,21 @@ def get_row_indices_from_key(key: int | slice | tuple, dim_size: int) -> set[int
 class MonitoredNumPyArray:
     """A wrapper around a NumPy array that monitors modifications."""
 
-    def __init__(self, array: np.ndarray, callback: Callable, prefix_callback: Callable | None = None):
+    def __init__(
+        self,
+        array: np.ndarray,
+        callback: Callable,
+        prefix_callback: Callable | None = None,
+        before_write: Callable[[], None] | None = None,
+    ):
         self._array = array
         self._callback = callback
         self._prefix_callback = prefix_callback
+        self._before_write = before_write
 
     def __setitem__(self, key, value):
+        if self._before_write is not None:
+            self._before_write()
         self._array[key] = value
         dim_size = self._array.shape[0]
         slice_key = key[0] if isinstance(key, tuple) and key else key
@@ -110,12 +137,21 @@ class MonitoredNumPyArray:
 class MonitoredTorchTensor:
     """A wrapper around a torch tensor that monitors modifications."""
 
-    def __init__(self, tensor: torch.Tensor, callback: Callable, prefix_callback: Callable | None = None):
+    def __init__(
+        self,
+        tensor: torch.Tensor,
+        callback: Callable,
+        prefix_callback: Callable | None = None,
+        before_write: Callable[[], None] | None = None,
+    ):
         self._tensor = tensor
         self._callback = callback
         self._prefix_callback = prefix_callback
+        self._before_write = before_write
 
     def __setitem__(self, key, value):
+        if self._before_write is not None:
+            self._before_write()
         self._tensor[key] = value
         dim_size = self._tensor.size(0)
         slice_key = key[0] if isinstance(key, tuple) and key else key
@@ -167,15 +203,33 @@ class UvaBufferWrapper:
         self._np: np.ndarray = self._cpu.numpy()
         self._modified_indices: set[int] = set()
         self._dirty_prefix_end = 0
+        self._dma_done_event: Any | None = None
+        self._dma_done_pending = False
+        self._consumer_done_event: Any | None = None
+        self._pending_dma_src: torch.Tensor | None = None
+        self._in_pool = False
+        self._last_external_epoch = 0
         requested_real_uva = is_uva_available()
         if requested_real_uva:
             import vllm_ascend.vllm_ascend_C  # type: ignore[import-untyped]  # noqa: F401
 
         view = torch.ops._C_ascend.get_npu_view_from_cpu_tensor(self._cpu) if requested_real_uva else None
         self._use_real_uva = view is not None
+        # Newly allocated/grown non-UVA NPU buffers are zeroed on compute_stream;
+        # fence the first h2d_stream write against compute_stream before reuse.
+        self._needs_compute_stream_wait = not self._use_real_uva
         if requested_real_uva and not self._use_real_uva:
             logger.warning_once("Pinned CPU memory is not mapped for NPU UVA; using the async H2D fallback")
         self._uva: torch.Tensor = view if view is not None else _zeros_on_npu(self._cpu)
+
+    def _wait_for_pending_dma(self) -> None:
+        """Retire any in-flight async H2D copy reading the host mirror before CPU overwrite."""
+        if getattr(self, "_dma_done_pending", False):
+            dma_event = getattr(self, "_dma_done_event", None)
+            if dma_event is not None:
+                dma_event.synchronize()
+            self._dma_done_pending = False
+            self._pending_dma_src = None
 
     def _mark_cpu_modified(self, key: int):
         self._modified_indices.add(key)
@@ -189,7 +243,12 @@ class UvaBufferWrapper:
         return (
             self._cpu
             if self._use_real_uva
-            else MonitoredTorchTensor(self._cpu, self._mark_cpu_modified, self._mark_prefix_modified)
+            else MonitoredTorchTensor(
+                self._cpu,
+                self._mark_cpu_modified,
+                self._mark_prefix_modified,
+                self._wait_for_pending_dma,
+            )
         )
 
     @property
@@ -197,18 +256,36 @@ class UvaBufferWrapper:
         return (
             self._np
             if self._use_real_uva
-            else MonitoredNumPyArray(self._np, self._mark_cpu_modified, self._mark_prefix_modified)
+            else MonitoredNumPyArray(
+                self._np,
+                self._mark_cpu_modified,
+                self._mark_prefix_modified,
+                self._wait_for_pending_dma,
+            )
         )
 
     def _sync_dirty_rows(self) -> None:
         if self._use_real_uva:
             return
         prefix_end = self._dirty_prefix_end
-        if prefix_end:
-            _int64_storage(self._uva[:prefix_end]).copy_(_int64_storage(self._cpu[:prefix_end]), non_blocking=True)
         # Sparse writes can precede or follow a prefix write. Only copy rows
         # outside the prefix, and retire both markers after successful enqueue.
         dirty_rows = sorted(row for row in self._modified_indices if row >= prefix_end)
+        stager = get_active_h2d_stager()
+        if not prefix_end and not dirty_rows:
+            self._modified_indices.clear()
+            self._dirty_prefix_end = 0
+            if stager is None and getattr(self, "_dma_done_event", None) is not None:
+                self._needs_compute_stream_wait = True
+                self._consumer_done_event = None
+            return
+        if stager is not None:
+            stager.sync_uva_buffer(self, prefix_end, dirty_rows)
+            self._modified_indices.clear()
+            self._dirty_prefix_end = 0
+            return
+        if prefix_end:
+            _int64_storage(self._uva[:prefix_end]).copy_(_int64_storage(self._cpu[:prefix_end]), non_blocking=True)
         if dirty_rows:
             n_dirty = len(dirty_rows)
             start_row = dirty_rows[0]
@@ -231,6 +308,9 @@ class UvaBufferWrapper:
                     self._uva[dirty_rows] = src.to(device="npu", non_blocking=True)
         self._modified_indices.clear()
         self._dirty_prefix_end = 0
+        # Non-ZOS flush ran on compute_stream; fence any later h2d_stream write.
+        self._needs_compute_stream_wait = True
+        self._consumer_done_event = None
 
     def uva(self, n: int | None = None) -> torch.Tensor:
         """Get the device data of the buffer.
@@ -248,12 +328,46 @@ class UvaBufferWrapper:
         ``np.concatenate(out=...)``, which bypasses ``MonitoredNumPyArray``'s
         ``__setitem__``, so mark the written rows explicitly.
         """
+        self._wait_for_pending_dma()
         np.concatenate(chunks, out=self._np[:n], casting="unsafe")
         self._mark_prefix_modified(n)
         return self.uva(n)
 
 
 vllm.v1.worker.gpu.buffer_utils.UvaBuffer = UvaBufferWrapper
+
+_ORIG_UVA_POOL_NEXT_BUF = vllm.v1.worker.gpu.buffer_utils.UvaBufferPool._next_buf
+
+
+def _next_buf_with_h2d_fences(self, n: int):
+    prev_buf = self._uva_bufs[self._curr]
+    stager = get_active_h2d_stager()
+    if isinstance(prev_buf, UvaBufferWrapper):
+        prev_buf._in_pool = True
+        if stager is not None:
+            stager.on_pool_slot_rotate_away(prev_buf)
+        elif getattr(prev_buf, "_dma_done_event", None) is not None:
+            prev_buf._needs_compute_stream_wait = True
+            prev_buf._consumer_done_event = None
+
+    next_idx = (self._curr + 1) % self.max_concurrency
+    next_buf = self._uva_bufs[next_idx]
+    if isinstance(next_buf, UvaBufferWrapper):
+        next_buf._in_pool = True
+        if n > next_buf._cpu.shape[0]:
+            # Retire any in-flight async H2D DMA reading next_buf's pinned host
+            # memory before growth drops the old UvaBufferWrapper reference.
+            next_buf._wait_for_pending_dma()
+            if getattr(next_buf, "_dma_done_event", None) is not None and not next_buf._use_real_uva:
+                next_buf._uva.record_stream(torch.npu.current_stream())
+
+    buf = _ORIG_UVA_POOL_NEXT_BUF(self, n)
+    if isinstance(buf, UvaBufferWrapper):
+        buf._in_pool = True
+    return buf
+
+
+vllm.v1.worker.gpu.buffer_utils.UvaBufferPool._next_buf = _next_buf_with_h2d_fences  # type: ignore
 
 
 def _copy_chunks_to_uva(self, chunks: Sequence, n: int) -> torch.Tensor:
