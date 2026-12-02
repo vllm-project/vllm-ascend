@@ -147,6 +147,15 @@ runner_mapping:
     default: a5-4
   tests/e2e/pull_request/four_card/test_glm5_3_flash_hif8\.py$:
     default: a5-4
+  # TEMPORARY (fork-only validation, do not merge): Nightly-A3 single-node
+  # subset routed to the offline karc a3-800i federated scale sets so we can
+  # verify the nightly suite reaches the karc members.
+  tests/e2e/nightly/single_node/ops/singlecard_ops:
+    default: a3-2
+  tests/e2e/nightly/single_node/ops/multicard_ops_a3:
+    default: a3-4
+  tests/e2e/nightly/single_node/model_runner_v2:
+    default: a3-2
   tests/e2e/pull_request/one_card:
     default: a2-1
     310p: 310p-1
@@ -179,10 +188,12 @@ partition:
     runner_label: linux-aarch64-a2b1b3-1-hk-001
     count: 7
   a3-2:
-    runner_label: linux-aarch64-a3-800i-2
+    # TEMPORARY (fork-only validation, do not merge): offline karc a3-800i fed.
+    runner_label: linux-aarch64-a3-800i-karc-fed-2
     count: 5
   a3-4:
-    runner_label: linux-aarch64-a3-800i-4
+    # TEMPORARY (fork-only validation, do not merge): offline karc a3-800i fed.
+    runner_label: linux-aarch64-a3-800i-karc-fed-4
     count: 5
   cpu-0:
     runner_label: linux-amd64-cpu-8-hk
