@@ -140,7 +140,12 @@ from vllm_ascend.worker.v2.attn_utils import (
 )
 from vllm_ascend.worker.v2.eplb import AscendEPLBController
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
-from vllm_ascend.worker.v2.kv_connector import MambaCopyKVConnector, needs_mamba_state_copy_after_load
+from vllm_ascend.worker.v2.kv_connector import (
+    MambaCopyKVConnector,
+    cancel_layerwise_gva_preparation,
+    needs_mamba_state_copy_after_load,
+    prepare_layerwise_gva,
+)
 from vllm_ascend.worker.v2.kvpp import KVPPRuntime
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.pp_transport import resolve_spec_pp_support
@@ -834,6 +839,8 @@ class NPUModelRunner(GPUModelRunner):
                 )
                 forward_failed = False
             finally:
+                if forward_failed and has_kv_transfer_group():
+                    cancel_layerwise_gva_preparation(get_kv_transfer_group())
                 finish_execution = getattr(self.model_state, "finish_execution", None)
                 if finish_execution is not None:
                     finish_execution(failed=forward_failed)
@@ -1259,8 +1266,16 @@ class NPUModelRunner(GPUModelRunner):
         # only feeds FastPrefillHelper, which this Ascend path does not use.
         if self._is_diffusion_gemma:
             # Preserve upstream canvas allocation and its zero bonus tokens.
-            return super().prepare_inputs(scheduler_output, batch_req_state, batch_desc, num_active_loras)
-        return self._prepare_inputs_impl(scheduler_output, batch_req_state, batch_desc)
+            input_batch = super().prepare_inputs(scheduler_output, batch_req_state, batch_desc, num_active_loras)
+        else:
+            input_batch = self._prepare_inputs_impl(scheduler_output, batch_req_state, batch_desc)
+        # Upstream only calls prepare_inputs for real forwards, after batch dispatch.
+        # Resolve GVA before building attention metadata, which can wait for device work.
+        if has_kv_transfer_group():
+            metadata = scheduler_output.kv_connector_metadata
+            assert metadata is not None
+            prepare_layerwise_gva(get_kv_transfer_group(), metadata)
+        return input_batch
 
     def prepare_dummy_attn(
         self, input_batch: AscendInputBatch, valid_state_slots: bool = False

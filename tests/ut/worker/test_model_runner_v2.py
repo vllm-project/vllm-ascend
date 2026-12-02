@@ -13,6 +13,7 @@ from vllm import envs
 from vllm.config import CompilationMode, CUDAGraphMode, ParallelConfig
 from vllm.config.attention import AttentionConfig
 from vllm.config.offload import OffloadConfig, PrefetchOffloadConfig
+from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector, MultiKVConnectorMetadata
 from vllm.model_executor.layers.attention import MLAAttention
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.offloader.base import NoopOffloader, get_offloader, set_offloader
@@ -2013,6 +2014,48 @@ def test_prepare_inputs_common_path():
     assert out is partitioned
     runner.eplb.set_batch_phase.assert_called_once_with(True)
     np.testing.assert_array_equal(runner.input_buffers.seq_lens_cpu[:2], np.array([3, 4], dtype=np.int32))
+
+
+def test_mrv2_prepares_gva_before_metadata_and_discards_it_on_failure(monkeypatch, stub_dp_skip_gate):
+    calls = []
+
+    class GvaConnector:
+        def prepare_layerwise_gva(self, metadata):
+            calls.append(("gva", metadata))
+
+        def cancel_layerwise_gva_preparation(self):
+            calls.append(("cancel", None))
+
+    connector = MultiConnector.__new__(MultiConnector)
+    connector._connectors = [object(), GvaConnector()]
+    connector.handle_preemptions = Mock()
+    gva_metadata = object()
+    scheduler_output = SimpleNamespace(
+        kv_connector_metadata=MultiKVConnectorMetadata((object(), gva_metadata)),
+        total_num_scheduled_tokens=4,
+        num_scheduled_tokens={0: 4},
+    )
+    runner = _make_runner()
+    input_batch = object()
+
+    def prepare_inputs(*_args):
+        calls.append(("inputs", None))
+        return input_batch
+
+    def build_batch(self, scheduler_output, **_kwargs):
+        assert self.prepare_inputs(scheduler_output, object(), object(), 0) is input_batch
+        calls.append(("metadata", None))
+        raise RuntimeError("attention metadata failed")
+
+    monkeypatch.setattr(runner, "_prepare_inputs_impl", prepare_inputs)
+    monkeypatch.setattr(GPUModelRunner, "execute_model", build_batch)
+    monkeypatch.setattr("vllm_ascend.worker.v2.model_runner.has_kv_transfer_group", lambda: True)
+    monkeypatch.setattr("vllm_ascend.worker.v2.model_runner.get_kv_transfer_group", lambda: connector)
+
+    with pytest.raises(RuntimeError, match="attention metadata failed"):
+        runner.execute_model(scheduler_output)
+    connector.handle_preemptions.assert_called_once_with(scheduler_output.kv_connector_metadata)
+    assert calls == [("inputs", None), ("gva", gva_metadata), ("metadata", None), ("cancel", None)]
 
 
 @pytest.mark.parametrize("enabled", [True, False])

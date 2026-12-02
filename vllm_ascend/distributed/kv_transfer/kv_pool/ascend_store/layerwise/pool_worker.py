@@ -630,13 +630,24 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         if self._step_load_keys:
             if self.kv_recv_thread is not None:
                 self._drain_attention_transfers(full=True)
+            self._release_step_load_leases()
+        if self.use_block_key_layerwise:
+            self._release_layerwise_requests_terminal(finished_req_ids | meta.preempted_req_ids)
+        return super().get_finished(finished_req_ids, meta)
+
+    def _release_step_load_leases(self) -> None:
+        if self._step_load_keys:
             keys, self._step_load_keys = list(self._step_load_keys), set()
             result = self.m_store.batch_remove_lease(keys)
             if result != 0:
                 logger.error("AscendStore lease cleanup returned %s; backend TTL will reclaim leases", result)
-        if self.use_block_key_layerwise:
-            self._release_layerwise_requests_terminal(finished_req_ids | meta.preempted_req_ids)
-        return super().get_finished(finished_req_ids, meta)
+
+    def discard_prepared_gva(self, metadata: AscendConnectorMetadata) -> None:
+        """Release the leases of a prepared step that never submitted layer transfers."""
+        for request in metadata.requests:
+            if request.can_save:
+                self._snapshot_keys.pop(request.req_id, None)
+        self._release_step_load_leases()
 
     def _build_lookup_keys(
         self,
@@ -687,7 +698,13 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         if self.kv_recv_thread is not None:
             self.kv_recv_thread.load_disabled.clear()
         self._snapshot_batch_id = metadata.snapshot_batch_id
-        self.process_layer_data(metadata.requests)
+        try:
+            self.process_layer_data(metadata.requests)
+        except Exception:
+            if self.use_layerwise_transfer:
+                with suppress(Exception):
+                    self.discard_prepared_gva(metadata)
+            raise
 
     def _is_layerwise_save_leader(self) -> bool:
         """Exactly one rank per (pcp, dcp, head_or_tp) group saves/allocates.

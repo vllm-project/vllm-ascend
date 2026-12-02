@@ -228,6 +228,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         # align pre-copy is deferred behind this connector's layerwise loads.
         self._mamba_state: Any = None
         self._loaded_layer: int | None = None
+        self._prepared_gva_metadata: KVConnectorMetadata | None = None
         self.requires_mamba_state_copy_after_layer_load = self.use_layerwise
         # Opt in only for synchronous bulk loads, not background retrieval.
         self.requires_mamba_state_copy_after_load = not self.use_layerwise and not extra_config.get("load_async", False)
@@ -415,6 +416,25 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_worker is not None
         self.connector_worker.wait_for_previous_save()
 
+    def prepare_layerwise_gva(self, connector_metadata: KVConnectorMetadata) -> None:
+        """Prepare GVA and per-layer tasks before the runner builds attention metadata."""
+        if self.layerwise_data_plane != "gva" or self._prepared_gva_metadata is connector_metadata:
+            return
+        self.cancel_layerwise_gva_preparation()
+        assert self.connector_worker is not None
+        worker = cast(LayerwiseKVPoolWorker, self.connector_worker)
+        worker.prepare_layerwise_step(connector_metadata)
+        self._prepared_gva_metadata = connector_metadata
+
+    def cancel_layerwise_gva_preparation(self) -> None:
+        """Discard a prepared step if the runner fails before binding its metadata."""
+        metadata = getattr(self, "_prepared_gva_metadata", None)
+        if metadata is None:
+            return
+        self._prepared_gva_metadata = None
+        assert self.connector_worker is not None
+        cast(LayerwiseKVPoolWorker, self.connector_worker).discard_prepared_gva(metadata)
+
     def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
         super().bind_connector_metadata(connector_metadata)
         if self.use_layerwise:
@@ -425,7 +445,11 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             # Target hooks have advanced current_layer by then, so preparing
             # the step there would reset the current layer before MTP.
             self._loaded_layer = None
-            cast(LayerwiseKVPoolWorker, self.connector_worker).prepare_layerwise_step(connector_metadata)
+            if getattr(self, "_prepared_gva_metadata", None) is connector_metadata:
+                self._prepared_gva_metadata = None
+            else:
+                self.cancel_layerwise_gva_preparation()
+                cast(LayerwiseKVPoolWorker, self.connector_worker).prepare_layerwise_step(connector_metadata)
 
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         assert self.connector_worker is not None

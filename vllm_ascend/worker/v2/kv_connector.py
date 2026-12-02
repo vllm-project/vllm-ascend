@@ -5,11 +5,14 @@ from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Any
 
 import torch
+from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector, MultiKVConnectorMetadata
+from vllm.logger import logger
 from vllm.v1.worker.gpu.kv_connector import KVConnector
 
 from vllm_ascend.attention.attention_c8_mxfp import AscendC8MXFPAttentionBackendImpl
 
 if TYPE_CHECKING:
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1, KVConnectorMetadata
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
@@ -20,6 +23,25 @@ def kv_connector_tree(connector: Any) -> Iterator[Any]:
     yield connector
     for child in getattr(connector, "sub_connectors", ()):
         yield from kv_connector_tree(child)
+
+
+def prepare_layerwise_gva(connector: "KVConnectorBase_V1", metadata: "KVConnectorMetadata") -> None:
+    """Call the preparation hook with the same per-child metadata as bind."""
+    if isinstance(connector, MultiConnector):
+        assert isinstance(metadata, MultiKVConnectorMetadata)
+        for child, child_metadata in zip(connector.sub_connectors, metadata.metadata, strict=False):
+            prepare_layerwise_gva(child, child_metadata)
+    elif (prepare := getattr(type(connector), "prepare_layerwise_gva", None)) is not None:
+        prepare(connector, metadata)
+
+
+def cancel_layerwise_gva_preparation(connector: "KVConnectorBase_V1") -> None:
+    for child in kv_connector_tree(connector):
+        if (cancel := getattr(type(child), "cancel_layerwise_gva_preparation", None)) is not None:
+            try:
+                cancel(child)
+            except Exception:
+                logger.exception("Failed to discard early layerwise GVA preparation")
 
 
 def needs_mamba_state_copy_after_load(connector: Any) -> bool:

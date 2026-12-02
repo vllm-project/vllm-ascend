@@ -3107,13 +3107,14 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
     def test_bound_layerwise_state_survives_deferred_start_and_mtp(self):
         for deferred in (False, True):
             for has_load in (False, True):
-                with self.subTest(deferred=deferred, has_load=has_load):
-                    self._check_bound_layerwise_step(deferred, has_load)
+                for early_gva in (False, True):
+                    with self.subTest(deferred=deferred, has_load=has_load, early_gva=early_gva):
+                        self._check_bound_layerwise_step(deferred, has_load, early_gva)
 
-    def _check_bound_layerwise_step(self, deferred, has_load):
+    def _check_bound_layerwise_step(self, deferred, has_load, early_gva):
         # Two main-model layers plus one physical MTP layer. Later draft
         # forwards must not submit the same physical layer again.
-        worker = make_worker(self, use_layerwise=True, num_layers=3)
+        worker = make_worker(self, use_layerwise=True, num_layers=3, extra_config={"backend": "memcache"})
         worker.layer_save_finished_events = [threading.Event() for _ in range(worker.num_layers)]
         worker.layer_load_finished_events = [threading.Event() for _ in range(worker.num_layers)]
         worker.sync_save_events = [MagicMock() for _ in range(worker.num_layers)]
@@ -3147,15 +3148,25 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         connector.can_put = True
         connector.connector_worker = worker
         connector._mamba_state = None
+        connector.layerwise_data_plane = worker.layerwise_data_plane
+        connector._prepared_gva_metadata = None
 
         for step in range(2):
             metadata = AscendConnectorMetadata(set())
             metadata.add_request(ReqMeta("request", token_len_chunk=16, block_ids=[1], block_hashes=[b"h0"]))
+            if early_gva:
+                connector.prepare_layerwise_gva(metadata)
+                self.assertEqual(worker.process_layer_data.call_count, step + 1)
+                connector.prepare_layerwise_gva(metadata)
+                self.assertEqual(worker.process_layer_data.call_count, step + 1)
+            prebuilt_tasks = worker.layer_save_tasks
             connector.bind_connector_metadata(metadata)
             self.assertEqual(worker.current_layer, 0)
             self.assertEqual(worker.next_layer_to_submit, 0)
             self.assertEqual(worker._attention_saved_layers, set())
             self.assertEqual(worker.process_layer_data.call_count, step + 1)
+            if early_gva:
+                self.assertIs(worker.layer_save_tasks, prebuilt_tasks)
             current_tasks = worker.layer_save_tasks
             if not deferred:
                 connector.start_load_kv(SimpleNamespace())
@@ -3178,6 +3189,31 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
             )
             self.assertTrue(all(not event.is_set() for event in worker.layer_save_finished_events))
             worker._attention_saved_layers.add(0)
+
+    def test_cancel_early_gva_releases_leases_and_reprepares_on_bind(self):
+        worker = self._make_worker()
+        connector = AscendStoreConnector.__new__(AscendStoreConnector)
+        connector.connector_worker = worker
+        connector.use_layerwise = True
+        connector.layerwise_data_plane = "gva"
+        connector._prepared_gva_metadata = None
+        metadata = AscendConnectorMetadata(set())
+        metadata.add_request(ReqMeta("request", token_len_chunk=16, block_ids=[1], block_hashes=[b"h0"], can_save=True))
+        metadata.add_request(ReqMeta("read_only", token_len_chunk=16, block_ids=[2], block_hashes=[b"h1"]))
+        worker.process_layer_data = MagicMock()
+
+        connector.prepare_layerwise_gva(metadata)
+        worker._step_load_keys = {"load_key"}
+        worker._snapshot_keys = {"request": {0: {1: "unwritten"}}, "read_only": {0: {1: "previous"}}}
+        connector.cancel_layerwise_gva_preparation()
+        worker.m_store.batch_remove_lease.assert_called_once_with(["load_key"])
+        self.assertFalse(worker._step_load_keys)
+        self.assertNotIn("request", worker._snapshot_keys)
+        self.assertIn("read_only", worker._snapshot_keys)
+
+        connector.bind_connector_metadata(metadata)
+        self.assertEqual(worker.process_layer_data.call_count, 2)
+        self.assertIs(connector._get_connector_metadata(), metadata)
 
     def test_layerwise_load_is_prepared_before_next_save_allocation(self):
         worker = self._make_worker()
