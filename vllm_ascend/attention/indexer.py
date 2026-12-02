@@ -1200,7 +1200,9 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 visible_lengths=pack_visible_lengths,
             )
         if getattr(self, "enable_catlass_qli", False):
-            indices = try_catlass_qli(q_li, q_li_scale, q_li_shape_ori, weights, kv_cache, indexer_metadata)
+            indices = try_catlass_qli(
+                q_li, q_li_scale, q_li_shape_ori, weights, kv_cache, indexer_metadata, layer_name=self.k_cache.prefix
+            )
             if indices is not None:
                 return indices
         return DeviceOperator.indexer_select_post_process(

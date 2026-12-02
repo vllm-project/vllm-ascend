@@ -7,6 +7,7 @@ from vllm_ascend.ops.catlass.qli.compile import compile_kernel
 from vllm_ascend.ops.catlass.qli.quant_lightning_indexer_v2_ld_merge_slots import choose_parts_per_round
 from vllm_ascend.ops.catlass.qli.quant_lightning_indexer_v2_local_topk import choose_local_trunk
 from vllm_ascend.ops.catlass.qli.quant_lightning_indexer_v2_single_plan import (
+    QliV2MetadataPlan,
     alloc_qli_v2_metadata_plan,
     run_qli_v2_metadata_plan,
 )
@@ -431,11 +432,13 @@ def quant_lightning_indexer_v2_single(
     return_value: bool = False,
     workers: int = 32,
     stream=None,
+    metadata_plan: QliV2MetadataPlan | None = None,
 ):
     """Run the whole main operator in one kernel launch.
 
-    The LI/LD metadata + plan is produced by the separate metadata operator
-    (one launch), matching cannBot's AICPU metadata split.
+    Without metadata_plan, enqueue a separate LI/LD planner first. A supplied
+    plan is read-only and must have been refreshed for these live sequence
+    lengths on this stream (or with an explicit producer dependency).
     """
     quant_mode = int(quant_mode)
     if (
@@ -496,30 +499,34 @@ def quant_lightning_indexer_v2_single(
         offsets = torch.empty((total_q,), dtype=torch.int32, device=q.device)
         has_offset = False
 
-    # Invocation-local state is essential for simultaneous streams and graph
-    # capture. Only compiled programs, never plans or tensor views, are cached.
-    meta_plan = alloc_qli_v2_metadata_plan(
-        batch,
-        total_q,
-        capacity,
-        num_heads=32,
-        workers=int(workers),
-        topk=int(topk),
-        device=q.device,
-    )
-    run_qli_v2_metadata_plan(
-        meta_plan,
-        cu_seqlens_q=cu_seqlens_q,
-        cu_seqlens_k=cu_seqlens_k,
-        seqused_q=seqused_q,
-        seqused_k=seqused_k,
-        cmp_residual_k=cmp_residual_k,
-        mask_mode=mask_mode,
-        cmp_ratio=cmp_ratio,
-        layout_k=layout_k,
-        total_k=int(k.shape[0]) if layout_k == "TND" else None,
-        stream=stream,
-    )
+    meta_plan = metadata_plan
+    if meta_plan is None:
+        meta_plan = alloc_qli_v2_metadata_plan(
+            batch, total_q, capacity, num_heads=32, workers=int(workers), topk=int(topk), device=q.device
+        )
+        run_qli_v2_metadata_plan(
+            meta_plan,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_k,
+            seqused_q=seqused_q,
+            seqused_k=seqused_k,
+            cmp_residual_k=cmp_residual_k,
+            mask_mode=mask_mode,
+            cmp_ratio=cmp_ratio,
+            layout_k=layout_k,
+            total_k=int(k.shape[0]) if layout_k == "TND" else None,
+            stream=stream,
+        )
+    elif not isinstance(meta_plan, QliV2MetadataPlan) or (
+        meta_plan.batch_size,
+        meta_plan.total_q,
+        meta_plan.capacity,
+        meta_plan.num_heads,
+        meta_plan.workers,
+        meta_plan.topk,
+        meta_plan.device,
+    ) != (batch, total_q, capacity, 32, int(workers), int(topk), q.device):
+        raise ValueError("metadata_plan geometry does not match the QLI invocation")
 
     max_k = max(256, _align256(capacity))
     out_stride = row_stride(int(topk))

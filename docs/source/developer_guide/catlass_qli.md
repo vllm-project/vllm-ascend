@@ -44,12 +44,21 @@ pages; the integration does not copy the whole KV pool.
 ## Runtime and verification
 
 Each node logs `Executing CATLASS MXFP8 lightning indexer.` after its first
-successful call (vLLM logs this on the local leader). Device traces contain `qli_v2_metadata_plan` followed by
-`qli_v2_single_main`. Configuration alone is not execution evidence.
+successful call (vLLM logs this on the local leader). Device traces contain
+`qli_v2_metadata_plan` and `qli_v2_single_main`. Configuration alone is not
+execution evidence.
 
-The metadata planner reads live device sequence lengths on every invocation,
-including graph replay. Metadata, outputs and workspaces are invocation-local;
-compiled artifacts alone are cached (at most 128 variants in each cache).
+Eligible layers sharing the same metadata object, geometry and stream reuse
+one read-only plan within a model forward. The first consuming layer refreshes
+the plan on every visit, including repeated warmup and FULL graph capture under
+the same context. A captured planner reads live lengths on every replay.
+Different metadata groups, streams, capacities and physical query/batch buckets
+remain separate. Standalone calls and piecewise captures generate their own
+plans. This avoids sharing a producer across independently replayable graphs.
+
+Layer outputs and writable workspaces remain invocation-local. Plan results
+are never cached across forward contexts or inferred from tensor addresses
+alone. Compiled artifacts are cached separately (at most 128 variants per cache).
 Cold compilation is serialized across processes sharing the compiler cache.
 Actual device cube-core counts determine the grid, avoiding a global barrier
 that waits for unavailable cores.
@@ -69,3 +78,15 @@ pytest -q tests/e2e/pull_request/one_card/test_catlass_qli.py
 The kernel port and original-source hashes are under
 `vllm_ascend/ops/catlass/qli/`. See its README for the source revision and port
 changes.
+
+## PCP query compilation buckets
+
+PCP prefill rounds the physical query extent up to a power of two, with a minimum of 64 rows. Query and MXFP8 scale bytes are preserved; padded rows and weights are zero-filled. Live device query boundaries and key lengths remain unchanged, so padding adds no valid queries. The returned indices retain the original physical query extent. Decode and non-PCP dispatch keep their existing shapes.
+
+The buckets bound query-extent specializations across changing chunk tails; batch and KV-layout variants still need compilation on first use. Padding increases scratch capacity to the bucket size, and this cost must be included in end-to-end measurements. It does not enable prefix/KV reuse.
+
+### Stable PCP batch layouts
+
+PCP also rounds the physical sequence count up to a power of two, with a minimum of eight. Additional sequences have repeated final device query boundaries, zero key lengths and zero block-table rows. No valid queries or keys are added. The batch extent and derived planner workspaces are therefore stable within a bucket. The original KV pool and its page strides are retained. Non-PCP dispatch is unchanged.
+
+Cache reuse requires a complete signature, including query/batch buckets and KV geometry. A new bucket or different KV layout still needs its first compilation. Serving warmup must cover its supported shape domain on every worker before declaring a compilation-free measurement interval. Compiler API miss logs distinguish in-process reuse from a possible disk cache load; artifact timestamps alone are insufficient.

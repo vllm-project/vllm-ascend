@@ -7,6 +7,8 @@ entries:
       ascend_fusion_config.fusion_ops_catlass_qli with FP8 indexer configuration;
       restart all participating workers with matching settings because this
       changes the indexer quantization and scale-cache format.
+      Compatible layers share indexer scheduling work within each forward;
+      PCP query and batch buckets also reduce recompilation for chunk tails.
   - category: dependency
     text: >-
       The catlass extra now installs ascend-catlass==2.3.0 for the new lightning
