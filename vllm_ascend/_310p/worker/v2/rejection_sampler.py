@@ -214,8 +214,14 @@ class RejectionSampler310V2(RejectionSampler):
             target_rows = cu_num_logits[:-1].to(torch.int64)
         else:
             # Variable/MTP2+: remove one interleaved bonus row per request.
-            token_req_ids = torch.repeat_interleave(torch.arange(num_reqs, device=logits.device), draft_counts)
-            target_rows = torch.arange(int(sum(num_draft_tokens)), device=logits.device) + token_req_ids
+            total_draft_tokens = int(sum(num_draft_tokens))
+            if min(num_draft_tokens) == max(num_draft_tokens):
+                token_req_ids = torch.arange(num_reqs, device=logits.device).repeat_interleave(num_draft_tokens[0])
+            else:
+                token_req_ids = torch.repeat_interleave(
+                    torch.arange(num_reqs, device=logits.device), draft_counts, output_size=total_draft_tokens
+                )
+            target_rows = torch.arange(total_draft_tokens, device=logits.device) + token_req_ids
         draft_rows = target_rows + 1
         bonus_rows = (cu_num_logits[1:] - 1).to(torch.int64)
 
