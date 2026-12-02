@@ -403,6 +403,7 @@ class TestMooncakeOffload(unittest.TestCase):
 
     def test_hbm_hit_still_prepares_a_store_load_without_new_blocks(self):
         scheduler = LayerwiseKVPoolScheduler.__new__(LayerwiseKVPoolScheduler)
+        scheduler.vllm_config = SimpleNamespace(num_hash_lookahead_tokens=0)
         scheduler.layerwise_offload = True
         scheduler.enable_lookup = True
         scheduler.load_async = False
@@ -430,6 +431,7 @@ class TestMooncakeOffload(unittest.TestCase):
 
     def test_full_prompt_queries_the_aligned_restart_boundary(self):
         scheduler = LayerwiseKVPoolScheduler.__new__(LayerwiseKVPoolScheduler)
+        scheduler.vllm_config = SimpleNamespace(num_hash_lookahead_tokens=0)
         scheduler.layerwise_offload = True
         scheduler.cache_transfer_granularity = 16
         scheduler._floor_to_cache_transfer_granularity = lambda value: value // 16 * 16
