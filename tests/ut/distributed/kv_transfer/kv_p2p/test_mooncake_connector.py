@@ -1213,18 +1213,19 @@ class TestCoreFunctionality(unittest.TestCase):
         self.thread.remote_block_stride_per_addr["remote_engine"][6666] = remote_block_strides
         self.thread.block_size_scale = block_size_scale
 
-        for layer_name in (
+        index_cache_names = [
             "model.layers.3.attn.index_cache",
             "model.layers.3.self_attn.indexer.k_cache",
-        ):
-            with self.subTest(layer_name=layer_name):
+        ]
+        for layer_names in ([index_cache_names[0]], [index_cache_names[1]], index_cache_names):
+            with self.subTest(layer_names=layer_names):
                 self.thread.kv_group2layeridx = {
                     0: (
                         {
                             "kv_cache_spec_type": "AscendSFAIndexerCacheSpec",
-                            "layer_names": [layer_name],
+                            "layer_names": layer_names,
                         },
-                        [metadata_layer_idx],
+                        [metadata_layer_idx] * len(layer_names),
                     )
                 }
                 self.thread._transfer_kv_cache_all_groups(self.test_req)
