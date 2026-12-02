@@ -110,14 +110,41 @@ class AclGraphSleepWakeupManager:
             wrapper.first_run_finished = False
 
     @staticmethod
-    def reset_model_runner_graph_manager(model_runner: Any) -> None:
-        manager = getattr(model_runner, "cudagraph_manager", None)
+    def clear_graph_manager(manager: Any, *, prefer_release: bool = False) -> None:
         if manager is None:
             return
+        if prefer_release:
+            release = getattr(manager, "release_graphs", None)
+            if callable(release):
+                release()
+                return
         if hasattr(manager, "graphs"):
             manager.graphs.clear()
         if hasattr(manager, "_graphs_captured"):
             manager._graphs_captured = False
+        if prefer_release and (runner := getattr(manager, "breakable_cg_runner", None)):
+            runner.clear_graphs()
+
+    @classmethod
+    def reset_model_runner_graph_manager(cls, model_runner: Any) -> None:
+        cls.clear_graph_manager(getattr(model_runner, "cudagraph_manager", None))
+
+    @classmethod
+    def release_model_runner_graphs(cls, model_runner: Any) -> None:
+        speculator = getattr(model_runner, "speculator", None)
+        managers = (
+            getattr(model_runner, "cudagraph_manager", None),
+            getattr(speculator, "cudagraph_manager", None),
+            getattr(speculator, "prefill_cudagraph_manager", None),
+            getattr(speculator, "decode_cudagraph_manager", None),
+            getattr(speculator, "query_cudagraph_manager", None),
+        )
+        released = set()
+        for manager in managers:
+            if manager is None or id(manager) in released:
+                continue
+            released.add(id(manager))
+            cls.clear_graph_manager(manager, prefer_release=True)
 
     def sleep(self) -> None:
         self.clear_all_attention_workspaces()

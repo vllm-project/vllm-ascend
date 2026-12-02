@@ -65,6 +65,7 @@
 #include <c10/util/Logging.h>
 #ifdef VLLM_ASCEND_ENABLE_SPARSE_KV_OFFLOAD
 #include <omp.h>
+#include <tiling/platform/platform_ascendc.h>
 #endif
 #include <algorithm>
 #include <array>
@@ -2356,6 +2357,15 @@ FORCE_INLINE int choose_lru_resident_threads(const int num_reqs, const int works
   return std::max(active_threads, 1);
 }
 
+int64_t get_sparse_kv_ub_size_bytes() {
+  uint64_t ub_bytes = 0;
+  auto* platform = platform_ascendc::PlatformAscendCManager::GetInstance(aclrtGetSocName());
+  TORCH_CHECK(platform != nullptr, "Sparse KV device planner failed to query target UB capacity");
+  platform->GetCoreMemSize(platform_ascendc::CoreMemType::UB, ub_bytes);
+  TORCH_CHECK(ub_bytes > 0, "Sparse KV device planner got invalid UB capacity: ", ub_bytes);
+  return static_cast<int64_t>(ub_bytes);
+}
+
 int64_t warmup_lru_resident_threads(const int64_t requested_threads) {
   const int active_threads = std::max(1, std::min(static_cast<int>(requested_threads), omp_get_max_threads()));
   if (active_threads == 1) {
@@ -2417,7 +2427,7 @@ FORCE_INLINE void process_one_lru_resident_row(
   int16_t* RESTRICT encoded_plan_row =
       encoded_plan == nullptr ? nullptr : encoded_plan + static_cast<int64_t>(logical_row) * encoded_plan_stride;
   const int32_t resident_capacity = current_token_slots == nullptr ? capacity : capacity - 1;
-  if (UNLIKELY(resident_capacity <= 0)) {
+  if (UNLIKELY(resident_capacity < 0 || (resident_capacity == 0 && current_token_slots == nullptr))) {
     return;
   }
 
@@ -2495,6 +2505,7 @@ FORCE_INLINE void process_one_lru_resident_row(
   }
 
   const int32_t assign_count = std::min(local_miss_count, evictable_count);
+  int32_t last_current_miss_slot = -1;
   for (int32_t miss_idx = 0; miss_idx < assign_count; ++miss_idx) {
     const int32_t slot = evictable_slots[miss_idx];
     const int32_t token = miss_tokens_row[miss_idx];
@@ -2502,6 +2513,12 @@ FORCE_INLINE void process_one_lru_resident_row(
     slot_to_token_row[slot] = token;
     current_slots_row[pos] = slot;
     if (token == visible_seq_len - 1) {
+      if (current_token_slots != nullptr && visible_seq_lens != nullptr) {
+        if (last_current_miss_slot >= 0) {
+          slot_to_token_row[last_current_miss_slot] = -1;
+        }
+        last_current_miss_slot = slot;
+      }
       current_token_slot = slot;
     }
     if (encoded_plan_row != nullptr) {
@@ -2511,6 +2528,14 @@ FORCE_INLINE void process_one_lru_resident_row(
     miss_slots_row[miss_idx] = slot;
     assigned_miss_slots[miss_idx] = slot;
     miss_count[logical_row] = miss_idx + 1;
+  }
+  if (encoded_plan_row != nullptr && current_token_slots != nullptr && visible_seq_lens != nullptr) {
+    for (int32_t pos = 0; pos < topk; ++pos) {
+      const int32_t token = topk_row[pos];
+      if (LIKELY(is_valid_lru_resident_token(token, max_token)) && token == visible_seq_len - 1) {
+        encoded_plan_row[pos] = static_cast<int16_t>(current_token_slot + 1);
+      }
+    }
   }
 
   int32_t write_pos = 0;
@@ -3067,6 +3092,10 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.impl("swap_blocks_batch", torch::kCPU, &vllm_ascend::swap_blocks_batch);
 
 #ifdef VLLM_ASCEND_ENABLE_SPARSE_KV_OFFLOAD
+    ops.def("sparse_kv_ub_size_bytes() -> int");
+    ops.impl("sparse_kv_ub_size_bytes", c10::DispatchKey::CompositeExplicitAutograd,
+             &vllm_ascend::get_sparse_kv_ub_size_bytes);
+
     ops.def("sparse_kv_warmup_lru_resident_threads(int requested_threads) -> int");
     ops.impl("sparse_kv_warmup_lru_resident_threads", c10::DispatchKey::CompositeExplicitAutograd,
              &vllm_ascend::warmup_lru_resident_threads);
