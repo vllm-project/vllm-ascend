@@ -32,7 +32,7 @@ Contributors must provide the following content in the deliverables before merge
     - [ ] Functionality, inputs and outputs, production callers, and whether the operator is framework-wide or model-specific.
     - [ ] Motivation, such as model support, a bug fix, performance optimization, or temporary compatibility. Temporary implementations include a replacement and removal plan.
     - [ ] Cross-device compatibility and actual validation results. Device-specific optimization preserves functionality and correctness on other applicable devices through supported dispatch or an existing fallback.
-- [ ] The Markdown document describes functionality, algorithm, parameters, constraints, origin and differences, and test entry points.
+- [ ] The Markdown document follows `vllm_ascend/ops/tilelang/docs/tilelang_description_specification.md`, describing functionality, algorithm, parameters, constraints, origin and differences, and test entry points.
 - [ ] The implementation matches the documented inputs, outputs and behavior, including dispatch conditions for hardware, dtype, shape, strides and configuration.
 - [ ] The operator is integrated into the corresponding model or shared operator call path through an existing CustomOp or attention entry point.
 - [ ] The integration provides the operator schema, FakeTensor implementation and mutation declarations required by `torch.compile`.
@@ -66,7 +66,7 @@ For non-performance PRs, avoid unjustified performance regressions. New function
 
 - [ ] Source files meet these requirements:
     - [ ] Clear responsibility boundaries, reasonable reuse, and comments explaining important design choices. See [coding guidelines](#tilelang-operator-coding-guidelines).
-    - [ ] Clear naming consistent with surrounding code. Operator documents are named after the operator.
+    - [ ] Clear naming consistent with surrounding code. Operator documents are named after the operator and follow the layout and inventory in `vllm_ascend/ops/tilelang/README.md`.
     - [ ] No silent changes to caller-visible dtype, layout, contents or external state. Permitted in-place behavior is documented and tested.
     - [ ] Compilation and execution errors retain their diagnostics.
 - [ ] The PR description includes a recompilation risk assessment based on [JIT specialization and recompilation](#jit-specialization-and-recompilation):
