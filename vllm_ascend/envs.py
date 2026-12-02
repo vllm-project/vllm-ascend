@@ -87,6 +87,11 @@ env_variables: dict[str, Callable[[], Any]] = {
     # (safe for Ascend 910B/A3). Set to a positive value to override when
     # auto-detection is unavailable or for debugging UB overflow issues.
     "VLLM_ASCEND_ROPE_UB_SIZE_KB": lambda: int(os.getenv("VLLM_ASCEND_ROPE_UB_SIZE_KB") or 0),
+    # Opt-in: collapse small decode metadata preparation kernels (KeyPool, GDN
+    # spec metadata, multi-group slot mapping, and input preparation) onto
+    # Ascend 910C vector cores.
+    # Default: 0 (disabled). Valid values: 0 or 1.
+    "VLLM_ASCEND_DIRECT_META_AIV": lambda: _strict_binary_env("VLLM_ASCEND_DIRECT_META_AIV", "0"),
 }
 
 # end-env-vars-definition
