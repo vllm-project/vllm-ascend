@@ -162,7 +162,7 @@ class CaMemAllocator(CuMemAllocator):
             logger.warning_once(
                 "aclrtHostRegisterV2 failed for a CaMem CPU backup; sleep mode host "
                 "backups fall back to pageable memory: %s",
-                exc,
+                str(exc),
             )
         else:
             setattr(backup, _PINNED_HOST_BACKUP_ATTR, True)
@@ -175,7 +175,7 @@ class CaMemAllocator(CuMemAllocator):
             try:
                 torch.ops._C_ascend.unregister_pinned_host_mmap(backup)
             except Exception as exc:
-                logger.warning_once("aclrtHostUnregister failed for a CaMem CPU backup: %s", exc)
+                logger.warning_once("aclrtHostUnregister failed for a CaMem CPU backup: %s", str(exc))
 
     def _python_free_callback(self, ptr: int) -> HandleType:
         """Internal method to look up the allocation data
