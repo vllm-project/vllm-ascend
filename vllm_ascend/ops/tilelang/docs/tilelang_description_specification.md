@@ -46,6 +46,7 @@
 > **Test Case Instructions**
 >
 > - Single-operator accuracy test cases should be placed under `tests/e2e/nightly/single_node/ops/singlecard_ops/tilelang/test_<operator>.py`.
+> - Guard each test module with `pytestmark = pytest.mark.skipif(not (HAS_TILELANG and is_950()), reason="requires TileLang on Ascend 950")` and avoid top-level `tilelang` imports, because nightly jobs on non-950 hardware (such as `singlecard-ops-a3`) also collect `singlecard_ops/`.
 > - For inference scenarios, use the actual shapes and parameter combinations adopted by target models rather than arbitrarily constructed ones.
 > - Specify the reference implementation and apply the unified precision tolerance criteria from `docs/source/developer_guide/contribution/contributing_tilelang_operators.md`.
 

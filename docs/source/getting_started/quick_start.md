@@ -17,8 +17,6 @@ This guide uses [Qwen3-0.6B](../tutorials/models/Qwen3-Dense.md) as an example t
 
     Atlas A2 Products (A2), Atlas A3 Products (A3), and 950DT Products images also include the matching Triton Ascend runtime. Atlas 300I Duo and Atlas 200I Pro do not use Triton Ascend.
 
-    950PR&950DT Products images also preinstall TileLang and Apache TVM FFI for TileLang operators.
-
     For component roles and the exact validated versions, see [Installation Guide > Hardware and software stack](installation.md#installation-hardware-software-stack).
 
 ## Installation {: #quick-start-installation }

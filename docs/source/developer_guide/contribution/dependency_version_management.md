@@ -148,11 +148,11 @@ file. The `-` lines use the example versions from the table; replace
 -  release_cann_version: "9.2.1"
 -  cann_image_tag: 9.2.1-910b-ubuntu22.04-py3.12
 -  main_cann_version: "9.2.1"
--  release_tilelang_version: "0.1.15"
--  release_tvm_ffi_version: "0.1.12"
+-  main_tilelang_version: "0.1.15"
+-  main_tvm_ffi_version: "0.1.12"
 +  release_cann_version: "<new-version>"
 +  cann_image_tag: <new-version>-910b-ubuntu22.04-py3.12
 +  main_cann_version: "<new-version>"
-+  release_tilelang_version: "<new-version>"
-+  release_tvm_ffi_version: "<new-version>"
++  main_tilelang_version: "<new-version>"
++  main_tvm_ffi_version: "<new-version>"
 ```
