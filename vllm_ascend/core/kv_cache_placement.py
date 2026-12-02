@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from collections import defaultdict
 from collections.abc import Iterable
+from copy import copy
 from dataclasses import dataclass
 from typing import Any
 
@@ -10,7 +11,7 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.models.extract_hidden_states import CacheOnlyAttentionLayer
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.utils.torch_utils import get_dtype_size
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheSpec
+from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheSpec, KVCacheTensor
 
 from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
@@ -205,3 +206,69 @@ def create_kvpp_cache_allocation_plan(
         tensor_sizes=build_kvpp_buffer_sizes(vllm_config, logical_spec),
         kvpp_rank=kvpp_rank,
     )
+
+
+_KVPP_ALLOCATION_PLAN_ATTR = "_kvpp_allocation_plan"
+
+
+def get_kvpp_allocation_plan(config: KVCacheConfig | None) -> KVPPPhysicalCachePlan | None:
+    """Return the KVPP allocation plan attached to a worker KVCacheConfig, if any."""
+    if config is None:
+        return None
+    return getattr(config, _KVPP_ALLOCATION_PLAN_ATTR, None)
+
+
+def build_kvpp_kv_cache_tensors(plan: KVPPPhysicalCachePlan, num_blocks: int) -> tuple[KVCacheTensor, ...]:
+    """Place KVPP persistent, scratch, and draft bundles inside one device backing."""
+    if num_blocks <= 0 or not plan.layer_bundles:
+        return ()
+
+    layouts = {
+        name: build_kvpp_layer_layout(bundle, plan.tensor_sizes, num_blocks)
+        for name, bundle in plan.layer_bundles.items()
+    }
+    scratch_size = max((size for name, (_, size) in layouts.items() if name in plan.layer_owner_ranks), default=0)
+    cursor = KVPP_SCRATCH_BUFFER_COUNT * scratch_size if scratch_size else 0
+    bundle_offsets: dict[str, int] = {}
+    target_index = 0
+    for name, (_, size) in layouts.items():
+        owner = plan.layer_owner_ranks.get(name)
+        if owner is None or owner == plan.kvpp_rank:
+            bundle_offsets[name] = cursor
+            cursor += size
+        else:
+            bundle_offsets[name] = (target_index % KVPP_SCRATCH_BUFFER_COUNT) * scratch_size
+        if owner is not None:
+            target_index += 1
+
+    backing_size = cursor
+    tensors: list[KVCacheTensor] = []
+    for name, (layout, _) in layouts.items():
+        base = bundle_offsets[name]
+        for cache_name, parts in layout.items():
+            spec = plan.logical_cache_spec[cache_name]
+            entry_offset = parts[0][0]
+            entry_bytes = sum(length for _, length in parts)
+            expected_bytes = num_blocks * spec.page_size_bytes
+            if entry_bytes != expected_bytes:
+                raise ValueError(
+                    f"KVPP layout size mismatch for {cache_name}: got {entry_bytes} bytes, expected {expected_bytes}."
+                )
+            tensors.append(
+                KVCacheTensor(
+                    size=backing_size,
+                    layers=[cache_name],
+                    offset=base + entry_offset,
+                    layer_stride=0,
+                    block_stride=spec.page_size_bytes,
+                )
+            )
+    return tuple(tensors)
+
+
+def apply_kvpp_kv_cache_plan(config: KVCacheConfig, plan: KVPPPhysicalCachePlan) -> KVCacheConfig:
+    """Return a copy of config whose KVCacheTensor descriptors materialize plan."""
+    worker_config = copy(config)
+    worker_config.kv_cache_tensors = list(build_kvpp_kv_cache_tensors(plan, config.num_blocks))
+    setattr(worker_config, _KVPP_ALLOCATION_PLAN_ATTR, plan)
+    return worker_config
