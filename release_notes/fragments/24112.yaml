@@ -3,6 +3,6 @@ entries:
   - category: feature
     text: >-
       Added an experimental opt-in fused TileLang ChunkGDN prefill backend for
-      A3 eager execution through gdn_prefill_config.backend=tilelang_fused.
+      Qwen3.8 Flash Next on A3 in eager mode through gdn_prefill_config.backend=tilelang_fused.
       It requires separately built artifacts, FP32 SSM state and the documented
       per-rank shape specialization; full-model validation remains pending.

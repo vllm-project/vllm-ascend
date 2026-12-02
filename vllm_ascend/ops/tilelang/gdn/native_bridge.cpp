@@ -50,10 +50,11 @@ int64_t load_kernel(const std::string& path, const std::string& name, int64_t te
 }
 struct Invocation {
   std::shared_ptr<Kernel> kernel;
-  std::vector<at::Tensor> tensors;
+  std::vector<void*> pointers;
   std::vector<int64_t> scalars;
 };
-void launch_out(int64_t id, at::TensorList inputs, at::TensorList outputs, at::IntArrayRef scalars) {
+void launch_out(int64_t id, at::TensorList inputs, at::TensorList outputs, at::IntArrayRef scalars,
+                bool stream_ordered) {
   auto invocation = std::make_shared<Invocation>();
   {
     auto& state = registry();
@@ -66,33 +67,44 @@ void launch_out(int64_t id, at::TensorList inputs, at::TensorList outputs, at::I
   TORCH_CHECK(!inputs.empty(), "a device input is required");
   auto device = inputs[0].device();
   TORCH_CHECK(device.type() == c10::DeviceType::PrivateUse1, "TileLang GDN requires NPU tensors");
-  invocation->tensors.insert(invocation->tensors.end(), inputs.begin(), inputs.end());
-  invocation->tensors.insert(invocation->tensors.end(), outputs.begin(), outputs.end());
+  invocation->pointers.reserve(inputs.size() + outputs.size());
   invocation->scalars.assign(scalars.begin(), scalars.end());
   const c10_npu::NPUGuard device_guard(device);
   auto stream = c10_npu::getCurrentNPUStream(device.index());
-  for (const auto& tensor : invocation->tensors) {
+  auto capture_pointer = [&](const at::Tensor& tensor) {
     TORCH_CHECK(tensor.device() == device, "all artifact buffers must be on one NPU");
     // Tensor strides are validated/passed explicitly by the runtime. Do not
     // insert contiguous copies here or fetch a raw stream on the caller thread.
-    c10_npu::NPUCachingAllocator::recordStream(tensor.storage().data_ptr(), stream);
-  }
+    if (!stream_ordered) {
+      c10_npu::NPUCachingAllocator::recordStream(tensor.storage().data_ptr(), stream);
+    }
+    invocation->pointers.push_back(tensor.data_ptr());
+  };
+  for (const auto& tensor : inputs) capture_pointer(tensor);
+  for (const auto& tensor : outputs) capture_pointer(tensor);
+  // The integration guarantees same-stream production and consumption for
+  // temporary inputs/output; runtime buffers and model weights stay alive.
+  // Some torch-npu versions defer frees even when recordStream names the
+  // allocation stream. Avoid that redundant event protection in this path.
+  // Standalone callers default to recordStream for cross-stream protection.
+  // Retaining
+  // Tensor owners in queued callbacks delays reuse until the host consumer
+  // catches up, retaining large activations from many model layers at once.
+  // Capture addresses while the arguments are alive, enqueue before returning,
+  // and let normal stream-ordered allocation manage their device lifetime.
   auto handler = [invocation, stream]() -> int {
-    std::vector<void*> pointers;
-    pointers.reserve(invocation->tensors.size());
-    for (const auto& tensor : invocation->tensors) pointers.push_back(tensor.data_ptr());
-    return invocation->kernel->launch(pointers.data(), invocation->scalars.data(), stream.stream(false));
+    return invocation->kernel->launch(invocation->pointers.data(), invocation->scalars.data(), stream.stream(false));
   };
   at_npu::native::OpCommand::RunOpApiV2(invocation->kernel->name, handler);
 }
-void launch_meta(int64_t, at::TensorList, at::TensorList, at::IntArrayRef) {
+void launch_meta(int64_t, at::TensorList, at::TensorList, at::IntArrayRef, bool) {
   // Outputs are explicit. Meta/Fake never loads code or accesses an NPU stream.
 }
 }  // namespace
 
 TORCH_LIBRARY(ascend_tilelang_gdn, m) {
   m.def("load_kernel(str path, str name, int tensors, int scalars) -> int", &load_kernel);
-  m.def("launch_out(int handle, Tensor[] inputs, Tensor(a!)[] outputs, int[] scalars) -> ()");
+  m.def("launch_out(int handle, Tensor[] inputs, Tensor(a!)[] outputs, int[] scalars, bool stream_ordered=False) -> ()");
 }
 TORCH_LIBRARY_IMPL(ascend_tilelang_gdn, PrivateUse1, m) { m.impl("launch_out", &launch_out); }
 TORCH_LIBRARY_IMPL(ascend_tilelang_gdn, Meta, m) { m.impl("launch_out", &launch_meta); }

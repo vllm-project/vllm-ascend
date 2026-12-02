@@ -10,16 +10,24 @@ the assembled coefficient consumed by the final BF16 GEMMs is quantized.
 import tilelang.language as T
 from tilelang import tvm
 
+from .specification import KEY_HEADS_PER_TASK, VALUE_HEADS_PER_KEY, Specification
 
-def prepare(hk, hv, max_chunks, beta_dtype):
-    assert hv == 3 * hk and hk % 2 == 0
+
+def prepare(spec: Specification):
+    hk, hv = spec.key_heads, spec.value_heads
+    ratio = VALUE_HEADS_PER_KEY
+    kh_per_task = KEY_HEADS_PER_TASK
+    lanes = VALUE_HEADS_PER_KEY
+    siblings = kh_per_task * ratio
+    first_release = ratio - 2
+    beta_dtype = "bfloat16"
     qspan = tvm.tir.Var("qspan", "int32")
     kspan = tvm.tir.Var("kspan", "int32")
     vspan = tvm.tir.Var("vspan", "int32")
     gspan = tvm.tir.Var("gspan", "int32")
     bspan = tvm.tir.Var("bspan", "int32")
     nc = tvm.tir.Var("nc", "int32")
-    bw = 16 if beta_dtype == "bfloat16" else 8
+    bw = 16
     max_chunks = nc
 
     @T.prim_func
@@ -38,12 +46,13 @@ def prepare(hk, hv, max_chunks, beta_dtype):
         U: T.Tensor((hv, max_chunks, 64, 128), "bfloat16"),
         W: T.Tensor((hv, max_chunks, 64, 128), "bfloat16"),
         GC: T.Tensor((hv, max_chunks, 64), "float32"),
-        Gram: T.Tensor((24, 6, 64, 64), "float32"),
-        Lower: T.Tensor((24, 6, 64, 64), "float32"),
-        Inv: T.Tensor((24, 6, 64, 64), "float32"),
-        CoefU: T.Tensor((24, 6, 64, 64), "bfloat16"),
-        Cross: T.Tensor((24, 6, 32, 32), "float32"),
-        L1Marker: T.Tensor((24, 32, 32), "bfloat16"),
+        Gram: T.Tensor((24, kh_per_task, 64, 64), "float32"),
+        Lower: T.Tensor((24, siblings, 64, 64), "float32"),
+        Inv: T.Tensor((24, siblings, 64, 64), "float32"),
+        CoefU: T.Tensor((24, siblings, 64, 64), "bfloat16"),
+        Cross: T.Tensor((24, siblings, 32, 32), "float32"),
+        URaw: T.Tensor((24, siblings, 64, 128), "bfloat16"),
+        WRaw: T.Tensor((24, siblings, 64, 128), "bfloat16"),
         q_t: T.int32,
         q_h: T.int32,
         k_t: T.int32,
@@ -70,13 +79,12 @@ def prepare(hk, hv, max_chunks, beta_dtype):
             norm_row = T.alloc_ub((32,), "float32")
             norm_original = T.alloc_ub((32,), "float32")
             norm_refine = T.alloc_ub((32,), "float32")
-            norm_col = T.alloc_ub((32, 1), "float32")  # noqa: F841 - preserve validated TileLang allocation/lowering
             gs = T.alloc_ub((64,), "float32")
             bs = T.alloc_ub((64,), "float32")
             prefix = T.alloc_ub((64,), "float32")
             bh = T.alloc_ub((64,), "bfloat16")
-            gs_all = T.alloc_ub((3, 64), "float32")
-            bs_all = T.alloc_ub((3, 64), "float32")
+            gs_all = T.alloc_ub((lanes, 64), "float32")
+            bs_all = T.alloc_ub((lanes, 64), "float32")
             gcol = T.alloc_ub((1, 64), "float32")
             gate_raw = T.alloc_ub((64, 8), "float32")
             beta_raw = T.alloc_ub((64, bw), beta_dtype)
@@ -88,34 +96,26 @@ def prepare(hk, hv, max_chunks, beta_dtype):
             gf = T.alloc_ub((64, 64), "float32")
             row_tmp = T.alloc_ub((512,), "float32")
             ah = T.alloc_ub((64, 64), "bfloat16")
-            leaves = T.alloc_ub((192, 16), "float32")
-            leaf_row = T.alloc_ub((192,), "float32")
-            leaf_product = T.alloc_ub((192, 16), "float32")
-            cross16 = T.alloc_ub((16, 16), "float32")  # noqa: F841 - preserve validated TileLang allocation/lowering
-            cross32 = T.alloc_ub((32, 32), "float32")  # noqa: F841 - preserve validated TileLang allocation/lowering
+            leaves = T.alloc_ub((lanes * 64, 16), "float32")
+            leaf_row = T.alloc_ub((lanes * 64,), "float32")
+            leaf_product = T.alloc_ub((lanes * 64, 16), "float32")
             kl = T.alloc_L1((64, 128), "bfloat16")
             vl = T.alloc_L1((64, 128), "bfloat16")
             al = T.alloc_L1((64, 64), "bfloat16")
-            pair_a = T.alloc_L1((32, 16), "float32")
-            pair_b = T.alloc_L1((16, 32), "float32")
             d0 = T.alloc_L1((32, 32), "float32")
-            d1 = T.alloc_L1((32, 32), "float32")
             low = T.alloc_L1((32, 32), "float32")
             mid = T.alloc_L1((32, 32), "float32")
             gram0 = T.alloc_L0C((64, 64), "float32")
-            small16 = T.alloc_L0C((16, 16), "float32")  # noqa: F841 - preserve validated TileLang allocation/lowering
-            small32 = T.alloc_L0C((32, 32), "float32")
-            large0 = T.alloc_L0C((64, 128), "float32")
             with T.Scope("V"):
                 T.copy(MaskStrict, mask)
                 T.copy(GateIndex, gate_idx)
                 T.copy(BetaIndex, beta_idx)
-            for work in T.serial(T.ceildiv(nc * (hk // 2), 24)):
+            for work in T.serial(T.ceildiv(nc * (hk // kh_per_task), 24)):
                 cohort = block + work * 24
-                if cohort < nc * (hk // 2):
-                    c = cohort // (hk // 2)
-                    kh = (cohort % (hk // 2)) * 2
-                    hb = kh * 3
+                if cohort < nc * (hk // kh_per_task):
+                    c = cohort // (hk // kh_per_task)
+                    kh = (cohort % (hk // kh_per_task)) * kh_per_task
+                    hb = kh * ratio
                     start = Desc[c, 1]
                     valid = Desc[c, 2]
                     with T.Scope("V"):
@@ -133,10 +133,12 @@ def prepare(hk, hv, max_chunks, beta_dtype):
                                     if half * 32 + r < valid:
                                         t = start + half * 32 + r
                                         T.copy(
-                                            Q[t * q_t + (kh + vid) * q_h : t * q_t + (kh + vid) * q_h + 128], qb[r, :]
+                                            Q[t * q_t + (kh + vid) * q_h : t * q_t + (kh + vid) * q_h + 128],
+                                            qb[r, :],
                                         )
                                         T.copy(
-                                            K[t * k_t + (kh + vid) * k_h : t * k_t + (kh + vid) * k_h + 128], kb[r, :]
+                                            K[t * k_t + (kh + vid) * k_h : t * k_t + (kh + vid) * k_h + 128],
+                                            kb[r, :],
                                         )
                             T.copy(qb, qf)
                             T.copy(kb, kf)
@@ -169,43 +171,47 @@ def prepare(hk, hv, max_chunks, beta_dtype):
                             T.copy(qb, QP[kh + vid, c, half * 32, 0])
                             T.copy(kb, KP[kh + vid, c, half * 32, 0])
                         T.set_cross_flag("MTE3", 0)
-                        # Group-contiguous G/B: one padded DMA and one three-head
-                        # prefix scan, overlapped with Cube's two shared KKT GEMMs.
+                        # Each AIV scans its three sibling heads in one padded row.
                         if g_h == 1 and b_h == 1:
                             T.tile.fill(gate_raw, 0)
                             T.tile.fill(beta_raw, 0)
+                            first_head = hb + vid * ratio
                             if valid == 64:
-                                T.copy(g2[start : start + 64, hb + vid * 3 : hb + vid * 3 + 3], gate_raw[:, 0:3])
-                                T.copy(b2[start : start + 64, hb + vid * 3 : hb + vid * 3 + 3], beta_raw[:, 0:3])
+                                T.copy(
+                                    g2[start : start + 64, first_head : first_head + lanes],
+                                    gate_raw[:, 0:lanes],
+                                )
+                                T.copy(
+                                    b2[start : start + 64, first_head : first_head + lanes],
+                                    beta_raw[:, 0:lanes],
+                                )
                             else:
                                 for row in T.serial(64):
                                     if row < valid:
                                         T.copy(
                                             G[
-                                                (start + row) * g_t + hb + vid * 3 : (start + row) * g_t
-                                                + hb
-                                                + vid * 3
-                                                + 3
+                                                (start + row) * g_t + first_head : (start + row) * g_t
+                                                + first_head
+                                                + lanes
                                             ],
-                                            gate_raw[row, 0:3],
+                                            gate_raw[row, 0:lanes],
                                         )
                                         T.copy(
                                             B[
-                                                (start + row) * b_t + hb + vid * 3 : (start + row) * b_t
-                                                + hb
-                                                + vid * 3
-                                                + 3
+                                                (start + row) * b_t + first_head : (start + row) * b_t
+                                                + first_head
+                                                + lanes
                                             ],
-                                            beta_raw[row, 0:3],
+                                            beta_raw[row, 0:lanes],
                                         )
                             T.copy(beta_raw, beta_fp)
                             T.tile.abs_experiment(gate_raw, gate_raw, 512)
                         T.wait_cross_flag(1)
-                        T.copy(Gram[block, (hb + vid * 3) - hb, 0, 0], gram_shared)
+                        T.copy(Gram[block, vid, 0, 0], gram_shared)
                         T.tile.fill(leaves, 0)
-                        for lane in T.serial(3):
-                            local_head = vid * 3 + lane
-                            if local_head < 6:
+                        for lane in T.serial(lanes):
+                            local_head = vid * ratio + lane
+                            if local_head < siblings:
                                 h = hb + local_head
                                 if g_h == 1 and b_h == 1:
                                     T.tile.gather(gs, gate_raw, gate_idx, lane * 4)
@@ -261,10 +267,10 @@ def prepare(hk, hv, max_chunks, beta_dtype):
                                 T.copy(gf, Lower[block, (h) - hb, 0, 0])
                         T.tile.fill(leaf_row, 0)
                         T.tile.fill(leaf_product, 0)
-                        T.tile.abs_experiment(leaves, leaves, 3072)
-                        for lane in T.serial(3):
-                            local_head = vid * 3 + lane
-                            if local_head < 6:
+                        T.tile.abs_experiment(leaves, leaves, lanes * 1024)
+                        for lane in T.serial(lanes):
+                            local_head = vid * ratio + lane
+                            if local_head < siblings:
                                 h = hb + local_head
                                 T.tile.fill(gf, 0)
                                 for leaf in T.serial(4):
@@ -275,7 +281,7 @@ def prepare(hk, hv, max_chunks, beta_dtype):
                                 T.copy(gf, Inv[block, (h) - hb, 0, 0])
                                 T.copy(gf, ah)
                                 T.copy(ah, CoefU[block, (h) - hb, 0, 0])
-                                if lane == 1:
+                                if lane == first_release:
                                     T.set_cross_flag("MTE3", 2)
                         T.set_cross_flag("MTE3", 4)
                         # Keep normalized K in FP32 across this cohort's sibling heads.
@@ -283,9 +289,9 @@ def prepare(hk, hv, max_chunks, beta_dtype):
                         T.copy(kb, norm_work)
                         T.copy(KP[kh + vid, c, 32, 0], kb)
                         T.copy(kb, kf)
-                        for lane in T.serial(3):
-                            local_head = vid * 3 + lane
-                            if local_head < 6:
+                        for lane in T.serial(lanes):
+                            local_head = vid * ratio + lane
+                            if local_head < siblings:
                                 h = hb + local_head
                                 T.copy(gs_all[lane, 0:64], gs)
                                 T.copy(bs_all[lane, 0:64], bs)
@@ -307,10 +313,13 @@ def prepare(hk, hv, max_chunks, beta_dtype):
                                         qf[:, 0:64], qf[:, 0:64], bs[half * 32 : half * 32 + 32], tmp=row_tmp[0:256]
                                     )
                                     T.tile.row_expand_mul_experiment(
-                                        qf[:, 64:128], qf[:, 64:128], bs[half * 32 : half * 32 + 32], tmp=row_tmp[0:256]
+                                        qf[:, 64:128],
+                                        qf[:, 64:128],
+                                        bs[half * 32 : half * 32 + 32],
+                                        tmp=row_tmp[0:256],
                                     )
                                     T.copy(qf, vb)
-                                    T.copy(vb, U[h, c, half * 32, 0])
+                                    T.copy(vb, URaw[block, local_head, half * 32, 0])
                                     if half == 0:
                                         T.tile.row_expand_mul_experiment(
                                             qf[:, 0:64], norm_work[:, 0:64], gs[0:32], tmp=row_tmp[0:256]
@@ -326,84 +335,34 @@ def prepare(hk, hv, max_chunks, beta_dtype):
                                             qf[:, 64:128], kf[:, 64:128], gs[32:64], tmp=row_tmp[0:256]
                                         )
                                     T.copy(qf, kb)
-                                    T.copy(kb, W[h, c, half * 32, 0])
-                                if lane == 1:
+                                    T.copy(kb, WRaw[block, local_head, half * 32, 0])
+                                if lane == first_release:
                                     T.set_cross_flag("MTE3", 3)
                         T.set_cross_flag("MTE3", 5)
                     with T.Scope("C"):
+                        # ABI/resource stub for the pinned A3 backend. The whole
+                        # scope is replaced by prepare_primitives.h before CCE.
+                        # One GEMM retains Cube resources; copies retain buffer
+                        # bindings. No duplicate inverse algorithm lives here.
                         T.wait_cross_flag(0)
-                        for pair in T.serial(2):
-                            T.copy(KP[kh + pair, c, 0, 0], kl)
-                            T.gemm_v0(kl, kl, gram0, transpose_B=True, init=True)
-                            T.copy(gram0, Gram[block, (hb + pair * 3) - hb, 0, 0])
+                        T.copy(KP[kh, c, 0, 0], kl)
+                        T.gemm_v0(kl, kl, gram0, transpose_B=True, init=True)
+                        T.copy(gram0, Gram[block, 0, 0, 0])
+                        T.copy(Inv[block, 0, 0, 0], d0)
+                        T.copy(Lower[block, 0, 0, 0], low)
+                        T.copy(Cross[block, 0, 0, 0], mid)
+                        T.copy(CoefU[block, 0, 0, 0], al)
+                        T.copy(URaw[block, 0, 0, 0], kl)
+                        T.copy(WRaw[block, 0, 0, 0], vl)
+                        T.copy(gram0, U[hb, c, 0:64, 0:64])
+                        T.copy(gram0, W[hb, c, 0:64, 0:64])
                         T.set_cross_flag("FIX", 1)
                         T.wait_cross_flag(2)
-                        # Pair both 16x16 diagonal products in one 32x16x32 GEMM.
-                        # Only the diagonal output tiles are consumed. Do every
-                        # first product before reading the results for pass two.
-                        for sibling in T.serial(6):
-                            h = hb + sibling
-                            for half in T.serial(2):
-                                T.copy(
-                                    Inv[
-                                        block,
-                                        (h) - hb,
-                                        half * 32 + 16 : half * 32 + 32,
-                                        half * 32 + 16 : half * 32 + 32,
-                                    ],
-                                    pair_a[half * 16 : half * 16 + 16, :],
-                                )
-                                T.copy(
-                                    Lower[block, (h) - hb, half * 32 + 16 : half * 32 + 32, half * 32 : half * 32 + 16],
-                                    pair_b[:, half * 16 : half * 16 + 16],
-                                )
-                            T.gemm_v0(pair_a, pair_b, small32, init=True)
-                            T.copy(small32, Cross[block, (h) - hb, 0, 0])
-                        for sibling in T.serial(6):
-                            h = hb + sibling
-                            for half in T.serial(2):
-                                T.copy(
-                                    Cross[block, (h) - hb, half * 16 : half * 16 + 16, half * 16 : half * 16 + 16],
-                                    pair_a[half * 16 : half * 16 + 16, :],
-                                )
-                                T.copy(
-                                    Inv[block, (h) - hb, half * 32 : half * 32 + 16, half * 32 : half * 32 + 16],
-                                    pair_b[:, half * 16 : half * 16 + 16],
-                                )
-                            T.gemm_v0(pair_a, pair_b, small32, init=True)
-                            # One explicit lowering assembles both 16x16 tiles
-                            # with ndNum=2, preserving FP32 Inv and BF16 CoefU.
-                            T.copy(small32, Inv[block, (h) - hb, 0, 0])
-                        for sibling in T.serial(6):
-                            h = hb + sibling
-                            T.copy(Inv[block, (h) - hb, 32, 32], d1)
-                            T.copy(Lower[block, (h) - hb, 32, 0], low)
-                            T.gemm_v0(d1, low, small32, init=True)
-                            T.copy(small32, Cross[block, (h) - hb, 0, 0])
-                        # Raw U/W are ready before final coefficient consumption.
                         T.wait_cross_flag(3)
-                        for sibling in T.serial(6):
-                            h = hb + sibling
-                            # Load the seed coefficient before the FP32 operands.
-                            # The extension also explicitly orders MTE2 -> FIX.
-                            T.copy(CoefU[block, (h) - hb, 0, 0], al)
-                            T.copy(Cross[block, (h) - hb, 0, 0], mid)
-                            T.copy(Inv[block, (h) - hb, 0, 0], d0)
-                            T.gemm_v0(mid, d0, small32, init=True)
-                            # Exact lowering site: store becomes F322BF16 L0C ->
-                            # the lower-left 32x32 tile of the NZ 64x64 L1 al.
-                            T.copy(small32, L1Marker[block, 0, 0])
-                            T.copy(U[h, c, 0, 0], vl)
-                            T.gemm_v0(al, vl, large0, init=True)
-                            T.copy(large0, U[h, c, 0, 0])
-                            T.copy(W[h, c, 0, 0], kl)
-                            T.gemm_v0(al, kl, large0, init=True)
-                            T.copy(large0, W[h, c, 0, 0])
 
     return (
         main.with_attr("global_symbol", "fused_gdn_prepare")
-        .with_attr("gdn_solve16_pair", 12)
+        .with_attr("gdn_solve16_pair", lanes * 4)
         .with_attr("gdn_prefix3", 1)
-        .with_attr("gdn_coef_coef_l1", 1)
-        .with_attr("gdn_prefetch_cube_schedule", 1)
+        .with_attr("gdn_prefetch_cube_schedule", ratio)
     )

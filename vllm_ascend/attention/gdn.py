@@ -39,7 +39,6 @@ from vllm.v1.attention.backend import AttentionBackend, AttentionMetadata  # typ
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
-from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNFusedAttentionBackend, AscendGDNPCPBackend
 from vllm_ascend.attention.gdn_recoverssm_metadata import AscendGDNRecoverSSMAttentionBackend
 from vllm_ascend.attention.utils import (
@@ -364,6 +363,16 @@ def _rearrange_decode_qkv(
     )
 
 
+def prepare_gdn_prefill_workspaces(layers, device):
+    """Prepare bound adapters inside memory profiling, including explicit KV budgets."""
+    prepared = set()
+    for layer in layers.values():
+        adapter = getattr(layer, "_prefill_adapter", None)
+        if adapter is not None and id(adapter) not in prepared:
+            adapter.prepare_workspace(device)
+            prepared.add(id(adapter))
+
+
 class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
     @torch.no_grad()
     def _pack_conv_weights(self) -> None:
@@ -590,21 +599,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             device=hidden_states.device,
         )
 
-        config = get_ascend_config().gdn_prefill_config
-        metadata = None
-        if config.backend == "tilelang_fused" and self.model_config.enforce_eager:
-            metadata = get_forward_context().attn_metadata
-            metadata = metadata.get(self.prefix) if isinstance(metadata, dict) else None
-        fused_prefill = (
-            config.backend == "tilelang_fused"
-            and get_current_hardware_profile().supports(HardwareCapability.TILELANG_FUSED_GDN_PREFILL)
-            and self.model_config.enforce_eager
-            and pcp_group is None
-            and metadata is not None
-            and metadata.num_decodes == 0
-            and metadata.num_spec_decodes == 0
-            and not getattr(self, "_ascend_internal_checkpoint_enabled", False)
-        )
+        adapter = getattr(self, "_prefill_adapter", None)
+        fused_prefill = adapter is not None and adapter.can_run(self, get_forward_context().attn_metadata, pcp_group)
         norm_fused = False
         if fused_prefill:
             # The eager call preserves the KV connector hooks inside _forward_core.
@@ -655,7 +651,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             ensure_gdn_checkpoint_workspace(self, mixed_qkv)
 
         if attn_metadata is None:
-            # V1 profile run
+            # Profile before the no-metadata early return; do not launch a kernel.
+            adapter = getattr(self, "_prefill_adapter", None)
+            if adapter is not None:
+                adapter.prepare_workspace(mixed_qkv.device)
             return
         head_sharded_pcp = hasattr(getattr(self, "out_proj", None), "pcp_group")
         if head_sharded_pcp and self.prefix not in attn_metadata:
@@ -1142,10 +1141,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     if split_non_spec:
                         beta_fla = beta_fla[:, num_decode_tokens:]
                 fused_result = None
-                if fused_z is not None:
-                    from vllm_ascend.ops.tilelang.gdn.integration import try_fused_prefill
-
-                    fused_result = try_fused_prefill(
+                adapter = getattr(self, "_prefill_adapter", None)
+                if fused_z is not None and adapter is not None:
+                    fused_result = adapter.try_prefill(
                         self,
                         query_non_spec,
                         key_non_spec,

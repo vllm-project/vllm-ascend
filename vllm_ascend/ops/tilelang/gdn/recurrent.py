@@ -24,8 +24,11 @@ def recurrent(
     state_dtype: str,
     fused: bool,
     post_norm: bool = True,
+    key_heads: int = 8,
 ):
     """H or persistent H/O. State/H are V-first; no H-axis transpose exists."""
+    assert key_heads == 8 and hv == 24
+    ratio = hv // key_heads
     nc = tvm.tir.Var("nc", "int32")
     nseq = tvm.tir.Var("nseq", "int32")
     max_chunks = nc
@@ -36,8 +39,8 @@ def recurrent(
 
     @T.prim_func
     def main(
-        QP: T.Tensor((hv // 3, max_chunks, 64, 128), "bfloat16"),
-        KP: T.Tensor((hv // 3, max_chunks, 64, 128), "bfloat16"),
+        QP: T.Tensor((key_heads, max_chunks, 64, 128), "bfloat16"),
+        KP: T.Tensor((key_heads, max_chunks, 64, 128), "bfloat16"),
         U: T.Tensor((hv, max_chunks, 64, 128), "bfloat16"),
         W: T.Tensor((hv, max_chunks, 64, 128), "bfloat16"),
         GC: T.Tensor((hv, max_chunks, 64), "float32"),
@@ -124,7 +127,7 @@ def recurrent(
                             T.set_cross_flag("MTE3", 0)
                         for c in T.serial(Off[s], Off[s + 1]):
                             vi = s if fused else c  # noqa: F841 - preserve validated TileLang allocation/lowering
-                            T.copy(KP[h // 3, c, vid * 32, 0], kb)
+                            T.copy(KP[h // ratio, c, vid * 32, 0], kb)
                             T.copy(U[h, c, vid * 32, 0], ub)
                             T.copy(GC[h, c, 0:64], gates)
                             T.copy(kb, k)
@@ -238,8 +241,8 @@ def recurrent(
                         if Off[s] < Off[s + 1]:
                             T.copy(W[h, Off[s], 0, 0], wl)
                             if fused:
-                                T.copy(QP[h // 3, Off[s], 0, 0], ql)
-                                T.copy(KP[h // 3, Off[s], 0, 0], kp_l1)
+                                T.copy(QP[h // ratio, Off[s], 0, 0], ql)
+                                T.copy(KP[h // ratio, Off[s], 0, 0], kp_l1)
                         for c in T.serial(Off[s], Off[s + 1]):
                             vi = s if fused else c  # noqa: F841 - preserve validated TileLang allocation/lowering
                             T.wait_cross_flag(0)
@@ -258,8 +261,8 @@ def recurrent(
                                 # NV/decay/coefficient. KDecay has its own kl.
                                 if c + 1 < Off[s + 1]:
                                     T.copy(W[h, c + 1, 0, 0], wl)
-                                    T.copy(QP[h // 3, c + 1, 0, 0], ql)
-                                    T.copy(KP[h // 3, c + 1, 0, 0], kp_l1)
+                                    T.copy(QP[h // ratio, c + 1, 0, 0], ql)
+                                    T.copy(KP[h // ratio, c + 1, 0, 0], kp_l1)
                             T.wait_cross_flag(3)
                             T.copy(NV[owner, 0, 0], vl)
                             T.copy(KDecay[owner, 0, 0], kl)
