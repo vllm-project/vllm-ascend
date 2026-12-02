@@ -32,7 +32,6 @@ from vllm_ascend.models.deepseek_v41.decoder_replay_state import DecoderReplayIn
 from vllm_ascend.ops.triton.engram_replayed_slots import (
     _PAD_V2_REPLAYED_SLOTS_BLOCK,
     _PAD_V2_REPLAYED_SLOTS_KERNEL,
-    _pad_v2_replayed_slots_kernel,
     register_pad_v2_replayed_slots_warmup,
 )
 from vllm_ascend.worker.v2.attn_utils import ring_state_update_skipped
@@ -233,7 +232,6 @@ class EngramModelState(AscendModelState):
                     NUM_GROUPS=cacheable_groups.numel(),
                     BLOCK=_PAD_V2_REPLAYED_SLOTS_BLOCK,
                     num_reqs=global_reqs,
-                    kernel=_pad_v2_replayed_slots_kernel,
                 )
                 self.pcp_manager.refresh_gathered_slot_mappings(slot_mappings)
         elif replay_window > 0 and replay_np.any() and cacheable_groups.numel() > 0:
@@ -248,7 +246,6 @@ class EngramModelState(AscendModelState):
                 NUM_GROUPS=cacheable_groups.numel(),
                 BLOCK=_PAD_V2_REPLAYED_SLOTS_BLOCK,
                 num_reqs=num_reqs,
-                kernel=_pad_v2_replayed_slots_kernel,
             )
         # No prefix-cache replay is active for the ordinary request path. Do
         # not opt every FULL graph step into the bounded-replay band metadata:
