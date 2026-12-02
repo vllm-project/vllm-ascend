@@ -3379,15 +3379,29 @@ def test_build_req_metadata_for_drafting_adapts_spec_buffer_for_cann92_plan(
         torch.testing.assert_close(req.sas_metadata, expected_plan)
 
 
-@pytest.mark.parametrize("bad_shape", [(0,), (512,), (1536,), (4096,), (2, 1024)])
-def test_sas_metadata_rejects_invalid_plan_shapes(bad_shape: tuple[int, ...]):
+@pytest.mark.parametrize(
+    ("bad_shape", "bad_dtype"),
+    [
+        ((0,), torch.int32),
+        ((512,), torch.int32),
+        ((1536,), torch.int32),
+        ((4096,), torch.int32),
+        ((2, 1024), torch.int32),
+        ((1024,), torch.int64),
+        ((2048,), torch.float32),
+    ],
+)
+def test_sas_metadata_rejects_invalid_plan_shapes_and_dtypes(
+    bad_shape: tuple[int, ...],
+    bad_dtype: torch.dtype,
+):
     initial_plan = _mock_dsa_kv_plan(get_dsa_sparse_attn_metadata_op=sparse_flash_mla_metadata)
     initial_plan.requires_block_offset_slots = False
     initial_plan.uses_sparse_flash_mla = True
     with patch("vllm_ascend.attention.dsa_v1.get_dsa_attn_kv_plan", return_value=initial_plan):
         builder = _make_builder(compressor_ratio=1, num_speculative_tokens=1)
 
-    bad_plan = torch.zeros(bad_shape, dtype=torch.int32)
+    bad_plan = torch.zeros(bad_shape, dtype=bad_dtype)
     metadata_op = MagicMock(return_value=bad_plan)
     plan = _mock_dsa_kv_plan(
         get_dsa_sparse_attn_metadata_op=metadata_op,
