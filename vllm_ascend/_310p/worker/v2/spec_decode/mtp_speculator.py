@@ -37,6 +37,7 @@ from vllm_ascend._310p.worker.v2.spec_utils import (
     prepare_decode_inputs_cpu,
     set_async_mtp_commit,
     set_draft_step_host,
+    update_draft_inputs_cpu,
 )
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata_factory
@@ -356,9 +357,7 @@ class AscendMTPSpeculator310(AscendTargetDependentARSpeculator, MTPSpeculator):
             seq_ub[:num_reqs] = seq_ub[:num_reqs] - rejected[:num_reqs].to(seq_ub.dtype)
 
         assert num_speculative_steps is not None
-        # The captured single-step decode graph writes only to draft_tokens[:, 1]
-        # and does not advance inputs between steps, so keep K>2 draft decode eager.
-        use_full = batch_desc.cg_mode == CUDAGraphMode.FULL and num_speculative_steps <= 2
+        use_full = batch_desc.cg_mode == CUDAGraphMode.FULL
         draft_cg_mode = CUDAGraphMode.FULL if use_full else CUDAGraphMode.NONE
         attn_metadata = None
         slot_mappings_by_layer = None
@@ -392,7 +391,20 @@ class AscendMTPSpeculator310(AscendTargetDependentARSpeculator, MTPSpeculator):
             if use_full:
                 assert self.decode_cudagraph_manager is not None
                 self._pending_draft_attn_metadata = attn_metadata
-                self.decode_cudagraph_manager.run_fullgraph(batch_desc)
+                draft_tokens, hidden_states = self.decode_cudagraph_manager.run_fullgraph(batch_desc)
+                update_draft_inputs_cpu(
+                    draft_tokens,
+                    self.current_draft_step,
+                    hidden_states,
+                    self.draft_tokens,
+                    self.hidden_states,
+                    self.input_buffers,
+                    self.sample_src_positions,
+                    num_reqs,
+                    self.max_model_len,
+                    num_speculative_steps,
+                    advance_draft_positions=self.advance_draft_positions,
+                )
                 if attn_metadata is not None:
                     self._update_decode_attn_metadata(attn_metadata, 1, num_reqs)
             else:
