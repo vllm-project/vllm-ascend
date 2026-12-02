@@ -19,21 +19,28 @@
 
 import inspect
 import logging
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
-from copy import deepcopy
+from copy import copy, deepcopy
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
 from vllm.compilation import breakable_cudagraph
 from vllm.compilation.cuda_graph import CUDAGraphWrapper
-from vllm.config import VllmConfig
+from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
 from vllm.distributed.parallel_state import get_pp_group
 from vllm.distributed.utils import get_distributed_timeout_or_none
 from vllm.logger import logger
+from vllm.model_executor.layers.quantization.online.lm_head import (
+    restore_quantized_lm_heads,
+    share_source_lm_heads,
+)
+from vllm.model_executor.model_loader.reload.inplace import reload_weights
+from vllm.model_executor.model_loader.utils import get_draft_load_config
 from vllm.model_executor.offloader.base import set_offloader
 from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import async_tensor_h2d as async_copy_to_gpu
@@ -404,6 +411,48 @@ class NPUModelRunner(GPUModelRunner):
         if self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
             self._start_dump_data()
         self.model_state.prompt_logprobs_worker = self.prompt_logprobs_worker
+
+    def reload_weights(
+        self,
+        weights_iterator: Iterable[tuple[str, torch.Tensor]] | None = None,
+        weights_path: str | None = None,
+        is_checkpoint_format: bool = True,
+        *,
+        draft_weights_path: str | None = None,
+    ) -> None:
+        """Reload the target and, when requested, the draft checkpoint in place."""
+        if draft_weights_path is None:
+            super().reload_weights(weights_iterator, weights_path, is_checkpoint_format)
+            return
+
+        config = self.vllm_config
+        spec = config.speculative_config
+        if not is_checkpoint_format or spec is None or spec.draft_model_config is None or spec.prefill_context_kv_only:
+            raise ValueError("Draft checkpoint reload requires checkpoint-format weights and an active draft model")
+        if not self.is_last_pp_rank:
+            super().reload_weights(weights_iterator, weights_path, is_checkpoint_format)
+            return
+
+        draft = self.get_draft_model()
+        if draft is None:
+            raise ValueError("No draft model is available for checkpoint reload")
+        draft_config = replace(
+            spec.apply_draft_overrides(config),
+            model_config=copy(spec.draft_model_config),
+            load_config=get_draft_load_config(config),
+            lora_config=None,
+        )
+        with set_current_vllm_config(config):
+            reload_weights(config, self.get_model(), weights_iterator, weights_path, is_checkpoint_format)
+        with self.draft_context(), set_current_vllm_config(draft_config):
+            share_source_lm_heads(draft)
+            try:
+                reload_weights(draft_config, draft, None, draft_weights_path, True)
+            finally:
+                restore_quantized_lm_heads(draft, refresh=False)
+        self.on_target_weights_replaced()
+        self.reset_encoder_cache()
+        self.reset_mm_cache()
 
     @runtime_guard_sample_tokens
     def sample_tokens(self, grammar_output):
