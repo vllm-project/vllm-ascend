@@ -31,6 +31,7 @@ experiment = root / 'experiment'
 experiment.mkdir()
 print(f'Current exp folder: {experiment}', flush=True)
 print(f'write csv to {experiment / "summary.csv"}', flush=True)
+print('Accuracy summary: 67.00', flush=True)
 mode = sys.argv[sys.argv.index('--models') + 1]
 if mode == 'stubborn_custom':
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -92,7 +93,7 @@ def runner(mode="success"):
     return instance
 
 
-def test_rounds_ignore_stale_log_and_wait_past_result_marker(cli):
+def test_rounds_ignore_stale_log_and_wait_past_result_marker(cli, capsys):
     (cli / "output_accuracy.txt").write_text("Current exp folder: /old\nwrite csv to /old/summary.csv\n")
     runs = []
     for _ in range(2):
@@ -107,6 +108,9 @@ def test_rounds_ignore_stale_log_and_wait_past_result_marker(cli):
     assert runs[0].work_dir != runs[1].work_dir
     assert runs[0].stdout_file != runs[1].stdout_file
     assert all(r.stdout_file.exists() for r in runs)
+    output = capsys.readouterr().out
+    assert output.count("Accuracy summary: 67.00") == 2
+    assert "Current exp folder: /old" not in output
 
 
 @pytest.mark.parametrize("mode, message", [("failed", "exited with code 9"), ("error", "Aisbench runtime")])
