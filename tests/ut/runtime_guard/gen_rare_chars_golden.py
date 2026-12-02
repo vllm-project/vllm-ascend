@@ -30,8 +30,26 @@ and the PR description must explain the diff. Never regenerate casually.
 from __future__ import annotations
 
 import json
+import sys
+import types as _types
 from pathlib import Path
 from types import SimpleNamespace
+
+# Break import cycle: rare_chars → runtime_config.__init__ → catalog → rare_chars.
+# Only needed when this module is the first rare_chars importer (python -m).
+_CATALOG = "vllm_ascend.observability.runtime_config.detector_catalog"
+if _CATALOG not in sys.modules:
+    try:  # noqa: SIM105
+        import vllm_ascend.observability.runtime_config.detector_catalog  # noqa: F401
+    except ImportError:
+        _stub = _types.ModuleType(_CATALOG)
+        _stub.DETECTOR_SECTIONS = ()
+        _stub.REGISTERED_DETECTOR_TYPES = ()
+        _stub.DETECTOR_SCHEMAS = ()
+        _stub.build_detector_defaults = lambda: {}
+        _stub.detector_param_keys = lambda: {}
+        _stub.validate_registered_detectors = lambda *_a, **_k: None
+        sys.modules[_CATALOG] = _stub
 
 GOLDEN_PATH = Path(__file__).parent / "golden" / "rare_chars_v1.json"
 

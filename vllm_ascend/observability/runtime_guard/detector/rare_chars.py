@@ -929,12 +929,15 @@ class RareCharsDetector(ConfigBackedDetector):
                 logger.warning("[runtime_guard: rare_chars] finish failed req=%s: %s", req_id, exc)
                 return None
             self._copy_recent(req_state, self._row_batch, row)
+            # G5: attribute the finish incident to the request's real batch
+            # position (0 was wrong under MTP — it pointed at another request).
+            req_idx = self._batch_position_of(req_id)
             return self._incident_from_row(
                 req_state,
                 strict_result=strict_result,
                 monitor_result=monitor_result,
                 req_id=req_id,
-                req_idx=0,
+                req_idx=req_idx if req_idx >= 0 else None,
                 token_id=None,
                 top1=None,
                 chosen=None,
