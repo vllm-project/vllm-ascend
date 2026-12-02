@@ -92,7 +92,9 @@ def test_model_verify_preserves_unpadded_shape(model_launcher, rows):
     assert args["state_indices"] is inputs["state_indices"]
     assert args["query_start_loc"] is inputs["query_start_loc"]
     assert args["q"] is inputs["q"]
-    assert args["z"] is z
+    assert not z.is_contiguous()
+    assert args["z"].shape == z.shape
+    assert args["z"].is_contiguous()
     assert args["norm_weight"] is weight
     assert args["norm_eps"] == 1e-6
 
@@ -124,12 +126,12 @@ def test_unsupported_model_layout_and_norm_raise_before_launch(model_launcher):
 
 def test_model_verify_supports_silu_and_fp32_norm_weight(model_launcher):
     inputs = _inputs(16, 64)
+    z = inputs["v"].contiguous()
     weight_fp32 = torch.empty((128,), dtype=torch.float32, device="meta")
-    out = model_verify.verify_model(
-        **inputs, z=inputs["v"], norm_weight=weight_fp32, norm_eps=1e-6, norm_activation="silu"
-    )
+    out = model_verify.verify_model(**inputs, z=z, norm_weight=weight_fp32, norm_eps=1e-6, norm_activation="silu")
     assert out is inputs["out"]
     assert model_launcher.call_args.kwargs["norm_activation"] == "silu"
+    assert model_launcher.call_args.kwargs["z"] is z
     assert model_launcher.call_args.kwargs["norm_weight"] is weight_fp32
 
 

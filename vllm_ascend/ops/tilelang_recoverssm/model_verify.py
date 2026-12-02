@@ -178,7 +178,10 @@ def verify_model(
     page_table: torch.Tensor | None = None,
     step_meta: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Run the model ABI on A3 with 8 Q/K heads, 24 V heads and head size 128."""
+    """Run the model ABI on A3 with 8 Q/K heads, 24 V heads and head size 128.
+
+    Materialize strided normalization gates before handing them to TileLang.
+    """
     args = dict(
         A_log=A_log,
         a=a,
@@ -247,6 +250,11 @@ def verify_model(
         return out if out is not None else torch.empty_like(v, memory_format=torch.contiguous_format)
     if checkpoint_state.shape[0] * (checkpoint_state.stride(0) // 128) > 2**31:
         raise ValueError("Checkpoint row offsets exceed int32")
+
+    # The fused epilogue can produce incorrect outputs on ACLGraph replay
+    # when the gate is a strided view into a packed projection.
+    if z is not None:
+        z = z.contiguous()
 
     return _run_model_verify(
         **args,
