@@ -53,6 +53,23 @@ json2args() {
   echo "$args"
 }
 
+stop_benchmark_server() {
+  local server_pid=$1
+  local attempt
+
+  kill -TERM -- "-$server_pid" 2>/dev/null || true
+  for ((attempt = 0; attempt < 50; attempt++)); do
+    if ! kill -0 -- "-$server_pid" 2>/dev/null; then
+      break
+    fi
+    sleep 0.1
+  done
+  if kill -0 -- "-$server_pid" 2>/dev/null; then
+    kill -KILL -- "-$server_pid" 2>/dev/null || true
+  fi
+  wait "$server_pid" 2>/dev/null || true
+}
+
 wait_for_server() {
   local server_pid=$1
   local waited=0
@@ -234,7 +251,7 @@ run_serving_tests() {
     # run the server
     echo "Running test case $test_name"
     echo "Server command: $server_command"
-    bash -c "exec $server_command" &
+    setsid bash -c "exec $server_command" &
     server_pid=$!
 
     # wait until the server is alive
@@ -244,7 +261,7 @@ run_serving_tests() {
     else
       echo ""
       echo "vLLM server failed readiness; aborting benchmark $test_name." >&2
-      kill "$server_pid" 2>/dev/null || true
+      stop_benchmark_server "$server_pid"
       return 1
     fi
 
