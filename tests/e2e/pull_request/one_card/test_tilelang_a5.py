@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import json
+from statistics import median
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -230,15 +233,13 @@ def test_custom_op_fake_tensor_and_compile(compilations):
 
 @torch.inference_mode()
 def test_whole_kda_matches_native_with_distinct_cache_pages():
-    from benchmarks.kernels.kda_verify.replay.verify_whole_kda import check_errors, relative_error
-    from benchmarks.kernels.kda_verify.support.inputs import Config, make_inputs
-    from benchmarks.kernels.kda_verify.support.native import Native
+    from tests.kda_verify_utils import KDAConfig, NativeKDAReference, check_errors, make_inputs, relative_error
     from vllm_ascend.ops.tilelang.kda import WholeKDA
 
     torch.npu.set_device(0)
-    config = Config(batch=10, tokens=6)
+    config = KDAConfig(batch=10, tokens=6)
     inputs = make_inputs(config, device="npu", seed=2026)
-    native = Native(config, inputs)
+    native = NativeKDAReference(config, inputs)
     native.accepted.copy_(torch.arange(config.batch, device="npu") % config.tokens + 1)
     native.cs_base[1:, 3:] = torch.randn_like(native.cs_base[1:, 3:]) * 0.25
     native.reset()
@@ -291,3 +292,88 @@ def test_whole_kda_matches_native_with_distinct_cache_pages():
     torch.testing.assert_close(layer.kv_cache[1], checkpoint, rtol=0, atol=0)
     assert conv[0].count_nonzero().item() == 0
     assert correction[0].isnan().all().item() and kg[0].isnan().all().item()
+
+
+@pytest.mark.parametrize("batch", [6, 7, 8])
+@torch.inference_mode()
+def test_kda_verify_projection_latency(batch, monkeypatch, record_property):
+    """850E: pytest -qs tests/e2e/pull_request/one_card/test_tilelang_a5.py -k kda_verify_projection_latency.
+
+    Compare only the serving merged BF16 GEMM, including its input padding and output slice.
+    Each sample times eight forwards in one graph replay. Fail for a slowdown above 5% in
+    at least nine of eleven alternating pairs in each of two measurement windows.
+    """
+    from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+
+    from vllm_ascend.models.glm5next.kda import Glm5NextLinearAttention
+    from vllm_ascend.ops.linear import unquantized_gemm
+    from vllm_ascend.utils import maybe_trans_nz
+
+    torch.npu.set_device(0)
+    device = torch.npu.get_device_name(0)
+    if device != "Ascend950DT_9581":
+        pytest.skip(f"The six-token projection optimization targets Ascend950DT_9581, found {device}")
+    rows, hidden_size, heads, head_dim = batch * 6, 4096, 64, 128
+    width = 3 * heads * head_dim + heads + 2 * head_dim
+    generator = torch.Generator(device="npu").manual_seed(2026)
+    hidden = torch.randn(rows, hidden_size, dtype=torch.bfloat16, device="npu", generator=generator)
+    weight = torch.randn(width, hidden_size, dtype=torch.bfloat16, device="npu", generator=generator)
+    weight = maybe_trans_nz(weight.mul_(hidden_size**-0.5))
+    metadata = Mock(
+        spec=GDNAttentionMetadata, num_actual_tokens=rows, num_spec_decodes=batch, num_prefills=0, num_decodes=0
+    )
+    layer = Glm5NextLinearAttention.__new__(Glm5NextLinearAttention)
+    torch.nn.Module.__init__(layer)
+    expected_rows = rows
+
+    def project(x):
+        assert x.size(0) == expected_rows
+        return unquantized_gemm(x, weight, None), None
+
+    monkeypatch.setattr(layer, "in_proj_qkvbfg_a", project, raising=False)
+    repeats = 8
+    graphs, outputs = [], []
+    for padded in (False, True):
+        expected_rows = 54 if padded else rows
+        layer._pad_verify_projection = padded
+        for _ in range(5):
+            layer._project_qkvbfg_a(hidden, metadata)
+        torch.npu.synchronize()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            for _ in range(repeats):
+                output = layer._project_qkvbfg_a(hidden, metadata)
+        graphs.append(graph)
+        outputs.append(output)
+    for _ in range(5):
+        for graph in graphs:
+            graph.replay()
+    torch.npu.synchronize()
+    torch.testing.assert_close(outputs[1], outputs[0], rtol=0.016, atol=0.002)
+
+    start, end = (torch.npu.Event(enable_timing=True) for _ in range(2))
+    pairs = []
+    for sample in range(22):
+        durations = [0.0, 0.0]
+        for index in (0, 1) if sample % 2 == 0 else (1, 0):
+            start.record()
+            graphs[index].replay()
+            end.record()
+            end.synchronize()
+            durations[index] = start.elapsed_time(end) * 1000 / repeats
+        pairs.append(durations)
+    assert all(duration > 0 for pair in pairs for duration in pair)
+    baseline, padded_us = (median(pair[i] for pair in pairs) for i in range(2))
+    report = json.dumps(
+        {
+            "device": device,
+            "batch": batch,
+            "baseline_us": baseline,
+            "padded_us": padded_us,
+            "delta_pct": 100 * (padded_us / baseline - 1),
+            "pairs_us": pairs,
+        }
+    )
+    record_property("projection_timings", report)
+    print(report)
+    assert not all(sum(p > 1.05 * b for b, p in window) >= 9 for window in (pairs[:11], pairs[11:])), report

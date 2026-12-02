@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
-from benchmarks.kernels.kda_verify.replay.verify_whole_kda import check_errors
+from tests.kda_verify_utils import check_errors
 
 
 @pytest.fixture(scope="module")

@@ -576,6 +576,22 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             and torch.npu.get_device_name(torch.npu.current_device()) == "Ascend950DT_9581"
         )
 
+    def _project_qkvbfg_a(self, hidden_states: torch.Tensor, attn_metadata: object) -> torch.Tensor:
+        num_tokens = hidden_states.size(0)
+        if (
+            self._pad_verify_projection
+            and num_tokens in (36, 42, 48)
+            and isinstance(attn_metadata, GDNAttentionMetadata)
+            and attn_metadata.num_actual_tokens == num_tokens
+            and attn_metadata.num_spec_decodes * 6 == num_tokens
+            and attn_metadata.num_prefills == 0
+            and attn_metadata.num_decodes == 0
+        ):
+            # The 54-row GEMM tile is faster for these full six-token verify batches.
+            padded = torch.nn.functional.pad(hidden_states, (0, 0, 0, 54 - num_tokens))
+            return self.in_proj_qkvbfg_a(padded)[0][:num_tokens]
+        return self.in_proj_qkvbfg_a(hidden_states)[0]
+
     def _dt_bias_weight_loader(self, param, loaded_weight):
         shard_size = param.shape[0]
         default_weight_loader(param, loaded_weight.narrow(0, self.tp_rank * shard_size, shard_size))
@@ -632,21 +648,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         else:
             num_tokens = hidden_states.size(0)
             # One merged GEMM for q, k, v, b, f_a, g_a (replaces 6 separate GEMMs).
-            projection_input = hidden_states
-            if (
-                self._pad_verify_projection
-                and num_tokens in (36, 42, 48)
-                and isinstance(attn_metadata, GDNAttentionMetadata)
-                and attn_metadata.num_actual_tokens == num_tokens
-                and attn_metadata.num_spec_decodes * 6 == num_tokens
-                and attn_metadata.num_prefills == 0
-                and attn_metadata.num_decodes == 0
-            ):
-                # The 54-row GEMM tile is faster for these full six-token verify batches.
-                projection_input = torch.nn.functional.pad(hidden_states, (0, 0, 0, 54 - num_tokens))
-            projected = self.in_proj_qkvbfg_a(projection_input)[0]
-            if projection_input is not hidden_states:
-                projected = projected[:num_tokens]
+            projected = self._project_qkvbfg_a(hidden_states, attn_metadata)
             qkv, beta_raw, f_a, g_a = projected.split(
                 [
                     3 * self.local_projection_size,
