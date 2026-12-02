@@ -428,7 +428,6 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
 
         projection_size = self.head_dim * self.num_heads
         self.local_projection_size = divide(projection_size, self.tp_size)
-        self._pad_verify_projection = self._supports_padded_verify_projection(num_spec)
         projection_tp_size = self.tp_size
         merged_linear_kwargs = {}
         self.projection_tp: KDAInputProjectionTP | None = None
@@ -564,34 +563,6 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         else:
             self._merged_conv_weight.copy_(merged)
 
-    def _supports_padded_verify_projection(self, num_spec: int) -> bool:
-        return (
-            self.use_recoverssm
-            and num_spec == 5
-            and self.tp_size == 1
-            and self.hidden_size == 4096
-            and self.num_heads == 64
-            and hasattr(torch, "npu")
-            and torch.npu.is_available()
-            and torch.npu.get_device_name(torch.npu.current_device()) == "Ascend950DT_9581"
-        )
-
-    def _project_qkvbfg_a(self, hidden_states: torch.Tensor, attn_metadata: object) -> torch.Tensor:
-        num_tokens = hidden_states.size(0)
-        if (
-            self._pad_verify_projection
-            and num_tokens in (36, 42, 48)
-            and isinstance(attn_metadata, GDNAttentionMetadata)
-            and attn_metadata.num_actual_tokens == num_tokens
-            and attn_metadata.num_spec_decodes * 6 == num_tokens
-            and attn_metadata.num_prefills == 0
-            and attn_metadata.num_decodes == 0
-        ):
-            # The 54-row GEMM tile is faster for these full six-token verify batches.
-            padded = torch.nn.functional.pad(hidden_states, (0, 0, 0, 54 - num_tokens))
-            return self.in_proj_qkvbfg_a(padded)[0][:num_tokens]
-        return self.in_proj_qkvbfg_a(hidden_states)[0]
-
     def _dt_bias_weight_loader(self, param, loaded_weight):
         shard_size = param.shape[0]
         default_weight_loader(param, loaded_weight.narrow(0, self.tp_rank * shard_size, shard_size))
@@ -648,7 +619,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         else:
             num_tokens = hidden_states.size(0)
             # One merged GEMM for q, k, v, b, f_a, g_a (replaces 6 separate GEMMs).
-            projected = self._project_qkvbfg_a(hidden_states, attn_metadata)
+            projected = self.in_proj_qkvbfg_a(hidden_states)[0]
             qkv, beta_raw, f_a, g_a = projected.split(
                 [
                     3 * self.local_projection_size,
