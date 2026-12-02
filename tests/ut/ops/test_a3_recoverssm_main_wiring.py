@@ -15,7 +15,6 @@ from vllm_ascend.attention import recoverssm_gdn as recoverssm_gdn_module
 from vllm_ascend.attention.recoverssm_gdn import GDNRecoverSSMCommitContext
 from vllm_ascend.ops.triton.gdn import gdn_recoverssm_commit as commit_module
 from vllm_ascend.ops.triton.mamba import compact_conv_state as compact_module
-from vllm_ascend.worker.v2.kv_connector import MambaCopyKVConnector
 
 _FAKE_TRITON = SimpleNamespace(
     cdiv=lambda a, b: (a + b - 1) // b,
@@ -198,18 +197,14 @@ def test_gdn_recoverssm_commit_uses_hardware_profile_value_tile(
     assert captured["kwargs"]["BV"] == expected_bv
 
 
-def test_mamba_copy_kv_connector_orders_before_finalize_step():
-    events: list[str] = []
-    inner = SimpleNamespace(
-        pre_forward=lambda *args, **kwargs: events.append("inner_pre"),
-        finish_forward=lambda: events.append("finish"),
-        finalize_step=lambda: events.append("inner_finalize"),
+def test_verify_norm_custom_op_registered_in_splitting_ops_and_mooncake_push():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[3]
+    platform_src = (root / "vllm_ascend/platform.py").read_text(encoding="utf-8")
+    assert '"vllm::ascend_qwen_gdn_verify_norm"' in platform_src
+    mooncake_src = (root / "vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/base_worker.py").read_text(
+        encoding="utf-8"
     )
-    wrapper = MambaCopyKVConnector(
-        inner,
-        copy_mamba_state=lambda: events.append("copy_mamba"),
-        before_finalize_step=lambda: events.append("wait_recovery"),
-    )
-    wrapper.pre_forward(SimpleNamespace())
-    wrapper.finalize_step()
-    assert events == ["inner_pre", "copy_mamba", "wait_recovery", "inner_finalize"]
+    assert "decode_local_replay_pull" in mooncake_src
+    assert "decode_local_replay_push" in mooncake_src

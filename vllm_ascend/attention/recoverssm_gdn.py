@@ -16,7 +16,7 @@ from vllm_ascend.ops.triton.mamba.prepare_commit_plan import prepare_commit_plan
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 
 GDN_PAGE_COUNT = 3  # conv, checkpoint, packed FP32 replay
-A3_TILELANG_BACKENDS = frozenset({"a3_tilelang", "a3_tilelang_cube"})
+A3_TILELANG_BACKENDS = frozenset({"a3_tilelang"})
 
 
 def resolve_gdn_recoverssm_backend_name(vllm_config: Any = None) -> str:
@@ -43,7 +43,7 @@ def load_a3_tilelang_recoverssm_ops():
         )
     except ImportError as exc:
         raise ImportError(
-            "gdn_recoverssm_backend in {'a3_tilelang', 'a3_tilelang_cube'} requires vllm_ascend.ops.tilelang_recoverssm"
+            "gdn_recoverssm_backend='a3_tilelang' requires vllm_ascend.ops.tilelang_recoverssm"
         ) from exc
     return verify_model, wrap_commit, wrap_compact, prepare_verify_exp_a_log
 

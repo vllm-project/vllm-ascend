@@ -9,9 +9,8 @@ entries:
     hardware: [A3]
   - category: bugfix
     text: >-
-      Fixed A3 GDN RecoverSSM Triton tile limits (`compact_conv_state` UB
-      overflow on 9-step PLE histories and `gdn_recoverssm_commit` CANN 9.3
-      stalls at `BV>=64`) and allowed PD-disaggregated Mooncake decode nodes
-      with `--use-replayssm` to pair with prefill nodes that keep RecoverSSM
-      disabled.
+      Fixed Ascend A3 GDN RecoverSSM Triton kernel compilation/tiling issues for
+      long convolution histories and CANN 9.3, and allowed PD-disaggregated
+      Mooncake decode nodes with `--use-replayssm` to pair with prefill nodes
+      that keep RecoverSSM disabled (both pull and push transfer modes).
     hardware: [A3]

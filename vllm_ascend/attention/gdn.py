@@ -635,9 +635,12 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
 
         fuse_verify_norm = (
             getattr(self, "_gdn_recoverssm_backend", None) in A3_TILELANG_BACKENDS
+            and z.dtype == torch.bfloat16
+            and self.head_v_dim == 128
             and getattr(self.norm, "activation", None) in ("sigmoid", "silu", "swish")
             and getattr(self.norm, "norm_before_gate", True)
             and getattr(self.norm, "group_size", None) in (None, self.head_v_dim)
+            and self.norm.weight.shape == (128,)
             and self.norm.weight.dtype in (torch.bfloat16, torch.float32)
         )
         if fuse_verify_norm:

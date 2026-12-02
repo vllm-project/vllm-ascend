@@ -37,7 +37,7 @@ The following table lists additional configuration options available in vLLM Asc
 | Name                                | Type | Default | Description                                                                                               |
 |-------------------------------------|------|---------|-----------------------------------------------------------------------------------------------------------|
 | `xlite_graph_config`                | dict | `{}`    | Configuration options for Xlite graph mode                                                                |
-| `gdn_recoverssm_backend`            | str  | `"triton"` | Execution provider for GDN RecoverSSM (`--use-replayssm`): `"triton"`, `"a3_tilelang"`, or `"a3_tilelang_cube"`. Selecting `"a3_tilelang"` or `"a3_tilelang_cube"` requires Ascend A3 and the optional `vllm_ascend.ops.tilelang_recoverssm` package. |
+| `gdn_recoverssm_backend`            | str  | `"triton"` | Execution provider for GDN RecoverSSM (`--use-replayssm`): `"triton"` or `"a3_tilelang"`. Selecting `"a3_tilelang"` requires Ascend A3 and the optional `vllm_ascend.ops.tilelang_recoverssm` package. |
 | `finegrained_tp_config`             | dict | `{}`    | Configuration options for fine-grained tensor parallelism. See [Fine-Grained Tensor Parallelism](../feature_guide/Fine_grained_TP.md). |
 | `kv_trace`                  | dict | `{}`    | Per-engine KV cache address diagnostics for Model Runner V2. `enabled` defaults to `false`; `action` accepts `"log"` (default) or `"raise"`. See [KV Trace](../feature_guide/kv_trace.md). |
 | `ascend_compilation_config`         | dict | `{}`    | Configuration options for Ascend compilation                                                              |

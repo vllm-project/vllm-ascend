@@ -59,12 +59,9 @@ class MambaCopyKVConnector(KVConnector):
         self,
         connector: KVConnector,
         copy_mamba_state: Callable[[], None] | None = None,
-        *,
-        before_finalize_step: Callable[[], None] | None = None,
     ) -> None:
         self._connector = connector
         self._copy_mamba_state = copy_mamba_state
-        self._before_finalize_step = before_finalize_step
 
     def pre_forward(self, scheduler_output: "SchedulerOutput", *args: Any, **kwargs: Any) -> None:
         self._connector.pre_forward(scheduler_output, *args, **kwargs)
@@ -75,8 +72,6 @@ class MambaCopyKVConnector(KVConnector):
         self._connector.finish_forward()
 
     def finalize_step(self) -> None:
-        if self._before_finalize_step is not None:
-            self._before_finalize_step()
         self._connector.finalize_step()
 
     def post_forward(self, finished_req_ids: set[str], *args: Any, **kwargs: Any) -> "KVConnectorOutput | None":

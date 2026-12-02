@@ -709,7 +709,7 @@ class AscendConfig:
     # Runtime object constructed in init_ascend_config (not from additional_config dict).
     runtime_config: Any = None
     mc2_comm_alg: Literal["", "fullmesh", "hierarchy", "fullmesh_v2"] = ""
-    gdn_recoverssm_backend: Literal["triton", "a3_tilelang", "a3_tilelang_cube"] = "triton"
+    gdn_recoverssm_backend: Literal["triton", "a3_tilelang"] = "triton"
 
     # ---- A-family (envs fallback): default = envs module value, before-validator injects ----
     enable_fused_mc2: int = 0
