@@ -783,9 +783,11 @@ def test_full_decode_request_layout_is_token_sized_only_without_drafts():
     # Speculative (MTP/Eagle3) decode slots carry more than one token, so
     # request metadata must stay at the request extent (not the token extent).
     assert manager._full_decode_requests_are_token_sized(draft_decode_batch) is False
-    assert manager._full_decode_requests_are_token_sized(zero_budget_batch) is False
+    assert manager._full_decode_requests_are_token_sized(zero_budget_batch) is True
     assert manager._full_decode_requests_are_token_sized(prefill_batch) is False
     assert manager._full_decode_requests_are_token_sized(short_prefill_batch) is True
+    manager.uses_v41_adaptive_decode = True
+    assert manager._full_decode_requests_are_token_sized(zero_budget_batch) is False
 
     manager.vllm_config = _make_pcp_config(CUDAGraphMode.NONE)
     assert manager._full_decode_requests_are_token_sized(decode_batch) is False
@@ -2295,11 +2297,12 @@ def test_local_request_capacity_comes_from_pcp_input_buffers(capacity):
 
 @pytest.mark.parametrize("mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY])
 @pytest.mark.parametrize("rank", [0, 1])
-def test_adaptive_verification_replicates_decode(mode, rank):
+@pytest.mark.parametrize("model_type", ["deepseek_v41", "deepseek_v41_text", "deepseek_v4.1", "deepseek_v4.1_text"])
+def test_adaptive_verification_replicates_decode(mode, rank, model_type):
     config = _make_pcp_config(
         mode, speculative_config=SimpleNamespace(method="dspark", enable_adaptive_verification=True)
     )
-    config.model_config.hf_text_config.model_type = "deepseek_v41"
+    config.model_config.hf_text_config.model_type = model_type
     manager = _make_factory_pcp_manager(config, rank)
     assert manager.uses_v41_adaptive_decode
     assert not manager.is_decode_sharded

@@ -13,7 +13,6 @@ from vllm.forward_context import get_forward_context
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
 
 from vllm_ascend.attention import dsa_v41 as v41
-from vllm_ascend.attention.context_parallel.common_cp import uses_v41_dspark_adaptive_verification
 from vllm_ascend.attention.context_parallel.dsa_cp import (
     AscendDSAPCPMetadataBuilder,
 )
@@ -35,6 +34,7 @@ from vllm_ascend.attention.utils import (
 from vllm_ascend.core.kv_cache_interface import get_kv_cache_compression_ratio
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa, get_full_cos_and_sin_dsa_for_layer
+from vllm_ascend.utils import uses_v41_dspark_adaptive_verification
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, wait_for_device_metadata
 
 
@@ -268,9 +268,9 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
         self._pcp_world_size = vllm_config.parallel_config.prefill_context_parallel_size
         self.use_pcp = self._pcp_world_size > 1
         self._pcp_rank = get_pcp_group().rank_in_group
+        self._uses_v41_adaptive_decode = uses_v41_dspark_adaptive_verification(vllm_config)
         self._is_decode_sharded = (
-            vllm_config.parallel_config.pcp_shard_decode_requests
-            and not uses_v41_dspark_adaptive_verification(vllm_config)
+            vllm_config.parallel_config.pcp_shard_decode_requests and not self._uses_v41_adaptive_decode
         )
         self._max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         self._hidden_restore_idx_buffer = torch.empty(self._max_tokens, dtype=torch.int64, device=device)
@@ -508,8 +508,8 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
         has_prefill, needs_global_metadata = mode
         # V4.1 varlen replay keeps the admitted prefix followed by empty
         # request rows. Uniform PCP padding can move those offsets backward.
-        restore_graph_offsets = full_graph_mode and (
-            self._is_decode_sharded or getattr(pcp_context.global_batch, "max_query_len", None) is None
+        restore_graph_offsets = full_graph_mode and not (
+            self._uses_v41_adaptive_decode and getattr(pcp_context.global_batch, "max_query_len", None) is not None
         )
         self._global_builder.take_device_metadata_tasks()
 

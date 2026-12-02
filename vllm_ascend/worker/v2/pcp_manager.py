@@ -36,10 +36,9 @@ from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
 from vllm.v1.worker.utils import AttentionGroup
 
-from vllm_ascend.attention.context_parallel.common_cp import uses_v41_dspark_adaptive_verification
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask, has_requests_to_run_as_prefill
 from vllm_ascend.ops.rotary_embedding import update_cos_sin
-from vllm_ascend.utils import get_max_replicated_pcp_prefill
+from vllm_ascend.utils import get_max_replicated_pcp_prefill, uses_v41_dspark_adaptive_verification
 from vllm_ascend.worker.v2.attn_utils import build_attn_state
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 
@@ -448,7 +447,7 @@ class AscendPCPManager(PCPManager):
             not has_requests_to_run_as_prefill(global_batch)
             and self.vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
             and global_batch.num_draft_tokens == 0
-            and (getattr(global_batch, "max_query_len", None) or 1) == 1
+            and not (self.uses_v41_adaptive_decode and getattr(global_batch, "max_query_len", None) is not None)
         )
 
     def partition_batch(

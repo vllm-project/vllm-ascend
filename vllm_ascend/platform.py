@@ -54,6 +54,7 @@ from vllm_ascend.utils import (
     ASCEND_QUANTIZATION_METHOD,
     COMPILATION_PASS_KEY,
     COMPRESSED_TENSORS_METHOD,
+    DEEPSEEK_V41_MODEL_TYPES,
     FP8_METHOD,
     dsv4_skips_indexer_topk,
     get_dsv4_compress_ratio,
@@ -67,6 +68,7 @@ from vllm_ascend.utils import (
     pad_num_tokens,
     refresh_block_size,
     update_cudagraph_capture_sizes,
+    uses_v41_dspark_adaptive_verification,
     enable_sp,
 )
 
@@ -2494,12 +2496,12 @@ def _get_deepseek_v4_variant(model_config: ModelConfig) -> str | None:
         getattr(hf_text_config, "model_type", None),
     }
 
-    if model_types & {
-        "deepseek_v4.1",
-        "deepseek_v4.1_text",
-        "deepseek_v41",
-        "deepseek_v41_text",
-    }:
+    # DSpark can override the instance model_type while retaining the V4.1 config class.
+    v41_model_types = model_types | {
+        getattr(type(hf_config), "model_type", None),
+        getattr(type(hf_text_config), "model_type", None),
+    }
+    if v41_model_types & DEEPSEEK_V41_MODEL_TYPES:
         return "V4.1"
 
     if "deepseek_v4" not in model_types:
@@ -2525,7 +2527,7 @@ def _validate_deepseek_v41_adaptive_config(vllm_config: VllmConfig) -> None:
     dcp_size = parallel.decode_context_parallel_size
     # V4.1 DSpark supports PCP via replicated adaptive decode. Other methods
     # still use the original V4.1 context-parallelism restriction.
-    if dcp_size > 1 or (pcp_size > 1 and spec.method != "dspark"):
+    if dcp_size > 1 or (pcp_size > 1 and not uses_v41_dspark_adaptive_verification(vllm_config)):
         raise ValueError(
             f"DeepSeek V4.1 adaptive verification on Ascend is unsupported with PCP={pcp_size}, DCP={dcp_size} "
             f"and method={spec.method}. Use --decode-context-parallel-size 1 and "
