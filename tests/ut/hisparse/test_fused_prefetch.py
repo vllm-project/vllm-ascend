@@ -13,35 +13,22 @@ from vllm.v1.hisparse.runtime import HiSparseCacheHandle, HiSparseRuntime
 
 from vllm_ascend.attention import sfa_hisparse
 from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl
-from vllm_ascend.hisparse import cache_ops, fused_prefetch
+from vllm_ascend.hisparse import cache_ops
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
-
-
-@pytest.mark.parametrize(
-    "kind,architecture,supported",
-    [
-        ("glm_moe_dsa", "GlmMoeDsaForCausalLM", True),
-        ("glm_moe_dsa", "GlmMoeDsaNextNForCausalLM", False),
-        ("glm_moe_dsa", "Glm5NextForCausalLM", False),
-        ("deepseek_v32", "DeepseekV32ForCausalLM", False),
-    ],
-)
-def test_model_scope(kind, architecture, supported):
-    config = SimpleNamespace(model_type=kind, architectures=[architecture])
-    assert fused_prefetch.model_supported(config) is supported
 
 
 @pytest.mark.parametrize(
     "case", ["eligible", "off", "other-hardware", "mtp", "other-spec", "pcp", "int8", "other-model", "no-kernel"]
 )
 def test_constructor_selects_registered_operator_only_on_supported_configuration(case, monkeypatch):
-    cfg = SimpleNamespace(model_type="glm_moe_dsa", architectures=["GlmMoeDsaForCausalLM"])
-    root_model = (
-        SimpleNamespace(model_type="glm5_next", architectures=["Glm5NextForCausalLM"]) if case == "other-model" else cfg
+    cfg = (
+        SimpleNamespace(model_type="deepseek_v32", architectures=["DeepseekV32ForCausalLM"])
+        if case == "other-model"
+        else SimpleNamespace(model_type="glm_moe_dsa", architectures=["GlmMoeDsaForCausalLM"])
     )
     parallel = SimpleNamespace(decode_context_parallel_size=1)
     config = SimpleNamespace(
-        model_config=SimpleNamespace(hf_config=root_model, hf_text_config=cfg),
+        model_config=SimpleNamespace(hf_config=cfg, hf_text_config=cfg),
         speculative_config=(
             SimpleNamespace(method="mtp" if case == "mtp" else "dspark", num_speculative_tokens=1)
             if case in ("mtp", "other-spec")
@@ -81,7 +68,8 @@ def test_constructor_selects_registered_operator_only_on_supported_configuration
     impl = AscendHiSparseImpl(index_group_builder=builder)
     if case != "no-kernel":
         namespace.FusedPrefetchSFA = object()
-    assert impl._fused_prefetch_op is (namespace.FusedPrefetchSFA if case in ("eligible", "mtp") else None)
+    expected_op = namespace.FusedPrefetchSFA if case in ("eligible", "mtp", "other-model") else None
+    assert impl._fused_prefetch_op is expected_op
     assert impl._fused_decode_query_len == (1 if config.speculative_config is None else 2)
 
 
@@ -108,7 +96,7 @@ def test_decode_scope(requests, rows, padded_rows, prefills, query_len, max_quer
     )
     query = torch.empty((padded_rows, 8, 512), dtype=torch.bfloat16)
     logical = torch.empty((padded_rows, 2048), dtype=torch.int32)
-    assert fused_prefetch.decode_supported(metadata, query, logical, max_query_len=max_query_len) is supported
+    assert sfa_hisparse.decode_supported(metadata, query, logical, max_query_len=max_query_len) is supported
 
 
 def test_plan_must_be_the_actual_resolver_slice():
@@ -119,20 +107,20 @@ def test_plan_must_be_the_actual_resolver_slice():
         swap_device_physical_rows=physical.clone(),
         swap_counts=torch.zeros(8, dtype=torch.int32),
     )
-    plan = fused_prefetch.compact_plan(physical[3:5], shared)
+    plan = sfa_hisparse.compact_plan(physical[3:5], shared)
     for actual, parent in zip(
         plan, (shared.swap_host_physical_rows, shared.swap_device_physical_rows, shared.swap_counts)
     ):
-        assert fused_prefetch.same_view(actual, parent[3:5])
-    assert fused_prefetch.compact_plan(physical[3:5].clone(), shared) is None
-    assert fused_prefetch.compact_plan(physical[3:5, 1:], shared) is None
+        assert cache_ops.same_view(actual, parent[3:5])
+    assert sfa_hisparse.compact_plan(physical[3:5].clone(), shared) is None
+    assert sfa_hisparse.compact_plan(physical[3:5, 1:], shared) is None
 
 
 def test_shared_slab_pages():
     slab = torch.empty((3, 4, 128, C8_ROW_BYTES), dtype=torch.uint8)
-    assert fused_prefetch.disjoint_pages(slab[:, 1], slab[:, 2])
-    assert not fused_prefetch.disjoint_pages(slab[:, 1], slab[:, 1])
-    assert not fused_prefetch.disjoint_pages(slab[:, 1, 1:], slab[:, 1, :-1])
+    assert sfa_hisparse.disjoint_pages(slab[:, 1], slab[:, 2])
+    assert not sfa_hisparse.disjoint_pages(slab[:, 1], slab[:, 1])
+    assert not sfa_hisparse.disjoint_pages(slab[:, 1, 1:], slab[:, 1, :-1])
 
 
 @pytest.fixture
@@ -175,6 +163,7 @@ def schedule(monkeypatch, request):
         handle.prefetch_decode_group = True
         handles.append(handle)
     index = SimpleNamespace(
+        has_indexer=True,
         caches=handles,
         cache=handles.__getitem__,
         set_logical_topk_ready=Mock(),
@@ -188,7 +177,7 @@ def schedule(monkeypatch, request):
         if prefetch is not None:
             target, plan = prefetch
             edges.append(runtimes.index(target))
-            target.cache_ops.completed_prefetch = fused_prefetch.CompletedPrefetch(
+            target.cache_ops.completed_prefetch = cache_ops.CompletedPrefetch(
                 (target.host_cache, target.hot.cache, *plan), stream
             )
         return query
@@ -233,29 +222,45 @@ def schedule(monkeypatch, request):
     )
 
 
-@pytest.mark.parametrize("fallback", [None, "missing-op", "draft", "no-followers", "alias"])
-def test_leader_and_three_followers(schedule, fallback):
+@pytest.mark.parametrize(
+    "group_size,fallback",
+    [
+        (1, None),
+        (2, None),
+        (4, None),
+        (4, "missing-op"),
+        (4, "draft"),
+        (4, "alias"),
+        (4, "no-indexer"),
+    ],
+)
+def test_follower_prefetch_dispatch(schedule, group_size, fallback):
     s = schedule
+    active_handles = s.handles[:group_size]
+    s.index.caches = active_handles
+    s.group.followers = [handle.runtime for handle in active_handles[1:]]
+
     if fallback == "missing-op":
         for layer in s.layers:
             layer._fused_prefetch_op = None
     elif fallback == "draft":
-        s.handles[2].draft_layer = True
-    elif fallback == "no-followers":
-        s.group.followers = []
-        s.index.caches = s.handles[:1]
+        active_handles[-1].draft_layer = True
     elif fallback == "alias":
-        s.handles[1].runtime.hot.cache = s.handles[0].runtime.hot.cache
+        active_handles[1].runtime.hot.cache = active_handles[0].runtime.hot.cache
+    elif fallback == "no-indexer":
+        s.index.has_indexer = False
 
-    for i in range(len(s.index.caches)):
+    for i in range(group_size):
         output = s.run(i)
         assert torch.all(output[:2] == 1)
         assert torch.all(output[2:] == 0)
-    assert s.handles[0].prefetch_decode_group
-    assert s.launches.call_args_list[0].args[0] == s.handles[0].runtime.host_cache.data_ptr()
-    assert s.launches.call_count == (len(s.index.caches) if fallback else 1)
-    assert s.edges == ([] if fallback else [1, 2, 3])
-    assert all(h.runtime.cache_ops.completed_prefetch is None for h in s.handles)
+
+    expected_edges = list(range(1, group_size)) if fallback is None else []
+    assert s.edges == expected_edges
+    assert active_handles[0].prefetch_decode_group
+    assert s.launches.call_args_list[0].args[0] == active_handles[0].runtime.host_cache.data_ptr()
+    assert s.launches.call_count == (1 if expected_edges else group_size)
+    assert all(handle.runtime.cache_ops.completed_prefetch is None for handle in active_handles)
 
 
 @pytest.mark.parametrize("schedule", [(32, 2), (32, 5)], indirect=True)

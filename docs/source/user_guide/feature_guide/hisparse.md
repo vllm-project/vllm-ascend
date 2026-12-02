@@ -20,15 +20,21 @@ together before evicting Hot rows.
 
 ### Fused cross-layer refill on Ascend 950
 
-For GLM-5.2 and GLM-5.3 checkpoints with four-layer index-sharing groups,
-set `enable_hisparse_fused_prefetch_sfa` to `true` in `--additional-config`
-to opt in to local follower KV prefetch during decode. The default is `false`.
+To enable cross-layer KV prefetch for compatible HiSparse index-sharing groups
+on Ascend 950, set `enable_hisparse_fused_prefetch_sfa` to `true` in
+`--additional-config`. The default is `false`.
 
-In an eligible group the leader refills its own Hot cache through Triton.
-The current layer's quantized sparse attention then copies the next follower's
-missing Host rows into that follower's local Hot cache. A four-layer group
-uses this operation on its first three layers. The last follower runs ordinary
-attention. Each TP rank uses its own KV mapping.
+An eligible group has an index-producing leader and at least one follower
+that reuses its TopK indices. The current layer's read pages and the next
+follower's write pages must be disjoint.
+
+The leader refills its own Hot cache through Triton. A fused call runs the
+current layer's quantized sparse attention and copies missing Host rows into
+the next follower's local Hot cache. The last follower runs ordinary attention.
+Each TP rank uses its own KV mapping.
+
+For example, GLM-5.2 and GLM-5.3 checkpoints with four-layer index-sharing
+groups can use the fused call on the first three layers of each eligible group.
 
 This path targets pure decode on Ascend 950, with BF16 queries, FP8 E4M3FN
 packed KV including RoPE, TopK 2048 and up to 32 requests. With MTP, it also

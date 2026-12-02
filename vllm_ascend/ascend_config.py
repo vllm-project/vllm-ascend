@@ -673,7 +673,7 @@ class AscendConfig:
         )
     )
     enable_prefill_mc2: bool = False
-    # Fuse three local GLM HiSparse follower refills into the preceding decode QSFA.
+    # Fuse the next HiSparse follower's local KV refill with decode QSFA.
     enable_hisparse_fused_prefetch_sfa: bool = False
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False

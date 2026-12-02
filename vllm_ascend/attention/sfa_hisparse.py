@@ -29,13 +29,19 @@ from vllm_ascend.attention.sfa_v1 import (
 )
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.utils import all_gather_async
-from vllm_ascend.hisparse import cache_ops, fused_prefetch
+from vllm_ascend.hisparse import cache_ops
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.hisparse.pcp import hisparse_write_target, prepare_pcp_query_metadata, prepare_pcp_query_states
 from vllm_ascend.ops.triton.hisparse import _TRITON_SCATTER_MIN_REPRESENTATIVES, scatter_min_representatives
 
 # Bound the temporary D2D packing workspace independently of prefill length.
 _ATTENTION_CHUNK_ROWS = 32
+_MAX_DECODE_REQUESTS = 32
+# The packed QSFA tiling and compact prefetch count buffer both support 1024 rows.
+_MAX_DECODE_ROWS = 1024
+_TOPK = 2048
+# The 950 MIX kernel assigns four 1:2 AIC/AIV groups to H2D.
+PREFETCH_CUBE_GROUPS = 4
 
 
 def finish_hisparse_kv_update(cache, metadata) -> None:
@@ -60,6 +66,91 @@ def finish_hisparse_kv_update(cache, metadata) -> None:
         and get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.FULL
     ):
         cache.submit_layer_mirror()
+
+
+def decode_supported(metadata, query: torch.Tensor, logical: torch.Tensor, *, max_query_len: int) -> bool:
+    rows = metadata.num_decode_tokens
+    # MTP verification appends query rows per request. On FULL graph capture,
+    # the bucket can include padding that the resolver masks on replay.
+    row_limit = min(_MAX_DECODE_ROWS, _MAX_DECODE_REQUESTS * max_query_len)
+    return (
+        metadata.num_prefills == 0
+        and 1 <= metadata.num_decodes <= min(rows, _MAX_DECODE_REQUESTS)
+        and 1 <= metadata.max_query_len <= max_query_len
+        and 1 <= rows <= row_limit
+        and query.dtype == torch.bfloat16
+        and query.ndim == 3
+        and query.size(0) >= rows
+        and 1 <= query.size(1) <= 64
+        and query.size(2) == 512
+        and logical.ndim == 2
+        and logical.shape[0] >= rows
+        and logical.shape[1] == _TOPK
+    )
+
+
+def disjoint_pages(left: torch.Tensor, right: torch.Tensor) -> bool:
+    """Prove disjointness of strided page lanes, including interleaved HMA allocations."""
+    if left.device != right.device:
+        return False
+    spans = []
+    for tensor in (left, right):
+        if (
+            tensor.ndim != 3
+            or min(tensor.shape) <= 0
+            or tensor.stride(2) != 1
+            or tensor.stride(1) != tensor.size(2)
+            or tensor.stride(0) < tensor.size(1) * tensor.size(2)
+        ):
+            return False
+        stride = tensor.stride(0) * tensor.element_size()
+        page = tensor.size(1) * tensor.size(2) * tensor.element_size()
+        start = tensor.data_ptr()
+        spans.append((start, start + (tensor.size(0) - 1) * stride + page, stride, page))
+    (a, a_end, a_stride, a_page), (b, b_end, b_stride, b_page) = spans
+    if a_end <= b or b_end <= a:
+        return True
+    period = math.gcd(a_stride, b_stride)
+    offset = (b - a) % period
+    return a_page <= offset and offset + b_page <= period
+
+
+
+def group_supported(group) -> bool:
+    handles = group.caches
+    if not group.has_indexer or len(handles) < 2 or any(cache.draft_layer for cache in handles):
+        return False
+    runtime_group = handles[0].runtime.index_group
+    if [cache.runtime for cache in handles] != [runtime_group.leader, *runtime_group.followers]:
+        return False
+    for reader, target in zip(handles, handles[1:]):
+        hot = target.runtime.hot.cache
+        if (
+            hot.dtype != torch.float8_e4m3fn
+            or hot.ndim != 3
+            or hot.size(2) != C8_ROW_BYTES
+            or not disjoint_pages(reader.runtime.hot.cache, hot)
+            or (reader.view is None and reader.block_table is not None)
+            or (reader.view is not None and not disjoint_pages(reader.view.cache, hot))
+        ):
+            return False
+    return True
+
+
+def compact_plan(physical: torch.Tensor, shared):
+    """Match the actual slice returned by Core, including its native decode row offset."""
+    parent = shared.physical_topk_indices
+    if physical.ndim != 2 or parent.ndim != 2 or parent.stride(0) <= 0:
+        return None
+    first, remainder = divmod(physical.storage_offset() - parent.storage_offset(), parent.stride(0))
+    stop = first + physical.size(0)
+    if remainder or first < 0 or stop > parent.size(0) or not cache_ops.same_view(physical, parent[first:stop]):
+        return None
+    return (
+        shared.swap_host_physical_rows[first:stop],
+        shared.swap_device_physical_rows[first:stop],
+        shared.swap_counts[first:stop],
+    )
 
 
 class _PrefillSourceSelection(TorchFunctionMode):
@@ -217,14 +308,6 @@ class AscendHiSparseImpl(AscendSFAImpl):
 
     _enable_fused_prefetch = False
 
-    @cached_property
-    def _fused_prefetch_op(self):
-        # The HiSparse backend loads the DMA extension when binding the caches.
-        # Resolve the op at first attention dispatch, after that registration.
-        if self._enable_fused_prefetch:
-            return getattr(torch.ops._C_ascend, "FusedPrefetchSFA", None)
-        return None
-
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         if self.enable_sparse_sfa_turboquant:
@@ -264,8 +347,6 @@ class AscendHiSparseImpl(AscendSFAImpl):
             and get_current_hardware_profile().supports(HardwareCapability.HISPARSE_FUSED_PREFETCH_SFA)
             and self.enable_sparse_sfa_c8
             and self.c8_cache_dtype == torch.float8_e4m3fn
-            and fused_prefetch.model_supported(self.vllm_config.model_config.hf_config)
-            and fused_prefetch.model_supported(self.vllm_config.model_config.hf_text_config)
             and (spec is None or spec.method == "mtp")
             and not self.pcp_enabled
         )
@@ -277,6 +358,11 @@ class AscendHiSparseImpl(AscendSFAImpl):
             self.vllm_config.compilation_config.max_cudagraph_capture_size or 0,
         )
         self._kv_staging_capacity = (max_rows + 127) // 128 * 128
+
+    @cached_property
+    def _fused_prefetch_op(self):
+        # Resolve lazily because cache binding registers the custom op.
+        return getattr(torch.ops._C_ascend, "FusedPrefetchSFA", None) if self._enable_fused_prefetch else None
 
     def _fused_preprocess_type(self):
         # Reuse SFA's supported quantization/weight preparation. The HiSparse
@@ -592,10 +678,10 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 hot.size(0) * hot.size(1),
                 hot.size(1),
                 hot.stride(0),
-                fused_prefetch.PREFETCH_CUBE_GROUPS,
+                PREFETCH_CUBE_GROUPS,
             )
             # Publish only after the H2D + QSFA kernel is on this stream.
-            target.cache_ops.completed_prefetch = fused_prefetch.CompletedPrefetch(
+            target.cache_ops.completed_prefetch = cache_ops.CompletedPrefetch(
                 (host, hot, *plan), torch.accelerator.current_stream()
             )
             return result
@@ -769,7 +855,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
                     ops.completed_prefetch = None
         if (
             index + 1 >= len(self.index_group.caches)
-            or not fused_prefetch.decode_supported(metadata, query, logical, max_query_len=self._fused_decode_query_len)
+            or not decode_supported(metadata, query, logical, max_query_len=self._fused_decode_query_len)
             or query_rope is None
             or query_rope.shape != (*query.shape[:-1], 64)
             or query_rope.dtype != query.dtype
@@ -780,7 +866,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
             cache = self.hisparse_cache
             return (
                 cache.prefetch_decode_group or cache.dummy_batch or metadata.hisparse_for_capture
-            ) and fused_prefetch.group_supported(self.index_group)
+            ) and group_supported(self.index_group)
         # Only continue a chain that its leader qualified for this forward.
         return self.hisparse_cache.runtime.cache_ops.completed_prefetch is not None
 
@@ -831,7 +917,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
                     cache.prefetch_decode_group = original_prefetch
             prefetch = None
             if fuse_next:
-                plan = fused_prefetch.compact_plan(physical, cache.runtime.index_group.shared_topk)
+                plan = compact_plan(physical, cache.runtime.index_group.shared_topk)
                 if plan is not None:
                     prefetch = (self.index_group.cache(self.index_group_index + 1).runtime, plan)
             lengths = None
