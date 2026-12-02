@@ -143,6 +143,8 @@ Contributors and reviewers must check:
 - 950PR&950DT Products kernel design: Cube/Vector (`T.SimtVF`/`T.SimdVF`) split, L0C-to-UB (`T.dual_copy`) vs workspace staging, persistent workspace allocation, and JIT specialization and recompilation risks.
 - Lazy compiler imports (`HAS_TILELANG` for package detection), `AscendTileLangJitKernel` registration in the active `JitWarmupRegistry` window, and reuse of the same wrapper for runtime calls.
 
+For warmup integration or changes, read [TileLang JIT warmup on Ascend](docs/source/developer_guide/Design_Documents/tilelang_jit_warmup.md) for the startup flow, registration locations, and validation steps.
+
 ---
 
 ## NPU-Specific Considerations
