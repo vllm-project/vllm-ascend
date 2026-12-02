@@ -623,3 +623,57 @@ def test_warmup_builds_table_outside_feed_lock():
         assert det.warmup_failed is True  # failure still latches (fail closed)
     finally:
         RequestGuardStore.reset_for_tests()
+
+
+def test_finish_incident_req_idx_matches_batch_position():
+    """G5: finish incidents must attribute the request's real batch slot."""
+    import threading
+
+    from vllm_ascend.observability.runtime_guard.detector.rare.result import Result
+    from vllm_ascend.observability.runtime_guard.detector.rare_chars import (
+        RareCharsSession,
+    )
+
+    det = object.__new__(RareCharsDetector)
+    det._lock = threading.RLock()
+    det._session = RareCharsSession()
+    det._runner = SimpleNamespace(
+        tp_rank=0,
+        input_batch=SimpleNamespace(req_ids=["a", "b", "c"]),
+        runtime_guard=None,
+    )
+    det._copy_recent = lambda *a: None  # type: ignore[method-assign]
+    sess = det._session
+    sess.states["b"] = RareCharsReqState()
+    sess.row_by_req["b"] = 0
+    sess.row_batch = MagicMock()
+    sess.row_batch.finish_row.return_value = Result(is_ill=True, reason="bad_utf8", fired_at=1)
+    sess.row_batch.monitor_at.return_value = Result()
+
+    alert = det.finish_request("b")
+
+    assert alert is not None
+    assert alert.detail["req_idx"] == 1  # "b" sits at index 1, not 0
+
+
+def test_persistent_feed_failure_latches_off():
+    """G7: 32 consecutive runtime feed failures must fail closed."""
+    from vllm_ascend.observability.runtime_guard.detector.rare_chars import (
+        RareCharsSession,
+    )
+
+    det = object.__new__(RareCharsDetector)
+    det._feed_fail = 0
+    det._session = RareCharsSession()
+
+    det._note_feed_failure(RuntimeError("boom"))
+    assert det._feed_fail == 1
+    assert det._session.warmup_failed is False  # single failure only warns
+
+    for _ in range(31):
+        det._note_feed_failure(RuntimeError("boom"))
+    assert det._session.warmup_failed is True  # 32 consecutive → latched
+
+    det._feed_fail = 0  # a later success resets the streak
+    det._note_feed_failure(RuntimeError("boom"))
+    assert det._session.warmup_failed is True  # latch sticks until off/on

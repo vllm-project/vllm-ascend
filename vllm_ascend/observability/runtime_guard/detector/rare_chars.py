@@ -385,6 +385,8 @@ class RareCharsDetector(ConfigBackedDetector):
         self._think_end_cfg = "auto"
         self._think_end_id: int | None = None
         self._alert_monitor = False
+        # G7: consecutive native feed failure counter (latch at 32).
+        self._feed_fail = 0
         # Serializes feed / finish / clear across rare-pair-wait, async output,
         # and ActionQueue threads (native feed releases the GIL).
         self._lock = threading.RLock()
@@ -614,6 +616,18 @@ class RareCharsDetector(ConfigBackedDetector):
             {"token_id": int(tok[i]), "top1": float(top1[i]), "chosen": float(chosen[i])} for i in range(n)
         ]
 
+    def _batch_req_ids(self) -> list[str]:
+        batch_req_ids = list(getattr(getattr(self._runner, "input_batch", None), "req_ids", None) or [])
+        if not batch_req_ids:
+            last = getattr(getattr(self._runner, "runtime_guard", None), "_last_input_batch", None)
+            batch_req_ids = list(getattr(last, "req_ids", None) or [])
+        return batch_req_ids
+
+    def _batch_position_of(self, req_id: str) -> int:
+        """Position in ``input_batch.req_ids`` for incident attribution, else -1."""
+        ids = self._batch_req_ids()
+        return ids.index(req_id) if req_id in ids else -1
+
     def _feed_native_locked(
         self,
         *,
@@ -626,7 +640,12 @@ class RareCharsDetector(ConfigBackedDetector):
     ) -> list[Incident]:
         batch = self._row_batch
         if batch is None or batch._native is None:
-            raise RuntimeError("rare_feed_native.so is not built (required for rare_chars)")
+            # G7: a missing native module is a persistent condition — latch
+            # off (fail closed) instead of raising into every caller.
+            self._mark_warmup_failed(
+                RuntimeError("rare_feed_native.so is not built (required for rare_chars)")
+            )
+            return []
         native = batch._native
         n = min(len(req_ids), len(token_ids), len(top1), len(chosen))
         if n <= 0:
@@ -636,7 +655,7 @@ class RareCharsDetector(ConfigBackedDetector):
         try:
             rows = native.lookup(batch._id_map, req_ids)
         except Exception as exc:
-            logger.warning("[runtime_guard: rare_chars] row lookup failed: %s", exc)
+            self._note_feed_failure(exc)
             return []
         if int(rows.shape[0]) != n:
             rows = rows[:n]
