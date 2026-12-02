@@ -1,0 +1,6 @@
+pr: 8
+entries:
+  - category: performance
+    text: Enabled FlashComm1 for HY4 eager pipeline prefill and optimized sequence collectives, token-local iHC pre and long-context LightningIndexer row sharding on Ascend 950 TP2 x PP2 deployments.
+  - category: performance
+    text: Reduced HY4 Flash prefill latency on Ascend 950 by processing all 32 local sliding-window attention heads in one call with fused sink correction.

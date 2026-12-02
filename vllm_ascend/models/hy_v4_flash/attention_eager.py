@@ -227,9 +227,8 @@ class EagerAttentionMixin:
                 early = max(0, self.window - 1 - (seq_len - num_queries))
                 early = ((early + QUERY_CHUNK - 1) // QUERY_CHUNK) * QUERY_CHUNK
                 if num_queries - early >= QUERY_CHUNK:
-                    # Preserve the existing C8 path for small head counts. A
-                    # 32-head suffix can use two 16-head calls when each query
-                    # already has a full causal window.
+                    # A 32-head suffix can use banded attention once every
+                    # query has a full causal window.
                     suffix = query[start + early : stop]
                     if 0 < query.shape[1] <= C8_PREFILL_MAX_HEADS or (
                         query.shape[1] == 2 * BANDED_HEADS

@@ -11,6 +11,38 @@ from vllm_ascend.models.hy_v4_flash import indexer as indexer_ops
 from vllm_ascend.models.hy_v4_flash.indexer import select_pool_candidates
 
 
+@pytest.mark.parametrize("rank", [0, 1])
+def test_tp2_indexer_scores_local_rows_at_their_causal_boundary(monkeypatch, rank):
+    group = SimpleNamespace(world_size=2, rank_in_group=rank, device_group=object())
+    monkeypatch.setattr(indexer_ops, "get_tp_group", lambda: group)
+    monkeypatch.setattr(torch.npu, "current_stream", lambda device: None)
+    rows, first_visible = 2048, 32784
+    query = torch.arange(rows).to(torch.bfloat16)
+    weights = torch.arange(rows)
+    ids = torch.arange(rows, dtype=torch.int32)[:, None].expand(-1, indexer_ops.BUDGET)
+    shard = slice(rank * 1024, (rank + 1) * 1024)
+
+    def score(q, w, pool, visible, stream):
+        assert torch.equal(q, query[shard]) and torch.equal(w, weights[shard])
+        assert visible == first_visible + shard.stop - 16
+        return ids[shard], (visible - 1) // indexer_ops.RATIO, None
+
+    def gather(output, local_ids, *, group):
+        assert group is tp_device_group
+        assert torch.equal(local_ids, ids[shard])
+        output.copy_(ids)
+
+    def merge(group_ids, used_k, offsets, tail, ratio, *, consume_groups):
+        assert used_k == (first_visible + rows - 17) // ratio
+        return group_ids
+
+    tp_device_group = group.device_group
+    monkeypatch.setattr(indexer_ops, "_score_chunk", score)
+    monkeypatch.setattr(indexer_ops.dist, "all_gather_into_tensor", gather)
+    monkeypatch.setattr(indexer_ops, "merge_group_rows", merge)
+    assert torch.equal(indexer_ops.select_many(query, weights, None, first_visible, tail=None, tp_shard=True), ids)
+
+
 def test_decode_pool_keys_keep_position_encoding(monkeypatch):
     monkeypatch.setattr(
         index_pool, "get_flash_attention_metadata", lambda layer_name=None: SimpleNamespace(prefill_reqs=(False,))

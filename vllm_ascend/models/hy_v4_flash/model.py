@@ -6,6 +6,7 @@ from copy import copy
 import torch
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed import get_ep_group, get_pp_group, get_tp_group
+from vllm.distributed.utils import get_pp_indices
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.models.utils import copy_pp_buffers, is_pp_missing_parameter
 from vllm.models.hy_v4.nvidia.model import HYV4Model
@@ -37,11 +38,10 @@ def validate_runtime(vllm_config: VllmConfig) -> None:
         and uses_prefill_ops(vllm_config)
         and config.enable_ihc
         and vllm_config.speculative_config is None
-        and not parallel.use_sequence_parallel_moe
     ):
         raise ValueError(
             "HYV4 Flash Ascend pipeline parallelism requires eager iHC prefill "
-            "with speculative decoding and sequence-parallel MoE disabled"
+            "with speculative decoding disabled"
         )
     for field in (
         "prefill_context_parallel_size",
@@ -126,10 +126,13 @@ class AscendHYV4FlashDecoderLayer(HYV4FlashDecoderLayer):
             layers = config.mlp_layer_types
             engram_layers = config.engram_layer_ids or ()
             index = self.layer_idx
+            pp = get_pp_group()
+            start, end = get_pp_indices(len(layers), pp.rank_in_group, pp.world_size)
             # Engram consumes full token rows before the decoder layer.
-            self.input_is_sharded = index > 0 and layers[index - 1] != "dense" and index + 1 not in engram_layers
+            # PP also transfers full token rows between stages.
+            self.input_is_sharded = index > start and layers[index - 1] != "dense" and index + 1 not in engram_layers
             self.keep_output_sharded = (
-                index + 1 < len(layers) and layers[index + 1] != "dense" and index + 2 not in engram_layers
+                index + 1 < end and layers[index + 1] != "dense" and index + 2 not in engram_layers
             )
             self.self_attn.o_proj.reduce_results = False
             self.self_attn.sequence_parallel_output = True
@@ -191,10 +194,15 @@ class AscendHYV4FlashModel(HYV4FlashModel):
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         if vllm_config.parallel_config.use_sequence_parallel_moe and get_ascend_device_type() == AscendDeviceType.A5:
-            # Large prefill transfers can select the multi-channel HCCL path.
-            # Cap each peer's payload on the shared TP and routed EP groups.
+            parallel = vllm_config.parallel_config
+            native_tp2 = parallel.tensor_parallel_size == 2 and parallel.pipeline_parallel_size == 2
             for group in (get_tp_group(), get_ep_group()):
-                group.device_communicator.max_sequence_collective_peer_bytes = FLASHCOMM_950_PEER_BYTES
+                # The dedicated TP2 x PP2 prefill path uses native two-rank
+                # collectives. Keep the payload cap on larger or unqualified groups.
+                group.device_communicator.max_sequence_collective_peer_bytes = (
+                    None if native_tp2 and group.world_size == 2 and uses_prefill_ops(vllm_config)
+                    else FLASHCOMM_950_PEER_BYTES
+                )
         pipeline_parallel = vllm_config.parallel_config.pipeline_parallel_size > 1
         if pipeline_parallel:
             # The HYV4 backbone partitions decoder layers; the upstream Flash

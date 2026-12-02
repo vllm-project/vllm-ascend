@@ -164,14 +164,24 @@ class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Mod
         self.use_fp8_cache = vllm_config.cache_config.cache_dtype == "fp8"
         has_fused_ops = self.use_cann_prefill or HAS_TRITON
         use_a5_c8 = has_fused_ops and self.use_fp8_cache and get_ascend_device_type() is AscendDeviceType.A5
+        parallel = vllm_config.parallel_config
+        tp2_pipeline_li = (
+            parallel.tensor_parallel_size == 2
+            and parallel.pipeline_parallel_size == 2
+            and parallel.use_sequence_parallel_moe
+        )
+        tp4_li = (
+            parallel.tensor_parallel_size == 4
+            and not parallel.use_sequence_parallel_moe
+            and not vllm_config.additional_config.get("enable_flashcomm1", False)
+            and os.getenv("VLLM_ASCEND_ENABLE_FLASHCOMM1", "0").strip().lower() not in ("1", "true")
+        )
         self.shard_prefill_li = (
             self.use_cann_prefill
             and use_a5_c8
             and vllm_config.model_config.enforce_eager
-            and vllm_config.parallel_config.prefill_context_parallel_size == 1
-            and not vllm_config.parallel_config.use_sequence_parallel_moe
-            and not vllm_config.additional_config.get("enable_flashcomm1", False)
-            and os.getenv("VLLM_ASCEND_ENABLE_FLASHCOMM1", "0").strip().lower() not in ("1", "true")
+            and parallel.prefill_context_parallel_size == 1
+            and (tp2_pipeline_li or tp4_li)
         )
         self.fuse_c8_write = use_a5_c8
         self.fuse_c8_qk = use_a5_c8 and not reuse_target and (self.latent_dim, self.rope_dim) == (512, 64)

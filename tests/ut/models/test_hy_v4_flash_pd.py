@@ -9,11 +9,14 @@ from vllm.config import CUDAGraphMode, KVTransferConfig
 from vllm_ascend.models.hy_v4_flash import model
 
 
-@pytest.mark.parametrize("tp,pp,dp", [(4, 1, 1), (1, 1, 4), (2, 2, 1), (4, 2, 1), (2, 4, 1)])
+@pytest.mark.parametrize(
+    "tp,pp,dp,sp",
+    [(4, 1, 1, False), (1, 1, 4, False), (2, 2, 1, False), (2, 2, 1, True), (4, 2, 1, False), (2, 4, 1, True)],
+)
 @pytest.mark.parametrize(
     "connector,layerwise", [("MooncakeConnectorV2", False), ("MooncakeConnectorV2", True), ("Other", False)]
 )
-def test_flash_pd_accepts_only_whole_request_pull(monkeypatch, tp, pp, dp, connector, layerwise):
+def test_flash_pd_accepts_only_whole_request_pull(monkeypatch, tp, pp, dp, sp, connector, layerwise):
     text = SimpleNamespace(
         validate_flash_config=lambda: None,
         kv_lora_rank=512,
@@ -31,7 +34,7 @@ def test_flash_pd_accepts_only_whole_request_pull(monkeypatch, tp, pp, dp, conne
         model_config=SimpleNamespace(hf_text_config=text, dtype=torch.bfloat16, quantization=None, enforce_eager=True),
         parallel_config=SimpleNamespace(
             pipeline_parallel_size=pp,
-            use_sequence_parallel_moe=False,
+            use_sequence_parallel_moe=sp,
             prefill_context_parallel_size=1,
             decode_context_parallel_size=1,
             enable_eplb=False,
@@ -58,19 +61,41 @@ def test_flash_pd_accepts_only_whole_request_pull(monkeypatch, tp, pp, dp, conne
             model.validate_runtime(config)
 
 
-@pytest.mark.parametrize("unsupported", ["graph", "decode", "speculative", "sequence_parallel", "no_ihc"])
+@pytest.mark.parametrize("unsupported", ["graph", "decode", "speculative", "no_ihc"])
 def test_pipeline_rejects_unsupported_execution_modes(unsupported):
     text = SimpleNamespace(validate_flash_config=lambda: None, enable_ihc=unsupported != "no_ihc")
     config = SimpleNamespace(
         model_config=SimpleNamespace(hf_text_config=text, enforce_eager=unsupported != "graph"),
         parallel_config=SimpleNamespace(
-            pipeline_parallel_size=2, use_sequence_parallel_moe=unsupported == "sequence_parallel"
+            pipeline_parallel_size=2, use_sequence_parallel_moe=True
         ),
         kv_transfer_config=SimpleNamespace(kv_role="kv_consumer" if unsupported == "decode" else "kv_producer"),
         speculative_config=object() if unsupported == "speculative" else None,
     )
     with pytest.raises(ValueError, match="eager iHC prefill"):
         model.validate_runtime(config)
+
+
+@pytest.mark.parametrize("index,input_sharded,output_sharded", [(1, True, False), (2, False, True)])
+def test_flashcomm_gathers_at_pp_boundary_without_engram(monkeypatch, index, input_sharded, output_sharded):
+    def init_layer(self, *args):
+        torch.nn.Module.__init__(self)
+        self.layer_idx = index
+        self.block_type = "moe"
+        self.enable_ihc = True
+        self.self_attn = SimpleNamespace(use_cann_prefill=False, o_proj=SimpleNamespace())
+        self.hc_attn_layer = SimpleNamespace(hc_pre=SimpleNamespace())
+        self.hc_mlp_layer = SimpleNamespace(hc_pre=SimpleNamespace())
+
+    monkeypatch.setattr(model.HYV4FlashDecoderLayer, "__init__", init_layer)
+    monkeypatch.setattr(model, "get_pp_group", lambda: SimpleNamespace(rank_in_group=index // 2, world_size=2))
+    config = SimpleNamespace(mlp_layer_types=["sparse"] * 4, engram_layer_ids=[])
+    runtime = SimpleNamespace(kv_transfer_config=None, parallel_config=SimpleNamespace(use_sequence_parallel_moe=True))
+    layer = model.AscendHYV4FlashDecoderLayer(config, runtime)
+    assert layer.hc_attn_layer.hc_pre.sequence_parallel_input is input_sharded
+    assert layer.keep_output_sharded is output_sharded
+    assert layer.self_attn.sequence_parallel_output
+    assert not layer.self_attn.o_proj.reduce_results
 
 
 def test_nonfirst_stage_uses_global_engram_index_and_its_own_layers(monkeypatch):
