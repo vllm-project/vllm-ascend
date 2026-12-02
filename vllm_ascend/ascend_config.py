@@ -128,6 +128,7 @@ class AscendCompilationConfig:
 
     enable_npugraph_ex: bool = True
     enable_static_kernel: bool = False
+    enable_static_kernel_batch: bool = False
     enable_super_kernel: bool = False
     fuse_norm_quant: bool = True
     fuse_qknorm_rope: bool = True

@@ -1,21 +1,170 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
-import sys
-from collections.abc import Callable
-from functools import wraps
-from typing import Concatenate, ParamSpec
+from __future__ import annotations
 
+import sys
+from collections import deque
+from collections.abc import Callable
+from contextlib import ExitStack
+from functools import wraps
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from time import perf_counter
+from types import ModuleType
+from typing import Any, Concatenate, ParamSpec
+
+import torch
 from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
-from vllm.config.compilation import CUDAGraphMode
+from vllm.config.compilation import CompilationMode, CUDAGraphMode
+from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import logger
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, CreateForwardFn, CudaGraphManager
 
-from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.compilation.static_kernel import prepare_static_kernels
-from vllm_ascend.worker.v2.aclgraph_utils import AscendGraphManagerMixin
+from vllm_ascend.ascend_config import AscendCompilationConfig, get_ascend_config
+from vllm_ascend.compilation.static_kernel import prepare_static_kernels, static_kernel_compile_options
+from vllm_ascend.compilation.static_kernel_batch import (
+    StaticKernelCompileBatch,
+    check_static_kernel_batch_errors,
+    get_static_kernel_batch_backend,
+    get_static_kernel_batch_group,
+)
+from vllm_ascend.worker.v2.aclgraph_utils import AscendGraphManagerMixin, ModelAclGraphManager
 
 P = ParamSpec("P")
+
+
+class CaptureStaticKernelCoordinator:
+    """Pool all capture descriptors' dumps, then restore warmup inputs."""
+
+    def __init__(
+        self,
+        manager: ModelAclGraphManager,
+        create_forward_fn: CreateForwardFn,
+        config: AscendCompilationConfig,
+        backend: ModuleType,
+        group: torch.distributed.ProcessGroup | None = None,
+        collection_group: torch.distributed.ProcessGroup | None = None,
+    ) -> None:
+        self.create_forward_fn = create_forward_fn
+        self.config = config
+        self.backend = backend
+        self.group = group
+        self.collection_group = group if collection_group is None else collection_group
+        self.completed_ops: set[str] = set()
+        self.descriptors_to_collect: deque[BatchExecutionDescriptor] = deque()
+        # Static kernels are ready; input restoration and ordinary warmup
+        # are still required before formal capture.
+        self.descriptors_ready_for_capture: deque[BatchExecutionDescriptor] = deque()
+        for mode in (CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL):
+            descs = manager._capture_descs.get(mode, ())
+            if mode == CUDAGraphMode.FULL:
+                descs = descs[: manager._max_full_descs_to_capture]
+            self.descriptors_to_collect.extend(descs)
+
+    def _prepare_static_kernel_batch(self, expected_first: BatchExecutionDescriptor) -> None:
+        error = None
+        if not self.descriptors_to_collect or self.descriptors_to_collect[0] != expected_first:
+            error = f"Unexpected static kernel capture order at descriptor {expected_first}"
+        check_static_kernel_batch_errors(self.group, error, "capture order")
+
+        descriptors = []
+        started = perf_counter()
+        with ExitStack() as stack:
+            batch = None
+            error = None
+            try:
+                directory = stack.enter_context(TemporaryDirectory(prefix="ascend_static_kernel_batch_"))
+                batch = StaticKernelCompileBatch(
+                    self.backend, self.config, Path(directory), self.completed_ops, self.group
+                )
+            except Exception as failure:
+                error = f"{type(failure).__name__}: {failure}"
+            check_static_kernel_batch_errors(self.group, error, "initialization")
+            assert batch is not None
+            error = None
+            try:
+                while self.descriptors_to_collect:
+                    desc = self.descriptors_to_collect.popleft()
+                    previous_jsons = batch.unique_jsons
+                    if self.collection_group is None:
+                        batch.collect(self.create_forward_fn(desc, warmup=True))
+                    else:
+                        collection_error = None
+                        try:
+                            batch.collect(self.create_forward_fn(desc, warmup=True))
+                        except Exception as failure:
+                            collection_error = f"{type(failure).__name__}: {failure}"
+                        # TP/EP peers must not start another forward after a rank fails.
+                        check_static_kernel_batch_errors(self.collection_group, collection_error, "collection")
+                    descriptors.append(desc)
+                    logger.debug(
+                        "Static kernel collection: descriptor=%s added_jsons=%d unique_jsons=%d",
+                        desc,
+                        batch.unique_jsons - previous_jsons,
+                        batch.unique_jsons,
+                    )
+                # Finish outstanding input/metadata work before installation/reselect.
+                torch.npu.synchronize()
+            except Exception as failure:
+                error = f"{type(failure).__name__}: {failure}"
+            # DP replicas may collect different numbers of descriptors. Only
+            # synchronize across all workers once each replica finishes collection.
+            check_static_kernel_batch_errors(self.group, error, "collection/synchronization")
+            collected = perf_counter()
+            result = batch.flush()
+        self.descriptors_ready_for_capture.extend(descriptors)
+        logger.info(
+            "Static kernel warmup batch: descriptors=%d unique_jsons=%d dump_bytes=%d "
+            "status=%s compiler_calls=%d cache_hits=%d collection_s=%.3f flush_s=%.3f",
+            len(descriptors),
+            result.unique_jsons,
+            batch.dump_bytes,
+            "ready" if result.unique_jsons else "no_candidates",
+            result.compiler_calls,
+            result.cache_hits,
+            collected - started,
+            perf_counter() - collected,
+        )
+
+    def create_prepared_forward(self, desc: BatchExecutionDescriptor, warmup: bool) -> Callable[[CUDAGraphMode], None]:
+        if not warmup:
+            # The verified vLLM version also uses NONE for actual FULL capture.
+            # Only the warmup flag identifies callbacks eligible for collection.
+            return self.create_forward_fn(desc, warmup=False)
+
+        forward_fn = None
+
+        def forward(mode: CUDAGraphMode) -> None:
+            nonlocal forward_fn
+            if mode == CUDAGraphMode.NONE:
+                if not self.descriptors_ready_for_capture:
+                    self._prepare_static_kernel_batch(desc)
+                if self.descriptors_ready_for_capture[0] != desc:
+                    raise RuntimeError(f"Unexpected descriptor ready for capture: {desc}")
+                # Lookahead overwrites shared buffers and metadata. Prepare fresh
+                # inputs after flush and retain this closure for PIECEWISE capture.
+                forward_fn = self.create_forward_fn(desc, warmup=True)
+            if forward_fn is None:
+                raise RuntimeError(f"Static kernel capture began without warmup for descriptor {desc}")
+            forward_fn(mode)
+            if mode == CUDAGraphMode.NONE:
+                # Retain descriptor readiness if ordinary warmup fails.
+                self.descriptors_ready_for_capture.popleft()
+
+        return forward
+
+
+def _batch_unavailable(manager: CudaGraphManager) -> str | None:
+    if not isinstance(manager, ModelAclGraphManager):
+        return "only the target model graph manager is supported"
+    if manager.vllm_config.compilation_config.mode != CompilationMode.NONE:
+        return "model compilation must be disabled"
+    if manager.ubatch_runner is not None or any(
+        desc.num_ubatches > 1 for descs in manager._capture_descs.values() for desc in descs
+    ):
+        return "microbatch capture is not supported"
+    return None
 
 
 def _wrap_capture(
@@ -37,6 +186,44 @@ def _wrap_capture(
                 config.enable_npugraph_ex,
             )
             return capture(self, create_forward_fn, *args, **kwargs)
+
+        group = get_static_kernel_batch_group(self.vllm_config) if config.enable_static_kernel_batch else None
+        unavailable = _batch_unavailable(self) if config.enable_static_kernel_batch else "disabled by configuration"
+        backend = None
+        if unavailable is None:
+            backend, unavailable = get_static_kernel_batch_backend(self.vllm_config)
+        if group is not None:
+            reasons: list[str | None] = [None] * torch.distributed.get_world_size(group)
+            torch.distributed.all_gather_object(reasons, unavailable, group=group)
+            unavailable = next((reason for reason in reasons if reason is not None), None)
+        if unavailable is None and backend is not None:
+            assert isinstance(self, ModelAclGraphManager)
+            coordinator = CaptureStaticKernelCoordinator(self, create_forward_fn, config, backend, group)
+            if group is not None:
+                tp_group = get_tp_group()
+                expert_parallel = getattr(self.vllm_config.parallel_config, "enable_expert_parallel", False)
+                coordinator.collection_group = group if expert_parallel else tp_group.cpu_group
+                plans: list[Any] = [None] * torch.distributed.get_world_size(group)
+                plan = (
+                    tuple(tp_group.ranks),
+                    list(coordinator.descriptors_to_collect),
+                    static_kernel_compile_options(config),
+                    torch.are_deterministic_algorithms_enabled(),
+                    torch.npu._get_deterministic_level(),
+                )
+                torch.distributed.all_gather_object(plans, plan, group=group)
+                if any(peer[2:] != plan[2:] for peer in plans):
+                    raise RuntimeError("Static kernel batch compilation settings differ across workers")
+                if any(peer[1] != plan[1] for peer in plans if expert_parallel or peer[0] == plan[0]):
+                    raise RuntimeError("Static kernel batch capture plans differ across communicating ranks")
+            return capture(self, coordinator.create_prepared_forward, *args, **kwargs)
+        if config.enable_static_kernel_batch and _batch_unavailable(self) is None:
+            logger.warning_once(
+                "Static kernel batching is unavailable for %s; using per-descriptor warmup: %s",
+                manager_name,
+                unavailable,
+            )
+        logger.debug("Using per-descriptor static kernel warmup for %s: %s", manager_name, unavailable)
 
         def create_prepared_forward(desc: BatchExecutionDescriptor, warmup: bool) -> Callable[[CUDAGraphMode], None]:
             forward_fn = create_forward_fn(desc, warmup=warmup)
