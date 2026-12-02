@@ -19,9 +19,9 @@ BF16_TOLERANCE = 2**-6
 
 
 @pytest.fixture(scope="module")
-def a3_device():
-    if get_ascend_device_type() != AscendDeviceType.A3:
-        pytest.skip("Requires Ascend A3")
+def packed_z_device():
+    if get_ascend_device_type() not in (AscendDeviceType.A3, AscendDeviceType.A5):
+        pytest.skip("Requires Ascend A3 or A5")
     init_device_properties_triton()
 
 
@@ -65,13 +65,14 @@ def _flat_reference(x, qkvz, weight, z_head_offset, activation):
         pytest.param(0, 16, 24, "dense", "silu", id="empty"),
         pytest.param(1, 16, 24, "dense", "silu", id="decode-single-token"),
         pytest.param(120, 16, 24, "dense", "silu", id="qwen-tp4-capture"),
+        pytest.param(300, 32, 48, "dense", "silu", id="qwen-tp2-decode"),
         pytest.param(128, 16, 24, "padded", "swish", id="padded-x-and-qkvz"),
         pytest.param(17, 8, 12, "broadcast-x", "sigmoid", id="qwen-tp8-broadcast-x"),
         pytest.param(17, 16, 24, "broadcast-qkvz", "silu", id="broadcast-qkvz"),
     ],
 )
 @torch.inference_mode()
-def test_gdn_rms_norm_packed_z(a3_device, num_tokens, num_heads, z_head_offset, layout, activation):
+def test_gdn_rms_norm_packed_z(packed_z_device, num_tokens, num_heads, z_head_offset, layout, activation):
     torch.manual_seed(42)
     x, qkvz = _inputs(num_tokens, num_heads, z_head_offset, layout)
     weight = torch.randn(HEAD_SIZE, device=DEVICE, dtype=DTYPE)
@@ -96,10 +97,10 @@ def test_gdn_rms_norm_packed_z(a3_device, num_tokens, num_heads, z_head_offset, 
 
 
 @torch.inference_mode()
-def test_gdn_rms_norm_packed_z_graph_replay(a3_device):
+@pytest.mark.parametrize(("num_tokens", "num_heads", "z_head_offset"), [(120, 16, 24), (300, 32, 48)])
+def test_gdn_rms_norm_packed_z_graph_replay(packed_z_device, num_tokens, num_heads, z_head_offset):
     torch.manual_seed(42)
-    z_head_offset = 24
-    x, qkvz = _inputs(120, 16, z_head_offset, "padded")
+    x, qkvz = _inputs(num_tokens, num_heads, z_head_offset, "padded")
     weight = torch.randn(HEAD_SIZE, device=DEVICE, dtype=DTYPE)
     expected = gdn_rms_norm_packed_z(x, qkvz, weight, EPS, z_head_offset, "silu")
     torch.npu.synchronize()

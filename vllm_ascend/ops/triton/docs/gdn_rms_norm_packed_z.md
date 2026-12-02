@@ -14,7 +14,7 @@
 - **Algorithm flow** — Map each kernel row to its token and local head, use the
   input strides to locate X and Z, and reduce across the feature dimension.
   Write each head directly into its dense output row.
-- **Supported modes** — Atlas A3 Qwen GDN with a non-interleaved QKVZ
+- **Supported modes** — Atlas A3 and A5 Qwen GDN with a non-interleaved QKVZ
   projection. The model uses the existing gated norm path for other layouts
   and devices.
 
