@@ -374,12 +374,6 @@ vLLM Ascend revision.
     server; it does not configure the PD proxy's worker count.
     `MooncakeConnectorV2` uses its default non-layerwise pull mode.
 
-    Prefill enables EPLB with the `stair` policy and 16 redundant experts across
-    the EP group. The `64`-step load window and `128`-step rearrangement interval
-    suit short benchmarks. For production, use `window_size: 1000` and
-    `step_interval: 3000` as described in the
-    [EPLB guide](../../user_guide/feature_guide/expert_parallelism_load_balancer.md).
-
     `multistream_engram_overlap` uses an auxiliary NPU stream to overlap Engram
     preparation (hash calculation, table lookups, and DP/TP exchanges) with
     model computation.
@@ -689,13 +683,6 @@ vLLM Ascend revision.
         --prefill-context-parallel-size $8 \
         --pipeline-parallel-size $9 \
         --enable-expert-parallel \
-        --enable-eplb \
-        --eplb-config '{
-            "window_size": 64,
-            "step_interval": 128,
-            "policy": "stair",
-            "num_redundant_experts": 16
-        }' \
         --max-model-len 1048576 \
         --max-num-batched-tokens 8192 \
         --max-num-seqs 16 \
@@ -1702,11 +1689,10 @@ Select the tab for the target hardware.
     `MultiConnector` combines `MooncakeConnectorV2` for P-to-D transfer with
     `AscendStoreConnector` for Memcache access. Prefill looks up, loads, and
     stores reusable prefixes; Decode receives KV from Prefill. Set
-    `use_layerwise: true` in the Prefill `AscendStoreConnector` child and
-    `use_layerwise: false` in the Decode child.
+    `use_layerwise: false` in the `AscendStoreConnector` child on both roles.
 
     Both roles retain the MegaMoE, fastokens, and renderer settings from ordinary
-    PD deployment. Prefill uses the same EPLB settings. Keep
+    PD deployment. Keep
     `--max-num-batched-tokens` at `8192`, enable local prefix caching and
     `--swa-bounded-replay`, and keep `multistream_engram_overlap: false`.
     On Decode, set `--max-num-batched-tokens` to `384`, enable local prefix
@@ -1954,13 +1940,6 @@ Select the tab for the target hardware.
         --prefill-context-parallel-size $8 \
         --pipeline-parallel-size $9 \
         --enable-expert-parallel \
-        --enable-eplb \
-        --eplb-config '{
-            "window_size": 64,
-            "step_interval": 128,
-            "policy": "stair",
-            "num_redundant_experts": 16
-        }' \
         --max-model-len 1048576 \
         --max-num-batched-tokens 8192 \
         --max-num-seqs 16 \
@@ -2000,7 +1979,7 @@ Select the tab for the target hardware.
                         "kv_connector_extra_config": {
                             "backend": "memcache",
                             "lookup_rpc_port": "0",
-                            "use_layerwise": true
+                            "use_layerwise": false
                         }
                     }
                 ]
