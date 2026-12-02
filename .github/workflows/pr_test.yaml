@@ -16,21 +16,13 @@
 #
 
 name: E2E
-# Keep the ignored-label prefix in sync with run selectors and workflow_run
-# followers, which must distinguish these skipped runs from actual CI.
-run-name: >-
-  ${{ (github.event.action != 'labeled' ||
-      contains(fromJSON('["ci-run","ready-precise","main2main","ready-a5","skip_ci"]'), github.event.label.name))
-      && github.event.pull_request.title
-      || format('E2E (ignored label): {0}', github.event.label.name) }}
 
 on:
   pull_request:
     # `synchronize` is deliberately absent: pushing a new commit does not start
     # E2E, so intermediate commits no longer occupy the NPU runner pool. A
-    # commit is tested on opened/reopened, when a CI label is added, or when
-    # a `/run` comment re-emits `ci-run` (see pr_run_command.yml). Other labels
-    # create only skipped jobs, under a distinct gate check name and run title.
+    # commit is tested on opened/reopened, when a label is added, or when a
+    # `/run` comment re-emits the `labeled` event (see pr_run_command.yml).
     # `ci-gate` is a required check, so a commit that was never tested stays
     # blocked rather than being merged untested.
     types:
@@ -56,20 +48,23 @@ defaults:
     shell: bash -el {0}
 
 concurrency:
-  # Only opening/reopening the PR or requesting CI may replace its current run.
-  group: >-
-    ${{ github.workflow }}-${{ (github.event.action != 'labeled' ||
-        contains(fromJSON('["ci-run","ready-precise","main2main","ready-a5","skip_ci"]'), github.event.label.name))
-        && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  # This workflow only sees pull_request events, so one group per PR is
+  # enough: a new run cancels the stale one.
+  # The review-event retrigger lives in pr_refresh_ci_gate.yaml, which keeps
+  # its own concurrency group so it never cancels the in-flight CI run here
+  # (the review retrigger waits for that run to finish before re-running its
+  # gate jobs).
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   check-revert-waiver:
     if: >-
-      (github.event.action != 'labeled' ||
-       contains(fromJSON('["ci-run","ready-precise","main2main","ready-a5","skip_ci"]'), github.event.label.name)) &&
       github.event.pull_request.state == 'open' &&
-      contains(github.event.pull_request.title, '[Revert]') &&
+      (
+        contains(github.event.pull_request.title, '[Revert]') ||
+        startsWith(github.event.pull_request.title, 'Revert "')
+      ) &&
       contains(github.event.pull_request.labels.*.name, 'skip_ci')
     runs-on: linux-amd64-cpu-1-hk
     timeout-minutes: 5
@@ -102,12 +97,9 @@ jobs:
 
   pre-commit:
     needs: check-revert-waiver
-    # Every test entry point requires this job to succeed. Unrelated labels
-    # skip CI; an ineligible or failed waiver falls back to regular CI.
+    # An ineligible, skipped or failed waiver check must fall back to regular CI.
     if: >-
       ${{ !cancelled() && github.event.pull_request.state == 'open' &&
-          (github.event.action != 'labeled' ||
-           contains(fromJSON('["ci-run","ready-precise","main2main","ready-a5","skip_ci"]'), github.event.label.name)) &&
           (needs.check-revert-waiver.result != 'success' ||
            needs.check-revert-waiver.outputs.verified_label_event == '') }}
     runs-on: linux-amd64-cpu-8-hk
@@ -127,7 +119,8 @@ jobs:
       # release branch.
       cpu_ut_versions: ${{ steps.vllm.outputs.cpu_ut_versions }}
       src: ${{ steps.filter.outputs.src }}
-      ci_pipeline: ${{ steps.filter.outputs.ci_pipeline }}
+      ci_pipeline_logic: ${{ steps.filter.outputs.ci_pipeline_logic }}
+      ci_pipeline_config: ${{ steps.filter.outputs.ci_pipeline_config }}
       # Paths the coverage recommender does not map onto CPU UT, plus csrc/.
       # A hit appends the cpu-ut alias to the recommendation, and selection
       # runs that suite the same way it runs any recommended UT target.
@@ -273,37 +266,46 @@ jobs:
               - 'tests/e2e/*.sh'
               - 'tools/**'
               - 'CMakeLists.txt'
-              # Requires a run-enabling label, but stays out of ci_pipeline so
-              # ready-precise is not escalated to the full suite.
+              # Requires a run-enabling label, but stays out of ci_pipeline_logic
+              # so ready-precise is not escalated to the full suite.
               - '.github/workflows/scripts/test_selector.py'
               - '!**/*.md'
               # Comment-only patch catalog; editing it does not affect runtime code.
               - '!vllm_ascend/patch/__init__.py'
-              # CI pipeline files: a PR that touches the test selection or
+              # CI pipeline logic files: a PR that changes the test selection or
               # execution pipeline itself selects the full suite, with or
               # without a run-enabling label, because the precise-selection
-              # result can no longer be trusted. estimated_times.yaml is
-              # intentionally omitted: it only affects load-balanced
-              # partitioning, not which tests are recommended, so timing-only
-              # PRs keep the recommendation.
+              # result can no longer be trusted. requirements*.txt and
+              # pyproject.toml are intentionally kept out here — they are
+              # already covered by the src filter, which escalates to
+              # ready-precise in ci-gate without forcing MODE=all in
+              # select-tests. estimated_times.yaml is also omitted: it only
+              # affects load-balanced partitioning, not which tests are
+              # recommended, so timing-only PRs keep the recommendation.
               # test_selector.py is listed under src instead: a label is
               # required, and ready-precise keeps the precise path.
-            ci_pipeline:
-              - '.github/workflows/pr_test.yaml'
-              - '.github/workflows/_selected_tests.yaml'
-              - '.github/workflows/_selected_tests_upstream.yaml'
-              - '.github/workflows/_ensure_csrc_cache.yaml'
-              - '.github/workflows/_build_csrc_cache.yaml'
-              - '.github/workflows/scripts/csrc_cache_targets.json'
-              - '.github/workflows/scripts/resolve_csrc_cache_targets.py'
-              - '.github/workflows/scripts/select_tests.py'
-              - '.github/workflows/scripts/run_selected_tests.sh'
-              - '.github/workflows/scripts/test_config.yaml'
-              - '.github/workflows/scripts/runner_label.json'
-              - '.github/workflows/scripts/coverage.py'
-              - 'requirements.txt'
-              - 'requirements-dev.txt'
-              - 'pyproject.toml'
+              ci_pipeline_logic:
+                - '.github/workflows/pr_test.yaml'
+                - '.github/workflows/_selected_tests.yaml'
+                - '.github/workflows/_selected_tests_upstream.yaml'
+                - '.github/workflows/scripts/select_tests.py'
+                - '.github/workflows/scripts/run_selected_tests.sh'
+                - '.github/workflows/scripts/test_config.yaml'
+                - '.github/workflows/scripts/coverage.py'
+              # CI pipeline config files: runtime configuration that does NOT
+              # change the pipeline's selection/execution logic — runner image
+              # tags, csrc cache targets, csrc cache key, and the build
+              # scripts that consume those configs. A PR that only touches
+              # these does NOT force MODE=all, and ci-gate does NOT require
+              # ready-precise. This shortens revert turnaround for image-tag
+              # bumps (PRs like #24158 / #24283 touch exactly these files)
+              # from "wait for E2E" to "pre-commit + CPU UT pass -> merge".
+              ci_pipeline_config:
+                - '.github/workflows/scripts/runner_label.json'
+                - '.github/workflows/scripts/csrc_cache_targets.json'
+                - '.github/workflows/_ensure_csrc_cache.yaml'
+                - '.github/workflows/_build_csrc_cache.yaml'
+                - '.github/workflows/scripts/resolve_csrc_cache_targets.py'
             # Paths the recommender does not map onto CPU UT, plus csrc/.
             # tests/** covers helpers the suite imports, including
             # tests/deepseek_v41_utils.py and tests/e2e/common/**. Selectable
@@ -590,7 +592,7 @@ jobs:
     # It runs for ready-precise, main2main, and a PR with no run-enabling
     # label. The unlabeled path selects the recommendation so CPU UT can run,
     # unless the PR changes the CI pipeline, which selects the full suite.
-    # ci-gate still requires a label before E2E when src or ci_pipeline
+    # ci-gate still requires a label before E2E when src or ci_pipeline_logic
     # paths changed. ready-a5 alone does not select the NPU suite.
     # !cancelled() allows skipped recommendations (main2main) while the
     # explicit pre-commit success check preserves the first gate.
@@ -598,12 +600,14 @@ jobs:
     # the recommendation, so UT runs when that selection includes UT. Each NPU
     # entry point then waits for that UT to succeed. cpu-ut and
     # prepare-csrc-cache do not wait for each other.
-    # The src/ci_pipeline path categories are computed by the paths-filter step
-    # in pre-commit. Modes:
+    # The src / ci_pipeline_logic / ci_pipeline_config path categories are
+    # computed by the paths-filter step in pre-commit. Modes:
     #   recommended - ready-precise, or no run-enabling label, with coverage
     #                 paths. A ut_relevant diff adds the cpu-ut alias to those
-    #                 paths first. The PR does not change the CI pipeline files
-    #   all         - main2main, or any PR that changes the CI pipeline itself
+    #                 paths first. The PR does not change ci_pipeline_logic
+    #                 (only ci_pipeline_config or nothing)
+    #   all         - main2main, or any PR that changes ci_pipeline_logic
+    #                 (the pipeline selection/execution logic itself)
     #   none        - ready-precise or unlabeled, the diff recommends no tests,
     #                 and ut_relevant is not set
     if: >-
@@ -690,9 +694,13 @@ jobs:
           HAS_NO_RUN_LABEL: ${{ !contains(github.event.pull_request.labels.*.name, 'main2main') && !contains(github.event.pull_request.labels.*.name, 'ready-precise') && !contains(github.event.pull_request.labels.*.name, 'ready-a5') }}
           # Reported by the paths-filter step in the pre-commit job; this job
           # does not run its own filter. src only decides what ci-gate allows.
-          # ci_pipeline selects the full suite whether or not a label is set.
+          # ci_pipeline_logic selects the full suite whether or not a label is
+          # set. ci_pipeline_config is pure runtime config (image tags, cache
+          # targets) and does NOT force MODE=all — it falls through to the
+          # coverage recommendation like any other non-logic change.
           SRC: ${{ needs.pre-commit.outputs.src }}
-          CI_PIPELINE: ${{ needs.pre-commit.outputs.ci_pipeline }}
+          CI_PIPELINE_LOGIC: ${{ needs.pre-commit.outputs.ci_pipeline_logic }}
+          CI_PIPELINE_CONFIG: ${{ needs.pre-commit.outputs.ci_pipeline_config }}
           RECOMMEND_RESULT: ${{ needs.recommend-tests.result }}
           COVERAGE_PATHS: ${{ needs.recommend-tests.outputs.coverage_paths }}
           # Paths the recommender cannot map. A hit is appended below as the
@@ -705,11 +713,12 @@ jobs:
             # vLLM main commit and the release tag, so the coverage-based
             # recommendation cannot be used: select the whole suite instead.
             MODE="all"
-          elif [ "${CI_PIPELINE}" = "true" ]; then
-            # The PR changes the test selection/execution pipeline itself,
-            # so the precise recommendation can no longer be trusted. Select
-            # the full suite without requiring a label. E2E still waits for
-            # ready-precise or main2main; this path runs the selected CPU UT.
+          elif [ "${CI_PIPELINE_LOGIC}" = "true" ]; then
+            # The PR changes the test selection/execution pipeline logic
+            # itself, so the precise recommendation can no longer be trusted.
+            # Select the full suite without requiring a label. E2E still waits
+            # for ready-precise or main2main; this path runs the selected CPU
+            # UT.
             MODE="all"
           elif [ "${HAS_READY_PRECISE}" = "true" ] || [ "${HAS_NO_RUN_LABEL}" = "true" ]; then
             if [ "${RECOMMEND_RESULT}" != "success" ]; then
@@ -740,7 +749,7 @@ jobs:
             exit 1
           fi
           echo "mode=${MODE}" >> "$GITHUB_OUTPUT"
-          echo "Selection mode: ${MODE} (src=${SRC:-unknown} ci_pipeline=${CI_PIPELINE:-unknown} ut_relevant=${UT_RELEVANT:-unknown})"
+          echo "Selection mode: ${MODE} (src=${SRC:-unknown} ci_pipeline_logic=${CI_PIPELINE_LOGIC:-unknown} ci_pipeline_config=${CI_PIPELINE_CONFIG:-unknown} ut_relevant=${UT_RELEVANT:-unknown})"
 
       - name: Select tests from coverage recommendations
         id: scope-rec
@@ -986,20 +995,14 @@ jobs:
 
   # Summary gate job — use this single, stable name as the required status check
   # in GitHub branch protection rules instead of tracking individual matrix job names.
-  gate:
-    # A skipped required check counts as satisfied. Unrelated labels must use
-    # a different check name so they cannot replace the actual gate verdict.
-    # Keep the job ID distinct too: skipped job names may remain unexpanded.
-    name: >-
-      ${{ needs.pre-commit.result == 'skipped' &&
-          needs.check-revert-waiver.outputs.verified_label_event == '' && 'ci-ignored' || 'ci-gate' }}
+  ci-gate:
     needs: [check-revert-waiver, pre-commit, cpu-ut, select-tests, run-selected-tests, run-selected-tests-a5]
     # The only producer of the required `ci-gate` check. Review events
     # re-evaluate the gate by re-running this job inside the original
     # pull_request run (see pr_refresh_ci_gate.yaml), so the required check
-    # flips in place. An unrelated event must never create a same-name check:
-    # a skipped check would shadow the real verdict and let the PR merge
-    # before the gate rewrites it. `!cancelled()` is what
+    # flips in place - and no second check-run under this name is ever
+    # created: a skipped same-name check would shadow the real verdict and
+    # let the PR merge before the gate rewrites it. `!cancelled()` is what
     # makes the gate run even when a needed job failed - without it, the
     # default success() would skip ci-gate, and a skipped required check
     # counts as satisfied on GitHub.
@@ -1009,12 +1012,7 @@ jobs:
     # check, and running it at the end of the workflow means reviews
     # submitted while the tests run are already visible when it judges - so
     # a mid-CI approval turns the gate green without any re-run.
-    # A verified waiver skips pre-commit but still needs the required gate to
-    # confirm its authorization and report the result for this commit.
-    if: >-
-      ${{ !cancelled() && (needs.pre-commit.result != 'skipped' ||
-          (needs.check-revert-waiver.result == 'success' &&
-           needs.check-revert-waiver.outputs.verified_label_event != '')) }}
+    if: ${{ !cancelled() }}
     runs-on: linux-amd64-cpu-2-hk
     timeout-minutes: 360
     permissions:
@@ -1140,8 +1138,13 @@ jobs:
           HAS_TESTS_A5="${{ needs.select-tests.outputs.has_tests_a5 == 'true' }}"
           # Path categories from the pre-commit paths-filter, read once so the
           # cpu-ut check and the select-tests skip branch below share them.
+          # ci_pipeline_logic forces MODE=all in select-tests; ci_pipeline_config
+          # (pure runtime config) does not — it falls through like any other
+          # non-logic change. ci-gate only escalates ci_pipeline_logic to
+          # ready-precise; config-only PRs pass through.
           SRC_FILTER="${{ needs.pre-commit.outputs.src }}"
-          CI_PIPELINE_FILTER="${{ needs.pre-commit.outputs.ci_pipeline }}"
+          CI_PIPELINE_LOGIC_FILTER="${{ needs.pre-commit.outputs.ci_pipeline_logic }}"
+          CI_PIPELINE_CONFIG_FILTER="${{ needs.pre-commit.outputs.ci_pipeline_config }}"
           UT_RELEVANT="${{ needs.pre-commit.outputs.ut_relevant }}"
           HAS_UT="${{ needs.select-tests.outputs.has_ut }}"
 
@@ -1151,7 +1154,8 @@ jobs:
           echo "has_ut: ${HAS_UT}"
           echo "ut_relevant: ${UT_RELEVANT}"
           echo "src filter: ${{ needs.pre-commit.outputs.src }}"
-          echo "ci_pipeline filter: ${{ needs.pre-commit.outputs.ci_pipeline }}"
+          echo "ci_pipeline_logic filter: ${{ needs.pre-commit.outputs.ci_pipeline_logic }}"
+          echo "ci_pipeline_config filter: ${{ needs.pre-commit.outputs.ci_pipeline_config }}"
           echo "vllm target: ${{ needs.pre-commit.outputs.target }} (ref: ${{ needs.pre-commit.outputs.vllm_ref }})"
           echo "select-tests: ${SELECT_TESTS_RESULT} (source: ${SELECTION_SOURCE:-unknown})"
           echo "has_tests: ${HAS_TESTS}"
@@ -1195,10 +1199,13 @@ jobs:
               # select-tests runs for ready-precise, main2main, and unlabeled
               # PRs. A skip here is ready-a5 alone. Docs-only skips pass;
               # source changes still need a run-enabling label.
-              if [ "${SRC_FILTER}" != "true" ] && [ "${CI_PIPELINE_FILTER}" != "true" ]; then
+              # ci_pipeline_config (runtime config) does NOT escalate here
+              # because it never forces MODE=all — it falls through like any
+              # other non-logic change.
+              if [ "${SRC_FILTER}" != "true" ] && [ "${CI_PIPELINE_LOGIC_FILTER}" != "true" ]; then
                 echo "::notice::No source paths changed; precision tests are not required for this PR."
               else
-                add "This PR touches source code (src=${SRC_FILTER}, ci_pipeline=${CI_PIPELINE_FILTER}), so precision/full tests are required before merge. Fix: a maintainer adds the 'ready-precise' label; the workflow reruns automatically once the label is added."
+                add "This PR touches source code (src=${SRC_FILTER}, ci_pipeline_logic=${CI_PIPELINE_LOGIC_FILTER}, ci_pipeline_config=${CI_PIPELINE_CONFIG_FILTER}), so precision/full tests are required before merge. Fix: a maintainer adds the 'ready-precise' label; the workflow reruns automatically once the label is added."
               fi
             elif [ "${SELECT_TESTS_RESULT}" != "success" ]; then
               add "select-tests failed. Open the failed 'select-tests' job above to see which step failed (checkout/rebase, coverage config validation, or test selection)."
@@ -1220,11 +1227,12 @@ jobs:
 
               # Unlabeled runs already executed the recommendation and CPU UT.
               # E2E is skipped on purpose. Do not exit here: the reasons above
-              # still aggregate. Source and CI-pipeline changes still cannot
-              # merge until a label actually runs E2E.
+              # still aggregate. Source and CI-pipeline-logic changes still
+              # cannot merge until a label actually runs E2E. ci_pipeline_config
+              # (runtime config only) is intentionally not an escalator here.
               if [ "${HAS_MAIN2MAIN_LABEL}" != "true" ] && [ "${HAS_READY_LABEL}" != "true" ]; then
-                if [ "${SRC_FILTER}" = "true" ] || [ "${CI_PIPELINE_FILTER}" = "true" ]; then
-                  add "This PR touches source code (src=${SRC_FILTER}, ci_pipeline=${CI_PIPELINE_FILTER}), so precision/full tests are required before merge. Recommended tests and CPU UT already ran; E2E did not. Fix: a maintainer adds the 'ready-precise' label; the workflow reruns automatically once the label is added."
+                if [ "${SRC_FILTER}" = "true" ] || [ "${CI_PIPELINE_LOGIC_FILTER}" = "true" ]; then
+                  add "This PR touches source code (src=${SRC_FILTER}, ci_pipeline_logic=${CI_PIPELINE_LOGIC_FILTER}, ci_pipeline_config=${CI_PIPELINE_CONFIG_FILTER}), so precision/full tests are required before merge. Recommended tests and CPU UT already ran; E2E did not. Fix: a maintainer adds the 'ready-precise' label; the workflow reruns automatically once the label is added."
                 else
                   echo "::notice::No run-enabling label; recommended tests and CPU UT ran, E2E was not executed."
                 fi
