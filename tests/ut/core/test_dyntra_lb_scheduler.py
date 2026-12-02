@@ -1859,6 +1859,9 @@ def test_dyntra_lb_pause_hides_lb_paused_req_from_connectors(monkeypatch):
         return orig_build_kv_meta(scheduler_output)
 
     class _FakeECConnector:
+        def on_new_request(self, _request) -> None:
+            pass
+
         def build_connector_meta(self, scheduler_output):
             ec_meta_refs.append(scheduler_output.preempted_req_ids)
             return SimpleNamespace(preempted_req_ids=scheduler_output.preempted_req_ids)
