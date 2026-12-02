@@ -68,7 +68,12 @@ def test_hbm_prefix_is_ready_while_external_prefix_waits_in_same_batch(num_exter
     obj = worker()
     load(PUSH, "_register_composite_layer_aliases", {}, OWNER)(obj)
     states = {
-        name: SimpleNamespace(destinations={1: object()}, available_layers={}, local_request_id=name, error=None)
+        name: SimpleNamespace(
+            destinations={1: SimpleNamespace(block_mapping_cache={})},
+            available_layers={},
+            local_request_id=name,
+            error=None,
+        )
         for name in ("hbm", "pool")
     }
     obj._reqs_send_state = states
