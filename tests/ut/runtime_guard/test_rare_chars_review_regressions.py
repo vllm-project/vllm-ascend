@@ -664,7 +664,7 @@ def test_finish_incident_req_idx_matches_batch_position():
     alert = det.finish_request("b")
 
     assert alert is not None
-    assert alert.detail["req_idx"] == 1  # "b" sits at index 1, not 0
+    assert alert.req_idx == 1  # "b" sits at index 1, not 0
 
 
 def test_persistent_feed_failure_latches_off():
