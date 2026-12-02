@@ -29,9 +29,22 @@ def small_batch_program(
     corr_shape: tuple[object, ...]
     kg_shape: tuple[object, ...]
     metadata_shape: tuple[object, ...]
+    decay_rows = T.dynamic("decay_rows")
+    key_rows = T.dynamic("key_rows")
     paged = page_layout is not None
     if paged:
-        conv_stride, conv_row, state_stride, corr_stride, kg_stride = page_layout
+        (
+            conv_stride,
+            conv_row,
+            state_stride,
+            corr_stride,
+            kg_stride,
+            corr_head_stride,
+            kg_head_stride,
+            batch_records,
+            store_decay,
+            store_normalized_key,
+        ) = page_layout
         cs_shape = (T.dynamic("conv_rows"), D)
         state_shape = (T.dynamic("state_rows"), D)
         corr_shape = (T.dynamic("correction_rows"), D)
@@ -39,6 +52,8 @@ def small_batch_program(
         metadata_shape = (3, B)
     else:
         conv_stride = conv_row = state_stride = corr_stride = kg_stride = 0
+        corr_head_stride = kg_head_stride = L
+        batch_records = store_decay = store_normalized_key = False
         cs_shape = (B + 1, L + 2, 3 * H * D)
         state_shape = ((B + 1) * H * D, D)
         corr_shape = (B + 1, H, L, D)
@@ -65,6 +80,8 @@ def small_batch_program(
         Y: T.Tensor((B * L, H * D), "bfloat16"),  # type: ignore[valid-type]
         Correction: T.Tensor(corr_shape, "float32"),  # type: ignore[valid-type]
         KG: T.Tensor(kg_shape, "bfloat16"),  # type: ignore[valid-type]
+        DecayCache: T.Tensor((decay_rows, D), "bfloat16"),  # type: ignore[valid-type]
+        NormalizedKey: T.Tensor((key_rows, D), "bfloat16"),  # type: ignore[valid-type]
     ):
         with T.MixedKernel(32, sids=2) as (bx, sid):
             al1 = T.alloc_l1((16, D), "bfloat16")
@@ -299,7 +316,7 @@ def small_batch_program(
                                     prefix[t, j] = decay[t, j]
                                 else:
                                     prefix[t, j] = prefix[t - 1, j] * decay[t, j]
-                        for t, j in T.Parallel(16, D):
+                        for t, j in T.Parallel(state_rows, D):
                             if t < L:
                                 qk[t, j] = knq[1, t, j] * prefix[t, j]
                             elif t < 2 * L:
@@ -465,10 +482,28 @@ def small_batch_program(
                             y[t, v] = yf[t, v]
                 T.copy(y, Y[b * L : (b + 1) * L, h * D : (h + 1) * D])
                 if paged:
-                    cr = Accepted[1, b] * corr_stride + h * L
-                    kr = Accepted[1, b] * kg_stride + h * L
+                    # Worker-owned records follow batch order. In the older four-cache
+                    # layout the scheduler assigns records to the checkpoint page.
+                    record = b if batch_records else Accepted[1, b]
+                    cr = record * corr_stride + h * corr_head_stride
+                    kr = record * kg_stride + h * kg_head_stride
                     T.copy(corr, Correction[cr : cr + L, :])
-                    T.copy(kg, KG[kr : kr + L, :])
+                    if store_decay:
+                        aux_offset = (b * H + h) * kg_head_stride
+                        with T.SimtVF(threads=128):
+                            for t, j in T.Parallel(L, D):
+                                conv[0, t, j] = decay[t, j]
+                                if store_normalized_key:
+                                    conv[2, t, j] = knq[1, t, j]
+                        T.copy(conv[0, :, :], DecayCache[aux_offset : aux_offset + L, :])
+                        if store_normalized_key:
+                            T.copy(conv[2, :, :], NormalizedKey[aux_offset : aux_offset + L, :])
+                        # The native commit path consumes precomputed decay and leaves
+                        # the raw-gate half of the packed record untouched.
+                        for t in T.Unroll(L):
+                            T.copy(conv[1, t, :], KG[kr + t, :D])
+                    else:
+                        T.copy(kg, KG[kr : kr + L, :])
                 else:
                     T.copy(corr, Correction[b + 1, h, :, :])
                     T.copy(kg, KG[b + 1, h, :, :])

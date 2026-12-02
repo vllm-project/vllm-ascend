@@ -228,13 +228,14 @@ def test_custom_op_fake_tensor_and_compile(compilations):
     assert len(compilations) == 1
 
 
+@pytest.mark.parametrize(("batch", "tokens", "request_records"), [(2, 1, True), (10, 6, False), (3, 16, True)])
 @torch.inference_mode()
-def test_whole_kda_matches_native_with_distinct_cache_pages():
+def test_fused_middle_matches_native_with_distinct_cache_pages(batch, tokens, request_records):
     from tests.kda_verify_utils import KDAConfig, NativeKDAReference, check_errors, make_inputs, relative_error
-    from vllm_ascend.ops.tilelang.megaKda.kda import WholeKDA
+    from vllm_ascend.ops.tilelang.megaKda.kda import FusedMiddle
 
     torch.npu.set_device(0)
-    config = KDAConfig(batch=10, tokens=6)
+    config = KDAConfig(batch=batch, tokens=tokens)
     inputs = make_inputs(config, device="npu", seed=2026)
     native = NativeKDAReference(config, inputs)
     native.accepted.copy_(torch.arange(config.batch, device="npu") % config.tokens + 1)
@@ -242,7 +243,10 @@ def test_whole_kda_matches_native_with_distinct_cache_pages():
     native.reset()
     checkpoint = native.state.clone()
     projection = native.project()
-    expected = native()
+    native.kg.fill_(float("nan"))
+    ref_decay = torch.empty_like(native.correction, dtype=torch.bfloat16) if request_records else None
+    ref_key = torch.empty_like(ref_decay) if ref_decay is not None else None
+    expected = native(decay_cache=ref_decay, normalized_key_cache=ref_key)
 
     # The convolution and ReplaySSM pages need not have the same physical IDs.
     # Reverse convolution page order for the fused run while preserving the same
@@ -268,24 +272,48 @@ def test_whole_kda_matches_native_with_distinct_cache_pages():
         dt_bias=inputs["dt_bias"],
         o_norm=SimpleNamespace(weight=inputs["norm_w"], eps=config.eps),
     )
+    if request_records:
+        assert ref_decay is not None and ref_key is not None
+        layer.kv_cache = (conv, layer.kv_cache[1])
+        layer.conv1d = SimpleNamespace(weight=inputs["conv_w"].reshape(3 * config.heads * config.dim, 1, 4))
+        layer.recoverssm_records = SimpleNamespace(
+            correction=correction,
+            key_gate=kg,
+            decay_cache=torch.full_like(ref_decay, float("nan")),
+            normalized_key_cache=torch.full_like(ref_key, float("nan")),
+        )
     metadata = torch.stack((conv_ids, native.indices, native.accepted))
-    fused = WholeKDA(layer)
+    fused = FusedMiddle(layer)
     workspace = fused.allocate(native.x)
     for scratch in workspace:
         scratch.fill_(float("nan"))
     output = fused(native.x, metadata, workspace)
     torch.npu.synchronize()
 
+    # Current model records use request order; the four-cache API uses checkpoint pages.
+    used = slice(0, batch) if request_records else slice(1, batch + 1)
+    unused = batch if request_records else 0
+    key_width = config.dim if request_records else 2 * config.dim
     check_errors(
         {
             "in_proj": relative_error(workspace[0][: len(projection)], projection),
             "gated_norm": relative_error(workspace[1], native.normalized.reshape_as(workspace[1])),
             "o_proj": relative_error(output, expected),
             "conv": relative_error(conv.index_select(0, conv_ids.long()), native.cs[1:]),
-            "correction": relative_error(correction[1:], native.correction[1:]),
-            "kg": relative_error(kg[1:], native.kg[1:]),
+            "correction": relative_error(correction[used], native.correction[:batch]),
+            "kg": relative_error(kg[used, :, :, :key_width], native.kg[:batch, :, :, :key_width]),
         }
     )
     torch.testing.assert_close(layer.kv_cache[1], checkpoint, rtol=0, atol=0)
     assert conv[0].count_nonzero().item() == 0
-    assert correction[0].isnan().all().item() and kg[0].isnan().all().item()
+    assert correction[unused].isnan().all().item() and kg[unused].isnan().all().item()
+    if request_records:
+        assert ref_decay is not None and ref_key is not None
+        records = layer.recoverssm_records
+        assert relative_error(records.decay_cache[used], ref_decay[used]) < 0.003
+        assert relative_error(records.normalized_key_cache[used], ref_key[used]) < 0.003
+        assert kg[used, :, :, config.dim :].isnan().all().item()
+        assert (
+            records.decay_cache[unused].isnan().all().item()
+            and records.normalized_key_cache[unused].isnan().all().item()
+        )

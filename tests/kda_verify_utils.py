@@ -76,7 +76,9 @@ class NativeKDAReference:
     def project(self) -> torch.Tensor:
         return F.linear(self.x, self.i["w_in"])
 
-    def __call__(self) -> torch.Tensor:
+    def __call__(
+        self, *, decay_cache: torch.Tensor | None = None, normalized_key_cache: torch.Tensor | None = None
+    ) -> torch.Tensor:
         c, i = self.c, self.i
         b, tokens, h, d = c.batch, c.tokens, c.heads, c.dim
         projected = self.project()
@@ -112,6 +114,9 @@ class NativeKDAReference:
             self.indices,
             tokens,
             out=self.core,
+            decay_cache=decay_cache,
+            normalized_key_cache=normalized_key_cache,
+            store_raw_gate=decay_cache is None,
         )
         norm = self.norm(core, g2, i["norm_w"], None, activation="sigmoid", eps=c.eps, out=self.normalized)
         output = F.linear(norm.reshape(b * tokens, h * d), i["w_o"])

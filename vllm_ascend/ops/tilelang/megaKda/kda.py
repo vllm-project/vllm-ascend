@@ -1,249 +1,149 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Single-launch BF16 KDA verify for six-token GLM-5.3 requests on Ascend."""
+"""BF16 GLM5Next verification with native projections and a fused TileLang middle."""
 
-from contextlib import suppress
 from functools import lru_cache
 from types import SimpleNamespace
 
-import regex as re
-import tilelang.ascend.language as T
+import tilelang
+import torch
+import torch.nn.functional as F
 
-from .kda_gate import gate_projection_program
-from .kda_projection import pack_weight, program
+from .kda_gate import GATE_TILE_ROWS, gate_projection_program
 from .kda_recurrent import small_batch_program
-from .kda_recurrent_simd import small_batch_program as simd_middle_program
 
 
-def abi_program(c, page_layout):
-    B, L, hidden_size, H, D = T.dynamic("B"), 6, 4096, 64, 128
-    PITCH = 3 * H * D + H + 2 * D
-    gate_shape = (H // 2, 2 * D, D)
-    conv_stride, conv_row, state_stride, corr_stride, kg_stride = page_layout
-    cs_shape = (T.dynamic("conv_rows"), D)
-    state_shape = (T.dynamic("state_rows"), D)
-    corr_shape = (T.dynamic("correction_rows"), D)
-    kg_shape = (T.dynamic("kg_rows"), 2 * D)
-    metadata_shape = (3, B)
-    M, CORES = 64, 32
-    PCOLS = PITCH
-
-    @T.prim_func
-    def main(
-        X: T.Tensor((B * L, hidden_size), "bfloat16"),  # type: ignore[valid-type]
-        Wi: T.Tensor((hidden_size // 16, PITCH, 16), "bfloat16"),  # type: ignore[valid-type]
-        Wo: T.Tensor((H * D // 16, hidden_size, 16), "bfloat16"),  # type: ignore[valid-type]
-        Out: T.Tensor((T.ceildiv(B * L, M) * M, hidden_size), "bfloat16"),  # type: ignore[valid-type]
-        P: T.Tensor((T.ceildiv(B * L, M) * M, PCOLS), "bfloat16"),  # type: ignore[valid-type]
-        WF: T.Tensor(gate_shape, "bfloat16"),  # type: ignore[valid-type]
-        WG: T.Tensor(gate_shape, "bfloat16"),  # type: ignore[valid-type]
-        CW: T.Tensor((H, 3, 4, D), "bfloat16"),  # type: ignore[valid-type]
-        CS: T.Tensor(cs_shape, "bfloat16"),  # type: ignore[valid-type]
-        State: T.Tensor(state_shape, "float32"),  # type: ignore[valid-type]
-        Accepted: T.Tensor(metadata_shape, "int32"),  # type: ignore[valid-type]
-        A: T.Tensor((H,), "float32"),  # type: ignore[valid-type]
-        DT: T.Tensor((H, D), "float32"),  # type: ignore[valid-type]
-        NW: T.Tensor((D,), "bfloat16"),  # type: ignore[valid-type]
-        Y: T.Tensor((B * L, H * D), "bfloat16"),  # type: ignore[valid-type]
-        Correction: T.Tensor(corr_shape, "float32"),  # type: ignore[valid-type]
-        GF: T.Tensor((T.ceildiv(B * L, 32) * 32, H, D), "bfloat16"),  # type: ignore[valid-type]
-        GG: T.Tensor((T.ceildiv(B * L, 32) * 32, H, D), "bfloat16"),  # type: ignore[valid-type]
-        KG: T.Tensor(kg_shape, "bfloat16"),  # type: ignore[valid-type]
-    ):
-        with T.MixedKernel(CORES, sids=2) as (bx, sid):
-            # Preserve tensor and shape arguments for the Cython launch adapter.
-            operand = T.alloc_l1((32, 16), "bfloat16")
-            accum = T.alloc_l0c((32, 32), "float32")
-            shared = T.alloc_shared((16, 32), "float32")
-            T.copy(X[:32, :16], operand)
-            T.gemm(operand, operand, accum, transpose_B=True, clear_accum=True)
-            T.dual_copy(accum, shared)
-            tmp = T.alloc_shared((1,), "float32")
-            with T.SimtVF(threads=1):
-                tmp[0] = (
-                    T.cast(B + CS.shape[0] + State.shape[0] + Correction.shape[0] + KG.shape[0], "float32")
-                    + T.cast(X[0, 0], "float32")
-                    + T.cast(Wi[0, 0, 0], "float32")
-                    + T.cast(Wo[0, 0, 0], "float32")
-                    + T.cast(P[0, 0], "float32")
-                    + T.cast(WF[0, 0, 0], "float32")
-                    + T.cast(WG[0, 0, 0], "float32")
-                    + T.cast(CW[0, 0, 0, 0], "float32")
-                    + T.cast(CS[0, 0], "float32")
-                    + State[0, 0]
-                    + T.cast(Accepted[0, 0], "float32")
-                    + A[0]
-                    + DT[0, 0]
-                    + T.cast(NW[0], "float32")
-                    + T.cast(Y[0, 0], "float32")
-                    + Correction[0, 0]
-                    + T.cast(GF[0, 0, 0], "float32")
-                    + T.cast(GG[0, 0, 0], "float32")
-                    + T.cast(KG[0, 0], "float32")
-                )
-            with T.SimtVF(threads=1):
-                Out[0, 0] = T.cast(tmp[0] + shared[0, 0], "bfloat16")
-
-    return main
+def gate_schedule(board, batch, tokens):
+    """Select the gate and vector schedules measured on Atlas 850E and 850."""
+    dt_board = board == "Ascend950DT_9581"
+    pr_board = board == "Ascend950PR_958b"
+    if tokens == 6:
+        return batch >= 5, False
+    if tokens == 8:
+        batch_gates = batch >= 5 and (dt_board or (pr_board and batch in (9, 10)))
+        return batch_gates, batch_gates or (pr_board and batch >= 11)
+    if dt_board or pr_board:
+        return tokens > 8 or batch >= (5 if dt_board else 3) or (tokens == 5 and batch == 4), True
+    return False, False
 
 
-def compose(c, layout, lower):
-    names = ("q", "g", "mid", "o")
-    m = c.tile_rows
-    # Each phase reuses the physical L1, UB and L0 buffers.
-    n = 784 if m <= 80 else 400 if m <= 160 else 272 if m <= 240 else 208
-    mid_program = simd_middle_program if c.simd else small_batch_program
-    inline_gates = c.batch == 1
-    funcs = (
-        lambda c, layout: program(4096, 24896, m, n, 256 if m in (96, 112) else 128, cache_hint=4),
-        lambda c, layout: gate_projection_program(c),
-        lambda c, layout: mid_program(c, page_layout=layout, batch_gates=not inline_gates, fast_math=True),
-        lambda c, layout: program(8192, 4096, m, 128, 256),
+def projection_rows(board, batch, tokens):
+    """Use the padded native GEMM shapes from the tuned benchmark."""
+    rows = batch * tokens
+    if tokens in (6, 8) and batch in (6, 7, 8):
+        return max(rows, 54), rows
+    if tokens == 6 and batch in (14, 17, 19, 22):
+        return rows + tokens, rows
+    if board == "Ascend950DT_9581" and (tokens, batch) == (5, 20):
+        return 105, 100
+    if board == "Ascend950DT_9581" and (tokens, batch) == (13, 10):
+        return 143, 160
+    return rows, rows
+
+
+@lru_cache(maxsize=1)
+def compile_gate():
+    config = SimpleNamespace(heads=64, dim=128)
+    return tilelang.compile(gate_projection_program(config), target="ascend", execution_backend="cython")
+
+
+def compile_middle(eps, lower_bound, page_layout, batch, tokens, batch_gates, fast_math):
+    reuse_weights = batch in (1, 3, 5, 6, 7, 8, 9, 10)
+    precompute_keys = (
+        fast_math and -5 <= lower_bound <= 0 and ((tokens == 9 and batch >= 11) or (tokens == 16 and batch >= 32))
     )
-    helpers = []
-    calls = {}
-    all_args: dict[str, str] = {}
-    shared_bytes = 0
-    for name, make in zip(names, funcs):
-        phase = lower(make(c, layout))
-        source = phase.kernel_source
-        for f in phase.device_mod.functions.values():
-            shared_bytes = max(shared_bytes, int(f.attrs.get("dyn_shared_memory_buf", 0)))
-        sig = re.search(r'extern "C" __global__ .*?void main_kernel\(([^)]*)\) \{', source)
-        if not sig:
-            raise RuntimeError("Unrecognized TileLang Ascend entry signature")
-        fields = [field.strip() for field in sig[1].split(",")]
-        args = [field.rsplit(" ", 1)[-1] for field in fields]
-        rename = (
-            {"X": "X", "W": "Wi", "Y": "P", "Meta": "Accepted"}
-            if name == "q"
-            else ({"X": "Y", "W": "Wo", "Y": "Out", "Meta": "Accepted"} if name == "o" else {})
-        )
-        if name == "mid" and not inline_gates:
-            rename = {"WF": "GF", "WG": "GG"}
-        if name == "g":
-            rename = {"rows": "(B * 6)"}
-        mapped = [rename.get(a, a) for a in args]
-        all_args.update(
-            (m, re.sub(r"\b" + a + r"$", m, field)) for a, m, field in zip(args, mapped, fields) if m.isidentifier()
-        )
-        calls[name] = "piece_" + name + "(" + ", ".join(mapped) + ");\n"
-        source = (
-            source[: sig.start()] + "__aicore__ inline void piece_" + name + "(" + sig[1] + ") {" + source[sig.end() :]
-        ).replace("  asc_init();", "")
-        source = source.replace("main_kernel_", "piece_" + name + "_")
-        if name in ("q", "o"):
-            source = source.replace("compact_nz_weight", name + "_compact_nz_weight").replace(
-                "global_nz_weight", name + "_global_nz_weight"
-            )
-        helpers.append(source)
-    fields = sorted(all_args, key=lambda n: ("*" not in all_args[n], n))
-    sign = ", ".join(all_args[k] for k in fields)
-    fence = "asc_sync_pipe(PIPE_ALL);\n"
-    gates = (
-        ""
-        if inline_gates
-        else calls["g"] + fence + "asc_sync_inter_arrive(PIPE_FIX,15); asc_sync_inter_wait(PIPE_FIX,15);\n"
-    )
-    cb = (
-        calls["q"]
-        + fence
-        + "asc_sync_inter_arrive(PIPE_FIX,12); asc_sync_inter_wait(PIPE_MTE2,12);\n"
-        + fence
-        + gates
-        + "asc_sync_intra_arrive(PIPE_FIX,10); asc_sync_intra_arrive(PIPE_FIX,26);\n"
-        + calls["mid"]
-        + fence
-        + "asc_sync_intra_wait(PIPE_MTE2,11); asc_sync_intra_wait(PIPE_MTE2,27);\n"
-        + calls["o"]
-        + fence
-    )
-    vb = (
-        "asc_sync_intra_wait(PIPE_MTE2,10);\n"
-        + calls["mid"]
-        + fence
-        + "asc_sync_inter_arrive(PIPE_MTE3,13); asc_sync_inter_wait(PIPE_MTE3,13);\n"
-        + "asc_sync_intra_arrive(PIPE_MTE3,11);\n"
-    )
-    if c.batch == 10:
-        from .kda_batch10 import schedule_batch10
-
-        # A different TileLang lowering can use the generic phase schedule.
-        with suppress(ValueError):
-            helpers, cb, vb = schedule_batch10(helpers, calls, layout)
-    for tag, body in [("c", cb), ("v", vb)]:
-        helpers.append(
-            "__aicore__ inline int fused_tilelang_body_" + tag + "(" + sign + ") {\n" + body + "return 0;\n}"
-        )
-    return "\n".join(helpers), shared_bytes, fields
-
-
-@lru_cache(maxsize=128)
-def compile_hybrid(eps, lower_bound, layout, m, single, simd, paired_batch10=False):
-    from tilelang.jit.kernel import JITKernel
-
-    cfg = SimpleNamespace(
-        eps=eps,
-        lower_bound=lower_bound,
-        batch=10 if paired_batch10 else (1 if single else 2),
-        tile_rows=m,
-        simd=simd,
-        tokens=6,
-        heads=64,
-        hidden=4096,
-        dim=128,
+    # B is dynamic. The middle schedule only specializes one- and two-request batches.
+    return _compile_middle(
+        eps, lower_bound, page_layout, min(batch, 3), tokens, batch_gates, fast_math, reuse_weights, precompute_keys
     )
 
-    class ComposedKernel(JITKernel):
-        def _compile_artifact(self, *args, **kwargs):
-            lower = super()._compile_artifact
-            helpers, shared_bytes, callee_fields = compose(cfg, layout, lambda f: lower(f, *args[1:], **kwargs))
-            artifact = lower(*args, **kwargs)
-            for symbol, func in list(artifact.device_mod.functions.items()):
-                artifact.device_mod.update_func(symbol, func.with_attr("dyn_shared_memory_buf", shared_bytes))
-            sig = re.search(r'extern "C" __global__ .*?void main_kernel\(([^)]*)\) \{', artifact.kernel_source)
-            if sig is None:
-                raise RuntimeError("Unrecognized TileLang Ascend entry signature")
-            assert "__mix__(1, 2)" in sig[0], "Adapter must launch paired Cube and Vector cores"
-            fields = [field.strip().rsplit(" ", 1)[-1] for field in sig[1].split(",")]
-            assert callee_fields == fields, (callee_fields, fields)
-            params = ", ".join(fields)
-            entry = (
-                sig[0]
-                + "\nasc_init();\nif ASC_IS_AIC { fused_tilelang_body_c("
-                + params
-                + "); }\nif ASC_IS_AIV { fused_tilelang_body_v("
-                + params
-                + "); }\n}\n"
-            )
-            artifact.kernel_source = helpers + "\n" + entry
-            return artifact
 
-    return ComposedKernel(abi_program(cfg, layout), target="ascend", execution_backend="cython")
+@lru_cache(maxsize=256)
+def _compile_middle(
+    eps, lower_bound, page_layout, batch, tokens, batch_gates, fast_math, reuse_weights, precompute_keys
+):
+    config = SimpleNamespace(
+        batch=batch, tokens=tokens, hidden=4096, heads=64, dim=128, eps=eps, lower_bound=lower_bound
+    )
+    program = small_batch_program(
+        config,
+        reuse_weights=reuse_weights,
+        batch_gates=batch_gates,
+        fast_math=fast_math,
+        precompute_keys=precompute_keys,
+        page_layout=page_layout,
+    )
+    return tilelang.compile(program, target="ascend", execution_backend="cython")
 
 
-class WholeKDA:
-    """Bind BF16 verify weights and paged ReplaySSM storage for a single layer.
+class FusedMiddle:
+    """Bind one layer's native GEMM weights and paged ReplaySSM caches.
 
-    metadata contains conv page IDs, checkpoint page IDs, and accepted lengths.
-    Prepare metadata with the scheduler before calling the layer.
+    Call with uniform verification lengths and metadata rows containing convolution
+    page IDs, checkpoint page IDs and accepted lengths, respectively.
     """
 
     def __init__(self, layer, batch=None):
-        import torch
         import torch_npu
 
-        conv, state, corr, kg = layer.kv_cache
+        batch_records = len(layer.kv_cache) == 2
+        decay = normalized_key = None
+        if batch_records:
+            conv, state = layer.kv_cache
+            records = layer.recoverssm_records
+            if records is None:
+                raise ValueError("FusedMiddle requires bound RecoverSSM records")
+            corr, kg = records.correction, records.key_gate
+            decay, normalized_key = records.decay_cache, records.normalized_key_cache
+        else:
+            conv, state, corr, kg = layer.kv_cache
         if layer._conv_state_dim_first:
             conv = conv.transpose(-1, -2)
-        if conv.stride(2) != 1 or any(not t[0].is_contiguous() for t in (state, corr, kg)):
+        if layer.kda_lower_bound is None:
+            raise ValueError("FusedMiddle requires a bounded KDA decay gate")
+        if (
+            conv.ndim != 3
+            or conv.shape[2] != 3 * 64 * 128
+            or state.shape[1:] != (64, 128, 128)
+            or corr.ndim != 4
+            or corr.shape[1] != 64
+            or corr.shape[3] != 128
+            or kg.ndim != 4
+            or kg.shape[1] != 64
+            or kg.shape[3] != 256
+            or conv.stride(2) != 1
+            or any(not t[0].is_contiguous() for t in (state, corr, kg))
+            or conv.dtype != torch.bfloat16
+            or state.dtype != torch.float32
+            or corr.dtype != torch.float32
+            or kg.dtype != torch.bfloat16
+            or any(t.device != conv.device for t in (state, corr, kg))
+        ):
             raise ValueError("Unsupported ReplaySSM page layout")
+        if normalized_key is not None and decay is None:
+            raise ValueError("Normalized-key records require decay records")
+        for aux in (decay, normalized_key):
+            if aux is not None and (
+                aux.shape != (*kg.shape[:-1], 128)
+                or aux.dtype != torch.bfloat16
+                or aux.device != conv.device
+                or not aux.is_contiguous()
+            ):
+                raise ValueError("Expected contiguous BF16 RecoverSSM auxiliary records matching the key/gate cache")
         strides = (conv.stride(0), conv.stride(1), state.stride(0), corr.stride(0), kg.stride(0))
         widths = (128, 128, 128, 128, 256)
         if any(stride % width for stride, width in zip(strides, widths)):
             raise ValueError("Cache strides must be multiples of the corresponding head width")
-        layout = tuple(stride // width for stride, width in zip(strides, widths))
-        self.paired_batch10 = torch.npu.get_device_name(conv.device) == "Ascend950DT_9581"
+        layout = tuple(stride // width for stride, width in zip(strides, widths)) + (
+            corr.shape[2],
+            kg.shape[2],
+            batch_records,
+            decay is not None,
+            normalized_key is not None,
+        )
         self.config = (layer.o_norm.eps, layer.kda_lower_bound, layout)
+        self.board = torch.npu.get_device_name(conv.device)
+        self.tokens_capacity = min(conv.shape[1] - 2, corr.shape[2], kg.shape[2])
+        self.record_capacity = min(corr.shape[0], kg.shape[0]) if batch_records else None
 
         def flat(t, width):
             size = 1 + sum((n - 1) * s for n, s in zip(t.shape, t.stride()))
@@ -251,31 +151,39 @@ class WholeKDA:
                 raise ValueError("Cache ends in an incomplete head row")
             return t.as_strided((size // width, width), (width, 1))
 
-        def weight(module):
-            return torch_npu.npu_format_cast(module.weight, 2).contiguous()
+        def weight(module, expected_shape):
+            w = module.weight.detach()
+            if w.shape != expected_shape or w.dtype != torch.bfloat16 or w.device != conv.device:
+                raise ValueError(f"Expected a BF16 weight of shape {expected_shape} on the cache device")
+            return torch_npu.npu_format_cast(w, 2).contiguous()
 
-        self.win = pack_weight(weight(layer.in_proj_qkvbfg_a), 0, 0)
-        self.wo = pack_weight(weight(layer.o_proj), 0, 0)
-        self.wf = weight(layer.f_b_proj).reshape(32, 256, 128)
-        self.wg = weight(layer.g_b_proj).reshape(32, 256, 128)
-        self.cw = (
-            torch.stack([m.weight.reshape(64, 128, 4) for m in (layer.q_conv1d, layer.k_conv1d, layer.v_conv1d)], dim=1)
-            .permute(0, 1, 3, 2)
-            .bfloat16()
-            .contiguous()
-        )
+        self.win = weight(layer.in_proj_qkvbfg_a, (24896, 4096))
+        self.wo = weight(layer.o_proj, (4096, 8192))
+        self.wf = weight(layer.f_b_proj, (8192, 128)).reshape(32, 256, 128)
+        self.wg = weight(layer.g_b_proj, (8192, 128)).reshape(32, 256, 128)
+        if hasattr(layer, "conv1d"):
+            conv_weight = layer.conv1d.weight.detach().reshape(3, 64, 128, 4)
+        else:
+            conv_weight = torch.stack(
+                [m.weight.detach().reshape(64, 128, 4) for m in (layer.q_conv1d, layer.k_conv1d, layer.v_conv1d)]
+            )
+        self.cw = conv_weight.permute(1, 0, 3, 2).bfloat16().contiguous()
         self.a = layer.A_log.reshape(64).float().contiguous()
         self.dt = layer.dt_bias.reshape(64, 128).float().contiguous()
         self.nw = layer.o_norm.weight.reshape(128).bfloat16().contiguous()
         self.conv, self.state, self.corr, self.kg = [
             flat(t, w) for t, w in zip((conv, state, corr, kg), (128, 128, 128, 256))
         ]
+        # Unused auxiliary arguments still need a valid BF16 pointer for the kernel ABI.
+        unused = self.nw.view(1, 128)
+        self.decay = unused if decay is None else decay.view(-1, 128)
+        self.normalized_key = unused if normalized_key is None else normalized_key.view(-1, 128)
 
     @staticmethod
     def allocate(x):
         rows = x.shape[0]
         padded = (rows + 63) // 64 * 64
-        gates = (((rows + 31) // 32) * 32, 64, 128)
+        gates = ((rows + GATE_TILE_ROWS - 1) // GATE_TILE_ROWS * GATE_TILE_ROWS, 64, 128)
         return (
             x.new_empty((padded, 24896)),
             x.new_empty((rows, 8192)),
@@ -284,32 +192,66 @@ class WholeKDA:
             x.new_empty(gates),
         )
 
+    @torch.inference_mode()
     def __call__(self, x, metadata, workspace=None):
-        import torch
-
         rows = x.shape[0]
-        if x.shape != (rows, 4096) or x.dtype != torch.bfloat16 or not x.is_contiguous():
-            raise ValueError("Expected contiguous BF16 hidden states with width 4096")
-        if rows == 0 or rows % 6 or metadata.shape != (3, rows // 6):
-            raise ValueError("Expected six tokens per request and three metadata fields")
-        if metadata.dtype != torch.int32 or not metadata.is_contiguous():
-            raise ValueError("Expected contiguous int32 metadata")
+        if x.shape != (rows, 4096) or x.dtype != torch.bfloat16 or not x.is_contiguous() or x.device != self.win.device:
+            raise ValueError("Expected contiguous BF16 hidden states with width 4096 on the bound device")
+        if metadata.ndim != 2 or metadata.shape[0] != 3 or not metadata.shape[1]:
+            raise ValueError("Expected three metadata fields per request")
+        if metadata.dtype != torch.int32 or not metadata.is_contiguous() or metadata.device != x.device:
+            raise ValueError("Expected contiguous int32 metadata on the input device")
+        batch = metadata.shape[1]
+        if self.record_capacity is not None and batch > self.record_capacity:
+            raise ValueError("RecoverSSM records must cover every request")
+        tokens, remainder = divmod(rows, batch)
+        if remainder or not 1 <= tokens <= min(16, self.tokens_capacity):
+            raise ValueError("Expected 1 to 16 tokens per request within the bound cache capacity")
+
         buffers = self.allocate(x) if workspace is None else workspace
-        if len(buffers) == 3:
-            gate_shape = ((rows + 31) // 32 * 32, 64, 128)
-            buffers = (*buffers, x.new_empty(gate_shape), x.new_empty(gate_shape))
-        p, y, out, gf, gg = buffers
-        batch = rows // 6
-        m = (rows + 15) // 16 * 16 if batch <= 50 else 64
-        kernel = compile_hybrid(*self.config, m, batch == 1, batch >= 10, batch == 10 and self.paired_batch10)
-        kernel(
-            x,
-            self.win,
-            self.wo,
-            out,
-            p,
-            self.wf,
-            self.wg,
+        if len(buffers) not in (3, 5):
+            raise ValueError("Expected three or five workspace buffers")
+        p, y, out = buffers[:3]
+        input_rows, output_rows = projection_rows(self.board, batch, tokens)
+        batch_gates, fast_math = gate_schedule(self.board, batch, tokens)
+        gate_rows = (rows + GATE_TILE_ROWS - 1) // GATE_TILE_ROWS * GATE_TILE_ROWS
+
+        def check_buffer(t, height, shape):
+            if (
+                t.shape[1:] != shape
+                or t.shape[0] < height
+                or t.dtype != x.dtype
+                or t.device != x.device
+                or not t.is_contiguous()
+            ):
+                raise ValueError("Invalid KDA workspace shape, dtype, device or strides")
+
+        check_buffer(p, input_rows, (24896,))
+        check_buffer(y, rows, (8192,))
+        check_buffer(out, output_rows, (4096,))
+        gate_f, gate_g = self.wf, self.wg
+        if batch_gates:
+            if len(buffers) == 5:
+                gf, gg = buffers[3:]
+                for t in (gf, gg):
+                    check_buffer(t, gate_rows, (64, 128))
+                gf, gg = (t[:gate_rows].view(gate_rows, 8192) for t in (gf, gg))
+            else:
+                gf, gg = (x.new_empty((gate_rows, 8192)) for _ in range(2))
+
+        # The two dense projections execute as independent native GEMMs.
+        activation = F.pad(x, (0, 0, 0, input_rows - rows)) if input_rows > rows else x
+        torch.mm(activation, self.win.T, out=p[:input_rows])
+        projected = p[:rows]
+        if batch_gates:
+            compile_gate()(projected, self.wf.view(8192, 128), self.wg.view(8192, 128), gf, gg)
+            gate_f, gate_g = gf[:rows], gg[:rows]
+        middle = compile_middle(*self.config, batch, tokens, batch_gates, fast_math)
+        normalized = y[:rows]
+        middle(
+            projected,
+            gate_f,
+            gate_g,
             self.cw,
             self.conv,
             self.state,
@@ -317,10 +259,15 @@ class WholeKDA:
             self.a,
             self.dt,
             self.nw,
-            y,
+            normalized,
             self.corr,
-            gf,
-            gg,
             self.kg,
+            self.decay,
+            self.normalized_key,
         )
+        activation = F.pad(normalized, (0, 0, 0, output_rows - rows)) if output_rows > rows else normalized
+        torch.mm(activation, self.wo.T, out=out[:output_rows])
         return out[:rows]
+
+
+WholeKDA = FusedMiddle
