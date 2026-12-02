@@ -1,0 +1,4 @@
+pr: 22552
+entries:
+  - category: feature
+    text: Added standalone Ascend A5 TileLang GDN Verify, Plan, Compact and Commit kernels preserving BF16 or FP32 checkpoint state.
