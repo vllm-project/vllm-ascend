@@ -9,11 +9,31 @@ import torch
 import torch.nn as nn
 from vllm.model_executor.models.interfaces import SupportsMultiModal
 
-from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.worker.v2.eplb import AscendEPLBController, _unwrap_moe
 
 
 class TestAscendEPLBController(unittest.TestCase):
+    def test_a5_default_policy_prepares_unpadded_count_and_sampling(self):
+        controller = self._make_controller(policy="default")
+        state = MagicMock()
+        state.uses_custom_load_stats = False
+        state.should_record_tensor = torch.tensor(False)
+        state.allgather_record_tensor = torch.tensor(1)
+        state._should_record_current_step.return_value = True
+        controller.state = state
+        config = SimpleNamespace()
+        with patch(
+            "vllm_ascend.worker.v2.eplb.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType.A5),
+        ):
+            controller.prepare_forward(config, 3)
+        state.prepare_forward.assert_called_once_with(config, 3, None)
+        assert state.should_record_tensor.item()
+        assert state.allgather_record_tensor.item() == -1
+        assert state._is_load_sampling_step
+
     @staticmethod
     def _make_controller(*, enable_eplb=True, log_balancedness=False, policy="stair"):
         parallel_config = SimpleNamespace(
@@ -64,6 +84,7 @@ class TestAscendEPLBController(unittest.TestCase):
 
     def test_set_batch_phase_updates_match(self):
         controller = self._make_controller()
+        controller.state = MagicMock()
         controller.load_collection_phase = "prefill"
 
         controller.set_batch_phase(batch_has_prefill=True)
@@ -92,13 +113,10 @@ class TestAscendEPLBController(unittest.TestCase):
                 self.assertEqual(added, enabled)
                 self.assertEqual(controller._has_registered_models, enabled)
                 if enabled:
-                    if vllm_version_is("0.31.0"):
-                        controller.state.add_model.assert_called_once_with(speculator.model, draft_config)
-                    else:
-                        # vLLM main names the draft entry for the EPLB step log.
-                        controller.state.add_model.assert_called_once_with(
-                            speculator.model, draft_config, model_name="draft (draft)"
-                        )
+                    # vLLM main names the draft entry for the EPLB step log.
+                    controller.state.add_model.assert_called_once_with(
+                        speculator.model, draft_config, model_name="draft (draft)"
+                    )
                     speculator.set_eplb_state.assert_called_once_with(controller.state)
                 else:
                     controller.state.add_model.assert_not_called()
@@ -107,14 +125,25 @@ class TestAscendEPLBController(unittest.TestCase):
                     target = nn.Linear(2, 2)
                     model_config = SimpleNamespace(model="target")
                     with patch("vllm.v1.worker.gpu.eplb_utils.get_mixture_of_experts_model", return_value=target):
-                        if vllm_version_is("0.31.0"):
-                            added = controller.maybe_register_model(target, model_config, False)
-                        else:
-                            added = controller.maybe_register_model(target, model_config)
+                        added = controller.maybe_register_model(target, model_config)
                     controller.state.add_model.assert_called_once_with(target, model_config)
                     self.assertTrue(added)
                     controller.maybe_start_async_loop(added)
                     controller.state.start_async_loop.assert_called_once()
+
+    def test_placement_export_enables_state_and_pp_setup(self):
+        controller = self._make_controller()
+        controller.expert_placement_path = "/tmp/placement.json"
+        with patch("vllm_ascend.worker.v2.eplb.AscendEplbState") as state_cls:
+            state = MagicMock()
+            state.is_async = True
+            state_cls.return_value = state
+            controller.prepare_load()
+            state.enable_placement_export.assert_called_once_with("/tmp/placement.json")
+
+            controller.maybe_start_async_loop(eplb_models_added=False, load_dummy_weights=False)
+            state.setup_pp_placement_export.assert_called_once_with()
+            state.start_async_loop.assert_not_called()
 
     def test_step_early_return_conditions(self):
         for condition in (
@@ -158,15 +187,18 @@ class TestAscendEPLBController(unittest.TestCase):
                     log_stats=True,
                 )
 
-    def test_prepare_forward_records_matching_phase(self):
-        controller = self._make_controller(log_balancedness=True)
-        controller.load_collection_phase = "prefill"
-        controller.set_batch_phase(batch_has_prefill=True)
+    @staticmethod
+    def _sampling_state():
         state = MagicMock()
         state.should_record_tensor = torch.zeros((), dtype=torch.bool)
         state._should_record_current_step.return_value = True
-        state._has_fresh_recorded_load = False
-        controller.state = state
+        return state
+
+    def test_prepare_forward_records_matching_phase(self):
+        controller = self._make_controller(log_balancedness=True)
+        controller.load_collection_phase = "prefill"
+        controller.state = state = self._sampling_state()
+        controller.set_batch_phase(batch_has_prefill=True)
         model_config = SimpleNamespace()
         ubatch_slices = [slice(0, 4)]
 
@@ -177,32 +209,112 @@ class TestAscendEPLBController(unittest.TestCase):
             log_stats=True,
         )
         self.assertTrue(state.should_record_tensor.item())
-        self.assertTrue(state._has_fresh_recorded_load)
+        self.assertTrue(state._is_load_sampling_step)
+        self.assertTrue(state._load_collection_phase_matched)
 
-    def test_prepare_forward_disables_nonmatching_phase(self):
+    def test_suppress_gates_the_allgather_source_record(self):
+        # Warmup and graph-capture forwards hold dummy counts: neither the
+        # shared gate nor the per-source AllGather gate may record, and no
+        # window slot may be booked for them.
+        controller = self._make_controller()
+        controller.state = state = self._sampling_state()
+        state.allgather_source_record_tensor = torch.tensor(True)
+        model_config = SimpleNamespace()
+
+        with patch(
+            "vllm_ascend.worker.v2.eplb.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType.A5),
+        ):
+            with controller.suppress():
+                controller.prepare_forward(model_config, 3)
+                self.assertFalse(state.should_record_tensor.item())
+                self.assertFalse(state.allgather_source_record_tensor.item())
+                self.assertFalse(state._is_load_sampling_step)
+            # The saved source gate comes back once suppression ends.
+            self.assertTrue(state.allgather_source_record_tensor.item())
+            controller.prepare_forward(model_config, 3)
+            self.assertTrue(state.should_record_tensor.item())
+            self.assertTrue(state._is_load_sampling_step)
+
+    def test_nested_suppress_restores_the_source_gate_in_order(self):
+        controller = self._make_controller()
+        controller.state = state = self._sampling_state()
+        state.allgather_source_record_tensor = torch.tensor(True)
+        model_config = SimpleNamespace()
+
+        with patch(
+            "vllm_ascend.worker.v2.eplb.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType.A5),
+        ):
+            with controller.suppress():
+                self.assertFalse(state.allgather_source_record_tensor.item())
+                with controller.suppress():
+                    controller.prepare_forward(model_config, 3)
+                    self.assertFalse(state.allgather_source_record_tensor.item())
+                # The inner block restores the value it saw at entry: still
+                # cleared by the outer block.
+                self.assertFalse(state.allgather_source_record_tensor.item())
+            self.assertTrue(state.allgather_source_record_tensor.item())
+
+    def test_prepare_forward_records_nonmatching_phase_for_the_slot_flags(self):
         controller = self._make_controller(log_balancedness=True)
         controller.load_collection_phase = "prefill"
+        controller.state = state = self._sampling_state()
         controller.set_batch_phase(batch_has_prefill=False)
-        state = MagicMock()
-        state.should_record_tensor = torch.ones((), dtype=torch.bool)
-        state._should_record_current_step.return_value = True
-        state._has_fresh_recorded_load = False
-        controller.state = state
 
         controller.prepare_forward(SimpleNamespace(), 4)
 
         state._should_record_current_step.assert_called_once_with(
             log_stats=True,
         )
-        self.assertFalse(state.should_record_tensor.item())
-        self.assertFalse(state._has_fresh_recorded_load)
+        # This rank's experts may execute tokens of a rank inside the phase.
+        self.assertTrue(state.should_record_tensor.item())
+        self.assertFalse(state._load_collection_phase_matched)
 
-    def test_prepare_forward_disables_closed_window(self):
+    def test_non_allgather_default_policy_publishes_sampling(self):
+        # `default` on A2/A3 never reached the sampling bookkeeping and so never
+        # rearranged; it must share it with the other policies.
+        controller = self._make_controller(policy="default")
+        controller.load_collection_phase = "decode"
+        controller.state = state = self._sampling_state()
+        state.uses_custom_load_stats = False
+        controller.set_batch_phase(batch_has_prefill=True)
+
+        with patch(
+            "vllm_ascend.worker.v2.eplb.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType.A3),
+        ):
+            controller.prepare_forward(SimpleNamespace(), 4)
+
+        self.assertTrue(state.should_record_tensor.item())
+        self.assertTrue(state._is_load_sampling_step)
+        # The collection phase has no effect on `default`.
+        self.assertTrue(state._load_collection_phase_matched)
+
+    def test_allgather_sources_keep_their_own_phase_filter(self):
         controller = self._make_controller()
-        state = MagicMock()
+        controller.load_collection_phase = "decode"
+        controller.state = state = self._sampling_state()
+        state.allgather_source_record_tensor = torch.ones((), dtype=torch.bool)
+        state.allgather_record_tensor = torch.ones((), dtype=torch.int32)
+        controller.set_batch_phase(batch_has_prefill=True)
+
+        with patch(
+            "vllm_ascend.worker.v2.eplb.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType.A5),
+        ):
+            controller.prepare_forward(SimpleNamespace(), 3)
+
+        # Operator-counted layers record; AllGather layers exclude this source.
+        self.assertTrue(state.should_record_tensor.item())
+        self.assertFalse(state.allgather_source_record_tensor.item())
+        self.assertEqual(state.allgather_record_tensor.item(), -1)
+
+    def test_prepare_forward_closes_recording_outside_the_sampling_window(self):
+        controller = self._make_controller()
+        state = self._sampling_state()
         state.should_record_tensor = torch.ones((), dtype=torch.bool)
         state._should_record_current_step.return_value = False
-        state._has_fresh_recorded_load = False
         controller.state = state
 
         controller.prepare_forward(SimpleNamespace(), 4)
@@ -211,74 +323,28 @@ class TestAscendEPLBController(unittest.TestCase):
             log_stats=False,
         )
         self.assertFalse(state.should_record_tensor.item())
-        self.assertFalse(state._has_fresh_recorded_load)
+        self.assertFalse(state._is_load_sampling_step)
 
-    @unittest.skipUnless(vllm_version_is("0.31.0"), "release constructs the mapping state")
-    def test_setup_from_mapping_constructs_state_and_registers_model(self):
+    def test_setup_from_mapping_updates_registered_state(self):
         controller = self._make_controller()
-        model = nn.Linear(2, 2)
+        state = MagicMock()
+        controller.state = state
+        controller._has_registered_models = True
         model_config = SimpleNamespace()
         mapping = torch.tensor([[0, 1]], dtype=torch.int32)
-        state = MagicMock()
-
-        with (
-            patch(
-                "vllm_ascend.worker.v2.eplb._unwrap_moe",
-                return_value=model,
-            ) as unwrap_moe,
-            patch(
-                "vllm_ascend.worker.v2.eplb.is_mixture_of_experts",
-                return_value=True,
-            ),
-            patch(
-                "vllm_ascend.worker.v2.eplb.AscendEplbState.from_mapping",
-                return_value=state,
-            ) as from_mapping,
-        ):
-            controller.setup_from_mapping(
-                model=model,
-                model_config=model_config,
-                expanded_physical_to_logical=mapping,
-                old_num_physical_experts=2,
-            )
-
-        unwrap_moe.assert_called_once_with(model)
-        from_mapping.assert_called_once_with(
-            model=model,
-            model_config=model_config,
-            device=controller.device,
-            parallel_config=controller.parallel_config,
-            expanded_physical_to_logical=mapping,
-            num_valid_physical_experts=2,
-            policy=controller.eplb_policy,
-        )
+        with patch("vllm_ascend.worker.v2.eplb.AscendEplbState.from_mapping") as from_mapping:
+            controller.setup_from_mapping(model_config, mapping)
+        state.update_mapping.assert_called_once_with(model_config, mapping)
+        from_mapping.assert_not_called()
         self.assertIs(controller.state, state)
         self.assertTrue(controller._has_registered_models)
 
-    @unittest.skipUnless(vllm_version_is("0.31.0"), "release constructs the mapping state")
-    def test_setup_from_mapping_rejects_non_moe_model(self):
+    def test_setup_from_mapping_requires_initialized_state(self):
         controller = self._make_controller()
-        model = nn.Linear(2, 2)
+        controller.state = None
+        with self.assertRaises(AssertionError):
+            controller.setup_from_mapping(SimpleNamespace(), torch.tensor([0]))
 
-        with (
-            patch(
-                "vllm_ascend.worker.v2.eplb._unwrap_moe",
-                return_value=model,
-            ),
-            patch(
-                "vllm_ascend.worker.v2.eplb.is_mixture_of_experts",
-                return_value=False,
-            ),
-            self.assertRaises(AssertionError),
-        ):
-            controller.setup_from_mapping(
-                model=model,
-                model_config=SimpleNamespace(),
-                expanded_physical_to_logical=torch.tensor([0]),
-                old_num_physical_experts=1,
-            )
-
-    @unittest.skipIf(vllm_version_is("0.31.0"), "verified main updates the live state")
     def test_setup_from_mapping_preserves_live_state_and_communicator(self):
         controller = self._make_controller()
         state = MagicMock()
@@ -290,6 +356,32 @@ class TestAscendEPLBController(unittest.TestCase):
         state.update_mapping.assert_called_once_with(model_config, mapping)
         from_mapping.assert_not_called()
         self.assertIs(controller.state, state)
+
+    def test_dynamic_mtp_draft_is_not_pinned_to_a_static_placement(self):
+        controller = self._make_controller()
+        controller.mode = "dynamic"
+        controller.parallel_config.enable_elastic_ep = False
+        controller._has_registered_models = False
+        controller.state = MagicMock()
+        speculator = SimpleNamespace(
+            vllm_config=SimpleNamespace(parallel_config=SimpleNamespace(enable_eplb=True)),
+            model=nn.Linear(2, 2),
+            set_eplb_state=MagicMock(),
+        )
+        draft_config = SimpleNamespace(model="draft", compute_hash=lambda: "draft")
+
+        with patch(
+            "vllm.v1.worker.gpu.eplb_utils.get_mixture_of_experts_model",
+            return_value=speculator.model,
+        ):
+            added = controller.maybe_register_speculator(
+                speculator,
+                SimpleNamespace(draft_model_config=draft_config, method="mtp"),
+                False,
+            )
+
+        self.assertTrue(added)
+        controller.state.model_states.get.assert_not_called()
 
 
 class TestUnwrapMoe(unittest.TestCase):
