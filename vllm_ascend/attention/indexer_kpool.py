@@ -120,6 +120,22 @@ class AscendIndexerKPoolRowShard:
 _ROW_SHARD_EXCHANGE_WORKSPACE: dict[torch.device, tuple[torch.Tensor, torch.Tensor]] = {}
 
 
+def _row_shard_exchange_chunk_rows(capacity: int, world_size: int) -> int:
+    """Per-rank row chunk size that bounds the gathered output to O(capacity).
+
+    With ``chunk_rows = ceil(capacity / world_size)``, ``gather_out`` holds
+    ``world_size * chunk_rows`` rows (~1x ``topk_buffer``) and ``scratch``
+    holds ``chunk_rows`` rows (~1/tp), reducing the permanent shared workspace
+    from ``(1 + tp) * capacity`` to ``(1 + 1 / tp) * capacity`` (a ``1 / tp``
+    factor, e.g. -87.5% at TP8). Balanced splits (``max_rows <= chunk_rows``)
+    still run in a single collective; skewed splits exchange in chunks with
+    identical total communication bytes.
+    """
+    if capacity <= 0 or world_size <= 1:
+        return capacity
+    return (capacity + world_size - 1) // world_size
+
+
 def _row_shard_exchange_reservation_supported(parallel_config: Any, cudagraph_mode: Any) -> bool:
     """Config-level precheck: can the sharded exchange ever run here?
 
@@ -143,20 +159,21 @@ def _ensure_row_shard_exchange_workspace(
     Indexer layers execute sequentially within a step, each writing into the
     shared ``topk_indices_buffer``; the exchange transients share that
     lifetime, so one workspace serves all layers (and the MTP draft layers).
-    Slots are sized to the buffer's row capacity because a degenerate cost
-    split can concentrate all but ``world_size - 1`` rows on one rank: worst
-    case ``(1 + tp) * capacity * width * element_size`` bytes (577 MiB at
-    TP8 / 8192 rows / 2051 int32 columns), allocated once per process at
-    backend init -- before the memory profile -- so the KV-cache budget
-    accounts for it on every model runner (MRv2 profiles with skip_attn and
-    never executes the exchange).
+    Slots are sized to ``chunk_rows = ceil(capacity / world_size)`` so the
+    gathered tensor stays ``O(capacity)`` (~1x ``topk_buffer``, matching
+    upstream ``all_gatherv``) instead of ``world_size * capacity``: total
+    workspace is ``(1 + 1 / tp) * capacity * width * element_size`` bytes
+    (72 MiB vs 577 MiB at TP8 / 8192 rows / 2051 int32 columns, -87.5%),
+    allocated once per process at backend init -- before the memory profile --
+    so the KV-cache budget accounts for it on every model runner (MRv2 profiles
+    with skip_attn and never executes the exchange).
     """
     workspace = _ROW_SHARD_EXCHANGE_WORKSPACE.get(topk_buffer.device)
     if workspace is None:
-        capacity = topk_buffer.shape[0]
+        chunk_rows = _row_shard_exchange_chunk_rows(topk_buffer.shape[0], world_size)
         workspace = (
-            torch.empty((capacity, width), dtype=topk_buffer.dtype, device=topk_buffer.device),
-            torch.empty((world_size * capacity, width), dtype=topk_buffer.dtype, device=topk_buffer.device),
+            torch.empty((chunk_rows, width), dtype=topk_buffer.dtype, device=topk_buffer.device),
+            torch.empty((world_size * chunk_rows, width), dtype=topk_buffer.dtype, device=topk_buffer.device),
         )
         _ROW_SHARD_EXCHANGE_WORKSPACE[topk_buffer.device] = workspace
     assert workspace[0].shape[1] == width, "shared exchange workspace width mismatch"
@@ -170,27 +187,40 @@ def _exchange_row_shard_topk(
 ) -> None:
     """Gather per-rank index slices back into the global row order.
 
-    Ascend's TP communicator has no variadic all-gatherv, so pad each rank's
-    slice to the largest per-rank row count and slice the gathered tensor by
-    rank offsets. The padding rows never leave this exchange, and the staging
-    and gather tensors come from the process-wide workspace shared by all
-    indexer layers, so every exchange after model build allocates nothing.
+    Ascend's TP communicator lacks a non-blocking variadic all-gatherv, so
+    pad each rank's slice to the largest per-rank row count and slice the
+    gathered tensor by rank offsets. Slices exceeding ``chunk_rows =
+    ceil(capacity / world_size)`` are exchanged in chunks reusing the same
+    ``O(capacity)`` workspace without extra allocations; balanced splits still
+    execute in a single collective.
     """
-    scratch, gather_out = _ensure_row_shard_exchange_workspace(topk_buffer, width, get_tp_group().world_size)
+    tp_group = get_tp_group()
+    scratch, gather_out = _ensure_row_shard_exchange_workspace(topk_buffer, width, tp_group.world_size)
     local_rows = topk_buffer[shard.start : shard.stop, :width]
     num_rows = local_rows.shape[0]
     max_rows = max(shard.sizes)
-    assert scratch.shape[0] >= max_rows and gather_out.shape[0] >= len(shard.sizes) * max_rows
-    local = scratch[:max_rows]
-    local[:num_rows].copy_(local_rows)
-    if num_rows < max_rows:
-        local[num_rows:].fill_(-1)
-    gathered = gather_out[: len(shard.sizes) * max_rows]
-    torch.distributed.all_gather_into_tensor(gathered, local, group=get_tp_group().device_group)
-    offset = 0
-    for rank, size in enumerate(shard.sizes):
-        if size:
-            topk_buffer[offset : offset + size, :width].copy_(gathered[rank * max_rows : rank * max_rows + size])
+    chunk_rows = scratch.shape[0]
+    assert chunk_rows > 0 and gather_out.shape[0] >= len(shard.sizes) * chunk_rows
+    group = tp_group.device_group
+    for row_offset in range(0, max_rows, chunk_rows):
+        chunk_len = min(chunk_rows, max_rows - row_offset)
+        local = scratch[:chunk_len]
+        local_valid = max(0, min(num_rows - row_offset, chunk_len))
+        if local_valid:
+            local[:local_valid].copy_(local_rows[row_offset : row_offset + local_valid])
+        if local_valid < chunk_len:
+            local[local_valid:].fill_(-1)
+        gathered = gather_out[: len(shard.sizes) * chunk_len]
+        torch.distributed.all_gather_into_tensor(gathered, local, group=group)
+        offset = 0
+        for rank, size in enumerate(shard.sizes):
+            rank_valid = max(0, min(size - row_offset, chunk_len))
+            # This rank's slice is already in place at [shard.start:shard.stop],
+            # and peer slices write strictly disjoint [offset:offset+size] ranges.
+            if rank_valid and not (offset == shard.start and offset + size == shard.stop):
+                topk_buffer[offset + row_offset : offset + row_offset + rank_valid, :width].copy_(
+                    gathered[rank * chunk_len : rank * chunk_len + rank_valid]
+                )
             offset += size
 
 
