@@ -47,6 +47,8 @@ from ..registry import register_scheme
 
 # CANN uses 36 to select FP8 E4M3FN output for situ_mx_quant.
 SITU_MX_DST_TYPE_E4M3FN = 36
+# Maximum number of entries accepted by the fused operator's group_index.
+MAX_SWIGLU_MX_QUANT_GROUPS = 256
 
 
 @register_scheme("W4A8_MXFP", "linear")
@@ -416,7 +418,10 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         )
 
     def _apply_clamped_silu_quant(self, mlp_compute_input: MoEMlpComputeInput, hidden_states: torch.Tensor):
-        if mlp_compute_input.group_list_type not in (0, 1):
+        if (
+            mlp_compute_input.group_list_type not in (0, 1)
+            or mlp_compute_input.group_list.shape[0] > MAX_SWIGLU_MX_QUANT_GROUPS
+        ):
             from vllm_ascend.ops.fused_moe.moe_mlp import _unified_apply_activation
 
             activated = _unified_apply_activation(mlp_compute_input, hidden_states, self)
