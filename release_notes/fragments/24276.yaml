@@ -1,0 +1,5 @@
+pr: 24276
+entries:
+  - category: feature
+    hardware: [A3]
+    text: Added an opt-in GLM ordinary RecoverSSM Verify route for FLA builds with a device-compatible GLM V2 operator.
