@@ -47,9 +47,12 @@ exercise a Triton operator or its callers.
   measurements in the review summary. A small grid or a possible compiler
   optimization alone does not establish a regression.
 - `L2-triton#delivery-evidence`: For an operator contribution, use the guide
-  to check the operator document, production integration and tests. Map the
-  supported contract to representative test cases, including boundaries and
-  fallbacks. Identify the path each test exercises and what it asserts. Keep
+  to check the operator document, production integration and tests. Within
+  each test suite, keep one file per operator, named `test_<operator>.py`
+  after the operator it exercises. When adding cases, extend that file.
+  Use test functions or parameters for scenarios such as tile sizing and tails.
+  Map the supported contract to representative test cases, including boundaries
+  and fallbacks. Identify the path each test exercises and what it asserts. Keep
   CPU-runnable unit tests for host-side behavior such as dispatch and argument
   handling. When an NPU end-to-end test exercises the same case and checks the
   same behavior, trim duplicate CPU cases while retaining distinct assertions
@@ -57,5 +60,5 @@ exercise a Triton operator or its callers.
   the operator's result cannot replace a focused accuracy assertion.
   Identify the devices actually validated. Check the reported operator and
   model accuracy and performance against their respective baselines.
-  Record missing runtime evidence in the
-  summary, identifying the device, path or comparison still unverified.
+  Record missing runtime evidence in the summary, identifying the device,
+  path or comparison still unverified.
