@@ -1,0 +1,11 @@
+pr: 24292
+entries:
+  - category: bugfix
+    text: >-
+      Fixed startup failures with "TypeError: 'NoneType' object is not callable"
+      when reusing AOT compilation caches on Ascend with newer PyTorch releases.
+      Ascend now disables the unsupported VLLM_USE_MEGA_AOT_ARTIFACT option even
+      when explicitly set to 1, while retaining ordinary AOT caching and ACL
+      Graph execution.
+      No configuration change is required, but the first startup after upgrading
+      may recompile instead of reusing an existing Mega AOT cache.
