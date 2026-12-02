@@ -27,6 +27,9 @@ compressed_tensors>=0.11.0
 msgpack
 quart
 
+# Required for MindIE Motor coordination in PD disaggregation
+mindie-motor-coord==3.3.0.dev20261201
+
 # Required for N-gram speculative decoding
 numba
 

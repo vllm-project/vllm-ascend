@@ -1,0 +1,10 @@
+pr: 24262
+entries:
+  - category: dependency
+    text: >-
+      vllm-ascend now installs mindie-motor-coord 3.3.0.dev20261201 for PD
+      disaggregation. The pinned build is available on the Ascend nightly
+      mirror only, so installing from an index that does not carry it
+      requires --extra-index-url
+      https://repo.huaweicloud.com/ascend/repos/pypi/nightly; a stable 3.3.0
+      build will be published before the next release.
