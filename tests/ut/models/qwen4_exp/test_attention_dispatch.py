@@ -211,8 +211,12 @@ def load_builder():
         plans.append(args)
         return ("prefill-plan",)
 
+    from contextvars import ContextVar
+
     namespace: dict[str, Any] = dict(
         Any=Any,
+        torch=torch,
+        _qsa_full_graph_replay=ContextVar("qsa_full_graph_replay", default=False),
         upstream_qsa=SimpleNamespace(Qwen4ExpQSAMetadataBuilder=Base),
         AttentionCGSupport=SimpleNamespace(UNIFORM_BATCH="uniform"),
         CommonAttentionMetadata=object,

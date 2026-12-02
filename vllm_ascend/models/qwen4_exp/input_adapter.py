@@ -408,7 +408,9 @@ class Qwen4ExpPreparedInputAdapter:
         rows = int(raw.token_to_req.shape[0]) if full_graph else live_rows
         requests = int(raw.seq_lens.shape[0])
         is_c8 = quant_mode == _GBSA_INT8_QUANT_MODE
-        graph_offsets = getattr(raw, "query_start_loc", None) if is_c8 and full_graph else None
+        graph_offsets = getattr(main, "qsa_graph_query_offsets", None)
+        if graph_offsets is None and is_c8 and full_graph:
+            graph_offsets = getattr(raw, "query_start_loc", None)
         graph_cu_q: torch.Tensor | None = None
         if (
             isinstance(graph_offsets, torch.Tensor)
@@ -418,27 +420,31 @@ class Qwen4ExpPreparedInputAdapter:
             and int(graph_offsets.shape[0]) >= requests + 1
         ):
             graph_offsets = graph_offsets[: requests + 1]
+            # Capture and replay use the same int64 buffer. The runner supplies
+            # padded request boundaries on device, including synthetic requests.
             key = (graph_offsets.device, requests)
             graph_cu_q = self._graph_query_offsets.get(key)
             if graph_cu_q is None:
                 graph_cu_q = torch.empty(requests + 1, dtype=torch.int64, device=graph_offsets.device)
                 self._graph_query_offsets[key] = graph_cu_q
             main.qsa_request_cu_q = graph_cu_q
-        elif is_c8:
+        elif full_graph or graph_offsets is not None:
             main.qsa_request_cu_q = None
-        request_layout = graph_cu_q is not None
+        cu_q_candidate: torch.Tensor | None = getattr(main, "qsa_request_cu_q", None)
+        request_layout = cu_q_candidate is not None
         max_query_len = (
             max(int(getattr(main, "max_query_len", 0) or getattr(raw, "max_query_len", 0) or 1), 1)
             if request_layout
             else 1
         )
-        if is_c8 and getattr(layer.indexer, "skip_topk", False):
+        if getattr(layer.indexer, "skip_topk", False):
             if graph_cu_q is not None and isinstance(graph_offsets, torch.Tensor):
                 if max_query_len == 1 and rows == requests:
                     torch.arange(requests + 1, out=graph_cu_q)
                 else:
                     graph_cu_q.copy_(graph_offsets)
-            return
+            if is_c8:
+                return
         token_to_req = raw.token_to_req[:rows].to(torch.int64)
         positions = raw.logical_positions[:rows]
         # Match both Python indexing and the Triton preparation kernel: a
@@ -455,7 +461,7 @@ class Qwen4ExpPreparedInputAdapter:
         step_signature = (
             "gbsa",
             quant_mode,
-            max_query_len,
+            max_query_len if graph_cu_q is None else None,
             int(layer.num_heads),
             num_kv_heads,
             int(layer.head_dim),
@@ -466,7 +472,7 @@ class Qwen4ExpPreparedInputAdapter:
             _tensor_storage_signature(raw.token_to_req[:rows]),
             _tensor_storage_signature(positions),
             _tensor_storage_signature(raw.seq_lens),
-            _tensor_storage_signature(graph_cu_q) if graph_cu_q is not None else None,
+            _tensor_storage_signature(cu_q_candidate) if cu_q_candidate is not None else None,
         )
         attr_name = "qsa_c8_gbsa_metadata" if is_c8 else "qsa_gbsa_metadata"
         prepared = prepared_this_step.get(step_signature)
@@ -488,16 +494,15 @@ class Qwen4ExpPreparedInputAdapter:
             dtype=torch.int32,
             device=positions.device,
         )
-        if graph_cu_q is None:
+        if cu_q_candidate is None:
             cu_q = torch.arange(rows + 1, dtype=torch.int64, device=positions.device)
             kv_lengths = visible
             used_q = None
         else:
-            cu_q = graph_cu_q
+            cu_q = cu_q_candidate
             kv_lengths = raw.seq_lens
-            used_q = torch.minimum(cu_q.diff().to(torch.int32), kv_lengths)
+            used_q = torch.minimum(cu_q.diff().to(torch.int32), kv_lengths) if is_c8 else None
         common = dict(
-            seqused_q=used_q,
             cu_seqlens_q=cu_q,
             seqused_kv=kv_lengths,
             layout_q="TND",
@@ -509,6 +514,8 @@ class Qwen4ExpPreparedInputAdapter:
             residual_block_mode=1,
             is_consistent_topk=False,
         )
+        if used_q is not None:
+            common["seqused_q"] = used_q
         generated = generic_block_sparse_attention_metadata(
             sparse_idx,
             sparse_count,
@@ -527,7 +534,7 @@ class Qwen4ExpPreparedInputAdapter:
             buffer_key = (
                 "gbsa",
                 quant_mode,
-                max_query_len,
+                max_query_len if graph_cu_q is None else None,
                 int(layer.num_heads),
                 num_kv_heads,
                 int(layer.head_dim),
