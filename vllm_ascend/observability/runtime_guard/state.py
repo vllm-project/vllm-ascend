@@ -576,7 +576,14 @@ class RequestGuardStore:
         with self._lock:
             return rid not in self._reaped_set
 
-    def _ready_to_reap_locked(self, state: RequestGuardState, *, current_wave: int) -> bool:
+    def _reap_verdict_locked(self, state: RequestGuardState, *, current_wave: int) -> bool | None:
+        """Store-local reap decision (side effects included), under ``_lock``.
+
+        Returns True (reapable now), False (pinned / inside the defer window),
+        or None — defer window open with no pins, so the caller must consult
+        the drain probe, which takes the WaveTracker lock and must run
+        **outside** the store lock (P7).
+        """
         # Defer-cap first: a finished req must not linger past it even if the
         # drain probe is stuck (dropped AsyncOutput / dead consumer).
         mark = state.finish_mark_wave
@@ -608,19 +615,26 @@ class RequestGuardStore:
                 )
             state.rare_feed_jobs = 0
             state.rare_feed_force_cleared = True
+            # Remember past the ring: this request still has a queued FeedQueue
+            # job that must be rejected whenever it finally runs (S2).
+            self._force_cleared.add(state.req_id)
         if state.cpu_jobs > 0 or state.dump_jobs > 0:
             if int(current_wave) - mark < int(self.max_deferred_waves):
                 return False
         if int(current_wave) - mark >= int(self.max_deferred_waves):
             return True
+        return None
+
+    def _probe_reapable(self, req_id: str) -> bool:
+        """Drain-probe one request outside the store lock (P7)."""
         probe = self._drain_probe
-        if probe is not None:
-            try:
-                return not probe(state.req_id)
-            except Exception:
-                logger.debug("[runtime_guard reap] drain probe failed for %s", state.req_id, exc_info=True)
-                return True
-        return True
+        if probe is None:
+            return True
+        try:
+            return not probe(req_id)
+        except Exception:
+            logger.debug("[runtime_guard reap] drain probe failed for %s", req_id, exc_info=True)
+            return True
 
     def list_req_ids(self) -> list[str]:
         """All request ids currently held in the store (live + finished)."""
@@ -631,14 +645,29 @@ class RequestGuardStore:
         """Finished reqs whose drain probe is clear (or past defer cap).
 
         Scans only the finished index (O(finished)), not every live request.
+        P7: the store-local verdicts run under ``_lock`` (they mutate
+        finish_mark_wave / force-clear pins), but drain probes — one
+        WaveTracker lock acquisition per request — moved outside the store
+        lock: probing per-req under the store lock blocked the FeedQueue
+        thread's pin updates whenever the finished set grew.
         """
         w = int(current_wave)
         with self._lock:
             out: list[str] = []
+            probe_ids: list[str] = []
             for rid in self._finished:
-                if self._ready_to_reap_locked(self._by_req[rid], current_wave=w):
+                state = self._by_req.get(rid)
+                if state is None:
+                    continue
+                verdict = self._reap_verdict_locked(state, current_wave=w)
+                if verdict is True:
                     out.append(rid)
-            return out
+                elif verdict is None:
+                    probe_ids.append(rid)
+        for rid in probe_ids:
+            if self._probe_reapable(rid):
+                out.append(rid)
+        return out
 
     def partition_rare_finish_reapable(self, reapable: Iterable[str] | None) -> tuple[list[str], list[str]]:
         """Split reapable ids into (finishable, force_cleared_incomplete).
