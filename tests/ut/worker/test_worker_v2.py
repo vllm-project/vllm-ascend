@@ -444,9 +444,9 @@ class TestNPUWorkerV2WeightUpdate(TestBase):
                     worker.start_draft_weight_update()
                     worker.update_weights({})
                     worker.finish_weight_update()
-                # Upstream layerwise FINISH retains the session for finalization;
-                # START/UPDATE errors restore the default receiver immediately.
-                if operation == "finish_weight_update":
+                # The release keeps a failed layerwise FINISH active. Main
+                # ends the session on every failed FINISH so a full retry can start.
+                if operation == "finish_weight_update" and vllm_version_is("0.34.0"):
                     engine.reset_weight_update_target.assert_not_called()
                     assert worker._weight_update_active
                 else:
