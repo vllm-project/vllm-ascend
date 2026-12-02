@@ -192,35 +192,60 @@ def test_other_pd_backend_preserves_original_dspark_loading():
     assert runner.pd_dspark_aux_layer_ids == ()
 
 
-@pytest.mark.parametrize("connector", [None, "MooncakeConnector", "SfaRemoteD2HConnector", "AscendStoreConnector"])
+@pytest.mark.parametrize(
+    "connector",
+    [
+        None,
+        "MooncakeConnector",
+        "SfaRemoteD2HConnector",
+        "AscendStoreConnector",
+        "MooncakeConnectorStoreV1",
+        "MultiConnector",
+    ],
+)
 @pytest.mark.parametrize("method", ["dspark", "mtp", "eagle3"])
 @pytest.mark.parametrize("layerwise", [False, True])
-def test_worker_registers_draft_ownership_before_sfa_or_layerwise_connector_construction(connector, method, layerwise):
+@pytest.mark.parametrize("backend", ["memcache", "mooncake"])
+def test_worker_registers_draft_ownership_before_sfa_or_layerwise_connector_construction(
+    connector, method, layerwise, backend
+):
     from vllm_ascend.worker import worker as module
 
     worker = module.NPUWorker.__new__(module.NPUWorker)
     transfer = (
-        SimpleNamespace(
+        KVTransferConfig(
             kv_connector=connector,
-            kv_connector_extra_config={"backend": "memcache", "use_layerwise": layerwise},
-            is_kv_producer=True,
-            is_kv_consumer=False,
+            kv_role="kv_producer",
+            kv_connector_extra_config=(
+                {
+                    "connectors": [
+                        {
+                            "kv_connector": "AscendStoreConnector",
+                            "kv_connector_extra_config": {"backend": backend, "use_layerwise": layerwise},
+                        }
+                    ]
+                }
+                if connector == "MultiConnector"
+                else {"backend": backend, "use_layerwise": layerwise}
+            ),
         )
         if connector is not None
         else None
     )
     worker.vllm_config = SimpleNamespace(
         speculative_config=SimpleNamespace(method=method),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         kv_transfer_config=transfer,
         model_config=SimpleNamespace(enable_sleep_mode=False, hf_config=SimpleNamespace()),
     )
     worker.model_runner = SimpleNamespace(
         speculator=SimpleNamespace(draft_attn_layer_names={"draft.attn"}), initialize_kv_cache=Mock()
     )
-    worker.use_v2_model_runner = True
     cache_config = SimpleNamespace(has_mamba_layers=False, needs_kv_cache_zeroing=False)
     enabled = method == "dspark" and (
-        connector == "SfaRemoteD2HConnector" or connector == "AscendStoreConnector" and layerwise
+        connector == "SfaRemoteD2HConnector"
+        or connector in ("AscendStoreConnector", "MooncakeConnectorStoreV1", "MultiConnector")
+        and layerwise
     )
 
     def check_registration(config, cache):
