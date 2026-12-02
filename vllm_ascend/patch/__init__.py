@@ -827,6 +827,18 @@
 #       Contribute the dense-MLP gather/scatter layout upstream once vLLM
 #       grows a dense sequence-parallelism config; until then the patch is
 #       gated on the FlashComm switch and the `qwen3_5_text` model type.
+#   3. `vllm.model_executor.models.qwen3_next.Qwen3NextSparseMoeBlock.__init__`
+#    Why:
+#       Upstream forces shared_expert_gate to be unquantized, but Ascend
+#       ModelSlim checkpoints can store it as W8A8_DYNAMIC, including in MTP.
+#    How:
+#       During MoE block construction, pass the Ascend quant config only to
+#       the shared-expert gate linear; leave every other linear unchanged.
+#    Related PR (if no, explain why):
+#       No upstream vLLM PR is merged for this constructor behavior yet.
+#    Future Plan:
+#       Remove this patch after upstream vLLM constructs the gate with the
+#       block quant config and the paired vLLM revision contains that fix.
 #
 # ** 15. File: worker/patch_qwen3_dflash.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

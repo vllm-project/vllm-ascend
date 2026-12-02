@@ -385,6 +385,37 @@ def _patch_gdn_model_state_classmethods(target):
     target._gdn_recoverssm_state_patched = True
 
 
+_QWEN3_NEXT_MOE_ORIGINAL_INIT = Qwen3NextSparseMoeBlock.__init__
+
+
+@wraps(_QWEN3_NEXT_MOE_ORIGINAL_INIT)
+def _qwen3_next_moe_init_with_ascend_gate_quant(self, vllm_config, prefix: str = "", reduce_results: bool = True):
+    """Honor ModelSlim's quantization description for the shared-expert gate.
+
+    Upstream forces this one linear to be unquantized. Ascend checkpoints may
+    instead carry W8A8_DYNAMIC weights and scales for it, including in MTP.
+    Redirect only its construction so shared experts capture the correct gate.
+    """
+    quant_config = getattr(vllm_config, "quant_config", None)
+    if quant_config is None or quant_config.get_name() != "ascend":
+        return _QWEN3_NEXT_MOE_ORIGINAL_INIT(self, vllm_config, prefix=prefix, reduce_results=reduce_results)
+
+    import vllm.model_executor.models.qwen3_next as qwen3_next_module
+
+    original_linear = qwen3_next_module.ReplicatedLinear
+
+    def build_linear(*args, **kwargs):
+        if kwargs.get("prefix") == f"{prefix}.shared_expert_gate":
+            kwargs["quant_config"] = quant_config
+        return original_linear(*args, **kwargs)
+
+    qwen3_next_module.ReplicatedLinear = build_linear
+    try:
+        return _QWEN3_NEXT_MOE_ORIGINAL_INIT(self, vllm_config, prefix=prefix, reduce_results=reduce_results)
+    finally:
+        qwen3_next_module.ReplicatedLinear = original_linear
+
+
 # Apply this module's patches only where the standard worker patches load:
 # patch/worker/__init__.py imports this module exclusively under
 # STANDARD_WORKER_PATCHES, and utils.enable_sp reaches enable_dense_sp
@@ -396,6 +427,7 @@ if get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PA
         Qwen3_5MultiTokenPredictor.forward = qwen3_5_mtp_forward
 
     Qwen3NextAttention.forward = AscendQwen3NextAttention.forward
+    Qwen3NextSparseMoeBlock.__init__ = _qwen3_next_moe_init_with_ascend_gate_quant
     # Sequence-parallel decoder layout (upstream SP-MoE contract plus the dense
     # Qwen3.5-family FlashComm SP extension) and the dense-SP layer wiring.
     Qwen3_5DecoderLayer.__init__ = _qwen3_5_decoder_layer_init_with_dense_sp
