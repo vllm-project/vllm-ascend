@@ -91,7 +91,7 @@ def test_hc_post_pre_norm(rows):
 
 
 @pytest.mark.parametrize("kind", ["near_eps", "zeros", "onehot", "outliers"])
-@pytest.mark.parametrize("rows", [127, 1025, 2049, 4096])
+@pytest.mark.parametrize("rows", [127, 257, 1025, 2049, 4096])
 def test_graph_replay_with_changed_inputs(kind, rows):
     args = inputs(rows, 342)
     graph = torch.npu.NPUGraph()

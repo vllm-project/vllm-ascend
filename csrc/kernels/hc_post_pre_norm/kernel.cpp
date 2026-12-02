@@ -55,8 +55,7 @@ __aicore__ inline void init_hc_tiling(HcPreTilingData &d, int tokens, int cores,
         d.prePostRowOfTailBlock = tokens - (d.secondUsedCoreNum - 1) * d.prePostRowOfFormerBlock;
         // Pre/post writes four coefficients per row. Sinkhorn can vectorize
         // across 64 tokens in its element-major layout. Both use on-chip UB.
-        constexpr int kLongBatchMinTokens = 1024;
-        const int maxPrePostRows = tokens >= kLongBatchMinTokens ? 16 : 8;
+        constexpr int maxPrePostRows = 16;
         d.prePostRowFactor = d.prePostRowOfFormerBlock < maxPrePostRows ? d.prePostRowOfFormerBlock : maxPrePostRows;
         d.prePostRowLoopOfFormerBlock = ceil_div(d.prePostRowOfFormerBlock, d.prePostRowFactor);
         d.prePostRowLoopOfTailBlock = ceil_div(d.prePostRowOfTailBlock, d.prePostRowFactor);
@@ -65,7 +64,7 @@ __aicore__ inline void init_hc_tiling(HcPreTilingData &d, int tokens, int cores,
         d.sinkhornRowOfFormerBlock = ceil_div(tokens, d.sinkhornCoreNum);
         d.sinkhornUsedCoreNum = ceil_div(tokens, d.sinkhornRowOfFormerBlock);
         d.sinkhornRowOfTailBlock = tokens - (d.sinkhornUsedCoreNum - 1) * d.sinkhornRowOfFormerBlock;
-        const int maxRows = tokens >= kLongBatchMinTokens ? 64 : 8;
+        constexpr int maxRows = 64;
         d.sinkhornRowFactor = d.sinkhornRowOfFormerBlock < maxRows ? d.sinkhornRowOfFormerBlock : maxRows;
         d.sinkhornRowLoopOfFormerBlock = ceil_div(d.sinkhornRowOfFormerBlock, d.sinkhornRowFactor);
         d.sinkhornRowLoopOfTailBlock = ceil_div(d.sinkhornRowOfTailBlock, d.sinkhornRowFactor);

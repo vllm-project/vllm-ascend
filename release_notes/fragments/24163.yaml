@@ -1,6 +1,6 @@
 pr: 24163
 entries:
   - category: performance
-    text: DeepSeek V4.1 runs the post-attention hyper-connection and RMSNorm in one kernel for batches of 16–256 or 1024–4096 local BF16 tokens on supported Atlas A3 devices, reducing operator latency.
+    text: DeepSeek V4.1 runs the post-attention hyper-connection and RMSNorm in one kernel for batches of 16–4096 local BF16 tokens on supported Atlas A3 devices, reducing operator latency.
     model: DeepSeek V4.1
     hardware: [A3]

@@ -1127,12 +1127,10 @@ class DeepseekV41DecoderLayer(nn.Module):
         x = self.self_attn(positions, x, llama_4_scaling)
         if use_sequence_parallel:
             x = sp_reduce_scatter(x)
-        # Short batches amortize launch overhead. Long batches can also fill
-        # vector repeats across tokens during Sinkhorn normalization.
         norm = self.post_attention_layernorm
         if (
             self.use_fused_hc
-            and (16 <= x.shape[0] <= 256 or 1024 <= x.shape[0] <= 4096)
+            and 16 <= x.shape[0] <= 4096
             and x.dtype == torch.bfloat16
             and residual.dtype == x.dtype
             and norm.weight.dtype == x.dtype
