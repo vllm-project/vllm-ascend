@@ -1406,11 +1406,12 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                 vllm_config.scheduler_config.max_num_batched_tokens,
                 vllm_config.compilation_config.max_cudagraph_capture_size or 0,
             )
-            rotation_path = get_rotation_path(vllm_config)
+            load_rotation = self.has_engram and vllm_config.load_config.load_format != "dummy"
+            rotation_path = get_rotation_path(vllm_config, resolve_remote=load_rotation)
             self.engram_rotated = rotation_path is not None
             engram_rotation = torch.eye(32, device=self.device)
             if self.has_engram:
-                if self.engram_rotated and vllm_config.load_config.load_format != "dummy":
+                if self.engram_rotated and load_rotation:
                     with torch.device("cpu"):
                         engram_rotation = load_engram_rotation_block(
                             self.engram_root, config.hidden_size, rotation_path

@@ -8,6 +8,7 @@ from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
+from safetensors.torch import save_file
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.fused_moe import RoutedExperts
@@ -23,7 +24,7 @@ from vllm_ascend.quantization.configs.modelslim_config import (
     _make_modelslim_moe_weight_loader,
     get_quant_type_for_layer,
 )
-from vllm_ascend.utils import ASCEND_QUANTIZATION_METHOD, get_rotation_path
+from vllm_ascend.utils import ASCEND_QUANTIZATION_METHOD, get_rotation_matrix, get_rotation_path
 
 
 class TestAscendModelSlimConfig(TestBase):
@@ -782,6 +783,57 @@ class TestGetRotationPath(TestBase):
                 get_rotation_path(vllm_config)
             self.assertIn(directory, str(excinfo.exception))
             self.assertIn("optional.quarot.rotation_map.global_rotation", str(excinfo.exception))
+
+    def test_downloads_declared_rotation_for_pinned_remote_checkpoint(self):
+        filename = "optional/quarot.safetensors"
+        revision = "checkpoint-revision"
+        config = SimpleNamespace(
+            quant_config=AscendModelSlimConfig(
+                {"optional": {"quarot": {"rotation_map": {"global_rotation": filename}}}}
+            ),
+            model_config=SimpleNamespace(model="example/quarot-checkpoint", revision=revision),
+        )
+        rotation = torch.eye(2)
+        with tempfile.TemporaryDirectory() as directory:
+            cached_path = Path(directory) / "quarot.safetensors"
+            save_file({"global_rotation": rotation}, cached_path)
+            with (
+                patch("vllm_ascend.quantization.utils.envs.VLLM_USE_MODELSCOPE", False),
+                patch("huggingface_hub.hf_hub_download", return_value=str(cached_path)) as download,
+            ):
+                result = get_rotation_path(config, resolve_remote=True)
+                self.assertEqual(result, cached_path)
+                torch.testing.assert_close(get_rotation_matrix(result), rotation)
+
+        download.assert_called_once_with(repo_id="example/quarot-checkpoint", filename=filename, revision=revision)
+
+    def test_missing_remote_rotation_reports_model_file_and_revision(self):
+        filename = "optional/quarot.safetensors"
+        config = SimpleNamespace(
+            quant_config=AscendModelSlimConfig(
+                {"optional": {"quarot": {"rotation_map": {"global_rotation": filename}}}}
+            ),
+            model_config=SimpleNamespace(model="example/quarot-checkpoint", revision="missing-revision"),
+        )
+        with (
+            patch("vllm_ascend.quantization.utils.get_model_file", return_value=None),
+            self.assertRaisesRegex(
+                FileNotFoundError, "quarot.safetensors.*example/quarot-checkpoint.*missing-revision"
+            ),
+        ):
+            get_rotation_path(config, resolve_remote=True)
+
+    def test_rotation_presence_check_does_not_download_remote_file(self):
+        filename = "optional/quarot.safetensors"
+        config = SimpleNamespace(
+            quant_config=AscendModelSlimConfig(
+                {"optional": {"quarot": {"rotation_map": {"global_rotation": filename}}}}
+            ),
+            model_config=SimpleNamespace(model="example/quarot-checkpoint", revision="checkpoint-revision"),
+        )
+        with patch("vllm_ascend.quantization.utils.get_model_file") as get_model_file:
+            self.assertEqual(get_rotation_path(config), Path("example/quarot-checkpoint") / filename)
+        get_model_file.assert_not_called()
 
 
 class TestApplyVllmMapper(TestBase):

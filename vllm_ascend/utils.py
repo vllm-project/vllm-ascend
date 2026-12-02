@@ -2017,7 +2017,8 @@ def get_optional_path(model_path: str) -> Path:
     return Path(model_path) / "optional"
 
 
-def get_rotation_path(vllm_config: VllmConfig) -> Path | None:
+def get_rotation_path(vllm_config: VllmConfig, *, resolve_remote: bool = False) -> Path | None:
+    """Find the declared QuaRot matrix. Resolve hub files only when they will be read."""
     quant_config = vllm_config.quant_config
     if quant_config is None:
         return None
@@ -2032,7 +2033,21 @@ def get_rotation_path(vllm_config: VllmConfig) -> Path | None:
                 "quant_model_description.json is missing optional.quarot.rotation_map.global_rotation."
             ) from None
         return None
-    return Path(target_model_path) / rotation_relative_path
+    model_root = Path(target_model_path)
+    rotation_file = Path(rotation_relative_path)
+    if not resolve_remote or model_root.is_absolute() or model_root.is_dir() or rotation_file.is_absolute():
+        return model_root / rotation_file
+
+    from vllm_ascend.quantization.utils import get_model_file
+
+    revision = getattr(vllm_config.model_config, "revision", None)
+    resolved_path = get_model_file(target_model_path, rotation_relative_path, revision=revision)
+    if resolved_path is None:
+        raise FileNotFoundError(
+            f"Could not resolve QuaRot global rotation {rotation_relative_path!r} "
+            f"for {target_model_path!r} at revision {revision!r}"
+        )
+    return resolved_path
 
 
 def get_rotation_matrix(rotation_path: Path | None) -> torch.Tensor:
