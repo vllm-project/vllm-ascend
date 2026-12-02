@@ -38,14 +38,42 @@ logger = init_logger_ascend(__name__)
 _PRE_SAMPLE_LOGITS_ATTR = "_rg_pre_sample_logits"
 
 
+# P1-B: reusable stash buffers (LRU). The stash lives from pre-sample to the
+# post-sample narrow collect (same step), so a pool of 4 spans even a fully
+# pipelined consumer; reuse avoids a per-step full-vocab alloc/free cycle.
+_STASH_POOL: list[torch.Tensor] = []
+_STASH_POOL_MAX = 4
+
+
+def _pool_stash_buffer_like(logits: torch.Tensor) -> torch.Tensor:
+    for i, buf in enumerate(_STASH_POOL):
+        if buf.shape == logits.shape and buf.dtype == logits.dtype and buf.device == logits.device:
+            _STASH_POOL.append(_STASH_POOL.pop(i))  # LRU refresh
+            return buf
+    buf = torch.empty_like(logits)
+    _STASH_POOL.append(buf)
+    if len(_STASH_POOL) > _STASH_POOL_MAX:
+        _STASH_POOL.pop(0)
+    return buf
+
+
+def release_rare_stash_pool() -> None:
+    """Drop pooled stash buffers (teardown / tests)."""
+    _STASH_POOL.clear()
+
+
 def stash_pre_sample_logits(runner: Any, logits: Any) -> None:
     """Snapshot this step's logits for ``rare_chars`` (cleared after use).
 
-    Clone tensors so a later in-place grammar bitmask cannot zero out the
-    (top1, chosen) signal before collect runs.
+    Copy into a pooled buffer so a later in-place grammar bitmask cannot zero
+    out the (top1, chosen) signal before collect runs; pooling removes the
+    per-step device allocation (P1-B — bandwidth is unchanged; the allocator
+    and fragmentation win is the point).
     """
     if isinstance(logits, torch.Tensor):
-        logits = logits.detach().clone()
+        buf = _pool_stash_buffer_like(logits)
+        buf.copy_(logits)
+        logits = buf
     setattr(runner, _PRE_SAMPLE_LOGITS_ATTR, logits)
 
 

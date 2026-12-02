@@ -105,11 +105,15 @@ class RuntimeGuardRareMixin:
             )
             return torch.full_like(sampled_token_ids, -1)
         dead = ns <= 0
-        if not bool(dead.any().item() if hasattr(dead, "any") else any(dead)):
-            return sampled_token_ids
-        out = sampled_token_ids.clone()
-        out[dead] = -1
-        return out
+        # P3c: torch.where keeps the mask fully on device. The old
+        # ``dead.any().item()`` early-check synchronized the sample path once
+        # per step just to skip a clone; where() always allocates but never
+        # syncs, which is the better trade on the hot path.
+        if sampled_token_ids.dim() == 2:
+            where_mask = dead.unsqueeze(-1).expand_as(sampled_token_ids)
+        else:
+            where_mask = dead
+        return torch.where(where_mask, torch.full_like(sampled_token_ids, -1), sampled_token_ids)
 
     def _note_rare_stream_gap(self, req_ids: list[str] | None = None) -> None:
         """Reset rare_chars UTF-8 decoder state after a skipped feed step."""
