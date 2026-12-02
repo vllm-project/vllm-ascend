@@ -24,6 +24,54 @@ from vllm_ascend.core.recompute_scheduler import (
     RecomputeScheduler,
 )
 from vllm_ascend.patch.platform.patch_balance_schedule import BalanceScheduler
+from vllm_ascend.utils import vllm_version_is
+
+
+@pytest.mark.parametrize(
+    "scheduler_cls",
+    [
+        BalanceScheduler,
+        DyntraLBScheduler,
+        AsyncDyntraLBScheduler,
+        RecomputeScheduler,
+        AsyncRecomputeScheduler,
+        DyntraLBRecomputeScheduler,
+        AsyncDyntraLBRecomputeScheduler,
+    ],
+)
+@pytest.mark.parametrize("async_load", [False, True])
+@pytest.mark.parametrize("lookahead_tokens", [0, 4])
+@pytest.mark.parametrize("uses_target_hidden_states", [False, True])
+def test_remote_kv_load_defers_lookahead_allocation(
+    scheduler_cls, async_load, lookahead_tokens, uses_target_hidden_states
+):
+    config = make_dyntra_test_config()
+    config.scheduler_config.async_scheduling = issubclass(scheduler_cls, AsyncScheduler)
+    scheduler = create_dyntra_lb_scheduler(config, scheduler_cls=scheduler_cls)
+    if isinstance(scheduler, BalanceScheduler):
+        scheduler._balance_enabled = True
+        scheduler.balance_queue = [torch.tensor([0], dtype=torch.int)]
+    scheduler.num_lookahead_tokens = lookahead_tokens
+    if vllm_version_is("0.34.0"):
+        scheduler.use_eagle = uses_target_hidden_states
+    connector = MagicMock(spec=KVConnectorBase_V1)
+    connector.get_num_new_matched_tokens.return_value = (16, async_load)
+    scheduler.connector = connector
+    allocate_slots = Mock(wraps=scheduler.kv_cache_manager.allocate_slots)
+    scheduler.kv_cache_manager.allocate_slots = allocate_slots
+    request = create_request(1, num_tokens=32, block_size=config.cache_config.block_size)
+    scheduler.add_request(request)
+
+    output = scheduler.schedule()
+
+    allocate_slots.assert_called_once()
+    assert allocate_slots.call_args.kwargs["num_lookahead_tokens"] == (0 if async_load else lookahead_tokens)
+    assert allocate_slots.call_args.kwargs["delay_cache_blocks"] is async_load
+    if async_load:
+        assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        assert output.total_num_scheduled_tokens == 0
+    else:
+        assert request.request_id in output.num_scheduled_tokens
 
 
 @pytest.mark.parametrize(
