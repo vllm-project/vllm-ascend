@@ -3,28 +3,12 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-import torch.nn.functional as F
-import torch_npu
 from vllm.models.qwen4_exp.common.qsa_indexer import _build_qsa_metadata_torch
 from vllm.triton_utils import HAS_TRITON
 
-from vllm_ascend.ops.triton.qwen4_exp import moe_gate_add, qsa_metadata
+from vllm_ascend.ops.triton.qwen4_exp import qsa_metadata
 
 pytestmark = pytest.mark.skipif(not HAS_TRITON, reason="Requires Ascend Triton")
-
-
-@pytest.mark.parametrize("rows,width", [(1, 512), (40, 2560), (80, 2560), (512, 2560)])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-def test_shared_gate_quant(rows, width, dtype):
-    gen = torch.Generator().manual_seed(2026)
-    x = torch.randn(rows, width, generator=gen).to(dtype).npu()
-    w = torch.randn(1, width, generator=gen).to(dtype).npu()
-    q, scale, gate = moe_gate_add.dynamic_quant_and_gate(x, w)
-    ref_q, ref_scale = torch_npu.npu_dynamic_quant(x)
-    torch.testing.assert_close(q.cpu(), ref_q.cpu(), atol=1, rtol=0)
-    torch.testing.assert_close(scale.cpu(), ref_scale.cpu(), atol=1e-7, rtol=1e-5)
-    ref_gate = F.linear(x.cpu().float(), w.cpu().float()).to(dtype)
-    torch.testing.assert_close(gate.cpu(), ref_gate, atol=1e-3, rtol=torch.finfo(dtype).eps)
 
 
 @pytest.mark.parametrize("ratio,circular", [(1, 0), (4, 0), (1, 128)])

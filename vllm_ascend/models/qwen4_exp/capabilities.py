@@ -4,10 +4,6 @@
 from vllm_ascend.ascend_config import get_ascend_config
 
 
-def use_fused_shared_gate_quant() -> bool:
-    return get_ascend_config().qwen4_exp.fused_shared_gate_quant
-
-
 def use_fast_mtp_hidden_buffer() -> bool:
     return get_ascend_config().qwen4_exp.fast_mtp_hidden_buffer
 

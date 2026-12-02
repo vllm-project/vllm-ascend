@@ -508,9 +508,8 @@ class ExpertOffloadConfig:
 
 @config(config=ConfigDict(extra="forbid", frozen=True))
 class Qwen4ExpOptimizationConfig:
-    """Independent switches for Qwen4Exp MoE and MTP optimizations."""
+    """Independent switches for Qwen4Exp MTP optimizations."""
 
-    fused_shared_gate_quant: bool = True
     fast_mtp_hidden_buffer: bool = True
     mtp_local_argmax: bool = True
     lm_head_nz: bool = True

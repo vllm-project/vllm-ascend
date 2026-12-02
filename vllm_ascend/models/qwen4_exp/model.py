@@ -17,7 +17,6 @@
 import itertools
 import weakref
 from collections.abc import Callable
-from functools import partial
 from itertools import islice
 from typing import TYPE_CHECKING
 
@@ -57,7 +56,7 @@ from vllm_ascend.ops.triton.qwen4_exp.hc import (
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
 
 from . import ple_embedding  # noqa: F401 - register the OOT host embedding before model construction
-from .capabilities import use_fast_mtp_hidden_buffer, use_fused_shared_gate_quant, use_qwen4exp_lmhead_nz
+from .capabilities import use_fast_mtp_hidden_buffer, use_qwen4exp_lmhead_nz
 from .hc_fused import AscendTextGatedResidual, prepare_model_textgr_weights
 from .ple import AscendPCPPLELayer, patch_upstream_ple_short_conv
 from .ple_embedding import ExternalPLEWeightsMixin, shared_ple_config
@@ -97,30 +96,6 @@ upstream_ple.sp_reduce_scatter = sp_reduce_scatter
 upstream_ple.sp_shard = sp_shard
 upstream_model.Qwen4ExpQSAAttention = AscendQwen4ExpQSAAttention
 upstream_model.GatedResidual = AscendTextGatedResidual
-
-
-def _prepare_fused_gate_quant(expert_gate, hidden_states: torch.Tensor):
-    from vllm_ascend.ops.triton.qwen4_exp.moe_gate_add import can_fuse_dynamic_quant_and_gate
-
-    weight = getattr(expert_gate, "weight", None)
-    if (
-        expert_gate.bias is not None
-        or getattr(expert_gate, "quant_config", None) is not None
-        or not isinstance(weight, torch.Tensor)
-        or not can_fuse_dynamic_quant_and_gate(hidden_states, weight)
-    ):
-        return None
-    return torch.ops.vllm.ascend_dynamic_quant_and_gate(hidden_states, weight)
-
-
-class AscendQwen4ExpSparseMoeBlock(upstream_model.Qwen4ExpSparseMoeBlock):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        if self.shared_expert is not None and use_fused_shared_gate_quant():
-            self.shared_expert.prepare_fused_gate_quant = partial(_prepare_fused_gate_quant, self.shared_expert_gate)
-
-
-upstream_model.Qwen4ExpSparseMoeBlock = AscendQwen4ExpSparseMoeBlock
 
 
 _NEXT_MTP_BUFFER_ID = itertools.count(1)

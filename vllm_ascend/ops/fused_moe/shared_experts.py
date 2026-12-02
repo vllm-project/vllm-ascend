@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum, auto
 from functools import wraps
 from typing import TypeAlias
@@ -100,7 +100,6 @@ class PreparedSharedExpertExecution:
     hidden_states: torch.Tensor
     gate_up_input: LinearInput
     local_dp_metadata: tuple[int, int] | None
-    gate_out: torch.Tensor | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -112,7 +111,6 @@ class SubmittedSharedExpertGateUp:
     gate_up_input_scale: torch.Tensor | None
     local_dp_metadata: tuple[int, int] | None
     path: SharedExpertMLPPath
-    gate_out: torch.Tensor | None = field(default=None, kw_only=True)
 
 
 class AscendSharedExperts:
@@ -1000,26 +998,12 @@ class AscendSharedExperts:
                 milestones,
                 mode,
             )
-            gate_up_input, gate_out = self._prepare_gate_up_input_and_gate(hidden_states)
+            gate_up_input = self._prepare_gate_up_input(hidden_states)
         return PreparedSharedExpertExecution(
             hidden_states=hidden_states,
             gate_up_input=gate_up_input,
-            gate_out=gate_out,
             local_dp_metadata=local_dp_metadata,
         )
-
-    def _prepare_gate_up_input_and_gate(self, hidden_states: torch.Tensor) -> tuple[LinearInput, torch.Tensor | None]:
-        prepare = getattr(self.layer, "prepare_fused_gate_quant", None)
-        if (
-            prepare is not None
-            and not has_lora(self.lora_context)
-            and self._select_mlp_path() is SharedExpertMLPPath.A8_INT_FUSED
-        ):
-            result = prepare(hidden_states)
-            if result is not None:
-                quantized, scale, gate_out = result
-                return (quantized, scale), gate_out
-        return self._prepare_gate_up_input(hidden_states), None
 
     def _prepare_gate_up_input(self, hidden_states: torch.Tensor) -> LinearInput:
         """Prepare the selected Gate-Up path without running its matmul."""
@@ -1097,7 +1081,6 @@ class AscendSharedExperts:
             gate_up_input_scale=gate_up_input_scale,
             local_dp_metadata=prepared_execution.local_dp_metadata,
             path=path,
-            gate_out=prepared_execution.gate_out,
         )
 
     def _run_a8_int_mlp(
@@ -1165,8 +1148,6 @@ class AscendSharedExperts:
             bias=None,
             output_dtype=submitted_gate_up.hidden_states.dtype,
         )
-        if submitted_gate_up.gate_out is not None:
-            return F.sigmoid(submitted_gate_up.gate_out) * shared_out
         return self._apply_output_gate(submitted_gate_up.hidden_states, shared_out)
 
     def _run_a8_mxfp_mlp(
@@ -1337,11 +1318,10 @@ class AscendSharedExperts:
                     milestones,
                     mode,
                 )
-                gate_up_input, gate_out = self._prepare_gate_up_input_and_gate(hidden_states)
+                gate_up_input = self._prepare_gate_up_input(hidden_states)
             prepared_execution = PreparedSharedExpertExecution(
                 hidden_states=hidden_states,
                 gate_up_input=gate_up_input,
-                gate_out=gate_out,
                 local_dp_metadata=local_dp_metadata,
             )
             submitted_gate_up = self.enqueue_gate_up_after_router(

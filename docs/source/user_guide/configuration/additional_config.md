@@ -87,7 +87,6 @@ For example, pass `--additional-config '{"qwen4_exp":{"fused_step_metadata":fals
 
 | Option | Type | Behavior when enabled |
 | --- | --- | --- |
-| `fused_shared_gate_quant` | bool | Fuse small-batch INT8 shared-expert quantization and gate projection. |
 | `fast_mtp_hidden_buffer` | bool | Record the live rows of the target hidden buffer through a custom op. |
 | `mtp_local_argmax` | bool | Automatically select shard-local greedy draft sampling for standard tensor-parallel vocabulary shards. |
 | `lm_head_nz` | bool | Convert eligible untied, unquantized LM-head weights to FRACTAL_NZ. |

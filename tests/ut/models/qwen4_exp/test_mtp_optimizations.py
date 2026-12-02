@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU unit & numerical-equivalence tests for the 4 Qwen4Exp MoE+MTP optimizations (A06)."""
+"""CPU regression tests for Qwen4Exp MTP and decode metadata optimizations."""
 
 from __future__ import annotations
 
@@ -11,94 +11,6 @@ import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-
-# ---------------------------------------------------------------------------
-# Item 1: MoE Shared-Expert Fused Dynamic-Quant + Gate Dot-Product
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("rows", [1, 7, 40, 80, 256, 512])
-@pytest.mark.parametrize("width", [512, 2560])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-def test_item1_dynamic_quant_and_gate_numerical_parity(rows: int, width: int, dtype: torch.dtype):
-    from vllm_ascend.ops.triton.qwen4_exp import moe_gate_add
-
-    torch.manual_seed(42 + rows + width)
-    x = (torch.randn((rows, width), dtype=torch.float32) * 3.0).to(dtype)
-    if rows >= 2:
-        # Exercise exact zero-row division-by-zero guard.
-        x[rows // 2].zero_()
-    gate_w = (torch.randn((1, width), dtype=torch.float32) * 0.25).to(dtype)
-
-    assert moe_gate_add.can_fuse_dynamic_quant_and_gate(x, gate_w)
-    q, scale, gate_out = moe_gate_add.dynamic_quant_and_gate(x, gate_w)
-
-    ref_abs_max = x.float().abs().amax(dim=-1)
-    ref_scale = ref_abs_max / 127.0
-    ref_div = torch.where(ref_scale > 0.0, ref_scale, torch.ones_like(ref_scale)).unsqueeze(-1)
-    ref_q = torch.round(x.float() / ref_div).clamp(-127.0, 127.0).to(torch.int8)
-    ref_gate = F.linear(x.float(), gate_w.float()).to(dtype)
-
-    assert q.dtype == torch.int8 and q.shape == (rows, width)
-    assert scale.dtype == torch.float32 and scale.shape == (rows,)
-    assert gate_out.dtype == dtype and gate_out.shape == (rows, 1)
-    assert torch.equal(q, ref_q)
-    assert torch.allclose(scale, ref_scale, rtol=0, atol=1e-7)
-    assert torch.equal(gate_out, ref_gate)
-
-
-def test_item1_dynamic_quant_and_gate_eligibility_guards():
-    from vllm_ascend.ops.triton.qwen4_exp import moe_gate_add
-
-    w = torch.ones((1, 2560), dtype=torch.bfloat16)
-    assert not moe_gate_add.can_fuse_dynamic_quant_and_gate(torch.ones((0, 2560), dtype=torch.bfloat16), w)
-    assert not moe_gate_add.can_fuse_dynamic_quant_and_gate(torch.ones((513, 2560), dtype=torch.bfloat16), w)
-    assert not moe_gate_add.can_fuse_dynamic_quant_and_gate(
-        torch.ones((16, 2562), dtype=torch.bfloat16)[:, :2560],
-        torch.ones((1, 2560), dtype=torch.float16),
-    )
-    assert not moe_gate_add.can_fuse_dynamic_quant_and_gate(
-        torch.ones((16, 1000), dtype=torch.bfloat16),
-        torch.ones((1, 1000), dtype=torch.bfloat16),
-    )
-
-
-@pytest.mark.parametrize(
-    "opt_in,lora,fused_path,eligible",
-    [
-        (False, False, True, True),
-        (True, True, True, True),
-        (True, False, False, True),
-        (True, False, True, False),
-        (True, False, True, True),
-    ],
-)
-def test_shared_gate_only_runs_for_eligible_opted_in_layers(monkeypatch, opt_in, lora, fused_path, eligible):
-    from vllm_ascend.ops.fused_moe import shared_experts as shared
-
-    x = torch.ones(1, 512)
-    gate = torch.zeros(1, 1)
-    prepare = Mock(return_value=(x.to(torch.int8), torch.ones(1), gate) if eligible else None)
-    paths = shared.SharedExpertMLPPath
-    executor = SimpleNamespace(
-        layer=SimpleNamespace(prepare_fused_gate_quant=prepare) if opt_in else SimpleNamespace(),
-        _select_mlp_path=lambda: paths.A8_INT_FUSED if fused_path else paths.LINEAR_WRAPPER,
-        lora_context=lora,
-        _prepare_gate_up_input=Mock(return_value=x),
-    )
-    monkeypatch.setattr(shared, "has_lora", bool)
-    _, gate_out = shared.AscendSharedExperts._prepare_gate_up_input_and_gate(executor, x)
-    if opt_in and not lora and fused_path:
-        prepare.assert_called_once_with(x)
-    else:
-        prepare.assert_not_called()
-    if opt_in and not lora and fused_path and eligible:
-        assert gate_out is gate
-        executor._prepare_gate_up_input.assert_not_called()
-    else:
-        assert gate_out is None
-        executor._prepare_gate_up_input.assert_called_once_with(x)
-
 
 # ---------------------------------------------------------------------------
 # Item 4: Bridge Main48->MTP1 Full-Buffer [8192, 10240] slice_scatter Elimination
@@ -590,16 +502,6 @@ def test_mtp_auto_argmax_requires_model_capability_and_compatible_sampling(
     monkeypatch.setattr(speculator, "lmhead_tp_enable", lambda: head_tp)
     spec._validate_local_argmax_reduction()
     assert spec.use_local_argmax_reduction is expected
-
-
-def test_310p_submitted_work_keeps_required_positional_fields():
-    from vllm_ascend._310p.fused_moe.shared_experts import SubmittedSharedExpertWork310
-    from vllm_ascend.ops.fused_moe.shared_experts import SharedExpertMLPPath
-
-    x = torch.ones(1, 2)
-    work = SubmittedSharedExpertWork310(x, x, None, None, SharedExpertMLPPath.LINEAR_WRAPPER, x, None)
-    assert work.gate_out is None
-    assert work.down_input is x
 
 
 def test_qwen4_optimization_config_validates_independent_switches():
