@@ -177,22 +177,14 @@ def test_fla_ops_reexport_is_identity_sweepable():
 
 
 # Reviewed deviations from the signature contract below. Everything
-# else must mirror the original's signature: the dispatcher forwards
-# plain calls verbatim, so a caller's keyword must name an explicit
-# parameter of the impl (an impl-side **kwargs would swallow it
-# silently), and common parameters must keep their relative order so
-# a keyword-only [grid] relaunch binds them to the right slots.
-_KNOWN_SIGNATURE_DEVIATIONS = {
-    # vLLM names the second slot draft_logits_cache, but its only call
-    # site binds the slot positionally, so the name never reaches the
-    # dispatcher's verbatim forwarding. vllm-ascend's e2e tests call
-    # the impl with the draft_logits keyword, so the impl keeps
-    # vllm-ascend's upstream name; the slot takes the raw per-step
-    # tensor or the upstream DraftLogitsCache either way.
-    "vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils.rejection_sample": (
-        "slot named draft_logits: vLLM binds it positionally; vllm-ascend keyword callers use draft_logits"
-    ),
-}
+# registered must mirror the original's signature: the dispatcher
+# forwards plain calls verbatim, so a caller's keyword must name an
+# explicit parameter of the impl (an impl-side **kwargs would swallow
+# it silently), and common parameters must keep their relative order
+# so a keyword-only [grid] relaunch binds them to the right slots.
+# No deviations are currently registered: every impl mirrors its
+# original's parameter names and order.
+_KNOWN_SIGNATURE_DEVIATIONS = {}
 
 
 def _kernel_arg_names(kernel):
