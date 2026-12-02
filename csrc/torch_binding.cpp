@@ -82,6 +82,47 @@
 namespace vllm_ascend {
 
 constexpr int64_t GBSA_METADATA_SIZE = 1024;
+// QSA uses unquantized TND attention and never consumes softmax LSE.
+// Keep its caller-owned graph output instead of allocating and copying it.
+void npu_qsa_gbsa_out(
+    const at::Tensor &q, const at::Tensor &k, const at::Tensor &v,
+    const at::Tensor &indices, const at::Tensor &counts,
+    at::IntArrayRef block_shape, const at::Tensor &metadata,
+    const c10::optional<at::Tensor> &attn_mask,
+    const c10::optional<at::Tensor> &cu_q,
+    const c10::optional<at::Tensor> &used_kv,
+    const c10::optional<at::Tensor> &block_table,
+    at::Tensor &output, double scale, int64_t mask_mode)
+{
+    TORCH_CHECK(output.sizes() == q.sizes() && output.scalar_type() == q.scalar_type()
+                && output.device() == q.device() && output.is_contiguous(),
+                "QSA GBSA output must match query shape, dtype and device and be contiguous");
+    TORCH_CHECK(q.dim() == 3 && (q.scalar_type() == at::kHalf || q.scalar_type() == at::kBFloat16),
+                "QSA GBSA requires TND FP16/BF16 queries");
+    TORCH_CHECK(!output.is_alias_of(q) && !output.is_alias_of(k) && !output.is_alias_of(v),
+                "QSA GBSA output must not alias Q/K/V inputs");
+    c10::optional<at::Tensor> none = c10::nullopt;
+    auto lse = at::empty({0}, q.options().dtype(at::kFloat));
+    char layout_q[] = "TND";
+    char layout_kv[] = "PA_BBND";
+    int64_t sparse_layout = 4;
+    int64_t quant_mode = 0;
+    double dst_type_max = 0.0;
+    int64_t softmax_precision = 0;
+    int64_t win_left = -1;
+    int64_t win_right = -1;
+    int64_t return_lse = 0;
+    int64_t residual_mode = 0;
+    bool consistent_topk = false;
+    EXEC_NPU_CMD(aclnnGenericBlockSparseAttention,
+                 q, k, v, indices, counts, metadata, attn_mask,
+                 none, none, none, none, cu_q, none, none, used_kv,
+                 block_table, block_shape, layout_q, layout_kv,
+                 sparse_layout, scale, mask_mode, quant_mode, dst_type_max,
+                 softmax_precision, win_left, win_right, return_lse,
+                 residual_mode, consistent_topk, output, lse);
+}
+
 at::Tensor npu_generic_block_sparse_attention_metadata(
     const at::Tensor &sparse_block_idx, const at::Tensor &sparse_block_count,
     int64_t num_heads_q, int64_t num_heads_kv, int64_t head_dim,
@@ -3209,6 +3250,19 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "                           bool return_softmax_lse=False) -> (Tensor attention_out, Tensor softmax_max, Tensor softmax_sum)"
     );
     ops.impl("npu_sparse_flash_attention", torch::kPrivateUse1, &vllm_ascend::npu_sparse_flash_attention);
+
+    ops.def(
+        "npu_qsa_gbsa_out(Tensor q, Tensor k, Tensor v, Tensor indices, Tensor counts, "
+        "int[] block_shape, Tensor metadata, Tensor? attn_mask, Tensor? cu_q, "
+        "Tensor? used_kv, Tensor? block_table, Tensor(a!) output, float scale, int mask_mode) -> ()"
+    );
+    ops.impl("npu_qsa_gbsa_out", torch::kPrivateUse1, &vllm_ascend::npu_qsa_gbsa_out);
+    ops.impl("npu_qsa_gbsa_out", torch::kMeta,
+        [](const at::Tensor &, const at::Tensor &, const at::Tensor &,
+           const at::Tensor &, const at::Tensor &, at::IntArrayRef,
+           const at::Tensor &, const c10::optional<at::Tensor> &,
+           const c10::optional<at::Tensor> &, const c10::optional<at::Tensor> &,
+           const c10::optional<at::Tensor> &, at::Tensor &, double, int64_t) {});
 
     ops.def(
         "npu_generic_block_sparse_attention_metadata(Tensor sparse_block_idx, Tensor sparse_block_count, "

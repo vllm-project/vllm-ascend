@@ -1,0 +1,5 @@
+pr: 23824
+entries:
+  - category: performance
+    text: Reduced redundant QSA and GDN preparation work and shared-expert output launches for Qwen3.8-Flash-Next inference on supported Ascend paths.
+    model: qwen3.8-flash-next

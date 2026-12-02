@@ -4,9 +4,48 @@
 from contextlib import contextmanager
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from vllm_ascend.models.qwen4_exp import qsa
+
+
+def test_qsa_dispatch_only_clears_graph_padding(monkeypatch):
+    seen = []
+
+    def gbsa(*args, **kwargs):
+        output = args[8]
+        seen.append(output.clone())
+        output.fill_(7)
+        return output
+
+    monkeypatch.setattr(qsa, "qsa_gbsa_attention", gbsa)
+    impl = object.__new__(qsa.AscendQSAImpl)
+    layer = SimpleNamespace(
+        topk_indices_buffer=torch.zeros(4, 8, dtype=torch.int32),
+        indexer=SimpleNamespace(token_topk=4, compress_ratio=1),
+    )
+    metadata = SimpleNamespace(
+        num_actual_tokens=2,
+        qsa_request_plan=None,
+        block_table=torch.zeros(1, 1, dtype=torch.int32),
+    )
+    output = torch.full((4, 1, 2), 3.0)
+
+    result = impl._dispatch_qsa(
+        layer,
+        torch.zeros(4, 1, 2),
+        (torch.zeros(1), torch.zeros(1)),
+        metadata,
+        output,
+        torch.zeros(4, dtype=torch.int32),
+        torch.arange(4),
+        torch.tensor([2], dtype=torch.int32),
+    )
+
+    torch.testing.assert_close(seen[0], torch.full_like(seen[0], 3.0))
+    torch.testing.assert_close(result[:2], torch.full_like(result[:2], 7.0))
+    torch.testing.assert_close(result[2:], torch.zeros_like(result[2:]))
 
 
 def test_qsa_restores_before_updates_and_opens_prefetch_after_updates(monkeypatch):
@@ -57,3 +96,37 @@ def test_qsa_restores_before_updates_and_opens_prefetch_after_updates(monkeypatc
     assert saved[0][0] == "main"
     assert isinstance(saved[0][1], list)
     assert all(actual is expected for actual, expected in zip(saved[0][1], owner.kv_cache, strict=True))
+
+
+def test_generic_fused_compression_survives_outside_row_tile_specialization(monkeypatch):
+    layer = qsa.AscendQSAIndexer.__new__(qsa.AscendQSAIndexer)
+    torch.nn.Module.__init__(layer)
+    layer.compress_ratio = 8
+    layer._fused_norm_rope_eligible = lambda *args: True
+    layer._fused_compression_eligible = lambda *args: False
+    raw_cache = torch.zeros(1, 8, 1, 128, dtype=torch.bfloat16)
+    compressed_cache = torch.zeros(1, 4, 1, 128, dtype=torch.bfloat16)
+    layer.raw_key_cache = SimpleNamespace(key_cache=raw_cache, rope_position_cache=None)
+    layer.compressed_key_cache = SimpleNamespace(kv_cache=compressed_cache)
+    layer.k_layernorm = SimpleNamespace(weight=torch.zeros(128, dtype=torch.bfloat16), variance_epsilon=1e-6)
+    layer.rotary_emb = SimpleNamespace(_match_cos_sin_cache_dtype=lambda _: torch.zeros(129, 64, dtype=torch.bfloat16))
+    metadata = SimpleNamespace(
+        num_actual_tokens=4,
+        logical_positions=torch.arange(4),
+        block_table=torch.zeros(1, 1, dtype=torch.int32),
+        token_to_req=torch.zeros(4, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 4]),
+        slot_mapping=torch.tensor([-1, -1, -1, 0]),
+    )
+    seen = []
+
+    def compress(*args, **kwargs):
+        assert args[8] == 8
+        assert kwargs["compressed_cache"] is compressed_cache
+        seen.append("compress")
+
+    monkeypatch.setattr(qsa, "qsa_compress_groups_with_ratio", compress)
+    monkeypatch.setattr(qsa, "_store_qsa_cache_rows", lambda *args: seen.append("raw-store"))
+    layer.normalize_compressed_keys = lambda *args: pytest.fail("Generic fusion was decomposed")
+    layer._update_and_compress(torch.zeros(4, 1, 128, dtype=torch.bfloat16), torch.arange(4), metadata, metadata)
+    assert seen == ["compress", "raw-store"]
