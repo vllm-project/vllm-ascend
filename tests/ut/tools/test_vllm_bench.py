@@ -21,7 +21,7 @@ def test_bench_ignore_eos_is_a_flag(config_key, enabled):
     parser.add_argument("--num-prompts", type=int)
 
     for _ in range(2):
-        argv = []
+        argv: list[str] = []
         runner._concat_config_args(argv)
         args = parser.parse_args(argv)
         assert args.ignore_eos is enabled
