@@ -85,11 +85,14 @@ def state(monkeypatch):
         sfa_qsfa_k_nope_clip_alpha=torch.ones(1),
         sfa_qsfa_kr_cache_dummy=torch.empty(0, dtype=torch.bfloat16),
         _parallel_o_proj=None,
+        _mla_prolog_backend="torch_npu",
         _prolog_v3_op=op,
         _process_weights_for_fused_prolog_v3=Mock(),
         _fused_preprocess_type=Mock(return_value=None),
     )
     for name in (
+        "_uses_cannbot_prolog",
+        "_runtime_preprocess_type",
         "_resolve_preprocess_type",
         "_get_fused_type_unsupported_reasons",
         "_get_nope_prolog_unsupported_reasons",

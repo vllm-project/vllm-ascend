@@ -193,6 +193,11 @@ class BaseDeviceAdaptor:
         )
 
     @staticmethod
+    def get_mla_prolog_backend() -> str:
+        """Return the MLA Prolog provider; SFA owns model eligibility."""
+        return "torch_npu"
+
+    @staticmethod
     def get_dsv41_packed_cache_ops() -> type["MixedQuantPackedCacheOps"] | None:
         """Return the packed-cache ABI implementation, or use standard caches."""
         return None
@@ -1180,6 +1185,11 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     def get_indexer_metadata_op():
         metadata_op, _ = A5DeviceAdaptor._load_cann_quant_lightning_indexer_ops()
         return metadata_op
+
+    @staticmethod
+    def get_mla_prolog_backend() -> str:
+        """Use the packaged provider for eligible NoPE MXFP8 layers."""
+        return "cannbot"
 
     @staticmethod
     def _scatter_cache(var, indices, updates) -> bool:
