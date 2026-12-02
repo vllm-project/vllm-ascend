@@ -99,6 +99,15 @@ def test_json_byte_level_detection():
     assert rare_vocab._is_byte_level_bpe(tokenizer_json_meta={"pre_tokenizer": {"type": "Metaspace"}}) is False
 
 
+def test_mask_chunked_prefill_mismatch_masks_all(caplog):
+    """G2: shape mismatch must fail closed (all -1) with a warning, not pass rows."""
+    ids = torch.tensor([[7, 8], [9, 10]], dtype=torch.int64)
+    ns = torch.tensor([2], dtype=torch.int32)  # 1 row vs 2 sampled rows
+    out = RuntimeGuardProcessor._mask_chunked_prefill_tokens(ids, ns)
+    assert out.tolist() == [[-1, -1], [-1, -1]]
+    assert any("fail-closed" in r for r in caplog.messages)
+
+
 def test_mask_chunked_prefill_zeros_num_sampled():
     """#8: num_sampled==0 rows become -1 so phantoms never enter rare_chars."""
     ids = torch.tensor([[7, 8], [9, 10]], dtype=torch.int64)

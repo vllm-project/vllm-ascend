@@ -94,7 +94,16 @@ class RuntimeGuardRareMixin:
             except Exception:
                 return sampled_token_ids
         if ns.numel() != sampled_token_ids.shape[0]:
-            return sampled_token_ids
+            # G2: a shape mismatch used to pass rows through unmasked, letting
+            # phantom rows (num_sampled views / layout switches) feed detector
+            # state with prefill logits. Fail closed: mask all rows this step.
+            logger.warning_once(
+                "[runtime_guard: rare_chars] num_sampled rows (%d) != sampled rows (%d); "
+                "masking all rows this step (fail-closed)",
+                ns.numel(),
+                sampled_token_ids.shape[0],
+            )
+            return torch.full_like(sampled_token_ids, -1)
         dead = ns <= 0
         if not bool(dead.any().item() if hasattr(dead, "any") else any(dead)):
             return sampled_token_ids
