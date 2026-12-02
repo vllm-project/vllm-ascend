@@ -166,7 +166,7 @@ def _pack_sorted_candidates(
     FP32_SIGN_MASK: tl.constexpr = -0x80000000
     BLOCK: tl.constexpr = 1 << LOG_BLOCK
     DIGIT_BITS: tl.constexpr = INT32_KEY_BITS - LOG_BLOCK
-    # Identity mapping also serves global candidates from context chunks.
+    # Identity mapping preserves the full nonnegative INT32 ID range.
     IDENTITY: tl.constexpr = WORLD_SIZE == 1 and RANK == 0 and INTERLEAVE == 1
     ID_BITS: tl.constexpr = 31 if IDENTITY else 20
     tile_start = tl.program_id(1) * BLOCK if LOCAL_K > BLOCK else 0
@@ -250,11 +250,11 @@ def _merge_partition(source, left_start, right_start, left_length, right_length,
     return lower
 
 
-@triton.jit(do_not_specialize=["ROWS"])
+@triton.jit(do_not_specialize=["rows"])
 def _merge_sorted_runs(
     source,
     output,
-    ROWS,
+    rows,
     WIDTH: tl.constexpr,
     RUN: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -265,19 +265,19 @@ def _merge_sorted_runs(
     PAIRS: tl.constexpr = tl.cdiv(WIDTH, 2 * RUN)
     TILE_WIDTH: tl.constexpr = min(2 * RUN, WIDTH)
     TILES: tl.constexpr = tl.cdiv(TILE_WIDTH, BLOCK)
-    work_count = ROWS * PAIRS * TILES
+    work_count = rows * PAIRS * TILES
     for work in range(tl.program_id(0), work_count, tl.num_programs(0)):
         tile = work % TILES
-        row = work // TILES % ROWS
-        pair = work // (TILES * ROWS)
+        row = work // TILES % rows
+        pair = work // (TILES * rows)
         lane = tl.arange(0, BLOCK)
         left_start = row * WIDTH + 2 * pair * RUN
         right_start = row * WIDTH + tl.minimum((2 * pair + 1) * RUN, WIDTH - 1)
         left_length = tl.minimum(RUN, WIDTH - 2 * pair * RUN)
         right_length = tl.maximum(0, tl.minimum(RUN, WIDTH - (2 * pair + 1) * RUN))
         output_length = left_length + right_length
-        begin = tl.minimum(tile * BLOCK, left_length + right_length)
-        end = tl.minimum((tile + 1) * BLOCK, tl.minimum(output_length, left_length + right_length))
+        begin = tl.minimum(tile * BLOCK, output_length)
+        end = tl.minimum((tile + 1) * BLOCK, output_length)
         left_begin = _merge_partition(source, left_start, right_start, left_length, right_length, begin, SEARCH_STEPS)
         left_end = _merge_partition(source, left_start, right_start, left_length, right_length, end, SEARCH_STEPS)
         right_begin = begin - left_begin
@@ -384,7 +384,7 @@ def _gather_candidate_keys(
 
 
 @triton.jit
-def _finalize_merged_tile(
+def _finalize_owner_tile(
     ids,
     output,
     start,
@@ -412,24 +412,20 @@ def _finalize_merged_tile(
     # Unpacking gives every invalid candidate a +inf ID key; finite keys
     # already prove score validity, so finalization needs no score buffer.
     idx = tl.where(key < float("inf"), idx, -1)
-    if RANK < 0:
-        tl.store(output + position, idx, position < K)
-    else:
-        local, count = _remap_sorted_values(
-            idx, col, BLOCK, WORLD_BITS, RANK, INTERLEAVE_BITS, BLOCK, WORLD, INTERLEAVE, COUNT=True
-        )
-        # Initialize before compacting: earlier tiles cannot reach this tile.
-        tl.store(output + position, -1, position < K)
-        tl.store(output + written + col, local, col < count)
-        written += count
-    return written
+    local, count = _remap_sorted_values(
+        idx, col, BLOCK, WORLD_BITS, RANK, INTERLEAVE_BITS, BLOCK, WORLD, INTERLEAVE, COUNT=True
+    )
+    # Initialize before compacting: earlier tiles cannot reach this tile.
+    tl.store(output + position, -1, position < K)
+    tl.store(output + written + col, local, col < count)
+    return written + count
 
 
-@triton.jit(do_not_specialize=["ROWS"])
-def _finalize_merged_candidates(
+@triton.jit(do_not_specialize=["rows"])
+def _finalize_owner_candidates(
     ids,
     output,
-    ROWS,
+    rows,
     WIDTH: tl.constexpr,
     K: tl.constexpr,
     WORLD: tl.constexpr,
@@ -445,12 +441,12 @@ def _finalize_merged_candidates(
     INPUT_TAIL: tl.constexpr = 0,
 ):
     FULL: tl.constexpr = K // BLOCK * BLOCK
-    for row in range(tl.program_id(0), ROWS, tl.num_programs(0)):
+    for row in range(tl.program_id(0), rows, tl.num_programs(0)):
         source = ids + row * (COUNT if order is not None else WIDTH)
         row_order = order + row * COUNT if order is not None else None
         written = tl.full((), 0, tl.int32)
         for start in range(0, FULL, BLOCK):
-            written = _finalize_merged_tile(
+            written = _finalize_owner_tile(
                 source,
                 output + row * K,
                 start,
@@ -470,7 +466,7 @@ def _finalize_merged_candidates(
             )
         if K > FULL:
             # A short final tile must not pay for another full-width sort.
-            _finalize_merged_tile(
+            _finalize_owner_tile(
                 source,
                 output + row * K,
                 FULL,
@@ -490,15 +486,15 @@ def _finalize_merged_candidates(
             )
 
 
-@triton.jit(do_not_specialize=["ROWS"])
-def _unpack_candidates(packed, ids, scores, ROWS, K: tl.constexpr, WORLD: tl.constexpr, BLOCK: tl.constexpr):
+@triton.jit(do_not_specialize=["rows"])
+def _unpack_candidates(packed, ids, scores, rows, K: tl.constexpr, WORLD: tl.constexpr, BLOCK: tl.constexpr):
     row = tl.program_id(0)
     tiles: tl.constexpr = tl.cdiv(K, BLOCK)
     rank = tl.program_id(1) // tiles
     tile = tl.program_id(1) % tiles
     col = tile * BLOCK + tl.arange(0, BLOCK)
     lanes = tile * (2 * BLOCK) + tl.arange(0, 2 * BLOCK)
-    pair = tl.load(packed + (rank * ROWS + row) * (2 * K) + lanes, lanes < K * 2, 0)
+    pair = tl.load(packed + (rank * rows + row) * (2 * K) + lanes, lanes < K * 2, 0)
     idx, bits = tl.split(tl.reshape(pair, (BLOCK, 2)))
     score = bits.to(tl.float32, bitcast=True)
     valid = (idx >= 0) & (tl.abs(score) < float("inf"))
@@ -535,24 +531,10 @@ def _finalize_global_candidates(ids, output, WIDTH: tl.constexpr, K: tl.constexp
     # to retain the native path's parallelism and small launch signature.
     BLOCK: tl.constexpr = 256
     row = tl.program_id(0)
-    _finalize_merged_tile(
-        ids + row * WIDTH,
-        output + row * K,
-        tl.program_id(1) * BLOCK,
-        0,
-        WIDTH,
-        K,
-        1,
-        -1,
-        1,
-        BLOCK,
-        0,
-        0,
-        None,
-        0,
-        0,
-        0,
-    )
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    key = tl.load(ids + row * WIDTH + col, col < WIDTH, float("inf"))
+    result = tl.where(key < float("inf"), _decode_int32_sort_key(key), -1)
+    tl.store(output + row * K + col, result, col < K)
 
 
 def _merge_candidates_native(packed, output, rows, world_size, topk, local_rank, interleave):
@@ -607,7 +589,7 @@ def _merge_candidates_native(packed, output, rows, world_size, topk, local_rank,
     # Sub-32-byte decoded tiles lose INT32 payloads in owner compaction on
     # the tested A3 compiler; padding to one vector preserves the exact IDs.
     block = min(SORT_TILE_SIZE, max(MIN_VECTOR_TILE_SIZE, triton.next_power_of_2(topk)))
-    _finalize_merged_candidates[(min(rows, get_vectorcore_num()),)](
+    _finalize_owner_candidates[(min(rows, get_vectorcore_num()),)](
         selected_ids,
         output,
         rows,
@@ -1097,12 +1079,6 @@ def merge_packed_candidates(
     return output
 
 
-@triton.jit
-def dcp_local_length(length, WORLD: tl.constexpr, RANK: tl.constexpr, INTERLEAVE: tl.constexpr):
-    cycle = WORLD * INTERLEAVE
-    return length // cycle * INTERLEAVE + tl.minimum(tl.maximum(length % cycle - RANK * INTERLEAVE, 0), INTERLEAVE)
-
-
 @triton.jit(do_not_specialize=["REQUESTS", "ROWS"])
 def _local_lengths_small_batch(
     seq_lens,
@@ -1123,7 +1099,8 @@ def _local_lengths_small_batch(
     end = tl.load(query_ends + request, request < REQUESTS, 0).to(tl.int32)
     start = tl.load(query_ends + request - 1, (request > 0) & (request < REQUESTS), 0).to(tl.int32)
     if tl.program_id(0) == 0:
-        local = dcp_local_length(seq, WORLD, RANK, INTERLEAVE)
+        local = seq // (WORLD * INTERLEAVE) * INTERLEAVE
+        local += tl.minimum(tl.maximum(seq % (WORLD * INTERLEAVE) - RANK * INTERLEAVE, 0), INTERLEAVE)
         tl.store(key_lengths + request, local, request < REQUESTS)
     # All request bounds fit in UB for the common decode batches. A bounded
     # row/request mask avoids dependent random GM loads during binary search.
@@ -1131,7 +1108,8 @@ def _local_lengths_small_batch(
     own &= request[None, :] < REQUESTS
     visible = tl.maximum(seq[None, :] - end[None, :] + row[:, None] + 1, 0)
     visible = tl.sum(tl.where(own, visible, 0), 1)
-    local = dcp_local_length(visible, WORLD, RANK, INTERLEAVE)
+    local = visible // (WORLD * INTERLEAVE) * INTERLEAVE
+    local += tl.minimum(tl.maximum(visible % (WORLD * INTERLEAVE) - RANK * INTERLEAVE, 0), INTERLEAVE)
     tl.store(visible_lengths + row, local, row < ROWS)
 
 
@@ -1151,7 +1129,8 @@ def _local_lengths(
 ):
     offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     length = tl.load(seq_lens + offsets, offsets < REQUESTS, 0)
-    local = dcp_local_length(length, WORLD, RANK, INTERLEAVE)
+    local = length // (WORLD * INTERLEAVE) * INTERLEAVE
+    local += tl.minimum(tl.maximum(length % (WORLD * INTERLEAVE) - RANK * INTERLEAVE, 0), INTERLEAVE)
     tl.store(key_lengths + offsets, local, offsets < REQUESTS)
     # Upper_bound on device query ends also handles empty requests. Values
     # change on graph replay without rebuilding or copying a CPU row map.
@@ -1169,7 +1148,8 @@ def _local_lengths(
     total = tl.load(query_ends + REQUESTS - 1)
     visible = tl.maximum(seq - end + offsets + 1, 0)
     visible = tl.where(offsets < total, visible, 0)
-    local = dcp_local_length(visible, WORLD, RANK, INTERLEAVE)
+    local = visible // (WORLD * INTERLEAVE) * INTERLEAVE
+    local += tl.minimum(tl.maximum(visible % (WORLD * INTERLEAVE) - RANK * INTERLEAVE, 0), INTERLEAVE)
     tl.store(visible_lengths + offsets, local, offsets < ROWS)
 
 
@@ -1230,7 +1210,9 @@ def _local_key_lengths(
 ):
     request = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     seq = tl.load(seq_lens + request, request < REQUESTS, 0).to(tl.int32)
-    local = dcp_local_length(seq, WORLD, RANK, INTERLEAVE)
+    cycle = WORLD * INTERLEAVE
+    local = seq // cycle * INTERLEAVE
+    local += tl.minimum(tl.maximum(seq % cycle - RANK * INTERLEAVE, 0), INTERLEAVE)
     tl.store(key_lengths + request, local, request < REQUESTS)
 
 

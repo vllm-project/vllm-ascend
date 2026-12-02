@@ -61,7 +61,7 @@ def test_sorted_pack_exact_order_and_payload(rows, column_stride, dtype, id_case
     assert torch.equal(actual.cpu(), expected[:, 0])
 
 
-@pytest.mark.parametrize("k", [512, 2048])
+@pytest.mark.parametrize("k", [512, 2048, 2051, 8193])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_sorted_pack_identity_preserves_large_int32_ids(k, dtype):
     torch.npu.set_device(0)
@@ -100,3 +100,5 @@ def test_sorted_pack_partial_tiles_and_multiple_runs(k, dtype):
     device_scores = torch.stack((scores, scores), -1).npu()[..., 0]
     actual = pack_local_candidates(device_ids, device_scores, 3, 1, 7, sort_candidates=True)
     assert torch.equal(actual.cpu(), expected)
+    assert torch.equal(device_ids.cpu(), ids)
+    assert torch.equal(device_scores.cpu().float().view(torch.int32), scores.float().view(torch.int32))

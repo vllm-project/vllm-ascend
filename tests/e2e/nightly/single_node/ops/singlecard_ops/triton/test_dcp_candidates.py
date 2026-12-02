@@ -203,11 +203,11 @@ def test_pack_skips_empty_local_prefix_and_padding(sort_candidates, dtype, k):
 
 
 @pytest.mark.parametrize("local_rank", [None, 0])
-@pytest.mark.parametrize("world", [1, 3])
+@pytest.mark.parametrize("world,local_k,topk", [(1, 2053, 2051), (3, 2053, 2051), (8, 10241, 10240)])
 @pytest.mark.parametrize("id_base", [1 << 24, (1 << 30) - 1024])
-def test_native_merge_preserves_large_int32_ids(local_rank, world, id_base):
+def test_native_merge_preserves_large_int32_ids(local_rank, world, local_k, topk, id_base):
     torch.npu.set_device(0)
-    local_k, topk = 2053, 2051
+    # Wide inputs cover native gather/finalization as well as fused gathering.
     ids = (torch.arange(local_k, dtype=torch.int32) + id_base).flip(0).view(1, 1, local_k)
     ids[..., :6] = torch.tensor(
         [torch.iinfo(torch.int32).max, -1, 0, (1 << 30) + 1, 1 << 30, (1 << 30) - 1], dtype=torch.int32
