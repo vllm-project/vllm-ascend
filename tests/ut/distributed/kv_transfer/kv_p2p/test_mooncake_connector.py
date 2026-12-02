@@ -1220,14 +1220,17 @@ class TestCoreFunctionality(unittest.TestCase):
             "model.layers.3.self_attn.indexer.k_cache",
         ]
         for layer_names in ([index_cache_names[0]], [index_cache_names[1]], index_cache_names):
-            with (
-                self.subTest(layer_names=layer_names),
-                patch.object(
-                    self.thread, "_iter_transfer_layers",
-                    Glm53H2HRecvingThread._iter_transfer_layers.__get__(self.thread),
-                ),
-            ):
-                self.thread.kv_group2layeridx = {
+            with self.subTest(layer_names=layer_names):
+                thread = self.thread
+                request_id_arg = ()
+                if len(layer_names) > 1:
+                    # Reuse the mocked V1 receiver state and exercise the actual
+                    # opt-in read planner without starting NPU executor threads.
+                    thread = Glm53H2HRecvingThread.__new__(Glm53H2HRecvingThread)
+                    thread.__dict__.update(self.thread.__dict__)
+                    thread.cache_importer = None
+                    request_id_arg = (self.test_req["remote_request_id"],)
+                thread.kv_group2layeridx = {
                     0: (
                         {
                             "kv_cache_spec_type": "AscendSFAIndexerCacheSpec",
@@ -1236,13 +1239,14 @@ class TestCoreFunctionality(unittest.TestCase):
                         [metadata_layer_idx] * len(layer_names),
                     )
                 }
-                self.thread._transfer_kv_cache_all_groups(self.test_req)
+                thread._transfer_kv_cache_all_groups(self.test_req)
 
                 self.engine.batch_transfer_sync_read.assert_called_once_with(
                     "localhost:7777",
                     [0x2000 + 2048],
                     [0x4000 + 3 * 2048],
                     [2 * 2048],
+                    *request_id_arg,
                 )
                 self.engine.batch_transfer_sync_read.reset_mock()
 

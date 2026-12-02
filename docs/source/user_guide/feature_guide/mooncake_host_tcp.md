@@ -49,3 +49,7 @@ The receive path handles fixed indexer tail pages, de-duplicates aliased transfe
 - The opt-in connector owns KV routing and the GLM layout policy. It delegates optional cache imports through a request-local callback.
 - The GLM model cache importer owns basis verification, span validation, and the CPU/NPU coordinate transform. It completes after the TCP copy and before marking the request ready.
 - The existing SFA attention backend builds the local SMLA operator plan.
+
+## V1 reuse
+
+V1 stays unchanged. The GLM entry follows the independent D2RH connector pattern and inherits the V1 scheduler, connector API, request lifecycle, peer metadata, acknowledgements and cache helpers. The GLM worker owns initialization and buffer registration because V1 directly binds its native backend. The GLM receiver owns the read planner and the cache import lifecycle.
