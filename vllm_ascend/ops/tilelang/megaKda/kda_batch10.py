@@ -158,7 +158,12 @@ def schedule_batch10(helpers, calls, layout):
     )
     middle = _replace_once(middle, "((__cbuf__ float*)buf_dyn_l1 + (((it + 1) & 1) * 32768))", "state_buf(r)")
     a = middle.index("        asc_sync_notify(PIPE_MTE1, PIPE_MTE2", a)
-    z = middle.index("      if (2 <= it)", a)
+    # Newer lowering drains the Cube result in the same iteration as the GEMM.
+    same_iteration = "for (int32_t it = 0; it < (B + 1); ++it)" in middle
+    if same_iteration:
+        z = middle.index("      if (1 <= it) {\n        asc_sync_wait(PIPE_M, PIPE_FIX,", a)
+    else:
+        z = middle.index("      if (2 <= it)", a)
     # The last state reader releases the low L1 slots for the first two Wo panels.
     middle = (
         middle[:a]
@@ -181,18 +186,27 @@ def schedule_batch10(helpers, calls, layout):
         "    asc_sync_wait(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(1));",
         "",
     )
-    qkv = _line(middle, "asc_copy_gm2ub_align", "(&(P[", "q_1")
-    wait = """          if(it_1==0 && q_1==0) {
+    if same_iteration:
+        # The scheduled Vector loop reads WF and WG in different iterations.
+        # Wait for all projection producers before entering that loop.
+        vector_wait = (
+            "asc_sync_intra_wait(PIPE_MTE2,10);\n"
+            "asc_sync_inter_arrive(PIPE_MTE2,15); asc_sync_inter_wait(PIPE_MTE2,15);\n"
+        )
+    else:
+        vector_wait = ""
+        qkv = _line(middle, "asc_copy_gm2ub_align", "(&(P[", "q_1")
+        wait = """          if(it_1==0 && q_1==0) {
             asc_sync_intra_wait(PIPE_MTE2,10);
             asc_sync_inter_arrive(PIPE_MTE2,15);
             asc_sync_inter_wait(PIPE_MTE2,15);
           }
 """
-    wg = _line(middle, "asc_copy_gm2ub_align", "(&(WG[")
-    wf = _line(middle, "asc_copy_gm2ub_align", "(&(WF[")
-    middle = _replace_once(middle, wg + "\n", "")
-    middle = _replace_once(middle, wf, wg + "\n" + wf)
-    middle = _replace_once(middle, qkv, wait + qkv)
+        wg = _line(middle, "asc_copy_gm2ub_align", "(&(WG[")
+        wf = _line(middle, "asc_copy_gm2ub_align", "(&(WF[")
+        middle = _replace_once(middle, wg + "\n", "")
+        middle = _replace_once(middle, wf, wg + "\n" + wf)
+        middle = _replace_once(middle, qkv, wait + qkv)
     weight = _line(output, "(&(W[")
     output = _replace_once(output, weight, "        if (kk>=5) " + weight.strip())
     gemm = _line(output, "ascend_gemm_l1<")
@@ -209,7 +223,8 @@ def schedule_batch10(helpers, calls, layout):
     fence = "asc_sync_pipe(PIPE_ALL);\n"
     cube = CUBE_START + mid_call + fence + calls["o"] + fence
     vector = (
-        mid_call
+        vector_wait
+        + mid_call
         + fence
         + "asc_sync_inter_arrive(PIPE_MTE3,13); asc_sync_inter_wait(PIPE_MTE3,13);\n"
         + ("asc_sync_intra_arrive(PIPE_MTE3,11);\n")

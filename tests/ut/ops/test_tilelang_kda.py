@@ -124,6 +124,76 @@ def test_single_request_gate_schedule(kda, tokens, separate_gates):
     assert ("piece_g(B);" in source) is separate_gates
 
 
+def test_batch10_same_iteration_cube_drain(kda):
+    # Retain the instruction boundaries the scheduler consumes from the Ascend lowering.
+    # The final Cube-to-Vector copy occurs at it == B. WF and WG have different read windows.
+    drain = """      if (1 <= it) {
+        asc_sync_wait(PIPE_M, PIPE_FIX, static_cast<event_t>(0));
+        asc_copy_l0c2ub(dst, cp);
+        asc_sync_intra_arrive(PIPE_FIX, 0);
+      }
+    }"""
+    gate_reads = """      if ((it_1 < (B + 16)) && (16 <= it_1)) {
+        asc_copy_gm2ub_align(dst_f, (&(WF[it_1 - 16])));
+      }
+      if ((it_1 < (B + 17)) && (17 <= it_1)) {
+        asc_copy_gm2ub_align(dst_g, (&(WG[it_1 - 17])));
+      }"""
+    entry = 'extern "C" __global__ void main_kernel(int32_t B, int32_t state_rows) {\n'
+    middle = (
+        entry
+        + """  if ASC_IS_AIC {
+    asc_sync_notify(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(0));
+    asc_disable_hf32();
+    for (int32_t it = 0; it < (B + 1); ++it) {
+      int32_t condval;
+      if (1 <= it) {
+        asc_sync_intra_wait(PIPE_MTE1, 17);
+        gemm(((__cbuf__ float*)buf_dyn_l1 + (((it + 1) & 1) * 32768)));
+        asc_sync_notify(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(((it + 1) & 1)));
+      }
+"""
+        + drain
+        + """
+    asc_sync_wait(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(0));
+    asc_sync_wait(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(1));
+  }
+  if ASC_IS_AIV {
+    for (int32_t it_1 = 0; it_1 < (B + 19); ++it_1) {
+"""
+        + gate_reads
+        + "\n    }\n  }\n}"
+    )
+    output = (
+        entry
+        + """  asc_copy_gm2l1_nd2nz(buf, (&(W[kk])));
+  ascend_gemm_l1<64, 256, 128>(acc, x, ((__cbuf__ bfloat16_t*)buf_dyn_l1 + (((kk + 1) & 1) * 32768)));
+  asc_copy_gm2l1_nd2nz(buf, (&(X[kk])));
+}"""
+    )
+    # compose() silently falls back when a lowering no longer matches.
+    phases = iter(
+        SimpleNamespace(kernel_source=source, device_mod=SimpleNamespace(functions={}))
+        for source in (entry + "}", entry + "}", middle, output)
+    )
+    package = ModuleType(kda.__package__)
+    package.__path__ = [str(Path(kda.__file__).parent)]
+    with (
+        patch.dict(sys.modules, {package.__name__: package}),
+        patch.object(kda, "program"),
+        patch.object(kda, "gate_projection_program"),
+        patch.object(kda, "simd_middle_program"),
+    ):
+        config = SimpleNamespace(batch=10, tokens=6, tile_rows=64, simd=True)
+        source, _, _ = kda.compose(config, (0, 0, 8192), lambda _: next(phases))
+
+    assert "limited_q<832>(Wi,X,P,B" in source
+    assert drain in source and gate_reads in source
+    vector = source.split("inline int fused_tilelang_body_v(", 1)[1]
+    assert vector.index("asc_sync_intra_wait(PIPE_MTE2,10)") < vector.index("asc_sync_inter_arrive(PIPE_MTE2,15)")
+    assert vector.index("asc_sync_inter_wait(PIPE_MTE2,15)") < vector.index("piece_mid(B, state_rows, Wo)")
+
+
 @pytest.mark.parametrize(("rows", "batch", "capacity"), [(0, 1, 16), (10, 0, 16), (11, 2, 16), (17, 1, 17), (6, 1, 5)])
 def test_invalid_window_rejected_before_compilation(kda, operator, rows, batch, capacity):
     operator.tokens_capacity = capacity
