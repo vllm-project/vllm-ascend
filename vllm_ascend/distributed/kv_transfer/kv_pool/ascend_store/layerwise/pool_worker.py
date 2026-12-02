@@ -740,9 +740,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 raise RuntimeError(f"Mooncake layerwise: no KV cache group for local layer {local_layer}")
             return [(group_id, layer_idx) for group_id, layer_idx in groups if group_id in self.cacheable_group_ids]
         # GVA groups use stage-local indices too; PP offsets apply to pool keys and remote addresses.
-        return self.physical_layer_to_group_layers.get(
-            local_layer, [] if getattr(self, "has_shared_kv", False) else [(0, local_layer)]
-        )
+        skip_unregistered = getattr(self, "use_kvpp", False) or getattr(self, "has_shared_kv", False)
+        return self.physical_layer_to_group_layers.get(local_layer, [] if skip_unregistered else [(0, local_layer)])
 
     def _masked_block_runs_cached(
         self,

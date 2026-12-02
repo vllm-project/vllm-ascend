@@ -50,12 +50,14 @@ It is recommended to download the model weight to the shared directory of multip
 
 Select an image based on your machine type and start the docker container on your node. Refer to [using docker](../../getting_started/installation.md#installation-prebuilt-image).
 
+> **Model weight path**: If you plan to use local weight later, mount the weight path into the container using the -v option.
+
 === "950PR&950DT Products"
 
     Start the docker image on each node.
 
     ```bash
-    export IMAGE=quay.io/ascend/vllm-ascend:qwen3.8-a5
+    export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a5
     export NAME=vllm-ascend
 
     docker run --rm \
@@ -78,7 +80,7 @@ Select an image based on your machine type and start the docker container on you
     Start the docker image on each node.
 
     ```bash
-    export IMAGE=quay.io/ascend/vllm-ascend:qwen3.8-a3
+    export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a3
     export NAME=vllm-ascend
 
     docker run --rm \
@@ -96,7 +98,7 @@ Select an image based on your machine type and start the docker container on you
     Start the docker image on each node.
 
     ```bash
-    export IMAGE=quay.io/ascend/vllm-ascend:qwen3.8-a2
+    export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a2
     export NAME=vllm-ascend
 
     docker run --rm \
@@ -114,7 +116,7 @@ Select an image based on your machine type and start the docker container on you
     Start the docker image on each node.
 
     ```bash
-    export IMAGE=quay.io/ascend/vllm-ascend:v0.23.0-310p
+    export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-310p
     export NAME=vllm-ascend
 
     docker run --rm \
@@ -167,7 +169,7 @@ Before starting the service:
 
     ```bash
     #!/bin/sh
-    # Load model from ModelScope to speed up download
+    # MODEL_PATH can be a ModelScope model id (e.g., Eco-Tech/Qwen3.8-27B-w8a8c8-mxfp8) or a local directory path
     export MODEL_PATH=Eco-Tech/Qwen3.8-27B-w8a8c8-mxfp8
     export VLLM_USE_MODELSCOPE=True
     export HCCL_BUFFSIZE=512
@@ -175,12 +177,7 @@ Before starting the service:
     sysctl -w vm.swappiness=0 || true
     sysctl -w kernel.numa_balancing=0 || true
     sysctl -w kernel.sched_migration_cost_ns=50000 || true  # no-op on EEVDF (Linux 6.6+), which removed this parameter
-    # Size of the shared buffer (in MB) used by HCCL for NPU-to-NPU collective communication
-    # To reduce memory fragmentation and avoid out of memory
-
-    # Model weight path; can be a ModelScope model id (e.g., Eco-Tech/Qwen3.8-27B-w8a8c8-mxfp8) or a local directory path
-    # Ensure the model path matches the directory recorded during download
-
+    
     vllm serve $MODEL_PATH \
         --host 0.0.0.0 \
         --port 8000 \
@@ -190,7 +187,7 @@ Before starting the service:
         --kv-cache-dtype mxfp8 \
         --served-model-name qwen3.8 \
         --max-num-seqs 32 \
-        --max-model-len 133120 \
+        --max-model-len 262144 \
         --max-num-batched-tokens 16384 \
         --trust-remote-code \
         --allowed-local-media-path / \
@@ -236,19 +233,14 @@ Before starting the service:
 
     ```bash
     #!/bin/sh
-    # Load model from ModelScope to speed up download
+    # MODEL_PATH can be a ModelScope model id (e.g., Eco-Tech/Qwen3.8-27B-w8a8) or a local directory path
+    export MODEL_PATH=Eco-Tech/Qwen3.8-27B-w8a8
     export VLLM_USE_MODELSCOPE=True
-    # Size of the shared buffer (in MB) used by HCCL for NPU-to-NPU collective communication
     export HCCL_BUFFSIZE=512
-    # To reduce memory fragmentation and avoid out of memory
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     sysctl -w vm.swappiness=0 || true
     sysctl -w kernel.numa_balancing=0 || true
     sysctl -w kernel.sched_migration_cost_ns=50000 || true  # no-op on EEVDF (Linux 6.6+), which removed this parameter
-
-    # Model weight path; can be a ModelScope model id (e.g., Eco-Tech/Qwen3.8-27B-w8a8) or a local directory path
-    # Ensure the model path matches the directory recorded during download
-    export MODEL_PATH=Eco-Tech/Qwen3.8-27B-w8a8
 
     vllm serve $MODEL_PATH \
         --host 0.0.0.0 \
@@ -258,7 +250,7 @@ Before starting the service:
         --quantization ascend \
         --served-model-name qwen3.8 \
         --max-num-seqs 32 \
-        --max-model-len 256000 \
+        --max-model-len 262144 \
         --max-num-batched-tokens 16384 \
         --trust-remote-code \
         --allowed-local-media-path / \
@@ -302,7 +294,7 @@ Before starting the service:
 
     ```bash
     #!/bin/sh
-    # Load model from ModelScope to speed up download
+    # MODEL_PATH can be a ModelScope model id (e.g., Eco-Tech/Qwen3.8-27B-w8a8) or a local directory path
     export MODEL_PATH=Eco-Tech/Qwen3.8-27B-w8a8
     export VLLM_USE_MODELSCOPE=True
     export HCCL_BUFFSIZE=512
@@ -310,11 +302,6 @@ Before starting the service:
     sysctl -w vm.swappiness=0 || true
     sysctl -w kernel.numa_balancing=0 || true
     sysctl -w kernel.sched_migration_cost_ns=50000 || true  # no-op on EEVDF (Linux 6.6+), which removed this parameter
-    # Size of the shared buffer (in MB) used by HCCL for NPU-to-NPU collective communication
-    # To reduce memory fragmentation and avoid out of memory
-
-    # Model weight path; can be a ModelScope model id (e.g., Eco-Tech/Qwen3.8-27B-w8a8) or a local directory path
-    # Ensure the model path matches the directory recorded during download
 
     vllm serve $MODEL_PATH \
         --host 0.0.0.0 \
@@ -324,7 +311,7 @@ Before starting the service:
         --quantization ascend \
         --served-model-name qwen3.8 \
         --max-num-seqs 32 \
-        --max-model-len 133120 \
+        --max-model-len 262144 \
         --max-num-batched-tokens 16384 \
         --trust-remote-code \
         --allowed-local-media-path / \
@@ -375,12 +362,9 @@ Before starting the service:
 
         ```bash
         #!/bin/sh
-        # Load model from ModelScope to speed up download
-        export VLLM_USE_MODELSCOPE=True
-
-        # Model weight path; can be a ModelScope model id (e.g., Eco-Tech/Qwen3.8-27B-w8a8) or a local directory path
-        # Ensure the model path matches the directory recorded during download
+        # MODEL_PATH can be a ModelScope model id (e.g., Eco-Tech/Qwen3.8-27B-w8a8) or a local directory path
         export MODEL_PATH=Eco-Tech/Qwen3.8-27B-w8a8-310p
+        export VLLM_USE_MODELSCOPE=True
 
         vllm serve $MODEL_PATH \
             --host 0.0.0.0 \
@@ -488,7 +472,7 @@ vllm serve "${MODEL_PATH}" \
     --data-parallel-size 1 \
     --tensor-parallel-size 2 \
     --served-model-name "qwen3.8" \
-    --max-model-len 133120 \
+    --max-model-len 262144 \
     --max-num-batched-tokens 66000 \
     --max-num-seqs 8 \
     --gpu-memory-utilization 0.85 \
@@ -557,7 +541,7 @@ vllm serve "${MODEL_PATH}" \
     --data-parallel-size 1 \
     --tensor-parallel-size 2 \
     --served-model-name "qwen3.8" \
-    --max-model-len 133120 \
+    --max-model-len 262144 \
     --max-num-batched-tokens 512 \
     --max-num-seqs 32 \
     --gpu-memory-utilization 0.90 \
@@ -666,7 +650,7 @@ vllm serve "${MODEL_PATH}" \
     --data-parallel-size 1 \
     --tensor-parallel-size 1 \
     --kv-cache-dtype mxfp8 \
-    --max-model-len 153600 \
+    --max-model-len 262144 \
     --max-num-batched-tokens 16384 \
     --max-num-seqs 32 \
     --gpu-memory-utilization 0.90 \
@@ -731,7 +715,7 @@ vllm serve "${MODEL_PATH}" \
     --data-parallel-size 1 \
     --tensor-parallel-size 1 \
     --kv-cache-dtype mxfp8 \
-    --max-model-len 153600 \
+    --max-model-len 262144 \
     --max-num-batched-tokens 16384 \
     --max-num-seqs 64 \
     --gpu-memory-utilization 0.90 \
