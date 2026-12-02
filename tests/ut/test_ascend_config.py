@@ -1706,6 +1706,31 @@ class TestSubconfigPydanticTypeValidation(TestBase):
 
 
 class TestUpstreamConfigCompatibility(TestBase):
+    def test_a5_megamoe_rejects_unquantized_target(self):
+        model_config = SimpleNamespace(
+            architectures=["Glm5NextForConditionalGeneration"],
+            hf_text_config=SimpleNamespace(hidden_size=4096, moe_intermediate_size=2048, num_experts_per_tok=8),
+            get_num_experts=lambda: 288,
+            quantization=None,
+        )
+        vc = SimpleNamespace(
+            model_config=model_config,
+            parallel_config=SimpleNamespace(world_size_across_dp=2, pipeline_parallel_size=1),
+        )
+        with patch(
+            "vllm_ascend.ascend_config.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType.A5),
+        ):
+            self.assertFalse(AscendConfig._is_megamoe_supported_by_config(vc))
+            model_config.quantization = "ascend"
+            self.assertTrue(AscendConfig._is_megamoe_supported_by_config(vc))
+            model_config.quantization = None
+        with patch(
+            "vllm_ascend.ascend_config.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType.A3),
+        ):
+            self.assertTrue(AscendConfig._is_megamoe_supported_by_config(vc))
+
     @patch(
         "vllm_ascend.ascend_config.get_current_hardware_profile",
         return_value=get_hardware_profile(AscendDeviceType.A5),
