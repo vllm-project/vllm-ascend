@@ -2287,6 +2287,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         # Gather before NoPE trims live rows so idle and active ranks send the same shape.
         project_gate = begin_gate(hidden_states) if begin_gate is not None else None
         if attn_metadata is None:
+            self.reserve_workspace()
             return self._forward_dummy(hidden_states, output, project_gate, o_capacity)
 
         if self.qk_rope_head_dim == 0:

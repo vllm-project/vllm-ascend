@@ -7,12 +7,14 @@ from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, Mock, patch
 
+import numpy as np
 import pytest
 import torch
 import vllm.distributed as vllm_distributed
-from vllm.config import AttentionConfig
+from vllm.config import AttentionConfig, ParallelConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs
+from vllm.v1.worker.workspace import WorkspaceManager
 
 import vllm_ascend.attention.sfa_v1 as sparse_mla
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
@@ -22,6 +24,7 @@ from vllm_ascend.attention.context_parallel.sfa_cp import (
     AscendSFADCPMetadata,
     AscendSFADCPMetadataBuilder,
     AscendSFAPCPDCPMetadataBuilder,
+    DCPContext,
 )
 from vllm_ascend.attention.sfa_v1 import (
     AscendSFABackend,
@@ -42,6 +45,7 @@ from vllm_ascend.weight_switch import (
     WeightSwitchMixin,
 )
 from vllm_ascend.weight_switch.o_proj import OProjectionMode, ParallelOProjection
+from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 
 
 @pytest.fixture(autouse=True)
@@ -104,7 +108,9 @@ def test_dcp_hooks_preserve_sharded_indexer_route(sharded_indexer, prefill, pcp)
     metadata.num_prefills = int(prefill)
     metadata.pcp_has_global_prefill = False
     metadata.dcp_context = SimpleNamespace(
-        gather_context=None, kv_gather_block_ids=torch.arange(2) if prefill and (pcp or not sharded_indexer) else None
+        kv_gather_batches=None,
+        gather_context=None,
+        kv_gather_block_ids=torch.arange(2) if prefill and (pcp or not sharded_indexer) else None,
     )
     impl._start_dcp_query_gather = Mock(return_value=object())
     impl._record_dcp_kv_gather_context = Mock()
@@ -685,46 +691,57 @@ def test_sfa_pcp_dcp_builder_allows_decode_graph_metadata_without_pcp_context() 
 
 
 @pytest.mark.parametrize("global_has_prefill", [False, True])
-def test_sfa_pcp_dcp_empty_local_prefill_uses_global_kv_view(global_has_prefill: bool) -> None:
+def test_sfa_pcp_dcp_history_gather_uses_global_kv_view(global_has_prefill: bool) -> None:
     builder = AscendSFAPCPDCPMetadataBuilder.__new__(AscendSFAPCPDCPMetadataBuilder)
     builder.device = torch.device("cpu")
+    builder.dcp_size = 2
+    builder.cp_kv_cache_interleave_size = builder.kernel_block_size = 128
     builder.vllm_config = SimpleNamespace(
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        parallel_config=ParallelConfig(
+            prefill_context_parallel_size=2, decode_context_parallel_size=2, cp_kv_cache_interleave_size=128
+        ),
+        cache_config=SimpleNamespace(block_size=128),
+        attention_config=AttentionConfig(sparse_mla_prefill_workspace_factor=2),
         model_config=SimpleNamespace(
+            max_model_len=256,
             hf_config=SimpleNamespace(model_type="deepseek_v32"),
             hf_text_config=SimpleNamespace(model_type="deepseek_v32", index_topk=2048),
         ),
     )
     builder.decode_threshold = 1
-    builder.use_dcp = False
-    builder.dcp_local_seq_lens_buf = torch.empty(1, dtype=torch.int32)
-    local_block_table = torch.tensor([[7]], dtype=torch.int32)
+    builder.use_dcp = True
+    builder.dcp_local_seq_lens_buf = torch.empty(2, dtype=torch.int32)
+    local_block_table = torch.tensor([[7], [9]], dtype=torch.int32)
     global_block_table = torch.tensor([[7], [9]], dtype=torch.int32)
     block_counts = torch.tensor([1, 1], dtype=torch.int32)
     compact_ids = torch.tensor([7, 9], dtype=torch.int32)
-    compact_table = torch.tensor([[0, 2]], dtype=torch.int32)
+    compact_table = torch.tensor([[0, 2], [1, 3]], dtype=torch.int32)
     builder._get_dcp_local_block_table = Mock(return_value=local_block_table)
     builder._build_block_table_replicated_view = Mock(return_value=local_block_table)
     builder._build_slot_mapping_replicated_view = Mock(return_value=torch.tensor([0, -1]))
     builder._build_compact_kv_gather_metadata = Mock(return_value=(compact_ids, compact_table))
     original_slots = torch.tensor([0, -1], dtype=torch.int32)
-    original_blocks = torch.tensor([[7]], dtype=torch.int32)
+    original_blocks = torch.tensor([[7], [9]], dtype=torch.int32)
     common = SimpleNamespace(
+        pcp_context=SimpleNamespace(
+            global_batch=SimpleNamespace(num_reqs=2, seq_lens_np=[10, 10]),
+            local_to_global_req_indices=[0, 1],
+        ),
         slot_mapping=original_slots,
         block_table_tensor=original_blocks,
-        num_reqs=1,
+        num_reqs=2,
         num_input_tokens=2,
-        seq_lens=torch.tensor([10], dtype=torch.int32),
-        dcp_local_seq_lens=torch.tensor([10], dtype=torch.int32),
+        seq_lens=torch.tensor([10, 10], dtype=torch.int32),
+        dcp_local_seq_lens=torch.tensor([10, 10], dtype=torch.int32),
     )
     metadata = AscendSFADCPMetadata.__new__(AscendSFADCPMetadata)
     metadata.uses_pcp_sharded_layout = True
-    metadata.seq_lens = torch.tensor([10], dtype=torch.int32)
+    metadata.seq_lens = torch.tensor([10, 10], dtype=torch.int32)
     metadata.pcp_has_global_prefill = global_has_prefill
 
     with patch(
         "vllm_ascend.attention.context_parallel.sfa_cp.split_decodes_and_prefills",
-        return_value=(1, 0, 1, 0),
+        return_value=(1, 1, 1, 1) if global_has_prefill else (2, 0, 2, 0),
     ):
         result = builder._build_with_metadata_view(
             common,
@@ -734,16 +751,16 @@ def test_sfa_pcp_dcp_empty_local_prefill_uses_global_kv_view(global_has_prefill:
         )
 
     assert result is metadata
-    assert metadata.num_prefills == 0
+    assert metadata.num_prefills == int(global_has_prefill)
     assert common.slot_mapping is original_slots
     assert common.block_table_tensor is original_blocks
     assert AscendSFADCPImpl._has_prefill(metadata) is global_has_prefill
     if global_has_prefill:
-        builder._build_compact_kv_gather_metadata.assert_called_once_with(
-            local_block_table,
-            global_dcp_block_table=global_block_table,
-            global_dcp_num_blocks=block_counts,
-        )
+        builder._build_compact_kv_gather_metadata.assert_called_once()
+        args, kwargs = builder._build_compact_kv_gather_metadata.call_args
+        assert args[0] is local_block_table
+        assert kwargs["global_dcp_block_table"] is global_block_table
+        torch.testing.assert_close(kwargs["global_dcp_num_blocks"], block_counts)
         assert metadata.dcp_context.kv_gather_block_ids is compact_ids
         assert metadata.dcp_context.kv_gather_block_table is compact_table
     else:
@@ -752,7 +769,7 @@ def test_sfa_pcp_dcp_empty_local_prefill_uses_global_kv_view(global_has_prefill:
         assert metadata.dcp_context.kv_gather_block_table is None
 
 
-def test_sfa_pcp_dcp_empty_local_prefill_joins_dcp_kv_gather() -> None:
+def test_sfa_pcp_dcp_history_prefetch_waits_at_attention() -> None:
     impl = AscendSFADCPImpl.__new__(AscendSFADCPImpl)
     impl._sharded_indexer = False
     impl._local_topk = False
@@ -763,24 +780,32 @@ def test_sfa_pcp_dcp_empty_local_prefill_joins_dcp_kv_gather() -> None:
     impl.enable_sparse_sfa_c8 = True
     impl.enable_sparse_sfa_turboquant = False
     handle = Mock()
-    impl._start_dcp_gather = Mock(return_value=SimpleNamespace(handle=handle))
+    impl.dcp_size = 2
+    impl._kv_gather_workspace = Mock(return_value=tuple(torch.empty(64, dtype=torch.uint8) for _ in range(3)))
     metadata = AscendSFADCPMetadata.__new__(AscendSFADCPMetadata)
     metadata.uses_pcp_sharded_layout = True
-    metadata.num_actual_tokens = 0
-    metadata.num_prefills = 0
+    metadata.num_actual_tokens = 2
+    metadata.num_prefills = 1
     metadata.pcp_has_global_prefill = True
     metadata.dcp_context = SimpleNamespace(
+        kv_gather_batches=None,
         kv_gather_block_ids=torch.tensor([0, 2]),
         kv_gather_block_table=torch.tensor([[0, 1]]),
         gather_context=None,
     )
     kv_cache = (torch.arange(12, dtype=torch.float32).view(3, 4),)
 
-    impl._record_dcp_kv_gather_context(kv_cache, metadata)
+    with patch(
+        "vllm_ascend.attention.context_parallel.sfa_cp.all_gather_async",
+        return_value=(torch.empty(4, 4), handle),
+    ) as gather:
+        impl._record_dcp_kv_gather_context(kv_cache, metadata)
 
-    gather_input = impl._start_dcp_gather.call_args.args[0]
+    gather_input = gather.call_args.args[0]
     torch.testing.assert_close(gather_input, kv_cache[0][[0, 2]])
-    assert impl._start_dcp_gather.call_args.kwargs == {"dim": 0, "split_sizes": (4,)}
+    assert gather.call_args.kwargs["output"].shape == (4, 4)
+    handle.wait.assert_not_called()
+    impl._finish_dcp_kv_gather(kv_cache, metadata)
     handle.wait.assert_called_once()
     assert metadata.dcp_context.gather_context is None
 
@@ -1087,6 +1112,7 @@ def test_sfa_pcp_dcp_builder_slots_match_kv_gather(rank, num_decode_tokens, num_
     metadata.slot_mapping = expanded_slots[:num_tokens]
     metadata.pcp_slot_mapping = expanded_slots.flip(0)
     metadata.dcp_context = SimpleNamespace(
+        kv_gather_batches=None,
         slot_mapping=expanded_slots,
         kv_gather_block_ids=torch.arange(2) if metadata.pcp_has_global_prefill else None,
         gather_context=None,
@@ -1157,6 +1183,7 @@ def test_native_pcp_dcp_packed_kv_preserves_gathered_payload_addresses(
     metadata.cos = metadata.sin = torch.empty(len(local), rope_dim) if rope_dim else None
     metadata.attn_state = AscendAttentionState.ChunkedPrefill
     metadata.dcp_context = SimpleNamespace(
+        kv_gather_batches=None,
         slot_mapping=expanded_slots,
         kv_gather_block_ids=torch.arange(2) if metadata.pcp_has_global_prefill else None,
         gather_context=None,
@@ -1609,6 +1636,7 @@ def _make_builder(rank: int = 0) -> AscendSFADCPMetadataBuilder:
     builder.cp_kv_cache_interleave_size = 4
     builder.blocks_per_phys_block = 1
     builder.replicated_view_block_size = 4
+    builder.kernel_block_size = 4
     builder.device = torch.device("cpu")
     builder.block_table_replicated_view_buf = torch.empty(
         (4, 8),
@@ -1617,6 +1645,255 @@ def _make_builder(rank: int = 0) -> AscendSFADCPMetadataBuilder:
     builder.arange_buffer = torch.arange(8, dtype=torch.int32)
     builder.slot_mapping_replicated_view_buf = torch.empty(32, dtype=torch.int32)
     return builder
+
+
+@pytest.mark.parametrize(
+    "pcp_size,tp_size,dcp_size,rank",
+    [
+        (*topology, rank)
+        for topology in [(1, 2, 2), (2, 1, 2), (2, 2, 4), (4, 1, 4), (4, 2, 8), (8, 1, 8)]
+        for rank in range(topology[0])
+    ],
+)
+@pytest.mark.parametrize("rope_dim", [0, 2])
+@pytest.mark.parametrize("physical_block_size,valid_pages", [(128, [4, 3, 4]), (256, [4, 4, 4])])
+def test_sfa_history_batches_keep_whole_requests_and_receiver_rows(
+    pcp_size, tp_size, dcp_size, rank, rope_dim, physical_block_size, valid_pages
+):
+    page = 128
+    parallel = ParallelConfig(
+        tensor_parallel_size=tp_size,
+        prefill_context_parallel_size=pcp_size,
+        decode_context_parallel_size=dcp_size,
+        cp_kv_cache_interleave_size=page,
+    )
+    assert not parallel.pcp_shard_decode_requests
+    builder = _make_builder()
+    builder.dcp_size = dcp_size
+    builder.kernel_block_size = builder.cp_kv_cache_interleave_size = page
+    builder.arange_buffer = torch.arange(4 * dcp_size, dtype=torch.int32)
+    logical_ranks = (
+        [p * tp_size + t for t in range(tp_size) for p in range(pcp_size)]
+        if dcp_size == tp_size * pcp_size
+        else [p * tp_size for p in range(pcp_size)]
+    )
+    builder.dcp_collective_rank_order = torch.tensor(
+        [sorted(logical_ranks).index(r) for r in logical_ranks], dtype=torch.int32
+    )
+    builder.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=4 * dcp_size * page, dtype=torch.float32),
+        attention_config=SimpleNamespace(sparse_mla_prefill_workspace_factor=2),
+        parallel_config=parallel,
+        cache_config=SimpleNamespace(block_size=physical_block_size),
+    )
+    global_table = torch.arange(1, 13, dtype=torch.int32).view(3, 4)
+    global_lengths = torch.tensor(
+        [4 * dcp_size * page, 2 * dcp_size * page + 1, 4 * dcp_size * page], dtype=torch.int32
+    )
+    pcp = None
+    if pcp_size == 1:
+        local_requests, query_lens = [0, 1, 2], [1, 1, 15]
+        lengths = global_lengths
+        num_prefills = 1
+        group_requests = [[0, 1], [2]]
+    else:
+        manager = AscendPCPManager.__new__(AscendPCPManager)
+        manager.pcp_world_size, manager.dcp_world_size = pcp_size, dcp_size
+        manager.shard_decode_requests = parallel.pcp_shard_decode_requests
+        manager.bind_config(SimpleNamespace(parallel_config=parallel))
+        scheduled = np.array([3 * pcp_size + 1, 1, 1])
+        phases = np.array([True, False, True])
+        global_starts = np.r_[0, scheduled.cumsum()]
+        segments = manager._get_rank_segments(rank, scheduled, phases, global_starts)
+        local_requests = [s.global_batch_req_idx for s in segments]
+        query_lens = [s.num_tokens for s in segments]
+        assert all(query_lens) and set(local_requests) == {0, 1, 2}
+        computed = global_lengths.numpy() - scheduled
+        lengths = torch.tensor(
+            [
+                computed[s.global_batch_req_idx] + s.global_batch_slice.stop - global_starts[s.global_batch_req_idx]
+                for s in segments
+            ],
+            dtype=torch.int32,
+        )
+        num_prefills = int(phases[local_requests].sum())
+        pcp = SimpleNamespace(
+            global_batch=SimpleNamespace(
+                num_reqs=3,
+                seq_lens_np=global_lengths.numpy(),
+                is_prefilling_np=phases,
+                prefill_runs_as_decode_np=None,
+            ),
+            local_to_global_req_indices=local_requests,
+        )
+        group_requests = [[1, 0], [2]]
+    starts = torch.tensor([0, *np.cumsum(query_lens)], dtype=torch.int32)
+    num_tokens = sum(query_lens)
+    token_requests = np.repeat(local_requests, query_lens).tolist()
+    table = global_table[local_requests]
+    metadata = AscendSFADCPMetadata(
+        num_tokens,
+        starts[:-1],
+        lengths,
+        lengths,
+        starts[1:],
+        table,
+        None,
+        None,
+        num_prefills=num_prefills,
+        block_size=page,
+        pcp_has_global_prefill=pcp is not None,
+        dcp_context=DCPContext(starts[:-1], table, lengths),
+    )
+    common = SimpleNamespace(query_start_loc_cpu=starts, pcp_context=pcp, num_reqs=len(local_requests))
+    batches = builder._build_kv_gather_batches(common, metadata, table, global_table, torch.tensor([4, 4, 4]))
+    assert len(batches) == 2
+    seen = []
+    for batch, requests in zip(batches, group_requests):
+        selected = list(range(num_tokens))[batch.tokens]
+        assert selected
+        assert [token_requests[row] for row in selected] == [req for req in token_requests if req in requests]
+        seen.extend(selected)
+        local_rows = [i for i, req in enumerate(local_requests) if req in requests]
+        assert batch.query_ends.tolist() == np.cumsum([query_lens[i] for i in local_rows]).tolist()
+        torch.testing.assert_close(batch.seq_lens, lengths[local_rows])
+        expected_pages = torch.cat([global_table[req, : valid_pages[req]] for req in requests])
+        torch.testing.assert_close(batch.block_ids, expected_pages.unique())
+    assert sorted(seen) == list(range(num_tokens))
+
+    impl = AscendSFADCPImpl.__new__(AscendSFADCPImpl)
+    impl.vllm_config = builder.vllm_config
+    impl.dcp_group = SimpleNamespace(world_size=dcp_size)
+    impl.dcp_size = dcp_size
+    impl.num_kv_heads = 1
+    impl.kv_lora_rank = 4
+    impl.qk_rope_head_dim = rope_dim
+    impl.kv_cache_dtype = "auto"
+    impl.enable_sparse_sfa_c8 = impl.enable_sparse_sfa_turboquant = False
+    impl._kv_gather_capacity = 8 * page
+    metadata.dcp_context.kv_gather_batches = batches
+    generator = torch.Generator().manual_seed(28)
+    caches = torch.randn(dcp_size, 13, page, 1, 4 + rope_dim, generator=generator)
+    cache = tuple(t.contiguous() for t in caches[rank].split((4, rope_dim), -1))
+    q = torch.randn(num_tokens + 1, 1, 4, generator=generator)
+    qr = torch.randn(num_tokens + 1, 1, rope_dim, generator=generator) if rope_dim else None
+    positions = torch.cat([torch.arange(end - count, end) for end, count in zip(lengths, query_lens)])
+    topk = torch.zeros(num_tokens + 1, 4, dtype=torch.int64)
+    topk[:num_tokens] = torch.stack((torch.zeros_like(positions), positions // 3, positions * 2 // 3, positions), -1)
+    manager = WorkspaceManager(torch.device("cpu"))
+    calls = []
+    handles = []
+
+    def gather(value, group, output):
+        if handles:
+            handles[-1].wait.assert_called_once()
+        ids = batches[len(calls) % len(batches)].block_ids
+        torch.testing.assert_close(value, caches[rank, ids])
+        assert value.shape[0] * page <= impl._kv_gather_capacity
+        senders = builder.dcp_collective_rank_order.argsort().tolist()
+        output.copy_(torch.cat([caches[sender, ids] for sender in senders]))
+        calls.append(output.data_ptr())
+        handles.append(Mock())
+        return output, handles[-1]
+
+    def attention(owner, query, query_rope, kv, indices, md, query_lengths, key_lengths, **kwargs):
+        repeats = torch.diff(query_lengths, prepend=query_lengths.new_zeros(1))
+        table = kwargs["block_table"].repeat_interleave(repeats, dim=0)
+        pages = table.gather(1, indices // page)
+        keys = kv[0][pages, indices % page, 0]
+        logits = (query * keys).sum(-1)
+        if rope_dim:
+            rope = kv[1][pages, indices % page, 0]
+            logits += (query_rope * rope).sum(-1)
+        return (logits.softmax(-1)[..., None] * keys).sum(1, keepdim=True)
+
+    with (
+        patch("vllm_ascend.attention.context_parallel.sfa_cp.current_workspace_manager", return_value=manager),
+        patch("vllm_ascend.attention.context_parallel.sfa_cp.all_gather_async", side_effect=gather),
+        patch(
+            "vllm_ascend.attention.context_parallel.sfa_cp.DeviceOperator.execute_sparse_flash_attention_process",
+            side_effect=attention,
+        ),
+    ):
+        impl._kv_gather_workspace()
+        manager.get_simultaneous((tuple(q.shape), q.dtype))
+        manager.lock()
+        for prefetch in (True, False):
+            if prefetch:
+                impl._on_kv_cache_written(cache, metadata)
+            actual = impl._execute_sparse_flash_attention_process(q, qr, cache, topk, metadata, starts[1:], lengths)
+            expected = []
+            for row, req in enumerate(token_requests):
+                selected = topk[row]
+                owners = selected // page % dcp_size
+                local_positions = selected // (page * dcp_size) * page + selected % page
+                values = caches[owners, global_table[req, local_positions // page], local_positions % page, 0]
+                logits = (q[row] * values[:, :4]).sum(-1)
+                if rope_dim:
+                    logits += (qr[row] * values[:, 4:]).sum(-1)
+                expected.append((logits.softmax(0)[:, None] * values[:, :4]).sum(0))
+            torch.testing.assert_close(actual[:num_tokens, 0], torch.stack(expected))
+            assert actual[num_tokens:].count_nonzero() == 0
+        handles[-1].wait.assert_called_once()
+        assert len(calls) == 4
+        assert len(set(calls)) == 1
+        assert metadata.dcp_context.gather_context is None
+
+
+@pytest.mark.parametrize("async_lengths", [False, True])
+def test_sfa_single_history_batch_excludes_stale_pages(async_lengths):
+    builder = _make_builder()
+    builder.dcp_collective_rank_order = torch.arange(2, dtype=torch.int32)
+    builder.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=16),
+        cache_config=SimpleNamespace(block_size=4),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=2, cp_kv_cache_interleave_size=4),
+        attention_config=SimpleNamespace(sparse_mla_prefill_workspace_factor=2),
+    )
+    lengths = torch.tensor([3, 1], dtype=torch.int32)
+    table = torch.tensor([[2, 99], [7, 98]], dtype=torch.int32)
+    starts = torch.tensor([0, 2, 3], dtype=torch.int32)
+    metadata = AscendSFADCPMetadata(
+        3,
+        starts[:-1],
+        lengths,
+        None if async_lengths else lengths,
+        starts[1:],
+        table,
+        None,
+        None,
+        dcp_context=DCPContext(starts[:-1], table, lengths),
+    )
+    common = SimpleNamespace(pcp_context=None, num_reqs=2, seq_lens_cpu_upper_bound=lengths)
+    assert builder._build_kv_gather_batches(common, metadata, table) is None
+    assert metadata.dcp_context.kv_gather_block_ids.tolist() == [2, 7]
+
+
+@pytest.mark.parametrize("pcp,sharded", [(False, False), (True, True), (False, True)])
+def test_sfa_history_workspace_is_profiled_and_reused_after_max_length_fit(pcp, sharded):
+    impl = AscendSFADCPImpl.__new__(AscendSFADCPImpl)
+    impl.pcp_enabled, impl._sharded_indexer = pcp, sharded
+    impl.dcp_size = 2
+    impl._kv_gather_capacity = 16
+    impl.local_num_heads = impl.num_kv_heads = 1
+    impl.kv_lora_rank, impl.qk_rope_head_dim = 4, 2
+    impl.kv_cache_dtype = "auto"
+    impl.enable_sparse_sfa_c8 = impl.enable_sparse_sfa_turboquant = False
+    impl.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=16, dtype=torch.float32),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
+    )
+    impl._parallel_o_proj = impl.o_proj = None
+    hidden, output = torch.empty(8, 4), torch.ones(8, 4)
+    manager = WorkspaceManager(torch.device("cpu"))
+    with patch("vllm_ascend.attention.context_parallel.sfa_cp.current_workspace_manager", return_value=manager):
+        if pcp or not sharded:
+            impl.forward("sfa", hidden, (), None, output)
+        manager.lock()
+        impl.vllm_config.model_config.max_model_len = 8
+        # A missing reservation or a changed persistent key fails after lock.
+        impl.forward("sfa", hidden, (), None, output)
+        assert torch.count_nonzero(output) == 0
 
 
 def test_sfa_dcp_local_sequence_lengths_follow_interleave_layout() -> None:
@@ -1655,8 +1932,11 @@ def test_sfa_dcp_split_uses_builder_config_without_current_context(is_consumer, 
     builder.decode_threshold = 3
     builder.vllm_config = SimpleNamespace(
         kv_transfer_config=SimpleNamespace(is_kv_consumer=is_consumer, is_kv_producer=is_producer),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=2),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=2, cp_kv_cache_interleave_size=4),
+        cache_config=SimpleNamespace(block_size=4),
+        attention_config=AttentionConfig(sparse_mla_prefill_workspace_factor=2),
         model_config=SimpleNamespace(
+            max_model_len=32,
             hf_config=SimpleNamespace(model_type="deepseek_v32"),
             hf_text_config=SimpleNamespace(model_type="deepseek_v32", index_topk=2048),
         ),
@@ -1666,6 +1946,8 @@ def test_sfa_dcp_split_uses_builder_config_without_current_context(is_consumer, 
     blocks = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32)
     common = SimpleNamespace(
         max_query_len=max(query_lens),
+        pcp_context=None,
+        seq_lens_cpu=torch.tensor([10, 20], dtype=torch.int32),
         num_reqs=2,
         num_actual_tokens=sum(query_lens),
         num_input_tokens=sum(query_lens),
@@ -1678,6 +1960,7 @@ def test_sfa_dcp_split_uses_builder_config_without_current_context(is_consumer, 
     )
     metadata = AscendSFADCPMetadata.__new__(AscendSFADCPMetadata)
     metadata.uses_pcp_sharded_layout = True
+    metadata.seq_lens_cpu = common.seq_lens_cpu
     with (
         patch("vllm.config.get_current_vllm_config_or_none", return_value=None),
         patch(
@@ -1713,10 +1996,14 @@ def test_sfa_dcp_prefill_passes_contiguous_gathered_cache() -> None:
     impl.enable_sparse_sfa_turboquant = False
     impl.dcp_group = Mock()
     packed = torch.randn(2, 128, 1, 576)
+    impl._kv_gather_workspace = Mock(return_value=(None, None, torch.empty(packed.numel() * 4, dtype=torch.uint8)))
     gathered = packed.split((512, 64), dim=-1)
     assert all(not tensor.is_contiguous() for tensor in gathered)
     context = SimpleNamespace(
-        gather_context=object(), kv_gather_block_table=object(), kv_gather_block_ids=torch.arange(2)
+        kv_gather_batches=None,
+        gather_context=object(),
+        kv_gather_block_table=object(),
+        kv_gather_block_ids=torch.arange(2),
     )
     metadata = SimpleNamespace(dcp_context=context)
     output = object()
@@ -2248,11 +2535,13 @@ def _make_initialized_sfa_impl(pcp_size, dcp_size, physical_pcp_size=None):
         ),
         model_config=SimpleNamespace(
             dtype=torch.float32,
+            max_model_len=128,
             hf_config=SimpleNamespace(model_type="deepseek_v32", index_topk=4),
             hf_text_config=SimpleNamespace(index_topk=4),
         ),
         kv_transfer_config=None,
-        cache_config=SimpleNamespace(cache_dtype="auto"),
+        cache_config=SimpleNamespace(cache_dtype="auto", block_size=128),
+        attention_config=AttentionConfig(sparse_mla_prefill_workspace_factor=2),
         num_speculative_tokens=0,
         scheduler_config=SimpleNamespace(max_num_seqs=4),
         compilation_config=SimpleNamespace(
@@ -2437,6 +2726,7 @@ def test_sfa_forward_orders_cache_writes_and_collectives(
     pcp = SimpleNamespace(world_size=2 if pcp_enabled else 1, unique_name="pcp")
     tp = SimpleNamespace(world_size=2 if pcp_enabled else 1, unique_name="tp")
     impl.dcp_group, impl.dcp_size, impl.dcp_rank = dcp, dcp.world_size, 0
+    impl._kv_gather_workspace = Mock(return_value=tuple(torch.empty(4096, dtype=torch.uint8) for _ in range(3)))
     events = []
     if pcp_enabled:
         impl._parallel_o_proj = MagicMock()
@@ -2460,6 +2750,7 @@ def test_sfa_forward_orders_cache_writes_and_collectives(
         seq_lens=lengths,
         attn_state=AscendAttentionState.ChunkedPrefill,
         dcp_context=SimpleNamespace(
+            kv_gather_batches=None,
             slot_mapping=slots,
             block_table=torch.tensor([[0, 1]]),
             seq_lens=lengths,
@@ -2499,9 +2790,13 @@ def test_sfa_forward_orders_cache_writes_and_collectives(
     impl._v_up_proj = lambda value: value.flatten(1)
     impl.o_proj = lambda value: (value,)
 
-    def gather(value, group):
+    def gather(value, group, output=None):
         events.append("kv_gather" if value.ndim == 4 else "query_gather")
-        return torch.cat([value] * group.world_size), SimpleNamespace(wait=lambda: events.append("wait"))
+        gathered = torch.cat([value] * group.world_size)
+        if output is not None:
+            output.copy_(gathered)
+            gathered = output
+        return gathered, SimpleNamespace(wait=lambda: events.append("wait"))
 
     def attention(owner, query, *args, **kwargs):
         events.append("attention")

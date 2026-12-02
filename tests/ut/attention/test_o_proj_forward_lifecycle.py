@@ -304,7 +304,11 @@ def test_sfa_dcp_state_and_postload_cooperate_with_projection(pcp_enabled, switc
     impl = AscendSFADCPImpl.__new__(AscendSFADCPImpl)
     impl.vllm_config = SimpleNamespace(
         parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=1, decode_context_parallel_size=2),
-        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(index_topk=4), dtype=torch.float32),
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(index_topk=4), dtype=torch.float32, max_model_len=128
+        ),
+        cache_config=SimpleNamespace(block_size=128),
+        attention_config=SimpleNamespace(sparse_mla_prefill_workspace_factor=2),
         compilation_config=SimpleNamespace(static_forward_context={"layer": owner}),
     )
     impl.layer_name = "layer"

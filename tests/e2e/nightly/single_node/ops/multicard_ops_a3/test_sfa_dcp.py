@@ -4,23 +4,39 @@
 import gc
 import math
 import os
+from types import SimpleNamespace
+from unittest.mock import patch
 
+import numpy as np
 import pytest
 import torch
 import torch.distributed as dist
 
 pytest.importorskip("torch_npu")
 
+from vllm.config import ParallelConfig  # noqa: E402
 from vllm.distributed.parallel_state import (  # noqa: E402
     destroy_distributed_environment,
     init_distributed_environment,
     init_model_parallel_group,
 )
+from vllm.v1.worker.workspace import WorkspaceManager  # noqa: E402
+
+from vllm_ascend.attention.context_parallel.sfa_cp import (  # noqa: E402
+    AscendSFADCPImpl,
+    AscendSFADCPMetadata,
+    AscendSFADCPMetadataBuilder,
+    DCPContext,
+    get_sfa_dcp_kv_gather_capacity,
+)
+from vllm_ascend.device.device_op import DeviceOperator  # noqa: E402
 
 # Importing the module registers torch.ops.vllm.dcp_a2a_fused.
 from vllm_ascend.ops.triton.dcp import dcp_a2a  # noqa: E402,F401
 from vllm_ascend.ops.triton.dcp.sfa_dcp_exchange import can_exchange, exchange  # noqa: E402
 from vllm_ascend.ops.triton.query_gather_prep import prep_query_head_major  # noqa: E402
+from vllm_ascend.utils import enable_custom_op  # noqa: E402
+from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager  # noqa: E402
 
 RANKS = int(os.environ.get("WORLD_SIZE", "1"))
 pytestmark = pytest.mark.skipif(RANKS not in (2, 4, 8), reason="requires isolated DCP2/4/8")
@@ -53,6 +69,133 @@ def context():
     gc.collect()
     group.destroy()
     destroy_distributed_environment()
+
+
+@pytest.mark.parametrize("latent,rope,kv_heads", [(512, 64, 1), (256, 0, 2)])
+@torch.inference_mode()
+def test_whole_request_history_batches_match_full_attention(context, latent, rope, kv_heads):
+    rank, group, _ = context
+    enable_custom_op()
+    page = 128
+    length = page * 2 * RANKS
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=length, dtype=torch.bfloat16),
+        cache_config=SimpleNamespace(block_size=page),
+        parallel_config=ParallelConfig(
+            prefill_context_parallel_size=RANKS, decode_context_parallel_size=RANKS, cp_kv_cache_interleave_size=page
+        ),
+        attention_config=SimpleNamespace(sparse_mla_prefill_workspace_factor=2),
+    )
+    builder = AscendSFADCPMetadataBuilder.__new__(AscendSFADCPMetadataBuilder)
+    builder.vllm_config, builder.device, builder.dcp_size = config, torch.device("npu"), RANKS
+    builder.kernel_block_size = builder.cp_kv_cache_interleave_size = page
+    builder.arange_buffer = torch.arange(2 * RANKS, dtype=torch.int32, device="npu")
+    builder.dcp_collective_rank_order = torch.arange(RANKS, dtype=torch.int32, device="npu")
+    # A 2P-token prefill has two one-token rows per rank; short prefills
+    # and decode queries are replicated when DCP shards their KV history.
+    pcp = AscendPCPManager.__new__(AscendPCPManager)
+    pcp.pcp_world_size, pcp.dcp_world_size = RANKS, RANKS
+    pcp.shard_decode_requests = config.parallel_config.pcp_shard_decode_requests
+    pcp.bind_config(config)
+    assert not pcp.shard_decode_requests
+    scheduled = np.array([2 * RANKS if rope else 1, 1, 1])
+    phases = np.array([True, False, False])
+    segments = pcp._get_rank_segments(rank, scheduled, phases, np.r_[0, scheduled.cumsum()])
+    requests = [segment.global_batch_req_idx for segment in segments]
+    query_lens = [segment.num_tokens for segment in segments]
+    assert all(query_lens) and set(requests) == {0, 1, 2}
+    table = torch.arange(1, 7, dtype=torch.int32, device="npu").view(3, 2)
+    local_table = table[requests]
+    starts = torch.tensor([0, *np.cumsum(query_lens)], dtype=torch.int32)
+    global_starts = np.r_[0, scheduled.cumsum()]
+    lengths = torch.tensor(
+        [
+            length
+            - scheduled[s.global_batch_req_idx]
+            + s.global_batch_slice.stop
+            - global_starts[s.global_batch_req_idx]
+            for s in segments
+        ],
+        dtype=torch.int32,
+    )
+    num_tokens = sum(query_lens)
+    metadata = AscendSFADCPMetadata(
+        num_tokens,
+        starts[:-1].npu(),
+        lengths.npu(),
+        lengths,
+        starts[1:].npu(),
+        local_table,
+        None,
+        None,
+        num_prefills=int(phases[requests].sum()),
+        block_size=page,
+        pcp_has_global_prefill=True,
+        dcp_context=DCPContext(starts[:-1].npu(), local_table, lengths.npu()),
+    )
+    common = SimpleNamespace(
+        query_start_loc_cpu=starts,
+        pcp_context=SimpleNamespace(
+            global_batch=SimpleNamespace(
+                num_reqs=3, seq_lens_np=[length] * 3, is_prefilling_np=phases, prefill_runs_as_decode_np=None
+            ),
+            local_to_global_req_indices=requests,
+        ),
+    )
+    counts = torch.full((3,), 2, dtype=torch.int32, device="npu")
+    metadata.dcp_context.kv_gather_batches = builder._build_kv_gather_batches(
+        common, metadata, local_table, table, counts
+    )
+    assert len(metadata.dcp_context.kv_gather_batches) == 2
+    impl = AscendSFADCPImpl.__new__(AscendSFADCPImpl)
+    impl.vllm_config, impl.dcp_group, impl.dcp_size = config, group, RANKS
+    impl.pcp_enabled = True
+    impl.num_kv_heads, impl.kv_lora_rank, impl.qk_rope_head_dim = kv_heads, latent, rope
+    impl.kv_cache_dtype = "auto"
+    impl.scale = (latent + rope) ** -0.5
+    impl.enable_sparse_sfa_c8 = impl.enable_sparse_sfa_turboquant = False
+    impl._kv_gather_capacity = get_sfa_dcp_kv_gather_capacity(config)
+    manager = WorkspaceManager(torch.device("npu"))
+    generator = torch.Generator().manual_seed(270)
+    # Every process derives the same reference cache, with distinct sender data.
+    all_kv = torch.randn(RANKS, 7, page, kv_heads, latent + rope, generator=generator).bfloat16().npu()
+    kv = tuple(t.contiguous() for t in all_kv[rank].split((latent, rope), -1))
+    full_kv = tuple(t.contiguous() for t in all_kv[:, 1:].flatten(0, 1).split((latent, rope), -1))
+    q = torch.randn(num_tokens, 8, latent, generator=generator).bfloat16().npu()
+    qr = torch.randn(num_tokens, 8, rope, generator=generator).bfloat16().npu() if rope else None
+    positions = torch.cat([torch.arange(end - count, end) for end, count in zip(lengths, query_lens)]).npu()
+    indices = torch.arange(128, device="npu")[None, :] * (positions[:, None] + 1) // 128
+    indices[:, -1] = positions
+    indices = indices[:, None, :].expand(-1, kv_heads, -1).to(torch.int32).contiguous()
+    _, full_table = builder._build_compact_kv_gather_metadata(
+        local_table,
+        global_dcp_block_table=table,
+        global_dcp_num_blocks=counts,
+    )
+    with patch("vllm_ascend.attention.context_parallel.sfa_cp.current_workspace_manager", return_value=manager):
+        impl._kv_gather_workspace()
+        manager.get_simultaneous((tuple(q.shape), q.dtype))
+        manager.lock()
+        for _ in range(2):
+            impl._on_kv_cache_written(kv, metadata)
+            impl._before_indexer(metadata)
+            actual = impl._execute_sparse_flash_attention_process(
+                q, qr, kv, indices, metadata, starts[1:].npu(), lengths.npu()
+            )
+            expected = DeviceOperator.execute_sparse_flash_attention_process(
+                impl,
+                q,
+                qr,
+                full_kv,
+                indices,
+                metadata,
+                starts[1:].npu(),
+                lengths.npu(),
+                block_table=full_table,
+            )
+            torch.testing.assert_close(actual, expected, atol=0.01, rtol=0.01)
+        assert metadata.dcp_context.gather_context is None
+    torch.npu.synchronize()
 
 
 @pytest.mark.parametrize("local_heads", [3, 8, 32])
