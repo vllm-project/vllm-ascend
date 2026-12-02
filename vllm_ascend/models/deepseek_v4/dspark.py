@@ -39,7 +39,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.interfaces import SupportsEagle3
 from vllm.model_executor.models.qwen3_dspark import DSparkConfidenceHead, DSparkMarkovHead
-from vllm.model_executor.models.utils import PPMissingLayer, maybe_prefix, process_eagle_weight
+from vllm.model_executor.models.utils import PPMissingLayer, WeightsMapper, maybe_prefix, process_eagle_weight
 from vllm.platforms import current_platform
 
 from vllm_ascend.attention.dsa_v1 import AscendDSAImpl, OProjBufferPool
@@ -403,9 +403,11 @@ class DeepseekV4DSparkModel(nn.Module):
 @support_torch_compile
 class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV2MixtureOfExperts, SupportsEagle3):
     draft_id_to_target_id = None
-    # Quantization lookup and FT reload use the same checkpoint-name mapping,
+    # Extend the target's checkpoint mapping with the DSpark-specific rename,
     # e.g. mtp.0.ffn.experts.7.w1.weight -> model.mtp.0.mlp.experts.7.gate_proj.weight.
-    hf_to_vllm_mapper = AscendDeepseekV4ForCausalLM.hf_to_vllm_mapper
+    hf_to_vllm_mapper = AscendDeepseekV4ForCausalLM.hf_to_vllm_mapper | WeightsMapper(
+        orig_to_new_substr={".gate.bias": ".gate.e_score_correction_bias"}
+    )
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
@@ -684,9 +686,6 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV2MixtureOfExperts, Support
             layer_idx = first_layer_idx + stage
         name = f"model.layers.{layer_idx}.{rest}"
 
-        if ".gate.bias" in name:
-            name = name.replace(".gate.bias", ".gate.e_score_correction_bias")
-
-        # The remaining checkpoint renames (w1/w3/w2, attn/ffn/norm) are
-        # shared with the main model.
+        # The remaining checkpoint renames (w1/w3/w2, attn/ffn, norm, .scale,
+        # .gate.bias) live in this drafter's mapper.
         return self.hf_to_vllm_mapper._map_name(name)

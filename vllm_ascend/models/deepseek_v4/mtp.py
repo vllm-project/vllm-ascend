@@ -24,7 +24,7 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader, maybe_remap_kv_scale_name
 from vllm.model_executor.models.interfaces import SupportsPP
-from vllm.model_executor.models.utils import PPMissingLayer, maybe_prefix
+from vllm.model_executor.models.utils import PPMissingLayer, WeightsMapper, maybe_prefix
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
@@ -236,8 +236,15 @@ class DeepSeekMultiTokenPredictor(nn.Module):
 
 @support_torch_compile
 class DeepSeekV4MTP(nn.Module, SupportsPP, DeepseekV2MixtureOfExperts):
-    # Quantization lookup and FT reload use the target's checkpoint-name mapping.
-    hf_to_vllm_mapper = AscendDeepseekV4ForCausalLM.hf_to_vllm_mapper
+    # Extend the target's checkpoint mapping with the MTP-specific renames.
+    hf_to_vllm_mapper = AscendDeepseekV4ForCausalLM.hf_to_vllm_mapper | WeightsMapper(
+        orig_to_new_substr={
+            ".head.": ".shared_head.head.",
+            ".norm.": ".shared_head.norm.",
+            ".emb.tok_emb.": ".embed_tokens.",
+            ".gate.bias": ".gate.e_score_correction_bias",
+        }
+    )
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
@@ -341,20 +348,8 @@ class DeepSeekV4MTP(nn.Module, SupportsPP, DeepseekV2MixtureOfExperts):
             else:
                 name = name.replace("mtp.0.", "model.layers.0.mtp_block.")
 
-            if ".head." in name:
-                name = name.replace(".head.", ".shared_head.head.")
-
-            if ".norm." in name:
-                name = name.replace(".norm.", ".shared_head.norm.")
-
-            if ".emb.tok_emb." in name:
-                name = name.replace(".emb.tok_emb.", ".embed_tokens.")
-
-            if ".gate.bias" in name:
-                name = name.replace(".gate.bias", ".gate.e_score_correction_bias")
-
-            # The remaining checkpoint renames (w1/w3/w2, attn/ffn/norm, .scale)
-            # are shared with the main model.
+            # The remaining checkpoint renames (w1/w3/w2, attn/ffn, norm,
+            # .scale, head/norm/emb/gate.bias) live in this drafter's mapper.
             mapped_name = self.hf_to_vllm_mapper._map_name(name)
             if mapped_name is None:
                 continue
