@@ -59,10 +59,14 @@ def operator(kda):
         (10, 6, False, 64, False, True, False),
         (11, 6, True, 80, False, True, False),
         (50, 6, True, 304, False, True, False),
-        (51, 6, True, 64, False, True, False),
+        (51, 6, True, 320, False, True, False),
+        (31, 10, False, 320, False, True, False),
+        (32, 16, False, 512, False, True, False),
+        (57, 9, False, 288, False, True, False),
+        (60, 10, False, 320, False, True, False),
         (1, 16, True, 16, True, False, False),
         (2, 9, False, 32, False, False, False),
-        (50, 16, True, 64, False, True, False),
+        (50, 16, True, 416, False, True, False),
     ],
 )
 @pytest.mark.parametrize("workspace_size", [None, 3, 5])
@@ -84,6 +88,7 @@ def test_whole_kda_dispatch(kda, operator, batch, tokens, atlas_850e, tile_rows,
     padded = (rows + 63) // 64 * 64
     gates = ((rows + 31) // 32 * 32, 64, 128)
     assert [tuple(buf.shape) for buf in buffers] == [(padded, 24896), (rows, 8192), (padded, 4096), gates, gates]
+    assert (rows + tile_rows - 1) // tile_rows * tile_rows <= padded
     if workspace is not None:
         assert all(actual is expected for actual, expected in zip(buffers, workspace))
     assert result.shape == (rows, 4096)

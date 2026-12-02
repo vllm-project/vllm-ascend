@@ -90,6 +90,10 @@ def compose(c, layout, lower):
     m = c.tile_rows
     # Each phase reuses the physical L1, UB and L0 buffers.
     n = 784 if m <= 80 else 400 if m <= 160 else 272 if m <= 240 else 208
+    if m > 304:
+        # Fit the FP32 M x N accumulator in 256 KiB of L0C.
+        n = (65536 // m) // 16 * 16
+    out_k = 256 if m <= 304 else 128
     mid_program = simd_middle_program if c.simd else small_batch_program
     # Long windows need a 32-row Q/K operand. Stage their gates separately
     # so the two gate accumulators do not share the recurrent Vector buffer.
@@ -98,7 +102,7 @@ def compose(c, layout, lower):
         lambda c, layout: program(4096, 24896, m, n, 256 if m in (96, 112) else 128, tokens=c.tokens, cache_hint=4),
         lambda c, layout: gate_projection_program(c),
         lambda c, layout: mid_program(c, page_layout=layout, batch_gates=not inline_gates, fast_math=True),
-        lambda c, layout: program(8192, 4096, m, 128, 256, tokens=c.tokens),
+        lambda c, layout: program(8192, 4096, m, 128, out_k, tokens=c.tokens),
     )
     helpers = []
     calls = {}
@@ -319,9 +323,12 @@ class WholeKDA:
             gate_shape = ((rows + 31) // 32 * 32, 64, 128)
             buffers = (*buffers, x.new_empty(gate_shape), x.new_empty(gate_shape))
         p, y, out, gf, gg = buffers
-        # The largest single M tile in the tuned six-token sweep is 304 rows.
-        # Larger windows use multiple 64-row tiles within the same launch.
-        m = (rows + 15) // 16 * 16 if batch <= 50 and rows <= 304 else 64
+        m = (rows + 15) // 16 * 16
+        if m > 512:
+            # Both projections store complete M tiles. Choose the widest tile
+            # whose final store fits the caller's 64-row-padded workspace.
+            padded_rows = (rows + 63) // 64 * 64
+            m = next(tile for tile in range(512, 63, -16) if (rows + tile - 1) // tile * tile <= padded_rows)
         paired = self.paired_batch10 and batch == 10 and tokens == 6
         kernel = compile_hybrid(*self.config, m, batch == 1, batch >= 10, paired, tokens)
         kernel(

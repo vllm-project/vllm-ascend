@@ -87,8 +87,9 @@ def program(input_size, output_size, m, n, k, layout="global", cores=32, cache_h
             b = T.alloc_l1((n, k), "bfloat16")
             acc = T.alloc_l0c((m, n), "float32")
             for it in T.Serial(T.ceildiv(T.ceildiv(B * tokens, m) * tiles - bx, cores)):
-                j = (it * cores + bx) % tiles
-                r = (it * cores + bx) // tiles * m
+                # Neighboring cores share a weight panel across row tiles.
+                j = (it * cores + bx) // T.ceildiv(B * tokens, m)
+                r = (it * cores + bx) % T.ceildiv(B * tokens, m) * m
                 rows = T.min(m, B * tokens - r)
                 cols = T.min(n, output_size - j * n)
                 for kk in T.Pipelined(input_size // k, num_stages=2, annotations={"enable_offset": True}):
