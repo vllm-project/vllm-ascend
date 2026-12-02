@@ -635,9 +635,11 @@ ge::graphStatus QSFAMlaTiling::DoOpTiling(QSFATilingInfo *qsfaInfo)
     const auto *hostCache = context_->GetOptionalInputShape(HISPARSE_HOST_CACHE_INPUT_INDEX);
     const auto *plan = context_->GetOptionalInputShape(HISPARSE_PLAN_INPUT_INDEX);
     constexpr int64_t bitmapSuffixWidth = 8;
+    constexpr int64_t noRopePackedWidth = MLA_NOPE_HEAD_DIM + MLA_QUANT_SCALE_BYTES;
+    constexpr int64_t ropePackedWidth = noRopePackedWidth + MLA_ROPE_HEAD_DIM * sizeof(uint16_t);
     if (hostCache != nullptr || plan != nullptr) {
         const int64_t packedWidth = qsfaInfo_->dSizeVInput;
-        const bool noRope = packedWidth == qsfa_a5::kNoRopePackedBytes;
+        const bool noRope = packedWidth == noRopePackedWidth;
         const int64_t maxTopK = noRope ? 2176 : 2048;
         const auto cacheType = context_->GetInputDesc(KEY_INPUT_INDEX)->GetDataType();
         const auto *hostDesc = context_->GetOptionalInputDesc(HISPARSE_HOST_CACHE_INPUT_INDEX);
@@ -647,7 +649,7 @@ ge::graphStatus QSFAMlaTiling::DoOpTiling(QSFATilingInfo *qsfaInfo)
             qsfaInfo_->npuArch != NpuArch::DAV_3510 ||
             qsfaInfo_->qLayout != QSFALayout::TND || qsfaInfo_->kvLayout != QSFALayout::TND ||
             qsfaInfo_->sparseBlockSize != 1 || qsfaInfo_->sparseMode != 0 ||
-            (!noRope && packedWidth != 656) || qsfaInfo_->bSize != 1 || qsfaInfo_->n2Size != 1 ||
+            (!noRope && packedWidth != ropePackedWidth) || qsfaInfo_->bSize != 1 || qsfaInfo_->n2Size != 1 ||
             qsfaInfo_->gSize > 64 || qsfaInfo_->sparseBlockCount > maxTopK) {
             OP_LOGE(qsfaInfo_->opName,
                     "Unsupported HiSparse C8 inputs: arch=%d qLayout=%d kvLayout=%d sparseBlock=%d mode=%d "
