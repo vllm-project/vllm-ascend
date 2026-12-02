@@ -110,10 +110,12 @@ def check_waiver(*, confirm: bool = False) -> int:
     token = os.environ["GH_TOKEN"]
     try:
         pr = read_api(pr_url, token)
+        title_lower = pr["title"].casefold()
+        is_revert_title = ("[revert]" in title_lower) or title_lower.startswith('revert "')
         if not (
             pr["state"] == "open"
             and pr["head"]["sha"] == expected_head
-            and "[revert]" in pr["title"].casefold()
+            and is_revert_title
             and skip_ci_label(pr)
         ):
             raise ValueError("The PR no longer meets the waiver conditions.")
