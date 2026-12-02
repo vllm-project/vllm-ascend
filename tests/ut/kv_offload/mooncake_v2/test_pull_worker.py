@@ -434,6 +434,36 @@ def test_compute_full_attention_blocks_skips_remote_prefix_and_balances_replica(
 
 
 @pytest.mark.parametrize(
+    ("dcp_size", "prompt_len", "accepted", "expected"),
+    [(1, 81, 64, [(0, [12, 13], [22, 23])]), (2, 64, 64, [(0, [13], [23])])],
+)
+def test_cache_only_maps_absolute_blocks_until_the_accepted_prefix(dcp_size, prompt_len, accepted, expected):
+    rank = dcp_size - 1
+    thread = make_thread(tp_size=dcp_size, tp_rank=rank, dcp_size=dcp_size, dcp_rank=rank)
+    result = thread._compute_group_block_ids(
+        request_id="request",
+        remote_tp_rank_groups=[[0]],
+        remote_dcp_size=1,
+        spec_index=0,
+        local_block_size=16,
+        remote_block_size=16,
+        local_group_block_ids=[14],
+        local_full_group_block_ids=[10, 11, 12, 13, 14] if dcp_size == 1 else [12, 13],
+        remote_group_block_ids=[20, 21, 22, 23, 24],
+        local_num_prompt_tokens=prompt_len,
+        remote_num_prompt_tokens=prompt_len,
+        num_computed_tokens=32,
+        local_block_size_scale=1,
+        remote_block_size_scale=1,
+        spec=make_full_spec(),
+        selection_index=0,
+        remote_interleave_size=16,
+        cache_only_end=accepted,
+    )
+    assert result == expected
+
+
+@pytest.mark.parametrize(
     ("remote_block_size", "remote_scale", "expected_remote_blocks"),
     [
         (32, 2, [42, 43, 44, 45]),
@@ -1070,8 +1100,9 @@ def test_transfer_bucket_separates_same_spec_layers_with_different_tp_owners() -
         request_id: str,
         remote_tp_rank_groups: list[list[int]],
         *args: object,
+        cache_only_end: int | None = None,
     ) -> list[tuple[int, list[int], list[int]]]:
-        del request_id, args
+        del request_id, args, cache_only_end
         return [(remote_tp_rank_groups[0][0], [10], [20])]
 
     thread._compute_group_block_ids = MagicMock(side_effect=compute_block_ids)  # type: ignore[method-assign]

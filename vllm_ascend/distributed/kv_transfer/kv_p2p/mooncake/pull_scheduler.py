@@ -21,6 +21,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import make_zmq_path, make_zmq_socket
+from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import SlidingWindowSpec
 from vllm.v1.outputs import KVConnectorOutput
@@ -404,6 +405,21 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
         kv_cache_config: "KVCacheConfig",
     ) -> None:
         super().__init__(vllm_config, engine_id, kv_cache_config)
+        self.cache_only_handoff = getattr(vllm_config, "uses_dsv41_encoder_only_handoff", False) is True
+        if self.cache_only_handoff:
+            self.cache_only_group_ids = frozenset(kv_cache_config.transfer_group_ids)
+            replay_group_ids = {
+                group_id
+                for group_id, group in enumerate(self.kv_cache_groups)
+                if group.kv_cache_spec.prefix_replay_tokens > 0
+            }
+            if (
+                not self.cache_only_group_ids
+                or not replay_group_ids
+                or not self.cache_only_group_ids.isdisjoint(replay_group_ids)
+            ):
+                raise ValueError("DeepSeek V4.1 cache-only handoff requires separate global and SWA replay KV groups.")
+            self.cache_only_block_size, _ = resolve_kv_cache_block_sizes(kv_cache_config, vllm_config)
 
         # Requests waiting for the worker to start a READ transfer.
         self._reqs_need_recv: dict[str, tuple[Request, BlockIds, BlockIds, int]] = {}
@@ -448,8 +464,48 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
 
     def on_new_request(self, request: "Request") -> None:
         """Track remote KV leases from scheduler admission until receive completion."""
-        super().on_new_request(request)
         params = request.kv_transfer_params
+        if self.cache_only_handoff and params is not None and params.get("do_remote_decode"):
+            params["cache_only"] = True
+        else:
+            super().on_new_request(request)
+
+        if params is not None and params.get("do_remote_prefill"):
+            cache_only = params.get("cache_only") is True
+            if cache_only or self.cache_only_handoff:
+                cached_tokens = params.get("remote_num_cached_tokens")
+                blocks = params.get("remote_block_ids", ())
+                valid_blocks = isinstance(blocks, (tuple, list)) and all(
+                    isinstance(group, (tuple, list)) for group in blocks
+                )
+                has_blocks = valid_blocks and any(blocks)
+                has_endpoint = all(
+                    key in params for key in ("remote_host", "remote_port", "remote_request_id", "remote_engine_id")
+                )
+                if (
+                    not self.cache_only_handoff
+                    or not cache_only
+                    or params.get("do_virtual")
+                    or type(cached_tokens) is not int
+                    or not 0 <= cached_tokens <= request.num_prompt_tokens
+                    or params.get("remote_num_prompt_tokens") != request.num_prompt_tokens
+                    or not valid_blocks
+                    or bool(cached_tokens) != has_blocks
+                    or (has_blocks and not has_endpoint)
+                ):
+                    logger.warning("Ignoring incompatible Mooncake cache-only handoff for %s", request.request_id)
+                    params["do_remote_prefill"] = False
+                    if (
+                        has_blocks
+                        and has_endpoint
+                        and self._recving_thread is not None
+                        and not params.get("do_virtual")
+                    ):
+                        self._recving_thread.add_request(
+                            params["remote_host"], params["remote_port"], params["remote_request_id"]
+                        )
+                    return
+
         if (
             self._heartbeat_thread is not None
             and params is not None
@@ -470,6 +526,24 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
             self._heartbeat_thread.add_request(
                 request.request_id, params["remote_host"], params["remote_port"], params["remote_request_id"]
             )
+
+    def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int | None, bool]:
+        params = request.kv_transfer_params
+        if not (self.cache_only_handoff and params and params.get("do_remote_prefill")):
+            return super().get_num_new_matched_tokens(request, num_computed_tokens)
+
+        # Core replays from a scheduler block boundary when the SWA groups
+        # are missing. The consumer geometry can differ from the producer's.
+        end = params["remote_num_cached_tokens"]
+        end -= end % self.cache_only_block_size
+        params["num_computed_tokens"] = num_computed_tokens
+        count = max(end - num_computed_tokens, 0)
+        return count, count > 0
+
+    @staticmethod
+    def _has_remote_blocks(params: dict[str, Any]) -> bool:
+        blocks = params.get("remote_block_ids", ())
+        return any(blocks) if params.get("cache_only") is True else bool(blocks)
 
     def _validate_remote_lease_duration(self, remote_duration: Any, host: str, port: int) -> None:
         """Validate a new producer configuration before any heartbeat or READ."""
@@ -546,7 +620,7 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
         if params is None or not params.get("do_remote_prefill"):
             return
 
-        if params.get("remote_block_ids"):
+        if self._has_remote_blocks(params):
             required_remote_fields = (
                 "remote_engine_id",
                 "remote_host",
@@ -646,7 +720,7 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
             # Allocation clears this flag before starting a READ. A rejected
             # or cancelled request that still has it never started receiving,
             # so notify P directly instead of leaving its blocks pinned.
-            if params.get("remote_block_ids"):
+            if self._has_remote_blocks(params):
                 required_remote_fields = ("remote_host", "remote_port", "remote_request_id")
                 if all(field in params for field in required_remote_fields):
                     if self._recving_thread is None:
@@ -662,16 +736,29 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
             params["do_remote_prefill"] = False
             return False, None
 
-        if (
-            params is None
-            or not params.get("do_remote_decode")
-            or request.status != RequestStatus.FINISHED_LENGTH_CAPPED
-        ):
+        if params is None or not params.get("do_remote_decode"):
             return False, None
 
-        prompt_token_ids = request.prompt_token_ids or []
-        prompt_len = len(prompt_token_ids)
-        computed_block_ids = self._get_transfer_block_ids(block_ids, prompt_len)
+        cache_only = self.cache_only_handoff and params.get("cache_only") is True
+        if cache_only:
+            if (
+                request.status != RequestStatus.FINISHED_STOPPED
+                or request.num_computed_tokens < request.num_prompt_tokens
+                or request.output_token_ids
+            ):
+                return False, None
+            prompt_len = request.num_prompt_tokens
+            cached_tokens = prompt_len - prompt_len % self.cache_only_block_size
+            prompt_blocks = super()._get_transfer_block_ids(block_ids, cached_tokens)
+            computed_block_ids = tuple(
+                blocks if group_id in self.cache_only_group_ids else [] for group_id, blocks in enumerate(prompt_blocks)
+            )
+        else:
+            if request.status != RequestStatus.FINISHED_LENGTH_CAPPED:
+                return False, None
+            prompt_len = len(request.prompt_token_ids or [])
+            computed_block_ids = self._get_transfer_block_ids(block_ids, prompt_len)
+
         num_computed_blocks = sum(len(group_block_ids) for group_block_ids in computed_block_ids)
         delay_free_blocks = num_computed_blocks > 0
         if delay_free_blocks:
@@ -686,7 +773,7 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
                 raise RuntimeError("Mooncake scheduler metadata has not been initialized")
             self._sending_thread.add_delayed_request(request.request_id)
 
-        return delay_free_blocks, {
+        handoff: dict[str, Any] = {
             "do_remote_prefill": True,
             "do_remote_decode": False,
             "remote_block_ids": computed_block_ids,
@@ -696,8 +783,12 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
             "remote_host": self.side_channel_host,
             "remote_port": self.side_channel_port,
             "remote_kv_lease_duration": self._kv_lease_duration,
-            "last_token_id": request.output_token_ids[-1],
         }
+        if cache_only:
+            handoff.update(cache_only=True, remote_num_cached_tokens=cached_tokens)
+        else:
+            handoff["last_token_id"] = request.output_token_ids[-1]
+        return delay_free_blocks, handoff
 
     def update_connector_output(
         self,
