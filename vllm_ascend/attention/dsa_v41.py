@@ -1920,6 +1920,14 @@ class DeepseekV41CacheBackend(AttentionBackend):
         return AscendDSABackend.get_runtime_shapes(spec, num_blocks, layout, kernel_block_size)
 
     @staticmethod
+    def get_runtime_shapes_and_dtypes(
+        spec: AttentionSpec,
+        num_blocks: int,
+        kernel_block_size: int | None = None,
+    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
+        return AscendDSABackend.get_runtime_shapes_and_dtypes(spec, num_blocks, kernel_block_size)
+
+    @staticmethod
     def wrap_kv_cache_views(
         components: list[torch.Tensor],
     ) -> torch.Tensor | tuple[torch.Tensor, ...]:
