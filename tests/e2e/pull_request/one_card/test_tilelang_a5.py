@@ -228,7 +228,7 @@ def test_custom_op_fake_tensor_and_compile(compilations):
     assert len(compilations) == 1
 
 
-@pytest.mark.parametrize(("batch", "tokens"), [(2, 1), (10, 6), (10, 9), (1, 16), (10, 16)])
+@pytest.mark.parametrize(("batch", "tokens"), [(2, 1), (4, 6), (7, 6), (10, 6), (2, 9), (10, 9), (1, 16), (10, 16)])
 @torch.inference_mode()
 def test_whole_kda_matches_native_with_distinct_cache_pages(batch, tokens):
     from tests.kda_verify_utils import KDAConfig, NativeKDAReference, check_errors, make_inputs, relative_error
@@ -250,6 +250,17 @@ def test_whole_kda_matches_native_with_distinct_cache_pages(batch, tokens):
     # logical history and reference outputs for each request.
     conv_ids = native.indices.flip((0,))
     conv = torch.zeros_like(native.cs_base)
+    padded_storage = None
+    padding = None
+    if (batch, tokens) == (4, 6):
+        # Leave a gap after each row and an extra head after each page.
+        pages, rows, channels = conv.shape
+        row_stride = channels + config.dim
+        page_stride = rows * row_stride + config.dim
+        padded_storage = conv.new_full((pages * page_stride,), float("nan"))
+        conv = padded_storage.as_strided(conv.shape, (page_stride, row_stride, 1))
+        conv.zero_()
+        padding = padded_storage.isnan()
     conv.index_copy_(0, conv_ids.long(), native.cs_base[1:])
     # A shorter call may reuse records allocated for a longer verify window.
     capacity = max(6, tokens)
@@ -293,5 +304,7 @@ def test_whole_kda_matches_native_with_distinct_cache_pages(batch, tokens):
     )
     torch.testing.assert_close(layer.kv_cache[1], checkpoint, rtol=0, atol=0)
     assert conv[0].count_nonzero().item() == 0
+    if padded_storage is not None and padding is not None:
+        assert padded_storage[padding].isnan().all().item()
     assert correction[0].isnan().all().item() and kg[0].isnan().all().item()
     assert correction[:, :, tokens:].isnan().all().item() and kg[:, :, tokens:].isnan().all().item()

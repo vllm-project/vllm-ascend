@@ -1,49 +1,47 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Schedule ten six-token requests on 32 paired Atlas 850E Cube/Vector cores."""
+"""Schedule seven to ten six-token requests on 32 paired Atlas 850E Cube/Vector cores."""
 
 PROJECTION = r"""
 template<int N>
-__aicore__ inline void limited_q(__gm__ bfloat16_t* W, __gm__ bfloat16_t* X, __gm__ bfloat16_t* Y, int32_t B, int first, int count, int out_col, int pitch) {
+__aicore__ inline void limited_q(__gm__ bfloat16_t* W, __gm__ bfloat16_t* X, __gm__ bfloat16_t* Y, int32_t rows, int first, int count, int out_col, int pitch) {
 
   __cbuf__ uint8_t *buf_dyn_l1 = (__cbuf__ uint8_t *)0;
   __cc__ float *acc = (__cc__ float *)0;
   asc_sync_notify(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(0));
   asc_sync_notify(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(1));
   asc_sync_notify(PIPE_FIX, PIPE_M, static_cast<event_t>(0));
-  for (int32_t it = 0; it < (((B * 3) + 31) >> 5); ++it) {
-    for (int32_t kk = 0; kk < 32; ++kk) {
-      asc_sync_wait(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>((kk & 1)));
-      asc_set_gm2l1_nz_para(1, 1, static_cast<uint16_t>(1), 0);
-      asc_copy_gm2l1_nd2nz((__cbuf__ q_global_nz_weight*)((__cbuf__ bfloat16_t*)buf_dyn_l1 + (kk&1)*N*128), (__gm__ q_global_nz_weight*)(W + kk*3186688 + first*16), 796672, static_cast<asc_load_l2_cache_mode>(0), 8, count*32, N*32, 0);
-      asc_set_gm2l1_nz_para(1, 1, static_cast<uint16_t>(64), 0);
-      asc_copy_gm2l1_nd2nz(((__cbuf__ bfloat16_t*)buf_dyn_l1 + (((kk & 1) * 8192) + (2*N*128))), (&(X[((((int64_t)it) * (int64_t)262144) + (((int64_t)kk) * (int64_t)128))])), 8192, static_cast<asc_load_l2_cache_mode>(0), min(64, ((B * 6) - (it * 64))), 128, 0, 0);
-      asc_sync_notify(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>((kk & 1)));
-      if (kk == 0) {
-        asc_sync_wait(PIPE_FIX, PIPE_M, static_cast<event_t>(0));
-      }
-      asc_sync_wait(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>((kk & 1)));
-      ascend_gemm_l1<64, 128, N, 16, true, bfloat16_t>(((__cc__ float*)acc), ((__cbuf__ bfloat16_t*)buf_dyn_l1 + (((kk & 1) * 8192) + (2*N*128))), ((__cbuf__ bfloat16_t*)buf_dyn_l1 + ((kk & 1) * N*128)), (kk == 0), 0, 0);
-      asc_sync_notify(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>((kk & 1)));
-      if (kk == 31) {
-        asc_sync_notify(PIPE_M, PIPE_FIX, static_cast<event_t>(0));
-      }
+  for (int32_t kk = 0; kk < 32; ++kk) {
+    asc_sync_wait(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>((kk & 1)));
+    asc_set_gm2l1_nz_para(1, 1, static_cast<uint16_t>(1), 0);
+    asc_copy_gm2l1_nd2nz((__cbuf__ q_global_nz_weight*)((__cbuf__ bfloat16_t*)buf_dyn_l1 + (kk&1)*N*128), (__gm__ q_global_nz_weight*)(W + kk*3186688 + first*16), 796672, static_cast<asc_load_l2_cache_mode>(0), 8, count*32, N*32, 0);
+    asc_set_gm2l1_nz_para(1, 1, static_cast<uint16_t>(64), 0);
+    asc_copy_gm2l1_nd2nz(((__cbuf__ bfloat16_t*)buf_dyn_l1 + (((kk & 1) * 8192) + (2*N*128))), X + kk*128, 8192, static_cast<asc_load_l2_cache_mode>(0), rows, 128, 0, 0);
+    asc_sync_notify(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>((kk & 1)));
+    if (kk == 0) {
+      asc_sync_wait(PIPE_FIX, PIPE_M, static_cast<event_t>(0));
     }
-    asc_sync_wait(PIPE_M, PIPE_FIX, static_cast<event_t>(0));
-    asc_set_l0c_copy_nz_para(1, 0, 0);
-    asc_copy_l0c2gm(Y + it*64*pitch + out_col, acc, count, 60, pitch, 64, static_cast<asc_store_l2_cache_mode>(0), static_cast<asc_unit_flag_mode>(0), static_cast<asc_quant_mode>(16), static_cast<asc_relu_pre_mode>(0), 0, 1, 0, 0);
-    asc_sync_notify(PIPE_FIX, PIPE_M, static_cast<event_t>(0));
+    asc_sync_wait(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>((kk & 1)));
+    ascend_gemm_l1<64, 128, N, 16, true, bfloat16_t>(((__cc__ float*)acc), ((__cbuf__ bfloat16_t*)buf_dyn_l1 + (((kk & 1) * 8192) + (2*N*128))), ((__cbuf__ bfloat16_t*)buf_dyn_l1 + ((kk & 1) * N*128)), (kk == 0), 0, 0);
+    asc_sync_notify(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>((kk & 1)));
+    if (kk == 31) {
+      asc_sync_notify(PIPE_M, PIPE_FIX, static_cast<event_t>(0));
+    }
   }
+  asc_sync_wait(PIPE_M, PIPE_FIX, static_cast<event_t>(0));
+  asc_set_l0c_copy_nz_para(1, 0, 0);
+  asc_copy_l0c2gm(Y + out_col, acc, count, rows, pitch, 64, static_cast<asc_store_l2_cache_mode>(0), static_cast<asc_unit_flag_mode>(0), static_cast<asc_quant_mode>(16), static_cast<asc_relu_pre_mode>(0), 0, 1, 0, 0);
+  asc_sync_notify(PIPE_FIX, PIPE_M, static_cast<event_t>(0));
   asc_sync_wait(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(0));
   asc_sync_wait(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(1));
   asc_sync_wait(PIPE_FIX, PIPE_M, static_cast<event_t>(0));
 }
 
 __aicore__ inline void gate_blocks(__gm__ bfloat16_t* dst, __gm__ bfloat16_t* low,
-                                   int pitch, __gm__ bfloat16_t* weights) {
+                                   int pitch, __gm__ bfloat16_t* weights, int rows) {
     __cbuf__ bfloat16_t* l1=(__cbuf__ bfloat16_t*)0;
     __cc__ float* acc=(__cc__ float*)0;
     asc_set_gm2l1_nz_para(1,1,64,0);
-    asc_copy_gm2l1_nd2nz(l1+131072,low,2*pitch,static_cast<asc_load_l2_cache_mode>(0),60,128,0,0);
+    asc_copy_gm2l1_nd2nz(l1+131072,low,2*pitch,static_cast<asc_load_l2_cache_mode>(0),rows,128,0,0);
     for(int i=0;i<2;++i){
         asc_sync_notify(PIPE_MTE1,PIPE_MTE2,static_cast<event_t>(i));
         asc_sync_notify(PIPE_FIX,PIPE_M,static_cast<event_t>(i));
@@ -65,7 +63,7 @@ __aicore__ inline void gate_blocks(__gm__ bfloat16_t* dst, __gm__ bfloat16_t* lo
             asc_sync_notify(PIPE_M,PIPE_FIX,static_cast<event_t>(slot));
             asc_sync_wait(PIPE_M,PIPE_FIX,static_cast<event_t>(slot));
             asc_set_l0c_copy_nz_para(1,0,0);
-            asc_copy_l0c2gm(dst+(i-1)*512,acc+slot*32768,512,60,8192,64, static_cast<asc_store_l2_cache_mode>(0), static_cast<asc_unit_flag_mode>(0), static_cast<asc_quant_mode>(16), static_cast<asc_relu_pre_mode>(0), 0, 1, 0, 0);
+            asc_copy_l0c2gm(dst+(i-1)*512,acc+slot*32768,512,rows,8192,64, static_cast<asc_store_l2_cache_mode>(0), static_cast<asc_unit_flag_mode>(0), static_cast<asc_quant_mode>(16), static_cast<asc_relu_pre_mode>(0), 0, 1, 0, 0);
             asc_sync_notify(PIPE_FIX,PIPE_M,static_cast<event_t>(slot));
         }
     }
@@ -105,16 +103,17 @@ __aicore__ inline void queue_output(__gm__ bfloat16_t* w,int k,int offset) {
 
 CUBE_START = """
 const int bid = (int)block_idx;
+const int rows = B * 6;
 // Place the dedicated F and G producers on physical cores 0 and 2.
 if (bid == 0 || bid == 2) {
     bool g = bid == 2;
-    if (g) limited_q<128>(Wi,X,P,B,24768,128,24768,24896);
-    else limited_q<192>(Wi,X,P,B,24576,192,24576,24896);
+    if (g) limited_q<128>(Wi,X,P,rows,24768,128,24768,24896);
+    else limited_q<192>(Wi,X,P,rows,24576,192,24576,24896);
     asc_sync_pipe(PIPE_ALL);
-    gate_blocks(g ? GG : GF, P+(g ? 24768 : 24640), 24896, g ? WG : WF);
+    gate_blocks(g ? GG : GF, P+(g ? 24768 : 24640), 24896, g ? WG : WF, rows);
 } else {
     int first = (bid == 1 ? 0 : bid-2)*832;
-    limited_q<832>(Wi,X,P,B,first,min(832,24576-first),first,24896);
+    limited_q<832>(Wi,X,P,rows,first,min(832,24576-first),first,24896);
 }
 asc_sync_pipe(PIPE_ALL);
 asc_sync_intra_arrive(PIPE_FIX,10);

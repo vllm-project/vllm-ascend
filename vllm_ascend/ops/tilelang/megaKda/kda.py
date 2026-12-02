@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import regex as re
 import tilelang.ascend.language as T
 
+from .kda_diagonal import diagonal_replay
 from .kda_gate import gate_projection_program
 from .kda_projection import pack_weight, program
 from .kda_recurrent import small_batch_program
@@ -101,7 +102,9 @@ def compose(c, layout, lower):
     funcs = (
         lambda c, layout: program(4096, 24896, m, n, 256 if m in (96, 112) else 128, tokens=c.tokens, cache_hint=4),
         lambda c, layout: gate_projection_program(c),
-        lambda c, layout: mid_program(c, page_layout=layout, batch_gates=not inline_gates, fast_math=True),
+        lambda c, layout: mid_program(
+            c, page_layout=layout, batch_gates=not inline_gates, fast_math=True, strided_history=c.strided_history
+        ),
         lambda c, layout: program(8192, 4096, m, 128, out_k, tokens=c.tokens),
     )
     helpers = []
@@ -125,6 +128,11 @@ def compose(c, layout, lower):
         )
         if name == "mid" and not inline_gates:
             rename = {"WF": "GF", "WG": "GG"}
+        if name == "mid" and c.strided_history:
+            # The caller keeps its flat cache view. The strided DMA addresses it in groups of conv_row rows.
+            conv_row = layout[1]
+            rename["conv_blocks"] = f"(conv_rows / {conv_row} + (conv_rows % {conv_row} != 0))"
+            all_args["conv_rows"] = "int32_t conv_rows"
         if name == "g":
             rename = {"rows": f"(B * {c.tokens})"}
         mapped = [rename.get(a, a) for a in args]
@@ -169,12 +177,15 @@ def compose(c, layout, lower):
         + "asc_sync_inter_arrive(PIPE_MTE3,13); asc_sync_inter_wait(PIPE_MTE3,13);\n"
         + "asc_sync_intra_arrive(PIPE_MTE3,11);\n"
     )
-    if c.batch == 10 and c.tokens == 6:
+    if c.paired:
         from .kda_batch10 import schedule_batch10
 
         # A different TileLang lowering can use the generic phase schedule.
         with suppress(ValueError):
             helpers, cb, vb = schedule_batch10(helpers, calls, layout)
+    if c.diagonal:
+        # The recurrent phase immediately precedes the output projection in both schedules.
+        helpers[-2] = diagonal_replay(helpers[-2], 16 if c.tokens <= 8 else 32)
     for tag, body in [("c", cb), ("v", vb)]:
         helpers.append(
             "__aicore__ inline int fused_tilelang_body_" + tag + "(" + sign + ") {\n" + body + "return 0;\n}"
@@ -183,15 +194,18 @@ def compose(c, layout, lower):
 
 
 @lru_cache(maxsize=128)
-def compile_hybrid(eps, lower_bound, layout, m, single, simd, paired_batch10, tokens):
+def compile_hybrid(eps, lower_bound, layout, m, single, simd, paired, diagonal, strided_history, tokens):
     from tilelang.jit.kernel import JITKernel
 
     cfg = SimpleNamespace(
         eps=eps,
         lower_bound=lower_bound,
-        batch=10 if paired_batch10 else (1 if single else 2),
+        batch=1 if single else 2,
         tile_rows=m,
         simd=simd,
+        paired=paired,
+        diagonal=diagonal,
+        strided_history=strided_history,
         tokens=tokens,
         heads=64,
         hidden=4096,
@@ -262,7 +276,7 @@ class WholeKDA:
         # Record pages can be sized for a longer window than the current request.
         layout = tuple(stride // width for stride, width in zip(strides, widths)) + (corr.shape[2], kg.shape[2])
         self.tokens_capacity = min(conv.shape[1] - 2, corr.shape[2], kg.shape[2])
-        self.paired_batch10 = torch.npu.get_device_name(conv.device) == "Ascend950DT_9581"
+        self.atlas_850e = torch.npu.get_device_name(conv.device) == "Ascend950DT_9581"
         self.config = (layer.o_norm.eps, layer.kda_lower_bound, layout)
 
         def flat(t, width):
@@ -329,8 +343,14 @@ class WholeKDA:
             # whose final store fits the caller's 64-row-padded workspace.
             padded_rows = (rows + 63) // 64 * 64
             m = next(tile for tile in range(512, 63, -16) if (rows + tile - 1) // tile * tile <= padded_rows)
-        paired = self.paired_batch10 and batch == 10 and tokens == 6
-        kernel = compile_hybrid(*self.config, m, batch == 1, batch >= 10, paired, tokens)
+        paired = self.atlas_850e and 7 <= batch <= 10 and tokens == 6
+        if paired:
+            m = 64
+        small_long_window = 2 <= batch <= 10 and 9 <= tokens <= 11
+        simd = batch >= 10 or paired or small_long_window
+        diagonal = small_long_window or (2 <= batch <= 10 and tokens == 1) or (7 <= batch <= 10 and tokens == 6)
+        strided_history = self.config[2][1] > 0 and 2 <= batch <= 10 and tokens == 6 and not paired
+        kernel = compile_hybrid(*self.config, m, batch == 1, simd, paired, diagonal, strided_history, tokens)
         kernel(
             x,
             self.win,
