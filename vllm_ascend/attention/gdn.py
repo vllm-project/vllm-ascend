@@ -938,7 +938,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             if use_recoverssm:
                 assert a_spec is not None
                 assert b_spec is not None
-                core_attn_out_spec = gdn_recoverssm_verify(
+                verify = getattr(self, "_gdn_recoverssm_verify", gdn_recoverssm_verify)
+                core_attn_out_spec = verify(
                     self.A_log,
                     a_spec,
                     b_spec,

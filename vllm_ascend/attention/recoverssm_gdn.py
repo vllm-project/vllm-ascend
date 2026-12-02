@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Cache binding and commit orchestration for GDN RecoverSSM."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -234,6 +234,7 @@ class GDNRecoverSSMCommitContext:
     # Device-side int64 table [2, 2, num_layers]: checkpoint/replay,
     # base address/block stride in elements, layer index.
     _state_commit_cache_address_stride_table: torch.Tensor = field(repr=False)
+    _commit_step: Callable[..., None] | None = field(default=None, repr=False)
 
     @classmethod
     def create(
@@ -242,6 +243,7 @@ class GDNRecoverSSMCommitContext:
         *,
         spec_query_len: int,
         max_num_reqs: int,
+        bind_commit: Callable[["GDNRecoverSSMCommitContext"], Callable[..., None]] | None = None,
     ) -> "GDNRecoverSSMCommitContext":
         """Bind named layer caches and allocate reusable commit metadata."""
         if not layers or spec_query_len < 1 or max_num_reqs < 1:
@@ -249,9 +251,9 @@ class GDNRecoverSSMCommitContext:
         layer_caches = tuple(GDNRecoverSSMLayerCache.from_layer(layer) for layer in layers)
         history_len = _validate_layer_caches(layer_caches, spec_query_len)
         device = layer_caches[0].checkpoint.device
-        if device.type == "npu":
+        if device.type == "npu" and bind_commit is None:
             init_device_properties_triton()
-        return cls(
+        context = cls(
             layer_caches=layer_caches,
             commit_plan=GDNRecoverSSMCommitPlan.allocate(max_num_reqs, device),
             spec_query_len=spec_query_len,
@@ -260,6 +262,9 @@ class GDNRecoverSSMCommitContext:
             _conv_cache_address_stride_table=_create_conv_cache_address_stride_table(layer_caches),
             _state_commit_cache_address_stride_table=_create_state_commit_cache_address_stride_table(layer_caches),
         )
+        if bind_commit is not None:
+            context._commit_step = bind_commit(context)
+        return context
 
     def commit(
         self,
@@ -304,6 +309,19 @@ class GDNRecoverSSMCommitContext:
             if request_indices is None and (block_table.shape[0] < batch or num_computed_tokens.numel() < batch):
                 raise ValueError("GDN RecoverSSM align metadata must cover the sampler rows")
         if not batch:
+            return
+
+        if self._commit_step is not None:
+            self._commit_step(
+                num_accepted_tokens,
+                state_indices,
+                query_start_loc,
+                request_indices,
+                block_table,
+                num_computed_tokens,
+                mamba_block_size,
+                commit_conv,
+            )
             return
 
         plan = self.commit_plan
