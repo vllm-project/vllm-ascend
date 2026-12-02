@@ -34,6 +34,8 @@ Correction and key/gate records are written on the checkpoint page.
 The projection and recurrent stages specialize for the verification length.
 At small batch sizes, the recurrent stage can compute just the two within-head
 checkpoint products and transfer several convolution-history rows per DMA.
+For 9–11 tokens and 2–10 requests, the SIMD recurrence also groups those
+transfers when the cache has padding between consecutive history rows.
 For 7–10 six-token requests on Atlas 850E, two Cube cores produce the F and G
 gates while the other cores handle the Q/K/V projection.
 The operator is called explicitly and uses the cache interface above.

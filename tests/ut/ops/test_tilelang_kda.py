@@ -138,6 +138,21 @@ def test_single_request_gate_schedule(kda, tokens, separate_gates):
     assert ("piece_g(B);" in source) is separate_gates
 
 
+@pytest.mark.parametrize(
+    ("conv_row", "atlas_850e", "strided"), [(192, False, False), (197, False, True), (197, True, True)]
+)
+def test_long_window_with_padded_history(kda, operator, conv_row, atlas_850e, strided):
+    batch, tokens = 8, 10
+    layout = (12 * conv_row + 3, conv_row, 8192, 64 * 16, 64 * 16, 16, 16)
+    operator.config = (1e-6, -5, layout)
+    operator.atlas_850e = atlas_850e
+    x = torch.empty(batch * tokens, 4096, dtype=torch.bfloat16, device="meta")
+    metadata = torch.empty(3, batch, dtype=torch.int32, device="meta")
+    with patch.object(kda, "compile_hybrid") as compile_kernel:
+        operator(x, metadata)
+    compile_kernel.assert_called_once_with(*operator.config, 80, False, True, False, True, strided, tokens)
+
+
 def test_strided_history_keeps_flat_launch_abi(kda):
     config = SimpleNamespace(
         batch=2, tokens=6, tile_rows=32, simd=False, paired=False, diagonal=False, strided_history=True

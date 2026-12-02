@@ -349,7 +349,11 @@ class WholeKDA:
         small_long_window = 2 <= batch <= 10 and 9 <= tokens <= 11
         simd = batch >= 10 or paired or small_long_window
         diagonal = small_long_window or (2 <= batch <= 10 and tokens == 1) or (7 <= batch <= 10 and tokens == 6)
-        strided_history = self.config[2][1] > 0 and 2 <= batch <= 10 and tokens == 6 and not paired
+        conv_row = self.config[2][1]
+        strided_history = conv_row > 0 and 2 <= batch <= 10 and tokens == 6 and not paired
+        # Padding between successive Q/K/V history rows makes individual row transfers expensive.
+        if small_long_window and conv_row > 3 * 64:
+            strided_history = True
         kernel = compile_hybrid(*self.config, m, batch == 1, simd, paired, diagonal, strided_history, tokens)
         kernel(
             x,
