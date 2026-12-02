@@ -264,8 +264,6 @@ for the identity and failure contracts.
 
 The PR CI workflow ([pr_test.yaml](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/pr_test.yaml)) does not run the full suite on every PR. It selects tests with a coverage/AST based precision-testing pipeline and routes them to NPU runners. Tests run when the PR has the `ready-precise` label (recommended subset) or the `main2main` label (full suite executed against both the verified vLLM main commit and the matched vLLM release tag). PRs targeting a release branch (`releases/v*`) are tested against the matched vLLM release tag only.
 
-A5 files listed in `standard_a5_tests` in `test_config.yaml` participate in ordinary PR selection: full-suite selection includes them, while `ready-precise` runs them only when recommended. They retain their A5 runner mapping and are not appended to unrelated or documentation-only recommendations. Other A5 tests remain opt-in through `ready-a5`. The GLM-5.3 Flash P/D functional test is registered for ordinary selection and runs on the A5 four-card runner.
-
 How tests are selected:
 
 1. `test_selector.py` builds a mapping of test cases to the source lines they cover from historical CI coverage data, then recommends the tests affected by the PR's changed lines (line → function → file granularity fallback).

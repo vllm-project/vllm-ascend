@@ -757,7 +757,7 @@ jobs:
           python3 .github/workflows/scripts/select_tests.py \
             --test-list-file "$LIST_FILE" \
             --separate-cpu-ut \
-            --skip-opt-in-a5
+            --skip-a5
 
       - name: Select all tests
         id: scope-all
@@ -768,7 +768,7 @@ jobs:
           python3 .github/workflows/scripts/select_tests.py \
             --all-tests \
             --separate-cpu-ut \
-            --skip-opt-in-a5
+            --skip-a5
 
       - name: Set no-tests output when no tests selected
         id: noop

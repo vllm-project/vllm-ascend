@@ -455,18 +455,6 @@ def _load_skip_tests(meta: dict) -> set[str]:
     return {t.rstrip("/") for t in raw}
 
 
-def _load_standard_a5_tests(meta: dict) -> set[str]:
-    """A5 files eligible for ordinary selection, not an always-run list."""
-    raw = meta.get("standard_a5_tests", []) or []
-    if not isinstance(raw, list) or not all(isinstance(t, str) and t for t in raw):
-        raise ValueError("standard_a5_tests must be a list of test file paths")
-    tests = {_as_posix_path(t) for t in raw}
-    for path in tests:
-        if "::" in path or not _is_e2e_path(path) or not path.endswith(".py"):
-            raise ValueError(f"standard_a5_tests must use E2E file paths, not directories or nodeids: {path}")
-    return tests
-
-
 def _validate_runner_config(
     runners: dict[str, RunnerInfo],
     partition_config: dict[PartitionKey, PartitionInfo],
@@ -809,17 +797,11 @@ def main():
         "for the remaining runners. The PR workflow runs UT only when has_ut "
         "is true, then runs E2E after that UT succeeds.",
     )
-    a5_filter = parser.add_mutually_exclusive_group()
-    a5_filter.add_argument(
+    parser.add_argument(
         "--skip-a5",
         action="store_true",
-        help="Exclude all A5 runner groups.",
-    )
-    a5_filter.add_argument(
-        "--skip-opt-in-a5",
-        action="store_true",
-        help="Exclude A5 tests except standard_a5_tests from the routing config. "
-        "PR precision/full runs use this; other A5 tests require ready-a5.",
+        help="Exclude A5 runner groups. PR precision/full runs use this while "
+        "A5 capacity is limited; A5 tests run separately under ready-a5.",
     )
     args = parser.parse_args()
     if args.skip_cpu_ut and args.separate_cpu_ut:
@@ -835,7 +817,6 @@ def main():
     accuracy_tests = _load_accuracy_tests(meta)
     curated_tests = _load_curated_tests(meta)
     skip_tests = _load_skip_tests(meta)
-    standard_a5_tests = _load_standard_a5_tests(meta)
     _validate_runner_config(runners, partition_config)
 
     all_groups: dict[PartitionKey, list[str]] = defaultdict(list)
@@ -938,19 +919,9 @@ def main():
         except ValueError as exc:
             parser.error(str(exc))
 
-    # Filter individual targets before balancing: standard and opt-in A5 tests
-    # may share a runner group. Retain recommended nodeids without expanding
-    # them to the entire file, and never inject an unselected standard test.
-    if args.skip_a5 or args.skip_opt_in_a5:
-        for key, tests in all_groups.items():
-            runner = runners[partition_config[key].runner_label]
-            if runner.npu_type == NpuType.A5:
-                all_groups[key] = [
-                    t
-                    for t in tests
-                    if args.skip_opt_in_a5 and _as_posix_path(_pytest_node_file_path(t)) in standard_a5_tests
-                ]
     test_groups = _resolve_to_runners(all_groups, runners, partition_config, estimated_times)
+    if args.skip_a5:
+        test_groups = [group for group in test_groups if group["npu_type"] != NpuType.A5.value]
 
     ut_groups = None
     if args.separate_cpu_ut:
