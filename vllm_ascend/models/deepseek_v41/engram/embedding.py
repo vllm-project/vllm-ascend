@@ -152,7 +152,11 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         if not all(in_the_same_node_as(get_tp_group().cpu_group)):
             raise ValueError("Ascend Engram requires the TP ranks of one replica to stay on a single node")
         group = get_engram_dp_group()
-        if group is not None and not all(in_the_same_node_as(group.cpu_group)):
+        remote_row_fetch = (
+            group is not None and not cpu_offload and not dp_shared_memory
+            and len(head_sizes) % (get_tensor_model_parallel_world_size() * group.world_size) != 0
+        )
+        if group is not None and not remote_row_fetch and not all(in_the_same_node_as(group.cpu_group)):
             raise ValueError(
                 "Ascend Engram requires all DP replicas to share the same node and shared-memory namespace"
             )
@@ -518,10 +522,10 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         scale_key = key.removesuffix(".weight") + ".scale"
         index = self._checkpoint_index(root, key)
         start, end = (self.vocab_start_idx, self.vocab_end_idx)
-        with safe_open(root / index[key], framework="pt", device="cpu") as file:
+        with torch.device("cpu"), safe_open(root / index[key], framework="pt", device="cpu") as file:
             tensor = file.get_slice(key)
             source_start = max(start, 0)
-            source_end = min(end, tensor.shape[0])
+            source_end = min(end, tensor.get_shape()[0])
             source_dtype = tensor.get_dtype()
             if self.weight.dtype == torch.bfloat16:
                 if tensor.get_dtype() != "BF16":
