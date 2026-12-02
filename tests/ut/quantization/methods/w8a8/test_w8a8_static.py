@@ -1,10 +1,10 @@
 from unittest.mock import MagicMock, Mock, patch
 
 import torch
+from vllm.model_executor.layers.quantization.utils.quant_utils import kInt8StaticTensorSym
 
 from tests.ut.base import TestBase
 from tests.ut.quantization.conftest_quantization import identity
-from vllm.model_executor.layers.quantization.utils.quant_utils import kInt8StaticTensorSym
 from vllm_ascend.quantization.methods.w8a8.w8a8_static import AscendW8A8LinearMethod
 from vllm_ascend.utils import ASCEND_QUANTIZATION_METHOD, COMPRESSED_TENSORS_METHOD
 

@@ -2,6 +2,8 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
 import torch
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.model_executor.layers.quantization.utils.quant_utils import kInt8DynamicTokenSym
 
 from tests.ut.base import TestBase
 from tests.ut.quantization.conftest_quantization import (
@@ -9,8 +11,6 @@ from tests.ut.quantization.conftest_quantization import (
     create_mock_vllm_config,
     create_moe_layer,
 )
-from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
-from vllm.model_executor.layers.quantization.utils.quant_utils import kInt8DynamicTokenSym
 from vllm_ascend.ascend_forward_context import MoECommType
 from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import (
     AscendW8A8DynamicFusedMoEMethod,
