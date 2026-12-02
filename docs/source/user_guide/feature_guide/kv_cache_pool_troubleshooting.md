@@ -372,7 +372,7 @@ Host memory and NPU memory failures produce look-alike `out of memory` errors wi
 | **Primary Data Fabric** | Intra/inter-node **RoCE** (`HCCL_INTRA_ROCE_ENABLE=1` for intra-node) | Intra-SuperPoD **HCCS** (`SDMA` / `FabricMem`), inter-SuperPoD **RoCE** | **Unified Bus (UB)** (`UB_CTP` / `UB_MEM` / `UB_RTP`), **UBoE**, and **Host RoCE** |
 | **MemCache Protocol (`ock.mmc.local_service.protocol`)** | `device_rdma` (do **not** leave template default `device_sdma` on A2, [MindIE-Motor#960](https://gitcode.com/Ascend/MindIE-Motor/issues/960)) or `host_rdma` / `host_tcp` | `device_sdma` (intra-SuperPoD HCCS) or `device_rdma` / `host_rdma` | `device_urma` (UB), `device_uboe` (UBoE), `host_rdma` (1825 NIC), `host_tcp` |
 | **Mooncake / HIXL Key Env** | Standard `HCCL_IF_IP`, `/etc/hccn.conf`; ensure matching TLS across nodes | `ASCEND_ENABLE_USE_FABRIC_MEM=1` (LCN >= 1.5, 1 GB alignment); note dual-die isolation on same card ([cann/hixl#1037](https://gitcode.com/cann/hixl/issues/1037)) | `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'` (auto-discovery on CANN 9.2+/9.3); set `ASCEND_GLOBAL_RESOURCE_CONFIG` **only** when matching board `InterconType` |
-| **`hccn_tool` CLI Syntax** | `hccn_tool -i 0 -link -g`<br/>`hccn_tool -i 0 -ip -g`<br/>`hccn_tool -i 0 -tls -g`<br/>`hccn_tool -i 0 -pfc -g` | Same `-i <id> -<cmd> -g` syntax as A2, plus 1520 switch HCCS map checks | **New argument order (`mode` first!)**:<br/>`hccn_tool -g -link -i 0 -u 0 -p 0`<br/>`hccn_tool -g -version -i 0`<br/>`hccn_tool -t -ping -i 0 -src_address ... -dst_address ...`<br/>Plus UB EID check: `urma_admin show` |
+| **`hccn_tool` CLI Syntax** | `hccn_tool -i 0 -link -g`<br/>`hccn_tool -i 0 -ip -g`<br/>`hccn_tool -i 0 -tls -g`<br/>`hccn_tool -i 0 -pfc -g` | Same `-i <id> -<cmd> -g` syntax as A2, plus 1520 switch HCCS map checks | **New argument order (`mode` first!)**: do not reuse the A2/A3 order. Refer to the mode-first `hccn_tool` commands in the [HIXL Troubleshooting Handbook](https://gitcode.com/cann/hixl/wiki/HIXL%E5%B8%B8%E8%A7%81%E9%97%AE%E9%A2%98%E5%AE%9A%E4%BD%8D%E6%89%8B%E5%86%8C.md) (section `A5常见问题` > `常见网络配置排查`: `UB`, `UBoE`, `UB-RTP`, `Host RoCE`, `TLS`)<br/>Plus UB EID check: `urma_admin show` |
 
 #### Differentiating HIXL's Two Internal Paths (`HIXL_CS` vs. `ADXL`)
 
@@ -511,16 +511,16 @@ flowchart LR
     P["Performance<br/>Regression"] --> M1{"Degraded KPI?"}
 
     M1 -->|"TTFT spikes<br/>(L1 hit OK)"| P1["Check L1 Load Latency & Lookup"]
-    P1 --> P1a["1. ascend_store_load_get_duration_seconds<br/>2. Meta / Master ExistKey (memcache#424)<br/>3. H2D / Fabric BW (mfcli / msprof)"]
+    P1 --> P1a["1. [Metric] vllm:ascend_store_load_get_duration_seconds<br/>2. [Metric] Master ExistKey batch latency<br/>(https://gitcode.com/Ascend/memcache/issues/424)<br/>3. [Tool] mfcli benchmark / msprof (H2D / Fabric BW)"]
 
     M1 -->|"TTFT spikes<br/>(L1 hit dropped)"| P2["Check Eviction & Hashing"]
-    P2 --> P2a["1. memcache_evict / Master Eviction<br/>2. PYTHONHASHSEED / KV Conductor routing<br/>3. SSD warm-up stalls (memcache#401)"]
+    P2 --> P2a["1. [Metric] memcache_evict_operations_total / Mooncake Eviction<br/>2. [Config] PYTHONHASHSEED=0 / KV Conductor routing<br/>3. [Issue] SSD warm-up stalls<br/>(https://gitcode.com/Ascend/memcache/issues/401)"]
 
     M1 -->|"TPOT spikes<br/>(concurrency)"| P3["Check HBM Preemption & D2H"]
-    P3 --> P3a["1. NPU KV usage >= 99% (preemption)<br/>2. delayed_release_blocks growing<br/>3. NUMA / PCIe / UB QoS (memfabric#703)"]
+    P3 --> P3a["1. [Log] NPU KV cache usage >= 99% (preemption)<br/>2. [Metric] vllm:ascend_store_delayed_release_blocks growing<br/>3. [Log] ptracer URMA batch copy waits (NUMA / UB QoS)<br/>(https://gitcode.com/Ascend/memfabric_hybrid/issues/703)"]
 
     M1 -->|"Low fabric<br/>bandwidth"| P4["Isolate Fabric vs Small-IO vs OS"]
-    P4 --> P4a["1. urma_perftest / mfcli benchmark<br/>2. Avg IO size (HIXL lock, hixl#1089)<br/>3. RoCE PFC/DSCP & A5 hugepages"]
+    P4 --> P4a["1. [Tool] urma_perftest / mfcli benchmark<br/>2. [Log] plog avg size / msprof aclrtMallocWithCfg<br/>(https://gitcode.com/cann/hixl/issues/1089)<br/>3. [Config] RoCE PFC/DSCP (hccn_tool) & A5 hugepages (mfcli mem scan)"]
 ```
 
 ### 4.2 Metrics & Profiling Toolchain
@@ -590,123 +590,149 @@ The entries below aggregate recurring production issues across `vllm-ascend`, `A
 
 ### 5.1 Startup, Configuration & Deployment
 
+Status legend: ✅ Resolved · 🟡 Partially resolved or mitigation only · ❌ Unresolved. Status was last verified against the linked issues on 2026-12-02.
+
 #### Q1: `MemCache (hybm) store initialization failed with return code -1` ("driver does not support mf")
 
-- **Exact symptom**: Startup fails inside `MemcacheBackend._setup_store()` with `detected Innerversion: <unknown>`.
+- **Status**: 🟡 Partially resolved — [vllm-ascend#20929](https://github.com/vllm-project/vllm-ascend/issues/20929) was closed by [vllm-ascend#21700](https://github.com/vllm-project/vllm-ascend/pull/21700) (merged 2026-11-26, on `main` and `releases/v0.34.0`): the bare `assert res == 0` is replaced by a `RuntimeError` that reports the return code, the detected `Innerversion`, and the mount hint. The fail-fast precheck before weight loading proposed in the same issue is not implemented, so the failure is still detected only after the weights load.
+- **Exact symptom**: Startup fails inside `MemcacheBackend._setup_store()` with `detected Innerversion: <unknown>` (`AssertionError` on versions before the fix) ([vllm-ascend#20929](https://github.com/vllm-project/vllm-ascend/issues/20929)).
 - **Root cause**: Container mounted only `/usr/local/Ascend/driver/lib64`, omitting `/usr/local/Ascend/driver/version.info` required by MemFabric's driver whitelist precheck.
 - **Resolution**: Mount `-v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro` and verify `version.info` contains a supported HDK `Innerversion`.
 
 #### Q2: MemCache worker connects to `127.0.0.1:6000` despite configuring a custom port
 
+- **Status**: ❌ Unresolved — [Ascend/memcache#381](https://gitcode.com/Ascend/memcache/issues/381) is still open: MemCache neither rejects nor warns about Meta-only keys in `mmc-local.conf`. Use the workaround below.
 - **Exact symptom**: `Trying to connect to 127.0.0.1:6000 errno:111` even though `MetaService` is listening on another port ([Ascend/memcache#381](https://gitcode.com/Ascend/memcache/issues/381)).
 - **Root cause**: `mmc-local.conf` accidentally used `ock.mmc.meta_service.config_store_url` instead of `ock.mmc.local_service.config_store_url`. MemCache loads the meta key without warning and falls back to default port `6000`.
 - **Resolution**: Replace with `ock.mmc.local_service.config_store_url = tcp://<meta_ip>:<port>`.
 
 #### Q3: `Invalid key <ock.mmc.log_path>` or `Disk path not exist` in `mmc-local.conf`
 
-- **Exact symptom**: `LoadAndValidateConfig Failed to setup config` (`rc=-1`) ([Ascend/memcache#369](https://gitcode.com/Ascend/memcache/issues/369)).
+- **Status**: 🟡 Partially resolved — `Disk path not exist`: ✅ Resolved, [Ascend/memcache#369](https://gitcode.com/Ascend/memcache/issues/369) was transferred to [openeuler/ubs-io#83](https://gitcode.com/openeuler/ubs-io/issues/83) (closed 2026-10-09; fix merged by [PR #316](https://gitcode.com/openeuler/ubs-io/pull/316) on develop and [PR #317](https://gitcode.com/openeuler/ubs-io/pull/317) on release/1.2), where an omitted `ubsio.disk.path` now defaults to empty and selects diskless mode. `Invalid key <ock.mmc.log_path>`: no upstream issue was found; it is the misconfiguration described below, and the valid keys are those in the `mmc.conf` shipped with your version ([Ascend/memcache `config/mmc.conf`](https://gitcode.com/Ascend/memcache/blob/master/config/mmc.conf)).
+- **Exact symptom**: `LoadAndValidateConfig Failed to setup config` (`rc=-1`) ([Ascend/memcache#369](https://gitcode.com/Ascend/memcache/issues/369), `Disk path not exist` only).
 - **Root cause**: `ock.mmc.log_path` is only valid in `mmc-meta.conf`, not `mmc-local.conf`. When enabling L3 SSD (`storage.enabled = true`), omitting or misconfiguring the backing filesystem path also fails config validation.
 - **Resolution**: Remove `ock.mmc.log_path` from `mmc-local.conf`; verify exact SSD keys against `memcache_hybrid/config/mmc-local.conf` shipped with your installed version.
 
 #### Q4: Duplicate `.so` or `unpack response body failed, result: -1` after upgrading MemFabric / MemCache
 
+- **Status**: ✅ Resolved — [vllm-ascend#20066](https://github.com/vllm-project/vllm-ascend/issues/20066) (closed 2026-10-30): fixed in MemFabric `1.3.0 / 20261024.1` by [Ascend/memfabric_hybrid PR #1197](https://gitcode.com/Ascend/memfabric_hybrid/pull/1197); use an image that bundles this build (for example `quay.io/ascend/vllm-ascend:nightly-main-a3-openeuler`).
 - **Exact symptom**: Process aborts during import/init or fails RPC unpacking ([vllm-ascend#20066](https://github.com/vllm-project/vllm-ascend/issues/20066)).
 - **Root cause**: `LD_LIBRARY_PATH` contains libraries from two different Python environments or conflicting `memfabric_hybrid 1.2.0` shared libraries.
 - **Resolution**: Audit `echo $LD_LIBRARY_PATH | tr ':' '\n'` and keep only the active Python environment's `memcache_hybrid/lib` and `memfabric_hybrid/lib`.
 
 #### Q5: Standalone MemCache `LocalService` started before vLLM hangs device stream on A3
 
+- **Status**: ❌ Unresolved — [Ascend/memcache#412](https://gitcode.com/Ascend/memcache/issues/412) is still open; maintainers could not reproduce it on HDK 26.1.0 / CANN 9.1.0 / MemFabric 1.2.0 (2026-11-20). Workaround: let standalone `LocalService` finish initializing before launching vLLM, and try the `v0.30.0` GA image.
 - **Exact symptom**: Engine device stream hangs during startup in disaggregated standalone deployment on A3 ([Ascend/memcache#412](https://gitcode.com/Ascend/memcache/issues/412)).
 - **Root cause**: Startup ordering and device context conflict when standalone `LocalService` claims NPU/HCCS resources before vLLM workers initialize.
 - **Resolution**: Follow the documented startup order (start `MetaService`, then vLLM/LocalService in the validated sequence, or use in-process mode where supported).
 
 #### Q6: etcd HA mode fails on client-only (`init_bm=False`) PD/DP scheduler processes
 
+- **Status**: ✅ Resolved — [Ascend/memcache#365](https://gitcode.com/Ascend/memcache/issues/365) (closed 2026-09-30, label `resolved`): upgrade `memcache_hybrid` to a release that contains the `#365` fix.
 - **Exact symptom**: `MetaNetClient connect <ip>, port <port> failed` on EngineCore scheduler when `MetaService` runs in etcd HA mode ([Ascend/memcache#365](https://gitcode.com/Ascend/memcache/issues/365)).
 - **Root cause**: Older `MmcClientDefault` (`init_bm=False`) bypassed etcd leader discovery and connected to the static `meta_service_url`.
 - **Resolution**: Upgrade `memcache_hybrid` to a release containing `#365` and verify `MF_CONFIG_STORE_PORT_START` / `MF_CONFIG_STORE_PORT_END`.
 
 ### 5.2 Memory, Hugepages & Alignment
 
+Status legend as in 5.1. Status was last verified against the linked issues on 2026-12-02.
+
 #### Q7: `207001` / `EL0018` host OOM even though `free -h` shows hundreds of GB available
 
-- **Exact symptom**: `aclrtMallocHostWithCfg, error code is 207001` or `ascend_allocator.cpp:589 Failed to allocate memory: 207001` (`rc=-600`) ([Public FAQ #26](../../faqs.md#faq-host-pinned-memory-207001), [cann/hixl#1024](https://gitcode.com/cann/hixl/issues/1024)).
+- **Status**: 🟡 Mitigation only — the failure mode is documented in [Public FAQ #26](../../faqs.md#faq-host-pinned-memory-207001) (added by [vllm-ascend#23143](https://github.com/vllm-project/vllm-ascend/pull/23143)); no upstream fix issue exists because the cause is host memory fragmentation, not a software defect. [cann/hixl#1024](https://gitcode.com/cann/hixl/issues/1024) (closed 2026-11-14) is related but has a different signature.
+- **Exact symptom**: `aclrtMallocHostWithCfg, error code is 207001` or `ascend_allocator.cpp:589 Failed to allocate memory: 207001` (`rc=-600`) ([Public FAQ #26](../../faqs.md#faq-host-pinned-memory-207001)). The related [cann/hixl#1024](https://gitcode.com/cann/hixl/issues/1024) instead fails with `RegisterMem: ErrorNo: 503900` on a 70 GB host segment.
 - **Root cause**: Ascend pinned host memory requires contiguous 2 MB buddy blocks (or configured `global_segment_size` exceeds contiguous capacity).
 - **Resolution**: Check `/proc/buddyinfo` 2 MB count; run `echo 3 > /proc/sys/vm/drop_caches && echo 1 > /proc/sys/vm/compact_memory` before starting vLLM; verify `global_segment_size` per rank × local ranks fits available RAM.
 
 #### Q8: `adxl MallocMem` / `aclrtMapMem` `Invalid_Argument` or `FileStorage init` segfault on A3 FabricMem
 
-- **Exact symptom**: Startup crashes when `ASCEND_ENABLE_USE_FABRIC_MEM=1` and `enable_ssd_offload=true`.
+- **Status**: 🟡 Partially resolved — `MallocMem` `Invalid_Argument(EL0003)` with `userDevId is invalid`: ✅ Resolved, [cann/hixl#991](https://gitcode.com/cann/hixl/issues/991) (closed 2026-11-09) was fixed on 2026-10-08 by HIXL [PR !1359](https://gitcode.com/cann/hixl/pull/1359) (master) and [PR !1360](https://gitcode.com/cann/hixl/pull/1360) (9.2.0). `aclrtMapMem` `Invalid_Argument` / `FileStorage init` segfault from the unaligned 1.25 GB buffer: no upstream issue was found; the alignment requirement is documented by [vllm-ascend#10953](https://github.com/vllm-project/vllm-ascend/pull/10953).
+- **Exact symptom**: Startup crashes when `ASCEND_ENABLE_USE_FABRIC_MEM=1` and `enable_ssd_offload=true` (`MallocMem` case: [cann/hixl#991](https://gitcode.com/cann/hixl/issues/991)).
 - **Root cause**: FabricMem requires every allocation to be an integer multiple of **1 GB**, while Mooncake's default `MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES` (1.25 GB) is not 1 GB-aligned.
 - **Resolution**: Set `MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES` to an integer multiple of `1073741824` (for example `2147483648` = 2 GB). Also check [KV Cache Pool FAQ Issue 8](kv_cache_pool_ascend_store.md#issue-8-lazy-init-for-kv-pool-with-fabric-memory-and-specific-models) for HDK < 26.1 lazy-init behavior.
 
 #### Q9: `BUFFER_OVERFLOW (-10)` during Mooncake SSD offload reads
 
-- **Exact symptom**: `FileStorage::AllocateBatch` fails with `error_code=-10`.
+- **Status**: ❌ Unresolved — [Mooncake#4758](https://github.com/kvcache-ai/Mooncake/issues/4758) is still open and its fix [Mooncake#4795](https://github.com/kvcache-ai/Mooncake/pull/4795) (bounded wait on the staging arena) is still under review. Workaround confirmed in the issue: `MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES=17179869184` (16 GiB) made all four concurrent SSD reads succeed.
+- **Exact symptom**: `FileStorage::AllocateBatch` fails with `error_code=-10` ([Mooncake#4758](https://github.com/kvcache-ai/Mooncake/issues/4758)).
 - **Root cause**: The per-rank SSD staging buffer (`MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES`) is independent of `global_segment_size` and too small for concurrent batch reads.
 - **Resolution**: Increase `MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES` (keeping 1 GB alignment if FabricMem is active).
 
 #### Q10: `HalMemImport 65534` on PCIe standard cards using `host_rdma`
 
+- **Status**: ✅ Resolved — [Ascend/memfabric_hybrid#654](https://gitcode.com/Ascend/memfabric_hybrid/issues/654) and [#656](https://gitcode.com/Ascend/memfabric_hybrid/issues/656) (closed 2026-11-13 and 2026-11-05, label `resolved`): the fix was merged to master on 2026-11-05 by [PR !1589](https://gitcode.com/Ascend/memfabric_hybrid/pull/1589). Upgrade `memfabric_hybrid` to a build that contains it.
 - **Exact symptom**: `smem_bm_create2` fails with `HalMemImport 65534` when creating a hybrid pool on standard PCIe cards ([Ascend/memfabric_hybrid#654](https://gitcode.com/Ascend/memfabric_hybrid/issues/654), [#656](https://gitcode.com/Ascend/memfabric_hybrid/issues/656)).
 - **Root cause**: `host_rdma` was mistakenly treated as VMM/FABRIC-capable for DRAM segment import.
-- **Resolution**: Upgrade `memfabric_hybrid` to a release containing `#654`/`#656`.
+- **Resolution**: Upgrade `memfabric_hybrid` to a release containing the `#654`/`#656` fix.
 
 #### Q11: DeepSeek-V4 startup OOM or MemCache 4× over-allocation with layerwise `PP=1`
 
+- **Status**: 🟡 Partially resolved — DeepSeek-V4 startup OOM: [vllm-ascend#9975](https://github.com/vllm-project/vllm-ascend/issues/9975) (known-issues tracker, closed 2026-12-01) records `--no-disable-hybrid-kv-cache-manager` as a required flag, so this is a configuration requirement rather than a pending fix. Layerwise 4× over-allocation: the fix [vllm-ascend#20856](https://github.com/vllm-project/vllm-ascend/pull/20856) merged to `main` on 2026-11-24 (also on `releases/v0.34.0`), but [vllm-ascend#21598](https://github.com/vllm-project/vllm-ascend/issues/21598) is still open.
 - **Exact symptom**: Immediate NPU HBM OOM at startup on DeepSeek-V4 ([vllm-ascend#9975](https://github.com/vllm-project/vllm-ascend/issues/9975)) or unexpectedly high pool consumption with layerwise `PP=1` ([vllm-ascend#21598](https://github.com/vllm-project/vllm-ascend/issues/21598)).
-- **Resolution**: Always pass `--no-disable-hybrid-kv-cache-manager` for DeepSeek-V4; upgrade `vllm-ascend` for layerwise buffer sizing fixes.
+- **Resolution**: Always pass `--no-disable-hybrid-kv-cache-manager` for DeepSeek-V4; for layerwise over-allocation, upgrade `vllm-ascend` to a build containing the `#20856` fix.
 
 ### 5.3 Interconnect, HIXL & Transfer Failures
 
+Status legend as in 5.1. Status was last verified against the linked issues on 2026-12-02.
+
 #### Q12: A5 standalone 8-card server hits `HixlCSClientConnect failed, timeout:33064 ms` on cross-card PD / TransferEngine
 
+- **Status**: ❌ Unresolved — [cann/hixl#1059](https://gitcode.com/cann/hixl/issues/1059) is still open: maintainers state that the 650 model does not yet support automatic UBC endpoint generation (under development) and recommend a manual `LocalCommRes` ([A5 LocalCommRes configuration guide](https://gitcode.com/cann/hixl/wiki/A5%20LocalCommRes%E9%85%8D%E7%BD%AE%E6%8C%87%E5%8D%97.md)). [cann/hixl#1023](https://gitcode.com/cann/hixl/issues/1023) was closed on 2026-11-25 under the `wait-feedback` process and is explicitly not confirmed fixed.
 - **Exact symptom**: `[Channel] Create failed, local=[protocol=ub_ctp, addr=EID[00000000003f0300:...]], remote=[...]` followed by 33 s timeout ([cann/hixl#1059](https://gitcode.com/cann/hixl/issues/1059), [#1023](https://gitcode.com/cann/hixl/issues/1023)).
 - **Root cause**: Without an external scale-out switch, HIXL auto-generates a scale-out endpoint (`plane_pg_0`, `003f:0300` EID) that has no remote peer on a standalone machine, causing HCCP `errNo=114 (EALREADY)` connect retry loops.
-- **Resolution**: Upgrade CANN/HIXL with the `#1059` fix, or supply an explicit `LocalCommRes` excluding non-existent scale-out planes when running standalone single-node cross-card tests. Do **not** blindly force `protocol_desc=["ub_rtp:device"]` on `InterconType=2` boards (which fails immediately with `ErrorNo: 503900`).
+- **Resolution**: No fix has been released for `#1059`. Supply an explicit `LocalCommRes` excluding non-existent scale-out planes when running standalone single-node cross-card tests. Do **not** blindly force `protocol_desc=["ub_rtp:device"]` on `InterconType=2` boards (which fails immediately with `ErrorNo: 503900`).
 
 #### Q13: `HIXL` returns `ErrorNo: 103900 Failed to validate peer identity` on multi-NIC hosts
 
+- **Status**: ❌ Unresolved — [cann/hixl#1034](https://gitcode.com/cann/hixl/issues/1034) was closed on 2026-11-30 for lack of feedback, not fixed. Maintainer analysis (2026-11-16): HIXL 9.2.0 checks that the self-reported engine IP matches the TCP source IP, the connect socket is not bound to a local source IP, and 9.2.x has no relaxation for asymmetric multi-NIC hosts yet; no fix version has been announced.
 - **Exact symptom**: Cross-node HIXL connection fails peer validation when hosts have multiple NICs ([cann/hixl#1034](https://gitcode.com/cann/hixl/issues/1034)).
 - **Root cause**: Control-plane `HCCL_IF_IP` / `local_hostname` resolved to a different interface than the peer's advertised NIC.
-- **Resolution**: Pin `VLLM_HOST_IP`, `HCCL_IF_IP`, `GLOO_SOCKET_IFNAME`, `TP_SOCKET_IFNAME`, `HCCL_SOCKET_IFNAME`, and `mooncake.json` `local_hostname` to the exact same routable high-speed NIC across all nodes.
+- **Resolution**: Pin `VLLM_HOST_IP`, `HCCL_IF_IP`, `GLOO_SOCKET_IFNAME`, `TP_SOCKET_IFNAME`, `HCCL_SOCKET_IFNAME`, and `mooncake.json` `local_hostname` to the exact same routable high-speed NIC across all nodes. If the NICs cannot be unified, add a host route so traffic to the peer leaves through the advertised NIC: `ip route add <peer_ip>/32 dev <nic> src <advertised_ip>`.
 
 #### Q14: `NO_AVAILABLE_HANDLE (-200)` on Mooncake `put` or `MMC_ERROR (-1)` / `-3016` on concurrent MemCache `BatchPut`
 
+- **Status**: ✅ Resolved — [Ascend/memcache#413](https://gitcode.com/Ascend/memcache/issues/413) (closed 2026-11-24, label `resolved`): the fix was merged by [PR #719](https://gitcode.com/Ascend/memcache/pull/719) (master, 2026-11-24) and [PR #718](https://gitcode.com/Ascend/memcache/pull/718) (release/1.3, 2026-11-09).
 - **Exact symptom**: Mooncake logs `Failed to start put operation for key=... due to insufficient space` (`rc=-200`); MemCache logs `Alloc blob failed ... error code=-1` under multi-threaded `BatchPut` ([Ascend/memcache#413](https://gitcode.com/Ascend/memcache/issues/413)).
 - **Root cause**: Available pool space after eviction cannot satisfy an in-flight batch write; in MemCache prior to `#413`, watermark check and allocation were non-atomic across threads.
 - **Resolution**: Lower eviction high watermark, increase eviction ratio or total DRAM segments, and upgrade MemCache for atomic retry-on-evict (`#413`).
 
 #### Q15: `LEASE_EXPIRED (-707)` / `MMC_LEASE_EXPIRED (-3106)` during heavy load
 
-- **Exact symptom**: `get` fails with `lease_expired_before_data_transfer_completed` or `-3106`.
+- **Status**: ✅ Resolved (documentation) — [Ascend/memfabric_hybrid#703](https://gitcode.com/Ascend/memfabric_hybrid/issues/703) (closed 2026-11-20, label `resolved`) added the FAQ entry that ties MMC lease expiry to URMA batch copy long tail under the default QoS 0 and records the mitigation (`MF_DEVICE_UB_QOS=4`); no code change was made.
+- **Exact symptom**: `get` fails with `lease_expired_before_data_transfer_completed` or `-3106` ([Ascend/memfabric_hybrid#703](https://gitcode.com/Ascend/memfabric_hybrid/issues/703)).
 - **Root cause**: Data transfer stalled longer than the object lease TTL (commonly due to RoCE incast or URMA QoS 0 long-tail waits, [Ascend/memfabric_hybrid#703](https://gitcode.com/Ascend/memfabric_hybrid/issues/703)).
 - **Resolution**: Increase `mooncake_master --default_kv_lease_ttl` (keep `> max(ASCEND_CONNECT_TIMEOUT, ASCEND_TRANSFER_TIMEOUT)`) or `ock.mmc.meta.lease_ttl_ms`, raise `qos_priority`, and inspect fabric congestion.
 
 #### Q16: `BatchCopyWritePath ret:-3102 (MMC_UNMATCHED_KEY)` or `gva 0` in MemCache layerwise + SSD
 
+- **Status**: 🟡 Partially resolved — `gva 0`: ✅ Resolved, [Ascend/memcache#377](https://gitcode.com/Ascend/memcache/issues/377) (closed 2026-10-13, label `resolved`). `-3102 (MMC_UNMATCHED_KEY)`: ❌ Unresolved, [Ascend/memcache#386](https://gitcode.com/Ascend/memcache/issues/386) is still open; maintainers treat a read or write with an expired local GVA lease as an expected failure and recommend a longer lease (2026-11-12). [Ascend/memcache#391](https://gitcode.com/Ascend/memcache/issues/391) (GVA tracker cleanup after `batch_remove_lease`) was closed on 2026-11-12.
 - **Exact symptom**: Layerwise save intermittently fails with `-3102` ([Ascend/memcache#386](https://gitcode.com/Ascend/memcache/issues/386)) or `gva 0` after DRAM eviction when data remains only on SSD ([Ascend/memcache#377](https://gitcode.com/Ascend/memcache/issues/377)).
-- **Resolution**: Upgrade `memcache_hybrid` past `#377` / `#386` / `#391` (`batch_remove_lease` GVA tracker cleanup).
+- **Resolution**: Upgrade `memcache_hybrid` past `#377` / `#391`. For `-3102` there is no fix yet: raise the lease TTL (`ock.mmc.meta.lease_ttl_ms`) so local GVAs stay valid.
 
 #### Q17: `is_exist` miss spams `ERROR [MMC mmc_msg_packer.h:169 Deserialize] container size: 0 exceeds limit: 1048576`
 
+- **Status**: ✅ Resolved — [Ascend/memcache#414](https://gitcode.com/Ascend/memcache/issues/414) (closed 2026-11-16, label `resolved`); upgrade `memcache_hybrid` past `#414`.
 - **Exact symptom**: Every cache miss prints an `ERROR` line in MemCache 1.3.0 logs ([Ascend/memcache#414](https://gitcode.com/Ascend/memcache/issues/414)).
 - **Root cause**: Known logging bug when deserializing an empty response payload on a miss; functionally harmless (`is_exist` still returns `0`).
 - **Resolution**: Do not misdiagnose as RPC corruption during incident triage; upgrade `memcache_hybrid` past `#414` to silence the false alarm.
 
 #### Q18: `Can't find remoteBuffer by key` / `TRANSFER_FAIL (-800)` in Mooncake Store
 
-- **Exact symptom**: `get` fails with `-800` and remote buffer lookup error ([Mooncake#4363](https://github.com/kvcache-ai/Mooncake/issues/4363), [#4872](https://github.com/kvcache-ai/Mooncake/issues/4872), [vllm-ascend#22653](https://github.com/vllm-project/vllm-ascend/issues/22653)).
+- **Status**: ✅ Resolved — `Can't find remoteBuffer by key`: the fix [Mooncake#4363](https://github.com/kvcache-ai/Mooncake/pull/4363) merged on 2026-10-12; [Mooncake#4872](https://github.com/kvcache-ai/Mooncake/issues/4872) (closed 2026-11-02) records it as a CANN 9.2.0 known issue and recommends a `vllm-ascend` nightly image built on or after 2026-10-22, while [Mooncake#4892](https://github.com/kvcache-ai/Mooncake/issues/4892) (still open) asks for a Mooncake release that includes `#4363`. `TRANSFER_FAIL (-800)` on DCP>1: [vllm-ascend#22653](https://github.com/vllm-project/vllm-ascend/issues/22653) (closed 2026-11-24) — upgrade to `mooncake-transfer-engine-npu=0.3.14`.
+- **Exact symptom**: `get` fails with `-800` and remote buffer lookup error ([Mooncake#4363](https://github.com/kvcache-ai/Mooncake/pull/4363), [#4872](https://github.com/kvcache-ai/Mooncake/issues/4872), [vllm-ascend#22653](https://github.com/vllm-project/vllm-ascend/issues/22653)).
 - **Root cause**: Peer restarted or evicted/unregistered its segment while stale metadata remained cached, or a worker failed to register all KV cache tensors before serving.
 - **Resolution**: Verify `Registered Mooncake KV caches` count matches all layers/groups at startup; restart `mooncake_master` cleanly if segments are orphaned, or upgrade Mooncake for automatic stale-segment invalidation.
 
 #### Q19: `NOTIFY_WAIT` hang (`103901` / `507046` / `107020`) under long-context concurrency
 
+- **Status**: ❌ Unresolved — [cann/hixl#1111](https://gitcode.com/cann/hixl/issues/1111) is still open and, per the reporter, reproduces on both the ADXL and `HIXL_CS` paths (2026-11-28); [Ascend/memfabric_hybrid#741](https://gitcode.com/Ascend/memfabric_hybrid/issues/741) is still open with no analysis yet. [cann/hixl#1037](https://gitcode.com/cann/hixl/issues/1037) (closed 2026-11-22) clarifies that same-card dual-die RoCE reachability is a network configuration matter outside HIXL, with a workaround of Mooncake 0.3.14 plus `ASCEND_USE_SHMEM=1` for intra-node transfer.
 - **Exact symptom**: Transfers hang until `ASCEND_TRANSFER_TIMEOUT` then fail with `103901` on A2 PD + MemCache ([cann/hixl#1111](https://gitcode.com/cann/hixl/issues/1111)) or `107020` on A5 `device_urma` host-memory copy ([Ascend/memfabric_hybrid#741](https://gitcode.com/Ascend/memfabric_hybrid/issues/741)).
 - **Resolution**: Verify `msnpureport -f` (`device_fw.log`), check RoCE PFC/DSCP and A3 same-card dual-die RoCE reachability ([cann/hixl#1037](https://gitcode.com/cann/hixl/issues/1037)), align `MC_TRANSFER_TIMEOUT > 2 * ASCEND_TRANSFER_TIMEOUT`, and upgrade to the latest CANN / MemFabric patch release.
 
 #### Q20: `RuntimeError: EC Mooncake control channel failed to bind` (EPD + PCP) or `kv_port` collision
 
+- **Status**: ❌ Unresolved — [Ascend/MindIE-Motor#939](https://gitcode.com/Ascend/MindIE-Motor/issues/939) is still open and has only been acknowledged (2026-11-24); there is no analysis or fix yet. Use the port separation below.
 - **Exact symptom**: Prefill fails to bind ZMQ / Mooncake control channel when PCP or multiple instances share a host ([Ascend/MindIE-Motor#939](https://gitcode.com/Ascend/MindIE-Motor/issues/939)).
 - **Root cause**: Multiple workers or P/D instances mapped to overlapping `kv_port` / `lookup_rpc_port` / ADXL listen port ranges.
 - **Resolution**: Verify occupied ports with `ss -tulpn`, separate `kv_port` bases by at least `dp_size × tp_size × pcp_size + 100`, and stay clear of `[20000, 20000 + N * 1000)`.
