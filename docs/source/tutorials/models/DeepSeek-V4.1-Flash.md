@@ -3101,9 +3101,13 @@ available host memory before using it.
 The values in [Section 5.1](#51-single-node-colocated-deployment) and [Section 5.2](#52-1p1d-pd-disaggregated-deployment) are starting points rather than globally
 optimal settings. Tune `--max-num-seqs`, `--max-num-batched-tokens`, and
 `--gpu-memory-utilization` together for the target input length, image sizes,
-output length, and concurrency. Keep DP4/TP4 for A3 single-node deployment,
-or Prefill DP4/PCP4/TP1 and Decode DP16/TP1 for A3 W4A8 PD deployment, until an
-alternative configuration has been validated. For A2 PD deployment, keep
+output length, and concurrency. Keep DP4/TP4 for A3 single-node deployment.
+For A3 W4A8 PD deployment, the defaults are DP4/PCP4/TP1 for Prefill and
+DP16/TP1 for Decode. [DP16/PCP1/TP1](#923-a3-prefill-dp16) is an optional
+peak-performance Prefill configuration that improved performance in the
+128K-token input benchmark.
+
+For A2 PD deployment, keep
 Prefill DP2/TP1/PCP4 with `--max-num-batched-tokens` at `4096`, Prefill KV
 fixed with `--kv-cache-memory-bytes`, and Decode DP8/TP1 with its KV budget
 fixed, until an alternative configuration has been validated. On A2,
