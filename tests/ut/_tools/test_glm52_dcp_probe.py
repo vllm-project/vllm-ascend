@@ -175,6 +175,23 @@ def test_comparison_rejects_legacy_unpinned_baseline(tmp_path):
         probe.compare_baseline(actual, path)
 
 
+def test_report_write_failure_still_stops_owned_server(monkeypatch):
+    process = MagicMock()
+    process.pid = 12345
+    process.poll.return_value = None
+    output = MagicMock()
+    output.write_text.side_effect = OSError("disk full")
+    killpg = MagicMock()
+    monkeypatch.setattr(probe.os, "killpg", killpg)
+
+    with pytest.raises(OSError, match="disk full"):
+        probe.persist_report_and_stop_server(output, {"passed": False}, process)
+
+    output.write_text.assert_called_once()
+    killpg.assert_called_once_with(process.pid, probe.signal.SIGTERM)
+    process.wait.assert_called_once_with(timeout=30)
+
+
 @pytest.mark.parametrize("cache_dtype,indexer_dtype,disable_mlapo", [("int8", "int8", False), ("auto", "bf16", True)])
 def test_serve_command_preserves_cache_and_preprocess_controls(cache_dtype, indexer_dtype, disable_mlapo):
     args = SimpleNamespace(

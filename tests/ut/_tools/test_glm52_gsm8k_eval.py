@@ -3,6 +3,7 @@
 
 import json
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -87,3 +88,20 @@ def test_metric_summary_reads_nested_lm_eval_result(tmp_path):
 def test_metric_summary_requires_result_json(tmp_path):
     with pytest.raises(FileNotFoundError):
         evaluator.metric_summary(tmp_path)
+
+
+def test_report_write_failure_still_stops_owned_server(monkeypatch):
+    process = MagicMock()
+    process.pid = 12345
+    process.poll.return_value = None
+    output = MagicMock()
+    output.write_text.side_effect = OSError("disk full")
+    killpg = MagicMock()
+    monkeypatch.setattr(evaluator.os, "killpg", killpg)
+
+    with pytest.raises(OSError, match="disk full"):
+        evaluator.persist_report_and_stop_server(output, {"completed": False}, process)
+
+    output.write_text.assert_called_once()
+    killpg.assert_called_once_with(process.pid, evaluator.signal.SIGTERM)
+    process.wait.assert_called_once_with(timeout=30)
