@@ -96,6 +96,7 @@ def test_main_kv_store_keeps_identity_source_layout() -> None:
     _, source = _function("qsa_store_kv_rows")
     assert "USE_SOURCE_ROW_MAP=False" in source
 
+
 _CHILD_SNIPPET = f"""
 import torch
 try:

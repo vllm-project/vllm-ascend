@@ -78,6 +78,8 @@ from .qsa import AscendQwen4ExpQSAAttention  # noqa: E402
 # vLLM owns Qwen4Exp PP, HC and SP control flow. Bind only the device-specific
 # collectives and operators used by that upstream implementation.
 upstream_model.sp_all_gather = sp_all_gather
+
+
 def _qwen4_exp_sp_reduce_scatter(x: torch.Tensor) -> torch.Tensor:
     """Skip the decoder TP scatter when GDN already reduced TP x PCP."""
     if get_pcp_group().world_size > 1:

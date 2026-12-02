@@ -371,9 +371,7 @@ def test_fused_prepare_zeros_gate_without_runtime_metadata(monkeypatch) -> None:
     ("hotpath", "skip_topk", "row_map_enabled"),
     [(False, False, False), (True, False, True), (True, True, False)],
 )
-def test_pcp_indexer_compresses_complete_groups_across_ranks(
-    monkeypatch, hotpath, skip_topk, row_map_enabled
-) -> None:
+def test_pcp_indexer_compresses_complete_groups_across_ranks(monkeypatch, hotpath, skip_topk, row_map_enabled) -> None:
     indexer = qsa.AscendQSAIndexer.__new__(qsa.AscendQSAIndexer)
     torch.nn.Module.__init__(indexer)
     indexer.compress_ratio = 4
@@ -419,7 +417,9 @@ def test_pcp_indexer_compresses_complete_groups_across_ranks(
     if row_map_enabled:
         torch.testing.assert_close(compression_args[0], gathered)
         torch.testing.assert_close(compression_kwargs["source_row_map"], context.hidden_restore_idx[:4])
-        torch.testing.assert_close(compression_args[0].index_select(0, compression_kwargs["source_row_map"]), global_keys)
+        torch.testing.assert_close(
+            compression_args[0].index_select(0, compression_kwargs["source_row_map"]), global_keys
+        )
     else:
         torch.testing.assert_close(compression_args[0], global_keys)
         assert compression_kwargs == {}
@@ -447,9 +447,7 @@ def test_pcp_indexer_row_map_keeps_raw_key_and_position_slots_logical(monkeypatc
     local_keys = torch.tensor([10, 13, 10]).view(3, 1, 1)
     local_positions = torch.tensor([[0, 3, 0], [10, 13, 10], [20, 23, 20]])
     gathered_keys = torch.tensor([10, 13, 10, 11, 12, 10]).view(6, 1, 1)
-    gathered_positions = torch.tensor(
-        [[0, 10, 20], [3, 13, 23], [0, 10, 20], [1, 11, 21], [2, 12, 22], [0, 10, 20]]
-    )
+    gathered_positions = torch.tensor([[0, 10, 20], [3, 13, 23], [0, 10, 20], [1, 11, 21], [2, 12, 22], [0, 10, 20]])
     row_map = torch.tensor([0, 3, 4, 1, 0, 0], dtype=torch.int64)
     context = SimpleNamespace(local_num_tokens=3, hidden_restore_idx=row_map)
     raw_write = SimpleNamespace(
