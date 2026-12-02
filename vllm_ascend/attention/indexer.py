@@ -313,23 +313,20 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         return tuple(components)
 
     @staticmethod
-    def get_runtime_shapes(
+    def get_runtime_shapes_and_dtypes(
         spec: AscendSFAIndexerCacheSpec,
         num_blocks: int,
-        layout: Any,
         kernel_block_size: int | None = None,
-    ) -> KVCacheRuntimeShapes:
-        """Describe the SFA indexer cache as [kernel_blocks, heads, tokens, *inner, bytes]."""
+    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
+        """Describe typed SFA indexer components in [B, H, N, ...] order."""
         tokens = kernel_block_size or spec.block_size
         blocks = num_blocks * spec.sfa_dcp_replicated_indexer_size * (spec.block_size // tokens)
         prefix = (blocks, spec.num_kv_heads, tokens)
-        key_shape: RuntimeComponentShape = (*prefix, spec.head_size * get_dtype_size(spec.dtype))
+        key_shape: RuntimeComponentShape = (*prefix, spec.head_size)
         if not spec.scale_dim:
-            return (key_shape,)
-        scale_elem_bytes = get_dtype_size(spec.scale_dtype)
-        if spec.cache_sparse_li_c4:
-            return (key_shape, (*prefix, spec.scale_dim // 2, 2 * scale_elem_bytes))
-        return (key_shape, (*prefix, spec.scale_dim * scale_elem_bytes))
+            return (key_shape,), (spec.dtype,)
+        scale_shape = (*prefix, spec.scale_dim // 2, 2) if spec.cache_sparse_li_c4 else (*prefix, spec.scale_dim)
+        return (key_shape, scale_shape), (spec.dtype, spec.scale_dtype)
 
     # Bare annotations only: the buffers themselves are registered per instance
     # in ``__init__`` and stay ``None`` until ``process_weights_after_loading``

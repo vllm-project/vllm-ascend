@@ -70,7 +70,7 @@ from vllm_ascend.attention.attention_c8_mxfp import (
     mxfp_cache_spec,
     mxfp_cache_views_for_spec,
 )
-from vllm_ascend.attention.attention_v1 import AscendAttentionBackendImpl, AscendAttentionState
+from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionBackendImpl, AscendAttentionState
 from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
@@ -1418,7 +1418,7 @@ def create_cache_component_views(
     base = raw_tensor.storage_offset() * raw_tensor.element_size()
     offset = base
     views = []
-    for shape, dtype in zip(cache_shapes, cache_dtypes):
+    for shape, dtype in zip(cache_shapes, cache_dtypes, strict=True):
         itemsize = get_dtype_size(dtype)
         if offset % itemsize or block_stride % itemsize:
             raise ValueError(f"Cache component placement is not aligned to {dtype}.")
@@ -1500,15 +1500,22 @@ def create_kv_cache_runtime_views(
     for group, kernel_block_size in _runtime_cache_groups(attn_groups, kernel_block_sizes):
         spec = group.kv_cache_spec
         backend = group.backend
-        uses_contiguous = getattr(backend, "uses_contiguous_cache_components", False)
-        describe_views = getattr(backend, "get_runtime_shapes_and_dtypes", None)
-        if uses_contiguous and contiguous_gqa:
-            # GLM's GQA draft cache keeps the upstream contiguous component planes.
-            describe_views = None
+        is_dense_backend = issubclass(backend, AscendAttentionBackend)
+        uses_contiguous = getattr(backend, "uses_contiguous_cache_components", False) and (
+            contiguous_gqa or not is_dense_backend
+        )
         is_hidden_state_cache = is_hidden_state_cache_spec(spec)
         is_mxfp = issubclass(backend, AscendC8MXFPAttentionBackend)
         view_order = None
-        if describe_views is not None and isinstance(spec, AttentionSpec) and not is_hidden_state_cache:
+        if uses_contiguous and not is_hidden_state_cache:
+            if is_dense_backend:
+                if backend is not AscendAttentionBackend:
+                    raise NotImplementedError(f"{backend.__name__} does not implement contiguous runtime views.")
+                if runtime_layout.layer_view_order == KVCacheLayout.LBHNC.layer_view_order:
+                    raise ValueError("Contiguous GQA runtime views do not support HND layout.")
+            # GLM SFA, indexer, and draft GQA kernels consume contiguous NHD planes.
+            view_order = KVCacheLayout.LBNHC.layer_view_order
+        elif isinstance(spec, AttentionSpec) and not is_hidden_state_cache:
             supported_layouts = backend.supported_kv_cache_layouts()
             if supported_layouts is not None and runtime_layout not in supported_layouts:
                 raise ValueError(f"{backend.get_name()} does not support KV cache layout {runtime_layout.name}.")
@@ -1534,22 +1541,15 @@ def create_kv_cache_runtime_views(
                     backing, spec, num_blocks, KVCacheLayout.LBHNC, layer_descriptor
                 )
                 continue
-            if describe_views is not None:
-                cache_shapes, dtypes = describe_views(spec, num_blocks, kernel_block_size=kernel_block_size)
-                if view_order is not None:
-                    cache_shapes = tuple(tuple(shape[dim] for dim in view_order) for shape in cache_shapes)
-            else:
-                shapes = backend.get_runtime_shapes(spec, num_blocks, layout, kernel_block_size=kernel_block_size)
-                dtypes = (
-                    (spec.dtype, spec.scale_dtype) if getattr(spec, "scale_dim", 0) else (spec.dtype,) * len(shapes)
-                )
-                # The upstream GLM hooks describe byte widths in [B, H, N, *inner, C] order.
+            cache_shapes, dtypes = backend.get_runtime_shapes_and_dtypes(
+                spec, num_blocks, kernel_block_size=kernel_block_size
+            )
+            if view_order is not None:
                 cache_shapes = tuple(
-                    (blocks, tokens, heads, *inner, content_bytes // get_dtype_size(dtype))
-                    for (blocks, heads, tokens, *inner, content_bytes), dtype in zip(shapes, dtypes, strict=True)
+                    (*(shape[dim] for dim in view_order), *shape[len(view_order) :]) for shape in cache_shapes
                 )
             raw = backing[start : start + span]
-            if uses_contiguous and describe_views is None:
+            if uses_contiguous:
                 if descriptor.block_stride != spec.page_size_bytes:
                     raise ValueError(
                         f"Contiguous cache components for {name} require dense layer blocks "
@@ -1565,7 +1565,7 @@ def create_kv_cache_runtime_views(
                     blocks_per_page = runtime_blocks // num_blocks
                     dense_page_bytes = (
                         spec.unpadded_page_size_bytes
-                        if describe_views is not None and type(spec) is FullAttentionSpec and not is_mxfp
+                        if type(spec) is FullAttentionSpec and not is_mxfp
                         else spec.page_size_bytes
                     )
                     if block_stride != dense_page_bytes or block_stride % blocks_per_page:
@@ -1573,7 +1573,7 @@ def create_kv_cache_runtime_views(
                     block_stride //= blocks_per_page
                 components = create_cache_component_views(raw, cache_shapes, dtypes, block_stride)
 
-            format_views = getattr(backend, "format_runtime_views", None) if describe_views is not None else None
+            format_views = getattr(backend, "format_runtime_views", None)
             wrap_views = getattr(backend, "wrap_kv_cache_views", None)
             if format_views is not None:
                 caches[name] = format_views(spec, components)
@@ -1681,7 +1681,7 @@ def _can_use_glm_unified_kv_cache(
         return False
     strides = {name: d.block_stride for d in kv_cache_config.kv_cache_tensors for name in d.layers}
     return all(
-        hasattr(g.backend, "get_runtime_shapes")
+        hasattr(g.backend, "get_runtime_shapes_and_dtypes")
         and (
             not getattr(g.backend, "uses_contiguous_cache_components", False)
             or (

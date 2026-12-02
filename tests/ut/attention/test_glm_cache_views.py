@@ -101,6 +101,7 @@ def _allocate_unified(
     *,
     extra_layers: dict[str, object] | None = None,
     kernel_block_sizes: list[int] | None = None,
+    layout: KVCacheLayout | None = None,
 ):
     layers: dict[str, object] = {}
     for group in config.kv_cache_groups:
@@ -130,7 +131,7 @@ def _allocate_unified(
         patch.object(attn_utils, "_allocate_kv_cache", side_effect=AssertionError("Must not use legacy allocator")),
         patch.object(attn_utils, "_reshape_kv_cache_v2", side_effect=AssertionError("Must not use legacy reshape")),
     ):
-        caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), None, sizes)
+        caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), layout, sizes)
         allocator.assert_called_once_with(size, 2 * 1024 * 1024, torch.device("cpu"))
     return raw, caches
 
@@ -648,18 +649,31 @@ def test_mooncake_asymmetric_kvpp_prefill_to_unified_decode(monkeypatch, li_c4, 
         assert torch.all(scale[:dst_block].view(torch.uint8) == 33)
 
 
-def test_ascend_attention_runtime_shapes_rejects_subclasses_and_hnd(monkeypatch):
-    import vllm.envs as envs_vllm
-
+def test_glm_contiguous_gqa_rejects_subclasses_and_hnd():
     class _DerivedAttentionBackend(AscendAttentionBackend):
         pass
 
-    spec = FullAttentionSpec(block_size=4, num_kv_heads=2, head_size=8, dtype=torch.float16)
-    with pytest.raises(NotImplementedError, match="does not implement unified runtime shapes"):
-        _DerivedAttentionBackend.get_runtime_shapes(spec, 3, None)
-    monkeypatch.setattr(envs_vllm, "VLLM_KV_CACHE_LAYOUT", "LBHNC")
+    runtime = _make_glm_runtime()
+    name = "draft.layers.0.self_attn.attn"
+    spec = FullAttentionSpec(block_size=4, num_kv_heads=2, head_size=8, dtype=torch.float16, is_draft=True)
+    config = KVCacheConfig(
+        num_blocks=1,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=spec.page_size_bytes,
+                layers=[name],
+                offset=0,
+                layer_stride=spec.page_size_bytes,
+                block_stride=spec.page_size_bytes,
+            )
+        ],
+        kv_cache_groups=[KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec)],
+    )
+    layer = SimpleNamespace(get_attn_backend=lambda: _DerivedAttentionBackend, num_heads=2)
+    with pytest.raises(NotImplementedError, match="does not implement contiguous runtime views"):
+        _allocate_unified(config, runtime, extra_layers={name: layer})
     with pytest.raises(ValueError, match="HND layout"):
-        AscendAttentionBackend.get_runtime_shapes(spec, 3, None)
+        _allocate_unified(config, runtime, layout=KVCacheLayout.LBHNC)
 
 
 def test_ascend_store_asymmetric_kvpp_prefill_matches_unified_decode_segments():
