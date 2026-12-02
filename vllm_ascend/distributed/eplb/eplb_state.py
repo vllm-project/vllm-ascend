@@ -34,10 +34,12 @@ from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.network_utils import get_ip
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
+from vllm_ascend import ascend_config
 from vllm_ascend.device.hardware_profile import MoECommPolicy, get_current_hardware_profile
 from vllm_ascend.distributed.eplb.eplb_communicator import AscendHixlEplbCommunicator, _HixlSession
 from vllm_ascend.distributed.eplb.placement import PlacementExporter
 from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
+from vllm_ascend.distributed.eplb.policy.factory import create_eplb_policy
 from vllm_ascend.distributed.eplb.tensor_ops import (
     build_expert_replica_routing_table,
     count_allgather_tokens,
@@ -58,11 +60,14 @@ _ALLGATHER_SOURCE_MASK_SLOTS = "eplb_allgather_source_mask_slots"
 @contextmanager
 def _configured_upstream_policy(name: str, policy: AbstractEplbPolicy | None) -> Iterator[None]:
     """Expose an Ascend policy only while upstream initializes its state."""
+    if not vllm_version_is("0.34.0"):
+        yield
+        return
     policies: dict[str, Any] = _eplb_state.EPLB_POLICIES
     if policy is None or name in policies:
         yield
         return
-    policies[name] = policy if vllm_version_is("0.34.0") else lambda: policy
+    policies[name] = policy
     try:
         yield
     finally:
@@ -356,7 +361,10 @@ class AscendEplbState(_eplb_state.EplbState):
     def create_policy(self) -> AbstractEplbPolicy:
         if self._configured_policy is not None:
             return self._configured_policy
-        return super().create_policy()
+        policy_name = self.parallel_config.eplb_config.policy or "stair"
+        config = ascend_config._ASCEND_CONFIG
+        stair_config = config.eplb_config.stair_config if config is not None else ascend_config.StairConfig()
+        return create_eplb_policy(policy_name, stair_config)
 
     @property
     def uses_custom_load_stats(self) -> bool:

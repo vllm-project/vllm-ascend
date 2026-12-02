@@ -225,8 +225,8 @@ def resolve_ascend_eplb_communicator(parallel_config, ascend_eplb_config) -> Any
     it group-wide because HIXL engines only interoperate over one CANN line
     protocol and the transfer path must agree on every rank. An explicit
     ``communicator`` setting (no marker) skips the consensus entirely.
-    Falls back to torch_gloo — clamping the STAIR transfer limits the user
-    left unset — when any rank lacks a usable HIXL binding or when the
+    Falls back to torch_gloo â€” clamping the STAIR transfer limits the user
+    left unset â€” when any rank lacks a usable HIXL binding or when the
     binding classes differ between ranks.
     """
     eplb_config = parallel_config.eplb_config
@@ -253,6 +253,24 @@ def resolve_ascend_eplb_communicator(parallel_config, ascend_eplb_config) -> Any
     return _clamp_stair_limits_for_gloo_fallback(ascend_eplb_config)
 
 
+def select_provisional_eplb_communicator(eplb_config) -> None:
+    binding, reason = _probe_local_hixl_binding()
+    if binding != "none":
+        eplb_config.communicator = "hixl"
+        logger.info(
+            "Ascend EPLB provisionally selected hixl (%s binding); pending group-wide consensus at worker init.",
+            binding,
+        )
+    else:
+        eplb_config.communicator = "torch_gloo"
+        logger.info(
+            "Ascend EPLB provisionally selected torch_gloo: HIXL is unavailable (%s); "
+            "pending group-wide consensus at worker init.",
+            reason,
+        )
+    _mark_auto_selected(eplb_config)
+
+
 def _patch_parallel_config() -> None:
     platform = _parallel_config.current_platform
     if not isinstance(platform, _CudaAlikeEplbPlatformProxy):
@@ -271,22 +289,7 @@ def _patch_parallel_config() -> None:
         ):
             # Provisional per-process decision; must precede the upstream
             # auto-selection below so it is not preempted by nixl/gloo.
-            binding, reason = _probe_local_hixl_binding()
-            if binding != "none":
-                config.eplb_config.communicator = "hixl"
-                logger.info(
-                    "Ascend EPLB provisionally selected hixl (%s binding); "
-                    "pending group-wide consensus at worker init.",
-                    binding,
-                )
-            else:
-                config.eplb_config.communicator = "torch_gloo"
-                logger.info(
-                    "Ascend EPLB provisionally selected torch_gloo: HIXL is unavailable (%s); "
-                    "pending group-wide consensus at worker init.",
-                    reason,
-                )
-            _mark_auto_selected(config.eplb_config)
+            select_provisional_eplb_communicator(config.eplb_config)
         original_post_init(config)
 
     setattr(_post_init, _PATCH_MARKER, True)
@@ -304,33 +307,23 @@ def _patch_eplb_policy_config() -> None:
     if get_args(policy_field.type) == _ASCEND_EPLB_POLICIES and policy_field.default == "stair":
         return
 
-    if vllm_version_is("0.34.0"):
-        decorators = getattr(config_cls, "__pydantic_decorators__", None)
-        validator = None if decorators is None else decorators.model_validators.get("_validate_eplb_config")
-        if validator is None:
-            raise RuntimeError("Unsupported vLLM EPLB contract: policy validator is missing.")
-        original_validator = validator.func
+    decorators = getattr(config_cls, "__pydantic_decorators__", None)
+    validator = None if decorators is None else decorators.model_validators.get("_validate_eplb_config")
+    if validator is None:
+        raise RuntimeError("Unsupported vLLM EPLB contract: policy validator is missing.")
+    original_validator = validator.func
 
-        @wraps(original_validator)
-        def _validate_with_stair(config):
-            if config.policy != "stair":
-                return original_validator(config)
-            config.policy = "default"
-            try:
-                return original_validator(config)
-            finally:
-                config.policy = "stair"
+    @wraps(original_validator)
+    def _validate_with_stair(config):
+        if config.policy != "stair":
+            return original_validator(config)
+        config.policy = "default"
+        try:
+            return original_validator(config)
+        finally:
+            config.policy = "stair"
 
-        validator.func = _validate_with_stair
-    else:
-
-        def _validate_async_communicator(config):
-            # Main validates in the platform hook only when EPLB is enabled.
-            # Keep standalone Ascend EPLBConfig validation as well.
-            if config.use_async and config.communicator in ("torch_nccl", "pynccl"):
-                raise ValueError(f"{config.communicator} communicator is incompatible with async EPLB.")
-
-        config_cls.__post_init__ = _validate_async_communicator  # type: ignore[attr-defined]
+    validator.func = _validate_with_stair
 
     _parallel_config.EPLBPolicyOption = policy_type  # type: ignore[misc]
     config_cls.__annotations__["policy"] = policy_type
@@ -1023,9 +1016,10 @@ def _patch_async_move_to_workspace() -> None:
     _eplb_state.EplbState.model_state_cls = AscendEplbModelState
 
 
-_patch_eplb_policy_config()
-_patch_eplb_communicator_config()
-_patch_parallel_config()
+if vllm_version_is("0.34.0"):
+    _patch_eplb_policy_config()
+    _patch_eplb_communicator_config()
+    _patch_parallel_config()
 _patch_initial_expert_layout()
 _patch_communicator_factory()
 _patch_explicit_transfer_execution()

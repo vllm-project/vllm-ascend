@@ -108,8 +108,10 @@ def test_configured_upstream_policy_registration_is_scoped():
     assert "stair" not in upstream_eplb_state.EPLB_POLICIES
 
     with eplb_state._configured_upstream_policy("stair", policy):
-        registered = upstream_eplb_state.EPLB_POLICIES["stair"]
-        assert (registered if vllm_version_is("0.34.0") else registered()) is policy
+        if vllm_version_is("0.34.0"):
+            assert upstream_eplb_state.EPLB_POLICIES["stair"] is policy
+        else:
+            assert "stair" not in upstream_eplb_state.EPLB_POLICIES
 
     assert "stair" not in upstream_eplb_state.EPLB_POLICIES
 
@@ -468,13 +470,15 @@ def test_from_mapping_requires_release_valid_expert_count(monkeypatch):
 
 def test_init_sets_cuda_device_index_for_npu(monkeypatch):
     parallel_config = MagicMock()
-    parallel_config.eplb_config.policy = "default"
+    parallel_config.eplb_config.policy = None
     monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 5)
     monkeypatch.setattr(upstream_eplb_state, "CpuGpuEvent", MagicMock)
 
     state = AscendEplbState(parallel_config, torch.device("cpu"))
 
     assert state.device_index == 5
+    if not vllm_version_is("0.34.0"):
+        assert isinstance(state.policy, StairEplbPolicy)
 
 
 def _shutdown_state():
