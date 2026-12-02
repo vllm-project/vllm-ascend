@@ -207,7 +207,7 @@ vLLM Ascend revision.
     [FAQ 26](../../faqs.md#faq-host-pinned-memory-207001) for checks and
     recovery commands.
 
-### 5.1 Single-Node Colocated Deployment
+### 5.1 Single-Node Colocated Deployment {: #51-single-node-colocated-deployment }
 
 === "950DT products"
 
@@ -395,7 +395,7 @@ the draft graph path avoids a redundant attention metadata build before
 eligible V4.1 FULL draft replays without context parallelism. Use a build
 that includes that change to get the optimization with the same serving flags.
 
-### 5.2 1P1D PD Disaggregated Deployment
+### 5.2 1P1D PD Disaggregated Deployment {: #52-1p1d-pd-disaggregated-deployment }
 
 === "950DT products"
 
@@ -955,7 +955,7 @@ that includes that change to get the optimization with the same serving flags.
     For W8A8 weights, use Prefill DP4/TP4 and Decode DP8/TP2. Adjust the
     launcher and proxy endpoints to match that topology.
 
-    #### 5.2.1.1 Prepare the DP Launcher
+    #### 5.2.1.1 Prepare the DP Launcher {: #5211-prepare-the-dp-launcher }
 
     Save the following script from the [official example](https://github.com/vllm-project/vllm-ascend/blob/main/examples/external_online_dp/launch_online_dp.py)
     as `launch_online_dp.py` on both nodes, beside the node's `run_dp_template.sh`.
@@ -1093,7 +1093,7 @@ that includes that change to get the optimization with the same serving flags.
     | `$8` | `args.pcp_size` | `--prefill-context-parallel-size` |
     | `$9` | `args.pp_size` | Unused; PP remains `1`. |
 
-    #### 5.2.1.2 Start the Prefill Node
+    #### 5.2.1.2 Start the Prefill Node {: #5212-start-the-prefill-node }
 
     On the Prefill node, save the following script as `run_dp_template.sh`. Set
     `LOCAL_IP`, `NIC_NAME`, and `MODEL_PATH` to the Prefill node's service IP,
@@ -1196,7 +1196,7 @@ that includes that change to get the optimization with the same serving flags.
         --vllm-start-port 7100
     ```
 
-    #### 5.2.1.3 Start the Decode Node
+    #### 5.2.1.3 Start the Decode Node {: #5213-start-the-decode-node }
 
     On the Decode node, save the following script as `run_dp_template.sh`. Set
     `LOCAL_IP`, `NIC_NAME`, and `MODEL_PATH` to the Decode node's service IP,
@@ -1289,7 +1289,7 @@ that includes that change to get the optimization with the same serving flags.
         --vllm-start-port 7100
     ```
 
-    #### 5.2.1.4 Deploy the PD Proxy
+    #### 5.2.1.4 Deploy the PD Proxy {: #5214-deploy-the-pd-proxy }
 
     After all Prefill and Decode engines are ready, run the following command
     in a separate Bash terminal on the Prefill node. Set `P_IP` and `D_IP` to
@@ -1440,7 +1440,7 @@ that includes that change to get the optimization with the same serving flags.
     | Prefill | `<PREFILL_NODE_IP>` | 0, 1 | 4 (TP1 × PCP4) | 7100, 7101 |
     | Decode | `<DECODE_NODE_IP>` | 0-7 | 1 | 7100-7107 |
 
-    #### 5.2.2.1 Prepare the DP Launcher
+    #### 5.2.2.1 Prepare the DP Launcher {: #5221-prepare-the-dp-launcher }
 
     Save the DP launcher from
     [Section 5.2.1.1](#5211-prepare-the-dp-launcher) as `launch_online_dp.py`
@@ -1465,7 +1465,7 @@ that includes that change to get the optimization with the same serving flags.
     `visible_devices`, `vllm_engine_port`, `dp_size`, `dp_rank`,
     `dp_address`, `dp_rpc_port`, `tp_size`, and `pcp_size`.
 
-    #### 5.2.2.2 Start the Prefill Node
+    #### 5.2.2.2 Start the Prefill Node {: #5222-start-the-prefill-node }
 
     On the Prefill node, save the following script as `run_dp_template.sh`.
     Set `LOCAL_IP`, `NIC_NAME`, and `MODEL_PATH` to the Prefill node's service
@@ -1558,7 +1558,7 @@ that includes that change to get the optimization with the same serving flags.
         --vllm-start-port 7100
     ```
 
-    #### 5.2.2.3 Start the Decode Node
+    #### 5.2.2.3 Start the Decode Node {: #5223-start-the-decode-node }
 
     On the Decode node, save the following script as `run_dp_template.sh`.
     Set `LOCAL_IP`, `NIC_NAME`, and `MODEL_PATH` to the Decode node's service
@@ -1657,7 +1657,7 @@ that includes that change to get the optimization with the same serving flags.
         --vllm-start-port 7100
     ```
 
-    #### 5.2.2.4 Deploy the PD Proxy
+    #### 5.2.2.4 Deploy the PD Proxy {: #5224-deploy-the-pd-proxy }
 
     After all ten engines are ready (two Prefill and eight Decode), deploy
     the proxy as described in
@@ -1761,7 +1761,7 @@ Select the tab for the target hardware.
 
 === "950DT products"
 
-    #### 5.3.1 Memcache KV Cache Pool
+    #### 5.3.1 Memcache KV Cache Pool {: #531-memcache-kv-cache-pool }
 
     This example adds a DRAM KV Cache Pool to the two-server DP8 Prefill / DP8
     Decode deployment in [950DT DP8 Prefill and DP8 Decode](#950dt-dp8-prefill-and-dp8-decode). The model layout and ports are
@@ -2081,7 +2081,7 @@ Select the tab for the target hardware.
     Run from `~/dsv41-memcache` instead of `~/dsv41-pd` so that the default
     template is this node's pooled role script.
 
-    ##### 5.3.1.4 Start the Proxy and Verify Pooling
+    ##### 5.3.1.4 Start the Proxy and Verify Pooling {: #5314-start-the-proxy-and-verify-pooling }
 
     Each Prefill and Decode engine reports `Application startup complete.` in
     its terminal when startup is complete. Once all engines are ready, start
@@ -2899,13 +2899,13 @@ Check `GET /health` on every backend API endpoint (`7100-7107` on each
     Start the eight DP8/TP1 Decode engines with the launcher command from
     [Section 5.2.2.3](#5223-start-the-decode-node).
 
-    >On the A2 validation, Decode ran without `--async-scheduling`. With the
-    >Memcache `MultiConnector`, the r207 build with the full 200 GB pool can
-    >finish the KV transfer but stall before decoding when async scheduling is
-    >enabled (the same build with 64 GiB pools, and r198 with 200 GB pools,
-    >both passed with async enabled). If the first decode does not start, omit
-    >`--async-scheduling`. The non-pooled A2 Decode recipe in
-    >[Section 5.2](#52-1p1d-pd-disaggregated-deployment) keeps its setting.
+    > On the A2 validation, Decode ran without `--async-scheduling`: with the
+    > Memcache `MultiConnector`, the r207 build with the full 200 GB pool can
+    > finish the KV transfer but stall before decoding when async scheduling is
+    > enabled (the same build with 64 GiB pools, and r198 with 200 GB pools,
+    > both passed with async enabled). The Decode script below therefore omits
+    > `--async-scheduling`. The non-pooled A2 Decode recipe in
+    > [Section 5.2](#52-1p1d-pd-disaggregated-deployment) keeps its setting.
 
     ##### 5.3.3.4 Startup and Verification
 
@@ -2959,12 +2959,16 @@ Check `GET /health` on every backend API endpoint (`7100-7107` on each
       node. `world_size` is the maximum number of LocalServices, not the DP
       size.
 
-    In the A2 validation (64 GiB L2 and 64 GiB L3 per node), the pooled
-    deployment passed smoke requests and 128K/1K multi-prefix requests at
-    concurrency 30 (160/160 and 120/120). With the L2 budget reduced to 1 GB
-    per worker, the L3 tier was exercised: `get_hits_ssd_total` and
-    `rewarm_total` reached 147,360 while `batch_get_not_found_total` stayed
-    at 0. Higher concurrency and other workloads are not qualified.
+    The A2 validation used the A3 capacities: 200 GiB L2 and 200 GiB L3 per
+    node. The pooled deployment passed smoke requests and 128K/1K
+    multi-prefix requests at concurrency 30 (129/129 and 90/90; QPS 1.0345
+    and 1.0304). The pool reported 400 GiB of DRAM and about 400 GiB of SSD
+    capacity across the two nodes, with 456/456 batch-get hits and no
+    evictions. The same workloads also passed with a conservative 64 GiB L2
+    and 64 GiB L3 configuration; a separate reduced-L2 test on that
+    configuration exercised the L3 tier and reached 147,360 SSD hits with
+    `batch_get_not_found_total` at 0. Higher concurrency and other workloads
+    are not qualified.
 
 ### 5.4 Multi-Node Colocated Deployment
 
@@ -3300,9 +3304,10 @@ For common environment, installation, and parameter issues, refer to the
   validated with W4A8 weights for startup, smoke requests, and 16k-input
   serving only; long-context and high-concurrency performance remain
   unqualified. The A2 Memcache KV Cache Pool variant has been validated with
-  W4A8 weights at 64 GiB L2 and 64 GiB L3 per node for startup, smoke
-  requests, and 128K multi-prefix serving at concurrency 30; the A3-capacity
-  configuration and higher concurrency are not qualified.
+  W4A8 weights at 200 GiB L2 and 200 GiB L3 per node for startup, smoke
+  requests, and 128K multi-prefix serving at concurrency 30; a 64 GiB L2/L3
+  configuration also passed the same workloads. Higher concurrency and other
+  workloads are not qualified.
 - In the A2 PD example, both Prefill and Decode fix the KV cache with
   `--kv-cache-memory-bytes`, so `--gpu-memory-utilization` does not determine
   the KV cache size there.
