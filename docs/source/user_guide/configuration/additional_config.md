@@ -177,6 +177,13 @@ Design / ops (analysis branch): `docs/source/developer_guide/Design_Documents/ru
 | `fuse_qknorm_rope` | bool | `True` | Whether to enable fuse_qknorm_rope pass. If Triton is not in the environment, set it to False. |
 | `fuse_muls_add` | bool | `True` | Whether to enable fuse_muls_add pass.|
 
+**ascend_fusion_config**
+
+| Name | Type | Default | Description |
+| ---- | ---- | ------- | ----------- |
+| `fusion_ops_gmmswigluquant` | bool | `True` | Whether to use the fused `gmmswigluquant` operator in grouped-MoE paths. |
+| `fusion_ops_mhc_boundary` | bool | `False` | Run the DeepSeek V4.1 attention-to-MoE manifold hyper-connection boundary (residual recombination, delayed stream collapse and RMSNorm) as one Triton kernel instead of three operators. Applies on Atlas A3 with BF16 activations, four hyper-connection streams and hidden size at most 8192; other deployments keep the unfused sequence either way. Outputs match the unfused sequence within the BF16 accuracy criteria, and the hyper-connection coefficients are unchanged. |
+
 **ascend_warmup_config**
 
 Both warmups run on a background thread during weight loading. The worker waits for them at the end of model loading, before memory profiling and KV cache allocation.

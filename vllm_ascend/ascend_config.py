@@ -171,7 +171,7 @@ class AscendCompilationConfig:
 
 @config
 class AscendFusionConfig:
-    """Configuration for controlling whether to use a fused operator gmmswigluquant.
+    """Configuration for controlling whether to use fused model-layer operators.
 
     Migrated to ``@config`` (pydantic dataclass): bool field gets lax coercion
     (``"false"``→False) and unknown keys are forbidden (``extra="forbid"``),
@@ -179,6 +179,9 @@ class AscendFusionConfig:
     """
 
     fusion_ops_gmmswigluquant: bool = True
+    # Off until the operator has A3 hardware measurements; the unfused
+    # post/collapse/RMSNorm sequence stays the default boundary.
+    fusion_ops_mhc_boundary: bool = False
 
 
 @config(config=ConfigDict(frozen=True))
@@ -570,7 +573,8 @@ class AscendConfig:
                 "fuse_muls_add": true
             },
             "ascend_fusion_config": {
-                "fusion_ops_gmmswigluquant": true
+                "fusion_ops_gmmswigluquant": true,
+                "fusion_ops_mhc_boundary": false
             },
             "ascend_warmup_config": {
                 "enable_early_kernel_warmup": false,

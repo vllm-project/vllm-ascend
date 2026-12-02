@@ -82,6 +82,7 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
 from vllm_ascend.ops.dsa import AscendDeepseekSparseAttention, DSAModules
 from vllm_ascend.ops.rope_dsv4 import ComplexExpRotaryEmbedding
 from vllm_ascend.ops.triton.fold_indexer_cache import fold_indexer_cache_rows
+from vllm_ascend.ops.triton.mhc_boundary import mhc_boundary_fusion_applies, mhc_boundary_norm
 from vllm_ascend.ops.triton.mul_add import muls_add_triton
 from vllm_ascend.utils import (
     get_rotation_path,
@@ -1056,6 +1057,38 @@ class DeepseekV41DecoderLayer(nn.Module):
             self.engram = AscendEngram(config, quant_config, f"{prefix}.engram")
         else:
             self.engram = None
+        self.mhc_boundary_fusion_configured = self._resolve_mhc_boundary_fusion(vllm_config)
+
+    def _resolve_mhc_boundary_fusion(self, vllm_config: VllmConfig) -> bool:
+        """Return whether this layer's geometry and configuration allow fusion.
+
+        The fused kernel reproduces the post/collapse/RMSNorm sequence, so it
+        applies only where that sequence is exactly what the layer runs, with
+        the dtype, stream count and hidden size the kernel covers.
+        """
+        ascend_config = get_ascend_config()
+        if not ascend_config.ascend_fusion_config.fusion_ops_mhc_boundary:
+            return False
+        if not get_current_hardware_profile().supports(HardwareCapability.MHC_BOUNDARY_FUSION):
+            return False
+        if ascend_config.rl_config.enable_batch_invariant:
+            return False
+        return mhc_boundary_fusion_applies(
+            self.hidden_size,
+            self.hc_mult,
+            vllm_config.model_config.dtype,
+        )
+
+    def _fuse_attention_boundary(self) -> bool:
+        """Return whether this forward can take the fused boundary."""
+        if not self.mhc_boundary_fusion_configured:
+            return False
+        # AscendRMSNorm reserves a bias for every norm when any checkpoint norm
+        # has one, and its forward adds that parameter only after the bias
+        # loader ran, so this is resolved after weight loading rather than in
+        # ``__init__``.
+        norm = self.post_attention_layernorm
+        return getattr(norm, "bias", None) is None or not getattr(norm, "bias_loaded", True)
 
     @staticmethod
     def hc_collapse(x, pre_mix):
@@ -1081,6 +1114,43 @@ class DeepseekV41DecoderLayer(nn.Module):
             post.unsqueeze(0),
             comb.unsqueeze(0),
         ).squeeze(0)
+
+    def hc_attention_boundary(self, x, residual, post, comb, pre_mix):
+        """Update the residual state and build the normalized MoE input.
+
+        Returns the updated state and the MoE input plus the FFN coefficients
+        the next boundary needs, matching the unfused post/collapse/RMSNorm
+        sequence. The fused kernel emits the normalized input directly, so
+        ``hc_pre`` then only supplies the coefficients.
+        """
+        if not self._fuse_attention_boundary():
+            residual = self.hc_post(x, residual, post, comb)
+            collapsed, ffn_post, ffn_comb, ffn_pre = self.hc_pre(
+                residual,
+                self.hc_ffn_fn,
+                self.hc_ffn_scale,
+                self.hc_ffn_base,
+                pre_mix,
+            )
+            return residual, self.post_attention_layernorm(collapsed), ffn_post, ffn_comb, ffn_pre
+
+        residual, normalized = mhc_boundary_norm(
+            x.contiguous(),
+            residual,
+            post,
+            comb,
+            pre_mix,
+            self.post_attention_layernorm.weight,
+            self.norm_eps,
+        )
+        _, ffn_post, ffn_comb, ffn_pre = self.hc_pre(
+            residual,
+            self.hc_ffn_fn,
+            self.hc_ffn_scale,
+            self.hc_ffn_base,
+            pre_mix,
+        )
+        return residual, normalized, ffn_post, ffn_comb, ffn_pre
 
     def write_kv(self, hidden_states, pre_mix, positions, input_ids=None):
         """Project the attention input and write this layer's cache only."""
@@ -1119,17 +1189,14 @@ class DeepseekV41DecoderLayer(nn.Module):
         x = self.self_attn(positions, x, llama_4_scaling)
         if use_sequence_parallel:
             x = sp_reduce_scatter(x)
-        hidden_states = self.hc_post(x, residual, attn_post, attn_comb)
-
-        residual = hidden_states
-        x, ffn_post, ffn_comb, ffn_pre = self.hc_pre(
-            hidden_states,
-            self.hc_ffn_fn,
-            self.hc_ffn_scale,
-            self.hc_ffn_base,
+        hidden_states, x, ffn_post, ffn_comb, ffn_pre = self.hc_attention_boundary(
+            x,
+            residual,
+            attn_post,
+            attn_comb,
             attn_pre,
         )
-        x = self.post_attention_layernorm(x)
+        residual = hidden_states
         x = self.mlp(
             x,
             input_ids=input_ids,

@@ -1,0 +1,11 @@
+pr: 1
+entries:
+  - category: performance
+    text: >-
+      Added the opt-in `ascend_fusion_config.fusion_ops_mhc_boundary` switch (default `false`) for
+      DeepSeek V4.1 with BF16 activations on Atlas A3. When enabled, each layer's attention-to-MoE
+      hyper-connection residual update, stream collapse and RMSNorm run as one kernel instead of
+      three, so every forward launches fewer operators and no longer writes and re-reads the
+      collapsed hidden state per token. Leaving the switch unset keeps the previous behavior.
+    model: DeepSeek-V4.1
+    hardware: [A3]
