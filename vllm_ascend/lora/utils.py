@@ -1,8 +1,13 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
+
 import torch
 import vllm
 from torch import nn
 from transformers import PretrainedConfig
 from vllm.config import LoRAConfig
+from vllm.distributed.utils import divide
 from vllm.lora.layers import (
     ColumnParallelLinearWithLoRA,
     MergedColumnParallelLinearWithLoRA,
@@ -10,6 +15,7 @@ from vllm.lora.layers import (
     RowParallelLinearWithLoRA,
 )
 from vllm.lora.layers.base_linear import BaseLinearLayerWithLoRA
+from vllm.lora.layers.column_parallel_linear import MergedColumnParallelLinearVariableSliceWithLoRA
 from vllm.lora.layers.utils import _not_fully_sharded_can_replace
 from vllm.model_executor.custom_op import maybe_get_oot_by_class
 from vllm.model_executor.layers.linear import (
@@ -24,6 +30,8 @@ from vllm_ascend.lora.fused_moe import (
     AscendFusedMoEWithLoRA,
 )
 from vllm_ascend.ops.linear import AscendQKVParallelLinear
+
+_MINIMAX_M3_QKV_PROJECTIONS = ("q_proj", "k_proj", "v_proj", "index_q_proj", "index_k_proj")
 
 
 def _apply_packed_lora(layer, x: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
@@ -53,6 +61,10 @@ class _PackedLoRAAWeightsMixin(MergedColumnParallelLinearWithLoRA):
         model_config: PretrainedConfig | None = None,
     ) -> None:
         super().create_lora_weights(max_loras, lora_config, model_config)
+        self.lora_a_packed = None
+        self.lora_b_packed = None
+        if lora_config.max_loras != 1:
+            return
         rank = self.lora_a_stacked[0].size(2)
         self.lora_a_packed = torch.zeros(
             max_loras,
@@ -73,6 +85,8 @@ class _PackedLoRAAWeightsMixin(MergedColumnParallelLinearWithLoRA):
 
     def reset_lora(self, index: int) -> None:
         super().reset_lora(index)
+        if self.lora_a_packed is None:
+            return
         self.lora_a_packed[index].zero_()
         self.lora_b_packed[index].zero_()
 
@@ -83,6 +97,8 @@ class _PackedLoRAAWeightsMixin(MergedColumnParallelLinearWithLoRA):
         lora_b: torch.Tensor | list[torch.Tensor],
     ) -> None:
         super().set_lora(index, lora_a, lora_b)
+        if self.lora_a_packed is None:
+            return
         rank = self.lora_a_stacked[0].size(2)
         for slice_index, slice_weight in enumerate(self.lora_a_stacked):
             packed_slice = self.lora_a_packed[index, 0].narrow(0, slice_index * rank, rank)
@@ -133,6 +149,48 @@ class AscendMergedQKVParallelLinearWithLoRA(_PackedLoRAAWeightsMixin, MergedQKVP
             lora_config.max_loras == 1
             and type(source_layer) is AscendQKVParallelLinear
             and len(packed_modules_list) == 3
+        )
+
+
+class MiniMaxM3QKVIndexerWithLoRA(AscendMergedQKVParallelLinearWithLoRA):
+    """Five M3 slices with index_q sharded like KV and index_k replicated."""
+
+    def __init__(self, base_layer):
+        super().__init__(base_layer)
+        self.output_slices = tuple(divide(size, self.tp_size) for size in base_layer.output_sizes)
+        self.output_ids = (*self.output_ids, self.kv_shard_id, 0)
+        self.n_slices = len(self.output_slices)
+
+    @classmethod
+    @_not_fully_sharded_can_replace
+    def can_replace_layer(cls, source_layer, lora_config, packed_modules_list, model_config=None):
+        if tuple(packed_modules_list) != _MINIMAX_M3_QKV_PROJECTIONS or getattr(source_layer, "shard_ids", ()) != (
+            "q",
+            "k",
+            "v",
+            "index_q",
+            "index_k",
+        ):
+            return False
+        # Keep unrelated model selection independent of M3 imports.
+        from vllm_ascend.models.minimax_m3.msa_m3 import AscendMiniMaxM3QKVParallelLinearWithIndexer
+
+        return type(source_layer) is AscendMiniMaxM3QKVParallelLinearWithIndexer
+
+
+class MiniMaxM3DenseQKVWithLoRA(AscendMergedQKVParallelLinearWithLoRA):
+    """Dense M3 attention has three physical slices under the five-item mapping."""
+
+    def set_lora(self, index, lora_a, lora_b):
+        if any(weight is not None for weight in (*lora_a[3:], *lora_b[3:])):
+            raise ValueError("Dense MiniMax M3 attention has no indexer projections.")
+        super().set_lora(index, lora_a[:3], lora_b[:3])
+
+    @classmethod
+    @_not_fully_sharded_can_replace
+    def can_replace_layer(cls, source_layer, lora_config, packed_modules_list, model_config=None):
+        return (
+            tuple(packed_modules_list) == _MINIMAX_M3_QKV_PROJECTIONS and type(source_layer) is AscendQKVParallelLinear
         )
 
 
@@ -199,14 +257,28 @@ class AscendColumnParallelLinearWithLoRA(_SingleLinearLoRAWrapper, ColumnParalle
     base_layer_cls = ColumnParallelLinear
 
 
+class AscendVariableSliceWithLoRA(MergedColumnParallelLinearVariableSliceWithLoRA):
+    """Slice TP-sharded KDA outputs while retaining replicated shards in full."""
+
+    def __init__(self, base_layer):
+        super().__init__(base_layer)
+        # Paired vLLM c410543d9 lacks upstream 4c1ddc6d9f38. Remove this
+        # subclass and register the upstream class once that fix is paired.
+        replicated = getattr(base_layer, "replicated_shard_ids", ())
+        self.output_ids = tuple(0 if i in replicated else self.tp_rank for i in range(self.n_slices))
+
+
 def refresh_all_lora_classes():
     ascend_classes = (
+        AscendVariableSliceWithLoRA,
         AscendRowParallelLinearWithLoRA,
         AscendColumnParallelLinearWithLoRA,
         AscendMergedColumnParallelLinearWithLoRA,
         AscendMergedQKVParallelLinearWithLoRA,
         AscendFusedMoEWithLoRA,
         AscendFusedMoE3DWithLoRA,
+        MiniMaxM3QKVIndexerWithLoRA,
+        MiniMaxM3DenseQKVWithLoRA,
     )
     existing_classes = tuple(cls for cls in vllm.lora.utils._all_lora_classes if cls not in ascend_classes)
     vllm.lora.utils._all_lora_classes = (
