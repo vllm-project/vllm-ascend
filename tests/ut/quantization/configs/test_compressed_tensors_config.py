@@ -1,6 +1,7 @@
 from unittest.mock import MagicMock, patch
 
 import torch
+from compressed_tensors.quantization import QuantizationType
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.linear import RowParallelLinear, UnquantizedLinearMethod
@@ -39,8 +40,6 @@ class TestAscendCompressedTensorsQuanType(TestBase):
         return mock
 
     def _make_mx_quant(self, num_bits=4, dynamic=False):
-        from compressed_tensors.quantization import QuantizationType
-
         mock = MagicMock()
         mock.num_bits = num_bits
         mock.type = QuantizationType.FLOAT
@@ -69,8 +68,6 @@ class TestAscendCompressedTensorsQuanType(TestBase):
         self.assertEqual(result, "W4A8_DYNAMIC")
 
     def test_detect_w4a16(self):
-        from compressed_tensors.quantization import QuantizationType
-
         weight = MagicMock()
         weight.num_bits = 4
         weight.strategy = "group"
@@ -80,8 +77,6 @@ class TestAscendCompressedTensorsQuanType(TestBase):
         self.assertEqual(result, "W4A16")
 
     def test_create_w4a16_scheme_forwards_group_size(self):
-        from compressed_tensors.quantization import QuantizationType
-
         weight = self._make_weight_quant(num_bits=4, strategy="group", dynamic=False, symmetric=True, group_size=128)
         weight.type = QuantizationType.INT
         with patch("vllm_ascend.quantization.methods.get_scheme_class") as get_scheme_class:

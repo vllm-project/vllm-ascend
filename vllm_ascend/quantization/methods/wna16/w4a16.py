@@ -189,7 +189,8 @@ class AscendW4A16FusedMoEMethod(AscendMoEScheme):
 
         if group_size is None:
             vllm_config = get_current_vllm_config()
-            group_size = vllm_config.quant_config.quant_description.get("group_size", 32)
+            quant_desc = getattr(vllm_config.quant_config, "quant_description", None)
+            group_size = quant_desc.get("group_size", 32) if quant_desc is not None else 32
         self.group_size = group_size
 
     def get_weight(
