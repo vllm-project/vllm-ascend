@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """GLM CT loader integration, checkpoint compatibility and expert lookup."""
 
-import re
+import regex as re
 
 from vllm_ascend.quantization.compressed_tensors_packed import unpack_packed_moe_weights
 
