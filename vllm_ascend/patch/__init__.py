@@ -850,6 +850,8 @@
 #       Replace ops.* with the internal implementation of vllm-ascend.
 #       Consume returned RoPE keys for both in-place and out-of-place NPU backends,
 #       using a key-only call to avoid cloning the entire context buffer.
+#       For long, fully sliding-window drafts outside graph capture, compact context
+#       rows evicted from every KV group before projection, norm, RoPE and cache writes.
 #       When the paired vLLM revision provides LiLiCorr, bind its decoder factory to the
 #       Ascend DFlash2 layer while retaining the upstream LiLiCorr head and weight loader.
 #       This binding is applied once per worker before model construction;
