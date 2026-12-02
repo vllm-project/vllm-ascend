@@ -118,6 +118,7 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
             ubatch_runner=ubatch_runner,
         )
         self.breakable_cg_runner: BreakableACLGraphWrapper | None = None
+        self.static_kernel_compile_group: torch.distributed.ProcessGroup | None = None
         self.model_runner = model_runner
         self.update_stream = self.model_runner.update_stream
         expert_offload.prepare_graph_capture(self, super().needs_capture)

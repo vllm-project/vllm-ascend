@@ -1540,6 +1540,18 @@ class TestSubconfigPydanticTypeValidation(TestBase):
     def test_ascend_compilation_config_bool_lax_and_forbid(self):
         cfg = AscendCompilationConfig(enable_npugraph_ex="false")
         self.assertFalse(cfg.enable_npugraph_ex)
+        self.assertFalse(cfg.enable_static_kernel_batch)
+        for value, expected in ((True, True), (False, False), ("true", True), ("false", False)):
+            with self.subTest(value=value):
+                cfg = AscendCompilationConfig(enable_static_kernel_batch=value)
+                self.assertEqual(cfg.enable_static_kernel_batch, expected)
+        with self.assertRaises(ValueError):
+            AscendCompilationConfig(enable_static_kernel_batch="invalid")
+        self.assertIsNone(cfg.static_kernel_compile_port)
+        self.assertEqual(AscendCompilationConfig(static_kernel_compile_port=34011).static_kernel_compile_port, 34011)
+        for port in (0, 65536):
+            with self.subTest(port=port), self.assertRaises(ValueError):
+                AscendCompilationConfig(static_kernel_compile_port=port)
         with self.assertRaises(ValueError):
             AscendCompilationConfig(unknown_key=1)
 

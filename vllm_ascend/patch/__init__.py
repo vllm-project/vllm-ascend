@@ -1300,14 +1300,15 @@
 # ** File: worker/patch_v2_static_kernel.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 # Targets: CudaGraphManager.capture and BreakableCUDAGraphCapture._end_segment.
-# Why: vLLM v0.34.0 lacks the graph warmup hook. Segment optimization still needs a patch.
-# How: wrap the existing warmup input factory and optimize completed graph segments.
+# Why: vLLM v0.34.0 lacks the warmup hook; main's per-descriptor hook does not
+# expose all descriptors for cross-shape collection. Segment optimization still needs a patch.
+# How: wrap the warmup input factory to batch operator dumps before capture,
+# agree on capture plans using a dedicated CPU group, and optimize completed
+# graph segments. Support release factories with warmup flags and main's mode-based callbacks.
 # Related PR: https://github.com/vllm-project/vllm/pull/70190
-# TODO: When upgrading to vLLM v0.35 and dropping v0.34.0 support, remove _wrap_capture
-#       and its registration. Override _warmup_for_capture in AscendGraphManagerMixin.
-#       Call prepare_static_kernels(forward_fn, config) when enable_static_kernel is true
-#       and enable_npugraph_ex is false. Otherwise call super()._warmup_for_capture(forward_fn).
-#       Keep _wrap_end_segment until upstream provides a segment-finalization hook.
+# Future Plan: move per-descriptor warmup into AscendGraphManagerMixin._warmup_for_capture
+# after dropping v0.34.0. Keep the batch wrapper until upstream exposes the full
+# descriptor plan before capture, and _wrap_end_segment until a segment-finalization hook exists.
 #
 # ** 35. File: platform/patch_parallel_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

@@ -6,6 +6,7 @@ import logging
 import os
 import signal
 from collections.abc import Callable
+from typing import Any
 
 import torch
 from vllm import envs
@@ -67,16 +68,19 @@ def initialize_static_kernel_runtime(vllm_config: VllmConfig, *, capture: bool =
     _set_static_kernel_blacklist(list(STATIC_KERNEL_BLACKLIST))
 
 
-def prepare_static_kernels(forward_fn: Callable[[CUDAGraphMode], None], config: AscendCompilationConfig) -> None:
-    from npugraph_ex._acl_concrete_graph.static_kernel import compile_static_kernel
-
-    options = {
+def static_kernel_compile_options(config: AscendCompilationConfig) -> dict[str, Any]:
+    return {
         "force_eager": True,
         "static_kernel_compile": True,
         "super_kernel_optimize": config.enable_super_kernel,
         "super_kernel_optimize_options": {"dcci_after_kernel_end": [".*"]},
         "disable_static_kernel_compile_cache": envs.VLLM_DISABLE_COMPILE_CACHE,
     }
+
+
+def prepare_static_kernels(forward_fn: Callable[[CUDAGraphMode], None], config: AscendCompilationConfig) -> None:
+    from npugraph_ex._acl_concrete_graph.static_kernel import compile_static_kernel
+
     forward_started = False
 
     def collect() -> None:
@@ -85,7 +89,7 @@ def prepare_static_kernels(forward_fn: Callable[[CUDAGraphMode], None], config: 
         forward_fn(CUDAGraphMode.NONE)
         torch.npu.synchronize()
 
-    compile_static_kernel(collect, config=options)
+    compile_static_kernel(collect, config=static_kernel_compile_options(config))
     if not forward_started:
         logger.warning("Static kernel compilation skipped operator collection. Running ordinary graph warmup.")
         forward_fn(CUDAGraphMode.NONE)
