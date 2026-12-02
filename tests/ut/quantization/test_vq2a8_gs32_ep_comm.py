@@ -75,7 +75,7 @@ def selection():
     load_functions(
         "vllm_ascend/ascend_forward_context.py",
         {
-            "gs32_ep_uses_allgather",
+            "is_gs32_ep_enabled",
             "gs32_mc2_enabled",
             "select_moe_comm_method",
             "_select_capacity_and_expert_density_moe_comm_method",
@@ -112,7 +112,9 @@ def test_gs32_mc2_selects_and_registers_the_staged_communicator(selection, tp_si
     assert lookup(select(12, cfg), moe) is selection["MC2CommImpl"].return_value
     assert lookup(select(13, cfg), moe) is selection["AllGatherCommImpl"].return_value
     cfg.scheduler_config.max_num_seqs = 8
-    assert select(9, cfg) == selection["MoECommType"].ALLGATHER
+    assert select(9, cfg) == selection["MoECommType"].MC2
+    assert select(12, cfg) == selection["MoECommType"].MC2
+    assert select(13, cfg) == selection["MoECommType"].ALLGATHER
     cfg.speculative_config = object()
     assert select(1, cfg) == selection["MoECommType"].ALLGATHER
 
@@ -216,13 +218,13 @@ def test_gs32_ep_comm_non_moe_still_has_no_method(selection):
     ],
 )
 def test_gs32_ep_comm_override_requires_both_gs32_and_ep(selection, world, dp, gs32, enabled):
-    assert "gs32_ep_uses_allgather" in selection
-    assert not selection["gs32_ep_uses_allgather"](config(world, dp=dp, gs32=gs32, enabled=enabled))
+    assert "is_gs32_ep_enabled" in selection
+    assert not selection["is_gs32_ep_enabled"](config(world, dp=dp, gs32=gs32, enabled=enabled))
 
 
 @pytest.mark.parametrize("world,dp", [(2, 1), (4, 1), (8, 1), (1, 2), (1, 4)])
 def test_gs32_ep_comm_setup_does_not_construct_unsupported_backends(selection, world, dp):
-    assert "gs32_ep_uses_allgather" in selection
+    assert "is_gs32_ep_enabled" in selection
     selection.update(
         _MoECommMethods={},
         get_current_vllm_config=lambda: config(world, dp=dp),

@@ -366,7 +366,7 @@ def _select_capacity_and_world_size_moe_comm_method(
     return MoECommType.ALLTOALL
 
 
-def gs32_ep_uses_allgather(vllm_config: VllmConfig) -> bool:
+def is_gs32_ep_enabled(vllm_config: VllmConfig) -> bool:
     """Identify whole-expert GS32 EP, whose fallback is AllGather."""
     parallel = vllm_config.parallel_config
     return (
@@ -384,7 +384,7 @@ def gs32_mc2_enabled(vllm_config: VllmConfig) -> bool:
     if additional.get("vq2a8_moe_comm_method", "auto") == "allgather":
         return False
     if (
-        not gs32_ep_uses_allgather(vllm_config)
+        not is_gs32_ep_enabled(vllm_config)
         or getattr(vllm_config, "speculative_config", None) is not None
         or not get_current_hardware_profile().supports(HardwareCapability.MOE_DISPATCH_SHARED_EXPERT_ARGS)
     ):
@@ -428,7 +428,7 @@ def select_moe_comm_method(
     mc2_tokens_capacity = get_mc2_tokens_capacity()
     moe_comm_policy = get_current_hardware_profile().moe_comm_policy
     lora_config = getattr(vllm_config, "lora_config", None)
-    if gs32_ep_uses_allgather(vllm_config):
+    if is_gs32_ep_enabled(vllm_config):
         moe_comm_type = MoECommType.ALLGATHER
         # Ranks share the TP batch size or the coordinated DP maximum,
         # so they make the same choice even when a DP batch is empty.
@@ -437,7 +437,7 @@ def select_moe_comm_method(
             and not is_draft_model
             and num_tokens is not None
             and mc2_tokens_capacity is not None
-            and 0 < num_tokens <= min(mc2_tokens_capacity, vllm_config.scheduler_config.max_num_seqs)
+            and 0 < num_tokens <= mc2_tokens_capacity
         ):
             moe_comm_type = MoECommType.MC2
     elif not vllm_config.parallel_config.enable_expert_parallel or get_ep_group().world_size == 1:
