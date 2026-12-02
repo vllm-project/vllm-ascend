@@ -56,6 +56,8 @@ jobs:
       source_ref: ${{ steps.resolve.outputs.source_ref }}
       publish: ${{ steps.resolve.outputs.publish }}
       publish_authorized: ${{ steps.publish_check.outputs.publish_authorized }}
+      os_filter: ${{ steps.resolve.outputs.os_filter }}
+      module: ${{ steps.resolve.outputs.module }}
       download_path: ${{ steps.resolve.outputs.download_path }}
       blocked: ${{ steps.block_window.outputs.blocked }}
       vllm_ref: ${{ steps.resolve.outputs.vllm_ref }}
@@ -247,6 +249,10 @@ jobs:
           IS_A3_560T="false"
           IS_PRESMOKE_IMAGE="false"
           PUBLISH="false"
+          OS_FILTER="all"
+          NEXT_IS_OS=0
+          MODULE=""
+          NEXT_IS_MODULE=0
           NEXT_IS_BRANCH=0
           NEXT_IS_DOWNLOAD=0
           DOWNLOAD_PATH=""
@@ -290,6 +296,14 @@ jobs:
             elif [ "$NEXT_IS_DOWNLOAD" = "1" ]; then
               DOWNLOAD_PATH="$WORD"
               NEXT_IS_DOWNLOAD=0
+            elif [ "$NEXT_IS_MODULE" = "1" ]; then
+              MODULE="$WORD"
+              NEXT_IS_MODULE=0
+              PENDING_OPTION=""
+            elif [ "$NEXT_IS_OS" = "1" ]; then
+              OS_FILTER="$WORD"
+              NEXT_IS_OS=0
+              PENDING_OPTION=""
             elif [ "$PENDING_OPTION" = "--profile-start-after" ]; then
               PROFILE_OPTIONS_JSON=$(jq -c --arg value "$WORD" '.start_after = $value' <<< "$PROFILE_OPTIONS_JSON")
               PENDING_OPTION=""
@@ -346,6 +360,12 @@ jobs:
               IS_A3_560T="true"
             elif [ "$WORD" = "--presmoke" ]; then
               IS_PRESMOKE_IMAGE="true"
+            elif [ "$WORD" = "--os" ]; then
+              NEXT_IS_OS=1
+              PENDING_OPTION="$WORD"
+            elif [ "$WORD" = "--module" ]; then
+              NEXT_IS_MODULE=1
+              PENDING_OPTION="$WORD"
             elif [ "$WORD" = "--profile" ]; then
               PROFILE_OPTIONS_JSON=$(jq -c '.enabled = true' <<< "$PROFILE_OPTIONS_JSON")
             elif [ "$WORD" = "--profile-with-stack" ]; then
@@ -410,6 +430,25 @@ jobs:
             echo "ERROR: --publish is supported only by /presmoke"
             exit 1
           fi
+          case "$OS_FILTER" in
+            all|ubuntu|openeuler) ;;
+            *)
+              echo "ERROR: --os must be one of: ubuntu, openeuler, all"
+              exit 1
+              ;;
+          esac
+          if [ "$OS_FILTER" != "all" ] && [ "$COMMAND" != "presmoke" ]; then
+            echo "ERROR: --os is supported only by the /presmoke command"
+            exit 1
+          fi
+          if [ -n "$MODULE" ] && [ "$COMMAND" != "presmoke" ]; then
+            echo "ERROR: --module is supported only by the /presmoke command"
+            exit 1
+          fi
+          if [ -n "$MODULE" ] && ! [[ "$MODULE" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
+            echo "ERROR: --module must be a lowercase tag fragment (letters, digits, hyphens)"
+            exit 1
+          fi
 
           if [ -n "$BISECT_GOOD_COMMIT" ] &&
              ! [[ "$BISECT_GOOD_COMMIT" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
@@ -467,6 +506,8 @@ jobs:
             echo "profile_options_json=$PROFILE_OPTIONS_JSON"
             echo "presmoke_image=$IS_PRESMOKE_IMAGE"
             echo "publish=$PUBLISH"
+            echo "os_filter=$OS_FILTER"
+            echo "module=$MODULE"
             echo "vllm_ref=$VLLM_REF"
             echo "bisect_good_commit=$BISECT_GOOD_COMMIT"
             echo "bisect_bad_commit=$BISECT_BAD_COMMIT"
@@ -706,12 +747,17 @@ jobs:
               # Only forward source_ref when set: gh would turn an empty -f value
               # into 'true', which is not a valid ref.
               SOURCE_REF='${{ needs.authorize.outputs.source_ref }}'
-              ARGS=(-f vllm_ascend_branch='${{ needs.authorize.outputs.branch }}' -f chips="$CHIPS" -f isolated_build='true')
+              MODULE='${{ needs.authorize.outputs.module }}'
+              ARGS=(-f vllm_ascend_branch='${{ needs.authorize.outputs.branch }}' -f chips="$CHIPS" -f isolated_build='true' -f os='${{ needs.authorize.outputs.os_filter }}')
               if [ -n "$SOURCE_REF" ]; then
                 ARGS+=(-f "source_ref=$SOURCE_REF")
               fi
               if [ '${{ needs.authorize.outputs.publish }}' = 'true' ]; then
                 ARGS+=(-f publish=true)
+              fi
+              # Only forward module when set: an empty -f value becomes 'true'.
+              if [ -n "$MODULE" ]; then
+                ARGS+=(-f "module=$MODULE")
               fi
               ;;
             a2|a3|a3-560t|a5)
