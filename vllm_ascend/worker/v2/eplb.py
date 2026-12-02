@@ -66,15 +66,12 @@ class AscendEPLBController(EPLBController):
         self.mode = ascend_eplb_config.mode
         # The communicator choice needs one binding class on every EPLB rank,
         # so reach a group consensus before the policy or state is built.
-        if parallel_config.enable_eplb and self.mode != "static":
+        self.eplb_policy = None
+        if self.mode == "static":
+            _clear_auto_selected(parallel_config.eplb_config)
+        elif parallel_config.enable_eplb:
             stair_config = resolve_ascend_eplb_communicator(parallel_config, ascend_eplb_config)
-        else:
-            if self.mode == "static":
-                _clear_auto_selected(parallel_config.eplb_config)
-            stair_config = ascend_eplb_config.stair_config
-        self.eplb_policy = (
-            None if self.mode == "static" else create_eplb_policy(parallel_config.eplb_config.policy, stair_config)
-        )
+            self.eplb_policy = create_eplb_policy(parallel_config.eplb_config.policy, stair_config)
         self._load_collection_phase_matched = True
         self._snapshot: dict[str, Any] | None = None
         self._spec_config: Any | None = None
