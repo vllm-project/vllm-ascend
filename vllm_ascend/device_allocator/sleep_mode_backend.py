@@ -35,32 +35,35 @@ class CaMemBackend(CuMemBackend):
 
     def __init__(self, allocator: Callable[[], CaMemAllocator] | None = None) -> None:
         super().__init__()
-        self._staging_resume = False
+        self.keep_graphs_resident = False
+        self._staged_final: bool | None = None
         self._allocator = allocator or CaMemAllocator.get_instance
 
     def suspend(self, discardable: Collection[int] = ()) -> None:
         self._state = "SUSPENDED"
-        self._allocator().sleep(("weights", "runtime", "cudagraph"), discardable)
+        self._allocator().sleep(
+            ("weights", "runtime", "cudagraph"), discardable, keep_graphs_resident=self.keep_graphs_resident
+        )
 
     def resume(self, tags: list[str] | None = None) -> None:
         self._state = "RESUMING"
         self._allocator().wake_up(tags)
-        if not self._staging_resume:
+        if self._staged_final and any(data.is_asleep for data in self._allocator().pointer_to_data.values()):
+            raise RuntimeError("CaMem still has asleep allocations after staged resume")
+        if self._staged_final is None:
             self._state = "RUNNING"
 
     @contextmanager
     def staged_resume(self, *, final: bool) -> Iterator[None]:
         """Publish readiness after all work in the final restore step succeeds."""
         self._state = "RESUMING"
-        self._staging_resume = True
+        self._staged_final = final
         try:
             yield
             if final:
-                if any(data.is_asleep for data in self._allocator().pointer_to_data.values()):
-                    raise RuntimeError("CaMem still has asleep allocations after staged resume")
                 self._state = "RUNNING"
         finally:
-            self._staging_resume = False
+            self._staged_final = None
 
     def discard(self, tags: tuple[str, ...]) -> None:
         self._state = "SUSPENDED"

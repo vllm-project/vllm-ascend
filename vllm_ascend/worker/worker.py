@@ -399,7 +399,7 @@ class NPUWorker(GPUWorker):
         rl_config = get_ascend_config().rl_config
         cleanup_enabled = rl_config.enabled and rl_config.sleep_mode_extra_cleanup
         if reuse is not None:
-            self.sleep_wakeup_manager.sleep(level, backend=backend, cleanup_communicators=cleanup_enabled)
+            self.sleep_wakeup_manager.sleep(level, backend=backend)
         elif cleanup_enabled:
             # Mark the legacy cleanup pending even if it fails partway through.
             self._extra_cleanup_pending = True

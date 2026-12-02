@@ -13,7 +13,6 @@ import torch
 from vllm.config.compilation import CUDAGraphMode
 
 from vllm_ascend.device_allocator import graph_reuse as module
-from vllm_ascend.device_allocator.camem import ACL_GRAPH_TAG
 from vllm_ascend.device_allocator.graph_reuse import (
     SleepGraphReuse,
     graph_offload_requested,
@@ -66,7 +65,7 @@ def case(monkeypatch):
         ),
     )
     allocator = SimpleNamespace(
-        allocator_and_pools={ACL_GRAPH_TAG: [(SimpleNamespace(id=(0, 7)), object())]},
+        allocator_and_pools={"cudagraph": [(SimpleNamespace(id=(0, 7)), object())]},
         pointer_to_data={},
     )
     monkeypatch.setattr(module.CaMemAllocator, "get_instance", lambda: allocator)
@@ -98,7 +97,7 @@ def test_partial_wake_and_repeated_sleep_are_explicit(case):
     assert reuse.complete_after(["kv_cache"])
     reuse.note_restored(["kv_cache"])
     assert reuse.can_replay((case.group,))
-    reuse.finish(True)
+    reuse.finish()
     assert reuse.state == "READY" and reuse.reuses == 1
     assert reuse.allow_sleep(1)
 
@@ -125,11 +124,11 @@ def test_changed_resource_cannot_replay(case, change):
     elif change == "communicator":
         case.group.device_group = object()
     elif change == "pool":
-        case.allocator.allocator_and_pools[ACL_GRAPH_TAG] = [(SimpleNamespace(id=(0, 8)), object())]
+        case.allocator.allocator_and_pools["cudagraph"] = [(SimpleNamespace(id=(0, 8)), object())]
     elif change == "extra_pool":
-        case.allocator.allocator_and_pools[ACL_GRAPH_TAG].append((SimpleNamespace(id=(0, 8)), object()))
+        case.allocator.allocator_and_pools["cudagraph"].append((SimpleNamespace(id=(0, 8)), object()))
     elif change == "missing_pool":
-        case.allocator.allocator_and_pools.pop(ACL_GRAPH_TAG)
+        case.allocator.allocator_and_pools.pop("cudagraph")
     elif change == "capture_sizes":
         case.config.compilation_config.cudagraph_capture_sizes = [1]
     else:
@@ -156,14 +155,14 @@ def test_parameter_replacement_invalidates(case):
         assert before != graph_resource_signature(case.config, case.runner, ())
 
 
-def test_peer_rejection_forces_fallback_before_cleanup(case, monkeypatch):
+def test_peer_rejection_keeps_graphs_resident(case, monkeypatch):
     monkeypatch.setattr(SleepGraphReuse, "unanimous", staticmethod(lambda local: False))
     reuse = controller(case)
     assert not reuse.prepare_sleep(1, ())
     assert reuse.reason == "peer_not_reusable"
 
 
-def test_inventory_exception_still_votes_for_collective_fallback(case, monkeypatch):
+def test_inventory_exception_votes_against_offload(case, monkeypatch):
     reuse = controller(case)
     votes: list[bool] = []
 
@@ -218,46 +217,39 @@ def test_manager_keeps_communicators_and_skips_capture(case):
     assert manager.graph_reuse.reuses == 1
 
 
-def test_restore_failure_recaptures_without_replaying_old_graph(case):
-    manager = SleepWakeupManager(case.config, object(), lambda: case.runner, graph_reuse_enabled=True)
-    manager.hccl.iter_alive_group_coordinators = lambda: iter(())
-    manager.hccl.release_lifecycle_anchor = MagicMock()
-    manager._discard_sleep_graphs = MagicMock()
-    manager.acl_graph.wakeup = MagicMock()
-    manager.sleep(backend=CaMemBackend())
-    manager.graph_reuse.signature = None
-    manager.graph_reuse.reason = "graph_pool_restore_failed"
-    manager.wakeup()
-    manager._discard_sleep_graphs.assert_called_once_with()
-    manager.acl_graph.wakeup.assert_called_once_with(None)
-    assert manager.graph_reuse.recaptures == 1
-
-
-@pytest.mark.parametrize("fail_graph_restore", [False, True])
-def test_manager_restores_graph_only_after_model_pools(case, fail_graph_restore):
+@pytest.mark.parametrize("failure", ["local_mapping", "peer_mapping", "signature"])
+def test_failed_wake_rejects_inference_without_capture(case, failure):
     manager = SleepWakeupManager(case.config, object(), lambda: case.runner, graph_reuse_enabled=True)
     manager.hccl.iter_alive_group_coordinators = lambda: iter((case.group,))
-    manager.acl_graph.wakeup = MagicMock()
-    manager._discard_sleep_graphs = MagicMock()
+    manager.acl_graph = MagicMock()
     allocator = MagicMock()
     backend = CaMemBackend(lambda: allocator)
     manager.sleep(backend=backend)
-    register = MagicMock()
-    manager.restore_graph_resources(backend, ["weights"], register)
-    allocator.wake_up.assert_called_once_with(["weights"])
+    manager.restore_graph_resources(backend, ["weights"], MagicMock())
     assert backend.state() == "RESUMING"
-    register.assert_not_called()
-    if fail_graph_restore:
-        allocator.wake_up.side_effect = [None, RuntimeError("ACL map failed")]
-    manager.restore_graph_resources(backend, ["kv_cache"], register)
-    assert [call.args[0] for call in allocator.wake_up.call_args_list] == [["weights"], ["kv_cache"], ["cudagraph"]]
-    register.assert_called_once_with()
-    assert backend.state() == "RUNNING"
-    if fail_graph_restore:
-        manager._discard_sleep_graphs.assert_called_once_with()
-        manager.acl_graph.wakeup.assert_called_once_with(None)
+    if failure == "local_mapping":
+        allocator.wake_up.side_effect = RuntimeError("ACL mapping failed")
+    elif failure == "peer_mapping":
+        manager.graph_reuse.unanimous = lambda local: False
     else:
-        manager.acl_graph.wakeup.assert_not_called()
+        case.graph.tasks[0].event = object()
+
+    with pytest.raises(RuntimeError, match="restart all workers"):
+        manager.restore_graph_resources(backend, ["kv_cache"], MagicMock())
+    assert manager.graph_reuse.state == "ERROR"
+    assert backend.state() == "RESUMING"
+    manager.acl_graph.sleep.assert_not_called()
+    manager.acl_graph.wakeup.assert_not_called()
+
+    class Worker:
+        sleep_wakeup_manager = manager
+
+        @serialized_model_execution
+        def execute(self):
+            pytest.fail("entered model execution after failed wake")
+
+    with pytest.raises(RuntimeError, match="ERROR"):
+        Worker().execute()
 
 
 def test_failed_transaction_requires_restart(case):
@@ -282,16 +274,18 @@ def test_sleep_pins_communicator_identity_until_collective_recovery_finishes(cas
     assert reference() is not None
     reuse.note_restored(None)
     assert not reuse.can_replay((case.group,))
-    reuse.finish(False)
+    manager = SleepWakeupManager(case.config, object(), lambda: case.runner, graph_reuse_enabled=True)
+    manager.graph_reuse = reuse
+    manager.shutdown()
     gc.collect()
     assert reference() is None
 
 
 def test_shutdown_closes_reuse_and_retires_graphs(case):
     manager = SleepWakeupManager(case.config, object(), lambda: case.runner, graph_reuse_enabled=True)
-    manager._discard_sleep_graphs = MagicMock()
+    manager.acl_graph.sleep = MagicMock()
     manager.shutdown()
-    manager._discard_sleep_graphs.assert_called_once_with()
+    manager.acl_graph.sleep.assert_called_once_with()
     assert manager.graph_reuse.state == "CLOSED"
     with pytest.raises(RuntimeError, match="worker is closed"):
         manager.graph_reuse.require_healthy()
@@ -347,37 +341,6 @@ def test_model_execution_holds_sleep_transition_lock(case):
     assert not thread.is_alive()
 
 
-@pytest.mark.parametrize("fail_after_execution", [False, True])
-@pytest.mark.parametrize("reuse_enabled", [False, True])
-def test_native_free_failure_closes_inference_without_replay_or_recapture(
-    case, monkeypatch, fail_after_execution, reuse_enabled
-):
-    manager = SleepWakeupManager(case.config, object(), lambda: case.runner, graph_reuse_enabled=reuse_enabled)
-    monkeypatch.setattr(module.CaMemAllocator, "instance", case.allocator)
-    calls = []
-    failure = RuntimeError("CaMem free callback failed; restart the worker")
-    check = MagicMock(side_effect=[None, failure] if fail_after_execution else failure)
-    monkeypatch.setattr("vllm_ascend.device_allocator.sleep_mem_optimized.check_native_free_error", check)
-
-    class Worker:
-        sleep_wakeup_manager = manager
-
-        @serialized_model_execution
-        def execute(self):
-            calls.append("execute")
-
-    worker = Worker()
-    with pytest.raises(RuntimeError, match="restart the worker"):
-        worker.execute()
-    assert calls == (["execute"] if fail_after_execution else [])
-    if reuse_enabled:
-        assert manager.graph_reuse.state == "ERROR"
-        assert manager.graph_reuse.reuses == manager.graph_reuse.recaptures == 0
-    check.side_effect = failure
-    with pytest.raises(RuntimeError, match="Inference is unavailable|restart the worker"):
-        worker.execute()
-
-
 def test_ordinary_inference_does_not_create_a_sleep_allocator(case, monkeypatch):
     monkeypatch.setattr(module.CaMemAllocator, "instance", None)
     create = MagicMock(side_effect=AssertionError("must not instantiate"))
@@ -403,18 +366,19 @@ def test_reuse_uses_the_upstream_opt_in_with_camem(case):
     assert not graph_offload_requested(config)
 
 
-def test_graph_fallback_does_not_tear_down_communicators_when_cleanup_is_disabled(case):
+def test_ineligible_graphs_and_communicators_stay_resident(case):
     manager = SleepWakeupManager(case.config, object(), lambda: case.runner, graph_reuse_enabled=True)
     manager.hccl = MagicMock()
     manager.acl_graph = MagicMock()
-    manager._discard_sleep_graphs = MagicMock()
     case.runner.cudagraph_manager.sleep_reuse_capture_ready = False
-
-    manager.sleep(2, backend=CaMemBackend(), cleanup_communicators=False)
-    manager.wakeup()
-
-    manager._discard_sleep_graphs.assert_called_once()
-    manager.acl_graph.wakeup.assert_called_once_with(None)
+    allocator = MagicMock()
+    backend = CaMemBackend(lambda: allocator)
+    manager.sleep(2, backend=backend)
+    backend.suspend()
+    allocator.sleep.assert_called_once_with(("weights", "runtime", "cudagraph"), (), keep_graphs_resident=True)
+    manager.restore_graph_resources(backend, None, MagicMock())
+    manager.acl_graph.sleep.assert_not_called()
+    manager.acl_graph.wakeup.assert_not_called()
     manager.hccl.sleep.assert_not_called()
     manager.hccl.wakeup.assert_not_called()
-    manager.hccl.release_lifecycle_anchor.assert_not_called()
+    assert manager.graph_reuse.state == "READY"

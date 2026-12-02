@@ -29,7 +29,6 @@ from vllm_ascend.device_allocator.camem import (
     get_pluggable_allocator,
     unmap_and_release,
 )
-from vllm_ascend.device_allocator.graph_reuse import release_aclgraph_pool
 
 
 def dummy_malloc(args):
@@ -133,9 +132,8 @@ class TestCaMem(PytestBase):
 
         allocator.release_pools.assert_called_once_with()
 
-    @pytest.mark.parametrize("graph_first", [False, True], ids=["all-pools", "graph-then-ordinary"])
     @pytest.mark.parametrize("cyclic_pool", [False, True], ids=["refcount", "cyclic-gc"])
-    def test_mixed_pool_release_preserves_allocator_lifetimes(self, monkeypatch, graph_first, cyclic_pool):
+    def test_mixed_pool_release_preserves_allocator_lifetimes(self, monkeypatch, cyclic_pool):
         allocator = CaMemAllocator.get_instance()
         events: list[tuple[str, str] | tuple[str, str, bool]] = []
         owner_refs: list[weakref.ReferenceType[object]] = []
@@ -171,22 +169,12 @@ class TestCaMem(PytestBase):
             {
                 "weights": [entry("w0"), entry("w1")],
                 "kv_cache": [entry("kv")],
-                camem_module.ACL_GRAPH_TAG: [entry("graph")],
+                "cudagraph": [entry("graph")],
             },
         )
         monkeypatch.setattr(allocator, "pointer_to_data", {})
-        monkeypatch.setattr(camem_module, "python_check_free_error", None)
-
-        if graph_first:
-            release_aclgraph_pool(allocator)
-            release_aclgraph_pool(allocator)
-            assert events == [("graph", "pool", True), ("graph", "allocator")]
-            assert len(allocator.allocator_and_pools["weights"]) == 2
-            assert "kv_cache" in allocator.allocator_and_pools
-            events.clear()
-
         allocator.release_pools()
-        expected = 3 if graph_first else 4
+        expected = 4
         assert len(events) == expected * 2
         assert all(event[1:] == ("pool", True) for event in events[:expected])
         assert all(event[1] == "allocator" for event in events[expected:])
@@ -217,11 +205,11 @@ class TestCaMem(PytestBase):
         with allocator.cudagraph_pool() as pool_id, torch.npu.graph(graph, pool=pool_id, stream=stream):
             intermediate = x * 2
             output = intermediate + 3
-        assert len(allocator.allocator_and_pools[camem_module.ACL_GRAPH_TAG]) == 1
+        assert len(allocator.allocator_and_pools["cudagraph"]) == 1
         graph_pointers = (intermediate.data_ptr(), output.data_ptr())
         for cycle in range(10):
             x.fill_(cycle + 1)
-            allocator.sleep(offload_tags=("weights", camem_module.ACL_GRAPH_TAG))
+            allocator.sleep(offload_tags=("weights", "cudagraph"))
             assert all(data.is_asleep for data in allocator.pointer_to_data.values())
             allocator.wake_up()
             graph.replay()
@@ -231,12 +219,11 @@ class TestCaMem(PytestBase):
             assert torch.equal(output.cpu(), torch.full_like(output.cpu(), 2 * (cycle + 1) + 3))
 
         if destroy_asleep:
-            allocator.sleep(offload_tags=("weights", camem_module.ACL_GRAPH_TAG))
+            allocator.sleep(offload_tags=("weights", "cudagraph"))
         graph.reset()
         del graph, output, intermediate
         gc.collect()
-        release_aclgraph_pool(allocator)
-        release_aclgraph_pool(allocator)
+        assert "cudagraph" in allocator.allocator_and_pools
         assert len(allocator.allocator_and_pools["weights"]) == 2
         allocator.wake_up(tags=["weights"])
         assert torch.equal(other.cpu(), torch.full_like(other.cpu(), 7))
@@ -562,16 +549,6 @@ class TestCaMem(PytestBase):
         usage = allocator.get_current_usage()
         assert usage == 300
 
-    def test_wake_uses_npu_cache_api(self, monkeypatch):
-        allocator = CaMemAllocator.get_instance()
-        monkeypatch.setattr(allocator, "pointer_to_data", {})
-        with (
-            patch.object(torch.npu, "empty_cache") as npu_empty_cache,
-            patch.object(torch.accelerator, "empty_cache", side_effect=RuntimeError("not a DeviceAllocator")),
-        ):
-            allocator.wake_up()
-        npu_empty_cache.assert_called_once_with()
-
     def test_cudagraph_pool_reuses_pool_and_restores_tag(self, monkeypatch):
         allocator = CaMemAllocator.get_instance()
         monkeypatch.setattr(allocator, "allocator_and_pools", {})
@@ -598,76 +575,13 @@ class TestCaMem(PytestBase):
             create_pool.assert_called_once_with(create_allocator.return_value._allocator)
             enter_pool.assert_not_called()
 
-    def test_failed_unmap_does_not_mark_allocation_asleep(self, monkeypatch):
+    def test_sleep_keeps_ineligible_graph_pages_mapped(self, monkeypatch):
         allocator = CaMemAllocator.get_instance()
-        data = AllocationData((0, 16, 1000, 0), "scratch")
-        monkeypatch.setattr(allocator, "pointer_to_data", {1000: data})
-        with (
-            patch.object(camem_module, "unmap_and_release", side_effect=RuntimeError("unmap failed")),
-            pytest.raises(RuntimeError, match="unmap failed"),
-        ):
-            allocator.sleep(offload_tags=())
-        assert not data.is_asleep
-
-    def test_failed_restore_keeps_backup_for_retry(self, monkeypatch):
-        allocator = CaMemAllocator.get_instance()
-        backup = torch.zeros(16, dtype=torch.uint8)
-        data = AllocationData((0, 16, 1000, 0), "weights", cpu_backup_tensor=backup, is_asleep=True)
-        monkeypatch.setattr(allocator, "pointer_to_data", {1000: data})
-        with (
-            patch.object(camem_module, "create_and_map"),
-            patch.object(camem_module, "unmap_and_release") as unmap,
-            patch.object(camem_module, "memcpy", return_value=507000),
-        ):
-            with pytest.raises(RuntimeError, match="host-to-device restore failed"):
-                allocator.wake_up(tags=["weights"])
-            unmap.assert_called_once_with(data.handle)
-        assert data.is_asleep
-        assert data.cpu_backup_tensor is backup
-
-    def test_failed_backup_does_not_unmap(self, monkeypatch):
-        allocator = CaMemAllocator.get_instance()
-        data = AllocationData((0, 16, 1000, 0), "weights")
-        monkeypatch.setattr(allocator, "pointer_to_data", {1000: data})
-        with (
-            patch.object(camem_module.torch, "empty", return_value=torch.zeros(16, dtype=torch.uint8)),
-            patch.object(camem_module, "unmap_and_release") as unmap,
-            patch.object(camem_module, "memcpy", return_value=507000),
-        ):
-            with pytest.raises(RuntimeError, match="device-to-host backup failed"):
-                allocator.sleep(offload_tags=("weights",))
-            unmap.assert_not_called()
-        assert not data.is_asleep
-        assert data.cpu_backup_tensor is None
-
-    def test_free_sync_failure_keeps_handle_and_backup(self, monkeypatch):
-        allocator = CaMemAllocator.get_instance()
-        backup = torch.zeros(16, dtype=torch.uint8)
-        data = AllocationData((0, 16, 1000, 42), "weights", cpu_backup_tensor=backup)
-        monkeypatch.setattr(allocator, "pointer_to_data", {1000: data})
-        with (
-            patch.object(torch.npu, "synchronize", side_effect=RuntimeError("sync failed")),
-            pytest.raises(RuntimeError, match="sync failed"),
-        ):
-            allocator.python_free_callback(1000)
-        assert allocator.pointer_to_data[1000] is data
-        assert data.cpu_backup_tensor is backup
-
-    def test_native_free_error_rejects_sleep_and_wake_before_device_work(self, monkeypatch):
-        allocator = CaMemAllocator.get_instance()
-        error = MagicMock(side_effect=RuntimeError("CaMem free callback failed; restart the worker"))
-        monkeypatch.setattr(camem_module, "python_check_free_error", error)
-        with patch.object(torch.npu, "synchronize") as sync:
-            for transition in (allocator.sleep, allocator.wake_up):
-                with pytest.raises(RuntimeError, match="restart the worker"):
-                    transition()
-            sync.assert_not_called()
-
-    def test_graph_pool_release_rejects_live_graph_allocations(self, monkeypatch):
-        allocator = CaMemAllocator.get_instance()
-        data = AllocationData((0, 16, 1000, 42), camem_module.ACL_GRAPH_TAG)
-        monkeypatch.setattr(allocator, "pointer_to_data", {1000: data})
-        monkeypatch.setattr(allocator, "allocator_and_pools", {})
-        monkeypatch.setattr(camem_module, "python_check_free_error", None)
-        with pytest.raises(RuntimeError, match="still have live owners"):
-            release_aclgraph_pool(allocator)
+        graph = AllocationData((0, 16, 1000, 1), "cudagraph")
+        kv = AllocationData((0, 16, 2000, 2), "kv_cache")
+        monkeypatch.setattr(allocator, "pointer_to_data", {1000: graph, 2000: kv})
+        with patch.object(camem_module, "unmap_and_release") as unmap:
+            allocator.sleep(("weights", "runtime", "cudagraph"), keep_graphs_resident=True)
+        unmap.assert_called_once_with(kv.handle)
+        assert not graph.is_asleep and graph.cpu_backup_tensor is None
+        assert kv.is_asleep

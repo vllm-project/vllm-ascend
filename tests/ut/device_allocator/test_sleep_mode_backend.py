@@ -27,7 +27,7 @@ def test_backend_suspend_forwards_discardable(allocator):
 
     backend.suspend({0x1000, 0x2000})
 
-    allocator.sleep.assert_called_once_with(SLEEP_TAGS, {0x1000, 0x2000})
+    allocator.sleep.assert_called_once_with(SLEEP_TAGS, {0x1000, 0x2000}, keep_graphs_resident=False)
     assert backend.state() == "SUSPENDED"
 
 
@@ -36,7 +36,7 @@ def test_backend_suspend_defaults_to_no_discardable(allocator):
 
     backend.suspend()
 
-    allocator.sleep.assert_called_once_with(SLEEP_TAGS, ())
+    allocator.sleep.assert_called_once_with(SLEEP_TAGS, (), keep_graphs_resident=False)
 
 
 def test_backend_resume_and_discard(allocator):
@@ -56,7 +56,7 @@ def test_backend_accepts_allocator_factory(allocator):
 
     backend.suspend({0x1000})
 
-    allocator.sleep.assert_called_once_with(SLEEP_TAGS, {0x1000})
+    allocator.sleep.assert_called_once_with(SLEEP_TAGS, {0x1000}, keep_graphs_resident=False)
 
 
 def test_backend_registered_with_upstream_factory():
@@ -84,10 +84,9 @@ def test_staged_resume_uses_standard_tags_and_defers_running(allocator):
     assert backend.state() == "RESUMING"
     with backend.staged_resume(final=True):
         backend.resume(["kv_cache"])
-        backend.resume(["cudagraph"])
         assert backend.state() == "RESUMING"
     assert backend.state() == "RUNNING"
-    assert allocator.wake_up.call_args_list == [call(["weights"]), call(["kv_cache"]), call(["cudagraph"])]
+    assert allocator.wake_up.call_args_list == [call(["weights"]), call(["kv_cache"])]
 
 
 def test_incomplete_final_resume_stays_unavailable(allocator):
