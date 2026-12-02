@@ -417,6 +417,9 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
             self.config.hidden_size,
             prefix=maybe_prefix(prefix, "lm_head"),
         )
+        from vllm_ascend.ascend_config import get_ascend_config
+
+        self.lm_head.use_deepgemm = get_ascend_config().enable_deepgemm_lmhead
         self.logits_processor = LogitsProcessor(self.config.vocab_size)
         self.set_moe_parameters()
         from vllm_ascend.ascend_forward_context import MoECommType
