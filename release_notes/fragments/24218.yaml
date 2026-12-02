@@ -1,6 +1,0 @@
-pr: 24218
-entries:
-  - category: performance
-    text: Qwen GDN inference on Ascend A5 avoids a gate tensor copy when the model uses eligible packed BF16 projections.
-  - category: bugfix
-    text: Unquantized MTP experts on Ascend A5 fall back to supported communication when the target uses MegaMoe.

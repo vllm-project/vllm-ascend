@@ -568,12 +568,13 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     and mixed_qkvz.stride(-1) == 1
                     and mixed_qkvz.size(-1) == qkv_size + z_size
                     # Triton uses signed 32-bit offsets for packed rows.
-                    and (num_tokens - 1) * mixed_qkvz.stride(0) + mixed_qkvz.size(-1) <= 2**31
+                    and (num_tokens - 1) * mixed_qkvz.stride(0) + mixed_qkvz.size(-1) < 2**31
                     and qkv_size % self.head_v_dim == 0
                     and z_size == (self.num_v_heads // self.tp_size) * self.head_v_dim
                     and self.norm.norm_before_gate
                     and self.norm.group_size is None
                     and self.norm.bias is None
+                    and self.norm.weight is not None
                     and self.norm.weight.stride(-1) == 1
                     and self.norm.activation in ("silu", "swish", "sigmoid")
                 ):
