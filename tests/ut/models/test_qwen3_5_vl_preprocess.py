@@ -18,7 +18,7 @@ import pytest
 import torch
 from PIL import Image
 from vllm.config import VllmConfig, set_current_vllm_config
-from vllm.model_executor.layers.fusion.mm_input_norm import IdentityInputNorm, NormParams
+from vllm.model_executor.layers.fusion.mm_input_norm import IdentityInputNorm, NormParams, build_mm_input_norm
 from vllm.model_executor.models.qwen3_vl import Qwen3_VisionTransformer, Qwen3VLMultiModalProcessor
 
 from vllm_ascend.models import qwen3_5_vl
@@ -129,7 +129,10 @@ def test_image_input_norm_matches_hf_processor(dtype, custom_channels):
     overrides = {} if custom_channels else {"image_mean": [0.5] * C, "image_std": [0.5] * C}
     proc = _make_image_processor(**overrides)
     params = NormParams(proc.image_mean, proc.image_std, proc.rescale_factor)
-    norm = qwen3_5_vl._QwenImageInputNorm(params, torch.device("cpu"))
+    with patch("vllm_ascend.platform.NPUPlatform.check_and_update_config"):
+        config = VllmConfig()
+    with torch.device("cpu"), set_current_vllm_config(config):
+        norm = qwen3_5_vl._QwenImageInputNorm(params)
     pixels = torch.arange(256, dtype=torch.uint8).view(1, 1, 16, 16).expand(1, C, 16, 16).contiguous()
     expected = proc.rescale_and_normalize(
         pixels, proc.do_rescale, proc.rescale_factor, proc.do_normalize, proc.image_mean, proc.image_std
@@ -138,6 +141,18 @@ def test_image_input_norm_matches_hf_processor(dtype, custom_channels):
     torch.testing.assert_close(norm(patches, dtype), expected.flatten(1).to(dtype), rtol=0, atol=0)
     assert norm(patches[:0], dtype).shape == (0, patches.size(1))
     assert not norm.state_dict()
+
+
+def test_image_norm_reads_flag_and_statistics_from_same_config(monkeypatch):
+    primary = _make_image_processor(do_normalize=True, rescale_factor=0.9)
+    fallback = _make_image_processor(do_normalize=False, image_mean=[0.0] * C, image_std=[1.0] * C).to_dict()
+    monkeypatch.setattr(
+        qwen3_5_vl, "get_processor_config", lambda *args, **kwargs: {"image_processor": primary.to_dict()}
+    )
+    config = SimpleNamespace(model="qwen", revision=None, hf_image_processor_config=fallback)
+    assert qwen3_5_vl._get_image_normalization_params(config) == NormParams(
+        list(primary.image_mean), list(primary.image_std), primary.rescale_factor
+    )
 
 
 def test_float32_input_keeps_stock_pipeline():
@@ -456,11 +471,8 @@ class _VisionNormProbe:
         return Qwen3_VisionTransformer.forward(self, *args, **kwargs)
 
 
-def _initialized_norm_probe(monkeypatch, enabled, **processor_config):
+def _initialized_norm_probe(enabled, **processor_config):
     """Run the real Ascend constructor over a small upstream-model stand-in."""
-
-    def build_norm(config):
-        return _CountingNorm() if enabled else IdentityInputNorm()
 
     class ModelBase:
         def __init__(self, *, vllm_config, prefix):
@@ -472,7 +484,11 @@ def _initialized_norm_probe(monkeypatch, enabled, **processor_config):
                     in_channels=C, patch_size=PS, temporal_patch_size=TPS, spatial_merge_size=MS
                 )
             )
-            self.visual = _VisionNormProbe(qwen3_5_vl.build_mm_input_norm(self.model_config))
+            if processor_config:
+                input_norm = build_mm_input_norm(self.model_config)
+            else:
+                input_norm = _CountingNorm() if enabled else IdentityInputNorm()
+            self.visual = _VisionNormProbe(input_norm)
             self.use_data_parallel = False
 
         get_input_modality = _StubVLModel.get_input_modality
@@ -481,14 +497,12 @@ def _initialized_norm_probe(monkeypatch, enabled, **processor_config):
     class Model(_AscendVLPreprocessMixin, ModelBase):
         pass
 
-    if not processor_config:
-        monkeypatch.setattr(qwen3_5_vl, "build_mm_input_norm", build_norm)
     return Model(vllm_config=None, prefix="model")
 
 
 @pytest.mark.parametrize("path", ["image", "video", "raw_image", "graph_image", "graph_video", "graph_raw_image"])
 @pytest.mark.parametrize("enabled", [True, False])
-def test_normalization_through_upstream_vision(monkeypatch, path, enabled):
+def test_normalization_through_upstream_vision(path, enabled):
     """Exercise constructor + preprocessing + real upstream ViT normalization.
 
     Earlier tests replaced _run_visual, hiding v0.32's second normalization.
@@ -496,7 +510,7 @@ def test_normalization_through_upstream_vision(monkeypatch, path, enabled):
     """
     if "raw" in path and not enabled:
         pytest.skip("Raw uint8 offload is only selected with device normalization enabled")
-    model = _initialized_norm_probe(monkeypatch, enabled)
+    model = _initialized_norm_probe(enabled)
     video = "video" in path
     pv_key = "pixel_values_videos" if video else "pixel_values"
     grid_key = "video_grid_thw" if video else "image_grid_thw"
@@ -536,7 +550,7 @@ def test_normalization_through_upstream_vision(monkeypatch, path, enabled):
     ],
 )
 def test_image_normalization_matches_hf_at_patch_embed(
-    monkeypatch, tmp_path, select_for_graph, mean, std, do_normalize, rescale_factor, dtype
+    tmp_path, select_for_graph, mean, std, do_normalize, rescale_factor, dtype
 ):
     proc = _make_image_processor(
         image_mean=[mean] * C, image_std=[std] * C, do_normalize=do_normalize, rescale_factor=rescale_factor
@@ -546,7 +560,7 @@ def test_image_normalization_matches_hf_at_patch_embed(
         config = VllmConfig()
     with set_current_vllm_config(config):
         model = _initialized_norm_probe(
-            monkeypatch, True, model=str(tmp_path), revision=None, hf_image_processor_config=proc.to_dict()
+            True, model=str(tmp_path), revision=None, hf_image_processor_config=proc.to_dict()
         )
     model.visual.dtype = dtype
     pixels = (torch.arange(C * 56 * 56) % 256).to(torch.uint8).reshape(C, 56, 56)
