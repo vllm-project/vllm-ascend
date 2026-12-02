@@ -3185,14 +3185,15 @@ after the existing `--enable-expert-parallel` flag.
     "window_size": 64,
     "step_interval": 128,
     "policy": "stair",
-    "num_redundant_experts": 16
+    "num_redundant_experts": 16,
+    "communicator": "torch_gloo"
 }' \
 ```
 
 - `window_size` sets the number of steps used to measure expert load.
 - `step_interval` sets how often EPLB attempts expert rearrangement using
   that load data.
-- `communicator: "torch_gloo"` explicitly selects PyTorch Gloo on A3.
+- `communicator: "torch_gloo"` explicitly selects PyTorch Gloo.
 - `policy: "stair"` selects Ascend's STAIR expert load-balancing policy.
 - `num_redundant_experts: 16` adds 16 physical experts across the entire EP
   group. Redundant experts use additional device memory, and
