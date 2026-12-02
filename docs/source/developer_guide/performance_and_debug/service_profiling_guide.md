@@ -31,7 +31,7 @@ Two performance collection solutions are provided below: Ascend PyTorch Profiler
 
 No additional packages need to be installed; it can be enabled through command-line configuration. Currently, vLLM enables **Python stack** by default, which can significantly inflate the collected performance data. If you do not wish to collect **python stack**, you can disable it using `torch_profiler_with_stack=false`.
 
-On Ascend, `torch_profiler_with_stack` is mapped to `with_modules` of `torch_npu.profiler`, which records the module hierarchy. The `with_stack` option of `torch_npu.profiler`, which also records operator-level call stacks, stays disabled because of its time overhead. To collect operator call stacks, keep `torch_profiler_with_stack` enabled and additionally pass `--additional-config '{"torch_npu_profiler_with_stack": true}'`.
+On Ascend, `torch_profiler_with_stack` controls module hierarchy collection through `torch_npu.profiler.with_modules`. Operator-level call stacks use `torch_npu.profiler.with_stack` and are disabled by default because of their collection overhead. To enable them by default, keep `torch_profiler_with_stack` enabled and pass `--additional-config '{"torch_npu_profiler_with_stack": true}'`. You can also set `with_stack` for a single session.
 
 ### 1. Preparation for Collection
 
@@ -63,6 +63,16 @@ Send the following request to start the profiling service:
 ```bash
 curl -X POST http://localhost:8080/start_profile
 ```
+
+To collect operator call stacks for one session, send this request:
+
+```bash
+curl -X POST http://localhost:8080/start_profile \
+  -H 'Content-Type: application/json' \
+  -d '{"profiler_kwargs":{"with_stack":true}}'
+```
+
+Set `with_stack` to `false` to turn off operator call stacks for that session. When the next request omits `with_stack`, the startup default applies again. The override leaves module hierarchy collection unchanged.
 
 Send the following request to stop the profiling service:
 
