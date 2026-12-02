@@ -113,6 +113,7 @@ from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import g
 from vllm_ascend.distributed.parallel_state import init_ascend_model_parallel
 from vllm_ascend.observability.runtime_guard.hooks import runtime_guard_idle_step
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
+from vllm_ascend.platform import allows_dcp_kv_interleave_auto_resolution
 from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
 from vllm_ascend.utils import (
     check_ascend_device_type,
@@ -138,7 +139,13 @@ def get_kv_cache_groups(
     vllm_config: VllmConfig,
     kv_cache_spec: dict[str, KVCacheSpec],
 ) -> list[KVCacheGroupSpec]:
-    return get_kv_cache_config_builder(vllm_config).get_kv_cache_groups(vllm_config, kv_cache_spec)
+    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
+
+    builder = get_kv_cache_config_builder(vllm_config)
+    if isinstance(builder, AscendKVCacheConfigBuilder):
+        # Worker memory profiling groups local layers. Keep the global interleave.
+        return builder.get_kv_cache_groups(vllm_config, kv_cache_spec, resolve_dcp_interleave=False)
+    return builder.get_kv_cache_groups(vllm_config, kv_cache_spec)
 
 
 torch._dynamo.trace_rules.clear_lru_cache()  # noqa: E402
@@ -1244,6 +1251,14 @@ class NPUWorker(GPUWorker):
     def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
         """Allocate NPU KV cache with the specified kv_cache_config."""
         speculator = getattr(self.model_runner, "speculator", None)
+        if speculator is not None and allows_dcp_kv_interleave_auto_resolution(self.vllm_config):
+            # EngineCore has published the final interleave. Sync draft config
+            # copies before initializing the KV cache and attention metadata.
+            interleave_size = self.vllm_config.parallel_config.cp_kv_cache_interleave_size
+            for config in (getattr(speculator, "vllm_config", None), getattr(speculator, "draft_vllm_config", None)):
+                if config is not None and config.parallel_config.decode_context_parallel_size > 1:
+                    config.parallel_config.cp_kv_cache_interleave_size = interleave_size
+
         speculative = self.vllm_config.speculative_config
         if (
             speculative is not None

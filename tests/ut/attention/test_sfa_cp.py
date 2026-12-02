@@ -2433,7 +2433,7 @@ def test_sfa_forward_orders_cache_writes_and_collectives(
     impl.has_indexer = True
     impl.skip_topk = impl.use_index_cache = False
     impl.layer_name = "layer"
-    impl._dcp_interleave_size, impl._dcp_index_topk = 1, 1
+    impl._dcp_index_topk = 1
     impl._remap_sparse_indices = Mock(side_effect=lambda indices: indices)
     dcp = SimpleNamespace(world_size=4 if pcp_enabled else 2, unique_name="dcp")
     pcp = SimpleNamespace(world_size=2 if pcp_enabled else 1, unique_name="pcp")
