@@ -410,8 +410,13 @@ def collect_raw_artifacts(
             if not raw_trace_dir.exists() or not any(raw_trace_dir.iterdir()):
                 raise ArtifactError(f"No profiler output in {raw_trace_dir}")
             started_at = time.monotonic()
-            with tarfile.open(archive_path, "w:gz", compresslevel=GZIP_COMPRESSION_LEVEL) as tar:
-                tar.add(raw_trace_dir, arcname=target.name)
+            temporary_path = archive_path.with_name(f"{archive_path.name}.part")
+            try:
+                with tarfile.open(temporary_path, "w:gz", compresslevel=GZIP_COMPRESSION_LEVEL) as tar:
+                    tar.add(raw_trace_dir, arcname=target.name)
+                temporary_path.replace(archive_path)
+            finally:
+                temporary_path.unlink(missing_ok=True)
             target_state.update(
                 archive=str(archive_path.relative_to(root)),
                 size_bytes=archive_path.stat().st_size,
