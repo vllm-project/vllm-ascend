@@ -407,7 +407,9 @@ def _fused_sample_kernel(
 
             if logits_cache_ptr is not None:
                 tl.store(
-                    logits_cache_ptr + req_state_idx * logits_cache_stride_0 + cache_col * logits_cache_stride_1
+                    logits_cache_ptr
+                    + req_state_idx * logits_cache_stride_0
+                    + cache_col * logits_cache_stride_1
                     + offsets,
                     logits,
                     mask=mask & is_valid_req,
