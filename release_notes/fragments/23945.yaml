@@ -1,0 +1,4 @@
+pr: 23945
+entries:
+  - category: bugfix
+    text: Fixed the KV offload MultiConnector handing an empty block list to the connectors that did not serve the request, so the offload scheduler now sees the blocks allocated for the request and can flush a pending store before a reused block is overwritten.
