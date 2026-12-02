@@ -43,6 +43,7 @@ from vllm_ascend.attention.dsa_v1 import (
     build_compressor_metadata_out,
     build_dspark_swa_indices,
     build_vision_bidirectional_swa_indices,
+    get_dspark_num_query_per_req,
 )
 from vllm_ascend.attention.mixed_quant_sparse_flash_mla import (
     mixed_quant_sparse_flash_mla_metadata_fp8,
@@ -128,6 +129,37 @@ def test_build_vision_bidirectional_swa_indices_rejects_oversized_span():
             mm_prefix_ranges={0: [(0, 3)]},
             num_tokens=4,
         )
+
+
+@pytest.mark.parametrize(("anchor_first", "width"), [(True, 128), (False, 256)])
+@pytest.mark.parametrize("logical", [False, True])
+def test_dspark_swa_keeps_last_query_at_alignment_boundary(anchor_first, width, logical):
+    spec = SimpleNamespace(
+        method="dspark",
+        num_speculative_tokens=4,
+        draft_model_config=SimpleNamespace(hf_config=SimpleNamespace(sample_from_anchor=anchor_first)),
+    )
+    queries = get_dspark_num_query_per_req(spec)
+    block_size = 16
+    # Non-identity physical mapping distinguishes slots from logical positions.
+    table = torch.arange(1, 18, dtype=torch.int32).unsqueeze(0)
+    indices, lengths = build_dspark_swa_indices(
+        table,
+        4,
+        124,
+        block_size,
+        torch.tensor([0, queries]),
+        torch.tensor([248 + queries]),
+        queries,
+        use_logical_indices=logical,
+        num_query_per_req=queries,
+    )
+    positions = torch.arange(124, 248 + queries, dtype=torch.int32)
+    expected = positions if logical else positions + block_size
+    assert indices.shape == (queries, 1, width)
+    assert lengths.tolist() == [len(expected)] * queries
+    torch.testing.assert_close(indices[:, 0, : len(expected)], expected.expand(queries, -1))
+    assert torch.all(indices[:, 0, len(expected) :] == -1)
 
 
 @pytest.mark.parametrize("output_arg", ["buffer", "indices_output"])
