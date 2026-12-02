@@ -3161,8 +3161,23 @@ for your hardware and deployment mode.
 - Standard 1P1D on [A3](#deepseek-v41-a3-prefill) or [950DT](#deepseek-v41-950dt-prefill).
 - Memcache 1P1D on [A3](#deepseek-v41-a3-memcache-prefill) or [950DT](#deepseek-v41-950dt-memcache-prefill).
 
-In the `vllm serve` command, insert these options immediately after
-`--enable-expert-parallel`.
+In the `vllm serve` command, add the options for your hardware immediately
+after the existing `--enable-expert-parallel` flag.
+
+**A3**
+
+```shell
+--enable-eplb \
+--eplb-config '{
+    "window_size": 100,
+    "step_interval": 200,
+    "policy": "stair",
+    "num_redundant_experts": 16,
+    "communicator": "torch_gloo"
+}' \
+```
+
+**950DT**
 
 ```shell
 --enable-eplb \
@@ -3174,9 +3189,10 @@ In the `vllm serve` command, insert these options immediately after
 }' \
 ```
 
-- `window_size: 64` records expert load over the last 64 steps.
-- `step_interval: 128` attempts expert rearrangement every 128 steps using
-  the metrics from that window.
+- `window_size` sets the number of steps used to measure expert load.
+- `step_interval` sets how often EPLB attempts expert rearrangement using
+  that load data.
+- `communicator: "torch_gloo"` explicitly selects PyTorch Gloo on A3.
 - `policy: "stair"` selects Ascend's STAIR expert load-balancing policy.
 - `num_redundant_experts: 16` adds 16 physical experts across the entire EP
   group. Redundant experts use additional device memory, and
