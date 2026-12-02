@@ -129,6 +129,7 @@ estimated_times:
   tests/e2e/pull_request/two_card/test_deepseek_multistream_moe.py: 160
   tests/e2e/pull_request/two_card/test_disaggregated_encoder.py: 150
   tests/e2e/pull_request/two_card/test_ec_mooncake_encoder_output.py: 250
+  tests/e2e/pull_request/two_card/test_engram_node_shared.py: 30
   tests/e2e/pull_request/two_card/test_gpt_oss_distributed.py: 160
   tests/e2e/pull_request/two_card/test_hixl_eplb_registration.py: 310
   tests/e2e/pull_request/two_card/test_group_coordinator_destroy_npu.py: 60

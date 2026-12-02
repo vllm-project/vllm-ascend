@@ -60,6 +60,26 @@ def test_a3_config_round_trips_after_serialization():
     assert SharedEngramConfig(**asdict(config)) == config
 
 
+def test_uva_config_round_trips_after_serialization():
+    config = SharedEngramConfig(backend="a5-uva", endpoint="/run/engram/owner.sock", generation="v1", timeout=45)
+    assert SharedEngramConfig(**asdict(config)) == config
+
+
+@pytest.mark.parametrize(
+    "options", [{"endpoint": "host:29500"}, {"generation": ""}, {"timeout": 0}, {"local_comm_res": "ub.json"}]
+)
+def test_uva_config_rejects_incompatible_options(options):
+    values = {"backend": "a5-uva", "endpoint": "/run/engram/owner.sock", "generation": "v1"}
+    with pytest.raises(ValueError):
+        TypeAdapter(SharedEngramConfig).validate_python(values | options)
+
+
+@pytest.mark.parametrize("backend", ["a2", "a3", "a5"])
+def test_network_backends_reject_uva_generation(backend):
+    with pytest.raises(ValueError, match="require the a5-uva backend"):
+        SharedEngramConfig(backend=backend, endpoint="host:29500", generation="v1")
+
+
 @pytest.mark.parametrize("capacity", [65536, 72000, 262144])
 def test_remote_engram_accepts_supported_capacity(capacity):
     assert SharedEngramConfig(backend="a2", endpoint="host:29500", capacity=capacity).capacity == capacity

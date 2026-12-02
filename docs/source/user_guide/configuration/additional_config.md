@@ -374,6 +374,55 @@ An example of additional configuration is as follows:
 }
 ```
 
+### Node-local Engram sharing on Ascend A5
+
+Independently launched DeepSeek-V4.1-Flash instances on one A5 host can share a
+single copy of the MXFP8 Engram codes and E8M0 scales. Enable CPU offload and
+DP shared memory in Engram config. This mode requires TP1/PP1, lazy
+safetensors loading, and sleep mode disabled. Use a data-parallel size
+greater than one and disable elastic expert parallelism. Select `a5-uva` in
+`shared_engram.backend` to register the same host pages with each worker.
+The owner can run without an NPU. The `a5` backend selects [HIXL row transfer](../feature_guide/shared_engram_rdma.md).
+
+| Additional configuration key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `shared_engram.endpoint` | String | Required | Absolute path to the owner's Unix socket for `a5-uva`. |
+| `shared_engram.generation` | String | Required for `a5-uva` | Generation identifier shared by the owner and consumers. |
+| `shared_engram.timeout` | Integer | `1800` | Maximum wait in seconds for an `a5-uva` consumer to attach. |
+
+Start the owner with the local checkpoint directory and a socket inside a
+private directory owned by the serving user.
+
+```bash
+install -d -m 700 /path/to/private-engram-dir
+python -m vllm_ascend.shared_engram --backend a5-uva serve \
+    --model /path/to/checkpoint \
+    --endpoint /path/to/private-engram-dir/owner.sock \
+    --generation run-1
+```
+
+Point each serving instance at the same checkpoint, socket, and generation.
+
+```bash
+vllm serve /path/to/checkpoint \
+    --data-parallel-size 2 \
+    --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
+    --additional-config '{"shared_engram":{"backend":"a5-uva","endpoint":"/path/to/private-engram-dir/owner.sock","generation":"run-1"}}'
+```
+
+Use the same owner CLI with `status` to inspect attached workers or `wait`
+to wait for readiness. Shut down consumers before draining the owner. Graceful worker shutdown
+synchronizes outstanding device reads and releases the table leases.
+Pass `--generation run-1` to `drain` when reusing the socket path across
+deployments. The owner checks the generation and, if supplied with `--model`,
+the checkpoint fingerprint before it stops accepting workers.
+If a worker disconnects without releasing its lease, the owner holds the
+lease until a Linux pidfd reports that the worker has exited. On kernels
+without `SO_PEERPIDFD`, run the owner where consumer PIDs are visible
+(for example, in the host PID namespace) to enable crash recovery.
+If the owner cannot obtain a pidfd, the lease remains in place. In that
+case, stop all consumers before shutting down the owner manually.
+
 ### KV pipeline parallelism (KVPP)
 
 Set `enable_kvpp: true` in `--additional-config` to distribute persistent KV-cache layers across TP and PCP ranks within the same DP replica and PP stage. The group size is TP × PCP: TP4 + PCP2 uses eight ranks, and TP1 + PCP2 also enables KVPP. DP replicas and PP stages use separate groups.

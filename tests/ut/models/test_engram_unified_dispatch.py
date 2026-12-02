@@ -13,7 +13,7 @@ import torch
 ROOT = Path(__file__).resolve().parents[3] / "vllm_ascend/models/deepseek_v41"
 
 
-@pytest.mark.parametrize("backend", [None, "a2", "a3", "a5"])
+@pytest.mark.parametrize("backend", [None, "a2", "a3", "a5", "a5-uva"])
 def test_model_selects_exactly_one_backend(monkeypatch, backend):
     module = ast.parse((ROOT / "model.py").read_text())
     cls = next(n for n in module.body if isinstance(n, ast.ClassDef) and n.name == "DeepseekV41Model")
@@ -41,6 +41,10 @@ def test_model_selects_exactly_one_backend(monkeypatch, backend):
         calls.append("gva")
         return "identity"
 
+    def layout(*args):
+        calls.append("uva")
+        return {"fingerprint": "hash", "tables": {"layer": {"codes": {"name": "weight"}, "scales": {"name": "scale"}}}}
+
     monkeypatch.setattr(rdma, "RemoteReader", create_reader, raising=False)
     monkeypatch.setattr(rdma, "capacity_for_batch", lambda *args: 32, raising=False)
     monkeypatch.setattr(pool, "checkpoint_identity", identity, raising=False)
@@ -56,7 +60,9 @@ def test_model_selects_exactly_one_backend(monkeypatch, backend):
         if backend is None
         else types.SimpleNamespace(
             backend=backend,
-            endpoint="owner:29500",
+            endpoint="/run/engram.sock" if backend == "a5-uva" else "owner:29500",
+            generation="v1",
+            timeout=30,
             capacity=32,
             library_path=None,
             listen_port=None,
@@ -70,6 +76,7 @@ def test_model_selects_exactly_one_backend(monkeypatch, backend):
         engram_weight_root="model",
     )
     vc = types.SimpleNamespace(
+        engram_config=types.SimpleNamespace(dp_shared_memory=True),
         load_config=types.SimpleNamespace(load_format="auto", safetensors_load_strategy="lazy"),
         scheduler_config=types.SimpleNamespace(max_num_batched_tokens=1),
         compilation_config=types.SimpleNamespace(max_cudagraph_capture_size=1),
@@ -78,12 +85,24 @@ def test_model_selects_exactly_one_backend(monkeypatch, backend):
         __package__=package.__name__,
         self=model,
         vllm_config=vc,
-        cpu_offload=True,
+        config=object(),
+        checkpoint_layout=layout,
+        engram_cpu_offload=lambda _: True,
+        resolve_dp_shared_memory=lambda enabled: enabled,
+        EngramLayout=types.SimpleNamespace(from_config=lambda _: model.engram_layout),
         get_ascend_config=lambda: types.SimpleNamespace(shared_engram=config),
         get_tensor_model_parallel_world_size=lambda: 1,
     )
     exec(compile(tree, str(ROOT / "model.py"), "exec"), ns)
-    assert calls == ({None: [], "a2": ["hixl"], "a3": ["gva"], "a5": ["hixl"]}[backend])
+    assert calls == ({None: [], "a2": ["hixl"], "a3": ["gva"], "a5": ["hixl"], "a5-uva": ["uva"]}[backend])
+    assert model.node_shared_engram_weight_names == ({"weight", "scale"} if backend == "a5-uva" else set())
+    if backend == "a5-uva":
+        assert model.engram_node_shared == {
+            "endpoint": "/run/engram.sock",
+            "generation": "v1",
+            "timeout": 30,
+            "fingerprint": "hash",
+        }
     assert (model._engram_remote_reader is not None) == (backend in ("a2", "a5"))
     assert (ns["shared_pool_endpoint"] is not None) == (backend == "a3")
 

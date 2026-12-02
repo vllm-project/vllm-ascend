@@ -457,26 +457,36 @@ class SharedEngramConfig:
     """Shared Engram owner and per-rank receive capacity."""
 
     model_config = ConfigDict(extra="forbid")
-    backend: Literal["a2", "a3", "a5"]
+    backend: Literal["a2", "a3", "a5", "a5-uva"]
     endpoint: str
     capacity: int = 65536
     library_path: str | None = None
     listen_port: int | None = None
     local_comm_res: str | None = None
+    generation: str | None = None
+    timeout: int = 1800
 
     @model_validator(mode="before")
     @classmethod
     def _validate_backend_options(cls, data: Any) -> Any:
         options = data.kwargs if isinstance(data, ArgsKwargs) else data
-        if isinstance(options, dict) and options.get("backend") == "a3":
+        if isinstance(options, dict) and options.get("backend") in ("a3", "a5-uva"):
             # Serialized dataclasses include the other backend's default fields.
             defaults = {"capacity": 65536, "library_path": None, "listen_port": None, "local_comm_res": None}
             if any(name in options and options[name] != default for name, default in defaults.items()):
-                raise ValueError("A3 does not accept A2/A5 shared Engram options")
+                raise ValueError(f"{options['backend'].upper()} does not accept HIXL shared Engram options")
         return data
 
     @model_validator(mode="after")
     def _validate(self):
+        if self.backend == "a5-uva":
+            if not self.endpoint.startswith("/"):
+                raise ValueError("a5-uva endpoint must be an absolute Unix socket path")
+            if not self.generation or self.timeout <= 0:
+                raise ValueError("a5-uva requires a generation and a positive timeout")
+            return self
+        if self.generation is not None or self.timeout != 1800:
+            raise ValueError("shared Engram generation and timeout require the a5-uva backend")
         host, separator, port = self.endpoint.rpartition(":")
         if not separator or not host or not port.isdigit() or not 0 < int(port) < 65536:
             raise ValueError("shared Engram endpoint must be host:port")
@@ -817,6 +827,24 @@ class AscendConfig:
                 raise ValueError("shared_engram requires Engram cpu_offload")
             if vc.load_config.load_format == "dummy" or vc.model_config.enable_sleep_mode:
                 raise ValueError("Shared host Engram does not support dummy loading or sleep mode")
+        if self.shared_engram is not None and self.shared_engram.backend == "a5-uva":
+            if not is_950():
+                raise ValueError("Node-shared MXFP8 Engram requires Ascend A5")
+            if engram_config is None or not engram_config.cpu_offload or not engram_config.dp_shared_memory:
+                raise ValueError("Node-shared Engram requires cpu_offload=true and dp_shared_memory=true")
+            if vc.parallel_config.tensor_parallel_size != 1 or vc.parallel_config.pipeline_parallel_size != 1:
+                raise ValueError("Node-shared Engram currently supports TP1/PP1 full tables")
+            if vc.model_config.enable_sleep_mode:
+                raise ValueError("Node-shared Engram does not support sleep mode")
+            loader_options = vc.load_config.model_loader_extra_config
+            if not isinstance(loader_options, dict):
+                raise ValueError("Node-shared Engram requires model_loader_extra_config to be a dict")
+            if (
+                vc.load_config.load_format not in ("auto", "safetensors")
+                or vc.load_config.safetensors_load_strategy not in (None, "lazy")
+                or loader_options.get("enable_multithread_load")
+            ):
+                raise ValueError("Node-shared Engram requires default lazy safetensors loading")
         if (
             engram_config is not None
             and getattr(engram_config, "cpu_offload", False)
