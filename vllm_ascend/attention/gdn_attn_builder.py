@@ -1814,6 +1814,7 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         num_decode_draft_tokens_cpu: torch.Tensor | None = None,
         fast_build: bool = False,
         num_actual_reqs: int | None = None,
+        gdn_sidecar_targets=None,
     ) -> GDNAttentionMetadata:
         self._ensure_conv_index_buffers()
         self._ensure_conv_output_buffer()
@@ -1824,6 +1825,7 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
             num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
             fast_build=fast_build,
             num_actual_reqs=num_actual_reqs,
+            gdn_sidecar_targets=gdn_sidecar_targets,
         )
         metadata.pcp_context = getattr(common_attn_metadata, "pcp_context", None)
         return metadata
