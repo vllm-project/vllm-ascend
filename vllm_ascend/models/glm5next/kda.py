@@ -428,14 +428,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
 
         projection_size = self.head_dim * self.num_heads
         self.local_projection_size = divide(projection_size, self.tp_size)
-        self._pad_verify_projection = (
-            self.use_recoverssm
-            and num_spec == 5
-            and self.tp_size == 1
-            and self.hidden_size == 4096
-            and self.num_heads == 64
-            and torch.npu.get_device_name(torch.npu.current_device()) == "Ascend950DT_9581"
-        )
+        self._pad_verify_projection = self._supports_padded_verify_projection(num_spec)
         projection_tp_size = self.tp_size
         merged_linear_kwargs = {}
         self.projection_tp: KDAInputProjectionTP | None = None
@@ -570,6 +563,18 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             self._merged_conv_weight = merged
         else:
             self._merged_conv_weight.copy_(merged)
+
+    def _supports_padded_verify_projection(self, num_spec: int) -> bool:
+        return (
+            self.use_recoverssm
+            and num_spec == 5
+            and self.tp_size == 1
+            and self.hidden_size == 4096
+            and self.num_heads == 64
+            and hasattr(torch, "npu")
+            and torch.npu.is_available()
+            and torch.npu.get_device_name(torch.npu.current_device()) == "Ascend950DT_9581"
+        )
 
     def _dt_bias_weight_loader(self, param, loaded_weight):
         shard_size = param.shape[0]

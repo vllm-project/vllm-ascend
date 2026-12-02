@@ -5,7 +5,9 @@
 import tilelang.ascend.language as T
 
 
-def small_batch_program(c, *, reuse_weights=False, batch_gates=False, fast_math=False, precompute_keys=False, page_layout=None):
+def small_batch_program(
+    c, *, reuse_weights=False, batch_gates=False, fast_math=False, precompute_keys=False, page_layout=None
+):
     # Use the hardware FP32 SFU on the measured verify schedules.
     six_token_shape = (c.tokens, c.hidden, c.heads, c.dim) == (6, 4096, 64, 128)
     sfu_precision = "ftz_true" if six_token_shape or fast_math else None
@@ -167,22 +169,35 @@ def small_batch_program(c, *, reuse_weights=False, batch_gates=False, fast_math=
                             window[q, t, j] = cache[q, ac[0] - 1 + t, j]
                 if packed_output_gate:
                     with T.SimdVF():
-                        one = T.simd.vdup(T.float32(1), 'float32')
+                        one = T.simd.vdup(T.float32(1), "float32")
                         for q in T.Serial(3):
                             for j in T.Unroll(2):
-                                kernels = T.simd.alloc_local((4,), 'float32')
+                                kernels = T.simd.alloc_local((4,), "float32")
                                 for tap in T.Unroll(4):
-                                    kernels[tap] = T.simd.vcvt(T.simd.vld(cw[q, tap, j*64], dist='UNPK_B16'), 'float32')
+                                    kernels[tap] = T.simd.vcvt(
+                                        T.simd.vld(cw[q, tap, j * 64], dist="UNPK_B16"), "float32"
+                                    )
                                 for t in T.Serial(L):
-                                    cvreg = T.simd.alloc_local((1,), 'float32')
-                                    cvreg[0] = T.simd.vdup(T.float32(0), 'float32')
+                                    cvreg = T.simd.alloc_local((1,), "float32")
+                                    cvreg[0] = T.simd.vdup(T.float32(0), "float32")
                                     for tap in T.Unroll(4):
-                                        x = T.simd.vcvt(T.simd.vld(window[q,t+tap,j*64],dist='UNPK_B16'), 'float32')
-                                        T.simd.vmula(cvreg[0],x,kernels[tap])
-                                    x = T.simd.vcvt(T.simd.vdiv(cvreg[0],T.simd.vadd(one,T.simd.vexp(T.simd.vneg(cvreg[0]),precision=sfu_precision)),precision=sfu_precision),'bfloat16')
-                                    T.simd.vsts(conv[q,t,j*64],x,dist='PK_B32',extent=64)
-                                    if q==1:
-                                        T.simd.vsts(kg[t,j*64],x,dist='PK_B32',extent=64)
+                                        x = T.simd.vcvt(
+                                            T.simd.vld(window[q, t + tap, j * 64], dist="UNPK_B16"), "float32"
+                                        )
+                                        T.simd.vmula(cvreg[0], x, kernels[tap])
+                                    x = T.simd.vcvt(
+                                        T.simd.vdiv(
+                                            cvreg[0],
+                                            T.simd.vadd(
+                                                one, T.simd.vexp(T.simd.vneg(cvreg[0]), precision=sfu_precision)
+                                            ),
+                                            precision=sfu_precision,
+                                        ),
+                                        "bfloat16",
+                                    )
+                                    T.simd.vsts(conv[q, t, j * 64], x, dist="PK_B32", extent=64)
+                                    if q == 1:
+                                        T.simd.vsts(kg[t, j * 64], x, dist="PK_B32", extent=64)
                 else:
                     with T.SimtVF(threads=128):
                         cv = T.alloc_fragment((3, L, D), "float32")
@@ -190,7 +205,9 @@ def small_batch_program(c, *, reuse_weights=False, batch_gates=False, fast_math=
                             cv[q, t, j] = 0
                         for tap in taps(4):
                             for q, t, j in T.Parallel(3, L, D):
-                                cv[q, t, j] += T.cast(window[q, t + tap, j], "float32") * T.cast(cw[q, tap, j], "float32")
+                                cv[q, t, j] += T.cast(window[q, t + tap, j], "float32") * T.cast(
+                                    cw[q, tap, j], "float32"
+                                )
                         for q, t, j in T.Parallel(3, L, D):
                             conv[q, t, j] = cv[q, t, j] / (1 + T.exp(-cv[q, t, j]))
                 for q in T.Serial(3):
@@ -301,7 +318,7 @@ def small_batch_program(c, *, reuse_weights=False, batch_gates=False, fast_math=
                                 )
                                 T.simd.vsts(decay[t, j * 64], T.simd.vexp(gate, precision=sfu_precision))
                         if packed_output_gate:
-                            bv = T.simd.vcvt(T.simd.vld(beta[t,0],dist="BRC_B16"),"float32")
+                            bv = T.simd.vcvt(T.simd.vld(beta[t, 0], dist="BRC_B16"), "float32")
                         else:
                             bv = T.simd.vld(betaf[t], dist="BRC_B32")
                         bb = T.simd.vdiv(

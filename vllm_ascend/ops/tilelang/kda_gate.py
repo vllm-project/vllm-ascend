@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import tilelang.ascend.language as T
+
 GATE_TILE_ROWS = 32
 
 
@@ -43,5 +44,3 @@ def gate_projection_program(c):
                     T.copy(accum, GG[row : row + tile_rows, column : column + tile_cols])
 
     return main
-
-

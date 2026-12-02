@@ -85,6 +85,19 @@ def relative_error(actual, expected):
     return ((actual.float() - expected.float()).norm() / expected.float().norm().clamp_min(1e-20)).item()
 
 
+def check_errors(errors):
+    for name, limit in (
+        ("in_proj", 0.003),
+        ("gated_norm", 0.012),
+        ("o_proj", 0.012),
+        ("conv", 0.003),
+        ("correction", 0.003),
+        ("kg", 0.003),
+    ):
+        if not errors[name] < limit:
+            raise AssertionError(f"{name}: relative error {errors[name]} exceeds tolerance {limit}")
+
+
 def verify_batch(args, batch, trace, layer, conv_weight, decay, bias, results):
     import torch
     import torch_npu
@@ -123,7 +136,7 @@ def verify_batch(args, batch, trace, layer, conv_weight, decay, bias, results):
     else:
         fused = WholeKDA(layer, batch)
     workspace = fused.allocate(x)
-    projection, normalized, output = workspace[:3]
+    projection, normalized = workspace[:2]
 
     def run():
         return fused(x, metadata, workspace)
@@ -137,13 +150,19 @@ def verify_batch(args, batch, trace, layer, conv_weight, decay, bias, results):
         t.index_fill_(0, ids64, float("nan"))
     torch.npu.synchronize()
     print("LAUNCH", batch, flush=True)
-    run()
+    output = run()
     torch.npu.synchronize()
-    live = [t.index_select(0, ids64) for t in cache]
     active_projection = projection[: x.shape[0], : p0.shape[1]]
-    names = ("in_proj", "gated_norm", "o_proj", "conv", "correction", "kg")
-    outputs = (active_projection, normalized, output[: x.shape[0]], *live)
-    errors = {name: relative_error(t, ref) for name, t, ref in zip(names, outputs, (p0, y0, out0, *gold))}
+
+    def errors_against_reference(actual):
+        live = [t.index_select(0, ids64) for t in cache]
+        names = ("in_proj", "gated_norm", "o_proj", "conv", "correction", "kg")
+        return {
+            name: relative_error(t, ref)
+            for name, t, ref in zip(names, (active_projection, normalized, actual, *live), (p0, y0, out0, *gold))
+        }
+
+    errors = errors_against_reference(output)
     results[batch] = {
         "errors": errors,
         "checkpoint_unchanged": torch.equal(state.index_select(0, ids64), checkpoint),
@@ -151,24 +170,16 @@ def verify_batch(args, batch, trace, layer, conv_weight, decay, bias, results):
     }
     print("CHECK", batch, results[batch], flush=True)
     args.out.write_text(json.dumps(results, indent=2))
-    assert errors["o_proj"] < 0.012
-    assert all(errors[key] < 0.003 for key in ("in_proj", "conv", "correction", "kg"))
+    check_errors(errors)
     assert results[batch]["checkpoint_unchanged"]
     unused = torch.arange(0, pages, 2, device="npu")
     assert not any(t.index_select(0, unused).count_nonzero().item() for t in layer.kv_cache)
 
-    for trial in range(args.stress):
+    for _ in range(args.stress):
         conv.index_copy_(0, ids64, initial)
         for scratch in workspace:
             scratch.fill_(float("nan"))
-        actual = run()
-        assert relative_error(actual, out0) < 0.012, (batch, trial, "o_proj", relative_error(actual, out0))
-        assert relative_error(active_projection, p0) < 0.003 and relative_error(normalized, y0) < 0.012, (
-            batch,
-            trial,
-            "projection workspace",
-        )
-        assert all(relative_error(t.index_select(0, ids64), g) < 0.003 for t, g in zip(cache, gold))
+        check_errors(errors_against_reference(run()))
         assert torch.equal(state.index_select(0, ids64), checkpoint)
     if args.profile:
         with torch_npu.profiler.profile(

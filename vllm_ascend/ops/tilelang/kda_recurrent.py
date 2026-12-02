@@ -5,7 +5,9 @@
 import tilelang.ascend.language as T
 
 
-def small_batch_program(c, *, reuse_weights=False, batch_gates=False, fast_math=False, precompute_keys=False, page_layout=None):
+def small_batch_program(
+    c, *, reuse_weights=False, batch_gates=False, fast_math=False, precompute_keys=False, page_layout=None
+):
     # Use the hardware FP32 SFU on the measured verify schedules.
     six_token_shape = (c.tokens, c.hidden, c.heads, c.dim) == (6, 4096, 64, 128)
     sfu_precision = "ftz_true" if six_token_shape or fast_math else None

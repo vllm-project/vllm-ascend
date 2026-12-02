@@ -89,6 +89,75 @@ def test_glm_kda_backend_declares_pcp_support() -> None:
 
 
 @pytest.mark.parametrize(
+    ("device", "expected"),
+    [(None, False), ("unavailable", False), ("Ascend950PR_958b", False), ("Ascend950DT_9581", True)],
+)
+def test_verify_projection_padding_device_guard(monkeypatch, device, expected):
+    layer = model_kda.Glm5NextLinearAttention.__new__(model_kda.Glm5NextLinearAttention)
+    torch.nn.Module.__init__(layer)
+    layer.use_recoverssm, layer.tp_size, layer.hidden_size, layer.num_heads = True, 1, 4096, 64
+    npu = Mock()
+    npu.is_available.return_value = device != "unavailable"
+    npu.get_device_name.return_value = device
+    if device is None:
+        monkeypatch.delattr(torch, "npu", raising=False)
+    else:
+        monkeypatch.setattr(torch, "npu", npu, raising=False)
+
+    assert layer._supports_padded_verify_projection(5) is expected
+    if device in (None, "unavailable"):
+        npu.current_device.assert_not_called()
+        npu.get_device_name.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "metadata_counts", "enabled", "expected_rows"),
+    [
+        (36, (36, 6, 0, 0), True, 54),
+        (42, (42, 7, 0, 0), True, 54),
+        (48, (48, 8, 0, 0), True, 54),
+        (30, (30, 5, 0, 0), True, 30),  # unmeasured batch
+        (36, (35, 6, 0, 0), True, 36),  # graph padding
+        (36, (36, 7, 0, 0), True, 36),  # partial verify requests
+        (36, (36, 6, 1, 0), True, 36),  # prefill
+        (36, (36, 6, 0, 1), True, 36),  # decode
+        (36, None, True, 36),  # profiling without metadata
+        (36, (36, 6, 0, 0), False, 36),  # ineligible device or model
+    ],
+)
+def test_verify_projection_pads_only_the_merged_gemm(monkeypatch, num_tokens, metadata_counts, enabled, expected_rows):
+    layer = model_kda.Glm5NextLinearAttention.__new__(model_kda.Glm5NextLinearAttention)
+    torch.nn.Module.__init__(layer)
+    layer.prefix, layer.projection_tp, layer._pad_verify_projection = "layer", None, enabled
+    layer.local_projection_size = layer.local_num_heads = layer.head_dim = 1
+    metadata = None
+    if metadata_counts is not None:
+        metadata = Mock(spec=model_kda.GDNAttentionMetadata, pcp_context=None)
+        metadata.num_actual_tokens, metadata.num_spec_decodes, metadata.num_prefills, metadata.num_decodes = (
+            metadata_counts
+        )
+    monkeypatch.setattr(model_kda, "get_forward_context", lambda: SimpleNamespace(attn_metadata={"layer": metadata}))
+    hidden = torch.arange(num_tokens, dtype=torch.float32).unsqueeze(1)
+
+    def project(x):
+        assert x.shape == (expected_rows, 1)
+        torch.testing.assert_close(x[:num_tokens], hidden)
+        assert torch.count_nonzero(x[num_tokens:]) == 0
+        return x.expand(-1, 6), None
+
+    def core(qkv_proj_states, g1, beta, core_attn_out):
+        assert qkv_proj_states.shape == (num_tokens, 3)
+        assert g1.shape == (1, num_tokens, 1, 1)
+        assert beta.shape == (1, num_tokens, 1)
+        core_attn_out.copy_(qkv_proj_states[:, 0].view_as(core_attn_out))
+
+    layer.in_proj_qkvbfg_a, layer._forward_core = project, core
+    layer.f_b_proj = layer.g_b_proj = layer.o_proj = lambda x: (x, None)
+    layer.o_norm = lambda out, gate: out
+    torch.testing.assert_close(layer._forward(hidden, None), hidden)
+
+
+@pytest.mark.parametrize(
     "pcp_size,pcp_rank,is_prefilling,decode_sharded",
     [
         pytest.param(
@@ -117,6 +186,7 @@ def test_kda_pcp_restores_global_order_and_returns_local_output(
     # the variant returning its own output.
     layer._needs_output_buffer = needs_output_buffer
     layer.projection_tp = None
+    layer._pad_verify_projection = False
     layer.is_pcp_decode_sharded = decode_sharded and pcp_size > 1
     layer.local_projection_size = 2
     layer.local_num_heads = 1
@@ -222,6 +292,7 @@ def test_kda_decode_advances_state_when_request_ownership_changes(monkeypatch, r
     layer.is_pcp_decode_sharded = True
     layer.pcp_size, layer.pcp_rank = 2, rank
     layer.projection_tp = None
+    layer._pad_verify_projection = False
     layer.local_projection_size, layer.local_num_heads, layer.head_dim = 2, 1, 2
     layer.in_proj_qkvbfg_a = lambda x: (torch.nn.functional.pad(x, (0, 9)), None)
     layer.f_b_proj = layer.g_b_proj = lambda x: (torch.zeros(x.shape[0], 2), None)
