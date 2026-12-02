@@ -81,13 +81,20 @@ def test_single_worker_preserves_fifo_order():
     assert order == list(range(64))
 
 
-def test_stop_reports_drained_jobs(caplog):
+def test_stop_reports_drained_jobs():
+    import logging
+
+    from ._helpers import capture_logger_text
+
     q = RareLogprobFeedQueue()
     q.start()
     q.submit(lambda: None)
     q.submit(lambda: None)
-    q.stop()
-    assert any("drained 2" in r for r in caplog.messages)
+    with capture_logger_text(
+        "vllm_ascend.observability.runtime_guard.rare_logprob_feed", logging.WARNING
+    ) as buf:
+        q.stop()
+    assert "drained 2" in buf.getvalue()
 
 
 def test_worker_exit_does_not_reset_newer_worker():

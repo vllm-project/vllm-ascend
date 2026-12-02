@@ -99,13 +99,43 @@ def test_json_byte_level_detection():
     assert rare_vocab._is_byte_level_bpe(tokenizer_json_meta={"pre_tokenizer": {"type": "Metaspace"}}) is False
 
 
-def test_mask_chunked_prefill_mismatch_masks_all(caplog):
+def test_mask_chunked_prefill_mismatch_masks_all():
     """G2: shape mismatch must fail closed (all -1) with a warning, not pass rows."""
+    import logging
+
+    from ._helpers import capture_logger_text
+
     ids = torch.tensor([[7, 8], [9, 10]], dtype=torch.int64)
     ns = torch.tensor([2], dtype=torch.int32)  # 1 row vs 2 sampled rows
-    out = RuntimeGuardProcessor._mask_chunked_prefill_tokens(ids, ns)
+    with capture_logger_text(
+        "vllm_ascend.observability.runtime_guard.processor_rare", logging.WARNING
+    ) as buf:
+        out = RuntimeGuardProcessor._mask_chunked_prefill_tokens(ids, ns)
     assert out.tolist() == [[-1, -1], [-1, -1]]
-    assert any("fail-closed" in r for r in caplog.messages)
+    assert "fail-closed" in buf.getvalue()
+
+
+def test_a2a_symbols_missing_warns(monkeypatch):
+    """G10: a future vLLM rename must not silently kill batch-sharded coverage."""
+    import logging
+
+    from ._helpers import capture_logger_text
+
+    import vllm_ascend.observability.runtime_guard.hooks_rare as hooks_rare_mod
+
+    ns: dict = {}
+    exec("def sample(*a, **k):\n    return None\n", ns)  # globals without a2a symbols
+    monkeypatch.setattr(hooks_rare_mod, "GPUModelRunner", SimpleNamespace(sample=ns["sample"]))
+    runner = SimpleNamespace(
+        model=SimpleNamespace(compute_logits=lambda *a, **k: None),
+        runtime_guard=None,
+    )
+    with capture_logger_text(
+        "vllm_ascend.observability.runtime_guard.hooks_rare", logging.WARNING
+    ) as buf:
+        with hooks_rare_mod.wrap_compute_logits_for_pre_sample(runner, None):
+            pass
+    assert "batch-sharded sampling will NOT be covered" in buf.getvalue()
 
 
 def test_mask_chunked_prefill_zeros_num_sampled():

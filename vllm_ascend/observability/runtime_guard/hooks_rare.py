@@ -133,6 +133,15 @@ def wrap_compute_logits_for_pre_sample(runner: Any, peeked_batch: Any) -> Iterat
         for name in all_to_all_names:
             if name in sample_globals and callable(sample_globals[name]):
                 patch_targets.append((name, sample_globals[name]))
+        if not patch_targets:
+            # G10: if vLLM renames the all-to-all symbol again, batch-sharded
+            # sampling silently loses rare_chars coverage (stashing would only
+            # see vocab shards). Make the dead hook observable instead.
+            logger.warning(
+                "[runtime_guard rare] neither %s found in GPUModelRunner.sample "
+                "globals; batch-sharded sampling will NOT be covered (vLLM rename?)",
+                " / ".join(all_to_all_names),
+            )
 
     def _fire(logits: Any) -> None:
         nonlocal fired
