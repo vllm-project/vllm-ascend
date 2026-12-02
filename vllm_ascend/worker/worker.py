@@ -1353,8 +1353,6 @@ class NPUWorker(GPUWorker):
                 logger.debug("Starting torch profiler with trace name: %s", trace_name)
             # Else: profiler already initialized. Restart profiling but keep the
             # original trace name from the first initialization.
-            # vLLM main supports per-session profiler kwargs; the release
-            # wrapper has no slot for them.
             profiler.set_profiler_kwargs(profiler_kwargs)
             profiler.start(delay_iterations=delay_iterations, max_iterations=max_iterations)
         else:
