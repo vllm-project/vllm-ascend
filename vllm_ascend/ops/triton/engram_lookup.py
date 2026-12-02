@@ -162,3 +162,45 @@ def _engram_host_uva_gather_dequant_kernel(
             output + (token * PAD_HEADS + head_local) * WIDTH + col,
             tl.where(owned, result, tl.zeros_like(result)),
         )
+
+
+@triton.jit
+def _engram_fetched_mxfp8_dequant_kernel(
+    values_ptr,
+    scales_ptr,
+    indices_ptr,
+    output_ptr,
+    tokens,
+    values_stride_t,
+    scales_stride_t,
+    indices_stride_t,
+    WIDTH: tl.constexpr,
+    BLOCK_DIM: tl.constexpr,
+    HEADS: tl.constexpr,
+    SF_PACKS: tl.constexpr,
+    GROUP: tl.constexpr,
+):
+    row = tl.program_id(0)
+    token = row // HEADS
+    head = row % HEADS
+    columns = tl.arange(0, BLOCK_DIM)
+    column_valid = columns < WIDTH
+    values = tl.load(
+        values_ptr + token * values_stride_t + head * WIDTH + columns, mask=column_valid, other=0.0
+    ).to(tl.float32)
+
+    scale_group = columns // GROUP
+    packed_scale = tl.load(
+        scales_ptr + token * scales_stride_t + head * SF_PACKS + scale_group // 2,
+        mask=column_valid,
+        other=0,
+    ).to(tl.uint16)
+    scale_byte = tl.where(scale_group % 2 == 0, packed_scale & 0xFF, packed_scale >> 8).to(tl.uint8)
+    scale = _decode_e8m0(scale_byte)
+    valid = tl.load(indices_ptr + token * indices_stride_t + head) >= 0
+    result = (values * scale).to(tl.bfloat16)
+    tl.store(
+        output_ptr + token * HEADS * WIDTH + head * WIDTH + columns,
+        tl.where(valid, result, tl.zeros_like(result)),
+        mask=column_valid,
+    )
