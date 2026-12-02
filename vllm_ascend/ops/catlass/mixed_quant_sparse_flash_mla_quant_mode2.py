@@ -229,6 +229,7 @@ class Sync:
     m_l0b1: object
     m_o16: object
     decode_guard_stored: object
+    query_guard_free: object
     m_p: object
     m_sink: object
     m_l0c_o0: object
@@ -359,6 +360,7 @@ def declare_sync(
         m_l0b1=tla.mutex("smla_l0b1", id=3),
         m_o16=tla.mutex("smla_o16", id=4),
         decode_guard_stored=tla.flag("decode_guard_stored", tla.pipes.VECTOR, tla.pipes.MTE3, id=7),
+        query_guard_free=tla.flag("query_guard_free", tla.pipes.MTE3, tla.pipes.VECTOR, id=7),
         m_p=tla.mutex("smla_p", id=5),
         m_sink=tla.mutex("smla_sink", id=6),
         m_l0c_o0=tla.mutex("smla_l0c_o0", id=7),
@@ -956,6 +958,36 @@ def _store_decode_guard(sync, guard, shared, from_vector):
         _signal_pipe(sync.decode_guard_stored)
         tla.copy(tla.make_tensor(out, view), tla.make_tensor(guard, view))
         _set_both_aiv(from_vector, tla.pipes.MTE3)
+
+
+@tla.jit
+def _reset_query_guard(sync, guard):
+    # The preceding query's DMA must finish before its UB flag is overwritten.
+    with tla.vector():
+        tla.wait_flag(sync.query_guard_free)
+        status = _vector_tensor(guard + 16, VL, 1)
+        with tla.vec.func(mode="simd"):
+            one, _ = tla.update_mask(1, dtype=tla.Int32)
+            status.store(tla.full(0, dtype=tla.Int32), mask=one)
+            tla.local_mem_bar(tla.params.MemType.VEC_STORE, tla.params.MemType.VEC_LOAD)
+
+
+@tla.jit
+def _store_query_guard(sync, guard, shared):
+    # Keep the cheap per-core early exit, but retain which queries need replay.
+    # Publish after the last QK tile, overlapping this DMA with the final PV.
+    with tla.vector():
+        aggregate = _vector_tensor(guard, VL, 1)
+        current = _vector_tensor(guard + 16, VL, 1)
+        with tla.vec.func(mode="simd"):
+            one, _ = tla.update_mask(1, dtype=tla.Int32)
+            aggregate.store(tla.max(aggregate.load(), current.load(), mask=one), mask=one)
+            tla.local_mem_bar(tla.params.MemType.VEC_STORE, tla.params.MemType.VEC_LOAD)
+        layout = _vector_layout(8, 1)
+        out = tla.recast_ptr(shared + 8 * tla.arch.sub_block_idx(), dtype=tla.Int32)
+        _signal_pipe(sync.decode_guard_stored)
+        tla.copy(tla.make_tensor(out, layout), tla.make_tensor(guard + 16, layout))
+        tla.set_flag(sync.query_guard_free)
 
 
 @tla.jit
@@ -2208,6 +2240,7 @@ def _mode2_fixed_tiles(
     pair_descriptors: tla.Constexpr[bool],
     depth_ready=None,
     descriptor_mask: tla.Constexpr[bool] = False,
+    query_guard_data=None,
 ):
     split_first = split_startup
     if tla.const_expr(stream_tiles and masked_cast):
@@ -2357,16 +2390,18 @@ def _mode2_fixed_tiles(
                 score_weights,
                 scale,
                 step == tiles,
-                guard,
+                guard if early_guard else guard + 16,
                 True,
                 first=step == 1,
                 column_sums=column_sums,
                 descriptor_mask=descriptor_mask,
             )
-            if early_guard:
-                if step == tiles:
+            if step == tiles:
+                if early_guard:
                     # With one query per core, the guard is final before the last PV.
                     _store_decode_guard(sync, guard, guard_data, guard_written)
+                else:
+                    _store_query_guard(sync, guard, query_guard_data + task * 16)
         if stream_tiles:
             if carry_next and step == tiles:
                 # The last V tile leaves its RoPE panel free once QK has read it.
@@ -2517,6 +2552,8 @@ def _mode2_query_range(
     pair_descriptors: tla.Constexpr[bool],
     depth_ready=None,
     descriptor_mask: tla.Constexpr[bool] = False,
+    query_guard_data=None,
+    selective_replay: tla.Constexpr[bool] = False,
 ):
     dt = tla.BFloat16
     m = Q_ROWS
@@ -2528,174 +2565,196 @@ def _mode2_query_range(
         if tla.arch.block_idx() % 4 < 3:
             cache_mode = tla.Int32(4)
     for task in tla.range(tla.arch.block_idx(), query_rows, tla.arch.block_num()):
-        seq, visible = _mode2_query_bounds(
-            task,
-            cu_q,
-            used_kv,
-            batch,
-            q_span,
-            table_width,
-            causal,
-            split_startup or (stream_queries and not mixed_kv_cache),
-        )
-        stream_tiles = fixed and stream_queries
-        first_task = tla.arch.block_idx()
-        core_count = tla.arch.block_num()
-        carried = task != first_task if stream_tiles else False
-        carry_next = task + core_count < query_rows if stream_tiles else False
-        slot_base = ((task - first_task) // core_count * (_MODE2_TOPK // KV_BLOCK)) % KV_SLOTS if stream_tiles else 0
-        count = tla.as_numeric(_MODE2_TOPK)
-        if has_topk_length:
-            count = _clamp_row_count(topk[task], _MODE2_TOPK)
-        tiles = (count + KV_BLOCK - 1) // KV_BLOCK
-        tiles = tiles if tiles > 0 else tla.as_numeric(1)
-        prefix = _mode2_query_prefix(bufs, (slot_base + 2) % KV_SLOTS, carried)
-        if not carried:
-            _mode2_fetch_query(sync, q_l1, prefix, q, task)
-        if not column_sums or not carried:
-            _mode2_install_query(sync, bufs, prefix)
-        if not carried:
-            _mode2_load_table(table, block_table, seq, table_width)
-        if fixed:
-            # Replay uses this FP32 tile buffer only after all prefetch banks drain.
-            raw = tla.recast_ptr(bufs.ub_otmp_full, dtype=tla.UInt8)
-            stride = KV_BLOCK // 4 * _MODE2_UB_RECORD_BYTES
-            banks = (raw, raw + stride, raw + 2 * stride, tla.recast_ptr(bufs.ub_kv0, dtype=tla.UInt8))
-            if not carried:
-                _mode2_resolve_query(
-                    sync,
-                    banks,
-                    indices,
-                    table,
-                    resolved,
-                    task * _MODE2_TOPK,
-                    count if has_topk_length else None,
-                    tiles,
-                    visible,
-                    pages,
-                    pair_descriptors,
-                )
-            _csa_init_fixed_decode(sync, bufs, sinks, rows, 0, tla.as_numeric(int(has_sinks)) == 1, guard)
-            _mode2_fixed_tiles(
-                sync,
-                bufs,
-                q,
-                q_l1,
-                kv,
-                resolved,
-                weights,
-                out,
-                lse,
-                guard,
-                softmax_scale,
+        replay = tla.Int32(1)
+        if tla.const_expr(selective_replay):
+            flags = _vector_tensor(tla.recast_ptr(query_guard_data + task * 16, dtype=tla.Int32), 16, 1)
+            replay = flags[0] | flags[8]
+        if replay != 0:
+            seq, visible = _mode2_query_bounds(
                 task,
-                tiles,
-                banks,
-                want_lse,
-                indices,
-                table,
-                block_table,
                 cu_q,
                 used_kv,
                 batch,
                 q_span,
                 table_width,
-                pages,
-                carried,
-                carry_next,
-                task + core_count,
-                slot_base,
-                cache_mode,
                 causal,
-                right_locks,
-                guard_data,
-                guard_written,
-                prob_l0_free,
-                right_ready,
-                right_free,
-                early_guard,
-                stream_tiles,
-                column_sums,
-                split_startup,
-                masked_cast,
-                stream_tiles and not mixed_kv_cache,
-                pair_descriptors,
-                depth_ready,
-                descriptor_mask,
+                split_startup or (stream_queries and not mixed_kv_cache),
             )
-        else:
-            vec_init_from_sinks(sync, bufs, sinks, task, m, rows, dt, has_sinks=int(has_sinks))
-            _mode2_stage_tile(
-                sync,
-                bufs,
-                kv,
-                indices,
-                ids,
-                table,
-                resolved,
-                weights,
-                task * _MODE2_TOPK,
-                _clamp_row_count(count, KV_BLOCK) if has_topk_length else None,
-                visible,
-                pages,
-                0,
-                cache_mode,
+            stream_tiles = fixed and stream_queries
+            first_task = tla.arch.block_idx()
+            core_count = tla.arch.block_num()
+            carried = task != first_task if stream_tiles else False
+            carry_next = task + core_count < query_rows if stream_tiles else False
+            slot_base = (
+                ((task - first_task) // core_count * (_MODE2_TOPK // KV_BLOCK)) % KV_SLOTS if stream_tiles else 0
             )
-            for tile in tla.range(tiles):
-                slot = tile % 2
-                last = tile + 1 == tiles
-                _mode2_qk(sync, bufs, q_l1, slot)
-                if not last:
-                    next_slot = 1 - slot
-                    pos = (tile + 1) * KV_BLOCK
-                    _mode2_stage_tile(
+            count = tla.as_numeric(_MODE2_TOPK)
+            if has_topk_length:
+                count = _clamp_row_count(topk[task], _MODE2_TOPK)
+            tiles = (count + KV_BLOCK - 1) // KV_BLOCK
+            tiles = tiles if tiles > 0 else tla.as_numeric(1)
+            prefix = _mode2_query_prefix(bufs, (slot_base + 2) % KV_SLOTS, carried)
+            if not carried:
+                _mode2_fetch_query(sync, q_l1, prefix, q, task)
+            if not column_sums or not carried:
+                _mode2_install_query(sync, bufs, prefix)
+            if not carried:
+                _mode2_load_table(table, block_table, seq, table_width)
+            if fixed:
+                # Replay uses this FP32 tile buffer only after all prefetch banks drain.
+                raw = tla.recast_ptr(bufs.ub_otmp_full, dtype=tla.UInt8)
+                stride = KV_BLOCK // 4 * _MODE2_UB_RECORD_BYTES
+                banks = (raw, raw + stride, raw + 2 * stride, tla.recast_ptr(bufs.ub_kv0, dtype=tla.UInt8))
+                if not carried:
+                    _mode2_resolve_query(
                         sync,
-                        bufs,
-                        kv,
+                        banks,
                         indices,
-                        ids,
                         table,
                         resolved,
-                        weights + next_slot * KV_BLOCK,
-                        task * _MODE2_TOPK + pos,
-                        _clamp_row_count(count - pos, KV_BLOCK) if has_topk_length else None,
+                        task * _MODE2_TOPK,
+                        count if has_topk_length else None,
+                        tiles,
                         visible,
                         pages,
-                        next_slot,
-                        cache_mode,
+                        pair_descriptors,
                     )
-                _mode2_softmax(sync, bufs, weights + slot * KV_BLOCK, softmax_scale, last, guard, False)
-                wait_p_ready(sync)
-                for seg in static_range(V_SEGS):
-                    iterate_bmm2_seg(
-                        sync,
-                        bufs,
-                        seg,
-                        slot,
-                        m,
-                        dt,
-                        single_p_l1=True,
-                        key_columns=_MODE2_QUERY_DIM,
-                    )
-                iterate_bmm2_fixpipe(sync, bufs, m, start_output=tile == 0)
-                _csa_pv_update(
+                if not early_guard:
+                    _reset_query_guard(sync, guard)
+                _csa_init_fixed_decode(
                     sync,
                     bufs,
-                    out,
-                    lse,
-                    task,
-                    m,
+                    sinks,
                     rows,
                     0,
-                    dt,
-                    tile == 0,
-                    last,
-                    False,
-                    emit_lse=want_lse,
+                    tla.as_numeric(int(has_sinks)) == 1,
+                    guard if early_guard else guard + 16,
                 )
-        if not carry_next:
-            with tla.cube():
-                tla.set_flag(sync.q_l0a_free)
+                _mode2_fixed_tiles(
+                    sync,
+                    bufs,
+                    q,
+                    q_l1,
+                    kv,
+                    resolved,
+                    weights,
+                    out,
+                    lse,
+                    guard,
+                    softmax_scale,
+                    task,
+                    tiles,
+                    banks,
+                    want_lse,
+                    indices,
+                    table,
+                    block_table,
+                    cu_q,
+                    used_kv,
+                    batch,
+                    q_span,
+                    table_width,
+                    pages,
+                    carried,
+                    carry_next,
+                    task + core_count,
+                    slot_base,
+                    cache_mode,
+                    causal,
+                    right_locks,
+                    guard_data,
+                    guard_written,
+                    prob_l0_free,
+                    right_ready,
+                    right_free,
+                    early_guard,
+                    stream_tiles,
+                    column_sums,
+                    split_startup,
+                    masked_cast,
+                    stream_tiles and not mixed_kv_cache,
+                    pair_descriptors,
+                    depth_ready,
+                    descriptor_mask,
+                    query_guard_data,
+                )
+            else:
+                vec_init_from_sinks(sync, bufs, sinks, task, m, rows, dt, has_sinks=int(has_sinks))
+                _mode2_stage_tile(
+                    sync,
+                    bufs,
+                    kv,
+                    indices,
+                    ids,
+                    table,
+                    resolved,
+                    weights,
+                    task * _MODE2_TOPK,
+                    _clamp_row_count(count, KV_BLOCK) if has_topk_length else None,
+                    visible,
+                    pages,
+                    0,
+                    cache_mode,
+                )
+                for tile in tla.range(tiles):
+                    slot = tile % 2
+                    last = tile + 1 == tiles
+                    _mode2_qk(sync, bufs, q_l1, slot)
+                    if not last:
+                        next_slot = 1 - slot
+                        pos = (tile + 1) * KV_BLOCK
+                        _mode2_stage_tile(
+                            sync,
+                            bufs,
+                            kv,
+                            indices,
+                            ids,
+                            table,
+                            resolved,
+                            weights + next_slot * KV_BLOCK,
+                            task * _MODE2_TOPK + pos,
+                            _clamp_row_count(count - pos, KV_BLOCK) if has_topk_length else None,
+                            visible,
+                            pages,
+                            next_slot,
+                            cache_mode,
+                        )
+                    _mode2_softmax(sync, bufs, weights + slot * KV_BLOCK, softmax_scale, last, guard, False)
+                    wait_p_ready(sync)
+                    for seg in static_range(V_SEGS):
+                        iterate_bmm2_seg(
+                            sync,
+                            bufs,
+                            seg,
+                            slot,
+                            m,
+                            dt,
+                            single_p_l1=True,
+                            key_columns=_MODE2_QUERY_DIM,
+                        )
+                    iterate_bmm2_fixpipe(sync, bufs, m, start_output=tile == 0)
+                    _csa_pv_update(
+                        sync,
+                        bufs,
+                        out,
+                        lse,
+                        task,
+                        m,
+                        rows,
+                        0,
+                        dt,
+                        tile == 0,
+                        last,
+                        False,
+                        emit_lse=want_lse,
+                    )
+            if not carry_next:
+                with tla.cube():
+                    tla.set_flag(sync.q_l0a_free)
+
+    if tla.const_expr(fixed and not early_guard):
+        with tla.vector():
+            tla.wait_flag(sync.query_guard_free)
 
 
 @tla.jit
@@ -2792,7 +2851,8 @@ def sparse_flash_mla_quant_mode2_kernel(
         for _ in static_range(KV_SLOTS):
             _set_both_aiv(sync.kv_l1_free, tla.pipes.MTE1)
 
-    guard = tla.allocate(64, tla.Int32, tla.AddressSpace.ub, 256)
+    # Both the aggregate and the offset query flag use full-vector UB loads.
+    guard = tla.allocate(2 * VL, tla.Int32, tla.AddressSpace.ub, 256)
     right_locks = (tla.mutex("mode2_raw_right_even", id=13), tla.mutex("mode2_raw_right_odd", id=14))
     high_single_wave = early_guard and not split_startup and not has_topk_length
     depth_ready = tla.cross_flag("mode2_wide_initial", mode=4) if high_single_wave else None
@@ -2811,6 +2871,10 @@ def sparse_flash_mla_quant_mode2_kernel(
             guard_view.store(tla.full(0, dtype=tla.Int32))
             tla.local_mem_bar(tla.params.MemType.VEC_STORE, tla.params.MemType.VEC_LOAD)
     guard_data = guard_ws.ptr + tla.arch.block_idx() * 16
+    query_guard_data = guard_ws.ptr + tla.arch.block_num() * 16
+    if not early_guard:
+        with tla.vector():
+            tla.set_flag(sync.query_guard_free)
     # The allocation keeps its padded shape across graph replays, while the
     # device offsets delimit the current live query prefix. Never interpret
     # trailing PCP rows as extra queries of the last request.
@@ -2861,14 +2925,15 @@ def sparse_flash_mla_quant_mode2_kernel(
         pair_descriptors,
         depth_ready,
         descriptor_mask,
+        query_guard_data,
     )
     if not early_guard or tla.arch.block_idx() >= live_query_rows:
         _store_decode_guard(sync, guard, guard_data, guard_written)
     _wait_decode_guard(guard_written, guard_visible)
     flags = _vector_tensor(tla.recast_ptr(guard_data, dtype=tla.Int32), 16, 1)
     if flags[0] | flags[8] != 0:
-        # The fixed exponent is safe for |score| <= 32. Replay this core's
-        # query range with online softmax when any live score exceeds the bound.
+        # The fixed exponent is safe for |score| <= 32. Multi-query cores
+        # replay only flagged queries; unaffected queries keep their fast result.
         _mode2_query_range(
             sync,
             bufs,
@@ -2913,6 +2978,8 @@ def sparse_flash_mla_quant_mode2_kernel(
             False,
             False,
             False,
+            query_guard_data=query_guard_data,
+            selective_replay=not early_guard,
         )
     _mode2_zero_padded_rows(sync, bufs, out, lse, live_query_rows, query_rows, want_lse)
 
@@ -3016,7 +3083,7 @@ def _run_quant_mode2(
     # All bytes of the invalid descriptor are 0xff. The record pack can
     # test its highest byte directly when live physical rows stay below it.
     descriptor_mask = (mixed_kv_cache or bypass_kv_cache) and kv.shape[0] * _MODE2_PAGE_SIZE <= 0xFF000000
-    guard_ws = torch.empty((blocks, 16), dtype=torch.float32, device=device)
+    guard_ws = torch.empty((blocks + rows, 16), dtype=torch.float32, device=device)
     inputs = (
         q,
         kv.view(torch.uint8),

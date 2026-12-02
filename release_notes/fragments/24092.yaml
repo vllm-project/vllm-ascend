@@ -9,6 +9,9 @@ entries:
       changes the indexer quantization and scale-cache format.
       Compatible layers share indexer scheduling work within each forward;
       PCP query and batch buckets also reduce recompilation for chunk tails.
+      With CATLASS sparse attention enabled, prefill numerical fallback replays
+      only queries that need stable softmax, avoiding redundant work for
+      unaffected queries on the same core.
   - category: dependency
     text: >-
       The catlass extra now installs ascend-catlass==2.3.0 for the new lightning
