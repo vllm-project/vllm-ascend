@@ -1135,7 +1135,7 @@ Use the proxy paired with the actual connector, rather than choosing it by hardw
 | Connector | Request Order | Proxy | Scope |
 |-----------|---------------|-------|-------|
 | `MooncakeConnectorV1` | Proxy calls P, then D; D pulls KV. | `load_balance_proxy_server_example.py` | A2 PD recipe in [Section 5.6](#56-prefill-decode-disaggregation-a2) |
-| `MooncakeConnectorV2` | Proxy calls P, then D; D pulls KV. | `load_balance_proxy_server_example.py` | A3 PD recipe in [Section 5.4](#54-prefill-decode-disaggregation-a3) and 950DT W4A8C8 unequal-TP recipe in [Section 5.5](#55-prefill-decode-disaggregation-950dt-products) |
+| `MooncakeConnectorV2` | Proxy calls P, then D; D pulls KV. | `load_balance_proxy_server_example.py` | A3 PD recipe in [Section 5.4](#54-prefill-decode-disaggregation-a3) and 950DT W4A8C8 unequal-TP recipe in [Section 5.5](#55-prefill-decode-disaggregation-950dt-products), including their pooled variants in [Section 5.8](#58-pooled-prefill-decode-disaggregation-950dt-products) and [Section 5.9](#59-pooled-prefill-decode-disaggregation-a3) |
 
 Equal TP sizes do not make these connectors interchangeable. For unequal TP, verify the direction, divisibility, replicated KV heads, hybrid state layout, and quantization support of the selected implementation. The A3 example uses TP8-to-TP4, while both 950DT examples use TP8-to-TP2. These examples document only the listed ratios and directions. Use scripts from the same vLLM-Ascend revision as the serving stack.
 
@@ -1453,13 +1453,14 @@ The example contributes `1GB` of host DRAM per LocalService instance. Size this 
 
 #### 5.9.2 Configure Prefill and Decode
 
-Reuse the P and D launchers from [Section 5.4](#54-prefill-decode-disaggregation-a3), including their local prefix cache settings. Before running `vllm serve`, export the absolute path to the LocalService configuration in each environment:
+Reuse the P and D launchers from [Section 5.4](#54-prefill-decode-disaggregation-a3), including their local prefix cache settings. Before running `vllm serve`, export the absolute path to the LocalService configuration and synchronize the cache hash seed in each environment:
 
 ```bash
 export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
+export PYTHONHASHSEED=0
 ```
 
-Replace each script's `--kv-transfer-config` JSON with the corresponding block below. Mooncake V1 transfers the current request's KV to Decode. Prefill queries and populates the shared MemCache pool through AscendStore. The lookup identifiers distinguish the two AscendStore instances on the same host.
+Replace each script's `--kv-transfer-config` JSON with the corresponding block below. Mooncake V2 transfers the current request's KV to Decode. Prefill queries and populates the shared MemCache pool through AscendStore. The lookup identifiers distinguish the two AscendStore instances on the same host.
 
 === "Prefill"
 
@@ -1705,6 +1706,8 @@ The table summarizes the deployment examples in [Section 5](#5-online-service-de
 | [5.6 A2 PD](#56-prefill-decode-disaggregation-a2) | Decode | 8 | 8 | 1/1 | 133120 | 200 | 300 | 3 | On |
 | [5.8 950DT W4A8C8 pooled PD](#58-pooled-prefill-decode-disaggregation-950dt-products) | Prefill | 8 | 8 | 1/1 | 133120 | 64 | 20480 | 3 | On |
 | [5.8 950DT W4A8C8 pooled PD](#58-pooled-prefill-decode-disaggregation-950dt-products) | Decode | 8 | 2 | 4/4 | 133120 | 100 per DP | 300 per DP | 3 | On |
+| [5.9 A3 pooled PD](#59-pooled-prefill-decode-disaggregation-a3) | Prefill | 8 | 8 | 1/1 | 133120 | 64 | 20480 | 3 | On |
+| [5.9 A3 pooled PD](#59-pooled-prefill-decode-disaggregation-a3) | Decode | 8 | 4 | 2/2 | 133120 | 100 per DP | 300 per DP | 3 | On |
 
 ### 9.2 Tuning Guidelines
 
