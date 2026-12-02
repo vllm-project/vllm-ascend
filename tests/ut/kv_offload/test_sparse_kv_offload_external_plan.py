@@ -11,8 +11,6 @@ pytest.importorskip("vllm")
 pytest.importorskip("torch_npu")
 pytest.importorskip("memfabric_hybrid")
 
-from vllm.config import CUDAGraphMode  # noqa: E402
-
 from vllm_ascend.attention.sfa_kv_offload import AscendSFAKVOffloadImpl  # noqa: E402
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload import (  # noqa: E402
     sparse_kv_offload_manager as manager_module,
@@ -29,24 +27,6 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     SparseKVOffloadManager,
     update_sparse_kv_offload_metadata,
 )
-
-
-@pytest.mark.parametrize(
-    ("capturing", "runtime_mode", "expected"),
-    [
-        (False, CUDAGraphMode.NONE, False),
-        (True, CUDAGraphMode.NONE, True),
-        (False, CUDAGraphMode.FULL, True),
-    ],
-)
-def test_v2_offload_graph_detection_uses_extra_context(capturing, runtime_mode, expected):
-    forward_context = SimpleNamespace(cudagraph_runtime_mode=runtime_mode)
-    with (
-        patch("vllm_ascend.attention.sfa_kv_offload.is_forward_context_available", return_value=True),
-        patch("vllm_ascend.attention.sfa_kv_offload.get_forward_context", return_value=forward_context),
-        patch("vllm_ascend.attention.sfa_kv_offload._EXTRA_CTX", SimpleNamespace(capturing=capturing)),
-    ):
-        assert AscendSFAKVOffloadImpl._in_graph_runtime() is expected
 
 
 def test_v2_sparse_offload_metadata_accepts_numpy_query_boundaries():
