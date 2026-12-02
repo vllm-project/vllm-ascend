@@ -13,7 +13,7 @@ from vllm_ascend.ascend_config import (
     AscendConfig,
     FinegrainedTPConfig,
     SparseKVOffloadConfig,
-    _move_vocab_tp_to_upstream,
+    _validate_upstream_vocab_tp,
 )
 from vllm_ascend.ops.vocab_parallel_embedding import (
     AscendLogitsProcessor,
@@ -22,67 +22,48 @@ from vllm_ascend.ops.vocab_parallel_embedding import (
 )
 
 
-def test_old_vllm_keeps_ascend_vocabulary_config():
-    ascend = AscendConfig(
-        sparse_kv_offload_config=SparseKVOffloadConfig(),
-        finegrained_tp_config=FinegrainedTPConfig(embedding_tensor_parallel_size=2),
-    )
-    _move_vocab_tp_to_upstream(ascend, SimpleNamespace(parallel_config=SimpleNamespace()))
-    assert ascend.finegrained_tp_config.embedding_tensor_parallel_size == 2
+@pytest.mark.parametrize("name", ["embedding_tensor_parallel_size", "lmhead_tensor_parallel_size"])
+@pytest.mark.parametrize("value", [0, 1, 2, "2", None])
+@pytest.mark.parametrize("nested", [False, True])
+def test_legacy_vocab_options_fail_with_migration_hint(name, value, nested):
+    with pytest.raises(ValueError, match=f"{name} has moved to upstream vLLM") as error:
+        if nested:
+            AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig(), finegrained_tp_config={name: value})
+        else:
+            FinegrainedTPConfig(**{name: value})
+    assert "--" + name.replace("_", "-") in str(error.value)
 
 
-@pytest.mark.skipif(
-    not hasattr(ParallelConfig, "validate_vocab_parallel_sizes"),
-    reason="Requires the upstream vocabulary TP implementation",
+def test_vocab_options_are_not_downstream_config_fields():
+    import dataclasses
+
+    from pydantic import TypeAdapter
+
+    fields = {field.name for field in dataclasses.fields(FinegrainedTPConfig)}
+    assert "embedding_tensor_parallel_size" not in fields
+    assert "lmhead_tensor_parallel_size" not in fields
+    properties = TypeAdapter(FinegrainedTPConfig).json_schema()["properties"]
+    assert "embedding_tensor_parallel_size" not in properties
+    assert "lmhead_tensor_parallel_size" not in properties
+
+
+@pytest.mark.parametrize(
+    "embedding,head,pcp,sharding", [(1, 1, 2, True), (2, 1, 1, True), (1, 2, 2, False), (2, 2, 2, True)]
 )
-@pytest.mark.parametrize("legacy,native", [(2, 1), (1, 2), (2, 2), (0, 1)])
-def test_vocab_config_has_one_collective_owner(legacy, native):
-    parallel = ParallelConfig(
-        data_parallel_size=2,
-        embedding_tensor_parallel_size=native,
-        lmhead_tensor_parallel_size=native,
+def test_native_vocab_config_is_never_rewritten(embedding, head, pcp, sharding):
+    parallel = SimpleNamespace(
+        embedding_tensor_parallel_size=embedding,
+        lmhead_tensor_parallel_size=head,
+        prefill_context_parallel_size=pcp,
     )
-    ascend = AscendConfig(
-        sparse_kv_offload_config=SparseKVOffloadConfig(),
-        finegrained_tp_config=FinegrainedTPConfig(
-            embedding_tensor_parallel_size=legacy,
-            lmhead_tensor_parallel_size=legacy,
-        ),
-    )
-    _move_vocab_tp_to_upstream(ascend, SimpleNamespace(parallel_config=parallel))
-    assert parallel.embedding_tensor_parallel_size == max(1, legacy, native)
-    assert parallel.lmhead_tensor_parallel_size == max(1, legacy, native)
-    assert ascend.finegrained_tp_config.embedding_tensor_parallel_size == 1
-    assert ascend.finegrained_tp_config.lmhead_tensor_parallel_size == 1
-    _move_vocab_tp_to_upstream(ascend, SimpleNamespace(parallel_config=parallel))
-    assert parallel.embedding_tensor_parallel_size == max(1, legacy, native)
-
-
-@pytest.mark.skipif(
-    not hasattr(ParallelConfig, "validate_vocab_parallel_sizes"),
-    reason="Requires the upstream vocabulary TP implementation",
-)
-@pytest.mark.parametrize("failure", ["conflict", "divisibility", "pcp"])
-def test_invalid_vocab_migration_preserves_both_configs(failure):
-    parallel = ParallelConfig(
-        data_parallel_size=4,
-        lmhead_tensor_parallel_size=4 if failure == "conflict" else 1,
-        prefill_context_parallel_size=2 if failure == "pcp" else 1,
-    )
-    ascend = AscendConfig(
-        sparse_kv_offload_config=SparseKVOffloadConfig(),
-        finegrained_tp_config=FinegrainedTPConfig(
-            embedding_tensor_parallel_size=2,
-            lmhead_tensor_parallel_size=3 if failure == "divisibility" else 2,
-        ),
-    )
-    original_head_size = parallel.lmhead_tensor_parallel_size
-    with pytest.raises(ValueError):
-        _move_vocab_tp_to_upstream(ascend, SimpleNamespace(parallel_config=parallel))
-    assert parallel.embedding_tensor_parallel_size == 1
-    assert parallel.lmhead_tensor_parallel_size == original_head_size
-    assert ascend.finegrained_tp_config.embedding_tensor_parallel_size == 2
-    assert ascend.finegrained_tp_config.lmhead_tensor_parallel_size == (3 if failure == "divisibility" else 2)
+    original = vars(parallel).copy()
+    ascend = SimpleNamespace(enable_pcp_embedding_lmhead_weight_sharding=sharding)
+    if max(embedding, head) > 1 and pcp > 1 and sharding:
+        with pytest.raises(ValueError, match="conflicts with Ascend PCP"):
+            _validate_upstream_vocab_tp(ascend, SimpleNamespace(parallel_config=parallel))
+    else:
+        _validate_upstream_vocab_tp(ascend, SimpleNamespace(parallel_config=parallel))
+    assert vars(parallel) == original
 
 
 @pytest.mark.skipif(

@@ -710,7 +710,7 @@ class TestAscendConfig(TestBase):
             "refresh": True,
             "enable_kv_nz": False,
             "xlite_graph_config": {"enabled": False, "full_mode": True},
-            "finegrained_tp_config": {"lmhead_tensor_parallel_size": "0"},
+            "finegrained_tp_config": {"mlp_tensor_parallel_size": "0"},
             "mega_moe_max_tokens": 32768,
         }
         ascend_config = init_ascend_config(test_vllm_config)
@@ -728,7 +728,7 @@ class TestAscendConfig(TestBase):
         ascend_fusion_config = ascend_config.ascend_fusion_config
         self.assertFalse(ascend_fusion_config.fusion_ops_gmmswigluquant)
         self.assertTrue(ascend_config.xlite_graph_config.full_mode)
-        self.assertEqual(ascend_config.finegrained_tp_config.lmhead_tensor_parallel_size, 0)
+        self.assertEqual(ascend_config.finegrained_tp_config.mlp_tensor_parallel_size, 0)
 
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
@@ -1544,8 +1544,8 @@ class TestSubconfigPydanticTypeValidation(TestBase):
             RejectionSamplerConfig(posterior_threshold=1.5)
 
     def test_finegrained_tp_config_rejects_negative_size(self):
-        with self.assertRaisesRegex(ValueError, "lmhead_tensor_parallel_size must be non-negative"):
-            FinegrainedTPConfig(lmhead_tensor_parallel_size=-1)
+        with self.assertRaisesRegex(ValueError, "mlp_tensor_parallel_size must be non-negative"):
+            FinegrainedTPConfig(mlp_tensor_parallel_size=-1)
 
     def test_finegrained_tp_config_defaults_to_one(self):
         # 1 is vLLM's "size 1 = no sharding" default; every knob starts disabled.

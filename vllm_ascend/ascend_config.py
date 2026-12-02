@@ -23,7 +23,6 @@ import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from copy import copy
 from statistics import NormalDist
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
@@ -600,8 +599,6 @@ class AscendConfig:
             },
             "finegrained_tp_config": {
                 "oproj_tensor_parallel_size": 1,
-                "lmhead_tensor_parallel_size": 1,
-                "embedding_tensor_parallel_size": 1,
                 "mlp_tensor_parallel_size": 1
             },
             "scheduler_config": {
@@ -1464,13 +1461,29 @@ class FinegrainedTPConfig:
     """
 
     oproj_tensor_parallel_size: int = 1
-    lmhead_tensor_parallel_size: int = 1
-    embedding_tensor_parallel_size: int = 1
+    # Disabled markers for legacy operator paths, not configurable fields.
+    lmhead_tensor_parallel_size: ClassVar[int] = 1
+    embedding_tensor_parallel_size: ClassVar[int] = 1
     mlp_tensor_parallel_size: int = 1
     shared_expert_tensor_parallel_size: int = 1
     # DP-axis projection TP, adapted from upstream PR20574. 0/1 both disable.
     qkv_iproj_tensor_parallel_size: int = 1
     gproj_tensor_parallel_size: int = 1
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_moved_vocab_options(cls, values: Any) -> Any:
+        options = (values.kwargs or {}) if isinstance(values, ArgsKwargs) else values
+        if isinstance(options, dict):
+            for name in ("embedding_tensor_parallel_size", "lmhead_tensor_parallel_size"):
+                if name in options:
+                    flag = "--" + name.replace("_", "-")
+                    raise ValueError(
+                        f"finegrained_tp_config.{name} has moved to upstream vLLM. "
+                        f"Remove this key from --additional-config and use {flag} "
+                        f"(offline: LLM({name}=...)). A vLLM build with vocabulary TP support is required."
+                    )
+        return values
 
     def requires_graph(self, vllm_config: Any) -> bool:
         # Kimi's projection pipeline uses graph-aligned owner capacities.
@@ -1489,8 +1502,6 @@ class FinegrainedTPConfig:
     def _validate_sizes(self):
         size_fields = (
             "oproj_tensor_parallel_size",
-            "lmhead_tensor_parallel_size",
-            "embedding_tensor_parallel_size",
             "mlp_tensor_parallel_size",
             "shared_expert_tensor_parallel_size",
             "qkv_iproj_tensor_parallel_size",
@@ -1615,14 +1626,8 @@ class FinegrainedTPConfig:
                     enabled_configs.append(f"oproj_tensor_parallel_size={self.oproj_tensor_parallel_size}")
                 if self.mlp_tensor_parallel_size > 1:
                     enabled_configs.append(f"mlp_tensor_parallel_size={self.mlp_tensor_parallel_size}")
-        if self.lmhead_tensor_parallel_size > 1:
-            enabled_configs.append(f"lmhead_tensor_parallel_size={self.lmhead_tensor_parallel_size}")
-        if self.embedding_tensor_parallel_size > 1:
-            enabled_configs.append(f"embedding_tensor_parallel_size={self.embedding_tensor_parallel_size}")
         module_tp_sizes = [
             self.oproj_tensor_parallel_size,
-            self.lmhead_tensor_parallel_size,
-            self.embedding_tensor_parallel_size,
             self.mlp_tensor_parallel_size,
             self.shared_expert_tensor_parallel_size,
             self.qkv_iproj_tensor_parallel_size,
@@ -1988,32 +1993,17 @@ def _is_ascend_config_initialized(config: AscendConfig | None) -> bool:
     return hasattr(config, "ascend_compilation_config") and hasattr(config, "eplb_config")
 
 
-def _move_vocab_tp_to_upstream(ascend_config: AscendConfig, vllm_config: VllmConfig) -> None:
-    """Normalize legacy vocabulary settings on vLLM releases that own them."""
+def _validate_upstream_vocab_tp(ascend_config: AscendConfig, vllm_config: VllmConfig) -> None:
+    """Check the backend conflict without modifying upstream configuration."""
     parallel = vllm_config.parallel_config
-    if not hasattr(parallel, "validate_vocab_parallel_sizes"):
-        return
-    fg = ascend_config.finegrained_tp_config
-    candidate = copy(parallel)
-    for name in ("embedding_tensor_parallel_size", "lmhead_tensor_parallel_size"):
-        legacy_size = max(1, getattr(fg, name))
-        upstream_size = getattr(parallel, name)
-        if legacy_size > 1 and upstream_size not in (1, legacy_size):
-            raise ValueError(f"Conflicting Ascend and vLLM values for {name}.")
-        size = max(legacy_size, upstream_size)
-        if (
-            size > 1
-            and parallel.prefill_context_parallel_size > 1
-            and ascend_config.enable_pcp_embedding_lmhead_weight_sharding
-        ):
-            raise ValueError("Cross-DP vocabulary sharding conflicts with Ascend PCP weight sharding.")
-        setattr(candidate, name, size)
-    candidate.validate_vocab_parallel_sizes()
-    for name in ("embedding_tensor_parallel_size", "lmhead_tensor_parallel_size"):
-        setattr(parallel, name, getattr(candidate, name))
-        # Older overrides consult only this field. The upstream runner and
-        # distributed state now own the collectives for this component.
-        setattr(fg, name, 1)
+    if (
+        parallel.prefill_context_parallel_size > 1
+        and ascend_config.enable_pcp_embedding_lmhead_weight_sharding
+        and any(
+            getattr(parallel, name, 1) > 1 for name in ("embedding_tensor_parallel_size", "lmhead_tensor_parallel_size")
+        )
+    ):
+        raise ValueError("Cross-DP vocabulary sharding conflicts with Ascend PCP weight sharding.")
 
 
 def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
@@ -2159,7 +2149,7 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
     new_config.quantized_all_reduce_config._validate_preconditions(vllm_config)
     new_config.rl_config.apply(new_config)
     new_config.finegrained_tp_config._validate_preconditions(vllm_config)
-    _move_vocab_tp_to_upstream(new_config, vllm_config)
+    _validate_upstream_vocab_tp(new_config, vllm_config)
     new_config.xlite_graph_config._validate_preconditions(vllm_config)
     if is_draft:
         return new_config

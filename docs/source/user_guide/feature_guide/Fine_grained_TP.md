@@ -2,13 +2,17 @@
 
 ## Feature Introduction
 
-With a vLLM build that exposes `--embedding-tensor-parallel-size` and
-`--lmhead-tensor-parallel-size`, those options select the shared vLLM
-implementation. The equivalent fields under `finegrained_tp_config` are
-accepted for compatibility. Use the same value if you supply both forms.
-Older vLLM builds use the Ascend implementation and configuration.
+Embedding and LM head TP are configured exclusively through upstream vLLM's
+`--embedding-tensor-parallel-size` and `--lmhead-tensor-parallel-size`.
+Offline, pass `embedding_tensor_parallel_size` and
+`lmhead_tensor_parallel_size` directly to `LLM(...)`.
+The old keys under `additional_config.finegrained_tp_config` are rejected,
+even when set to `0` or `1`; remove them and use the upstream options.
+This requires a vLLM build with vocabulary TP support. Ascend does not copy
+or synchronize these settings. Other fine-grained TP components remain under
+`finegrained_tp_config`.
 
-Fine-Grained Tensor Parallelism (Fine-grained TP) extends standard tensor parallelism with **independent tensor-parallel sizes for different model components** — embedding, LM head, attention output projection (o_proj), MLP blocks, and QKV input projection (QKV IProj) — configured via the `finegrained_tp_config` parameter. Instead of a single global `tensor_parallel_size`, each component is sharded along the data-parallel (DP) axis with its own size, reducing per-device weight memory. The feature supports MoE models only.
+Fine-Grained Tensor Parallelism (Fine-grained TP) extends standard tensor parallelism with **independent tensor-parallel sizes for different model components** — embedding, LM head, attention output projection (o_proj), MLP blocks, and QKV input projection (QKV IProj) — configured via upstream vocabulary TP options and Ascend’s `finegrained_tp_config` parameter. Instead of a single global `tensor_parallel_size`, each component is sharded along the data-parallel (DP) axis with its own size, reducing per-device weight memory. The feature supports MoE models only.
 
 In the measured DeepSeek-R1-W8A8 deployment below, the four knobs together saved **9.72 GB per card** with a net TPOT improvement (see [Experimental Results](#experimental-results)). In decode-heavy workloads, where GEMMs are memory-bound, the smaller per-device weights also reduce the weight-read volume per step for the sharded GEMM modules (LM head, o_proj, and MLP).
 
@@ -143,12 +147,8 @@ vllm serve vllm-ascend/DeepSeek-R1-W8A8 \
     --data-parallel-size 4 \
     --tensor-parallel-size 4 \
     --enable-expert-parallel \
-    --additional-config '{
-        "finegrained_tp_config": {
-            "lmhead_tensor_parallel_size": 4,
-            "embedding_tensor_parallel_size": 4
-        }
-    }'
+    --embedding-tensor-parallel-size 4 \
+    --lmhead-tensor-parallel-size 4
 ```
 
 embedding / LM head TP are the two knobs that can be combined with standard `tensor_parallel_size` (o_proj / MLP / QKV IProj TP cannot — see [Standard Tensor Parallelism Requirement](#standard-tensor-parallelism-requirement)). Both now compose their vocabulary sharding with the standard TP grid — each rank holds `vocab / (finegrained_size × tp_size)` (`vocab / 16` in this example) instead of replicating `vocab / 4`, cutting per-card weight memory and per-step weight reads by the TP factor. The dense weights split across TP ranks as usual, giving a standalone instance more KV headroom per card. For decode-throughput production deployments, the recommended topology is still the P/D-disaggregated decode node shown in Scenario 2.
@@ -159,6 +159,8 @@ embedding / LM head TP are the two knobs that can be combined with standard `ten
 vllm serve vllm-ascend/DeepSeek-R1-W8A8 \
     --quantization ascend \
     --data-parallel-size 16 \
+    --embedding-tensor-parallel-size 8 \
+    --lmhead-tensor-parallel-size 8 \
     --tensor-parallel-size 1 \
     --enable-expert-parallel \
     --additional-config '{
@@ -167,9 +169,7 @@ vllm serve vllm-ascend/DeepSeek-R1-W8A8 \
         },
         "finegrained_tp_config": {
             "oproj_tensor_parallel_size": 8,
-            "mlp_tensor_parallel_size": 8,
-            "lmhead_tensor_parallel_size": 8,
-            "embedding_tensor_parallel_size": 8
+            "mlp_tensor_parallel_size": 8
         }
     }' \
     --kv-transfer-config '{
@@ -225,16 +225,16 @@ After the instance starts, check which knobs passed startup validation:
    grep "finegrained_tp_config enabled" <serve-log>
    ```
 
-   Expected output (Scenario 1):
+   Check the upstream engine configuration for Scenario 1 (these are no longer logged as Ascend fine-grained options):
 
    ```output
-   finegrained_tp_config enabled: lmhead_tensor_parallel_size=4, embedding_tensor_parallel_size=4
+   embedding_tensor_parallel_size=4, lmhead_tensor_parallel_size=4
    ```
 
    Expected output (Scenario 2):
 
    ```output
-   finegrained_tp_config enabled: oproj_tensor_parallel_size=8, mlp_tensor_parallel_size=8, lmhead_tensor_parallel_size=8, embedding_tensor_parallel_size=8
+   finegrained_tp_config enabled: oproj_tensor_parallel_size=8, mlp_tensor_parallel_size=8
    ```
 
    Scenario 3 logs this entry.
@@ -271,8 +271,6 @@ All knobs live under `finegrained_tp_config` inside `--additional-config`. The d
 |-----------|------|---------|----------|-------------|-------------|
 | `oproj_tensor_parallel_size` | int | 1 | No | a divisor of `data_parallel_size` | TP size of the attention output projection (`o_proj`, or the two-stage `wo_a`/`wo_b` in DSA-style models). Values > 1 require the [o_proj / MLP preconditions](#preconditions-for-o_proj-mlp-tp). |
 | `mlp_tensor_parallel_size` | int | 1 | No | a divisor of `data_parallel_size` | TP size of the MLP (feed-forward) blocks. Values > 1 require the [o_proj / MLP preconditions](#preconditions-for-o_proj-mlp-tp). |
-| `lmhead_tensor_parallel_size` | int | 1 | No | a divisor of `data_parallel_size` | TP size of the LM head. |
-| `embedding_tensor_parallel_size` | int | 1 | No | a divisor of `data_parallel_size` | TP size of the token embedding table. |
 | `shared_expert_tensor_parallel_size` | int | 1 | No | a divisor of `data_parallel_size` | Independent shared-expert TP; see [shared-expert requirements](#shared-expert-fine-grained-tp). |
 | `qkv_iproj_tensor_parallel_size` | int | 1 | No | a divisor of `data_parallel_size` and the KDA head count | TP size of the QKV input projection. Values > 1 require the [QKV IProj preconditions](#preconditions-for-qkv-iproj-tp). |
 | `gproj_tensor_parallel_size` | int | 1 | No | a divisor of `data_parallel_size` and the applicable head counts | TP size of Kimi full-rank output-gate projections; see [projection preconditions](#preconditions-for-qkv-iproj-tp). |
