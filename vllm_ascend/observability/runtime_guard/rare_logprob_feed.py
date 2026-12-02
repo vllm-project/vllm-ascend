@@ -21,6 +21,7 @@ jobs and a short ActionQueue cannot drop rare_chars feeds under high concurrency
 
 from __future__ import annotations
 
+import atexit
 import queue
 import threading
 from collections.abc import Callable
@@ -73,6 +74,8 @@ class RareLogprobFeedQueue:
         with self._lock:
             if self._started:
                 return
+            self._shutdown.clear()
+            self._stopping = False
             self._thread = threading.Thread(
                 target=self._worker_loop,
                 name="rare-logprob-feed",
@@ -86,21 +89,37 @@ class RareLogprobFeedQueue:
             self._started = True
 
     def stop(self) -> None:
-        thread = None
+        """Stop the worker without holding ``_lock`` across blocking calls.
+
+        Sets the shutdown event, drains the queue (observability data is
+        droppable; reaped requests keep the ``max_deferred_waves`` force-clear
+        backstop for dangling pins), then joins. ``submit`` during the stop
+        window returns False instead of racing a second worker onto the FIFO.
+        """
         with self._lock:
             if not self._started:
                 return
-            # Block until the sentinel is accepted so stop() cannot leave the
-            # worker running with ``_started`` already cleared.
-            try:
-                self._jobs.put(None, timeout=5.0)
-            except queue.Full:
-                logger.warning("[rare_logprob_feed] stop sentinel blocked; joining anyway")
-            self._started = False
             thread = self._thread
             self._thread = None
+            self._started = False
+            self._stopping = True
+        self._shutdown.set()
+        dropped_jobs = 0
+        while True:
+            try:
+                self._jobs.get_nowait()
+                dropped_jobs += 1
+                self._jobs.task_done()
+            except queue.Empty:
+                break
+        if dropped_jobs:
+            logger.warning(
+                "[rare_logprob_feed] stop drained %d queued jobs (dropped)", dropped_jobs
+            )
         if thread is not None:
             thread.join(timeout=5.0)
+            if thread.is_alive():
+                logger.warning("[rare_logprob_feed] worker did not stop within 5s")
 
     def qsize(self) -> int:
         return int(self._jobs.qsize())
@@ -148,6 +167,13 @@ def shutdown_rare_logprob_feed_queue() -> None:
     """Stop the singleton feed worker and drop it (process teardown / tests)."""
     global _FEED_QUEUE
     with _FEED_QUEUE_LOCK:
-        if _FEED_QUEUE is not None:
-            _FEED_QUEUE.stop()
+        q = _FEED_QUEUE
         _FEED_QUEUE = None
+    if q is not None:
+        # P6: stop outside the module lock so concurrent
+        # get_rare_logprob_feed_queue() callers are never blocked by the
+        # (up to ~5s) join inside stop().
+        q.stop()
+
+
+atexit.register(shutdown_rare_logprob_feed_queue)
