@@ -107,8 +107,8 @@ msgstr "#### 执行精度评估"
 msgid "Run the following code to execute different accuracy evaluation."
 msgstr "运行以下代码执行不同的精度评估。"
 
-msgid "#### Execute Performance Evaluation"
-msgstr "#### 执行性能评估"
+msgid "#### Execute Performance Evaluation {: #execute-performance-evaluation }"
+msgstr "#### 执行性能评估 {: #execute-performance-evaluation }"
 
 msgid "Text-only benchmarks:"
 msgstr "纯文本基准测试："
