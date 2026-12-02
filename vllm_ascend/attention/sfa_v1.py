@@ -1,5 +1,6 @@
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any, ClassVar, TypeVar
 
 import torch
@@ -93,6 +94,7 @@ from vllm_ascend.utils import (
     is_mtp_layer,
     is_rl_weight_update_enabled,
     maybe_trans_nz,
+    npu_stream_switch,
 )
 from vllm_ascend.weight_switch import ParallelOProjection, WeightSwitchConfig
 
@@ -109,6 +111,15 @@ SMLA_DEFAULT_SINK_VALUE = 1.0
 TQ_QUANT_MODE = 3
 TQ_TILE_SIZE = 128
 SFA_NOPE_PROLOG_SUPPORTED_DIMS = ((256, 512, 1536), (256, 512, 2048))
+
+
+# Auxiliary stream for the native SFA preprocessing split. One stream is shared
+# by all layers: it is only live inside a single layer's forward, and the main
+# stream waits on it before anything reads the scattered KV. ``lru_cache``
+# creates it on first use and keeps the module free of mutable global state.
+@lru_cache(maxsize=1)
+def _sfa_kv_overlap_stream() -> torch.npu.Stream:
+    return torch.npu.Stream()
 
 
 def generate_smla_plan(metadata, num_heads, head_dim, topk, cu_seqlens_q, topk_length, *, hif8=False):
@@ -893,6 +904,10 @@ class AscendSFAImpl(MLAAttentionImpl):
 
     _decode_o_proj_out: bool = False
 
+    # Set from the ascend config in ``__init__``. The class default keeps
+    # instances built without it on the original single-stream path.
+    sfa_kv_q_multistream: bool = False
+
     # HIF8 C8 is per-layer (ModelSlim QK_HIF8_PER_TENSOR recipe): the flag is
     # flipped on in process_weights_after_loading once the weights are loaded.
     enable_sparse_sfa_hif8: bool = False
@@ -1046,6 +1061,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         self.hif8_kv_scale_reciprocal: torch.Tensor | None = None
 
         self.enable_mlapo = bool(get_ascend_config().enable_mlapo)
+        self.sfa_kv_q_multistream = bool(get_ascend_config().enable_sfa_kv_q_multistream)
 
         self.enable_sp = enable_sp()
         self._initialize_pcp_o_proj()
@@ -2003,6 +2019,37 @@ class AscendSFAImpl(MLAAttentionImpl):
         )
         return output
 
+    @property
+    def kv_q_multistream_active(self) -> bool:
+        """Whether the KV chain runs on the aux stream instead of the main one."""
+        return self.sfa_kv_q_multistream and not self.pcp_enabled
+
+    def _launch_kv_chain_on_aux_stream(
+        self,
+        kv_args: tuple,
+        kv_cache: tuple[torch.Tensor, ...],
+        slot_mapping_sfa: torch.Tensor,
+        attn_metadata: M,
+    ) -> torch.npu.Event:
+        """Run the KV chain on the aux stream; return its completion event.
+
+        The KV chain only depends on ``qkv_lora``, so it can run while the q
+        chain occupies the Cube engine on the main stream. The caller must make
+        the main stream wait on the returned event before anything reads the KV
+        cache.
+        """
+        fork_event = torch.npu.current_stream().record_event()
+        with npu_stream_switch(_sfa_kv_overlap_stream(), enabled=True):
+            torch.npu.current_stream().wait_event(fork_event)
+            kv_outputs = self.exec_kv(*kv_args)
+            if callable(kv_outputs):
+                kv_outputs = kv_outputs()
+            k_pe, k_nope = kv_outputs[:2]
+            knope_scale = kv_outputs[2] if len(kv_outputs) == 3 else None
+            if self.uses_packed_sfa_main_cache:
+                self._store_packed_kv_cache(k_pe, k_nope, knope_scale, kv_cache, slot_mapping_sfa, attn_metadata)
+            return torch.npu.current_stream().record_event()
+
     def _store_packed_kv_cache(
         self,
         k_pe: torch.Tensor | None,
@@ -2413,23 +2460,38 @@ class AscendSFAImpl(MLAAttentionImpl):
 
             kv_outputs: Callable[[], tuple] | tuple
             kv_args = (kv_no_split, cos, sin, kv_cache, slot_mapping_sfa, attn_metadata)
-            # Preserve immediate non-PCP writes, including offload subclass commits.
-            kv_outputs = self.exec_kv(*kv_args, defer_wait=True) if self.pcp_enabled else self.exec_kv(*kv_args)
+            # The KV chain (rmsnorm + block quant, then pack + scatter) is pure
+            # Vector work; the q chain below (q_b_proj and the absorbed q) is
+            # pure Cube work. The two share only qkv_lora, so moving the KV
+            # chain to an aux stream hides it under the Cube pipeline instead of
+            # leaving it serialised in front of it. PCP keeps the single-stream
+            # order because its KV exchange already interleaves collectives with
+            # the q projection.
+            overlap_kv = self.kv_q_multistream_active
+            if overlap_kv:
+                kv_done_event = self._launch_kv_chain_on_aux_stream(kv_args, kv_cache, slot_mapping_sfa, attn_metadata)
+            else:
+                # Preserve immediate non-PCP writes, including offload subclass commits.
+                kv_outputs = self.exec_kv(*kv_args, defer_wait=True) if self.pcp_enabled else self.exec_kv(*kv_args)
             # Prioritize cache inputs before weights consumed after attention.
             if self.runtime_has_indexer and hasattr(type(self.indexer), "prepare_pcp_hidden"):
                 assert k_hidden_states is not None and indexer_attn_metadata is not None
                 k_hidden_states = self.indexer.prepare_pcp_hidden(k_hidden_states, indexer_attn_metadata)
             self._start_o_proj_weight_gather()
             ql_nope, q_pe = self._q_proj_and_k_up_proj(q_c)
-            if callable(kv_outputs):
-                kv_outputs = kv_outputs()
-            k_pe, k_nope = kv_outputs[:2]
-            knope_scale = kv_outputs[2] if len(kv_outputs) == 3 else None
+            if overlap_kv:
+                # The indexer and attention below read the KV scattered on the aux stream.
+                torch.npu.current_stream().wait_event(kv_done_event)
+            else:
+                if callable(kv_outputs):
+                    kv_outputs = kv_outputs()
+                k_pe, k_nope = kv_outputs[:2]
+                knope_scale = kv_outputs[2] if len(kv_outputs) == 3 else None
             if self.qk_rope_head_dim:
                 q_pe = self.rope_single(q_pe, cos, sin)
             self._on_query_ready(ql_nope, q_pe, attn_metadata)
 
-            if self.uses_packed_sfa_main_cache:
+            if self.uses_packed_sfa_main_cache and not overlap_kv:
                 self._store_packed_kv_cache(k_pe, k_nope, knope_scale, kv_cache, slot_mapping_sfa, attn_metadata)
             self._on_kv_cache_written(kv_cache, attn_metadata)
 
