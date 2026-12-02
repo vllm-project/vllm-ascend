@@ -721,21 +721,10 @@ def _reshape_combined_mla_kv_cache(
         raise ValueError("Combined MLA kernel slot is smaller than its K/V components.")
     if k_shape[0] * slot_stride_bytes > raw_cache.numel() * raw_cache.element_size():
         raise ValueError("Combined MLA kernel slots exceed the layer's raw cache slice.")
-    storage_offset_bytes = raw_cache.storage_offset() * raw_cache.element_size()
-    if storage_offset_bytes % dtype_size:
+    if raw_cache.storage_offset() * raw_cache.element_size() % dtype_size:
         raise ValueError("Combined MLA raw cache offset must be dtype-aligned.")
-    typed_cache = raw_cache.view(dtype)
-
-    def component_view(shape, offset_bytes):
-        dense_strides = [math.prod(shape[dim + 1 :]) for dim in range(len(shape))]
-        return torch.as_strided(
-            typed_cache,
-            size=shape,
-            stride=(slot_stride_bytes // dtype_size, *dense_strides[1:]),
-            storage_offset=(storage_offset_bytes + offset_bytes) // dtype_size,
-        )
-
-    return component_view(k_shape, 0), component_view(v_shape, k_block_bytes)
+    k_cache, v_cache = create_cache_component_views(raw_cache, (k_shape, v_shape), (dtype, dtype), slot_stride_bytes)
+    return k_cache, v_cache
 
 
 def _reshape_combined_attention_kv_cache(
@@ -2116,9 +2105,7 @@ def _reshape_kv_cache_v2(
                 (getattr(kv_cache_spec, "cache_dtype_str", None) or "auto") if kv_cache_spec.is_draft else cache_dtype,
             )
             packed_sfa_main_cache = enable_sfa(vllm_config) and kv_cache_spec_uses_packed_sfa_main_cache(kv_cache_spec)
-            if isinstance(kv_cache_spec, (AscendMLAAttentionSpec, MLAAttentionSpec)) and (
-                get_kv_cache_compression_ratio(kv_cache_spec) > 1
-            ):
+            if isinstance(kv_cache_spec, MLAAttentionSpec) and get_kv_cache_compression_ratio(kv_cache_spec) > 1:
                 raw_single = raw_cache[0] if isinstance(raw_cache, tuple) else raw_cache
                 if isinstance(raw_cache, tuple) and len(raw_cache) != 1:
                     raise ValueError(f"Compressed indexer cache for {layer_name} must be a single tensor.")
@@ -2135,7 +2122,7 @@ def _reshape_kv_cache_v2(
                 cache = torch.as_strided(typed_slot, size=shape, stride=tuple(strides))
                 kv_caches[layer_name] = (cache,)
                 continue
-            if isinstance(kv_cache_spec, (AscendMLAAttentionSpec, MLAAttentionSpec)):
+            if isinstance(kv_cache_spec, MLAAttentionSpec):
                 num_blocks_, block_size_, num_kv_heads, _ = kv_cache_shape
                 k_dim, v_dim = _get_attention_kv_cache_dims(layer_name, kv_cache_spec)
                 k_shape = (num_blocks_, block_size_, num_kv_heads, k_dim)
@@ -2176,7 +2163,7 @@ def _reshape_kv_cache_v2(
             else:
                 if k_dtype != v_dtype:
                     raise ValueError("Combined hybrid K/V cache requires matching K/V dtypes.")
-                if isinstance(kv_cache_spec, (AscendMLAAttentionSpec, MLAAttentionSpec)):
+                if isinstance(kv_cache_spec, MLAAttentionSpec):
                     k_cache, v_cache = _reshape_combined_mla_kv_cache(
                         raw_cache, k_shape, v_shape, k_dtype, page_stride_bytes, num_blocks_per_kv_block
                     )
