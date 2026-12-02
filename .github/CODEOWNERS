@@ -1,49 +1,49 @@
 # See https://help.github.com/articles/about-codeowners/ for more info about CODEOWNERS file
 
 # Infra, CI
-/.gemini @wangxiyuan
-/.github @zhangxinyuehfad @czydyy
-/.github/CODEOWNERS @wangxiyuan
-/tools @zhangxinyuehfad @czydyy
-/.gitignore @zhangxinyuehfad @czydyy
-/.pre-commit-config.yaml @zhangxinyuehfad @czydyy
-/codecov.yml @zhangxinyuehfad @czydyy
-/format.sh @zhangxinyuehfad @czydyy
-/mypy.ini @zhangxinyuehfad @czydyy
+/.gemini @wangxiyuan @winson-00178005
+/.github @zhangxinyuehfad @czydyy @winson-00178005 @LQDLove
+/.github/CODEOWNERS @wangxiyuan @winson-00178005
+/tools @zhangxinyuehfad @czydyy @winson-00178005 @LQDLove
+/.gitignore @zhangxinyuehfad @czydyy @winson-00178005 @LQDLove
+/.pre-commit-config.yaml @zhangxinyuehfad @czydyy @winson-00178005 @LQDLove
+/codecov.yml @zhangxinyuehfad @czydyy @winson-00178005 @LQDLove
+/format.sh @zhangxinyuehfad @czydyy @winson-00178005 @LQDLove
+/mypy.ini @zhangxinyuehfad @czydyy @winson-00178005 @LQDLove
 /requirements* @zhangxinyuehfad @czydyy @winson-00178005 @LQDLove
-/typos.toml @zhangxinyuehfad @czydyy
-/packages.txt @zhangxinyuehfad @czydyy
+/typos.toml @zhangxinyuehfad @czydyy @winson-00178005 @LQDLove
+/packages.txt @zhangxinyuehfad @czydyy @winson-00178005 @LQDLove
 /.markdownlint.yaml @MrZ20 @czydyy
-/.gitleaks.toml @zhangxinyuehfad @czydyy
+/.gitleaks.toml @zhangxinyuehfad @czydyy @winson-00178005 @LQDLove
 /.clang-format @MrZ20 @czydyy
-/setup.py @wangxiyuan
+/setup.py @wangxiyuan @winson-00178005
 /pyproject.toml @wangxiyuan @winson-00178005 @LQDLove
-/collect_env.py @zhangxinyuehfad @czydyy
+/collect_env.py @zhangxinyuehfad @czydyy @winson-00178005 @LQDLove
 /.gitmodules @zzzzwwjj
 
 # Repo metadata
-/CONTRIBUTING.md @wangxiyuan
-/CODE_OF_CONDUCT.md @wangxiyuan
-/LICENSE @wangxiyuan
-/DCO @wangxiyuan
+/CONTRIBUTING.md @wangxiyuan @winson-00178005
+/CODE_OF_CONDUCT.md @wangxiyuan @winson-00178005
+/LICENSE @wangxiyuan @winson-00178005
+/DCO @wangxiyuan @winson-00178005
 
 # Agent
-/.agents/ @zhangxinyuehfad @czydyy
+/.agents/ @zhangxinyuehfad @czydyy @winson-00178005 @LQDLove
 /.claude/ @MrZ20
 /AGENTS.md @MrZ20
 /CLAUDE.md @MrZ20
 
 # AI review
-/.github/agent-review/ @wangxiyuan
-/.github/workflows/ai_review.yml @wangxiyuan
-/.github/workflows/_schedule_ai_review_image_build.yaml @wangxiyuan
-/.github/workflows/dockerfiles/Dockerfile.ai-review @wangxiyuan
-/.github/workflows/scripts/ai_review.py @wangxiyuan
-/.github/workflows/scripts/test_ai_review.py @wangxiyuan
-/.github/agent-review/L1/ @wangxiyuan
-/.github/agent-review/L2/ci/ @zhangxinyuehfad
+/.github/agent-review/ @wangxiyuan @winson-00178005
+/.github/workflows/ai_review.yml @wangxiyuan @winson-00178005
+/.github/workflows/_schedule_ai_review_image_build.yaml @wangxiyuan @winson-00178005
+/.github/workflows/dockerfiles/Dockerfile.ai-review @wangxiyuan @winson-00178005
+/.github/workflows/scripts/ai_review.py @wangxiyuan @winson-00178005
+/.github/workflows/scripts/test_ai_review.py @wangxiyuan @winson-00178005
+/.github/agent-review/L1/ @wangxiyuan @winson-00178005
+/.github/agent-review/L2/ci/ @zhangxinyuehfad @winson-00178005 @LQDLove
 /.github/agent-review/L2/doc-quality/ @liqian79
-/.github/agent-review/L2/release-note/ @wangxiyuan
+/.github/agent-review/L2/release-note/ @wangxiyuan @winson-00178005
 /.github/agent-review/L2/speculative-decoding/ @drslark @slippersss
 
 # Dockerfiles
@@ -55,7 +55,7 @@
 /docs/source/user_guide/feature_guide/rfork.md @yangsonglin13
 /docs/source/user_guide/feature_guide/rl.md @Ronald1995 @Liccol
 /docs/source/user_guide/feature_guide/batch_invariance.md @Ronald1995
-/docs/source/community/contributors.md @wangxiyuan
+/docs/source/community/contributors.md @wangxiyuan @winson-00178005
 /docs/source/developer_guide/Design_Documents/quantization.md @kunpengW-code @lcfenglinwan
 /docs/source/user_guide/feature_guide/quantization.md @kunpengW-code @lcfenglinwan
 /.readthedocs.yaml @liqian79 @MrZ20
@@ -169,14 +169,14 @@
 /vllm_ascend/core/single_type_kv_cache_manager.py @yzeyu71 @Angazenn @zhenwenqi2024 @yiz-liu
 
 # Core framework
-/vllm_ascend/__init__.py @wangxiyuan
+/vllm_ascend/__init__.py @wangxiyuan @winson-00178005
 /vllm_ascend/ascend_config.py @ningjingbengxiaohai @zzzzwwjj
 /vllm_ascend/ascend_forward_context.py @zzzzwwjj @yiz-liu
 /vllm_ascend/batch_invariant.py @Ronald1995
 /vllm_ascend/config_utils.py @wxsIcey @Tflowers-0129 @Ronald1995 @zhenwenqi2024 @pisceskkk @zzzzwwjj @linfeng-yuan
 /vllm_ascend/cpu_binding.py @zouyida2052
 /vllm_ascend/envs.py @ningjingbengxiaohai @zzzzwwjj
-/vllm_ascend/logger.py @wangxiyuan
+/vllm_ascend/logger.py @wangxiyuan @winson-00178005
 /vllm_ascend/meta_registration.py @ZT-AIA
 /vllm_ascend/platform.py @wxsIcey @Tflowers-0129 @Ronald1995 @zhenwenqi2024 @pisceskkk @zzzzwwjj @linfeng-yuan
 # /vllm_ascend/profiling_config.py
@@ -263,7 +263,7 @@
 /vllm_ascend/xlite @lulina @SijieFu
 
 # release_notes
-/release_notes/ @wangxiyuan @zhenwenqi2024 @weijinqian0 @freyfwt
+/release_notes/ @wangxiyuan @zhenwenqi2024 @weijinqian0 @freyfwt @winson-00178005
 
 # recipes
 /recipes/ @SOMEONEUNSEEN
@@ -307,7 +307,7 @@
 /vllm_ascend/ec_manager @hanxi-java
 
 # Benchmark
-/benchmarks @wangxiyuan
+/benchmarks @wangxiyuan @winson-00178005
 
 
 # Model loader
