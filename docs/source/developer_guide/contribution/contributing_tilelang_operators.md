@@ -9,7 +9,7 @@ for the TileLang integration roadmap.
 - [ ] PR description covering the changes, integration path and validation results.
 - [ ] Kernel source and a public Python wrapper under `vllm_ascend/ops/tilelang/`.
 - [ ] Markdown operator document: `vllm_ascend/ops/tilelang/docs/<operator>.md`, covering functionality, algorithm, parameters, constraints, origin and test entry points.
-- [ ] Single-card NPU operator tests: `tests/e2e/nightly/single_node/ops/singlecard_ops/tilelang/test_<operator>.py`. Extend the operator's existing test file for additional cases.
+- [ ] Single-card NPU operator tests: `tests/e2e/nightly/single_node/ops/singlecard_ops/tilelang/test_<operator>.py`, guarded with `pytestmark = pytest.mark.skipif(not (HAS_TILELANG and is_950()), reason="requires TileLang on Ascend 950")` and lazy `tilelang` imports so non-950 nightly jobs skip them cleanly. Extend the operator's existing test file for additional cases.
 - [ ] CPU unit tests, when applicable: `tests/ut/ops/` for host-side wrapper or dispatch logic and `tests/ut/model_executor/warmup/` for warmup logic. Name each test file after the operator or component it exercises.
 - [ ] Repository-wide deliverables: see the [contribution guide](index.md) and [release note guide](https://github.com/vllm-project/vllm-ascend/blob/main/release_notes/README.md).
 
@@ -217,4 +217,4 @@ In a 950PR&950DT Products image with a visible NPU, run the infrastructure smoke
 pytest -q tests/e2e/pull_request/one_card/test_tilelang_integration.py
 ```
 
-These tests cover compilation, cache reuse, device ownership, stream and graph execution, workspace reuse, and FakeTensor integration. The smoke test in the PR suite uses example kernels to exercise the infrastructure. Validate each production operator with its own single-card accuracy tests and the model coverage described above. See [Testing](testing.md) for PR coverage requirements and runner selection.
+These tests cover compilation, cache reuse, device ownership, stream and graph execution, workspace reuse, and FakeTensor integration. The smoke test in the PR suite uses example kernels to exercise the infrastructure. Validate each production operator with its own single-card accuracy tests under `tests/e2e/nightly/single_node/ops/singlecard_ops/tilelang/` and the model coverage described above. Because nightly jobs for multiple hardware targets (such as `singlecard-ops-a3` and `singlecard-ops-a5`) collect the shared `singlecard_ops/` directory, guard every TileLang single-card test module with `pytestmark = pytest.mark.skipif(not (HAS_TILELANG and is_950()), reason="requires TileLang on Ascend 950")` and avoid top-level `tilelang` imports. See [Testing](testing.md) for PR coverage requirements and runner selection.

@@ -43,5 +43,7 @@ finding to a changed line and a concrete input or execution path.
   update the inventory in `vllm_ascend/ops/tilelang/README.md`, and place
   single-card accuracy tests under
   `tests/e2e/nightly/single_node/ops/singlecard_ops/tilelang/test_<operator>.py`
-  (plus CPU unit tests under `tests/ut/ops/` or `tests/ut/model_executor/warmup/`
-  when applicable). Record missing runtime evidence in the review summary.
+  with module-level `HAS_TILELANG` and `is_950()` skip guards and no top-level
+  `tilelang` imports so non-950 nightly suites skip them cleanly (plus CPU unit
+  tests under `tests/ut/ops/` or `tests/ut/model_executor/warmup/` when
+  applicable). Record missing runtime evidence in the review summary.
