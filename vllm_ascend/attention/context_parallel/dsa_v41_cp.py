@@ -661,8 +661,11 @@ class AscendDSAV41PCPImpl(_ReplicatedCacheImpl):
 
     @staticmethod
     def _gather_cache_rows(rows, metadata):
-        padded = rows.new_zeros((metadata.local_num_tokens_after_padding, *rows.shape[1:]))
-        padded[: rows.shape[0]].copy_(rows)
+        if rows.shape[0] == metadata.local_num_tokens_after_padding:
+            padded = rows.contiguous()
+        else:
+            padded = rows.new_zeros((metadata.local_num_tokens_after_padding, *rows.shape[1:]))
+            padded[: rows.shape[0]].copy_(rows)
         gathered = get_pcp_group().all_gather(padded, dim=0)
         return torch.index_select(gathered, 0, metadata.hidden_restore_idx)
 

@@ -43,6 +43,7 @@ from vllm_ascend.ops.fused_moe.moe_comm_method import (
     get_moe_comm_method,
 )
 from vllm_ascend.ops.fused_moe.moe_utils import get_moe_num_logical_experts
+from vllm_ascend.ops.fused_moe.prefill_graph import PrefillMoEGraphs, prefill_moe_graph_sizes
 from vllm_ascend.ops.fused_moe.prepare_finalize import PrepareAndFinalizeWithAllGather
 from vllm_ascend.ops.fused_moe.router.fused_topk_router import AscendFusedTopKRouter
 from vllm_ascend.ops.fused_moe.router.grouped_topk_router import AscendGroupedTopKRouter
@@ -422,6 +423,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         self.ascend_pertoken_scale: torch.Tensor | None = None
         self.ascend_mc2_mask: torch.Tensor | None = None
         self.return_with_event = False
+        self._prefill_moe_graph_enabled = bool(prefill_moe_graph_sizes(vllm_config))
 
         runner_type = getattr(vllm_config.model_config, "runner_type", None)
         if runner_type is None:
@@ -562,6 +564,45 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         router_logits: torch.Tensor,
         input_ids: torch.Tensor | None = None,
     ):
+        if self._prefill_moe_graph_enabled:
+            method = get_moe_comm_method(_EXTRA_CTX.moe_comm_type, self.moe_config)
+            graphs = getattr(method, "prefill_graphs", None)
+            if graphs is None:
+                graphs = method.prefill_graphs = PrefillMoEGraphs(get_current_vllm_config())
+            result = graphs.run(self, hidden_states, router_logits, input_ids)
+            if result is not None:
+                return result
+        return self._forward_impl_eager(hidden_states=hidden_states, router_logits=router_logits, input_ids=input_ids)
+
+    def _can_route_on_owner(self, moe_comm_method, enable_force_load_balance):
+        return (
+            self._prefill_moe_graph_enabled
+            and self.quant_type == QuantType.W4A8
+            and not enable_force_load_balance
+            and not _EXTRA_CTX.is_draft_model
+            and _EXTRA_CTX.max_tokens_across_dp in (1024, 128)
+            and isinstance(moe_comm_method, AllGatherCommImpl)
+            and not self.moe_config.is_sequence_parallel
+            and moe_comm_method.prepare_finalize.can_use_flat_ep()
+            and type(self.router) is AscendFusedTopKRouter
+            and self.router.eplb_state is None
+            and self.router.capture_fn is None
+            and self.router.custom_routing_function is None
+            and self.router._expert_pool_binding is None
+            and self.router.scoring_func == "sqrtsoftplus"
+            and not self.mix_placement
+            and not self.n_shared_experts
+            and not get_ascend_config().enable_force_eplb
+            and self.moe_config.num_experts < 2**24
+        )
+
+    def _forward_impl_eager(
+        self,
+        *,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        input_ids: torch.Tensor | None = None,
+    ):
         forward_context = get_forward_context()
         # When static kernels are enabled, the forward pass runs twice
         # (compilation + capture), causing moe_layer_index to overflow.
@@ -593,13 +634,27 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             )
         ):
             prepare_quant_type = QuantType.NONE
-        prepare_output = moe_comm_method.prepare(
-            hidden_states=hidden_states,
-            router_logits=router_logits,
-            # The SP model wrapper already shards and gathers the MoE sequence.
-            replace_allreduce=self.moe_config.is_sequence_parallel,
-            quant_type=prepare_quant_type,
-        )
+        owner_routes = self._can_route_on_owner(moe_comm_method, enable_force_load_balance)
+        if owner_routes:
+            padding = _EXTRA_CTX.max_tokens_across_dp - hidden_states.shape[0]
+            local_logits = torch.nn.functional.pad(router_logits, (0, 0, 0, padding)) if padding else router_logits
+            local_ids = (
+                torch.nn.functional.pad(input_ids, (0, padding)) if padding and input_ids is not None else input_ids
+            )
+            weights, ids = self.router._compute_native_routing(
+                hidden_states, local_logits, torch.int32, input_ids=local_ids, input_ids_are_local=True
+            )
+            prepare_output = moe_comm_method.prepare_finalize.prepare_owner_routes(
+                hidden_states, weights, ids
+            )
+        else:
+            prepare_output = moe_comm_method.prepare(
+                hidden_states=hidden_states,
+                router_logits=router_logits,
+                # The SP model wrapper already shards and gathers the MoE sequence.
+                replace_allreduce=self.moe_config.is_sequence_parallel,
+                quant_type=prepare_quant_type,
+            )
         hidden_states = prepare_output.hidden_states
         router_logits = prepare_output.router_logits
         mc2_mask = prepare_output.mc2_mask
@@ -607,12 +662,16 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         pertoken_scale = prepare_output.pertoken_scale
         if self.router is None:
             raise RuntimeError("AscendRoutedExperts requires a router for expert selection.")
-        topk_weights, topk_ids = self._select_experts(
-            hidden_states=hidden_states,
-            router_logits=router_logits,
-            enable_force_load_balance=enable_force_load_balance,
-            input_ids=input_ids,
-        )
+        if owner_routes:
+            topk_weights = router_logits[:, : self.router.top_k].contiguous()
+            topk_ids = router_logits[:, self.router.top_k :].to(torch.int32)
+        else:
+            topk_weights, topk_ids = self._select_experts(
+                hidden_states=hidden_states,
+                router_logits=router_logits,
+                enable_force_load_balance=enable_force_load_balance,
+                input_ids=input_ids,
+            )
         self.ascend_pertoken_scale = pertoken_scale
         self.ascend_mc2_mask = mc2_mask
         try:

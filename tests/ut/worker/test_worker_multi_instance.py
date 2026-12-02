@@ -59,6 +59,7 @@ class TestDetermineAvailableMemoryMultiInstance(TestBase):
         )
         worker._kvpp_cache_allocation_plan = None
         worker.model_runner = MagicMock()
+        worker.model_runner.prefill_moe_graph_pool_slack = 0
         worker.model_runner.model_memory_usage = model_memory_usage
 
         mock_cache_config = MagicMock()
