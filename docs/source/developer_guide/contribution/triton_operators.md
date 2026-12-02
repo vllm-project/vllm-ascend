@@ -43,7 +43,7 @@ Some operators replace a Triton kernel or host wrapper *defined in upstream vLLM
     - [ ] The impl carries every explicit parameter of the original by name; an impl-side `**kwargs` may only absorb extras that the original's own `**kwargs` accepts.
     - [ ] Parameters shared with the original keep the original's relative order; otherwise a keyword-only `[grid]` relaunch binds values to the wrong slots.
     - [ ] NPU-only parameters sit in the impl's tail and carry defaults, so upstream call sites that omit them still work.
-    - [ ] A documented deviation goes into `_KNOWN_SIGNATURE_DEVIATIONS` with the reason and the follow-up plan -- never a silent signature change.
+    - [ ] No deviations: if the impl cannot carry the original's signature, wrap it in an upstream-signature entry that adapts internally (see `apply_top_k_top_p`); never rename or reorder an original parameter.
 - [ ] Update `EXPECTED_OVERRIDE_COUNT` in the test file to the new table size.
 - [ ] Run `TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -sv tests/ut/test_triton_kernel_overrides.py` and make it green.
 - [ ] Warmup: raw-kernel values keep compiling before graph capture; plain-callable values compile lazily on first launch. Register the impl's own warmup variants as described in [Triton JIT warmup on Ascend](../Design_Documents/triton_jit_warmup.md).

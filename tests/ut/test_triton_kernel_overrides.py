@@ -176,17 +176,6 @@ def test_fla_ops_reexport_is_identity_sweepable():
         assert shared.func is chunk_gated_delta_rule
 
 
-# Reviewed deviations from the signature contract below. Everything
-# registered must mirror the original's signature: the dispatcher
-# forwards plain calls verbatim, so a caller's keyword must name an
-# explicit parameter of the impl (an impl-side **kwargs would swallow
-# it silently), and common parameters must keep their relative order
-# so a keyword-only [grid] relaunch binds them to the right slots.
-# No deviations are currently registered: every impl mirrors its
-# original's parameter names and order.
-_KNOWN_SIGNATURE_DEVIATIONS = {}
-
-
 def _kernel_arg_names(kernel):
     """The dispatcher's own extraction, mirrored for the contract test."""
     names = getattr(kernel, "arg_names", None)
@@ -216,22 +205,29 @@ def _explicit_arg_names(kernel):
 
 @pytest.mark.parametrize("key", sorted(TRITON_KERNEL_OVERRIDES))
 def test_impl_signature_mirrors_the_original(key):
-    """Plain-call forwarding makes the impl's signature a contract.
+    """The impl's parameter names and order must mirror the original's.
 
-    The dispatcher forwards plain calls verbatim, so every explicit
-    argument name of the original must exist on the impl explicitly --
-    an impl-side ``**kwargs`` would swallow a renamed or dropped name
-    silently, which is exactly the failure to catch; it only
-    legitimately absorbs caller-only extras that the original's own
-    ``**kwargs`` accepts. Common parameters must keep their relative
-    order so a keyword-only ``[grid]`` relaunch binds them to the right
-    slots; and an impl-only parameter must be optional or upstream
-    call sites would fail on it. Triton-kernel impls only expose names
-    (no default metadata), so the optionality check covers plain
-    callables.
+    The dispatcher forwards plain calls verbatim, so the impl's
+    signature is a caller-facing contract, absolute with no exempted
+    entries. Three checks, in order:
+
+    1. Name coverage: every explicit parameter name of the original
+       exists on the impl. Guards a rename or a drop: a keyword call
+       that worked against the original raises TypeError here, or
+       vanishes silently into an impl-side ``**kwargs``.
+    2. Relative order: parameters common to both sides keep the
+       original's order. Guards insertions and swaps: a keyword-only
+       ``[grid]`` relaunch binds arguments by slot, so shifted values
+       land in the wrong parameters.
+    3. Impl-only optionality: an impl parameter the original lacks
+       must carry a default. Guards required extras: upstream call
+       sites never pass them and would fail.
+
+    Triton-kernel impls expose names only (no default metadata), so
+    check 3 covers plain callables. An impl-side ``**kwargs`` may
+    absorb caller-only extras the original's own ``**kwargs`` also
+    accepts; it must not paper over a missing original name.
     """
-    if key in _KNOWN_SIGNATURE_DEVIATIONS:
-        pytest.skip(_KNOWN_SIGNATURE_DEVIATIONS[key])
     host, attr, _ = _resolve(key)
     original_names = _explicit_arg_names(getattr(host, attr))
     impl = TRITON_KERNEL_OVERRIDES[key]
@@ -242,12 +238,16 @@ def test_impl_signature_mirrors_the_original(key):
     else:
         impl_params = inspect.signature(impl).parameters
         impl_explicit = tuple(n for n, p in impl_params.items() if p.kind is not inspect.Parameter.VAR_KEYWORD)
+    # Check 1, name coverage: no original parameter may be renamed or
+    # dropped on the impl.
     missing = [n for n in original_names if n not in impl_explicit]
     assert not missing, (
         f"{key!r}: impl lacks the original parameters {missing}; verbatim "
         "call sites pass them by name and an impl-side **kwargs would "
         "swallow them silently."
     )
+    # Check 2, relative order: common parameters keep the original's
+    # order so slot-bound [grid] relaunches land values correctly.
     common_original = [n for n in original_names if n in impl_explicit]
     common_impl = [n for n in impl_explicit if n in original_names]
     assert common_original == common_impl, (
@@ -255,6 +255,8 @@ def test_impl_signature_mirrors_the_original(key):
         f"(original: {common_original}, impl: {common_impl}); a "
         "keyword-only [grid] relaunch would bind them to wrong slots."
     )
+    # Check 3, impl-only optionality: an impl-only parameter must carry
+    # a default; upstream call sites never pass it.
     if impl_params is not None:
         extra_required = [
             n
