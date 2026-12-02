@@ -9,7 +9,7 @@ meta:
   date_updated: "2026-11-30"
   tasks:
     - embedding
-  performance_headline: "A3 single-NPU /v1/rerank PASS (Beijing ~0.99946)"
+  performance_headline: "A3 single-NPU Qwen3-Reranker 0.6B/4B/8B with pooling runner and /v1/rerank"
   default_hardware: ascend_910c
   hardware:
     ascend_910c: verified

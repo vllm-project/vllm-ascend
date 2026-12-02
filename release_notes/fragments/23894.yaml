@@ -1,6 +1,0 @@
-pr: 23894
-entries:
-  - category: documentation
-    text: Added an Ascend Atlas A3 Qwen3-Reranker recipe covering 0.6B/4B/8B pooling serve.
-    model: Qwen3-Reranker
-    hardware: ['A3']
