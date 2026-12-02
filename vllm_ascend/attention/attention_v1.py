@@ -521,7 +521,7 @@ class FIAParamProvider:
     num_kv_heads: int | None = None
     input_layout: str = "TND"
     sparse_mode: int = 3
-    next_tokens: int = SWA_INT_MAX
+    next_tokens: int = 2147483647
 
     def resolve(self, attn_metadata) -> dict[str, Any]:
         metadata = attn_metadata[self.layer_name]
