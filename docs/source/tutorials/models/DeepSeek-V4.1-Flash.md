@@ -42,8 +42,10 @@ for the complete support matrix and the
 configuration.
 
 Deployment examples include DSpark speculative decoding and
-`FULL_DECODE_ONLY` ACL Graph. The following table summarizes the
-hardware-specific configurations.
+`FULL_DECODE_ONLY` ACL Graph. For the optional combination of adaptive
+verification and DSpark draft graph execution, see the
+[A3 colocated configuration](#511-dspark-adaptive-verification-with-acl-graph).
+The following table summarizes the hardware-specific configurations.
 
 | Hardware | Weights and model runner | Colocated deployment | PD deployment and features |
 | --- | --- | --- | --- |
@@ -341,6 +343,57 @@ vLLM Ascend revision.
         communication optimizations
         used by this configuration. `enable_cpu_binding` pins worker processes to
         CPUs, while `enable_npugraph_ex` enables the enhanced ACL Graph path.
+
+#### 5.1.1 DSpark Adaptive Verification with ACL Graph
+
+Adaptive verification uses the DSpark confidence head to choose how many draft
+tokens the target model verifies for each request at each decode step. It is
+opt-in and requires Model Runner V2, a checkpoint with a DSpark confidence head,
+and full decode ACL Graphs on the target. Set both
+`--prefill-context-parallel-size` and `--decode-context-parallel-size` to `1`
+(the defaults). Startup rejects adaptive verification if either size exceeds
+`1`, including on the Prefill node in the A2 W4A8 PD example with PCP4.
+See the [adaptive verification guide](../../user_guide/feature_guide/speculative_decoding.md#adaptive-verification)
+and [PR #21137](https://github.com/vllm-project/vllm-ascend/pull/21137).
+
+For this A3 example, follow [Source Code Installation](#42-source-code-installation)
+and select a vLLM Ascend revision that includes
+[PR #21137](https://github.com/vllm-project/vllm-ascend/pull/21137), together with
+the upstream vLLM commit recorded at that revision. The `v0.32.0rc1-a3` image
+from Section 4.1 does not support this configuration: its V4.1 attention
+backend only declares `UNIFORM_BATCH` graph support, so adaptive verification
+fails the variable-length decode graph check at startup.
+
+Start from the A3 colocated serving command above with this source build,
+`VLLM_USE_V2_MODEL_RUNNER=1`, and a compatible checkpoint. The
+[A3 evaluation](#81-a3-dspark-draft-graph-evaluation) used W8A8 weights. Replace
+only `--compilation-config` and `--speculative-config` with the following block.
+Keep the trailing `\` on its closing line so that `--async-scheduling`,
+`--no-swa-bounded-replay`, `--engram-config`, and `--additional-config` remain
+part of the same `vllm serve` command.
+
+```shell
+--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+--speculative-config '{
+    "method":"dspark",
+    "num_speculative_tokens":5,
+    "enable_adaptive_verification":true,
+    "enforce_eager":false
+}' \
+```
+
+`FULL_DECODE_ONLY` enables target graph replay for eligible decode batches,
+including batches with different verification lengths across requests.
+Leave the top-level `--enforce-eager` flag unset to keep these target graphs.
+`enforce_eager` inside `--speculative-config` controls the draft model. Set it
+to `false` to allow FULL draft graph replay for eligible batches, or `true`
+to run the draft model eagerly while retaining target decode graphs and
+adaptive verification.
+
+With the optimization in [PR #23110](https://github.com/vllm-project/vllm-ascend/pull/23110),
+the draft graph path avoids a redundant attention metadata build before
+eligible V4.1 FULL draft replays without context parallelism. Use a build
+that includes that change to get the optimization with the same serving flags.
 
 ### 5.2 1P1D PD Disaggregated Deployment
 
@@ -3015,6 +3068,32 @@ Refer to the
 [AISBench performance evaluation guide](../../developer_guide/evaluation/using_ais_bench.md#execute-performance-evaluation)
 or the [vLLM benchmark guide](https://github.com/vllm-project/vllm/blob/84030bbe3d74d99bad477a3d2e37a973ccd8865c/docs/benchmarking/README.md).
 No production performance baseline is published for this configuration.
+
+### 8.1 A3 DSpark Draft Graph Evaluation
+
+The A3 validation snapshot compares eager and graph execution for the draft
+model on DeepSeek-V4.1-Flash-1017-HW-W8A8 (`20261020_01`). Both runs used colocated
+prefill and decode on 16 logical devices with DP4/TP4 and expert parallelism,
+Model Runner V2, five speculative tokens with adaptive verification,
+target `FULL_DECODE_ONLY` with capture size 192, async scheduling, disabled
+prefix caching, the same frozen adaptive verification cost tables,
+`ACLNN_CACHE_LIMIT=100000`, and `TASK_QUEUE_ENABLE=1`. Only the draft
+`enforce_eager` setting differed. The table reports the median of three
+rounds of 256 requests at concurrency 10, with a 128-token input target and
+100 output tokens per request. See the
+[benchmark setup in PR #22369](https://github.com/vllm-project/vllm-ascend/pull/22369).
+
+| Metric | Draft eager | Draft graph |
+| --- | --- | --- |
+| Mean time per output token (TPOT) | 34.30 ms | 33.07 ms |
+| Output throughput | 270.07 tokens/s | 279.56 tokens/s |
+
+In a separate graph-only comparison on that workload, setting
+`ACLNN_CACHE_LIMIT=100000` instead of leaving it unset reduced mean TPOT
+from 36.57 ms to 33.02 ms and increased estimated peak whole-host memory
+use by about 88.3 GiB.
+Treat the cache setting as optional workload-specific tuning and check
+available host memory before using it.
 
 ## 9 Performance Tuning
 
