@@ -640,7 +640,8 @@
             "Eco-Tech/GLM-5.3-w8a8c8",
             "Eco-Tech/Qwen3.6-27B-w8a8c8-mxfp8",
             "Eco-Tech/Qwen3.6-35B-A3B-w4a8-mxfp",
-            "Eco-Tech/Qwen3.5-397B-A17B-w8a8c8-mxfp8"
+            "Eco-Tech/Qwen3.5-397B-A17B-w8a8c8-mxfp8",
+            "Eco-Tech/Qwen3.8-27B-w8a8-mxfp8"
         ],
         "310p": [
             "vllm-ascend/Qwen3-8B-w8a8sc-310-vllm-tp1",
