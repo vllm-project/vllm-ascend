@@ -259,7 +259,7 @@ class AscendMTPSpeculator310(AscendTargetDependentARSpeculator, MTPSpeculator):
         batch_desc: Any,
     ) -> None:
         """Override upstream Triton _prepare_decode_inputs_kernel for 310P."""
-        del skip_attn, batch_desc
+        del skip_attn
         prepare_decode_inputs_cpu(
             self.draft_tokens[:num_reqs, 0],
             input_batch.seq_lens,
@@ -270,6 +270,13 @@ class AscendMTPSpeculator310(AscendTargetDependentARSpeculator, MTPSpeculator):
             self.max_num_reqs,
             self.advance_draft_positions,
         )
+        num_tokens_padded = getattr(batch_desc, "num_tokens", num_reqs) if batch_desc is not None else num_reqs
+        num_tokens_padded = min(num_tokens_padded, self.input_buffers.input_ids.shape[0])
+        if num_tokens_padded > num_reqs:
+            # FULL decode graphs embed padded rows as well. Clear them after the
+            # prefix copy so stale step-0 IDs (or 310P unaligned tail writes)
+            # are never embedded.
+            self.input_buffers.input_ids[num_reqs:num_tokens_padded].zero_()
 
     @torch.inference_mode()
     def propose(self, *args, **kwargs):  # type: ignore[no-untyped-def]
@@ -348,10 +355,13 @@ class AscendMTPSpeculator310(AscendTargetDependentARSpeculator, MTPSpeculator):
             seq_ub = seq_lens_cpu_upper_bound.clone()
             seq_ub[:num_reqs] = seq_ub[:num_reqs] - rejected[:num_reqs].to(seq_ub.dtype)
 
-        use_full = batch_desc.cg_mode == CUDAGraphMode.FULL
+        assert num_speculative_steps is not None
+        # The captured single-step decode graph writes only to draft_tokens[:, 1]
+        # and does not advance inputs between steps, so keep K>2 draft decode eager.
+        use_full = batch_desc.cg_mode == CUDAGraphMode.FULL and num_speculative_steps <= 2
+        draft_cg_mode = CUDAGraphMode.FULL if use_full else CUDAGraphMode.NONE
         attn_metadata = None
         slot_mappings_by_layer = None
-        assert num_speculative_steps is not None
         # vLLM #60335 passes the per-batch step count on main.
         for step in range(1, num_speculative_steps):
             if not skip_attn and (self.advance_draft_positions or step == 1):
@@ -368,7 +378,7 @@ class AscendMTPSpeculator310(AscendTargetDependentARSpeculator, MTPSpeculator):
                     num_tokens_padded=batch_desc.num_tokens,
                     seq_lens_cpu_upper_bound=seq_ub,
                     step=step,
-                    cg_mode=batch_desc.cg_mode,
+                    cg_mode=draft_cg_mode,
                 )
                 if attn_metadata is not None:
                     for meta in attn_metadata.values():
