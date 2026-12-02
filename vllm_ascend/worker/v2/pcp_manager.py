@@ -376,7 +376,32 @@ class AscendPCPManager(PCPManager):
 
         speculative_config = vllm_config.speculative_config
         if speculative_config is not None:
-            if speculative_config.method not in ("mtp", "eagle3", "dspark", "dflash"):
+            if speculative_config.method == "extract_hidden_states":
+                parallel = vllm_config.parallel_config
+                transfer = vllm_config.kv_transfer_config
+                if (
+                    supports_mm_inputs
+                    or model_config.hf_text_config.model_type != "qwen3"
+                    or model_config.dtype != torch.bfloat16
+                    or model_config.quantization is not None
+                    or pcp_size != 2
+                    or parallel.tensor_parallel_size != 1
+                    or parallel.pipeline_parallel_size != 1
+                    or parallel.data_parallel_size != 1
+                    or parallel.decode_context_parallel_size != 1
+                    or vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.NONE
+                    or vllm_config.cache_config.enable_prefix_caching
+                    or transfer is None
+                    or transfer.kv_connector != "ExampleHiddenStatesConnector"
+                    or transfer.kv_connector_module_path is not None
+                    or transfer.kv_role != "kv_producer"
+                ):
+                    raise NotImplementedError(
+                        "PCP hidden-state extraction requires an unquantized BF16 Qwen3 model, "
+                        "PCP=2, TP=PP=DP=DCP=1, eager mode with prefix caching disabled, "
+                        "and the built-in ExampleHiddenStatesConnector as producer."
+                    )
+            elif speculative_config.method not in ("mtp", "eagle3", "dspark", "dflash"):
                 raise NotImplementedError(
                     "Ascend MRV2 PCP supports speculative decoding only with MTP, Eagle3, DSpark and DFlash."
                 )
@@ -764,6 +789,13 @@ class AscendPCPManager(PCPManager):
             for group in groups
             for layer_name in group.layer_names
         )
+
+    def hidden_state_slots(self, input_batch: InputBatch) -> torch.Tensor | None:
+        """Return canonical cache slots for the batch restored for sampling."""
+        if input_batch is not self._sampling_global_batch:
+            return None
+        assert self._global_batch_slot_mappings is not None
+        return self._global_batch_slot_mappings[:, : input_batch.num_tokens_after_padding]
 
     def refresh_gathered_slot_mappings(self, slot_mappings: torch.Tensor) -> None:
         """Publish updated global slots in the original rank-major PCP layout."""

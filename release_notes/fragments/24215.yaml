@@ -1,0 +1,4 @@
+pr: 24215
+entries:
+  - category: feature
+    text: Added experimental support for hidden-state extraction with prefill context parallelism on unquantized BF16 Qwen3 models. Use eager mode, PCP=2, TP=PP=DP=DCP=1, prefix caching disabled, and the built-in file connector.
