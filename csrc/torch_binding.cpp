@@ -59,6 +59,7 @@
 #include "moe/situ_mx_quant/situ_mx_quant_torch_adpt.h"
 #include "moe/grouped_matmul_situ_quant/grouped_matmul_situ_quant_torch_adpt.h"
 #include "moe/grouped_matmul_situ_quant_msd/grouped_matmul_situ_quant_msd_torch_adpt.h"
+#include "moe/hc_gated_residual_nz/hc_gated_residual_nz_torch_adpt.h"
 #include <c10/core/Device.h>
 #include <c10/core/Scalar.h>
 #include <c10/util/Exception.h>
@@ -3733,5 +3734,14 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "int cache_mode=1, int mask_mode=3, int sort_mode=1, *, Tensor(a!) selected_region_ids) -> ()"
     );
     ops.impl("npu_indexer_region_score.ids_out", torch::kPrivateUse1, &vllm_ascend::npu_indexer_region_score_ids_out);
+
+    ops.def(
+        "npu_hc_gated_residual_nz("
+        "Tensor x, Tensor w_down_nz, Tensor w_up_nz, Tensor gamma, "
+        "Tensor? prev_out=None, Tensor? prev_inject=None, "
+        "float eps=1e-6, int channels=4, int lowrank=320, bool use_combine=True"
+        ") -> (Tensor combined_out, Tensor mixed, Tensor inject)"
+    );
+    ops.impl("npu_hc_gated_residual_nz", torch::kPrivateUse1, &vllm_ascend::npu_hc_gated_residual_nz);
 }
 #endif
