@@ -438,23 +438,19 @@
 #       preservation in vllm#64111). The remaining Ascend deltas are legacy
 #       checkpoint normalizations upstream does not cover (Kimi K2.5 DFlash
 #       YaRN amplitude, un-converted Qwen3 DSpark drafts, and the VL
-#       glm5_next_text wrapper) plus MiniMax DSpark's Ascend config
-#       normalization and weight-header-derived quantization metadata.
+#       glm5_next_text wrapper).
 #    How：
-#       Route MiniMax DSpark drafts through `draft_hf_override`; otherwise call
-#       upstream `hf_config_override` first and apply the legacy normalizations
-#       on top. Preserve the standalone GLM DFly2 draft architecture so the
-#       legacy glm5_next_text MTP rewrite only applies to MTP checkpoints.
+#       Preserve the architecture declared by the standalone GLM DFly2
+#       checkpoint before the legacy glm5_next_text MTP remap. For other
+#       configs, call upstream `hf_config_override`, then apply the legacy
+#       checkpoint normalizations.
 #    Related PR (if no, explain why):
-#       https://github.com/vllm-project/vllm/pull/70843 adds the GLM drafter.
 #       https://github.com/vllm-project/vllm/pull/64111 handles native MiniMax
-#       DSpark recognition and default checkpoint selection. No upstream PR
-#       covers the remaining legacy compatibility or Ascend weight-header
-#       quantization metadata.
+#       DSpark recognition and default checkpoint selection.
+#       https://github.com/vllm-project/vllm/pull/70843 adds the GLM DFly2 drafter.
 #    Future Plan:
 #       Remove these normalizations once the checkpoints ship converted
-#       configs, upstream handles glm5_next_text MTP remapping, and Ascend can
-#       derive MiniMax metadata through a loader extension point.
+#       configs and upstream handles glm5_next_text MTP remapping.
 #
 #   2. `vllm.config.speculative.SpeculativeConfig.__post_init__`
 #    Why:
@@ -1502,6 +1498,23 @@
 #      for the num_blocks flush; follow https://github.com/vllm-project/vllm/pull/65880.
 #    Future Plan:
 #      Remove when upstream adds dirty tracking to UvaBackedTensor flushes.
+#
+
+# ** 37. File: worker/patch_external_weight_filter.py**
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm.model_executor.model_loader.default_loader.DefaultModelLoader.get_all_weights`
+#    Why:
+#      External PLE tables must be skipped before safetensors materializes them,
+#      including when a file contains both PLE and ordinary model weights.
+#    How:
+#      When upstream per-tensor filtering is absent, intercept only models that
+#      request it. Support lazy single-threaded safetensors and reject unsupported
+#      loading modes; ordinary models and native upstream filtering are unchanged.
+#    Related PR:
+#      https://github.com/vllm-project/vllm/pull/64395
+#    Future Plan:
+#      Remove this patch when every supported vLLM version has native filtering.
+
 #
 
 # ** File: platform/patch_kimi_k31_config.py **

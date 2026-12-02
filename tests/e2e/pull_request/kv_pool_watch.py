@@ -394,12 +394,16 @@ def run_pool_hit_sequence(
 # --- A/B runner -------------------------------------------------------------
 
 AB_THROUGHPUT_LIMIT = 0.85
-# 2 warmup rounds of 2 requests, 1 s settle, then 32 timed requests at
-# concurrency 16 (2 waves).
+# 2 warmup rounds of 2 requests, 1 s settle, then 8 waves of 16 requests. The
+# first 3 waves are discarded because pool write-back and scheduler state take
+# longer than one wave to settle, so only waves 4-8 (80 requests) are timed.
 AB_WARMUP_ROUNDS = 2
 AB_WARMUP_REQUESTS = 2
 AB_CONCURRENCY = 16
-AB_REQUESTS = AB_CONCURRENCY * 2
+AB_DISCARD_WAVES = 3
+AB_TIMED_WAVES = 5
+AB_WAVES = AB_DISCARD_WAVES + AB_TIMED_WAVES
+AB_TIMED_REQUESTS = AB_CONCURRENCY * AB_TIMED_WAVES
 AB_PERF_SETTLE_SECONDS = 1.0
 # Let the B leg release device memory and child processes before starting A.
 AB_LEG_GAP_SECONDS = 10
@@ -482,11 +486,11 @@ def _collect_perf(
     probe_hits: dict[str, int] | None = None,
     pool_leg: bool = False,
 ) -> float:
-    """Return input throughput for 32 requests at concurrency 16."""
+    """Return input throughput for the last 80 of 128 requests at concurrency 16."""
     prompt, _ = build_pool_prompts(prompt_tokens)
     if seed_concurrency:
         # Hybrid align only: seed the tail block at the target concurrency so
-        # the first timed wave does not measure an under-populated block.
+        # the timed waves do not measure an under-populated block.
         runner.generate_greedy([prompt] * AB_CONCURRENCY, 1)
     for _ in range(AB_WARMUP_ROUNDS):
         runner.generate_greedy([prompt] * AB_WARMUP_REQUESTS, 1)
@@ -506,10 +510,10 @@ def _collect_perf(
             runner.generate_greedy([prompt], 1)
             probe_hits["hits"] = int(_prefix_cache_hits(runner) - before_local)
 
-    waves = AB_REQUESTS // AB_CONCURRENCY
-    wave_hits: list[float] = []
+    timed_hits: list[float] = []
     elapsed = 0.0
-    for _ in range(waves):
+    for wave in range(1, AB_WAVES + 1):
+        timed = wave > AB_DISCARD_WAVES
         if reset_local_cache:
             # Reset before every wave: the previous wave fills the scheduler-
             # local cache with this prompt, so a single pre-loop reset would
@@ -519,27 +523,35 @@ def _collect_perf(
         before_wave = snapshot_metrics(runner) if reset_local_cache else None
         wave_begin = time.perf_counter()
         runner.generate_greedy([prompt] * AB_CONCURRENCY, 1)
-        elapsed += time.perf_counter() - wave_begin
+        wave_elapsed = time.perf_counter() - wave_begin
+        if timed:
+            elapsed += wave_elapsed
+        hit_text = ""
         if before_wave is not None:
             wave_hit = before_wave.delta_hits(snapshot_metrics(runner))
-            wave_hits.append(wave_hit)
-            print(
-                f"[kv_pool_perf] timed_wave={len(wave_hits)} external_hits={int(wave_hit)}",
-                flush=True,
-            )
-
-    if wave_hits:
-        # Every timed wave must be served by the pool. A collapsed later wave
-        # means the local prefix cache is serving timed requests again.
-        assert all(hits > 0 for hits in wave_hits), (
-            f"PERF_NO_EXTERNAL_HIT: a timed wave got no external hit (per-wave={wave_hits})"
+            if timed:
+                timed_hits.append(wave_hit)
+            hit_text = f" external_hits={int(wave_hit)}"
+        print(
+            f"[kv_pool_perf] wave={wave}/{AB_WAVES} timed={int(timed)} "
+            f"elapsed={wave_elapsed:.3f}s "
+            f"throughput={AB_CONCURRENCY * prompt_tokens / wave_elapsed:.1f} tok/s"
+            f"{hit_text}",
+            flush=True,
         )
-        assert min(wave_hits) >= 0.8 * max(wave_hits), (
+
+    if timed_hits:
+        # Only timed waves gate. The discarded first wave may legitimately have
+        # fewer hits while pool writes are still in flight.
+        assert all(hits > 0 for hits in timed_hits), (
+            f"PERF_NO_EXTERNAL_HIT: a timed wave got no external hit (per-wave={timed_hits})"
+        )
+        assert min(timed_hits) >= 0.8 * max(timed_hits), (
             f"PERF_LOCAL_LEAK: external hits collapsed in a later wave "
-            f"(per-wave={wave_hits}); throughput is not pool-only"
+            f"(per-wave={timed_hits}); throughput is not pool-only"
         )
 
-    return AB_REQUESTS * prompt_tokens / elapsed
+    return AB_TIMED_REQUESTS * prompt_tokens / elapsed
 
 
 def _control_hit_outputs(

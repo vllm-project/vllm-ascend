@@ -55,6 +55,10 @@ TITLES = {
     "developer_guide/contribution/multi_node_test.md": {"en": "Multi-Node Test", "zh": "多节点测试"},
     "developer_guide/contribution/nightly_ci_test.md": {"en": "Nightly CI Test", "zh": "夜间 CI 测试"},
     "developer_guide/contribution/testing.md": {"en": "Testing", "zh": "测试"},
+    "developer_guide/contribution/contributing_tilelang_operators.md": {
+        "en": "Contributing TileLang operators",
+        "zh": "TileLang 算子贡献指南",
+    },
     "developer_guide/contribution/dependency_version_management.md": {
         "en": "Dependency Version Management",
         "zh": "依赖版本管理",
@@ -229,6 +233,10 @@ TITLES = {
         "en": "Mooncake Layerwise Adaptation and Optimization",
         "zh": "Mooncake Layerwise 适配与优化",
     },
+    "user_guide/feature_guide/mooncake_sfa_v2.md": {
+        "en": "Mooncake V2 with SFA KV Offload",
+        "zh": "Mooncake V2 与 SFA KV 卸载",
+    },
     "user_guide/feature_guide/kvpp.md": {"en": "KVPP", "zh": "KVPP"},
     "user_guide/feature_guide/large_scale_ep.md": {"en": "Large Scale EP", "zh": "大规模 EP"},
     "user_guide/feature_guide/lmcache_ascend_deployment.md": {
@@ -239,6 +247,7 @@ TITLES = {
     "user_guide/feature_guide/netloader.md": {"en": "NetLoader", "zh": "NetLoader"},
     "user_guide/feature_guide/pipeline_parallel.md": {"en": "Pipeline Parallelism", "zh": "流水线并行"},
     "user_guide/feature_guide/quantization.md": {"en": "Quantization", "zh": "量化"},
+    "user_guide/feature_guide/qwen_shared_ple.md": {"en": "Shared Qwen PLE Table", "zh": "共享 Qwen PLE 表"},
     "user_guide/feature_guide/rfork.md": {"en": "RFork", "zh": "RFork"},
     "user_guide/feature_guide/sequence_parallelism.md": {"en": "Sequence Parallelism", "zh": "序列并行"},
     "user_guide/feature_guide/short_request_first.md": {
