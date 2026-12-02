@@ -740,9 +740,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 raise RuntimeError(f"Mooncake layerwise: no KV cache group for local layer {local_layer}")
             return [(group_id, layer_idx) for group_id, layer_idx in groups if group_id in self.cacheable_group_ids]
         # GVA groups use stage-local indices too; PP offsets apply to pool keys and remote addresses.
-        return self.physical_layer_to_group_layers.get(
-            local_layer, [] if getattr(self, "has_shared_kv", False) else [(0, local_layer)]
-        )
+        skip_unregistered = getattr(self, "use_kvpp", False) or getattr(self, "has_shared_kv", False)
+        return self.physical_layer_to_group_layers.get(local_layer, [] if skip_unregistered else [(0, local_layer)])
 
     def _masked_block_runs_cached(
         self,
@@ -1203,13 +1202,20 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 checkpoint = masks[group]
                 limit = min(len(ids), request.save_end_token // block_size)
                 if checkpoint is None:
-                    mask[:limit] = True
+                    np.not_equal(ids[:limit], 0, out=mask[:limit])
                 else:
                     limit = min(limit, len(checkpoint))
-                    mask[:limit] = checkpoint[:limit]
+                    # Skip checkpoint pages before the save range used by allocation and transfer tasks.
+                    start = request.save_start_token // block_size
+                    if request.load_spec is not None and not request.load_spec.layerwise_previous_step:
+                        start = request.load_spec.clamp_save_start(start, block_size)
+                    if start < limit:
+                        mask[start:limit] = np.fromiter(
+                            checkpoint[start:limit] if start else checkpoint, dtype=np.bool_, count=limit - start
+                        )
+                        mask[start:limit] &= np.not_equal(ids[start:limit], 0)
 
-            mask[window] = True
-            mask &= np.not_equal(ids, 0)
+            np.not_equal(ids[window], 0, out=mask[window])
             masks[group] = cast(Sequence[bool], mask)
 
     def _compute_reachable_store_masks(

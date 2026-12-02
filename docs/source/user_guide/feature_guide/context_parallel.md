@@ -172,17 +172,18 @@ DCP reuses the ranks introduced by PCP and TP, so stacking DCP does not add rank
 
 #### KV-cache Transfer
 
-The following constraint applies to both standalone DCP and PCP+DCP:
+These settings apply to standalone DCP and PCP+DCP with KV pooling or P/D disaggregation.
 
-- In a KV-cache transfer scenario such as KV pooling or P/D disaggregation, set `cp_kv_cache_interleave_size` to the KV-cache `block_size` (default: 128):
+- **Automatic.** Omit `--cp-kv-cache-interleave-size` and the legacy `--dcp-kv-cache-interleave-size`. vLLM Ascend uses the final KV cache block size.
 
     ```shell
     vllm serve deepseek-ai/DeepSeek-V2-Lite \
         --tensor-parallel-size 2 \
         --decode-context-parallel-size 2 \
-        --cp-kv-cache-interleave-size 128 \
         --kv-transfer-config '{...}'
     ```
+
+- **Manual.** Set `--cp-kv-cache-interleave-size` to the final KV cache block size. For Kimi K3.1 with FP8 KV cache and Mooncake pull, a smaller value also works if it divides the KV cache block size and is a positive multiple of the kernel block size.
 
 - Mooncake block-key layerwise KV pooling supports standalone DCP when the producer and consumer use the same DCP size. PCP and DCP cannot be enabled together for layerwise pooling, and cache groups whose block size is not scaled by DCP (sliding-window, recurrent/align-state, circular-buffer, ...) are not supported with DCP. The smallest cache-group block size must divide every other group block size, and `--prefix-match-unit` must be unset with DCP. GQA/MQA models do not support DCP. Hybrid DCP support is experimental. See [Mooncake Layerwise KV Cache Pooling](mooncake_layerwise_adaptation_and_optimization.md#decode-context-parallelism-dcp).
 
