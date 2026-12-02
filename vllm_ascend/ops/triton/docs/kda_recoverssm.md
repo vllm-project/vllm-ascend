@@ -157,13 +157,14 @@ for single-layer calls; it does not introduce a layer-count constexpr.
 - The caller prepares convolution state before commit. Commit writes only the
   accepted checkpoint destinations and the first `W` convolution positions;
   verification writes `out` and the valid correction/key/gate record spans.
-  On A5 the Kimi and GLM5Next integration also supplies two contiguous BF16
+  The Kimi and GLM5Next integration also supplies two contiguous BF16
   buffers of shape `[capacity, H, Q, K]` per layer. Verify stores the decay
-  and normalized key once per valid record. Commit loads both into FP32 for state updates. Together
-  the buffers require `4 * capacity * H * Q * K` bytes per layer. Callers
-  that omit these optional buffers can still commit from the raw records.
-  When the A5 model commit context has a complete decay address table, verify leaves the raw gate half of the
-  key/gate record untouched. Its allocation and strides are preserved. The standalone verify default writes both halves.
+  and normalized key once per valid record. Commit loads both into FP32 for
+  state updates and requires these record buffers on every layer. Together
+  the buffers require `4 * capacity * H * Q * K` bytes per layer. The model
+  commit context always carries a complete decay address table; verify never
+  writes the raw gate half of the key/gate record. Its allocation and strides
+  are preserved. The standalone verify path writes the key half only.
   Input/output buffers must not alias these write regions unexpectedly.
 - `block_table`, `num_computed_tokens` and `mamba_block_size` must either all be
   absent or all be supplied. Low-level align can additionally write a boundary

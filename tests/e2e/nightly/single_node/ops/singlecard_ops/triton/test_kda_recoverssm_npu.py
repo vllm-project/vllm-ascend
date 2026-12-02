@@ -3,6 +3,7 @@
 """Verify and commit must agree with independent, multi-step KDA recurrence."""
 
 import json
+import math
 from types import SimpleNamespace
 
 import pytest
@@ -142,7 +143,6 @@ def test_request_records_recover_permuted_pages_and_sampler_rows(capacity, heads
             out=output,
             decay_cache=decay,
             normalized_key_cache=normalized_key,
-            store_raw_gate=False,
         )
 
     if graph_mode:
@@ -191,7 +191,7 @@ def test_request_records_recover_permuted_pages_and_sampler_rows(capacity, heads
     torch.testing.assert_close(conv_view, expected_conv, atol=0, rtol=0)
 
 
-def assert_verify_records(correction, kg, records, blocks, record_property, *, raw_gate_stored=True):
+def assert_verify_records(correction, kg, records, blocks, record_property):
     for row, block in enumerate(blocks):
         if block not in records:
             continue
@@ -199,10 +199,9 @@ def assert_verify_records(correction, kg, records, blocks, record_property, *, r
         length = expected_correction.shape[1]
         assert_accuracy(correction[row, :, :length], expected_correction, record_property, f"correction_block{block}")
         actual = kg[row, :, :length]
-        if not raw_gate_stored:
-            key_dim = actual.shape[-1] // 2
-            assert actual[..., key_dim:].isnan().all()
-            actual, expected_kg = actual[..., :key_dim], expected_kg[..., :key_dim]
+        key_dim = actual.shape[-1] // 2
+        assert actual[..., key_dim:].isnan().all()
+        actual, expected_kg = actual[..., :key_dim], expected_kg[..., :key_dim]
         torch.testing.assert_close(actual.cpu().double(), expected_kg, atol=0, rtol=0)
 
 
@@ -311,10 +310,9 @@ def test_multilayer_paged_commit_maps_sampler_rows_and_compacts_conv(
             length,
             decay_cache=decay,
             normalized_key_cache=normalized_key,
-            store_raw_gate=False,
         )
         assert_accuracy(output, expected_output, record_property, "verify")
-        assert_verify_records(correction, kg, records, blocks, record_property, raw_gate_stored=False)
+        assert_verify_records(correction, kg, records, blocks, record_property)
         torch.testing.assert_close(state, initial, atol=0, rtol=0)
         for row, count in enumerate(accepted[:2]):
             correction[row, :, count:] = float("nan")
@@ -602,12 +600,11 @@ def test_recoverssm_preserves_accepted_state_across_steps(
             out=output_buffer,
             decay_cache=decay,
             normalized_key_cache=normalized_key,
-            store_raw_gate=False,
         )
         assert output is output_buffer
         torch.testing.assert_close(state, initial, atol=0, rtol=0)
         assert_accuracy(output, expected_out, record_property, "verify")
-        assert_verify_records(correction, kg, records, blocks, record_property, raw_gate_stored=False)
+        assert_verify_records(correction, kg, records, blocks, record_property)
         # Rejected suffix records must never influence the committed state.
         for row, block in enumerate(blocks):
             if block > 0:
@@ -653,7 +650,6 @@ def test_recoverssm_empty_batch():
         capacity,
         decay_cache=decay,
         normalized_key_cache=normalized_key,
-        store_raw_gate=False,
     )
     assert output.shape == q.shape
     kda_recoverssm_commit(state, correction, kg, decay, normalized_key, a_log, bias, -5.0, starts, indices, indices)
@@ -703,7 +699,6 @@ def test_recoverssm_matches_fp64_small_norms(amplitude, heads, record_property):
         capacity,
         decay_cache=decay,
         normalized_key_cache=normalized_key,
-        store_raw_gate=False,
     )
     assert_accuracy(output, expected, record_property, "verify_small_norms")
     # Retain the stronger small-norm regression checks alongside the common criteria.
@@ -759,7 +754,6 @@ def test_kimi_request_records_match_fp64_kda(capacity, heads, record_property):
         capacity,
         decay_cache=decay,
         normalized_key_cache=normalized_key,
-        store_raw_gate=False,
     )
     assert_accuracy(output, expected, record_property, "kimi_verify_fp64")
     conv = torch.zeros(2, 3 * heads * dim, capacity + 2, dtype=q.dtype, device=device)
@@ -800,18 +794,22 @@ def test_kimi_conv_compaction_matches_native_across_windows(accepted):
         conv = conv.transpose(-1, -2).contiguous()
     native_conv = conv.clone()
     state = torch.zeros(pages, heads, dim, dim, device=device)
+    key_gate = torch.zeros(2, heads, capacity, 2 * dim, dtype=conv.dtype, device=device)
+    decay, normalized_key = recoverssm_module.allocate_kda_verify_caches(key_gate)
+    # Zero key/gate records with A_log = dt_bias = 0 and lower_bound = -5 give
+    # decay = exp(-2.5) and a zero normalized key; this test drives commit
+    # without verify, so fill the records directly.
+    decay.fill_(math.exp(-2.5))
+    normalized_key.zero_()
     records = SimpleNamespace(
         correction=torch.zeros(2, heads, capacity, dim, device=device),
-        key_gate=torch.zeros(2, heads, capacity, 2 * dim, dtype=conv.dtype, device=device),
-        decay_cache=None,
-        normalized_key_cache=None,
+        key_gate=key_gate,
+        decay_cache=decay,
+        normalized_key_cache=normalized_key,
     )
     layer = SimpleNamespace(
         kv_cache=(conv, state),
         recoverssm_records=records,
-        A_log=torch.zeros(heads, device=device),
-        dt_bias=torch.zeros(heads * dim, device=device),
-        gate_lower_bound=-5.0,
         local_num_heads=heads,
         head_dim=dim,
     )
@@ -914,7 +912,6 @@ def test_kimi_recoverssm_matches_fp64_over_multiple_windows(heads, record_proper
             capacity,
             decay_cache=records.decay_cache,
             normalized_key_cache=records.normalized_key_cache,
-            store_raw_gate=False,
         )
         assert_accuracy(actual, expected, record_property, f"kimi_multistep_output_{step}")
         counts = torch.tensor(accepted, dtype=torch.int32, device=device)
@@ -972,10 +969,9 @@ def test_recoverssm_ragged_tiles(key_dim, value_dim, lower_bound, record_propert
         capacity,
         decay_cache=decay,
         normalized_key_cache=normalized_key,
-        store_raw_gate=False,
     )
     assert_accuracy(output, expected_output, record_property, "verify_ragged")
-    assert_verify_records(correction, kg, records, blocks, record_property, raw_gate_stored=False)
+    assert_verify_records(correction, kg, records, blocks, record_property)
     torch.testing.assert_close(state, initial, atol=0, rtol=0)
     kda_recoverssm_commit(
         state, correction, kg, decay, normalized_key, a_log, bias, lower_bound, offsets, indices, counts
@@ -1246,7 +1242,8 @@ def test_model_commit_context(batch, graph_mode, num_layers, record_property):
     counts_cpu = torch.tensor(([1, 3, 6] * ((batch + 2) // 3))[:batch], dtype=torch.int32)
     counts = counts_cpu.npu()
     entries, seeds = [], []
-    # k=0 and g=A_log=dt_bias=0 give S_after = S_before * exp(-2.5 * accepted).
+    # Zero key/gate records give decay = exp(-2.5) per accepted token, so
+    # S_after = S_before * exp(-2.5 * accepted).
     for layer_no in range(num_layers):
         seed = torch.arange(slots, dtype=torch.float32) * 0.002 + (layer_no + 1) * 0.001
         state = allocate((slots, heads, dim, dim), torch.float32, (state_page_stride, dim * dim, dim, 1))
@@ -1259,6 +1256,12 @@ def test_model_commit_context(batch, graph_mode, num_layers, record_property):
             torch.bfloat16,
             (2 * state_page_stride, span * 2 * dim, 2 * dim, 1),
         ).zero_()
+        decay, normalized_key = recoverssm_module.allocate_kda_verify_caches(kg)
+        # Zero key/gate records with A_log = dt_bias = 0 and lower_bound = -5 give
+        # decay = exp(-2.5) and a zero normalized key; this test drives commit
+        # without verify, so fill the records directly.
+        decay.fill_(math.exp(-2.5))
+        normalized_key.zero_()
         conv = allocate((slots, 3 * heads * dim, 8), torch.bfloat16, (2 * state_page_stride, 1, 3 * heads * dim))
         conv.copy_(torch.arange(8, dtype=torch.bfloat16, device="npu").view(1, 1, 8) + layer_no * 4)
         if not is_conv_state_dim_first():
@@ -1269,11 +1272,8 @@ def test_model_commit_context(batch, graph_mode, num_layers, record_property):
             SimpleNamespace(
                 kv_cache=(conv, state),
                 recoverssm_records=SimpleNamespace(
-                    correction=correction, key_gate=kg, decay_cache=None, normalized_key_cache=None
+                    correction=correction, key_gate=kg, decay_cache=decay, normalized_key_cache=normalized_key
                 ),
-                A_log=torch.zeros(heads, device="npu"),
-                dt_bias=torch.zeros(heads * dim, device="npu"),
-                gate_lower_bound=-5.0,
                 local_num_heads=heads,
                 head_dim=dim,
             )
@@ -1386,10 +1386,9 @@ def test_commit_window_uses_device_path(
             span,
             decay_cache=decay,
             normalized_key_cache=normalized_key,
-            store_raw_gate=False,
         )
         assert_accuracy(output, golden_output, record_property, f"window_layer{layer_no}_verify")
-        assert_verify_records(correction, kg, records, blocks, record_property, raw_gate_stored=decay is None)
+        assert_verify_records(correction, kg, records, blocks, record_property)
         if decay is not None:
             # Commit must read both BF16 records even if raw keys and gates are overwritten.
             kg.fill_(float("nan"))
