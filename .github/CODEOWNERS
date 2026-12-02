@@ -102,6 +102,7 @@
 
 # device / device_allocator
 /vllm_ascend/device @zzzzwwjj @Tflowers-0129
+/vllm_ascend/device/device_op.py @QwertyJack
 /vllm_ascend/device_allocator @weijinqian0 @Ronald1995
 
 # distributed
