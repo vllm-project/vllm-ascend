@@ -24,10 +24,10 @@ def graph_pool_slack(segments, device):
 
 def prefill_moe_graph_sizes(config):
     parallel = config.parallel_config
-    text = config.model_config.hf_text_config
+    plan = getattr(config.model_config, "prefill_moe_graph_plan", None)
     if not (
         config.model_config.enforce_eager
-        and getattr(text, "model_type", None) in ("deepseek_v41", "deepseek_v41_text")
+        and plan is not None
         and getattr(config.cache_config, "swa_bounded_replay", False)
         and parallel.tensor_parallel_size == 1
         and parallel.prefill_context_parallel_size == 4
@@ -39,20 +39,14 @@ def prefill_moe_graph_sizes(config):
         and get_current_hardware_profile().moe_comm_policy == MoECommPolicy.CAPACITY_AND_EXPERT_DENSITY
     ):
         return ()
-    full = config.scheduler_config.max_num_batched_tokens // parallel.prefill_context_parallel_size
-    # PCP replay keeps one local window per rank, rather than dividing a
-    # single window between PCP peers.
-    tail = text.sliding_window
-    # Keep the validated graph budget bounded. Other shapes remain eager.
-    return (full, tail) if (full, tail) == (1024, 128) else ()
+    return plan[0]
 
 
 class PrefillMoEGraphs:
     """Share scratch in serial layer order; copy outputs before pool reuse."""
 
     def __init__(self, config):
-        self.sizes = prefill_moe_graph_sizes(config)
-        self.cut = max(config.model_config.hf_text_config.kv_source_layer_ids)
+        self.sizes, self.cut = config.model_config.prefill_moe_graph_plan
         self.pool = torch.npu.graph_pool_handle()
         self.buffers = {}
         self.graphs = {}
@@ -83,10 +77,10 @@ class PrefillMoEGraphs:
             )
         x, logits, ids = self.buffers[key]
         if n < stride:
-            x.zero_()
-            logits.zero_()
+            x[n:].zero_()
+            logits[n:].zero_()
             if ids is not None:
-                ids.zero_()
+                ids[n:].zero_()
         x[:n].copy_(hidden_states)
         logits[:n].copy_(router_logits)
         if ids is not None:

@@ -3,7 +3,6 @@ from unittest.mock import patch
 
 import pytest
 import torch
-from vllm.transformers_utils.configs.deepseek_v41 import DeepseekV41Config
 
 from vllm_ascend.ascend_forward_context import MoECommType
 from vllm_ascend.device.hardware_profile import MoECommPolicy
@@ -16,7 +15,7 @@ def configuration():
     return SimpleNamespace(
         model_config=SimpleNamespace(
             enforce_eager=True,
-            hf_text_config=DeepseekV41Config(text_config={"model_type": "deepseek_v41_text", "sliding_window": 128}),
+            prefill_moe_graph_plan=((1024, 128), 20),
         ),
         cache_config=SimpleNamespace(swa_bounded_replay=True),
         parallel_config=SimpleNamespace(
@@ -26,7 +25,6 @@ def configuration():
             use_ubatching=False,
             enable_eplb=False,
         ),
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=4096),
         lora_config=None,
     )
 
@@ -52,7 +50,7 @@ def test_memory_budget_counts_private_reserved_slack_only_once():
         ("parallel_config", "enable_eplb", True, ()),
         ("cache_config", "swa_bounded_replay", False, ()),
         ("model_config", "enforce_eager", False, ()),
-        ("scheduler_config", "max_num_batched_tokens", 8192, ()),
+        ("model_config", "prefill_moe_graph_plan", None, ()),
     ],
 )
 def test_only_bounded_supported_prefill_shapes(section, key, value, expected):
