@@ -9,6 +9,7 @@ from vllm.v1.worker.gpu import model_runner as upstream
 from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp as _dispatch_cg_and_sync_dp
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.utils import pad_num_tokens, vllm_version_is
 from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
 
@@ -216,9 +217,15 @@ def initialize_kv_cache(
 
     # Capture warmup providers that depend on allocated KV-cache strides.
     # Ascend allocates the backend's kernel-block views directly.
-    # HiSparse uses the native allocator and still needs native rebinding.
+    # Keep native mapping for HiSparse tensor views. The Ascend HiSparse
+    # backend prepares Indexer tuples and handles their physical page stride.
     attn_groups = (
-        (g for groups in self.attn_groups + getattr(self.speculator, "attn_groups", []) for g in groups)
+        (
+            group
+            for groups in self.attn_groups + getattr(self.speculator, "attn_groups", [])
+            for group in groups
+            if not isinstance(group.kv_cache_spec, AscendSFAIndexerCacheSpec)
+        )
         if self.vllm_config.attention_config.hisparse_config is not None
         else ()
     )
