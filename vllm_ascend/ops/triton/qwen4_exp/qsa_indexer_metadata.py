@@ -118,11 +118,7 @@ def _build_qsa_metadata_kernel(
     if circular_buffer_size > 0:
         if num_block_table_columns > 0:
             clamped_position = tl.maximum(logical_position, 0)
-            valid = (
-                mapped
-                & (logical_position >= 0)
-                & (token_idx + circular_buffer_size >= query_end)
-            )
+            valid = mapped & (logical_position >= 0) & (token_idx + circular_buffer_size >= query_end)
             physical_block = tl.load(
                 block_table_ptr + request * block_table_stride_0,
                 mask=valid,
