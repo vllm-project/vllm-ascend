@@ -27,6 +27,7 @@ from vllm.v1.attention.backend import (
 )
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID  # type: ignore
 from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs  # type: ignore[import-not-found]
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode, MLAAttentionSpec
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -184,14 +185,24 @@ class AscendMLAAttention(MLAAttention):
 
         def get_kv_cache_config(self, vllm_config: VllmConfig):
             config = super().get_kv_cache_config(vllm_config)
-            spec = self._get_ascend_cache_layout(vllm_config, config.spec, config.is_draft)
+            is_draft = config.is_draft or self.is_draft_layer
+            spec = self._get_ascend_cache_layout(vllm_config, config.spec, is_draft)
+            manager_config = config.manager_config
             if isinstance(spec, AscendMLAAttentionSpec):
                 spec = replace(
                     spec,
-                    is_draft=config.is_draft or self.is_draft_layer,
+                    is_draft=is_draft,
                     non_causal_multi_token_decode=self.non_causal_multi_token_decode,
                 )
-            return replace(config, spec=spec, is_draft=config.is_draft or self.is_draft_layer)
+                speculative_config = getattr(vllm_config, "speculative_config", None)
+                if (
+                    is_draft
+                    and config.manager_cls is SlidingWindowManager
+                    and getattr(speculative_config, "method", None) == "dflash"
+                ):
+                    # DFlash precomputes every context row. Its attention kernel applies the window.
+                    manager_config = FullAttentionManager.config()
+            return replace(config, spec=spec, manager_config=manager_config, is_draft=is_draft)
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> AscendMLAAttentionSpec:
         """Publish the complete cache demand using the selected execution format."""
