@@ -52,8 +52,12 @@ dispatch takes views of the live prefix of the existing page tables, sequence
 lengths and device query offsets. Dummy request boundaries do not become live
 queries, and this trimming introduces no device-to-host synchronization.
 
-The fast softmax path guards valid scores outside its supported magnitude
-range. Multi-query cores record this guard separately for each query and replay
+The fast softmax path guards positive scores above 32, nonfinite denominators,
+and nonempty heads whose denominator is below `2**-90`. A negative score below
+-32 alone does not trigger replay: its tiny probability may be negligible beside
+the other keys. The denominator check protects heads where underflow would
+affect the result, while empty sparse selections retain zero output.
+Multi-query cores record this guard separately for each query and replay
 only affected queries with stable online softmax. A single outlier therefore
 does not replay all queries assigned to that core. Guard flags are refreshed on
 each invocation, including graph replay; padded queries do not trigger replay.
@@ -92,6 +96,7 @@ pytest -q tests/e2e/pull_request/one_card/test_catlass_qsfa.py
 pytest -q tests/e2e/pull_request/one_card/test_catlass_qsfa_prefill.py
 pytest -q tests/e2e/pull_request/one_card/test_catlass_qsfa_padding.py
 pytest -q tests/e2e/pull_request/one_card/test_catlass_qsfa_selective_replay.py
+pytest -q tests/e2e/pull_request/one_card/test_catlass_qsfa_negative_guard.py
 ```
 
 These tests compare prefill and decode output with a PyTorch reference and
@@ -102,6 +107,8 @@ PCP head/tail query partitions. Padding tests poison unused queries and sparse
 indices, compare valid rows with unpadded execution, and replay graphs with
 changing live prefixes and entirely empty batches. Selective replay tests inject
 outliers in either AIV's heads, check query guard flags and an FP32 reference,
-and replay changed outliers and poisoned padding. Model accuracy and paired
+and replay changed outliers and poisoned padding. Negative-tail tests check both
+AIV halves in single-wave decode and multi-wave prefill, including harmless
+negative outliers, whole-head underflow and empty selections. Model accuracy and paired
 latency/throughput measurements remain necessary before claiming a performance
 improvement for a deployment.

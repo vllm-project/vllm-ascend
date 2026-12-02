@@ -12,6 +12,8 @@ entries:
       With CATLASS sparse attention enabled, prefill numerical fallback replays
       only queries that need stable softmax, avoiding redundant work for
       unaffected queries on the same core.
+      Negligible negative attention scores no longer cause fallback when the
+      softmax denominator remains safe; overflow and underflow protection remain.
   - category: dependency
     text: >-
       The catlass extra now installs ascend-catlass==2.3.0 for the new lightning

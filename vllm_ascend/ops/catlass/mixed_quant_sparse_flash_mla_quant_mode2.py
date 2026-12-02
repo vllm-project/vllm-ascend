@@ -1016,7 +1016,11 @@ def _csa_init_fixed_decode(sync, bufs, sinks, rows, slot, has_sinks, guard):
             active, _ = tla.update_mask(rows, dtype=tla.Float32)
             anchor = tla.full(_MODE2_SOFTMAX_ANCHOR, dtype=tla.Float32)
             zero = tla.full(0.0, dtype=tla.Float32)
+            one, _ = tla.update_mask(1, dtype=tla.Int32)
+            # Aligned scratch lane: whether any real key (or sink) was seen.
+            _vector_tensor(guard + 8, VL, 1).store(tla.full(0, dtype=tla.Int32), mask=one)
             if has_sinks:
+                _vector_tensor(guard + 8, VL, 1).store(tla.full(1, dtype=tla.Int32), mask=one)
                 values = ub_sinks.load()
                 signless = tla.full(0x7FFFFFFF, dtype=tla.Int32)
                 bits = tla.bitwise_and(values.bitcast(tla.Int32), signless)
@@ -1585,12 +1589,15 @@ def _mode2_fixed_softmax(
         active_rows, _ = tla.update_mask(rows, dtype=tla.Float32)
         anchor = tla.full(_MODE2_SOFTMAX_ANCHOR, dtype=tla.Float32)
         zero = tla.full(0, dtype=tla.Int32)
-        signless = tla.full(0x7FFFFFFF, dtype=tla.Int32)
         limit = tla.full(_MODE2_SOFTMAX_BOUND, dtype=tla.Int32)
         invalid = tla.full(_MODE2_INVALID_ROW if descriptor_mask else 0, dtype=tla.Int32)
         cmp_mode = "ne" if descriptor_mask else "eq"
         mask0 = tla.cmp(_vector_view(masks, 0, VL).load(), invalid, mode=cmp_mode)
         mask1 = tla.cmp(_vector_view(masks, 1, VL).load(), invalid, mode=cmp_mode)
+        seen = _vector_tensor(guard + 8, VL, 1)
+        live = tla.where(tla.bitwise_or(mask0, mask1), tla.full(1, dtype=tla.Int32), zero)
+        live = live.reduce(tla.ReductionOp.MAX, mask=f32)
+        seen.store(tla.max(seen.load(), live, mask=one), mask=one)
         brc = tla.params.NormalLoadParams(load_dist=tla.params.LoadDist.DIST_BRC_B32)
         narrow = tla.params.CastParams(
             reg_slot=tla.params.RegSlot.ZERO,
@@ -1607,8 +1614,9 @@ def _mode2_fixed_softmax(
                 previous = _vector_view(totals, row, 1).load(params=brc)
             s0 = tla.mul(_matrix_tile(cols, row, 0, 1, VL).load(), scale, mask=f32)
             s1 = tla.mul(_matrix_tile(cols, row, VL, 1, VL).load(), scale, mask=f32)
-            m0 = tla.bitwise_and(s0.bitcast(tla.Int32), signless)
-            m1 = tla.bitwise_and(s1.bitcast(tla.Int32), signless)
+            # Negative tails can underflow harmlessly; guard positive overflow here.
+            m0 = tla.max(s0.bitcast(tla.Int32), zero)
+            m1 = tla.max(s1.bitcast(tla.Int32), zero)
             magnitude = tla.max(magnitude, tla.where(mask0, m0, zero))
             magnitude = tla.max(magnitude, tla.where(mask1, m1, zero))
             p0 = tla.exp(tla.sub(s0, anchor, mask=f32), mask=mask0)
@@ -1668,6 +1676,26 @@ def _mode2_accumulate_columns(
             _mode2_fixed_softmax(
                 scores, probs, sums, peaks, weights, scale, guard, descriptor_mask, columns, False, False
             )
+
+
+@tla.jit
+def _mode2_guard_denominator(sums, guard):
+    # At most 2048 BF16 probabilities can flush below 2**-126. Keeping
+    # the denominator >= 2**-90 bounds that lost mass by 2**-25.
+    with tla.vec.func(mode="simd"):
+        active, _ = tla.update_mask(Q_ROWS // 2, dtype=tla.Float32)
+        one, _ = tla.update_mask(1, dtype=tla.Int32)
+        total = _vector_tensor(sums, Q_ROWS // 2, 1).load()
+        tiny = tla.cmp(total, tla.full(2.0**-90, dtype=tla.Float32), mode="lt", mask=active)
+        bits = tla.bitwise_and(total.bitcast(tla.Int32), tla.full(0x7FFFFFFF, dtype=tla.Int32))
+        nonfinite = tla.cmp(bits, tla.full(0x7F800000, dtype=tla.Int32), mode="ge", mask=active)
+        bad = tla.where(tla.bitwise_or(tiny, nonfinite), tla.full(1, dtype=tla.Int32), tla.full(0, dtype=tla.Int32))
+        bad = bad.reduce(tla.ReductionOp.MAX, mask=active)
+        live = _vector_tensor(guard + 8, VL, 1).load()
+        bad = tla.min(bad, live, mask=one)
+        status = _vector_tensor(guard, VL, 1)
+        status.store(tla.max(status.load(), bad, mask=one), mask=one)
+        tla.local_mem_bar(tla.params.MemType.VEC_STORE, tla.params.MemType.VEC_LOAD)
 
 
 @tla.jit
@@ -1732,6 +1760,8 @@ def _mode2_softmax(
                 scale,
             )
         if last:
+            if fixed:
+                _mode2_guard_denominator(total, guard)
             _mode2_guard_empty_rows(total, peak)
         _set_both_aiv(sync.s_free, tla.pipes.VECTOR)
         sync.m_p.unlock(pipe=tla.pipes.VECTOR)
@@ -2932,8 +2962,8 @@ def sparse_flash_mla_quant_mode2_kernel(
     _wait_decode_guard(guard_written, guard_visible)
     flags = _vector_tensor(tla.recast_ptr(guard_data, dtype=tla.Int32), 16, 1)
     if flags[0] | flags[8] != 0:
-        # The fixed exponent is safe for |score| <= 32. Multi-query cores
-        # replay only flagged queries; unaffected queries keep their fast result.
+        # Replay positive overflow or an unsafe denominator. Multi-query cores
+        # replay only flagged queries; harmless negative tails keep the fast result.
         _mode2_query_range(
             sync,
             bufs,
