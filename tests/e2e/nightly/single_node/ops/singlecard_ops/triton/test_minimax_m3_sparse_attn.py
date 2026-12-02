@@ -9,7 +9,7 @@ Triton sparse-attention reference.
 Default sparse-attention backend selection runs both Triton and torch_npu.
 Select one backend with::
 
-    cd tests/e2e/nightly/single_node/ops/singlecard_ops/
+    cd tests/e2e/nightly/single_node/ops/singlecard_ops/triton/
     pytest test_minimax_m3_sparse_attn.py --msa-m3-sparse-backend=torch_npu
 
 Test cases are adapted from
