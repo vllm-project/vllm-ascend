@@ -513,11 +513,14 @@ def test_sparse_mla_full_forward_uses_real_rows_and_latent_values(graph_mode, em
 
 
 @pytest.mark.parametrize("graph_mode", [CUDAGraphMode.NONE, CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL])
-@pytest.mark.parametrize("actual_tokens", [0, 1, 3])
 @pytest.mark.parametrize("gate_tp_enabled,has_indexer", [(False, True), (True, True), (True, False)])
 @pytest.mark.parametrize(
-    "dcp_enabled,sharded_decode,global_prefill",
-    [(False, False, True), (False, True, False), (True, False, True)],
+    "dcp_enabled,sharded_decode,global_prefill,actual_tokens",
+    [
+        (*mode, tokens)
+        for mode in [(False, False, True), (False, True, False), (True, False, True)]
+        for tokens in ([1, 3] if mode[0] else [0, 1, 3])
+    ],
 )
 def test_nope_pcp_forward_preserves_collective_rows_on_empty_and_uneven_ranks(
     dcp_enabled, sharded_decode, global_prefill, actual_tokens, graph_mode, gate_tp_enabled, has_indexer

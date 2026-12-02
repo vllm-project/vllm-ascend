@@ -8,8 +8,7 @@ from vllm.config import VllmConfig
 from vllm.distributed import get_dcp_group, get_pcp_group, get_tp_group
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import get_dtype_size, kv_cache_dtype_str_to_dtype
-from vllm.v1.attention.backends.mla.flashmla_sparse import get_prefill_workspace_size
-from vllm.v1.attention.backends.mla.sparse_utils import request_row_bounds
+from vllm.v1.attention.backends.mla.flashmla_sparse import gathered_prefill_shards, get_prefill_workspace_size
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens, split_prefill_chunks
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.worker.workspace import current_workspace_manager
@@ -42,7 +41,6 @@ from vllm_ascend.attention.sfa_v1 import (
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     PreprocessType,
-    apply_prefill_as_decode_mask,
     has_requests_to_run_as_prefill,
     is_dcp_enabled,
     split_decodes_and_prefills,
@@ -370,20 +368,14 @@ class AscendSFADCPMetadataBuilder(
 
         row_bounds = np.arange(len(lengths) + 1)
         if pcp is not None:
-            # PCP orders local rows by phase, then global request. Include absent
-            # requests in that same order so every rank issues identical gathers.
-            phases = apply_prefill_as_decode_mask(batch.is_prefilling_np, batch.prefill_runs_as_decode_np)
-            order = np.argsort(phases[: batch.num_reqs], kind="stable")
-            counts = np.zeros_like(order)
-            if metadata.num_actual_tokens:
-                local_ids = np.asarray(pcp.local_to_global_req_indices)
-                bounds = request_row_bounds(local_ids)
-                present = local_ids[bounds[:-1]]
-                counts[present] = np.diff(bounds)
-                assert np.array_equal(order[counts[order] > 0], present), "Unexpected PCP request row order"
-            row_bounds = np.r_[0, counts[order].cumsum()]
+            # DCP replicates decode queries; PCP keeps every prefill on every
+            # rank. Its adjacent fragments share one complete-history budget.
+            local_ids = np.asarray(pcp.local_to_global_req_indices)
+            row_bounds, rows_per_rank = gathered_prefill_shards(local_ids, local_rows[local_ids].numpy())
+            order = local_ids[row_bounds[:-1]]
+            assert len(order) == len(lengths), "PCP+DCP requires every request on each rank"
+            local_rows = torch.from_numpy(rows_per_rank)
             if not np.array_equal(order, np.arange(len(order))):
-                local_rows = local_rows[order]
                 device_order = torch.as_tensor(order, device=self.device)
                 global_dcp_block_table = global_dcp_block_table[device_order]
                 history_blocks = history_blocks[device_order]
@@ -796,36 +788,18 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         # HCCL does not transport FP8 directly; preserve its raw cache bytes.
         gathered, handle = all_gather_async(as_byte_view(gather_input), self.dcp_group, output=receive)
         context.gather_context = DCPGatherContext(gathered.view(cache.dtype), handle, None, split_sizes)
-        if attn_metadata.num_actual_tokens == 0 and not context.kv_gather_batches:
-            # A single-group idle receiver has no later attention consumer.
-            pending = context.gather_context
-            context.gather_context = None
-            self._finish_dcp_packed_gather(pending)
-
-    def _on_attention_skipped(self, kv_cache, attn_metadata):
-        if attn_metadata.dcp_context.kv_gather_batches:
-            self._execute_kv_gather_batches(None, None, kv_cache, None, attn_metadata)
 
     def _execute_kv_gather_batches(self, ql_nope, q_pe, kv_cache, topk_indices, attn_metadata):
         context = attn_metadata.dcp_context
         batches = context.kv_gather_batches
         assert batches is not None
-        output = None
-        if ql_nope is not None:
-            output = current_workspace_manager().get_simultaneous((tuple(ql_nope.shape), ql_nope.dtype))[0]
-            output[batches[-1].tokens.stop :].zero_()
+        output = current_workspace_manager().get_simultaneous((tuple(ql_nope.shape), ql_nope.dtype))[0]
+        output[batches[-1].tokens.stop :].zero_()
         for batch in batches:
             # The first gather may already be in flight across the indexer.
             if context.gather_context is None:
                 self._record_dcp_kv_gather_context(kv_cache, attn_metadata, batch.block_ids)
             rows = batch.tokens
-            if rows.start == rows.stop:
-                pending = context.gather_context
-                assert pending is not None
-                context.gather_context = None
-                self._finish_dcp_packed_gather(pending)
-                continue
-            assert output is not None
             output[rows] = self._execute_gathered_sfa(
                 ql_nope[rows],
                 None if q_pe is None else q_pe[rows],

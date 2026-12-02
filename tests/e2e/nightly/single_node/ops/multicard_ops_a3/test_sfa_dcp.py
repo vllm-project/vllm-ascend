@@ -14,6 +14,7 @@ import torch.distributed as dist
 
 pytest.importorskip("torch_npu")
 
+from vllm.config import ParallelConfig  # noqa: E402
 from vllm.distributed.parallel_state import (  # noqa: E402
     destroy_distributed_environment,
     init_distributed_environment,
@@ -80,7 +81,9 @@ def test_whole_request_history_batches_match_full_attention(context, latent, rop
     config = SimpleNamespace(
         model_config=SimpleNamespace(max_model_len=length, dtype=torch.bfloat16),
         cache_config=SimpleNamespace(block_size=page),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=RANKS, cp_kv_cache_interleave_size=page),
+        parallel_config=ParallelConfig(
+            prefill_context_parallel_size=RANKS, decode_context_parallel_size=RANKS, cp_kv_cache_interleave_size=page
+        ),
         attention_config=SimpleNamespace(sparse_mla_prefill_workspace_factor=2),
     )
     builder = AscendSFADCPMetadataBuilder.__new__(AscendSFADCPMetadataBuilder)
@@ -88,20 +91,36 @@ def test_whole_request_history_batches_match_full_attention(context, latent, rop
     builder.kernel_block_size = builder.cp_kv_cache_interleave_size = page
     builder.arange_buffer = torch.arange(2 * RANKS, dtype=torch.int32, device="npu")
     builder.dcp_collective_rank_order = torch.arange(RANKS, dtype=torch.int32, device="npu")
-    # A 2P-token prefill has two one-token rows per rank. Short queries
-    # exercise replicated-request sharding and leave some groups idle.
+    # A 2P-token prefill has two one-token rows per rank; short prefills
+    # and decode queries are replicated when DCP shards their KV history.
     pcp = AscendPCPManager.__new__(AscendPCPManager)
-    pcp.pcp_world_size, pcp.dcp_world_size, pcp.shard_decode_requests = RANKS, RANKS, True
+    pcp.pcp_world_size, pcp.dcp_world_size = RANKS, RANKS
+    pcp.shard_decode_requests = config.parallel_config.pcp_shard_decode_requests
+    pcp.bind_config(config)
+    assert not pcp.shard_decode_requests
     scheduled = np.array([2 * RANKS if rope else 1, 1, 1])
     phases = np.array([True, False, False])
     segments = pcp._get_rank_segments(rank, scheduled, phases, np.r_[0, scheduled.cumsum()])
     requests = [segment.global_batch_req_idx for segment in segments]
+    query_lens = [segment.num_tokens for segment in segments]
+    assert all(query_lens) and set(requests) == {0, 1, 2}
     table = torch.arange(1, 7, dtype=torch.int32, device="npu").view(3, 2)
     local_table = table[requests]
-    starts = torch.arange(len(requests) + 1, dtype=torch.int32)
-    lengths = torch.full((len(requests),), length, dtype=torch.int32)
+    starts = torch.tensor([0, *np.cumsum(query_lens)], dtype=torch.int32)
+    global_starts = np.r_[0, scheduled.cumsum()]
+    lengths = torch.tensor(
+        [
+            length
+            - scheduled[s.global_batch_req_idx]
+            + s.global_batch_slice.stop
+            - global_starts[s.global_batch_req_idx]
+            for s in segments
+        ],
+        dtype=torch.int32,
+    )
+    num_tokens = sum(query_lens)
     metadata = AscendSFADCPMetadata(
-        len(requests),
+        num_tokens,
         starts[:-1].npu(),
         lengths.npu(),
         lengths,
@@ -109,7 +128,7 @@ def test_whole_request_history_batches_match_full_attention(context, latent, rop
         local_table,
         None,
         None,
-        num_prefills=len(requests),
+        num_prefills=int(phases[requests].sum()),
         block_size=page,
         pcp_has_global_prefill=True,
         dcp_context=DCPContext(starts[:-1].npu(), local_table, lengths.npu()),
@@ -142,9 +161,12 @@ def test_whole_request_history_batches_match_full_attention(context, latent, rop
     all_kv = torch.randn(RANKS, 7, page, kv_heads, latent + rope, generator=generator).bfloat16().npu()
     kv = tuple(t.contiguous() for t in all_kv[rank].split((latent, rope), -1))
     full_kv = tuple(t.contiguous() for t in all_kv[:, 1:].flatten(0, 1).split((latent, rope), -1))
-    q = torch.randn(len(requests), 8, latent, generator=generator).bfloat16().npu()
-    qr = torch.randn(len(requests), 8, rope, generator=generator).bfloat16().npu() if rope else None
-    indices = (torch.arange(128, dtype=torch.int32, device="npu") * (length // 128)).repeat(len(requests), kv_heads, 1)
+    q = torch.randn(num_tokens, 8, latent, generator=generator).bfloat16().npu()
+    qr = torch.randn(num_tokens, 8, rope, generator=generator).bfloat16().npu() if rope else None
+    positions = torch.cat([torch.arange(end - count, end) for end, count in zip(lengths, query_lens)]).npu()
+    indices = torch.arange(128, device="npu")[None, :] * (positions[:, None] + 1) // 128
+    indices[:, -1] = positions
+    indices = indices[:, None, :].expand(-1, kv_heads, -1).to(torch.int32).contiguous()
     _, full_table = builder._build_compact_kv_gather_metadata(
         local_table,
         global_dcp_block_table=table,
@@ -152,14 +174,11 @@ def test_whole_request_history_batches_match_full_attention(context, latent, rop
     )
     with patch("vllm_ascend.attention.context_parallel.sfa_cp.current_workspace_manager", return_value=manager):
         impl._kv_gather_workspace()
-        manager.get_simultaneous(((4, *q.shape[1:]), q.dtype))
+        manager.get_simultaneous((tuple(q.shape), q.dtype))
         manager.lock()
         for _ in range(2):
             impl._on_kv_cache_written(kv, metadata)
             impl._before_indexer(metadata)
-            if not requests:
-                impl._on_attention_skipped(kv, metadata)
-                continue
             actual = impl._execute_sparse_flash_attention_process(
                 q, qr, kv, indices, metadata, starts[1:].npu(), lengths.npu()
             )
