@@ -15,7 +15,7 @@ from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup, SparseMLAIndexGroupBuilder
 from vllm.v1.attention.ops.metadata import compute_token_to_req_indices
-from vllm.v1.hisparse.runtime import HiSparsePrefillStagingPlan
+from vllm.v1.hisparse.runtime import HiSparsePrefillStagingPlan, HiSparseRuntime
 from vllm.v1.hisparse.runtime import build_hisparse_prefill_staging_plan as build_core_prefill_plan
 from vllm.v1.worker.workspace import current_workspace_manager
 
@@ -38,8 +38,6 @@ _MAX_DECODE_REQUESTS = 32
 # The packed QSFA tiling and compact prefetch count buffer both support 1024 rows.
 _MAX_DECODE_ROWS = 1024
 _TOPK = 2048
-# The 950 MIX kernel assigns four 1:2 AIC/AIV groups to H2D.
-PREFETCH_CUBE_GROUPS = 4
 
 
 def finish_hisparse_kv_update(cache, metadata) -> None:
@@ -66,7 +64,7 @@ def finish_hisparse_kv_update(cache, metadata) -> None:
         cache.submit_layer_mirror()
 
 
-def decode_supported(metadata, query: torch.Tensor, logical: torch.Tensor, *, max_query_len: int) -> bool:
+def _supports_fused_decode(metadata, query: torch.Tensor, logical: torch.Tensor, *, max_query_len: int) -> bool:
     rows = metadata.num_decode_tokens
     # MTP verification appends query rows per request. On FULL graph capture,
     # the bucket can include padding that the resolver masks on replay.
@@ -75,7 +73,7 @@ def decode_supported(metadata, query: torch.Tensor, logical: torch.Tensor, *, ma
         metadata.num_prefills == 0
         and 1 <= metadata.num_decodes <= min(rows, _MAX_DECODE_REQUESTS)
         and 1 <= metadata.max_query_len <= max_query_len
-        and 1 <= rows <= row_limit
+        and rows <= row_limit
         and query.dtype == torch.bfloat16
         and query.ndim == 3
         and query.size(0) >= rows
@@ -85,6 +83,10 @@ def decode_supported(metadata, query: torch.Tensor, logical: torch.Tensor, *, ma
         and logical.shape[0] >= rows
         and logical.shape[1] == _TOPK
     )
+
+
+def _has_matching_query_rope(query: torch.Tensor, query_rope: torch.Tensor | None) -> bool:
+    return query_rope is not None and query_rope.shape == (*query.shape[:-1], 64) and query_rope.dtype == query.dtype
 
 
 def disjoint_pages(left: torch.Tensor, right: torch.Tensor) -> bool:
@@ -111,7 +113,6 @@ def disjoint_pages(left: torch.Tensor, right: torch.Tensor) -> bool:
     period = math.gcd(a_stride, b_stride)
     offset = (b - a) % period
     return a_page <= offset and offset + b_page <= period
-
 
 
 def group_supported(group) -> bool:
@@ -633,7 +634,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
         rows = query.shape[0]
         if query.ndim != 3 or query.dtype != torch.bfloat16 or query.shape[-1] != self.kv_lora_rank or rows <= 0:
             raise ValueError("HiSparse C8 query must be nonempty BF16 [queries, heads, 512]")
-        if query_rope.shape != (*query.shape[:-1], 64) or query_rope.dtype != query.dtype:
+        if not _has_matching_query_rope(query, query_rope):
             raise ValueError("HiSparse C8 requires matching BF16 query RoPE")
         if indices.ndim != 2 or indices.shape[0] != rows or indices.shape[1] <= 0 or indices.shape[1] % 128:
             raise ValueError("HiSparse C8 top-k width must be positive and divisible by 128")
@@ -656,10 +657,8 @@ class AscendHiSparseImpl(AscendSFAImpl):
             key_length.fill_(view.shape[0])
         if prefetch is not None:
             target, plan = prefetch
-            hot = target.hot.cache
+            destination = target.cache_ops.prefetch_destination
             host = target.host_cache
-            span = (hot.size(0) - 1) * hot.stride(0) + hot.size(1) * C8_ROW_BYTES
-            hot_bytes = hot.view(torch.uint8).as_strided((span,), (1,))
             result = self._fused_prefetch_op(
                 packed_query,
                 view,
@@ -667,18 +666,17 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 query_ends,
                 key_length,
                 host,
-                hot_bytes,
+                destination.byte_view,
                 *plan,
                 scale,
                 target.cache_ops.host_mapping.address_of(host),
-                hot.size(0) * hot.size(1),
-                hot.size(1),
-                hot.stride(0),
-                PREFETCH_CUBE_GROUPS,
+                destination.rows,
+                destination.block_size,
+                destination.stride_bytes,
             )
             # Publish only after the H2D + QSFA kernel is on this stream.
             target.cache_ops.completed_prefetch = cache_ops.CompletedPrefetch(
-                (host, hot, *plan), torch.accelerator.current_stream()
+                (host, destination.cache, *plan), torch.accelerator.current_stream()
             )
             return result
         result = torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm(
@@ -836,9 +834,9 @@ class AscendHiSparseImpl(AscendSFAImpl):
         logger.info_once("[hisparse] Resident paged Prefill active: mixed=%s", bool(num_decodes), scope="process")
         return output
 
-    def _fuse_next_follower(self, metadata, query, query_rope, logical) -> bool:
+    def _next_prefetch_target(self, metadata, query, query_rope, logical) -> HiSparseRuntime | None:
         if self._fused_prefetch_op is None:
-            return False
+            return None
         index = self.index_group_index
         if index == 0:
             # A new forward starts a new plan even when Core reuses the same buffers.
@@ -851,20 +849,23 @@ class AscendHiSparseImpl(AscendSFAImpl):
                     ops.completed_prefetch = None
         if (
             index + 1 >= len(self.index_group.caches)
-            or not decode_supported(metadata, query, logical, max_query_len=self._fused_decode_query_len)
-            or query_rope is None
-            or query_rope.shape != (*query.shape[:-1], 64)
-            or query_rope.dtype != query.dtype
+            or not _supports_fused_decode(metadata, query, logical, max_query_len=self._fused_decode_query_len)
+            or not _has_matching_query_rope(query, query_rope)
         ):
-            return False
+            return None
         if index == 0:
             # Connector metadata can still be dummy during decode graph capture.
             cache = self.hisparse_cache
-            return (
-                cache.prefetch_decode_group or cache.dummy_batch or metadata.hisparse_for_capture
-            ) and group_supported(self.index_group)
+            if not (cache.prefetch_decode_group or cache.dummy_batch or metadata.hisparse_for_capture):
+                return None
+            if not group_supported(self.index_group):
+                return None
         # Only continue a chain that its leader qualified for this forward.
-        return self.hisparse_cache.runtime.cache_ops.completed_prefetch is not None
+        elif self.hisparse_cache.runtime.cache_ops.completed_prefetch is None:
+            return None
+        target = self.index_group.cache(index + 1).runtime
+        destination = target.cache_ops.prefetch_destination
+        return target if destination is not None and destination.cache is target.hot.cache else None
 
     def _execute_sparse_flash_attention_process(
         self,
@@ -895,8 +896,8 @@ class AscendHiSparseImpl(AscendSFAImpl):
             # Keep mixed prefill/decode batches on the NPU residency resolver.
             # The generic index-group resident shortcut uses the CUDA sparse
             # index converter when a batch also contains prefill tokens.
-            fuse_next = self._fuse_next_follower(metadata, ql_nope, q_pe, logical)
-            defer_group = fuse_next and self.index_group_index == 0
+            target = self._next_prefetch_target(metadata, ql_nope, q_pe, logical)
+            defer_group = target is not None and self.index_group_index == 0
             if defer_group:
                 original_prefetch = cache.prefetch_decode_group
                 cache.prefetch_decode_group = False
@@ -911,11 +912,8 @@ class AscendHiSparseImpl(AscendSFAImpl):
             finally:
                 if defer_group:
                     cache.prefetch_decode_group = original_prefetch
-            prefetch = None
-            if fuse_next:
-                plan = compact_plan(physical, cache.runtime.index_group.shared_topk)
-                if plan is not None:
-                    prefetch = (self.index_group.cache(self.index_group_index + 1).runtime, plan)
+            plan = compact_plan(physical, cache.runtime.index_group.shared_topk) if target is not None else None
+            prefetch = (target, plan) if plan is not None else None
             lengths = None
             if self.enable_sparse_sfa_c8:
                 query_lengths, key_length = cache.runtime.cache_ops.attention_lengths

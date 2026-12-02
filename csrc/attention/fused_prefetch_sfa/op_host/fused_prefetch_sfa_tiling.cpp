@@ -20,8 +20,7 @@
 using namespace AscendC;
 namespace optiling {
 namespace {
-constexpr size_t kPrefetchAttrs = 14;  // QSFA attributes precede the six prefetch attributes.
-constexpr uint32_t kCopyPairs = 4;
+constexpr size_t kFirstPrefetchAttr = 14;  // The QSFA attributes come first.
 constexpr uint32_t kPackedBytes = 656;
 
 ge::graphStatus SetPrefetchFields(gert::TilingContext* context, const PackedQsfaGeometry& q,
@@ -29,9 +28,9 @@ ge::graphStatus SetPrefetchFields(gert::TilingContext* context, const PackedQsfa
 {
     auto* attrs = context->GetAttrs();
     if (!attrs || !context->GetComputeNodeInfo()) return ge::GRAPH_FAILED;
-    std::array<uint64_t, 6> values{};
+    std::array<uint64_t, 5> values{};
     for (size_t i = 0; i < values.size(); ++i) {
-        const auto* p = attrs->GetInt(kPrefetchAttrs + i);
+        const auto* p = attrs->GetInt(kFirstPrefetchAttr + i);
         if (!p || *p <= 0) return ge::GRAPH_FAILED;
         values[i] = static_cast<uint64_t>(*p);
     }
@@ -40,9 +39,8 @@ ge::graphStatus SetPrefetchFields(gert::TilingContext* context, const PackedQsfa
     const auto hotRows = values[2];
     const auto blockRows = values[3];
     const auto stride = values[4];
-    const auto pairs = values[5];
     if (hostRows > UINT32_MAX || hotRows > UINT32_MAX || blockRows > hotRows ||
-        hotRows % blockRows != 0 || stride < blockRows * kPackedBytes || pairs != kCopyPairs) {
+        hotRows % blockRows != 0 || stride < blockRows * kPackedBytes) {
         return ge::GRAPH_FAILED;
     }
 
@@ -74,8 +72,6 @@ ge::graphStatus SetPrefetchFields(gert::TilingContext* context, const PackedQsfa
     params.set_prefetchHotRows(static_cast<uint32_t>(hotRows));
     params.set_prefetchBlockRows(static_cast<uint32_t>(blockRows));
     params.set_prefetchStrideBytes(stride);
-    params.set_prefetchRows(q.rows);
-    params.set_prefetchTopK(q.topk);
     return ge::GRAPH_SUCCESS;
 }
 
@@ -107,15 +103,16 @@ ge::graphStatus Tile(gert::TilingContext* context)
 
     auto platform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
     const uint32_t pairs = platform.GetCoreNumAic();
-    OP_CHECK_IF(pairs <= kCopyPairs || platform.GetCoreNumAiv() < 2 * pairs,
+    const uint32_t aivs = fused_prefetch::kAivsPerPair * pairs;
+    OP_CHECK_IF(pairs <= fused_prefetch::kCopyPairs || platform.GetCoreNumAiv() < aivs,
                 OP_LOGE(context->GetNodeName(), "Insufficient MIX pairs for attention and prefetch."),
                 return ge::GRAPH_FAILED);
-    tile.singleCoreParams.set_usedCoreNum(pairs - kCopyPairs);
+    tile.singleCoreParams.set_usedCoreNum(pairs - fused_prefetch::kCopyPairs);
     auto* workspace = context->GetWorkspaceSizes(1);
     auto* raw = context->GetRawTilingData();
     if (!workspace || !raw || raw->GetCapacity() < tile.GetDataSize()) return ge::GRAPH_FAILED;
     workspace[0] = platform.GetLibApiWorkSpaceSize();
-    context->SetBlockDim(platform.CalcTschBlockDim(2 * pairs, pairs, 2 * pairs));
+    context->SetBlockDim(platform.CalcTschBlockDim(aivs, pairs, aivs));
     context->SetScheduleMode(1);
     context->SetTilingKey(GET_TPL_TILING_KEY(0U, 0U, QSFA_LAYOUT_TND, QSFA_LAYOUT_TND, V_TEMPLATE, 0U));
     tile.SaveToBuffer(raw->GetData(), raw->GetCapacity());

@@ -20,7 +20,7 @@ namespace vllm_ascend {
 inline at::Tensor fused_prefetch_sfa_meta(
     const at::Tensor& q, const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
     const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
-    double, int64_t, int64_t, int64_t, int64_t, int64_t)
+    double, int64_t, int64_t, int64_t, int64_t)
 {
     TORCH_CHECK(q.dim() == 3 && q.size(2) == 576, "Expected packed TND query with 576 features");
     return at::empty({q.size(0), q.size(1), 512}, q.options());
@@ -31,7 +31,7 @@ inline at::Tensor fused_prefetch_sfa(
     const at::Tensor& q_lengths, const at::Tensor& kv_lengths, const at::Tensor& host,
     const at::Tensor& hot, const at::Tensor& source, const at::Tensor& dest, const at::Tensor& counts,
     double scale, int64_t mapped_address, int64_t hot_rows, int64_t hot_block,
-    int64_t hot_stride_bytes, int64_t prefetch_cube_groups)
+    int64_t hot_stride_bytes)
 {
     TORCH_CHECK(q.device().type() == c10::DeviceType::PrivateUse1, "Expected NPU inputs");
     for (const at::Tensor* tensor : {&q, &kv, &indices, &q_lengths, &kv_lengths, &hot, &source, &dest, &counts}) {
@@ -50,8 +50,6 @@ inline at::Tensor fused_prefetch_sfa(
                 kv_lengths.scalar_type() == at::kInt && kv_lengths.dim() == 1 && kv_lengths.numel() == 1,
                 "Expected single-segment device length tensors");
     TORCH_CHECK(std::isfinite(scale) && scale > 0, "Invalid attention scale");
-    TORCH_CHECK(prefetch_cube_groups == 4,
-                "FusedPrefetchSFA uses 4 MIX pairs (8 AIVs) for local prefetch");
     TORCH_CHECK(host.device().is_cpu() && host.dim() == 2 && host.is_contiguous() &&
                 host.size(1) * host.element_size() == 656 && host.size(0) > 0 &&
                 host.size(0) <= UINT32_MAX && mapped_address != 0,
@@ -93,7 +91,7 @@ inline at::Tensor fused_prefetch_sfa(
                  hot, source, dest, counts,
                  scale, kv_quant_mode, kv_quant_mode, sparse_block_size, layout_q, layout_kv,
                  sparse_mode, window, window, attention_mode, quant_scale_repo_mode, tile_size, rope_head_dim, return_softmax_lse,
-                 mapped_address, host_rows, hot_rows, hot_block, hot_stride_bytes, prefetch_cube_groups,
+                 mapped_address, host_rows, hot_rows, hot_block, hot_stride_bytes,
                  out, softmax_max, softmax_sum FUSED_PREFETCH_HOT_OUTPUT);
     return out;
 }

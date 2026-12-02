@@ -125,6 +125,17 @@ def same_view(left: torch.Tensor, right: torch.Tensor) -> bool:
     )
 
 
+@dataclass(frozen=True)
+class PrefetchDestination:
+    """Writable byte span and page geometry of one bound FP8 follower."""
+
+    cache: torch.Tensor
+    byte_view: torch.Tensor
+    rows: int
+    block_size: int
+    stride_bytes: int
+
+
 @dataclass
 class CompletedPrefetch:
     """Views actually passed to a submitted fused kernel, scoped to one follower."""
@@ -140,6 +151,7 @@ class CompletedPrefetch:
     def matches(self, tensors: tuple[torch.Tensor, ...]) -> bool:
         return len(self.tensors) == len(tensors) and all(same_view(a, b) for a, b in zip(self.tensors, tensors))
 
+
 class HiSparseNPUOps:
     """Runtime-owned implementations of the upstream HiSparse operator ABI."""
 
@@ -151,12 +163,14 @@ class HiSparseNPUOps:
         attention_capacity: int = 0,
         attention_block_stride: int | None = None,
         attention_lengths: tuple[torch.Tensor, torch.Tensor] | None = None,
+        prefetch_destination: PrefetchDestination | None = None,
     ) -> None:
         self.host_mapping = host_mapping
         self.workspace = workspace
         self.attention_capacity = attention_capacity
         self.attention_block_stride = attention_block_stride
         self.attention_lengths = attention_lengths
+        self.prefetch_destination = prefetch_destination
         self.completed_prefetch: CompletedPrefetch | None = None
 
     def hisparse_resolve_residency(

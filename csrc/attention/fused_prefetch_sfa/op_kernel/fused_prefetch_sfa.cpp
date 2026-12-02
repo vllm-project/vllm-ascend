@@ -55,17 +55,17 @@ __global__ __aicore__ void fused_prefetch_sfa(GM_ADDR query, GM_ADDR key, GM_ADD
     const FusedPrefetchSFATilingDataMla *meta = &tilingData;
 #endif
     TPipe pipe;
-    BaseApi::KvQuantSparseFlashAttentionVllmMla<Cube, Vec, FusedPrefetchSFATilingDataMla, true> op;
+    BaseApi::KvQuantSparseFlashAttentionVllmMla<Cube, Vec, true> op;
     op.Init(query, key, value, sparseIndices, keyScale, valueScale, blocktable,
         actualSeqLengthsQuery, actualSeqLengthsKV, attentionOut, softmaxMax, softmaxSum,
         GetUserWorkspace(workspace), meta, &pipe);
     if (op.Process()) {
 #if !defined(__DAV_C310_CUBE__)
         const auto &params = meta->baseParams;
-        const uint32_t worker = GetBlockIdx() - 2U * meta->singleCoreParams.usedCoreNum;
-        constexpr uint32_t workers = 8;
+        const uint32_t worker = GetBlockIdx() - fused_prefetch::kAivsPerPair * meta->singleCoreParams.usedCoreNum;
+        constexpr uint32_t workers = fused_prefetch::kCopyPairs * fused_prefetch::kAivsPerPair;
         hisparse_compact::RunPrefetch(pipe, reinterpret_cast<GM_ADDR>(params.prefetchHostAddress),
-            prefetchHotOut, srcPlan, dstPlan, counts, params.prefetchRows, params.prefetchTopK,
+            prefetchHotOut, srcPlan, dstPlan, counts, params.qSeqSize, params.sparseBlockCount,
             params.prefetchHostRows, params.prefetchHotRows, params.prefetchBlockRows,
             params.prefetchStrideBytes, worker, workers);
 #endif

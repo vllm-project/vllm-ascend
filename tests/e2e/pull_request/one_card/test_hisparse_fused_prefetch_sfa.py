@@ -126,6 +126,19 @@ def attention_bytes(value, batch, active, heads, label):
     return raw[:active].copy()
 
 
+def mean_replay_us(graph, stream):
+    for _ in range(3):
+        graph.replay()
+    start = torch.npu.Event(enable_timing=True)
+    end = torch.npu.Event(enable_timing=True)
+    start.record(stream)
+    for _ in range(20):
+        graph.replay()
+    end.record(stream)
+    end.synchronize()
+    return 1000 * start.elapsed_time(end) / 20
+
+
 def check_graph(host, device, batch, record_property, *, mtp):
     heads, topk = 8, 2048
     gather = HiSparseNPUOps(host._hisparse_registration).hisparse_gather_compact
@@ -212,7 +225,6 @@ def check_graph(host, device, batch, record_property, *, mtp):
             pages * BLOCK,
             BLOCK,
             stride,
-            4,
         )
         return out, sfa(next_kv)
 
@@ -268,22 +280,13 @@ def check_graph(host, device, batch, record_property, *, mtp):
                             f"{tag}: live byte {index} is {raw[index]}, expected {reference[name][index]}"
                         )
                 check_bytes(f"{label} {mode} slab+guards", slab, expected)
-        # Same miss plan and graph bucket, with the next layer consuming the refill.
-        upload(make_plan(rng, batch, topk, len(pool), str(topk)))
         seq_q.fill_(batch)
         indices.copy_(torch.from_numpy(physical[:, None, :]))
-        for label, graph in zip(("triton_qsfa", "fused_qsfa"), graphs):
-            slab.copy_(initial_device)
-            for _ in range(3):
-                graph.replay()
-            start = torch.npu.Event(enable_timing=True)
-            end = torch.npu.Event(enable_timing=True)
-            start.record(compute)
-            for _ in range(20):
-                graph.replay()
-            end.record(compute)
-            end.synchronize()
-            record_property(f"{label}_mean_replay_us", 1000 * start.elapsed_time(end) / 20)
+        for case, metric in ((str(topk), "mean_replay_us"), ("empty", "zero_miss_mean_replay_us")):
+            upload(make_plan(rng, batch, topk, len(pool), case))
+            for label, graph in zip(("triton_qsfa", "fused_qsfa"), graphs):
+                slab.copy_(initial_device)
+                record_property(f"{label}_{metric}", mean_replay_us(graph, compute))
     finally:
         torch.npu.synchronize()
         for graph in graphs:

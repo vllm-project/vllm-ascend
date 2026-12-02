@@ -3391,7 +3391,7 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "FusedPrefetchSFA(Tensor query, Tensor kv, Tensor sparse_indices, Tensor actual_seq_lengths_query, "
         "Tensor actual_seq_lengths_kv, Tensor host, Tensor(a!) prefetch_hot, Tensor source, Tensor dest, "
         "Tensor counts, float scale_value, int host_address, int hot_rows, int hot_block, "
-        "int hot_stride_bytes, int prefetch_cube_groups) -> Tensor");
+        "int hot_stride_bytes) -> Tensor");
     ops.impl("FusedPrefetchSFA", torch::kPrivateUse1, &vllm_ascend::fused_prefetch_sfa);
     ops.impl("FusedPrefetchSFA", torch::kMeta, &vllm_ascend::fused_prefetch_sfa_meta);
 #endif

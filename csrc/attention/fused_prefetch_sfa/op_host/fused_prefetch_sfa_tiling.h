@@ -32,8 +32,6 @@ TILING_DATA_FIELD_DEF(uint64_t, prefetchStrideBytes)
 TILING_DATA_FIELD_DEF(uint32_t, prefetchHostRows)
 TILING_DATA_FIELD_DEF(uint32_t, prefetchHotRows)
 TILING_DATA_FIELD_DEF(uint32_t, prefetchBlockRows)
-TILING_DATA_FIELD_DEF(uint32_t, prefetchRows)
-TILING_DATA_FIELD_DEF(uint32_t, prefetchTopK)
 END_TILING_DATA_DEF
 
 REGISTER_TILING_DATA_CLASS(FusedPrefetchSFABaseParamsMlaOp, FusedPrefetchSFABaseParamsMla)

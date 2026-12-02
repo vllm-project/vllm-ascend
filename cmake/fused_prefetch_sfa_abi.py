@@ -42,7 +42,6 @@ ATTRS = [
     "hot_rows",
     "hot_block",
     "hot_stride_bytes",
-    "prefetch_cube_groups",
 ]
 OUTPUTS = ["attention_out", "softmax_max", "softmax_sum"]
 SYMBOL = r"aclnn(?:Inplace)?FusedPrefetchSFA"

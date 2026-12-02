@@ -13,13 +13,11 @@ from vllm.v1.hisparse.runtime import HiSparseCacheHandle, HiSparseRuntime
 
 from vllm_ascend.attention import sfa_hisparse
 from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl
-from vllm_ascend.hisparse import cache_ops
+from vllm_ascend.hisparse import backend, cache_ops
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 
 
-@pytest.mark.parametrize(
-    "case", ["eligible", "mtp", "other-spec", "pcp", "int8", "other-model", "no-kernel"]
-)
+@pytest.mark.parametrize("case", ["eligible", "mtp", "other-spec", "pcp", "int8", "other-model", "no-kernel"])
 def test_constructor_selects_registered_operator_only_on_supported_configuration(case, monkeypatch):
     cfg = (
         SimpleNamespace(model_type="deepseek_v32", architectures=["DeepseekV32ForCausalLM"])
@@ -88,7 +86,7 @@ def test_decode_scope(requests, rows, padded_rows, prefills, query_len, max_quer
     )
     query = torch.empty((padded_rows, 8, 512), dtype=torch.bfloat16)
     logical = torch.empty((padded_rows, 2048), dtype=torch.int32)
-    assert sfa_hisparse.decode_supported(metadata, query, logical, max_query_len=max_query_len) is supported
+    assert sfa_hisparse._supports_fused_decode(metadata, query, logical, max_query_len=max_query_len) is supported
 
 
 def test_plan_must_be_the_actual_resolver_slice():
@@ -130,14 +128,16 @@ def schedule(monkeypatch, request):
     monkeypatch.setattr(torch, "Event", Mock())
     stream = Mock()
     monkeypatch.setattr(torch.accelerator, "current_stream", lambda: stream)
-    # Only replace the device launch/check and stream primitives. The leader runs
-    # _resolve_and_stage_group -> _swap_rows -> hisparse_gather_compact -> Triton.
+    # Keep Core's swap scheduler and real cache binding; stub NPU-only work.
+    monkeypatch.setattr(backend, "_allocate_resolver_workspace", lambda runtime: None)
     monkeypatch.setattr(cache_ops, "_check_packed_cache", lambda cache: None)
     triton_launch = MagicMock()
     monkeypatch.setattr(cache_ops, "gather_rows_kernel", triton_launch)
     runtimes = [object.__new__(HiSparseRuntime) for _ in range(4)]
     group.leader, group.followers = runtimes[0], runtimes[1:]
     slab = torch.empty((2, 4, 128, C8_ROW_BYTES), dtype=torch.float8_e4m3fn)
+    npu_backend = backend.AscendHiSparseBackend()
+    mapping = SimpleNamespace(device=slab.device, address_of=lambda tensor: tensor.data_ptr())
     handles = []
     for i, runtime in enumerate(runtimes):
         runtime._reset_binding_state()
@@ -145,11 +145,11 @@ def schedule(monkeypatch, request):
         runtime.is_group_leader = i == 0
         runtime._resolve_residency = Mock()
         runtime._host_cache = torch.empty((128, C8_ROW_BYTES), dtype=torch.float8_e4m3fn)
-        runtime.hot = SimpleNamespace(cache=slab[:, i], block_size=128, attention_block_stride=512)
-        runtime.cache_ops = cache_ops.HiSparseNPUOps(
-            SimpleNamespace(device=slab.device, address_of=lambda t: t.data_ptr()),
-            attention_lengths=(torch.zeros(rows + 1, dtype=torch.int32), torch.zeros(1, dtype=torch.int32)),
-        )
+        hot = slab[:, i]
+        runtime.hot = SimpleNamespace(cache=hot, attention_cache=hot, block_size=128, attention_block_stride=512)
+        runtime.device, runtime.kv_dtype = hot.device, hot.dtype
+        runtime.registered_host_pool = SimpleNamespace(_hisparse_registration=mapping)
+        runtime.cache_ops = npu_backend.create_cache_ops(runtime)
         handle = HiSparseCacheHandle(runtime)
         handle.source_block_table = torch.zeros((rows, 1), dtype=torch.int32)
         handle.prefetch_decode_group = True
@@ -224,6 +224,7 @@ def schedule(monkeypatch, request):
         (4, "draft"),
         (4, "alias"),
         (4, "no-indexer"),
+        (4, "replaced-hot"),
     ],
 )
 def test_follower_prefetch_dispatch(schedule, group_size, fallback):
@@ -241,6 +242,9 @@ def test_follower_prefetch_dispatch(schedule, group_size, fallback):
         active_handles[1].runtime.hot.cache = active_handles[0].runtime.hot.cache
     elif fallback == "no-indexer":
         s.index.has_indexer = False
+    elif fallback == "replaced-hot":
+        follower = active_handles[1].runtime
+        follower.hot.cache = follower.hot.cache.clone()
 
     for i in range(group_size):
         output = s.run(i)
@@ -271,6 +275,30 @@ def test_mtp_verification_passes_full_plan_to_three_followers(schedule):
     assert resolver.call_args.kwargs["shared_rows"] == slice(0, rows)
     assert torch.equal(resolver.call_args.kwargs["req_id_per_token"], s.metadata.req_id_per_token)
     assert all(h.runtime.cache_ops.completed_prefetch is None for h in s.handles)
+
+
+def test_follower_binding_rejects_foreign_host_mapping(schedule):
+    follower = schedule.handles[1].runtime
+    follower.registered_host_pool = SimpleNamespace(_hisparse_registration=SimpleNamespace(device=torch.device("meta")))
+    with pytest.raises(ValueError, match="host registration must belong to the cache device"):
+        backend.AscendHiSparseBackend().create_cache_ops(follower)
+
+
+def test_follower_destination_follows_hot_binding(schedule):
+    follower = schedule.handles[1].runtime
+    previous = follower.cache_ops.prefetch_destination
+    slab = torch.zeros((2, 4, 128, C8_ROW_BYTES), dtype=torch.uint8)
+    hot = slab[:, 2].view(torch.float8_e4m3fn)
+    follower.hot = SimpleNamespace(cache=hot, attention_cache=hot, block_size=128, attention_block_stride=512)
+    follower.cache_ops = backend.AscendHiSparseBackend().create_cache_ops(follower)
+    destination = follower.cache_ops.prefetch_destination
+    assert destination.cache is hot
+    assert destination.byte_view.data_ptr() == hot.data_ptr() != previous.byte_view.data_ptr()
+    assert (destination.rows, destination.block_size, destination.stride_bytes) == (256, 128, 512 * C8_ROW_BYTES)
+    assert destination.byte_view.numel() == (512 + 128) * C8_ROW_BYTES
+    destination.byte_view[destination.stride_bytes] = 37
+    assert slab[1, 2, 0, 0].item() == 37
+    assert slab[1, 1, 0, 0].item() == 0
 
 
 def test_wrong_layer_plan_falls_back(schedule):

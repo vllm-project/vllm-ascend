@@ -73,7 +73,6 @@ public:
         this->Attr("hot_rows").AttrType(REQUIRED).Int(0);
         this->Attr("hot_block").AttrType(REQUIRED).Int(0);
         this->Attr("hot_stride_bytes").AttrType(REQUIRED).Int(0);
-        this->Attr("prefetch_cube_groups").AttrType(REQUIRED).Int(0);
         OpAICoreConfig config;
         config.DynamicCompileStaticFlag(true).DynamicFormatFlag(true).DynamicRankSupportFlag(true)
             .DynamicShapeSupportFlag(true).NeedCheckSupportFlag(false).PrecisionReduceFlag(false);

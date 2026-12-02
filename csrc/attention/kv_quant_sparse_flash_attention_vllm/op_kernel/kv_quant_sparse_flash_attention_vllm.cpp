@@ -31,10 +31,10 @@ using namespace AscendC;
             BaseApi::QSFAMatmulService<__VA_ARGS__>, BaseApi::QSFAMatmulServiceDummy<__VA_ARGS__>>::type; \
         using VecBlockType = typename std::conditional<g_coreType == AscendC::AIC,                        \
             BaseApi::QSFAVectorServiceDummy<__VA_ARGS__>, BaseApi::QSFAVectorService<__VA_ARGS__>>::type; \
-        templateClass<CubeBlockType, VecBlockType, tilingdataClass> op;                                                    \
+        templateClass<CubeBlockType, VecBlockType> op;                                                    \
         op.Init(query, key, value, sparseIndices, keyScale, valueScale, blocktable,                       \
             actualSeqLengthsQuery, actualSeqLengthsKV,                                                    \
-	    attentionOut, softmaxMax, softmaxSum, user, nullptr, &tPipe);                                                             \
+	    attentionOut, softmaxMax, softmaxSum, user, static_cast<const tilingdataClass *>(nullptr), &tPipe); \
         op.Process();                                                                                     \
     } while (0)
 #else
@@ -44,7 +44,7 @@ using namespace AscendC;
             BaseApi::QSFAMatmulService<__VA_ARGS__>, BaseApi::QSFAMatmulServiceDummy<__VA_ARGS__>>::type; \
         using VecBlockType = typename std::conditional<g_coreType == AscendC::AIC,                        \
             BaseApi::QSFAVectorServiceDummy<__VA_ARGS__>, BaseApi::QSFAVectorService<__VA_ARGS__>>::type; \
-        templateClass<CubeBlockType, VecBlockType, tilingdataClass> op;                                                    \
+        templateClass<CubeBlockType, VecBlockType> op;                                                    \
         GET_TILING_DATA_WITH_STRUCT(tilingdataClass, tilingDataIn, tiling);                               \
         const tilingdataClass *__restrict tilingData = &tilingDataIn;                                     \
         op.Init(query, key, value, sparseIndices, keyScale, valueScale, blocktable,                       \

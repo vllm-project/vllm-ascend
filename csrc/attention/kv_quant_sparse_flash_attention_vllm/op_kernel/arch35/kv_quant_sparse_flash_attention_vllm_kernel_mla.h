@@ -54,11 +54,13 @@ using namespace AscendC::Impl::Detail;
 using namespace regbaseutil;
 
 namespace BaseApi {
-template <typename CubeBlockType, typename VecBlockType, typename TilingData, bool FusedPrefetch = false> class KvQuantSparseFlashAttentionVllmMla {
+template <typename CubeBlockType, typename VecBlockType, bool FusedPrefetch = false>
+class KvQuantSparseFlashAttentionVllmMla {
 public:
     ARGS_TRAITS;
 
     __aicore__ inline KvQuantSparseFlashAttentionVllmMla(){};
+    template <typename TilingData>
     __aicore__ inline void Init(__gm__ uint8_t *query, __gm__ uint8_t *key, __gm__ uint8_t *value,
                                 __gm__ uint8_t *sparseIndices, __gm__ uint8_t* keyScale,
                                 __gm__ uint8_t* valueScale, __gm__ uint8_t *blockTable,
@@ -72,8 +74,7 @@ public:
 private:
     __aicore__ inline void ProcessMainLoop();
     __aicore__ inline void InitGlobalBuffer(__gm__ uint8_t *query, __gm__ uint8_t *key, __gm__ uint8_t *value,
-    __gm__ uint8_t *sparseIndices, __gm__ uint8_t *blockTable, __gm__ uint8_t *actualSeqLengthsQ, __gm__ uint8_t *actualSeqLengths,
-    __gm__ uint8_t *workspace, const TilingData *__restrict tiling, TPipe *tPipe);
+    __gm__ uint8_t *sparseIndices, __gm__ uint8_t *blockTable, __gm__ uint8_t *actualSeqLengthsQ, __gm__ uint8_t *actualSeqLengths);
     __aicore__ inline void InitLocalBuffer();
     __aicore__ inline void ComputeConstexpr();
     __aicore__ inline void InitMMResBufL1();
@@ -91,7 +92,6 @@ private:
 
     TPipe *pipe;
 
-    const TilingData *__restrict tilingData = nullptr;
     static constexpr uint64_t SYNC_MODE = 4;
     static constexpr uint32_t PRELOAD_NUM = 2;
     /* 核间通道 */
@@ -131,8 +131,9 @@ private:
     uint32_t crossCoreSyncBufId = 0;
 };
 
-template <typename CubeBlockType, typename VecBlockType, typename TilingData, bool FusedPrefetch>
-__aicore__ inline void KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBlockType, TilingData, FusedPrefetch>::Init(
+template <typename CubeBlockType, typename VecBlockType, bool FusedPrefetch>
+template <typename TilingData>
+__aicore__ inline void KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBlockType, FusedPrefetch>::Init(
     __gm__ uint8_t *query,
     __gm__ uint8_t *key, __gm__ uint8_t *value,
     __gm__ uint8_t *sparseIndices, __gm__ uint8_t* keyScale,
@@ -149,14 +150,13 @@ __aicore__ inline void KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBloc
     } else {
         constInfo.aivIdx = GetBlockIdx();
         this->aicIdx = constInfo.aivIdx >> 1;
-        this->tilingData = tiling;
     }
 
     constInfo.s1BaseSize = 64;
     constInfo.s2BaseSize = 128;
 
     this->pipe = tPipe;
-    vecBlock.InitVecBlock(tPipe, this->tilingData, this->sharedParams, this->aicIdx, constInfo.subBlockIdx, actualSeqLengthsQ, actualSeqLengths, FusedPrefetch);
+    vecBlock.InitVecBlock(tPipe, tiling, this->sharedParams, this->aicIdx, constInfo.subBlockIdx, actualSeqLengthsQ, actualSeqLengths, FusedPrefetch);
     if ASCEND_IS_AIV {
         constInfo.bSize = this->sharedParams.bSize;
         constInfo.gSize = this->sharedParams.gSize;
@@ -188,8 +188,7 @@ __aicore__ inline void KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBloc
     if ASCEND_IS_AIC {
         cubeBlock.InitCubeBlock(pipe, &l1BufferManager, query, NO_ROPE ? 512 : 576);
     }
-    this->InitGlobalBuffer(query, key, value, sparseIndices, blockTable, actualSeqLengthsQ, actualSeqLengths,
-        workspace, tiling, tPipe); // gm设置
+    this->InitGlobalBuffer(query, key, value, sparseIndices, blockTable, actualSeqLengthsQ, actualSeqLengths);
     this->InitCalcParamsEach();
     if ASCEND_IS_AIV {
         if constexpr (IS_VEC_S2PHYADDR) {
@@ -220,8 +219,8 @@ __aicore__ inline void KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBloc
     this->InitLocalBuffer();
 }
 
-template <typename CubeBlockType, typename VecBlockType, typename TilingData, bool FusedPrefetch>
-__aicore__ inline void KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBlockType, TilingData, FusedPrefetch>::InitCalcParamsEach()
+template <typename CubeBlockType, typename VecBlockType, bool FusedPrefetch>
+__aicore__ inline void KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBlockType, FusedPrefetch>::InitCalcParamsEach()
 {
     if constexpr (FusedPrefetch) {
         static_assert(!IS_SPLIT_G && !IS_VEC_S2PHYADDR,
@@ -339,8 +338,8 @@ __aicore__ inline void KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBloc
     }
 }
 
-template <typename CubeBlockType, typename VecBlockType, typename TilingData, bool FusedPrefetch>
-__aicore__ inline uint64_t KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBlockType, TilingData, FusedPrefetch>::\
+template <typename CubeBlockType, typename VecBlockType, bool FusedPrefetch>
+__aicore__ inline uint64_t KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBlockType, FusedPrefetch>::\
     GetBalanceActualSeqLengths(GlobalTensor<int32_t> &actualSeqLengths, uint32_t bIdx)
 {
     if constexpr (LAYOUT_T == QSFA_LAYOUT::TND) {
@@ -360,8 +359,8 @@ __aicore__ inline uint64_t KvQuantSparseFlashAttentionVllmMla<CubeBlockType, Vec
     }
 }
 
-template <typename CubeBlockType, typename VecBlockType, typename TilingData, bool FusedPrefetch>
-__aicore__ inline void KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBlockType, TilingData, FusedPrefetch>::GetAxisStartIdx(uint32_t bN2EndPrev,
+template <typename CubeBlockType, typename VecBlockType, bool FusedPrefetch>
+__aicore__ inline void KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBlockType, FusedPrefetch>::GetAxisStartIdx(uint32_t bN2EndPrev,
                                                                                 uint32_t s1GEndPrev,
                                                                                 uint32_t s2EndPrev)
 {
@@ -379,11 +378,10 @@ __aicore__ inline void KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBloc
     }
 }
 
-template <typename CubeBlockType, typename VecBlockType, typename TilingData, bool FusedPrefetch>
-__aicore__ inline void KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBlockType, TilingData, FusedPrefetch>::InitGlobalBuffer(
+template <typename CubeBlockType, typename VecBlockType, bool FusedPrefetch>
+__aicore__ inline void KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBlockType, FusedPrefetch>::InitGlobalBuffer(
     __gm__ uint8_t *query, __gm__ uint8_t *key, __gm__ uint8_t *value, __gm__ uint8_t *sparseIndices,
-    __gm__ uint8_t *blockTable, __gm__ uint8_t *actualSeqLengthsQ, __gm__ uint8_t *actualSeqLengths,
-    __gm__ uint8_t *workspace, const TilingData *__restrict tiling, TPipe *tPipe)
+    __gm__ uint8_t *blockTable, __gm__ uint8_t *actualSeqLengthsQ, __gm__ uint8_t *actualSeqLengths)
 {
     if (actualSeqLengthsQ != nullptr) {
         actualSeqQlenAddr = (__gm__ int32_t *)actualSeqLengthsQ;
@@ -399,8 +397,8 @@ __aicore__ inline void KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBloc
 }
 
 
-template <typename CubeBlockType, typename VecBlockType, typename TilingData, bool FusedPrefetch>
-__aicore__ inline void KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBlockType, TilingData, FusedPrefetch>::InitMMResBufL1()
+template <typename CubeBlockType, typename VecBlockType, bool FusedPrefetch>
+__aicore__ inline void KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBlockType, FusedPrefetch>::InitMMResBufL1()
 {
     // P reuses the 64-column tail after V; it is required even when QK uses only 512 columns.
     uint32_t mm1RightSize =
@@ -421,8 +419,8 @@ __aicore__ inline void KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBloc
     }
 }
 
-template <typename CubeBlockType, typename VecBlockType, typename TilingData, bool FusedPrefetch>
-__aicore__ inline void KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBlockType, TilingData, FusedPrefetch>::InitMMResBufUb()
+template <typename CubeBlockType, typename VecBlockType, bool FusedPrefetch>
+__aicore__ inline void KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBlockType, FusedPrefetch>::InitMMResBufUb()
 {
     uint32_t mm1ResultSize = constInfo.s1BaseSize / CV_RATIO * constInfo.s2BaseSize * sizeof(T);
     uint32_t mm2ResultSize = constInfo.s1BaseSize / CV_RATIO * 512 * sizeof(T);
@@ -448,8 +446,8 @@ __aicore__ inline void KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBloc
 
 }
 
-template <typename CubeBlockType, typename VecBlockType, typename TilingData, bool FusedPrefetch>
-__aicore__ inline void KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBlockType, TilingData, FusedPrefetch>::InitMMResBufGm(__gm__ uint8_t *workspace)
+template <typename CubeBlockType, typename VecBlockType, bool FusedPrefetch>
+__aicore__ inline void KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBlockType, FusedPrefetch>::InitMMResBufGm(__gm__ uint8_t *workspace)
 {
     if constexpr (IS_SPLIT_G) {
         uint32_t v0ResSize = constInfo.s2BaseSize * (NO_ROPE ? 512U : 576U) * sizeof(Q_T);
@@ -465,14 +463,14 @@ __aicore__ inline void KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBloc
     }
 }
 
-template <typename CubeBlockType, typename VecBlockType, typename TilingData, bool FusedPrefetch>
-__aicore__ inline void KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBlockType, TilingData, FusedPrefetch>::InitLocalBuffer()
+template <typename CubeBlockType, typename VecBlockType, bool FusedPrefetch>
+__aicore__ inline void KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBlockType, FusedPrefetch>::InitLocalBuffer()
 {
     vecBlock.InitLocalBuffer(pipe, constInfo);
 }
 
-template <typename CubeBlockType, typename VecBlockType, typename TilingData, bool FusedPrefetch>
-__aicore__ inline void KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBlockType, TilingData, FusedPrefetch>::ComputeConstexpr()
+template <typename CubeBlockType, typename VecBlockType, bool FusedPrefetch>
+__aicore__ inline void KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBlockType, FusedPrefetch>::ComputeConstexpr()
 {
     // 计算轴的乘积
     usedCoreNum = sharedParams.usedCoreNum;
@@ -538,16 +536,16 @@ __aicore__ inline void KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBloc
     InitUniqueConstInfo();
 }
 
-template <typename CubeBlockType, typename VecBlockType, typename TilingData, bool FusedPrefetch>
-__aicore__ inline void KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBlockType, TilingData, FusedPrefetch>::InitUniqueConstInfo()
+template <typename CubeBlockType, typename VecBlockType, bool FusedPrefetch>
+__aicore__ inline void KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBlockType, FusedPrefetch>::InitUniqueConstInfo()
 {
     // bsize + 1-> bsize
     this->constInfo.actualSeqLenSize = this->sharedParams.bSize;
     this->constInfo.actualSeqLenKVSize = this->sharedParams.bSize;
 }
 
-template <typename CubeBlockType, typename VecBlockType, typename TilingData, bool FusedPrefetch>
-__aicore__ inline bool KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBlockType, TilingData, FusedPrefetch>::Process()
+template <typename CubeBlockType, typename VecBlockType, bool FusedPrefetch>
+__aicore__ inline bool KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBlockType, FusedPrefetch>::Process()
 {
     // SyncAll Cube和Vector都需要调用
     if (this->sharedParams.needInit) {
@@ -563,8 +561,8 @@ __aicore__ inline bool KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBloc
     return false;
 }
 
-template <typename CubeBlockType, typename VecBlockType, typename TilingData, bool FusedPrefetch>
-__aicore__ inline void KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBlockType, TilingData, FusedPrefetch>::ProcessMainLoop()
+template <typename CubeBlockType, typename VecBlockType, bool FusedPrefetch>
+__aicore__ inline void KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBlockType, FusedPrefetch>::ProcessMainLoop()
 {
     bool hasLoad = aicIdx < usedCoreNum;
     if (!hasLoad) {
@@ -743,8 +741,8 @@ __aicore__ inline void KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBloc
     }
 }
 
-template <typename CubeBlockType, typename VecBlockType, typename TilingData, bool FusedPrefetch>
-__aicore__ inline void KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBlockType, TilingData, FusedPrefetch>::ComputeAxisIdxByBnAndGs1(
+template <typename CubeBlockType, typename VecBlockType, bool FusedPrefetch>
+__aicore__ inline void KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBlockType, FusedPrefetch>::ComputeAxisIdxByBnAndGs1(
     int64_t bnIndex, int64_t gS1Index, RunParamStr &runParam)
 {
     // GS1合轴, 不切G, 只切S1
@@ -757,8 +755,8 @@ __aicore__ inline void KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBloc
     }
 }
 
-template <typename CubeBlockType, typename VecBlockType, typename TilingData, bool FusedPrefetch>
-__aicore__ inline void KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBlockType, TilingData, FusedPrefetch>::SetRunInfo(
+template <typename CubeBlockType, typename VecBlockType, bool FusedPrefetch>
+__aicore__ inline void KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBlockType, FusedPrefetch>::SetRunInfo(
     RunInfo &runInfo, RunParamStr &runParam, int64_t taskId, int64_t s2LoopCount, int64_t s2LoopLimit, int64_t multiCoreInnerIdx)
 {
     if (s2LoopCount < runParam.kvLoopEndIdx) {
@@ -792,15 +790,15 @@ __aicore__ inline void KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBloc
     InitUniqueRunInfo(runParam, runInfo);
 }
 
-template <typename CubeBlockType, typename VecBlockType, typename TilingData, bool FusedPrefetch>
-__aicore__ inline void KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBlockType, TilingData, FusedPrefetch>::InitUniqueRunInfo(
+template <typename CubeBlockType, typename VecBlockType, bool FusedPrefetch>
+__aicore__ inline void KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBlockType, FusedPrefetch>::InitUniqueRunInfo(
     const RunParamStr &runParam, RunInfo &runInfo)
 {
     InitTaskParamByRun<TEMPLATE_INTF_ARGS>(runParam, runInfo);
 }
 
-template <typename CubeBlockType, typename VecBlockType, typename TilingData, bool FusedPrefetch>
-__aicore__ inline void KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBlockType, TilingData, FusedPrefetch>::ComputeBmm1Tail(
+template <typename CubeBlockType, typename VecBlockType, bool FusedPrefetch>
+__aicore__ inline void KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBlockType, FusedPrefetch>::ComputeBmm1Tail(
     RunInfo &runInfo, RunParamStr &runParam)
 {
     // ------------------------S1 Base Related---------------------------

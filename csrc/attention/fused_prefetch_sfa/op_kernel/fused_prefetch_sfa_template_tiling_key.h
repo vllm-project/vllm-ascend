@@ -18,6 +18,12 @@
 
 #include "ascendc/host_api/tiling/template_argument.h"
 
+namespace fused_prefetch {
+// Each reserved Ascend 950 MIX group has one AIC and two AIVs.
+constexpr unsigned kCopyPairs = 4;
+constexpr unsigned kAivsPerPair = 2;
+}  // namespace fused_prefetch
+
 #define QSFA_LAYOUT_BSND 0
 #define QSFA_LAYOUT_TND 1
 #define QSFA_LAYOUT_PA_BSND 2
