@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
 from dataclasses import replace
+from importlib import import_module
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
@@ -21,6 +22,8 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.worker.utils import allocate_kv_cache
 
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import (
     MemcacheBackend,
@@ -667,7 +670,7 @@ def test_hisparse_rejects_partial_chunk_saves():
 @pytest.mark.parametrize(
     ("extra_config", "error"),
     [
-        pytest.param({}, r"timed-out PUT.*backend=memcache.*host_tcp", id="default-mooncake"),
+        pytest.param({}, r"timed-out PUT.*backend=memcache", id="default-mooncake"),
         pytest.param({"backend": "yuanrong"}, "does not support mixed Host/Device bulk transfers", id="yuanrong"),
     ],
 )
@@ -722,7 +725,14 @@ def test_whole_block_put_requires_current_host_rows(save_decode, eager):
             )
 
 
+def _mock_memcache_hardware(monkeypatch, device_type):
+    module = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend"
+    backend = import_module(module)
+    monkeypatch.setattr(backend, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
+
+
 def test_hisparse_reports_all_incompatible_bulk_store_options(monkeypatch, tmp_path):
+    _mock_memcache_hardware(monkeypatch, AscendDeviceType.A5)
     path = tmp_path / "mmc-local.conf"
     path.write_text("ock.mmc.local_service.protocol=device_sdma\n", encoding="utf-8")
     monkeypatch.setenv("MMC_LOCAL_CONFIG_PATH", str(path))
@@ -740,26 +750,28 @@ def test_hisparse_reports_all_incompatible_bulk_store_options(monkeypatch, tmp_p
     message = str(error.value)
     assert "requires whole-block transfers with kv_role=kv_both" in message
     assert "requires load_async=true" in message
-    assert "ock.mmc.local_service.protocol=host_tcp" in message
+    assert "ock.mmc.local_service.protocol=device_urma" in message
     assert "device_sdma" in message
 
 
 @pytest.mark.parametrize(
-    ("has_hisparse", "protocol", "error"),
+    ("device_type", "has_hisparse", "protocol", "error"),
     [
-        (True, "host_tcp", None),
-        (True, "host_shm", "requires .*host_tcp.*host_shm"),
-        (True, "host_tcp # inline comment", "requires .*host_tcp.*inline comment"),
-        (True, "device_sdma", "requires .*host_tcp.*device_sdma"),
-        (True, "device_urma", "requires .*host_tcp.*device_urma"),
-        (True, "", "requires .*host_tcp"),
-        (True, None, "MMC_LOCAL_CONFIG_PATH.*not set"),
-        (True, "host_tcp\nock.mmc.local_service.protocol=device_sdma", "duplicate.*protocol"),
-        (False, None, None),
-        (False, "device_sdma", None),
+        (AscendDeviceType.A3, True, "host_rdma", None),
+        (AscendDeviceType.A5, True, "device_urma", None),
+        (AscendDeviceType.A3, True, "device_urma", "requires .*host_rdma.*device_urma"),
+        (AscendDeviceType.A5, True, "host_rdma", "requires .*device_urma.*host_rdma"),
+        (AscendDeviceType.A5, True, "host_tcp", "requires .*device_urma.*host_tcp"),
+        (AscendDeviceType.A5, True, "", "requires .*device_urma"),
+        (AscendDeviceType.A5, True, None, "MMC_LOCAL_CONFIG_PATH.*not set"),
+        (AscendDeviceType.A5, True, "device_urma\nock.mmc.local_service.protocol=host_rdma", "duplicate.*protocol"),
+        (AscendDeviceType.A2, True, "host_rdma", "not supported on this device"),
+        (AscendDeviceType.A5, False, None, None),
+        (AscendDeviceType.A5, False, "device_sdma", None),
     ],
 )
-def test_bulk_store_protocol_is_scoped_to_hisparse(monkeypatch, tmp_path, has_hisparse, protocol, error):
+def test_bulk_store_protocol_is_scoped_to_hisparse(monkeypatch, tmp_path, device_type, has_hisparse, protocol, error):
+    _mock_memcache_hardware(monkeypatch, device_type)
     monkeypatch.delenv("MMC_LOCAL_CONFIG_PATH", raising=False)
     if protocol is not None:
         path = tmp_path / "mmc-local.conf"
