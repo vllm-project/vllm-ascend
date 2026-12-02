@@ -85,6 +85,7 @@ from vllm_ascend.core.kv_cache_interface import (
     get_kv_cache_compression_ratio,
     requires_padded_page_layout,
 )
+from vllm_ascend.core.kv_cache_placement import get_kvpp_allocation_plan
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_BUFFER_ALIGNMENT
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     allocate_cache_backing,
@@ -1600,7 +1601,7 @@ def _uses_specialized_kv_allocator(
 ) -> bool:
     """KVPP, multi-group layerwise reuse, and sparse KV offload own dedicated layouts."""
     return (
-        KVPPConfig.from_vllm_config(vllm_config).size > 1
+        (KVPPConfig.from_vllm_config(vllm_config).size > 1 and get_kvpp_allocation_plan(kv_cache_config) is None)
         or (get_layerwise_reuse_layout(kv_cache_config) is not None and len(kv_cache_config.kv_cache_groups) > 1)
         or any(getattr(g.kv_cache_spec, "store_on_host", False) for g in attn_groups)
     )

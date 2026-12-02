@@ -8,7 +8,11 @@ import torch
 from vllm.distributed.kv_transfer import get_kv_transfer_group
 
 from vllm_ascend.ascend_config import KVPPConfig
-from vllm_ascend.core.kv_cache_placement import build_kvpp_layer_layout, create_kvpp_cache_allocation_plan
+from vllm_ascend.core.kv_cache_placement import (
+    build_kvpp_layer_layout,
+    create_kvpp_cache_allocation_plan,
+    get_kvpp_allocation_plan,
+)
 from vllm_ascend.distributed.kvpp import BroadcastKVPPTransport
 from vllm_ascend.distributed.parallel_state import get_kvpp_group
 from vllm_ascend.worker.kvpp_cache import get_kvpp_cache_specs
@@ -55,9 +59,11 @@ class KVPPRuntime:
                 for name in group.layer_names
             }
         group = get_kvpp_group()
-        plan = create_kvpp_cache_allocation_plan(
-            vllm_config, get_kvpp_cache_specs(kv_cache_config), group.rank_in_group
-        )
+        plan = get_kvpp_allocation_plan(kv_cache_config)
+        if plan is None:
+            plan = create_kvpp_cache_allocation_plan(
+                vllm_config, get_kvpp_cache_specs(kv_cache_config), group.rank_in_group
+            )
         if not plan.layer_owner_ranks:
             return cls()
         layer_buffers = {}

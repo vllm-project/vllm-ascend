@@ -8,7 +8,14 @@ import torch
 from vllm.model_executor.layers.attention import MLAAttention
 from vllm.v1.kv_cache_interface import SlidingWindowSpec
 
-from tests.ut.kvpp_utils import indexer_name, layer_name, make_dspark_kvpp_case, make_kvpp_config, make_kvpp_specs
+from tests.ut.kvpp_utils import (
+    indexer_name,
+    layer_name,
+    make_cache_config,
+    make_dspark_kvpp_case,
+    make_kvpp_config,
+    make_kvpp_specs,
+)
 from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.core import kv_cache_placement as placement
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
@@ -211,3 +218,66 @@ def test_cross_model_shared_cache_is_rejected_before_marking(via_runner):
         context[alias].kv_sharing_target_layer_name = layer_name(9)
     with pytest.raises(ValueError, match="sharing target KV caches"):
         placement.register_kvpp_draft_layers(config, runner, specs, is_last_pp_rank=True)
+
+
+@pytest.mark.parametrize("kvpp_rank", [0, 1, 2])
+@pytest.mark.parametrize("with_dspark", [False, True])
+def test_apply_kvpp_kv_cache_plan_builds_single_backing_descriptors(kvpp_rank, with_dspark):
+    if with_dspark:
+        config, specs, drafts = make_dspark_kvpp_case(tp=3)
+    else:
+        config = make_kvpp_config(tp=3)
+        specs = make_kvpp_specs()
+        drafts = ()
+
+    num_blocks = 3
+    cache_config = make_cache_config(specs, num_blocks=num_blocks)
+    original_tensors = list(cache_config.kv_cache_tensors)
+    plan = placement.create_kvpp_cache_allocation_plan(config, specs, kvpp_rank=kvpp_rank)
+    worker_config = placement.apply_kvpp_kv_cache_plan(cache_config, plan)
+
+    assert cache_config.kv_cache_tensors == original_tensors
+    assert placement.get_kvpp_allocation_plan(cache_config) is None
+    assert placement.get_kvpp_allocation_plan(worker_config) is plan
+
+    descriptors = worker_config.kv_cache_tensors
+    assert len(descriptors) == len(specs)
+    backing_sizes = {tensor.size for tensor in descriptors}
+    assert len(backing_sizes) == 1
+    backing_size = backing_sizes.pop()
+    assert plan.get_num_blocks(backing_size) == num_blocks
+    assert plan.get_num_blocks(backing_size - 1) == num_blocks - 1
+
+    by_layer = {}
+    for tensor in descriptors:
+        assert len(tensor.layers) == 1
+        assert tensor.layer_stride == 0
+        assert tensor.block_stride == specs[tensor.layers[0]].page_size_bytes
+        assert tensor.offset >= 0
+        assert tensor.offset + num_blocks * tensor.block_stride <= backing_size
+        by_layer[tensor.layers[0]] = tensor
+
+    # Owned target bundles and draft layers must occupy disjoint persistent regions.
+    persistent_ranges = []
+    foreign_bundle_starts = []
+    for bundle_name, bundle in plan.layer_bundles.items():
+        expected_offset = by_layer[bundle[0]].offset
+        for entry_name in bundle:
+            tensor = by_layer[entry_name]
+            assert tensor.offset == expected_offset
+            expected_offset += num_blocks * specs[entry_name].page_size_bytes
+        owner = plan.layer_owner_ranks.get(bundle_name)
+        bundle_end = expected_offset
+        if owner is None or owner == kvpp_rank:
+            persistent_ranges.append((by_layer[bundle[0]].offset, bundle_end, bundle_name))
+        else:
+            foreign_bundle_starts.append(by_layer[bundle[0]].offset)
+
+    persistent_ranges.sort()
+    for (_, prev_end, _), (next_start, _, _) in zip(persistent_ranges, persistent_ranges[1:]):
+        assert prev_end <= next_start
+    assert len(set(foreign_bundle_starts)) <= placement.KVPP_SCRATCH_BUFFER_COUNT
+    if persistent_ranges and foreign_bundle_starts:
+        assert max(foreign_bundle_starts) < persistent_ranges[0][0]
+    for name in drafts:
+        assert name not in plan.layer_owner_ranks
