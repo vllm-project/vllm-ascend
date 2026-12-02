@@ -11,139 +11,170 @@ FP8_E4M3_MAX = tl.constexpr(448.0)
 
 
 @triton.jit
-def _keypool_layer_norm(key, weight, bias, eps, cols, HEAD_DIM: tl.constexpr):
-    centered = tl.where(cols < HEAD_DIM, key - tl.sum(key, 1)[:, None] / HEAD_DIM, 0.0)
+def _keypool_layer_norm(key, norm_weight_ptr, norm_bias_ptr, eps, cols, HEAD_DIM: tl.constexpr):
+    valid_cols = cols < HEAD_DIM
+    gamma = tl.load(norm_weight_ptr + cols, valid_cols, other=0).to(tl.float32)
+    beta = tl.load(norm_bias_ptr + cols, valid_cols, other=0).to(tl.float32)
+    centered = tl.where(valid_cols[None, :], key - tl.sum(key, 1)[:, None] / HEAD_DIM, 0.0)
     variance = tl.sum(centered * centered, 1)[:, None] / HEAD_DIM
-    return centered * tl.rsqrt(variance + eps) * weight + bias
+    return centered * tl.rsqrt(variance + eps) * gamma[None, :] + beta[None, :]
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "num_tokens",
+        "tail_width",
+        "num_tail_slots",
+        "tail_capacity",
+        "tail_page_rows",
+        "num_cache_slots",
+        "cache_page_rows",
+        "query_stride",
+        "start_stride",
+        "slot_stride",
+        "history_stride",
+        "write_stride",
+        "retained_stride",
+        "cache_stride",
+        "scale_stride",
+    ]
+)
 def _fused_keypool_and_cache_write_kernel(
-    token_kv,
-    tail,
-    cache,
-    scales,
-    weight,
-    bias,
-    ape,
-    query,
-    start,
-    slots,
-    history,
-    writes,
-    retained,
+    token_kv_ptr,
+    tail_ptr,
+    cache_ptr,
+    scales_ptr,
+    norm_weight_ptr,
+    norm_bias_ptr,
+    ape_ptr,
+    query_start_ptr,
+    start_pos_ptr,
+    pooled_slots_ptr,
+    history_indices_ptr,
+    write_indices_ptr,
+    retained_indices_ptr,
     eps,
+    num_tokens,
+    tail_width,
+    num_tail_slots,
+    tail_capacity,
+    tail_page_rows,
+    num_cache_slots,
+    cache_page_rows,
+    query_stride,
+    start_stride,
+    slot_stride,
+    history_stride,
+    write_stride,
+    retained_stride,
+    cache_stride,
+    scale_stride,
     HEAD_DIM: tl.constexpr,
-    CHANNELS: tl.constexpr,
-    RATIO: tl.constexpr,
-    POOL_TILE: tl.constexpr,
-    TAIL_WIDTH: tl.constexpr,
-    POOLS_PER_REQ: tl.constexpr,
-    QUERY_STRIDE: tl.constexpr,
-    START_STRIDE: tl.constexpr,
-    SLOT_STRIDE: tl.constexpr,
-    HISTORY_STRIDE: tl.constexpr,
-    WRITE_STRIDE: tl.constexpr,
-    RETAINED_STRIDE: tl.constexpr,
-    TAIL_CAPACITY: tl.constexpr,
-    PAGE_ROWS: tl.constexpr,
-    TAIL_PAGES: tl.constexpr,
-    CACHE_BLOCKS: tl.constexpr,
-    CACHE_ROWS: tl.constexpr,
-    CACHE_STRIDE: tl.constexpr,
-    SCALE_STRIDE: tl.constexpr,
-    TOKENS: tl.constexpr,
-    BATCH: tl.constexpr,
+    BLOCK_CHANNELS: tl.constexpr,
+    POOL_RATIO: tl.constexpr,
+    BLOCK_POOL_ROWS: tl.constexpr,
     SPECULATIVE: tl.constexpr,
-    QUANTIZED: tl.constexpr,
+    FP8: tl.constexpr,
 ):
-    pid = tl.program_id(0)
-    cols = tl.arange(0, CHANNELS)
-    if pid < TAIL_WIDTH * BATCH:
-        req = pid // TAIL_WIDTH
-        row = pid % TAIL_WIDTH
-        dest = tl.load(writes + req * WRITE_STRIDE + row).to(tl.int32)
-        valid = (dest >= 0) & (dest // PAGE_ROWS < TAIL_PAGES) & (dest % PAGE_ROWS < TAIL_CAPACITY)
+    row = tl.program_id(0)
+    req = tl.program_id(1)
+    cols = tl.arange(0, BLOCK_CHANNELS)
+    valid_cols = cols < HEAD_DIM
+
+    if row < tail_width:
+        dest = tl.load(write_indices_ptr + req * write_stride + row).to(tl.int64)
+        valid = (dest >= 0) & (dest < num_tail_slots) & (dest % tail_page_rows < tail_capacity)
         if SPECULATIVE:
-            source = tl.load(retained + req * RETAINED_STRIDE + row).to(tl.int32)
+            source = tl.load(retained_indices_ptr + req * retained_stride + row).to(tl.int64)
         else:
-            begin = tl.load(query + req * QUERY_STRIDE)
-            end = tl.load(query + (req + 1) * QUERY_STRIDE)
-            offset = tl.load(start + req * START_STRIDE) % RATIO
-            source = end - (offset + end - begin) % RATIO + row
-            # A trailing group may start in history. Its old rows stay in place.
+            begin = tl.load(query_start_ptr + req * query_stride)
+            end = tl.load(query_start_ptr + (req + 1) * query_stride)
+            offset = tl.load(start_pos_ptr + req * start_stride) % POOL_RATIO
+            source = end - (offset + end - begin) % POOL_RATIO + row
+            # A trailing group can begin in history. Keep those old rows in place.
             valid = valid & (source >= begin) & (source < end)
-        if valid & (source >= 0) & (source < TOKENS):
-            values = token_kv + source * (2 * HEAD_DIM) + cols
-            key = tl.load(values, cols < HEAD_DIM, other=0).to(tl.float32)
-            gate = tl.load(values + HEAD_DIM, cols < HEAD_DIM, other=0).to(tl.float32)
-            gamma = tl.load(weight + cols, cols < HEAD_DIM, other=0).to(tl.float32)
-            beta = tl.load(bias + cols, cols < HEAD_DIM, other=0).to(tl.float32)
-            key = _keypool_layer_norm(key[None, :], gamma[None, :], beta[None, :], eps, cols[None, :], HEAD_DIM)
-            key = tl.sum(key, 0)
-            address = tail + dest.to(tl.int64) * (2 * HEAD_DIM) + cols
-            tl.store(address, key, cols < HEAD_DIM)
-            tl.store(address + HEAD_DIM, gate, cols < HEAD_DIM)
+        if valid & (source >= 0) & (source < num_tokens):
+            values_ptr = token_kv_ptr + source.to(tl.int64) * (2 * HEAD_DIM) + cols
+            key = tl.load(values_ptr, valid_cols, other=0).to(tl.float32)
+            gate = tl.load(values_ptr + HEAD_DIM, valid_cols, other=0).to(tl.float32)
+            key = _keypool_layer_norm(key[None, :], norm_weight_ptr, norm_bias_ptr, eps, cols, HEAD_DIM)
+            dest_ptr = tail_ptr + dest * (2 * HEAD_DIM) + cols
+            tl.store(dest_ptr, tl.sum(key, 0), valid_cols)
+            tl.store(dest_ptr + HEAD_DIM, gate, valid_cols)
     else:
         # The last token of each complete pool carries its compressed cache slot.
-        pool_pid = pid - TAIL_WIDTH * BATCH
-        req = pool_pid // POOLS_PER_REQ
-        group = pool_pid % POOLS_PER_REQ
-        begin = tl.load(query + req * QUERY_STRIDE)
-        end = tl.load(query + (req + 1) * QUERY_STRIDE)
-        offset = tl.load(start + req * START_STRIDE) % RATIO
-        first = begin + group * RATIO - offset
-        last = first + RATIO - 1
-        slot = tl.load(slots + last * SLOT_STRIDE, (last < end) & (last < TOKENS), other=-1).to(tl.int32)
-        if (slot >= 0) & (slot < CACHE_BLOCKS * CACHE_ROWS):
-            rows = tl.arange(0, POOL_TILE)
-            sources = first + rows
-            current = (sources >= begin) & (rows < RATIO)
-            previous = (sources < begin) & (rows < RATIO)
-            col = cols[None, :]
-            projected = token_kv + sources[:, None] * (2 * HEAD_DIM) + col
-            key = tl.load(projected, current[:, None] & (col < HEAD_DIM), other=0).to(tl.float32)
-            gate = tl.load(projected + HEAD_DIM, current[:, None] & (col < HEAD_DIM), other=0).to(tl.float32)
-            old_rows = tl.load(history + req * HISTORY_STRIDE + rows, previous, other=0).to(tl.int32)
-            old = tail + old_rows[:, None].to(tl.int64) * (2 * HEAD_DIM) + col
-            prior_key = tl.load(old, previous[:, None] & (col < HEAD_DIM), other=0)
-            prior_gate = tl.load(old + HEAD_DIM, previous[:, None] & (col < HEAD_DIM), other=0)
-            gamma = tl.load(weight + cols, cols < HEAD_DIM, other=0).to(tl.float32)
-            beta = tl.load(bias + cols, cols < HEAD_DIM, other=0).to(tl.float32)
-            key = _keypool_layer_norm(key, gamma[None, :], beta[None, :], eps, cols[None, :], HEAD_DIM)
+        pool_index = row - tail_width
+        begin = tl.load(query_start_ptr + req * query_stride)
+        end = tl.load(query_start_ptr + (req + 1) * query_stride)
+        offset = tl.load(start_pos_ptr + req * start_stride) % POOL_RATIO
+        first = begin + pool_index * POOL_RATIO - offset
+        last = first + POOL_RATIO - 1
+        slot = tl.load(pooled_slots_ptr + last * slot_stride, (last < end) & (last < num_tokens), other=-1).to(tl.int64)
+        if (slot >= 0) & (slot < num_cache_slots):
+            pool_rows = tl.arange(0, BLOCK_POOL_ROWS)
+            sources = first + pool_rows
+            valid_rows = pool_rows < POOL_RATIO
+            current = (sources >= begin) & valid_rows
+            previous = (sources < begin) & valid_rows
+            current_mask = current[:, None] & valid_cols[None, :]
+            previous_mask = previous[:, None] & valid_cols[None, :]
+            projected_ptr = token_kv_ptr + sources[:, None] * (2 * HEAD_DIM) + cols[None, :]
+            key = tl.load(projected_ptr, current_mask, other=0).to(tl.float32)
+            gate = tl.load(projected_ptr + HEAD_DIM, current_mask, other=0).to(tl.float32)
+            old_rows = tl.load(history_indices_ptr + req * history_stride + pool_rows, previous, other=0).to(tl.int64)
+            old_ptr = tail_ptr + old_rows[:, None] * (2 * HEAD_DIM) + cols[None, :]
+            prior_key = tl.load(old_ptr, previous_mask, other=0)
+            prior_gate = tl.load(old_ptr + HEAD_DIM, previous_mask, other=0)
+            key = _keypool_layer_norm(key, norm_weight_ptr, norm_bias_ptr, eps, cols, HEAD_DIM)
             key = tl.where(current[:, None], key, prior_key)
             gate = tl.where(current[:, None], gate, prior_gate)
-            position = tl.load(
-                ape + rows[:, None] * HEAD_DIM + col, (rows[:, None] < RATIO) & (col < HEAD_DIM), other=0
+            position_bias = tl.load(
+                ape_ptr + pool_rows[:, None] * HEAD_DIM + cols[None, :],
+                valid_rows[:, None] & valid_cols[None, :],
+                other=0,
             )
-            logits = tl.where(rows[:, None] < RATIO, gate + position, float("-inf"))
+            logits = tl.where(valid_rows[:, None], gate + position_bias, float("-inf"))
             exponent = tl.exp(logits - tl.max(logits, 0)[None, :])
             probability = exponent / tl.sum(exponent, 0)[None, :]
-            # Native KeyPool rounds the softmax probabilities before pooling.
-            probability = probability.to(token_kv.dtype.element_ty).to(tl.float32)
-            value = tl.sum(key * probability, 0).to(token_kv.dtype.element_ty)
-            if QUANTIZED:
+            # Match the native kernel's softmax and pooled-output rounding.
+            probability = probability.to(token_kv_ptr.dtype.element_ty).to(tl.float32)
+            value = tl.sum(key * probability, 0).to(token_kv_ptr.dtype.element_ty)
+
+            page = slot // cache_page_rows
+            page_row = slot % cache_page_rows
+            if FP8:
                 value = value.to(tl.float32)
-                maximum = tl.max(tl.where(cols < HEAD_DIM, tl.abs(value), 0), 0)
+                maximum = tl.max(tl.where(valid_cols, tl.abs(value), 0), 0)
                 scale = tl.where(maximum > 0, maximum / FP8_E4M3_MAX, 1.0)
                 value = value / scale
-                tl.store(scales + slot.to(tl.int64) // CACHE_ROWS * SCALE_STRIDE + slot % CACHE_ROWS, scale)
-            address = cache + slot.to(tl.int64) // CACHE_ROWS * CACHE_STRIDE + slot % CACHE_ROWS * HEAD_DIM + cols
-            tl.store(address, value, cols < HEAD_DIM)
+                tl.store(scales_ptr + page * scale_stride + page_row, scale)
+            dest_ptr = cache_ptr + page * cache_stride + page_row * HEAD_DIM + cols
+            tl.store(dest_ptr, value, valid_cols)
 
 
 def fused_keypool_and_write_caches(
     token_kv, tail, cache, scales, metadata, tail_metadata, weight, bias, ape, eps, max_query
 ):
-    """Normalize, pool and write the projected rows with disjoint ring accesses."""
+    """Normalize projected keys and write the pooled and rollback caches in place."""
+    fp8 = cache.dtype == torch.float8_e4m3fn
+    if cache.dtype not in (torch.bfloat16, torch.float8_e4m3fn):
+        raise TypeError("Fused KPool compressed cache must be bfloat16 or float8_e4m3fn.")
+    if fp8 != (scales is not None):
+        raise ValueError("Fused KPool FP8 cache and FP32 scales must be provided together.")
+
     inputs = tail_metadata.cann_inputs
     writes = inputs.write_indices
     retained = inputs.retained_indices
-    query, start, slots = metadata.query_start_loc, metadata.start_pos, metadata.slot_mapping
-    ratio, dim = ape.shape
-    batch, tail_width = writes.shape
-    pools = (max_query + ratio - 1) // ratio
-    _fused_keypool_and_cache_write_kernel[(batch * (tail_width + pools),)](
+    query_start = metadata.query_start_loc
+    start_pos = metadata.start_pos
+    pooled_slots = metadata.slot_mapping
+    pool_ratio, head_dim = ape.shape
+    num_reqs, tail_width = writes.shape
+    # Allow for up to pool_ratio - 1 history tokens in the first pool.
+    pools_per_request = triton.cdiv(max_query, pool_ratio)
+    # Each request has one program per tail row and one per possible completed pool.
+    grid = (tail_width + pools_per_request, num_reqs)
+    _fused_keypool_and_cache_write_kernel[grid](
         token_kv,
         tail,
         cache,
@@ -151,36 +182,34 @@ def fused_keypool_and_write_caches(
         weight,
         bias,
         ape,
-        query,
-        start,
-        slots,
+        query_start,
+        start_pos,
+        pooled_slots,
         inputs.history_indices,
         writes,
         retained,
         eps,
-        dim,
-        triton.next_power_of_2(dim),
-        ratio,
-        triton.next_power_of_2(ratio),
-        tail_width,
-        pools,
-        query.stride(0),
-        start.stride(0),
-        slots.stride(0),
-        inputs.history_indices.stride(0),
-        writes.stride(0),
-        retained.stride(0) if retained is not None else 0,
-        tail.shape[1],
-        inputs.page_rows,
-        tail.shape[0],
-        cache.shape[0],
-        cache.shape[1],
-        cache.stride(0),
-        scales.stride(0) if scales is not None else 0,
-        token_kv.shape[0],
-        batch,
-        retained is not None,
-        scales is not None,
+        num_tokens=token_kv.shape[0],
+        tail_width=tail_width,
+        num_tail_slots=tail.shape[0] * inputs.page_rows,
+        tail_capacity=tail.shape[1],
+        tail_page_rows=inputs.page_rows,
+        num_cache_slots=cache.shape[0] * cache.shape[1],
+        cache_page_rows=cache.shape[1],
+        query_stride=query_start.stride(0),
+        start_stride=start_pos.stride(0),
+        slot_stride=pooled_slots.stride(0),
+        history_stride=inputs.history_indices.stride(0),
+        write_stride=writes.stride(0),
+        retained_stride=retained.stride(0) if retained is not None else 0,
+        cache_stride=cache.stride(0),
+        scale_stride=scales.stride(0) if scales is not None else 0,
+        HEAD_DIM=head_dim,
+        BLOCK_CHANNELS=triton.next_power_of_2(head_dim),
+        POOL_RATIO=pool_ratio,
+        BLOCK_POOL_ROWS=triton.next_power_of_2(pool_ratio),
+        SPECULATIVE=retained is not None,
+        FP8=fp8,
         enable_fp_fusion=False,
     )
 
