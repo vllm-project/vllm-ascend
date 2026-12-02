@@ -1,6 +1,6 @@
 pr: 23803
 entries:
   - category: performance
-    text: Reduced the GLM-5.3 Flash short-step decode KeyPool cache-write latency on Ascend 950 by combining key and gate projection with a fused cache update.
+    text: Fused key and gate projection and KeyPool cache updates for GLM-5.3-Flash short decode with BF16 caches on Ascend A2, A3, and A5 and FP8 caches on Ascend 950.
     model: glm-5.3-flash
-    hardware: [A5]
+    hardware: [A2, A3, A5]

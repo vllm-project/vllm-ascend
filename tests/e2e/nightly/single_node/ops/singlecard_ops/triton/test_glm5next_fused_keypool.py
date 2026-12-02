@@ -12,7 +12,10 @@ from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton import glm5_next_cann_keypool as adapters
 
-pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend 950")
+pytestmark = pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
 
 # GLM-5.3-Flash uses R4, D128 and 128 raw tokens per logical cache page.
 POOL_RATIO = 4
@@ -35,7 +38,20 @@ def assert_precision(actual, expected, *, atol, rtol, max_abs):
     assert (error <= atol + rtol * expected.abs()).double().mean().item() >= 0.99
 
 
-@pytest.mark.parametrize("fp8", [False, True], ids=["bf16", "fp8"])
+@pytest.mark.parametrize(
+    "fp8",
+    [
+        pytest.param(False, id="bf16"),
+        pytest.param(
+            True,
+            id="fp8",
+            marks=pytest.mark.skipif(
+                get_ascend_device_type() != AscendDeviceType.A5,
+                reason="FP8 LI cache requires Ascend 950",
+            ),
+        ),
+    ],
+)
 @pytest.mark.parametrize("batch,query_width", [(4, 1), (1, 8), (2, 5), (4, 8), (80, 16)])
 @torch.inference_mode()
 def test_fused_projection_cache_write_replays_changed_ring_metadata(fp8, batch, query_width):
@@ -263,8 +279,8 @@ def test_fused_keypool_skips_indices_that_would_wrap_in_int32():
     ],
 )
 def test_fused_keypool_validates_cache_dtype_and_scale_presence(dtype, has_scales, error, message):
-    cache = torch.empty(1, 1, 1, HEAD_DIM, dtype=dtype)
-    scales = torch.empty(1, 1) if has_scales else None
+    cache = torch.empty(1, 1, 1, HEAD_DIM, dtype=dtype, device="cpu")
+    scales = torch.empty(1, 1, device="cpu") if has_scales else None
     # The dtype and scale checks run before the wrapper reads metadata or launches Triton.
     with pytest.raises(error, match=message):
         adapters.fused_keypool_and_write_caches(None, None, cache, scales, None, None, None, None, None, 1e-6, 1)

@@ -287,10 +287,10 @@ def test_kpool_weight_postprocessing_keeps_nd_before_fp32_cast(monkeypatch, weig
 
 
 @pytest.mark.parametrize("device", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])
-@pytest.mark.parametrize("quantized", [False, True])
+@pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float8_e4m3fn, torch.int8])
 @pytest.mark.parametrize("batch_invariant", [False, True])
-def test_decode_projection_packing_follows_device_family_and_batch_invariance(
-    monkeypatch, device, quantized, batch_invariant
+def test_decode_projection_packing_follows_cache_dtype_and_batch_invariance(
+    monkeypatch, device, cache_dtype, batch_invariant
 ):
     source = SimpleNamespace(
         vllm_config=SimpleNamespace(
@@ -302,12 +302,12 @@ def test_decode_projection_packing_follows_device_family_and_batch_invariance(
         q_lora_rank=128,
         index_kpool=4,
         wq_b=nn.Identity(),
-        wk_weights_proj=nn.Identity(),
+        wk_weights_proj=nn.Linear(128, 128 + 1, bias=False),
         k_norm=nn.Identity(),
         softmax_scale=1.0,
         index_kpool_compress_ape=torch.zeros(4, 128),
         index_kpool_compress_gate=torch.zeros(128, 128),
-        k_cache=SimpleNamespace(dtype=torch.float8_e4m3fn if quantized else torch.bfloat16),
+        k_cache=SimpleNamespace(dtype=cache_dtype),
         tail_cache=SimpleNamespace(),
         topk_indices_buffer=None,
     )
@@ -318,7 +318,14 @@ def test_decode_projection_packing_follows_device_family_and_batch_invariance(
     with patch("vllm.envs.VLLM_BATCH_INVARIANT", batch_invariant):
         backend = Glm5NextKPoolIndexerBackend(source, qk_rope_head_dim=0)
     init.assert_called_once_with()
-    assert backend._pack_key_gate_for_decode is (device == AscendDeviceType.A5 and not batch_invariant)
+    expect_packed = cache_dtype != torch.int8 and not batch_invariant
+    assert backend._pack_key_gate_for_decode is expect_packed
+    backend.process_weights_after_loading()
+    if expect_packed:
+        expected = torch.cat((source.wk_weights_proj.weight[: source.head_dim], source.index_kpool_compress_gate))
+        torch.testing.assert_close(backend._key_gate_weight, expected)
+    else:
+        assert backend._key_gate_weight is None
 
 
 def test_bound_cache_resolves_complete_tuple_for_virtual_engine(monkeypatch):
@@ -337,21 +344,27 @@ def test_bound_cache_resolves_complete_tuple_for_virtual_engine(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "batch,query,padding,cache_dtype,safe_ring,expect_fused",
+    "device,batch,query,padding,cache_dtype,safe_ring,expect_fused",
     [
-        pytest.param(80, 16, 0, torch.bfloat16, True, True, id="bf16-at-cap"),
-        pytest.param(80, 16, 0, torch.float8_e4m3fn, True, True, id="fp8-at-cap"),
-        pytest.param(1, 8, 0, torch.float8_e4m3fn, True, True, id="fp8-short"),
-        pytest.param(80, 16, 1, torch.bfloat16, True, False, id="above-padded-token-cap"),
-        pytest.param(81, 8, 0, torch.bfloat16, True, False, id="above-request-cap"),
-        pytest.param(1, 17, 0, torch.bfloat16, True, False, id="above-query-cap"),
-        pytest.param(1, 8, 0, torch.bfloat16, False, False, id="overlapping-ring"),
-        pytest.param(1, 8, 0, torch.int8, True, False, id="int8"),
+        pytest.param(AscendDeviceType.A2, 1, 8, 0, torch.bfloat16, True, True, id="a2-bf16"),
+        pytest.param(AscendDeviceType.A3, 1, 8, 0, torch.bfloat16, True, True, id="a3-bf16"),
+        pytest.param(AscendDeviceType.A5, 80, 16, 0, torch.bfloat16, True, True, id="bf16-at-cap"),
+        pytest.param(AscendDeviceType.A5, 80, 16, 0, torch.float8_e4m3fn, True, True, id="fp8-at-cap"),
+        pytest.param(AscendDeviceType.A5, 1, 8, 0, torch.float8_e4m3fn, True, True, id="fp8-short"),
+        pytest.param(AscendDeviceType.A2, 1, 8, 0, torch.float8_e4m3fn, True, False, id="a2-fp8-cann"),
+        pytest.param(AscendDeviceType.A3, 1, 8, 0, torch.float8_e4m3fn, True, False, id="a3-fp8-cann"),
+        pytest.param(AscendDeviceType.A5, 80, 16, 1, torch.bfloat16, True, False, id="above-padded-token-cap"),
+        pytest.param(AscendDeviceType.A5, 81, 8, 0, torch.bfloat16, True, False, id="above-request-cap"),
+        pytest.param(AscendDeviceType.A5, 1, 17, 0, torch.bfloat16, True, False, id="above-query-cap"),
+        pytest.param(AscendDeviceType.A5, 1, 8, 0, torch.bfloat16, False, False, id="overlapping-ring"),
+        pytest.param(AscendDeviceType.A3, 1, 8, 0, torch.int8, True, False, id="a3-int8"),
     ],
 )
 def test_keypool_dispatch_writes_packed_or_reprojected_rows(
-    batch, query, padding, cache_dtype, safe_ring, expect_fused
+    monkeypatch, device, batch, query, padding, cache_dtype, safe_ring, expect_fused
 ):
+    profile = get_hardware_profile(device)
+    monkeypatch.setattr(backend_module, "get_current_hardware_profile", lambda: profile)
     pool_size, head_dim = 4, 2
     tokens = batch * query + padding
     key_weight = torch.tensor([[1, 0, -1], [0, 2, 1]], dtype=torch.bfloat16)

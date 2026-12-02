@@ -40,7 +40,7 @@ from vllm_ascend.core.kv_cache_interface import (
 )
 from vllm_ascend.device.hardware_profile import (
     AttentionBackendFamily,
-    DeviceAdaptorFamily,
+    HardwareCapability,
     get_current_hardware_profile,
 )
 from vllm_ascend.distributed.utils import all_gather_async
@@ -882,10 +882,10 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         self._head_weight_f32 = None
         offload = getattr(vllm_indexer.vllm_config, "offload_config", None)
         pool_tile = (1 << (self.index_kpool - 1).bit_length()) * (1 << (self.head_dim - 1).bit_length())
-        # Ascend 950 uses fused BF16 and FP8 decode. A2 and A3 use CANN KeyPool.
+        # BF16 decode can use packed projections on A2, A3, and A5.
+        # Dispatch checks FP8 cache support separately.
         self._pack_key_gate_for_decode = (
-            hardware.device_adaptor_family is DeviceAdaptorFamily.FP8_OPTIMIZED
-            and not ascend_envs.is_batch_invariant_enabled()
+            not ascend_envs.is_batch_invariant_enabled()
             and pool_tile <= PURE_TRITON_KEYPOOL_MAX_TILE_ELEMENTS
             and not self.kpool_int8
             and (offload is None or (offload.uva.cpu_offload_gb == 0 and offload.prefetch.offload_group_size == 0))
@@ -1150,6 +1150,7 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             and norm_bias is not None
             and indexer_metadata.pcp_hidden_restore_indices is None
             and not int8
+            and (not fp8 or get_current_hardware_profile().supports(HardwareCapability.INDEXER_QUANT_CACHE))
             and inputs.page_rows * tail_cache.shape[-1] == tail_cache.stride(0)
             and tail_cache.stride(1) == tail_cache.shape[-1]
             and tail_cache.stride(2) == 1
