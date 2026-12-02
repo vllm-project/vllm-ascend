@@ -20,10 +20,11 @@ from functools import wraps
 from pathlib import Path
 from tempfile import gettempdir
 from threading import Lock
+from time import monotonic, sleep
 from typing import TYPE_CHECKING
 
 import torch
-from filelock import FileLock
+from filelock import FileLock, Timeout
 from torch.distributed.constants import default_pg_timeout
 from vllm.triton_utils import triton
 
@@ -34,6 +35,7 @@ share_host_pool_for_planning: ContextVar[bool] = ContextVar("share_host_pool_for
 
 _ACL_HOST_REGISTER_MAPPED = 0
 _ACL_HAC_AIV = 3
+_HOST_POOL_INIT_CONCURRENCY = 2
 _LEGACY_MEMFABRIC_POOL = Lock()
 
 
@@ -63,15 +65,62 @@ def validate_hisparse_pd_order(vllm_config) -> None:
                 raise ValueError("Ascend HiSparseConnector must precede MooncakeConnectorV2 in MultiConnector")
 
 
-def _host_pool_creation_lock(group) -> FileLock:
-    # All workers sharing this local filesystem must use the same lock file.
+def _host_pool_creation_lock(group, *, slot: int = 0) -> FileLock:
+    # All workers sharing this local filesystem must use the same lock directory.
     # Bound the leader's wait so followers have time to receive a lock error.
     group_timeout = getattr(group, "cpu_timeout", None) or default_pg_timeout
+    name = "vllm-ascend-hisparse-host-pool.lock"
+    if slot:
+        name += f".{slot}"
     return FileLock(
-        Path(gettempdir()) / "vllm-ascend-hisparse-host-pool.lock",
+        Path(gettempdir()) / name,
         timeout=group_timeout.total_seconds() / 2,
         mode=0o666,
     )
+
+
+@contextmanager
+def _host_pool_creation_slot(group) -> Iterator[int]:
+    locks = [_host_pool_creation_lock(group, slot=i) for i in range(_HOST_POOL_INIT_CONCURRENCY)]
+    deadline = monotonic() + locks[0].timeout
+    timeout = Timeout(", ".join(lock.lock_file for lock in locks))
+    while monotonic() < deadline:
+        for slot, lock in enumerate(locks):
+            if monotonic() >= deadline:
+                raise timeout
+            try:
+                lease = lock.acquire(blocking=False)
+            except Timeout:
+                continue
+            with lease:
+                if monotonic() >= deadline:
+                    raise timeout
+                yield slot
+            return
+        remaining = deadline - monotonic()
+        if remaining > 0:
+            sleep(min(0.05, remaining))
+    raise timeout
+
+
+def _offload_store_port(stack: ExitStack) -> int:
+    from vllm.utils.network_utils import get_open_ports_list
+
+    # Each candidate is probed by Core and claimed within the shared lock directory
+    # until the SDK returns from initialization. The claim covers other workers
+    # using the same lock directory, including workers with the same VLLM_PORT.
+    for port in get_open_ports_list(_HOST_POOL_INIT_CONCURRENCY):
+        claim = FileLock(
+            Path(gettempdir()) / f"vllm-ascend-hisparse-host-pool.port.{port}.lock",
+            mode=0o666,
+        )
+        try:
+            lease = claim.acquire(blocking=False)
+        except Timeout:
+            continue
+        stack.enter_context(lease)
+        return port
+    raise RuntimeError("Could not claim a distinct MemFabric store port")
 
 
 class MemFabricSharedHostRegion:
@@ -86,7 +135,6 @@ class MemFabricSharedHostRegion:
 
     def _initialize(self, group, stack: ExitStack) -> None:
         from memfabric_hybrid import offload
-        from vllm.utils.network_utils import get_open_port
         from vllm.v1.hisparse.runtime import check_hisparse_host_memory
 
         rank = group.rank_in_group if group is not None else 0
@@ -97,10 +145,10 @@ class MemFabricSharedHostRegion:
             try:
                 # Followers contribute no physical memory, but must enter the SDK and
                 # group collectives while their leader holds the lock.
-                stack.enter_context(_host_pool_creation_lock(group))
+                stack.enter_context(_host_pool_creation_slot(group))
                 # Offload commits the physical pool in initialize(), before empty().
                 check_hisparse_host_memory(pool_size)
-                port = get_open_port()
+                port = _offload_store_port(stack)
             except Exception as exc:
                 error = str(exc)
         if group is not None:
@@ -271,7 +319,6 @@ def allocate_mapped_host(shape: tuple[int, ...], dtype: torch.dtype, *, memfabri
     allocated_bytes = triton.cdiv(nbytes, mmap.PAGESIZE) * mmap.PAGESIZE
     if memfabric:
         from memfabric_hybrid import offload
-        from vllm.utils.network_utils import get_open_port
         from vllm.v1.hisparse.runtime import check_hisparse_host_memory
 
         config = offload.OffloadConfig()
@@ -290,9 +337,10 @@ def allocate_mapped_host(shape: tuple[int, ...], dtype: torch.dtype, *, memfabri
                     raise RuntimeError("This MemFabric SDK supports one HiSparse Host pool per process")
                 cleanup.callback(_LEGACY_MEMFABRIC_POOL.release)
                 arena = offload
-            with _host_pool_creation_lock(None):
+            with ExitStack() as init_stack:
+                init_stack.enter_context(_host_pool_creation_slot(None))
                 check_hisparse_host_memory(config.alloc_size)
-                config.store_url = f"tcp://127.0.0.1:{get_open_port()}"
+                config.store_url = f"tcp://127.0.0.1:{_offload_store_port(init_stack)}"
                 status = arena.initialize(config)
                 if status:
                     raise RuntimeError(f"Failed to initialize the MemFabric HiSparse Host pool: {status}")

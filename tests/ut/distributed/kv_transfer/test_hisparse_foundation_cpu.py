@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import replace
 from datetime import timedelta
 from types import SimpleNamespace as NS
@@ -258,6 +259,32 @@ def test_host_creation_lock_excludes_other_processes(monkeypatch, tmp_path):
     lock.release()
 
 
+def test_host_pool_slots_wait_and_reuse(monkeypatch, tmp_path):
+    monkeypatch.setattr(host_pool, "gettempdir", lambda: str(tmp_path))
+    group = NS(cpu_timeout=timedelta(seconds=1))
+    with host_pool._host_pool_creation_slot(group) as first:
+        with host_pool._host_pool_creation_slot(group) as second:
+            assert {first, second} == {0, 1}
+            with pytest.raises(Timeout), host_pool._host_pool_creation_slot(group):
+                pytest.fail("A third initialization acquired a slot.")
+        with host_pool._host_pool_creation_slot(group) as reused:
+            assert reused == second
+
+
+def test_parallel_host_pool_initializations_claim_distinct_ports(monkeypatch, tmp_path):
+    from vllm.utils import network_utils
+
+    monkeypatch.setattr(host_pool, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr(network_utils, "get_open_ports_list", lambda count: [12345, 12346][:count])
+    with ExitStack() as first, ExitStack() as second:
+        assert host_pool._offload_store_port(first) == 12345
+        assert host_pool._offload_store_port(second) == 12346
+        with ExitStack() as third, pytest.raises(RuntimeError, match="distinct MemFabric store port"):
+            host_pool._offload_store_port(third)
+    with ExitStack() as reused:
+        assert host_pool._offload_store_port(reused) == 12345
+
+
 def test_shared_offload_only_leader_takes_lock(shared_offload_sdk, monkeypatch):
     sdk, group, _, _, _ = shared_offload_sdk
     probe = host_pool._host_pool_creation_lock(None)
@@ -284,14 +311,14 @@ def test_shared_offload_only_leader_takes_lock(shared_offload_sdk, monkeypatch):
     assert bound == [0, 1]
 
 
-def test_private_offload_lock_contention_reaches_tp_followers(shared_offload_sdk, monkeypatch):
+def test_private_offload_lock_contention_reaches_tp_followers(shared_offload_sdk):
     sdk, group, configs, allocations, _ = shared_offload_sdk
-    monkeypatch.setattr(host_pool, "default_pg_timeout", timedelta(0))
-    lock_path = host_pool._host_pool_creation_lock(group).lock_file
+    group.cpu_timeout = timedelta(milliseconds=100)
+    other_slot = host_pool._host_pool_creation_lock(None, slot=1)
     errors = []
 
     def private_initialize(_config):
-        # Both TP ranks attempt startup while the private writer holds the real lock.
+        # Both TP ranks attempt startup while both slots are occupied.
         for rank in (0, 1):
             group.rank_in_group = rank
             with pytest.raises(RuntimeError) as exc:
@@ -302,10 +329,11 @@ def test_private_offload_lock_contention_reaches_tp_followers(shared_offload_sdk
     sdk.Offload = lambda: NS(
         initialize=private_initialize, empty=sdk.empty, get_dva=lambda ptr: ptr, uninitialize=lambda: None
     )
-    tensor = host_pool.allocate_mapped_host((32,), torch.uint8, memfabric=True)
+    with other_slot:
+        tensor = host_pool.allocate_mapped_host((32,), torch.uint8, memfabric=True)
     tensor._hisparse_registration.close()
     assert len(errors) == 2 and errors[0] == errors[1]
-    assert lock_path in errors[0]
+    assert other_slot.lock_file in errors[0]
     assert configs == []  # No shared rank entered the SDK.
     assert allocations == [mmap.PAGESIZE]
 
@@ -608,7 +636,7 @@ def test_memfabric_host_pool_releases_arena(monkeypatch, tmp_path, device_addres
         offload.Offload = lambda: arena
     monkeypatch.setitem(sys.modules, "memfabric_hybrid", NS(offload=offload))
     monkeypatch.setattr(torch, "npu", NS(current_device=lambda: 0), raising=False)
-    monkeypatch.setattr(network_utils, "get_open_port", lambda: 12345)
+    monkeypatch.setattr(network_utils, "get_open_ports_list", lambda count: [12345, 12346][:count])
     monkeypatch.setattr(runtime, "check_hisparse_host_memory", check_memory)
 
     if not device_address:
