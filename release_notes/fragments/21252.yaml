@@ -1,0 +1,4 @@
+pr: 21252
+entries:
+  - category: bugfix
+    text: Ascend no longer reads KV blocks freed by the sliding-window manager, fixing silent output corruption under concurrent decode with sliding-window models.
