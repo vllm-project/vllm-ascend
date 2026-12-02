@@ -8,7 +8,6 @@ import ast
 import sys
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from enum import Enum
 from pathlib import Path
 from types import SimpleNamespace as NS
 from typing import Any
@@ -280,7 +279,6 @@ def fa3(monkeypatch):
         "torch": torch,
         "dataclass": dataclass,
         "field": field,
-        "Enum": Enum,
         "AttentionBackend": Base,
         "AttentionMetadata": Base,
         "AttentionMetadataBuilder": Base,

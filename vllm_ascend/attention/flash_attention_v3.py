@@ -4,7 +4,6 @@
 """Dense Ascend attention using flash-attention-npu's device-side FA3 tiling."""
 
 from dataclasses import dataclass, field
-from enum import Enum
 from typing import Any, ClassVar
 
 import torch
@@ -338,15 +337,6 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
         # on each build while the graph retains its capture-time metadata.
         self.capture_sizes.add(common_attn_metadata.num_input_tokens)
         return self.build(0, common_attn_metadata)
-
-    def build_for_graph_capture(
-        self,
-        common_attn_metadata: AscendCommonAttentionMetadata,
-        attn_state: Enum | None = None,
-    ) -> AscendFlashAttentionMetadata:
-        # Older Ascend proposers use this spelling. Keep both capture entry
-        # points on the same graph-storage registration path.
-        return self.build_for_cudagraph_capture(common_attn_metadata)
 
 
 class AscendFlashAttentionImpl(AttentionImpl[AscendFlashAttentionMetadata]):
