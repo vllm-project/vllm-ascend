@@ -34,6 +34,13 @@
 #else
 #include "../../../common/op_kernel/arch35/vf/vf_flashupdate_new.h"
 #endif
+#if __has_include("../../fused_sparse_attention_overlap/arch35/hisparse_c8_plan.h")
+#include "../../fused_sparse_attention_overlap/arch35/hisparse_c8_plan.h"
+#elif __has_include("../../fused_sparse_attention_overlap/op_kernel/arch35/hisparse_c8_plan.h")
+#include "../../fused_sparse_attention_overlap/op_kernel/arch35/hisparse_c8_plan.h"
+#else
+#include "../../../fused_sparse_attention_overlap/op_kernel/arch35/hisparse_c8_plan.h"
+#endif
 
 using namespace AscendC;
 using namespace FaVectorApi;
@@ -55,6 +62,11 @@ public:
     static constexpr uint32_t dVTemplateType = 512;
     static constexpr uint32_t qsfaDTemplateAlign64 = Align64Func(dVTemplateType);
     static constexpr uint32_t dVTemplateTypeInput = NO_ROPE ? 544 : 672;
+    static constexpr uint32_t packedKvRowBytes = NO_ROPE ? 528 : 656;
+    using RefillPlan = HiSparseC8Plan<packedKvRowBytes, dVTemplateTypeInput>;
+    static constexpr bool SUPPORT_HISPARSE = !isPa && !IS_SPLIT_G && !IS_VEC_S2PHYADDR &&
+        LAYOUT_T == QSFA_LAYOUT::TND &&
+        (IsSameType<KV_T, int8_t>::value || IsSameType<KV_T, fp8_e4m3fn_t>::value);
     static constexpr float R0 = 1.0f;
     static constexpr uint64_t SYNC_SINKS_BUF_FLAG = 6;
 
@@ -84,6 +96,13 @@ public:
     __aicore__ inline void CleanOutput(__gm__ uint8_t *attentionOut, __gm__ uint8_t *softmaxMax, __gm__ uint8_t *softmaxSum, ConstInfo &constInfo);
     __aicore__ inline void InitGlobalBuffer(__gm__ uint8_t *key, __gm__ uint8_t *value, __gm__ uint8_t *sparseIndices,
         __gm__ uint8_t *blockTable);
+    __aicore__ inline void InitHiSparse(GM_ADDR host, GM_ADDR plan)
+    {
+        if constexpr (SUPPORT_HISPARSE) {
+            hisparsePlan.Init(host, plan, tilingData->baseParams.hisparseHostRows,
+                tilingData->baseParams.hisparseDeviceRows, tilingData->baseParams.hisparsePlanStride);
+        }
+    }
     __aicore__ inline void InitOutputSingleCore(ConstInfo &constInfo);
     __aicore__ inline void InitOutputTail(ConstInfo &constInfo);
     __aicore__ inline void ClearEmptyQueryOutput(const RunParamStr &runParam, const ConstInfo &constInfo);
@@ -168,6 +187,8 @@ private:
     GlobalTensor<int32_t> cuSeqlensQGm;
     GlobalTensor<int32_t> actualSeqLengthsKVGm;
     GlobalTensor<uint32_t> kvPhyAddrGm;
+    RefillPlan hisparsePlan;
+    TBuf<> hisparseMetadataBuffer;
 
     TBuf<> commonTBuf; // common的复用空间
     TQue<QuePosition::VECOUT, 1> stage1OutQue[2]; // 2份表示可能存在pingpong
@@ -542,8 +563,9 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::CalSparseCalSize(const 
         int64_t s2PerVecLoop = 2LL;
         int64_t vecNum = 2LL;
         int64_t s2Loops = CeilDiv(CeilDiv(runInfo.s2RealSize, vecNum), s2PerVecLoop);
-        sparseS2Start = GetSubBlockIdx() == 0 ? 0 : s2Loops * s2PerVecLoop;
-        sparseS2End = GetSubBlockIdx() == 0 ? s2Loops * s2PerVecLoop : runInfo.s2RealSize;
+        const int64_t split = Min(s2Loops * s2PerVecLoop, static_cast<int64_t>(runInfo.s2RealSize));
+        sparseS2Start = GetSubBlockIdx() == 0 ? 0 : split;
+        sparseS2End = GetSubBlockIdx() == 0 ? split : runInfo.s2RealSize;
         qsfaSparseCalSize = sparseS2End - sparseS2Start;
     }
 }
@@ -578,7 +600,7 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::ProcessSparseKv(
     Buffer<BufferType::GM, SyncType::CROSS_CORE_SYNC_BACKWARD>& v0ResGm, const RunInfo& qsfaRunInfo,
     ConstInfo& qsfaConstInfo)
 {
-    if (qsfaSparseCalSize == 0) {
+    if (qsfaSparseCalSize <= 0) {
         return;
     }
     // Left-closed, right-open interval
@@ -601,22 +623,72 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::ProcessSparseKv(
     }
     int64_t s2LoopOffset = qsfaRunInfo.s2LoopCount * qsfaConstInfo.s2BaseSize;
     int64_t maxDealRow = Min(16, qsfaSparseCalSize);
-    DataCopyExtParams kvParams{1, NO_ROPE ? 528U : 656U, 0, 0, 0};
+    DataCopyExtParams kvParams{1, packedKvRowBytes, 0, 0, 0};
     DataCopyPadExtParams<int8_t> kvPadding{true, 0, 16, 0};
+    const bool hasHisparsePlan = SUPPORT_HISPARSE && hisparsePlan.Enabled();
+    LocalTensor<int32_t> indicesUb;
+    LocalTensor<int32_t> planUb;
+    GlobalTensor<int8_t> keyBytes;
+    bool tileReadsHost = false;
+    if (hasHisparsePlan) {
+        indicesUb = hisparseMetadataBuffer.Get<int32_t>();
+        planUb = indicesUb[s2BaseSize];
+        tileReadsHost = hisparsePlan.LoadTile(topkBS1Idx / qsfaConstInfo.sparseBlockCount,
+            qsfaConstInfo.sparseBlockCount, s2LoopOffset + sparseS2Start, qsfaSparseCalSize,
+            SparseIndicesGm, indicesUb, planUb);
+        keyBytes = keyGm.template ReinterpretCast<int8_t>();
+    }
+
+    LocalTensor<KV_T> pendingWriteInput;
+    bool writePending = false;
 
     // 处理一个s2的base块
     while ((s2 < sparseS2End) && !meetEnd) { // 拷贝到s2End或者遇到-1
         int64_t dealRow = 0;
+        typename RefillPlan::HotWrite writes[16];
+        uint32_t writeCount = 0;
+        bool writesDeviceZero = false;
         // 1、copy kv in, gm ->ub
         LocalTensor<KV_T> kvInUb = stage0InQue.AllocTensor<KV_T>();
         while (dealRow < maxDealRow && s2 < sparseS2End) { // 拷贝满16行或者遇到-1
-            if constexpr (IS_VEC_S2PHYADDR) {
+            int32_t first = -1;
+            int32_t second = -1;
+            if (hasHisparsePlan) {
+                const bool next = s2 + 1 < sparseS2End;
+                if (tileReadsHost) {
+                    const int64_t localPosition = s2 - sparseS2Start;
+                    token0Idx = indicesUb.GetValue(localPosition);
+                    token1Idx = next ? indicesUb.GetValue(localPosition + 1) : -1;
+                    first = planUb.GetValue(localPosition);
+                    second = next ? planUb.GetValue(localPosition + 1) : -1;
+                } else {
+                    const int64_t position = topkBS1Idx + s2LoopOffset + s2;
+                    token0Idx = SparseIndicesGm.GetValue(position);
+                    token1Idx = next ? SparseIndicesGm.GetValue(position + 1) : -1;
+                }
+                hisparsePlan.CheckDeviceRow(token0Idx, first);
+                hisparsePlan.CheckDeviceRow(token1Idx, second);
+            } else if constexpr (IS_VEC_S2PHYADDR) {
                 GetRealS2Addr(token0Idx, token1Idx, s2, topkBS1Idx, s2LoopOffset, qsfaRunInfo, qsfaConstInfo);
             } else {
                 GetRealCmpS2Idx(token0Idx, token1Idx, s2, topkBS1Idx, s2LoopOffset, qsfaRunInfo, qsfaConstInfo);
             }
             s2 += 2; // 每次搬运2行
             if (token0Idx == -1 && token1Idx == -1) {
+                meetEnd = true;
+                break;
+            }
+            if (tileReadsHost && (first != -1 || second != -1)) {
+                auto packed = kvInUb.template ReinterpretCast<int8_t>();
+                if (token0Idx >= 0) {
+                    hisparsePlan.CopyRow(packed, dealRow++, keyBytes, token0Idx, first,
+                        writes, writeCount, writesDeviceZero);
+                }
+                if (token1Idx >= 0) {
+                    hisparsePlan.CopyRow(packed, dealRow++, keyBytes, token1Idx, second,
+                        writes, writeCount, writesDeviceZero);
+                    continue;
+                }
                 meetEnd = true;
                 break;
             }
@@ -636,8 +708,15 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::ProcessSparseKv(
             }
         }
         if (dealRow == 0) {
+            if (writePending) {
+                RefillPlan::template Sync<HardEvent::MTE3_MTE2>();
+                stage0InQue.FreeTensor(pendingWriteInput);
+            }
             stage0InQue.FreeTensor(kvInUb);
             return;
+        }
+        if (writeCount != 0) {
+            hisparsePlan.WriteBack(keyBytes, kvInUb.template ReinterpretCast<int8_t>(), writes, writeCount);
         }
         stage0InQue.EnQue(kvInUb);
         kvInUb = stage0InQue.DeQue<KV_T>();
@@ -645,7 +724,21 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::ProcessSparseKv(
         // 2、dequant by vf
         LocalTensor<Q_T> kvDequantOutUb = stage0OutQue.AllocTensor<Q_T>();
         DequantKv(kvDequantOutUb, kvInUb, dealRow, qsfaConstInfo);
-        stage0InQue.FreeTensor(kvInUb);
+        // An out-of-range row in the next chunk can read device row zero.
+        if (!writePending && writeCount != 0 && !writesDeviceZero && !meetEnd && s2 < sparseS2End) {
+            // Keep the packed source live while MTE2 loads the other queue slot.
+            pendingWriteInput = kvInUb;
+            writePending = true;
+        } else {
+            if (writePending || writeCount != 0) {
+                RefillPlan::template Sync<HardEvent::MTE3_MTE2>();
+            }
+            if (writePending) {
+                stage0InQue.FreeTensor(pendingWriteInput);
+                writePending = false;
+            }
+            stage0InQue.FreeTensor(kvInUb);
+        }
         stage0OutQue.EnQue(kvDequantOutUb);
         kvDequantOutUb = stage0OutQue.DeQue<Q_T>();
 
@@ -964,6 +1057,9 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::InitLocalBuffer(TPipe *
 
     tPipe->InitBuffer(commonTBuf, 512); // commonTBuf内存申请512B
     tPipe->InitBuffer(stage0InQue, 2, dVTemplateTypeInput * 16 * sizeof(KV_T)); // V0阶段每次处理16个seq, 开2 buffer
+    if (SUPPORT_HISPARSE && hisparsePlan.Enabled()) {
+        tPipe->InitBuffer(hisparseMetadataBuffer, 2 * s2BaseSize * sizeof(int32_t));
+    }
     // The dequantized NZ output contains only the effective QK columns.
     tPipe->InitBuffer(stage0OutQue, 2, (NO_ROPE ? 512 : 576) * (16 + 1) * sizeof(Q_T));
 
@@ -1521,6 +1617,7 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::GetKVPhyAddr(uint32_t h
 TEMPLATES_DEF class QSFAVectorServiceDummy {
 public:
     __aicore__ inline QSFAVectorServiceDummy() {};
+    __aicore__ inline void InitHiSparse(GM_ADDR host, GM_ADDR plan) {}
     __aicore__ inline void CleanOutput(__gm__ uint8_t *attentionOut, __gm__ uint8_t *softmaxMax, __gm__ uint8_t *softmaxSum, ConstInfo &constInfo) {}
     __aicore__ inline void InitGlobalBuffer(__gm__ uint8_t *key, __gm__ uint8_t *value, __gm__ uint8_t *sparseIndices,
         __gm__ uint8_t *blockTable) {}

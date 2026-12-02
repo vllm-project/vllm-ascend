@@ -25,6 +25,32 @@
 
 ## 参数说明
 
+### Ascend 950 packed C8 overload
+
+`torch.ops._C_ascend.npu_fused_sparse_attention_overlap.c8` fuses Host refill with
+the A5 quantized SFA tile pipeline. It takes a contiguous BF16 query `[T, N, D]`
+with `1 <= N <= 64`, a mutable device cache `[R, 1, C]`, and a mapped Host
+cache `[H, 1, C]`. Both caches use the same INT8 or FP8 E4M3FN dtype.
+With RoPE, `D=576` and `C=656`. For NoPE, `D=512` and `C=528`.
+Each row stores 512 quantized NoPE bytes, the optional 64 BF16 RoPE elements,
+and four FP32 scales.
+
+The resolver supplies physical indices and a matching signed plan in `[T, 1, K]`
+with `K <= 2048` for RoPE or `K <= 2176` for NoPE. An entry of `-1`
+reads the device cache, a nonnegative entry
+reads a Host row and writes it back to the corresponding physical index, and an
+entry of `-2 - host_row` reads Host without writing. The resolver must select a
+single writer per destination and mark any other same-launch readers as duplicates.
+Valid physical indices are within the device cache and form a prefix in each
+query, followed by `-1` padding. A plan may append eight INT32 elements when
+`K` is divisible by eight. The suffix stores a bitmap with one bit per 32
+selection positions, set when a group reads any Host rows.
+
+Pass one device INT32 query end and one device INT32 KV length to describe the
+flattened physical cache. The overload returns BF16 attention `[T, N, 512]` and
+two empty softmax tensors. It writes the packed bytes back without conversion
+while the vector and Cube pipelines consume adjacent attention tiles.
+
 <table style="undefined;table-layout: fixed; width: 1080px"><colgroup>
 <col style="width: 200px">
 <col style="width: 150px">

@@ -19,6 +19,7 @@ from vllm.v1.hisparse.runtime import HiSparsePrefillStagingPlan
 from vllm.v1.hisparse.runtime import build_hisparse_prefill_staging_plan as build_core_prefill_plan
 from vllm.v1.worker.workspace import current_workspace_manager
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.context_parallel.common_cp import get_cp_max_num_reqs
 from vllm_ascend.attention.sfa_v1 import (
     AscendSFAImpl,
@@ -26,6 +27,7 @@ from vllm_ascend.attention.sfa_v1 import (
     AscendSFAMetadataBuilder,
     needs_pcp_kv_gather,
 )
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.hisparse import (
     HISPARSE_GROUPED_QUERY_LEN,
@@ -33,6 +35,7 @@ from vllm_ascend.hisparse import (
     hisparse_refill_capture,
     supports_pooled_hisparse,
 )
+from vllm_ascend.hisparse.ascend_hisparse_cache_handle import AscendHiSparseCacheHandle
 from vllm_ascend.hisparse.flash_compat import install_flash_layer_view_bounds
 from vllm_ascend.hisparse.pcp import hisparse_write_target, prepare_pcp_query_metadata, prepare_pcp_query_states
 from vllm_ascend.ops.triton.hisparse import _TRITON_SCATTER_MIN_REPRESENTATIVES, scatter_min_representatives
@@ -233,6 +236,8 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
 class AscendHiSparseImpl(AscendSFAImpl):
     """Keep HiSparse residency decisions on device, with an SFA layout bridge."""
 
+    ascend_hisparse_cache_handle: AscendHiSparseCacheHandle | None = None
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         if self.enable_sparse_sfa_turboquant:
@@ -273,6 +278,15 @@ class AscendHiSparseImpl(AscendSFAImpl):
         self.topk = self.index_group.logical_topk_indices.shape[-1]
         if self.topk % 128:
             raise ValueError("Ascend HiSparse SFA requires top-k to be divisible by 128")
+        if get_ascend_config().enable_hisparse_c8_overlap:
+            if (
+                not self.enable_sparse_sfa_c8
+                or not get_current_hardware_profile().supports(HardwareCapability.HISPARSE_C8_OVERLAP)
+                or parallel.prefill_context_parallel_size != 1
+                or not 0 < self.topk <= (2176 if self.qk_rope_head_dim == 0 else 2048)
+            ):
+                raise ValueError("HiSparse C8 overlap requires A5, PCP size 1 and a supported packed C8 TopK")
+            self.ascend_hisparse_cache_handle = AscendHiSparseCacheHandle(self.hisparse_cache)
         max_rows = max(
             self.vllm_config.scheduler_config.max_num_batched_tokens,
             self.vllm_config.compilation_config.max_cudagraph_capture_size or 0,
@@ -542,12 +556,14 @@ class AscendHiSparseImpl(AscendSFAImpl):
         # which would duplicate the write and can overwrite unrelated slab rows.
         return
 
-    def _c8_physical_attention(self, query, query_rope, cache, indices, *, indices_are_mapped=False, lengths=None):
+    def _c8_physical_attention(
+        self, query, query_rope, cache, indices, *, indices_are_mapped=False, lengths=None, overlap_inputs=None
+    ):
         """Adapt native packed rows to the existing quantized SFA operation.
 
         Keep compaction stable, including duplicates. Decode lengths describe
-        binding/graph geometry; Prefill retains current device writes. Neither
-        path introduces a Host read or a new stream/event policy.
+        binding/graph geometry. An overlap plan lets decode read Host rows and
+        refill Hot in the same attention launch.
         """
         from vllm_ascend.hisparse.c8 import c8_storage_view, compact_c8_indices, map_c8_physical_indices
 
@@ -589,6 +605,11 @@ class AscendHiSparseImpl(AscendSFAImpl):
         if lengths is None:
             query_ends.fill_(rows)
             key_length.fill_(view.shape[0])
+        if overlap_inputs is not None:
+            plan, host = overlap_inputs
+            return torch.ops._C_ascend.npu_fused_sparse_attention_overlap.c8(
+                query.contiguous(), view, mapped.unsqueeze(1), host, plan.unsqueeze(1), query_ends, key_length, scale
+            )[0]
         result = torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm(
             query=query.contiguous(),
             key=view,
@@ -705,6 +726,10 @@ class AscendHiSparseImpl(AscendSFAImpl):
         assert runtime.cache_ops.attention_capacity > 0
         q6 = HISPARSE_GROUPED_QUERY_LEN
         rows = slice(0, q6)
+        if self.ascend_hisparse_cache_handle is not None and 0 < query.shape[1] <= 64:
+            if torch.npu.is_current_stream_capturing():
+                logger.info_once("[hisparse] Capturing FULL Q6 fused C8 refill", scope="process")
+            return self._fused_decode_attention(query, query_rope, logical[rows], metadata, shared_rows=rows)
         # Execute on one graph stream. Each index group resolves once and each
         # layer gathers its own payload. Device masks make the dummy plan empty.
         if runtime.is_group_leader:
@@ -728,6 +753,28 @@ class AscendHiSparseImpl(AscendSFAImpl):
             group.shared_topk.physical_topk_indices[rows],
             indices_are_mapped=True,
             lengths=(query_lengths[q6 : q6 + 1], key_length),
+        )
+
+    def _fused_decode_attention(self, query, query_rope, logical, metadata, *, shared_rows=None):
+        overlap = self.ascend_hisparse_cache_handle
+        assert overlap is not None
+        rows = query.shape[0]
+        query_lengths, key_length = self.hisparse_cache.runtime.cache_ops.attention_lengths
+        physical, plan, host = overlap.swap_in(
+            metadata.req_id_per_token[:rows],
+            logical,
+            metadata.block_size,
+            metadata.query_start_loc[-1:],
+            shared_rows=shared_rows,
+        )
+        return self._c8_physical_attention(
+            query,
+            query_rope,
+            self.index_group.physical_kv_cache(self.index_group_index),
+            physical,
+            indices_are_mapped=True,
+            lengths=(query_lengths[rows : rows + 1], key_length),
+            overlap_inputs=(plan, host),
         )
 
     def _try_c8_resident_decode_capture(self, query, query_rope, logical_topk, metadata, query_ends, key_lengths):
@@ -908,12 +955,23 @@ class AscendHiSparseImpl(AscendSFAImpl):
         if metadata.num_prefills:
             assert metadata.prefill_valid_token_mask is not None
             logical = torch.where(metadata.prefill_valid_token_mask[: logical.shape[0]], logical, -1)
+        num_decode = metadata.num_decode_tokens
+        cache = self.hisparse_cache
+        if (
+            self.ascend_hisparse_cache_handle is not None
+            and not metadata.num_prefills
+            and not metadata.hisparse_for_capture
+            and not cache.dummy_batch
+            and not cache.draft_layer
+            and 0 < num_decode == ql_nope.shape[0]
+            and 0 < ql_nope.shape[1] <= 64
+        ):
+            # The resolver and attention run on the same stream.
+            return self._fused_decode_attention(ql_nope, q_pe, logical[:num_decode], metadata)
         # Decode's resolver already masks graph padding from this same device
         # scalar. Keep that validation at the producer of physical indices.
         self.index_group.set_logical_topk_ready(self.index_group_index)
         outputs = []
-        num_decode = metadata.num_decode_tokens
-        cache = self.hisparse_cache
         if num_decode:
             resident_output = self._try_c8_resident_decode_capture(
                 ql_nope, q_pe, logical, metadata, actual_seq_lengths_query, actual_seq_lengths_key

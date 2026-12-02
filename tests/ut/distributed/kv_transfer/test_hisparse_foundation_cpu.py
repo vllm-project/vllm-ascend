@@ -267,6 +267,50 @@ def test_resident_mixed_attention_preserves_native_paged_metadata(monkeypatch, r
         torch.testing.assert_close(actual, torch.cat((query[:num_decode] - 1, query[num_decode:] - 2)))
 
 
+def test_full_flash_refill_passes_resolver_plan_to_fused_attention(monkeypatch):
+    impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
+    query = torch.empty((6, 8, 512), dtype=torch.bfloat16)
+    logical = torch.full((6, 2176), -1, dtype=torch.int32)
+    physical = torch.empty_like(logical)
+    plan = torch.empty((6, 2184), dtype=torch.int32)
+    host = object()
+    hot = object()
+    query_lengths = torch.arange(7, dtype=torch.int32)
+    key_length = torch.tensor([128], dtype=torch.int32)
+    metadata = NS(
+        req_id_per_token=torch.zeros(6, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 6], dtype=torch.int32),
+        block_size=128,
+    )
+    serial = Mock()
+    runtime = NS(
+        index_group=NS(),
+        cache_ops=NS(attention_capacity=128, attention_lengths=(query_lengths, key_length)),
+        _swap_rows=serial,
+    )
+    impl.hisparse_cache = NS(runtime=runtime, source_block_table=object())
+    impl.index_group_index = 0
+    impl.index_group = NS(physical_kv_cache=lambda _: hot)
+    swap_in = Mock(return_value=(physical, plan, host))
+    impl.ascend_hisparse_cache_handle = NS(swap_in=swap_in)
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: False)
+
+    def attention(q, rope, cache, indices, *, indices_are_mapped, lengths, overlap_inputs):
+        assert q is query and rope is None and cache is hot and indices is physical
+        assert indices_are_mapped and lengths[1] is key_length
+        assert lengths[0].storage_offset() == 6 and lengths[0].tolist() == [6]
+        assert overlap_inputs[0] is plan and overlap_inputs[1] is host
+        return query
+
+    impl._c8_physical_attention = attention
+    assert impl._capture_full_refill(query, None, logical, metadata) is query
+    args, kwargs = swap_in.call_args
+    assert kwargs == {"shared_rows": slice(0, 6)}
+    assert args[0].data_ptr() == metadata.req_id_per_token.data_ptr()
+    assert args[1].data_ptr() == logical.data_ptr() and args[2] == 128 and args[3].tolist() == [6]
+    serial.assert_not_called()
+
+
 @pytest.fixture(params=[False, True], ids=["standalone", "profiled"])
 def prepare_workspaces(request):
     from vllm.v1.worker.workspace import init_workspace_manager, reset_workspace_manager

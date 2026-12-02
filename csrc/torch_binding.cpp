@@ -149,6 +149,18 @@ c10::optional<at::Tensor> get_npu_view_from_cpu_tensor(const at::Tensor& cpu_ten
                                      0, keep_cpu_alive, options, npu_device);
 }
 
+at::Tensor hisparse_mapped_host_view(const at::Tensor& cpu_tensor, int64_t mapped_address)
+{
+    TORCH_CHECK(cpu_tensor.device().is_cpu() && cpu_tensor.is_contiguous() && cpu_tensor.numel() > 0 &&
+                (cpu_tensor.scalar_type() == at::kChar || cpu_tensor.scalar_type() == at::kFloat8_e4m3fn) &&
+                mapped_address > 0,
+                "HiSparse requires a registered contiguous host cache and its mapped device address");
+    const c10::Device device(c10::DeviceType::PrivateUse1, c10_npu::current_device());
+    auto keep_cpu_alive = [owner = cpu_tensor](void*) mutable {};
+    return at_npu::native::from_blob(reinterpret_cast<void*>(mapped_address), cpu_tensor.sizes(), cpu_tensor.strides(),
+                                     0, keep_cpu_alive, cpu_tensor.options().device(device), device);
+}
+
 // user_device_id is the ordinal passed to torch.npu.set_device/aclrtSetDevice,
 // not a vLLM local rank or an ASCEND_RT_VISIBLE_DEVICES entry.
 int64_t get_physical_device_id(int64_t user_device_id)
@@ -2973,8 +2985,11 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
             "Tensor(a!) resolved, Tensor(a!) errors, Tensor(a!)? attention, Tensor(a!)? counts, "
             "Tensor(a!)? swap_host, Tensor(a!)? swap_device, Tensor(a!)? swap_counts, Tensor(a!)? miss_mask, "
             "Tensor(a!)? stats, int host_rows, int hot_block_size, int source_block_size, int resident_block_size, "
-            "int resident_null_block, int attention_block_stride, int union_rows, int attention_capacity=0) -> ()");
+            "int resident_null_block, int attention_block_stride, int union_rows, int attention_capacity=0, "
+            "bool emit_overlap_plan=False) -> ()");
     ops.impl("hisparse_resolve_residency", torch::kPrivateUse1, &vllm_ascend::hisparse::resolve_residency);
+    ops.def("hisparse_mapped_host_view(Tensor cpu_tensor, int mapped_address) -> Tensor");
+    ops.impl("hisparse_mapped_host_view", torch::kCPU, &vllm_ascend::hisparse_mapped_host_view);
     ops.def("hisparse_resolver_validate_scratch(int hot, int union_rows) -> ()",
             [](int64_t hot, int64_t union_rows) {
                 vllm_ascend::hisparse::validate_resolver_scratch(hot, union_rows);
@@ -3353,6 +3368,12 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     );
     ops.impl("npu_kv_quant_sparse_flash_attention_vllm", torch::kPrivateUse1,
              &vllm_ascend::npu_kv_quant_sparse_flash_attention_vllm);
+
+    ops.def("npu_fused_sparse_attention_overlap.c8(Tensor query, Tensor(a!) key, Tensor sparse_indices, "
+            "Tensor hisparse_host_cache, Tensor hisparse_plan, Tensor actual_seq_lengths_query, "
+            "Tensor actual_seq_lengths_kv, float scale_value) -> (Tensor, Tensor, Tensor)");
+    ops.impl("npu_fused_sparse_attention_overlap.c8", torch::kPrivateUse1,
+             &vllm_ascend::npu_fused_sparse_attention_overlap_c8);
 
     ops.def(
         "dispatch_ffn_combine(Tensor x, Tensor[] weight1, Tensor[] weight2, Tensor expert_idx,"

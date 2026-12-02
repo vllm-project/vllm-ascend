@@ -221,6 +221,103 @@ def test_resolver_matches_torch_reference_mixed():
     assert_matches_reference(actual, expected)
 
 
+@pytest.mark.parametrize("topk", [8, 2048, 2176])
+def test_overlap_plan_keeps_duplicates_and_compacts_with_attention(topk):
+    device = torch.device("npu:0")
+    device_kwargs = {"device": device, "dtype": torch.int32}
+    bitmap = topk >= 2048
+    hot_slots = max(16, topk)
+    resident_page = 700 if bitmap else 5
+    if bitmap:
+        first = [0] * topk
+        first[0] = first[13] = -1
+        first[5] = 4
+        # With two earlier holes, the Host groups straddle positions 31/32
+        # and 1023/1024. The last duplicate sets bit 63 or bit 67.
+        first[33] = first[34] = first[-1] = 5
+        first[1025] = first[1026] = 8
+    else:
+        first = [0, -1, 4, 5, 5, 8, -1, -1]
+    second = [5, 8, -1, 0] + [-1] * (topk - 4)
+    logical = torch.tensor([first, second, [5] * topk], **device_kwargs)
+    hot_table = torch.arange(1, hot_slots // 4 + 1, dtype=torch.int32).unsqueeze(0).to(device)
+    requests = torch.zeros(3, **device_kwargs)
+    states = torch.zeros(1, **device_kwargs)
+    source = torch.tensor([[1, 2, 3, 4]], **device_kwargs)
+    resident = torch.tensor([[resident_page, 0, 0, 0]], **device_kwargs)
+    valid_rows = torch.tensor([2], **device_kwargs)
+    tags = torch.tensor([[8] + [-1] * (hot_slots - 1)], **device_kwargs)
+    lru = torch.arange(hot_slots, dtype=torch.int16).unsqueeze(0).to(device)
+    output = torch.empty_like(logical)
+    plan = torch.full((3, topk + 8 * bitmap), 17, **device_kwargs)
+    errors = torch.zeros((3, 8), **device_kwargs)
+    attention = torch.empty_like(logical)
+
+    def resolve_plan():
+        resolve(
+            logical,
+            hot_table,
+            requests,
+            states,
+            source,
+            resident,
+            valid_rows,
+            tags,
+            lru,
+            output,
+            plan,
+            errors,
+            attention,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            64,
+            4,
+            4,
+            4,
+            0,
+            8,
+            hot_slots,
+            (resident_page + 1) * 8,
+            emit_overlap_plan=True,
+        )
+
+    resolve_plan()
+    expected_attention = torch.full((3, topk), -1, dtype=torch.int32)
+    expected_plan = torch.full_like(expected_attention, -1)
+    expected_attention[1, :3] = torch.tensor([9, 10, resident_page * 8], dtype=torch.int32)
+    expected_plan[1, :2] = torch.tensor([-11, -14], dtype=torch.int32)
+    if bitmap:
+        expected_attention[0, :-2] = resident_page * 8
+        positions = [31, 32, 1023, 1024, topk - 3]
+        expected_attention[0, 4] = 8
+        expected_attention[0, positions] = torch.tensor([9, 9, 10, 10, 9], dtype=torch.int32)
+        expected_plan[0, positions] = torch.tensor([9, -11, 12, -14, -11], dtype=torch.int32)
+        expected_bitmap = torch.zeros((3, 8), dtype=torch.int32)
+        expected_bitmap[0, 0] = -2147483645
+        if topk == 2176:
+            expected_bitmap[0, 1:3] = torch.tensor([1, 8], dtype=torch.int32)
+        else:
+            expected_bitmap[0, 1] = -2147483647
+        expected_bitmap[1, 0] = 1
+        torch.testing.assert_close(plan[:, topk:].cpu(), expected_bitmap)
+    else:
+        expected_attention[0, :5] = torch.tensor([40, 8, 9, 9, 10], dtype=torch.int32)
+        expected_plan[0, :5] = torch.tensor([-1, -1, 9, -11, 12], dtype=torch.int32)
+    torch.testing.assert_close(attention.cpu(), expected_attention)
+    torch.testing.assert_close(plan[:, :topk].cpu(), expected_plan)
+    torch.testing.assert_close(errors.cpu(), torch.zeros_like(errors, device="cpu"))
+
+    resolve_plan()
+    torch.testing.assert_close(attention.cpu(), expected_attention)
+    torch.testing.assert_close(plan[:, :topk].cpu(), torch.full_like(expected_plan, -1))
+    if bitmap:
+        torch.testing.assert_close(plan[:, topk:].cpu(), torch.zeros_like(expected_bitmap))
+
+
 @pytest.mark.parametrize("attention_capacity", [0, 32])
 def test_resolver_matches_torch_reference_all_resident(attention_capacity):
     """Every token is resident, so no union forms and no slot moves."""

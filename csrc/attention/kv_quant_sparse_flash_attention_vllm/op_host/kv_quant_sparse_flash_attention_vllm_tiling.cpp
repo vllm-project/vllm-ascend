@@ -487,6 +487,9 @@ void QSFAMlaTiling::FillTilingBaseParamsMla()
     tilingData_.baseParams.set_isActualLenDimsNull(qsfaInfo_->actualQSeqLenFlag ? 0U : 1U);
     tilingData_.baseParams.set_isActualLenDimsKVNull(qsfaInfo_->actualSeqLenFlag ? 0U : 1U);
     tilingData_.baseParams.set_returnSoftmaxLse(qsfaInfo_->returnSoftmaxLse);
+    tilingData_.baseParams.set_hisparseHostRows(hisparseHostRows_);
+    tilingData_.baseParams.set_hisparseDeviceRows(hisparseDeviceRows_);
+    tilingData_.baseParams.set_hisparsePlanStride(hisparsePlanStride_);
 }
 
 // for flash decode
@@ -628,6 +631,49 @@ ge::graphStatus QSFAMlaTiling::DoOpTiling(QSFATilingInfo *qsfaInfo)
     qsfaInfo_ = qsfaInfo;
     if (GetPlatformInfo() != ge::GRAPH_SUCCESS) {
         return ge::GRAPH_FAILED;
+    }
+    const auto *hostCache = context_->GetOptionalInputShape(HISPARSE_HOST_CACHE_INPUT_INDEX);
+    const auto *plan = context_->GetOptionalInputShape(HISPARSE_PLAN_INPUT_INDEX);
+    constexpr int64_t bitmapSuffixWidth = 8;
+    if (hostCache != nullptr || plan != nullptr) {
+        const int64_t packedWidth = qsfaInfo_->dSizeVInput;
+        const bool noRope = packedWidth == qsfa_a5::kNoRopePackedBytes;
+        const int64_t maxTopK = noRope ? 2176 : 2048;
+        const auto cacheType = context_->GetInputDesc(KEY_INPUT_INDEX)->GetDataType();
+        const auto *hostDesc = context_->GetOptionalInputDesc(HISPARSE_HOST_CACHE_INPUT_INDEX);
+        if (hostCache == nullptr || plan == nullptr ||
+            hostDesc == nullptr || cacheType != hostDesc->GetDataType() ||
+            (cacheType != ge::DT_FLOAT8_E4M3FN && cacheType != ge::DT_INT8) ||
+            qsfaInfo_->npuArch != NpuArch::DAV_3510 ||
+            qsfaInfo_->qLayout != QSFALayout::TND || qsfaInfo_->kvLayout != QSFALayout::TND ||
+            qsfaInfo_->sparseBlockSize != 1 || qsfaInfo_->sparseMode != 0 ||
+            (!noRope && packedWidth != 656) || qsfaInfo_->bSize != 1 || qsfaInfo_->n2Size != 1 ||
+            qsfaInfo_->gSize > 64 || qsfaInfo_->sparseBlockCount > maxTopK) {
+            OP_LOGE(qsfaInfo_->opName,
+                    "Unsupported HiSparse C8 inputs: arch=%d qLayout=%d kvLayout=%d sparseBlock=%d mode=%d "
+                    "packedWidth=%d batch=%d kvHeads=%d groups=%d topk=%d host=%d plan=%d.",
+                    int(qsfaInfo_->npuArch), int(qsfaInfo_->qLayout), int(qsfaInfo_->kvLayout),
+                    int(qsfaInfo_->sparseBlockSize), int(qsfaInfo_->sparseMode), int(qsfaInfo_->dSizeVInput),
+                    int(qsfaInfo_->bSize), int(qsfaInfo_->n2Size), int(qsfaInfo_->gSize),
+                    int(qsfaInfo_->sparseBlockCount), int(hostCache != nullptr), int(plan != nullptr));
+            return ge::GRAPH_FAILED;
+        }
+        const auto &hostShape = hostCache->GetOriginShape();
+        const auto &keyShape = context_->GetInputShape(KEY_INPUT_INDEX)->GetOriginShape();
+        const auto &planShape = plan->GetOriginShape();
+        if (hostShape.GetDimNum() != 3 || hostShape.GetDim(0) <= 0 || hostShape.GetDim(0) > INT32_MAX ||
+            keyShape.GetDimNum() != 3 || keyShape.GetDim(0) <= 0 || keyShape.GetDim(0) > INT32_MAX ||
+            hostShape.GetDim(1) != 1 || hostShape.GetDim(2) != packedWidth || planShape.GetDimNum() != 3 ||
+            planShape.GetDim(0) != qsfaInfo_->qTSize || planShape.GetDim(1) != 1 ||
+            (planShape.GetDim(2) != qsfaInfo_->sparseBlockCount &&
+             (qsfaInfo_->sparseBlockCount % bitmapSuffixWidth != 0 ||
+              planShape.GetDim(2) != qsfaInfo_->sparseBlockCount + bitmapSuffixWidth))) {
+            OP_LOGE(qsfaInfo_->opName, "Invalid HiSparse fused C8 Host cache or plan shape.");
+            return ge::GRAPH_FAILED;
+        }
+        hisparseHostRows_ = static_cast<uint32_t>(hostShape.GetDim(0));
+        hisparseDeviceRows_ = static_cast<uint32_t>(keyShape.GetDim(0));
+        hisparsePlanStride_ = static_cast<uint32_t>(planShape.GetDim(2));
     }
     InitParams();
     Split();
