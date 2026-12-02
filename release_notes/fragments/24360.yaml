@@ -1,0 +1,8 @@
+pr: 24360
+entries:
+  - category: feature
+    text: Enable `enable_hisparse_c8_overlap` in additional configuration to fuse
+      Host KV refill with GLM-5.3-Flash sparse decode attention on Ascend A5.
+      The option defaults to off.
+    model: GLM-5.3-Flash
+    hardware: [A5]
