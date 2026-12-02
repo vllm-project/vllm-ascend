@@ -207,6 +207,90 @@ def test_source_mask_preserves_ubatch_padding_and_tp_slice(monkeypatch, padding_
     assert prepare.all_gather_eplb_mask.call_count == 2
 
 
+def test_allgather_source_gate_excludes_a_source_outside_the_phase(monkeypatch):
+    # Operator-counted layers record from ``should_record_tensor`` whatever the
+    # batch phase is; AllGather layers keep their own per-source phase gate.
+    state = _mask_layer_state()
+    state.allgather_source_record_tensor = torch.tensor(False)
+    prepare = MagicMock(spec=PrepareAndFinalizeWithAllGather)
+    prepare.all_gather_eplb_mask.side_effect = lambda mask: mask
+    monkeypatch.setattr(state_module, "get_forward_context", _forward_context)
+    monkeypatch.setattr(state_module, "dbo_current_ubatch_id", lambda: 0)
+    monkeypatch.setattr(torch.ops.vllm, "ascend_eplb_record_expert_tokens", record_expert_tokens)
+
+    _record(state, prepare.all_gather_eplb_mask)
+
+    assert prepare.all_gather_eplb_mask.call_args.args[0].tolist() == [False, False]
+    assert state.expert_load_view.item() == 0
+    assert state.allgather_record_tensor.item() == 0
+
+
+def test_mixed_allgather_and_mc2_step_poisons_the_gathered_decision(monkeypatch):
+    # A step that also runs MC2 layers, such as a MoE drafter, mixes operator
+    # counts that bypass the per-source phase filter into the pass. Its slot
+    # decision must come from the host flags, so the gathered value drops to
+    # -2 and the AllGather layers of the same step cannot raise it again.
+    state = _mask_layer_state()
+    prepare = MagicMock(spec=PrepareAndFinalizeWithAllGather)
+    prepare.all_gather_eplb_mask.side_effect = lambda mask: mask
+    monkeypatch.setattr(state_module, "get_forward_context", _forward_context)
+    monkeypatch.setattr(state_module, "dbo_current_ubatch_id", lambda: 0)
+    monkeypatch.setattr(torch.ops.vllm, "ascend_eplb_record_expert_tokens", record_expert_tokens)
+
+    _record(state, prepare.all_gather_eplb_mask)
+    assert state.allgather_record_tensor.item() == 1
+    assert state.expert_load_view.item() == 2
+
+    # The MC2 layer of the same step poisons the gathered decision.
+    state.record_load(
+        torch.tensor([2]),
+        1,
+        topk_ids=torch.zeros(2, 1, dtype=torch.int32),
+        num_source_tokens=2,
+    )
+    assert state.allgather_record_tensor.item() == -2
+    assert state.expert_load_view.item() == 4
+
+    # A later AllGather layer of the same step cannot raise it back, but its
+    # own source-filtered counts are still recorded: the poisoned decision
+    # only defers the slot verdict to the host flags at rearrangement time.
+    _record(state, prepare.all_gather_eplb_mask)
+    assert state.allgather_record_tensor.item() == -2
+    assert state.expert_load_view.item() == 6
+
+    # A bypass forward with the recording gate off must not poison the
+    # decision of the real step that shares this slot.
+    state.should_record_tensor.fill_(False)
+    state.record_load(
+        torch.tensor([2]),
+        1,
+        topk_ids=torch.zeros(2, 1, dtype=torch.int32),
+        num_source_tokens=2,
+    )
+    assert state.allgather_record_tensor.item() == -2
+    assert state.expert_load_view.item() == 6
+
+
+def test_suppressed_allgather_forward_does_not_move_the_gathered_decision(monkeypatch):
+    # A suppressed AllGather forward (warmup, graph capture) must leave the
+    # slot decision at its -1 unset value: an update to 0 would drop the valid
+    # slot of the real step that shares it, and an update to 1 would admit it
+    # behind a source mask a suppressed forward gathered. In production the
+    # suppressed forward has a zeroed source gate, so its mask is all False
+    # and the update is a no-op only because of the recording-flag gate.
+    state = _mask_layer_state()
+    prepare = MagicMock(spec=PrepareAndFinalizeWithAllGather)
+    prepare.all_gather_eplb_mask.side_effect = lambda mask: mask
+    monkeypatch.setattr(state_module, "get_forward_context", _forward_context)
+    monkeypatch.setattr(state_module, "dbo_current_ubatch_id", lambda: 0)
+    monkeypatch.setattr(torch.ops.vllm, "ascend_eplb_record_expert_tokens", record_expert_tokens)
+
+    state.should_record_tensor.fill_(False)
+    _record(state, prepare.all_gather_eplb_mask)
+    assert state.allgather_record_tensor.item() == -1
+    assert state.expert_load_view.item() == 0
+
+
 def _mask_layer_state():
     state = AscendEplbLayerState()
     state.num_unpadded_tokens_tensors = [torch.tensor(2), torch.tensor(2)]
@@ -314,9 +398,12 @@ def test_source_mask_is_not_shared_across_forwards_or_ubatches(monkeypatch, sepa
         (AscendDeviceType.A5, afc.MoECommType.ALLGATHER, 2, [False, False, False, True], 3, 1),
         (AscendDeviceType.A5, afc.MoECommType.ALLGATHER, 1, [True] * 4, 0, 0),
         (AscendDeviceType.A5, afc.MoECommType.ALLGATHER, 2, [True] * 4, 0, 0),
-        (AscendDeviceType.A5, afc.MoECommType.MC2, 1, [False, False, False, True], 4, -1),
-        (AscendDeviceType.A5, afc.MoECommType.ALLTOALL, 1, [False, False, False, True], 4, -1),
-        (AscendDeviceType.A3, afc.MoECommType.ALLGATHER, 1, [False, False, False, True], 4, -1),
+        # An operator-count layer poisons the gathered decision: its counts
+        # bypass the per-source phase filter, so the slot decision must come
+        # from the host flags and the gathered value can never override them.
+        (AscendDeviceType.A5, afc.MoECommType.MC2, 1, [False, False, False, True], 4, -2),
+        (AscendDeviceType.A5, afc.MoECommType.ALLTOALL, 1, [False, False, False, True], 4, -2),
+        (AscendDeviceType.A3, afc.MoECommType.ALLGATHER, 1, [False, False, False, True], 4, -2),
     ],
 )
 def test_eplb_recording_preserves_order_and_source_eligibility(
@@ -403,7 +490,7 @@ def test_eplb_recording_preserves_order_and_source_eligibility(
     monkeypatch.setattr(torch.ops.vllm, "ascend_eplb_record_expert_tokens", record_load)
     AscendRoutedExperts.forward_impl(layer, hidden_states=torch.ones(4, 2), router_logits=torch.ones(4, 1))
     expected_events = ["prepare", "route", "ffn"]
-    if expected_record_flag != -1:
+    if expected_record_flag > -1:
         expected_events += ["source_mask", "gather_mask"]
     assert events == expected_events + ["record_load", "finalize"]
     assert state.expert_load_view.item() == expected_load

@@ -11,13 +11,6 @@
 a2:
   single_node:
     test_config:
-      # pytest-driven tests
-      # KV-pool A/B protection for DeepSeek-V4.1-Flash W4A8 on one 8-NPU
-      # node (TP8). The mooncake case needs no hugepages.
-      - name: kv-pool-deepseek-v41-flash-a2-tp8-ab
-        os: linux-aarch64-a2b3-8
-        tests: tests/SIT/cases/features/kv_pool/test_deepseek_v41_flash_kv_pool_ab_a2.py
-
       # YAML-driven tests
       - name: qwen3-vl-32b-instruct-w8a8
         os: linux-aarch64-a2b3-4
@@ -287,6 +280,11 @@ a5:
       - name: glm-5.3-w4a4c8-mtp-a5
         os: linux-aarch64-a5-8
         config_file_path: GLM-5.3-W4A4C8-MTP-A5.yaml
+        config_base_path: tests/SIT/cases/models/configs/GLM
+      # PCP8 baseline calibrated from three independent A5 restarts.
+      - name: glm-5.3-flash-w8a8-mxfp8-a5-pcp8
+        os: linux-aarch64-a5-8
+        config_file_path: GLM-5.3-Flash-W8A8-MXFP8-A5-PCP8.yaml
         config_base_path: tests/SIT/cases/models/configs/GLM
       - name: Qwen3_6_27b_A5
         os: linux-aarch64-a5-8

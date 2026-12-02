@@ -14,6 +14,10 @@ hardware_notes:
       `MOONCAKE_CONFIG_PATH`, and start `mooncake_master` before the engines.
       When using the rendered Docker command, add
       `-v /etc/hccn.conf:/etc/hccn.conf:ro`; the default mount set omits it.
+
+      Simple KV Offload and the Baseline preset are not supported on this
+      hardware: keep KV Offload at Off and the Ascend A2 W4A8 PD preset
+      selected.
     link:
       label: vLLM Ascend PD disaggregation guide
       href: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/features/pd_disaggregation_mooncake_multi_node.html
@@ -65,6 +69,16 @@ variants:
     precision: int4
     label: W4A8 (Ascend A2)
     vram_minimum_gb: 529
+    # text_only and encoder_parallel are not listed: the validated lane loads
+    # the vision encoder unconditionally and never passes
+    # --mm-encoder-tp-mode, so neither flag has a qualified setting here.
+    # Omitting them makes isFeatureAllowedForVariant return false, which
+    # removes both pills instead of leaving an unvalidated control on screen;
+    # the base recipe's opt_in_features only defaults text_only off.
+    supported_features:
+      - tool_calling
+      - reasoning
+      - spec_decoding
     description: >-
       ModelSlim INT4 W4A8 checkpoint for Atlas 800I A2 (910B4), served as a
       two-node prefill pool (DP2 x TP8) and a two-node decode pool
@@ -128,8 +142,6 @@ presets:
       kv_offload: false
       features:
         spec_decoding: true
-        # The validated command does not pass --mm-encoder-tp-mode data.
-        encoder_parallel: false
     source:
       label: vLLM Ascend Mooncake multi-node PD guide
       href: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/features/pd_disaggregation_mooncake_multi_node.html

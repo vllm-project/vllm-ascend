@@ -1,0 +1,118 @@
+# Three independent A5 restarts validated warmup, GPQA and performance.
+# A5 / 950DT: one host, eight 96-GiB devices; full model, original MXFP8 weights.
+# Based on docs/source/tutorials/models/GLM5.3-Flash.md, single-node 950DT.
+# Requested topology: TP1/PCP8/DP1/EP8, MTP5; ReplaySSM and fused MC2 disabled.
+# This colocated case does not cover Mooncake or remote D-rank state transfer.
+# Keep only eager, as used by the PCP8 prefill role in the PD recipe.
+# Prefix caching is enabled for compatibility, not cache-hit-benefit coverage.
+# No MTP acceptance-rate, full-vocabulary logits or explicit worker probes.
+# The shared public corpus is nominally 16K; Flash token counts can differ.
+# Use the provisioned A5 dataset directory, like the other A5 model cases.
+# The offline runner may have dataset files without ModelScope snapshot metadata.
+# Output throughput baseline is the minimum of three runs; allow 5% regression.
+# GPQA floor 86.2 = tutorial reference 91.2 minus 5 percentage points.
+test_cases:
+  - name: GLM-5.3-Flash-A5-PCP8-Eager
+    model: Eco-Tech/GLM-5.3-Flash-w8a8-mxfp8
+    test_content:
+      - completion
+    envs:
+      ASCEND_RT_VISIBLE_DEVICES: 0,1,2,3,4,5,6,7
+      VLLM_USE_MODELSCOPE: 'true'
+      VLLM_USE_V2_MODEL_RUNNER: '1'
+      PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
+      HCCL_BUFFSIZE: '1024'
+      SERVER_PORT: DEFAULT_PORT
+      VLLM_SERVER_DEV_MODE: '1'
+    server_cmd:
+      - --host
+      - 0.0.0.0
+      - --port
+      - $SERVER_PORT
+      - --distributed-executor-backend
+      - mp
+      - --tensor-parallel-size
+      - '1'
+      - --prefill-context-parallel-size
+      - '8'
+      - --data-parallel-size
+      - '1'
+      - --enable-expert-parallel
+      - --seed
+      - '1024'
+      - --dtype
+      - bfloat16
+      - --quantization
+      - ascend
+      - --kv-cache-dtype
+      - fp8
+      - --attention-config.indexer_kv_dtype
+      - fp8
+      - --max-num-seqs
+      - '32'
+      - --max-model-len
+      - '133120'
+      - --max-num-batched-tokens
+      - '8192'
+      - --trust-remote-code
+      - --gpu-memory-utilization
+      - '0.9'
+      - --enable-chunked-prefill
+      - --no-use-replayssm
+      - --tool-call-parser
+      - glm47
+      - --reasoning-parser
+      - glm47
+      - --enable-auto-tool-choice
+      - --limit-mm-per-prompt
+      - '{"image":1,"video":0}'
+      - --additional-config
+      - '{"enable_fused_mc2":0}'
+      - --enforce-eager
+      - --enable-prefix-caching
+      - --mamba-cache-mode
+      - align
+      - --speculative-config
+      - '{"num_speculative_tokens":5,"method":"deepseek_mtp","enforce_eager":true}'
+    benchmarks:
+      warmup_16k_1k:
+        case_type: performance
+        dataset_path: /root/.cache/modelscope/hub/datasets/vllm-ascend/GSM8K_prefix0_in16384_bs500_GLM5_3_w8a8c8
+        request_conf: vllm_api_stream_chat
+        dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
+        num_prompts: 32
+        max_out_len: 1024
+        batch_size: 32
+        request_rate: 0
+      reset_before_gpqa: &reset_cache
+        case_type: curl_cmd
+        cmds:
+          - curl --fail --silent --show-error -X POST http://127.0.0.1:$SERVER_PORT/reset_prefix_cache
+      acc_gpqa:
+        case_type: accuracy
+        dataset_path: vllm-ascend/gpqa
+        request_conf: vllm_api_general_chat
+        dataset_conf: gpqa/gpqa_gen_0_shot_cot_chat_prompt
+        max_out_len: 131072
+        temperature: 1.0
+        top_p: 0.95
+        batch_size: 32
+        baseline: 86.2
+        verify_mode: ge
+      reset_before_performance: *reset_cache
+      perf_16k_1k:
+        case_type: performance
+        dataset_path: /root/.cache/modelscope/hub/datasets/vllm-ascend/GSM8K_prefix0_in16384_bs500_GLM5_3_w8a8c8
+        request_conf: vllm_api_stream_chat
+        dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
+        num_prompts: 64
+        max_out_len: 1024
+        batch_size: 32
+        request_rate: 0
+        baseline: 428.1469
+        threshold: 0.95
+    api_keyword_args:
+      max_tokens: 32
+      temperature: 0
+      extra_body:
+        ignore_eos: true

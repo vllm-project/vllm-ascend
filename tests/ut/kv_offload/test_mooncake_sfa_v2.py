@@ -235,7 +235,7 @@ def test_main_blocks_are_partitioned_once_while_indexer_stays_replicated(tp_size
                 src: list[int] = []
                 dst: list[int] = []
                 lengths: list[int] = []
-                thread._append_spec_transfer_addresses(
+                thread._append_sfa_spec_transfer_addresses(
                     layer,
                     0,
                     0,
