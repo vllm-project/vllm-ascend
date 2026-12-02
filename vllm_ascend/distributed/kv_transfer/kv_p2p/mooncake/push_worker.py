@@ -699,11 +699,11 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         local_blocks = meta.local_block_ids[local_group]
         remote_blocks = params["block_ids"][remote_group]
         cache_key = None
-        local_ids: list[int] | np.ndarray
-        remote_ids: list[int] | np.ndarray
+        local_ids: npt.NDArray[np.uint64]
+        remote_ids: npt.NDArray[np.uint64]
         if isinstance(spec, MambaSpec):
-            local_ids = [local_blocks[-1]]
-            remote_ids = [remote_blocks[-1]]
+            local_ids = np.asarray([local_blocks[-1]], dtype=np.uint64)
+            remote_ids = np.asarray([remote_blocks[-1]], dtype=np.uint64)
             if not local_ids[0] or not remote_ids[0]:
                 raise ValueError("Required Mamba state block is not resident")
         elif is_circular_kv_cache_spec(spec):
@@ -788,8 +788,6 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             )
         # An empty DCP stripe still advances this destination's processed range.
         # Keep its event/future so completion follows the same WRITE ordering.
-        local_ids = np.asarray(local_ids, dtype=np.uint64)
-        remote_ids = np.asarray(remote_ids, dtype=np.uint64)
         local_ids.flags.writeable = remote_ids.flags.writeable = False
         request = LayerTransferRequest(request_id, local_ids, remote_ids, start, end)
         if cache_key is not None:
