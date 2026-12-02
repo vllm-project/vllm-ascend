@@ -14,6 +14,7 @@ from vllm.distributed import get_ep_group, get_tensor_model_parallel_world_size
 from vllm.logger import logger
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ops.fused_moe.force_eplb import get_force_eplb_topk
 from vllm_ascend.utils import is_deepseek_v41
 
 # The pinned kernel launches this many Cube blocks and waits for all of them.
@@ -337,6 +338,13 @@ class DeepGemmExperts:
                 bias=gate.e_score_correction_bias,
                 out=(routed_ids, routed_weights),
             )
+            if get_ascend_config().enable_force_eplb:
+                # Profiling only. Keep the real gate weights and replace expert IDs
+                # in the symmetric input used by the immediately following dispatch.
+                balanced_ids = get_force_eplb_topk(routed_ids, self.num_experts)
+                if balanced_ids is None:
+                    raise RuntimeError("Force EPLB requires the active MoE communication context")
+                routed_ids.copy_(balanced_ids)
         else:
             routed_ids.copy_(topk_ids)
             if routed_scale == 1.0:
