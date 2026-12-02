@@ -1537,7 +1537,7 @@ def test_push_block_mapping_matches_scalar(worker, p_scale, d_scale, p_dcp, d_dc
     for p_rank in range(p_dcp):
         for d_rank in range(d_dcp):
             for first, last in ((0, 1), (3, 19), (17, 63)):
-                expected = [[], []]
+                expected: list[list[int]] = [[], []]
                 for index in range(first, last):
                     pair = []
                     for size, rank, interleave, scale, blocks in (
@@ -1604,7 +1604,7 @@ def test_push_byte_ranges_preserve_padding(
     )
     event = Event()
     event.record()
-    requests = (request,)
+    requests: tuple[push_worker.LayerTransferRequest, ...] = (request,)
     if num_requests == 2:
         requests += (
             replace(
@@ -1781,7 +1781,7 @@ def test_swa_suffix_alignment_matches_full_tables(
         for field_name in ("group_indices", "layer_block_sizes", "block_size_scales", "dcp_sharded"):
             values = getattr(descriptor, field_name)
             values.append(values[0])
-    future = Future()
+    future: Future[MooncakeTransferMetadataGroups] = Future()
     future.set_result(remote)
     p_full = tuple(101 + i * 7 for i in range((prompt + page_size - 1) // page_size))
     d_full = tuple(501 + i * 11 for i in range((remote_end + page_size - 1) // page_size))
@@ -1865,7 +1865,7 @@ def test_swa_rejects_incompatible_layout(worker, p_page, d_page, p_scale, d_scal
     remote = remote_metadata()
     remote.metadata_by_pp_rank[0].layer_block_sizes[:] = [d_page]
     remote.metadata_by_pp_rank[0].block_size_scales[:] = [[d_scale]]
-    future = Future()
+    future: Future[MooncakeTransferMetadataGroups] = Future()
     future.set_result(remote)
     state = push_worker.SendReqInfo(
         "p-request",
