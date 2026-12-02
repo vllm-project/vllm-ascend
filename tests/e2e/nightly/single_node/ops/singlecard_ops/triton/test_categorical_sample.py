@@ -1032,7 +1032,7 @@ def test_categorical_sample_padded_block_bound_dispatch(vocab_size, expect_fused
     two-kernel path. Both paths must agree with the exact argmax.
     """
     num_blocks = (vocab_size + 8191) // 8192
-    assert expect_fused == (1 << (num_blocks - 1).bit_length()) <= 64
+    assert expect_fused == ((1 << (num_blocks - 1).bit_length()) <= 64)
 
     logits = torch.zeros(
         1,
