@@ -105,7 +105,11 @@ QLI_METADATA_BUFFER_SIZE = 1024
 
 def _validate_sas_metadata_size(sas_metadata: torch.Tensor, max_buffer_size: int) -> int:
     plan_size = sas_metadata.numel()
-    if sas_metadata.ndim != 1 or plan_size not in (SAS_METADATA_BUFFER_SIZE, max_buffer_size):
+    if (
+        sas_metadata.ndim != 1
+        or sas_metadata.dtype != torch.int32
+        or plan_size not in (SAS_METADATA_BUFFER_SIZE, max_buffer_size)
+    ):
         expected = (
             str(SAS_METADATA_BUFFER_SIZE)
             if max_buffer_size == SAS_METADATA_BUFFER_SIZE
@@ -113,7 +117,7 @@ def _validate_sas_metadata_size(sas_metadata: torch.Tensor, max_buffer_size: int
         )
         raise ValueError(
             f"DSA SAS metadata plan must be a 1D tensor of {expected} int32 values, "
-            f"got shape {tuple(sas_metadata.shape)}."
+            f"got shape {tuple(sas_metadata.shape)} and dtype {sas_metadata.dtype}."
         )
     return plan_size
 
