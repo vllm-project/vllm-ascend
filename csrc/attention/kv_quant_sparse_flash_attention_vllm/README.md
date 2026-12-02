@@ -1,8 +1,37 @@
 # KvQuantSparseFlashAttentionVllm
 
+## Kimi K3.1 在 Ascend 950 上使用 recipes QSFA
+
+在运行 vLLM worker 的 Linux aarch64、Python 3.12 环境中，安装 recipes 146 批次的配套 wheel。
+下载 [CANNBot DSL](http://60.204.199.242/kimici8/download/146/framework/cannbot_dsl-0.8.0-cp312-cp312-manylinux_2_28_aarch64.whl)
+和 [Native 算子包](http://60.204.199.242/kimici8/download/146/wheel/cannbot_arena_net-0.3.0.post5-cp312-cp312-linux_aarch64.whl) 到 `/data/pkgs`，执行
+
+```bash
+source /usr/local/Ascend/cann/set_env.sh
+python -m pip install /data/pkgs/cannbot_dsl-0.8.0-cp312-cp312-manylinux_2_28_aarch64.whl
+python -m pip install /data/pkgs/cannbot_arena_net-0.3.0.post5-cp312-cp312-linux_aarch64.whl
+python -c 'from ops.kv_quant_sparse_flash_attention import kv_quant_sparse_flash_attention'
+```
+
+部署本版 vLLM-Ascend 并重启 worker 后，K3.1 的 FP8 E4M3 分页 QSFA 会自动选择 DSL。
+首次调用的日志包含 `dispatching CANNBot DSL QSFA`。DCP 使用本 rank 的 block table 和 KV 长度，
+以 `sparse_mode=0` 获取跨卡合并所需的 FP32 max/sum。普通 decode 使用 `sparse_mode=3`。
+普通多卡 TP 的 causal prefill 和包含 prefill 的混合 batch 沿用原生算子。按 token 切分的 CP prefill 使用 DSL。
+
+DSL 直接读取 vLLM 管理的 656 字节 KV 行，支持页间 stride。K/V 共享同一缓存。
+例如，使用 MRV2 和 `--block-size 1664` 时，vLLM 已将每个管理块拆为 13 个 128-token 算子页，DSL 直接使用对应的页表。
+该批次发布的 Q 头数为 8、64、96、128，其他 1–128 范围内的头数向上补齐，输出和 DCP 统计按原头数裁剪。
+未安装 Native 包或缓存布局与该 DSL 不匹配时走原有路径。
+
+安装后可在本仓库验证分页数值和图重放：
+
+```bash
+python -m pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/test_qsfa_native_heads.py -k kimi_dsl
+```
+
 ## A3/A5 原生 headnum 接入
 
-A3/A5 量化 SFA 复用现有 `_C_ascend.npu_kv_quant_sparse_flash_attention_vllm`，
+A3/A5 的原生量化 SFA 路径使用 `_C_ascend.npu_kv_quant_sparse_flash_attention_vllm`，
 依赖 [PR #54](https://github.com/hust17yixuan/vllm-ascend-kimi/pull/54) 的
 query group 1..128 支持。12/24/96 heads 直接传入，不再补齐或裁剪输出及 max/sum。
 A3/A5 的量化 DCP 统一保留完整 packed query，由 adaptor 处理连续化，均不做 head padding。

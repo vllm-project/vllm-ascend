@@ -81,12 +81,12 @@ def _check_reference(result, query, key, value, scale, return_lse):
         torch.testing.assert_close(maximum + total.log(), scores.logsumexp(-1).unsqueeze(0), atol=1e-5, rtol=1e-5)
 
 
-def _run_adaptor(inputs, return_lse, *, packed=False):
+def _run_adaptor(inputs, return_lse, *, packed=False, impl=None):
     rope_dim = inputs["rope_head_dim"]
     query = inputs["query"]
     nope, rope = query.split((512, rope_dim), dim=-1)
     return get_device_adaptor()._execute_kv_quant_sparse_flash_attention_vllm(
-        SimpleNamespace(scale=inputs["scale_value"], qk_rope_head_dim=rope_dim),
+        impl if impl is not None else SimpleNamespace(scale=inputs["scale_value"], qk_rope_head_dim=rope_dim),
         nope,
         rope,
         inputs["key"],
@@ -155,3 +155,59 @@ def test_packed_query_changed_input_graph_replay(heads, rope_dim):
     graph.replay()
     torch.npu.synchronize()
     _check_reference(result, changed_query, key, value, inputs["scale_value"], True)
+
+
+@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires the A5 CANNBot QSFA kernel.")
+@pytest.mark.parametrize("sparse_mode,return_lse", [(3, False), (0, True)])
+def test_kimi_dsl_paged_cache_graph_replay(sparse_mode, return_lse):
+    pytest.importorskip("ops.kv_quant_sparse_flash_attention", reason="Requires the optional CANNBot QSFA wheels.")
+    # Wheel 146 pads 24 heads to its 64-head kernel for both activations and DCP statistics.
+    inputs, key, value = _make_case(heads=24, rope_dim=64, query_tokens=4, count=32)
+    selected = inputs["sparse_indices"][0, 0, :32].cpu().long()
+    packed = inputs["key"].view(torch.uint8).cpu().flatten(0, 1)[selected]
+    # Keys 0..15 live on page 0 and keys 16..31 on page 4. Leave space between pages.
+    page_size, row_bytes = 64, packed.shape[-1]
+    pool = torch.zeros((5, page_size + 2, 1, row_bytes), dtype=torch.uint8)
+    pool[0, 2:18] = packed[:16]
+    pool[4, 2:18] = packed[16:]
+    inputs["key"] = pool.npu()[:, 2:].view(torch.float8_e4m3fn)
+    inputs["block_table"] = torch.tensor([[4, 0], [0, 4], [0, 0]], dtype=torch.int32).npu()
+    inputs["actual_seq_lengths_query"] = torch.tensor([2, 3, 4], dtype=torch.int32).npu()
+    inputs["actual_seq_lengths_kv"] = torch.tensor([2, page_size + 2, 0], dtype=torch.int32).npu()
+    inputs["sparse_mode"] = sparse_mode
+    indices = torch.full(inputs["sparse_indices"].shape, -1, dtype=torch.int32)
+    indices[0, 0, :2] = torch.tensor([0, 1])
+    indices[1, 0, 0] = 1
+    indices[2, 0, :3] = torch.tensor([page_size + 1, 0, 1])
+    inputs["sparse_indices"].copy_(indices)
+    impl = SimpleNamespace(
+        is_kimi_k31=True,
+        qk_rope_head_dim=64,
+        scale=inputs["scale_value"],
+        kimi_dsl_qsfa_sinks=torch.full((128,), -torch.inf, dtype=torch.float32, device=inputs["query"].device),
+    )
+    _run_adaptor(inputs, return_lse, packed=return_lse, impl=impl)
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        output, maximum, total = _run_adaptor(inputs, return_lse, packed=return_lse, impl=impl)
+    query = inputs["query"].cpu().neg()
+    inputs["query"].copy_(query)
+    # The same captured table now maps the two requests to different pages.
+    inputs["block_table"].copy_(torch.tensor([[0, 4], [4, 0], [0, 0]], dtype=torch.int32))
+    graph.replay()
+    torch.npu.synchronize()
+    assert output.shape == (*query.shape[:-1], 512)
+    if return_lse:
+        assert maximum.shape == total.shape == (1, *query.shape[:2])
+        assert maximum.dtype == total.dtype == torch.float32
+    else:
+        assert maximum.numel() == total.numel() == 0
+    # For the first token of the two-token request, causal mode hides token 1.
+    reference_ids = ([0] if sparse_mode == 3 else [0, 1], [1], [1, 16, 17], [])
+    for row, ids in enumerate(reference_ids):
+        result = (
+            output[row : row + 1],
+            maximum[:, row : row + 1] if return_lse else maximum,
+            total[:, row : row + 1] if return_lse else total,
+        )
+        _check_reference(result, query[row : row + 1], key[ids], value[ids], inputs["scale_value"], return_lse)

@@ -29,6 +29,7 @@ from vllm_ascend.attention.context_parallel.common_cp import (
     get_pcp_num_replicated_tokens,
     is_pcp_decode_sharding_enabled,
 )
+from vllm_ascend.attention.kimi_dsl_qsfa import DSL_QUERY_HEADS, load_kimi_dsl_qsfa
 from vllm_ascend.attention.sparse_flash_mla import sparse_flash_mla, sparse_flash_mla_metadata
 from vllm_ascend.attention.utils import (
     MLAPO_MAX_SUPPORTED_TOKENS,
@@ -857,6 +858,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         self.sfa_qsfa_packed_kv_head_dim = 0
         self.sfa_qsfa_k_nope_clip_alpha: torch.Tensor | None = None
         self.sfa_qsfa_kr_cache_dummy: torch.Tensor | None = None
+        self.kimi_dsl_qsfa_sinks: torch.Tensor | None = None
 
         self.local_num_heads = self.num_heads
         if self.g_proj is not None:
@@ -1008,10 +1010,26 @@ class AscendSFAImpl(MLAAttentionImpl):
             dispose_layer(self.kv_b_proj)
         self.preprocess_type = self._resolve_preprocess_type(act_dtype)
         if self.is_kimi_k31:
+            if (
+                self.enable_sparse_sfa_c8
+                and self.c8_cache_dtype == torch.float8_e4m3fn
+                and self.kv_lora_rank == 512
+                and self.qk_rope_head_dim == 64
+                and get_current_hardware_profile().device_adaptor_family == DeviceAdaptorFamily.FP8_OPTIMIZED
+                and self.kimi_dsl_qsfa_sinks is None
+                and load_kimi_dsl_qsfa() is not None
+            ):
+                # The wheel defaults to a zero-logit sink. Kimi has no sink.
+                # Keep its -inf logits at a stable device address for graph replay.
+                self.kimi_dsl_qsfa_sinks = torch.full(
+                    (DSL_QUERY_HEADS[-1],), -torch.inf, dtype=torch.float32, device=self.W_UV.device
+                )
             if getattr(self, "use_fused_copy_sfa", False):
                 attention_op = "sparse KV offload (batch dependent)"
             elif self.enable_sparse_sfa_turboquant:
                 attention_op = "torch_npu.npu_kv_quant_sparse_flash_attention"
+            elif self.kimi_dsl_qsfa_sinks is not None:
+                attention_op = "CANNBot DSL QSFA (native fallback for TP prefill and unsupported inputs)"
             elif self.enable_sparse_sfa_c8:
                 attention_op = "_C_ascend.npu_kv_quant_sparse_flash_attention_vllm"
             elif self.qk_rope_head_dim:

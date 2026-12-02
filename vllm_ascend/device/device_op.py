@@ -27,6 +27,7 @@ import torch_npu
 from vllm.logger import logger
 from vllm.triton_utils import HAS_TRITON
 
+from vllm_ascend.attention.kimi_dsl_qsfa import kimi_dsl_qsfa, supports_kimi_dsl_qsfa
 from vllm_ascend.device import utils as device_utils
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.triton.fla.chunk_scaled_dot_kkt import chunk_scaled_dot_kkt_fwd_kernel
@@ -714,6 +715,16 @@ class BaseDeviceAdaptor:
         if packed_query is not None and not use_kv_quant_sparse_attention:
             raise ValueError("Packed DCP queries require the quantized SFA path.")
         if use_kv_quant_sparse_attention:
+            # Recipes uses AscendC for ordinary TP prefill. CP prefill has
+            # token-local queries and its own lengths, and also uses the DSL.
+            tp_prefill = (
+                isinstance(getattr(sfa_impl, "kimi_dsl_qsfa_sinks", None), torch.Tensor)
+                and sparse_mode == 3
+                and getattr(sfa_impl, "tp_size", 1) > 1
+                and attn_metadata.num_prefills > 0
+                and not attn_metadata.pcp_has_global_prefill
+                and getattr(attn_metadata, "dsa_cp_context", None) is None
+            )
             result = cls._execute_kv_quant_sparse_flash_attention_vllm(
                 sfa_impl,
                 ql_nope,
@@ -726,6 +737,7 @@ class BaseDeviceAdaptor:
                 sparse_mode=sparse_mode,
                 return_lse=return_lse,
                 packed_query=packed_query,
+                allow_kimi_dsl=not tp_prefill,
             )
         else:
             # NoPE sparse MLA has one latent KV cache and no RoPE inputs.
@@ -888,6 +900,7 @@ class BaseDeviceAdaptor:
         sparse_mode: int = 3,
         return_lse: bool = False,
         packed_query: torch.Tensor | None = None,
+        allow_kimi_dsl: bool = True,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         # The custom QSFA kernel supports native query groups 1..128 on A3/A5.
         # Reuse the packed gather without splitting and concatenating it again.
@@ -902,7 +915,6 @@ class BaseDeviceAdaptor:
             else getattr(sfa_impl, "qk_rope_head_dim", 0 if q_pe is None else q_pe.shape[-1])
         )
         kwargs = dict(
-            query=query.contiguous(),
             key=kv,
             value=kv,
             sparse_indices=topk_indices,
@@ -922,6 +934,24 @@ class BaseDeviceAdaptor:
             rope_head_dim=rope_head_dim,
         )
         is_kimi_k31 = getattr(sfa_impl, "is_kimi_k31", False)
+        sinks = getattr(sfa_impl, "kimi_dsl_qsfa_sinks", None)
+        if (
+            is_kimi_k31 is True
+            and allow_kimi_dsl
+            and isinstance(sinks, torch.Tensor)
+            and sparse_mode in (0, 3)
+            and supports_kimi_dsl_qsfa(query, kv, rope_head_dim, kwargs["tile_size"])
+        ):
+            if not getattr(sfa_impl, "_logged_kimi_dsl_qsfa", False):
+                logger.info_once(
+                    "Kimi K3.1 DSA dispatching CANNBot DSL QSFA (sparse_mode=%d, return_lse=%s)",
+                    sparse_mode,
+                    return_lse,
+                    scope="process",
+                )
+                sfa_impl._logged_kimi_dsl_qsfa = True
+            return kimi_dsl_qsfa(query=query, sinks=sinks, return_softmax_lse=return_lse, **kwargs)
+        kwargs["query"] = query.contiguous()
         use_kimi_path = is_kimi_k31 or packed_query is not None
         if use_kimi_path or return_lse or rope_head_dim == 0:
             # Kimi requires the LSE path to trim trailing invalid candidates.
