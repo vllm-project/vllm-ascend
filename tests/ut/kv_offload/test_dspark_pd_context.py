@@ -97,6 +97,7 @@ def test_scheduler_conversion_retains_resident_draft_in_shared_block_group():
     )
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="kimi_k3")),
+        attention_config=SimpleNamespace(hisparse_config=None),
         speculative_config=SimpleNamespace(method="dspark"),
         kv_transfer_config=None,
     )

@@ -341,6 +341,7 @@ def test_kv_cache_config_builder_mounts_kv_transfer_config(monkeypatch, kv_trans
             DefaultKVCacheConfigBuilder, "get_kv_cache_config_from_groups", lambda *args: sentinel_config
         )
         vllm_config = SimpleNamespace(
+            attention_config=SimpleNamespace(hisparse_config=None),
             model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="kimi_k3")),
             kv_transfer_config=kv_transfer_config,
         )

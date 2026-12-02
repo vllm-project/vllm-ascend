@@ -256,6 +256,7 @@ def test_joint_prefix_group_ownership_survives_scheduler_conversion_and_empty_pp
     mixed = UniformTypeKVCacheSpecs(block_size=16, kv_cache_specs=layer_specs)
     config = SimpleNamespace(
         model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="kimi_k3")),
+        attention_config=SimpleNamespace(hisparse_config=None),
         speculative_config=SimpleNamespace(method="dspark"),
         kv_transfer_config=None,
     )

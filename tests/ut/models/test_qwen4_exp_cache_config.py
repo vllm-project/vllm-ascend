@@ -825,9 +825,12 @@ def test_platform_builder_uses_qwen_pool_accounting(override) -> None:
     pool_bytes = get_qwen4_exp_pool_bytes_per_block(groups)
     assert pool_bytes is not None
     assert builder._get_pool_bytes_per_block(config, groups) == pool_bytes
-    result = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=3)
+    # On main, Core passes the settled block count to the materializer.
+    expected_blocks = override if override is not None else 3
+    num_blocks = 3 if vllm_version_is("0.34.0") else expected_blocks
+    result = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=num_blocks)
     expected = get_qwen4_exp_kv_cache_config(config, groups, 3 * pool_bytes)
-    assert result.num_blocks == (override if override is not None else 3)
+    assert result.num_blocks == expected_blocks
     assert result.kv_cache_tensors == expected.kv_cache_tensors
 
 

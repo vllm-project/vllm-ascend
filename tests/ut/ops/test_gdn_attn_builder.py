@@ -298,7 +298,7 @@ def test_empty_align_batch_skips_gather_on_build_and_update(builder_cls, num_spe
     )
     # The upstream helper accepts empty tensors; V2 should avoid launching its
     # arithmetic/gather operations when the output is already known to be empty.
-    expected_table = ascend_gdn_attn_builder.mamba_get_block_table_tensor(table, empty, owner.kv_cache_spec, "align")
+    expected_table = owner._get_mamba_block_table(table, empty, "align")
     assert expected_table.shape == (0, num_spec + 1)
     with patch.object(
         ascend_gdn_attn_builder, "mamba_get_block_table_tensor", side_effect=AssertionError("Skip empty gather")
@@ -343,8 +343,8 @@ def test_batched_spec_group_reuses_view_with_current_table(mamba_cache_mode):
         if mamba_cache_mode == "align":
             # vLLM #58737 asserts block_table rows match seq_lens rows; the
             # unpadded batch keeps padded rows, so pass only real request rows.
-            other.mamba_aligned_state_indices = ascend_gdn_attn_builder.mamba_get_block_table_tensor(
-                table[: source.gdn_seq_lens.shape[0]], source.gdn_seq_lens, other.kv_cache_spec, "align"
+            other.mamba_aligned_state_indices = other._get_mamba_block_table(
+                table[: source.gdn_seq_lens.shape[0]], source.gdn_seq_lens, "align"
             )
         expected = reference.update_block_table(source, table)
         other.spec_state_indices_tensor.fill_(-99)
@@ -538,7 +538,7 @@ def test_rebound_gdn_graph_keeps_addresses_and_clears_inactive_state():
 def test_gdn_block_table_reuse_requires_non_pcp_builder(builder_cls, pcp_size):
     config = _make_vllm_config(num_speculative_tokens=3)
     config.parallel_config.prefill_context_parallel_size = pcp_size
-    spec = MambaSpec(block_size=16, shapes=((1,), (1,)), dtypes=(torch.float32,), num_speculative_blocks=3)
+    spec = LegacyMambaSpec(block_size=16, shapes=((1,), (1,)), dtypes=(torch.float32,), num_speculative_blocks=3)
     builder = builder_cls(spec, ["layer0"], config, torch.device("cpu"))
     assert builder.supports_update_block_table is (pcp_size == 1)
 
@@ -550,7 +550,7 @@ def test_zero_draft_static_decode_uses_non_spec_route(builder_cls, full_graph):
         num_speculative_tokens=3,
         cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY if full_graph else CUDAGraphMode.NONE,
     )
-    spec = MambaSpec(block_size=16, shapes=((1,), (1,)), dtypes=(torch.float32,), num_speculative_blocks=3)
+    spec = LegacyMambaSpec(block_size=16, shapes=((1,), (1,)), dtypes=(torch.float32,), num_speculative_blocks=3)
     builder = builder_cls(spec, ["layer0"], config, torch.device("cpu"))
     common = create_common_attn_metadata(BatchSpec([24, 48], [1, 1]), 16, torch.device("cpu"))
     common.block_table_tensor = torch.arange(8, dtype=torch.int32).view(2, 4) + 100
@@ -562,7 +562,7 @@ def test_zero_draft_static_decode_uses_non_spec_route(builder_cls, full_graph):
 
 def test_mixed_prefill_sentinels_do_not_cancel_live_drafts():
     config = _make_vllm_config(num_speculative_tokens=3)
-    spec = MambaSpec(block_size=16, shapes=((1,), (1,)), dtypes=(torch.float32,), num_speculative_blocks=3)
+    spec = LegacyMambaSpec(block_size=16, shapes=((1,), (1,)), dtypes=(torch.float32,), num_speculative_blocks=3)
     builder = AscendGDNAttentionMetadataBuilder(spec, ["layer0"], config, torch.device("cpu"))
     common = create_common_attn_metadata(BatchSpec([24, 8], [2, 8]), 16, torch.device("cpu"))
     common.block_table_tensor = torch.arange(8, dtype=torch.int32).view(2, 4)
@@ -1344,9 +1344,14 @@ def test_checkpoint_offsets_follow_each_groups_reserved_page(monkeypatch):
     config.cache_config.hash_block_size = 16
     config.cache_config.cache_hit_alignment_tokens = 128
     config.compilation_config.static_forward_context = {
-        name: SimpleNamespace(_ascend_internal_checkpoint_enabled=True) for name in ("g0", "g1")
+        name: Mock(
+            spec=AscendGatedDeltaNetAttention,
+            _ascend_internal_checkpoint_enabled=True,
+            get_kv_cache_checkpoint_alignment=lambda _: 16,
+        )
+        for name in ("g0", "g1")
     }
-    spec = MambaSpec(
+    spec = LegacyMambaSpec(
         block_size=128,
         shapes=((1,), (1,)),
         dtypes=(torch.float32,),
