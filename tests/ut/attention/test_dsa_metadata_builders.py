@@ -7,10 +7,14 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 import torch
+from torch.fx.experimental.proxy_tensor import make_fx
+from vllm.config.compilation import CUDAGraphMode
 
 from vllm_ascend.attention import dsa_v1
 from vllm_ascend.attention.context_parallel import dsa_cp
-from vllm_ascend.worker.device_metadata import DeviceMetadataStage
+from vllm_ascend.attention.dsa_attn_kv_plan import mtp_owns_dsa_c0_metadata
+from vllm_ascend.worker import device_metadata
+from vllm_ascend.worker.device_metadata import DeviceMetadataStage, TargetDSAMetadata, prepare_dsa_metadata
 
 
 class CommonMetadata(SimpleNamespace):
@@ -211,6 +215,84 @@ class TestDSAMetadataBuilders(TestCase):
             self.assertTrue(torch.all(first.sas_metadata == length))
         self.assertEqual(self.sas_op.call_args.kwargs["max_seqlen_q"], 0)
         self.assertEqual(self.sas_op.call_args.kwargs["max_seqlen_kv"], 0)
+
+    def test_one_step_mtp_replays_c0_with_current_kv_length(self):
+        for target_ratios in ((4, 128), (0, 4, 128)):
+            with self.subTest(target_ratios=target_ratios):
+                self.check_mtp_c0_replay(target_ratios)
+
+    def check_mtp_c0_replay(self, target_ratios):
+        hf = SimpleNamespace(compress_ratios=target_ratios, num_hidden_layers=len(target_ratios))
+        config = SimpleNamespace(
+            model_config=SimpleNamespace(hf_config=hf, get_layers_start_end_indices=lambda _: (0, len(target_ratios))),
+            compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY),
+            parallel_config=SimpleNamespace(),
+            speculative_config=SimpleNamespace(
+                method="mtp", num_speculative_tokens=1, draft_model_config=SimpleNamespace(hf_config=hf)
+            ),
+        )
+        state = TargetDSAMetadata(draft_c0_layers=("c0",) if mtp_owns_dsa_c0_metadata(config) else ())
+        builders = {r: make_builder(dsa_v1.AscendDSAAttentionMetadataBuilder, r) for r in (0, 4, 128)}
+        groups = [[SimpleNamespace(get_metadata_builder=lambda _, b=b: b) for b in builders.values()]]
+        kv_length = torch.tensor([7], dtype=torch.int32)
+        self.sas_op.side_effect = lambda **kw: kw["seqused_kv"].expand(dsa_v1.SAS_METADATA_BUFFER_SIZE)
+
+        def build(**kwargs):
+            cache = {}
+            metadata = {}
+            for ratio, builder in builders.items():
+                sas = builder._build_sas_metadata(
+                    cache, f"c{ratio}", self.common.query_start_loc, kv_length, 0, 0, None, None, 3, 0, False
+                )
+                metadata[f"c{ratio}"] = SimpleNamespace(req_metadata=SimpleNamespace(sas_metadata=sas))
+            return metadata
+
+        def prepare(*, capture):
+            return state.run_build(
+                build,
+                attn_groups=groups,
+                num_reqs=1,
+                num_tokens=config.speculative_config.num_speculative_tokens + 1,
+                for_cudagraph_capture=capture,
+                full_graph_mode=not capture
+                and config.compilation_config.cudagraph_mode.decode_mode() == CUDAGraphMode.FULL,
+            )
+
+        context = SimpleNamespace(additional_kwargs={})
+
+        def forward(metadata, ratios):
+            context.additional_kwargs.clear()
+            for ratio in ratios:
+                req = metadata[f"c{ratio}"].req_metadata
+                prepare_dsa_metadata(req, DeviceMetadataStage.ATTENTION, req.sas_metadata)
+            return req.sas_metadata[0].clone()
+
+        # FULL_DECODE_ONLY captures a two-token verification row for one-step MTP.
+        with (
+            patch.object(device_metadata, "get_forward_context", return_value=context),
+            patch.object(device_metadata, "is_forward_context_available", return_value=False),
+        ):
+            with state.target_scope(replay=False):
+                target = prepare(capture=True)
+            target_graph = make_fx(lambda: forward(target, target_ratios))()
+            with state.draft_prefill_capture():
+                draft = prepare(capture=True)
+            sas_calls = self.sas_op.call_count
+            draft_graph = make_fx(lambda: forward(draft, (0,)))()
+            captured_draft_producers = self.sas_op.call_count - sas_calls
+            for length in (131073, 8):
+                kv_length.fill_(length)
+                with state.target_scope(replay=True):
+                    replay = prepare(capture=False)
+                replay["c0"].req_metadata.sas_metadata.fill_(-1)
+                self.assertEqual(target_graph().item(), length)
+                # Flash's target owns C0. Pro's C0 must still be poisoned here.
+                self.assertEqual(replay["c0"].req_metadata.sas_metadata[0].item(), length if 0 in target_ratios else -1)
+                self.assertEqual(draft_graph().item(), length)
+                if 0 not in target_ratios:
+                    replay["c0"].req_metadata.sas_metadata.fill_(-1)
+                    self.assertEqual(forward(replay, (0,)).item(), length)
+            self.assertEqual(captured_draft_producers, int(0 not in target_ratios))
 
     def test_graph_qli_captures_length_preparation_and_shares_all_outputs(self):
         builders = [make_builder(dsa_v1.AscendDSAIndexerMetadataBuilder, ratio=4) for _ in range(2)]

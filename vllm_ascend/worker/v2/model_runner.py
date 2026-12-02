@@ -75,7 +75,7 @@ from vllm_ascend.attention.attention_c8_mxfp import (
     fill_mxfp_v_scale_cache,
 )
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
-from vllm_ascend.attention.dsa_attn_kv_plan import supports_dsa_target_metadata_graph
+from vllm_ascend.attention.dsa_attn_kv_plan import mtp_owns_dsa_c0_metadata, supports_dsa_target_metadata_graph
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, target_attn_groups_without_draft_flashmla
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
@@ -647,7 +647,13 @@ class NPUModelRunner(GPUModelRunner):
             else None
         )
         self.model_state.target_dsa_metadata = (
-            TargetDSAMetadata() if supports_dsa_target_metadata_graph(self.vllm_config) else None
+            TargetDSAMetadata(
+                draft_c0_layers=self.speculator.draft_attn_layer_names
+                if self.speculator is not None and mtp_owns_dsa_c0_metadata(self.vllm_config)
+                else ()
+            )
+            if supports_dsa_target_metadata_graph(self.vllm_config)
+            else None
         )
 
         # Register the exact bound state-copy layouts; kernel_warmup owns

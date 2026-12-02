@@ -1,5 +1,5 @@
 pr: 21259
 entries:
   - category: performance
-    text: DeepSeek V4 target FULL decode graphs now generate SAS and QLI metadata at first use and share the results across layers in each forward.
+    text: DeepSeek V4 target FULL decode graphs now generate SAS and QLI metadata at first use and share the results across layers in each forward. DeepSeek V4 Pro MTP draft prefill refreshes its draft-only C0 SAS metadata when KV lengths change.
     model: deepseek-v4

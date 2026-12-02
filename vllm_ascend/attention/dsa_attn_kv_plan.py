@@ -22,6 +22,7 @@ from vllm_ascend.attention.sparse_flash_mla import sparse_flash_mla, sparse_flas
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
 from vllm_ascend.quantization.methods.kv_cache.turboquant import is_turboquant
+from vllm_ascend.utils import get_dsv4_compress_ratio
 
 # "auto" means the model dtype, bfloat16, so it selects the bfloat16 layout on A5 and
 # belongs with the requests that name it.
@@ -42,7 +43,7 @@ def supports_dsa_target_metadata_graph(vllm_config) -> bool:
     """The custom SAS/QLI kernels read changing lengths from device tensors.
 
     Other metadata implementations, context parallelism and vision need their
-    own capture contract. Draft builders are deliberately outside this scope.
+    own capture contract.
     """
     model = vllm_config.model_config
     parallel = vllm_config.parallel_config
@@ -54,6 +55,19 @@ def supports_dsa_target_metadata_graph(vllm_config) -> bool:
         and vllm_config.compilation_config.cudagraph_mode.has_full_cudagraphs()
         and not is_turboquant(vllm_config)
         and not _supports_dsv4_compressed_cache()
+    )
+
+
+def mtp_owns_dsa_c0_metadata(vllm_config) -> bool:
+    """Does only the MTP prefill consume uncompressed SAS on this PP rank?"""
+    spec = vllm_config.speculative_config
+    if spec is None or spec.method != "mtp":
+        return False
+    model = vllm_config.model_config
+    draft = spec.draft_model_config.hf_config
+    start, end = model.get_layers_start_end_indices(vllm_config.parallel_config)
+    return get_dsv4_compress_ratio(draft, draft.num_hidden_layers) <= 1 and all(
+        get_dsv4_compress_ratio(model.hf_config, layer) > 1 for layer in range(start, end)
     )
 
 

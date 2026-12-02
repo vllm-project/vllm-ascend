@@ -14,11 +14,11 @@
 # limitations under the License.
 
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import Protocol, runtime_checkable
+from typing import Literal, Protocol, runtime_checkable
 
 import torch
 from vllm.forward_context import BatchDescriptor, get_forward_context, is_forward_context_available
@@ -213,23 +213,30 @@ def prepare_dsa_metadata(request, stage: DeviceMetadataStage, output: torch.Tens
 
 
 class TargetDSAMetadata:
-    """Only the V4 target FULL graph owns first-use SAS and QLI generation."""
+    """Manage first-use producers for V4 target graphs and MTP draft prefill."""
 
-    def __init__(self):
-        self._replay: bool | None = None
+    def __init__(self, *, draft_c0_layers: Iterable[str] = ()):
+        self._draft_c0_layers = tuple(draft_c0_layers)
+        self._draft_c0_plans: dict[tuple[int, int], tuple[FirstUseMetadata, list[str]]] = {}
+        self._phase: Literal["target_capture", "target_replay", "draft_capture"] | None = None
 
     @contextmanager
-    def target_scope(self, *, replay: bool):
-        previous, self._replay = self._replay, replay
+    def _graph_scope(self, phase: Literal["target_capture", "target_replay", "draft_capture"]):
+        previous, self._phase = self._phase, phase
         try:
             yield
         finally:
-            self._replay = previous
+            self._phase = previous
+
+    def target_scope(self, *, replay: bool):
+        return self._graph_scope("target_replay" if replay else "target_capture")
+
+    def draft_prefill_capture(self):
+        return self._graph_scope("draft_capture") if self._draft_c0_layers else nullcontext()
 
     def run_build(self, build_fn, **kwargs):
         full_graph = kwargs.get("full_graph_mode", False) or kwargs.get("for_cudagraph_capture", False)
-        if self._replay is None or not full_graph:
-            # MTP draft prefill shares the target state and groups.
+        if self._phase is None or not full_graph:
             return build_fn(**kwargs)
 
         providers = {
@@ -241,12 +248,19 @@ class TargetDSAMetadata:
         }
         with ExitStack() as stack:
             for provider in providers.values():
-                if self._replay:
+                if self._phase == "target_replay":
                     stack.enter_context(provider.prepare_device_metadata_replay())
                 else:
                     stack.enter_context(provider.defer_device_metadata(in_graph=True))
-            if self._replay:
-                return build_fn(**kwargs)
+            if self._phase == "target_replay":
+                metadata = build_fn(**kwargs)
+                # A FULL target can feed an eager draft. Give its layers the
+                # C0 producer bound to this padded shape's persistent inputs.
+                if self._draft_c0_layers:
+                    first_use, layers = self._draft_c0_plans.get((kwargs["num_reqs"], kwargs["num_tokens"]), (None, ()))
+                    for layer in layers:
+                        metadata[layer].req_metadata.first_use_metadata = first_use
+                return metadata
             try:
                 metadata = build_fn(**kwargs)
             finally:
@@ -256,6 +270,15 @@ class TargetDSAMetadata:
             request = getattr(resource, "req_metadata", None)
             if request is not None:
                 request.first_use_metadata = first_use
+        if self._phase == "target_capture" and self._draft_c0_layers:
+            layers = [
+                layer
+                for layer in self._draft_c0_layers
+                if getattr(getattr(metadata.get(layer), "req_metadata", None), "sas_metadata", None) is not None
+            ]
+            outputs = {id(metadata[layer].req_metadata.sas_metadata) for layer in layers}
+            shape = (kwargs["num_reqs"], kwargs["num_tokens"])
+            self._draft_c0_plans[shape] = FirstUseMetadata(task for task in tasks if task.group_id in outputs), layers
         return metadata
 
 
