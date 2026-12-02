@@ -2483,8 +2483,7 @@ Check `GET /health` on every backend API endpoint (`7100-7107` on each
 
     This recipe uses Prefill DP2/PCP4/TP1 with MegaMoE, Decode DP8/TP1, and
     the same W4A8 checkpoint and scheduling parameters as the A2 1P1D
-    deployment. The pool is sized for the A3 capacities: 200 GB of DRAM per
-    node (25 GB per worker), with an optional 200 GB SSD tier.
+    deployment.
 
     ##### 5.3.3.1 Prepare Memcache
 
@@ -2504,12 +2503,9 @@ Check `GET /health` on every backend API endpoint (`7100-7107` on each
 
     Install `memfabric-hybrid` and `memcache-hybrid` on both nodes using the
     [Memcache backend guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend).
-    A2 uses `device_rdma`. On the A2 validation image, `libbio_sdk.so` loads
-    `libboundscheck.so` from the `memfabric_hybrid/lib` directory; add that
-    directory from `pip show memfabric_hybrid` to `LD_LIBRARY_PATH` for both
-    roles. If it is missing, initialization fails with
-    `Failed to open library [libbio_sdk.so], error: libboundscheck.so: cannot
-    open shared object file`.
+    A2 uses `device_rdma`. If `libbio_sdk.so` cannot load
+    `libboundscheck.so`, add the `memfabric_hybrid/lib` directory from
+    `pip show memfabric_hybrid` to `LD_LIBRARY_PATH` for both roles.
 
     Create `meta.conf` on the MetaService node:
 
@@ -2523,12 +2519,8 @@ Check `GET /health` on every backend API endpoint (`7100-7107` on each
     ```
 
     Create `mmc-local.conf` on both Prefill and Decode nodes, using the same
-    MetaService IP. This configuration uses the A3 pool capacities: 200 GB
-    of L2 DRAM per node and a 200 GB dedicated SSD device for the L3 tier.
-    A2 validation at these capacities completed on two 8×910B3 nodes: the
-    16 embedded LocalServices registered 25 GB each (400 GiB of DRAM and
-    about 400 GiB of SSD pool capacity across the two nodes), and the
-    pooled row 11/12 workloads passed.
+    MetaService IP. This configuration uses 200 GB of L2 DRAM per node and a
+    200 GB dedicated SSD device for the L3 tier.
 
     ```ini
     ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:5000
@@ -2546,9 +2538,8 @@ Check `GET /health` on every backend API endpoint (`7100-7107` on each
     ```
 
     Each vLLM worker starts an embedded LocalService. `dram.size` is the
-    DRAM contributed by each LocalService. A3 uses one 200 GB standalone
-    provider per node; A2 uses eight embedded LocalServices, so `25GB` per
-    worker contributes the same 200 GB per node. `10` GiB of UBS IO per
+    DRAM contributed by each LocalService. With eight workers per node,
+    `25GB` per worker contributes 200 GB per node. `10` GiB of UBS IO per
     worker reserves another 80 GiB per node; reserve host memory for Engram,
     model loading, and the operating system on top of that. `max.dram.size`
     must be at least the largest `dram.size` contributed by any LocalService;
@@ -2559,9 +2550,7 @@ Check `GET /health` on every backend API endpoint (`7100-7107` on each
 
     For a DRAM-only pool, set `storage.enabled = false` and remove the
     `ubsio.*` entries. For the three-tier configuration, use a 200 GB
-    dedicated device per node to match the A3 L3 capacity; the A2 validation
-    used a 200 GiB loop-backed device per node (a sparse file on the node
-    with limited free space).
+    dedicated device per node.
 
     On each host, run `lsblk -o NAME,PATH,TYPE,SIZE,FSTYPE,MOUNTPOINTS` to
     find an unassigned SSD device with no partitions or mount points. Run
@@ -2790,13 +2779,11 @@ Check `GET /health` on every backend API endpoint (`7100-7107` on each
     Start the eight DP8/TP1 Decode engines with the launcher command from
     [Section 5.2.2.3](#5223-start-the-decode-node).
 
-    > On the A2 validation, Decode ran without `--async-scheduling`: with the
-    > Memcache `MultiConnector`, the r207 build with the full 200 GB pool can
-    > finish the KV transfer but stall before decoding when async scheduling is
-    > enabled (the same build with 64 GiB pools, and r198 with 200 GB pools,
-    > both passed with async enabled). The Decode script below therefore omits
-    > `--async-scheduling`. The non-pooled A2 Decode recipe in
-    > [Section 5.2](#52-1p1d-pd-disaggregated-deployment) keeps its setting.
+    > The Decode script below omits `--async-scheduling`: with the Memcache
+    > `MultiConnector`, the A2 build can finish the KV transfer but stall
+    > before decoding when async scheduling is enabled. The non-pooled A2
+    > Decode recipe in [Section 5.2](#52-1p1d-pd-disaggregated-deployment)
+    > keeps its setting.
 
     ##### 5.3.3.4 Startup and Verification
 
@@ -2850,16 +2837,11 @@ Check `GET /health` on every backend API endpoint (`7100-7107` on each
       node. `world_size` is the maximum number of LocalServices, not the DP
       size.
 
-    The A2 validation used the A3 capacities: 200 GiB L2 and 200 GiB L3 per
-    node. The pooled deployment passed smoke requests and 128K/1K
-    multi-prefix requests at concurrency 30 (129/129 and 90/90; QPS 1.0345
-    and 1.0304). The pool reported 400 GiB of DRAM and about 400 GiB of SSD
-    capacity across the two nodes, with 456/456 batch-get hits and no
-    evictions. The same workloads also passed with a conservative 64 GiB L2
-    and 64 GiB L3 configuration; a separate reduced-L2 test on that
-    configuration exercised the L3 tier and reached 147,360 SSD hits with
-    `batch_get_not_found_total` at 0. Higher concurrency and other workloads
-    are not qualified.
+    The pooled deployment passed smoke requests and 128K/1K multi-prefix
+    requests at concurrency 30 (129/129 and 90/90; QPS 1.0345 and 1.0304).
+    The pool reported 400 GiB of DRAM and about 400 GiB of SSD capacity
+    across the two nodes, with 456/456 batch-get hits and no evictions.
+    Higher concurrency and other workloads are not qualified.
 
 ### 5.4 Multi-Node Colocated Deployment
 
@@ -3256,10 +3238,8 @@ For common environment, installation, and parameter issues, refer to the
   validated with W4A8 weights for startup, smoke requests, and 16k-input
   serving only; long-context and high-concurrency performance remain
   unqualified. The A2 Memcache KV Cache Pool variant has been validated with
-  W4A8 weights at 200 GiB L2 and 200 GiB L3 per node for startup, smoke
-  requests, and 128K multi-prefix serving at concurrency 30; a 64 GiB L2/L3
-  configuration also passed the same workloads. Higher concurrency and other
-  workloads are not qualified.
+  W4A8 weights for startup, smoke requests, and 128K multi-prefix serving at
+  concurrency 30; higher concurrency and other workloads are not qualified.
 - In the A2 PD example, both Prefill and Decode fix the KV cache with
   `--kv-cache-memory-bytes`, so `--gpu-memory-utilization` does not determine
   the KV cache size there.
