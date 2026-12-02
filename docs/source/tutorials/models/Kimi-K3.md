@@ -28,7 +28,7 @@ Refer to [feature guide](../../user_guide/feature_guide/index.md) to get the fea
 
 ## 3 Prerequisites
 
-### 3.1 Model Weight
+### 3.1 Model Weight {: #31-model-weight}
 
 | Weight Version | Hardware Requirements | Download Links | Notes |
 | --- | --- | --- | --- |
@@ -698,9 +698,11 @@ The A2 capabilities have not changed in this release and remain consistent with 
 
     Do not set `HCCL_OP_EXPANSION_MODE=AIV` for this baseline. Start Node 0 first, then start Nodes 1 through 7 as soon as possible. If a worker exits immediately, verify that Node 0 is running, all nodes use the same RPC port, `--data-parallel-address` resolves to Node 0, and every worker has a unique DP start rank.
 
-### 5.2 Basic Eight-Node PD Separation Deployment
+### 5.2 Basic Eight-Node PD Separation Deployment {: #52-basic-eight-node-pd-separation-deployment}
 
-The validated PD separation topology uses eight nodes: four Prefill nodes and four Decode nodes. 950DT products uses DP1/TP8/PP4 on Prefill with layer partition `24,24,24,21`, and DP4/TP8 on Decode. Atlas 800I A3 uses DP1/TP16/PP4 on Prefill with layer partition `25,25,24,19`, and DP4/TP16 on Decode.
+Each example uses one Prefill (P) instance on P0–P3 and one Decode (D) instance on D0–D3, a 1:1 ratio. Each instance spans four nodes, for a total of eight nodes. Choose the number of Prefill and Decode instances independently to match your workload.
+
+On 950DT products, Prefill uses DP1/TP8/PP4 with layer partition `24,24,24,21`, and Decode uses DP4/TP8. On Atlas 800I A3, Prefill uses DP1/TP16/PP4 with layer partition `25,25,24,19`, and Decode uses DP4/TP16.
 
 Refer to [PD Disaggregation with Mooncake](../features/pd_disaggregation_mooncake_multi_node.md) for the general service workflow.
 
@@ -1123,9 +1125,9 @@ Key PD settings:
 | Draft `enforce_eager` | `true` | `false` | `true` | `false` |
 | KV connector | `MooncakeConnectorV2` | `MooncakeConnectorV2` | `MooncakeConnectorV2` | `MooncakeConnectorV2` |
 
-### 5.3 Long-Context and 1M PD Separation Deployment
+### 5.3 Long-Context and 1M PD Separation Deployment {: #53-long-context-and-1m-pd-separation-deployment}
 
-This deployment uses the same eight-node topology as [Section 5.2](#52-basic-eight-node-pd-separation-deployment): four Prefill nodes and four Decode nodes. Compared with the basic 256k configuration, set `--max-model-len 1048576` on both roles and enable DCP on Decode (`8` on 950DT products or `16` on A3). All other service parameters remain the same.
+The 1M example uses the [Section 5.2](#52-basic-eight-node-pd-separation-deployment) layout with one four-node Prefill instance and one four-node Decode instance. Choose the instance counts independently for your workload. Starting from the basic 256k configuration, set `--max-model-len 1048576` on both roles and enable DCP on Decode (`8` on 950DT products or `16` on A3).
 
 When the total input and output length is greater than **65536 tokens**, we recommend enabling DCP on Decode. The 1M limit of `1048576` tokens includes both input and output; reserve space for the generated response.
 
@@ -1540,7 +1542,7 @@ Wait until the Prefill and Decode engines are ready, then start the proxy using 
 
 ### 5.4 Pooled PD Separation Deployment
 
-This deployment extends the A3 and 950DT products four-Prefill-node, four-Decode-node configurations in [Section 5.2](#52-basic-eight-node-pd-separation-deployment) with MemCache-backed KV Cache Pool. Prefill uses DP1/PP4 and Decode uses DP4; TP is `16` on A3 and `8` on 950DT products.
+The pooled example adds a MemCache-backed KV Cache Pool to the [Section 5.2](#52-basic-eight-node-pd-separation-deployment) layout of one four-node Prefill instance and one four-node Decode instance. Choose the instance counts independently for your workload. Prefill uses DP1/PP4 and Decode uses DP4. Both roles use TP16 on A3 and TP8 on 950DT products.
 
 #### 5.4.1 Install MF
 
