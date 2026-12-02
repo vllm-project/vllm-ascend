@@ -2491,7 +2491,7 @@ def _validate_engram_config(vllm_config: VllmConfig) -> None:
         engram_config.cpu_offload or parallel_config.tensor_parallel_size != 1
         or parallel_config.prefill_context_parallel_size != 1
     ):
-        raise ValueError("Cross-DP Engram HBM tables require TP=1, PCP=1 and cpu_offload=False")
+        raise ValueError("Engram embedding_across_dp requires TP=1, PCP=1 and cpu_offload=False")
     if (
         parallel_config.enable_elastic_ep
         or parallel_config.tensor_parallel_size not in (1, 2, 4, 8)
