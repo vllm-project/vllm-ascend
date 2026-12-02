@@ -297,6 +297,45 @@ class TestAscendW4A8DynamicFusedMoEMethod(TestBase):
         self.assertEqual(mock_comm.fused_experts.call_args.kwargs["fused_experts_input"], mock_fused_input)
         self.assertTrue(torch.equal(output, expected_output))
 
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8.get_current_vllm_config", new=lambda: None)
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8.use_cann_megamoe", new=lambda _: True)
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8.torch_npu.npu_format_cast")
+    @patch("torch.Tensor.npu", new=lambda self: self, create=True)
+    def test_megamoe_lists_are_cast_per_expert_not_cloned_after_cast(self, mock_format_cast):
+        # Regression guard for the ordering: the whole-tensor FRACTAL_NZ cast used to
+        # run before the per-expert lists were built, so every element came from
+        # clone()ing an internal-format tensor, which Ascend 950 rejects with
+        # "current operator ... ::clone do not support internal format".
+        mock_format_cast.side_effect = identity
+        self.quant_method.use_expert_weight_list = False
+        layer = self.build_layer()
+        self.quant_method.process_weights_after_loading(layer)
+
+        # One cast per expert per weight, never a single cast of the whole tensor.
+        self.assertEqual(mock_format_cast.call_count, 2 * self.experts)
+        shapes = [call.args[0].shape for call in mock_format_cast.call_args_list]
+        self.assertTrue(all(len(shape) == 2 for shape in shapes), shapes)
+        self.assertEqual(len(layer.cann_mega_moe_w13_weight_list), self.experts)
+        self.assertEqual(len(layer.cann_mega_moe_w2_weight_list), self.experts)
+        self.assertTrue(all(call.args[1] == 29 for call in mock_format_cast.call_args_list))
+
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8.get_current_vllm_config", new=lambda: None)
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8.use_cann_megamoe", new=lambda _: False)
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8.torch_npu.npu_format_cast")
+    @patch("torch.Tensor.npu", new=lambda self: self, create=True)
+    def test_expert_weight_lists_are_cast_per_expert(self, mock_format_cast):
+        # The EPLB path builds weight_list the same way; it must clone ND tensors too.
+        mock_format_cast.side_effect = identity
+        self.quant_method.use_expert_weight_list = True
+        layer = self.build_layer()
+        self.quant_method.process_weights_after_loading(layer)
+
+        self.assertEqual(mock_format_cast.call_count, 2 * self.experts)
+        shapes = [call.args[0].shape for call in mock_format_cast.call_args_list]
+        self.assertTrue(all(len(shape) == 2 for shape in shapes), shapes)
+        self.assertEqual(len(layer.w13_weight_list), self.experts)
+        self.assertEqual(len(layer.w2_weight_list), self.experts)
+
 
 class TestAscendW4A8DynamicLinearMethod(unittest.TestCase):
     def setUp(self):
