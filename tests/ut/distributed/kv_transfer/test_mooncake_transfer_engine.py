@@ -303,7 +303,7 @@ class TestGlobalTE(unittest.TestCase):
 
     def test_later_connector_views_preserve_the_first_registration_batch(self):
         global_te = self.global_te_cls()
-        regions = []
+        regions: list[tuple[int, int]] = []
 
         def reject_overlap(ptr, size):
             if any(ptr < start + length and start < ptr + size for start, length in regions):
