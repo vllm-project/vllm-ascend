@@ -144,12 +144,16 @@ class RejectionSampler310V2(RejectionSampler):
         logits_indices = getattr(input_batch, "logits_indices", None)
         if input_ids is not None and logits_indices is not None:
             input_ids = input_ids[logits_indices]
+        pos = None
+        if np.any(self.sampler._use_min_tokens[idx_mapping_np]):
+            pos = input_batch.positions[logits_indices]
         processed = self.sampler.apply_sampling_params(
             logits,
             expanded_idx_mapping,
             idx_mapping_np,
             input_ids=input_ids,
             expanded_local_pos=getattr(input_batch, "expanded_local_pos", None),
+            pos=pos,
         )
 
         temperature_np = getattr(self.sampler, "_temperature_np", None)
