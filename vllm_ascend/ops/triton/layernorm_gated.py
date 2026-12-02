@@ -77,22 +77,23 @@ def _layer_norm_fwd_1pass_kernel_npu(
     if HAS_BIAS:
         b = tl.load(B + cols, mask=col_mask).to(tl.float32)
 
+    x_row = rows * stride_x_row
+    if GDN_HEADS:
+        # X and packed QKVZ share the token and local head indices.
+        token_idx = rows // GDN_HEADS
+        head_idx = rows % GDN_HEADS
+        if X_STRIDED_TOKENS:
+            x_row = token_idx * x_token_stride + head_idx * stride_x_row
+
     # Load X: shape [BLOCK_M, BLOCK_N]
-    if GDN_HEADS and X_STRIDED_TOKENS:
-        x_row = (rows // GDN_HEADS) * x_token_stride + (rows % GDN_HEADS) * stride_x_row
-    else:
-        x_row = rows * stride_x_row
     x_ptrs = X + x_row[:, None] + cols[None, :] + group * N
     x = tl.load(x_ptrs, mask=row_mask[:, None] & col_mask[None, :]).to(tl.float32)
 
     # Load Z if needed
     if HAS_Z:
+        z_row = rows * stride_z_row
         if GDN_HEADS:
-            # One row per value head, while packed QKVZ advances by one
-            # token only after all local value heads have been read.
-            z_row = (rows // GDN_HEADS) * stride_z_row + ((rows % GDN_HEADS) + Z_HEAD_OFFSET) * N
-        else:
-            z_row = rows * stride_z_row
+            z_row = token_idx * stride_z_row + (head_idx + Z_HEAD_OFFSET) * N
         z_ptrs = Z + z_row[:, None] + cols[None, :] + group * N
         z = tl.load(z_ptrs, mask=row_mask[:, None] & col_mask[None, :]).to(tl.float32)
         if not NORM_BEFORE_GATE:
@@ -226,6 +227,7 @@ def _gdn_rms_norm_packed_z_impl(
     num_rows = num_tokens * num_heads
     rstd = torch.empty((num_rows,), dtype=torch.float32, device=x.device)
     block_m = 64
+    token_stride, head_stride, _ = x.stride()
     _layer_norm_fwd_1pass_kernel_npu[(triton.cdiv(num_rows, block_m), 1)](
         x,
         out,
@@ -234,7 +236,7 @@ def _gdn_rms_norm_packed_z_impl(
         qkvz,
         None,
         rstd,
-        x.stride(1),
+        head_stride,
         head_size,
         qkvz.stride(0),
         num_rows,
@@ -246,9 +248,9 @@ def _gdn_rms_norm_packed_z_impl(
         IS_RMS_NORM=True,
         ACTIVATION=_activation_id(activation),
         GDN_HEADS=num_heads,
-        X_STRIDED_TOKENS=x.stride(0) != num_heads * x.stride(1),
+        X_STRIDED_TOKENS=token_stride != num_heads * head_stride,
         Z_HEAD_OFFSET=z_head_offset,
-        x_token_stride=x.stride(0),
+        x_token_stride=token_stride,
     )
     return out
 
