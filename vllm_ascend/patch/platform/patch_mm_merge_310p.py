@@ -48,7 +48,7 @@ def _merge_multimodal_embeddings_310p(
             mm_idx,
             mm_embeds_flat.to(device=inputs_embeds.device, dtype=input_dtype),
         )
-    except RuntimeError as e:
+    except (RuntimeError, IndexError) as e:
         num_actual_tokens = len(mm_embeds_flat)
         num_expected_tokens = is_multimodal.sum().item()
 
