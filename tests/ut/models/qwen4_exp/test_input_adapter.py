@@ -814,3 +814,56 @@ def test_model_state_prepare_attn_uses_full_graph_buffers_during_capture(monkeyp
     state.prepare_attn("batch", CUDAGraphMode.NONE, (), None, [], None, for_capture=False)
 
     assert seen == [True, True, True, False]
+
+
+def test_full_graph_c8_gbsa_uses_persistent_request_cu_q_and_clamps_seqused_q(monkeypatch):
+    seen_meta: list[dict] = []
+
+    def capture_gbsa_metadata(sparse_idx, sparse_count, *args, **kwargs):
+        seen_meta.append(kwargs)
+        return torch.tensor([kwargs["max_seqlen_q"], int(kwargs["seqused_q"].sum())], dtype=torch.int32)
+
+    adapter_cls, _ = _load_adapter(monkeypatch)
+    layer = AscendQwen4ExpQSAAttention()
+    layer.c8_enabled = True
+    adapter = adapter_cls(_Model(layer))
+    adapter._prepare_gbsa.__globals__["generic_block_sparse_attention_metadata"] = capture_gbsa_metadata
+
+    # Capture: 4 dummy requests x 2 tokens = 8 tokens.
+    capture_raw = SimpleNamespace(
+        token_to_req=torch.tensor([0, 0, 1, 1, 2, 2, 3, 3], dtype=torch.int32),
+        logical_positions=torch.tensor([3, 4, 3, 4, 3, 4, 3, 4], dtype=torch.int32),
+        seq_lens=torch.tensor([5, 5, 5, 5], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 2, 4, 6, 8], dtype=torch.int32),
+        max_query_len=2,
+    )
+    capture_main = SimpleNamespace(
+        num_actual_tokens=8,
+        block_table=torch.zeros((4, 8), dtype=torch.int32),
+        max_query_len=2,
+    )
+    adapter._prepare_gbsa(layer, capture_main, capture_raw, full_graph=True, quant_mode=7, prepared_this_step={})
+    cu_ptr = capture_main.qsa_request_cu_q.data_ptr()
+    meta_ptr = capture_main.qsa_c8_gbsa_metadata.data_ptr()
+
+    # Replay: 3 active requests + 1 padded request (seq_len=0, padded query_start_loc=8).
+    replay_raw = SimpleNamespace(
+        token_to_req=torch.tensor([0, 0, 1, 1, 2, 2, -1, -1], dtype=torch.int32),
+        logical_positions=torch.tensor([11, 12, 15, 16, 19, 20, -1, -1], dtype=torch.int32),
+        seq_lens=torch.tensor([13, 17, 21, 0], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 2, 4, 6, 8], dtype=torch.int32),
+        max_query_len=2,
+    )
+    replay_main = SimpleNamespace(
+        num_actual_tokens=6,
+        block_table=torch.zeros((4, 8), dtype=torch.int32),
+        max_query_len=2,
+    )
+    adapter._prepare_gbsa(layer, replay_main, replay_raw, full_graph=True, quant_mode=7, prepared_this_step={})
+
+    assert replay_main.qsa_request_cu_q.data_ptr() == cu_ptr
+    assert replay_main.qsa_request_cu_q.dtype == torch.int64
+    assert replay_main.qsa_c8_gbsa_metadata.data_ptr() == meta_ptr
+    assert seen_meta[-1]["max_seqlen_q"] == 2
+    assert seen_meta[-1]["seqused_q"].tolist() == [2, 2, 2, 0]
+    assert seen_meta[-1]["seqused_kv"].tolist() == [13, 17, 21, 0]

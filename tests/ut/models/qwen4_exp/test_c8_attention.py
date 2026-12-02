@@ -642,3 +642,61 @@ def test_c8_prefill_union_routing_and_metadata_flags(monkeypatch):
     assert len(union_calls) == 1 and union_calls[0]["v_scale"] is v_scale
     assert decode_calls == [1]
     assert (result[:4] == 1.0).all() and (result[4:] == 2.0).all()
+
+
+def test_c8_attention_request_layout_skips_block_table_flatten(monkeypatch):
+    from vllm_ascend.models.qwen4_exp import c8_attention as c8_attn_mod
+
+    gbsa_calls: list[dict] = []
+
+    def fake_prepare(indices, pos, lens, req, table, heads, query_start_loc=None, **kwargs):
+        assert query_start_loc is not None
+        rows = indices.shape[0]
+        return (
+            torch.zeros(heads, rows, 512, dtype=torch.int32),
+            torch.ones(heads, rows, dtype=torch.int32),
+            lens,
+            query_start_loc,
+            table,
+        )
+
+    def fake_gbsa(*args, **kwargs):
+        gbsa_calls.append(kwargs)
+        q = args[0]
+        return torch.ones(q.shape, dtype=torch.bfloat16), None
+
+    monkeypatch.setattr(c8_attn_mod, "prepare_qsa_gbsa_inputs", fake_prepare)
+    monkeypatch.setattr(
+        c8_attn_mod,
+        "quantize_qsa_query",
+        lambda q: (torch.zeros(q.shape, dtype=torch.int8), torch.ones(q.shape[:2], dtype=torch.float32)),
+    )
+    monkeypatch.setattr(c8_attn_mod, "generic_block_sparse_attention", fake_gbsa)
+
+    # 2 requests (1 active with seq_len=16, 1 padded with seq_len=0), 2 tokens each = 4 rows.
+    block_table = torch.tensor([[0, 1], [0, 0]], dtype=torch.int32)
+    cu_q = torch.tensor([0, 2, 4], dtype=torch.int64)
+    out = torch.full((4, 2, 128), -1.0, dtype=torch.bfloat16)
+    res = c8_attn_mod.qsa_c8_attention(
+        query=torch.zeros(4, 2, 128, dtype=torch.bfloat16),
+        key_cache=torch.zeros(2, 128, 1, 128, dtype=torch.int8),
+        value_cache=torch.zeros(2, 128, 1, 128, dtype=torch.int8),
+        compact_indices=torch.zeros(4, 515, dtype=torch.int32),
+        block_table=block_table,
+        token_to_req=torch.tensor([0, 0, -1, -1], dtype=torch.int32),
+        logical_positions=torch.tensor([14, 15, -1, -1], dtype=torch.int32),
+        seq_lens=torch.tensor([16, 0], dtype=torch.int32),
+        output=out,
+        v_scale=torch.ones(1, 128, dtype=torch.float32),
+        p_scale=torch.tensor([127.0], dtype=torch.float32),
+        key_scales=torch.ones(2, 1, 128, dtype=torch.float32),
+        prepared_metadata=torch.zeros(4, dtype=torch.int32),
+        query_start_loc=cu_q,
+        max_query_len=2,
+    )
+    assert len(gbsa_calls) == 1
+    assert gbsa_calls[0]["block_table"].shape == (2, 2)
+    assert gbsa_calls[0]["cu_seqlens_q"] is cu_q
+    assert gbsa_calls[0]["seqused_q"].tolist() == [2, 0]
+    assert (res[:2] == 1.0).all()
+    assert (res[2:] == 0.0).all()

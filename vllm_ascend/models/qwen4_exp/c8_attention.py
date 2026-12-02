@@ -59,6 +59,9 @@ def qsa_c8_attention(
     key_scales: torch.Tensor,
     prefill_kv_length: int | None = None,
     prepared_metadata: torch.Tensor | None = None,
+    query_start_loc: torch.Tensor | None = None,
+    max_query_len: int | None = None,
+    saved_row_lengths: bool = False,
 ) -> torch.Tensor:
     """Run native INT8 GBSA on paged KV and calibrated scales."""
     if query.ndim != 3 or query.dtype != torch.bfloat16 or output.shape != query.shape or output.dtype != query.dtype:
@@ -98,8 +101,24 @@ def qsa_c8_attention(
         if requests != 1:
             raise ValueError("Grouped QSA C8 prefill requires one request")
         block_table = block_table[:, : cdiv(prefill_kv_length, GBSA_PAGE_SIZE)].contiguous()
+        query_start_loc = None
+    request_layout = query_start_loc is not None
+    if request_layout:
+        if query_start_loc.shape != (requests + 1,):
+            raise ValueError("QSA C8 GBSA needs one query boundary per request plus the final offset")
+        if query_start_loc.dtype != torch.int64:
+            raise ValueError("QSA C8 GBSA query boundaries must be int64")
+        if query_start_loc.device != query.device:
+            raise ValueError("QSA C8 GBSA query boundaries must match query device")
     groups, counts, visible, cu_q, row_table = prepare_qsa_gbsa_inputs(
-        compact_indices, logical_positions, seq_lens, token_to_req, block_table, heads
+        compact_indices,
+        logical_positions,
+        seq_lens,
+        token_to_req,
+        block_table,
+        heads,
+        query_start_loc,
+        **({"saved_row_lengths": True} if saved_row_lengths else {}),
     )
     max_seqlen_q = 1
     if prefill_kv_length is not None:
@@ -110,7 +129,13 @@ def qsa_c8_attention(
         cu_q = cu_q[::max_seqlen_q].contiguous()
         visible = seq_lens
         row_table = block_table
+    elif request_layout:
+        max_seqlen_q = max(int(max_query_len), 1) if max_query_len is not None else 1
+    # FULL graph slots can reserve more queries than a padded request has KV.
+    # Keep storage offsets for indexing and pass the usable causal span separately.
+    used_q = torch.minimum(cu_q.diff().to(torch.int32), visible) if request_layout else None
     common = dict(
+        seqused_q=used_q,
         layout_q="TND",
         layout_kv="PA_BBND",
         layout_sparse_pattern=4,
@@ -156,6 +181,11 @@ def qsa_c8_attention(
         seqused_kv=visible,
         **common,
     )
-    has_visible = visible > 0 if prefill_kv_length is None else counts[0] > 0
+    if request_layout:
+        req_idx = token_to_req.to(torch.int64)
+        req_idx = torch.where(req_idx < 0, req_idx + requests, req_idx)
+        has_visible = (logical_positions >= 0) & (visible[req_idx] > 0)
+    else:
+        has_visible = visible > 0 if prefill_kv_length is None else counts[0] > 0
     output.copy_(torch.where(has_visible.view(-1, 1, 1), result, 0))
     return output

@@ -699,10 +699,23 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                 if not c8_union and num_tokens == attn_metadata.num_actual_tokens
                 else None
             )
+            reuse_selection = getattr(layer.indexer, "skip_topk", False)
+            cu_q = (
+                getattr(attn_metadata, "qsa_request_cu_q", None)
+                if not c8_union
+                and prefill_kv_length is None
+                and not reuse_selection
+                and getattr(attn_metadata, "qsa_c8_gbsa_rows", num_tokens) == num_tokens
+                else None
+            )
+            max_query_len = (
+                max(int(getattr(attn_metadata, "max_query_len", 1) or 1), 1) if cu_q is not None else 1
+            )
             prepared_metadata = (
                 getattr(attn_metadata, "qsa_c8_gbsa_metadata", None)
                 if not c8_union
                 and prefill_kv_length is None
+                and not reuse_selection
                 and getattr(attn_metadata, "qsa_c8_gbsa_rows", num_tokens) == num_tokens
                 else None
             )
@@ -723,6 +736,8 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                     key_scales=kv_cache[2],
                     prefill_kv_length=prefill_kv_length,
                     prepared_metadata=prepared_metadata,
+                    query_start_loc=cu_q,
+                    max_query_len=max_query_len,
                 )
             return output[:num_tokens]
         if request_plan is None:
