@@ -363,7 +363,9 @@ class AscendDSAV41Impl:
     """
 
     def __init__(self, prefix, role, topology, long_kv_source_prefix, index_k_source_prefix):
-        self.multistream_dsv4_dsa_overlap = get_ascend_config().multistream_dsv4_dsa_overlap
+        config = get_ascend_config()
+        self.multistream_dsv4_dsa_overlap = config.multistream_dsv4_dsa_overlap
+        self.enable_deepgemm_wo_projection = config.enable_deepgemm_wo_projection
         self.prefix = prefix
         self.layer_name = f"{prefix}.attn"
         self.role = role
@@ -549,7 +551,13 @@ class AscendDSAV41Impl:
         if output.shape[0] != hidden_states.shape[0]:
             padded = output.new_zeros((hidden_states.shape[0], output.shape[1], output.shape[2]))
             padded[: output.shape[0]] = output
-        attn.dsa_attn.dsa_attn.impl._forward_o_proj(padded, projected)
+        projector = attn.dsa_attn.dsa_attn.impl
+        if self.enable_deepgemm_wo_projection:
+            from vllm_ascend.attention.deepgemm_wo_projection import try_project_wo
+
+            if try_project_wo(projector, padded, projected):
+                return projected
+        projector._forward_o_proj(padded, projected)
         return projected
 
     def _multistream_qkv(self, attn, hidden_states, cos, sin, swa_metadata):
