@@ -681,6 +681,46 @@ def test_async_kv_lifecycle_normal_abort_and_failure(monkeypatch, scheduler_cls)
     _assert_clean(s)
 
 
+@pytest.mark.parametrize("scheduler_cls", [RecomputeScheduler, AsyncRecomputeScheduler])
+@pytest.mark.parametrize(
+    ("remote_hit", "loaded_groups", "first_position", "replay_start"),
+    [
+        pytest.param(384, (0,), 384, 0, id="swa-restored"),
+        pytest.param(384, (), 256, 256, id="swa-missing"),
+        pytest.param(128, (), 0, 0, id="short-hit-discarded"),
+    ],
+)
+def test_recompute_scheduler_replays_remote_hit_only_without_swa(
+    scheduler_cls, remote_hit, loaded_groups, first_position, replay_start
+):
+    s = _make_scheduler(scheduler_cls, num_blocks=64)
+    # Exercise the scheduler contract with a simulated remote load. Group zero
+    # stands for the V4.1 SWA group in this single-group test fixture.
+    s.prefix_replay_tokens = 128
+    s.prefix_replay_group_ids = (0,)
+    s.connector = _mock_connector(match=(remote_hit, True))
+    s.connector.get_loaded_kv_cache_group_ids.return_value = loaded_groups
+    req = _req(1, blocks=25, extra=3, remote=True)
+    s.add_request(req)
+
+    out = s.schedule()
+    if first_position > 0:
+        assert req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        assert not out.num_scheduled_tokens
+        out = s.schedule()
+        assert not out.num_scheduled_tokens
+        _step_out(s, out, recving={req.request_id})
+        out = s.schedule()
+    else:
+        assert s.connector.update_state_after_alloc.call_args.args[2] == 0
+
+    (admitted,) = out.scheduled_new_reqs
+    assert admitted.req_id == req.request_id
+    assert admitted.num_computed_tokens == first_position
+    assert admitted.replay_start == replay_start
+    assert out.num_scheduled_tokens == {req.request_id: req.num_prompt_tokens - first_position}
+
+
 @pytest.mark.parametrize("scheduler_cls", _COPIED_SCHEDULERS)
 @pytest.mark.parametrize(
     ("per_step", "inflight"),
