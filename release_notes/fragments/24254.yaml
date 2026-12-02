@@ -1,6 +1,0 @@
-pr: 24254
-entries:
-  - category: bugfix
-    text: >-
-      When a PCP O-projection weight gather reports an error, cleanup waits on
-      the remaining gathers before propagating the original error.
