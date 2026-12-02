@@ -698,7 +698,7 @@ def test_group_for_layer_rejects_suffix_only_draft_layer_names():
     Free-form suffix matching would map a speculator layer
     ``model.layers.0.self_attn`` onto the target key
     ``language_model.model.layers.0.self_attn`` and silently expand the wrong
-    group's page list (cross-model mis-map; wrong dump data that looks OK).
+    group's page list (cross-model mismatch; wrong dump data that looks OK).
     """
     from vllm_ascend.observability.runtime_guard.dump import _group_for_layer, _names_compatible
 
@@ -716,6 +716,42 @@ def test_group_for_layer_rejects_suffix_only_draft_layer_names():
     assert _group_for_layer("model.layers.0.self_attn", layer_to_group) is None
     # Wrapper alias equivalence remains the only fuzzy matching path.
     assert _group_for_layer("language_model.model.layers.0.self_attn.attn", layer_to_group) == 0
+
+
+def test_layer_name_to_kv_cache_group_warns_on_duplicate_layer_names(monkeypatch):
+    """Duplicate layer names across groups: last group wins + one warning."""
+    from vllm_ascend.observability.runtime_guard import dump as dump_mod
+
+    warned: list[tuple] = []
+    monkeypatch.setattr(dump_mod, "logger", SimpleNamespace(warning_once=lambda *a, **k: warned.append(a)))
+    runner = SimpleNamespace(
+        kv_cache_config=SimpleNamespace(
+            kv_cache_groups=[
+                SimpleNamespace(layer_names=["a.self_attn", "shared.self_attn"]),
+                SimpleNamespace(layer_names=["shared.self_attn"]),
+            ]
+        )
+    )
+    m = dump_mod._layer_name_to_kv_cache_group(runner)
+    assert m == {"a.self_attn": 0, "shared.self_attn": 1}
+    assert len(warned) == 1
+    assert "shared.self_attn" in warned[0][1]
+
+    # No duplicates: no warning.
+    warned.clear()
+    runner2 = SimpleNamespace(
+        kv_cache_config=SimpleNamespace(
+            kv_cache_groups=[
+                SimpleNamespace(layer_names=["a.self_attn"]),
+                SimpleNamespace(layer_names=["mtp.0.self_attn"]),
+            ]
+        )
+    )
+    assert dump_mod._layer_name_to_kv_cache_group(runner2) == {
+        "a.self_attn": 0,
+        "mtp.0.self_attn": 1,
+    }
+    assert warned == []
 
 
 def test_derive_ratio_uses_get_num_kernel_states_when_logical_kernel_too_large():

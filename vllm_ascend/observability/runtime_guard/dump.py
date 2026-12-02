@@ -451,15 +451,32 @@ def _kv_cache_config_layer_names(runner: Any) -> list[str]:
 
 
 def _layer_name_to_kv_cache_group(runner: Any) -> dict[str, int]:
-    """Map logical layer name → ``kv_cache_groups`` index."""
+    """Map logical layer name → ``kv_cache_groups`` index.
+
+    A layer name listed in multiple groups is a config smell; the last group
+    wins (previous behavior) but now warns once instead of silently dropping
+    the earlier mapping.
+    """
     cfg = getattr(runner, "kv_cache_config", None)
     groups = getattr(cfg, "kv_cache_groups", None) if cfg is not None else None
     if not groups:
         return {}
     out: dict[str, int] = {}
+    dupes: set[str] = set()
     for gi, group in enumerate(groups):
         for name in getattr(group, "layer_names", None) or []:
-            out[str(name)] = int(gi)
+            key = str(name)
+            if key in out and out[key] != gi:
+                dupes.add(key)
+            out[key] = int(gi)
+    if dupes:
+        sample = ", ".join(sorted(dupes)[:3])
+        logger.warning_once(
+            "[runtime_guard dump_kv] layer names listed in multiple kv_cache_groups "
+            "(%s%s): last group wins — check kv_cache_groups config",
+            sample,
+            "…" if len(dupes) > 3 else "",
+        )
     return out
 
 

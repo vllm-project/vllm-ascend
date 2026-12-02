@@ -17,7 +17,7 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import defaultdict, deque
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +40,36 @@ from vllm_ascend.observability.runtime_guard.state import MANUAL_TRIGGER_TYPE, R
 
 logger = init_logger_ascend(__name__)
 
+# Cross-drain memory for dump arms (bounded; eviction only loses protection
+# for very old arms — refunds land in the same drain or the next one).
+_SETTLED_DUMP_ARMS_MAX = 1024
+
+
+def _settle_dump_arm(proc: Any, arm_id: str) -> None:
+    """Record that ``arm_id`` resolved in a drain (snapshots produced or refunded).
+
+    ``_run_kv_dumps`` bookkeeping is per-call; jobs of one arm may split across
+    two drains (deferred / manual paths). Without a cross-drain record the
+    refund loop would refund the same consumed unit twice, or refund an arm
+    whose earlier batch already produced snapshots. Best-effort for plain test
+    doubles without the attributes: single-drain semantics.
+    """
+    settled = getattr(proc, "_settled_dump_arms", None)
+    order = getattr(proc, "_settled_dump_arms_order", None)
+    if settled is None or order is None:
+        return
+    if arm_id in settled:
+        return
+    while len(order) >= _SETTLED_DUMP_ARMS_MAX:
+        settled.discard(order.popleft())
+    settled.add(arm_id)
+    order.append(arm_id)
+
+
+def _dump_arm_already_settled(proc: Any, arm_id: str) -> bool:
+    settled = getattr(proc, "_settled_dump_arms", None)
+    return bool(settled is not None and arm_id in settled)
+
 
 class RuntimeGuardDumpMixin:
     """Mixin: queue / claim / run KV dump jobs (wave-deferred D2H)."""
@@ -52,6 +82,9 @@ class RuntimeGuardDumpMixin:
     action_executor: Any
     _deferred_kv_dump_jobs: list[dict[str, Any]]
     _kv_dump_jobs: list[dict[str, Any]]
+    # Cross-drain dump-arm settlement (see ``_settle_dump_arm``).
+    _settled_dump_arms: set[str]
+    _settled_dump_arms_order: deque[str]
 
     # Defined on RuntimeGuardReportMixin / RuntimeGuardProcessor.
     _maybe_fire_manual_local: Any
@@ -316,6 +349,7 @@ class RuntimeGuardDumpMixin:
                     if produced > 0:
                         # Partial capture — keep the auto_max_times unit.
                         arms[arm_id]["ok"] = True
+                        _settle_dump_arm(self, arm_id)
                     _skip("d2h_failed", detail={"error": f"{type(exc).__name__}: {exc}"})
                     continue
                 if produced == 0:
@@ -327,6 +361,7 @@ class RuntimeGuardDumpMixin:
                     _skip("no_tensors")
                     continue
                 arms[arm_id]["ok"] = True
+                _settle_dump_arm(self, arm_id)
                 logger.info(
                     "[runtime_guard dump_kv] dumped req_id=%s wave=%s rank=%s tensors=%d "
                     "dir=%s request_finished_at_dump=%s",
@@ -339,10 +374,16 @@ class RuntimeGuardDumpMixin:
                 )
             if is_tp0:
                 refunded = 0
-                for meta in arms.values():
-                    if meta["debited"] and not meta["ok"]:
-                        quota.refund(consume_quota=True)
-                        refunded += 1
+                for arm_id, meta in arms.items():
+                    if not meta["debited"] or meta["ok"]:
+                        continue
+                    # Split batches: an earlier drain already dumped or
+                    # refunded this arm — never refund one unit twice.
+                    if _dump_arm_already_settled(self, arm_id):
+                        continue
+                    quota.refund(consume_quota=True)
+                    _settle_dump_arm(self, arm_id)
+                    refunded += 1
                 if refunded:
                     logger.info(
                         "[runtime_guard dump_kv] refunded %d dump arm(s) with no KV snapshots",

@@ -1926,6 +1926,50 @@ def test_v19f_multi_job_arm_refunds_when_no_kv_snapshots(tmp_path: Path, monkeyp
         RequestGuardStore.reset_for_tests()
 
 
+def test_v19g_split_drain_arm_refunds_only_once(tmp_path: Path):
+    """Same arm_id split across two drains must refund exactly one unit.
+
+    ``_run_kv_dumps`` bookkeeping is per-call; without cross-drain settlement
+    a split batch (deferred / manual paths) would refund one consumed unit
+    twice and inflate ``auto_max_times``.
+    """
+    from collections import deque
+
+    from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
+    from vllm_ascend.observability.runtime_guard.state import RequestGuardStore
+
+    RequestGuardStore.reset_for_tests()
+    try:
+        RequestGuardStore.get().mark_finished(["r1", "r2"], wave=0)
+        quota = MagicMock()
+        runner = SimpleNamespace(tp_rank=0, dp_rank=0, dcp_rank=0, dcp_size=1)
+        proc = SimpleNamespace(
+            runner=runner,
+            runtime_config=SimpleNamespace(dump_root=lambda: str(tmp_path)),
+            action_executor=SimpleNamespace(_kv_reader=MagicMock(), submit_heavy=None),
+            quota=quota,
+            _settled_dump_arms=set(),
+            _settled_dump_arms_order=deque(),
+        )
+        arm = "arm-split"
+        jobs1 = [
+            {"req_id": "r1", "incident_type": "token_repeat", "consume_quota": True, "arm_id": arm},
+        ]
+        RuntimeGuardProcessor._run_kv_dumps(proc, jobs1)
+        quota.refund.assert_called_once_with(consume_quota=True)
+        assert arm in proc._settled_dump_arms
+
+        # Split second batch for the same arm: still no .pt, but the unit was
+        # already refunded — a second refund would inflate auto_max_times.
+        jobs2 = [
+            {"req_id": "r2", "incident_type": "token_repeat", "consume_quota": True, "arm_id": arm},
+        ]
+        RuntimeGuardProcessor._run_kv_dumps(proc, jobs2)
+        quota.refund.assert_called_once_with(consume_quota=True)  # still exactly once
+    finally:
+        RequestGuardStore.reset_for_tests()
+
+
 def test_v19f2_multi_job_arm_refunds_once_when_no_dump_tree(tmp_path: Path):
     """Same arm_id: if skip markers cannot be written, refund once (not N)."""
     from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
