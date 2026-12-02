@@ -25,7 +25,7 @@
 | storage_block_size | Attribute | Key rows per physical block of the compressed cache | Python `int` | Scalar |
 | compress_ratio | Attribute | Original tokens per compressed key | Python `int` | Scalar |
 | circular_buffer_size | Attribute | Ring capacity of the raw cache; `0` for the compressed cache | Python `int` | Scalar |
-| k_work_metadata_buffer | Attribute | AMD pre-compression work list; accepted for upstream signature compatibility but intentionally not written on Ascend, which has no consumer | int32 `[num_k_work, 2]` or `None` | 2D |
+| k_work_metadata_buffer | Attribute | AMD pre-compression work list; accepted for upstream signature compatibility but dropped by the Ascend builder, which publishes an empty metadata field and has no consumer | int32 `[num_k_work, 2]` or `None` | 2D |
 | request_capacity | Attribute | Accepted for the upstream signature; unused | Python `int` or `None` | Scalar |
 
 ## Constraints
@@ -35,6 +35,7 @@
 - The block table must be two-dimensional and must have at least `num_reqs` rows. Strided block tables are supported through explicit row and column strides. A zero-width block table is accepted and yields `slot_mapping = -1` for every row.
 - The four buffers must hold at least `num_actual_tokens` rows; only that prefix is written. The production builder allocates `max_num_batched_tokens` rows. A zero-token batch skips the launch.
 - `storage_block_size` and `compress_ratio` are power-of-two in the Qwen3.8 configuration so the divisions lower to shifts and masks; other positive values stay correct.
+- The production Ascend builder drops the `k_work_metadata_buffer` argument before the fused builder and truncates `metadata.k_work_metadata` to an empty tensor; a direct caller may pass a buffer, but it is ignored. No Ascend production path reads the AMD work list.
 - The kernel writes no host-visible state and performs no device-to-host synchronization.
 - Off NPU, or without Triton, the wrapper falls back to the upstream Torch builder.
 
@@ -43,7 +44,7 @@
 - **Origin**: Derived from `_build_qsa_metadata_kernel` in `vllm/models/qwen4_exp/common/qsa_indexer.py` (upstream vLLM Qwen4Exp).
 - **Differences**:
     - NPU adaptation: no CUDA PDL handshake (`gdc_wait` / `gdc_launch_dependents` has no NPU equivalent); masked token and block addresses, plus the request-search candidate, are clamped in bounds for Triton-Ascend.
-    - The AMD pre-compression work list (`k_work_metadata`) is not emitted: Ascend compresses groups directly from per-token metadata in `qsa_compress_groups_with_ratio`, and no Ascend production path reads the list.
+    - The AMD pre-compression work list (`k_work_metadata`) is not emitted: Ascend compresses groups directly from per-token metadata in `qsa_compress_groups_with_ratio`, no Ascend production path reads the list, and the Ascend builder drops the argument and publishes an empty metadata field.
     - Request indices are produced here instead of a second `compute_token_to_req_indices` launch, so the wrapper replaces one Torch builder invocation (about 25 small operators plus a mapping kernel) with one launch. The `_token_to_req_indices_cache` side effect is preserved for later consumers.
     - Runtime scalars (`num_reqs`, token counts, search width) are `do_not_specialize`; only device configuration constants form compile keys.
 

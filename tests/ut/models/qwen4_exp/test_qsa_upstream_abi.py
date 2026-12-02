@@ -861,3 +861,27 @@ def test_packed_qsa_dispatch_consumes_prepared_request_metadata(monkeypatch):
     assert executed["seqused_kv"] is prepared["seqused_kv"] is seq_lens
     assert executed["block_table"] is pages
     assert executed["metadata"] is schedule
+
+
+def test_ascend_qsa_builder_drops_amd_work_list(monkeypatch) -> None:
+    metadata = SimpleNamespace(k_work_metadata=torch.ones((4, 2), dtype=torch.int32))
+    monkeypatch.setattr(qsa, "_upstream_qsa_indexer_build", lambda *args, **kwargs: metadata)
+
+    result = qsa._ascend_qsa_indexer_build(object())
+
+    assert result is metadata
+    assert result.k_work_metadata.numel() == 0
+
+
+def test_ascend_build_qsa_metadata_drops_amd_work_list(monkeypatch) -> None:
+    captured = {}
+
+    def fake_builder(*args, **kwargs):
+        captured.update(kwargs)
+        return None
+
+    monkeypatch.setattr(qsa, "build_qsa_metadata_npu", fake_builder)
+
+    qsa._build_qsa_metadata_ascend(1, 2, k_work_metadata_buffer=torch.ones((2, 2), dtype=torch.int32))
+
+    assert "k_work_metadata_buffer" not in captured

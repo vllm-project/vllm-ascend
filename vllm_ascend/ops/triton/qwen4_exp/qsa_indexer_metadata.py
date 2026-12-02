@@ -189,11 +189,13 @@ def build_qsa_metadata_npu(
 
     Replacement for ``vllm.models.qwen4_exp.common.qsa_indexer``'s
     ``build_qsa_metadata``. The four returned tensors are views of the caller's
-    buffers. ``k_work_metadata_buffer`` is accepted for signature compatibility
-    with the upstream builder, but it is intentionally not written: the AMD
-    pre-compression work list has no Ascend consumer, and Ascend compresses
-    groups from the per-token tensors in ``qsa_compress_groups_with_ratio``.
-    Falls back to the upstream Torch builder off NPU.
+    buffers. The Ascend metadata builder drops the AMD pre-compression work-list
+    argument before calling this function and publishes an empty
+    ``k_work_metadata`` field; a direct caller may still pass a buffer for
+    signature compatibility, but it is ignored. Ascend has no consumer for the
+    work list and compresses groups from the per-token tensors in
+    ``qsa_compress_groups_with_ratio``. Falls back to the upstream Torch builder
+    off NPU.
     """
     num_tokens = common_attn_metadata.num_actual_tokens
     num_mapped_tokens = int(common_attn_metadata.query_start_loc_cpu[-1])
