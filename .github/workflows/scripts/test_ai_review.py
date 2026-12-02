@@ -298,7 +298,7 @@ def test_request_rechecks_live_pr_after_queue(pr, phase, agent, change, notice):
         ([".github/agent-review/instructions.md"], {"ci"}),
     ],
 )
-def test_review_domain_path_routing(history, paths, expected):
+def test_doc_quality_path_routing(history, paths, expected):
     registry = (history.repo / ".github/agent-review/domains.yaml").read_text()
     assert {domain["name"] for domain in ai.resolve_domains(registry, paths)} == expected
 
