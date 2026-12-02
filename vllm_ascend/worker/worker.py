@@ -116,7 +116,6 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.parallel_state import init_ascend_model_parallel
 from vllm_ascend.observability.runtime_guard.hooks import runtime_guard_idle_step
-from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
 from vllm_ascend.platform import NPUPlatform, allows_dcp_kv_interleave_auto_resolution
 from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
@@ -130,6 +129,7 @@ from vllm_ascend.utils import (
     setup_ascend_local_comm_res,
     shared_expert_tp_enable,
     speculator_uses_target_hidden_states,
+    supports_triton,
     vllm_version_is,
 )
 from vllm_ascend.worker.sentinel.npu_worker_sentinel import WorkerSentinel, fault_barrier_wrapper
@@ -612,9 +612,7 @@ class NPUWorker(GPUWorker):
         # This lazy import avoids torch_npu re-initialization in patch
         # Note that this should be imported after torch.npu.set_device
         # to avoid repeated set_device in extra processes
-        from vllm.triton_utils import HAS_TRITON
-
-        if HAS_TRITON:
+        if supports_triton():
             import torch_npu._inductor  # noqa: F401
 
         gc.collect()
@@ -658,8 +656,11 @@ class NPUWorker(GPUWorker):
             self.worker_sentinel = WorkerSentinel(worker=self, device=device)
         # Set random seed.
         set_random_seed(self.model_config.seed)
-        # Initialize device properties used by triton kernels.
-        init_device_properties_triton()
+        # Import Triton only after both hardware and software capability checks.
+        if supports_triton():
+            from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
+
+            init_device_properties_triton()
 
         return device
 

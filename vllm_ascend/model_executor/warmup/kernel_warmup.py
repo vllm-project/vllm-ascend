@@ -27,9 +27,9 @@ import time
 from typing import TYPE_CHECKING, Any
 
 from vllm.logger import logger
-from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.ops.tilelang import HAS_TILELANG
+from vllm_ascend.utils import supports_triton
 
 if TYPE_CHECKING:
     from vllm_ascend.worker.worker import NPUWorker
@@ -180,7 +180,7 @@ def _prune_unlaunchable_registrations(registry) -> int:
     ``registry.warmup()``.
     """
     supported_types: tuple[type, ...] = ()
-    if HAS_TRITON:
+    if supports_triton():
         from vllm_ascend.ops.triton.ascend_jit_warmup import AscendTritonJitKernel
 
         supported_types += (AscendTritonJitKernel,)
@@ -208,7 +208,7 @@ def kernel_warmup(worker: NPUWorker) -> None:
     registry = worker.model_runner.jit_warmup_registry
 
     dspark_registered = 0
-    if HAS_TRITON:
+    if supports_triton():
         # Cache-dependent keys are unavailable during model construction.
         from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 
