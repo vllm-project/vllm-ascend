@@ -1477,7 +1477,6 @@ Replace each script's `--kv-transfer-config` JSON with the corresponding block b
             "kv_buffer_device": "npu",
             "kv_role": "kv_producer",
             "kv_port": "55220",
-            "engine_id": "0",
             "kv_connector_extra_config": {
               "prefill": {
                 "dp_size": 1,
@@ -1519,7 +1518,6 @@ Replace each script's `--kv-transfer-config` JSON with the corresponding block b
             "kv_buffer_device": "npu",
             "kv_role": "kv_consumer",
             "kv_port": "56010",
-            "engine_id": "2",
             "kv_connector_extra_config": {
               "prefill": {
                 "dp_size": 1,
