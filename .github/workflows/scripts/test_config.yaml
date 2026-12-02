@@ -10,6 +10,8 @@
 #
 # - ``curated_tests:``   named lists of test paths (e.g. ``a5``) selected via
 #                        ``select_tests.py --curated <name>``.
+# - ``standard_a5_tests:`` A5 files eligible for ordinary precision/full selection;
+#                        other A5 files remain opt-in in PR CI.
 # - ``skip_tests:``      test files that are removed after test collection,
 #                        regardless of how they were selected.
 # - ``accuracy_tests:``  the accuracy test files. When at least one of them
@@ -36,12 +38,14 @@
 # ``_A3_560T_LABEL_MAP`` remap in ``select_tests.py`` are now no-ops kept as a
 # safety net.
 
+# A5 tests included when selected by the normal precision/full pipeline.
+# This list permits execution; it does not add tests to recommendations.
+standard_a5_tests:
+  - tests/e2e/pull_request/four_card/test_glm5_3_flash_pd.py
+
 # === Curated Test Suites ===
 # Named test lists selected via ``select_tests.py --curated <name>``.
 curated_tests:
-  # Included by ready-precise for source or CI pipeline changes.
-  a5_pd:
-    - tests/e2e/pull_request/four_card/test_glm5_3_flash_pd.py
   kvpp:
     - tests/e2e/pull_request/two_card/test_kvpp.py
   # A5 (Ascend 950) curated test suite
@@ -52,7 +56,6 @@ curated_tests:
     - tests/e2e/pull_request/four_card/test_data_parallel_tp2.py
     - tests/e2e/pull_request/four_card/test_engram_registration_performance.py
     - tests/e2e/pull_request/four_card/test_glm5_3_flash_hif8.py
-    - tests/e2e/pull_request/four_card/test_glm5_3_flash_pd.py
     - tests/e2e/pull_request/one_card/test_mla_fp8_decode_layout_a5.py
     - tests/e2e/pull_request/one_card/test_flash_attn_precision.py
     - tests/e2e/pull_request/one_card/test_swiglu_mx_quant.py
