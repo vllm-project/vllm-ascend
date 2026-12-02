@@ -707,17 +707,6 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                 else None
             )
             reuse_selection = getattr(layer.indexer, "skip_topk", False)
-            cu_q = (
-                getattr(attn_metadata, "qsa_request_cu_q", None)
-                if not c8_union
-                and prefill_kv_length is None
-                and not reuse_selection
-                and getattr(attn_metadata, "qsa_c8_gbsa_rows", num_tokens) == num_tokens
-                else None
-            )
-            max_query_len = (
-                max(int(getattr(attn_metadata, "max_query_len", 1) or 1), 1) if cu_q is not None else 1
-            )
             prepared_metadata = (
                 getattr(attn_metadata, "qsa_c8_gbsa_metadata", None)
                 if not c8_union
@@ -725,6 +714,13 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                 and not reuse_selection
                 and getattr(attn_metadata, "qsa_c8_gbsa_rows", num_tokens) == num_tokens
                 else None
+            )
+            # Only use request-batched `qsa_request_cu_q` when `input_adapter`
+            # prepared the step (so captured draft loops that bypass
+            # `prepare_attn` never freeze a temporary int64 tensor).
+            cu_q = getattr(attn_metadata, "qsa_request_cu_q", None) if prepared_metadata is not None else None
+            max_query_len = (
+                max(int(getattr(attn_metadata, "max_query_len", 1) or 1), 1) if cu_q is not None else 1
             )
             cached_used_q = (
                 getattr(attn_metadata, "qsa_c8_used_q", None) if cu_q is not None and prepared_metadata is not None else None
@@ -964,7 +960,9 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
                         common_attn_metadata.seq_lens_cpu_upper_bound,
                     )
         # A packed query segment is the causal suffix of its request. Graph
-        # padding and PCP sharding can break that relationship.
+        # padding, PCP sharding, and single-token draft loops (which may capture
+        # outside `model_state.prepare_attn`) must not freeze a temporary int64
+        # `query_start_loc` tensor.
         elif not full_graph_mode and pcp_context is None and getattr(common_attn_metadata, "graph_pad_size", -1) < 0:
             n = int(getattr(common_attn_metadata, "num_reqs", 0) or 0)
             starts_cpu = getattr(common_attn_metadata, "query_start_loc_cpu", None)
@@ -977,6 +975,7 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
                     and starts[0] == 0
                     and starts[-1] == metadata.num_actual_tokens
                     and all(end > start for start, end in zip(starts, starts[1:]))
+                    and any(end - start > 1 for start, end in zip(starts, starts[1:]))
                 ):
                     metadata.qsa_request_cu_q = common_attn_metadata.query_start_loc[: n + 1].to(torch.int64)
         return metadata
