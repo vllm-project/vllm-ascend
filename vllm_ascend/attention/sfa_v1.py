@@ -185,8 +185,6 @@ def generate_smla_plan(metadata, num_heads, head_dim, topk, cu_seqlens_q, topk_l
 
 def generate_fp4_cmp_plan(metadata, num_heads, head_dim, topk, cu_seqlens_q, topk_length):
     """CMP-only plan for the packed FP4 NoPE operator (no ori_kv)."""
-    # NOTE: num_heads_q/num_heads_kv/head_dim/quant_mode are positional-only
-    # in the registered schema, so they must not be passed by keyword.
     return _cann_ops_transformer().mixed_quant_sparse_flash_mla_metadata(
         num_heads,
         1,
@@ -1091,13 +1089,8 @@ class AscendSFAImpl(MLAAttentionImpl):
 
         self.enable_sparse_sfa_fp4 = bool(getattr(ascend_config, "enable_sparse_sfa_fp4", False))
         if self.enable_sparse_sfa_fp4:
-            if self.enable_sparse_sfa_c8 or self.enable_sparse_sfa_turboquant:
-                raise ValueError("enable_sparse_sfa_fp4 is mutually exclusive with the C8 and TurboQuant SFA caches.")
             if self.qk_rope_head_dim != 0 or self.kv_lora_rank != 512:
-                raise ValueError(
-                    "The FP4 SFA cache requires a no-rope MLA latent with kv_lora_rank=512, "
-                    f"got qk_rope_head_dim={self.qk_rope_head_dim}, kv_lora_rank={self.kv_lora_rank}."
-                )
+                raise ValueError("FP4 sparse MLA requires NoPE and a 512-wide latent cache.")
             self.sfa_fp4_kv_row_bytes = get_sfa_fp4_packed_head_dim(
                 self.kv_lora_rank, FP4_KV_QUANT_GROUP_SIZE
             )
