@@ -402,7 +402,6 @@ class ReportWriter:
         dump_attempted: bool = False,
         dump_count: int | None = None,
         dump_max_times: int | None = None,
-        dump_quota_after_arm: int | None = None,
         dump_skip_reason: str | None = None,
         dump_arm_wave: int | None = None,
         request_finished_at_dump: bool = False,
@@ -411,8 +410,8 @@ class ReportWriter:
 
         ``dump_attempted`` means ``dump_kv`` was in this incident's action list
         (not that D2H already succeeded — dump runs on a later ``begin_wave``).
-        ``dump_count`` / ``dump_quota_after_arm``: process-local auto dump units
-        consumed after ``dump_kv`` prepare (when dump is ordered before report).
+        ``dump_count``: process-local auto dump units consumed after
+        ``dump_kv`` prepare (when dump is ordered before report).
         ``dump_skip_reason``: arm-time skip (``quota_exceeded``,
         ``cooldown_active``, …) without creating a dump directory.
         ``dump_arm_wave`` is the real-step wave when the incident was handled;
@@ -518,10 +517,6 @@ class ReportWriter:
                 "max_output_token_ids": self.max_output_token_ids,
                 "detail": safe_detail,
             }
-            if dump_quota_after_arm is not None:
-                record["dump_quota_after_arm"] = int(dump_quota_after_arm)
-            elif dump_count is not None:
-                record["dump_quota_after_arm"] = int(dump_count)
             if dump_skip_reason:
                 record["dump_skip_reason"] = str(dump_skip_reason)
             if dump_attempted and request_finished_at_dump:

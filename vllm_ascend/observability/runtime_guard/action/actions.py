@@ -111,8 +111,10 @@ class ReportAction(Action):
         finished_at_dump = False
         if dump_attempted and ctx.incident.req_id:
             finished_at_dump = RequestGuardStore.get().is_request_finished(str(ctx.incident.req_id))
+        # Pop, not get: dump_skip_reason is surfaced at the record top level
+        # only — keeping it in detail would write the same value twice.
         detail = dict(ctx.detail)
-        dump_skip_reason = detail.get("dump_skip_reason")
+        dump_skip_reason = detail.pop("dump_skip_reason", None)
         return ReportPrepared(
             report_writer=ctx.report_writer,
             kwargs={
@@ -125,7 +127,6 @@ class ReportAction(Action):
                 # When dump_kv is ordered before report, this is post-arm.
                 "dump_count": dump_count,
                 "dump_max_times": dump_max_times,
-                "dump_quota_after_arm": int(dump_count),
                 "dump_skip_reason": str(dump_skip_reason) if dump_skip_reason else None,
                 "dump_arm_wave": ctx.incident.wave,
                 REQUEST_FINISHED_AT_DUMP_KEY: finished_at_dump,
@@ -138,9 +139,14 @@ class ReportAction(Action):
 
 @dataclass
 class DumpKvPrepared:
-    """Arm-time file payloads; ``commit`` writes them off the inference thread."""
+    """Arm-time file payloads; ``commit`` writes them off the inference thread.
+
+    ``persist_skip_marker``: False for pre-arm rejects (quota/cooldown etc.) —
+    report the reason via log + report JSON only, never mkdir a dump tree.
+    """
 
     skip: dict[str, Any] | None = None
+    persist_skip_marker: bool = True
     request_infos: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -178,7 +184,7 @@ class DumpKvAction(Action):
         # Synthetic ``__manual_trigger__`` is never a Store/KV owner — skip the
         # per-incident reaped gate; ``all_requests`` filters real reqs below.
         if not is_manual and not RequestGuardStore.get().kv_dump_allowed(str(incident.req_id or "")):
-            return DumpKvPrepared(skip=_pre_arm_skip(ctx, reason="reaped"))
+            return _pre_arm_skip(ctx, reason="reaped")
         base = Path(ctx.runtime_config.dump_root()) / ctx.incident.incident_type
 
         targets = _resolve_dump_targets(ctx, scope)
@@ -189,7 +195,7 @@ class DumpKvAction(Action):
                 ctx.incident.incident_type,
                 scope,
             )
-            return DumpKvPrepared(skip=_pre_arm_skip(ctx, reason="no_dump_targets", detail={"scope": scope}))
+            return _pre_arm_skip(ctx, reason="no_dump_targets", detail={"scope": scope})
         if not any(any(target.rows) for target in targets):
             # Manual arm runs in begin_wave *before* prepare_inputs, so the
             # first prefill wave often has req ids but empty block tables.
@@ -201,12 +207,10 @@ class DumpKvAction(Action):
                     ctx.incident.req_id,
                     ctx.incident.incident_type,
                 )
-                return DumpKvPrepared(
-                    skip=_pre_arm_skip(
-                        ctx,
-                        reason="empty_block_ids",
-                        detail={"n_targets": len(targets)},
-                    )
+                return _pre_arm_skip(
+                    ctx,
+                    reason="empty_block_ids",
+                    detail={"n_targets": len(targets)},
                 )
             logger.info(
                 "[runtime_guard dump_kv] arm with empty block_ids "
@@ -246,18 +250,16 @@ class DumpKvAction(Action):
                     base,
                     ctx.incident.req_id,
                 )
-                return DumpKvPrepared(
-                    skip=_pre_arm_skip(
-                        ctx,
-                        reason="insufficient_free_space",
-                        detail={
-                            "free_bytes": free,
-                            "needed_bytes": needed,
-                            "estimated_payload_bytes": estimated,
-                            "tp_size": tp_size,
-                            "headroom_bytes": headroom,
-                        },
-                    )
+                return _pre_arm_skip(
+                    ctx,
+                    reason="insufficient_free_space",
+                    detail={
+                        "free_bytes": free,
+                        "needed_bytes": needed,
+                        "estimated_payload_bytes": estimated,
+                        "tp_size": tp_size,
+                        "headroom_bytes": headroom,
+                    },
                 )
 
         consume = bool(ctx.incident.consume_quota)
@@ -272,7 +274,7 @@ class DumpKvAction(Action):
                 ctx.incident.req_id,
                 ctx.incident.incident_type,
             )
-            return DumpKvPrepared(skip=_pre_arm_skip(ctx, reason=reason))
+            return _pre_arm_skip(ctx, reason=reason)
 
         # Refund on any exception after a successful consume so soft-fail in
         # ActionExecutor does not leave auto quota / cooldown stuck.
@@ -286,12 +288,10 @@ class DumpKvAction(Action):
                     ctx.incident.incident_type,
                 )
                 # Consumed then refunded — still no dump tree (avoid chatcmpl clutter).
-                return DumpKvPrepared(
-                    skip=_pre_arm_skip(
-                        ctx,
-                        reason="queue_failed",
-                        detail={"n_targets": len(targets)},
-                    )
+                return _pre_arm_skip(
+                    ctx,
+                    reason="queue_failed",
+                    detail={"n_targets": len(targets)},
                 )
             infos = _build_request_infos_for_targets(
                 ctx,
@@ -313,10 +313,9 @@ class DumpKvAction(Action):
 
     def commit(self, prepared: DumpKvPrepared) -> None:
         if prepared.skip is not None:
-            skip = dict(prepared.skip)
-            # Pre-arm skips must not mkdir dump trees (quota/cooldown etc.).
-            if skip.pop("persist_marker", True):
-                write_kv_dump_skipped(**skip)
+            # Pre-arm skips (persist_skip_marker=False) must not mkdir dump trees.
+            if prepared.persist_skip_marker:
+                write_kv_dump_skipped(**prepared.skip)
         for info in prepared.request_infos:
             write_kv_dump_request_info(**info)
 
@@ -327,7 +326,6 @@ def _dump_skip_kwargs(
     reason: str,
     detail: dict[str, Any] | None = None,
     stage: str = "arm",
-    persist_marker: bool = True,
 ) -> dict[str, Any]:
     """``write_kv_dump_skipped`` kwargs built at arm time (commit writes them)."""
     return {
@@ -339,7 +337,6 @@ def _dump_skip_kwargs(
         "rank_tag": dump_rank_tag(ctx.runner) if ctx.runner is not None else ctx.rank_tag,
         "wave": ctx.incident.wave,
         "detail": detail,
-        "persist_marker": bool(persist_marker),
     }
 
 
@@ -362,10 +359,13 @@ def _pre_arm_skip(
     *,
     reason: str,
     detail: dict[str, Any] | None = None,
-) -> dict[str, Any]:
+) -> DumpKvPrepared:
     """Arm-time skip: log + report detail only; do not create dump directories."""
     ctx.detail["dump_skip_reason"] = reason
-    return _dump_skip_kwargs(ctx, reason=reason, detail=detail, persist_marker=False)
+    return DumpKvPrepared(
+        skip=_dump_skip_kwargs(ctx, reason=reason, detail=detail),
+        persist_skip_marker=False,
+    )
 
 
 def _resolve_dump_targets(
@@ -522,7 +522,7 @@ def order_incident_actions(names: list[str]) -> list[str]:
     """Dedup then order: sync_only → dump_kv → report → other async actions.
 
     ``dump_kv`` prepare runs before ``report`` so report can record post-arm
-    ``dump_count`` / ``dump_quota_after_arm`` and any ``dump_skip_reason``.
+    ``dump_count`` and any ``dump_skip_reason``.
     """
     ordered: list[str] = []
     for name in names:

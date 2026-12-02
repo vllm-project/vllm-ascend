@@ -1247,8 +1247,7 @@ def test_dump_kv_quota_block_does_not_create_dump_tree(tmp_path, monkeypatch):
         lambda _runner: 1,
     )
     quota = MagicMock()
-    quota.try_consume.return_value = False
-    quota.reject_reason.return_value = "quota_exceeded"
+    quota.try_consume_reason.return_value = (False, "quota_exceeded")
     ctx = _dump_ctx(
         tmp_path=tmp_path,
         incident=Incident(incident_type="token_repeat", req_id="chatcmpl-x", block_ids=[0], wave=7),
