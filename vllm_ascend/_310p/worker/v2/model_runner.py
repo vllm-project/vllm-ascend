@@ -1368,6 +1368,8 @@ class NPUModelRunner310V2(NPUModelRunner):
         # TODO: Refactor 310P sampling to use Triton Dispatcher after vLLM RFC
         # #45133 lands.
         logits = self.model.compute_logits(hidden_states[input_batch.logits_indices])
+        if not vllm_version_is("0.34.0") and self.masked_token_ids is not None:
+            logits.index_fill_(-1, self.masked_token_ids, float("-inf"))
         if grammar_output is not None:
             apply_grammar_bitmask(logits, input_batch, grammar_output)
         if input_batch.num_draft_tokens == 0 or self.rejection_sampler is None:
