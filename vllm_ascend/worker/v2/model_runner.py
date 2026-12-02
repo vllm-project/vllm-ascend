@@ -61,6 +61,8 @@ from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.utils import get_uniform_decode_token_count
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.core.gdn_prefill_checkpoint_blocks import worker_checkpoint_targets
+from vllm_ascend.core.scheduler_output import checkpoint_targets
 from vllm_ascend.ascend_forward_context import (
     MoECommType,
     get_mc2_tokens_capacity,
@@ -821,6 +823,7 @@ class NPUModelRunner(GPUModelRunner):
         forward_failed = True
         with dp_coordination_context:
             d2h_retire(self, getattr(scheduler_output, "preempted_req_ids", None))
+            checkpoint_targets_token = worker_checkpoint_targets.set(checkpoint_targets(scheduler_output))
             try:
                 output = super().execute_model(
                     scheduler_output,
@@ -834,6 +837,7 @@ class NPUModelRunner(GPUModelRunner):
                 )
                 forward_failed = False
             finally:
+                worker_checkpoint_targets.reset(checkpoint_targets_token)
                 finish_execution = getattr(self.model_state, "finish_execution", None)
                 if finish_execution is not None:
                     finish_execution(failed=forward_failed)

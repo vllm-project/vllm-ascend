@@ -1250,6 +1250,12 @@ class NPUWorker(GPUWorker):
 
     def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
         """Allocate NPU KV cache with the specified kv_cache_config."""
+        # The engine resolves these after planning the cache groups. Adopt
+        # them before building GDN metadata so the worker exports every
+        # checkpoint that the scheduler reserves and publishes.
+        cache_config = self.vllm_config.cache_config
+        cache_config.hash_block_size = kv_cache_config.hash_block_size
+        cache_config.cache_hit_alignment_tokens = kv_cache_config.cache_hit_alignment_tokens
         speculator = getattr(self.model_runner, "speculator", None)
         if speculator is not None and allows_dcp_kv_interleave_auto_resolution(self.vllm_config):
             # EngineCore has published the final interleave. Sync draft config

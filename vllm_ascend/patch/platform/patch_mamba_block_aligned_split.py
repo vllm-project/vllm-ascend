@@ -35,10 +35,24 @@ hits one full page (or entirely) short.
 
 import functools
 import inspect
+import logging
+import os
+from contextvars import ContextVar
 
+from vllm.v1.core.sched import scheduler as upstream_scheduler
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.kv_cache_interface import MambaSpec, get_mamba_prefill_checkpoint_position
+from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request
 
+from vllm_ascend.core.gdn_prefill_checkpoint_blocks import (
+    GDNPrefillCheckpointGroup,
+    GDNPrefillCheckpointPlan,
+    GDNPrefillCheckpointStep,
+    checkpoint_pages,
+    gdn_checkpoint_step,
+)
+from vllm_ascend.core.scheduler_output import attach_checkpoint_targets, checkpoint_targets
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
     _skips_eagle_block_drop,
 )
@@ -56,6 +70,126 @@ _EXPECTED_PARAMETERS = (
 )
 
 _original_mamba_block_aligned_split = Scheduler._mamba_block_aligned_split
+_original_schedule = Scheduler.schedule
+_original_update = Scheduler.update_from_output
+_original_checkpoint_valid = getattr(upstream_scheduler, "is_mamba_prefill_checkpoint_valid", None)
+_candidate: ContextVar[GDNPrefillCheckpointPlan | None] = ContextVar("ascend_gdn_checkpoint_candidate", default=None)
+logger = logging.getLogger(__name__)
+
+
+def _plan_gdn_checkpoint(
+    scheduler: Scheduler, request: Request, start: int, end: int
+) -> GDNPrefillCheckpointPlan | None:
+    if (
+        gdn_checkpoint_step.get() is None
+        or not scheduler.mamba_has_prefill_checkpoint_blocks
+        or not scheduler.mamba_partial_cache_hit
+        or scheduler.vllm_config.kv_transfer_config is not None
+        or request.num_computed_tokens
+        or request.has_encoder_inputs
+        or request.shared_prefix_boundary
+        or not 0 < start < end == request.num_prompt_tokens == request.num_tokens
+    ):
+        return None
+    pages = checkpoint_pages(scheduler.kv_cache_manager)
+    if pages.take_native_retry(request.request_id):
+        return None
+    hash_size = scheduler.hash_block_size
+    alignment = scheduler.mamba_prefill_checkpoint_alignment
+    position = get_mamba_prefill_checkpoint_position(
+        end, hash_size, False, num_hash_lookahead_tokens=scheduler.num_hash_lookahead_tokens
+    )
+    block_size = scheduler.cache_config.block_size
+    if (
+        not alignment
+        or start % hash_size
+        or position % hash_size
+        or not start + hash_size <= position < end
+        or (position - start) % alignment
+        or _original_checkpoint_valid(start, end, position, hash_size, block_size, alignment)
+    ):
+        return None
+    groups = []
+    for group_id, group in enumerate(scheduler.kv_cache_config.kv_cache_groups):
+        spec = group.kv_cache_spec
+        if isinstance(spec, MambaSpec):
+            if (
+                spec.mamba_type.name != "GDN_ATTN"
+                or not spec.num_prefill_checkpoint_blocks
+                or spec.prefill_checkpoint_alignment != alignment
+            ):
+                return None
+            groups.append(GDNPrefillCheckpointGroup(group_id, spec.block_size))
+    if not groups or pages.pool.get_num_free_blocks() <= len(groups):
+        return None
+    return GDNPrefillCheckpointPlan(request.request_id, start, end, position, tuple(groups))
+
+
+@functools.wraps(_original_checkpoint_valid)
+def _checkpoint_valid(
+    query_start, query_end, checkpoint_position, hash_block_size, mamba_block_size, checkpoint_alignment
+):
+    plan = _candidate.get()
+    if plan is not None and (plan.query_start, plan.query_end, plan.position) == (
+        query_start, query_end, checkpoint_position
+    ):
+        return True
+    return _original_checkpoint_valid(
+        query_start, query_end, checkpoint_position, hash_block_size, mamba_block_size, checkpoint_alignment
+    )
+
+
+@functools.wraps(_original_schedule)
+def _schedule_with_checkpoint_pages(self: Scheduler, *args, **kwargs):
+    if not getattr(self, "mamba_partial_cache_hit", False) or not getattr(
+        self, "mamba_has_prefill_checkpoint_blocks", False
+    ):
+        return _original_schedule(self, *args, **kwargs)
+    step = GDNPrefillCheckpointStep()
+    token = gdn_checkpoint_step.set(step)
+    try:
+        output = _original_schedule(self, *args, **kwargs)
+        targets = tuple(t for t in step.targets if t.request_id in output.num_scheduled_tokens)
+        dropped = {t.request_id for t in step.targets} - {t.request_id for t in targets}
+        step.targets[:] = targets
+        if dropped:
+            pages = checkpoint_pages(self.kv_cache_manager)
+            for request_id in dropped:
+                pages.finish(request_id)
+        if targets:
+            attach_checkpoint_targets(output, targets)
+            if os.getenv("ASCEND_GDN_CHECKPOINT_TRACE") == "1":
+                logger.info(
+                    "GDN prefill checkpoint scheduled targets=%s tokens=%s copies=%s",
+                    targets, output.num_scheduled_tokens, output.kv_cache_block_copies,
+                )
+        return output
+    except BaseException:
+        if step.targets:
+            pages = checkpoint_pages(self.kv_cache_manager)
+            for request_id in dict.fromkeys(t.request_id for t in step.targets):
+                pages.finish(request_id)
+        raise
+    finally:
+        gdn_checkpoint_step.reset(token)
+
+
+@functools.wraps(_original_update)
+def _update_with_checkpoint_pages(self: Scheduler, scheduler_output, model_runner_output: ModelRunnerOutput):
+    # As for upstream deferred block free, the output confirms all writes
+    # in this step have completed.
+    targets = checkpoint_targets(scheduler_output)
+    if targets:
+        pages = checkpoint_pages(self.kv_cache_manager)
+        completed = set(model_runner_output.req_ids)
+        for request_id in dict.fromkeys(t.request_id for t in targets):
+            request = self.requests.get(request_id)
+            if request is None or request.is_finished() or request_id not in completed:
+                request = None
+            pages.finish(request_id, request)
+            if os.getenv("ASCEND_GDN_CHECKPOINT_TRACE") == "1":
+                logger.info("GDN prefill checkpoint completed request=%s published=%s", request_id, request is not None)
+    return _original_update(self, scheduler_output, model_runner_output)
 
 
 @functools.wraps(_original_mamba_block_aligned_split)
@@ -162,13 +296,23 @@ def _mamba_block_aligned_split(
     for name in drop_attrs:
         setattr(self, name, False)
     try:
-        result = _original_mamba_block_aligned_split(
-            self,
-            request,
-            num_new_tokens,
-            num_new_local_computed_tokens,
-            num_external_computed_tokens,
-        )
+        plan = None
+        if not num_external_computed_tokens:
+            plan = _plan_gdn_checkpoint(
+                self, request, num_new_local_computed_tokens, num_new_local_computed_tokens + num_new_tokens
+            )
+        token = _candidate.set(plan) if plan is not None else None
+        try:
+            result = _original_mamba_block_aligned_split(
+                self, request, num_new_tokens, num_new_local_computed_tokens, num_external_computed_tokens
+            )
+        finally:
+            if token is not None:
+                _candidate.reset(token)
+        if plan is not None and result == num_new_tokens:
+            step = gdn_checkpoint_step.get()
+            assert step is not None
+            step.plans[plan.request_id] = plan
         # A resend must recompute its last input token for logits. When the
         # prompt ends exactly on a state-page boundary, its reusable state is
         # therefore one page earlier. Materialize that checkpoint before the
@@ -201,3 +345,9 @@ if current_parameters != _EXPECTED_PARAMETERS:
     )
 
 Scheduler._mamba_block_aligned_split = _mamba_block_aligned_split
+
+
+if _original_checkpoint_valid is not None:
+    upstream_scheduler.is_mamba_prefill_checkpoint_valid = _checkpoint_valid
+    Scheduler.schedule = _schedule_with_checkpoint_pages
+    Scheduler.update_from_output = _update_with_checkpoint_pages

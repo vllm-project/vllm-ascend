@@ -19,6 +19,8 @@ from dataclasses import dataclass, replace
 import torch
 from vllm.config import VllmConfig, get_current_vllm_config_or_none
 from vllm.distributed import get_pcp_group
+from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointMetadata
+from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import AttentionCGSupport, CommonAttentionMetadata
 from vllm.v1.attention.backends.gdn_attn import (
     GDNAttentionBackend,
@@ -33,6 +35,7 @@ from vllm.v1.attention.backends.utils import (
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 
+from vllm_ascend.core.gdn_prefill_checkpoint_blocks import GDNPrefillCheckpointTarget
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin
 from vllm_ascend.ops.triton.fla.utils import (
@@ -51,6 +54,49 @@ _GDN_CUMSUM_WORKING_SET = 2**18
 # Accepted-token counts are one-based. The zero-length query segment makes
 # graph-padding rows no-ops, while 1 keeps their count valid for GDN kernels.
 _GDN_GRAPH_DUMMY_ACCEPTED_TOKEN_COUNT = 1
+
+
+def _bind_prefill_checkpoint_blocks(
+    common: CommonAttentionMetadata,
+    prefill_rows: list[int],
+    native: MambaPrefillCheckpointMetadata | None,
+    targets: dict[int, GDNPrefillCheckpointTarget],
+) -> MambaPrefillCheckpointMetadata:
+    """Bind physical destinations without changing block-table row addressing."""
+    if not targets.keys() <= set(prefill_rows):
+        raise RuntimeError("GDN prefill checkpoint target has no active prefill row")
+    device = common.query_start_loc.device
+    query_lens_all = common.query_start_loc_cpu.diff().tolist()
+    query_lens = [query_lens_all[row] for row in prefill_rows]
+    seq_lens = common.seq_lens_cpu_upper_bound
+    assert seq_lens is not None
+    offsets = list(native.offsets) if native is not None else [0] * len(prefill_rows)
+    page_ids = [NULL_BLOCK_ID] * len(prefill_rows)
+    for index, row in enumerate(prefill_rows):
+        target = targets.get(row)
+        if target is None:
+            continue
+        if target.query_end != int(seq_lens[row]) or target.query_end - target.query_start != query_lens[index]:
+            raise RuntimeError("GDN prefill checkpoint target does not match the scheduled query")
+        offset = target.position - target.query_start
+        if not 0 < offset < query_lens[index]:
+            raise RuntimeError("GDN prefill checkpoint offset outside the query")
+        if target.block_id == NULL_BLOCK_ID:
+            raise RuntimeError("GDN prefill checkpoint target has no reserved block")
+        offsets[index] = offset
+        page_ids[index] = target.block_id
+
+    checkpoint_offsets, state_indices = async_tensor_h2d(
+        [offsets, page_ids], dtype=torch.int32, device=device
+    ).unbind(0)
+    if native is not None:
+        state_indices = torch.where(state_indices != NULL_BLOCK_ID, state_indices, native.state_indices)
+    return MambaPrefillCheckpointMetadata(
+        checkpoint_offsets=checkpoint_offsets,
+        state_indices=state_indices,
+        offsets=offsets,
+        query_lens=query_lens,
+    )
 
 
 def _stable_argsort_for_npu(tensor: torch.Tensor) -> torch.Tensor:
@@ -896,6 +942,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         num_decode_draft_tokens_cpu: torch.Tensor | None = None,
         fast_build: bool = False,
         num_actual_reqs: int | None = None,
+        gdn_checkpoint_targets: dict[int, GDNPrefillCheckpointTarget] | None = None,
     ) -> GDNAttentionMetadata:
         runtime_batch = num_actual_reqs is not None
         # Normalize FIA's full-width dummy queries before slicing requests:
@@ -1172,6 +1219,8 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         checkpoint = None
         active_prefill_rows = None
         non_spec_chunked_prefill_metadata: GDNChunkedPrefillMetadata | None = None
+        if gdn_checkpoint_targets and (not num_prefills or not self._ascend_gdn_checkpoints):
+            raise RuntimeError("GDN prefill checkpoint has no eligible prefill rows")
         if num_prefills > 0:
             if spec_sequence_masks is None and num_decodes > 0:
                 assert non_spec_query_start_loc is not None
@@ -1205,9 +1254,15 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                         (prefill_query_start_loc_cpu[:1], prefill_query_start_loc_cpu[1:][live_rows])
                     )
                     prefill_query_start_loc = prefill_query_start_loc_cpu.to(query_start_loc.device, non_blocking=True)
-                checkpoint = self.checkpoint_builder.build(m, prefill_rows)
-                if checkpoint is not None:
-                    # Do not round at a boundary without a reserved cache page.
+                if not gdn_checkpoint_targets or len(gdn_checkpoint_targets) != len(prefill_rows):
+                    checkpoint = self.checkpoint_builder.build(m, prefill_rows)
+                has_native_checkpoint = checkpoint is not None
+                if gdn_checkpoint_targets:
+                    checkpoint = _bind_prefill_checkpoint_blocks(m, prefill_rows, checkpoint, gdn_checkpoint_targets)
+                if has_native_checkpoint and checkpoint is not None:
+                    # Native rows can point to null pages. Dedicated destinations
+                    # are validated before transfer and already have zero offsets
+                    # for any row without a checkpoint.
                     checkpoint.checkpoint_offsets.masked_fill_(checkpoint.state_indices == NULL_BLOCK_ID, 0)
             if self._USE_COMMON_KERNEL_METADATA:
                 non_spec_chunked_prefill_metadata = _build_non_spec_chunked_prefill_metadata(
@@ -1807,6 +1862,7 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         num_decode_draft_tokens_cpu: torch.Tensor | None = None,
         fast_build: bool = False,
         num_actual_reqs: int | None = None,
+        gdn_checkpoint_targets: dict[int, GDNPrefillCheckpointTarget] | None = None,
     ) -> GDNAttentionMetadata:
         self._ensure_conv_index_buffers()
         self._ensure_conv_output_buffer()
@@ -1817,6 +1873,7 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
             num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
             fast_build=fast_build,
             num_actual_reqs=num_actual_reqs,
+            gdn_checkpoint_targets=gdn_checkpoint_targets,
         )
         metadata.pcp_context = getattr(common_attn_metadata, "pcp_context", None)
         return metadata
