@@ -77,6 +77,7 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, target_attn_groups_without_draft_flashmla
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
+from vllm_ascend.attention.utils import has_requests_to_run_as_prefill
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
@@ -145,6 +146,7 @@ from vllm_ascend.worker.v2.kvpp import KVPPRuntime
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.pp_transport import resolve_spec_pp_support
 from vllm_ascend.worker.v2.spec_decode import init_speculator
+from vllm_ascend.worker.v2.spec_decode.dspark.speculator import AscendDSparkSpeculator
 from vllm_ascend.worker.v2.states import AscendRequestState
 from vllm_ascend.worker.v2.utils import (
     AscendV2KVBlockZeroer,
@@ -425,7 +427,19 @@ class NPUModelRunner(GPUModelRunner):
 
         state = self.execute_model_state
         self._lmhead_pad_size = self._get_lmhead_pad_size(state) if state is not None and lmhead_tp_enable() else None
-        output = super().sample_tokens(grammar_output)
+        pcp_manager = self.pcp_manager
+        if pcp_manager is not None:
+            pcp_manager.compact_sampling_enabled = (
+                state is not None
+                and state.hidden_states is not None
+                and self._can_use_compact_pcp_sampling(state)
+                and pcp_manager.prepare_sample_restore(state.hidden_states.shape[0])
+            )
+        try:
+            output = super().sample_tokens(grammar_output)
+        finally:
+            if pcp_manager is not None:
+                pcp_manager.compact_sampling_enabled = False
         d2h_record_source_ready(self)
         self._lmhead_pad_size = None
         # Close the per-step msprobe dump cycle on the normal last-PP-rank
@@ -1292,25 +1306,77 @@ class NPUModelRunner(GPUModelRunner):
                 pad_size = min(pad_size, int(dp_sync.num_tokens_across_dp.max().item()))
         return pad_size
 
+    def _can_use_compact_pcp_sampling(self, state) -> bool:
+        """Only sampling may consume the compact main-state layout.
+
+        DSpark uses full auxiliary states for context; keep their restoration.
+        Other speculators can consume full main states and remain unchanged.
+        """
+        manager = self.pcp_manager
+        worker = self.prompt_logprobs_worker
+        if (
+            state is None
+            or state.hidden_states is None
+            or state.hidden_states.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+            or not self.is_last_pp_rank
+            or self.use_pp
+            or manager is None
+            or manager.dcp_world_size != 1
+            or manager._hidden_restore_idx is None
+            or manager._is_draft_prefill_sharded
+            or self.batch_sharder is not None
+            or lmhead_tp_enable()
+            or worker is None
+            or worker.token_id_scores
+            or self.adaptive_verification is not None
+        ):
+            return False
+        ordinary = (
+            self.speculative_config is None
+            and self.speculator is None
+            and self.num_speculative_steps == 0
+            and state.aux_hidden_states is None
+        )
+        dspark = (
+            type(self.speculator) is AscendDSparkSpeculator
+            and self.speculative_config is not None
+            and self.speculative_config.method == "dspark"
+            and bool(state.aux_hidden_states)
+        )
+        batch = manager.global_batch
+        num_logits = batch.logits_indices.numel()
+        return bool(
+            (ordinary or dspark)
+            and batch.has_prefill
+            and has_requests_to_run_as_prefill(batch)
+            and not batch.is_dummy
+            and num_logits > 0
+            and not np.any(worker.uses_prompt_logprobs[batch.idx_mapping_np[: batch.num_reqs]])
+        )
+
     def sample(self, hidden_states, input_batch, grammar_output):
-        """Override GPUModelRunner.sample for lmhead TP: every rank must feed
-        compute_logits the same row count — pad up to ``_lmhead_tp_max_num_logits()``
-        and trim back; prompt_logprobs stays unsupported (same as V1)."""
-        if not lmhead_tp_enable():
+        """Consume compact PCP logits rows, or pad full states for lmhead TP."""
+        compact = self.pcp_manager is not None and self.pcp_manager.compact_sampling_enabled
+        if not lmhead_tp_enable() and not compact:
             return super().sample(hidden_states, input_batch, grammar_output)
 
-        num_logits = input_batch.logits_indices.shape[0]
-        capacity = getattr(self, "_lmhead_pad_size", None) or self._lmhead_tp_max_num_logits()
-        # V1-style index pad: pad a private copy of the indices (input_batch keeps
-        # the real ones; the V2 sampler gathers penalties by them) so one gather
-        # feeds compute_logits the capacity rows; zero entries gather row 0.
-        sample_indices = lmhead_tp_pad_rows(
-            input_batch.logits_indices,
-            capacity,
-            "max_num_reqs * decode_query_len",
-        )
-        logits = self.model.compute_logits(hidden_states[sample_indices])
-        logits = logits[:num_logits]
+        if compact:
+            # Main states already follow logits order; keep the global batch
+            # metadata unchanged for grammar, penalties and rejection sampling.
+            logits = self.model_state.compute_sample_logits(hidden_states)
+        else:
+            num_logits = input_batch.logits_indices.shape[0]
+            capacity = getattr(self, "_lmhead_pad_size", None) or self._lmhead_tp_max_num_logits()
+            # V1-style index pad: pad a private copy of the indices (input_batch keeps
+            # the real ones; the V2 sampler gathers penalties by them) so one gather
+            # feeds compute_logits the capacity rows; zero entries gather row 0.
+            sample_indices = lmhead_tp_pad_rows(
+                input_batch.logits_indices,
+                capacity,
+                "max_num_reqs * decode_query_len",
+            )
+            logits = self.model.compute_logits(hidden_states[sample_indices])
+            logits = logits[:num_logits]
 
         # A diffusion prefill has no logit rows even when a bitmask row arrived.
         if grammar_output is not None and logits.shape[0] > 0:
