@@ -36,6 +36,7 @@ from vllm_ascend.observability.runtime_guard.rank_gate import (
     runner_pp_rank,
     runner_tp_rank,
 )
+from vllm_ascend.observability.runtime_guard.state import request_row_index, request_state_index
 
 logger = init_logger_ascend(__name__)
 
@@ -160,6 +161,8 @@ def write_kv_dump_request_info(
     wave: int | None = None,
     block_ids: list[int] | None = None,
     manager_block_ids_by_group: list[list[int]] | None = None,
+    dump_block_table_wave: int | None = None,
+    dump_block_table_end_wave: int | None = None,
     tokenizer: Any | None = None,
     save_sensitive_info: bool = False,
     decode_token_ids: bool = True,
@@ -203,6 +206,9 @@ def write_kv_dump_request_info(
     }
     if manager_block_ids_by_group is not None:
         payload["manager_block_ids_by_group"] = manager_block_ids_by_group
+        payload["dump_block_table_wave"] = dump_block_table_wave
+        if dump_block_table_end_wave is not None:
+            payload["dump_block_table_end_wave"] = dump_block_table_end_wave
     try:
         out_dir.mkdir(parents=True, exist_ok=True)
         path.write_text(dumps_report_json(payload, indent=2) + "\n", encoding="utf-8")
@@ -252,8 +258,8 @@ def block_ids_for_request(
     callers never silently receive manager-granularity ids.
 
     MRV2 clears ``execute_model_state`` at the start of ``sample_tokens``, so
-    end-of-wave dump often has no live ``input_batch``. Fall back to persistent
-    ``req_states`` + ``runner.block_tables`` (BUG-4).
+    end-of-wave dump often has no live ``input_batch``. Resolve the owner
+    through persistent ``req_states`` when available.
     """
     if not req_id:
         return []
@@ -274,42 +280,19 @@ def block_ids_for_request(
                 ratio, _unknown = _blocks_per_kv_block_for_group(runner, kv_cache_group)
                 return expand_manager_block_ids(parsed, ratio)
 
-    if input_batch is None:
-        # V2: runner.input_batch stays None; prefer execute_model_state batch
-        # while it still exists (pre-sample / mid-execute).
-        input_batch = _runner_input_batch(runner)
-
-    if input_batch is not None:
-        idx = req_idx
-        # Negative markers mean "unknown"; look up by req_id.
-        if idx is not None and int(idx) < 0:
-            idx = None
-        if idx is None:
-            mapping = getattr(input_batch, "req_id_to_index", None)
-            if isinstance(mapping, dict) and req_id in mapping:
-                idx = int(mapping[req_id])
-            else:
-                req_ids = list(getattr(input_batch, "req_ids", None) or [])
-                try:
-                    idx = req_ids.index(req_id)
-                except ValueError:
-                    idx = None
-        if idx is not None:
-            # ModelRunner V2: batch row → persistent state index → block_tables
-            # (already kernel-addressed). No MRV1 host-mirror table read.
-            got = _block_ids_from_v2_block_tables(
-                runner,
-                state_idx=_state_idx_from_batch(input_batch, int(idx)),
-                manager_ids=manager_ids,
-                kv_cache_group=kv_cache_group,
-            )
-            if got:
-                return got
-
-    # Post-sample MRV2: no input_batch; resolve via req_states slot.
+    # The block table is indexed by the current persistent state slot. An old
+    # batch can still name a finished request after its slot has been reused.
+    req_states = getattr(runner, "req_states", None)
+    if isinstance(getattr(req_states, "req_id_to_index", None), dict):
+        state_idx = request_state_index(req_states, req_id)
+    else:
+        if input_batch is None:
+            input_batch = _runner_input_batch(runner)
+        idx = request_row_index(input_batch, req_id, req_idx)
+        state_idx = _state_idx_from_batch(input_batch, idx) if idx is not None else None
     return _block_ids_from_v2_block_tables(
         runner,
-        state_idx=_state_idx_from_req_states(runner, req_id),
+        state_idx=state_idx,
         manager_ids=manager_ids,
         kv_cache_group=kv_cache_group,
     )
@@ -333,17 +316,6 @@ def _state_idx_from_batch(input_batch: Any, batch_idx: int) -> int | None:
         return None
 
 
-def _state_idx_from_req_states(runner: Any, req_id: str) -> int | None:
-    req_states = getattr(runner, "req_states", None)
-    id_map = getattr(req_states, "req_id_to_index", None) if req_states is not None else None
-    if not isinstance(id_map, dict) or req_id not in id_map:
-        return None
-    try:
-        return int(id_map[req_id])
-    except (TypeError, ValueError):
-        return None
-
-
 def _block_ids_from_v2_block_tables(
     runner: Any,
     *,
@@ -357,7 +329,7 @@ def _block_ids_from_v2_block_tables(
     ``blocks_per_kv_block``). Current main keeps manager-granularity rows, so
     expand with the same R used for ``requests[].block_ids``.
     """
-    if state_idx is None:
+    if state_idx is None or state_idx < 0:
         return []
     block_tables = getattr(runner, "block_tables", None)
     if block_tables is None:
@@ -380,14 +352,14 @@ def _block_ids_from_v2_block_tables(
         return []
     # Attribute present ⇒ table already kernel-expanded (_310p / older paths).
     if getattr(block_tables, "blocks_per_kv_block", None) is not None:
-        return _manager_ids_from_pages(runner, ids, kv_cache_group) if manager_ids else ids
+        return manager_ids_from_pages(runner, ids, kv_cache_group) if manager_ids else ids
     if manager_ids:
         return ids
     ratio, _unknown = _blocks_per_kv_block_for_group(runner, kv_cache_group)
     return expand_manager_block_ids(ids, ratio)
 
 
-def _manager_ids_from_pages(runner: Any, pages: list[int], gid: int) -> list[int]:
+def manager_ids_from_pages(runner: Any, pages: list[int], gid: int) -> list[int]:
     ratio, _ = _blocks_per_kv_block_for_group(runner, gid)
     return [page // ratio for page in pages[::ratio]] if ratio > 1 else list(pages)
 
@@ -406,7 +378,7 @@ def request_manager_blocks(
     """Freeze one manager row per group. A supplied group-0 row is already in kernel pages."""
     groups = getattr(getattr(runner, "kv_cache_config", None), "kv_cache_groups", None)
     group0 = (
-        _manager_ids_from_pages(runner, group0_pages, 0)
+        manager_ids_from_pages(runner, group0_pages, 0)
         if group0_pages
         else block_ids_for_request(runner, req_id, req_idx, manager_ids=True)
     )
@@ -785,12 +757,7 @@ class KvCacheReader:
         self._runner = runner
 
     def _kv_sources(self) -> list[tuple[str, Any]]:
-        """Prefer dict/tuple KV (preserves C8/TQ4 part names) over flattened list.
-
-        Ascend binds a flattened ``runner.kv_caches`` list for attention kernels.
-        ``compilation_config.static_forward_context[layer].kv_cache`` still holds
-        the original tensor or ``(k, v[, scale…])`` tuple per logical layer.
-        """
+        """Use bound layer caches and fill missing layers from the runner's named caches."""
         runner = self._runner
         ctx = None
         try:
@@ -798,8 +765,8 @@ class KvCacheReader:
             ctx = getattr(cfg, "static_forward_context", None) if cfg is not None else None
         except Exception:
             ctx = None
+        rebuilt: dict[str, Any] = {}
         if isinstance(ctx, dict) and ctx:
-            rebuilt: dict[str, Any] = {}
             for layer_name, module in ctx.items():
                 kv = getattr(module, "kv_cache", None)
                 if kv is None:
@@ -807,34 +774,34 @@ class KvCacheReader:
                 # Some bindings store a list of virtual-engine caches; take [0].
                 if isinstance(kv, list) and kv and not isinstance(kv[0], torch.Tensor):
                     # list of tuples / tensors per VE
-                    first = kv[0] if kv else None
-                    if first is not None:
-                        rebuilt[str(layer_name)] = first
+                    kv = kv[0]
                 elif isinstance(kv, list) and kv and isinstance(kv[0], torch.Tensor):
-                    rebuilt[str(layer_name)] = tuple(kv) if len(kv) > 1 else kv[0]
-                else:
+                    kv = tuple(kv) if len(kv) > 1 else kv[0]
+                parts = kv if isinstance(kv, (list, tuple)) else (kv,)
+                if any(isinstance(t, torch.Tensor) and t.numel() for t in parts):
                     rebuilt[str(layer_name)] = kv
-            if rebuilt:
-                flat = getattr(runner, "kv_caches", None)
-                flat_n = len(flat) if isinstance(flat, (list, dict)) else 0
-                ctx_n = len(rebuilt)
-                # Flattened bind may pack C8 parts as separate list entries, so
-                # unequal counts are expected for some layouts — still surface
-                # the coverage change so a silent layer drop is visible.
-                if flat_n and flat_n != ctx_n:
-                    logger.warning_once(
-                        "[runtime_guard dump_kv] static_forward_context has %s "
-                        "layers with kv_cache; runner.kv_caches has %s entries — "
-                        "dump uses forward_context only (layers missing from "
-                        "context will be omitted)",
-                        ctx_n,
-                        flat_n,
-                    )
-                return [("static_forward_context", rebuilt)]
-
         kv = getattr(runner, "kv_caches", None)
-        if isinstance(kv, dict) and kv:
-            return [("kv_caches", kv)]
+        by_layer = getattr(runner, "kv_caches_by_layer", None)
+        sources = [("static_forward_context", rebuilt)] if rebuilt else []
+        seen = set(rebuilt)
+        for source, registry in (("kv_caches_by_layer", by_layer), ("kv_caches", kv)):
+            if isinstance(registry, dict):
+                missing = {name: cache for name, cache in registry.items() if name not in seen and cache is not None}
+                if missing:
+                    sources.append((source, missing))
+                    seen.update(missing)
+        if sources:
+            if rebuilt and not isinstance(by_layer, dict) and isinstance(kv, list) and kv and len(kv) != len(seen):
+                # Flattening can produce several entries per layer. Their positions
+                # cannot safely identify any additional draft layers.
+                logger.warning_once(
+                    "[runtime_guard dump_kv] static_forward_context has %s layers with kv_cache; "
+                    "%s named layers in total, runner.kv_caches has %s flat entries; using named layers",
+                    len(rebuilt),
+                    len(seen),
+                    len(kv),
+                )
+            return sources
         if isinstance(kv, list) and kv:
             return [("kv_caches", kv)]
         return []

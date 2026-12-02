@@ -394,6 +394,10 @@ def test_sparse_mla_full_forward_uses_real_rows_and_latent_values(graph_mode, em
     assert not impl.supports_dense_mha_prefill
     output = torch.full((padded_tokens, output_dim), 123.0)
 
+    def save_after_output_projection(layer_name, _kv_cache):
+        assert layer_name == impl.layer_name
+        assert len(output_proj.calls) == 1
+
     with (
         patch.object(indexer, "prepare_pcp_hidden", prepare_pcp_hidden, create=True),
         patch.object(
@@ -419,8 +423,12 @@ def test_sparse_mla_full_forward_uses_real_rows_and_latent_values(graph_mode, em
         patch.object(sparse_mla, "attention_transfer_window"),
         patch.object(sparse_mla, "flash_attention_gate", side_effect=lambda x, gate: x.mul_(torch.sigmoid(gate))),
         patch.object(sparse_mla, "wait_for_kv_layer_from_connector"),
-        patch.object(sparse_mla, "notify_kv_cache_written"),
-        patch.object(sparse_mla, "maybe_save_kv_layer_to_connector"),
+        patch.object(sparse_mla, "notify_kv_cache_written", create=True) as notify,
+        patch.object(
+            sparse_mla,
+            "maybe_save_kv_layer_to_connector",
+            side_effect=save_after_output_projection,
+        ) as save,
         patch.object(
             sparse_mla,
             "torch_npu",
@@ -440,6 +448,9 @@ def test_sparse_mla_full_forward_uses_real_rows_and_latent_values(graph_mode, em
             output=output,
         )
     assert prepare_pcp_hidden.call_count == int(prefetch)
+    # PD cache-ready notification is independent of the layer-end Store PUT.
+    notify.assert_called_once_with(impl.layer_name)
+    save.assert_called_once()
 
     real_hidden = hidden_states[:num_tokens]
     # Graph mode projects the full padded batch; preserve its FP32 rounding
@@ -599,15 +610,22 @@ def test_nope_pcp_forward_preserves_collective_rows_on_empty_and_uneven_ranks(
         impl.begin_gate = MagicMock(return_value=MagicMock(return_value=finish_gate))
     impl._v_up_proj = lambda value: value
     impl.o_proj = None
-    impl._finalize_o_proj = MagicMock(side_effect=lambda value, output: output.copy_(value))
+
+    def project_output(value, output):
+        trace.append("O-proj")
+        output.copy_(value)
+
+    impl._finalize_o_proj = MagicMock(side_effect=project_output)
     with (
         patch.object(
             sparse_mla, "get_forward_context", return_value=SimpleNamespace(cudagraph_runtime_mode=graph_mode)
         ),
         patch.object(sparse_mla, "wait_for_kv_layer_from_connector"),
-        patch.object(sparse_mla, "notify_kv_cache_written"),
+        patch.object(sparse_mla, "notify_kv_cache_written", create=True) as notify,
         patch.object(sparse_mla, "attention_transfer_window"),
-        patch.object(sparse_mla, "maybe_save_kv_layer_to_connector"),
+        patch.object(
+            sparse_mla, "maybe_save_kv_layer_to_connector", side_effect=lambda *_args: trace.append("save")
+        ) as save,
         patch.object(sparse_mla, "flash_attention_gate"),
     ):
         output = torch.empty_like(hidden)
@@ -618,6 +636,10 @@ def test_nope_pcp_forward_preserves_collective_rows_on_empty_and_uneven_ranks(
     assert impl.exec_kv.call_args.kwargs == {"defer_wait": True}
     assert impl.fused_qkv_a_proj.call_args.args[0].shape[0] == 4
     impl._finalize_o_proj.assert_called_once()
+    # PD cache-ready notification is independent of the layer-end Store PUT.
+    notify.assert_called_once_with(impl.layer_name)
+    save.assert_called_once()
+    assert trace[-2:] == ["O-proj", "save"]
     assert impl._finalize_o_proj.call_args.args[0].shape[0] == 4
     if has_indexer:
         assert impl.indexer.call_args.kwargs["compute_topk"] == (actual_tokens > 0)
@@ -660,7 +682,7 @@ def test_sfa_oproj_tp_aligns_uneven_and_idle_owners(monkeypatch, graph_mode, gat
         "apply",
         lambda self, layer, x, bias=None: torch.nn.functional.linear(x, layer.weight, bias),
     )
-    for hook in ("wait_for_kv_layer_from_connector", "notify_kv_cache_written", "maybe_save_kv_layer_to_connector"):
+    for hook in ("wait_for_kv_layer_from_connector", "maybe_save_kv_layer_to_connector"):
         monkeypatch.setattr(sparse_mla, hook, lambda *args: None)
     monkeypatch.setattr(sparse_mla, "attention_transfer_window", nullcontext)
 

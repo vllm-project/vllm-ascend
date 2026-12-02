@@ -104,6 +104,10 @@
     | Qwen3-Reranker  | 🔴 | FP16 | Atlas 300I Duo |🟡| [Qwen3-Reranker](../../tutorials/models/Qwen3-Reranker.md) |
     | Qwen3-VL-Reranker | 🔴 | FP16 | Atlas 300I Duo |🔵| [Qwen3-VL-Reranker](../../tutorials/models/Qwen3-VL-Reranker.md) |
 
+## Structured Decisions Models
+
+- [Structured Decisions Models](structured_decisions_models.md)
+
 ## Multimodal Language Models
 
 === "950PR&950DT Products"
