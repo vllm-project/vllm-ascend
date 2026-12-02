@@ -1,6 +1,0 @@
-pr: 23730
-entries:
-  - category: documentation
-    text: Added Ascend Atlas A3 recipes for Qwen3-VL-Dense 8B/32B BF16 single-node serve.
-    model: Qwen3-VL-Dense
-    hardware: ['A3']

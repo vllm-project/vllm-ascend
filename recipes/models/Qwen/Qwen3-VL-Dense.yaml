@@ -9,10 +9,10 @@ meta:
   provider: "Qwen"
   description: "Qwen3-VL dense VLMs (8B/32B) on Ascend — A3 BF16 verified with vLLM Ascend 0.23.0."
   date_added: "2026-10-19"
-  date_updated: "2026-11-30"
+  date_updated: "2026-12-02"
   tasks:
     - multimodal
-  performance_headline: "A3 8B/32B BF16 image smoke PASS (TONGYI Qwen)"
+  performance_headline: "A3 BF16 image-text serving for Qwen3-VL 8B (TP1) and 32B (TP2)"
   default_hardware: ascend_910c
   hardware:
     ascend_910c: verified
@@ -59,7 +59,7 @@ variants:
   vl_32b:
     model_id: "Qwen/Qwen3-VL-32B-Instruct"
     precision: bf16
-    vram_minimum_gb: 64
+    vram_minimum_gb: 77
     description: "BF16 Qwen3-VL-32B-Instruct TP=2 on Ascend 910C"
     supported_hardware: [ascend_910c]
     tp: 2
@@ -80,9 +80,6 @@ guide: |
   Dense Qwen3-VL Instruct models (8B / 32B) for image-text chat on Ascend NPUs.
   Verified image smoke returns content mentioning `TONGYI Qwen` on Atlas A3 BF16
   (8B TP1 / 32B TP2). A5 / 950DT W8A8 paths are deferred until weights are fixed.
-
-  Downstream Ascend EN/ZH recipes (merged):
-  https://github.com/vllm-ascend/vllm-ascend-recipes/pull/118
 
   ## Launch (A3, 8B BF16)
 
@@ -135,5 +132,3 @@ guide: |
   ## References
 
   - [Tutorial](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Qwen-VL-Dense.html)
-  - Downstream PR: https://github.com/vllm-ascend/vllm-ascend-recipes/pull/118
-  - Closed wrong-repo upstream: https://github.com/vllm-project/recipes/pull/1150
