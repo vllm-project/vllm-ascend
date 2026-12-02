@@ -276,7 +276,12 @@ class AscendW8A8DynamicFusedMoEMethod(AscendMoEScheme):
         layer.w2_weight.data = layer.w2_weight.data.transpose(1, 2).contiguous()
         # TODO(zzzzwwjj): Currently, `torch_npu.npu_grouped_matmul_swiglu_quant`
         # can only support weight nz.
-        if self.quant_type == QuantType.W8A8:
+        # The cast stays with the branch that consumes the whole tensor. The per-expert
+        # (EPLB) branch below clones first and casts each expert, because clone() only
+        # accepts ND tensors - an internal-format tensor cannot be cloned on Ascend 950
+        # ("current operator ... ::clone do not support internal format").
+        nz_weights = self.quant_type == QuantType.W8A8
+        if nz_weights and not self.use_expert_weight_list:
             layer.w13_weight.data = torch_npu.npu_format_cast(layer.w13_weight.data, ACL_FORMAT_FRACTAL_NZ)
             layer.w2_weight.data = torch_npu.npu_format_cast(layer.w2_weight.data, ACL_FORMAT_FRACTAL_NZ)
         layer.w13_weight_scale.data = layer.w13_weight_scale.data.view(layer.w13_weight_scale.data.shape[0], -1)
@@ -292,8 +297,18 @@ class AscendW8A8DynamicFusedMoEMethod(AscendMoEScheme):
             layer.fused_w2_scale_bias = [torch.tensor([], dtype=torch.float32)]
 
         if self.use_expert_weight_list:
-            layer.w13_weight_list = [weight.clone() for weight in layer.w13_weight.data.unbind(dim=0)]
-            layer.w2_weight_list = [weight.clone() for weight in layer.w2_weight.data.unbind(dim=0)]
+            if nz_weights:
+                layer.w13_weight_list = [
+                    torch_npu.npu_format_cast(weight.clone(), ACL_FORMAT_FRACTAL_NZ)
+                    for weight in layer.w13_weight.data.unbind(dim=0)
+                ]
+                layer.w2_weight_list = [
+                    torch_npu.npu_format_cast(weight.clone(), ACL_FORMAT_FRACTAL_NZ)
+                    for weight in layer.w2_weight.data.unbind(dim=0)
+                ]
+            else:
+                layer.w13_weight_list = [weight.clone() for weight in layer.w13_weight.data.unbind(dim=0)]
+                layer.w2_weight_list = [weight.clone() for weight in layer.w2_weight.data.unbind(dim=0)]
             layer.w13_weight_scale_fp32_list = [
                 weight.clone() for weight in layer.w13_weight_scale_fp32.data.unbind(dim=0)
             ]

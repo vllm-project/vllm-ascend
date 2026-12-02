@@ -283,3 +283,27 @@ class TestAscendW8A8FusedMoEMethod(TestBase):
 
         # The non-fused activation path still consumes the fp32 scale copy.
         self.assertTrue(hasattr(layer, "w13_weight_scale_fp32"))
+
+    @patch("torch_npu.npu_format_cast")
+    @patch("vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.get_ascend_config")
+    def test_process_weights_after_loading_eplb_casts_per_expert(self, mock_get_config, mock_format_cast):
+        # Regression guard: the whole-tensor NZ cast used to run before the expert weight
+        # lists were built, so every element came from clone()ing an internal-format
+        # tensor, which Ascend 950 rejects ("clone do not support internal format").
+        mock_config = MagicMock()
+        mock_config.enable_fused_mc2 = 1
+        mock_get_config.return_value = mock_config
+        self.quant_method.use_expert_weight_list = True
+        mock_format_cast.side_effect = lambda weight, *args, **kwargs: weight
+        layer = create_moe_layer(
+            num_experts=self.num_experts, hidden_size=self.hidden_size, intermediate_size=self.intermediate_size
+        )
+
+        self.quant_method.process_weights_after_loading(layer)
+
+        # One cast per expert per weight, each on a 2-D slice, never on the whole tensor.
+        self.assertEqual(mock_format_cast.call_count, 2 * self.num_experts)
+        shapes = [call.args[0].shape for call in mock_format_cast.call_args_list]
+        self.assertTrue(all(len(shape) == 2 for shape in shapes), shapes)
+        self.assertEqual(len(layer.w13_weight_list), self.num_experts)
+        self.assertEqual(len(layer.w2_weight_list), self.num_experts)
