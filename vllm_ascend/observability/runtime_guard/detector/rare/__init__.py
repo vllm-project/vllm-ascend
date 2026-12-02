@@ -13,7 +13,24 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""CPU rare_chars algorithm (numpy). Adapted from self_evolving_inference_detector."""
+"""Vendored rare_chars (rc4) algorithm package for Runtime Guard.
+
+Provenance: adapted from
+https://github.com/RinshannKaihou/self_evolving_inference_detector
+(package v35_detector 0.4.0; research commit 5118334 for rc4).
+Upstream license must be verified Apache-2.0-compatible before merge;
+record the result here when confirmed.
+
+Doc references kept verbatim inside vendored sources (``DESIGN.md §17``
+/ ``§24``, ``runs/explore/rc3_report.md`` / ``rc4_report.md``) point at
+the upstream repository, not this tree.
+
+Frozen artifacts and SHA-256 (enforced by
+tests/ut/runtime_guard/test_rare_artifacts_hashes.py):
+  tables/rare_gb.npz  a8a3e40fe7ba9764292c71c9099cab207f488741ad226ce30864a3408f7af018
+  rare.json           a7e3a3a7060e5713d0a9e132d809939ad861687f30555d0f104ee45073088222
+  rare_feed_native.c  c85a5bb29be6b3e83b3247f398e45064f835aafa89c8d9175a7b66be52045320
+"""
 
 from __future__ import annotations
 
