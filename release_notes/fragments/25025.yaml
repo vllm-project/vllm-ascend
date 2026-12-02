@@ -1,0 +1,4 @@
+pr: 25025
+entries:
+  - category: bugfix
+    text: Backport the GLM (glm_moe_dsa) SFA cache-view unification from main (#22440) — one descriptor allocation with contiguous NoPE/RoPE component planes per layer — addressing the GLM-5.2 decode-only precision loss reported on this lane.
