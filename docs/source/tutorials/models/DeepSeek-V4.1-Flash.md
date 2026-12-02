@@ -3028,29 +3028,14 @@ for your hardware and deployment mode.
 - Standard 1P1D on [A3](#deepseek-v41-a3-prefill) or [950DT](#deepseek-v41-950dt-prefill).
 - Memcache 1P1D on [A3](#deepseek-v41-a3-memcache-prefill) or [950DT](#deepseek-v41-950dt-memcache-prefill).
 
-In the `vllm serve` command, add the options for your hardware immediately
-after the existing `--enable-expert-parallel` flag.
-
-**A3**
+For both A3 and 950DT, add the following options in the `vllm serve` command
+immediately after the existing `--enable-expert-parallel` flag.
 
 ```shell
 --enable-eplb \
 --eplb-config '{
     "window_size": 100,
     "step_interval": 200,
-    "policy": "stair",
-    "num_redundant_experts": 16,
-    "communicator": "torch_gloo"
-}' \
-```
-
-**950DT**
-
-```shell
---enable-eplb \
---eplb-config '{
-    "window_size": 64,
-    "step_interval": 128,
     "policy": "stair",
     "num_redundant_experts": 16,
     "communicator": "torch_gloo"
