@@ -36,10 +36,12 @@ Numeric FT_*/IN_* ids: ``detector/rare/rare_enums.py`` parses ``rare_feed_native
 
 from __future__ import annotations
 
+import hashlib
 import json
 import threading
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -74,6 +76,15 @@ def _load_rare_algo_config() -> tuple[dict[str, Any], str, bool]:
     think_end = str(cfg.get("think_end", "auto"))
     alert_monitor = bool(cfg.get("alert_monitor", False))
     return cfg, think_end, alert_monitor
+
+
+def _rare_cfg_fingerprint() -> str:
+    """G3: content fingerprint of rare.json so algorithm edits rebind the engine."""
+    try:
+        blob = Path(CONFIG_RARE).read_bytes()
+    except OSError:
+        return "?"
+    return hashlib.blake2b(blob, digest_size=8).hexdigest()
 
 
 def last_sampled_token_ids(sampled_token_ids: torch.Tensor) -> torch.Tensor:
@@ -497,20 +508,53 @@ class RareCharsDetector(ConfigBackedDetector):
             exc,
         )
 
+    def _note_feed_failure(self, exc: BaseException) -> None:
+        """G7: count consecutive runtime feed failures; latch past 32.
+
+        Warmup failures latch immediately, but a persistent runtime failure
+        (native mismatch, corrupted arena) used to spam a warning every step
+        while detection silently went inert. Consecutive failures now
+        escalate to the same fail-closed latch.
+        """
+        self._feed_fail += 1
+        if self._feed_fail >= 32:
+            self._mark_warmup_failed(exc)
+        else:
+            logger.warning(
+                "[runtime_guard: rare_chars] feed failed (%d consecutive): %s",
+                self._feed_fail,
+                exc,
+            )
+
     def warmup(self, tokenizer: Any | None = None) -> None:
         """Build the rare table from the served tokenizer (model warmup)."""
         self.refresh_from_config()
         if not self._enabled or self._session.warmup_failed:
             return
         try:
+            # G6: the slow half (tokenizer load, table build, engine
+            # construction incl. npz reads / QuickScorer build) runs outside
+            # ``_lock`` so a hot-enable first feed cannot stall
+            # clear_finished / finish on the output path for seconds.
+            built, engine, corpus_key, think_end_id, think_end_cfg, alert_monitor = (
+                self._build_table_unlocked(tokenizer)
+            )
             with self._lock:
-                self._warmup_locked(tokenizer)
+                self._install_table_locked(
+                    built,
+                    engine,
+                    corpus_key,
+                    think_end_id,
+                    think_end_cfg,
+                    alert_monitor,
+                )
         except Exception as exc:
             with self._lock:
                 self._mark_warmup_failed(exc)
             raise
 
-    def _warmup_locked(self, tokenizer: Any | None) -> None:
+    def _build_table_unlocked(self, tokenizer: Any | None) -> tuple[Any, ...]:
+        """Slow, lock-free half of warmup: returns table, engine and knobs."""
         if tokenizer is None:
             from vllm_ascend.observability.runtime_guard.io import load_model_tokenizer
 
@@ -518,17 +562,49 @@ class RareCharsDetector(ConfigBackedDetector):
         if tokenizer is None:
             raise RuntimeError("rare_chars warmup needs a served tokenizer")
         built = build_from_tokenizer(tokenizer)
-        self._session.corpus_key = register_rare_table(_SERVED_TABLE_KEY, built)
+        # G3: fingerprint the built table so a rebuild (new tokenizer / edited
+        # rare.json) always yields a new corpus key. The old constant key made
+        # _ensure_engine_locked silently reuse the stale native engine bound
+        # to the previous table's buffers.
+        fp = hashlib.blake2b(
+            built["rcls"].tobytes()
+            + built["boff"].tobytes()
+            + built["bflat"][: 1 << 20].tobytes(),
+            digest_size=8,
+        ).hexdigest()
+        corpus_key = register_rare_table(f"{_SERVED_TABLE_KEY}:{fp}", built)
+        _cfg, think_end_cfg, alert_monitor = _load_rare_algo_config()
+        think_end_id = resolve_think_end_id(tokenizer, think_end_cfg)
+        engine = RareDetector(corpus_key, _cfg, think_end=think_end_id)
+        return built, engine, corpus_key, think_end_id, think_end_cfg, alert_monitor
+
+    def _install_table_locked(
+        self,
+        built: Any,
+        engine: RareDetector,
+        corpus_key: str,
+        think_end_id: int | None,
+        think_end_cfg: str,
+        alert_monitor: bool,
+    ) -> None:
+        """Fast, locked half of warmup: install fields and rebind rows."""
+        self._session.corpus_key = corpus_key
+        self._think_end_cfg = think_end_cfg
+        self._alert_monitor = alert_monitor
+        self._think_end_id = think_end_id
+        self._session.rebind_rows(engine, self._engine_key_locked())
         logger.info(
             "[runtime_guard: rare_chars] built table vocab=%s partial=%s key=%s",
             len(built["rcls"]),
             int(built["u8"].sum()),
-            self._session.corpus_key,
+            corpus_key,
         )
-        _cfg, self._think_end_cfg, self._alert_monitor = _load_rare_algo_config()
-        self._think_end_id = resolve_think_end_id(tokenizer, self._think_end_cfg)
-        self._ensure_engine_locked(_cfg)
         self._session.mark_ready()
+
+    def _engine_key_locked(self) -> tuple[Any, ...]:
+        if self._session.algo_fp is None:
+            self._session.algo_fp = _rare_cfg_fingerprint()
+        return (self._session.corpus_key, self._session.algo_fp, self._think_end_id)
 
     def clear_finished(self, req_id: str) -> None:
         with self._lock:
@@ -672,6 +748,12 @@ class RareCharsDetector(ConfigBackedDetector):
                 continue
             # Late feed after force-clear / reap must not resurrect rows.
             if not store.accept_rare_feed(req_id):
+                # G8: a late drop used to be silent; keep it observable so a
+                # sync-path feed ordering loss is visible in the logs.
+                logger.warning_once(
+                    "[runtime_guard: rare_chars] late feed for reaped/force-cleared req=%s dropped",
+                    req_id,
+                )
                 rows[i] = np.int32(-2)
                 continue
             # MTP: same req_id may appear multiple times in one feed — one row.
@@ -703,8 +785,10 @@ class RareCharsDetector(ConfigBackedDetector):
                 np.ascontiguousarray(chosen, np.float64),
             )
         except Exception as exc:
-            logger.warning("[runtime_guard: rare_chars] batched feed failed: %s", exc)
+            self._note_feed_failure(exc)
             return []
+        # G7: any successful call clears the consecutive-failure latch counter.
+        self._feed_fail = 0
         hit_rows = hit_rows or []
         idx_of: dict[str, int] = {}
         for i in range(n):

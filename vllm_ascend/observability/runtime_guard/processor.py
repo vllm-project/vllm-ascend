@@ -343,7 +343,10 @@ class RuntimeGuardProcessor(
             finished = getattr(scheduler_output, "finished_req_ids", None)
             if finished and int(getattr(scheduler_output, "total_num_scheduled_tokens", 0) or 0) == 0:
                 self.mark_finished(finished)
-            self._reap_finished_requests()
+            # Reap is observational and non-collective: any guard exception
+            # must stay inside the guard (soft-fail) and never reach the
+            # engine loop via begin_wave — same contract as check_after_sample.
+            self._soft_fail("reap_finished_requests", self._reap_finished_requests)
             self._end_of_wave_if_no_sample(has_scheduled_tokens=has_scheduled_tokens)
         finally:
             self._scheduler_output_for_step = None

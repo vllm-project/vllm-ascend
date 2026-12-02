@@ -62,8 +62,16 @@ class RareLogprobFeedQueue:
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
         self._started = False
+        # S3: shutdown flag + stop window. The sentinel-through-a-full-FIFO
+        # scheme could lose the sentinel (worker stuck forever on get()),
+        # block stop() on ``_lock`` for up to 5s, and let submit() race a
+        # second consumer onto the same FIFO (feed order corruption).
+        self._shutdown = threading.Event()
+        self._stopping = False
         self.dropped = 0
         self.submitted = 0
+        # P5: ``+=`` is not atomic; two submitters can lose counts.
+        self._count_lock = threading.Lock()
 
     # Back-compat for tests that touch the private queue attribute.
     @property
@@ -125,21 +133,45 @@ class RareLogprobFeedQueue:
         return int(self._jobs.qsize())
 
     def submit(self, job: Callable[[], None]) -> bool:
+        if self._stopping:
+            # S3: stop window — reject instead of restarting a worker that
+            # could race the still-draining old one onto the same FIFO.
+            with self._count_lock:
+                self.dropped += 1
+            return False
+        if self._started:
+            # P5: lock-free fast path for the common steady state — plain bool
+            # reads are atomic under CPython and the queue has its own lock.
+            # Falling through to start() handles the not-yet-started case.
+            try:
+                self._jobs.put_nowait(job)
+                with self._count_lock:
+                    self.submitted += 1
+                return True
+            except queue.Full:
+                with self._count_lock:
+                    self.dropped += 1
+                return False
         self.start()
         try:
             self._jobs.put_nowait(job)
-            self.submitted += 1
+            with self._count_lock:
+                self.submitted += 1
             return True
         except queue.Full:
-            self.dropped += 1
+            with self._count_lock:
+                self.dropped += 1
             return False
 
     def _worker_loop(self) -> None:
         try:
-            while True:
-                item = self._jobs.get()
+            while not self._shutdown.is_set():
                 try:
-                    if item is None:
+                    item = self._jobs.get(timeout=0.5)
+                except queue.Empty:
+                    continue
+                try:
+                    if item is None:  # legacy sentinel; kept defensively
                         return
                     item()
                 except Exception:
@@ -148,7 +180,11 @@ class RareLogprobFeedQueue:
                     self._jobs.task_done()
         finally:
             with self._lock:
-                self._started = False
+                # Only the current worker may reset the slot: an old thread
+                # exiting late (past stop/join) must not clear a newer worker.
+                if self._thread is not None and threading.current_thread() is self._thread:
+                    self._thread = None
+                    self._started = False
 
 
 _FEED_QUEUE: RareLogprobFeedQueue | None = None

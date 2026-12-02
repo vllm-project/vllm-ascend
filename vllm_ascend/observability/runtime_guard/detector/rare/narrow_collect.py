@@ -80,6 +80,12 @@ def compute_top1_and_chosen_logprobs(
     if logits.dim() != 2:
         raise ValueError(f"logits must be 2-D [rows, vocab], got shape={tuple(logits.shape)}")
     batch_size, vocab_size = logits.shape
+    if chosen_token_ids.device != logits.device:
+        # P3: an implicit H2D here would synchronize the hot path; the caller
+        # must keep sampled ids on the logits device.
+        raise ValueError(
+            f"chosen_token_ids must be on {logits.device} (got {chosen_token_ids.device})"
+        )
     ids = chosen_token_ids.reshape(-1).to(dtype=torch.int64, device=logits.device)
     if ids.numel() != batch_size:
         raise ValueError(f"chosen_token_ids length {ids.numel()} != logits rows {batch_size}")
@@ -91,12 +97,21 @@ def compute_top1_and_chosen_logprobs(
     parts = triton.cdiv(vocab_size, _NARROW_COLLECT_BLOCK)
     device_key = str(raw.device)
     ws = _narrow_collect_workspace.get(device_key)
-    if ws is None or ws[0].shape[0] < batch_size or ws[0].shape[1] != parts:
-        cap = triton.cdiv(batch_size, 64) * 64
-        ws = _narrow_collect_workspace[device_key] = (
-            torch.empty((cap, parts), dtype=torch.float32, device=raw.device),
-            torch.empty((cap, parts), dtype=torch.float32, device=raw.device),
-        )
+    needs_ws = ws is None or ws[0].shape[0] < batch_size or ws[0].shape[1] != parts
+    if needs_ws:
+        if batch_size <= _WS_MAX_BATCH:
+            cap = triton.cdiv(batch_size, 64) * 64
+            ws = _narrow_collect_workspace[device_key] = (
+                torch.empty((cap, parts), dtype=torch.float32, device=raw.device),
+                torch.empty((cap, parts), dtype=torch.float32, device=raw.device),
+            )
+        else:
+            # Transient buffers above the cap: not cached, freed with `ws`.
+            cap = batch_size
+            ws = (
+                torch.empty((cap, parts), dtype=torch.float32, device=raw.device),
+                torch.empty((cap, parts), dtype=torch.float32, device=raw.device),
+            )
 
     out = torch.empty((batch_size, 2), dtype=torch.float32, device=raw.device)
     block_p = max(16, triton.next_power_of_2(parts))
