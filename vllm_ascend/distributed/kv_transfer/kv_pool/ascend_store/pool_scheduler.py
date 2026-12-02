@@ -251,6 +251,10 @@ class BaseKVPoolScheduler(ABC):
             if not isinstance(kv_cache_spec, MambaSpec):
                 continue
             if getattr(kv_cache_spec, "mamba_cache_mode", None) != "align":
+                if not vllm_version_is("0.34.0"):
+                    raise NotImplementedError(
+                        "AscendStore requires prefix caching for Mamba layers. Start vLLM with --enable-prefix-caching."
+                    )
                 raise NotImplementedError(
                     "AscendStore hybrid linear-attention support currently requires mamba_cache_mode='align'."
                 )
