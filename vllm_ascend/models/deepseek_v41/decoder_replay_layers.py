@@ -74,7 +74,7 @@ class AscendDecoderReplayLayers:
                 state = state.index_select(0, rows)
                 if sharded:
                     state = state.chunk(get_tp_group().world_size)[get_tp_group().rank_in_group]
-                if self.num_padded_rows is not None:
+                if self.num_padded_rows is not None and state.shape[0] != self.num_padded_rows:
                     padding = self.num_padded_rows - state.shape[0]
                     state = torch.cat((state, state.new_zeros((padding, *state.shape[1:]))))
                 replay_states.append(state)

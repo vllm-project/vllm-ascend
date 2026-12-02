@@ -13,9 +13,11 @@ from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
 from vllm.distributed import get_dp_group, get_pcp_group, get_tp_group, tensor_model_parallel_all_gather
 from vllm.forward_context import get_forward_context, set_forward_context
 from vllm.utils.math_utils import round_up
+from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.utils import CpuGpuBuffer
 from vllm.v1.worker.dp_utils import should_skip_dp_coordination
 from vllm.v1.worker.gpu.input_batch import InputBatch
+from vllm.v1.worker.gpu.pcp_manager import RankSegment
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_forward_context import get_mc2_mask, get_mrv2_in_profile_run
@@ -27,6 +29,7 @@ from vllm_ascend.ops.triton.decoder_replay import gather_replay_batch
 from vllm_ascend.utils import should_skip_allreduce_across_dp_group
 from vllm_ascend.worker.device_metadata import DeviceMetadataTask
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
+from vllm_ascend.worker.v2.pcp_manager import get_pcp_local_request_capacity, get_pcp_replay_window
 
 from .decoder_replay_layers import AscendDecoderReplayLayers
 
@@ -64,8 +67,13 @@ class DecoderReplayState:
         self.config = config
         self.layers = layers
         num_reqs = config.scheduler_config.max_num_seqs
-        local_reqs = num_reqs * (2 if getattr(config.parallel_config, "prefill_context_parallel_size", 1) > 1 else 1)
-        capacity = round_up(config.scheduler_config.max_num_batched_tokens, config.parallel_config.tensor_parallel_size)
+        max_tokens = config.scheduler_config.max_num_batched_tokens
+        self.pcp_partition_window = get_pcp_replay_window(config, layers.window)
+        local_reqs = num_reqs
+        if getattr(config.parallel_config, "prefill_context_parallel_size", 1) > 1:
+            local_reqs = get_pcp_local_request_capacity(num_reqs, max_tokens, self.pcp_partition_window)
+        self.max_num_local_reqs = local_reqs
+        capacity = round_up(max_tokens, config.parallel_config.tensor_parallel_size)
         self.keeps_rows = np.zeros(num_reqs, dtype=np.bool_)
         self.rows = torch.zeros(capacity, dtype=torch.int64, device=device)
         self.positions = torch.zeros_like(self.rows)
@@ -110,7 +118,25 @@ class DecoderReplayState:
         global_extent = int(global_batch.query_start_loc_np[num_global_reqs])
         pcp_size = max(getattr(self.config.parallel_config, "prefill_context_parallel_size", 1), 1)
         rank_shard = -(-global_extent // pcp_size)
-        if global_kept_count >= rank_shard and not has_cached_context:
+        # The slot tensor has one equally padded shard per rank. This caps
+        # replay at the original per-rank MegaMoE budget, even on prefix hits.
+        original_rank_width = inputs.slot_mappings.shape[1] // pcp_size
+        collective_width = global_kept_count
+        if self.pcp_partition_window and context.rank_segments is not None:
+            kept_starts = global_batch.query_start_loc_np[1 : num_global_reqs + 1] - global_kept
+            collective_width = max(
+                sum(
+                    max(
+                        0,
+                        segment.global_batch_slice.stop
+                        - max(segment.global_batch_slice.start, int(kept_starts[segment.global_batch_req_idx])),
+                    )
+                    for segment in segments
+                )
+                for segments in context.rank_segments
+            )
+            rank_shard = original_rank_width
+        if collective_width >= rank_shard and not has_cached_context:
             return None
 
         starts = np.zeros(self.keeps_rows.size, dtype=np.int32)
@@ -128,11 +154,7 @@ class DecoderReplayState:
             inputs.encoder_replay_start[: batch.num_reqs],
             self._pcp_replay_start.gpu[: batch.num_reqs],
         )
-        # The partitioner lays out one equally padded slot shard per PCP rank,
-        # including empty ranks. Derive the collective width from this shared
-        # layout to keep replay within the original per-rank MegaMoe budget.
-        original_rank_width = inputs.slot_mappings.shape[1] // pcp_size
-        replay_num_tokens = min(global_kept_count, original_rank_width)
+        replay_num_tokens = min(collective_width, original_rank_width)
         assert kept_lens.sum() <= replay_num_tokens, "PCP replay retains more rows than its padded width"
         return kept_lens, replay_num_tokens, replay_start
 
@@ -155,15 +177,19 @@ class DecoderReplayState:
                 for req, kept in enumerate(global_kept_lens)
             ]
         )
-        global_rows = torch.as_tensor(source_rows, device=self.rows.device)
-        local_rows = context.local_token_indices.index_select(0, self.rows[: self.num_actual_tokens])
-        padded_rows = torch.full(
-            (self.num_tokens,), global_batch.num_tokens, dtype=torch.int64, device=self.rows.device
-        )
-        padded_rows[: self.num_actual_tokens].copy_(local_rows)
-        gathered_rows = get_pcp_group().all_gather(padded_rows.contiguous(), dim=0)
-        order = torch.argsort(gathered_rows)
-        restore_idx = order[torch.searchsorted(gathered_rows[order], global_rows)]
+        global_rows = async_tensor_h2d(source_rows, device=self.rows.device)
+        compact_segments = None
+        if self.pcp_partition_window and context.rank_segments is not None:
+            compact_segments, restore_idx = self._compact_pcp_rank_segments(context, global_offsets, global_kept_lens)
+        else:
+            local_rows = context.local_token_indices.index_select(0, self.rows[: self.num_actual_tokens])
+            padded_rows = torch.full(
+                (self.num_tokens,), global_batch.num_tokens, dtype=torch.int64, device=self.rows.device
+            )
+            padded_rows[: self.num_actual_tokens].copy_(local_rows)
+            gathered_rows = get_pcp_group().all_gather(padded_rows.contiguous(), dim=0)
+            order = torch.argsort(gathered_rows)
+            restore_idx = order[torch.searchsorted(gathered_rows[order], global_rows)]
         # replace keeps the runtime subclass, while mypy needs the base dataclass
         # to resolve its inherited fields.
         compact_batch = cast(
@@ -175,7 +201,7 @@ class DecoderReplayState:
                 num_scheduled_tokens=global_kept_lens,
                 num_computed_tokens_np=global_batch.seq_lens_np[:num_reqs] - global_kept_lens,
                 query_start_loc_np=global_offsets,
-                query_start_loc=torch.as_tensor(global_offsets, device=self.rows.device),
+                query_start_loc=async_tensor_h2d(global_offsets, device=self.rows.device),
                 input_ids=global_batch.input_ids.index_select(0, global_rows),
                 positions=global_batch.positions.index_select(0, global_rows),
                 max_query_len=int(global_kept_lens.max(initial=0)),
@@ -191,7 +217,35 @@ class DecoderReplayState:
             hidden_restore_idx=restore_idx,
             padded_gather_idx=None,
             gathered_kv_write_mask=None,
+            rank_segments=compact_segments,
+            local_token_indices=None if compact_segments is not None else context.local_token_indices,
+            replay_slot_mapping_is_local=compact_segments is not None,
         )
+
+    def _compact_pcp_rank_segments(
+        self, context: "AscendPCPAttentionContext", offsets: np.ndarray, kept_lens: np.ndarray
+    ) -> tuple[list[list[RankSegment]], torch.Tensor]:
+        assert context.rank_segments is not None
+        kept_starts = context.global_batch.query_start_loc_np[1 : offsets.size] - kept_lens
+        restore = np.empty(int(offsets[-1]), dtype=np.int64)
+        compact_segments: list[list[RankSegment]] = [[] for _ in context.rank_segments]
+        # The lowest rank owns replicated rows, as in the full batch.
+        for rank in reversed(range(len(context.rank_segments))):
+            local_start = 0
+            for segment in context.rank_segments[rank]:
+                req = segment.global_batch_req_idx
+                kept_start = int(kept_starts[req])
+                begin = max(segment.global_batch_slice.start, kept_start)
+                count = max(segment.global_batch_slice.stop - begin, 0)
+                global_start = int(offsets[req]) + begin - kept_start
+                local_end = local_start + count
+                global_slice = slice(global_start, global_start + count)
+                # Keep empty segments so metadata still uses the local request order.
+                compact_segments[rank].append(RankSegment(req, global_slice, slice(local_start, local_end)))
+                gather_start = rank * self.num_tokens + local_start
+                restore[global_slice] = np.arange(gather_start, gather_start + count, dtype=np.int64)
+                local_start = local_end
+        return compact_segments, async_tensor_h2d(restore, device=self.rows.device)
 
     def _initialize(self, inputs: DecoderReplayInputs) -> None:
         self.slots = torch.empty(
@@ -426,8 +480,13 @@ class DecoderReplayState:
         assert self.slots is not None
         positions = self.positions[: self.num_tokens]
         slot_mappings = self.slots[:, : self.num_tokens]
-        if self.replay_pcp_context is not None:
-            slot_mappings = get_pcp_group().all_gather(self.slots[:, : self.num_tokens].contiguous(), dim=1)
+        local_pcp_slots = (
+            self.pcp_partition_window
+            and self.replay_pcp_context is not None
+            and self.replay_pcp_context.replay_slot_mapping_is_local
+        )
+        if self.replay_pcp_context is not None and not local_pcp_slots:
+            slot_mappings = get_pcp_group().all_gather(slot_mappings.contiguous(), dim=1)
         rope = get_cos_and_sin_dsa(positions, use_cache=False)
         batch_shared: dict[str, Any] = {}
         group_shared: dict[int, dict[str, Any]] = {}
@@ -435,7 +494,9 @@ class DecoderReplayState:
         query_start_loc_cpu = torch.from_numpy(offsets)
         seq_lens_cpu = torch.from_numpy(batch.seq_lens_np[:num_reqs])
         is_prefilling = torch.from_numpy(batch.is_prefilling_np[:num_reqs])
-        max_query_len = max(int(np.diff(offsets).max(initial=0)), batch.max_query_len or 0)
+        max_query_len = int(np.diff(offsets).max(initial=0))
+        if not local_pcp_slots:
+            max_query_len = max(max_query_len, batch.max_query_len or 0)
         for group_id, layer_names, builder in self.builders:
             common = AscendCommonAttentionMetadata(
                 query_start_loc=self.offsets[: num_reqs + 1],

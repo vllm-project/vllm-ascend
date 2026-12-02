@@ -71,6 +71,10 @@ softmax-pool complete token pairs into BF16 output, then applies RMSNorm.
 - `prev_rows`: FP32 `[M,2D]`; `prev_row_indices`: INT64 `[R]`. Supply both or
   neither. Index `-1` reads the persistent ring; otherwise, read the gathered
   predecessor. Without gathered rows, pooling also updates ring tails.
+- Uneven PCP prefill segments may supply an INT64 `group_tasks` vector with
+  one entry per possible pair in each segment. Each entry holds the pair index
+  in the high 32 bits and the local segment index in the low 32 bits. Device
+  metadata still checks whether the pair is complete.
 - `max_query_len` bounds segment length; `num_cores` bounds launch parallelism.
   Inputs must be contiguous on the same NPU, with valid extents and
   rejection-corrected start positions. Inactive segments use block zero.
