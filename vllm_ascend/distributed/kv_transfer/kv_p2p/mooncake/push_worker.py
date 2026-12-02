@@ -337,7 +337,9 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         if self.kv_transfer_config.is_kv_producer:
             prefix_event = None
             for local_request_id, request in metadata.push_send_requests.items():
-                state = self._reqs_send_state.setdefault(request.request_id, SendReqInfo(local_request_id))
+                state = self._reqs_send_state.get(request.request_id)
+                if state is None:
+                    state = self._reqs_send_state[request.request_id] = SendReqInfo(local_request_id)
                 state.metadata = request
                 for destination in state.destinations.values():
                     destination.block_mapping_cache.clear()
@@ -363,7 +365,9 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                     state.inference_finished = True
             for local_request_id, params in metadata.push_aborted_requests.items():
                 request_id = params["remote_request_id"]
-                state = self._reqs_send_state.setdefault(request_id, SendReqInfo(local_request_id))
+                state = self._reqs_send_state.get(request_id)
+                if state is None:
+                    state = self._reqs_send_state[request_id] = SendReqInfo(local_request_id)
                 state.inference_finished = True
                 state.error = "P request aborted"
                 if not state.destinations:
@@ -807,7 +811,8 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         worker: Any,
         spec: Any,
     ) -> tuple[npt.NDArray[np.uint64], npt.NDArray[np.uint64], npt.NDArray[np.uint64]]:
-        src_parts, dst_parts, length_parts = [], [], []
+        ranges = []
+        num_ranges = 0
         partition = self._get_transfer_partition(batch.layer_name, batch.remote_metadata, batch.remote_rank)
         assert partition is not None
         local_offset, remote_offset, heads = partition
@@ -826,22 +831,29 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                 remote_len //= pp.block_shapes[remote_index][cache_index][0]
             if local_len != remote_len:
                 raise ValueError("P/D cache slice lengths differ")
-            src_base = local_addr + local_offset * local_len
-            dst_base = remote_addr + remote_offset * remote_len
+            src_base = np.uint64(local_addr + local_offset * local_len)
+            dst_base = np.uint64(remote_addr + remote_offset * remote_len)
             local_stride = local.block_strides[local_index][cache_index]
             remote_stride = pp.block_strides[remote_index][cache_index]
             length = local_len * heads
             for req in batch.requests:
                 if req.local_block_ids.size:
                     local_offsets, remote_offsets, lengths = req.get_byte_ranges(local_stride, remote_stride, length)
-                    src_parts.append(local_offsets + np.uint64(src_base))
-                    dst_parts.append(remote_offsets + np.uint64(dst_base))
-                    length_parts.append(lengths)
-        # These chunks already have native uint64 dtype and contiguous storage.
-        src, dst, lengths = (
-            parts[0] if len(parts) == 1 else np.concatenate(parts) if parts else np.empty(0, dtype=np.uint64)
-            for parts in (src_parts, dst_parts, length_parts)
-        )
+                    ranges.append((src_base, dst_base, local_offsets, remote_offsets, lengths))
+                    num_ranges += lengths.size
+        if len(ranges) == 1:
+            src_base, dst_base, local_offsets, remote_offsets, lengths = ranges[0]
+            return local_offsets + src_base, remote_offsets + dst_base, lengths
+        # Write into the final batch arrays instead of allocating per-request
+        # addresses and then copying them again during concatenation.
+        src, dst, lengths = (np.empty(num_ranges, dtype=np.uint64) for _ in range(3))
+        start = 0
+        for src_base, dst_base, local_offsets, remote_offsets, sizes in ranges:
+            end = start + sizes.size
+            np.add(local_offsets, src_base, out=src[start:end])
+            np.add(remote_offsets, dst_base, out=dst[start:end])
+            lengths[start:end] = sizes
+            start = end
         return src, dst, lengths
 
     def _execute_layer_transfer(self, batch: LayerTransferBatch) -> str | None:
@@ -982,7 +994,9 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                         if task is not None:
                             request, event = task
                             key = (state.consumer_engine_id, rank, layer_name, id(event))
-                            entry = batches.setdefault(key, (remote, event, []))
+                            entry = batches.get(key)
+                            if entry is None:
+                                entry = batches[key] = (remote, event, [])
                             entry[2].append(request)
                             destination.pending_layers.add(layer_name)
                 except Exception as exc:
