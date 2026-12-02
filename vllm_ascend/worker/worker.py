@@ -1439,7 +1439,8 @@ class NPUWorker(GPUWorker):
         refresh_recurrent_gate_biases(self.model_runner.get_model())
 
     def reload_weights(self, *args, **kwargs) -> None:
-        self.model_runner.reload_weights(*args, **kwargs)
+        with set_current_vllm_config(self.vllm_config):
+            self.model_runner.reload_weights(*args, **kwargs)
         self._refresh_recurrent_gate_biases()
 
     def check_health(self) -> None:

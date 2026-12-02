@@ -95,6 +95,7 @@ def _make_worker(model, use_v2=True):
         with torch.no_grad():
             reload_weights(config, model, **kwargs)
 
+    worker.vllm_config = config
     worker.model_runner = SimpleNamespace(
         model=model,
         get_model=lambda: model,

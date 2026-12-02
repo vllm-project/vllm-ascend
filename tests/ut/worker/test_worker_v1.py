@@ -2153,13 +2153,20 @@ class TestNPUWorker(TestBase):
             worker.model_runner.update_config.assert_called_once_with(overrides)
 
     def test_reload_weights(self):
-        """Test reload_weights delegates to model_runner.reload_weights"""
+        """Make the worker config available to reload-time custom ops."""
+        from vllm.config import get_current_vllm_config
+
         from vllm_ascend.worker.worker import NPUWorker
 
         with patch.object(NPUWorker, "__init__", lambda x, **kwargs: None):
             worker = NPUWorker()
             worker.model_runner = MagicMock()
+            worker.vllm_config = SimpleNamespace()
 
+            def check_config(**kwargs):
+                self.assertIs(get_current_vllm_config(), worker.vllm_config)
+
+            worker.model_runner.reload_weights.side_effect = check_config
             worker.reload_weights(weights_path="/tmp/weights", is_checkpoint_format=True)
 
             worker.model_runner.reload_weights.assert_called_once_with(
