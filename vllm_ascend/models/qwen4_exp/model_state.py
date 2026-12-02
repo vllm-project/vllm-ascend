@@ -148,6 +148,10 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         """Bind length consumers once, after target and draft KV initialization."""
         from vllm_ascend.models.qwen4_exp.cpu_length_sync import can_skip_qwen_cpu_length_sync
 
+        drafter = getattr(runner, "speculator", None) or getattr(runner, "drafter", None)
+        draft_model = getattr(drafter, "model", None)
+        if isinstance(draft_model, nn.Module):
+            self.qsa_prepared_input_adapter.register_model(draft_model, is_draft=True)
         self._skip_spec_cpu_length_sync = False
         if not can_skip_qwen_cpu_length_sync(runner):
             return
