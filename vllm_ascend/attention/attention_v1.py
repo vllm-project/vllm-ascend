@@ -24,6 +24,7 @@ import torch_npu
 import vllm.envs as envs_vllm
 from vllm.config import VllmConfig, get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 from vllm.v1.attention.backend import (  # type: ignore
@@ -62,8 +63,9 @@ from vllm_ascend.compilation.updatable_graph import (
     register_task,
 )
 from vllm_ascend.device.device_op import DeviceOperator
-from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
+from vllm_ascend.ops.triton.reshape_and_cache_hnd import reshape_and_cache_hnd
 from vllm_ascend.utils import MINIMAX_M3_FP8_KV_CACHE_BLOCK_SIZE, is_minimax_m3_fp8_kv_cache
 
 # default max value of sliding window size
@@ -160,7 +162,7 @@ class AscendKimiK31GQADraftAttentionBackend(AscendAttentionBackend):
 
     @staticmethod
     def get_builder_cls() -> type["AscendAttentionMetadataBuilder"]:
-        return AscendAttentionMetadataBuilder
+        return AscendKimiK31GQADraftMetadataBuilder
 
 
 class AscendAttentionState(Enum):
@@ -258,6 +260,7 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
     # length that will be pulled into the front of the batch.
     reorder_batch_threshold: int = 1
     metadata_cls: type[AscendMetadata] = AscendMetadata
+    reuse_device_query_start_loc = False
 
     def __init__(
         self,
@@ -370,8 +373,10 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
         # Get attn_mask from singleton AttentionMaskBuilder
         attn_mask = self.attn_mask_builder.get_attention_mask(common_attn_metadata.causal, self.model_config)
 
-        # TODO: Yet another unnecessary H2D while we already have a query_start_loc on device
-        query_start_loc = query_start_loc_cpu.pin_memory().to(self.device, non_blocking=True)
+        if self.reuse_device_query_start_loc:
+            query_start_loc = common_attn_metadata.query_start_loc[: num_reqs + 1]
+        else:
+            query_start_loc = query_start_loc_cpu.pin_memory().to(self.device, non_blocking=True)
 
         actual_seq_lengths_q = query_start_loc_cpu[1:].tolist()
         seq_lens_list = seq_lens.tolist()
@@ -487,6 +492,11 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
 
         attn_metadata.attn_state = attn_state
         return attn_metadata
+
+
+class AscendKimiK31GQADraftMetadataBuilder(AscendAttentionMetadataBuilder):
+    # The DSpark input buffers already hold the cumulative query lengths.
+    reuse_device_query_start_loc = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -1170,6 +1180,9 @@ class AscendAttentionBackendImpl(AttentionImpl):
         if self.key_cache is None:
             self.key_cache, self.value_cache = kv_cache[0], kv_cache[1]
 
+        self._write_kv_cache(key, value, slot_mapping)
+
+    def _write_kv_cache(self, key: torch.Tensor, value: torch.Tensor, slot_mapping: torch.Tensor) -> None:
         DeviceOperator.reshape_and_cache(
             key=key,
             value=value,
@@ -1204,14 +1217,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
             # quick fix to make sure slots is int32 for cross attention case.
             # see: https://github.com/vllm-project/vllm/blob/ce88756b967c2c5006746a424c15dd59a284ed8c/vllm/model_executor/layers/attention/cross_attention.py#L117
             slots_to_cache = slots[: attn_metadata.num_actual_tokens] if not encoder_decoder else slots.to(torch.int32)
-            DeviceOperator.reshape_and_cache(
-                key=key_to_cache,
-                value=value_to_cache,
-                key_cache=self.key_cache,
-                value_cache=self.value_cache,
-                slot_mapping=slots_to_cache,
-                use_bnsd=self.use_bnsd_kv_cache,
-            )
+            self._write_kv_cache(key_to_cache, value_to_cache, slots_to_cache)
             notify_kv_cache_written()
         return query, key, value, output
 
@@ -1359,6 +1365,18 @@ class AscendKimiK31GQADraftAttentionImpl(AscendAttentionBackendImpl):
         impl.dcp_world_size = impl.total_cp_world_size = 1
         impl.dcp_rank = impl.total_cp_rank = 0
         return impl
+
+    def _write_kv_cache(self, key: torch.Tensor, value: torch.Tensor, slot_mapping: torch.Tensor) -> None:
+        # Both draft context insertion and query attention already have device
+        # slots. Write HND directly instead of dispatching ScatterPaKvCache.
+        if (
+            HAS_TRITON
+            and self.use_bnsd_kv_cache
+            and get_current_hardware_profile().device_adaptor_family == DeviceAdaptorFamily.FP8_OPTIMIZED
+            and reshape_and_cache_hnd(key, value, self.key_cache, self.value_cache, slot_mapping)
+        ):
+            return
+        super()._write_kv_cache(key, value, slot_mapping)
 
 
 class AscendC8AttentionBackendImpl(AscendAttentionBackendImpl):

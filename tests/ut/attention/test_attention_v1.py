@@ -14,6 +14,8 @@ from vllm_ascend.attention.attention_v1 import (
     AscendAttentionMetadataBuilder,
     AscendAttentionState,
     AscendC8AttentionBackendImpl,
+    AscendKimiK31GQADraftAttentionBackend,
+    AscendKimiK31GQADraftAttentionImpl,
     AscendMetadata,
 )
 from vllm_ascend.attention.context_parallel.attention_cp import (
@@ -282,6 +284,60 @@ class TestAscendAttentionMetadataBuilder(TestBase):
         mock_model = MagicMock()
 
         self.builder.build(1, common_attn_metadata, mock_model)
+
+    def test_kimi_gqa_draft_build_reuses_device_query_start_loc(self):
+        builder_cls = AscendKimiK31GQADraftAttentionBackend.get_builder_cls()
+        builder = builder_cls.__new__(builder_cls)
+        builder.__dict__.update(self.builder.__dict__)
+        query_start_loc_cpu = torch.tensor([0, 4, 8], dtype=torch.int32)
+        query_start_loc = torch.tensor([0, 4, 8, 12], dtype=torch.int32)
+        seq_lens = torch.tensor([16, 24], dtype=torch.int32)
+        common = AscendCommonAttentionMetadata(
+            query_start_loc=query_start_loc,
+            query_start_loc_cpu=query_start_loc_cpu,
+            seq_lens=seq_lens,
+            seq_lens_cpu=seq_lens,
+            num_reqs=2,
+            num_actual_tokens=8,
+            max_query_len=4,
+            max_seq_len=24,
+            block_table_tensor=torch.zeros((2, 1), dtype=torch.int32),
+            slot_mapping=torch.arange(8),
+            attn_state=AscendAttentionState.DecodeOnly,
+        )
+        with patch.object(torch.Tensor, "pin_memory", side_effect=AssertionError("unexpected H2D staging")):
+            metadata = builder.build(0, common)
+        assert metadata.query_start_loc.data_ptr() == query_start_loc.data_ptr()
+        torch.testing.assert_close(metadata.query_start_loc, query_start_loc[:3])
+        assert metadata.actual_seq_lengths_q == [4, 8]
+
+
+@pytest.mark.parametrize("supported", [True, False])
+def test_kimi_gqa_draft_cache_updates_dispatch_hnd(monkeypatch, supported):
+    impl = AscendKimiK31GQADraftAttentionImpl.__new__(AscendKimiK31GQADraftAttentionImpl)
+    impl.key_cache = impl.value_cache = impl.kv_sharing_target_layer_name = None
+    impl.attn_type = "decoder"
+    impl.use_bnsd_kv_cache = True
+    key, value = torch.empty(4, 2, 64), torch.empty(4, 2, 64)
+    cache = (torch.empty(3, 2, 128, 64), torch.empty(3, 2, 128, 64))
+    slots = torch.tensor([0, -1, 128, -1])
+    metadata = AscendMetadata(num_actual_tokens=3, slot_mapping=slots)
+    writer = MagicMock(return_value=supported)
+    fallback = MagicMock()
+    monkeypatch.setattr(attn_module, "HAS_TRITON", True)
+    monkeypatch.setattr(attn_module, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
+    monkeypatch.setattr(attn_module, "reshape_and_cache_hnd", writer)
+    monkeypatch.setattr(attn_module.DeviceOperator, "reshape_and_cache", fallback)
+    monkeypatch.setattr(attn_module, "notify_kv_cache_written", MagicMock())
+
+    impl.do_kv_cache_update(MagicMock(), key, value, cache, slots)
+    impl.reshape_and_cache(key, key, value, cache, metadata, key)
+
+    assert writer.call_count == 2
+    assert writer.call_args_list[0].args == (key, value, *cache, slots)
+    torch.testing.assert_close(writer.call_args.args[-1], slots[:3])
+    assert writer.call_args.args[0].shape[0] == 3
+    assert fallback.call_count == (0 if supported else 2)
 
 
 def test_pcp_metadata_keeps_expanded_slot_mapping() -> None:
