@@ -575,6 +575,18 @@ HTTP health checks confirm only that the processes are ready; they do not verify
 
     Use compatible `memcache-hybrid` and `memfabric-hybrid` versions, each at least 1.3.0, with the selected vLLM Ascend image. The A3 `device_sdma` protocol requires LingQu Computing Network 1.5 or later. See the [MemCache deployment guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend) for runtime prerequisites.
 
+    Use the Python environment that runs `vllm`. Ensure that `/etc/hccn.conf` and the host Ascend driver directory are available in the container. Check that `/usr/local/Ascend/driver/version.info` is readable and that the driver is supported by MemFabric.
+
+    Save the following as `memcache-env.sh`. Replace the first two paths with the package `Location` values from `pip show` plus `/memcache_hybrid/lib` and `/memfabric_hybrid/lib`, respectively. Keep the existing CANN and Mooncake library paths.
+
+    ```bash
+    export MEMCACHE_LIB_DIR="<MEMCACHE_LIBRARY_DIRECTORY>"
+    export MEMFABRIC_LIB_DIR="<MEMFABRIC_LIBRARY_DIRECTORY>"
+    export PYTHON_LIB_DIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR") or "")')"
+    export LD_LIBRARY_PATH="${MEMCACHE_LIB_DIR}:${MEMFABRIC_LIB_DIR}${PYTHON_LIB_DIR:+:${PYTHON_LIB_DIR}}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+    export PYTHONHASHSEED=0
+    ```
+
     In a directory accessible from the container, save the following as `mmc-meta.conf`. Check that ports `55037`, `56037`, and `58037` are free in the container.
 
     ```ini
@@ -602,19 +614,29 @@ HTTP health checks confirm only that the processes are ready; they do not verify
     Start MetaService in its own terminal. Replace `<MEMCACHE_CONFIG_DIR>` with the absolute path to the configuration directory inside the container.
 
     ```bash
+    source "<MEMCACHE_CONFIG_DIR>/memcache-env.sh"
     export MMC_META_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-meta.conf"
     python3 -c 'from memcache_hybrid import MetaService; MetaService.main()'
     ```
 
-    #### 5.4.2 Configure Prefill and Decode
-
-    Start from `run_p.sh` and `run_d.sh` in the A3 PD example linked above. Keep the model settings, device assignments, service endpoints, and local prefix caching from those launchers. Add the following before `vllm serve` in both scripts:
+    Confirm that MetaService starts without errors and that its metrics endpoint responds from another terminal in the container:
 
     ```bash
-    export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
+    curl --noproxy '*' --fail --silent --show-error --max-time 5 http://127.0.0.1:58037/metrics
     ```
 
-    Replace the existing `--kv-transfer-config` argument in each launcher with the corresponding JSON object below, enclosed in single quotes. `MultiConnector` groups the original Mooncake configuration with AscendStore. The two AscendStore instances use distinct lookup identifiers on the shared host.
+    #### 5.4.2 Configure Prefill and Decode
+
+    Start from `run_p.sh` and `run_d.sh` in the A3 PD example linked above. Keep the model settings, device assignments, service endpoints, and local prefix caching from those launchers. In both scripts, add the following after the existing runtime and library setup and before `vllm serve`:
+
+    ```bash
+    source "<MEMCACHE_CONFIG_DIR>/memcache-env.sh"
+    export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
+    export ACL_OP_INIT_MODE=1
+    export ASCEND_ENABLE_USE_FABRIC_MEM=1
+    ```
+
+    Replace the existing `--kv-transfer-config` argument in each launcher with the corresponding JSON object below, enclosed in single quotes. `MultiConnector` groups the original Mooncake configuration with AscendStore. `lookup_rpc_port` identifies a local IPC socket. Use different identifiers for services sharing `VLLM_RPC_BASE_PATH` and the same DP index.
 
     **Prefill (`run_p.sh`)**
 
@@ -703,7 +725,7 @@ HTTP health checks confirm only that the processes are ready; they do not verify
     #### 5.4.3 Start and Verify the Service
 
     1. After MetaService is ready, run `bash run_p.sh` and `bash run_d.sh` in separate terminals. Verify LocalService registration and DRAM capacity in the MemCache logs or in the MetaService metrics at `http://127.0.0.1:58037/metrics`.
-    2. Start the Pull proxy and run the health checks and short generation request in the A3 PD example. Check that the request returns generated text and that the P and D logs show a successful Mooncake KV transfer.
+    2. Check both P and D `/health` endpoints on the service IP and HTTP ports `30060` and `30050`. Once both respond successfully, start the Pull proxy and run the proxy health check and short generation request in the A3 PD example. Check that the request returns generated text and that the P and D logs show a successful Mooncake KV transfer.
     3. Send a long prompt through the proxy using model `qwen3.6`. After P stores the prefix in MemCache, send another request with the same long token prefix and a different suffix. Check P's external-cache lookup and load logs or metrics for the second request and confirm that it generates a valid response through D. Local prefix caching is also enabled, so a lower time to first token alone cannot establish DRAM reuse.
 
 === "950DT Products"
@@ -725,7 +747,19 @@ HTTP health checks confirm only that the processes are ready; they do not verify
     python3 -m pip show memcache-hybrid memfabric-hybrid
     ```
 
-    This example uses `device_urma` for UB. Follow the 950DT container and UB prerequisites in the [MemCache deployment guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend).
+    This example uses `device_urma` for UB. Follow the 950DT container and UB prerequisites in the [MemCache deployment guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend). These include exposing `/dev/ummu` and `/dev/uburma` and mounting `/usr/bin/urma_admin`, `/lib/route.conf`, and `/etc/hccl_rootinfo.json`.
+
+    Use the Python environment that runs `vllm`. Ensure that `/etc/hccn.conf` and the host Ascend driver directory are available in the container. Check that `/usr/local/Ascend/driver/version.info` is readable and that the driver is supported by MemFabric.
+
+    Save the following as `memcache-env.sh`. Replace the first two paths with the package `Location` values from `pip show` plus `/memcache_hybrid/lib` and `/memfabric_hybrid/lib`, respectively. Keep the existing CANN and Mooncake library paths.
+
+    ```bash
+    export MEMCACHE_LIB_DIR="<MEMCACHE_LIBRARY_DIRECTORY>"
+    export MEMFABRIC_LIB_DIR="<MEMFABRIC_LIBRARY_DIRECTORY>"
+    export PYTHON_LIB_DIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR") or "")')"
+    export LD_LIBRARY_PATH="${MEMCACHE_LIB_DIR}:${MEMFABRIC_LIB_DIR}${PYTHON_LIB_DIR:+:${PYTHON_LIB_DIR}}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+    export PYTHONHASHSEED=0
+    ```
 
     Save the following as `mmc-meta.conf` in a directory accessible from the container. Check that ports `55037`, `56037`, and `58037` are available in the container.
 
@@ -754,19 +788,28 @@ HTTP health checks confirm only that the processes are ready; they do not verify
     Start MetaService in its own terminal. Replace `<MEMCACHE_CONFIG_DIR>` with the absolute path to the configuration directory inside the container.
 
     ```bash
+    source "<MEMCACHE_CONFIG_DIR>/memcache-env.sh"
     export MMC_META_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-meta.conf"
     python3 -c 'from memcache_hybrid import MetaService; MetaService.main()'
     ```
 
-    #### 5.4.2 Configure Prefill and Decode
-
-    Reuse `run_p.sh` and `run_d.sh` from Section 5.2, including their device assignments, parallelism, service endpoints, and local prefix caching. Add this line before `vllm serve` in both scripts:
+    Confirm that MetaService starts without errors and that its metrics endpoint responds from another terminal in the container:
 
     ```bash
-    export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
+    curl --noproxy '*' --fail --silent --show-error --max-time 5 http://127.0.0.1:58037/metrics
     ```
 
-    Replace each existing `--kv-transfer-config` value with its JSON object below, enclosed in single quotes. `MultiConnector` groups Mooncake V2 and AscendStore. Both sides use non-layerwise MemCache operation. Assign distinct lookup identifiers to the two AscendStore configurations on the host.
+    #### 5.4.2 Configure Prefill and Decode
+
+    Reuse `run_p.sh` and `run_d.sh` from Section 5.2, including their device assignments, parallelism, service endpoints, and local prefix caching. In both scripts, add the following after the existing runtime and library setup and before `vllm serve`:
+
+    ```bash
+    source "<MEMCACHE_CONFIG_DIR>/memcache-env.sh"
+    export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
+    export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
+    ```
+
+    Replace each existing `--kv-transfer-config` value with its JSON object below, enclosed in single quotes. `MultiConnector` groups Mooncake V2 and AscendStore. Both sides use non-layerwise MemCache operation. `lookup_rpc_port` identifies a local IPC socket. Use different identifiers for services sharing `VLLM_RPC_BASE_PATH` and the same DP index.
 
     **Prefill (`run_p.sh`)**
 
@@ -856,8 +899,8 @@ HTTP health checks confirm only that the processes are ready; they do not verify
 
     #### 5.4.3 Start and Verify the Service
 
-    1. Start P and D in separate terminals after MetaService is ready. Verify LocalService registration and DRAM capacity in the MemCache logs or in the MetaService metrics at `http://127.0.0.1:58037/metrics`.
-    2. Start the Pull proxy and send the generation request from [Section 5.2.3](#523-proxy-and-functional-verification). Check that the proxy returns generated text and that P and D record a successful Mooncake KV transfer.
+    1. After MetaService is ready, run `bash run_p.sh` and `bash run_d.sh` in separate terminals. Verify LocalService registration and DRAM capacity in the MemCache logs or in the MetaService metrics at `http://127.0.0.1:58037/metrics`.
+    2. Check both P and D `/health` endpoints on the service IP and HTTP ports `30060` and `30050`. Once both respond successfully, start the Pull proxy and run the proxy health check and generation request from [Section 5.2.3](#523-proxy-and-functional-verification). Check that the proxy returns generated text and that P and D record a successful Mooncake KV transfer.
     3. Send a long prompt to model `qwen3.6` through the proxy. After P stores the prefix in MemCache, send a second prompt with the same long token prefix and a different suffix. Confirm a valid response and correlate the second request with an external-cache hit and load in the Prefill logs or metrics. Local prefix caching is also enabled, so use the external-cache metrics to confirm DRAM reuse.
 
 ## 6 Functional Verification
