@@ -1239,13 +1239,16 @@ def test_v18b_kv_drain_dumps_on_tp_ranks(tmp_path: Path, tp_rank: int, job_field
     jobs = [
         {
             "req_id": "r1",
+            "dump_block_table_wave": 1,
             **job_fields,
         }
     ]
     RuntimeGuardProcessor._run_kv_dumps(proc, jobs)
     shard = tmp_path / "kv_cache" / job_fields["incident_type"] / "r1" / "wave_unknown" / dump_rank_tag(runner)
     assert shard.is_dir()
-    assert list(shard.glob("*.pt"))
+    payload = torch.load(next(shard.glob("*.pt")), weights_only=True)
+    assert payload["dump_block_table_wave"] == (2 if job_fields["incident_type"] == "manual_trigger" else 1)
+    assert payload["dump_copy_wave"] == 2
 
 
 def test_v18e_local_stash_drops_when_dump_inactive():
@@ -1528,6 +1531,7 @@ def _dump_ctx(incident, runtime_config, kv_reader, quota, *, req_ids=None) -> Si
         detail={},
         action_overrides={},
         submit_async=lambda job: None,
+        wave_tracker=None,
     )
 
 
@@ -2234,7 +2238,7 @@ def test_v26a_after_sample_cpu_does_not_block_return():
     p = _bare_processor()
     snap = AfterSampleCpuSnapshot(
         req_ids=["r1"],
-        has_nonempty_sampled=True,
+        output_ends={"r1": 1},
         skip_req_ids=None,
     )
     logits = Incident(incident_type="logits_finite", req_id="r1")

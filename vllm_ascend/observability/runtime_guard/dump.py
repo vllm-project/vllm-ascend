@@ -161,6 +161,8 @@ def write_kv_dump_request_info(
     wave: int | None = None,
     block_ids: list[int] | None = None,
     manager_block_ids_by_group: list[list[int]] | None = None,
+    dump_block_table_wave: int | None = None,
+    dump_block_table_end_wave: int | None = None,
     tokenizer: Any | None = None,
     save_sensitive_info: bool = False,
     decode_token_ids: bool = True,
@@ -204,6 +206,9 @@ def write_kv_dump_request_info(
     }
     if manager_block_ids_by_group is not None:
         payload["manager_block_ids_by_group"] = manager_block_ids_by_group
+        payload["dump_block_table_wave"] = dump_block_table_wave
+        if dump_block_table_end_wave is not None:
+            payload["dump_block_table_end_wave"] = dump_block_table_end_wave
     try:
         out_dir.mkdir(parents=True, exist_ok=True)
         path.write_text(dumps_report_json(payload, indent=2) + "\n", encoding="utf-8")
@@ -347,14 +352,14 @@ def _block_ids_from_v2_block_tables(
         return []
     # Attribute present ⇒ table already kernel-expanded (_310p / older paths).
     if getattr(block_tables, "blocks_per_kv_block", None) is not None:
-        return _manager_ids_from_pages(runner, ids, kv_cache_group) if manager_ids else ids
+        return manager_ids_from_pages(runner, ids, kv_cache_group) if manager_ids else ids
     if manager_ids:
         return ids
     ratio, _unknown = _blocks_per_kv_block_for_group(runner, kv_cache_group)
     return expand_manager_block_ids(ids, ratio)
 
 
-def _manager_ids_from_pages(runner: Any, pages: list[int], gid: int) -> list[int]:
+def manager_ids_from_pages(runner: Any, pages: list[int], gid: int) -> list[int]:
     ratio, _ = _blocks_per_kv_block_for_group(runner, gid)
     return [page // ratio for page in pages[::ratio]] if ratio > 1 else list(pages)
 
@@ -373,7 +378,7 @@ def request_manager_blocks(
     """Freeze one manager row per group. A supplied group-0 row is already in kernel pages."""
     groups = getattr(getattr(runner, "kv_cache_config", None), "kv_cache_groups", None)
     group0 = (
-        _manager_ids_from_pages(runner, group0_pages, 0)
+        manager_ids_from_pages(runner, group0_pages, 0)
         if group0_pages
         else block_ids_for_request(runner, req_id, req_idx, manager_ids=True)
     )

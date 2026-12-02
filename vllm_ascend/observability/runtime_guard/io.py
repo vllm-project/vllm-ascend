@@ -215,33 +215,36 @@ class RequestIoSnapshotManager:
         self._cache.pop(f"{req_id}|0", None)
         self._cache.pop(f"{req_id}|1", None)
 
-    def cumulative_output_since(self, req_id: str, consumed: int) -> tuple[int, list[int]]:
-        """Tail-only cumulative view: ``(total_len, ids[consumed:])``.
+    def cumulative_output_since(self, req_id: str, consumed: int, end: int | None = None) -> tuple[int, list[int]]:
+        """Read the cumulative output tail up to the supplied sample boundary.
 
         Avoids a full list copy for detectors that only need new ids since a
         per-req cursor.
         """
-        return RequestGuardStore.get().new_output_ids_since(req_id, consumed)
+        return RequestGuardStore.get().new_output_ids_since(req_id, consumed, end)
 
-    def append_output(self, req_id: str, token_ids: Any) -> None:
+    def append_output(self, req_id: str, token_ids: Any) -> int | None:
         """Normalize accepted ids and append into :class:`RequestGuardStore`.
 
         Drops ``-1`` placeholders. MR v2 records each step once, in
         ``after_sample_hot_path``. Fully-off never calls this.
         """
         if not req_id:
-            return
+            return None
         new_ids = filter_valid_token_ids(token_ids)
         if not new_ids:
-            return
-        RequestGuardStore.get().append_output_ids(req_id, new_ids)
+            return None
+        end = RequestGuardStore.get().append_output_ids(req_id, new_ids)
         # Same-wave ``include_token_ids`` snapshots must not keep pre-append ids.
         self.clear_req_cache(req_id)
+        return end
 
     def append_batch(
         self,
         req_ids: list[str] | None,
         sampled_rows: Any,
+        *,
+        output_ends: dict[str, int] | None = None,
     ) -> None:
         """Append one step of per-req sampled / accepted token rows."""
         if not req_ids or sampled_rows is None:
@@ -253,7 +256,9 @@ class RequestIoSnapshotManager:
                 row = sampled_rows[i]
             except (IndexError, TypeError, KeyError):
                 continue
-            self.append_output(req_id, row)
+            end = self.append_output(req_id, row)
+            if output_ends is not None and end is not None:
+                output_ends[req_id] = end
 
     def snapshot(
         self,

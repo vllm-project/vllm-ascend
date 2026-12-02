@@ -242,10 +242,15 @@ class RuntimeGuardDumpMixin:
                 # them with the same logical blocks of the same request.
                 finished_at = bool(job.get(REQUEST_FINISHED_AT_DUMP_KEY)) or store.is_request_finished(req_id)
                 rows = job.get("manager_block_ids_by_group") or []
+                table_wave = job.get("dump_block_table_wave")
+                table_end_wave = job.get("dump_block_table_end_wave")
                 live_rows = request_manager_blocks(self.runner, req_id)
                 # Manual dumps can run locally or arm before prefill allocates pages.
                 if incident_type == MANUAL_TRIGGER_TYPE and not any(rows):
                     rows = live_rows
+                    # The runner thread reads these rows at the end of this wave.
+                    table_wave = self.wave_tracker.current_wave()
+                    table_end_wave = None
                 if not any(rows):
                     logger.warning(
                         "[runtime_guard dump_kv] skip empty local block_ids req_id=%s rank=%s",
@@ -285,6 +290,9 @@ class RuntimeGuardDumpMixin:
                         # Stamp incident meta for async save failure markers.
                         snap.payload.setdefault("incident_type", incident_type)
                         snap.payload["dump_copy_wave"] = self.wave_tracker.current_wave()
+                        snap.payload["dump_block_table_wave"] = table_wave
+                        if table_end_wave is not None:
+                            snap.payload["dump_block_table_end_wave"] = table_end_wave
                         if wave_i is not None:
                             snap.payload.setdefault("dump_arm_wave", wave_i)
                         snap.payload.setdefault("dump_root", str(dump_root))
