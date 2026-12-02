@@ -338,7 +338,11 @@ def _make_mx_quant_extra_check(expected_scale_alg: int):
         kwargs = quant_nodes[0].kwargs
         raw_scale_alg = kwargs.get("scale_alg", 0)
         effective_scale_alg = 0 if raw_scale_alg is None else raw_scale_alg
-        if isinstance(effective_scale_alg, bool) or effective_scale_alg != expected_scale_alg:
+        if (
+            isinstance(effective_scale_alg, bool)
+            or not isinstance(effective_scale_alg, int)
+            or effective_scale_alg != expected_scale_alg
+        ):
             return False
         if kwargs.get("axis", -1) != -1:
             return False
@@ -488,14 +492,14 @@ def _model_uses_w4a4_quant(vllm_config: VllmConfig | None) -> bool:
 
 
 class AddRMSNormQuantFusionPass(VllmInductorPass):
-    """Fuse AddRMSNorm with the INT8 dynamic activation quantize on Ascend.
+    """Fuse RMSNorm/AddRMSNorm with INT8 or MXFP8 activation quantization on Ascend.
 
-    Scope: a quantize node is replaced only when its ``dst_type`` is
-    ``torch.int8``, i.e. W8A8 and the int8-activation part of W4A8 - the weight
-    width never appears in the graph, only the activation dtype does.
-    ``_model_uses_w4a4_quant()`` disables the pass for W4A4 models, and other
-    activation dtypes (fp8, int4) do not match the patterns, so those models
-    keep the unfused path instead of being fused incorrectly.
+    Scope: replaces ``torch.int8`` dynamic/static quantization patterns (W8A8
+    and the INT8-activation part of W4A8) and, on hardware supporting
+    ``DYNAMIC_MX_QUANT_FUSION``, ``torch.float8_e4m3fn`` dynamic MX quantization
+    patterns while preserving ``scale_alg``. ``_model_uses_w4a4_quant()``
+    disables the pass for W4A4 INT4 models, and other activation dtypes (e.g.
+    ``float8_e5m2``, ``int4``) or unsupported MX quantizer kwargs stay unfused.
     """
 
     def __init__(self, vllm_config: VllmConfig):

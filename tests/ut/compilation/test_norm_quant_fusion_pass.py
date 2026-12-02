@@ -524,3 +524,19 @@ class TestMXFP8NormQuantFusionScaleAlg(TestBase):
                 ("RMSNormDynamicMXQuantPattern", 1e-6, 0),
             },
         )
+
+    def test_extra_check_rejects_non_int_scale_alg_strictly(self):
+        class _SymbolicScaleAlg:
+            def __ne__(self, _other):
+                return "non-bool-symbolic-expr"
+
+        check = self.norm_fusion._make_mx_quant_extra_check(0)
+        with self._patched_ops():
+            for bad_value in (False, True, 0.0, "0", _SymbolicScaleAlg()):
+                fake_node = SimpleNamespace(
+                    op="call_function",
+                    target=torch.ops.npu.npu_dynamic_mx_quant,
+                    kwargs={"scale_alg": bad_value},
+                )
+                result = check(SimpleNamespace(nodes=[fake_node]))
+                self.assertIs(result, False)
