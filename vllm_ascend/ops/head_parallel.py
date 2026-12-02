@@ -137,11 +137,24 @@ class HeadParallelRowLinear(RowParallelLinear):
         """Whether the combined TP x PCP group can split this row extent."""
         return num_rows % self.head_parallel_group.world_size == 0
 
-    def forward(self, input_, scatter_idx=None, scatter_mask=None):
+    def forward(self, input_, scatter_idx=None, scatter_mask=None, input_is_scatter_ordered: bool = False):
         if not self.input_is_parallel:
             input_ = input_.chunk(self.tp_size, dim=-1)[self.tp_rank].contiguous()
+        if input_is_scatter_ordered and scatter_idx is not None:
+            raise ValueError("Pre-scattered head-parallel input must not provide scatter metadata")
         bias = None if self.tp_rank > 0 or self.skip_bias_add else self.bias
         output = self.quant_method.apply(self, input_, bias)
+        if input_is_scatter_ordered:
+            if not self.can_reduce_scatter_rows(output.shape[0]):
+                raise ValueError(
+                    "Pre-scattered head-parallel row count must be divisible "
+                    f"by the combined group size: {output.shape[0]} vs "
+                    f"{self.head_parallel_group.world_size}"
+                )
+            output = self.head_parallel_group.reduce_scatter(output, dim=0)
+            if not self.return_bias:
+                return output
+            return output, self.bias if self.skip_bias_add else None
         if scatter_idx is not None:
             if scatter_mask is None:
                 raise ValueError("Head-parallel reduce-scatter requires a validity mask")

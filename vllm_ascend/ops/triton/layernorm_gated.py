@@ -124,6 +124,127 @@ def _layer_norm_fwd_1pass_kernel_npu(
     tl.store(y_ptrs, y, mask=row_mask[:, None] & col_mask[None, :])
 
 
+@triton.jit(
+    do_not_specialize=[
+        "stride_x_token",
+        "stride_x_head",
+        "stride_z_token",
+        "stride_z_head",
+        "stride_y_token",
+        "stride_y_head",
+        "output_tokens",
+        "eps",
+    ]
+)
+def _gdn_layer_norm_scatter_kernel(
+    X,
+    Y,
+    W,
+    Z,
+    indices,
+    valid,
+    stride_x_token,
+    stride_x_head,
+    stride_z_token,
+    stride_z_head,
+    stride_y_token,
+    stride_y_head,
+    output_tokens,
+    eps,
+    HEADS: tl.constexpr,
+    N: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    ACTIVATION: tl.constexpr,
+):
+    """Apply gated RMSNorm while writing PCP scatter-ordered token rows."""
+    # One program owns one destination token and all of its value heads. This
+    # loads the permutation metadata once and keeps all source reads within one
+    # contiguous token instead of mixing unrelated scattered rows in a tile.
+    dst_token = tl.program_id(0)
+    head = tl.arange(0, BLOCK_H)
+    cols = tl.arange(0, BLOCK_N)
+    token_in_range = dst_token < output_tokens
+    token_valid = tl.load(valid + dst_token, mask=token_in_range, other=0).to(tl.int1)
+    src_token = tl.load(indices + dst_token, mask=token_in_range, other=0)
+    value_mask = token_valid & (head[:, None] < HEADS) & (cols[None, :] < N)
+
+    x_ptrs = X + src_token[:, None] * stride_x_token + head[:, None] * stride_x_head + cols[None, :]
+    z_ptrs = Z + src_token[:, None] * stride_z_token + head[:, None] * stride_z_head + cols[None, :]
+    x = tl.load(x_ptrs, mask=value_mask, other=0.0).to(tl.float32)
+    z = tl.load(z_ptrs, mask=value_mask, other=0.0).to(tl.float32)
+    w = tl.load(W + cols, mask=cols < N, other=0.0).to(tl.float32)
+
+    xbar = tl.where(cols[None, :] < N, x, 0.0)
+    rstd = 1.0 / tl.sqrt(tl.sum(xbar * xbar, axis=1) / N + eps)
+    y = x * rstd[:, None] * w[None, :]
+    if ACTIVATION == 0:
+        y *= z * tl.sigmoid(z)
+    else:
+        y *= tl.sigmoid(z)
+    y = tl.where(token_valid, y, 0.0)
+
+    y_ptrs = Y + dst_token[:, None] * stride_y_token + head[:, None] * stride_y_head + cols[None, :]
+    tl.store(y_ptrs, y, mask=token_in_range & (head[:, None] < HEADS) & (cols[None, :] < N))
+
+
+def gdn_layer_norm_scatter_npu(
+    x: torch.Tensor,
+    z: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    indices: torch.Tensor,
+    valid: torch.Tensor,
+    *,
+    activation: str = "swish",
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Fused GDN gated RMSNorm and logical-to-PCP row permutation."""
+    if x.ndim != 3 or z.ndim != 3:
+        raise ValueError("GDN norm-scatter expects [tokens, heads, dim] inputs")
+    if x.shape[1:] != z.shape[1:]:
+        raise ValueError("GDN norm-scatter input and gate head shapes must match")
+    if indices.ndim != 1 or valid.ndim != 1 or indices.shape != valid.shape:
+        raise ValueError("GDN norm-scatter metadata must be equal-length vectors")
+    if x.stride(-1) != 1 or z.stride(-1) != 1:
+        raise ValueError("GDN norm-scatter feature dimensions must be contiguous")
+    if weight.shape != (x.shape[-1],) or weight.stride(-1) != 1:
+        raise ValueError("GDN norm-scatter weight must match the head dimension")
+    output_shape = (indices.numel(), x.shape[1], x.shape[2])
+    if out is None:
+        out = torch.empty(output_shape, dtype=x.dtype, device=x.device)
+    elif out.shape != output_shape or out.dtype != x.dtype or out.device != x.device or not out.is_contiguous():
+        raise ValueError("GDN norm-scatter output must be contiguous and match the physical scatter shape")
+    if out.numel() == 0:
+        return out
+
+    block_h = triton.next_power_of_2(x.shape[1])
+    block_n = triton.next_power_of_2(x.shape[-1])
+    grid = (indices.numel(),)
+    _gdn_layer_norm_scatter_kernel[grid](
+        x,
+        out,
+        weight,
+        z,
+        indices,
+        valid,
+        x.stride(0),
+        x.stride(1),
+        z.stride(0),
+        z.stride(1),
+        out.stride(0),
+        out.stride(1),
+        indices.numel(),
+        eps,
+        HEADS=x.shape[1],
+        N=x.shape[2],
+        BLOCK_H=block_h,
+        BLOCK_N=block_n,
+        ACTIVATION=_activation_id(activation),
+    )
+    return out
+
+
 def layer_norm_fwd_npu(
     x,
     weight,
