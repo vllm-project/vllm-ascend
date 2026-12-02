@@ -184,11 +184,10 @@ TRITON_KERNEL_OVERRIDES: dict[str, Callable[..., Any]] = {
     "vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils.rejection_sample": npu_rejection_sample,
     # ---- other upstream modules --------------------------------------------
     # Defined in topk_topp_triton.py; topk_topp_sampler only from-imports
-    # it. The identity sweep covers every copy site.
-    # Latent mismatch: upstream's ``mask_value`` has no parameter on the
-    # Ascend impl. The sole caller never passes it today, so nothing
-    # breaks; the parameter (and its semantics) belong with the follow-up
-    # signature work.
+    # it. The identity sweep covers every copy site. The impl mirrors
+    # upstream's signature: a non-default ``mask_value`` bypasses the
+    # fused NPU operator (its ABI has no fill value) and runs upstream's
+    # reference implementation with the ``-inf`` sentinel rewritten.
     "vllm.v1.sample.ops.topk_topp_triton.apply_top_k_top_p_triton": apply_top_k_top_p,
     "vllm.v1.worker.gpu.structured_outputs._apply_grammar_bitmask_kernel": apply_grammar_bitmask_npu,
     "vllm.v1.worker.mamba_utils.precopy_mamba_align_fused_kernel": precopy_mamba_align_fused_kernel,
