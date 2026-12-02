@@ -19,6 +19,10 @@
 ``COMPILE_CUSTOM_KERNELS=0`` (CPU CI / docs) and ``=1`` (Ascend image / wheel)
 must both package the module via setuptools — not only a cmake sidecar that
 can be omitted from the wheel because ``*.so`` is gitignored.
+
+Source-text matching assertions were removed (review feedback): the wheel
+either contains a loadable ``rare_feed_native`` or it does not — prove it by
+building and importing, never by grepping setup.py / CMakeLists strings.
 """
 
 from __future__ import annotations
@@ -36,22 +40,6 @@ RARE_EXT_NAME = f"{RARE_PKG}.rare_feed_native"
 SRC = REPO_ROOT / "vllm_ascend/observability/runtime_guard/detector/rare/rare_feed_native.c"
 SETUP_PY = REPO_ROOT / "setup.py"
 CMAKE = REPO_ROOT / "CMakeLists.txt"
-
-
-def test_setup_always_registers_plain_extension():
-    text = SETUP_PY.read_text(encoding="utf-8")
-    assert "_RARE_FEED_NATIVE_EXT = Extension(" in text
-    assert 'name="vllm_ascend.observability.runtime_guard.detector.rare.rare_feed_native"' in text
-    # Must start from the plain Extension, then optionally append CMake.
-    assert "ext_modules: list[Extension] = [_RARE_FEED_NATIVE_EXT]" in text
-    assert 'ext_modules.append(CMakeExtension(name="vllm_ascend.vllm_ascend_C"))' in text
-    # Regression: do not replace the list with cmake-only (drops rare from wheel).
-    assert 'ext_modules = [CMakeExtension(name="vllm_ascend.vllm_ascend_C")]' not in text
-
-
-def test_cmake_does_not_own_rare_feed_native():
-    text = CMAKE.read_text(encoding="utf-8")
-    assert "add_library(rare_feed_native" not in text
 
 
 def test_source_present():
