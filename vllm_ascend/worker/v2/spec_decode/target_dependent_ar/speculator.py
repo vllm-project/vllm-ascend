@@ -48,7 +48,7 @@ from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAMetadata
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.compilation.updatable_graph import ContextSource, SharedSource
-from vllm_ascend.utils import model_supports_dcp
+from vllm_ascend.utils import model_supports_dcp, vllm_version_is
 from vllm_ascend.worker.dcp_utils import DCPManager
 from vllm_ascend.worker.v2.aclgraph_utils import _get_graph_update_backend
 from vllm_ascend.worker.v2.attn_utils import (
@@ -368,14 +368,12 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
     ) -> None:
         # Initialize the draft attention backend with its PCP=1 config.
         with set_current_vllm_config(self.attn_vllm_config):
-            super().set_attn(
-                model_state,
-                kv_cache_config,
-                block_tables,
-                target_input_buffers,
-                target_attn_groups,
-                *((kernel_block_sizes,) if kernel_block_sizes is not None else ()),
-            )
+            attn_args = (model_state, kv_cache_config, block_tables, target_input_buffers, target_attn_groups)
+            if vllm_version_is("0.34.0"):
+                super().set_attn(*attn_args)
+            else:
+                assert kernel_block_sizes is not None, "kernel_block_sizes is required by vLLM main"
+                super().set_attn(*attn_args, kernel_block_sizes)
 
             # Use the first executable draft attention layer as the architecture
             # discriminator and cache it for ACL graph parameter updates.

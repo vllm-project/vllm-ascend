@@ -660,7 +660,7 @@ def test_dflash_attention_uses_only_draft_layers_and_int32_slots(monkeypatch, ac
     monkeypatch.setattr(DFlashSpeculator, "set_attn", MagicMock())
     monkeypatch.setattr(dflash_module, "get_layers_from_vllm_config", lambda *args: layers)
 
-    speculator.set_attn(None, cache, None, None, None)
+    speculator.set_attn(None, cache, None, None, None, kernel_block_sizes=[128])
 
     assert speculator.attn_backends == {
         name: backend for name, backend in backends.items() if active_layers is None or name in active_layers
@@ -705,7 +705,7 @@ def test_dflash_context_only_prefill_does_not_read_mla_builders(monkeypatch, win
     monkeypatch.setattr(dflash_module, "vllm_version_is", lambda _version: False)
     monkeypatch.setattr(dflash_module, "install_ascend_dflash_input_preparation", MagicMock())
 
-    speculator.set_attn(None, cache, None, None, None)
+    speculator.set_attn(None, cache, None, None, None, kernel_block_sizes=[128])
 
     assert speculator.attn_backends == {layer_name: backend}
     assert speculator.attn_architecture == "MLA"

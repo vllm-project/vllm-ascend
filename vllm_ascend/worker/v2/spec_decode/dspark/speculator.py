@@ -239,14 +239,12 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
     ) -> None:
         # Initialize the draft attention backend with its PCP=1 config.
         with set_current_vllm_config(self.attn_vllm_config):
-            super().set_attn(
-                model_state,
-                kv_cache_config,
-                block_tables,
-                target_input_buffers,
-                target_attn_groups,
-                *((kernel_block_sizes,) if kernel_block_sizes is not None else ()),
-            )
+            attn_args = (model_state, kv_cache_config, block_tables, target_input_buffers, target_attn_groups)
+            if vllm_version_is("0.34.0"):
+                super().set_attn(*attn_args)
+            else:
+                assert kernel_block_sizes is not None, "kernel_block_sizes is required by vLLM main"
+                super().set_attn(*attn_args, kernel_block_sizes)
             self._context_slot_mappings = self._context_slot_mappings.to(torch.int32)  # type: ignore[has-type]
             # npu needs attn_backends to update full graph params in run_fullgraph.
             attn_backends: dict[str, type[AttentionBackend]] = {}
