@@ -49,6 +49,7 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa import (
     qsa_compress_groups_with_ratio,
     qsa_store_cache_rows,
 )
+from vllm_ascend.ops.triton.qwen4_exp.qsa_metadata import build_qsa_metadata_npu
 
 from .attention_dispatch import build_qsa_request_plan, dispatch_qsa_attention
 from .gbsa import GBSA_PAGE_SIZE, qsa_gbsa_attention
@@ -789,9 +790,11 @@ upstream_qsa.Qwen4ExpQSABackend = AscendQSABackend  # type: ignore[attr-defined]
 # required before LightningIndexer or the Triton QSA selector consumes them.
 QSAIndexerBackend.uses_descriptor_cache_view = True
 
-# The indexer module selects its Triton metadata builder at import time. The
-# upstream kernel uses CUDA PDL intrinsics, so Ascend uses the Torch path.
-qsa_indexer.build_qsa_metadata = qsa_indexer._build_qsa_metadata_torch
+# The indexer module selects its Triton metadata builder at import time. Its
+# kernel uses CUDA PDL intrinsics and emits the AMD pre-compression work list,
+# so Ascend installs one fused kernel that builds only the tensors the Ascend
+# indexer reads.
+qsa_indexer.build_qsa_metadata = build_qsa_metadata_npu
 
 
 class AscendPCPQSAIndexerMetadataBuilder(QSAIndexerMetadataBuilder):
