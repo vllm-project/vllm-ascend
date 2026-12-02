@@ -126,6 +126,15 @@ vllm serve "/xxxxx/DeepSeek-V2-Lite-Chat" \
 
 ### 3. Start proxy_server
 
+**API compatibility:** The example proxy supports generation through
+`POST /v1/completions` and `POST /v1/chat/completions` only. The OpenAI Responses
+API (`POST /v1/responses`) and Anthropic Messages API (`POST /v1/messages`) are
+not supported and return HTTP 404. This also applies to
+`load_balance_proxy_layerwise_server_example.py`. The proxies do not forward
+these unsupported routes or translate their protocols, even if the backend
+supports them. Configure clients to use Completions or Chat Completions;
+changing only a Responses or Messages client's base URL is insufficient.
+
 ```shell
 cd /vllm-ascend/examples/disaggregate_prefill_v1/
 python load_balance_proxy_server_example.py --host localhost --prefiller-hosts host1 host2 --prefiller-ports 8100 8101 --decoder-hosts host3 host4 --decoder-ports 8200 8201
