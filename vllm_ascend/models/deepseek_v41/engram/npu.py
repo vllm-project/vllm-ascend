@@ -155,14 +155,10 @@ class HostUvaBufferCleanupError(RuntimeError):
         self.host_buffer = host_buffer
 
 
-def register_host_range(lib, address, size, flags):
-    return lib.aclrtHostRegisterV2(address, size, flags)
-
-
 class HostUvaBuffer:
     """Host memory the device gathers from directly."""
 
-    def __init__(self, shape, dtype, device, buffer_name, module, *, register_host=register_host_range):
+    def __init__(self, shape, dtype, device, buffer_name, module):
         self.lib = _host_library()
         self._registered = False
         self.ptrs = None
@@ -186,7 +182,7 @@ class HostUvaBuffer:
         try:
             self.buffer = (ctypes.c_char * size).from_address(self.pointer.value)
             self.tensor = torch.frombuffer(self.buffer, dtype=dtype).reshape(shape)
-            rc = register_host(self.lib, self.pointer, size, DeviceOperator.host_register_flags())
+            rc = self.lib.aclrtHostRegisterV2(self.pointer, size, DeviceOperator.host_register_flags())
             if rc:
                 raise RuntimeError(f"aclrtHostRegisterV2 failed: rc={rc} size={size}")
             self._registered = True
@@ -306,18 +302,7 @@ class SharedUvaBuffer:
     mapping with CANN. The leader unlinks it after all ranks have attached.
     """
 
-    def __init__(
-        self,
-        shape,
-        dtype,
-        device,
-        group,
-        buffer_name,
-        module,
-        *,
-        checkpoint_layer_id: int | None = None,
-        register_host=register_host_range,
-    ):
+    def __init__(self, shape, dtype, device, group, buffer_name, module, *, checkpoint_layer_id: int | None = None):
         self.lib = _host_library()
         self.group = group
         rows = int(shape[0])
@@ -365,7 +350,7 @@ class SharedUvaBuffer:
                 registration = f"rank={rank} layer={checkpoint_layer_id} table={table} bytes={size} shm={name}"
                 logger.info("Shared Engram registration start %s", registration)
                 started = monotonic()
-            rc = register_host(self.lib, address_of_mapping, size, flags)
+            rc = self.lib.aclrtHostRegisterV2(address_of_mapping, size, flags)
             if not rc:
                 # Let close() unregister the range even if the end clock or logger raises.
                 self.pointer = address_of_mapping
