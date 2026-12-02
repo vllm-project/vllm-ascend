@@ -148,7 +148,7 @@ class Qwen4ExpPreparedInputAdapter:
         self._layers: tuple[Any, ...] = ()
         self._rope_buffers: dict[tuple[int, tuple[int, ...], torch.dtype, torch.device], torch.Tensor] = {}
         self._metadata_buffers: dict[tuple[object, ...], torch.Tensor] = {}
-        self._graph_query_offsets: dict[tuple[torch.device, int], torch.Tensor] = {}
+        self._graph_query_offsets: dict[tuple[torch.device, int, int], torch.Tensor] = {}
         self.register_model(model)
 
     def register_model(self, model: torch.nn.Module) -> None:
@@ -381,9 +381,9 @@ class Qwen4ExpPreparedInputAdapter:
             )
             if full_graph:
                 qli_inputs = (
-                    self._persistent_metadata(("qli_cu_q", requests), cu_q_clamped),
-                    self._persistent_metadata(("qli_seq_k", requests), seqused_k),
-                    self._persistent_metadata(("qli_res_k", requests), cmp_residual_k),
+                    self._persistent_metadata(("qli_cu_q", graph_rows, requests), cu_q_clamped),
+                    self._persistent_metadata(("qli_seq_k", graph_rows, requests), seqused_k),
+                    self._persistent_metadata(("qli_res_k", graph_rows, requests), cmp_residual_k),
                 )
             else:
                 qli_inputs = (cu_q_clamped, seqused_k, cmp_residual_k)
@@ -437,9 +437,9 @@ class Qwen4ExpPreparedInputAdapter:
             and int(graph_offsets.shape[0]) >= requests + 1
         ):
             graph_offsets = graph_offsets[: requests + 1]
-            # Capture and replay use the same int64 buffer. The runner supplies
-            # padded request boundaries on device, including synthetic requests.
-            key = (graph_offsets.device, requests)
+            # Capture and replay use the same int64 buffer. Key by `(device, rows, requests)`
+            # so main (rows=4*requests) and MTP draft (rows=requests) never alias buffers.
+            key = (graph_offsets.device, rows, requests)
             graph_cu_q = self._graph_query_offsets.get(key)
             if graph_cu_q is None:
                 graph_cu_q = torch.empty(requests + 1, dtype=torch.int64, device=graph_offsets.device)
@@ -568,7 +568,9 @@ class Qwen4ExpPreparedInputAdapter:
         if is_c8:
             main.qsa_c8_gbsa_rows = rows
             if used_q is not None:
-                cached_used_q = self._persistent_metadata(("gbsa_used_q", requests), used_q) if full_graph else used_q
+                cached_used_q = (
+                    self._persistent_metadata(("gbsa_used_q", rows, requests), used_q) if full_graph else used_q
+                )
             else:
                 cached_used_q = None
             if cu_q_candidate is not None:
