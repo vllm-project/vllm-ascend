@@ -13,7 +13,6 @@ from vllm.model_executor.warmup.jit_warmup import kernel_launcher
 from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     LaunchSpec,
     TritonWarmupTensor,
-    triton_scalar_specialization_rep,
 )
 from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
@@ -23,7 +22,7 @@ from vllm_ascend.ops.triton.ascend_jit_warmup import AscendTritonJitKernel
 _PAD_V2_REPLAYED_SLOTS_BLOCK = 1024
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["group_stride", "replay_window"])
 def _pad_v2_replayed_slots_kernel(
     slot_mappings_ptr,
     group_stride,
@@ -59,9 +58,11 @@ class PadV2ReplayedSlotsKernel(AscendTritonJitKernel["PadV2ReplayedSlotsKernel.C
     """JIT warmup wrapper for ``_pad_v2_replayed_slots_kernel``.
 
     The kernel only launches on requests whose prefix-cache hit triggers SWA
-    bounded prefix replay, so startup dummy runs never compile it. Registering
-    the deployment's replay geometry in ``kernel_warmup`` removes the cold-start
-    JIT compilation stall on the first prefix-cache hit.
+    bounded prefix replay, so startup dummy runs never compile it. Marking
+    ``group_stride`` and ``replay_window`` as ``do_not_specialize`` lets one
+    precompiled kernel per ``(slot_mappings_dtype, positions_dtype, num_groups)``
+    cover both local and PCP replay layouts without runtime specialization
+    mismatches.
     """
 
     kernel = _pad_v2_replayed_slots_kernel
@@ -69,9 +70,7 @@ class PadV2ReplayedSlotsKernel(AscendTritonJitKernel["PadV2ReplayedSlotsKernel.C
     @dataclass(frozen=True)
     class CompileKey:
         slot_mappings_dtype: torch.dtype
-        group_stride: int
         positions_dtype: torch.dtype
-        replay_window: int
         num_groups: int
         block: int = _PAD_V2_REPLAYED_SLOTS_BLOCK
 
@@ -79,17 +78,13 @@ class PadV2ReplayedSlotsKernel(AscendTritonJitKernel["PadV2ReplayedSlotsKernel.C
         self,
         *,
         slot_mappings_dtype: torch.dtype,
-        group_stride: int,
         positions_dtype: torch.dtype,
-        replay_window: int,
         num_groups: int,
         block: int = _PAD_V2_REPLAYED_SLOTS_BLOCK,
     ) -> PadV2ReplayedSlotsKernel.CompileKey:
         return self.CompileKey(
             slot_mappings_dtype=slot_mappings_dtype,
-            group_stride=triton_scalar_specialization_rep(int(group_stride)),
             positions_dtype=positions_dtype,
-            replay_window=triton_scalar_specialization_rep(int(replay_window)),
             num_groups=int(num_groups),
             block=int(block),
         )
@@ -98,17 +93,13 @@ class PadV2ReplayedSlotsKernel(AscendTritonJitKernel["PadV2ReplayedSlotsKernel.C
         self,
         *,
         slot_mappings_dtype: torch.dtype,
-        group_stride: int,
         positions_dtype: torch.dtype,
-        replay_window: int,
         num_groups: int,
         block: int = _PAD_V2_REPLAYED_SLOTS_BLOCK,
     ) -> list[PadV2ReplayedSlotsKernel.CompileKey]:
         return self._trace_dispatch(self.dispatch)(
             slot_mappings_dtype=slot_mappings_dtype,
-            group_stride=int(group_stride),
             positions_dtype=positions_dtype,
-            replay_window=int(replay_window),
             num_groups=int(num_groups),
             block=int(block),
         )
@@ -118,13 +109,13 @@ class PadV2ReplayedSlotsKernel(AscendTritonJitKernel["PadV2ReplayedSlotsKernel.C
             slot_mappings=TritonWarmupTensor(
                 compile_key.slot_mappings_dtype,
                 shape=(1, 1),
-                strides=(compile_key.group_stride, 1),
+                strides=(16, 1),
             ),
             cacheable_groups=TritonWarmupTensor(torch.int32, shape=(compile_key.num_groups,)),
             query_start_loc=TritonWarmupTensor(torch.int32, shape=(2,)),
             positions=TritonWarmupTensor(compile_key.positions_dtype, shape=(1,)),
             replay_start=TritonWarmupTensor(torch.int32, shape=(1,)),
-            replay_window=compile_key.replay_window,
+            replay_window=16,
             pad_slot_id=PAD_SLOT_ID,
             NUM_GROUPS=compile_key.num_groups,
             BLOCK=compile_key.block,
@@ -145,10 +136,9 @@ class PadV2ReplayedSlotsKernel(AscendTritonJitKernel["PadV2ReplayedSlotsKernel.C
         NUM_GROUPS: int,
         BLOCK: int,
         num_reqs: int,
-        kernel: Any = None,
     ) -> LaunchSpec:
         return (num_reqs,), dict(
-            kernel=_pad_v2_replayed_slots_kernel if kernel is None else kernel,
+            kernel=_pad_v2_replayed_slots_kernel,
             slot_mappings_ptr=slot_mappings,
             group_stride=slot_mappings.stride(0),
             cacheable_groups_ptr=cacheable_groups,
@@ -181,9 +171,7 @@ def register_pad_v2_replayed_slots_warmup(
         return False
     _PAD_V2_REPLAYED_SLOTS_KERNEL.register_warmup(
         slot_mappings_dtype=slot_mappings_dtype,
-        group_stride=group_stride,
         positions_dtype=positions_dtype,
-        replay_window=replay_window,
         num_groups=num_groups,
     )
     return True
