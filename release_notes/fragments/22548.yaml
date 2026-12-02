@@ -2,7 +2,7 @@ pr: 22548
 entries:
   - category: performance
     text: >-
-      The opt-in A3 RecoverSSM operators support four-token Qwen decode batches
-      without padding to a fixed request count and can apply sigmoid-gated
-      RMSNorm while writing the Verify output.
+      Add opt-in TileLang-backed A3 RecoverSSM Verify (with fused gated RMSNorm),
+      Commit, and multilayer Compact operators for four-token Qwen decode batches
+      (requires tilelang).
     hardware: [A3]

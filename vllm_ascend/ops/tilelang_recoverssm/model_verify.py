@@ -47,12 +47,27 @@ def supports_model_verify(
         for t in (k, v, a, b, A_log, dt_bias, checkpoint_state, replay_cache, query_start_loc, state_indices)
     ):
         return False
-    if any(t.shape != (1, tokens, 8, 128) or t.stride()[-2:] != (128, 1) or t.dtype != torch.bfloat16 for t in (q, k)):
+    if any(
+        t.shape != (1, tokens, 8, 128)
+        or t.stride()[-2:] != (128, 1)
+        or (tokens > 1 and t.stride(1) < 8 * 128)
+        or t.dtype != torch.bfloat16
+        for t in (q, k)
+    ):
         return False
-    if v.shape != (1, tokens, 24, 128) or v.stride()[-2:] != (128, 1) or v.dtype != torch.bfloat16:
+    if (
+        v.shape != (1, tokens, 24, 128)
+        or v.stride()[-2:] != (128, 1)
+        or (tokens > 1 and v.stride(1) < 24 * 128)
+        or v.dtype != torch.bfloat16
+    ):
         return False
     if any(
-        t.shape not in ((tokens, 24), (1, tokens, 24)) or t.stride(-1) != 1 or t.dtype != torch.bfloat16 for t in (a, b)
+        t.shape not in ((tokens, 24), (1, tokens, 24))
+        or t.stride(-1) != 1
+        or (tokens > 1 and t.stride(-2) < 24)
+        or t.dtype != torch.bfloat16
+        for t in (a, b)
     ):
         return False
     if any(
@@ -128,7 +143,7 @@ def prepare_verify_step_meta(
         or pages < 1
         or state_stride < 24 * 128 * 128
         or state_stride % 128
-        or pages * (state_stride // 128) > 2**31
+        or pages * (state_stride // 128) >= 2**31
         or not 0 <= tokens <= rows * 4
     ):
         raise ValueError("Inputs do not match A3 Verify step metadata requirements")
@@ -248,7 +263,7 @@ def verify_model(
 
     if q.shape[1] == 0:
         return out if out is not None else torch.empty_like(v, memory_format=torch.contiguous_format)
-    if checkpoint_state.shape[0] * (checkpoint_state.stride(0) // 128) > 2**31:
+    if checkpoint_state.shape[0] * (checkpoint_state.stride(0) // 128) >= 2**31:
         raise ValueError("Checkpoint row offsets exceed int32")
 
     # The fused epilogue can produce incorrect outputs on ACLGraph replay

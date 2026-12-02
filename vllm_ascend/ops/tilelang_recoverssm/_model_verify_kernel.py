@@ -7,8 +7,7 @@ from functools import lru_cache
 from threading import Lock
 
 import torch
-import triton
-import triton.language as tl
+from vllm.triton_utils import tl, triton
 
 from ._model_cube import build_pipeline
 
@@ -224,6 +223,8 @@ def prepare_step_meta(
         out = torch.empty((2 * rows + 1, 4), dtype=torch.int32, device=state_indices.device)
     if rows == 0 or tokens == 0:
         out[0, 0].zero_()
+        if rows > 0:
+            out[rows + 1 :, 0].fill_(-1)
         return out
     build_verify_step_meta_kernel[(rows,)](
         query_start_loc,
@@ -280,7 +281,7 @@ def _workspace(device, stream, rows, capturing):
         yield entry.buffers
 
 
-@lru_cache(maxsize=64)
+@lru_cache(maxsize=256)
 def _get_kernel(
     rows,
     pages,
@@ -289,9 +290,6 @@ def _get_kernel(
     replay_stride,
     index_stride,
     value_stride,
-    gate_stride,
-    q_stride,
-    k_stride,
     z_stride,
     norm_eps,
     address_mode="compacted",
@@ -308,7 +306,6 @@ def _get_kernel(
         value_stride,
         depth=_PIPELINE_DEPTH,
         variant="model",
-        gate_stride=gate_stride,
         token_count=tokens,
         prefetch_state=rows > 8,
         dual_gemm=True,
@@ -316,8 +313,6 @@ def _get_kernel(
         directional_input_sync=True,
         dense_qk=use_dense,
         dense_qk_once=use_dense,
-        q_stride=q_stride,
-        k_stride=k_stride,
         z_stride=z_stride,
         norm_eps=norm_eps,
         norm_activation=norm_activation if norm_eps is not None else "silu",
@@ -372,9 +367,6 @@ def run_model_verify(
         replay_cache.stride(0),
         state_indices.stride(0),
         v.stride(1),
-        a.stride(0),
-        q.stride(1),
-        k.stride(1),
         z.stride(1),
         norm_eps,
         "compacted",

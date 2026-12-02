@@ -20,10 +20,14 @@ def test_workspace_isolated_by_stream_and_capture_with_dense_qk(monkeypatch):
     language = ModuleType("triton.language")
     language.constexpr = object()
     triton.language = language
+    triton_utils = ModuleType("vllm.triton_utils")
+    triton_utils.triton = triton
+    triton_utils.tl = language
     cube = ModuleType(f"{package}._model_cube")
     cube.build_pipeline = Mock()
     monkeypatch.setitem(sys.modules, "triton", triton)
     monkeypatch.setitem(sys.modules, "triton.language", language)
+    monkeypatch.setitem(sys.modules, "vllm.triton_utils", triton_utils)
     monkeypatch.setitem(sys.modules, cube.__name__, cube)
     path = Path(model_verify.__file__).with_name("_model_verify_kernel.py")
     spec = importlib.util.spec_from_file_location(f"{package}._workspace_test", path)
@@ -121,6 +125,10 @@ def test_unsupported_model_layout_and_norm_raise_before_launch(model_launcher):
         model_verify.verify_model(**(inputs | {"use_qk_l2norm_in_kernel": False}))
     with pytest.raises(ValueError, match="Fused gated RMSNorm"):
         model_verify.verify_model(**inputs, z=inputs["v"], norm_eps=1e-6)
+    # Reject broadcast / overlapping v token stride that would underflow uint32 G2U stride.
+    bad_v = torch.empty((1, 1, 24, 128), dtype=torch.bfloat16, device="meta").expand(1, 131, 24, 128)
+    with pytest.raises(ValueError, match="Verify layout"):
+        model_verify.verify_model(**(inputs | {"v": bad_v}))
     model_launcher.assert_not_called()
 
 

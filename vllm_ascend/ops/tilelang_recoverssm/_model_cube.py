@@ -740,7 +740,7 @@ for (int wave=0, job=group; job<active_jobs; ++wave,job+=24) {
         }
         @MODEL_REPLAY_END@
     } else {
-        Duplicate(outputs,bfloat16_t(0),count*width); SYNC(V_MTE3);
+        Duplicate(outputs,bfloat16_t(0),count*width); BV(); SYNC(V_MTE3);
     }
     @NORM_APPLY@
     U2G(og[(begin*24+head)*128],outputs,count,width,3072,bfloat16_t);
