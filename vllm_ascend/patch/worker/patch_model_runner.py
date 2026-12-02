@@ -43,18 +43,14 @@ def initialize_kv_cache(
     kv_cache_allocation_context: AbstractContextManager | None = None,
     extensible: bool = False,
 ) -> None:
+    self.extensible_kv_cache = None
+    if extensible:
+        raise NotImplementedError("Extensible KV cache allocation is not supported on Ascend.")
+
     # GPUWorker finalizes the PD interleave before KV cache initialization.
     self.cp_interleave = self.parallel_config.cp_kv_cache_interleave_size
     kv_cache_config = upstream.deepcopy(kv_cache_config)
     self.kv_cache_config = kv_cache_config
-    self.extensible_kv_cache = None
-    if extensible:
-        self.extensible_kv_cache = upstream.ExtensibleKVCache(
-            kv_cache_config,
-            self.device,
-            self.cache_config.get_resolved_kv_cache_layout(),
-            export_handle_types=upstream.kv_cache_export_handle_types(self.vllm_config),
-        )
 
     block_table_max_model_len = self.max_model_len
     if self.is_encoder_decoder:
@@ -236,7 +232,7 @@ def initialize_kv_cache(
             kv_cache_allocation_context=kv_cache_allocation_context,
             block_tables=self.block_tables,
             attn_groups=attn_groups,
-            allocate=self.extensible_kv_cache.allocate if self.extensible_kv_cache is not None else None,
+            allocate=None,
         )
     register_sparse_kv_caches = getattr(self, "_register_sparse_kv_caches", None)
     if register_sparse_kv_caches is not None:
