@@ -58,7 +58,11 @@ from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.mem_utils import MemorySnapshot, format_gib, memory_profiling
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
 from vllm.v1.core.kv_cache_config_builder import get_kv_cache_config_builder
-from vllm.v1.core.kv_cache_planning import unify_hybrid_kv_cache_specs
+from vllm.v1.core.kv_cache_planning import (
+    _max_memory_usage_bytes_from_groups,
+    _pool_bytes_per_block_from_builder,
+    unify_hybrid_kv_cache_specs,
+)
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -105,6 +109,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import DEVI
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
     get_layerwise_ascend_store_config,
     get_layerwise_gva_config,
+    get_layerwise_offload_config,
     plan_layerwise_cache_reuse,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
@@ -120,10 +125,12 @@ from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
 from vllm_ascend.platform import NPUPlatform, allows_dcp_kv_interleave_auto_resolution
 from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
+from vllm_ascend.quantization.utils import enable_fa_quant
 from vllm_ascend.utils import (
     check_ascend_device_type,
     enable_custom_op,
     enable_sp,
+    is_c8_mxfp_kv_quant,
     register_ascend_customop,
     register_ascend_fla_customop,
     register_device_print,
@@ -133,6 +140,12 @@ from vllm_ascend.utils import (
     vllm_version_is,
 )
 from vllm_ascend.worker.sentinel.npu_worker_sentinel import WorkerSentinel, fault_barrier_wrapper
+from vllm_ascend.worker.v2.huge1g_kv_allocator import (
+    HUGE1G_PAGE_BYTES,
+    get_free_huge1g_memory,
+    is_huge1g_kv_cache_enabled,
+    supports_huge1g_malloc,
+)
 
 if TYPE_CHECKING:
     from vllm.model_executor.model_loader.tensorizer import TensorizerConfig
@@ -833,10 +846,12 @@ class NPUWorker(GPUWorker):
             "To fix this, ensure consistent GPU memory allocation or "
             "isolate vLLM in its own container."
         )
-        self.available_kv_cache_memory_bytes = self.requested_memory - profile_result.non_kv_cache_memory
+        profiled_budget = self.requested_memory - profile_result.non_kv_cache_memory
         self.available_kv_cache_memory_bytes = self._scale_kv_cache_memory_for_multi_group(
-            self.available_kv_cache_memory_bytes,
+            profiled_budget,
         )
+        if self.available_kv_cache_memory_bytes == profiled_budget:
+            self.available_kv_cache_memory_bytes = self._cap_unified_kv_cache_for_huge1g(profiled_budget)
 
         logger.debug(profile_result)
         logger.info_once(
@@ -846,6 +861,53 @@ class NPUWorker(GPUWorker):
             self.available_kv_cache_memory_bytes
         )
         return self._apply_kvpp_memory_budget(self.available_kv_cache_memory_bytes)
+
+    def _cap_unified_kv_cache_for_huge1g(self, available_memory: int) -> int:
+        """Fit an automatic, single-backing KV budget into the local 1 GiB page pool."""
+        config = self.vllm_config
+        model_type = getattr(config.model_config.hf_text_config, "model_type", None)
+        if model_type not in ("glm_moe_dsa", "deepseek_v4", "deepseek_v41", "deepseek_v41_text"):
+            return available_memory
+        if (
+            available_memory < HUGE1G_PAGE_BYTES
+            or config.cache_config.num_gpu_blocks_override is not None
+            or self._kvpp_cache_allocation_plan is not None
+            or config.attention_config.hisparse_config is not None
+            or get_ascend_config().sparse_kv_offload_config.enabled
+            or get_layerwise_offload_config(config.kv_transfer_config) is not None
+            or (model_type == "glm_moe_dsa" and (is_c8_mxfp_kv_quant(config) or enable_fa_quant(config)))
+            or not is_huge1g_kv_cache_enabled(config)
+            or not supports_huge1g_malloc()
+        ):
+            return available_memory
+
+        # memory_profiling has returned free Torch segments to the device.
+        free_bytes = get_free_huge1g_memory(torch.device(self.device))
+        if free_bytes is None:
+            return available_memory
+        limited = (min(available_memory, free_bytes) // HUGE1G_PAGE_BYTES) * HUGE1G_PAGE_BYTES
+        if limited < HUGE1G_PAGE_BYTES or limited >= available_memory:
+            return available_memory
+
+        groups = get_kv_cache_groups(config, dict(self.get_kv_cache_spec()))
+        if not groups:
+            return available_memory
+        builder = get_kv_cache_config_builder(config)
+        # Match Core's maximum-length admission check, including the null block.
+        # Core later picks the minimum block count across all workers.
+        needed = _max_memory_usage_bytes_from_groups(builder, config, groups)
+        needed += _pool_bytes_per_block_from_builder(builder, config, groups)
+        if limited < needed:
+            return available_memory
+
+        logger.warning(
+            "Reducing automatic unified KV cache budget from %.2f GiB to %.2f GiB on %s to fit 1 GiB pages. "
+            "Set enable_kv_cache_huge1g=false to use the full standard-page budget.",
+            available_memory / GiB_bytes,
+            limited / GiB_bytes,
+            self.device,
+        )
+        return limited
 
     def _scale_kv_cache_memory_for_multi_group(self, available_memory: int) -> int:
         """Scale the KV cache budget for vllm main's multi-group layout.

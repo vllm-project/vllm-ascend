@@ -14,6 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -226,3 +227,78 @@ def test_allocate_int8_cache_tensor_uses_active_slab_pool_and_falls_back_on_over
     assert t3.data_ptr() % 64 == 0
     assert pool.alloc_count == 2
     assert pool.overflow_count == 1
+
+
+@pytest.mark.parametrize(
+    ("free_pages", "required_gib", "enabled", "explicit_gib", "expected_gib"),
+    [
+        (26, 3, True, None, 26),
+        (26, 27, True, None, 29),
+        (26, 3, False, None, 29),
+        (26, 3, True, 29, 29),
+        (0, 3, True, None, 29),
+    ],
+)
+def test_unified_hugepage_budget_preserves_longest_request(
+    monkeypatch, free_pages, required_gib, enabled, explicit_gib, expected_gib
+):
+    from vllm_ascend.worker import worker as worker_module
+
+    gib = huge1g_kv_allocator.HUGE1G_PAGE_BYTES
+    worker = worker_module.NPUWorker.__new__(worker_module.NPUWorker)
+    worker.cache_config = SimpleNamespace(
+        kv_cache_memory_bytes=None if explicit_gib is None else explicit_gib * gib,
+        num_gpu_blocks_override=None,
+    )
+    worker.vllm_config = SimpleNamespace(
+        attention_config=SimpleNamespace(hisparse_config=None),
+        cache_config=worker.cache_config,
+        kv_transfer_config=None,
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(model_type="glm_moe_dsa"),
+            enable_sleep_mode=False,
+            max_model_len=266240,
+        ),
+        parallel_config=SimpleNamespace(data_parallel_size=1),
+    )
+    worker.device = torch.device("npu:0")
+    worker.model_runner = MagicMock(model_memory_usage=gib)
+    worker.init_snapshot = SimpleNamespace(free_memory=100 * gib)
+    worker.requested_memory = 30 * gib
+    worker._kvpp_cache_allocation_plan = None
+    worker._scale_kv_cache_memory_for_multi_group = lambda size: size
+    worker.get_kv_cache_spec = lambda: {"layer": SimpleNamespace(store_on_host=False)}
+
+    profile = SimpleNamespace(
+        non_torch_increase=0,
+        weights_memory=gib,
+        before_profile=SimpleNamespace(torch_peak=0),
+        after_profile=SimpleNamespace(free_memory=90 * gib),
+    )
+    monkeypatch.setattr(worker_module, "memory_profiling", lambda *args, **kwargs: nullcontext(profile))
+    monkeypatch.setattr(worker_module, "maybe_apply_startup_plan", lambda worker: None)
+    monkeypatch.setattr(worker_module, "set_current_vllm_config", lambda config: nullcontext())
+    monkeypatch.setattr(torch.npu, "memory_stats", lambda device: {"allocated_bytes.all.peak": 0})
+    monkeypatch.setattr(
+        worker_module,
+        "get_ascend_config",
+        lambda: SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(enabled=False)),
+    )
+    monkeypatch.setenv("VLLM_ASCEND_ENABLE_KV_CACHE_HUGE1G", "1" if enabled else "0")
+    monkeypatch.setattr(
+        torch.ops,
+        "_C_ascend",
+        SimpleNamespace(supports_huge1g_malloc=lambda: True, get_free_huge1g_memory=lambda _: free_pages * gib),
+        raising=False,
+    )
+    monkeypatch.setattr(worker_module, "get_layerwise_offload_config", lambda config: None, raising=False)
+    monkeypatch.setattr(worker_module, "is_c8_mxfp_kv_quant", lambda config: False, raising=False)
+    monkeypatch.setattr(worker_module, "enable_fa_quant", lambda config: False, raising=False)
+    monkeypatch.setattr(worker_module, "get_kv_cache_groups", lambda config, spec: [object()])
+    monkeypatch.setattr(worker_module, "get_kv_cache_config_builder", lambda config: object())
+    monkeypatch.setattr(
+        worker_module, "_max_memory_usage_bytes_from_groups", lambda *args: required_gib * gib, raising=False
+    )
+    monkeypatch.setattr(worker_module, "_pool_bytes_per_block_from_builder", lambda *args: 1024, raising=False)
+
+    assert worker.determine_available_memory() == expected_gib * gib

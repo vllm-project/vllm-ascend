@@ -117,7 +117,7 @@ def _resolve_npu_device_index(device: torch.device | str) -> int:
     return 0
 
 
-def _get_free_huge1g_memory(device: torch.device) -> int | None:
+def get_free_huge1g_memory(device: torch.device) -> int | None:
     """Query free 1 GiB backing after the full-size attempt released idle segments."""
     c_ops = getattr(torch.ops, "_C_ascend", None)
     query = getattr(c_ops, "get_free_huge1g_memory", None)
@@ -257,7 +257,7 @@ class Huge1GKVCacheSlabPool:
             zero_init=True,
         )
         if slab is None and allow_partial:
-            available_bytes = _get_free_huge1g_memory(resolved_device)
+            available_bytes = get_free_huge1g_memory(resolved_device)
             partial_bytes = total_bytes if available_bytes is None else min(total_bytes, available_bytes)
             floored_bytes = (partial_bytes // HUGE1G_PAGE_BYTES) * HUGE1G_PAGE_BYTES
             if floored_bytes >= HUGE1G_PAGE_BYTES and floored_bytes < total_bytes:

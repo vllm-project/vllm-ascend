@@ -5,5 +5,7 @@ entries:
     text: >-
       On Atlas 950, Model Runner V2 now uses 1 GiB device pages by default for
       KV cache allocations of at least 1 GiB when CANN and available memory allow.
+      Automatic sizing for unified GLM and DeepSeek caches may reduce cache capacity
+      to fit available 1 GiB pages while preserving the configured maximum sequence length.
       Sleep mode keeps the standard allocator. Set `enable_kv_cache_huge1g`
       to `false` in `--additional-config` to opt out.
