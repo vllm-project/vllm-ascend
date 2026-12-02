@@ -1,4 +1,5 @@
 """Packed BF16 C2 score and KV projection with FP32 accumulation."""
+
 import torch
 
 from vllm_ascend.ops.deepgemm import load_deepgemm

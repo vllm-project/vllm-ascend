@@ -13,7 +13,6 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
-from vllm_ascend.models.deepseek_v41.c2_projection import c2_project
 import torch.nn.functional as F
 from torch import nn
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
@@ -48,6 +47,7 @@ from vllm_ascend.core.kv_cache_interface import (
     get_kv_cache_compression_ratio,
 )
 from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.models.deepseek_v41.c2_projection import c2_project
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
 from vllm_ascend.ops.rope_dsv4 import (
     get_cos_and_sin_dsa,
@@ -641,17 +641,35 @@ class AscendDSAV41Impl:
             state_metadata = compressor_metadata.state
             if state_metadata.c2_metadata_group_id is not None:
                 wait_for_device_metadata(DeviceMetadataStage.COMPRESSOR, state_metadata.c2_metadata_group_id)
-            if compressor.decode_weight is not None and hidden_states.shape[0] == 256 and hidden_states.dtype == torch.bfloat16:
+            if (
+                compressor.mega_compressor is not None
+                and hidden_states.shape[0] == 256
+                and hidden_states.dtype == torch.bfloat16
+                and state_metadata.num_prefills == 0
+                and state_metadata.max_query_len == 4
+                and state_metadata.c2_ring_metadata is not None
+                and state_metadata.c2_ring_metadata.shape == (5, 64)
+            ):
                 self._quantize_indexer_query(attn, prepared_indexer, local_metadata)
-                score, kv = c2_project(hidden_states, compressor.decode_weight).split(512, dim=-1)
+                latent = compressor.run_mega_compressor(
+                    hidden_states, compressor.state_cache.kv_cache.squeeze(-2), state_metadata.c2_ring_metadata
+                )
             else:
-                hidden_states_fp32 = hidden_states.float()
-                # Finish the input cast before query quantization starts on the
-                # auxiliary stream, so the WKV matmul can overlap that quantization.
-                self._quantize_indexer_query(attn, prepared_indexer, local_metadata)
-                kv = compressor.wkv(hidden_states_fp32)
-                score = compressor.wgate(hidden_states_fp32)
-            latent = compressor.pool_projected(kv, score, state_metadata, prev_rows=None, prev_row_indices=None)
+                if (
+                    compressor.decode_weight is not None
+                    and hidden_states.shape[0] == 256
+                    and hidden_states.dtype == torch.bfloat16
+                ):
+                    self._quantize_indexer_query(attn, prepared_indexer, local_metadata)
+                    score, kv = c2_project(hidden_states, compressor.decode_weight).split(512, dim=-1)
+                else:
+                    hidden_states_fp32 = hidden_states.float()
+                    # Finish the input cast before query quantization starts on the
+                    # auxiliary stream, so the WKV matmul can overlap that quantization.
+                    self._quantize_indexer_query(attn, prepared_indexer, local_metadata)
+                    kv = compressor.wkv(hidden_states_fp32)
+                    score = compressor.wgate(hidden_states_fp32)
+                latent = compressor.pool_projected(kv, score, state_metadata, prev_rows=None, prev_row_indices=None)
             source_cos = state_metadata.c2_source_cos
             source_sin = state_metadata.c2_source_sin
             if source_cos is None or source_sin is None:
@@ -693,6 +711,14 @@ class AscendDSAV41Impl:
                 latent.squeeze(1),
             )
 
+    @staticmethod
+    def _mqa_decode_batch(swa):
+        from vllm.config import CUDAGraphMode
+
+        return get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL or (
+            swa.num_prefills == 0 and swa.num_decodes >= (swa.num_actual_reqs or swa.num_reqs)
+        )
+
     def _select_sparse_indices(self, attn, positions, metadata, *, prepared_indexer):
         num_tokens = positions.shape[0]
         if not self.role.has_long_context:
@@ -711,26 +737,51 @@ class AscendDSAV41Impl:
         assert prepared_indexer is not None
         if prepared_indexer.quantize_done is not None:
             torch.npu.current_stream().wait_event(prepared_indexer.quantize_done)
-        from vllm.config import CUDAGraphMode
-        swa = metadata.swa
-        decode = get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL or (
-            swa.num_prefills == 0 and swa.num_decodes >= (swa.num_actual_reqs or swa.num_reqs)
-        )
-        if self.enable_deepgemm_mqa_indexer and decode and prepared_indexer.quantized_query is not None and metadata.indexer.cache.num_reqs:
-            slots = swa.flat_slot_mapping
-            query, sf, weights = prepared_indexer.quantized_query, prepared_indexer.query_scale, prepared_indexer.weights
+        if (
+            self.enable_deepgemm_mqa_indexer
+            and prepared_indexer.quantized_query is not None
+            and metadata.indexer.cache.num_reqs
+            and self._mqa_decode_batch(metadata.swa)
+        ):
+            slots = metadata.swa.flat_slot_mapping
+            query, sf, weights = (
+                prepared_indexer.quantized_query,
+                prepared_indexer.query_scale,
+                prepared_indexer.weights,
+            )
             if self.role.compress_ratio == 1:
                 from vllm_ascend.models.deepseek_v41.flashmla_native.flashmla_c1_indexer import select_c1
+
                 selected = select_c1(
-                    source_cache, self.index_k_source_prefix, self.role.layer_idx,
-                    self.role.is_candidate_source, self.topology.candidate_block_size, query, sf, weights,
-                    positions, slots, metadata.indexer.cache, attn.indexer.mqa_context, shared,
+                    source_cache,
+                    self.index_k_source_prefix,
+                    self.role.layer_idx,
+                    self.role.is_candidate_source,
+                    self.topology.candidate_block_size,
+                    query,
+                    sf,
+                    weights,
+                    positions,
+                    slots,
+                    metadata.indexer.cache,
+                    attn.indexer.mqa_context,
+                    shared,
                 )
             else:
                 from vllm_ascend.models.deepseek_v41.flashmla_native.flashmla_c2_indexer import page_view, select
-                selected = select(page_view(source_cache), query, sf, weights, positions, slots, metadata.indexer.cache,
-                                  attn.indexer.mqa_context // 2, shared.topk_indices[:num_tokens],
-                                  None if shared.topk_lengths is None else shared.topk_lengths[:num_tokens])
+
+                selected = select(
+                    page_view(source_cache),
+                    query,
+                    sf,
+                    weights,
+                    positions,
+                    slots,
+                    metadata.indexer.cache,
+                    attn.indexer.mqa_context // 2,
+                    shared.topk_indices[:num_tokens],
+                    None if shared.topk_lengths is None else shared.topk_lengths[:num_tokens],
+                )
             if selected is None:
                 raise RuntimeError(f"MQA input contract failed for layer {self.role.layer_idx}")
             return selected

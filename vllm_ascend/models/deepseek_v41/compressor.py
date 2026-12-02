@@ -20,10 +20,18 @@ class DeepseekV41Compressor(nn.Module):
         from vllm_ascend.ascend_config import get_ascend_config
         from vllm_ascend.device.device_config import is_950
 
-        self.use_packed_c2 = (vllm_config is not None and ratio == 2 and config.head_dim == 512
-                              and config.hidden_size == 5120 and get_ascend_config().enable_deepgemm_c2_projection
-                              and is_950())
+        self.use_mega_compressor = vllm_config is not None and get_ascend_config().enable_flashinfer_mega_compressor
+        self.mega_compressor = None
+        self.use_packed_c2 = (
+            vllm_config is not None
+            and ratio == 2
+            and config.head_dim == 512
+            and config.hidden_size == 5120
+            and (get_ascend_config().enable_deepgemm_c2_projection or self.use_mega_compressor)
+            and is_950()
+        )
         self.register_buffer("decode_weight", None, persistent=False)
+        self.register_buffer("decode_norm_weight", None, persistent=False)
         self.ratio = ratio
         self.width = config.head_dim
         dim = config.hidden_size
@@ -62,14 +70,33 @@ class DeepseekV41Compressor(nn.Module):
         self._ring_num_cores = _cube_core_num()
         if self.use_packed_c2 and self._ring_num_cores == 32:
             self.refresh_packed_c2()
+            if self.use_mega_compressor and max_tokens >= 256:
+                from vllm_ascend.models.deepseek_v41.pr23_compressor import PreparedSP
+
+                x = self.decode_weight.new_zeros((256, self.wkv.in_features))
+                ring = torch.zeros(5, 64, device=device, dtype=torch.int32)
+                state = torch.zeros(65, STATE_RING_ROWS, 2 * self.width, dtype=torch.float32, device=device)
+                self.mega_compressor = PreparedSP(x, state, ring)
+                self.run_mega_compressor(x, state, ring)
 
     def refresh_packed_c2(self):
         with torch.no_grad():
             if self.decode_weight is None:
-                self.decode_weight = self.wgate.weight.new_empty((2 * self.width, self.wkv.in_features), dtype=torch.bfloat16)
-            self.decode_weight[:self.width].copy_(self.wgate.weight)
-            self.decode_weight[self.width:].copy_(self.wkv.weight)
+                self.decode_weight = self.wgate.weight.new_empty(
+                    (2 * self.width, self.wkv.in_features), dtype=torch.bfloat16
+                )
+            self.decode_weight[: self.width].copy_(self.wgate.weight)
+            self.decode_weight[self.width :].copy_(self.wkv.weight)
+            if self.use_mega_compressor:
+                if self.decode_norm_weight is None:
+                    self.decode_norm_weight = torch.empty_like(self.norm.weight, dtype=torch.float32)
+                self.decode_norm_weight.copy_(self.norm.weight)
 
+    def run_mega_compressor(self, x, state, ring):
+        score_weight, kv_weight = self.decode_weight.split(self.width)
+        return self.mega_compressor.run(
+            x, kv_weight, score_weight, state, self.decode_norm_weight, ring, self.norm.variance_epsilon
+        )
 
     def pool_projected(self, kv, scores, metadata, *, prev_rows, prev_row_indices):
         from vllm_ascend.ops.triton.compressor.compressor_triton import compressor_from_projected

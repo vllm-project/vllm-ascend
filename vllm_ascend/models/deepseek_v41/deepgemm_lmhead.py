@@ -1,7 +1,9 @@
 """Replicated DSV4.1 BF16 vocabulary projection for target and DSpark."""
+
 import torch
 import torch_npu
 from vllm.logger import init_logger
+
 from vllm_ascend.ops.deepgemm import load_deepgemm
 
 logger = init_logger(__name__)

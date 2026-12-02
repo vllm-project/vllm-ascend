@@ -694,6 +694,7 @@ class AscendConfig:
     enable_force_eplb: bool = False
     enable_pcp_o_proj_weight_sharding: bool = True
     enable_deepgemm_wo_projection: bool = False
+    enable_flashinfer_mega_compressor: bool = False
     enable_deepgemm_c2_projection: bool = False
     enable_deepgemm_lmhead: bool = False
     enable_deepgemm_mqa_indexer: bool = False

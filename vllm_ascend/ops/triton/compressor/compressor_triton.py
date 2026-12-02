@@ -299,16 +299,22 @@ def _pool_kernel(
                 # otherwise, use chunked pooling.
                 if SINGLE_BLOCK:
                     if NO_PAD:
-                        score = tl.load(score_ptr + (seg_row_base + seg_off)[:, None] * (SCORE_STRIDE or HEAD_DIM) + offs_h[None, :])
+                        score = tl.load(
+                            score_ptr + (seg_row_base + seg_off)[:, None] * (SCORE_STRIDE or HEAD_DIM) + offs_h[None, :]
+                        )
                         score_max = tl.max(score, axis=0)
                         e = tl.exp(score - score_max[None, :])
                         exp_sum = tl.sum(e, axis=0)
                         prob = e / exp_sum[None, :]
-                        kv_vals = tl.load(kv_ptr + (seg_row_base + seg_off)[:, None] * (KV_STRIDE or HEAD_DIM) + offs_h[None, :])
+                        kv_vals = tl.load(
+                            kv_ptr + (seg_row_base + seg_off)[:, None] * (KV_STRIDE or HEAD_DIM) + offs_h[None, :]
+                        )
                     else:
                         row_valid = rows < RATIO
                         score = tl.load(
-                            score_ptr + (seg_row_base + seg_off)[:, None] * (SCORE_STRIDE or HEAD_DIM) + offs_h[None, :],
+                            score_ptr
+                            + (seg_row_base + seg_off)[:, None] * (SCORE_STRIDE or HEAD_DIM)
+                            + offs_h[None, :],
                             mask=row_valid[:, None],
                             other=-float("inf"),
                         )
@@ -778,7 +784,9 @@ def compressor_from_projected(
         if prev_row_indices.dtype != torch.int64 or prev_row_indices.shape != (metadata.shape[1],):
             raise ValueError("Expected one INT64 predecessor index per local chunk")
         tensors.extend((prev_rows, prev_row_indices))
-    if not all(t.is_contiguous() for t in tensors[2:]) or any(t.stride(-1) != 1 or t.stride(0) < width for t in (kv, scores)):
+    if not all(t.is_contiguous() for t in tensors[2:]) or any(
+        t.stride(-1) != 1 or t.stride(0) < width for t in (kv, scores)
+    ):
         raise ValueError("Compressor requires contiguous projections, ring pages and controls")
     if not all(t.device == kv.device for t in tensors):
         raise ValueError("Compressor tensors must share one device")
