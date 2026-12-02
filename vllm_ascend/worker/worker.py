@@ -1088,21 +1088,17 @@ class NPUWorker(GPUWorker):
                 if not any(x in compile_range for x in all_sizes):
                     warmup_sizes.append(compile_range.end)
 
+        for size in sorted(warmup_sizes, reverse=True):
+            logger.info("Compile and warming up model for size %d", size)
+            self.model_runner._dummy_run(size)
+
         from vllm_ascend.model_executor.warmup.kernel_warmup import kernel_warmup
 
-        eplb = getattr(self.model_runner, "eplb", None)
+        kernel_warmup(self)
+
         npugraph_memory_bytes = 0
-        # Warmup and graph-capture forwards hold dummy routing counts and must
-        # neither advance the EPLB step clock nor pollute expert_load_pass.
-        with eplb.suppress() if eplb is not None else nullcontext():
-            for size in sorted(warmup_sizes, reverse=True):
-                logger.info("Compile and warming up model for size %d", size)
-                self.model_runner._dummy_run(size)
-
-            kernel_warmup(self)
-
-            if not self.model_config.enforce_eager:
-                npugraph_memory_bytes = self.model_runner.capture_model()
+        if not self.model_config.enforce_eager:
+            npugraph_memory_bytes = self.model_runner.capture_model()
 
         # Suggest an optimal --kv-cache-memory value for future runs.
         # Only emitted when we ran full profiling (kv_cache_memory_bytes was not
