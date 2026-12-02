@@ -700,6 +700,7 @@ def test_dflash_context_only_prefill_does_not_read_mla_builders(monkeypatch, win
     )
     layer = SimpleNamespace(get_attn_backend=lambda: backend, impl=impl)
     cache = SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=[layer_name])])
+    monkeypatch.setattr("vllm_ascend.attention.mla_v1.is_dcp_enabled", lambda: False)
     monkeypatch.setattr(DFlashSpeculator, "set_attn", MagicMock())
     monkeypatch.setattr(dflash_module, "get_layers_from_vllm_config", lambda *_args: {layer_name: layer})
     monkeypatch.setattr(dflash_module, "vllm_version_is", lambda _version: False)
