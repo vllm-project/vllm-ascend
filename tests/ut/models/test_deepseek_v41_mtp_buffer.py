@@ -73,29 +73,12 @@ def _load_target_final_norm_namespace(tp_size):
         for index, node in enumerate(forward.body)
         if isinstance(node, ast.If) and ast.unparse(node.test) == "self._mtp_hidden_buffer is not None"
     )
-    epilogue = ast.FunctionDef(
-        name="epilogue",
-        args=ast.arguments(
-            posonlyargs=[],
-            args=[
-                ast.arg(arg=name)
-                for name in (
-                    "self",
-                    "last_layer",
-                    "hidden_states",
-                    "pre_mix",
-                    "use_sequence_parallel",
-                    "full_num_tokens",
-                    "aux_hidden_states",
-                )
-            ],
-            kwonlyargs=[],
-            kw_defaults=[],
-            defaults=[],
-        ),
-        body=forward.body[start:],
-        decorator_list=[],
-    )
+    epilogue = ast.parse(
+        "def epilogue(self, last_layer, hidden_states, pre_mix, "
+        "use_sequence_parallel, full_num_tokens, aux_hidden_states): pass"
+    ).body[0]
+    assert isinstance(epilogue, ast.FunctionDef)
+    epilogue.body = forward.body[start:]
     decoder = next(
         node for node in module.body if isinstance(node, ast.ClassDef) and node.name == "DeepseekV41DecoderLayer"
     )
@@ -142,7 +125,7 @@ def test_target_final_norm_before_gather(tp_size, num_tokens, dtype, use_sp, has
     gathered_output = norm(namespace["hc_collapse"](gathered_hidden, gathered_mix))
 
     for rank in range(tp_size):
-        calls = []
+        calls: list[tuple[str, int]] = []
         namespace["get_tensor_model_parallel_rank"] = lambda rank=rank: rank
         local_hidden = namespace["_ascend_sp_shard_impl"](hidden) if use_sp else hidden.clone()
         local_mix = namespace["_ascend_sp_shard_impl"](mix) if use_sp else mix.clone()
@@ -186,6 +169,7 @@ def test_target_final_norm_before_gather(tp_size, num_tokens, dtype, use_sp, has
         assert actual.dtype == dtype
         assert returned_aux is aux
         if has_mtp_buffer:
+            assert buffer is not None
             torch.testing.assert_close(buffer[:num_tokens], hidden.flatten(1), rtol=0, atol=0)
             assert torch.all(buffer[num_tokens:] == -123)
         expected_calls = [("norm", num_tokens)]
