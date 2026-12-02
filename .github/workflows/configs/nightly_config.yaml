@@ -231,6 +231,12 @@ a3-560t:
         config_base_path: tests/SIT/cases/models/configs/Qwen
 
 a5:
+  multi_node:
+    test_config:
+      - name: Kimi-K3-W4A8-E256-A5-PD-Accu-First100
+        config_file_path: Kimi-K3-W4A8-E256-A5-PD-Accu-First100.yaml
+        config_base_path: tests/SIT/cases/models/configs/Kimi
+        size: 2
 #  multi_node:
 #    test_config:
 #      - name: DeepSeek-V4.1-Flash-A5-PD
