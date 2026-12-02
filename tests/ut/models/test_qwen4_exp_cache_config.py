@@ -905,6 +905,20 @@ def _qsa_page_test_config(manager_block_size):
     return groups, runtime_config
 
 
+def _create_qsa_metadata_builders(group, cache_group, runtime_config, device, kernel_block_size):
+    kwargs = {}
+    if not vllm_version_is("0.34.0"):
+        from vllm.v1.kv_cache_interface import KVCacheGroup
+
+        from tests.ut.kvpp_utils import make_layer_cache_configs
+        from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts
+
+        kwargs["kv_cache_group"] = KVCacheGroup.from_layers(
+            make_layer_cache_configs(get_group_layer_layouts(cache_group))
+        )
+    group.create_metadata_builders(runtime_config, device, kernel_block_size=kernel_block_size, **kwargs)
+
+
 def _qsa_page_boundary_metadata(manager_block_size, block_table):
     from vllm.v1.attention.backend import CommonAttentionMetadata
 
@@ -1020,7 +1034,7 @@ def test_compressed_qsa_builder_and_cache_use_matching_pages(monkeypatch, manage
         assert group.backend is qsa.QSAIndexerBackend
         assert pcp_layer.get_attn_backend() is qsa.AscendPCPQSAIndexerBackend
     # The MRV2 metadata factory refines the manager size using this backend.
-    group.create_metadata_builders(runtime_config, torch.device("cpu"), kernel_block_size=block_sizes[2])
+    _create_qsa_metadata_builders(group, compressed_group, runtime_config, torch.device("cpu"), block_sizes[2])
     builder = group.get_metadata_builder(0)
     caches = attn_utils_v2._reshape_kv_cache_v2(attn_groups, raw, "auto", block_sizes, {}, config)
     from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
@@ -1104,7 +1118,7 @@ def test_qsa_composite_retains_manager_block_for_distinct_kernel_sizes(
     caches = attn_utils_v2.allocate_kv_cache_main(config, device, None, block_sizes)
 
     for group in (main_group, compressed_group):
-        group.create_metadata_builders(runtime_config, device, kernel_block_size=block_sizes[0])
+        _create_qsa_metadata_builders(group, config.kv_cache_groups[0], runtime_config, device, block_sizes[0])
     manager_table = torch.tensor([[1, 2]], dtype=torch.int32)
     common = _qsa_page_boundary_metadata(manager_block_size, manager_table)
     main_metadata = main_group.build_metadata(common)
