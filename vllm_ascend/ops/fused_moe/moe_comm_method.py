@@ -23,7 +23,7 @@ import torch
 from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig
 
-from vllm_ascend.ascend_config import get_ascend_config, is_mega_moe_supported
+from vllm_ascend.ascend_config import get_ascend_config, is_mega_moe_decode_only, is_mega_moe_supported
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_mc2_group
@@ -312,6 +312,18 @@ class FusedMC2CommImpl(MoECommMethod):
                 situ_beta=moe_config.activation_situ_beta,
                 situ_linear_beta=moe_config.activation_situ_linear_beta,
             )
+            if is_mega_moe_decode_only():
+                # Decode-only MegaMoe first runs after KV-cache profiling, so
+                # materialize the symmetric workspace here: the memory profiler
+                # must account for it, and every EP rank reaches this
+                # constructor in the same order (the handshake is collective).
+                # The quant settings are refreshed on the first forward; the
+                # A2/A3 capacity is identical for dispatch modes 0 and 2.
+                self.mega_moe_symm_buffer = self._init_mega_moe_symm_buffer(
+                    0,
+                    None,
+                    is_decode_only_node=False,
+                )
         if self.enable_fused_mc2 == 1:
             self.expert_token_nums = torch.zeros([self.moe_config.num_local_experts], dtype=torch.int32, device="npu")
         else:

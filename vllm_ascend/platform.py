@@ -877,10 +877,11 @@ class NPUPlatform(Platform):
         # NOTE(Ronald1995): avoid circular import.
         from vllm_ascend.ascend_forward_context import (
             _is_decode_only_node,
+            detect_decode_batch,
             get_mc2_mask,
             get_mrv2_in_profile_run,
             select_moe_comm_method,
-            use_cann_megamoe,
+            use_cann_megamoe_for_batch,
         )
         from vllm_ascend.ops.fused_moe.moe_comm_method import get_moe_comm_method
         from vllm_ascend.quantization.utils import get_dynamic_mx_quant_scale_alg
@@ -934,9 +935,11 @@ class NPUPlatform(Platform):
 
         # NOTE: Must use max_tokens_across_dp instead of num_tokens for MoE comm method selection
         # to ensure consistent communication method across all DP ranks
+        is_decode_batch = detect_decode_batch(attn_metadata, batch_descriptor, cudagraph_runtime_mode)
         moe_comm_type = select_moe_comm_method(
             max_tokens_across_dp,
             vllm_config,
+            is_decode_batch=is_decode_batch,
         )
         moe_comm_method = get_moe_comm_method(moe_comm_type)
 
@@ -954,7 +957,7 @@ class NPUPlatform(Platform):
         return {
             "moe_comm_type": moe_comm_type,
             "moe_comm_method": moe_comm_method,
-            "use_mega_moe": use_cann_megamoe(vllm_config),
+            "use_mega_moe": use_cann_megamoe_for_batch(max_tokens_across_dp, vllm_config, is_decode_batch),
             "is_decode_only_node": _is_decode_only_node(vllm_config),
             "capturing": capturing,
             "mmrs_fusion": mmrs_fusion,
