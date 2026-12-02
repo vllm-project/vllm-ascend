@@ -713,7 +713,9 @@ class RuntimeGuardProcessor(
                 logger.exception("[runtime_guard] after-sample CPU detect failed")
             finally:
                 RequestGuardStore.get().finish_cpu_jobs(req_ids_job)
-                self._reap_finished_requests()
+                # Reap on the CPU worker must not escape into ActionQueue's
+                # caller: soft-fail matches _finish_feed's suppress contract.
+                self._soft_fail("reap_finished_requests_cpu", self._reap_finished_requests)
 
         queue = self.action_executor.action_queue
         ok = bool(queue.submit(_cpu_job, heavy=True))
