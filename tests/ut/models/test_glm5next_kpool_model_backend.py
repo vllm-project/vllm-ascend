@@ -289,7 +289,9 @@ def test_kpool_weight_postprocessing_keeps_nd_before_fp32_cast(monkeypatch, weig
 @pytest.mark.parametrize("device", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])
 @pytest.mark.parametrize("quantized", [False, True])
 @pytest.mark.parametrize("batch_invariant", [False, True])
-def test_fp8_backend_initialization_does_not_gate_on_device_capability(monkeypatch, device, quantized, batch_invariant):
+def test_decode_projection_packing_follows_device_family_and_batch_invariance(
+    monkeypatch, device, quantized, batch_invariant
+):
     source = SimpleNamespace(
         vllm_config=SimpleNamespace(
             parallel_config=SimpleNamespace(prefill_context_parallel_size=1, decode_context_parallel_size=1)
@@ -310,16 +312,12 @@ def test_fp8_backend_initialization_does_not_gate_on_device_capability(monkeypat
         topk_indices_buffer=None,
     )
     profile = get_hardware_profile(device)
-    hardware = SimpleNamespace(
-        attention_backend_family=profile.attention_backend_family, supports=MagicMock(wraps=profile.supports)
-    )
-    monkeypatch.setattr(backend_module, "get_current_hardware_profile", lambda: hardware)
+    monkeypatch.setattr(backend_module, "get_current_hardware_profile", lambda: profile)
     init = MagicMock()
     monkeypatch.setattr(Glm5NextKPoolIndexerBackend, "_init_cann_ops", init)
     with patch("vllm.envs.VLLM_BATCH_INVARIANT", batch_invariant):
         backend = Glm5NextKPoolIndexerBackend(source, qk_rope_head_dim=0)
     init.assert_called_once_with()
-    hardware.supports.assert_called_once_with(backend_module.HardwareCapability.GLM_KEYPOOL_TRITON_DECODE)
     assert backend._pack_key_gate_for_decode is (device == AscendDeviceType.A5 and not batch_invariant)
 
 

@@ -38,7 +38,11 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendIndexerKPoolTailSpec,
     get_kv_cache_compression_ratio,
 )
-from vllm_ascend.device.hardware_profile import AttentionBackendFamily, HardwareCapability, get_current_hardware_profile
+from vllm_ascend.device.hardware_profile import (
+    AttentionBackendFamily,
+    DeviceAdaptorFamily,
+    get_current_hardware_profile,
+)
 from vllm_ascend.distributed.utils import all_gather_async
 
 # Bound the launch by the tested query width, request grid, and padded rows.
@@ -837,7 +841,8 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         if parallel_config.decode_context_parallel_size > 1:
             raise NotImplementedError("GLM-Next KPool indexing does not support DCP.")
 
-        if get_current_hardware_profile().attention_backend_family is AttentionBackendFamily.COMPATIBILITY:
+        hardware = get_current_hardware_profile()
+        if hardware.attention_backend_family is AttentionBackendFamily.COMPATIBILITY:
             raise NotImplementedError("KPool sparse attention requires Ascend A2, A3 or A5.")
 
         self.n_head: int = vllm_indexer.n_head
@@ -877,8 +882,9 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         self._head_weight_f32 = None
         offload = getattr(vllm_indexer.vllm_config, "offload_config", None)
         pool_tile = (1 << (self.index_kpool - 1).bit_length()) * (1 << (self.head_dim - 1).bit_length())
+        # Ascend 950 uses fused BF16 and FP8 decode. A2 and A3 use CANN KeyPool.
         self._pack_key_gate_for_decode = (
-            get_current_hardware_profile().supports(HardwareCapability.GLM_KEYPOOL_TRITON_DECODE)
+            hardware.device_adaptor_family is DeviceAdaptorFamily.FP8_OPTIMIZED
             and not ascend_envs.is_batch_invariant_enabled()
             and pool_tile <= PURE_TRITON_KEYPOOL_MAX_TILE_ELEMENTS
             and not self.kpool_int8
