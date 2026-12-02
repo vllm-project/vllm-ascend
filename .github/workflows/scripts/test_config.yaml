@@ -43,6 +43,7 @@ curated_tests:
     - tests/e2e/pull_request/two_card/test_kvpp.py
   # A5 (Ascend 950) curated test suite
   a5:
+    - tests/e2e/pull_request/four_card/model_runner_v2/test_deepseek_v41_pp_dspark_a5.py
     - tests/e2e/pull_request/one_card/aclgraph/test_qli_metadata_a5.py
     - tests/e2e/pull_request/one_card/test_tilelang_integration.py
     - tests/e2e/pull_request/one_card/test_expert_offload_a5.py
@@ -157,6 +158,8 @@ runner_mapping:
     default: a3-2
     310p: 310p-2
   tests/e2e/pull_request/four_card/test_engram_registration_performance\.py$:
+    default: a5-4
+  tests/e2e/pull_request/four_card/model_runner_v2/test_deepseek_v41_pp_dspark_a5\.py$:
     default: a5-4
   tests/e2e/pull_request/four_card:
     default: a3-4

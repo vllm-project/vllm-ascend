@@ -166,6 +166,7 @@ estimated_times:
   tests/e2e/pull_request/four_card/context_parallel/test_deepseek_v4.py: 810
   tests/e2e/pull_request/four_card/context_parallel/test_prefix_caching_cp.py: 210
   tests/e2e/pull_request/four_card/model_runner_v2/test_deepseek_v4.py: 1630
+  tests/e2e/pull_request/four_card/model_runner_v2/test_deepseek_v41_pp_dspark_a5.py: 600
   tests/e2e/pull_request/four_card/model_runner_v2/test_qwen35_pp_mtp.py: 340
   tests/e2e/pull_request/four_card/model_runner_v2/test_qwen38_pp_mtp_prefix_cache.py: 990
   tests/e2e/pull_request/four_card/model_runner_v2/test_spec_pp_accuracy.py: 550
