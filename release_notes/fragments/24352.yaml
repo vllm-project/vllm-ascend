@@ -3,10 +3,11 @@ entries:
   - category: performance
     text: >-
       Qwen3.8-Flash-Next decoding on A3 is faster: the per-step QSA indexer
-      metadata build is now a single NPU kernel launch instead of about 25
-      small operators, cutting each build from roughly 1 ms to 0.07 ms and
-      raising decode output throughput by about 3.5% at concurrency 10
-      (1K-token prompts, 128 generated tokens, MTP with one speculative
-      token), with mean TPOT about 3% lower. No configuration change is
-      required, and the produced metadata is bit-identical to the previous
-      builder.
+      metadata build now runs as one NPU kernel launch. The previous builder
+      issued about 25 small host-side launches plus a separate request-mapping
+      kernel on every step, and that host work sat on the decode critical path.
+      Replacing it with one launch cuts each build from roughly 1 ms to 0.07 ms
+      and raises decode output throughput by about 3.5% at concurrency 10
+      (1K-token prompts, 128 generated tokens, MTP with one speculative token),
+      with mean TPOT about 3% lower. No configuration change is required, and
+      the produced metadata is bit-identical to the previous builder.
