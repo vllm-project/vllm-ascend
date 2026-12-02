@@ -472,7 +472,7 @@
 #   1. `vllm.sampling_params.SamplingParams._validate_structured_outputs`
 #      `vllm.v1.structured_output.StructuredOutputManager.grammar_init`
 #    Why:
-#       V1 structured outputs use one engine-level backend, while `backend=auto`
+#       vLLM v0.34.0 uses one engine-level backend, while `backend=auto`
 #       resolves the backend per request. After one request initializes
 #       `xgrammar`, a later request that resolves to `guidance` can still reach
 #       the initialized `xgrammar` backend and crash during grammar compilation.
@@ -483,11 +483,10 @@
 #       backend grammar compilation.
 #    Related PR (if no, explain why):
 #       https://github.com/vllm-project/vllm/issues/43920
-#       https://github.com/vllm-project/vllm/pull/44401
+#       https://github.com/vllm-project/vllm/pull/67335
 #    Future Plan:
-#       Remove this patch once upstream vLLM either enforces backend consistency
-#       before grammar compilation or safely handles mixed-backend grammar
-#       failures without killing the engine.
+#       Main uses native per-request backend routing. Remove the backend locks
+#       when v0.34.0 support is dropped.
 #
 #   2. `xgrammar.GrammarCompiler.compile_json_schema`
 #    Why:

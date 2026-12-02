@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 
-from inspect import signature
 from types import SimpleNamespace
 
 import pytest
@@ -11,7 +10,7 @@ from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.structured_output import StructuredOutputManager, backend_guidance, backend_xgrammar
 from vllm.v1.structured_output.backend_types import StructuredOutputOptions
 
-from vllm_ascend.patch.platform import patch_structured_output  # noqa: F401
+from vllm_ascend.patch.platform import patch_structured_output
 from vllm_ascend.utils import vllm_version_is
 
 MODEL_CONFIG = SimpleNamespace(is_diffusion=False)
@@ -85,17 +84,10 @@ def make_request(backend: str):
 
 
 def validate_structured_outputs(params, config):
-    original_validate = getattr(
-        SamplingParams,
-        patch_structured_output._ORIGINAL_VALIDATE_ATTR,
-    )
-    if "model_config" in signature(original_validate).parameters:
-        params._validate_structured_outputs(MODEL_CONFIG, config, tokenizer=object())
-    else:
-        params._validate_structured_outputs(config, tokenizer=object())
+    params._validate_structured_outputs(MODEL_CONFIG, config, tokenizer=object())
 
 
-def test_sampling_params_rejects_mixed_structured_output_backends(monkeypatch):
+def test_sampling_params_auto_selects_structured_output_backends(monkeypatch):
     allow_guidance_tokenizer(monkeypatch)
 
     def fake_validate_xgrammar(sampling_params):
@@ -124,11 +116,16 @@ def test_sampling_params_rejects_mixed_structured_output_backends(monkeypatch):
     validate_structured_outputs(xgrammar_params, config)
 
     assert xgrammar_params.structured_outputs._backend == "xgrammar"
-    assert getattr(config, patch_structured_output._BACKEND_ATTR) == "xgrammar"
 
     guidance_params = SamplingParams(structured_outputs=StructuredOutputsParams(json={"force_guidance": True}))
-    with pytest.raises(VLLMValidationError, match="already using 'xgrammar'.*'guidance'"):
+    if vllm_version_is("0.34.0"):
+        assert getattr(config, patch_structured_output._BACKEND_ATTR) == "xgrammar"
+        with pytest.raises(VLLMValidationError, match="already using 'xgrammar'.*'guidance'"):
+            validate_structured_outputs(guidance_params, config)
+    else:
         validate_structured_outputs(guidance_params, config)
+        assert guidance_params.structured_outputs._backend == "guidance"
+        assert not hasattr(config, patch_structured_output._BACKEND_ATTR)
 
 
 def test_sampling_params_allows_consistent_guidance_backend(monkeypatch):
@@ -150,7 +147,10 @@ def test_sampling_params_allows_consistent_guidance_backend(monkeypatch):
         validate_structured_outputs(params, config)
 
         assert params.structured_outputs._backend == "guidance"
-        assert getattr(config, patch_structured_output._BACKEND_ATTR) == "guidance"
+        if vllm_version_is("0.34.0"):
+            assert getattr(config, patch_structured_output._BACKEND_ATTR) == "guidance"
+        else:
+            assert not hasattr(config, patch_structured_output._BACKEND_ATTR)
 
 
 def test_failed_first_validation_does_not_lock_config(monkeypatch):
@@ -179,7 +179,7 @@ def test_failed_first_validation_does_not_lock_config(monkeypatch):
     assert not hasattr(config, patch_structured_output._BACKEND_ATTR)
 
 
-def test_manager_rejects_mixed_structured_output_backends(monkeypatch):
+def test_manager_routes_structured_output_backends(monkeypatch):
     monkeypatch.setattr(structured_output, "XgrammarBackend", FakeXgrammarBackend)
     monkeypatch.setattr(structured_output, "GuidanceBackend", FakeGuidanceBackend)
 
@@ -188,13 +188,6 @@ def test_manager_rejects_mixed_structured_output_backends(monkeypatch):
     manager.grammar_init(xgrammar_request)
 
     assert isinstance(manager_backend(manager, "xgrammar"), FakeXgrammarBackend)
-    assert (
-        getattr(
-            manager,
-            patch_structured_output._BACKEND_ATTR,
-        )
-        == "xgrammar"
-    )
     assert xgrammar_request.structured_output_request.grammar == (
         "FakeXgrammarBackend",
         StructuredOutputOptions.JSON,
@@ -202,10 +195,23 @@ def test_manager_rejects_mixed_structured_output_backends(monkeypatch):
     )
 
     guidance_request = make_request("guidance")
-    with pytest.raises(VLLMValidationError, match="already using 'xgrammar'.*'guidance'"):
+    if vllm_version_is("0.34.0"):
+        assert getattr(manager, patch_structured_output._BACKEND_ATTR) == "xgrammar"
+        with pytest.raises(VLLMValidationError, match="already using 'xgrammar'.*'guidance'"):
+            manager.grammar_init(guidance_request)
+    else:
         manager.grammar_init(guidance_request)
+        assert isinstance(manager_backend(manager, "guidance"), FakeGuidanceBackend)
+        assert guidance_request.structured_output_request.grammar == (
+            "FakeGuidanceBackend",
+            StructuredOutputOptions.JSON,
+            "{}",
+        )
+        assert set(manager.backends) == {"xgrammar", "guidance"}
+        assert not hasattr(manager, patch_structured_output._BACKEND_ATTR)
 
 
+@pytest.mark.skipif(not vllm_version_is("0.34.0"), reason="Only vLLM v0.34.0 uses the backend lock")
 def test_manager_rejects_mixed_backend_after_subclassed_backend_is_initialized():
     manager = make_manager()
     backend = FakeXgrammarBackend(
@@ -213,10 +219,7 @@ def test_manager_rejects_mixed_backend_after_subclassed_backend_is_initialized()
         manager.tokenizer,
         manager.vllm_config.model_config.get_vocab_size(),
     )
-    if vllm_version_is("0.34.0"):
-        manager.backend = backend
-    else:
-        manager.backends["xgrammar"] = backend
+    manager.backend = backend
 
     with pytest.raises(VLLMValidationError, match="already using 'xgrammar'.*'guidance'"):
         manager.grammar_init(make_request("guidance"))
@@ -231,7 +234,10 @@ def test_manager_allows_consistent_guidance_backend(monkeypatch):
         manager.grammar_init(request)
 
         assert isinstance(manager_backend(manager, "guidance"), FakeGuidanceBackend)
-        assert getattr(manager, patch_structured_output._BACKEND_ATTR) == "guidance"
+        if vllm_version_is("0.34.0"):
+            assert getattr(manager, patch_structured_output._BACKEND_ATTR) == "guidance"
+        else:
+            assert not hasattr(manager, patch_structured_output._BACKEND_ATTR)
         assert request.structured_output_request.grammar == (
             "FakeGuidanceBackend",
             StructuredOutputOptions.JSON,
@@ -252,4 +258,7 @@ def test_failed_first_backend_does_not_lock_manager(monkeypatch):
     manager.grammar_init(request)
 
     assert isinstance(manager_backend(manager, "xgrammar"), FakeXgrammarBackend)
-    assert getattr(manager, patch_structured_output._BACKEND_ATTR) == "xgrammar"
+    if vllm_version_is("0.34.0"):
+        assert getattr(manager, patch_structured_output._BACKEND_ATTR) == "xgrammar"
+    else:
+        assert not hasattr(manager, patch_structured_output._BACKEND_ATTR)
