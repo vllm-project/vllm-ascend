@@ -117,6 +117,7 @@ def test_metadata_and_dp_skip_scopes_coexist_and_retire(
     monkeypatch, dummy, profile, fail, lmhead_tp, dcp_size, base_can_skip
 ):
     runner = _make_runner(need_timing=False)
+    runner._moe_lora_coordinator = Mock(spec=["finish_step"])
     runner.dcp_size = dcp_size
     scheduler_output = SimpleNamespace(total_num_scheduled_tokens=0, num_scheduled_tokens={})
     active = set()
@@ -162,6 +163,7 @@ def test_metadata_and_dp_skip_scopes_coexist_and_retire(
     else:
         assert runner.execute_model(scheduler_output, dummy_run=dummy, is_profile=profile) == "output"
     assert active == set()
+    runner._moe_lora_coordinator.finish_step.assert_called_once_with()
     runner.model_state.finish_execution.assert_called_once_with(failed=fail)
 
     expected = ["forward", ("finish", fail)]
