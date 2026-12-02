@@ -47,7 +47,9 @@ ACL_HOST_REG_PINNED = 0x10000000
 INT64_MAX = torch.iinfo(torch.int64).max
 _SFA_MAX_GENERIC_QUERY_GROUP_SIZE = 64
 _SFA_PADDED_QUERY_GROUP_SIZE = 128
-
+DEQUANT_SWIGLU_QUANT_DSK_ALIGNMENT = 64
+DEQUANT_SWIGLU_QUANT_DSK_MIN_WIDTH = 128
+DEQUANT_SWIGLU_QUANT_EVEN_ALIGNMENT = 2
 
 if HAS_TRITON:
     from vllm_ascend.ops.triton.rms_norm import triton_q_rms  # noqa: F811
@@ -557,6 +559,10 @@ class BaseDeviceAdaptor:
             limit=swiglu_limit,
             bias=swiglu_beta,
         )
+
+    @staticmethod
+    def supports_dequant_swiglu_quant_width(width: int) -> bool:
+        return width >= DEQUANT_SWIGLU_QUANT_DSK_MIN_WIDTH and width % DEQUANT_SWIGLU_QUANT_DSK_ALIGNMENT == 0
 
     @staticmethod
     def kv_cache_load(cache_kv_c, cache_k_pe, block_table, context_seq_len_npu, seq_starts, key, value):
@@ -1568,6 +1574,10 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             max=swiglu_limit,
         )
         return gate * torch.sigmoid(swiglu_alpha * gate) * (up + swiglu_beta)
+
+    @staticmethod
+    def supports_dequant_swiglu_quant_width(width: int) -> bool:
+        return width > 0 and width % DEQUANT_SWIGLU_QUANT_EVEN_ALIGNMENT == 0
 
     @staticmethod
     def kv_cache_load(cache_kv_c, cache_k_pe, block_table, context_seq_len_npu, seq_offset, key, value):

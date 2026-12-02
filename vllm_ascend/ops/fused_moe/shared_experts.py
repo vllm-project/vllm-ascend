@@ -35,6 +35,7 @@ from vllm.model_executor.layers.fused_moe import FusedMoEConfig, FusedMoEMethodB
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
+from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_shared_expert_tp_group
 from vllm_ascend.lora.fused_moe import has_lora
@@ -146,6 +147,7 @@ class AscendSharedExperts:
         self.swiglu_beta = 0.0 if moe_config.swiglu_beta is None else moe_config.swiglu_beta
         self.is_sequence_parallel = moe_config.is_sequence_parallel
         self.situ_activation = layer.act_fn if isinstance(layer.act_fn, SituAndMul) else None
+        self._a8_int_fused_activation_supported = self._compute_a8_int_fused_activation_support()
         self.quant_type = quant_type
         self.lora_context = None
         ascend_config = get_ascend_config()
@@ -1268,6 +1270,40 @@ class AscendSharedExperts:
             return self._run_a8_mxfp_mlp(submitted_gate_up, milestones)
         return self._finish_linear_wrapped_mlp(submitted_gate_up, milestones)
 
+    def _resolve_gate_up_output_width(self) -> int | None:
+        gate_up_proj = self.layer.gate_up_proj
+        if hasattr(gate_up_proj, "output_size_per_partition"):
+            width = gate_up_proj.output_size_per_partition
+            if isinstance(width, int) and not isinstance(width, bool) and width > 0:
+                return width
+            return None
+
+        for scale_attr in ("weight_scale_fp32", "weight_scale"):
+            scale = getattr(gate_up_proj, scale_attr, None)
+            shape = getattr(scale, "shape", None)
+            if shape and (len(shape) == 1 or (len(shape) == 2 and shape[1] == 1)):
+                width = int(shape[0])
+                if width > 0:
+                    return width
+        return None
+
+    def _compute_a8_int_fused_activation_support(self) -> bool | None:
+        # SiTU uses dequant_situ_quant and does not require SwiGLU width alignment.
+        if getattr(self, "situ_activation", None) is not None:
+            return True
+
+        gate_up_width = self._resolve_gate_up_output_width()
+        if gate_up_width is None:
+            return None
+        return DeviceOperator.supports_dequant_swiglu_quant_width(gate_up_width)
+
+    def _supports_a8_int_fused_activation(self) -> bool:
+        cached = getattr(self, "_a8_int_fused_activation_supported", None)
+        if cached is not None:
+            return cached
+        supported = self._compute_a8_int_fused_activation_support()
+        return False if supported is None else supported
+
     def _select_mlp_path(self) -> SharedExpertMLPPath:
         """Select a path without changing the quantization scheme's math.
 
@@ -1284,7 +1320,11 @@ class AscendSharedExperts:
         )
         # W8A8 and W4A8 share an INT8-activation implementation; A8 names
         # the activation width and does not imply that weights are INT8.
-        if has_quantized_shared_without_lora and self.quant_type in (QuantType.W8A8, QuantType.W4A8):
+        if (
+            has_quantized_shared_without_lora
+            and self.quant_type in (QuantType.W8A8, QuantType.W4A8)
+            and self._supports_a8_int_fused_activation()
+        ):
             return SharedExpertMLPPath.A8_INT_FUSED
         # This MXFP path currently represents W4A8MXFP only (MXFP4 weights
         # with MXFP8 activations).

@@ -641,3 +641,29 @@ def test_c4_selector_metadata_config_uses_logical_head_dim(topk):
         spec, SimpleNamespace(index_n_heads=32, index_head_dim=128, index_topk=topk)
     )
     assert config == QLIMetadataConfig(32, 128, 5, topk=topk)
+
+
+@pytest.mark.parametrize(
+    ("adaptor", "width", "expected"),
+    [
+        (BaseDeviceAdaptor, 128, True),
+        (BaseDeviceAdaptor, 192, True),
+        (BaseDeviceAdaptor, 704, True),
+        (BaseDeviceAdaptor, 64, False),
+        (BaseDeviceAdaptor, 176, False),
+        (BaseDeviceAdaptor, 352, False),
+        (BaseDeviceAdaptor, 0, False),
+        (BaseDeviceAdaptor, -128, False),
+        (A5DeviceAdaptor, 2, True),
+        (A5DeviceAdaptor, 64, True),
+        (A5DeviceAdaptor, 176, True),
+        (A5DeviceAdaptor, 352, True),
+        (A5DeviceAdaptor, 704, True),
+        (A5DeviceAdaptor, 1, False),
+        (A5DeviceAdaptor, 351, False),
+        (A5DeviceAdaptor, 0, False),
+        (A5DeviceAdaptor, -2, False),
+    ],
+)
+def test_dequant_swiglu_quant_width_contract_per_adaptor(adaptor, width, expected):
+    assert adaptor.supports_dequant_swiglu_quant_width(width) is expected
