@@ -936,12 +936,19 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
     def _tp_replicas(self, group_id: int) -> int:
         """Number of TP replicas used to distribute this group's block writes.
 
-        ``put_step`` splits blocks across KV-head replicas. DCP and align-state
-        Mamba groups keep every TP rank on the same blocks. KVPP forces
+        ``put_step`` splits blocks across KV-head replicas. Align-state Mamba
+        groups keep every TP rank on the same blocks. Under DCP the replica
+        count depends on how PCP and DCP ranks are stacked: co-stacked ranks
+        (dcp_size == pcp_size) form TP groups whose members hold identical KV,
+        so writes rotate across ``put_step`` replicas; expanded ranks
+        (pcp_size * tp_size == dcp_size) give every rank a distinct context
+        shard, so there are no replicas to rotate over. KVPP forces
         ``put_step`` to 1, so each worker keeps the same logical blocks.
         """
         align_state_group = group_id < len(self.group_uses_align_state) and self.group_uses_align_state[group_id]
-        if self.dcp_size > 1 or align_state_group:
+        if align_state_group:
+            return 1
+        if self.dcp_size > 1 and self.dcp_size != self.pcp_size:
             return 1
         return self.put_step
 
@@ -951,10 +958,22 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         With DCP (dcp_size > 1) the KV of every logical block is stored as one
         context shard per dcp rank (interleaved layout): each rank owns a shard
         of EVERY block, and a lookup counts a block as a hit only when all dcp
-        shards exist. Each rank therefore publishes every block under its own
-        @dcp key, and chunk-level sharding does not apply. TP replicas sharing a
-        dcp rank issue identical keys, which the backend deduplicates through
-        requires_exists_before_put.
+        shards exist. Two stack layouts decide how writes are distributed:
+
+        - Expanded (pcp_size * tp_size == dcp_size): every rank maps to its own
+          dcp rank, so it publishes every block under its own @dcp key and
+          chunk-level sharding does not apply.
+        - Co-stacked (dcp_size == pcp_size): the TP ranks inside one DCP rank
+          hold identical KV (KV-head replicas). Rotating block writes over the
+          replica dimension covers every block exactly once per dcp rank
+          without duplicate writes, while every head group still lands on its
+          own key:
+            DCP=2, TP=4, KV heads=2, tp_replicas=2:
+            DCP  TP (KV 0 / KV 1)  shard_rank  filtered candidates
+             0        0 / 2            0      0, 4, ...
+             0        1 / 3            1      1, 5, ...
+             1        0 / 2            0      0, 4, ...
+             1        1 / 3            1      1, 5, ...
 
         Without DCP, blocks are distributed across PCP ranks and KV-head TP
         replicas (put_step) so that each block is written exactly once:
@@ -966,7 +985,10 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
              1        1 / 3            3      3, 7, ...
         """
         if self.dcp_size > 1:
-            return 0, 1
+            tp_replicas = self._tp_replicas(group_id)
+            if tp_replicas <= 1:
+                return 0, 1
+            return self.tp_rank % tp_replicas, tp_replicas
         tp_replicas = self._tp_replicas(group_id)
         shard_rank = self.pcp_rank * tp_replicas + self.tp_rank % tp_replicas
         return shard_rank, self.pcp_size * tp_replicas

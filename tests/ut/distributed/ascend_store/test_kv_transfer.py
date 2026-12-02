@@ -682,7 +682,12 @@ class TestKVCacheStoreSendingThread(unittest.TestCase):
         for pcp_size in (1, 2, 4):
             for dcp_size, aligned, put_step in ((1, False, 1), (1, False, 2), (2, False, 2), (1, True, 2)):
                 with self.subTest(pcp_size=pcp_size, dcp_size=dcp_size, aligned=aligned, put_step=put_step):
-                    tp_replicas = put_step if dcp_size == 1 and not aligned else 1
+                    # Co-stacked DCP (dcp == pcp) rotates writes over the TP
+                    # replicas inside each DCP rank; expanded DCP
+                    # (pcp*tp == dcp) gives every rank a distinct context
+                    # shard, so there is no rotation.
+                    costacked = dcp_size > 1 and dcp_size == pcp_size
+                    tp_replicas = put_step if not aligned and (dcp_size == 1 or costacked) else 1
                     saved = []
                     for pcp_rank in range(pcp_size):
                         for tp_rank in range(tp_replicas):
@@ -702,10 +707,15 @@ class TestKVCacheStoreSendingThread(unittest.TestCase):
                             thread.request_queue.put(req)
                             thread._handle_request(req)
                             keys = [key for call in store.put_calls for key in call[0]]
-                            if dcp_size > 1:
-                                # With DCP each rank writes its own context shard
-                                # for every block; PCP rotation must not skip any.
+                            if dcp_size > 1 and tp_replicas == 1:
+                                # Expanded DCP: each rank writes its own context
+                                # shard of every block; rotation must not skip any.
                                 expected = hashes[2:]
+                            elif dcp_size > 1:
+                                # Co-stacked DCP: the TP replicas inside one DCP
+                                # rank partition the blocks; the PCP ranks
+                                # duplicate the same partitioning per @dcp key.
+                                expected = [hashes[i] for i in range(2, 8) if (i - 2) % tp_replicas == tp_rank]
                             else:
                                 expected = [
                                     hashes[i]
@@ -715,11 +725,50 @@ class TestKVCacheStoreSendingThread(unittest.TestCase):
                             self.assertEqual([key.rsplit("@", 1)[1] for key in keys], expected)
                             self.assertIn("r1", thread.finished_requests)
                             saved.extend(keys)
-                    # With DCP every rank publishes all blocks under its own
-                    # @dcp key space, so the writes add up per rank instead of
-                    # partitioning the six blocks across ranks.
+                    # Each DCP rank publishes its shard of all six blocks, so the
+                    # writes add up per DCP rank instead of partitioning them.
                     self.assertEqual(len(saved), 6 * pcp_size if dcp_size > 1 else 6)
                     self.assertEqual(len(set(saved)), 6)
+
+    def test_dcp_pcp_costacked_rotates_blocks_within_tp_replicas(self):
+        # Co-stacked PCP/DCP (dcp_size == pcp_size) with put_step=2: TP ranks
+        # inside one DCP rank hold identical KV, so block writes rotate across
+        # the replicas. Each DCP rank still covers every chunk under its own
+        # @dcp key, and the replicas inside it write disjoint halves.
+        hashes = [f"h{i}" for i in range(4)]
+        keys_per_rank = {}
+        for dcp_rank in range(2):
+            for tp_rank in range(2):
+                thread, store = self._make_thread([0] * 4)
+                thread.pcp_rank, thread.pcp_size = dcp_rank, 2
+                thread.tp_rank, thread.put_step = tp_rank, 2
+                thread.dcp_size = 2
+                # Keys embed the rank's own dcp shard id; mirror that here
+                # (production metadata carries each rank's dcp_rank).
+                thread.token_database.metadata[0].dcp_rank = dcp_rank
+                req = ReqMeta(
+                    req_id="r1",
+                    token_len_chunk=64,
+                    block_ids=list(range(1, 5)),
+                    block_hashes=hashes,
+                )
+                thread.add_stored_request(req)
+                thread.request_queue.put(req)
+                thread._handle_request(req)
+                keys = [key for call in store.put_calls for key in call[0]]
+                self.assertEqual(
+                    {key.rsplit("@", 1)[1] for key in keys},
+                    {hashes[i] for i in range(4) if i % 2 == tp_rank},
+                )
+                self.assertTrue(all(f"@dcp:{dcp_rank}" in key for key in keys))
+                keys_per_rank[(dcp_rank, tp_rank)] = set(keys)
+        for dcp_rank in range(2):
+            half0, half1 = keys_per_rank[(dcp_rank, 0)], keys_per_rank[(dcp_rank, 1)]
+            # The replicas write disjoint halves that cover every chunk.
+            self.assertTrue(half0.isdisjoint(half1))
+            self.assertEqual(len(half0 | half1), 4)
+            for hash_val in hashes:
+                self.assertTrue(any(key.endswith(f"@{hash_val}") for key in half0 | half1))
 
     def test_dcp_pcp_stacked_every_rank_writes_all_chunks(self):
         # Regression: with PCP>1 and DCP>1 stacked (dcp == pcp), rotating

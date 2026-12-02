@@ -146,27 +146,40 @@ class TestAscendStoreKVEvents(unittest.TestCase):
         worker.dcp_size = 2
         worker.sharded_mamba_group_ids = set()
         worker.group_uses_align_state = [False]
-        # Under DCP every rank writes every block under its own @dcp key, so
-        # the quorum is all workers; a larger factor would publish BlockStored
-        # after the first shard and then again after the remaining shards.
+        # Co-stacked DCP (dcp == pcp): TP replicas inside one DCP rank hold
+        # identical KV and rotate block writes, so a block's writers are
+        # num_workers / put_step.
+        self.assertEqual(factor(worker, 0), 2)
+        # Expanded DCP (pcp*tp == dcp): every rank writes every block under its
+        # own @dcp key, so the quorum is all workers; a larger factor would
+        # publish BlockStored after the first shard and again after the rest.
+        worker.dcp_size = 4
         self.assertEqual(factor(worker, 0), 1)
+        worker.dcp_size = 2
+        # Align-state groups keep every TP rank on the same blocks even when
+        # co-stacked, so all workers must report.
+        worker.group_uses_align_state = [True]
+        self.assertEqual(factor(worker, 0), 1)
+        worker.group_uses_align_state = [False]
 
         worker.use_kvpp = True
         self.assertEqual(factor(worker, 0), 1)
 
     def test_dcp_block_stored_publishes_once_after_all_shards(self):
         # TP1/PCP2/DCP2: two workers each write the same block under their own
-        # @dcp key. The event must not publish after the first shard lands,
-        # and must not publish again after the second.
+        # @dcp key. After step 1 both workers' batches are aggregated but only
+        # rank 0 has reported the block; it must not publish yet. After rank 1
+        # reports, it publishes exactly once.
         event = _cpu_event(b"block", group_idx=0)
         combined = AscendStoreKVEvents(num_workers=1, group_tp_replication_factors=(1,))
         combined.add_events([event])
+        # The second worker's step-1 batch (empty) is aggregated too, so the
+        # quorum already counts both workers when events are popped.
+        combined.increment_workers(1)
         self.assertEqual(combined.pop_common_events(), [])
 
-        second = AscendStoreKVEvents(num_workers=1, group_tp_replication_factors=(1,))
-        second.add_events([event])
-        combined.add_events(second.get_all_events())
-        combined.increment_workers(1)
+        # Step 2: the second shard lands.
+        combined.add_events([event])
         self.assertEqual(combined.pop_common_events(), [event])
         self.assertEqual(combined.pop_common_events(), [])
 

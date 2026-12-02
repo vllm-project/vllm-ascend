@@ -1139,8 +1139,12 @@ class BaseKVPoolWorker(ABC):
         store different layers of the same block, so they stay in the report
         count. ``put_step`` replicas and PCP ranks own different blocks, so
         they multiply the factor. Align-state, KVPP and sharded Mamba keep the
-        TP ranks that must all finish on the same blocks. Under DCP every rank
-        writes every block, so all workers must report before publishing.
+        TP ranks that must all finish on the same blocks. Under DCP the layout
+        decides the writer set: expanded ranks (pcp*tp == dcp) give every rank
+        a distinct context shard, so every worker reports every block; co-
+        stacked ranks (dcp == pcp) rotate block writes across ``put_step`` TP
+        replicas inside each DCP rank, so one block's writers are
+        ``num_workers / put_step``.
         """
         num_groups = max(1, self.num_kv_cache_groups)
         return tuple(self._group_tp_replication_factor(group_id) for group_id in range(num_groups))
@@ -1151,11 +1155,17 @@ class BaseKVPoolWorker(ABC):
             return 1
         align_state = group_id < len(self.group_uses_align_state) and self.group_uses_align_state[group_id]
         if self.dcp_size > 1:
-            # Every rank publishes every block under its own @dcp key, so the
-            # quorum is all workers (factor 1). A larger factor would emit
-            # BlockStored after the first shard lands, then emit it again
-            # after the remaining shards.
-            return 1
+            if align_state or self.dcp_size != pcp_size:
+                # Expanded DCP (or align-state shards): every rank publishes
+                # every block under its own key, so the quorum is all workers
+                # (factor 1). A larger factor would emit BlockStored after the
+                # first shard lands, then emit it again after the remaining
+                # shards.
+                return 1
+            # Co-stacked PCP/DCP: TP replicas inside one DCP rank hold
+            # identical KV and rotate block writes, so a block is complete
+            # once its num_workers / put_step writers have reported.
+            return max(1, self.put_step)
         if align_state:
             return pcp_size
         return max(1, self.put_step) * pcp_size
@@ -1945,8 +1955,10 @@ class KVPoolWorker(BaseKVPoolWorker):
         token_len = req_meta.token_len_chunk
         block_ids = req_meta.block_ids_by_group[0]
         save_start_token = send_thread.get_saved_offset(req_id)
-        # Under DCP every PCP rank holds a distinct context shard instead of
-        # a full replica, so shard rotation must not suppress writes.
+        # Under DCP every rank holds a context shard of every block. Expanded
+        # layouts (pcp*tp == dcp) give each rank a distinct shard, so it
+        # publishes all chunks; co-stacked layouts (dcp == pcp) rotate writes
+        # across the TP replicas sharing a DCP rank's identical KV.
         shard_rank, shard_size = send_thread.block_write_sharding(0)
         keys, addrs, sizes, _ = self._build_tp_mismatch_keys_and_addrs(
             req_meta.block_hashes,
@@ -2035,7 +2047,8 @@ class KVPoolWorker(BaseKVPoolWorker):
             )
             # Match the block selection and ordering used to build PUT keys.
             # Without DCP, PCP ranks own disjoint blocks; with DCP each rank
-            # stores its own context shard for every block, matching PUT.
+            # stores its context shard of every block (rotated across TP
+            # replicas when co-stacked), matching PUT.
             shard_rank, shard_size = send_thread.block_write_sharding(0)
             store_chunks = self.token_database.process_token_key_strings_with_block_ids(
                 token_len,
