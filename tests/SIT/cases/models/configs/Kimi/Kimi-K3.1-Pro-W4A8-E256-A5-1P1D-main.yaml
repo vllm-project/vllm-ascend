@@ -1,4 +1,4 @@
-test_name: Kimi-K3.1-Pro-W4A8-E256-A5-1P1D-main
+test_name: Kimi-K3.1-Pro-W4A8-E256-A5-1P1D-fp8-indexer
 model: /root/.cache/modelscope/hub/models/g30086705/Kimi-K3.1-Pro-w4a8-mxfp-EP256
 num_nodes: 2
 npu_per_node: 8
@@ -52,6 +52,7 @@ env_prefill: &id001
   HCCL_HOST_SOCKET_PORT_RANGE: 51000-51063
 env_decode: &id002
   <<: *env_common
+  PYTORCH_NPU_ALLOC_CONF: expandable_segments:False
   HCCL_IF_BASE_PORT: '50000'
   HCCL_HOST_SOCKET_PORT_RANGE: 50000-50063
   HCCL_OP_EXPANSION_MODE: AIV
@@ -105,7 +106,7 @@ templates:
   - --kv-cache-dtype
   - auto
   - --attention_config.indexer_kv_dtype
-  - int8
+  - fp8
   - --mm-encoder-tp-mode
   - data
   - --no-mm-device-do-normalize
@@ -114,7 +115,7 @@ templates:
   - --skip-mm-profiling
   - --enable-prefix-caching
   - --additional-config
-  - '{"enable_flashcomm1":false,"multistream_overlap_shared_expert":false,"enable_fused_mc2":0,"enable_shared_expert_dp":false}'
+  - '{"enable_flashcomm1":true,"multistream_overlap_shared_expert":false,"enable_fused_mc2":1,"enable_mlapo":true,"scheduler_config":{"recompute_scheduler_enable":true},"enable_shared_expert_dp":true}'
   - --limit-mm-per-prompt
   - '{"vision_chunk":2}'
   - --kv-transfer-config
@@ -162,11 +163,11 @@ templates:
   - '100'
   - --trust-remote-code
   - --gpu-memory-utilization
-  - '0.80'
+  - '0.94'
   - --kv-cache-dtype
   - auto
   - --attention_config.indexer_kv_dtype
-  - int8
+  - fp8
   - --mm-encoder-tp-mode
   - data
   - --no-mm-device-do-normalize
@@ -177,7 +178,7 @@ templates:
   - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
   - --enable-prefix-caching
   - --additional-config
-  - '{"enable_fused_mc2":0,"multistream_overlap_shared_expert":true,"enable_shared_expert_dp":false,"enable_mlapo":true,"scheduler_config":{"recompute_scheduler_enable":true}}'
+  - '{"enable_flashcomm1":true,"enable_fused_mc2":0,"multistream_overlap_shared_expert":true,"enable_shared_expert_dp":true,"enable_mlapo":true,"scheduler_config":{"recompute_scheduler_enable":true}}'
   - --limit-mm-per-prompt
   - '{"vision_chunk":2}'
   - --kv-transfer-config
@@ -194,8 +195,8 @@ benchmarks:
     thinking: true
     temperature: 0
     top_p: 0.95
-    baseline: 50
-    threshold: 50
+    baseline: 70.4
+    threshold: 10
     num_prompts: 100
   acc_gsm8k_r02: *gsm8k_accuracy
   acc_gsm8k_r03: *gsm8k_accuracy
