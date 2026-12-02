@@ -981,6 +981,17 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
         torch.ops.vllm.dsa_v41_write_kv(hidden_states, output, self.v41_layer_name)
 
 
+def _mhc_boundary_inputs_contiguous(residual, post, comb, pre_mix, weight) -> bool:
+    """Return whether every tensor the fused boundary reads is contiguous."""
+    return (
+        residual.is_contiguous()
+        and post.is_contiguous()
+        and comb.is_contiguous()
+        and pre_mix.is_contiguous()
+        and weight.is_contiguous()
+    )
+
+
 class DeepseekV41DecoderLayer(nn.Module):
     """V4.1 block with the checkpoint's delayed mHC coefficient handoff."""
 
@@ -1121,9 +1132,17 @@ class DeepseekV41DecoderLayer(nn.Module):
         Returns the updated state and the MoE input plus the FFN coefficients
         the next boundary needs, matching the unfused post/collapse/RMSNorm
         sequence. The fused kernel emits the normalized input directly, so
-        ``hc_pre`` then only supplies the coefficients.
+        ``hc_pre`` then only supplies the coefficients. A non-contiguous
+        residual or coefficient tensor stays on the unfused sequence, because
+        the kernel rejects it.
         """
-        if not self._fuse_attention_boundary():
+        if not self._fuse_attention_boundary() or not _mhc_boundary_inputs_contiguous(
+            residual,
+            post,
+            comb,
+            pre_mix,
+            self.post_attention_layernorm.weight,
+        ):
             residual = self.hc_post(x, residual, post, comb)
             collapsed, ffn_post, ffn_comb, ffn_pre = self.hc_pre(
                 residual,

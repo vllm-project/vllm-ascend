@@ -279,7 +279,9 @@ def _mhc_boundary_norm(
             PART_SIZE=part_size,
             NUM_FULL_PARTS=num_full_parts,
             TAIL_BLOCK=tail_block,
-            # The unfused operators keep the multiply and the add separate.
+            # Triton compiler option, consumed by the launcher rather than the
+            # kernel. It keeps the multiply and the add separate, matching the
+            # unfused operators.
             enable_fp_fusion=False,
         )
     return updated, normalized

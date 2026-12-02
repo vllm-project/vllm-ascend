@@ -120,6 +120,12 @@ def test_v41_forward_fuses_the_attention_boundary_and_keeps_coefficients(monkeyp
     updated = torch.randn(2, 4, 8, dtype=torch.bfloat16)
     normalized = torch.randn(2, 8, dtype=torch.bfloat16)
     layer.post_attention_layernorm = MagicMock(weight=torch.randn(8, dtype=torch.bfloat16), bias=None)
+    layer.hc_attn_fn = torch.nn.Parameter(torch.empty(24, 32))
+    layer.hc_attn_scale = torch.nn.Parameter(torch.empty(3))
+    layer.hc_attn_base = torch.nn.Parameter(torch.empty(24))
+    layer.hc_ffn_fn = torch.nn.Parameter(torch.empty(24, 32))
+    layer.hc_ffn_scale = torch.nn.Parameter(torch.empty(3))
+    layer.hc_ffn_base = torch.nn.Parameter(torch.empty(24))
     layer.hc_pre = MagicMock(
         side_effect=[
             (collapsed, post, comb, attn_pre),
@@ -159,6 +165,45 @@ def test_v41_attention_boundary_falls_back_when_the_norm_bias_is_loaded():
 
     layer.post_attention_layernorm = MagicMock(bias=torch.zeros(8), bias_loaded=False)
     assert layer._fuse_attention_boundary() is True
+
+
+def test_v41_attention_boundary_falls_back_for_a_noncontiguous_residual(monkeypatch):
+    layer = _layer()
+    layer.mhc_boundary_fusion_configured = True
+    normalized = torch.randn(2, 8, dtype=torch.bfloat16)
+    layer.post_attention_layernorm = MagicMock(
+        weight=torch.randn(8, dtype=torch.bfloat16),
+        bias=None,
+        return_value=normalized,
+    )
+    layer.hc_ffn_fn = torch.nn.Parameter(torch.empty(24, 32))
+    layer.hc_ffn_scale = torch.nn.Parameter(torch.empty(3))
+    layer.hc_ffn_base = torch.nn.Parameter(torch.empty(24))
+    updated = torch.randn(2, 4, 8, dtype=torch.bfloat16)
+    layer.hc_post = MagicMock(return_value=updated)
+    ffn_pre = torch.randn(2, 4)
+    layer.hc_pre = MagicMock(
+        return_value=(torch.randn(2, 8, dtype=torch.bfloat16), torch.randn(2, 4), torch.randn(2, 4, 4), ffn_pre)
+    )
+    boundary = MagicMock()
+    monkeypatch.setattr(deepseek_v41_module, "mhc_boundary_norm", boundary)
+    residual = torch.randn(2, 8, 4, dtype=torch.bfloat16).transpose(1, 2)
+
+    out_residual, out_norm, _, _, out_pre = layer.hc_attention_boundary(
+        torch.randn(2, 8, dtype=torch.bfloat16),
+        residual,
+        torch.randn(2, 4),
+        torch.randn(2, 4, 4),
+        torch.randn(2, 4),
+    )
+
+    assert not residual.is_contiguous()
+    boundary.assert_not_called()
+    layer.hc_post.assert_called_once()
+    layer.post_attention_layernorm.assert_called_once()
+    assert out_residual is updated
+    assert out_norm is normalized
+    assert out_pre is ffn_pre
 
 
 def test_v41_forward_gathers_attention_and_keeps_moe_sharded(monkeypatch):

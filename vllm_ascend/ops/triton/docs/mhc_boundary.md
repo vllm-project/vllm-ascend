@@ -137,7 +137,9 @@ Source: `vllm_ascend/ops/triton/mhc_boundary.py` (public wrapper:
   attention-to-MoE boundary when
   `--additional-config '{"ascend_fusion_config": {"fusion_ops_mhc_boundary": true}}'`
   is set, the hardware grants `MHC_BOUNDARY_FUSION`, batch-invariant mode is
-  off, and the post-attention norm has no loaded bias. The custom op is
+  off, the post-attention norm has no loaded bias, and the residual and
+  coefficient tensors are contiguous. A non-contiguous input stays on the
+  unfused sequence. The custom op is
   registered as `ascend_mhc_boundary_norm`. The switch defaults to `false`.
   The MoE-to-attention boundary spans two decoder layers and still runs the
   unfused sequence.
