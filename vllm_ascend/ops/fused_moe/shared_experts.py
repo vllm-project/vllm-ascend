@@ -100,6 +100,7 @@ class PreparedSharedExpertExecution:
     hidden_states: torch.Tensor
     gate_up_input: LinearInput
     local_dp_metadata: tuple[int, int] | None
+    gate_out: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -111,6 +112,7 @@ class SubmittedSharedExpertGateUp:
     gate_up_input_scale: torch.Tensor | None
     local_dp_metadata: tuple[int, int] | None
     path: SharedExpertMLPPath
+    gate_out: torch.Tensor | None = None
 
 
 class AscendSharedExperts:
@@ -749,14 +751,27 @@ class AscendSharedExperts:
         self,
         hidden_states: torch.Tensor,
         down_input: LinearInput,
+        precomputed_gate: torch.Tensor | None = None,
     ):
         shared_out, _ = self.layer.down_proj(down_input)  # type: ignore
-        return self._apply_output_gate(hidden_states, shared_out)
+        return self._apply_output_gate(
+            hidden_states,
+            shared_out,
+            **({"precomputed_gate": precomputed_gate} if precomputed_gate is not None else {}),
+        )
 
-    def _apply_output_gate(self, hidden_states: torch.Tensor, shared_out: torch.Tensor) -> torch.Tensor:
-        # Qwen3-Next specific gating mechanism
+    def _apply_output_gate(
+        self,
+        hidden_states: torch.Tensor,
+        shared_out: torch.Tensor,
+        precomputed_gate: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        # Qwen3-Next / Qwen4Exp specific gating mechanism
         if hasattr(self.layer, "expert_gate") and self.layer.expert_gate is not None:
-            gate_out, _ = self.layer.expert_gate(hidden_states)  # type: ignore
+            if precomputed_gate is not None:
+                gate_out = precomputed_gate
+            else:
+                gate_out, _ = self.layer.expert_gate(hidden_states)  # type: ignore
             shared_out = F.sigmoid(gate_out) * shared_out
         return shared_out
 
@@ -970,6 +985,42 @@ class AscendSharedExperts:
             hidden_states = hidden_states[: _EXTRA_CTX.num_tokens]
         return hidden_states, local_dp_metadata
 
+    def _should_precompute_expert_gate(self) -> bool:
+        from vllm_ascend.models.qwen4_exp.capabilities import use_fused_shared_gate_quant
+
+        expert_gate = getattr(self.layer, "expert_gate", None)
+        return expert_gate is not None and not has_lora(self.lora_context) and use_fused_shared_gate_quant()
+
+    def _can_fuse_shared_gate_quant(self, hidden_states: torch.Tensor) -> bool:
+        if not self._should_precompute_expert_gate():
+            return False
+        if self._select_mlp_path() is not SharedExpertMLPPath.A8_INT_FUSED:
+            return False
+        expert_gate = self.layer.expert_gate
+        if (
+            getattr(expert_gate, "bias", None) is not None
+            or getattr(expert_gate, "quant_config", None) is not None
+            or not isinstance(getattr(expert_gate, "weight", None), torch.Tensor)
+        ):
+            return False
+        from vllm_ascend.ops.triton.qwen4_exp.moe_gate_add import can_fuse_dynamic_quant_and_gate
+
+        return can_fuse_dynamic_quant_and_gate(hidden_states, expert_gate.weight)
+
+    def _prepare_gate_up_input_and_gate(self, hidden_states: torch.Tensor) -> tuple[LinearInput, torch.Tensor | None]:
+        if self._can_fuse_shared_gate_quant(hidden_states):
+            expert_gate = self.layer.expert_gate
+            if hidden_states.device.type == "npu":
+                quantized_x, scale, gate_out = torch.ops.vllm.ascend_dynamic_quant_and_gate(
+                    hidden_states, expert_gate.weight
+                )
+            else:
+                from vllm_ascend.ops.triton.qwen4_exp.moe_gate_add import dynamic_quant_and_gate
+
+                quantized_x, scale, gate_out = dynamic_quant_and_gate(hidden_states, expert_gate.weight)
+            return (quantized_x, scale), gate_out
+        return self._prepare_gate_up_input(hidden_states), None
+
     def prepare_for_router_overlap(
         self,
         prepared_input: PreparedSharedExpertInput,
@@ -998,11 +1049,12 @@ class AscendSharedExperts:
                 milestones,
                 mode,
             )
-            gate_up_input = self._prepare_gate_up_input(hidden_states)
+            gate_up_input, gate_out = self._prepare_gate_up_input_and_gate(hidden_states)
         return PreparedSharedExpertExecution(
             hidden_states=hidden_states,
             gate_up_input=gate_up_input,
             local_dp_metadata=local_dp_metadata,
+            gate_out=gate_out,
         )
 
     def _prepare_gate_up_input(self, hidden_states: torch.Tensor) -> LinearInput:
@@ -1052,6 +1104,7 @@ class AscendSharedExperts:
         """
         path = self._select_mlp_path()
         gate_up_input_scale = None
+        gate_out = prepared_execution.gate_out
         with npu_stream_switch(shared_experts_calculation_stream(), enabled=self.multistream_overlap):
             self._wait_for_milestone(router_output_ready, "router_output_ready")
             if path is SharedExpertMLPPath.A8_INT_FUSED:
@@ -1074,6 +1127,9 @@ class AscendSharedExperts:
                 gate_up = self.layer.gate_up_proj((quantized_x, pertoken_scale))[0]
             else:
                 gate_up = self.part1(prepared_execution.gate_up_input)
+            if gate_out is None and self.multistream_overlap and self._should_precompute_expert_gate():
+                # Overlap non-fused expert_gate with routed DispatchV2 (pure AIV) instead of trailing Down.
+                gate_out, _ = self.layer.expert_gate(prepared_execution.hidden_states)  # type: ignore
 
         return SubmittedSharedExpertGateUp(
             hidden_states=prepared_execution.hidden_states,
@@ -1081,6 +1137,7 @@ class AscendSharedExperts:
             gate_up_input_scale=gate_up_input_scale,
             local_dp_metadata=prepared_execution.local_dp_metadata,
             path=path,
+            gate_out=gate_out,
         )
 
     def _run_a8_int_mlp(
@@ -1148,7 +1205,11 @@ class AscendSharedExperts:
             bias=None,
             output_dtype=submitted_gate_up.hidden_states.dtype,
         )
-        return self._apply_output_gate(submitted_gate_up.hidden_states, shared_out)
+        return self._apply_output_gate(
+            submitted_gate_up.hidden_states,
+            shared_out,
+            **({"precomputed_gate": submitted_gate_up.gate_out} if submitted_gate_up.gate_out is not None else {}),
+        )
 
     def _run_a8_mxfp_mlp(
         self,
@@ -1189,7 +1250,11 @@ class AscendSharedExperts:
             milestones.routed_combine_start,
             "routed_combine_start",
         )
-        return self.part2(submitted_gate_up.hidden_states, (quantized_x, swiglu_out_scale))
+        return self.part2(
+            submitted_gate_up.hidden_states,
+            (quantized_x, swiglu_out_scale),
+            **({"precomputed_gate": submitted_gate_up.gate_out} if submitted_gate_up.gate_out is not None else {}),
+        )
 
     def _can_fuse_w8a8_mxfp_activation(self, gate_up: torch.Tensor) -> bool:
         if self.quant_type != QuantType.W8A8MXFP or has_lora(self.lora_context):
@@ -1255,7 +1320,11 @@ class AscendSharedExperts:
             milestones.routed_combine_start,
             "routed_combine_start",
         )
-        return self.part2(submitted_gate_up.hidden_states, down_input)
+        return self.part2(
+            submitted_gate_up.hidden_states,
+            down_input,
+            **({"precomputed_gate": submitted_gate_up.gate_out} if submitted_gate_up.gate_out is not None else {}),
+        )
 
     def _finish_shared_mlp(
         self,
@@ -1318,11 +1387,12 @@ class AscendSharedExperts:
                     milestones,
                     mode,
                 )
-                gate_up_input = self._prepare_gate_up_input(hidden_states)
+                gate_up_input, gate_out = self._prepare_gate_up_input_and_gate(hidden_states)
             prepared_execution = PreparedSharedExpertExecution(
                 hidden_states=hidden_states,
                 gate_up_input=gate_up_input,
                 local_dp_metadata=local_dp_metadata,
+                gate_out=gate_out,
             )
             submitted_gate_up = self.enqueue_gate_up_after_router(
                 prepared_execution,

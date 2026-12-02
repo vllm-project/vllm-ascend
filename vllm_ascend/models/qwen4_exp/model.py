@@ -14,17 +14,28 @@
 
 """Ascend wrappers for the upstream Qwen4Exp model implementation."""
 
+import gc
+import itertools
+import weakref
 from collections.abc import Callable
+from itertools import islice
 from typing import TYPE_CHECKING
 
 import torch
 from typing_extensions import Self
 from vllm.config import VllmConfig
 from vllm.distributed import get_pp_group
+from vllm.logger import logger
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+from vllm.model_executor.layers.vocab_parallel_embedding import (
+    ParallelLMHead,
+    UnquantizedEmbeddingMethod,
+)
 from vllm.model_executor.models.qwen3_vl import Qwen3VLDummyInputsBuilder
 from vllm.models.qwen4_exp.amd import hyperconnection as upstream_hc
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
+from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_all_gather,
@@ -43,8 +54,10 @@ from vllm_ascend.ops.triton.qwen4_exp.hc import (
     hc_gate_mix,
     hc_silu,
 )
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
 
 from . import ple_embedding  # noqa: F401 - register the OOT host embedding before model construction
+from .capabilities import use_fast_mtp_hidden_buffer, use_qwen4exp_lmhead_nz
 from .hc_fused import AscendTextGatedResidual, prepare_model_textgr_weights
 from .ple import AscendPCPPLELayer, patch_upstream_ple_short_conv
 from .ple_embedding import ExternalPLEWeightsMixin, shared_ple_config
@@ -86,6 +99,125 @@ upstream_model.Qwen4ExpQSAAttention = AscendQwen4ExpQSAAttention
 upstream_model.GatedResidual = AscendTextGatedResidual
 
 
+_NEXT_MTP_BUFFER_ID = itertools.count(1)
+_MTP_BUFFER_HOLDERS: dict[int, weakref.ReferenceType[object]] = {}
+
+
+def register_mtp_buffer_holder(holder: object) -> int:
+    buffer_id = next(_NEXT_MTP_BUFFER_ID)
+    _MTP_BUFFER_HOLDERS[buffer_id] = weakref.ref(holder)
+    return buffer_id
+
+
+def _resolve_mtp_hidden_buffer(buffer_id: int) -> torch.Tensor | None:
+    ref = _MTP_BUFFER_HOLDERS.get(int(buffer_id))
+    holder = None if ref is None else ref()
+    if holder is None:
+        return None
+    return getattr(holder, "_mtp_hidden_buffer", None)
+
+
+def _unpack_or_record_mtp_hidden_op(
+    packed_or_sample: torch.Tensor,
+    multi_hidden: torch.Tensor | None,
+    hidden_size: int,
+    buffer_id: int,
+) -> torch.Tensor:
+    """Write live MTP multi-stream rows into _mtp_hidden_buffer without AOT slice_scatter."""
+    buf = _resolve_mtp_hidden_buffer(buffer_id)
+    if multi_hidden is None:
+        sample_out = packed_or_sample[:, :hidden_size].contiguous()
+        num_tokens = packed_or_sample.shape[0]
+        if buf is not None and num_tokens > 0:
+            buf[:num_tokens].copy_(packed_or_sample[:, hidden_size:])
+        return sample_out
+    sample_out = packed_or_sample.clone()
+    num_tokens = multi_hidden.shape[0]
+    if buf is not None and num_tokens > 0:
+        buf[:num_tokens].copy_(multi_hidden)
+    return sample_out
+
+
+def _unpack_or_record_mtp_hidden_fake(
+    packed_or_sample: torch.Tensor,
+    multi_hidden: torch.Tensor | None,
+    hidden_size: int,
+    buffer_id: int,
+) -> torch.Tensor:
+    del multi_hidden, buffer_id
+    return packed_or_sample.new_empty((packed_or_sample.shape[0], hidden_size))
+
+
+direct_register_custom_op(
+    op_name="qwen4_exp_unpack_or_record_mtp_hidden",
+    op_func=_unpack_or_record_mtp_hidden_op,
+    fake_impl=_unpack_or_record_mtp_hidden_fake,
+    mutates_args=[],
+)
+
+
+def prepare_qwen4_exp_lm_head_nz(model: torch.nn.Module) -> bool:
+    """Convert untied unquantized BF16/FP16 ParallelLMHead weight in-place to FRACTAL_NZ."""
+    if not use_qwen4exp_lmhead_nz():
+        return False
+    config = getattr(model, "config", None)
+    text_cfg = getattr(config, "text_config", config)
+    if bool(getattr(config, "tie_word_embeddings", False)) or bool(getattr(text_cfg, "tie_word_embeddings", False)):
+        return False
+    lm_head = getattr(model, "lm_head", None)
+    inner_model = getattr(model, "model", None)
+    embed_tokens = getattr(inner_model, "embed_tokens", None)
+    if not isinstance(lm_head, ParallelLMHead):
+        return False
+    if lm_head is embed_tokens:
+        return False
+    quant_method = getattr(lm_head, "quant_method", None)
+    if not isinstance(quant_method, (UnquantizedEmbeddingMethod, UnquantizedLinearMethod)):
+        return False
+    weight = getattr(lm_head, "weight", None)
+    if (
+        not isinstance(weight, torch.Tensor)
+        or weight.device.type != "npu"
+        or weight.dtype not in (torch.bfloat16, torch.float16)
+        or weight.ndim != 2
+        or any(dim <= 0 or dim % 16 != 0 for dim in weight.shape)
+    ):
+        return False
+    embed_weight = getattr(embed_tokens, "weight", None)
+    if (
+        isinstance(embed_weight, torch.Tensor)
+        and embed_weight.numel() > 0
+        and embed_weight.untyped_storage().data_ptr() == weight.untyped_storage().data_ptr()
+    ):
+        return False
+
+    import torch_npu
+
+    if torch_npu.get_npu_format(weight.data) == ACL_FORMAT_FRACTAL_NZ:
+        return False
+    try:
+        nz_weight = torch_npu.npu_format_cast(weight.detach().contiguous(), ACL_FORMAT_FRACTAL_NZ)
+    except RuntimeError as exc:
+        logger.warning_once("Qwen4Exp lm_head FRACTAL_NZ conversion skipped: %s", exc)
+        return False
+    if torch_npu.get_npu_format(nz_weight) != ACL_FORMAT_FRACTAL_NZ:
+        return False
+    nbytes = nz_weight.untyped_storage().nbytes()
+    lm_head.weight = torch.nn.Parameter(nz_weight, requires_grad=False)
+    del weight
+    gc.collect()
+    empty_cache = getattr(getattr(torch, "npu", None), "empty_cache", None)
+    if callable(empty_cache):
+        empty_cache()
+    logger.info(
+        "Converted %s lm_head weight %s in-place to FRACTAL_NZ (%d bytes, +0 extra HBM)",
+        type(model).__name__,
+        tuple(nz_weight.shape),
+        nbytes,
+    )
+    return True
+
+
 def _build_ascend_ple(config, vllm_config: VllmConfig, **kwargs) -> Qwen4ExpPLELayer:
     # Choose the backend before PLE allocates its host table and registers
     # the layer in the static forward context.
@@ -118,6 +250,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel):
         self._share_qsa_topk_buffers = not use_pcp and not parallel.use_ubatching
         with share_target_topk_buffers(self._share_qsa_topk_buffers):
             super().__init__(vllm_config=vllm_config, prefix=prefix)
+        self._mtp_buffer_id = register_mtp_buffer_holder(self)
         if use_pcp:
             from vllm_ascend.attention.gdn import shard_gdn_heads_over_pcp
 
@@ -172,28 +305,99 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel):
         positions: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
-        **kwargs: object,
+        query_start_loc: torch.Tensor | None = None,
+        ngram_context: torch.Tensor | None = None,
+        deepstack_input_embeds: IntermediateTensors | None = None,
     ) -> torch.Tensor | IntermediateTensors:
-        """Adapt the upstream PP boundary to Ascend's full-token transport."""
+        """Adapt PP boundary and avoid full-buffer MTP slice_scatter copies."""
         pp_group = get_pp_group()
         if not pp_group.is_first_rank and self.use_hc_sequence_parallel and intermediate_tensors is not None:
-            hidden_states = intermediate_tensors["hidden_states"]
+            hidden_states_in = intermediate_tensors["hidden_states"]
             intermediate_tensors = IntermediateTensors(
-                {**intermediate_tensors.tensors, "hidden_states": sp_shard(hidden_states)}
+                {**intermediate_tensors.tensors, "hidden_states": sp_shard(hidden_states_in)}
             )
 
-        output = super().forward(
-            input_ids,
-            positions,
-            intermediate_tensors=intermediate_tensors,
-            inputs_embeds=inputs_embeds,
-            **kwargs,
+        if self._mtp_hidden_buffer is None or not pp_group.is_last_rank or not use_fast_mtp_hidden_buffer():
+            output = super().forward(
+                input_ids,
+                positions,
+                intermediate_tensors=intermediate_tensors,
+                inputs_embeds=inputs_embeds,
+                query_start_loc=query_start_loc,
+                ngram_context=ngram_context,
+                deepstack_input_embeds=deepstack_input_embeds,
+            )
+            if not pp_group.is_last_rank and self.use_hc_sequence_parallel:
+                assert isinstance(output, IntermediateTensors)
+                gathered_pp = sp_all_gather(output["hidden_states"])
+                output = IntermediateTensors({**output.tensors, "hidden_states": gathered_pp[: positions.shape[-1]]})
+            return output
+
+        if pp_group.is_first_rank:
+            if inputs_embeds is not None:
+                hidden_states = inputs_embeds
+            else:
+                if input_ids is None:
+                    raise ValueError("input_ids or inputs_embeds is required")
+                hidden_states = self.embed_input_ids(input_ids)
+            if self.use_hc_sequence_parallel:
+                hidden_states = sp_shard(hidden_states)
+            hidden_states = hidden_states.repeat(1, self.config.hc_count)
+        else:
+            if intermediate_tensors is None:
+                raise ValueError("pipeline stage requires intermediate tensors")
+            hidden_states = intermediate_tensors["hidden_states"]
+
+        full_num_tokens = positions.shape[-1]
+        block_output = None
+        injection = None
+        for layer_idx, layer in islice(enumerate(self.layers), self.start_layer, self.end_layer):
+            hidden_states, block_output, injection = layer(
+                hidden_states=hidden_states,
+                prev_block_output=block_output,
+                prev_injection=injection,
+                positions=positions,
+                input_ids=input_ids,
+                query_start_loc=query_start_loc,
+                ngram_context=ngram_context,
+            )
+            if deepstack_input_embeds is not None and layer_idx < len(deepstack_input_embeds):
+                deepstack_embed = deepstack_input_embeds[f"deepstack_input_embeds_{layer_idx}"]
+                if self.use_hc_sequence_parallel:
+                    deepstack_embed = sp_shard(deepstack_embed)
+                deepstack_embed = (
+                    deepstack_embed.unsqueeze(-2)
+                    .expand(
+                        *deepstack_embed.shape[:-1],
+                        self.config.hc_count,
+                        self.config.hidden_size,
+                    )
+                    .flatten(-2)
+                )
+                hidden_states = layer.mlp_hyper_connection.combine(hidden_states, block_output, injection)
+                block_output = None
+                injection = None
+                hidden_states = hidden_states + deepstack_embed
+
+        final_mixer = self.hyper_connection_mixer
+        assert final_mixer is not None
+        multi_hidden, sample_hidden_states, _ = final_mixer.combine_and_mix(hidden_states, block_output, injection)
+        hidden_size = int(self.config.hidden_size)
+        if self.use_hc_sequence_parallel:
+            packed_hidden_states = torch.cat([sample_hidden_states, multi_hidden], dim=-1)
+            packed_hidden_states = sp_all_gather(packed_hidden_states)[:full_num_tokens]
+            return torch.ops.vllm.qwen4_exp_unpack_or_record_mtp_hidden(
+                packed_hidden_states,
+                None,
+                hidden_size,
+                self._mtp_buffer_id,
+            )
+        return torch.ops.vllm.qwen4_exp_unpack_or_record_mtp_hidden(
+            sample_hidden_states,
+            multi_hidden,
+            hidden_size,
+            self._mtp_buffer_id,
         )
-        if not pp_group.is_last_rank and self.use_hc_sequence_parallel:
-            assert isinstance(output, IntermediateTensors)
-            hidden_states = sp_all_gather(output["hidden_states"])
-            output = IntermediateTensors({**output.tensors, "hidden_states": hidden_states[: positions.shape[-1]]})
-        return output
 
 
 # Qwen4ExpForCausalLM resolves this module global when it creates the backbone.
@@ -214,6 +418,7 @@ class AscendQwen4ExpForCausalLM(ExternalPLEWeightsMixin, upstream_model.Qwen4Exp
         if parent_hook is not None:
             parent_hook()
         prepare_model_textgr_weights(self)
+        prepare_qwen4_exp_lm_head_nz(self)
 
     @classmethod
     def get_gdn_mamba_state_shape_from_config(cls, vllm_config: VllmConfig):
@@ -264,6 +469,9 @@ class AscendQwen4ExpForConditionalGeneration(
         if parent_hook is not None:
             parent_hook()
         prepare_model_textgr_weights(self)
+        language_model = getattr(self, "language_model", None)
+        if language_model is not None:
+            prepare_qwen4_exp_lm_head_nz(language_model)
 
     @classmethod
     def get_mamba_state_shape_from_config(cls, vllm_config: VllmConfig):
@@ -284,4 +492,5 @@ __all__ = [
     "AscendQwen4ExpForCausalLM",
     "AscendQwen4ExpForConditionalGeneration",
     "AscendQwen4ExpModel",
+    "prepare_qwen4_exp_lm_head_nz",
 ]
