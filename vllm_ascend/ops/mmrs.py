@@ -55,8 +55,6 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         # A custom op already owning the layer's communication (e.g.
         # fine-grained OTP) keeps ownership; this op only delegates to it.
         self._previous_op = layer.custom_op
-        backend = self.comm_group.device_group._get_backend(torch.device("npu"))
-        self.hcom = backend.get_hccl_comm_name(self.tp_rank)
         self._static_reason = self._find_static_reason()
         if self._static_reason is None:
             logger.info_once("Layer MMRS enabled for %s", self.prefix)
@@ -99,6 +97,13 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         if not get_current_hardware_profile().supports(HardwareCapability.MM_REDUCE_SCATTER_BF16):
             return "hardware does not support the BF16 MM ReduceScatter kernel"
         return None
+
+    @property
+    def hcom(self) -> str:
+        """Current HCCL communicator name from the active TP device group."""
+        backend = self.comm_group.device_group._get_backend(torch.device("npu"))
+        hcom: str = backend.get_hccl_comm_name(self.tp_rank)
+        return hcom
 
     @property
     def enabled(self) -> bool:

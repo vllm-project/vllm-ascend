@@ -398,7 +398,7 @@ def test_enabled_property_reflects_static_gate(harness):
 def test_apply_into_uses_fused_path_on_pure_prefill(harness):
     h = harness
     x = torch.arange(3 * 256).remainder(4).reshape(3, 256).to(torch.bfloat16)
-    out = torch.empty(2, 32, dtype=torch.bfloat16)
+    out = torch.full((2, 32), float("nan"), dtype=torch.bfloat16)
     expected = h.scatter(h.projection(h.layer, x, None))
 
     returned = h.op.apply_into(x, out)
@@ -410,16 +410,39 @@ def test_apply_into_uses_fused_path_on_pure_prefill(harness):
     h.layer.quant_method.apply.assert_not_called()
 
 
+def test_apply_into_refreshes_hcom_after_tp_group_restore(harness):
+    h = harness
+    x = torch.arange(3 * 256).remainder(4).reshape(3, 256).to(torch.bfloat16)
+    expected = h.scatter(h.projection(h.layer, x, None))
+
+    first_out = torch.full((2, 32), float("nan"), dtype=torch.bfloat16)
+    assert h.op.apply_into(x, first_out) is first_out
+    torch.testing.assert_close(first_out, expected)
+    assert h.fused.call_args.args[2] == "original-tp"
+
+    restored_group = Mock()
+    restored_group._get_backend.return_value.get_hccl_comm_name.return_value = "restored-tp"
+    h.group.device_group = restored_group
+
+    second_out = torch.full((2, 32), float("nan"), dtype=torch.bfloat16)
+    assert h.op.apply_into(x, second_out) is second_out
+    torch.testing.assert_close(second_out, expected)
+    assert h.fused.call_args.args[2] == "restored-tp"
+    restored_group._get_backend.assert_called_once_with(torch.device("npu"))
+    restored_group._get_backend.return_value.get_hccl_comm_name.assert_called_once_with(h.group.rank_in_group)
+
+
 def test_apply_into_uses_direct_reduce_scatter_for_aligned_decode(harness):
     h = harness
     h.metadata.num_prefills = 0
     h.metadata.num_decodes = 2
     h.group.device_communicator = SimpleNamespace()
     x = torch.arange(4 * 256).remainder(4).reshape(4, 256).to(torch.bfloat16)
-    out = torch.empty(2, 32, dtype=torch.bfloat16)
+    out = torch.full((2, 32), float("nan"), dtype=torch.bfloat16)
     expected = h.scatter(h.projection(h.layer, x, None))
 
     def fake_rs(output, input_, group=None):
+        assert output is out
         assert group is h.group.device_group
         output.copy_(h.scatter(input_))
 
@@ -433,27 +456,34 @@ def test_apply_into_uses_direct_reduce_scatter_for_aligned_decode(harness):
     h.reduce_scatter.assert_not_called()
 
 
-def test_apply_into_falls_back_to_sp_reduce_scatter_when_unaligned_or_custom_rs(harness):
+@pytest.mark.parametrize(
+    ("tokens", "custom_rs"),
+    [
+        # Unaligned token count (3 % 2 != 0) cannot use direct reduce_scatter_tensor.
+        (3, None),
+        # Aligned count with a custom_reduce_scatter communicator delegates to sp_reduce_scatter.
+        (4, object()),
+    ],
+    ids=["unaligned", "custom_rs"],
+)
+def test_apply_into_falls_back_to_sp_reduce_scatter_when_unaligned_or_custom_rs(harness, tokens, custom_rs):
     h = harness
     h.metadata.num_prefills = 0
     h.metadata.num_decodes = 2
-    h.group.device_communicator = SimpleNamespace()
-    # Unaligned token count (3 % 2 != 0) cannot use direct reduce_scatter_tensor.
-    x_unaligned = torch.ones(3, 256, dtype=torch.bfloat16)
-    out_unaligned = torch.empty(2, 32, dtype=torch.bfloat16)
-    with patch.object(mmrs.dist, "reduce_scatter_tensor") as direct_rs:
-        h.op.apply_into(x_unaligned, out_unaligned)
-    direct_rs.assert_not_called()
-    h.reduce_scatter.assert_called_once()
+    h.group.device_communicator = (
+        SimpleNamespace() if custom_rs is None else SimpleNamespace(custom_reduce_scatter=custom_rs)
+    )
+    x = torch.arange(tokens * 256).remainder(4).reshape(tokens, 256).to(torch.bfloat16)
+    out = torch.full(((tokens + h.group.world_size - 1) // h.group.world_size, 32), float("nan"), dtype=torch.bfloat16)
+    expected = h.scatter(h.projection(h.layer, x, None))
 
-    # Aligned count with a custom_reduce_scatter communicator must also delegate to sp_reduce_scatter.
-    h.reduce_scatter.reset_mock()
-    h.group.device_communicator = SimpleNamespace(custom_reduce_scatter=object())
-    x_aligned = torch.ones(4, 256, dtype=torch.bfloat16)
-    out_aligned = torch.empty(2, 32, dtype=torch.bfloat16)
     with patch.object(mmrs.dist, "reduce_scatter_tensor") as direct_rs:
-        h.op.apply_into(x_aligned, out_aligned)
+        returned = h.op.apply_into(x, out)
+
+    assert returned is out
+    torch.testing.assert_close(out, expected)
     direct_rs.assert_not_called()
+    h.fused.assert_not_called()
     h.reduce_scatter.assert_called_once()
 
 
@@ -464,7 +494,7 @@ def test_apply_into_delegates_to_previous_custom_op(harness):
     previous.apply_impl.return_value = (expected, None)
     h.layer.custom_op = previous
     op = make_op(h.layer)
-    out = torch.empty_like(expected)
+    out = torch.full_like(expected, float("nan"))
 
     returned = op.apply_into(torch.ones(4, 256, dtype=torch.bfloat16), out)
 

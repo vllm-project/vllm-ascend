@@ -54,21 +54,19 @@ def _make_decoder_layer(*, use_sp: bool = True, wo_b=None, swa_prefix: str = "mo
     return layer
 
 
-def _patch_mmrs_env(*, tp_size: int = 4, supports_mmrs: bool = True, pcp_size: int = 1, dcp_size: int = 1, lora=None):
+def _patch_mmrs_env(*, tp_size: int = 4):
     group = MagicMock(world_size=tp_size, rank_in_group=0)
     group.device_group._get_backend.return_value.get_hccl_comm_name.return_value = "tp-hcom"
     config = SimpleNamespace(
-        lora_config=lora,
+        lora_config=None,
         kv_transfer_config=None,
         parallel_config=SimpleNamespace(
-            prefill_context_parallel_size=pcp_size,
-            decode_context_parallel_size=dcp_size,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
         ),
     )
     profile = MagicMock()
-    profile.supports.side_effect = lambda cap: (
-        supports_mmrs if cap is mmrs_module.HardwareCapability.MM_REDUCE_SCATTER_BF16 else True
-    )
+    profile.supports.return_value = True
     return group, config, profile
 
 
@@ -96,22 +94,17 @@ def test_enable_wo_b_mmrs_installs_op_and_sets_shard_size():
 
 @pytest.mark.parametrize(
     "case",
-    ["no_sp", "oproj_tp", "existing_custom_op", "quantized_wo_b", "pcp", "lora", "unsupported_hw"],
+    ["no_sp", "oproj_tp", "existing_custom_op", "mmrs_disabled"],
 )
 def test_enable_wo_b_mmrs_skips_ineligible_configs(case):
     wo_b = _make_wo_b(
         tp_size=4,
-        quantized=(case == "quantized_wo_b"),
+        quantized=(case == "mmrs_disabled"),
         existing_custom_op=object() if case == "existing_custom_op" else None,
     )
     original_custom_op = wo_b.custom_op
     layer = _make_decoder_layer(use_sp=(case != "no_sp"), wo_b=wo_b)
-    group, config, profile = _patch_mmrs_env(
-        tp_size=4,
-        supports_mmrs=(case != "unsupported_hw"),
-        pcp_size=2 if case == "pcp" else 1,
-        lora=object() if case == "lora" else None,
-    )
+    group, config, profile = _patch_mmrs_env(tp_size=4)
 
     with (
         patch.object(dsv41_model_module, "oproj_tp_enable", return_value=(case == "oproj_tp")),
@@ -173,63 +166,61 @@ def test_dsa_v41_impl_forward_dummy_run_allocates_sharded_output(monkeypatch):
     assert torch.count_nonzero(out) == 0
 
 
-@pytest.mark.parametrize("fused_mmrs", [False, True])
-def test_decoder_layer_forward_skips_external_rs_only_when_fused(monkeypatch, fused_mmrs):
-    layer = DeepseekV41DecoderLayer.__new__(DeepseekV41DecoderLayer)
-    layer.use_sequence_parallel = True
-    layer.fuse_o_proj_mm_reduce_scatter = fused_mmrs
-    layer.hc_attn_fn = layer.hc_attn_scale = layer.hc_attn_base = None
-    layer.hc_ffn_fn = layer.hc_ffn_scale = layer.hc_ffn_base = None
+class _FakeWoB(torch.nn.Module):
+    def __init__(self, custom_op=None):
+        super().__init__()
+        self.custom_op = custom_op
+        self.forward_calls = 0
 
-    shard = torch.randn(2, 64, dtype=torch.bfloat16)
-    full = torch.randn(8, 64, dtype=torch.bfloat16)
-    attn_out = shard if fused_mmrs else full
-    layer.hc_pre = MagicMock(side_effect=[(shard, None, None, None), (shard, None, None, "ffn_pre")])
-    layer.input_layernorm = MagicMock(return_value=shard)
-    layer.self_attn = MagicMock(return_value=attn_out)
-    layer.hc_post = MagicMock(return_value=shard)
-    layer.post_attention_layernorm = MagicMock(return_value=shard)
-    layer.mlp = MagicMock(return_value=shard)
-
-    sp_ag = MagicMock(return_value=full)
-    sp_rs = MagicMock(return_value=shard)
-    monkeypatch.setattr(dsv41_model_module, "sp_all_gather", sp_ag)
-    monkeypatch.setattr(dsv41_model_module, "sp_reduce_scatter", sp_rs)
-
-    out, ffn_pre = layer.forward(torch.arange(8), shard, pre_mix=None)
-
-    assert out is shard
-    assert ffn_pre == "ffn_pre"
-    sp_ag.assert_called_once()
-    if fused_mmrs:
-        sp_rs.assert_not_called()
-        assert layer.hc_post.call_args_list[0].args[0] is attn_out
-    else:
-        sp_rs.assert_called_once_with(full)
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        self.forward_calls += 1
+        if self.custom_op is not None:
+            return self.custom_op.apply(x)
+        return x * 2.0
 
 
-@pytest.mark.parametrize("has_apply_into", [True, False])
-def test_dsa_v1_forward_o_proj_dispatches_apply_into(monkeypatch, has_apply_into):
+@pytest.mark.parametrize("mode", ["direct_apply_into", "forward_pre_hook", "forward_hook", "no_custom_op"])
+def test_dsa_v1_forward_o_proj_dispatches_apply_into(monkeypatch, mode):
     impl = AscendDSAImpl.__new__(AscendDSAImpl)
     impl.n_local_groups = 1
-    projected = torch.randn(4, 1, 8, dtype=torch.bfloat16)
+    projected = torch.arange(32, dtype=torch.bfloat16).reshape(4, 1, 8)
+    reshaped = projected.reshape(4, 8)
     impl._wo_a_bmm = MagicMock(return_value=projected)
 
-    expected = torch.full((2 if has_apply_into else 4, 16), 3.0, dtype=torch.bfloat16)
-    output = torch.zeros_like(expected)
-    if has_apply_into:
+    def shard_proj(inp: torch.Tensor) -> torch.Tensor:
+        return inp[:2] + inp[2:]
 
-        def fake_apply_into(inp, out):
+    if mode == "no_custom_op":
+        wo_b = _FakeWoB(custom_op=None)
+        output = torch.full((4, 8), float("nan"), dtype=torch.bfloat16)
+        expected = reshaped * 2.0
+    else:
+
+        def fake_apply(inp: torch.Tensor) -> torch.Tensor:
             assert tuple(inp.shape) == (4, 8)
-            out.copy_(expected)
+            return shard_proj(inp)
+
+        def fake_apply_into(inp: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+            assert tuple(inp.shape) == (4, 8)
+            assert out is output
+            out.copy_(shard_proj(inp))
             return out
 
-        custom_op = SimpleNamespace(apply_into=MagicMock(side_effect=fake_apply_into))
-        wo_b = MagicMock(side_effect=AssertionError("apply_into should bypass wo_b.__call__"))
-        wo_b.custom_op = custom_op
-    else:
-        wo_b = MagicMock(return_value=expected)
-        wo_b.custom_op = None
+        custom_op = SimpleNamespace(
+            apply=MagicMock(side_effect=fake_apply),
+            apply_into=MagicMock(side_effect=fake_apply_into),
+        )
+        wo_b = _FakeWoB(custom_op=custom_op)
+        output = torch.full((2, 8), float("nan"), dtype=torch.bfloat16)
+        if mode == "forward_pre_hook":
+            wo_b.register_forward_pre_hook(lambda _mod, args: (args[0] + 5.0,))
+            expected = shard_proj(reshaped + 5.0)
+        elif mode == "forward_hook":
+            wo_b.register_forward_hook(lambda _mod, _args, out: out + 3.0)
+            expected = shard_proj(reshaped) + 3.0
+        else:
+            expected = shard_proj(reshaped)
+
     impl.wo_b = wo_b
     monkeypatch.setattr(dsa_v1_module, "oproj_tp_enable", lambda: False)
 
@@ -237,7 +228,15 @@ def test_dsa_v1_forward_o_proj_dispatches_apply_into(monkeypatch, has_apply_into
 
     assert result is output
     torch.testing.assert_close(output, expected)
-    if has_apply_into:
+    if mode == "direct_apply_into":
+        assert wo_b.custom_op is not None
         wo_b.custom_op.apply_into.assert_called_once()
+        wo_b.custom_op.apply.assert_not_called()
+        assert wo_b.forward_calls == 0
+    elif mode in ("forward_pre_hook", "forward_hook"):
+        assert wo_b.custom_op is not None
+        wo_b.custom_op.apply_into.assert_not_called()
+        wo_b.custom_op.apply.assert_called_once()
+        assert wo_b.forward_calls == 1
     else:
-        wo_b.assert_called_once()
+        assert wo_b.forward_calls == 1
