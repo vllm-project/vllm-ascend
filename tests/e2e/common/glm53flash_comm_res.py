@@ -9,10 +9,11 @@ The resulting files use the existing ascend_local_comm_res_path loader.
 import gzip
 import json
 import os
-import re
 import subprocess
 import sys
 from pathlib import Path
+
+import regex as re
 
 
 def read_endpoints(log_dir):
