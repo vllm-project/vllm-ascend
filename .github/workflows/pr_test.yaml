@@ -58,6 +58,11 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  lint-image:
+    # Main and development branches use lint-main without allocating a resolver runner.
+    if: startsWith(github.base_ref, 'releases/')
+    uses: ./.github/workflows/_resolve_lint_image.yaml
+
   check-revert-waiver:
     if: >-
       github.event.pull_request.state == 'open' &&
@@ -93,15 +98,17 @@ jobs:
           fi
 
   pre-commit:
-    needs: check-revert-waiver
+    needs: [check-revert-waiver, lint-image]
     # An ineligible, skipped or failed waiver check must fall back to regular CI.
     if: >-
       ${{ !cancelled() && github.event.pull_request.state == 'open' &&
+          (!startsWith(github.base_ref, 'releases/') ||
+           (needs.lint-image.result == 'success' && needs.lint-image.outputs.image != '')) &&
           (needs.check-revert-waiver.result != 'success' ||
            needs.check-revert-waiver.outputs.verified_label_event == '') }}
     runs-on: linux-amd64-cpu-8-hk
     container:
-      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend:lint
+      image: ${{ needs.lint-image.outputs.image || 'quay.io/atlas-ci/vllm-ascend-ci:lint-main' }}
     outputs:
       # Primary vLLM ref for this branch: main / *-dev use the verified vLLM
       # main commit, releases/v* use the pinned release tag.
@@ -445,6 +452,8 @@ jobs:
         )
       }}
     runs-on: linux-amd64-cpu-4-hk
+    container:
+      image: quay.io/atlas-ci/vllm-ascend-ci:lite-tools
     outputs:
       coverage_paths: ${{ steps.export-paths.outputs.coverage_paths }}
     env:
@@ -509,13 +518,6 @@ jobs:
       - name: Recommend tests for current PR
         run: |
           set -euo pipefail
-          if ! python3 -c "import regex" >/dev/null 2>&1; then
-            echo "regex not found for $(python3 -V); bootstrapping pip and installing regex"
-            curl -fsSL https://bootstrap.pypa.io/get-pip.py -o get-pip.py
-            python3 get-pip.py --break-system-packages
-            python3 -m pip install --break-system-packages regex
-          fi
-          python3 -c "import regex; print('regex ok:', regex.__file__)"
           PR_SPEC="${{ github.repository }}#${{ github.event.pull_request.number }}"
           echo "Selecting tests for PR: ${PR_SPEC}"
           python3 .github/workflows/scripts/test_selector.py \
@@ -535,12 +537,6 @@ jobs:
           if [ -z "${EXTRA_OBJECT}" ]; then
             echo "PR target is not main or the supported release coverage branch; skip extra tests"
             exit 0
-          fi
-          if ! python3 -c "import yaml" >/dev/null 2>&1; then
-            echo "yaml not found for $(python3 -V); bootstrapping pip and installing pyyaml"
-            curl -fsSL https://bootstrap.pypa.io/get-pip.py -o get-pip.py
-            python3 get-pip.py --break-system-packages
-            python3 -m pip install --break-system-packages pyyaml
           fi
           OBS_EXTRA_URL="https://vllm-ascend.obs.cn-north-4.myhuaweicloud.com/ci/precision-test/${EXTRA_OBJECT}"
           http_code=$(curl -sSL --retry 3 --retry-delay 5 -o extra_recommended_tests.obs.yaml -w "%{http_code}" "${OBS_EXTRA_URL}" || echo "000")
@@ -611,7 +607,7 @@ jobs:
       }}
     runs-on: linux-amd64-cpu-2-hk
     container:
-      image: quay.io/ascend-ci/vllm-ascend:lint
+      image: quay.io/atlas-ci/vllm-ascend-ci:lite-tools
     outputs:
       has_tests: ${{ steps.scope-rec.outputs.has_tests || steps.scope-all.outputs.has_tests || steps.noop.outputs.has_tests }}
       test_groups: ${{ steps.scope-rec.outputs.test_groups || steps.scope-all.outputs.test_groups || steps.noop.outputs.test_groups }}
@@ -665,7 +661,6 @@ jobs:
 
       - name: Validate test coverage config
         run: |
-          pip install pyyaml
           python3 .github/workflows/scripts/coverage.py
 
       - name: Decide test selection mode
@@ -738,7 +733,6 @@ jobs:
           COVERAGE_PATHS: ${{ steps.decide.outputs.coverage_paths }}
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          pip install regex pyyaml -q
           LIST_FILE="$RUNNER_TEMP/recommended_from_coverage.txt"
           printf '%s\n' "${COVERAGE_PATHS}" > "$LIST_FILE"
           echo "Recommended paths from coverage:"
@@ -753,7 +747,6 @@ jobs:
         if: steps.decide.outputs.mode == 'all'
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          pip install regex
           python3 .github/workflows/scripts/select_tests.py \
             --all-tests \
             --separate-cpu-ut \
@@ -778,7 +771,6 @@ jobs:
         if: contains(github.event.pull_request.labels.*.name, 'ready-a5') && needs.pre-commit.outputs.src == 'true'
         run: |
           git config --global --add safe.directory /__w/vllm-ascend/vllm-ascend
-          pip install regex
           python3 .github/workflows/scripts/select_tests.py \
             --curated a5 \
             --runner-label-override linux-aarch64-a5-4

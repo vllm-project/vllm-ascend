@@ -139,6 +139,8 @@ jobs:
     name: Export global env vars as job outputs
     needs: parse-trigger
     runs-on: linux-amd64-cpu-2-hk
+    container:
+      image: quay.io/atlas-ci/vllm-ascend-ci:lite-tools
     outputs:
       vllm_ascend_branches: ${{ steps.export.outputs.vllm_ascend_branches }}
       profile_options: ${{ steps.profile-options.outputs.value }}
@@ -215,11 +217,6 @@ jobs:
           sparse-checkout: .github/workflows/configs/
           path: ./pr
 
-      - name: Setup Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
-
       - name: Checkout profiling tools
         uses: actions/checkout@v7
         with:
@@ -242,7 +239,6 @@ jobs:
           MATRIX_FILE: ${{ github.event_name == 'workflow_dispatch' && inputs.vllm_ascend_ref != '' && './pr/.github/workflows/configs/nightly_config.yaml' || '.github/workflows/configs/nightly_config.yaml' }}
           MATRIX_OUTPUTS: '{"single_node":"a3-560t.single_node.test_config","multi_card":"a3-560t.multi_card.test_config"}'
         run: |
-          python3 -m pip install pyyaml -q
           python3 .github/workflows/scripts/resolve_nightly_tests.py --mode=matrix
 
   build-image:

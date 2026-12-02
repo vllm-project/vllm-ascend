@@ -37,7 +37,7 @@ jobs:
     env:
       BUILD_INFO_WORK: build-info-work
     container:
-      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/act-environments-ubuntu:act-22.04
+      image: quay.io/atlas-ci/vllm-ascend-ci:lite-tools
     defaults:
       run:
         shell: bash
@@ -103,9 +103,6 @@ jobs:
           set -euo pipefail
           REPORT_DIR="$BUILD_INFO_WORK/build-info-images"
           OUTPUT_FILE="$BUILD_INFO_WORK/build-info/build-info.json"
-          if [ -n "$OBS_BUCKET" ] && [ -n "$OBS_ENDPOINT" ] && [ -n "$OBS_REGION" ]; then
-            python3 -m pip install esdk-obs-python --quiet
-          fi
           python3 .github/workflows/scripts/collect_build_info.py \
             --artifact-dir "$REPORT_DIR" \
             --targets-json "$TARGETS_JSON" \
