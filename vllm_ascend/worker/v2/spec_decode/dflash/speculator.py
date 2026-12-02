@@ -22,7 +22,7 @@ from vllm_ascend.ascend_config import draft_config_context
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.attention.context_parallel.mla_cp import AscendMlaDCPImpl
 from vllm_ascend.attention.flashmla import FlashMLAMetadataBuilder
-from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAImpl
+from vllm_ascend.attention.mla_v1 import AscendFlashMLABackend, AscendMLABackendBase, AscendMLAImpl
 from vllm_ascend.ops.triton.spec_decode.prepare_dflash_inputs import prepare_dflash_inputs_triton
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.aclgraph_utils import _get_graph_update_backend
@@ -76,19 +76,13 @@ def prepare_draft_fia_lengths(
 def detect_draft_attn_architecture(attn_groups: Any) -> tuple[str | None, bool, bool]:
     """Return the draft architecture and whether all MLA groups use FlashMLA or the A3 sink."""
     backend = _get_graph_update_backend(attn_groups)
-    if issubclass(backend, AscendMLABackend):
-        builders = [
-            group.get_metadata_builder(0)
-            for groups in attn_groups
-            for group in groups
-            if issubclass(group.backend, AscendMLABackend)
+    if issubclass(backend, AscendMLABackendBase):
+        mla_groups = [
+            group for groups in attn_groups for group in groups if issubclass(group.backend, AscendMLABackendBase)
         ]
-        use_a3 = all(getattr(builder, "use_a3_mla_sink", False) for builder in builders)
-        use_flashmla = all(
-            getattr(builder, "flashmla_state", None) is not None and not getattr(builder, "use_a3_mla_sink", False)
-            for builder in builders
-        )
-        return "MLA", bool(builders) and use_flashmla, bool(builders) and use_a3
+        use_a3 = all(getattr(group.get_metadata_builder(0), "use_a3_mla_sink", False) for group in mla_groups)
+        use_flashmla = all(issubclass(group.backend, AscendFlashMLABackend) for group in mla_groups)
+        return "MLA", bool(mla_groups) and use_flashmla, bool(mla_groups) and use_a3
     if issubclass(backend, AscendAttentionBackend):
         return "GQA", False, False
     return None, False, False
@@ -395,7 +389,9 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
                     raise ValueError(f"Windowed MLA draft layers must be causal (layer {layer_name}).")
                 if isinstance(impl, AscendMlaDCPImpl):
                     raise ValueError(f"Windowed MLA draft layer {layer_name} cannot use decode context parallelism.")
-                if impl.use_flashmla or getattr(impl, "use_a3_mla_sink", False):
+                if issubclass(attn_backends[layer_name], AscendFlashMLABackend) or getattr(
+                    impl, "use_a3_mla_sink", False
+                ):
                     windowed_flashmla_layers.add(layer_name)
                 else:
                     windowed_fia_layers.append(layer_name)

@@ -70,12 +70,13 @@ REQUIRES_LILICORR = pytest.mark.skipif(not HAS_LILICORR, reason="LiLiCorr is not
     [([True], (False, True)), ([False], (True, False)), ([True, False], (False, False))],
 )
 def test_mla_provider_requires_uniform_draft_groups(monkeypatch, a3_sinks, expected):
-    from vllm_ascend.attention.mla_v1 import AscendMLABackend
+    from vllm_ascend.attention.mla_v1 import AscendFlashMLABackend, AscendMLABackend
 
     monkeypatch.setattr(AscendMLABackend, "get_impl_cls", staticmethod(lambda: object))
+    monkeypatch.setattr(AscendFlashMLABackend, "get_impl_cls", staticmethod(lambda: object))
     groups = [
         SimpleNamespace(
-            backend=AscendMLABackend,
+            backend=AscendMLABackend if sink else AscendFlashMLABackend,
             get_metadata_builder=MagicMock(return_value=SimpleNamespace(flashmla_state=object(), use_a3_mla_sink=sink)),
         )
         for sink in a3_sinks

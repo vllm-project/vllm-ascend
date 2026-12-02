@@ -38,6 +38,7 @@ from vllm_ascend.attention.dsa_v1 import (
 )
 from vllm_ascend.attention.utils import (
     KVCacheRuntimeShapes,
+    KVCacheRuntimeShapesAndDtypes,
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
 )
@@ -1918,6 +1919,23 @@ class DeepseekV41CacheBackend(AttentionBackend):
     ) -> KVCacheRuntimeShapes:
         """Expose NHD data/scale pages, including packed A5 byte widths."""
         return AscendDSABackend.get_runtime_shapes(spec, num_blocks, layout, kernel_block_size)
+
+    @classmethod
+    def get_runtime_shapes_and_dtypes(
+        cls,
+        spec: AttentionSpec,
+        num_blocks: int,
+        layout: Any,
+        kernel_block_size: int | None = None,
+    ) -> KVCacheRuntimeShapesAndDtypes:
+        """Expose NHD data/scale pages, including packed A5 storage widths."""
+        return AscendDSABackend.get_runtime_shapes_and_dtypes(spec, num_blocks, layout, kernel_block_size)
+
+    @staticmethod
+    def format_runtime_views(
+        _spec: AttentionSpec, components: list[torch.Tensor]
+    ) -> torch.Tensor | tuple[torch.Tensor, ...]:
+        return components[0] if len(components) == 1 else tuple(components)
 
     @staticmethod
     def wrap_kv_cache_views(
