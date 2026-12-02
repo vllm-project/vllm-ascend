@@ -1731,8 +1731,8 @@ Select the tab for the target hardware.
     `MultiConnector` combines `MooncakeConnectorV2` for P-to-D transfer with
     `AscendStoreConnector` for Memcache access. Prefill looks up, loads, and
     stores reusable prefixes; Decode receives KV from Prefill. Set
-    `use_layerwise: true` in the Prefill `AscendStoreConnector` child and
-    `use_layerwise: false` in the Decode child.
+    `use_layerwise: false` in the `AscendStoreConnector` child on both
+    Prefill and Decode.
 
     Both roles retain the MegaMoE, fastokens, and renderer settings from ordinary
     PD deployment. On Prefill, keep
@@ -2024,7 +2024,7 @@ Select the tab for the target hardware.
                         "kv_connector_extra_config": {
                             "backend": "memcache",
                             "lookup_rpc_port": "0",
-                            "use_layerwise": true
+                            "use_layerwise": false
                         }
                     }
                 ]
