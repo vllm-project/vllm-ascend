@@ -127,6 +127,8 @@ def test_verify_accepts_raw_beta_and_request_records(monkeypatch):
         offsets,
         indices,
         4,
+        decay_cache=records.decay_cache,
+        normalized_key_cache=records.normalized_key_cache,
     )
     assert out.shape == q.shape
     assert len(kernel.calls) == 1
