@@ -307,7 +307,8 @@ class AscendEplbState(_eplb_state.EplbState):
         self._should_collect_local_load = False
         self.allgather_record_tensor: torch.Tensor | None = None
         self._uses_phase_filter = False
-        self._stop_async = threading.Event()
+        # Main creates and resets this event in the upstream worker lifecycle.
+        self._stop_async = threading.Event() if vllm_version_is("0.34.0") else self.async_worker_stop
         self._suspended = False
         self._close_error: Exception | None = None
         self._hixl_session: _HixlSession | None = None
@@ -555,28 +556,33 @@ class AscendEplbState(_eplb_state.EplbState):
 
     def wait_for_rearrangement(self, stream) -> bool:
         """Allow an idle worker to stop without recording a fake device event."""
-        while not self.rearrange_event._recorded.wait(_EPLB_EVENT_POLL_SECONDS):
-            if self._stop_async.is_set():
-                return False
-        self.rearrange_event.wait(stream=stream)
-        return True
+        while not self._stop_async.is_set():
+            if self.rearrange_event._recorded.wait(_EPLB_EVENT_POLL_SECONDS):
+                if self._stop_async.is_set():
+                    break
+                self.rearrange_event.wait(stream=stream)
+                return not self._stop_async.is_set()
+        return False
+
+    def stop_async_loop(self) -> None:
+        worker = self.async_worker
+        if worker is None:
+            return
+        _raise_if_async_worker_stopped(self)
+        # Acknowledge pending results before stopping a worker waiting for consumption.
+        self.drain_async()
+        self._stop_async.set()
+        worker.join(timeout=_EPLB_CLOSE_TIMEOUT_SECONDS)
+        if worker.is_alive():
+            raise TimeoutError("EPLB background worker could not be stopped; worker must terminate")
+        self.async_worker = None
 
     def close(self) -> None:
         """Close EPLB while its CPU groups and NPU mappings are still alive."""
         self.raise_if_close_failed()
         try:
             self._suspended = True
-            worker = self.async_worker
-            if worker is not None:
-                _raise_if_async_worker_stopped(self)
-                # Acknowledge real completed results before stopping the idle loop.
-                # This also handles the worker waiting for consumed_event.
-                self.drain_async()
-                self._stop_async.set()
-                worker.join(timeout=_EPLB_CLOSE_TIMEOUT_SECONDS)
-                if worker.is_alive():
-                    raise TimeoutError("EPLB background worker could not be stopped; worker must terminate")
-                self.async_worker = None
+            self.stop_async_loop()
             exporter = getattr(self, "_exporter", None)
             if exporter is not None:
                 exporter.close()
