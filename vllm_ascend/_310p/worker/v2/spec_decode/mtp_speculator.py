@@ -25,6 +25,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import logger
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.spec_decode.eagle.utils import load_eagle_model
 from vllm.v1.worker.gpu.spec_decode.mtp.speculator import MTPSpeculator
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
@@ -291,32 +292,66 @@ class AscendMTPSpeculator310(AscendTargetDependentARSpeculator, MTPSpeculator):
         super().init_cudagraph_manager(cudagraph_mode)
 
     @torch.inference_mode()
-    def propose(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+    def propose(
+        self,
+        input_batch: InputBatch,
+        attn_metadata: dict[str, Any],
+        slot_mappings: dict[str, torch.Tensor],
+        last_hidden_states: torch.Tensor,
+        aux_hidden_states: list[torch.Tensor] | None,
+        num_sampled: torch.Tensor,
+        num_rejected: torch.Tensor,
+        last_sampled: torch.Tensor,
+        next_prefill_tokens: torch.Tensor,
+        temperature: torch.Tensor,
+        seeds: torch.Tensor,
+        dp_sync_state: Any = None,
+        dummy_run: bool = False,
+        skip_attn_for_dummy_run: bool = False,
+        mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
+        is_profile: Any = None,
+        num_speculative_tokens: int | None = None,
+    ) -> torch.Tensor:
         if (
             getattr(self, "_all_runtime_drafts_disabled", False)
-            and kwargs.get("num_speculative_tokens") == 0
-            and not kwargs.get("dummy_run")
-            and not kwargs.get("is_profile")
+            and num_speculative_tokens == 0
+            and not dummy_run
+            and not is_profile
         ):
             # This fixed schedule never re-enables drafting, so there is no
             # later draft step that can consume this request's drafter KV.
-            input_batch = args[0] if args else kwargs["input_batch"]
             logger.info_once("Skipping 310P draft forward for an all-zero runtime schedule.")
             return self.draft_tokens[: input_batch.num_reqs].fill_(-1)
-        if get_async_mtp_commit() is not None:
-            # Async MTP step 0 prepares inputs on device; skip pre-step0 host D2H.
-            return super().propose(*args, **kwargs)
-        num_rejected = kwargs.get("num_rejected")
-        if num_rejected is None and len(args) >= 7:
-            num_rejected = args[6]
         # Prefer host mirror published by postprocess_sampled (already synced).
-        # Avoid an extra device→host copy on every MTP propose.
-        if getattr(self, "_last_num_rejected_cpu", None) is None and isinstance(num_rejected, torch.Tensor):
+        # Async step 0 prepares inputs on device and needs no host mirror.
+        if (
+            get_async_mtp_commit() is None
+            and getattr(self, "_last_num_rejected_cpu", None) is None
+            and isinstance(num_rejected, torch.Tensor)
+        ):
             if num_rejected.device.type == "cpu":
                 self._last_num_rejected_cpu = num_rejected
             else:
                 self._last_num_rejected_cpu = num_rejected.detach().to("cpu")
-        return super().propose(*args, **kwargs)
+        return super().propose(
+            input_batch=input_batch,
+            attn_metadata=attn_metadata,
+            slot_mappings=slot_mappings,
+            last_hidden_states=last_hidden_states,
+            aux_hidden_states=aux_hidden_states,
+            num_sampled=num_sampled,
+            num_rejected=num_rejected,
+            last_sampled=last_sampled,
+            next_prefill_tokens=next_prefill_tokens,
+            temperature=temperature,
+            seeds=seeds,
+            dp_sync_state=dp_sync_state,
+            dummy_run=dummy_run,
+            skip_attn_for_dummy_run=skip_attn_for_dummy_run,
+            mm_inputs=mm_inputs,
+            is_profile=is_profile,
+            num_speculative_tokens=num_speculative_tokens,
+        )
 
     def _generate_draft(
         self,

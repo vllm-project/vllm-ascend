@@ -20,6 +20,7 @@ from functools import cache
 from typing import Any
 
 import torch
+from vllm.logger import logger
 from vllm.v1.worker.utils import AttentionGroup, KVBlockZeroer
 
 from vllm_ascend.core.kv_cache_compat import (
@@ -39,7 +40,8 @@ _ACL_FORMAT_FRACTAL_NZ = 29
 def _get_acl_memset():
     try:
         memset = ctypes.CDLL("libascendcl.so").aclrtMemsetAsync
-    except (AttributeError, OSError):
+    except (AttributeError, OSError) as exc:
+        logger.warning_once("aclrtMemsetAsync is unavailable; falling back to KV slice zeroing: %s", exc)
         return None
     memset.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int32, ctypes.c_size_t, ctypes.c_void_p)
     memset.restype = ctypes.c_int
@@ -173,4 +175,5 @@ class AscendKVBlockZeroer310(KVBlockZeroer):
                     ret = memset(base_ptr + start * block_bytes, dest_max, 0, nbytes, stream)
                     if ret == 0:
                         continue
+                    logger.warning_once("aclrtMemsetAsync failed with error %d; falling back to KV slice zeroing.", ret)
                 kv[start:end].zero_()
