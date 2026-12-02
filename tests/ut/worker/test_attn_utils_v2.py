@@ -3865,12 +3865,20 @@ def test_hisparse_get_kv_cache_spec_end_to_end_characterization(monkeypatch, use
 
     from vllm.config.attention import HiSparseConfig
     from vllm.v1.hisparse.layout import HISPARSE_HOT_SUFFIX, HISPARSE_RESIDENT_SUFFIX
-    from vllm.v1.kv_cache_interface import HiSparseHotSpec, HiSparseResidentSpec, SparseCacheRole
+    from vllm.v1.kv_cache_interface import SparseCacheRole
 
+    from tests.ut.kvpp_utils import make_layer_cache_configs
     from vllm_ascend.attention.indexer import AscendHiSparseIndexerBackend
     from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
     from vllm_ascend.hisparse.binding import PA_BLOCK_ALIGNMENT
     from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
+    from vllm_ascend.utils import vllm_version_is
+
+    if vllm_version_is("0.34.0"):
+        from vllm.v1.kv_cache_interface import HiSparseHotSpec, HiSparseResidentSpec
+    else:
+        from vllm.v1.kv_cache_interface import HiSparseHotPageSpec as HiSparseHotSpec
+        from vllm.v1.kv_cache_interface import HiSparsePageSpec as HiSparseResidentSpec
 
     impl = AscendSFAImpl.__new__(AscendSFAImpl)
     impl.enable_sparse_sfa_c8 = use_c8
@@ -3907,6 +3915,7 @@ def test_hisparse_get_kv_cache_spec_end_to_end_characterization(monkeypatch, use
         kv_sharing_target_layer_name=None,
         is_draft_layer=False,
         get_kv_cache_spec=lambda _cfg: indexer_spec,
+        get_kv_cache_config=lambda _cfg: make_layer_cache_configs({"layer_0.indexer": indexer_spec})["layer_0.indexer"],
         get_attn_backend=lambda: AscendHiSparseIndexerBackend,
     )
 
@@ -3924,9 +3933,6 @@ def test_hisparse_get_kv_cache_spec_end_to_end_characterization(monkeypatch, use
         ),
     )
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda _cfg, _type: layers)
-    fake_ascend_cfg = lambda: SimpleNamespace(enable_sparse_sfa_c8=use_c8)  # noqa: E731
-    monkeypatch.setattr(attn_utils, "get_ascend_config", fake_ascend_cfg)
-    monkeypatch.setattr("vllm_ascend.ascend_config.get_ascend_config", fake_ascend_cfg)
 
     specs = attn_utils.get_kv_cache_spec(config)
     hot_name = f"layer_0.self_attn{HISPARSE_HOT_SUFFIX}"
@@ -3960,15 +3966,11 @@ def test_hisparse_get_kv_cache_spec_end_to_end_characterization(monkeypatch, use
     assert isinstance(res, HiSparseResidentSpec)
     assert isinstance(hot, HiSparseHotSpec)
     assert res.page_size == hot.page_size == src.page_size_bytes
-    from vllm_ascend.utils import vllm_version_is
-
-    row_bytes = src.page_size_bytes // 128
-    # vLLM v0.34.0's HiSparseHotSpec returns lcm(page_size, block_stride_alignment),
-    # whereas newer vLLM returns lcm(row_bytes, block_stride_alignment or 1).
-    base_hot_stride = hot.page_size if vllm_version_is("0.34.0") else row_bytes
-    if use_c8:
-        assert res.get_block_stride_alignment() == C8_ROW_BYTES
-        assert hot.get_block_stride_alignment() == math.lcm(base_hot_stride, C8_ROW_BYTES)
+    assert res.get_block_stride_alignment() == (C8_ROW_BYTES if use_c8 else 1)
+    if vllm_version_is("0.34.0"):
+        expected_hot_stride = hot.page_size
+    elif use_c8:
+        expected_hot_stride = PA_BLOCK_ALIGNMENT * C8_ROW_BYTES
     else:
-        assert res.get_block_stride_alignment() == 1
-        assert hot.get_block_stride_alignment() == base_hot_stride
+        expected_hot_stride = src.page_size_bytes // src.block_size
+    assert hot.get_block_stride_alignment() == expected_hot_stride

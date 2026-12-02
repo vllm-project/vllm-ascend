@@ -1,4 +1,3 @@
-import math
 from copy import copy
 from dataclasses import dataclass, fields, replace
 from typing import Any, ClassVar, NamedTuple, TypeVar
@@ -25,7 +24,6 @@ from vllm.v1.attention.backend import (
     AttentionBackend,  # type: ignore
     AttentionCGSupport,
     MLAAttentionImpl,
-    MultipleOf,
 )
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID  # type: ignore
 from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs  # type: ignore[import-not-found]
@@ -214,31 +212,9 @@ class AscendMLAAttention(MLAAttention):
         return self._get_ascend_cache_layout(vllm_config, spec, spec.is_draft)
 
     def _get_ascend_cache_layout(self, vllm_config: VllmConfig, spec: MLAAttentionSpec, is_draft: bool):
-        if getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None:
-            # Keep Core's row-packed source spec, index-group ownership, and
-            # HiSparse alignment (16-row C8 PA_BSND sub-page alignment when C8
-            # is enabled on 16-divisible blocks, otherwise 1, avoiding
-            # MultipleOf(128) whole-page padding in customize_attention_spec).
-            from vllm_ascend.hisparse.binding import PA_BLOCK_ALIGNMENT
-
-            source_layout: dict[str, Any] = {}
-            use_c8 = getattr(self.impl, "enable_sparse_sfa_c8", False)
-            if use_c8:
-                from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
-
-                source_layout.update(head_size=C8_ROW_BYTES, dtype=self.impl.c8_cache_dtype)
-            alignment = spec.block_stride_alignment
-            if use_c8 and spec.block_size >= PA_BLOCK_ALIGNMENT and spec.block_size % PA_BLOCK_ALIGNMENT == 0:
-                if alignment is None or isinstance(alignment, MultipleOf):
-                    alignment = MultipleOf(math.lcm(alignment.base if alignment is not None else 1, PA_BLOCK_ALIGNMENT))
-            elif alignment is None:
-                alignment = 1
-            return replace(
-                spec,
-                is_index_group_leader=self.hisparse_cache.runtime.is_group_leader,
-                block_stride_alignment=alignment,
-                **source_layout,
-            )
+        if (hisparse_cache := getattr(self, "hisparse_cache", None)) is not None:
+            assert isinstance(spec, MLAAttentionSpec)
+            return self._get_hisparse_kv_cache_spec(spec, hisparse_cache)
         values = {field.name: getattr(spec, field.name) for field in fields(spec) if field.init}
         if isinstance(spec, SlidingWindowMLASpec):
             # DFlash precomputes every context row. Retain the full KV cache
@@ -296,6 +272,22 @@ class AscendMLAAttention(MLAAttention):
             cache_dtype_str=cache_dtype_str,
         )
         return AscendMLAAttentionSpec(**values)
+
+    def _get_hisparse_kv_cache_spec(self, spec: MLAAttentionSpec, hisparse_cache: Any) -> MLAAttentionSpec:
+        """Publish Core's row-packed source spec and index-group leadership."""
+        head_size = spec.head_size
+        dtype = spec.dtype
+        if getattr(self.impl, "enable_sparse_sfa_c8", False):
+            from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
+
+            head_size = C8_ROW_BYTES
+            dtype = self.impl.c8_cache_dtype
+        return replace(
+            spec,
+            head_size=head_size,
+            dtype=dtype,
+            is_index_group_leader=hisparse_cache.runtime.is_group_leader,
+        )
 
     def _get_kv_cache_format(self, spec: MLAAttentionSpec) -> tuple[int, torch.dtype, str | None, bool, bool, bool]:
         """Resolve cache dimensions, dtype and SFA flags from the execution format."""
