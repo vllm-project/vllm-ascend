@@ -421,7 +421,7 @@ def test_prepare_attn_keeps_actual_counts_separate_from_padding(
         num_accepted_tokens_gpu=torch.tensor([2, 3], dtype=torch.int32),
         max_model_len=1024,
         recoverssm=SimpleNamespace(record_step=MagicMock()) if recover else None,
-        _align_mode=False,
+        mamba_prefix_caching=False,
     )
     input_batch = SimpleNamespace(
         num_reqs=2,
@@ -489,7 +489,7 @@ def test_prepare_attn_classifies_one_token_prompt_tails(
         num_accepted_tokens_gpu=torch.tensor([1, 2, 3], dtype=torch.int32),
         max_model_len=1024,
         recoverssm=None,
-        _align_mode=False,
+        mamba_prefix_caching=False,
     )
     input_batch = SimpleNamespace(
         num_reqs=3,
@@ -678,7 +678,7 @@ def test_mamba_padding_is_independent_of_pcp_context(
         vllm_config=SimpleNamespace(num_speculative_tokens=0, parallel_config=SimpleNamespace()),
         max_model_len=1024,
         recoverssm=None,
-        _align_mode=False,
+        mamba_prefix_caching=False,
     )
     batch = SimpleNamespace(
         num_reqs=1,
@@ -1470,7 +1470,7 @@ def test_prepare_attn_uses_promised_varlen_capture_bound(mock_build_attn_metadat
     state = _MetadataState(
         vllm_config=SimpleNamespace(num_speculative_tokens=8, parallel_config=SimpleNamespace()),
         max_model_len=32768,
-        _align_mode=False,
+        mamba_prefix_caching=False,
     )
     input_batch = SimpleNamespace(
         num_reqs=16,
@@ -1519,7 +1519,7 @@ def test_prepare_attn_zero_drafts_and_align_groups(monkeypatch, drafts, for_capt
         num_accepted_tokens_gpu=torch.tensor([1, 4, 2, 3], dtype=torch.int32),
         max_model_len=1024,
         recoverssm=None,
-        _align_mode=True,
+        mamba_prefix_caching=True,
         _get_mamba_group_info=MagicMock(return_value=(list(range(24)), None)),
         _ensure_align_ctx=MagicMock(return_value=SimpleNamespace(compute_aligned_state_indices=gather)),
     )
