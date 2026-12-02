@@ -22,14 +22,13 @@ from .attention_ops import (
     BATCH_VERIFY_MAX_QUERIES,
     BATCH_VERIFY_SPARSE_SHAPE,
     BATCH_VERIFY_SWA_SHAPE,
-    C8_PREFILL_MAX_HEADS,
     MAX_FUSED_C8_READ_ROWS,
     QUERY_CHUNK,
     _head_bmm,
     logical_positions,
     reuse_prefill_metadata,
 )
-from .c8_attention import BANDED_HEADS, attend_c8_v2, attend_c8_window, supports_banded_window
+from .c8_attention import attend_c8_v2, attend_c8_window, supports_c8_prefill_heads
 from .cache import supports_c8_qk_heads
 
 logger = init_logger_ascend(__name__)
@@ -227,14 +226,7 @@ class EagerAttentionMixin:
                 early = max(0, self.window - 1 - (seq_len - num_queries))
                 early = ((early + QUERY_CHUNK - 1) // QUERY_CHUNK) * QUERY_CHUNK
                 if num_queries - early >= QUERY_CHUNK:
-                    # A 32-head suffix can use banded attention once every
-                    # query has a full causal window.
-                    suffix = query[start + early : stop]
-                    if 0 < query.shape[1] <= C8_PREFILL_MAX_HEADS or (
-                        query.shape[1] == 2 * BANDED_HEADS
-                        and supports_banded_window(suffix, self.learnable_sink_param, self.window)
-                    ):
-                        loop_stop = start + early
+                    loop_stop = start + early
             reuse_window = is_prefill and self.indexer is None and num_queries > QUERY_CHUNK and loop_stop > start
             batch_early_window = (
                 reuse_window
@@ -258,7 +250,7 @@ class EagerAttentionMixin:
                 and cache.shape[-1] % 4 == 0
                 and block_table.is_contiguous()
                 and (
-                    0 < query.shape[1] <= C8_PREFILL_MAX_HEADS
+                    supports_c8_prefill_heads(query.shape[1])
                     if self.use_cann_prefill
                     else supports_c8_qk_heads(query.shape[1])
                 )
@@ -511,7 +503,7 @@ class EagerAttentionMixin:
                 )
                 write_output(loop_stop, stop, value)
                 logger.info_once(
-                    "HYV4 Prefill uses CANN KvQuantSparseFlashAttentionV2 for sliding windows. "
+                    "HYV4 Prefill uses fused C8 sliding-window attention. "
                     "seq_len=%d prefill_queries=%d fused_queries=%d",
                     seq_len,
                     num_queries,

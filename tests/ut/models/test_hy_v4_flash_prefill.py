@@ -213,7 +213,7 @@ def test_hy4_eager_prefill_fusions_follow_runtime_conditions(
     assert hy4_config.uses_eager_prefill_fusions(config) is expected
 
 
-@pytest.mark.parametrize("heads", [16, 32])
+@pytest.mark.parametrize("heads", [16, 32, 64])
 def test_banded_head_groups_preserve_sink_and_head_order(monkeypatch, heads):
     generator = torch.Generator().manual_seed(41)
     query = torch.randn(3, heads, 576, generator=generator)
@@ -253,14 +253,15 @@ def test_banded_head_groups_preserve_sink_and_head_order(monkeypatch, heads):
 
 
 @pytest.mark.skipif(not torch.npu.is_available(), reason="requires an Ascend NPU")
-def test_banded_32_heads_use_one_call_with_sink_correction(monkeypatch):
+@pytest.mark.parametrize("heads", [32, 64])
+def test_banded_heads_use_native_call_with_sink_correction(monkeypatch, heads):
     if not c8_attention.HAS_TRITON or not torch.npu.get_device_name().startswith("Ascend950"):
         pytest.skip("requires the 950 Triton sink path")
     generator = torch.Generator().manual_seed(41)
-    query = torch.randn(512, 32, 576, generator=generator, dtype=torch.bfloat16).npu()
+    query = torch.randn(512, heads, 576, generator=generator, dtype=torch.bfloat16).npu()
     key = torch.randn(1024, 576, generator=generator, dtype=torch.bfloat16).npu()
     value = key[:, :512].contiguous()
-    sink = torch.linspace(-4, 8, 32).npu()
+    sink = torch.linspace(-4, 8, heads).npu()
     monkeypatch.setattr(c8_attention, "_prepare_banded_c8", lambda *args: (key, value))
     fusion = c8_attention.torch_npu.npu_fusion_attention
     calls = []
@@ -273,11 +274,11 @@ def test_banded_32_heads_use_one_call_with_sink_correction(monkeypatch):
     monkeypatch.setattr(c8_attention.torch_npu, "npu_fusion_attention", record_call)
     args = (query, None, None, 64, len(key), sink, 576**-0.5, 512)
     actual = c8_attention._attend_c8_banded(*args)
-    assert calls == [32]
+    assert calls == [heads]
     calls.clear()
     monkeypatch.setattr(c8_attention, "HAS_TRITON", False)
     expected = c8_attention._attend_c8_banded(*args)
-    assert calls == [16, 16]
+    assert calls == [16] * (heads // 16)
     torch.testing.assert_close(actual, expected, atol=0.001, rtol=0.01)
 
 
@@ -304,7 +305,13 @@ def test_split_window_sink_kernel_writes_each_head_slice():
 
 @pytest.mark.parametrize(
     "heads,queries,layout",
-    [(8, 512, "BSND"), (16, 512, "BSND"), (16, 511, "PA_BSND"), (32, 512, "PA_BSND")],
+    [
+        (8, 512, "BSND"),
+        (16, 512, "BSND"),
+        (16, 511, "PA_BSND"),
+        (32, 512, "BSND"),
+        (32, 511, "PA_BSND"),
+    ],
 )
 def test_sparse_kv_preserves_logical_page_order(monkeypatch, heads, queries, layout):
     block_size, length = 64, 513
@@ -314,11 +321,17 @@ def test_sparse_kv_preserves_logical_page_order(monkeypatch, heads, queries, lay
     row_ids = torch.arange(9 * block_size).to(torch.uint8)
     cache = row_ids[:, None].expand(-1, row_bytes + 4).contiguous()
     expected = row_ids.view(-1, block_size)[table.long()].flatten()
-    query = torch.empty(queries, heads, 576, dtype=torch.bfloat16)
+    sink = torch.arange(heads, dtype=torch.float32)
+    query = sink.to(torch.bfloat16).view(1, heads, 1).expand(queries, heads, 576).contiguous()
     selected = torch.zeros(queries, 2048, dtype=torch.int32)
+    calls = []
 
     def sparse(q, key, value, indices, *args, **options):
         assert options["layout_kv"] == layout
+        assert q.is_contiguous()
+        head_values = q[..., 0].reshape(-1, q.size(-2))[0].float()
+        torch.testing.assert_close(head_values, options["sinks"])
+        calls.append((q.size(-2), key.data_ptr(), indices.data_ptr()))
         assert key.data_ptr() == value.data_ptr()
         actual = key.view(torch.uint8).reshape(-1, row_bytes)[:, 0]
         if layout == "BSND":
@@ -331,6 +344,27 @@ def test_sparse_kv_preserves_logical_page_order(monkeypatch, heads, queries, lay
 
     monkeypatch.setitem(sys.modules, "cann_ops_transformer", SimpleNamespace(kv_quant_sparse_flash_attention=sparse))
     context = c8_attention.attend_c8_v2(
-        query, cache, table, block_size, selected, length, torch.zeros(heads), 1.0, compact_prefix=0
+        query, cache, table, block_size, selected, length, sink, 1.0, compact_prefix=0
     )
-    assert context.shape == (queries, heads, 1)
+    torch.testing.assert_close(context, query[..., :1])
+    expected_heads = [16, 16] if heads == 32 else [heads]
+    assert [call[0] for call in calls] == expected_heads
+    assert len({call[1:] for call in calls}) == 1
+
+
+@pytest.mark.skipif(not torch.npu.is_available(), reason="requires an Ascend NPU")
+@pytest.mark.parametrize("heads", [32, 64])
+def test_pack_prefill_attention_projections_with_tp1_heads(heads):
+    if not c8_attention.HAS_TRITON or not c8_attention.is_950():
+        pytest.skip("requires Ascend 950 Triton")
+    from vllm_ascend.models.hy_v4_flash.prefill_ops.fusions import pack_attention_projections
+
+    generator = torch.Generator().manual_seed(27)
+    rows = 515
+    query = torch.randn(rows, heads, 256, generator=generator, dtype=torch.bfloat16).npu()
+    kv = torch.randn(rows, 576, generator=generator, dtype=torch.bfloat16).npu()
+    q_nope, q_pe, latent, k_pe = pack_attention_projections(query, kv, 64)
+    torch.testing.assert_close(q_nope, query[..., :192], atol=0, rtol=0)
+    torch.testing.assert_close(q_pe, query[..., 192:].reshape(rows, -1), atol=0, rtol=0)
+    torch.testing.assert_close(latent, kv[..., :512], atol=0, rtol=0)
+    torch.testing.assert_close(k_pe, kv[..., 512:], atol=0, rtol=0)

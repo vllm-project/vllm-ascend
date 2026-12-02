@@ -66,8 +66,10 @@ def gather_mrope_factors(cache, positions, channel_bits):
 
 
 @triton.jit
-def _split_rope_projection(projection, main, rotary, rows, MAIN: tl.constexpr, ROPE: tl.constexpr, BLOCK: tl.constexpr):
-    row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+def _split_rope_projection(
+    projection, main, rotary, rows, program, MAIN: tl.constexpr, ROPE: tl.constexpr, BLOCK: tl.constexpr
+):
+    row = program * BLOCK + tl.arange(0, BLOCK)
     a = tl.arange(0, triton.next_power_of_2(MAIN))
     b = tl.arange(0, ROPE)
     base = row[:, None] * (MAIN + ROPE)
@@ -77,7 +79,7 @@ def _split_rope_projection(projection, main, rotary, rows, MAIN: tl.constexpr, R
     tl.store(rotary + row[:, None] * ROPE + b[None, :], second, row[:, None] < rows)
 
 
-@triton.jit(do_not_specialize=["rows"])
+@triton.jit(do_not_specialize=["rows", "q_programs"])
 def _pack_attention_projections(
     q,
     kv,
@@ -86,6 +88,7 @@ def _pack_attention_projections(
     kv_latent,
     k_pe,
     rows,
+    q_programs,
     HEADS: tl.constexpr,
     NOPE: tl.constexpr,
     LATENT: tl.constexpr,
@@ -93,10 +96,11 @@ def _pack_attention_projections(
     Q_TILE: tl.constexpr,
     KV_TILE: tl.constexpr,
 ):
-    if tl.program_id(1) == 0:
-        _split_rope_projection(q, q_nope, q_pe, rows * HEADS, NOPE, ROPE, Q_TILE)
+    program = tl.program_id(0)
+    if program < q_programs:
+        _split_rope_projection(q, q_nope, q_pe, rows * HEADS, program, NOPE, ROPE, Q_TILE)
     else:
-        _split_rope_projection(kv, kv_latent, k_pe, rows, LATENT, ROPE, KV_TILE)
+        _split_rope_projection(kv, kv_latent, k_pe, rows, program - q_programs, LATENT, ROPE, KV_TILE)
 
 
 def pack_attention_projections(query, kv, rope_dim):
@@ -107,9 +111,11 @@ def pack_attention_projections(query, kv, rope_dim):
     q_pe = query.new_empty((rows, heads * rope_dim))
     latent = kv.new_empty((rows, latent_dim))
     k_pe = kv.new_empty((rows, rope_dim))
-    q_tile = heads * 8
     kv_tile = 8
-    _pack_attention_projections[(triton.cdiv(rows, kv_tile), 2)](
+    # Keep each Q tile at most as large as the 16-head path.
+    q_tile = min(triton.next_power_of_2(heads), 16) * kv_tile
+    q_programs = triton.cdiv(rows * heads, q_tile)
+    _pack_attention_projections[(q_programs + triton.cdiv(rows, kv_tile),)](
         query,
         kv,
         q_nope,
@@ -117,6 +123,7 @@ def pack_attention_projections(query, kv, rope_dim):
         latent,
         k_pe,
         rows,
+        q_programs,
         heads,
         nope_dim,
         latent_dim,

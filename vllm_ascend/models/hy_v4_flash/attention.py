@@ -572,7 +572,6 @@ class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Mod
             and q.is_contiguous()
             and kv.is_contiguous()
             and 512 <= q.shape[0] <= 4096
-            and self.local_heads in (4, 8, 16)
             and (self.nope_dim, self.latent_dim, self.rope_dim) == (192, 512, 64)
         ):
             from .prefill_ops.fusions import pack_attention_projections
