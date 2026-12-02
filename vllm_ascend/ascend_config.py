@@ -1075,8 +1075,9 @@ class AscendConfig:
         # mix_placement mutex
         self._check_mix_placement()
 
-        # sparse KV offload vs packed SFA main cache mutex
+        # packed SFA main cache: offload mutex and FP4 hardware support
         self._validate_sparse_packed_kv_offload_compatibility(is_hif8_c8_kv_quant(vllm_config))
+        self._validate_sparse_sfa_fp4_hardware()
         if fallback_for_swiglu_limits:
             # Keep the derived flags until the mode-3 hardware and model checks have run.
             self._megamoe_supported = False
@@ -1161,6 +1162,17 @@ class AscendConfig:
             raise NotImplementedError(
                 "Sparse KV offload does not support SFA main-cache quantization (C8, TQ4, FP4 or HIF8). "
                 "Sparse LI C8 is supported because the indexer cache remains device-resident."
+            )
+
+    def _validate_sparse_sfa_fp4_hardware(self) -> None:
+        if not self.enable_sparse_sfa_fp4:
+            return
+        from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, get_current_hardware_profile
+
+        if get_current_hardware_profile().device_adaptor_family != DeviceAdaptorFamily.FP8_OPTIMIZED:
+            raise NotImplementedError(
+                "--kv-cache-dtype fp4 requires the packed FP4 SFA operator, which is not supported by "
+                "the current hardware profile."
             )
 
     @classmethod
