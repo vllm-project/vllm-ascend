@@ -112,3 +112,31 @@ def test_worker_exit_does_not_reset_newer_worker():
         assert q._started is True
     q.stop()
     assert q._started is False
+
+
+def test_fifo_order_two_submitters():
+    """S3: per-submitter order is preserved when two threads feed one worker."""
+    import threading as _threading
+
+    q = RareLogprobFeedQueue()
+    seen: dict[int, list[int]] = {0: [], 1: []}
+
+    def _producer(tag: int, n: int = 64) -> None:
+        for i in range(n):
+            q.submit(lambda tag=tag, i=i: seen[tag].append(i))
+
+    t0 = _threading.Thread(target=_producer, args=(0,))
+    t1 = _threading.Thread(target=_producer, args=(1,))
+    t0.start()
+    t1.start()
+    t0.join()
+    t1.join()
+    deadline = time.monotonic() + 5.0
+    total = sum(len(v) for v in seen.values())
+    while total < 128 and time.monotonic() < deadline:
+        time.sleep(0.005)
+        total = sum(len(v) for v in seen.values())
+    q.stop()
+    assert seen[0] == sorted(seen[0])  # each producer's jobs stay in order
+    assert seen[1] == sorted(seen[1])
+    assert total == 128

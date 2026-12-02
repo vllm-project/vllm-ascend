@@ -790,3 +790,86 @@ def test_submit_rare_feed_sync_without_output_drops_with_gap():
 
     assert synced == [1]
     assert gaps == [None]
+
+
+def test_stash_pool_reuses_same_shape_buffers():
+    """P1-B: the stash pool reuses buffers by (shape, dtype, device), bounded."""
+    import torch
+
+    from vllm_ascend.observability.runtime_guard import hooks_rare as hr
+
+    hr.release_rare_stash_pool()
+    a = torch.zeros(2, 8)
+    b1 = hr._pool_stash_buffer_like(a)
+    b1.fill_(1.0)
+    b2 = hr._pool_stash_buffer_like(a)  # same shape/dtype/device → reuse
+    assert b2 is b1
+
+    other = hr._pool_stash_buffer_like(torch.zeros(3, 8))  # new shape → new buffer
+    assert other is not b1
+    other2 = hr._pool_stash_buffer_like(torch.zeros(3, 8))
+    assert other2 is other
+
+    # Pool bound: 5 distinct shapes evict the oldest (2, 8) entry.
+    for rows in (4, 5, 6, 7, 8):
+        hr._pool_stash_buffer_like(torch.zeros(rows, 8))
+    assert len(hr._STASH_POOL) == hr._STASH_POOL_MAX
+    assert all(buf.shape[0] != 2 for buf in hr._STASH_POOL)
+
+    hr.release_rare_stash_pool()
+    assert hr._STASH_POOL == []
+
+
+def test_stash_pre_sample_logits_uses_pooled_buffer():
+    """P1-B: stash copies into a pooled buffer instead of fresh clone()."""
+    import torch
+
+    from vllm_ascend.observability.runtime_guard import hooks_rare as hr
+
+    hr.release_rare_stash_pool()
+    runner = SimpleNamespace()
+    logits = torch.arange(8, dtype=torch.float32).reshape(1, 8)
+    hr.stash_pre_sample_logits(runner, logits)
+    stashed = hr.take_pre_sample_logits(runner)
+    assert stashed is not logits  # copied, not aliased
+    assert torch.equal(stashed, logits)
+    # Grammar-mask the original in place: the stash must stay pristine.
+    logits[:] = float("-inf")
+    assert float(stashed.max()) == 7.0
+    hr.release_rare_stash_pool()
+
+
+def test_run_sample_phase_submits_sync_feed_before_mark_finished():
+    """G8: hook 2c (sync rare feed submit) must run before mark_finished/reap."""
+    order: list[str] = []
+    p = object.__new__(RuntimeGuardProcessor)
+    p._drain_merged_bus_before_sample_tp_gloo = lambda: order.append("drain")  # type: ignore[method-assign]
+    p.needs_sample_phase_hooks = lambda: True  # type: ignore[method-assign]
+    p._last_input_batch = None
+    p.check_rare_chars_from_stash = lambda **kw: order.append("2b")  # type: ignore[method-assign]
+    p.submit_rare_feed_sync = lambda result: order.append("2c")  # type: ignore[method-assign]
+    p.mark_finished = lambda ids: order.append("3")  # type: ignore[method-assign]
+    p.should_check_after_spec = lambda: False  # type: ignore[method-assign]
+    p._should_record_sample_waves = lambda use_async: False  # type: ignore[method-assign]
+    p.check_after_sample = lambda **kw: order.append("6")  # type: ignore[method-assign]
+    p.end_of_wave = lambda **kw: order.append("7")  # type: ignore[method-assign]
+
+    result = SimpleNamespace(
+        model_runner_output=SimpleNamespace(req_ids=[]),  # non-AsyncOutput → sync path
+        finished_req_ids=["r1"],
+        sampler_output=SimpleNamespace(sampled_token_ids=None),
+        input_batch=None,
+        req_ids_output_copy=[],
+        num_sampled=None,
+    )
+    p.run_sample_phase(sample_fn=lambda: result, speculative_config=None, use_async=False)
+
+    assert order == ["drain", "2b", "2c", "3", "6", "7"]
+
+
+def test_mask_chunked_prefill_1d_input():
+    """P3c: the device-side mask also handles 1-D sampled ids."""
+    ids = torch.tensor([5, 6, 7], dtype=torch.int64)
+    ns = torch.tensor([2, 0, 1], dtype=torch.int32)
+    out = RuntimeGuardProcessor._mask_chunked_prefill_tokens(ids, ns)
+    assert out.tolist() == [5, -1, 7]
