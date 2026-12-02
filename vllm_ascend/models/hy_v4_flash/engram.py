@@ -719,7 +719,8 @@ class FlashEngram(nn.Module):
         )
         fuse_inverse = (
             use_lookup_kernel
-            and x.shape[1:] == (4, 96)
+            and x.shape[1] > 0
+            and x.shape[2] == 96
             and gamma.shape == x.shape[1:]
             and not self.use_cann_inverse_rms
         )

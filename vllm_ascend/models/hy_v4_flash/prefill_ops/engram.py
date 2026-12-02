@@ -562,10 +562,13 @@ def _apply_lookup_norm(
     stop = tl.minimum(start + tiles_per_core, tiles)
     col = tl.arange(0, triton.next_power_of_2(WIDTH))
     group_lane = tl.arange(0, BLOCK)
-    weight = tl.load(gamma + (group_lane[:, None] % HEADS) * WIDTH + col[None, :], col[None, :] < WIDTH, other=0)
+    if BLOCK % HEADS == 0:
+        weight = tl.load(gamma + (group_lane[:, None] % HEADS) * WIDTH + col[None, :], col[None, :] < WIDTH, other=0)
     for tile in range(start, stop):
         group = tile * BLOCK + group_lane
         valid = (group[:, None] < groups) & (col[None, :] < WIDTH)
+        if BLOCK % HEADS != 0:
+            weight = tl.load(gamma + (group[:, None] % HEADS) * WIDTH + col[None, :], col[None, :] < WIDTH, other=0)
         index = group[:, None] * WIDTH + col[None, :]
         value = tl.load(rows + index, valid, other=0)
         mean = tl.sum(value * value, axis=1) * (1.0 / WIDTH)
