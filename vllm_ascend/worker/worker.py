@@ -105,6 +105,7 @@ from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
 from vllm_ascend.utils import (
     check_ascend_device_type,
     enable_custom_op,
+    enable_sfa_dcp_sharded_indexer,
     enable_sp,
     register_ascend_customop,
     register_ascend_fla_customop,
@@ -505,6 +506,12 @@ class NPUWorker(WorkerBase):
         # in ray scenario. see https://github.com/vllm-project/vllm/pull/26845
         # for more details
         self.device = self._init_device()
+        if requires_kimi_k31_sparse_fp8_pd_decode_graph(self.vllm_config) and enable_sfa_dcp_sharded_indexer(
+            self.vllm_config
+        ):
+            from vllm_ascend.device.device_op import DeviceOperator
+
+            DeviceOperator.supports_native_dcp_indexer()
         # FLA import-time capability queries must run on the selected worker
         # device, and registration must finish before any model is constructed.
         register_ascend_fla_customop()

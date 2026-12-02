@@ -16,6 +16,7 @@
 # This file is a part of the vllm-ascend project.
 #
 import os
+import sys
 from functools import lru_cache
 from importlib import import_module
 from typing import TYPE_CHECKING, Any
@@ -42,6 +43,9 @@ ACL_HOST_REG_PINNED = 0x10000000
 INT64_MAX = torch.iinfo(torch.int64).max
 _SFA_MAX_GENERIC_QUERY_GROUP_SIZE = 64
 _SFA_PADDED_QUERY_GROUP_SIZE = 128
+_QLI_DCP_ARGUMENTS = frozenset(
+    {"enable_dcp", "cp_world", "cp_rank", "cp_kv_cache_interleave_size", "causal_seqlens_kv_global"}
+)
 
 
 if HAS_TRITON:
@@ -79,7 +83,9 @@ def _sfa_paired_pages(latent: torch.Tensor, rope: torch.Tensor) -> torch.Tensor 
 
 
 class BaseDeviceAdaptor:
-    native_dcp_indexer = False
+    @staticmethod
+    def supports_native_dcp_indexer() -> bool:
+        return False
 
     @staticmethod
     def build_indexer_local_metadata(
@@ -1301,7 +1307,43 @@ class BaseDeviceAdaptor:
 
 
 class A5DeviceAdaptor(BaseDeviceAdaptor):
-    native_dcp_indexer = True
+    @staticmethod
+    def supports_native_dcp_indexer() -> bool:
+        """Select a QLI path from the extension loaded by this worker."""
+        ops = torch.ops._C_ascend
+        metadata = getattr(ops, "npu_quant_lightning_indexer_v2_metadata", None)
+        candidates = getattr(ops, "npu_quant_lightning_indexer_v2", None)
+        missing = []
+        for binding, name in (
+            (metadata, "npu_quant_lightning_indexer_v2_metadata"),
+            (candidates, "npu_quant_lightning_indexer_v2"),
+        ):
+            if binding is None or not binding.default.has_kernel_for_dispatch_key("PrivateUse1"):
+                missing.append(f"{name}: missing NPU binding")
+                continue
+            arguments = {argument.name for argument in binding.default._schema.arguments}
+            if absent := _QLI_DCP_ARGUMENTS - arguments:
+                missing.append(f"{name}: missing {', '.join(sorted(absent))}")
+        if not missing:
+            return True
+
+        extension = sys.modules.get("vllm_ascend.vllm_ascend_C")
+        origin = getattr(extension, "__file__", "vllm_ascend.vllm_ascend_C")
+        reason = "; ".join(missing)
+        local = getattr(ops, "npu_quant_lightning_indexer_local_candidates", None)
+        if (
+            metadata is not None
+            and metadata.default.has_kernel_for_dispatch_key("PrivateUse1")
+            and local is not None
+            and local.default.has_kernel_for_dispatch_key("PrivateUse1")
+        ):
+            logger.info_once("A5 DCP indexer uses local candidates with %s (%s).", origin, reason)
+            return False
+
+        raise RuntimeError(
+            f"A5 FP8 DCP indexer cannot use the loaded extension at {origin} ({reason}). "
+            "Rebuild vllm-ascend and its CANN custom ops from the same checkout used to launch the service."
+        )
 
     @staticmethod
     def _scatter_cache(var, indices, updates) -> bool:

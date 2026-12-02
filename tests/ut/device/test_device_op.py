@@ -1,4 +1,5 @@
 import math
+from types import SimpleNamespace
 from unittest import mock
 
 import pytest
@@ -7,6 +8,63 @@ import torch
 from vllm_ascend.device.device_op import A5DeviceAdaptor, BaseDeviceAdaptor
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
+
+
+@pytest.mark.parametrize(
+    ("native_metadata", "native_candidates", "local_candidates", "expected"),
+    [
+        (True, True, False, True),
+        (False, True, True, False),
+        (True, False, True, False),
+        (False, False, False, None),
+    ],
+)
+def test_a5_dcp_indexer_checks_both_operator_schemas(
+    monkeypatch, native_metadata, native_candidates, local_candidates, expected
+):
+    dcp_arguments = (
+        ", int enable_dcp=0, int cp_world=1, int cp_rank=0, int cp_kv_cache_interleave_size=1, "
+        "Tensor? causal_seqlens_kv_global=None"
+    )
+    metadata_schema = (
+        "npu_quant_lightning_indexer_v2_metadata(int num_heads_q, int num_heads_k, int head_dim, int topk, "
+        "int quant_mode, *, Tensor? cu_seqlens_q=None, Tensor? cu_seqlens_k=None, Tensor? seqused_q=None, "
+        "Tensor? seqused_k=None, Tensor? cmp_residual_k=None, int batch_size=0, int max_seqlen_q=0, "
+        "int max_seqlen_k=0, str layout_q='TND', str layout_k='PA_BBND', int mask_mode=3, int cmp_ratio=1, "
+        "str device='npu'"
+    )
+
+    def binding(schema):
+        return SimpleNamespace(
+            default=SimpleNamespace(
+                _schema=torch._C.parse_schema(schema),
+                has_kernel_for_dispatch_key=lambda key: key == "PrivateUse1",
+            )
+        )
+
+    monkeypatch.setattr(
+        torch.ops._C_ascend,
+        "npu_quant_lightning_indexer_v2_metadata",
+        binding(metadata_schema + (dcp_arguments if native_metadata else "") + ") -> Tensor"),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        torch.ops._C_ascend,
+        "npu_quant_lightning_indexer_v2",
+        binding("qli(Tensor query, *, int mask_mode=3" + (dcp_arguments if native_candidates else "") + ") -> Tensor"),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        torch.ops._C_ascend,
+        "npu_quant_lightning_indexer_local_candidates",
+        binding("local_qli(Tensor query) -> Tensor") if local_candidates else None,
+        raising=False,
+    )
+    if expected is None:
+        with pytest.raises(RuntimeError, match="metadata: missing .*enable_dcp.*Rebuild vllm-ascend"):
+            A5DeviceAdaptor.supports_native_dcp_indexer()
+    else:
+        assert A5DeviceAdaptor.supports_native_dcp_indexer() is expected
 
 
 @pytest.mark.parametrize("norm_type", [0, 1])

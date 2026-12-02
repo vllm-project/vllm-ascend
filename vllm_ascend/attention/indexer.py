@@ -1361,7 +1361,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         physical_block_size = getattr(kv_cache_spec, "block_table_block_size", None) or kv_cache_spec.block_size
         self.first_valid_indexer_page = physical_block_size // self.kernel_block_size
         self.use_native_dcp_qli = (
-            self.use_sharded_dcp and not self.use_sharded_bf16 and DeviceOperator.native_dcp_indexer
+            self.use_sharded_dcp and not self.use_sharded_bf16 and DeviceOperator.supports_native_dcp_indexer()
         )
         self.use_dcp = enable_sfa_dcp_replicated_indexer(vllm_config) and not self.use_sharded_dcp
         if not self.use_dcp:
