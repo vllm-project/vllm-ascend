@@ -67,7 +67,7 @@ def pack_weight(weight, n, k, layout="global"):
     )
 
 
-def program(input_size, output_size, m, n, k, layout="global", cores=32, cache_hint=0):
+def program(input_size, output_size, m, n, k, layout="global", cores=32, cache_hint=0, *, tokens):
     B = T.dynamic("B")
     tiles = (output_size + n - 1) // n
     prelude = PRELUDE.replace(
@@ -77,19 +77,19 @@ def program(input_size, output_size, m, n, k, layout="global", cores=32, cache_h
 
     @T.prim_func
     def main(
-        X: T.Tensor((B * 6, input_size), "bfloat16"),  # type: ignore[valid-type]
+        X: T.Tensor((B * tokens, input_size), "bfloat16"),  # type: ignore[valid-type]
         W: T.Tensor(ws, "bfloat16"),  # type: ignore[valid-type]
-        Y: T.Tensor((T.ceildiv(B * 6, m) * m, output_size), "bfloat16"),  # type: ignore[valid-type]
+        Y: T.Tensor((T.ceildiv(B * tokens, m) * m, output_size), "bfloat16"),  # type: ignore[valid-type]
         Meta: T.Tensor((B,), "int32"),  # type: ignore[valid-type]
     ):
         with T.Kernel(cores, prelude=prelude) as (bx,):
             a = T.alloc_l1((m, k), "bfloat16")
             b = T.alloc_l1((n, k), "bfloat16")
             acc = T.alloc_l0c((m, n), "float32")
-            for it in T.Serial(T.ceildiv(T.ceildiv(B * 6, m) * tiles - bx, cores)):
+            for it in T.Serial(T.ceildiv(T.ceildiv(B * tokens, m) * tiles - bx, cores)):
                 j = (it * cores + bx) % tiles
                 r = (it * cores + bx) // tiles * m
-                rows = T.min(m, B * 6 - r)
+                rows = T.min(m, B * tokens - r)
                 cols = T.min(n, output_size - j * n)
                 for kk in T.Pipelined(input_size // k, num_stages=2, annotations={"enable_offset": True}):
                     T.copy(X[r : r + rows, kk * k : (kk + 1) * k], a[:rows, :])

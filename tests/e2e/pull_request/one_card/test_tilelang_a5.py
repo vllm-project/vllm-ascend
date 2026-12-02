@@ -228,13 +228,14 @@ def test_custom_op_fake_tensor_and_compile(compilations):
     assert len(compilations) == 1
 
 
+@pytest.mark.parametrize(("batch", "tokens"), [(2, 1), (10, 6), (10, 9), (1, 16), (10, 16)])
 @torch.inference_mode()
-def test_whole_kda_matches_native_with_distinct_cache_pages():
+def test_whole_kda_matches_native_with_distinct_cache_pages(batch, tokens):
     from tests.kda_verify_utils import KDAConfig, NativeKDAReference, check_errors, make_inputs, relative_error
     from vllm_ascend.ops.tilelang.megaKda.kda import WholeKDA
 
     torch.npu.set_device(0)
-    config = KDAConfig(batch=10, tokens=6)
+    config = KDAConfig(batch=batch, tokens=tokens)
     inputs = make_inputs(config, device="npu", seed=2026)
     native = NativeKDAReference(config, inputs)
     native.accepted.copy_(torch.arange(config.batch, device="npu") % config.tokens + 1)
@@ -250,8 +251,10 @@ def test_whole_kda_matches_native_with_distinct_cache_pages():
     conv_ids = native.indices.flip((0,))
     conv = torch.zeros_like(native.cs_base)
     conv.index_copy_(0, conv_ids.long(), native.cs_base[1:])
-    correction = torch.full_like(native.correction, float("nan"))
-    kg = torch.full_like(native.kg, float("nan"))
+    # A shorter call may reuse records allocated for a longer verify window.
+    capacity = max(6, tokens)
+    correction = native.correction.new_full((batch + 1, config.heads, capacity, config.dim), float("nan"))
+    kg = native.kg.new_full((batch + 1, config.heads, capacity, 2 * config.dim), float("nan"))
     q_conv, k_conv, v_conv = inputs["conv_w"].unbind(0)
     layer = SimpleNamespace(
         kv_cache=(conv, checkpoint.clone(), correction, kg),
@@ -282,10 +285,13 @@ def test_whole_kda_matches_native_with_distinct_cache_pages():
             "gated_norm": relative_error(workspace[1], native.normalized.reshape_as(workspace[1])),
             "o_proj": relative_error(output, expected),
             "conv": relative_error(conv.index_select(0, conv_ids.long()), native.cs[1:]),
-            "correction": relative_error(correction[1:], native.correction[1:]),
-            "kg": relative_error(kg[1:], native.kg[1:]),
+            # The native reference stores records in request order. WholeKDA
+            # stores the same records on the explicitly supplied checkpoint pages.
+            "correction": relative_error(correction[1:, :, :tokens], native.correction[:batch]),
+            "kg": relative_error(kg[1:, :, :tokens], native.kg[:batch]),
         }
     )
     torch.testing.assert_close(layer.kv_cache[1], checkpoint, rtol=0, atol=0)
     assert conv[0].count_nonzero().item() == 0
     assert correction[0].isnan().all().item() and kg[0].isnan().all().item()
+    assert correction[:, :, tokens:].isnan().all().item() and kg[:, :, tokens:].isnan().all().item()

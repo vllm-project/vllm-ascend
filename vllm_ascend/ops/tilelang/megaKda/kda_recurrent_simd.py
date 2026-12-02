@@ -31,7 +31,7 @@ def small_batch_program(
     metadata_shape: tuple[object, ...]
     paged = page_layout is not None
     if paged:
-        conv_stride, conv_row, state_stride, corr_stride, kg_stride = page_layout
+        conv_stride, conv_row, state_stride, corr_stride, kg_stride, corr_head_stride, kg_head_stride = page_layout
         cs_shape = (T.dynamic("conv_rows"), D)
         state_shape = (T.dynamic("state_rows"), D)
         corr_shape = (T.dynamic("correction_rows"), D)
@@ -39,6 +39,7 @@ def small_batch_program(
         metadata_shape = (3, B)
     else:
         conv_stride = conv_row = state_stride = corr_stride = kg_stride = 0
+        corr_head_stride = kg_head_stride = L
         cs_shape = (B + 1, L + 2, 3 * H * D)
         state_shape = ((B + 1) * H * D, D)
         corr_shape = (B + 1, H, L, D)
@@ -339,7 +340,7 @@ def small_batch_program(
                                     prefix[t, j] = decay[t, j]
                                 else:
                                     prefix[t, j] = prefix[t - 1, j] * decay[t, j]
-                        for t, j in T.Parallel(16, D):
+                        for t, j in T.Parallel(state_rows, D):
                             if t < L:
                                 qk[t, j] = knq[1, t, j] * prefix[t, j]
                             elif t < 2 * L:
@@ -505,8 +506,8 @@ def small_batch_program(
                             y[t, v] = yf[t, v]
                 T.copy(y, Y[b * L : (b + 1) * L, h * D : (h + 1) * D])
                 if paged:
-                    cr = Accepted[1, b] * corr_stride + h * L
-                    kr = Accepted[1, b] * kg_stride + h * L
+                    cr = Accepted[1, b] * corr_stride + h * corr_head_stride
+                    kr = Accepted[1, b] * kg_stride + h * kg_head_stride
                     T.copy(corr, Correction[cr : cr + L, :])
                     T.copy(kg, KG[kr : kr + L, :])
                 else:

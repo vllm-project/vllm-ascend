@@ -1,4 +1,4 @@
 pr: 22370
 entries:
   - category: feature
-    text: Ascend 950 users can explicitly call WholeKDA from vllm_ascend.ops.tilelang.megaKda.kda for fused six-token BF16 GLM5Next ReplaySSM verification.
+    text: Ascend 950 users can explicitly call WholeKDA for single-launch BF16 GLM5Next ReplaySSM verification with 1–16 tokens per request, including the input and output projections.

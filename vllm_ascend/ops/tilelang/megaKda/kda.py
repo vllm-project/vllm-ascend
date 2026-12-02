@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Single-launch BF16 KDA verify for six-token GLM-5.3 requests on Ascend."""
+"""Single-launch BF16 KDA verify for uniform windows of 1–16 tokens on Ascend."""
 
 from contextlib import suppress
 from functools import lru_cache
@@ -14,11 +14,10 @@ from .kda_recurrent import small_batch_program
 from .kda_recurrent_simd import small_batch_program as simd_middle_program
 
 
-def abi_program(c, page_layout):
-    B, L, hidden_size, H, D = T.dynamic("B"), 6, 4096, 64, 128
+def abi_program(c):
+    B, L, hidden_size, H, D = T.dynamic("B"), c.tokens, 4096, 64, 128
     PITCH = 3 * H * D + H + 2 * D
     gate_shape = (H // 2, 2 * D, D)
-    conv_stride, conv_row, state_stride, corr_stride, kg_stride = page_layout
     cs_shape = (T.dynamic("conv_rows"), D)
     state_shape = (T.dynamic("state_rows"), D)
     corr_shape = (T.dynamic("correction_rows"), D)
@@ -92,12 +91,14 @@ def compose(c, layout, lower):
     # Each phase reuses the physical L1, UB and L0 buffers.
     n = 784 if m <= 80 else 400 if m <= 160 else 272 if m <= 240 else 208
     mid_program = simd_middle_program if c.simd else small_batch_program
-    inline_gates = c.batch == 1
+    # Long windows need a 32-row Q/K operand. Stage their gates separately
+    # so the two gate accumulators do not share the recurrent Vector buffer.
+    inline_gates = c.batch == 1 and c.tokens <= 8
     funcs = (
-        lambda c, layout: program(4096, 24896, m, n, 256 if m in (96, 112) else 128, cache_hint=4),
+        lambda c, layout: program(4096, 24896, m, n, 256 if m in (96, 112) else 128, tokens=c.tokens, cache_hint=4),
         lambda c, layout: gate_projection_program(c),
         lambda c, layout: mid_program(c, page_layout=layout, batch_gates=not inline_gates, fast_math=True),
-        lambda c, layout: program(8192, 4096, m, 128, 256),
+        lambda c, layout: program(8192, 4096, m, 128, 256, tokens=c.tokens),
     )
     helpers = []
     calls = {}
@@ -121,7 +122,7 @@ def compose(c, layout, lower):
         if name == "mid" and not inline_gates:
             rename = {"WF": "GF", "WG": "GG"}
         if name == "g":
-            rename = {"rows": "(B * 6)"}
+            rename = {"rows": f"(B * {c.tokens})"}
         mapped = [rename.get(a, a) for a in args]
         all_args.update(
             (m, re.sub(r"\b" + a + r"$", m, field)) for a, m, field in zip(args, mapped, fields) if m.isidentifier()
@@ -164,7 +165,7 @@ def compose(c, layout, lower):
         + "asc_sync_inter_arrive(PIPE_MTE3,13); asc_sync_inter_wait(PIPE_MTE3,13);\n"
         + "asc_sync_intra_arrive(PIPE_MTE3,11);\n"
     )
-    if c.batch == 10:
+    if c.batch == 10 and c.tokens == 6:
         from .kda_batch10 import schedule_batch10
 
         # A different TileLang lowering can use the generic phase schedule.
@@ -178,7 +179,7 @@ def compose(c, layout, lower):
 
 
 @lru_cache(maxsize=128)
-def compile_hybrid(eps, lower_bound, layout, m, single, simd, paired_batch10=False):
+def compile_hybrid(eps, lower_bound, layout, m, single, simd, paired_batch10, tokens):
     from tilelang.jit.kernel import JITKernel
 
     cfg = SimpleNamespace(
@@ -187,7 +188,7 @@ def compile_hybrid(eps, lower_bound, layout, m, single, simd, paired_batch10=Fal
         batch=10 if paired_batch10 else (1 if single else 2),
         tile_rows=m,
         simd=simd,
-        tokens=6,
+        tokens=tokens,
         heads=64,
         hidden=4096,
         dim=128,
@@ -218,14 +219,15 @@ def compile_hybrid(eps, lower_bound, layout, m, single, simd, paired_batch10=Fal
             artifact.kernel_source = helpers + "\n" + entry
             return artifact
 
-    return ComposedKernel(abi_program(cfg, layout), target="ascend", execution_backend="cython")
+    return ComposedKernel(abi_program(cfg), target="ascend", execution_backend="cython")
 
 
 class WholeKDA:
     """Bind BF16 verify weights and paged ReplaySSM storage for a single layer.
 
     metadata contains conv page IDs, checkpoint page IDs, and accepted lengths.
-    Prepare metadata with the scheduler before calling the layer.
+    Each column describes one request. All requests in a call must have the
+    same verification length T in [1, 16]. Prepare metadata with the scheduler.
     """
 
     def __init__(self, layer, batch=None):
@@ -235,13 +237,27 @@ class WholeKDA:
         conv, state, corr, kg = layer.kv_cache
         if layer._conv_state_dim_first:
             conv = conv.transpose(-1, -2)
-        if conv.stride(2) != 1 or any(not t[0].is_contiguous() for t in (state, corr, kg)):
+        if (
+            conv.ndim != 3
+            or conv.shape[2] != 3 * 64 * 128
+            or conv.stride(2) != 1
+            or state.shape[1:] != (64, 128, 128)
+            or corr.ndim != 4
+            or corr.shape[1] != 64
+            or corr.shape[3] != 128
+            or kg.ndim != 4
+            or kg.shape[1] != 64
+            or kg.shape[3] != 256
+            or any(not t[0].is_contiguous() for t in (state, corr, kg))
+        ):
             raise ValueError("Unsupported ReplaySSM page layout")
         strides = (conv.stride(0), conv.stride(1), state.stride(0), corr.stride(0), kg.stride(0))
         widths = (128, 128, 128, 128, 256)
         if any(stride % width for stride, width in zip(strides, widths)):
             raise ValueError("Cache strides must be multiples of the corresponding head width")
-        layout = tuple(stride // width for stride, width in zip(strides, widths))
+        # Record pages can be sized for a longer window than the current request.
+        layout = tuple(stride // width for stride, width in zip(strides, widths)) + (corr.shape[2], kg.shape[2])
+        self.tokens_capacity = min(conv.shape[1] - 2, corr.shape[2], kg.shape[2])
         self.paired_batch10 = torch.npu.get_device_name(conv.device) == "Ascend950DT_9581"
         self.config = (layer.o_norm.eps, layer.kda_lower_bound, layout)
 
@@ -290,18 +306,24 @@ class WholeKDA:
         rows = x.shape[0]
         if x.shape != (rows, 4096) or x.dtype != torch.bfloat16 or not x.is_contiguous():
             raise ValueError("Expected contiguous BF16 hidden states with width 4096")
-        if rows == 0 or rows % 6 or metadata.shape != (3, rows // 6):
-            raise ValueError("Expected six tokens per request and three metadata fields")
-        if metadata.dtype != torch.int32 or not metadata.is_contiguous():
-            raise ValueError("Expected contiguous int32 metadata")
+        if metadata.ndim != 2 or metadata.shape[0] != 3 or not metadata.shape[1]:
+            raise ValueError("Expected three metadata fields per request")
+        if metadata.dtype != torch.int32 or not metadata.is_contiguous() or metadata.device != x.device:
+            raise ValueError("Expected contiguous int32 metadata on the input device")
+        batch = metadata.shape[1]
+        tokens, remainder = divmod(rows, batch)
+        if remainder or not 1 <= tokens <= min(16, self.tokens_capacity):
+            raise ValueError("Expected 1–16 uniform tokens per request within the bound cache capacity")
         buffers = self.allocate(x) if workspace is None else workspace
         if len(buffers) == 3:
             gate_shape = ((rows + 31) // 32 * 32, 64, 128)
             buffers = (*buffers, x.new_empty(gate_shape), x.new_empty(gate_shape))
         p, y, out, gf, gg = buffers
-        batch = rows // 6
-        m = (rows + 15) // 16 * 16 if batch <= 50 else 64
-        kernel = compile_hybrid(*self.config, m, batch == 1, batch >= 10, batch == 10 and self.paired_batch10)
+        # The largest single M tile in the tuned six-token sweep is 304 rows.
+        # Larger windows use multiple 64-row tiles within the same launch.
+        m = (rows + 15) // 16 * 16 if batch <= 50 and rows <= 304 else 64
+        paired = self.paired_batch10 and batch == 10 and tokens == 6
+        kernel = compile_hybrid(*self.config, m, batch == 1, batch >= 10, paired, tokens)
         kernel(
             x,
             self.win,
