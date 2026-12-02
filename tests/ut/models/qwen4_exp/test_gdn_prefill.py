@@ -175,6 +175,7 @@ class TestNextGDNPrefill(unittest.TestCase):
             after_profile=SimpleNamespace(free_memory=900),
             non_torch_increase=0,
             weights_memory=100,
+            non_kv_cache_memory=170,
         )
 
         @contextmanager
@@ -192,6 +193,7 @@ class TestNextGDNPrefill(unittest.TestCase):
         fake_gdn.__dict__["prepare_gdn_prefill_workspaces"] = prepare
         namespace = dict(
             GiB_bytes=2**30,
+            GiB=lambda n: n / 2**30,
             torch=torch,
             logger=Mock(),
             maybe_apply_startup_plan=lambda worker: None,
@@ -220,7 +222,8 @@ class TestNextGDNPrefill(unittest.TestCase):
                 "torch.npu", SimpleNamespace(memory_stats=lambda device: {"allocated_bytes.all.peak": 40}), create=True
             ),
         ):
-            self.assertEqual(namespace["determine_available_memory"](worker), 860)
+            self.assertEqual(namespace["determine_available_memory"](worker), 830)
+            self.assertEqual(worker._profiled_non_kv_memory, 170)
             self.assertEqual(events, ["enter_memory", "prepare", "profile_run", "exit_memory"])
             events.clear()
             worker.cache_config.kv_cache_memory_bytes = 123

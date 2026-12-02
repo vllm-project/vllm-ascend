@@ -104,7 +104,8 @@ void launch_meta(int64_t, at::TensorList, at::TensorList, at::IntArrayRef, bool)
 
 TORCH_LIBRARY(ascend_tilelang_gdn, m) {
   m.def("load_kernel(str path, str name, int tensors, int scalars) -> int", &load_kernel);
-  m.def("launch_out(int handle, Tensor[] inputs, Tensor(a!)[] outputs, int[] scalars, bool stream_ordered=False) -> ()");
+  m.def(
+      "launch_out(int handle, Tensor[] inputs, Tensor(a!)[] outputs, int[] scalars, bool stream_ordered=False) -> ()");
 }
 TORCH_LIBRARY_IMPL(ascend_tilelang_gdn, PrivateUse1, m) { m.impl("launch_out", &launch_out); }
 TORCH_LIBRARY_IMPL(ascend_tilelang_gdn, Meta, m) { m.impl("launch_out", &launch_meta); }

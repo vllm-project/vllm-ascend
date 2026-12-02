@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import ctypes
+from dataclasses import replace
 from types import SimpleNamespace as NS
 from unittest.mock import MagicMock, patch
 
@@ -7,18 +8,19 @@ import numpy as np
 import numpy.typing as npt
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec, KVCacheTensor
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec, KVCacheTensor, MLAAttentionSpec
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import (
     _HiSparsePDWorker,
     _HiSparsePullThread,
+    _MemFabricPushWorker,
     validate_hisparse_pd_config,
 )
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import pull_worker
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import transport
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullConnectorWorker
 from vllm_ascend.distributed.kv_transfer.utils.utils import concat_uint64_chunks
 
-from .helpers import make_full_spec
+from .helpers import make_full_spec, make_metadata_groups, make_pp_metadata, make_sfa_indexer_spec
 
 
 def _flatten_chunks(
@@ -65,7 +67,7 @@ def test_shared_host_is_imported_once_while_each_rank_keeps_indexer(monkeypatch,
     )
     worker.kv_cache_config = config
     engine, thread = MagicMock(), MagicMock()
-    monkeypatch.setattr(pull_worker, "global_memfabric_te", engine)
+    monkeypatch.setattr(transport, "global_memfabric_te", engine)
 
     def build_thread(thread_cls, ready_event):
         assert thread_cls is _HiSparsePullThread
@@ -229,7 +231,7 @@ def test_pull_rejects_decode_pcp():
 def test_pull_registers_producer_sources_and_consumer_destinations():
     worker = _HiSparsePDWorker.__new__(_HiSparsePDWorker)
     worker.kv_transfer_config = NS(is_kv_producer=False)
-    with patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker.global_memfabric_te") as engine:
+    with patch.object(transport, "global_memfabric_te") as engine:
         worker._register_transfer_buffers([10], [20])
         engine.register_buffer.assert_called_once_with([10], [20])
         engine.register_buffer.reset_mock()
@@ -257,29 +259,33 @@ def test_memfabric_layout_validation_distinguishes_p_and_d():
 
 
 @pytest.mark.parametrize(
-    "extra,protocol",
+    "extra,protocol,server_role",
     [
-        ({}, "device_urma"),
-        ({"memfabric_transfer_protocol": "device_rdma"}, "device_rdma"),
-        ({"memfabric_transfer_protocol": "sdma"}, "sdma"),
+        ({}, "device_urma", "Prefill"),
+        ({"memfabric_transfer_protocol": "device_rdma"}, "device_rdma", "Prefill"),
+        ({"memfabric_transfer_protocol": "sdma"}, "sdma", "Prefill"),
+        ({"use_layerwise": True, "memfabric_transfer_protocol": "device_urma"}, "device_urma", "Decode"),
     ],
 )
 @pytest.mark.parametrize("is_consumer,role", [(False, "Prefill"), (True, "Decode")])
-def test_memfabric_worker_configures_direct_engine(monkeypatch, extra, protocol, is_consumer, role):
-    worker = _HiSparsePDWorker.__new__(_HiSparsePDWorker)
+def test_memfabric_worker_configures_direct_engine(monkeypatch, extra, protocol, server_role, is_consumer, role):
+    worker_cls = _MemFabricPushWorker if extra.get("use_layerwise") else _HiSparsePDWorker
+    worker = worker_cls.__new__(worker_cls)
     worker.kv_transfer_config = NS(kv_connector_extra_config=extra, is_kv_consumer=is_consumer)
     worker.side_channel_host = "192.0.2.1"
     monkeypatch.setattr(torch.npu, "current_device", lambda: 3)
-    with patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker.global_memfabric_te") as engine:
+    with patch.object(transport, "global_memfabric_te") as engine:
         assert worker._get_transfer_engine(None) is engine.get_transfer_engine.return_value
-        engine.configure.assert_called_once_with(role=role, device_id=3, transfer_protocol=protocol)
+        engine.configure.assert_called_once_with(
+            role=role, device_id=3, transfer_protocol=protocol, store_server_role=server_role
+        )
         engine.get_transfer_engine.assert_called_once_with("192.0.2.1")
 
 
 def test_hisparse_pd_registers_full_host_pool_once_and_preserves_indexer():
     worker = _HiSparsePDWorker.__new__(_HiSparsePDWorker)
     worker._host_pool_regions = {1000: 1000}
-    with patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker.global_memfabric_te") as engine:
+    with patch.object(transport, "global_memfabric_te") as engine:
         worker._register_transfer_buffers([1100, 1500, 3000], [100, 200, 400])
         engine.register_buffer.assert_called_once_with([1000, 3000], [1000, 400])
 
@@ -304,3 +310,183 @@ def test_pull_unpacks_flat_component_major_mla_slot():
     sizes: list[npt.NDArray[np.uint64]] = []
     thread._append_spec_transfer_addresses(0, 0, 0, 1, 2, 1, {(0, 0): [("r", [1], [1])]}, remote, local, peer, sizes)
     assert _flatten_chunks(local, peer, sizes) == ([106, 110], [1006, 1010], [4, 2])
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_push_writes_only_valid_host_rows(packed):
+    worker = _MemFabricPushWorker.__new__(_MemFabricPushWorker)
+    width = 3
+    tokens = 4
+    target = ctypes.create_string_buffer(bytes([255]) * 48)
+    nope = bytes(range(16))
+    rope = bytes(range(80, 88))
+    rows = [nope[2 * i : 2 * i + 2] + rope[i : i + 1] for i in range(8)]
+    buffers = (
+        [ctypes.create_string_buffer(b"".join(rows))]
+        if packed
+        else [ctypes.create_string_buffer(nope), ctypes.create_string_buffer(rope)]
+    )
+    worker._layer_indices = {"main": 0}
+    worker.layer_name_to_spec_index = {"main": 0}
+    worker.kv_cache_specs = [NS(block_size=tokens)]
+    worker.vllm_config = NS(model_config=NS())
+    worker.transfer_metadata = NS(
+        kv_caches_base_addr=[[ctypes.addressof(buf) for buf in buffers]],
+        block_lens=[[12] if packed else [8, 4]],
+        block_strides=[[12] if packed else [8, 4]],
+        block_shapes=[[(4, 3)] if packed else [(4, 2), (4, 1)]],
+        layer_block_sizes=[tokens],
+        block_size_scales=[[1]],
+    )
+    pp = NS(layer_names=["main"], hisparse_host_layers=("main",), block_lens=[[12]], block_strides=[[16]])
+    dest = NS(kv_caches_base_addr=[[ctypes.addressof(target)]])
+    req = NS(local_block_ids=(1, 0), remote_block_ids=(2, 1), start_token=2, end_token=5)
+    addresses = worker._build_attention_transfer_arrays(
+        NS(layer_name="main", requests=[req]), 0, 0, pp, dest, worker.kv_cache_specs[0]
+    )
+    for src, dst, size in zip(*addresses, strict=True):
+        ctypes.memmove(int(dst), int(src), int(size))
+    expected = bytearray([255] * 48)
+    expected[32 + 2 * width : 32 + 4 * width] = rows[6] + rows[7]
+    expected[16 : 16 + width] = rows[0]
+    assert target.raw[:48] == expected
+
+
+def _push_addresses(layer, spec, requests, src, dst, sizes_p, sizes_d, strides_p, strides_d):
+    worker = _MemFabricPushWorker.__new__(_MemFabricPushWorker)
+    worker.tp_size = worker.pcp_size = worker.dcp_size = 1
+    worker.tp_rank = worker.pcp_rank = 0
+    worker.kvpp_layer_owners = {}
+    worker._layer_indices = {layer: 0}
+    worker.layer_name_to_spec_index = {layer: 0}
+    worker.kv_cache_specs = [spec]
+    worker.vllm_config = NS(model_config=NS())
+    worker.transfer_metadata = NS(
+        kv_caches_base_addr=[[ctypes.addressof(buf) for buf in src]],
+        block_lens=[sizes_p],
+        block_shapes=[[(spec.block_size, size // spec.block_size) for size in sizes_p]],
+        block_strides=[strides_p],
+        layer_block_sizes=[spec.block_size],
+        block_size_scales=[[1]],
+    )
+    pp = make_pp_metadata(
+        layer_names=[layer],
+        block_lens=[sizes_d],
+        block_strides=[strides_d],
+        tp_base_addrs={0: [[ctypes.addressof(buf) for buf in dst]]},
+    )
+    pp = replace(pp, hisparse_host_layers=("main",))
+    batch = NS(
+        layer_name=layer, requests=requests, remote_rank=(0, 0, 0), remote_metadata=make_metadata_groups(pp_metadata=pp)
+    )
+    peer = pp.metadata_by_pcp_rank[0].metadata_by_tp_rank[0]
+    src_addrs, dst_addrs, lengths = worker._build_attention_transfer_arrays(batch, 0, 0, pp, peer, spec)
+    assert all(a.dtype == np.uint64 and a.flags.c_contiguous for a in (src_addrs, dst_addrs, lengths))
+    return src_addrs.tolist(), dst_addrs.tolist(), lengths.tolist()
+
+
+@pytest.mark.parametrize(
+    "component_sizes,host_bytes,error",
+    [
+        ([8, 4], 16, "total 12 bytes, but the Host Source page size is 16 bytes"),
+        ([6, 2], 8, "must each be divisible by 4 tokens per page"),
+    ],
+)
+def test_push_reports_mla_layout_mismatch(component_sizes: list[int], host_bytes: int, error: str) -> None:
+    spec = MLAAttentionSpec(block_size=4, num_kv_heads=1, head_size=1, dtype=torch.float16)
+    src = [ctypes.create_string_buffer(size) for size in component_sizes]
+    dst = [ctypes.create_string_buffer(host_bytes)]
+    with pytest.raises(ValueError) as exc_info:
+        _push_addresses("main", spec, [], src, dst, component_sizes, [host_bytes], component_sizes, [host_bytes])
+    assert str(exc_info.value) == f"HiSparse MLA component sizes {component_sizes} {error}"
+
+
+@pytest.fixture(params=["main", "indexer"])
+def push_layer(request):
+    if request.param == "main":
+        return "main", MLAAttentionSpec(block_size=4, num_kv_heads=1, head_size=1, dtype=torch.float16)
+    return "indexer", replace(make_sfa_indexer_spec(4, 1), head_size=1)
+
+
+@pytest.mark.parametrize(
+    "p_ids,d_ids,start,end,p_stride,d_stride,expected_lengths",
+    [
+        ((1, 2, 3), (2, 3, 4), 0, 12, 8, 8, [24]),  # Full pages
+        ((1, 2, 3), (2, 3, 4), 5, 14, 8, 8, [18]),  # Partial first and last pages, nonzero logical page
+        ((1, 2, 3), (2, 4, 5), 1, 10, 8, 8, [6, 12]),  # D page ID gap
+        ((1, 2, 3), (2, 3, 4), 1, 10, 8, 10, [6, 8, 4]),  # D padding
+        ((1, 2, 3), (2, 3, 4), 1, 10, 10, 8, [6, 8, 4]),  # P padding
+        ((3, 2, 1), (4, 3, 2), 0, 12, 8, 8, [24]),  # Both descend
+        ((1, 2, 3), (4, 3, 2), 0, 12, 8, 8, [8, 8, 8]),  # Opposite directions
+        ((1, 2, 4, 3), (2, 3, 5, 4), 0, 16, 8, 8, [16, 16]),  # Two runs with different directions
+        ((3, 2, 1), (4, 3, 2), 1, 10, 8, 8, [6, 8, 4]),  # Descending partial edges do not touch
+        ((1,), (2,), 5, 7, 8, 8, [4]),  # Both edges in one page
+    ],
+)
+def test_push_coalesces_byte_contiguous_pages(
+    push_layer, p_ids, d_ids, start, end, p_stride, d_stride, expected_lengths
+):
+    tokens, width = 4, 2
+    src = ctypes.create_string_buffer(bytes(range(64)))
+    dst = ctypes.create_string_buffer(bytes([255]) * 64)
+    expected = bytearray(dst.raw)
+    for token in range(start, end):
+        page = token // tokens - start // tokens
+        row = token % tokens
+        p = p_ids[page] * p_stride + row * width
+        d = d_ids[page] * d_stride + row * width
+        expected[d : d + width] = src.raw[p : p + width]
+
+    layer, spec = push_layer
+    req = NS(local_block_ids=p_ids, remote_block_ids=d_ids, start_token=start, end_token=end)
+    addresses = _push_addresses(layer, spec, [req], [src], [dst], [8], [8], [p_stride], [d_stride])
+    assert addresses[2] == expected_lengths
+    for p, d, size in zip(*addresses, strict=True):
+        ctypes.memmove(d, p, size)
+    assert dst.raw == expected
+
+
+@pytest.mark.parametrize("p_packed,d_packed", [(False, False), (True, True), (True, False), (False, True)])
+@pytest.mark.parametrize("start,end", [(0, 12), (1, 10)])
+def test_push_indexer_key_and_scale(p_packed, d_packed, start, end):
+    tokens = 4
+    spec = replace(
+        make_sfa_indexer_spec(tokens, 1),
+        head_size=2,
+        dtype=torch.float8_e4m3fn,
+        scale_dim=1,
+        scale_dtype=torch.float32,
+        cache_sparse_li_c8=True,
+    )
+    sizes = [8, 16]
+    p_sizes = [sum(sizes)] if p_packed else sizes
+    d_sizes = [sum(sizes)] if d_packed else sizes
+    src = [ctypes.create_string_buffer(bytes(range(80 * plane, 80 * plane + n * 4))) for plane, n in enumerate(p_sizes)]
+    dst = [ctypes.create_string_buffer(bytes([255]) * (n * 4)) for n in d_sizes]
+    expected = [bytearray(buf.raw) for buf in dst]
+    for plane, width in enumerate((2, 4)):
+        for token in range(start, end):
+            page, row = divmod(token, tokens)
+            p = page * sum(sizes) + sum(sizes[:plane]) + row * width if p_packed else token * width
+            d = page * sum(sizes) + sum(sizes[:plane]) + row * width if d_packed else token * width
+            expected[0 if d_packed else plane][d : d + width] = src[0 if p_packed else plane].raw[p : p + width]
+
+    req = NS(local_block_ids=(0, 1, 2), remote_block_ids=(0, 1, 2), start_token=start, end_token=end)
+    addresses = _push_addresses("indexer", spec, [req], src, dst, p_sizes, d_sizes, p_sizes, d_sizes)
+    if p_packed and d_packed:
+        assert addresses[2] == ([72] if start == 0 else [6, 40, 8])
+    elif not p_packed and not d_packed:
+        assert addresses[2] == [(end - start) * width for width in (2, 4)]
+    else:
+        assert len(addresses[2]) == 6
+    for p, d, size in zip(*addresses, strict=True):
+        ctypes.memmove(d, p, size)
+    assert [buf.raw for buf in dst] == expected
+
+
+def test_push_keeps_adjacent_requests_separate(push_layer):
+    buf = ctypes.create_string_buffer(32)
+    layer, spec = push_layer
+    requests = [NS(local_block_ids=(i,), remote_block_ids=(i,), start_token=0, end_token=4) for i in (1, 2)]
+    addresses = _push_addresses(layer, spec, requests, [buf], [buf], [8], [8], [8], [8])
+    assert addresses[2] == [8, 8]

@@ -78,7 +78,6 @@ _DEFAULT_BUFFER_SIZE = 200
 _MIN_DP_BUFFER_SIZE = 50
 SLEEP_LIFECYCLE_ANCHOR_GROUP_NAME = "sleep_lifecycle_anchor"
 SLEEP_LIFECYCLE_ANCHOR_BUFFER_SIZE = 1
-_EPLB_BUFFER_SIZE = 32
 _IS_MOE_MODEL = None
 _IS_DRAFTER_MOE_MODEL = None
 _IS_VL_MODEL = None
@@ -1338,10 +1337,8 @@ def get_hccl_config_for_pg_options(group_name: str) -> dict | None:
         return None
     if group_name == SLEEP_LIFECYCLE_ANCHOR_GROUP_NAME:
         return {"hccl_buffer_size": SLEEP_LIFECYCLE_ANCHOR_BUFFER_SIZE}
-    if group_name == "dp":
-        return {"hccl_buffer_size": calculate_dp_buffer_size()}
     hccl_config_map = {
-        "eplb": {"hccl_buffer_size": _EPLB_BUFFER_SIZE},
+        "dp": {"hccl_buffer_size": calculate_dp_buffer_size()},
     }
     return hccl_config_map.get(group_name, get_default_buffer_config())
 
@@ -2016,6 +2013,10 @@ def enable_sfa(vllm_config) -> bool:
     return hasattr(hf_text_config, "index_topk") and not hasattr(hf_text_config, "compress_ratios")
 
 
+def get_optional_path(model_path: str) -> Path:
+    return Path(model_path) / "optional"
+
+
 def get_rotation_path(vllm_config: VllmConfig) -> Path | None:
     quant_config = vllm_config.quant_config
     if quant_config is None:
@@ -2025,6 +2026,11 @@ def get_rotation_path(vllm_config: VllmConfig) -> Path | None:
     try:
         rotation_relative_path = quant_description["optional"]["quarot"]["rotation_map"]["global_rotation"]
     except (KeyError, TypeError):
+        if get_optional_path(target_model_path).is_dir():
+            raise ValueError(
+                f"Invalid model weights for {target_model_path}. "
+                "quant_model_description.json is missing optional.quarot.rotation_map.global_rotation."
+            ) from None
         return None
     return Path(target_model_path) / rotation_relative_path
 

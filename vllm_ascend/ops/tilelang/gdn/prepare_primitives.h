@@ -30,7 +30,7 @@
 // The result contains (I+L)^-1 and retains FP32 precision.
 template <int Batch>
 __aicore__ inline void tl_gdn_solve16_batch(AscendC::LocalTensor<float> leaf, AscendC::LocalTensor<float> selected,
-                                              AscendC::LocalTensor<float> product) {
+                                            AscendC::LocalTensor<float> product) {
   static_assert(Batch == 12);
   AscendC::Muls(leaf, leaf, -1.0f, Batch * 256);
   AscendC::PipeBarrier<PIPE_V>();
@@ -95,8 +95,7 @@ __aicore__ inline void fence(event_t e = static_cast<event_t>(6)) {
 }
 __aicore__ inline int head(int p) {
   // Ratio3 retains the measured 2+1 publication order.
-  return p < 2 * kFirst ? (p / kFirst) * kRatio + p % kFirst
-                         : (p - 2 * kFirst) * kRatio + kFirst;
+  return p < 2 * kFirst ? (p / kFirst) * kRatio + p % kFirst : (p - 2 * kFirst) * kRatio + kFirst;
 }
 __aicore__ inline void initialize() {
   SetFlag<HardEvent::M_MTE1>(6);
@@ -144,8 +143,8 @@ __aicore__ inline void prefetch_small(int position, int block, GlobalTensor<floa
         tl::ascend::copy_gm_to_l1<float, 32, 16>(a[half * 128], inv[off + half * 2080 + 1040], 64, 16, 16, false);
         tl::ascend::copy_gm_to_l1<float, 16, 32>(b[half * 256], lower[off + half * 2080 + 1024], 64, 16, 16, false);
       } else {
-        tl::ascend::copy_gm_to_l1<float, 32, 16>(a[half * 128], cross[block * (kSiblings * 1024) + h * 1024 + half * 528], 32, 16, 16,
-                                                 false);
+        tl::ascend::copy_gm_to_l1<float, 32, 16>(
+            a[half * 128], cross[block * (kSiblings * 1024) + h * 1024 + half * 528], 32, 16, 16, false);
         tl::ascend::copy_gm_to_l1<float, 16, 32>(b[half * 256], inv[off + half * 2080], 64, 16, 16, false);
       }
     }
@@ -199,8 +198,8 @@ __aicore__ inline void small_pass(int block, GlobalTensor<float> inv, GlobalTens
     if constexpr (Pass == 1)
       store_inverse(inv[block * (kSiblings * 4096) + h * 4096], coef[block * (kSiblings * 4096) + h * 4096], c);
     else
-      tl::ascend::copy_l0c_to_gm<float, float, Catlass::layout::RowMajor, 32, 32, 0>(cross[block * (kSiblings * 1024) + h * 1024], c,
-                                                                                     32, 32, 32, 0);
+      tl::ascend::copy_l0c_to_gm<float, float, Catlass::layout::RowMajor, 32, 32, 0>(
+          cross[block * (kSiblings * 1024) + h * 1024], c, 32, 32, 32, 0);
     SetFlag<HardEvent::FIX_M>(4 + bank);
   }
   drain();
@@ -284,9 +283,8 @@ __aicore__ inline void rhs_pass(int block, int hb, int c, int64_t nc, GlobalTens
 __aicore__ inline void cube(int block, int work, int64_t nc, GlobalTensor<bfloat16_t> kp, GlobalTensor<float> gram,
                             GlobalTensor<float> inv, GlobalTensor<float> lower, GlobalTensor<float> cross,
                             GlobalTensor<bfloat16_t> coef, GlobalTensor<bfloat16_t> u, GlobalTensor<bfloat16_t> w,
-                            GlobalTensor<bfloat16_t> u_raw, GlobalTensor<bfloat16_t> w_raw,
-                            TBuf<TPosition::A1>& l1, TBuf<TPosition::CO1>& lc, TBuf<TPosition::A2>& la,
-                            TBuf<TPosition::B2>& lb) {
+                            GlobalTensor<bfloat16_t> u_raw, GlobalTensor<bfloat16_t> w_raw, TBuf<TPosition::A1>& l1,
+                            TBuf<TPosition::CO1>& lc, TBuf<TPosition::A2>& la, TBuf<TPosition::B2>& lb) {
   int cohort = block + work * 24;
   int c = cohort / kTasksPerChunk;
   int kh = (cohort % kTasksPerChunk) * kKeyHeadsPerTask;
@@ -298,8 +296,8 @@ __aicore__ inline void cube(int block, int work, int64_t nc, GlobalTensor<bfloat
     tl::ascend::copy_gm_to_l1<bfloat16_t, 64, 128>(kl, kp[(int64_t(kh + pair) * nc + c) * 8192], 128, 64, 128, true);
     tl::ascend::gemm_v0<bfloat16_t, float, 64, 64, 128, false, true, 128>(kl, kl, gc, la, lb, true, 64);
     fence<HardEvent::M_FIX>();
-    tl::ascend::copy_l0c_to_gm<float, float, Catlass::layout::RowMajor, 64, 64, 0>(gram[block * (kKeyHeadsPerTask * 4096) + pair * 4096],
-                                                                                   gc, 64, 64, 64, 0);
+    tl::ascend::copy_l0c_to_gm<float, float, Catlass::layout::RowMajor, 64, 64, 0>(
+        gram[block * (kKeyHeadsPerTask * 4096) + pair * 4096], gc, 64, 64, 64, 0);
     fence<HardEvent::FIX_M>();
   }
   CrossCoreSetFlag<0x2, PIPE_FIX>(1);
