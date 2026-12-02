@@ -14,6 +14,7 @@
 
 """Ascend wrapper for Qwen3.8-Flash-Next MTP."""
 
+from collections.abc import Iterable
 from typing import Any
 
 import regex as re
@@ -31,7 +32,7 @@ from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_sh
 # and HyperConnection components before the MTP module is initialized.
 from . import model as _model  # noqa: F401
 
-_MTP_LAYER_PREFIX = re.compile(r"^mtp\.layers\.(\d+)(?=\.)")
+_MTP_LAYER_PREFIX = re.compile(r"^(?:model\.(?:language_model\.)?)?mtp\.layers\.(\d+)(?=\.)")
 
 
 def _align_qwen4_exp_mtp_position_cache(vllm_config: VllmConfig) -> None:
@@ -102,7 +103,16 @@ def _remap_modelslim_mtp_layer_ids(
             count=1,
         )
 
-    quant_config.quant_description = {remap_name(name): description for name, description in quant_description.items()}
+    remapped: dict[str, Any] = {}
+    for name, description in quant_description.items():
+        new_name = remap_name(name)
+        if new_name != name and new_name in quant_description:
+            continue
+        remapped[new_name] = description
+    quant_config.quant_description = remapped
+    refresh = getattr(quant_config, "_add_kvcache_quant_metadata", None)
+    if callable(refresh):
+        refresh()
 
 
 _upstream_make_draft_vllm_config = upstream_mtp._make_draft_vllm_config
@@ -247,6 +257,26 @@ upstream_mtp.Qwen4ExpMultiTokenPredictor = AscendQwen4ExpMultiTokenPredictor
 
 class AscendQwen4ExpMTP(upstream_mtp.Qwen4ExpMTP):
     """Qwen4Exp MTP model bound to the Ascend-patched decoder."""
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        cache_config = self.vllm_config.cache_config
+        if cache_config.cache_dtype == "mxfp8" and cache_config.kv_cache_dtype_skip_layers:
+            # The checkpoint numbers MTP layers locally. Use the constructed
+            # layer's dtype, which already accounts for global skip-layer IDs.
+            skipped_scales = {
+                f"model.layers.{idx}.self_attn.{suffix}"
+                for idx, layer in enumerate(self.model.layers)
+                if layer.self_attn.kv_cache_dtype == "auto"
+                for suffix in ("fa_v.scale", "attn.v_cache_scale")
+            }
+            if skipped_scales:
+                weights = (
+                    (name, tensor)
+                    for name, tensor in weights
+                    if not name.endswith((".fa_v.scale", ".attn.v_cache_scale"))
+                    or upstream_mtp._remap_mtp_weight_name(name) not in skipped_scales
+                )
+        return super().load_weights(weights)
 
     def process_weights_after_loading(self) -> None:
         from .hc_fused import prepare_model_textgr_weights

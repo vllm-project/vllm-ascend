@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 from vllm.v1.worker.gpu.kv_connector import KVConnector
 
-from vllm_ascend.attention.attention_c8_mxfp import AscendC8MXFPAttentionBackendImpl
+from vllm_ascend.attention.attention_c8_mxfp import static_v_scale_entry
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
@@ -43,9 +43,11 @@ def maybe_wrap_c8_v_scale_connector(model_runner: Any, kv_cache_config: "KVCache
     ):
         return
     if any(isinstance(connector, MooncakePullConnector) for connector in kv_connector_tree(get_kv_transfer_group())):
-        model_runner.kv_connector = C8VScaleKVConnector(
+        wrapper = C8VScaleKVConnector(
             model_runner.kv_connector, kv_cache_config, model_runner.compilation_config.static_forward_context
         )
+        if wrapper.requires_restore:
+            model_runner.kv_connector = wrapper
 
 
 class MambaCopyKVConnector(KVConnector):
@@ -108,14 +110,21 @@ class C8VScaleKVConnector(KVConnector):
             for layer_name in group.layer_names
         }
         for layer_name, layer in static_forward_context.items():
-            if not isinstance(getattr(layer, "impl", None), AscendC8MXFPAttentionBackendImpl):
+            entry = static_v_scale_entry(layer)
+            if entry is None or not entry[2]:
                 continue
             group_id = group_by_layer.get(layer_name)
             if group_id is None:
                 continue
-            cache = layer.kv_cache[3]
+            scale, cache, _ = entry
             assert cache.shape[0] % num_blocks == 0
-            self._entries.append((layer.v_cache_scale, cache, cache.shape[0] // num_blocks, group_id))
+            self._entries.append((scale, cache, cache.shape[0] // num_blocks, group_id))
+
+    @property
+    def requires_restore(self) -> bool:
+        # QSA transfers its separate scale region. Only dense MXFP8 Pull
+        # entries require filling scale tails after admission.
+        return bool(self._entries)
 
     def pre_forward(self, scheduler_output: "SchedulerOutput", *args: Any, **kwargs: Any) -> None:
         self._connector.pre_forward(scheduler_output, *args, **kwargs)
