@@ -37,6 +37,17 @@ from types import SimpleNamespace
 
 # Break import cycle: rare_chars → runtime_config.__init__ → catalog → rare_chars.
 # Only needed when this module is the first rare_chars importer (python -m).
+# CPU hosts: vllm_ascend's import chain pulls torch_npu whose C extension
+# needs the Ascend HAL runtime; stub it so the generator runs anywhere.
+try:
+    import torch_npu  # noqa: F401
+except Exception:
+    import importlib.machinery
+
+    _tn = _types.ModuleType("torch_npu")
+    _tn.__spec__ = importlib.machinery.ModuleSpec(name="torch_npu", loader=None)
+    sys.modules["torch_npu"] = _tn
+
 _CATALOG = "vllm_ascend.observability.runtime_config.detector_catalog"
 if _CATALOG not in sys.modules:
     try:  # noqa: SIM105
