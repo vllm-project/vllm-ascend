@@ -147,6 +147,13 @@ def drive(worker, predicate):
     pytest.fail("Push worker did not make progress")
 
 
+def wait_for_completions(worker):
+    for state in worker._reqs_send_state.values():
+        for destination in state.destinations.values():
+            if destination.completion is not None:
+                destination.completion.result(timeout=3)
+
+
 @pytest.fixture
 def worker(monkeypatch, request):
     spec = Mock(spec=push_worker.FullAttentionSpec)
@@ -252,13 +259,15 @@ def test_proxy_destinations_and_two_chunks(worker, monkeypatch, dcp):
     worker.wait_for_save()
     drive(worker, lambda: worker.engine.batch_transfer_sync_write.call_count == 1)
     worker.wait_for_save()
+    wait_for_completions(worker)
     # This P rank can finish D workers whose TP head slices it does not own.
     assert worker._send_done.call_count == dcp - 1
     assert worker.engine.batch_transfer_sync_write.call_args.args[1:] == ([1032], [10320], [32])
     worker.start_load_kv(chunk(4))
     worker.save_kv_layer("model.layers.0.attn")
     worker.wait_for_save()
-    drive(worker, lambda: worker._send_done.call_count == dcp)
+    wait_for_completions(worker)
+    assert worker._send_done.call_count == dcp
     assert worker.engine.batch_transfer_sync_write.call_count == 2
     assert worker.engine.batch_transfer_sync_write.call_args.args[1:] == ([1064], [10352], [32])
     # Sending DONE does not retire a request until scheduler reports its end.
@@ -384,7 +393,7 @@ def test_callback_failure_after_success_does_not_pin_p(worker):
     worker._send_done.return_value = False
     worker.start_load_kv(source_meta(0, 8))
     worker.wait_for_save()
-    drive(worker, lambda: worker._send_done.called)
+    wait_for_completions(worker)
     assert worker._send_done.call_args.args[1] is None
     terminal = MooncakeConnectorMetadata()
     terminal.requests_to_send = {"p-request": time.monotonic()}
@@ -408,7 +417,7 @@ def test_write_failure_notifies_d_and_keeps_p_running(worker, monkeypatch, failu
         worker.engine.batch_transfer_sync_write.return_value = -1
     worker.start_load_kv(source_meta(0, 8))
     worker.wait_for_save()
-    drive(worker, lambda: worker._send_done.called)
+    wait_for_completions(worker)
     assert worker._send_done.call_args.args[1]
     assert not worker._pending_sends
     assert not worker._stop_event.is_set()
@@ -429,6 +438,7 @@ def test_write_failure_notifies_d_and_keeps_p_running(worker, monkeypatch, failu
     next_target = dict(destination_message(), request_id="next-d")
     worker.start_load_kv(source_meta(0, 8, target=next_target))
     worker.wait_for_save()
+    wait_for_completions(worker)
     assert worker._send_done.call_args.args[0]["request_id"] == "next-d"
     assert worker._send_done.call_args.args[1] is None
 
@@ -442,6 +452,7 @@ def test_abort_before_dispatch_notifies_every_d_rank(worker, monkeypatch):
     meta.push_aborted_requests = {"p-request": params}
     worker.start_load_kv(meta)
     worker.wait_for_save()
+    wait_for_completions(worker)
     assert worker._send_done.call_count == 2
     assert {
         (tuple(call.args[0]["consumer_rank"]), call.args[0]["completion_address"])
@@ -484,6 +495,7 @@ def test_abort_waits_for_submitted_write(worker):
         finally:
             release.set()
         future.result(timeout=3)
+    wait_for_completions(worker)
     worker._send_done.assert_called_once()
     assert worker._send_done.call_args.args[1] == "P request aborted"
     assert worker.get_transfer_results().finished_sending == {"p-request"}
@@ -580,6 +592,7 @@ def test_discovery_failure_reports_failure_and_next_request_retries(worker, monk
     target = dict(destination_message(), request_id="next-d")
     worker.start_load_kv(source_meta(0, 8, target=target))
     worker.wait_for_save()
+    wait_for_completions(worker)
     assert query.call_count == 2
     assert worker.engine.batch_transfer_sync_write.call_count == 1
     assert worker._send_done.call_args.args[0]["request_id"] == "next-d"
@@ -712,6 +725,7 @@ def test_kvpp_push_writes_every_decode_replica_and_deduplicates_mtp(monkeypatch)
                 for name in (*target_layers, mtp):
                     p.save_kv_layer(name)
                 p.wait_for_save()
+                wait_for_completions(p)
                 assert p._send_done.call_count == len(d_caches)
                 assert all(call.args[1] is None for call in p._send_done.call_args_list)
             finally:
@@ -779,6 +793,7 @@ def test_layer_batch_groups_valid_requests_and_isolates_invalid_blocks(worker, i
     meta.add_new_push_send_req("p-request-2", local_blocks, 8, 0, 8, target_params(second))
     worker.start_load_kv(meta)
     worker.wait_for_save()
+    wait_for_completions(worker)
     assert worker.engine.batch_transfer_sync_write.call_count == 1
     expected_src = [1032, 1064] if invalid_second else [1032, 1064, 1096, 1128]
     expected_dst = [10320, 10352] if invalid_second else [10320, 10352, 10384, 10416]
@@ -853,6 +868,7 @@ def test_failed_layer_waits_for_other_submitted_writes_before_done(worker, monke
         finally:
             release.set()
         future.result(timeout=3)
+    wait_for_completions(worker)
     worker._send_done.assert_called_once()
     assert worker._send_done.call_args.args[1] == "first layer failed"
     assert not worker._pending_sends
@@ -923,6 +939,7 @@ def test_draft_namespace_does_not_share_target_readiness(worker, monkeypatch, dr
 
     # The deferred runner finalization also covers draft caches without hooks.
     worker.wait_for_save()
+    wait_for_completions(worker)
     assert set(destination.sent_tokens) == {attention, indexer, draft}
     assert worker.engine.batch_transfer_sync_write.call_count == 3
     worker._send_done.assert_called_once()
@@ -1007,6 +1024,7 @@ def test_layers_ready_before_metadata_query_finishes_are_backfilled(worker, monk
         finally:
             release.set()
         future.result(timeout=3)
+    wait_for_completions(worker)
     assert worker.engine.batch_transfer_sync_write.call_count == 1
     assert worker._send_done.called
 
@@ -1032,15 +1050,53 @@ def test_no_release_until_every_d_rank_is_terminal(worker, monkeypatch):
         future = executor.submit(worker.wait_for_save)
         try:
             assert entered.wait(3)
-            with pytest.raises(TimeoutError):
-                future.result(timeout=0.05)
+            future.result(timeout=1)
+            terminal = MooncakeConnectorMetadata()
+            terminal.requests_to_send = {"p-request": time.monotonic()}
+            worker.start_load_kv(terminal)
+            assert not worker.get_transfer_results().finished_sending
         finally:
             release.set()
-        future.result(timeout=3)
-    terminal = MooncakeConnectorMetadata()
-    terminal.requests_to_send = {"p-request": time.monotonic()}
-    worker.start_load_kv(terminal)
-    drive(worker, lambda: "d-request" not in worker._reqs_send_state)
+    wait_for_completions(worker)
+    assert worker.get_transfer_results().finished_sending == {"p-request"}
+
+
+def test_blocked_done_does_not_block_another_decoder(worker, monkeypatch):
+    monkeypatch.setattr(push_worker, "_DONE_MAX_WORKERS", 1)
+    entered, release = threading.Event(), threading.Event()
+
+    def done(params, error):
+        if params["request_id"] == "d-request":
+            entered.set()
+            assert release.wait(5)
+        return True
+
+    monkeypatch.setattr(worker, "_send_done", done)
+    with ThreadPoolExecutor(max_workers=1) as step:
+        try:
+            worker.start_load_kv(source_meta(0, 8))
+            step.submit(worker.wait_for_save).result(timeout=2)
+            assert entered.wait(2)
+
+            queued = dict(destination_message(), request_id="queued-d")
+            meta = source_meta(0, 8, target=queued)
+            healthy = dict(
+                target_params(),
+                remote_engine_id="healthy",
+                remote_request_id="healthy-d",
+                remote_worker_addresses=[[0, 0, 0, "tcp://127.0.0.1:9003"]],
+            )
+            meta.add_new_push_send_req("healthy-p", ([5, 6],), 8, 0, 8, healthy)
+            worker.start_load_kv(meta)
+            step.submit(worker.wait_for_save).result(timeout=2)
+
+            states = worker._reqs_send_state
+            assert states["healthy-d"].destinations[(0, 0, 0)].completion.result(timeout=2)
+            assert not states["queued-d"].destinations[(0, 0, 0)].completion.done()
+            assert worker.engine.batch_transfer_sync_write.call_count == 3
+        finally:
+            release.set()
+    wait_for_completions(worker)
 
 
 @pytest.mark.parametrize("worker", ["multi_cache"], indirect=True)
@@ -1107,6 +1163,7 @@ def test_cancel_only_step_finishes_without_waiting_for_metadata(worker, monkeypa
                 release.set()
         events.assert_not_called()
         assert not worker.engine.batch_transfer_sync_write.called
+        wait_for_completions(worker)
         worker._send_done.assert_called_once()
         assert worker._send_done.call_args.args[1] == "P request aborted"
         assert worker.get_transfer_results().finished_sending == {"p-request"}
@@ -1123,6 +1180,7 @@ def test_send_timeout_is_processed_in_a_no_forward_step(worker):
     assert not worker.engine.batch_transfer_sync_write.called
     worker._send_done.assert_not_called()
     worker.wait_for_save()
+    wait_for_completions(worker)
     worker._send_done.assert_called_once()
     assert worker._send_done.call_args.args[1] == "Push transfer timed out"
 
@@ -1146,6 +1204,7 @@ def test_metadata_wait_crossing_deadline_does_not_start_write(worker, monkeypatc
     try:
         worker.start_load_kv(source_meta(0, 8))
         worker.wait_for_save()
+        wait_for_completions(worker)
         worker.engine.batch_transfer_sync_write.assert_not_called()
         worker._send_done.assert_called_once()
         assert worker._send_done.call_args.args[1] == "Push transfer timed out"
@@ -1240,6 +1299,7 @@ def test_busy_engine_does_not_block_another_engine(worker, monkeypatch):
     finally:
         release.set()
     worker.wait_for_save()
+    wait_for_completions(worker)
     assert worker._send_done.call_count == 2
 
 
