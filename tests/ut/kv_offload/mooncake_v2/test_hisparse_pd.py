@@ -18,7 +18,6 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import (
     validate_hisparse_pd_config,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import transport
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import pull_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import ReqMeta
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullConnectorWorker
 from vllm_ascend.distributed.kv_transfer.utils.utils import concat_uint64_chunks
