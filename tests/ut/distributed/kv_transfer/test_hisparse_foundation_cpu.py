@@ -8,13 +8,13 @@ import subprocess
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 from dataclasses import replace
 from datetime import timedelta
 from types import SimpleNamespace as NS
 
 import pytest
 import torch
+from filelock import Timeout
 
 from tests.ut.model_executor.warmup.helpers import make_mock_vllm_config, make_registry
 
@@ -260,42 +260,54 @@ def test_host_creation_lock_excludes_other_processes(monkeypatch, tmp_path):
 
 def test_shared_offload_only_leader_takes_lock(shared_offload_sdk, monkeypatch):
     sdk, group, _, _, _ = shared_offload_sdk
-    entered, exited = [], []
-    original_init = sdk.initialize
-
-    @contextmanager
-    def lock(_group):
-        entered.append(group.rank_in_group)
-        try:
-            yield
-        finally:
-            exited.append(group.rank_in_group)
+    probe = host_pool._host_pool_creation_lock(None)
+    bound = []
 
     def initialize(config):
-        assert (entered != exited) == (config.rank_id == 0)
-        return original_init(config)
+        if config.alloc_size:
+            with pytest.raises(Timeout), probe.acquire(timeout=0):
+                pass
+        else:
+            with probe.acquire(timeout=0):
+                pass
+        return 0
 
-    monkeypatch.setattr(host_pool, "_host_pool_creation_lock", lock)
+    def bind(*args, **kwargs):
+        with probe.acquire(timeout=0):
+            bound.append(group.rank_in_group)
+
     sdk.initialize = initialize
+    monkeypatch.setattr(host_pool.MemFabricSharedHostRegion, "_bind_host_pool", bind)
     for rank in (0, 1):
         group.rank_in_group = rank
         host_pool.MemFabricSharedHostRegion([32], group=group)
+    assert bound == [0, 1]
 
-    assert entered == exited == [0]
 
+def test_private_offload_lock_contention_reaches_tp_followers(shared_offload_sdk, monkeypatch):
+    sdk, group, configs, allocations, _ = shared_offload_sdk
+    monkeypatch.setattr(host_pool, "default_pg_timeout", timedelta(0))
+    lock_path = host_pool._host_pool_creation_lock(group).lock_file
+    errors = []
 
-def test_shared_offload_lock_failure_reaches_followers(shared_offload_sdk, monkeypatch):
-    _, group, configs, allocations, _ = shared_offload_sdk
+    def private_initialize(_config):
+        # Both TP ranks attempt startup while the private writer holds the real lock.
+        for rank in (0, 1):
+            group.rank_in_group = rank
+            with pytest.raises(RuntimeError) as exc:
+                host_pool.MemFabricSharedHostRegion([32], group=group)
+            errors.append(str(exc.value))
+        return 0
 
-    def lock(_group):
-        raise TimeoutError("Host pool creation lock timeout")
-
-    monkeypatch.setattr(host_pool, "_host_pool_creation_lock", lock)
-    for rank in (0, 1):
-        group.rank_in_group = rank
-        with pytest.raises(RuntimeError, match="Host pool creation lock timeout"):
-            host_pool.MemFabricSharedHostRegion([32], group=group)
-    assert configs == allocations == []
+    sdk.Offload = lambda: NS(
+        initialize=private_initialize, empty=sdk.empty, get_dva=lambda ptr: ptr, uninitialize=lambda: None
+    )
+    tensor = host_pool.allocate_mapped_host((32,), torch.uint8, memfabric=True)
+    tensor._hisparse_registration.close()
+    assert len(errors) == 2 and errors[0] == errors[1]
+    assert lock_path in errors[0]
+    assert configs == []  # No shared rank entered the SDK.
+    assert allocations == [mmap.PAGESIZE]
 
 
 @pytest.mark.parametrize("stage", ["initialize", "bind"])
@@ -377,6 +389,7 @@ def test_shared_offload_follower_init_failure_stops_all_ranks(shared_offload_sdk
 
     class Group:
         world_size = 2
+        cpu_timeout = timedelta(seconds=10)
         flags = [0, 0]
 
         @property
@@ -404,6 +417,7 @@ def test_shared_offload_follower_init_failure_stops_all_ranks(shared_offload_sdk
     monkeypatch.setattr(torch.npu, "current_device", lambda: rank.value)
 
     def initialize(config):
+        sync.wait(timeout=5)  # Both ranks must reach the SDK while the leader holds the lock.
         if config.rank_id == 1 and raises:
             raise RuntimeError("follower SDK failure")
         return int(config.rank_id == 1)
@@ -554,21 +568,36 @@ def test_private_host_allocator_selects_explicit_memfabric(
 
 @pytest.mark.parametrize("device_address", [0, 4096])
 @pytest.mark.parametrize("legacy", [False, True])
-def test_memfabric_host_pool_releases_arena(monkeypatch, device_address, legacy):
+def test_memfabric_host_pool_releases_arena(monkeypatch, tmp_path, device_address, legacy):
     from vllm.utils import network_utils
+    from vllm.v1.hisparse import runtime
 
     initialized = []
     released = []
+    checked_sizes = []
+    monkeypatch.setattr(host_pool, "gettempdir", lambda: str(tmp_path))
+    probe = host_pool._host_pool_creation_lock(None)
     backing = torch.empty(2 * mmap.PAGESIZE, dtype=torch.uint8)
     offset = -backing.data_ptr() % mmap.PAGESIZE
 
+    def check_memory(size):
+        checked_sizes.append(size)
+        with pytest.raises(Timeout), probe.acquire(timeout=0):
+            pass
+
     def initialize(config):
+        with pytest.raises(Timeout), probe.acquire(timeout=0):
+            pass
         initialized.append(config)
         return 0
 
+    def empty(size, **kwargs):
+        with probe.acquire(timeout=0):
+            return backing[offset : offset + size[0]]
+
     arena = NS(
         initialize=initialize,
-        empty=lambda size, **kwargs: backing[offset : offset + size[0]],
+        empty=empty,
         get_dva=lambda addr: device_address,
         uninitialize=lambda: released.append(True),
     )
@@ -580,6 +609,7 @@ def test_memfabric_host_pool_releases_arena(monkeypatch, device_address, legacy)
     monkeypatch.setitem(sys.modules, "memfabric_hybrid", NS(offload=offload))
     monkeypatch.setattr(torch, "npu", NS(current_device=lambda: 0), raising=False)
     monkeypatch.setattr(network_utils, "get_open_port", lambda: 12345)
+    monkeypatch.setattr(runtime, "check_hisparse_host_memory", check_memory)
 
     if not device_address:
         with pytest.raises(RuntimeError, match="device address"):
@@ -596,6 +626,7 @@ def test_memfabric_host_pool_releases_arena(monkeypatch, device_address, legacy)
         assert mapping.closed
 
     (config,) = initialized
+    assert checked_sizes == [config.alloc_size] == [1024**3]
     assert config.scene == offload.Scene.SHARED
     assert config.world_size == 1 and config.rank_id == 0
     assert config.store_url == "tcp://127.0.0.1:12345"

@@ -130,6 +130,7 @@ class MemFabricSharedHostRegion:
         if failed:
             detail = f": {init_error}" if init_error is not None else " on another TP rank"
             raise RuntimeError(f"MemFabric shared HiSparse Host pool initialization failed{detail}")
+        stack.close()  # All TP ranks have returned from SDK initialization.
         if group is not None:
             group.barrier()
         self._bind_host_pool(offload, pool_size, group, leader=leader)
@@ -271,6 +272,7 @@ def allocate_mapped_host(shape: tuple[int, ...], dtype: torch.dtype, *, memfabri
     if memfabric:
         from memfabric_hybrid import offload
         from vllm.utils.network_utils import get_open_port
+        from vllm.v1.hisparse.runtime import check_hisparse_host_memory
 
         config = offload.OffloadConfig()
         config.device_id = torch.npu.current_device()
@@ -279,7 +281,6 @@ def allocate_mapped_host(shape: tuple[int, ...], dtype: torch.dtype, *, memfabri
         config.world_size = 1
         config.rank_id = 0
         config.scene = offload.Scene.SHARED
-        config.store_url = f"tcp://127.0.0.1:{get_open_port()}"
         with ExitStack() as cleanup:
             # SDK 1.3.0 exposes only a process-wide allocator.
             if hasattr(offload, "Offload"):
@@ -289,10 +290,13 @@ def allocate_mapped_host(shape: tuple[int, ...], dtype: torch.dtype, *, memfabri
                     raise RuntimeError("This MemFabric SDK supports one HiSparse Host pool per process")
                 cleanup.callback(_LEGACY_MEMFABRIC_POOL.release)
                 arena = offload
-            status = arena.initialize(config)
-            if status:
-                raise RuntimeError(f"Failed to initialize the MemFabric HiSparse Host pool: {status}")
-            cleanup.callback(arena.uninitialize)
+            with _host_pool_creation_lock(None):
+                check_hisparse_host_memory(config.alloc_size)
+                config.store_url = f"tcp://127.0.0.1:{get_open_port()}"
+                status = arena.initialize(config)
+                if status:
+                    raise RuntimeError(f"Failed to initialize the MemFabric HiSparse Host pool: {status}")
+                cleanup.callback(arena.uninitialize)
             raw = arena.empty([allocated_bytes], dtype=torch.uint8, pin_memory=True)
             if raw.data_ptr() % mmap.PAGESIZE:
                 raise RuntimeError("MemFabric HiSparse Host allocation is not page aligned")
