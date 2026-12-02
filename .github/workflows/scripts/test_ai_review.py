@@ -291,7 +291,7 @@ def test_request_rechecks_live_pr_after_queue(pr, phase, agent, change, notice):
         (["vllm_ascend/ops/triton/linearnorm/qsa_rmsnorm_mrope.py"], {"triton"}),
         (["vllm_ascend/ops/triton/spec_decode/example.py"], {"speculative-decoding", "triton"}),
         (["tests/ut/ops/test_triton_layout.py"], {"ci", "triton"}),
-        (["tests/ut/ops/test_activation.py"], {"ci"}),
+        (["tests/ut/ops/test_rope_tile_sizing.py"], {"ci", "triton"}),
         (["tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qsa_rmsnorm_mrope.py"], {"ci", "triton"}),
         (["docs/source/locale/zh_CN/LC_MESSAGES/user_guide/getting_started.po"], {"doc-quality"}),
         (["docs/source/locale/de/LC_MESSAGES/guide.po", "examples/README.md"], set()),

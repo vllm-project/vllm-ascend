@@ -3,6 +3,8 @@
 Use the [Triton operator contribution guide](../../../../docs/source/developer_guide/contribution/triton_operators.md)
 when reviewing kernels, their public wrappers, callers and tests. Trace each
 finding to a changed line and a concrete input or execution path.
+For changes under `tests/ut/ops/`, apply these rules only to tests that
+exercise a Triton operator or its callers.
 
 - `L2-triton#dispatch-contract`: When a PR optimizes an existing kernel, prefer
   a direct replacement across its supported inputs. If the PR adds a branch
@@ -45,8 +47,15 @@ finding to a changed line and a concrete input or execution path.
   measurements in the review summary. A small grid or a possible compiler
   optimization alone does not establish a regression.
 - `L2-triton#delivery-evidence`: For an operator contribution, use the guide
-  to check the operator document, production integration and tests. Identify
-  the applicable devices actually validated and whether tests exercise the
-  changed path. Check the reported operator and model accuracy and performance
-  against their respective baselines. Record missing runtime evidence in the
+  to check the operator document, production integration and tests. Map the
+  supported contract to representative test cases, including boundaries and
+  fallbacks. Identify the path each test exercises and what it asserts. Keep
+  CPU-runnable unit tests for host-side behavior such as dispatch and argument
+  handling. When an NPU end-to-end test exercises the same case and checks the
+  same behavior, trim duplicate CPU cases while retaining distinct assertions
+  and coverage of the supported range. A model smoke test that never checks
+  the operator's result cannot replace a focused accuracy assertion.
+  Identify the devices actually validated. Check the reported operator and
+  model accuracy and performance against their respective baselines.
+  Record missing runtime evidence in the
   summary, identifying the device, path or comparison still unverified.
