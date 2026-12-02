@@ -539,7 +539,6 @@ def run(args, devices, port, dp_rank):
         args.dp_address,
         args.dp_rpc_port,
         str(args.tp_size),
-        str(args.pcp_size),
     ]
     if args.dp_size == 1:
         with open(args.template, encoding="utf-8") as f:
@@ -580,8 +579,10 @@ if __name__ == "__main__":
 ```
 
 The launcher passes visible devices, engine port, global DP size, DP rank, DP
-address, DP RPC port, TP size, and PCP size to each role script as `$1` through
-`$8`. Each local DP rank uses TP×PCP devices. `--pcp-size` defaults to `1`.
+address, DP RPC port, and TP size to each role script as `$1` through `$7`.
+Each role script sets its PCP size explicitly. Keep the launcher
+`--pcp-size` equal to that value so each local DP rank receives TP×PCP
+devices. `--pcp-size` defaults to `1`.
 
 When `--dp-size 1` is selected, the launcher removes lines containing
 `--data-parallel-rank` or `--data-parallel-external-lb` before running the role
@@ -635,7 +636,7 @@ For DP>1, the launcher executes the role script without filtering.
               --data-parallel-address $5 \
               --data-parallel-rpc-port $6 \
               --tensor-parallel-size $7 \
-              --prefill-context-parallel-size $8 \
+              --prefill-context-parallel-size 8 \
               --enable-expert-parallel \
               --seed 1024 \
               --served-model-name glm \
@@ -703,7 +704,7 @@ For DP>1, the launcher executes the role script without filtering.
               --data-parallel-address $5 \
               --data-parallel-rpc-port $6 \
               --tensor-parallel-size $7 \
-              --prefill-context-parallel-size $8 \
+              --prefill-context-parallel-size 1 \
               --enable-expert-parallel \
               --seed 1024 \
               --served-model-name glm \
@@ -853,7 +854,7 @@ For DP>1, the launcher executes the role script without filtering.
     ```shell
     #!/usr/bin/env bash
     # Usage: bash run_p.sh <visible_devices> <http_port> <dp_size> \
-    #   <dp_rank> <dp_address> <rpc_port> <tp_size> <pcp_size>
+    #   <dp_rank> <dp_address> <rpc_port> <tp_size>
 
     # This A3 series supernode uses HCCS; its device RoCE ports are down.
     export ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":["hccs:device"]}'
@@ -880,7 +881,7 @@ For DP>1, the launcher executes the role script without filtering.
       --data-parallel-address "$5" \
       --data-parallel-rpc-port "$6" \
       --tensor-parallel-size "$7" \
-      --prefill-context-parallel-size "$8" \
+      --prefill-context-parallel-size 8 \
       --enable-expert-parallel \
       --enable-eplb \
       --eplb-config '{"window_size":3000,"step_interval":3000,"num_redundant_experts":0,"use_async":true,"policy":"stair","communicator":"hixl"}' \
@@ -1101,7 +1102,7 @@ For DP>1, the launcher executes the role script without filtering.
     ```shell
     #!/usr/bin/env bash
     # Usage: bash run_p.sh <visible_devices> <http_port> <dp_size> \
-    #   <dp_rank> <dp_address> <rpc_port> <tp_size> <pcp_size>
+    #   <dp_rank> <dp_address> <rpc_port> <tp_size>
 
     : "${LOCAL_IP:?Set LOCAL_IP in the P0 or P1 wrapper}"
     : "${NIC_NAME:?Set NIC_NAME in the P0 or P1 wrapper}"
@@ -1134,7 +1135,7 @@ For DP>1, the launcher executes the role script without filtering.
       --data-parallel-address "$5" \
       --data-parallel-rpc-port "$6" \
       --tensor-parallel-size "$7" \
-      --prefill-context-parallel-size "$8" \
+      --prefill-context-parallel-size 8 \
       --enable-expert-parallel \
       --enable-chunked-prefill \
       --enable-prefix-caching \
@@ -1236,7 +1237,7 @@ For DP>1, the launcher executes the role script without filtering.
     ```shell
     #!/usr/bin/env bash
     # Usage: bash run_d.sh <visible_devices> <http_port> <dp_size> \
-    #   <dp_rank> <dp_address> <rpc_port> <tp_size> <pcp_size>
+    #   <dp_rank> <dp_address> <rpc_port> <tp_size>
 
     : "${LOCAL_IP:?Set LOCAL_IP in the D0 or D1 wrapper}"
     : "${NIC_NAME:?Set NIC_NAME in the D0 or D1 wrapper}"
@@ -1501,7 +1502,8 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
     enabled. With prefix caching enabled, the model configuration selects
     `mamba_cache_mode=align`, which is required by `AscendStoreConnector`.
     Remove `--use-replayssm` from both role scripts for this pooling scenario.
-    Keep `use_layerwise=false` and PP=DCP=1. Do not enable
+    Set `use_layerwise=true` for the Prefill `AscendStoreConnector` and
+    `use_layerwise=false` for Decode. Keep PP=DCP=1. Do not enable
     [RecoverSSM](../../user_guide/feature_guide/speculative_decoding.md)
     for this deployment: its KV-transfer path does not accept `MultiConnector`.
 
@@ -1532,7 +1534,7 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
                   "kv_role": "kv_producer",
                   "kv_connector_extra_config": {
                     "backend": "memcache",
-                    "use_layerwise": false,
+                    "use_layerwise": true,
                     "lookup_rpc_port": '"$((37000 + $4))"'
                   }
                 }
