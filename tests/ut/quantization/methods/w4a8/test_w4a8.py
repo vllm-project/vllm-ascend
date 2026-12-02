@@ -185,6 +185,7 @@ class TestAscendW4A8DynamicFusedMoEMethod(TestBase):
             self.quant_method.get_eplb_weight_views(layer)
 
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8.get_current_vllm_config", new=lambda: None)
+    @patch("vllm_ascend.utils._should_trans_nz", new=lambda _w: True)
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8.use_cann_megamoe", new=lambda _: False)
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8.torch_npu.npu_format_cast")
     @patch("torch.Tensor.npu", new=lambda self: self, create=True)
@@ -210,6 +211,7 @@ class TestAscendW4A8DynamicFusedMoEMethod(TestBase):
         self.assertIs(weight_views[-1], list_layer.w2_scale_bias_list)
 
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8.get_current_vllm_config", new=lambda: None)
+    @patch("vllm_ascend.utils._should_trans_nz", new=lambda _w: True)
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8.use_cann_megamoe", new=lambda _: False)
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8.torch_npu.npu_format_cast")
     @patch("torch.Tensor.npu", new=lambda self: self, create=True)
@@ -298,6 +300,7 @@ class TestAscendW4A8DynamicFusedMoEMethod(TestBase):
         self.assertTrue(torch.equal(output, expected_output))
 
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8.get_current_vllm_config", new=lambda: None)
+    @patch("vllm_ascend.utils._should_trans_nz", new=lambda _w: True)
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8.use_cann_megamoe", new=lambda _: True)
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8.torch_npu.npu_format_cast")
     @patch("torch.Tensor.npu", new=lambda self: self, create=True)
@@ -320,6 +323,7 @@ class TestAscendW4A8DynamicFusedMoEMethod(TestBase):
         self.assertTrue(all(call.args[1] == 29 for call in mock_format_cast.call_args_list))
 
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8.get_current_vllm_config", new=lambda: None)
+    @patch("vllm_ascend.utils._should_trans_nz", new=lambda _w: True)
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8.use_cann_megamoe", new=lambda _: False)
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8.torch_npu.npu_format_cast")
     @patch("torch.Tensor.npu", new=lambda self: self, create=True)
