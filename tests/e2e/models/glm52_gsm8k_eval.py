@@ -142,6 +142,27 @@ def metric_summary(output):
     }
 
 
+def _stop_owned_server(process):
+    if process.poll() is not None:
+        return
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    try:
+        process.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+
+
+def persist_report_and_stop_server(output, report, process):
+    try:
+        output.write_text(json.dumps(report, indent=2))
+    finally:
+        _stop_owned_server(process)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True)
@@ -215,14 +236,7 @@ def main():
             report["completed"] = True
             print(json.dumps(metrics, sort_keys=True), flush=True)
         finally:
-            (args.output / "run.json").write_text(json.dumps(report, indent=2))
-            if process.poll() is None:
-                os.killpg(process.pid, signal.SIGTERM)
-                try:
-                    process.wait(timeout=30)
-                except subprocess.TimeoutExpired:
-                    os.killpg(process.pid, signal.SIGKILL)
-                    process.wait()
+            persist_report_and_stop_server(args.output / "run.json", report, process)
 
 
 if __name__ == "__main__":
