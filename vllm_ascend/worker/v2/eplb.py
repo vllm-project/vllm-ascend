@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
-from collections.abc import Iterator
-from contextlib import contextmanager
 from typing import Any
 
 import torch
@@ -122,10 +120,7 @@ class AscendEPLBController(EPLBController):
         super().maybe_start_async_loop(eplb_models_added, load_dummy_weights)
 
     def set_batch_phase(self, batch_has_prefill: bool) -> None:
-        # The collection phase filters load only for a policy that consumes the
-        # Ascend load statistics. `default` treats it as `all`.
-        filters_phase = self.state is not None and self.state.uses_custom_load_stats
-        self._load_collection_phase_matched = not filters_phase or is_eplb_load_collection_phase_matched(
+        self._load_collection_phase_matched = is_eplb_load_collection_phase_matched(
             self.load_collection_phase,
             batch_has_prefill,
         )
@@ -245,41 +240,24 @@ class AscendEPLBController(EPLBController):
         supports_allgather = get_current_hardware_profile().moe_comm_policy is MoECommPolicy.CAPACITY_AND_WORLD_SIZE
         if not state.uses_custom_load_stats or supports_allgather:
             state.prepare_forward(model_config, num_unpadded_tokens, ubatch_slices)
-        if supports_allgather and state.allgather_record_tensor is not None:
-            state.allgather_record_tensor.fill_(-1)
+            if not supports_allgather and self.mode != "static" and self.expert_placement_path is None:
+                return
+        if supports_allgather:
+            state._uses_phase_filter = self.mode != "static" and self.load_collection_phase != "all"
+            if state.allgather_record_tensor is not None:
+                state.allgather_record_tensor.fill_(-1)
+        # AllGather needs source validity; other paths use operator counts.
         if state.should_record_tensor is not None:
             is_sampling = state._should_record_current_step(log_stats=self.parallel_config.eplb_config.log_balancedness)
-            # Expert counts come from the rank that executes the tokens, so idle
-            # DP ranks and batches outside the collection phase record too. A
-            # window slot is kept or dropped when rearranging, on every rank
-            # from the same reduced flags. Suppressed warmup and graph-capture
-            # forwards hold dummy counts and must not book a window slot, and
-            # static placement logs balancedness from the live pass but never
-            # rearranges, so it records without holding sampling slots.
-            is_sampling = is_sampling and not self.suppressed
-            state.should_record_tensor.fill_(is_sampling)
-            state._is_load_sampling_step = is_sampling and self.mode != "static"
-            state._load_collection_phase_matched = self._load_collection_phase_matched
-            if state.allgather_source_record_tensor is not None:
-                # AllGather layers count per source rank, which filters by its own phase.
-                state.allgather_source_record_tensor.fill_(is_sampling and self._load_collection_phase_matched)
-
-    @contextmanager
-    def suppress(self) -> Iterator[None]:
-        """Extend the upstream suppression to the Ascend AllGather gates."""
-        state = self.state
-        source_record = None if state is None else state.allgather_source_record_tensor
-        was_source_recording = None if source_record is None else source_record.clone()
-        if source_record is not None:
-            source_record.fill_(False)
-        try:
-            with super().suppress():
-                if state is not None:
-                    state._is_load_sampling_step = False
-                yield
-        finally:
-            if source_record is not None and was_source_recording is not None:
-                source_record.copy_(was_source_recording)
+            phase_matched = True if self.mode == "static" else self._load_collection_phase_matched
+            should_record = not self.suppressed and is_sampling and phase_matched
+            if not self.suppressed:
+                state.should_record_tensor.fill_(should_record)
+                state._should_record_value = should_record
+            state._is_load_sampling_step = is_sampling
+            state._should_collect_local_load = should_record
+            if should_record and not supports_allgather:
+                state._has_fresh_recorded_load = True
 
     # The two supported upstream revisions intentionally expose different signatures.
     def setup_from_mapping(
