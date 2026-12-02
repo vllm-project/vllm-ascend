@@ -234,7 +234,7 @@ def test_custom_op_fake_tensor_and_compile(compilations):
 @torch.inference_mode()
 def test_whole_kda_matches_native_with_distinct_cache_pages():
     from tests.kda_verify_utils import KDAConfig, NativeKDAReference, check_errors, make_inputs, relative_error
-    from vllm_ascend.ops.tilelang.kda import WholeKDA
+    from vllm_ascend.ops.tilelang.megaKda.kda import WholeKDA
 
     torch.npu.set_device(0)
     config = KDAConfig(batch=10, tokens=6)

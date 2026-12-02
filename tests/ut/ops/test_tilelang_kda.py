@@ -17,8 +17,8 @@ from tests.kda_verify_utils import check_errors
 def kda():
     # Load the real binding and its relative imports without initializing vLLM's
     # accelerator plugins or requiring an Ascend TileLang compiler in CPU CI.
-    directory = Path(__file__).resolve().parents[3] / "vllm_ascend" / "ops" / "tilelang"
-    package = ModuleType("_test_tilelang_ops")
+    directory = Path(__file__).resolve().parents[3] / "vllm_ascend" / "ops" / "tilelang" / "megaKda"
+    package = ModuleType("_test_mega_kda")
     package.__path__ = [str(directory)]
     placeholders = {
         name: Mock()
