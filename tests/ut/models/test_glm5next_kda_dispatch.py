@@ -391,7 +391,6 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(
     monkeypatch.setattr(model_kda, "get_forward_context", lambda: SimpleNamespace(attn_metadata={"layer": metadata}))
     events: list[object] = []
     monkeypatch.setattr(model_kda, "wait_for_kv_layer_from_connector", lambda prefix: events.append(("load", prefix)))
-    monkeypatch.setattr(model_kda, "record_attention_compute_start", lambda: events.append("compute"))
     monkeypatch.setattr(model_kda, "maybe_save_kv_layer_to_connector", lambda *args: events.append("save"))
     conv_calls = []
     conv_entry = model_kda.causal_conv1d
@@ -406,7 +405,7 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(
     monkeypatch.setattr(model_kda, "causal_conv1d", cpu_conv_entry)
 
     def conv(output, x, weight, **kwargs):
-        assert events[:2] == [("load", "layer"), "compute"]
+        assert events[:1] == [("load", "layer")]
         assert "save" not in events
         conv_calls.append(kwargs["run_mode"])
         state = kwargs["conv_state"]
@@ -541,7 +540,7 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(
     expected_execution_events = [spec_event]
     if not spec_only:
         expected_execution_events.append("state_write")
-    assert events == [("load", "layer"), "compute", *expected_execution_events, "save"]
+    assert events == [("load", "layer"), *expected_execution_events, "save"]
 
 
 @pytest.mark.parametrize(("width", "num_spec"), [(1, 0), (5, 0), (3, 3)])
@@ -619,7 +618,6 @@ def test_plain_decode_writes_padded_destination_directly(monkeypatch, empty):
     calls = []
     events = []
     monkeypatch.setattr(model_kda, "wait_for_kv_layer_from_connector", lambda prefix: events.append("load"))
-    monkeypatch.setattr(model_kda, "record_attention_compute_start", lambda: events.append("compute"))
     monkeypatch.setattr(model_kda, "maybe_save_kv_layer_to_connector", lambda *args: events.append("save"))
 
     def recurrent(q, k, v, gate, beta, state, ends, slots, *args, output_buffer=None):
@@ -637,7 +635,7 @@ def test_plain_decode_writes_padded_destination_directly(monkeypatch, empty):
     monkeypatch.setattr(model_kda, "recurrent_kda", recurrent)
     qkv = torch.arange(4 * 384, dtype=torch.float32).reshape(4, 384)
     layer._forward_core(qkv, torch.zeros(1, 4, 1, 128), torch.zeros(1, 4, 1), target)
-    assert events == (["load", "compute", "save"] if empty else ["load", "compute", "state_write", "save"])
+    assert events == (["load", "save"] if empty else ["load", "state_write", "save"])
     if empty:
         assert calls == []
         assert torch.isnan(target).all()
