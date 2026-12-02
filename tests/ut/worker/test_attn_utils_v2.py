@@ -535,11 +535,11 @@ def test_qwen35_unified_allocator_builds_dense_and_gdn_views(
         impl = AscendAttentionBackendImpl.__new__(AscendAttentionBackendImpl)
         impl.use_bnsd_kv_cache = not use_bnsd
         layers[name] = SimpleNamespace(get_attn_backend=lambda: AscendAttentionBackend, impl=impl)
+    layers["alias"].kv_sharing_target_layer_name = "dense.1"
     layers["gdn"] = SimpleNamespace(get_attn_backend=lambda: AscendGDNAttentionBackend)
     backing = torch.zeros(pool_size, dtype=torch.int8)
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: vllm_config)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
-    monkeypatch.setattr(attn_utils, "get_shared_kv_cache_layers", lambda _: {"alias": "dense.1"})
     monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", lambda *_: backing)
     monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", "NHD" if use_bnsd else "HND")
 
