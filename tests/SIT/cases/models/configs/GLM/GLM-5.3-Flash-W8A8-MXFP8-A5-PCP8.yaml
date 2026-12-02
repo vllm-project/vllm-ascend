@@ -93,6 +93,7 @@ test_cases:
         dataset_path: vllm-ascend/gpqa
         request_conf: vllm_api_general_chat
         dataset_conf: gpqa/gpqa_gen_0_shot_cot_chat_prompt
+        num_prompts: 100
         max_out_len: 131072
         temperature: 1.0
         top_p: 0.95
