@@ -132,7 +132,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         vllm_config: VllmConfig,
         kv_cache_spec: dict[str, KVCacheSpec],
     ) -> list[KVCacheGroupSpec]:
-        if vllm_config.model_config.hf_config.model_type == "kimi_k31":
+        if getattr(getattr(vllm_config.model_config, "hf_config", None), "model_type", None) == "kimi_k31":
             groups = paired_sfa_cache_groups(vllm_config, kv_cache_spec)
         else:
             groups = get_step5_kv_cache_groups(vllm_config, kv_cache_spec, super().get_kv_cache_groups)
@@ -183,7 +183,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
 
         if is_step5_kv_cache_spec(specs):
             groups = get_step5_kv_cache_groups(vllm_config, specs, default_groups)
-        elif vllm_config.model_config.hf_config.model_type == "kimi_k31":
+        elif getattr(getattr(vllm_config.model_config, "hf_config", None), "model_type", None) == "kimi_k31":
             groups = paired_sfa_cache_groups(vllm_config, specs, layer_configs=configs)
         elif any(is_glm5_next_cache_spec(spec) for spec in specs.values()):
             groups = get_glm5_next_kv_cache_groups(vllm_config, specs)
@@ -226,7 +226,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             config = None
             if is_deepseek_v41_cache(kv_cache_groups):
                 config = place_deepseek_v41_cache(vllm_config, kv_cache_groups, num_blocks)
-            elif vllm_config.model_config.hf_config.model_type == "kimi_k31":
+            elif getattr(getattr(vllm_config.model_config, "hf_config", None), "model_type", None) == "kimi_k31":
                 config = paired_sfa_cache_config(vllm_config, legacy_groups, num_blocks)
             elif _get_glm5_next_cache_layout(legacy_groups) is not None:
                 config = get_glm5_next_kv_cache_config(vllm_config, legacy_groups, num_blocks)
@@ -285,7 +285,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         """Return the pool cost used to build the native descriptors."""
         native_groups = kv_cache_groups
         kv_cache_groups = [legacy_group_view(group) for group in kv_cache_groups]
-        if vllm_config.model_config.hf_config.model_type == "kimi_k31":
+        if getattr(getattr(vllm_config.model_config, "hf_config", None), "model_type", None) == "kimi_k31":
             return paired_sfa_pool_bytes(kv_cache_groups)
         pools = _get_replicated_draft_pools(kv_cache_groups) if vllm_version_is("0.34.0") else None
         if pools is not None:
@@ -703,7 +703,7 @@ def get_ascend_kv_cache_config_from_groups(
         kv_cache_config = DefaultKVCacheConfigBuilder().get_kv_cache_config_from_groups(
             vllm_config, kv_cache_groups, num_blocks
         )
-    elif vllm_config.model_config.hf_config.model_type == "kimi_k31":
+    elif getattr(getattr(vllm_config.model_config, "hf_config", None), "model_type", None) == "kimi_k31":
         kv_cache_config = paired_sfa_cache_config(vllm_config, kv_cache_groups, num_blocks)
     elif is_step5_groups(kv_cache_groups):
         kv_cache_config = get_step5_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)

@@ -680,7 +680,10 @@ class NPUPlatform(Platform):
 
         super()._align_hybrid_block_size(vllm_config, backend_cls)
 
-        if vllm_config.model_config.use_mla and vllm_config.model_config.hf_config.model_type == "kimi_k31":
+        if (
+            getattr(vllm_config.model_config, "use_mla", False)
+            and getattr(getattr(vllm_config.model_config, "hf_config", None), "model_type", None) == "kimi_k31"
+        ):
             from vllm_ascend.attention.utils import get_sfa_qsfa_packed_head_dim, get_tq_fused_slot_bytes
             from vllm_ascend.quantization.methods.kv_cache.turboquant import TURBOQUANT_CACHE_DTYPE
 
@@ -719,7 +722,10 @@ class NPUPlatform(Platform):
         # in logical units -- AscendDSAC128Backend reports 4096 for the same physical page.
         # Phase 2 is for hybrid models, Phase 3 for mixed KV dtypes, and the mamba handling
         # below is gated on mamba_cache_mode; none of those is a DeepSeek V4 configuration.
-        if model_config is not None and model_config.hf_config.model_type == "deepseek_v4":
+        if (
+            model_config is not None
+            and getattr(getattr(model_config, "hf_config", None), "model_type", None) == "deepseek_v4"
+        ):
             return
 
         # DeepSeek V4.1 keys its page geometry on the physical block size as well, and
@@ -2543,7 +2549,7 @@ def _validate_target_dcp_config(vllm_config: VllmConfig) -> None:
 
 
 def _get_deepseek_v4_variant(model_config: ModelConfig) -> str | None:
-    hf_config = model_config.hf_config
+    hf_config = getattr(model_config, "hf_config", None)
     hf_text_config = getattr(model_config, "hf_text_config", None)
     model_types = {
         getattr(hf_config, "model_type", None),
