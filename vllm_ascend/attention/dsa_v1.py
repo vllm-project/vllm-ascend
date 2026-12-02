@@ -40,6 +40,7 @@ from vllm_ascend.attention.sparse_flash_mla import sparse_flash_mla_metadata
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     KVCacheRuntimeShapes,
+    KVCacheRuntimeShapesAndDtypes,
     get_or_register_attention_buffer,
     get_sparse_flash_mla_plan_buffer_size,
     is_pcp_enabled,
@@ -344,6 +345,23 @@ class AscendDSABackend(AttentionBackend):
         if getattr(spec, "scale_dim", 0):
             shapes.append((*prefix, spec.scale_dim * get_dtype_size(spec.scale_dtype)))
         return tuple(shapes)
+
+    @classmethod
+    def get_runtime_shapes_and_dtypes(
+        cls,
+        spec: AttentionSpec,
+        num_blocks: int,
+        layout: Any,
+        kernel_block_size: int | None = None,
+    ) -> KVCacheRuntimeShapesAndDtypes:
+        """Return the final component view shapes in NHD order and their storage dtypes."""
+        prefix = (num_blocks, spec.num_states, spec.num_kv_heads)
+        shapes: tuple[tuple[int, ...], ...] = ((*prefix, spec.head_size),)
+        dtypes: tuple[torch.dtype, ...] = (spec.dtype,)
+        if getattr(spec, "scale_dim", 0):
+            shapes += ((*prefix, spec.scale_dim),)
+            dtypes += (spec.scale_dtype,)
+        return shapes, dtypes
 
     @staticmethod
     def get_scale_shape(num_blocks: int, block_size: int, scale_size: int) -> tuple[int, ...]:

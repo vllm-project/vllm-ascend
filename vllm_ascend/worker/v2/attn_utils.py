@@ -57,7 +57,9 @@ from vllm.v1.kv_cache_interface import (
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
     compute_layer_kv_cache_shape_bytes,
+    create_kv_cache_views,
 )
+from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.gpu.attn_utils import get_shared_kv_cache_layers
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.utils import AttentionGroup, customize_attention_spec, select_common_block_size
@@ -1106,12 +1108,7 @@ def _allocate_kv_cache(
     # Hybrid groups share one backing; descriptors carry per-layer offsets.
     hybrid_backing: torch.Tensor | None = None
     step_backings: dict[tuple[int, int], torch.Tensor] = {}
-    # Match the paired planner's model scope. Generic DeepSeek/GLM SFA groups
-    # also contain MLA and indexer specs, but retain independent allocations.
-    # K3.1 PP ranks with only recurrent or draft layers still use paired backing.
-    hf_config = getattr(getattr(vllm_config, "model_config", None), "hf_config", None)
-    is_paired_sfa = getattr(hf_config, "model_type", None) == "kimi_k31"
-    if use_hybrid_layout or is_paired_sfa:
+    if use_hybrid_layout:
         hybrid_backing = _allocate_int8_cache_tensor(kv_cache_config.kv_cache_tensors[0].size, alignment, device)
 
     for kv_cache_tensor in kv_cache_config.kv_cache_tensors:
@@ -1415,7 +1412,7 @@ def create_cache_component_views(
     base = raw_tensor.storage_offset() * raw_tensor.element_size()
     offset = base
     views = []
-    for shape, dtype in zip(cache_shapes, cache_dtypes):
+    for shape, dtype in zip(cache_shapes, cache_dtypes, strict=True):
         itemsize = get_dtype_size(dtype)
         if offset % itemsize or block_stride % itemsize:
             raise ValueError(f"Cache component placement is not aligned to {dtype}.")
@@ -1466,6 +1463,48 @@ def _runtime_cache_groups(
             yield group, group.kernel_block_size or kernel_block_sizes[group.kv_cache_group_id]
 
 
+def _create_glm_cache_views(group, spec, num_blocks, layout, kernel_block_size, raw, descriptor, name):
+    """Build GLM views from the backend's byte shapes and descriptor placement."""
+    shapes = group.backend.get_runtime_shapes(
+        spec,
+        num_blocks,
+        layout,
+        kernel_block_size=kernel_block_size,
+    )
+    dtypes = (spec.dtype, spec.scale_dtype) if getattr(spec, "scale_dim", 0) else (spec.dtype,) * len(shapes)
+    # Backend shapes describe bytes in [B, H, N, *inner, C]; kernels
+    # consume [B, N, H, *inner, D] views in dtype elements.
+    cache_shapes = [
+        (blocks, tokens, heads, *inner, content_bytes // get_dtype_size(dtype))
+        for (blocks, heads, tokens, *inner, content_bytes), dtype in zip(shapes, dtypes, strict=True)
+    ]
+
+    if getattr(group.backend, "uses_contiguous_cache_components", False):
+        if descriptor.block_stride != spec.page_size_bytes:
+            raise ValueError(
+                f"Contiguous cache components for {name} require dense layer blocks "
+                f"(block_stride={descriptor.block_stride}, page_size_bytes={spec.page_size_bytes})."
+            )
+        components = create_contiguous_cache_component_views(raw, cache_shapes, dtypes)
+    else:
+        pages_per_block, rem_blocks = divmod(shapes[0][0], num_blocks)
+        if rem_blocks != 0 or descriptor.block_stride % pages_per_block != 0:
+            raise ValueError(f"Invalid kernel page ratio for {name}.")
+        if pages_per_block > 1 and descriptor.block_stride != spec.page_size_bytes:
+            raise ValueError(
+                f"Multi-page blocks for {name} require unpadded block_stride "
+                f"(block_stride={descriptor.block_stride}, page_size_bytes={spec.page_size_bytes})."
+            )
+        components = create_cache_component_views(
+            raw,
+            cache_shapes,
+            dtypes,
+            descriptor.block_stride // pages_per_block,
+        )
+    wrap_views = getattr(group.backend, "wrap_kv_cache_views", None)
+    return wrap_views(components) if wrap_views is not None else components
+
+
 def create_kv_cache_runtime_views(
     kv_cache_config: KVCacheConfig,
     backing: torch.Tensor,
@@ -1473,6 +1512,8 @@ def create_kv_cache_runtime_views(
     kernel_block_sizes: Sequence[int],
     shared_layers: Mapping[str, str],
     layout: Any = None,
+    *,
+    glm_layout: bool = False,
 ) -> dict[str, Any]:
     """Delegate component views to backends using the descriptor placements."""
     placements = {
@@ -1483,7 +1524,6 @@ def create_kv_cache_runtime_views(
     caches: dict[str, Any] = {}
     for group, kernel_block_size in _runtime_cache_groups(attn_groups, kernel_block_sizes):
         spec = group.kv_cache_spec
-        uses_contiguous = getattr(group.backend, "uses_contiguous_cache_components", False)
         for name in group.layer_names:
             descriptor, layer_index = placements[name]
             num_blocks = kv_cache_config.num_blocks_of(descriptor)
@@ -1491,44 +1531,44 @@ def create_kv_cache_runtime_views(
             span = (num_blocks - 1) * descriptor.block_stride + spec.page_size_bytes
             if start < 0 or descriptor.block_stride < spec.page_size_bytes or start + span > backing.nbytes:
                 raise ValueError(f"KV cache placement for {name} exceeds its backing allocation.")
-            shapes = group.backend.get_runtime_shapes(
+            raw_cache = backing[start : start + span]
+            block_stride = descriptor.block_stride
+            if is_hidden_state_cache_spec(spec):
+                # The hidden-state writer expects [block, head, state, content].
+                caches[name] = create_kv_cache_views(
+                    backing,
+                    spec,
+                    num_blocks,
+                    KVCacheLayout.LBHNC,
+                    descriptor,
+                )[layer_index]
+                continue
+
+            if glm_layout:
+                caches[name] = _create_glm_cache_views(
+                    group, spec, num_blocks, layout, kernel_block_size, raw_cache, descriptor, name
+                )
+                continue
+            cache_shapes, dtypes = group.backend.get_runtime_shapes_and_dtypes(
                 spec,
                 num_blocks,
                 layout,
                 kernel_block_size=kernel_block_size,
             )
-            dtypes = (spec.dtype, spec.scale_dtype) if getattr(spec, "scale_dim", 0) else (spec.dtype,) * len(shapes)
-            # Backend shapes describe bytes in [B, H, N, *inner, C]; kernels
-            # consume [B, N, H, *inner, D] views in dtype elements.
-            cache_shapes = [
-                (blocks, tokens, heads, *inner, content_bytes // get_dtype_size(dtype))
-                for (blocks, heads, tokens, *inner, content_bytes), dtype in zip(shapes, dtypes, strict=True)
-            ]
-            raw = backing[start : start + span]
-            if uses_contiguous:
-                if descriptor.block_stride != spec.page_size_bytes:
-                    raise ValueError(
-                        f"Contiguous cache components for {name} require dense layer blocks "
-                        f"(block_stride={descriptor.block_stride}, page_size_bytes={spec.page_size_bytes})."
-                    )
-                components = create_contiguous_cache_component_views(raw, cache_shapes, dtypes)
-            else:
-                pages_per_block, rem_blocks = divmod(shapes[0][0], num_blocks)
-                if rem_blocks != 0 or descriptor.block_stride % pages_per_block != 0:
-                    raise ValueError(f"Invalid kernel page ratio for {name}.")
-                if pages_per_block > 1 and descriptor.block_stride != spec.page_size_bytes:
-                    raise ValueError(
-                        f"Multi-page blocks for {name} require unpadded block_stride "
-                        f"(block_stride={descriptor.block_stride}, page_size_bytes={spec.page_size_bytes})."
-                    )
-                components = create_cache_component_views(
-                    raw,
-                    cache_shapes,
-                    dtypes,
-                    descriptor.block_stride // pages_per_block,
-                )
-            wrap_views = getattr(group.backend, "wrap_kv_cache_views", None)
-            caches[name] = wrap_views(components) if wrap_views is not None else components
+
+            if cache_shapes and cache_shapes[0][0] != num_blocks:
+                runtime_blocks = cache_shapes[0][0]
+                if num_blocks <= 0 or runtime_blocks < num_blocks or runtime_blocks % num_blocks:
+                    raise ValueError("Runtime blocks must be a positive multiple of manager blocks.")
+                kernel_blocks_per_manager = runtime_blocks // num_blocks
+                if block_stride != spec.page_size_bytes:
+                    raise ValueError("Splitting manager pages requires adjacent physical kernel slots.")
+                if block_stride % kernel_blocks_per_manager:
+                    raise ValueError("Physical pages must split into whole kernel slots.")
+                block_stride //= kernel_blocks_per_manager
+            components = create_cache_component_views(raw_cache, cache_shapes, dtypes, block_stride)
+            format_views = getattr(group.backend, "format_runtime_views", None)
+            caches[name] = format_views(spec, components) if format_views is not None else components
     for name, target in shared_layers.items():
         caches[name] = caches[target]
     return caches
@@ -1561,6 +1601,7 @@ def unified_allocate_kv_cache(
     *,
     attn_groups: Sequence[AttentionGroup] | None = None,
     shared_layers: Mapping[str, str] | None = None,
+    glm_layout: bool = False,
 ) -> dict[str, Any]:
     """Materialize the shared pool described by upstream byte placements.
 
@@ -1590,6 +1631,7 @@ def unified_allocate_kv_cache(
         kernel_block_sizes,
         shared_layers,
         layout,
+        glm_layout=glm_layout,
     )
 
 
@@ -1650,7 +1692,7 @@ def allocate_kv_cache_main(
         raise NotImplementedError("Extensible KV cache allocation is not supported on Ascend.")
     vllm_config = get_current_vllm_config()
     model_type = getattr(getattr(vllm_config.model_config, "hf_text_config", None), "model_type", None)
-    if model_type in ("deepseek_v4", "deepseek_v41", "deepseek_v41_text"):
+    if model_type in ("deepseek_v4", "deepseek_v41", "deepseek_v41_text", "kimi_linear"):
         return unified_allocate_kv_cache(kv_cache_config, device, layout, kernel_block_sizes)
 
     attn_layers, shared_layers, attn_groups = _resolve_cache_attention_groups(
@@ -1667,6 +1709,7 @@ def allocate_kv_cache_main(
             kernel_block_sizes,
             attn_groups=attn_groups,
             shared_layers=shared_layers,
+            glm_layout=True,
         )
 
     raw_tensors = _allocate_kv_cache(

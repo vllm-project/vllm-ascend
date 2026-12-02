@@ -410,7 +410,6 @@ def test_glm_with_full_attention_draft_uses_unified_pool(head_size_v, kernel_blo
 @pytest.mark.parametrize(
     "scenario",
     [
-        "kimi_linear",
         "glm5_next_text",
         "store_on_host",
         "kvpp",
@@ -422,7 +421,7 @@ def test_glm_with_full_attention_draft_uses_unified_pool(head_size_v, kernel_blo
 def test_specialized_or_incompatible_layouts_route_to_legacy_allocator(monkeypatch, scenario):
     from vllm.model_executor.models.extract_hidden_states import CacheOnlyAttentionBackend
 
-    model_type = scenario if scenario in ("kimi_linear", "glm5_next_text") else "glm_moe_dsa"
+    model_type = scenario if scenario == "glm5_next_text" else "glm_moe_dsa"
     layout = KVCacheLayout.BLHNC if scenario == "blhnc_non_dense_main" else KVCacheLayout.LBNHC
     runtime = _make_glm_runtime(model_type=model_type, layout=layout, enable_kvpp=(scenario == "kvpp"))
     main = AscendMLAAttentionSpec(
