@@ -2831,17 +2831,11 @@ Check `GET /health` on every backend API endpoint (`7100-7107` on each
       `save_decode_cache: true` so decode-time KV increments are also stored.
     - Both roles set `PYTHONHASHSEED=0`. The pool key is derived from block
       hashes; if the two sides disagree, lookups never hit.
-    - Keep `use_layerwise` at `false` on A2. The validated A2 recipe uses the
+    - Keep `use_layerwise` at `false` on A2. The A2 recipe uses the
       non-layerwise pool path.
     - Eight workers per node each contribute 25 GB of DRAM, for 200 GB per
       node. `world_size` is the maximum number of LocalServices, not the DP
       size.
-
-    The pooled deployment passed smoke requests and 128K/1K multi-prefix
-    requests at concurrency 30 (129/129 and 90/90; QPS 1.0345 and 1.0304).
-    The pool reported 400 GiB of DRAM and about 400 GiB of SSD capacity
-    across the two nodes, with 456/456 batch-get hits and no evictions.
-    Higher concurrency and other workloads are not qualified.
 
 ### 5.4 Multi-Node Colocated Deployment
 
