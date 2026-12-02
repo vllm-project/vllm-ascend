@@ -264,8 +264,8 @@ class TestMRv2Mtp310(TestBase):
         self.assertEqual(speculator.input_buffers.positions[:num_reqs].tolist(), [5, 6, 7])
         self.assertEqual(speculator.input_buffers.seq_lens.tolist(), [11, 12, 15, 0])
 
-    def test_multi_step_decode_k3_with_full_graph_falls_back_to_eager(self):
-        """K>2 with FULL decode graph configured must run eager so each draft writes its own slot."""
+    def test_multi_step_decode_k3_full_graph_advances_draft_inputs(self):
+        """The second replay consumes the first replay's token and hidden state."""
         num_reqs = 2
         speculator = object.__new__(AscendMTPSpeculator310)
         speculator.device = torch.device("cpu")
@@ -273,9 +273,14 @@ class TestMRv2Mtp310(TestBase):
         speculator.idx_mapping = torch.tensor([0, 1], dtype=torch.int32)
         speculator.draft_tokens = torch.full((num_reqs, 3), -1, dtype=torch.int32)
         speculator.draft_tokens[:, 0] = torch.tensor([10, 20], dtype=torch.int32)
+        speculator.hidden_states = torch.zeros((num_reqs, 2))
+        speculator.sample_src_positions = torch.tensor([4, 5])
+        speculator.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=128))
         speculator.input_buffers = SimpleNamespace(
+            input_ids=torch.tensor([10, 20], dtype=torch.int32),
             positions=torch.tensor([4, 5], dtype=torch.int64),
             query_start_loc=torch.tensor([0, 1, 2], dtype=torch.int32),
+            seq_lens=torch.tensor([10, 12], dtype=torch.int32),
         )
         speculator.decode_cudagraph_manager = SimpleNamespace(run_fullgraph=MagicMock())
         speculator._compute_draft_slot_mappings = MagicMock(return_value={})
@@ -286,26 +291,19 @@ class TestMRv2Mtp310(TestBase):
             return None
 
         speculator._build_draft_attn_metadata = fake_build_meta
-        eager_steps: list[tuple[int, CUDAGraphMode]] = []
+        first_hidden_states = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
 
-        def fake_generate_draft(
-            n_reqs,
-            n_tokens_padded,
-            attn_metadata,
-            slot_mappings,
-            num_tokens_across_dp=None,
-            cudagraph_runtime_mode=CUDAGraphMode.NONE,
-            num_speculative_steps=None,
-        ):
-            del n_tokens_padded, attn_metadata, slot_mappings, num_tokens_across_dp, num_speculative_steps
+        def replay(_desc):
             step = int(speculator.current_draft_step.item())
-            eager_steps.append((step, cudagraph_runtime_mode))
-            speculator.draft_tokens[:n_reqs, step] = torch.tensor(
-                [100 * step + 1, 100 * step + 2],
-                dtype=torch.int32,
-            )
+            if step == 1:
+                return torch.tensor([101, 102], dtype=torch.int32), first_hidden_states
+            self.assertEqual(step, 2)
+            self.assertEqual(speculator.input_buffers.input_ids.tolist(), [101, 102])
+            torch.testing.assert_close(speculator.hidden_states, first_hidden_states)
+            return torch.tensor([201, 202], dtype=torch.int32), torch.ones_like(first_hidden_states)
 
-        speculator._generate_draft = fake_generate_draft
+        speculator.decode_cudagraph_manager.run_fullgraph.side_effect = replay
+        speculator._generate_draft = MagicMock()
         batch_desc = BatchExecutionDescriptor(
             cg_mode=CUDAGraphMode.FULL,
             num_tokens=num_reqs,
@@ -322,9 +320,9 @@ class TestMRv2Mtp310(TestBase):
             num_speculative_steps=3,
         )
 
-        speculator.decode_cudagraph_manager.run_fullgraph.assert_not_called()
-        self.assertEqual(seen_cg_modes, [CUDAGraphMode.NONE, CUDAGraphMode.NONE])
-        self.assertEqual(eager_steps, [(1, CUDAGraphMode.NONE), (2, CUDAGraphMode.NONE)])
+        self.assertEqual(speculator.decode_cudagraph_manager.run_fullgraph.call_count, 2)
+        speculator._generate_draft.assert_not_called()
+        self.assertEqual(seen_cg_modes, [CUDAGraphMode.FULL, CUDAGraphMode.FULL])
         self.assertEqual(speculator.draft_tokens[:, 1].tolist(), [101, 102])
         self.assertEqual(speculator.draft_tokens[:, 2].tolist(), [201, 202])
 
@@ -335,11 +333,18 @@ class TestMRv2Mtp310(TestBase):
         speculator.device = torch.device("cpu")
         speculator.current_draft_step = torch.zeros(1, dtype=torch.int32)
         speculator.idx_mapping = torch.tensor([0, 1], dtype=torch.int32)
+        speculator.draft_tokens = torch.full((num_reqs, 2), -1, dtype=torch.int32)
+        speculator.hidden_states = torch.zeros((num_reqs, 2))
+        speculator.sample_src_positions = torch.tensor([4, 5])
+        speculator.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=128))
         speculator.input_buffers = SimpleNamespace(
             positions=torch.tensor([4, 5], dtype=torch.int64),
             query_start_loc=torch.tensor([0, 1, 2], dtype=torch.int32),
         )
-        speculator.decode_cudagraph_manager = SimpleNamespace(run_fullgraph=MagicMock())
+        replay_tokens = torch.tensor([101, 102], dtype=torch.int32)
+        speculator.decode_cudagraph_manager = SimpleNamespace(
+            run_fullgraph=MagicMock(return_value=(replay_tokens, torch.ones_like(speculator.hidden_states)))
+        )
         speculator._compute_draft_slot_mappings = MagicMock(return_value={})
         seen_cg_modes: list[CUDAGraphMode] = []
 
@@ -368,3 +373,4 @@ class TestMRv2Mtp310(TestBase):
         speculator.decode_cudagraph_manager.run_fullgraph.assert_called_once_with(batch_desc)
         speculator._generate_draft.assert_not_called()
         self.assertEqual(seen_cg_modes, [CUDAGraphMode.FULL])
+        self.assertEqual(speculator.draft_tokens[:, 1].tolist(), [101, 102])
