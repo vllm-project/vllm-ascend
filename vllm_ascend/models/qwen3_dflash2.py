@@ -89,6 +89,10 @@ def _resolve_dflash_query_width(speculative_config: Any) -> int:
             "DFlash2Qwen3DecoderLayer requires a DFlashSpeculatorConfig (or subclass such as "
             f"DFlash2SpeculatorConfig / DSparkSpeculatorConfig), got {type(speculator_config).__name__}."
         )
+    num_spec = speculative_config.num_speculative_tokens
+    if isinstance(num_spec, bool) or not isinstance(num_spec, int) or num_spec <= 0:
+        raise ValueError(f"num_speculative_tokens must be a positive integer, got {num_spec!r}.")
+
     num_query_tokens = getattr(speculator_config, "num_query_tokens", None)
     if num_query_tokens is not None:
         if isinstance(num_query_tokens, bool) or not isinstance(num_query_tokens, int) or num_query_tokens <= 0:
@@ -99,9 +103,6 @@ def _resolve_dflash_query_width(speculative_config: Any) -> int:
     # Preserve the actual producer width: only DSpark packs K rows when
     # sample_from_anchor is enabled, whereas DFlash/DFlash2 pack 1 + K rows per
     # request (and ignore a top-level sample_from_anchor flag).
-    num_spec = speculative_config.num_speculative_tokens
-    if isinstance(num_spec, bool) or not isinstance(num_spec, int) or num_spec <= 0:
-        raise ValueError(f"num_speculative_tokens must be a positive integer, got {num_spec!r}.")
     draft_model_config = speculative_config.draft_model_config
     if (
         isinstance(speculator_config, DSparkSpeculatorConfig)
