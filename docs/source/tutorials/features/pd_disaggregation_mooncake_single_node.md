@@ -131,6 +131,62 @@ Set environment variables.
 export LD_LIBRARY_PATH=/usr/local/lib64/python3.12/site-packages/mooncake:$LD_LIBRARY_PATH
 ```
 
+### TENT with MemFabric Transport {: #tent-with-memfabric-transport}
+
+The steps above use Mooncake's Ascend Direct (ADXL) transport. Mooncake also ships a MemFabric transport inside TENT, and vLLM-Ascend reaches it through the same `mooncake.engine.TransferEngine` calls, so the connector code stays unchanged. Set `MC_USE_TENT=1` and install the MemFabric wheel instead of building Mooncake with `-DUSE_ASCEND_DIRECT=ON`.
+
+**Install the wheels:**
+
+```shell
+pip3 install --force-reinstall --no-deps mooncake-transfer-engine-memfabric==0.3.14  # ships libtent_shared.so and the tent extension
+python3 -c "import memfabric_hybrid" || pip3 install memfabric_hybrid               # ships libmf_smem.so
+```
+
+!!! note
+    The MemFabric wheel and the `mooncake-transfer-engine-npu` wheel both install the `mooncake` package, so reinstall it over the NPU build instead of installing both side by side. The TENT extension then lives inside that package and is imported as `from mooncake import tent`, not as a top-level module.
+
+**Configure the transports:**
+
+```shell
+cat > /tmp/memfabric_tent.json <<'EOF'
+{
+  "transports": {
+    "memfabric": {"enable": true},
+    "ascend_direct": {"enable": false},
+    "tcp": {"enable": false}
+  }
+}
+EOF
+```
+
+!!! warning
+    Transports that must stay off have to be disabled explicitly. `tcp` defaults to on, so omitting it keeps TCP in the candidate set and the KV transfer may run over TCP instead of MemFabric.
+
+**Set the environment:**
+
+```shell
+export MC_USE_TENT=1
+export MC_TENT_CONF=/tmp/memfabric_tent.json
+export MF_PROTOCOL=device_sdma          # device_rdma / device_urma across nodes
+SP=$(python3 -c "import site; print(site.getsitepackages()[0])")
+export LD_LIBRARY_PATH=$SP/memfabric_hybrid/lib:$LD_LIBRARY_PATH
+```
+
+`MF_PROTOCOL` accepts `device_sdma`, `device_rdma`, `host_rdma`, `device_urma`, and `device_uboe`. `device_sdma` covers same-node transfers; use `device_rdma` when Prefill and Decode run on different nodes and HCCN networking is configured, `device_urma` on 950PR&950DT Products, and `device_uboe` on Atlas 850E SuperPoD. The Prefiller and Decoder commands below stay unchanged.
+
+**Verify:** both logs report the transport when the KV cache is registered, and the two sides connect when the first request moves KV.
+
+```text
+MemFabricTransport installed; native initialization is deferred until the first memory registration
+MemFabricTransport initialized: url=<node-ip>:<port>, dataOpType=device_sdma
+AllocOverrideRank: alloc override rank:1 uniqueId=<peer>
+```
+
+Setting `GLOG_v=1` additionally logs the transport selected for each request (`Selected transport memfabric`).
+
+!!! note
+    In testing, initializing MemFabric from two containers on the same host failed: the second instance stopped at SDMA parameter-space registration. Run Prefill and Decode as two processes in one container started with `--net=host` and `--shm-size=1g`, giving each process one die of the same card (`ASCEND_RT_VISIBLE_DEVICES=0` and `=1`).
+
 ## Prefiller/Decoder Deployment
 
 !!! note "Timeout for long sequences or high concurrency"
