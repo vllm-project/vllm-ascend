@@ -986,7 +986,6 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                     self.num_spec + 1,
                     decay_cache=records.decay_cache,
                     normalized_key_cache=records.normalized_key_cache,
-                    store_raw_gate=records.decay_cache is None,
                 )
             else:
                 core_spec = self._run_recurrent(

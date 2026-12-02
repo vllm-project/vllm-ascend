@@ -11,8 +11,8 @@ from vllm_ascend.ops.triton.kda.recoverssm import allocate_kda_verify_caches
 
 @dataclass(frozen=True)
 class AscendKDARecords(KDARecoverSSMRecords):
-    decay_cache: torch.Tensor | None
-    normalized_key_cache: torch.Tensor | None
+    decay_cache: torch.Tensor
+    normalized_key_cache: torch.Tensor
 
     @classmethod
     def allocate(
