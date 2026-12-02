@@ -757,3 +757,36 @@ def test_native_oob_skip_notes_stream_gap():
         assert int(det._row_batch._dec_n[row]) == 0  # F3: skipped feed resets decoder
     finally:
         RequestGuardStore.reset_for_tests()
+
+
+def test_submit_rare_feed_sync_takes_batch_and_feeds_immediately():
+    """G8: the sync-path hook takes the stashed batch and feeds it once."""
+    p = object.__new__(RuntimeGuardProcessor)
+    p.runner = SimpleNamespace(runtime_guard=p)
+    feeds: list = []
+    p.feed_rare_logprobs = lambda output, batch=None: feeds.append((output, batch))  # type: ignore[method-assign]
+    batch = SimpleNamespace(ready_event=SimpleNamespace(synchronize=lambda: None))
+    p._step_rare_batch = batch
+    result = SimpleNamespace(model_runner_output=SimpleNamespace(req_ids=["a"]))
+
+    p.submit_rare_feed_sync(result)
+    assert feeds and feeds[0][1] is batch
+
+    p.submit_rare_feed_sync(result)  # idempotent: second take returns None
+    assert len(feeds) == 1
+
+
+def test_submit_rare_feed_sync_without_output_drops_with_gap():
+    """G8: no output object → synchronize the event and note the stream gap."""
+    p = object.__new__(RuntimeGuardProcessor)
+    p.runner = SimpleNamespace(runtime_guard=p)
+    synced: list = []
+    gaps: list = []
+    p._note_rare_stream_gap = lambda ids=None: gaps.append(ids)  # type: ignore[method-assign]
+    batch = SimpleNamespace(ready_event=SimpleNamespace(synchronize=lambda: synced.append(1)))
+    p._step_rare_batch = batch
+
+    p.submit_rare_feed_sync(SimpleNamespace(model_runner_output=None))
+
+    assert synced == [1]
+    assert gaps == [None]

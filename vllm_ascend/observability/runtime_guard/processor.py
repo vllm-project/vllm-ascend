@@ -566,6 +566,18 @@ class RuntimeGuardProcessor(
                 num_sampled=getattr(result, "num_sampled", None),
             ),
         )
+        # Hook 2c (G8): sync scheduling submits the rare feed NOW — before
+        # mark_finished and the inline hook-6 reap — so a request finishing
+        # this step already carries its rare pin when reap decides (the old
+        # submit point after run_sample_phase lost the last step's tokens
+        # whenever reap ran first). Async paths submit from
+        # AscendAsyncOutput.get_output instead; the trailing
+        # maybe_feed_rare_sync_output call is idempotent.
+        defer_after_sample = use_async or isinstance(
+            getattr(result, "model_runner_output", None), AsyncModelRunnerOutput
+        )
+        if not defer_after_sample:
+            self._soft_fail("rare_feed_sync_submit", lambda: self.submit_rare_feed_sync(result))
         # Hook 3: mark_finished (once; after rare collect stash)
         self._soft_fail("mark_finished", lambda: self.mark_finished(result.finished_req_ids))
         # Hook 4: check_after_spec (spec only). Gate here to skip the
@@ -591,9 +603,6 @@ class RuntimeGuardProcessor(
         # Hook 6: check_after_sample only when host ids are already trimmed.
         # v2 returns AsyncOutput under sync scheduling too — pad rows must wait
         # for AscendAsyncOutput.get_output (executor always calls get_output).
-        defer_after_sample = use_async or isinstance(
-            getattr(result, "model_runner_output", None), AsyncModelRunnerOutput
-        )
         if not defer_after_sample:
             self._soft_fail(
                 "check_after_sample",

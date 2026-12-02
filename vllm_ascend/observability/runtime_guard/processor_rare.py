@@ -207,6 +207,31 @@ class RuntimeGuardRareMixin:
             # feed: reset decoder state for the same stream-hole reason.
             self._note_rare_stream_gap()
 
+    def submit_rare_feed_sync(self, result: Any) -> None:
+        """G8: sync (non-AsyncOutput) paths submit the rare feed immediately.
+
+        Runs as hook 2c inside ``run_sample_phase`` — after the collect stash
+        (hook 2b) and BEFORE ``mark_finished`` (hook 3) — so a request that
+        finishes this step already carries its rare pin when the inline
+        hook-6 reap decides. Async paths keep ``AscendAsyncOutput.get_output``
+        as the submit point; ``maybe_feed_rare_sync_output`` stays idempotent
+        (a second take returns None and no-ops).
+        """
+        from vllm_ascend.observability.runtime_guard.hooks_rare import (
+            take_rare_batch_for_async,
+        )
+
+        batch = take_rare_batch_for_async(self._runner)
+        if batch is None:
+            return
+        output = getattr(result, "model_runner_output", None)
+        if output is None:
+            if batch.ready_event is not None:
+                batch.ready_event.synchronize()
+            self._note_rare_stream_gap()
+            return
+        self.feed_rare_logprobs(output, batch=batch)
+
     def _rare_cu_num_logits(self, *, num_logit_rows: int | None = None) -> Any | None:
         """Best-effort ``cu_num_logits`` from the current sample-phase batch.
 
