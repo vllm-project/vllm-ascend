@@ -31,10 +31,17 @@ class HostBackupPool:
         try:
             while remaining:
                 if not self._free_ranges:
-                    slab = torch.empty(self.slab_bytes, dtype=torch.uint8, device="cpu", pin_memory=True)
+                    try:
+                        slab = torch.empty(self.slab_bytes, dtype=torch.uint8, device="cpu", pin_memory=True)
+                    except (RuntimeError, MemoryError):
+                        if remaining >= self.slab_bytes:
+                            raise
+                        # A full slab is preferred for sharing, but must not
+                        # prevent sleep when the remaining backup still fits.
+                        slab = torch.empty(remaining, dtype=torch.uint8, device="cpu", pin_memory=True)
                     address = slab.data_ptr()
                     self._slabs[address] = slab
-                    self._free_ranges[address] = [(0, self.slab_bytes)]
+                    self._free_ranges[address] = [(0, slab.numel())]
                 address = next(iter(self._free_ranges))
                 ranges = self._free_ranges[address]
                 offset, available = ranges[0]
@@ -65,7 +72,7 @@ class HostBackupPool:
                     merged[-1] = (start, previous_size + size)
                 else:
                     merged.append((offset, size))
-            if merged == [(0, self.slab_bytes)]:
+            if merged == [(0, self._slabs[address].numel())]:
                 del self._free_ranges[address]
                 del self._slabs[address]
             else:

@@ -76,6 +76,105 @@ def test_release_multislab_backup_keeps_neighbour(host_allocations):
     assert not pool._slabs
 
 
+@pytest.mark.parametrize("allocation_error", [RuntimeError, torch.OutOfMemoryError, MemoryError])
+def test_small_backup_falls_back_when_slab_exceeds_host_limit(monkeypatch, host_allocations, allocation_error):
+    pool = HostBackupPool()
+    backup_bytes = 2 * 1024 * 1024
+    host_limit_bytes = 16 * 1024 * 1024
+    allocate = torch.empty
+    attempts = []
+
+    def limited_empty(size, **kwargs):
+        attempts.append(size)
+        if size > host_limit_bytes:
+            raise allocation_error("pinned allocation exceeds host limit")
+        return allocate(size, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", limited_empty)
+    chunks = pool.allocate(backup_bytes)
+    assert attempts == [HOST_BACKUP_SLAB_BYTES, backup_bytes]
+    assert host_allocations == [backup_bytes]
+    assert sum(chunk.numel() for chunk in chunks) == backup_bytes
+    pool.release(chunks)
+    assert not pool._slabs
+    assert not pool._free_ranges
+
+
+def test_fallback_only_allocates_remaining_backup_bytes(monkeypatch, host_allocations):
+    pool = HostBackupPool(64)
+    existing = pool.allocate(60)
+    existing[0].fill_(7)
+    allocate = torch.empty
+    attempts = []
+
+    def limited_empty(size, **kwargs):
+        attempts.append(size)
+        if size > 6:
+            raise RuntimeError("pinned allocation exceeds host limit")
+        return allocate(size, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", limited_empty)
+    chunks = pool.allocate(10)
+    assert attempts == [64, 6]
+    assert host_allocations == [64, 6]
+    assert [chunk.numel() for chunk in chunks] == [4, 6]
+    for chunk in chunks:
+        chunk.fill_(9)
+    assert torch.equal(existing[0], torch.full((60,), 7, dtype=torch.uint8))
+    pool.release(chunks)
+    # The smaller slab is released while the original slab still has live data.
+    assert len(pool._slabs) == 1
+    recovered = pool.allocate(4)
+    assert recovered[0].data_ptr() == chunks[0].data_ptr()
+    assert attempts == [64, 6]
+    pool.release(existing)
+    pool.release(recovered)
+    assert not pool._slabs
+    assert not pool._free_ranges
+
+
+def test_fallback_failure_returns_partial_ranges(monkeypatch, host_allocations):
+    pool = HostBackupPool(64)
+    existing = pool.allocate(8)
+    existing[0].fill_(42)
+    allocate = torch.empty
+    attempts = []
+
+    def fail_allocations(size, **kwargs):
+        attempts.append(size)
+        raise RuntimeError("out of host memory")
+
+    monkeypatch.setattr(torch, "empty", fail_allocations)
+    with pytest.raises(RuntimeError, match="out of host memory"):
+        pool.allocate(60)
+    assert attempts == [64, 4]
+    assert torch.equal(existing[0], torch.full((8,), 42, dtype=torch.uint8))
+    monkeypatch.setattr(torch, "empty", allocate)
+    recovered = pool.allocate(56)
+    assert host_allocations == [64]
+    pool.release(existing)
+    pool.release(recovered)
+    assert not pool._slabs
+    assert not pool._free_ranges
+
+
+@pytest.mark.parametrize("size", [64, 65])
+def test_full_slab_failure_is_not_retried(size, monkeypatch, host_allocations):
+    pool = HostBackupPool(64)
+    attempts = []
+
+    def fail_allocations(size, **kwargs):
+        attempts.append(size)
+        raise RuntimeError("out of host memory")
+
+    monkeypatch.setattr(torch, "empty", fail_allocations)
+    with pytest.raises(RuntimeError, match="out of host memory"):
+        pool.allocate(size)
+    assert attempts == [64]
+    assert not pool._slabs
+    assert not pool._free_ranges
+
+
 def test_allocation_failure_returns_partial_ranges(monkeypatch, host_allocations):
     pool = HostBackupPool(64)
     existing = pool.allocate(8)
@@ -100,7 +199,7 @@ def test_allocation_failure_returns_partial_ranges(monkeypatch, host_allocations
 def test_random_allocation_lifetimes_preserve_data(host_allocations):
     pool = HostBackupPool(64)
     rng = random.Random(0)
-    live = []
+    live: list[tuple[tuple[torch.Tensor, ...], int]] = []
     for step in range(200):
         if live and rng.random() < 0.5:
             chunks, value = live.pop(rng.randrange(len(live)))

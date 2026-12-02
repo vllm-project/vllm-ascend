@@ -9,7 +9,7 @@ import pytest
 import torch
 
 from vllm_ascend.device_allocator import camem
-from vllm_ascend.device_allocator.host_backup import HostBackupPool
+from vllm_ascend.device_allocator.host_backup import HOST_BACKUP_SLAB_BYTES, HostBackupPool
 
 
 @pytest.fixture
@@ -153,28 +153,67 @@ def test_repeated_sleep_does_not_overwrite_sleeping_backup(backup_allocator):
     assert torch.equal(weights, torch.arange(100, dtype=torch.uint8))
 
 
-def test_allocation_failure_keeps_device_mapped(backup_allocator, monkeypatch):
-    allocator = backup_allocator.allocator
-    weights, data = add_allocation(allocator, 100)
+def test_sleep_falls_back_when_full_slab_exceeds_host_limit(backup_allocator, monkeypatch):
+    state = backup_allocator
+    allocator = state.allocator
+    allocator._host_backup_pool = HostBackupPool()
+    backup_bytes = 2 * 1024 * 1024
+    host_limit_bytes = 16 * 1024 * 1024
+    weights, data = add_allocation(allocator, backup_bytes)
+    expected = weights.clone()
     allocate = torch.empty
-    calls = 0
+    attempts = []
 
-    def fail_second_slab(*args, **kwargs):
-        nonlocal calls
-        calls += 1
-        if calls == 2:
+    def limited_empty(size, **kwargs):
+        attempts.append(size)
+        if size > host_limit_bytes:
+            raise RuntimeError("pinned allocation exceeds host limit")
+        return allocate(size, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", limited_empty)
+    for _ in range(2):
+        allocator.sleep("weights")
+        assert data.is_asleep
+        camem.unmap_and_release.assert_called_once_with(data.handle)
+        assert torch.equal(data.cpu_backup_tensor, expected)
+        weights.zero_()
+        allocator.wake_up()
+        assert not data.is_asleep
+        assert torch.equal(weights, expected)
+        camem.unmap_and_release.reset_mock()
+    assert attempts == [HOST_BACKUP_SLAB_BYTES, backup_bytes]
+    assert state.requests == [backup_bytes]
+    allocator._python_free_callback(weights.data_ptr())
+    assert data.cpu_backup_tensor is None
+    assert not allocator._cpu_backup_chunks
+    assert not allocator._host_backup_pool._slabs
+    assert not allocator._host_backup_pool._free_ranges
+
+
+@pytest.mark.parametrize("size", [18, 100])
+def test_allocation_failure_keeps_device_mapped(backup_allocator, monkeypatch, size):
+    allocator = backup_allocator.allocator
+    weights, data = add_allocation(allocator, size)
+    allocate = torch.empty
+    attempts = []
+
+    def limited_empty(requested, **kwargs):
+        attempts.append(requested)
+        if size < allocator._host_backup_pool.slab_bytes or len(attempts) > 1:
             raise RuntimeError("out of host memory")
-        return allocate(*args, **kwargs)
+        return allocate(requested, **kwargs)
 
-    monkeypatch.setattr(torch, "empty", fail_second_slab)
+    monkeypatch.setattr(torch, "empty", limited_empty)
     with pytest.raises(RuntimeError, match="out of host memory"):
         allocator.sleep("weights")
+    assert attempts == ([64, 18] if size == 18 else [64, 64, 36])
     assert not data.is_asleep
     assert data.cpu_backup_tensor is None
     assert not allocator._cpu_backup_chunks
     assert not allocator._host_backup_pool._slabs
+    assert not allocator._host_backup_pool._free_ranges
     camem.unmap_and_release.assert_not_called()
-    assert torch.equal(weights, torch.arange(100, dtype=torch.uint8))
+    assert torch.equal(weights, torch.arange(size, dtype=torch.uint8))
 
 
 @pytest.mark.parametrize("fail_on_wake", [False, True])

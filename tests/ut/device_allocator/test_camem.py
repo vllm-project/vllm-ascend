@@ -356,9 +356,9 @@ class TestCaMem(PytestBase):
         slab_bytes = 4 * 1024 * 1024
         monkeypatch.setattr(allocator, "_host_backup_pool", HostBackupPool(slab_bytes))
         monkeypatch.setattr(allocator, "_cpu_backup_chunks", {})
+        expected = torch.arange(18 * 1024 * 1024, dtype=torch.uint8)
         with allocator.use_memory_pool("weights"):
-            weights = torch.arange(18 * 1024 * 1024, dtype=torch.uint8, device="npu")
-        expected = weights.cpu()
+            weights = expected.to("npu")
         allocated_before = None
         for _ in range(2):
             allocator.sleep("weights")
