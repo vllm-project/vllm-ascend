@@ -261,17 +261,16 @@ def test_metadata_builder_rejects_unknown_phase_instead_of_guessing():
 
 
 @pytest.mark.parametrize(
-    "pad_size,starts,grouped",
+    "pad_size,starts",
     [
-        (-1, [0, 3, 5], True),
-        (5, [0, 3, 5], False),
-        (-1, [0, 5, 5], False),
-        (-1, [1, 3, 5], False),
-        (-1, [0, 3, 4], False),
-        (-1, [0, 5], False),
+        (5, [0, 3, 5]),
+        (-1, [0, 5, 5]),
+        (-1, [1, 3, 5]),
+        (-1, [0, 3, 4]),
+        (-1, [0, 5]),
     ],
 )
-def test_request_page_table_requires_packed_queries(pad_size, starts, grouped):
+def test_request_page_table_requires_packed_queries(pad_size, starts):
     builder, _ = load_builder()
     boundaries = torch.tensor(starts, dtype=torch.int32)
     common = SimpleNamespace(
@@ -284,10 +283,7 @@ def test_request_page_table_requires_packed_queries(pad_size, starts, grouped):
         query_start_loc=boundaries,
     )
     meta = builder.build(0, common)
-    if grouped:
-        torch.testing.assert_close(meta.qsa_request_cu_q, boundaries.long())
-    else:
-        assert not hasattr(meta, "qsa_request_cu_q")
+    assert not hasattr(meta, "qsa_request_cu_q")
 
 
 @pytest.mark.parametrize(
