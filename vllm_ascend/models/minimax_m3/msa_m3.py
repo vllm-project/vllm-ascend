@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from importlib import import_module
 from importlib.util import find_spec
@@ -23,7 +23,7 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.parameter import BasevLLMParameter, BlockQuantScaleParameter
-from vllm.utils.torch_utils import direct_register_custom_op
+from vllm.utils.torch_utils import direct_register_custom_op, get_dtype_size
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
@@ -754,6 +754,26 @@ class AscendMiniMaxM3SparseBackend(AttentionBackend):
     @staticmethod
     def get_name() -> str:
         return "ASCEND_MINIMAX_M3_SPARSE"
+
+    @classmethod
+    def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
+        if spec.dtype != torch.int8:
+            return spec
+        # GBSA stores one FP32 K scale per token and KV head.
+        return replace(spec, state_content_bytes=spec.head_size + spec.head_size_v + get_dtype_size(torch.float32))
+
+    @staticmethod
+    def get_packed_cache_layout(
+        spec: AttentionSpec, block_size: int
+    ) -> tuple[tuple[tuple[int, ...], ...], tuple[torch.dtype, ...]]:
+        return (
+            (
+                (block_size, spec.num_kv_heads, spec.head_size),
+                (block_size, spec.num_kv_heads, spec.head_size_v),
+                (spec.num_kv_heads, block_size, 1),
+            ),
+            (spec.dtype, spec.dtype, torch.float32),
+        )
 
     @classmethod
     def supports_batch_invariance(cls) -> bool:

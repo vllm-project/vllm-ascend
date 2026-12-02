@@ -51,6 +51,7 @@ from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
     KVCacheSpec,
+    KVCacheTensor,
     KVQuantMode,
     MambaSpec,
     MLAAttentionSpec,
@@ -81,7 +82,6 @@ from vllm_ascend.attention.utils import (
 from vllm_ascend.core.kv_cache_interface import (
     AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
-    AscendPackedAttentionSpec,
     AscendSFAIndexerCacheSpec,
     get_kv_cache_compression_ratio,
     requires_padded_page_layout,
@@ -1283,9 +1283,7 @@ def _allocate_kv_cache(
             k_size = kv_cache_tensor_size
             for layer_name in shared_names:
                 kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(k_size, alignment, device)
-        elif (
-            type(example_spec) is FullAttentionSpec or isinstance(example_spec, AscendPackedAttentionSpec)
-        ) and not enable_sfa(vllm_config):
+        elif type(example_spec) is FullAttentionSpec and not enable_sfa(vllm_config):
             for layer_name in shared_names:
                 layer_spec = layer_kv_cache_spec[layer_name]
                 layer_size = kv_cache_config.num_blocks * layer_spec.page_size_bytes
@@ -1494,6 +1492,19 @@ def create_kv_cache_runtime_views(
             span = (num_blocks - 1) * descriptor.block_stride + spec.page_size_bytes
             if start < 0 or descriptor.block_stride < spec.page_size_bytes or start + span > backing.nbytes:
                 raise ValueError(f"KV cache placement for {name} exceeds its backing allocation.")
+            if (packed_layout := getattr(group.backend, "get_packed_cache_layout", None)) and spec.dtype == torch.int8:
+                kernel_block_size = group.kernel_block_size or kernel_block_sizes[group.kv_cache_group_id]
+                kernel_pages = spec.block_size // kernel_block_size
+                shapes, dtypes = packed_layout(spec, kernel_block_size)
+                caches[name] = tuple(
+                    create_cache_component_views(
+                        backing[start : start + span],
+                        [(num_blocks * kernel_pages, *shape) for shape in shapes],
+                        dtypes,
+                        descriptor.block_stride // kernel_pages,
+                    )
+                )
+                continue
             shapes = group.backend.get_runtime_shapes(
                 spec,
                 num_blocks,
@@ -1564,23 +1575,42 @@ def unified_allocate_kv_cache(
     *,
     attn_groups: Sequence[AttentionGroup] | None = None,
     shared_layers: Mapping[str, str] | None = None,
+    packed_groups: Sequence[AttentionGroup] = (),
 ) -> dict[str, Any]:
     """Materialize the shared pool described by upstream byte placements.
 
     Backends interpret each layer's page through their runtime view interface;
     allocation and component construction do not use the legacy reshape path.
     """
-    if not kv_cache_config.kv_cache_tensors:
+    if packed_groups:
+        # Keep each layer's kernel pages adjacent. The planner's block-major
+        # placement can interleave them with indexer and draft pages.
+        offset = 0
+        tensors = []
+        for group in packed_groups:
+            page_size = group.kv_cache_spec.page_size_bytes
+            layer_stride = kv_cache_config.num_blocks * page_size
+            tensors.append(
+                KVCacheTensor(
+                    size=0, layers=group.layer_names, layer_stride=layer_stride, block_stride=page_size, offset=offset
+                )
+            )
+            offset += layer_stride * len(group.layer_names)
+        kv_cache_config = copy(kv_cache_config)
+        kv_cache_config.kv_cache_tensors = [replace(tensor, size=offset) for tensor in tensors]
+        attn_groups = packed_groups
+        shared_layers = {}
+    elif not kv_cache_config.kv_cache_tensors:
         return {}
-    sizes = {descriptor.size for descriptor in kv_cache_config.kv_cache_tensors}
-    if len(sizes) != 1:
-        raise ValueError("Unified KV cache descriptors must share one backing allocation.")
     if attn_groups is None or shared_layers is None:
         _, resolved_shared, resolved_groups = _resolve_cache_attention_groups(
             get_current_vllm_config(), kv_cache_config, kernel_block_sizes
         )
         shared_layers = resolved_shared if shared_layers is None else shared_layers
         attn_groups = resolved_groups if attn_groups is None else attn_groups
+    sizes = {descriptor.size for descriptor in kv_cache_config.kv_cache_tensors}
+    if len(sizes) != 1:
+        raise ValueError("Unified KV cache descriptors must share one backing allocation.")
     backing_size = sizes.pop()
 
     # Preserve the existing 2 MiB base-address alignment for KV transfer.
@@ -1672,6 +1702,28 @@ def allocate_kv_cache_main(
             shared_layers=shared_layers,
         )
 
+    packed_groups = [
+        group
+        for group in attn_groups
+        if hasattr(group.backend, "get_packed_cache_layout") and group.kv_cache_spec.dtype == torch.int8
+    ]
+    caches: dict[str, Any] = {}
+    if packed_groups:
+        caches = unified_allocate_kv_cache(
+            kv_cache_config, device, layout, kernel_block_sizes, packed_groups=packed_groups
+        )
+        attn_groups = [group for group in attn_groups if group not in packed_groups]
+        # The remaining kernels keep their existing contiguous component allocations.
+        kv_cache_config = copy(kv_cache_config)
+        kv_cache_config.kv_cache_tensors = [
+            replace(tensor, layers=remaining_layers)
+            for tensor in kv_cache_config.kv_cache_tensors
+            if (remaining_layers := [name for name in tensor.layers if name not in caches])
+        ]
+        kv_cache_config.kv_cache_groups = [
+            replace(group, layer_names=[name for name in group.layer_names if name not in caches])
+            for group in kv_cache_config.kv_cache_groups
+        ]
     raw_tensors = _allocate_kv_cache(
         kv_cache_config,
         shared_layers=shared_layers,
@@ -1690,14 +1742,18 @@ def allocate_kv_cache_main(
                 if isinstance(raw_cache, torch.Tensor):
                     raw_tensors[layer_name] = prepare_view(raw_cache, group.kv_cache_spec, attn_layers[layer_name])
 
-    return _reshape_kv_cache_v2(
-        attn_groups=attn_groups,
-        kv_cache_raw_tensors=raw_tensors,
-        cache_dtype=vllm_config.cache_config.cache_dtype,
-        kernel_block_sizes=kernel_block_sizes,
-        shared_kv_cache_layers=shared_layers,
-        kv_cache_config=kv_cache_config,
+    caches.update(
+        _reshape_kv_cache_v2(
+            attn_groups=attn_groups,
+            kv_cache_raw_tensors=raw_tensors,
+            cache_dtype=vllm_config.cache_config.cache_dtype,
+            kernel_block_sizes=kernel_block_sizes,
+            shared_kv_cache_layers={},
+            kv_cache_config=kv_cache_config,
+        )
     )
+    caches.update((name, caches[target]) for name, target in shared_layers.items())
+    return caches
 
 
 def _reshape_mamba_kv_cache(
@@ -1718,21 +1774,6 @@ def _reshape_mamba_kv_cache(
         list(kv_cache_spec.dtypes),
         physical_page_size,
     )
-
-
-def _reshape_packed_attention_cache(
-    raw_cache: torch.Tensor, spec: AscendPackedAttentionSpec, kernel_block_size: int
-) -> tuple[torch.Tensor, ...]:
-    kernel_pages = spec.block_size // kernel_block_size
-    num_blocks = raw_cache.numel() // spec.page_size_bytes * kernel_pages
-    shapes, dtypes = spec.get_packed_cache_layout(kernel_block_size)
-    views = create_cache_component_views(
-        raw_cache,
-        [(num_blocks, *shape) for shape in shapes],
-        dtypes,
-        spec.page_size_bytes // kernel_pages,
-    )
-    return tuple(views)
 
 
 def _reshape_kv_cache_v2(
@@ -1771,12 +1812,6 @@ def _reshape_kv_cache_v2(
                 continue
 
             kv_cache_spec = layer_kv_cache_spec[layer_name]
-
-            if isinstance(kv_cache_spec, AscendPackedAttentionSpec):
-                kv_caches[layer_name] = _reshape_packed_attention_cache(
-                    kv_cache_raw_tensors[layer_name], kv_cache_spec, kernel_block_size
-                )
-                continue
 
             if type(kv_cache_spec) is FullAttentionSpec and is_c8_mxfp_kv_quant(vllm_config):
                 raw_cache = kv_cache_raw_tensors[layer_name]
