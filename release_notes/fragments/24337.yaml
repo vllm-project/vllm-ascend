@@ -2,6 +2,6 @@ pr: 24337
 entries:
   - category: bugfix
     text: >-
-      Fixed service startup failures from overlapping memory registration when
-      MooncakeConnectorV2 and AscendStoreConnector share a worker. Mooncake V2
-      with SFA KV offload remains supported.
+      Fixed Mooncake V2 SFA staging reallocation leaving stale registered
+      addresses. Staging capacity is fixed for the worker lifetime; restart
+      the worker when changing the KV layout.

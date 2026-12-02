@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Register fixed SFA staging in the first batch without changing legacy callers."""
+"""Prepare fixed staging in SFA while leaving shared worker and engine code unchanged."""
 
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call
@@ -23,11 +23,15 @@ def make_worker(monkeypatch, *, sparse=True, hot_regions=((0x3000, 128),)):
     shared.transfer_engine = native
     monkeypatch.setattr(base_worker, "global_te", shared)
     monkeypatch.setattr(sfa_worker, "global_te", shared)
-    reader = SimpleNamespace(get_register_region=lambda: (STAGING_ADDRESS, STAGING_BYTES))
+    reader = SimpleNamespace(
+        get_register_region=lambda: (STAGING_ADDRESS, STAGING_BYTES),
+        _ensure_dsa_pd_mooncake_staging_tensor=MagicMock(),
+    )
     factory = MagicMock(return_value=reader)
     monkeypatch.setattr(sfa_worker, "MooncakeSFAStagingReader", factory)
     worker = sfa_worker.MooncakeSFAConnectorWorker.__new__(sfa_worker.MooncakeSFAConnectorWorker)
     worker.engine = native
+    worker._get_sfa_staging_block_lens = MagicMock(return_value=[[128]])
     worker._sfa_host_kv = (
         SimpleNamespace(
             main_group_id=0,
@@ -43,32 +47,27 @@ def make_worker(monkeypatch, *, sparse=True, hot_regions=((0x3000, 128),)):
 def test_staging_and_device_kv_share_the_first_registration(monkeypatch):
     worker, shared, native, reader, factory = make_worker(monkeypatch)
     layout = [[128]]
-    worker._prepare_transfer_buffers(layout)
     worker._register_transfer_buffers([0x1000, 0x5000], [256, 512])
     assert worker._sfa_staging_reader is reader
     factory.assert_called_once_with(native, worker._sfa_host_kv, layout)
     expected = [(0x1000, 256), (0x3000, 128), (STAGING_ADDRESS, STAGING_BYTES)]
     assert shared.registered_buffers == expected
     assert native.register_memory.call_args_list == [call(*region) for region in expected]
-    # An existing AscendStore caller with another view retains the old skip behavior.
-    shared.register_buffer([0x1000], [128])
-    assert native.register_memory.call_count == len(expected)
 
 
 def test_non_sfa_worker_never_constructs_staging(monkeypatch):
     worker, shared, native, _reader, factory = make_worker(monkeypatch, sparse=False)
-    worker._prepare_transfer_buffers([[128]])
     worker._register_transfer_buffers([0x1000], [256])
     factory.assert_not_called()
+    worker._get_sfa_staging_block_lens.assert_not_called()
     assert shared.registered_buffers == [(0x1000, 256)]
     native.register_memory.assert_called_once_with(0x1000, 256)
 
 
 def test_receiving_thread_reuses_the_prepared_reader(monkeypatch):
     worker, _shared, _native, reader, factory = make_worker(monkeypatch)
-    worker._prepare_transfer_buffers([[128]])
     worker._register_transfer_buffers([0x1000], [256])
-    worker.xfer_handshake_metadata = MagicMock(spec=sfa_worker.MooncakeTransferMetadata)
+    worker.xfer_handshake_metadata = MagicMock(spec=sfa_worker.MooncakeTransferMetadata, block_lens=[[256]])
     worker._build_recving_thread = MagicMock()
     ready = object()
     thread = worker._create_recving_thread(ready)
@@ -76,12 +75,13 @@ def test_receiving_thread_reuses_the_prepared_reader(monkeypatch):
         sfa_worker.MooncakeSFAPullRecvingThread, ready, staging_reader=reader
     )
     assert factory.call_count == 1
+    assert reader.block_len_per_addr == [[256]]
+    reader._ensure_dsa_pd_mooncake_staging_tensor.assert_called_once_with()
     thread.start.assert_not_called()
 
 
 def test_receiving_thread_requires_successful_registration(monkeypatch):
     worker, _shared, _native, _reader, _factory = make_worker(monkeypatch)
-    worker._prepare_transfer_buffers([[128]])
     worker.xfer_handshake_metadata = MagicMock(spec=sfa_worker.MooncakeTransferMetadata)
     worker._build_recving_thread = MagicMock()
     with pytest.raises(RuntimeError, match="registered before creating"):
@@ -91,7 +91,6 @@ def test_receiving_thread_requires_successful_registration(monkeypatch):
 
 def test_registration_failure_preserves_the_staging_owner(monkeypatch):
     worker, shared, native, reader, _factory = make_worker(monkeypatch)
-    worker._prepare_transfer_buffers([[128]])
     native.register_memory.return_value = -7
     with pytest.raises(RuntimeError, match="registration failed"):
         worker._register_transfer_buffers([0x1000], [256])
@@ -99,16 +98,9 @@ def test_registration_failure_preserves_the_staging_owner(monkeypatch):
     assert worker._sfa_staging_reader is reader
 
 
-def test_default_preparation_hook_has_no_effect():
-    worker = base_worker.MooncakeBaseConnectorWorker.__new__(base_worker.MooncakeBaseConnectorWorker)
-    assert worker._prepare_transfer_buffers([[128]]) is None
-    assert worker.__dict__ == {}
-
-
 def test_sfa_rejects_an_engine_registered_by_another_caller(monkeypatch):
     worker, shared, native, _reader, _factory = make_worker(monkeypatch)
     shared.register_buffer([0x9000], [64])
-    worker._prepare_transfer_buffers([[128]])
     with pytest.raises(RuntimeError, match="first engine registration"):
         worker._register_transfer_buffers([0x1000], [256])
     native.register_memory.assert_called_once_with(0x9000, 64)
@@ -117,7 +109,6 @@ def test_sfa_rejects_an_engine_registered_by_another_caller(monkeypatch):
 
 def test_sfa_rejects_overlapping_plans_before_native_registration(monkeypatch):
     worker, _shared, native, _reader, _factory = make_worker(monkeypatch)
-    worker._prepare_transfer_buffers([[128]])
     with pytest.raises(ValueError, match="regions overlap"):
         worker._register_transfer_buffers([STAGING_ADDRESS + 128], [256])
     native.register_memory.assert_not_called()
@@ -126,7 +117,6 @@ def test_sfa_rejects_overlapping_plans_before_native_registration(monkeypatch):
 @pytest.mark.parametrize("device_count", [255, 256])
 def test_sfa_limit_includes_the_staging_region(monkeypatch, device_count):
     worker, shared, native, _reader, _factory = make_worker(monkeypatch, hot_regions=())
-    worker._prepare_transfer_buffers([[128]])
     ptrs = [0x10000 + index * 4096 for index in range(device_count)]
     if device_count == 256:
         with pytest.raises(RuntimeError, match="per-process limit"):
@@ -138,20 +128,20 @@ def test_sfa_limit_includes_the_staging_region(monkeypatch, device_count):
         assert len(shared.registered_buffers) == 256
 
 
-def test_sfa_preparation_failure_does_not_register_any_buffer(monkeypatch):
+def test_sfa_allocation_failure_does_not_register_any_buffer(monkeypatch):
     worker, shared, native, _reader, factory = make_worker(monkeypatch)
     factory.side_effect = RuntimeError("allocation failed")
     with pytest.raises(RuntimeError, match="allocation failed"):
-        worker._prepare_transfer_buffers([[128]])
+        worker._register_transfer_buffers([0x1000], [256])
     native.register_memory.assert_not_called()
     assert not shared.registered_buffers
 
 
 def test_sfa_cannot_replace_a_prepared_staging_owner(monkeypatch):
     worker, _shared, _native, reader, factory = make_worker(monkeypatch)
-    worker._prepare_transfer_buffers([[128]])
+    worker._register_transfer_buffers([0x1000], [256])
     with pytest.raises(RuntimeError, match="already initialized"):
-        worker._prepare_transfer_buffers([[256]])
+        worker._register_transfer_buffers([0x1000], [256])
     assert worker._sfa_staging_reader is reader
     assert factory.call_count == 1
 
@@ -174,3 +164,27 @@ def test_reader_allocates_once_without_registering(monkeypatch):
         reader._ensure_dsa_pd_mooncake_staging_tensor()
     assert reader._dsa_pd_mooncake_staging_tensor is tensor
     register.assert_not_called()
+
+
+@pytest.mark.parametrize("kind,expected", [("plain", 2048), ("mla", 1536), ("indexer", 2048)])
+def test_private_sfa_sizing_reuses_layout_helpers(monkeypatch, kind, expected):
+    worker = sfa_worker.MooncakeSFAConnectorWorker.__new__(sfa_worker.MooncakeSFAConnectorWorker)
+    cache = SimpleNamespace(shape=(4, 128, 8), element_size=lambda: 2)
+    spec = (
+        MagicMock(spec=sfa_worker.MLAAttentionSpec)
+        if kind == "mla"
+        else MagicMock(spec=sfa_worker.AscendSFAIndexerCacheSpec)
+        if kind == "indexer"
+        else object()
+    )
+    worker.pcp_rank = worker.tp_rank = 0
+    worker.tp_size = 1
+    worker.layer_name_to_spec_index = {"local": 0, "foreign": 0}
+    worker.kvpp_layer_owners = {"foreign": 1}
+    worker.kv_cache_specs = [spec]
+    worker.kv_caches = {"local": cache, "foreign": cache}
+    monkeypatch.setattr(sfa_worker, "as_kv_cache_tensors", lambda value: (value,))
+    worker._get_shared_page_metadata = MagicMock(return_value=(0, 2048, 1536, (128, 8), 1))
+    worker._get_transfer_block_shape = lambda _spec, value: value.shape[1:]
+    assert worker._get_sfa_staging_block_lens() == [[expected]]
+    assert worker._get_shared_page_metadata.call_count == int(kind == "mla")
