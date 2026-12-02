@@ -220,3 +220,20 @@ Parameter Details
 - Unit: nanoseconds (ns)
 - Typical recommended range: 50000–100000
 - Higher values encourage threads to stay on the same CPU core
+### 5. block_size
+
+`--block-size` sets the KV-cache block size used by the paged attention allocator. It is a commonly touched engine flag, but this guide previously gave no guidance on it.
+
+**Verify the effective value before benchmarking.** Enabling prefix caching or chunked prefill can make an explicit `--block-size 32` / `--block-size 64` resolve to `128` on current `main`. Read the `block_size` label on `vllm:cache_config_info` in `/metrics` before each run so the two configurations are actually different settings (reported in [#23421](https://github.com/vllm-project/vllm-ascend/issues/23421), checked with mock configs).
+
+**Measured sensitivity.** On one 8-card Ascend deployment (TP8 + EP, W8A8 MoE; frozen hash-verified prompt set; continuous dispatch; strict 60 s windows; 5 windows per arm; warm-up discarded):
+
+| Workload | block_size=32 | block_size=64 | Change |
+| --- | --- | --- | --- |
+| Short requests, c=32 (tok/s) | 167.77 / 164.70 | 134.20 / 135.75 | -19 % |
+| 64 K prefill TTFT p50 | - | - | -0.5 % |
+| 200 K prefill TTFT p50 | - | - | +1.5 % |
+
+Caveats: the block_size=32 baseline was collected the previous day, so this is an observed difference (attribution pending), not a clean same-day A/B; absolute numbers are machine-specific, and only the direction (a cost on short requests, no measurable long-context benefit) is intended to transfer.
+
+**Recommended for.** Workloads with many short, high-concurrency requests — measure both settings under the same protocol before changing the default. The takeaway is not a global default recommendation: verify the effective value, then compare.
