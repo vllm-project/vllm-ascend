@@ -166,6 +166,8 @@ def test_thread_factory_injects_reader_and_leaves_startup_to_public_worker(monke
     reader = MagicMock()
     monkeypatch.setattr(worker_module, "MooncakeSFAStagingReader", MagicMock(return_value=reader))
     worker._build_recving_thread = MagicMock()
+    worker._prepare_transfer_buffers(worker.xfer_handshake_metadata.block_lens)
+    worker._sfa_buffers_registered = True
     ready = object()
     thread = worker._create_recving_thread(ready)
     worker._build_recving_thread.assert_called_once_with(MooncakeSFAPullRecvingThread, ready, staging_reader=reader)

@@ -38,6 +38,8 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.metadata import (
     MooncakeSFAReqMeta,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.staging import MooncakeSFAStagingReader
+from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
+from vllm_ascend.distributed.kv_transfer.utils.utils import RegisterRegions, validate_register_region_count
 
 _STAGING_DRAIN_RETRY_INTERVAL_SECONDS = 10
 
@@ -619,6 +621,14 @@ class MooncakeSFAConnectorWorker(MooncakePullConnectorWorker):
             kv_caches = self._sfa_host_kv.transfer_caches
         return kv_caches
 
+    def _prepare_transfer_buffers(self, block_lens: list[list[int]]) -> None:
+        host_kv = self._sfa_host_kv
+        if host_kv is None:
+            return
+        if getattr(self, "_sfa_staging_reader", None) is not None:
+            raise RuntimeError("Mooncake SFA buffers are already initialized; restart the worker to replace them")
+        self._sfa_staging_reader = MooncakeSFAStagingReader(self.engine, host_kv, block_lens)
+
     def _register_transfer_buffers(self, ptrs: list[int], lengths: list[int]) -> None:
         """Select physical regions to register without changing wire metadata."""
         # Manager-owned Host KV is not an HBM READ destination. Keep its
@@ -630,7 +640,23 @@ class MooncakeSFAConnectorWorker(MooncakePullConnectorWorker):
         ]
         if self._sfa_host_kv is not None:
             device_regions = list(dict.fromkeys([*device_regions, *self._sfa_host_kv.device_register_regions()]))
+            reader = self._sfa_staging_reader
+            device_regions.append(reader.get_register_region())
+            device_regions = list(dict.fromkeys(device_regions))
+            # A complete SFA plan must be disjoint before it reaches the native engine.
+            ordered = sorted(device_regions)
+            if any(ptr + length > following for (ptr, length), (following, _) in zip(ordered, ordered[1:])):
+                raise ValueError("Mooncake SFA physical registration regions overlap")
+            validate_register_region_count(
+                RegisterRegions([ptr for ptr, _ in device_regions], [length for _, length in device_regions])
+            )
         super()._register_transfer_buffers([ptr for ptr, _ in device_regions], [length for _, length in device_regions])
+        if self._sfa_host_kv is not None and not set(device_regions).issubset(set(global_te.registered_buffers)):
+            # The shared engine intentionally ignores calls after its first batch.
+            # Fail before publishing metadata if another caller registered first.
+            raise RuntimeError("Mooncake SFA KV and staging buffers must be included in the first engine registration")
+        if self._sfa_host_kv is not None:
+            self._sfa_buffers_registered = True
 
     def _create_recving_thread(self, ready_event: threading.Event) -> MooncakeSFAPullRecvingThread:
         host_kv = self._sfa_host_kv
@@ -639,11 +665,9 @@ class MooncakeSFAConnectorWorker(MooncakePullConnectorWorker):
         metadata = self.xfer_handshake_metadata
         if not isinstance(metadata, MooncakeTransferMetadata):
             raise RuntimeError("Mooncake KV caches were registered without transfer metadata")
-        reader = MooncakeSFAStagingReader(
-            self.engine,
-            host_kv,
-            metadata.block_lens,
-        )
+        if not getattr(self, "_sfa_buffers_registered", False):
+            raise RuntimeError("Mooncake SFA buffers must be registered before creating the receiving thread")
+        reader = self._sfa_staging_reader
         self._sfa_pd_state = MooncakeSFAPDState(host_kv.main_group_id)
         return self._build_recving_thread(MooncakeSFAPullRecvingThread, ready_event, staging_reader=reader)
 

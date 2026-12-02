@@ -390,6 +390,9 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         if ptrs:
             global_te.register_buffer(ptrs, lengths)
 
+    def _prepare_transfer_buffers(self, block_lens: list[list[int]]) -> None:
+        """Let specialized workers allocate buffers before the first registration."""
+
     def get_handshake_metadata(self) -> KVConnectorHandshakeMetadata | None:
         """Return the registered cache descriptor for either transfer mode."""
         return self.xfer_handshake_metadata
@@ -692,6 +695,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
 
         register_regions = collect_configured_register_regions(self.kv_cache_config, kv_caches)
         validate_register_region_count(register_regions)
+        self._prepare_transfer_buffers(block_lens_per_layer)
         self._register_transfer_buffers(register_regions.ptrs, register_regions.lengths)
 
         transfer_metadata = MooncakeTransferMetadata(
