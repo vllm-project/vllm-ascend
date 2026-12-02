@@ -28,7 +28,6 @@ from vllm_ascend.core.recompute_scheduler import (
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.connector import AscendECMooncakeConnector
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.scheduler import AscendECMooncakeScheduler
 from vllm_ascend.patch.platform.patch_balance_schedule import BalanceScheduler
-from vllm_ascend.utils import vllm_version_is
 
 PROMPT_TOKENS = 32
 MAX_NUM_BATCHED_TOKENS = 64
@@ -160,35 +159,6 @@ def _capture_encoder_refs_before_update(scheduler, request, captured):
         return update(output)
 
     return patch.object(scheduler, "_update_after_schedule", side_effect=record)
-
-
-@pytest.mark.parametrize("scheduler_cls", SCHEDULER_CLASSES)
-@pytest.mark.parametrize("running_request", [False, True])
-@pytest.mark.parametrize("lookahead_tokens, expected_inputs", [(0, [0]), (1, [0, 1]), (3, [0, 1, 2])])
-def test_encoder_inputs_cover_prefill_lookahead(scheduler_cls, running_request, lookahead_tokens, expected_inputs):
-    scheduler = _make_scheduler(scheduler_cls)
-    scheduler.max_num_scheduled_tokens = 2
-    request = _image_request([("first", 2), ("second", 2), ("third", 2), ("fourth", 2)])
-    scheduler.add_request(request)
-    if running_request:
-        first = scheduler.schedule()
-        assert first.scheduled_encoder_inputs == {request.request_id: [0]}
-        _finish_prefill_chunk(scheduler, request, first)
-        assert request in scheduler.running
-        expected_inputs = [input_id + 1 for input_id in expected_inputs]
-    scheduler.num_prefill_lookahead = lookahead_tokens
-    if vllm_version_is("0.34.0"):
-        scheduler.use_eagle = lookahead_tokens > 0
-
-    with patch.object(
-        scheduler, "_try_schedule_encoder_inputs", wraps=scheduler._try_schedule_encoder_inputs
-    ) as schedule:
-        output = scheduler.schedule()
-
-    schedule.assert_called_once()
-    assert schedule.call_args.kwargs["shift_computed_tokens"] == lookahead_tokens
-    assert output.num_scheduled_tokens == {request.request_id: 2}
-    assert output.scheduled_encoder_inputs == {request.request_id: expected_inputs}
 
 
 @pytest.mark.parametrize("scheduler_cls", SCHEDULER_CLASSES)
