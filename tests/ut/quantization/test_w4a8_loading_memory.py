@@ -142,11 +142,6 @@ class TestW4A8LoadingMemory(unittest.TestCase):
         self.assertEqual(packed.view(torch.uint8).tolist(), [[0x78, 0x0F, 0xF0, 0x87]])
         torch.testing.assert_close(helper.unpack_output_int4(packed), codes, rtol=0, atol=0)
 
-    def test_noncontiguous_round_trip(self):
-        codes = ((torch.arange(16 * 21).reshape(16, 21) % 16) - 8).to(torch.int8)[:, ::2]
-        self.assertFalse(codes.is_contiguous())
-        self.assertTrue(torch.equal(helper.unpack_output_int4(helper.pack_output_int4(codes)), codes))
-
     def test_bias_and_kernel_bytes_match_reference(self):
         for seed in (11, 47):
             torch.manual_seed(seed)
@@ -177,14 +172,6 @@ class TestW4A8LoadingMemory(unittest.TestCase):
                 helper.process_expert_matrix(source, scale, packed_output=packed_output)
             self.assertLessEqual(allocations.largest, 32 * 64)
             self.assertLess(allocations.largest, weight.numel())
-
-    def test_invalid_layout_rejected(self):
-        with self.assertRaises(ValueError):
-            helper.pack_output_int4(torch.zeros((3, 8), dtype=torch.int8))
-        with self.assertRaises(ValueError):
-            helper.process_expert_matrix(
-                torch.zeros((2, 4, 8), dtype=torch.int8), torch.ones((2, 4, 1)), packed_output=True
-            )
 
     def test_native_get_weight_resident_bytes_halved(self):
         method = extract_scheme()

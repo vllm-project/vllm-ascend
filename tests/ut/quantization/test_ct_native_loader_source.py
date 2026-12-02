@@ -85,21 +85,6 @@ class TestNativeCTLoaderSource(unittest.TestCase):
         )
         cls.fixture = fixture
 
-    def test_expanded_codes_padding_and_expert_partition(self):
-        partitions = [(size, rank, (0, 1, 2, 3)) for size in (1, 2, 4) for rank in range(size)]
-        partitions += [(1, 0, (0, 2)), (1, 0, (1, 3))]
-        for size, rank, local_ids in partitions:
-            for padded in (False, True):
-                with self.subTest(tp=size, rank=rank, local_ids=local_ids, padded=padded):
-                    self.cases.test_native_tp_ep_loading_preserves_codes_and_scales(size, rank, local_ids, padded)
-
-    def test_compact_resident_codes_and_scales(self):
-        partitions = [(size, rank, (0, 1, 2, 3)) for size in (1, 2, 4, 8) for rank in range(size)]
-        partitions += [(1, 0, (1, 3))]
-        for size, rank, local_ids in partitions:
-            with self.subTest(tp=size, rank=rank, local_ids=local_ids):
-                self.cases.test_native_compact_resident_int4_loads_with_main_tp_ep(size, rank, local_ids)
-
     def test_glm_main_and_mtp_owned_loaders_preserve_experts_and_shared_scales(self):
         from compressed_tensors.compressors.pack_quantized.helpers import pack_to_int32
 

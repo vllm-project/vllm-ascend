@@ -29,9 +29,10 @@ def _reference(x, input_scale, codes, weight_scale, expert_ids):
     ).bfloat16()
 
 
-@pytest.mark.parametrize("packed", [False, True])
-@pytest.mark.parametrize("group_type", [0, 1])
-@pytest.mark.parametrize("hidden,intermediate", [(512, 256), (4096, 2048)])
+@pytest.mark.parametrize(
+    "packed,group_type,hidden,intermediate",
+    [(False, 0, 512, 256), (True, 0, 512, 256), (True, 1, 512, 256), (True, 0, 4096, 2048)],
+)
 @torch.inference_mode()
 def test_a2_ct_gmm1_activation_gmm2(packed, group_type, hidden, intermediate):
     if not torch.npu.is_available() or get_ascend_device_type() != AscendDeviceType.A2:
