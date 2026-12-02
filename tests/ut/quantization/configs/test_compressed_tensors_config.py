@@ -79,6 +79,17 @@ class TestAscendCompressedTensorsQuanType(TestBase):
         result = self.config._detect_quant_type(weight, None, None)
         self.assertEqual(result, "W4A16")
 
+    def test_create_w4a16_scheme_forwards_group_size(self):
+        from compressed_tensors.quantization import QuantizationType
+
+        weight = self._make_weight_quant(num_bits=4, strategy="group", dynamic=False, symmetric=True, group_size=128)
+        weight.type = QuantizationType.INT
+        with patch("vllm_ascend.quantization.methods.get_scheme_class") as get_scheme_class:
+            result = self.config._create_scheme_for_layer_type(weight, None, None, "moe")
+        get_scheme_class.assert_called_once_with("W4A16", "moe")
+        get_scheme_class.return_value.assert_called_once_with(group_size=128)
+        self.assertIs(result, get_scheme_class.return_value.return_value)
+
     def test_detect_mxfp4_dynamic(self):
         weight = self._make_mx_quant(num_bits=4, dynamic=False)
         input_q = self._make_mx_quant(num_bits=4, dynamic=True)
