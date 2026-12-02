@@ -470,6 +470,7 @@ def test_gbsa_prepared_metadata_keeps_512_explicit_groups(monkeypatch, tail):
     assert seen[0][0] == (2, 1, 512)
     assert seen[0][1].tolist() == [[512], [512]]
 
+
 def test_graph_query_offsets_slice_oversized_buffer_and_register_mtp(monkeypatch):
     adapter_cls, calls = _load_adapter(monkeypatch)
     target = AscendQwen4ExpQSAAttention()
