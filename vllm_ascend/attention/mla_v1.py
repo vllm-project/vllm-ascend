@@ -1517,10 +1517,7 @@ class AscendMLAImpl(MLAAttentionImpl):
             getattr(self, "is_pcp_decode_sharded", False)
             and self.support_fp8_attention
             and not self.is_draft_model
-            and not self.use_dcp
-            and self.num_kv_heads == 1
             and config.kv_transfer_config is None
-            and not self.use_flashmla
             and getattr(attn_module, "indexer", None) is None
             and isinstance(cache_spec, MLAAttentionSpec)
             and cache_spec.dtype == torch.bfloat16
@@ -3685,11 +3682,9 @@ class AscendMLAImpl(MLAAttentionImpl):
                 indices[:decode_rows],
                 quantize_query=False,
             )
-            heads = self._prolog_v3_weights["num_heads"]
             if decode:
-                q = query.view(decode_rows, heads, self.kv_lora_rank)[:decode, : self.num_heads]
-                q_rope = query_rope.view(decode_rows, heads, self.qk_rope_head_dim)[:decode, : self.num_heads]
-                decode_result = DecodeMLAPreprocessResult(q, q_rope, kv_cache[0], kv_cache[1])
+                q, q_rope = self._unpack_prolog_decode_q(query, query_rope, decode_rows)
+                decode_result = DecodeMLAPreprocessResult(q[:decode], q_rope[:decode], kv_cache[0], kv_cache[1])
 
         if decode_rows < rows:
             # Native projections operate on the prefill suffix and its padding.
