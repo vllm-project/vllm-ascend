@@ -546,11 +546,19 @@ class WeightSwitchMixin:
 
     @staticmethod
     def wait_weight_all_gather(state: WeightSwitchState) -> None:
+        first_error: Exception | None = None
         try:
             for handle in state.handles:
-                handle.wait()
+                try:
+                    handle.wait()
+                except Exception as exc:
+                    # Later collectives may still own their output buffers.
+                    if first_error is None:
+                        first_error = exc
         finally:
             state.handles.clear()
+        if first_error is not None:
+            raise first_error
 
     def switch_weight(
         self,
