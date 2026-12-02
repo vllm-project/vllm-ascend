@@ -547,7 +547,8 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             return out, None
         return (
             self._select(
-                query[:num_tokens] if pcp_active else query,
+                # Shared projections can retain TP padding even without PCP.
+                query[:num_tokens],
                 compressed_metadata,
                 out,
                 main_key=main_key,

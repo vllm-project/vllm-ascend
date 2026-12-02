@@ -77,6 +77,42 @@ def test_indexer_accepts_main_packed_inputs_without_fused_preparation() -> None:
     torch.testing.assert_close(gate, torch.full_like(gate, 7.0))
 
 
+@pytest.mark.parametrize("num_tokens,padded_rows", [(1, 8), (7, 8), (32, 32)])
+@pytest.mark.parametrize("pcp_active", [False, True])
+def test_indexer_trims_shared_projection_padding(num_tokens, padded_rows, pcp_active) -> None:
+    layer = qsa.AscendQSAIndexer.__new__(qsa.AscendQSAIndexer)
+    torch.nn.Module.__init__(layer)
+    metadata = SimpleNamespace(num_actual_tokens=num_tokens, pcp_context=object() if pcp_active else None)
+    layer._metadata = Mock(return_value=(metadata, metadata))
+    layer.skip_topk = False
+    layer.project_qk = Mock(side_effect=AssertionError("Shared projection must be reused"))
+    layer._update_and_compress = Mock()
+    query = torch.arange(padded_rows * 128, dtype=torch.float32).reshape(padded_rows, 1, 128)
+    keys = torch.empty_like(query)
+    selected = torch.empty((num_tokens, 3), dtype=torch.int32)
+
+    def select(live_query, compressed_metadata, out, **kwargs):
+        assert compressed_metadata is metadata and out is selected
+        assert live_query.shape[0] == out.shape[0] == num_tokens
+        torch.testing.assert_close(live_query, query[:num_tokens])
+        assert live_query.data_ptr() == query.data_ptr()
+        return out
+
+    layer._select = Mock(side_effect=select)
+    indices, main_outputs = layer(
+        torch.empty(padded_rows, 8),
+        torch.arange(padded_rows),
+        selected,
+        attn=object(),
+        projected_index_query=query,
+        projected_index_key=keys,
+    )
+    assert indices is selected and main_outputs is None
+    layer.project_qk.assert_not_called()
+    layer._update_and_compress.assert_called_once()
+    layer._select.assert_called_once()
+
+
 @pytest.mark.parametrize("axes", [1, 3])
 def test_indexer_rotary_passes_full_cache_and_strided_positions(monkeypatch, axes) -> None:
     layer = qsa.AscendQSAIndexer.__new__(qsa.AscendQSAIndexer)
