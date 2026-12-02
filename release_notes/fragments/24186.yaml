@@ -1,0 +1,9 @@
+pr: 24186
+entries:
+  - category: performance
+    hardware: [A3, A5]
+    model: Kimi-K3.1-Pro
+    text: >-
+      With HiSparse and `FULL_DECODE_ONLY`, Kimi K3.1 now prepares shared
+      request metadata once per compatible KDA cache layout at each decode
+      step, avoiding repeated CPU work across cache groups.

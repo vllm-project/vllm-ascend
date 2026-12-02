@@ -69,12 +69,18 @@ def _partition_gdn_groups(attn_groups: list[list[AttentionGroup]]):
             # These hooks run inside the common build and need the complete layer map.
             if callable(getattr(builder, "prepare_step_metadata", None)):
                 return attn_groups, []
-            if isinstance(builder, AscendGDNAttentionMetadataBuilder) and builder.supports_update_block_table:
+            updater = getattr(builder, "graph_state_updater", None)
+            # Kimi KDA reuses metadata by binding its persistent block table directly.
+            if (
+                isinstance(builder, AscendGDNAttentionMetadataBuilder)
+                and builder.supports_update_block_table
+                and updater is not None
+            ):
                 key = (group.kv_cache_spec, type(builder))
                 if key in leaders:
                     followers.append((group_id, group, builder, leaders[key]))
                     continue
-                leaders[key] = (group.layer_names[0], builder.graph_state_updater)
+                leaders[key] = (group.layer_names[0], updater)
             retained.append(group)
         build_groups.append(retained)
     return build_groups, followers
@@ -585,6 +591,11 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             pcp_context=pcp_context,
             full_graph_mode=cudagraph_mode == CUDAGraphMode.FULL,
             for_cudagraph_capture=for_capture,
+            # This path uses one request order and the same gathered table storage
+            # for capture and replay. PCP supplies separate global request metadata.
+            reuse_block_table_metadata=(
+                (for_capture or cudagraph_mode == CUDAGraphMode.FULL) and max_query_len <= 1 and pcp_context is None
+            ),
         )
         graph_writes: dict[GDNGraphStateUpdater, list] = {}
         for group_id, group, builder, (first_layer, updater) in followers:
