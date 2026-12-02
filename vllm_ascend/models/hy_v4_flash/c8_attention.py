@@ -11,7 +11,10 @@ from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, dequantize_c8_rows
 
-from .attention_ops import sparse_lengths, window_indices
+from .attention_ops import C8_PREFILL_MAX_HEADS, sparse_lengths, window_indices
+
+def supports_c8_prefill_heads(num_heads: int) -> bool:
+    return num_heads > 0
 
 
 def attend_early(query, packed, selected, seq_len, sink, scale):
@@ -19,12 +22,16 @@ def attend_early(query, packed, selected, seq_len, sink, scale):
     positions = selected.masked_fill(selected < 0, seq_len)
     visible = torch.zeros((query.size(0), seq_len + 1), dtype=torch.bool, device=query.device)
     visible.scatter_(1, positions, True)
-    logits = torch.matmul(query.float().transpose(0, 1), key.transpose(0, 1)) * scale
-    logits.masked_fill_(~visible[:, :-1], -torch.inf)
-    sink_logits = sink[:, None, None].expand(-1, query.size(0), 1)
-    probs = torch.cat((logits, sink_logits), dim=-1).softmax(-1)[..., :-1]
-    context = torch.matmul(probs, key[:, :512])
-    return context.transpose(0, 1).contiguous().to(query.dtype)
+    outputs = []
+    # Keep the logits bounded for the compact prefix as well.
+    for q, s in zip(query.split(C8_PREFILL_MAX_HEADS, dim=1), sink.split(C8_PREFILL_MAX_HEADS)):
+        logits = torch.matmul(q.float().transpose(0, 1), key.transpose(0, 1)) * scale
+        logits.masked_fill_(~visible[:, :-1], -torch.inf)
+        sink_logits = s[:, None, None].expand(-1, q.size(0), 1)
+        probs = torch.cat((logits, sink_logits), dim=-1).softmax(-1)[..., :-1]
+        context = torch.matmul(probs, key[:, :512])
+        outputs.append(context.transpose(0, 1).contiguous().to(query.dtype))
+    return outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=1)
 
 
 # Sequence length and head strides may change with every prefill chunk.
@@ -125,6 +132,10 @@ def attend_compact_c8(query, packed, selected, sink, scale):
 
 
 BANDED_HEADS = 16
+BANDED_FUSED_HEADS = 4 * BANDED_HEADS
+BANDED_MIN_QUERIES = 512
+BANDED_MAX_QUERIES = 4096
+C8_DENSE_NATIVE_HEADS = 32
 
 
 def _pack_c8_pages(cache, block_table, block_size, num_pages):
@@ -142,11 +153,33 @@ def _pack_c8_pages(cache, block_table, block_size, num_pages):
 
 
 def attend_c8_v2(query, cache, block_table, block_size, selected, seq_len, sink, scale, *, compact_prefix):
-    # HY4 appends indexer state to each C8 row. Pack only the request's
-    # allocated pages, in logical order, once for the query chunk.
+    # The native paging layout requires a dense C8 row. HY4 caches with
+    # appended state need packing, shared by all head groups in this chunk.
     num_pages = (seq_len + block_size - 1) // block_size
-    packed = _pack_c8_pages(cache, block_table, block_size, num_pages)
-    packed = packed.view(num_pages, block_size, 1, C8_ROW_BYTES).view(torch.float8_e4m3fn)
+    dense_shape = (
+        query.size(0) - compact_prefix >= 512 and query.size(2) == 576 and selected.size(-1) == 2048
+    )
+    direct_paged = (
+        not dense_shape
+        and not compact_prefix
+        and cache.ndim == 2
+        and cache.dtype == torch.uint8
+        and cache.size(-1) == C8_ROW_BYTES
+        and cache.is_contiguous()
+        and cache.device == query.device
+        and block_table.ndim == 1
+        and block_table.dtype == torch.int32
+        and block_table.is_contiguous()
+        and block_table.device == cache.device
+        and block_size > 0
+        and cache.size(0) % block_size == 0
+        and 0 < num_pages <= block_table.numel()
+    )
+    if direct_paged:
+        packed = cache.view(-1, block_size, 1, C8_ROW_BYTES).view(torch.float8_e4m3fn)
+    else:
+        packed = _pack_c8_pages(cache, block_table, block_size, num_pages)
+        packed = packed.view(num_pages, block_size, 1, C8_ROW_BYTES).view(torch.float8_e4m3fn)
     context = []
     if compact_prefix:
         early_kv_len = seq_len - query.size(0) + compact_prefix
@@ -158,56 +191,66 @@ def attend_c8_v2(query, cache, block_table, block_size, selected, seq_len, sink,
     if compact_prefix < query.size(0):
         from cann_ops_transformer import kv_quant_sparse_flash_attention
 
-        query = query[compact_prefix:].contiguous()
+        query = query[compact_prefix:]
         indices = selected[compact_prefix:].to(torch.int32).unsqueeze(1).contiguous()
-        if query.shape[0] >= 512 and query.shape[1:] in ((8, 576), (16, 576)) and indices.shape[-1] == 2048:
-            # The page gather already placed every requested C8 row in logical
-            # order. Truncate the last page and let the kernel index that view.
-            dense_kv = packed.reshape(-1, 1, C8_ROW_BYTES)[:seq_len].unsqueeze(0)
+        native_dense = dense_shape and (
+            query.device.type == "npu"
+            and query.dtype == torch.bfloat16
+            and sink.dtype == torch.float32
+            and query.size(0) <= BANDED_MAX_QUERIES
+            and is_950()
+        )
+        max_heads = C8_DENSE_NATIVE_HEADS if native_dense else C8_PREFILL_MAX_HEADS
+        dense_kv = packed.view(-1, 1, C8_ROW_BYTES)[:seq_len].unsqueeze(0) if dense_shape else None
+        paged_layout = None
+        outputs = []
+        head_start = 0
+        while head_start < query.size(1):
+            remaining = query.size(1) - head_start
+            # Use full native groups and pass the final group to the existing
+            # paged layout when its head count is ineligible for dense BSND.
+            heads = max_heads if remaining >= max_heads else min(remaining, C8_PREFILL_MAX_HEADS)
+            use_dense = dense_kv is not None and heads in (8, 16, max_heads)
+            head_stop = head_start + heads
+            q = query[:, head_start:head_stop].contiguous()
+            if use_dense:
+                kv = dense_kv
+                layout = dict(layout_query="BSND", layout_kv="BSND")
+            else:
+                if paged_layout is None:
+                    compact_table, query_ends, kv_lengths = sparse_lengths(
+                        num_pages, query.size(0), seq_len, query.device
+                    )
+                    paged_layout = dict(
+                        layout_query="TND",
+                        layout_kv="PA_BSND",
+                        block_table=block_table[:num_pages].view(1, -1) if direct_paged else compact_table,
+                        actual_seq_lengths_query=query_ends,
+                        actual_seq_lengths_kv=kv_lengths,
+                    )
+                kv = packed
+                layout = paged_layout
             partial, _, _ = kv_quant_sparse_flash_attention(
-                query.unsqueeze(0),
-                dense_kv,
-                dense_kv,
-                indices.unsqueeze(0),
+                q.unsqueeze(0) if use_dense else q,
+                kv,
+                kv,
+                indices.unsqueeze(0) if use_dense else indices,
                 scale,
                 2,
                 2,
                 sparse_block_size=1,
-                layout_query="BSND",
-                layout_kv="BSND",
                 sparse_mode=0,
                 attention_mode=2,
                 quant_scale_repo_mode=1,
                 tile_size=128,
                 rope_head_dim=64,
-                sinks=sink.contiguous(),
+                sinks=sink[head_start:head_stop].contiguous(),
+                **layout,
             )
-            context.append(partial.squeeze(0))
-            return torch.cat(context, dim=0) if len(context) > 1 else context[0]
-        compact_table, query_ends, kv_lengths = sparse_lengths(num_pages, query.size(0), seq_len, query.device)
-        partial, _, _ = kv_quant_sparse_flash_attention(
-            query,
-            packed,
-            packed,
-            indices,
-            scale,
-            2,
-            2,
-            block_table=compact_table,
-            actual_seq_lengths_query=query_ends,
-            actual_seq_lengths_kv=kv_lengths,
-            sparse_block_size=1,
-            layout_query="TND",
-            layout_kv="PA_BSND",
-            sparse_mode=0,
-            attention_mode=2,
-            quant_scale_repo_mode=1,
-            tile_size=128,
-            rope_head_dim=64,
-            sinks=sink.contiguous(),
-        )
-        context.append(partial)
-    return torch.cat(context, dim=0) if len(context) > 1 else context[0]
+            outputs.append(partial.squeeze(0) if use_dense else partial)
+            head_start = head_stop
+        context.append(outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=1))
+    return context[0] if len(context) == 1 else torch.cat(context, dim=0)
 
 
 @lru_cache(maxsize=32)
@@ -248,9 +291,9 @@ def supports_banded_window(query, sink, window):
         and query.dtype == torch.bfloat16
         and query.ndim == 3
         and query.shape[-1] == 576
-        and 512 <= query.shape[0] <= 4096
+        and BANDED_MIN_QUERIES <= query.shape[0] <= BANDED_MAX_QUERIES
         and window == 512
-        and query.shape[1] in (BANDED_HEADS, 2 * BANDED_HEADS)
+        and query.shape[1] >= BANDED_HEADS
         and sink.dtype == torch.float32
         and sink.shape == (query.shape[1],)
         and is_950()
@@ -269,8 +312,12 @@ def _attend_c8_banded(query, cache, block_table, block_size, seq_len, sink, scal
     fused_sink = needs_sink_correction and HAS_TRITON and query.device.type == "npu"
     if fused_sink:
         output = query.new_empty((query.size(0), query.size(1), 512))
-    group_heads = query.size(1) if fused_sink else BANDED_HEADS
-    for head_start in range(0, query.size(1), group_heads):
+    head_start = 0
+    while head_start < query.size(1):
+        remaining = query.size(1) - head_start
+        group_heads = BANDED_HEADS
+        if fused_sink:
+            group_heads = next(size for size in (BANDED_FUSED_HEADS, 2 * BANDED_HEADS, BANDED_HEADS) if size <= remaining)
         heads = slice(head_start, head_start + group_heads)
         result, row_max, row_sum, *_ = torch_npu.npu_fusion_attention(
             query[:, heads].contiguous().unsqueeze(0),
@@ -288,6 +335,7 @@ def _attend_c8_banded(query, cache, block_table, block_size, seq_len, sink, scal
         context = result.squeeze(0)
         if fused_sink:
             _write_window_output(context, row_max, row_sum, sink, output, head_start)
+            head_start = heads.stop
             continue
         if needs_sink_correction:
             # The BSND kernel on 950DT returns window-only probabilities for
@@ -296,33 +344,45 @@ def _attend_c8_banded(query, cache, block_table, block_size, seq_len, sink, scal
             window_weight = torch.sigmoid(log_partition.transpose(0, 1) - sink[heads])
             context = (context.float() * window_weight.unsqueeze(-1)).to(context.dtype)
         outputs.append(context)
+        head_start = heads.stop
     if fused_sink:
         return output
     return outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=1)
 
 
 def attend_c8_window(query, cache, block_table, block_size, seq_len, sink, scale, *, window):
-    """Attend to a full causal window for every query, using only the needed cache pages."""
+    """Attend to full causal windows, limiting each launch to its local KV pages."""
+    if query.size(0) <= BANDED_MAX_QUERIES:
+        return _attend_c8_window_chunk(query, cache, block_table, block_size, seq_len, sink, scale, window)
+    contexts = []
+    start = seq_len - query.size(0)
+    for q in query.split(BANDED_MAX_QUERIES):
+        start += q.size(0)
+        contexts.append(_attend_c8_window_chunk(q, cache, block_table, block_size, start, sink, scale, window))
+    return torch.cat(contexts, dim=0)
+
+
+def _attend_c8_window_chunk(query, cache, block_table, block_size, seq_len, sink, scale, window):
     first_query = seq_len - query.size(0)
     first_page = (first_query - window + 1) // block_size
     page_offset = first_page * block_size
     first_index = first_query - window + 1 - page_offset
     window_kv_len = seq_len - page_offset
+    banded = None
     if first_page >= 0 and supports_banded_window(query, sink, window):
-        return _attend_c8_banded(
-            query,
-            cache,
-            block_table[first_page:],
-            block_size,
-            window_kv_len,
-            sink,
-            scale,
-            window,
+        num_heads = query.size(1) // BANDED_HEADS * BANDED_HEADS
+        banded = _attend_c8_banded(
+            query[:, :num_heads], cache, block_table[first_page:], block_size, window_kv_len,
+            sink[:num_heads], scale, window,
         )
+        if num_heads == query.size(1):
+            return banded
+        query = query[:, num_heads:]
+        sink = sink[num_heads:]
     # Each row has exactly window valid entries. This avoids the unsupported
     # varying effective index width of the C8 kernel at the beginning of a sequence.
     selected = window_indices(first_index, query.size(0), window, query.device)
-    return attend_c8_v2(
+    paged = attend_c8_v2(
         query,
         cache,
         block_table[first_page:],
@@ -333,3 +393,4 @@ def attend_c8_window(query, cache, block_table, block_size, seq_len, sink, scale
         scale,
         compact_prefix=0,
     )
+    return paged if banded is None else torch.cat((banded, paged), dim=1)
