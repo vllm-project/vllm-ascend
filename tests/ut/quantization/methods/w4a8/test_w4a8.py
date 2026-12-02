@@ -6,7 +6,6 @@ import regex as re
 import torch
 
 from tests.ut.base import TestBase
-from tests.ut.quantization.conftest_quantization import identity
 from vllm_ascend.quantization.methods.base import PreparedLinearInput
 from vllm_ascend.quantization.methods.w4a8.w4a8 import (
     AscendW4A8DynamicFusedMoEMethod,
@@ -190,7 +189,7 @@ class TestAscendW4A8DynamicFusedMoEMethod(TestBase):
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8.torch_npu.npu_format_cast")
     @patch("torch.Tensor.npu", new=lambda self: self, create=True)
     def test_process_weights_after_loading(self, mock_format_cast):
-        mock_format_cast.side_effect = identity
+        mock_format_cast.side_effect = lambda weight, *args, **kwargs: weight.clone()
         layer = self.build_layer()
         self.quant_method.process_weights_after_loading(layer)
         self.assertEqual(mock_format_cast.call_count, 2)
@@ -216,7 +215,7 @@ class TestAscendW4A8DynamicFusedMoEMethod(TestBase):
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8.torch_npu.npu_format_cast")
     @patch("torch.Tensor.npu", new=lambda self: self, create=True)
     def test_process_weights_after_loading_compressed_tensors(self, mock_format_cast):
-        mock_format_cast.side_effect = identity
+        mock_format_cast.side_effect = lambda weight, *args, **kwargs: weight.clone()
         self.quant_method.quant_method = COMPRESSED_TENSORS_METHOD
         layer = self.build_layer_compressed_tensors()
         self.quant_method.process_weights_after_loading(layer)
@@ -309,7 +308,7 @@ class TestAscendW4A8DynamicFusedMoEMethod(TestBase):
         # run before the per-expert lists were built, so every element came from
         # clone()ing an internal-format tensor, which Ascend 950 rejects with
         # "current operator ... ::clone do not support internal format".
-        mock_format_cast.side_effect = identity
+        mock_format_cast.side_effect = lambda weight, *args, **kwargs: weight.clone()
         self.quant_method.use_expert_weight_list = False
         layer = self.build_layer()
         self.quant_method.process_weights_after_loading(layer)
@@ -329,7 +328,7 @@ class TestAscendW4A8DynamicFusedMoEMethod(TestBase):
     @patch("torch.Tensor.npu", new=lambda self: self, create=True)
     def test_expert_weight_lists_are_cast_per_expert(self, mock_format_cast):
         # The EPLB path builds weight_list the same way; it must clone ND tensors too.
-        mock_format_cast.side_effect = identity
+        mock_format_cast.side_effect = lambda weight, *args, **kwargs: weight.clone()
         self.quant_method.use_expert_weight_list = True
         layer = self.build_layer()
         self.quant_method.process_weights_after_loading(layer)

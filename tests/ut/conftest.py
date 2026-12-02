@@ -51,9 +51,7 @@ if not _npu_available:
     torch_npu.__path__ = []
     torch_npu.npu = MagicMock()  # type: ignore[attr-defined]
     torch_npu.npu_fusion_attention = MagicMock()  # type: ignore[attr-defined]
-    # A real format cast materialises a new buffer; the mock must copy as well, so tests
-    # that rely on per-expert lists owning their storage keep exercising that property.
-    torch_npu.npu_format_cast = MagicMock(side_effect=lambda weight, fmt, **kwargs: weight.clone())  # type: ignore[attr-defined]
+    torch_npu.npu_format_cast = MagicMock(side_effect=lambda weight, fmt, **kwargs: weight)  # type: ignore[attr-defined]
     torch_npu._C = MagicMock()  # type: ignore[attr-defined]
     torch_npu._C._NPUTaskGroupHandle = MagicMock
     # Note: Assign missing attributes with values from real scenarios
