@@ -30,7 +30,7 @@ from zmq.constants import SocketOption, SocketType
 from zmq.error import Again, ZMQError
 from zmq.sugar.context import Context
 
-from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
+from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolSpec, is_circular_kv_cache_spec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import (
     MooncakeBaseConnectorWorker,
     get_indexer_replication_size,
@@ -469,6 +469,8 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             if replication_size > 1:
                 local_size = 1
             if pp.indexer_replication_sizes[index] > 1:
+                if isinstance(spec, AscendIndexerKPoolSpec):
+                    raise ValueError("Mooncake P/D requires the same GLM KPool cache layout on both endpoints.")
                 remote_size = 1
         return local_size, remote_size
 

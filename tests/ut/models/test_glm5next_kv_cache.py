@@ -316,8 +316,8 @@ def test_model_cache_layers_publish_source_compatible_specs(dtype, lookahead):
         )
 
     indexer_spec = indexer.get_kv_cache_spec(None)
-    assert indexer_spec.dcp_replication_size == 1
-    assert indexer.get_kv_cache_spec(current_config) == replace(indexer_spec, dcp_replication_size=2)
+    assert indexer_spec.dcp_sharded
+    assert indexer.get_kv_cache_spec(current_config) == indexer_spec
     state_spec = state.get_kv_cache_spec(None)
     assert len(indexer.kv_cache) == len(state.kv_cache) == 2
     assert isinstance(indexer_spec, AscendIndexerKPoolSpec)

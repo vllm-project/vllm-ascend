@@ -46,7 +46,7 @@ def make_glm53_plan(layer_offset=0, *, use_recoverssm=False, dcp_size=1):
     for name, spec in make_specs(pool=4).items():
         parts = name.split(".")
         parts[2] = str(int(parts[2]) + layer_offset)
-        if dcp_size > 1 and name.endswith(".indexer.k_cache"):
+        if name.endswith(".indexer.k_cache"):
             spec = AscendIndexerKPoolSpec(
                 block_size=spec.block_size,
                 num_kv_heads=spec.num_kv_heads,
@@ -54,7 +54,6 @@ def make_glm53_plan(layer_offset=0, *, use_recoverssm=False, dcp_size=1):
                 dtype=spec.dtype,
                 model_version=spec.model_version,
                 tokens_per_state=4,
-                dcp_replication_size=dcp_size,
                 indexes_kv_by_block_stride=True,
             )
         if isinstance(spec, MambaSpec):
@@ -111,7 +110,7 @@ def make_glm53_caches(plan):
                 if isinstance(spec, AscendIndexerKPoolTailSpec):
                     shape = (2, 4, 128)
                 elif "k_cache" in name:
-                    shape = (128 * getattr(spec, "dcp_replication_size", 1), 1, 128)
+                    shape = (spec.num_states, 1, 128)
                 else:
                     shape = (512, 1, 512)
                 view = raw.view(spec.dtype)

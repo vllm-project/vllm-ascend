@@ -34,6 +34,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     get_sharded_mamba_group_ids,
     infer_group_block_sizes,
 )
+from vllm_ascend.utils import model_uses_kpool_indexer
 
 _MEMCACHE_PROTOCOL_KEY = "ock.mmc.local_service.protocol"
 _PCP_DCP_KEY_NAMESPACE = "memcache-cp-v2"
@@ -69,6 +70,8 @@ def _cp_layout_namespace(vllm_config: Any, kv_cache_config: Any, block_sizes: li
         partitions,
         block_sizes,
     )
+    if parallel.decode_context_parallel_size > 1 and model_uses_kpool_indexer(model):
+        identity = (*identity, "glm-kpool-dcp-sharded")
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     return f"{_PCP_DCP_KEY_NAMESPACE}:{digest}"
 

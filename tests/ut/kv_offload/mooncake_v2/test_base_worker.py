@@ -397,11 +397,10 @@ def test_shared_storage_is_not_enough_to_identify_a_packed_page() -> None:
     assert worker._get_shared_page_metadata((k_cache, v_cache)) is None
 
 
-@pytest.mark.parametrize("replication_size", [1, 2])
 @pytest.mark.parametrize(
-    ("kpool", "quantized_page_bytes"),
-    [(False, 0), (True, 0), (True, 48), (True, 64)],
-    ids=["sfa", "kpool", "quantized-kpool-tight", "quantized-kpool-padded"],
+    ("kpool", "quantized_page_bytes", "replication_size"),
+    [(False, 0, 1), (False, 0, 2), (True, 0, 1), (True, 48, 1), (True, 64, 1)],
+    ids=["sfa", "replicated-sfa", "kpool", "quantized-kpool-tight", "quantized-kpool-padded"],
 )
 def test_register_kv_caches_publishes_sfa_indexer_virtual_block_size(
     monkeypatch,
@@ -416,7 +415,6 @@ def test_register_kv_caches_publishes_sfa_indexer_virtual_block_size(
             head_size=8,
             dtype=torch.float8_e4m3fn if quantized_page_bytes else torch.float16,
             tokens_per_state=4,
-            dcp_replication_size=replication_size,
             scale_dim=int(bool(quantized_page_bytes)),
             scale_dtype=torch.float32,
         )

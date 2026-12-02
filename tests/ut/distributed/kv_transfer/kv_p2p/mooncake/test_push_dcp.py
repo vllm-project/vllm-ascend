@@ -122,25 +122,29 @@ def test_chunked_write_matches_token_oracle(
 
 
 @pytest.mark.parametrize("pcp_rank", range(4))
-def test_kpool_push_copies_replicated_history_from_one_prefill_rank(worker, monkeypatch, pcp_rank):
-    remote = configure(worker, monkeypatch, dcp=1, tp=1, local_scale=4, remote_scale=4)
+def test_kpool_push_writes_each_prefill_ranks_pooled_pages(worker, monkeypatch, pcp_rank):
+    remote = configure(worker, monkeypatch, dcp=1, tp=1)
     worker.dcp_size = worker.pcp_size = 4
     worker.dcp_rank = worker.pcp_rank = pcp_rank
     worker.kv_cache_specs = [
         Mock(
             spec=AscendIndexerKPoolSpec,
             dcp_sharded=True,
-            dcp_replication_size=4,
             sliding_window=None,
             is_circular=False,
         )
     ]
-    remote.metadata_by_pp_rank[0].indexer_replication_sizes[:] = [1]
-    source = (ctypes.c_ubyte * 64)(*range(64))
-    target = (ctypes.c_ubyte * 64)()
+    pp = remote.metadata_by_pp_rank[0]
+    for layout in (worker.transfer_metadata, pp):
+        layout.indexer_replication_sizes[:] = [1]
+        layout.block_shapes[:] = [[(1, 2, 1)]]
+        layout.block_lens[:] = [[2]]
+        layout.block_strides[:] = [[2]]
+    source = (ctypes.c_ubyte * 32)(*range(32))
+    target = (ctypes.c_ubyte * 32)()
     source_base, target_base = ctypes.addressof(source), ctypes.addressof(target)
     worker.transfer_metadata.kv_caches_base_addr[:] = [[source_base]]
-    remote_pcp = remote.metadata_by_pp_rank[0].metadata_by_pcp_rank[0]
+    remote_pcp = pp.metadata_by_pcp_rank[0]
     remote_pcp.metadata_by_tp_rank[0].kv_caches_base_addr[:] = [[target_base]]
 
     def copy(session, src, dst, lengths):
@@ -151,10 +155,14 @@ def test_kpool_push_copies_replicated_history_from_one_prefill_rank(worker, monk
         return 0
 
     worker.engine.batch_transfer_sync_write.side_effect = copy
-    worker.start_load_kv(metadata(0, 29, prompt=29, remote_blocks=(1, 2), tp=1))
+    worker.start_load_kv(metadata(0, 29, prompt=29, remote_blocks=tuple(range(1, 9)), tp=1))
     worker.save_kv_layer(worker.transfer_metadata.layer_names[0])
     worker.wait_for_save()
-    assert target[16:48] == (source[16:48] if pcp_rank == 0 else [0] * 32)
+    expected = [0] * len(target)
+    for local_block, global_block in enumerate(range(pcp_rank, 8, 4), start=1):
+        offset = 2 * (global_block + 1)
+        expected[offset : offset + 2] = source[2 * local_block : 2 * local_block + 2]
+    assert list(target) == expected
     assert worker._send_done.call_count == 1
     assert worker._send_done.call_args.args[1] is None
 

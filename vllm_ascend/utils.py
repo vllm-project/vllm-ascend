@@ -293,9 +293,7 @@ def enable_sfa_dcp_replicated_indexer(vllm_config: VllmConfig | None = None) -> 
             return False
 
     parallel_config = vllm_config.parallel_config
-    return parallel_config.decode_context_parallel_size > 1 and model_uses_sfa_sparse(
-        vllm_config.model_config, include_kpool=True
-    )
+    return parallel_config.decode_context_parallel_size > 1 and model_uses_sfa_sparse(vllm_config.model_config)
 
 
 def enable_sfa_dcp_sharded_indexer(vllm_config: VllmConfig | None = None) -> bool:

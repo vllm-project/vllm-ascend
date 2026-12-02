@@ -23,6 +23,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
     MemoryLocation,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import infer_group_block_sizes
+from vllm_ascend.utils import model_uses_kpool_indexer
 
 if TYPE_CHECKING:
     from vllm.config import LoadConfig, ModelConfig, VllmConfig
@@ -92,6 +93,8 @@ def build_pool_key_namespace(
     model = vllm_config.model_config
     if not has_hisparse_cache_layout(config):
         name = model.model.rstrip("/").split("/")[-1]
+        if dcp_size > 1 and model_uses_kpool_indexer(model):
+            return f"{name}@glm-kpool-dcp-sharded"
         groups = config.kv_cache_groups if config is not None else None
         raw_sizes = infer_group_block_sizes(vllm_config.cache_config.block_size, groups)
         sizes = infer_group_block_sizes(vllm_config.cache_config.block_size, groups, dcp_size=dcp_size)

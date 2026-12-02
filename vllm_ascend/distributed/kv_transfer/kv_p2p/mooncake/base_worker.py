@@ -74,7 +74,7 @@ if TYPE_CHECKING:
 def get_indexer_replication_size(spec: KVCacheSpec) -> int:
     """Number of DCP pieces packed in each indexer page, or zero for other caches."""
     if isinstance(spec, AscendIndexerKPoolSpec):
-        return spec.dcp_replication_size
+        return 1
     if isinstance(spec, AscendSFAIndexerCacheSpec):
         return spec.sfa_dcp_replicated_indexer_size
     return 0

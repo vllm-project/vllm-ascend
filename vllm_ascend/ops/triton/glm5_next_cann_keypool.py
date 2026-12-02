@@ -134,6 +134,7 @@ def _pack_indices_kernel(
     POOL_SIZE: tl.constexpr,
     num_reqs,
     OUTPUT_COLS: tl.constexpr,
+    POOLED_INDICES: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0)
@@ -142,7 +143,10 @@ def _pack_indices_kernel(
     position = tl.load(positions + row, valid_row, other=0).to(tl.int64)
     tail_start = (position + 1) // POOL_SIZE * POOL_SIZE
     history = tl.minimum(tail_start, TOPK).to(tl.int32)
-    value = tl.load(indices + row * INPUT_STRIDE + cols, valid_row & (cols < history), other=-1)
+    index_col = cols // POOL_SIZE if POOLED_INDICES else cols
+    value = tl.load(indices + row * INPUT_STRIDE + index_col, valid_row & (cols < history), other=-1)
+    if POOLED_INDICES:
+        value = tl.where(value >= 0, value * POOL_SIZE + cols % POOL_SIZE, -1)
     tail_columns = cols - history
     tail_count = (position + 1 - tail_start).to(tl.int32)
     # Keep wide index vectors in int32: Ascend scalarizes int64 vector
@@ -156,9 +160,14 @@ def _pack_indices_kernel(
     tl.store(output + row * OUTPUT_STRIDE + cols, value, cols < OUTPUT_COLS)
 
 
-def pack_keypool_indices(indices, metadata, topk, pool_size, output_buffer=None):
+def pack_keypool_indices(indices, metadata, topk, pool_size, output_buffer=None, *, pooled_indices=False):
     positions, cumulative = metadata.positions, metadata.cum_query_lens
-    output = indices if output_buffer is None else output_buffer[: indices.shape[0]]
+    if output_buffer is not None:
+        output = output_buffer[: indices.shape[0]]
+    elif pooled_indices:
+        output = indices.new_empty((indices.shape[0], topk + pool_size - 1))
+    else:
+        output = indices
     _pack_indices_kernel[(indices.shape[0],)](
         indices,
         positions,
@@ -170,6 +179,7 @@ def pack_keypool_indices(indices, metadata, topk, pool_size, output_buffer=None)
         pool_size,
         cumulative.numel(),
         output.shape[1],
+        pooled_indices,
         triton.next_power_of_2(output.shape[1]),
     )
     return output[:, : topk + pool_size - 1].unsqueeze(1)

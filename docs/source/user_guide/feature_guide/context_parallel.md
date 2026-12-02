@@ -174,6 +174,14 @@ When both PCP and DCP are enabled (`prefill_context_parallel_size>1` and `decode
 
 DCP reuses the ranks introduced by PCP and TP, so stacking DCP does not add ranks beyond the PCP world size. For example, `TP2 + PCP2 + DCP4` is a supported MLA/SFA topology.
 
+GLM-5.3-Flash stores completed indexer pools on the same DCP rank as their
+attention KV. Decode exchanges only rank-local top-k pool candidates, then
+expands the selected pools to global token indices and appends the raw tail
+indices. Prefill temporarily gathers the active compressed pages for local
+query rows. The FP32 compressor tail retains its per-request layout.
+Use the same KPool layout on both P/D endpoints. AscendStore uses a new
+cache namespace for the DCP-sharded GLM layout.
+
 #### KV-cache Transfer
 
 These settings apply to standalone DCP and PCP+DCP with KV pooling or P/D disaggregation.

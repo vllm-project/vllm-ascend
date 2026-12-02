@@ -31,6 +31,7 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from vllm_ascend.core.kv_cache_interface import (
+    AscendIndexerKPoolSpec,
     AscendSFAIndexerCacheSpec,
     is_circular_kv_cache_spec,
 )
@@ -542,6 +543,8 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             if replication_size > 1:
                 local_size = 1
             if remote_metadata.indexer_replication_sizes[remote_layer_index] > 1:
+                if isinstance(spec, AscendIndexerKPoolSpec):
+                    raise ValueError("Mooncake P/D requires the same GLM KPool cache layout on both endpoints.")
                 remote_size = 1
         return local_size, remote_size
 

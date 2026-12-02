@@ -2,10 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import math
-from dataclasses import fields, replace
+from dataclasses import fields
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import torch
 
@@ -28,12 +29,15 @@ def _config(block_size, dcp_size):
         ),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=8, max_num_seqs=2),
         parallel_config=SimpleNamespace(
-            decode_context_parallel_size=dcp_size, prefill_context_parallel_size=1, pcp_shard_decode_requests=False
+            decode_context_parallel_size=dcp_size,
+            prefill_context_parallel_size=1,
+            pcp_shard_decode_requests=False,
+            cp_kv_cache_interleave_size=block_size,
         ),
     )
 
 
-def _spec(block_size, dcp_size, pool):
+def _spec(block_size, pool):
     return AscendIndexerKPoolSpec(
         block_size=block_size,
         num_kv_heads=1,
@@ -41,7 +45,6 @@ def _spec(block_size, dcp_size, pool):
         dtype=torch.bfloat16,
         model_version="glm5_next",
         tokens_per_state=pool,
-        dcp_replication_size=dcp_size,
         indexes_kv_by_block_stride=True,
     )
 
@@ -77,37 +80,37 @@ def test_kpool_backend_initializes_with_dcp(monkeypatch, dcp_size):
 @pytest.mark.parametrize("dcp_size", [1, 2, 4])
 @pytest.mark.parametrize("block_size", [128, 512, 640])
 @pytest.mark.parametrize("pool", [4, 16])
-def test_kpool_dcp_cache_pages_cover_replicated_history(dcp_size, block_size, pool):
-    spec = _spec(block_size, dcp_size, pool)
-    assert spec.page_size_bytes == block_size // pool * 128 * 2 * dcp_size
+def test_kpool_dcp_cache_pages_store_only_rank_local_history(dcp_size, block_size, pool):
+    spec = _spec(block_size, pool)
+    assert spec.dcp_sharded
+    assert spec.page_size_bytes == block_size // pool * 128 * 2
     assert AscendIndexerKPoolSpec.merge([spec, spec]) == spec
     config = _config(block_size, dcp_size)
     num_pages = math.ceil(config.model_config.max_model_len / (block_size * dcp_size))
     assert spec.max_memory_usage_bytes(config) == num_pages * spec.page_size_bytes
     raw = torch.zeros(3 * spec.page_size_bytes, dtype=torch.uint8)
     (cache,) = view_compressed_indexer_cache("indexer", spec, raw, AscendIndexerKPoolBackend, 128)
-    assert cache.shape == (3 * dcp_size * (block_size // 128), 128 // pool, 1, 128)
+    assert cache.shape == (3 * (block_size // 128), 128 // pool, 1, 128)
     assert cache.data_ptr() == raw.data_ptr()
-    # Adjacent scheduler pages must not alias, including their replicated rows.
-    rows_per_page = dcp_size * (block_size // pool)
+    rows_per_page = block_size // pool
     flat = cache.view(-1, 128)
     flat[rows_per_page - 1].fill_(1)
     flat[rows_per_page].fill_(2)
     assert flat[rows_per_page - 1].eq(1).all()
     assert flat[rows_per_page].eq(2).all()
-    assert enable_sfa_dcp_replicated_indexer(config) == (dcp_size > 1)
+    assert not enable_sfa_dcp_replicated_indexer(config)
 
 
-@pytest.mark.parametrize("config, expected", [(None, False), (_config(128, 2), True)])
-def test_replicated_indexer_uses_active_config_if_available(monkeypatch, config, expected):
+@pytest.mark.parametrize("with_config", [False, True])
+def test_replicated_indexer_uses_active_config_if_available(monkeypatch, with_config):
+    config = _config(128, 2) if with_config else None
+    if config is not None:
+        config.model_config.hf_text_config = SimpleNamespace(model_type="deepseek_v32", index_topk=2048)
     monkeypatch.setattr("vllm.config.get_current_vllm_config_or_none", lambda: config)
-    assert enable_sfa_dcp_replicated_indexer() is expected
+    assert enable_sfa_dcp_replicated_indexer() is with_config
 
 
-def test_kpool_dcp_rejects_inconsistent_replication_and_keeps_tail_replicated():
-    spec = _spec(128, 2, 4)
-    with pytest.raises(AssertionError, match="replication size"):
-        AscendIndexerKPoolSpec.merge([spec, replace(spec, dcp_replication_size=4)])
+def test_kpool_dcp_keeps_tail_replicated():
     tail = AscendIndexerKPoolTailSpec(
         block_size=4,
         sliding_window=4,
@@ -222,73 +225,99 @@ def test_kpool_dcp_remaps_shared_mtp_buffer_and_preserves_padding(monkeypatch, d
         assert actual == expected + [-1] * (buffer_width - len(expected))
 
 
-@pytest.mark.parametrize("dcp_size", [2, 4])
-@pytest.mark.parametrize("block_size", [128, 512, 640])
-def test_kpool_dcp_metadata_uses_global_slots_and_persistent_buffers(dcp_size, block_size):
-    config = _config(block_size, dcp_size)
+@pytest.mark.parametrize("has_local_queries", [True, False])
+def test_kpool_pcp_prefill_gathers_only_allocated_rank_local_pages(monkeypatch, has_local_queries):
+    config = _config(256, 4)
+    monkeypatch.setattr(kpool, "get_dcp_group", lambda: SimpleNamespace(ranks=[2, 6, 3, 7]))
     builder = AscendIndexerKPoolMetadataBuilder(
-        _spec(128, dcp_size, 4), ["model.layers.0.indexer.k_cache"], config, torch.device("cpu")
+        _spec(128, 4), ["model.layers.0.indexer.k_cache"], config, torch.device("cpu")
     )
-    pages = torch.tensor([[2, 5], [7, 9]], dtype=torch.int32)
-    subpages = block_size // 128
-    local_table = (pages.unsqueeze(-1) * subpages + torch.arange(subpages)).reshape(2, -1)
-    positions = torch.tensor([block_size - 1, block_size, 2 * block_size - 1, 2 * block_size, 0, 99999])
-    query_start = torch.tensor([0, 4, 5], dtype=torch.int32)
+    global_table = torch.tensor([[4, 5], [8, 99]], dtype=torch.int32)
+    local_table = global_table[:1] if has_local_queries else global_table[:0]
+    pcp = SimpleNamespace(
+        global_batch=SimpleNamespace(num_reqs=2, is_prefilling_np=np.array([True, False])),
+        global_block_tables=(global_table,),
+        global_block_table_num_blocks=(torch.tensor([2, 1]),),
+    )
+    metadata = SimpleNamespace(block_table=local_table)
+    common = SimpleNamespace(pcp_context=pcp, pcp_cache_group_idx=0, num_reqs=local_table.size(0))
+    builder._build_dcp_history(metadata, common)
+    assert metadata.kv_gather_block_ids.tolist() == [4, 5, 8]
+    # Each pair of kernel pages belongs to one logical DCP rank. The
+    # non-monotonic group rank order must address sorted AllGather segments.
+    assert metadata.block_table.tolist() == ([[0, 1, 6, 7, 3, 4, 9, 10]] if has_local_queries else [])
+
+
+def test_kpool_dcp_writer_keeps_owner_mask_and_global_positions(monkeypatch):
+    import vllm_ascend.ops.triton.glm5_next_cann_keypool as triton_keypool
+
+    config = _config(128, 2)
+    builder = AscendIndexerKPoolMetadataBuilder(
+        _spec(128, 4), ["model.layers.0.indexer.k_cache"], config, torch.device("cpu")
+    )
+    positions = torch.tensor([127, 128, 129, 130, 131, 99999])
+    query_start = torch.tensor([0, 5], dtype=torch.int32)
+    slots = torch.tensor([-1, 256, 257, 258, 259, -1], dtype=torch.int64)
     common = AscendCommonAttentionMetadata(
         query_start_loc=query_start,
         query_start_loc_cpu=query_start.clone(),
-        seq_lens=torch.tensor([2 * block_size + 1, 1], dtype=torch.int32),
-        num_reqs=2,
+        seq_lens=torch.tensor([132], dtype=torch.int32),
+        num_reqs=1,
         num_actual_tokens=5,
         num_input_tokens=6,
-        max_query_len=4,
-        max_seq_len=2 * block_size + 1,
+        max_query_len=5,
+        max_seq_len=132,
         positions=positions,
-        block_table_tensor=local_table,
-        slot_mapping=torch.full((6,), -1, dtype=torch.int64),
+        block_table_tensor=torch.tensor([[2, 91]], dtype=torch.int32),
+        slot_mapping=slots,
     )
-    buffers = builder._get_metadata_buffers(common)
-    replicated = builder._replicated_cache_metadata(common, buffers)
-    expected = []
-    for req, pos in zip([0, 0, 0, 0, 1], positions[:5].tolist()):
-        page = pages[req, pos // (block_size * dcp_size)].item()
-        expected.append(page * block_size * dcp_size + pos % (block_size * dcp_size))
-    assert replicated.slot_mapping.tolist() == [*expected, -1]
-    assert common.slot_mapping.eq(-1).all()
-    assert replicated.seq_lens is common.seq_lens
-    again = builder._replicated_cache_metadata(common, builder._get_metadata_buffers(common))
-    assert again.block_table_tensor.data_ptr() == replicated.block_table_tensor.data_ptr()
-    assert again.slot_mapping.data_ptr() == replicated.slot_mapping.data_ptr()
-    # PCP's global write view must own different buffers from local queries.
-    write = builder._replicated_cache_metadata(common, builder._get_metadata_buffers(common, write=True))
-    torch.testing.assert_close(write.slot_mapping, replicated.slot_mapping)
-    assert write.slot_mapping.data_ptr() != replicated.slot_mapping.data_ptr()
+
+    def build_keypool_metadata(source, buffers, tokens, source_tokens, block_size, pool_size):
+        assert source.slot_mapping is slots
+        assert source.positions is positions
+        assert (tokens, source_tokens, block_size, pool_size) == (6, 6, 128, 4)
+        return (positions, slots, None, None, query_start, None, None, None)
+
+    monkeypatch.setattr(triton_keypool, "build_keypool_metadata", build_keypool_metadata)
+    metadata = builder._build_metadata(common, graph_capture=False)
+    assert metadata.dcp_pool_interleave == 32
+    assert metadata.block_table.tolist() == [[2, 91]]
 
 
-@pytest.mark.parametrize("pcp_size", [1, 2])
-@pytest.mark.parametrize("capture_sizes", [[], [8, 16, 192]])
-def test_kpool_dcp_block_table_capacity_uses_scheduler_pages_and_request_buckets(monkeypatch, pcp_size, capture_sizes):
-    config = _config(640, 8)
-    config.model_config.max_model_len = 1048576
-    config.scheduler_config.max_num_batched_tokens = 8192
-    config.scheduler_config.max_num_seqs = 32
-    config.parallel_config.prefill_context_parallel_size = pcp_size
-    config.compilation_config = SimpleNamespace(cudagraph_capture_sizes=capture_sizes)
-    # V2 replaces the scheduler spec's block size with the kernel block size.
-    builder = AscendIndexerKPoolMetadataBuilder(
-        _spec(128, 8, 4), ["model.layers.0.indexer.k_cache"], config, torch.device("meta")
+@pytest.mark.parametrize("world_size", [2, 4, 8])
+def test_kpool_dcp_decode_passes_per_query_causal_pool_lengths(monkeypatch, world_size):
+    # Four MTP rows include a pool and a stripe boundary. The second
+    # request is short, and the last query row is graph padding.
+    positions = torch.tensor([6, 7, 8, 9, 3, 0])
+    metadata = SimpleNamespace(
+        positions=positions,
+        cum_query_lens=torch.tensor([4, 5]),
+        block_table=torch.tensor([[2, 3], [7, 8]], dtype=torch.int32),
+        dcp_pool_interleave=2,
     )
-    common = SimpleNamespace(slot_mapping=torch.zeros(6, dtype=torch.int64))
-    buffers = builder._get_metadata_buffers(common)
-    expected_rows = max([32 * (2 if pcp_size > 1 else 1), *capture_sizes]) + 1
-    assert buffers.replicated_block_table.shape == (expected_rows, 8200)
-    assert buffers.replicated_block_table.numel() * buffers.replicated_block_table.element_size() < 8 * 1024**2
-    assert builder._get_metadata_buffers(common) is buffers
-    write = builder._get_metadata_buffers(common, write=True)
-    assert write.replicated_block_table.shape == buffers.replicated_block_table.shape
-    assert write.replicated_block_table is not buffers.replicated_block_table
-    with pytest.raises(RuntimeError, match="replicated block-table capacity"):
-        builder._replicated_cache_metadata(SimpleNamespace(num_reqs=expected_rows + 1), buffers)
+    indexer = SimpleNamespace(topk_tokens=8, index_kpool=2)
+    query = torch.zeros((6, 1, 4))
+    scores = torch.zeros((6, 4))
+    indices = torch.full((6, 4), -1, dtype=torch.int32)
+    op = Mock(return_value=(indices, scores))
+    merge = Mock(return_value=indices.unsqueeze(1))
+    monkeypatch.setattr(kpool, "distributed_topk", merge)
+    for rank in range(world_size):
+        group = SimpleNamespace(world_size=world_size, rank_in_group=rank)
+        monkeypatch.setattr(kpool, "get_dcp_group", lambda group=group: group)
+        output = kpool.Glm5NextKPoolIndexerBackend._select_dcp_pools(indexer, op, query, None, None, metadata)
+        expected = [
+            sum(pool_id // 2 % world_size == rank for pool_id in range((p + 1) // 2)) for p in positions[:5].tolist()
+        ] + [0]
+        args = op.call_args.kwargs
+        assert args["pool_size"] == 1 and args["topk"] == 4 and args["return_value"]
+        assert args["actual_seq_q"].tolist() == [1, 2, 3, 4, 5, 6]
+        assert args["actual_seq_k"].tolist() == expected
+        assert args["block_table"][:, 0].tolist() == [2, 2, 2, 2, 7, 7]
+        assert merge.call_args.args[0].shape == merge.call_args.args[1].shape == (6, 1, 4)
+        assert merge.call_args.args[2:] == (group, 4, 2)
+        assert merge.call_args.kwargs["visible_lengths"].tolist() == expected
+        torch.testing.assert_close(output, indices)
 
 
 @pytest.mark.parametrize("pcp", [False, True])
@@ -315,7 +344,7 @@ def test_nope_dcp_metadata_capacity_covers_partial_pages_and_pcp_rows(monkeypatc
     config = _config(block_size, 2)
     config.parallel_config.prefill_context_parallel_size = pcp_size
     config.compilation_config = SimpleNamespace(cudagraph_capture_sizes=[])
-    state = sfa.SparseMLAMetadataState(_spec(block_size, 2, 4), config, torch.device("cpu"), 128)
+    state = sfa.SparseMLAMetadataState(_spec(block_size, 4), config, torch.device("cpu"), 128)
     assert state.block_table_buffer.shape == (2 * pcp_size + 1, 4 * (block_size // 128))
 
 
