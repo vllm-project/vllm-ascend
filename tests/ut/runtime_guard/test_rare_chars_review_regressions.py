@@ -546,3 +546,80 @@ def test_feed_submit_failure_unpins_and_notes_gap():
         ready_event.synchronize.assert_called()
     finally:
         RequestGuardStore.reset_for_tests()
+
+
+def test_rebind_rows_clears_states():
+    """G4: a stale ``alerted=True`` must not swallow alerts after a rebind."""
+    _require_native()
+    from vllm_ascend.observability.runtime_guard.detector.rare_chars import (
+        RareCharsReqState,
+        RareCharsSession,
+    )
+
+    key = register_rare_table("ut_rebind", build_from_token_bytes([b"a", b"b"]))
+    det = RareDetector(key, CONFIG_RARE, think_end=None)
+    sess = RareCharsSession()
+    sess.states["r"] = RareCharsReqState(alerted=True)
+
+    sess.rebind_rows(det, (key, "fp", None))
+
+    assert sess.states == {}
+
+
+def test_engine_key_includes_corpus_and_cfg_fingerprint():
+    """G3: corpus and rare.json fingerprints must both rebind the engine."""
+    from vllm_ascend.observability.runtime_guard.detector.rare_chars import (
+        RareCharsSession,
+        _rare_cfg_fingerprint,
+    )
+
+    det = object.__new__(RareCharsDetector)
+    det._session = RareCharsSession()
+    det._session.corpus_key = "served:A"
+    det._session.algo_fp = "cfg1"
+    det._think_end_id = None
+
+    k1 = det._engine_key_locked()
+    det._session.corpus_key = "served:B"
+    assert det._engine_key_locked() != k1                      # table change rebinds
+
+    det._session.corpus_key = "served:A"
+    det._session.algo_fp = None
+    k3 = det._engine_key_locked()
+    assert k3 == ("served:A", _rare_cfg_fingerprint(), None)   # cfg fp from rare.json
+
+    det._session.algo_fp = "cfg2"
+    assert det._engine_key_locked() != k3                       # algo edit rebinds
+
+
+def test_warmup_builds_table_outside_feed_lock():
+    """G6: the slow table build must not run under ``_lock``."""
+    import contextlib
+
+    from vllm_ascend.observability.runtime_config.config import RuntimeConfig
+
+    RequestGuardStore.reset_for_tests()
+    try:
+        cfg = RuntimeConfig(
+            config_path=Path("/tmp/rg-g6.json"),
+            report_dir=Path("/tmp/rg-g6-r"),
+            ensure_file=False,
+            hot_reload=False,
+        )
+        cfg._data.setdefault("detector", {})["rare_chars"] = {"enabled": True}
+        cfg._invalidate_hot_path_gates()
+        det = RareCharsDetector(runtime_config=cfg, runner=SimpleNamespace(tp_rank=0))
+        locked_during_build: list[bool] = []
+
+        def _fake_build(tokenizer=None):
+            locked_during_build.append(det._lock.locked())
+            raise RuntimeError("stop after recording")
+
+        det._build_table_unlocked = _fake_build  # type: ignore[method-assign]
+        with contextlib.suppress(Exception):
+            det.warmup(None)
+
+        assert locked_during_build == [False]
+        assert det.warmup_failed is True  # failure still latches (fail closed)
+    finally:
+        RequestGuardStore.reset_for_tests()

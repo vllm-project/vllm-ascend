@@ -316,8 +316,10 @@ class RareCharsSession:
     warmed: bool = False
     warmup_failed: bool = False
     engine: RareDetector | None = None
-    engine_key: tuple[str, int | None] | None = None
+    # (corpus_key, rare.json fingerprint, think_end_id): any change rebinds.
+    engine_key: tuple[Any, ...] | None = None
     corpus_key: str | None = None
+    algo_fp: str | None = None
     row_batch: RareRowBatch | None = None
     row_by_req: dict[str, int] = field(default_factory=dict)
     states: dict[str, RareCharsReqState] = field(default_factory=dict)
@@ -347,12 +349,16 @@ class RareCharsSession:
             batch.release(row)
         self.states.pop(req_id, None)
 
-    def rebind_rows(self, engine: RareDetector, key: tuple[str, int | None]) -> RareRowBatch:
+    def rebind_rows(self, engine: RareDetector, key: tuple[Any, ...]) -> RareRowBatch:
         self.engine = engine
         self.engine_key = key
         # RareRowBatch requires rare_feed_native (built by setuptools Extension).
         self.row_batch = RareRowBatch(engine)
         self.row_by_req.clear()
+        # G4: the row arena was replaced, so per-request Python bookkeeping must
+        # go too. A stale ``alerted=True`` here would swallow every new alert
+        # after the rebind, and entries would accumulate across rebinds.
+        self.states.clear()
         return self.row_batch
 
 
@@ -529,7 +535,7 @@ class RareCharsDetector(ConfigBackedDetector):
     def _ensure_engine_locked(self, algo_cfg: dict[str, Any] | None = None) -> RareDetector:
         if self._session.corpus_key is None:
             raise RuntimeError("rare_chars engine used before warmup (table not registered)")
-        key = (self._session.corpus_key, self._think_end_id)
+        key = self._engine_key_locked()
         if self._session.engine is not None and self._session.engine_key == key:
             return self._session.engine
         if algo_cfg is None:
