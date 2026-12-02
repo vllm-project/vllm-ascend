@@ -1,0 +1,4 @@
+pr: 23445
+entries:
+  - category: bugfix
+    text: HiSparse on Ascend A3 can fit GLM-5.3 MTP5 verification in the resolver workspace with a 12,288-row Hot buffer.

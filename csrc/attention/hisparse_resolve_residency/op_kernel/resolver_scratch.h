@@ -47,8 +47,13 @@ inline constexpr uint64_t resolver_arch22_ub_budget(uint64_t platform_ub_bytes) 
         platform_ub_bytes - kResolverArch22ReserveBytes : 0;
 }
 
+// The LRU permutation stores slot IDs, bounded by the checked int16 ABI.
+constexpr uint64_t resolver_arch22_order_words(uint64_t hot) {
+    return hot >= 12288 ? ((hot + 15) / 16) * 8 : hot;
+}
+
 constexpr uint64_t resolver_arch22_scratch_words(uint64_t hot, uint64_t hash_size) {
-    return 2 * hash_size + 2 * hot + 512;
+    return 2 * hash_size + hot + resolver_arch22_order_words(hot) + 512;
 }
 
 constexpr uint64_t resolver_arch22_scratch_bytes(uint64_t hot, uint64_t hash_size) {
@@ -59,7 +64,7 @@ constexpr uint64_t resolver_arch22_hash_capacity(uint64_t hot, uint64_t union_ro
     uint64_t hash_size = 1;
     while (hash_size <= union_rows) hash_size <<= 1;
     const uint64_t available_words = (ub_budget - kResolverDescriptorBytes) / 64 * 16;
-    const uint64_t fixed_words = 2 * hot + 512;
+    const uint64_t fixed_words = hot + resolver_arch22_order_words(hot) + 512;
     const uint64_t max_hash_size = (available_words - fixed_words) / 2;
     return hash_size < max_hash_size ? hash_size : max_hash_size;
 }
