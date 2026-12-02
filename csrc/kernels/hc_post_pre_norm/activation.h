@@ -93,9 +93,14 @@ __aicore__ inline void activation_rows(__gm__ bfloat16_t *a, __gm__ bfloat16_t *
             TASSIGN(channels, kAccumulators + o * 4 * D);
             TASSIGN(source, o * D * 2);
             TCVT(source, channels, pto::RoundMode::CAST_RINT);
-            VB;
+        }
+        VB;
+        for (int o = 0; o < 4; o++) {
+            TASSIGN(channels, kAccumulators + o * 4 * D);
+            TASSIGN(source, o * D * 2);
             TCVT(channels, source, pto::RoundMode::CAST_NONE);
         }
+        VB;
         F(PIPE_V, PIPE_MTE3);
         G<bfloat16_t, 4 * D> gh(h + row * 4 * D);
         TSTORE(gh, residuals);
