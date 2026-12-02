@@ -1074,13 +1074,14 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
             ".w1.": ".gate_proj.",
             ".w2.": ".down_proj.",
             ".w3.": ".up_proj.",
-            "embed.": "embed_tokens.",
             ".attn.": ".self_attn.",
             ".ffn.": ".mlp.",
             ".ffn_norm.": ".post_attention_layernorm.",
             ".attn_norm.": ".input_layernorm.",
         },
         orig_to_new_prefix={
+            # Nested DSpark embeddings must not be mistaken for the model's embedding.
+            "model.embed.": "model.embed_tokens.",
             "model.head.": "lm_head.",
             "model.lm_head.": "lm_head.",
         },
