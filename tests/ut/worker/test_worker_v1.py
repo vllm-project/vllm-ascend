@@ -511,7 +511,7 @@ class TestNPUWorker(TestBase):
         worker.sleep_wakeup_manager.sleep.assert_called_once_with()
         self.assertTrue(worker._extra_cleanup_pending)
         mock_allocator_class.get_instance.return_value.sleep.assert_called_once_with(
-            ("weights", "runtime", "cudagraph"), set()
+            ("weights", "runtime", "cudagraph"), set(), keep_graphs_resident=False
         )
         self.assertEqual(mock_mem_get_info.call_count, 2)
         # sleep() brackets the transition: one barrier before the baseline memory

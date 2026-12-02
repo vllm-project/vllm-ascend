@@ -5,10 +5,9 @@
 The upstream backend restores tagged allocations. A restored address alone
 cannot establish that an ACL graph still owns its captured tasks, events,
 workspaces and HCCL communicators. Keep that inventory alive until every rank
-has checked it and agreed to replay or recapture.
+has checked it and agreed that replay is safe.
 """
 
-import gc
 from collections.abc import Callable
 from typing import Any
 
@@ -21,7 +20,7 @@ from vllm.logger import logger
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.compilation import acl_graph
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.device_allocator.camem import ACL_GRAPH_TAG, CaMemAllocator, check_native_free_error
+from vllm_ascend.device_allocator.camem import CaMemAllocator
 
 
 def graph_offload_requested(config: VllmConfig) -> bool:
@@ -89,22 +88,6 @@ def reuse_unsupported_reason(config: VllmConfig, runner: Any) -> str | None:
     return None
 
 
-def release_aclgraph_pool(allocator: CaMemAllocator) -> None:
-    """Retire a graph pool after releasing all graph and output owners."""
-    entries = allocator.allocator_and_pools.pop(ACL_GRAPH_TAG, [])
-    if entries:
-        # MemPool finalizers can still call into the pluggable allocator.
-        pools = [pool for pool, _ in entries]
-        allocators = [plugin for _, plugin in entries]
-        entries.clear()
-        pools.clear()
-        gc.collect()
-        allocators.clear()
-    check_native_free_error()
-    if any(data.tag == ACL_GRAPH_TAG for data in allocator.pointer_to_data.values()):
-        raise RuntimeError("ACL graph allocations still have live owners after graph teardown")
-
-
 def _tensor_records(root: Any, prefix: str) -> tuple:
     """Read layouts/ownership only. Weight values and tensor versions may change."""
     records = []
@@ -170,7 +153,7 @@ def graph_resource_signature(config: VllmConfig, runner: Any, groups: tuple, own
     tensors += _tensor_records((manager.hidden_states, manager.aux_hidden_states), "outputs")
     communicators = tuple(sorted((id(group), id(group.device_group)) for group in groups))
     allocator = CaMemAllocator.get_instance()
-    pools = allocator.allocator_and_pools.get(ACL_GRAPH_TAG, [])
+    pools = allocator.allocator_and_pools.get("cudagraph", [])
     pool_id = tuple(pool.id for pool, _ in pools)
     allocations = tuple(
         sorted((ptr, data.tag, data.handle[1], data.handle[3]) for ptr, data in allocator.pointer_to_data.items())
@@ -226,7 +209,7 @@ class SleepGraphReuse:
         self.config = config
         self.runner_getter = runner_getter
         self.state = "READY"
-        self.reusing = False
+        self.offloading = False
         self.pending_tags: set[str] = set()
         self.signature: tuple | None = None
         self.resource_owners: tuple = ()
@@ -234,7 +217,6 @@ class SleepGraphReuse:
         self.reason: str | None = "not_slept"
         self.cycles = 0
         self.reuses = 0
-        self.recaptures = 0
 
     @staticmethod
     def unanimous(local: bool) -> bool:
@@ -271,10 +253,10 @@ class SleepGraphReuse:
             if self.reason is None:
                 signature = graph_resource_signature(self.config, runner, groups, owners)
         except Exception:
-            logger.exception("Could not certify ACL graph resources; using recapture.")
+            logger.exception("Could not certify ACL graph resources before sleep; keeping graphs resident.")
             self.reason = "resource_inventory_failed"
-        self.reusing = self.unanimous(self.reason is None)
-        if self.reusing:
+        self.offloading = self.unanimous(self.reason is None)
+        if self.offloading:
             self.reason = "eligible"
             self.signature = signature
             self.resource_owners = tuple(owners)
@@ -288,11 +270,11 @@ class SleepGraphReuse:
         self.cycles += 1
         logger.info(
             "Sleep graph decision=%s reason=%s cycle=%d",
-            "reuse" if self.reusing else "recapture",
+            "offload" if self.offloading else "keep_resident",
             self.reason,
             self.cycles,
         )
-        return self.reusing
+        return self.offloading
 
     def complete_after(self, tags: list[str] | None) -> bool:
         return tags is None or not self.pending_tags.difference(tags)
@@ -305,10 +287,8 @@ class SleepGraphReuse:
         self.state = "PARTIAL" if self.pending_tags else "RESTORING"
 
     def can_replay(self, groups: tuple) -> bool:
-        valid = self.reusing
         try:
-            valid = valid and reuse_unsupported_reason(self.config, self.runner_getter()) is None
-            valid = valid and self.signature == graph_resource_signature(self.config, self.runner_getter(), groups)
+            valid = self.signature == graph_resource_signature(self.config, self.runner_getter(), groups)
         except Exception:
             valid = False
         valid = self.unanimous(valid)
@@ -316,18 +296,10 @@ class SleepGraphReuse:
             self.reason = "resource_signature_changed"
         return valid
 
-    def finish(self, reused: bool) -> None:
-        if reused:
+    def finish(self) -> None:
+        if self.offloading:
             self.reuses += 1
-        else:
-            self.recaptures += 1
         self.state = "READY"
         self.signature = None
         self.resource_owners = ()
-        logger.info(
-            "Sleep graph wake action=%s reason=%s reuses=%d recaptures=%d",
-            "reuse" if reused else "recapture",
-            self.reason,
-            self.reuses,
-            self.recaptures,
-        )
+        logger.info("Sleep graph wake completed: decision=%s reuses=%d", self.reason, self.reuses)

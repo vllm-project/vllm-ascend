@@ -17,7 +17,7 @@ from vllm.compilation.counter import compilation_counter
 from vllm.sampling_params import RequestOutputKind
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.device_allocator.camem import ACL_GRAPH_TAG, CaMemAllocator
+from vllm_ascend.device_allocator.camem import CaMemAllocator
 
 pytestmark = pytest.mark.skipif(
     not get_current_hardware_profile().supports(HardwareCapability.SLEEP_GRAPH_REUSE),
@@ -35,7 +35,7 @@ class SleepGraphReuseProbe:
         manager = self.model_runner.cudagraph_manager
         reuse = self.sleep_wakeup_manager.graph_reuse
         graph_allocations = [
-            data for data in CaMemAllocator.get_instance().pointer_to_data.values() if data.tag == ACL_GRAPH_TAG
+            data for data in CaMemAllocator.get_instance().pointer_to_data.values() if data.tag == "cudagraph"
         ]
         return {
             "graphs": [(desc.num_tokens, id(graph)) for desc, graph in manager.graphs.items()],
@@ -44,7 +44,7 @@ class SleepGraphReuseProbe:
             "replays": manager.sleep_graph_replay_count,
             "state": reuse.state if reuse else None,
             "reuses": reuse.reuses if reuse else 0,
-            "recaptures": reuse.recaptures if reuse else 0,
+            "decision": reuse.reason if reuse else None,
             "pool_bytes": sum(data.handle[1] for data in graph_allocations),
             "pool_addresses": sorted(data.handle[2] for data in graph_allocations),
             "mapped_bytes": sum(data.handle[1] for data in graph_allocations if not data.is_asleep),
@@ -62,57 +62,13 @@ class SleepGraphReuseProbe:
             return True
         raise AssertionError("Partly restored worker accepted inference")
 
-    def sleep_graph_reuse_inject_fault(self, kind):
-        """Inject only recoverable incompatibilities between staged wake calls."""
-        from vllm_ascend.device_allocator import camem
-
-        if kind == "parameter":
-            for _, value in self.model_runner.model.named_parameters():
-                if 0 < value.numel() <= 8192:
-                    old = value.data_ptr()
-                    with torch.no_grad():
-                        value.data = value.detach().clone()
-                    assert value.data_ptr() != old
-                    return True
-        elif kind == "workspace":
-            for graph in self.model_runner.cudagraph_manager.graphs.values():
-                for key, value in graph.capture_resources.items():
-                    if isinstance(value, torch.Tensor):
-                        replacement = torch.zeros_like(value)
-                        assert replacement.data_ptr() != value.data_ptr()
-                        graph.capture_resources[key] = replacement
-                        return True
-        elif kind == "event":
-            for graph in self.model_runner.cudagraph_manager.graphs.values():
-                for task in graph.tasks:
-                    task.event = torch.npu.ExternalEvent()
-                    return True
-        elif kind == "graph_restore":
-            handles = {
-                data.handle[2]
-                for data in CaMemAllocator.get_instance().pointer_to_data.values()
-                if data.tag == ACL_GRAPH_TAG
-            }
-            assert handles
-            original = camem.create_and_map
-
-            def fail_once(handle):
-                if handle[2] in handles:
-                    camem.create_and_map = original
-                    raise RuntimeError("injected graph-only restore failure")
-                return original(handle)
-
-            camem.create_and_map = fail_once
-            return True
-        raise AssertionError(f"No resource found for {kind}")
-
 
 def _generate(model: LLM, size: int, sampling: SamplingParams):
     results = model.generate(["Explain how a computer stores information."] * size, sampling, use_tqdm=False)
     return [tuple(result.outputs[0].token_ids) for result in results]
 
 
-def _make_model(monkeypatch, reuse_enabled=True):
+def _make_model(monkeypatch, *, capture_sizes=(1, 2, 4, 8)):
     monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "1")
@@ -125,15 +81,19 @@ def _make_model(monkeypatch, reuse_enabled=True):
         model=os.environ.get("VLLM_TEST_MODEL", "Qwen/Qwen2.5-0.5B-Instruct"),
         dtype="bfloat16",
         enable_sleep_mode=True,
-        sleep_mode_offload_cudagraph=reuse_enabled,
+        sleep_mode_offload_cudagraph=True,
         enable_prefix_caching=False,
         max_model_len=4096,
-        max_num_seqs=8,
+        max_num_seqs=max(capture_sizes),
         max_num_batched_tokens=2048,
         kv_cache_memory_bytes=512 << 20,
         seed=42,
         worker_extension_cls=f"{__name__}.SleepGraphReuseProbe",
-        compilation_config={"mode": 3, "cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 2, 4, 8]},
+        compilation_config={
+            "mode": 3,
+            "cudagraph_mode": "FULL_DECODE_ONLY",
+            "cudagraph_capture_sizes": list(capture_sizes),
+        },
         additional_config={
             "enable_cpu_binding": False,
             "rl_config": {"enabled": True, "sleep_mode_extra_cleanup": True},
@@ -229,41 +189,24 @@ def test_mrv2_reuses_graphs_after_sleep(monkeypatch, level):
             )
         if level == 1:
             _check_request_boundary(model, sampling, baseline)
-            for kind in ("parameter", "workspace", "event", "graph_restore"):
-                before = model.collective_rpc("sleep_graph_reuse_snapshot")[0]
-                model.sleep(level=1)
-                model.wake_up(tags=["weights"])
-                assert model.collective_rpc("sleep_graph_reuse_inject_fault", args=(kind,)) == [True]
-                model.wake_up(tags=["kv_cache"])
-                # Observe capture before generation to exclude lazy first-request capture.
-                restored = model.collective_rpc("sleep_graph_reuse_snapshot")[0]
-                assert restored["state"] == "READY"
-                assert restored["recaptures"] == before["recaptures"] + 1
-                assert restored["capture_calls"] > before["capture_calls"]
-                assert restored["lower_captures"] > before["lower_captures"]
-                assert {size: _generate(model, size, sampling) for size in baseline} == baseline
-                after = model.collective_rpc("sleep_graph_reuse_snapshot")[0]
-                assert after["lower_captures"] == restored["lower_captures"]
-                assert after["replays"] > restored["replays"]
-                print(
-                    "SLEEP_GRAPH_FALLBACK",
-                    json.dumps({"fault": kind, "before": before, "restored": restored, "after": after}),
-                )
     finally:
         _shutdown(model)
         del model
         gc.collect()
 
 
-def test_mrv2_reuse_disabled_recaptures(monkeypatch):
-    model = _make_model(monkeypatch, reuse_enabled=False)
+def test_mrv2_unsupported_capture_sizes_keep_graphs_resident(monkeypatch):
+    model = _make_model(monkeypatch, capture_sizes=(1, 2, 4, 8, 16))
     sampling = SamplingParams(temperature=0, max_tokens=16, ignore_eos=True)
     try:
         baseline = _generate(model, 4, sampling)
         for level in (1, 2):
             before = model.collective_rpc("sleep_graph_reuse_snapshot")[0]
-            assert before["state"] is None
+            assert before["graphs"] and before["pool_bytes"] == 0
             model.sleep(level=level)
+            asleep = model.collective_rpc("sleep_graph_reuse_snapshot")[0]
+            assert asleep["graphs"] == before["graphs"]
+            assert asleep["decision"] == "capture_sizes_not_validated"
             if level == 2:
                 model.wake_up(tags=["weights"])
                 model.collective_rpc("reload_weights")
@@ -271,9 +214,11 @@ def test_mrv2_reuse_disabled_recaptures(monkeypatch):
             else:
                 model.wake_up()
             restored = model.collective_rpc("sleep_graph_reuse_snapshot")[0]
-            assert restored["capture_calls"] > before["capture_calls"]
-            assert restored["lower_captures"] > before["lower_captures"]
+            assert restored["graphs"] == before["graphs"]
+            assert restored["capture_calls"] == before["capture_calls"]
+            assert restored["lower_captures"] == before["lower_captures"]
             assert _generate(model, 4, sampling) == baseline
+            assert model.collective_rpc("sleep_graph_reuse_snapshot")[0]["replays"] > before["replays"]
     finally:
         _shutdown(model)
         del model
