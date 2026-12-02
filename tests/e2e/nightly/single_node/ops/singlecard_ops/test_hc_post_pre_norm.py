@@ -10,7 +10,7 @@ import torch_npu
 from vllm_ascend.utils import bootstrap_custom_op_env
 
 bootstrap_custom_op_env()
-import vllm_ascend.vllm_ascend_C  # noqa: E402,F401
+import vllm_ascend.vllm_ascend_C  # type: ignore[import-untyped]  # noqa: E402,F401
 
 OPS = torch.ops._C_ascend
 WIDTH = 5120
@@ -159,7 +159,7 @@ def test_operator_latency(rows, mode, seed):
         for _ in range(5):
             call()
     torch.npu.synchronize()
-    samples = [[], []]
+    samples: list[list[float]] = [[], []]
     for index in range(9):
         for arm in (index % 2, 1 - index % 2):
             samples[arm].append(elapsed_us(calls[arm], 24 // ops_per_call) / ops_per_call)
