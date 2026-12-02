@@ -759,7 +759,8 @@ class AscendHiSparseImpl(AscendSFAImpl):
             decode_rope = q_pe[:num_decode] if q_pe is not None else None
             packed_query = None
             if self.enable_sparse_sfa_c8 and not metadata.num_prefills and not self.pcp_enabled:
-                assert decode_rope is not None
+                if decode_rope is None:
+                    raise ValueError("HiSparse C8 decode requires a RoPE query")
                 # Pack Q after top-k is ready so the copy stream can fetch KV in parallel.
                 packed_query = torch.cat((decode_query, decode_rope), dim=-1)
             assert cache.source_block_table is not None
