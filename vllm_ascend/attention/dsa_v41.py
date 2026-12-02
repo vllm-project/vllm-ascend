@@ -642,34 +642,20 @@ class AscendDSAV41Impl:
             if state_metadata.c2_metadata_group_id is not None:
                 wait_for_device_metadata(DeviceMetadataStage.COMPRESSOR, state_metadata.c2_metadata_group_id)
             if (
-                compressor.mega_compressor is not None
+                compressor.decode_weight is not None
                 and hidden_states.shape[0] == 256
                 and hidden_states.dtype == torch.bfloat16
-                and state_metadata.num_prefills == 0
-                and state_metadata.max_query_len == 4
-                and state_metadata.c2_ring_metadata is not None
-                and state_metadata.c2_ring_metadata.shape == (5, 64)
             ):
                 self._quantize_indexer_query(attn, prepared_indexer, local_metadata)
-                latent = compressor.run_mega_compressor(
-                    hidden_states, compressor.state_cache.kv_cache.squeeze(-2), state_metadata.c2_ring_metadata
-                )
+                score, kv = c2_project(hidden_states, compressor.decode_weight).split(512, dim=-1)
             else:
-                if (
-                    compressor.decode_weight is not None
-                    and hidden_states.shape[0] == 256
-                    and hidden_states.dtype == torch.bfloat16
-                ):
-                    self._quantize_indexer_query(attn, prepared_indexer, local_metadata)
-                    score, kv = c2_project(hidden_states, compressor.decode_weight).split(512, dim=-1)
-                else:
-                    hidden_states_fp32 = hidden_states.float()
-                    # Finish the input cast before query quantization starts on the
-                    # auxiliary stream, so the WKV matmul can overlap that quantization.
-                    self._quantize_indexer_query(attn, prepared_indexer, local_metadata)
-                    kv = compressor.wkv(hidden_states_fp32)
-                    score = compressor.wgate(hidden_states_fp32)
-                latent = compressor.pool_projected(kv, score, state_metadata, prev_rows=None, prev_row_indices=None)
+                hidden_states_fp32 = hidden_states.float()
+                # Finish the input cast before query quantization starts on the
+                # auxiliary stream, so the WKV matmul can overlap that quantization.
+                self._quantize_indexer_query(attn, prepared_indexer, local_metadata)
+                kv = compressor.wkv(hidden_states_fp32)
+                score = compressor.wgate(hidden_states_fp32)
+            latent = compressor.pool_projected(kv, score, state_metadata, prev_rows=None, prev_row_indices=None)
             source_cos = state_metadata.c2_source_cos
             source_sin = state_metadata.c2_source_sin
             if source_cos is None or source_sin is None:
