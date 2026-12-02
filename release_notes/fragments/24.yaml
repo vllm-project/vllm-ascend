@@ -1,0 +1,6 @@
+pr: 24
+entries:
+  - category: performance
+    text: For DeepSeek V4.1 on Ascend 950 with high Engram EP, ranks can now shard Engram rows when hash heads are too few to distribute evenly, removing per-step hash gathering and row exchange for those topologies.
+    model: DeepSeek V4.1
+    hardware: [A5]
