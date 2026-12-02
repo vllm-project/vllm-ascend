@@ -1012,8 +1012,10 @@ class AscendConfig:
             raise ValueError(
                 "--kv-cache-dtype fp4 stores the packed FP4 SFA main cache and requires an SFA/kpool-indexer model."
             )
-        if self.enable_sparse_sfa_fp4 and (self.enable_sparse_sfa_c8 or self.enable_sparse_sfa_turboquant):
-            raise ValueError("enable_sparse_sfa_fp4 is mutually exclusive with the C8 and TurboQuant SFA caches.")
+        if sum((self.enable_sparse_sfa_fp4, self.enable_sparse_sfa_c8, self.enable_sparse_sfa_turboquant)) > 1:
+            raise ValueError(
+                "enable_sparse_sfa_fp4, enable_sparse_sfa_c8 and enable_sparse_sfa_turboquant are mutually exclusive."
+            )
         self.enable_sparse_li_c8 = vllm_config.attention_config.indexer_kv_dtype in ["fp8", "int8"] and use_sparse
         self.enable_sparse_li_c4 = vllm_config.attention_config.indexer_kv_dtype == "mxfp4" and use_sparse
         if self.enable_sparse_li_c8 and self.enable_sparse_li_c4:
@@ -1157,7 +1159,7 @@ class AscendConfig:
     def _validate_sparse_packed_kv_offload_compatibility(self, is_hif8_c8_kv_quant) -> None:
         if self.sparse_kv_offload_config.enabled and (self.uses_packed_sfa_main_cache or is_hif8_c8_kv_quant):
             raise NotImplementedError(
-                "Sparse KV offload does not support SFA main-cache quantization (C8, TQ4 or HIF8). "
+                "Sparse KV offload does not support SFA main-cache quantization (C8, TQ4, FP4 or HIF8). "
                 "Sparse LI C8 is supported because the indexer cache remains device-resident."
             )
 

@@ -228,8 +228,6 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
     # view for NoPE models); only the payload dtype becomes uint8 HIF8
     # bytes. The flag exists for group-merge uniformity checks.
     cache_sparse_sfa_hif8: bool = False
-    # Packed MXFP4 main cache: one uint8 page row per token holding the E2M1
-    # payload and its inline BF16 group scales (320 B for a 512-wide latent).
     cache_sparse_sfa_fp4: bool = False
     store_on_host: bool = False
     # Ascend kernels consume padded pages through an explicit physical block

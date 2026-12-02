@@ -73,7 +73,6 @@ def has_requests_to_run_as_prefill(batch: "InputBatch") -> bool:
 ATTENTION_UPDATE_MAX_INPUTS = 16
 SFA_QSFA_TILE_SIZE = 128
 
-# Packed MXFP4 NoPE latent cache: one bf16 scale per 16 FP4 values.
 FP4_KV_QUANT_GROUP_SIZE = 16
 MLAPO_MAX_SUPPORTED_TOKENS = 1024
 # FlashMLA's A5 kernel accepts these per-rank query-head counts (N1). Other
@@ -316,7 +315,7 @@ class PagedAttentionGraphParam:
 
 
 def get_sfa_fp4_packed_head_dim(kv_lora_rank: int, group_size: int = FP4_KV_QUANT_GROUP_SIZE) -> int:
-    """Bytes of one packed MXFP4 NoPE latent row.
+    """Bytes of one packed FP4 NoPE latent row.
 
     ``kv_compress_epilog(quant_mode="nope_rope_fp4_bf16")`` stores each token
     as ``kv_lora_rank / 2`` FLOAT4_E2M1 bytes followed by one bf16 scale per
@@ -324,7 +323,7 @@ def get_sfa_fp4_packed_head_dim(kv_lora_rank: int, group_size: int = FP4_KV_QUAN
     """
     if kv_lora_rank % group_size:
         raise ValueError(
-            f"kv_lora_rank must be divisible by the FP4 group size for the packed MXFP4 cache, "
+            f"kv_lora_rank must be divisible by the FP4 group size for the packed FP4 cache, "
             f"got {kv_lora_rank=} and {group_size=}."
         )
     return kv_lora_rank // 2 + (kv_lora_rank // group_size) * get_dtype_size(torch.bfloat16)

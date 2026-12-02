@@ -90,8 +90,6 @@ def verify_and_update_config(cls, vllm_config) -> None:
         if cache_config.cache_dtype == "auto":
             kv_cache_dtype = model_config.dtype
         elif cache_config.cache_dtype == "fp4":
-            # Packed FP4 pages are addressed as bytes; the logical token page
-            # size is overridden below.
             kv_cache_dtype = torch.uint8
         else:
             kv_cache_dtype = STR_DTYPE_TO_TORCH_DTYPE[cache_config.cache_dtype]
@@ -120,9 +118,6 @@ def verify_and_update_config(cls, vllm_config) -> None:
 
         sfa_fp4_packed = model_config.use_mla and _using_sparse_sfa_fp4(vllm_config, model_config)
         if sfa_fp4_packed:
-            # Packed MXFP4 latent rows: kv_lora_rank/2 FLOAT4_E2M1 bytes plus
-            # one BF16 group scale per 16 values, derived from the model config
-            # rather than assumed (320 B for the 512-wide GLM-5.3 latent).
             from vllm_ascend.attention.utils import get_sfa_fp4_packed_head_dim
 
             attn_token_page_size = get_sfa_fp4_packed_head_dim(

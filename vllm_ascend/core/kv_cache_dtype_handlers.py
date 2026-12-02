@@ -91,12 +91,6 @@ class Hif8AscendHandler:
 
 @register_kv_cache_dtype("fp4")
 class Fp4AscendHandler:
-    """Packed FP4 main KV cache stored as raw uint8 bytes.
-
-    The packed row is ``head_size * 5 / 8`` bytes (512 -> 320): a 4-bit E2M1
-    payload plus one BF16 group scale per 16 values. The SFA FP4 path owns the
-    in-page layout, so only the byte view and dispatch mode are registered.
-    """
 
     name = "fp4"
 
@@ -108,13 +102,14 @@ class Fp4AscendHandler:
 
 
 def _patch_fp4_mla_page_size() -> None:
-    """Report the packed MXFP4 row size to upstream block alignment.
+    """Report the packed FP4 row size to upstream block alignment.
 
     ``Platform._align_hybrid_block_size`` sizes a one-token MLA page as
-    ``head_size * dtype_size``. The packed FP4 row is 320 B for the 512-wide
-    latent, not the 512 B implied by uint8. Only that temporary one-token spec
-    carries ``cache_dtype_str == "fp4"`` with ``head_size == 512``; the real
-    Ascend spec publishes 320 as its head size and keeps the normal path.
+    ``head_size * dtype_size``, so an upstream probe spec that still carries the
+    logical latent width with ``uint8`` storage overstates a packed FP4 page.
+    Only that temporary spec reaches here: the real Ascend spec sets
+    ``cache_sparse_sfa_fp4`` and already publishes the packed row as its head
+    size, so it keeps the unpatched geometry.
     """
     try:
         from vllm.v1.kv_cache_interface import MLAAttentionSpec
@@ -129,12 +124,19 @@ def _patch_fp4_mla_page_size() -> None:
     def page_size_bytes(self):
         if (
             getattr(self, "cache_dtype_str", None) == "fp4"
-            and getattr(self, "head_size", 0) == 512
+            # The Ascend spec marks itself and already reports the packed row.
+            and not getattr(self, "cache_sparse_sfa_fp4", False)
             and getattr(self, "page_size_padded", None) is None
+            and getattr(self, "scale_dim", 0) == 0
+            and getattr(self, "head_size", 0) > 0
         ):
-            # 512 one-byte lanes pack into 320 bytes (5/8), independently of
-            # how many states the probe page describes.
-            return original(self) * 5 // 8
+            # Rescale the logical latent width to the packed row width instead
+            # of assuming a fixed kv_lora_rank or a fixed packing ratio.
+            from vllm_ascend.attention.utils import get_sfa_fp4_packed_head_dim
+
+            packed_head_size = get_sfa_fp4_packed_head_dim(self.head_size)
+            if packed_head_size != self.head_size:
+                return original(self) // self.head_size * packed_head_size
         return original(self)
 
     page_size_bytes._ascend_fp4 = True  # type: ignore[attr-defined]

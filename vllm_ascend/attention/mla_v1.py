@@ -267,8 +267,6 @@ class AscendMLAAttention(MLAAttention):
         use_sfa_hif8 = (
             not use_packed_sfa and not use_fa_quant and bool(getattr(self.impl, "enable_sparse_sfa_hif8", False))
         )
-        # Packed MXFP4 is a single-cache layout and never coexists with the
-        # C8/TurboQuant layouts, the HIF8 recipe or dense FA quant.
         use_sfa_fp4 = (
             not use_packed_sfa
             and not use_fa_quant
@@ -294,8 +292,6 @@ class AscendMLAAttention(MLAAttention):
         elif use_sfa_hif8:
             dtype = torch.uint8
         elif use_sfa_fp4:
-            # Packed MXFP4 latent rows: kv_lora_rank/2 FLOAT4_E2M1 bytes plus
-            # one BF16 group scale per 16 values. NoPE has no rope lanes.
             head_size = self.impl.sfa_fp4_kv_row_bytes
             dtype = torch.uint8
             cache_dtype_str = self.impl.kv_cache_dtype

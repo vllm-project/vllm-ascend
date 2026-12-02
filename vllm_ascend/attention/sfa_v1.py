@@ -109,7 +109,7 @@ SMLA_DEFAULT_SINK_VALUE = 1.0
 # (key_quant_mode=value_quant_mode=3, 386-byte KV slot), not a separate operator.
 TQ_QUANT_MODE = 3
 TQ_TILE_SIZE = 128
-# FP4 (packed MXFP4) CMP-only KV cache for NoPE MLA: kv_compress_epilog
+# FP4 (packed FP4) CMP-only KV cache for NoPE MLA: kv_compress_epilog
 # writes one uint8 row per token (kv_lora_rank/2 packed FLOAT4_E2M1 bytes
 # plus one bf16 scale per group); MixedQuantSparseFlashMla quant_mode=4
 # reads it back as the CMP-only cache.
@@ -184,12 +184,7 @@ def generate_smla_plan(metadata, num_heads, head_dim, topk, cu_seqlens_q, topk_l
 
 
 def generate_fp4_cmp_plan(metadata, num_heads, head_dim, topk, cu_seqlens_q, topk_length):
-    """CMP-only plan for the packed MXFP4 NoPE operator (no ori_kv).
-
-    The plan is built with ``quant_mode=1`` (the CMP-only metadata contract)
-    while the attention dispatch below runs ``quant_mode=4``; the two were
-    validated together against a torch reference.
-    """
+    """CMP-only plan for the packed FP4 NoPE operator (no ori_kv)."""
     # NOTE: num_heads_q/num_heads_kv/head_dim/quant_mode are positional-only
     # in the registered schema, so they must not be passed by keyword.
     return _cann_ops_transformer().mixed_quant_sparse_flash_mla_metadata(
@@ -298,7 +293,6 @@ def sparse_mla(query, cache, indices, metadata, scale, *, hif8_scales=None, fp4=
                 cmp_indices = cmp_indices.unsqueeze(1)
             if cmp_indices.dtype is not torch.int32:
                 cmp_indices = cmp_indices.to(torch.int32)
-            # quant_mode is positional-only in the schema.
             fp4_result = _cann_ops_transformer().mixed_quant_sparse_flash_mla(
                 query.contiguous(),
                 FP4_MQSMLA_QUANT_MODE,
@@ -320,8 +314,6 @@ def sparse_mla(query, cache, indices, metadata, scale, *, hif8_scales=None, fp4=
                 topk_value_mode=1,
                 return_softmax_lse=False,
             )
-            # The operator returns (output, lse); a DSL build may return a
-            # bare tensor.
             return fp4_result[0] if isinstance(fp4_result, (tuple, list)) else fp4_result
         # SFA supplies its own sparse mask. The DSA adapter strips decode indices.
         attention_op, _ = _get_sparse_flash_mla_ops()
@@ -1106,8 +1098,6 @@ class AscendSFAImpl(MLAAttentionImpl):
                     "The FP4 SFA cache requires a no-rope MLA latent with kv_lora_rank=512, "
                     f"got qk_rope_head_dim={self.qk_rope_head_dim}, kv_lora_rank={self.kv_lora_rank}."
                 )
-            # One uint8 row per token: kv_lora_rank/2 packed FLOAT4_E2M1 bytes
-            # plus one bf16 scale per FP4 group (kv_compress_epilog layout).
             self.sfa_fp4_kv_row_bytes = get_sfa_fp4_packed_head_dim(
                 self.kv_lora_rank, FP4_KV_QUANT_GROUP_SIZE
             )
@@ -2264,7 +2254,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         - neither cache uses C8:
           main ``(k_cache, v_cache)`` + indexer ``(indexer_k_cache,)``
           -> ``(k_cache, v_cache, indexer_k_cache)``
-        - packed main cache only (C8 or TQ4):
+        - packed main cache only (C8, TQ4 or FP4):
           main ``(packed_kv_cache,)`` + indexer ``(indexer_k_cache,)``
           -> ``(packed_kv_cache, indexer_k_cache)``
         - LI C8 only:
