@@ -194,6 +194,11 @@ MC2_FUSION_MIN_TOTAL_TOKENS = 128
 
 def _mc2_can_fuse(proj: torch.nn.Module, tp_size: int, shard_tokens: int) -> bool:
     """Whether this quantized linear can take the MC2 fused comm+GEMM path."""
+    # Never fuse inside a Dynamo/compile trace: the fused ops' fake-tensor
+    # meta kernels reject dynamic shapes, and decode graphs are captured with
+    # small batches anyway. Traced code bakes the unfused SP path.
+    if torch.compiler.is_compiling():
+        return False
     weight_nd = getattr(proj, "weight_nd", None)
     if weight_nd is None or weight_nd.dtype != torch.int8:
         return False
@@ -202,25 +207,30 @@ def _mc2_can_fuse(proj: torch.nn.Module, tp_size: int, shard_tokens: int) -> boo
     if getattr(proj, "bias", None) is not None:
         return False
     k = weight_nd.shape[0]
-    if not 256 <= k < 65536:
+    if not 256 <= k < 65535:
         return False
-    if shard_tokens * tp_size < MC2_FUSION_MIN_TOTAL_TOKENS:
-        return False
-    return True
+    return shard_tokens * tp_size >= MC2_FUSION_MIN_TOTAL_TOKENS
 
 
-_MC2_HCOM_CACHE = None
+_MC2_HCOM_CACHE: tuple[int, str, int] | None = None
 
 
 def _mc2_hcom_and_tp_size() -> tuple[str, int]:
-    global _MC2_HCOM_CACHE
-    if _MC2_HCOM_CACHE is None:
-        from vllm.distributed import get_tp_group
+    """Resolve the TP-group HCCL communicator name and world size.
 
-        group = get_tp_group()
+    The cache is keyed on the TP group's process object so a group rebuild
+    (e.g. after a failed init or elastic rescale) invalidates the stale
+    handle instead of reusing it. ``get_hccl_comm_name`` is indexed by the
+    rank inside the group, not by the device ordinal.
+    """
+    global _MC2_HCOM_CACHE
+    from vllm.distributed import get_tp_group
+
+    group = get_tp_group()
+    if _MC2_HCOM_CACHE is None or _MC2_HCOM_CACHE[0] != id(group):
         backend = group.device_group._get_backend(torch.device("npu"))
-        _MC2_HCOM_CACHE = (backend.get_hccl_comm_name(0), group.world_size)
-    return _MC2_HCOM_CACHE
+        _MC2_HCOM_CACHE = (id(group), backend.get_hccl_comm_name(group.rank_in_group), group.world_size)
+    return _MC2_HCOM_CACHE[1], _MC2_HCOM_CACHE[2]
 
 
 def _mc2_fused_column_parallel_mm(
@@ -235,10 +245,10 @@ def _mc2_fused_column_parallel_mm(
         tp_size,
         x1_scale=pertoken_scale.reshape(-1, 1).to(torch.float32),
         x2_scale=proj.weight_scale_2d,
-        y_dtype=torch.bfloat16,
+        y_dtype=x_shard.dtype,
         comm_mode="aiv",
     )
-    # npu_all_gather_quant_mm returns (y, gathered_x, gathered_scale)
+    # npu_all_gather_quant_mm returns (y, gather_out, amax_out)
     return out[0] if isinstance(out, tuple) else out
 
 
@@ -262,7 +272,7 @@ def _mc2_fused_row_parallel_mm_rs(
         reduce_op="sum",
         x1_scale=pertoken_scale.reshape(-1, 1).to(torch.float32),
         x2_scale=proj.weight_scale_2d,
-        output_dtype=torch.bfloat16,
+        output_dtype=x_full.dtype,
         comm_mode="aiv",
     )
     return y[:out_rows]
@@ -282,21 +292,22 @@ def _sequence_parallel_dense_mlp_forward(mlp: torch.nn.Module, hidden_states: to
     ``npu_mm_reduce_scatter_base`` (comm_mode="aiv"), replacing the separate
     AI_CPU collectives.
     """
+    # Route selection must be rank-consistent: every rank decides with the
+    # same local facts (weight layout, shapes, TP size) before any collective
+    # is issued, so no rank can end up in the fused AllGather while its peers
+    # take the plain one. A fused-op runtime failure therefore propagates to
+    # the distributed error handling instead of a per-rank fallback, which
+    # would deadlock the TP group.
     gate_up_proj = getattr(mlp, "gate_up_proj", None)
     down_proj = getattr(mlp, "down_proj", None)
     if gate_up_proj is not None and down_proj is not None:
-        try:
-            hcom, tp_size = _mc2_hcom_and_tp_size()
-            if _mc2_can_fuse(gate_up_proj, tp_size, hidden_states.shape[0]) and _mc2_can_fuse(
-                down_proj, tp_size, hidden_states.shape[0]
-            ):
-                gate_up = _mc2_fused_column_parallel_mm(gate_up_proj, hidden_states, hcom, tp_size)
-                intermediate = mlp.act_fn(gate_up)
-                return _mc2_fused_row_parallel_mm_rs(
-                    down_proj, intermediate, hcom, tp_size, hidden_states.shape[0]
-                )
-        except Exception:
-            logger.exception("MC2 fused dense MLP failed; falling back to unfused SP path")
+        hcom, tp_size = _mc2_hcom_and_tp_size()
+        if _mc2_can_fuse(gate_up_proj, tp_size, hidden_states.shape[0]) and _mc2_can_fuse(
+            down_proj, tp_size, hidden_states.shape[0]
+        ):
+            gate_up = _mc2_fused_column_parallel_mm(gate_up_proj, hidden_states, hcom, tp_size)
+            intermediate = mlp.act_fn(gate_up)
+            return _mc2_fused_row_parallel_mm_rs(down_proj, intermediate, hcom, tp_size, hidden_states.shape[0])
     hidden_states = sp_all_gather(hidden_states)
     gate_up, _ = mlp.gate_up_proj(hidden_states)
     hidden_states = mlp.act_fn(gate_up)
