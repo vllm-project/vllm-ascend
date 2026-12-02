@@ -2202,7 +2202,7 @@ def test_draft_prefill_capture_accepts_draft_slot_mappings(dcp_size: int, num_re
     desc = BatchExecutionDescriptor(CUDAGraphMode.PIECEWISE, 8, num_reqs)
 
     def capture_one(self, create_forward_fn, progress_bar_desc):
-        create_forward_fn(desc, False)(CUDAGraphMode.PIECEWISE)
+        create_forward_fn(desc)(CUDAGraphMode.PIECEWISE)
 
     with (
         patch("vllm_ascend.worker.v2.input_batch.update_cos_sin"),

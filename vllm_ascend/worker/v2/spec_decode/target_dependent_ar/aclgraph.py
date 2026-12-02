@@ -137,7 +137,7 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
 
         with communicator_switch(), model_capture_wrapper(self.speculator, self.is_draft_model_prefill):
 
-            def create_forward_fn(desc: BatchExecutionDescriptor, warmup: bool):
+            def create_forward_fn(desc: BatchExecutionDescriptor):
                 num_tokens = desc.num_tokens
                 num_reqs = desc.num_reqs or min(num_tokens, self.max_num_reqs)
                 num_tokens_across_dp = (

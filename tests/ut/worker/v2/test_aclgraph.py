@@ -8,9 +8,11 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from vllm.compilation import breakable_cudagraph
 from vllm.config.compilation import CUDAGraphMode
 
 from vllm_ascend.ascend_forward_context import MoECommType
+from vllm_ascend.compilation import breakable_aclgraph
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph import (
     AutoRegressiveAclGraphManager,
     CudaGraphManager,
@@ -39,6 +41,42 @@ def _graph_config(pcp_size: int = 1) -> SimpleNamespace:
 
 def _query_shape(query_len):
     return {"decode_query_lens": {query_len: 8}}
+
+
+@pytest.mark.parametrize("fail_last_segment", [False, True])
+def test_breakable_segment_optimization(fail_last_segment):
+    class Graph(MagicMock):
+        def replay(self):
+            raise AssertionError("Optimization must not replay the graph")
+
+    graphs = [Graph(), Graph(), Graph()]
+    with (
+        patch.object(torch.cuda, "CUDAGraph", side_effect=graphs),
+        breakable_cudagraph.BreakableCUDAGraphCapture() as capture,
+    ):
+        capture.add_eager(lambda: None)
+        capture.add_eager(lambda: None)
+
+    entry = SimpleNamespace(capture=capture)
+    config = SimpleNamespace(ascend_compilation_config=SimpleNamespace(enable_super_kernel=True))
+    ctx = SimpleNamespace(cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE)
+    wrapper = object.__new__(breakable_aclgraph.BreakableACLGraphWrapper)
+    with (
+        patch.object(breakable_aclgraph, "get_ascend_config", return_value=config),
+        patch.object(breakable_aclgraph, "get_forward_context", return_value=ctx),
+        patch.object(breakable_cudagraph.BreakableCUDAGraphWrapper, "_capture"),
+    ):
+        if fail_last_segment:
+            graphs[-1].super_kernel_optimize.side_effect = RuntimeError("optimization failed")
+            with pytest.raises(RuntimeError, match="optimization failed"):
+                wrapper._capture(entry, (), {})
+            assert entry.capture is None
+        else:
+            wrapper._capture(entry, (), {})
+            assert entry.capture is capture
+
+    for graph in graphs:
+        graph.super_kernel_optimize.assert_called_once_with()
 
 
 def test_init_draft_prefill_graph():
@@ -264,8 +302,8 @@ def test_run_fullgraph_uses_legacy_graph():
     manager._updatable_graph_replay.assert_not_called()
 
 
-@pytest.mark.parametrize("warmup", [False, True])
-def test_capture_draft_prefill_prepares_pcp_inputs_and_runs_forward(warmup):
+@pytest.mark.parametrize("mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL])
+def test_capture_draft_prefill_prepares_pcp_inputs_and_runs_forward(mode):
     """Draft prefill capture stages PCP metadata before invoking its forward."""
     manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
     manager.speculator = object()
@@ -281,7 +319,7 @@ def test_capture_draft_prefill_prepares_pcp_inputs_and_runs_forward(warmup):
 
     def capture_side_effect(manager_arg, create_forward_fn, progress_bar_desc=None):
         assert manager_arg is manager
-        create_forward_fn(desc, warmup)(CUDAGraphMode.FULL)
+        create_forward_fn(desc)(mode)
 
     with (
         patch(
@@ -316,7 +354,7 @@ def test_capture_draft_prefill_prepares_pcp_inputs_and_runs_forward(warmup):
         max_query_len=4,
         pcp_manager=pcp_manager,
     )
-    forward_fn.assert_called_once_with(2, 8, metadata, slots, None, CUDAGraphMode.FULL)
+    forward_fn.assert_called_once_with(2, 8, metadata, slots, None, mode)
 
 
 def test_capture_draft_decode_prepares_inputs_and_runs_forward():
@@ -342,7 +380,7 @@ def test_capture_draft_decode_prepares_inputs_and_runs_forward():
 
     def capture_side_effect(manager_arg, create_forward_fn, progress_bar_desc=None):
         """Execute the captured forward function for the test descriptor."""
-        runner = create_forward_fn(desc, False)
+        runner = create_forward_fn(desc)
         runner(CUDAGraphMode.FULL)
 
     with (
