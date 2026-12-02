@@ -134,7 +134,7 @@ def test_scheduler_only_installs_queue_when_enabled(enabled, scheduler_cls, base
 
     with (
         patch.object(base_cls, "__init__", initialize_scheduler),
-        patch("vllm_ascend.ascend_config.init_ascend_config", return_value=ascend_config),
+        patch("vllm_ascend.core.short_request_first_scheduler.init_ascend_config", return_value=ascend_config),
     ):
         scheduler = scheduler_cls(vllm_config=vllm_config)
 

@@ -31,6 +31,8 @@ from vllm.v1.core.sched.request_queue import (
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.request import Request, RequestStatus
 
+from vllm_ascend.ascend_config import init_ascend_config
+
 
 class ShortRequestFirstRequestQueue(RequestQueue):
     """Three-lane waiting queue with short-request priority and simple aging.
@@ -371,8 +373,6 @@ class ShortRequestFirstScheduler(Scheduler):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
 
-        from vllm_ascend.ascend_config import init_ascend_config
-
         short_request_first_config = init_ascend_config(self.vllm_config).scheduler_config.short_request_first_config
         if short_request_first_config.enabled:
             install_short_request_first_waiting_queue(
@@ -387,8 +387,6 @@ class ShortRequestFirstAsyncScheduler(AsyncScheduler):
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
-
-        from vllm_ascend.ascend_config import init_ascend_config
 
         short_request_first_config = init_ascend_config(self.vllm_config).scheduler_config.short_request_first_config
         if short_request_first_config.enabled:
