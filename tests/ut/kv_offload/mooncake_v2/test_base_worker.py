@@ -3,6 +3,7 @@
 import ctypes
 import json
 import os
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -11,13 +12,13 @@ import torch
 from vllm.v1.kv_cache_interface import KVCacheConfig, MLAAttentionSpec
 
 from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs
-from vllm_ascend.core.kv_cache_interface import AscendMiniMaxM3Int8CacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import (
     MooncakeBaseConnectorWorker,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import MooncakeKVConnectorStats
-from vllm_ascend.worker.v2.attn_utils import _reshape_packed_attention_cache
+from vllm_ascend.models.minimax_m3.msa_m3 import AscendMiniMaxM3IndexerBackend, AscendMiniMaxM3SparseBackend
+from vllm_ascend.worker.v2 import attn_utils
 
 from .helpers import make_full_spec, make_kv_cache_tensor, make_sfa_indexer_spec, make_sliding_spec
 
@@ -102,23 +103,18 @@ def test_build_spec_mappings_expands_uniform_group_by_layer_spec() -> None:
     [(layout, spec) for layout in ("HND", "NHD") for spec in (make_full_spec, make_sliding_spec)] + [("C8", None)],
 )
 def test_register_kv_caches_uses_config_order_and_publishes_tensor_metadata(monkeypatch, layout, spec_factory) -> None:
-    shape = (4, 1, 16, 8) if layout == "HND" else (4, 16, 1, 8)
+    kernel_block_size = 128 if layout == "C8" else 16
+    head_size = 128 if layout == "C8" else 8
+    shape = (4, 1, 16, 8) if layout == "HND" else (4, kernel_block_size, 1, head_size)
     if layout == "C8":
-        spec = AscendMiniMaxM3Int8CacheSpec(block_size=32, num_kv_heads=1, head_size=8, dtype=torch.int8)
-        raw = torch.empty(2 * spec.page_size_bytes, dtype=torch.int8)
-        caches = _reshape_packed_attention_cache(raw, spec, 16)
-        assert caches[2].dtype == torch.float32
-        assert caches[2].shape == (4, 1, 16, 1)
-        block_shapes, block_lens = [(1, 16, 8), (1, 16, 8), (1, 16, 1)], [128, 128, 64]
-        assert [cache.data_ptr() - raw.data_ptr() for cache in caches] == [0, 128, 256]
-        assert all(not cache.is_contiguous() for cache in caches)
-        block_strides = [320, 320, 320]
+        backend = AscendMiniMaxM3SparseBackend
+        spec = backend.customize_spec(
+            replace(make_full_spec(block_size=256), dtype=torch.int8, head_size=head_size, head_size_v=head_size)
+        )
+        assert spec.state_content_size_bytes == 2 * head_size + 4
     else:
         spec = spec_factory()
-        caches = (torch.empty(shape, dtype=torch.float16), torch.empty(shape, dtype=torch.float16))
-        block_shapes, block_lens = [(1, 16, 8), (1, 16, 8)], [256, 256]
-        block_strides = block_lens
-    size = sum(cache.nbytes for cache in caches)
+    size = 4 * kernel_block_size * spec.state_content_size_bytes
     config = KVCacheConfig(
         num_blocks=2,
         kv_cache_tensors=[
@@ -131,6 +127,70 @@ def test_register_kv_caches_uses_config_order_and_publishes_tensor_metadata(monk
         ],
         kv_cache_groups=[KVCacheGroupSpec(layer_names=["layer.0"], kv_cache_spec=spec)],
     )
+    if layout == "C8":
+        indexer_spec = replace(
+            make_sfa_indexer_spec(block_size=256, replication_size=1),
+            dtype=torch.int8,
+            scale_dim=1,
+            scale_dtype=torch.float32,
+        )
+        specs = {"layer.0": spec, "layer.1": spec, "layer.0.indexer": indexer_spec}
+        block_stride = sum(layer_spec.page_size_bytes for layer_spec in specs.values())
+        config.kv_cache_tensors = [
+            make_kv_cache_tensor(
+                size=2 * block_stride,
+                layers=["layer.0", "layer.1"],
+                layer_stride=spec.page_size_bytes,
+                block_stride=block_stride,
+            ),
+            make_kv_cache_tensor(
+                size=2 * block_stride,
+                layers=["layer.0.indexer"],
+                layer_stride=indexer_spec.page_size_bytes,
+                block_stride=block_stride,
+                offset=2 * spec.page_size_bytes,
+            ),
+        ]
+        config.kv_cache_groups = [KVCacheGroupSpec(list(specs), UniformTypeKVCacheSpecs(spec.block_size, specs))]
+        config.kv_transfer_config = SimpleNamespace(kv_connector_extra_config={})
+        vllm_config = SimpleNamespace(
+            model_config=None,
+            cache_config=SimpleNamespace(cache_dtype="int8"),
+            additional_config={},
+            kv_transfer_config=config.kv_transfer_config,
+        )
+        monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: vllm_config)
+        monkeypatch.setattr(
+            attn_utils,
+            "get_layers_from_vllm_config",
+            lambda *_: {
+                "layer.0": SimpleNamespace(get_attn_backend=lambda: backend),
+                "layer.1": SimpleNamespace(get_attn_backend=lambda: backend),
+                "layer.0.indexer": SimpleNamespace(get_attn_backend=lambda: AscendMiniMaxM3IndexerBackend),
+            },
+        )
+        kv_caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), None, [kernel_block_size])
+        caches = kv_caches["layer.0"]
+        indexer_caches = kv_caches["layer.0.indexer"]
+        assert caches[2].dtype == torch.float32
+        assert caches[2].shape == (4, 1, 128, 1)
+        block_shapes = [(1, kernel_block_size, head_size)] * 2 + [(1, kernel_block_size, 1)]
+        kv_bytes = kernel_block_size * head_size
+        block_lens = [kv_bytes, kv_bytes, 4 * kernel_block_size]
+        block_strides = [sum(block_lens)] * 3
+        assert [cache.data_ptr() - caches[0].data_ptr() for cache in caches] == [0, kv_bytes, 2 * kv_bytes]
+        second_layer = kv_caches["layer.1"]
+        assert second_layer[0].data_ptr() - caches[0].data_ptr() == 2 * spec.page_size_bytes
+        assert all(not cache.is_contiguous() for cache in caches)
+        assert all(cache.is_contiguous() for cache in indexer_caches)
+        for cache in caches:
+            cache.fill_(1)
+        assert all(torch.count_nonzero(cache) == 0 for cache in (*second_layer, *indexer_caches))
+    else:
+        caches = (torch.empty(shape, dtype=torch.float16), torch.empty(shape, dtype=torch.float16))
+        kv_caches = {"layer.0": list(caches)}
+        block_shapes, block_lens = [(1, 16, 8), (1, 16, 8)], [256, 256]
+        block_strides = block_lens
     worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
     worker.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=16))
     worker.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
@@ -138,7 +198,7 @@ def test_register_kv_caches_uses_config_order_and_publishes_tensor_metadata(monk
     worker.kv_cache_config = config
     worker.engine_id = "engine-d"
     worker.te_rpc_port = 9000
-    worker.block_size = 16
+    worker.block_size = kernel_block_size
     worker.side_channel_host = "10.0.0.1"
     worker.handshake_port = 5000
     transfer_engine = MagicMock()
@@ -153,19 +213,30 @@ def test_register_kv_caches_uses_config_order_and_publishes_tensor_metadata(monk
         MagicMock(),
     )
 
-    worker.register_kv_caches({"layer.0": list(caches)})
+    worker.register_kv_caches(kv_caches)
 
     metadata = worker.xfer_handshake_metadata
     assert metadata is not None
-    assert metadata.layer_names == ["layer.0"]
-    assert metadata.layer_block_sizes == [spec.block_size]
-    assert metadata.kv_caches_base_addr == [[cache.data_ptr() for cache in caches]]
-    assert metadata.block_shapes == [block_shapes]
-    assert metadata.block_size_scales == [[2] * len(caches)]
-    assert metadata.block_strides == [block_strides]
-    assert metadata.block_lens == [block_lens]
+    assert metadata.layer_names == list(kv_caches)
+    assert metadata.layer_block_sizes[0] == spec.block_size
+    assert metadata.kv_caches_base_addr == [[cache.data_ptr() for cache in parts] for parts in kv_caches.values()]
+    assert metadata.block_shapes[0] == block_shapes
+    assert metadata.block_size_scales[0] == [2] * len(caches)
+    assert metadata.block_strides[0] == block_strides
+    assert metadata.block_lens[0] == block_lens
     assert caches[0].shape == shape
     transfer_engine.register_buffer.assert_called_once()
+    if layout == "C8":
+        assert metadata.block_strides[1] == block_strides
+        assert metadata.block_strides[2] == metadata.block_lens[2] == [1024, 512]
+        ptrs, lengths = transfer_engine.register_buffer.call_args.args
+        assert ptrs == [caches[0].data_ptr(), indexer_caches[0].data_ptr()]
+        for parts, strides, lengths_per_block in zip(kv_caches.values(), metadata.block_strides, metadata.block_lens):
+            for cache, stride, block_len in zip(parts, strides, lengths_per_block):
+                last_block_end = cache.data_ptr() + (cache.shape[0] - 1) * stride + block_len
+                assert any(
+                    ptr <= cache.data_ptr() and last_block_end <= ptr + length for ptr, length in zip(ptrs, lengths)
+                )
 
 
 @pytest.mark.parametrize(
