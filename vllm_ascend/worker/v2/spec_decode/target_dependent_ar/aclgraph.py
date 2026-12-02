@@ -138,7 +138,7 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
         """
 
         with communicator_switch(), model_capture_wrapper(self.speculator, self.is_draft_model_prefill):
-            if self.speculator.uses_upstream_swa_graph:
+            if not self.is_draft_model_prefill:
                 capture_kwargs = {}
                 if slot_mappings_buffer is not None:
                     capture_kwargs["slot_mappings_buffer"] = slot_mappings_buffer
@@ -178,26 +178,8 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
                     max_query_len=desc.max_query_len or desc.uniform_token_count,
                     pcp_manager=pcp_manager,
                 )
-                if self.is_draft_model_prefill:
-                    return lambda cg_mode: forward_fn(
-                        num_reqs, num_tokens, attn_metadata, slot_mappings, num_tokens_across_dp, cg_mode
-                    )
-                seq_lens_cpu_upper_bound = input_buffers.seq_lens_cpu[:num_reqs]
-                # The parent now passes FULL while recording a full graph.
-                # Record the draft steps directly; FULL on this descriptor
-                # would make _multi_step_decode replay the unfinished graph.
                 return lambda cg_mode: forward_fn(
-                    num_reqs,
-                    cg_mode == CUDAGraphMode.PIECEWISE,
-                    BatchExecutionDescriptor(
-                        cg_mode=CUDAGraphMode.NONE if cg_mode == CUDAGraphMode.FULL else cg_mode,
-                        num_tokens=num_tokens,
-                        num_reqs=num_reqs,
-                    ),
-                    num_tokens_across_dp,
-                    seq_lens_cpu_upper_bound,
-                    # vLLM #60335 added `num_speculative_steps` on main.
-                    *(self.speculator.num_speculative_steps,),
+                    num_reqs, num_tokens, attn_metadata, slot_mappings, num_tokens_across_dp, cg_mode
                 )
 
             CudaGraphManager.capture(self, create_forward_fn, progress_bar_desc=progress_bar_desc)
@@ -209,7 +191,7 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
             "ACL graph replay is active for the V2 draft model (%s, logged once per phase).",
             "prefill" if self.is_draft_model_prefill else "decode",
         )
-        if not self.is_draft_model_prefill and self.speculator.uses_upstream_swa_graph:
+        if not self.is_draft_model_prefill and self.speculator.supports_decode_metadata_update:
             return super().run_fullgraph(desc)
         assert self.update_stream is not None
 
@@ -231,7 +213,9 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
         ret = super().run_fullgraph(desc)
         # Mirror vLLM's DP graph-replay token-count metadata.
         num_tokens_across_dp = torch.full([self.speculator.dp_size], num_tokens)
-        attn_metadata = self.speculator.model_state.attn_metadata
+        attn_metadata = (
+            self.speculator.model_state.attn_metadata if self.is_draft_model_prefill else draft_attn_metadatas[0]
+        )
         # Attention graph updates must see the draft ModelConfig.
         # set_forward_context() does not update the current VllmConfig.
         # TODO: Remove this explicit current-config scope once ACL graph replay
