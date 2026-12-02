@@ -1,5 +1,0 @@
-pr: 24011
-entries:
-  - category: performance
-    text: The opt-in MsaIndexScore A8C8 path for MiniMax-M3 now reuses the fused QK-norm/RoPE/cache Triton kernel by quantizing the index key in-kernel, removing the separate prepare/insert kernel chain from every decode step while keeping the INT8 KV-capacity gain.
-    hardware: [A2, A3]
