@@ -19,7 +19,7 @@ from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorTransferResults
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
-from vllm.utils.network_utils import make_zmq_path
+from vllm.utils.network_utils import is_valid_ipv6_address, make_zmq_path
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
@@ -45,6 +45,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeTransferMetadataGroups,
     ReqMeta,
 )
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_scheduler import VERIFY_LEASE_MSG
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     SizedDict,
     ensure_zmq_recv,
@@ -64,6 +65,8 @@ from vllm_ascend.distributed.kv_transfer.utils.utils import (
     as_uint64_transfer_array,
     concat_uint64_chunks,
 )
+
+LEASE_CHECK_TIMEOUT_MS = 1000
 
 
 class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
@@ -277,6 +280,9 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
 
                 if submission_error is not None:
                     raise submission_error
+                completed = {req_id: meta for req_id, meta in requests.items() if req_id not in failed_request_ids}
+                if completed:
+                    failed_request_ids.update(self._verify_remote_leases(remote_host, remote_port, completed))
             except Exception:
                 failed_request_ids = set(requests)
                 # An aggregation/bookkeeping exception can interrupt as_completed.
@@ -320,19 +326,37 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         failed = submission_error is not None
         if submission_error is not None:
             logger.error("Mooncake request %s submission failed: %s", request_id, submission_error)
+
+        def complete_request(request_failed: bool) -> None:
+            if not request_failed:
+                try:
+                    request_failed = bool(
+                        self._verify_remote_leases(request.remote_host, request.remote_port, {request_id: request})
+                    )
+                except Exception:
+                    request_failed = True
+                    logger.exception(
+                        "Mooncake lease verification failed for request %s from %s:%s",
+                        request_id,
+                        request.remote_host,
+                        request.remote_port,
+                    )
+            self._finish_request(request_id, request, request_failed)
+
         if not pending:
-            self._finish_request(request_id, request, failed)
+            complete_request(failed)
             return
         completion_lock = threading.Lock()
         registering = True
         finished = False
 
-        def finish_if_ready() -> None:
+        def claim_finish() -> tuple[bool, bool]:
             nonlocal finished
             # Called under completion_lock, including from the fallback path.
             if not registering and not pending and not finished:
-                self._finish_request(request_id, request, failed)
                 finished = True
+                return True, failed
+            return False, failed
 
         def on_done(future: Future[None]) -> None:
             nonlocal failed
@@ -345,7 +369,9 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             with completion_lock:
                 failed = failed or task_failed
                 pending.discard(future)
-                finish_if_ready()
+                should_finish, request_failed = claim_finish()
+            if should_finish:
+                complete_request(request_failed)
 
         try:
             for future in future_to_task:
@@ -361,7 +387,9 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         finally:
             with completion_lock:
                 registering = False
-                finish_if_ready()
+                should_finish, request_failed = claim_finish()
+            if should_finish:
+                complete_request(request_failed)
 
     def _mark_request_failed(self, request_metadata: ReqMeta) -> None:
         if not self.can_report_invalid_block_ids:
@@ -732,6 +760,27 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             submission_error = exc
 
         return future_to_task, submission_error
+
+    def _verify_remote_leases(self, host: str, port: int, requests: dict[str, ReqMeta]) -> set[str]:
+        """Check producer ownership after every transfer bucket has completed."""
+        path = make_zmq_path("tcp", host, port)
+        leases = tuple((meta.remote_request_id, meta.remote_lease_nonce) for meta in requests.values())
+        # Share the process context; keep each REQ socket local to one exchange.
+        with zmq.Context.instance().socket(zmq.REQ) as sock:  # type: ignore[attr-defined]
+            sock.setsockopt(zmq.LINGER, 0)  # type: ignore[attr-defined]
+            sock.setsockopt(zmq.SNDTIMEO, LEASE_CHECK_TIMEOUT_MS)  # type: ignore[attr-defined]
+            sock.setsockopt(zmq.RCVTIMEO, LEASE_CHECK_TIMEOUT_MS)  # type: ignore[attr-defined]
+            if is_valid_ipv6_address(host):
+                sock.setsockopt(zmq.IPV6, 1)  # type: ignore[attr-defined]
+            sock.connect(path)
+            sock.send(self.encoder.encode((VERIFY_LEASE_MSG, leases)))
+            response = msgspec.msgpack.decode(sock.recv(), type=list[bool])
+        if len(response) != len(requests):
+            raise ValueError("Mooncake lease verification response count mismatch")
+        failed = {req_id for req_id, valid in zip(requests, response) if not valid}
+        if failed:
+            logger.warning("Mooncake producer no longer holds verified KV for requests %s", sorted(failed))
+        return failed
 
     def _build_transfer_block_buckets(
         self,

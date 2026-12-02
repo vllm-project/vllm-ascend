@@ -1370,6 +1370,7 @@ def test_handle_requests_attributes_failed_tp_to_affected_requests(
         )
     )
 
+    thread._verify_remote_leases = MagicMock(return_value=set())
     completed_future: Future[None] = Future()
     completed_future.set_result(None)
     completed_result = MagicMock(wraps=completed_future.result)
@@ -1555,12 +1556,14 @@ def test_validate_remote_metadata_rejects_invalid_topology(
 
 @pytest.mark.parametrize("can_report", [True, False])
 @pytest.mark.parametrize("batch_error", [False, True])
+@pytest.mark.parametrize("lease_valid", [True, False])
 @pytest.mark.parametrize("mode", ["batch", "request"])
 def test_worker_run_marks_only_failed_requests_and_finishes_the_batch(
     mode: str,
     monkeypatch: pytest.MonkeyPatch,
     can_report: bool,
     batch_error: bool,
+    lease_valid: bool,
 ) -> None:
     thread = make_thread(
         pull_transfer_mode=mode, device=0, ready_event=threading.Event(), can_report_invalid_block_ids=can_report
@@ -1588,6 +1591,7 @@ def test_worker_run_marks_only_failed_requests_and_finishes_the_batch(
         return futures, None
 
     thread._submit_transfer_group = MagicMock(side_effect=submit_group)
+    thread._verify_remote_leases = MagicMock(return_value=set() if lease_valid else {"request-a"})
     set_device = MagicMock()
     monkeypatch.setattr(torch.npu, "set_device", set_device)
 
@@ -1596,8 +1600,14 @@ def test_worker_run_marks_only_failed_requests_and_finishes_the_batch(
 
     set_device.assert_called_once_with(0)
     assert thread.ready_event.is_set()
-    expected_failed = set(requests) if batch_error else {"request-b"}
-    assert thread.invalid_block_ids == (({10, 20} if batch_error else {20}) if can_report else set())
+    if batch_error:
+        thread._verify_remote_leases.assert_not_called()
+    else:
+        # A failed READ must never enter the post-read lease verification group.
+        thread._verify_remote_leases.assert_called_once_with("10.0.0.1", 6000, {"request-a": requests["request-a"]})
+    expected_failed = set(requests) if batch_error or not lease_valid else {"request-b"}
+    expected_invalid = {block for request_id in expected_failed for block in requests[request_id].local_block_ids[0]}
+    assert thread.invalid_block_ids == (expected_invalid if can_report else set())
     assert thread.get_and_clear_finished_requests() == KVConnectorTransferResults(
         finished_recving=set(requests), failed_recving=expected_failed
     )
@@ -2424,6 +2434,42 @@ def test_compute_block_ids_across_unequal_block_size_dcp_matrix(
     assert result == expected
 
 
+@pytest.mark.parametrize("mode", ["batch", "request"])
+def test_read_lease_is_checked_after_all_transfer_tasks_complete(mode: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    thread = make_thread(pull_transfer_mode=mode)
+    events = []
+    remote = make_metadata_groups(pp_metadata=make_pp_metadata())
+    thread._get_remote_metadata = MagicMock(return_value=remote)
+    thread.remote_tp_rank_groups = {"engine-p": {0: {}}}
+    thread.remote_layer_index_pairs = {"engine-p": {0: []}}
+    thread._build_transfer_block_buckets = MagicMock(return_value=({(0, 0): {}}, {(0, 0): {"r"}}))
+    future: Future[None] = Future()
+    future.set_result(None)
+    original_result = future.result
+
+    def finish():
+        events.append("read completed")
+        return original_result()
+
+    monkeypatch.setattr(future, "result", finish)
+    thread.executor = MagicMock()
+    thread.executor.submit.return_value = future
+
+    def verify(*args):
+        assert events == ["read completed"]
+        events.append("lease checked")
+        return {"r"}
+
+    thread._verify_remote_leases = verify
+    thread.add_requests("engine-p", {"r": make_req_meta()})
+    thread._process_next()
+    assert thread.get_and_clear_finished_requests() == KVConnectorTransferResults(
+        finished_recving={"r"},
+        failed_recving={"r"},
+    )
+    assert events == ["read completed", "lease checked"]
+
+
 @pytest.mark.parametrize(("local_tp", "remote_tp"), [(4, 8), (8, 4), (4, 4), (2, 3)])
 @pytest.mark.parametrize("remote_pcp", [1, 2])
 def test_replicated_mamba_selects_one_complete_producer_replica(local_tp: int, remote_tp: int, remote_pcp: int) -> None:
@@ -2736,6 +2782,7 @@ def test_pull_modes_preserve_addresses_and_select_read_granularity(mode, read_co
     options = {} if mode == "request" else {"pull_transfer_mode": mode}
     config = SimpleNamespace(kv_transfer_config=SimpleNamespace(get_from_extra_config=options.get))
     thread = make_thread(pull_transfer_mode=MooncakePullRecvingThread._get_pull_transfer_mode(config))
+    thread._verify_remote_leases = MagicMock(return_value=set())
     thread._get_remote_metadata = MagicMock(return_value=make_metadata_groups(pp_metadata=make_pp_metadata()))
     thread.remote_tp_rank_groups = {"engine-p": {0: {(0, 0): [[0]]}}}
     thread.remote_layer_index_pairs = {"engine-p": {0: [(0, 0)]}}
@@ -2773,6 +2820,7 @@ def test_pull_modes_preserve_addresses_and_select_read_granularity(mode, read_co
 @pytest.mark.parametrize("failure", ["submit", "read"])
 def test_request_completion_drains_reads(failure, monkeypatch):
     thread = make_thread(pull_transfer_mode="request", device=0, ready_event=threading.Event())
+    thread._verify_remote_leases = MagicMock(return_value=set())
     remote = make_metadata_groups(pp_metadata=make_pp_metadata())
     remote.metadata_by_pp_rank[1] = remote.metadata_by_pp_rank[0]
     thread._get_remote_metadata = MagicMock(return_value=remote)
@@ -2857,6 +2905,7 @@ def test_callback_registration_failure_drains_and_finishes_once(registration, mo
 @pytest.mark.parametrize("mode", ["request", "batch"])
 def test_pull_fallback_drains_before_finish_and_keeps_other_engines(mode, monkeypatch):
     thread = make_thread(pull_transfer_mode=mode, device=0, ready_event=threading.Event())
+    thread._verify_remote_leases = MagicMock(return_value=set())
     pending: Future[None] = Future()
     healthy: Future[None] = Future()
     healthy.set_result(None)

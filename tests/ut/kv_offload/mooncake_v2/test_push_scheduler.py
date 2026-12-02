@@ -169,11 +169,11 @@ def test_shared_service_preserves_pull_query_and_completion_protocol():
             query(thread, (GET_META_MSG,)), type=MooncakeTransferMetadataGroups
         )
         assert groups.engine_id == "d"
-        thread.add_delayed_request("request")
-        assert query(thread, (DONE_RECVING_MSG, "request")) == ACK_MSG
+        nonce = thread.add_delayed_request("request")
+        assert query(thread, (DONE_RECVING_MSG, "request", nonce)) == ACK_MSG
         assert "request" not in thread.delayed_free_requests
         assert thread.finished_requests.get_nowait() == "request"
-        assert query(thread, (DONE_RECVING_MSG, "request")) == ACK_MSG
+        assert query(thread, (DONE_RECVING_MSG, "request", nonce)) == ACK_MSG
         assert thread.finished_requests.empty()
     finally:
         thread.shutdown()

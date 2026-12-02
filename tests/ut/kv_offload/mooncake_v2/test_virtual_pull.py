@@ -33,6 +33,7 @@ def params(virtual=False):
         remote_port=1,
         remote_engine_id="absent-p",
         remote_request_id="p-request",
+        remote_lease_nonce="p-lease",
         remote_num_prompt_tokens=256,
     )
 
@@ -89,11 +90,12 @@ def test_allocation_and_completion_ack(virtual, external):
     if external:
         m = s.build_connector_meta(MagicMock())
         assert m.requests[r.request_id].do_virtual is virtual
+        assert m.requests[r.request_id].remote_lease_nonce == "p-lease"
         s.update_connector_output(KVConnectorOutput(finished_recving={r.request_id}))
     if virtual:
         s._recving_thread.add_request.assert_not_called()
     else:
-        s._recving_thread.add_request.assert_called_once_with("127.0.0.1", 1, "p-request")
+        s._recving_thread.add_request.assert_called_once_with("127.0.0.1", 1, "p-request", "p-lease")
 
 
 @pytest.mark.parametrize("allocated", [False, True])

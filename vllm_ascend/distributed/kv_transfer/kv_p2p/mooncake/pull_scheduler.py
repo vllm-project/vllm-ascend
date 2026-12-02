@@ -6,6 +6,7 @@ import logging
 import queue
 import threading
 import time
+import uuid
 from collections import OrderedDict, defaultdict, deque
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
@@ -53,6 +54,7 @@ if TYPE_CHECKING:
 
 
 DONE_RECVING_MSG = b"done_recving_msg"
+VERIFY_LEASE_MSG = b"verify_lease_msg"
 ACK_MSG = b"ACK"
 PRODUCER_LEASE_CACHE_TTL_SECONDS = 600
 PRODUCER_LEASE_CACHE_MAX_SIZE = 1024
@@ -83,6 +85,7 @@ class MooncakeSchedulerSendingThread(MooncakeMetadataThread):
         super().__init__(host, port, engine_id, metadata, tp_size, pp_size, pcp_size, dcp_size, use_kv_pp, ready_event)
         self.delayed_free_requests: OrderedDict[str, float] = OrderedDict()
         self.renewed_requests: OrderedDict[str, float] = OrderedDict()
+        self.lease_nonces: dict[str, str] = {}
         self.kv_lease_duration = kv_lease_duration
         self.lease_extension = kv_lease_duration * 2 // 3
         self.finished_requests: queue.SimpleQueue[str] = queue.SimpleQueue()
@@ -92,10 +95,19 @@ class MooncakeSchedulerSendingThread(MooncakeMetadataThread):
         # field from the sending thread, so it needs no lock.
         self._next_status_report_at = 0.0
 
-    def add_delayed_request(self, request_id: str) -> None:
+    def add_delayed_request(self, request_id: str) -> str:
         with self.state_lock:
-            if request_id not in self.delayed_free_requests and request_id not in self.renewed_requests:
-                self.delayed_free_requests[request_id] = time.monotonic() + self.kv_lease_duration
+            if request_id in self.delayed_free_requests or request_id in self.renewed_requests:
+                raise ValueError(f"Mooncake request {request_id} already holds a lease")
+            nonce = uuid.uuid4().hex
+            self.delayed_free_requests[request_id] = time.monotonic() + self.kv_lease_duration
+            self.lease_nonces[request_id] = nonce
+            return nonce
+
+    def _verify_leases(self, leases: tuple[tuple[str, str | None], ...]) -> list[bool]:
+        with self.state_lock:
+            # Match the physical hold, not a wall-clock estimate of expiry.
+            return [nonce is not None and self.lease_nonces.get(req_id) == nonce for req_id, nonce in leases]
 
     def _handle_heartbeat(self, request_ids: Sequence[str]) -> None:
         extended = unchanged = unknown = 0
@@ -150,6 +162,7 @@ class MooncakeSchedulerSendingThread(MooncakeMetadataThread):
         with self.state_lock:
             self.delayed_free_requests.clear()
             self.renewed_requests.clear()
+            self.lease_nonces.clear()
         while not self.finished_requests.empty():
             self.finished_requests.get_nowait()
 
@@ -186,8 +199,11 @@ class MooncakeSchedulerSendingThread(MooncakeMetadataThread):
                 msg = decoder.decode(payload[0])
                 if msg and msg[0] == GET_META_MSG:
                     sock.send_multipart((identity, b"", self.encoded_metadata))
-                elif msg[0] == DONE_RECVING_MSG and len(msg) == 2:
-                    self._handle_finished_request(str(msg[1]))
+                elif msg[0] == VERIFY_LEASE_MSG and len(msg) == 2:
+                    result = self._verify_leases(msg[1])
+                    sock.send_multipart((identity, b"", msgspec.msgpack.encode(result)))
+                elif msg[0] == DONE_RECVING_MSG and len(msg) == 3:
+                    self._handle_finished_request(str(msg[1]), msg[2])
                     sock.send_multipart((identity, b"", ACK_MSG))
                 elif msg[0] == HEARTBEAT_MSG and len(msg) == 2:
                     if not isinstance(msg[1], (list, tuple)) or not all(isinstance(req_id, str) for req_id in msg[1]):
@@ -199,10 +215,17 @@ class MooncakeSchedulerSendingThread(MooncakeMetadataThread):
             except Exception:
                 logger.exception("Failed to handle Mooncake scheduler control message")
 
-    def _handle_finished_request(self, request_id: str) -> None:
+    def _handle_finished_request(self, request_id: str, nonce: str | None = None) -> None:
+        stale_nonce = False
+        finished = False
         with self.state_lock:
-            finished = self._mark_finished_locked(request_id)
-        if finished:
+            if nonce is None or self.lease_nonces.get(request_id) != nonce:
+                stale_nonce = True
+            else:
+                finished = self._mark_finished_locked(request_id)
+        if stale_nonce:
+            logger.warning("Ignoring Mooncake DONE with stale or missing lease for request %s", request_id)
+        elif finished:
             self._log_lease_finish(request_id)
         else:
             logger.warning(
@@ -218,6 +241,7 @@ class MooncakeSchedulerSendingThread(MooncakeMetadataThread):
             return False
         self.delayed_free_requests.pop(request_id, None)
         self.renewed_requests.pop(request_id, None)
+        self.lease_nonces.pop(request_id, None)
         self.finished_requests.put(request_id)
         return True
 
@@ -293,14 +317,14 @@ class MooncakeSchedulerRecvingThread(threading.Thread):
         super().__init__(daemon=True, name="MooncakeSchedulerRecvingThread")
         self.ready_event = ready_event
         self.stop_event = threading.Event()
-        self.request_queue: queue.Queue[tuple[str, int, str] | None] = queue.Queue()
+        self.request_queue: queue.Queue[tuple[str, int, str, str | None] | None] = queue.Queue()
         self.encoder = msgspec.msgpack.Encoder()
         self.remote_sockets: dict[str, deque[Any]] = defaultdict(deque)
         self.remote_sockets_lock = threading.Lock()
         self.zmq_context: Any | None = None
 
-    def add_request(self, remote_host: str, remote_port: int, request_id: str) -> None:
-        self.request_queue.put((remote_host, remote_port, request_id))
+    def add_request(self, remote_host: str, remote_port: int, request_id: str, nonce: str | None = None) -> None:
+        self.request_queue.put((remote_host, remote_port, request_id, nonce))
 
     def shutdown(self) -> None:
         if not self.stop_event.is_set():
@@ -352,13 +376,13 @@ class MooncakeSchedulerRecvingThread(threading.Thread):
                     self.zmq_context = None
             self._clear_pending_requests()
 
-    def _send_done_recving(self, remote_host: str, remote_port: int, request_id: str) -> None:
+    def _send_done_recving(self, remote_host: str, remote_port: int, request_id: str, nonce: str | None = None) -> None:
         path = make_zmq_path("tcp", remote_host, remote_port)
         sock = self._get_remote_socket(path)
         try:
             ensure_zmq_send(
                 sock,
-                self.encoder.encode((DONE_RECVING_MSG, request_id)),
+                self.encoder.encode((DONE_RECVING_MSG, request_id, nonce)),
                 path,
             )
             response = ensure_zmq_recv(sock, path)
@@ -410,8 +434,8 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
         # Producer requests whose blocks must remain allocated until read.
         self._reqs_need_send: dict[str, float] = {}
         self._reqs_in_batch: set[str] = set()
-        # D request -> (P scheduler host, port, P request id).
-        self._reqs_recv_info: dict[str, tuple[str, int, str]] = {}
+        # D request -> (P scheduler host, port, P request id, lease nonce).
+        self._reqs_recv_info: dict[str, tuple[str, int, str, str | None]] = {}
         # Successful validations expire and have a bounded endpoint count.
         # Only the scheduler thread accesses this cache.
         self._validated_producer_leases: TTLCache[tuple[str, int], tuple[str, int]] = TTLCache(
@@ -558,6 +582,7 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
                     params["remote_host"],
                     params["remote_port"],
                     params["remote_request_id"],
+                    params.get("remote_lease_nonce"),
                 )
                 if num_external_tokens > 0:
                     self._reqs_need_recv[request.request_id] = (
@@ -652,7 +677,10 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
                     if self._recving_thread is None:
                         raise RuntimeError("Producer Mooncake scheduler cannot acknowledge a receive request")
                     self._recving_thread.add_request(
-                        params["remote_host"], params["remote_port"], params["remote_request_id"]
+                        params["remote_host"],
+                        params["remote_port"],
+                        params["remote_request_id"],
+                        params.get("remote_lease_nonce"),
                     )
                 else:
                     logger.warning("Got invalid KVTransferParams. params=%s.", params)
@@ -674,6 +702,7 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
         computed_block_ids = self._get_transfer_block_ids(block_ids, prompt_len)
         num_computed_blocks = sum(len(group_block_ids) for group_block_ids in computed_block_ids)
         delay_free_blocks = num_computed_blocks > 0
+        lease_nonce = None
         if delay_free_blocks:
             logger.info(
                 "Delaying free of %d blocks for request %s",
@@ -684,7 +713,7 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
             self._reqs_need_send[request.request_id] = delay_start_time
             if self._sending_thread is None:
                 raise RuntimeError("Mooncake scheduler metadata has not been initialized")
-            self._sending_thread.add_delayed_request(request.request_id)
+            lease_nonce = self._sending_thread.add_delayed_request(request.request_id)
 
         return delay_free_blocks, {
             "do_remote_prefill": True,
@@ -693,6 +722,7 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
             "remote_num_prompt_tokens": prompt_len,
             "remote_engine_id": self.engine_id,
             "remote_request_id": request.request_id,
+            "remote_lease_nonce": lease_nonce,
             "remote_host": self.side_channel_host,
             "remote_port": self.side_channel_port,
             "remote_kv_lease_duration": self._kv_lease_duration,
