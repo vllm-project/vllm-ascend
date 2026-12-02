@@ -323,6 +323,11 @@
 #
 # ** 11. File: platform/patch_mamba_block_aligned_split.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   GDN CoW: reserve a private page for a fresh local same-column checkpoint.
+#   Defer to upstream #66938 for supported mid-block resumes. The aligned-hit
+#   fallback makes the shared page private before the existing allocator runs.
+#   A fresh partial hit may also fill an earlier null slot (vLLM #60888).
+#
 #   1. `vllm.v1.core.sched.scheduler.Scheduler._mamba_block_aligned_split`
 #    Why:
 #       On a PD decode consumer, a request with one prompt token remaining can

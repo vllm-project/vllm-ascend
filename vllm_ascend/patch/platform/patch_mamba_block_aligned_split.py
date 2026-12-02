@@ -31,14 +31,27 @@ blocks are always verified prompt blocks there, while the backoff would leave
 the final full mamba-align state page unmaterialized across the chunk boundary
 (copy-on-write in MambaManager.allocate_new_blocks), pinning hybrid prefix
 hits one full page (or entirely) short.
+
+For a standalone MRV2 GDN request that would split at a same-column
+checkpoint, the scheduler and allocator share a request-scoped CoW plan.
 """
 
 import functools
 import inspect
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 
+from vllm.v1.core import single_type_kv_cache_manager as cache_manager
+from vllm.v1.core.sched import scheduler
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.kv_cache_interface import MambaSpec, get_mamba_prefill_checkpoint_position
 from vllm.v1.request import Request
 
+from vllm_ascend.core.kv_cache_interface import (
+    can_reuse_cow_checkpoint,
+    get_cow_checkpoint_column,
+    supports_gdn_checkpoint_cow,
+)
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
     _skips_eagle_block_drop,
 )
@@ -46,6 +59,216 @@ from vllm_ascend.patch.platform.patch_mamba_config import (
     _get_sparse_index_kpool,
     _using_kv_store,
 )
+
+_allow_cow_checkpoint = ContextVar("ascend_allow_cow_checkpoint", default=False)
+_planned_cow = ContextVar("ascend_planned_cow", default=None)
+_original_schedule = Scheduler.schedule
+
+
+@functools.wraps(_original_schedule)
+def _schedule(self, *args, **kwargs):
+    if not getattr(self, "mamba_partial_cache_hit", False):
+        return _original_schedule(self, *args, **kwargs)
+    token = _planned_cow.set({})
+    try:
+        return _original_schedule(self, *args, **kwargs)
+    finally:
+        _planned_cow.reset(token)
+
+
+@contextmanager
+def allow_gdn_cow_checkpoint():
+    token = _allow_cow_checkpoint.set(True)
+    try:
+        yield
+    finally:
+        _allow_cow_checkpoint.reset(token)
+
+
+_original_valid = scheduler.is_mamba_prefill_checkpoint_valid
+
+
+@functools.wraps(_original_valid)
+def _is_checkpoint_valid(
+    query_start, query_end, checkpoint_position, hash_block_size, mamba_block_size, checkpoint_alignment
+):
+    return _original_valid(
+        query_start,
+        query_end,
+        checkpoint_position,
+        hash_block_size,
+        mamba_block_size,
+        checkpoint_alignment,
+    ) or (
+        _allow_cow_checkpoint.get()
+        and can_reuse_cow_checkpoint(
+            query_start,
+            query_end,
+            checkpoint_position,
+            hash_block_size,
+            mamba_block_size,
+            checkpoint_alignment,
+        )
+    )
+
+
+def should_allow_scheduler_cow(sched, request, new_tokens, local_tokens, external_tokens):
+    """Check the same fresh-local-prefill contract used during allocation."""
+    if not (
+        _planned_cow.get() is not None
+        and getattr(sched, "mamba_has_prefill_checkpoint_blocks", False)
+        and sched.vllm_config.use_v2_model_runner
+        and sched.mamba_partial_cache_hit
+        and sched.vllm_config.kv_transfer_config is None
+        and request.num_computed_tokens == 0
+        and local_tokens > 0
+        and external_tokens == 0
+        and local_tokens + new_tokens == request.num_prompt_tokens == request.num_tokens
+        and all(
+            not isinstance(group.kv_cache_spec, MambaSpec) or supports_gdn_checkpoint_cow(group.kv_cache_spec)
+            for group in sched.kv_cache_config.kv_cache_groups
+        )
+    ):
+        return None
+
+    end = request.num_prompt_tokens
+    position = get_mamba_prefill_checkpoint_position(
+        end,
+        sched.hash_block_size,
+        False,
+        num_hash_lookahead_tokens=sched.num_hash_lookahead_tokens,
+    )
+    geometry = (
+        local_tokens,
+        end,
+        position,
+        sched.hash_block_size,
+        sched.cache_config.block_size,
+        sched.mamba_prefill_checkpoint_alignment,
+    )
+    # Give native #66938 precedence on cores that already allow this checkpoint.
+    if can_reuse_cow_checkpoint(*geometry) and not _original_valid(*geometry):
+        return local_tokens, end, position
+    return None
+
+
+_manager = cache_manager.MambaManager
+_original_get_num_blocks = _manager.get_num_blocks_to_allocate
+_original_apply_cow = _manager._apply_cow
+_original_allocate_new_blocks = _manager.allocate_new_blocks
+_original_add_local = _manager.add_local_computed_blocks
+
+
+@functools.wraps(_original_get_num_blocks)
+def _get_num_blocks(
+    self,
+    request_id,
+    num_tokens,
+    new_computed_blocks,
+    total_computed_tokens,
+    num_local_computed_tokens,
+    num_tokens_main_model,
+    apply_admission_cap=False,
+    prefill_end=0,
+):
+    plan = (_planned_cow.get() or {}).get(request_id)
+    column = None
+    if (
+        plan is not None
+        and plan[:2] == (total_computed_tokens, num_tokens_main_model)
+        and supports_gdn_checkpoint_cow(self.kv_cache_spec)
+        and request_id not in self._allocated_block_reqs
+        and total_computed_tokens == num_local_computed_tokens > 0
+        and (prefill_end == 0 or num_tokens_main_model == prefill_end)
+        and new_computed_blocks
+        and not new_computed_blocks[-1].is_null
+    ):
+        column = get_cow_checkpoint_column(*plan[:2], self.block_size)
+    restored = (num_local_computed_tokens - 1) // self.block_size
+    skipped = column is not None and column < restored
+    # An earlier GDN page on a fine-grained hit is a null slot, not a hit.
+    if skipped:
+        assert column < len(new_computed_blocks) and new_computed_blocks[column].is_null
+    with allow_gdn_cow_checkpoint() if column is not None else nullcontext():
+        required = _original_get_num_blocks(
+            self,
+            request_id,
+            num_tokens,
+            new_computed_blocks,
+            total_computed_tokens,
+            num_local_computed_tokens,
+            num_tokens_main_model,
+            apply_admission_cap or column is not None,
+            prefill_end,
+        )
+    # Estimation stays read-only for planned CoW. Commit in add_local only
+    # after admission. Native estimation already accounts for partial-hit CoW.
+    return required + int(skipped or (column is not None and num_local_computed_tokens % self.block_size == 0))
+
+
+@functools.wraps(_original_add_local)
+def _add_local_computed_blocks(
+    self,
+    request_id,
+    new_computed_blocks,
+    num_local_computed_tokens,
+    num_external_computed_tokens,
+):
+    _original_add_local(
+        self,
+        request_id,
+        new_computed_blocks,
+        num_local_computed_tokens,
+        num_external_computed_tokens,
+    )
+    plan = (_planned_cow.get() or {}).get(request_id)
+    if (
+        plan is None
+        or num_local_computed_tokens != plan[0]
+        or num_external_computed_tokens
+        or not supports_gdn_checkpoint_cow(self.kv_cache_spec)
+    ):
+        return
+    col = get_cow_checkpoint_column(*plan[:2], self.block_size)
+    if col is None:
+        return
+    self._checkpoints[request_id] = (plan[2], col)
+    if num_local_computed_tokens % self.block_size == 0:
+        # The aligned hit still points at a shared page. Let native CoW copy it.
+        self._partial_hit_reqs[request_id] = (col, self.req_to_blocks[request_id][col])
+
+
+@functools.wraps(_original_allocate_new_blocks)
+def _allocate_new_blocks(self, request_id, num_tokens, num_tokens_main_model):
+    plan = (_planned_cow.get() or {}).get(request_id)
+    checkpoint = getattr(self, "_checkpoints", {}).get(request_id)
+    skipped_col = None
+    if plan is not None and checkpoint is not None and request_id not in self._allocated_block_reqs:
+        col = checkpoint[1]
+        if col < (plan[0] - 1) // self.block_size:
+            skipped_col = col
+            assert self.req_to_blocks[request_id][col].is_null
+    blocks = _original_allocate_new_blocks(self, request_id, num_tokens, num_tokens_main_model)
+    if skipped_col is not None:
+        # Admission held an extra page. The fresh request sends the full row.
+        page = self.block_pool.get_new_blocks(1)[0]
+        self.req_to_blocks[request_id][skipped_col] = page
+        self.num_cached_block[request_id] = max(self.num_cached_block.get(request_id, 0), skipped_col + 1)
+        return [page, *blocks]
+    return blocks
+
+
+@functools.wraps(_original_apply_cow)
+def _apply_cow(self, request_id, block_idx, source_block, cow_block):
+    _original_apply_cow(self, request_id, block_idx, source_block, cow_block)
+    if request_id not in (_planned_cow.get() or ()):
+        return
+    checkpoint = getattr(self, "_checkpoints", {}).get(request_id)
+    if checkpoint is not None and checkpoint[1] == block_idx:
+        # This column holds an exported partial state. Let the exact-boundary
+        # publisher hash it, and skip the native full-block hash for this column.
+        self.num_cached_block[request_id] = max(self.num_cached_block.get(request_id, 0), block_idx + 1)
+
 
 _EXPECTED_PARAMETERS = (
     "self",
@@ -162,13 +385,19 @@ def _mamba_block_aligned_split(
     for name in drop_attrs:
         setattr(self, name, False)
     try:
-        result = _original_mamba_block_aligned_split(
-            self,
-            request,
-            num_new_tokens,
-            num_new_local_computed_tokens,
-            num_external_computed_tokens,
+        cow_plan = should_allow_scheduler_cow(
+            self, request, num_new_tokens, num_new_local_computed_tokens, num_external_computed_tokens
         )
+        with allow_gdn_cow_checkpoint() if cow_plan else nullcontext():
+            result = _original_mamba_block_aligned_split(
+                self,
+                request,
+                num_new_tokens,
+                num_new_local_computed_tokens,
+                num_external_computed_tokens,
+            )
+        if cow_plan and result == num_new_tokens:
+            _planned_cow.get()[request.request_id] = cow_plan
         # A resend must recompute its last input token for logits. When the
         # prompt ends exactly on a state-page boundary, its reusable state is
         # therefore one page earlier. Materialize that checkpoint before the
@@ -201,3 +430,11 @@ if current_parameters != _EXPECTED_PARAMETERS:
     )
 
 Scheduler._mamba_block_aligned_split = _mamba_block_aligned_split
+
+Scheduler.schedule = _schedule
+scheduler.is_mamba_prefill_checkpoint_valid = _is_checkpoint_valid
+cache_manager.is_mamba_prefill_checkpoint_valid = _is_checkpoint_valid
+_manager.get_num_blocks_to_allocate = _get_num_blocks
+_manager._apply_cow = _apply_cow
+_manager.add_local_computed_blocks = _add_local_computed_blocks
+_manager.allocate_new_blocks = _allocate_new_blocks
