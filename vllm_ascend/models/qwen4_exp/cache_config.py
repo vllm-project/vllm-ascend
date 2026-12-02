@@ -626,6 +626,13 @@ def get_qwen4_exp_kv_cache_groups(
     owners = _prepare_qsa_composite_groups(kv_cache_spec)
     if owners is None:
         return None
+    # Platform._align_hybrid_block_size only aligns the main FullAttentionSpec
+    # with MambaSpec. Upstream QSA side caches (CircularBufferSpec and
+    # QSACompressedKeyCache's MLAAttentionSpec) remain smaller than
+    # mamba_page_size; pad them here before upstream get_default_groups runs
+    # unify_kv_cache_spec_page_size (which rejects non-divisible MLA padding
+    # with NotImplementedError and would scale a circular buffer's block_size).
+    # No-op when specs are already padded.
     mamba_page_size = max(
         (spec.page_size_bytes for spec in kv_cache_spec.values() if isinstance(spec, MambaSpec)),
         default=0,
