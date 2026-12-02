@@ -54,18 +54,18 @@ class TestAscendW4A4MXFP4LinearMethod(TestBase):
         self.assertFalse(layer.weight.requires_grad)
         self.assertEqual(getattr(layer.weight, "runtime_name", None), "weight")
 
-        # Repeated calls (e.g., direct weight reload) remain idempotent.
+        # Repeated helper calls on an already-aliased parameter remain idempotent.
         _rename_packed_weight_parameter(layer, "weight")
         self.assertIs(layer.weight, orig_param)
         self.assertIs(layer.weight_packed, orig_param)
 
     def test_process_weights_after_loading_compressed_tensors_preserves_parameter_identity(self):
         layer = nn.Module()
-        orig_weight = nn.Parameter(torch.randint(0, 255, (128, 128), dtype=torch.uint8), requires_grad=False)
+        orig_weight = nn.Parameter(torch.randint(0, 255, (128, 64), dtype=torch.uint8), requires_grad=False)
         loader = object()
         orig_weight.weight_loader = loader
         layer.weight_packed = orig_weight
-        layer.weight_scale = nn.Parameter(torch.randint(0, 255, (128, 8), dtype=torch.uint8), requires_grad=False)
+        layer.weight_scale = nn.Parameter(torch.randint(0, 255, (128, 4), dtype=torch.uint8), requires_grad=False)
 
         self.scheme.process_weights_after_loading(layer)
 
@@ -74,8 +74,8 @@ class TestAscendW4A4MXFP4LinearMethod(TestBase):
         self.assertIs(getattr(layer.weight, "weight_loader", None), loader)
         self.assertFalse(layer.weight.requires_grad)
         self.assertEqual(getattr(layer.weight, "runtime_name", None), "weight")
-        self.assertEqual(layer.weight.shape, (128, 128))
-        self.assertEqual(layer.weight_scale.shape[0], 4)
+        self.assertEqual(layer.weight.shape, (64, 128))
+        self.assertEqual(layer.weight_scale.shape[0], 2)
 
     def test_get_pergroup_param_based_on_group_size(self):
         group_sizes = [16, 32, 64]
