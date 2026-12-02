@@ -46,6 +46,7 @@ from .helpers import (
     make_full_spec,
     make_mamba_spec,
     make_request,
+    make_sliding_spec,
     make_transfer_metadata,
 )
 
@@ -74,8 +75,8 @@ def make_sending_thread(
     )
 
 
-def make_pull_scheduler() -> MooncakePullConnectorScheduler:
-    scheduler = MooncakePullConnectorScheduler.__new__(MooncakePullConnectorScheduler)
+def make_pull_scheduler(*, scheduler_cls=MooncakePullConnectorScheduler) -> MooncakePullConnectorScheduler:
+    scheduler = scheduler_cls.__new__(scheduler_cls)
     scheduler.need_truncate = False
     scheduler._logged_mamba_allocation = False
     scheduler.num_speculative_tokens = 0
@@ -108,7 +109,9 @@ def test_sending_thread_merges_tp_private_and_pp_common_metadata() -> None:
     second = make_transfer_metadata(te_rpc_port=9001, local_ip="10.0.0.2", base_addrs=[[2000]])
 
     thread = make_sending_thread({0: first, 1: second}, tp_size=2)
-    decoded = msgspec.msgpack.decode(thread.encoded_metadata, type=MooncakeTransferMetadataGroups)
+    decoded: MooncakeTransferMetadataGroups = msgspec.msgpack.decode(
+        thread.encoded_metadata, type=MooncakeTransferMetadataGroups
+    )
 
     assert decoded.use_kv_pp is False
     pp_metadata = decoded.metadata_by_pp_rank[0]
@@ -144,7 +147,9 @@ def test_sending_thread_merges_layer_split_metadata_by_name() -> None:
     )
 
     thread = make_sending_thread({0: tp0, 1: tp1}, tp_size=2, use_kv_pp=True)
-    decoded = msgspec.msgpack.decode(thread.encoded_metadata, type=MooncakeTransferMetadataGroups)
+    decoded: MooncakeTransferMetadataGroups = msgspec.msgpack.decode(
+        thread.encoded_metadata, type=MooncakeTransferMetadataGroups
+    )
 
     assert decoded.use_kv_pp is True
     pp_metadata = decoded.metadata_by_pp_rank[0]
@@ -193,7 +198,9 @@ def test_sending_thread_aligns_different_tp_layer_orders() -> None:
     )
 
     thread = make_sending_thread({0: tp0, 1: tp1}, tp_size=2)
-    decoded = msgspec.msgpack.decode(thread.encoded_metadata, type=MooncakeTransferMetadataGroups)
+    decoded: MooncakeTransferMetadataGroups = msgspec.msgpack.decode(
+        thread.encoded_metadata, type=MooncakeTransferMetadataGroups
+    )
 
     pp_metadata = decoded.metadata_by_pp_rank[0]
     assert pp_metadata.layer_names == ["layer.0", "layer.1"]
@@ -211,7 +218,9 @@ def test_sending_thread_accepts_pp_aware_keys() -> None:
     pp1 = make_transfer_metadata(layer_names=["pp1.layer"], base_addrs=[[3000]])
 
     thread = make_sending_thread({(0, 0): pp0, (1, 0): pp1}, pp_size=2)
-    decoded = msgspec.msgpack.decode(thread.encoded_metadata, type=MooncakeTransferMetadataGroups)
+    decoded: MooncakeTransferMetadataGroups = msgspec.msgpack.decode(
+        thread.encoded_metadata, type=MooncakeTransferMetadataGroups
+    )
 
     assert decoded.metadata_by_pp_rank[0].layer_names == ["pp0.layer"]
     assert decoded.metadata_by_pp_rank[1].layer_names == ["pp1.layer"]
@@ -229,7 +238,9 @@ def test_sending_thread_groups_kvpp_layers_across_all_pcp_tp_workers() -> None:
         )
 
     thread = make_sending_thread(metadata, tp_size=2, pcp_size=2, use_kv_pp=True)
-    decoded = msgspec.msgpack.decode(thread.encoded_metadata, type=MooncakeTransferMetadataGroups)
+    decoded: MooncakeTransferMetadataGroups = msgspec.msgpack.decode(
+        thread.encoded_metadata, type=MooncakeTransferMetadataGroups
+    )
 
     pp_metadata = decoded.metadata_by_pp_rank[0]
     assert decoded.use_kv_pp
@@ -253,7 +264,9 @@ def test_sending_thread_uses_configured_kvpp_when_worker_layers_match() -> None:
     }
 
     thread = make_sending_thread(metadata, tp_size=2, pcp_size=2, use_kv_pp=True)
-    decoded = msgspec.msgpack.decode(thread.encoded_metadata, type=MooncakeTransferMetadataGroups)
+    decoded: MooncakeTransferMetadataGroups = msgspec.msgpack.decode(
+        thread.encoded_metadata, type=MooncakeTransferMetadataGroups
+    )
 
     assert decoded.use_kv_pp
 
@@ -570,6 +583,43 @@ def test_base_scheduler_clips_attention_and_keeps_mamba_state_blocks() -> None:
     )
 
     assert result == ([10, 11], [20, 21])
+
+
+@pytest.mark.parametrize(
+    "prompt_len,extra_retained_tokens,expected",
+    [
+        (17, 0, [100, 101]),
+        (128, 0, [103, 104, 105, 106, 107]),
+        (129, 0, [104, 105, 106, 107, 108]),
+        (128, 3, [102, 103, 104, 105, 106, 107]),
+        # Replay needs token 63 (page 3); the ordinary window starts in page 4.
+        (129, 3, [103, 104, 105, 106, 107, 108]),
+    ],
+)
+def test_pull_publishes_swa_tail_after_trimming_speculative_blocks(prompt_len, extra_retained_tokens, expected) -> None:
+    scheduler = make_pull_scheduler()
+    scheduler.group_unique_specs = [[replace(make_sliding_spec(), extra_retained_tokens=extra_retained_tokens)]]
+    assert scheduler._get_transfer_block_ids((list(range(100, 112)),), prompt_len) == (expected,)
+
+
+@pytest.mark.parametrize("extra_retained_tokens,first_block", [(0, 107), (80, 106)])
+def test_pull_swa_tail_covers_all_windows_in_uniform_group(extra_retained_tokens, first_block) -> None:
+    scheduler = make_pull_scheduler()
+    scheduler.group_block_size = [16, 16]
+    scheduler.group_unique_specs = [
+        [
+            replace(make_sliding_spec(), extra_retained_tokens=extra_retained_tokens),
+            replace(make_sliding_spec(), sliding_window=128),
+        ],
+        [make_full_spec()],
+    ]
+    blocks = (list(range(100, 120)), list(range(200, 220)))
+    assert scheduler._get_transfer_block_ids(blocks, 256) == (list(range(first_block, 116)), list(range(200, 216)))
+    # The shared base helper still supplies complete positional tables to push.
+    assert MooncakeBaseConnectorScheduler._get_transfer_block_ids(scheduler, blocks, 256) == (
+        list(range(100, 116)),
+        list(range(200, 216)),
+    )
 
 
 def test_get_num_new_matched_tokens_records_local_prefix() -> None:
@@ -1177,7 +1227,9 @@ def test_sending_thread_aligns_indexer_replication_sizes_by_layer(sizes) -> None
         indexer_replication_sizes=list(reversed(sizes)),
     )
     thread = make_sending_thread({0: first, 1: second}, tp_size=2)
-    decoded = msgspec.msgpack.decode(thread.encoded_metadata, type=MooncakeTransferMetadataGroups)
+    decoded: MooncakeTransferMetadataGroups = msgspec.msgpack.decode(
+        thread.encoded_metadata, type=MooncakeTransferMetadataGroups
+    )
     assert decoded.metadata_by_pp_rank[0].indexer_replication_sizes == sizes
 
 
@@ -1198,14 +1250,18 @@ def test_sending_thread_merges_replication_for_split_layers() -> None:
         for rank, layer in enumerate(["layer.0", "layer.1"])
     }
     thread = make_sending_thread(workers, tp_size=2, use_kv_pp=True)
-    decoded = msgspec.msgpack.decode(thread.encoded_metadata, type=MooncakeTransferMetadataGroups)
+    decoded: MooncakeTransferMetadataGroups = msgspec.msgpack.decode(
+        thread.encoded_metadata, type=MooncakeTransferMetadataGroups
+    )
     assert decoded.metadata_by_pp_rank[0].indexer_replication_sizes == [0, 8]
 
 
 def test_sending_thread_publishes_cp_interleave() -> None:
     metadata = replace(make_transfer_metadata(), cp_kv_cache_interleave_size=128)
     thread = make_sending_thread({0: metadata})
-    decoded = msgspec.msgpack.decode(thread.encoded_metadata, type=MooncakeTransferMetadataGroups)
+    decoded: MooncakeTransferMetadataGroups = msgspec.msgpack.decode(
+        thread.encoded_metadata, type=MooncakeTransferMetadataGroups
+    )
     assert decoded.metadata_by_pp_rank[0].cp_kv_cache_interleave_size == 128
 
 
@@ -1965,6 +2021,7 @@ def test_consumer_always_starts_heartbeat_with_configured_interval(monkeypatch, 
     def init_base(self, vllm_config, engine_id, kv_cache_config):
         self.kv_transfer_config = config
         self.engine_id = engine_id
+        self.ascend_config = SimpleNamespace(sparse_kv_offload_config=None)
 
     monkeypatch.setattr(MooncakeBaseConnectorScheduler, "__init__", init_base)
     logger = MagicMock()

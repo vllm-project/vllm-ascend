@@ -38,7 +38,7 @@ It is recommended to download the model weight to the shared directory of multip
 
 ## 4 Installation
 
-### 4.1 Docker Image Installation
+### 4.1 Docker Image Installation {: #41-docker-image-installation }
 
 {% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
 
@@ -172,7 +172,7 @@ Single-node deployment runs both Prefill and Decode on the same node. `Qwen3.6-3
       --max-num-seqs 128 \
       --max-num-batched-tokens 4096 \
       --gpu-memory-utilization 0.90 \
-      --speculative-config '{"method": "qwen3_5_mtp", "num_speculative_tokens": 3}' \
+      --speculative-config '{"method": "mtp", "num_speculative_tokens": 3}' \
       --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
       --additional-config '{"enable_cpu_binding": true, "ascend_compilation_config": {"enable_npugraph_ex": true, "enable_static_kernel": true, "enable_super_kernel":false}}' \
       --enable-prefix-caching
@@ -198,7 +198,7 @@ Single-node deployment runs both Prefill and Decode on the same node. `Qwen3.6-3
     - `--max-num-seqs 128` sets the maximum number of active requests scheduled concurrently. Reduce it if KV cache or graph capture memory is insufficient.
     - `--max-num-batched-tokens 4096` limits the number of tokens processed in one scheduler step. Increase it only after checking prefill throughput and activation memory usage.
     - `--gpu-memory-utilization 0.90` sets the fraction of device memory available to the model executor when calculating KV cache capacity. Reduce it if startup or runtime requests report OOM.
-    - `--speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3}'` enables Qwen3.5-style MTP speculative decoding with three draft tokens per step. Tune the number of speculative tokens based on acceptance rate, request concurrency, and measured latency and throughput.
+    - `--speculative-config '{"method":"mtp","num_speculative_tokens":3}'` enables MTP speculative decoding with three draft tokens per step. Tune the number of speculative tokens based on acceptance rate, request concurrency, and measured latency and throughput.
     - `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'` enables full decode ACLGraph replay to reduce dispatch overhead.
     - `--additional-config` enables Ascend-native CPU binding with `enable_cpu_binding`. Its `ascend_compilation_config` enables npugraph_ex and static kernel generation; `enable_super_kernel:false` keeps Super Kernel disabled instead of inheriting the static kernel setting.
     - `--enable-prefix-caching` enables reuse of cached KV blocks for requests with shared prefixes. Monitor KV cache usage for long-context workloads.
@@ -241,7 +241,7 @@ Single-node deployment runs both Prefill and Decode on the same node. `Qwen3.6-3
       --trust-remote-code \
       --safetensors-load-strategy lazy \
       --gpu-memory-utilization 0.90 \
-      --speculative-config '{"method": "qwen3_5_mtp", "num_speculative_tokens": 3}' \
+      --speculative-config '{"method": "mtp", "num_speculative_tokens": 3}' \
       --enable-prefix-caching \
       --compilation-config '{"cudagraph_mode": "FULL_AND_PIECEWISE"}' \
       --additional-config '{"enable_cpu_binding": true, "multistream_overlap_shared_expert": true}'
@@ -259,7 +259,7 @@ Single-node deployment runs both Prefill and Decode on the same node. `Qwen3.6-3
     - `--max-num-seqs 128` sets the maximum number of active requests scheduled concurrently. Reduce it if KV cache or graph capture memory is insufficient.
     - `--max-num-batched-tokens 4096` limits the number of tokens processed in one scheduler step. Increase it only after checking prefill throughput and activation memory usage.
     - `--gpu-memory-utilization 0.90` sets the fraction of device memory available to the model executor when calculating KV cache capacity. Reduce it if startup or runtime requests report OOM.
-    - `--speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3}'` enables Qwen3.5-style MTP speculative decoding with three draft tokens per step.
+    - `--speculative-config '{"method":"mtp","num_speculative_tokens":3}'` enables MTP speculative decoding with three draft tokens per step.
     - `--additional-config '{"enable_cpu_binding":true, "multistream_overlap_shared_expert": true}'` enables Ascend-native CPU binding and shared-expert computation overlap.
     - `--enable-prefix-caching` enables prefix caching. For long-context serving, monitor memory usage because prefix caching can increase KV cache pressure.
     - `--quantization ascend` enables Ascend quantization for the W8A8 model used in this example.
@@ -312,6 +312,245 @@ curl -fsS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/health
 ```
 
 For other deployments, use their configured API port. The Atlas 300I Duo example listens on `127.0.0.1:8080`, so run its check on the serving node or container. A healthy service returns HTTP `200`. If the check fails, inspect the startup log for errors and wait for initialization to finish. After the health check passes, use [Section 6](#6-functional-verification) to verify that the model generates a response.
+
+### 5.2 Prefill-Decode Disaggregation (950DT Products)
+
+This example deploys one Prefill (P) and one Decode (D) service on two NPUs of a single 950DT host. Each service uses one NPU with TP=1 and DP=1: physical device 0 runs P and device 1 runs D. P processes the prompt and produces the KV cache; D retrieves it through `MooncakeConnectorV2` and generates the output. Clients send requests through the standard Pull proxy.
+
+| Service | Physical NPU | TP | DP | HTTP port | Mooncake port |
+| ------- | ------------ | -- | -- | --------- | ------------- |
+| Prefill | 0 | 1 | 1 | 30060 | 55440 |
+| Decode | 1 | 1 | 1 | 30050 | 56460 |
+
+The `MooncakeConnectorV2` configuration below uses `ascend_local_comm_res_path=/etc/hixlep`. Follow the [950PR&950DT communication configuration guide](https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/tutorials/features/pd_disaggregation_mooncake_multi_node.md#950pr950dt-products-communication-configuration) to prepare HIXL endpoint files for physical devices 0 and 1, and mount the directory into the container at `/etc/hixlep`. Use the same vLLM-Ascend version on both sides and keep their KV transfer topology settings consistent.
+
+Start a 950DT container that can access devices 0 and 1, using the container setup in [Section 4.1](#41-docker-image-installation). To run the proxy inside that container, add the following bind mount to the `docker run` command, pointing to a host checkout that matches the installed vLLM-Ascend version:
+
+```bash
+-v /path/to/vllm-ascend:/workspace/vllm-ascend \
+```
+
+Run P and D in separate terminals inside the container. Both services use the same service NIC, service IP, and `Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8` model; their HTTP and Mooncake ports differ, and their NPU assignments must not overlap. Set `nic_name` and `local_ip` to values for the host. The scripts load the model from ModelScope and use Model Runner V2.
+
+#### 5.2.1 Prefill Service
+
+Create `run_p.sh` inside the 950DT container and set its NIC and IP. This service uses device 0, TP=1, DP=1, and HTTP port `30060`.
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+nic_name="<SERVICE_NIC>"
+local_ip="<LOCAL_SERVICE_IP>"
+
+export VLLM_USE_MODELSCOPE=True
+export ASCEND_RT_VISIBLE_DEVICES=0
+export VLLM_USE_V2_MODEL_RUNNER=1
+export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export OMP_PROC_BIND=false
+export OMP_NUM_THREADS=1
+export OPENBLAS_NUM_THREADS=1
+export TASK_QUEUE_ENABLE=1
+
+export IP_ADDRESS="$local_ip"
+export NETWORK_CARD_NAME="$nic_name"
+export HCCL_IF_IP="$local_ip"
+export GLOO_SOCKET_IFNAME="$nic_name"
+export TP_SOCKET_IFNAME="$nic_name"
+export HCCL_SOCKET_IFNAME="$nic_name"
+export HCCL_BUFFSIZE=1024
+export HCCL_EXEC_TIMEOUT=204
+export HCCL_CONNECT_TIMEOUT=120
+export VLLM_HOST_IP="$local_ip"
+export VLLM_KV_CACHE_LAYOUT=HND
+export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
+
+vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8 \
+  --host "$local_ip" \
+  --port 30060 \
+  --served-model-name qwen3.6 \
+  --trust-remote-code \
+  --quantization ascend \
+  --safetensors-load-strategy lazy \
+  --tensor-parallel-size 1 \
+  --data-parallel-size 1 \
+  --data-parallel-size-local 1 \
+  --max-model-len 135168 \
+  --max-num-seqs 128 \
+  --max-num-batched-tokens 65535 \
+  --gpu-memory-utilization 0.90 \
+  --seed 1024 \
+  --enable-prefix-caching \
+  --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
+  --compilation-config '{"cudagraph_mode":"PIECEWISE"}' \
+  --additional-config '{
+    "enable_cpu_binding": true,
+    "ascend_compilation_config": {
+      "enable_npugraph_ex": false,
+      "enable_static_kernel": false,
+      "enable_super_kernel": false
+    }
+  }' \
+  --kv-transfer-config '{
+    "kv_connector": "MooncakeConnectorV2",
+    "kv_buffer_device": "npu",
+    "kv_role": "kv_producer",
+    "kv_port": "55440",
+    "engine_id": "4",
+    "kv_connector_extra_config": {
+      "ascend_local_comm_res_path": "/etc/hixlep",
+      "prefill": {"dp_size": 1, "tp_size": 1},
+      "decode": {"dp_size": 1, "tp_size": 1}
+    }
+  }'
+```
+
+Run the script in the first terminal:
+
+```bash
+bash run_p.sh
+```
+
+When the Prefill service starts, its terminal output includes lines similar to these. The process ID varies between runs:
+
+```text
+INFO:     Started server process [1817626]
+INFO:     Waiting for application startup.
+INFO:     Application startup complete.
+```
+
+If P does not become ready, check the visible NPU, the NIC and `local_ip` mapping, HTTP port `30060`, Mooncake port `55440`, and the `/etc/hixlep` resources.
+
+#### 5.2.2 Decode Service
+
+Create `run_d.sh` inside the same 950DT container. Set the same NIC and IP as P. D uses device 1, TP=1, DP=1, and HTTP port `30050`. It is a separate service instance, so no cross-node DP rank or DP RPC port is needed.
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+nic_name="<SERVICE_NIC>"
+local_ip="<LOCAL_SERVICE_IP>"
+
+export VLLM_USE_MODELSCOPE=True
+export ASCEND_RT_VISIBLE_DEVICES=1
+export VLLM_USE_V2_MODEL_RUNNER=1
+export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export OMP_PROC_BIND=false
+export OMP_NUM_THREADS=1
+export OPENBLAS_NUM_THREADS=1
+export TASK_QUEUE_ENABLE=1
+
+export IP_ADDRESS="$local_ip"
+export NETWORK_CARD_NAME="$nic_name"
+export HCCL_IF_IP="$local_ip"
+export GLOO_SOCKET_IFNAME="$nic_name"
+export TP_SOCKET_IFNAME="$nic_name"
+export HCCL_SOCKET_IFNAME="$nic_name"
+export HCCL_BUFFSIZE=1024
+export HCCL_EXEC_TIMEOUT=204
+export HCCL_CONNECT_TIMEOUT=120
+export VLLM_HOST_IP="$local_ip"
+export VLLM_KV_CACHE_LAYOUT=HND
+export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
+
+vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8 \
+  --host "$local_ip" \
+  --port 30050 \
+  --served-model-name qwen3.6 \
+  --trust-remote-code \
+  --quantization ascend \
+  --safetensors-load-strategy lazy \
+  --tensor-parallel-size 1 \
+  --data-parallel-size 1 \
+  --data-parallel-size-local 1 \
+  --max-model-len 135168 \
+  --max-num-seqs 128 \
+  --max-num-batched-tokens 300 \
+  --gpu-memory-utilization 0.90 \
+  --seed 1024 \
+  --enable-prefix-caching \
+  --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
+  --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+  --additional-config '{
+    "enable_cpu_binding": true,
+    "ascend_compilation_config": {
+      "enable_npugraph_ex": true,
+      "enable_static_kernel": false,
+      "enable_super_kernel": false
+    }
+  }' \
+  --kv-transfer-config '{
+    "kv_connector": "MooncakeConnectorV2",
+    "kv_buffer_device": "npu",
+    "kv_role": "kv_consumer",
+    "kv_port": "56460",
+    "engine_id": "6",
+    "kv_connector_extra_config": {
+      "ascend_local_comm_res_path": "/etc/hixlep",
+      "prefill": {"dp_size": 1, "tp_size": 1},
+      "decode": {"dp_size": 1, "tp_size": 1}
+    }
+  }'
+```
+
+Run the script in the second terminal:
+
+```bash
+bash run_d.sh
+```
+
+When the Decode service starts, its terminal output includes lines similar to these. The process ID varies between runs:
+
+```text
+INFO:     Started server process [1817724]
+INFO:     Waiting for application startup.
+INFO:     Application startup complete.
+```
+
+If D does not become ready, check the visible NPU, the NIC and `local_ip` mapping, HTTP port `30050`, Mooncake port `56460`, and the `/etc/hixlep` resources.
+
+#### 5.2.3 Proxy and Functional Verification
+
+After P and D are ready, run the standard Pull proxy for `MooncakeConnectorV2` in a third terminal in the container. The script is at [`examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py`](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py), relative to the repository root. With the bind mount above, enter its directory before starting the proxy. P, D, and the proxy share the service IP and use different HTTP ports:
+
+```bash
+cd /workspace/vllm-ascend/examples/disaggregated_prefill_v1
+LOCAL_SERVICE_IP="<LOCAL_SERVICE_IP>"
+
+python3 load_balance_proxy_server_example.py \
+  --prefiller-hosts "$LOCAL_SERVICE_IP" \
+  --prefiller-ports 30060 \
+  --decoder-hosts "$LOCAL_SERVICE_IP" \
+  --decoder-ports 30050 \
+  --host "$LOCAL_SERVICE_IP" \
+  --port 8000
+```
+
+Send client requests to `http://<LOCAL_SERVICE_IP>:8000`. The proxy backends use the P and D **HTTP ports**, not the Mooncake KV transfer ports.
+
+Check all three HTTP endpoints, then send a generation request through the proxy:
+
+```bash
+curl -f "http://<LOCAL_SERVICE_IP>:30060/health"
+curl -f "http://<LOCAL_SERVICE_IP>:30050/health"
+curl -f "http://<LOCAL_SERVICE_IP>:8000/healthcheck"
+
+curl "http://<LOCAL_SERVICE_IP>:8000/v1/completions" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"qwen3.6","prompt":"The future of AI is","max_tokens":50,"temperature":0}'
+```
+
+HTTP health checks confirm only that the processes are ready; they do not verify KV transfer. First check that a short, non-streaming request returns nonempty, coherent output. Then test repeated requests, concurrency, streaming, and an accuracy baseline. Inspect the P, D, and proxy logs for transfer errors and the responses for empty results or abnormal repetition.
+
+**Key settings in this example:**
+
+- Both services use `--served-model-name qwen3.6` and MTP with three speculative tokens.
+- P and D each use DP=1 and TP=1, so both `kv_connector_extra_config` blocks specify `prefill: DP1/TP1` and `decode: DP1/TP1`. P is the `kv_producer`; D is the `kv_consumer`.
+- P sets `--max-num-batched-tokens 65535` and D sets `300`. Both enable prefix caching. Tune batching against request lengths, concurrency, KV cache use, and TTFT/TPOT.
+- Both use Model Runner V2 and MTP. P uses `PIECEWISE` with `npugraph_ex` disabled; D uses `FULL_DECODE_ONLY` with `npugraph_ex` enabled.
 
 ## 6 Functional Verification
 
@@ -411,7 +650,7 @@ Recommended tuning order:
 | Full decode ACLGraph | `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'` | Reduces operator dispatch overhead and stabilizes decode performance. | Recommended for decode-heavy serving. |
 | Shared expert overlap | `--additional-config '{"multistream_overlap_shared_expert": true}'` | Overlaps shared expert computation in MoE workloads. | Recommended for throughput scenarios. |
 | Prefix caching | `--enable-prefix-caching` | Improves repeated-prefix workloads. | Monitor HBM usage for long-context workloads; keep prefix caching disabled on Atlas 300I Duo (see [Section 5.1](#51-single-node-online-deployment)). |
-| Qwen3.6 MTP speculative decoding | `--speculative-config '{"method": "qwen3_5_mtp", "num_speculative_tokens": 3, "enforce_eager": true}'` | Can improve decode throughput when stable and accepted tokens are high. | In [Section 5.1](#51-single-node-online-deployment), 950DT Products and A2/A3 Series use 3 speculative tokens; the optional Atlas 300I Duo configuration uses 1. Validate stability, TTFT, TPOT, and throughput for your workload. |
+| Qwen3.6 MTP speculative decoding | `--speculative-config '{"method": "mtp", "num_speculative_tokens": 3, "enforce_eager": true}'` | Can improve decode throughput when stable and accepted tokens are high. | In [Section 5.1](#51-single-node-online-deployment), 950DT Products and A2/A3 Series use 3 speculative tokens; the optional Atlas 300I Duo configuration uses 1. Validate stability, TTFT, TPOT, and throughput for your workload. |
 
 ## 10 FAQ
 

@@ -8,8 +8,9 @@ rebuilds both legs itself with TP2 x PCP2 + EP, so the control leg is our own
 bare engine instead of the online test.
 
 Acceptance is recorded, not gated: the upstream floors were calibrated at
-``max_num_seqs=4``, while the perf segment now runs 32 requests at concurrency
-16. Output prefixes, exact hit tokens, R4 and the A/B throughput gate remain.
+``max_num_seqs=4``, while the perf segment now runs 128 requests at concurrency
+16 and times only the last 80. Output prefixes, exact hit tokens, R4 and the
+A/B throughput gate remain.
 """
 
 import os
@@ -153,7 +154,6 @@ def _leg(use_pool: bool, case_name: str):
 @patch.dict(
     os.environ,
     {
-        "VLLM_USE_V2_MODEL_RUNNER": "1",
         "VLLM_BATCH_INVARIANT": "1",
         "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
         "HCCL_BUFFSIZE": "2560",

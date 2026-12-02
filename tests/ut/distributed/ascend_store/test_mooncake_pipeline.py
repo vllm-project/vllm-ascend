@@ -14,6 +14,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
+from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
 
 # isort: split
 from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec, SlidingWindowSpec, UniformTypeKVCacheSpecs
@@ -48,10 +49,15 @@ class TestMooncakePipeline(unittest.TestCase):
         dcp_rank=0,
         tp_size=2,
         num_kv_heads=None,
+        layers=None,
+        num_layers=None,
+        pp_partition=(3, 4),
     ):
         # Uneven PP partition; the last stage optionally owns an extra draft
         # layer that is not part of get_num_layers().
-        layers = list(range(3)) if stage == 0 else list(range(3, 7 + int(draft)))
+        layers = (
+            list(layers) if layers is not None else (list(range(3)) if stage == 0 else list(range(3, 7 + int(draft))))
+        )
         names = [f"model.layers.{layer}.kv" for layer in layers]
         spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype="uint8")
         groups = [KVCacheGroupSpec(names, spec)]
@@ -77,12 +83,12 @@ class TestMooncakePipeline(unittest.TestCase):
         with patch.object(BaseKVPoolWorker, "_build_cache_coordinator", return_value=None):
             worker = make_worker(
                 self,
-                num_layers=(3, 4)[stage],
+                num_layers=num_layers if num_layers is not None else (3, 4)[stage],
                 num_hidden_layers=7,
                 kv_cache_config=config,
                 use_layerwise=True,
                 pp_rank=stage,
-                pp_partition=(3, 4),
+                pp_partition=pp_partition,
                 tp_size=tp_size,
                 tp_rank=tp_rank,
                 num_kv_heads=(1 if mla else 2) if num_kv_heads is None else num_kv_heads,
@@ -172,7 +178,9 @@ class TestMooncakePipeline(unittest.TestCase):
             ),
         ):
             scheduler = create_kv_pool_scheduler(
-                worker.vllm_config, use_layerwise=True, kv_cache_config=worker.kv_cache_config
+                worker.vllm_config,
+                use_layerwise=True,
+                kv_cache_config=make_resolved_cache_config(worker.vllm_config, worker.kv_cache_config),
             )
         scheduler.store_scheduler = store
         return scheduler
@@ -273,7 +281,11 @@ class TestMooncakePipeline(unittest.TestCase):
                 "MooncakeBackend.create_scheduler_client"
             ),
         ):
-            scheduler = create_kv_pool_scheduler(config, use_layerwise=True, kv_cache_config=workers[0].kv_cache_config)
+            scheduler = create_kv_pool_scheduler(
+                config,
+                use_layerwise=True,
+                kv_cache_config=make_resolved_cache_config(config, workers[0].kv_cache_config),
+            )
         scheduler.store_scheduler = store
         for worker in workers:
             self.run_step(

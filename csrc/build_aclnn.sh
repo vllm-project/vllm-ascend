@@ -96,67 +96,16 @@ elif [[ "$SOC_VERSION" =~ ^ascend910b ]]; then
     setup_catlass_dependency
 
     CUSTOM_OPS_ARRAY=(
+        "qsa_union_inputs"
         "chunk_gated_delta_rule_fwd_h_vllm"
         "scatter_nd_update_sk"
         "grouped_matmul_swiglu_quant_weight_nz_tensor_list"
-        "sparse_flash_attention"
+        "sparse_flash_attention_vllm"
         "kv_quant_sparse_flash_attention_vllm"
         "moe_gating_top_k_hash"
         "add_rms_norm_bias"
         "rms_norm_cast"
         "transpose_kv_cache_by_block"
-        "copy_and_expand_eagle_inputs"
-        "compressor"
-        "compressor_metadata"
-        "quant_lightning_indexer_v2"
-        "quant_lightning_indexer_v2_metadata"
-        "sparse_flash_mla"
-        "sparse_flash_mla_metadata"
-        "sparse_attn_sharedkv"
-        "sparse_attn_sharedkv_metadata"
-        "hc_pre"
-        "hc_post"
-        "inplace_partial_rotary_mul"
-        "rms_norm_dynamic_quant"
-        "dequant_situ_quant"
-        "dequant_swiglu_quant"
-        "grouped_matmul_swiglu_quant"
-        "grouped_matmul_swiglu_quant_v2"
-        "attn_res_fwd"
-        "chunk_fwd_o_vllm"
-        "kda_gate_cumsum_vllm"
-        "kda_layout_swap12"
-        "k2q_csr"
-        "hisparse_resolve_residency"
-        "mla_preprocess"
-        "fused_sparse_attention_overlap"
-        "fused_lightning_indexer_manage"
-        "fused_quant_lightning_indexer_manage"
-        "fused_scatter_copy_sparse_flash_attention"
-    )
-
-    CUSTOM_OPS=$(IFS=';'; echo "${CUSTOM_OPS_ARRAY[*]}")
-    SOC_ARG="ascend910b"
-elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
-    log "matched SOC branch: ascend910_93"
-    # ASCEND910C (A3) series
-    # dependency: catlass
-    setup_catlass_dependency
-
-    CUSTOM_OPS_ARRAY=(
-        "chunk_gated_delta_rule_fwd_h_vllm"
-        "scatter_nd_update_sk"
-        "grouped_matmul_swiglu_quant_weight_nz_tensor_list"
-        "sparse_flash_attention"
-        "kv_quant_sparse_flash_attention_vllm"
-        "dispatch_ffn_combine"
-        "dispatch_ffn_combine_w4_a8"
-        "dispatch_ffn_combine_bf16"
-        "moe_gating_top_k_hash"
-        "add_rms_norm_bias"
-        "rms_norm_cast"
-        "transpose_kv_cache_by_block"
-        "copy_and_expand_eagle_inputs"
         "compressor"
         "compressor_metadata"
         "quant_lightning_indexer_v2"
@@ -176,8 +125,57 @@ elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
         "grouped_matmul_swiglu_quant_v2"
         "attn_res_fwd"
         "chunk_fwd_o_vllm"
-        "kda_gate_cumsum_vllm"
-        "kda_layout_swap12"
+        "k2q_csr"
+        "hisparse_resolve_residency"
+        "mla_preprocess"
+        "fused_sparse_attention_overlap"
+        "fused_lightning_indexer_manage"
+        "fused_quant_lightning_indexer_manage"
+        "fused_scatter_copy_sparse_flash_attention"
+    )
+
+    CUSTOM_OPS=$(IFS=';'; echo "${CUSTOM_OPS_ARRAY[*]}")
+    SOC_ARG="ascend910b"
+elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
+    log "matched SOC branch: ascend910_93"
+    # ASCEND910C (A3) series
+    # dependency: catlass
+    setup_catlass_dependency
+
+    CUSTOM_OPS_ARRAY=(
+        "qsa_union_inputs"
+        "chunk_gated_delta_rule_fwd_h_vllm"
+        "scatter_nd_update_sk"
+        "grouped_matmul_swiglu_quant_weight_nz_tensor_list"
+        "sparse_flash_attention_vllm"
+        "kv_quant_sparse_flash_attention_vllm"
+        "dispatch_ffn_combine"
+        "dispatch_ffn_combine_w4_a8"
+        "dispatch_ffn_combine_bf16"
+        "moe_gating_top_k_hash"
+        "add_rms_norm_bias"
+        "rms_norm_cast"
+        "transpose_kv_cache_by_block"
+        "compressor"
+        "compressor_metadata"
+        "quant_lightning_indexer_v2"
+        "quant_lightning_indexer_v2_metadata"
+        "quant_sparse_lightning_indexer_metadata"
+        "sparse_flash_mla"
+        "sparse_flash_mla_metadata"
+        "sparse_attn_sharedkv"
+        "sparse_attn_sharedkv_metadata"
+        "hc_pre"
+        "hc_post"
+        "inplace_partial_rotary_mul"
+        "rms_norm_dynamic_quant"
+        "dequant_situ_quant"
+        "grouped_matmul_situ_quant_msd"
+        "dequant_swiglu_quant"
+        "grouped_matmul_swiglu_quant"
+        "grouped_matmul_swiglu_quant_v2"
+        "attn_res_fwd"
+        "chunk_fwd_o_vllm"
         "k2q_csr"
         "hisparse_resolve_residency"
         "mla_preprocess"
@@ -196,7 +194,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
     setup_catlass_dependency
 
     CUSTOM_OPS_ARRAY=(
-        "sparse_flash_attention"
+        "sparse_flash_attention_vllm"
         "chunk_gated_delta_rule_fwd_h_vllm"
         "scatter_nd_update_sk"
         "add_rms_norm_bias"
@@ -219,9 +217,8 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
         "indexer_compress_epilog_v2"
         "attn_res_fwd"
         "chunk_fwd_o_vllm"
-        "kda_gate_cumsum_vllm"
-        "kda_layout_swap12"
         "k2q_csr"
+        "qsa_union_inputs"
         "hisparse_resolve_residency"
     )
 

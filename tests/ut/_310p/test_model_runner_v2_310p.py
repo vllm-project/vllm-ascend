@@ -28,8 +28,18 @@ from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
 from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState
+from vllm_ascend.worker.v2.sample.apply_top_k_top_p import _apply_top_k_top_p_pytorch
 
-pytestmark = pytest.mark.usefixtures("sampling_kernel_overrides")
+pytestmark = pytest.mark.usefixtures("sampling_kernel_overrides", "cpu_top_k_top_p")
+
+
+@pytest.fixture
+def cpu_top_k_top_p(monkeypatch):
+    """Run CPU sampler assertions with the reference filtering implementation."""
+    monkeypatch.setattr(
+        "vllm_ascend._310p.worker.v2.sampler.apply_top_k_top_p",
+        _apply_top_k_top_p_pytorch,
+    )
 
 
 def _add_request(sampler, req_idx, prompt_len, sampling_params):
@@ -1296,7 +1306,7 @@ def test_initialize_kv_cache_marks_310p_target_and_draft_groups(monkeypatch) -> 
 def test_kv_cache_allocation_uses_separate_nz_k_and_v() -> None:
     class FakeAttentionSpec:
         block_size = 128
-        storage_block_size = 128
+        num_states = 128
         page_size_bytes = 4096
         num_kv_heads = 2
         head_size = 128
@@ -1349,7 +1359,7 @@ def test_kv_cache_allocation_uses_separate_nz_k_and_v() -> None:
 def test_main_attention_descriptor_allocates_private_kv_per_layer() -> None:
     class FakeAttentionSpec:
         block_size = 128
-        storage_block_size = 128
+        num_states = 128
         page_size_bytes = 128 * 2 * (128 + 128) * 2
         num_kv_heads = 2
         head_size = 128
