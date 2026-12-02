@@ -195,7 +195,7 @@ class MooncakeSFAPullRecvingThread(MooncakePullRecvingThread):
                 assert local_target is not None
                 transfer_targets.append(local_target)
 
-    def _append_spec_transfer_addresses(
+    def _append_sfa_spec_transfer_addresses(
         self,
         spec_index: int,
         remote_pcp_rank: int,
@@ -465,7 +465,7 @@ class MooncakeSFAPullRecvingThread(MooncakePullRecvingThread):
         # Mamba's distinct state-copy layout keeps its existing generic path.
         transfer_targets = self._create_transfer_targets(transfer_entries_by_spec)
         for spec_index, transfer_entries_by_layer in transfer_entries_by_spec.items():
-            self._append_spec_transfer_addresses(
+            self._append_sfa_spec_transfer_addresses(
                 spec_index=spec_index,
                 remote_pcp_rank=remote_pcp_rank,
                 remote_tp_rank=remote_tp_rank,
