@@ -30,7 +30,7 @@ from vllm_ascend.quantization.mx_scale_policy import (
     MXQuantScalePolicy,
     extract_mx_quant_scale_policy,
     get_active_init_mx_quant_scale_policy,
-    get_bound_mx_quant_scale_policy,
+    resolve_model_mx_quant_scale_policy,
 )
 from vllm_ascend.utils import (
     ASCEND_QUANTIZATION_METHOD,
@@ -62,11 +62,13 @@ _FP8_DYNAMIC_MX_QUANT_DTYPES = (
 def get_mx_quant_scale_policy(vllm_config=None) -> MXQuantScalePolicy:
     """Return the active MX quantization scale policy for ``vllm_config``.
 
-    Resolution order:
-    1. Explicit checkpoint ``quant_config.mx_quant_scale_policy`` override.
+    Resolution order (returns ``DEFAULT_MX_QUANT_SCALE_POLICY`` immediately
+    when ``vllm_config.quant_config`` is ``None``):
+    1. Explicit ``quant_config.mx_quant_scale_policy`` override.
     2. Model-owned policy scoped to the active ``initialize_model`` call
        (isolating target and draft models that share a ``quant_config``).
-    3. Model-owned policy bound for ``vllm_config.model_config``.
+    3. Model-owned policy resolved from ``vllm_config.model_config``'s model
+       class.
     4. ``DEFAULT_MX_QUANT_SCALE_POLICY``.
     """
     if vllm_config is None:
@@ -74,7 +76,11 @@ def get_mx_quant_scale_policy(vllm_config=None) -> MXQuantScalePolicy:
 
         vllm_config = get_current_vllm_config()
 
-    quant_policy = extract_mx_quant_scale_policy(getattr(vllm_config, "quant_config", None))
+    quant_config = getattr(vllm_config, "quant_config", None)
+    if quant_config is None:
+        return DEFAULT_MX_QUANT_SCALE_POLICY
+
+    quant_policy = extract_mx_quant_scale_policy(quant_config)
     if quant_policy is not None:
         return quant_policy
 
@@ -82,7 +88,7 @@ def get_mx_quant_scale_policy(vllm_config=None) -> MXQuantScalePolicy:
     if active_policy is not None:
         return active_policy
 
-    model_policy = get_bound_mx_quant_scale_policy(getattr(vllm_config, "model_config", None))
+    model_policy = resolve_model_mx_quant_scale_policy(getattr(vllm_config, "model_config", None))
     if model_policy is not None:
         return model_policy
 

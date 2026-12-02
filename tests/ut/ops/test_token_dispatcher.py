@@ -624,27 +624,26 @@ class TestTokenDispatcherWithMC2(TestBase):
         from vllm_ascend.quantization.mx_scale_policy import (
             DynamicMXQuantScaleAlg,
             MXQuantScalePolicy,
-            bind_model_mx_quant_scale_policy,
         )
 
-        class _QwenLikeModel:
-            mx_quant_scale_policy = MXQuantScalePolicy(
-                fp8_scale_alg=DynamicMXQuantScaleAlg.CEIL,
-                mc2_scale_alg=DynamicMXQuantScaleAlg.MAX_EXPONENT,
-            )
+        qwen_policy = MXQuantScalePolicy(
+            fp8_scale_alg=DynamicMXQuantScaleAlg.CEIL,
+            mc2_scale_alg=DynamicMXQuantScaleAlg.MAX_EXPONENT,
+        )
+        minimax_policy = MXQuantScalePolicy(
+            fp8_scale_alg=DynamicMXQuantScaleAlg.CEIL,
+            mc2_scale_alg=DynamicMXQuantScaleAlg.CEIL,
+        )
 
-        class _MiniMaxLikeModel:
-            mx_quant_scale_policy = MXQuantScalePolicy(
-                fp8_scale_alg=DynamicMXQuantScaleAlg.CEIL,
-                mc2_scale_alg=DynamicMXQuantScaleAlg.CEIL,
-            )
-
-        parallel_cfg = SimpleNamespace(tensor_parallel_size=1, data_parallel_size=1, decode_context_parallel_size=1)
+        parallel_cfg = SimpleNamespace(
+            tensor_parallel_size=1,
+            data_parallel_size=1,
+            decode_context_parallel_size=1,
+            enable_fault_tolerance=False,
+        )
         shared_quant = SimpleNamespace()
-        qwen_mc = SimpleNamespace()
-        minimax_mc = SimpleNamespace()
-        bind_model_mx_quant_scale_policy(qwen_mc, _QwenLikeModel)
-        bind_model_mx_quant_scale_policy(minimax_mc, _MiniMaxLikeModel)
+        qwen_mc = SimpleNamespace(mx_quant_scale_policy=qwen_policy)
+        minimax_mc = SimpleNamespace(mx_quant_scale_policy=minimax_policy)
 
         qwen_config = SimpleNamespace(model_config=qwen_mc, parallel_config=parallel_cfg, quant_config=shared_quant)
         minimax_config = SimpleNamespace(

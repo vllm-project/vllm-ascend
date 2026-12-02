@@ -13,8 +13,8 @@ from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.quantization import AscendCompressedTensorsConfig
 from vllm_ascend.quantization.configs.modelslim_config import MODELSLIM_CONFIG_FILENAME, AscendModelSlimConfig
 from vllm_ascend.quantization.mx_scale_policy import (
-    bind_model_mx_quant_scale_policy,
     patch_initialize_model_mx_quant_policy,
+    resolve_model_mx_quant_scale_policy,
 )
 from vllm_ascend.quantization.utils import (
     DEFAULT_MX_QUANT_SCALE_POLICY,
@@ -140,23 +140,66 @@ class TestDynamicMxQuantScaleAlg(TestBase):
             self.assertEqual(override_model.seen_during_init, (0, 0))
             self.assertEqual(get_mx_quant_scale_policy(override_cfg), checkpoint_override)
 
-            # 6. quant_config=None stays on default (0, 0) without error.
+            # 6. quant_config=None stays on default (0, 0), including when reusing
+            #    a ModelConfig previously resolved to a CEIL model class.
             no_quant_cfg = SimpleNamespace(model_config=SimpleNamespace(cls=_MiniMaxDraft), quant_config=None)
             no_quant_model = loader_utils.initialize_model(no_quant_cfg)
             self.assertEqual(no_quant_model.seen_during_init, (0, 0))
             self.assertEqual(get_dynamic_mx_quant_scale_alg(no_quant_cfg), 0)
 
-        # A3 hardware capability guard overrides any CEIL policy to 0.
-        mock_profile.return_value = get_hardware_profile(AscendDeviceType.A3)
-        self.assertEqual(get_dynamic_mx_quant_scale_alg(target_cfg), 0)
-        self.assertEqual(get_mc2_dynamic_mx_quant_scale_alg(target_cfg), 0)
-        self.assertEqual(get_dynamic_mx_quant_scale_alg(rebound_cfg), 0)
-        self.assertEqual(get_mc2_dynamic_mx_quant_scale_alg(rebound_cfg), 0)
+            reused_no_quant_cfg = SimpleNamespace(model_config=target_mc, quant_config=None)
+            reused_no_quant_model = loader_utils.initialize_model(reused_no_quant_cfg)
+            self.assertEqual(reused_no_quant_model.seen_during_init, (0, 0))
+            self.assertEqual(get_mx_quant_scale_policy(reused_no_quant_cfg), DEFAULT_MX_QUANT_SCALE_POLICY)
+            self.assertEqual(get_dynamic_mx_quant_scale_alg(reused_no_quant_cfg), 0)
+            self.assertEqual(get_mc2_dynamic_mx_quant_scale_alg(reused_no_quant_cfg), 0)
+
+            # 7. Unhashable dataclass ModelConfig survives dataclasses.replace().
+            @dataclass
+            class _MutableModelConfig:
+                cls: type
+                tag: str = "orig"
+
+            dc_mc = _MutableModelConfig(cls=_MiniMaxDraft)
+            self.assertIsNone(_MutableModelConfig.__hash__)
+            dc_replaced = __import__("dataclasses").replace(dc_mc, tag="replaced")
+            dc_cfg = SimpleNamespace(model_config=dc_replaced, quant_config=SimpleNamespace())
+            self.assertEqual(get_dynamic_mx_quant_scale_alg(dc_cfg), 1)
+            self.assertEqual(get_mc2_dynamic_mx_quant_scale_alg(dc_cfg), 1)
+
+            # A3 hardware capability guard overrides any CEIL policy to 0.
+            mock_profile.return_value = get_hardware_profile(AscendDeviceType.A3)
+            self.assertEqual(get_dynamic_mx_quant_scale_alg(target_cfg), 0)
+            self.assertEqual(get_mc2_dynamic_mx_quant_scale_alg(target_cfg), 0)
+            self.assertEqual(get_dynamic_mx_quant_scale_alg(rebound_cfg), 0)
+            self.assertEqual(get_mc2_dynamic_mx_quant_scale_alg(rebound_cfg), 0)
+            self.assertEqual(get_dynamic_mx_quant_scale_alg(dc_cfg), 0)
+            self.assertEqual(get_mc2_dynamic_mx_quant_scale_alg(dc_cfg), 0)
 
         # MagicMock quant_config does not supply a false policy.
         mock_quant_cfg = self._config(quant_config=MagicMock())
         self.assertEqual(get_mx_quant_scale_policy(mock_quant_cfg), DEFAULT_MX_QUANT_SCALE_POLICY)
-        self.assertEqual(bind_model_mx_quant_scale_policy(None, _MiniMaxDraft), minimax_policy)
+        self.assertIsNone(resolve_model_mx_quant_scale_policy(None))
+
+    def test_patch_initialize_model_backfills_vllm_ascend_model_loader_aliases(self):
+        import sys
+        import types
+
+        import vllm.model_executor.model_loader.utils as loader_utils
+
+        def _fake_init(vllm_config, model_config=None, model_class=None):
+            return model_config
+
+        fake_loader = types.ModuleType("vllm_ascend.model_loader._test_alias_loader")
+        fake_loader.initialize_model = _fake_init
+
+        with (
+            patch.object(loader_utils, "initialize_model", _fake_init),
+            patch.dict(sys.modules, {"vllm_ascend.model_loader._test_alias_loader": fake_loader}),
+        ):
+            patch_initialize_model_mx_quant_policy()
+            self.assertIs(fake_loader.initialize_model, loader_utils.initialize_model)
+            self.assertIsNot(fake_loader.initialize_model, _fake_init)
 
     @patch("vllm.forward_context.get_forward_context")
     @patch("vllm.forward_context.is_forward_context_available", return_value=True)
