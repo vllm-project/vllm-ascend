@@ -540,6 +540,7 @@ class AscendConfig:
             "multistream_dsv4_dsa_overlap": true,
             "multistream_engram_overlap": true,
             "enable_prefill_mc2": false,
+            "skip_non_final_prefill_sampling": false,
             "multistream_overlap_shared_expert": false,
             "enable_kv_nz": false,
             "kv_pool_range_debug": false,
@@ -674,6 +675,7 @@ class AscendConfig:
         )
     )
     enable_prefill_mc2: bool = False
+    skip_non_final_prefill_sampling: bool = False
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False
     kv_pool_range_debug: bool = False

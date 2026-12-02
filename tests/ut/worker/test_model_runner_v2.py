@@ -22,6 +22,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu import model_runner as vllm_model_runner
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_runner import BatchReqState, ExecuteModelState, GPUModelRunner
+from vllm.v1.worker.gpu.sample.sampler import Sampler
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 
 from vllm_ascend.ascend_config import FinegrainedTPConfig
@@ -3080,6 +3081,73 @@ def test_sample_tokens_refreshes_lmhead_padding_each_step(monkeypatch, lmhead_tp
             assert runner._lmhead_pad_size is None
 
     assert observed == ([4, 8, None] if lmhead_tp else [None, None, None])
+
+
+@pytest.mark.parametrize(
+    ("seq_lens", "batch_overrides", "sampler_overrides", "grammar_output", "enabled", "skip"),
+    [
+        pytest.param([7, 31], {}, {}, None, True, True, id="all-intermediate"),
+        pytest.param([8, 32], {}, {}, None, True, False, id="all-final"),
+        pytest.param([7, 32], {}, {}, None, True, False, id="mixed-final"),
+        pytest.param([7, 33], {}, {}, None, True, False, id="mixed-decode"),
+        pytest.param([7, 31], {"num_draft_tokens": 1}, {}, None, True, False, id="draft-verification"),
+        pytest.param([7, 31], {"is_dummy": True}, {}, None, True, False, id="dummy"),
+        pytest.param([7, 31], {"num_reqs": 0}, {}, None, True, False, id="empty"),
+        pytest.param([7, 31], {}, {}, object(), True, False, id="grammar"),
+        pytest.param([7, 31], {}, {"compute_nans": True}, None, True, False, id="logit-diagnostics"),
+        pytest.param([7, 31], {}, {"get_logprobs_dims": Mock(return_value=(1, 0))}, None, True, False, id="logprobs"),
+        pytest.param([7, 31], {}, {}, None, False, False, id="disabled"),
+    ],
+)
+def test_sample_skips_target_sampling_for_intermediate_prefill(
+    seq_lens, batch_overrides, sampler_overrides, grammar_output, enabled, skip
+):
+    runner = NPUModelRunner.__new__(NPUModelRunner)
+    runner._skip_non_final_prefill_sampling = enabled
+    runner.batch_sharder = None
+    runner.sampler = Sampler.__new__(Sampler)
+    runner.sampler.compute_nans = False
+    runner.sampler.return_sampling_mask = False
+    runner.sampler.trace_replay_state = None
+    runner.sampler.thinking_budget_state = SimpleNamespace(enabled=False)
+    runner.sampler.get_logprobs_dims = Mock(return_value=None)
+    for name, value in sampler_overrides.items():
+        setattr(runner.sampler, name, value)
+
+    input_batch = SimpleNamespace(
+        num_reqs=2,
+        is_dummy=False,
+        num_draft_tokens=0,
+        seq_lens_cpu_upper_bound=torch.tensor([*seq_lens, 0], dtype=torch.int32),
+        prefill_len_np=np.array([8, 32], dtype=np.int32),
+        idx_mapping_np=np.array([4, 1], dtype=np.int32),
+    )
+    for name, value in batch_overrides.items():
+        setattr(input_batch, name, value)
+    hidden_states = torch.zeros((4, 8), dtype=torch.bfloat16)
+
+    with (
+        patch("vllm_ascend.worker.v2.model_runner.lmhead_tp_enable", return_value=False),
+        patch.object(GPUModelRunner, "sample") as parent_sample,
+    ):
+        result = runner.sample(hidden_states, input_batch, grammar_output)
+
+    if not skip:
+        assert result is parent_sample.return_value
+        parent_sample.assert_called_once_with(hidden_states, input_batch, grammar_output)
+        return
+
+    parent_sample.assert_not_called()
+    sampler_output, num_sampled, num_rejected = result
+    assert sampler_output.sampled_token_ids.shape == (2, 1)
+    assert sampler_output.sampled_token_ids.dtype == torch.int64
+    assert sampler_output.sampled_token_ids.device == hidden_states.device
+    assert sampler_output.logprobs_tensors is None
+    assert sampler_output.num_nans is None
+    assert num_sampled is sampler_output.num_sampled
+    assert num_rejected is sampler_output.num_rejected
+    torch.testing.assert_close(num_sampled, torch.zeros(2, dtype=torch.int32))
+    torch.testing.assert_close(num_rejected, torch.zeros(2, dtype=torch.int32))
 
 
 def test_shutdown_releases_uva_owner_without_shared_pool_client():

@@ -22,6 +22,7 @@ import logging
 from collections.abc import Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from copy import deepcopy
+from importlib.metadata import entry_points
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -57,6 +58,9 @@ from vllm.v1.worker.gpu.model_runner import (
     GPUModelRunner,
 )
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
+from vllm.v1.worker.gpu.sample.logits_processor.loader import LOGITSPROCS_GROUP
+from vllm.v1.worker.gpu.sample.output import SamplerOutput
+from vllm.v1.worker.gpu.sample.sampler import Sampler
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.utils import get_uniform_decode_token_count
 
@@ -249,6 +253,22 @@ class NPUModelRunner(GPUModelRunner):
         # Only a real split (size > 1) exchanges across ranks, and graph dispatch keeps it aligned.
         ftpc = self.ascend_config.finegrained_tp_config
         self._finegrained_tp_requires_graph = ftpc.requires_graph(vllm_config) and self.dp_size > 1
+
+        kv_transfer = getattr(vllm_config, "kv_transfer_config", None)
+        self._skip_non_final_prefill_sampling = (
+            getattr(self.ascend_config, "skip_non_final_prefill_sampling", False)
+            and is_deepseek_v41(self.model_config.hf_config)
+            and self.model_config.enforce_eager
+            and kv_transfer is not None
+            and kv_transfer.kv_role == "kv_producer"
+            and parallel_config.tensor_parallel_size == 1
+            and parallel_config.pipeline_parallel_size == 1
+            and parallel_config.prefill_context_parallel_size == 1
+            and parallel_config.decode_context_parallel_size == 1
+            and ftpc.lmhead_tensor_parallel_size == 1
+            and not self.model_config.logits_processors
+            and not entry_points(group=LOGITSPROCS_GROUP)
+        )
 
         self.use_aclgraph = (
             self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE
@@ -1297,6 +1317,21 @@ class NPUModelRunner(GPUModelRunner):
         compute_logits the same row count — pad up to ``_lmhead_tp_max_num_logits()``
         and trim back; prompt_logprobs stays unsupported (same as V1)."""
         if not lmhead_tp_enable():
+            if self._skip_non_final_prefill_sampling and self._is_non_sampling_prefill_batch(
+                input_batch, grammar_output
+            ):
+                # Keep the original batch and the outer sample_tokens lifecycle.
+                # Zero counts advance prompt progress without appending a token.
+                num_sampled = hidden_states.new_zeros(input_batch.num_reqs, dtype=torch.int32)
+                num_rejected = torch.zeros_like(num_sampled)
+                output = SamplerOutput(
+                    sampled_token_ids=hidden_states.new_zeros((input_batch.num_reqs, 1), dtype=torch.int64),
+                    logprobs_tensors=None,
+                    num_nans=None,
+                    num_sampled=num_sampled,
+                    num_rejected=num_rejected,
+                )
+                return output, num_sampled, num_rejected
             return super().sample(hidden_states, input_batch, grammar_output)
 
         num_logits = input_batch.logits_indices.shape[0]
@@ -1338,6 +1373,31 @@ class NPUModelRunner(GPUModelRunner):
             )
 
         return sampler_output, sampler_output.num_sampled, sampler_output.num_rejected
+
+    def _is_non_sampling_prefill_batch(self, input_batch: AscendInputBatch, grammar_output) -> bool:
+        if (
+            input_batch.num_reqs == 0
+            or input_batch.is_dummy
+            or input_batch.num_draft_tokens
+            or grammar_output is not None
+        ):
+            return False
+        sampler = self.sampler
+        if type(sampler) is not Sampler or self.batch_sharder is not None:
+            return False
+        if sampler.compute_nans or sampler.return_sampling_mask or sampler.trace_replay_state is not None:
+            return False
+
+        # A conservative CPU bound avoids a device sync. Equality can be the
+        # final prompt chunk, including a one-token extension after a cache hit.
+        seq_lens = input_batch.seq_lens_cpu_upper_bound[: input_batch.num_reqs].numpy()
+        if not np.all(seq_lens < input_batch.prefill_len_np):
+            return False
+
+        thinking_budget = sampler.thinking_budget_state
+        if thinking_budget.enabled and thinking_budget.use_thinking_budget[input_batch.idx_mapping_np].any():
+            return False
+        return sampler.get_logprobs_dims(input_batch.idx_mapping_np) is None
 
     @contextmanager
     def _preserve_dummy_query_tokens(self, num_tokens: int, uniform_decode: bool):
