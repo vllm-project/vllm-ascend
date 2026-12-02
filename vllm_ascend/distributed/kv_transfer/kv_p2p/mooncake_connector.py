@@ -428,7 +428,12 @@ class KVCacheSendingThread(threading.Thread):
 
 
 class KVCacheRecvingThread(threading.Thread):
-    _use_h2h_layout = False
+    def _iter_transfer_layers(self, layer_indices):
+        return layer_indices
+
+    def _cache_planes_to_reformat(self, cache):
+        k_cache, v_cache = cache
+        return k_cache, v_cache
 
     def _group_skip_kv_reformat(self, group_spec):
         return MooncakeConnectorWorker._group_skip_kv_reformat(group_spec)
@@ -1021,9 +1026,7 @@ class KVCacheRecvingThread(threading.Thread):
                             )
                 continue
 
-            # A metadata slot already covers all its planes, even when aliased.
-            transfer_layers = dict.fromkeys(layer_indices) if self._use_h2h_layout else layer_indices
-            for layer_idx in transfer_layers:
+            for layer_idx in self._iter_transfer_layers(layer_indices):
                 remote_layer_idx = get_remote_layer_idx(
                     layer_idx,
                     group_spec,
@@ -1238,12 +1241,7 @@ class KVCacheRecvingThread(threading.Thread):
             cache.index_copy_(0, block_ids_tensor, transposed)
 
         for cache in group_kv_caches.values():
-            if self._use_h2h_layout:
-                planes = cache if isinstance(cache, (tuple, list)) else (cache,)
-            else:
-                k_cache, v_cache = cache
-                planes = (k_cache, v_cache)
-            for plane in planes:
+            for plane in self._cache_planes_to_reformat(cache):
                 _transpose_cache_by_block(plane)
 
     def _append_mamba_transfer_meta(
@@ -2198,14 +2196,8 @@ class MooncakeConnectorWorker:
     def _create_receive_thread(self, *args, **kwargs):
         return KVCacheRecvingThread(*args, **kwargs)
 
-    def _create_transfer_engine(self, device_name):
-        return global_te.get_transfer_engine(self.side_channel_host, device_name=device_name)
-
-    def _register_transfer_buffers(self, register_regions):
-        global_te.register_buffer(register_regions.ptrs, register_regions.lengths)
-
-    def _register_transfer_plane(self, layer_idx, plane, layer_name, tensor):
-        pass
+    def _create_transfer_backend(self):
+        return global_te
 
     def __init__(self, vllm_config: VllmConfig, engine_id: str, kv_cache_config: KVCacheConfig):
         self._get_prefill_decode_size(vllm_config)
@@ -2291,7 +2283,8 @@ class MooncakeConnectorWorker:
         # invalid device handle during HcclCommPrepare.
         device_name = str(torch.npu.current_device())
         inject_qos(vllm_config.kv_transfer_config.kv_connector_extra_config)
-        self.engine = self._create_transfer_engine(device_name)
+        self._transfer_backend = self._create_transfer_backend()
+        self.engine = self._transfer_backend.get_transfer_engine(self.side_channel_host, device_name=device_name)
         self.te_rpc_port = self.engine.get_rpc_port()
 
         # Background thread for sending or receiving KV caches.
@@ -2757,9 +2750,6 @@ class MooncakeConnectorWorker:
                 tensor_num_blocks = single_kv_cache.shape[0]
                 block_size_scale = tensor_num_blocks // self.num_blocks
                 block_shape = single_kv_cache.shape[1:]
-                self._register_transfer_plane(
-                    layer_idx, len(self.block_len_per_addr[layer_idx]), layer_name, single_kv_cache
-                )
                 self.block_len_per_addr[layer_idx].append(single_kv_cache.element_size() * math.prod(block_shape))
                 self.block_stride_per_addr[layer_idx].append(single_kv_cache.stride(0) * single_kv_cache.element_size())
                 self.block_shape_per_addr[layer_idx].append(single_kv_cache.shape)
@@ -2779,7 +2769,7 @@ class MooncakeConnectorWorker:
             register_regions = collect_storage_merged_register_regions(kv_caches)
 
         validate_register_region_count(register_regions)
-        self._register_transfer_buffers(register_regions)
+        self._transfer_backend.register_buffer(register_regions.ptrs, register_regions.lengths)
 
         logger.debug(
             "Mooncake register kv caches metadata: kv_group2layeridx=%s, kv_caches_base_addr=%s, "

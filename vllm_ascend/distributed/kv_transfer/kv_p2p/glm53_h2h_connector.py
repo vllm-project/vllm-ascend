@@ -11,7 +11,12 @@ from vllm_ascend.distributed.kv_transfer.utils.mooncake_tcp_stage import HostSta
 
 
 class Glm53H2HRecvingThread(KVCacheRecvingThread):
-    _use_h2h_layout = True
+    def _iter_transfer_layers(self, layer_indices):
+        # Every visit enumerates all planes associated with the slot.
+        return dict.fromkeys(layer_indices)
+
+    def _cache_planes_to_reformat(self, cache):
+        return MooncakeConnectorWorker._as_kv_cache_tuple(cache)
 
     def __init__(self, *args, cache_importer=None, **kwargs):
         super().__init__(*args, **kwargs)
@@ -57,7 +62,7 @@ class Glm53H2HWorker(MooncakeConnectorWorker):
             raise ValueError("Mooncake indexer tail requires one fixed page on each endpoint")
         return local, remote
 
-    def _create_transfer_engine(self, device_name):
+    def _create_transfer_backend(self):
         if self.kv_role not in ("kv_producer", "kv_consumer"):
             raise ValueError("Glm53H2HConnector requires an explicit producer or consumer role")
         if getattr(self.vllm_config.model_config, "enable_sleep_mode", False):
@@ -71,14 +76,21 @@ class Glm53H2HWorker(MooncakeConnectorWorker):
         return HostStage(self.side_channel_host, self.kv_role, options)
 
     def _create_receive_thread(self, *args, **kwargs):
-        return Glm53H2HRecvingThread(*args, cache_importer=self.cache_importer, **kwargs)
-
-    def _register_transfer_buffers(self, register_regions):
-        self.engine.register_buffer(register_regions.ptrs, register_regions.lengths)
-
-    def _register_transfer_plane(self, layer_idx, plane, layer_name, tensor):
         if self.cache_importer is not None:
-            self.cache_importer.register(layer_idx, plane, layer_name, tensor)
+            layer_name_to_idx = {
+                name: index
+                for spec, indices in self.kv_group2layeridx.values()
+                for name, index in zip(spec["layer_names"], indices)
+            }
+            next_plane = {}
+            # Match the order used to build the worker metadata arrays.
+            for layer_name, cache in self.kv_caches.items():
+                layer_idx = layer_name_to_idx[layer_name]
+                for tensor in self._as_kv_cache_tuple(cache):
+                    plane = next_plane.get(layer_idx, 0)
+                    self.cache_importer.register(layer_idx, plane, layer_name, tensor)
+                    next_plane[layer_idx] = plane + 1
+        return Glm53H2HRecvingThread(*args, cache_importer=self.cache_importer, **kwargs)
 
 
 class Glm53H2HConnector(MooncakeConnector):

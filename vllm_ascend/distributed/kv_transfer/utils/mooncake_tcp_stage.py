@@ -61,6 +61,9 @@ class HostStage:
         if role == "kv_producer":
             self.listener = Listener((hostname, 0), authkey=self.key)
 
+    def get_transfer_engine(self, hostname, device_name=None):
+        return self
+
     def get_rpc_port(self):
         return self.listener.address[1] if self.listener else self.engine.get_rpc_port()
 

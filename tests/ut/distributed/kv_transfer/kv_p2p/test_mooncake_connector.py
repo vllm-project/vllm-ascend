@@ -1213,6 +1213,8 @@ class TestCoreFunctionality(unittest.TestCase):
         self.thread.remote_block_stride_per_addr["remote_engine"][6666] = remote_block_strides
         self.thread.block_size_scale = block_size_scale
 
+        from vllm_ascend.distributed.kv_transfer.kv_p2p.glm53_h2h_connector import Glm53H2HRecvingThread
+
         index_cache_names = [
             "model.layers.3.attn.index_cache",
             "model.layers.3.self_attn.indexer.k_cache",
@@ -1220,7 +1222,10 @@ class TestCoreFunctionality(unittest.TestCase):
         for layer_names in ([index_cache_names[0]], [index_cache_names[1]], index_cache_names):
             with (
                 self.subTest(layer_names=layer_names),
-                patch.object(self.thread, "_use_h2h_layout", len(layer_names) > 1),
+                patch.object(
+                    self.thread, "_iter_transfer_layers",
+                    Glm53H2HRecvingThread._iter_transfer_layers.__get__(self.thread),
+                ),
             ):
                 self.thread.kv_group2layeridx = {
                     0: (
