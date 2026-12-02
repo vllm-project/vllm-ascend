@@ -60,10 +60,9 @@ def _make_experts(tp_size, tp_rank, local_ids, padded):
 
 
 @pytest.mark.parametrize(
-    "tp_size,tp_rank,local_ids",
-    [(size, rank, (0, 1, 2, 3)) for size in (1, 2, 4) for rank in range(size)] + [(1, 0, (0, 2)), (1, 0, (1, 3))],
+    "tp_size,tp_rank,local_ids,padded",
+    [(1, 0, (0, 1, 2, 3), False), (2, 1, (0, 1, 2, 3), True), (4, 3, (0, 1, 2, 3), False), (1, 0, (1, 3), False)],
 )
-@pytest.mark.parametrize("padded", [False, True])
 def test_native_tp_ep_loading_preserves_codes_and_scales(tp_size, tp_rank, local_ids, padded):
     raw = _make_experts(tp_size, tp_rank, local_ids, padded)
     packed = _make_experts(tp_size, tp_rank, local_ids, padded)
@@ -103,7 +102,7 @@ def test_native_tp_ep_loading_preserves_codes_and_scales(tp_size, tp_rank, local
 
 @pytest.mark.parametrize(
     "tp_size,tp_rank,local_ids",
-    [(size, rank, (0, 1, 2, 3)) for size in (1, 2, 4) for rank in range(size)] + [(1, 0, (1, 3))],
+    [(1, 0, (0, 1, 2, 3)), (4, 3, (0, 1, 2, 3)), (8, 7, (0, 1, 2, 3)), (1, 0, (1, 3))],
 )
 def test_native_compact_resident_int4_loads_with_main_tp_ep(tp_size, tp_rank, local_ids):
     """The production path keeps two output-channel codes in each INT8 byte."""

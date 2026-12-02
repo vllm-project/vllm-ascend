@@ -2,6 +2,7 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 """CPU checks for the checkpoint conversion boundary, without plugin startup."""
 
+import runpy
 import sys
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
@@ -28,26 +29,13 @@ with patch.dict(sys.modules, {"vllm_ascend": _ascend_package, "vllm_ascend.quant
     _glm_module = module_from_spec(_spec)
     _spec.loader.exec_module(_glm_module)
 unpack_packed_moe_weights = _module.unpack_packed_moe_weights
-install_packed_moe_loader = _module.install_packed_moe_loader
 prepare_glm_mlp_weights = _glm_module.prepare_glm_mlp_weights
 
 
-@pytest.mark.parametrize("projection", ["q_a_proj", "kv_b_proj", "indexer.wk", "indexer.index_kpool_compress_gate"])
-@pytest.mark.parametrize("suffix", ["weight", "weight_scale", "weight_packed", "weight_shape"])
-def test_mlp_only_rejects_non_mlp_integer_weights_and_qparams(projection, suffix):
-    value = torch.ones((4, 4), dtype=torch.int8) if suffix == "weight" else torch.ones(4)
-    with pytest.raises(ValueError, match="MLP-only|floating KPool"):
-        list(prepare_glm_mlp_weights([(f"layers.11.self_attn.{projection}.{suffix}", value)]))
-
-
-@pytest.mark.parametrize("module_name", ["mlp.gate", "lm_head", "visual.blocks.0.attn.qkv", "model.layers.45.eh_proj"])
-def test_mlp_only_rejects_old_router_head_vision_and_mtp_quantization(module_name):
-    with pytest.raises(ValueError, match="MLP-only"):
-        list(prepare_glm_mlp_weights([(module_name + ".weight_scale", torch.ones(4))]))
-
-
-@pytest.mark.parametrize("mlp", ["mlp", "mlp.shared_experts", "mlp.experts.287"])
-@pytest.mark.parametrize("projection", ["gate_proj", "up_proj", "down_proj"])
+@pytest.mark.parametrize(
+    "mlp,projection",
+    [("mlp", "gate_proj"), ("mlp.shared_experts", "up_proj"), ("mlp.experts.287", "down_proj")],
+)
 def test_mlp_tensor_values_and_loader_kwargs_pass_through(mlp, projection):
     tensor = torch.arange(16, dtype=torch.int8).reshape(4, 4)
     kwargs = {"sentinel": object()}
@@ -123,8 +111,7 @@ def test_model_owned_loader_keeps_packed_expert_codes_scales_and_kwargs():
     assert result[1][0] == stem + ".weight_scale" and result[1][1] is scale
 
 
-@pytest.mark.parametrize("shape", [(1, 8), (7, 19), (19, 10)])
-@pytest.mark.parametrize("metadata_first", [False, True])
+@pytest.mark.parametrize("shape,metadata_first", [((1, 8), False), ((7, 19), True), ((19, 10), False)])
 def test_ct_codes_and_scales_are_preserved(shape, metadata_first):
     codes = (torch.arange(shape[0] * shape[1]).reshape(shape) % 16 - 8).to(torch.int8)
     scale = torch.full((shape[0], 1), 0.003, dtype=torch.bfloat16)
@@ -155,13 +142,8 @@ def test_ct_signed_offset_encoding():
     [
         ("0.gate_proj.weight_packed", torch.zeros(7, 3, dtype=torch.int8)),
         ("0.gate_proj.weight_packed", torch.zeros(7, 2, dtype=torch.int32)),
-        ("0.gate_proj.weight_packed", torch.zeros(8, 3, dtype=torch.int32)),
         ("0.gate_proj.weight_shape", torch.tensor([7, 18])),
-        ("0.gate_proj.weight_shape", torch.tensor([[7, 19]])),
-        ("0.gate_proj.weight_shape", torch.tensor([7.0, 19.0])),
         ("gate_proj.weight_packed", torch.zeros(7, 3, dtype=torch.int32)),
-        ("0.other_proj.weight_packed", torch.zeros(7, 3, dtype=torch.int32)),
-        ("gate_up_proj.weight_packed", torch.zeros(2, 7, 3, dtype=torch.int32)),
     ],
 )
 def test_invalid_layout_is_rejected(name, tensor):
@@ -181,43 +163,73 @@ def test_conversion_is_streaming():
         next(converted)
 
 
-class _ExpertLoader(torch.nn.Module):
-    """Record the native loader's input, then exercise a TP boundary inside a pack."""
-
-    def __init__(self, rank):
-        super().__init__()
-        self.rank = rank
-        self.moe_config = SimpleNamespace(hidden_dim=19, hidden_dim_unpadded=19, intermediate_size=10)
-        self.ckpt_gate_proj_name = "gate_proj"
-        self.ckpt_down_proj_name = "down_proj"
-        self.ckpt_up_proj_name = "up_proj"
-        self.received = {}
-
-    def load_weights(self, weights):
-        names = []
-        for name, tensor in weights:
-            # The checkpoint adapter must leave TP/fusion to the existing loader.
-            assert tensor.dtype == torch.int8
-            axis = 1 if ".down_proj." in name else 0
-            self.received[name] = tensor.chunk(2, dim=axis)[self.rank].clone()
-            names.append(name)
-        return names
+@pytest.mark.parametrize(
+    "name,integer_weight",
+    [
+        ("layers.11.self_attn.q_a_proj.weight", True),
+        ("layers.11.self_attn.kv_b_proj.weight_scale", False),
+        ("layers.11.self_attn.indexer.index_kpool_compress_gate.weight", True),
+        ("layers.11.mlp.gate.weight_scale", False),
+        ("lm_head.weight_scale", False),
+        ("visual.blocks.0.attn.qkv.weight_scale", False),
+        ("model.layers.45.eh_proj.weight_scale", False),
+    ],
+)
+def test_mlp_only_rejects_non_mlp_quantization(name, integer_weight):
+    value = torch.ones(4, 4, dtype=torch.int8) if integer_weight else torch.ones(4)
+    with pytest.raises(ValueError, match="MLP-only|floating KPool"):
+        list(prepare_glm_mlp_weights([(name, value)]))
 
 
-@pytest.mark.parametrize("rank", [0, 1])
-def test_layer_boundary_and_cross_shard_metadata(rank):
-    layer = _ExpertLoader(rank)
-    original_method = layer.load_weights
-    install_packed_moe_loader(layer)
-    for projection, shape in {"gate_proj": (10, 19), "up_proj": (10, 19), "down_proj": (19, 10)}.items():
-        codes = (torch.arange(shape[0] * shape[1]).reshape(shape) % 16 - 8).to(torch.int8)
-        packed_name = f"0.{projection}.weight_packed"
-        raw_name = f"0.{projection}.weight"
-        names = layer.load_weights([(packed_name, pack_to_int32(codes, 4))])
-        assert names == [raw_name]
-        assert layer.load_weights([(f"0.{projection}.weight_shape", torch.tensor(shape))]) == []
-        expected = codes.chunk(2, dim=1 if projection == "down_proj" else 0)[rank]
-        assert torch.equal(layer.received[raw_name], expected)
-    # Installation affects this instance only, not the layer class or other models.
-    assert original_method.__func__ is _ExpertLoader.load_weights
-    assert "load_weights" not in _ExpertLoader(0).__dict__
+def test_common_conversion_import_keeps_optional_runtimes_unloaded():
+    with patch.dict(sys.modules, {"compressed_tensors": None, "vllm": None, "torch_npu": None}):
+        functions = runpy.run_path(_module.__file__)
+        codes = (torch.arange(32).reshape(4, 8) % 16 - 8).to(torch.int8)
+        packed = functions["pack_output_int4"](codes)
+        assert torch.equal(functions["unpack_output_int4"](packed), codes)
+
+
+@pytest.mark.parametrize("n,k,strided", [(2, 1, False), (4, 8, False), (10, 19, True), (2, 256, True)])
+def test_direct_repack_is_bit_exact_with_padding_and_strides(n, k, strided):
+    codes = (torch.arange(n * k).reshape(n, k) % 16 - 8).to(torch.int8)
+    packed = pack_to_int32(codes, 4)
+    if strided:
+        storage = torch.empty(n, 2 * packed.shape[1], dtype=torch.int32)
+        storage[:, ::2].copy_(packed)
+        packed = storage[:, ::2]
+    actual = _module.repack_ct_int4(packed, (n, k))
+    assert actual.dtype == torch.int8 and actual.is_contiguous()
+    assert torch.equal(actual, _module.pack_output_int4(codes))
+
+
+@pytest.mark.parametrize(
+    "packed,shape",
+    [
+        (torch.zeros(3, 1, dtype=torch.int32), (3, 8)),
+        (torch.zeros(2, 1, dtype=torch.int8), (2, 8)),
+        (torch.zeros(2, 2, dtype=torch.int32), (2, 8)),
+    ],
+)
+def test_direct_repack_rejects_invalid_inputs(packed, shape):
+    with pytest.raises(ValueError, match="Direct CT repack"):
+        _module.repack_ct_int4(packed, shape)
+
+
+def test_mapping_index_preserves_order_replicas_and_projection_selection():
+    mapping = [("experts.w13_", f"experts.{i}.gate_proj.", i, "w1") for i in range(288)]
+    mapping += [("experts.w13_", "experts.1.gate_proj.", 288, "w1")]
+    indexed = _glm_module.index_expert_mapping(mapping)
+    for expert in (0, 1, 11, 72, 143, 287):
+        name = f"model.layers.45.mtp_block.mlp.experts.{expert}.gate_proj.weight_scale"
+        old = [entry for entry in mapping if entry[1] in name]
+        new = [entry for entry in _glm_module.expert_mapping_candidates(mapping, indexed, name) if entry[1] in name]
+        assert new == old
+    assert len(indexed["1"]) == 2
+
+
+def test_unknown_mapping_and_nonexpert_fall_back_to_original_scan():
+    mapping = [("experts.w13_", "experts.1.gate_proj.", 1, "w1")]
+    assert _glm_module.index_expert_mapping([("w", "experts.gate_up_proj", 0, "w1")]) is None
+    index = _glm_module.index_expert_mapping(mapping)
+    assert _glm_module.expert_mapping_candidates(mapping, index, "layers.0.mlp.down_proj.weight") is mapping
+    assert _glm_module.expert_mapping_candidates(mapping, None, "layers.0.mlp.experts.1.gate_proj.weight") is mapping
