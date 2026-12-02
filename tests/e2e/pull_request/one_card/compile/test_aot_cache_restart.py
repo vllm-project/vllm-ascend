@@ -13,16 +13,10 @@ import pytest
 MODEL = "Qwen/Qwen3-0.6B"
 STARTUP_TIMEOUT_SECONDS = 600
 
-STARTUP_SCRIPT = textwrap.dedent(
-    """
-    import json
-    import sys
-    from pathlib import Path
 
-    from vllm import LLM, SamplingParams
-
-    def compilation_state(worker):
-        # Read worker-local counters; do not serialize the parent's snapshot.
+class AotCacheWorkerExtension:
+    def get_aot_cache_test_state(self) -> dict[str, bool | int]:
+        # Import in the worker so these counters describe its compilation state.
         import vllm.envs as envs
         from vllm.compilation.counter import compilation_counter
 
@@ -34,6 +28,15 @@ STARTUP_SCRIPT = textwrap.dedent(
             "captured": compilation_counter.num_cudagraph_captured,
         }
 
+
+STARTUP_SCRIPT = textwrap.dedent(
+    """
+    import json
+    import sys
+    from pathlib import Path
+
+    from vllm import LLM, SamplingParams
+
     if __name__ == "__main__":
         llm = LLM(
             model=sys.argv[1],
@@ -43,6 +46,7 @@ STARTUP_SCRIPT = textwrap.dedent(
             max_num_seqs=2,
             gpu_memory_utilization=0.3,
             distributed_executor_backend="mp",
+            worker_extension_cls=sys.argv[4],
             enforce_eager=False,
             seed=0,
             compilation_config={
@@ -59,7 +63,7 @@ STARTUP_SCRIPT = textwrap.dedent(
             for prompts in (["The capital of France is"], ["Hello", "The future of AI is"]):
                 results = llm.generate(prompts, params, use_tqdm=False)
                 outputs.append([list(result.outputs[0].token_ids) for result in results])
-            state = llm.collective_rpc(compilation_state)
+            state = llm.collective_rpc("get_aot_cache_test_state")
             Path(sys.argv[2]).write_text(json.dumps({"outputs": outputs, "state": state}))
         finally:
             llm.llm_engine.engine_core.shutdown()
@@ -79,6 +83,8 @@ def test_aot_cache_survives_process_restart(tmp_path, enable_npugraph_ex):
         # where it is not yet the default. The Ascend startup patch must win.
         "VLLM_USE_MEGA_AOT_ARTIFACT": "1",
         "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
+        # Keep RPC serialization restricted even if the parent opted into pickle.
+        "VLLM_ALLOW_INSECURE_SERIALIZATION": "0",
     }
     runs = []
     for warm_start in (False, True):
@@ -86,7 +92,15 @@ def test_aot_cache_survives_process_restart(tmp_path, enable_npugraph_ex):
         # Refuse an unnoticed cache miss or load failure on the second start.
         env["VLLM_FORCE_AOT_LOAD"] = str(int(warm_start))
         result = subprocess.run(
-            [sys.executable, "-c", STARTUP_SCRIPT, MODEL, str(result_path), json.dumps(enable_npugraph_ex)],
+            [
+                sys.executable,
+                "-c",
+                STARTUP_SCRIPT,
+                MODEL,
+                str(result_path),
+                json.dumps(enable_npugraph_ex),
+                f"{__name__}.AotCacheWorkerExtension",
+            ],
             env=env,
             capture_output=True,
             text=True,
