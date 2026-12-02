@@ -25,8 +25,37 @@ from vllm_ascend.models.minimax_m3.minimax_m3 import (
     MiniMaxM3DecoderLayer,
     MiniMaxM3MLP,
     MiniMaxM3Model,
+    MiniMaxM3SparseAttention,
     MiniMaxM3SwiGLUOAI,
 )
+
+
+def test_c8_key_scales_follow_physical_page_stride():
+    raw = torch.zeros(3, 20)
+    cache = raw.as_strided((3, 2, 4, 1), (20, 4, 1, 1), storage_offset=8)
+    slots = torch.tensor([0, -1, 5, 11])
+    scales = torch.arange(1, 9, dtype=torch.float32)
+    key = torch.zeros(4, 2, 2)
+    layer = SimpleNamespace(head_dim=2, num_kv_heads=2, int8_v_scale=torch.ones(2, 2))
+
+    def scatter(destination, indices, updates):
+        rows = indices.flatten()
+        valid = rows >= 0
+        destination[rows[valid]] = updates[valid]
+
+    with (
+        patch(
+            "vllm_ascend.models.minimax_m3.minimax_m3.torch_npu.npu_dynamic_quant",
+            return_value=(key.to(torch.int8), scales),
+            create=True,
+        ),
+        patch.object(torch.ops._C_ascend, "npu_scatter_nd_update_sk", side_effect=scatter, create=True),
+    ):
+        MiniMaxM3SparseAttention._quantize_kv_int8(layer, key, key, cache, slots)
+
+    expected = torch.zeros_like(raw)
+    expected[[0, 0, 1, 1, 2, 2], [8, 12, 9, 13, 11, 15]] = scales[[0, 1, 4, 5, 6, 7]]
+    torch.testing.assert_close(raw, expected)
 
 
 class _FakeQKVProj(nn.Module):

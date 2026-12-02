@@ -1763,17 +1763,18 @@ def _reshape_mamba_kv_cache(
 def _reshape_minimax_m3_int8_cache(
     raw_cache: torch.Tensor, spec: AscendMiniMaxM3Int8CacheSpec, kernel_block_size: int
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    # Keep contiguous K, V and scale planes in the same registered allocation.
-    num_blocks = raw_cache.numel() // spec.page_size_bytes * (spec.block_size // kernel_block_size)
+    kernel_pages = spec.block_size // kernel_block_size
+    num_blocks = raw_cache.numel() // spec.page_size_bytes * kernel_pages
     shape = (num_blocks, kernel_block_size, spec.num_kv_heads, spec.head_size)
-    kv_bytes = math.prod(shape)
-    key, value, scale = raw_cache.split((kv_bytes, kv_bytes, raw_cache.numel() - 2 * kv_bytes))
     # The singleton scale lane gives Mooncake the usual HND block axes.
-    return (
-        key.view(shape),
-        value.view(shape),
-        scale.view(torch.float32).view(num_blocks, spec.num_kv_heads, kernel_block_size, 1),
+    scale_shape = (num_blocks, spec.num_kv_heads, kernel_block_size, 1)
+    key, value, scale = create_cache_component_views(
+        raw_cache,
+        (shape, shape, scale_shape),
+        (torch.int8, torch.int8, torch.float32),
+        spec.page_size_bytes // kernel_pages,
     )
+    return key, value, scale
 
 
 def _reshape_kv_cache_v2(
