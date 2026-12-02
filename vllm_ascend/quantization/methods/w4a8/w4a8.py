@@ -328,8 +328,7 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
                 tensor = getattr(layer, tensor_name)
                 if tensor_name in ("w13_weight", "w2_weight"):
                     expert_list = [
-                        torch_npu.npu_format_cast(expert.clone(), ACL_FORMAT_FRACTAL_NZ)
-                        for expert in tensor.data.unbind(dim=0)
+                        torch_npu.npu_format_cast(expert, ACL_FORMAT_FRACTAL_NZ) for expert in tensor.data.unbind(dim=0)
                     ]
                 else:
                     expert_list = [expert.clone() for expert in tensor.data.unbind(dim=0)]
@@ -339,11 +338,11 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
                 delattr(layer, tensor_name)
         elif use_mega_moe:
             layer.cann_mega_moe_w13_weight_list = [
-                torch_npu.npu_format_cast(weight.clone(), ACL_FORMAT_FRACTAL_NZ)
+                torch_npu.npu_format_cast(weight, ACL_FORMAT_FRACTAL_NZ)
                 for weight in layer.w13_weight.data.unbind(dim=0)
             ]
             layer.cann_mega_moe_w2_weight_list = [
-                torch_npu.npu_format_cast(weight.clone(), ACL_FORMAT_FRACTAL_NZ)
+                torch_npu.npu_format_cast(weight, ACL_FORMAT_FRACTAL_NZ)
                 for weight in layer.w2_weight.data.unbind(dim=0)
             ]
 

@@ -299,11 +299,11 @@ class AscendW8A8DynamicFusedMoEMethod(AscendMoEScheme):
         if self.use_expert_weight_list:
             if nz_weights:
                 layer.w13_weight_list = [
-                    torch_npu.npu_format_cast(weight.clone(), ACL_FORMAT_FRACTAL_NZ)
+                    torch_npu.npu_format_cast(weight, ACL_FORMAT_FRACTAL_NZ)
                     for weight in layer.w13_weight.data.unbind(dim=0)
                 ]
                 layer.w2_weight_list = [
-                    torch_npu.npu_format_cast(weight.clone(), ACL_FORMAT_FRACTAL_NZ)
+                    torch_npu.npu_format_cast(weight, ACL_FORMAT_FRACTAL_NZ)
                     for weight in layer.w2_weight.data.unbind(dim=0)
                 ]
             else:
