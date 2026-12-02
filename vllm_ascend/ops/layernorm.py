@@ -19,18 +19,18 @@ import torch
 from torch import nn
 from vllm import envs
 from vllm.config import get_current_vllm_config
-from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm, RMSNormGated
 from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,
     get_input_quant_key,
 )
+from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm, RMSNormGated
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.model_executor.fusion.kernels.fused_norm_quant import fused_norm_quant
-from vllm_ascend.ops.triton.layernorm_gated import layer_norm_fwd_npu
 from vllm_ascend.ops.linear import AscendQKVParallelLinear
+from vllm_ascend.ops.triton.layernorm_gated import layer_norm_fwd_npu
 from vllm_ascend.utils import enable_custom_op
-from vllm_ascend.ascend_config import get_ascend_config
 
 # Scanning quant_description is O(number of quantized tensors) and every
 # RMSNorm used to redo it. The answer is a property of the checkpoint, so
@@ -126,7 +126,7 @@ class AscendRMSNorm(RMSNorm):
         linear: AscendQKVParallelLinear,
     ) -> tuple[QuantizedActivation, torch.Tensor] | tuple[torch.Tensor, torch.Tensor]:
         key = get_input_quant_key(linear)
-        if(
+        if (
             get_ascend_config().ascend_compilation_config.fuse_norm_quant
             and hidden_states.dtype in (torch.bfloat16, torch.float16)
             and key is not None
@@ -161,7 +161,7 @@ class AscendGemmaRMSNorm(GemmaRMSNorm):
         is_gdn: bool,
     ) -> tuple[QuantizedActivation | torch.Tensor, torch.Tensor]:
         key = get_input_quant_key(linear)
-        if(
+        if (
             get_ascend_config().ascend_compilation_config.fuse_norm_quant
             and hidden_states.dtype in (torch.bfloat16, torch.float16)
             and not use_sp

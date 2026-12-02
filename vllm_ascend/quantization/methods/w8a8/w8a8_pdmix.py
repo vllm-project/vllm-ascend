@@ -29,10 +29,7 @@ from vllm.config import get_current_vllm_config
 from vllm.model_executor.layers.fusion.quant_activation import (
     expose_input_quant_key,
 )
-from vllm.model_executor.layers.quantization.utils.quant_utils import (
-    kInt8DynamicTokenSym,
-    kInt8StaticTensorSym
-)
+from vllm.model_executor.layers.quantization.utils.quant_utils import kInt8DynamicTokenSym, kInt8StaticTensorSym
 
 from ..base import AscendLinearScheme, PreparedLinearInput
 from ..registry import register_scheme

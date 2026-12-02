@@ -23,16 +23,16 @@ import torch_npu
 from vllm.config import get_current_vllm_config
 from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
-from vllm.model_executor.layers.linear import RowParallelLinear
-from vllm.utils.math_utils import cdiv
 from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,
-    expose_input_quant_key,
     as_quantized_activation,
+    expose_input_quant_key,
 )
+from vllm.model_executor.layers.linear import RowParallelLinear
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp8Dynamic,
 )
+from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
 from vllm_ascend.device.hardware_profile import WeightFormat
@@ -238,7 +238,7 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
     def input_quant_key(self):
         if self.quant_type is QuantType.W8A8MXFP:
             return kMxfp8Dynamic
-        return None 
+        return None
 
     def process_weights_after_loading(self, layer):
         """Process weights after loading for MXFP8 inference.

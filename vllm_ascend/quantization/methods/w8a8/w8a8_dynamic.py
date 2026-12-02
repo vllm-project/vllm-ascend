@@ -22,16 +22,15 @@ import torch_npu
 from vllm.config import get_current_vllm_config
 from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
-from vllm.triton_utils import HAS_TRITON
-
 from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,
-    expose_input_quant_key,
     as_quantized_activation,
+    expose_input_quant_key,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kInt8DynamicTokenSym,
 )
+from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType, use_cann_megamoe
@@ -141,7 +140,7 @@ class AscendW8A8DynamicLinearMethod(AscendLinearScheme):
         else:
             quantized_x, pertoken_scale = torch_npu.npu_dynamic_quant(x, dst_type=self.act_quant_type)
             output_dtype = x.dtype
-        
+
         need_unsqz = False
         if pertoken_scale.dim() == 2:
             need_unsqz = True
@@ -162,7 +161,7 @@ class AscendW8A8DynamicLinearMethod(AscendLinearScheme):
     def input_quant_key(self):
         if self.act_quant_type is torch.int8:
             return kInt8DynamicTokenSym
-        return None 
+        return None
 
     def process_weights_after_loading(self, layer):
         layer.weight.data = layer.weight.data.transpose(0, 1).contiguous()
