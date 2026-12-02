@@ -1440,6 +1440,8 @@ class AscendAttentionBackendImpl(AttentionImpl):
             ):
                 self.key_cache, self.value_cache = kv_cache[0], kv_cache[1]
 
+        from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+
         if (
             not _EXTRA_CTX.is_draft_model
             and key is not None
