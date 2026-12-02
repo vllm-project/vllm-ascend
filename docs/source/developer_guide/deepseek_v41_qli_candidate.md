@@ -66,7 +66,7 @@ Build with `pip install -v -e . --no-deps --no-build-isolation` on the paired
 CANN/NPU environment. Both new symbols are registered on PrivateUse1 and Meta.
 
 Standalone operator-level E2E coverage for candidate generation/consumption,
-mixed requests, paged views, Meta shapes, and slot-backed SparseFlashMlaVllm is
+mixed requests, paged views, Meta shapes, and slot-backed SparseFlashMla is
 deferred. The end-to-end results below describe the original layout.
 
 The imported host tiling needed one semantic fix: TND candidate size is
@@ -102,16 +102,16 @@ Candidate modes 1/2/3, compression ratio, TopK and sequence lengths remain
 runtime parameters. The A2/A3 candidate implementation and the A5 implementation
 remain in separate architecture branches. This pruning does not add A5 candidate
 support or change which operators the default A5 package builds: QLI V2 and
-SparseFlashMlaVllm are currently included by the A2/A3 package lists. Explicit A5
+SparseFlashMla are currently included by the A2/A3 package lists. Explicit A5
 builds of these operators use the A5 template selections.
 
-SparseFlashMlaVllm is likewise restricted to the model's BF16 TND/PA_BBND SWA/CSA
+SparseFlashMla is likewise restricted to the model's BF16 TND/PA_BBND SWA/CSA
 calls. It compiles 6 keys on A2/A3 and 12 on A5; shared keys remain on both,
 while single-head CSA specialization is A2/A3-only and split-G/vectorized
 addressing is A5-only. HCA, independent original-KV sparse templates, other
 layouts and FP16 are excluded on both architectures. Host validation rejects
 pruned contracts before kernel lookup. The full compilation matrix is in
-`csrc/attention/sparse_flash_mla_vllm/docs/ratio2_a2a3.md`.
+`csrc/attention/sparse_flash_mla/docs/ratio2_a2a3.md`.
 HcPre already isolates A2/A3 key 0 from A5 keys 1000/1001; both A5 paths can
 be selected by runtime token counts, so neither is removed.
 

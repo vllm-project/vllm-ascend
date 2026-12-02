@@ -37,7 +37,7 @@ def _drop_paged_kv_cu_seqlens(kwargs: dict[str, Any]) -> None:
     """Drop KV cu_seqlens; SparseFlashMla only accepts them when layout_kv is TND.
 
     This adapter always uses PA_BBND paged cache. Passing cu_seqlens_ori_kv or
-    cu_seqlens_cmp_kv raises EZ0037 from aclnnSparseFlashMlaVllm.
+    cu_seqlens_cmp_kv raises EZ0037 from aclnnSparseFlashMla.
     """
     kwargs.pop("cu_seqlens_ori_kv", None)
     kwargs.pop("cu_seqlens_cmp_kv", None)
