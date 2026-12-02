@@ -977,14 +977,26 @@ def test_categorical_sample_fused_draft_step_seed_matches_two_kernel(monkeypatch
             dtype=torch.int32,
             device=DEVICE,
         )
+        num_cols = 5
     else:
         logits_cache_col = torch.tensor(
             3,
             dtype=torch.int32,
             device=DEVICE,
         )
+        num_cols = 4
+    # Drafting always carries the raw-logit cache in production; the two-kernel
+    # path steps the seed only when the cache is present, so the cache is
+    # required here for the stepping branch to execute on both paths.
+    logits_cache = torch.zeros(
+        num_tokens,
+        num_cols,
+        VOCAB_SIZE,
+        dtype=torch.float32,
+        device=DEVICE,
+    )
 
-    kwargs = dict(logits_cache_col=logits_cache_col)
+    kwargs = dict(logits_cache=logits_cache, logits_cache_col=logits_cache_col)
 
     sampled_fused = _sample(
         logits,
