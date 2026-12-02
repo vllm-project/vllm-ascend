@@ -6,7 +6,7 @@ from vllm.triton_utils import tl, triton
 
 
 @triton.jit
-def fused_gdn_prepare_kernel(
+def fused_gdn_projection_prepare_kernel(
     mixed_qkv,
     b,
     a,
@@ -41,7 +41,7 @@ def fused_gdn_prepare_kernel(
 
 
 @triton.jit
-def _fused_gdn_prepare_rows_kernel(
+def _fused_gdn_projection_prepare_rows_kernel(
     qkv,
     b,
     a,
@@ -126,7 +126,9 @@ def fused_gdn_prepare(
 
     if num_tokens > 0:
         if num_tokens >= 32 and qkv_width == 5120 and num_v_heads == 24 and head_v_dim == 128:
-            _fused_gdn_prepare_rows_kernel[(triton.cdiv(num_tokens, 8), triton.cdiv(qkv_width, 1024))](
+            _fused_gdn_projection_prepare_rows_kernel[
+                (triton.cdiv(num_tokens, 8), triton.cdiv(qkv_width, 1024))
+            ](
                 mixed_qkv,
                 b,
                 a,
@@ -147,7 +149,7 @@ def fused_gdn_prepare(
         block_size = 1024
         core_width = num_v_heads * head_v_dim
         grid = (num_tokens, triton.cdiv(max(qkv_width, core_width), block_size))
-        fused_gdn_prepare_kernel[grid](
+        fused_gdn_projection_prepare_kernel[grid](
             mixed_qkv,
             b,
             a,
