@@ -241,12 +241,10 @@ class RuntimeGuardDumpMixin:
                 # Copy the armed pages only while this rank can still associate
                 # them with the same logical blocks of the same request.
                 finished_at = bool(job.get(REQUEST_FINISHED_AT_DUMP_KEY)) or store.is_request_finished(req_id)
-                rows = job.get("manager_block_ids_by_group")
+                rows = job.get("manager_block_ids_by_group") or []
                 live_rows = request_manager_blocks(self.runner, req_id)
-                # Manual prefill can arm before pages exist. Older jobs only carry group 0.
-                if rows is None and job.get("block_ids"):
-                    rows = request_manager_blocks(self.runner, req_id, group0_pages=job.get("block_ids"))
-                elif rows is None or (incident_type == MANUAL_TRIGGER_TYPE and not any(rows)):
+                # Manual dumps can run locally or arm before prefill allocates pages.
+                if incident_type == MANUAL_TRIGGER_TYPE and not any(rows):
                     rows = live_rows
                 if not any(rows):
                     logger.warning(

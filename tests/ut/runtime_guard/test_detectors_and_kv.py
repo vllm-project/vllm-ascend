@@ -368,6 +368,15 @@ def test_dump_uses_armed_rows_for_estimate_and_delayed_copy(tmp_path):
     info = json.loads(next(tmp_path.rglob("request_info.json")).read_text(encoding="utf-8"))
     assert info["manager_block_ids_by_group"] == rows
 
+    # A flat group-0 record cannot establish which other groups were armed.
+    flat_job = {**job, "wave": 8, "block_ids": [1]}
+    del flat_job["manager_block_ids_by_group"]
+    RuntimeGuardProcessor._run_kv_dumps(proc, [flat_job])
+    shard_dir = tmp_path / "token_repeat" / "r1" / "wave_8"
+    assert not list(shard_dir.rglob("*.pt"))
+    skipped = json.loads(next(shard_dir.rglob("dump_skipped.json")).read_text(encoding="utf-8"))
+    assert skipped["reason"] == "empty_block_ids"
+
 
 def test_repeat_dump_keeps_request_tokens_and_kv_together_after_batch_reorders(tmp_path):
     from vllm_ascend.observability.runtime_guard.action.actions import DumpKvAction
@@ -1021,7 +1030,7 @@ def test_dump_kv_arms_when_request_finished_stamps_flag(tmp_path):
         guard.queue_kv_dump.assert_called_once()
         job = guard.queue_kv_dump.call_args.args[0]
         assert job["request_finished_at_dump"] is True
-        assert job["block_ids"] == [0]
+        assert job["manager_block_ids_by_group"] == [[0]]
         info = tmp_path / "token_repeat" / "r1" / "wave_3" / "request_info.json"
         assert info.is_file()
         data = json.loads(info.read_text(encoding="utf-8"))

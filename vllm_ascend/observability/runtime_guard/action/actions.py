@@ -408,7 +408,7 @@ def _queue_kv_dumps(
 
     Returns the set of ``req_id`` newly queued. Pending list dedupes by
     ``(wave, req_id)`` (at most one dump job per request per arm wave).
-    Freezes arm-time ``block_ids`` and ``request_finished_at_dump`` into the job.
+    Records each group's arm-time manager blocks and ``request_finished_at_dump``.
     """
     if runner_tp_rank(ctx.runner) != 0:
         return set()
@@ -431,7 +431,6 @@ def _queue_kv_dumps(
                 "consume_quota": consume,
                 "arm_id": arm_id,
                 "wave": int(wave) if wave is not None else None,
-                "block_ids": group0_pages(ctx.runner, rows),
                 "manager_block_ids_by_group": rows,
                 REQUEST_FINISHED_AT_DUMP_KEY: store.is_request_finished(rid),
             }
