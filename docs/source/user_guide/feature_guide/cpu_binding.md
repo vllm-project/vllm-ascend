@@ -37,19 +37,17 @@ two tensor-parallel workers (TP=2, DP=1). Use two terminals.
     python3 -c 'import affinity_sched'
     ```
 
-3. Start from the vllm-ascend checkout. Set `msboost` to the absolute path of a
-   matching [msboost checkout](https://gitcode.com/Ascend/msboost). Once the
-   service is ready, run the [example script](https://github.com/vllm-project/vllm-ascend/blob/main/examples/msboost_cpu_binding.sh)
-   in a fresh working directory for this instance. Its default action previews
-   the plan. Verify the matched PIDs, CPU masks and background tasks before applying
-   it, especially if several services share a host.
+3. Once the service is ready, start from the vllm-ascend checkout and run the
+   [Python example](https://github.com/vllm-project/vllm-ascend/blob/main/examples/affinity_vllm.py)
+   with `--dry-run` to preview the plan. Use a fresh working directory for this
+   instance. Verify the matched PIDs, CPU masks and background tasks before
+   applying the plan, especially if several services share a host.
 
     ```bash
-    example="$PWD/examples/msboost_cpu_binding.sh"
-    msboost=/absolute/path/to/msboost
+    example="$PWD/examples/affinity_vllm.py"
     workdir=$(mktemp -d)
     cd "$workdir"
-    bash "$example" "$msboost"
+    python3 "$example" --tp-size 2 --dp-size 1 --dry-run
     ```
 
 4. Apply the reviewed plan, then print the resulting affinity. The scheduler
@@ -59,20 +57,20 @@ two tensor-parallel workers (TP=2, DP=1). Use two terminals.
    `taskset -pc <tid>`.
 
     ```bash
-    bash "$example" "$msboost" --run
-    bash "$example" "$msboost" --print
+    python3 "$example" --tp-size 2 --dp-size 1 --run
+    python3 "$example" --tp-size 2 --dp-size 1 --print
     ```
 
 5. To restore the saved affinity, run the following command from the same
    directory while the original processes are still running.
 
     ```bash
-    bash "$example" "$msboost" --restore
+    python3 "$example" --tp-size 2 --dp-size 1 --restore
     ```
 
-For a different deployment, pass its actual TP, DP and expert-parallel settings
-to the [upstream vLLM example](https://gitcode.com/Ascend/msboost/blob/master/affinity-sched/examples/affinity_vllm.py).
-Its optional `--npu-affinity` mode is specific to A5. See the
+The bundled script comes from the [msboost vLLM example](https://gitcode.com/Ascend/msboost/blob/1ab5c20aab6caf64209e86cabc9c2c01cf9947b9/affinity-sched/examples/affinity_vllm.py).
+For other deployments, pass the TP and DP sizes used by the service and add
+`--enable_ep` when expert parallelism is enabled. The optional `--npu-affinity` mode is specific to A5. See the
 [msboost user guide](https://gitcode.com/Ascend/msboost/blob/master/docs/zh/user_guide/mindstudio_boost_user_guide.md)
 for process grouping and multi-node parameters.
 
