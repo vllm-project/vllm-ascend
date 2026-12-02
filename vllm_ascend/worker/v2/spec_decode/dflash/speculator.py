@@ -408,15 +408,19 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
 
         self.attn_backends = attn_backends
         self._windowed_fia_layers = tuple(windowed_fia_layers)
-        self._windowed_flashmla_builders = tuple(
-            group.get_metadata_builder(0).flashmla_state
-            for groups in self.attn_groups
-            for group in groups
-            if not windowed_flashmla_layers.isdisjoint(group.layer_names)
-        )
+        # vLLM main skips draft metadata builders on context-KV-only prefill.
+        inspect_mla_builders = vllm_version_is("0.34.0") or not self.context_kv_only
+        self._windowed_flashmla_builders = ()
+        if inspect_mla_builders:
+            self._windowed_flashmla_builders = tuple(
+                group.get_metadata_builder(0).flashmla_state
+                for groups in self.attn_groups
+                for group in groups
+                if not windowed_flashmla_layers.isdisjoint(group.layer_names)
+            )
         install_ascend_dflash_input_preparation()
         self.attn_architecture, self.use_flashmla, self.use_a3_mla_sink = detect_draft_attn_architecture(
-            self.attn_groups
+            self.attn_groups, inspect_mla_builders=inspect_mla_builders
         )
 
     def propose(
