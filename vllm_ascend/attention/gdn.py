@@ -1036,7 +1036,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     core_attn_out_spec = verify(
                         *inputs,
                         **common,
-                        z=norm_z[:num_actual_tokens].unsqueeze(0),
+                        # Give fused TileLang Verify a dense gate, including
+                        # when the projection returns a strided view.
+                        z=norm_z[:num_actual_tokens].contiguous().unsqueeze(0),
                         norm_weight=self.norm.weight,
                         norm_eps=self.norm.eps,
                         norm_activation=getattr(self.norm, "activation", "sigmoid"),
