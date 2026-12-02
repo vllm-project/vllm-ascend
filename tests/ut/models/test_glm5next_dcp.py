@@ -37,6 +37,28 @@ def _config(block_size, dcp_size):
     )
 
 
+@pytest.mark.parametrize(
+    ("pcp", "dcp", "impl", "builder"),
+    [
+        (4, 1, sfa.AscendSFAImpl, sfa.AscendSFAMetadataBuilder),
+        (1, 4, cp.AscendSFADCPImpl, cp.AscendSFADCPMetadataBuilder),
+        (4, 4, cp.AscendSFADCPImpl, cp.AscendSFAPCPDCPMetadataBuilder),
+    ],
+)
+def test_glm_kpool_selects_main_attention_independently_of_indexer_layout(monkeypatch, pcp, dcp, impl, builder):
+    config = _config(2176, dcp)
+    config.parallel_config.prefill_context_parallel_size = pcp
+    config.attention_config = SimpleNamespace(hisparse_config=None)
+    monkeypatch.setattr(sfa, "get_current_vllm_config", lambda: config)
+    monkeypatch.setattr(
+        sfa, "get_ascend_config", lambda: SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(enabled=False))
+    )
+
+    assert sfa.AscendSFABackend.get_impl_cls() is impl
+    assert sfa.AscendSFABackend.get_builder_cls() is builder
+    assert not enable_sfa_dcp_replicated_indexer(config)
+
+
 def _spec(block_size, pool):
     return AscendIndexerKPoolSpec(
         block_size=block_size,

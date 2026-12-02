@@ -284,6 +284,13 @@ def should_reuse_topk(config: Any, layer_id: int) -> bool:
     return 0 <= layer_id < len(index_topk_pattern) and index_topk_pattern[layer_id] == "S"
 
 
+def enable_sfa_dcp(vllm_config: VllmConfig) -> bool:
+    """Select DCP for the main SFA cache independently of the indexer layout."""
+    return vllm_config.parallel_config.decode_context_parallel_size > 1 and model_uses_sfa_sparse(
+        vllm_config.model_config, include_kpool=True
+    )
+
+
 def enable_sfa_dcp_replicated_indexer(vllm_config: VllmConfig | None = None) -> bool:
     if vllm_config is None:
         from vllm.config import get_current_vllm_config_or_none
