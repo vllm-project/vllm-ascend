@@ -115,12 +115,23 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         mixed-page-size shared slots, then the Kimi-K3 DSpark mixed grouping,
         then vLLM's generic grouping.
         """
-        if not vllm_version_is("0.34.0"):
+        if vllm_version_is("0.34.0"):
+            groups = self._get_release_groups(vllm_config, kv_cache_spec)
+        else:
             groups = self._get_native_groups(vllm_config, kv_cache_spec)
             speculative = getattr(vllm_config, "speculative_config", None)
             if speculative is not None and speculative.method == "dspark":
-                return _annotate_dspark_groups(groups, kv_cache_spec)
-            return groups
+                groups = _annotate_dspark_groups(groups, kv_cache_spec)
+
+        if resolve_dcp_interleave:
+            adjust_dcp_kv_cache_interleave_size(vllm_config, groups)
+        return groups
+
+    def _get_release_groups(
+        self,
+        vllm_config: VllmConfig,
+        kv_cache_spec: dict[str, KVCacheSpec],
+    ) -> list[KVCacheGroupSpec]:
         if vllm_config.model_config.hf_config.model_type == "kimi_k31":
             groups = paired_sfa_cache_groups(vllm_config, kv_cache_spec)
         else:
@@ -150,8 +161,10 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         if groups is None:
             groups = _get_kimi_k3_dspark_mixed_kv_cache_groups(kv_cache_spec)
 
-        groups = super().get_kv_cache_groups(vllm_config, kv_cache_spec)
-        return _apply_hisparse_ascendstore_admission(vllm_config, groups)
+        if groups is None:
+            groups = super().get_kv_cache_groups(vllm_config, kv_cache_spec)
+            groups = _apply_hisparse_ascendstore_admission(vllm_config, groups)
+        return groups
 
     def _get_native_groups(self, vllm_config, configs):
         attention = getattr(vllm_config, "attention_config", None)

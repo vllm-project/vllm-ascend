@@ -42,6 +42,7 @@ from vllm_ascend.utils import (
     ASCEND_QUANTIZATION_METHOD,
     AscendDeviceType,
     dsv4_skips_indexer_topk,
+    vllm_version_is,
 )
 
 
@@ -101,11 +102,12 @@ def test_dcp_kv_transfer_resolves_default_interleave_before_cache_initialization
     )
 
     builder = AscendKVCacheConfigBuilder()
-    groups = [
-        SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=1, prefix_cacheable=False)),
-        SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=768, prefix_cacheable=True)),
-        SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=384, prefix_cacheable=True)),
+    layouts = [
+        SimpleNamespace(block_size=1, prefix_cacheable=False),
+        SimpleNamespace(block_size=768, prefix_cacheable=True),
+        SimpleNamespace(block_size=384, prefix_cacheable=True),
     ]
+    groups = [SimpleNamespace(kv_cache_spec=layout) for layout in layouts] if vllm_version_is("0.34.0") else layouts
     local_groups = [groups[1]]
     with (
         patch.object(DefaultKVCacheConfigBuilder, "get_kv_cache_groups", side_effect=[groups, local_groups]),

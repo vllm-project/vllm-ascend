@@ -17,7 +17,7 @@ from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
 )
 from vllm_ascend.attention.indexer import AscendSFAIndexerMetadataBuilder
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
-from vllm_ascend.platform import _validate_sfa_dcp_kv_sp
+from vllm_ascend.platform import _validate_initial_dcp_kv_interleave
 from vllm_ascend.utils import enable_sfa_dcp_sharded_indexer, vllm_version_is
 
 

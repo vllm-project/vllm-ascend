@@ -126,7 +126,9 @@ class BaseKVPoolScheduler(ABC):
                 specs = layout.kv_cache_specs.values() if isinstance(layout, UniformTypeKVCacheSpecs) else (layout,)
                 if any(isinstance(spec, (SlidingWindowSpec, RSWASpec)) for spec in specs):
                     self.swa_group_ids.add(group_id)
-        self.grouped_block_size = [block_size * self.dcp_size for block_size in self.original_block_size]
+        self.grouped_block_size = infer_group_block_sizes(
+            vllm_config.cache_config.block_size, kv_cache_groups, dcp_size=self.dcp_size
+        )
         assert kv_cache_config is not None, "AscendStore requires Core's resolved KV cache configuration"
         self.hash_block_size = kv_cache_config.hash_block_size
         for group_id in self.cacheable_group_ids:

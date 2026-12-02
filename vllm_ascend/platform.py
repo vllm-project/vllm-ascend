@@ -76,8 +76,8 @@ if TYPE_CHECKING:
     from vllm.utils import FlexibleArgumentParser
     from vllm.v1.attention.backends.mla.prefill.base import MLAPrefillBackend
     from vllm.v1.attention.backends.mla.prefill.selector import MLAPrefillSelectorConfig
-    from vllm.v1.kv_cache_interface import KVCacheGroupSpec
     from vllm_ascend.ascend_config import AscendConfig
+    from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
 else:
     ModelConfig = None
     SpeculativeConfig = None
@@ -2029,16 +2029,19 @@ def adjust_dcp_kv_cache_interleave_size(
     ):
         return
 
-    from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
+    # Prefer groups that participate in prefix caching. Main stores the
+    # block size and the prefix-cache policy directly on the group.
+    if vllm_version_is("0.34.0"):
+        from vllm_ascend.core.kv_cache_compat import UniformTypeKVCacheSpecs
+        from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
 
-    from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
-
-    # Match EngineCore's scheduler geometry: use the first spec of a
-    # uniform group and prefer groups that participate in prefix caching.
-    specs = [group.kv_cache_spec for group in kv_cache_groups]
-    specs = [spec.first_spec if isinstance(spec, UniformTypeKVCacheSpecs) else spec for spec in specs]
-    block_sizes = [spec.block_size for spec in specs if is_prefix_cacheable(spec)]
-    block_size = min(block_sizes or [spec.block_size for spec in specs])
+        specs = [group.kv_cache_spec for group in kv_cache_groups]
+        specs = [spec.first_spec if isinstance(spec, UniformTypeKVCacheSpecs) else spec for spec in specs]
+        block_sizes = [spec.block_size for spec in specs if is_prefix_cacheable(spec)]
+        block_size = min(block_sizes or [spec.block_size for spec in specs])
+    else:
+        block_sizes = [group.block_size for group in kv_cache_groups if group.prefix_cacheable]
+        block_size = min(block_sizes or [group.block_size for group in kv_cache_groups])
     if block_size != 1:
         logger.info_once(
             "KV transfer with DCP adjusts cp_kv_cache_interleave_size from 1 to block_size %d.",
