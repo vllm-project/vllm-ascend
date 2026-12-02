@@ -1,0 +1,10 @@
+pr: 24305
+entries:
+  - category: performance
+    text: >-
+      Mooncake V2 layerwise transfers reduce repeated host-side preparation and
+      temporary allocations for long cached prefixes, and omit evicted
+      sliding-window history from KV transfers. Decode metadata requests can
+      remain in flight without occupying a dedicated thread per request or
+      waiting behind the previous 32-thread limit. No configuration changes are
+      required.
