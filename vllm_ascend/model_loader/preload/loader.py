@@ -12,7 +12,6 @@ import psutil
 import torch
 from torch.utils.hooks import RemovableHandle
 from vllm.config import ModelConfig, VllmConfig
-from vllm.model_executor.model_loader.weight_cache import utils as weight_cache_utils
 from vllm.model_executor.model_loader.weight_cache.ipc_loader import IpcModelLoader
 from vllm.model_executor.model_loader.weight_cache.protocol import WeightCacheState
 
@@ -114,12 +113,7 @@ class AscendIpcModelLoader(IpcModelLoader):
         # tracebacks and model cycles can be reclaimed before disk allocation.
         gc.collect()
         torch.accelerator.empty_cache()
-        model = super()._fallback_load(vllm_config, model_config, prefix)
-        # TODO: Remove this marker once the minimum supported vLLM release
-        # includes vllm-project/vllm#63488, which records the fallback upstream.
-        if self.mode == "zero_copy" and not hasattr(weight_cache_utils, "ExternalWeightCharges"):
-            model._ascend_preload_disk_fallback = True
-        return model
+        return super()._fallback_load(vllm_config, model_config, prefix)
 
     def _send_release(self) -> None:
         if self._defer_copy_release:
