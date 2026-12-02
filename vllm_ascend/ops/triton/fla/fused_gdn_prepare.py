@@ -154,7 +154,7 @@ class GdnPrepareKernel(AscendTritonJitKernel["GdnPrepareKernel.CompileKey"]):
         # Only the thresholds in _prepare_config can introduce row-tile variants.
         # Keep one runtime token representative for each reachable configuration.
         representatives = (1, _MIN_MULTI_ROW_TOKENS, _NARROW_MULTI_ROW_TOKENS, _LONG_PREFILL_TOKENS)
-        configs = {}
+        configs: dict[tuple[int, int], GdnPrepareKernel.CompileKey] = {}
         for tokens in representatives:
             if tokens <= maximum:
                 tile = _prepare_config(tokens, width, heads * dim, dtype)
