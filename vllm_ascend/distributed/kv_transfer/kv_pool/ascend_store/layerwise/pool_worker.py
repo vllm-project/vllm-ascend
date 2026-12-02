@@ -674,6 +674,11 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
 
     def prepare_layerwise_step(self, metadata: AscendConnectorMetadata) -> None:
         """Prepare per-step hook state when the runner binds metadata."""
+        self.begin_layerwise_step(metadata)
+        self.build_layerwise_transfer_tasks(metadata)
+
+    def begin_layerwise_step(self, metadata: AscendConnectorMetadata) -> None:
+        """Fence previous transfers and initialize the new step on the runner thread."""
         assert self.use_layerwise
         self._drain_deferred_last_save()
         # The final-layer fence drains this rank only. Readers of replicated
@@ -698,6 +703,9 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         if self.kv_recv_thread is not None:
             self.kv_recv_thread.load_disabled.clear()
         self._snapshot_batch_id = metadata.snapshot_batch_id
+
+    def build_layerwise_transfer_tasks(self, metadata: AscendConnectorMetadata) -> None:
+        """Resolve GVA and build tasks after the previous step has been fenced."""
         try:
             self.process_layer_data(metadata.requests)
         except Exception:

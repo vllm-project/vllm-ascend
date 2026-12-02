@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 
 from collections.abc import Callable, Iterator
+from concurrent.futures import Future
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -25,14 +26,18 @@ def kv_connector_tree(connector: Any) -> Iterator[Any]:
         yield from kv_connector_tree(child)
 
 
-def prepare_layerwise_gva(connector: "KVConnectorBase_V1", metadata: "KVConnectorMetadata") -> None:
+def prepare_layerwise_gva(
+    connector: "KVConnectorBase_V1",
+    metadata: "KVConnectorMetadata",
+    submit: Callable[[Callable[[], None]], Future[None]],
+) -> None:
     """Call the preparation hook with the same per-child metadata as bind."""
     if isinstance(connector, MultiConnector):
         assert isinstance(metadata, MultiKVConnectorMetadata)
         for child, child_metadata in zip(connector.sub_connectors, metadata.metadata, strict=False):
-            prepare_layerwise_gva(child, child_metadata)
+            prepare_layerwise_gva(child, child_metadata, submit)
     elif (prepare := getattr(type(connector), "prepare_layerwise_gva", None)) is not None:
-        prepare(connector, metadata)
+        prepare(connector, metadata, submit)
 
 
 def cancel_layerwise_gva_preparation(connector: "KVConnectorBase_V1") -> None:
