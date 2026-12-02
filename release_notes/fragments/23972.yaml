@@ -1,0 +1,17 @@
+pr: 23972
+entries:
+  - category: feature
+    text: >-
+      Added an opt-in TileLang RecoverSSM backend for text-only Qwen3.5-397B-A17B
+      MTP3 inference on A3 with TP4 or TP8 and FP32 SSM state, including
+      Mooncake V2 prefill/decode state transfer. Select it with
+      --use-replayssm and gdn_recoverssm_backend="tilelang" in --additional-config;
+      install a compatible TileLang-Ascend runtime separately.
+    model: Qwen3.5-397B-A17B
+    hardware: [A3]
+  - category: config
+    text: >-
+      Added gdn_recoverssm_execution_config to opt into startup recovery graph
+      capture and optional overlap with MTP. capture_commit and async_commit
+      both default to false; align mode retains synchronous recovery and graph
+      memory is reserved before the KV cache is allocated.

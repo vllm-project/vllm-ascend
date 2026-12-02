@@ -146,6 +146,11 @@ def _gdn_recoverssm_verify_kernel(
         if USE_QK_L2NORM:
             q = q * tl.rsqrt(tl.sum(q * q, axis=0) + 1e-6)
             k = k * tl.rsqrt(tl.sum(k * k, axis=0) + 1e-6)
+        # Match the ordinary L2Norm + gating path's BF16 boundaries.
+        # Checkpoints and replay records remain FP32.
+        q = q.to(q_ptr.dtype.element_ty).to(tl.float32)
+        k = k.to(k_ptr.dtype.element_ty).to(tl.float32)
+        beta = beta.to(b_ptr.dtype.element_ty).to(tl.float32)
         q = q * scale
 
         # Store the same FP32 decay that is multiplied into the state.

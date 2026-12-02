@@ -1370,3 +1370,102 @@ Inspect predictions for empty responses, truncated outputs, and answer-extractio
 ### Q8: Why do HIXL/Mooncake connections time out after the HTTP service starts?
 
 HTTP readiness does not verify KV transfer. Check P/D service IPs, NICs, routes, physical NPU IDs, communication resource mounts, and KV ports using [Section 3.2](#32-verify-multi-node-communication) and the [Prefill-Decode Disaggregation](../features/pd_disaggregation_mooncake_multi_node.md). Ensure both nodes use matching runtime environments. After correcting the configuration, restart both services and send a request through the proxy as described in [Section 6](#6-functional-verification).
+
+## Optional A3 RecoverSSM with TileLang
+
+For text-only Qwen3.5-397B-A17B with MTP3, an opt-in A3 backend keeps one
+FP32 checkpoint plus a short FP32 replay buffer instead of speculative SSM
+snapshots. Convolution state remains BF16. The A3 kernels support TP4/TP8
+(local value/key heads 16/4 or 8/2), K=V=128, and the existing pooled-cache
+strides. Unsupported geometry fails explicitly. The default remains Triton;
+no TileLang dependency is imported on the default path.
+
+Install a compatible TileLang-Ascend runtime separately. The initial A3
+validation used CANN 9.3.0 and TileLang `0.1.4+ubuntu.24.3.cann930`; the
+operator launcher uses that runtime's prebuilt-library stream ABI. A5 kernels
+and AscendC recovery providers are not included in this backend.
+
+Add these settings to a compatible decoder command from the PD examples above:
+
+```bash
+--use-replayssm \
+--mamba-ssm-cache-dtype float32 \
+--mamba-cache-dtype bfloat16 \
+--no-enable-prefix-caching \
+--mamba-cache-mode none \
+--speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3}' \
+--additional-config '{
+  "gdn_recoverssm_backend": "tilelang",
+  "gdn_recoverssm_execution_config": {
+    "capture_commit": true,
+    "async_commit": false,
+    "merge_groups": true
+  },
+  "ascend_compilation_config": {"enable_static_kernel": false}
+}'
+```
+
+Merge the additional configuration into the existing command rather than
+passing two `--additional-config` arguments. The producer can keep RecoverSSM
+disabled and prefix caching enabled. Mooncake V2 transfers the persistent
+convolution/checkpoint views; the decoder's replay workspace stays local.
+Different physical page strides and producer TP8 to decoder TP4 are supported
+by the persistent-view projection.
+
+Recovery graph capture is opt-in and independent of asynchronous execution.
+The worker measures temporary recovery graphs before allocating the real KV
+pool, deducts their reservation (including a 150 MiB safety margin), then
+captures against the real cache addresses after target/MTP graph creation.
+Requests never initiate recovery graph capture. A missing signature falls
+back to eager execution on the current stream. The `align` prefix-cache path
+always commits synchronously. Async mode additionally requires a drafter
+without GDN state and joins before connector finalization, the next target
+step, and shutdown. PP/PCP/DCP greater than one are rejected for the execution
+optimization.
+
+TileLang specialization keys include rows, heads, page counts/strides, gate
+and value strides, and the embedded code hash. Recovery graphs prewarm their
+buckets at startup. Verify variants depend on the target graph shapes; eager
+shapes outside that set can still compile on first use. Warm the actual
+workload before timing and keep profiling separate from performance runs.
+
+### Initial validation evidence
+
+These are results from the tested adaptation on Ascend base `aea4e8b48f`,
+matched vLLM `c410543d9f`, before rebasing this change onto current main.
+They are not a new NPU validation of the rebased revision.
+
+A3: 8 physical dual-die cards / 16 logical devices; producer TP8 x DP1 on
+8 logical devices, decoder TP4 x DP2 on 8; EP enabled, PP/PCP/DCP=1.
+The same W4A8 checkpoint, MTP3, 16 GiB decoder cache-related budget per die,
+BF16 convolution and FP32 SSM state were used in every group. Input/output
+lengths were 16,396/1,024 tokens, concurrency 48, 256 requests, unlimited RR,
+and producer prefix hit rate 99.9329%. Each row is one non-profiled run.
+
+| Backend | Output tokens/s | Mean TPOT (ms) | MTP acceptance | Output throughput change |
+| --- | --- | --- | --- | --- |
+| RecoverSSM disabled | 2412.10 | 17.6 | 90.261% | baseline |
+| A3 TileLang, captured synchronous recovery | 2512.96 | 16.8 | 90.444% | +4.18% |
+| A3 TileLang, captured asynchronous recovery | 2493.39 | 17.0 | 90.553% | +3.37% |
+
+Synchronous TileLang also completed C80/N320 with mean TPOT 21.7 ms.
+Maximum capacity under a 50 ms TPOT constraint was not fully measured.
+The Off C56 run triggered recomputation and is excluded from valid performance
+comparisons. A paired 10-question GPQA Diamond smoke test scored Off 6/10
+and TileLang 10/10; four answers differed. This sample does not establish
+full accuracy parity or a statistically significant accuracy improvement.
+The 128K workload and multimodal inference were not tested in this experiment.
+
+The operator gates covered FP32 checkpoints, BF16 Q/K and beta rounding,
+empty/null rows, ragged windows, padded pool pages, TP4/TP8 geometry,
+three successive state transitions, side-stream ordering and graph replay:
+
+```bash
+pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/test_qwen35_recoverssm_tilelang_a3.py
+```
+
+The Verify/Commit/Compact implementation follows the A3 work in PR #22548.
+The provider and execution framework consolidate the relevant portions of
+PRs #23310 and #23335; this adaptation does not require applying those PRs
+separately. Qwen4-specific CPU-length and A5 native-provider changes are
+outside this integration.
