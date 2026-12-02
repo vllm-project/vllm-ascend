@@ -26,6 +26,7 @@ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.linear import RowParallelLinear
 from vllm.utils.math_utils import cdiv
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
 from vllm_ascend.device.hardware_profile import WeightFormat
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
@@ -913,6 +914,14 @@ class AscendW8A8MXFP8DSDynamicLinearMethod(AscendW8A8MXFP8DynamicLinearMethod):
             # dimension, which requires contiguous HCCL inputs.
             layer.weight.data = layer.weight.data.contiguous()
             layer.weight_scale.data = layer.weight_scale.data.contiguous()
+        if (
+            layer.prefix.endswith((".wo_a", ".wo_b"))
+            and layer.weight.device.type == "npu"
+            and get_ascend_config().enable_deepgemm_wo_projection
+        ):
+            from vllm_ascend.attention.deepgemm_wo_projection import prepare_wo_weight
+
+            prepare_wo_weight(layer)
 
     def _process_modelslim_weights(self, layer):
         wo_a_3d = getattr(layer, "prefix", "").endswith("wo_a") and getattr(layer, "o_lora_rank", 0) > 0
