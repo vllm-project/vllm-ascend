@@ -243,3 +243,140 @@ def write_mxfp4_indexer_cache(
             GROUP_SIZE=_GROUP_SIZE,
             GROUP_COUNT=_GROUP_COUNT,
         )
+
+
+@triton.jit
+def _write_mxfp4_indexer_cache_linear_kernel(
+    input_ptr,
+    slots_ptr,
+    data_cache_ptr,
+    scale_cache_ptr,
+    DATA_PAGE_STRIDE,
+    DATA_ROW_STRIDE,
+    SCALE_PAGE_STRIDE,
+    SCALE_ROW_STRIDE,
+    ROWS_PER_PAGE,
+    BLOCK_WIDTH: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    GROUP_COUNT: tl.constexpr,
+):
+    """Same row quantization as above, addressed by one linear cache slot.
+
+    The DeepSeek V4 indexer cache is addressed the way the FP8
+    ``indexer_compress_epilog_v2`` addresses it: a single slot index over
+    ``[page, row]`` with ``page = slot // rows_per_page``. Keeping that model
+    lets the FP8 and MXFP4 writers share the indexer's slot mapping unchanged.
+    """
+    row = tl.program_id(0)
+    slot = tl.load(slots_ptr + row).to(tl.int64)
+    valid = slot >= 0
+    # A padded graph slot is -1; its derived address is never dereferenced
+    # because every store below carries ``valid``.
+    page = slot // ROWS_PER_PAGE
+    inner = slot - page * ROWS_PER_PAGE
+
+    offsets = tl.arange(0, BLOCK_WIDTH)
+    values = tl.load(input_ptr + row * BLOCK_WIDTH + offsets).to(tl.float32)
+    magnitudes = tl.abs(values)
+
+    amax0 = tl.max(tl.where(offsets < GROUP_SIZE, magnitudes, 0.0), axis=0)
+    amax1 = tl.max(
+        tl.where((offsets >= GROUP_SIZE) & (offsets < 2 * GROUP_SIZE), magnitudes, 0.0),
+        axis=0,
+    )
+    amax2 = tl.max(
+        tl.where((offsets >= 2 * GROUP_SIZE) & (offsets < 3 * GROUP_SIZE), magnitudes, 0.0),
+        axis=0,
+    )
+    amax3 = tl.max(tl.where(offsets >= 3 * GROUP_SIZE, magnitudes, 0.0), axis=0)
+    min_amax = 6.0 * 2.0**-126
+    exponent0 = _ceil_e8m0_scale_byte(tl.maximum(amax0, min_amax) / 6.0)
+    exponent1 = _ceil_e8m0_scale_byte(tl.maximum(amax1, min_amax) / 6.0)
+    exponent2 = _ceil_e8m0_scale_byte(tl.maximum(amax2, min_amax) / 6.0)
+    exponent3 = _ceil_e8m0_scale_byte(tl.maximum(amax3, min_amax) / 6.0)
+
+    group_offsets = tl.arange(0, GROUP_COUNT)
+    exponents = _select_group_value(
+        group_offsets,
+        exponent0,
+        exponent1,
+        exponent2,
+        exponent3,
+    )
+    scale_base = page * SCALE_PAGE_STRIDE + inner * SCALE_ROW_STRIDE
+    tl.store(scale_cache_ptr + scale_base + group_offsets, exponents, mask=valid)
+
+    pair_offsets = tl.arange(0, BLOCK_WIDTH // 2)
+    even_offsets = pair_offsets * 2
+    odd_offsets = even_offsets + 1
+    even_exponent = _select_group_value(
+        even_offsets // GROUP_SIZE,
+        exponent0,
+        exponent1,
+        exponent2,
+        exponent3,
+    )
+    odd_exponent = _select_group_value(
+        odd_offsets // GROUP_SIZE,
+        exponent0,
+        exponent1,
+        exponent2,
+        exponent3,
+    )
+    even_scale = (even_exponent << 23).to(tl.float32, bitcast=True)
+    odd_scale = (odd_exponent << 23).to(tl.float32, bitcast=True)
+    even = tl.load(input_ptr + row * BLOCK_WIDTH + even_offsets).to(tl.float32) / even_scale
+    odd = tl.load(input_ptr + row * BLOCK_WIDTH + odd_offsets).to(tl.float32) / odd_scale
+    packed = (_fp4_e2m1_code(even) & 0x0F) | ((_fp4_e2m1_code(odd) & 0x0F) << 4)
+    data_base = page * DATA_PAGE_STRIDE + inner * DATA_ROW_STRIDE
+    tl.store(data_cache_ptr + data_base + pair_offsets, packed, mask=valid)
+
+
+def write_mxfp4_indexer_cache_linear(
+    x: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    *,
+    data_cache: torch.Tensor,
+    scale_cache: torch.Tensor,
+) -> None:
+    """Quantize ``x[T,128]`` and write the cache rows at linear ``slot_mapping``.
+
+    ``slot_mapping[i]`` is the row index the FP8 writer would pass to
+    ``indexer_compress_epilog_v2``; ``-1`` skips the row. Data and scale are
+    published in one launch so the caller keeps the FP8 multistream contract
+    (Part1 writes both planes, Part3 stays a no-op).
+    """
+    if x.ndim != 2 or x.shape[1] != _INDEXER_WIDTH:
+        raise ValueError(f"index K must be [T,{_INDEXER_WIDTH}], got {tuple(x.shape)}")
+    if slot_mapping.numel() != x.shape[0] or slot_mapping.dtype not in (torch.int32, torch.int64):
+        raise ValueError(f"slot_mapping must be INT32/64 with T={x.shape[0]} entries, got {slot_mapping.dtype}")
+    expected_data_tail = (1, _PACKED_WIDTH)
+    expected_scale_tail = (1, _GROUP_COUNT)
+    if data_cache.ndim != 4 or tuple(data_cache.shape[2:]) != expected_data_tail:
+        raise ValueError(f"data cache must end in {expected_data_tail}, got {tuple(data_cache.shape)}")
+    if scale_cache.ndim != 4 or tuple(scale_cache.shape[2:]) != expected_scale_tail:
+        raise ValueError(f"scale cache must end in {expected_scale_tail}, got {tuple(scale_cache.shape)}")
+    if data_cache.dtype != torch.uint8 or scale_cache.dtype != torch.uint8:
+        raise ValueError("A5 index cache data and scale planes must be uint8")
+    if tuple(data_cache.shape[:2]) != tuple(scale_cache.shape[:2]):
+        raise ValueError("A5 index cache data and scale planes must share one page geometry")
+    if data_cache.stride(0) != scale_cache.stride(0):
+        raise ValueError("A5 index cache data and scale planes must share one page stride")
+    rows_per_page = data_cache.shape[1]
+    if rows_per_page <= 0:
+        raise ValueError("A5 index cache page must hold at least one row")
+    if x.shape[0]:
+        _write_mxfp4_indexer_cache_linear_kernel[(x.shape[0],)](
+            x.contiguous(),
+            slot_mapping.reshape(-1).contiguous(),
+            data_cache,
+            scale_cache,
+            data_cache.stride(0),
+            data_cache.stride(1),
+            scale_cache.stride(0),
+            scale_cache.stride(1),
+            rows_per_page,
+            BLOCK_WIDTH=_INDEXER_WIDTH,
+            GROUP_SIZE=_GROUP_SIZE,
+            GROUP_COUNT=_GROUP_COUNT,
+        )

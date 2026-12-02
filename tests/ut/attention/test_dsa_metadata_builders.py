@@ -53,6 +53,10 @@ def make_builder(cls, ratio=0):
     builder.start_pos_prefill = torch.full((4,), -1, dtype=torch.int32)
     builder.qli_seqused_k = torch.full((4,), -1, dtype=torch.int32)
     builder.qli_cmp_residual_k = torch.full((4,), -1, dtype=torch.int32)
+    # QLI metadata resolves its quantization mode from the indexer cache spec.
+    builder.kv_cache_spec = SimpleNamespace(
+        dtype=torch.float8_e4m3fn, scale_dtype=torch.float32, scale_dim=1, head_size=8
+    )
     builder.sas_metadata_buffer_size = dsa_v1.SAS_METADATA_BUFFER_SIZE
     builder.sas_metadata_buffer = torch.zeros(builder.sas_metadata_buffer_size, dtype=torch.int32)
     builder.qli_metadata_buffer = torch.zeros(dsa_v1.QLI_METADATA_BUFFER_SIZE, dtype=torch.int32)
@@ -139,7 +143,6 @@ class TestDSAMetadataBuilders(TestCase):
                 SimpleNamespace(
                     get_dsa_decode_cu_seqlens_ori_kv=lambda *args: None,
                     get_dsa_decode_cu_seqlens_cmp_kv=lambda *args: None,
-                    get_dsa_indexer_quant_mode=lambda: 0,
                 ),
             )
         )
