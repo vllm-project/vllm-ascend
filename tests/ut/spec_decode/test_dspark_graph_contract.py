@@ -56,8 +56,8 @@ def _speculator(**attributes):
     return speculator
 
 
-@pytest.mark.parametrize(("version", "expected_block_sizes"), [("0.34.0", ()), ("main", ([128],))])
-def test_set_attn_preserves_cache_group_order(monkeypatch, version, expected_block_sizes):
+@pytest.mark.parametrize(("version", "expected_kwargs"), [("0.34.0", {}), ("main", {"kernel_block_sizes": [128]})])
+def test_set_attn_preserves_cache_group_order(monkeypatch, version, expected_kwargs):
     draft_config = object()
     active_context = []
 
@@ -70,9 +70,9 @@ def test_set_attn_preserves_cache_group_order(monkeypatch, version, expected_blo
         finally:
             active_context.pop()
 
-    def parent_set_attn(self, _model_state, _cache, _block_tables, _input_buffers, _groups, *block_sizes):
+    def parent_set_attn(self, _model_state, _cache, _block_tables, _input_buffers, _groups, **kwargs):
         assert active_context == [draft_config]
-        assert block_sizes == expected_block_sizes
+        assert kwargs == expected_kwargs
         self._context_slot_mappings = torch.zeros(2, dtype=torch.int64)
         self.attn_groups = [[SimpleNamespace(backend=_BackendA)]]
 

@@ -360,12 +360,17 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         target_attn_groups: Any,
         kernel_block_sizes: list[int] | None = None,
     ) -> None:
-        attn_args = (model_state, kv_cache_config, block_tables, target_input_buffers, target_attn_groups)
-        if vllm_version_is("0.34.0"):
-            super().set_attn(*attn_args)
-        else:
-            assert kernel_block_sizes is not None, "kernel_block_sizes is required by vLLM main"
-            super().set_attn(*attn_args, kernel_block_sizes)
+        assert kernel_block_sizes is not None or vllm_version_is("0.34.0"), (
+            "kernel_block_sizes is required by vLLM main"
+        )
+        super().set_attn(
+            model_state,
+            kv_cache_config,
+            block_tables,
+            target_input_buffers,
+            target_attn_groups,
+            **({} if vllm_version_is("0.34.0") else {"kernel_block_sizes": kernel_block_sizes}),
+        )
         self._context_slot_mappings = torch.zeros(
             len(self.draft_kv_cache_group_ids),
             self.max_num_tokens,

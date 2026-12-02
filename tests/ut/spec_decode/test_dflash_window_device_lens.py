@@ -70,7 +70,7 @@ def test_windowed_mla_draft_layers(monkeypatch, impl_cls, causal, band, error):
         dflash_speculator_module, "detect_draft_attn_architecture", lambda _groups, **_kwargs: ("MLA", band, False)
     )
     cache = SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=[*layers, "target"])])
-    monkeypatch.setattr(DFlashSpeculator, "set_attn", lambda *args: None)
+    monkeypatch.setattr(DFlashSpeculator, "set_attn", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(dflash_speculator_module, "get_layers_from_vllm_config", lambda *args: layers)
 
     if error:

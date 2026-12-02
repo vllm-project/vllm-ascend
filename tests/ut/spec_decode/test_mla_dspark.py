@@ -186,7 +186,7 @@ def initialize_attention(monkeypatch, draft_backend, target_backend=AscendMLABac
         ],
     ]
 
-    def set_attn(self, model_state, kv_cache_config, block_tables, input_buffers, target_attn_groups, *_args):
+    def set_attn(self, model_state, kv_cache_config, block_tables, input_buffers, target_attn_groups, **_kwargs):
         assert target_attn_groups is target_groups
         self.attn_groups = draft_groups
 
