@@ -1,0 +1,8 @@
+pr: 23156
+entries:
+  - category: dependency
+    text: Updated vLLM main compatibility to commit `65ada0c4`.
+  - category: bugfix
+    text: >-
+      Fixed a chunked prefill boundary that could produce incorrect draft tokens
+      when using multi-module MTP with data-parallel balance scheduling or DyntraLB.

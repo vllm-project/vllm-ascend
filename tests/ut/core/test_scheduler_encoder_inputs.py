@@ -151,6 +151,43 @@ def _finish_prefill_chunk(scheduler: Scheduler, request: Request, scheduler_outp
     scheduler.update_from_output(scheduler_output, runner_output)
 
 
+@pytest.mark.parametrize("scheduler_cls", SCHEDULER_CLASSES)
+@pytest.mark.parametrize("path", ["waiting", "running"])
+@pytest.mark.parametrize(
+    ("lookahead", "chunk_end", "expected_end"),
+    [(3, 31, 29), (3, 32, 32), (1, 31, 31)],
+    ids=["reserve-lookahead", "finish-prefill", "single-module"],
+)
+def test_prefill_chunk_reserves_mtp_lookahead(scheduler_cls, path, lookahead, chunk_end, expected_end):
+    scheduler = _make_scheduler(scheduler_cls)
+    scheduler.num_prefill_lookahead = lookahead
+    sampling_params = SamplingParams(max_tokens=4)
+    sampling_params.update_from_generation_config({}, EOS_TOKEN_ID)
+    request = Request(
+        request_id="prefill-lookahead",
+        prompt_token_ids=[1] * PROMPT_TOKENS,
+        sampling_params=sampling_params,
+        pooling_params=None,
+    )
+    scheduler.add_request(request)
+
+    if path == "running":
+        scheduler.max_num_scheduled_tokens = 16
+        first = scheduler.schedule()
+        assert first.num_scheduled_tokens == {request.request_id: 16}
+        _finish_prefill_chunk(scheduler, request, first)
+        assert request in scheduler.running
+    else:
+        assert request.status == RequestStatus.WAITING
+
+    computed_tokens = request.num_computed_tokens
+    scheduler.max_num_scheduled_tokens = chunk_end - computed_tokens
+    output = scheduler.schedule()
+
+    assert output.num_scheduled_tokens == {request.request_id: expected_end - computed_tokens}
+    assert request.num_computed_tokens == expected_end
+
+
 def _capture_encoder_refs_before_update(scheduler, request, captured):
     update = scheduler._update_after_schedule
 
