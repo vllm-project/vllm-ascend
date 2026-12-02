@@ -43,6 +43,10 @@ def is_gdn_model(config: "VllmConfig") -> bool:
     validation remain untouched, so adding another GDN model type can not
     change the KDA RecoverSSM path.
     """
+    from vllm_ascend.models.qwen4_exp.recoverssm_config import is_next_gdn_model
+
+    if is_next_gdn_model(config):
+        return True
     model = config.model_config
     hf = getattr(model, "hf_text_config", None) if model is not None else None
     if hf is None:
