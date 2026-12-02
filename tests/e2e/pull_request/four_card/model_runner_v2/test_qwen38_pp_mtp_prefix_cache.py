@@ -24,6 +24,7 @@ from tests.e2e.pull_request.kv_pool_watch import (
     run_pool_ab,
     run_pool_hit_sequence,
 )
+from vllm_ascend.utils import get_mamba_cache_mode
 
 MODEL = os.environ.get("QWEN38_DENSE_MODEL", "Qwen/Qwen3.8-27B")
 NUM_REQUESTS = 8
@@ -75,7 +76,7 @@ class MambaAlignWorker:
 
     def install_align_probe(self):
         runner = self.model_runner
-        assert runner.cache_config.mamba_cache_mode == "align"
+        assert get_mamba_cache_mode(runner.cache_config) == "align"
         if runner.is_last_pp_rank:
             return None
         state = runner.model_state
