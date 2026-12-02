@@ -356,10 +356,21 @@ and full decode ACL Graphs on the target. Set both
 See the [adaptive verification guide](../../user_guide/feature_guide/speculative_decoding.md#adaptive-verification)
 and [PR #21137](https://github.com/vllm-project/vllm-ascend/pull/21137).
 
-Start from the A3 colocated serving command above with
-`VLLM_USE_V2_MODEL_RUNNER=1` and a compatible checkpoint. The
-[A3 evaluation](#81-a3-dspark-draft-graph-evaluation) used W8A8 weights. Set
-`--compilation-config` and `--speculative-config` as follows.
+For this A3 example, follow [Source Code Installation](#42-source-code-installation)
+and select a vLLM Ascend revision that includes
+[PR #21137](https://github.com/vllm-project/vllm-ascend/pull/21137), together with
+the upstream vLLM commit recorded at that revision. The `v0.32.0rc1-a3` image
+from Section 4.1 does not support this configuration: its V4.1 attention
+backend only declares `UNIFORM_BATCH` graph support, so adaptive verification
+fails the variable-length decode graph check at startup.
+
+Start from the A3 colocated serving command above with this source build,
+`VLLM_USE_V2_MODEL_RUNNER=1`, and a compatible checkpoint. The
+[A3 evaluation](#81-a3-dspark-draft-graph-evaluation) used W8A8 weights. Replace
+only `--compilation-config` and `--speculative-config` with the following block.
+Keep the trailing `\` on its closing line so that `--async-scheduling`,
+`--no-swa-bounded-replay`, `--engram-config`, and `--additional-config` remain
+part of the same `vllm serve` command.
 
 ```shell
 --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
@@ -368,7 +379,7 @@ Start from the A3 colocated serving command above with
     "num_speculative_tokens":5,
     "enable_adaptive_verification":true,
     "enforce_eager":false
-}'
+}' \
 ```
 
 `FULL_DECODE_ONLY` enables target graph replay for eligible decode batches,
@@ -379,7 +390,7 @@ to `false` to allow FULL draft graph replay for eligible batches, or `true`
 to run the draft model eagerly while retaining target decode graphs and
 adaptive verification.
 
-With the optimization in [PR #22369](https://github.com/vllm-project/vllm-ascend/pull/22369),
+With the optimization in [PR #23110](https://github.com/vllm-project/vllm-ascend/pull/23110),
 the draft graph path avoids a redundant attention metadata build before
 eligible V4.1 FULL draft replays without context parallelism. Use a build
 that includes that change to get the optimization with the same serving flags.
