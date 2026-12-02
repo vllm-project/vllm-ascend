@@ -24,6 +24,7 @@
 #include "cpu_kernel.h"
 #include "cpu_tensor.h"
 #include "../../quant_lightning_indexer_v2/op_kernel/quant_lightning_indexer_v2_metadata.h"
+#include "../../quant_lightning_indexer_v2/op_kernel/quant_lightning_indexer_v2_dcp_common.h"
 #include "../../common/op_kernel/aicpu_common.h"
 
 namespace aicpu {
@@ -33,7 +34,11 @@ constexpr uint32_t COST_WEIGHT_S2 = 10U;
 constexpr uint32_t S1_BASE_SIZE_SMALL = 2;
 constexpr uint32_t TOPK_6K = 6144;
 
-enum BlockType : uint32_t { NORMAL_BLOCK = 0, TAIL_BLOCK, BLOCK_MAX_TYPE };
+enum BlockType : uint32_t {
+    NORMAL_BLOCK = 0,
+    TAIL_BLOCK,
+    BLOCK_MAX_TYPE
+};
 
 enum class SparseMode : uint8_t {
     DEFAULT_MASK = 0,
@@ -44,7 +49,11 @@ enum class SparseMode : uint8_t {
     SPARSE_BUTT,
 };
 
-enum class ValidSocVersion { ASCEND910B = 0, ASCEND950, RESERVED_VERSION = 99999 };
+enum class ValidSocVersion {
+    ASCEND910B = 0,
+    ASCEND950,
+    RESERVED_VERSION = 99999
+};
 
 template <class T>
 using Range = std::pair<T, T>;
@@ -109,7 +118,11 @@ struct SplitResult {
     FlashDecodeResult fdRes{0U, 0U};                 // FD信息
 
     SplitResult(uint32_t aicNum, uint32_t aivNum)
-        : bN2End(aicNum), gS1End(aicNum), s2End(aicNum), firstFdDataWorkspaceIdx(aicNum), fdRes(aicNum, aivNum) {};
+        : bN2End(aicNum),
+          gS1End(aicNum),
+          s2End(aicNum),
+          firstFdDataWorkspaceIdx(aicNum),
+          fdRes(aicNum, aivNum) {};
 };
 
 // 分核功能模块内部使用：记录切分信息
@@ -121,7 +134,10 @@ struct SplitInfo {
     bool isKvSeqAllZero{true};
 
     explicit SplitInfo(uint32_t batchSize)
-        : s1GBaseNum(batchSize), s2BaseNum(batchSize), s1GTailSize(batchSize), s2TailSize(batchSize)
+        : s1GBaseNum(batchSize),
+          s2BaseNum(batchSize),
+          s1GTailSize(batchSize),
+          s2TailSize(batchSize)
     {}
 };
 
@@ -135,7 +151,9 @@ struct CostInfo {
     uint64_t maxS1GCost{0}; // 新增
 
     explicit CostInfo(uint32_t batchSize)
-        : bN2CostOfEachBatch(batchSize), bN2BlockOfEachBatch(batchSize), bN2LastBlockCostOfEachBatch(batchSize)
+        : bN2CostOfEachBatch(batchSize),
+          bN2BlockOfEachBatch(batchSize),
+          bN2LastBlockCostOfEachBatch(batchSize)
     {}
 };
 
@@ -144,7 +162,10 @@ struct SplitContext {
     SplitInfo splitInfo{0U};
     CostInfo costInfo{0U};
 
-    explicit SplitContext(uint32_t batchSize) : splitInfo(batchSize), costInfo(batchSize) {}
+    explicit SplitContext(uint32_t batchSize)
+        : splitInfo(batchSize),
+          costInfo(batchSize)
+    {}
 };
 
 // 分核功能模块内部使用：记录batch相关的临时信息
@@ -152,6 +173,7 @@ struct BatchCache {
     uint32_t bIdx{0U};
     uint32_t s1Size{0U};
     uint64_t revertS2Size{0U};
+    uint32_t causalGlobalLen{0U}; // DCP: 当前 bIdx 的全局 exclusive 上界 C
     int64_t preTokenLeftUp{0};
     int64_t nextTokenLeftUp{0};
     BlockCost<int64_t> typeCost{};
@@ -203,6 +225,13 @@ public:
 private:
     bool Prepare(CpuKernelContext &ctx);
     bool ParamsCheck();
+    bool CheckCuSeqlensQ(int32_t batchSize) const;
+    bool CheckCuSeqlensK(int32_t batchSize) const;
+    bool CheckSequsedQ(int32_t batchSize) const;
+    bool CheckSequsedK(int32_t batchSize) const;
+    bool CheckCmpResidualK(int32_t batchSize) const;
+    bool CheckCandidateBlockLength();
+    bool CheckCausalSeqlensKvGlobal(int32_t batchSize) const;
     int32_t GetQueryBatchSize();
     ValidSocVersion ProcessSocVersion();
     bool ParamsInit();
@@ -212,13 +241,14 @@ private:
     // util
     uint32_t GetS1SeqSize(uint32_t bIdx);
     uint32_t GetS2SeqSize(uint32_t bIdx);
+    uint32_t GetGlobalCausalLen(uint32_t bIdx);
     uint64_t GetRevertS2Size(uint32_t bIdx);
-    int64_t CalcPreTokenLeftUp(uint32_t s1Size, uint64_t s2Size);
-    int64_t CalcNextTokenLeftUp(uint32_t s1Size, uint64_t s2Size);
+    int64_t CalcPreTokenLeftUp(uint32_t s1Size, uint64_t s2Size) const;
+    int64_t CalcNextTokenLeftUp(uint32_t s1Size, uint64_t s2Size) const;
     Range<int64_t> CalcS2TokenRange(uint32_t s1GIdx, const BatchCache &batchCache);
-    int64_t CalcCost(uint32_t basicM, uint32_t basicS2);
+    int64_t CalcCost(uint32_t basicM, uint32_t basicS2) const;
     BlockCost<int64_t> CalcCostTable(uint32_t s1NormalSize, uint32_t s2NormalSize, uint32_t s1GTailSize,
-                                     uint32_t s2TailSize);
+                                     uint32_t s2TailSize) const;
 
     // cache calculation
     void CalcBatchCache(uint32_t bIdx, const SplitContext &splitContext, BatchCache &batchCache);
@@ -247,13 +277,17 @@ private:
     void CalcSplitPlan(int64_t costLimit, const SplitContext &splitContext, SplitResult &result);
 
 private:
-    CpuKernelContext *context_ = nullptr;
     // input
     Tensor *cuSeqlensQ_ = nullptr;
     Tensor *cuSeqlensK_ = nullptr;
     Tensor *sequsedQ_ = nullptr;
     Tensor *sequsedK_ = nullptr;
     Tensor *cmpResidualK_ = nullptr;
+    // candidate_block_length（每行有效候选块数，int32，预留输入）：只做校验与记录
+    Tensor *candidateBlockLength_ = nullptr;
+    int32_t candLenMax_ = 0;   // 各行最大有效候选块数（未传时为 0）
+    int64_t candLenSum_ = 0;   // 各行有效候选块数之和（用于后续调度使用，本期仅记录）
+    Tensor *causalSeqlensKvGlobal_ = nullptr;
     // output
     Tensor *metadata_ = nullptr;
     // attributes
@@ -273,6 +307,12 @@ private:
     std::string layoutK_ = "BSND";
     int32_t maskMode_ = 0;
     int32_t cmpRatio_ = 1;
+    // DCP (Decode Context Parallel, 解码上下文并行) 开关; 1 表示主算子走 DCP 场景。
+    int32_t enableDcp_ = 0;
+    // A5 DCP-aware metadata: C/P/r/S; A2/A3 仅使用 enableDcp_ 打开 FD/LD.
+    int32_t cpWorld_ = 1;
+    int32_t cpRank_ = 0;
+    int32_t cpInterleaveSize_ = 1;
     uint32_t attentionMode_ = 0;
 
     // SplitParams
@@ -294,6 +334,8 @@ private:
         seqUsedQ = 2,
         seqUsedK = 3,
         cmpResidualK = 4,
+        candidateBlockLength = 5,
+        causalSeqLensKvGlobal = 6,
         // output
         metadata = 0,
     };

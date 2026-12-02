@@ -45,7 +45,6 @@ git init vllm
 git -C vllm fetch --depth 1 https://github.com/vllm-project/vllm.git "$VLLM_COMMIT"
 git -C vllm checkout --detach FETCH_HEAD
 cd vllm
-pip install -r requirements/build.txt
 VLLM_TARGET_DEVICE="empty" pip install .
 cd ..
 
@@ -63,22 +62,49 @@ bash format.sh ci
 
 #### Submit the commit
 
+Use `-s` to add the DCO sign-off and write the [commit message](#commit-message-content) in your editor.
+
 ```bash
-# Commit changed files using `-s`
-git commit -sm "your commit info"
+git commit -s
 ```
 
 🎉 Congratulations! You have completed the development environment setup.
 
 ### Testing locally
 
-You can refer to [Testing](./testing.md)  to set up a testing environment and running tests locally.
+You can refer to [Testing](./testing.md) to set up a testing environment and running tests locally.
+
+### Local native build cache
+
+When a source build compiles native csrc actions, their reusable local entries are
+stored in the ignored `csrc/build_cache` directory. Set
+`VLLM_ASCEND_BUILD_CACHE_DIR` to an absolute path to use a different directory.
+This is local build state, not a remote OBS snapshot; deleting it while no
+build is running only makes the next relevant source build cold. Builds that
+disable custom-kernel compilation do not exercise the custom-operator action
+cache.
+
+If you change a generated operator input, compiler command, or toolchain
+dependency, review the [cache identity and CMake integration contract](../Design_Documents/persistent_csrc_build_cache.md#cmake-integration-contract)
+in the design document.
 
 ## DCO and Signed-off-by
 
 When contributing changes to this project, you must agree to the DCO. Commits must include a `Signed-off-by:` header which certifies agreement with the terms of the DCO (Developer Certificate of Origin).
 
 Using `-s` with `git commit` will automatically add this header.
+
+## Commit message content
+
+Keep the commit body brief.
+
+- **Problem** — Describe when the issue occurs and how it affects users or developers.
+  For a feature, explain which capability is missing.
+- **Fix** — Explain what this commit changes and why it addresses the problem.
+- **Validation** — Summarize what you checked and the outcome in one sentence. Mention any relevant check still pending.
+
+Put detailed accuracy and performance results under **How was this patch tested?** in the
+[PR template](https://github.com/vllm-project/vllm-ascend/blob/main/.github/PULL_REQUEST_TEMPLATE.md#how-was-this-patch-tested).
 
 ## PR Title and Classification
 
@@ -89,7 +115,7 @@ Only specific types of PRs will be reviewed. The PR title is prefixed appropriat
 - `[ModelRunner]` for new features or optimization in model runner.
 - `[Platform]` for new features or optimization in platform.
 - `[Worker]` for new features or optimization in worker.
-- `[Core]` for new features or optimization  in the core vllm-ascend logic (such as platform, attention, communicators, model runner)
+- `[Core]` for new features or optimization in the core vllm-ascend logic (such as platform, attention, communicators, model runner).
 - `[Kernel]` for changes affecting compute kernels and ops.
 - `[BugFix]` for bug fixes.
 - `[Doc]` for documentation fixes and improvements.
@@ -100,6 +126,20 @@ Only specific types of PRs will be reviewed. The PR title is prefixed appropriat
 !!! note
 
     If the PR spans more than one category, please include all relevant prefixes.
+
+## Release Notes
+
+If users can notice your change, include a release note fragment in the same PR:
+`release_notes/fragments/<PR number>.yaml`. This covers new model, hardware, or operator
+support, new features, changes to user-facing APIs, parameters, or configuration, behavior
+or default changes, dependency and toolchain updates, performance improvements, and
+important bug fixes. Internal changes, such as refactors, tests, CI, tooling, and
+documentation edits, do not need a fragment.
+
+The fragment is reviewed together with the code. When unsure whether a fragment is needed,
+add one: extra entries can be dropped by the release manager at release time, while a missing
+entry is hard to recover later. See `release_notes/README.md` in the repository root for the
+principles, the format, and the template.
 
 ## Others
 
