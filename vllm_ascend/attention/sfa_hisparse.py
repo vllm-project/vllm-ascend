@@ -27,7 +27,6 @@ from vllm_ascend.attention.sfa_v1 import (
     AscendSFAMetadataBuilder,
     needs_pcp_kv_gather,
 )
-from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.hisparse import cache_ops
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
@@ -344,7 +343,6 @@ class AscendHiSparseImpl(AscendSFAImpl):
         self._fused_decode_query_len = 1 if spec is None else 1 + (spec.num_speculative_tokens or 0)
         self._enable_fused_prefetch = (
             get_ascend_config().enable_hisparse_fused_prefetch_sfa
-            and get_current_hardware_profile().supports(HardwareCapability.HISPARSE_FUSED_PREFETCH_SFA)
             and self.enable_sparse_sfa_c8
             and self.c8_cache_dtype == torch.float8_e4m3fn
             and (spec is None or spec.method == "mtp")
