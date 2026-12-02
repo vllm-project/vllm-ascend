@@ -1421,7 +1421,14 @@ class NPUModelRunner(GPUModelRunner):
             and use_flashmla
             and getattr(self.model_state, "device_metadata", None) is not None
         )
-        if not kimi_k31_device_lengths and (
+        # Mistral's SFA/indexer and FlashMLA draft use device lengths too.
+        # Match the registered draft architecture, not its Python class name.
+        mistral_device_lengths = (
+            self.model_config.architecture == "MistralLarge4ForCausalLM"
+            and "MistralLarge4DSparkModel" in draft_architectures
+            and use_flashmla
+        )
+        if not (kimi_k31_device_lengths or mistral_device_lengths) and (
             self.model_config.architecture
             not in (
                 "MiniMaxM3SparseForCausalLM",

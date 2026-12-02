@@ -1,0 +1,8 @@
+pr: 26
+entries:
+  - category: performance
+    text: >-
+      Mistral Large 4 speculative decoding with a FlashMLA DSpARK draft on Ascend
+      now skips per-step CPU token-count readback and waiting when PP, PCP, and DCP
+      are all 1 and sparse KV offload and adaptive verification are disabled.
+    model: mistral-large-4
