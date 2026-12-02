@@ -36,6 +36,17 @@
 #   Related PR: https://github.com/vllm-project/vllm/pull/69664
 #   Future plan: Remove once both the release and verified-main pins include the fix.
 # --------------------------------
+# * platform/patch_glm_moe_dsa_hnd.py:
+#   Target: vllm.v1.attention.backends.utils.resolve_kv_cache_layout and its
+#        EngineCore reference during KV cache layout negotiation.
+#   Why: GLM-MoE-DSA with DFlash uses planner-owned, per-spec physical page
+#        strides that the generic shared-page negotiation check rejects.
+#   How: For explicit HND/LBHNC only, omit planner-owned target pages from
+#        that check while retaining backend and draft layout validation.
+#   Related PR: https://github.com/vllm-project/vllm-ascend/pull/22808
+#   Future plan: Remove when upstream layout negotiation supports backend-owned
+#        physical page layouts through the cache-config builder interface.
+# --------------------------------
 # * vllm_ascend/hisparse/host_pool.py (HiSparse backend initialization):
 #   Target: vllm.v1.hisparse.runtime.allocate_pinned_host_pool.
 #   Why: AIV mapping alone does not enable DMA to pageable Host storage.
@@ -846,6 +857,8 @@
 #       Replace ops.* with the internal implementation of vllm-ascend.
 #       Consume returned RoPE keys for both in-place and out-of-place NPU backends,
 #       using a key-only call to avoid cloning the entire context buffer.
+#       For long, fully sliding-window drafts outside graph capture, compact context
+#       rows evicted from every KV group before projection, norm, RoPE and cache writes.
 #       When the paired vLLM revision provides LiLiCorr, bind its decoder factory to the
 #       Ascend DFlash2 layer while retaining the upstream LiLiCorr head and weight loader.
 #       This binding is applied once per worker before model construction;

@@ -1,0 +1,6 @@
+pr: 24237
+entries:
+  - category: performance
+    text: Reduced unnecessary DFlash context K/V computation for long-prefill GLM-5.3 workloads using HND in P/D deployments. Sliding-window draft cache reclamation is preserved so evicted context can be skipped. No configuration change is required.
+  - category: performance
+    text: Fused DFlash2 grouped convolutions on Ascend NPUs to reduce per-step kernel and intermediate-tensor overhead without changing candidate generation or acceptance. No configuration change is required.

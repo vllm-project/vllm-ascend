@@ -1,6 +1,7 @@
 import torch
 import torch.nn.functional as F
 from vllm.model_executor.models.qwen3_dflash import DFlashQwen3ForCausalLM, DFlashQwen3Model
+from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
 from vllm_ascend.models.qwen3_dflash2 import DFlash2Qwen3DecoderLayer
 
@@ -60,6 +61,33 @@ def precompute_and_store_context_kv(
     kv = self._kv_size
     hd = self._head_dim
     nkv = self._num_kv_heads
+    per_layer = isinstance(context_slot_mapping, (list, tuple))
+    sliding_windows = [getattr(layer.self_attn, "sliding_window", None) for layer in self.layers]
+
+    # Evicted rows have no cache consumer when every layer uses sliding-window
+    # attention. Compact them before the fused projection, but keep static shapes
+    # during graph capture and preserve full/mixed-attention and profiling paths.
+    if (
+        context_slot_mapping is not None
+        and sliding_windows
+        and all(isinstance(window, int) and window > 0 for window in sliding_windows)
+        and num_ctx > max(sliding_windows)
+        and not torch.npu.is_current_stream_capturing()
+    ):
+        slot_mappings = list(context_slot_mapping) if per_layer else [context_slot_mapping]
+        if all(slot_mapping is not None for slot_mapping in slot_mappings):
+            valid_rows = slot_mappings[0] != PAD_SLOT_ID
+            for slot_mapping in slot_mappings[1:]:
+                valid_rows |= slot_mapping != PAD_SLOT_ID
+            context_states = context_states[valid_rows]
+            context_positions = context_positions[valid_rows]
+            if per_layer:
+                context_slot_mapping = [slot_mapping[valid_rows] for slot_mapping in slot_mappings]
+            else:
+                context_slot_mapping = slot_mappings[0][valid_rows]
+            num_ctx = context_states.shape[0]
+            if num_ctx == 0:
+                return
 
     all_k, all_v = self._project_context_kv(context_states, num_ctx, L, nkv, hd)
 
@@ -86,7 +114,6 @@ def precompute_and_store_context_kv(
 
     # --- Per-layer cache insert ---
     all_k_final = all_k_flat.view(L, num_ctx, nkv, hd)
-    per_layer = isinstance(context_slot_mapping, (list, tuple))
     for i in range(L):
         slot_mapping = context_slot_mapping[i] if per_layer else context_slot_mapping
         if slot_mapping is None:
