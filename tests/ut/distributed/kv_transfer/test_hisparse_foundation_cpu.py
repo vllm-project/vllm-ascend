@@ -785,6 +785,93 @@ def test_prefill_mask_is_reused_without_mutating_layer_topk(
     torch.testing.assert_close(mask, expected_mask)
 
 
+@pytest.mark.parametrize("paged_enabled", (False, True))
+def test_c8_staged_paged_prefill_preserves_the_decode_resolver(prefill_mask_builder, monkeypatch, paged_enabled):
+    metadata = prefill_mask_builder([0, 1, 3, 6], 6, num_decodes=1)
+    metadata.hisparse_for_capture = False
+    metadata.prefill.host_staging_plan.block_size = 128
+    metadata.req_id_per_token[:] = torch.tensor([0, 1, 1, 2, 2, 2], dtype=torch.int32)
+    monkeypatch.setattr(
+        sfa_hisparse, "get_forward_context", lambda: NS(cudagraph_runtime_mode=sfa_hisparse.CUDAGraphMode.NONE)
+    )
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: False)
+
+    staged = torch.empty(4, 128, 656, dtype=torch.float8_e4m3fn)
+    page_table = torch.tensor([[2, 0], [3, 1]], dtype=torch.int32)
+    staged_req_ids = torch.tensor([0, 0, 1, 1, 1], dtype=torch.int32)
+    hot = object()
+    decode_indices = torch.tensor([[11]], dtype=torch.int32)
+    readiness_records = []
+    impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
+    impl.index_group_index = 0
+    impl.enable_sparse_sfa_c8 = True
+    impl.enable_staged_paged_prefill = paged_enabled
+    impl.index_group = NS(
+        set_logical_topk_ready=readiness_records.append,
+        physical_kv_cache=lambda _: hot,
+        stage_prefill_rows=lambda *_: (staged, page_table, staged_req_ids),
+    )
+
+    def swap_in(req_ids, *, block_table, logical_topk_indices, block_size, num_valid_rows):
+        assert req_ids.tolist() == [0]
+        assert block_table is metadata.block_table
+        assert logical_topk_indices.tolist() == [[0]]
+        assert block_size == 128
+        assert num_valid_rows.tolist() == [6]
+        return decode_indices
+
+    impl.hisparse_cache = NS(
+        source_block_table=metadata.block_table,
+        dummy_batch=False,
+        draft_layer=False,
+        swap_in=swap_in,
+        runtime=NS(
+            host_cache=torch.empty(128, 656, dtype=torch.float8_e4m3fn),
+            cache_ops=NS(
+                attention_capacity=2048,
+                attention_lengths=(torch.arange(7, dtype=torch.int32), torch.tensor([2048], dtype=torch.int32)),
+            ),
+        ),
+    )
+    impl._try_c8_resident_prefill = lambda *_: None
+
+    def physical(query, _rope, cache, indices, **kwargs):
+        if cache is hot:
+            assert indices is decode_indices and kwargs["indices_are_mapped"]
+            return query + 10
+        assert not paged_enabled
+        assert cache is staged
+        assert indices.flatten().tolist() == [257, 258, 387, 388, 389]
+        return query + 20
+
+    def paged(_impl, query, _rope, cache, indices, _metadata, q_lengths, k_lengths, *, block_table):
+        assert paged_enabled
+        assert cache[0].shape == (4, 128, 1, 656)
+        assert cache[0].data_ptr() == staged.data_ptr()
+        assert block_table is page_table
+        assert indices.flatten().tolist() == [1, 2, 3, 4, 5]
+        assert q_lengths.tolist() == [2, 5]
+        assert k_lengths.tolist() == [129, 177]
+        return query + 20
+
+    impl._attention_physical = physical
+    monkeypatch.setattr(sfa_hisparse.AscendSFAImpl, "_execute_sparse_flash_attention_process", paged)
+    if paged_enabled:
+        monkeypatch.setattr(torch, "where", lambda *_: pytest.fail("Unpadded mixed prefill launched a padding mask"))
+    query = torch.arange(6).view(6, 1, 1)
+    result = impl._execute_sparse_flash_attention_process(
+        query,
+        query,
+        None,
+        torch.arange(6, dtype=torch.int32).view(6, 1),
+        metadata,
+        torch.tensor([1, 3, 6], dtype=torch.int32),
+        torch.tensor([128, 129, 177], dtype=torch.int32),
+    )
+    assert result.flatten().tolist() == [10, 21, 22, 23, 24, 25]
+    assert readiness_records == [0]
+
+
 def test_prefill_mask_refreshes_for_new_batches_and_draft_owners(prefill_mask_builder):
     first = prefill_mask_builder([0, 7], 8)
     second = prefill_mask_builder([0, 2], 8)
