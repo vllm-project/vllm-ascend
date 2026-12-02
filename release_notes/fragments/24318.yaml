@@ -1,0 +1,7 @@
+pr: 24318
+entries:
+  - category: performance
+    text: >-
+      MRv2 inference with MemCache layerwise KV offloading can prepare KV
+      transfers earlier in each step, allowing more of the host preparation
+      to overlap the previous step's NPU work.
