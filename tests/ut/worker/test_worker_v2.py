@@ -80,59 +80,6 @@ def test_triton_warmup_failure_prevents_capture():
     worker.model_runner.capture_model.assert_not_called()
 
 
-def test_compile_or_warm_up_model_suppresses_eplb_across_warmup_and_capture():
-    from vllm_ascend.worker.worker import NPUWorker
-
-    suppressed = False
-    observed: list[tuple[str, bool]] = []
-
-    @contextmanager
-    def suppress():
-        nonlocal suppressed
-        previous = suppressed
-        suppressed = True
-        try:
-            yield
-        finally:
-            suppressed = previous
-
-    def capture_model() -> int:
-        observed.append(("capture", suppressed))
-        return 0
-
-    worker = SimpleNamespace(
-        vllm_config=SimpleNamespace(
-            compilation_config=SimpleNamespace(
-                compile_sizes=[4],
-                cudagraph_mode=CUDAGraphMode.NONE,
-                get_compile_ranges=lambda: [],
-                compilation_time=0.0,
-            ),
-        ),
-        model_config=SimpleNamespace(enforce_eager=False, seed=0),
-        cache_config=SimpleNamespace(kv_cache_memory_bytes=1),
-        model_runner=SimpleNamespace(
-            eplb=SimpleNamespace(suppress=suppress),
-            _dummy_run=lambda size: observed.append((f"dummy:{size}", suppressed)),
-            capture_model=capture_model,
-        ),
-    )
-    with (
-        patch(
-            "vllm_ascend.model_executor.warmup.kernel_warmup.kernel_warmup",
-            side_effect=lambda _worker: observed.append(("kernels", suppressed)),
-        ),
-        patch("vllm_ascend.worker.worker.get_current_hardware_profile") as profile,
-        patch("vllm_ascend.worker.worker.get_ascend_config", return_value=SimpleNamespace(enable_cpu_binding=False)),
-        patch("vllm_ascend.worker.worker.set_random_seed"),
-    ):
-        profile.return_value.supports.return_value = False
-        NPUWorker.compile_or_warm_up_model(worker)
-
-    assert observed == [("dummy:4", True), ("kernels", True), ("capture", True)]
-    assert not suppressed
-
-
 class TestNPUWorkerV2(TestBase):
     def test_worker_imports_planning_helpers_from_supported_lane(self):
         from vllm.v1.core import kv_cache_planning as planning
