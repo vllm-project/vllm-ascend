@@ -452,7 +452,9 @@ def _fused_sample_kernel(
         if IS_DRAFTING:
             DRAFT_NOISE_SALT: tl.constexpr = 1 << 30
             position += DRAFT_NOISE_SALT
-            if logits_cache_col_ptr is not None:
+            # Mirror the two-kernel path: it binds draft_step_ptr only when
+            # the logits cache is present, so step only with cache + col.
+            if logits_cache_ptr is not None and logits_cache_col_ptr is not None:
                 step = tl.load(logits_cache_col_ptr + token_idx) if PER_TOKEN_COL else tl.load(logits_cache_col_ptr)
                 seed = spec_step_seed(seed, step)
         uniform = tl.max(
