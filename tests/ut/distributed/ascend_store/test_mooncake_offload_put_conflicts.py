@@ -15,7 +15,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes i
 def put_worker():
     return NS(
         _filter_pool_existing_keys=Mock(side_effect=list),
-        _layerwise_key_batches=lambda keys: [keys] if keys else [],
         m_store=NS(batch_put_start=Mock(return_value=[-705])),
         _put_started_keys=set(),
         _put_started_keys_lock=threading.Lock(),
@@ -57,6 +56,10 @@ def test_window_continuation_keeps_public_key_after_conflict(put_worker):
         _reused_layers_by_group={0: [0]},
         _is_layerwise_save_owner=lambda group: True,
         _make_layerwise_full_key=lambda group, key: key,
+        _prefill_reuse=False,
+        _prefill_mtp_keys=False,
+        _prefill_put_writers=1,
+        _prefill_token_ranges=False,
         _compute_reachable_load_masks=lambda request, aligned: None,
         _open_layerwise_get_sessions=Mock(),
         _check_hybrid_load_errors=Mock(),

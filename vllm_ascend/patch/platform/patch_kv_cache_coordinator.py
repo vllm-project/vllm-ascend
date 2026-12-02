@@ -12,6 +12,9 @@ import vllm.v1.core.kv_cache_coordinator as upstream
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator as _native_factory
 
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
+    LAYERWISE_REUSE_STORE_ONLY_PREFIX,
+)
 from vllm_ascend.utils import vllm_version_is
 
 if vllm_version_is("0.34.0"):
@@ -75,6 +78,14 @@ def _skips_eagle_block_drop(kv_transfer_config) -> bool:
 
 def _select_kv_token_budget(max_model_len: int, max_in_flight_tokens: int | None) -> int:
     return max_in_flight_tokens if max_in_flight_tokens is not None else max_model_len
+
+
+def _uses_store_only_prefix(kv_cache_config: KVCacheConfig) -> bool:
+    # A resident block ID cannot prove that its shared Main layers are in HBM.
+    transfer_config = getattr(kv_cache_config, "kv_transfer_config", None)
+    return bool(
+        transfer_config is not None and transfer_config.kv_connector_extra_config.get(LAYERWISE_REUSE_STORE_ONLY_PREFIX)
+    )
 
 
 def _is_deepseek_v4_kv_cache_spec(kv_cache_spec: KVCacheSpec) -> bool:
@@ -547,6 +558,7 @@ def get_kv_cache_coordinator(  # type: ignore[misc]
     # Keep pcp_world_size in this patched function for upstream call
     # compatibility; platform validation guarantees that it is one.
     del pcp_world_size
+    enable_caching = enable_caching and not _uses_store_only_prefix(kv_cache_config)
     token_budget = _select_kv_token_budget(max_model_len, max_in_flight_tokens)
     hybrid_kwargs = dict(
         kv_cache_config=kv_cache_config,
@@ -648,7 +660,7 @@ def _get_native_kv_cache_coordinator(
         kv_cache_config,
         max_model_len,
         max_in_flight_tokens,
-        enable_caching and has_cacheable_groups,
+        enable_caching and has_cacheable_groups and not _uses_store_only_prefix(kv_cache_config),
         enable_kv_cache_events,
         dcp_world_size,
         scheduler_block_size,

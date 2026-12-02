@@ -144,3 +144,17 @@ class LayerwiseSessionTracker:
                 if not owners:
                     del self._pending_put_owners[key]
             return keys_to_end
+
+    def unowned_load_keys(self, keys: Iterable[str]) -> list[str]:
+        """Filter out objects that still have a request holding a GET session."""
+        with self._lock:
+            return [key for key in keys if key not in self._load_key_owners]
+
+    def release_all(self) -> list[str]:
+        """Release every remaining session when the worker shuts down."""
+        with self._lock:
+            keys = list(self._load_key_owners)
+            self._load_key_owners.clear()
+            self._request_load_entries.clear()
+            self._pending_put_owners.clear()
+            return keys

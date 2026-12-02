@@ -44,10 +44,12 @@ from vllm_ascend.core.kv_cache_interface import may_override_num_blocks
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
     get_cache_reuse_policy,
     get_layerwise_offload_config,
+    is_mooncake_dsa_prefill_reuse,
     plan_layerwise_cache_reuse,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     LAYERWISE_REUSE_BACKING_BYTES,
+    LAYERWISE_REUSE_STORE_ONLY_PREFIX,
     get_layerwise_reuse_backing_bytes,
 )
 from vllm_ascend.models.deepseek_v4.cache_config import (
@@ -610,12 +612,15 @@ def _attach_transfer_and_speculation_metadata(
     reuse_layout = plan_layerwise_cache_reuse(kv_cache_config, vllm_config)
     if reuse_layout is not None:
         assert kv_transfer_config is not None
+        extra_config = get_layerwise_offload_config(kv_transfer_config)
+        assert extra_config is not None
         # Core budgets these bytes and the scheduler uses the value to detect reuse.
         kv_cache_config.kv_transfer_config = replace(
             kv_transfer_config,
             kv_connector_extra_config={
                 **kv_transfer_config.kv_connector_extra_config,
                 LAYERWISE_REUSE_BACKING_BYTES: reuse_layout.kv_cache_tensors[0].size,
+                LAYERWISE_REUSE_STORE_ONLY_PREFIX: is_mooncake_dsa_prefill_reuse(vllm_config, extra_config),
             },
         )
     return kv_cache_config

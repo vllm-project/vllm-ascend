@@ -14,8 +14,15 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     resolve_backend,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.dspark_prefix_cache import DSparkPrefixKeys
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
+    is_mooncake_dsa_prefill_reuse,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     get_layerwise_reuse_backing_bytes,
+)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.block_key_offload import (
+    prefill_block_hash,
+    uses_prefill_mtp_keys,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendConnectorMetadata,
@@ -23,7 +30,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     ReqMeta,
     RequestTracker,
     StoreLookupResult,
-    block_hash_to_str,
     get_block_hashes,
     get_sharded_mamba_group_ids,
 )
@@ -31,6 +37,8 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler imp
 
 
 class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
+    _prefill_mtp_keys = False
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -58,6 +66,12 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         )
         self.load_async = False
         self.layerwise_offload = self.use_layerwise and get_layerwise_reuse_backing_bytes(kv_cache_config) is not None
+        self._prefill_mtp_keys = (
+            self.use_block_key_layerwise
+            and self.layerwise_offload
+            and is_mooncake_dsa_prefill_reuse(vllm_config, extra_config)
+            and uses_prefill_mtp_keys(vllm_config)
+        )
         self.block_key_hybrid = self.use_block_key_layerwise and self.use_hybrid
         self.layerwise_keys = (
             self.layerwise_backend.bind_layerwise_keys(
@@ -96,7 +110,15 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         if self.layerwise_offload and request_tuple is not None:
             # Verifier rows have no corresponding input KV or state to snapshot.
             request_tracker.token_len = min(request_tracker.token_len, len(request_tuple[0].all_token_ids))
-        return super()._build_req_meta(request_tracker, request, load_spec, prompt_token_ids, skip_save)
+        metadata = super()._build_req_meta(request_tracker, request, load_spec, prompt_token_ids, skip_save)
+        if metadata is not None and self.use_block_key_layerwise and self.layerwise_offload:
+            # The rounded Store publication boundary may precede the final
+            # chunk. Keep GET sessions through the actual Prefill endpoint.
+            prefill_end = (
+                request_tracker.prefill_end_tokens or request_tracker.num_prompt_tokens or len(prompt_token_ids)
+            )
+            metadata.is_last_chunk = request_tracker.token_len >= prefill_end
+        return metadata
 
     def get_running_target_token_len(self, request: Request, num_new_tokens: int) -> int:
         target_token_len = request.num_computed_tokens + num_new_tokens
@@ -207,12 +229,20 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             keys_by_block: list[list[str]] = []
             allowed_hashes: list[BlockHash] = []
             local_blocks = num_computed_tokens // self.grouped_block_size[group_id]
+            key_hashes = (
+                get_block_hashes(request.block_hashes, self.grouped_block_size[group_id], self.hash_block_size)
+                if self._prefill_mtp_keys
+                else group_block_hashes
+            )
             for block_idx, block_hash in enumerate(group_block_hashes):
                 if block_idx < local_blocks:
                     continue
                 if lookup_mask is not None and not (block_idx < len(lookup_mask) and lookup_mask[block_idx]):
                     continue
-                keys_by_block.append(self._make_layerwise_hit_check_keys(group_id, block_hash_to_str(block_hash)))
+                identity = prefill_block_hash(key_hashes, block_idx, mtp=self._prefill_mtp_keys)
+                if identity is None:
+                    break
+                keys_by_block.append(self._make_layerwise_hit_check_keys(group_id, identity))
                 allowed_hashes.append(block_hash)
             block_hits = self._query_layerwise_block_hits(keys_by_block)
             return [block_hash for block_hash, hit in zip(allowed_hashes, block_hits) if hit]
@@ -238,7 +268,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         group's physical block size, skip the blocks below ``skip_tokens``
         (the local prefix), probe backend readability and count leading hit
         blocks. Returns one ``(hit_tokens, hit_blocks, probed_blocks)`` tuple
-        per participating group; groups with nothing to probe are omitted.
+        per participating group.
 
         Deliberately no cross-request hit cache: in a tiered (DRAM+SSD) pool a
         cached hit can outlive an eviction and over-report external hits,
@@ -252,17 +282,22 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         for group_id, effective_block_size in enumerate(group_block_sizes):
             group_block_hashes = get_block_hashes(block_hashes_to_check, effective_block_size, self.hash_block_size)
             query_start_block = min(skip_tokens // effective_block_size, len(group_block_hashes))
-            group_block_hashes = group_block_hashes[query_start_block:]
-            if not group_block_hashes:
+            if query_start_block == len(group_block_hashes):
                 # Nothing left to probe: the skipped prefix stands as the hit.
                 results.append((query_start_block * effective_block_size, query_start_block, 0))
                 continue
 
-            keys_by_block = [
-                self._make_layerwise_hit_check_keys(group_id, block_hash_to_str(bh)) for bh in group_block_hashes
-            ]
-            if not keys_by_block:
-                continue
+            key_hashes = (
+                get_block_hashes(request.block_hashes, effective_block_size, self.hash_block_size)
+                if self._prefill_mtp_keys
+                else group_block_hashes
+            )
+            keys_by_block = []
+            for index in range(query_start_block, len(group_block_hashes)):
+                identity = prefill_block_hash(key_hashes, index, mtp=self._prefill_mtp_keys)
+                if identity is None:
+                    break
+                keys_by_block.append(self._make_layerwise_hit_check_keys(group_id, identity))
             block_hits = self._query_layerwise_block_hits(keys_by_block)
             num_hit_blocks = 0
             for hit in block_hits:

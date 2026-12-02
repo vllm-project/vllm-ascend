@@ -154,9 +154,16 @@ class KVTransferThread(threading.Thread):
         self,
         event: threading.Event | AttentionLoadGate,
         failure_checker: Callable[[], None] | None = None,
+        *,
+        abort_event: threading.Event | None = None,
     ) -> bool:
         while not self._stopping.is_set():
-            if event.wait(timeout=_TRANSFER_SHUTDOWN_POLL_S):
+            if abort_event is not None and abort_event.is_set():
+                return False
+            completed = event.wait(timeout=_TRANSFER_SHUTDOWN_POLL_S)
+            if abort_event is not None and abort_event.is_set():
+                return False
+            if completed:
                 return not self._stopping.is_set()
             if failure_checker is not None:
                 failure_checker()

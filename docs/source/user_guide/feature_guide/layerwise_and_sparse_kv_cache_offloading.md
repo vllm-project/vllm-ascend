@@ -139,6 +139,41 @@ The following log confirms that buffer reuse is enabled:
 Layerwise reuse uses one ...-byte device backing; independent layers=...
 ```
 
+### GLM DSA Prefill with Mooncake Store
+
+On a GLM DSA Prefill producer, set the following options on
+`AscendStoreConnector` to rotate Main KV through shared device buffers.
+Indexer KV and draft caches keep dedicated device storage. Prefix hits come
+from committed Store objects because shared Main KV may have been overwritten
+in HBM. When using P/D disaggregation, pair the Store with
+`MooncakePushConnector` through `MultiConnector` so outstanding transfers
+release their source slots before reuse.
+
+```json
+{
+    "backend": "mooncake",
+    "use_layerwise": true,
+    "layerwise_num_shared_buffers": 5,
+    "layerwise_prefill_put_writers": 1,
+    "layerwise_get_max_transfer_blocks": 0
+}
+```
+
+- `layerwise_prefill_put_writers` defaults to `1`. Set it up to the Prefill
+  TP size to distribute block PUTs across ranks holding identical copies
+  of the cache. Multiple writers require fully replicated GLM DSA KV with
+  PP, PCP, DCP, and KVPP disabled.
+- `layerwise_get_max_transfer_blocks` limits the number of blocks per range
+  GET batch for shared-buffer Prefill. The default of `0` sends all blocks
+  in one batch.
+- MTP with one speculative token uses public keys qualified by the next
+  block hash when native lookahead hashing is unavailable. A running request
+  can restore its own partial or unqualified blocks from private snapshots.
+- A chunked Prefill request retains ownership of its Store GET sessions across
+  chunks. Each chunk renews the sessions it needs before starting PUTs. The
+  final Prefill load, cancellation, or preemption releases ownership. If
+  required shared KV cannot be restored, the worker stops the affected step.
+
 ## 3. Sparse KV Cache Offload on Decode
 
 Requirements and limitations:

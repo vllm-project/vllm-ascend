@@ -28,6 +28,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import M
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import MooncakeTransferMetadataGroups
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import plan_layerwise_cache_reuse
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
+    LAYERWISE_REUSE_STORE_ONLY_PREFIX,
     apply_layerwise_kv_cache_plan,
     get_layerwise_reuse_backing_bytes,
 )
@@ -36,7 +37,8 @@ from vllm_ascend.worker.v2 import attn_utils
 
 
 @pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.bfloat16], ids=["fp8_c8", "bf16"])
-def test_glm_dsa_reuses_mla_and_indexer_and_preserves_views(monkeypatch, dtype):
+@pytest.mark.parametrize("backend", ["memcache", "mooncake"])
+def test_glm_dsa_layerwise_reuse_preserves_views(monkeypatch, dtype, backend):
     register_all_kvcache_specs(None)
     register_ascend_kv_cache_specs()
     packed = dtype == torch.float8_e4m3fn
@@ -46,7 +48,7 @@ def test_glm_dsa_reuses_mla_and_indexer_and_preserves_views(monkeypatch, dtype):
         kv_connector="AscendStoreConnector",
         kv_role="kv_producer",
         kv_connector_extra_config={
-            "backend": "memcache",
+            "backend": backend,
             "use_layerwise": True,
             "layerwise_num_shared_buffers": 4,
             "layerwise_independent_layers": [],
@@ -104,14 +106,19 @@ def test_glm_dsa_reuses_mla_and_indexer_and_preserves_views(monkeypatch, dtype):
     groups = builder.get_kv_cache_groups(runtime, builder_inputs)
     assert len(groups) == 1 and len(groups[0].layer_names) == 101
     bytes_per_block = builder._get_pool_bytes_per_block(runtime, groups)
-    assert bytes_per_block == 5 * (main.page_size_bytes + indexer.page_size_bytes)
+    indexer_slots = 5 if backend == "memcache" else len(indexer_entries)
+    assert bytes_per_block == 5 * main.page_size_bytes + indexer_slots * indexer.page_size_bytes
     config = builder.get_kv_cache_config_from_groups(runtime, groups, num_blocks=3)
     layout = plan_layerwise_cache_reuse(config, runtime)
     assert layout is not None
-    assert layout.prefetch_layer_map[10] == (0, 6)
+    assert layout.prefetch_layer_map[10] == ((0, 6) if backend == "memcache" else (6,))
     assert layout.draft_entry_names == draft_entries
-    assert layout.reused_cache_names == specs.keys() - draft_entries
-    assert len(layout.kv_cache_tensors) == 10
+    eligible = specs.keys() if backend == "memcache" else set(main_entries.values())
+    assert layout.reused_cache_names == eligible - draft_entries
+    assert len(layout.kv_cache_tensors) == 5 + indexer_slots
+    assert config.kv_transfer_config.kv_connector_extra_config[LAYERWISE_REUSE_STORE_ONLY_PREFIX] == (
+        backend == "mooncake"
+    )
     expected_bytes = config.num_blocks * bytes_per_block
     assert get_layerwise_reuse_backing_bytes(config) == expected_bytes
     worker_config = apply_layerwise_kv_cache_plan(config, transfer_config, layout)
@@ -156,10 +163,11 @@ def test_glm_dsa_reuses_mla_and_indexer_and_preserves_views(monkeypatch, dtype):
     (backing,) = allocations
     assert backing.numel() == expected_bytes
     assert all(view.untyped_storage().data_ptr() == backing.data_ptr() for views in caches.values() for view in views)
-    for entries, source_layer in ((main_entries, 6), (indexer_entries, 0)):
-        assert [view.data_ptr() for view in caches[entries[10]]] == [
-            view.data_ptr() for view in caches[entries[source_layer]]
-        ]
+    assert [view.data_ptr() for view in caches[main_entries[10]]] == [
+        view.data_ptr() for view in caches[main_entries[6]]
+    ]
+    indexer_ptrs = [caches[name][0].data_ptr() for name in indexer_entries.values()]
+    assert len(set(indexer_ptrs)) == indexer_slots
     for name in draft_entries:
         assert all(name not in tensor.layers or tensor.layers == [name] for tensor in layout.kv_cache_tensors)
 

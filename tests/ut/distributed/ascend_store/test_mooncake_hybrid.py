@@ -85,6 +85,11 @@ class MemoryRangeStore:
             self.complete.discard(key)
         return [0] * len(keys)
 
+    def retire_private_keys(self, keys):
+        retired = [key for key in keys if key not in self.open_reads]
+        self.batch_revoke(retired)
+        return retired
+
     def batch_is_exist(self, keys):
         return [int(key in self.complete) for key in keys]
 

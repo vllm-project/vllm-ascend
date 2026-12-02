@@ -165,6 +165,10 @@ def make_shared_window_worker(page_tokens, *, window, transfer_granularity=None)
         _block_key_snapshots={},
         _is_layerwise_save_owner=lambda group: True,
         _make_layerwise_full_key=lambda group, key: key,
+        _prefill_reuse=False,
+        _prefill_mtp_keys=False,
+        _prefill_put_writers=1,
+        _prefill_token_ranges=False,
     )
 
 

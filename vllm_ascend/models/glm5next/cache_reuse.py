@@ -36,3 +36,8 @@ GLM_DSA_CACHE_REUSE_POLICY = CacheReusePolicy(
     ),
     supported_backends=("memcache", "mooncake"),
 )
+
+GLM_DSA_MOONCAKE_CACHE_REUSE_POLICY = CacheReusePolicy(
+    spec_reuse_rules=MappingProxyType({AscendMLAAttentionSpec: True}),
+    supported_backends=("mooncake",),
+)

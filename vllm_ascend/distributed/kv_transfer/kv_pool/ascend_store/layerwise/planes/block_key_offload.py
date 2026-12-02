@@ -9,6 +9,8 @@ read. The worker tracks them by the existing request ID.
 
 from __future__ import annotations
 
+from collections import Counter
+from collections.abc import Sequence
 from copy import copy
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -26,10 +28,16 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
 )
 
 if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+    from vllm.v1.core.kv_cache_utils import BlockHash
+
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker import LayerwiseKVPoolWorker
 
-
+_REPLICA_NOT_READY = -703
+_OBJECT_NOT_FOUND = -704
 _OBJECT_ALREADY_EXISTS = -705
+_SNAPSHOT_PREFIX = "offload_v1:"
+_PRIVATE_FULL_SUFFIX = "@prefill_private_full:"
 
 
 class BlockKeySnapshot(NamedTuple):
@@ -37,10 +45,29 @@ class BlockKeySnapshot(NamedTuple):
     endpoint: int
 
 
+def uses_prefill_mtp_keys(config: VllmConfig) -> bool:
+    spec = getattr(config, "speculative_config", None)
+    return (
+        spec is not None
+        and spec.method == "mtp"
+        and spec.num_speculative_tokens == 1
+        and not getattr(config, "num_hash_lookahead_tokens", 0)
+    )
+
+
+def prefill_block_hash(hashes: Sequence[BlockHash | str], index: int, *, mtp: bool) -> str | None:
+    if index + int(mtp) >= len(hashes):
+        return None
+    if mtp:
+        # The MTP draft KV at the last row consumed the next prompt token.
+        return f"prefill_mtp1:{index}:{block_hash_to_str(hashes[index + 1])}"
+    return block_hash_to_str(hashes[index])
+
+
 def _make_snapshot(
     worker: LayerwiseKVPoolWorker, group: int, index: int, endpoint: int, snapshot_scope: str
 ) -> BlockKeySnapshot:
-    key = worker._make_layerwise_full_key(group, f"offload_v1:{snapshot_scope}:{endpoint}:{index}")
+    key = worker._make_layerwise_full_key(group, f"{_SNAPSHOT_PREFIX}{snapshot_scope}:{endpoint}:{index}")
     return BlockKeySnapshot(key, endpoint)
 
 
@@ -103,9 +130,10 @@ def _load_entries(worker, request, group, hashes, mask):
             raise ValueError("Mooncake offload restore selected a null block")
         snapshot = snapshots.get(index)
         if snapshot is None:
-            if index >= min(tokens // size, len(hashes)):
+            identity = prefill_block_hash(hashes, index, mtp=worker._prefill_mtp_keys)
+            if index >= tokens // size or identity is None:
                 raise ValueError("Mooncake offload restore has no exact snapshot identity")
-            key = worker._make_layerwise_full_key(group, block_hash_to_str(hashes[index]))
+            key = worker._make_layerwise_full_key(group, identity)
         else:
             key = snapshot.key
         entries.append((key, index))
@@ -157,10 +185,13 @@ def _save_entries(worker, request, view, group, hashes, snapshots, snapshot_scop
     window = _continuation_window(worker, group, tokens, size, request) if reuses_buffer and not recurrent else None
 
     entries = []
+    writers = worker._prefill_put_writers
+    default_owner = worker._is_layerwise_save_owner(group) if writers == 1 else False
     for index in range(start, end):
         if ids[index] == 0:
             continue
-        private = index >= len(hashes) or (snapshot_start is not None and index >= snapshot_start)
+        identity = prefill_block_hash(hashes, index, mtp=worker._prefill_mtp_keys)
+        private = identity is None or (snapshot_start is not None and index >= snapshot_start)
         masked = mask is not None and index < len(mask) and not mask[index]
         if window is not None:
             # Private suffix pages also have to be live at the save endpoint.
@@ -168,21 +199,41 @@ def _save_entries(worker, request, view, group, hashes, snapshots, snapshot_scop
                 continue
         elif masked and not private:
             continue
-        private = private or masked
-        if not private:
-            key = worker._make_layerwise_full_key(group, block_hash_to_str(hashes[index]))
+        if identity is not None and not private and not masked:
+            key = worker._make_layerwise_full_key(group, identity)
             snapshots.pop(index, None)
         else:
+            # An aligned block can still lack a public MTP key until a
+            # successor block is known.
             snapshot = snapshots[index] = _make_snapshot(worker, group, index, tokens, snapshot_scope)
             key = snapshot.key
-        entries.append((key, index - start))
+        if default_owner or (writers > 1 and worker.tp_rank == index % writers):
+            entries.append((key, index - start))
     if partial is not None:
         snapshot = snapshots[partial] = _make_snapshot(worker, group, partial, tokens, snapshot_scope)
-        entries.append((snapshot.key, None))
-    return entries if worker._is_layerwise_save_owner(group) else []
+        if default_owner or (writers > 1 and worker.tp_rank == partial % writers):
+            entries.append((snapshot.key, None))
+    return entries
 
 
-def _open_puts(worker, slots):
+def _private_full_key(key: str, scope: str) -> str:
+    return f"{key}{_PRIVATE_FULL_SUFFIX}{scope}"
+
+
+def _put_rejection_details(rejected: dict[str, int]) -> str:
+    codes = Counter(rejected.values())
+    kinds = Counter(
+        "snapshot" if f"@{_SNAPSHOT_PREFIX}" in key else "private" if _PRIVATE_FULL_SUFFIX in key else "public"
+        for key in rejected
+    )
+    return f"rejected={len(rejected)}, codes={dict(sorted(codes.items()))}, kinds={dict(sorted(kinds.items()))}"
+
+
+def _open_puts(
+    worker: LayerwiseKVPoolWorker,
+    slots: list[tuple[ReqMeta, str, int | None, int]],
+    scopes: dict[str, str] | None = None,
+) -> dict[str, set[str]]:
     # One metadata RPC per batch across requests and groups, with each group's
     # own object size. Deduplication also prevents duplicate concurrent writers.
     sizes: dict[str, int] = {}
@@ -190,33 +241,70 @@ def _open_puts(worker, slots):
         if key in sizes and sizes[key] != size:
             raise ValueError("Mooncake offload key has inconsistent object sizes")
         sizes[key] = size
-    missing = worker._filter_pool_existing_keys(list(sizes))
-    if not missing:
-        return
-    started = set()
-    try:
+    started: set[str] = set()
+
+    def start_puts(object_sizes: dict[str, int]) -> dict[str, int]:
+        missing = worker._filter_pool_existing_keys(list(object_sizes))
+        if not missing:
+            return {}
         codes = require_aligned_batch_results(
-            "batch_put_start", missing, worker.m_store.batch_put_start(missing, [sizes[key] for key in missing])
+            "batch_put_start", missing, worker.m_store.batch_put_start(missing, [object_sizes[key] for key in missing])
         )
-        started = {key for key, code in zip(missing, codes, strict=True) if code == 0}
+        opened = {key for key, code in zip(missing, codes, strict=True) if code == 0}
+        started.update(opened)
         with worker._put_started_keys_lock:
-            worker._put_started_keys.update(started)
-        # Like the layerwise path, leave an existing PUT to its owner.
-        # The competing writer may still be in flight during an existence probe.
-        rejected = [key for key, code in zip(missing, codes, strict=True) if code not in (0, _OBJECT_ALREADY_EXISTS)]
-        if rejected and worker._filter_pool_existing_keys(rejected):
-            raise RuntimeError("Mooncake offload could not open a required PUT session")
+            worker._put_started_keys.update(opened)
+        # Ordinary offload leaves existing sessions with the competing writer.
+        rejected = {
+            key: code
+            for key, code in zip(missing, codes, strict=True)
+            if code != 0 and (scopes or code != _OBJECT_ALREADY_EXISTS)
+        }
+        if rejected:
+            return {key: rejected[key] for key in worker._filter_pool_existing_keys(list(rejected))}
+        return {}
+
+    try:
+        rejected = start_puts(sizes)
+        if rejected:
+            # A pending public PUT has no readable data yet. Stage a complete
+            # private copy so the next chunk can resume if it stays unreadable.
+            if any(code != _OBJECT_ALREADY_EXISTS for code in rejected.values()) or any(
+                f"@{_SNAPSHOT_PREFIX}" in key for key in rejected
+            ):
+                raise RuntimeError(
+                    "Mooncake offload could not open a required PUT session: " + _put_rejection_details(rejected)
+                )
+            assert scopes
+            fallbacks = []
+            for view, key, slot, size in slots:
+                if key not in rejected:
+                    continue
+                scope = scopes.get(view.req_id)
+                if scope is None:
+                    raise RuntimeError("Mooncake offload could not open a required PUT session")
+                fallbacks.append((view, _private_full_key(key, scope), slot, size))
+            if private_rejected := start_puts({key: size for _, key, _, size in fallbacks}):
+                raise RuntimeError(
+                    "Mooncake offload could not open a private Prefill PUT session: "
+                    + _put_rejection_details(private_rejected)
+                )
+            slots = [*slots, *fallbacks]
     except Exception:
         worker._queue_layerwise_revoke_keys(list(started))
         raise
+    owned_snapshots: dict[str, set[str]] = {}
     for view, key, slot, _ in slots:
         if key in started:
             # Use one request's source pages for a deduplicated public write.
             started.remove(key)
+            if scopes and view.req_id in scopes and (f"@{_SNAPSHOT_PREFIX}" in key or _PRIVATE_FULL_SUFFIX in key):
+                owned_snapshots.setdefault(view.req_id, set()).add(key)
             if slot is None:
                 view.save_last_block_key = key
             else:
                 view.save_block_keys[slot] = key
+    return owned_snapshots
 
 
 def prepare_offload_sessions(
@@ -230,11 +318,15 @@ def prepare_offload_sessions(
     get_slots = []
     put_slots: list[tuple[ReqMeta, str, int | None, int]] = []
     next_snapshots: dict[str, dict[int, dict[int, BlockKeySnapshot]]] = {}
+    scopes: dict[str, str] = {}
     for request_index, request in enumerate(requests):
         assert snapshot_batch_id is not None
         snapshot_scope = f"{snapshot_batch_id}:{request_index}"
         load_spec = request.load_spec
         running = load_spec is not None and load_spec.layerwise_previous_step
+        if worker._prefill_reuse:
+            scope = worker._prefill_request_scopes.get(request.req_id) if running else None
+            scopes[request.req_id] = scope or snapshot_scope
         previous = worker._block_key_snapshots.get(request.req_id, {}) if running else {}
         snapshots = next_snapshots.setdefault(request.req_id, {})
         cached = load_spec.kvpool_cached_tokens if load_spec is not None and load_spec.can_load else 0
@@ -250,12 +342,26 @@ def prepare_offload_sessions(
             view.partial_block_index = None
             view.save_last_block_key = view.load_last_block_key = None
             view.load_key_block_offset = 0
-            hashes = get_block_hashes(request.block_hashes, worker.grouped_block_size[group], worker.hash_block_size)
+            size = worker.grouped_block_size[group]
+            hashes = get_block_hashes(request.block_hashes, size, worker.hash_block_size)
+            if worker._prefill_mtp_keys and request.num_prompt_tokens is not None:
+                # Generated tokens cannot prove which input produced the terminal draft KV.
+                hashes = hashes[: request.num_prompt_tokens // size]
             mask = masks[group] if masks is not None else None
-            has_live_window = _num_retained_tokens(worker, group) is not None
-            if cached != aligned and running and not has_live_window:
+            if cached != aligned and running and _num_retained_tokens(worker, group) is None:
                 mask = None
             entries = _load_entries(worker, request, group, hashes, mask)
+            if worker._prefill_token_ranges:
+                view.range_tokens = {}
+                for key, index in entries:
+                    previous_snapshot = previous.get(group, {}).get(index)
+                    if previous_snapshot is None:
+                        continue
+                    tokens = min(cached - index * size, size)
+                    if previous_snapshot.endpoint < index * size + tokens:
+                        raise ValueError("Mooncake snapshot does not cover the required Prefill tokens")
+                    if tokens < size:
+                        view.range_tokens[key] = tokens
             view.load_block_keys = [None] * (max((index for _, index in entries), default=-1) + 1)
             for key, index in entries:
                 view.load_block_keys[index] = key
@@ -263,18 +369,50 @@ def prepare_offload_sessions(
             group_snapshots = snapshots.setdefault(group, previous.get(group, {}).copy())
             saves = _save_entries(worker, request, view, group, hashes, group_snapshots, snapshot_scope)
             put_slots.extend((view, key, slot, sum(worker.group_block_len[group])) for key, slot in saves)
+            if worker._prefill_token_ranges and view.range_tokens is not None and view.partial_block_index is not None:
+                tail = view.partial_block_index
+                tokens = request.target_token_len - tail * size
+                if tokens < size:
+                    view.range_tokens[group_snapshots[tail].key] = tokens
             groups[group].append(view)
-    try:
+
+    def fallback_key(view: ReqMeta, key: str, code: int) -> str | None:
+        if (
+            code in (_REPLICA_NOT_READY, _OBJECT_NOT_FOUND)
+            and view.load_spec is not None
+            and view.load_spec.layerwise_previous_step
+            and f"@{_SNAPSHOT_PREFIX}" not in key
+        ):
+            return _private_full_key(key, scopes[view.req_id])
+        return None
+
+    if scopes:
+        worker._open_layerwise_get_sessions(get_slots, fallback_key=fallback_key)
+    else:
         worker._open_layerwise_get_sessions(get_slots)
-        worker._check_hybrid_load_errors()
-        _open_puts(worker, put_slots)
-        for views in groups.values():
-            for view in views:
-                if not any(view.save_block_keys):
-                    view.save_block_keys = []
-    except Exception:
-        worker._layer_load_aborted.set()
-        worker._data_plane.finish_sessions()
-        raise
+    worker._check_hybrid_load_errors()
+    owned_snapshots = _open_puts(worker, put_slots, scopes)
+    for views in groups.values():
+        for view in views:
+            if not any(view.save_block_keys):
+                view.save_block_keys = []
+    for req_id in scopes:
+        owned = worker._owned_prefill_snapshot_keys.setdefault(req_id, set())
+        previous_scope = worker._prefill_request_scopes.get(req_id)
+        if previous_scope is not None and previous_scope != scopes[req_id]:
+            retired = owned.copy()
+        else:
+            previous_keys = {
+                snapshot.key
+                for group in worker._block_key_snapshots.get(req_id, {}).values()
+                for snapshot in group.values()
+            }
+            current_keys = {snapshot.key for group in next_snapshots[req_id].values() for snapshot in group.values()}
+            retired = (previous_keys - current_keys) & owned
+        owned.difference_update(retired)
+        worker._retired_prefill_snapshot_keys.update(retired)
+        owned.update(owned_snapshots.get(req_id, ()))
     worker._block_key_snapshots.update(next_snapshots)
+    if scopes:
+        worker._prefill_request_scopes.update(scopes)
     return groups
