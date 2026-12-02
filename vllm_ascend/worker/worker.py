@@ -113,6 +113,7 @@ from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import g
 from vllm_ascend.distributed.parallel_state import init_ascend_model_parallel
 from vllm_ascend.observability.runtime_guard.hooks import runtime_guard_idle_step
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
+from vllm_ascend.platform import allows_dcp_kv_interleave_auto_resolution
 from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
 from vllm_ascend.utils import (
     check_ascend_device_type,
@@ -138,7 +139,13 @@ def get_kv_cache_groups(
     vllm_config: VllmConfig,
     kv_cache_spec: dict[str, KVCacheSpec],
 ) -> list[KVCacheGroupSpec]:
-    return get_kv_cache_config_builder(vllm_config).get_kv_cache_groups(vllm_config, kv_cache_spec)
+    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
+
+    builder = get_kv_cache_config_builder(vllm_config)
+    if isinstance(builder, AscendKVCacheConfigBuilder):
+        # Worker memory profiling groups local layers. Keep the global interleave.
+        return builder.get_kv_cache_groups(vllm_config, kv_cache_spec, resolve_dcp_interleave=False)
+    return builder.get_kv_cache_groups(vllm_config, kv_cache_spec)
 
 
 torch._dynamo.trace_rules.clear_lru_cache()  # noqa: E402
@@ -293,9 +300,6 @@ class NPUWorker(GPUWorker):
 
     def get_compilation_match_table(self) -> dict[str, int]:
         raise NotImplementedError("GPUWorker.get_compilation_match_table is not validated on Ascend.")
-
-    def get_encoder_timing_stats(self) -> dict[str, dict[str, float | int]]:
-        raise NotImplementedError("GPUWorker.get_encoder_timing_stats is not validated on Ascend.")
 
     def annotate_profile(self, scheduler_output):
         raise NotImplementedError("GPUWorker.annotate_profile is not validated on Ascend.")
@@ -462,6 +466,10 @@ class NPUWorker(GPUWorker):
     def _start_weight_update(self, is_draft: bool = False) -> None:
         self._check_nz_disabled()
         super()._start_weight_update(is_draft=is_draft)
+
+    def finish_weight_update(self) -> None:
+        super().finish_weight_update()
+        self._refresh_recurrent_gate_biases()
 
     def shutdown(self) -> None:
         model = getattr(getattr(self, "model_runner", None), "model", None)
@@ -1254,6 +1262,14 @@ class NPUWorker(GPUWorker):
     def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
         """Allocate NPU KV cache with the specified kv_cache_config."""
         speculator = getattr(self.model_runner, "speculator", None)
+        if speculator is not None and allows_dcp_kv_interleave_auto_resolution(self.vllm_config):
+            # EngineCore has published the final interleave. Sync draft config
+            # copies before initializing the KV cache and attention metadata.
+            interleave_size = self.vllm_config.parallel_config.cp_kv_cache_interleave_size
+            for config in (getattr(speculator, "vllm_config", None), getattr(speculator, "draft_vllm_config", None)):
+                if config is not None and config.parallel_config.decode_context_parallel_size > 1:
+                    config.parallel_config.cp_kv_cache_interleave_size = interleave_size
+
         speculative = self.vllm_config.speculative_config
         if (
             speculative is not None
@@ -1410,8 +1426,21 @@ class NPUWorker(GPUWorker):
     def update_config(self, overrides: dict[str, Any]) -> None:
         self.model_runner.update_config(overrides)
 
+    def _refresh_recurrent_gate_biases(self) -> None:
+        # TODO: Once recurrentGDN supports BF16 self.dt_bias and GDN uses it directly,
+        # remove the derived FP32 bias refresh hooks from weight updates and reloads.
+        if not get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_RECURRENT_FUSION):
+            return
+
+        # Workers without FLA_GDN_RECURRENT_FUSION (e.g. 310P) return before
+        # importing optional GDN dependencies. Keep this import lazy.
+        from vllm_ascend.attention.gdn import refresh_recurrent_gate_biases
+
+        refresh_recurrent_gate_biases(self.model_runner.get_model())
+
     def reload_weights(self, *args, **kwargs) -> None:
         self.model_runner.reload_weights(*args, **kwargs)
+        self._refresh_recurrent_gate_biases()
 
     def check_health(self) -> None:
         logger.debug("check_health starting for rank %s...", self.local_rank)

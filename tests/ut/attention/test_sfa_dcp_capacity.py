@@ -16,7 +16,7 @@ from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
 )
 from vllm_ascend.attention.indexer import AscendSFAIndexerMetadataBuilder
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
-from vllm_ascend.platform import _validate_sfa_dcp_kv_sp
+from vllm_ascend.platform import _validate_initial_dcp_kv_interleave
 from vllm_ascend.utils import enable_sfa_dcp_sharded_indexer
 
 
@@ -166,8 +166,7 @@ def test_kimi_k31_dcp_uses_final_physical_interleave(interleave):
     config.model_config.hf_text_config = SimpleNamespace(model_type="kimi_k31", index_topk=2048)
     config.cache_config = SimpleNamespace(block_size=768, cache_dtype="fp8")
     config.kv_transfer_config = None
-    with patch("vllm_ascend.platform.enable_sp", return_value=False):
-        _validate_sfa_dcp_kv_sp(config)
+    _validate_initial_dcp_kv_interleave(config)
     assert config.parallel_config.cp_kv_cache_interleave_size == 768
     assert enable_sfa_dcp_sharded_indexer(config)
     spec = AscendMLAAttentionSpec(block_size=768, num_kv_heads=1, head_size=128, dtype=torch.uint8)
