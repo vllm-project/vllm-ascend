@@ -201,10 +201,16 @@ def test_kimi_resolves_interleave_after_backend_sizing(cache_dtype, connector):
         kv_transfer_config=KVTransferConfig(kv_connector=connector, kv_role="kv_consumer"),
     )
     assert config.cache_config.block_size == 64
-    groups = [SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=768))]
+    layout = SimpleNamespace(block_size=768, prefix_cacheable=True)
+    if vllm_version_is("0.34.0"):
+        groups = [SimpleNamespace(kv_cache_spec=layout)]
+        grouping_method = "paired_sfa_cache_groups"
+    else:
+        groups = [layout]
+        grouping_method = "AscendKVCacheConfigBuilder._get_native_groups"
     with (
         patch("vllm_ascend.platform.model_uses_sfa_sparse", return_value=True),
-        patch("vllm_ascend.core.kv_cache_config_builder.paired_sfa_cache_groups", return_value=groups),
+        patch(f"vllm_ascend.core.kv_cache_config_builder.{grouping_method}", return_value=groups),
     ):
         _validate_initial_dcp_kv_interleave(config)
         assert config.parallel_config.cp_kv_cache_interleave_size == 1
