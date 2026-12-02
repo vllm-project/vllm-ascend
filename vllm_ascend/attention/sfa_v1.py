@@ -1,5 +1,7 @@
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import lru_cache
+from importlib import import_module
 from typing import Any, ClassVar, TypeVar
 
 import torch
@@ -118,17 +120,11 @@ FP4_MQSMLA_QUANT_MODE = 4
 # same value, so the plan and the dispatch must not disagree here.
 FP4_MQSMLA_ROPE_HEAD_DIM = 64
 
-_CANN_OPS_TRANSFORMER = None
-
-
+@lru_cache(maxsize=1)
 def _cann_ops_transformer():
     """Return the CANN transformer op namespace, importing it on first use."""
-    global _CANN_OPS_TRANSFORMER
-    if _CANN_OPS_TRANSFORMER is None:
-        import cann_ops_transformer  # noqa: F401
-
-        _CANN_OPS_TRANSFORMER = torch.ops.cann_ops_transformer
-    return _CANN_OPS_TRANSFORMER
+    import_module("cann_ops_transformer")
+    return torch.ops.cann_ops_transformer
 
 
 SFA_NOPE_PROLOG_SUPPORTED_DIMS = ((256, 512, 1536), (256, 512, 2048))
