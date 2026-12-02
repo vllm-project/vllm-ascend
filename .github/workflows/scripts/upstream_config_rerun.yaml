@@ -1,0 +1,25 @@
+e2e-upstream_pr:
+  - name: tests/v1/worker/test_mamba_utils.py
+    estimated_time: 20
+e2e-upstream_singlecard:
+  - name: tests/model_executor/test_cpu_unquantized_gemm_dispatch.py
+    estimated_time: 20
+  - name: tests/entrypoints/pooling/embed/test_online.py
+    estimated_time: 20
+  - name: tests/lora/test_qwenvl.py
+    estimated_time: 20
+  - name: tests/models/multimodal/pooling/test_embedding_gemma2.py
+    estimated_time: 20
+  - name: tests/lora/test_qwenvl.py
+    estimated_time: 20
+  - name: tests/models/multimodal/pooling/test_embedding_gemma2.py
+    estimated_time: 20
+e2e-upstream_online_1:
+  - name: tests/evals/mrcr/test_mrcr_correctness.py
+    estimated_time: 20
+e2e-upstream_a2_2:
+  - name: tests/v1/distributed/test_async_llm_dp.py
+    estimated_time: 20
+e2e-upstream_a2_4:
+  - name: tests/lora/test_deepseekv2_tp.py
+    estimated_time: 20
