@@ -30,6 +30,7 @@ from vllm_ascend.utils import enable_custom_op
 
 if TYPE_CHECKING:
     from vllm_ascend.distributed.expert_transfer.expert_offload_manager import LayerOffloadBinding
+    from vllm_ascend.worker.v2.center_expert_pool import CenterExpertPool
 
 DEEPSEEK_V4_IMAGE_SENTINEL_BASE_ID = 129257
 DEEPSEEK_V4_IMAGE_SENTINEL_COUNT = 5
@@ -200,6 +201,8 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
             raise RuntimeError("Fused EPLB mapping requires an initialized expert replica routing table.")
         return table
 
+    center_expert_pool: "CenterExpertPool | None" = None
+
     def _compute_routing(
         self,
         hidden_states: torch.Tensor,
@@ -208,6 +211,10 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
         *,
         input_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.center_expert_pool is not None:
+            routed = self.center_expert_pool.select(self, hidden_states, router_logits, input_ids)
+            if routed is not None:
+                return routed
         binding = self._expert_pool_binding
         pool = binding.dspark_expert_pool if binding is not None else None
         if pool is not None and pool.active and (not _EXTRA_CTX.in_profile_run) and (not _EXTRA_CTX.is_draft_model):

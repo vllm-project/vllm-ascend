@@ -138,6 +138,7 @@ from vllm_ascend.worker.v2.attn_utils import (
     initialize_kernel_block_table_buffers,
     skip_ring_state_update,
 )
+from vllm_ascend.worker.v2.center_expert_pool import CenterExpertPool
 from vllm_ascend.worker.v2.eplb import AscendEPLBController
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 from vllm_ascend.worker.v2.kv_connector import MambaCopyKVConnector, needs_mamba_state_copy_after_load
@@ -193,6 +194,7 @@ class NPUModelRunner(GPUModelRunner):
                     "Set finegrained_tp_config.lmhead_tensor_parallel_size to 1 or omit it."
                 )
         self.sparse_kv_offload_manager = None
+        self.center_expert_pool: CenterExpertPool | None = None
         self.kvpp = KVPPRuntime()
         # Adaptive verification uses this flag to apply FIA-specific query
         # boundary and sequence length padding during FULL graph execution.
@@ -404,6 +406,27 @@ class NPUModelRunner(GPUModelRunner):
         if self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
             self._start_dump_data()
         self.model_state.prompt_logprobs_worker = self.prompt_logprobs_worker
+        pool_config = self.ascend_config.expert_pool_config
+        if pool_config.enabled:
+            from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
+            from vllm_ascend.ops.fused_moe.router.fused_topk_router import AscendFusedTopKRouter
+
+            self.center_expert_pool = CenterExpertPool(
+                pool_config,
+                self.device,
+                self.max_num_tokens,
+                self.decode_query_len,
+                self.vllm_config.parallel_config.tensor_parallel_size,
+            )
+            self.model_state.center_expert_pool = self.center_expert_pool
+            for layer in self.model.modules():
+                if (
+                    isinstance(layer, AscendRoutedExperts)
+                    and isinstance(layer.router, AscendFusedTopKRouter)
+                    and layer.log2phy is None
+                    and not layer.mix_placement
+                ):
+                    layer.router.center_expert_pool = self.center_expert_pool
 
     @runtime_guard_sample_tokens
     def sample_tokens(self, grammar_output):
@@ -1260,7 +1283,10 @@ class NPUModelRunner(GPUModelRunner):
         if self._is_diffusion_gemma:
             # Preserve upstream canvas allocation and its zero bonus tokens.
             return super().prepare_inputs(scheduler_output, batch_req_state, batch_desc, num_active_loras)
-        return self._prepare_inputs_impl(scheduler_output, batch_req_state, batch_desc)
+        batch = self._prepare_inputs_impl(scheduler_output, batch_req_state, batch_desc)
+        if self.center_expert_pool is not None:
+            self.center_expert_pool.prepare(batch)
+        return batch
 
     def prepare_dummy_attn(
         self, input_batch: AscendInputBatch, valid_state_slots: bool = False

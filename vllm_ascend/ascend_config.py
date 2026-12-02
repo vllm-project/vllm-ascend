@@ -506,6 +506,53 @@ class ExpertOffloadConfig:
         return self
 
 
+@config(config=ConfigDict(frozen=True))
+class ExpertPoolConfig:
+    """Opt-in global expert pooling for resident TP8 DSpark target routing."""
+
+    enabled: bool = False
+    protected_positions: int = Field(default=1, ge=1)
+    suffix_experts: int = Field(default=1, ge=0, le=6)
+
+    def validate_runtime(self, vc: VllmConfig, ascend_config: AscendConfig) -> None:
+        from vllm.config.compilation import CUDAGraphMode
+
+        from vllm_ascend.utils import is_deepseek_v41
+
+        spec = vc.speculative_config
+        if (
+            not vc.use_v2_model_runner
+            or vc.model_config is None
+            or not is_deepseek_v41(vc.model_config.hf_config)
+            or spec is None
+            or spec.method != "dspark"
+            or spec.enable_adaptive_verification
+            or not spec.num_speculative_tokens
+            or self.protected_positions > spec.num_speculative_tokens + 1
+        ):
+            raise ValueError("expert_pool_config requires DeepSeek-V4.1, MRV2 and fixed-width DSpark")
+        parallel = vc.parallel_config
+        if (
+            parallel.tensor_parallel_size != 8
+            or parallel.data_parallel_size != 1
+            or parallel.pipeline_parallel_size != 1
+            or parallel.prefill_context_parallel_size != 1
+            or parallel.decode_context_parallel_size != 1
+            or not parallel.enable_expert_parallel
+            or parallel.enable_eplb
+            or parallel.enable_dbo
+            or ascend_config.enable_fused_mc2 != 1
+            or ascend_config._megamoe_supported
+            or ascend_config.expert_offload_config.enabled
+            or ascend_config.mix_placement
+            or ascend_config.enable_force_eplb
+            or vc.lora_config is not None
+        ):
+            raise ValueError("expert_pool_config requires resident TP8/EP dispatch-FFN-combine without remapping")
+        if vc.compilation_config.cudagraph_mode not in (CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY):
+            raise ValueError("expert_pool_config requires eager or FULL_DECODE_ONLY")
+
+
 @config
 class AscendConfig:
     """Configuration Object for additional_config from vllm.configs.
@@ -744,6 +791,7 @@ class AscendConfig:
     sparse_kv_offload_config: Any = dataclasses.field(kw_only=True)
     kvpp_config: KVPPConfig = dataclasses.field(default_factory=KVPPConfig, kw_only=True)
     expert_offload_config: ExpertOffloadConfig = dataclasses.field(default_factory=ExpertOffloadConfig)
+    expert_pool_config: ExpertPoolConfig = dataclasses.field(default_factory=ExpertPoolConfig)
 
     # ---- derived fields: sentinel default, after-validator overwrites ----
     # This switches the prefill recurrence; keep opt-in until cold/cache-hit
@@ -1060,6 +1108,8 @@ class AscendConfig:
 
         # mix_placement mutex
         self._check_mix_placement()
+        if self.expert_pool_config.enabled:
+            self.expert_pool_config.validate_runtime(vc, self)
 
         # sparse KV offload vs packed SFA main cache mutex
         self._validate_sparse_packed_kv_offload_compatibility(is_hif8_c8_kv_quant(vllm_config))
