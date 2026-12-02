@@ -34,7 +34,7 @@ from vllm.model_executor.layers.activation import (
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig, FusedMoEMethodBase
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType, use_cann_megamoe
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_shared_expert_tp_group
 from vllm_ascend.lora.fused_moe import has_lora
@@ -73,6 +73,17 @@ class SharedExpertParallelMode(Enum):
     SEQUENCE_PARALLEL_ONLY = auto()  # Sharded activations, TP-sharded weights (SP only).
     SEQUENCE_PARALLEL_SEDP = auto()  # Sharded activations, replicated weights (SP + DP).
     FINE_GRAINED_TENSOR_PARALLEL = auto()  # DP-local tokens, DP-axis weight shards.
+
+
+_DECODE_OVERLAP_SUPPORTED_MODES = (
+    SharedExpertParallelMode.TENSOR_PARALLEL,
+    SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY,
+    SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY,
+)
+_DECODE_OVERLAP_SUPPORTED_COMM_TYPES = (
+    MoECommType.ALLGATHER,
+    MoECommType.ALLTOALL,
+)
 
 
 class SharedExpertMLPPath(Enum):
@@ -1361,4 +1372,87 @@ class AscendSharedExperts:
             and not self.multistream_overlap
         ):
             shared_out = self._pad_and_reduce_scatter(shared_out)
+        return shared_out
+
+    def decode_overlap_tokens(
+        self,
+        hidden_states: torch.Tensor,
+        max_tokens: int,
+        *,
+        is_decode_batch: bool,
+        moe_comm_type: MoECommType | None,
+    ) -> int:
+        if (
+            not is_decode_batch
+            or moe_comm_type not in _DECODE_OVERLAP_SUPPORTED_COMM_TYPES
+            or hidden_states.device.type != "npu"
+            or self.multistream_overlap
+            or has_lora(self.lora_context)
+        ):
+            return 0
+        tokens = _EXTRA_CTX.num_tokens if self.is_sequence_parallel else hidden_states.shape[0]
+        if not tokens or tokens > max_tokens:
+            return 0
+        # Explicitly fall back for SEQUENCE_PARALLEL_SEDP and
+        # FINE_GRAINED_TENSOR_PARALLEL (where different DP ranks in
+        # finegrained_tp_group may not share the same local batch stage/tokens).
+        if self.parallel_mode() not in _DECODE_OVERLAP_SUPPORTED_MODES:
+            return 0
+        # Shared expert collectives belong on MAIN. Reject custom linear
+        # layouts which gather/reduce as part of the projections.
+        projections = (
+            self.layer.gate_up_proj,
+            self.layer.down_proj,
+            getattr(self.layer, "expert_gate", None),
+        )
+        if any(
+            getattr(projection, "gather_output", False) or getattr(projection, "reduce_results", False)
+            for projection in projections
+        ):
+            return 0
+        return int(tokens)
+
+    def enqueue_decode_overlap(self, hidden_states: torch.Tensor):
+        main = torch.npu.current_stream()
+        aux = shared_experts_calculation_stream()
+
+        mode = self.parallel_mode()
+        milestones = RoutedMoEMilestones()
+        hidden_states, local_dp_metadata = self._prepare_execution_input(
+            PreparedSharedExpertInput(hidden_states),
+            milestones,
+            mode,
+        )
+        capturing = torch.npu.is_current_stream_capturing()
+        aux.wait_event(main.record_event())
+        with torch.npu.stream(aux):
+            if not capturing:
+                hidden_states.record_stream(aux)
+            try:
+                prepared = PreparedSharedExpertExecution(
+                    hidden_states=hidden_states,
+                    gate_up_input=self._prepare_gate_up_input(hidden_states),
+                    local_dp_metadata=local_dp_metadata,
+                )
+                submitted = self.enqueue_gate_up_after_router(prepared, None)
+                shared = self._finish_shared_mlp(submitted, milestones)
+            except BaseException:
+                main.wait_stream(aux)
+                raise
+            done = aux.record_event()
+        return shared, mode, local_dp_metadata, done
+
+    def finish_decode_overlap(
+        self,
+        shared_out: torch.Tensor,
+        mode: SharedExpertParallelMode,
+        local_dp_metadata,
+    ) -> torch.Tensor:
+        if not torch.npu.is_current_stream_capturing():
+            shared_out.record_stream(torch.npu.current_stream())
+        if mode is SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY:
+            assert local_dp_metadata is not None
+            return self._finalize_local_dp_output(shared_out, local_dp_metadata)
+        if mode is SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY:
+            return self._pad_and_reduce_scatter(shared_out)
         return shared_out

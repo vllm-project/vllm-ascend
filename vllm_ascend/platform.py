@@ -879,6 +879,7 @@ class NPUPlatform(Platform):
             _is_decode_only_node,
             get_mc2_mask,
             get_mrv2_in_profile_run,
+            resolve_is_decode_batch,
             select_moe_comm_method,
             use_cann_megamoe,
         )
@@ -956,6 +957,7 @@ class NPUPlatform(Platform):
             "moe_comm_method": moe_comm_method,
             "use_mega_moe": use_cann_megamoe(vllm_config),
             "is_decode_only_node": _is_decode_only_node(vllm_config),
+            "is_decode_batch": resolve_is_decode_batch(attn_metadata),
             "capturing": capturing,
             "mmrs_fusion": mmrs_fusion,
             "num_tokens": num_tokens,

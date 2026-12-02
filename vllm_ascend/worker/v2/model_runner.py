@@ -65,9 +65,11 @@ from vllm_ascend.ascend_forward_context import (
     MoECommType,
     get_mc2_tokens_capacity,
     override_mrv2_in_profile_run,
+    override_mrv2_is_decode_batch,
     select_moe_comm_method,
     set_mc2_mask,
     set_mc2_tokens_capacity,
+    set_mrv2_is_decode_batch,
 )
 from vllm_ascend.attention.attention_c8_mxfp import (
     AscendC8MXFPAttentionBackendImpl,
@@ -828,7 +830,7 @@ class NPUModelRunner(GPUModelRunner):
         dp_coordination_context = skip_dp_coordination() if skip_dp_metadata_sync else nullcontext()
         profile_kwargs = {"randomize_inputs": randomize_inputs}
         forward_failed = True
-        with dp_coordination_context:
+        with dp_coordination_context, override_mrv2_is_decode_batch(None):
             d2h_retire(self, getattr(scheduler_output, "preempted_req_ids", None))
             try:
                 output = super().execute_model(
@@ -1138,6 +1140,7 @@ class NPUModelRunner(GPUModelRunner):
         query_start_loc_np = query_start_loc_np[: num_reqs_padded + 1]
         query_start_loc = query_start_loc[: num_reqs_padded + 1]
         self.eplb.set_batch_phase(batch_req_state.has_prefill)
+        set_mrv2_is_decode_batch(not batch_req_state.has_prefill and num_reqs > 0)
 
         # Graph dispatch may classify a PD prompt-tail step as decode, but
         # its input still comes from all_token_ids rather than sampled tokens.
@@ -1231,7 +1234,10 @@ class NPUModelRunner(GPUModelRunner):
             num_computed_prefill_tokens_np=batch_req_state.num_computed_prefill_tokens_np,
             is_prefilling_np=batch_req_state.is_prefilling_np,
             has_prefill=batch_req_state.has_prefill,
-            decode_graph_eligible=batch_req_state.decode_graph_eligible,
+            decode_graph_eligible=(
+                batch_req_state.decode_graph_eligible
+                and not (self.ascend_config.enable_decode_shared_expert_overlap and batch_req_state.has_prefill)
+            ),
             prefill_runs_as_decode_np=batch_req_state.prefill_runs_as_decode_np,
             max_seq_len_np=batch_req_state.max_seq_len_np,
             input_ids=self.input_buffers.input_ids[:num_tokens_after_padding],
@@ -1400,6 +1406,7 @@ class NPUModelRunner(GPUModelRunner):
             # Preserve scheduled query tokens before PIECEWISE graph padding.
             self._preserve_dummy_query_tokens(num_tokens, uniform_decode),
             skip_ring_state_update(skip_ring),
+            override_mrv2_is_decode_batch(bool(uniform_decode)),
             load_balance_ctx,
         ):
             output = super()._dummy_run(

@@ -32,6 +32,7 @@ class MoECommType(Enum):
 
 
 _MRV2_IN_PROFILE_RUN: ContextVar[bool] = ContextVar("_MRV2_IN_PROFILE_RUN", default=False)
+_MRV2_IS_DECODE_BATCH: ContextVar[bool | None] = ContextVar("_MRV2_IS_DECODE_BATCH", default=None)
 
 
 _MEGA_MOE_TOKENS_PER_RANK_LIMIT = 16384
@@ -84,6 +85,68 @@ def get_mrv2_in_profile_run() -> bool:
     return _MRV2_IN_PROFILE_RUN.get()
 
 
+@contextmanager
+def override_mrv2_is_decode_batch(enabled: bool | None):
+    """Scope MRv2's scheduler-derived pure-decode batch marker to one forward."""
+    token = _MRV2_IS_DECODE_BATCH.set(enabled)
+    try:
+        yield
+    finally:
+        _MRV2_IS_DECODE_BATCH.reset(token)
+
+
+def set_mrv2_is_decode_batch(enabled: bool | None) -> None:
+    _MRV2_IS_DECODE_BATCH.set(enabled)
+
+
+def get_mrv2_is_decode_batch() -> bool | None:
+    return _MRV2_IS_DECODE_BATCH.get()
+
+
+def resolve_is_decode_batch(attn_metadata: Any, *, is_decode_batch: bool | None = None) -> bool:
+    """Resolve whether every scheduled request in the current batch is decoding.
+
+    Prefers an explicit caller flag or MRv2's scheduler-derived batch stage
+    (excluding chunked/extended prefills and mixed batches while admitting
+    pure decode and decode-stage speculative verification). Falls back to
+    request-stage metadata on ``attn_metadata`` and fails closed (``False``)
+    when stage information is unavailable.
+    """
+    if is_decode_batch is not None:
+        return bool(is_decode_batch)
+    mrv2_flag = get_mrv2_is_decode_batch()
+    if mrv2_flag is not None:
+        return bool(mrv2_flag)
+    if attn_metadata is None:
+        return False
+    entries = attn_metadata.values() if isinstance(attn_metadata, dict) else (attn_metadata,)
+    saw_pure_decode = False
+    for meta in entries:
+        if meta is None:
+            continue
+        is_prefilling = getattr(meta, "is_prefilling", None)
+        if isinstance(is_prefilling, torch.Tensor) and is_prefilling.device.type == "cpu":
+            num_actual_reqs = getattr(meta, "num_actual_reqs", None)
+            if num_actual_reqs is None:
+                num_actual_reqs = getattr(meta, "num_reqs", None)
+            if num_actual_reqs is None:
+                num_actual_reqs = int(is_prefilling.numel())
+            if num_actual_reqs <= 0:
+                continue
+            if bool(is_prefilling[:num_actual_reqs].any().item()):
+                return False
+            saw_pure_decode = True
+            continue
+        num_prefills = getattr(meta, "num_prefills", None)
+        num_decodes = getattr(meta, "num_decodes", None)
+        if num_prefills is not None and num_decodes is not None:
+            if num_prefills > 0:
+                return False
+            if num_decodes > 0:
+                saw_pure_decode = True
+    return saw_pure_decode
+
+
 def use_cann_megamoe(vllm_config: VllmConfig) -> bool:
     # TODO: drop the EP-size guard when MegaMoe supports larger EP sizes.
     return (
@@ -114,6 +177,7 @@ def set_ascend_forward_context(
     draft_attn_metadatas=None,
     device_metadata_executor=None,
     has_sinks=False,
+    is_decode_batch: bool | None = None,
 ):
     """A context manager that stores the current forward context,
     can be attention metadata, etc.
@@ -164,6 +228,7 @@ def set_ascend_forward_context(
             model_comm_methods[moe_comm_type] if model_comm_methods is not None else get_moe_comm_method(moe_comm_type)
         )
         forward_context.is_decode_only_node = _is_decode_only_node(vllm_config)
+        forward_context.is_decode_batch = resolve_is_decode_batch(attn_metadata, is_decode_batch=is_decode_batch)
         forward_context.use_mega_moe = use_cann_megamoe(vllm_config)
         forward_context.draft_moe_quant_type = draft_moe_quant_type
 
@@ -470,6 +535,7 @@ class _ExtraForwardContextProxy:
         "moe_comm_type",
         "moe_comm_method",
         "is_decode_only_node",
+        "is_decode_batch",
         "use_mega_moe",
         "mmrs_fusion",
         "num_tokens",

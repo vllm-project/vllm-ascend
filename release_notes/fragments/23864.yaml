@@ -1,0 +1,9 @@
+pr: 23864
+entries:
+  - category: performance
+    text: >-
+      Add opt-in AscendConfig.enable_decode_shared_expert_overlap (default False)
+      for MoE models (such as DeepSeek-V4.1-Flash) on Ascend Atlas A3 to overlap
+      decode-stage quantized and BF16 shared-expert MLP compute on the auxiliary
+      stream under ALLGATHER/ALLTOALL while keeping all HCCL collectives on the
+      main stream.
