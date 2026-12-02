@@ -50,7 +50,7 @@ The following table summarizes the hardware-specific configurations.
 | Hardware | Weights and model runner | Colocated deployment | PD deployment and features |
 | --- | --- | --- | --- |
 | A2 | Ascend W4A8 or W8A8; model runner V2 | Two nodes, DP2/TP8/EP16 | Two nodes (W4A8): Prefill DP2/TP1/PCP4 and Decode DP8/TP1; four nodes (W8A8): Prefill DP4/TP4 and Decode DP8/TP2; optional Memcache KV Cache Pool (W4A8). |
-| A3 | Ascend W4A8, INT8 Engram storage; model runner V2 | One node, DP4/TP4 | Two nodes, DP16/TP1 per role; SWA bounded replay and MegaMoE on Prefill; optional Memcache pooling. |
+| A3 | Ascend W4A8, INT8 Engram storage; model runner V2 | One node, DP4/TP4 | Two nodes: Prefill DP4/PCP4/TP1 and Decode DP16/TP1; SWA bounded replay and MegaMoE on Prefill; optional Memcache pooling. |
 | 950DT products | Original MXFP checkpoint; model runner V2 | One node, DP8/TP1/EP8 | Two nodes, DP8/TP1/EP8 per role; SWA bounded replay on Prefill; optional Memcache pooling. |
 
 The A2 configurations in this guide also use W4A8 weights and model runner
@@ -936,8 +936,10 @@ that includes that change to get the optimization with the same serving flags.
 === "A3 series"
 
     This example uses W4A8 weights and model runner V2 on two Atlas 800 A3
-    servers. Both nodes run DP16/PCP1/TP1, with one DP rank per logical device.
-    Mooncake transfers KV cache from the Prefill engines to the Decode engines.
+    servers. The Prefill node runs DP4/PCP4/TP1, and the Decode node runs
+    DP16/TP1. Both layouts consume all 16 logical devices on their respective
+    servers. Mooncake transfers KV cache from the Prefill engines to the Decode
+    engines.
 
     For W8A8 weights, use Prefill DP4/TP4 and Decode DP8/TP2. Adjust the
     launcher and proxy endpoints to match that topology.
@@ -1154,16 +1156,16 @@ that includes that change to get the optimization with the same serving flags.
         }'
     ```
 
-    Start sixteen DP16/PCP1/TP1 Prefill engines. `--dp-address` uses the Prefill node IP.
+    Start four DP4/PCP4/TP1 Prefill engines. `--dp-address` uses the Prefill node IP.
 
     ```shell
     PREFILL_NODE_IP="<PREFILL_NODE_IP>"
 
     python launch_online_dp.py \
-        --dp-size 16 \
+        --dp-size 4 \
         --tp-size 1 \
-        --pcp-size 1 \
-        --dp-size-local 16 \
+        --pcp-size 4 \
+        --dp-size-local 4 \
         --dp-rank-start 0 \
         --dp-address "$PREFILL_NODE_IP" \
         --dp-rpc-port 12321 \
@@ -1268,7 +1270,7 @@ that includes that change to get the optimization with the same serving flags.
     After all Prefill and Decode engines are ready, run the following command
     in a separate Bash terminal on the Prefill node. Set `P_IP` and `D_IP` to
     the actual node IP addresses. This deployment uses the non-layerwise proxy
-    with sixteen endpoints on each node:
+    with four Prefill endpoints and sixteen Decode endpoints:
 
     ```shell
     P_IP="<PREFILL_IP>"
@@ -1279,10 +1281,7 @@ that includes that change to get the optimization with the same serving flags.
         --port 1999 \
         --workers 4 \
         --prefiller-hosts "$P_IP" "$P_IP" "$P_IP" "$P_IP" \
-                          "$P_IP" "$P_IP" "$P_IP" "$P_IP" \
-                          "$P_IP" "$P_IP" "$P_IP" "$P_IP" \
-                          "$P_IP" "$P_IP" "$P_IP" "$P_IP" \
-        --prefiller-ports {7100..7115} \
+        --prefiller-ports {7100..7103} \
         --decoder-hosts "$D_IP" "$D_IP" "$D_IP" "$D_IP" \
                         "$D_IP" "$D_IP" "$D_IP" "$D_IP" \
                         "$D_IP" "$D_IP" "$D_IP" "$D_IP" \
@@ -1304,15 +1303,16 @@ that includes that change to get the optimization with the same serving flags.
     - `VLLM_USE_FASTOKENS=1` enables the fastokens tokenizer backend. Both
       containers must include `fastokens>=0.3.5`.
     - `--data-parallel-size`, `--prefill-context-parallel-size`, and
-      `--tensor-parallel-size` define DP16/PCP1/TP1 on both nodes. The launcher
-      assigns one logical device to each DP rank.
+      `--tensor-parallel-size` define DP4/PCP4/TP1 on Prefill and DP16/PCP1/TP1
+      on Decode. The launcher assigns four logical devices to each Prefill
+      rank and one logical device to each Decode rank.
     - Prefill uses `--swa-bounded-replay` to enable SWA bounded replay and
       `--enforce-eager` to run the target model in eager mode.
     - `--data-parallel-address` and `--data-parallel-rpc-port` coordinate DP ranks
       within one role. Prefill and Decode use their respective node IPs; port
       `12321` can be reused because the roles run on different hosts.
-    - `--vllm-start-port 7100` assigns API ports `7100-7115` on each node.
-      These endpoints must be reachable by the PD proxy.
+    - `--vllm-start-port 7100` assigns API ports `7100-7103` on Prefill and
+      `7100-7115` on Decode. These endpoints must be reachable by the PD proxy.
     - Both roles use `--max-model-len 1048576`. Prefill uses
       `--max-num-batched-tokens 8192` and `--max-num-seqs 16` to favor prompt
       throughput, while Decode uses `432` and `72` respectively to limit the
@@ -2106,7 +2106,7 @@ Check `GET /health` on every backend API endpoint (`7100-7107` on each
     `MultiConnector`.
 
     Use the same W4A8 checkpoint as [Section 5.2](#52-1p1d-pd-disaggregated-deployment). This recipe uses
-    Prefill DP16/PCP1/TP1, Decode DP16/TP1 with a 432-token budget and
+    Prefill DP4/PCP4/TP1, Decode DP16/TP1 with a 432-token budget and
     72 sequences, and `weight_nz_mode: 2` on both roles. Both containers must
     include `fastokens>=0.3.5`.
     The `AscendStoreConnector` child handles pool access. Check connector port allocations
@@ -2333,16 +2333,16 @@ Check `GET /health` on every backend API endpoint (`7100-7107` on each
     ```
 
     Use the PCP-aware launcher from [Section 5.2.1.1](#5211-prepare-the-dp-launcher).
-    Start sixteen DP16/PCP1/TP1 Prefill engines. `--dp-address` uses the Prefill node IP.
+    Start four DP4/PCP4/TP1 Prefill engines. `--dp-address` uses the Prefill node IP.
 
     ```shell
     PREFILL_NODE_IP="<PREFILL_NODE_IP>"
 
     python launch_online_dp.py \
-        --dp-size 16 \
+        --dp-size 4 \
         --tp-size 1 \
-        --pcp-size 1 \
-        --dp-size-local 16 \
+        --pcp-size 4 \
+        --dp-size-local 4 \
         --dp-rank-start 0 \
         --dp-address "$PREFILL_NODE_IP" \
         --dp-rpc-port 12321 \
@@ -2472,7 +2472,7 @@ Check `GET /health` on every backend API endpoint (`7100-7107` on each
     After all Prefill and Decode engines are ready, run the following command
     in a separate Bash terminal on the Prefill node. Set `P_IP` and `D_IP` to
     the actual node IP addresses. This deployment uses the non-layerwise proxy
-    with sixteen endpoints on each node:
+    with four Prefill endpoints and sixteen Decode endpoints:
 
     ```shell
     P_IP="<PREFILL_IP>"
@@ -2483,10 +2483,7 @@ Check `GET /health` on every backend API endpoint (`7100-7107` on each
         --port 1999 \
         --workers 4 \
         --prefiller-hosts "$P_IP" "$P_IP" "$P_IP" "$P_IP" \
-                          "$P_IP" "$P_IP" "$P_IP" "$P_IP" \
-                          "$P_IP" "$P_IP" "$P_IP" "$P_IP" \
-                          "$P_IP" "$P_IP" "$P_IP" "$P_IP" \
-        --prefiller-ports {7100..7115} \
+        --prefiller-ports {7100..7103} \
         --decoder-hosts "$D_IP" "$D_IP" "$D_IP" "$D_IP" \
                         "$D_IP" "$D_IP" "$D_IP" "$D_IP" \
                         "$D_IP" "$D_IP" "$D_IP" "$D_IP" \
@@ -3093,7 +3090,7 @@ The values in [Section 5.1](#51-single-node-colocated-deployment) and [Section 5
 optimal settings. Tune `--max-num-seqs`, `--max-num-batched-tokens`, and
 `--gpu-memory-utilization` together for the target input length, image sizes,
 output length, and concurrency. Keep DP4/TP4 for A3 single-node deployment,
-or DP16/TP1 on both nodes for A3 W4A8 PD deployment, until an
+or Prefill DP4/PCP4/TP1 and Decode DP16/TP1 for A3 W4A8 PD deployment, until an
 alternative configuration has been validated. For A2 PD deployment, keep
 Prefill DP2/TP1/PCP4 with `--max-num-batched-tokens` at `4096`, Prefill KV
 fixed with `--kv-cache-memory-bytes`, and Decode DP8/TP1 with its KV budget
@@ -3104,6 +3101,22 @@ is not validated. For the A2 two-node colocated deployment,
 keep `--gpu-memory-utilization` at `0.9`: each 64GB device already reports
 about 61.4 GiB of HBM in use at that setting, so higher values leave no
 headroom for the KV cache.
+
+### 9.1 Tool-Assisted Tuning with msmodeling
+
+The msmodeling tool (MindStudio-Modeling) optimizes serving and benchmark
+parameters together, combining measured results with knowledge-base experience
+to determine a better parameter set in one run and push performance toward the
+hardware limit.
+For the complete, step-by-step usage guide please refer to
+**[Optix-for-PD-disaggregation](https://gitcode.com/Ascend/msmodeling/blob/master/docs/en/quick_start/optix_agent_pd_disaggregation.md)**.
+
+### 9.2 Peak-Performance Benchmark Configurations
+
+Use the following optional configurations to benchmark peak performance.
+Apply each option to the role and hardware specified below.
+
+#### 9.2.1 Decode lm_head Tensor Parallelism
 
 For peak-performance benchmarking on the A3 Decode node, use four-way tensor
 parallelism for `lm_head`. Merge the following entry into the existing
@@ -3127,16 +3140,7 @@ Use these Decode scheduling limits with the configuration above:
 See [Fine-Grained Tensor Parallelism](../../user_guide/feature_guide/Fine_grained_TP.md)
 for parameter details.
 
-### 9.1 Tool-Assisted Tuning with msmodeling
-
-The msmodeling tool (MindStudio-Modeling) optimizes serving and benchmark
-parameters together, combining measured results with knowledge-base experience
-to determine a better parameter set in one run and push performance toward the
-hardware limit.
-For the complete, step-by-step usage guide please refer to
-**[Optix-for-PD-disaggregation](https://gitcode.com/Ascend/msmodeling/blob/master/docs/en/quick_start/optix_agent_pd_disaggregation.md)**.
-
-### 9.2 Prefill EPLB for Peak-Performance Benchmarking
+#### 9.2.2 Prefill EPLB
 
 Expert parallel load balancing (EPLB) is an optional Prefill configuration for
 short peak-performance benchmarks on A3 and 950DT. Start with the Prefill script
@@ -3171,6 +3175,44 @@ frequent rearrangement during benchmarks. When using EPLB in production, start
 with `window_size: 1000` and `step_interval: 3000` for more stable behavior.
 See [Expert Parallel Load Balancing](../../user_guide/feature_guide/expert_parallelism_load_balancer.md)
 for further tuning guidance.
+
+#### 9.2.3 A3 Prefill DP16
+
+The A3 W4A8 Prefill node supports DP16/PCP1/TP1 for peak-performance
+benchmarks. DP16 can deliver larger gains on long-sequence workloads.
+In our benchmark with 128K-token inputs, Prefill performance improved
+compared with the default DP4/PCP4/TP1 configuration.
+
+Use the A3 Prefill script from [standard 1P1D](#5212-start-the-prefill-node)
+or [Memcache 1P1D](#5322-start-the-prefill-node-with-pooling). Replace its
+Prefill launcher command with the following to start sixteen engines:
+
+```shell
+PREFILL_NODE_IP="<PREFILL_NODE_IP>"
+
+python launch_online_dp.py \
+    --dp-size 16 \
+    --tp-size 1 \
+    --pcp-size 1 \
+    --dp-size-local 16 \
+    --dp-rank-start 0 \
+    --dp-address "$PREFILL_NODE_IP" \
+    --dp-rpc-port 12321 \
+    --vllm-start-port 7100
+```
+
+In the proxy command for [standard 1P1D](#5214-deploy-the-pd-proxy) or
+[Memcache 1P1D](#5324-startup-and-verification), replace the Prefill host and
+port options with the following. Decode uses its existing DP16/TP1 topology
+and endpoints.
+
+```shell
+--prefiller-hosts "$P_IP" "$P_IP" "$P_IP" "$P_IP" \
+                  "$P_IP" "$P_IP" "$P_IP" "$P_IP" \
+                  "$P_IP" "$P_IP" "$P_IP" "$P_IP" \
+                  "$P_IP" "$P_IP" "$P_IP" "$P_IP" \
+--prefiller-ports {7100..7115} \
+```
 
 ## 10 FAQ
 
