@@ -76,7 +76,9 @@ class TestFlaGdnPrefillAdaptor(TestCase):
     """Verify BaseDeviceAdaptor.fla_gdn_prefill forwards the kernel contract."""
 
     def setUp(self):
-        config = patch("vllm_ascend.device.device_op.get_ascend_config", return_value=SimpleNamespace(fla_chunk_size=64))
+        config = patch(
+            "vllm_ascend.device.device_op.get_ascend_config", return_value=SimpleNamespace(fla_chunk_size=64)
+        )
         config.start()
         self.addCleanup(config.stop)
 
