@@ -92,6 +92,13 @@ Environment knobs (all optional, defaults shown in the code):
 - ``DSV41_POOL_ENABLE_EP`` / ``DSV41_POOL_ASYNC_SCHEDULING`` /
   ``DSV41_POOL_ENFORCE_EAGER`` / ``DSV41_POOL_NUM_SPECULATIVE_TOKENS`` /
   ``DSV41_POOL_ADDITIONAL_CONFIG``: engine switches from the model guide.
+- ``QWEN38_POOL_HCCL_IF``: ``1`` (default, the shared Qwen3.8 probe knob)
+  binds ``HCCL_IF_IP`` and the ``*_SOCKET_IFNAME`` trio to the probed
+  business-plane NIC before any engine starts, so a runner whose RoCE
+  environment HIXL's auto-detection cannot use still gets a working endpoint
+  (the 2026-12-02 nightly ``BuildRoceEndpoint`` failure); ``0`` disables the
+  steering, and ``QWEN38_POOL_HCCL_IF_IP`` / ``QWEN38_POOL_HCCL_IFNAME``
+  override the probe.
 - ``DSV41_POOL_DRAM_TIER`` / ``DSV41_POOL_SSD_DRAM_TIER`` /
   ``DSV41_POOL_LOCAL_BUFFER_SIZE`` / ``DSV41_POOL_MASTER_EXTRA_ARGS``:
   Mooncake pool sizing and master flags.
@@ -158,6 +165,14 @@ from tests.e2e.pull_request.kv_pool_watch import (
     extract_pool_answer,
     snapshot_metrics,
 )
+
+# Collective/HIXL NIC steering shared with the Qwen3.8 A2 pool cases: the
+# 2026-12-02 nightly run 46829145690 failed both tiers on a runner whose RoCE
+# environment HIXL's auto-detection could not use (BuildRoceEndpoint failed on
+# phy_device_id 1/2/3/6/7 -> Initialize mooncake failed), so this case binds
+# HCCL_IF_IP and the *_SOCKET_IFNAME trio to the probed business-plane NIC the
+# same way before any engine process is spawned.
+from tests.e2e.pull_request.one_card.kv_pool.kv_pool_helpers import _apply_collective_if_env
 
 # Perf sampling and the between-legs gap live with the case, not in
 # kv_pool_watch: the shared helper stays in sync with the upstream file.
@@ -1294,6 +1309,15 @@ def test_deepseek_v41_flash_kv_pool_ab_a2(backend: str, use_layerwise: bool, tie
         flush=True,
     )
     _preflight(case, use_layerwise=use_layerwise, tier_ssd=tier_ssd)
+
+    # Bind the collective/HIXL NIC before any engine process is spawned: on a
+    # runner whose RoCE environment the HIXL auto-detection cannot use, the
+    # engine aborts with BuildRoceEndpoint failed -> Initialize mooncake
+    # failed (2026-12-02 nightly, run 46829145690, both tiers). The probe
+    # honours an already-exported HCCL_IF_IP pair and leaves the environment
+    # untouched when no business-plane NIC is visible (see its own log lines
+    # for the candidates it saw).
+    _apply_collective_if_env(case)
 
     with _leg(True, backend, use_layerwise, tier_ssd, case) as runner:
         a_state: dict[str, Any] = {"ssd": tier_ssd, "backend": backend}
