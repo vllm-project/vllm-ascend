@@ -277,9 +277,10 @@ class AscendW8A8DynamicFusedMoEMethod(AscendMoEScheme):
         # TODO(zzzzwwjj): Currently, `torch_npu.npu_grouped_matmul_swiglu_quant`
         # can only support weight nz.
         # The cast stays with the branch that consumes the whole tensor. The per-expert
-        # (EPLB) branch below clones first and casts each expert, because clone() only
-        # accepts ND tensors - an internal-format tensor cannot be cloned on Ascend 950
-        # ("current operator ... ::clone do not support internal format").
+        # (EPLB) branch below casts each unbind() slice instead: slicing a tensor that is
+        # already in the internal format and cloning it is rejected on Ascend 950
+        # ("current operator ... ::clone do not support internal format"), and the cast
+        # allocates and copies by itself, so no clone is needed before it.
         nz_weights = self.quant_type == QuantType.W8A8
         if nz_weights and not self.use_expert_weight_list:
             layer.w13_weight.data = torch_npu.npu_format_cast(layer.w13_weight.data, ACL_FORMAT_FRACTAL_NZ)

@@ -318,11 +318,12 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         )
         use_mega_moe = use_cann_megamoe(get_current_vllm_config())
         # The whole-tensor NZ cast stays with the packed int32 path below, where
-        # nothing slices it. The expert-list and MegaMoE branches build their
-        # per-expert lists with unbind()+clone(), and an internal-format tensor
-        # rejects clone() ("...::clone do not support internal format"), so those
-        # two branches clone while the weight is still ND and cast each expert to
-        # FRACTAL_NZ afterwards.
+        # nothing slices it. The expert-list and MegaMoE branches take per-expert
+        # unbind() slices and cast each of them instead: slicing a tensor that is
+        # already in the internal format cannot work, because clone() rejects
+        # internal formats on Ascend 950 ("...::clone do not support internal
+        # format"). The cast allocates and copies on its own, so no clone is
+        # needed before it.
         if self.use_expert_weight_list:
             for tensor_name in tensor_names:
                 tensor = getattr(layer, tensor_name)
