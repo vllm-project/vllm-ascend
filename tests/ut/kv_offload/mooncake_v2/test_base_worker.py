@@ -17,7 +17,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import (
     MooncakeBaseConnectorWorker,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import MooncakeKVConnectorStats
-from vllm_ascend.worker.v2.attn_utils import _reshape_minimax_m3_int8_cache
+from vllm_ascend.worker.v2.attn_utils import _reshape_packed_attention_cache
 
 from .helpers import make_full_spec, make_kv_cache_tensor, make_sfa_indexer_spec, make_sliding_spec
 
@@ -106,7 +106,7 @@ def test_register_kv_caches_uses_config_order_and_publishes_tensor_metadata(monk
     if layout == "C8":
         spec = AscendMiniMaxM3Int8CacheSpec(block_size=32, num_kv_heads=1, head_size=8, dtype=torch.int8)
         raw = torch.empty(2 * spec.page_size_bytes, dtype=torch.int8)
-        caches = _reshape_minimax_m3_int8_cache(raw, spec, 16)
+        caches = _reshape_packed_attention_cache(raw, spec, 16)
         assert caches[2].dtype == torch.float32
         assert caches[2].shape == (4, 1, 16, 1)
         block_shapes, block_lens = [(1, 16, 8), (1, 16, 8), (1, 16, 1)], [128, 128, 64]
