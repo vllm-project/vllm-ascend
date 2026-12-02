@@ -36,6 +36,14 @@ def test_qwen_pooling_classify_correctness() -> None:
         cudagraph_capture_sizes=[4],
     ) as vllm_runner:
         vllm_outputs = vllm_runner.classify(prompts)
+        model_config = vllm_runner.model.llm_engine.model_config
+        print(
+            f"Qwen classification config: dtype={model_config.dtype}, "
+            f"head_dtype={model_config.head_dtype}, pooler={model_config.pooler_config}"
+        )
+
+    print(f"Qwen classification HF probabilities: {hf_outputs!r}")
+    print(f"Qwen classification vLLM probabilities: {vllm_outputs!r}")
 
     for hf_output, vllm_output in zip(hf_outputs, vllm_outputs):
         hf_output = torch.tensor(hf_output)
