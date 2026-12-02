@@ -1,7 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
 """Optional import of a verified MLA basis for one prefill peer."""
 import hashlib
 import json
-import os
 import re
 from pathlib import Path
 
@@ -29,13 +29,13 @@ def checked_basis(directory):
 
 
 class IncomingMLA:
-    def __init__(self, directory, host):
+    def __init__(self, directory, host, backend):
         self.host = host
         self.matrix, self.gamma = checked_basis(Path(directory))
         self.planes = {}
-        self.backend = os.environ.get("GLM_MLA_BACKEND", "cpu")
+        self.backend = backend
         if self.backend not in ("cpu", "npu"):
-            raise ValueError("GLM_MLA_BACKEND must be cpu or npu")
+            raise ValueError("incoming_mla_backend must be cpu or npu")
         self.device_params = {}
 
     def register(self, idx, plane, name, tensor):

@@ -1218,7 +1218,10 @@ class TestCoreFunctionality(unittest.TestCase):
             "model.layers.3.self_attn.indexer.k_cache",
         ]
         for layer_names in ([index_cache_names[0]], [index_cache_names[1]], index_cache_names):
-            with self.subTest(layer_names=layer_names):
+            with (
+                self.subTest(layer_names=layer_names),
+                patch.object(self.thread, "_use_h2h_layout", len(layer_names) > 1),
+            ):
                 self.thread.kv_group2layeridx = {
                     0: (
                         {

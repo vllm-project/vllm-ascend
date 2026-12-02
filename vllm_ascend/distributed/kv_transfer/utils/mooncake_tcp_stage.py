@@ -1,8 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0
 """Host-only Mooncake transport for the packaged Ascend connector's pull API."""
 import ctypes
 import json
 import logging
 import os
+from pathlib import Path
 import threading
 import time
 from multiprocessing.connection import Client, Listener
@@ -39,14 +41,16 @@ class HostStage:
     def __init__(self, hostname, role, options):
         from mooncake.engine import TransferEngine
 
-        self.key = bytes.fromhex(os.environ["GLM_STAGE_KEY"])
+        key_file = options.get("host_tcp_auth_file")
+        key = Path(key_file).read_text(encoding="ascii").strip() if key_file else os.environ.get("GLM_STAGE_KEY", "")
+        self.key = bytes.fromhex(key)
         if len(self.key) != 32:
             raise ValueError("GLM_STAGE_KEY must contain 32 hex-encoded bytes")
         basis = options.get("incoming_mla_basis_dir")
         peer = options.get("incoming_mla_prefill_host")
         if bool(basis) != bool(peer) or (basis and role != "kv_consumer"):
             raise ValueError("Incoming MLA requires both a basis and a prefill host on the consumer")
-        self.incoming_mla = IncomingMLA(basis, peer) if basis else None
+        self.incoming_mla = IncomingMLA(basis, peer, options.get("incoming_mla_backend", "cpu")) if basis else None
         self.host = hostname
         self.device = torch.npu.current_device()
         self.engine = TransferEngine()
