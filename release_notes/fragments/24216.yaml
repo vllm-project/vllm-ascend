@@ -1,0 +1,9 @@
+pr: 24216
+entries:
+  - category: performance
+    text: >-
+      Reduced repeated QSA projection and preparation work for Qwen3.8-Flash-Next
+      through shared capability-gated paths on Ascend A3 and A5. With prefill
+      context parallelism, packed QSA data requires fewer gathers and GDN output
+      uses one combined tensor- and context-parallel reduction instead of two
+      collectives, including for unaligned short batches.
