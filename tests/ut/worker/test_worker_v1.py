@@ -2106,6 +2106,14 @@ class TestNPUWorker(TestBase):
             # Create mock kv_cache_config
             mock_kv_cache_config = MagicMock()
             mock_kv_cache_config.needs_kv_cache_zeroing = False
+            mock_kv_cache_config.hash_block_size = 128
+            mock_kv_cache_config.cache_hit_alignment_tokens = 128
+
+            def check_resolved_metadata(*args, **kwargs):
+                assert worker.vllm_config.cache_config.hash_block_size == 128
+                assert worker.vllm_config.cache_config.cache_hit_alignment_tokens == 128
+
+            worker.model_runner.initialize_kv_cache.side_effect = check_resolved_metadata
 
             # Test initialize_from_config
             worker.initialize_from_config(mock_kv_cache_config)
