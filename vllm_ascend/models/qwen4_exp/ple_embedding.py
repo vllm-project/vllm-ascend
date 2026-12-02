@@ -18,6 +18,8 @@ from vllm.distributed.parallel_state import in_the_same_node_as
 from vllm.logger import logger
 from vllm.models.qwen4_exp.common.ngram_embedding import Qwen4ExpPLEEmbedding, Qwen4ExpPLEPinnedHostEmbedding
 
+from vllm_ascend.device.device_op import ACL_HOST_REG_MAPPED, ACL_HOST_REG_PINNED
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.deepseek_v41.engram.npu import (
     CHUNK_ROWS,
     HostUvaBuffer,
@@ -31,6 +33,18 @@ from vllm_ascend.models.qwen4_exp.ple_quant import AscendPLEQuantizedEmbeddingMe
 from vllm_ascend.ops.triton.qwen4_exp import ple_lookup, ple_lookup_quantized
 
 GIB = 1 << 30
+
+
+def _register_ple_host_range(lib, address, size, flags):
+    rc = lib.aclrtHostRegisterV2(address, size, flags)
+    if (
+        rc == 107000
+        and flags == (ACL_HOST_REG_MAPPED | ACL_HOST_REG_PINNED)
+        and get_current_hardware_profile().supports(HardwareCapability.QWEN4EXP_PLE_MAPPED_RETRY)
+    ):
+        # CANN on A3 can reject PINNED for large PLE host tables.
+        return lib.aclrtHostRegisterV2(address, size, ACL_HOST_REG_MAPPED)
+    return rc
 
 
 class PLECheckpoint:
@@ -395,10 +409,23 @@ class AscendPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
             return torch.zeros((num_embeddings, embedding_dim), dtype=dtype, device=device)
         table: HostUvaBuffer | SharedUvaBuffer
         if self._shared_group is None:
-            table = HostUvaBuffer((num_embeddings, embedding_dim), dtype, device, "_host_table", self)
+            table = HostUvaBuffer(
+                (num_embeddings, embedding_dim),
+                dtype,
+                device,
+                "_host_table",
+                self,
+                register_host=_register_ple_host_range,
+            )
         else:
             table = SharedUvaBuffer(
-                (num_embeddings, embedding_dim), dtype, device, self._shared_group, "_host_table", self
+                (num_embeddings, embedding_dim),
+                dtype,
+                device,
+                self._shared_group,
+                "_host_table",
+                self,
+                register_host=_register_ple_host_range,
             )
         self._host_table = table
         tensor = table.tensor

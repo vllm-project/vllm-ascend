@@ -14,10 +14,10 @@
 
 """Ascend wrappers for the upstream Qwen4Exp model implementation."""
 
-import gc
 import itertools
 import weakref
 from collections.abc import Callable
+from functools import partial
 from itertools import islice
 from typing import TYPE_CHECKING
 
@@ -57,7 +57,7 @@ from vllm_ascend.ops.triton.qwen4_exp.hc import (
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
 
 from . import ple_embedding  # noqa: F401 - register the OOT host embedding before model construction
-from .capabilities import use_fast_mtp_hidden_buffer, use_qwen4exp_lmhead_nz
+from .capabilities import use_fast_mtp_hidden_buffer, use_fused_shared_gate_quant, use_qwen4exp_lmhead_nz
 from .hc_fused import AscendTextGatedResidual, prepare_model_textgr_weights
 from .ple import AscendPCPPLELayer, patch_upstream_ple_short_conv
 from .ple_embedding import ExternalPLEWeightsMixin, shared_ple_config
@@ -99,21 +99,42 @@ upstream_model.Qwen4ExpQSAAttention = AscendQwen4ExpQSAAttention
 upstream_model.GatedResidual = AscendTextGatedResidual
 
 
+def _prepare_fused_gate_quant(expert_gate, hidden_states: torch.Tensor):
+    from vllm_ascend.ops.triton.qwen4_exp.moe_gate_add import can_fuse_dynamic_quant_and_gate
+
+    weight = getattr(expert_gate, "weight", None)
+    if (
+        expert_gate.bias is not None
+        or getattr(expert_gate, "quant_config", None) is not None
+        or not isinstance(weight, torch.Tensor)
+        or not can_fuse_dynamic_quant_and_gate(hidden_states, weight)
+    ):
+        return None
+    return torch.ops.vllm.ascend_dynamic_quant_and_gate(hidden_states, weight)
+
+
+class AscendQwen4ExpSparseMoeBlock(upstream_model.Qwen4ExpSparseMoeBlock):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if self.shared_expert is not None and use_fused_shared_gate_quant():
+            self.shared_expert.prepare_fused_gate_quant = partial(_prepare_fused_gate_quant, self.shared_expert_gate)
+
+
+upstream_model.Qwen4ExpSparseMoeBlock = AscendQwen4ExpSparseMoeBlock
+
+
 _NEXT_MTP_BUFFER_ID = itertools.count(1)
-_MTP_BUFFER_HOLDERS: dict[int, weakref.ReferenceType[object]] = {}
+_MTP_BUFFER_HOLDERS: weakref.WeakValueDictionary[int, object] = weakref.WeakValueDictionary()
 
 
 def register_mtp_buffer_holder(holder: object) -> int:
     buffer_id = next(_NEXT_MTP_BUFFER_ID)
-    _MTP_BUFFER_HOLDERS[buffer_id] = weakref.ref(holder)
+    _MTP_BUFFER_HOLDERS[buffer_id] = holder
     return buffer_id
 
 
 def _resolve_mtp_hidden_buffer(buffer_id: int) -> torch.Tensor | None:
-    ref = _MTP_BUFFER_HOLDERS.get(int(buffer_id))
-    holder = None if ref is None else ref()
-    if holder is None:
-        return None
+    holder = _MTP_BUFFER_HOLDERS.get(buffer_id)
     return getattr(holder, "_mtp_hidden_buffer", None)
 
 
@@ -126,16 +147,14 @@ def _unpack_or_record_mtp_hidden_op(
     """Write live MTP multi-stream rows into _mtp_hidden_buffer without AOT slice_scatter."""
     buf = _resolve_mtp_hidden_buffer(buffer_id)
     if multi_hidden is None:
-        sample_out = packed_or_sample[:, :hidden_size].contiguous()
-        num_tokens = packed_or_sample.shape[0]
-        if buf is not None and num_tokens > 0:
-            buf[:num_tokens].copy_(packed_or_sample[:, hidden_size:])
-        return sample_out
-    sample_out = packed_or_sample.clone()
-    num_tokens = multi_hidden.shape[0]
-    if buf is not None and num_tokens > 0:
-        buf[:num_tokens].copy_(multi_hidden)
-    return sample_out
+        sample = packed_or_sample[:, :hidden_size]
+        multi_hidden = packed_or_sample[:, hidden_size:]
+    else:
+        sample = packed_or_sample
+    if buf is not None:
+        buf[: multi_hidden.shape[0]].copy_(multi_hidden)
+    # The op schema requires a fresh output even when a one-row slice is contiguous.
+    return sample.clone(memory_format=torch.contiguous_format)
 
 
 def _unpack_or_record_mtp_hidden_fake(
@@ -202,19 +221,8 @@ def prepare_qwen4_exp_lm_head_nz(model: torch.nn.Module) -> bool:
         return False
     if torch_npu.get_npu_format(nz_weight) != ACL_FORMAT_FRACTAL_NZ:
         return False
-    nbytes = nz_weight.untyped_storage().nbytes()
-    lm_head.weight = torch.nn.Parameter(nz_weight, requires_grad=False)
-    del weight
-    gc.collect()
-    empty_cache = getattr(getattr(torch, "npu", None), "empty_cache", None)
-    if callable(empty_cache):
-        empty_cache()
-    logger.info(
-        "Converted %s lm_head weight %s in-place to FRACTAL_NZ (%d bytes, +0 extra HBM)",
-        type(model).__name__,
-        tuple(nz_weight.shape),
-        nbytes,
-    )
+    # Keep the parameter identity and any weight-loader attributes.
+    weight.data = nz_weight
     return True
 
 
@@ -251,6 +259,9 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel):
         with share_target_topk_buffers(self._share_qsa_topk_buffers):
             super().__init__(vllm_config=vllm_config, prefix=prefix)
         self._mtp_buffer_id = register_mtp_buffer_holder(self)
+        self._fast_mtp_hidden_buffer = (
+            getattr(self, "_mtp_hidden_buffer", None) is not None and use_fast_mtp_hidden_buffer()
+        )
         if use_pcp:
             from vllm_ascend.attention.gdn import shard_gdn_heads_over_pcp
 
@@ -317,7 +328,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel):
                 {**intermediate_tensors.tensors, "hidden_states": sp_shard(hidden_states_in)}
             )
 
-        if self._mtp_hidden_buffer is None or not pp_group.is_last_rank or not use_fast_mtp_hidden_buffer():
+        if self._mtp_hidden_buffer is None or not pp_group.is_last_rank or not self._fast_mtp_hidden_buffer:
             output = super().forward(
                 input_ids,
                 positions,

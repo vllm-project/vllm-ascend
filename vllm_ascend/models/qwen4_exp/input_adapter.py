@@ -354,7 +354,7 @@ class Qwen4ExpPreparedInputAdapter:
         full_graph: bool,
         prepared_this_step: dict[tuple[object, ...], torch.Tensor],
     ) -> None:
-        from .capabilities import use_fused_step_metadata
+        from vllm_ascend.models.qwen4_exp.capabilities import use_fused_step_metadata
 
         live_rows = int(main.num_actual_tokens)
         rows = int(raw.token_to_req.shape[0]) if full_graph else live_rows
@@ -379,7 +379,7 @@ class Qwen4ExpPreparedInputAdapter:
         if prepared is not None:
             main.qsa_gbsa_metadata = prepared
             return
-        if use_fused_step_metadata():
+        if positions.device.type == "npu" and use_fused_step_metadata():
             from vllm_ascend.ops.triton.qwen4_exp.qsa_metadata import prepare_gbsa_visible_and_counts
 
             visible, sparse_count, sparse_idx, cu_q = self._get_gbsa_scratch(

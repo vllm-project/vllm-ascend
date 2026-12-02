@@ -19,18 +19,19 @@ from typing import Any
 import regex as re
 import torch
 from vllm.config import VllmConfig
-from vllm.distributed import get_pp_group, tensor_model_parallel_all_gather
+from vllm.distributed import get_pp_group, get_tp_group, tensor_model_parallel_all_gather
 from vllm.model_executor.models.config import _strip_qwen4_exp_mrope
 from vllm.models.qwen4_exp.amd import mtp as upstream_mtp
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.config import iter_rope_parameters
 
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
+from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
 
 # Import the target wrapper first so the upstream decoder resolves Ascend QSA
 # and HyperConnection components before the MTP module is initialized.
 from . import model as _model  # noqa: F401
-from .capabilities import use_fused_mtp_entry
+from .capabilities import use_fused_mtp_entry, use_mtp_local_argmax
 from .model import prepare_qwen4_exp_lm_head_nz
 
 _MTP_LAYER_PREFIX = re.compile(r"^mtp\.layers\.(\d+)(?=\.)")
@@ -173,8 +174,13 @@ upstream_mtp._make_draft_vllm_config = _make_draft_vllm_config
 class AscendQwen4ExpMultiTokenPredictor(upstream_mtp.Qwen4ExpMultiTokenPredictor):
     """Qwen4Exp predictor adapted to Ascend's local PP drafter layout."""
 
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        super().__init__(vllm_config=vllm_config, prefix=prefix)
+        # Direct quant_method.apply bypasses LoRA linear wrappers.
+        self._fuse_mtp_entry = vllm_config.lora_config is None and use_fused_mtp_entry()
+
     def _can_fuse_entry_all_gather(self) -> bool:
-        if not use_fused_mtp_entry():
+        if not self._fuse_mtp_entry:
             return False
         fc_emb = getattr(self, "fc_embedding", None)
         fc_hid = getattr(self, "fc_hidden", None)
@@ -210,7 +216,7 @@ class AscendQwen4ExpMultiTokenPredictor(upstream_mtp.Qwen4ExpMultiTokenPredictor
                 self.fc_hidden,
                 normed_hid.reshape(num_tokens * hc_count, hidden_size),
                 bias=None,
-            ).view(num_tokens, hc_count, -1)
+            ).view(num_tokens, hc_count, emb_local.shape[-1])
             # AllGather along shard columns is linear with respect to elementwise
             # addition: AG(E_r) + AG(H_{r,b}) == AG(E_r + H_{r,b}) (0 ULP exact).
             local_combined = emb_local.unsqueeze(1) + hid_local
@@ -300,14 +306,52 @@ class AscendQwen4ExpMTP(upstream_mtp.Qwen4ExpMTP):
         prepare_model_textgr_weights(self)
         prepare_qwen4_exp_lm_head_nz(self)
 
-    def get_top_tokens(
-        self,
-        hidden_states: torch.Tensor,
-        spec_step_idx: int = 0,
-    ) -> torch.Tensor:
-        """Greedy draft token ids via per-rank argmax over the vocab shard."""
+    @property
+    def prefers_local_argmax_reduction(self) -> bool:
+        return use_mtp_local_argmax() and self.lm_head.parallel_mode is VocabParallelMode.STANDARD
+
+    def get_top_tokens(self, hidden_states: torch.Tensor, spec_step_idx: int = 0) -> torch.Tensor:
+        """Greedy Qwen draft token IDs using the standard TP vocabulary shards."""
         del spec_step_idx
-        return self.logits_processor.get_top_tokens(self.lm_head, hidden_states)
+        lm_head = self.lm_head
+        processor = self.logits_processor
+        if lm_head.parallel_mode is not VocabParallelMode.STANDARD:
+            logits = self.compute_logits(hidden_states)
+            assert logits is not None
+            return logits.argmax(dim=-1)
+        if processor.scale <= 0:
+            raise ValueError("Local argmax requires positive logit scaling")
+        rows = hidden_states.shape[0]
+        if rows == 0:
+            return torch.empty((0,), dtype=torch.int64, device=hidden_states.device)
+
+        logits = processor._apply_head(lm_head, hidden_states, None)
+        if processor.soft_cap is not None:
+            logits = torch.tanh(logits / processor.soft_cap) * processor.soft_cap
+        if processor.scale != 1.0:
+            logits = logits * processor.scale
+        processor._mask_outside_vocab(logits, lm_head)
+
+        # Use torch.argmax (ArgMaxV2 on AIV, deterministic lowest-index tie-break)
+        # + 1D index_select (GatherV2 on AIV) to avoid CANN torch.gather / max(dim) issues.
+        local_max_indices = torch.argmax(logits, dim=-1).to(torch.int64)
+        vocab_start = int(lm_head.shard_indices.org_vocab_start_index)
+        global_indices = local_max_indices + vocab_start
+        tp_size = int(lm_head.tp_size)
+        if tp_size <= 1:
+            return global_indices
+
+        row_offsets = torch.arange(rows, device=logits.device, dtype=torch.int64) * logits.shape[-1]
+        local_max_vals = logits.reshape(-1).index_select(0, row_offsets + local_max_indices).float()
+        local_pair = torch.stack([local_max_vals, global_indices.float()], dim=-1)
+        gathered = get_tp_group().all_gather(local_pair, dim=-1).view(rows, tp_size, 2)
+        vals = gathered[:, :, 0]
+        idxs = gathered[:, :, 1].to(torch.int64)
+        if tp_size == 2:
+            return torch.where(vals[:, 0] >= vals[:, 1], idxs[:, 0], idxs[:, 1])
+        best_rank = torch.argmax(vals, dim=-1).to(torch.int64)
+        pair_offsets = torch.arange(rows, device=logits.device, dtype=torch.int64) * tp_size
+        return idxs.reshape(-1).index_select(0, pair_offsets + best_rank)
 
     def embed_input_ids(
         self,

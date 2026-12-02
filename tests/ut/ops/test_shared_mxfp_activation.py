@@ -127,7 +127,9 @@ class TestSharedMXFPActivation(unittest.TestCase):
         self.executor._prepare_linear_input_for_overlap.assert_called_once_with(
             self.executor.layer.gate_up_proj, "input"
         )
-        prepared_execution = SimpleNamespace(hidden_states="input", gate_up_input=result, local_dp_metadata=None)
+        prepared_execution = SimpleNamespace(
+            hidden_states="input", gate_up_input=result, local_dp_metadata=None, gate_out=None
+        )
         submitted = self.executor.enqueue_gate_up_after_router(prepared_execution, "router")
         self.executor._wait_for_milestone.assert_called_once_with("router", "router_output_ready")
         self.executor.part1.assert_called_once_with(prepared_input)

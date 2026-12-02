@@ -281,7 +281,8 @@ def test_host_constructor_preserves_partial_quantized_buffers(monkeypatch, mxfp8
 
     owners = {}
 
-    def allocate(shape, dtype, device, buffer_name, module):
+    def allocate(shape, dtype, device, buffer_name, module, *, register_host):
+        assert register_host is ple_embedding._register_ple_host_range
         assert buffer_name == "_host_table" and dtype == method.weight_dtype
         assert isinstance(module, nn.Module)
         owner = Mock(tensor=torch.empty(shape, dtype=dtype))
@@ -333,7 +334,8 @@ def test_quantized_host_registers_only_code_pointers(monkeypatch, mxfp8, shared)
     layer._shared_group = SimpleNamespace(rank_in_group=0, cpu_group=object()) if shared else None
     allocations: list[SimpleNamespace] = []
 
-    def allocate(shape, dtype, device, *args):
+    def allocate(shape, dtype, device, *args, register_host):
+        assert register_host is ple_embedding._register_ple_host_range
         if shared:
             group, buffer_name, owner = args
             assert group is layer._shared_group
@@ -362,3 +364,30 @@ def test_quantized_host_registers_only_code_pointers(monkeypatch, mxfp8, shared)
     assert layer._host_table is allocations[0]
     assert not layer.state_dict()
     assert barrier.call_count == (1 if shared else 0)
+
+
+@pytest.mark.parametrize(
+    "family,rc,pinned,retry",
+    [
+        ("A3", 107000, True, True),
+        ("A3", 107000, False, False),
+        ("A3", 123, True, False),
+        ("A3", 0, True, False),
+        ("A2", 107000, True, False),
+    ],
+)
+def test_ple_host_register_retry(monkeypatch, family, rc, pinned, retry):
+    from vllm_ascend.device.hardware import AscendDeviceType
+    from vllm_ascend.device.hardware_profile import get_hardware_profile
+    from vllm_ascend.models.qwen4_exp import ple_embedding as ple
+
+    monkeypatch.setattr(ple, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType[family]))
+    lib = Mock()
+    lib.aclrtHostRegisterV2.side_effect = [rc, 42]
+    flags = ple.ACL_HOST_REG_MAPPED | (ple.ACL_HOST_REG_PINNED if pinned else 0)
+    actual = ple._register_ple_host_range(lib, 1234, 256, flags)
+    assert actual == (42 if retry else rc)
+    calls = [(1234, 256, flags)]
+    if retry:
+        calls.append((1234, 256, ple.ACL_HOST_REG_MAPPED))
+    assert [call.args for call in lib.aclrtHostRegisterV2.call_args_list] == calls

@@ -808,9 +808,17 @@ def _ascend_build_qsa_metadata(
     k_work_metadata_buffer: torch.Tensor | None = None,
     request_capacity: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    from vllm_ascend.ops.triton.qwen4_exp.qsa_metadata import build_qsa_metadata_ascend
+    from vllm.triton_utils import HAS_TRITON
 
-    return build_qsa_metadata_ascend(
+    from .capabilities import use_fused_step_metadata
+
+    builder = _upstream_build_qsa_metadata_torch
+    if token_to_req_buffer.device.type == "npu" and HAS_TRITON and use_fused_step_metadata():
+        from vllm_ascend.ops.triton.qwen4_exp.qsa_metadata import build_qsa_metadata_ascend
+
+        builder = build_qsa_metadata_ascend
+
+    return builder(
         common_attn_metadata,
         token_to_req_buffer,
         logical_positions_buffer,
@@ -821,7 +829,6 @@ def _ascend_build_qsa_metadata(
         circular_buffer_size=circular_buffer_size,
         k_work_metadata_buffer=k_work_metadata_buffer,
         request_capacity=request_capacity,
-        fallback_fn=_upstream_build_qsa_metadata_torch,
     )
 
 

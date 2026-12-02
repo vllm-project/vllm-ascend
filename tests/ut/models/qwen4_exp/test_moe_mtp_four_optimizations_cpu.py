@@ -3,75 +3,14 @@
 
 from __future__ import annotations
 
-import ast
-import importlib.util
 import math
-import sys
-import types
-from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-
-REPO_ROOT = Path(__file__).resolve().parents[4]
-
-
-def _ensure_lightweight_vllm_ascend_pkg() -> None:
-    """Allow importing pure-Python/Triton submodules on no-driver CPU hosts."""
-    if "vllm_ascend" in sys.modules:
-        return
-    pkg = types.ModuleType("vllm_ascend")
-    pkg.__path__ = [str(REPO_ROOT / "vllm_ascend")]
-    sys.modules["vllm_ascend"] = pkg
-
-    for sub in (
-        "vllm_ascend.models",
-        "vllm_ascend.models.qwen4_exp",
-        "vllm_ascend.ops",
-        "vllm_ascend.ops.triton",
-        "vllm_ascend.ops.triton.qwen4_exp",
-    ):
-        mod = types.ModuleType(sub)
-        rel = sub.replace(".", "/")
-        mod.__path__ = [str(REPO_ROOT / rel)]
-        sys.modules[sub] = mod
-
-    if "vllm_ascend.device" not in sys.modules:
-        dev_pkg = types.ModuleType("vllm_ascend.device")
-        dev_pkg.__path__ = [str(REPO_ROOT / "vllm_ascend/device")]
-        sys.modules["vllm_ascend.device"] = dev_pkg
-        spec = importlib.util.spec_from_file_location(
-            "vllm_ascend.device.hardware_profile",
-            REPO_ROOT / "vllm_ascend/device/hardware_profile.py",
-        )
-        assert spec is not None and spec.loader is not None
-        hp_mod = importlib.util.module_from_spec(spec)
-        sys.modules["vllm_ascend.device.hardware_profile"] = hp_mod
-        try:
-            spec.loader.exec_module(hp_mod)
-        except Exception:
-
-            class _DummyCap:
-                QWEN4EXP_QSA_HOTPATH = "qsa"
-
-            hp_mod.HardwareCapability = _DummyCap  # type: ignore[attr-defined]
-            hp_mod.get_current_hardware_profile = lambda: SimpleNamespace(supports=lambda _: True)  # type: ignore[attr-defined]
-
-
-def _load_module(mod_name: str, rel_path: str):
-    _ensure_lightweight_vllm_ascend_pkg()
-    if mod_name in sys.modules:
-        return sys.modules[mod_name]
-    spec = importlib.util.spec_from_file_location(mod_name, REPO_ROOT / rel_path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[mod_name] = mod
-    spec.loader.exec_module(mod)
-    return mod
-
 
 # ---------------------------------------------------------------------------
 # Item 1: MoE Shared-Expert Fused Dynamic-Quant + Gate Dot-Product
@@ -82,10 +21,8 @@ def _load_module(mod_name: str, rel_path: str):
 @pytest.mark.parametrize("width", [512, 2560])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_item1_dynamic_quant_and_gate_numerical_parity(rows: int, width: int, dtype: torch.dtype):
-    moe_gate_add = _load_module(
-        "vllm_ascend.ops.triton.qwen4_exp.moe_gate_add",
-        "vllm_ascend/ops/triton/qwen4_exp/moe_gate_add.py",
-    )
+    from vllm_ascend.ops.triton.qwen4_exp import moe_gate_add
+
     torch.manual_seed(42 + rows + width)
     x = (torch.randn((rows, width), dtype=torch.float32) * 3.0).to(dtype)
     if rows >= 2:
@@ -111,10 +48,8 @@ def test_item1_dynamic_quant_and_gate_numerical_parity(rows: int, width: int, dt
 
 
 def test_item1_dynamic_quant_and_gate_eligibility_guards():
-    moe_gate_add = _load_module(
-        "vllm_ascend.ops.triton.qwen4_exp.moe_gate_add",
-        "vllm_ascend/ops/triton/qwen4_exp/moe_gate_add.py",
-    )
+    from vllm_ascend.ops.triton.qwen4_exp import moe_gate_add
+
     w = torch.ones((1, 2560), dtype=torch.bfloat16)
     assert not moe_gate_add.can_fuse_dynamic_quant_and_gate(torch.ones((0, 2560), dtype=torch.bfloat16), w)
     assert not moe_gate_add.can_fuse_dynamic_quant_and_gate(torch.ones((513, 2560), dtype=torch.bfloat16), w)
@@ -128,90 +63,41 @@ def test_item1_dynamic_quant_and_gate_eligibility_guards():
     )
 
 
-def test_item1_shared_experts_precomputed_gate_skips_trailing_linear(monkeypatch):
-    _load_module("vllm_ascend.models.qwen4_exp.capabilities", "vllm_ascend/models/qwen4_exp/capabilities.py")
-    _load_module(
-        "vllm_ascend.ops.triton.qwen4_exp.moe_gate_add",
-        "vllm_ascend/ops/triton/qwen4_exp/moe_gate_add.py",
+@pytest.mark.parametrize(
+    "opt_in,lora,fused_path,eligible",
+    [
+        (False, False, True, True),
+        (True, True, True, True),
+        (True, False, False, True),
+        (True, False, True, False),
+        (True, False, True, True),
+    ],
+)
+def test_shared_gate_only_runs_for_eligible_opted_in_layers(monkeypatch, opt_in, lora, fused_path, eligible):
+    from vllm_ascend.ops.fused_moe import shared_experts as shared
+
+    x = torch.ones(1, 512)
+    gate = torch.zeros(1, 1)
+    prepare = Mock(return_value=(x.to(torch.int8), torch.ones(1), gate) if eligible else None)
+    paths = shared.SharedExpertMLPPath
+    executor = SimpleNamespace(
+        layer=SimpleNamespace(prepare_fused_gate_quant=prepare) if opt_in else SimpleNamespace(),
+        _select_mlp_path=lambda: paths.A8_INT_FUSED if fused_path else paths.LINEAR_WRAPPER,
+        lora_context=lora,
+        _prepare_gate_up_input=Mock(return_value=x),
     )
-    src_path = REPO_ROOT / "vllm_ascend/ops/fused_moe/shared_experts.py"
-    tree = ast.parse(src_path.read_text(encoding="utf-8"), filename=str(src_path))
-    cls_node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "AscendSharedExperts")
-    wanted_methods = {
-        "_should_precompute_expert_gate",
-        "_can_fuse_shared_gate_quant",
-        "_prepare_gate_up_input_and_gate",
-        "_apply_output_gate",
-    }
-    methods = [n for n in cls_node.body if isinstance(n, ast.FunctionDef) and n.name in wanted_methods]
-    mod_ast = ast.Module(body=methods, type_ignores=[])
-    ns: dict[str, object] = {
-        "torch": torch,
-        "F": F,
-        "LinearInput": object,
-        "PendingRoutedOutput": object,
-        "SharedExpertMLPPath": SimpleNamespace(A8_INT_FUSED="A8_INT_FUSED", LINEAR_WRAPPER="LINEAR_WRAPPER"),
-        "has_lora": lambda _: False,
-    }
-    exec(compile(mod_ast, str(src_path), "exec"), ns)
-
-    gate_calls = 0
-    gate_w = torch.randn((1, 2560), dtype=torch.bfloat16) * 0.1
-
-    class _DummyGate:
-        weight = gate_w
-        bias = None
-        quant_config = None
-
-        def __call__(self, x):
-            nonlocal gate_calls
-            gate_calls += 1
-            return F.linear(x.float(), gate_w.float()).to(x.dtype), None
-
-    class _DummySharedExperts:
-        _should_precompute_expert_gate = ns["_should_precompute_expert_gate"]
-        _can_fuse_shared_gate_quant = ns["_can_fuse_shared_gate_quant"]
-        _prepare_gate_up_input_and_gate = ns["_prepare_gate_up_input_and_gate"]
-        _apply_output_gate = ns["_apply_output_gate"]
-
-        def __init__(self):
-            self.layer = SimpleNamespace(expert_gate=_DummyGate())
-            self.lora_context = None
-
-        def _select_mlp_path(self):
-            return ns["SharedExpertMLPPath"].A8_INT_FUSED
-
-        def _prepare_gate_up_input(self, h):
-            return (h.to(torch.int8), torch.ones(h.shape[0]))
-
-    dummy_self = _DummySharedExperts()
-
-    x = torch.randn((40, 2560), dtype=torch.bfloat16)
-    shared_out = torch.randn((40, 2560), dtype=torch.bfloat16)
-
-    monkeypatch.setenv("VLLM_ASCEND_FUSED_SHARED_GATE_QUANT", "1")
-    (q, scale), pre_gate = dummy_self._prepare_gate_up_input_and_gate(x)
-    assert pre_gate is not None and gate_calls == 0
-    combined = dummy_self._apply_output_gate(
-        x,
-        shared_out,
-        precomputed_gate=pre_gate,
-    )
-    assert gate_calls == 0
-    expected = F.sigmoid(F.linear(x.float(), gate_w.float()).to(x.dtype)) * shared_out
-    assert torch.equal(combined, expected)
-
-    # Toggle env flag OFF -> falls back to trailing expert_gate call.
-    monkeypatch.setenv("VLLM_ASCEND_FUSED_SHARED_GATE_QUANT", "0")
-    _, pre_gate_off = dummy_self._prepare_gate_up_input_and_gate(x)
-    assert pre_gate_off is None
-    combined_off = dummy_self._apply_output_gate(
-        x,
-        shared_out,
-        precomputed_gate=pre_gate_off,
-    )
-    assert gate_calls == 1
-    assert torch.equal(combined_off, expected)
+    monkeypatch.setattr(shared, "has_lora", bool)
+    _, gate_out = shared.AscendSharedExperts._prepare_gate_up_input_and_gate(executor, x)
+    if opt_in and not lora and fused_path:
+        prepare.assert_called_once_with(x)
+    else:
+        prepare.assert_not_called()
+    if opt_in and not lora and fused_path and eligible:
+        assert gate_out is gate
+        executor._prepare_gate_up_input.assert_not_called()
+    else:
+        assert gate_out is None
+        executor._prepare_gate_up_input.assert_called_once_with(x)
 
 
 # ---------------------------------------------------------------------------
@@ -220,47 +106,17 @@ def test_item1_shared_experts_precomputed_gate_skips_trailing_linear(monkeypatch
 
 
 def test_item4_mtp_hidden_buffer_custom_op_eliminates_slice_scatter_in_dynamo():
-    from vllm.utils.torch_utils import direct_register_custom_op
+    from vllm_ascend.models.qwen4_exp.model import _unpack_or_record_mtp_hidden_op, register_mtp_buffer_holder
 
-    src_path = REPO_ROOT / "vllm_ascend/models/qwen4_exp/model.py"
-    tree = ast.parse(src_path.read_text(encoding="utf-8"), filename=str(src_path))
-    wanted = {
-        "register_mtp_buffer_holder",
-        "_resolve_mtp_hidden_buffer",
-        "_unpack_or_record_mtp_hidden_op",
-        "_unpack_or_record_mtp_hidden_fake",
-    }
-    selected = []
-    for node in tree.body:
-        is_target_fn = isinstance(node, ast.FunctionDef) and node.name in wanted
-        is_target_assign = isinstance(node, ast.Assign) and any(
-            isinstance(t, ast.Name) and t.id in ("_NEXT_MTP_BUFFER_ID", "_MTP_BUFFER_HOLDERS") for t in node.targets
-        )
-        is_target_ann = (
-            isinstance(node, ast.AnnAssign)
-            and isinstance(node.target, ast.Name)
-            and node.target.id == "_MTP_BUFFER_HOLDERS"
-        )
-        if is_target_fn or is_target_assign or is_target_ann:
-            selected.append(node)
-    import itertools
-    import weakref
-
-    ns: dict[str, object] = {"torch": torch, "itertools": itertools, "weakref": weakref}
-    exec(compile(ast.Module(body=selected, type_ignores=[]), str(src_path), "exec"), ns)
-    if not hasattr(torch.ops.vllm, "qwen4_exp_unpack_or_record_mtp_hidden"):
-        direct_register_custom_op(
-            op_name="qwen4_exp_unpack_or_record_mtp_hidden",
-            op_func=ns["_unpack_or_record_mtp_hidden_op"],
-            fake_impl=ns["_unpack_or_record_mtp_hidden_fake"],
-            mutates_args=[],
-        )
+    lib = torch.library.Library("vllm", "FRAGMENT")
+    if not torch._C._dispatch_has_kernel_for_dispatch_key("vllm::qwen4_exp_unpack_or_record_mtp_hidden", "CPU"):
+        lib.impl("qwen4_exp_unpack_or_record_mtp_hidden", _unpack_or_record_mtp_hidden_op, "CPU")
 
     class _ToyModel(nn.Module):
         def __init__(self) -> None:
             super().__init__()
             self._mtp_hidden_buffer = torch.zeros((8192, 10240), dtype=torch.bfloat16)
-            self._mtp_buffer_id = ns["register_mtp_buffer_holder"](self)
+            self._mtp_buffer_id = register_mtp_buffer_holder(self)
 
         def forward(self, packed: torch.Tensor) -> torch.Tensor:
             return torch.ops.vllm.qwen4_exp_unpack_or_record_mtp_hidden(packed, None, 2560, self._mtp_buffer_id)
@@ -274,10 +130,11 @@ def test_item4_mtp_hidden_buffer_custom_op_eliminates_slice_scatter_in_dynamo():
         return gm.forward
 
     compiled = torch.compile(model, backend=_inspecting_backend, fullgraph=True, dynamic=True)
-    for rows in (80, 40, 4):
+    for rows in (80, 40, 4, 1):
         packed = torch.randn((rows, 12800), dtype=torch.bfloat16)
         sample_out = compiled(packed)
         assert sample_out.shape == (rows, 2560) and sample_out.is_contiguous()
+        assert sample_out.untyped_storage().data_ptr() != packed.untyped_storage().data_ptr()
         assert torch.equal(sample_out, packed[:, :2560])
         assert model._mtp_hidden_buffer.data_ptr() == orig_ptr
         assert torch.equal(model._mtp_hidden_buffer[:rows], packed[:, 2560:])
@@ -301,7 +158,7 @@ def test_item4_mtp_hidden_buffer_custom_op_eliminates_slice_scatter_in_dynamo():
 
 @pytest.mark.parametrize("tp_size", [1, 2, 4])
 @pytest.mark.parametrize("org_vocab_size", [248320, 1010])
-def test_item5a_local_argmax_reduction_matches_full_vocab_with_ties(tp_size: int, org_vocab_size: int):
+def test_item5a_local_argmax_reduction_matches_full_vocab_with_ties(monkeypatch, tp_size: int, org_vocab_size: int):
     from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding, pad_vocab_size
 
     padded_vocab = pad_vocab_size(org_vocab_size, 64 * tp_size)
@@ -320,83 +177,50 @@ def test_item5a_local_argmax_reduction_matches_full_vocab_with_ties(tp_size: int
 
     ref_tokens = torch.argmax(full_padded_logits[:, :org_vocab_size], dim=-1).to(torch.int64)
 
-    # Simulate per-rank local pairs and reduction using our exact get_top_tokens logic.
-    rank_pairs = []
-    for rank in range(tp_size):
-        shard_indices = VocabParallelEmbedding._get_indices(
-            padded_vocab, padded_vocab, org_vocab_size, org_vocab_size, rank, tp_size
+    from vllm.model_executor.layers.logits_processor import LogitsProcessor
+
+    from vllm_ascend.models.qwen4_exp import mtp
+
+    processor = object.__new__(LogitsProcessor)
+    nn.Module.__init__(processor)
+    processor.org_vocab_size = org_vocab_size
+    processor.scale = 1
+    processor.soft_cap = None
+    processor._apply_head = lambda _, hidden, bias: hidden.clone()
+
+    # Simulate the other ranks' collective payloads from independently masked reference logits.
+    valid_logits = full_padded_logits.clone()
+    valid_logits[:, org_vocab_size:] = -torch.inf
+    pairs = []
+    for rank, shard in enumerate(valid_logits.split(shard_vocab, dim=-1)):
+        values, indices = shard.max(dim=-1)
+        pairs.append(torch.stack((values.float(), (indices + rank * shard_vocab).float()), dim=-1))
+
+    for rank, shard in enumerate(full_padded_logits.split(shard_vocab, dim=-1)):
+
+        def all_gather(pair, dim, rank=rank):
+            assert torch.equal(pair, pairs[rank])
+            return torch.cat(pairs, dim=dim)
+
+        monkeypatch.setattr(mtp, "get_tp_group", lambda: SimpleNamespace(all_gather=all_gather))
+        head = SimpleNamespace(
+            parallel_mode=mtp.VocabParallelMode.STANDARD,
+            tp_size=tp_size,
+            shard_indices=VocabParallelEmbedding._get_indices(
+                padded_vocab, padded_vocab, org_vocab_size, org_vocab_size, rank, tp_size
+            ),
         )
-        logits = full_padded_logits[:, rank * shard_vocab : (rank + 1) * shard_vocab].clone()
-        if shard_indices.num_org_vocab_padding > 0:
-            logits[..., -shard_indices.num_org_vocab_padding :] = -float("inf")
-        cutoff = org_vocab_size - shard_indices.org_vocab_start_index
-        if cutoff < logits.shape[-1]:
-            logits[..., max(cutoff, 0) :] = -float("inf")
-        local_idx = torch.argmax(logits, dim=-1).to(torch.int64)
-        global_idx = local_idx + int(shard_indices.org_vocab_start_index)
-        row_offsets = torch.arange(rows, dtype=torch.int64) * logits.shape[-1]
-        local_vals = logits.reshape(-1).index_select(0, row_offsets + local_idx).float()
-        rank_pairs.append(torch.stack([local_vals, global_idx.float()], dim=-1))
-
-    if tp_size == 1:
-        got_tokens = rank_pairs[0][:, 1].to(torch.int64)
-    else:
-        gathered = torch.cat(rank_pairs, dim=-1).view(rows, tp_size, 2)
-        vals = gathered[:, :, 0]
-        idxs = gathered[:, :, 1].to(torch.int64)
-        if tp_size == 2:
-            got_tokens = torch.where(vals[:, 0] >= vals[:, 1], idxs[:, 0], idxs[:, 1])
-        else:
-            best_rank = torch.argmax(vals, dim=-1).to(torch.int64)
-            pair_offsets = torch.arange(rows, dtype=torch.int64) * tp_size
-            got_tokens = idxs.reshape(-1).index_select(0, pair_offsets + best_rank)
-
-    assert torch.equal(got_tokens, ref_tokens)
-    if tp_size >= 2:
-        assert int(got_tokens[0].item()) == 5
+        model = SimpleNamespace(lm_head=head, logits_processor=processor)
+        assert torch.equal(mtp.AscendQwen4ExpMTP.get_top_tokens(model, shard), ref_tokens)
 
 
-def test_item5b_lm_head_nz_guards_tied_and_env_toggle(monkeypatch):
-    caps = _load_module("vllm_ascend.models.qwen4_exp.capabilities", "vllm_ascend/models/qwen4_exp/capabilities.py")
-    from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, UnquantizedEmbeddingMethod
+def test_lm_head_nz_skips_tied_and_disabled(monkeypatch):
+    from vllm_ascend.models.qwen4_exp import model
 
-    src_path = REPO_ROOT / "vllm_ascend/models/qwen4_exp/model.py"
-    tree = ast.parse(src_path.read_text(encoding="utf-8"), filename=str(src_path))
-    fn_node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "prepare_qwen4_exp_lm_head_nz")
-    import gc
-
-    ns: dict[str, object] = {
-        "torch": torch,
-        "gc": gc,
-        "logger": SimpleNamespace(info=lambda *a, **k: None, warning_once=lambda *a, **k: None),
-        "use_qwen4exp_lmhead_nz": caps.use_qwen4exp_lmhead_nz,
-        "ParallelLMHead": ParallelLMHead,
-        "UnquantizedEmbeddingMethod": UnquantizedEmbeddingMethod,
-        "UnquantizedLinearMethod": UnquantizedEmbeddingMethod,
-        "ACL_FORMAT_FRACTAL_NZ": 29,
-    }
-    exec(compile(ast.Module(body=[fn_node], type_ignores=[]), str(src_path), "exec"), ns)
-    prepare_fn = ns["prepare_qwen4_exp_lm_head_nz"]
-
-    class _DummyHead(ParallelLMHead):
-        def __init__(self, weight: torch.Tensor):
-            nn.Module.__init__(self)
-            self.quant_method = UnquantizedEmbeddingMethod()
-            self.weight = nn.Parameter(weight, requires_grad=False)
-
-    w = torch.randn((128, 64), dtype=torch.bfloat16)
-    head = _DummyHead(w)
-    embed = SimpleNamespace(weight=w)  # shared storage -> tied!
-    tied_model = SimpleNamespace(
-        config=SimpleNamespace(tie_word_embeddings=False),
-        lm_head=head,
-        model=SimpleNamespace(embed_tokens=embed),
-    )
-    monkeypatch.setenv("VLLM_ASCEND_QWEN4EXP_LMHEAD_NZ", "1")
-    # CPU tensor + shared storage must safely return False without mutating weight.
-    assert prepare_fn(tied_model) is False
-    monkeypatch.setenv("VLLM_ASCEND_QWEN4EXP_LMHEAD_NZ", "0")
-    assert prepare_fn(tied_model) is False
+    monkeypatch.setattr(model, "use_qwen4exp_lmhead_nz", lambda: True)
+    assert not model.prepare_qwen4_exp_lm_head_nz(SimpleNamespace(config=SimpleNamespace(tie_word_embeddings=True)))
+    monkeypatch.setattr(model, "use_qwen4exp_lmhead_nz", lambda: False)
+    assert not model.prepare_qwen4_exp_lm_head_nz(None)
 
 
 # ---------------------------------------------------------------------------
@@ -593,10 +417,8 @@ def test_item6a_qsa_metadata_binary_search_parity_with_upstream_torch(seed: int,
 @pytest.mark.parametrize("use_pcp_segments", [False, True])
 @pytest.mark.parametrize("num_reqs", [0, 1, 13])
 def test_item6a_ple_ngram_context_1d_gather_matches_2d_indexing(use_pcp_segments: bool, num_reqs: int):
-    qsa_meta = _load_module(
-        "vllm_ascend.ops.triton.qwen4_exp.qsa_metadata",
-        "vllm_ascend/ops/triton/qwen4_exp/qsa_metadata.py",
-    )
+    from vllm_ascend.ops.triton.qwen4_exp import qsa_metadata as qsa_meta
+
     max_reqs = 20
     context_len = 2
     eos_id = 248044
@@ -655,10 +477,8 @@ def test_item6a_ple_ngram_context_1d_gather_matches_2d_indexing(use_pcp_segments
 @pytest.mark.parametrize("num_kv_heads", [1, 2])
 @pytest.mark.parametrize("rows", [80, 40, 5])
 def test_item6a_gbsa_scratch_and_counts_parity(num_kv_heads: int, rows: int):
-    qsa_meta = _load_module(
-        "vllm_ascend.ops.triton.qwen4_exp.qsa_metadata",
-        "vllm_ascend/ops/triton/qwen4_exp/qsa_metadata.py",
-    )
+    from vllm_ascend.ops.triton.qwen4_exp import qsa_metadata as qsa_meta
+
     torch.manual_seed(300 + num_kv_heads * 10 + rows)
     requests = 20
     max_groups = 512
@@ -690,146 +510,108 @@ def test_item6a_gbsa_scratch_and_counts_parity(num_kv_heads: int, rows: int):
     assert torch.equal(cnt, ref_cnt)
 
 
-def test_item6b_mtp_entry_merged_all_gather_is_bit_exact_and_halves_collectives(monkeypatch):
-    caps = _load_module("vllm_ascend.models.qwen4_exp.capabilities", "vllm_ascend/models/qwen4_exp/capabilities.py")
-    src_path = REPO_ROOT / "vllm_ascend/models/qwen4_exp/mtp.py"
-    tree = ast.parse(src_path.read_text(encoding="utf-8"), filename=str(src_path))
-    cls_node = next(
-        n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "AscendQwen4ExpMultiTokenPredictor"
-    )
-    methods = [
-        n
-        for n in cls_node.body
-        if isinstance(n, ast.FunctionDef) and n.name in ("_can_fuse_entry_all_gather", "_forward_entry_projections")
-    ]
-
-    hidden_size = 64
-    shard_size = hidden_size // 2
-    hc_count = 4
-    num_tokens = 12
-    torch.manual_seed(999)
-
-    w_emb_0 = torch.randn((shard_size, hidden_size), dtype=torch.bfloat16)
-    w_emb_1 = torch.randn((shard_size, hidden_size), dtype=torch.bfloat16)
-    w_hid_0 = torch.randn((shard_size, hidden_size), dtype=torch.bfloat16)
-    w_hid_1 = torch.randn((shard_size, hidden_size), dtype=torch.bfloat16)
-
-    rank_ag_counts = [0, 0]
-
-    def _run_rank_pass1(we: torch.Tensor, wh: torch.Tensor, inputs_embeds: torch.Tensor, hidden_states: torch.Tensor):
-        local_calls: list[torch.Tensor] = []
-
-        def _ag(t: torch.Tensor, dim: int = -1) -> torch.Tensor:
-            local_calls.append(t)
-            return torch.cat([t, t], dim=dim)
-
-        ns: dict[str, object] = {
-            "torch": torch,
-            "use_fused_mtp_entry": caps.use_fused_mtp_entry,
-            "tensor_model_parallel_all_gather": _ag,
-        }
-        exec(compile(ast.Module(body=methods, type_ignores=[]), str(src_path), "exec"), ns)
-
-        class _RankCol:
-            def __init__(self, w: torch.Tensor):
-                self.tp_size = 2
-                self.gather_output = True
-                self.bias = None
-                self.custom_op = None
-                self.quant_method = SimpleNamespace(apply=lambda _l, x, bias=None: F.linear(x, w))
-
-            def __call__(self, x: torch.Tensor) -> torch.Tensor:
-                return _ag(self.quant_method.apply(self, x), dim=-1)
-
-        predictor = SimpleNamespace(
-            hc_count=hc_count,
-            hidden_size=hidden_size,
-            pre_fc_norm_embedding=lambda t: t * 1.125,
-            pre_fc_norm_hidden=lambda t: t * 0.875,
-            fc_embedding=_RankCol(we),
-            fc_hidden=_RankCol(wh),
-        )
-        predictor._can_fuse_entry_all_gather = lambda p=predictor, fn=ns["_can_fuse_entry_all_gather"]: fn(p)
-        ns["_forward_entry_projections"](predictor, inputs_embeds, hidden_states)
-        return local_calls
-
-    def _run_rank_pass2(
-        rank: int,
-        we: torch.Tensor,
-        wh: torch.Tensor,
-        collected_shards: list[list[torch.Tensor]],
-        inputs_embeds: torch.Tensor,
-        hidden_states: torch.Tensor,
-    ) -> torch.Tensor:
-        call_idx = 0
-
-        def _true_ag(t: torch.Tensor, dim: int = -1) -> torch.Tensor:
-            nonlocal call_idx
-            c0 = collected_shards[0][call_idx]
-            c1 = collected_shards[1][call_idx]
-            call_idx += 1
-            assert torch.equal(t, c0 if rank == 0 else c1)
-            return torch.cat([c0, c1], dim=dim)
-
-        ns2: dict[str, object] = {
-            "torch": torch,
-            "use_fused_mtp_entry": caps.use_fused_mtp_entry,
-            "tensor_model_parallel_all_gather": _true_ag,
-        }
-        exec(compile(ast.Module(body=methods, type_ignores=[]), str(src_path), "exec"), ns2)
-
-        class _RankCol2:
-            def __init__(self, w: torch.Tensor):
-                self.tp_size = 2
-                self.gather_output = True
-                self.bias = None
-                self.custom_op = None
-                self.quant_method = SimpleNamespace(apply=lambda _l, x, bias=None: F.linear(x, w))
-
-            def __call__(self, x: torch.Tensor) -> torch.Tensor:
-                return _true_ag(self.quant_method.apply(self, x), dim=-1)
-
-        predictor2 = SimpleNamespace(
-            hc_count=hc_count,
-            hidden_size=hidden_size,
-            pre_fc_norm_embedding=lambda t: t * 1.125,
-            pre_fc_norm_hidden=lambda t: t * 0.875,
-            fc_embedding=_RankCol2(we),
-            fc_hidden=_RankCol2(wh),
-        )
-        predictor2._can_fuse_entry_all_gather = lambda p=predictor2, fn=ns2["_can_fuse_entry_all_gather"]: fn(p)
-        return ns2["_forward_entry_projections"](predictor2, inputs_embeds, hidden_states)
-
-    def _run_spmd(fused_flag: str) -> list[torch.Tensor]:
-        monkeypatch.setenv("VLLM_ASCEND_QWEN4EXP_FUSED_MTP_ENTRY", fused_flag)
-        inputs_embeds = torch.randn((num_tokens, hidden_size), dtype=torch.bfloat16)
-        hidden_states = torch.randn((num_tokens, hc_count * hidden_size), dtype=torch.bfloat16)
-        collected_shards: list[list[torch.Tensor]] = []
-        for rank, (we, wh) in enumerate([(w_emb_0, w_hid_0), (w_emb_1, w_hid_1)]):
-            calls = _run_rank_pass1(we, wh, inputs_embeds.clone(), hidden_states.clone())
-            rank_ag_counts[rank] = len(calls)
-            collected_shards.append(calls)
-        return [
-            _run_rank_pass2(
-                rank,
-                we,
-                wh,
-                collected_shards,
-                inputs_embeds.clone(),
-                hidden_states.clone(),
-            )
-            for rank, (we, wh) in enumerate([(w_emb_0, w_hid_0), (w_emb_1, w_hid_1)])
-        ]
+@pytest.mark.parametrize("rank", [0, 1])
+@pytest.mark.parametrize("fused", [False, True])
+def test_mtp_entry_projection_collectives(monkeypatch, rank, fused):
+    from vllm_ascend.models.qwen4_exp import mtp
 
     torch.manual_seed(2026)
-    unfused_outs = _run_spmd("0")
-    assert rank_ag_counts == [2, 2]
+    rows, hc, width = 12, 4, 64
+    emb = torch.randn(rows, width, dtype=torch.bfloat16)
+    hidden = torch.randn(rows, hc * width, dtype=torch.bfloat16)
+    emb_weights, hid_weights = torch.randn(2, 2, width // 2, width, dtype=torch.bfloat16)
 
-    torch.manual_seed(2026)
-    fused_outs = _run_spmd("1")
-    assert rank_ag_counts == [1, 1]
+    def norm_emb(x):
+        return x * 1.125
 
-    # Bit-for-bit 0 ULP equality on both TP ranks!
-    assert torch.equal(fused_outs[0], unfused_outs[0])
-    assert torch.equal(fused_outs[1], unfused_outs[1])
-    assert torch.equal(fused_outs[0], fused_outs[1])
+    def norm_hid(x):
+        return x * 0.875
+
+    emb_shards = [F.linear(norm_emb(emb), w) for w in emb_weights]
+    hid_shards = [F.linear(norm_hid(hidden).reshape(-1, width), w) for w in hid_weights]
+    sums = [e.unsqueeze(1) + h.reshape(rows, hc, -1) for e, h in zip(emb_shards, hid_shards)]
+    expected = (torch.cat(emb_shards, -1).unsqueeze(1) + torch.cat(hid_shards, -1).reshape(rows, hc, width)).flatten(-2)
+    collectives = [sums] if fused else [emb_shards, hid_shards]
+
+    def all_gather(local, dim):
+        shards = collectives.pop(0)
+        assert torch.equal(local, shards[rank])
+        return torch.cat(shards, dim=dim)
+
+    class Column:
+        tp_size = 2
+        gather_output = True
+        bias = None
+        custom_op = None
+
+        def __init__(self, weight):
+            self.quant_method = SimpleNamespace(apply=lambda layer, x, bias=None: F.linear(x, weight))
+
+        def __call__(self, x):
+            return all_gather(self.quant_method.apply(self, x), -1)
+
+    predictor = object.__new__(mtp.AscendQwen4ExpMultiTokenPredictor)
+    nn.Module.__init__(predictor)
+    predictor.hc_count, predictor.hidden_size = hc, width
+    predictor.pre_fc_norm_embedding = norm_emb
+    predictor.pre_fc_norm_hidden = norm_hid
+    predictor.fc_embedding = Column(emb_weights[rank])
+    predictor.fc_hidden = Column(hid_weights[rank])
+    predictor._fuse_mtp_entry = fused
+    monkeypatch.setattr(mtp, "tensor_model_parallel_all_gather", all_gather)
+    assert torch.equal(predictor._forward_entry_projections(emb, hidden), expected)
+    assert not collectives
+
+
+@pytest.mark.parametrize(
+    "opt_in,tp,pcp,head_tp,method,adaptive,expected",
+    [
+        (True, 2, 1, False, "greedy", False, True),
+        (False, 2, 1, False, "greedy", False, False),
+        (True, 1, 1, False, "greedy", False, False),
+        (True, 2, 2, False, "greedy", False, False),
+        (True, 2, 1, True, "greedy", False, False),
+        (True, 2, 1, False, "probabilistic", False, False),
+        (True, 2, 1, False, "greedy", True, False),
+    ],
+)
+def test_mtp_auto_argmax_requires_model_capability_and_compatible_sampling(
+    monkeypatch, opt_in, tp, pcp, head_tp, method, adaptive, expected
+):
+    from vllm_ascend.worker.v2.spec_decode.mtp import speculator
+
+    spec = object.__new__(speculator.AscendMTPSpeculator)
+    spec.model = SimpleNamespace(prefers_local_argmax_reduction=True, get_top_tokens=Mock()) if opt_in else object()
+    spec.use_local_argmax_reduction = False
+    spec.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp))
+    spec.draft_vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(tensor_parallel_size=tp))
+    spec.speculative_config = SimpleNamespace(draft_sample_method=method)
+    spec.enable_adaptive_verification = adaptive
+    monkeypatch.setattr(speculator, "lmhead_tp_enable", lambda: head_tp)
+    spec._validate_local_argmax_reduction()
+    assert spec.use_local_argmax_reduction is expected
+
+
+def test_310p_submitted_work_keeps_required_positional_fields():
+    from vllm_ascend._310p.fused_moe.shared_experts import SubmittedSharedExpertWork310
+    from vllm_ascend.ops.fused_moe.shared_experts import SharedExpertMLPPath
+
+    x = torch.ones(1, 2)
+    work = SubmittedSharedExpertWork310(x, x, None, None, SharedExpertMLPPath.LINEAR_WRAPPER, x, None)
+    assert work.gate_out is None
+    assert work.down_input is x
+
+
+def test_qwen4_optimization_config_validates_independent_switches():
+    from pydantic import ValidationError
+
+    from vllm_ascend.ascend_config import AscendConfig
+
+    assert AscendConfig(sparse_kv_offload_config=None).qwen4_exp.mtp_local_argmax
+    cfg = AscendConfig(sparse_kv_offload_config=None, qwen4_exp={"mtp_local_argmax": False}).qwen4_exp
+    assert not cfg.mtp_local_argmax
+    assert cfg.fast_mtp_hidden_buffer
+    with pytest.raises(ValidationError):
+        AscendConfig(sparse_kv_offload_config=None, qwen4_exp={"mtp_local_argmax": "invalid"})
+    with pytest.raises(ValidationError):
+        AscendConfig(sparse_kv_offload_config=None, qwen4_exp={"unknown_option": True})
