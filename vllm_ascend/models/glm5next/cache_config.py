@@ -18,7 +18,6 @@ from vllm.utils.torch_utils import get_dtype_size
 # Both supported versions expose planning helpers in kv_cache_planning.
 from vllm.v1.core.kv_cache_planning import (
     create_kv_cache_group_specs,
-    may_override_num_blocks,
 )
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
@@ -34,7 +33,6 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
     get_kv_cache_compression_ratio,
-    get_storage_block_size,
 )
 
 
@@ -121,12 +119,12 @@ def _align_glm5_next_cache_specs(kv_cache_spec: dict[str, KVCacheSpec]) -> None:
         max(_unpadded_page_size(spec) for spec in small_candidates),
     )
     scale_alignments = tuple(
-        get_storage_block_size(spec) * get_dtype_size(spec.scale_dtype)
+        spec.num_states * get_dtype_size(spec.scale_dtype)
         for spec in indexer_specs
         if isinstance(spec, AscendMLAAttentionSpec) and spec.scale_dim
     )
     if scale_alignments:
-        # C8 shares pages with the FP32 tail; keep whole tail rows and aligned
+        # Quantized keys share pages with the FP32 tail; keep whole tail rows and aligned
         # scales when a scheduler page is split into indexer kernel blocks.
         small_page_alignment = lcm(
             *(_unpadded_page_size(spec) // spec.ring_capacity for spec in tail_specs), *scale_alignments
@@ -410,7 +408,7 @@ def get_glm5_next_pool_bytes_per_block(groups: list[KVCacheGroupSpec]) -> int:
 def get_glm5_next_kv_cache_config(
     vllm_config: VllmConfig,
     groups: list[KVCacheGroupSpec],
-    available_memory: int,
+    num_blocks: int,
 ) -> KVCacheConfig:
     """Describe one standard unpacked tensor per physical cache slot."""
 
@@ -418,8 +416,6 @@ def get_glm5_next_kv_cache_config(
     if layout is None:
         raise ValueError("Expected GLM-Next cache groups.")
 
-    bytes_per_block = get_glm5_next_pool_bytes_per_block(groups)
-    num_blocks = may_override_num_blocks(vllm_config, max(available_memory // bytes_per_block, 0))
     tensors: list[KVCacheTensor] = []
 
     def make_tensor(size: int, layer_names: list[str], page_size: int) -> KVCacheTensor:
@@ -476,23 +472,3 @@ def get_glm5_next_kv_cache_config(
         kv_cache_groups=groups,
         prefix_cache_retention_interval=vllm_config.cache_config.prefix_cache_retention_interval,
     )
-
-
-def get_glm5_next_max_memory_usage(
-    vllm_config: VllmConfig,
-    groups: list[KVCacheGroupSpec],
-) -> int:
-    """Return capacity for GLM-Next's shared global block-id pool."""
-
-    layout = _get_glm5_next_cache_layout(groups)
-    if layout is None:
-        raise ValueError("Expected GLM-Next cache groups.")
-    # Scheduler groups allocate disjoint IDs from the shared global BlockPool.
-    # One request therefore needs enough IDs for every group even though one
-    # physical tensor slot can be reused by layers from different groups.
-    blocks = sum(
-        (group.kv_cache_spec.max_memory_usage_bytes(vllm_config) + group.kv_cache_spec.page_size_bytes - 1)
-        // group.kv_cache_spec.page_size_bytes
-        for group in groups
-    )
-    return blocks * get_glm5_next_pool_bytes_per_block(groups)
