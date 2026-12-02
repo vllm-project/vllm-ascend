@@ -1,0 +1,4 @@
+pr: 24365
+entries:
+  - category: bugfix
+    text: Fix speculative decoding failures on Ascend A5 when a MegaMoE model uses unquantized MTP experts.
