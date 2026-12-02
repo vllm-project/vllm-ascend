@@ -1,6 +1,0 @@
-pr: 23735
-entries:
-  - category: documentation
-    text: Added an Ascend Atlas A3 Mixtral-8x7B-Instruct recipe with TP4 expert-parallel BF16 serve.
-    model: Mixtral-8x7B-Instruct-v0.1
-    hardware: ['A3']
