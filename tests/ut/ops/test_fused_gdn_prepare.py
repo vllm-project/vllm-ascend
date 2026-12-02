@@ -27,7 +27,9 @@ for node in ast.parse(SOURCE.read_text()).body:
             "_prepare",
         )
     ):
-        if isinstance(node, ast.Assign) and any(t.id == "_GDN_PREPARE_KERNEL" for t in node.targets):
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "_GDN_PREPARE_KERNEL" for t in node.targets
+        ):
             continue
         exec(compile(ast.Module(body=[node], type_ignores=[]), str(SOURCE), "exec"), ns)
 supports = ns["supports_gdn_prepare"]
