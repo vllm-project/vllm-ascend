@@ -392,20 +392,19 @@
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.v1.core.single_type_kv_cache_manager.MambaManager`
 #    Why:
-#       1. Upstream hybrid prefix cache lookup does not support DCP.
+#       1. Keep the vLLM v0.34.0 compatibility lookup for replicated Mamba state.
 #       2. Upstream MambaManager#get_num_blocks_to_allocate give the
 #          wrong number of blocks when an external cache hit occurred
 #    How:
-#       1. Replace MambaManager with AscendMambaManager for prefix cache hit lookup
-#          on hybrid Mamba paths (logical mamba block_size when caching is enabled).
+#       1. Force the Mamba lookup DCP size to one on v0.34.0. On main, the
+#          native cache coordinator passes the Mamba manager's DCP size.
 #       2. Override the get_num_blocks_to_allocate method to fix the number of blocks
 #          when hitting the external cache and loading synchronously
 #    Related PR (if no, explain why):
 #       1. https://github.com/vllm-project/vllm/pull/40996
 #       2. https://github.com/vllm-project/vllm/pull/46892
 #    Future Plan:
-#       1. Remove this patch once the supported upstream revision includes
-#          hybrid prefix cache lookup for DCP.
+#       1. Remove the prefix lookup override when v0.34.0 support is dropped.
 #       2. Remove this patch once upstream accept 46892 pr or fixed the bug by other pr.
 #
 # ** 17. File: platform/patch_pp_mtp.py**

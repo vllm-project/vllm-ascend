@@ -44,7 +44,6 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendSlidingWindowMLASpec,
     register_ascend_kv_cache_specs,
 )
-from vllm_ascend.patch.platform import patch_mamba_manager
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
     AscendHybridKVCacheCoordinator,
     _is_deepseek_v4_kv_cache_spec,
@@ -1698,7 +1697,8 @@ def test_ascend_mamba_manager_uses_logical_block_size_with_prefix_caching(dcp, p
     assert manager.get_num_blocks_to_allocate("prefill", 16, [], 0, 0, 16, prefill_end=16) == 1
 
 
-def test_ascend_mamba_cache_lookup_ignores_dcp_sharding() -> None:
+@pytest.mark.skipif(not vllm_version_is("0.34.0"), reason="Only vLLM v0.34.0 uses the lookup override")
+def test_release_mamba_cache_lookup_ignores_dcp_sharding() -> None:
     """Mamba states are replicated, unlike DCP-sharded attention KV cache."""
     mamba_spec = LegacyMambaSpec(
         block_size=16,
@@ -1707,26 +1707,72 @@ def test_ascend_mamba_cache_lookup_ignores_dcp_sharding() -> None:
         mamba_cache_mode="none",
     )
 
-    if vllm_version_is("0.34.0"):
-        base_mamba_manager = AscendMambaManager.__base__
-        assert base_mamba_manager is not None
-        original = patch.object(base_mamba_manager, "find_longest_cache_hit", return_value=((), 0))
-    else:
-        original = patch.object(patch_mamba_manager, "_original_find_longest_cache_hit", return_value=((), 0))
-    with original as find_cache_hit:
+    base_mamba_manager = AscendMambaManager.__base__
+    assert base_mamba_manager is not None
+    with patch.object(base_mamba_manager, "find_longest_cache_hit", return_value=((), 0)) as find_cache_hit:
         AscendMambaManager.find_longest_cache_hit(
             block_hashes=[],
             max_length=0,
             kv_cache_group_ids=[1],
             block_pool=MagicMock(),
-            **cache_lookup_params(mamba_spec),
+            kv_cache_spec=mamba_spec,
             alignment_tokens=16,
             dcp_world_size=8,
             pcp_world_size=1,
-            **({"drop_eagle_block": False} if vllm_version_is("0.34.0") else {}),
+            drop_eagle_block=False,
         )
 
     assert find_cache_hit.call_args.kwargs["dcp_world_size"] == 1
+
+
+@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Requires the native vLLM main coordinator")
+def test_native_hybrid_cache_lookup_uses_mamba_group_dcp_size() -> None:
+    register_all_kvcache_specs(None)
+    dcp_world_size = 8
+    mamba_block_size = 128
+    full = FullAttentionSpec(
+        block_size=mamba_block_size // dcp_world_size, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
+    )
+    mamba = LegacyMambaSpec(
+        block_size=mamba_block_size,
+        shapes=((1,),),
+        dtypes=(torch.float32,),
+        mamba_cache_mode=_MAMBA_CACHING_MODE,
+    )
+    config = KVCacheConfig(
+        num_blocks=8,
+        kv_cache_tensors=[],
+        kv_cache_groups=[KVCacheGroupSpec(["full"], full), KVCacheGroupSpec(["mamba"], mamba)],
+    )
+    coordinator = get_kv_cache_coordinator(
+        config,
+        max_model_len=4096,
+        enable_caching=True,
+        dcp_world_size=dcp_world_size,
+        hash_block_size=mamba_block_size,
+        scheduler_block_size=mamba_block_size,
+    )
+    full_manager, mamba_manager = coordinator.single_type_managers
+    assert full_manager.dcp_world_size == dcp_world_size
+    assert mamba_manager.dcp_world_size == 1
+    assert mamba_manager.find_longest_cache_hit.__module__ == "vllm.v1.core.single_type_kv_cache_manager"
+
+    hashes = [b"a" * 32]
+    request = SimpleNamespace(
+        request_id="cached",
+        block_hashes=hashes,
+        num_prompt_tokens=mamba_block_size + 1,
+        shared_prefix_boundary=None,
+    )
+    for manager in coordinator.single_type_managers:
+        manager.allocate_new_blocks(request.request_id, mamba_block_size, mamba_block_size)
+    coordinator.cache_blocks(request, mamba_block_size)
+    coordinator.free(request)
+
+    hit_blocks, hit_tokens, uncached_tokens = coordinator.find_longest_cache_hit(hashes, mamba_block_size)
+    assert hit_tokens == mamba_block_size
+    assert uncached_tokens == 0
+    assert tuple(map(len, hit_blocks)) == (1, 1)
 
 
 def test_swa_reachable_block_mask_sparse_with_lcm_alignment() -> None:
