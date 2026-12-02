@@ -3,10 +3,11 @@
 
 import pytest
 import torch
+from vllm.models.qwen4_exp.common.qsa_indexer import _build_qsa_metadata_torch
 from vllm.triton_utils import HAS_TRITON
 from vllm.v1.attention.backend import CommonAttentionMetadata
 
-from vllm_ascend.ops.triton.qwen4_exp.qsa_metadata import build_qsa_metadata_npu
+from vllm_ascend.ops.triton.qwen4_exp.qsa_indexer_metadata import build_qsa_metadata_npu
 
 pytestmark = pytest.mark.skipif(not HAS_TRITON, reason="Triton is not available")
 
@@ -17,6 +18,7 @@ def _make_common(
     block_table: torch.Tensor,
     num_actual_tokens: int | None = None,
     query_start_loc_cpu: torch.Tensor | None = None,
+    slot_mapping: torch.Tensor | None = None,
 ) -> CommonAttentionMetadata:
     query_start_loc = [0]
     for query_len in query_lens:
@@ -33,8 +35,23 @@ def _make_common(
         max_query_len=max(query_lens),
         max_seq_len=max(seq_lens),
         block_table_tensor=block_table,
-        slot_mapping=torch.arange(num_tokens, dtype=torch.int64, device="npu"),
+        slot_mapping=(
+            torch.arange(num_tokens, dtype=torch.int64, device="npu") if slot_mapping is None else slot_mapping
+        ),
     )
+
+
+def _token_to_req(common: CommonAttentionMetadata) -> torch.Tensor:
+    """Build the CPU reference mapping with the same padding rule as upstream."""
+    num_tokens = common.num_actual_tokens
+    num_mapped_tokens = int(common.query_start_loc_cpu[-1])
+    query_start_loc = common.query_start_loc.cpu().long()
+    owners = torch.zeros(num_tokens, dtype=torch.int32)
+    for request in range(query_start_loc.numel() - 1):
+        owners[query_start_loc[request] : query_start_loc[request + 1]] = request
+    if num_mapped_tokens < num_tokens:
+        owners[num_mapped_tokens:] = 0
+    return owners
 
 
 def _reference(
@@ -43,60 +60,33 @@ def _reference(
     compress_ratio: int,
     circular_buffer_size: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Torch translation of the upstream builder for the same four tensors."""
+    """Run the upstream Torch builder on a CPU copy of the same batch."""
     num_tokens = common.num_actual_tokens
-    num_mapped_tokens = int(common.query_start_loc_cpu[-1])
-    query_start_loc = common.query_start_loc.cpu().long()
-    seq_lens = common.seq_lens.cpu().long()
-    block_table = common.block_table_tensor.cpu().long()
-    common_slots = common.slot_mapping.cpu().long()
-
-    token_to_req = torch.zeros(num_tokens, dtype=torch.int32)
-    for request in range(query_start_loc.numel() - 1):
-        token_to_req[query_start_loc[request] : query_start_loc[request + 1]] = request
-    token_to_req[num_mapped_tokens:] = 0
-
-    rows = torch.arange(num_tokens).long()
-    requests = token_to_req[:num_mapped_tokens].long()
-    query_lens = torch.diff(query_start_loc)
-    logical_positions = torch.full((num_tokens,), -1, dtype=torch.int64)
-    logical_positions[:num_mapped_tokens] = (
-        seq_lens[requests] - query_lens[requests] + (rows[:num_mapped_tokens] - query_start_loc[requests])
+    cpu_common = CommonAttentionMetadata(
+        query_start_loc=common.query_start_loc.cpu(),
+        query_start_loc_cpu=common.query_start_loc_cpu,
+        seq_lens=common.seq_lens.cpu(),
+        num_reqs=common.num_reqs,
+        num_actual_tokens=num_tokens,
+        max_query_len=common.max_query_len,
+        max_seq_len=common.max_seq_len,
+        block_table_tensor=common.block_table_tensor.cpu(),
+        slot_mapping=common.slot_mapping.cpu(),
     )
-    row_seq_lens = seq_lens[token_to_req.long()]
-    visible_blocks = (
-        torch.minimum((logical_positions + 1) // compress_ratio, row_seq_lens // compress_ratio).clamp_min(0).int()
+    cpu_common._token_to_req_indices_cache = _token_to_req(common)
+    buffers = (
+        torch.empty(num_tokens, dtype=torch.int32),
+        torch.empty(num_tokens, dtype=torch.int64),
+        torch.empty(num_tokens, dtype=torch.int32),
+        torch.empty(num_tokens, dtype=torch.int64),
     )
-
-    if circular_buffer_size > 0:
-        physical_blocks = block_table[token_to_req.long(), 0]
-        request_ends = query_start_loc[token_to_req.long() + 1]
-        valid = (logical_positions >= 0) & (rows + circular_buffer_size >= request_ends) & (physical_blocks > 0)
-        slot_mapping = torch.where(
-            valid,
-            physical_blocks * circular_buffer_size + logical_positions % circular_buffer_size,
-            torch.full_like(logical_positions, -1),
-        )
-    elif compress_ratio != 1:
-        compressed_positions = logical_positions.clamp_min(0) // compress_ratio
-        logical_blocks = compressed_positions // storage_block_size
-        safe_blocks = logical_blocks.clamp_max(max(block_table.shape[1] - 1, 0))
-        physical_blocks = block_table[token_to_req.long(), safe_blocks]
-        valid = (
-            (logical_positions >= 0)
-            & ((logical_positions + 1) % compress_ratio == 0)
-            & (logical_blocks < block_table.shape[1])
-            & (physical_blocks >= 0)
-            & (common_slots[:num_tokens] >= 0)
-        )
-        slot_mapping = torch.where(
-            valid,
-            physical_blocks * storage_block_size + compressed_positions % storage_block_size,
-            torch.full_like(logical_positions, -1),
-        )
-    else:
-        slot_mapping = common.slot_mapping.cpu()
-    return token_to_req, logical_positions, visible_blocks, slot_mapping
+    return _build_qsa_metadata_torch(
+        cpu_common,
+        *buffers,
+        storage_block_size=storage_block_size,
+        compress_ratio=compress_ratio,
+        circular_buffer_size=circular_buffer_size,
+    )
 
 
 @torch.inference_mode()
@@ -113,16 +103,19 @@ def _run(
         torch.empty(num_tokens, dtype=torch.int32, device="npu"),
         torch.empty(num_tokens, dtype=torch.int64, device="npu"),
     )
+    # Ascend never consumes the AMD pre-compression work list. A sentinel buffer
+    # proves the fused builder does not silently write it.
+    work = torch.full((8, 2), 7, dtype=torch.int32, device="npu")
     token_to_req, logical_positions, visible_blocks, slot_mapping = build_qsa_metadata_npu(
         common,
         *buffers,
         storage_block_size=storage_block_size,
         compress_ratio=compress_ratio,
         circular_buffer_size=circular_buffer_size,
-        # The Ascend compression path never reads the AMD work list.
-        k_work_metadata_buffer=torch.empty((num_tokens, 2), dtype=torch.int32, device="npu"),
+        k_work_metadata_buffer=work,
     )
     torch.npu.synchronize()
+    assert torch.all(work == 7), "the AMD work list must stay untouched on Ascend"
     return token_to_req.cpu(), logical_positions.cpu(), visible_blocks.cpu(), slot_mapping.cpu()
 
 
@@ -158,9 +151,24 @@ def test_decode_compressed_exact() -> None:
     query_lens = [2] * 10
     seq_lens = [4096 + 37 * index for index in range(10)]
     table = _block_table(10, 1024)
-    # Request 3 keeps its first four physical blocks unallocated.
-    table[3, :4] = -1
+    # Request 0's boundary token uses logical block 7; leave it unallocated.
+    table[0, 7] = -1
     common = _make_common(query_lens, seq_lens, table)
+    _assert_exact(
+        _run(common, storage_block_size=128, compress_ratio=4),
+        _reference(common, storage_block_size=128, compress_ratio=4),
+    )
+
+
+def test_compressed_masked_common_slot_exact() -> None:
+    """A live compressed slot is still suppressed when the main slot is PAD."""
+    query_lens = [2] * 10
+    seq_lens = [4096 + 37 * index for index in range(10)]
+    slots = torch.arange(20, dtype=torch.int64, device="npu")
+    # Request 4's second token is a compression boundary; the main cache does
+    # not write it, so the indexer slot must stay PAD as well.
+    slots[9] = -1
+    common = _make_common(query_lens, seq_lens, _block_table(10, 1024), slot_mapping=slots)
     _assert_exact(
         _run(common, storage_block_size=128, compress_ratio=4),
         _reference(common, storage_block_size=128, compress_ratio=4),
@@ -170,6 +178,24 @@ def test_decode_compressed_exact() -> None:
 def test_block_table_overflow_rows_exact() -> None:
     """Compressed positions past the block-table width map to PAD slots."""
     common = _make_common([2, 2], [8192, 9000], _block_table(2, 2))
+    _assert_exact(
+        _run(common, storage_block_size=128, compress_ratio=4),
+        _reference(common, storage_block_size=128, compress_ratio=4),
+    )
+
+
+def test_zero_length_request_exact() -> None:
+    """A zero-length request in the middle must not steal the next request's rows."""
+    common = _make_common([2, 0, 2], [4096, 0, 4098], _block_table(3, 64))
+    _assert_exact(
+        _run(common, storage_block_size=128, compress_ratio=4),
+        _reference(common, storage_block_size=128, compress_ratio=4),
+    )
+
+
+def test_block_table_zero_width_exact() -> None:
+    """A zero-width block table yields PAD slots without an address fault."""
+    common = _make_common([2, 2], [8, 8], torch.empty((2, 0), dtype=torch.int32, device="npu"))
     _assert_exact(
         _run(common, storage_block_size=128, compress_ratio=4),
         _reference(common, storage_block_size=128, compress_ratio=4),
